@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace KeywordRegistry {
 
@@ -55,55 +56,10 @@ struct KeywordTable {
 };
 
 const KeywordTable& table() {
-    // Meyer's singleton -- built on first call, after the sym::KW_* constants
-    // have been interned and assigned stable indices. KW_CLONE remains reserved
-    // (commented out).
+    // Meyer's singleton -- built on first call, from all().
     static const KeywordTable t = []{
         KeywordTable kt;
-        kt.insert(sym::KW_CONST);
-        kt.insert(sym::KW_THREADLOCAL);
-        kt.insert(sym::KW_TRUE);
-        kt.insert(sym::KW_FALSE);
-        kt.insert(sym::KW_NULL);
-        kt.insert(sym::KW_STRUCT);
-        kt.insert(sym::KW_ENUM);
-        kt.insert(sym::KW_UNION);
-        kt.insert(sym::KW_OPERATOR);
-        kt.insert(sym::KW_FUNCTION);
-        kt.insert(sym::KW_FUNCTION_PTR);
-        kt.insert(sym::KW_LAMBDA);
-        kt.insert(sym::KW_AUTO);
-        kt.insert(sym::KW_EXTERN);
-        kt.insert(sym::KW_IF);
-        kt.insert(sym::KW_UNLESS);
-        kt.insert(sym::KW_ELSE);
-        kt.insert(sym::KW_WHILE);
-        kt.insert(sym::KW_UNTIL);
-        kt.insert(sym::KW_DO);
-        kt.insert(sym::KW_FOR);
-        kt.insert(sym::KW_BREAK);
-        kt.insert(sym::KW_CONTINUE);
-        kt.insert(sym::KW_WITH);
-        kt.insert(sym::KW_RETURN);
-        kt.insert(sym::KW_SWITCH);
-        kt.insert(sym::KW_CASE);
-        kt.insert(sym::KW_DEFAULT);
-        kt.insert(sym::KW_FALLTHROUGH);
-        kt.insert(sym::KW_COROUTINE);
-        kt.insert(sym::KW_YIELD);
-        kt.insert(sym::KW_RECEIVES);
-        kt.insert(sym::KW_CLOSURE);
-        kt.insert(sym::KW_ACTOR);
-        kt.insert(sym::KW_SPAWN);
-        kt.insert(sym::KW_MOVE);
-        kt.insert(sym::KW_SELF);
-        kt.insert(sym::KW_THIS);
-        kt.insert(sym::KW_DESTRUCTOR);
-        // kt.insert(sym::KW_CLONE);  // Reserved — see note above.
-        kt.insert(sym::KW_EXPORT);
-        kt.insert(sym::KW_IMPORT);
-        kt.insert(sym::KW_AS);
-        kt.insert(sym::KW_USING);
+        for (ISymbol kw : all()) kt.insert(kw);
         return kt;
     }();
     return t;
@@ -117,6 +73,28 @@ bool lookup(ISymbol sym) {
 
 bool lookup(std::string_view kw) {
     return lookup(ISymbol::intern(kw));
+}
+
+const std::vector<ISymbol>& all() {
+    // Built on first call, after the sym::KW_* constants have been interned. KW_CLONE stays
+    // reserved, out of the list (symbols.h).
+    static const std::vector<ISymbol> keywords = {
+        sym::KW_CONST, sym::KW_THREADLOCAL, sym::KW_TRUE, sym::KW_FALSE, sym::KW_NULL,
+        sym::KW_STRUCT, sym::KW_ENUM, sym::KW_UNION, sym::KW_OPERATOR, sym::KW_FUNCTION,
+        sym::KW_FUNCTION_PTR, sym::KW_LAMBDA, sym::KW_AUTO, sym::KW_EXTERN, sym::KW_IF,
+        sym::KW_UNLESS, sym::KW_ELSE, sym::KW_WHILE, sym::KW_UNTIL, sym::KW_DO, sym::KW_FOR,
+        sym::KW_BREAK, sym::KW_CONTINUE, sym::KW_WITH, sym::KW_RETURN, sym::KW_SWITCH,
+        sym::KW_CASE, sym::KW_DEFAULT, sym::KW_FALLTHROUGH, sym::KW_COROUTINE, sym::KW_YIELD,
+        sym::KW_RECEIVES, sym::KW_CLOSURE, sym::KW_ACTOR, sym::KW_SPAWN, sym::KW_MOVE,
+        sym::KW_SELF, sym::KW_THIS, sym::KW_DESTRUCTOR, sym::KW_EXPORT, sym::KW_IMPORT,
+        sym::KW_AS, sym::KW_USING,
+    };
+    return keywords;
+}
+
+const std::vector<ISymbol>& contextual() {
+    static const std::vector<ISymbol> words = { sym::KW_NOINIT, sym::KW_DELETE };
+    return words;
 }
 
 } // namespace KeywordRegistry

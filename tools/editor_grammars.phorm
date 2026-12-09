@@ -1,0 +1,252 @@
+// editor_grammars -- writes the editor grammars from the compiler's own word lists, so no editor
+// keeps a copy of them: the TextMate grammar the VS Code extension carries (and Linguist would
+// take), and Notepad++'s user-defined language.
+//
+//   phorm -O2 tools/editor_grammars.phorm            write both, from the tree's root
+//   phorm -O2 tools/editor_grammars.phorm --check    exit 1, naming each, if either is stale
+//
+// The words are the compiler module's keywords(), contextual_keywords() and builtin_types(), the
+// lists `phorm --list-keywords` prints. Directives need no list: any `#name` is one (library
+// modules register their own), so the grammars match the pattern. Library names (string, push,
+// ...) are deliberately absent: they change with the modules, and a call `name(` is coloured as
+// any call is.
+import std;
+import json;
+import compiler;
+
+// Relative to the tree's root, which is two levels above this file (argv[0]).
+const char* TM_PATH = "tools/vscode-phorm/syntaxes/phorm.tmLanguage.json";
+const char* NPP_PATH = "tools/phorm-notepadpp.xml";
+
+function joined(const string[] words, const char* sep) -> string {
+    string out;
+    for words : w, i {
+        if (i > 0) { out << sep; }
+        out << *w;
+    }
+    return out;
+}
+
+function rule(const char* name, const string match) -> JsonValue {
+    JsonValue r = json_map();
+    map_set(&r, "name", json_str(name));
+    map_set(&r, "match", json_str(match));
+    return r;
+}
+
+function include(const char* key) -> JsonValue {
+    JsonValue r = json_map();
+    map_set(&r, "include", json_str(`#{key}`));
+    return r;
+}
+
+function captured(const char* name) -> JsonValue {
+    JsonValue c = json_map();
+    map_set(&c, "name", json_str(name));
+    return c;
+}
+
+function patterns(const JsonValue[] list) -> JsonValue {
+    JsonValue p = json_map();
+    map_set(&p, "patterns", json_arr(list));
+    return p;
+}
+
+function textmate(const string[] kws, const string[] ctx, const string[] tys) -> string {
+    JsonValue repo = json_map();
+    {
+        JsonValue block = json_map();
+        map_set(&block, "name", json_str("comment.block.phorm"));
+        map_set(&block, "begin", json_str("/\\*"));
+        map_set(&block, "end", json_str("\\*/"));
+        map_set(&repo, "comments", patterns([rule("comment.line.double-slash.phorm", "//.*$"), block]));
+    }
+    {
+        JsonValue escape = rule("constant.character.escape.phorm", "\\\\.");
+        JsonValue dq = json_map();
+        map_set(&dq, "name", json_str("string.quoted.double.phorm"));
+        map_set(&dq, "begin", json_str("\""));
+        map_set(&dq, "end", json_str("\""));
+        map_set(&dq, "patterns", json_arr([escape]));
+        // A backtick string interpolates `{expr}`; `{{` and `}}` are literal braces.
+        JsonValue interp = json_map();
+        map_set(&interp, "name", json_str("meta.interpolation.phorm"));
+        map_set(&interp, "begin", json_str("\\{"));
+        map_set(&interp, "end", json_str("\\}"));
+        JsonValue open = json_map();
+        map_set(&open, "0", captured("punctuation.section.interpolation.begin.phorm"));
+        JsonValue close = json_map();
+        map_set(&close, "0", captured("punctuation.section.interpolation.end.phorm"));
+        map_set(&interp, "beginCaptures", open);
+        map_set(&interp, "endCaptures", close);
+        map_set(&interp, "patterns", json_arr([include("expression")]));
+        JsonValue bt = json_map();
+        map_set(&bt, "name", json_str("string.interpolated.phorm"));
+        map_set(&bt, "begin", json_str("`"));
+        map_set(&bt, "end", json_str("`"));
+        map_set(&bt, "patterns", json_arr([rule("constant.character.escape.phorm", "\\{\\{|\\}\\}"), interp]));
+        map_set(&repo, "strings", patterns([dq, rule("string.quoted.single.phorm", "'(?:\\\\.|[^'\\\\])'"), bt]));
+    }
+    map_set(&repo, "directives", rule("keyword.control.directive.phorm", "#@?[A-Za-z_][A-Za-z0-9_]*"));
+    map_set(&repo, "numbers", rule("constant.numeric.phorm",
+        "\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?)[fFuU]?\\b"));
+    {
+        // A contextual keyword is a word of the language only after `=` (`= noinit`, `= delete`).
+        JsonValue c = json_map();
+        map_set(&c, "match", json_str(`(=)\\s*({joined(ctx, "|")})\\b`));
+        JsonValue caps = json_map();
+        map_set(&caps, "1", captured("keyword.operator.assignment.phorm"));
+        map_set(&caps, "2", captured("keyword.other.phorm"));
+        map_set(&c, "captures", caps);
+        map_set(&repo, "contextual", c);
+    }
+    map_set(&repo, "keywords", rule("keyword.other.phorm", `\\b(?:{joined(kws, "|")})\\b`));
+    map_set(&repo, "types", rule("storage.type.primitive.phorm", `\\b(?:{joined(tys, "|")})\\b`));
+    // The `@` operators work on the pointer itself; longest first, so `++@` is not `+` then `+@`.
+    map_set(&repo, "operators", patterns([
+        rule("keyword.operator.pointer.phorm", "\\+\\+@|--@|\\+=@|-=@|==@|!=@|<=@|>=@|<@|>@|=@|\\+@|-@"),
+        rule("keyword.operator.phorm", "[-+*/%=!<>&|^~?:]+")]));
+    {
+        JsonValue call = json_map();
+        map_set(&call, "match", json_str("\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()"));
+        JsonValue caps = json_map();
+        map_set(&caps, "1", captured("entity.name.function.phorm"));
+        map_set(&call, "captures", caps);
+        map_set(&repo, "calls", call);
+    }
+    map_set(&repo, "expression", patterns([include("comments"), include("strings"), include("directives"),
+        include("numbers"), include("contextual"), include("keywords"), include("types"),
+        include("operators"), include("calls")]));
+
+    JsonValue g = json_map();
+    map_set(&g, "name", json_str("Phorm"));
+    map_set(&g, "scopeName", json_str("source.phorm"));
+    map_set(&g, "fileTypes", json_arr([json_str("phorm")]));
+    map_set(&g, "comment", json_str("Generated by tools/editor_grammars.phorm from the compiler's word lists; edit the tool, not this file."));
+    map_set(&g, "patterns", json_arr([include("expression")]));
+    map_set(&g, "repository", repo);
+    string out = pretty(g, 2, JsonKeyOrder::insertion);
+    out << "\n";
+    return out;
+}
+
+// Notepad++'s user-defined language: the shape and styles of the file it replaced, its word lists
+// from the compiler. Keywords4 matches by prefix (Prefix Keywords4="yes"), so `#` is every directive.
+function notepadpp(const string[] kws, const string[] ctx, const string[] tys) -> string {
+    const string words = `{joined(kws, " ")} {joined(ctx, " ")}`;
+    const string types = joined(tys, " ");
+    string out;
+    out << "<!-- Generated by tools/editor_grammars.phorm from the compiler's word lists; edit the tool, not this file. -->\n";
+    out << "<NotepadPlus>\n";
+    out << "    <UserLang name=\"Phorm\" ext=\"phorm\" udlVersion=\"2.1\">\n";
+    out << "        <Settings>\n";
+    out << "            <Global caseIgnored=\"no\" allowFoldOfComments=\"yes\" foldCompact=\"no\" forcePureLC=\"0\" decimalSeparator=\"0\" />\n";
+    out << "            <Prefix Keywords1=\"no\" Keywords2=\"no\" Keywords3=\"no\" Keywords4=\"yes\" Keywords5=\"no\" Keywords6=\"no\" Keywords7=\"no\" Keywords8=\"no\" />\n";
+    out << "        </Settings>\n";
+    out << "        <KeywordLists>\n";
+    out << "            <Keywords name=\"Comments\">00// 01/* 02*/</Keywords>\n";
+    out << "            <Keywords name=\"Numbers, prefix1\">0x 0X</Keywords>\n";
+    out << "            <Keywords name=\"Numbers, prefix2\">0b 0B</Keywords>\n";
+    out << "            <Keywords name=\"Numbers, extras1\">abcdefABCDEF</Keywords>\n";
+    out << "            <Keywords name=\"Numbers, extras2\">01</Keywords>\n";
+    out << "            <Keywords name=\"Numbers, suffix1\">f F</Keywords>\n";
+    out << "            <Keywords name=\"Numbers, suffix2\">u U</Keywords>\n";
+    out << "            <Keywords name=\"Numbers, range\">.</Keywords>\n";
+    out << "            <Keywords name=\"Operators1\">+ - * / % = ! &lt; &gt; &amp; | ^ ~ ? : , ; ( ) { } [ ] . @</Keywords>\n";
+    out << "            <Keywords name=\"Operators2\">?? ==@ !=@ &lt;@ &lt;=@ &gt;@ &gt;=@ +@ -@ ++@ --@ =@ +=@ -=@ ..= ::</Keywords>\n";
+    out << "            <Keywords name=\"Folders in code1, open\">{</Keywords>\n";
+    out << "            <Keywords name=\"Folders in code1, middle\"></Keywords>\n";
+    out << "            <Keywords name=\"Folders in code1, close\">}</Keywords>\n";
+    out << "            <Keywords name=\"Folders in code2, open\">#if #switch</Keywords>\n";
+    out << "            <Keywords name=\"Folders in code2, middle\">#else #elseif</Keywords>\n";
+    out << "            <Keywords name=\"Folders in code2, close\">#endif</Keywords>\n";
+    out << "            <Keywords name=\"Folders in comment, open\"></Keywords>\n";
+    out << "            <Keywords name=\"Folders in comment, middle\"></Keywords>\n";
+    out << "            <Keywords name=\"Folders in comment, close\"></Keywords>\n";
+    out << "            <Keywords name=\"Keywords1\">" << words << "</Keywords>\n";
+    out << "            <Keywords name=\"Keywords2\">" << types << "</Keywords>\n";
+    out << "            <Keywords name=\"Keywords3\"></Keywords>\n";
+    out << "            <Keywords name=\"Keywords4\">#</Keywords>\n";
+    out << "            <Keywords name=\"Keywords5\">PLATFORM</Keywords>\n";
+    out << "            <Keywords name=\"Keywords6\"></Keywords>\n";
+    out << "            <Keywords name=\"Keywords7\"></Keywords>\n";
+    out << "            <Keywords name=\"Keywords8\"></Keywords>\n";
+    out << "            <Keywords name=\"Delimiters\">00&quot; 01\\ 02&quot; 03&apos; 04\\ 05&apos; 06` 07 08` 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23</Keywords>\n";
+    out << "        </KeywordLists>\n";
+    out << "        <Styles>\n";
+    const string[] styles = [
+        "DEFAULT\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "COMMENTS\" fgColor=\"008000\" bgColor=\"FFFFFF\" fontStyle=\"2\" nesting=\"0",
+        "LINE COMMENTS\" fgColor=\"008000\" bgColor=\"FFFFFF\" fontStyle=\"2\" nesting=\"0",
+        "NUMBERS\" fgColor=\"FF8000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "KEYWORDS1\" fgColor=\"0000FF\" bgColor=\"FFFFFF\" fontStyle=\"1\" nesting=\"0",
+        "KEYWORDS2\" fgColor=\"8000FF\" bgColor=\"FFFFFF\" fontStyle=\"1\" nesting=\"0",
+        "KEYWORDS3\" fgColor=\"0080C0\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "KEYWORDS4\" fgColor=\"804040\" bgColor=\"FFFFFF\" fontStyle=\"1\" nesting=\"0",
+        "KEYWORDS5\" fgColor=\"FF0080\" bgColor=\"FFFFFF\" fontStyle=\"1\" nesting=\"0",
+        "KEYWORDS6\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "KEYWORDS7\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "KEYWORDS8\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "OPERATORS\" fgColor=\"000080\" bgColor=\"FFFFFF\" fontStyle=\"1\" nesting=\"0",
+        "FOLDER IN CODE1\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "FOLDER IN CODE2\" fgColor=\"804040\" bgColor=\"FFFFFF\" fontStyle=\"1\" nesting=\"0",
+        "FOLDER IN COMMENT\" fgColor=\"008000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "DELIMITERS1\" fgColor=\"A00000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "DELIMITERS2\" fgColor=\"A00000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "DELIMITERS3\" fgColor=\"A04000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"16",
+        "DELIMITERS4\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "DELIMITERS5\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "DELIMITERS6\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "DELIMITERS7\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+        "DELIMITERS8\" fgColor=\"000000\" bgColor=\"FFFFFF\" fontStyle=\"0\" nesting=\"0",
+    ];
+    for styles : s { out << "            <WordsStyle name=\"" << *s << "\" />\n"; }
+    out << "        </Styles>\n";
+    out << "    </UserLang>\n";
+    out << "</NotepadPlus>\n";
+    return out;
+}
+
+// Git stores text LF and checks it out CRLF on Windows, so a comparison ignores CR.
+function without_cr(const string s) -> string {
+    string out;
+    for 0..len(s) : i {
+        const char c = s[i];
+        unless (c == '\r') { out << c; }
+    }
+    return out;
+}
+
+// Writes `text` to `root`/`rel`, or with `check` reports whether the file already holds it.
+function produce(const string root, const char* rel, const string text, bool check) -> bool {
+    const string path = join(root, rel);
+    if (check) {
+        const FsResult<string> have = read_text(path);
+        const bool same = have.tag == FsResult<string>::ok && without_cr(have.ok) == text;
+        unless (same) { print(`stale: {rel} (run tools/editor_grammars.phorm)`); }
+        return same;
+    }
+    unless (is_dir(parent(path))) { must(mkdir(parent(path))); }
+    must(write_text(path, text));
+    print(`wrote {rel}`);
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    bool check = false;
+    for 1..argc : i {
+        const string a = argv[i];
+        if (a == "--check") { check = true; } else {
+            print(`usage: phorm -O2 tools/editor_grammars.phorm [--check]  (unknown argument {a})`);
+            return 2;
+        }
+    }
+    const string up = parent(parent(argv[0]));
+    const string root = len(up) > 0 ? up : string(".");
+    const string[] kws = keywords();
+    const string[] ctx = contextual_keywords();
+    const string[] tys = builtin_types();
+    bool fresh = produce(root, TM_PATH, textmate(kws, ctx, tys), check);
+    fresh = produce(root, NPP_PATH, notepadpp(kws, ctx, tys), check) && fresh;
+    return fresh ? 0 : 1;
+}

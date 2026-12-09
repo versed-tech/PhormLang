@@ -79,6 +79,7 @@
     <ClCompile Include="test_switch.cpp" />
     <ClCompile Include="test_scopes.cpp" />
     <ClCompile Include="test_return_paths.cpp" />
+    <ClCompile Include="test_reserved_names.cpp" />
     <ClCompile Include="test_lambda_capture.cpp" />
     <ClCompile Include="test_closures.cpp" />
     <ClCompile Include="test_callables.cpp" />

@@ -3251,7 +3251,7 @@ std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const
         // reserved word elsewhere. `T x = noinit;` leaves init null; the
         // following expectPunct(";") rejects any `noinit <op> ...` misuse.
         if (current.type == Token::Type::IDENTIFIER &&
-            current.lexeme == ISYM("noinit")) {
+            current.lexeme == sym::KW_NOINIT) {
             advance();  // consume 'noinit'
             noInit = true;
         } else {
@@ -3264,6 +3264,7 @@ std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const
     }
 
     if (!expectPunct(";")) return makeErrorAt(startTok);
+    rejectBuiltinTypeName(name, startTok, "variable");
 
     auto vd = Node::makeVarDecl(type, std::move(name), type ? type->isConst() : false, std::move(init));
     vd->varDecl.noInit = noInit;
@@ -3465,7 +3466,10 @@ TypeInfo::Signature Parser::parseTypes(std::vector<ISymbol>* names, bool* outVar
                 pendingParamNameSplices_.push_back(std::move(nameSplice));
             }
             else if (current.type == Token::Type::IDENTIFIER) {
-                if (names) names->push_back(current.lexeme);
+                if (names) {
+                    rejectBuiltinTypeName(current.lexeme, current, "parameter");
+                    names->push_back(current.lexeme);
+                }
                 advance();
                 // Keep pendingParamNameSplices_ aligned with paramNames
                 // inside a quote — push nullptr for the plain case.
@@ -3518,6 +3522,7 @@ FunctionPreamble Parser::parseFunctionPreamble(const char* kindName) {
             return {};
         }
         preamble.name = current.lexeme;
+        rejectBuiltinTypeName(preamble.name, current, std::string(kindName).c_str());
         advance();
     }
     pendingParamNameSplices_.clear();
@@ -3599,7 +3604,7 @@ std::unique_ptr<Node> Parser::parseFunctionDecl() {
     bool isDeleted = false;
     if (current.lexeme == sym::OP_ASSIGN) {
         advance();  // '='
-        if (current.type == Token::Type::IDENTIFIER && current.lexeme == ISYM("delete")) {
+        if (current.type == Token::Type::IDENTIFIER && current.lexeme == sym::KW_DELETE) {
             advance();  // 'delete'
             if (!matchPunct(";")) reportError("Expected ';' after '= delete'");
             isDeleted = true;
@@ -4255,6 +4260,7 @@ std::unique_ptr<Node> Parser::parseUsingDecl() {
         return makeErrorAt(usingStartTok);
     }
     ISymbol aliasName = current.lexeme;
+    rejectBuiltinTypeName(aliasName, current, "type alias");
     advance();
     if (current.lexeme != sym::OP_ASSIGN) {
         reportError("Expected '=' in using declaration");
@@ -4649,6 +4655,7 @@ std::unique_ptr<Node> Parser::parseContainerFor() {
             return makeErrorAt(startTok);
         }
         ISymbol indexName = current.lexeme;
+        rejectBuiltinTypeName(indexName, current, "loop variable");
         advance();
         auto body = parseBlock();  // never null (may be ERROR_NODE)
 
@@ -4681,6 +4688,7 @@ std::unique_ptr<Node> Parser::parseContainerFor() {
     }
     if (current.type == Token::Type::IDENTIFIER) {
         if (current.lexeme != ISYM("_")) { elementName = current.lexeme; }
+        rejectBuiltinTypeName(current.lexeme, current, "loop variable");
         advance();
     }
     else if (!matchPunct("_")) {
@@ -4719,6 +4727,7 @@ std::unique_ptr<Node> Parser::parseContainerFor() {
         hasIndex = true;
         if (current.type == Token::Type::IDENTIFIER) {
             indexName = current.lexeme;
+            rejectBuiltinTypeName(current.lexeme, current, "loop variable");
             advance();
         }
         else {
@@ -6709,6 +6718,7 @@ std::unique_ptr<Node> Parser::parseEnumDecl() {
         }
 
         ISymbol enumName = current.lexeme;
+        rejectBuiltinTypeName(enumName, current, isUnion ? "union" : "enum");
         advance(); // consume name
 
         // `union X;` / `enum X;` here is a forward declaration the module's top level
@@ -6863,6 +6873,7 @@ std::unique_ptr<Node> Parser::parseStructDecl() {
             structName = sym::SPLICE_NAME;
         } else if (current.type == Token::Type::IDENTIFIER) {
             structName = current.lexeme;
+            rejectBuiltinTypeName(structName, current, "struct");
             advance();
         } else {
             reportError("Expected struct name after 'struct'");
@@ -7128,6 +7139,7 @@ std::unique_ptr<Node> Parser::parseStructBody(
                 fieldName = sym::SPLICE_NAME;
             } else if (current.type == Token::Type::IDENTIFIER) {
                 fieldName = current.lexeme;
+                rejectBuiltinTypeName(fieldName, current, "field");
                 advance();
             } else {
                 reportError("Expected field name");
@@ -8284,6 +8296,12 @@ void Parser::reportError(std::string_view message) {
 void Parser::reportErrorAt(const Token& tok, std::string_view message) {
     SourceLocation loc(tok.line, tok.column, tok.sourceId);
     diag.error(Strng(message.data(), message.size()), loc, "");
+}
+
+void Parser::rejectBuiltinTypeName(ISymbol name, const Token& at, const char* what) {
+    if (!TypeRegistry::isPrimitiveTypeName(name)) return;
+    reportErrorAt(at, std::string("'") + name.c_str() + "' is a built-in type name, so a " + what +
+                          " cannot take it");
 }
 
 void Parser::checkOctalLiteral(const Token& tok) {

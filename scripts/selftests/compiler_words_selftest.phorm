@@ -1,0 +1,58 @@
+// compiler_words_selftest.phorm -- the compiler module's word lists (keywords,
+// contextual_keywords, builtin_types) agree with what the parser does with each word: a keyword
+// or a built-in type name is refused as a variable's name, a contextual keyword is accepted as
+// one. The language server, bindgen and the editor grammars read these lists, so a word the
+// parser reserves but the lists miss (or the reverse) would reach all of them. And the grammars
+// written from them are current (tools/editor_grammars.phorm --check).
+import string;
+import fs;
+import compiler;
+import testkit;
+import test_env;
+
+function errors(const CompileResult* r) -> int {
+    int n = 0;
+    for r.diagnostics : d { if (d.severity == 0) { ++n; } }
+    return n;
+}
+
+// `int W = 1;` as a statement: whether the parser takes W as a name.
+function accepted_as_name(const string w) -> bool {
+    const CompileResult r = compile(`function main() -> int {{ int {w} = 1; return 0; }}`);
+    return errors(&r) == 0;
+}
+
+function has(const string[] words, const char* w) -> bool {
+    for words : x { if (x == w) { return true; } }
+    return false;
+}
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+    const string[] kws = keywords();
+    const string[] ctx = contextual_keywords();
+    const string[] tys = builtin_types();
+
+    fails += ok("keywords include fallthrough and receives", has(kws, "fallthrough") && has(kws, "receives"));
+    fails += ok("the contextual keywords are noinit and delete",
+                len(ctx) == 2 && has(ctx, "noinit") && has(ctx, "delete"));
+    fails += ok("the built-in types include u8 and void, not the library's string",
+                has(tys, "u8") && has(tys, "void") && !has(tys, "string"));
+
+    string named;
+    for kws : w { if (accepted_as_name(*w)) { named << " " << *w; } }
+    fails += eq_s("no keyword is accepted as a name", named, "");
+    string typed;
+    for tys : w { if (accepted_as_name(*w)) { typed << " " << *w; } }
+    fails += eq_s("no built-in type name is accepted as a name", typed, "");
+    string refused;
+    for ctx : w { unless (accepted_as_name(*w)) { refused << " " << *w; } }
+    fails += eq_s("every contextual keyword is accepted as a name", refused, "");
+    fails += ok("an ordinary word is accepted as a name", accepted_as_name("plain"));
+
+    const PhormRun check = run_phorm(["-O2", join(repo_root(), "tools/editor_grammars.phorm"), "--check"]);
+    fails += eq_s("the editor grammars are current (else run tools/editor_grammars.phorm)",
+                  check.ran && check.exitCode == 0 ? string("current") : `{check.out}{check.err}`, "current");
+    return fails;
+}

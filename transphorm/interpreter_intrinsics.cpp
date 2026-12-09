@@ -583,6 +583,28 @@ void Interpreter::intrinsic_compile_token_text(ExecutionContext& ctx, Instructio
     ctx.cpu.gpr[x64::RAX] = reinterpret_cast<int64_t>(phorm_compile_token_text(i));
 }
 
+void Interpreter::intrinsic_compile_keyword_count(ExecutionContext& ctx, Instruction& /*instr*/) {
+    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(phorm_compile_keyword_count());
+}
+void Interpreter::intrinsic_compile_keyword(ExecutionContext& ctx, Instruction& instr) {
+    size_t i = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
+    ctx.cpu.gpr[x64::RAX] = reinterpret_cast<int64_t>(phorm_compile_keyword(i));
+}
+void Interpreter::intrinsic_compile_contextual_count(ExecutionContext& ctx, Instruction& /*instr*/) {
+    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(phorm_compile_contextual_count());
+}
+void Interpreter::intrinsic_compile_contextual(ExecutionContext& ctx, Instruction& instr) {
+    size_t i = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
+    ctx.cpu.gpr[x64::RAX] = reinterpret_cast<int64_t>(phorm_compile_contextual(i));
+}
+void Interpreter::intrinsic_compile_type_name_count(ExecutionContext& ctx, Instruction& /*instr*/) {
+    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(phorm_compile_type_name_count());
+}
+void Interpreter::intrinsic_compile_type_name(ExecutionContext& ctx, Instruction& instr) {
+    size_t i = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
+    ctx.cpu.gpr[x64::RAX] = reinterpret_cast<int64_t>(phorm_compile_type_name(i));
+}
+
 void Interpreter::intrinsic_compile_verify(ExecutionContext& ctx, Instruction& instr) {
     const char* src = reinterpret_cast<const char*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
     size_t len = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);

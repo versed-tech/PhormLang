@@ -1577,23 +1577,13 @@ export function find_in_project(string editing_uri,
 // fields are not renamed: they need their parent type identity in the
 // key.
 
-// Phorm keywords + builtin type names that the new identifier MUST
-// NOT collide with. Subset of the full keyword list — enough to
-// reject the common gotchas (`if`, `while`, `int`, etc.).
+// A keyword or built-in type name, which no identifier may be, or a contextual keyword, which a
+// name may be but should not (a variable named `noinit` is unreadable in an initializer): the
+// compiler's own lists (compiler.phorm), so this can never drift.
 function _is_reserved_name(string name) -> bool {
-    string[] reserved = [
-        "if", "else", "while", "do", "for", "switch", "case", "default",
-        "break", "continue", "return", "function", "struct", "enum",
-        "actor", "coroutine", "lambda", "closure", "yield",
-        "spawn", "receive", "send", "import", "export", "from", "extern",
-        "const", "void", "bool", "char", "int", "size_t", "float",
-        "double", "string", "true", "false", "null", "this_", "self",
-        "Array", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64",
-        "auto", "with", "operator", "using", "move",
-    ];
-    for 0..int(reserved.len()): i {
-        if (compare(name, reserved[i]) == 0) { return true; }
-    }
+    for keywords() : kw { if (kw == name) { return true; } }
+    for contextual_keywords() : kw { if (kw == name) { return true; } }
+    for builtin_types() : ty { if (ty == name) { return true; } }
     return false;
 }
 
@@ -1961,38 +1951,14 @@ function _push_local_completions(AstBundle* bundle, int from_idx, JsonValue[]* o
     }
 }
 
-// Phorm keywords + builtin type names. Editors fuzzy-match against `label`,
-// so emitting all of them is fine — the user only sees the prefix-matching
-// subset. Kept intentionally short; less-common keywords (e.g. `with`,
-// `unless`, `until`) are still legal but rarer in everyday code.
+// Phorm keywords + builtin type names, the compiler's own lists (compiler.phorm's
+// keywords() / builtin_types()). Editors fuzzy-match against `label`, so emitting
+// all of them is fine: the user only sees the prefix-matching subset. Library
+// types (string, Array, ...) come with the module completions, as any type does.
 function _push_keyword_completions(JsonValue[]* out) -> void {
-    string[] kws;
-    push(&kws, "function"); push(&kws, "struct"); push(&kws, "enum");
-    push(&kws, "actor"); push(&kws, "coroutine");
-    push(&kws, "lambda"); push(&kws, "closure");
-    push(&kws, "return"); push(&kws, "if"); push(&kws, "else");
-    push(&kws, "unless"); push(&kws, "while"); push(&kws, "until");
-    push(&kws, "do"); push(&kws, "for"); push(&kws, "switch");
-    push(&kws, "case"); push(&kws, "default"); push(&kws, "break");
-    push(&kws, "continue"); push(&kws, "fallthrough"); push(&kws, "with");
-    push(&kws, "yield"); push(&kws, "spawn"); push(&kws, "receive");
-    push(&kws, "self"); push(&kws, "move"); push(&kws, "import");
-    push(&kws, "export"); push(&kws, "from"); push(&kws, "extern");
-    push(&kws, "const"); push(&kws, "true"); push(&kws, "false");
-    push(&kws, "null"); push(&kws, "receives");
-    for 0..int(len(kws)): i {
-        push(out, _make_completion_item(kws[i], CK_KEYWORD, ""));
-    }
-    string[] tys;
-    push(&tys, "int"); push(&tys, "float"); push(&tys, "double");
-    push(&tys, "char"); push(&tys, "bool"); push(&tys, "string");
-    push(&tys, "void"); push(&tys, "size_t"); push(&tys, "auto");
-    push(&tys, "regex");
-    push(&tys, "u8");  push(&tys, "u16"); push(&tys, "u32"); push(&tys, "u64");
-    push(&tys, "i8");  push(&tys, "i16"); push(&tys, "i32"); push(&tys, "i64");
-    for 0..int(len(tys)): i {
-        push(out, _make_completion_item(tys[i], CK_STRUCT, "builtin type"));
-    }
+    for keywords() : kw { push(out, _make_completion_item(kw, CK_KEYWORD, "")); }
+    for contextual_keywords() : kw { push(out, _make_completion_item(kw, CK_KEYWORD, "")); }
+    for builtin_types() : ty { push(out, _make_completion_item(ty, CK_STRUCT, "builtin type")); }
 }
 
 // Find the IDENTIFIER token immediately before `(line, col)` — used by the

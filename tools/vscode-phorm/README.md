@@ -58,13 +58,16 @@ directory in it as well:
 - **Go to definition** (F12): in the file, and into imported modules' source.
 - **Find all references** (Shift+F12), from a use or from the declaration.
 - **Rename** (F2): across the file and the modules it imports; the new name must be a valid
-  identifier and not a keyword.
+  identifier, and not a keyword, a contextual keyword or a built-in type name.
 - **Completion** (Ctrl+Space, and after `.` and `::`): a value's fields and the functions that
   take it as their first argument; an enum's variants; everything in scope, imports included.
 - **Signature help** while typing a call's arguments.
 - **Outline** (Ctrl+Shift+O) and **workspace symbols** (Ctrl+T).
 - **Semantic highlighting**: functions, types, enum variants, fields, directives, keywords,
   variables, numbers, strings, operators and regular expressions.
+- **Syntax highlighting** before the server answers, and without it: a TextMate grammar,
+  `syntaxes/phorm.tmLanguage.json`, generated from the compiler's word lists by
+  `tools/editor_grammars.phorm` (edit the tool, not the grammar).
 - When `.phorm` files change on disk (a `git pull`), open files are checked again.
 
 Not yet: rename of locals and parameters (only top-level declarations), enum variants and struct

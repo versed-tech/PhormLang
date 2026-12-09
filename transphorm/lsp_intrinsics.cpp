@@ -18,6 +18,7 @@
 #include <transphorm/jit_emit_context.h>
 #include <transphorm/jit_emitter_self.h>
 #include <transphorm/json_escape.h>
+#include <transphorm/keyword_registry.h>   // phorm_compile_keyword
 #include <transphorm/lexer.h>
 #include <transphorm/module_loader.h>
 #include <transphorm/op_registry.h>
@@ -25,6 +26,7 @@
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/type_checker.h>   // ResolutionRecord, UfcsRecord
 #include <transphorm/type_info.h>
+#include <transphorm/type_registry.h>      // phorm_compile_type_name
 
 #include <transphorm/cfg/pipeline.h>   // PipelineConfig
 #include <transphorm/cfg/transforms/emit_passes.h>
@@ -657,6 +659,30 @@ extern "C" int32_t phorm_compile_token_end_col(size_t i) {
 }
 extern "C" const char* phorm_compile_token_text(size_t i) {
     return (i < t_compile.tokens.size()) ? t_compile.tokens[i].text.c_str() : "";
+}
+
+// ---- The language's words ----
+
+extern "C" size_t phorm_compile_keyword_count() {
+    return KeywordRegistry::all().size();
+}
+extern "C" const char* phorm_compile_keyword(size_t i) {
+    const std::vector<ISymbol>& kws = KeywordRegistry::all();
+    return i < kws.size() ? kws[i].c_str() : "";
+}
+extern "C" size_t phorm_compile_contextual_count() {
+    return KeywordRegistry::contextual().size();
+}
+extern "C" const char* phorm_compile_contextual(size_t i) {
+    const std::vector<ISymbol>& words = KeywordRegistry::contextual();
+    return i < words.size() ? words[i].c_str() : "";
+}
+extern "C" size_t phorm_compile_type_name_count() {
+    return TypeRegistry::primitiveTypeNames().size();
+}
+extern "C" const char* phorm_compile_type_name(size_t i) {
+    const std::vector<ISymbol>& names = TypeRegistry::primitiveTypeNames();
+    return i < names.size() ? names[i].c_str() : "";
 }
 
 // ============================================================================

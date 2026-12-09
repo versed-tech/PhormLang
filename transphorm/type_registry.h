@@ -106,6 +106,13 @@ public:
     size_t typeCount() const { return byId_.size(); }
     const std::vector<TypeInfo::ConstPointer>& allTypes() const { return byId_; }
 
+    // The names of the primitive types every registry starts with, sorted: what
+    // `phorm --list-keywords` and the compiler module's builtin_types() report.
+    static const std::vector<ISymbol>& primitiveTypeNames();
+    // One of those names: reserved, so no declaration may take it (reference ch. 2, the keyword
+    // table's Types column).
+    static bool isPrimitiveTypeName(ISymbol name);
+
     // Builtins struct holds cached pointers to common types
     struct Builtins {
         TypeInfo::ConstPointer t_size_t = nullptr;

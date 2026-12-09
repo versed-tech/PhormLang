@@ -31,12 +31,12 @@ export struct Gif {
 struct _GifIn {
     const u8[]* b;
     size_t at;
-    bool short;       // a read ran past the end
+    bool overrun;     // a read ran past the end
 };
 
 function _u8(_GifIn* in) -> int {
     if (in.at >= len(*in.b)) {
-        in.short = true;
+        in.overrun = true;
         return 0;
     }
     int v = (*in.b)[in.at];
@@ -59,7 +59,7 @@ function _le16(const u8[]* b, size_t i) -> int {
 // The data sub-blocks that follow (a length byte, then that many bytes, until a zero length),
 // appended to `out`, or only skipped when `out` is null.
 function _sub_blocks(_GifIn* in, u8[]* out) -> void {
-    while (!in.short) {
+    while (!in.overrun) {
         int n = _u8(in);
         if (n == 0) { return; }
         for 0..n : i {
@@ -216,7 +216,7 @@ export function gif_decode(const u8[]* bytes) -> Result<string, Gif> {
     Image canvas = _blank(g.width, g.height);
     _Gce gce;
     gce.transparent = -1;
-    while (!in.short) {
+    while (!in.overrun) {
         int kind = _u8(&in);
         if (kind == 0x3B) { break; }                        // trailer
         if (kind == 0x21) {                                 // extension

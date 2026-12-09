@@ -764,6 +764,25 @@ void TypeRegistry::liveTypeOwners(std::unordered_map<const TypeInfo*, const Type
     }
 }
 
+const std::vector<ISymbol>& TypeRegistry::primitiveTypeNames() {
+    static const std::vector<ISymbol> names = [] {
+        const TypeRegistry fresh;
+        std::vector<ISymbol> out;
+        fresh.forEachType([&](ISymbol name, ISymbol, TypeInfo::ConstPointer t) {
+            if (t->kind == TypeInfo::Kind::PRIMITIVE) out.push_back(name);
+        });
+        std::sort(out.begin(), out.end(),
+                  [](ISymbol a, ISymbol b) { return std::strcmp(a.c_str(), b.c_str()) < 0; });
+        return out;
+    }();
+    return names;
+}
+
+bool TypeRegistry::isPrimitiveTypeName(ISymbol name) {
+    const std::vector<ISymbol>& names = primitiveTypeNames();
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+
 TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     {
         LiveRegistries& live = liveRegistries();
@@ -1493,7 +1512,11 @@ TypeInfo::ConstPointer TypeRegistry::registerLambda(TypeInfo::Signature fields) 
 }
 
 TypeInfo::ConstPointer TypeRegistry::registerClosure(TypeInfo::Signature fields, ISymbol module) {
-    assert(!fields.empty() && "Closure must have return type");
+    // No signature at all (not even a return type) comes from a parse that already failed,
+    // `int closure = 1;` among them: no type, as registerLambda answers. An assert here vanished
+    // in a release build and registered a closure type with no return type, which the checker's
+    // `fields.types[0]` then read past the end of (compile() crashed on it).
+    if (fields.empty()) return nullptr;
     TypeInfo ptr = TypeInfo::create(TypeInfo::Kind::CLOSURE);
 
     // Null-guard each field: on malformed input (e.g. `closure(,) -> ...`
@@ -1510,7 +1533,7 @@ TypeInfo::ConstPointer TypeRegistry::registerClosure(TypeInfo::Signature fields,
         name += fieldName(fields[i]);
     }
     name += ")->";
-    name += fields.empty() ? "<error>" : fieldName(fields[0]);
+    name += fieldName(fields[0]);
 
     ptr.name = ISymbol::intern(name.c_str(), name.size());
     ptr.module = module;

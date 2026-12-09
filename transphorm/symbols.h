@@ -109,6 +109,11 @@ inline const ISymbol KW_IMPORT      = ISYM("import");
 inline const ISymbol KW_AS          = ISYM("as");
 inline const ISymbol KW_USING       = ISYM("using");
 
+// Contextual keywords: identifiers everywhere except one position, where the parser reads them
+// as a word of the language (KeywordRegistry::contextual()).
+inline const ISymbol KW_NOINIT      = ISYM("noinit");   // `T x = noinit;`
+inline const ISymbol KW_DELETE      = ISYM("delete");   // `function T(T* src) -> T = delete;`
+
 // =============================================================================
 // Operators (from callable_registry.cpp)
 // =============================================================================

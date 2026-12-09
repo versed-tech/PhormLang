@@ -3,6 +3,7 @@
 import bindgen_parse;
 import string;
 import array;
+import compiler;   // keywords, contextual_keywords, builtin_types
 
 function emit_comment(string* out, string c) -> void {
     if (len(c) == 0) { return; }
@@ -12,26 +13,19 @@ function emit_comment(string* out, string c) -> void {
 // A C identifier that is a Phorm KEYWORD cannot be emitted as a declaration.
 // The realistic source is <stdbool.h>, whose `false`/`true` become C
 // enumerators and then `export const int false = 0;` -- a parse error, not a
-// name clash, so it takes the whole generated file down.
+// name clash, so it takes the whole generated file down. A contextual keyword
+// parses as a name but is unreadable where the parser takes it as the word
+// (`int x = noinit;` opts out of initialization), and a built-in type name is
+// not a name at all.
 //
 // Skipped rather than renamed: a mangled `false_` would be a name no caller
 // could guess from the header, and these particular ones already exist in
-// Phorm with the same meaning.
+// Phorm with the same meaning. The words are the compiler's own (compiler.phorm).
 function is_phorm_keyword(string n) -> bool {
-    return n == string("true") || n == string("false") || n == string("null")
-        || n == string("self") || n == string("noinit")
-        || n == string("function") || n == string("struct") || n == string("enum")
-        || n == string("if") || n == string("else") || n == string("while")
-        || n == string("until") || n == string("unless") || n == string("for")
-        || n == string("do") || n == string("switch") || n == string("case")
-        || n == string("default") || n == string("return") || n == string("break")
-        || n == string("continue") || n == string("with") || n == string("from")
-        || n == string("extern") || n == string("operator") || n == string("using")
-        || n == string("const") || n == string("import") || n == string("export")
-        || n == string("actor") || n == string("spawn") || n == string("receive")
-        || n == string("move") || n == string("lambda") || n == string("closure")
-        || n == string("coroutine") || n == string("destructor")
-        || n == string("fallthrough");
+    for keywords() : kw { if (kw == n) { return true; } }
+    for contextual_keywords() : kw { if (kw == n) { return true; } }
+    for builtin_types() : ty { if (ty == n) { return true; } }
+    return false;
 }
 
 function emit_param_names(BindParam[] params) -> string {

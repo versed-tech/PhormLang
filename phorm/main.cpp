@@ -13,12 +13,14 @@
 #include <transphorm/comptime_defines.h>
 #include <transphorm/execution_stats.h>
 #include <transphorm/irgen.h>              // g_dump_ir / g_dump_trace / g_expand_macros / g_norun
+#include <transphorm/keyword_registry.h>   // --list-keywords
 #include <transphorm/module_format.h>
 #include <transphorm/module_loader.h>
 #include <transphorm/module_reader.h>         // dump-pmod
 #include <transphorm/phorm_flags.h>        // kDumpAllocs
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/target_isa.h>
+#include <transphorm/type_registry.h>      // --list-keywords: the primitive types
 
 #include <phorm/phorm_version.h>         // kPhormVersion: --help, --version
 
@@ -150,9 +152,21 @@ void printUsage(std::ostream& out) {
         << "                   the debugging ones too)\n"
         << "  --help           This text\n"
         << "  --version        The compiler's version\n"
+        << "  --list-keywords  The reserved words, contextual keywords and built-in type names,\n"
+        << "                   one 'keyword W', 'contextual W' or 'type W' a line\n"
         << "\nEnvironment:\n"
         << "  PHORM_MODULES_PATH  Directories to find modules in, ';'-separated; when unset, the lib\n"
         << "                      directory beside this program's bin directory\n";
+}
+
+// The reserved words, the contextual keywords and the built-in type names, one "keyword W",
+// "contextual W" or "type W" a line: the list
+// the editor grammars and the language server's completions are generated from
+// (tools/editor_grammars.phorm), so none of them keeps its own copy.
+void printKeywords(std::ostream& out) {
+    for (ISymbol kw : KeywordRegistry::all()) out << "keyword " << kw.c_str() << "\n";
+    for (ISymbol kw : KeywordRegistry::contextual()) out << "contextual " << kw.c_str() << "\n";
+    for (ISymbol type : TypeRegistry::primitiveTypeNames()) out << "type " << type.c_str() << "\n";
 }
 
 Strng readFile(const char* filename) {
@@ -468,6 +482,10 @@ int main(int argc, char* argv[]) {
     }
     if (strcmp(argv[1], "--version") == 0) {
         std::cout << "phorm " << kPhormVersion << "\n";
+        return 0;
+    }
+    if (strcmp(argv[1], "--list-keywords") == 0) {
+        printKeywords(std::cout);
         return 0;
     }
 

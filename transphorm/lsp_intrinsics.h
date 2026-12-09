@@ -85,6 +85,16 @@ int32_t     phorm_compile_token_end_line(size_t i);
 int32_t     phorm_compile_token_end_col(size_t i);
 const char* phorm_compile_token_text(size_t i);
 
+// The language's reserved words (KeywordRegistry::all), contextual keywords
+// (KeywordRegistry::contextual) and built-in type names (TypeRegistry::primitiveTypeNames), by
+// index; the text lives as long as the process.
+size_t      phorm_compile_keyword_count();
+const char* phorm_compile_keyword(size_t i);
+size_t      phorm_compile_contextual_count();
+const char* phorm_compile_contextual(size_t i);
+size_t      phorm_compile_type_name_count();
+const char* phorm_compile_type_name(size_t i);
+
 // -------- Module resolution --------
 const char* phorm_resolve_module(const char* moduleName);
 

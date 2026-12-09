@@ -14,8 +14,8 @@
 #include <transphorm/mem_operand.h>
 #include <transphorm/op_registry.h>         // isCondJumpOp, renderInstr
 
-#include <transphorm/cfg/verify.h>
 #include <transphorm/cfg/transforms/emit_passes.h>
+#include <transphorm/cfg/verify.h>
 
 #include <array>
 #include <cstdint>

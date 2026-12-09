@@ -293,3 +293,32 @@ export function verify(string source, int phase) -> string {
 
 export function print_timings() -> void { _print_timings(); }
 export function reset_timings() -> void { _reset_timings(); }
+
+// =============================================================================
+// The language's words, from the compiler itself
+// =============================================================================
+// The one list each of these reads, so none keeps its own copy: the language
+// server's completions, bindgen's renaming of C names that are Phorm words, and
+// the editor grammars (tools/editor_grammars.phorm).
+
+// The reserved words, in the compiler's order.
+export function keywords() -> string[] {
+    string[] out;
+    for 0.._compile_keyword_count() : i { push(out, string(_compile_keyword(i))); }
+    return out;
+}
+
+// The contextual keywords (noinit, delete): names anywhere but the one position where the parser
+// reads them as a word of the language, so a name spelled like one is unusable there.
+export function contextual_keywords() -> string[] {
+    string[] out;
+    for 0.._compile_contextual_count() : i { push(out, string(_compile_contextual(i))); }
+    return out;
+}
+
+// The built-in type names (int, u8, double, ...), sorted.
+export function builtin_types() -> string[] {
+    string[] out;
+    for 0.._compile_type_name_count() : i { push(out, string(_compile_type_name(i))); }
+    return out;
+}

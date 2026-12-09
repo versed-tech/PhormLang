@@ -19,6 +19,11 @@
             "aliases": ["Phorm"],
             "configuration": "./language-configuration.json"
         }],
+        "grammars": [{
+            "language": "phorm",
+            "scopeName": "source.phorm",
+            "path": "./syntaxes/phorm.tmLanguage.json"
+        }],
         "configuration": {
             "type": "object",
             "title": "Phorm",

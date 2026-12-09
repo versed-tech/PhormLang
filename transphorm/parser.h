@@ -559,6 +559,11 @@ public:
     void synchronize();  // Skip to next safe synchronization point
     void reportError(std::string_view message);  // Report error with current token location
     void reportErrorAt(const Token& tok, std::string_view message);  // ... at `tok`'s location
+    // A declared name must not be a built-in type name (`int u8 = 1;`): those are reserved
+    // (reference ch. 2, the keyword table's Types column), and a variable spelled like one turns
+    // every later use of the type in its scope into an expression, silently. `what` names the
+    // declaration ("variable", "parameter", ...).
+    void rejectBuiltinTypeName(ISymbol name, const Token& at, const char* what);
     bool isAtStatementBoundary() const;  // Check if at a safe sync point
 
     // Function declaration helpers

@@ -576,6 +576,12 @@ private:
     void intrinsic_compile_token_end_line(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_compile_token_end_col(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_compile_token_text(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_compile_keyword_count(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_compile_keyword(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_compile_contextual_count(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_compile_contextual(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_compile_type_name_count(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_compile_type_name(ExecutionContext& ctx, Instruction& instr);
 
     // Codegen-quality dump intrinsics (bench tool substrate).
     void intrinsic_compile_verify(ExecutionContext& ctx, Instruction& instr);

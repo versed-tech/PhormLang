@@ -3084,6 +3084,15 @@ void CallableRegistry::registerCompilerIntrinsics() {
     reg(ISYM("_compile_token_end_line"), {b.t_int, b.t_size_t}, &Interpreter::intrinsic_compile_token_end_line);
     reg(ISYM("_compile_token_end_col"), {b.t_int, b.t_size_t}, &Interpreter::intrinsic_compile_token_end_col);
     reg(ISYM("_compile_token_text"), {b.t_char_ptr, b.t_size_t}, &Interpreter::intrinsic_compile_token_text);
+    // The language's reserved words, contextual keywords and built-in type names, by index:
+    // compiler.phorm's keywords() / contextual_keywords() / builtin_types(), so the library
+    // keeps no copy of any of them.
+    reg(ISYM("_compile_keyword_count"), {b.t_size_t, b.t_void}, &Interpreter::intrinsic_compile_keyword_count);
+    reg(ISYM("_compile_keyword"), {b.t_char_ptr, b.t_size_t}, &Interpreter::intrinsic_compile_keyword);
+    reg(ISYM("_compile_contextual_count"), {b.t_size_t, b.t_void}, &Interpreter::intrinsic_compile_contextual_count);
+    reg(ISYM("_compile_contextual"), {b.t_char_ptr, b.t_size_t}, &Interpreter::intrinsic_compile_contextual);
+    reg(ISYM("_compile_type_name_count"), {b.t_size_t, b.t_void}, &Interpreter::intrinsic_compile_type_name_count);
+    reg(ISYM("_compile_type_name"), {b.t_char_ptr, b.t_size_t}, &Interpreter::intrinsic_compile_type_name);
 
     // `_compile_verify(src, len, phase)` -> char*: compile with PHORM_VERIFY
     // invariant checks and return the violation report ("VERIFY OK" if clean).
