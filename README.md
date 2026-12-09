@@ -7,34 +7,9 @@ either just in time or ahead of time to an executable, and also has an interpret
 ```phorm
 import std;
 
-struct Point {
-    double x;
-    double y;
-}
-
-function length(Point p) -> double {
-    return sqrt(p.x * p.x + p.y * p.y);
-}
-
 function main() -> int {
-    Point[] points = [Point{3.0, 4.0}, Point{5.0, 12.0}, Point{8.0, 15.0}];
-    double total = 0.0;
-    for points : p {
-        total += length(p);
-    }
-    print(`{len(points)} points, total length {total}`);
-
-    umap<string, int> counts;
-    for split("the cat and the hat", ' ') : word {
-        const string w = word;
-        int* n = get(counts, w);
-        if (n !=@ null) {
-            ++*n;
-        } else {
-            set(counts, w, 1);
-        }
-    }
-    print(`"the" appears {*get(counts, string("the"))} times`);
+    string name = "world";
+    print(`Hello, {name}!`);
     return 0;
 }
 ```
@@ -46,47 +21,210 @@ on Windows and Linux.
 
 ## The language
 
-**Any code can run at compile time.** A `#run` block is ordinary Phorm, executed while the
-program compiles, with the whole language and standard library available, file I/O included;
-its result is a constant in the program. `#insert` turns a compile-time string into code, and
-macros are Phorm functions the compiler runs (string interpolation is one, written in the
-library).
+Each snippet below is part of a program like the one above: declarations at the top level,
+statements inside a function.
+
+### Memory safety without a garbage collector
+
+Values are destroyed when they go out of scope, in reverse order; the compiler inserts the
+destructor calls and checks ownership statically.
 
 ```phorm
-// Runs while compiling; the program holds only the finished table.
-const u64[] PRIMES = #run {
+struct Buffer { string name; u8* data; }
+function Buffer(const char* name, size_t n) -> Buffer {
+    Buffer b; b.name = name; b.data =@ alloc(n); return b;
+}
+destructor Buffer { free(this.data); print(`freed {this.name}`); }
+
+Buffer a = Buffer("a", 1024);
+Buffer b = Buffer("b", 4096);   // at the end of the scope: "freed b", then "freed a"
+```
+
+### Pointers that read like values
+
+A pointer dereferences automatically, and a struct, string or container passed where a pointer
+to it is expected has its address taken for it (auto-ref). Pointer arithmetic, rebinding and
+address comparison are explicit operators: `+@`, `=@`, `==@`.
+
+```phorm
+struct Counter { int hits; }
+function record(Counter* c) -> void { ++c.hits; }   // c.hits reads through the pointer
+
+Counter c;
+record(c);                  // auto-ref: record gets &c
+int[] xs = [10, 20, 30];
+int* p = &xs[0];
+p =@ p +@ 2;                // move the pointer: now at xs[2]
+p = 99;                     // write through it: xs[2] is 99
+```
+
+### Generics
+
+```phorm
+function<T> largest(const T[] xs) -> T {
+    T best = xs[0];
+    for xs : x { if (x > best) { best = x; } }
+    return best;
+}
+
+int[] ints = [3, 9, 4];
+double[] reals = [2.5, 1.5];
+print(`{largest(ints)} {largest(reals)}`);   // 9 2.5
+```
+
+### User-defined operators
+
+```phorm
+struct Vec2 { double x; double y; }
+operator + (Vec2 a, Vec2 b) -> Vec2 { return Vec2{a.x + b.x, a.y + b.y}; }
+operator += (Vec2* a, Vec2 b) -> void { a.x += b.x; a.y += b.y; }
+
+Vec2 v = Vec2{1.0, 2.0} + Vec2{3.0, 4.0};
+v += Vec2{0.5, 0.5};        // auto-ref passes &v: v is {4.5, 6.5}
+```
+
+### Strings and containers from a library
+
+`string`, arrays, hash and ordered maps and sets, deques and more are ordinary Phorm modules,
+not built into the compiler; `import std;` brings them in. String interpolation is a library
+macro too.
+
+```phorm
+umap<string, int> counts;
+for split("the cat and the hat", ' ') : word {
+    const string w = word;
+    int* n = get(counts, w);
+    if (n !=@ null) { ++*n; } else { set(counts, w, 1); }
+}
+for counts : word, n { print(`{word}: {n}`); }   // the: 2, cat: 1, hat: 1, and: 1
+```
+
+### Any code can run at compile time
+
+A `#run` block is ordinary Phorm, executed while the program compiles, with the whole language
+and standard library available, file I/O included; its result is a constant in the program.
+`#insert` turns a compile-time string into code, and macros are Phorm functions the compiler
+runs.
+
+```phorm
+const u64[] PRIMES = #run {     // the program holds only the finished table
     u64[] found;
     for 2..200 : n {
         bool prime = true;
-        for found : p {
-            if (n % p == 0) { prime = false; break; }
-        }
+        for found : p { if (n % p == 0) { prime = false; } }
         if (prime) { push(found, u64(n)); }
     }
     return found;
 };
 ```
 
-- **Memory safety without a garbage collector.** Values are destroyed when they go out of
-  scope; the compiler inserts the destructor calls and checks ownership statically.
-- **Pointers that read like values.** A pointer dereferences automatically, and a value passed
-  where a pointer is expected has its address taken for it; pointer arithmetic, rebinding and
-  address comparison are explicit operators (`+@`, `=@`, `==@`).
-- **Generics, user-defined operators and destructors.**
-- **A library, not a built-in, for strings and containers.** `string`, arrays, hash and ordered
-  maps and sets, deques and more are ordinary Phorm modules (`import std;` brings them in);
-  string interpolation is a library macro.
-- **Compile-time checks and branches:** conditional compilation, compile-time assertions, and
-  traits a program can query and define.
-- **Concurrency, both kinds:** the classic primitives -- threads, mutexes and lock guards,
-  condition variables, spin locks, run-once, atomics with explicit fences, and parallel loops --
-  and actors with mailboxes on an M:N scheduler with preemption, coroutines and generators, and
-  I/O that yields an actor instead of blocking a thread.
-- **Errors as values:** `Result<E, T>` with `!` to propagate; no exceptions.
-- **C interop:** extern functions from DLLs and shared libraries, and Phorm modules built as a
-  shared library C can call.
-- **Its own backend:** an SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and
-  an x86-64 encoder written for it, used by the JIT and ahead-of-time compilation.
+### Traits and compile-time assertions
+
+A program defines its own traits, attaches them to types, and queries them at compile time.
+
+```phorm
+#trait "Shape";
+struct Circle { double r; }
+#addTrait Circle "Shape";
+
+function<T> area(T s) -> double {
+    #assert(hasTrait<T>("Shape"), "area() needs a Shape");
+    return 3.14159 * s.r * s.r;
+}
+```
+
+### Conditional compilation
+
+An `#if` chooses between declarations, or between parts of one: the C interop example below
+picks its library inline.
+
+```phorm
+#if (PLATFORM == "Windows")
+const char* CONFIG_DIR = "AppData/Roaming";
+#else
+const char* CONFIG_DIR = ".config";
+#endif
+```
+
+### Errors as values
+
+A function that can fail returns `Result<E, T>`, and `!` hands an error on to the caller. There
+are no exceptions.
+
+```phorm
+function parse_port(const string s) -> Result<string, int> {
+    int n = 0;
+    if (!parse_int(s, &n) || n > 65535) { return Result<string, int>::error(`bad port: {s}`); }
+    return Result<string, int>::ok(n);
+}
+function next_port(const string s) -> Result<string, int> {
+    return Result<string, int>::ok(parse_port(s)! + 1);   // "80x": the error "bad port: 80x"
+}
+```
+
+### Threads, locks and parallel loops
+
+The classic primitives: threads, mutexes and lock guards, condition variables, spin locks,
+run-once, atomics with explicit fences, and parallel loops.
+
+```phorm
+import thread;
+
+i64 total = 0;
+i64* tp = &total;           // a closure captures copies: share state through a pointer
+parallel(1000, closure(i64 i) -> void { atomic_fetch_add_at(tp, i); });
+Mutex m;
+Mutex* mp = &m;
+Thread t = spawn_thread(closure() -> void { LockGuard g = mp; *tp += 1; });
+join(t.ok);                 // total is 499501
+```
+
+### Actors
+
+Actors with mailboxes, on an M:N scheduler with preemption. I/O inside an actor yields the
+actor instead of blocking its thread.
+
+```phorm
+actor summer(int count) receives int {
+    int total = 0;
+    for 0..count : _ { total += receive(); }
+    print(`received {total}`);
+}
+
+actor<summer>* a = spawn(summer, 3);
+send(a, 1); send(a, 2); send(a, 3);
+wait_for_actor(a, -1);      // "received 6"
+```
+
+### Coroutines and generators
+
+```phorm
+coroutine fib(int n) -> u64 {
+    u64 a = 0;
+    u64 b = 1;
+    for 0..n : _ { yield a; u64 next = a + b; a = b; b = next; }
+}
+
+for fib(10) : x { print(`{x}`); }   // 0 1 1 2 3 5 8 13 21 34
+```
+
+### C interop
+
+Extern functions come from DLLs and shared libraries; a Phorm module can also be built as a
+shared library with a C header, for C to call.
+
+```phorm
+#from #if (PLATFORM == "Windows") "ucrtbase" #else "libc.so.6" #endif {
+    extern function strlen(const char* s) -> size_t as c_strlen;
+}
+
+print(`{c_strlen("hello")}`);   // 5
+```
+
+### Its own backend
+
+An SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and an x86-64 encoder
+written for it, used by the JIT and by ahead-of-time compilation to an executable.
 
 The language reference is in `reference/` (LaTeX; build it with `pdflatex phorm-reference.tex`,
 twice for the table of contents).
