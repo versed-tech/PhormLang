@@ -2964,6 +2964,9 @@ void CallableRegistry::registerMemoryIntrinsics() {
     reg(ISYM("__f64_from_bits"), {b.t_double, b.t_u64}, &Interpreter::intrinsic_lowered_inline);
     reg(ISYM("__f32_bits"), {b.t_u32, b.t_float}, &Interpreter::intrinsic_lowered_inline);
     reg(ISYM("__f32_from_bits"), {b.t_float, b.t_u32}, &Interpreter::intrinsic_lowered_inline);
+    // A pointer's bits as an integer: bit_cast<u64>(p), the one way to an address (a numeric
+    // cast of a pointer is refused). There is no reverse: an integer carries no provenance.
+    reg(ISYM("__ptr_bits"), {b.t_u64, b.t_const_byte_ptr}, &Interpreter::intrinsic_lowered_inline);
     // The IEEE-exact math ops `math` wraps, in double and
     // float: IRGen lowers each to its one instruction (IRGen::genFpMathIntrinsic), so a
     // constant folds and a loop widens -- a CRT call does neither. Reserved names, as the

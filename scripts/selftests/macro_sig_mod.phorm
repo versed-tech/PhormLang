@@ -1,0 +1,12 @@
+// macro_sig_mod -- helper module for macro_selftest's signature splices: a macro whose quote
+// splices types into function signatures (`-> $T`, `($T a)`), exported so its template reaches
+// the importer through the pmod, as a library macro's does.
+import macro;
+
+export function make_sig_fns(Syntax T, Syntax U) -> Syntax {
+    return quote {
+        function sig_add($T a, $T b) -> $T { return a + b; }
+        function sig_convert($T a) -> $U { return $U(a); }
+        function sig_zero() -> $T { $T v; return v; }
+    };
+}

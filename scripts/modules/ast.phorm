@@ -1072,6 +1072,12 @@ function _rn_case_24(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> 
         for (size_t _pei = 0; _pei < _pec; ++_pei) {
             int _pe_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
         }
+        // Type splices in the signature: the return type's, then one per parameter.
+        int _ret_type_expr_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        size_t _ptc = _read_u32(p);
+        for (size_t _pti = 0; _pti < _ptc; ++_pti) {
+            int _pt_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        }
         return NodeBody::FunctionDecl(d);
 }
 
@@ -1529,7 +1535,7 @@ function _rn_case_63(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> 
     // a second thing to drift. The authoritative check is the one in
     // ast_ser_des.cpp, which fires deterministically the moment the C++ writer
     // and reader disagree; this is the backstop for the Phorm side.
-    size_t _consumed = size_t(*p) - size_t(_payload_start);
+    size_t _consumed = size_t(*p -@ _payload_start);
     if (_consumed != size_t(_expect_bytes)) {
         // `<<`, not interpolation: one backtick pulls the sigil handler into
         // this module's front end and costs ~26ms of comptime per compile.

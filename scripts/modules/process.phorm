@@ -52,6 +52,7 @@ import result;
 import optional;
 import io;
 import umap;
+import memory;   // bit_cast: a pointer written into a C struct as an integer
 // For `getenv_or`, read once by `fdtrace_on`. `os` imports only string and array, so
 // this adds no cycle.
 import os;
@@ -1086,7 +1087,7 @@ export function start(string[]* argv, RunOpts opts) -> ProcResult<Process> {
                 `UpdateProcThreadAttribute(HANDLE_LIST) failed: error {e}`);
         }
         write_i32(si, 0, STARTUPINFOEX_SIZE);                  // cb
-        write_i64(si, STARTUPINFOEX_ATTRLIST_OFF, i64(attr_list));  // lpAttributeList
+        write_i64(si, STARTUPINFOEX_ATTRLIST_OFF, bit_cast<i64>(attr_list));  // lpAttributeList
         creation_flags = EXTENDED_STARTUPINFO_PRESENT;
     }
     // Suspended until it is in its job and on its CPUs (below): a child that ran first could

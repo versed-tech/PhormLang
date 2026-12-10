@@ -636,8 +636,8 @@ overload on a \texttt{const} receiver that returns a read-only iterator. A for-e
 a const value of a type that lacks one is a compile error, never a silent mutable walk.
 
 Note that an element binding is a pointer into the container. It reads as the element
-in arithmetic and comparisons, but a numeric cast of it yields its address; write
-\texttt{T(*x)} for the value (Section~\ref{sec:pointer-to-integer-casts}).
+in arithmetic, comparisons and casts (\texttt{i64(x)} widens the element); its address
+is \texttt{bit\_cast<size\_t>(x)} (Section~\ref{sec:pointer-to-integer-casts}).
 
 \section{Jump Statements}
 

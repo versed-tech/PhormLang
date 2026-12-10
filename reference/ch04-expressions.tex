@@ -96,33 +96,42 @@ A cast keeps \texttt{const}: \texttt{u8*(p)} of a \texttt{const char* p} is a
 \subsubsection{Pointer-to-Integer Casts}
 \label{sec:pointer-to-integer-casts}
 
-A pointer casts to an integer of \emph{pointer width} (\texttt{size\_t},
-\texttt{u64}, \texttt{i64}), yielding its \textbf{address}. Alignment checks,
-pointer hashing and tagged pointers need this:
+A pointer does not cast to a number: \texttt{size\_t(p)} is a compile error. A
+numeric cast reads as a conversion of a value, and of a pointer it would quietly
+give the address. Each use of an address has its own spelling instead:
+
+\begin{itemize}
+    \item the value it points to: \texttt{T(*p)};
+    \item its alignment: \texttt{p \%@ n}, the address modulo \texttt{n}
+    (\texttt{memory});
+    \item the distance between two pointers: \texttt{q -@ p}, in elements;
+    \item the address itself, where the number is the point (handing a pointer to a C
+    API as an integer, hashing by identity, tagging): \texttt{bit\_cast<size\_t>(p)}
+    (\texttt{memory}), to a pointer-width integer only.
+\end{itemize}
 
 \begin{lstlisting}
-bool aligned = size_t(p) % sizeof<T>() == 0;
+import memory;
+
+bool aligned = p %@ 16 == 0;
+i64 n = end -@ begin;
+SetWindowLongPtrW(hwnd, GWLP_USERDATA, bit_cast<size_t>(state));
 \end{lstlisting}
 
-A narrower target is a compile error, since it would truncate the address.
-The reverse, integer to pointer, is also an error: a fabricated integer carries
-no provenance. Reach a computed address with pointer arithmetic
-(\texttt{base +@ n}), which derives from a pointer the compiler can still see.
+The reverse, integer to pointer, is an error too (and \texttt{bit\_cast} has no
+reverse): a fabricated integer carries no provenance. Reach a computed address with
+pointer arithmetic (\texttt{base +@ n}), which derives from a pointer the compiler
+can still see.
 
-\textbf{A cast takes the pointer, not what it points to.} Arithmetic and
-comparison auto-dereference (\texttt{x + 1} reads the value), but a numeric
-cast of a pointer is the address cast above. This matters most for a for-each
-element, which is a pointer into the container and otherwise reads as the
-element itself. Spell the value with an explicit dereference:
+A for-each element is a pointer into the container that reads as the element, and a
+cast of it converts the element, as every other value use does:
 
 \begin{lstlisting}
 int[] xs = [7, 9];
 for xs : x {
-    total += x;          // 7, then 9 -- auto-deref
-    wide  += i64(*x);    // 7, then 9 -- the value, widened
-    addr  += size_t(x);  // the ELEMENT'S ADDRESS, not its value
-    // u32(x) is a compile error (an address does not fit 32 bits);
-    // u32(*x) is the value.
+    total += x;          // 7, then 9: the element
+    wide  += i64(x);     // 7, then 9: the element, widened
+    small += u8(x);      // the element, narrowed
 }
 \end{lstlisting}
 

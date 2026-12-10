@@ -3749,6 +3749,13 @@ IRGen::BinaryPath IRGen::classifyBinary(const Node& expr) const {
     const auto& binary = expr.binary;
     ISymbol lexeme = binary.lexeme;
 
+    // User-defined operator (resolved by the type checker), first: a library may define an
+    // `@` operator of its own (memory's `%@`), which the built-in pointer path below does not
+    // know. isCallOperator rather than a null check: a built-in IR_OP carries a non-null
+    // resolvedOp too, and treating that as a call has a recorded cost (see its comment).
+    if (isCallOperator(binary.resolvedOp)) {
+        return BinaryPath::UserOp;
+    }
     // Pointer operators (@ suffix), excluding assignment @ ops (=@, +=@, -=@)
     // which are handled through the resolved operator path below.
     if (lexeme.size() > 0 && lexeme.c_str()[lexeme.size() - 1] == '@' &&
@@ -3758,12 +3765,6 @@ IRGen::BinaryPath IRGen::classifyBinary(const Node& expr) const {
     // Short-circuit logical operators.
     if (lexeme == sym::OP_AND) return BinaryPath::LogicalAnd;
     if (lexeme == sym::OP_OR)  return BinaryPath::LogicalOr;
-    // User-defined operator (resolved by the type checker). isCallOperator
-    // rather than a null check: a built-in IR_OP carries a non-null resolvedOp
-    // too, and treating that as a call has a recorded cost (see its comment).
-    if (isCallOperator(binary.resolvedOp)) {
-        return BinaryPath::UserOp;
-    }
     // Built-in assignment operators. sym::isAssignmentOp names the set.
     if (sym::isAssignmentOp(lexeme)) {
         return BinaryPath::Assignment;
@@ -9077,6 +9078,15 @@ bool IRGen::tryGenInlineOpIntrinsic(ISymbol name, TypeInfo::ConstPointer returnT
         const bool wide = name == ISYM("__f64_from_bits");
         VReg resultReg = allocXmmFor(returnType);
         emit(Instr::lift_xr(resultReg, srcReg, wide ? 8 : 4));
+        freeGpr(srcReg);
+        out = resultReg;
+        return true;
+    }
+    // A pointer's bits: the same register, read as a u64.
+    if (args.size() == 1 && name == ISYM("__ptr_bits")) {
+        VReg srcReg = genExpr(*args[0], nullptr, NO_REG);
+        VReg resultReg = allocGprFor(returnType);
+        emit(Instr::mov_rr(resultReg, srcReg));
         freeGpr(srcReg);
         out = resultReg;
         return true;

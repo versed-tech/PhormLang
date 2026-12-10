@@ -162,7 +162,7 @@ function main() -> int {
 TEST_CASE("Int literal - a u32 index plus a literal is not sign-extended", "[literals]") {
     Runtime rt;
     auto result = rt.run(R"(
-function offset(u8* base, u32 s) -> u64 { return u64(&base[s + 3]) - u64(base); }
+function offset(u8* base, u32 s) -> u64 { return u64(&base[s + 3] -@ base); }
 function main() -> int {
     u8 b = 0;
     return int(offset(&b, u32(0x80000000)) >> 16);

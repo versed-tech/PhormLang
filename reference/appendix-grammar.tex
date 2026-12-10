@@ -527,8 +527,10 @@ quote-expr ::= 'quote' block-expr          -- a Syntax value; the body may splic
 
 splice-expr ::= '$' identifier | '$' '(' expression ')'
 -- The operand is an identifier or a parenthesized expression; a call after
--- it is a call of the spliced value (`$callee($arg)`). The fill is Syntax;
--- a spliced TYPE followed by `(...)` is a constructor call.
+-- it is a call of the spliced value (`$callee($arg)`). The fill is Syntax. A
+-- spliced TYPE is accepted wherever a type is, a function's parameter and
+-- return types included; followed by `(...)` it is a conversion for a type
+-- that is not a struct and a constructor call for a struct.
 
 splice-list-expr ::= '$@' identifier | '$@' '(' expression ')'
 -- At a sequence position (statements, arguments, elements, fields); the

@@ -91,7 +91,7 @@ function main(int argc, char** argv) -> int {
         UMapIter<int, int> itr = begin(m);
         UMapIter<int, int> stop = end(m);
         while (itr != stop) {
-            walked += size_t(key(itr)) + size_t(*value(itr));
+            walked += size_t(*key(itr)) + size_t(*value(itr));
             advance(&itr);
         }
     }

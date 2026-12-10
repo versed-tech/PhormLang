@@ -129,7 +129,11 @@ Splices are accepted at many positions, not just expressions:
 \begin{itemize}
     \item Expression position: \texttt{\$expr}
     \item Statement position: \texttt{\$stmt;}
-    \item Type position: \texttt{\$T} (as a field/parameter type)
+    \item Type position: \texttt{\$T} as a variable's or a field's type, a function
+    parameter's type, or a function's return type
+    (\texttt{function add(\$T a, \$T b) -> \$T}); a spliced type called like a function,
+    \texttt{\$T(x)}, is a conversion for a type that is not a struct and a constructor
+    call for a struct
     \item Generic-application argument: \texttt{Array<\$T>}
     \item Function-decl name: \texttt{function \$name(\dots)}
     \item Function param name: \texttt{function f(int \$name) -> \dots}

@@ -7,7 +7,9 @@
 //
 //   clone<T>(T) -> T     // value copy via copy ctor (deep where T owns)
 //   swap<T>(T*, T*)      // bit-exchange of two storage slots
-//   bit_cast<T>(S) -> T  // a float's bits as a same-size integer, or the reverse
+//   bit_cast<T>(S) -> T  // a float's bits as a same-size integer, or the reverse;
+//                        // a pointer's bits as an integer (not the reverse)
+//   p %@ n               // a pointer's address modulo n: its alignment
 //
 // They live outside the per-container modules, which import memory.phorm
 // explicitly when they need these primitives.
@@ -15,12 +17,26 @@
 // bit_cast<T>(v) -- v's bits as a T of the same size, moved through registers. The
 // defined way to read a float's bits as an integer or the reverse: punning them
 // through a pointer cast is undefined, because the alias rule assumes an FP and an
-// integer access never overlap. Same-size integer
-// <-> float only; `bit_cast<u64>(d)` names the result and deduces the source.
+// integer access never overlap. `bit_cast<u64>(d)` names the result and deduces the source.
 // The reinterprets are compiler builtins, one register move each, so a bit_cast of a
 // constant folds and a vector loop can widen one.
+//
+// A pointer's bits are its address: `bit_cast<size_t>(p)` is the one way to it as a number
+// (a numeric cast of a pointer is refused), for handing a pointer to C as an integer, hashing
+// by identity or tagging. Alignment is `p %@ n` and a distance `q -@ p`. There is no reverse:
+// an integer carries no provenance, so it never becomes a pointer.
 export function<T, S> bit_cast(S v) -> T {
     T r;
+    #if (is_pointer<T>())
+        #assert(false, "bit_cast: an integer or float does not become a pointer (it has no provenance)");
+    #elseif (is_pointer<S>())
+        #switch (T) {
+            case u64, i64, size_t:
+                r = T(__ptr_bits(v));
+            default:
+                #assert(false, "bit_cast: a pointer's bits convert to u64, i64 or size_t");
+        }
+    #else
     #switch (S) {
         case double:
             #switch (T) {
@@ -53,7 +69,16 @@ export function<T, S> bit_cast(S v) -> T {
         default:
             #assert(false, "bit_cast: converts between a same-size integer and float");
     }
+    #endif
     return r;
+}
+
+// p %@ n -- a pointer's address modulo n, at the multiplicative operators' precedence:
+// `p %@ 16 == 0` is p's 16-byte alignment, as `%` would be of the address.
+#operator "%@", infix, 20, left
+
+export #inline operator<T> %@ (const T* p, size_t n) -> size_t {
+    return size_t(__ptr_bits(p)) % n;
 }
 
 // clone<T> — return a fresh value-copy of `a`.

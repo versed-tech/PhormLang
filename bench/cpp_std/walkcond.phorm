@@ -35,7 +35,7 @@ function walk_hoisted(omap<int, int>* m) -> size_t {
     OMapIter<int, int> itr = begin(m);
     OMapIter<int, int> stop = end(m);
     while (itr != stop) {
-        walked += size_t(key(itr)) + size_t(*value(itr));
+        walked += size_t(*key(itr)) + size_t(*value(itr));
         advance(&itr);
     }
     return walked;
@@ -46,7 +46,7 @@ function walk_cond(omap<int, int>* m) -> size_t {
     size_t walked = 0;
     OMapIter<int, int> itr = begin(m);
     while (itr != end(m)) {
-        walked += size_t(key(itr)) + size_t(*value(itr));
+        walked += size_t(*key(itr)) + size_t(*value(itr));
         advance(&itr);
     }
     return walked;

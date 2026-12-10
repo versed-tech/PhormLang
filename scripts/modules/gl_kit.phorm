@@ -1133,7 +1133,7 @@ function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
     // declared to return the pointer, so nothing has to cast back.
     if (msg == _WM_NCCREATE) {
         Win32CreateStruct* cs = lp;
-        SetWindowLongPtrW(hWnd, _GWLP_USERDATA, size_t(cs.lpCreateParams));
+        SetWindowLongPtrW(hWnd, _GWLP_USERDATA, bit_cast<size_t>(cs.lpCreateParams));
         WndProcState* born = cs.lpCreateParams;
         // The handle is the slot's live marker, and this is the first moment it
         // is known -- `open` cannot set it, because CreateWindowExW has not
@@ -1241,7 +1241,7 @@ function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
         // The position is packed into lParam as two SIGNED 16-bit halves, and a
         // drag off the left or top edge really does deliver negatives -- masking
         // without sign-extending puts the cursor at 65000 instead of -1.
-        size_t packed = size_t(lp);
+        size_t packed = bit_cast<size_t>(lp);
         st.mouseX = i16(packed & size_t(0xFFFF));
         st.mouseY = i16((packed >> size_t(16)) & size_t(0xFFFF));
         return 0;

@@ -14,6 +14,7 @@ import structs;   // `.{}` struct-init literal
 import macro;     // ergonomic decl.* / fn.* reflection wrappers
 import umap;      // @memoize typed cache
 import testkit;
+import macro_sig_mod;   // signature splices from an imported macro
 
 // ============================================================================
 // #graft + quote, function-call indirection
@@ -251,6 +252,21 @@ function t_top_level_text() -> int {
 }
 
 // ============================================================================
+// Type splices in a function's signature: a parameter's type and the return type, from an
+// imported macro (its quote template comes through the pmod). `$U(a)` with U a number is a
+// conversion, as `i8(a)` is.
+// ============================================================================
+#graft make_sig_fns(parse_type("int"), parse_type("i8"));
+
+function t_signature_splices() -> int {
+    int f = 0;
+    f += eq_i("spliced parameter and return types", sig_add(3, 4), 7);
+    f += eq_i("a spliced return type that differs from the parameter's", sig_convert(300), 44);
+    f += eq_i("a spliced return type alone", sig_zero(), 0);
+    return f;
+}
+
+// ============================================================================
 // TYPE_APPLY + struct-body/name/field-type splices
 // ============================================================================
 function apply_both() -> Syntax {
@@ -369,7 +385,7 @@ function de_display(Syntax decl) -> Syntax {
         string vname = _decl_variant_name(decl, i);
         append(&body, `case {name}::{vname}: return {i}; `);
     }
-    append(&body, `}} return -1; }}`);
+    append(&body, `}} }}`);   // the switch covers every variant
     Syntax fn = parse_stmt(data(&body));
     return quote { $decl; $fn; };
 }
@@ -604,6 +620,7 @@ function main() -> int {
     fails += t_name_splice();
     fails += t_callee_splice();
     fails += t_top_level_text();
+    fails += t_signature_splices();
     fails += t_type_apply_splices();
     fails += t_decorator();
     fails += t_derive_memoize();

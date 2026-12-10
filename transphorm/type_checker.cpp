@@ -7034,6 +7034,11 @@ void TypeChecker::collectSplices(Node& node,
         for (auto& pe : node.functionDecl.paramNameExprs) {
             if (pe) collectSplices(*pe, fills, isList, modes);
         }
+        // The signature's type splices (`-> $T`, `($T a)`).
+        if (node.functionDecl.returnTypeExpr) collectSplices(*node.functionDecl.returnTypeExpr, fills, isList, modes);
+        for (auto& te : node.functionDecl.paramTypeExprs) {
+            if (te) collectSplices(*te, fills, isList, modes);
+        }
         if (node.functionDecl.body) collectSplices(*node.functionDecl.body, fills, isList, modes);
         break;
     case NodeKind::STRUCT_DECL:
@@ -9625,33 +9630,24 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
         return nullptr;
     }
 
-    // POINTER -> INTEGER, at pointer width only.
+    // POINTER -> INTEGER is refused (Marc, 2026-12-09). A numeric cast reads as a conversion
+    // of a value, and of a pointer it silently gave the ADDRESS: `size_t(key(it))` summed
+    // addresses into a checksum where the key was meant. What an address is needed for has
+    // its own spelling: `p %@ n` for alignment, `q -@ p` for the distance between two
+    // pointers, and `bit_cast<size_t>(p)` (memory) where the number itself is the point --
+    // handing a pointer to C as an integer, hashing by identity, tagging.
     //
-    // Reading an address as a number is what alignment checks, pointer
-    // hashing and tagged pointers all need, and a systems language that
-    // cannot express `addr % alignof(T) == 0` forces that code into `#asm`
-    // -- where the compiler can see LESS, not more.
-    //
-    // The REVERSE stays rejected, deliberately. int -> pointer fabricates a
-    // pointer with no provenance, which is what defeats escape analysis and
-    // the runtime's provenance tracking; pointer -> int cannot manufacture
-    // an invalid pointer. Same asymmetry as Rust's strict provenance, where
-    // `ptr.addr()` is free but rebuilding one requires `with_addr`.
-    //
-    // Pointer width ONLY. A narrower target silently truncates an address,
-    // which is the same silent-width-loss class as the alias bugs -- so it
-    // is refused by name rather than allowed to lose the high half.
+    // The REVERSE is refused too, and stays so: int -> pointer fabricates a pointer with no
+    // provenance, which defeats escape analysis and the runtime's provenance tracking (Rust's
+    // strict provenance draws the same line). bit_cast has no reverse for the same reason.
     if (operandType->isPointer() && types.isIntegral(cast.targetType)) {
-        if (cast.targetType->size == sizeof(void*)) {
-            return cast.targetType;
-        }
-        diag.error(Strng("Cannot cast '") + operandType->name.c_str() +
-                       "' to '" + cast.targetType->name.c_str() +
-                       "': an address needs a pointer-width integer (" +
-                       std::to_string(cast.targetType->size * 8).c_str() +
-                       " bits would truncate it). Use 'size_t' for the address, or "
-                       "dereference ('" + cast.targetType->name.c_str() +
-                       "(*p)') for the value it points to.",
+        diag.error(Strng("Cannot cast '") + operandType->name.c_str() + "' to '" +
+                       cast.targetType->name.c_str() +
+                       "': a pointer does not convert to a number. For the value it points to "
+                       "write '" + cast.targetType->name.c_str() + "(*p)'; for its alignment "
+                       "'p %@ n'; for the distance between two pointers 'q -@ p'; for its "
+                       "address as a number 'bit_cast<" + cast.targetType->name.c_str() +
+                       ">(p)' (import memory)",
                    expr.getLocation(), "");
         return nullptr;
     }
@@ -15665,7 +15661,16 @@ void TypeChecker::substituteTypesInStatements(
     ISymbol module) {
     for (size_t i = 0; i < stmts.size(); ) {
         auto& stmt = stmts[i];
-        substituteTypesInNode(*stmt, bindings, module);
+        // The directives first, from the bindings: substituting into an `#if` first walked both
+        // branches, and a nested block there resolved its `#assert`s -- the dead branch's
+        // included, so `#if (is_pointer<T>()) #assert(false, ...)` fired for every T. Only the
+        // directive's own condition is substituted ahead: it may name `T::element_type`.
+        if (stmt->kind == NodeKind::COMPTIME_IF && stmt->comptimeIf.condition)
+            substituteTypesInNode(*stmt->comptimeIf.condition, bindings, module);
+        else if (stmt->kind == NodeKind::COMPTIME_SWITCH && stmt->comptimeSwitch.expr)
+            substituteTypesInNode(*stmt->comptimeSwitch.expr, bindings, module);
+        else if (stmt->kind == NodeKind::ASSERT_DIRECTIVE && stmt->assertDirective.condition)
+            substituteTypesInNode(*stmt->assertDirective.condition, bindings, module);
 
         // #if TYPE == TYPE: prune dead branches for type comparisons.
         // Splice the chosen branch's statements INLINE (transparent
@@ -15688,6 +15693,7 @@ void TypeChecker::substituteTypesInStatements(
             continue;
         }
 
+        substituteTypesInNode(*stmt, bindings, module);
         ++i;
     }
 }

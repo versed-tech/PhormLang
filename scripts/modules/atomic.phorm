@@ -67,13 +67,14 @@
 // ldaxr/stlxr behind a PLATFORM guard and nothing above them changes.
 
 import string;
+import memory;   // %@: an address's alignment
 
 export enum MemoryOrder : u8 { relaxed, acquire, release, acq_rel, seq_cst }
 
 function<T> _atomic_check_aligned(T* addr) -> void {
     #if (#defined(ATOMIC_CHECKED))
         size_t width = sizeof<T>();
-        if ((size_t(addr) % width) != 0) {
+        if ((addr %@ width) != 0) {
             panic(string("atomic op on a misaligned address (not a multiple of ") + to_string(width)
                   + ") -- a lock-prefixed RMW that straddles a cache line tears silently");
         }

@@ -770,6 +770,11 @@ std::unique_ptr<Node> Node::cloneDeclKinds() const {
         for (auto& pe : functionDecl.paramNameExprs) {
             cloned->functionDecl.paramNameExprs.push_back(pe ? pe->clone() : nullptr);
         }
+        cloned->functionDecl.paramTypeExprs.reserve(functionDecl.paramTypeExprs.size());
+        for (auto& te : functionDecl.paramTypeExprs) {
+            cloned->functionDecl.paramTypeExprs.push_back(te ? te->clone() : nullptr);
+        }
+        if (functionDecl.returnTypeExpr) cloned->functionDecl.returnTypeExpr = functionDecl.returnTypeExpr->clone();
         if (functionDecl.nameExpr) cloned->functionDecl.nameExpr = functionDecl.nameExpr->clone();
         return cloned;
     }
@@ -1163,6 +1168,7 @@ void Node::forEachChildSlot(const std::function<void(std::unique_ptr<Node>&)>& f
     case NodeKind::BLOCK: many(block.statements); return;
     case NodeKind::FUNCTION_DECL:
         one(functionDecl.body); many(functionDecl.paramNameExprs); one(functionDecl.nameExpr);
+        many(functionDecl.paramTypeExprs); one(functionDecl.returnTypeExpr);
         return;
     case NodeKind::STRUCT_DECL: many(structDecl.fieldDecls); one(structDecl.nameExpr); return;
     case NodeKind::RETURN_STMT: case NodeKind::CALLER_RETURN_STMT: one(returnStmt.value); return;

@@ -653,6 +653,12 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
         for (const auto& pe : functionDecl.paramNameExprs) {
             writeNode(buf, pe.get(), ctx);
         }
+        // Type splices in the signature, likewise.
+        writeNode(buf, functionDecl.returnTypeExpr.get(), ctx);
+        writeU32(buf, static_cast<uint32_t>(functionDecl.paramTypeExprs.size()));
+        for (const auto& te : functionDecl.paramTypeExprs) {
+            writeNode(buf, te.get(), ctx);
+        }
         break;
     case NodeKind::EXTERN_DECL:
         writeSym(buf, externDecl.name, ctx);
@@ -1196,6 +1202,13 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         for (uint32_t i = 0; i < pec; ++i) {
             paramNameExprs.push_back(readNode(d, o, sz, ctx));
         }
+        auto returnTypeExpr = readNode(d, o, sz, ctx);
+        uint32_t ptc = readU32(d, o, sz);
+        std::vector<std::unique_ptr<Node>> paramTypeExprs;
+        paramTypeExprs.reserve(ptc);
+        for (uint32_t i = 0; i < ptc; ++i) {
+            paramTypeExprs.push_back(readNode(d, o, sz, ctx));
+        }
         if (isOperator) {
             result = makeOperatorDecl(name, type, std::move(paramNames), std::move(body), fixity);
         } else {
@@ -1213,6 +1226,10 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
         bool anyPe = false;
         for (const auto& pe : paramNameExprs) { if (pe) { anyPe = true; break; } }
         if (anyPe) result->functionDecl.paramNameExprs = std::move(paramNameExprs);
+        if (returnTypeExpr) result->functionDecl.returnTypeExpr = std::move(returnTypeExpr);
+        bool anyTe = false;
+        for (const auto& te : paramTypeExprs) { if (te) { anyTe = true; break; } }
+        if (anyTe) result->functionDecl.paramTypeExprs = std::move(paramTypeExprs);
         break;
     }
     case NodeKind::EXTERN_DECL: {

@@ -547,8 +547,8 @@ TEST_CASE("Callables: a loop binding is not passed as u8*", "[callables][foreach
 // A conversion of a container-for binding converts the ELEMENT, as every other value use of the
 // binding reads it. The binding is a cursor (`const int*` here), and the cast took it for
 // POINTER -> INTEGER: `i64(v)` was the element's ADDRESS (sums of ~2.8e14 for [1, 2]), and the
-// narrowing and float conversions were refused as address truncations. A real pointer variable
-// still converts to its address.
+// narrowing and float conversions were refused as address truncations. A real pointer's address
+// is `bit_cast<size_t>(p)` (a numeric cast of a pointer is refused).
 TEST_CASE("Callables: a cast of a loop binding converts the element", "[callables][foreach]") {
     Runtime rt;
     auto r = rt.run(R"PH(
@@ -582,7 +582,7 @@ TEST_CASE("Callables: a cast of a loop binding converts the element", "[callable
             if (d != u8(3)) { return 4; }
             if (e != 3.0) { return 5; }
             if (g != -1) { return 6; }
-            if (size_t(p) < size_t(4096)) { return 7; }
+            if (bit_cast<size_t>(p) < size_t(4096)) { return 7; }
             return 0;
         }
     )PH", g_testOptLevel);

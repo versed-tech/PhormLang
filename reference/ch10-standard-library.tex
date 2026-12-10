@@ -1699,6 +1699,36 @@ if (len(completions) > 0) {
 
 \section{Utility Intrinsics}
 
+\subsection{bit\_cast and \%@}
+
+The \texttt{memory} module reinterprets a value's bits, each case one register move:
+
+\begin{lstlisting}
+function<T, S> bit_cast(S v) -> T;
+\end{lstlisting}
+
+\begin{itemize}
+    \item a \texttt{double}'s bits as a \texttt{u64} or \texttt{i64}, a \texttt{float}'s
+    as a \texttt{u32}, \texttt{i32} or \texttt{int}, and the reverse of each;
+    \item a pointer's bits, its address, as a \texttt{u64}, \texttt{i64} or
+    \texttt{size\_t}. This is the one way to an address as a number (a numeric cast of
+    a pointer is refused), for handing a pointer to a C API as an integer, hashing by
+    identity or tagging. There is no reverse: an integer never becomes a pointer.
+\end{itemize}
+
+Any other pair is a compile-time error naming what each source converts to.
+
+\texttt{p \%@ n} is a pointer's address modulo \texttt{n}, at the precedence of
+\texttt{\%}: \texttt{p \%@ 16 == 0} tests 16-byte alignment.
+
+\begin{lstlisting}
+import memory;
+
+u64 bits = bit_cast<u64>(1.0);           // 0x3FF0000000000000
+size_t addr = bit_cast<size_t>(buf);     // the address, for a C API
+bool aligned = buf %@ 32 == 0;
+\end{lstlisting}
+
 \subsection{clone}
 
 The \texttt{clone()} function is a generic function (from the \texttt{memory} module) that creates a deep

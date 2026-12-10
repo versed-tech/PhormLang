@@ -7946,7 +7946,7 @@ function _teddy_next(u8* tbl, u8* offs, char* input, size_t n, TeddyScan* sc) ->
                 VZEROUPPER;
             }
 #endif
-            size_t delta = stop - size_t(start);
+            size_t delta = stop - bit_cast<size_t>(start);   // stop: an address, from the asm
             if (mask == 0) {
                 sc.pos += delta;                 // past the last full chunk: the tail
             } else {

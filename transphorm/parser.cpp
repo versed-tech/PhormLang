@@ -3519,7 +3519,10 @@ TypeInfo::Signature Parser::parseTypes(std::vector<ISymbol>* names, bool* outVar
                 break;
             }
 
+            pendingTypeExpr_.reset();
             TypeInfo::ConstPointer paramType = parseType();
+            // A spliced type (`$T a`) leaves its carrier: kept beside the parameter.
+            if (quoteDepth_ > 0) pendingParamTypeSplices_.push_back(std::move(pendingTypeExpr_));
 
             // 'auto' is not allowed in function signatures
             if (!paramType) {
@@ -3564,7 +3567,9 @@ TypeInfo::Signature Parser::parseTypes(std::vector<ISymbol>* names, bool* outVar
         if (!expectPunct(")")) return {};
     }
 
+    pendingTypeExpr_.reset();
     TypeInfo::ConstPointer returnType = parseReturnType();
+    if (quoteDepth_ > 0) pendingReturnTypeSplice_ = std::move(pendingTypeExpr_);
 
     // 'auto' is not allowed as return type in function signatures
     if (!returnType) {
@@ -3600,7 +3605,17 @@ FunctionPreamble Parser::parseFunctionPreamble(const char* kindName) {
         advance();
     }
     pendingParamNameSplices_.clear();
+    pendingParamTypeSplices_.clear();
+    pendingReturnTypeSplice_.reset();
     preamble.params = parseTypes(&preamble.paramNames);  // parseTypes fills paramNames
+    // The signature's type splices, attached only when there is one.
+    bool anyTypeSplice = false;
+    for (auto& s : pendingParamTypeSplices_) {
+        if (s) { anyTypeSplice = true; break; }
+    }
+    if (anyTypeSplice) preamble.paramTypeExprs = std::move(pendingParamTypeSplices_);
+    pendingParamTypeSplices_.clear();
+    preamble.returnTypeExpr = std::move(pendingReturnTypeSplice_);
     // Move any collected per-param name splices onto the preamble.
     // Only attach if at least one entry is non-null (avoids
     // allocating an aligned-but-all-nullptr vector for the common
@@ -3731,6 +3746,8 @@ std::unique_ptr<Node> Parser::parseFunctionDecl() {
     if (!preamble.paramNameExprs.empty()) {
         node->functionDecl.paramNameExprs = std::move(preamble.paramNameExprs);
     }
+    node->functionDecl.paramTypeExprs = std::move(preamble.paramTypeExprs);
+    node->functionDecl.returnTypeExpr = std::move(preamble.returnTypeExpr);
 
     // Generic-template constructor registration. If this is a
     // `function<T,…> BaseName(…) -> BaseName<…>` declaration whose return

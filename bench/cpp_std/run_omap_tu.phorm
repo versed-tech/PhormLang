@@ -79,7 +79,7 @@ function main(int argc, char** argv) -> int {
         OMapIter<int, int> itr = begin(m);
         OMapIter<int, int> stop = end(m);
         while (itr != stop) {
-            walked += size_t(key(itr)) + size_t(*value(itr));
+            walked += size_t(*key(itr)) + size_t(*value(itr));
             advance(&itr);
         }
     }
@@ -90,7 +90,7 @@ function main(int argc, char** argv) -> int {
     for 0..n_walk_cond : it {
         auto itr = begin(m);
         while (itr != end(m)) {
-            walked_c += size_t(key(itr)) + size_t(*value(itr));
+            walked_c += size_t(*key(itr)) + size_t(*value(itr));
             advance(&itr);
         }
     }
@@ -108,7 +108,7 @@ function main(int argc, char** argv) -> int {
         // `for (auto itr = ...)` fails with "Expected identifier in for loop init".
         OMapIter<int, int> stop_f = end(m);
         for (OMapIter<int, int> itr = begin(m); itr != stop_f; advance(&itr)) {
-            walked_f += size_t(key(itr)) + size_t(*value(itr));
+            walked_f += size_t(*key(itr)) + size_t(*value(itr));
         }
     }
     double usE = timer_elapsed_us(t4);
@@ -117,7 +117,7 @@ function main(int argc, char** argv) -> int {
     auto t5 = timer_start();
     for 0..n_walk_for_cond : it {
         for (OMapIter<int, int> itr = begin(m); itr != end(m); advance(&itr)) {
-            walked_fc += size_t(key(itr)) + size_t(*value(itr));
+            walked_fc += size_t(*key(itr)) + size_t(*value(itr));
         }
     }
     double usF = timer_elapsed_us(t5);

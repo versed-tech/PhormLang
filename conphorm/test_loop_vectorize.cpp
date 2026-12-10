@@ -6621,9 +6621,10 @@ TEST_CASE("SLP: stored values read from a physical register stay their own lanes
 // addresses rather than reading through them, so a stale slot is a wrong value, not a fault.
 TEST_CASE("SLP: a call's stack-argument store does not move past the call", "[vec][loopvec][slp]") {
     const std::string src = R"(
+        import memory;
         #noinline function sink12(i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6, i64 a7, i64 a8, i64 a9,
                                   const double* p10, const double* p11) -> u64 {
-            return u64(p10) + 3 * u64(p11);
+            return bit_cast<u64>(p10) + 3 * bit_cast<u64>(p11);
         }
         #noinline function two_calls(const double* base, i64 n, i64 i, i64 j) -> u64 {
             u64 s = sink12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, base, base +@ (i * n + j));
@@ -6632,8 +6633,8 @@ TEST_CASE("SLP: a call's stack-argument store does not move past the call", "[ve
         }
         function main() -> int {
             double<64> m;
-            const u64 b = u64(&m[0]);
-            const u64 at = u64(&m[19]);
+            const u64 b = bit_cast<u64>(&m[0]);
+            const u64 at = bit_cast<u64>(&m[19]);
             return two_calls(&m[0], 8, 2, 3) == (b + 3 * at) + (at + 3 * b) ? 0 : 1;
         }
     )";

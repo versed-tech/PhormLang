@@ -240,3 +240,69 @@ function main() -> int {
     REQUIRE(r.value.has_value());
     CHECK(r.output == "3 3 3\n");
 }
+
+// ---- a pointer is not a number (Marc, 2026-12-09) ----
+//
+// A numeric cast of a pointer is refused, naming what each use has instead: `T(*p)` for the
+// value, `p %@ n` for alignment, `q -@ p` for a distance, `bit_cast<size_t>(p)` for the address.
+// It read as a conversion and silently gave the address: `size_t(key(it))` summed addresses.
+TEST_CASE("Pointer casts: a numeric cast of a pointer is refused", "[casts][pointer]") {
+    const std::string all = diagnosticsOf(R"(
+function main() -> int {
+    int x = 1;
+    int* p = &x;
+    size_t a = size_t(p);
+    return 0;
+}
+)");
+    CHECK(diagnosticsHave(all, "a pointer does not convert to a number"));
+    CHECK(diagnosticsHave(all, "bit_cast<size_t>(p)"));
+}
+
+TEST_CASE("Pointer casts: bit_cast, %@ and -@ say what the address is for", "[casts][pointer]") {
+    Runtime rt;
+    RunResult r = runCaptured(rt, R"(
+import std;
+function main() -> int {
+    int<4> b;
+    int* p = &b[0];
+    print(`{bit_cast<size_t>(p) != 0} {(p +@ 3) -@ p} {p %@ 4} {(p +@ 1) %@ 4}`);
+    return 0;
+}
+)", g_testOptLevel);
+    REQUIRE(r.value.has_value());
+    CHECK(r.output == "true 3 0 0\n");
+}
+
+TEST_CASE("Pointer casts: bit_cast has no reverse", "[casts][pointer]") {
+    const std::string all = diagnosticsOf(R"(
+import memory;
+function main() -> int { int* q = bit_cast<int*>(u64(5)); return 0; }
+)");
+    CHECK(diagnosticsHave(all, "does not become a pointer"));
+}
+
+// An `#assert` in the branch of a body `#if` a specialization does not take is not evaluated.
+// Substitution walked both branches before the `#if` was resolved, so it fired for every T.
+// The condition itself is substituted first: it may name `T::element_type`.
+TEST_CASE("Comptime: an #assert in an #if branch not taken does not fire", "[comptime][generics]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+function<T> guard(T v) -> int {
+    #if (is_pointer<T>())
+        #assert(false, "a pointer");
+    #endif
+    return 5;
+}
+function<T> elem_is_ptr(T arr) -> int {
+    #if (is_pointer<T::element_type>()) return 1; #else return 0; #endif
+}
+function main() -> int {
+    int x = 3;
+    int*<2> ps;
+    return guard(x) * 10 + elem_is_ptr(ps);
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 51);
+}

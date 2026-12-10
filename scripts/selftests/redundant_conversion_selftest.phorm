@@ -46,7 +46,7 @@ function run(int n, i64 m, int* ip, size_t sz, int a, int b) -> i64 {
     u8* bp = u8*(ip);
     i64 p = i64(a) * b;
     u8 t = u8(1001);
-    size_t addr = size_t(ip);
+    size_t addr = sz;
     int nn = int(sz);
     auto d = i64(0);
     double q = double(n) / 2;
@@ -133,7 +133,7 @@ function main() -> int {
     fails += ok("`GB<int> g = GB(n)`, at the constructor's name",
                 contains(r.err, "redundant_conversion.phorm:45:45"));
     fails += ok(`the seventeen, and no other ({r.err})`, contains(r.err, "17 warnings generated."));
-    fails += ok("not `i64(a) * b`, `u8(1001)`, `size_t(ip)`, `int(sz)`, `auto d = i64(0)`, `double(n) / 2`",
+    fails += ok("not `i64(a) * b`, `u8(1001)`, `int(sz)`, `auto d = i64(0)`, `double(n) / 2`",
                 !warned_at(&r, 11) && !warned_at(&r, 12) && !warned_at(&r, 13) && !warned_at(&r, 14) &&
                 !warned_at(&r, 15) && !warned_at(&r, 16));
     fails += ok("not the generic's `T(v)`", !warned_at(&r, 1));

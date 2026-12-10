@@ -72,6 +72,10 @@ struct FunctionPreamble {
     // outside quote bodies). Caller hands this off to
     // FunctionDeclData.paramNameExprs.
     std::vector<std::unique_ptr<Node>> paramNameExprs;
+    // Type-position splices in the signature (FunctionDeclData.paramTypeExprs /
+    // returnTypeExpr): parallel to paramNames, empty when no parameter type is spliced.
+    std::vector<std::unique_ptr<Node>> paramTypeExprs;
+    std::unique_ptr<Node> returnTypeExpr;
 };
 
 // Where a speculative parse began, all of it: the lexer, and the current AND previous tokens.
@@ -130,6 +134,10 @@ public:
     // Caller is responsible for clearing before each parseTypes that
     // it intends to read from. Default-empty between uses.
     std::vector<std::unique_ptr<Node>> pendingParamNameSplices_;
+    // The same for the signature's type splices: one carrier per parameter (nullptr for a type
+    // written plainly) and the return type's, inside a quote body.
+    std::vector<std::unique_ptr<Node>> pendingParamTypeSplices_;
+    std::unique_ptr<Node> pendingReturnTypeSplice_;
 
     // Type-position `#graft <expr>` support. When parseType encounters
     // `#graft`, it registers a forward-declared struct under

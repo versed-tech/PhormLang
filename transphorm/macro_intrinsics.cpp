@@ -819,10 +819,25 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
         break;
     case NodeKind::CALL:
         fillHolesInPlace(node->call.callee, fills);
-        // `$T(args)` with a type spliced in is that type's constructor call, built as the
-        // parser builds one for a type it knows (parseConstructorCall): the type travels as
+        // `$T(args)` with a type spliced in is what `T(args)` is for a type the parser knows: a
+        // conversion of one value to a type that is not a struct (`$U(a)` with U a double),
+        // else that type's constructor call (parseConstructorCall), the type travelling as
         // itself, so a name that two visible modules share (a script's `.Time` beside
         // datetime's) is never looked up again.
+        if (node->call.callee && node->call.callee->kind == NodeKind::TYPE_REF &&
+            node->call.callee->typeRef.type &&
+            node->call.callee->typeRef.type->unwrap()->kind != TypeInfo::Kind::STRUCT &&
+            node->call.args.size() == 1) {
+            TypeInfo::ConstPointer type = node->call.callee->typeRef.type;
+            const int line = node->line;
+            const int column = node->column;
+            std::unique_ptr<Node> operand = std::move(node->call.args[0]);
+            fillHolesInPlace(operand, fills);
+            node = Node::makeCastExpr(type, std::move(operand));
+            node->line = line;
+            node->column = column;
+            break;
+        }
         if (node->call.callee && node->call.callee->kind == NodeKind::TYPE_REF) {
             TypeInfo::ConstPointer type = node->call.callee->typeRef.type;
             auto callee = Node::makeIdentifier(CallableRegistry::extractBaseTypeName(type));
@@ -908,6 +923,29 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
             if (!resolved || resolved->kind != NodeKind::IDENTIFIER) continue;
             node->functionDecl.paramNames[i] = resolved->identifier.name;
             pe.reset();
+        }
+        // Type splices in the signature: each resolved carrier replaces its placeholder, and the
+        // function's type is the signature registered again. Slot 0 is the return type, slot
+        // i + 1 parameter i.
+        if ((node->functionDecl.returnTypeExpr || !node->functionDecl.paramTypeExprs.empty()) &&
+            node->functionDecl.type && g_comptimeCtx) {
+            TypeInfo::Signature sig = node->functionDecl.type->fields.types;
+            bool changed = false;
+            auto fillSlot = [&](std::unique_ptr<Node>& carrier, size_t slot) {
+                if (!carrier || slot >= sig.size()) return;
+                auto resolved = resolveTypeExpr(carrier.get(), fills);
+                if (!resolved) return;
+                sig[slot] = resolved;
+                carrier.reset();
+                changed = true;
+            };
+            fillSlot(node->functionDecl.returnTypeExpr, 0);
+            for (size_t i = 0; i < node->functionDecl.paramTypeExprs.size(); ++i)
+                fillSlot(node->functionDecl.paramTypeExprs[i], i + 1);
+            if (changed) node->functionDecl.type = g_comptimeCtx->types.registerFunctionPointer(sig);
+            bool anyLeft = false;
+            for (const auto& te : node->functionDecl.paramTypeExprs) anyLeft = anyLeft || te;
+            if (!anyLeft) node->functionDecl.paramTypeExprs.clear();
         }
         fillHolesInPlace(node->functionDecl.body, fills);
         break;

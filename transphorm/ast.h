@@ -644,6 +644,12 @@ struct FunctionDeclData {
     // clearing the entry. Vector is either empty or has the same
     // length as paramNames; empty means no splices anywhere.
     std::vector<std::unique_ptr<Node>> paramNameExprs;
+    // Type-position splices in the signature (`function f($T a) -> $T`), the carriers
+    // VAR_DECL.typeExpr has: the signature holds the placeholder type there until
+    // `fillHolesInPlace` resolves the carrier and rebuilds `type`. paramTypeExprs is empty or
+    // parallel to paramNames (nullptr where the parameter's type is written plainly).
+    std::vector<std::unique_ptr<Node>> paramTypeExprs;
+    std::unique_ptr<Node> returnTypeExpr;
     std::unique_ptr<Node> body;  // Block
 
     // Operator-specific fields (only valid when isOperator is true)
