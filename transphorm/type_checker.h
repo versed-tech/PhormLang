@@ -1062,6 +1062,9 @@ public:
     // checkStructDecl runs once in registration and again as a statement, and a length that
     // does not fold is reported once.
     std::unordered_set<const Node*> structBufferLengthsChecked_;
+    // Auto globals with a literal-only initializer, deduced in registerDeclarations, so a
+    // later declaration sees their type; the statement pass does not check them again.
+    std::unordered_set<const Node*> globalsCheckedEarly_;
     void processPendingCtorDtorSpecializations();
 
     // An `#inline` callee whose body returns through `#return_type` (`!` does: it returns the
@@ -1650,6 +1653,9 @@ public:
     // unresolved name silently produced a zero-element buffer. Same evaluator
     // underneath; only the strictness differs, and they are named apart so a caller
     // cannot pick the wrong one by accident.
+    // Each untyped `len(NAME)` operand in `e` given NAME's type in this scope, when that is a
+    // concrete buffer: an `auto` global's type exists only once the checker has reached it.
+    void bindScopeBufferLens(Node& e);
     std::pair<bool, int64_t> foldComptimeConstant(
         const Node& expr,
         const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);

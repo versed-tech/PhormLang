@@ -1720,6 +1720,12 @@ void TypeRegistry::finalizeStruct(TypeInfo::ConstPointer type, TypeInfo::Fields 
         }
     }
 
+    // THESE FIELDS SUPERSEDE ANY STILL DEFERRED. A struct first finalized with a field it
+    // could not size (`int<len(TABLE)>` before TABLE's type is known) waits in deferredTypes_
+    // holding THOSE fields, and finalizeDeferredTypes replays them: without dropping the entry,
+    // the replay put back the unsized field after the type checker had re-finalized it sized.
+    std::erase_if(deferredTypes_, [mut](const DeferredType& d) { return !d.isEnum && d.type == mut; });
+
     if (hasIncompleteField) {
         mut->fields = std::move(fields);
         DeferredType dt;

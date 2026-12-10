@@ -526,7 +526,8 @@ public:
     // neither, leaving a plain name to the caller; null with `bad` set after reporting a `$`
     // no identifier follows. `position` ends that message's "at ...".
     std::unique_ptr<Node> parseNameSplice(const std::string& position, bool& bad);
-    std::unique_ptr<Node> parseVarDecl(TypeInfo::ConstPointer preType, const ISymbol* preName);
+    // constAuto: `const auto` -- no written type to carry the const, so the declaration does.
+    std::unique_ptr<Node> parseVarDecl(TypeInfo::ConstPointer preType, const ISymbol* preName, bool constAuto);
     std::unique_ptr<Node> parseVarDeclNamedBy(TypeInfo::ConstPointer type, std::unique_ptr<Node> nameSplice);
     // Dispatch from parseStatementBody after a type has been parsed: consume
     // either an IDENT name or `$ident` (the latter only inside a quote body

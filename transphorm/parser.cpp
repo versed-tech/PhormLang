@@ -3236,7 +3236,7 @@ std::unique_ptr<Node> Parser::parseExpression(int minPrecedence) {
     return left;
 }
 
-std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const ISymbol* preName) {
+std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const ISymbol* preName, bool constAuto) {
     // Use pre-parsed type/name if provided, otherwise parse them
     // If preName is provided, the type and name are already parsed (preType can be nullptr for auto)
     // If preName is NOT provided, parse both type and name from scratch
@@ -3278,7 +3278,7 @@ std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const
             return nullptr;
         }
         rejectBuiltinTypeName(declName, at, "variable");
-        auto vd = Node::makeVarDecl(type, std::move(declName), type ? type->isConst() : false, std::move(init));
+        auto vd = Node::makeVarDecl(type, std::move(declName), type ? type->isConst() : constAuto, std::move(init));
         vd->varDecl.noInit = noInit;
         vd->varDecl.scopeSet = currentScopeSet();   // hygiene
         setLoc(vd, at);
@@ -3337,7 +3337,7 @@ std::unique_ptr<Node> Parser::parseVarDeclAfterType(TypeInfo::ConstPointer type)
     if (current.type == Token::Type::IDENTIFIER) {
         ISymbol name = current.lexeme;
         advance();
-        return parseVarDecl(type, &name);
+        return parseVarDecl(type, &name, false);
     }
     // `$name`, or `#name` -- the IdentName string splice, whose fill must be a `char*`
     // (or string-as-char*) whose value becomes the var's identifier at apply-time.
@@ -3352,7 +3352,7 @@ std::unique_ptr<Node> Parser::parseVarDeclAfterType(TypeInfo::ConstPointer type)
 // attached as its nameExpr for apply-time to fill.
 std::unique_ptr<Node> Parser::parseVarDeclNamedBy(TypeInfo::ConstPointer type, std::unique_ptr<Node> nameSplice) {
     ISymbol placeholder = sym::SPLICE_NAME;
-    auto vd = parseVarDecl(type, &placeholder);
+    auto vd = parseVarDecl(type, &placeholder, false);
     if (vd && vd->kind == NodeKind::VAR_DECL) {
         vd->varDecl.nameExpr = std::move(nameSplice);
     }
@@ -6601,6 +6601,16 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
     // VarDecl: type identifier [= expr];
     // We use lookahead: if we see type-name or "auto" followed by identifier, it's a declaration
 
+    // `const auto`: the const goes on the declaration, since no type is written to carry it
+    // (parseType reads `const` as part of a type and then wants a type name, not `auto`).
+    bool constAuto = false;
+    if (current.isKeyword(sym::KW_CONST)) {
+        const ParserCheckpoint sv = checkpoint();
+        advance();
+        if (current.isKeyword(sym::KW_AUTO)) constAuto = true;
+        else rewind(sv);
+    }
+
     // Check for "auto" keyword specifically (it's a keyword, not an identifier)
     if (current.lexeme == sym::KW_AUTO && current.isKeyword(sym::KW_AUTO)) {
         // Definitely a VarDecl with auto type
@@ -6620,7 +6630,7 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
         // type (the comprehension desugar's `auto __comp_result;`). The type
         // checker enforces "auto needs an initializer or a type-providing
         // context" (checkVarDecl / checkBlockExpr), where that context is known.
-        return parseVarDecl(nullptr, &name);
+        return parseVarDecl(nullptr, &name, constAuto);
     }
 
     bool isTypeName = currentStartsType();
@@ -6710,7 +6720,7 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
                     if (type && current.type == Token::Type::IDENTIFIER) {
                         ISymbol name = current.lexeme;
                         advance();
-                        return parseVarDecl(type, &name);
+                        return parseVarDecl(type, &name, false);
                     }
                     // Shouldn't happen — we verified the type exists
                     rewind(saved);
@@ -6728,7 +6738,7 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
         if (current.type == Token::Type::IDENTIFIER) {
             ISymbol name = current.lexeme;
             advance();
-            return parseVarDecl(type, &name);
+            return parseVarDecl(type, &name, false);
         }
         reportError("Expected variable name after function_ptr type");
         return makeErrorAt(current);
@@ -6765,7 +6775,7 @@ std::unique_ptr<Node> Parser::tryParseCoroutineOrActor() {
             if (current.type == Token::Type::IDENTIFIER) {
                 ISymbol name = current.lexeme;
                 advance();
-                return parseVarDecl(type, &name);
+                return parseVarDecl(type, &name, false);
             }
             reportError("Expected variable name after coroutine<T> type");
             return makeErrorAt(savedToken);
@@ -6798,7 +6808,7 @@ std::unique_ptr<Node> Parser::tryParseCoroutineOrActor() {
             if (current.type == Token::Type::IDENTIFIER) {
                 ISymbol name = current.lexeme;
                 advance();
-                return parseVarDecl(type, &name);
+                return parseVarDecl(type, &name, false);
             }
             // Not a valid variable declaration
             reportError("Expected variable name after actor<T> type");

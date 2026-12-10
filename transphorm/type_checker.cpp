@@ -4745,6 +4745,26 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
 }
 
 // Helper to register declarations from a statement (handles BLOCK nodes for 'from' blocks)
+// Whether `e` is made of literals alone -- numbers, characters, strings, null, and buffer and
+// struct literals of those -- so its type depends on no declaration.
+static bool literalOnly(const Node& e) {
+    switch (e.kind) {
+        case NodeKind::LITERAL:
+        case NodeKind::CHAR_LITERAL:
+        case NodeKind::STRING_LITERAL:
+        case NodeKind::NULL_LITERAL:
+            return true;
+        case NodeKind::BUFFER_LITERAL:
+        case NodeKind::STRUCT_LITERAL: {
+            bool all = true;
+            e.forEachChild([&all](const Node& c) { if (!literalOnly(c)) all = false; });
+            return all;
+        }
+        default:
+            return false;
+    }
+}
+
 void TypeChecker::registerDeclarations(Node& stmt) {
     compile_timing::TcScope _tc(compile_timing::TcPhase::Register);
     // The whole non-function-decl path (struct/enum/coroutine/actor/using/...) as one bucket, so
@@ -4839,8 +4859,15 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         auto& gv = stmt.globalVarDecl;
         if (gv.typeInfo) {
             declare(gv.name, globalUseType(gv.typeInfo, gv.isConst));
+        } else if (gv.init && literalOnly(*gv.init)) {
+            // An auto global whose initializer is only literals has a type that depends on
+            // nothing declared after it, so it is deduced and declared HERE, in order: a later
+            // declaration sees it -- a struct field sized `int<len(TABLE)>`, which this pass
+            // lays out. Any other auto global waits for checkGlobalVarDecl, when every
+            // function is known.
+            checkGlobalVarDecl(stmt);
+            globalsCheckedEarly_.insert(&stmt);
         }
-        // If type is nullptr (auto), it will be inferred during checkGlobalVarDecl()
     }
     else if (stmt.kind == NodeKind::IMPORT_DECL) {
         // Process imports early so their symbols are available
@@ -7331,6 +7358,9 @@ void TypeChecker::checkVarDecl(Node& decl) {
         // tree would be a cursor that cannot advance, and `auto x = c` over a `const double`
         // could not be assigned.
         type = copiedType(type);
+        // `const auto`: the copy, made const (the parser marks the declaration; no type was
+        // written to carry it).
+        if (decl.varDecl.isConst) type = types.registerConst(type);
         decl.varDecl.typeInfo = type;
         decl.varDecl.typeDeduced = true;
     }
@@ -7573,10 +7603,11 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
         // __phorm_init for everything else (function calls, etc.)
     }
 
-    // Note: Global was already declared in registerDeclarations(), but if type was
-    // nullptr (auto), we need to update the declaration with the inferred type
-    if (!decl.globalVarDecl.typeInfo && type) {
-        // Re-declare with inferred type
+    // registerDeclarations() declared every global with a written type; an auto one is
+    // declared here, now its type is known. By `deduced`, not by a null typeInfo: the
+    // deduction above already stored the type in the node, so a null test never fired and
+    // an auto global was declared nowhere ("Undefined variable" at its first use).
+    if (deduced) {
         declare(decl.globalVarDecl.name, globalUseType(type, decl.globalVarDecl.isConst));
     }
 }
@@ -7603,8 +7634,11 @@ void TypeChecker::checkStructDecl(const Node& sd) {
         if (!lengthsUnchecked) continue;
         TypeInfo::ConstPointer fieldType = fd->fieldDecl.typeInfo;
         std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
-        resolveDeferredBufferSize(fieldType, noBindings, /*lastChance=*/true, fd->fieldDecl.name,
-                                  fd->getLocation());
+        // A length that folds only now (`int<len(TABLE)>` of an auto global, typed in this
+        // pass) is written back, and the re-finalize below lays the struct out with it.
+        if (resolveDeferredBufferSize(fieldType, noBindings, /*lastChance=*/true, fd->fieldDecl.name,
+                                      fd->getLocation()))
+            fd->fieldDecl.typeInfo = fieldType;
     }
 
     // Re-finalize the struct's flat field table if any
@@ -15184,7 +15218,8 @@ void TypeChecker::checkStmt(Node& stmt) {
         // Already handled in first pass during check()
         break;
     case NodeKind::GLOBAL_VAR_DECL:
-        checkGlobalVarDecl(stmt);
+        // One the registration pass deduced (a literal-only auto) is checked already.
+        if (!globalsCheckedEarly_.count(&stmt)) checkGlobalVarDecl(stmt);
         break;
     case NodeKind::ACTOR_FUNCTION_DECL:
         checkActorFunctionDecl(stmt);
@@ -16092,11 +16127,27 @@ std::pair<bool, int64_t> TypeChecker::evalComptimeExpr(
     return ComptimeCondEval(callables, diag, visibleFn()).evalExpr(expr, bindings);
 }
 
+void TypeChecker::bindScopeBufferLens(Node& e) {
+    if (e.kind == NodeKind::CALL && e.call.callee && e.call.callee->kind == NodeKind::IDENTIFIER &&
+        e.call.callee->identifier.name == ISYM("len") && e.call.args.size() == 1 && e.call.args[0] &&
+        e.call.args[0]->kind == NodeKind::IDENTIFIER && !e.call.args[0]->identifier.inferredType) {
+        Node& operand = *e.call.args[0];
+        const TypeInfo::ConstPointer t = lookup(operand.identifier.name, &operand);
+        if (CompileContext::concreteBuffer(t)) operand.identifier.inferredType = t;
+        return;
+    }
+    e.forEachChildSlot([this](std::unique_ptr<Node>& c) { if (c) bindScopeBufferLens(*c); });
+}
+
 std::pair<bool, int64_t> TypeChecker::foldComptimeConstant(
     const Node& expr,
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     int64_t val = 0;
-    if (!ComptimeCondEval::foldConstant(callables, diag, visibleFn(), expr, bindings, val)) return {false, 0};
+    // The parser typed every buffer it could name (bindNamedConstants); an `auto` global's
+    // length (`int<len(TABLE)>`) needs the type the checker deduced, so a copy carries it.
+    std::unique_ptr<Node> scoped = expr.clone();
+    bindScopeBufferLens(*scoped);
+    if (!ComptimeCondEval::foldConstant(callables, diag, visibleFn(), *scoped, bindings, val)) return {false, 0};
     return {true, val};
 }
 
@@ -16120,7 +16171,8 @@ bool TypeChecker::resolveDeferredBufferSize(
     diag.error(Strng("Buffer size for '") + declName.c_str() +
                "' is not a compile-time constant. A buffer length must fold to a "
                "constant; a name is resolved when it is a generic value "
-               "parameter in scope or a const global of integer type.", loc, "");
+               "parameter in scope or a const global of integer type, and len() of "
+               "a const buffer global declared above it.", loc, "");
     return false;
 }
 

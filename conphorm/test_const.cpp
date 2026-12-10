@@ -1230,3 +1230,70 @@ TEST_CASE("Const - const int[] is a const Array<int>", "[const][typecheck]") {
     REQUIRE(rt.diag.hasErrors());
     REQUIRE(rt.diag.hasError("argument types (array.const Array<int>, int)"));
 }
+
+// `const auto`: the deduced type, made const. It did not parse in a function (parseType read
+// `const` and wanted a type name), and the const of a global one had nothing to carry it.
+TEST_CASE("Const - a const auto local is const", "[const][typecheck]") {
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        function main() -> int { const auto k = 7; k = 9; return k; }
+    )");
+    REQUIRE(rt.diag.hasErrors());
+    REQUIRE(rt.diag.hasError("Cannot assign to const variable"));
+}
+
+TEST_CASE("Const - a const auto global is const", "[const][typecheck]") {
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        const auto K = 7;
+        function main() -> int { K = 9; return K; }
+    )");
+    REQUIRE(rt.diag.hasErrors());
+    REQUIRE(rt.diag.hasError("Cannot assign to const variable"));
+}
+
+// An auto global was declared nowhere: its deduction stored the type in the node before the
+// test meant to declare it ran, so the first use was "Undefined variable".
+TEST_CASE("Const - an auto global is declared, from a literal or a call", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        function five() -> int { return 5; }
+        auto SEVEN = 7;
+        const auto FIVE = five();
+        function main() -> int { SEVEN = SEVEN + 1; return SEVEN + FIVE - 13; }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// A table written once, as an auto buffer of struct literals, and a struct sized by its length.
+// Three things had to change: the literal-only auto global is deduced as it is registered (so a
+// struct below it sees its type), the struct field's last-chance fold is written back (it only
+// reported), and the registry drops the struct's stale deferred entry (whose replay put the
+// unsized field back).
+TEST_CASE("Const - a struct field sized by len() of a const auto table", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        struct Verdict { const char* name; bool passes; }
+        const auto VERDICTS = [Verdict{"OK", true}, Verdict{"FAILED", false}, Verdict{"other", false}];
+        struct Tally { int<len(VERDICTS)> by; }
+        function main() -> int {
+            Tally t;
+            int passing = 0;
+            for VERDICTS : v, k { if (v.passes) { ++passing; } ++t.by[k]; }
+            return int(sizeof<Tally>()) - 12 + int(len(t.by)) - 3 + passing - 1 + t.by[2] - 1;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+TEST_CASE("Const - a struct sized by a table declared below it is refused", "[const][typecheck]") {
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        struct Verdict { const char* name; bool passes; }
+        struct Tally { int<len(VERDICTS)> by; }
+        const auto VERDICTS = [Verdict{"OK", true}];
+        function main() -> int { return 0; }
+    )");
+    REQUIRE(rt.diag.hasErrors());
+    REQUIRE(rt.diag.hasError("is not a compile-time constant"));
+}

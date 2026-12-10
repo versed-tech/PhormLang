@@ -1,0 +1,103 @@
+// autobahn_summary -- the counts of an Autobahn report, read from its index.json rather than
+// from the HTML by eye.
+//
+//   phorm tools/autobahn_summary.phorm [trace/autobahn-report/index.json]
+//
+// For each agent: the core cases (1.* to 10.*, 301 of them) and permessage-deflate's (12.*,
+// 13.*, 216) counted by the suite's verdict -- OK, NON-STRICT, INFORMATIONAL, FAILED,
+// UNIMPLEMENTED -- and every case neither OK nor INFORMATIONAL named, with its close verdict
+// beside it. Exits 0 when nothing FAILED, was NON-STRICT or UNIMPLEMENTED, and both sets are
+// complete: the suite's three INFORMATIONAL core cases (7.1.6, 7.13.1, 7.13.2) are hard-coded
+// so and can never report OK, which is why 298 of 301 OK is a full pass.
+import std;
+import json;
+
+const int CORE_CASES = 301;
+const int PMD_CASES = 216;
+
+// A verdict of the suite: its spelling in the report, and whether a full pass allows it.
+struct Verdict {
+    const char* name;
+    bool passes;
+}
+
+// Every verdict, the last ("other") standing for anything the suite reports that is none of
+// the five before it.
+const auto VERDICTS = [Verdict{"OK", true}, Verdict{"NON-STRICT", false},
+                       Verdict{"INFORMATIONAL", true}, Verdict{"FAILED", false},
+                       Verdict{"UNIMPLEMENTED", false}, Verdict{"other", false}];
+
+// The verdict's position in VERDICTS.
+function verdict_of(const string behavior) -> size_t {
+    for VERDICTS : v, k {
+        if (behavior == v.name) { return k; }
+    }
+    return len(VERDICTS) - 1;
+}
+
+struct Tally {
+    int total;
+    int<len(VERDICTS)> by;     // by[k]: the cases whose verdict is VERDICTS[k]
+    string listed;
+}
+
+function count(Tally* t, const string id, const string behavior, const string close) -> void {
+    const size_t k = verdict_of(behavior);
+    ++t.total;
+    ++t.by[k];
+    if (!VERDICTS[k].passes) { t.listed << "    " << id << ": " << behavior << " (close " << close << ")\n"; }
+}
+
+// Prints the set's line; true when it is a full pass.
+function report(const string what, Tally* t, int expected) -> bool {
+    string line;
+    line << "  " << what << ": " << t.total << " cases:";
+    bool pass = t.total == expected;
+    for VERDICTS : v, k {
+        line << (k == 0 ? " " : ", ") << t.by[k] << " " << v.name;
+        if (!v.passes && t.by[k] > 0) { pass = false; }
+    }
+    print(line);
+    if (!empty(t.listed)) { print(t.listed); }
+    if (t.total != expected) { print(`    expected {expected} cases, the report has {t.total}`); }
+    return pass;
+}
+
+function summarize(const string path) -> Result<string, bool> {
+    const string text = read_text(path)!;
+    const JsonValue root = json_parse(text)!;
+    if (root.tag != JsonValue::Obj) { return Result<string, bool>::error(`{path}: not a JSON object`); }
+    bool pass = true;
+    for root.Obj : agent, cases {
+        if (cases.tag != JsonValue::Obj) { continue; }
+        Tally core;
+        Tally pmd;
+        for cases.Obj : id, c {
+            string behavior = "?";
+            string close = "?";
+            if (c.tag == JsonValue::Obj) {
+                const JsonValue* b = lookup(c.Obj, "behavior");
+                const JsonValue* bc = lookup(c.Obj, "behaviorClose");
+                if (b !=@ null) { behavior = as_string_or(*b, "?"); }
+                if (bc !=@ null) { close = as_string_or(*bc, "?"); }
+            }
+            const bool deflate = starts_with(*id, "12.") || starts_with(*id, "13.");
+            count(deflate ? &pmd : &core, *id, behavior, close);
+        }
+        print(`{*agent}:`);
+        if (!report("core (1.* to 10.*)", &core, CORE_CASES)) { pass = false; }
+        if (pmd.total > 0 && !report("permessage-deflate (12.*, 13.*)", &pmd, PMD_CASES)) { pass = false; }
+    }
+    return Result<string, bool>::ok(pass);
+}
+
+function main(int argc, char** argv) -> int {
+    const string path = argc > 1 ? string(argv[1]) : string("trace/autobahn-report/index.json");
+    const Result<string, bool> r = summarize(path);
+    if (r.tag == Result<string, bool>::error) {
+        print(`autobahn_summary: {r.error}`);
+        return 2;
+    }
+    print(r.ok ? "autobahn: PASS" : "autobahn: FAIL");
+    return r.ok ? 0 : 1;
+}
