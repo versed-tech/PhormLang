@@ -38,33 +38,6 @@ import phorm_build;    // _win, phorm_exe_of, compiler_tree: a PhormLang tree's 
 // pass it to phorm_exe_of.
 export function phorm_exe() -> string { return phorm_exe_of("."); }
 
-// Splice `data` into a checked-in HTML template at its `__DATA__` placeholder and write the
-// result. The template owns the presentation (inline CSS + JS); the driver owns the numbers.
-//
-// A self-contained page with no external toolchain, no CDN and no build step, so a report
-// opens from the repo years later. It lives here so every report driver
-// (bench/cpp_std_compile.phorm's element-type ladder among them) shares it.
-export function splice_into_template(const string tmplPath, const string data,
-                                     const string outPath) -> FsResult<bool> {
-    string tmpl = read_text(tmplPath)!;
-    size_t at = find(tmpl, "__DATA__");
-    if (at == NPOS) {
-        return FsResult<bool>::error("template is missing the __DATA__ placeholder");
-    }
-    // html = template[0..at) + <the raw JSON> + template[at + 8 ..]   (8 == len("__DATA__"))
-    string html = substr(tmpl, 0, at);
-    string rest = substr(tmpl, at + 8);
-    // A SECOND placeholder is ambiguous: silently taking the first, a template that
-    // MENTIONS the token in its own header comment gets the payload spliced into the
-    // comment while the real data slot keeps the literal -- which yields a JS syntax error
-    // and a blank page, reported by nothing.
-    if (find(rest, "__DATA__") != NPOS) {
-        return FsResult<bool>::error("template has more than one __DATA__ placeholder");
-    }
-    html << data << rest;
-    return write_text(outPath, html);
-}
-
 // Parent directory of a '/'-separated path (the trailing slash is dropped).
 // Returns "" when there is no slash (a bare filename).
 export function _parent_dir(string p) -> string {

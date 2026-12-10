@@ -222,6 +222,31 @@ function t_watch() -> int {
     return f;
 }
 
+// fill_template: each placeholder replaced once, in any order, and a value that contains another
+// placeholder's name left as it is; a missing, a doubled or an unmatched placeholder is an error
+// and writes nothing.
+function t_fill_template() -> int {
+    int fails = 0;
+    const string tmpl = join(temp_dir(), `phorm_fs_tmpl_{current_process_id()}.html`);
+    const string out = join(temp_dir(), `phorm_fs_tmpl_{current_process_id()}.out`);
+    must(write_text(tmpl, "<b>__B__</b> <a>__A__</a>"));
+    fails += ok("fill_template: two placeholders",
+        fill_template(tmpl, ["__A__", "__B__"], ["one __B__", "two"], out).tag == FsResult<bool>::ok);
+    const FsResult<string> got = read_text(out);
+    fails += eq_s("fill_template: each filled once, the value's __B__ left as it is",
+        got.tag == FsResult<string>::ok ? got.ok : string(""), "<b>two</b> <a>one __B__</a>");
+    must(remove(out));
+    fails += ok("fill_template: a missing placeholder is an error",
+        fill_template(tmpl, ["__C__"], ["x"], out).tag == FsResult<bool>::error && !exists(out));
+    fails += ok("fill_template: more values than placeholders is an error",
+        fill_template(tmpl, ["__A__"], ["x", "y"], out).tag == FsResult<bool>::error && !exists(out));
+    must(write_text(tmpl, "__A__ and __A__"));
+    fails += ok("fill_template: a doubled placeholder is an error",
+        fill_template(tmpl, ["__A__"], ["x"], out).tag == FsResult<bool>::error && !exists(out));
+    must(remove(tmpl));
+    return fails;
+}
+
 function main() -> int {
     int fails = 0;
 
@@ -283,6 +308,7 @@ function main() -> int {
     fails += ok("removed -> absent", !exists(path));
     fails += ok("remove_all of what is not there succeeds: nothing is there", remove_all(path).tag == FsResult<bool>::ok);
 
+    fails += t_fill_template();
     fails += t_watch();
     return fails;
 }

@@ -285,6 +285,17 @@ print(`{c_strlen("hello")}`);   // 5
 An SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and an x86-64 encoder
 written for it, used by the JIT and by ahead-of-time compilation to an executable.
 
+### Parallel compilation
+
+The compiler uses every core it is given, at two levels: modules that don't import each
+other compile at the same time, and inside a module each function is optimized and compiled
+as a task of its own, all on one work-stealing thread pool. A module's dependents start once
+its interface is ready, while its own functions are still compiling. Editing a function's body
+recompiles only its module, not the modules that import it, and the output is byte-for-byte
+the same whatever the thread count. A compile's tasks can be drawn as a Gantt chart, one row
+per thread. How it works, and how to draw the chart:
+[docs/parallel_compilation.md](docs/parallel_compilation.md).
+
 The language reference is
 [a PDF with each release](https://github.com/versed-tech/PhormLang/releases/latest/download/phorm-reference.pdf);
 its source is in `reference/` (LaTeX; build it with `pdflatex phorm-reference.tex`, twice for the

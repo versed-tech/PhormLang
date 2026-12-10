@@ -561,6 +561,49 @@ export function append_text(const string path, const string content) -> FsResult
     return FsResult<bool>::ok(true);
 }
 
+// Write `outPath` as the template file `tmplPath` with each placeholder names[i] replaced by
+// values[i]: how a report driver fills a checked-in HTML page (its CSS and JS) with its data, a
+// page that needs no toolchain to open.
+//
+// Each placeholder must occur exactly once. A second one is ambiguous: taking the first, a
+// template that mentions the token in a comment gets the value spliced into the comment while
+// the real slot keeps the token, a JavaScript syntax error and a blank page that nothing
+// reports. Every position is found in the template itself, before anything is spliced, so a
+// value that happens to contain another placeholder's name is never mistaken for it.
+export function fill_template(const string tmplPath, const string[] names, const string[] values,
+                              const string outPath) -> FsResult<bool> {
+    if (len(names) != len(values)) {
+        return FsResult<bool>::error(`fill_template: {len(names)} placeholders but {len(values)} values`);
+    }
+    string tmpl = read_text(tmplPath)!;
+    size_t[] at;
+    for names : name {
+        const size_t p = find(tmpl, *name);
+        if (p == NPOS) {
+            return FsResult<bool>::error(`{tmplPath} is missing the {*name} placeholder`);
+        }
+        if (find(tmpl, *name, p + len(*name)) != NPOS) {
+            return FsResult<bool>::error(`{tmplPath} has more than one {*name} placeholder`);
+        }
+        push(at, p);
+    }
+    // Splice from the last position to the first, so each earlier position is still valid.
+    string html = tmpl;
+    bool[] done;
+    for 0..i64(len(names)) : k { push(done, false); }
+    for 0..i64(len(names)) : k {
+        i64 last = -1;
+        for 0..i64(len(names)) : i {
+            if (!done[i] && (last < 0 || at[i] > at[last])) { last = i; }
+        }
+        done[last] = true;
+        string out = substr(html, 0, at[last]);
+        out << values[last] << substr(html, at[last] + len(names[last]));
+        html = out;
+    }
+    return write_text(outPath, html);
+}
+
 // Read a file's full contents as a byte array. Use this for binary
 // content (images, archives); `string` is the wrong type for
 // non-textual data.

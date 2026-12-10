@@ -37,7 +37,7 @@ import process;
 import args;
 import fs;
 import pipeline;    // powercfg_pin, run_pinned_ex, trimmed_mean, cov_pct, record_round,
-                    // render_table, phorm_exe, _win, split_csv, splice_into_template
+                    // render_table, phorm_exe, _win, split_csv
 import ladder_fit;  // fit_exponent / shape_of_series -- shared with the other ladder drivers
 import results_db;  // tu_result: this run recorded for a like-for-like before/after
 import native_cc;   // cc_flags -- the ONE definition of the reference compilers' flags,
@@ -1013,7 +1013,7 @@ function main(int argc, char** argv) -> int {
             print(`could not read {jpath}: {rj.error}`);
             return 1;
         }
-        FsResult<bool> rr = splice_into_template(TMPL, rj.ok, hpath);
+        FsResult<bool> rr = fill_template(TMPL, ["__DATA__"], [rj.ok], hpath);
         if (rr.tag != FsResult<bool>::ok) {
             print(`could not write the report: {rr.error}`);
             return 1;
@@ -1385,7 +1385,7 @@ function main(int argc, char** argv) -> int {
     }
     print(`wrote {jpath}`);
 
-    FsResult<bool> hw = splice_into_template(TMPL, js, hpath);
+    FsResult<bool> hw = fill_template(TMPL, ["__DATA__"], [js], hpath);
     if (hw.tag != FsResult<bool>::ok) {
         print(`could not write the report: {hw.error}`);
         return 1;

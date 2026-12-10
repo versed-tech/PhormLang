@@ -1,0 +1,46 @@
+// gantt -- draw a compile's task records as a Gantt chart: a self-contained HTML page with one
+// row per thread and one bar per task (hover a bar for its kind, module, function and duration).
+//
+//   phorm --norun --flag timings-dump=trace/gantt.json program.phorm
+//   phorm scripts/gantt.phorm [--in trace/gantt.json] [--out trace/gantt.html] [--title TEXT]
+//
+// The page is gantt_template.html, beside this script, with the records and the title filled in.
+import std;
+import args;
+import fs;
+import json;   // stringify(json_str(...)): the title as a JavaScript string literal
+
+function render(const string script, const string inPath, const string outPath,
+                const string title) -> FsResult<bool> {
+    const string records = read_text(inPath)!;
+    const string dir = parent(script);
+    const string tmpl = empty(dir) ? string("gantt_template.html") : join(dir, "gantt_template.html");
+    // A string literal in an inline script, so "</" is written "<\/": "</script>" would end it.
+    const string titleJs = replace_all(stringify(json_str(title)), "</", "<\\/");
+    return fill_template(tmpl, ["__DATA__", "__TITLE__"], [records, titleJs], outPath);
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(str_opt("in", 'i', "the task records, as --flag timings-dump=FILE wrote them"), "trace/gantt.json"));
+    push(specs, with_default(str_opt("out", 'o', "the page to write"), "trace/gantt.html"));
+    push(specs, with_default(str_opt("title", 't', "the page's title"), "Compile timeline"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("gantt", specs));
+        return 2;
+    }
+    ArgResult opts = parsed.ok;
+    if (get_flag(&opts, "help")) { print(format_help("gantt", specs)); return 0; }
+    const string outPath = to_string(get_str_or(&opts, "out", ""));
+    FsResult<bool> r = render(argv[0], to_string(get_str_or(&opts, "in", "")), outPath,
+                              to_string(get_str_or(&opts, "title", "")));
+    if (r.tag == FsResult<bool>::error) {
+        print(`gantt: {r.error}`);
+        return 1;
+    }
+    print(`gantt: wrote {outPath}`);
+    return 0;
+}

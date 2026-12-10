@@ -239,7 +239,7 @@ int runSource(const Strng& source, const char* sourceName, OptLevel optLevel,
         //
         // PHORM_TIMINGS_DUMP belongs here too: the JSON writer lives inside
         // printJobTimings, so without it setting only the dump path writes nothing
-        // and bench/gantt.phorm renders whatever stale JSON is on disk. The
+        // and scripts/gantt.phorm renders whatever stale JSON is on disk. The
         // collection side's gate is `anyTimings` in phorm_runtime.cpp.
         static const bool timingsDumpSet = !kTimingsDump.asStr().empty();
         if (kCompileTimings || kTimingsDetail || kEmitTimings || kGraftTimings ||

@@ -1,4 +1,6 @@
-<title>Phorm cold-compile timeline</title>
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Phorm compile timeline</title>
 <style>
   :root{
     --bg:#0f1218; --panel:#171b24; --panel2:#1c2130; --line:#252b37;
@@ -37,7 +39,7 @@
 
 <div class="wrap">
   <header>
-    <h1>Cold-compile timeline<span class="sub" id="sub"></span></h1>
+    <h1><span id="title"></span><span class="sub" id="sub"></span></h1>
     <div class="stats" id="stats"></div>
   </header>
   <div class="legend" id="legend"></div>
@@ -51,6 +53,9 @@
 
 <script>
 const RAW = __DATA__;
+const TITLE = __TITLE__;
+document.title = TITLE;
+document.getElementById("title").textContent = TITLE;
 const KIND = {0:["Main","--k0"],1:["FrontEnd","--k1"],2:["Backend","--k2"],3:["Emit","--k3"],
               4:["Serialize","--k4"],5:["Execute","--k9"],6:["Jit","--k3"],7:["Import","--k7"],
               8:["Load","--k8"],9:["Schedule","--k9"]};
@@ -80,7 +85,7 @@ for(const t of threads){
 const kx={}; for(const j of jobs){ kx[j.k]=(kx[j.k]||0)+j.x; }
 
 // ---- header ----
-document.getElementById("sub").textContent = "std + ast  ·  " + threads.length + " threads  ·  " + jobs.length + " jobs";
+document.getElementById("sub").textContent = threads.length + " threads  ·  " + jobs.length + " jobs";
 const effp = sumX/wall;
 document.getElementById("stats").innerHTML = [
   ["Wall", wall.toFixed(1)+" ms","accent"],
