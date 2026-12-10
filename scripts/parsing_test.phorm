@@ -277,6 +277,29 @@ function test_scan_int() -> Result<string, bool> {
     Result<string, int> r = scan_int(&ps);
     assert_true(r.tag == Result<string, int>::error, "scan_int error");
 
+    // The edges of each width; one past them is refused, not wrapped
+    ParseState wide = "1796929445000 9223372036854775807 -9223372036854775808 9223372036854775808 -9223372036854775809";
+    i64 big = scan_i64(&wide)!;
+    assert_true(big == 1796929445000, "scan_i64 a Unix-ms time");
+    skip_ws(&wide);
+    i64 top = scan_i64(&wide)!;
+    assert_true(top == 9223372036854775807, "scan_i64 the largest i64");
+    skip_ws(&wide);
+    i64 bottom = scan_i64(&wide)!;
+    assert_true(bottom == -9223372036854775807 - 1, "scan_i64 the least i64");
+    skip_ws(&wide);
+    assert_true(scan_i64(&wide).tag == Result<string, i64>::error, "scan_i64 refuses one past the largest");
+    ParseState below = "-9223372036854775809";
+    assert_true(scan_i64(&below).tag == Result<string, i64>::error, "scan_i64 refuses one past the least");
+    ParseState narrow = "2147483647 -2147483648 2147483648";
+    int top32 = scan_int(&narrow)!;
+    assert_eq(top32, 2147483647, "scan_int the largest int");
+    skip_ws(&narrow);
+    int bottom32 = scan_int(&narrow)!;
+    assert_eq(bottom32, -2147483648, "scan_int the least int");
+    skip_ws(&narrow);
+    assert_true(scan_int(&narrow).tag == Result<string, int>::error, "scan_int refuses one past the largest int");
+
     print("  scan_int: ok");
     return Result<string, bool>::ok(true);
 }

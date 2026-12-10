@@ -373,10 +373,10 @@ export function scan_exact(ParseState* ps, char* expected) -> bool {
     return true;
 }
 
-// Parse a decimal integer at current position
-export function scan_int(ParseState* ps) -> Result<string, int> {
+// Parse a decimal integer at current position, refused when it does not fit an i64
+export function scan_i64(ParseState* ps) -> Result<string, i64> {
     if (at_end(ps)) {
-        return Result<string, int>::error(parse_error(ps, "expected digit, got EOF"));
+        return Result<string, i64>::error(parse_error(ps, "expected digit, got EOF"));
     }
     bool negative = false;
     if (peek(ps) == '-') {
@@ -384,15 +384,34 @@ export function scan_int(ParseState* ps) -> Result<string, int> {
         advance(ps);
     }
     if (at_end(ps) || !is_digit(peek(ps))) {
-        return Result<string, int>::error(parse_error(ps, "expected digit"));
+        return Result<string, i64>::error(parse_error(ps, "expected digit"));
     }
-    int val = 0;
+    // Accumulated negative, whose range reaches one further than the positive one.
+    i64 val = 0;
+    const i64 least = -9223372036854775807 - 1;
     while (!at_end(ps) && is_digit(peek(ps))) {
-        val = val * 10 + int(peek(ps)) - int('0');
+        const i64 d = i64(peek(ps)) - i64('0');
+        if (val < (least + d) / 10) {
+            return Result<string, i64>::error(parse_error(ps, "the number does not fit 64 bits"));
+        }
+        val = val * 10 - d;
         advance(ps);
     }
-    if (negative) { val = -val; }
-    return Result<string, int>::ok(val);
+    if (!negative) {
+        if (val == least) { return Result<string, i64>::error(parse_error(ps, "the number does not fit 64 bits")); }
+        val = -val;
+    }
+    return Result<string, i64>::ok(val);
+}
+
+// Parse a decimal integer at current position, refused when it does not fit an int
+export function scan_int(ParseState* ps) -> Result<string, int> {
+    const Result<string, i64> v = scan_i64(ps);
+    if (v.tag != Result<string, i64>::ok) { return Result<string, int>::error(v.error); }
+    if (v.ok < -2147483648 || v.ok > 2147483647) {
+        return Result<string, int>::error(parse_error(ps, "the number does not fit 32 bits"));
+    }
+    return Result<string, int>::ok(int(v.ok));
 }
 
 // Expect and consume a specific character, or error
