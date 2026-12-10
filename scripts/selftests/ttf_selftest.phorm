@@ -19,18 +19,19 @@ import testkit;
 // emoji face: Windows' Consolas, Cascadia and Segoe UI Emoji. Off Windows the static face is the
 // repository's own Iosevka (scripts/fonts, run from the repository root: the same file on every
 // machine; DejaVu Sans Mono states no cap height, its OS/2 being too old) and the variable one
-// Ubuntu Mono's. Linux's emoji face (Noto Color Emoji) is a bitmap one (CBDT), so the colour
-// checks skip there; a skip is said.
+// Ubuntu Mono's. Linux's emoji face, Noto Color Emoji, is a bitmap one (CBDT: PNG pictures at one
+// size), where Arch and Debian put it; the colour checks hold for either kind.
 #if (PLATFORM == "Windows")
 const string CONSOLAS = string("C:/Windows/Fonts/consola.ttf");
 const int MONO_UPEM = 2048;
 const string CASCADIA = string("C:/Windows/Fonts/CascadiaMono.ttf");
-const string EMOJI = string("C:/Windows/Fonts/seguiemj.ttf");
+const string[] EMOJI = ["C:/Windows/Fonts/seguiemj.ttf"];
 #else
 const string CONSOLAS = string("scripts/fonts/Iosevka-Regular.ttf");
 const int MONO_UPEM = 1000;
 const string CASCADIA = string("/usr/share/fonts/truetype/ubuntu/UbuntuMono[wght].ttf");
-const string EMOJI = string("");
+const string[] EMOJI = ["/usr/share/fonts/noto/NotoColorEmoji.ttf",
+                        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"];
 #endif
 
 // A byte array from a list, so a test can spell a header out.
@@ -300,9 +301,12 @@ function main() -> int {
         i32 xBottom = 0;
         while (xBottom < sH.bmp.w && int(bitmap_at(&sH.bmp, xBottom, bottom)) < 128) { ++xBottom; }
         fails += ok("and leans right", xTop > xBottom);
-        // IN COLOUR: an emoji face's COLR v0 layers composited in their CPAL colours, and a
-        // glyph with no layers left to the ordinary raster. Needs the platform's emoji face.
-        Face emoji = face_load(EMOJI);
+        // IN COLOUR: an emoji face's COLR v0 layers composited in their CPAL colours, or its
+        // CBDT picture scaled to the size asked for, and a glyph with neither left to the
+        // ordinary raster. Needs the platform's emoji face.
+        Face emoji;
+        for EMOJI : p { if (!emoji.ok && is_file(*p)) { emoji = face_load(*p); } }
+        if (!emoji.ok) { print("  no emoji face installed: the colour checks are skipped"); }
         if (emoji.ok) {
             int gKey = face_glyph(&emoji, 0x1F680);    // a rocket: many layers, many colours
             RasterGlyph key = face_raster_color(&emoji, gKey, 32, 0.0);
@@ -312,9 +316,13 @@ function main() -> int {
                 set(colours, (u32(key.rgba[i * 4]) << 16) | (u32(key.rgba[i * 4 + 1]) << 8)
                              | u32(key.rgba[i * 4 + 2]), 1);
             }
-            fails += ok("an emoji rasterizes in several colours",
-                        face_has_color(&emoji) && key.ok && len(colours) > 2
-                        && key.advance == face_raster(&emoji, gKey, 32).advance);
+            i32 advance = i32(double(int(face_advance(&emoji, gKey))) * face_scale(&emoji, 32) + 0.5);
+            fails += ok("an emoji rasterizes in several colours, at its own advance",
+                        face_has_color(&emoji) && key.ok && len(colours) > 2 && key.advance == advance);
+            // AT THE SIZE ASKED FOR: a bitmap face's one picture (Noto's is 136 x 128) scaled to
+            // 32 px, standing on the baseline like an outline emoji.
+            fails += ok("an emoji is about as tall as the size asked for",
+                        key.bmp.h >= 24 && key.bmp.h <= 40 && key.top < 0 && key.top + key.bmp.h > 0);
             fails += ok("a glyph with no colour layers is not a colour glyph",
                         !face_raster_color(&emoji, face_glyph(&emoji, 'A'), 32, 0.0).ok);
         }

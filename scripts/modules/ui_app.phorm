@@ -263,31 +263,53 @@ function _font_dirs() -> string[] {
     }
     push(dirs, string("C:/Windows/Fonts"));
     #else
+    // THE ROOT, NOT A DISTRIBUTION'S LAYOUT under it: Debian files a family in
+    // `/usr/share/fonts/truetype/<family>/`, Arch in `/usr/share/fonts/<family>/`, so the
+    // search walks down (`_find_font`).
     char* home = getenv("HOME");
     if (home !=@ null) { push(dirs, string(home) + string("/.local/share/fonts")); }
-    push(dirs, string("/usr/share/fonts/truetype"));
+    push(dirs, string("/usr/share/fonts"));
     #endif
     return dirs;
 }
 
-// The first directory holding BOTH halves.
+function _find_under(string dir, string name) -> string {
+    string here = dir + string("/") + name;
+    if (is_file(here)) { return here; }
+    FsResult<Array<DirEntry>> es = list_dir(dir);
+    if (es.tag != FsResult<Array<DirEntry>>::ok) { return ""; }
+    for es.ok : e {
+        if (!e.is_dir) { continue; }
+        string found = _find_under(e.path, name);
+        if (len(found) > 0) { return found; }
+    }
+    return "";
+}
+
+// The font file called `name` in the font directories, at any depth, best directory first;
+// "" when none has it. A few hundred files on a desktop, walked once a launch.
+function _find_font(string name) -> string {
+    for _font_dirs() : d {
+        string found = _find_under(*d, name);
+        if (len(found) > 0) { return found; }
+    }
+    return "";
+}
+
+// The regular face and its bold BESIDE it.
 //
 // BOTH, and not either: a regular found without its bold would pair a chosen face with a
 // bold from somewhere else, which is the merge the comment above refuses to do for a
 // configured face. Half a family present is a miss, and the fallback pair is the answer.
 function _find_face_pair(string regularName, string boldName,
                          string* regular, string* bold) -> bool {
-    string[] dirs = _font_dirs();
-    for dirs : d {
-        string r = d + string("/") + regularName;
-        string b = d + string("/") + boldName;
-        if (is_file(r) && is_file(b)) {
-            regular = r;
-            bold = b;
-            return true;
-        }
-    }
-    return false;
+    string r = _find_font(regularName);
+    if (len(r) == 0) { return false; }
+    string b = parent(r) + string("/") + boldName;
+    if (!is_file(b)) { return false; }
+    regular = r;
+    bold = b;
+    return true;
 }
 
 export function app_font_paths(UiConfig* cfg, string* regular, string* bold) -> void {
@@ -410,19 +432,23 @@ export function app_install_text(UiCore* core, UiConfig* cfg) -> void {
 }
 
 // FALLBACK FACES for what the text faces lack -- emoji above all, which a model writes into its
-// headings. The platform's own, tried in order; one that is not installed is skipped.
+// headings. The platform's own, tried in order; one that is not installed is skipped. Off Windows
+// the emoji face is Noto's colour one (a bitmap face, CBDT) where it is installed, its monochrome
+// cut where that is.
 bool _fallbacksAdded = false;
 
 function _add_fallbacks() -> void {
     if (_fallbacksAdded) { return; }
     _fallbacksAdded = true;
     #if (PLATFORM == "Windows")
-    string[] paths = ["C:/Windows/Fonts/seguiemj.ttf", "C:/Windows/Fonts/seguisym.ttf"];
+    string[] names = ["seguiemj.ttf", "seguisym.ttf"];
     #else
-    string[] paths = ["/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
-                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+    string[] names = ["NotoColorEmoji.ttf", "NotoEmoji-Regular.ttf", "DejaVuSans.ttf"];
     #endif
-    for paths : p { if (is_file(*p)) { gl_add_fallback(*p); } }
+    for names : n {
+        string path = _find_font(*n);
+        if (len(path) > 0) { gl_add_fallback(path); }
+    }
 }
 
 export function app_open_main(UiConfig* cfg) -> bool {
