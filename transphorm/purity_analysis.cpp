@@ -12,6 +12,7 @@
 #include <transphorm/mem_operand.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
+#include <transphorm/sysv_abi.h>
 
 #include <algorithm>
 #include <array>
@@ -371,6 +372,34 @@ static void noteUnknownCallee(PurityBodySummary& n) {
 // using a local answer inside the pipeline is that it is the SAME analysis with
 // a different treatment of the call graph.
 static void foldBody(const Function& fn, PurityBodySummary& n) {
+    // A STRUCT TAKEN BY VALUE ON THE STACK IS THE CALLER'S MEMORY. SysV passes an aggregate
+    // over 16 bytes (or a register pair whose registers ran out) in the caller's outgoing
+    // argument area, and the callee reads it at [rsp + frame + d] -- an RSP-based address, so
+    // the frame test below takes it for this function's own frame and the read counts for
+    // nothing. The body then reads no memory and comes out CONST, and a CONST call is one LICM
+    // may hoist without asking whether anything in the loop writes what it reads. But at the
+    // call site that argument is a POINTER TO THE SOURCE, staged into the outgoing area by
+    // IRGen: the pointer is loop-invariant (a local's address) while the struct changes every
+    // iteration. blas's gemm_need(GemmProblem, k), hoisted out of a loop over the transposes,
+    // answered every iteration with the struct as it stood before the first
+    // (blas_concurrency_numtest, "lwork below the work size", 2026-12-10). Such a body reads
+    // memory: at best PURE, which gets LICM's clobber walk. Conservative on the pair case (an
+    // aggregate of 9-16 bytes usually travels in registers), which costs only a CONST.
+    // Windows passes an aggregate over 8 bytes by pointer to a caller-made copy: a read through
+    // that pointer is not frame-based and is a load already.
+#ifndef _WIN32
+    for (const auto& p : fn.params) {
+        const TypeInfo::ConstPointer t = p.second;
+        if (!sysv::isAggregate(t)) continue;
+        const TypeInfo::ConstPointer base = (t->isConst() && t->base) ? t->base : t;
+        if (base->kind == TypeInfo::Kind::BUFFER || base->size <= 8) continue;
+        if (meet(n.ownEffect, Purity::PURE) != n.ownEffect) {
+            n.ownEffect = Purity::PURE;
+            n.demotedBy = std::string("a struct parameter read from the caller's stack: ") + p.first.c_str();
+        }
+        break;
+    }
+#endif
     std::unordered_set<const CallableInfo*> called;
     // Each register's ONE definition, for tracing a memory base back to a frame slot's
     // address. A register defined more than once has none, and neither does an `#asm`

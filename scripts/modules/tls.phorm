@@ -283,6 +283,14 @@ function TlsConnection(TlsConnection&& s) -> TlsConnection {
     return result;
 }
 
+// WHAT ONE READ FOUND (`tls_read_tmo`): some plaintext, the caller's wait passing with none, or
+// the stream ended (end of stream, a cancel, or a transport error, collapsed as
+// `http_transport.RxOutcome` collapses them). `timeout` is its own case because it is the one
+// where the connection is still good: a model thinking for a minute before its first byte is
+// slow, not gone, and reporting it as closed told flywheel "peer closed before sending headers"
+// (2026-12-09).
+export enum TlsRead { bytes(string), timeout, closed };
+
 // Each platform's `_tls_handshake_on(sock, host)` builds the connection around an open socket and
 // shakes hands over it. Each platform's TlsConnection() builds the credential inline, so a
 // connection is usable before the handshake. Under universal zero-init a bare
@@ -421,7 +429,9 @@ export function tls_write(TlsConnection* conn, u8[] data_) -> TlsResult<int> {
     return TlsResult<int>::ok(int(dlen));
 }
 
-export function tls_read(TlsConnection* conn) -> TlsResult<string> {
+// One read of what the server sent, decrypted, waiting for it at most `timeoutMs` (0 or less:
+// until it comes or the socket is cancelled). See the OpenSSL one below for `TlsRead`.
+export function tls_read_tmo(TlsConnection* conn, int timeoutMs) -> TlsRead {
     u8* ctx = conn.ctx.handle;
     i32<6> sizes;
     memset(&sizes, 0, 24);
@@ -432,8 +442,10 @@ export function tls_read(TlsConnection* conn) -> TlsResult<string> {
 
     int buf_size = max_msg + hdr + trailer + 256;
     u8* recv_buf = alloc(buf_size);
-    SocketRW rd0 = io_read(conn.socket, recv_buf, buf_size);
-    if (rd0.tag == SocketRW::error || rd0.bytes <= 0) { free(recv_buf); return TlsResult<string>::ok(string("")); }
+    SocketRW rd0 = timeoutMs > 0 ? io_read_tmo(conn.socket, recv_buf, size_t(buf_size), timeoutMs)
+                                 : io_read(conn.socket, recv_buf, buf_size);
+    if (rd0.tag == SocketRW::timeout) { free(recv_buf); return TlsRead::timeout(); }
+    if (rd0.tag == SocketRW::error || rd0.bytes <= 0) { free(recv_buf); return TlsRead::closed(); }
     int recv_len = rd0.bytes;
 
     string result_;
@@ -476,7 +488,17 @@ export function tls_read(TlsConnection* conn) -> TlsResult<string> {
     }
 
     free(recv_buf);
-    return TlsResult<string>::ok(result_);
+    // Nothing decrypted reads as the end, as it always has here: SChannel hands back a record
+    // that carried no data (a TLS 1.3 ticket) the same way.
+    if (len(result_) == 0) { return TlsRead::closed(); }
+    return TlsRead::bytes(result_);
+}
+
+// One read, with no limit on the wait; "" when the stream has ended.
+export function tls_read(TlsConnection* conn) -> TlsResult<string> {
+    TlsRead r = tls_read_tmo(conn, 0);
+    if (r.tag == TlsRead::bytes) { return TlsResult<string>::ok(r.bytes); }
+    return TlsResult<string>::ok(string(""));
 }
 
 #endif
@@ -488,27 +510,37 @@ export function tls_read(TlsConnection* conn) -> TlsResult<string> {
 #if (PLATFORM == "Linux")
 #from "libc.so.6" {
     extern function poll(void* fds, size_t nfds, int timeout) -> int as _tls_poll;
+    extern function __errno_location() -> i32* as _tls_errno;
 }
+const int _TLS_EINTR = 4;
 
 // struct pollfd { int fd; short events; short revents; }
 struct _TlsPollFd { i32 fd; i16 events; i16 revents; };
 const i16 _TLS_POLLIN = 1;
 const i16 _TLS_POLLOUT = 4;
 
-// Until `fd` is readable (`forRead`) or writable, or `timeoutMs` passes. A plain poll: inside an
-// actor it holds the worker thread for the wait, as a blocking socket would.
-function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> bool {
+// Until `fd` is readable (`forRead`) or writable, or `timeoutMs` passes (negative: no limit).
+// poll's answer: > 0 ready, 0 the time passed, < 0 failed. A plain poll: inside an actor it holds
+// the worker thread for the wait, as a blocking socket would. A wait with no limit can still be
+// ended: `io_cancel` shuts the socket down, which makes it readable at once. A signal the program
+// handles interrupts poll (EINTR; it is never restarted) and is not an answer, so the wait goes
+// on -- from the start of `timeoutMs`, which a stream of signals could only lengthen.
+function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> int {
     _TlsPollFd p;
     p.fd = fd;
     p.events = forRead ? _TLS_POLLIN : _TLS_POLLOUT;
-    p.revents = 0;
-    return _tls_poll(&p, 1, timeoutMs) > 0;
+    while (true) {
+        p.revents = 0;
+        int rc = _tls_poll(&p, 1, timeoutMs);
+        if (rc < 0 && int(*_tls_errno()) == _TLS_EINTR) { continue; }
+        return rc;
+    }
 }
 #endif
 
 #if (PLATFORM == "MacOS")
 // No libc binding on macOS yet: a non-blocking socket still fails there as it did everywhere.
-function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> bool { return false; }
+function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> int { return -1; }
 #endif
 
 // ============================================================================
@@ -526,13 +558,16 @@ function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> bool { return fals
 // at the first gap between records. So those two answers wait for the socket and retry.
 const int _SSL_ERROR_WANT_READ = 2;
 const int _SSL_ERROR_WANT_WRITE = 3;
-const int _TLS_WAIT_MS = 30000;      // one wait; a silent peer past this ends the operation
+// The HANDSHAKE AND WRITES wait at most this long for the socket: a peer silent that long in the
+// middle of either is gone. READS take their wait from the caller (`tls_read_tmo`), because there
+// the silence is the other side working: a model can think for minutes before its first byte.
+const int _TLS_WAIT_MS = 30000;
 
 // Retry `rc`? True after the socket became ready for what OpenSSL asked for.
 function _tls_retry(TlsConnection* conn, int rc) -> bool {
     int err = _SSL_get_error(conn.ctx.ssl, rc);
-    if (err == _SSL_ERROR_WANT_READ) { return _tls_wait_fd(conn.socket.handle, true, _TLS_WAIT_MS); }
-    if (err == _SSL_ERROR_WANT_WRITE) { return _tls_wait_fd(conn.socket.handle, false, _TLS_WAIT_MS); }
+    if (err == _SSL_ERROR_WANT_READ) { return _tls_wait_fd(conn.socket.handle, true, _TLS_WAIT_MS) > 0; }
+    if (err == _SSL_ERROR_WANT_WRITE) { return _tls_wait_fd(conn.socket.handle, false, _TLS_WAIT_MS) > 0; }
     return false;
 }
 
@@ -560,18 +595,37 @@ export function tls_write(TlsConnection* conn, u8[] data_) -> TlsResult<int> {
     return TlsResult<int>::ok(n);
 }
 
-export function tls_read(TlsConnection* conn) -> TlsResult<string> {
-    string result_;
+// THE PLAINTEXT THAT IS THERE, as soon as there is some: one record, waiting for it at most
+// `timeoutMs` (0 or less: until it comes or the socket is cancelled). This used to read on to the
+// end of the connection, so a streamed response reached its reader only once the server closed,
+// and a pause of 30 s anywhere in it (a model's first token) read as the end.
+export function tls_read_tmo(TlsConnection* conn, int timeoutMs) -> TlsRead {
     u8* buf = alloc(16384);
     while (true) {
         int n = _SSL_read(conn.ctx.ssl, buf, 16384);
-        if (n <= 0 && _tls_retry(conn, n)) { continue; }
-        if (n <= 0) { break; }
-        string chunk = string(buf, n);
-        append(&result_, chunk);
+        if (n > 0) {
+            string chunk = string(buf, n);
+            free(buf);
+            return TlsRead::bytes(chunk);
+        }
+        int err = _SSL_get_error(conn.ctx.ssl, n);
+        if (err != _SSL_ERROR_WANT_READ && err != _SSL_ERROR_WANT_WRITE) { break; }
+        int w = _tls_wait_fd(conn.socket.handle, err == _SSL_ERROR_WANT_READ, timeoutMs > 0 ? timeoutMs : -1);
+        if (w == 0) {
+            free(buf);
+            return TlsRead::timeout();
+        }
+        if (w < 0) { break; }
     }
     free(buf);
-    return TlsResult<string>::ok(result_);
+    return TlsRead::closed();
+}
+
+// One record, with no limit on the wait; "" when the stream has ended.
+export function tls_read(TlsConnection* conn) -> TlsResult<string> {
+    TlsRead r = tls_read_tmo(conn, 0);
+    if (r.tag == TlsRead::bytes) { return TlsResult<string>::ok(r.bytes); }
+    return TlsResult<string>::ok(string(""));
 }
 
 #endif

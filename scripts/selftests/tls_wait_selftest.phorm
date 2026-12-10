@@ -1,0 +1,124 @@
+// tls_wait_selftest.phorm -- a TLS read waits as long as its caller says, and returns what has
+// arrived without waiting for the end of the stream.
+//
+// Inside an actor a socket is non-blocking, and tls_read waited for the peer's next record with a
+// fixed 30 s poll, then called the silence the END of the stream. A model that thought for longer
+// than that before its first byte was reported as "peer closed before sending headers" (flywheel
+// against Gemini, 2026-12-09). The same read also went on to the end of the connection before
+// returning anything, so a streamed response reached its reader only when the server closed.
+//
+// A LOCAL SERVER, `openssl s_server`, which relays its stdin to the client once a client is
+// connected: a shell feeds it one line after SILENT_S seconds and then holds the stream open. The
+// client verifies the peer, so the certificate is a self-signed one for `localhost` and
+// SSL_CERT_FILE names it (OpenSSL's default verify paths read it). Linux only: SChannel does not
+// read SSL_CERT_FILE. Skipped, not failed, where openssl is not installed.
+//
+// spawn<128>: a TLS handshake overflows the default 16 KB fiber stack.
+import std;
+import io;
+import os;
+import process;
+import datetime;
+import http_transport;
+import testkit;
+
+// SHORT, deliberately: the gate should not sit idle for the 30 s the old poll allowed. What this
+// proves is that the wait is the CALLER's (a deadline gives `timeout`, none waits the silence out)
+// and that a read returns at the line, not at the end of the stream. That no fixed limit is left
+// is in the code: the read path names none (tls.phorm, `tls_read_tmo`). Checked once by hand with
+// 35 s before this was shortened (2026-12-09).
+const int SILENT_S = 3;
+
+int g_port = 0;
+string g_shortWait = "";      // what a read with a 500 ms deadline gave while the server was silent
+string g_longWait = "";       // what a read with no deadline gave after the silence
+i64 g_waitedS = 0;
+bool g_stillOpen = false;     // the line came while the server still held the stream open
+
+function describe(RxOutcome* rx) -> string {
+    if (rx.tag == RxOutcome::bytes) { return `bytes:{trim(rx.bytes)}`; }
+    if (rx.tag == RxOutcome::timeout) { return "timeout"; }
+    return "closed";
+}
+
+actor client() receives int {
+    int unused = receive();
+    Transport t = Transport();
+    bool connected = false;
+    // The server takes a moment to listen.
+    for 0..50 : i {
+        if (transport_connect(&t, "localhost", g_port, true).tag == TransportResult<bool>::ok) {
+            connected = true;
+            break;
+        }
+        transport_teardown(&t);
+        t = Transport();
+        sleep_ms(100);
+    }
+    if (!connected) {
+        g_shortWait = "could not connect";
+        return;
+    }
+    i64 started = now().secs;
+    RxOutcome first = transport_rx(&t, 500);
+    g_shortWait = describe(&first);
+    RxOutcome second = transport_rx(&t, 0);
+    g_waitedS = now().secs - started;
+    g_longWait = describe(&second);
+    // The shell holds the stream for 60 s after the line: had the read gone on to the end of
+    // the connection, it would have returned after that, not at the line.
+    g_stillOpen = g_waitedS < i64(SILENT_S + 30);
+    transport_teardown(&t);
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+#if (PLATFORM != "Linux")
+    print("  (skipped: Linux only, SChannel does not read SSL_CERT_FILE)");
+    for 0..4 : i { fails += ok("(skipped: not Linux)", true); }
+    return fails;
+#else
+    string dir = `/tmp/phorm_tls_wait_{current_process_id()}`;
+    if (mkdir(dir).tag != Result<string, bool>::ok) { return ok(`mkdir {dir}`, false); }
+    string cert = `{dir}/cert.pem`;
+    string key = `{dir}/key.pem`;
+    string[] gen = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                    "-out", cert, "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost"];
+    ProcResult<ProcessResult> made = run(&gen, RunOpts());
+    if (made.tag != ProcResult<ProcessResult>::ok || made.ok.exit_code != 0) {
+        print("  (no openssl to make a certificate with)");
+        for 0..4 : i { fails += ok("(skipped: no openssl)", true); }
+        return fails;
+    }
+    // A port the OS chooses, freed for the server: a fixed one can be any other process's.
+    Socket probe = listen(0);
+    if (probe.tag == Socket::error) { return ok(`listen: {probe.error}`, false); }
+    g_port = local_port(probe);
+    close_socket(probe);
+
+    string feed = `sleep {SILENT_S}; printf 'HELLO\\n'; sleep 60`;
+    string serve = `({feed}) | exec openssl s_server -quiet -naccept 1 -accept {g_port} -cert {cert} -key {key}`;
+    string[] argv = ["sh", "-c", serve];
+    RunOpts opts = RunOpts();
+    opts.kill_tree = true;
+    ProcResult<Process> server = start(&argv, opts);
+    if (server.tag != ProcResult<Process>::ok) { return ok(`start s_server: {server.error}`, false); }
+    Process srv = server.ok;
+    setenv("SSL_CERT_FILE", data(cert));
+
+    actor<client>* a = spawn<128>(client);
+    send(a, 1);
+    while (alive(a)) { sleep_ms(50); }
+    if (kill(&srv).tag != ProcResult<bool>::ok) { print("  (could not stop s_server)"); }
+
+    fails += ok(`a read with a 500 ms deadline on a silent stream times out, not closes ({g_shortWait})`,
+                g_shortWait == "timeout");
+    fails += ok(`a read with no deadline waits out the silence and gets the line ({g_longWait} after {g_waitedS} s)`,
+                g_longWait == "bytes:HELLO");
+    fails += ok(`it waited the whole silence ({g_waitedS} s of {SILENT_S})`, g_waitedS >= i64(SILENT_S - 1));
+    fails += ok("and returned while the stream was still open", g_stillOpen);
+    return fails;
+#endif
+}

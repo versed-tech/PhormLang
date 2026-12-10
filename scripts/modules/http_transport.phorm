@@ -54,10 +54,9 @@ function _transport_socket(Transport* t) -> Socket {
 // them ends up with two branches that call the same teardown. `timeout` is
 // separate because it is the one outcome where the connection is still good.
 //
-// Only the plain path ever produces `timeout`: `tls_read` has no timed variant,
-// so a TLS transport ignores the deadline and blocks. Callers that care (a
-// keepalive ticker, say) must not arm themselves on a TLS transport -- stated
-// here because the type cannot say it.
+// Plain and TLS alike (`tls_read_tmo`, since 2026-12-09). Before that a TLS
+// transport ignored the deadline, and its reads gave up after 30 s of silence
+// and called it `closed`.
 export enum RxOutcome { bytes(string), timeout, closed };
 
 export function Transport() -> Transport {
@@ -127,15 +126,15 @@ export function transport_tx(Transport* t, u8[] payload) -> bool {
 }
 
 // One read, waiting at most `timeout_ms` (0 = block). Plain path reads up to
-// 4 KiB; TLS reads one record and ignores the deadline (see RxOutcome).
+// 4 KiB; TLS reads one record.
 export function transport_rx(Transport* t, int timeout_ms) -> RxOutcome {
     // A cancel that arrived between reads, when there was nothing in flight to end.
     if (t.cancel !=@ null && io_cancel_requested(t.cancel)) { return RxOutcome::closed(); }
     if (t.use_tls) {
-        auto r = tls_read(&t.tls_conn);
-        if (r.tag == TlsResult<string>::error) { return RxOutcome::closed(); }
-        if (len(r.ok) == 0) { return RxOutcome::closed(); }
-        return RxOutcome::bytes(r.ok);
+        TlsRead r = tls_read_tmo(&t.tls_conn, timeout_ms);
+        if (r.tag == TlsRead::bytes) { return RxOutcome::bytes(r.bytes); }
+        if (r.tag == TlsRead::timeout) { return RxOutcome::timeout(); }
+        return RxOutcome::closed();
     }
     u8<4096> buf;
     SocketRW rw = timeout_ms > 0

@@ -110,7 +110,7 @@ export function position_of(const BlasResult res) -> int {
 // the test set the call up wrong, and carrying on would test nothing (a concurrency case that
 // errors the same way on every actor still compares equal).
 export function must_ok(const BlasResult res, const string what) -> int {
-    if (res.tag != BlasResult::ok) { panic(`{what}: a valid call reported an error`); }
+    if (res.tag != BlasResult::ok) { panic(`{what}: a valid call reported an error: {to_string(res.error)}`); }
     return res.ok;
 }
 
