@@ -526,14 +526,20 @@ bool LoopInvariantCodeMotion::processLoop(CFG& cfg, LoopInfo* loop, AnalysisMana
 
     r.prepareHoist();
     CFG_PASS_TIME("LICM::Hoist");
-    r.decideHoists();
+    { CFG_PASS_TIME("LICM::Decide");
+      r.decideHoists(); }
     static const bool licmPressureGate = kLicmPressureGate.asBool();
-    if (licmPressureGate) r.pressureGate();
-    r.pruneClosure();
+    if (licmPressureGate) { CFG_PASS_TIME("LICM::Gate");
+                            r.pressureGate(); }
+    { CFG_PASS_TIME("LICM::Prune");
+      r.pruneClosure(); }
     if (cfgDebugActive()) r.traceNotHoisted();
-    r.computeEmitOrder();
-    r.emitHoists();
-    if (r.modified) r.settleAnalyses();
+    { CFG_PASS_TIME("LICM::EmitOrder");
+      r.computeEmitOrder(); }
+    { CFG_PASS_TIME("LICM::Emit");
+      r.emitHoists(); }
+    if (r.modified) { CFG_PASS_TIME("LICM::Settle");
+                      r.settleAnalyses(); }
     const bool promoted = r.promote();
 
     // No invalidation here: the promotion block already invalidated after the hoist
@@ -1000,7 +1006,7 @@ void LicmLoopRun::pressureGate() {
         // would charge +1 for a def whose every reader is leaving too --
         // strictly fewer hoists.
         static const bool gateChain = kLicmGateChain.asBool();
-        if (gateChain) gateByGroup(budget, near);
+        if (gateChain) { CFG_PASS_TIME("LICM::Gate.Group"); gateByGroup(budget, near); }
         else           gateEachInstr(budget, useByAccepted);
         if (budget.declined && cfgDebugActive())
             CFG_DEBUG_PRINT("LICM",
@@ -1129,35 +1135,109 @@ void LicmLoopRun::gateByGroup(HoistBudget& budget, const GatePoints& near) {
         // at most the charged count. inc - dec stays when a group charges more than the window
         // covers, or when recounting a point's seats from its live list disagrees with the walk.
         static const bool byPeak = kLicmGatePeak.asBool();
+        auto rootOf = [&](VReg v) { return near.values ? near.values->rootOf(v) : v; };
+        // EACH POINT SUMMARISED ONCE, not once per group: its live values (sorted), how many of
+        // them share each seat (copy root), and its seat count. Rebuilding a hash set of the
+        // point's live values for every group made the gate groups x points x live -- 171M
+        // insertions and 2.7 s of a cold server_demo compile, 1.3 s in ws_connection alone
+        // (689 groups, ~5900 kept points). With the summary a group's price at a point costs
+        // only the values the group moves, and the answer is the same set count.
+        struct PointSeats {
+            std::vector<VReg> live;                              // sorted, unique
+            std::vector<std::pair<VReg, uint32_t>> perSeat;      // root -> live values on it, sorted
+            uint32_t seats = 0;
+        };
+        auto summarise = [&](const std::vector<VReg>& liveIn) {
+            PointSeats s;
+            s.live = liveIn;
+            std::sort(s.live.begin(), s.live.end());
+            s.live.erase(std::unique(s.live.begin(), s.live.end()), s.live.end());
+            std::vector<VReg> roots;
+            roots.reserve(s.live.size());
+            for (VReg v : s.live) roots.push_back(rootOf(v));
+            std::sort(roots.begin(), roots.end());
+            for (VReg r : roots) {
+                if (!s.perSeat.empty() && s.perSeat.back().first == r) ++s.perSeat.back().second;
+                else s.perSeat.push_back({r, 1});
+            }
+            s.seats = static_cast<uint32_t>(s.perSeat.size());
+            return s;
+        };
+        // Built at the first group the peak model prices. `pointsAgree`: every point's seat
+        // count equals the walk's -- independent of the group, so asked once.
+        std::vector<PointSeats> seatsG, seatsX;
+        bool summarised = false, pointsAgree = true;
+        auto ensureSummaries = [&] {
+            if (summarised) return;
+            summarised = true;
+            seatsG.reserve(near.points.size());
+            seatsX.reserve(near.points.size());
+            for (const PeakPoint& p : near.points) {
+                seatsG.push_back(summarise(p.gprLive));
+                seatsX.push_back(summarise(p.xmmLive));
+                if (seatsG.back().seats != p.gpr || seatsX.back().seats != p.xmm) pointsAgree = false;
+            }
+        };
+        // The point's seats once `leaving` is gone from it and `add` is live at it: the size of
+        // { root(v) : v live, v not leaving } u { root(c) : c in add }.
+        std::vector<std::pair<VReg, uint32_t>> dropped;   // root -> live values leaving it
+        std::vector<VReg> added;
+        auto seatsAfter = [&](const PointSeats& s, const std::unordered_set<VReg>& leaving,
+                              const std::vector<VReg>& leavingList, const std::vector<VReg>& add) {
+            dropped.clear();
+            auto drop = [&](VReg v) {
+                const VReg r = rootOf(v);
+                for (auto& d : dropped) if (d.first == r) { ++d.second; return; }
+                dropped.push_back({r, 1});
+            };
+            // Whichever side is smaller is walked; both name the same values.
+            if (leavingList.size() < s.live.size()) {
+                for (VReg v : leavingList)
+                    if (std::binary_search(s.live.begin(), s.live.end(), v)) drop(v);
+            } else {
+                for (VReg v : s.live) if (leaving.count(v)) drop(v);
+            }
+            auto onSeat = [&](VReg r) -> uint32_t {
+                auto it = std::lower_bound(s.perSeat.begin(), s.perSeat.end(), r,
+                                           [](const std::pair<VReg, uint32_t>& e, VReg k) { return e.first < k; });
+                return it != s.perSeat.end() && it->first == r ? it->second : 0;
+            };
+            auto droppedOf = [&](VReg r) -> uint32_t {
+                for (const auto& d : dropped) if (d.first == r) return d.second;
+                return 0;
+            };
+            uint32_t n = s.seats;
+            for (const auto& d : dropped) if (d.second == onSeat(d.first)) --n;
+            added.clear();
+            for (VReg c : add) {
+                const VReg r = rootOf(c);
+                if (onSeat(r) > droppedOf(r)) continue;                              // still held
+                if (std::find(added.begin(), added.end(), r) != added.end()) continue;
+                added.push_back(r);
+                ++n;
+            }
+            return n;
+        };
         auto peakDeltas = [&](GroupCost& G) {
             if (!byPeak || near.points.empty()) return;
-            auto rootOf = [&](VReg v) { return near.values ? near.values->rootOf(v) : v; };
-            std::unordered_set<VReg> leaving(G.credited.begin(), G.credited.end());
-            leaving.insert(G.internal.begin(), G.internal.end());
+            std::vector<VReg> leavingList(G.credited.begin(), G.credited.end());
+            leavingList.insert(leavingList.end(), G.internal.begin(), G.internal.end());
+            std::unordered_set<VReg> leaving(leavingList.begin(), leavingList.end());
+            leavingList.assign(leaving.begin(), leaving.end());
             std::vector<VReg> addG, addX;
             for (VReg c : G.charged) (InstrAccess::isXmmVirtual(c, cfg.function) ? addX : addG).push_back(c);
             if (addG.size() > kPeakWindow || addX.size() > kPeakWindow) {
                 G.model = "inc-dec (more charged defs than the peak window)";
                 return;
             }
-            bool agree = true;
-            std::unordered_set<VReg> seats;
-            auto seatsAfter = [&](const std::vector<VReg>& live, const std::vector<VReg>& add, uint32_t walked) {
-                seats.clear();
-                for (VReg v : live) seats.insert(rootOf(v));
-                if (seats.size() != walked) agree = false;
-                seats.clear();
-                for (VReg v : live) if (!leaving.count(v)) seats.insert(rootOf(v));
-                for (VReg c : add) seats.insert(rootOf(c));
-                return static_cast<uint32_t>(seats.size());
-            };
+            ensureSummaries();
             uint32_t newG = near.belowGpr + static_cast<uint32_t>(addG.size());
             uint32_t newX = near.belowXmm + static_cast<uint32_t>(addX.size());
-            for (const PeakPoint& p : near.points) {
-                newG = std::max(newG, seatsAfter(p.gprLive, addG, p.gpr));
-                newX = std::max(newX, seatsAfter(p.xmmLive, addX, p.xmm));
+            for (size_t i = 0; i < near.points.size(); ++i) {
+                newG = std::max(newG, seatsAfter(seatsG[i], leaving, leavingList, addG));
+                newX = std::max(newX, seatsAfter(seatsX[i], leaving, leavingList, addX));
             }
-            if (!agree) {
+            if (!pointsAgree) {
                 G.model = "inc-dec (a point's recount disagrees with the walk)";
                 return;
             }
