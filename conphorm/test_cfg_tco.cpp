@@ -146,11 +146,9 @@ TEST_CASE("TCO: Small struct by value allows TCO", "[cfg][tco]") {
         struct Point { int x; int y; };
 
         // readPoint has to survive inlining for main's call to it to be the tail call
-        // under test, and it is declined on price rather than on shape: over five
-        // statements keeps it off the always-inline path, a body that grows by more
-        // than the call sequence it replaces loses the depth-0 price, and the second
-        // call site denies it the called-once shrink.
-        function readPoint(Point p) -> int {
+        // under test: #noinline says so, where a price under the inliner's limits moved
+        // with every change to them (inline-auto-max-insns=10 admitted this body at depth 0).
+        #noinline function readPoint(Point p) -> int {
             int acc = p.x;
             acc += p.y;
             acc += p.x * p.y;
@@ -179,9 +177,8 @@ TEST_CASE("TCO: Small enum passed by value allows TCO", "[cfg][tco]") {
     IR* ir = generateTestIR(rt, R"(
         enum Option : u8 { Some(int), None };
 
-        // Kept outlined the same way readPoint above is: too big for the always-inline
-        // path, net growth at depth 0, and a second call site against the shrink.
-        function getValue(Option opt) -> int {
+        // Kept outlined as readPoint above is, by #noinline.
+        #noinline function getValue(Option opt) -> int {
             if (opt.tag == Option::None) {
                 return -1;
             }

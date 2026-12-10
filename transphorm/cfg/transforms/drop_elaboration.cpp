@@ -1,6 +1,7 @@
 #include <transphorm/cfg/transforms/drop_elaboration.h>
 
 #include <transphorm/actor_charging.h>   // retargetCall: a spliced template's call in actor code
+#include <transphorm/callable_registry.h>   // qualifiedCallName: an expansion's blocks name their destructor
 #include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME -- split this pass's own row
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_access.h>
@@ -2946,8 +2947,12 @@ bool expandDropsToCalls(CFG& cfg, AnalysisManager& am) {
                 if (x64::isVirtualReg(r) && !regs.count(r)) regs.emplace(r, minter.mintLike(r));
             };
             std::unordered_map<BasicBlock*, BasicBlock*> blockOf;
+            // drop.inl.<id>.<k>.<destructor>: the expansion keeps no DROP, so its blocks say whose
+            // drop it is (an IR dump read by eye, a test asking which type was dropped).
+            const std::string whose = qualifiedCallName(dtor).c_str();
             for (size_t k = 0; k < tpl.blocks.size(); ++k) {
-                BasicBlock* nb = cfgMakeBlock(cfg, ("drop.inl." + id + "." + std::to_string(k)).c_str()).ir;
+                BasicBlock* nb =
+                    cfgMakeBlock(cfg, ("drop.inl." + id + "." + std::to_string(k) + "." + whose).c_str()).ir;
                 blockOf.emplace(tpl.blocks[k].get(), nb);
                 fromTemplate.insert(nb);
                 for (const Instruction& in : tpl.blocks[k]->instructions) {

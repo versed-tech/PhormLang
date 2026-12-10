@@ -1000,7 +1000,11 @@ Flag kInlineThreshold {"inline-threshold", FlagTier::Internal, CacheImpact::Modu
 // clang at -O2 prices every site alike; OFF keeps the depth-0 refusal (a callsite outside any
 // loop expands only at cost <= 0).
 Flag kInlineStraightLine {"inline-straight-line", FlagTier::Internal, CacheImpact::ModuleOutput, false, "price a callsite outside any loop against inline-threshold too, as one inside a loop"};
-Flag kInlineAutoMaxInsns {"inline-auto-max-insns", FlagTier::Internal, CacheImpact::ModuleOutput, 0, "expand a callsite outside any loop whose price is under this many instructions (gcc's max-inline-insns-auto, 15 at -O2); 0 = only a price of zero or less"};
+// 10, not gcc's 15 (Marc, 2026-12-10; missed_optimization_review.md 3.21): it takes the small
+// accessors a call outside a loop was left to (string's len, set_len, destructor: 30-45 units),
+// string.lifecycle -16.6% and string.build -7.7%, for +5% on server_demo's cold compile; 15
+// adds little more for a larger compile cost.
+Flag kInlineAutoMaxInsns {"inline-auto-max-insns", FlagTier::Internal, CacheImpact::ModuleOutput, 10, "expand a callsite outside any loop whose price is under this many instructions (gcc's max-inline-insns-auto, 15 at -O2); 0 = only a price of zero or less"};
 Flag kLibcallSimplify {"libcall-simplify", FlagTier::Internal, CacheImpact::ModuleOutput, true, "fold strlen of a string literal to its length, and a memcpy of a constant size to an inline copy. Default ON"};
 Flag kInlineDrops {"inline-drops", FlagTier::Internal, CacheImpact::ModuleOutput, true, "expand an inline-eligible destructor's body at each DROP site instead of calling it. Default ON"};
 Flag kInlineLifecycle {"inline-lifecycle", FlagTier::Internal, CacheImpact::ModuleOutput, true, "auto-inline constructors, and bodies that declare a local needing construction, on the same price as any other call. Default ON"};

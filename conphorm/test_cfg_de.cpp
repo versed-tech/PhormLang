@@ -14,6 +14,8 @@
 
 #include <sstream>
 #include <regex>
+#include <map>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -30,6 +32,11 @@ static Function* findFunctionByExactName(IR* ir, const char* name) {
 
 
 // Count drop sites in a function, in whichever drop form is active (see isDropSite).
+static std::map<std::string, std::string> expandedDropDestructors(Function* func);
+
+// The drops in `func`: its drop sites, and the drops expanded inline (a destructor whose body is
+// small enough -- string's -- is expanded at its DROP site, which then no longer exists). An
+// expansion is counted by its id, not by one block: later passes may merge any of them.
 int countDropInstructions(Function* func) {
     int count = 0;
     for (const auto& block : func->blocks) {
@@ -39,13 +46,31 @@ int countDropInstructions(Function* func) {
             }
         }
     }
-    return count;
+    return count + static_cast<int>(expandedDropDestructors(func).size());
 }
 
-// f(type) for each drop site in `func`, REQUIREing that it names a type. False when `func`
-// has no drop site.
+// The destructor each drop expanded inline in `func` ran, by expansion id: its blocks are named
+// drop.inl.<id>.<k>.<destructor's call name>.
+static std::map<std::string, std::string> expandedDropDestructors(Function* func) {
+    std::map<std::string, std::string> byId;
+    static const std::string prefix = "drop.inl.";
+    for (const auto& block : func->blocks) {
+        const std::string label(block->label.c_str());
+        if (!label.starts_with(prefix)) continue;
+        const size_t idEnd = label.find('.', prefix.size());
+        REQUIRE(idEnd != std::string::npos);
+        const size_t kEnd = label.find('.', idEnd + 1);
+        REQUIRE(kEnd != std::string::npos);
+        byId[label.substr(prefix.size(), idEnd - prefix.size())] = label.substr(kEnd + 1);
+    }
+    return byId;
+}
+
+// f(type) for each drop in `func`, REQUIREing that it names a type: a drop site's, and for a drop
+// expanded inline, its destructor's receiver (the expansion's blocks name the destructor). False
+// when `func` has no drop.
 template <typename F>
-static bool forEachDroppedType(Function* func, F&& f) {
+static bool forEachDroppedType(Runtime& rt, Function* func, F&& f) {
     bool any = false;
     for (const auto& block : func->blocks) {
         for (const auto& instr : block->instructions) {
@@ -55,6 +80,18 @@ static bool forEachDroppedType(Function* func, F&& f) {
             f(type);
             any = true;
         }
+    }
+    for (const auto& [id, name] : expandedDropDestructors(func)) {
+        (void)id;
+        const CallableInfo* dtor = rt.callables.resolveCallName(ISymbol::intern(name));
+        INFO("expanded drop's destructor: " << name);
+        REQUIRE(dtor != nullptr);
+        // A destructor's signature is [void, T*].
+        REQUIRE(dtor->signature.size() == 2);
+        REQUIRE(dtor->signature[1]);
+        REQUIRE(dtor->signature[1]->base);
+        f(dtor->signature[1]->base);
+        any = true;
     }
     return any;
 }
@@ -175,7 +212,7 @@ TEST_CASE("DropElaboration - DROP has valid type ID", "[drop][arrays]") {
 
 
     // Find the drop site and verify it names a real type
-    REQUIRE(forEachDroppedType(ir->mainFunction, [&](const TypeInfo* type) {
+    REQUIRE(forEachDroppedType(rt, ir->mainFunction, [&](const TypeInfo* type) {
         // Should be a droppable type (the array has a destructor --
         // that's why drop elaboration emitted a DROP for it)
         REQUIRE(rt.types.hasDestructor(type));
@@ -445,10 +482,10 @@ TEST_CASE("DropElaboration - String DROP has correct type ID", "[drop][strings]"
     )");
     runTestPipeline(rt, ir);
 
-
-    // Find the DROP instruction and verify it has string type
+    // The drop's type: its destructor call's receiver, or (inline-drops) the destructor its
+    // expanded body came from, which the expansion's blocks name.
     bool foundStringDrop = false;
-    forEachDroppedType(ir->mainFunction, [&](const TypeInfo* type) {
+    forEachDroppedType(rt, ir->mainFunction, [&](const TypeInfo* type) {
         if (type == stringTypeOf(rt)) foundStringDrop = true;
     });
     REQUIRE(foundStringDrop);
@@ -460,20 +497,20 @@ TEST_CASE("DropElaboration - Multiple strings get multiple DROPs", "[drop][strin
     IR* ir = generateTestIR(rt, R"(
         import string;
         function main() -> int {
-            string a = "first";
-            string b = "second";
-            string c = "third";
+            string a = "the first string, too long for the inline buffer";
+            string b = "the second string, too long for the inline buffer";
+            string c = "the third string, too long for the inline buffer";
             return 0;
         }
     )");
     runTestPipeline(rt, ir);
 
-
-    // Count EXECUTED drops. Under the glue-drop model each string is torn down by a
-    // SINGLE DROP that dispatches to string's destructor (destructor@string) — string's
-    // stringData is a union owned by that user dtor, so there's no separate field DROP.
-    // Three strings => 3 DROPs.
-    REQUIRE(executedDropCount(*ir) == 3);
+    // Each string torn down once: three heap buffers, three frees. Counted as FREES, which
+    // every form of a drop executes -- its destructor call, or (inline-drops) the destructor's
+    // body expanded in place, which executes no drop instruction. Strings too long for the
+    // inline buffer, so each has a buffer to free.
+    const int executedFrees = countExecutedPattern(executeWithTrace(*ir), R"(call __builtin__\.free@u8\*)");
+    REQUIRE(executedFrees == 3);
 }
 
 TEST_CASE("DropElaboration Exec - Returned string not dropped", "[drop][strings][exec]") {
@@ -484,7 +521,7 @@ TEST_CASE("DropElaboration Exec - Returned string not dropped", "[drop][strings]
     IR* ir = generateTestIR(rt, R"(
         import string;
         function makeString() -> string {
-            string s = "hello";
+            string s = "hello, a string far too long for the inline buffer";
             return s;
         }
 
@@ -499,15 +536,15 @@ TEST_CASE("DropElaboration Exec - Returned string not dropped", "[drop][strings]
     Function* makeStringFunc = findFunctionByName(ir, "makeString");
     REQUIRE(makeStringFunc != nullptr);
 
-    // Execute with trace to count actual drops
     std::string trace = executeWithTrace(*ir);
 
-    // makeString creates 1 string, main creates 1 string (result).
-    // The returned string transfers ownership, so only main's copy should be dropped.
-    // Under the glue-drop model that's a SINGLE DROP dispatching to destructor@string
-    // (no separate stringData field DROP). Total: 1 DROP executed.
-    int executedDrops = countExecutedDrops(trace);
-    REQUIRE(executedDrops == 1);
+    // makeString builds one string; the return transfers it, so only main drops it: its heap
+    // buffer is freed exactly once. Counted as FREES, which every form of the drop executes --
+    // a DROP, its destructor call, or (inline-drops) the destructor's body expanded in place,
+    // which executes no DROP at all. A string too long for the inline buffer, so it has one.
+    // A drop in makeString as well would free it twice.
+    const int executedFrees = countExecutedPattern(trace, R"(call __builtin__\.free@u8\*)");
+    REQUIRE(executedFrees == 1);
 }
 
 TEST_CASE("DropElaboration Exec - String cleanup doesn't crash", "[drop][strings][exec]") {
@@ -1164,7 +1201,7 @@ TEST_CASE("DropElaboration - HMap DROP has valid type ID", "[drop][hmap]") {
     runTestPipeline(rt, ir);
 
     // Find the DROP instruction and verify it has a valid hmap type ID
-    REQUIRE(forEachDroppedType(ir->mainFunction, [](const TypeInfo* type) {
+    REQUIRE(forEachDroppedType(rt, ir->mainFunction, [](const TypeInfo* type) {
         // Should be a struct type (umap is a std struct)
         REQUIRE(type->kind == TypeInfo::Kind::STRUCT);
     }));

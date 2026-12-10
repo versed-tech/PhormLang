@@ -2814,12 +2814,9 @@ void ModuleLoader::applyImportedFunctionRegistrations(const ModuleInterface& ifa
     // `Handle<B>()` (`Handle$A@void`, `Handle$B@void`) both became `Handle@void`, and B's
     // default constructor slot held A's. An FN_SPECIALIZATION entry is no lifecycle member:
     // its generic reaches it by that mangled name.
-    // We also pre-register the callable if it doesn't exist yet -- irgen's
-    // importModule pass runs AFTER type-checking, so at this point the .pmod's
-    // internal-function callables aren't in the registry yet. Without the
-    // pre-registration, the lookup fails, destructor_ never gets linked on
-    // imported generic specializations, and drop elaboration emits DROPs that
-    // silently dispatch to a null destructor_ at runtime -- a memory leak.
+    // A lifecycle member's callable is pre-registered if the registry has none yet: without it
+    // destructor_ is never linked on an imported generic specialization, and drop elaboration
+    // emits DROPs that dispatch to a null destructor_ at run time -- a leak.
     for (const auto& ifunc : iface.internalFunctions) {
         ISymbol regModule = ifunc.sourceModule.empty() ? qualifier : ifunc.sourceModule;
         TypeInfo::Signature sig = importedSignature(callables.types(), ifunc);
@@ -2828,6 +2825,21 @@ void ModuleLoader::applyImportedFunctionRegistrations(const ModuleInterface& ifa
         auto ctorStructType = CallableRegistry::classifyAsCtor(ifunc.name, sig);
         bool isDtor = (ifunc.name == sym::KW_DESTRUCTOR);
         if (!ctorStructType && !isDtor) continue;
+        // NOT A CONSTRUCTOR THAT FILLS NO SLOT AND SETS NO TRAIT (a converting or other
+        // parameterized one: `Array(const T<N> buf)`). Pre-registered, it is a bodyless stub
+        // with no AST the checker's lookups take for a finished specialization
+        // (findConvertingCtor, the explicit-ctor path), so the consumer never specializes the
+        // template and never makes its own inline decision -- which only a module loaded from
+        // its IMAGE has, since an in-process module publishes its interface without internals.
+        // A cold and a warm build then differed (program_determinism_selftest: test_env's
+        // scratch_file inlined `Array@const string<2>` cold and called it warm). Without the
+        // stub both sides specialize from the template (cross_module_inline.md D7), and the
+        // body is still served from the image rather than rebuilt.
+        if (ctorStructType) {
+            const TypeRegistry::ConstructorFacts f = callables.types().constructorFacts(
+                ctorStructType, sig, /*deleted=*/false, (ifunc.flags & FN_SYNTHESIZED) != 0);
+            if (!f.hasSlot && (f.flags & ~callables.types().bits().HAS_CONSTRUCTOR) == 0) continue;
+        }
 
         const ISymbol mangled = ifunc.mangledName;
         auto* callable = callables.get(mangled, regModule);
