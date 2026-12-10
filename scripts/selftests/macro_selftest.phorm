@@ -212,6 +212,25 @@ function t_name_splice() -> int {
 }
 
 // ============================================================================
+// A splice as a call's callee: `$f($a)` calls the spliced f with the spliced a
+// (it parsed as `$(f($a))`, calling f in the handler), and a spliced TYPE as the
+// callee is that type's constructor call.
+// ============================================================================
+function call_with(Syntax callee, Syntax arg) -> Syntax { return quote { $callee($arg) }; }
+function inc_spliced(int x) -> int { return x + 1; }
+struct SplicedCtor { int v; }
+function SplicedCtor() -> SplicedCtor { SplicedCtor s; s.v = 9; return s; }
+function construct(Syntax t) -> Syntax { return quote { $t() }; }
+
+function t_callee_splice() -> int {
+    int f = 0;
+    f += eq_i("callee splice: a function", #graft call_with(quote { inc_spliced }, quote { 41 }), 42);
+    SplicedCtor s = #graft construct(parse_type("SplicedCtor"));
+    f += eq_i("callee splice: a type is its constructor", s.v, 9);
+    return f;
+}
+
+// ============================================================================
 // Text splices take the top level's forms: `export` and an #on_entry hook
 // ============================================================================
 // An expansion lands at a module's top level, so its text may declare what the top level
@@ -465,9 +484,13 @@ struct DotTriple { int a; int b; int c; }
 function DotTriple() -> DotTriple { DotTriple r; r.a = 10; r.b = 20; r.c = 30; return r; }
 struct DotPlain { int a; int b; }   // no default ctor
 
+function et_take(int v) -> int { return v + 1; }
+
 function t_expected_dot() -> int {
     int f = 0;
     int e1 = et_namelen/whatever/;   f += eq_i("expected_type assign target int", e1, 3);
+    // A call's argument slot is a context too, a numeric one included (it was withheld there).
+    f += eq_i("expected_type in a call's int argument slot", et_take(et_namelen/whatever/), 4);
     size_t e2 = et_namelen/whatever/; f += eq_i("expected_type distinguishes size_t", int(e2), 6);
     EtTriple et = et_fields/whatever/; f += eq_i("expected_type struct field count", et.a, 3);
     DotBox b0 = .{};                 f += eq_i("dot empty invokes default ctor", b0.value, 42);
@@ -579,6 +602,7 @@ function main() -> int {
     fails += t_literal_handlers();
     fails += t_reflection();
     fails += t_name_splice();
+    fails += t_callee_splice();
     fails += t_top_level_text();
     fails += t_type_apply_splices();
     fails += t_decorator();

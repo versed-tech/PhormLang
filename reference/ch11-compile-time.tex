@@ -4,7 +4,7 @@
 \label{ch:comptime}
 
 Phorm provides compile-time evaluation features that enable generic programming,
-constant computation, and metaprogramming---all resolved during compilation with
+constant computation, and metaprogramming, all resolved during compilation with
 zero runtime overhead.
 
 \section{Generic Functions}
@@ -24,7 +24,7 @@ function<T> identity(T x) -> T {
 
 // Usage - T is inferred from the argument type
 int a = identity(42);         // T = int
-string s = identity("hello"); // T = string
+auto s = identity("hello");   // T = char* (a string literal is a char*)
 \end{lstlisting}
 
 A generic function declares one or more \emph{type parameters} inside angle
@@ -70,7 +70,7 @@ and generic struct/enum types:
 
 If the same type parameter is inferred to be two different types (e.g.,
 \texttt{T = int} from one argument and \texttt{T = string} from another),
-the compiler emits an error.
+no overload matches and the compiler reports an error.
 
 \subsection{Explicit Type Arguments}
 
@@ -78,7 +78,12 @@ When inference is ambiguous or impossible, type arguments can be specified
 explicitly at the call site:
 
 \begin{lstlisting}
-sort<string>(ambiguous_arr);
+function<T> make_zero() -> T {
+    T z;
+    return z;
+}
+
+int a = make_zero<int>();   // T appears only in the return type
 \end{lstlisting}
 
 Explicit type arguments use the same angle-bracket syntax as container types.
@@ -107,7 +112,7 @@ int r = apply(identity<int>, 77);  // r = 77
 This works because the specialization is forced when the type arguments are
 provided, producing a concrete function that can be referenced by pointer.
 The same specialization is reused whether triggered by a call site or a value
-expression---the cache key is the tuple of concrete type arguments.
+expression: the cache key is the tuple of concrete type arguments.
 
 \subsection{Monomorphization}
 
@@ -122,7 +127,7 @@ int a = double_it(21);     // Generates double_it__int
 double d = double_it(1.5); // Generates double_it__double
 \end{lstlisting}
 
-Specializations are cached---calling \texttt{double\_it(10)} and
+Specializations are cached: calling \texttt{double\_it(10)} and
 \texttt{double\_it(20)} reuses the same \texttt{double\_it\_\_int} function.
 
 \subsection{Generic Functions with Control Flow}
@@ -216,12 +221,13 @@ sort(points);  // Uses operator< for Point
 \subsection{Constraints and Limitations}
 
 \begin{itemize}
-    \item Type parameters must appear in the function's parameter list (the
-        compiler cannot infer types that only appear in the return type or body)
+    \item The compiler infers a type parameter only from the parameter list;
+        one that appears only in the return type or body is given explicitly at
+        the call (\texttt{make\_zero<int>()})
     \item Recursive generic functions are supported when the recursive call uses
         the same type parameters
     \item There is no explicit constraint syntax (e.g., ``T must support
-        \texttt{<}'')---constraints are checked implicitly when the specialization
+        \texttt{<}''); constraints are checked implicitly when the specialization
         is type-checked
 \end{itemize}
 
@@ -286,27 +292,10 @@ Result<int, string> r = Result<int, string>::Ok(99);
 
 \subsection{Generic Constructors and Destructors}
 
-Template constructors and destructors can be defined for generic types using
-explicit type parameter syntax. The type parameters are declared in angle
-brackets after the \texttt{constructor} or \texttt{destructor} keyword:
-
-\begin{lstlisting}
-struct<T> Box {
-    T value;
-};
-
-// Template constructor - type parameter declared explicitly
-constructor<T>(Box<T>* this_) {
-    // Initialization logic
-}
-
-// Template destructor - same explicit syntax
-destructor<T>(Box<T>* this_) {
-    // Cleanup logic
-}
-\end{lstlisting}
-
-Multiple type parameters are supported for multi-parameter generic types:
+A constructor of a generic type is an ordinary generic function named after
+the type and returning the type; a destructor is written with the
+\texttt{destructor} keyword and the type, whose receiver is the implicit
+\texttt{this}. Both declare their type parameters in angle brackets:
 
 \begin{lstlisting}
 struct<K, V> Pair {
@@ -314,20 +303,23 @@ struct<K, V> Pair {
     V second;
 };
 
-constructor<K, V>(Pair<K, V>* this_, K f, V s) {
-    this_.first = f;
-    this_.second = s;
+function<K, V> Pair(K f, V s) -> Pair<K, V> {
+    Pair<K, V> result;
+    result.first = f;
+    result.second = s;
+    return result;
 }
 
-destructor<K, V>(Pair<K, V>* this_) {
-    // Cleanup logic
+destructor<K, V> Pair<K, V> {
+    // Cleanup logic; the fields are destroyed afterwards
 }
+
+Pair<int, string> p = Pair<int, string>(1, "one");
 \end{lstlisting}
 
-The explicit \texttt{<T>} syntax is required---the compiler does not infer
-type parameters from the struct type in the parameter list. Template
-constructors and destructors are instantiated alongside the type when it
-is specialized.
+Template constructors and destructors are instantiated alongside the type when
+it is specialized (see Chapter~\ref{ch:functions} for constructors and
+destructors in general).
 
 \subsection{Nested and Container Fields}
 
@@ -409,8 +401,8 @@ embeds the result as a constant in the compiled program.
 \begin{lstlisting}
 // #run as expression - result becomes a constant
 const int[] SINE_TABLE = #run {
-    int[] table = [];
-    for 0..255 : i {
+    int[] table;
+    for 0..int(255) : i {
         push(table, computeSine(i));
     }
     return table;
@@ -418,17 +410,15 @@ const int[] SINE_TABLE = #run {
 
 // #run as statement - compile-time side effects
 #run {
-    if (BUFFER_SIZE % 64 != 0) {
-        // Use #assert for compile-time validation instead
-    }
-};
+    print("compiling");
+}
 \end{lstlisting}
 
 The body of a \texttt{\#run} block is executed by the interpreter during
 compilation. The return value is embedded as a compile-time constant.
 
 Visibility depends on where the block sits. A \texttt{\#run} used as an
-expression --- a global initializer, or inside a function body --- is evaluated
+expression (a global initializer, or inside a function body) is evaluated
 against the source prefix, so it sees only functions and constants defined
 \emph{before} it. A top-level statement-form \texttt{\#run} is instead evaluated
 after all function bodies have been generated, so it may call any function in
@@ -457,7 +447,7 @@ producing a compile-time constant that is embedded at the use site:
 function main() -> int {
     int x = #run {
         int sum = 0;
-        for 1..=10 : i { sum = sum + i; }
+        for 1..=int(10) : i { sum = sum + i; }
         return sum;
     };
     // x is the compile-time constant 55
@@ -465,125 +455,55 @@ function main() -> int {
 }
 \end{lstlisting}
 
-This works in any expression context---variable initializers, function
+This works in any expression context: variable initializers, function
 arguments, return statements, etc.
 
-\section{Compile-Time Code Generation (\texttt{\#insert})}
-\label{sec:comptime-insert}
+\section{Compile-Time Code Generation (\texttt{\#graft})}
+\label{sec:comptime-graft}
 
-The \texttt{\#insert} directive evaluates an expression at compile time, treats the result as Phorm source text, parses and type-checks it as if the user had written it inline, and splices the resulting declarations into the surrounding scope. It is the metaprogramming complement to \texttt{\#run}: \texttt{\#run} produces a \emph{value}, \texttt{\#insert} produces \emph{code}.
+The \texttt{\#graft} directive evaluates an expression at compile time, takes
+the \texttt{Syntax} value it returns, and splices that code into the program in
+place of the directive. It is the code-generating counterpart of \texttt{\#run}:
+\texttt{\#run} produces a \emph{value}, \texttt{\#graft} produces \emph{code}.
+The \texttt{Syntax} type, \texttt{quote}, and how \texttt{\#graft} places what
+\texttt{quote} builds are described in Chapter~\ref{ch:macros}.
 
-\subsection{Syntax}
-
-\begin{lstlisting}
-#insert <expr>;
-\end{lstlisting}
-
-\texttt{<expr>} must evaluate to an \emph{owned} \texttt{char*} --- a null-terminated source buffer the compiler frees, exactly once, at the directive boundary. The compiler runs the expression through the same compile-time evaluator used for \texttt{\#run}, copies the text out, and then frees the buffer. This is a uniform ownership contract (the same one \texttt{\#literal} handlers obey, see \autoref{sec:comptime-sigil}); there is no special-case.
-
-Because the contract is \emph{transfer of ownership}, the source must hand out a buffer that is safe to \texttt{free()}:
-
-\begin{itemize}
-    \item From a \texttt{string}, bridge with \texttt{release(\&s)} (\texttt{string} module; returns a fresh owned \texttt{char*}).
-    \item From a string literal or a borrowed \texttt{char*}, bridge with \texttt{strdup(p)} (\texttt{string} module; allocates an owned copy).
-\end{itemize}
-
-A non-owned source --- a bare \texttt{\#insert "..."} string literal, a function that \texttt{return}s a string literal, or a borrowed view such as \texttt{\#insert data(\&s)} --- violates the contract and traps at compile time with \texttt{phorm\_free: pointer ... was never allocated}. This is by design: \texttt{char*} carries no ownership, so the producer must declare it explicitly. (A bare \texttt{\#insert "literal";} is pointless regardless --- just write the code; the directive exists for \emph{generated} source.)
-
-Currently only top-level (module-scope) usage is supported; function-body and struct-field contexts are reserved for future work.
-
-\subsection{Direct \texttt{char*} Source}
+At module scope the operand yields declarations. A handler builds them with
+\texttt{quote}, or parses them from text with \texttt{parse\_stmt}:
 
 \begin{lstlisting}
-function gen() -> char* {
-    // strdup(): hand out an OWNED copy the compiler frees.
-    return strdup("function generated() -> int { return 42; }");
+function build_decls() -> Syntax {
+    return quote {
+        function generated() -> int { return 42; }
+    };
 }
 
-#insert gen();
+function make_point() -> Syntax {
+    return parse_stmt("struct Pt { int x; int y; }");
+}
+
+#graft build_decls();
+using struct Pt = #graft make_point();
 
 function main() -> int {
-    return generated();   // 42
+    Pt p = Pt{3, 4};
+    print(`{generated()} {p.x + p.y}`);   // 42 7
+    return 0;
 }
 \end{lstlisting}
 
-The compiler evaluates \texttt{gen()} during type-checking (against the prefix of the program defined above the directive), captures the returned \texttt{char*}, parses and type-checks the resulting source, splices the parsed top-level declarations in place of the directive, and frees the captured buffer. The injected code is indistinguishable from hand-written code in error messages: a synthetic source buffer (named \texttt{<\#insert at line N>}) is registered with the diagnostic engine so type errors in the generated text point at the offending line of generated source rather than at the directive site.
+The operand is evaluated against everything declared \emph{above} the
+directive, so a handler cannot call a function defined below it. The
+\texttt{using struct Name = \#graft handler(...);} form takes a handler that
+returns a \emph{struct} declaration; the name is registered when the line is
+parsed, so signatures written elsewhere in the unit may name the type before the
+handler has run.
 
-\subsection{\texttt{string} Source: Explicit Bridge}
-
-A \texttt{string} value does \emph{not} implicitly satisfy the directive (earlier versions auto-lifted it through a synthesised \texttt{\#run} global; that machinery is removed). Build the source as a \texttt{string} for ergonomics, then hand ownership out as a \texttt{char*} with the \texttt{string} module's \texttt{release}:
-
-\begin{lstlisting}
-function gen() -> char* {
-    string out = "";
-    out = concat(out, "function generated() -> int { return 42; }");
-    return release(&out);   // string -> owned char*; out destructs normally
-}
-
-#insert gen();
-\end{lstlisting}
-
-\texttt{release(string* s)} allocates a fresh \texttt{char*}, copies the string's bytes, NUL-terminates, and returns it; \texttt{*s} is left intact and destructs normally. The compiler frees the returned buffer at the directive boundary --- two distinct owners, no double free, no leak. A \texttt{string}-typed value given \emph{directly} to \texttt{\#insert} is a type error whose diagnostic names the bridge (\texttt{release(\&s)} for a \texttt{string}, \texttt{strdup(p)} for a literal/borrowed \texttt{char*}).
-
-\subsection{Examples}
-
-\begin{lstlisting}
-// Code generation from a structured description (e.g. a JSON schema).
-// Built as a string for ergonomics, released as an owned char*.
-function generateGetters() -> char* {
-    string out = "";
-    out = concat(out, "function get_x(Point* p) -> int { return p.x; }\n");
-    out = concat(out, "function get_y(Point* p) -> int { return p.y; }\n");
-    return release(&out);
-}
-
-struct Point { int x; int y; }
-
-#insert generateGetters();
-
-function main() -> int {
-    Point p = Point{ 3, 4 };
-    return get_x(&p) + get_y(&p);   // 7
-}
-\end{lstlisting}
-
-\begin{lstlisting}
-// char* generator (register/macro-table expansion). The body is a
-// string literal (rodata), so strdup() it to hand out an owned copy.
-function gen_register_table() -> char* {
-    return strdup(
-        "const int RAX = 0;\n"
-        "const int RCX = 1;\n"
-        "const int RDX = 2;\n"
-        "const int RBX = 3;\n");
-}
-
-#insert gen_register_table();
-\end{lstlisting}
-
-\subsection{Visibility Rules}
-
-The directive's source expression is evaluated against everything declared \emph{above} it in the same source file (or imported above it). Forward references --- functions defined below the directive --- are not visible to the generator, since the compile-time evaluator runs the prefix as a self-contained program.
-
-\subsection{Error Reporting}
-
-Type errors and parse errors in the generated source resolve to the synthetic source buffer's line numbers. A diagnostic from \texttt{\#insert} output reads, e.g.:
-
-\begin{verbatim}
-error: undeclared identifier 'foo'
-  --> <#insert at line 7>:3:14
-   |
- 3 |     return foo();
-   |            ^^^
-\end{verbatim}
-
-The directive site (line 7 in the host file) appears in the buffer name; the line/column are within the generated source. Setting \texttt{DUMP\_IR=1} or \texttt{DUMP\_TRACE=1} additionally writes the entire generated buffer to standard error, which is the most reliable way to inspect what the generator actually produced.
-
-\subsection{Sigil Literals (\texttt{\#literal})}
+\section{Sigil Literals (\texttt{\#literal})}
 \label{sec:comptime-sigil}
 
-\texttt{\#literal} registers a user-defined sigil literal --- a delimited
-form such as \texttt{re/pattern/flags} or \texttt{f`text \{expr\}`} --- whose
+\texttt{\#literal} registers a user-defined sigil literal, a delimited
+form such as \texttt{re/pattern/flags} or \texttt{f`text \{expr\}`}, whose
 content is handed to a compile-time handler that builds the expression it
 stands for. The handler returns that expression as a \texttt{Syntax} value,
 usually through \texttt{quote}, and the compiler splices it at the use site.
@@ -618,7 +538,7 @@ A no-prefix sigil whose open delimiter is also an operator (\texttt{/} for
 regex, \texttt{[} for comprehensions) is dispatched by \emph{Pratt parser
 position}, not reserved: in operand (nud) position the delimiter begins the
 sigil; in operator (led) position it is the operator (division, indexing), so
-the two never collide. For \texttt{[}, dispatch is \emph{buffer-first} --- the
+the two never collide. For \texttt{[}, dispatch is \emph{buffer-first} - the
 parser tries the primitive buffer literal \texttt{[a, b, c]} and only routes
 the bracket body to the \texttt{[} handler when that parse hits a non-buffer
 separator (e.g.\ \texttt{for}).
@@ -632,7 +552,7 @@ has no other meaning (member access requires an LHS), so the form is
 non-conflicting. Without a matching registration, \texttt{.} keeps its
 \texttt{DOT} (member-access) tokenization. The \texttt{structs} module
 (\texttt{structs.phorm}, part of \texttt{std}) uses this slot to ship a Zig-style anonymous
-struct literal --- see Section~\ref{sec:stdlib-structs} in
+struct literal - see Section~\ref{sec:stdlib-structs} in
 Chapter~\ref{ch:stdlib}.
 
 \section{Compile-Time Assertions (\texttt{\#assert})}
@@ -683,7 +603,7 @@ of platform-specific code that would otherwise cause parse errors (e.g.,
 #endif
 \end{verbatim}
 
-The condition is always wrapped in parentheses --- this mirrors the
+The condition is always wrapped in parentheses - this mirrors the
 runtime \texttt{if (cond)} syntax and bounds the condition expression so
 the body's first token can be anything (including operators like
 \texttt{*}, \texttt{(}, or \texttt{[}) without being consumed as a binary
@@ -731,8 +651,8 @@ Two rules govern a comparison that cannot simply be computed:
           \texttt{\#if (FEATURE)} select a default when \texttt{--define=FEATURE}
           was not given. Test presence with \texttt{\#defined(NAME)}.
     \item \textbf{A string compares only with a string.} A string literal or
-          string-valued define compared with anything else --- an integer, an
-          enum variant, a qualified name --- is a compile error, not a quiet
+          string-valued define compared with anything else - an integer, an
+          enum variant, a qualified name - is a compile error, not a quiet
           ``unequal''. A stale \texttt{\#if (PLATFORM == OS::Windows)} (the
           \texttt{OS} enum does not exist) is reported rather than silently
           compiling its branch out.
@@ -759,10 +679,10 @@ Supported operations in compile-time expressions:
     \item Logical operators: \texttt{\&\&}, \texttt{||}, \texttt{!}
     \item Comparison operators: \texttt{==}, \texttt{!=}, \texttt{<}, \texttt{<=}, \texttt{>}, \texttt{>=}
     \item Arithmetic operators: \texttt{+}, \texttt{-}, \texttt{*}, \texttt{/}, \texttt{\%}
-    \item Compile-time intrinsic calls: \texttt{sizeof<T>()},
-          \texttt{has\_constructor<T>()}, \texttt{has\_destructor<T>()},
-          \texttt{needs\_cleanup<T>()}, \texttt{needs\_construction<T>()},
-          \texttt{hasTrait<T>("NAME")}
+    \item Compile-time intrinsic calls: the intrinsics of
+          Section~\ref{sec:comptime-intrinsics} (\texttt{sizeof<T>()},
+          \texttt{has\_constructor<T>()}, \texttt{needs\_cleanup<T>()},
+          \texttt{hasTrait<T>("NAME")}, and the rest)
     \item Parenthesized sub-expressions
 \end{itemize}
 
@@ -789,7 +709,7 @@ The compiler injects the following comptime defines:
 
 \subsection{The \texttt{PLATFORM} Define}
 
-\texttt{PLATFORM} is the standard compiler-provided target marker --- the
+\texttt{PLATFORM} is the standard compiler-provided target marker - the
 equivalent of C's \texttt{\_WIN32}, Rust's \texttt{cfg(windows)}, or Nim's
 \texttt{defined(windows)}. It is a comptime define of type \texttt{char*}, not
 a runtime global, and there is no built-in \texttt{OS} enum.
@@ -803,7 +723,7 @@ or a config-file line:
 \end{lstlisting}
 
 Code that needs a \emph{runtime} OS check writes ordinary code / FFI, or
-defines its own enum --- \texttt{PLATFORM} exists only at compile time.
+defines its own enum - \texttt{PLATFORM} exists only at compile time.
 
 \subsection{Key Differences from Compile-Time Type Branching}
 
@@ -829,7 +749,7 @@ Use case & Platform-specific FFI, features & Type-specialized code \\
 Within generic function bodies (including generic constructors and destructors),
 \texttt{\#if} and \texttt{\#switch} directives compare type parameters to
 concrete types at specialization time. The non-matching branches are eliminated
-entirely---they are parsed but never type-checked, allowing branches to contain
+entirely: they are parsed but never type-checked, allowing branches to contain
 code that would not type-check for other type arguments.
 
 \subsection{\texttt{\#if} / \texttt{\#elseif} / \texttt{\#else} / \texttt{\#endif}}
@@ -858,7 +778,7 @@ When \texttt{serialize} is specialized for \texttt{int}, the compiler:
 
 The condition is always parenthesized (same as runtime
 \texttt{if (cond)}); this bounds the condition so the branch body can
-start with any token---including \texttt{*}, \texttt{(}, or \texttt{[}
+start with any token, including \texttt{*}, \texttt{(}, or \texttt{[}
 which would otherwise be eaten as binary continuations of the condition.
 Both \texttt{\#else} and \texttt{\#elseif} clauses are optional. The
 block must end with \texttt{\#endif}. Nesting is fully supported:
@@ -896,7 +816,7 @@ function<T> type_name(T value) -> string {
 \end{lstlisting}
 
 Multiple case values can be listed on a single \texttt{case} line, separated
-by commas. The \texttt{default} clause is optional---if no case matches and
+by commas. The \texttt{default} clause is optional: if no case matches and
 there is no default, the entire \texttt{\#switch} is removed.
 
 \texttt{\#switch} can be nested and can contain \texttt{\#if} directives
@@ -913,8 +833,10 @@ conditions:
 \end{lstlisting}
 
 These comparisons operate on type identities (pointer equality of interned
-types). They are only valid inside generic function/constructor/destructor
-bodies. Using them in non-generic code is a compile error.
+types). A type parameter such as \texttt{T} names a type only inside the
+generic function/constructor/destructor body that declares it; elsewhere
+\texttt{\#if (T == int)} is an error (``Unknown type 'T'''), while a comparison
+of two concrete types such as \texttt{\#if (int == int)} is accepted.
 
 \subsection{Scope and Evaluation}
 
@@ -971,7 +893,7 @@ This is useful for:
     \item Pre-generating specializations to control compilation order
 \end{itemize}
 
-Explicit and inferred specializations share the same cache---calling
+Explicit and inferred specializations share the same cache: calling
 \texttt{lerp<float>(...)} and \texttt{lerp(0.0, 1.0, 0.5)} (where
 \texttt{T} is inferred as \texttt{float}) both reuse the same compiled
 function.
@@ -994,7 +916,7 @@ Generic operators follow the same rules as generic functions:
 \begin{itemize}
     \item Type parameters are inferred from operand types at each use site
     \item Each unique combination of concrete types produces a separate specialization
-    \item Specializations are cached---reused across all call sites with the same types
+    \item Specializations are cached, reused across all call sites with the same types
     \item Operators used on type parameters (e.g., \texttt{+} in the body above) are
         resolved against the concrete type at specialization time
 \end{itemize}
@@ -1002,16 +924,19 @@ Generic operators follow the same rules as generic functions:
 Generic operators work with the \texttt{\#operator} directive for custom lexemes:
 
 \begin{lstlisting}
-#operator "??", infix, 3, right
+#operator "?:", infix, 3, right
 
-operator<T> ?? (T lhs, T rhs) -> T {
+operator<T> ?: (T lhs, T rhs) -> T {
     if (lhs != 0) { return lhs; }
     return rhs;
 }
 
-int r1 = 0 ?? 42;         // Specializes ??<int>
-double r2 = 0.0 ?? 1.5;   // Specializes ??<double>
+int r1 = 0 ?: 42;         // Specializes ?:<int>, r1 = 42
+double r2 = 0.0 ?: 1.5;   // Specializes ?:<double>, r2 = 1.5
 \end{lstlisting}
+
+A lexeme another module already registered (the \texttt{optional} module owns
+\texttt{??}) is a compile error.
 
 See Appendix~\ref{app:operators} for complete operator reference and examples.
 
@@ -1046,10 +971,10 @@ detailed examples and rules.
 The Structure-of-Buffers (SOB) transform converts a struct's fields into
 parallel fixed-size buffers, improving cache performance for data-oriented
 workloads. It is a compile-time directive that produces a regular struct
-type---all existing operations (member access, indexing, \texttt{len}, etc.)
+type: all existing operations (member access, indexing, \texttt{len}, etc.)
 work automatically.
 
-\subsection{\texttt{\#SOB} --- Structure of Buffers}
+\subsection{\texttt{\#SOB} - Structure of Buffers}
 
 \texttt{\#SOB(Struct, N)} transforms each field of type \texttt{T} into
 \texttt{T<N>} (a fixed-size stack-allocated buffer). The size parameter is
@@ -1113,6 +1038,7 @@ using<T> TlsResult  = Result<string, T>;
 
 // Multiple type parameters
 using<K,V> Cache = omap<K, Array<V>>;
+using<K,V> Cache2 = omap<K, V[]>;   // the same type, written with the [] suffix
 
 // Usage - specializes the alias
 OdbcResult<int> count = query_count(conn)!;
@@ -1127,19 +1053,19 @@ parameters, return types, and constructor call expressions. They are serialized 
 \subsection{Scoped Type Aliases in Structs}
 
 The \texttt{using} directive can also appear inside generic struct bodies to define
-\emph{scoped type aliases} --- associated types accessible via \texttt{StructName::alias}
+\emph{scoped type aliases} - associated types accessible via \texttt{StructName::alias}
 or \texttt{T::alias} in generic code.
 
 \begin{lstlisting}
-struct<T> Array {
+struct<T> Wrap {
     using element_type = T;
     T* ptr;
 };
 
 // Concrete access:
-Array<int>::element_type x = 42;  // int
+Wrap<int>::element_type x = 42;  // int
 
-// Generic access:
+// Generic access (the array module's Array<T> defines element_type too):
 function<T> first(T arr) -> T::element_type {
     return arr[size_t(0)];
 }
@@ -1156,9 +1082,9 @@ Scoped aliases are resolved at compile time:
 
 Built-in container types automatically define \texttt{element\_type}:
 \begin{itemize}
-  \item \texttt{Array<T>} --- via \texttt{using} in the \texttt{array} module's struct definition
-  \item Buffer types (\texttt{T<N>}) --- injected by the compiler during registration
-  \item Pointer types (\texttt{T*}) --- injected by the compiler during registration
+  \item \texttt{Array<T>} - via \texttt{using} in the \texttt{array} module's struct definition
+  \item Buffer types (\texttt{T<N>}) - injected by the compiler during registration
+  \item Pointer types (\texttt{T*}) - injected by the compiler during registration
 \end{itemize}
 
 This enables container-generic algorithms:
@@ -1193,8 +1119,9 @@ int c = clamp(x, 0, 255);
 // Equivalent to: int c = (x < 0 ? 0 : (x > 255 ? 255 : x));
 
 // Inline operator
-#inline operator abs(int x) -> int {
-    return x < 0 ? -x : x;
+struct Vec2 { int x; int y; };
+#inline operator - (Vec2 a, Vec2 b) -> Vec2 {
+    return Vec2{a.x - b.x, a.y - b.y};
 }
 \end{lstlisting}
 
@@ -1213,19 +1140,19 @@ Inside an \texttt{\#inline} function or operator, \texttt{\#return} exits the
 propagation patterns similar to Rust's \texttt{?} operator.
 
 \begin{lstlisting}
-enum<T> Result : u8 { error(int), ok(T) };
+enum<T> Res : u8 { error(int), ok(T) };
 
-#inline operator<T> !(Result<T> r) -> T {
-    if (r.tag == Result<T>::error) {
+#inline operator<T> postfix ! (Res<T> r) -> T {
+    if (r.tag == Res<T>::error) {
         #return #return_type::error(r.error);
     }
     return r.ok;
 }
 
-function compute() -> Result<int> {
+function compute() -> Res<int> {
     int x = divide(10, 2)!;   // x = 5, continues
     int y = divide(x, 0)!;    // propagates error, compute() returns
-    return Result<int>::ok(y);
+    return Res<int>::ok(y);
 }
 \end{lstlisting}
 
@@ -1245,10 +1172,10 @@ the expansion site. This enables generic inline operators to construct return
 values of the caller's type without knowing it at definition time:
 
 \begin{lstlisting}
-#inline operator<T> !(Result<T> r) -> T {
-    if (r.tag == Result<T>::error) {
+#inline operator<T> postfix ! (Res<T> r) -> T {
+    if (r.tag == Res<T>::error) {
         // #return_type resolves to the caller's return type
-        // e.g., Result<int> when called from compute()
+        // e.g., Res<int> when called from compute()
         #return #return_type::error(r.error);
     }
     return r.ok;
@@ -1264,19 +1191,19 @@ Inline operators can be parameterized with type parameters, combining
 monomorphization with AST-level expansion:
 
 \begin{lstlisting}
-// Custom null coalescing operator
-#operator "??", infix, 3, right
+// Custom default-value operator
+#operator "?!", infix, 3, right
 
-enum<T> Optional : u8 { none, value(T) };
+enum<T> Opt : u8 { none, value(T) };
 
-#inline operator<T> ??(Optional<T> opt, T default_val) -> T {
-    return opt.tag == Optional<T>::none ? default_val : opt.value;
+#inline operator<T> ?! (Opt<T> opt, T default_val) -> T {
+    return opt.tag == Opt<T>::none ? default_val : opt.value;
 }
 
-Optional<int> a = Optional<int>::value(42);
-Optional<int> b = Optional<int>::none;
-int x = a ?? 0;   // x = 42 (has value)
-int y = b ?? 99;  // y = 99 (uses default)
+Opt<int> a = Opt<int>::value(42);
+Opt<int> b = Opt<int>::none();
+int x = a ?! 0;   // x = 42 (has value)
+int y = b ?! 99;  // y = 99 (uses default)
 \end{lstlisting}
 
 At each call site, the type parameter is inferred from the operand types, the
@@ -1287,66 +1214,68 @@ same types.
 \subsection{Automatic Inlining}
 \label{sec:auto-inline}
 
-In addition to explicit \texttt{\#inline} marking, the compiler automatically
-identifies small leaf functions and marks them for inline expansion. This
-requires no annotation --- the compiler analyzes the function body after type
-checking and applies a conservative heuristic.
+In addition to explicit \texttt{\#inline} marking, the compiler inlines small
+functions without an annotation. It analyzes the function body after type
+checking and applies a size-and-shape heuristic.
 
 \textbf{A function is auto-inlined when all of the following hold:}
 \begin{itemize}
-    \item Body has at most 5 statements
-    \item No function calls (\texttt{CALL} nodes) in the body
-    \item No loops (\texttt{while}, \texttt{for}, \texttt{do})
-    \item No closures or coroutine literals (these capture from enclosing scope)
-    \item No local variables whose type needs construction (\texttt{needsConstruction})
-    \item Not a constructor, destructor, or \texttt{main()}
+    \item The body has at most 5 statements and no loop.
+    \item The body makes no call, with two exceptions: a body whose only call
+        is to a callee that is itself an inline function of the same small
+        shape (a thin wrapper), and a self-recursive body that calls only
+        itself, at least twice (or once, when that call passes an address).
+    \item The body creates no closure, lambda, coroutine or actor, and contains
+        no \texttt{\#return} (these capture from, or act on, the enclosing scope).
+    \item The body does not return an lvalue of a type that needs cleanup, nor
+        the address of a field of a by-value aggregate parameter (the expansion
+        would alias its source).
+    \item The function is not \texttt{main} and is not marked
+        \texttt{\#noinline}.
 \end{itemize}
 
-Auto-inlining applies to both regular functions and operators, including generic
-specializations. For generics, the decision is made after specialization when
-concrete types are known.
+Constructors, destructors, and bodies that declare a local needing construction
+are priced like any other function. Auto-inlining applies to regular functions,
+operators, and generic specializations; for generics the decision is made after
+specialization, when the concrete types are known.
+
+A function that fails only the loop or size limit, or is a wrapper over a
+callee that is not itself inline, is expanded at call sites inside a loop and
+stays a call elsewhere (the verdict \texttt{hot-only} in the debug trace).
 
 \textbf{Examples of auto-inlined functions:}
 \begin{lstlisting}
-// array module accessor - auto-inlined (1 stmt, leaf, no construction)
-function<T> len(Array<T> arr) -> size_t {
-    if (arr.ptr ==@ null) { return size_t(0); }
-    return *size_t*(u8*(arr.ptr) -@ size_t(8));
-}
-
-// Simple accessor - auto-inlined
+// Simple accessor: 1 statement, no call
 function getX(Point p) -> int { return p.x; }
 
-// User-defined operator - auto-inlined
+// Thin wrapper over an inline callee (len is inline)
+function empty(int[] arr) -> bool { return len(arr) == size_t(0); }
+
+// User-defined operator
 operator + (Vec2 a, Vec2 b) -> Vec2 {
     return Vec2{a.x + b.x, a.y + b.y};
 }
 \end{lstlisting}
 
-\textbf{Examples that are NOT auto-inlined:}
+\textbf{Examples that are not auto-inlined everywhere:}
 \begin{lstlisting}
-// Has a function call (not a leaf)
-function empty(Array<T> arr) -> bool { return len(arr) == size_t(0); }
-
-// Has a loop
+// Has a loop: expanded only at call sites inside a loop
 function sum(int[] arr) -> int { int s = 0; for arr: v { s += v; } return s; }
 
-// Local variable with constructor
-function makeArray() -> int[] { int[] a = [1, 2, 3]; return a; }
-
-// Contains a closure (captures from scope)
+// Creates a closure (captures from scope): never inlined
 function makeAdder(int n) -> closure(int)->int {
     return closure(int x) -> int { return x + n; };
 }
 \end{lstlisting}
 
-Auto-inlined functions use the same expansion mechanism as \texttt{\#inline} ---
+Auto-inlined functions use the same expansion mechanism as \texttt{\#inline}:
 the body is cloned at each call site during IR generation. The function is still
 compiled normally as well, in case it is called indirectly or from a module.
 
-\textbf{Debugging:} Set \texttt{INLINE\_DEBUG=1} to see auto-inline decisions
-on stderr for every function analyzed. Set \texttt{INLINE\_STATS=1} for an
-at-exit breakdown of decisions by reason (including a \texttt{\#noinline} count).
+\textbf{Debugging:} Set \texttt{PHORM\_INLINE\_DEBUG=1} to see auto-inline
+decisions on stderr for every function analyzed. Set
+\texttt{PHORM\_INLINE\_STATS=1} for an at-exit breakdown of decisions by reason
+(including a \texttt{\#noinline} count).
 
 \subsection{Suppressing Inlining (\texttt{\#noinline})}
 \label{sec:comptime-noinline}
@@ -1355,7 +1284,7 @@ The \texttt{\#noinline} directive is the inverse of \texttt{\#inline}: it marks 
 function or operator to be \emph{never} auto-inlined, keeping it out-of-line even
 when it satisfies every automatic-inlining condition above. It is a per-function
 escape hatch (Rust's \texttt{\#[inline(never)]}, C++'s \texttt{noinline}, Zig's
-\texttt{@call(.never\_inline)}), distinct from the global \texttt{NO\_INLINE}
+\texttt{@call(.never\_inline)}), distinct from the global \texttt{PHORM\_NO\_INLINE}
 kill-switch which disables inlining everywhere.
 
 \begin{lstlisting}
@@ -1428,7 +1357,7 @@ export #inline function max(int a, int b) -> int {
     return a > b ? a : b;
 }
 
-export #inline operator<T> !(Result<T> r) -> T { ... }
+export #inline operator<E, T> postfix ! (const Result<E, T> r) -> T { ... }
 \end{lstlisting}
 
 When a module is imported, any \texttt{\#operator} directives are registered at
@@ -1468,58 +1397,91 @@ When IRGen encounters a call to an \texttt{\#inline} function or operator:
 \section{Compile-Time Intrinsics}
 \label{sec:comptime-intrinsics}
 
-Nine built-in intrinsics are resolved at compile time to integer constants,
-with zero runtime overhead:
+Fifteen built-in intrinsics are resolved at compile time, with zero runtime
+overhead. Each takes a type argument in angle brackets and folds to a constant
+(a \texttt{bool}, a \texttt{size\_t}, an \texttt{int}, or a string):
 
 \begin{lstlisting}
 size_t n = sizeof<int>();                      // 4
 bool hc = has_constructor<string>();           // true
 bool hdc = has_default_constructor<string>();  // true
 bool hcc = has_copy_constructor<string>();     // true
+bool hmc = has_move_constructor<string>();     // true
 bool hd = has_destructor<string>();            // true
-bool nc = needs_cleanup<Array<int>>();         // false (int has no destructor)
-bool ni = needs_construction<Array<string>>(); // true (string has constructor)
-bool nz = needs_init<OsHandle>();              // true if T is marked NEEDS_INIT
+bool nc = needs_cleanup<Array<int>>();         // true (the array owns its buffer)
+bool nc2 = needs_cleanup<int>();               // false
+bool ni = needs_construction<Array<string>>(); // true
+bool nz = needs_init<int>();                   // false (int is not marked NEEDS_INIT)
 bool ht = hasTrait<int>("HASHABLE");           // true
+bool rl = is_relocatable<int>();               // true
+bool ip = is_pointer<int*>();                  // true
 \end{lstlisting}
 
 \begin{itemize}
-    \item \texttt{sizeof<T>()} --- Returns the size of type \texttt{T} in bytes
-        as a \texttt{size\_t} constant. Works with all types including structs,
+    \item \texttt{sizeof<T>()}: the size of type \texttt{T} in bytes as a
+        \texttt{size\_t} constant. Works with all types including structs,
         enums, arrays, and generic specializations.
-    \item \texttt{has\_constructor<T>()} --- Returns \texttt{true} if type
-        \texttt{T} has any constructor (default, copy, or converting).
-    \item \texttt{has\_default\_constructor<T>()} --- Returns \texttt{true} if
-        type \texttt{T} has a default (zero-parameter) constructor.
-    \item \texttt{has\_copy\_constructor<T>()} --- Returns \texttt{true} if
-        type \texttt{T} has a copy constructor (function whose name is
-        \texttt{T}, return type is \texttt{T}, single parameter is \texttt{T*}).
-        Used by generic containers to decide between element-by-element deep
-        copy and bulk \texttt{memcpy}.
-    \item \texttt{has\_destructor<T>()} --- Returns \texttt{true} if type
-        \texttt{T} has a destructor (arrays, strings, maps, sets, closures,
-        or structs with user-defined destructors).
-    \item \texttt{needs\_cleanup<T>()} --- Returns \texttt{true} if type
-        \texttt{T} has a destructor OR recursively contains fields, buffer
-        elements, or enum payloads that need cleanup. Unlike
-        \texttt{has\_destructor}, this checks the full type tree.
-    \item \texttt{needs\_construction<T>()} --- Returns \texttt{true} if type
-        \texttt{T} has a constructor OR recursively contains fields, buffer
-        elements, or enum payloads that need construction.
-    \item \texttt{needs\_init<T>()} --- Returns \texttt{true} if type
-        \texttt{T} (or any of its fields, recursively) is marked with the
-        built-in \texttt{NEEDS\_INIT} trait. \texttt{NEEDS\_INIT} types
-        cannot be bare-declared (\texttt{T x;} is a compile error); the
-        intrinsic lets generic code distinguish types that require an
-        explicit initializer. Thin alias over \texttt{hasTrait<T>("NEEDS\_INIT")}.
-    \item \texttt{hasTrait<T>("NAME")} --- Returns \texttt{true} if type
-        \texttt{T} has the named trait flag. Takes one type argument and one
-        string literal argument. Works with both built-in traits
-        (\texttt{"HASHABLE"}, \texttt{"ORDERED"}, \texttt{"EQUATABLE"},
-        \texttt{"PRINTABLE"}, \texttt{"ITERABLE"}, \texttt{"KEY\_VALUE"},
-        \texttt{"SET\_LIKE"}, \texttt{"CONTAINER"}, \texttt{"REFERENCE"},
-        \texttt{"NEEDS\_INIT"}) and user-defined traits (see
-        Section~\ref{sec:type-traits}).
+    \item \texttt{has\_constructor<T>()}: \texttt{true} if type \texttt{T} has
+        any constructor (default, copy, or converting).
+    \item \texttt{has\_default\_constructor<T>()}: \texttt{true} if \texttt{T}
+        has a default (zero-parameter) constructor.
+    \item \texttt{has\_copy\_constructor<T>()}: \texttt{true} if \texttt{T} has
+        a copy constructor (a function named \texttt{T} returning \texttt{T}
+        with a single parameter \texttt{T*}). Used by generic containers to
+        decide between element-by-element deep copy and bulk \texttt{memcpy}.
+    \item \texttt{has\_move\_constructor<T>()}: \texttt{true} if \texttt{T} has
+        a move constructor.
+    \item \texttt{has\_destructor<T>()}: \texttt{true} if \texttt{T} has a
+        destructor (arrays, strings, maps, sets, closures, or structs with a
+        destructor of their own or one synthesized to destroy their fields).
+    \item \texttt{needs\_cleanup<T>()}: \texttt{true} if \texttt{T} has a
+        destructor or recursively contains fields, buffer elements, or enum
+        payloads that need cleanup. Unlike \texttt{has\_destructor}, this
+        checks the full type tree.
+    \item \texttt{needs\_construction<T>()}: \texttt{true} if \texttt{T} has a
+        constructor or recursively contains fields, buffer elements, or enum
+        payloads that need construction.
+    \item \texttt{needs\_init<T>()}: \texttt{true} if \texttt{T} is marked with
+        the built-in \texttt{NEEDS\_INIT} trait. Such types cannot be
+        bare-declared (\texttt{T x;} is a compile error); the intrinsic lets
+        generic code distinguish types that require an explicit initializer.
+        A thin alias over \texttt{hasTrait<T>("NEEDS\_INIT")}.
+    \item \texttt{is\_relocatable<T>()}: \texttt{false} if \texttt{T} is
+        \texttt{PINNED}, or contains a \texttt{PINNED} value inline. The
+        question the byte-moving container paths ask (growth by realloc,
+        insert and erase by memmove, swap by memcpy). It is the recursive
+        counterpart of \texttt{hasTrait<T>("PINNED")}, which sees only a mark on
+        \texttt{T} itself.
+    \item \texttt{is\_pointer<T>()}: \texttt{true} if \texttt{T} is any pointer
+        type. Generic containers use it to choose between \texttt{=} (value
+        semantics) and \texttt{=@} (pointer rebind) for their element type.
+    \item \texttt{hasTrait<T>("NAME")}: \texttt{true} if \texttt{T} has the
+        named trait flag. Takes one type argument and one string literal
+        argument, and works with the built-in traits of
+        Table~\ref{tab:builtin-traits} and with user-defined traits (see
+        Section~\ref{sec:type-traits}). An unknown trait name is a compile
+        error.
+    \item \texttt{module\_has<Sig>("module.function")}: asks whether a module
+        exports that name with signature \texttt{Sig}, a \texttt{function\_ptr}
+        type. It folds to \texttt{0} (match), \texttt{1} (exported with a
+        different signature) or \texttt{2} (not exported). The \texttt{macro}
+        module names the codes \texttt{MODULE\_HAS\_OK}, \texttt{\_MISMATCH} and
+        \texttt{\_MISSING}. The query is for a plugin kit that discovers modules
+        rather than being written against them. The comparison is over
+        interned types, so it does not depend on how the signature is spelled.
+    \item \texttt{signature\_text<Sig>()}: renders \texttt{Sig} as a string such
+        as \texttt{(int, string.string) -> bool}, module-qualifying type names.
+    \item \texttt{module\_has\_text<Sig>("module.function")}: \texttt{""} on a
+        match, otherwise the whole diagnostic: what was needed, and every
+        overload the module does export, rendered by the same formatter as
+        \texttt{signature\_text}.
+\end{itemize}
+
+The non-type argument of \texttt{hasTrait}, \texttt{module\_has} and
+\texttt{module\_has\_text} must be a string literal; a runtime \texttt{string}
+cannot be passed through a generic wrapper. An intrinsic folds to an integer
+(baked in as an immediate) or a string (stored like a string literal).
+
 \begin{lstlisting}
 function<K,V> umap() -> umap<K,V> {
     #assert(hasTrait<K>("HASHABLE"), "umap key type must be hashable");
@@ -1528,7 +1490,6 @@ function<K,V> umap() -> umap<K,V> {
     return m;
 }
 \end{lstlisting}
-\end{itemize}
 
 These intrinsics are particularly useful inside generic functions and
 \texttt{\#if} conditions for type-dependent logic:
@@ -1559,13 +1520,13 @@ sized-type / trait family above they read state set by the substrate at
 the splice site rather than reflecting on a type parameter.
 
 \begin{itemize}
-    \item \texttt{expected\_type() -> Syntax} --- Returns a TYPE\_REF
+    \item \texttt{expected\_type() -> Syntax} - Returns a TYPE\_REF
         \texttt{Syntax} handle wrapping the type the surrounding context
         expects at the splice site (the assignment target's declared
         type, the field type for a struct-literal entry, the resolved
         parameter type for a function-call argument, etc.). When no
-        target type flows through --- top-level expression statement,
-        a decorator handler on a declaration --- the intrinsic returns
+        target type flows through - top-level expression statement,
+        a decorator handler on a declaration - the intrinsic returns
         the \texttt{-1} sentinel handle. Callers gate with
         \texttt{is\_valid} (below) before consuming the result. At a
         function-call argument slot the type checker peeks the
@@ -1576,7 +1537,7 @@ the splice site rather than reflecting on a type parameter.
         report null, and a context-needing splice at such a slot
         errors with the same ``requires a context type'' diagnostic
         the user gets at any other no-context position.
-    \item \texttt{is\_valid(Syntax) -> bool} --- True iff the handle is
+    \item \texttt{is\_valid(Syntax) -> bool} - True iff the handle is
         non-negative. The codebase-wide convention is that a Syntax-
         returning intrinsic returns \texttt{-1} on failure (\texttt{compile\_error}
         emits a diagnostic and returns \texttt{-1};
@@ -1584,10 +1545,10 @@ the splice site rather than reflecting on a type parameter.
         available; other reflection intrinsics use \texttt{-1} for
         out-of-range or bad-kind handles). Handlers use
         \texttt{is\_valid} to short-circuit before passing a Syntax to
-        \texttt{name()} / \texttt{\_type\_*} / \texttt{\_decl\_*} ---
+        \texttt{name()} / \texttt{\_type\_*} / \texttt{\_decl\_*} -
         those themselves emit a ``invalid Syntax handle (negative)''
         diagnostic on a negative input.
-    \item \texttt{\_type\_has\_trait(Syntax, char*) -> bool} --- Runtime-
+    \item \texttt{\_type\_has\_trait(Syntax, char*) -> bool} - Runtime-
         Syntax counterpart of the comptime \texttt{hasTrait<T>("NAME")}
         intrinsic from Section~\ref{sec:type-traits}. Same trait-name
         vocabulary (\texttt{HASHABLE}, \texttt{HAS\_CONSTRUCTOR},
@@ -1606,14 +1567,22 @@ Together with the type-reflection intrinsics, these let library
 parameter-signature extension. A representative use:
 
 \begin{lstlisting}
-#literal . {} lambda (char* body, char* suffix) -> Syntax {
+#literal want {} lambda (char* body, char* suffix) -> Syntax {
     Syntax ctx = expected_type();
     if (!is_valid(ctx)) {
-        return compile_error("`.{...}` needs a target type");
+        return compile_error("`want{...}` needs a target type");
     }
     // ctx wraps the assignment-target / field / param type;
     // name(ctx), _type_field_count(ctx), etc. all work normally.
-    ...
+    return quote { 7 };
+}
+
+function take(int x) -> int { return x; }
+
+function main() -> int {
+    int a = want{x};            // the declared type is the context
+    print(`{take(want{y})}`);   // so is the parameter type of take
+    return 0;
 }
 \end{lstlisting}
 
@@ -1629,37 +1598,56 @@ and an extensible system for user-defined traits.
 
 \subsection{Built-in Traits}
 
-Built-in traits are set automatically by the compiler when the appropriate
-functions or operators are registered for a type:
+Built-in traits are set automatically by the compiler, from a type's kind or
+from the functions and operators registered for it, except for the last group,
+which a library sets with \texttt{\#addTrait}:
 
 \begin{table}[ht]
 \centering
-\begin{tabular}{ll}
+\begin{tabular}{lp{9cm}}
 \toprule
 \textbf{Trait} & \textbf{Set when} \\
 \midrule
+\texttt{BUILTIN} & The type is a built-in primitive or handle type \\
 \texttt{NUMERIC} & Numeric primitive types (\texttt{int}, \texttt{float}, \texttt{double}, etc.) \\
 \texttt{INTEGRAL} & Integer types (\texttt{int}, \texttt{size\_t}, \texttt{u8}, etc.) \\
-\texttt{SIGNED} & Signed types (\texttt{int}, \texttt{i8}, \texttt{float}, etc.) \\
+\texttt{SIGNED} & Signed integer types (\texttt{int}, \texttt{i8}, etc.; not the floating-point types) \\
 \texttt{FLOATING\_POINT} & Floating-point types (\texttt{float}, \texttt{double}) \\
 \texttt{HASHABLE} & \texttt{operator ==} and \texttt{hash()} registered \\
 \texttt{ORDERED} & \texttt{operator <} registered \\
 \texttt{EQUATABLE} & \texttt{operator ==} registered \\
 \texttt{PRINTABLE} & \texttt{to\_string()} registered \\
-\texttt{ITERABLE} & Collection types with iteration support \\
+\texttt{ITERABLE} & Types with \texttt{begin}/\texttt{end} iteration, and buffers \\
+\texttt{INDEXABLE} & Fixed-size buffers (\texttt{T<N>}) \\
 \texttt{KEY\_VALUE} & Key-value collection types (maps) \\
 \texttt{SET\_LIKE} & Set collection types \\
-\texttt{CONTAINER} & General container types \\
+\texttt{CONTAINER} & Named for library use; no standard type carries it \\
 \texttt{HANDLE} & Handle types (closures, coroutines, actors) \\
+\texttt{CALLABLE} & Function pointers, lambdas and closures \\
+\texttt{HAS\_CONSTRUCTOR}, \texttt{HAS\_DEFAULT\_CTOR}, \texttt{HAS\_COPY\_CTOR}, \texttt{HAS\_MOVE\_CTOR} & The corresponding constructor is registered \\
+\texttt{HAS\_DESTRUCTOR}, \texttt{USER\_DESTRUCTOR} & The type has a destructor; the second only when it is the type's own rather than one synthesized to destroy its fields \\
+\texttt{COPY\_FROM\_CONST}, \texttt{COPY\_FROM\_MUTABLE} & A hand-written copy constructor takes \texttt{const T*} or \texttt{T*} \\
+\texttt{NEEDS\_INIT} & A bare declaration \texttt{T x;} is rejected; the type needs an explicit initializer \\
+\texttt{COMPTIME\_ONLY} & The type (\texttt{Syntax}) exists only during compilation and cannot be stored beyond it \\
+\texttt{NONCOPYABLE} & Copying is forbidden: the copy constructor is deleted, or the type is \texttt{PINNED} \\
+\texttt{NONMOVABLE} & Moving is forbidden; derived from \texttt{PINNED} \\
 \midrule
 \multicolumn{2}{l}{\emph{Set by a library with \texttt{\#addTrait}:}} \\
-\texttt{PINNED} & The type's address must never change \\
+\texttt{PINNED} & The type's address must never change (\texttt{atomic<T>}, \texttt{Mutex}) \\
 \texttt{NON\_OWNING} & Its destructor owns nothing its pointer fields point at \\
 \texttt{MUST\_USE} & A call returning it must have its result used (\texttt{Result<E,T>}) \\
 \bottomrule
 \end{tabular}
 \caption{Built-in type traits}
+\label{tab:builtin-traits}
 \end{table}
+
+The names \texttt{NEEDS\_CLEANUP}, \texttt{NEEDS\_CONSTRUCTION},
+\texttt{INLINE\_COMPOSITE} and \texttt{CONTAINS\_TYPE\_PARAM} exist so that
+\texttt{hasTrait} and the module format can refer to them, but the compiler
+computes the first two from the type's field graph on demand and
+\texttt{hasTrait} does not report them. Ask \texttt{needs\_cleanup<T>()} and
+\texttt{needs\_construction<T>()} instead.
 
 \subsection{Declaring User-Defined Traits}
 
@@ -1771,16 +1759,15 @@ Module export of generics & \texttt{export struct<T> / function<T>} & Implemente
 Conditional compilation & \texttt{\#if}/\texttt{\#else}/\texttt{\#endif} & Implemented \\
 Platform define & \texttt{PLATFORM} (type \texttt{char*}) & Implemented \\
 Compile-time execution & \texttt{\#run \{ ... \}} & Implemented \\
-Code generation & \texttt{\#insert <expr>;} (owned \texttt{char*}) & Implemented \\
-Sigil literals & \texttt{\#literal} (owned-\texttt{char*} handler) & Implemented \\
+Code generation & \texttt{\#graft <expr>;} (a \texttt{Syntax} value) & Implemented \\
+Sigil literals & \texttt{\#literal} (a \texttt{Syntax}-returning handler) & Implemented \\
 Compile-time assertions & \texttt{\#assert(expr, msg)} & Implemented \\
 Type branching (if) & \texttt{\#if (T == int) ... \#endif} & Implemented \\
 Compile-time expressions & \texttt{\#if (needs\_cleanup<T>() \&\& ...)} & Implemented \\
 Type branching (switch) & \texttt{\#switch (T) \{ case int: ... \}} & Implemented \\
 Explicit specialization & \texttt{name<Type>} as value or call & Implemented \\
-Custom operators & \texttt{\#operator "??", infix, 3, right} & Implemented \\
+Custom operators & \texttt{\#operator "?:", infix, 3, right} & Implemented \\
 SOB transforms & \texttt{\#SOB(Struct, N)} & Implemented \\
-SOA transforms & \texttt{\#SOA(Struct[, capacity])} & Implemented \\
 Type aliases & \texttt{using Name = Type;} & Implemented \\
 Generic type aliases & \texttt{using<T> Name = Type<..., T, ...>;} & Implemented \\
 Inline functions & \texttt{\#inline function name(...)} & Implemented \\

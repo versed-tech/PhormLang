@@ -37,7 +37,6 @@ function _read_until_double_crlf(Socket s) -> string {
         append(buf, &b[0], 1);
         if (find(buf, "\r\n\r\n") != NPOS) { return buf; }
     }
-    return buf;
 }
 
 function _read_n(Socket s, size_t n) -> string {

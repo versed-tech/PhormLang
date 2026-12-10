@@ -287,6 +287,10 @@ using<T> GUMyBox = GUBox<T>;
 using<T> GUChained = GUIntResult<T>;
 using<T> GUChained2 = GUChained<T>;
 using<T> GUImportedChained = GcsIntEither<T>;
+// Arguments built from the parameters, not only named by them.
+using<T> GUGrid = Array<T[]>;
+using<T> GUPtrs = Array<T*>;
+using<V> GUByName = GcsIndex<string, V>;
 using MyIntAlias = int;
 using SIAlias = umap<string, int>;
 function gu_try_double(int x) -> GUIntResult<int> {
@@ -536,6 +540,22 @@ function main() -> int {
       fails += eq_i("an alias two deep", (r.tag == GUResult<int, int>::error) ? r.error : -1, 3); }
     { GUImportedChained<int> e = GcsIntEither<int>::right(5);
       fails += eq_i("an alias of an imported alias", (e.tag == GcsEither<int, int>::right) ? e.right : -1, 5); }
+    { GUGrid<int> g;
+      push(g, Array<int>());
+      push(g[0], 7);
+      fails += eq_i("an alias argument built from its parameter (T[])", g[0][0], 7); }
+    { int a = 5;
+      GUPtrs<int> ps;
+      push(ps, &a);
+      *ps[0] += 1;
+      fails += eq_i("and a pointer to it (T*)", a, 6); }
+    { GcsIndex<int, string> ix;
+      push(get(ix, 2), string("b"));
+      push(get(ix, 2), string("c"));
+      fails += eq_i("an imported alias with a built argument", int(len(*get(ix, 2))), 2); }
+    { GUByName<double> bn;
+      push(get(bn, string("x")), 1.5);
+      fails += ok("an alias of it", len(bn) == 1); }
     // --- a generic body is checked at the INSTANTIATION site, and must not see
     //     that site's locals ---
     //

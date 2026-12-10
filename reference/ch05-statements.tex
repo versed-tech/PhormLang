@@ -49,11 +49,29 @@ const float PI = 3.14159;
 
 \subsection{Multiple Declarations}
 
-Multiple variables can be declared in one statement:
+Several variables of one type can be declared in one statement, separated by
+commas. Each name takes its own initializer or none, and a later initializer can use an
+earlier name:
 
 \begin{lstlisting}
-int x = 10, y = 20, z = 30;
+int x = 10, y, z = x + 2;   // y is zero-initialized
 \end{lstlisting}
+
+\textbf{Syntax:}
+\begin{verbatim}
+type name [= expression] {, name [= expression]} ;
+\end{verbatim}
+
+The form works for locals, globals and \texttt{const} declarations:
+
+\begin{lstlisting}
+int g1 = 1, g2, g3 = g1 + 2;
+const int K1 = 5, K2 = K1 * 2;
+\end{lstlisting}
+
+The initialization and step clauses of a C-style \texttt{for} take a single
+declaration or expression: \texttt{for (int i = 0, j = 10; ...)} and
+\texttt{i++, j--} do not parse.
 
 \subsection{Global Variable Declarations}
 
@@ -80,7 +98,7 @@ function main() -> int {
 
 \textbf{Key Features:}
 \begin{itemize}
-    \item \textbf{Implicit syntax}: No keyword needed---top-level declarations are globals
+    \item \textbf{Implicit syntax}: No keyword needed: top-level declarations are globals
     \item \textbf{Constexpr evaluation}: Initializers with literals and arithmetic are evaluated at compile time
     \item \textbf{Zero-initialization}: Uninitialized globals are automatically zero-filled
     \item \textbf{Const modifier}: \texttt{const} creates read-only globals
@@ -122,7 +140,7 @@ Blocks group statements and create scopes:
     int x = 10;
     {
         int y = 20;  // Inner scope
-        print(x, y);
+        print(`{x} {y}`);
     }
     // y not accessible here
 }
@@ -295,7 +313,7 @@ for numbers: n {
 }
 
 for numbers: n, i {
-    print(i, n);    // Print index and value
+    print(`{i} {n}`);   // Print index and value
 }
 
 for numbers: const n {
@@ -304,8 +322,10 @@ for numbers: const n {
 }
 \end{lstlisting}
 
-The \texttt{const} modifier uses \texttt{const\_begin()} and \texttt{const\_end()}
-internally, returning \texttt{(const T)*} pointers that prevent modification.
+The loop variable is a pointer to the element (\texttt{T*}), used with
+auto-dereference; in the \texttt{element, index} form the index is a \texttt{size\_t}.
+With \texttt{const} the variable is a \texttt{const T*}, and assigning through it is
+an error.
 
 \section{Jump Statements}
 
@@ -342,15 +362,6 @@ while (true) {
 }
 \end{lstlisting}
 
-Break with value (returns value from loop):
-\begin{lstlisting}
-int result = while (true) {
-    if (found) {
-        break value;
-    }
-};
-\end{lstlisting}
-
 \subsection{Continue Statements}
 
 Skip to next iteration of loop:
@@ -366,17 +377,73 @@ for 0..10: i {
 
 \subsection{Labeled Break and Continue}
 
-Jump statements can target specific loops using labels (planned):
+A label names a loop, so that \texttt{break} and \texttt{continue} can leave or
+advance an outer loop from inside an inner one. The label precedes the loop and is
+followed by a colon; the jump statement repeats the name:
+
+\begin{verbatim}
+label: loop
+break label;
+continue label;
+\end{verbatim}
 
 \begin{lstlisting}
 outer: for 0..10: i {
     for 0..10: j {
-        if (condition) {
-            break outer;    // Exit outer loop
+        if (j == 3) {
+            continue outer;     // Next i
+        }
+        if (i == 2) {
+            break outer;        // Leave both loops
         }
     }
 }
 \end{lstlisting}
+
+Every loop kind can carry a label: \texttt{while}, \texttt{until}, \texttt{do}
+(with \texttt{while} or \texttt{until}), the C-style \texttt{for}, the range
+\texttt{for}, and the container \texttt{for}:
+
+\begin{lstlisting}
+w: while (true) {
+    do {
+        n++;
+        if (n > 4) { break w; }
+    } while (true);
+}
+
+f: for (int a = 0; a < 5; a++) {
+    for numbers: x {
+        if (x == 20) { continue f; }
+    }
+}
+
+e: for numbers: x, idx {
+    for 0..3: q {
+        if (q == 1) { break e; }
+    }
+}
+\end{lstlisting}
+
+A label names a loop that encloses the jump statement. \texttt{continue label} starts
+the next iteration of the labeled loop; \texttt{break label} ends it. A closure or
+lambda body cannot jump out of a loop around it: inside the body, \texttt{break} and
+\texttt{continue} see only loops inside the body itself. A label that names no
+enclosing loop is an error:
+
+\begin{lstlisting}
+for 0..3: i {
+    break nowhere;   // Error: 'break nowhere' names no enclosing loop
+}
+
+outer: for 0..3: i {
+    auto f = lambda() -> void {
+        break outer; // Error: 'break' statement outside loop
+    };
+}
+\end{lstlisting}
+
+A loop is a statement, not an expression: \texttt{break} carries no value.
 
 \section{Function Declarations}
 
@@ -447,7 +514,8 @@ struct Rectangle {
 }
 \end{lstlisting}
 
-Struct declarations end with a semicolon or can be followed by variable declarations.
+A trailing semicolon after the closing brace is accepted. A struct declaration does not
+declare variables; declare them in separate statements.
 
 \section{Enum Declarations}
 
@@ -477,7 +545,7 @@ enum Result : u8 {
 
 \subsection{Tag Type}
 
-The tag type annotation (e.g., \texttt{:u8}) specifies the underlying integer type for the discriminant. Supported types are \texttt{u8}, \texttt{u16}, \texttt{u32}, and \texttt{u64}. If omitted, it defaults to \texttt{u8}.
+The tag type annotation (e.g., \texttt{:u8}) specifies the underlying integer type for the discriminant. Supported types are \texttt{u8}, \texttt{u16}, \texttt{u32}, and \texttt{u64}. If omitted, the tag is a \texttt{u8}. Any other type is an error.
 
 \subsection{Variant Tag Values}
 
@@ -538,19 +606,6 @@ with obj1 {
         // .field1 still refers to obj1.field1
     }
 }
-\end{lstlisting}
-
-\section{Empty Statement}
-
-A semicolon by itself is an empty statement:
-
-\begin{lstlisting}
-;   // Empty statement
-\end{lstlisting}
-
-This is occasionally useful in loop headers:
-\begin{lstlisting}
-while (condition);  // Loop with empty body
 \end{lstlisting}
 
 \section{Statement Examples}

@@ -2528,7 +2528,6 @@ function _glk_corner_pref(CaptionCorner c) -> u32 {
         case CaptionCorner::Round:      return _DWMWCP_ROUND;
         case CaptionCorner::RoundSmall: return _DWMWCP_ROUNDSMALL;
     }
-    return _DWMWCP_DEFAULT;
 }
 
 // Colour the system title bar, the window border and the corners.

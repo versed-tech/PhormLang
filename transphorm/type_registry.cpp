@@ -3079,10 +3079,14 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericAlias(
         throw std::runtime_error("specializeGenericAlias: '" + std::string(alias.name.c_str()) + "' takes "
             + std::to_string(alias.typeParams.size()) + " type arguments, given " + std::to_string(args.size()));
     }
+    // An argument built from the alias's parameters (`V[]` in `using<K, V> Index = omap<K, V[]>;`)
+    // holds the alias's positional placeholders: substituted here, as a generic's signature is.
+    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+    for (size_t i = 0; i < args.size(); ++i) bindings[getTypeParam(i)->name] = args[i];
     std::vector<TypeInfo::ConstPointer> targetArgs;
     for (const auto& arg : alias.targetArgs) {
         if (arg.concrete) {
-            targetArgs.push_back(arg.concrete);
+            targetArgs.push_back(substituteType(arg.concrete, bindings, alias.module, nullptr));
             continue;
         }
         auto it = std::find(alias.typeParams.begin(), alias.typeParams.end(), arg.paramName);

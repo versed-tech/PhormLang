@@ -320,6 +320,7 @@
     <ClCompile Include="ISymbol.cpp" />
     <ClCompile Include="target_isa.cpp" />
     <ClCompile Include="type_checker.cpp" />
+    <ClCompile Include="flow_warnings.cpp" />
     <ClCompile Include="type_registry.cpp" />
     <ClCompile Include="validation_registry.cpp" />
     <ClCompile Include="module_writer.cpp" />

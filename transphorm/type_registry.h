@@ -24,9 +24,10 @@ struct CompileContext;
 struct AstDeserializeContext;
 
 // Generic type alias: using<T> Name = GenericType<ConcreteArg, T>;
-// Each target arg is either a concrete type or a type param name from the alias.
+// Each target arg is either a type or a type param name from the alias. The type may be built
+// from the alias's params (`V[]`), holding their positional placeholders ($0, $1, ...).
 struct GenericTypeAliasArg {
-    TypeInfo::ConstPointer concrete = nullptr;  // non-null: concrete type (e.g., string)
+    TypeInfo::ConstPointer concrete = nullptr;  // non-null: a type (e.g., string, or $1[])
     ISymbol paramName;                          // non-empty: references alias type param (e.g., "T")
 };
 

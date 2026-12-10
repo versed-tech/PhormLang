@@ -196,8 +196,15 @@ struct BorrowInference {
     // PHORM_VERIFY: each temporary with the node opening the frame it dies in (one entry per
     // pair: a loop walked to its fixpoint makes the same one again).
     std::vector<std::pair<const Node*, const Node*>> frameRecords_;
-    struct LoopCtx { bool isLoop; bool hasBreak = false, hasContinue = false; Contents breaks{}, continues{}; };
+    // An enclosing loop (a `switch` is none: a `break` in a case leaves the loop around it).
+    struct LoopCtx { ISymbol label; bool hasBreak = false, hasContinue = false; Contents breaks{}, continues{}; };
     std::vector<LoopCtx*> loops_;
+    // The loop a `break` / `continue` labeled `label` (empty: none) leaves, or null outside one.
+    LoopCtx* jumpTarget(ISymbol label) {
+        for (auto it = loops_.rbegin(); it != loops_.rend(); ++it)
+            if (label.empty() || (*it)->label == label) return *it;
+        return nullptr;
+    }
     bool assignTarget_ = false;                // place() is computing an assignment's target
     std::vector<BorrowFinding> findings_;
     std::vector<std::pair<const Node*, uint32_t>> reported_;
@@ -210,7 +217,7 @@ struct BorrowInference {
     static void joinInto(Contents& into, const Contents& from);
     static bool sameContents(const Contents& a, const Contents& b);
     void setWhole(const BorrowOrigin& o, const BorrowOriginSet& v);
-    void walkLoop(const Node* cond, const Node& body, const Node* increment);
+    void walkLoop(const Node* cond, const Node& body, const Node* increment, ISymbol label, bool bodyFirst);
     void beginFunction(const FunctionDeclData& fd);
     void declareParams(const FunctionDeclData& fd);
 
@@ -2306,7 +2313,7 @@ void BorrowInference::stmtForEach(const Node& s) {
     if (s.forEachStmt.hasIndex)
         declare(&s.forEachStmt.indexName, s.forEachStmt.indexName, types_.builtins().t_size_t,
                 s.getLocation());
-    if (checking_) walkLoop(nullptr, *s.forEachStmt.body, nullptr);
+    if (checking_) walkLoop(nullptr, *s.forEachStmt.body, nullptr, s.forEachStmt.label, false);
     else stmt(*s.forEachStmt.body);
     popScope();
     popFrame();
@@ -2322,8 +2329,6 @@ void BorrowInference::stmtSwitch(const Node& s) {
     Contents joined;
     bool reachedAny = false;
     bool hasDefault = false;
-    LoopCtx ctx{false};
-    if (checking_) loops_.push_back(&ctx);
     for (const CaseClause& c : s.switchStmt.cases) {
         hasDefault = hasDefault || c.isDefault;
         if (checking_) {
@@ -2352,10 +2357,8 @@ void BorrowInference::stmtSwitch(const Node& s) {
         }
     }
     if (checking_) {
-        loops_.pop_back();
         if (reachable_) { joinInto(joined, contents_); reachedAny = true; }
         if (!hasDefault) { joinInto(joined, before); reachedAny = reachedAny || reachedBefore; }
-        if (ctx.hasBreak) { joinInto(joined, ctx.breaks); reachedAny = true; }
         contents_ = std::move(joined);
         reachable_ = reachedAny;
     }
@@ -2403,15 +2406,16 @@ void BorrowInference::stmt(const Node& s) {
             stmtIf(s);
             break;
         case NodeKind::WHILE_STMT:
-            if (checking_) { walkLoop(s.whileStmt.condition.get(), *s.whileStmt.body, nullptr); break; }
+            if (checking_) {
+                walkLoop(s.whileStmt.condition.get(), *s.whileStmt.body, nullptr, s.whileStmt.label, false);
+                break;
+            }
             value(*s.whileStmt.condition);
             pushScope(); stmt(*s.whileStmt.body); popScope();
             break;
         case NodeKind::DO_STMT:
             if (checking_) {
-                // The body runs once before the condition is first asked.
-                pushScope(); stmt(*s.doStmt.body); popScope();
-                walkLoop(s.doStmt.condition.get(), *s.doStmt.body, nullptr);
+                walkLoop(s.doStmt.condition.get(), *s.doStmt.body, nullptr, s.doStmt.label, true);
                 break;
             }
             pushScope(); stmt(*s.doStmt.body); popScope();
@@ -2422,7 +2426,8 @@ void BorrowInference::stmt(const Node& s) {
             pushFrame(s);
             if (s.forStmt.init) stmt(*s.forStmt.init);
             if (checking_) {
-                walkLoop(s.forStmt.condition.get(), *s.forStmt.body, s.forStmt.increment.get());
+                walkLoop(s.forStmt.condition.get(), *s.forStmt.body, s.forStmt.increment.get(),
+                         s.forStmt.label, false);
             } else {
                 if (s.forStmt.condition) value(*s.forStmt.condition);
                 if (s.forStmt.increment) stmt(*s.forStmt.increment);
@@ -2436,7 +2441,7 @@ void BorrowInference::stmt(const Node& s) {
             value(*s.rangeForStmt.end);
             pushScope();
             declare(&s.rangeForStmt, s.rangeForStmt.varName, s.rangeForStmt.loopVarType, s.getLocation());
-            if (checking_) walkLoop(nullptr, *s.rangeForStmt.body, nullptr);
+            if (checking_) walkLoop(nullptr, *s.rangeForStmt.body, nullptr, s.rangeForStmt.label, false);
             else stmt(*s.rangeForStmt.body);
             popScope();
             break;
@@ -2452,20 +2457,21 @@ void BorrowInference::stmt(const Node& s) {
             break;
         case NodeKind::BREAK_STMT:
             if (s.breakStmt.value) value(*s.breakStmt.value);
-            if (checking_ && reachable_ && !loops_.empty()) {
-                // The innermost loop or switch takes this state at its exit.
-                joinInto(loops_.back()->breaks, contents_);
-                loops_.back()->hasBreak = true;
+            if (checking_ && reachable_) {
+                // The loop it leaves (the innermost, or the one it names) takes this state at
+                // its exit.
+                if (LoopCtx* loop = jumpTarget(s.breakStmt.label)) {
+                    joinInto(loop->breaks, contents_);
+                    loop->hasBreak = true;
+                }
                 reachable_ = false;
             }
             break;
         case NodeKind::CONTINUE_STMT:
             if (checking_ && reachable_) {
-                for (auto it = loops_.rbegin(); it != loops_.rend(); ++it) {
-                    if (!(*it)->isLoop) continue;   // past an enclosing switch
-                    joinInto((*it)->continues, contents_);
-                    (*it)->hasContinue = true;
-                    break;
+                if (LoopCtx* loop = jumpTarget(s.continueStmt.label)) {
+                    joinInto(loop->continues, contents_);
+                    loop->hasContinue = true;
                 }
                 reachable_ = false;
             }
@@ -2732,9 +2738,25 @@ void BorrowInference::setWhole(const BorrowOrigin& o, const BorrowOriginSet& v) 
 // A loop, checked in order: its head's state is the entry joined with every way back (the end
 // of the body, a `continue`), until that stops growing; it exits with the condition's state and
 // every `break`'s. A loop with no condition (range-for, for-each) may stop at its head as well.
-void BorrowInference::walkLoop(const Node* cond, const Node& body, const Node* increment) {
-    LoopCtx ctx{true};
+// `bodyFirst` (do-while): the body runs once before the condition is first asked, inside the
+// loop, so a `break` there leaves this loop and a `continue` goes on to the condition.
+void BorrowInference::walkLoop(const Node* cond, const Node& body, const Node* increment, ISymbol label,
+                               bool bodyFirst) {
+    LoopCtx ctx{label, false, false, {}, {}};
     loops_.push_back(&ctx);
+    // One pass through the body, ending where the next step starts: its end joined with every
+    // `continue` so far.
+    auto walkBody = [&] {
+        pushScope();
+        stmt(body);
+        popScope();
+        if (ctx.hasContinue) {
+            if (reachable_) joinInto(contents_, ctx.continues);
+            else contents_ = ctx.continues;
+            reachable_ = true;
+        }
+    };
+    if (bodyFirst) walkBody();
     Contents head = contents_;
     const bool entryReached = reachable_;
     Contents atExit;
@@ -2746,14 +2768,7 @@ void BorrowInference::walkLoop(const Node* cond, const Node& body, const Node* i
         pointeePathChanged_ = false;
         if (cond) { pushFrame(*cond); value(*cond); popFrame(); }
         atExit = contents_;
-        pushScope();
-        stmt(body);
-        popScope();
-        if (ctx.hasContinue) {
-            if (reachable_) joinInto(contents_, ctx.continues);
-            else contents_ = ctx.continues;
-            reachable_ = true;
-        }
+        walkBody();
         if (reachable_ && increment) stmt(*increment);
         Contents next = head;
         if (reachable_) joinInto(next, contents_);

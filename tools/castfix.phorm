@@ -66,7 +66,6 @@ function is_operand(const NodeBody* b) -> bool {
         default:
             return false;
     }
-    return false;
 }
 
 function is_assignment(string_view op) -> bool {
@@ -95,7 +94,6 @@ function placement(const AstBundle* a, int n) -> string {
         default:
             return "operand";
     }
-    return "operand";
 }
 
 // The last non-space character before `at` (and the one before it in `prev2`), '\0' at the start.

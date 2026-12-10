@@ -55,7 +55,6 @@ function op_shape(const string op) -> string {
     if (op == "dscal" || op == "sscal" || op == "dger" || op == "sger") { return "roof.update1"; }
     if (op == "dgbmv_n" || op == "dgbmv_t") { return "roof.band5"; }   // banded's gbmv, kl = ku = 2
     panic(`blas_bench_driver: no roof for '{op}'`);
-    return "";
 }
 function reads_floats(const string op) -> bool {
     return starts_with(op, "s") || starts_with(op, "is") || op == "dsdot" || op == "dsnrm2" || op == "dsasum" ||
@@ -73,7 +72,6 @@ function roof_bytes(const string roof) -> double {
     if (roof == "roof.update1") { return 16.0; }
     if (roof == "roof.band5") { return 64.0; }   // five diagonals and x read, y read and written
     panic(`blas_bench_driver: no traffic model for '{roof}'`);
-    return 0.0;
 }
 function op_bytes(const string op) -> double { return roof_bytes(op_roof(op)); }
 

@@ -411,14 +411,17 @@ export struct IfStmtData {
     int else_branch;        // -1 if no else
 }
 
+// A loop's `label` is its `name:` (empty if none), last in each loop's record.
 export struct WhileStmtData {
     int condition;
     int body;
+    string_view label;
 }
 
 export struct DoStmtData {
     int condition;
     int body;
+    string_view label;
 }
 
 export struct ForStmtData {
@@ -426,6 +429,7 @@ export struct ForStmtData {
     int condition;          // -1 allowed (defaults to true)
     int increment;          // -1 allowed
     int body;
+    string_view label;
 }
 
 export struct RangeForStmtData {
@@ -435,6 +439,7 @@ export struct RangeForStmtData {
     string_view var_name;
     int loop_var_type;      // type index — follows end's type, drives loop var
     int body;
+    string_view label;
 }
 
 export struct BreakStmtData {
@@ -459,6 +464,7 @@ export struct ForEachStmtData {
     bool is_const;
     int body;
     int inferred_entry_type_idx;
+    string_view label;
 }
 
 export struct ExternDeclData {
@@ -1140,6 +1146,7 @@ function _rn_case_29(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> 
         WhileStmtData d;
         d.condition = _read_node_opt(p, strings_buf, bundle, my_idx);
         d.body      = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.label     = _read_string_ref(p, strings_buf);
         return NodeBody::WhileStmt(d);
 }
 
@@ -1147,6 +1154,7 @@ function _rn_case_30(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> 
         DoStmtData d;
         d.condition = _read_node_opt(p, strings_buf, bundle, my_idx);
         d.body      = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.label     = _read_string_ref(p, strings_buf);
         return NodeBody::DoStmt(d);
 }
 
@@ -1156,6 +1164,7 @@ function _rn_case_31(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> 
         d.condition = _read_node_opt(p, strings_buf, bundle, my_idx);
         d.increment = _read_node_opt(p, strings_buf, bundle, my_idx);
         d.body      = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.label     = _read_string_ref(p, strings_buf);
         return NodeBody::ForStmt(d);
 }
 
@@ -1167,6 +1176,7 @@ function _rn_case_32(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> 
         d.var_name      = _read_string_ref(p, strings_buf);
         d.loop_var_type = _read_u32(p);
         d.body          = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.label         = _read_string_ref(p, strings_buf);
         return NodeBody::RangeForStmt(d);
 }
 
@@ -1199,6 +1209,7 @@ function _rn_case_36(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> 
         d.is_const     = _read_u8(p) != u8(0);
         d.body         = _read_node_opt(p, strings_buf, bundle, my_idx);
         d.inferred_entry_type_idx = _read_u32(p);
+        d.label        = _read_string_ref(p, strings_buf);
         return NodeBody::ForEachStmt(d);
 }
 

@@ -563,7 +563,7 @@ TypeInfo::ConstPointer Parser::resolveBaseType() {
             reportError("#SOB: expected integer size");
             return nullptr;
         }
-        size_t count = std::stoull(std::string(current.lexeme.c_str()));
+        size_t count = std::strtoull(Lexer::intLiteralText(current.lexeme).c_str(), nullptr, 0);
         advance();
         if (!expectPunct(")")) return nullptr;
         return lexer.callables().types().registerSOB(structType, count);
@@ -1093,7 +1093,7 @@ TypeInfo::ConstPointer Parser::parseTypeArgument() {
         // a buffer length, which cannot be negative.
         // base 0 so 0x / 0 forms work, matching every other integer-literal
         // conversion in this file.
-        size_t v = static_cast<size_t>(std::strtoull(current.lexeme.c_str(), nullptr, 0));
+        size_t v = static_cast<size_t>(std::strtoull(Lexer::intLiteralText(current.lexeme).c_str(), nullptr, 0));
         advance();
         return lexer.callables().types().registerValueConst(v);
     }
@@ -2083,10 +2083,22 @@ std::unique_ptr<Node> Parser::parsePrimary() {
             return makeErrorAt(spliceTok);
         }
         advance();  // consume $ or $@
-        // The operand is a primary expression (an identifier or
-        // parenthesised expression). Keep the precedence high so e.g.
-        // `$x * 10` parses as `($x) * 10`, not `$(x * 10)`.
-        auto operand = parsePrimary();
+        // The operand is an identifier or a parenthesised expression, and nothing after it:
+        // `$x * 10` is `($x) * 10`, and `$f($a)` is a call of the spliced `$f` with the spliced
+        // `$a`. Through parsePrimary an identifier took its postfix call too, so `$f($a)` became
+        // `$(f($a))`: f called in the handler, with `$a` outside any quote.
+        std::unique_ptr<Node> operand;
+        if (current.type == Token::Type::IDENTIFIER) {
+            operand = Node::makeIdentifier(current.lexeme);
+            operand->identifier.scopeSet = currentScopeSet();   // hygiene
+            setLoc(operand, current);
+            advance();
+        } else if (matchPunct("(")) {
+            operand = parseExpression(0);
+            if (!expectPunct(")")) return makeErrorAt(spliceTok);
+        } else {
+            operand = parsePrimary();
+        }
         if (!operand) {
             reportError(isList
                 ? "expected expression after `$@`"
@@ -2621,13 +2633,14 @@ std::unique_ptr<Node> Parser::tryParseLiteral() {
         // `g == 1099511627776` compared against the low 32 bits. Literals
         // stay size-polymorphic on top of this: the checker still adapts
         // them to any integral expected type they FIT.
+        const ISymbol text = Lexer::intLiteralText(current.lexeme);   // 0b... as hex
         TypeInfo::ConstPointer typeInfo =
-            lexer.callables().types().numericLiteralType(current.lexeme.c_str());
+            lexer.callables().types().numericLiteralType(text.c_str());
         if (!typeInfo) {
             reportError("integer literal is too large for any integer type");
             typeInfo = lexer.callables().types().builtins().t_u64;   // recover; the diagnostic already fired
         }
-        expr = Node::makeLiteral(current.lexeme, typeInfo);
+        expr = Node::makeLiteral(text, typeInfo);
         setLoc(expr, tok);
         advance();
     }
@@ -3242,34 +3255,76 @@ std::unique_ptr<Node> Parser::parseVarDecl(TypeInfo::ConstPointer preType, const
         advance();
     }
 
-    std::unique_ptr<Node> init = nullptr;
-    bool noInit = false;
-    if (current.lexeme == sym::OP_ASSIGN) {
-        advance();  // consume '='
-        // Contextual `= noinit` — opt out of zero-init for a scratch buffer.
-        // Recognised only here (initializer position), so `noinit` is not a
-        // reserved word elsewhere. `T x = noinit;` leaves init null; the
-        // following expectPunct(";") rejects any `noinit <op> ...` misuse.
-        if (current.type == Token::Type::IDENTIFIER &&
-            current.lexeme == sym::KW_NOINIT) {
-            advance();  // consume 'noinit'
-            noInit = true;
-        } else {
-            init = parseExpression(0);
+    // One declarator's initializer and node, for the first name and each one after a comma.
+    auto declarator = [&](ISymbol declName, const Token& at) -> std::unique_ptr<Node> {
+        std::unique_ptr<Node> init = nullptr;
+        bool noInit = false;
+        if (current.lexeme == sym::OP_ASSIGN) {
+            advance();  // consume '='
+            // Contextual `= noinit` — opt out of zero-init for a scratch buffer.
+            // Recognised only here (initializer position), so `noinit` is not a
+            // reserved word elsewhere. `T x = noinit;` leaves init null; the
+            // following expectPunct(";") rejects any `noinit <op> ...` misuse.
+            if (current.type == Token::Type::IDENTIFIER &&
+                current.lexeme == sym::KW_NOINIT) {
+                advance();  // consume 'noinit'
+                noInit = true;
+            } else {
+                init = parseExpression(0);
+            }
         }
-    }
-    else if (type && type->isConst()) {
-        reportError("const variables must be initialized");
-        return makeErrorAt(startTok);
-    }
+        else if (type && type->isConst()) {
+            reportError("const variables must be initialized");
+            return nullptr;
+        }
+        rejectBuiltinTypeName(declName, at, "variable");
+        auto vd = Node::makeVarDecl(type, std::move(declName), type ? type->isConst() : false, std::move(init));
+        vd->varDecl.noInit = noInit;
+        vd->varDecl.scopeSet = currentScopeSet();   // hygiene
+        setLoc(vd, at);
+        return vd;
+    };
 
+    auto vd = declarator(name, startTok);
+    if (!vd) return makeErrorAt(startTok);
+    // `int a = 1, b = 2;`: the names after the first are their own declarations of the same type,
+    // in order. One node comes back; the rest wait in pendingSiblingDecls_ for the statement list
+    // that takes this one (appendStatement), so each is declared in the same scope, in sequence.
+    std::vector<std::unique_ptr<Node>> siblings;
+    Token firstSiblingTok = current;
+    while (matchPunct(",")) {
+        const Token nameTok = current;
+        if (siblings.empty()) firstSiblingTok = nameTok;
+        if (current.type != Token::Type::IDENTIFIER) {
+            reportError("Expected a variable name after ',' in a declaration");
+            return makeErrorAt(startTok);
+        }
+        const ISymbol siblingName = current.lexeme;
+        advance();
+        auto sibling = declarator(siblingName, nameTok);
+        if (!sibling) return makeErrorAt(startTok);
+        siblings.push_back(std::move(sibling));
+    }
     if (!expectPunct(";")) return makeErrorAt(startTok);
-    rejectBuiltinTypeName(name, startTok, "variable");
-
-    auto vd = Node::makeVarDecl(type, std::move(name), type ? type->isConst() : false, std::move(init));
-    vd->varDecl.noInit = noInit;
-    vd->varDecl.scopeSet = currentScopeSet();   // hygiene
+    if (!siblings.empty()) pendingSiblingDecls_ = {vd.get(), std::move(siblings), firstSiblingTok};
     return vd;
+}
+
+void Parser::appendStatement(std::vector<std::unique_ptr<Node>>& list, std::unique_ptr<Node> stmt) {
+    const Node* taken = stmt.get();
+    list.push_back(std::move(stmt));
+    if (pendingSiblingDecls_.decls.empty()) return;
+    if (pendingSiblingDecls_.first != taken) {
+        // The declaration was the whole body of an if/loop, which has no list to put its
+        // siblings in: they would land in the enclosing block, past the body's scope.
+        reportErrorAt(pendingSiblingDecls_.at,
+                      "a declaration of several names must be a statement of a block, not the "
+                      "body of an if or a loop by itself: put it in braces");
+        pendingSiblingDecls_ = {};
+        return;
+    }
+    for (auto& d : pendingSiblingDecls_.decls) list.push_back(std::move(d));
+    pendingSiblingDecls_ = {};
 }
 
 // Macro kernel name-position splice. Dispatch from
@@ -3373,35 +3428,54 @@ std::unique_ptr<Node> Parser::parseGlobalVarDecl() {
         isConst = true;
     }
 
-    // Parse name
-    if (current.type != Token::Type::IDENTIFIER) {
-        reportError("Expected identifier in global variable declaration");
-        return makeErrorAt(startTok);
-    }
-    ISymbol name = current.lexeme;
-    advance();
+    // One declarator: a name and its optional initializer, for the first name and each one after
+    // a comma (`int a = 1, b = 2;`, as a local declaration takes).
+    auto declarator = [&]() -> std::unique_ptr<Node> {
+        if (current.type != Token::Type::IDENTIFIER) {
+            reportError("Expected identifier in global variable declaration");
+            return nullptr;
+        }
+        const Token nameTok = current;
+        ISymbol name = current.lexeme;
+        rejectBuiltinTypeName(name, nameTok, "variable");
+        advance();
 
-    // Parse optional initializer
-    std::unique_ptr<Node> init = nullptr;
-    if (current.lexeme == sym::OP_ASSIGN) {
-        advance();  // consume '='
-        init = parseExpression(0);
-    }
+        std::unique_ptr<Node> init = nullptr;
+        if (current.lexeme == sym::OP_ASSIGN) {
+            advance();  // consume '='
+            init = parseExpression(0);
+        }
 
-    // Const globals and auto must be initialized
-    if (isConst && !init) {
-        reportError("const global variables must be initialized");
-        return makeErrorAt(startTok);
-    }
-    if (!type && !init) {
-        reportError("auto global variables must be initialized");
-        return makeErrorAt(startTok);
-    }
+        // Const globals and auto must be initialized
+        if (isConst && !init) {
+            reportError("const global variables must be initialized");
+            return nullptr;
+        }
+        if (!type && !init) {
+            reportError("auto global variables must be initialized");
+            return nullptr;
+        }
+        auto decl = Node::makeGlobalVarDecl(type, std::move(name), isConst, isThreadlocal, std::move(init));
+        setLoc(decl, nameTok);
+        return decl;
+    };
 
+    auto decl = declarator();
+    if (!decl) return makeErrorAt(startTok);
+    std::vector<std::unique_ptr<Node>> siblings;
+    Token firstSiblingTok = current;
+    while (matchPunct(",")) {
+        if (siblings.empty()) firstSiblingTok = current;
+        auto sibling = declarator();
+        if (!sibling) return makeErrorAt(startTok);
+        siblings.push_back(std::move(sibling));
+    }
     if (!expectPunct(";")) return makeErrorAt(startTok);
 
-    auto decl = Node::makeGlobalVarDecl(type, std::move(name), isConst, isThreadlocal, std::move(init));
+    setLoc(decl, startTok);
     recordNamedConstant(*decl);
+    for (const auto& s : siblings) recordNamedConstant(*s);
+    if (!siblings.empty()) pendingSiblingDecls_ = {decl.get(), std::move(siblings), firstSiblingTok};
     return decl;
 }
 
@@ -4383,32 +4457,34 @@ std::unique_ptr<Node> Parser::parseUsingDecl() {
     lexer.enterTypeContext();
     advance();  // consume '<'
 
+    // The alias's parameters are its own positional placeholders while its arguments parse, so
+    // an argument may be built from them (`using<K, V> Index = omap<K, V[]>;`): such an argument
+    // is a type holding placeholders, substituted when the alias is specialized. The scope is
+    // the alias's alone and is emptied again on every exit, an error return included.
+    struct AliasParamScope {
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer>& scope;
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer> outer;
+        explicit AliasParamScope(std::unordered_map<ISymbol, TypeInfo::ConstPointer>& s)
+            : scope(s), outer(std::move(s)) { scope.clear(); }
+        ~AliasParamScope() { scope = std::move(outer); }
+    } aliasParamScope(typeParamScope_);
+    for (size_t i = 0; i < typeParams.size(); ++i)
+        typeParamScope_[typeParams[i]] = lexer.callables().types().getTypeParam(i);
+
     std::vector<GenericTypeAliasArg> targetArgs;
     do {
-        bool isParam = false;
-        if (current.type == Token::Type::IDENTIFIER) {
-            for (size_t i = 0; i < typeParams.size(); ++i) {
-                if (current.lexeme == typeParams[i]) {
-                    GenericTypeAliasArg arg;
-                    arg.paramName = typeParams[i];
-                    targetArgs.push_back(arg);
-                    advance();
-                    isParam = true;
-                    break;
-                }
-            }
+        auto argType = parseTypeArgument();
+        if (!argType) {
+            reportError("Expected type argument in using declaration");
+            lexer.leaveTypeContext();
+            return makeErrorAt(usingStartTok);
         }
-        if (!isParam) {
-            auto argType = parseTypeArgument();
-            if (!argType) {
-                reportError("Expected type argument in using declaration");
-                lexer.leaveTypeContext();
-                return makeErrorAt(usingStartTok);
-            }
-            GenericTypeAliasArg arg;
-            arg.concrete = argType;
-            targetArgs.push_back(arg);
+        GenericTypeAliasArg arg;
+        for (size_t i = 0; i < typeParams.size() && arg.paramName.empty(); ++i) {
+            if (argType == lexer.callables().types().getTypeParam(i)) arg.paramName = typeParams[i];
         }
+        if (arg.paramName.empty()) arg.concrete = argType;
+        targetArgs.push_back(arg);
     } while (matchPunct(","));
 
     if (!match(Token::Type::TYPE_GT)) {
@@ -4543,6 +4619,7 @@ bool Parser::currentStartsType() {
         || (current.type == Token::Type::IDENTIFIER && typeParamScope_.count(current.lexeme))
         || (current.type == Token::Type::KEYWORD && current.lexeme == sym::KW_CONST)
         || (current.type == Token::Type::KEYWORD && current.lexeme == sym::KW_CLOSURE)
+        || (current.type == Token::Type::KEYWORD && current.lexeme == sym::KW_LAMBDA)
         || (current.type == Token::Type::IDENTIFIER && current.lexeme == ISYM("ExecutableResult"))
         || (current.type == Token::Type::DIRECTIVE && current.lexeme == ISYM("SOB"));
 }
@@ -4866,7 +4943,7 @@ void Parser::parseComptimeBody(std::unique_ptr<Node>& block) {
         } else {
             auto stmt = parseStatement();
             if (!stmt) return;
-            block->block.statements.push_back(std::move(stmt));
+            appendStatement(block->block.statements, std::move(stmt));
         }
 
         // Progress guard tail: if nobody advanced the cursor this iteration
@@ -5208,7 +5285,7 @@ std::unique_ptr<Node> Parser::parseComptimeSwitch() {
             } else {
                 auto stmt = parseStatement();
                 if (!stmt) { synchronize(); continue; }
-                clause.body.push_back(std::move(stmt));
+                appendStatement(clause.body, std::move(stmt));
             }
         }
 
@@ -6007,7 +6084,7 @@ std::unique_ptr<Node> Parser::parseBlock() {
                 synchronize();
                 continue;
             }
-            block->block.statements.push_back(std::move(stmt));
+            appendStatement(block->block.statements, std::move(stmt));
         }
     }
 
@@ -6111,6 +6188,34 @@ std::unique_ptr<Node> Parser::parseStatementBody() {
     // This must be before type lookahead to avoid conflicts with struct literals
     if (current.type == Token::Type::LBRACE) {
         return parseBlock();  // No semicolon required after blocks
+    }
+
+    // `name: for ...` / `while` / `do` / `until`: a labeled loop, which `break name;` and
+    // `continue name;` inside it name. An identifier, a colon and a loop keyword, else nothing
+    // here is consumed.
+    if (current.type == Token::Type::IDENTIFIER) {
+        const ParserCheckpoint sv = checkpoint();
+        const Token labelTok = current;
+        advance();
+        bool labeled = false;
+        if (current.lexeme == ISYM(":")) {
+            advance();
+            labeled = current.type == Token::Type::KEYWORD &&
+                      (current.lexeme == sym::KW_FOR || current.lexeme == sym::KW_WHILE ||
+                       current.lexeme == sym::KW_DO || current.lexeme == sym::KW_UNTIL);
+        }
+        if (labeled) {
+            rejectBuiltinTypeName(labelTok.lexeme, labelTok, "loop label");
+            auto loop = parseStatementBody();
+            ISymbol* label = loop ? loop->loopLabel() : nullptr;
+            if (!label) {
+                reportErrorAt(labelTok, "a label names a loop: `name: for ...`, `while`, `do` or `until`");
+                return loop ? std::move(loop) : makeErrorAt(labelTok);
+            }
+            *label = labelTok.lexeme;
+            return loop;
+        }
+        rewind(sv);
     }
 
     // `#from` sits at the very top because every other directive-shaped branch
@@ -6232,16 +6337,26 @@ std::unique_ptr<Node> Parser::parseStatementBody() {
     if (matchKeyword("enum") || matchKeyword("union")) return parseEnumDecl();
     if (matchKeyword("struct")) return parseStructDecl();
 
+    // `break;` / `continue;` act on the innermost loop, `break name;` / `continue name;` on the
+    // enclosing loop labeled `name:`.
     if (matchKeyword("break")) {
         Token kwTok = previous;
+        ISymbol label;
+        if (current.type == Token::Type::IDENTIFIER) { label = current.lexeme; advance(); }
         if (!expectPunct(";")) return makeErrorAt(kwTok);
-        return Node::makeBreakStmt(ISymbol(), nullptr);
+        auto node = Node::makeBreakStmt(label, nullptr);
+        setLoc(node, kwTok);
+        return node;
     }
 
     if (matchKeyword("continue")) {
         Token kwTok = previous;
+        ISymbol label;
+        if (current.type == Token::Type::IDENTIFIER) { label = current.lexeme; advance(); }
         if (!expectPunct(";")) return makeErrorAt(kwTok);
-        return Node::makeContinueStmt(ISymbol());
+        auto node = Node::makeContinueStmt(label);
+        setLoc(node, kwTok);
+        return node;
     }
 
     if (matchKeyword("fallthrough")) {
@@ -6528,6 +6643,11 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
     if (isTypeName) {
         // Might be a VarDecl - use lookahead to check if followed by identifier
         const ParserCheckpoint saved = checkpoint();
+        // A statement opening with `lambda` is a declaration of a lambda-typed variable or a
+        // lambda literal: trying the type on a literal's `(int x)` reports, so that trial's
+        // diagnostics go when it turns out to be the literal.
+        const bool lambdaTrial = current.type == Token::Type::KEYWORD && current.lexeme == sym::KW_LAMBDA;
+        auto lambdaDiagMark = diag.mark();
 
         // Parse the type (won't throw - we already validated it's registered).
         // parseType may stash a splice-bearing TYPE_APPLY on
@@ -6549,6 +6669,7 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
 
         // Not followed by identifier - could be struct literal or other expression
         rewind(saved);
+        if (lambdaTrial) diag.rewind(lambdaDiagMark);
     }
 
     // Check for module-qualified type: module.Type varName
@@ -7211,7 +7332,7 @@ std::unique_ptr<Node> Parser::parseSwitchStmt() {
                 if (parseStatementDirective(clause.body)) continue;
                 auto caseStmt = parseStatement();
                 if (!caseStmt) caseStmt = makeErrorAt(current);
-                clause.body.push_back(std::move(caseStmt));
+                appendStatement(clause.body, std::move(caseStmt));
             }
 
             node->switchStmt.cases.push_back(std::move(clause));
@@ -7629,6 +7750,7 @@ void Parser::prescanNamedConstants() {
             } catch (const std::exception&) {
                 // Not foldable before the parse; the parse records it if it folds there.
             }
+            pendingSiblingDecls_ = {};   // a pre-pass: the real parse makes the declarations
         }
     }
     diag.rewind(mark);
@@ -7813,7 +7935,7 @@ std::unique_ptr<Program> Parser::parse() {
 
             if (stmt) {
                 if (stmt->line == 0) setLoc(stmt, topStartTok);
-                program->statements.push_back(std::move(stmt));
+                appendStatement(program->statements, std::move(stmt));
             }
         } catch (const std::runtime_error& e) {
             // Report error if not already in panic mode
@@ -8224,7 +8346,7 @@ bool Parser::atGlobalVarDecl() {
                     bool isTypePrefix = false;
                     if (kw == sym::KW_CONST || kw == sym::KW_THREADLOCAL ||
                         kw == sym::KW_AUTO ||
-                        kw == sym::KW_CLOSURE ||
+                        kw == sym::KW_CLOSURE || kw == sym::KW_LAMBDA ||
                         kw == sym::TYPE_INT || kw == sym::TYPE_FLOAT || kw == sym::TYPE_DOUBLE ||
                         kw == sym::TYPE_BOOL || kw == sym::TYPE_CHAR ||
                         kw == sym::TYPE_VOID || kw == sym::TYPE_SIZE_T ||

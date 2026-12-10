@@ -613,7 +613,6 @@ function<A, M> run_work(Work w, int N) -> double {
     if (w == Work::MapInsertLookup) { return w_map_insert_lookup<M>(N); }
     if (w == Work::MapLookupCall) { return w_map_lookup_call<M>(N); }
     panic("array_bench: a Work with no workload");
-    return 0.0;
 }
 
 function fmt_us(double us) -> string {

@@ -1,0 +1,24 @@
+// anon_struct_literal_selftest.phorm -- `.{ name: value }` (the structs module) builds the context
+// type as itself: a script type sharing an import's name, written `.Time`, takes the literal like
+// any other, where the expansion used to name the type again and find it ambiguous. Both arms of
+// the expansion: a type with a default constructor (called) and one without (zero-initialized).
+import std;   // datetime, which exports its own Time
+import testkit;
+
+struct Time { int ticks; };   // the script's own, beside datetime's
+
+struct Opts { int a; int b; };
+function Opts() -> Opts { Opts o; o.a = 7; return o; }
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    .Time t = .{ ticks: 5 };
+    fails += eq_i("a script type sharing an import's name", t.ticks, 5);
+    Opts o = .{ b: 2 };
+    fails += eq_i("the default constructor runs", o.a, 7);
+    fails += eq_i("and the named field is set", o.b, 2);
+    Opts d = .{};
+    fails += eq_i("the empty literal is the default constructor", d.a, 7);
+    return fails;
+}

@@ -1281,7 +1281,6 @@ export function block_text(State* d, size_t i) -> string {
         case Block::Code(cb): { return cb.text; }
         case Block::Heading(text): { return text; }
     }
-    return "";
 }
 
 // One laid-out line of a block, where it was painted and where its text starts.

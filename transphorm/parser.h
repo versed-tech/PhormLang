@@ -167,6 +167,18 @@ public:
     // doesn't carry across siblings.
     std::unique_ptr<Node> pendingTypeExpr_;
 
+    // `int a = 1, b = 2;`: the declarations after the first, waiting for the statement list
+    // that takes the first (`first`) to put them after it (appendStatement).
+    struct SiblingDecls {
+        const Node* first = nullptr;
+        std::vector<std::unique_ptr<Node>> decls;
+        Token at;   // the first sibling's name, where a misplaced group is reported
+    };
+    SiblingDecls pendingSiblingDecls_;
+    // Push `stmt` onto a block's statement list, then the sibling declarations of a comma
+    // declaration it began (reporting siblings left by a body that was no list's statement).
+    void appendStatement(std::vector<std::unique_ptr<Node>>& list, std::unique_ptr<Node> stmt);
+
     // Generic type parameter scope: user name → TYPE_PARAM pointer (e.g., "B" → $0, "T" → $1)
     // Active only during parsing of a generic declaration's signature + body.
     std::unordered_map<ISymbol, TypeInfo::ConstPointer> typeParamScope_;

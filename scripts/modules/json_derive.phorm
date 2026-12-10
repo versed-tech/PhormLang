@@ -538,8 +538,7 @@ function _json_enum_src(Syntax e) -> string[] {
         write << "    if (v == " << ename << "::" << n << ") { return JsonValue::Str(\"" << n
               << "\"); }\n";
     }
-    write << "    panic(\"to_json: an " << ename << " with no variant\");\n"
-          << "    return JsonValue::Null();\n}";
+    write << "    panic(\"to_json: an " << ename << " with no variant\");\n}";
 
     string[] out;
     push(out, read);

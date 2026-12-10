@@ -326,7 +326,6 @@ function _sj_parse_array(const string input, size_t[] indices, size_t* idx_p, in
         }
         *idx_p = *idx_p + 1;   // skip the comma
     }
-    return JsonResult<JsonValue>::error(string("unreachable"));
 }
 
 function _sj_parse_object(const string input, size_t[] indices, size_t* idx_p, int depth) -> JsonResult<JsonValue> {
@@ -387,7 +386,6 @@ function _sj_parse_object(const string input, size_t[] indices, size_t* idx_p, i
         }
         *idx_p = *idx_p + 1;
     }
-    return JsonResult<JsonValue>::error(string("unreachable"));
 }
 
 function _sj_parse_value(const string input, size_t[] indices, size_t* idx_p, size_t end_pos, int depth) -> JsonResult<JsonValue> {

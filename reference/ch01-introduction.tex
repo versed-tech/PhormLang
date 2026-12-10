@@ -30,9 +30,11 @@ Phorm uses a static type system with type inference. All types are resolved at
 compile time, enabling optimizations and catching errors early:
 
 \begin{lstlisting}
+import std;
+
 int x = 42;           // Explicit type
 auto y = 3.14;        // Type inference: double
-string s = "Hello";   // Built-in string type
+string s = "Hello";   // string, a struct from the string module
 \end{lstlisting}
 
 \subsection{Automatic Memory Management}
@@ -73,6 +75,8 @@ Structures, arrays, and function calls have predictable performance characterist
 Phorm provides type-parameterized containers with compile-time type checking:
 
 \begin{lstlisting}
+import std;
+
 int[] numbers = [1, 2, 3, 4, 5];
 umap<string, int> ages;
 omap<int, string> sorted_names;
@@ -186,6 +190,8 @@ A Phorm program consists of:
 Example program structure:
 
 \begin{lstlisting}
+import std;
+
 // Type declaration
 struct Point {
     int x;
@@ -287,15 +293,16 @@ phorm -e "int x = 1 + 2; print(x);"
 \end{lstlisting}
 
 For convenience, inline code is automatically wrapped in a \texttt{main()} function, with
-\texttt{std} imported, if it doesn't start with a top-level keyword (\texttt{function},
-\texttt{struct}, \texttt{import}, etc.). This allows quick testing without boilerplate:
+\texttt{std} imported, unless it already defines \texttt{main}; declarations such as a
+\texttt{struct} may precede the statements. This allows quick testing without boilerplate:
 
 \begin{lstlisting}[language=bash]
 # These are equivalent:
 phorm -e "print(42);"
-phorm -e "function main() -> int { print(42); return 0; }"
+phorm -e "import std; function main() -> int { print(42); return 0; }"
 \end{lstlisting}
 
+A full program given to \texttt{-e} is run as written, so it imports what it uses.
 Full programs with explicit \texttt{main()} are detected and run as-is:
 
 \begin{lstlisting}[language=bash]
@@ -370,7 +377,7 @@ fails fast instead of leaving a knob quietly unset.
 Flags that change generated code are folded into the compiled-module cache key, so
 a module built under one configuration is never silently reused under another.
 
-\texttt{-{}-list-flags} deliberately shows only a dozen or so \emph{stable} flags ---
+\texttt{-{}-list-flags} deliberately shows only about thirty \emph{stable} flags,
 the ones intended for normal use. The compiler carries several hundred more, which
 \texttt{-{}-list-flags-hidden} prints, grouped by tier:
 
@@ -395,7 +402,8 @@ the listing, which is the authoritative source for what it currently does.
 \subsection{Debugging Options}
 
 The \texttt{PHORM\_DUMP\_IR} flag prints the generated intermediate
-representation after executing the program:
+representation (of imported modules too) during compilation, before the program's
+own output:
 
 \begin{lstlisting}[language=bash]
 PHORM_DUMP_IR=1 phorm script.phorm

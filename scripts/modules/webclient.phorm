@@ -202,7 +202,6 @@ function _read_one_response(TlsConnection* conn) -> HttpResult<string> {
         const i64 end = _response_end(buf, false);
         if (end >= 0) { return HttpResult<string>::ok(substr(buf, 0, end)); }
     }
-    return HttpResult<string>::error("unreachable");
 }
 
 // Send one request over an already-open TLS connection and parse one response.

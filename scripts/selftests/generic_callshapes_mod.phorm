@@ -4,6 +4,8 @@
 // generic declared in the CALLING file differently from an imported one, and every bug this
 // guards was on the imported path only. A local copy of each would pass while the real case
 // failed, which is how the gap survived.
+import array;
+import omap;
 
 // A type param that the parameters cannot infer: K appears nowhere in the argument list, so
 // explicit type arguments are the ONLY way to call this at all.
@@ -25,3 +27,7 @@ export function<T> gcs_nested(GcsBox<T> b) -> int { return int(b.v); }
 // A generic alias an importer names in an alias of its own (`using<T> X = GcsIntEither<T>;`).
 export enum<E, T> GcsEither : u8 { left(E), right(T) };
 export using<T> GcsIntEither = GcsEither<int, T>;
+
+// An alias whose argument is built from its parameters (`V[]`): stored holding the alias's
+// placeholders, so it has to come back through the pmod with them.
+export using<K, V> GcsIndex = omap<K, V[]>;

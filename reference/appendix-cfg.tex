@@ -3,54 +3,50 @@
 \chapter{Control Flow Graph Analysis}
 \label{app:cfg}
 
-This appendix describes Phorm's Control Flow Graph (CFG) infrastructure for
-program analysis and optimization. The CFG enables sophisticated dataflow
-analyses and transformations that improve both safety and performance.
+This appendix describes how the compiler turns a checked function into machine code: the
+intermediate representation (IR), the control flow graph (CFG) built over it, the analyses
+and transforms that run on it, and the warnings the compiler reports about a function's
+flow. It describes the compiler's internals; nothing here changes what a program means.
 
 \section{Overview}
 
-After type checking, Phorm lowers the AST to an SSA-based Intermediate
-Representation (IR). The CFG is constructed from this IR and provides the
-foundation for:
-
-\begin{itemize}
-    \item \textbf{Safety analyses}: Detecting potential errors at compile time
-    \item \textbf{Optimization}: Improving generated code performance
-    \item \textbf{Diagnostics}: Providing meaningful warnings to developers
-\end{itemize}
+After type checking, IRGen lowers each function to a register-based IR: x86-64 style
+opcodes over an unbounded supply of virtual registers, with frame slots for locals that
+live in memory. The IR is \emph{not} in SSA form when IRGen emits it. The backend builds a
+CFG over it, runs a mid-level optimizer, inserts the RAII cleanup, and then converts the
+function to strict SSA form for the rest of its optimization and for register allocation,
+leaving SSA again before the final lowering.
 
 \subsection{CFG Structure}
 
-A CFG represents a function as a graph of basic blocks connected by control
-flow edges:
+A CFG represents a function as a graph of basic blocks connected by control flow edges:
 
 \begin{itemize}
-    \item \textbf{Basic Block}: A sequence of instructions with a single entry
-    point and single exit point (no branches except at the end)
-    \item \textbf{Edges}: Represent possible control flow between blocks
-    (conditional branches, unconditional jumps, fall-through)
-    \item \textbf{Entry Block}: The block where function execution begins
-    \item \textbf{Exit Block(s)}: Blocks containing return statements
+    \item \textbf{Basic block}: a sequence of instructions with a single entry point and a
+    single exit point (no branches except at the end)
+    \item \textbf{Edges}: possible control flow between blocks (conditional branches,
+    unconditional jumps, fall-through)
+    \item \textbf{Entry block}: the block where execution of the function begins
+    \item \textbf{Exit blocks}: the blocks that return
 \end{itemize}
 
 \begin{lstlisting}
 function max(int a, int b) -> int {
     if (a > b) {
-        return a;    // Block 1: Entry + condition
-    } else {         // Block 2: True branch
-        return b;    // Block 3: False branch
+        return a;    // Block 1: entry and the condition
+    } else {         // Block 2: the true branch
+        return b;    // Block 3: the false branch
     }
 }
 \end{lstlisting}
 
-The corresponding CFG has edges: Entry $\rightarrow$ Block1,
-Block1 $\rightarrow$ Block2 (true), Block1 $\rightarrow$ Block3 (false).
+The corresponding CFG has the edges Entry $\rightarrow$ Block1,
+Block1 $\rightarrow$ Block2 (true) and Block1 $\rightarrow$ Block3 (false).
 
 \subsection{x86-64 Register-Based IR}
 
-Phorm's IR uses x86-64 style opcodes with separate integer and floating-point
-instruction forms. The compiler emits type-appropriate instructions based on
-statically-known operand types:
+The IR uses x86-64 style opcodes with separate integer and floating-point instruction
+forms. IRGen emits the form the statically known operand types call for:
 
 \begin{table}[ht]
 \centering
@@ -62,108 +58,96 @@ Add & \texttt{ADD\_RR}, \texttt{ADD\_RI} & \texttt{ADDSS\_RR}, \texttt{ADDSD\_RR
 Subtract & \texttt{SUB\_RR}, \texttt{SUB\_RI} & \texttt{SUBSS\_RR}, \texttt{SUBSD\_RR} \\
 Multiply & \texttt{IMUL\_RR}, \texttt{IMUL\_RI} & \texttt{MULSS\_RR}, \texttt{MULSD\_RR} \\
 Divide & \texttt{IDIV\_RR}, \texttt{UDIV\_RR} & \texttt{DIVSS\_RR}, \texttt{DIVSD\_RR} \\
-Modulo & \texttt{IMOD\_RR}, \texttt{UMOD\_RR} & --- \\
+Modulo & \texttt{IMOD\_RR}, \texttt{UMOD\_RR} & (none) \\
 Compare & \texttt{CMP\_RR}, \texttt{CMP\_RI} & \texttt{UCOMISS\_RR}, \texttt{UCOMISD\_RR} \\
 \bottomrule
 \end{tabular}
 \caption{Type-specialized opcodes}
 \end{table}
 
-\textbf{Signed vs.\ Unsigned Semantics}: Division, modulo, right-shift, and
-ordered comparisons differ between signed and unsigned integers:
+\textbf{Signed and unsigned semantics}: division, modulo, right shift and ordered
+comparisons differ between signed and unsigned integers:
 \begin{itemize}
-    \item \texttt{IDIV\_RR}/\texttt{IMOD\_RR}: Signed division (rounds toward zero)
-    \item \texttt{UDIV\_RR}/\texttt{UMOD\_RR}: Unsigned division
-    \item \texttt{SAR\_RI}: Arithmetic right shift (sign-extends)
-    \item \texttt{SHR\_RI}: Logical right shift (zero-extends)
-    \item \texttt{X86\_JL}/\texttt{X86\_JG}: Signed comparison branches
-    \item \texttt{X86\_JB}/\texttt{X86\_JA}: Unsigned comparison branches
+    \item \texttt{IDIV\_RR}/\texttt{IMOD\_RR}: signed division (rounds toward zero)
+    \item \texttt{UDIV\_RR}/\texttt{UMOD\_RR}: unsigned division
+    \item \texttt{SAR\_RI}: arithmetic right shift (sign-extends)
+    \item \texttt{SHR\_RI}: logical right shift (zero-extends)
+    \item \texttt{X86\_JL}/\texttt{X86\_JG}: signed comparison branches
+    \item \texttt{X86\_JB}/\texttt{X86\_JA}: unsigned comparison branches
 \end{itemize}
 
-\textbf{Type Coercion}: When operands have different numeric types (e.g.,
-\texttt{int + double}), the compiler emits explicit conversion instructions:
+\textbf{Type conversion}: when operands have different numeric types (for example
+\texttt{int + double}), IRGen emits explicit conversion instructions:
 
 \begin{lstlisting}[language={}]
 CVTSI2SD_RR xmm1, rax      ; int -> double conversion
 ADDSD_RR    xmm1, xmm2     ; double addition in XMM
 \end{lstlisting}
 
-Available conversion opcodes:
+The conversion opcodes are:
 \begin{itemize}
-    \item \texttt{CVTSI2SD\_RR}, \texttt{CVTSI2SS\_RR}: Integer to float/double
-    \item \texttt{CVTTSD2SI\_RR}, \texttt{CVTTSS2SI\_RR}: Float/double to integer (truncate)
-    \item \texttt{CVTSD2SS\_RR}, \texttt{CVTSS2SD\_RR}: Float $\leftrightarrow$ double
+    \item \texttt{CVTSI2SD\_RR}, \texttt{CVTSI2SS\_RR}: integer to double or float
+    \item \texttt{CVTTSD2SI\_RR}, \texttt{CVTTSS2SI\_RR}: double or float to integer (truncating)
+    \item \texttt{CVTSD2SS\_RR}, \texttt{CVTSS2SD\_RR}: between float and double
 \end{itemize}
 
-\textbf{Read-Modify-Write Semantics}: x86-style arithmetic instructions are
-destructive: \texttt{ADD\_RR rd, rs1} means \texttt{rd += rs1}, not
-\texttt{rd = rs1 + rs2}. This is a key difference from SSA-based IRs and
-affects all dataflow analyses (liveness, reaching definitions, etc.).
+\textbf{Read-modify-write semantics}: x86-style arithmetic instructions are destructive:
+\texttt{ADD\_RR rd, rs1} means \texttt{rd += rs1}, not \texttt{rd = rs1 + rs2}. Every
+dataflow analysis on the pre-SSA IR (liveness, reaching definitions and the rest) accounts
+for the destination being read as well as written.
 
 \subsection{x86-64 Register Model}
 
-Phorm's IR uses an x86-64 compatible register model designed for efficient
-interpretation and straightforward JIT translation:
+The IR's register model is x86-64's, so the interpreter can execute it directly and the
+JIT can encode it with little translation:
 
-\textbf{Register Files:}
+\textbf{Register files:}
 \begin{itemize}
-    \item \textbf{GPR (General Purpose Registers)}: 16 64-bit registers
-    (\texttt{gpr[0..15]}), corresponding to x86-64's RAX through R15
-    \item \textbf{Vector Registers}: 16 256-bit registers (\texttt{vec[0..15]}) using a
-    union layout that models x86-64 register aliasing---XMM accesses the lower 128 bits
-    of YMM. The union provides views as 4 doubles (\texttt{.d[]}), 8 floats (\texttt{.f[]}),
-    or 4 int64s (\texttt{.i64[]}) for SSE/AVX operations
-    \item \textbf{RFlags}: Condition flags (ZF, SF, OF, CF, PF) for comparison results
+    \item \textbf{GPR (general purpose registers)}: 16 64-bit registers, RAX through R15
+    \item \textbf{Vector registers}: 16 256-bit registers. An XMM access reads or writes the
+    low 128 bits of the YMM register, as on the hardware; the interpreter's register type
+    offers views as 4 doubles, 8 floats or 4 64-bit integers
+    \item \textbf{RFlags}: the condition flags (ZF, SF, OF, CF, PF) a comparison sets
 \end{itemize}
 
-\textbf{Calling Convention (Platform-Aware):}
+\textbf{Calling convention (per platform):}
 
-Phorm uses a real CPU stack model with platform-aware calling conventions:
+Code runs on a real CPU stack with the platform's calling convention:
 \begin{itemize}
     \item \textbf{Windows x64}: 4 integer parameter registers (RCX, RDX, R8, R9),
-    4 float/double parameter registers (XMM0--XMM3), 32-byte shadow space
-    \item \textbf{System V (Linux/macOS)}: 6 integer parameter registers
-    (RDI, RSI, RDX, RCX, R8, R9), 8 float/double parameter registers (XMM0--XMM7),
-    no shadow space requirement
-    \item \textbf{Return value}: RAX (integer/pointer) or XMM0 (float/double)
-    \item \textbf{Overflow args}: Arguments beyond NUM\_PARAM\_REGS are PUSHed onto the
-    stack in reverse order
-    \item \textbf{Shadow space}: On Windows, 32 bytes allocated by the caller before
-    every CALL for the callee to optionally spill register parameters
-    \item \textbf{Stack alignment}: 16-byte aligned at CALL
+    4 float/double parameter registers (XMM0 to XMM3), and 32 bytes of shadow space
+    \item \textbf{System V (Linux)}: 6 integer parameter registers
+    (RDI, RSI, RDX, RCX, R8, R9), 8 float/double parameter registers (XMM0 to XMM7),
+    no shadow space
+    \item \textbf{Return value}: RAX (integer or pointer) or XMM0 (float or double); a large
+    aggregate returns through a hidden pointer to the caller's slot
+    \item \textbf{Overflow arguments}: arguments beyond the parameter registers are passed
+    on the stack
+    \item \textbf{Shadow space}: on Windows, 32 bytes the caller reserves before every
+    \texttt{CALL} for the callee to spill its register parameters
+    \item \textbf{Stack alignment}: 16 bytes at \texttt{CALL}
 \end{itemize}
 
-The CC Lowering pass (\texttt{cc\_lowering.h}) transforms abstract CALL instructions
-into this sequence: PUSH alignment pad (if odd overflow count), PUSH overflow args
-(reverse order), COPY args to parameter registers, allocate shadow space (Windows),
-CALL, cleanup stack. Overflow PUSHes must precede parameter COPYs because after
-register allocation, an overflow arg's register may be reassigned to a parameter
-register---the COPY would clobber it before the PUSH reads it.
+The calling convention lowering pass (\texttt{cc\_lowering.h}) turns an abstract
+\texttt{CALL} into the moves, stack arguments and shadow space the convention requires. With
+the default SSA allocator it runs after register allocation; with the legacy allocator,
+before it.
 
-\textbf{Frame Pointer Convention:}
+\textbf{Frames:}
 
-The frame pointer register (RBP) is set up by a standard x86-64 prologue:
+A function with a frame pointer sets it up with the standard prologue:
 
 \begin{lstlisting}[language={}]
-PUSH RBP          ; save caller's frame pointer
-MOV  RBP, RSP     ; establish new frame pointer
-SUB  RSP, N       ; allocate space for locals + spill slots
+PUSH RBP          ; save the caller's frame pointer
+MOV  RBP, RSP     ; establish the new frame pointer
+SUB  RSP, N       ; allocate locals and spill slots
 \end{lstlisting}
 
-Local variables and spill slots are accessed via negative offsets from RBP
-(\texttt{[RBP-8]}, \texttt{[RBP-16]}, etc.). Overflow arguments from the caller
-are at positive offsets starting at \texttt{[RBP+48]} (past saved RBP, return
-info, and 32-byte shadow space). The epilogue restores RSP and RBP:
+and addresses its locals and spill slots at negative offsets from RBP. At \texttt{-O1} and
+above a function may omit the frame pointer and address its frame from RSP instead, which
+returns RBP to the allocatable registers.
 
-\begin{lstlisting}[language={}]
-MOV  RSP, RBP     ; deallocate locals
-POP  RBP          ; restore caller's frame pointer
-RET               ; pop return info, resume caller
-\end{lstlisting}
-
-\textbf{x86-Style Opcodes:}
-
-The IR includes x86-compatible instructions for direct JIT translation:
+\textbf{x86-style opcodes:}
 
 \begin{table}[ht]
 \centering
@@ -171,1061 +155,440 @@ The IR includes x86-compatible instructions for direct JIT translation:
 \toprule
 \textbf{Category} & \textbf{Opcodes} & \textbf{Description} \\
 \midrule
-Data Movement & \texttt{MOV\_RR}, \texttt{MOV\_RI} & Register-to-register, immediate \\
-Memory & \texttt{MOV\_RM}, \texttt{MOV\_MR} & Load/store from/to memory \\
+Data movement & \texttt{MOV\_RR}, \texttt{MOV\_RI} & Register to register, immediate \\
+Memory & \texttt{MOV\_RM}, \texttt{MOV\_MR} & Load from and store to memory \\
 Arithmetic & \texttt{ADD\_RR}, \texttt{SUB\_RR}, \texttt{IMUL\_RR} & Two-operand form \\
 Comparison & \texttt{CMP\_RR}, \texttt{CMP\_RI} & Sets RFlags \\
-Cond. Jump & \texttt{JE}, \texttt{JNE}, \texttt{JL}, \texttt{JG}, ... & Tests RFlags \\
-Cond. Set & \texttt{SETE\_R}, \texttt{SETL\_R}, ... & Sets register from flags \\
+Conditional jump & \texttt{JE}, \texttt{JNE}, \texttt{JL}, \texttt{JG}, ... & Tests RFlags \\
+Conditional set & \texttt{SETE\_R}, \texttt{SETL\_R}, ... & Sets a register from the flags \\
 Address & \texttt{LEA\_R} & Load effective address \\
 \bottomrule
 \end{tabular}
 \caption{x86-64 style opcodes}
 \end{table}
 
-\textbf{Comparison and Branching:}
+\textbf{Comparison and branching:}
 
-Unlike traditional IR which produces boolean results, x86-style comparisons
-set flags directly:
+A comparison sets the flags directly rather than producing a boolean:
 
 \begin{lstlisting}[language={}]
-; Traditional: CMP produces bool, then branch
-%cmp = LT_INT %a, %b      ; %cmp = 1 or 0
+; Boolean form: compare produces 0 or 1, then branch
+%cmp = LT_INT %a, %b
 BR %cmp, @true, @false
 
-; x86-style: CMP sets flags, Jcc tests them
-CMP_RR rs1=%a, rs2=%b     ; Sets ZF, SF, OF, CF
-JL @true                  ; Jump if SF != OF
+; x86 form: CMP sets the flags, Jcc tests them
+CMP_RR rs1=%a, rs2=%b     ; sets ZF, SF, OF, CF
+JL @true                  ; jump if SF != OF
 JMP @false
 \end{lstlisting}
 
-This eliminates the intermediate boolean materialization and maps directly
-to x86-64 machine code.
+No boolean is materialized, and the pair maps directly to x86-64 machine code.
 
-\section{Foundational Analyses}
+\section{Analyses}
 
-These analyses compute basic properties that other analyses depend on.
+Analyses compute facts about a function for the transforms that consume them. The
+\texttt{AnalysisManager} runs an analysis when a transform first asks for it, caches the
+result, and invalidates it when a transform reports a change of the kind the analysis
+depends on (the CFG's shape, its instructions, or its values). An analysis declares the
+analyses it depends on, and those run first.
 
-\subsection{Reachability Analysis}
+\subsection{Reachability}
 
-Determines which blocks can be reached from the function entry.
+Which blocks can be reached from the entry block: a forward traversal, O(|V| + |E|).
+Transforms skip unreachable blocks, and a late pass deletes them.
 
+\subsection{Dominance and Post-Dominance}
+
+Block A \emph{dominates} block B if every path from the entry to B passes through A; it
+\emph{post-dominates} B if every path from B to an exit passes through A.
 \begin{itemize}
-    \item \textbf{Algorithm}: Forward traversal from entry block
-    \item \textbf{Use}: Unreachable block detection, skipping dead code in
-    other analyses
-    \item \textbf{Complexity}: O(|V| + |E|) where V = blocks, E = edges
+    \item \textbf{Immediate dominator}: the closest dominator, unique for every block but
+    the entry
+    \item \textbf{Dominance frontier}: where a block's dominance ends; SSA construction places
+    its phis there
+    \item \textbf{Uses}: loop detection, SSA construction, code motion
 \end{itemize}
 
-\subsection{Dominance Analysis}
+\subsection{Loops}
 
-Block A \emph{dominates} block B if every path from entry to B passes through A.
-
+Loops are found from back edges:
 \begin{itemize}
-    \item \textbf{Immediate Dominator}: The closest dominator (unique for each
-    block except entry)
-    \item \textbf{Dominance Frontier}: Blocks where dominance ``ends'' ---
-    critical for SSA construction
-    \item \textbf{Uses}: Loop detection, SSA phi-node placement
-\end{itemize}
-
-\subsection{Loop Analysis}
-
-Identifies loops in the CFG using back-edge detection.
-
-\begin{itemize}
-    \item \textbf{Back Edge}: An edge from block B to block A where A dominates B
-    \item \textbf{Loop Header}: The target of a back edge
-    \item \textbf{Loop Body}: All blocks that can reach the back-edge source
-    without passing through the header
-    \item \textbf{Nested Loops}: Loops are organized in a tree structure
+    \item \textbf{Back edge}: an edge from block B to block A where A dominates B
+    \item \textbf{Loop header}: the target of a back edge
+    \item \textbf{Loop body}: the blocks that reach the back edge's source without passing
+    through the header
+    \item \textbf{Nesting}: loops form a tree
 \end{itemize}
 
 \begin{lstlisting}
 function sum_to_n(int n) -> int {
     int total = 0;
     int i = 0;
-    while (i < n) {      // Loop header
-        total = total + i;
-        i = i + 1;
-    }                    // Back edge to header
+    while (i < n) {      // loop header
+        total += i;
+        ++i;
+    }                    // back edge to the header
     return total;
 }
 \end{lstlisting}
 
-\subsection{Liveness Analysis}
+\subsection{Liveness}
 
-Determines which variables are ``live'' at each program point (their values
-may be used later).
-
-\begin{itemize}
-    \item \textbf{Direction}: Backward dataflow
-    \item \textbf{Live-In}: Variables live at block entry
-    \item \textbf{Live-Out}: Variables live at block exit
-    \item \textbf{Uses}: Dead code elimination, register allocation
-\end{itemize}
-
-\textbf{Equations:}
+Which values are live (may still be read) at each point: a backward dataflow.
 \begin{align*}
 \text{LiveOut}(B) &= \bigcup_{S \in \text{succ}(B)} \text{LiveIn}(S) \\
 \text{LiveIn}(B) &= \text{Gen}(B) \cup (\text{LiveOut}(B) - \text{Kill}(B))
 \end{align*}
+The SSA allocator uses its own SSA liveness, computed over the dominance tree.
 
-\subsection{Reaching Definitions Analysis}
-
-Determines which variable definitions may reach each program point.
-
-\begin{itemize}
-    \item \textbf{Direction}: Forward dataflow
-    \item \textbf{Definition}: A point where a variable is assigned
-    \item \textbf{Reaches}: A definition reaches a point if there's a path
-    without another definition of the same variable
-    \item \textbf{Uses}: Definite assignment checking, constant propagation
-\end{itemize}
-
-\subsection{Available Expressions Analysis}
-
-Determines which expressions have already been computed and are still valid.
+\subsection{Other Analyses}
 
 \begin{itemize}
-    \item \textbf{Direction}: Forward dataflow
-    \item \textbf{Available}: An expression is available if it's been computed
-    on all paths and its operands haven't changed
-    \item \textbf{Uses}: Common subexpression elimination
+    \item \textbf{Reaching definitions} (forward): which definitions of a register may reach
+    each point; constant and copy propagation use it
+    \item \textbf{Available expressions} (forward): which expressions are computed on every
+    path and still valid; common subexpression elimination uses it
+    \item \textbf{Escape analysis}: which virtual registers must live in memory (an address
+    taken, a capture by a closure, a store to the heap) rather than a register
+    \item \textbf{Memory SSA}: def-use chains over memory, for load and store forwarding and
+    dead-store elimination
+    \item \textbf{Induction variables and scalar evolution}: the shape of loop counters and
+    addresses, for loop transforms and the vectorizers
+    \item \textbf{Branch probability and block frequency}: estimated execution frequencies,
+    for spill placement and block layout
+    \item \textbf{Live ranges, interference graphs and next-use distances}: the register
+    allocator's inputs
 \end{itemize}
 
-\section{Safety Analyses}
+Returning the address of a local (\texttt{return \&x;}) is not an escape the analysis
+handles: the type checker refuses it.
 
-These analyses detect potential errors at compile time.
+\section{Flow Warnings}
+\label{sec:flow-warnings}
 
-\subsection{Definite Assignment Analysis}
+The type checker reports three warnings about a function's flow. They are computed on the
+checked syntax tree of each function body (generic functions once per instantiation, each
+finding reported once), so they name the source variable and statement, not a register.
 
-Ensures variables are initialized before use on all execution paths.
+\begin{itemize}
+    \item \textbf{A local read where only some paths assigned it.} A local declared without
+    an initializer, whose type has no constructor, starts as its zero (universal zero
+    initialization). Reading it where one path reaching the read assigned it and another did
+    not is reported: the zero there is usually a forgotten branch. A local that no path
+    assigns is simply zero and is not reported, and neither is a local that is ever updated
+    (\texttt{n += x}, \texttt{++n}): an accumulator starts from its zero on purpose.
+    \item \textbf{A pointer dereferenced where no path assigned it.} A pointer local that is
+    still its zero on every path reaching a dereference is null there.
+    \item \textbf{Unreachable code.} A statement after one that never completes (a
+    \texttt{return}, \texttt{break} or \texttt{continue}, a call to a function that cannot
+    return, a \texttt{while (true)} with no way out, a \texttt{switch} whose every case
+    leaves) cannot run. The first such statement of a block is reported.
+\end{itemize}
 
 \begin{lstlisting}
-function example(bool cond) -> int {
+function pick(bool c) -> int {
     int x;
-    if (cond) {
-        x = 5;
+    if (c) { x = 5; }
+    return x;    // warning: 'x' may still be zero here
+}
+
+function first(int[] xs, int want) -> int {
+    int at;
+    bool found = false;
+    for xs : p, i {
+        if (*p == want) { at = int(i); found = true; break; }
     }
-    return x;  // ERROR: x may be uninitialized
-}
-
-function fixed(bool cond) -> int {
-    int x;
-    if (cond) {
-        x = 5;
-    } else {
-        x = 10;
-    }
-    return x;  // OK: x initialized on all paths
+    if (found) { return at; }   // no warning: 'at' is assigned wherever 'found' is true
+    return -1;
 }
 \end{lstlisting}
 
-\textbf{Implementation}: Uses \texttt{ReachingDefsAnalysis} to check that at least one
-definition reaches each use. Skips physical registers (0--15) and parameter registers
-(pre-initialized by caller). Reports \texttt{UninitializedVarDiagnostic} for each use
-where no definition reaches.
-
-\subsection{Null Pointer Analysis}
-
-Tracks nullability of pointer variables through control flow using abstract
-interpretation.
-
-\textbf{Null State Lattice:}
-\begin{verbatim}
-       Unknown (top)
-        /     \
-      Null   NonNull
-        \     /
-        Bottom
-\end{verbatim}
-
-\begin{lstlisting}
-function example(int* p) -> int {
-    if (p == null) {
-        return 0;
-    }
-    // Here p is known NonNull
-    return *p;  // Safe: p cannot be null
-}
-
-function bad(int* p) -> int {
-    int* q = null;
-    return *q;  // ERROR: Null pointer dereference
-}
-\end{lstlisting}
-
-\textbf{Key Features}:
-\begin{itemize}
-    \item Tracks null assignments (\texttt{MOV\_RI imm=0} $\Rightarrow$ Null state)
-    \item Tracks non-null assignments (\texttt{ALLOC}, \texttt{STACK\_ALLOC}, \texttt{LEA\_R},
-          \texttt{FUNC\_ADDR}, \texttt{GLOBAL\_ADDR}, \texttt{RODATA\_ADDR} $\Rightarrow$ NonNull state)
-    \item Handles null checks: \texttt{CMP\_RI imm=0} followed by \texttt{JE}/\texttt{JNE}
-          refines state in true/false branches
-    \item Warns on null dereferences (\texttt{MOV\_RM}/\texttt{MOV\_MR} with null base)
-    \item Pointer variables identified heuristically by scanning pointer-producing
-          ops and memory access base registers
-\end{itemize}
-
-\subsection{Unreachable Code Detection}
-
-Identifies code that can never execute.
-
-\begin{lstlisting}
-function example() -> int {
-    return 42;
-    print("Never reached");  // WARNING: Unreachable code
-}
-\end{lstlisting}
-
-\section{Escape Analysis}
-
-Determines whether local variables ``escape'' their defining scope,
-informing storage allocation decisions.
-
-\subsection{Escape States}
-
-\begin{itemize}
-    \item \textbf{NoEscape}: Variable never escapes; can use fast register storage
-    \item \textbf{AddressTaken}: Address taken (\texttt{\&x}); needs memory location
-    \item \textbf{MayEscape}: Variable may escape on some paths
-    \item \textbf{Escapes}: Variable definitely escapes current scope
-\end{itemize}
-
-\subsection{Escape Conditions}
-
-A variable escapes if:
-\begin{enumerate}
-    \item Its address is taken and used beyond local scope
-    \item It's stored to heap memory
-    \item It's passed to a function call
-    \item It's captured by a closure
-    \item It's returned from the function
-\end{enumerate}
-
-\begin{lstlisting}
-function no_escape() -> int {
-    int x = 10;
-    int y = x + 5;
-    return y;  // x, y don't escape: use registers
-}
-
-function escapes() -> int* {
-    int x = 10;
-    return &x;  // ERROR: x escapes (dangling pointer)
-}
-
-function address_taken() -> int {
-    int x = 10;
-    int* p = &x;  // x's address taken: use stack slot
-    *p = 20;
-    return x;
-}
-\end{lstlisting}
-
-\subsection{CFG-Based vs AST-Based Analysis}
-
-Phorm uses CFG-based escape analysis (similar to LLVM's mem2reg pass) rather
-than AST walking:
-
-\begin{itemize}
-    \item \textbf{Path-sensitive}: \texttt{if (false) \{ escape(x); \}} doesn't
-    mark x as escaping
-    \item \textbf{More precise}: Fewer false positives
-    \item \textbf{Consistent}: Same framework as other CFG analyses
-\end{itemize}
-
-\subsection{Register Promotion (mem2reg)}
-
-Based on escape analysis results, the compiler promotes stack-allocated
-variables to virtual registers:
-
-\begin{enumerate}
-    \item \textbf{IRGen}: Generates conservative IR (all scalars use stack slots)
-    \item \textbf{Escape Analysis}: Identifies non-escaping variables
-    \item \textbf{Register Promotion}: Promotes eligible stack slots to registers
-\end{enumerate}
-
-\textbf{Eligibility Criteria}:
-\begin{itemize}
-    \item Escape analysis recommends \texttt{VIRTUAL\_REG} storage
-    \item Variable is not captured by a closure
-    \item Variable's address is not taken (beyond load/store)
-    \item Variable is a scalar (not array/struct/hashmap)
-    \item Sufficient registers are available (see Register Limit below)
-\end{itemize}
-
-In typical code, 60-80\% of variables are non-escaping and get optimized to
-virtual registers.
-
-\subsubsection{Register Limit and Spilling}
-
-Phorm's runtime uses a fixed set of 16 GPR registers (r0--r15) and 16 XMM
-registers (xmm0--xmm15), matching x64's register counts. This design ensures
-compatibility with future JIT compilation.
-
-\textbf{GPR Register Allocation}:
-\begin{itemize}
-    \item Parameters occupy the first registers (RCX, RDX, R8, R9 for the
-    first 4 arguments, matching the Windows x64 calling convention)
-    \item R10 and R11 are reserved as scratch registers for spill/reload
-    operations and are never allocated to virtual registers
-    \item Remaining GPRs are available for promoted local variables
-    \item When more variables are eligible for promotion than available
-    registers, excess variables ``spill'' to the stack
-\end{itemize}
-
-\textbf{XMM Register Allocation}:
-
-XMM registers are allocated separately from GPRs using a parallel linear scan
-pipeline:
-\begin{itemize}
-    \item XMM0--XMM3 are used for float/double parameters and return values
-    \item XMM4--XMM13 are preferred for local float/double variables
-    \item XMM14 and XMM15 are reserved as scratch registers for XMM
-    spill/reload operations
-    \item When all 14 allocatable XMM registers are exhausted, excess XMM
-    values spill to the stack (shared spill slot pool with GPR)
-\end{itemize}
-
-\textbf{Reverse Post-Order (RPO) for Interval Building}:
-
-Live intervals for both GPR and XMM registers are built using reverse
-post-order (RPO) block traversal rather than creation order. This is critical
-for correctness because short-circuit evaluation (\texttt{\&\&}, \texttt{||})
-generates basic blocks in creation order that does not match execution order.
-For example, \texttt{\&\&} evaluation blocks appear after \texttt{if.then}/\texttt{if.end}
-in creation order but execute \emph{before} them. Using creation order causes
-live intervals to appear non-overlapping when they actually conflict at
-runtime, leading to incorrect register reuse.
-
-\textbf{CFG Edge Rebuilding}:
-
-Before register allocation, the pipeline calls \texttt{rebuildEdges()} to
-reconstruct the CFG's successor/predecessor edges from actual jump
-instructions. This is necessary because earlier transforms (Drop Elaboration,
-Calling Convention Lowering) may modify jump targets without updating the
-edge graph. Stale edges cause incorrect loop body detection, which in turn
-causes incorrect live interval extension and register conflicts.
-
-\textbf{Spill Slot Layout}:
-
-GPR and XMM spill slots share a common pool, using negative offsets from the
-frame pointer (RBP), matching x86-64 conventions:
-
-\begin{verbatim}
-High Address
-+-------------------------+
-|  RBP points here        |
-+-------------------------+
-|  Spill Slot 0 [RBP-8]   |  <- First spilled variable (GPR or XMM)
-|  Spill Slot 1 [RBP-16]  |  <- Second spilled variable
-|  ...                    |
-+-------------------------+
-|  Local Variables        |  <- Regular stack-allocated locals
-+-------------------------+
-Low Address
-\end{verbatim}
-
-\textbf{Spill Code Generation}:
-
-When a GPR variable is spilled, the register allocator inserts:
-\begin{itemize}
-    \item \texttt{MOV\_RM} (reload): Load from spill slot into scratch register
-    (R10 or R11) before each use
-    \item \texttt{MOV\_MR} (spill): Store from scratch register to spill slot
-    after each definition
-\end{itemize}
-
-When an XMM variable is spilled, the allocator inserts:
-\begin{itemize}
-    \item \texttt{MOVSD\_RM} (reload): Load from spill slot into scratch XMM
-    register (XMM14 or XMM15) before each use
-    \item \texttt{MOVSD\_MR} (spill): Store from scratch XMM register to spill
-    slot after each definition
-\end{itemize}
-
-For read-modify-write instructions (\texttt{ADD\_RR}, \texttt{ADDSD\_RR}, etc.)
-where the destination register is both input and output, the allocator ensures
-the value is reloaded before the operation and spilled after.
-
-\textbf{Loop-Aware Interval Extension}:
-
-The register allocator extends live intervals for values used within loops but
-defined before the loop. This prevents the allocator from reusing a register
-for a new value when the original value is still needed in subsequent loop
-iterations:
-
-\begin{lstlisting}
-function sum_with_factor(int n, int factor) -> int {
-    int total = 0;
-    int i = 0;
-    while (i < n) {
-        total = total + factor;  // factor must survive all iterations
-        i = i + 1;
-    }
-    return total;
-}
-\end{lstlisting}
-
-Loop back-edges are detected using RPO indices: an edge from block A to block
-B where B has a lower RPO index than A indicates a loop. The allocator finds
-the full loop body via predecessor-based reachability from the back-edge tail,
-then extends any interval that overlaps the loop to span the entire loop body.
-This applies to both GPR and XMM intervals.
-
-\textbf{Frame Size Update}:
-
-The register allocator updates \texttt{stackSize} to include spill slots,
-ensuring the stack frame has sufficient space:
-
-\begin{lstlisting}[language={}]
-func.stackSize = max(func.stackSize, spillSlotsUsed);
-\end{lstlisting}
-
-This ensures deterministic behavior: the same code always produces the same
-register assignments, which aids debugging and reproducibility.
-
-\subsection{Parameter Mutation Tracking}
-
-For C-style calling conventions, escape analysis also tracks function parameter behavior:
-
-\begin{itemize}
-    \item \textbf{isModified}: Parameter's storage is written to (via STORE or STACK\_STORE)
-    \item \textbf{addressTaken}: Parameter's address is taken beyond local use
-    \item \textbf{passedToCall}: Parameter is passed to another function call
-\end{itemize}
-
-This information supports:
-\begin{itemize}
-    \item Verifying by-value semantics: Modifications to by-value struct params affect only the local copy
-    \item Optimization: Read-only params can avoid unnecessary copies
-    \item Stack spilling: By-value struct/enum params are unpacked from registers to stack for member access
-\end{itemize}
-
-\begin{lstlisting}
-function readOnly(Point p) -> int {
-    return p.x + p.y;           // isModified = false
-}
-
-function modify(Point p) -> int {
-    p.x = 100;                  // isModified = true
-    return p.x;                 // But caller's copy unchanged (by-value)
-}
-\end{lstlisting}
-
-\section{Optimization Transforms}
-
-\subsection{Dead Code Elimination (DCE)}
-
-Removes instructions whose results are never used.
-
-\begin{lstlisting}
-function example(int x) -> int {
-    int unused = x * 2;  // Dead: result never used
-    int result = x + 1;
-    return result;
-}
-// After DCE: unused computation removed
-\end{lstlisting}
-
-\textbf{Algorithm}: Uses liveness analysis to identify dead instructions.
-
-\subsection{Constant Propagation}
-
-Replaces variables with their constant values where possible, and folds
-constant expressions at compile time.
-
-\begin{lstlisting}
-function example() -> int {
-    int x = 5;
-    int y = 10;
-    return x + y;  // Can be folded to: return 15
-}
-\end{lstlisting}
-
-\textbf{Supported Folding}: Handles binary RR ops (\texttt{ADD\_RR}, \texttt{SUB\_RR},
-\texttt{IMUL\_RR}, etc.), binary RI ops (\texttt{ADD\_RI}, \texttt{SUB\_RI}, etc.),
-and unary ops (\texttt{NEG\_R}, \texttt{NOT\_R}, \texttt{INC\_R}, \texttt{DEC\_R}).
-Folded instructions are replaced with \texttt{MOV\_RI rd, result}.
-
-\subsection{Common Subexpression Elimination (CSE)}
-
-Reuses previously computed expressions.
-
-\begin{lstlisting}
-function area(int w, int h) -> int {
-    int perimeter = w * 2 + h * 2;
-    int doubled_w = w * 2;  // w * 2 already computed above
-    return perimeter + doubled_w;
-}
-// After CSE: w * 2 computed once and reused
-\end{lstlisting}
-
-\textbf{Implementation}: Uses available expressions analysis.
-
-\subsection{Copy Propagation}
-
-Propagates copies to reduce unnecessary assignments.
-
-\begin{lstlisting}
-function example(int x) -> int {
-    int y = x;      // Copy
-    int z = y + 1;  // Can use x directly
-    return z;
-}
-// After copy propagation: z = x + 1
-\end{lstlisting}
-
-\subsection{Loop-Invariant Code Motion (LICM)}
-
-Moves computations that don't change within a loop to outside the loop.
-
-\begin{lstlisting}
-function sum_scaled(int[] arr, int scale) -> int {
-    int total = 0;
-    for 0..len(arr): i {
-        int factor = scale * 2;  // Invariant
-        total = total + arr[i] * factor;
-    }
-    return total;
-}
-// After LICM: factor = scale * 2 moved before loop
-\end{lstlisting}
-
-\textbf{Requirements}:
-\begin{itemize}
-    \item Expression operands are loop-invariant
-    \item Expression has no side effects
-    \item Result doesn't depend on loop iteration
-\end{itemize}
-
-\subsection{Strength Reduction}
-
-Replaces expensive operations with cheaper equivalents.
-
-\begin{lstlisting}
-function example() -> int {
-    int total = 0;
-    for 0..10: i {
-        total = total + i * 4;  // Multiply in loop
-    }
-    return total;
-}
-// After strength reduction: multiply replaced with addition
-\end{lstlisting}
-
-\textbf{Reductions Performed}:
-\begin{itemize}
-    \item \texttt{IMUL\_RI rd, 2\^{}n} $\Rightarrow$ \texttt{SHL\_RI rd, n} (power-of-2 multiply)
-    \item \texttt{IMUL\_RI rd, -1} $\Rightarrow$ \texttt{NEG\_R rd} (negate)
-    \item \texttt{IMUL\_RR rd, rs1} $\Rightarrow$ \texttt{SHL\_RI rd, n} (when rs1 is a constant power-of-2)
-    \item \texttt{UDIV\_RR rd, rs1} $\Rightarrow$ \texttt{SHR\_RI rd, n} (unsigned division by power-of-2)
-    \item \texttt{UMOD\_RR rd, rs1} $\Rightarrow$ \texttt{AND\_RI rd, 2\^{}n-1} (unsigned modulo by power-of-2)
-\end{itemize}
-
-\textbf{Safety}: Division and modulo reductions are only applied to unsigned
-operations (\texttt{UDIV\_RR}, \texttt{UMOD\_RR}). Signed division rounds
-toward zero while arithmetic right shift rounds toward negative infinity,
-so the transformation is not semantics-preserving for signed operands.
-
-For \texttt{\_RR} variants, the transform looks backwards in the same basic
-block for a \texttt{MOV\_RI} instruction defining the source operand to
-determine the constant value.
-
-\subsection{Preemption Insertion}
-
-For actor functions, the compiler inserts preemption checks to ensure fair
-scheduling. This prevents any single actor from monopolizing execution.
-
-\begin{lstlisting}
-actor busy_worker() {
-    int count = 0;
-    while (count < 1000000) {
-        // PREEMPT_CHECK inserted here
-        count = count + 1;
-    }
-}
-\end{lstlisting}
-
-\textbf{Insertion Points}:
-\begin{itemize}
-    \item Loop headers (while, for, do-while)
-    \item Back edges in the CFG
-\end{itemize}
-
-\textbf{Runtime Behavior}:
-\begin{itemize}
-    \item Each actor has a reduction counter (budget)
-    \item \texttt{PREEMPT\_CHECK} decrements the counter
-    \item When counter reaches zero, actor yields to scheduler
-    \item Scheduler picks next runnable actor
-\end{itemize}
-
-This transform is only applied to actor functions, not regular functions,
-to avoid unnecessary overhead.
-
-\subsection{Tail Call Optimization}
-
-Detects tail calls and marks them so the interpreter can reuse the current
-stack frame instead of pushing a new one. A tail call is a \texttt{CALL}
-immediately followed by \texttt{RETURN} where the return uses the call's result.
-
-\begin{lstlisting}
-function factorial(int n, int acc) -> int {
-    if (n <= 1) { return acc; }
-    return factorial(n - 1, n * acc);  // Tail call - frame reused
-}
-\end{lstlisting}
-
-\textbf{Pattern Detection}:
-\begin{lstlisting}[language={}]
-%result = CALL @func(args...)    ; Direct function call
-RETURN %result                    ; Returns the call result
-\end{lstlisting}
-
-Or for void functions:
-\begin{lstlisting}[language={}]
-CALL @func(args...)              ; Void call
-RETURN                           ; Void return
-\end{lstlisting}
-
-\textbf{Constraints}:
-\begin{itemize}
-    \item Only direct calls (\texttt{CALL}), not indirect (\texttt{CALL\_INDIRECT})
-    \item Must run \emph{after} Drop Elaboration---if cleanup is needed, \texttt{DROP}
-          instructions will appear between the call and return, preventing TCO
-    \item No arguments may reference stack memory (see below)
-\end{itemize}
-
-\textbf{Stack Argument Safety}: TCO clears the caller's stack frame before the callee
-executes. If any argument points to stack memory, the callee would read invalid data.
-The \texttt{hasStackArgs} method scans the instruction sequence before the CALL and
-checks if any argument register was defined by:
-\begin{itemize}
-    \item \texttt{LEA\_R}: Load effective address from RBP-relative offset (e.g., large struct/enum passed by address)
-    \item \texttt{STACK\_ALLOC}: Stack-allocated struct/enum storage
-    \item \texttt{STACK\_INLINE}: Inline stack buffer (e.g., buffer literals)
-\end{itemize}
-
-\begin{lstlisting}
-// TCO NOT applied - large enum passed by address (LEA_R)
-struct BigPayload { int a; int b; int c; };
-enum Result { Ok(BigPayload), Err(int) };
-function process(Result r) -> int { return r.Ok.a; }
-function main() -> int {
-    Result r = Result::Ok(BigPayload{1, 2, 3});
-    return process(r);  // r passed by LEA, blocks TCO
-}
-
-// TCO applied - small enum fits in register (MOV, not LEA)
-enum Option : u8 { Some(int), None };
-function getValue(Option opt) -> int { return opt.Some; }
-function main() -> int {
-    Option a = Option::Some(55);
-    return getValue(a);  // Small enum, passed by value
-}
-\end{lstlisting}
-
-\textbf{Runtime Behavior}: When a tail call is detected, the interpreter:
-\begin{enumerate}
-    \item Clears and resizes the current frame for the callee
-    \item Copies arguments to registers
-    \item Jumps to the callee, skipping the frame push/pop
-\end{enumerate}
-
-This enables constant-space recursion for tail-recursive algorithms.
-
-\section{RAII and Drop Elaboration}
-
-\subsection{Automatic Cleanup}
-
-Phorm uses RAII (Resource Acquisition Is Initialization) for memory management.
-The Drop Elaboration pass inserts explicit \texttt{DROP} instructions at scope
-exits to clean up owned resources. This approach is similar to Rust MIR's
-\texttt{StorageLive}/\texttt{StorageDead} markers.
-
-\subsection{Scope-Based Tracking}
-
-Drop Elaboration uses lexical scopes to determine where cleanup should occur.
-IRGen2 emits scope markers and tags allocations with their scope ID:
-
-\begin{itemize}
-    \item \texttt{SCOPE\_BEGIN} with unique scope ID when entering a new scope
-    \item \texttt{SCOPE\_END} with matching scope ID when exiting
-    \item Each allocation \texttt{CALL} instruction carries an \texttt{allocScopeId}
-          field identifying which scope owns the allocation
-\end{itemize}
-
-This enables correct cleanup for complex control flow including early returns,
-\texttt{break}/\texttt{continue} statements, and nested scopes.
-
-\subsection{Drop Elaboration Transform}
-
-This mandatory transform tracks allocations and inserts cleanup code at scope exits:
-
-\begin{lstlisting}
-function example() -> int {
-    int[] arr = [1, 2, 3];    // allocScopeId = 1
-    umap<int,int> m = {1: 10}; // allocScopeId = 1
-    return arr[0] + m[1];
-}
-// IR structure:
-//   SCOPE_BEGIN 1
-//   STACK_ALLOC arr (allocScopeId=1, type=Array<int>)
-//   STACK_ALLOC m (allocScopeId=1, type=umap<int,int>)
-//   ... constructor calls, compute result ...
-//   DROP m (CALL_DESTRUCTOR)  <- inserted before SCOPE_END
-//   DROP arr (CALL_DESTRUCTOR)
-//   SCOPE_END 1
-//   RETURN result
-\end{lstlisting}
-
-\textbf{Tracked Allocations}:
-\begin{itemize}
-    \item \texttt{STACK\_ALLOC}: Stack allocations of structs with destructors (arrays, maps, sets, user types)
-    \item \texttt{clone}: Deep copies of types with destructors
-    \item \texttt{CLOSURE\_CREATE}: Closures with captured environment
-    \item \texttt{CORO\_CREATE}: Coroutine handles
-    \item \texttt{ACTOR\_SPAWN}: Actor handles
-    \item \texttt{CALL}: Functions returning \texttt{hasDestructor()} types (includes the \texttt{string} module's \texttt{string})
-\end{itemize}
-
-\textbf{Function Return Type Lookup}:
-
-For \texttt{CALL} instructions to user-defined functions, Drop Elaboration
-queries the \texttt{CallableRegistry} to determine if the return type
-requires cleanup:
-
-\begin{enumerate}
-    \item Extract the function name and argument types from the instruction
-    \item Call \texttt{findExactMatch(funcName, argTypes)} to resolve overloads
-    \item Check if \texttt{returnType()->hasDestructor()} is true
-    \item If so, track the call result as an owned allocation in its scope
-\end{enumerate}
-
-\subsection{Allocation Lookup by Scope}
-
-Allocations are stored in a map keyed by scope ID for O(1) lookup:
-
-\begin{lstlisting}[language=C++]
-std::unordered_map<int64_t, std::vector<TrackedAllocation>> allocsByScope;
-\end{lstlisting}
-
-When processing a \texttt{SCOPE\_END} marker:
-\begin{enumerate}
-    \item Extract scope ID from the instruction
-    \item Look up allocations for that scope in O(1) time
-    \item Insert \texttt{DROP} for each unconsumed allocation (LIFO order)
-\end{enumerate}
-
-This design handles branching control flow correctly---each code path has its
-own \texttt{SCOPE\_END} markers, and allocations are dropped only where they
-were actually created.
-
-\subsection{Ownership Transfer}
-
-Drop Elaboration detects ownership transfers to avoid double-free:
-
-\begin{lstlisting}
-function example() -> int[] {
-    int[] arr = [1, 2, 3];
-    return arr;  // Ownership transfers to caller - no DROP
-}
-
-function caller() -> int {
-    int[] result = example();  // allocScopeId = current scope
-    return result[0];  // result DROPped at scope exit
-}
-\end{lstlisting}
-
-\textbf{Transfer Detection} (marks allocation as ``consumed''):
-\begin{itemize}
-    \item Return values: Ownership transfers to caller
-    \item \texttt{MOV\_MR} to heap memory: Ownership transfers to heap object
-    \item Consuming function calls (\texttt{str\_concat}, \texttt{print}): Arguments consumed
-    \item Inline \texttt{DROP} instructions: Explicit cleanup by IRGen2
-\end{itemize}
-
-\textbf{Non-Transfer Cases}:
-\begin{itemize}
-    \item \texttt{MOV\_MR} to stack memory: Still owned by current scope
-    \item \texttt{MOV\_RR} copies: Tracks value movement, doesn't transfer ownership
-\end{itemize}
-
-\subsection{Drop Flags}
-
-Each DROP instruction carries flags indicating what cleanup to perform:
+The analysis follows paths through \texttt{bool} locals: each one carries the locals that
+are assigned whenever it is true, so a flag set beside an assignment guards the read, as
+\texttt{found} does above, and so does a condition such as
+\texttt{try\_get(o.Some, \&v) \&\& v > 0}. A null test refines a pointer:
+inside \texttt{if (p !=@ null)} the pointer is not reported.
+
+A local is left out entirely when something other than the function's own assignments may
+change it: its address is taken (\texttt{\&x}, or an argument the compiler passes by
+address to a pointer parameter), a closure captures it, or it is written one field or
+element at a time (which builds the value piecewise rather than assigning it).
+
+\section{The Pipeline}
+
+The backend compiles each function through a fixed sequence of stages. Which passes run
+depends on the optimization level; the levels and their rule are:
 
 \begin{table}[ht]
 \centering
-\begin{tabular}{lp{8cm}}
+\begin{tabular}{lp{11cm}}
 \toprule
-\textbf{Flag} & \textbf{Meaning} \\
+\textbf{Level} & \textbf{Runs} \\
 \midrule
-\texttt{CALL\_DESTRUCTOR} & Invoke type-specific cleanup (user-defined destructors) \\
-\texttt{FREE\_DATA} & Free data block and recurse into contents \\
-\texttt{FREE\_HEADER} & Free the header allocation itself \\
-\bottomrule
-\end{tabular}
-\caption{DROP instruction flags}
-\end{table}
-
-\section{Optimization Pipeline}
-
-Phorm's optimization pipeline runs analyses and transforms in a coordinated
-sequence.
-
-\subsection{Pipeline Phases}
-
-\textbf{Pipeline} (runs per function):
-\begin{enumerate}
-    \item \textbf{Reachability Analysis}: Mark reachable blocks
-    \item \textbf{Escape Analysis}: Determine variable storage classes, register promotion
-    \item \textbf{Iterative High-Level Optimizations} (\texttt{-O2} only): Up to 3 iterations of
-          ConstProp $\rightarrow$ CopyProp $\rightarrow$ CSE $\rightarrow$ StrengthReduce $\rightarrow$
-          DCE $\rightarrow$ LICM, stopping early if no pass modifies the CFG
-    \item \textbf{Drop Elaboration}: Insert RAII cleanup instructions
-    \item \textbf{CC Lowering}: Lower call arguments to physical registers, convert RETURN to X86\_RET
-    \item \textbf{CFG Edge Rebuilding}: Reconstruct edges from actual jump instructions
-    \item \textbf{Register Allocation}: Linear scan for GPR and XMM virtual registers
-    \item \textbf{Copy Elimination}: Remove redundant copies, resolve parallel move conflicts
-    \item \textbf{Peephole Optimization}: Super-instruction fusion (\texttt{-O2} only)
-\end{enumerate}
-
-\textbf{Additional Analyses} (invokable on demand via \texttt{AnalysisManager}):
-\begin{itemize}
-    \item Dominance, Liveness, Loops, Reaching Definitions, Available Expressions
-    \item Definite Assignment, Null Pointer Analysis, Unreachable Code Detection
-    \item Induction Variable Analysis
-\end{itemize}
-
-\textbf{Standalone Transforms} (not wired into the pipeline, invokable manually):
-\begin{itemize}
-    \item Tail Call Optimization
-\end{itemize}
-
-\subsection{Optimization Levels}
-
-\begin{table}[ht]
-\centering
-\begin{tabular}{llp{7cm}}
-\toprule
-\textbf{Level} & \textbf{Flag} & \textbf{Description} \\
-\midrule
-O0 & \texttt{-O0} & Mandatory passes only (CC Lowering, RegAlloc, CopyElim, Drop Elaboration) \\
-O1 & \texttt{-O1} & Single-pass optimizations (one iteration): ConstProp, CopyProp, DCE, StrengthReduce, tail-call lowering, Peephole \\
-O2 & \texttt{-O2} & Everything in O1, iterated, plus the expensive analyses: CSE, LICM, load-CSE, dead-store elimination, loop unrolling, FP load-op fusion \\
+\texttt{-O0} & What correctness requires and nothing more: SSA construction, register
+allocation, phi destruction, drop elaboration, calling convention lowering, frame
+finalization, and every lowering the encoder or a contract (the ABI, drops, actor
+preemption, the AVX state, floating-point results independent of the level) needs. \\
+\texttt{-O1} & Adds cheap local cleanups: constant and copy propagation, dead code
+elimination, common subexpression elimination on SSA, CFG simplification, load-into-ALU
+folds, narrowing folds, tail-call optimization, the peephole, block layout. \\
+\texttt{-O2} & Adds the loop, memory and code-growing optimizations: loop-invariant code
+motion, induction variable widening, unswitching, peeling, versioning, unrolling, the loop
+and SLP vectorizers, load CSE, store-to-load forwarding, dead-store elimination,
+reassociation, if-conversion, jump threading. \\
 \bottomrule
 \end{tabular}
 \caption{Optimization levels}
 \end{table}
 
-\subsection{Transform Interaction}
+A process compiles everything at one level. The level is also a registered flag:
+\texttt{-O2}, \texttt{PHORM\_OPT\_LEVEL=2} and \texttt{-{}-flag opt-level=2} are the same.
+Every pass is declared once in a table (\texttt{cfg/pass\_registry.h}) with the lowest level
+it runs at; a pass's own off-switch (\texttt{skip-*}, \texttt{loop-vectorize=0}) can turn it
+off for an experiment.
 
-Transforms can enable each other. For example, constant propagation can expose
-dead code for DCE, and copy propagation can expose redundant copies for elimination:
+\subsection{Stages}
+
+\begin{enumerate}
+    \item \textbf{Reachability and escape analysis.}
+    \item \textbf{Mid-level optimizer} (pre-SSA, \texttt{-O1} and up): constant propagation,
+    copy propagation, strength reduction and dead code elimination, with common
+    subexpression elimination and loop-invariant code motion at \texttt{-O2}, iterated with
+    a worklist until no pass changes the function.
+    \item \textbf{Drop elaboration} (always): the RAII cleanup is made explicit
+    (section~\ref{sec:drop-elab}), then the drops are expanded into destructor calls.
+    \item \textbf{Tail-call marking} (\texttt{-O1} and up): calls in tail position are marked
+    for the late tail-call lowering.
+    \item \textbf{The SSA pipeline} (always): SSA construction, the SSA optimizations
+    (section~\ref{sec:ssa-opts}), then register allocation and the exit from SSA
+    (section~\ref{sec:regalloc}).
+    \item \textbf{Calling convention lowering and copy elimination} (always): arguments into
+    their registers and stack slots, and the parallel copies the exit from SSA left, in order.
+    \item \textbf{Peephole} (\texttt{-O1} and up; section~\ref{sec:peephole}).
+    \item \textbf{Machine-level cleanups}: unreachable block removal (always); CFG
+    simplification, folds of frame-slot reloads and read-modify-writes into memory operands,
+    base-address folds, block layout and the breaking of false register dependencies
+    (\texttt{-O1}); loop tail duplication and state-machine jump threading (\texttt{-O2}).
+    \item \textbf{Frame finalization and tail-call lowering} (always): the frame's size and
+    its prologue and epilogue; a marked tail call becomes the epilogue and a jump.
+    \item \textbf{Verification} of the final IR.
+\end{enumerate}
+
+\subsection{SSA Optimizations}
+\label{sec:ssa-opts}
+
+On strict SSA form the pipeline runs about ninety passes. The main families, with the level
+each starts at:
+
+\begin{itemize}
+    \item \textbf{Scalar cleanups} (\texttt{-O1}): trivial phi removal, constant and copy
+    propagation, CSE and DCE on SSA, CFG simplification, folding a compare into its branch,
+    folding a load into the instruction that uses it, address-mode folding, redundant
+    extension elimination, narrowing folds, dead loop deletion.
+    \item \textbf{Memory} (\texttt{-O2}): load CSE, store-to-load forwarding, copy
+    forwarding, dead-store elimination, scalar replacement of aggregates, loop-carried load
+    promotion.
+    \item \textbf{Loops} (\texttt{-O2}): rotation, LICM, peeling, versioning, unswitching,
+    unrolling, induction variable widening and rebasing, loop idiom recognition (fills,
+    scans), exit-value computation, loop guard elimination.
+    \item \textbf{Vectorization} (\texttt{-O2}): the loop vectorizer, the SLP vectorizer,
+    and their gather and multiply lowerings.
+    \item \textbf{Control flow} (\texttt{-O2}): if-conversion to selects, jump threading,
+    switch lowering, speculation of cheap arms.
+    \item \textbf{Required at every level}: tail-recursion elimination (a function that ends
+    by calling itself becomes a loop, so deep self recursion takes constant stack), FMA
+    contraction (so floating-point results do not depend on the level), the constraint and
+    call splits the allocator needs, and the preemption checks at the loop heads of every
+    function an actor can reach (section~\ref{sec:preempt}).
+\end{itemize}
+
+\subsection{Register Allocation}
+\label{sec:regalloc}
+
+The default allocator works on SSA form:
+\begin{enumerate}
+    \item \textbf{Splits}: live ranges are split around calls and fixed-register constraints
+    (parameter registers, shift counts, division).
+    \item \textbf{Spilling}: a Belady-style spiller brings register pressure down to the
+    number of registers at every point, choosing the values whose next use is furthest away.
+    \item \textbf{Colouring}: SSA interference graphs are chordal, so the values are
+    coloured in dominance order with no more colours than the pressure; the colourer is
+    biased toward the registers a value's copies and phis prefer, and a phi-alignment pass
+    recolours to remove copies at loop back edges.
+    \item \textbf{Leaving SSA}: phis become parallel copies, values live across a call in a
+    caller-saved register are saved around it, and the virtual registers are rewritten to
+    physical ones with their spills and reloads.
+\end{enumerate}
+14 general purpose registers are allocatable (15 when the frame pointer is omitted), and
+16 XMM registers. \texttt{PHORM\_SSA\_REGALLOC=0} selects the legacy linear-scan allocator
+instead: a faster, \texttt{-O0}-only option that produces worse code. At \texttt{-O1} and
+above the SSA allocator always runs.
+
+\subsection{Preemption Checks}
+\label{sec:preempt}
+
+Actors are scheduled preemptively. Every loop head in an actor body, and in every function
+an actor can reach, gets a reduction check: each actor has a budget, the check charges it,
+and an actor whose budget runs out yields to the scheduler so no actor monopolizes a worker.
 
 \begin{lstlisting}
-// Original
-int x = 5;
-int y = x;
-int z = y + 0;
-return z;
-
-// After constant propagation: y = 5
-// After copy propagation: z = 5 + 0
-// After constant folding: z = 5
-// After DCE: remove unused x, y, z assignments
+actor busy_worker() receives int {
+    int count = 0;
+    while (count < 1000000) {
+        // reduction check here
+        ++count;
+    }
+}
 \end{lstlisting}
 
-At \texttt{-O2}, the dataflow transforms (ConstProp, CopyProp, CSE, StrengthReduce,
-DCE, LICM) run iteratively in the pipeline before Drop Elaboration, up to 3
-iterations or until no transform modifies the CFG. Each iteration re-analyzes
-fresh data since analysis caches are invalidated after any modification. The
-mandatory pipeline phases (Drop Elaboration, CC Lowering, RegAlloc, CopyElim,
-Peephole) then run once in a fixed order.
+\subsection{Tail Calls}
 
-\subsection{Peephole Optimization}
+Two mechanisms keep calls from growing the stack:
+
+\begin{itemize}
+    \item \textbf{Tail-recursion elimination} (every level) rewrites a function that ends by
+    calling itself into a loop.
+    \item \textbf{Tail-call optimization} (\texttt{-O1} and up) handles any direct call whose
+    result the function returns immediately: the call is marked early, and the late
+    tail-call lowering replaces \texttt{CALL; epilogue; RET} with the epilogue followed by a
+    jump to the callee, which then returns straight to the original caller.
+\end{itemize}
+
+\begin{lstlisting}
+function factorial(int n, int acc) -> int {
+    if (n <= 1) { return acc; }
+    return factorial(n - 1, n * acc);   // a tail call: becomes a loop
+}
+\end{lstlisting}
+
+A call is not a tail call when anything runs between it and the return: drop elaboration
+runs first, so a destructor due at the return keeps the call a call. Nor is one whose
+arguments point into the caller's frame (a large struct passed by address, a stack
+buffer), since the frame is gone when the callee runs.
+
+\section{RAII and Drop Elaboration}
+\label{sec:drop-elab}
+
+\subsection{Automatic Cleanup}
+
+Cleanup is RAII. The drop elaboration pass makes it explicit, inserting \texttt{DROP}
+instructions at every scope exit for the values the scope owns. The approach resembles
+Rust MIR's \texttt{StorageLive}/\texttt{StorageDead} markers.
+
+\subsection{Scope-Based Tracking}
+
+IRGen marks the lexical scopes and tags each owned allocation with the scope that owns it:
+
+\begin{itemize}
+    \item \texttt{SCOPE\_BEGIN} with a unique scope ID when a scope is entered
+    \item \texttt{SCOPE\_END} with the same ID on every way out of it: its end, and each
+    \texttt{break}, \texttt{continue} and \texttt{return} that leaves it
+    \item every owning allocation carries the ID of its scope
+\end{itemize}
+
+This gives the right cleanup under early returns, \texttt{break} and \texttt{continue}
+(labeled or not), and nested scopes.
+
+\subsection{The Transform}
+
+\begin{lstlisting}
+function example() -> int {
+    int[] arr = [1, 2, 3];
+    string s = "hello";
+    return arr[0] + int(len(s));
+}
+// IR shape:
+//   SCOPE_BEGIN 1
+//   STACK_ALLOC arr (scope 1, Array<int>)
+//   STACK_ALLOC s   (scope 1, string)
+//   ... constructors, the result ...
+//   DROP s          <- inserted before SCOPE_END, last created first
+//   DROP arr
+//   SCOPE_END 1
+//   RETURN result
+\end{lstlisting}
+
+\textbf{Tracked allocations}:
+\begin{itemize}
+    \item \texttt{STACK\_ALLOC}: stack values of types with destructors (arrays, maps, sets,
+    strings, user types)
+    \item \texttt{CLOSURE\_CREATE}, coroutine and actor handles
+    \item a \texttt{CALL} whose callee returns a type with a destructor (the call result is
+    owned by the scope that made the call)
+\end{itemize}
+
+\textbf{Ownership transfer} (the value is consumed and not dropped here):
+\begin{itemize}
+    \item it is returned: the caller owns it
+    \item it is stored into heap memory: the heap object owns it
+    \item it is moved (\texttt{move(x)}) or passed to a parameter that takes ownership
+\end{itemize}
+A store into the stack, or a register copy, does not transfer ownership.
+
+\begin{lstlisting}
+function make() -> int[] {
+    int[] arr = [1, 2, 3];
+    return arr;               // ownership goes to the caller: no DROP here
+}
+
+function caller() -> int {
+    int[] result = make();    // owned by this scope
+    return result[0];         // result is dropped at the scope's exit
+}
+\end{lstlisting}
+
+After elaboration the drops are expanded into calls of the type's destructor; such a call
+carries \texttt{FLAG\_DROP\_CALL}, which marks it as a drop site (a destructor call IRGen
+emitted itself for field teardown does not carry it).
+
+\section{Peephole Optimization}
 \label{sec:peephole}
 
-The peephole optimizer (\texttt{cfg/transforms/peephole.h}) performs local,
-pattern-based optimizations on the instruction stream after register allocation
-and copy elimination. It operates in three passes per basic block.
-
-\textbf{Pass 1: Flag Optimization.}
-\begin{itemize}
-    \item \texttt{CMP reg, 0} $\rightarrow$ \texttt{TEST reg, reg} --- smaller
-    encoding, macro-fusible with Jcc on modern Intel CPUs.
-    \item Redundant compare elimination --- if the preceding arithmetic
-    instruction already sets the needed flags, the compare is removed.
-\end{itemize}
-
-\textbf{Pass 2: Super-Instruction Fusion.}
-Common multi-instruction sequences are fused into single opcodes to reduce
-interpreter dispatch overhead:
-
-\begin{table}[ht]
-\centering
-\begin{tabular}{p{6cm}lp{4cm}}
-\toprule
-\textbf{Pattern} & \textbf{Fused Opcode} & \textbf{Description} \\
-\midrule
-PUSH RBP + MOV RBP,RSP + ALLOC\_LOCALS & \texttt{ENTER\_FRAME} & Function prologue \\
-MOV RSP,RBP + POP RBP + RET & \texttt{LEAVE\_FRAME} & Function epilogue + return \\
-CMP\_RI + JG/JGE/JL/JLE/JE/JNE & \texttt{CMP\_RI\_Jxx} & Fused compare-and-branch \\
-TEST\_RR + JE/JNE & \texttt{TEST\_RR\_JE/JNE} & Fused test-and-branch \\
-\bottomrule
-\end{tabular}
-\caption{Super-instruction fusion patterns}
-\end{table}
-
-\textbf{Pass 3: Instruction Absorption.}
-Additional instructions are folded into super-instructions from Pass~2:
+The peephole optimizer (\texttt{cfg/transforms/peephole.h}) makes local, pattern-based
+rewrites on the instruction stream after register allocation and copy elimination, at
+\texttt{-O1} and above:
 
 \begin{itemize}
-    \item \textbf{Callee-saved GPR absorption}: Consecutive \texttt{PUSH\_R}
-    instructions after \texttt{ENTER\_FRAME} are absorbed into a bitmask in
-    the \texttt{imm} field (bits 0--6 for RBX, RSI, RDI, R12--R15).
-    \texttt{POP\_R} instructions before \texttt{LEAVE\_FRAME} are similarly
-    absorbed. The interpreter pushes/pops callee-saved registers in a fixed
-    order determined by the bitmask.
-    \item \textbf{Shadow space absorption}: \texttt{SUB\_RI RSP, 32} before a
-    \texttt{CALL} and \texttt{ADD\_RI RSP, N} after it are absorbed into the
-    call instruction via \texttt{FLAG\_CALL\_MANAGES\_SHADOW}. The cleanup
-    amount is stored in the \texttt{ReturnPoint} and applied by
-    \texttt{LEAVE\_FRAME} on return.
+    \item \texttt{CMP reg, 0} becomes \texttt{TEST reg, reg}: a smaller encoding, and it
+    macro-fuses with the following conditional jump.
+    \item A compare whose flags the preceding arithmetic instruction already set is removed.
+    \item For the interpreter, common sequences fuse into super-instructions: the prologue
+    (\texttt{PUSH RBP; MOV RBP, RSP; ALLOC\_LOCALS} into \texttt{ENTER\_FRAME}), the epilogue
+    (\texttt{MOV RSP, RBP; POP RBP; RET} into \texttt{LEAVE\_FRAME}), and compare-and-branch
+    pairs (\texttt{CMP\_RI} with a conditional jump into \texttt{CMP\_RI\_Jxx},
+    \texttt{TEST\_RR} with \texttt{JE}/\texttt{JNE}). The callee-saved register pushes and
+    pops around a frame, and the shadow space around a call, are absorbed into those
+    super-instructions.
 \end{itemize}
 
-On fib(30), these optimizations reduce total instruction count by 52\%
-(53.8M $\rightarrow$ 25.6M) and wall time by 45\% (245ms $\rightarrow$ 134ms).
+\section{Diagnostics}
 
-\section{Diagnostic System}
+A diagnostic has a severity (error, warning or note), a message, an optional suggestion,
+and a source location; a note adds context to the diagnostic before it. Diagnostics carry
+no numeric IDs. The warnings this appendix describes are in
+section~\ref{sec:flow-warnings}.
 
-\subsection{Warning Categories}
+\section{Debug Output}
 
-\begin{table}[ht]
-\centering
-\begin{tabular}{llp{6cm}}
-\toprule
-\textbf{ID} & \textbf{Name} & \textbf{Description} \\
-\midrule
-W1001 & UninitializedUse & Variable used before initialization \\
-W1002 & UnreachableCode & Code that can never execute \\
-W1003 & UnreachableAfterReturn & Code after a return statement \\
-W2001 & NullDeref & Definite null pointer dereference \\
-W2002 & PotentialNullDeref & Potential null pointer dereference \\
-\bottomrule
-\end{tabular}
-\caption{Warning IDs}
-\end{table}
+The backend's own tracing is controlled by registered flags, each settable as an environment
+variable or with \texttt{-{}-flag}:
 
-\subsection{Diagnostic Output}
-
-Diagnostics include:
 \begin{itemize}
-    \item Severity level (Error, Warning, Info)
-    \item Warning ID for filtering
-    \item Human-readable message
-    \item Source location (when available)
-    \item Analysis that produced the diagnostic
+    \item \texttt{PHORM\_CFG\_DEBUG=1} (\texttt{-{}-flag cfg-debug=1}): each analysis and
+    transform logs its progress and results.
+    \item \texttt{PHORM\_DUMP\_IR=1}: prints each function's IR as it is compiled.
+    \item \texttt{phorm -O2 -{}-flag dump-code=asm} (or \texttt{=bytes}): prints the machine
+    code the run's own compile produced instead of running it.
+    \item \texttt{PHORM\_COMPILE\_TIMINGS=1}: the time each pass takes.
 \end{itemize}
 
-\section{Implementation Details}
+A module is compiled once and cached; to trace its functions through the pipeline again,
+add \texttt{PHORM\_FORCE\_RECOMPILE=1}.
 
-\subsection{Bit Vector Representation}
-
-Dataflow analyses use efficient bit vector representations for sets:
-\begin{itemize}
-    \item Variables are assigned unique IDs
-    \item Sets represented as bit vectors indexed by ID
-    \item Set operations (union, intersection, difference) use bitwise ops
-    \item Cache-friendly, constant-time per-element operations
-\end{itemize}
-
-\subsection{Analysis Caching}
-
-The \texttt{AnalysisManager} caches analysis results:
-\begin{itemize}
-    \item Analyses run on-demand when first requested
-    \item Results cached to avoid recomputation
-    \item Cache invalidated when CFG is modified by transforms
-    \item Dependencies between analyses handled automatically
-\end{itemize}
-
-\subsection{Traversal Orders}
-
-Different analyses require different block traversal orders:
-\begin{itemize}
-    \item \textbf{Reverse Post-Order}: Forward dataflow (reachability, constant
-    propagation)
-    \item \textbf{Post-Order}: Backward dataflow (liveness)
-    \item \textbf{Pre-Order}: Dominance computation
-\end{itemize}
-
-\subsection{Debug Output}
-
-CFG analyses and transforms support detailed debug output, controlled by the
-\texttt{PHORM\_CFG\_DEBUG} flag (equivalently \texttt{-{}-flag cfg-debug}). When
-enabled, each analysis and transform logs its progress and results.
-
-\textbf{Enabling Debug Output}:
 \begin{verbatim}
-# Unix/Linux/macOS
+# Linux
 PHORM_CFG_DEBUG=1 ./phorm program.phorm
 
 # Windows PowerShell
 $env:PHORM_CFG_DEBUG=1; .\phorm.exe program.phorm
 \end{verbatim}
-
-\textbf{Example Output}:
-\begin{verbatim}
-[Reachability] main: 7 blocks
-[Reachability]   7/7 blocks reachable
-[Dominance] main: starting
-[Loops] main: starting
-[Loops]   found 1 loops
-[Loops]     header=while.cond_1 blocks=5 depth=1 exits=1
-[EscapeAnalysis] main: starting
-[EscapeAnalysis]   10 vars: 9 no-escape, 0 addr-taken,
-                              0 may-escape, 1 escapes
-[EscapeAnalysis]   0 params: 0 read-only, 0 modified, 0 addr-taken
-[ConstProp] main: starting
-[ConstProp]   3 constants propagated
-[CopyProp] main: starting
-[CopyProp]   2 copies propagated
-[DCE] main: numVars=18
-[DCE]   0 dead instructions eliminated
-[LICM] main: starting
-[LICM]   1 loops, 0 instructions hoisted
-\end{verbatim}
-
-\textbf{Debug Information by Pass}:
-\begin{itemize}
-    \item \textbf{Reachability}: Block count and reachable block count
-    \item \textbf{Loops}: Loop count with per-loop header, block count, depth, and exit count
-    \item \textbf{Liveness}: Per-block liveIn/liveOut variable sets
-    \item \textbf{ReachingDefs}: Definition count and unique variable count
-    \item \textbf{Escape}: Escape state breakdown (no-escape, addr-taken, may-escape, escapes)
-          and parameter mutation stats
-    \item \textbf{ConstProp}: Count of constants propagated
-    \item \textbf{CopyProp}: Count of copies propagated
-    \item \textbf{DCE}: Count of dead instructions eliminated
-    \item \textbf{LICM}: Loop count and hoisted instruction count
-\end{itemize}
-
-This debug output aids in understanding optimization behavior and diagnosing
-issues in the compilation pipeline.
-
-\section{Future Work}
-
-Planned analyses and optimizations include:
-
-\begin{itemize}
-    \item \textbf{Function Inlining}: Inline small functions at call sites
-    \item \textbf{Alias Analysis}: Track pointer aliasing for better optimization
-    \item \textbf{Interprocedural Analysis}: Cross-function optimization opportunities
-    \item \textbf{Inline Caching}: Cache function lookups for faster dispatch
-    \item \textbf{Profile-Guided Optimization}: Use runtime profiles to guide inlining and layout
-\end{itemize}

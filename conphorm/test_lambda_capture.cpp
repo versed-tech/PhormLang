@@ -56,3 +56,22 @@ TEST_CASE("Lambda capture - parameters, the body's own locals and globals are ac
     INFO(result.errorMessage);
     REQUIRE(result.success);
 }
+
+// A lambda-typed variable: `lambda(int, int) -> int f = lambda ...;` was parsed as a lambda
+// literal statement ("Expected parameter name"), locally and at top level, where `closure`'s
+// form worked. A statement that IS a lambda literal still parses, with no diagnostic left over
+// from trying it as a type.
+TEST_CASE("Lambda - a lambda-typed variable is declared like any other", "[lambda][parser]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        lambda(int, int) -> int g_add = lambda(int a, int b) -> int { return a + b; };
+        function main() -> int {
+            lambda(int, int) -> int mul = lambda(int a, int b) -> int { return a * b; };
+            lambda(int x) -> int { return x; };
+            return mul(6, 7) + g_add(1, 2);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 45);
+    CHECK(rt.diag.count() == 0);
+}

@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
 // Helper: translate common escape sequences, returns -1 if not recognized
@@ -366,6 +368,13 @@ size_t Lexer::measureNumberLength(std::string_view view) {
         }
         return i;
     }
+    // Binary: 0b or 0B, then 0s and 1s (Lexer::intLiteralText gives the value's hex spelling)
+    if (view.size() >= 3 && view[0] == '0' && (view[1] == 'b' || view[1] == 'B') &&
+        (view[2] == '0' || view[2] == '1')) {
+        i = 2;
+        while (i < view.size() && (view[i] == '0' || view[i] == '1')) ++i;
+        return i;
+    }
 
     // No leading sign: the parser handles unary operators
 
@@ -554,6 +563,20 @@ Token Lexer::tryIdentifierOrKeyword() {
     }
 
     return Token(type, nameSym, line, column - static_cast<int>(len));
+}
+
+ISymbol Lexer::intLiteralText(ISymbol lexeme) {
+    const char* s = lexeme.c_str();
+    if (s[0] != '0' || (s[1] != 'b' && s[1] != 'B')) return lexeme;
+    const size_t digits = std::strlen(s + 2);
+    if (digits > 64) {
+        throw std::runtime_error(std::string("binary literal '") + s + "' is wider than 64 bits");
+    }
+    unsigned long long v = 0;
+    for (const char* p = s + 2; *p; ++p) v = (v << 1) | static_cast<unsigned long long>(*p - '0');
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "0x%llX", v);
+    return ISymbol::intern(buf);
 }
 
 Token Lexer::tryNumber() {

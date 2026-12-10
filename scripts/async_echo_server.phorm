@@ -213,9 +213,4 @@ function main() -> int {
             }
         }
     }
-
-    print(`Total bytes echoed: {totalBytesEchoed}`);
-    close_socket(listenSock);
-    print(`Server shutdown.`);
-    return 0;
 }

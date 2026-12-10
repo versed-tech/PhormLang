@@ -156,7 +156,6 @@ function _note_value(string notes, string key) -> string {
         }
         from = at + 1;
     }
-    return "";
 }
 
 // The iteration signature of a run: the default count and any per-row overrides. Two twin

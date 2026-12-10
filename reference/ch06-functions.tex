@@ -282,7 +282,7 @@ increment(Counter{5});    // ERROR: Cannot take address of temporary
 
 This prevents a common class of bugs where mutations through a pointer would be silently lost because the pointer targets a temporary that is immediately discarded.
 
-\textbf{Overload resolution}: Auto-ref has a compatibility cost of 5, higher than exact match (0), auto-deref (2), or string-to-pointer conversion (1). When both \texttt{f(T)} and \texttt{f(T*)} exist, calling \texttt{f(x)} with an lvalue \texttt{x} of type \texttt{T} calls the value overload (cost 0), not the pointer overload (cost 5). Explicit \texttt{\&} always works: \texttt{f(\&x)} passes \texttt{T*} directly with an exact match.
+\textbf{Overload resolution}: Each argument has a conversion cost, and the candidate with the lowest cost wins. An exact match costs 0 (adding \texttt{const} to a parameter is free), auto-ref costs 3 plus the cost of the underlying match, a converting constructor costs 5 plus the cost of binding its parameter, and auto-deref (a \texttt{T*} argument for a \texttt{T} parameter) costs 1002 plus the underlying cost, so it ranks below every other conversion. When both \texttt{f(T)} and \texttt{f(T*)} exist, calling \texttt{f(x)} with an lvalue \texttt{x} of type \texttt{T} calls the value overload (cost 0), not the pointer overload (cost 3). Explicit \texttt{\&} always works: \texttt{f(\&x)} passes \texttt{T*} directly with an exact match.
 
 \textbf{Generic functions}: Auto-ref works with generic pointer parameters. Type inference unwraps the pointer when matching:
 
@@ -780,12 +780,30 @@ Extern functions use the platform's C calling convention:
 \section{Inline Functions}
 
 Inline optimization is performed automatically by the compiler based on heuristics.
-Explicit inline hints are planned.
+Two markers override the heuristics: \texttt{\#inline} asks for a function to be
+inlined and \texttt{\#noinline} forbids it (both on one function is an error). The
+marker precedes the declaration:
+
+\begin{lstlisting}
+#inline function square(int x) -> int { return x * x; }
+#noinline function cube(int x) -> int { return x * x * x; }
+\end{lstlisting}
+
+See Section~\ref{sec:comptime-inline} for the rules.
 
 \section{Function Overloading}
 
-Function overloading (multiple functions with the same name but different parameters)
-is planned but not yet implemented.
+Several functions may share a name when their parameter lists differ. The call
+picks the candidate with the lowest total conversion cost, as described under
+auto-ref above:
+
+\begin{lstlisting}
+function twice(int x) -> int { return x * 2; }
+function twice(double x) -> double { return x * 2.0; }
+
+int a = twice(3);       // twice(int)
+double b = twice(1.5);  // twice(double)
+\end{lstlisting}
 
 \section{Function Examples}
 
@@ -813,20 +831,20 @@ function power(int base, int exp) -> int {
 \subsection{Array Operations}
 
 \begin{lstlisting}
-function reverse(int[] arr) -> int[] {
-    int[] result = [];
-    for (len(arr)-1)..=0: i {
+function reversed(int[] arr) -> int[] {
+    int[] result;
+    for (int i = int(len(arr)) - 1; i >= 0; --i) {
         // Copy in reverse order
-        result[len(result)] = arr[i];
+        push(result, arr[i]);
     }
     return result;
 }
 
 function filter_positive(int[] arr) -> int[] {
-    int[] result = [];
+    int[] result;
     for arr: element {
         if (element > 0) {
-            result[len(result)] = element;
+            push(result, element);
         }
     }
     return result;
@@ -836,10 +854,10 @@ function filter_positive(int[] arr) -> int[] {
 \subsection{Higher-Order Functions}
 
 \begin{lstlisting}
-function map(int[] arr, lambda fn) -> int[] {
-    int[] result = [];
+function map(int[] arr, lambda(int) -> int fn) -> int[] {
+    int[] result;
     for arr: element {
-        result[len(result)] = fn(element);
+        push(result, fn(element));
     }
     return result;
 }
@@ -929,35 +947,38 @@ function main() -> int {
 
 \subsection{Stack Frame}
 
-Each function call creates a stack frame in a preallocated call stack (similar
-to operating system thread stacks). The call stack is 1MB by default with no
+Each function call creates a stack frame on the native thread stack, with no
 per-call heap allocations---just pointer arithmetic.
 
 Each stack frame contains:
 
 \begin{itemize}
-    \item \textbf{Fixed registers} (r0--r15): 16 general-purpose registers matching
-    x64 architecture, used for parameters and promoted local variables
+    \item \textbf{Registers}: the 16 x86-64 general-purpose registers, holding
+    parameters and promoted local variables
     \item \textbf{Locals area}: Stack-allocated variables (address-taken, structs, arrays)
-    \item \textbf{Results area}: SSA values for instruction results
-    \item \textbf{Return address}: Block and instruction index to resume caller
+    \item \textbf{Spill slots}: stack slots for values that do not fit in registers
+    \item \textbf{Return address}: where the caller resumes
 \end{itemize}
 
 \subsection{Register Allocation}
 
-The runtime uses a fixed set of 16 registers per frame:
+The compiler assigns values to the machine's registers with a graph-coloring
+allocator:
 
 \begin{itemize}
-    \item \textbf{Parameters}: r0--r7 (interpreter) or r0--r3 (JIT calling convention)
-    \item \textbf{Local variables}: Remaining registers for promoted scalars
-    \item \textbf{Register spill}: When more variables than registers, excess spill to stack
+    \item \textbf{Parameters}: arrive in the registers of the platform's C calling
+    convention (\texttt{rcx}, \texttt{rdx}, \texttt{r8}, \texttt{r9} on Windows x64;
+    \texttt{rdi}, \texttt{rsi}, \texttt{rdx}, \texttt{rcx}, \texttt{r8}, \texttt{r9}
+    on System V), with the rest on the stack
+    \item \textbf{Local variables}: scalars whose address is never taken live in registers
+    \item \textbf{Register spill}: when more values are live than registers exist, the excess spill to stack slots
 \end{itemize}
 
-The compiler performs escape analysis to optimize variable storage:
+The compiler performs escape analysis to decide where a variable lives:
 
 \begin{itemize}
-    \item 60-80\% of variables allocated to registers (non-escaping scalars)
-    \item Remaining variables use stack slots or heap allocation
+    \item Non-escaping scalars are allocated to registers
+    \item Variables whose address is taken, and aggregates, use stack slots
     \item Small by-value struct/enum parameters are unpacked to stack slots for member access
 \end{itemize}
 
@@ -1024,12 +1045,14 @@ operator - (Vec2 v) -> Vec2 {
 
 The subscript operator enables array-style indexing on user-defined types.
 Return \texttt{T*} to support both reads (auto-dereferenced) and writes
-(assignment through pointer):
+(assignment through pointer). The receiver is a pointer parameter, so that the
+returned pointer points into the caller's value; a by-value receiver is a copy
+that dies with the call, and returning a pointer into it is a compile error:
 
 \begin{lstlisting}
 struct Vec3 { double x; double y; double z; };
 
-operator [] (Vec3 v, int i) -> double* {
+operator [] (Vec3* v, int i) -> double* {
     if (i == 0) { return &v.x; }
     if (i == 1) { return &v.y; }
     return &v.z;
@@ -1043,7 +1066,7 @@ v[2] = 30.0;        // Write: assigns through the pointer
 Multi-index subscripts are supported for matrix-like access:
 
 \begin{lstlisting}
-operator [] (Mat2 m, int row, int col) -> double* { ... }
+operator [] (Mat2* m, int row, int col) -> double* { ... }
 
 double trace = m[0, 0] + m[1, 1];
 m[0, 1] = 99.0;
@@ -1069,15 +1092,15 @@ int result = add5(10);   // 15
 Operators support type parameters for polymorphic behavior:
 
 \begin{lstlisting}
-#operator "??", infix, 3, right
+#operator "?|", infix, 3, right
 
-operator<T> ?? (T lhs, T rhs) -> T {
+operator<T> ?| (T lhs, T rhs) -> T {
     if (lhs != 0) { return lhs; }
     return rhs;
 }
 
-int ri = 0 ?? 42;          // Specializes ??<int>
-double rd = 0.0 ?? 1.5;    // Specializes ??<double>
+int ri = 0 ?| 42;          // Specializes ?|<int>
+double rd = 0.0 ?| 1.5;    // Specializes ?|<double>
 \end{lstlisting}
 
 See Appendix~\ref{app:operators} for the complete operator reference including
@@ -1112,8 +1135,8 @@ function<T> Array(T* data, size_t count) -> Array<T> { ... }
 There is no first \texttt{T* self} parameter --- the constructor is a
 factory returning a value. For \texttt{>8}-byte types the compiler uses
 the standard hidden-return-pointer ABI (the caller's slot becomes the
-return target via NRVO), so the lowered code is identical to the older
-``construct in place via \texttt{self} pointer'' model.
+return target via NRVO), so the value is constructed directly in the
+caller's slot.
 
 For generic structs the leading \texttt{function<T>} carries the type
 parameter exactly as for any other generic function:
@@ -1248,10 +1271,9 @@ its parameter shape:
     \item \textbf{Converting / parameterized constructor}: anything else.
 \end{itemize}
 
-The classification populates the same \texttt{TypeInfo} caches the older
-keyword-based form did, so \texttt{has\_constructor<T>()},
-\texttt{has\_copy\_constructor<T>()}, \texttt{needs\_construction<T>()},
-and \texttt{needs\_cleanup<T>()} all keep their meanings.
+The classification fills the type's constructor caches, which
+\texttt{has\_constructor<T>()}, \texttt{has\_copy\_constructor<T>()},
+\texttt{needs\_construction<T>()} and \texttt{needs\_cleanup<T>()} report on.
 
 Copy constructors are called automatically when a borrowed value must
 be duplicated: variable initialization from an existing value, storing
@@ -1307,19 +1329,14 @@ things.
 Because bare declarations zero-init and destructors run automatically
 at scope exit, \textbf{every destructor must be a safe no-op on all-
 zero bytes}. The compiler enforces this contract \emph{at compile
-time}: after every constructor and destructor is registered, the
-compiler synthesizes a \texttt{\#run}-wrapped block of the form
-
-\begin{lstlisting}
-#run { print("[validate] ~T"); { T _v; } }   // dtor on zero bytes
-#run { print("[validate] T(args)");
-       { T _v = T(default_args); } }         // ctor + scope-exit dtor
-\end{lstlisting}
-
-and feeds it to the compile-time interpreter. A faulty destructor
-crashes the \emph{compiler process} (Phorm has no try/catch); the
-last \texttt{[validate]} line on stdout names the culprit. Generic
-specializations validate per-instantiation. Runtime startup cost: zero.
+time} for the destructors a module declares: after they are registered,
+the compiler synthesizes a \texttt{\#run}-wrapped block that declares a bare
+\texttt{\{ T \_v; \}} for each such type (a zero-initialized value and its
+scope-exit destructor) and feeds it to the compile-time interpreter. A
+faulty destructor crashes the \emph{compiler process} (Phorm has no
+try/catch). With the \texttt{dtor-validate-verbose} flag the compiler also
+prints a \texttt{[validate]} line naming each type before its probe, so the
+last such line names the culprit. Runtime startup cost: zero.
 
 Types that genuinely cannot satisfy the contract opt out via the
 \texttt{NEEDS\_INIT} trait:
@@ -1446,7 +1463,7 @@ destructor Buffer {
 }
 
 function main() -> int {
-    Buffer b = Buffer(1024);
+    Buffer b = 1024;        // converting constructor; Buffer(1024) would warn
     push(b.data, 42);
     return b.data[0];
 }   // destructor Buffer runs, then data[] freed automatically
@@ -1470,8 +1487,8 @@ function main() -> int {
     \item Bare \texttt{T x;} is universal zero-init and never invokes a
         constructor, unless \texttt{T} is marked \texttt{NEEDS\_INIT}
         (which makes the bare form a compile error).
-    \item Every destructor must be zero-safe; the compiler enforces
-        this via \texttt{\#run}-wrapped validation at build time.
+    \item Every destructor must be zero-safe; the compiler probes a
+        module's own destructors on zero bytes at build time.
     \item Destruction order: struct destructor, then field destructors
         (reverse declaration order).
 \end{itemize}
@@ -1482,5 +1499,5 @@ function main() -> int {
     \item \textbf{Call overhead}: Minimal (pointer arithmetic in preallocated stack)
     \item \textbf{Inlining}: Automatically applied to small functions
     \item \textbf{Tail calls}: Optimized to reuse caller's frame (constant-space recursion)
-    \item \textbf{Fixed registers}: Fast access (16 registers per frame, matching CPU)
+    \item \textbf{Registers}: values live in the CPU's own registers where they can
 \end{itemize}

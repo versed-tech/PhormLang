@@ -13,8 +13,6 @@ function _aliases(UcdLine[]* aliases, string_view prop) -> string[] {
     string m;
     m << "unicode_props: PropertyAliases.txt does not name the property '" << prop << "'";
     panic(m);
-    string[] none;
-    return none;
 }
 
 export function build_props() -> BinaryTables {

@@ -819,6 +819,19 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
         break;
     case NodeKind::CALL:
         fillHolesInPlace(node->call.callee, fills);
+        // `$T(args)` with a type spliced in is that type's constructor call, built as the
+        // parser builds one for a type it knows (parseConstructorCall): the type travels as
+        // itself, so a name that two visible modules share (a script's `.Time` beside
+        // datetime's) is never looked up again.
+        if (node->call.callee && node->call.callee->kind == NodeKind::TYPE_REF) {
+            TypeInfo::ConstPointer type = node->call.callee->typeRef.type;
+            auto callee = Node::makeIdentifier(CallableRegistry::extractBaseTypeName(type));
+            callee->line = node->call.callee->line;
+            callee->column = node->call.callee->column;
+            node->call.callee = std::move(callee);
+            node->call.isConstructorCall = true;
+            node->call.constructedType = type;
+        }
         expandChildList(node->call.args, fills, /*stmtPosition*/ false);
         break;
     case NodeKind::INDEX:

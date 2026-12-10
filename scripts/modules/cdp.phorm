@@ -404,7 +404,6 @@ function _await(Browser* b, i64 id, const string method, int timeout_ms) -> CdpR
         }
         return CdpResult<JsonValue>::ok(_get(parsed.ok, "result"));
     }
-    return CdpResult<JsonValue>::error(`{method}: unreachable`);
 }
 
 // Any protocol command on the page: its result, or the browser's error. The escape hatch for
@@ -638,7 +637,6 @@ export function wait_for(Browser* b, const string js, int timeout_ms) -> CdpResu
         }
         pause(b, 50);
     }
-    return CdpResult<bool>::error("wait_for: unreachable");
 }
 
 // =============================================================================
@@ -712,7 +710,6 @@ export function locate(Browser* b, const string element_js) -> CdpResult<CdpPoin
         }
         pause(b, 50);
     }
-    return CdpResult<CdpPoint>::error("locate: unreachable");
 }
 
 // =============================================================================

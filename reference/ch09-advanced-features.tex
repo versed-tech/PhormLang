@@ -8,29 +8,46 @@ the with statement, and compiler internals.
 
 \section{Custom Operators}
 
-Phorm allows defining custom binary operators with specified precedence and
-associativity.
+Phorm allows defining new operator lexemes (prefix, infix or postfix) with a
+chosen precedence and associativity, and giving any operator, new or built-in,
+meaning for a user type.
 
 \subsection{Operator Declaration}
 
-Custom operators are declared using the operator registry:
+A new lexeme is introduced with the \texttt{\#operator} directive, which names the
+lexeme, its fixity, its precedence and its associativity (Section~\ref{sec:custom-operators}
+gives the full form). An \texttt{operator} definition then supplies the behavior:
 
 \begin{lstlisting}
-// In compiler/language definition
-OperatorRegistry::declareBinary("~>", 15, Assoc::LEFT);
-OperatorRegistry::declareBinary("**", 25, Assoc::RIGHT);
+#operator "~>", infix, 5, left
+#operator "**", infix, 13, right
+
+struct Vec { int x; int y; }
+
+operator ~> (Vec a, Vec b) -> Vec { return Vec{a.x + b.x, a.y + b.y}; }
+
+operator ** (int a, int b) -> int {
+    int r = 1;
+    for (int i = 0; i < b; ++i) { r = r * a; }
+    return r;
+}
 \end{lstlisting}
 
 \subsection{Operator Precedence Levels}
 
-Precedence levels (higher number = higher precedence):
+A custom operator takes a level on the same scale as the built-in operators
+(higher number = binds tighter):
 
 \begin{itemize}
-    \item 1-5: Lowest precedence (assignment-like)
-    \item 10-15: Logical operators
-    \item 20-25: Arithmetic operators
-    \item 30+: Highest precedence (exponentiation, etc.)
+    \item 2: assignment and compound assignment
+    \item 3--4: logical OR and AND
+    \item 5--8: bitwise OR, XOR, AND, and equality
+    \item 9--10: comparison and shifts
+    \item 11--12: addition and multiplication
+    \item 13--14: prefix operators; calls, indexing and member access
 \end{itemize}
+
+The complete table is in Appendix~\ref{app:operators}.
 
 \subsection{Associativity}
 
@@ -43,21 +60,22 @@ Operators can be left-associative or right-associative:
 
 Example:
 \begin{lstlisting}
-// Exponentiation (right-associative)
-a ** b ** c  // Parses as: a ** (b ** c)
+// Exponentiation (right-associative, declared above)
+2 ** 3 ** 2  // Parses as: 2 ** (3 ** 2) = 512
 
 // Subtraction (left-associative)
-a - b - c    // Parses as: (a - b) - c
+10 - 4 - 3   // Parses as: (10 - 4) - 3 = 3
 \end{lstlisting}
 
 \subsection{Operator Overloading}
 
-Custom behavior for operators can be defined through the type system:
+An \texttt{operator} definition overloads an operator, built-in or custom, for
+the types of its parameters. The overload is chosen like a function overload
+(Section~\ref{sec:overload-resolution}):
 
 \begin{lstlisting}
-// Define operator overload
-OperatorRegistry::addOverload("+", type_int(), type_int(), type_int());
-OperatorRegistry::addOverload("+", type_float(), type_float(), type_float());
+operator + (Vec a, Vec b) -> Vec { return Vec{a.x + b.x, a.y + b.y}; }
+operator + (Vec a, int b) -> Vec { return Vec{a.x + b, a.y + b}; }
 \end{lstlisting}
 
 \section{The With Statement}
@@ -90,10 +108,15 @@ Inside a \texttt{with} block:
 \begin{itemize}
     \item \texttt{.field} accesses fields of the with object
     \item Normal member access still works: \texttt{obj.field}
+    \item The object is a plain identifier naming a struct variable; \texttt{with .inner} or
+          \texttt{with obj.inner} is an error
     \item With scopes can be nested
 \end{itemize}
 
 \subsection{Nested With Statements}
+
+Each \texttt{with} names its own struct variable, and inside the inner block the
+leading dot refers to the innermost object:
 
 \begin{lstlisting}
 struct Inner {
@@ -106,11 +129,13 @@ struct Outer {
 }
 
 Outer obj = Outer{Inner{10}, 5};
+Inner extra = Inner{1};
 
 with obj {
     .count += 1;
-    with .inner {
+    with extra {
         .value *= 2;
+        .value += obj.count;   // the outer object by its name
     }
 }
 \end{lstlisting}
@@ -173,7 +198,7 @@ The \texttt{null} literal has context-sensitive typing:
 
 \begin{lstlisting}
 int* p = null;          // null typed as int*
-if (p == null) { }      // null typed from p
+if (p ==@ null) { }     // null typed from p
 
 float* q = null;        // null typed as float*
 void* v = null;         // null typed as void*
@@ -181,9 +206,13 @@ void* v = null;         // null typed as void*
 
 \subsection{Null Checks}
 
+A pointer is compared with \texttt{null} by address, with \texttt{==@} and
+\texttt{!=@}. Plain \texttt{==} compares through the pointers, so
+\texttt{p == null} dereferences a null \texttt{p} and faults (the compiler warns):
+
 \begin{lstlisting}
 function safe_access(int* ptr) -> int {
-    if (ptr == null) {
+    if (ptr ==@ null) {
         return 0;
     }
     return *ptr;
@@ -205,95 +234,79 @@ auto p = null;  // p has type void*
 The Phorm compiler uses a multi-stage pipeline:
 
 \begin{enumerate}
-    \item \textbf{Lexical Analysis} --- Tokenize source code
-    \item \textbf{Parsing} --- Build Abstract Syntax Tree (AST)
-    \item \textbf{Type Checking} --- Semantic analysis and type validation
-    \item \textbf{Escape Analysis} --- Determine optimal variable storage
-    \item \textbf{IR Generation} --- Lower AST to intermediate representation
-    \item \textbf{Optimization} --- SSA optimization, register allocation
-    \item \textbf{Execution/Compilation} --- Interpret or JIT-compile
+    \item \textbf{Lexical Analysis}: tokenize the source
+    \item \textbf{Parsing}: build the Abstract Syntax Tree (AST)
+    \item \textbf{Type Checking}: semantic analysis and type validation
+    \item \textbf{IR Generation}: lower the AST to the intermediate representation
+    \item \textbf{CFG pipeline}: control-flow analyses (escape analysis among them), drop
+          elaboration, the optimization passes of the chosen \texttt{-O} level, register
+          allocation, calling-convention lowering and peephole optimization
+    \item \textbf{Execution/Compilation}: JIT-compile (the default) or interpret
 \end{enumerate}
 
 \subsection{Abstract Syntax Tree}
 
-Phorm uses a tagged union AST for performance:
-
-\begin{itemize}
-    \item \textbf{Type checking}: O(1) via enum comparison (1-2 CPU cycles)
-    \item \textbf{Memory layout}: Contiguous, cache-friendly
-    \item \textbf{Performance}: 100x faster than dynamic\_cast-based polymorphism
-\end{itemize}
+Phorm uses a tagged union AST: each node carries a kind tag, and the compiler
+dispatches on that tag with an enum comparison rather than a virtual call or
+\texttt{dynamic\_cast}.
 
 \subsection{Type System Implementation}
 
-Types are interned in a global registry:
+Types are interned in a registry owned by each compilation:
 
 \begin{itemize}
     \item Type equality is pointer comparison (O(1))
     \item No duplicate type representations
-    \item Efficient type checking
+    \item Every type records the module that owns it
 \end{itemize}
 
 \subsection{Escape Analysis}
 
-The compiler analyzes variable usage to determine optimal storage:
+The escape analysis decides which variables must live in memory and which may
+stay in registers:
 
 \begin{lstlisting}
 function example() -> void {
-    int x = 10;         // Non-escaping: virtual register
-    int y = 20;         // Non-escaping: virtual register
-    int* p = &y;        // y escapes: stack slot
+    int x = 10;         // Non-escaping: can stay in a register
+    int y = 20;         // Address taken: needs a memory location
+    int* p = &y;
 }
 \end{lstlisting}
 
-Escape conditions:
+A variable needs a memory location when
 \begin{itemize}
-    \item Address taken
-    \item Passed to function
-    \item Returned from function
-    \item Assigned to escaping variable
+    \item its address is taken (\texttt{\&y}),
+    \item a closure captures it, or
+    \item it is stored to heap memory.
 \end{itemize}
 
 \subsection{Intermediate Representation}
 
-Phorm uses SSA-based IR:
+IR generation emits a register-based IR with x86-64 style opcodes over
+virtual registers. The CFG pipeline organizes it into basic blocks, puts it in
+Static Single Assignment form for the optimization passes, and takes it out
+of SSA form again before register allocation completes:
 
 \begin{itemize}
-    \item \textbf{Three-address code}: Each instruction has at most two operands
-    \item \textbf{Static Single Assignment}: Each value assigned exactly once
-    \item \textbf{Typed values}: All values have compile-time known types
-    \item \textbf{Basic blocks}: Code organized into linear sequences
+    \item \textbf{Typed values}: all values have compile-time known types
+    \item \textbf{Basic blocks}: code organized into linear sequences joined by branches
+    \item \textbf{Static Single Assignment}: each value assigned exactly once, inside the optimizer
+    \item \textbf{Physical registers}: after register allocation and calling-convention
+          lowering, every operand is a physical register or a frame slot
 \end{itemize}
-
-\subsection{Value Storage Locations}
-
-IR values can be stored in different locations:
-
-\begin{enumerate}
-    \item \textbf{VIRTUAL\_REG} --- Fast register-like storage (array-based)
-    \item \textbf{STACK\_SLOT} --- Stack memory (for address-taken variables)
-    \item \textbf{HEAP\_PTR} --- Heap-allocated (for escaping variables)
-    \item \textbf{PARAM} --- Function parameters
-    \item \textbf{GLOBAL} --- Global variables (planned)
-\end{enumerate}
 
 \subsection{Optimization Passes}
 
-Current optimizations:
+Which passes run is set by the optimization level (\texttt{-O0}, \texttt{-O1},
+\texttt{-O2}; Appendix~\ref{app:cfg}). Register allocation, calling-convention
+lowering and drop elaboration run at every level, because the interpreter and
+the JIT depend on them. The optimizing levels add:
 
 \begin{itemize}
-    \item \textbf{Escape analysis}: Optimal storage allocation
-    \item \textbf{Register allocation}: 60-80\% variables in registers
-    \item \textbf{Dead code elimination}: Remove unused computations
-    \item \textbf{Constant folding}: Evaluate constants at compile time
-\end{itemize}
-
-Planned optimizations:
-
-\begin{itemize}
-    \item Inlining
-    \item Loop optimizations
-    \item Tail call optimization
+    \item \textbf{-O1}: constant and copy propagation, dead code elimination, common
+          subexpression elimination, CFG simplification, tail-call optimization, peephole
+    \item \textbf{-O2}: loop-invariant code motion, unrolling, vectorization, load CSE,
+          store-to-load forwarding, dead-store elimination, if-conversion, jump threading
 \end{itemize}
 
 \section{Intrinsic Functions}
@@ -306,7 +319,15 @@ They fall into several categories:
 \begin{lstlisting}
 print("Hello");                      // Print string with newline
 print(`x = {x}`);                    // String interpolation
+print(42);                           // Anything with a to_string
+print("no newline", "");             // The second argument replaces the newline
 \end{lstlisting}
+
+\texttt{print} takes one argument: a string, a \texttt{char*}, or any value whose type has a
+\texttt{to\_string}, such as an integer, a floating-point number, a \texttt{bool} or a user type
+that defines \texttt{to\_string(const T) -> string}. An optional second argument ends the
+output instead of the newline. Several values in one call are written as one
+interpolated string, \texttt{print(`\{a\} \{b\}`)}.
 
 \subsection{Memory Intrinsics}
 
@@ -381,8 +402,8 @@ Random number generation is provided by the \texttt{rng} module (pure Phorm, xos
 \begin{lstlisting}
 import rng;
 
-Rng r = Rng(u64(42));           // Create with seed
-r.seed(u64(99));                // Reseed
+Rng r = u64(42);                // Create with seed
+r.seed(99);                     // Reseed
 u64 raw = r.next();             // Raw u64 output
 double d = r.next_double();     // Uniform double in [0, 1)
 float f = r.next_float();       // Uniform float in [0, 1)
@@ -496,25 +517,28 @@ enum ExecutableResult<T> {
 }
 \end{lstlisting}
 
-\subsection{ExecutableStatus Enum}
+\subsection{Coroutine Status}
 
-Check coroutine state with \texttt{status()}:
+Check coroutine state with \texttt{status()}, which returns an \texttt{int}:
+
+\begin{tabular}{cl}
+\texttt{0} & Created: not yet started \\
+\texttt{1} & Running: currently executing \\
+\texttt{2} & Suspended: paused at a \texttt{yield} \\
+\texttt{3} & Dead: completed or crashed \\
+\end{tabular}
 
 \begin{lstlisting}
-enum ExecutableStatus {
-    Created,    // Not yet started
-    Running,    // Currently executing
-    Suspended,  // Paused at yield
-    Dead        // Completed or error
-}
-
 auto c = counter(3);
-status(c)               // Created
+status(c)               // 0, Created
 resume(c);
-status(c)               // Suspended
+status(c)               // 2, Suspended
 // ... resume until done ...
-status(c)               // Dead
+status(c)               // 3, Dead
 \end{lstlisting}
+
+\texttt{dead(c)}, \texttt{suspended(c)} and \texttt{running(c)} test for one state and
+return \texttt{bool}.
 
 \subsection{Complete Coroutine Example}
 
@@ -531,7 +555,7 @@ function main() -> int {
     auto r = range(1, 4);
     int sum = 0;
 
-    while (status(r) != ExecutableStatus::Dead) {
+    while (!dead(r)) {
         ExecutableResult<int> result = resume(r);
         if (result.tag == ExecutableResult<int>::Value) {
             sum = sum + result.Value;
@@ -555,13 +579,13 @@ auto coro = coroutine() -> int receives int {
 };
 
 send(coro, 21);         // Send 21 into coroutine
-int result = resume(coro);  // result = 42
+int result = resume(coro).Value;  // result = 42
 \end{lstlisting}
 
 The \texttt{receives} clause separates the yield type from the message type, allowing them to differ:
 
 \begin{lstlisting}
-// Yield strings, receive commands
+// Yield ints, receive commands
 enum Command { Add(int), Sub(int), Mul(int) }
 
 auto calc = coroutine() -> int receives Command {
@@ -576,7 +600,7 @@ auto calc = coroutine() -> int receives Command {
 };
 
 send(calc, Command::Add(42));
-int result = resume(calc);  // result = 42
+int result = resume(calc).Value;  // result = 42
 \end{lstlisting}
 
 \textbf{Important}: The \texttt{send()} and \texttt{recv()} functions require the coroutine to be declared with a \texttt{receives} clause.
@@ -603,13 +627,13 @@ auto adder = coroutine() -> int receives int {
 };
 
 send(adder, 10);
-int r1 = resume(adder);  // r1 = 10
+int r1 = resume(adder).Value;  // r1 = 10
 
 send(adder, 20);
-int r2 = resume(adder);  // r2 = 30
+int r2 = resume(adder).Value;  // r2 = 30
 
 send(adder, 12);
-int r3 = resume(adder);  // r3 = 42
+int r3 = resume(adder).Value;  // r3 = 42
 \end{lstlisting}
 
 \subsection{Inline Coroutine Literals}
@@ -652,9 +676,11 @@ A captured value of an owning type is a copy the coroutine owns, made through th
 \toprule
 \textbf{Intrinsic} & \textbf{Description} \\
 \midrule
-\texttt{resume(coro)} & Resume execution, returns yielded value \\
+\texttt{resume(coro)} & Resume execution, returns an \texttt{ExecutableResult<T>} (\texttt{.Value} holds the yielded value) \\
+\texttt{status(coro)} & The state as an \texttt{int}: 0 created, 1 running, 2 suspended, 3 dead \\
 \texttt{dead(coro)} & Returns true if coroutine has completed \\
 \texttt{suspended(coro)} & Returns true if coroutine is suspended at a yield \\
+\texttt{running(coro)} & Returns true if coroutine is currently executing \\
 \texttt{send(coro, value)} & Send value into coroutine (requires \texttt{receives} clause) \\
 \texttt{recv()} & Receive value sent by caller (requires \texttt{receives} clause) \\
 \bottomrule
@@ -664,7 +690,7 @@ A captured value of an owning type is a copy the coroutine owns, made through th
 
 \subsection{Coroutine Cleanup}
 
-A coroutine handle can leave scope while the body is still parked at a \texttt{yield} --- iteration aborted early, an exception unwound past it, the handle's owner went out of scope. The runtime guarantees that whatever the body owned at the parked-at point has its destructor run before the coroutine's fiber stack is reclaimed. Heap-owning locals (arrays, strings, hashmaps) and owned struct handles are cleaned up automatically; the user does not need to drain the coroutine to its natural completion.
+A coroutine handle can leave scope while the body is still parked at a \texttt{yield}: iteration was aborted early, or the handle's owner went out of scope. The runtime guarantees that whatever the body owned at the parked-at point has its destructor run before the coroutine's fiber stack is reclaimed. Heap-owning locals (arrays, strings, hashmaps) and owned struct handles are cleaned up automatically; the user does not need to drain the coroutine to its natural completion.
 
 \begin{lstlisting}
 function take_first() -> int {
@@ -709,7 +735,7 @@ coroutine range(int start, int end) -> int {
 auto g = range(1, 4);
 int val;
 while (try_get(resume(g).Value, &val)) {
-    print(val);
+    print(val, " ");
 }
 // Output: 1 2 3
 \end{lstlisting}
@@ -721,15 +747,15 @@ The for-loop resumes until \texttt{Done} and binds each yielded value:
 \begin{lstlisting}
 // Iterate directly over the coroutine
 for range(1, 10): val {
-    print(val);
+    print(val, " ");
 }
 // Output: 1 2 3 4 5 6 7 8 9
 
 // With index binding
 for range(100, 105): val, idx {
-    print(idx, val);
+    print(`{idx} {val}`);
 }
-// Output: 0 100, 1 101, 2 102, 3 103, 4 104
+// Output, one pair per line: 0 100, 1 101, 2 102, 3 103, 4 104
 \end{lstlisting}
 
 A coroutine that also declares \texttt{receives} may be iterated too. It is
@@ -751,7 +777,7 @@ coroutine fibonacci(int limit) -> int {
 }
 
 for fibonacci(100): fib {
-    print(fib);
+    print(fib, " ");
 }
 // Output: 0 1 1 2 3 5 8 13 21 34 55 89
 \end{lstlisting}
@@ -761,6 +787,8 @@ walk needs no hand-maintained worklist. The recursion is expressed by
 iterating a nested instance and re-yielding:
 
 \begin{lstlisting}
+struct Node { Node* left; Node* right; int value; }
+
 coroutine inorder(Node* n) -> int {
     if (n !=@ null) {
         for inorder(n.left): v { yield v; }
@@ -828,7 +856,7 @@ Use \texttt{spawn()} to create an actor instance:
 \begin{lstlisting}
 actor worker(int id) receives int {
     int msg = receive();
-    print("Worker ", id, " received: ", msg);
+    print(`Worker {id} received: {msg}`);
 }
 
 function main() -> int {
@@ -838,6 +866,8 @@ function main() -> int {
     send(w1, 100);
     send(w2, 200);
 
+    wait_for_actor(w1, -1);
+    wait_for_actor(w2, -1);
     return 0;
 }
 \end{lstlisting}
@@ -877,7 +907,7 @@ actor accumulator() receives int {
     while (true) {
         int msg = receive();   // Block until message arrives
         sum = sum + msg;
-        print("Sum: ", sum);
+        print(`Sum: {sum}`);
     }
 }
 
@@ -888,6 +918,7 @@ function main() -> int {
     send(acc, 20);
     send(acc, 12);
 
+    sleep_ms(200);    // Give the actor time to print before main returns
     return 0;
 }
 \end{lstlisting}
@@ -960,6 +991,7 @@ function main() -> int {
     }
 
     send(a, 42);
+    wait_for_actor(a, -1);    // Block until it has processed the message and died
 
     if (!alive(a)) {
         print("Actor has terminated");
@@ -1003,7 +1035,7 @@ actor multiplier(int factor) receives int {
         if (value < 0) {
             return;  // Negative value signals shutdown
         }
-        print(value, " * ", factor, " = ", value * factor);
+        print(`{value} * {factor} = {value * factor}`);
     }
 }
 
@@ -1018,6 +1050,8 @@ function main() -> int {
     send(m2, -1);    // Shutdown m2
     send(m10, -1);   // Shutdown m10
 
+    wait_for_actor(m2, -1);
+    wait_for_actor(m10, -1);
     return 0;
 }
 \end{lstlisting}
@@ -1056,7 +1090,7 @@ actor busyWorker() {
 \texttt{kill(actor)} & Force-terminate the actor before it returns naturally \\
 \texttt{wait\_for\_actor(actor, tmo\_ms)} & Block until actor dies or timeout; \texttt{tmo\_ms$<$0} waits forever \\
 \texttt{actor\_exit\_reason(actor)} & Returns the \texttt{ExitReason} the actor died with (\texttt{Unknown} if still alive) \\
-\texttt{monitor(target, closure)} & Install a death notification, returns an \texttt{i64} ref. The closure has signature \texttt{closure(i64 ref, ExitReason, string) -> void} and is invoked on \texttt{target}'s death; it \emph{sends the message itself} (see below) \\
+\texttt{monitor(target, closure)} & Install a death notification, returns an \texttt{i64} ref. The closure has signature \texttt{closure(i64 ref, ExitReason, char*, size\_t) -> void} (the reference, the reason, and the exit message as a pointer and a length) and is invoked on \texttt{target}'s death; it \emph{sends the message itself} (see below) \\
 \texttt{monitor\_by\_id(id, closure)} & As \texttt{monitor}, taking a raw actor id rather than a handle \\
 \texttt{demonitor(target, ref)} & Remove a previously installed monitor (idempotent), returns \texttt{bool} \\
 \texttt{clone(value)} & Deep copy a value (use before send to retain a copy) \\
@@ -1073,14 +1107,14 @@ These are not built-in keywords --- when an actor type is registered, the runtim
 actor watcher() receives Msg {
     actor<worker>* w = spawn(worker);
     actor<watcher>* me = self();
-    i64 ref = monitor(w, closure(i64 r, ExitReason er, string msg) -> void {
+    i64 ref = monitor(w, closure(i64 r, ExitReason er, char* msg, size_t n) -> void {
         send(me, Msg::Down(r));
     });
     Msg m = receive();      // arrives when `w` dies
 }
 \end{lstlisting}
 
-The consequence is worth stating plainly: \emph{nothing checks that the closure sends the watcher's own message type, or that it sends at all}. A monitor whose closure forgets to send installs cleanly and then silently never notifies. This is a deliberate simplification over the originally planned form, in which the closure returned the watcher's message type \texttt{M} and the runtime performed the send, making the type correct by construction.
+The consequence is worth stating plainly: \emph{nothing checks that the closure sends the watcher's own message type, or that it sends at all}. A monitor whose closure forgets to send installs cleanly and then silently never notifies.
 
 \subsection{Crash Recovery and Exit Reasons}
 
@@ -1091,16 +1125,17 @@ enum ExitReason : u8 {
     Unknown,        // Still alive, or never spawned
     Normal,         // Body returned naturally
     Killed,         // Explicit kill() by another actor
-    Exception,      // Body threw (any C++ exception, wrong-variant, etc.)
+    Exception,      // Body faulted (null dereference, wrong-variant access, etc.)
     StackOverflow,  // Body exhausted its fiber stack
 }
 \end{lstlisting}
 
-Every death path stamps a reason: natural completion stamps \texttt{Normal}, \texttt{kill(handle)} stamps \texttt{Killed}, hardware faults / C++ throws on the fiber stamp \texttt{Exception}, and a fault inside the fiber's guard page (or a proactive depth check at loop heads) stamps \texttt{StackOverflow}. The reason is preserved in a graveyard map after the actor's storage is reclaimed, so a query racing with cleanup still gets the right answer.
+Every death path stamps a reason: natural completion stamps \texttt{Normal}, \texttt{kill(handle)} stamps \texttt{Killed}, hardware faults and runtime failures on the fiber stamp \texttt{Exception}, and a fault inside the fiber's guard page (or a proactive depth check at loop heads) stamps \texttt{StackOverflow}. The reason is preserved in a graveyard map after the actor's storage is reclaimed, so a query racing with cleanup still gets the right answer.
 
 \begin{lstlisting}
 actor failing() {
-    int[] arr = []; arr[0];   // out-of-bounds throws
+    int* p = null;
+    print(*p);                // null dereference faults
 }
 
 function main() -> int {
@@ -1114,25 +1149,29 @@ function main() -> int {
 }
 \end{lstlisting}
 
+Array indexing is not checked by default, so an out-of-range \texttt{arr[i]} is undefined
+behaviour rather than a crash the runtime reports; compiling with \texttt{-{}-define=ARRAY\_CHECKED}
+makes \texttt{[]}, \texttt{pop} and \texttt{erase} check their bounds (a violation panics), and \texttt{at()} always does.
+
 \textbf{Resource cleanup on crash.} When an actor body crashes mid-execution, every owned local it had constructed up to that point gets its destructor run --- arrays, strings, hashmaps, owned struct handles, captured closures, captured coroutines. The runtime wires this up by inserting cleanup checkpoints after every owned-resource allocation in the body; on crash, the worker walks the live-set at the parked-at checkpoint and invokes per-slot destructors. From a user perspective: \emph{a crashed actor leaks no more memory than a normal-return actor}, and the supervisor sees \texttt{ExitReason::Exception}.
 
 \textbf{Coroutines inside actors.} If an actor spawns a coroutine and the coroutine body crashes, the entire actor dies with \texttt{ExitReason::Exception} (Phorm has no try/catch, so the actor cannot recover). The runtime cleans up the coroutine's locals and fiber stack, then the actor's locals (including the coroutine handle), then the actor's fiber stack. This is the Erlang ``linked process'' pattern: the worker thread keeps running, the actor and its child coroutine both die cleanly, and a monitoring actor sees the exit.
 
-\textbf{Standalone coroutine crashes.} A coroutine resumed from a non-actor context (\textit{e.g.} \texttt{main}) has no recovery target. If its body throws, the process terminates --- the OS reclaims everything. There is no language-level recovery for this case because Phorm has no \texttt{try}/\texttt{catch}.
+\textbf{Standalone coroutine crashes.} A coroutine resumed from a non-actor context (\textit{e.g.} \texttt{main}) has no recovery target. If its body faults, the process terminates, and the OS reclaims everything. There is no language-level recovery for this case because Phorm has no \texttt{try}/\texttt{catch}.
 
 \subsection{Runtime Implementation}
 
 The actor runtime provides M:N scheduling (many actors on few OS threads):
 
 \begin{itemize}
-    \item \textbf{Multi-worker}: Configurable worker thread pool (\texttt{PHORM\_WORKERS} env var; default \texttt{hardware\_concurrency}). Each worker drains its sharded run queue, then polls IOCP directly --- no separate I/O thread.
+    \item \textbf{Multi-worker}: Configurable worker thread pool (\texttt{PHORM\_WORKERS} env var; default half of \texttt{hardware\_concurrency}). Each worker drains its sharded run queue, then polls IOCP directly (there is no separate I/O thread).
     \item \textbf{Sharded run queue}: One run-queue shard per worker, 64-byte aligned so producer writes on one shard don't ping-pong cachelines with another worker's consumer reads. Producers round-robin across shards via an atomic counter; consumers scan outward from their home shard.
     \item \textbf{Sharded actor map}: The \texttt{RuntimeActor*} $\rightarrow$ owning-pointer map is a \texttt{ShardedMap} --- \texttt{spawn} inserts into one shard, worker cleanup erases from the shard the actor hashes to. Cross-actor cleanup on different shards runs in parallel.
     \item \textbf{JIT fiber-stack pool}: Per-size-class Treiber stack (lock-free LIFO) for JIT-mode actor/coroutine stacks. First allocation mints pages via \texttt{VirtualAlloc+VirtualProtect} (with a guard page); subsequent allocations are a lock-free pop. Configurable via \texttt{PHORM\_ACTOR\_STACK\_KB} (default 16, range 4--1024, rounded up to next power of 2).
     \item \textbf{CAS state machine}: Atomic compare-and-swap transitions prevent two workers from running the same actor simultaneously.
     \item \textbf{Transparent async I/O}: \texttt{accept()}, \texttt{io\_read()}, \texttt{io\_write()}, \texttt{connect()} automatically yield actors and resume on I/O completion.
     \item \textbf{Cooperative preemption}: Compiler-inserted checks at loop headers yield long-running actors back to the scheduler.
-    \item \textbf{Platform I/O}: IOCP on Windows, epoll planned for Linux. \texttt{TCP\_NODELAY} set on all accepted sockets.
+    \item \textbf{Platform I/O}: IOCP on Windows, epoll on Linux. \texttt{TCP\_NODELAY} set on all accepted sockets.
     \item \textbf{Coalesced scheduling wakeups}: \texttt{scheduleActor} only posts a sentinel IOCP completion (\texttt{PostQueuedCompletionStatus}) when a worker is actually parked. A four-level fast path --- (1) skip if the target shard was already non-empty, (2) skip if \texttt{parkedWorkers\_ == 0}, (3) dedupe duplicate producers against a \texttt{wakePending\_} flag, (4) otherwise post --- combined with a spin-before-park in the worker (brief \texttt{\_mm\_pause} loop on lock-free per-shard size hints) turns what would be tens of thousands of syscalls per spawn burst into a handful. At sustained 500\,k spawns/sec the syscall count drops from $\sim$10\,000 to $\sim$100.
     \item \textbf{Event-driven \texttt{wait\_for\_actor}}: Waiters block on a condition variable that worker cleanup notifies on actor death --- no polling, no \texttt{sleep\_ms} tax.
     \item \textbf{High-resolution \texttt{sleep\_ms}}: Uses Windows waitable timers with the high-resolution flag (Win10 1803+) for ${\sim}1$~ms precision without bumping the system-wide timer period.
@@ -1206,8 +1245,8 @@ actor receiver() receives int[] {
 function main() -> int {
     actor<receiver>* a = spawn(receiver);
     int[] data = [1, 2, 3];
-    send(a, data);        // ERROR: send takes its 'int[]' argument:
-                          //   write move(data) or clone(data)
+    send(a, data);        // ERROR: send takes its 'Array<int>' argument: write
+                          //   move(data) to give it up, or clone(data) to pass a copy
     send(a, move(data));  // Ownership transfers to actor
     // int x = data[0];   // ERROR: Use of moved variable 'data'
     return 0;
@@ -1249,21 +1288,21 @@ struct Buffer {
     u8* data;
 };
 function Buffer(int n) -> Buffer {
-    Buffer r; r.data = alloc(size_t(n)); return r;
+    Buffer r; r.data =@ alloc(n); return r;
 }
-function Buffer(Buffer&& src) -> Buffer {   // Move ctor -- preferred.
-    Buffer r; r.data = src.data;
-    src.data = null;
+function Buffer(Buffer&& src) -> Buffer {   // Move ctor, preferred.
+    Buffer r; r.data =@ src.data;           // =@ rebinds the u8* field
+    src.data =@ null;
     return r;
 }
 destructor Buffer {
-    if (this.data !=@ null) { free(this.data); this.data = null; }
+    if (this.data !=@ null) { free(this.data); this.data =@ null; }
 }
 
 actor worker(Buffer b) { /* owns b */ }
 
 function main() -> int {
-    Buffer b = Buffer(1024);
+    Buffer b = 1024;
     actor<worker>* a = spawn(worker, move(b));  // Calls Buffer's move ctor,
                                                  // b.data becomes null, no double-free.
     wait_for_actor(a, -1);
@@ -1277,7 +1316,6 @@ function main() -> int {
     \item No selective receive (pattern matching on messages)
     \item No actor \emph{linking} (\texttt{link} / \texttt{trap\_exit}), so no supervision trees. Monitoring exists --- see \texttt{monitor} / \texttt{demonitor} above --- but it is one-directional and does not propagate death
     \item No distributed actors (cross-process/cross-machine)
-    \item No HTTP keep-alive (each request creates a new connection)
 \end{itemize}
 
 \section{Async I/O with Actors}
@@ -1292,7 +1330,7 @@ This follows the Erlang/Go model: each worker thread IS an event loop, polling I
 The I/O backend uses platform-specific APIs for maximum performance:
 \begin{itemize}
     \item \textbf{Windows}: I/O Completion Ports (IOCP)
-    \item \textbf{Linux}: epoll (planned)
+    \item \textbf{Linux}: epoll
 \end{itemize}
 
 \subsection{Actor Echo Server Example}
@@ -1301,33 +1339,19 @@ Actors write synchronous-looking code. The runtime transparently converts I/O ca
 
 \begin{lstlisting}
 actor clientHandler(int clientSock) {
-    char[] readBuffer;
-    reserve(readBuffer, 1024);
-    char[] lineBuffer;
-    reserve(lineBuffer, 1024);
+    u8<1024> buf;
+    Socket s = Socket::handle(clientSock);
 
     while (true) {
         // Yields actor until data arrives
-        SocketRW rd = io_read(Socket::handle(clientSock),
-                              readBuffer, 1024);
-        if (rd.tag == SocketRW::error) { break; }
+        SocketRW rd = io_read(s, &buf[0], 1024);
+        if (rd.tag != SocketRW::bytes) { break; }
         if (rd.bytes <= 0) { break; }
 
-        // Buffer until newline, then echo
-        int i = 0;
-        while (i < rd.bytes) {
-            char c = readBuffer[i];
-            push(lineBuffer, c);
-            if (c == '\n') {
-                // Yields actor until write completes
-                io_write(Socket::handle(clientSock),
-                         lineBuffer, int(len(lineBuffer)));
-                clear(lineBuffer);
-            }
-            i = i + 1;
-        }
+        // Yields actor until write completes
+        io_write_all(s, &buf[0], rd.bytes);
     }
-    close_socket(Socket::handle(clientSock));
+    close_socket(s);
 }
 
 actor acceptor(int listenSock) {
@@ -1344,7 +1368,7 @@ function main() -> int {
     Socket s = listen(9999);
     if (s.tag == Socket::error) { return 1; }
     actor<acceptor>* a = spawn(acceptor, s.handle);
-    while (alive(a)) { Sleep(10); }
+    while (alive(a)) { sleep_ms(10); }
     return 0;
 }
 \end{lstlisting}
@@ -1354,10 +1378,11 @@ function main() -> int {
 For non-actor code, manual async I/O is available via \texttt{io\_accept\_async}, \texttt{io\_read\_async}, \texttt{io\_write\_async}, and \texttt{io\_poll}:
 
 \begin{lstlisting}
+Socket listenSock = listen(9999);
 io_accept_async(listenSock);
 IoCompletion[] comps = io_poll(5000);
-if (comps[size_t(0)].tag == IoCompletion::Accept) {
-    int clientSock = comps[size_t(0)].Accept;
+if (len(comps) > 0 && comps[0].tag == IoCompletion::Accept) {
+    int clientSock = comps[0].Accept;
     // ...
 }
 \end{lstlisting}
@@ -1372,7 +1397,7 @@ struct IoRWResult {
     int bytesTransferred; // Bytes read/written
 }
 
-enum IoCompletion {
+enum IoCompletion : u8 {
     Accept(int),          // New client socket handle
     AcceptError,          // Accept failed
     Read(IoRWResult),     // Read succeeded
@@ -1408,10 +1433,12 @@ enum IoCompletion {
 \section{Structured Data Parallelism}
 \label{sec:parallel}
 
-The \texttt{parallel()} intrinsic dispatches a closure body across a per-core thread pool for CPU-bound parallelism. Each worker thread pulls work items dynamically via an atomic counter --- no pre-computed chunks.
+The \texttt{parallel()} function, from the \texttt{thread} module (\texttt{import thread;}, which \texttt{std} does not include), runs a closure body for each index in $[0, \mathit{count})$ for CPU-bound parallelism. Each call spawns OS threads, and every thread, the caller included, pulls work items dynamically from an atomic counter, so there are no pre-computed chunks. A call uses \texttt{thread\_count()} participants (the hardware threads) and at most 17: the caller and up to 16 spawned threads. \texttt{parallel(count, workers, body)} sets the number of participants itself. A \texttt{count} of 1 runs the body on the calling thread.
 
 \begin{lstlisting}
-// Disjoint buffer writes -- each index written by exactly one thread
+import thread;
+
+// Disjoint buffer writes: each index written by exactly one thread
 int<1000> results;
 int* rp = &results[0];
 parallel(1000, closure(i64 i) -> void {
@@ -1420,14 +1447,12 @@ parallel(1000, closure(i64 i) -> void {
 });
 \end{lstlisting}
 
-For small inputs (\texttt{< 64} items), execution falls back to sequential on the calling thread. The calling thread participates in parallel work alongside the pool.
-
 \subsection{parallel\_reduce}
 
-Provided by the \texttt{algorithm} module. Splits an array into chunks, reduces each in parallel, then combines partial results sequentially.
+Provided by the \texttt{thread} module. Splits an array into chunks, reduces each in parallel, then combines partial results sequentially.
 
 \begin{lstlisting}
-import algorithm;
+import thread;
 int sum = parallel_reduce(data, 0,
     lambda(int a, int b) -> int { return a + b; });
 \end{lstlisting}
@@ -1438,17 +1463,19 @@ Fully generic: \texttt{parallel\_reduce<T, F>(T[] arr, T init, F combine) -> T}.
 
 Evaluates a predicate in parallel, then compacts matching elements sequentially.
 
+Provided by the \texttt{thread} module.
+
 \begin{lstlisting}
-import algorithm;
+import thread;
 int[] evens = parallel_filter(data,
     lambda(int x) -> bool { return x \% 2 == 0; });
 \end{lstlisting}
 
-\subsection{Environment Variables}
+\subsection{Thread Count}
 
-\begin{itemize}
-    \item \texttt{PHORM\_PARALLEL\_THREADS} --- override thread count (default: one per core minus one for the calling thread)
-\end{itemize}
+\texttt{parallel()} takes its participant count from \texttt{thread\_count()}, or from the
+\texttt{workers} argument of the three-argument form. \texttt{PHORM\_PARALLEL\_THREADS}
+does not affect it: that variable sizes the compiler's own compile pool.
 
 \section{Performance Features}
 
@@ -1599,7 +1626,7 @@ Phorm targets 64-bit platforms:
 
 \begin{itemize}
     \item Pointers are 64-bit addresses
-    \item \texttt{int} matches C's \texttt{int} size (platform-dependent)
+    \item \texttt{int} is 32 bits, as C's \texttt{int} is on the supported platforms
     \item Fixed-size types available (i8, i16, i32, i64, u8, u16, u32, u64)
 \end{itemize}
 
@@ -1633,7 +1660,9 @@ Structs are aligned for optimal performance:
 \begin{itemize}
     \item Fields aligned to their natural boundaries
     \item Padding inserted as needed
-    \item Total struct size aligned to 8 bytes
+    \item Total struct size is a multiple of its largest field alignment
+          (\texttt{struct \{ i64 a; u8 b; \}} is 16 bytes, \texttt{struct \{ int a; u8 b; \}}
+          is 8, \texttt{struct \{ u8 a; u8 b; \}} is 2)
 \end{itemize}
 
 \section{C Interoperability (FFI)}
@@ -1649,11 +1678,14 @@ an ordinary identifier:
 
 \begin{lstlisting}
 #from "msvcrt.dll" {
-    extern function abs(int x) -> int;
+    extern function abs(int x) -> int as c_abs;
 }
 
-int result = abs(-42);  // Calls C abs() function
+int result = c_abs(-42);  // Calls C abs() function
 \end{lstlisting}
+
+The optional \texttt{as} name gives the C function a different Phorm name, which avoids a clash
+with a Phorm function of the same name (\texttt{std} defines its own \texttt{abs}).
 
 \subsection{Implementation Details}
 
@@ -1713,11 +1745,11 @@ Extern functions integrate with Phorm's function pointer system:
 
 \begin{lstlisting}
 #from "msvcrt.dll" {
-    extern function abs(int x) -> int;
+    extern function abs(int x) -> int as c_abs;
 }
 
 // An extern function is a value by its name
-auto fp = abs;
+auto fp = c_abs;
 
 // Pass to higher-order function
 function apply(function_ptr(int)->int fn, int val) -> int {
@@ -1737,8 +1769,44 @@ FFI errors are reported at runtime:
 \begin{itemize}
     \item \textbf{Library not found}: Runtime error with library path
     \item \textbf{Symbol not found}: Runtime error with function name
-    \item \textbf{CIF preparation failure}: Runtime error (type mismatch)
 \end{itemize}
+
+\subsection{Variadic Functions}
+
+An extern may end its parameter list with \texttt{...}, which makes the call follow the C
+variadic convention (a floating-point argument is passed in an integer register as well). The
+call passes exactly the declared parameters, so a variadic C function used with several
+argument shapes gets one declaration per shape, each under its own name with \texttt{as}:
+
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function sprintf(char* buf, char* fmt, int a, ...) -> int as sprintf_int;
+    extern function sprintf(char* buf, char* fmt, double a, ...) -> int as sprintf_double;
+}
+
+char<64> buf;
+sprintf_int(&buf[0], "n=%d", 7);
+sprintf_double(&buf[0], "x=%.2f", 2.5);
+\end{lstlisting}
+
+\subsection{Callbacks}
+
+\texttt{c\_callback(f)} turns a function pointer into the address of native code a C function
+can call (\texttt{u8*}), so a Phorm function can be passed where C expects a function pointer.
+Its argument is a value of a \texttt{function\_ptr} type:
+
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function qsort(int* base, size_t n, size_t size, u8* cmp) -> void;
+}
+
+function cmp(const int* a, const int* b) -> int { return *a - *b; }
+
+int<4> xs;
+xs[0] = 3; xs[1] = 1; xs[2] = 4; xs[3] = 2;
+function_ptr(const int*, const int*) -> int f = cmp;
+qsort(&xs[0], 4, 4, c_callback(f));        // xs is now 1 2 3 4
+\end{lstlisting}
 
 \subsection{Limitations}
 
@@ -1746,8 +1814,6 @@ Current FFI limitations:
 
 \begin{itemize}
     \item Windows (\texttt{LoadLibraryA}) and Linux (\texttt{dlopen}); Mac is untested
-    \item No variadic function support
-    \item No callback support (passing Phorm functions to C)
 \end{itemize}
 
 \subsection{Best Practices}
@@ -2028,14 +2094,13 @@ caller layout), shim is the right choice.
 The following are rejected at type-check with a diagnostic :
 
 \begin{itemize}
-    \item \textbf{Calls into Phorm code} from inside the block. Blocks
-    are opaque leaf sequences ; helper calls belong at the Phorm level,
-    with the \texttt{\#asm} block split across the call point.
-    \item \textbf{Stack pointer / frame pointer writes} (\texttt{SUB
-    rsp, N}, \texttt{PUSH}, \texttt{POP}, direct \texttt{MOV} to
-    \texttt{rsp} / \texttt{rbp}). These invalidate the SEH unwind
-    invariants covering the block's RIP range. Use \texttt{local} for
-    stack scratch instead.
+    \item \textbf{Writes to the stack pointer} (\texttt{SUB rsp, N},
+    \texttt{MOV rsp, \ldots}, an \texttt{in} or \texttt{out} naming
+    \texttt{rsp}), and, at \texttt{-O0}, writes to the frame pointer
+    \texttt{rbp}. These invalidate the SEH unwind invariants covering the
+    block's RIP range. Use \texttt{local} for stack scratch instead.
+    \texttt{rbp} is an ordinary register at \texttt{-O1} and \texttt{-O2},
+    where the frame pointer is omitted.
     \item \textbf{Non-x86-64 targets.} \texttt{\#asm} is x86-64 only.
 \end{itemize}
 
@@ -2122,12 +2187,12 @@ function sum_first_n(int* arr, int n) -> int {
         XOR eax, eax;
         MOV dword [i], 0;
       top:
-        MOV r8d, dword [i];
+        MOV r8d, [i];
         CMP r8d, edx;
         JGE done;
-        ADD eax, dword [rcx + r8*4];
+        ADD eax, [rcx + r8*4];
         INC r8d;
-        MOV dword [i], r8d;
+        MOV [i], r8d;
         JMP top;
       done:
     }
@@ -2137,6 +2202,11 @@ function sum_first_n(int* arr, int n) -> int {
 
 The loop counter lives in a \texttt{local i32} slot ; the array elements
 are read through the memory-operand form \texttt{[rcx + r8*4]}.
+
+A memory operand carries a size prefix (\texttt{byte}, \texttt{word},
+\texttt{dword} or \texttt{qword}) exactly when nothing else fixes the width:
+\texttt{MOV dword [i], 0} stores an immediate to memory and needs it, while
+\texttt{MOV r8d, [i]} takes its width from the register and rejects a prefix.
 
 \subsection{Diagnostics}
 
@@ -2159,10 +2229,14 @@ Every \texttt{\#asm} construct is validated at type-check :
     dangling \texttt{[name]} reference.
     \item \texttt{pin} mode : two \texttt{in()}s or two \texttt{out()}s
     naming the same physical register with distinct value expressions.
-    \item Write to \texttt{rsp} or \texttt{rbp}, or emission of
-    \texttt{CALL} / \texttt{RET} inside the body -- the SEH unwind
-    invariants.
+    \item Write to \texttt{rsp}, or to \texttt{rbp} at \texttt{-O0} -- the
+    SEH unwind invariants.
 \end{itemize}
+
+A block is a leaf sequence: it must leave \texttt{rsp} as it found it, and
+the compiler does not check a \texttt{CALL} or \texttt{RET} in the body, so a
+helper call belongs at the Phorm level, with the \texttt{\#asm} block split
+across the call point.
 
 Constraint-side value expressions go through the same type-checker as
 Phorm code, so a bad conversion or an undeclared identifier surfaces
@@ -2247,7 +2321,7 @@ A module is a Phorm source file that exports symbols. The module name is derived
 from the filename (without extension):
 
 \begin{lstlisting}
-// math.phorm - A math library module
+// cmath.phorm - A module wrapping C math functions
 
 // Import C math functions
 #from "msvcrt.dll" {
@@ -2299,10 +2373,10 @@ correctly at import time. Only the public API needs \texttt{export}.
 Compile a module to a binary \texttt{.pmod} file using the \texttt{-c} flag:
 
 \begin{verbatim}
-phorm -c math.phorm
+phorm -c cmath.phorm
 \end{verbatim}
 
-This produces \texttt{math.pmod} containing:
+This produces \texttt{cmath.pmod} containing:
 \begin{itemize}
     \item Type information for exported structs, enums, and container types
     \item Global variable data (the module's own read-only and initialized mutable data; dependency data is not embedded)
@@ -2316,20 +2390,21 @@ This produces \texttt{math.pmod} containing:
 Use the \texttt{import} statement to load a compiled module:
 
 \begin{lstlisting}
-import math;
+import std;
+import cmath;
 
 function main() -> int {
     // Access exports with module-qualified names
-    double x = math.sin(math.PI / 4.0);
-    double y = math.sqrt(2.0);
+    double x = cmath.sin(cmath.PI / 4.0);
+    double y = cmath.sqrt(2.0);
 
-    print("sin(PI/4) = ", x);
-    print("sqrt(2) = ", y);
-    print("SQRT2 = ", math.SQRT2);
+    print(`sin(PI/4) = {x}`);
+    print(`sqrt(2) = {y}`);
+    print(`SQRT2 = {cmath.SQRT2}`);
 
     // Call exported functions
-    int sum = math.add(3, 4);
-    print("3 + 4 = ", sum);
+    int sum = cmath.add(3, 4);
+    print(`3 + 4 = {sum}`);
 
     return 0;
 }
@@ -2340,12 +2415,13 @@ function main() -> int {
 Use the \texttt{as} keyword to create a shorter alias for a module:
 
 \begin{lstlisting}
-import test_constants as tc;
+import std;
+import cmath as tc;
 
 function main() -> int {
     // Access via alias instead of full module name
-    print(`PI = {tc.PI}\n`);
-    print(`add(3, 4) = {tc.add(3, 4)}\n`);
+    print(`PI = {tc.PI}`);
+    print(`add(3, 4) = {tc.add(3, 4)}`);
     return 0;
 }
 \end{lstlisting}
@@ -2398,16 +2474,16 @@ appear in the import preamble to conditionally select imports.
 
 \begin{lstlisting}
 // geometry.phorm
-import math;
+import cmath;
 
 export function circle_area(double radius) -> double {
-    return math.PI * radius * radius;
+    return cmath.PI * radius * radius;
 }
 
 export function distance(double x1, double y1, double x2, double y2) -> double {
     double dx = x2 - x1;
     double dy = y2 - y1;
-    return math.sqrt(dx * dx + dy * dy);
+    return cmath.sqrt(dx * dx + dy * dy);
 }
 \end{lstlisting}
 
@@ -2435,12 +2511,7 @@ all imports (by scanning \texttt{.pmod} headers), topologically sorts it
 module~C changes, module~B (which depends on~C) is recompiled next, then
 module~A (which depends on~B) is recompiled last.
 
-\begin{verbatim}
-$ phorm script.phorm
-Auto-compiling parsing.phorm (source changed)...
-Auto-compiling http_proto.phorm (dependency changed)...
-Auto-compiling webserver.phorm (dependency changed)...
-\end{verbatim}
+The recompilation is silent: a run prints nothing about the modules it rebuilt.
 
 If the source file is not available (e.g., the \texttt{.pmod} was distributed
 without source), the existing module is used as-is.
@@ -2519,7 +2590,7 @@ an import alias, exactly like an exported function. The older shim, an exported
 function-pointer global initialized from a private extern, still works:
 
 \begin{lstlisting}
-// math.phorm
+// cmath.phorm
 #from "msvcrt.dll" {
     extern function sin(double x) -> double as _c_sin;
 }
@@ -2549,6 +2620,7 @@ are fully constructed with correct heap pointers before the importing code acces
 
 \begin{lstlisting}
 // game_data.phorm - Demonstrates various export types
+import std;
 
 export struct Point {
     int x;
@@ -2589,6 +2661,7 @@ export function distance(Point a, Point b) -> double {
 Consumer code:
 
 \begin{lstlisting}
+import std;
 import game_data;
 
 function main() -> int {
@@ -2640,6 +2713,7 @@ export function<T> identity(T x) -> T { return x; }
 
 \begin{lstlisting}
 // main.phorm
+import std;
 import collections;
 
 function main() -> int {
@@ -2689,8 +2763,8 @@ and requires the qualified form:
 import graphics;   // exports Point
 import geometry;   // also exports Point
 
-// Error: Ambiguous type 'Point' found in modules: graphics, geometry.
-//        Use qualified name (e.g., graphics.Point)
+// Error: Ambiguous type 'Point', defined in modules geometry, graphics.
+//        Qualify with '<module>.Point'.
 Point p = Point{1, 2};
 
 // Fix: use qualified name
@@ -2828,8 +2902,11 @@ its name with an import, which would otherwise be ambiguous.
 import datetime;                   // exports struct Time
 struct Time { int ticks; };        // the script's own
 
-.Time t = .Time{5};                // the script's Time, not datetime's
+.Time t = .{ticks: 5};             // the script's Time, not datetime's
 \end{lstlisting}
+
+The braces of a leading-dot literal hold \texttt{name: value} entries, one per field given;
+the order of the fields is free and a field left out keeps its zero value.
 
 \begin{table}[ht]
 \centering

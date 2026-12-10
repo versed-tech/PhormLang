@@ -183,6 +183,11 @@ public:
     // For infinite loop detection in parser
     size_t currentPosition() const { return pos; }
 
+    // An integer literal's text as everything after the lexer reads it (strtoull base 0: decimal,
+    // 0x hex, 0-led octal): a binary `0b101` becomes `0x5`, any other lexeme is itself. The token
+    // keeps the source spelling, for positions and tools.
+    static ISymbol intLiteralText(ISymbol lexeme);
+
 private:
     CompileContext& ctx_;          // owns the registries + segments (threaded through for downstream use)
     CallableRegistry& callables_;  // = ctx_.callables (historical lexing sites)

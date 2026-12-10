@@ -53,15 +53,18 @@ export function getenv_or(const char* name, const char* fallback) -> string {
 
 // Parse an integer from a string. Returns true on success, writes result to *out.
 // Rejects empty strings, non-numeric input, and trailing non-whitespace. #nodiscard: on a
-// failure *out is not written, so a caller that does not look reads whatever it held.
+// failure *out is not written (not even the digits before a bad character: "12x" leaves it
+// alone), so a caller that does not look reads whatever it held.
 export #nodiscard function parse_int(const string s, int* out) -> bool {
     const char* p = data(&s);
     if (p ==@ null || *p == char(0)) { return false; }
     const char* end = null;
-    *out = _c_strtol(p, &end, 10);
+    const int value = _c_strtol(p, &end, 10);
     if (end ==@ p) { return false; }
     while (*end == char(32) || *end == char(9)) { ++@end; }
-    return *end == char(0);
+    if (*end != char(0)) { return false; }
+    *out = value;
+    return true;
 }
 
 // Parse an UNSIGNED integer in `base` (2..36, or 0 to auto-detect a `0x` or
@@ -83,21 +86,26 @@ export function parse_uint(const string s, int base, u64* out) -> bool {
     if (p ==@ null || *p == char(0)) { return false; }
     if (*p == char(45)) { return false; }        // '-'
     const char* end = null;
-    *out = _c_strtoull(p, &end, base);
+    const u64 value = _c_strtoull(p, &end, base);
     if (end ==@ p) { return false; }
     while (*end == char(32) || *end == char(9)) { ++@end; }
-    return *end == char(0);
+    if (*end != char(0)) { return false; }
+    *out = value;
+    return true;
 }
 
-// Parse a float from a string. Returns true on success, writes result to *out.
+// Parse a float from a string. Returns true on success, writes result to *out; on a failure
+// *out is not written, as parse_int.
 export function parse_float(string s, float* out) -> bool {
     char* p = data(&s);
     if (p ==@ null || *p == char(0)) { return false; }
     char* end = null;
-    *out = _c_strtof(p, &end);
+    const float value = _c_strtof(p, &end);
     if (end ==@ p) { return false; }
     while (*end == char(32) || *end == char(9)) { ++@end; }
-    return *end == char(0);
+    if (*end != char(0)) { return false; }
+    *out = value;
+    return true;
 }
 
 // Command-line arguments (Go `os.Args` / Rust `std::env::args` style): args()[0]

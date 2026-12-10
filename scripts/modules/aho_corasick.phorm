@@ -324,7 +324,6 @@ function _ac_next(u32* repr, u32 s, u32 cls) -> u32 {
         }
         s = repr[s + 1];
     }
-    return AC_DEAD;
 }
 
 // The length of the match match-state s reports (a one-transition state never matches).

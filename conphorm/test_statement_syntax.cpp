@@ -1,0 +1,242 @@
+// Statement forms checked at compile time: a loop's `name:` label and what `break name;` /
+// `continue name;` may name, and a comma declaration (`int a = 1, b;`). What they DO at run time
+// is scripts/selftests/loop_labels_selftest.phorm and comma_declarations_selftest.phorm.
+
+#include <transphorm/phorm_runtime.h>
+
+#include <conphorm/catch.hpp>
+#include <conphorm/tools.h>
+
+#include <string>
+
+static std::string diagnosticsOf(const char* source) {
+    Runtime rt;
+    typeCheckProgram(rt, source);
+    return allDiagnostics(rt);
+}
+
+TEST_CASE("Loop labels: a label no enclosing loop has is refused", "[parser][loops]") {
+    const std::string all = diagnosticsOf(R"(
+function main() -> int {
+    for 0..3 : i { break nowhere; }
+    return 0;
+}
+)");
+    CHECK(diagnosticsHave(all, "'break nowhere' names no enclosing loop"));
+}
+
+TEST_CASE("Loop labels: a closure cannot leave a loop around it", "[parser][loops]") {
+    const std::string all = diagnosticsOf(R"(
+function main() -> int {
+    outer: for 0..2 : i {
+        closure() -> void f = closure() -> void { for 0..2 : j { continue outer; } };
+    }
+    return 0;
+}
+)");
+    CHECK(diagnosticsHave(all, "'continue outer' names no enclosing loop"));
+}
+
+TEST_CASE("Loop labels: an unlabeled break inside a closure inside a loop is refused", "[parser][loops]") {
+    const std::string all = diagnosticsOf(R"(
+function main() -> int {
+    for 0..2 : i {
+        closure() -> void f = closure() -> void { break; };
+    }
+    return 0;
+}
+)");
+    CHECK(diagnosticsHave(all, "'break' statement outside loop"));
+}
+
+// `break outer;` from a nested loop leaves the outer `while (true)`, which can therefore complete:
+// the function runs off its end. A walker that let the nested loop own every break missed it.
+TEST_CASE("Loop labels: a labeled break out of an infinite loop needs a return after it", "[parser][loops]") {
+    const std::string all = diagnosticsOf(R"(
+function f(int n) -> int {
+    outer: while (true) { while (true) { if (n > 0) { break outer; } return 1; } }
+}
+function main() -> int { return f(5); }
+)");
+    CHECK(diagnosticsHave(all, "can reach the end of its body without returning"));
+}
+
+TEST_CASE("Loop labels: a label names any enclosing loop, not only the innermost", "[parser][loops]") {
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+function main() -> int {
+    a: while (true) { b: do { c: for (int i = 0; i < 2; ++i) { if (i == 1) { continue b; } break a; } } while (false); }
+    return 0;
+}
+)");
+    CHECK(rt.diag.count() == 0);
+}
+
+TEST_CASE("Comma declarations: declared in order, a later one seeing an earlier one", "[parser][declarations]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+function main() -> int {
+    int a = 2, b = a * 3, c;
+    return a + b + c;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 8);
+}
+
+// print takes anything that has a to_string: a user type with its own, and the primitives the
+// string module renders. The second form ends with the given string instead of a newline.
+TEST_CASE("print: anything with a to_string", "[print]") {
+    Runtime rt;
+    RunResult r = runCaptured(rt, R"(
+import string;
+struct P { int x; int y; }
+function to_string(const P p) -> string { return `({p.x}, {p.y})`; }
+function main() -> int {
+    P p;
+    p.x = 1;
+    p.y = 2;
+    print(p);
+    print(42);
+    print(1.5, "");
+    print(" end");
+    print(true);
+    return 0;
+}
+)", g_testOptLevel);
+    REQUIRE(r.value.has_value());
+    CHECK(r.output == "(1, 2)\n42\n1.5 end\ntrue\n");
+}
+
+// ---- flow warnings (flow_warnings.cpp) ----
+
+// The diagnostics of type-checking `body` after `import std;`, which must have no errors.
+static std::string flowWarningsOf(const char* body) {
+    Runtime rt;
+    typeCheckProgram(rt, (std::string("import std;\n") + body).c_str());
+    REQUIRE(!rt.diag.hasErrors());
+    return allDiagnostics(rt);
+}
+
+TEST_CASE("Flow warnings: a local only some paths assign", "[warnings][flow]") {
+    const std::string all = flowWarningsOf(R"(
+function f(bool c) -> int { int x; if (c) { x = 5; } return x; }
+function last(int[] xs) -> int { int v; for xs : p { if (*p > 2) { v = *p; } } return v; }
+function main() -> int { return 0; }
+)");
+    CHECK(diagnosticsHave(all, "'x' may still be zero here"));
+    CHECK(diagnosticsHave(all, "'v' may still be zero here"));
+}
+
+TEST_CASE("Flow warnings: no warning where every reaching path assigns, or none does", "[warnings][flow]") {
+    const std::string all = flowWarningsOf(R"(
+enum MaybeInt : u8 { None, Some(int) }
+function never() -> int { int x; return x; }
+function both(bool c) -> int { int x; if (c) { x = 1; } else { x = 2; } return x; }
+function counter(int[] xs) -> int { int n; for xs : p { if (*p > 1) { ++n; } } return n; }
+function flag(int[] xs) -> int {
+    int idx;
+    bool found = false;
+    for xs : p, i { if (*p == 3) { idx = int(i); found = true; break; } }
+    if (found) { return idx; }
+    return -1;
+}
+function got(MaybeInt o) -> int { int v; if (try_get(o.Some, &v) && v > 0) { return v; } return 0; }
+function out(int* p) -> void { *p = 1; }
+function escaped(bool c) -> int { int x; if (c) { x = 2; } out(&x); return x; }
+function piecewise(bool c) -> int { int<4> b; if (c) { b[0] = 1; } return b[0]; }
+function main() -> int { return 0; }
+)");
+    CHECK_FALSE(diagnosticsHave(all, "may still be zero"));
+}
+
+TEST_CASE("Flow warnings: a pointer dereferenced where no path assigned it", "[warnings][flow]") {
+    const std::string all = flowWarningsOf(R"(
+function f() -> int { int* p; return *p; }
+function guarded() -> int { int* q; if (q !=@ null) { return *q; } return 0; }
+function main() -> int { return 0; }
+)");
+    CHECK(diagnosticsHave(all, "'p' is null here"));
+    CHECK_FALSE(diagnosticsHave(all, "'q' is null here"));
+}
+
+TEST_CASE("Flow warnings: a statement after one that never completes", "[warnings][flow]") {
+    const std::string all = flowWarningsOf(R"(
+function f() -> int { return 1; print("never"); }
+function g() -> int { while (true) { return 2; } return 3; }
+function h(int n) -> int { outer: while (true) { while (true) { if (n > 0) { break outer; } return 1; } } return 4; }
+function main() -> int { return 0; }
+)");
+    CHECK(diagnosticsHave(all, "unreachable code"));
+    // h's `return 4;` is reached through `break outer;`: one warning each for f and g only.
+    size_t count = 0;
+    for (size_t at = all.find("unreachable code"); at != std::string::npos; at = all.find("unreachable code", at + 1))
+        ++count;
+    CHECK(count == 2);
+}
+
+// An assignment is an expression with its target's value after the store (reference ch04,
+// "Type of the left-hand side"). It made no value at all: `(z = 5) + 1` read a garbage register
+// under the JIT and stopped the interpreter.
+TEST_CASE("Assignment: its value is the target's after the store", "[assignment]") {
+    Runtime rt;
+    RunResult r = runCaptured(rt, R"(
+import string;
+function main() -> int {
+    int z;
+    int w = (z = 5) + 1;
+    int a;
+    int b;
+    a = b = 7;
+    double d;
+    double e = (d = 1.5) * 2.0;
+    int* p = &a;
+    int* q = (p =@ &b);
+    string s;
+    string t = (s = "hi");
+    int c = 3;
+    int g = (c += 4);
+    while ((c = c - 1) > 5) {}
+    print(`{w} {a} {b} {e} {*q} {t} {g} {c}`);
+    return 0;
+}
+)", g_testOptLevel);
+    REQUIRE(r.value.has_value());
+    CHECK(r.output == "6 7 7 3 7 hi 7 5\n");
+}
+
+// A block expression's local shadows an enclosing one of the same name only inside the block.
+// It rebound the enclosing name: after `{ int s = 5; s }` the outer `s` read 5.
+TEST_CASE("Block expression: a local shadows an enclosing one only inside it", "[blockexpr]") {
+    Runtime rt;
+    RunResult r = runCaptured(rt, R"(
+import string;
+function main() -> int {
+    int s = 1;
+    int b = { int s = 5; s };
+    int t = 0;
+    for 0..2 : i { int c = { int t = 5; t }; t += c; }
+    print(`{b} {s} {t}`);
+    return 0;
+}
+)", g_testOptLevel);
+    REQUIRE(r.value.has_value());
+    CHECK(r.output == "5 1 10\n");
+}
+
+// A nested comprehension: the inner one is an argument of the outer's generic push, and takes
+// its type from the parameter the first argument deduces (TypeChecker::deducedSlotType). Its own
+// `__comp_result` shadows the outer's (the block-expression scope above).
+TEST_CASE("Comprehension: nested", "[comprehension]") {
+    Runtime rt;
+    RunResult r = runCaptured(rt, R"(
+import std;
+function main() -> int {
+    int[][] g = [[int(i + j) for 0..3 : j] for 0..3 : i];
+    print(`{len(g)} {len(g[1])} {g[2][1]}`);
+    return 0;
+}
+)", g_testOptLevel);
+    REQUIRE(r.value.has_value());
+    CHECK(r.output == "3 3 3\n");
+}

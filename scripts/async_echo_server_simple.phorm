@@ -64,7 +64,4 @@ function main() -> int {
             ++i;
         }
     }
-
-    close_socket(s);
-    return 0;
 }

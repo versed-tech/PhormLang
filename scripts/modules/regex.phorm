@@ -1960,7 +1960,6 @@ function _nfa_step(Nfa* nfa, int pc, u8 b) -> int {
     string _m;
     _m << "_nfa_step: op " << ins.op << " at pc " << pc << " consumes no byte";
     panic(_m);
-    return -1;
 }
 
 function _nfa_consumes(u8 op) -> bool { return op == OP_CHAR || op == OP_CLASS || op == OP_SPARSE; }
@@ -2740,7 +2739,6 @@ function _rev_node(Hir* src, int idx, Hir* out) -> int {
     string _m;
     _m << "_rev_node: HIR body tag " << u32(b.tag) << " has no reversal";
     panic(_m);
-    return -1;
 }
 
 // The assertion a reversed pattern makes where the original made `kind`: read backward,
@@ -3002,7 +3000,6 @@ function _detect_leading_start_of_line(Hir* h) -> bool {
         }
         return false;
     }
-    return false;
 }
 
 // Post-anchor literal : after `_detect_leading_start_of_line`
@@ -3088,7 +3085,6 @@ function _post_anchor_is_pure_literal(Hir* h) -> bool {
         }
         return true;
     }
-    return false;
 }
 
 // Chain-anchored fast path detector.
@@ -5647,7 +5643,6 @@ function _glushkov_find_start_body(Pnfa* p, char* input, size_t end,
         alive = next;
         --pos;
     }
-    return best_start;
 }
 
 // Glushkov forward scan for unanchored find. Returns the end
@@ -6713,7 +6708,6 @@ function _look_holds(u8 kind, int prev, int next) -> bool {
     string _m;
     _m << "_look_holds: anchor kind " << kind << " is not one the lazy DFA models";
     panic(_m);
-    return false;
 }
 
 // ε-closure over a set of starting PCs: the byte-consuming or terminal pcs reachable
@@ -8356,7 +8350,6 @@ function _dfa_find_end_from_body(LazyDfa* dfa, Nfa* nfa, char* input, size_t inp
         if (_dfa_id_matches(next)) { *out_end = pos; return true; }
         row = int(_dfa_row(next));
     }
-    return false;
 }
 
 // Start-byte filter. Compute which input bytes can
@@ -9464,6 +9457,7 @@ function _apply_lf_hazard(Nfa* nfa, Pnfa* pnfa, LazyDfa* dfa) -> void {
 // rare inner literal whose prefix reverses cleanly, compile the reverse-prefix
 // NFA. Gated on num_groups>0 (the collector is wired into the grouped
 // find_all path).
+const bool _REVERSE_INNER = false;   // off: see _maybe_build_revinner
 function _maybe_build_revinner(Hir* h, Nfa* nfa, RevInner* out) -> void {
     // DISABLED. ReverseInner is correct only when the
     // chosen inner literal cannot be confirmed before an EARLIER overall match --
@@ -9474,8 +9468,8 @@ function _maybe_build_revinner(Hir* h, Nfa* nfa, RevInner* out) -> void {
     // lazy DFA -- which is what actually wins there. Enabling RI unconditionally
     // (as the code below does) is both slower and can give wrong results, so it
     // stays off until such a gate exists. The extraction / reverse-scan /
-    // collector code is kept intact for that.
-    return;
+    // collector code is kept intact (and checked) for that.
+    if (!_REVERSE_INNER) { return; }
     if (nfa.prefilter_enabled || nfa.num_groups <= 0) { return; }
     if (nfa.leftmost_first_hazard) { return; }   // reverse start could differ
     InnerLit il = _extract_inner_literal(h);

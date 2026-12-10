@@ -277,7 +277,6 @@ export function incomparable_mark(string reason) -> string {
     if (reason == "vectorized") { return "v"; }
     if (reason == "undef-overflow") { return "u"; }
     panic(`incomparable_mark: unknown reason '{reason}'`);
-    return "";
 }
 
 // Live CPU turbo ratio via the perf counter (100 == base, >100 == turbo), read

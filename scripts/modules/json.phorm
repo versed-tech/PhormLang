@@ -859,7 +859,6 @@ function _jp_document(JsonParse* jp, JsonCursor* c, JsonValue* out) -> bool {
             }
         }
     }
-    return false;
 }
 
 // =============================================================================

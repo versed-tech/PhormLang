@@ -1,0 +1,38 @@
+// comma_declarations_selftest.phorm -- `int a = 1, b, c = a + 2;`: several declarations of one
+// type in one statement, each with its own initializer or none, declared in order (a later one
+// sees an earlier one), locally, globally, in a switch case, and with `auto` (each name its own
+// type) and `const`.
+import std;
+import testkit;
+
+int g_first = 10, g_second, g_third = 30;
+const int K_ONE = 4, K_TWO = K_ONE * 2;
+int<K_TWO> g_buf;
+
+function main() -> int {
+    expect_checks(9);
+    int fails = 0;
+    int a = 1, b, c = a + 2;
+    fails += ok("locals, in order", a == 1 && b == 0 && c == 3);
+    auto x = 1.5, y = 2;
+    fails += ok("auto: each name its own type", x == 1.5 && y / 4 == 0);   // y an int: 2 / 4 is 0
+    const int m = 3, n = m + 1;
+    fails += eq_i("const", m * 10 + n, 34);
+    string s = "hi", t;
+    fails += ok("a type with a constructor and destructor", s == "hi" && len(t) == 0);
+    fails += ok("globals", g_first == 10 && g_second == 0 && g_third == 30);
+    fails += eq_i("a constant names the one before it", K_TWO, 8);
+    fails += eq_i("and sizes a buffer", int(len(g_buf)), 8);
+    int got = 0;
+    switch (a) {
+        case 1:
+            int p = 5, q = p + 1;
+            got = p * 10 + q;
+        default: {}
+    }
+    fails += eq_i("in a switch case", got, 56);
+    int sum = 0;
+    for 0..2 : i { int u = int(i), v = int(i) * 10; sum += u + v; }
+    fails += eq_i("in a loop body", sum, 11);
+    return fails;
+}

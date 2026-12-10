@@ -1148,6 +1148,18 @@ export function print(const string s) -> void {
     print(data(&s));
 }
 
+// Anything with a to_string prints as its text: `print(42)`, `print(3.5)`, `print(true)`, a user
+// type that defines to_string. Text itself takes the overloads above (exact matches win).
+export function<T> print(const T value) -> void {
+    print(to_string(value));
+}
+
+// The same with the line ending print(text, ending) takes ("" for none).
+export function<T> print(const T value, const char* ending) -> void {
+    const string text = to_string(value);
+    print(data(&text), ending);
+}
+
 // Same shape as print, but writes to stderr — keep this overload
 // alongside print so callers can `eprint(`my interpolated {x}`)`
 // without going through `data(&s)` themselves.
@@ -1788,15 +1800,17 @@ export function to_string_exact(double val) -> string {
 
 // Parse a double from a string, correctly rounded (C's strtod). Returns true on success,
 // writes the result to *out; rejects an empty string, no number, and trailing
-// non-whitespace.
+// non-whitespace, and on a failure does not write *out (os.phorm's parse_int).
 export function parse_double(const string s, double* out) -> bool {
     const char* p = data(&s);
     if (p ==@ null || *p == char(0)) { return false; }
     const char* end = null;
-    *out = _c_strtod(p, &end);
+    const double value = _c_strtod(p, &end);
     if (end ==@ p) { return false; }
     while (*end == char(32) || *end == char(9)) { ++@end; }
-    return *end == char(0);
+    if (*end != char(0)) { return false; }
+    *out = value;
+    return true;
 }
 
 // The fewest significant digits, of 15, 16 and 17, that read back as the same double: for
@@ -2094,12 +2108,20 @@ export function escape_byte(const char* pairs, size_t n, char letter, char* out)
 // generic "no handler registered" it would get with the registration gated out.
 #if (!#defined(NO_STRING_INTERP))
 
-// Cook the recognized backslash escapes in a TEXT run to byte values,
-// matching the bare-backtick lexer. The result is run through
-// escape_cstr for safe embedding in the emitted "..." literal; the
-// normal string lexer re-cooks it, so the round trip is exact.
-// Unrecognized escapes pass through verbatim.
-const char<14> _FSTR_ESCAPES = ['n', '\n', 't', '\t', 'r', '\r', '0', 0, '\\', '\\', '"', '"', '`', '`'];
+// Cook the backslash escapes in a TEXT run to bytes: the escapes a "..." string takes
+// (lexer.cpp readEscape), so a backtick string reads them the same -- `\x41` one byte, `\u{430}`
+// a scalar UTF-8 encoded, `\{` and `\}` braces beside `{{` and `}}`. The scan in the handler
+// below has checked each `\x` and `\u{...}`; an escape it does not know passes through verbatim.
+const char<18> _FSTR_ESCAPES = ['n', '\n', 't', '\t', 'r', '\r', '0', 0, '\\', '\\', '"', '"', '`', '`',
+                                '{', '{', '}', '}'];
+
+// A hex digit's value, or -1.
+function _fstr_hex(char c) -> int {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+}
 
 function _fstr_cook(const string raw) -> string {
     string out;
@@ -2109,6 +2131,19 @@ function _fstr_cook(const string raw) -> string {
     while (i < n) {
         char c = charAt(raw, i);
         char cooked;
+        if (c == '\\' && i + 3 < n && charAt(raw, i + 1) == 'x') {
+            push_back(out, char(_fstr_hex(charAt(raw, i + 2)) * 16 + _fstr_hex(charAt(raw, i + 3))));
+            i += 4;
+            continue;
+        }
+        if (c == '\\' && i + 2 < n && charAt(raw, i + 1) == 'u' && charAt(raw, i + 2) == '{') {
+            u32 cp = 0;
+            i += 3;
+            while (i < n && charAt(raw, i) != '}') { cp = cp * 16 + u32(_fstr_hex(charAt(raw, i))); ++i; }
+            append_codepoint(&out, cp);
+            ++i;   // the '}'
+            continue;
+        }
         if (c == '\\' && i + 1 < n &&
             escape_byte(begin(_FSTR_ESCAPES), len(_FSTR_ESCAPES), charAt(raw, i + 1), &cooked)) {
             push_back(out, cooked);
@@ -2119,6 +2154,43 @@ function _fstr_cook(const string raw) -> string {
         ++i;
     }
     return out;
+}
+
+// The length of the escape at body[i] (a backslash), kept whole in the text run so a brace in it
+// (`\u{430}`, `\{`) is not read as an interpolation; 0, with *err set, for a malformed `\x` or
+// `\u` (the lexer's messages for a "..." string).
+function _fstr_escape_len(const string body, size_t i, string* err) -> size_t {
+    const size_t n = len(body);
+    if (i + 1 >= n) { return 1; }
+    const char e = charAt(body, i + 1);
+    if (e == 'x') {
+        if (i + 3 >= n || _fstr_hex(charAt(body, i + 2)) < 0 || _fstr_hex(charAt(body, i + 3)) < 0) {
+            *err = "\\x takes exactly two hex digits (\\x00 to \\xFF)";
+            return 0;
+        }
+        return 4;
+    }
+    if (e != 'u') { return 2; }
+    if (i + 2 >= n || charAt(body, i + 2) != '{') {
+        *err = "\\u takes its scalar in braces: \\u{41}, \\u{1F600}";
+        return 0;
+    }
+    size_t j = i + 3;
+    u32 cp = 0;
+    int digits = 0;
+    while (j < n && charAt(body, j) != '}') {
+        const int d = _fstr_hex(charAt(body, j));
+        if (d < 0 || digits == 6) { *err = "\\u{...} takes 1 to 6 hex digits"; return 0; }
+        cp = cp * 16 + u32(d);
+        ++digits;
+        ++j;
+    }
+    if (j >= n || digits == 0) { *err = "\\u{...} takes 1 to 6 hex digits"; return 0; }
+    if (cp > u32(0x10FFFF) || (cp >= u32(0xD800) && cp <= u32(0xDFFF))) {
+        *err = "\\u{...} must be a Unicode scalar value (not a surrogate, at most 10FFFF)";
+        return 0;
+    }
+    return j - i + 1;
 }
 
 // Build `quote { __fs += <cooked_text>; }` for an accumulated TEXT run, one statement per
@@ -2185,6 +2257,17 @@ function _fstr_emit_expr(string ex) -> Syntax {
 
     while (i < n) {
         char c = charAt(body, i);
+
+        // An escape stays whole in the text run: its brace (`\u{430}`, `\{`) is not an
+        // interpolation. _fstr_cook turns it into bytes.
+        if (c == '\\') {
+            string err;
+            const size_t k = _fstr_escape_len(body, i, &err);
+            if (k == 0) { return compile_error(data(&err)); }
+            for 0..k : j { push_back(text, charAt(body, i + j)); }
+            i += k;
+            continue;
+        }
 
         if (c == '{') {
             // `{{` -> literal `{`

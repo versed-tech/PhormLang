@@ -2124,8 +2124,12 @@ void IRGen::genExprStmt(const Node& stmt) {
     assert(stmt.kind == NodeKind::EXPR_STMT);
 
     // The result is discarded; an owned slot it has stays tracked by drop_elab's
-    // scope-end pass.
+    // scope-end pass. An assignment statement's value is not wanted, so it makes none.
+    const Node* top = stmt.exprStmt.expr.get();
+    if (top && top->kind == NodeKind::BINARY && sym::isAssignmentOp(top->binary.lexeme))
+        assignValueUnused_ = top;
     VReg reg = genExpr(*stmt.exprStmt.expr, nullptr, NO_REG);
+    assignValueUnused_ = nullptr;
     // Discard result
     if (reg != NO_REG) {
         // Determine if XMM or GPR based on expression type
@@ -2598,6 +2602,17 @@ VReg IRGen::genBlockExpr(const Node& expr, const Dest& dest, int32_t& owned) {
         trailing->kind == NodeKind::IDENTIFIER) {
         blockNrvoName_ = trailing->identifier.name;
     }
+
+    // The block's names are its own: a local it declares shadows an enclosing one of the same
+    // name until the block ends, then the enclosing one is visible again. Names only -- the
+    // locals' lifetimes stay the enclosing scope's (no SCOPE_BEGIN/END here). Without it
+    // `int s = 1; int b = { int s = 5; s };` rebound the enclosing `s` to the inner one, and a
+    // nested comprehension's inner `__comp_result` took the outer's place.
+    scopes_.emplace_back();
+    struct PopNames {
+        std::vector<std::unordered_map<ISymbol, VarInfo>>& scopes;
+        ~PopNames() { scopes.pop_back(); }
+    } popNames{scopes_};
 
     // Only the block's value may be built in its destination: the declaration NRVO aliases to
     // it (that local IS the value) or else the trailing expression. No other statement sees it
@@ -4612,6 +4627,13 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
     CTRACE("genAssignmentOp");
     const auto& binary = expr.binary;
     ISymbol lexeme = binary.lexeme;
+    // An assignment is an expression whose value is its target's after the store
+    // (`int w = (z = 5) + 1;`, `a = b = 7`). A statement's discards it.
+    const bool wantValue = &expr != assignValueUnused_;
+    // The value, where the stored register is not at hand: the target read back.
+    auto targetValue = [&]() -> VReg {
+        return wantValue ? genExpr(*binary.left, getExprType(expr), NO_REG) : NO_REG;
+    };
 
     // Get target type for proper store sizing
     TypeInfo::ConstPointer targetType = getExprType(*binary.left);
@@ -4639,13 +4661,13 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
     bool isBuiltinCompound =
         lexeme != sym::OP_ASSIGN && !sym::isPointerAssignmentOp(lexeme);
     if (lexeme == sym::OP_ASSIGN || isBuiltinCompound) {
-        if (genAssignAutoDeref(expr, isBuiltinCompound)) return NO_REG;
+        if (genAssignAutoDeref(expr, isBuiltinCompound)) return targetValue();
     }
 
     // Generate right side value
     // For =@ (pointer assign), don't pass expected type to avoid auto-deref
     bool isPointerAssign = (lexeme == sym::OP_ASSIGN_AT);
-    if (genAssignConvertingCtor(expr, targetType)) return NO_REG;
+    if (genAssignConvertingCtor(expr, targetType)) return targetValue();
 
     const Value rhsValue = genValue(*binary.right, isPointerAssign ? nullptr : targetType, NO_REG, noDest());
     VReg rhs = rhsValue.reg;
@@ -4712,6 +4734,20 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
             static_cast<int>(rhs.num()), (int)binary.left->kind,
             targetType ? targetType->name.c_str() : "(none)", (int)rhsConstructed);
     }
+    // A scalar's value is the register stored, copied before the store takes it; anything
+    // else is read back from the target after.
+    VReg value = NO_REG;
+    const bool scalar = types_.isFloatingPoint(targetType) || types_.isIntegral(targetType) ||
+                        targetType->unwrap()->isPointer();
+    if (wantValue && scalar) {
+        if (types_.isFloatingPoint(targetType)) {
+            value = allocXmmFor(targetType);
+            emit(isDoubleType(targetType) ? Instr::movsd_rr(value, rhs) : Instr::movss_rr(value, rhs));
+        } else {
+            value = allocGprFor(targetType);
+            emit(Instr::mov_rr(value, rhs));
+        }
+    }
     storeToLValue(*binary.left, rhs, targetType, rhsConstructed, rhsMayAlias, rhsSlot);
     if (ternaryTempSlot != INT32_MIN) {
         VReg tempAddr = allocGprWord();
@@ -4719,7 +4755,8 @@ VReg IRGen::genAssignmentOp(const Node& expr) {
         emitFieldDestructors(tempAddr, 0, targetType);
         freeGpr(tempAddr);
     }
-    return NO_REG;
+    if (wantValue && !scalar) return targetValue();
+    return value;
 }
 
 // =========================================================================
@@ -5008,6 +5045,9 @@ VReg IRGen::genUnary(const Node& expr, const Dest& dest, int32_t& owned) {
 
     // Built-in operator - use result type as expected type for auto-deref (e.g., -elem where elem is int*)
     TypeInfo::ConstPointer resultType = unary.inferredType;
+
+    // Unary `+` is its operand's value (the checker allows it on a number only).
+    if (lexeme == sym::OP_PLUS) return genExpr(*unary.operand, resultType, NO_REG);
 
     // A negated FP literal is a constant, not a run-time XOR of the sign bit.
     double negated = 0;

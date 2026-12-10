@@ -57,8 +57,8 @@
 // Loop Context (for break/continue)
 // ============================================================================
 
-void IRGen::pushLoop(BasicBlock* breakTarget, BasicBlock* continueTarget, size_t scopeDepth) {
-    loopStack_.push_back({breakTarget, continueTarget, scopeDepth});
+void IRGen::pushLoop(BasicBlock* breakTarget, BasicBlock* continueTarget, size_t scopeDepth, ISymbol name) {
+    loopStack_.push_back({breakTarget, continueTarget, scopeDepth, false, name});
 }
 
 void IRGen::popLoop() {
@@ -75,7 +75,7 @@ void IRGen::popLoop() {
 // Pushed as a NON-target entry: `currentLoop()` skips it, so break and continue still
 // resolve to the innermost real loop, which for a clause is the ENCLOSING loop.
 void IRGen::pushPerIterationClause() {
-    loopStack_.push_back({nullptr, nullptr, 0, true});
+    loopStack_.push_back({nullptr, nullptr, 0, true, ISymbol()});
 }
 
 void IRGen::popPerIterationClause() {
@@ -92,6 +92,15 @@ IRGen::LoopContext* IRGen::currentLoop() {
         if (!loopStack_[i - 1].perIterationOnly) return &loopStack_[i - 1];
     }
     return nullptr;
+}
+
+IRGen::LoopContext* IRGen::targetLoop(ISymbol label) {
+    if (label.empty()) return currentLoop();
+    for (size_t i = loopStack_.size(); i > 0; --i) {
+        if (!loopStack_[i - 1].perIterationOnly && loopStack_[i - 1].name == label) return &loopStack_[i - 1];
+    }
+    // The checker refuses a label no loop around the statement has (checkLoopLabelRef).
+    throw std::logic_error(std::string("IRGen: no enclosing loop labeled '") + label.c_str() + "'");
 }
 
 // ============================================================================
@@ -159,7 +168,7 @@ void IRGen::genStmt(const Node& stmt) {
             genExprStmt(stmt);
             break;
         case NodeKind::BREAK_STMT: {
-            auto* loop = currentLoop();
+            auto* loop = targetLoop(stmt.breakStmt.label);
             if (loop && loop->breakTarget) {
                 // Emit SCOPE_END for all scopes being exited
                 emitScopeExits(loop->scopeDepth);
@@ -169,7 +178,7 @@ void IRGen::genStmt(const Node& stmt) {
             break;
         }
         case NodeKind::CONTINUE_STMT: {
-            auto* loop = currentLoop();
+            auto* loop = targetLoop(stmt.continueStmt.label);
             if (loop && loop->continueTarget) {
                 // Emit SCOPE_END for all scopes being exited
                 emitScopeExits(loop->scopeDepth);
@@ -1489,11 +1498,11 @@ void IRGen::retargetEmptyBlock(BasicBlock* from, BasicBlock* to, BasicBlock* sea
 
 // Whether the innermost scope `id`, a condition's, holds anything to destroy: an owned
 // temporary, or a variable -- a macro expansion's block expression declares its locals in the
-// scope it sits in, since it opens none (`try_get`'s copy of its subject). Discarding a scope
-// that held a variable would leave it with no end, and the variable would never be dropped.
+// drop scope it sits in, since it opens none (`try_get`'s copy of its subject). Discarding a
+// scope that held a variable would leave it with no end, and the variable would never be
+// dropped.
 bool IRGen::condScopeOwnsAnything(int64_t id) const {
-    if (scopesWithOwnedSlots_.count(id)) return true;
-    return id == currentScopeId() && !scopes_.empty() && !scopes_.back().empty();
+    return scopesWithOwnedSlots_.count(id) != 0 || scopesWithLocals_.count(id) != 0;
 }
 
 void IRGen::popScopeWithoutEnd() {
@@ -1538,7 +1547,7 @@ void IRGen::emitLoop(const LoopEmitPlan& plan) {
 
         setCurrentBlock(bodyBlock);
         emitPreemptionCheck();
-        pushLoop(endBlock, condBlock, scopeIdStack_.size());  // break->end, continue->cond
+        pushLoop(endBlock, condBlock, scopeIdStack_.size(), plan.loopName);  // break->end, continue->cond
         genStmt(*plan.body);
         popLoop();
         emit(Instr::jmp(condBlock));
@@ -1673,7 +1682,7 @@ void IRGen::emitLoop(const LoopEmitPlan& plan) {
 
     setCurrentBlock(bodyBlock);
     emitPreemptionCheck();
-    pushLoop(endBlock, continueTarget, scopeIdStack_.size());
+    pushLoop(endBlock, continueTarget, scopeIdStack_.size(), plan.loopName);
     genStmt(*plan.body);
     popLoop();
     emit(Instr::jmp(continueTarget));
@@ -1715,6 +1724,7 @@ void IRGen::genWhile(const Node& stmt) {
     // loop's exit stays phi-free for the unroller.
     emitLoop({
         .labelPrefix = "while",
+        .loopName = whileStmt.label,
         .body = whileStmt.body.get(),
         .condition = whileStmt.condition.get(),
         .rotate = shouldRotateLoop(*whileStmt.body, false),
@@ -1791,7 +1801,7 @@ void IRGen::emitLoopIndexIncrement(ISymbol name) {
 }
 
 void IRGen::emitPointerForeachLoop(VReg elemReg, VReg endReg, ISymbol indexName,
-                                   size_t elemSize, const Node& body) {
+                                   size_t elemSize, const Node& body, ISymbol loopName) {
     auto bodyBlock = createBlock(ISYM("foreach.body"));
     auto advanceBlock = createBlock(ISYM("foreach.advance"));
     auto endBlock = createBlock(ISYM("foreach.end"));
@@ -1807,7 +1817,7 @@ void IRGen::emitPointerForeachLoop(VReg elemReg, VReg endReg, ISymbol indexName,
     auto emitBodyAndAdvance = [&](decltype(bodyBlock) next) {
         setCurrentBlock(bodyBlock);
         emitPreemptionCheck();
-        pushLoop(endBlock, advanceBlock, scopeIdStack_.size());
+        pushLoop(endBlock, advanceBlock, scopeIdStack_.size(), loopName);
         genStmt(body);
         popLoop();
         emit(Instr::jmp(advanceBlock));
@@ -1901,7 +1911,7 @@ void IRGen::genBufferForEach(const Node& stmt) {
     freeGpr(bufReg);
 
     // while (elem !=@ end) — the shared pointer-foreach CFG.
-    emitPointerForeachLoop(elemReg, endReg, indexName, elemSize, *forEach.body);
+    emitPointerForeachLoop(elemReg, endReg, indexName, elemSize, *forEach.body, forEach.label);
     popScope();
 }
 
@@ -2047,7 +2057,7 @@ void IRGen::genPointerIteratorFor(const ForEachStmtData& forEach, TypeInfo::Cons
         // The shared pointer-foreach CFG (rotation decision inside;
         // unlike the struct-iterator branch below, whose condition is
         // an operator!= CALL and stays separate).
-        emitPointerForeachLoop(elemReg, endReg, indexName, elemSize, *forEach.body);
+        emitPointerForeachLoop(elemReg, endReg, indexName, elemSize, *forEach.body, forEach.label);
         popScope();
     }
 }
@@ -2176,7 +2186,7 @@ void IRGen::genStructIteratorFor(const ForEachStmtData& forEach, TypeInfo::Const
             bindCursor();
         }
 
-        pushLoop(endBlock, advanceBlock, loopDepth);
+        pushLoop(endBlock, advanceBlock, loopDepth, forEach.label);
         genStmt(*forEach.body);
         popLoop();
         popScope();
@@ -2359,7 +2369,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
     BasicBlock* nextBlock = forEach.hasIndex ? createBlock(ISYM("genforeach.next")) : condBlock;
 
     // Generate loop body
-    pushLoop(endBlock, nextBlock, loopScopeDepth);
+    pushLoop(endBlock, nextBlock, loopScopeDepth, stmt.forEachStmt.label);
     genStmt(*forEach.body);
     popLoop();
     popScope();   // the iteration's
@@ -2398,6 +2408,7 @@ void IRGen::genCStyleFor(const Node& stmt) {
 
     LoopEmitPlan plan;
     plan.labelPrefix = "for";
+    plan.loopName = forStmt.label;
     plan.body = forStmt.body.get();
     plan.condition = forStmt.condition.get();
     plan.rotate = shouldRotateLoop(*forStmt.body, false);
@@ -2498,6 +2509,7 @@ void IRGen::genRangeFor(const Node& stmt) {
 
     LoopEmitPlan plan;
     plan.labelPrefix = "rangefor";
+    plan.loopName = rangeFor.label;
     plan.body = rangeFor.body.get();
     plan.rotate = shouldRotateLoop(*rangeFor.body, isColumnLoop(*rangeFor.body, rangeFor.varName));
     if (!rangeFor.inclusive) {
@@ -2566,6 +2578,7 @@ void IRGen::genDoWhile(const Node& stmt) {
     // conditional-back-edge polarity (one fewer taken branch per iteration).
     emitLoop({
         .labelPrefix = "do",
+        .loopName = doStmt.label,
         .body = doStmt.body.get(),
         .condition = doStmt.condition.get(),
         .rotate = shouldRotateLoop(*doStmt.body, false),

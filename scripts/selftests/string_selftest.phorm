@@ -428,5 +428,13 @@ function main() -> int {
     fails += ok("past the inline size it moves to the heap", !is_sso(grown));
     fails += eq_s("with every byte", grown, "0123456789abcdefghij");
 
+    // A backtick string takes the escapes a "..." string does: \x, \u{...} (its brace is part of
+    // the escape, not an interpolation), \{ and \} beside {{ and }}.
+    const int two = 2;
+    fails += eq_s("backtick \\x", `a\x41b`, "aAb");
+    fails += eq_s("backtick \\u{...}", `\u{430}\u{1F600}`, "\u{430}\u{1F600}");
+    fails += eq_s("backtick \\{ \\} and {{ }}", `\{x\} {{y}}`, "{x} {y}");
+    fails += eq_s("and interpolation beside them", `\x41{two}\u{42}`, "A2B");
+
     return fails;
 }

@@ -69,6 +69,9 @@
 struct AgreedSlotTypes {
     std::vector<TypeInfo::ConstPointer> types;
     std::vector<bool> seen, diverged;
+    // The generic candidates of the call's arity: an argument that takes its type from the
+    // slot gets the parameter type the arguments before it deduce, when they all agree.
+    std::vector<const CallableInfo*> generics;
     explicit AgreedSlotTypes(size_t n) : types(n, nullptr), seen(n, false), diverged(n, false) {}
     void absorb(TypeInfo::ConstPointer pt, size_t i) {
         if (diverged[i]) return;
@@ -2480,13 +2483,13 @@ bool TypeChecker::canCompleteNormally(const Node& stmt) const {
                canCompleteNormally(*stmt.comptimeIf.elseBranch);
     case NodeKind::WHILE_STMT:
         return !isTrue(stmt.whileStmt.condition.get()) ||
-               (stmt.whileStmt.body && breaksOutOf(*stmt.whileStmt.body));
+               (stmt.whileStmt.body && breaksOutOf(*stmt.whileStmt.body, stmt.whileStmt.label));
     case NodeKind::FOR_STMT:
         return !isTrue(stmt.forStmt.condition.get()) ||
-               (stmt.forStmt.body && breaksOutOf(*stmt.forStmt.body));
+               (stmt.forStmt.body && breaksOutOf(*stmt.forStmt.body, stmt.forStmt.label));
     case NodeKind::DO_STMT:
         return !isTrue(stmt.doStmt.condition.get()) ||
-               (stmt.doStmt.body && breaksOutOf(*stmt.doStmt.body));
+               (stmt.doStmt.body && breaksOutOf(*stmt.doStmt.body, stmt.doStmt.label));
     case NodeKind::WITH_STMT:
         return !stmt.withStmt.body || canCompleteNormally(*stmt.withStmt.body);
     case NodeKind::SWITCH_STMT: {
@@ -2507,59 +2510,70 @@ bool TypeChecker::canCompleteNormally(const Node& stmt) const {
     }
 }
 
-// See the declaration. A loop nested inside owns its breaks; a `switch` does not (a
+// Whether any `break` / `continue` in `stmt` answers `pred(jump, inner)`, where `inner` is the
+// loops entered between `stmt` and the jump, innermost last. A `switch` is not one of them (a
 // `break` in a case leaves the enclosing loop), and closures are expressions, not visited.
-bool TypeChecker::breaksOutOf(const Node& stmt) const {
+template <class Pred>
+static bool anyJump(const Node& stmt, std::vector<const Node*>& inner, const Pred& pred) {
+    auto in = [&](const Node* n) { return n && anyJump(*n, inner, pred); };
     switch (stmt.kind) {
     case NodeKind::BREAK_STMT:
-        return true;
+    case NodeKind::CONTINUE_STMT:
+        return pred(stmt, inner);
     case NodeKind::BLOCK:
         for (const auto& s : stmt.block.statements)
-            if (s && breaksOutOf(*s)) return true;
+            if (in(s.get())) return true;
         return false;
     case NodeKind::IF_STMT:
-        return (stmt.ifStmt.thenBranch && breaksOutOf(*stmt.ifStmt.thenBranch)) ||
-               (stmt.ifStmt.elseBranch && breaksOutOf(*stmt.ifStmt.elseBranch));
+        return in(stmt.ifStmt.thenBranch.get()) || in(stmt.ifStmt.elseBranch.get());
     case NodeKind::COMPTIME_IF:
-        return (stmt.comptimeIf.thenBranch && breaksOutOf(*stmt.comptimeIf.thenBranch)) ||
-               (stmt.comptimeIf.elseBranch && breaksOutOf(*stmt.comptimeIf.elseBranch));
+        return in(stmt.comptimeIf.thenBranch.get()) || in(stmt.comptimeIf.elseBranch.get());
     case NodeKind::WITH_STMT:
-        return stmt.withStmt.body && breaksOutOf(*stmt.withStmt.body);
+        return in(stmt.withStmt.body.get());
     case NodeKind::SWITCH_STMT:
         for (const auto& c : stmt.switchStmt.cases)
             for (const auto& s : c.body)
-                if (s && breaksOutOf(*s)) return true;
+                if (in(s.get())) return true;
         return false;
     default:
+        if (const Node* body = stmt.loopBody()) {
+            inner.push_back(&stmt);
+            const bool found = in(body);
+            inner.pop_back();
+            return found;
+        }
         return false;
     }
 }
 
-// See the declaration; the shape of `breaksOutOf`.
-bool TypeChecker::continuesIn(const Node& stmt) const {
-    switch (stmt.kind) {
-    case NodeKind::CONTINUE_STMT:
-        return true;
-    case NodeKind::BLOCK:
-        for (const auto& s : stmt.block.statements)
-            if (s && continuesIn(*s)) return true;
-        return false;
-    case NodeKind::IF_STMT:
-        return (stmt.ifStmt.thenBranch && continuesIn(*stmt.ifStmt.thenBranch)) ||
-               (stmt.ifStmt.elseBranch && continuesIn(*stmt.ifStmt.elseBranch));
-    case NodeKind::COMPTIME_IF:
-        return (stmt.comptimeIf.thenBranch && continuesIn(*stmt.comptimeIf.thenBranch)) ||
-               (stmt.comptimeIf.elseBranch && continuesIn(*stmt.comptimeIf.elseBranch));
-    case NodeKind::WITH_STMT:
-        return stmt.withStmt.body && continuesIn(*stmt.withStmt.body);
-    case NodeKind::SWITCH_STMT:
-        for (const auto& c : stmt.switchStmt.cases)
-            for (const auto& s : c.body)
-                if (s && continuesIn(*s)) return true;
-        return false;
-    default:
-        return false;
-    }
+// The jump's label, and whether a loop in `inner` takes it before it gets further out.
+static ISymbol jumpLabel(const Node& jump) {
+    return jump.kind == NodeKind::BREAK_STMT ? jump.breakStmt.label : jump.continueStmt.label;
+}
+static bool takenInside(const Node& jump, const std::vector<const Node*>& inner) {
+    const ISymbol label = jumpLabel(jump);
+    if (label.empty()) return !inner.empty();
+    return std::any_of(inner.begin(), inner.end(),
+                       [&](const Node* loop) { return loop->loopLabelOf() == label; });
+}
+
+// See the declaration: an unlabeled `break` outside any nested loop, or `break label;` at any
+// depth.
+bool TypeChecker::breaksOutOf(const Node& body, ISymbol label) const {
+    std::vector<const Node*> inner;
+    return anyJump(body, inner, [&](const Node& jump, const std::vector<const Node*>& in) {
+        if (jump.kind != NodeKind::BREAK_STMT || takenInside(jump, in)) return false;
+        const ISymbol to = jumpLabel(jump);
+        return to.empty() || to == label;
+    });
+}
+
+// See the declaration.
+bool TypeChecker::jumpsOutOf(const Node& stmt) const {
+    std::vector<const Node*> inner;
+    return anyJump(stmt, inner, [](const Node& jump, const std::vector<const Node*>& in) {
+        return !takenInside(jump, in);
+    });
 }
 
 // See the declaration. A block leaves at the first statement that does, provided nothing
@@ -2584,7 +2598,7 @@ bool TypeChecker::leavesFunction(const Node& stmt) const {
 bool TypeChecker::leavesFunction(const std::vector<std::unique_ptr<Node>>& stmts) const {
     for (const auto& s : stmts) {
         if (!s) continue;
-        if (breaksOutOf(*s) || continuesIn(*s)) return false;
+        if (jumpsOutOf(*s)) return false;
         if (leavesFunction(*s)) return true;
     }
     return false;
@@ -3750,6 +3764,28 @@ struct InlineCostRun {
     // The states a `break` / `continue` leaves, per enclosing loop (a switch takes `break` too).
     std::vector<std::vector<State>> breaks{};
     std::vector<std::vector<State>> continues{};
+    // Each frame's loop label, beside `breaks` / `continues` (empty for none, and for a switch).
+    std::vector<ISymbol> breakLabels{};
+    std::vector<ISymbol> continueLabels{};
+    // The frame a jump labeled `label` (empty: the innermost) leaves its state in, or null.
+    static std::vector<State>* jumpFrame(std::vector<std::vector<State>>& frames,
+                                         const std::vector<ISymbol>& labels, ISymbol label) {
+        for (size_t i = frames.size(); i > 0; --i)
+            if (label.empty() || labels[i - 1] == label) return &frames[i - 1];
+        return nullptr;
+    }
+    void pushJumpFrames(ISymbol label) {
+        breaks.emplace_back();
+        breakLabels.push_back(label);
+        continues.emplace_back();
+        continueLabels.push_back(label);
+    }
+    void popJumpFrames() {
+        breaks.pop_back();
+        breakLabels.pop_back();
+        continues.pop_back();
+        continueLabels.pop_back();
+    }
     // A switch's cases join in any order: nothing in memory is known entering or leaving it,
     // a name it assigns holds an unknown value after it, and what it computes is not available
     // after it. Pure values computed BEFORE it stay available inside: they dominate.
@@ -3759,8 +3795,10 @@ struct InlineCostRun {
         const PureBits pureBefore = pure;
         known.clear();
         breaks.emplace_back();
+        breakLabels.emplace_back();
         walk();
         breaks.pop_back();
+        breakLabels.pop_back();
         for (ISymbol nm : names) vals[nm] = fresh();
         known.clear();
         pure = pureBefore;
@@ -3787,16 +3825,14 @@ struct InlineCostRun {
         const size_t savedExits = exits.empty() ? 0 : exits.back().size();
         for (ISymbol nm : names) vals[nm] = fresh();
         dry.emplace_back();
-        breaks.emplace_back();
-        continues.emplace_back();
+        pushJumpFrames(region.loopLabelOf());
         head();
         body();
         const State latch = save();
         const bool soleBackEdge = continues.back().empty();
         std::vector<State> backEdge = std::move(continues.back());
         backEdge.push_back(latch);
-        continues.pop_back();
-        breaks.pop_back();
+        popJumpFrames();
         const Clobbers clobbers = std::move(dry.back());
         dry.pop_back();
         meet(backEdge);
@@ -3844,16 +3880,14 @@ struct InlineCostRun {
         }
         for (ISymbol nm : names) vals[nm] = fresh();
 
-        breaks.emplace_back();
-        continues.emplace_back();
+        pushJumpFrames(region.loopLabelOf());
         head();
         std::vector<State> outs;
         if (exitsAtHead) outs.push_back(save());
         body();
         if (exitsAtEnd) outs.push_back(save());
         for (auto& b : breaks.back()) outs.push_back(std::move(b));
-        breaks.pop_back();
-        continues.pop_back();
+        popJumpFrames();
         meet(outs);
         for (ISymbol nm : names) vals[nm] = fresh();
         pure = pureBefore;
@@ -3998,10 +4032,10 @@ struct InlineCostRun {
             return;
         }
         case NodeKind::BREAK_STMT:
-            if (!breaks.empty()) breaks.back().push_back(save());
+            if (auto* f = jumpFrame(breaks, breakLabels, s.breakStmt.label)) f->push_back(save());
             return;
         case NodeKind::CONTINUE_STMT:
-            if (!continues.empty()) continues.back().push_back(save());
+            if (auto* f = jumpFrame(continues, continueLabels, s.continueStmt.label)) f->push_back(save());
             return;
         case NodeKind::FALLTHROUGH_STMT:
             return;
@@ -4844,6 +4878,14 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
         compile_timing::RegScope _r(compile_timing::RegPhase::Mangle);
         mangledName = callables.mangleName(stmt.functionDecl.name, sig);
         existingCallable = callables.get(mangledName, currentModuleName_);
+        // An operator the language already defines on these operand types (`operator + (int,
+        // int)`) is a redefinition wherever it is written: the built-ins are BUILTIN's, so the
+        // own-module lookup above never meets them, and the clash surfaced only at a use, as an
+        // ambiguity between the two.
+        if (!existingCallable && stmt.functionDecl.isOperator) {
+            CallableInfo* builtin = callables.get(mangledName, sym::BUILTIN);
+            if (builtin && builtin->kind == CallableInfo::ImplKind::IR_OP) existingCallable = builtin;
+        }
     }
     if (existingCallable) {
         // Build signature string for error message
@@ -6862,6 +6904,7 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
             checkBlock(*ast->functionDecl.body);
             checkReturnsOnAllPaths(*ast->functionDecl.body, funcType->fields.types[0], *ast,
                                    "function '" + std::string(ast->functionDecl.name.c_str()) + "'");
+            warnFlow(*ast->functionDecl.body);
             noteInstantiation(diag, errorsBefore, *ast, spec.site);
             stampSelfCost(*callable, ast->functionDecl);
             noteBorrowBody(callable, ast.get());
@@ -7706,6 +7749,7 @@ void TypeChecker::checkFunctionDecl(const Node& fn) {
                        fn.functionDecl.type, *fn.functionDecl.body, false);
     checkReturnsOnAllPaths(*fn.functionDecl.body, fn.functionDecl.type->fields.types[0], fn,
                            "function '" + std::string(fn.functionDecl.name.c_str()) + "'");
+    warnFlow(*fn.functionDecl.body);
 
     insideInlineFunction_ = prevInsideInline;
     currentFunction = nullptr;
@@ -7786,6 +7830,7 @@ void TypeChecker::checkCoroutineFunctionDecl(const Node& fn) {
 
     checkCallableBody(fn.coroutineFunctionDecl.paramNames, fn.coroutineFunctionDecl.type,
                       *fn.coroutineFunctionDecl.body, true);
+    warnFlow(*fn.coroutineFunctionDecl.body);
 
     inCoroutine = prevInCoroutine;
     currentYieldType = prevYieldType;
@@ -7832,6 +7877,7 @@ void TypeChecker::checkActorFunctionDecl(const Node& fn) {
 
     checkCallableBody(fn.actorFunctionDecl.paramNames, fn.actorFunctionDecl.type,
                       *fn.actorFunctionDecl.body, true);
+    warnFlow(*fn.actorFunctionDecl.body);
 
     inActor = prevInActor;
     currentMessageType = prevMessageType;
@@ -8046,6 +8092,29 @@ void TypeChecker::checkBlock(Node& block) {
     leaveScope();
 }
 
+// The bare `auto x;` a block expression yields (its last statement names it), whose type only
+// the context can give, or null.
+static Node* bareAutoResult(Node& blockExpr) {
+    if (blockExpr.kind != NodeKind::BLOCK_EXPR || blockExpr.blockExpr.statements.empty()) return nullptr;
+    const Node& last = *blockExpr.blockExpr.statements.back();
+    if (last.kind != NodeKind::EXPR_STMT || !last.exprStmt.expr ||
+        last.exprStmt.expr->kind != NodeKind::IDENTIFIER)
+        return nullptr;
+    const ISymbol yielded = last.exprStmt.expr->identifier.name;
+    for (auto& s : blockExpr.blockExpr.statements) {
+        if (s->kind == NodeKind::VAR_DECL && s->varDecl.name == yielded && !s->varDecl.typeInfo &&
+            !s->varDecl.init)
+            return s.get();
+    }
+    return nullptr;
+}
+
+// An argument whose type comes from the slot it is passed in: a `#graft` (its handler asks
+// expected_type(), as a comprehension does) or a block yielding a bare `auto`.
+static bool takesContextType(Node& arg) {
+    return arg.kind == NodeKind::GRAFT_DIRECTIVE || bareAutoResult(arg) != nullptr;
+}
+
 TypeInfo::ConstPointer TypeChecker::checkBlockExpr(Node& blockExpr, TypeInfo::ConstPointer expectedType) {
     enterScope();
     ++blockExprDepth;  // Entering block expression
@@ -8058,19 +8127,8 @@ TypeInfo::ConstPointer TypeChecker::checkBlockExpr(Node& blockExpr, TypeInfo::Co
     // Fully general — no name matching, no container knowledge. (This is what
     // lets a comprehension's desugar `{ auto r; … push(r, …) …; r }` resolve
     // its result type from the binding context, e.g. `int[] a = [ … ];`.)
-    if (expectedType && !blockExpr.blockExpr.statements.empty()) {
-        const Node& last = *blockExpr.blockExpr.statements.back();
-        if (last.kind == NodeKind::EXPR_STMT && last.exprStmt.expr &&
-            last.exprStmt.expr->kind == NodeKind::IDENTIFIER) {
-            ISymbol yielded = last.exprStmt.expr->identifier.name;
-            for (auto& s : blockExpr.blockExpr.statements) {
-                if (s->kind == NodeKind::VAR_DECL && s->varDecl.name == yielded &&
-                    !s->varDecl.typeInfo && !s->varDecl.init) {
-                    s->varDecl.typeInfo = expectedType;
-                    break;
-                }
-            }
-        }
+    if (expectedType) {
+        if (Node* result = bareAutoResult(blockExpr)) result->varDecl.typeInfo = expectedType;
     }
 
     TypeInfo::ConstPointer resultType = callables.types().builtins().t_void;
@@ -8156,10 +8214,23 @@ void TypeChecker::checkIfStmt(const Node& stmt) {
 // return ok(out);` the first return's move of `out` is on a path that never reaches the second.
 // A body leaving only after a `break` or `continue` could take (leavesFunction says not) keeps
 // its moves, as any other body does.
-void TypeChecker::checkLoopBody(Node& body) {
+void TypeChecker::checkLoopBody(Node& body, ISymbol label) {
     const MovedState before = movedState();
+    loopLabels_.push_back(label);
     checkStmt(body);
+    loopLabels_.pop_back();
     if (leavesFunction(body)) restoreMoved(before);
+}
+
+// `break name;` / `continue name;` must name a loop around it.
+void TypeChecker::checkLoopLabelRef(ISymbol label, const char* what, const Node& stmt) {
+    if (label.empty()) return;
+    for (ISymbol l : loopLabels_) {
+        if (l == label) return;
+    }
+    diag.error(Strng("'") + what + " " + label.c_str() + "' names no enclosing loop: label a loop around it `" +
+                   label.c_str() + ": for ...`",
+               stmt.getLocation(), "");
 }
 
 // A ternary arm (`c ? a : b`, a one-expression block) of type `from` that a converting constructor
@@ -8257,14 +8328,14 @@ TypeInfo::ConstPointer TypeChecker::checkIfExpr(Node& expr, TypeInfo::ConstPoint
 void TypeChecker::checkWhileStmt(const Node& stmt) {
     checkCondition(*stmt.whileStmt.condition, "while");
     ++loopDepth;
-    checkLoopBody(*stmt.whileStmt.body);
+    checkLoopBody(*stmt.whileStmt.body, stmt.whileStmt.label);
     --loopDepth;
 }
 
 void TypeChecker::checkDoStmt(const Node& stmt) {
     checkCondition(*stmt.doStmt.condition, "do-while");
     ++loopDepth;
-    checkLoopBody(*stmt.doStmt.body);
+    checkLoopBody(*stmt.doStmt.body, stmt.doStmt.label);
     --loopDepth;
 }
 
@@ -8288,7 +8359,7 @@ void TypeChecker::checkForStmt(const Node& stmt) {
 
     // Check body
     ++loopDepth;
-    checkLoopBody(*stmt.forStmt.body);
+    checkLoopBody(*stmt.forStmt.body, stmt.forStmt.label);
     --loopDepth;
 
     leaveScope();
@@ -8347,7 +8418,7 @@ void TypeChecker::checkRangeForStmt(const Node& stmt) {
     enterScope();
     declare(stmt.rangeForStmt.varName, loopType);
     ++loopDepth;
-    checkLoopBody(*stmt.rangeForStmt.body);
+    checkLoopBody(*stmt.rangeForStmt.body, stmt.rangeForStmt.label);
     --loopDepth;
     leaveScope();
 }
@@ -8355,13 +8426,17 @@ void TypeChecker::checkRangeForStmt(const Node& stmt) {
 void TypeChecker::checkBreakStmt(const Node& stmt) {
     if (loopDepth == 0) {
         diag.error("'break' statement outside loop", stmt.getLocation(), "");
+        return;
     }
+    checkLoopLabelRef(stmt.breakStmt.label, "break", stmt);
 }
 
 void TypeChecker::checkContinueStmt(const Node& stmt) {
     if (loopDepth == 0) {
         diag.error("'continue' statement outside loop", stmt.getLocation(), "");
+        return;
     }
+    checkLoopLabelRef(stmt.continueStmt.label, "continue", stmt);
 }
 
 // See the declaration.
@@ -8780,7 +8855,7 @@ void TypeChecker::checkForEachCoroutine(Node& stmt, TypeInfo::ConstPointer sourc
         declare(forEach.indexName, callables.types().builtins().t_size_t);
     }
 
-    checkLoopBody(*forEach.body);
+    checkLoopBody(*forEach.body, forEach.label);
 }
 
 // The pointer-iterator accessor `fn`: the pointer receiver first, then the by-value form.
@@ -8834,7 +8909,7 @@ void TypeChecker::checkForEachPointerIter(Node& stmt, TypeInfo::ConstPointer sou
         if (forEach.hasIndex) {
             declare(forEach.indexName, callables.types().builtins().t_size_t);
         }
-        checkLoopBody(*forEach.body);
+        checkLoopBody(*forEach.body, forEach.label);
     }
 }
 
@@ -8915,6 +8990,7 @@ void TypeChecker::desugarPointerForEach(Node& stmt, TypeInfo::ConstPointer sourc
         fe.hasIndex, fe.indexName);
     stmts.push_back(Node::makeForStmt(std::move(init), std::move(cond), std::move(incr),
         std::move(fe.body)));
+    stmts.back()->forStmt.label = fe.label;   // `name: for xs : x` stays the named loop
 
     // Build the desugared block as a NEW node, type-check it, and hand it up via
     // stmtReplacement_. The owning block loop (checkStmtSlot in checkBlock/checkBlockExpr)
@@ -9034,6 +9110,7 @@ void TypeChecker::checkForEachStructIter(Node& stmt, TypeInfo::ConstPointer sour
         fe.hasIndex && !isKeyValue, fe.indexName);
     stmts.push_back(Node::makeForStmt(std::move(init), std::move(cond), std::move(incr),
         Node::makeBlock(std::move(loopBody))));
+    stmts.back()->forStmt.label = fe.label;   // `name: for xs : x` stays the named loop
 
     auto desugared = Node::makeBlock(std::move(stmts));
     checkStmt(*desugared);
@@ -9102,7 +9179,7 @@ void TypeChecker::checkForEachBeginEndFallback(Node& stmt, TypeInfo::ConstPointe
             declare(forEach.elementName, iterPtrType);
         }
 
-        checkLoopBody(*forEach.body);
+        checkLoopBody(*forEach.body, forEach.label);
     }
     else if (elemMatch) {
         // Set-like container iteration (uset, oset)
@@ -9119,7 +9196,7 @@ void TypeChecker::checkForEachBeginEndFallback(Node& stmt, TypeInfo::ConstPointe
             declare(forEach.indexName, callables.types().builtins().t_size_t);
         }
 
-        checkLoopBody(*forEach.body);
+        checkLoopBody(*forEach.body, forEach.label);
     }
     else {
         diag.error(Strng("Type '") + sourceType->name.c_str() + "' has begin()/end() but its iterator lacks elem() or key()/value() access functions", stmt.getLocation(), "");
@@ -11685,9 +11762,44 @@ bool TypeChecker::checkExprCallContextIntrinsics(Node& expr, ISymbol name,
     return false;
 }
 
+// The value type of the generics' parameter `i` as the arguments before it deduce it, when
+// every generic candidate deduces the same one: `push(__comp_result, [...])` (`push(Array<T>,
+// const T)` and `push(Array<T>, T&&)`) gives the nested comprehension the element type of the
+// Array its first argument is. A candidate the earlier arguments do not fit is not one. A
+// top-level const and `&&` are dropped: the argument builds a value. Null when a candidate
+// cannot deduce it yet, or two disagree.
+TypeInfo::ConstPointer TypeChecker::deducedSlotType(const AgreedSlotTypes& agreed,
+                                                    const std::vector<TypeInfo::ConstPointer>& argTypes,
+                                                    size_t i) {
+    TypeInfo::ConstPointer agreedType = nullptr;
+    for (const CallableInfo* generic : agreed.generics) {
+        const auto& sig = generic->signature;
+        if (i + 1 >= sig.size() || !dependsOnTemplateParam(sig[i + 1])) return nullptr;
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+        bool viable = true;   // the arguments before slot i fit this candidate's parameters
+        for (size_t j = 0; j < argTypes.size() && j < i && j + 1 < sig.size() && viable; ++j) {
+            if (argTypes[j]) viable = inferArgument(sig[j + 1], argTypes[j], bindings);
+        }
+        if (!viable) continue;
+        if (bindings.empty()) return nullptr;
+        TypeInfo::ConstPointer t = callables.types().substituteType(sig[i + 1], bindings, generic->module, nullptr);
+        if (!t || dependsOnTemplateParam(t)) return nullptr;
+        if (t->isConst()) t = t->base;
+        if (t->kind == TypeInfo::Kind::RVALUEREF) t = t->base;
+        if (t->isConst()) t = t->base;
+        if (agreedType && agreedType != t) return nullptr;
+        agreedType = t;
+    }
+    return agreedType;
+}
+
 TypeInfo::ConstPointer TypeChecker::argSlotHint(const AgreedSlotTypes& agreed, size_t i, const Node* arg) const {
     auto slotT = agreed.types[i];
-    if (slotT && !builtFromLiterals(arg) && callables.types().isNumeric(slotT)) slotT = nullptr;
+    // A numeric slot's type is withheld from a computed argument, which keeps its own type. A
+    // `#graft` is not computed: its handler asks for the slot's type (expected_type()), and
+    // withheld it saw none at `take(#graft h())` while `int x = #graft h();` saw int.
+    const bool graft = arg && arg->kind == NodeKind::GRAFT_DIRECTIVE;
+    if (slotT && !graft && !builtFromLiterals(arg) && callables.types().isNumeric(slotT)) slotT = nullptr;
     return slotT;
 }
 
@@ -11727,6 +11839,7 @@ AgreedSlotTypes TypeChecker::peekAgreedSlotTypes(Node& expr, ISymbol name, ISymb
             size_t pcount = info->signature.size() - 1;
             if (pcount == 1 && info->signature[1] == t_void) pcount = 0;
             if (pcount != nargs) continue;
+            if (info->isGeneric()) agreed.generics.push_back(info);
             for (size_t i = 0; i < nargs; ++i) {
                 const auto pt = info->signature[i + 1];
                 if (info->isGeneric() && dependsOnTemplateParam(pt)) agreed.open(i);
@@ -11807,6 +11920,7 @@ bool TypeChecker::checkExprCallIdentifierArgs(Node& expr, ISymbol name, const Ag
         // has no typed value in it either, and takes a float parameter as the
         // same expression takes a float declaration.
         auto slotT = argSlotHint(agreed, i, arg.get());
+        if (!slotT && takesContextType(*arg)) slotT = deducedSlotType(agreed, argTypes, i);
         auto argType = checkExpr(*arg, slotT);
         // The argument half of the resolution trace. The route the resolver
         // reports says WHICH candidate won; this says why the argument had
@@ -12703,6 +12817,12 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
                              route, info ? info->mangledName.c_str() : "?", info ? info->module.c_str() : "?");
             if (!constReceiverOk(info)) { reportConstReceiver(); return nullptr; }
             expr.index.resolvedOp = ownedCallable(info);
+            // An index is an argument of the operator ([ret, receiver, index...]), and a string
+            // literal for it reads as its first character, as for a call's (`arr["i"]` is
+            // arr[105]): warned the same way.
+            for (size_t i = 0; i < expr.index.indices.size() && i + 2 < info->signature.size(); ++i) {
+                if (expr.index.indices[i]) warnLiteralReadThrough(*expr.index.indices[i], info->signature[i + 2]);
+            }
             expr.index.resultIsValue = !retType->isPointer();
             if (retType->isPointer() && retType->base) {
                 retType = retType->base;
@@ -12794,6 +12914,9 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
         diag.error("Array index must be integral type", expr.getLocation(), "");
         return nullptr;
     }
+    // A string literal index passes as its first character (a pointer reads as what it points
+    // to), as through an operator [] above: warned the same way.
+    if (expr.index.indices[0]) warnLiteralReadThrough(*expr.index.indices[0], types.builtins().t_size_t);
 
     // Get element type - unwrap const/rvalue-ref if needed to access the array's base
     auto unwrappedBase = baseType->unwrap();
@@ -13021,6 +13144,14 @@ TypeInfo::ConstPointer TypeChecker::checkExprUnary(Node& expr, TypeInfo::ConstPo
     }
 
     // Fall back to built-in operator handling
+    if (expr.unary.lexeme == sym::OP_PLUS) {
+        if (!types.isNumeric(operandType)) {
+            diag.error("Unary + requires numeric type or user-defined operator", expr.getLocation(), "");
+            return nullptr;
+        }
+        setInferredType(expr, operandType);
+        return operandType;
+    }
     if (expr.unary.lexeme == sym::OP_MINUS) {
         if (!types.isNumeric(operandType)) {
             diag.error("Unary - requires numeric type or user-defined operator", expr.getLocation(), "");
@@ -13034,7 +13165,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprUnary(Node& expr, TypeInfo::ConstPo
         // type it is an error, not a negation the writer did not ask for.
         if (expr.unary.postfix) {
             diag.error(Strng("Postfix ! (error propagation) has no operator for '") +
-                       operandType->name.c_str() + "'; it applies to a Result or Optional",
+                       operandType->name.c_str() + "': a type supports it by declaring "
+                       "`operator postfix !` for it",
                        expr.getLocation(), "");
             return nullptr;
         }
@@ -15801,21 +15933,27 @@ TypeInfo::ConstPointer TypeChecker::resolveComptimeType(
 TypeChecker::BodyContextScope::BodyContextScope(TypeChecker& checker, const Node* body)
     : tc(checker), function(checker.currentFunction), blockExprDepth(checker.blockExprDepth),
       runExprReturnType(checker.runExprReturnType_), runExprDepth(checker.runExprDepth_),
-      closureReturnType(checker.closureReturnType), insideInline(checker.insideInlineFunction_) {
+      closureReturnType(checker.closureReturnType), insideInline(checker.insideInlineFunction_),
+      loopDepth(checker.loopDepth), loopLabels(std::move(checker.loopLabels_)) {
     tc.currentFunction = body;
     tc.blockExprDepth = 0;
     tc.runExprReturnType_ = nullptr;
     tc.runExprDepth_ = 0;
     tc.closureReturnType = nullptr;
+    tc.loopDepth = 0;
+    tc.loopLabels_.clear();
 }
 
 TypeChecker::CallableLiteralScope::CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType)
     : tc(checker), closureReturnType(checker.closureReturnType), blockExprDepth(checker.blockExprDepth),
-      runExprReturnType(checker.runExprReturnType_), runExprDepth(checker.runExprDepth_) {
+      runExprReturnType(checker.runExprReturnType_), runExprDepth(checker.runExprDepth_),
+      loopDepth(checker.loopDepth), loopLabels(std::move(checker.loopLabels_)) {
     tc.closureReturnType = returnType;
     tc.blockExprDepth = 0;
     tc.runExprReturnType_ = nullptr;
     tc.runExprDepth_ = 0;
+    tc.loopDepth = 0;
+    tc.loopLabels_.clear();
 }
 
 TypeChecker::CallableLiteralScope::~CallableLiteralScope() {
@@ -15823,6 +15961,8 @@ TypeChecker::CallableLiteralScope::~CallableLiteralScope() {
     tc.blockExprDepth = blockExprDepth;
     tc.runExprReturnType_ = runExprReturnType;
     tc.runExprDepth_ = runExprDepth;
+    tc.loopDepth = loopDepth;
+    tc.loopLabels_ = std::move(loopLabels);
 }
 
 TypeChecker::BodyContextScope::~BodyContextScope() {
@@ -15832,6 +15972,8 @@ TypeChecker::BodyContextScope::~BodyContextScope() {
     tc.runExprDepth_ = runExprDepth;
     tc.closureReturnType = closureReturnType;
     tc.insideInlineFunction_ = insideInline;
+    tc.loopDepth = loopDepth;
+    tc.loopLabels_ = std::move(loopLabels);
 }
 
 void TypeChecker::reportNoConstIndexOp(TypeInfo::ConstPointer base, const Node& expr) {
@@ -16839,6 +16981,7 @@ void TypeChecker::checkSpecializedBody(
     checkReturnsOnAllPaths(*specializedAst->functionDecl.body, funcType->fields.types[0],
                            *specializedAst,
                            "function '" + std::string(specializedAst->functionDecl.name.c_str()) + "'");
+    warnFlow(*specializedAst->functionDecl.body);
     noteInstantiation(diag, errorsBefore, *specializedAst, site);
 
     leaveScope();

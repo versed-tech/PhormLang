@@ -357,6 +357,7 @@ std::unique_ptr<Node> Node::clone() const {
         result->endLine = endLine;
         result->endColumn = endColumn;
         result->sourceId = sourceId;
+        if (ISymbol* label = result->loopLabel()) *label = loopLabelOf();   // a loop's `name:`
     }
     return result;
 }

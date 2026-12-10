@@ -3,18 +3,20 @@
 \chapter{Formal Grammar}
 \label{app:grammar}
 
-This appendix provides the formal grammar specification for Phorm using Extended
-Backus-Naur Form (EBNF) notation.
+This appendix gives Phorm's grammar in Extended Backus-Naur Form (EBNF). The parser
+(\texttt{transphorm/parser.cpp}) is the authority; where a rule here and the parser differ,
+the parser is right and this appendix is wrong.
 
 \section{Notation}
 
 \begin{itemize}
-    \item \textit{italic} --- Non-terminal symbols
-    \item \texttt{monospace} --- Terminal symbols (keywords, literals, operators)
-    \item \texttt{|} --- Alternation (or)
-    \item \texttt{[} ... \texttt{]} --- Optional
-    \item \texttt{\{} ... \texttt{\}} --- Zero or more repetitions
-    \item \texttt{(} ... \texttt{)} --- Grouping
+    \item \textit{lower-case-with-hyphens}: non-terminal symbols
+    \item \texttt{'quoted'}: terminal symbols (keywords, punctuation, operators)
+    \item \texttt{|}: alternation
+    \item \texttt{[} ... \texttt{]}: optional
+    \item \texttt{\{} ... \texttt{\}}: zero or more repetitions
+    \item \texttt{(} ... \texttt{)}: grouping
+    \item \texttt{--}: a comment
 \end{itemize}
 
 \section{Lexical Grammar}
@@ -22,54 +24,67 @@ Backus-Naur Form (EBNF) notation.
 \subsection{Identifiers}
 
 \begin{verbatim}
-identifier ::= (letter | '_') (letter | digit | '_')*
+identifier ::= (letter | '_') {letter | digit | '_'}
 letter     ::= 'a'..'z' | 'A'..'Z'
 digit      ::= '0'..'9'
+-- A keyword is not an identifier, and neither is a built-in type name
+-- (int, u8, size_t, ...): both are reserved. `self` is a keyword.
 \end{verbatim}
 
 \subsection{Literals}
 
 \begin{verbatim}
-integer-literal ::= decimal-literal | octal-literal | hex-literal
-decimal-literal ::= '0' | nonzero-digit digit*
-octal-literal   ::= '0' octal-digit+          -- warns when it differs from decimal
-hex-literal     ::= '0' ('x' | 'X') hex-digit+
-float-literal  ::= digit+ '.' digit+ [exponent]
-exponent        ::= ('e' | 'E') ['+' | '-'] digit+
+integer-literal ::= decimal-literal | octal-literal | hex-literal | binary-literal
+decimal-literal ::= '0' | nonzero-digit {digit}
+octal-literal   ::= '0' octal-digit {octal-digit}   -- warns when it differs from decimal
+hex-literal     ::= '0' ('x' | 'X') hex-digit {hex-digit}
+binary-literal  ::= '0' ('b' | 'B') ('0' | '1') {'0' | '1'}   -- at most 64 bits
+float-literal   ::= digit {digit} '.' digit {digit} [exponent] ['f']
+                  | digit {digit} exponent ['f']    -- 1e5 is a double
+exponent        ::= ('e' | 'E') ['+' | '-'] digit {digit}
 char-literal    ::= ''' (char | escape-sequence) '''
-string-literal  ::= '"' (char | escape-sequence)* '"'
+string-literal  ::= '"' {char | escape-sequence} '"'    -- type char*
 bool-literal    ::= 'true' | 'false'
 null-literal    ::= 'null'
--- Regex literals are not in the grammar: `/pattern/flags` and
--- `re/pattern/flags` are sigil literals the regex module registers
--- with #literal (literal-directive below; Chapter 3).
 
-escape-sequence ::= '\n' | '\r' | '\t' | '\\' | '\'' | '\"' | '\0'
+escape-sequence ::= '\n' | '\r' | '\t' | '\0' | '\\' | '\'' | '\"' | '\`'
+                  | '\{' | '\}'
+                  | '\x' hex-digit hex-digit
+                  | '\u{' hex-digit {hex-digit} '}'      -- a code point, as UTF-8
+
+-- Backtick strings (`text {expr}`), regex literals (/pattern/flags,
+-- re/pattern/flags) and map literals ({k: v}) are not in the lexical
+-- grammar: they are sigil literals a module registers with #literal
+-- (sigil-literal below). A backtick string cooks the escapes above;
+-- {{ and }} are literal braces there too.
 \end{verbatim}
 
 \subsection{Keywords}
 
 \begin{verbatim}
-keyword ::= 'if' | 'else' | 'unless' | 'while' | 'until' | 'do' |
-            'for' | 'break' | 'continue' | 'return' | 'function' |
-            'struct' | 'enum' | 'with' | 'lambda' | 'closure' |
-            'destructor' | 'this' | 'move' |
-            'coroutine' | 'yield' | 'auto' | 'const' |
+keyword ::= 'const' | 'threadlocal' | 'true' | 'false' | 'null' |
+            'struct' | 'enum' | 'union' | 'operator' | 'function' |
+            'function_ptr' | 'lambda' | 'auto' | 'extern' |
+            'if' | 'unless' | 'else' | 'while' | 'until' | 'do' | 'for' |
+            'break' | 'continue' | 'with' | 'return' |
             'switch' | 'case' | 'default' | 'fallthrough' |
-            'int' | 'float' | 'double' | 'char' | 'bool' |
-            'void' | 'null' | 'true' | 'false' |
-            'import' | 'export' | 'actor' | 'extern' |
-            'using'
--- Note: 'from' is NOT a keyword. The from-block is spelled '#from',
--- a directive, so 'from' stays available as an ordinary identifier.
--- Note: there is no 'constructor' keyword. A constructor is just a
--- 'function' whose name is a registered type and whose return type
--- is that type (or a specialization of it).
--- Note: 'string' is NOT a keyword. It (like 'Array<T>', 'umap<K,V>', ...)
--- is a struct name a module defines (string, array, umap, ..., all brought
--- in by 'import std;'), parsed as TYPE-IDENT and resolved
--- through the type registry. String literals are 'string-literal' (type
--- char*); a converting constructor turns char* into a string value.
+            'coroutine' | 'yield' | 'receives' | 'closure' |
+            'actor' | 'spawn' | 'move' | 'self' | 'this' | 'destructor' |
+            'export' | 'import' | 'as' | 'using'
+-- 43 keywords; `phorm --list-keywords` prints them.
+-- Contextual keywords: 'noinit' (as an initializer) and 'delete'
+-- (after `=` on a function). Elsewhere they are identifiers.
+
+builtin-type ::= 'Syntax' | 'bool' | 'char' | 'double' | 'f32' | 'f64' |
+                 'float' | 'i8' | 'i16' | 'i32' | 'i64' | 'int' | 'long' |
+                 'longlong' | 'short' | 'size_t' | 'u8' | 'u16' | 'u32' |
+                 'u64' | 'uchar' | 'uint' | 'ulong' | 'ulonglong' |
+                 'ushort' | 'void'
+-- The 26 built-in types. Their names are reserved: no declaration takes one.
+-- `string`, `Array<T>` and the containers are structs modules define,
+-- parsed as TYPE-IDENT. There is no `from` keyword (the directive is `#from`)
+-- and no `constructor` keyword (a constructor is a function named after
+-- its type).
 \end{verbatim}
 
 \section{Syntactic Grammar}
@@ -77,413 +92,323 @@ keyword ::= 'if' | 'else' | 'unless' | 'while' | 'until' | 'do' |
 \subsection{Program Structure}
 
 \begin{verbatim}
-program ::= {declaration}
+program ::= {import-decl | module-dir} {declaration}
+-- Imports come first; an `#if` around imports is allowed.
 
-declaration ::= import-decl
+declaration ::= function-decl | marked-decl | hook-decl | decorated-decl
+              | destructor-decl | coroutine-decl | actor-decl
+              | struct-decl | union-decl | enum-decl | forward-decl
+              | global-var-decl | using-decl
+              | operator-decl | operator-directive | literal-directive
+              | typesuffix-directive | trait-directive | add-trait-directive
+              | from-block | run-directive | assert-directive
+              | if-directive | graft-directive ';'
               | export-decl
-              | function-decl
-              | generic-function-decl
-              | destructor-decl
-              | coroutine-decl
-              | actor-decl
-              | struct-decl
-              | enum-decl
-              | forward-decl
-              | var-decl
-              | from-block
-              | run-directive
-              | assert-directive
-              | if-directive
-              | operator-decl
-              | operator-directive
-              | literal-directive
-              | marked-decl
-              | using-decl
 
-import-decl ::= 'import' identifier ['as' identifier] ';'
+import-decl ::= 'import' (identifier {'.' identifier} | string-literal)
+                ['as' identifier] ';'
+module-dir  ::= '#module_dir' string-literal ';'   -- import every module in a directory
 
-export-decl ::= 'export' (const-decl | var-decl | function-decl
-              | struct-decl | enum-decl
-              | marked-decl)
+export-decl ::= 'export' (function-decl | marked-decl | coroutine-decl
+              | actor-decl | struct-decl | union-decl | enum-decl
+              | global-var-decl | using-decl | operator-decl
+              | typesuffix-directive | from-block)
 
-from-block  ::= '#from' library-path '{' {extern-decl} '}'
-
+from-block   ::= '#from' library-path '{' {extern-decl} '}'
 library-path ::= string-literal
-               | '#if' '(' expression ')' string-literal
-                 {'#elseif' '(' expression ')' string-literal}
+               | '#if' expression string-literal
+                 {'#elseif' expression string-literal}
                  ['#else' string-literal] '#endif'
--- The selector form names one library per platform. Each branch is a
--- SINGLE string literal and is resolved at parse time, so both targets
--- share one extern list rather than duplicating it under an outer '#if'.
+-- The selector form names one library per platform; both targets share
+-- one extern list.
 
-extern-decl ::= 'extern' 'function' identifier '(' [parameter-list] ')'
+extern-decl ::= 'extern' 'function' identifier
+                '(' [parameter-list] [',' '...'] ')'
                 '->' type ['as' identifier] ';'
+                -- `...`: a C variadic function
 
-actor-decl  ::= 'actor' identifier '(' [parameter-list] ')' block
+actor-decl  ::= 'actor' identifier '(' [parameter-list] ')'
+                ['receives' type] block
+-- `receives T`: the message type `send` takes and `receive()` returns.
 
-operator-decl ::= 'operator' ['<' type-param-list '>']
-                  operator-lexeme '(' parameter-list ')'
-                  '->' type block
+hook-decl   ::= ('#on_entry' | '#on_exit') function-decl
+-- Called from the module's initialization (on_entry) or teardown (on_exit).
 
-operator-lexeme ::= op-symbol
-                  | '[]'
-                  | '()'
-
-operator-directive ::= '#operator' string-literal ','
-                       fixity-keyword ',' integer-literal ','
-                       assoc-keyword
-
-fixity-keyword ::= 'prefix' | 'infix' | 'postfix'
-assoc-keyword  ::= 'left' | 'right'
-
-literal-directive ::= '#literal' [literal-prefix] open-byte close-byte
-                      'lambda' '(' 'char*' identifier ','
-                                   'char*' identifier ')'
-                      '->' 'Syntax' block
-
-literal-prefix ::= identifier
-                 | '.'
-
-sigil-literal  ::= [literal-prefix] open-byte sigil-body close-byte
-                   [sigil-suffix]
-                   -- only for a pair a literal-directive registered
-sigil-body     ::= (byte)*          -- raw; `\` + close-byte does not close
-sigil-suffix   ::= (letter | digit)*   -- no space after close-byte
-
--- open-byte and close-byte name the OPEN+CLOSE delimiter pair, drawn
--- from the master sigil table: [] {} '' "" `` //. () and <> are
--- excluded. The prefix is optional; when present it is either an
--- IDENT (`re`, `f`, etc.) or a single `.` byte that the lexer maps
--- to the anonymous-literal slot. The handler's signature is fixed:
--- the two `char*` parameters are the raw bytes between the
--- delimiters and any trailing modifier suffix; the return type is
--- the compiler-injected `Syntax`. See Section ch11:sec:comptime-sigil
--- for the runtime contract and ch11:sec:macro-substrate-intrinsics
--- for what the handler can introspect about its call site.
+decorated-decl ::= '@' expression {'@' expression} declaration
+-- A decorator is a macro the declaration is handed to (`@json struct ...`).
 \end{verbatim}
 
 \subsection{Function Declarations}
 
 \begin{verbatim}
-function-decl ::= 'function' identifier '(' [parameter-list] ')'
-                  '->' type block
+function-decl ::= 'function' [template-params] identifier
+                  '(' [parameter-list] ')' ['->' type]
+                  (block | '=' 'delete' ';')
+-- No `-> type`: the function returns void. `= delete` declares a
+-- signature with no body (to refuse a generated copy constructor).
 
-generic-function-decl ::= 'function' '<' type-param-list '>'
-                          identifier '(' [parameter-list] ')'
-                          '->' type block
-
-type-param-list ::= identifier {',' identifier}
+template-params ::= '<' template-param {',' template-param} '>'
+template-param  ::= identifier                 -- a type parameter
+                  | 'size_t' identifier         -- a value parameter
 
 coroutine-decl ::= 'coroutine' identifier '(' [parameter-list] ')'
                    '->' type ['receives' type] block
 
 parameter-list ::= parameter {',' parameter}
 parameter      ::= type identifier
+
+marked-decl ::= decl-marker {decl-marker}
+                (function-decl | operator-decl)
+decl-marker ::= '#inline' | '#noinline' | '#nodiscard'
+-- '#inline' with '#noinline' is an error.
+
+operator-decl ::= 'operator' [template-params] ['prefix' | 'postfix']
+                  operator-lexeme '(' parameter-list ')' '->' type block
+operator-lexeme ::= op-symbol | '[]' | '()'
 \end{verbatim}
 
-\subsection{Constructor and Destructor Declarations}
+\subsection{Constructors and Destructors}
 
 \begin{verbatim}
--- A constructor has no dedicated production. It's a `function-decl`
--- (or `generic-function-decl`) whose identifier names a registered
--- type and whose return type is that type. The compiler classifies it
--- as a constructor at name-resolution time:
---
---   function StructType(parameter-list) -> StructType { ... }
---   function<T> StructType(parameter-list) -> StructType<T> { ... }
+-- A constructor has no production of its own: it is a function-decl named
+-- after a type and returning it.
+--   function Point(int x, int y) -> Point { ... }
+--   function<T> Box(T v) -> Box<T> { ... }
+--   function Point(Point* src) -> Point { ... }      -- the copy constructor
 
-destructor-decl  ::= 'destructor' ['<' type-param-list '>']
-                     struct-type-name block
+destructor-decl ::= 'destructor' [template-params] type-name block
+type-name       ::= TYPE-IDENT ['<' type-list '>']
+-- No parameter list: the receiver is `this` (a pointer to the value).
+\end{verbatim}
 
-struct-type-name ::= TYPE-IDENT
-                   | TYPE-IDENT '<' type-list '>'
+\subsection{Struct, Union and Enum Declarations}
 
--- The destructor receiver is reachable through the reserved keyword
--- `this`, which resolves to `StructType*` inside the body. There is
--- no parameter list and no `-> void` annotation.
+\begin{verbatim}
+struct-decl ::= 'struct' [template-params] identifier
+                '{' {field-decl | scoped-using} '}' [';']
+field-decl   ::= type identifier ';'
+scoped-using ::= 'using' identifier '=' type ';'
+
+union-decl ::= 'union' [template-params] identifier
+               '{' union-variant {',' union-variant} [','] '}' [';']
+union-variant ::= identifier '(' type ')'     -- every variant has a payload
+
+enum-decl ::= 'enum' [template-params] identifier [':' tag-type]
+              '{' enum-variant {',' enum-variant} [','] '}' [';']
+tag-type     ::= 'u8' | 'u16' | 'u32' | 'u64'
+enum-variant ::= identifier ['(' type ')']
+
+-- A forward declaration lets an earlier type refer to a later one. Top
+-- level only, not generic, not exported; the definition follows in the
+-- same module as the same kind.
+forward-decl ::= ('struct' | 'union' | 'enum') identifier ';'
+\end{verbatim}
+
+\subsection{Variable Declarations}
+
+\begin{verbatim}
+var-decl ::= ['const'] type declarator {',' declarator} ';'
+           | 'auto' declarator {',' declarator} ';'
+declarator ::= identifier ['=' (expression | 'noinit')]
+-- `int a = 1, b, c = a + 2;`: each name has its own initializer or none,
+-- and a later one sees an earlier one. With `auto` each name takes the type
+-- of its own initializer. A declaration with no initializer is zero
+-- (a type with a constructor is default-constructed); `noinit` skips that.
+
+global-var-decl ::= ['threadlocal'] var-decl
+\end{verbatim}
+
+\subsection{Type Aliases}
+
+\begin{verbatim}
+using-decl ::= 'using' identifier '=' type ';'
+             | 'using' template-params identifier '=' type-name ';'
+             | 'using' ('struct' | 'enum') identifier '=' '#graft' expression ';'
+-- A generic alias's type arguments may be built from its parameters:
+--   using<K, V> Cache = omap<K, Array<V>>;
+--   using<T> Ptrs = Array<T*>;
+-- The `#graft` form takes a handler that returns a struct (or enum) body.
 \end{verbatim}
 
 \subsection{Compile-Time Directives}
 
 \begin{verbatim}
-run-directive    ::= '#run' block
-                   | '#run' block ';'
+run-directive    ::= '#run' block [';']
 
-assert-directive ::= '#assert' '(' expression [',' string-literal] ')' ';'
+assert-directive ::= '#assert' '(' expression [',' string-literal] ')' [';']
 
-if-directive     ::= '#if' if-condition {declaration}
-                     ['#else' {declaration}]
+-- Top level: any compile-time expression (defines, literals, ==, !=, <,
+-- &&, ||, !, #defined(NAME)); parentheses are optional.
+if-directive ::= '#if' expression {declaration}
+                 {'#elseif' expression {declaration}}
+                 ['#else' {declaration}]
+                 '#endif'
+
+-- In a function body: the condition is parenthesized; it is an expression
+-- or, in a generic body, a type comparison.
+comptime-if-stmt ::= '#if' '(' (expression | type ('==' | '!=') type) ')'
+                     {statement}
+                     {'#elseif' '(' (expression | type ('==' | '!=') type) ')'
+                      {statement}}
+                     ['#else' {statement}]
                      '#endif'
 
-if-condition     ::= if-value ('==' | '!=') if-value
-                   | 'true' | 'false'
+comptime-switch-stmt ::= '#switch' '(' type ')' '{' {comptime-case} '}'
+comptime-case ::= 'case' type {',' type} ':' {statement}
+                | 'default' ':' {statement}
 
-if-value         ::= identifier
-                   | identifier '::' identifier
+caller-return-stmt ::= '#return' [expression] ';'    -- inside an #inline body
+caller-return-type ::= '#return_type'
 
-generic-spec-expr ::= identifier '<' type-list '>'
+operator-directive ::= '#operator' string-literal ',' fixity ','
+                       integer-literal ',' associativity [';']
+fixity        ::= 'prefix' | 'infix' | 'postfix'
+associativity ::= 'left' | 'right'
 
-using-decl ::= 'using' identifier '=' type ';'
+literal-directive ::= '#literal' [literal-prefix] open-byte close-byte
+                      'lambda' '(' 'char*' identifier ',' 'char*' identifier ')'
+                      '->' 'Syntax' block
+literal-prefix ::= identifier | '.'
 
-soa-type   ::= '#SOA' '(' struct-type [',' integer-literal] ')'
+sigil-literal ::= [literal-prefix] open-byte {byte} close-byte [sigil-suffix]
+                  -- only for a pair a literal-directive registered
+sigil-suffix  ::= {letter | digit}          -- no space before it
+-- open-byte and close-byte are a delimiter pair from [] {} '' "" `` //.
+-- The handler receives the raw bytes between them and the suffix.
 
-sob-type   ::= '#SOB' '(' struct-type ',' integer-literal ')'
+typesuffix-directive ::= '#typesuffix' identifier suffix-tokens '=' type ';'
+-- `#typesuffix T [] = Array<T>;` makes `int[]` mean Array<int>; the library
+-- registers T[], T? (Optional), T! (Result<string, T>) and T$ this way.
 
-marked-decl ::= decl-marker {decl-marker}
-                ( 'function' ['<' type-param-list '>']
-                  identifier '(' [parameter-list] ')' '->' type block
-                | 'operator' ['<' type-param-list '>']
-                  operator-lexeme '(' parameter-list ')' '->' type block )
-
-decl-marker ::= '#inline' | '#noinline' | '#nodiscard'
--- '#inline' and '#noinline' together is an error. '#nodiscard': a call
--- whose result nothing uses is warned (as is one returning a type with
--- the MUST_USE trait, such as Result<E,T>).
-
-caller-return-stmt   ::= '#return' [expression] ';'
-
-caller-return-type   ::= '#return_type'
-
--- Body-level compile-time type branching (inside generic function bodies)
-
-comptime-if-stmt     ::= '#if' type ('==' | '!=') type
-                         {statement}
-                         {'#elseif' type ('==' | '!=') type
-                          {statement}}
-                         ['#else' {statement}]
-                         '#endif'
-
-comptime-switch-stmt ::= '#switch' '(' type ')' '{'
-                         {comptime-case-clause}
-                         '}'
-
-comptime-case-clause ::= 'case' type {',' type} ':' {statement}
-                       | 'default' ':' {statement}
+trait-directive     ::= '#trait' string-literal ';'
+add-trait-directive ::= '#addTrait' [template-params] type string-literal ';'
 \end{verbatim}
 
-\subsection{Struct Declarations}
+\subsection{Types}
 
 \begin{verbatim}
-struct-decl ::= 'struct' ['<' type-param-list '>'] identifier
-                '{' {field-decl | scoped-using} '}' ';'
+type ::= ['const'] base-type {type-suffix} ['const']
 
-field-decl    ::= type identifier ';'
-scoped-using  ::= 'using' identifier '=' type ';'
-
--- A forward declaration registers the name before its definition, so a
--- type declared earlier can refer to it (a cycle between types). Top level
--- of a module only; not generic; not exported (export the definition). The
--- definition must follow in the same module, as the same kind.
-forward-decl  ::= ('struct' | 'union' | 'enum') identifier ';'
-\end{verbatim}
-
-\subsection{Enum Declarations}
-
-\begin{verbatim}
-enum-decl ::= 'enum' identifier [':' tag-type]
-                '{' enum-variant-list '}'
-
-tag-type          ::= 'u8' | 'u16' | 'u32' | 'u64'
-enum-variant-list ::= enum-variant {',' enum-variant} [',']
-enum-variant      ::= identifier ['(' type ')']
-\end{verbatim}
-
-\subsection{Type Specifications}
-
-\begin{verbatim}
-type ::= ['const'] base-type {type-suffix}
-
-base-type ::= primitive-type
-            | struct-type
-            | function-type
-            | lambda-type
-            | closure-type
-            | coroutine-type
-            | soa-type
-            | sob-type
+base-type ::= builtin-type
+            | type-name                         -- a struct, union, enum or alias
+            | identifier '.' type-name          -- module-qualified: io.File
+            | '.' type-name                     -- this unit's own: .Point
+            | identifier '::' identifier        -- a scoped alias: T::element_type
+            | function-type | lambda-type | closure-type
+            | coroutine-type | actor-type
+            | 'ExecutableResult' '<' type '>'
+            | '#return_type'
+            | '#graft' expression
+            | '#SOB' '(' type ',' expression ')'
             | 'auto'
 
-type-suffix ::= '[]'           -- array type
-              | '*'            -- pointer type
-              | '&&'           -- rvalue reference type
-              | '<' INT '>'    -- buffer type (fixed-size stack array)
-              | 'const'        -- const qualifier
-                               --   (applies to preceding type)
+type-suffix ::= '*'                              -- pointer
+              | '<' expression '>'               -- buffer: T<N>, N a compile-time
+                                                 -- expression
+              | '&&'                             -- rvalue (move constructor's src)
+              | registered-suffix                -- #typesuffix: [] ? ! $
 
-primitive-type ::= 'int' | 'float' | 'double' | 'char' | 'bool' |
-                   'void' | 'size_t'
-                   -- 'string' and 'Array<T>' are NOT primitive types --
-                   -- they are structs the modules define (modules string /
-                   -- array), parsed as TYPE-IDENT, not built-in keywords.
-                   -- (size_t and the sized integers u8/u16/... are also
-                   --  recognized through the type registry, not keywords.)
-
--- Examples:
--- const int       = const(int)
--- const int[]     = const(int[])    -- const array of int: a type suffix
---                                      applies before a leading const
--- int[] const     = const(int[])    -- the same type
--- const int<4>    = (const int)<4>  -- a const buffer is a buffer of const
--- int* const      = const(int*)     -- const pointer to int
--- const int* const = const((const int)*)
---                                   -- const pointer to const int
-
-array-type     ::= type '[]'
-pointer-type   ::= type '*'
-struct-type    ::= identifier
-function-type  ::= 'function_ptr' '(' [type-list] ')'
-                     '->' type
+function-type  ::= 'function_ptr' '(' [type-list] ')' '->' type
 lambda-type    ::= 'lambda' '(' [type-list] ')' '->' type
 closure-type   ::= 'closure' '(' [type-list] ')' '->' type
-coroutine-type ::= 'coroutine' '<' type [',' type] '>'
--- The second type argument is the `receives` message type, present
--- only when the coroutine declares one.
--- Note: umap<K,V>, omap<K,V>, uset<T>, oset<T> are module-defined (std)
--- generic struct types, parsed as regular struct-type with
--- type arguments.
+coroutine-type ::= 'coroutine' '<' type [',' type] '>'   -- second: receives type
+actor-type     ::= 'actor' '<' identifier '>'
 
 type-list ::= type {',' type}
+
+-- const placement:
+--   const int[]      = const(Array<int>)   -- a type suffix applies first
+--   int[] const      = the same type
+--   const int<4>     = (const int)<4>      -- a const buffer holds const elements
+--   int* const       = a const pointer to int
+--   const int* const = a const pointer to const int
 \end{verbatim}
 
 \subsection{Statements}
 
 \begin{verbatim}
-statement ::= var-decl
-            | expr-stmt
-            | block
-            | if-stmt
-            | unless-stmt
-            | while-stmt
-            | until-stmt
-            | do-while-stmt
-            | do-until-stmt
-            | for-stmt
-            | switch-stmt
-            | with-stmt
-            | return-stmt
-            | break-stmt
-            | continue-stmt
-            | fallthrough-stmt
-            | yield-stmt
-            | comptime-if-stmt
-            | comptime-switch-stmt
-            | string-splice-stmt        -- quote bodies only
-            | string-splice-list-stmt   -- quote bodies only
-            | asm-block-stmt
-            | empty-stmt
+statement ::= var-decl | expr-stmt | block
+            | if-stmt | unless-stmt
+            | [label ':'] loop-stmt
+            | switch-stmt | with-stmt
+            | return-stmt | break-stmt | continue-stmt | fallthrough-stmt
+            | yield-stmt | caller-return-stmt
+            | comptime-if-stmt | comptime-switch-stmt
+            | assert-directive | graft-directive ';'
+            | asm-block
+            | string-splice-stmt | string-splice-list-stmt   -- quote bodies only
+label ::= identifier
 
-var-decl   ::= type identifier ['=' expression] ';'
-             | 'const' type identifier '=' expression ';'
-             | 'auto' identifier '=' expression ';'
+expr-stmt ::= expression ';'
+block     ::= '{' {statement} '}'
 
-expr-stmt  ::= expression ';'
+if-stmt     ::= 'if' '(' expression ')' statement ['else' statement]
+unless-stmt ::= 'unless' '(' expression ')' statement ['else' statement]
 
-block      ::= '{' {statement} '}'
+loop-stmt ::= 'while' '(' expression ')' statement
+            | 'until' '(' expression ')' statement
+            | 'do' statement ('while' | 'until') '(' expression ')' ';'
+            | for-c-style | for-range | for-each
 
-if-stmt     ::= 'if' '(' expression ')' statement
-                  ['else' statement]
+for-c-style ::= 'for' '(' [for-init] ';' [expression] ';' [expression] ')'
+                statement
+for-init    ::= [type] identifier '=' expression
+-- One variable; a comma is not allowed in the init or the step.
 
-unless-stmt ::= 'unless' '(' expression ')' statement
-                  ['else' statement]
+for-range ::= 'for' expression ('..' | '..=') expression ':' identifier block
+for-each  ::= 'for' expression ':' ['const'] identifier [',' identifier] block
+-- The source is a container, a pointer to one, a coroutine call, or
+-- move(v) (a consuming loop). The bodies of for-range and for-each are
+-- blocks. The second binder of for-each is the size_t index (or a map's
+-- value).
 
-while-stmt ::= 'while' '(' expression ')' statement
+with-stmt ::= 'with' identifier block      -- `.field` in the body is identifier.field
 
-until-stmt ::= 'until' '(' expression ')' statement
-
-do-while-stmt ::= 'do' statement 'while' '(' expression ')' ';'
-
-do-until-stmt ::= 'do' statement 'until' '(' expression ')' ';'
-
-for-stmt ::= for-c-style | for-range | for-container | for-coroutine
-
-for-c-style   ::= 'for' '(' [for-init] ';' [expression] ';'
-                  [expression] ')' statement
-for-init      ::= var-decl | expression
-
-for-range     ::= 'for' expression ['..' | '..='] expression ':'
-                  identifier statement
-
-for-container ::= 'for' expression ':'
-                    ['const'] identifier [',' identifier] statement
-                  -- `for move(v): x` is a CONSUMING loop over a sequence
-                  -- container: each element is moved into x, the rest
-                  -- destroyed with v at the loop's end (Section
-                  -- "Consuming Loops").
-
-for-coroutine ::= 'for' coroutine-call ':'
-                    identifier [',' identifier] statement
-coroutine-call ::= identifier '(' [argument-list] ')'
--- Every coroutine is iterable: the loop resumes until Done and binds
--- each yielded value. A coroutine that also declares `receives` may be
--- iterated too; it simply never receives.
-
-with-stmt ::= 'with' expression block
-
-return-stmt ::= 'return' [expression] ';'
-
-break-stmt ::= 'break' [expression] ';'
-
-continue-stmt ::= 'continue' ';'
-
+return-stmt      ::= 'return' [expression] ';'
+break-stmt       ::= 'break' [label] ';'       -- no value
+continue-stmt    ::= 'continue' [label] ';'
 fallthrough-stmt ::= 'fallthrough' ';'
+yield-stmt       ::= 'yield' [expression] ';'
+-- A label names an enclosing loop of the same function: a closure or lambda
+-- body cannot break out of a loop around it.
 
-yield-stmt ::= 'yield' expression ';'
-
-switch-stmt ::= 'switch' '(' expression ')'
-                  '{' {case-clause} '}'
-
+switch-stmt ::= 'switch' '(' expression ')' '{' {case-clause} '}'
 case-clause ::= case-label {case-label} {statement}
+case-label  ::= 'case' case-pattern {',' case-pattern} ':'
+              | 'default' ':'
+case-pattern ::= expression
+               | type-name '::' identifier '(' binder {',' binder} ')'
+binder       ::= identifier | '_'
+-- A payload binding destructures the variant's payload; `_` ignores one.
+-- A `break` in a case leaves the loop around the switch.
+\end{verbatim}
 
-case-label ::= 'case' expression {',' expression} ':'
-             | 'default' ':'
-             -- Note: case Enum::Variant(ident) destructures the
-             -- payload into a binding variable (see Section 8.2
-             -- "Enum Destructuring")
+There is no empty statement: a lone \texttt{;} does not parse, and a loop with nothing to do
+in its body is written with an empty block, \texttt{while (step()) \{\}}.
 
-empty-stmt ::= ';'
+\subsection{Inline Assembly}
 
-asm-block-stmt   ::= '#asm' asm-constraint {',' asm-constraint}
-                     '{' {asm-instr} '}'
-asm-constraint   ::= 'in'      '(' register-name ',' expression ')'
-                   | 'out'     '(' register-name ',' lvalue ')'
-                   | 'clobber' '(' register-name {',' register-name} ')'
-asm-instr        ::= mnemonic [asm-operand {',' asm-operand}] ';'
-asm-operand      ::= register-name | integer-literal
-                     -- integer-literal must be the LAST operand of its
-                     -- instruction and is range-checked against imm8
-                     -- (-128..255) at type-check time.
-mnemonic         ::= identifier
-                     -- must exist in the compiler's instruction table
-                     -- (kInstrTable); unknown mnemonic is a compile-time
-                     -- error. See Section ch09:sec:inline-asm.
-register-name    ::= 'rax' | 'rbx' | ... | 'r15'      -- 64-bit GPR
-                   | 'eax' | 'ebx' | ... | 'r15d'     -- 32-bit GPR
-                   | 'xmm0' | ... | 'xmm15'           -- 128-bit SSE
-                   | 'ymm0' | ... | 'ymm15'           -- 256-bit AVX
-                     -- Writes to rsp / rbp are rejected. Explicit CALL /
-                     -- RET mnemonics inside the body are rejected. Both
-                     -- keep the SEH unwind invariants across the block.
-
-string-splice-stmt      ::= '#' identifier ';'
-string-splice-list-stmt ::= '#@' identifier ';'
-                            -- Both forms are legal only inside a
-                            -- `quote { ... }` body (parser-enforced
-                            -- via positive quoteDepth_). They are
-                            -- string-position siblings of the
-                            -- expression-position `string-splice-expr`
-                            -- / `hash-list-splice-expr` below. At
-                            -- apply time: `#x;` calls `parse_stmt`
-                            -- on the `char*` fill; `#@xs;` calls
-                            -- `parse_stmt` on each element of the
-                            -- `char*[]` fill and splices the
-                            -- parsed statements in sequence.
-                            -- Single-token lookahead distinguishes
-                            -- the bare statement form from the
-                            -- `#T name;` var-decl form (where the
-                            -- `#T` is a type-position splice) and
-                            -- from the expression-position
-                            -- `#x ...` form (where `#x` is part of
-                            -- a larger expression that follows).
+\begin{verbatim}
+asm-block ::= '#asm' ['shim' | 'pin'] [asm-constraint {',' asm-constraint}]
+              '{' {asm-line} '}'
+asm-constraint ::= 'in'  '(' register-name ',' expression ')'
+                 | 'out' '(' register-name ',' lvalue ')'
+                 | 'memread'  '(' expression ',' expression ')'
+                 | 'memwrite' '(' expression ',' expression ')'
+                 | 'clobber' '(' (register-name | 'memory')
+                               {',' (register-name | 'memory')} ')'
+                 | 'local' '(' identifier ',' asm-local-type ')'
+asm-line    ::= [identifier ':'] [asm-instr] ';'      -- an optional label
+asm-instr   ::= ['lock'] mnemonic [asm-operand {',' asm-operand}]
+asm-operand ::= register-name | ['-'] integer-literal | label-name
+              | [width-prefix] '[' address ']'
+width-prefix ::= 'byte' | 'word' | 'dword' | 'qword'
+-- mnemonic: an instruction in the compiler's instruction table. Registers are
+-- the 64/32/16/8-bit GPRs, xmm0-xmm31, ymm0-ymm31, zmm0-zmm31 and the AVX-512
+-- mask registers k1-k7 (an operand may carry {k} / {k}{z}). Writes to RSP or
+-- RBP and CALL/RET are refused. A width prefix is required where no register
+-- implies the width (memory with an immediate, MOVSXD's source) and refused
+-- where one does.
 \end{verbatim}
 
 \subsection{Expressions}
@@ -492,364 +417,232 @@ string-splice-list-stmt ::= '#@' identifier ';'
 expression ::= assignment-expr
 
 assignment-expr ::= ternary-expr
-                  | unary-expr assign-op assignment-expr
+                  | unary-expr assign-op assignment-expr      -- right-associative
+assign-op ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' |
+              '&=' | '|=' | '^=' | '<<=' | '>>=' |
+              '=@' | '+=@' | '-=@'
 
 ternary-expr ::= logical-or-expr ['?' expression ':' ternary-expr]
 
-assign-op ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' |
-              '=@' | '+=@' | '-=@'
-
--- Any operator below (binary, assign-op, prefix-op, postfix '!' and other
--- user-defined postfix operators) may be written QUALIFIED, at the same
--- precedence and associativity as the bare operator:
-operator-qualifier ::= identifier '.'     -- no whitespace before the '.'
-                     | '.'                -- the compilation unit's own
--- e.g. `a vec_a.+ b`, `vec_a.-x`, `r vec_a.!`, `a vec_a.+= b`, `a .+ b`.
--- Resolves in that module only (Section "Operators" under
--- "Qualified and Unqualified Name Resolution").
-
-logical-or-expr ::= logical-and-expr {'||' logical-and-expr}
-
+logical-or-expr  ::= logical-and-expr {'||' logical-and-expr}
 logical-and-expr ::= bitwise-or-expr {'&&' bitwise-or-expr}
-
-bitwise-or-expr ::= bitwise-xor-expr {'|' bitwise-xor-expr}
-
+bitwise-or-expr  ::= bitwise-xor-expr {'|' bitwise-xor-expr}
 bitwise-xor-expr ::= bitwise-and-expr {'^' bitwise-and-expr}
-
 bitwise-and-expr ::= equality-expr {'&' equality-expr}
-
-equality-expr ::= regex-match-expr
-                  {('==' | '!=' | '==@' | '!=@') regex-match-expr}
-
-regex-match-expr ::= relational-expr {('=~' | '!~') relational-expr}
-
-relational-expr ::= shift-expr
-                    {('<' | '<=' | '>' | '>=' |
-                      '<@' | '<=@' | '>@' | '>=@') shift-expr}
-
-shift-expr ::= additive-expr {('<<' | '>>') additive-expr}
-
-additive-expr ::= multiplicative-expr {('+' | '-' | '+@' | '-@')
-                                       multiplicative-expr}
-
+equality-expr    ::= relational-expr {('==' | '!=' | '==@' | '!=@') relational-expr}
+relational-expr  ::= shift-expr {('<' | '<=' | '>' | '>=' | '<@' | '<=@' |
+                                  '>@' | '>=@' | '=~' | '!~') shift-expr}
+shift-expr       ::= additive-expr {('<<' | '>>') additive-expr}
+additive-expr    ::= multiplicative-expr {('+' | '-' | '+@' | '-@')
+                                          multiplicative-expr}
 multiplicative-expr ::= unary-expr {('*' | '/' | '%') unary-expr}
 
 unary-expr ::= postfix-expr
              | prefix-op unary-expr
+prefix-op  ::= '-' | '+' | '!' | '~' | '&' | '*' | '++' | '--' | '++@' | '--@'
 
-prefix-op ::= '-' | '!' | '~' | '&' | '*' | '++' | '--' |
-              '++@' | '--@'
-
-postfix-expr ::= primary-expr {postfix-suffix}
-
+postfix-expr   ::= primary-expr {postfix-suffix}
 postfix-suffix ::= '++' | '--' | '@++' | '@--' | '!'
                  | ['<' type-list '>'] '(' [argument-list] ')'
                  | '[' expression {',' expression} ']'
                  | '.' identifier
-                 -- Note: expr.name(args) is rewritten to name(expr, args)
-                 -- by UFCS (see Section 4.1
-                 --                "Uniform Function Call Syntax")
+-- expr.name(args) is name(expr, args) (uniform function call syntax).
+-- A user operator declared with #operator takes its own fixity and
+-- precedence (Appendix "Operators").
+
+-- Any operator may be written qualified, at the same precedence:
+operator-qualifier ::= identifier '.'    -- no whitespace before the '.'
+                     | '.'               -- this compilation unit's own
+-- e.g. `a vec.+ b`, `vec.-x`, `r vec.!`, `a .+ b`.
 
 argument-list ::= expression {',' expression}
 
-primary-expr ::= identifier
-               | literal
+primary-expr ::= identifier | literal | sigil-literal
                | '(' expression ')'
-               | cast-expr
-               | constructor-call
-               | array-literal
-               | buffer-literal
-               | struct-literal
-               | map-literal
-               | set-literal
-               | lambda-expr
-               | closure-expr
-               | coroutine-literal
-               | block-expr
-               | if-expr
-               | list-comprehension
-               | run-expr
-               | generic-spec-expr
-               | variant-expr
-               | move-expr
-               | quote-expr              -- macro substrate
-               | splice-expr             -- inside quote bodies only
-               | splice-list-expr        -- inside quote bodies only
-               | string-splice-expr      -- inside quote bodies only
-               | hash-list-splice-expr   -- inside quote bodies only
-               | graft-directive         -- macro substrate
+               | cast-expr | constructor-call | type-expr
+               | buffer-literal | struct-literal | own-unit-literal
+               | lambda-expr | closure-expr | coroutine-literal
+               | block-expr | if-expr | comprehension
+               | variant-expr | move-expr | spawn-expr | self-expr | 'this'
+               | run-expr | defined-expr | comptime-if-expr
+               | quote-expr | graft-directive
+               | splice-expr | splice-list-expr                  -- quote bodies only
+               | string-splice-expr | hash-list-splice-expr      -- quote bodies only
 
-move-expr ::= 'move' '(' identifier ')'
+literal ::= integer-literal | float-literal | char-literal | string-literal
+          | bool-literal | null-literal
 
-variant-expr ::= variant-type '::' identifier ['(' [argument-list] ')']
-variant-type ::= identifier ['<' type-list '>'] {type-suffix}
--- A registered type suffix (#typesuffix) applies as in a type:
--- int!::ok(v) is Result<string, int>::ok(v). Without the '::' the
--- suffix token is an operator again (x! propagates).
+cast-expr        ::= type '(' expression ')'        -- int(x), u8*(p)
+constructor-call ::= type-name '(' [argument-list] ')'
+type-expr        ::= type                           -- where a type is an argument
 
+buffer-literal ::= '[' expression {',' expression} [','] ']'
+-- A buffer literal T<N>; converting constructors lift it into Array<T>,
+-- uset<T> and the other containers. `[]` (empty) is not an expression: an
+-- empty container is a plain declaration (`int[] xs;`).
 
-constructor-call ::= TYPE-IDENT '(' [argument-list] ')'
+struct-literal   ::= type-name '{' [expression {',' expression} [',']] '}'
+own-unit-literal ::= '.' '{' [field-init {',' field-init}] '}'
+field-init       ::= [identifier ':'] expression
+-- `.{...}` builds the type the context expects (the structs module).
 
-run-expr ::= '#run' block
-
-if-expr ::= 'if' '(' expression ')' block-expr
-              'else' (if-expr | block-expr)
-
-cast-expr ::= numeric-type '(' expression ')'
-
-numeric-type ::= 'int' | 'i8' | 'i16' | 'i32' | 'i64'
-               | 'u8' | 'u16' | 'u32' | 'u64'
-               | 'f32' | 'f64' | 'float' | 'double'
+lambda-expr       ::= 'lambda'    '(' [parameter-list] ')' '->' type block
+closure-expr      ::= 'closure'   '(' [parameter-list] ')' '->' type block
+coroutine-literal ::= 'coroutine' '(' [parameter-list] ')' '->' type block
 
 block-expr ::= '{' {statement} expression '}'
+if-expr    ::= 'if' '(' expression ')' block-expr 'else' (if-expr | block-expr)
 
-list-comprehension ::= '[' expression comp-for {comp-for} [comp-if] ']'
-comp-for   ::= 'for' (expression | range-expr) ':' identifier
-                 [',' identifier]
-comp-if    ::= 'if' expression
-range-expr ::= expression ('..' | '..=') expression
+comprehension ::= '[' expression comp-for {comp-for} [comp-if] ']'
+comp-for ::= 'for' (expression | expression ('..' | '..=') expression)
+             ':' identifier [',' identifier]
+comp-if  ::= 'if' expression
+-- A library form (the comprehension module). A literal range's index is
+-- size_t: [i for 0..int(10) : i] fills an int[].
 
-literal ::= integer-literal
-          | float-literal
-          | char-literal
-          | string-literal
-          | bool-literal
-          | null-literal
-          | sigil-literal  -- a #literal form: `/.../`, `re/.../`, `` `...` ``
+variant-expr ::= variant-type '::' identifier ['(' [argument-list] ')']
+variant-type ::= [identifier '.'] identifier ['<' type-list '>'] {type-suffix}
+-- A payload-less variant of an enum with payloads is a value as E::V().
+-- A registered suffix applies: int!::ok(v) is Result<string, int>::ok(v).
 
-array-literal ::= '[' [element-list] ']'
-
-buffer-literal ::= '<' [element-list] '>'
-
-element-list ::= expression {',' expression} [',']
-
-struct-literal ::= identifier '{' [field-value-list] '}'
-
-field-value-list ::= expression {',' expression} [',']
-
-map-literal ::= '{' [map-entry-list] '}'
-
-map-entry-list ::= map-entry {',' map-entry} [',']
-
-map-entry ::= expression ':' expression
-
-set-literal ::= '{' expression ','
-                    [expression {',' expression}] [','] '}'
-
-lambda-expr       ::= 'lambda'    '(' [parameter-list] ')'
-                       '->' type block
-
-closure-expr      ::= 'closure'   '(' [parameter-list] ')'
-                       '->' type block
-
-coroutine-literal ::= 'coroutine' '(' [parameter-list] ')'
-                       '->' type block
+move-expr     ::= 'move' '(' identifier ')'
+spawn-expr    ::= 'spawn' ['<' expression '>'] '(' identifier {',' expression} ')'
+                  -- the optional argument is the actor's stack size in KB
+self-expr     ::= 'self' '(' ')'
+run-expr      ::= '#run' block
+defined-expr  ::= '#defined' '(' identifier ')'
+comptime-if-expr ::= '#if' '(' expression ')' expression
+                     {'#elseif' '(' expression ')' expression}
+                     '#else' expression '#endif'
 \end{verbatim}
 
 \subsection{Macro Substrate: Quote, Splice, Graft}
 
-The following productions are legal only in the contexts noted.
-`splice-expr`, `splice-list-expr`, `string-splice-expr` and
-`hash-list-splice-expr` require a positive quote nesting depth
-(parser-enforced); outside a `quote { ... }` body, the corresponding
-tokens are a parse error. See Chapter ch12:ch:macros for the
-runtime contract; this section is the formal shape only.
+The splice forms require a positive quote depth: outside a \texttt{quote \{ ... \}} body their
+tokens are a parse error. Chapter~\ref{ch:macros} gives the runtime contract; this section is
+the shape only.
 
 \begin{verbatim}
-quote-expr ::= 'quote' block-expr
-               -- Produces a Syntax value. The block body may
-               -- contain splice forms.
+quote-expr ::= 'quote' block-expr          -- a Syntax value; the body may splice
 
-splice-expr ::= '$' identifier
-              | '$' '(' expression ')'
-              -- Identity mode. Fill must be Syntax-typed.
+splice-expr ::= '$' identifier | '$' '(' expression ')'
+-- The operand is an identifier or a parenthesized expression; a call after
+-- it is a call of the spliced value (`$callee($arg)`). The fill is Syntax;
+-- a spliced TYPE followed by `(...)` is a constructor call.
 
-splice-list-expr ::= '$@' identifier
-                   | '$@' '(' expression ')'
-                   -- Identity mode at a sequence position
-                   -- (block stmts, call args, buffer-literal
-                   -- elements, struct fields). Fill must be
-                   -- Syntax[].
+splice-list-expr ::= '$@' identifier | '$@' '(' expression ')'
+-- At a sequence position (statements, arguments, elements, fields); the
+-- fill is Syntax[].
 
-string-splice-expr ::= '#' identifier
-                       -- Single token (`#ident` is lexed as a
-                       -- DIRECTIVE token; the parser routes
-                       -- DIRECTIVE tokens with non-keyword names
-                       -- to this production when quoteDepth_ > 0).
-                       -- Mode is determined by grammatical
-                       -- position: expression -> parse_expr,
-                       -- type -> parse_type, name position
-                       -- (var-decl, fn-decl, struct-decl,
-                       -- param-decl, field-decl, member-access
-                       -- RHS) -> ident. Fill must be char*.
-
-hash-list-splice-expr ::= '#@' identifier
-                          -- Single token (HASH_AT_IDENT). At
-                          -- a sequence position. Statement-list
-                          -- position calls parse_stmt on each
-                          -- element; expression-sequence
-                          -- positions call parse_expr on each
-                          -- element. Fill must be char*[].
+string-splice-expr    ::= '#' identifier    -- fill char*, parsed by position:
+                                            -- an expression, a type or a name
+hash-list-splice-expr ::= '#@' identifier   -- fill char*[], each parsed in turn
+string-splice-stmt      ::= '#' identifier ';'
+string-splice-list-stmt ::= '#@' identifier ';'
 
 graft-directive ::= '#graft' expression
-                    -- Comptime-evaluates the operand (Syntax-
-                    -- typed) and splices its AST in place. Legal
-                    -- at expression, statement, and type
-                    -- positions; the position-specific binding
-                    -- shape differs (see Chapter ch12:ch:macros).
+-- Runs the operand (a Syntax value) at compile time and splices the result
+-- at an expression, statement, type or declaration position.
 \end{verbatim}
 
-The `\#`-prefix family disambiguates by token shape and quote
-position. The lexer scans `\#@ident` as one HASH\_AT\_IDENT token;
-`\#ident` produces a DIRECTIVE token whose name is the identifier.
-Outside a quote body, DIRECTIVE tokens are dispatched by their
-name (`\#run`, `\#graft`, `\#assert`, etc.). Inside a quote body,
-DIRECTIVE tokens whose name is not one of the known directive
-keywords (run, graft, return\_type, assert) are treated as
-`string-splice-expr`; HASH\_AT\_IDENT is always treated as
-`hash-list-splice-expr` inside a quote.
-
-Name-position splices on declarations are surfaced through
-`nameExpr` carriers on the matching declaration kinds (VAR\_DECL,
-FUNCTION\_DECL, STRUCT\_DECL, FIELD\_DECL, MEMBER\_ACCESS), parallel
-to type-position splices through `typeExpr`. These carriers
-serialize through .pmod so quote templates round-trip across
-module load.
+The \texttt{\#} family is told apart by token shape and position. \texttt{\#@ident} is one
+token; \texttt{\#ident} is a directive token. Inside a quote body a directive token whose name
+is not a directive (\texttt{run}, \texttt{graft}, \texttt{return\_type}, \texttt{assert}, ...)
+is a string splice.
 
 \section{Operator Precedence}
 
-Operators are listed from lowest to highest precedence:
+From loosest to tightest. The numbers are the parser's precedence scale, which a
+\texttt{\#operator} directive uses too.
 
-\begin{enumerate}
-    \item Assignment: \texttt{=}, \texttt{+=}, \texttt{-=}, \texttt{*=},
-          \texttt{/=}, \texttt{\%=}, \texttt{=@}, \texttt{+=@}, \texttt{-=@}
-          (right-associative)
-    \item Ternary: \texttt{?:} (right-associative)
-    \item Logical OR: \texttt{||} (left-associative)
-    \item Logical AND: \texttt{\&\&} (left-associative)
-    \item Bitwise OR: \texttt{|} (left-associative)
-    \item Bitwise XOR: \texttt{\^{}} (left-associative)
-    \item Bitwise AND: \texttt{\&} (left-associative)
-    \item Equality: \texttt{==}, \texttt{!=}, \texttt{==@}, \texttt{!=@} (left-associative)
-    \item Regex Match: \texttt{=\textasciitilde}, \texttt{!\textasciitilde} (left-associative)
-    \item Relational: \texttt{<}, \texttt{<=}, \texttt{>}, \texttt{>=},
-          \texttt{<@}, \texttt{<=@}, \texttt{>@}, \texttt{>=@} (left-associative)
-    \item Shift: \texttt{<<}, \texttt{>>} (left-associative)
-    \item Additive: \texttt{+}, \texttt{-}, \texttt{+@}, \texttt{-@}
-          (left-associative)
-    \item Multiplicative: \texttt{*}, \texttt{/}, \texttt{\%}
-          (left-associative)
-    \item Unary: \texttt{-}, \texttt{!}, \texttt{\~{}}, \texttt{\&},
-          \texttt{*}, \texttt{++}, \texttt{-{}-}, \texttt{++@}, \texttt{-{}-@}
-          (right-associative)
-    \item Postfix: \texttt{()}, \texttt{[]}, \texttt{.}, \texttt{++},
-          \texttt{-{}-}, \texttt{@++}, \texttt{@-{}-}, \texttt{!} (left-associative)
-\end{enumerate}
+\begin{center}
+\begin{tabular}{rlll}
+\toprule
+\textbf{Level} & \textbf{Class} & \textbf{Operators} & \textbf{Assoc.} \\
+\midrule
+1  & Assignment     & \texttt{= += -= *= /= \%= \&= |= \^{}= <<= >>= =@ +=@ -=@} & right \\
+2  & Ternary        & \texttt{?:} & right \\
+3  & Logical OR     & \texttt{||} & left \\
+5  & Logical AND    & \texttt{\&\&} & left \\
+7  & Bitwise OR     & \texttt{|} & left \\
+8  & Bitwise XOR    & \texttt{\^{}} & left \\
+9  & Bitwise AND    & \texttt{\&} & left \\
+10 & Equality       & \texttt{== != ==@ !=@} & left \\
+11 & Relational     & \texttt{< <= > >= <@ <=@ >@ >=@ =\textasciitilde{} !\textasciitilde{}} & left \\
+12 & Shift          & \texttt{<< >>} & left \\
+13 & Additive       & \texttt{+ - +@ -@} & left \\
+20 & Multiplicative & \texttt{* / \%} & left \\
+40 & Prefix         & \texttt{- + ! \textasciitilde{} \& * ++ -{}- ++@ -{}-@} & right \\
+50 & Postfix        & \texttt{() [] . ++ -{}- @++ @-{}- !} & left \\
+\bottomrule
+\end{tabular}
+\end{center}
 
 \section{Disambiguating Rules}
 
-\subsection{Expression vs. Statement}
+\subsection{Declaration or Expression}
 
-Statement parsing uses lookahead to distinguish:
+A statement that begins with a type followed by a name is a declaration; otherwise it is an
+expression statement. A statement may begin with \texttt{lambda}, \texttt{closure} or
+\texttt{function\_ptr} as a type (\texttt{lambda(int) -> int f = ...;}).
 
-\begin{itemize}
-    \item Type keyword → Variable declaration
-    \item Otherwise → Expression statement
-\end{itemize}
+\subsection{Array Type or Indexing}
 
-\subsection{Array Type vs. Array Indexing}
+In a type position \texttt{int[]} is the array type (the \texttt{[]} type suffix); in an
+expression \texttt{arr[i]} indexes.
 
-Context determines meaning:
+\subsection{Dereference or Multiplication}
 
-\begin{itemize}
-    \item In type position: \texttt{int[]} is array type
-    \item In expression position: \texttt{arr[i]} is array indexing
-\end{itemize}
+A prefix \texttt{*} dereferences; an infix \texttt{*} multiplies.
 
-\subsection{Pointer Dereference vs. Multiplication}
+\subsection{Regex Literal or Division}
 
-\begin{itemize}
-    \item Prefix \texttt{*} → Dereference operator
-    \item Infix \texttt{*} → Multiplication operator
-\end{itemize}
-
-\subsection{Regex Literal vs. Division}
-
-The parser, not the lexer, decides what a \texttt{/} is, by its position. Where an operand is
-expected (after an operator, \texttt{(}, \texttt{,}, \texttt{=}, a keyword such as
+The parser, not the lexer, decides what a \texttt{/} is, by position. Where an operand is
+expected (after an operator, \texttt{(}, \texttt{,}, \texttt{=}, or a keyword such as
 \texttt{return}) it begins a bare regex literal, when a module has registered one
-(\texttt{regex} does); after an operand it is division. A literal is an operand, so an operator
-after it is infix. The prefixed \texttt{re/} form is recognised by the lexer and needs no
-position.
+(\texttt{regex} does); after an operand it is division. The prefixed \texttt{re/} form is
+recognized by the lexer and needs no position.
 
 \begin{lstlisting}
-int x = a / b;               // Division (after an operand)
-Re r = /pattern/;            // Regex literal (after =)
-if (s =~ /test/ && ok) {}    // Regex literal (after =~), then && after it
-Re c = re/\*+/;              // The prefixed form: a bare literal cannot start with *
+int x = a / b;               // division (after an operand)
+Re r = /pattern/;            // a regex literal (after =)
+if (s =~ /test/ && ok) {}    // a regex literal (after =~), then && after it
+Re c = re/\*+/;              // the prefixed form: a bare literal cannot start with *
 \end{lstlisting}
 
-\subsection{Brace Expression Disambiguation}
+\subsection{Braces}
 
-Brace-delimited expressions are disambiguated \emph{structurally}, not by a
-baked-in separator lookahead: the parser first attempts to parse the body as a
-block expression. If that parse fails, the brace expression routes to the
-\texttt{\{\}} literal handler of the \texttt{pair} module (a \texttt{\#literal \{\}} sigil,
-brought in by \texttt{import std;}), which
-interprets the body as map entries.
-
-\begin{itemize}
-    \item \texttt{\{} keyword/stmt/\dots{}\ → Block expression (attempted first)
-    \item \texttt{\{key: value, ...\}} → Map literal, produced by the \texttt{\{\}}
-          sigil once the block-expression parse fails
-\end{itemize}
-
-There is no built-in set-literal brace form. Sets are constructed from buffer
-literals (\texttt{<...>}); their converting constructors lift the buffer into
-the set. A single-element brace such as \texttt{\{42\}} is a block expression,
-and an empty \texttt{\{\}} is \emph{not} an empty map --- use default
-construction for an empty container.
+A brace in an expression is parsed as a block expression first. If that fails, the
+\texttt{\{\}} literal handler of the \texttt{pair} module (brought in by \texttt{import std;})
+reads the body as map entries. There is no brace set literal: a set is built from a buffer
+literal, which its converting constructor lifts.
 
 \begin{lstlisting}
-uset<int> s = <42>;         // Buffer literal, lifted into the set
-uset<int> t = <10, 20, 30>;
-umap<int,string> m;         // Empty map (default-constructed; not {})
-int x = {42};               // Block expression returning 42
+uset<int> s = [10, 20, 30];      // a buffer literal, lifted into the set
+umap<int, string> m;             // an empty map: a plain declaration
+umap<int, int> n = {1: 10, 2: 20};   // map entries
+int x = {42};                    // a block expression
 \end{lstlisting}
 
-\subsection{With Statement Scope}
+\subsection{With Statements}
 
-Inside \texttt{with} block:
-
-\begin{itemize}
-    \item \texttt{.field} → Member access on with object
-    \item \texttt{TypeName\{...\}} → Not allowed (ambiguous with struct literal)
-\end{itemize}
+Inside a \texttt{with} block, \texttt{.field} is a member of the \texttt{with} variable.
 
 \section{Grammar Notes}
 
-\subsection{Semicolon Insertion}
+\subsection{Semicolons}
 
-Phorm does not have automatic semicolon insertion. All statements must end with
-explicit semicolons (except blocks).
+There is no automatic semicolon insertion. A statement ends with a semicolon unless it ends
+with a block.
 
 \subsection{Dangling Else}
 
-The dangling else problem is resolved by associating \texttt{else} with the
-nearest \texttt{if}:
+An \texttt{else} belongs to the nearest \texttt{if}:
 
 \begin{lstlisting}
 if (a)
     if (b)
         stmt1;
     else
-        stmt2;  // Associates with inner if
-\end{lstlisting}
-
-\subsection{Empty Statements}
-
-A lone semicolon is a valid empty statement:
-
-\begin{lstlisting}
-while (condition);  // Loop with empty body
+        stmt2;  // belongs to the inner if
 \end{lstlisting}

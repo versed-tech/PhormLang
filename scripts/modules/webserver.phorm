@@ -1200,7 +1200,6 @@ function _wait_for_connections(int ms) -> bool {
         sleep_ms(10);
         waited += 10;
     }
-    return false;
 }
 
 // True when `option` appears as a comma-separated Connection token.

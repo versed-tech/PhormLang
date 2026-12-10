@@ -1,0 +1,69 @@
+// loop_labels_selftest.phorm -- `name: <loop>` and `break name;` / `continue name;`, on every
+// loop kind: range for, C-style for, while, do-while, for-each over an array (rewritten into a
+// C-style for by the checker, which keeps the label), over a map, over a coroutine, and inside a
+// generic, whose body is instantiated from its template.
+import std;
+import testkit;
+
+coroutine labels_nums() -> int { for 0..5 : i { yield int(i); } }
+
+function<T> first_pair(const T[] xs, T target) -> int {
+    int found = -1;
+    search: for xs : a, i {
+        for xs : b, j {
+            if (i != j && *a + *b == target) { found = int(i * 10 + j); break search; }
+        }
+    }
+    return found;
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+
+    string ranges;
+    outer: for 0..4 : i {
+        for 0..4 : j {
+            if (j == 2) { continue outer; }
+            if (i == 3) { break outer; }
+            ranges << i << j << " ";
+        }
+    }
+    fails += eq_s("range for: continue and break the outer loop", ranges, "00 01 10 11 20 21 ");
+
+    int n = 0;
+    int[] xs = [1, 2, 3];
+    scan: while (true) {
+        for xs : x {
+            if (*x == 2) { ++n; if (n == 3) { break scan; } continue scan; }
+        }
+    }
+    fails += eq_i("while around a for-each", n, 3);
+
+    int k = 0;
+    w: do { for 0..10 : q { if (q == 1) { break w; } ++k; } } while (true);
+    fails += eq_i("do-while", k, 1);
+
+    string cfor;
+    c: for (int a = 0; a < 3; ++a) {
+        for labels_nums() : v { if (v == 1) { continue c; } cfor << a << v << " "; }
+    }
+    fails += eq_s("C-style for around a coroutine loop", cfor, "00 10 20 ");
+
+    umap<string, int> m;
+    set(m, "a", 1);
+    set(m, "b", 2);
+    int seen = 0;
+    entries: for m : key, value {
+        for 0..3 : z { ++seen; continue entries; }
+    }
+    fails += eq_i("a map for-each", seen, 2);
+
+    int[] pairs = [1, 4, 6, 9];
+    fails += eq_i("inside a generic", first_pair(pairs, 10), 3);
+
+    int inner = 0;
+    named: for xs : x { for xs : y { if (*y == 2) { break named; } ++inner; } }
+    fails += eq_i("an array for-each", inner, 1);
+    return fails;
+}

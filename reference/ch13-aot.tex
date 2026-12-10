@@ -176,6 +176,8 @@ that imports it links the archive instead of compiling the module again. It is t
 Phorm-to-Phorm form: unlike a shared library it carries no runtime, and its exports are not
 restricted to C types. \texttt{-{}-preempt} also archives versions of its functions that charge
 an actor's time slice, so an actor calling into the library can be preempted inside it.
+The command also writes the module's \texttt{.pmod} (\texttt{geom.pmod}) beside the archive, which
+the importing program reads for the module's declarations.
 
 \section{Comparison}
 

@@ -16,6 +16,8 @@ Literal expressions represent constant values:
 
 \begin{lstlisting}
 42              // Integer literal
+0xFF            // Hexadecimal integer literal (255)
+0b1010          // Binary integer literal (10), up to 64 bits; 0B1010 also
 3.14            // Floating-point literal
 'x'             // Character literal
 "hello"         // String literal
@@ -77,13 +79,19 @@ Where \texttt{PointerType*} is any pointer type. This reinterprets the pointer
 without changing the underlying address:
 
 \begin{lstlisting}
-u8* raw = alloc(sizeof<int>());
-int* ip = int*(raw);     // Cast u8* to int*
-u8* back = u8*(ip);      // Cast int* back to u8*
+int v = 258;
+int* ip = &v;
+char* bytes = char*(ip);     // View the int's bytes: bytes[0] is 2, bytes[1] is 1
 \end{lstlisting}
 
 The \texttt{u8*} type acts as a generic pointer (like C's \texttt{void*}) and
-implicitly converts to/from any \texttt{T*} when passed as function arguments.
+converts implicitly to and from any \texttt{T*}, so \texttt{int* ip = alloc(sizeof<int>());}
+needs no cast. A cast the language would make by itself (\texttt{int*(raw)} for a
+\texttt{u8* raw}, or between two integer pointer types) draws a warning that the
+conversion happens by itself. Casting between a floating-point and an integer
+pointer is an error; use \texttt{bit\_cast<T>(v)} from the \texttt{memory} module.
+A cast keeps \texttt{const}: \texttt{u8*(p)} of a \texttt{const char* p} is a
+\texttt{const u8*}.
 
 \subsubsection{Pointer-to-Integer Casts}
 \label{sec:pointer-to-integer-casts}
@@ -133,6 +141,7 @@ Unary expressions apply operators to single operands.
 \begin{lstlisting}
 -x              // Negate value of x
 -42             // Negative literal
++x              // Unary plus: the value of x
 \end{lstlisting}
 
 Type: Same as operand (must be numeric).
@@ -219,7 +228,7 @@ function(arg1, arg2)    // Call with multiple arguments
 Type: Return type of the function.
 
 \begin{lstlisting}
-int sum(int a, int b) -> int {
+function sum(int a, int b) -> int {
     return a + b;
 }
 
@@ -248,7 +257,7 @@ print(s.trim().to_lower());   // trim(s), then to_lower(result)
 
 The compiler rewrites \texttt{x.f(args)} to \texttt{f(x, args)} during type
 checking. Overload resolution, auto-ref, and generic specialization all work
-unchanged. Plain member access (\texttt{p.x}) is unaffected --- UFCS only
+unchanged. Plain member access (\texttt{p.x}) is unaffected: UFCS only
 applies when the dot-expression is followed by a call.
 
 \textbf{Priority:} Module-qualified calls (\texttt{math.sin(x)}) take precedence
@@ -270,12 +279,24 @@ int[] numbers = [10, 20, 30];
 int second = numbers[1];    // second = 20
 \end{lstlisting}
 
+Indexing an \texttt{Array} is unchecked: an index out of range is undefined
+behaviour, not an exception. Compiling with \texttt{-{}-define=ARRAY\_CHECKED}
+makes \texttt{[]}, \texttt{pop} and \texttt{erase} panic on a bad index, and
+\texttt{at(arr, i)} always checks. An index given as a string literal
+(\texttt{arr["index"]}) draws a warning, since the literal reads as its first
+character.
+
 \subsection{Error Propagation Operator}
 \label{sec:error-propagation}
 
-The \texttt{!} operator provides concise error propagation for result-style enums.
-When applied to an enum value, it either unwraps the success payload or returns
-early with the error.
+The postfix \texttt{!} operator provides concise error propagation. When applied to
+a fallible value, it either unwraps the success payload or returns early with the
+error. It is not built into the compiler: it is a library postfix operator
+declared per type. The \texttt{result} module declares it for
+\texttt{Result<E, T>}, and the \texttt{io} module for \texttt{File},
+\texttt{FileRW}, \texttt{Socket} and \texttt{SocketRW}. An enum of the program's
+own does not get it by having an \texttt{error} first variant; applying \texttt{!}
+to one is a compile error until the program declares the operator for it.
 
 \begin{lstlisting}
 expr!           // Unwrap success or propagate error
@@ -287,32 +308,35 @@ Type: The success variant's payload type.
 
 The \texttt{!} operator requires:
 \begin{enumerate}
-    \item The operand must be an enum with \texttt{error} as its first variant
-    \item The enclosing function must return an enum with \texttt{error} as first variant
-    \item The error payload types must match between operand and return type
+    \item The operand must be a type the operator is declared for (a \texttt{Result}, or one of the I/O types)
+    \item The enclosing function (or closure) must return a \texttt{Result}, or another enum with an \texttt{error} variant
+    \item The operand's error payload is passed to the error variant of the enclosing function's return type, so that variant must accept it
 \end{enumerate}
+
+Using \texttt{!} in a function that returns anything else, such as \texttt{int}
+in \texttt{main}, is a compile error. \texttt{T!} is shorthand for
+\texttt{Result<string, T>}, so \texttt{int!} names a result with a
+\texttt{string} error and an \texttt{int} payload.
 
 \subsubsection{Semantics}
 
 \begin{lstlisting}
-enum Result : u8 { error(string), ok(int) };
-
-function readFile(string path) -> Result {
-    // Returns Result::error("...") or Result::ok(bytes)
+function readFile(string path) -> Result<string, int> {
+    // Returns Result<string, int>::error("...") or Result<string, int>::ok(bytes)
 }
 
-function processFile(string path) -> Result {
+function processFile(string path) -> Result<string, int> {
     int bytes = readFile(path)!;  // Early return on error
-    return Result::ok(bytes * 2);
+    return Result<string, int>::ok(bytes * 2);
 }
 \end{lstlisting}
 
 The expression \texttt{readFile(path)!} is equivalent to:
 \begin{lstlisting}
 {
-    Result __tmp = readFile(path);
-    if (__tmp.tag == Result::error) {
-        return Result::error(__tmp.error);  // Propagate error
+    Result<string, int> __tmp = readFile(path);
+    if (__tmp.tag != Result<string, int>::ok) {
+        return Result<string, int>::error(__tmp.error);  // Propagate error
     }
     __tmp.ok  // Unwrap success payload
 }
@@ -322,7 +346,7 @@ The expression \texttt{readFile(path)!} is equivalent to:
 
 \texttt{Result} is for a failure the \emph{caller} could act on. A violated internal
 invariant is not that: there is nothing sensible to hand back, and the caller has no
-decision to make. For those, call \texttt{panic(string)} --- it takes a message and does
+decision to make. For those, call \texttt{panic(string)}: it takes a message and does
 not return.
 
 Phorm has no exceptions, so these two are the whole vocabulary; there is no \texttt{throw}
@@ -333,11 +357,11 @@ to reach for and none is planned (see Appendix~\ref{app:keywords}).
 Multiple \texttt{!} operators can be chained:
 
 \begin{lstlisting}
-function pipeline() -> Result {
+function pipeline() -> Result<string, int> {
     int a = step1()!;
     int b = step2(a)!;
     int c = step3(b)!;
-    return Result::ok(c);
+    return Result<string, int>::ok(c);
 }
 \end{lstlisting}
 
@@ -356,8 +380,10 @@ process(getData()! + offset);
 
 \begin{lstlisting}
 obj.field       // Access struct field
-obj.method      // Access method (planned)
 \end{lstlisting}
+
+Structs have no methods; a call written \texttt{obj.f(args)} is the uniform
+function call syntax of Section~\ref{sec:ufcs}.
 
 Type: Type of the field.
 
@@ -412,8 +438,8 @@ Type: \texttt{bool}.
 
 Short-circuit evaluation:
 \begin{itemize}
-    \item \texttt{a \&\& b} --- If \texttt{a} is false, \texttt{b} is not evaluated
-    \item \texttt{a || b} --- If \texttt{a} is true, \texttt{b} is not evaluated
+    \item \texttt{a \&\& b}: if \texttt{a} is false, \texttt{b} is not evaluated
+    \item \texttt{a || b}: if \texttt{a} is true, \texttt{b} is not evaluated
 \end{itemize}
 
 \subsection{Bitwise Operators}
@@ -619,6 +645,7 @@ x -= 3;         // Equivalent to: x = x - 3
 x *= 2;         // Equivalent to: x = x * 2
 x /= 4;         // Equivalent to: x = x / 4
 x %= 3;         // Equivalent to: x = x % 3
+x &= 6;         // Bitwise: also |= ^= <<= >>=
 \end{lstlisting}
 
 Pointer compound assignment uses the \texttt{@}-suffixed forms to
@@ -640,13 +667,14 @@ Array literals create arrays with specified elements:
 
 \begin{lstlisting}
 [1, 2, 3]               // int[] with 3 elements
-[1.0, 2.0, 3.0]         // float[] with 3 elements
+[1.0, 2.0, 3.0]         // double[] with 3 elements (float[] where one is declared)
 ["a", "b", "c"]         // string[] with 3 elements
 [1, 2, 3,]              // Trailing comma allowed
-[]                      // Empty array (type inferred)
 \end{lstlisting}
 
 Type: \texttt{T[]} where \texttt{T} is the element type. Trailing commas are permitted.
+There is no empty array literal: an empty array is a plain declaration,
+\texttt{int[] xs;}, which default-constructs it.
 
 \subsection{Nested Arrays}
 
@@ -658,8 +686,10 @@ Type: \texttt{T[]} where \texttt{T} is the element type. Trailing commas are per
 \label{sec:comprehensions}
 
 List comprehensions provide a concise syntax for creating arrays by transforming
-and filtering existing sequences. They are pure syntax sugar that desugars to
-regular for-loops during parsing.
+and filtering existing sequences. They are not built into the compiler: the
+\texttt{comprehension} module (part of \texttt{std}) defines the \texttt{[}
+literal handler that rewrites a comprehension into a block expression of
+ordinary for-loops.
 
 \subsection{Syntax}
 
@@ -670,10 +700,10 @@ regular for-loops during parsing.
 
 \textbf{Components:}
 \begin{itemize}
-    \item \texttt{expression} --- Output expression evaluated for each element
-    \item \texttt{source} --- Source array or range expression
-    \item \texttt{pattern} --- Element binding (optionally with index)
-    \item \texttt{if condition} --- Optional filter condition
+    \item \texttt{expression}: output expression evaluated for each element
+    \item \texttt{source}: source array or range expression
+    \item \texttt{pattern}: element binding (optionally with index)
+    \item \texttt{if condition}: optional filter condition
 \end{itemize}
 
 \subsection{Basic Mapping}
@@ -712,17 +742,22 @@ Generate arrays from numeric ranges:
 
 \begin{lstlisting}
 // Exclusive range (0..n)
-int[] range = [i for 0..10: i];
+int[] range = [i for 0..int(10): i];
 // Result: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 // Inclusive range (0..=n)
-int[] inclusive = [i for 0..=10: i];
+int[] inclusive = [i for 0..=int(10): i];
 // Result: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
 // Transform range elements
-int[] doubled = [i * 2 for 0..5: i];
+int[] doubled = [i * 2 for 0..int(5): i];
 // Result: [0, 2, 4, 6, 8]
 \end{lstlisting}
+
+The index of a range with literal bounds is a \texttt{size\_t}, so
+\texttt{[i for 0..10: i]} produces a \texttt{size\_t} element and cannot be pushed
+onto an \texttt{int[]}. Writing a bound as \texttt{int(10)} makes the index an
+\texttt{int}. Alternatively the result is declared \texttt{size\_t[]}.
 
 \subsection{Index Binding}
 
@@ -730,9 +765,12 @@ Access element index during iteration:
 
 \begin{lstlisting}
 int[] numbers = [10, 20, 30];
-int[] indexed = [x + i for numbers: x, i];
+int[] indexed = [x + int(i) for numbers: x, i];
 // Result: [10, 21, 32]
 \end{lstlisting}
+
+The index is a \texttt{size\_t}, so it needs the narrowing \texttt{int(i)} to be
+added into an \texttt{int} result.
 
 \subsection{Multiple Generators (Nested Iteration)}
 
@@ -748,31 +786,36 @@ int[] products = [x * y for xs: x for ys: y];
 
 \subsection{Nested Comprehensions}
 
-Create multi-dimensional arrays:
+A comprehension cannot appear directly as the output expression of another:
+the inner one has no declared type to take its element type from. Build a
+multi-dimensional array by moving the inner comprehension into a function whose
+return type names it:
 
 \begin{lstlisting}
-// 2D array
-int[][] matrix = [[i + j for 0..3: j] for 0..3: i];
-// Result: [[0,1,2], [1,2,3], [2,3,4]]
+function row(int i) -> int[] {
+    return [i + j for 0..int(3): j];
+}
 
-// 3D array
-int[][][] cube = [
-    [[i+j+k for 0..2: k] for 0..2: j]
-    for 0..2: i
-];
+// 2D array
+int[][] matrix = [row(i) for 0..int(3): i];
+// Result: [[0,1,2], [1,2,3], [2,3,4]]
 \end{lstlisting}
+
+The same pattern nests to any depth: a function returning \texttt{int[][]} built
+from a comprehension over \texttt{int[]}-returning calls gives a 3D array.
 
 \subsection{Complex Expressions}
 
 Comprehensions support arbitrary expressions:
 
 \begin{lstlisting}
+int[] numbers = [1, 5, 3, 9, 2];
+
 // Function calls
-function double(int x) -> int { return x * 2; }
-int[] doubled = [double(x) for numbers: x];
+function twice(int x) -> int { return x * 2; }
+int[] doubled = [twice(x) for numbers: x];
 
 // Boolean expressions
-int[] numbers = [1, 5, 3, 9, 2];
 bool[] above_five = [x > 5 for numbers: x];
 
 // Compound conditions
@@ -788,41 +831,24 @@ List comprehensions are syntactic sugar that desugar to for-loops:
 int[] squared = [x * x for numbers: x if x > 0];
 \end{lstlisting}
 
-\textbf{Parser produces:}
+\textbf{The \texttt{comprehension} module produces:}
 \begin{lstlisting}
 int[] squared = {
-    auto __comp_result_0 = [];
+    auto __comp_result;
     for numbers: x {
-        if (x > 0) {
-            push(&__comp_result_0, x * x);
-        }
+        if (x > 0) push(__comp_result, x * x);
     }
-    __comp_result_0
+    __comp_result
 };
 \end{lstlisting}
 
-Note that \texttt{push} takes its first argument by pointer (\texttt{Array<T>*}),
-so the desugared code uses \texttt{\&\_\_comp\_result\_0} to pass the address of
-the accumulator array.
-
-When the source expression is an rvalue (not a simple identifier), the parser
-binds it to a temporary variable \texttt{\_\_comp\_src\_N} for lifetime safety,
-ensuring the source outlives the iteration:
-
-\begin{lstlisting}
-// User writes:
-int[] doubled = [x * 2 for getNumbers(): x];
-
-// Parser produces:
-int[] doubled = {
-    auto __comp_result_0 = [];
-    auto __comp_src_0 = getNumbers();
-    for __comp_src_0: x {
-        push(&__comp_result_0, x * 2);
-    }
-    __comp_result_0
-};
-\end{lstlisting}
+The accumulator \texttt{auto \_\_comp\_result;} has no initializer: its type
+(\texttt{int[]} here) flows from the declaration the comprehension initializes.
+This is why a comprehension needs a declared target type, and why a nested
+comprehension, which has none, does not compile. Each generator
+(\texttt{source: pattern}) is copied verbatim into a \texttt{for} header, so a
+source that is an rvalue (a call such as \texttt{getNumbers()}) is evaluated
+once by the for-each loop itself.
 
 This desugaring ensures:
 \begin{itemize}
@@ -830,7 +856,6 @@ This desugaring ensures:
     \item Type checking works automatically
     \item Escape analysis optimizes storage locations
     \item Memory management is automatic
-    \item Rvalue sources are kept alive for the duration of the loop
 \end{itemize}
 
 \subsection{Performance}
@@ -912,7 +937,7 @@ The types are inferred from the literal contents:
 
 \begin{lstlisting}
 umap<int, int> counts = {1: 100, 2: 200};      // Explicit type
-umap<string, float> scores = {"alice": 95.5};  // Explicit type
+umap<string, double> scores = {"alice": 95.5}; // Explicit type
 umap<int, int> m = {1: 100, 2: 200,};         // Trailing comma allowed
 \end{lstlisting}
 
@@ -932,7 +957,7 @@ Map literals and block expressions both use braces. The parser disambiguates
 \emph{structurally}: it first attempts to parse the body as a block expression,
 and only if that parse fails does the brace expression route to the \texttt{pair} module's
 \texttt{\{\}} literal handler (part of \texttt{std}), which reads the body as map entries. There is no
-brace set literal --- sets are built from buffer literals (\texttt{<...>}).
+brace set literal: a set is built from a bracket literal (\texttt{[1, 2, 3]}).
 
 \begin{lstlisting}
 // Map literal: routes to the {} sigil once the block parse fails
@@ -943,9 +968,9 @@ int x = { 5 + 10 };         // Block returning 15
 int y = { int a = 5; a };   // Block with statement
 int z = {42};               // Block returning 42
 
-// Sets use buffer literals, not braces
-uset<int> s = <1, 2, 3>;    // uset<int>
-uset<int> one = <42>;       // Single-element set (no trailing comma needed)
+// Sets use bracket literals, not braces
+uset<int> s = [1, 2, 3];    // uset<int>
+uset<int> one = [42];       // Single-element set
 \end{lstlisting}
 
 \subsection{Map Operations}
@@ -968,26 +993,31 @@ remove(m, 1);                   // Delete entry
 clear(m);                       // Remove all entries
 \end{lstlisting}
 
+\texttt{get} (and so \texttt{m[k]}) returns a pointer to the value stored under the key.
+A key that is not in the map is inserted with a default value first, so reading a
+missing key grows the map. Test with \texttt{contains} before reading when that
+matters. An \texttt{omap} behaves the same way, and its keys need both \texttt{<}
+and \texttt{==} (the \texttt{ORDERED} and \texttt{EQUATABLE} traits).
+
 \section{Set Construction}
 
-Sets have no brace literal. They are constructed from buffer literals
-(\texttt{<...>}); a set's converting constructor lifts the buffer's elements into
-the set:
+Sets have no brace literal. A bracket literal is a buffer literal, and a set's
+converting constructor lifts the buffer's elements into the set:
 
 \begin{lstlisting}
-<1, 2, 3>                   // buffer literal -> uset<int> via converting ctor
-<"apple", "banana">         // -> uset<string>
-<42>                        // single-element set (no trailing comma needed)
+uset<int> a = [1, 2, 3];               // buffer literal -> uset<int>
+uset<string> b = ["apple", "banana"];  // uset<string>
+uset<int> c = [42];                    // single-element set
 \end{lstlisting}
 
 \subsection{Set Construction Syntax}
 
-The default set type is \texttt{uset<T>} (hash set). To create an ordered set,
-declare the variable with an explicit \texttt{oset<T>} type:
+A set takes the type the variable declares. Declare \texttt{uset<T>} for a hash set
+and \texttt{oset<T>} for an ordered set:
 
 \begin{lstlisting}
-uset<int> hs = <3, 1, 2>;    // Hash set (unordered)
-oset<int> os = <3, 1, 2>;    // Ordered set (sorted iteration)
+uset<int> hs = [3, 1, 2];    // Hash set (unordered)
+oset<int> os = [3, 1, 2];    // Ordered set (sorted iteration)
 uset<int> empty;             // Empty set (default-constructed)
 \end{lstlisting}
 
@@ -995,11 +1025,11 @@ Element types must be hashable (for \texttt{uset}) or orderable (for \texttt{ose
 
 \subsection{Set as Global Initializer}
 
-Buffer literals can initialize set-typed global variables:
+Bracket literals can initialize set-typed global variables:
 
 \begin{lstlisting}
-uset<int> PRIMES = <2, 3, 5, 7, 11>;
-oset<string> NAMES = <"alice", "bob", "charlie">;
+uset<int> PRIMES = [2, 3, 5, 7, 11];
+oset<string> NAMES = ["alice", "bob", "charlie"];
 
 function main() -> int {
     if (contains(PRIMES, 7)) {
@@ -1256,13 +1286,19 @@ auto add = lambda (int a, int b) -> int {
 int result = add(10, 20);   // result = 30
 \end{lstlisting}
 
+A variable can instead be declared with the lambda type spelled out:
+
+\begin{lstlisting}
+lambda(int, int) -> int add = lambda (int a, int b) -> int { return a + b; };
+\end{lstlisting}
+
 \section{Operator Precedence}
 
 Operators are evaluated according to precedence (highest to lowest):
 
 \begin{enumerate}
     \item Postfix: \texttt{()} \texttt{[]} \texttt{.} \texttt{++} \texttt{-{}-} \texttt{!}
-    \item Prefix: \texttt{!} \texttt{\~{}} \texttt{-} \texttt{\&} \texttt{*} \texttt{++} \texttt{-{}-}
+    \item Prefix: \texttt{!} \texttt{\~{}} \texttt{-} \texttt{+} \texttt{\&} \texttt{*} \texttt{++} \texttt{-{}-}
     \item Multiplicative: \texttt{*} \texttt{/} \texttt{\%}
     \item Additive: \texttt{+} \texttt{-}
     \item Shift: \texttt{<<} \texttt{>>}
@@ -1320,9 +1356,17 @@ All expressions are type-checked at compile time:
 Type errors are reported by the compiler:
 
 \begin{lstlisting}
-int x = "hello";        // Error: incompatible types
 int* p = 42;            // Error: int cannot convert to int*
-arr["index"];           // Error: index must be int
+int w = { return 42; }; // Error: return not allowed in a block expression
+\end{lstlisting}
+
+A string literal given where an integer is expected is not an error: a string
+literal is a \texttt{char*}, a pointer reads as what it points to, and so the
+literal reads as its first character. The compiler warns:
+
+\begin{lstlisting}
+int x = "hello";        // Warning: reads as its first character, 'h' (x = 104)
+arr["index"];           // Warning: the index reads as 'i'
 \end{lstlisting}
 
 \section{Expression Examples}
@@ -1332,8 +1376,13 @@ arr["index"];           // Error: index must be int
 \begin{lstlisting}
 int a = 10, b = 20, c = 30;
 int result = a + b * c - 5;     // result = 605
-float ratio = a / b;             // ratio = 0.5
+float ratio = a / b;             // ratio = 0 (integer division, then converted)
+float exact = float(a) / float(b);  // exact = 0.5
 \end{lstlisting}
+
+Several variables of one type are declared together with a comma; each name has
+its own initializer or none, and a later one sees an earlier one
+(\texttt{int p = 1, q = p + 2;}).
 
 \subsection{Conditionals}
 

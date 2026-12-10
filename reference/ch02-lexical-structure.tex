@@ -89,7 +89,7 @@ Point2D
 \begin{lstlisting}
 2fast        // Cannot start with digit
 my-var       // Hyphen not allowed
-class        // Reserved keyword
+struct       // Reserved keyword
 \end{lstlisting}
 
 \section{Keywords}
@@ -99,26 +99,24 @@ cannot be used as identifiers.
 
 \subsection{Keyword List}
 
-\begin{longtable}{lll}
+\begin{longtable}{lp{0.68\textwidth}}
 \toprule
-\textbf{Control Flow} & \textbf{Declarations} & \textbf{Types} \\
+\textbf{Group} & \textbf{Keywords} \\
 \midrule
-\texttt{if} & \texttt{function} & \texttt{int} \\
-\texttt{else} & \texttt{struct} & \texttt{float} \\
-\texttt{unless} & \texttt{enum} & \texttt{double} \\
-\texttt{while} & \texttt{lambda} & \texttt{char} \\
-\texttt{until} & \texttt{destructor} & \texttt{bool} \\
-\texttt{do} & & \texttt{void} \\
-\texttt{for} & \textbf{Other} & \texttt{auto} \\
-\texttt{break} & \texttt{return} & \\
-\texttt{continue} & \texttt{with} & \\
-& \texttt{const} & \\
-& \texttt{null} & \\
-& \texttt{true} & \\
-& \texttt{false} & \\
-& \texttt{this} & \\
+Control flow & \texttt{if else unless while until do for break continue with return switch case default fallthrough} \\
+Declarations & \texttt{struct enum union function function\_ptr lambda operator destructor extern const threadlocal export import as using} \\
+Values & \texttt{true false null this self auto} \\
+Closures, coroutines, actors & \texttt{closure coroutine yield receives actor spawn move} \\
 \bottomrule
 \end{longtable}
+
+\texttt{phorm --list-keywords} prints the same list. Two contextual keywords,
+\texttt{noinit} and \texttt{delete}, are keywords only where the grammar expects
+them and are ordinary identifiers elsewhere. The 26 built-in type names are
+reserved too: \texttt{bool char double f32 f64 float i8 i16 i32 i64 int long
+longlong short size\_t u8 u16 u32 u64 uchar uint ulong ulonglong ushort void}
+and \texttt{Syntax}. \texttt{class} is not a keyword and is an ordinary
+identifier.
 
 \textbf{No \texttt{constructor} keyword.} A constructor is a function
 whose name matches a registered type and whose return type is that
@@ -128,14 +126,13 @@ Chapter~\ref{ch:functions} for details. \texttt{this} is reserved for
 the implicit value-receiver inside a \texttt{destructor T \{ ... \}}
 body.
 
-\textbf{Note:} The \textbf{Types} column lists the built-in primitive
-type names. Type names that \emph{look} built-in but are \emph{not}
-keywords --- \texttt{string}, \texttt{Array<T>}, \texttt{umap<K,V>},
-\texttt{oset<T>}, etc. --- are module-defined structs (e.g.\ \texttt{string}
+\textbf{Note:} Type names that \emph{look} built-in but are \emph{not}
+reserved: \texttt{string}, \texttt{Array<T>}, \texttt{umap<K,V>},
+\texttt{oset<T>}, etc., are module-defined structs (e.g.\ \texttt{string}
 and \texttt{Array<T>} live in modules \texttt{string} / \texttt{array}),
 recognized through the type registry, not the lexer. (String literals
 \texttt{"..."} have type \texttt{char*} and implicitly construct a
-\texttt{string} via a converting constructor where one is expected ---
+\texttt{string} via a converting constructor where one is expected;
 see the \emph{String Literals} subsection below.)
 
 See Appendix~\ref{app:keywords} for complete keyword descriptions.
@@ -146,7 +143,7 @@ Literals represent constant values of various types.
 
 \subsection{Integer Literals}
 
-Integer literals represent whole numbers in decimal, octal, or hexadecimal notation:
+Integer literals represent whole numbers in decimal, octal, hexadecimal, or binary notation:
 
 \begin{lstlisting}
 42          // Decimal
@@ -154,6 +151,7 @@ Integer literals represent whole numbers in decimal, octal, or hexadecimal notat
 -100        // Negative (unary minus operator)
 0xFF        // Hexadecimal (255)
 0x1A2B      // Hexadecimal (6699)
+0b1010      // Binary (10)
 010         // Octal (8) -- warns
 \end{lstlisting}
 
@@ -168,16 +166,17 @@ is always decimal: \texttt{09.5} is 9.5.
 
 \textbf{Grammar:}
 \begin{verbatim}
-integer-literal ::= decimal-literal | octal-literal | hex-literal
+integer-literal ::= decimal-literal | octal-literal | hex-literal | bin-literal
 decimal-literal ::= '0' | nonzero-digit digit*
 octal-literal   ::= '0' octal-digit+
 hex-literal     ::= '0' ('x' | 'X') hex-digit+
+bin-literal     ::= '0' ('b' | 'B') ('0' | '1')+
 nonzero-digit   ::= '1'..'9'
 octal-digit     ::= '0'..'7'
 hex-digit       ::= digit | 'a'..'f' | 'A'..'F'
 \end{verbatim}
 
-\textbf{Note:} Binary literals (\texttt{0b...}) are planned but not yet implemented.
+A binary literal holds up to 64 bits.
 
 \subsection{Floating-Point Literals}
 
@@ -198,11 +197,12 @@ signed literal (\texttt{-3.0}) is a literal all the same. Without context, they 
 
 \textbf{Grammar:}
 \begin{verbatim}
-float-literal ::= digit+ '.' digit+ (exponent)?
+float-literal ::= digit+ '.' digit+ (exponent)? | digit+ exponent
 exponent      ::= ('e' | 'E') ('+' | '-')? digit+
 \end{verbatim}
 
-Scientific notation (e.g., \texttt{1.23e-4}) is supported.
+Scientific notation (e.g., \texttt{1.23e-4}) is supported, and the dot is optional
+when an exponent is present (\texttt{1e5} is 100000.0).
 
 \subsection{Character Literals}
 
@@ -235,7 +235,7 @@ Character literals are of type \texttt{char} (8-bit ASCII character).
 \texttt{\textbackslash'} & Single quote \\
 \texttt{\textbackslash"} & Double quote \\
 \texttt{\textbackslash 0} & Null character \\
-\texttt{\textbackslash`}, \texttt{\textbackslash\{}, \texttt{\textbackslash\}} & Backtick, braces (for interpolated literals) \\
+\texttt{\textbackslash`}, \texttt{\textbackslash\{}, \texttt{\textbackslash\}} & Backtick, braces (all three in interpolated literals) \\
 \texttt{\textbackslash x}\textit{HH} & The byte with hex value \textit{HH} (exactly two digits) \\
 \texttt{\textbackslash u\{}\textit{H\ldots}\texttt{\}} & A Unicode scalar value (1--6 hex digits), as its UTF-8 bytes \\
 \bottomrule
@@ -263,7 +263,8 @@ String literals represent sequences of characters enclosed in double quotes:
 
 String literals are of type \texttt{char*} (pointer to null-terminated read-only character data). They implicitly convert to \texttt{string} when assigned to a \texttt{string} variable or passed where a \texttt{string} is expected.
 
-String literals support the same escape sequences as character literals.
+String literals support the same escape sequences as character literals, and
+so do interpolated literals (below).
 
 \subsubsection{Adjacent Literal Concatenation}
 
@@ -311,12 +312,13 @@ Interpolated strings use backticks and allow embedded expressions:
 \begin{itemize}
     \item Delimited by backticks (\texttt{`})
     \item Expressions inside \texttt{\{...\}} are evaluated and converted to strings
-    \item Use \texttt{\{\{} to produce a literal \texttt{\{}
+    \item Use \texttt{\{\{} or \texttt{\textbackslash\{} to produce a literal \texttt{\{}, and \texttt{\}\}} or \texttt{\textbackslash\}} for a literal \texttt{\}}
+    \item The other escapes (\texttt{\textbackslash n}, \texttt{\textbackslash x41}, \texttt{\textbackslash u\{430\}}, ...) are cooked as in \texttt{"..."}
 \end{itemize}
 
 \textbf{Desugaring:}
 
-Backtick interpolation is not a built-in lexer or parser form---it is the
+Backtick interpolation is not a built-in lexer or parser form: it is the
 \texttt{string} module's bare no-prefix \texttt{\#literal} handler (defined in
 \texttt{string.phorm}; see the compile-time chapter). The handler expands each
 backtick literal at compile time into a block expression that concatenates the
@@ -341,6 +343,7 @@ string msg = {
 \textbf{Escape Sequences:}
 \begin{lstlisting}
 `Use {{braces}} like this`  // Result: "Use {braces} like this"
+`Use \{braces\} too`        // Result: "Use {braces} too"
 \end{lstlisting}
 
 \textbf{Nested Expressions:}
@@ -392,6 +395,7 @@ classified into several categories.
 \texttt{/} & Division & \texttt{a / b} \\
 \texttt{\%} & Modulo & \texttt{a \% b} \\
 \texttt{-} & Negation (unary) & \texttt{-a} \\
+\texttt{+} & Unary plus & \texttt{+a} \\
 \bottomrule
 \end{tabular}
 \caption{Arithmetic operators}
@@ -541,13 +545,13 @@ value operations by the \texttt{@} symbol:
 Punctuation tokens delimit and structure code:
 
 \begin{itemize}
-    \item \texttt{;} --- Statement terminator
-    \item \texttt{,} --- Separator (parameters, arguments, elements)
-    \item \texttt{:} --- Type annotation, range separator
-    \item \texttt{\{} \texttt{\}} --- Block delimiters
-    \item \texttt{(} \texttt{)} --- Expression grouping, parameter lists
-    \item \texttt{[} \texttt{]} --- Array literals, indexing
-    \item \texttt{->} --- Function return type
+    \item \texttt{;}: Statement terminator
+    \item \texttt{,}: Separator (parameters, arguments, elements, the names of one declaration)
+    \item \texttt{:}: Loop label, range separator
+    \item \texttt{\{} \texttt{\}}: Block delimiters
+    \item \texttt{(} \texttt{)}: Expression grouping, parameter lists
+    \item \texttt{[} \texttt{]}: Array literals, indexing
+    \item \texttt{->}: Function return type
 \end{itemize}
 
 \section{Operator Precedence}

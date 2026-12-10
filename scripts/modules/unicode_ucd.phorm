@@ -480,5 +480,4 @@ export function value_index(string[][]* values, string_view name) -> u16 {
     string m;
     m << "unicode_ucd: unknown property value '" << name << "'";
     panic(m);
-    return 0;
 }

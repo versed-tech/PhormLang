@@ -124,6 +124,9 @@
     <ClCompile Include="type_checker.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="flow_warnings.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="diagnostic.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

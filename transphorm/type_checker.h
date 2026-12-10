@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -152,6 +153,7 @@ public:
     // returned local into its payload (returnedLocalMoves).
     const Node* returnValueExpr_ = nullptr;
     int loopDepth = 0;  // Track loop nesting for break/continue validation
+    std::vector<ISymbol> loopLabels_;   // each enclosing loop's label, innermost last (empty: none)
     int blockExprDepth = 0;  // Track block expression nesting for return validation
     int switchDepth = 0;  // Track switch nesting for fallthrough validation
     bool inCoroutine = false;  // Track if we're inside a coroutine function
@@ -182,6 +184,8 @@ public:
         int runExprDepth;
         TypeInfo::ConstPointer closureReturnType;
         bool insideInline;
+        int loopDepth;                      // a body's break/continue are its own loops'
+        std::vector<ISymbol> loopLabels;
         BodyContextScope(TypeChecker& checker, const Node* body);
         ~BodyContextScope();
         BodyContextScope(const BodyContextScope&) = delete;
@@ -192,13 +196,16 @@ public:
     // scope's life the closure return type is `returnType`, the block-expression depth zero
     // (each branch of a `?:` is a block expression, so a literal in one would have every
     // `return` refused), and no #run block encloses it (a literal inside `#run { ... }` would
-    // have its returns checked as the block's). All are restored on destruction.
+    // have its returns checked as the block's), and no loop of the enclosing function around it
+    // (a `break` in it cannot leave a loop outside it). All are restored on destruction.
     struct CallableLiteralScope {
         TypeChecker& tc;
         TypeInfo::ConstPointer closureReturnType;
         int blockExprDepth;
         TypeInfo::ConstPointer runExprReturnType;
         int runExprDepth;
+        int loopDepth;
+        std::vector<ISymbol> loopLabels;
         CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType);
         ~CallableLiteralScope();
         CallableLiteralScope(const CallableLiteralScope&) = delete;
@@ -555,10 +562,11 @@ public:
     // (return, a call that cannot return, `while (true)` with no break, an exhaustive
     // switch whose every case leaves); any other shape is assumed to complete.
     bool canCompleteNormally(const Node& stmt) const;
-    // Does a `break` in this loop body leave THIS loop (not one nested inside it)?
-    bool breaksOutOf(const Node& stmt) const;
-    // The same for `continue`.
-    bool continuesIn(const Node& stmt) const;
+    // Does a `break` in this loop body leave THIS loop (labeled `label`, empty for none) to the
+    // code after it? A `break label;` in a loop nested inside does too.
+    bool breaksOutOf(const Node& body, ISymbol label) const;
+    // Does a `break` or `continue` in this statement leave it for a loop around it?
+    bool jumpsOutOf(const Node& stmt) const;
     // Does every path through this statement leave the FUNCTION -- a `return` or a call that
     // cannot return -- with no `break` or `continue` on the way? A move made inside such a
     // statement never reaches the code after it. Unrecognised shapes answer no, which keeps
@@ -567,12 +575,23 @@ public:
     // The same for a statement list, a block's or a switch case's: it leaves at the first
     // statement that does, provided nothing before it could `break` or `continue`.
     bool leavesFunction(const std::vector<std::unique_ptr<Node>>& stmts) const;
-    // Checks a loop's body; a body that always leaves the function keeps its moves to itself.
-    void checkLoopBody(Node& body);
+    // Checks a loop's body, with the loop's `name:` label (empty for none) in scope for the
+    // `break name;` / `continue name;` inside; a body that always leaves the function keeps its
+    // moves to itself.
+    void checkLoopBody(Node& body, ISymbol label);
+    // A `break name;` / `continue name;` (`what`) whose label no enclosing loop has is an error.
+    void checkLoopLabelRef(ISymbol label, const char* what, const Node& stmt);
     // Reports a non-void function or closure whose body can reach its end without a
     // `return`. `what` names it in the diagnostic ("function 'f'", "closure").
     void checkReturnsOnAllPaths(const Node& body, TypeInfo::ConstPointer returnType,
                                 const Node& site, const std::string& what);
+    // The flow warnings over a checked body (flow_warnings.cpp): a zero-initialized local read
+    // where only some paths assigned it, a pointer local dereferenced where no path did, and a
+    // statement after one that never completes.
+    void warnFlow(const Node& body);
+    // The flow warnings reported (source, line, column, message): a generic body is checked once
+    // per instantiation, and says the same once.
+    std::unordered_set<std::string> flowWarnings_;
 
     // The enum whose tag `expr` reads when it is `<enum expr>.tag` (through a pointer or
     // const), else nullptr. For a payload enum `.tag` types as an integer, so the scrutinee
@@ -1218,6 +1237,10 @@ public:
     // computed (non-literal) argument at a numeric slot. An ordinary call's and a constructor
     // call's arguments both.
     TypeInfo::ConstPointer argSlotHint(const AgreedSlotTypes& agreed, size_t i, const Node* arg) const;
+    // A generic's parameter `i` as the arguments before it deduce it (for an argument that
+    // takes its type from the slot), or null.
+    TypeInfo::ConstPointer deducedSlotType(const AgreedSlotTypes& agreed,
+                                           const std::vector<TypeInfo::ConstPointer>& argTypes, size_t i);
     PHORM_NOINLINE bool checkExprCallIdentifierArgs(Node& expr, ISymbol name,
                                                     const AgreedSlotTypes& agreed,
                                                     std::vector<TypeInfo::ConstPointer>& argTypes,

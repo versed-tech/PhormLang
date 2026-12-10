@@ -615,8 +615,6 @@ function _ws_client_recv(WsClient* c, int timeout_ms, bool* timed_out) -> WsEven
         ws_keepalive_on_rx(&c.ka);
         append(&c.parser.buf, rx.bytes);
     }
-    // unreachable
-    return WsEvent::Disconnected();
 }
 
 // =============================================================================

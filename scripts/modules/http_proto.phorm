@@ -618,7 +618,6 @@ export function chunk_next(ChunkDecoder* d) -> ChunkResult {
     case ChunkPhase::Trailers: return _chunk_read_trailers(d);
     case ChunkPhase::Complete: return ChunkResult::Done();
     }
-    return ChunkResult::Violation("unreachable chunk phase");
 }
 
 // --- the encoding half -------------------------------------------------------

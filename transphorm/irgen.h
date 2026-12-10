@@ -1382,6 +1382,8 @@ public:
     // because THIS one inlined a call. Same hazard the per-function reset of
     // `inlineCounter_` / `inlineCopies_` exists for.
     std::unordered_set<int64_t> scopesWithOwnedSlots_;
+    // The scopes a local was declared in (declareVar), keyed and reset like the set above.
+    std::unordered_set<int64_t> scopesWithLocals_;
     // Undo a scope that owns nothing: pop its bookkeeping and erase the
     // SCOPE_BEGIN at `beginIdx` in `beginBlock`. Only valid for a scope that
     // declared no variables, which a condition scope never does.
@@ -1746,14 +1748,20 @@ public:
         // separate places, and a second field would have to be kept in step at all
         // three.
         bool perIterationOnly = false;
+        ISymbol name;   // the loop's `name:` label (empty for none): `break name;` targets it
     };
     std::vector<LoopContext> loopStack_;
+    // The assignment an expression statement is made of, whose value nothing reads
+    // (genAssignmentOp makes no value for it).
+    const Node* assignValueUnused_ = nullptr;
 
-    void pushLoop(BasicBlock* breakTarget, BasicBlock* continueTarget, size_t scopeDepth);
+    void pushLoop(BasicBlock* breakTarget, BasicBlock* continueTarget, size_t scopeDepth, ISymbol name);
     void popLoop();
     void pushPerIterationClause();
     void popPerIterationClause();
     LoopContext* currentLoop();
+    // The loop a `break` / `continue` leaves: the innermost, or with a label the one named so.
+    LoopContext* targetLoop(ISymbol label);
 
     // =========================================================================
     // Context Save/Restore (for nested function generation: lambdas, closures)
@@ -1772,6 +1780,7 @@ public:
         std::vector<int64_t> scopeIdStack;
         std::vector<BasicBlock*> scopeBeginBlock;
         std::unordered_set<int64_t> scopesWithOwnedSlots;
+        std::unordered_set<int64_t> scopesWithLocals;
         std::vector<StmtTempScope> stmtTempScopes;
         int32_t stackOffset;
         std::unordered_set<int32_t> stackInlineOffsets;
@@ -1840,7 +1849,7 @@ public:
     // branching, preemption check, and pushLoop/popLoop. Leaves currentBlock_
     // at the loop's end block.
     void emitPointerForeachLoop(VReg elemReg, VReg endReg, ISymbol indexName,
-                                size_t elemSize, const Node& body);
+                                size_t elemSize, const Node& body, ISymbol loopName);
     // The variables of a pointer for-each: the element, bound to the cursor `elemReg`
     // (its own pointer value; the elements are the source's), and the `, i` counter if
     // any. Returns the counter's name, empty when there is none.
@@ -1860,6 +1869,7 @@ public:
     // CFG-side rotation is placement-only).
     struct LoopEmitPlan {
         const char* labelPrefix = nullptr;   // "while" / "for" / "rangefor" / "do"
+        ISymbol loopName;                    // the source `name:` label, for `break name;`
         const Node* body = nullptr;
         // The source condition, which opens the per-iteration condition scope (the borrow
         // frame audit names the scope by it). Null for a synthesized one (range-for).

@@ -776,6 +776,8 @@ void Node::serializeStmtKinds(std::vector<uint8_t>& buf, AstSerializeContext& ct
     default:
         serializeMetaKinds(buf, ctx);
     }
+    // A loop's `name:`, last in its record (ast.phorm's decoder reads it there too).
+    if (const_cast<Node*>(this)->loopLabel()) writeSym(buf, loopLabelOf(), ctx);
 }
 
 void Node::serializeMetaKinds(std::vector<uint8_t>& buf, AstSerializeContext& ctx) const {
@@ -1381,6 +1383,10 @@ std::unique_ptr<Node> Node::deserializeStmtKinds(NodeKind nk, const uint8_t* d, 
     default:
         result = deserializeMetaKinds(nk, d, o, sz, ctx);
         break;
+    }
+    // A loop's `name:`, last in its record (serializeStmtKinds).
+    if (result) {
+        if (ISymbol* label = result->loopLabel()) *label = readSym(d, o, sz, ctx);
     }
     return result;
 }

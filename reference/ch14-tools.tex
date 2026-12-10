@@ -99,6 +99,12 @@ are in \texttt{tools/vscode-phorm/README.md} in the source repository.
 Any editor with an LSP client can use the server: configure it to run the command above for
 \texttt{.phorm} files.
 
+The words an editor colours come from the compiler: \texttt{phorm -{}-list-keywords} prints the
+keywords, the contextual keywords and the built-in type names. \texttt{tools/editor\_grammars.phorm}
+writes the Visual Studio Code TextMate grammar and the Notepad++ language
+(\texttt{tools/phorm-notepadpp.xml}) from those lists; with \texttt{-{}-check} it exits 1 if either is
+stale.
+
 \section{Bindings for C Libraries: \texttt{bindgen}}
 \label{sec:bindgen}
 

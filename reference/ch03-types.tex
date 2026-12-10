@@ -12,11 +12,11 @@ and type operations.
 The Phorm type system provides:
 
 \begin{itemize}
-    \item \textbf{Static typing} --- All types resolved at compile time
-    \item \textbf{Type inference} --- Automatic type deduction with \texttt{auto}
-    \item \textbf{Structural typing} --- Types compared by structure, not name
-    \item \textbf{Type safety} --- Strong compile-time type checking
-    \item \textbf{Type interning} --- Types are canonicalized (pointer equality)
+    \item \textbf{Static typing}: All types resolved at compile time
+    \item \textbf{Type inference}: Automatic type deduction with \texttt{auto}
+    \item \textbf{Nominal typing}: Two structs with the same fields are different types
+    \item \textbf{Type safety}: Strong compile-time type checking
+    \item \textbf{Type interning}: Types are canonicalized (pointer equality)
 \end{itemize}
 
 \section{Primitive Types}
@@ -32,14 +32,14 @@ Primitive types represent basic values.
 \textbf{Type} & \textbf{Size} & \textbf{Range} \\
 \midrule
 \texttt{int} & 32 bits & $-2^{31}$ to $2^{31}-1$ \\
-\texttt{char} & 8 bits & 0 to 255 (ASCII) \\
+\texttt{char} & 8 bits & $-128$ to $127$ (ASCII text uses 0 to 127) \\
 \texttt{size\_t} & 64 bits & 0 to $2^{64}-1$ \\
 \bottomrule
 \end{tabular}
 \caption{C-style integer types}
 \end{table}
 
-All integer types are signed except \texttt{char} and \texttt{size\_t}.
+\texttt{int} and \texttt{char} are signed; \texttt{size\_t} and the \texttt{u8} to \texttt{u64} types below are unsigned.
 
 \subsubsection{Fixed-Size Integer Types}
 
@@ -70,6 +70,7 @@ i8 small = -10;
 u16 port = 8080;
 i32 count = 1000000;
 u64 bigId = 0xFFFFFFFFFFFFFFFF;
+u8 mask = 0b1010;          // binary literal, up to 64 bits
 \end{lstlisting}
 
 \subsection{Floating-Point Types}
@@ -94,13 +95,13 @@ The fixed-size aliases \texttt{f32} and \texttt{f64} are equivalent to \texttt{f
 The \texttt{bool} type represents boolean values:
 
 \begin{itemize}
-    \item \texttt{true} --- Represented as 1
-    \item \texttt{false} --- Represented as 0
+    \item \texttt{true}: Represented as 1
+    \item \texttt{false}: Represented as 0
 \end{itemize}
 
 \subsection{String Type}
 
-The \texttt{string} type is a 16-byte struct defined by the \texttt{string} module, which \texttt{import std;} brings in (as does \texttt{import string;}). It uses Small String Optimization (SSO): strings up to 14 characters are stored inline (no heap allocation). Longer strings use a heap-allocated \texttt{Array<char>} buffer.
+The \texttt{string} type is a 16-byte struct defined by the \texttt{string} module, which \texttt{import std;} brings in (as does \texttt{import string;}). It uses Small String Optimization (SSO): strings up to 14 characters are stored inline (no heap allocation). Longer strings use a heap-allocated buffer, a \texttt{ThinArray<char>} (see the array memory layout below).
 
 \begin{lstlisting}
 string message = "Hello, World!";
@@ -342,7 +343,7 @@ The \texttt{null} literal represents a null pointer with context-sensitive typin
 
 \begin{lstlisting}
 int* p = null;          // null typed as int*
-if (p == null) { }      // null typed from p's type
+if (p ==@ null) { }     // null typed from p's type (==@ compares the addresses)
 void* generic = null;   // null typed as void*
 \end{lstlisting}
 
@@ -359,7 +360,7 @@ equivalent to C's \texttt{void*}:
 
 \begin{lstlisting}
 u8* raw = alloc(sizeof<int>());   // Generic allocation
-int* ip = int*(raw);              // Cast to typed pointer
+int* ip = raw;                    // u8* converts to a typed pointer implicitly
 free(ip);                         // Implicit int* -> u8*
 \end{lstlisting}
 
@@ -373,7 +374,7 @@ u8* bp = u8*(typed_ptr);    // Cast to u8* (byte pointer)
 double* dp = double*(bp);   // Cast to double*
 \end{lstlisting}
 
-Only pointer-to-pointer casts are allowed. The cast is a no-op at the machine level---it
+Only pointer-to-pointer casts are allowed. The cast is a no-op at the machine level: it
 reinterprets the address without changing the underlying value.
 
 \section{Rvalue Reference Types}
@@ -400,18 +401,18 @@ A type with no cleanup (a POD) is never given up: any POD value binds its
 beside it still wins), and \texttt{move()} of a POD is a plain copy. So one generic
 \texttt{function<T> f(T\&\& v)} serves an \texttt{int} and a \texttt{string}.
 
-Ownership transfers only when the target actually takes it---a \texttt{T\&\&}
+Ownership transfers only when the target actually takes it: a \texttt{T\&\&}
 parameter, or a variable initializer whose move/copy constructor consumes the
 source. When the target is an ordinary \emph{borrowed} parameter (the default for
 any \texttt{needsCleanup} type \texttt{T}, where the callee reads through the
 address and the caller retains ownership), \texttt{move()} degrades to a plain
 borrow: the source is still marked moved-from for use-after-move checking, but the
 caller keeps ownership and runs the destructor at the end of its own scope. A
-borrowing callee never owns---and therefore never drops---the value, so
+borrowing callee never owns (and therefore never drops) the value, so
 \texttt{f(move(x))} into a borrowed parameter is equivalent to \texttt{f(x)} for
 ownership purposes.
 
-\texttt{T\&\&} cannot be used as a variable type---only in parameter declarations.
+\texttt{T\&\&} cannot be used as a variable type, only in parameter declarations.
 \texttt{T} values cannot implicitly convert to \texttt{T\&\&}; the \texttt{move()}
 keyword is required. A variable declared \texttt{auto} and initialized with
 \texttt{move(x)} is an owned \texttt{T}, not a \texttt{T\&\&}: \texttt{auto} drops
@@ -421,7 +422,7 @@ Inside the function, a named \texttt{T\&\&} parameter is an lvalue of type
 \texttt{T}. Calls and operators resolve on it exactly as on any \texttt{T}
 (\texttt{len(s)} for \texttt{string\&\& s} is \texttt{len(string)}); reading it,
 writing it and taking its address work on the value the callee owns. Passing it on
-is a copy---rejected for a non-copyable \texttt{T}---unless it is moved again:
+is a copy (rejected for a non-copyable \texttt{T}) unless it is moved again:
 
 \begin{lstlisting}
 function keep(string&& s) -> int { return int(len(s)); }        // s is a string
@@ -585,7 +586,7 @@ for arr: elem {
 
 // With index
 for arr: elem, idx {
-    print(idx, elem);
+    print(`{idx}: {elem}`);
 }
 
 // Const iteration (read-only)
@@ -653,7 +654,7 @@ for buf : val {                  // For-each iteration
 }
 
 bool found = contains(buf, 30); // Linear search
-size_t idx = find(buf, 20);     // Returns index or -1
+size_t idx = find(buf, 20);     // Returns the index, or NPOS if not found
 \end{lstlisting}
 
 Dynamic sizing operations (\texttt{push}, \texttt{pop}, \texttt{clear}, \texttt{resize}, etc.)
@@ -665,7 +666,7 @@ and C++: the program is not required to read or write the element's neighbours, 
 the compiler assumes every buffer access stays inside its buffer. A buffer that is a
 struct field therefore never aliases the struct's other fields through its index,
 which is what lets those fields be kept in registers while the buffer is written.
-Debug builds check the range.
+A debug build of the compiler checks the range.
 
 \subsection{Buffers vs Arrays}
 
@@ -700,7 +701,7 @@ umap<string, int> ages = {"alice": 30, "bob": 25};
 umap<int, int> empty;            // Empty map (default-constructed; {} is a block expr)
 \end{lstlisting}
 
-With \texttt{auto}, the type is inferred from the literal:
+With \texttt{auto}, the type is inferred from the literal (the program imports \texttt{std}):
 
 \begin{lstlisting}
 auto m = {1: 100, 2: 200};      // Inferred as umap<int, int>
@@ -720,13 +721,18 @@ string v = m[1];                // Index syntax for get
 
 // Query
 bool found = contains(m, 2);    // found = true
-int count = len(m);             // count = 4
+size_t count = len(m);          // count = 4
 bool isEmpty = empty(m);        // false
 
 // Modification
 remove(m, 1);                   // Delete entry
 clear(m);                       // Remove all entries
 \end{lstlisting}
+
+\texttt{get(m, key)} and \texttt{m[key]} return a pointer to the value. For a key the map
+does not hold they insert a default (zero-initialized) value under that key and return a
+pointer to it, so a read of a missing key grows the map; \texttt{contains} asks without
+inserting.
 
 \subsection{Map Iteration}
 
@@ -790,25 +796,30 @@ string v = t[1];                    // Index syntax for get
 
 // Query
 bool found = contains(t, 2);        // found = true
-int count = len(t);                 // count = 4
+size_t count = len(t);              // count = 4
 
 // Modification
 remove(t, 1);                       // Delete entry
 clear(t);                           // Remove all entries
 \end{lstlisting}
 
+As with \texttt{umap}, \texttt{get} and \texttt{[]} insert a default value for a missing key and
+return a pointer to it.
+
 \subsection{Range Operations}
 
-BTrees provide range query operations not available on hash maps:
+BTrees provide range query operations not available on hash maps. Each returns an
+iterator (an \texttt{OMapIter}); \texttt{key(\&it)} and \texttt{value(\&it)} read the entry it is at:
 
 \begin{lstlisting}
 omap<int, string> t = {10: "a", 20: "b", 30: "c", 40: "d"};
 
-// lower_bound: first key >= given key
-auto it = lower_bound(t, 25);       // Points to key 30
+// lower_bound: iterator at the first key >= given key
+auto it = lower_bound(t, 25);       // At key 30
+print(`{key(&it)} {value(&it)}`);   // 30 c
 
-// upper_bound: first key > given key
-auto it2 = upper_bound(t, 20);      // Points to key 30
+// upper_bound: iterator at the first key > given key
+auto it2 = upper_bound(t, 20);      // At key 30
 \end{lstlisting}
 
 \subsection{BTree Iteration}
@@ -829,20 +840,25 @@ for t: key, val {
 
 \subsection{Ordered Key Types}
 
-BTree keys must support ordering. The following types can be used:
+BTree keys must be ordered and equatable (the \texttt{ORDERED} and \texttt{EQUATABLE} traits).
+The following types can be used:
 
 \begin{itemize}
     \item All numeric types (\texttt{int}, \texttt{float}, \texttt{double}, etc.)
     \item \texttt{bool}, \texttt{char}, \texttt{string}
-    \item User-defined struct types with \texttt{operator <} defined
+    \item User-defined struct types with both \texttt{operator <} and \texttt{operator ==} defined
 \end{itemize}
 
 \subsubsection{User-Defined Ordered Types}
 
-User-defined struct types can be used as BTree keys by defining:
+User-defined struct types can be used as BTree keys by defining both operators:
 
 \begin{lstlisting}
 struct Point { int x; int y; }
+
+operator == (Point a, Point b) -> bool {
+    return a.x == b.x && a.y == b.y;
+}
 
 operator < (Point a, Point b) -> bool {
     if (a.x != b.x) return a.x < b.x;
@@ -883,7 +899,7 @@ Insert & O(1) average & O(log n) \\
 Delete & O(1) average & O(log n) \\
 Iteration order & Undefined & Sorted by key \\
 Range queries & Not supported & lower\_bound, upper\_bound \\
-Key requirement & HASHABLE & ORDERED \\
+Key requirement & HASHABLE & ORDERED and EQUATABLE \\
 \bottomrule
 \end{tabular}
 \caption{Map vs BTree comparison}
@@ -893,8 +909,8 @@ Key requirement & HASHABLE & ORDERED \\
 
 Sets are unordered or ordered collections of unique elements. Phorm provides two set types:
 \begin{itemize}
-    \item \texttt{uset<T>} --- Hash set with O(1) average operations
-    \item \texttt{oset<T>} --- Ordered set with O(log n) operations, maintains sorted order
+    \item \texttt{uset<T>}: Hash set with O(1) average operations
+    \item \texttt{oset<T>}: Ordered set with O(log n) operations, maintains sorted order
 \end{itemize}
 
 \subsection{Hash Set (uset)}
@@ -902,8 +918,8 @@ Sets are unordered or ordered collections of unique elements. Phorm provides two
 Hash sets use a hash table for O(1) average-case operations:
 
 \begin{lstlisting}
-uset<int> numbers = <10, 20, 30>;   // Buffer literal, lifted into the set
-uset<string> names = <"alice", "bob">;
+uset<int> numbers = [10, 20, 30];   // Array literal, converted to the set
+uset<string> names = ["alice", "bob"];
 
 // Or build incrementally
 uset<int> empty;                    // Empty hash set (default-constructed)
@@ -912,7 +928,7 @@ add(empty, 10);                     // Returns false (duplicate)
 
 // Querying
 bool found = contains(numbers, 10);  // true
-int count = len(numbers);            // 3
+size_t count = len(numbers);         // 3
 
 // Removal
 remove(numbers, 10);            // Returns true (removed)
@@ -926,26 +942,28 @@ Hash set elements must be hashable (define \texttt{operator ==} and \texttt{func
 Ordered sets use a B-tree for O(log n) operations with sorted iteration:
 
 \begin{lstlisting}
-oset<int> sortedNumbers = <30, 10, 20>;  // Buffer literal, lifted into the set
+oset<int> sortedNumbers = [30, 10, 20];  // Array literal, converted to the set
 
 // Iteration is in sorted order
 for sortedNumbers: elem {
     print(elem);                // Prints: 10, 20, 30
 }
 
-// Range queries - returns iterator
+// Range queries - return an iterator
 auto lb = lower_bound(sortedNumbers, 15);  // Iterator at 20
 auto ub = upper_bound(sortedNumbers, 20);  // Iterator at 30
 \end{lstlisting}
 
-Ordered set elements must be orderable (define \texttt{operator <}).
+Ordered set elements must be orderable and equatable (define \texttt{operator <} and
+\texttt{operator ==}). The iterator that \texttt{lower\_bound} returns is read with
+\texttt{elem(\&it)}.
 
 \subsection{Set Iteration}
 
 Both set types support for-each iteration:
 
 \begin{lstlisting}
-uset<int> hs = <1, 2, 3>;
+uset<int> hs = [1, 2, 3];
 
 int sum = 0;
 for hs: elem {
@@ -953,7 +971,7 @@ for hs: elem {
 }
 // sum = 6 (order undefined for uset)
 
-oset<int> s = <30, 10, 20>;
+oset<int> s = [30, 10, 20];
 
 for s: elem {
     print(elem);    // Prints in order: 10, 20, 30
@@ -981,7 +999,7 @@ add(points, Point{3, 4});
 add(points, Point{1, 2});       // Duplicate, not added
 // len(points) == 2
 
-// For set: define ordering
+// For oset: define ordering (the == above is also required)
 operator < (Point a, Point b) -> bool {
     if (a.x != b.x) { return a.x < b.x; }
     return a.y < b.y;
@@ -1006,7 +1024,7 @@ Contains & O(1) average & O(log n) \\
 Remove & O(1) average & O(log n) \\
 Iteration order & Undefined & Sorted \\
 Range queries & Not supported & lower\_bound, upper\_bound \\
-Element requirement & HASHABLE & ORDERED \\
+Element requirement & HASHABLE & ORDERED and EQUATABLE \\
 \bottomrule
 \end{tabular}
 \caption{uset vs oset comparison}
@@ -1102,10 +1120,10 @@ Struct fields are laid out sequentially with alignment:
 \begin{lstlisting}
 struct Example {
     char a;      // Offset 0, size 1
-    int b;       // Offset 8, size 8 (aligned to 8 bytes)
-    float c;     // Offset 16, size 4
+    int b;       // Offset 4, size 4 (aligned to 4 bytes)
+    float c;     // Offset 8, size 4
 }
-// Total size: 24 bytes (with alignment)
+// Total size: 12 bytes (each field aligns to its own size)
 \end{lstlisting}
 
 \subsection{Constructors and Destructors}
@@ -1114,7 +1132,7 @@ Structs can have user-defined constructors and destructors. A constructor
 is a regular function whose name matches the struct and whose return
 type is the struct; a destructor is a slim block declared with
 \texttt{destructor T \{ ... \}}. See Chapter~\ref{ch:functions} for
-the full description --- this subsection sketches the surface.
+the full description: this subsection sketches the surface.
 
 \subsubsection{Constructor}
 
@@ -1140,7 +1158,7 @@ function main() -> int {
 }
 \end{lstlisting}
 
-\textbf{Bare \texttt{Resource r;}} would be pure zero-init --- it would
+\textbf{Bare \texttt{Resource r;}} would be pure zero-init, and it would
 \emph{not} invoke the constructor. To run the constructor, the
 declaration must explicitly call it (\texttt{= Resource()} or
 \texttt{= Resource(args)}).
@@ -1296,12 +1314,14 @@ enum Result : u8 {
 
 \subsection{Enum Construction}
 
-Variants are constructed using qualified names:
+Variants are constructed using qualified names. A variant without a payload is a plain tag
+when compared (\texttt{Option::None}), and a value of the enum when written with empty
+parentheses (\texttt{Option::None()}) in an enum that has payloads elsewhere:
 
 \begin{lstlisting}
 Color c = Color::Red;
 Option opt = Option::Some(42);
-Option none = Option::None;
+Option none = Option::None();
 Result res = Result::Error("not found");
 \end{lstlisting}
 
@@ -1330,7 +1350,7 @@ Option opt = Option::Some(42);
 
 if (opt.tag == Option::Some) {
     int value = opt.Some;  // Safe: we checked the tag
-    print("Got:", value);
+    print(`Got: {value}`);
 }
 
 // RUNTIME ERROR if tag doesn't match:
@@ -1365,9 +1385,9 @@ int value;
 string msg;
 
 if (try_get(res.Ok, &value)) {
-    print("Success:", value);
+    print(`Success: {value}`);
 } else if (try_get(res.Error, &msg)) {
-    print("Error:", msg);
+    print(`Error: {msg}`);
 }
 \end{lstlisting}
 
@@ -1423,7 +1443,7 @@ struct TreeNode {
 \end{lstlisting}
 
 This works because container types like \texttt{Array<T>} and \texttt{umap<K,V>}
-store their elements behind pointers---their own size is fixed regardless of
+store their elements behind pointers, so their own size is fixed regardless of
 \texttt{T}'s size. The compiler uses \emph{deferred type finalization}: when a
 generic container is specialized with an incomplete type, any dependent type whose
 layout requires the incomplete type's size (e.g., \texttt{UMapBucket<string, JsonValue>}
@@ -1432,7 +1452,7 @@ Once the incomplete type is fully defined and its size is known, all deferred
 types are re-finalized with correct layout.
 
 This is notably more flexible than C++, where incomplete types cannot appear as
-inline value fields in template specializations---C++ would require
+inline value fields in template specializations; C++ would require
 \texttt{std::unique\_ptr<JsonValue>} or \texttt{JsonValue*} for the recursive
 case, forcing explicit heap indirection on the user. In Phorm, the indirection
 is handled transparently by the container.
@@ -1447,12 +1467,13 @@ Function pointers are declared with parameter and return types:
 
 \begin{lstlisting}
 // Function pointer type: (int, int) -> int
-function add(int a, int b) -> int {
+function plus(int a, int b) -> int {
     return a + b;
 }
 
-// A function's name is its function-pointer value (`&add` is an error)
-auto func_ptr = add;
+// A function's name is its function-pointer value (`&plus` is an error);
+// the name must not be overloaded, or `auto` cannot pick one
+auto func_ptr = plus;
 \end{lstlisting}
 
 \subsection{Lambda Types}
@@ -1689,26 +1710,33 @@ const int<4> buf; // (const int)<4>: can't modify buf[i]
 
 \subsection{Type Equality}
 
-Types are considered equal if they have the same structure:
+Types are nominal: two types are equal only if they are the same type.
 
 \begin{itemize}
-    \item Same primitive type
-    \item Same pointer base type
-    \item Same array element type
-    \item Structurally identical struct types
+    \item The same primitive type
+    \item Pointers to the same base type
+    \item Arrays of the same element type
+    \item The same struct or enum (two structs with identical fields are different types,
+          and neither converts to the other)
 \end{itemize}
 
 \subsection{Type Properties}
 
-Types have queryable properties:
+Compile-time queries ask about a type, each resolved to a constant with no runtime call:
 
 \begin{itemize}
-    \item \texttt{isNumeric()} --- Integer or floating-point
-    \item \texttt{isIntegral()} --- Integer type
-    \item \texttt{isPointer()} --- Pointer type
-    \item \texttt{isArray()} --- Array type
-    \item \texttt{isCallable()} --- Function or lambda type
+    \item \texttt{sizeof<T>()}: the size in bytes
+    \item \texttt{has\_constructor<T>()}, \texttt{has\_destructor<T>()}: whether the type declares a
+          constructor or destructor
+    \item \texttt{needs\_construction<T>()}, \texttt{needs\_cleanup<T>()}: whether the type, or
+          anything it holds, has a constructor or a destructor
+    \item \texttt{hasTrait<T>("NAME")}: whether a named trait is set (\texttt{HASHABLE},
+          \texttt{ORDERED}, \texttt{EQUATABLE}, \texttt{ITERABLE}, or a user-defined one)
 \end{itemize}
+
+\begin{lstlisting}
+print(`{sizeof<int>()} {needs_cleanup<string>()} {hasTrait<int>("ORDERED")}`);  // 4 true true
+\end{lstlisting}
 
 \section{Generic Containers}
 
@@ -1728,7 +1756,7 @@ Point[] points = [Point{0,0}, Point{1,1}];
 umap<string, int> ages;
 omap<int, string> sorted_names;
 uset<int> unique_ids;
-oset<string> sorted_names;
+oset<string> sorted_set;
 \end{lstlisting}
 
 Container type parameters are checked at compile time.
@@ -1757,7 +1785,7 @@ Instantiation requires explicit type arguments:
 Box<int> a = Box<int>{42};
 Box<string> b = Box<string>{"hello"};
 Option<int> x = Option<int>::Some(10);
-Option<int> y = Option<int>::None;
+Option<int> y = Option<int>::None();
 \end{lstlisting}
 
 See Chapter~\ref{ch:comptime}, Section~\ref{sec:generic-types} for full
@@ -1768,10 +1796,10 @@ export.
 
 \subsection{Type Registry}
 
-All types are interned in a global registry for efficient comparison:
+All types are interned in the compiler's type registry for efficient comparison:
 
 \begin{itemize}
-    \item Types with identical structure share the same representation
+    \item A type is registered once; every mention of it is the same registered type
     \item Type equality is pointer comparison (O(1))
     \item No duplicate type representations
 \end{itemize}
@@ -1784,7 +1812,7 @@ All types are interned in a global registry for efficient comparison:
 \toprule
 \textbf{Type} & \textbf{Size (bytes)} \\
 \midrule
-\texttt{int} & 8 \\
+\texttt{int} & 4 \\
 \texttt{float} & 4 \\
 \texttt{double} & 8 \\
 \texttt{char} & 1 \\
@@ -1796,6 +1824,8 @@ All types are interned in a global registry for efficient comparison:
 \texttt{T[]} / \texttt{Array<T>} & 24 (pointer, length, capacity) \\
 \texttt{umap<K,V>} & 32 \\
 \texttt{omap<K,V>} & 16 \\
+\texttt{uset<T>} & 32 \\
+\texttt{oset<T>} & 16 \\
 \texttt{struct} & Sum of field sizes (with alignment) \\
 \texttt{enum} (simple) & Tag size (1, 2, 4, or 8) \\
 \texttt{enum} (with payload) & Tag + max payload (rounded to a power of two when $\leq$ 8) \\

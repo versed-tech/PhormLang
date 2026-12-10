@@ -462,3 +462,35 @@ TEST_CASE("Float literal - one past the largest double is refused, naming it", "
 function main() -> int { double d = 1e309; return d > 0.0 ? 0 : 1; }
 )", g_testOptLevel), Catch::Contains("floating-point literal '1e309' is too large for its type at line 2:"));
 }
+
+// Binary literals: `0b` / `0B` and 0s and 1s, any width up to 64 bits. The token keeps its
+// spelling; the literal's value is read as hex (Lexer::intLiteralText), so every consumer of a
+// literal's text takes it, a buffer length included.
+TEST_CASE("Int literal - 0b is binary", "[literals][binary]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+function main() -> int {
+    int a = 0b1100;
+    int b = 0B1010;
+    u64 all = 0b1111111111111111111111111111111111111111111111111111111111111111;
+    int<0b100> buf;
+    int bad = 0;
+    if ((a & b) != 8 || (a | b) != 14) { bad += 1; }
+    if (all != u64(18446744073709551615)) { bad += 2; }
+    if (sizeof<int<0b100>>() != 16) { bad += 4; }
+    return bad;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+    CHECK(rt.diag.count() == 0);
+}
+
+TEST_CASE("Int literal - a binary literal wider than 64 bits is refused", "[literals][binary]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+function main() -> int { u64 x = 0b11111111111111111111111111111111111111111111111111111111111111111; return 0; }
+)", g_testOptLevel);
+    CHECK(!result.has_value());
+    CHECK(rt.diag.hasError("is wider than 64 bits"));
+}

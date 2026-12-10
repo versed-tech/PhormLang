@@ -80,11 +80,10 @@ function _init_find_top_byte(string_view body, size_t start, char target) -> siz
     if (!is_valid(ctx)) {
         return compile_error("`.{...}` requires a context type (assignment target, function param, etc.) and none is available here");
     }
-    // _type_name returns a char* into the ISymbol pool — used directly
-    // as the # sigil's fill (char* expected).
-    char* type_name = _type_name(ctx);
-
-    // Build the block-expression structurally via quote:
+    // Build the block-expression structurally via quote, the type spliced as
+    // itself (`$ctx`), not as its name: a name is resolved again where the
+    // literal is, and a script type sharing an import's name (written `.Time`)
+    // is ambiguous there.
     //   {
     //     auto __init_tmp = T();        // if T has a default ctor
     //     // or:
@@ -99,9 +98,9 @@ function _init_find_top_byte(string_view body, size_t start, char target) -> siz
     // name positions — including the new member-name slot `.#field`).
     Syntax[] stmts;
     if (has_trait(ctx, "HAS_DEFAULT_CTOR")) {
-        push(&stmts, quote { auto __init_tmp = #type_name(); });
+        push(&stmts, quote { auto __init_tmp = $ctx(); });
     } else {
-        push(&stmts, quote { #type_name __init_tmp; });
+        push(&stmts, quote { $ctx __init_tmp; });
     }
 
     auto body = trim(string_view(body_c));

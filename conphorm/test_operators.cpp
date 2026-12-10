@@ -655,6 +655,72 @@ function main() -> int { return (E::num(1) == E::num(2)) ? 1 : 0; }
     }
 }
 
+// The built-in overloads are BUILTIN's, so a redefinition in a script never met the own-module
+// duplicate check: it was accepted, and only a use failed, as an ambiguity between the two. A new
+// operator on the same primitive types is not a redefinition.
+TEST_CASE("Operators: a built-in operator on primitives cannot be redefined", "[operators]") {
+    {
+        Runtime rt;
+        auto result = rt.run(R"(
+operator + (int a, int b) -> int { return 0; }
+function main() -> int { return 0; }
+)", g_testOptLevel);
+        CHECK_FALSE(result.has_value());
+        CHECK(rt.diag.hasError("'+(int, int) -> int' is a built-in operator and cannot be redefined"));
+    }
+    {
+        Runtime rt;
+        auto result = rt.run(R"(
+#operator "**", infix, 21, right;
+operator ** (int a, int b) -> int { int r = 1; for 0..b : i { r *= a; } return r; }
+function main() -> int { return 2 ** 3 ** 2; }
+)", g_testOptLevel);
+        REQUIRE(result.has_value());
+        CHECK(*result == 512);
+    }
+}
+
+// Unary `+` is registered as a prefix operator and was refused as unknown. A number only.
+TEST_CASE("Operators: unary + on a number is the number, and refused on anything else", "[operators]") {
+    {
+        Runtime rt;
+        auto result = rt.run(R"(
+function main() -> int { int x = 5; double d = +1.5; return +x + int(d); }
+)", g_testOptLevel);
+        REQUIRE(result.has_value());
+        CHECK(*result == 6);
+    }
+    {
+        Runtime rt;
+        auto result = rt.run(R"(
+function main() -> int { bool b = true; bool c = +b; return 0; }
+)", g_testOptLevel);
+        CHECK_FALSE(result.has_value());
+        CHECK(rt.diag.hasError("Unary + requires numeric type"));
+    }
+}
+
+// A string literal where an index is wanted reads as its first character (`arr["i"]` is
+// arr[105]), unchecked: warned as a call argument or an initializer is, through a user
+// `operator []` and through built-in buffer indexing alike.
+TEST_CASE("Operators: a string literal index is warned", "[operators][index]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+import array_min;
+function main() -> int {
+    Array<int> arr;
+    push(arr, 1);
+    int<200> b;
+    int v = 0;
+    if (len(arr) > 5) { v = arr["index"] + b["i"]; }
+    return v;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(rt.diag.count() == 2);
+    CHECK(rt.diag.hasWarning("a string literal given for a value of type 'size_t' reads as its first character, 'i'"));
+}
+
 TEST_CASE("Operators: comparing aggregates without a user operator does not compile",
           "[operators][comparison]") {
     const char* shapes[] = {

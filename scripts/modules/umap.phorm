@@ -112,7 +112,6 @@ export function<K,V> _um_find(const umap<K,V> m, const K key) -> size_t {
         if (bh == h && (m.buckets.ptr +@ idx).key == key) { return idx; }
         idx = (idx + 1) & (cap - 1);
     }
-    return idx;
 }
 
 // --- Internal: Robin Hood insert (assumes capacity available) ---

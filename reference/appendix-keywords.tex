@@ -137,12 +137,14 @@ for arr: element {
 
 \subsection{break}
 
-Exit from the innermost loop, optionally with a value.
+Exit from the innermost loop, or from the enclosing loop a label names
+(see \emph{Labels} under Contextual Keywords). A loop is a statement, not an
+expression, so \texttt{break} carries no value.
 
 \textbf{Syntax:}
 \begin{lstlisting}
 break;
-break expression;
+break label;
 \end{lstlisting}
 
 \textbf{Example:}
@@ -152,21 +154,16 @@ while (true) {
         break;
     }
 }
-
-int result = while (true) {
-    if (found) {
-        break value;
-    }
-};
 \end{lstlisting}
 
 \subsection{continue}
 
-Skip to next iteration of the innermost loop.
+Skip to next iteration of the innermost loop, or of the enclosing loop a label names.
 
 \textbf{Syntax:}
 \begin{lstlisting}
 continue;
+continue label;
 \end{lstlisting}
 
 \textbf{Example:}
@@ -365,7 +362,7 @@ Counter z;                 // pure zero-init: z.value = 0, no constructor call
 
 Declare a destructor for a struct type. The form is
 \texttt{destructor T \{ body \}} (or \texttt{destructor<T> Name<T>}
-for generics) --- no parameter list, no \texttt{-> void} annotation.
+for generics), with no parameter list, no \texttt{-> void} annotation.
 The value receiver is the implicit \texttt{this}.
 
 Called automatically at scope exit. The destructor must be a safe
@@ -400,14 +397,14 @@ destructor Tracked {
 }
 
 {
-    Tracked t = Tracked(1);
+    Tracked t = Tracked{1};
 }   // destructor runs: g_count = 1
 \end{lstlisting}
 
 \subsection{this}
 
 Reserved keyword. Inside a destructor body, \texttt{this} is the value
-receiver --- a pointer to the value being destroyed. Field access
+receiver, a pointer to the value being destroyed. Field access
 uses the regular auto-deref path: \texttt{this.field} reads/writes the
 field.
 
@@ -474,7 +471,7 @@ if (r.tag == Result::Ok) {
 \subsection{lambda}
 
 Create an anonymous function (lambda expression). Lambdas cannot capture variables
-from enclosing scope --- use \texttt{closure} for that.
+from enclosing scope; use \texttt{closure} for that.
 
 \textbf{Syntax:}
 \begin{lstlisting}
@@ -586,7 +583,7 @@ move(variable)
     \item The positions that consume an owning argument (\texttt{send}, \texttt{spawn},
           \texttt{monitor}, coroutine calls) take it only as a temporary,
           \texttt{move(x)} or \texttt{clone(x)}
-    \item Ownership only transfers to a target that takes it---a \texttt{T\&\&}
+    \item Ownership only transfers to a target that takes it: a \texttt{T\&\&}
           parameter or an owning variable initializer. Into an ordinary
           \emph{borrowed} parameter, \texttt{move()} degrades to a borrow: the
           source is still marked moved-from, but the caller keeps ownership and
@@ -600,7 +597,7 @@ int[] a = [1, 2, 3];
 int[] b = move(a);      // Ownership transfers, a is invalidated
 // print(a);            // Compile error: use of moved variable 'a'
 
-int[][] list = [];
+int[][] list;
 push(list, move(b));    // Move into container, no deep copy
 \end{lstlisting}
 
@@ -693,19 +690,27 @@ int pid = GetCurrentProcessId();
 \centering
 \begin{tabular}{llp{7cm}}
 \toprule
-\textbf{Keyword} & \textbf{Size} & \textbf{Description} \\
+\textbf{Name} & \textbf{Size} & \textbf{Description} \\
 \midrule
 \texttt{int} & 32 bits & Signed integer (matches C's int) \\
 \texttt{float} & 32 bits & Single-precision floating-point \\
 \texttt{double} & 64 bits & Double-precision floating-point \\
 \texttt{char} & 8 bits & ASCII character \\
 \texttt{bool} & 8 bits & Boolean (true/false) \\
-\texttt{string} & 16 bytes & The \texttt{string} module's struct, with SSO (not a keyword) \\
 \texttt{void} & --- & Absence of value (return type only) \\
 \bottomrule
 \end{tabular}
 \caption{Primitive type keywords}
 \end{table}
+
+All 26 built-in type names are reserved; \texttt{phorm --list-keywords} prints
+them. Beside the six above they are the sized integers \texttt{i8}, \texttt{i16},
+\texttt{i32}, \texttt{i64}, \texttt{u8}, \texttt{u16}, \texttt{u32}, \texttt{u64};
+the floating-point aliases \texttt{f32}, \texttt{f64}; \texttt{size\_t}; the C-style
+integer names \texttt{short}, \texttt{ushort}, \texttt{uint}, \texttt{long},
+\texttt{ulong}, \texttt{longlong}, \texttt{ulonglong}, \texttt{uchar}; and
+\texttt{Syntax}, the type of a syntax tree in a macro. \texttt{string} is not among
+them: it is the \texttt{string} module's struct (16 bytes, with SSO).
 
 \textbf{Example:}
 \begin{lstlisting}
@@ -730,8 +735,38 @@ auto identifier = expression;
 \begin{lstlisting}
 auto x = 42;            // Deduced as int
 auto y = 3.14;          // Deduced as double
-auto s = "hello";       // Deduced as string
+auto s = "hello";       // Deduced as char*
 auto arr = [1, 2, 3];   // Deduced as int[]
+\end{lstlisting}
+
+\subsection{union}
+
+Declare a union: an enum whose variants share storage and carry no tag. Each
+variant has a payload type, and the program tracks which variant is live.
+The \texttt{string} module's \texttt{stringData} is one.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+union name { variant1(type1), variant2(type2) }
+\end{lstlisting}
+
+\subsection{using}
+
+Declare a type alias, optionally generic.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+using name = type;
+using<T> name = type_mentioning_T;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+using Pair = int[];
+using<T> Box = Array<T>;
+
+Pair p = [1, 2];
+Box<int> b = [3];
 \end{lstlisting}
 
 \subsection{const}
@@ -848,12 +883,12 @@ if (!flag) {
 
 Null pointer literal with context-sensitive typing.
 
-\textbf{Type:} Context-dependent (defaults to \texttt{void*})
+\textbf{Type:} Context-dependent (it takes the pointer type it is assigned to)
 
 \textbf{Example:}
 \begin{lstlisting}
 int* p = null;          // null typed as int*
-if (p == null) {
+if (p ==@ null) {
     print("Pointer is null");
 }
 
@@ -909,24 +944,48 @@ export function add(int a, int b) -> int {
 
 \subsection{actor}
 
-Declare an actor function for message-passing concurrency.
+Declare an actor function for message-passing concurrency. The
+\texttt{receives} clause names the type of the messages the actor takes.
 
 \textbf{Syntax:}
 \begin{lstlisting}
-actor name(parameters) {
+actor name(parameters) receives message_type {
     // Body with receive() calls
 }
 \end{lstlisting}
 
 \textbf{Example:}
 \begin{lstlisting}
-actor counter(int initial) {
+actor counter(int initial) receives int {
     int count = initial;
     while (true) {
         int msg = receive();
         count = count + msg;
     }
 }
+
+auto a = spawn(counter, 1);
+send(a, 2);
+\end{lstlisting}
+
+\subsection{receives}
+
+Declare the message type of an actor or of a coroutine. It follows the
+parameter list of an actor (\texttt{actor name(params) receives T \{ ... \}}) and
+the return type of a coroutine (\texttt{coroutine() -> Y receives T \{ ... \}}).
+In an actor, \texttt{receive()} returns a \texttt{T}; in a coroutine,
+\texttt{recv()} does, and \texttt{send(coro, value)} supplies it. The message type
+is independent of the coroutine's yield type \texttt{Y}.
+
+\textbf{Example:}
+\begin{lstlisting}
+auto adder = coroutine() -> int receives int {
+    int total = 0;
+    while (true) {
+        total = total + recv();
+        yield total;
+    }
+};
 \end{lstlisting}
 
 \section{Inline Assembly Keywords}
@@ -998,18 +1057,6 @@ local <type> <name>;
 inside the body as \texttt{[<name>]}. Compiler rejects duplicate
 names, unknown types, and dangling references at type-check.
 
-\section{Planned Features}
-
-The following features are planned for future versions but their keywords are
-\textbf{not yet reserved}:
-
-\begin{itemize}
-    \item Pattern matching (\texttt{match})
-    \item Async/await (\texttt{async}, \texttt{await})
-    \item Type introspection (\texttt{typeof}, \texttt{alignof})
-    \item Note: \texttt{sizeof<T>()} is already implemented as a compile-time intrinsic (see Chapter~\ref{ch:comptime})
-\end{itemize}
-
 \section{Deliberately Absent: Exceptions}
 
 \texttt{try}, \texttt{catch} and \texttt{throw} are \textbf{not} planned. Phorm has no
@@ -1024,8 +1071,8 @@ Two idioms cover the ground, and the split is the useful part:
           \texttt{!} operator. A missing file, a refused connection and a malformed input
           are all this case.
     \item \textbf{A violated internal invariant calls \texttt{panic(string)}.} It takes a
-          message and does not return. The standard library uses it for exactly this --- an
-          index below a bitset's bias, a misaligned atomic, a corrupt deserialisation ---
+          message and does not return. The standard library uses it for exactly this (an
+          index below a bitset's bias, a misaligned atomic, a corrupt deserialisation),
           and the message should name \emph{what} was violated rather than merely that
           something was.
 \end{itemize}
@@ -1038,11 +1085,20 @@ back.
 \section{Contextual Keywords}
 
 Some identifiers have special meaning in specific contexts but are not globally
-reserved:
+reserved (\texttt{phorm --list-keywords} lists \texttt{noinit} and \texttt{delete}
+as contextual):
 
 \begin{itemize}
-    \item \texttt{const} in for-loop --- Read-only iteration over container elements
-    \item Labels --- Loop labels for labeled break/continue (planned)
+    \item \texttt{noinit}: as an initializer, \texttt{T x = noinit;} leaves the
+          variable uninitialized instead of zero-initialized, for a scratch buffer
+    \item \texttt{delete}: \texttt{function name(params) -> T = delete;} declares a
+          function that resolves but cannot be called (a deleted copy constructor
+          makes a type noncopyable)
+    \item \texttt{const} in for-loop: read-only iteration over container elements
+    \item Labels: a label is an identifier followed by \texttt{:} before a loop
+          (\texttt{while}, \texttt{until}, \texttt{do}, \texttt{for} in every form).
+          \texttt{break label;} and \texttt{continue label;} act on the enclosing loop
+          it names. A closure or lambda body cannot break out of a loop around it.
 \end{itemize}
 
 \textbf{Example:}
@@ -1058,14 +1114,20 @@ for arr: element {
     element = element * 2;  // OK: modification allowed
 }
 
-// Loop labels (planned)
+// Loop labels
 outer: for 0..10: i {
     for 0..10: j {
+        if (j == 5) {
+            continue outer;
+        }
         if (condition) {
             break outer;
         }
     }
 }
+
+// noinit
+int raw = noinit;
 \end{lstlisting}
 
 \section{Keyword Naming Conventions}
@@ -1131,14 +1193,15 @@ Alphabetically sorted list of all current keywords:
 \end{itemize}
 \end{multicols}
 
-\textbf{Total:} 45 keywords. (The from-block is the \texttt{\#from} directive, so
+\textbf{Total:} 43 keywords. (The from-block is the \texttt{\#from} directive, so
 \texttt{from} is an ordinary identifier.)
 
-\textbf{Note:} Primitive type names (\texttt{int}, \texttt{float}, \texttt{double}, \texttt{bool},
-\texttt{char}, \texttt{void}, \texttt{size\_t} and the sized integers
-\texttt{u8}/\texttt{u16}/\dots) are recognized as types through the type registry, not as keywords.
+\textbf{Note:} The 26 built-in type names (\texttt{int}, \texttt{float}, \texttt{double}, \texttt{bool},
+\texttt{char}, \texttt{void}, \texttt{size\_t}, the sized integers
+\texttt{u8}/\texttt{u16}/\dots, and the others listed under Primitive Types) are reserved
+and recognized as types through the type registry, not as keywords.
 \texttt{string} and \texttt{Array<T>}, like the container type names (\texttt{umap}, \texttt{omap},
 \texttt{uset}, \texttt{oset}), are struct names the modules define (modules \texttt{string} /
-\texttt{array}), also not keywords --- a \texttt{string} value is a 16-byte struct, and a
+\texttt{array}), also not keywords: a \texttt{string} value is a 16-byte struct, and a
 string literal \texttt{"..."} has type \texttt{char*} and implicitly constructs one via a
 converting constructor.

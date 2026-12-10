@@ -14,6 +14,7 @@
 
 #include <vector>
 #include <new>  // For placement new
+#include <utility>  // std::as_const
 
 // Tiny shared helper
 inline void ast_indent(int level, std::ostream& os) {
@@ -869,9 +870,12 @@ struct IfExprData {
     ~IfExprData() {}
 };
 
+// Each loop's `label` is the name a `name:` before it gives it, for `break name;` and
+// `continue name;`; empty when it has none.
 struct WhileStmtData {
     std::unique_ptr<Node> condition;
     std::unique_ptr<Node> body;
+    ISymbol label;
 
     WhileStmtData(std::unique_ptr<Node> cond, std::unique_ptr<Node> b)
         : condition(std::move(cond)), body(std::move(b)) {}
@@ -881,6 +885,7 @@ struct WhileStmtData {
 struct DoStmtData {
     std::unique_ptr<Node> condition;
     std::unique_ptr<Node> body;
+    ISymbol label;
 
     DoStmtData(std::unique_ptr<Node> cond, std::unique_ptr<Node> b)
         : condition(std::move(cond)), body(std::move(b)) {}
@@ -892,6 +897,7 @@ struct ForStmtData {
     std::unique_ptr<Node> condition;  // Nullable - loop condition (defaults to true)
     std::unique_ptr<Node> increment;  // Nullable - increment expression
     std::unique_ptr<Node> body;
+    ISymbol label;
 
     ForStmtData(std::unique_ptr<Node> i, std::unique_ptr<Node> cond,
                 std::unique_ptr<Node> incr, std::unique_ptr<Node> b)
@@ -906,6 +912,7 @@ struct RangeForStmtData {
     bool inclusive;                    // True for ..= (inclusive), false for .. (exclusive)
     ISymbol varName;                   // Loop variable name
     std::unique_ptr<Node> body;
+    ISymbol label;
     // Loop variable's type. Follows the end expression so
     // `for 0..size_t_n : i` declares i as size_t, while
     // `for 0..int_n : i` keeps it int. Set by type checker.
@@ -950,6 +957,7 @@ struct ForEachStmtData {
     bool hasIndex = false;            // Whether index binding is present
     bool isConst = false;             // Whether element is const
     std::unique_ptr<Node> body;       // Loop body
+    ISymbol label;
     // Type checker sets this for map iteration — the entry struct type
     // (key/value pair) the loop binds; a registered TypeInfo, not an AST node.
     TypeInfo::ConstPointer inferredEntryType = nullptr;
@@ -2206,6 +2214,32 @@ public:
 
     SourceLocation getLocation() const {
         return SourceLocation(line, column, endLine, endColumn, sourceId);
+    }
+
+    // A loop's label (`name:` before it), or null for a node that is not a loop. The one place
+    // that knows which kinds are loops, for the parser, cloning, serialization and IRGen.
+    ISymbol* loopLabel() { return const_cast<ISymbol*>(std::as_const(*this).loopLabel()); }
+    const ISymbol* loopLabel() const {
+        switch (kind) {
+        case NodeKind::WHILE_STMT:     return &whileStmt.label;
+        case NodeKind::DO_STMT:        return &doStmt.label;
+        case NodeKind::FOR_STMT:       return &forStmt.label;
+        case NodeKind::RANGE_FOR_STMT: return &rangeForStmt.label;
+        case NodeKind::FOREACH_STMT:   return &forEachStmt.label;
+        default:                       return nullptr;
+        }
+    }
+    ISymbol loopLabelOf() const { return loopLabel() ? *loopLabel() : ISymbol(); }
+    // A loop's body (null for a node that is not a loop, or a loop without one).
+    const Node* loopBody() const {
+        switch (kind) {
+        case NodeKind::WHILE_STMT:     return whileStmt.body.get();
+        case NodeKind::DO_STMT:        return doStmt.body.get();
+        case NodeKind::FOR_STMT:       return forStmt.body.get();
+        case NodeKind::RANGE_FOR_STMT: return rangeForStmt.body.get();
+        case NodeKind::FOREACH_STMT:   return forEachStmt.body.get();
+        default:                       return nullptr;
+        }
     }
 
     // Expression-specific helpers

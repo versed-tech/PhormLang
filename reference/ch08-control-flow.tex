@@ -59,7 +59,7 @@ Any expression that evaluates to \texttt{bool} can be used as a condition:
 
 \begin{lstlisting}
 if (x > 0 && x < 100) { }
-if (ptr != null) { }
+if (ptr !=@ null) { }
 if (len(arr) > 0) { }
 \end{lstlisting}
 
@@ -434,10 +434,13 @@ for (int i = 0; i < 10; i++) {
 }
 \end{lstlisting}
 
-Multiple statements in header:
+The initialization declares one variable, and the increment is one expression.
+A second variable is declared before the loop:
 \begin{lstlisting}
-for (int i = 0, j = 10; i < j; i++, j--) {
-    print(i, j);
+int j = 10;
+for (int i = 0; i < j; i++) {
+    print(`{i} {j}`);
+    j--;
 }
 \end{lstlisting}
 
@@ -505,7 +508,7 @@ for numbers: n {
 
 // Iterate with index
 for numbers: n, i {
-    print(i, n);
+    print(`{i} {n}`);
 }
 
 // Read-only iteration
@@ -661,18 +664,6 @@ for 0..10: i {
 }
 \end{lstlisting}
 
-\subsection{Break with Value}
-
-Return a value from a loop expression:
-
-\begin{lstlisting}
-int result = while (true) {
-    if (found) {
-        break value;
-    }
-};
-\end{lstlisting}
-
 \subsection{Continue Statement}
 
 Skip to the next iteration of the loop:
@@ -693,7 +684,7 @@ for 0..5: i {
         if (j == i) {
             continue;   // Skip when j == i
         }
-        print(i, j);
+        print(`{i} {j}`);
     }
 }
 \end{lstlisting}
@@ -706,16 +697,18 @@ Exit from a function with optional value:
 function find(int[] arr, int target) -> int {
     for 0..len(arr): i {
         if (arr[i] == target) {
-            return i;   // Early return
+            return int(i);   // Early return
         }
     }
     return -1;          // Not found
 }
 \end{lstlisting}
 
-\subsection{Labeled Breaks and Continues (Planned)}
+\subsection{Labeled Breaks and Continues}
 
-Target specific loops using labels:
+A loop can carry a label, written \texttt{name:} before the loop. \texttt{break name;}
+exits the labeled loop and \texttt{continue name;} starts its next iteration, from
+any depth of nesting inside it:
 
 \begin{lstlisting}
 outer: for 0..10: i {
@@ -729,6 +722,12 @@ outer: for 0..10: i {
     }
 }
 \end{lstlisting}
+
+A label goes on every kind of loop: \texttt{while}, \texttt{until}, \texttt{do},
+C-style \texttt{for}, range \texttt{for}, and for-each. A label names an enclosing
+loop of the statement that uses it. A closure or lambda body cannot leave a loop
+around it: \texttt{break} and \texttt{continue}, labeled or not, are errors inside
+one, because the body is a separate function.
 
 \section{Control Flow Patterns}
 
@@ -828,7 +827,7 @@ function sum_positive(int[] arr) -> int {
 \begin{lstlisting}
 function binary_search(int[] arr, int target) -> int {
     int left = 0;
-    int right = len(arr) - 1;
+    int right = int(len(arr)) - 1;
 
     while (left <= right) {
         int mid = (left + right) / 2;
@@ -868,14 +867,16 @@ function is_prime(int n) -> bool {
 
 \begin{lstlisting}
 function transpose(int[][] matrix) -> int[][] {
-    int rows = len(matrix);
-    int cols = len(matrix[0]);
-    int[][] result = [];  // Allocate result matrix
+    size_t rows = len(matrix);
+    size_t cols = len(matrix[0]);
+    int[][] result;
 
     for 0..cols: i {
+        int[] row;
         for 0..rows: j {
-            result[i][j] = matrix[j][i];
+            push(row, matrix[j][i]);
         }
+        push(result, row);
     }
     return result;
 }
@@ -885,7 +886,7 @@ function transpose(int[][] matrix) -> int[][] {
 
 \begin{lstlisting}
 function bubble_sort(int[] arr) -> void {
-    int n = len(arr);
+    int n = int(len(arr));
 
     for 0..n: i {
         for 0..(n-i-1): j {
@@ -931,7 +932,7 @@ Early returns and breaks reduce unnecessary work:
 function find(int[] arr, int target) -> int {
     for arr: elem, i {
         if (elem == target) {
-            return i;  // Exit immediately
+            return int(i);  // Exit immediately
         }
     }
     return -1;

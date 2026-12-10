@@ -809,8 +809,6 @@ function _seg_break(Segmentation kind, string_view s, size_t pos) -> bool {
         case Segmentation::word: { return _word_break(s, pos); }
         case Segmentation::sentence: { return _sentence_break(s, pos); }
     }
-    panic("unicode: unknown Segmentation");
-    return true;
 }
 
 // Is byte `pos` a `kind` boundary of `s`? The ends always are; a position inside a

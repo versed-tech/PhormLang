@@ -48,7 +48,6 @@ function _render(string area) -> string {
         return render_derived(&t);
     }
     panic(`gen_unicode_tables: no builder for area '{area}'`);
-    return "";
 }
 
 function main(int argc, char** argv) -> int {

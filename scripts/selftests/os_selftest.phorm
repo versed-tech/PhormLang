@@ -39,5 +39,20 @@ function main() -> int {
     fails += ok("parse_double(3.5) success", parse_double("3.5", &d));
     fails += eq_f("parse_double(3.5) value", d, 3.5, 0.0001);
 
+    // A failed parse leaves its target as it was, even with digits before the bad character:
+    // "12x" wrote 12 and returned false, a value a caller that does not look would use.
+    int kept = 7;
+    fails += ok("parse_int(12x) rejected", !parse_int("12x", &kept));
+    fails += eq_i("parse_int(12x) leaves the target", kept, 7);
+    u64 ukept = 3;
+    fails += ok("parse_uint(12x) rejected", !parse_uint("12x", 10, &ukept));
+    fails += ok("parse_uint(12x) leaves the target", ukept == u64(3));
+    double dkept = 1.0;
+    fails += ok("parse_double(1.5zz) rejected", !parse_double("1.5zz", &dkept));
+    fails += eq_f("parse_double(1.5zz) leaves the target", dkept, 1.0, 0.0);
+    float fkept = 2.0;
+    fails += ok("parse_float(2.5q) rejected", !parse_float("2.5q", &fkept));
+    fails += ok("parse_float(2.5q) leaves the target", fkept == 2.0);
+
     return fails;
 }

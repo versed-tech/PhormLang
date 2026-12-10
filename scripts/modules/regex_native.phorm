@@ -2063,7 +2063,6 @@ function _detect_leading_start_of_line(Hir* h) -> bool {
         }
         return false;
     }
-    return false;
 }
 
 // Post-anchor literal : after `_detect_leading_start_of_line`
@@ -2149,7 +2148,6 @@ function _post_anchor_is_pure_literal(Hir* h) -> bool {
         }
         return true;
     }
-    return false;
 }
 
 // Chain-anchored fast path detector.
@@ -4076,7 +4074,6 @@ export function _glushkov_find_start(Pnfa* p, char* input, size_t end,
         alive = next;
         --pos;
     }
-    return best_start;
 }
 
 // Glushkov forward scan for unanchored find. Returns the end
@@ -5799,7 +5796,6 @@ function _dfa_find_end_from(LazyDfa* dfa, Nfa* nfa, u32[]* tfast,
         int ni = int(tagged >> 1);
         tf[row + cls] = u32(ni * nc) | ((tagged & 1) != 0 ? DFA_FE_MATCH_U : u32(0));
     }
-    return false;
 }
 
 // Tight, CALL-FREE backward inner scan for the reverse-DFA find-start. Reads the
@@ -5912,7 +5908,6 @@ function _dfa_find_start(LazyDfa* rdfa, Nfa* rnfa, u32[]* tfast,
         int ni = int(tagged >> 1);
         tf[row + cls] = u32(ni * nc) | ((tagged & 1) != 0 ? DFA_FE_MATCH_U : u32(0));
     }
-    return best_start;
 }
 
 // Start-byte filter. Compute which input bytes can
@@ -6289,6 +6284,7 @@ function _apply_lf_hazard(Nfa* nfa, Pnfa* pnfa, LazyDfa* dfa) -> void {
 // rare inner literal whose prefix reverses cleanly, compile the reverse-prefix
 // NFA. Gated on num_groups>0 (the collector is wired into the grouped
 // find_all path).
+const bool _REVERSE_INNER = false;   // off: see _maybe_build_revinner
 function _maybe_build_revinner(Hir* h, Nfa* nfa, RevInner* out) -> void {
     // DISABLED. ReverseInner is correct only when the
     // chosen inner literal cannot be confirmed before an EARLIER overall match --
@@ -6299,8 +6295,8 @@ function _maybe_build_revinner(Hir* h, Nfa* nfa, RevInner* out) -> void {
     // lazy DFA -- which is what actually wins there. Enabling RI unconditionally
     // (as the code below does) is both slower and can give wrong results, so it
     // stays off until such a gate exists. The extraction / reverse-scan /
-    // collector code is kept intact for that.
-    return;
+    // collector code is kept intact (and checked) for that.
+    if (!_REVERSE_INNER) { return; }
     if (nfa.prefilter_enabled || nfa.num_groups <= 0) { return; }
     if (nfa.leftmost_first_hazard) { return; }   // reverse start could differ
     InnerLit il = _extract_inner_literal(h);

@@ -3112,6 +3112,7 @@ IRGen::IRGen2Context IRGen::saveContext() {
     ctx.scopeIdStack = std::move(scopeIdStack_);
     ctx.scopeBeginBlock = std::move(scopeBeginBlock_);
     ctx.scopesWithOwnedSlots = std::move(scopesWithOwnedSlots_);
+    ctx.scopesWithLocals = std::move(scopesWithLocals_);
     ctx.stmtTempScopes = std::move(stmtTempScopes_);
     stmtTempScopes_.clear();
     ctx.stackOffset = stackOffset_;
@@ -3150,6 +3151,7 @@ void IRGen::restoreContext(IRGen2Context&& ctx) {
     scopeIdStack_ = std::move(ctx.scopeIdStack);
     scopeBeginBlock_ = std::move(ctx.scopeBeginBlock);
     scopesWithOwnedSlots_ = std::move(ctx.scopesWithOwnedSlots);
+    scopesWithLocals_ = std::move(ctx.scopesWithLocals);
     stmtTempScopes_ = std::move(ctx.stmtTempScopes);
     stackOffset_ = ctx.stackOffset;
     stackInlineOffsets_ = std::move(ctx.stackInlineOffsets);
@@ -3217,6 +3219,7 @@ void IRGen::resetFunctionState(Function* func) {
     scopeBeginBlock_.clear();
     // Keyed on nextScopeId_, reset just above, so it resets here too -- see the field.
     scopesWithOwnedSlots_.clear();
+    scopesWithLocals_.clear();
     stmtTempScopes_.clear();
     pendingTemporaries_.clear();
     loopStack_.clear();
@@ -3486,6 +3489,9 @@ void IRGen::declareVar(ISymbol name, VarInfo info) {
                 info.home.slot, info.type ? info.type->name.c_str() : "null");
     }
     scopes_.back().insert_or_assign(name, info);
+    // The drop scope it lives in holds a variable now (condScopeOwnsAnything): a block
+    // expression's names are its own, but its locals are the enclosing scope's.
+    if (!scopeIdStack_.empty()) scopesWithLocals_.insert(scopeIdStack_.back());
 }
 
 VReg IRGen::readValue(const VarInfo& info) {

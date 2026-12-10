@@ -8,7 +8,9 @@ precedence, associativity, and usage.
 
 \section{Operator Precedence Table}
 
-The following table lists all operators from highest to lowest precedence:
+The following table lists all operators from highest to lowest precedence. The level
+numbers are the compiler's own scale (1 to 50; higher binds tighter), which is also the
+scale the \texttt{\#operator} directive takes (Section~\ref{sec:custom-operators}).
 
 \begin{longtable}{clllp{5cm}}
 \toprule
@@ -16,7 +18,7 @@ The following table lists all operators from highest to lowest precedence:
 \midrule
 \endhead
 
-14 & \texttt{()} & Postfix & Left & Function call \\
+50 & \texttt{()} & Postfix & Left & Function call \\
    & \texttt{[]} & Postfix & Left & Array subscript \\
    & \texttt{.} & Postfix & Left & Member access \\
    & \texttt{++} & Postfix & Left & Post-increment \\
@@ -26,10 +28,11 @@ The following table lists all operators from highest to lowest precedence:
    & \texttt{!} & Postfix & Left & Error propagation (try-unwrap) \\
 \midrule
 
-13 & \texttt{++} & Prefix & Right & Pre-increment \\
+40 & \texttt{++} & Prefix & Right & Pre-increment \\
    & \texttt{-{}-} & Prefix & Right & Pre-decrement \\
    & \texttt{++@} & Prefix & Right & Pointer pre-increment \\
    & \texttt{-{}-@} & Prefix & Right & Pointer pre-decrement \\
+   & \texttt{+} & Prefix & Right & Unary plus \\
    & \texttt{-} & Prefix & Right & Unary negation \\
    & \texttt{!} & Prefix & Right & Logical NOT \\
    & \texttt{\~{}} & Prefix & Right & Bitwise NOT \\
@@ -37,60 +40,68 @@ The following table lists all operators from highest to lowest precedence:
    & \texttt{*} & Prefix & Right & Dereference \\
 \midrule
 
-12 & \texttt{*} & Binary & Left & Multiplication \\
+20 & \texttt{*} & Binary & Left & Multiplication \\
    & \texttt{/} & Binary & Left & Division \\
    & \texttt{\%} & Binary & Left & Modulo \\
 \midrule
 
-11 & \texttt{+} & Binary & Left & Addition \\
+13 & \texttt{+} & Binary & Left & Addition \\
    & \texttt{-} & Binary & Left & Subtraction \\
    & \texttt{+@} & Binary & Left & Pointer addition \\
    & \texttt{-@} & Binary & Left & Pointer subtraction \\
 \midrule
 
-10 & \texttt{<<} & Binary & Left & Left shift \\
+12 & \texttt{<<} & Binary & Left & Left shift (string append for a \texttt{string*} left operand) \\
    & \texttt{>>} & Binary & Left & Right shift \\
 \midrule
 
-9 & \texttt{<} & Binary & Left & Less than \\
-  & \texttt{<=} & Binary & Left & Less than or equal \\
-  & \texttt{>} & Binary & Left & Greater than \\
-  & \texttt{>=} & Binary & Left & Greater than or equal \\
-  & \texttt{=\textasciitilde} & Binary & Left & Regex match \\
-  & \texttt{!\textasciitilde} & Binary & Left & Regex negated match \\
+11 & \texttt{<} & Binary & Left & Less than \\
+   & \texttt{<=} & Binary & Left & Less than or equal \\
+   & \texttt{>} & Binary & Left & Greater than \\
+   & \texttt{>=} & Binary & Left & Greater than or equal \\
+   & \texttt{<@} & Binary & Left & Pointer less than \\
+   & \texttt{<=@} & Binary & Left & Pointer less or equal \\
+   & \texttt{>@} & Binary & Left & Pointer greater than \\
+   & \texttt{>=@} & Binary & Left & Pointer greater or equal \\
+   & \texttt{=\textasciitilde} & Binary & Left & Regex match \\
+   & \texttt{!\textasciitilde} & Binary & Left & Regex negated match \\
 \midrule
 
-8 & \texttt{==} & Binary & Left & Equal to \\
-  & \texttt{!=} & Binary & Left & Not equal to \\
-  & \texttt{==@} & Binary & Left & Pointer equal to \\
-  & \texttt{!=@} & Binary & Left & Pointer not equal to \\
-  & \texttt{<@} & Binary & Left & Pointer less than \\
-  & \texttt{<=@} & Binary & Left & Pointer less or equal \\
-  & \texttt{>@} & Binary & Left & Pointer greater than \\
-  & \texttt{>=@} & Binary & Left & Pointer greater or equal \\
+10 & \texttt{==} & Binary & Left & Equal to \\
+   & \texttt{!=} & Binary & Left & Not equal to \\
+   & \texttt{==@} & Binary & Left & Pointer equal to \\
+   & \texttt{!=@} & Binary & Left & Pointer not equal to \\
 \midrule
 
-7 & \texttt{\&} & Binary & Left & Bitwise AND \\
+9 & \texttt{\&} & Binary & Left & Bitwise AND \\
 \midrule
 
-6 & \texttt{\^{}} & Binary & Left & Bitwise XOR \\
+8 & \texttt{\^{}} & Binary & Left & Bitwise XOR \\
 \midrule
 
-5 & \texttt{|} & Binary & Left & Bitwise OR \\
+7 & \texttt{|} & Binary & Left & Bitwise OR \\
 \midrule
 
-4 & \texttt{\&\&} & Binary & Left & Logical AND \\
+5 & \texttt{\&\&} & Binary & Left & Logical AND \\
 \midrule
 
 3 & \texttt{||} & Binary & Left & Logical OR \\
 \midrule
 
-2 & \texttt{=} & Binary & Right & Assignment (auto-derefs through pointer lvalues; see Ch.~7) \\
+2 & \texttt{?:} & Ternary & Right & Conditional (\texttt{c ? a : b}) \\
+\midrule
+
+1 & \texttt{=} & Binary & Right & Assignment (auto-derefs through pointer lvalues; see Ch.~7) \\
   & \texttt{+=} & Binary & Right & Add-assign \\
   & \texttt{-=} & Binary & Right & Subtract-assign \\
   & \texttt{*=} & Binary & Right & Multiply-assign \\
   & \texttt{/=} & Binary & Right & Divide-assign \\
   & \texttt{\%=} & Binary & Right & Modulo-assign \\
+  & \texttt{\&=} & Binary & Right & Bitwise AND-assign \\
+  & \texttt{|=} & Binary & Right & Bitwise OR-assign \\
+  & \texttt{\^{}=} & Binary & Right & Bitwise XOR-assign \\
+  & \texttt{<<=} & Binary & Right & Left-shift-assign \\
+  & \texttt{>>=} & Binary & Right & Right-shift-assign \\
   & \texttt{=@} & Binary & Right & Pointer rebind (slot store, no auto-deref) \\
   & \texttt{+=@} & Binary & Right & Pointer add-assign (rebind \texttt{lhs =@ lhs +@ rhs}) \\
   & \texttt{-=@} & Binary & Right & Pointer subtract-assign \\
@@ -98,6 +109,12 @@ The following table lists all operators from highest to lowest precedence:
 \bottomrule
 \caption{Complete operator precedence table}
 \end{longtable}
+
+The relational operators bind tighter than the equality operators, and the bitwise
+operators bind looser than both (as in C), so \texttt{a \& b == c} is
+\texttt{a \& (b == c)}. The library adds \texttt{??} (null coalescing for \texttt{T?}) at
+level 3, right-associative, through \texttt{\#operator} (the \texttt{optional} module,
+pulled in by \texttt{import std;}).
 
 \section{Operator Categories}
 
@@ -115,6 +132,7 @@ The following table lists all operators from highest to lowest precedence:
 \texttt{/} & Binary & Division of numeric values \\
 \texttt{\%} & Binary & Modulo (remainder) of integer values \\
 \texttt{-} & Unary & Negation of numeric value \\
+\texttt{+} & Unary & Unary plus (the value itself) \\
 \bottomrule
 \end{tabular}
 \caption{Arithmetic operators}
@@ -153,7 +171,7 @@ The following table lists all operators from highest to lowest precedence:
           operators), for enums without payloads (all six, ordered by declaration order,
           which also fixes their tag values), and for function pointers (\texttt{==} and
           \texttt{!=} only, comparing identity)
-    \item Any other type --- a struct, a buffer, an enum with payloads --- needs a
+    \item Any other type (a struct, a buffer, an enum with payloads) needs a
           user-defined operator; comparing it without one is a compile error
     \item \texttt{==} and the other comparisons auto-dereference pointers and compare
           the values they point to; comparing the addresses themselves is
@@ -179,8 +197,8 @@ The following table lists all operators from highest to lowest precedence:
 
 \textbf{Short-circuit evaluation:}
 \begin{itemize}
-    \item \texttt{a \&\& b} --- If \texttt{a} is false, \texttt{b} is not evaluated
-    \item \texttt{a || b} --- If \texttt{a} is true, \texttt{b} is not evaluated
+    \item \texttt{a \&\& b}: if \texttt{a} is false, \texttt{b} is not evaluated
+    \item \texttt{a || b}: if \texttt{a} is true, \texttt{b} is not evaluated
 \end{itemize}
 
 \subsection{Bitwise Operators}
@@ -197,6 +215,7 @@ The following table lists all operators from highest to lowest precedence:
 \texttt{\~{}} & Unary & Bitwise NOT (complement) \\
 \texttt{<<} & Binary & Left shift \\
 \texttt{>>} & Binary & Right shift (arithmetic) \\
+\texttt{\&=}, \texttt{|=}, \texttt{\^{}=}, \texttt{<<=}, \texttt{>>=} & Binary & Compound assignment forms \\
 \bottomrule
 \end{tabular}
 \caption{Bitwise operators}
@@ -223,6 +242,8 @@ The following table lists all operators from highest to lowest precedence:
 \texttt{*=} & Multiply and assign \\
 \texttt{/=} & Divide and assign \\
 \texttt{\%=} & Modulo and assign \\
+\texttt{\&=}, \texttt{|=}, \texttt{\^{}=} & Bitwise AND, OR, XOR and assign \\
+\texttt{<<=}, \texttt{>>=} & Shift left, shift right and assign \\
 \texttt{=@} & Pointer rebind (slot store). Writes the RHS pointer value into the LHS slot without auto-deref, regardless of lvalue shape. \\
 \texttt{+=@} & Pointer add-assign ($\equiv$ \texttt{p =@ p +@ n}) \\
 \texttt{-=@} & Pointer subtract-assign \\
@@ -314,6 +335,23 @@ q +@ 3      // Adds 3 * sizeof(float) = 12 bytes
 \caption{Access operators}
 \end{table}
 
+\subsection{Conditional Operator}
+
+\texttt{cond ? a : b} evaluates \texttt{a} when \texttt{cond} is true and \texttt{b}
+otherwise, and only the chosen branch runs. It is right-associative:
+\texttt{x < 3 ? 1 : x > 4 ? 2 : 3} groups as \texttt{x < 3 ? 1 : (x > 4 ? 2 : 3)}.
+
+\subsection{String Append}
+
+The \texttt{string} module defines \texttt{<<} with a \texttt{string*} left operand and a
+\texttt{string}, \texttt{char*} or \texttt{char} right operand. It appends and returns the
+left operand, so appends chain:
+
+\begin{lstlisting}
+string s = "a";
+s << "bc" << 'd';       // s is "abcd"
+\end{lstlisting}
+
 \subsection{Error Propagation Operator}
 
 \begin{table}[ht]
@@ -328,24 +366,31 @@ q +@ 3      // Adds 3 * sizeof(float) = 12 bytes
 \caption{Error propagation operator}
 \end{table}
 
-The \texttt{!} operator provides concise error handling for result-style enums:
+The postfix \texttt{!} is not built in: a library defines it per type with
+\texttt{operator postfix !}. The \texttt{result} module defines it for
+\texttt{Result<E, T>}, and the I/O types (\texttt{File}, \texttt{FileRW}, \texttt{Socket},
+\texttt{SocketRW}) define their own. It provides concise error handling:
 
 \begin{lstlisting}
-enum Result : u8 { error(string), ok(int) };
+import std;
 
-function parse(string s) -> Result { /* ... */ }
+function parse(string s) -> Result<string, int> {
+    if (len(s) == 0) { return Result<string, int>::error("empty"); }
+    return Result<string, int>::ok(21);
+}
 
-function process(string input) -> Result {
+function process(string input) -> Result<string, int> {
     int value = parse(input)!;  // Unwrap or return error
-    return Result::ok(value * 2);
+    return Result<string, int>::ok(value * 2);
 }
 \end{lstlisting}
 
 \textbf{Requirements:}
 \begin{itemize}
-    \item Operand must be an enum with \texttt{error} as first variant
-    \item Enclosing function must return an enum with \texttt{error} as first variant
-    \item Error payload types must match
+    \item The operand's type has an \texttt{operator postfix !} (for \texttt{Result<E, T>}, an
+          enum whose first variant is \texttt{error})
+    \item The enclosing function returns a type the error can be propagated into
+          (for \texttt{Result}, the same error type \texttt{E})
 \end{itemize}
 
 \textbf{Semantics:}
@@ -404,7 +449,8 @@ int* q = p +@ 1;        // Pointer arithmetic (no dereference)
 \begin{itemize}
     \item Value operators (\texttt{+}, \texttt{-}, \texttt{*}, \texttt{/}, \texttt{<}, etc.) auto-dereference
     \item Pointer operators (with \texttt{@}) do NOT dereference
-    \item Assignment requires explicit dereference: \texttt{*p = value}
+    \item Assignment auto-dereferences too: \texttt{p = value} stores through \texttt{p};
+          \texttt{p =@ q} rebinds the pointer itself
 \end{itemize}
 
 \section{Operator Overloading}
@@ -464,8 +510,12 @@ function main() -> int {
 \begin{itemize}
     \item The operator lexeme must be a valid built-in operator or registered via
         \texttt{\#operator} (see Section~\ref{sec:custom-operators})
-    \item Arity determines fixity: 1 parameter = prefix, 2 parameters = infix
-    \item At least one parameter must be a user-defined type (struct)
+    \item Arity picks the fixity: 1 parameter is prefix, 2 parameters are infix. A
+        postfix operator is written with the keyword:
+        \texttt{operator postfix ! (T x) -> U} (\texttt{prefix} is accepted the same way)
+    \item An operator the language already defines for exactly those operand types
+        (\texttt{operator + (int a, int b)}) is an error: a built-in cannot be redefined
+    \item \texttt{++} and \texttt{-{}-} cannot be overloaded
     \item Operators use existing precedence and associativity rules
     \item User-defined operators are implemented as function calls
 \end{itemize}
@@ -497,12 +547,14 @@ function main() -> int {
 
 The subscript operator enables array-style indexing on user-defined types.
 The first parameter is the receiver (the struct being subscripted), and
-subsequent parameters are the index arguments.
+subsequent parameters are the index arguments. An operator that returns a pointer into
+the receiver takes it as \texttt{T*}: a by-value receiver is a copy that is destroyed on
+return, and returning a pointer into it is a compile error.
 
 \begin{lstlisting}
 struct Vec3 { double x; double y; double z; };
 
-operator [] (Vec3 v, int i) -> double* {
+operator [] (Vec3* v, int i) -> double* {
     if (i == 0) { return &v.x; }
     if (i == 1) { return &v.y; }
     return &v.z;
@@ -538,7 +590,7 @@ struct Mat2 {
     double m10; double m11;
 };
 
-operator [] (Mat2 m, int row, int col) -> double* {
+operator [] (Mat2* m, int row, int col) -> double* {
     if (row == 0) {
         if (col == 0) { return &m.m00; }
         return &m.m01;
@@ -559,8 +611,9 @@ function main() -> int {
 \textbf{Rules for \texttt{operator[]}:}
 \begin{itemize}
     \item Minimum 2 parameters (receiver + at least one index)
-    \item The first parameter is the receiver struct (passed by borrowed pointer
-        at the calling convention level)
+    \item The first parameter is the receiver struct, declared \texttt{T*} when the
+        operator returns a pointer into it (a by-value receiver suits an operator
+        that returns a value)
     \item Additional parameters are the index arguments
     \item Return type should be \texttt{T*} for read/write support
 \end{itemize}
@@ -648,10 +701,13 @@ operator * (Complex c, int scalar) -> Complex {
     return Complex{c.real * scalar, c.imag * scalar};
 }
 
-Complex c = Complex{2, 3};
-Complex d = Complex{4, 5};
-Complex e = c * d;          // Uses (Complex, Complex) overload
-Complex f = c * 2;          // Uses (Complex, int) overload
+function main() -> int {
+    Complex c = Complex{2, 3};
+    Complex d = Complex{4, 5};
+    Complex e = c * d;          // Uses (Complex, Complex) overload
+    Complex f = c * 2;          // Uses (Complex, int) overload
+    return 0;
+}
 \end{lstlisting}
 
 \subsection{Custom Operators (\texttt{\#operator} Directive)}
@@ -659,7 +715,7 @@ Complex f = c * 2;          // Uses (Complex, int) overload
 
 The \texttt{\#operator} directive defines entirely new operator lexemes at parse
 time, enabling DSL-like syntax extensions. Newly defined operators are
-immediately available to the lexer and parser---no restart is needed.
+immediately available to the lexer and parser.
 
 \textbf{Syntax:}
 \begin{lstlisting}
@@ -667,13 +723,18 @@ immediately available to the lexer and parser---no restart is needed.
 \end{lstlisting}
 
 \begin{itemize}
-    \item \textbf{lexeme}: String literal --- the operator's symbol (1--3 characters)
+    \item \textbf{lexeme}: a string literal, the operator's symbol
     \item \textbf{fixity}: \texttt{prefix}, \texttt{infix}, or \texttt{postfix}
-    \item \textbf{precedence}: Integer (1--15, using the existing precedence scale)
+    \item \textbf{precedence}: an integer from 1 to 50, on the scale of the table in
+        Section~\ref{app:operators} (assignment 1, \texttt{||} 3, \texttt{\&\&} 5,
+        equality 10, relational 11, shift 12, additive 13, multiplicative 20, prefix 40,
+        postfix 50)
     \item \textbf{associativity}: \texttt{left} or \texttt{right}
 \end{itemize}
 
-\textbf{Example --- Null-coalescing operator:}
+\textbf{Example: null-coalescing operator.} The \texttt{optional} module already registers
+\texttt{??} for \texttt{T?} (\texttt{import std;}); the examples below are programs that do
+not import it.
 
 \begin{lstlisting}
 #operator "??", infix, 3, right
@@ -690,7 +751,7 @@ function main() -> int {
 }
 \end{lstlisting}
 
-\textbf{Example --- Right-associative chaining:}
+\textbf{Example: right-associative chaining.}
 
 \begin{lstlisting}
 #operator "??", infix, 3, right
@@ -708,10 +769,10 @@ function main() -> int {
 }
 \end{lstlisting}
 
-\textbf{Example --- Custom prefix operator:}
+\textbf{Example: custom prefix operator.}
 
 \begin{lstlisting}
-#operator "!!", prefix, 13, right
+#operator "!!", prefix, 40, right
 
 struct Flags { int bits; };
 
@@ -726,11 +787,11 @@ function main() -> int {
 }
 \end{lstlisting}
 
-\textbf{Example --- Precedence ordering:}
+\textbf{Example: precedence ordering.}
 
 \begin{lstlisting}
-#operator "<+>", infix, 11, left   // Same as addition (level 11)
-#operator "<*>", infix, 12, left   // Same as multiplication (level 12)
+#operator "<+>", infix, 13, left   // Same as addition (level 13)
+#operator "<*>", infix, 20, left   // Same as multiplication (level 20)
 
 operator <+> (int a, int b) -> int { return a + b; }
 operator <*> (int a, int b) -> int { return a * b; }
@@ -742,9 +803,10 @@ function main() -> int {
 
 \textbf{Rules:}
 \begin{itemize}
-    \item The lexeme must not already be registered (duplicate is an error)
+    \item The lexeme must not already be registered with the same fixity (a duplicate is
+        an error, so a program that imports \texttt{std} cannot register \texttt{??} infix again)
     \item Fixity must be \texttt{prefix}, \texttt{infix}, or \texttt{postfix}
-        (not INDEX --- use \texttt{operator[]} / \texttt{operator()} for delimited operators)
+        (use \texttt{operator[]} / \texttt{operator()} for delimited operators)
     \item The lexer uses longest-match tokenization, so \texttt{??} does not
         conflict with a hypothetical \texttt{?} operator
     \item Custom operators follow the same overload resolution rules as built-in
@@ -766,7 +828,7 @@ operator<T> lexeme (params using T) -> return_type {
 }
 \end{lstlisting}
 
-\textbf{Example --- Generic null-coalescing:}
+\textbf{Example: generic null-coalescing.}
 
 \begin{lstlisting}
 #operator "??", infix, 3, right
@@ -831,7 +893,7 @@ Both \texttt{operator ==} and \texttt{hash(T)} & \texttt{HASHABLE} & Type can be
 Example: Making a struct usable as a HashMap key:
 
 \begin{lstlisting}
-struct Point { int x; int y; }
+struct Point { int x; int y; };
 
 // Sets EQUATABLE flag
 operator == (Point a, Point b) -> bool {
@@ -852,7 +914,7 @@ umap<Point, string> labels;
 \subsection{Arithmetic}
 
 \begin{lstlisting}
-int a = 10, b = 20;
+int a = 10, b = 20;         // a comma declaration: each name has its own initializer
 int sum = a + b;            // 30
 int diff = a - b;           // -10
 int prod = a * b;           // 200
@@ -896,11 +958,11 @@ int right = x >> 2;         // 0b0011 = 3
 \subsection{Pointers}
 
 \begin{lstlisting}
-int arr[5] = {10, 20, 30, 40, 50};
+int<5> arr = [10, 20, 30, 40, 50];
 int* p = &arr[0];
 
 int val1 = p + 0;           // *p + 0 = 10 (auto-deref)
-int* p2 = p +@ 2;           // p + 2*8 bytes
+int* p2 = p +@ 2;           // p + 2*4 bytes
 int val2 = *p2;             // 30
 
 ++@p;                       // p now points to arr[1]

@@ -65,7 +65,7 @@ string s = "Hello, World!";      // SSO: data inline (14 chars max)
 Closures, coroutines and actors are handles: the value is a pointer or an integer identifier
 (8 bytes) naming state the runtime keeps. A closure's handle points to a 40-byte block ---
 the function, the captured environment's pointer and size, and the environment's drop and copy
-functions --- followed by the environment itself.
+functions. The environment is a separate allocation the block points to.
 
 \subsubsection{Deep Copy Semantics}
 
@@ -356,13 +356,14 @@ compiler then rejects bare \texttt{T x;} declarations for those types.
 
 \section{Heap Allocation}
 
-Heap memory is allocated automatically for composite types:
+The containers allocate their element storage on the heap, and the struct that owns it
+stays on the stack (or inside whatever contains it). A plain struct such as \texttt{Point}
+is stored inline and is not heap allocated.
 
 \begin{lstlisting}
-int[] arr = [1, 2, 3];          // Array allocated on heap
-Point p = Point{10, 20};        // Struct allocated on heap
-string s = "Hello, World!";     // Long strings on heap
-umap<int, int> m = {1: 100};     // Map allocated on heap
+int[] arr = [1, 2, 3];          // Elements on the heap
+string s = "Hello, World, and more!";  // Over 14 chars: text on the heap
+umap<int, int> m = {1: 100};    // Buckets on the heap
 \end{lstlisting}
 
 \subsection{Automatic Cleanup}
@@ -553,11 +554,13 @@ p@--;           // Post-decrement pointer
 
 \subsection{Null Pointers}
 
-The \texttt{null} literal represents a null pointer:
+The \texttt{null} literal represents a null pointer. A pointer is compared with
+\texttt{null} by identity, \texttt{==@} and \texttt{!=@}; plain \texttt{==} compares through
+the pointers, which warns and faults on a null one:
 
 \begin{lstlisting}
 int* p = null;
-if (p == null) {
+if (p ==@ null) {
     // Handle null case
 }
 \end{lstlisting}
@@ -698,8 +701,8 @@ c = Connection(open_socket());  // Old socket closed, new one stored
 Every destructor must be a safe no-op on all-zero bytes. The contract
 applies because three independent paths can run a destructor on a
 zero/raw value: bare declarations (\texttt{T x;}), the source side of
-a move (\texttt{memcpy(dst, src); memset(src, 0);}), and exception-
-unwinding paths through drop-elaboration. The compiler enforces the
+a move (\texttt{memcpy(dst, src); memset(src, 0);}), and the cleanup paths
+through drop-elaboration. The compiler enforces the
 contract \emph{at build time} by synthesizing a \texttt{\#run}-wrapped
 \texttt{\{ T \_v; \}} block per registered destructor and feeding it
 to the compile-time interpreter --- a destructor that crashes on zero
@@ -748,8 +751,8 @@ Enums with payloads store the tag, then the payload directly after it:
 enum Option : u8 { Some(int), None }
 
 Option opt = Option::Some(42);
-// Layout: [tag: u8 @ 0] [payload: int @ 1] [3 bytes to round to 8]
-// Total: 8 bytes
+// Layout: [tag: u8 @ 0] [payload: int @ 1] [2 bytes of padding]
+// Total: 8 bytes (alignment 4)
 
 enum OptionD : u8 { Some(double), None }
 // Layout: [tag: u8 @ 0] [payload: double @ 1]
@@ -764,22 +767,22 @@ Enums are value types and are stored \textbf{inline} within containing structure
 
 \begin{lstlisting}
 struct Container {
-    Option opt;     // Enum stored inline (16 bytes)
+    Option opt;     // Enum stored inline (8 bytes)
     int value;      // Follows after enum
 }
 
 Container c = Container{Option::Some(42), 100};
 // Memory layout of c:
-// [opt.tag: u8 @ 0] [padding @ 1-7] [opt.payload: int @ 8]
-// [value: int @ 16]
-// Total: 24 bytes (with padding)
+// [opt.tag: u8 @ 0] [opt.payload: int @ 1] [padding @ 5-7]
+// [value: int @ 8]
+// Total: 12 bytes
 \end{lstlisting}
 
 Similarly, arrays of enums store elements inline:
 
 \begin{lstlisting}
-Option[] arr = [Option::Some(1), Option::None, Option::Some(3)];
-// Each element occupies 16 bytes inline in array storage
+Option[] arr = [Option::Some(1), Option::None(), Option::Some(3)];
+// Each element occupies 8 bytes inline in array storage
 \end{lstlisting}
 
 This inline storage ensures predictable memory layout and efficient access without indirection.
@@ -823,82 +826,40 @@ function appendToResult(Result r, int val) -> void {
 
 See Chapter~\ref{ch:functions} for complete parameter passing rules.
 
-\section{Escape Analysis}
+\section{Storage of Locals}
 
-\subsection{Optimization Goals}
+\subsection{Stack Slots}
 
-The compiler performs CFG-based escape analysis (similar to LLVM's mem2reg pass)
-to optimize variable storage:
+A local variable lives in the function's stack frame. Taking its address
+(\texttt{int* p = \&x}) is ordinary and moves nothing: the pointer refers to the
+variable's frame slot.
 
-\begin{itemize}
-    \item Variables that don't escape: allocated to virtual registers
-    \item Address-taken variables: allocated to stack slots
-    \item Escaping variables: allocated on heap
-\end{itemize}
+Nothing promotes a local to the heap. A local is destroyed when its function returns, so
+a pointer to it must not outlive the call, and the compiler refuses a return of one (see
+Views of Locals above).
 
-\subsection{Escape Conditions}
-
-A variable escapes to the heap if:
-
-\begin{itemize}
-    \item Its address is \textbf{returned} from a function (\texttt{return \&var})
-    \item Its address is \textbf{passed} to a function call (conservative analysis)
-    \item It's assigned to a variable that escapes
-\end{itemize}
-
-\textbf{Important:} Simply taking an address (\texttt{int* p = \&x}) does \textbf{not}
-cause escape. Address-taken variables use stack slots, not heap allocation.
-
-\subsection{Non-Escaping Example}
-
-\begin{lstlisting}
-function example() -> int {
-    int x = 10;     // Non-escaping
-    int y = 20;     // Non-escaping
-    return x + y;   // Returns value, not reference
-}
-// x and y allocated to virtual registers
-\end{lstlisting}
-
-\subsection{Address-Taken But Non-Escaping}
+\subsection{Address-Taken Locals}
 
 \begin{lstlisting}
 function example() -> int {
     int x = 42;
-    int* p = &x;    // Address taken, but doesn't escape
-    return *p;      // Returns value, not address
+    int* p = &x;    // x has a stack slot
+    return *p;      // returns the value, not the address
 }
-// x allocated to stack slot (not heap!)
-// p allocated to virtual register
 \end{lstlisting}
 
-\subsection{Escaping Example}
+\subsection{Returning a Pointer to a Local}
 
 \begin{lstlisting}
 function get_pointer() -> int* {
-    int x = 10;     // Escaping (returned by reference)
-    return &x;
+    int x = 10;
+    return &x;      // error: this returns a pointer into `x`, which is
+                    // destroyed when the function returns
 }
-// x must be heap-allocated
 \end{lstlisting}
 
-\subsection{Optimization Results}
-
-In typical code, 60-80\% of variables are non-escaping and optimized to virtual
-registers.
-
-\subsection{Implementation}
-
-Phorm uses a mem2reg-style approach:
-
-\begin{enumerate}
-    \item \textbf{IRGen}: Generates conservative IR (all scalars use stack slots)
-    \item \textbf{CFG Escape Analysis}: Identifies non-escaping variables
-    \item \textbf{RegisterPromotion}: Promotes eligible stack slots to registers
-\end{enumerate}
-
-This separates concerns and allows the optimizer to make decisions based on
-control-flow-sensitive analysis rather than AST walking.
+To hand storage to the caller, return an owning value (an \texttt{int}, a struct, an
+array) or take the storage as a parameter.
 
 \section{Cleanup and RAII}
 
@@ -1047,7 +1008,8 @@ the source after taking the data, matching C++ move constructor conventions.
 \textbf{Use with containers:}
 \begin{lstlisting}
 int[] x = [1, 2, 3];
-int[][] list = [];
+int[] y = [7, 8, 9];
+int[][] list;
 push(list, move(x));     // Picks push(Array<T>, T&&) -- no deep copy
 push(list, [4, 5, 6]);   // Owned literal -- no copy needed
 push(list, clone(y));     // Explicit copy -- y remains valid
@@ -1124,7 +1086,7 @@ to the final destination variable.
 The compiler enforces:
 
 \begin{itemize}
-    \item Type safety (no uninitialized pointers)
+    \item Type safety (every variable starts zero-initialized, a pointer as null)
     \item No pointer arithmetic without explicit operators
     \item Automatic cleanup (no manual free needed)
 \end{itemize}
@@ -1146,7 +1108,6 @@ Runtime characteristics:
     \item Prefer stack allocation (automatic variables)
     \item Use heap only when necessary
     \item Avoid pointer aliasing when possible
-    \item Let escape analysis optimize storage
 \end{itemize}
 
 \section{Memory Layout Examples}
@@ -1155,7 +1116,7 @@ Runtime characteristics:
 
 \begin{lstlisting}
 int x = 42;
-// Stack: [42] (8 bytes)
+// Stack: [42] (4 bytes)
 \end{lstlisting}
 
 \subsection{Pointer}
@@ -1170,16 +1131,15 @@ int* p = &x;
 
 \begin{lstlisting}
 int[] arr = [10, 20, 30];
-// Stack: [thin_ptr] (8 bytes, points to elem0)
-// Heap: [capacity=3] [size=3] [10] [20] [30]
-//       ^ block      ^ -8     ^ thin_ptr points here
+// Stack: [ptr] [length=3] [capacity=3]   (24 bytes)
+// Heap:  [10] [20] [30]                  (ptr points here)
 \end{lstlisting}
 
 \subsection{Struct (Value Type)}
 
 \begin{lstlisting}
 Point p = Point{10, 20};
-// Stack or heap (based on escape analysis): [10] [20]
+// Stack: [10] [20]
 // Data inline, no indirection
 \end{lstlisting}
 
@@ -1188,14 +1148,14 @@ Point p = Point{10, 20};
 \begin{lstlisting}
 enum Option : u8 { Some(int), None }
 Option opt = Option::Some(42);
-// Stack: [tag=0] [padding...] [payload=42]
-// Layout: 16 bytes (8-byte aligned payload)
+// Stack: [tag=0] [payload=42 @ 1] [padding]
+// Layout: 8 bytes
 \end{lstlisting}
 
 \subsection{Small Struct (Packed)}
 
 \begin{lstlisting}
-struct Coord { int x; };        // 8 bytes total
+struct Coord { int x; };        // 4 bytes total
 Coord c = makeCoord(10);
 // Return value: packed into 64-bit register
 // Assignment: unpacked to stack slot [10]
@@ -1386,7 +1346,6 @@ decide between element-by-element deep copy and bulk \texttt{memcpy}:
 \begin{itemize}
     \item \textbf{Stack allocation}: O(1), ~1-2 cycles
     \item \textbf{Heap allocation}: O(1) amortized (allocator-dependent)
-    \item \textbf{Cleanup handlers}: O(1) per handler
-    \item \textbf{Virtual registers}: O(1) array access
-    \item \textbf{Escape analysis}: Compile-time, no runtime cost
+    \item \textbf{Cleanup}: destructor calls are placed at compile time; no runtime
+          handler stack is kept
 \end{itemize}
