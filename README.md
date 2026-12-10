@@ -285,6 +285,16 @@ print(`{c_strlen("hello")}`);   // 5
 An SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and an x86-64 encoder
 written for it, used by the JIT and by ahead-of-time compilation to an executable.
 
+### Vectorization
+
+At `-O2` the loop vectorizer turns a loop into one that handles four doubles at a time (eight
+with AVX-512), behind a runtime check that its arrays do not overlap, with the scalar loop
+kept for that case and for the last few elements. Math functions such as `exp` and `log` are
+written so that a loop calling them widens too, branches included. An example, with its
+machine code before and after and how to
+see what the vectorizer did with your own loop:
+[docs/vectorization.md](docs/vectorization.md).
+
 ### Parallel compilation
 
 The compiler uses every core it is given, at two levels: modules that don't import each

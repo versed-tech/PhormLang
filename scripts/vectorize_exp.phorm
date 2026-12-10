@@ -1,0 +1,27 @@
+// vectorize_exp -- a loop calling exp, which the loop vectorizer widens into a vector loop:
+// docs/vectorization.md shows its code with and without vectorization.
+//
+//   phorm -O2 scripts/vectorize_exp.phorm
+//   phorm -O2 --flag dump-code=asm scripts/vectorize_exp.phorm                          (vectorized)
+//   phorm -O2 --flag dump-code=asm --flag loop-vectorize=0 scripts/vectorize_exp.phorm  (scalar)
+//   phorm -O2 --flag trace-loopvec=1 scripts/vectorize_exp.phorm                        (its verdict)
+import std;
+
+// y[i] = e^x[i] for every element.
+#noinline function exp_all(const double[] x, double[] y) -> void {
+    for 0..len(x) : i {
+        y[i] = exp(x[i]);
+    }
+}
+
+function main() -> int {
+    double[] x;
+    double[] y;
+    for 0..1000 : i {
+        push(x, i / 100.0);
+        push(y, 0.0);
+    }
+    exp_all(x, y);
+    print(`e^1 = {y[100]}, e^5 = {y[500]}`);
+    return 0;
+}
