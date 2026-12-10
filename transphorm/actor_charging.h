@@ -6,10 +6,14 @@
 
 #include <transphorm/ISymbol.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +26,7 @@ struct Instruction;
 struct CallableInfo;
 class CallableRegistry;
 class TypeRegistry;
+struct ChargingJob;   // phorm_runtime.cpp: one module's build, between its two phases
 
 // The charging version's mangled name: `mangled` with the `$actor` suffix, in the same module.
 ISymbol chargingMangledName(ISymbol mangled);
@@ -39,6 +44,35 @@ struct ChargingBuilt {
     // Some actor code makes an indirect call (FLAG_ACTOR_DISPATCH): every address-taken function
     // then needs its charging version linked, since a pointer may reach any of them.
     bool callsIndirect = false;
+
+    // THE BUILDS RUN IN PARALLEL on the compile pool (Runtime::demandCharging / awaitCharging),
+    // so what they share is under `mutex`: `versions`, `callsIndirect` and `jobs`. A module's
+    // build is one job, created at its first demand; `pending` counts the jobs not yet done,
+    // which is what the demanding thread waits on, and `failure` holds the first error a job
+    // threw, rethrown there once every job has stopped.
+    std::mutex mutex;
+    std::unordered_map<ISymbol, std::shared_ptr<ChargingJob>> jobs;
+    std::atomic<int> pending{0};
+    std::exception_ptr failure;
+    // The demanding thread's module search paths, which are per thread: each phase runs with them
+    // installed, so a build looks its imports up from where the program's compile does, whatever
+    // pool thread it lands on. Taken at the first demand.
+    std::vector<std::filesystem::path> searchPaths;
+    bool searchPathsTaken = false;
+    // Static libraries whose charging callables are still to be registered in the demanding
+    // Runtime's registry: that registry has no lock, so it is written on the awaiting thread
+    // (awaitCharging), never on a pool thread.
+    std::vector<ISymbol> librariesToRegister;
+};
+
+// Waits for every build demanded of `built` when it goes out of scope, a throw included
+// (definition: phorm_runtime.cpp). Declared right after a scope's `built`, before its first demand.
+struct ChargingDrain {
+    ChargingBuilt& built;
+    explicit ChargingDrain(ChargingBuilt& b) : built(b) {}
+    ~ChargingDrain();
+    ChargingDrain(const ChargingDrain&) = delete;
+    ChargingDrain& operator=(const ChargingDrain&) = delete;
 };
 
 // actor-reach-debug: what a body holds that charging decides -- its preempt checks and each

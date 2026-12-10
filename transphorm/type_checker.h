@@ -746,8 +746,19 @@ public:
                                           // variably: SROA is off for whatever is passed there
         bool singleBlock = true;          // no conditional control flow
     };
-    void estimateInlineCost(const FunctionDeclData& fd, bool expandInlinable,
+    // What the estimate reads of a declaration: an ordinary function's, an actor's or a
+    // coroutine's, so one estimator prices all three.
+    struct CostedDecl {
+        ISymbol name;
+        TypeInfo::ConstPointer type;            // the signature: [return, params...]
+        const std::vector<ISymbol>& paramNames;
+        const Node* body;
+    };
+    static CostedDecl costedDecl(const FunctionDeclData& fd);
+    void estimateInlineCost(const CostedDecl& decl, bool expandInlinable,
                             InlineCostEstimate& e) const;
+    // gcc's self_size: the body's size before anything is inlined into it (stampSelfCost's).
+    int selfCostOf(const CostedDecl& decl) const;
     void analyzeForInline(const Node& node, InlineAnalysis& result) const;
     // The verdicts shouldAutoInline's shape phase hands back.
     struct InlineShape {

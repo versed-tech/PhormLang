@@ -74,6 +74,9 @@ void IRGen::genActorFunctionDecl(const Node& decl) {
     // over the same layout). The env owns them; the body borrows.
     func->params.push_back({ISYM("__env"), types_.builtins().t_byte_ptr});
     beginEnvBody(func.get(), paramEnvLayout(ad.paramNames, ad.type));
+    // Its own size starts the inliner's growth tally (beginEnvBody reset it to "no size", which
+    // the limit reads as "no limit").
+    startSuspendableGrowthTally(ad.name, ad.selfCost);
 
     // Actors return void -- never NRVO-eligible
     nrvoEligible_ = false;
@@ -304,7 +307,7 @@ void IRGen::emitPreemptionCheck() {
 // Compile-Time Evaluation (#run / #assert)
 // ============================================================================
 
-void IRGen::pipelineAllFunctions(IR& target, int optLevel) {
+void IRGen::pipelineAllFunctions(IR& target, int optLevel, const std::unordered_set<Function*>* roots) {
     PROFILE("pipelineAllFunctions");
     auto config = optLevelToConfig(static_cast<OptLevel>(optLevel));
     config.rodata = &target.rodata;
@@ -380,9 +383,59 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel) {
     // graft), so there is nothing to parallelize.
     // A cross-module spec builds as a keyed job that publishes it (ModuleLoader::buildInSpecJob):
     // a consumer arriving mid-build waits for this build instead of making its own.
+    // ONLY WHAT THE EVALUATION REACHES, given `roots`. Pipelining the whole IR made a module-level
+    // #assert pipeline every function of its module defined above it, serially, inside the front
+    // end every importer waits for: json's two asserts call a quote scan and `stringify`, and
+    // pipelined 39 and then 142 functions, 0.9 s of json's front end, on the path of every module
+    // importing it. What they do not reach is left to the module's backend, which pipelines it in
+    // parallel. `deferred`: unpipelined at entry and not a root. What pipelining creates (lifecycle
+    // glue, frame destructors, materialized imports) is not in it and is pipelined as before.
+    std::unordered_set<const Function*> deferred;
+    std::unordered_set<const Function*> atEntry;
+    if (roots) {
+        for (const auto& f : target.functions) {
+            if (!f) continue;
+            atEntry.insert(f.get());
+            if (!f->isPipelined() && !roots->count(f.get())) deferred.insert(f.get());
+        }
+    }
+    // A deferred function that something needed turns out to reach -- a callee, a function whose
+    // address is taken, a destructor drop elaboration implies -- is needed after all: out of
+    // `deferred`, so the next sweep pipelines it. Walked from the roots and from what this call
+    // created. True if it took any out.
+    auto undeferReached = [&] {
+        if (deferred.empty()) return false;
+        std::vector<Function*> work;
+        std::unordered_set<const Function*> seen;
+        for (Function* r : *roots)
+            if (seen.insert(r).second) work.push_back(r);
+        for (const auto& f : target.functions)
+            if (f && !atEntry.count(f.get()) && seen.insert(f.get()).second) work.push_back(f.get());
+        bool any = false;
+        auto visit = [&](Function* c) {
+            if (!c || !seen.insert(c).second) return;
+            if (deferred.erase(c)) any = true;
+            work.push_back(c);
+        };
+        while (!work.empty()) {
+            Function* f = work.back();
+            work.pop_back();
+            for (Function* c : directCallees(*f)) visit(c);
+            for (Function* c : dropImpliedCallees(*f, types_)) visit(c);
+            // A function's address is a call to come (demandCompileRunCallees' rule): a lambda's
+            // or closure's body, a comparator handed to a sort, is reached only through one.
+            for (const auto& blk : f->blocks)
+                if (blk)
+                    for (const auto& in : blk->instructions)
+                        if (in.op == OpRegistry::FUNC_ADDR && in.callTarget) visit(linkedFunction(in.callTarget));
+        }
+        return any;
+    };
+    undeferReached();
+
     std::unordered_set<const Function*> publishedInJob;
     auto pipelineFn = [&](Function* func) {
-        if (!func || func->isPipelined()) return;
+        if (!func || func->isPipelined() || deferred.count(func)) return;
         if (compile_timing::inComptimeDemand() && !func->module.empty()) {
             const SpecEntry* e = ModuleLoader::specGetForWait(func->module, func->mangledName());
             compile_timing::recordComptimePipelinedFn(e && e->pipelined.load(std::memory_order_acquire));
@@ -399,11 +452,14 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel) {
         }
         if (ModuleLoader::buildInSpecJob(moduleName_, target, func, SpecSite::Comptime, build)) publishedInJob.insert(func);
     };
+    // Repeated while a sweep's pipelined bodies reach a deferred function (undeferReached); once
+    // without `roots`, where nothing is deferred.
+    do {
     {
         PROFILE("pipelineAll::unpipelinedSet");
         std::vector<Function*> set;
         for (const auto& f : target.functions)
-            if (f && !f->isPipelined()) set.push_back(f.get());
+            if (f && !f->isPipelined() && !deferred.count(f.get())) set.push_back(f.get());
         traceFrontEndBuild(specSiteName(SpecSite::Comptime), target, set);
     }
     { PROFILE("pipelineAll::perFuncLoop1");
@@ -425,7 +481,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel) {
     { PROFILE("pipelineAll::perFuncLoop2");
     for (size_t i = 0; i < target.functions.size(); ++i) {
         Function* func = target.functions[i].get();
-        if (!func || func->isPipelined()) continue;
+        if (!func || func->isPipelined() || deferred.count(func)) continue;
         auto cfg = CFG::build(*func);
         if (cfg) {
             runPipeline(callables_, *cfg, config);
@@ -433,6 +489,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel) {
         target.functions[i]->markPipelined();
     }
     }
+    } while (undeferReached());
 
     // Canonical spec-store publish -- the SAME process the flood BE job runs
     // (parallel_compiler.cpp), applied at this ad-hoc/comptime build site. A
@@ -455,13 +512,16 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel) {
     // (Function::puritySummary), so this call solves the graph over kept summaries.
     {
         PROFILE("pipelineAll::tailPurity");
+        // Not the deferred: unpipelined, they are the backend's to infer and publish, with the
+        // bodies it builds.
         std::vector<Function*> all;
-        for (const auto& fn : target.functions) all.push_back(fn.get());
+        for (const auto& fn : target.functions)
+            if (!deferred.count(fn.get())) all.push_back(fn.get());
         inferComponentPurity(all);
     }
     { PROFILE("pipelineAll::tailPublish");
     for (const auto& fn : target.functions)
-        if (fn && !publishedInJob.count(fn.get()) && publishesBuilt(fn.get()))
+        if (fn && !deferred.count(fn.get()) && !publishedInJob.count(fn.get()) && publishesBuilt(fn.get()))
             ModuleLoader::maybePublishSpec(moduleName_, target, fn.get(), SpecSite::Comptime);
     }
 }
@@ -749,7 +809,7 @@ void IRGen::synthesizePendingLifecycle() {
     if (kLifecycleDebug)
         fprintf(stderr, "[LIFECYCLE] synthesizePendingLifecycle: ir_=%p pending=%d\n",
                 (void*)ir_, (int)has);
-    if (ir_ && has) pipelineAllFunctions(*ir_, optLevel_);
+    if (ir_ && has) pipelineAllFunctions(*ir_, optLevel_, nullptr);
 }
 
 // A PMOD MUST NOT SHIP A CALLER WHOSE CALLEE IS RESIDENT NOWHERE. This enforces that for the one
@@ -1639,7 +1699,7 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     Function* freezeDropWrapper = nullptr;   // destroys v post-freeze
     size_t    freezeResultOffset = 0;   // unused
     buildFreezeWrappers(returnType, isSimple, resultOffset, freezeWrapper, freezeDropWrapper);
-    demandCompileRunCallees(wrapper, freezeWrapper, freezeDropWrapper);
+    const std::unordered_set<Function*> reached = demandCompileRunCallees(wrapper, freezeWrapper, freezeDropWrapper);
 
     // Pipeline all unpipelined functions (the wrapper + any callees lazily brought in by the BFS above)
     // at the compilation's opt level (optLevel_, the build level). A MODULE
@@ -1654,7 +1714,7 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     _tp = compile_timing::now_ns();
     if (kLazyIrDebug) fprintf(stderr, "[lazy-ir] evalRunBlock: PRE-pipeline fns=%zu\n", ir_->functions.size());
     { PROFILE("evaluateRunBlock::pipeline");
-      pipelineAllFunctions(*ir_, optLevel_); }
+      pipelineAllFunctions(*ir_, optLevel_, &reached); }
     { uint64_t _d = compile_timing::now_ns() - _tp; compile_timing::g_runBlockPhases.pipelineNs += _d;
       compile_timing::addComptimePhaseNs(compile_timing::RbPhase::Pipeline, _d); }
     _tp = compile_timing::now_ns();
@@ -2001,8 +2061,8 @@ void IRGen::buildFreezeWrappers(TypeInfo::ConstPointer returnType, bool isSimple
 // generic specialization as it is reached. Only what is reached: during a module's check the
 // module's own globals are not laid out yet, so a pending body the run never calls, built here,
 // fails on the first module const it reads.
-void IRGen::demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
-                                    Function* freezeDropWrapper) {
+std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
+                                                             Function* freezeDropWrapper) {
     BodyNeededNow needNow(*this);   // the wrapper executes now: its closure needs bodies
     // Demand-compile any ordinary user-defined function the wrapper
     // (or its transitive callees) calls but that hasn't been Pass-3'd
@@ -2088,6 +2148,7 @@ void IRGen::demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
         }
     }
     restoreContext(std::move(ctx2));
+    return seen;
 }
 
 void IRGen::dumpRunWrapperIr(const Function* wrapper) {

@@ -1852,6 +1852,15 @@ void ModuleLoader::restoreSearchPaths(size_t mark) {
     searchPaths_.resize(mark);
 }
 
+std::vector<std::filesystem::path> ModuleLoader::searchPaths() {
+    return searchPaths_;
+}
+
+std::vector<std::filesystem::path> ModuleLoader::swapSearchPaths(std::vector<std::filesystem::path> paths) {
+    searchPaths_.swap(paths);
+    return paths;
+}
+
 std::filesystem::path ModuleLoader::resolveModuleDir(const std::string& dirSpec) {
     // An absolute spec as given, otherwise against each search path, then the
     // working directory. Same order the module lookup itself uses, so

@@ -1038,6 +1038,8 @@ struct CoroutineFunctionDeclData {
     TypeInfo::ConstPointer messageType = nullptr; // The receives M type (nullptr if no messages)
     std::vector<ISymbol> paramNames;
     std::unique_ptr<Node> body;
+    // The body's own size, as ActorFunctionDeclData::selfCost: set by the checker, read by IRGen.
+    mutable int selfCost = -1;
 
     CoroutineFunctionDeclData(ISymbol n, TypeInfo::ConstPointer t,
                                TypeInfo::ConstPointer yt, TypeInfo::ConstPointer mt,
@@ -1079,6 +1081,10 @@ struct ActorFunctionDeclData {
     TypeInfo::ConstPointer messageType = nullptr;  // receives clause (nullptr = untyped/int)
     std::vector<ISymbol> paramNames;
     std::unique_ptr<Node> body;
+    // The body's own size (TypeChecker::selfCostOf), the inliner's growth limit's base, set by
+    // the checker: an actor has no CallableInfo until IRGen binds it, so it travels here. -1 =
+    // not checked (no limit).
+    mutable int selfCost = -1;
 
     ActorFunctionDeclData(ISymbol n, TypeInfo::ConstPointer t, TypeInfo::ConstPointer mt,
                           std::vector<ISymbol> p, std::unique_ptr<Node> b)

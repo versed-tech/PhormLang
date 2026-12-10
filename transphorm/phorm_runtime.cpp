@@ -2189,12 +2189,141 @@ static std::string describePmodFile(const std::filesystem::path& pmod) {
     return pmod.string() + " (" + std::to_string(size) + " bytes, written " + std::to_string(ageMs) + " ms ago)";
 }
 
+// One module's charging build, between its two phases (Runtime::demandCharging). Owned by
+// ChargingBuilt::jobs; the pool tasks running its phases hold it too.
+struct ChargingJob {
+    ISymbol module;
+    std::filesystem::path source;
+    std::filesystem::path pmod;           // its cache file
+    OptLevel level = OptLevel::O0;
+    std::chrono::steady_clock::time_point started;
+    bool cached = false;                  // phase one found the cache fresh: phase two loads it
+    std::string notLoaded;                // why the cache was not used, for the trace
+    std::unique_ptr<Runtime> crt;         // the build's own compile, from its front end to its back end
+    ChargingRecord record;
+    // Phase two starts at 0: one for each callee build whose phase two has not finished, and one
+    // for this build's own phase one. Under ChargingBuilt::mutex, as are the two below.
+    int waitingOn = 1;
+    std::vector<std::shared_ptr<ChargingJob>> dependents;   // builds waiting for this one
+    bool done = false;
+};
+
+// actor-reach-debug: one line per build, with the cache file as it stands after: a load names the
+// file it read, a build the one it wrote and why the cached one was not used.
+static void chargingBuildTrace(const ChargingJob& job, const std::string& how, size_t versions) {
+    if (!actorChargeTraceOn()) return;
+    actorChargeTrace("[ACTOR-CHARGE] charging build of '%s' %s: %zu versions, %lld ms; %s", job.module.c_str(),
+                     how.c_str(), versions,
+                     (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - job.started).count(),
+                     describePmodFile(job.pmod).c_str());
+}
+
 void Runtime::buildActorCharging(ISymbol module, ChargingBuilt& built) {
-    if (built.versions.count(module)) return;
-    const auto started = std::chrono::steady_clock::now();
+    demandCharging(module, built);
+    awaitCharging(built);
+}
+
+// NEVER THROWS: an error is kept for awaitCharging, which rethrows it once every build has
+// stopped. A throw here would unwind past builds still running against `built` and this Runtime.
+void Runtime::demandCharging(ISymbol module, ChargingBuilt& built) {
+    std::lock_guard<std::mutex> lk(built.mutex);
+    if (!built.searchPathsTaken) {
+        built.searchPaths = ModuleLoader::searchPaths();
+        built.searchPathsTaken = true;
+    }
+    try {
+        demandChargingLocked(module, built, nullptr);
+    } catch (...) {
+        if (!built.failure) built.failure = std::current_exception();
+    }
+}
+
+void Runtime::awaitCharging(ChargingBuilt& built) {
+    WorkStealingPool::instance().helpUntil(
+        [&built] { return built.pending.load(std::memory_order_acquire) == 0; });
+    std::exception_ptr failure;
+    std::vector<ISymbol> libraries;
+    {
+        std::lock_guard<std::mutex> lk(built.mutex);
+        failure = built.failure;
+        libraries.swap(built.librariesToRegister);
+    }
+    if (failure) std::rethrow_exception(failure);
+    for (ISymbol library : libraries) registerChargingLibrary(library);
+}
+
+// Callables for what only a static library's archive has, with the facts its compile recorded,
+// exactly as importDependency registers the module's own. On the awaiting thread: this Runtime's
+// registry has no lock.
+void Runtime::registerChargingLibrary(ISymbol module) {
+    const AotLibraryManifest& lib = *ctx.importedInterface(module)->staticLibrary;
+    for (const AotLibraryManifest::Owned& o : lib.charging.owned) {
+        const CallableInfo* plain = callables.resolveCallName(plainOfChargingName(ISymbol::intern(o.name)));
+        if (!plain)
+            throw std::runtime_error("actor charging: static library '" + std::string(module.c_str()) +
+                                     "' has a charging version '" + o.name + "' of nothing it exports");
+        CallableInfo* ci = chargingCallable(callables, plain);
+        ci->inStaticLibrary = true;
+        ci->libraryMaySuspend = o.maySuspend;
+        ci->libraryMaySuspendInActor = o.maySuspendInActor;
+    }
+    ctx.chargingLibraries.insert(module);
+}
+
+// Drains `built` on any way out of a scope that demanded builds, a throw included: the builds hold
+// `built` and the Runtime that demanded them, so neither may die while one runs.
+ChargingDrain::~ChargingDrain() {
+    if (built.pending.load(std::memory_order_acquire) == 0) return;
+    WorkStealingPool::instance().helpUntil(
+        [this] { return built.pending.load(std::memory_order_acquire) == 0; });
+}
+
+// A phase runs with the demanding thread's search paths, put back when it ends.
+//
+// THIS THREAD'S DEFAULTS FIRST. A thread gets its default paths (PHORM_MODULES_PATH: std) once,
+// at its first Runtime (ensureDefaultSearchPaths, a thread_local flag). A pool thread whose first
+// Runtime was a phase's charging build added them to the list swapped IN, then got its own list
+// back without them and the flag set: every later module compile on that thread failed "Cannot
+// find module 'std'" (conphorm, intermittently, by which thread ran a charging build first).
+static std::vector<std::filesystem::path> installChargingSearchPaths(const ChargingBuilt& built) {
+    Runtime::ensureDefaultSearchPaths();
+    return ModuleLoader::swapSearchPaths(built.searchPaths);
+}
+struct ChargingSearchPaths {
+    std::vector<std::filesystem::path> saved;
+    explicit ChargingSearchPaths(const ChargingBuilt& built)
+        : saved(installChargingSearchPaths(built)) {}
+    ~ChargingSearchPaths() { ModuleLoader::swapSearchPaths(std::move(saved)); }
+    ChargingSearchPaths(const ChargingSearchPaths&) = delete;
+    ChargingSearchPaths& operator=(const ChargingSearchPaths&) = delete;
+};
+
+void Runtime::chargingJobDone(ChargingJob& job, ChargingBuilt& built) {
+    job.done = true;
+    for (const std::shared_ptr<ChargingJob>& dependent : job.dependents)
+        if (--dependent->waitingOn == 0)
+            WorkStealingPool::instance().spawn([this, dependent, &built] { chargingPhaseTwo(dependent, built); });
+    job.dependents.clear();
+    // Last: a waiter reading 0 finds every build finished, its dependents started before it.
+    built.pending.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void Runtime::demandChargingLocked(ISymbol module, ChargingBuilt& built,
+                                   const std::shared_ptr<ChargingJob>& dependent) {
+    auto running = built.jobs.find(module);
+    if (running != built.jobs.end()) {
+        if (dependent && !running->second->done) {
+            running->second->dependents.push_back(dependent);
+            ++dependent->waitingOn;
+        }
+        return;
+    }
+    if (built.versions.count(module)) return;   // a static library's, recorded at its demand
 
     // A static library's charging versions are in its archive, or nowhere: built without
     // --preempt, its code cannot charge, and that is refused rather than left to hold a worker.
+    // Read here, under the lock: it registers callables in this (the program's) registry.
     if (ctx.isStaticLibrary(module)) {
         const AotLibraryManifest& lib = *ctx.importedInterface(module)->staticLibrary;
         if (!lib.hasCharging)
@@ -2202,25 +2331,15 @@ void Runtime::buildActorCharging(ISymbol module, ChargingBuilt& built) {
                                      module.c_str() + "', which was built without its charging versions; "
                                      "rebuild it with phorm --aot-static --preempt");
         for (const std::string& callee : lib.charging.calledModules)
-            buildActorCharging(ISymbol::intern(callee), built);
+            demandChargingLocked(ISymbol::intern(callee), built, nullptr);
         std::unordered_set<ISymbol>& versions = built.versions[module];
         for (const std::string& name : lib.charging.versions) versions.insert(ISymbol::intern(name));
         actorChargeTrace("[ACTOR-CHARGE] charging build of '%s' from its static library: %zu versions",
                          module.c_str(), versions.size());
         if (lib.charging.callsIndirect) built.callsIndirect = true;
-        // Callables for what only the archive has, with the facts its compile recorded, exactly
-        // as importDependency registers the module's own.
-        for (const AotLibraryManifest::Owned& o : lib.charging.owned) {
-            const CallableInfo* plain = callables.resolveCallName(plainOfChargingName(ISymbol::intern(o.name)));
-            if (!plain)
-                throw std::runtime_error("actor charging: static library '" + std::string(module.c_str()) +
-                                         "' has a charging version '" + o.name + "' of nothing it exports");
-            CallableInfo* ci = chargingCallable(callables, plain);
-            ci->inStaticLibrary = true;
-            ci->libraryMaySuspend = o.maySuspend;
-            ci->libraryMaySuspendInActor = o.maySuspendInActor;
-        }
-        ctx.chargingLibraries.insert(module);
+        // Its callables are registered by the awaiting thread (registerChargingLibrary): this may
+        // be a pool thread, and this Runtime's registry has no lock.
+        built.librariesToRegister.push_back(module);
         return;
     }
 
@@ -2233,66 +2352,124 @@ void Runtime::buildActorCharging(ISymbol module, ChargingBuilt& built) {
                                  "build its charging versions from");
     // Its charging versions are built from the text the rest of this compile built it from.
     ModuleLoader::requireSourceAsRead(module, source);
+    auto job = std::make_shared<ChargingJob>();
+    job->module = module;
+    job->source = source;
+    job->started = std::chrono::steady_clock::now();
     // One opt level per process: the one this program's modules were compiled at.
-    const OptLevel level = static_cast<OptLevel>(ModuleLoader::getOptLevel());
-    // `how` and the cache file as it stands after: a load names the file it read, a build the one
-    // it wrote and why the cached one was not used.
-    auto trace = [&](const std::string& how, const std::filesystem::path& pmod, size_t versions) {
-        if (!actorChargeTraceOn()) return;
-        actorChargeTrace("[ACTOR-CHARGE] charging build of '%s' %s: %zu versions, %lld ms; %s", module.c_str(),
-                         how.c_str(), versions,
-                         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - started).count(),
-                         describePmodFile(pmod).c_str());
-    };
-
+    job->level = static_cast<OptLevel>(ModuleLoader::getOptLevel());
     // Cached beside the module's own pmod, and fresh by the same rule: this compiler, this source,
     // and the interfaces its imports had when it was built.
-    const std::filesystem::path pmod = chargingPmodPath(
-        ModuleLoader::pmodPathFor(source, std::string(module.c_str()), static_cast<int>(level)));
-    std::vector<ISymbol> imports;
-    for (ISymbol dep : ModuleLoader::scanSourceImports(source))
-        if (!ModuleLoader::findSource(dep, source).empty()) imports.push_back(dep);
-    std::vector<uint8_t> recordBytes;
-    std::string notLoaded;   // why the cached build was not used, for the trace
-    const bool fresh = ModuleLoader::isPmodFresh(pmod, source, &notLoaded) &&
-                       ModuleLoader::recordedDepsCurrent(pmod, imports, &notLoaded);
-    const bool cached = fresh && ModuleReader::readSection(pmod, SECTION_ACTOR_CHARGING, recordBytes);
-    if (fresh && !cached) notLoaded = "no charging record section";
-    if (cached) {
-        ChargingRecord record;
-        std::string error;
-        if (!readChargingRecord(recordBytes.data(), recordBytes.size(), record, error))
-            throw std::runtime_error("actor charging: " + pmod.string() + ": " + error);
-        for (const std::string& callee : record.calledModules)
-            buildActorCharging(ISymbol::intern(callee), built);
-        if (!ModuleLoader::publishChargingImage(module, pmod))
-            throw std::runtime_error("actor charging: cannot load " + pmod.string());
-        std::unordered_set<ISymbol>& versions = built.versions[module];
-        for (const std::string& name : record.versions) versions.insert(ISymbol::intern(name));
-        if (record.callsIndirect) built.callsIndirect = true;
-        trace("loaded", pmod, versions.size());
-        return;
+    job->pmod = chargingPmodPath(
+        ModuleLoader::pmodPathFor(source, std::string(module.c_str()), static_cast<int>(job->level)));
+    built.jobs[module] = job;
+    built.pending.fetch_add(1, std::memory_order_acq_rel);
+    if (dependent) {
+        job->dependents.push_back(dependent);
+        ++dependent->waitingOn;
     }
-
-    ChargingRecord record;
-    std::unique_ptr<Runtime> crt = compileChargingVersions(module, source, pmod, level, built, record);
-    IR& ir = *crt->compileState()->ir;
-    for (const auto& f : ir.functions)
-        if (f && !f->imported && isChargingName(f->name))
-            ModuleLoader::maybePublishSpec(module, ir, f.get(), SpecSite::ChargingBuild);
-    crt->chargingRecord = &record;
-    // The pmod is the next run's cache. A failed write (reported by serializeModule) leaves this
-    // compile whole -- its charging versions are published above -- as a module's failed write
-    // does (onModuleBackendComplete). The usual cause is another process publishing the same
-    // pmod: on Windows a rename over a file someone holds open is refused.
-    crt->serializeModule(*crt->compileState());
-    trace("built (cache not used: " + notLoaded + ")", pmod, record.versions.size());
+    // High priority: a build's front end is on the path every build that calls into it waits for.
+    WorkStealingPool::instance().spawnHP([this, job, &built] { chargingPhaseOne(job, built); });
 }
 
-std::unique_ptr<Runtime> Runtime::compileChargingVersions(ISymbol module, const std::filesystem::path& source,
-                                                          const std::filesystem::path& pmod, OptLevel level,
-                                                          ChargingBuilt& built, ChargingRecord& record) {
+// Phase one: the cache's record, or the front end; either names the modules this build's versions
+// call, whose builds are demanded with this one waiting for them. Runs on any pool thread, and
+// waits for nothing.
+void Runtime::chargingPhaseOne(const std::shared_ptr<ChargingJob>& job, ChargingBuilt& built) {
+    ChargingSearchPaths paths(built);
+    std::vector<ISymbol> callees;
+    try {
+        bool failed;
+        {
+            std::lock_guard<std::mutex> lk(built.mutex);
+            failed = static_cast<bool>(built.failure);
+        }
+        if (!failed) {
+            std::vector<ISymbol> imports;
+            for (ISymbol dep : ModuleLoader::scanSourceImports(job->source))
+                if (!ModuleLoader::findSource(dep, job->source).empty()) imports.push_back(dep);
+            std::vector<uint8_t> recordBytes;
+            const bool fresh = ModuleLoader::isPmodFresh(job->pmod, job->source, &job->notLoaded) &&
+                               ModuleLoader::recordedDepsCurrent(job->pmod, imports, &job->notLoaded);
+            job->cached = fresh && ModuleReader::readSection(job->pmod, SECTION_ACTOR_CHARGING, recordBytes);
+            if (fresh && !job->cached) job->notLoaded = "no charging record section";
+            if (job->cached) {
+                std::string error;
+                if (!readChargingRecord(recordBytes.data(), recordBytes.size(), job->record, error))
+                    throw std::runtime_error("actor charging: " + job->pmod.string() + ": " + error);
+                for (const std::string& callee : job->record.calledModules) callees.push_back(ISymbol::intern(callee));
+            } else {
+                job->crt = chargingFrontEnd(job->module, job->source, job->pmod, job->level, callees);
+            }
+        }
+        std::lock_guard<std::mutex> lk(built.mutex);
+        for (ISymbol callee : callees) {
+            demandChargingLocked(callee, built, job);
+            if (!job->cached) job->record.calledModules.push_back(callee.c_str());
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(built.mutex);
+        if (!built.failure) built.failure = std::current_exception();
+    }
+    std::lock_guard<std::mutex> lk(built.mutex);
+    if (--job->waitingOn == 0)
+        WorkStealingPool::instance().spawn([this, job, &built] { chargingPhaseTwo(job, built); });
+}
+
+// Phase two, once every callee build has finished: the cache's image published, or the versions
+// made, pipelined and written. After a failure anywhere it only finishes the job, so the count the
+// demanding thread waits on still reaches zero.
+void Runtime::chargingPhaseTwo(const std::shared_ptr<ChargingJob>& job, ChargingBuilt& built) {
+    ChargingSearchPaths paths(built);
+    try {
+        bool failed;
+        {
+            std::lock_guard<std::mutex> lk(built.mutex);
+            failed = static_cast<bool>(built.failure);
+        }
+        if (failed) {
+            // Only finished below: a callee's build failed, so this one has nothing to build on.
+        } else if (job->cached) {
+            if (!ModuleLoader::publishChargingImage(job->module, job->pmod))
+                throw std::runtime_error("actor charging: cannot load " + job->pmod.string());
+            size_t count;
+            {
+                std::lock_guard<std::mutex> lk(built.mutex);
+                std::unordered_set<ISymbol>& versions = built.versions[job->module];
+                for (const std::string& name : job->record.versions) versions.insert(ISymbol::intern(name));
+                if (job->record.callsIndirect) built.callsIndirect = true;
+                count = versions.size();
+            }
+            chargingBuildTrace(*job, "loaded", count);
+        } else {
+            Runtime& crt = *job->crt;
+            chargingBackEnd(crt, job->module, job->level, built, job->record);
+            // Its readers only make sure each callee's build exists; sorted, so the file is reproducible.
+            std::sort(job->record.calledModules.begin(), job->record.calledModules.end());
+            IR& ir = *crt.compileState()->ir;
+            for (const auto& f : ir.functions)
+                if (f && !f->imported && isChargingName(f->name))
+                    ModuleLoader::maybePublishSpec(job->module, ir, f.get(), SpecSite::ChargingBuild);
+            crt.chargingRecord = &job->record;
+            // The pmod is the next run's cache. A failed write (reported by serializeModule) leaves this
+            // compile whole -- its charging versions are published above -- as a module's failed write
+            // does (onModuleBackendComplete). The usual cause is another process publishing the same
+            // pmod: on Windows a rename over a file someone holds open is refused.
+            crt.serializeModule(*crt.compileState());
+            chargingBuildTrace(*job, "built (cache not used: " + job->notLoaded + ")", job->record.versions.size());
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(built.mutex);
+        if (!built.failure) built.failure = std::current_exception();
+    }
+    job->crt.reset();   // its compile's memory, not held until the program's link ends
+    std::lock_guard<std::mutex> lk(built.mutex);
+    chargingJobDone(*job, built);
+}
+
+std::unique_ptr<Runtime> Runtime::chargingFrontEnd(ISymbol module, const std::filesystem::path& source,
+                                                   const std::filesystem::path& pmod, OptLevel level,
+                                                   std::vector<ISymbol>& callees) {
     auto crt = std::make_unique<Runtime>();
     crt->sourcePath = std::filesystem::absolute(source);
     crt->chargingBuild = true;
@@ -2301,31 +2478,68 @@ std::unique_ptr<Runtime> Runtime::compileChargingVersions(ISymbol module, const 
     if (!crt->runFrontEnd(pmod, level))
         throw std::runtime_error(std::string("actor charging: module '") + module.c_str() +
                                  "' failed to compile for its charging build (see diagnostics above)");
-    IR& ir = *crt->compileState()->ir;
     // Its imports' backend facts (purity, termination, inert-for-actors), as a module's backend
     // start takes them: every import's tail has run by the program link. Without them the callee
-    // modules below, the retargets and this build's pipeline read whatever facts happened to arrive
+    // modules, the retargets and this build's pipeline read whatever facts happened to arrive
     // with a body. First, because which callee modules need a charging build depends on them.
     ModuleLoader::applyImportedFacts(crt->moduleCallables(), module);
     // The modules this one's charging versions call are its imports, so building them first
     // terminates; what each built decides which of these calls can be pointed at a charging version.
-    for (ISymbol callee : chargingCalleeModules(ir, crt->callables, module)) {
-        buildActorCharging(callee, built);
-        record.calledModules.push_back(callee.c_str());
-    }
+    callees = chargingCalleeModules(*crt->compileState()->ir, crt->callables, module);
+    return crt;
+}
+
+void Runtime::chargingBackEnd(Runtime& crt, ISymbol module, OptLevel level, ChargingBuilt& built,
+                              ChargingRecord& record) {
+    IR& ir = *crt.compileState()->ir;
     // Every body the charging versions are made from must be here: the specializations the front
     // end recorded get theirs now, not at the facts (computeFunctionFacts) after the renaming.
-    crt->compileState()->gen->settleDeferredSpecs(ir);
+    crt.compileState()->gen->settleDeferredSpecs(ir);
+    // AGAINST A PRIVATE VIEW holding exactly the builds this one waited for (record.calledModules),
+    // with no lock held. Two reasons. What a call is pointed at must not depend on scheduling: a
+    // call into a module this build did not wait for (a body that appeared after the front end
+    // named the callee modules, from settleDeferredSpecs or a generated version) finds no version
+    // and stays plain, every time, rather than charging or not as another build happens to have
+    // finished. And makeChargingVersions can help the pool (serving a specialization waits on its
+    // keyed job), which would run another build's phase, which takes `built.mutex`.
+    ChargingBuilt view;
+    {
+        std::lock_guard<std::mutex> lk(built.mutex);
+        for (const std::string& callee : record.calledModules) {
+            auto it = built.versions.find(ISymbol::intern(callee));
+            if (it != built.versions.end()) view.versions[it->first] = it->second;
+        }
+    }
     const ChargingVersions charging =
-        makeChargingVersions(ir, crt->callables, *crt->compileState()->gen, module,
-                             ssaRegallocAtOptLevel(static_cast<int>(level)), built);
-    crt->runPipeline(ir, level);
-    for (ISymbol name : built.versions[module]) record.versions.push_back(name.c_str());
+        makeChargingVersions(ir, crt.callables, *crt.compileState()->gen, module,
+                             ssaRegallocAtOptLevel(static_cast<int>(level)), view);
+    const bool callsIndirect = charging.callsIndirect || view.callsIndirect;
+    {
+        std::lock_guard<std::mutex> lk(built.mutex);
+        built.versions[module] = view.versions[module];
+        if (callsIndirect) built.callsIndirect = true;
+    }
+    crt.runPipeline(ir, level);
+    for (ISymbol name : view.versions[module]) record.versions.push_back(name.c_str());
     std::sort(record.versions.begin(), record.versions.end());   // reproducible
+    record.callsIndirect = callsIndirect;
+}
+
+std::unique_ptr<Runtime> Runtime::compileChargingVersions(ISymbol module, const std::filesystem::path& source,
+                                                          const std::filesystem::path& pmod, OptLevel level,
+                                                          ChargingBuilt& built, ChargingRecord& record) {
+    ChargingDrain drain(built);   // `built` is the caller's local: no build may outlive it
+    std::vector<ISymbol> callees;
+    std::unique_ptr<Runtime> crt = chargingFrontEnd(module, source, pmod, level, callees);
+    for (ISymbol callee : callees) {
+        demandCharging(callee, built);
+        record.calledModules.push_back(callee.c_str());
+    }
+    awaitCharging(built);
+    chargingBackEnd(*crt, module, level, built, record);
     // So is the callee list: it came in the order this IR held its functions, which is the order
     // they were generated and served in. Its readers only make sure each one's build exists.
     std::sort(record.calledModules.begin(), record.calledModules.end());
-    record.callsIndirect = charging.callsIndirect;
     return crt;
 }
 
@@ -2417,7 +2631,11 @@ bool Runtime::chargingBuildLacks(ISymbol module, ISymbol plainMangled) const {
 bool Runtime::demandChargingAtLink(ISymbol module) {
     if (!chargingLinkOpen_ || !actorChargingOn() || module.empty() || ctx.isStaticLibrary(module)) return false;
     ChargingBuilt& built = linkCharging();
-    if (built.versions.count(module)) return false;   // ran: its absent versions are chargingBuildLacks'
+    {
+        // Demanded already: its absent versions are chargingBuildLacks'.
+        std::lock_guard<std::mutex> lk(built.mutex);
+        if (built.jobs.count(module) || built.versions.count(module)) return false;
+    }
     actorChargeTrace("[ACTOR-DEMAND] stub of module=%s met by the program's closure: its charging build",
                      module.c_str());
     buildActorCharging(module, built);
@@ -2445,6 +2663,7 @@ void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
     };
     // One for the whole link: the stub demand before lazyImportFinalProgram built some already.
     ChargingBuilt& built = linkCharging();
+    ChargingDrain drain(built);   // a throw below leaves no build running against this Runtime
     std::vector<const CallableInfo*> linked;
     bool anyGenerated = false;
     // A static library's plain member holds its own actor code, which calls other modules'
@@ -2461,10 +2680,11 @@ void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
             if (!plain)
                 throw std::runtime_error("actor charging: static library '" + std::string(mod.c_str()) +
                                          "' calls '" + name + "', whose plain function names no callable here");
-            buildActorCharging(plain->module, built);
+            demandCharging(plain->module, built);
             libraryChargingCalls.push_back({mod, callName});
         }
     }
+    awaitCharging(built);
     std::sort(libraryChargingCalls.begin(), libraryChargingCalls.end(),
               [](const auto& a, const auto& b) {
                   return std::strcmp(a.first.c_str(), b.first.c_str()) < 0 ||
@@ -2484,9 +2704,11 @@ void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
         forEachActorFunction([&](Function& f) {
             if (markActorDispatch(f)) built.callsIndirect = true;
         });
+        // Every callee module's build demanded, then all awaited: they run in parallel.
         forEachActorCallee([&](Function&, const CallableInfo* callee, Instruction*) {
-            buildActorCharging(callee->module, built);
+            demandCharging(callee->module, built);
         });
+        awaitCharging(built);
         forEachActorCallee([&](Function& f, const CallableInfo* callee, Instruction* call) {
             const char* how = call ? "call" : "drop";
             if (actorChargeTraceOn()) {
@@ -2532,9 +2754,16 @@ void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
     // differ, and a dispatch with none calls the plain function.
     while (linksActorDispatch(ir)) {
         std::vector<const CallableInfo*> roots;
-        for (const CallableInfo* taken : addressTakenCallables(ir, callables)) {
-            if (taken->actorCharging || !chargingCandidate(taken) || callPlainFromActor(taken)) continue;
-            buildActorCharging(taken->module, built);
+        const std::vector<const CallableInfo*> takenNow = addressTakenCallables(ir, callables);
+        auto wanted = [](const CallableInfo* taken) {
+            return !taken->actorCharging && chargingCandidate(taken) && !callPlainFromActor(taken);
+        };
+        // Their modules' builds demanded together, then awaited: they run in parallel.
+        for (const CallableInfo* taken : takenNow)
+            if (wanted(taken)) demandCharging(taken->module, built);
+        awaitCharging(built);
+        for (const CallableInfo* taken : takenNow) {
+            if (!wanted(taken)) continue;
             if (!hasChargingVersion(built, taken)) continue;
             CallableInfo* plain = callables.get(taken->mangledName, taken->module);
             if (plain != taken)

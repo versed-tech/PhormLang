@@ -2725,7 +2725,7 @@ struct InlineCostRun {
     const TypeChecker& tc;
     TypeRegistry& types;
     CallableRegistry& callables;
-    const FunctionDeclData& fd;
+    const TypeChecker::CostedDecl& fd;
     const bool expandInlinable;
     TypeChecker::InlineCostEstimate& e;
     const bool addrBinding;
@@ -2795,9 +2795,10 @@ struct InlineCostRun {
     // place. Its key is the address itself -- forwarded unchanged, and accessed as the memory it
     // names -- which is how CallAnalyzer follows an argument GEP into an inlined body.
     std::unordered_set<ISymbol> addrBound{};
-    bool byAddressParam(const FunctionDeclData& f, size_t i) {
-        return addrBinding && f.type && i + 1 < f.type->fields.types.size() &&
-               f.type->fields.types[i + 1] && types.passByPointer(f.type->fields.types[i + 1]);
+    // `sig`: the declaration's signature, [return, params...].
+    bool byAddressParam(TypeInfo::ConstPointer sig, size_t i) {
+        return addrBinding && sig && i + 1 < sig->fields.types.size() &&
+               sig->fields.types[i + 1] && types.passByPointer(sig->fields.types[i + 1]);
     }
     // The SROA parameter a value IS, or -1: the parameter itself, or (address binding) a
     // constant-offset address inside it -- ".field" and "[#literal]" steps only.
@@ -3337,7 +3338,7 @@ struct InlineCostRun {
                               int standalone) {
         const Node* decl = callee->declAst;
         const bool walkable = decl && decl->kind == NodeKind::FUNCTION_DECL &&
-            decl->functionDecl.body && &decl->functionDecl != &fd && chain.size() < 8 &&
+            decl->functionDecl.body && decl->functionDecl.body.get() != fd.body && chain.size() < 8 &&
             std::find(chain.begin(), chain.end(), callee) == chain.end();
         if (!walkable) {
             e.cost += standalone;
@@ -3353,7 +3354,7 @@ struct InlineCostRun {
         retType = cfd.type && !cfd.type->fields.types.empty() ? cfd.type->fields.types[0] : nullptr;
         for (size_t i = 0; i < cfd.paramNames.size(); ++i) {
             vals[cfd.paramNames[i]] = i < keys.size() ? keys[i] : fresh();
-            if (byAddressParam(cfd, i)) addrBound.insert(cfd.paramNames[i]);
+            if (byAddressParam(cfd.type, i)) addrBound.insert(cfd.paramNames[i]);
             else addrBound.erase(cfd.paramNames[i]);
         }
         declared(*cfd.body);
@@ -4062,7 +4063,7 @@ struct InlineCostRun {
         if (fd.body) declared(*fd.body);
         for (size_t i = 0; i < params.size(); ++i) vals[params[i]] = "p" + std::to_string(i);
         for (size_t i = 0; i < params.size(); ++i)
-            if (byAddressParam(fd, i)) addrBound.insert(params[i]);
+            if (byAddressParam(fd.type, i)) addrBound.insert(params[i]);
 
         if (fd.body) stmt(*fd.body);
         // `cost` is the price at a site passing no local's address; a disabled parameter's
@@ -4075,7 +4076,11 @@ struct InlineCostRun {
     }
 };
 
-void TypeChecker::estimateInlineCost(const FunctionDeclData& fd, bool expandInlinable,
+TypeChecker::CostedDecl TypeChecker::costedDecl(const FunctionDeclData& fd) {
+    return CostedDecl{fd.name, fd.type, fd.paramNames, fd.body.get()};
+}
+
+void TypeChecker::estimateInlineCost(const CostedDecl& fd, bool expandInlinable,
                                      InlineCostEstimate& e) const {
     static const bool addrBinding = kInlineCostAddrBinding.asBool();
     // The callee's own JumpThreading / GVN / InstSimplify, as the simplified IR LLVM prices
@@ -4711,7 +4716,7 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
     static const bool sizeProbe = kInlineSizeProbe.asBool();
     if (alwaysMeasure || decision || facts.hotOnly || sizeProbe) {
         InlineCostEstimate costEst;
-        estimateInlineCost(fd, /*expandInlinable=*/true, costEst);
+        estimateInlineCost(costedDecl(fd), /*expandInlinable=*/true, costEst);
         if (sizeProbe) {
             std::string sig;
             for (size_t i = 1; fd.type && i < fd.type->fields.types.size(); ++i) {
@@ -5235,11 +5240,16 @@ void TypeChecker::check(const Program& program) {
 // anything is inlined into it, priced by the same estimator as the callsite price so the two
 // sides of an edge share a unit. Every function with a body, main and constructors included.
 void TypeChecker::stampSelfCost(CallableInfo& ci, const FunctionDeclData& fd) const {
-    compile_timing::BodyScope _bs(compile_timing::BodyPhase::SelfCost);
     if (!fd.body) return;
+    ci.selfCost = selfCostOf(costedDecl(fd));
+}
+
+int TypeChecker::selfCostOf(const CostedDecl& decl) const {
+    compile_timing::BodyScope _bs(compile_timing::BodyPhase::SelfCost);
+    if (!decl.body) return -1;
     InlineCostEstimate e;
-    estimateInlineCost(fd, /*expandInlinable=*/false, e);
-    ci.selfCost = std::max(0, e.cost);
+    estimateInlineCost(decl, /*expandInlinable=*/false, e);
+    return std::max(0, e.cost);
 }
 
 void TypeChecker::stampInlineFacts(CallableInfo& ci, const InlineSizeFacts& facts) {
@@ -7870,6 +7880,9 @@ void TypeChecker::checkCoroutineFunctionDecl(const Node& fn) {
     checkCallableBody(fn.coroutineFunctionDecl.paramNames, fn.coroutineFunctionDecl.type,
                       *fn.coroutineFunctionDecl.body, true);
     warnFlow(*fn.coroutineFunctionDecl.body);
+    // Its own size, for the inliner's growth limit (see checkActorFunctionDecl).
+    const auto& cd = fn.coroutineFunctionDecl;
+    cd.selfCost = selfCostOf(CostedDecl{cd.name, cd.type, cd.paramNames, cd.body.get()});
 
     inCoroutine = prevInCoroutine;
     currentYieldType = prevYieldType;
@@ -7917,6 +7930,11 @@ void TypeChecker::checkActorFunctionDecl(const Node& fn) {
     checkCallableBody(fn.actorFunctionDecl.paramNames, fn.actorFunctionDecl.type,
                       *fn.actorFunctionDecl.body, true);
     warnFlow(*fn.actorFunctionDecl.body);
+    // Its own size, so inlining into it is bounded as into a function: without one the growth
+    // limit read "no size" as "no limit", and webserver's `_connection` grew to 19,050 IR
+    // instructions from seven called-once helpers, a second to compile, twice.
+    const auto& ad = fn.actorFunctionDecl;
+    ad.selfCost = selfCostOf(CostedDecl{ad.name, ad.type, ad.paramNames, ad.body.get()});
 
     inActor = prevInActor;
     currentMessageType = prevMessageType;

@@ -2047,8 +2047,9 @@ public:
                               size_t resultOffset);
     void buildFreezeWrappers(TypeInfo::ConstPointer returnType, bool isSimple, size_t resultOffset,
                              Function*& freezeWrapper, Function*& freezeDropWrapper);
-    void demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
-                                 Function* freezeDropWrapper);
+    // Returns what the evaluation reaches: the wrappers, the init / fini functions and their closure.
+    std::unordered_set<Function*> demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
+                                                          Function* freezeDropWrapper);
     void dumpRunWrapperIr(const Function* wrapper);
     struct RunFreezeCapture {
         bool ran = false;
@@ -2094,8 +2095,11 @@ public:
     // Pipeline every function in `target` that hasn't been pipelined yet,
     // at the given optimization level. Used by #run / #assert blocks during
     // module compilation, and (via Runtime::runPipeline) for the script's
-    // own functions before execution.
-    void pipelineAllFunctions(IR& target, int optLevel);
+    // own functions before execution. With `roots`, only what they reach, through calls, function
+    // addresses and drops (each pipelined body's, to a fixed point), plus what pipelining
+    // creates: a module-level #assert evaluates a few functions, and the rest of the module
+    // belongs to its backend, which pipelines it in parallel and off the front end's path.
+    void pipelineAllFunctions(IR& target, int optLevel, const std::unordered_set<Function*>* roots);
 
     // Coroutine counter for unique names
     int coroutineCounter_ = 0;
@@ -2708,6 +2712,9 @@ public:
     // limit? `why` names the numbers when it would. An expansion no bigger than the call it
     // replaces (`callsiteCost`, the price's unit) never would.
     bool inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, std::string& why) const;
+    // An actor's or coroutine's body starts its growth tally from its own size (the
+    // declaration's, set by the checker), as genFunction's does.
+    void startSuspendableGrowthTally(ISymbol name, int selfCost);
 
     // One inline-expansion argument, resolved to how the callee param binds:
     // an alias of a caller variable/global (no copy) or a pre-evaluated value
@@ -2860,10 +2867,12 @@ public:
     // Shared body/wrapper generation for the two suspendable decl
     // kinds; the thin per-kind wrappers above unpack their AST node
     // and pass FunctionKind + body-name prefix ("__coro_" / "__gen_").
+    // `selfCost`: the body's own size (the declaration's, set by the checker), the inliner's
+    // growth limit's base; -1 = none.
     void genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
                                     const std::vector<ISymbol>& paramNames,
                                     const Node& body, FunctionKind bodyKind,
-                                    const char* bodyPrefix);
+                                    const char* bodyPrefix, int selfCost);
     void genActorFunctionDecl(const Node& decl);
     void setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params);
     bool setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool onStack,

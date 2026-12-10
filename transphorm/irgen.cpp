@@ -5,6 +5,7 @@
 #include <transphorm/irgen.h>
 
 #include <platphorm/comptime_debug.h>  // COMPTIME_LOG (freeze/thaw tracing)
+#include <platphorm/flag_registry.h>   // Flag: inline-growth-suspendable
 #include <platphorm/phorm_trace.h>          // getCurrentThreadId (per-thread trace line prefix)
 #include <platphorm/profile_scope.h>
 #include <platphorm/runtime_helpers.h>   // phorm_freeze_begin/end (comptime materialization)
@@ -1534,7 +1535,7 @@ Function* IRGen::buildComptimePrefixFunction(CallableInfo* ci) {
     genFunction(*it->second, comptimeUnit_);
     synthesizeLifecycle(*ir_);   // in case the body needed a type's glue
     restoreContext(std::move(saved));
-    pipelineAllFunctions(*ir_, optLevel_);
+    pipelineAllFunctions(*ir_, optLevel_, nullptr);
     return linkedFunction(ci);
 }
 
@@ -7519,10 +7520,21 @@ VReg IRGen::emitCoroCreate(const CallableInfo* body, VReg envPtrReg, const Calla
 // returns the created handle. The two decl kinds differ only in
 // FunctionKind, body-name prefix, and the AST node they unpack — those
 // stay in the thin per-kind wrappers.
+static Flag kInlineGrowthSuspendable{"inline-growth-suspendable", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "bound inlining into an actor or coroutine body by the large-function growth limit, as into a function; 0 = unbounded"};
+
+void IRGen::startSuspendableGrowthTally(ISymbol name, int selfCost) {
+    static const bool on = kInlineGrowthSuspendable.asBool();
+    inlineGrowthSelf_ = on ? selfCost : -1;
+    inlineGrowthSize_ = std::max(inlineGrowthSelf_, 0);
+    INLINE_DEBUG_PRINT("[growth] fn=%s own size %d (actor or coroutine, IR %p)\n", name.c_str(), inlineGrowthSelf_,
+                       static_cast<const void*>(ir_));
+}
+
 void IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
                                        const std::vector<ISymbol>& paramNames,
                                        const Node& body, FunctionKind bodyKind,
-                                       const char* bodyPrefix) {
+                                       const char* bodyPrefix, int selfCost) {
     // Environment layout for the parameters, from the builder closures use. The env
     // OWNS each owning parameter for the coroutine's whole life (it can die before its
     // body ever runs): the call MOVES the argument in, so the layout keeps the
@@ -7548,6 +7560,7 @@ void IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type
     bodyFunc->params.push_back({ISYM("__env"), types_.builtins().t_byte_ptr});
 
     beginFunctionBody(bodyFunc.get());
+    startSuspendableGrowthTally(name, selfCost);
     pushScope();
     setupParams(bodyFunc->params);
 
@@ -7650,7 +7663,7 @@ void IRGen::genCoroutineFunctionDecl(const Node& decl) {
     // __env for any closed-over state, so flag it Coroutine | Closure.
     genSuspendableFunctionDecl(coro.name, coro.type, coro.paramNames, *coro.body,
                                FunctionKind::Coroutine | FunctionKind::Closure,
-                               "__coro_");
+                               "__coro_", coro.selfCost);
 }
 
 // A SysV aggregate parameter is REWRITTEN into its one or two eightbytes as

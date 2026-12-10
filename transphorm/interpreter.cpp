@@ -1005,6 +1005,14 @@ void Interpreter::buildReturnPoints(ExecutionContext& ctx) {
         // at finalization); re-stamping them into this ctx would (a) be redundant and (b) WRITE
         // shared IR that concurrent consumers may be cloning.
         if (func->returnPointsBuilt) continue;
+        // NOT A BODY THAT IS STILL RAW IR. No interpreter runs one, and its points would name
+        // blocks its pipelining rebuilds -- and once built they are never rebuilt (the check
+        // above). A module-level #assert pipelines only what it reaches, so the persistent
+        // comptime interpreter's IR holds raw bodies the backend pipelines later; stamped raw,
+        // every call they made returned into the old layout (json's second #assert looped on
+        // stringify's first call; comptime_selftest's eq_i read 13 for its literal 42). Stamped
+        // here once pipelined, by whichever evaluation or run comes next.
+        if (!func->isPipelined() && !func->imported) continue;
         // Build PROGRAM-LIFETIME, on the Function: points on the Function are
         // valid for every context, whereas points allocated from `ctx` and stamped
         // into shared IR would be outlived by the body.

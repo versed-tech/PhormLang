@@ -29,6 +29,7 @@ struct PipelineConfig;   // cfg/pipeline.h -- by reference and as a return type 
 struct PipelineResult;   // cfg/pipeline.h -- BackendJobState's ctor / dtor are out of line
 struct WorkStealingJob;  // work_stealing_pool.h -- held by pointer
 struct ChargingBuilt;    // actor_charging.h -- by reference
+struct ChargingJob;      // phorm_runtime.cpp -- by shared_ptr
 struct ChargingRecord;   // actor_charging.h -- by pointer / reference
 
 // ============================================================================
@@ -301,11 +302,37 @@ struct Runtime {
     // `module`'s charging build: compiled again from source in its own Runtime, the modules its
     // charging versions call built first (imports form a DAG), its functions renamed and charged
     // (makeChargingVersions), pipelined, and published to the spec store. Recorded in `built`;
-    // a module already there is not built again.
+    // a module already there is not built again. demandCharging, then awaitCharging.
     void buildActorCharging(ISymbol module, ChargingBuilt& built);
-    // The compile half of a charging build: `module` (its source `source`) compiled again in its
-    // own Runtime, the modules its charging versions call built first, renamed and charged, and
-    // pipelined. Fills `record`; returns that Runtime, whose IR holds the charging versions.
+    // Start `module`'s charging build on the compile pool unless it has one, and return. The
+    // builds run in parallel: a build's first phase (its front end, which finds the modules its
+    // versions call, and demands their builds) needs nothing from any other build; its second
+    // (the versions, the pipeline, the cache file) starts once each of those modules' second
+    // phase has finished, since a call is pointed at a callee's version only when that build has
+    // one. No build waits on another: a finished one starts its dependents.
+    void demandCharging(ISymbol module, ChargingBuilt& built);
+    // Help the pool until every build demanded of `built` has finished; rethrows the first error,
+    // else registers the static libraries' charging callables the builds met.
+    void awaitCharging(ChargingBuilt& built);
+    void registerChargingLibrary(ISymbol module);
+    // The two phases of one build (ChargingJob, phorm_runtime.cpp), run as pool tasks.
+    void chargingPhaseOne(const std::shared_ptr<ChargingJob>& job, ChargingBuilt& built);
+    void chargingPhaseTwo(const std::shared_ptr<ChargingJob>& job, ChargingBuilt& built);
+    // Records `job` finished (built.mutex held): starts each dependent whose last callee it was.
+    void chargingJobDone(ChargingJob& job, ChargingBuilt& built);
+    // demandCharging with built.mutex held; `dependent`, when set, waits for this build.
+    void demandChargingLocked(ISymbol module, ChargingBuilt& built, const std::shared_ptr<ChargingJob>& dependent);
+    // A charging build's front end: `module` (its source `source`) compiled again in its own
+    // Runtime, its imports' facts applied. `callees`: the modules its versions call.
+    std::unique_ptr<Runtime> chargingFrontEnd(ISymbol module, const std::filesystem::path& source,
+                                              const std::filesystem::path& pmod, OptLevel level,
+                                              std::vector<ISymbol>& callees);
+    // A charging build's back end, once every callee module's build is in `built`: the functions
+    // renamed and charged, and pipelined. Fills `record` but its calledModules.
+    void chargingBackEnd(Runtime& crt, ISymbol module, OptLevel level, ChargingBuilt& built,
+                         ChargingRecord& record);
+    // Both halves, the callee modules' builds between them (the AOT static library's --preempt):
+    // returns the Runtime whose IR holds the charging versions.
     std::unique_ptr<Runtime> compileChargingVersions(ISymbol module, const std::filesystem::path& source,
                                                      const std::filesystem::path& pmod, OptLevel level,
                                                      ChargingBuilt& built, ChargingRecord& record);

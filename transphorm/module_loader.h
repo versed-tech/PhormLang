@@ -191,6 +191,10 @@ public:
     // next compile in the process looks where it would have.
     static size_t searchPathMark();
     static void restoreSearchPaths(size_t mark);
+    // The CALLING THREAD's search paths (they are per thread), and the list replaced: for work
+    // handed to a pool thread that must look modules up as the thread that handed it over does.
+    static std::vector<std::filesystem::path> searchPaths();
+    static std::vector<std::filesystem::path> swapSearchPaths(std::vector<std::filesystem::path> paths);
 
     // Find a module file by name (searches in current dir, then search paths). Process-wide cached:
     // resolution is ~85us of filesystem (weakly_canonical + stats) and a universally-imported dep is
