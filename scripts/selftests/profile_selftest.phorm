@@ -111,6 +111,13 @@ function t_slots() -> int {
     return f;
 }
 
+// Every wait below is until the actor ends. Each actor writes through a pointer into this
+// test's own locals, so a wait that gave up and let the test go on would free them under a
+// running actor: under ASan the interpreter took 130 s for t_concurrent_names, a 60 s wait
+// returned false, and ASan caught the actor reading `runs` after the test had freed it. A
+// hang is the runner's to catch (its per-test timeout).
+const i64 UNTIL_DONE = -1;
+
 // --- per-actor producer isolation (from profile_actor_smoke) ---
 // The actor records into its OWN producer (per-actor slot), not main's g_producer.
 actor iso_worker(bool* ok_out) receives int {
@@ -130,7 +137,7 @@ function t_actor_isolation() -> int {
     bool actor_ok = false;
     actor<iso_worker>* h = spawn(iso_worker, &actor_ok);
     send(h, 1);
-    wait_for_actor(h, 60000);
+    wait_for_actor(h, UNTIL_DONE);
     f += eq_b("actor: 2 zones in its own producer", actor_ok, true);
     f += eq_z("actor: main producer unaffected by actor", profile_zone_count(), 1);
     return f;
@@ -176,7 +183,7 @@ function t_concurrent_names() -> int {
     actor<name_worker>*[] workers;
     for 0..NAME_WORKERS : w { push(workers, spawn(name_worker, &runs[w])); }
     for workers : a { send(*a, 1); }
-    for workers : a { wait_for_actor(*a, 60000); }
+    for workers : a { wait_for_actor(*a, UNTIL_DONE); }
     i64 zones = 0;
     i64 wrong = 0;
     for runs : r {
@@ -210,8 +217,8 @@ function t_collector() -> int {
     actor<coll_worker>* w2 = spawn(coll_worker, 5);
     send(w1, 1);
     send(w2, 1);
-    wait_for_actor(w1, 60000);
-    wait_for_actor(w2, 60000);
+    wait_for_actor(w1, UNTIL_DONE);
+    wait_for_actor(w2, UNTIL_DONE);
     sleep_ms(100);       // let the death-monitor FinalFlush sends land + collector drain
     f += eq_z("collector: 3 + 4 + 5 = 12 across main + 2 workers", profile_zone_count(), 12);
 

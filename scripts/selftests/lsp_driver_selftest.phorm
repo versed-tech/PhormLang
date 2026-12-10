@@ -33,8 +33,12 @@ function send_frame(Socket sock, string body) -> void {
 }
 
 // How long one read waits for the server. A server that died (an actor that threw) or wedged
-// never answers, and without a deadline the driver waits for it forever.
-const int RECV_TIMEOUT_MS = 20000;
+// never answers, and without a deadline the driver waits for it forever. Far above any real
+// reply, which only has to tell "never" from "slow": the replies that compile (the transitive
+// import warming's completion, the workspace symbols) took 19.4 s and 17.9 s under ASan in the
+// interpreter on the Acer, and about 1.6 times that on the HP, where a 20 s limit failed both
+// (2026-12-10). The runner's per-test timeout bounds the whole test anyway.
+const int RECV_TIMEOUT_MS = 300000;
 
 // Read a single LSP frame from a socket. Mirrors lsp's read_frame but
 // inlined here so the driver has no dependency on lsp's internal helpers.

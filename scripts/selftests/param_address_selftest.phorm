@@ -65,7 +65,9 @@ function main() -> int {
     actor<reader>* r = spawn(reader, &a, &b);
     send(r, 0);
     send(r, 0);
-    wait_for_actor(r, 5000);
+    // Until it ends (-1): it reads `a` and `b` through their addresses, so a wait that gave up
+    // would let main's frame go under it (profile_selftest's use-after-free under ASan).
+    wait_for_actor(r, -1);
     fails += eq_i("an actor's parameter, in its receive loop", g_actor_seen, 12);
     return fails;
 }
