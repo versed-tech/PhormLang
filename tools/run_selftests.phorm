@@ -487,7 +487,11 @@ function cfg_failure(CfgRun* r) -> string {
         // A run with the tracker off says so ("[ALLOC] not tracked"): the leak gate asked for
         // a ledger and got none, which is a failure, never a clean run.
         bool leak = (contains(l, "[ALLOC] live=") && !contains(l, "live=0 allocations")) || contains(l, "[ALLOC] not tracked");
-        if (is_fail_line(line) || contains(l, "error:") || contains(l, "[VERIFY]") || leak) {
+        // The GL driver's own log is not the compiler's: on an X server without DRI3 (Xvfb)
+        // Mesa prints "MESA-EGL: warning: DRI3 error: ..." and renders in software, and the
+        // UI tests then pass every check. Its "error:" must not fail them.
+        bool driver_log = starts_with(trim(line), "MESA");
+        if (is_fail_line(line) || (contains(l, "error:") && !driver_log) || contains(l, "[VERIFY]") || leak) {
             if (shown < 20) { why += l; why += "\n"; }
             ++shown;
         }
