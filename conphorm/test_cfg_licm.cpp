@@ -979,3 +979,81 @@ TEST_CASE("LICM: a buffer field's indexed store leaves the struct's other fields
     });
     CHECK(fieldAccesses == 0);
 }
+
+// A STRUCT TAKEN BY VALUE ON THE STACK IS THE CALLER'S MEMORY. `need` takes a 24-byte struct,
+// which SysV passes in the caller's outgoing argument area; the callee reads it RSP-relative,
+// and purity took that for its own frame, so `need` came out CONST. In `main`'s loop the call's
+// argument is a pointer to the staged copy -- loop-invariant -- while the struct changes each
+// iteration, and LICM hoisted the CONST call above the loop, before the struct was ever written:
+// the loop answered with garbage (0 in the interpreter, 1062912 under the JIT, where 88064 is
+// right). From blas's gemm_need in blas_concurrency_numtest (2026-12-10). Across a MODULE, so
+// the callee is a call and not an inlined body; the predicates keep `need` from being inlined
+// into a form LICM looks through. -O2 only, where LICM hoists calls; it must hold at every level.
+TEST_CASE("LICM: a call taking a struct by value on the stack stays in the loop that builds it",
+          "[cfg][licm][exec][module]") {
+    const std::string modPath = (testTempDir() / "licm_byval_mod.pmod").string();
+    REQUIRE(compileModuleFromSource(R"(
+        export enum Layout { RowMajor, ColMajor };
+        export enum Transpose { NoTrans, Trans };
+        function<A> smaller(A a, A b) -> A { return a < b ? a : b; }
+        function round_up(i64 v, i64 m) -> i64 { return (v + m - 1) / m * m; }
+        export struct Prob { bool ta; bool tb; i64 m; i64 n; }
+        export function problem(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n) -> Prob {
+            Prob g;
+            const bool row = layout == Layout::RowMajor;
+            g.ta = (row ? ta : tb) != Transpose::NoTrans;
+            g.tb = (row ? tb : ta) != Transpose::NoTrans;
+            g.m = row ? m : n;
+            g.n = row ? n : m;
+            return g;
+        }
+        function work_size(i64 m, i64 n, i64 k) -> i64 {
+            if (m <= 0 || n <= 0 || k <= 0) { return 0; }
+            const i64 kb = smaller(i64(256), k);
+            return round_up(smaller(i64(72), m), 6) * kb + kb * round_up(smaller(i64(4080), n), 8);
+        }
+        function takes_sup(Prob g, i64 k) -> bool {
+            if (g.ta && g.tb) { return false; }
+            if (k <= 32 && g.m <= 200) { return true; }
+            return (g.ta || g.tb) && g.m <= 32;
+        }
+        function transposed(Prob g) -> Prob {
+            Prob t;
+            t.ta = !g.tb;
+            t.tb = !g.ta;
+            t.m = g.n;
+            t.n = g.m;
+            return t;
+        }
+        function transposes(Prob g, i64 k) -> bool {
+            if (g.n > 32 || g.m <= 32 || k <= 32) { return false; }
+            if (g.n > 16 && k <= 64) { return false; }
+            if (takes_sup(g, k)) { return false; }
+            return takes_sup(transposed(g), k);
+        }
+        export function need(Prob g, i64 k) -> i64 {
+            if (transposes(g, k)) { return g.m * g.n; }
+            return work_size(g.m, g.n, k);
+        }
+        export function size_of(Layout l, Transpose ta, Transpose tb, i64 m, i64 n, i64 k) -> i64 {
+            const Prob g = problem(l, ta, tb, m, n);
+            return need(g, k);
+        }
+    )", "licm_byval_mod", modPath, g_testOptLevel));
+    Runtime rt;
+    rt.addModuleSearchPath(testTempDir());
+    auto result = rt.run(R"(
+        import licm_byval_mod;
+        function main() -> int {
+            i64 last = 0;
+            for 0..4 : k {
+                const Transpose ta = (k & 1) != 0 ? Transpose::Trans : Transpose::NoTrans;
+                const Transpose tb = (k & 2) != 0 ? Transpose::Trans : Transpose::NoTrans;
+                last = size_of(Layout::ColMajor, ta, tb, 270, 290, 300);
+            }
+            return last == 88064 ? 0 : 1;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
