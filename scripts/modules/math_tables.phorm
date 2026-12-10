@@ -79,37 +79,37 @@ export function expm1_q(i64 deg) -> RemezResult<dd> {
 
 // ---- a table's invc chosen so -log(invc) needs no lo part ----------------------------------
 //
-// invc is stepped through the representable values (doubles, or floats when `f32`) next to the
+// invc is stepped through the representable values (doubles, or floats when `single`) next to the
 // centre's 1/c until -log(invc) lies within 2^-t of its own ulp of a representable value: its
 // rounding is then far below the result's, and a log reads invc and logc alone, where a centred
 // invc needed logc as hi + lo -- one table more. c off the centre moves the reduced range a
 // little; the fits are over the moved range.
 
 // The representable value `j` steps from `a` (j may be negative): its bits plus j.
-function rep_step(double a, i64 j, bool f32) -> double {
-    if (f32) { return bit_cast<float>(u32(bit_cast<u32>(float(a)) + j)); }
+function rep_step(double a, i64 j, bool single) -> double {
+    if (single) { return bit_cast<float>(u32(bit_cast<u32>(float(a)) + j)); }
     return bit_cast<double>(u64(i64(bit_cast<u64>(a)) + j));
 }
 // The gap from |h| to the next representable value up.
-function rep_ulp(double h, bool f32) -> double {
+function rep_ulp(double h, bool single) -> double {
     const double a = __fabs(h);
-    if (f32) { return double(bit_cast<float>(bit_cast<u32>(float(a)) + u32(1))) - a; }
+    if (single) { return double(bit_cast<float>(bit_cast<u32>(float(a)) + u32(1))) - a; }
     return bit_cast<double>(bit_cast<u64>(a) + u64(1)) - a;
 }
 // The representable value nearest v.
-function rep_round(dd v, bool f32) -> double {
-    return f32 ? double(float(to_double(v))) : to_double(v);
+function rep_round(dd v, bool single) -> double {
+    return single ? double(float(to_double(v))) : to_double(v);
 }
 
 // From a0 outward (0, +1, -1, +2, ...), the first invc whose -log is within 2^-t of its ulp of
 // a representable value. -log(a) = -log(a0) - log1p(d), d = (a - a0) / a0, by its series: |d|
 // stays below 2^-9, where the terms past d^6 are under the dd's precision.
-export function log_select_invc(double a0, bool f32, i64 t) -> double {
+export function log_select_invc(double a0, bool single, i64 t) -> double {
     const dd l0 = -log(a0);
     const double tol = double(i64(1) << t);
     for 0..i64(1) << 26 : s {
         const i64 j = s % 2 == 0 ? s / 2 : -(s + 1) / 2;
-        const double a = rep_step(a0, j, f32);
+        const double a = rep_step(a0, j, single);
         const dd d = (dd(a) - a0) / a0;
         dd series = d;
         dd term = d;
@@ -119,8 +119,8 @@ export function log_select_invc(double a0, bool f32, i64 t) -> double {
             series = n % 2 == 0 ? series - q : series + q;
         }
         const dd v = l0 - series;
-        const double h = rep_round(v, f32);
-        if (__fabs(to_double(v - h)) * tol <= rep_ulp(h, f32)) { return a; }
+        const double h = rep_round(v, single);
+        if (__fabs(to_double(v - h)) * tol <= rep_ulp(h, single)) { return a; }
     }
     panic(`log_select_invc: no invc within 2^-{t} ulp near {a0}`);
     return a0;

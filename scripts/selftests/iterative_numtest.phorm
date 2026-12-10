@@ -866,14 +866,14 @@ function team_position_cases() -> int {
     BlockOpD op = block_op(&pb);
     BlockOpD empty = poisson_block_op<double>(&pb, 0, &pb.offset[0]);
     Schedule gs = gauss_seidel_schedule(4);
-    Schedule short = schedule_of([0, 1, 2], [3]);
+    Schedule partial = schedule_of([0, 1, 2], [3]);
     double<4> b;
     double<4> x;
     double<8> w;
     RelaxTeamD t;
     const RelaxMode sync = RelaxMode::synchronized;
     f += eq_i("team nblocks < 1", position_of(drelax_team(&t, empty, &gs, 1.0, &b[0], &x[0], 10, 1e-8, 2, sync, null, 0)), 2);
-    f += eq_i("team schedule", position_of(drelax_team(&t, op, &short, 1.0, &b[0], &x[0], 10, 1e-8, 2, sync, null, 0)), 3);
+    f += eq_i("team schedule", position_of(drelax_team(&t, op, &partial, 1.0, &b[0], &x[0], 10, 1e-8, 2, sync, null, 0)), 3);
     f += eq_i("team omega", position_of(drelax_team(&t, op, &gs, 2.0, &b[0], &x[0], 10, 1e-8, 2, sync, null, 0)), 4);
     f += eq_i("team maxit", position_of(drelax_team(&t, op, &gs, 1.0, &b[0], &x[0], 0, 1e-8, 2, sync, null, 0)), 7);
     f += eq_i("team tol", position_of(drelax_team(&t, op, &gs, 1.0, &b[0], &x[0], 10, -1.0, 2, sync, null, 0)), 8);
