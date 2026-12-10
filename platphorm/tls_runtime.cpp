@@ -456,6 +456,11 @@ void phorm_preempt_slots_reserve() {
     });
 }
 
+void phorm_tls_reserve_slots() {
+    ensureSlot();
+    phorm_preempt_slots_reserve();
+}
+
 int32_t phorm_preempt_slot_disp(int slot) {
     phorm_preempt_slots_reserve();
     if (g_slotOffsetVaries.load())

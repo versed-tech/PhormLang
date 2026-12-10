@@ -130,3 +130,10 @@ int32_t phorm_preempt_slot_disp(int slot);
 PHORM_NOINLINE int64_t phorm_preempt_slot_read(int slot);
 PHORM_NOINLINE void phorm_preempt_slot_write(int slot, int64_t value);
 void phorm_preempt_slots_reserve();
+// The block slot and the preemption slots reserved now, together: by a process's first Runtime,
+// before it compiles or binds anything. On Win64 each must be among the first 64 TLS indices
+// (gs:[disp32] reaches no further), and the libraries a program's externs load when they are
+// bound can take the rest: under Nsight Compute, CUDA and cuBLASLt left index 75 to slots reserved
+// at the actor runtime's start (2026-12-10). Idempotent; in a shared library, whose slots are its
+// own thread-locals, it reserves nothing.
+void phorm_tls_reserve_slots();

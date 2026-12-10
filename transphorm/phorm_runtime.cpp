@@ -9,6 +9,7 @@
 #include <platphorm/runtime_helpers.h>
 #include <platphorm/signal_runtime.h>   // phorm_signal_process_init (SIGPIPE -> EPIPE)
 #include <platphorm/thread_runtime.h>
+#include <platphorm/tls_runtime.h>       // phorm_tls_reserve_slots
 
 #include <transphorm/actor_charging.h>        // ChargingBuilt / ChargingRecord, the charging retargets
 #include <transphorm/actor_stack_analysis.h>  // compile-time actor fiber-stack budget check
@@ -1124,6 +1125,9 @@ Runtime::Runtime() {
     // conphorm harness ALSO installs it in test_main before any test, covering
     // unit tests that never construct a Runtime.
     crash_diag::install();
+    // The runtime's TCB slots, before anything is compiled or bound: a program's extern libraries
+    // load as its externs are bound, and on Win64 they can take every TLS index the slots need.
+    phorm_tls_reserve_slots();
     // An interpreted allocation's site is its instruction; this names it, for the leak report
     // and the absurd-size guard. Installed for the whole process, not only while a program
     // runs: a compile-time interpreter (#run, a #literal handler) allocates before any does.
