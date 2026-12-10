@@ -412,6 +412,96 @@ function main() -> int {
     CHECK(*result == 0);
 }
 
+// The clobber walk's per-query memo: an answer that held only while a loop's phi was on
+// the walk stack must not outlive it. Here `p[0]` is read before an inner loop that may
+// store to it and `continue outer`, and again after the inner loop: the two loads may
+// not be merged.
+TEST_CASE("MemorySSA clobber walk: a load after an inner loop that stores is not merged with one before it",
+          "[cfg][memssa]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+#noinline function f(int* p, int n, int m) -> int {
+    int sum = 0;
+    outer: for 0..n : a {
+        const int v = p[0];
+        if (a != 0) {
+            for 0..m : i {
+                if (i == 1) { p[0] = v + 1; }
+                if (i == a) { continue outer; }
+            }
+        }
+        sum += v + p[0];
+    }
+    return sum;
+}
+function main() -> int {
+    int<1> x;
+    x[0] = 5;
+    return f(&x[0], 4, 3) - 25;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
+
+// The same memo, three loops deep: the load in the middle loop's header is clobbered by
+// the innermost loop's store and must stay in the middle loop, though the innermost one
+// can `continue` the outermost. Runtime bounds, so no loop unrolls away before LICM.
+TEST_CASE("MemorySSA clobber walk: a load in a middle loop stays there when the inner loop stores",
+          "[cfg][memssa]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+#noinline function g(int* p, int n, int m) -> int {
+    int sum = 0;
+    r: for 0..n : a {
+        for 0..m : b {
+            sum += p[0];
+            for 0..m : c {
+                if (c == b) { p[0] = p[0] + 1; }
+                if (c == a && b == 1) { continue r; }
+            }
+        }
+    }
+    return sum;
+}
+function main() -> int {
+    int<1> x;
+    return g(&x[0], 3, 3) - 11;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
+
+// A struct copy writes every byte of its destination. A pointer loaded from the struct's
+// first field may point into the rest of it, so a load through that pointer must see the
+// copy (it read 1, not 7, at -O2 when the copy's destination first reached the clobber walk).
+TEST_CASE("MemorySSA clobber walk: a struct copy clobbers what a pointer loaded from it points into",
+          "[cfg][memssa]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+struct Node { i64* q; i64 val; i64 a; i64 b; }
+#noinline function h(Node* s, Node* t) -> i64 {
+    i64* q = s.q;
+    const i64 x = q[0];
+    *s = *t;
+    const i64 y = q[0];
+    return x * 100 + y;
+}
+function main() -> int {
+    Node a;
+    a.val = 1;
+    a.q =@ &a.val;
+    Node b;
+    b.val = 7;
+    b.q =@ &a.val;
+    return int(h(&a, &b) - 107);
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
+
 TEST_CASE("DSE: a narrow load inside a pending wider store keeps it", "[cfg][memssa][dse]") {
     Runtime rt;
     auto result = rt.run(R"(

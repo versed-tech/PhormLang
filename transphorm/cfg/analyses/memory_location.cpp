@@ -226,9 +226,15 @@ static bool isNonEscapingLocal(const MemoryLocation& loc, const EscapeInfo* esc)
 // through `x` reaches the pointee -- a distinct object from `y` (the field that
 // holds the pointer). Tight (exact offset) form: sound unless a pointer field
 // points to its own slot (degenerate -- the field is `T*`, its slot is `T**`).
+//
+// `y` must be no wider than that field. A wider access -- a struct copy or zero-fill
+// starting at it -- also covers the bytes after the field, and the pointer may point
+// into those: a list sentinel inside the very struct, an inline buffer beside its
+// pointer.
 static bool isLoadedFromExactly(const MemoryLocation& x, const MemoryLocation& y) {
     return x.loadedFromRoot != NO_REG && x.loadedFromRoot == y.root &&
-           x.loadedFromOffset == y.offset;
+           x.loadedFromOffset == y.offset &&
+           !y.imprecise && y.size != 0 && y.size <= 8;   // 8: a pointer's width
 }
 
 

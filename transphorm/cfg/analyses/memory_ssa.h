@@ -53,6 +53,13 @@ struct MemoryAccess {
     // Use/Def: the touched memory location (wildcard for a clobber-all CALL).
     MemoryLocation loc;
 
+    // A MEM_COPY's Def only: the bytes it WRITES, its destination. Its `loc` stays
+    // wildcard, because the copy also reads its source and one location cannot say both.
+    // The clobber walk asks only what a Def writes, so it steps past a copy whose
+    // destination provably misses the location queried.
+    MemoryLocation writeLoc;
+    bool hasWriteLoc = false;
+
     // Phi only: one incoming access per predecessor, in `block->predecessors`
     // order (each entry is the reaching MemoryAccess on that edge).
     std::vector<MemoryAccess*> phiOperands;

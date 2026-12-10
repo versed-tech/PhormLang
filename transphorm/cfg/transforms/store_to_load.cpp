@@ -7,6 +7,7 @@
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
+#include <transphorm/mem_operand.h>                    // isAggregateMemOp
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>                    // kStlCrossBlock
 
@@ -121,7 +122,13 @@ bool StlRun::blocksForward(CFGBlock* B, int j, const MemoryLocation& want) const
         return mssa.callCanReach(want);
     }
     if (mid.op == Op::ASM_BLOCK) return true;
-    if (!isMemStore(mid.op)) return false;
+    // A struct copy or fill writes memory as a store does: the walk can step past one on
+    // alias()'s word (its destination, MemoryAccess::writeLoc), which this scan does not
+    // take, so it is tested here like a store, by what it writes. Two different frame
+    // slots are also proof enough -- two distinct objects, named in the instruction -- and
+    // a copy between locals is what an inlined struct argument or result leaves behind.
+    const bool aggregate = isAggregateMemOp(mid.op);
+    if (!aggregate && !isMemStore(mid.op)) return false;
     // An intervening store blocks UNLESS it is disjoint from the load by
     // index identity -- same base, same index vreg and scale, ranges that
     // cannot overlap for any value of the index. That test is purely
@@ -137,8 +144,13 @@ bool StlRun::blocksForward(CFGBlock* B, int j, const MemoryLocation& want) const
     // same-base store at another field (the end() sentinel's three stores
     // sit between its first store and the load of it) never blocks.
     const MemoryAccess* midAcc = mssa.accessFor(B, j);
-    if (midAcc && !midAcc->loc.wildcard &&
-        (disjointByIndexIdentity(midAcc->loc, want) || disjointWithinBase(midAcc->loc, want)))
+    const MemoryLocation* written =
+        !midAcc ? nullptr : midAcc->hasWriteLoc ? &midAcc->writeLoc : &midAcc->loc;
+    if (written && !written->wildcard &&
+        (disjointByIndexIdentity(*written, want) || disjointWithinBase(*written, want)))
+        return false;
+    if (aggregate && written && !written->wildcard && written->frameSlot >= 0 &&
+        want.frameSlot >= 0 && written->frameSlot != want.frameSlot)
         return false;
     return true;
 }

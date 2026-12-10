@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>                           // per-invocation trace id (see runAnalysis)
+#include <climits>                          // INT_MAX: walkClobber's no-outer-phi depth
 #include <cstdint>                          // UINT32_MAX: setLocExtent's bound; INT64_MAX
 #include <cstdio>
 #include <set>
@@ -24,6 +25,11 @@
 #include <unordered_map>
 #include <string>
 #include <utility>
+
+Flag kMssaCopyDestination{"mssa-copy-destination", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "MemorySSA: the clobber walk steps past a MEM_COPY whose destination provably misses the location queried. Default ON"};
+Flag kMssaCycleThroughPhi{"mssa-cycle-through-phi", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "MemorySSA: a phi whose operands all reach a phi further up the clobber walk answers with that phi, not itself. Default ON"};
 
 std::vector<DependencyRunner> MemorySSAAnalysis::dependencies() {
     // Dominance gives the IDF + dom tree; Reachability is its prerequisite and
@@ -809,6 +815,10 @@ void MssaBuild::collect() {
                     // arm makes the same call for the same reason: a payload that
                     // both reads and writes falls back to wildcard.
                     acc->loc.wildcard = true;
+                    // What it WRITES is still exact, and that is the only question
+                    // the clobber walk asks of a Def (walkClobber).
+                    acc->writeLoc = accessLoc(in, b, idx, rd, cfg.function, in.imm);
+                    acc->hasWriteLoc = true;
                 }
                 defBlocks.set(b->id);
             } else if (isMemLoad(in.op)) {
@@ -991,8 +1001,11 @@ bool MemorySSAResult::applyHoist(const HoistEdit& e) {
     }
     instrToAccess.swap(rekeyed);
     // An allocation site is a CALL, a Def, so it never moves; it can only shift.
-    for (const auto& up : accesses)
+    for (const auto& up : accesses) {
         if (up->loc.allocSite != kNoAllocSite) up->loc.allocSite = renumber(up->loc.allocSite);
+        if (up->hasWriteLoc && up->writeLoc.allocSite != kNoAllocSite)
+            up->writeLoc.allocSite = renumber(up->writeLoc.allocSite);
+    }
     for (auto& [slot, writers] : sretWriters) {
         std::unordered_set<uint64_t> shifted;
         for (uint64_t w : writers) shifted.insert(renumber(w));
@@ -1024,10 +1037,9 @@ static std::string describeAccessRef(const MemoryAccess* a) {
 }
 
 // One access as the canonical form prints it: its link and its whole location.
-static std::string canonicalAccessLine(const MemorySSAResult& r, const MemoryAccess* a) {
-    const MemoryLocation& L = a->loc;
-    std::string s = describeAccessRef(a) + " <- " + describeAccessRef(a->definingAccess) +
-        " loc{root=" + std::to_string(L.root.num()) + " off=" + std::to_string(L.offset) +
+// Every field of a location, for canonicalAccessLine.
+static std::string canonicalLoc(const MemoryLocation& L) {
+    return "{root=" + std::to_string(L.root.num()) + " off=" + std::to_string(L.offset) +
         " size=" + std::to_string(L.size) + " imp=" + std::to_string(L.imprecise) +
         " wild=" + std::to_string(L.wildcard) + " alloc=" + std::to_string(L.allocSite) +
         " from=" + std::to_string(L.loadedFromRoot.num()) + "+" + std::to_string(L.loadedFromOffset) +
@@ -1035,6 +1047,12 @@ static std::string canonicalAccessLine(const MemorySSAResult& r, const MemoryAcc
         " idx=" + std::to_string(L.index.num()) + "*" +
         std::to_string(L.indexScale) + "/" + std::to_string(L.indexExtSig) +
         " slot=" + std::to_string(L.frameSlot) + "}";
+}
+
+static std::string canonicalAccessLine(const MemorySSAResult& r, const MemoryAccess* a) {
+    std::string s = describeAccessRef(a) + " <- " + describeAccessRef(a->definingAccess) +
+        " loc" + canonicalLoc(a->loc);
+    if (a->hasWriteLoc) s += " write" + canonicalLoc(a->writeLoc);
     for (const MemoryAccess* op : a->phiOperands) s += " op=" + describeAccessRef(op);
     if (a->kind == MemoryAccessKind::Def || a->kind == MemoryAccessKind::Use) {
         if (r.accessFor(a->block, a->instrIndex) != a) s += " NOT-INDEXED";
@@ -1144,7 +1162,7 @@ void verifyMemorySSAAgainstRebuild(CFG& cfg, AnalysisManager& am, const MemorySS
         (i < got.size() ? got[i] : std::string("<end>")) + "'");
 }
 
-// Phi-aware upward clobber walk (LLVM MemorySSA's ClobberWalker). `visiting`
+// Phi-aware upward clobber walk (LLVM MemorySSA's ClobberWalker). `ClobberWalk::depth`
 // holds the MemoryPhis currently on the recursion stack so a loop back-edge
 // that walks back to a phi is recognised and treated as a no-new-clobber self
 // reference (the optimistic loop assumption).
@@ -1359,21 +1377,58 @@ static std::string mssaAccessStr(const MemoryAccess* a) {
 // than merely deep. Each NoAlias answer makes the loop CONTINUE past an access, so the
 // more precise `alias()` becomes the further every query walks -- and a memory phi
 // re-walks each of its operands independently, so a diamond is re-explored once per
-// path through it. `visiting` stops infinite cycles; it does nothing about repeated
+// path through it. The stack (`depth`) stops infinite cycles; it does nothing about repeated
 // work (under the pointer-vs-local rule one `walkoset` compile takes 19.9 million
 // clobber steps without it, and does not finish).
 //
 // Keyed by access alone, which is sound because `loc` is fixed for the whole of one
 // `clobberFor` query -- the map is created there and dies with it. This is what LLVM's
 // ClobberWalker caches for the same reason.
+//
+// AN ANSWER CAN HOLD ONLY WHILE A PHI IS ON THE STACK. A phi that skipped an operand
+// because it cycled to a phi still being walked answered on the assumption that the
+// cycle adds no clobber of its own -- true inside that phi's walk, not after it. Cached
+// past it, the answer reaches a phi walked later and is read as a real clobber: two loads
+// either side of a store in an inner loop resolve alike and load CSE merges them. So each
+// answer carries `deps`, the depths of every stack phi it relied on, and is dropped when
+// the DEEPEST of them leaves the stack -- the first to go, since all of them are on the
+// stack together. Dropping it any later lets it outlive a phi it relied on; any earlier
+// throws away an answer still good, and a phi reached from two parents is then re-walked
+// once per path, exponential in a run of nested ifs.
+struct ClobberWalk {
+    struct Memo { MemoryAccess* answer; std::vector<int> deps; };
+    std::unordered_map<MemoryAccess*, int> depth;            // phis on the stack
+    std::unordered_map<MemoryAccess*, Memo> memo;
+    std::vector<std::vector<MemoryAccess*>> dependents;      // [d]: dropped when depth d pops
+};
+
+// `deps` is set to the depths of the stack phis the answer relied on, ascending (empty
+// when it relies on none).
 static MemoryAccess* walkClobber(MemoryAccess* start, const MemoryLocation& loc,
                                  const EscapeInfo* esc,
                                  const MemorySSAResult* res,
-                                 std::unordered_set<MemoryAccess*>& visiting,
-                                 std::unordered_map<MemoryAccess*, MemoryAccess*>& memo) {
+                                 ClobberWalk& walk, std::vector<int>& deps) {
+    deps.clear();
     MemoryAccess* cur = start;
     // Skip Defs that provably don't alias `loc`; stop at the first that may.
+    static const bool copyDestination = kMssaCopyDestination.asBool();
     for (int guard = 0; cur && cur->kind == MemoryAccessKind::Def && guard < 1000000; ++guard) {
+        // A COPY CLOBBERS ONLY ITS DESTINATION. Its `loc` is wildcard because it also reads
+        // its source, but reading changes nothing a later load sees. Without this a struct
+        // copy between two locals -- an inlined callee's struct argument or result --
+        // stops every walk through it, and LICM leaves an Array's data pointer in a loop
+        // that calls one (`y[i] = exp(x[i])`), which the loop vectorizer then declines.
+        // Only a NoAlias answer steps past it: any other stops here as before, so a
+        // consumer reading the clobber's instruction never meets a copy it did not before.
+        if (copyDestination && cur->hasWriteLoc &&
+            alias(loc, cur->writeLoc, esc) == AliasResult::NoAlias) {
+            CFG_DEBUG_PRINT("MSSA-clobber",
+                            "  walk past a copy whose destination {%s} misses it: %s\n",
+                            describeMemoryLocation(cur->writeLoc).c_str(),
+                            mssaAccessStr(cur).c_str());
+            cur = cur->definingAccess;
+            continue;
+        }
         if (alias(loc, cur->loc, esc) != AliasResult::NoAlias) {
             // A WILDCARD CALL IS NOT AUTOMATICALLY A CLOBBER. `alias()` answers
             // MayAlias for any wildcard, but a callee cannot NAME a frame slot
@@ -1418,16 +1473,25 @@ static MemoryAccess* walkClobber(MemoryAccess* start, const MemoryLocation& loc,
     // Phi: transparent iff every non-back-edge operand resolves to the same
     // clobber; disagreement makes the phi itself the clobber (the merge is where
     // the memory state becomes ambiguous).
-    if (visiting.count(cur)) return cur;                          // cycle -> self reference
+    {
+        auto on = walk.depth.find(cur);                          // cycle -> self reference
+        if (on != walk.depth.end()) { deps.push_back(on->second); return cur; }
+    }
     // ALREADY RESOLVED IN THIS QUERY. Checked here rather than at function entry
     // because only the phi case recurses, and a cached answer must not pre-empt the
     // cycle test above -- a phi on the stack has no answer yet, it has a placeholder.
     {
-        auto m = memo.find(cur);
-        if (m != memo.end()) return m->second;
+        auto m = walk.memo.find(cur);
+        if (m != walk.memo.end()) { deps = m->second.deps; return m->second.answer; }
     }
-    visiting.insert(cur);
+    const int d = static_cast<int>(walk.depth.size());
+    walk.depth.emplace(cur, d);
+    if (walk.dependents.size() <= static_cast<size_t>(d)) walk.dependents.resize(d + 1);
     MemoryAccess* agreed = nullptr;
+    MemoryAccess* cycleOuter = nullptr;   // the outermost stack phi an operand cycled to
+    int outerDepth = INT_MAX;
+    std::vector<int> relied;              // depths of the stack phis this answer relies on
+    std::vector<int> opDeps;
     bool disagree = false;
     // WHAT EACH EDGE RESOLVED TO, not merely that they differed. "operands disagree"
     // names the merge and not the dissenting edge, and the fix is always on the edge:
@@ -1446,7 +1510,9 @@ static MemoryAccess* walkClobber(MemoryAccess* start, const MemoryLocation& loc,
             if (traceOn) why += "\n      operand " + std::to_string(i) + " -> <unfilled>";
             break;
         }
-        MemoryAccess* c = walkClobber(op, loc, esc, res, visiting, memo);
+        MemoryAccess* c = walkClobber(op, loc, esc, res, walk, opDeps);
+        for (int od : opDeps)
+            if (od < d) relied.push_back(od);                    // this phi itself is no dependency
         // A CYCLE MEMBER IS NOT A CLOBBER, AND `c == cur` IS TOO NARROW A TEST FOR
         // THAT. A phi still on the walk stack was reached by going round the loop, so
         // it carries no clobber of its own -- the real clobbers on that path are the
@@ -1461,16 +1527,26 @@ static MemoryAccess* walkClobber(MemoryAccess* start, const MemoryLocation& loc,
         // unclobbered in a cycle when every operand resolves either to one agreed Def
         // or to the cycle itself.
         static const bool cyclePhi = kMssaCyclePhi.asBool();
-        const bool cycleRef = (c == cur) || (cyclePhi && c && visiting.count(c) != 0);
+        const auto onStack = c ? walk.depth.find(c) : walk.depth.end();
+        const bool cycleRef = (c == cur) || (cyclePhi && onStack != walk.depth.end());
         if (traceOn) {
             why += "\n      operand " + std::to_string(i) + " -> " +
                    (cycleRef ? "<cycle: " + mssaAccessStr(c) + ">" : mssaAccessStr(c));
         }
-        if (cycleRef) continue;                                  // cycle member -> no info
+        if (cycleRef) {                                          // cycle member -> no info
+            if (c != cur) {
+                relied.push_back(onStack->second);
+                if (onStack->second < outerDepth) { cycleOuter = c; outerDepth = onStack->second; }
+            }
+            continue;
+        }
         if (!agreed) agreed = c;
         else if (agreed != c) { disagree = true; break; }
     }
-    visiting.erase(cur);
+    walk.depth.erase(cur);
+    // Answers that relied on this phi being on the stack no longer hold.
+    for (MemoryAccess* k : walk.dependents[d]) walk.memo.erase(k);
+    walk.dependents[d].clear();
     if (disagree) {
         // The merge itself is the clobber, which reads to a consumer exactly like an
         // aliasing store and is a different problem: the operands disagreed, so the
@@ -1479,11 +1555,30 @@ static MemoryAccess* walkClobber(MemoryAccess* start, const MemoryLocation& loc,
                         "  STOP %s <- phi operands disagree (%zu operands)%s\n",
                         mssaAccessStr(cur).c_str(), cur->phiOperands.size(),
                         why.c_str());
-        memo.emplace(cur, cur);
+        // A phi answering itself stops every consumer, whatever is on the stack.
+        walk.memo.emplace(cur, ClobberWalk::Memo{cur, {}});
         return cur;
     }
-    MemoryAccess* answer = agreed ? agreed : cur;                // transparent (or all self-ref)
-    memo.emplace(cur, answer);
+    // EVERY OPERAND WENT ROUND TO A PHI STILL BEING WALKED: this phi's state, for this
+    // location, is the outermost such phi's, so it answers with that phi, which sees it as
+    // the cycle it is. Answering with itself, as an all-self-reference phi does, hands its
+    // caller a phi no longer on the stack, a distinct clobber: a loop's header phi then
+    // "disagrees" with its entry edge (the merge inside an inlined `exp` call, where both
+    // arms return to the header) and no load in the loop hoists. The answer names a stack
+    // phi, so it holds only while that phi is there (`deps`, above).
+    static const bool cycleThroughPhi = kMssaCycleThroughPhi.asBool();
+    MemoryAccess* answer = agreed ? agreed
+                         : (cycleThroughPhi && cycleOuter) ? cycleOuter
+                         : cur;                                  // transparent (or all self-ref)
+    // A phi answering itself relies on nothing (it stops every consumer, whatever is on
+    // the stack).
+    if (answer != cur) {
+        std::sort(relied.begin(), relied.end());
+        relied.erase(std::unique(relied.begin(), relied.end()), relied.end());
+        deps = relied;
+    }
+    walk.memo.emplace(cur, ClobberWalk::Memo{answer, deps});
+    if (!deps.empty()) walk.dependents[deps.back()].push_back(cur);   // the deepest
     return answer;
 }
 
@@ -1498,12 +1593,11 @@ MemoryAccess* MemorySSAResult::clobberFor(const MemoryAccess* use) const {
     CFG_DEBUG_PRINT("MSSA-clobber", "clobberFor %s from %s\n",
                     describeMemoryLocation(use->loc).c_str(),
                     mssaAccessStr(use).c_str());
-    std::unordered_set<MemoryAccess*> visiting;
     // Created per query and discarded with it, which is what makes keying the memo by
     // access alone sound: `use->loc` is constant for the whole walk below.
-    std::unordered_map<MemoryAccess*, MemoryAccess*> memo;
-    MemoryAccess* res = walkClobber(use->definingAccess, use->loc, &escInfo, this,
-                                    visiting, memo);
+    ClobberWalk walk;
+    std::vector<int> deps;
+    MemoryAccess* res = walkClobber(use->definingAccess, use->loc, &escInfo, this, walk, deps);
     CFG_DEBUG_PRINT("MSSA-clobber", "  -> %s\n", mssaAccessStr(res).c_str());
     return res;
 }

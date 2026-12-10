@@ -887,6 +887,54 @@ TEST_CASE("LoopVec M4: an outer loop widened across its IV computes what the sca
     CHECK(lastDeclined);
 }
 
+// A map loop over two Arrays calling `exp` or `log`, each inlined. The loop reads each Array's
+// data pointer from its header, which LICM must hoist for the loop to widen: the inlined body's
+// struct copies between locals (its ExpParts argument and result) clobber nothing but their own
+// slots, and the memory phi where its fast and slow paths merge, both arms coming back round to
+// the loop header, is the header's own state. Each stopped the clobber walk until 2026-12-10, and
+// the loop stayed scalar.
+static const char* kVecArrayMathSrc = R"(
+    import array;
+    import math;
+    import memory;
+    #noinline function exp_all(const double[] x, double[] y) -> void {
+        for 0..len(x) : i { y[i] = exp(x[i]); }
+    }
+    #noinline function log_all(const double[] x, double[] y) -> void {
+        for 0..len(x) : i { y[i] = log(x[i]); }
+    }
+    function main() -> int {
+        double[] x;
+        double[] e;
+        double[] l;
+        for 0..1003 : i {
+            push(x, i / 7.0 - 60.0);
+            push(e, 0.0);
+            push(l, 0.0);
+        }
+        exp_all(x, e);
+        for 0..len(x) : i { x[i] = e[i] + 0.5; }
+        log_all(x, l);
+        u64 h = 1469598103934665603;
+        for 0..len(x) : i {
+            h = (h ^ bit_cast<u64>(e[i])) * 1099511628211;
+            h = (h ^ bit_cast<u64>(l[i])) * 1099511628211;
+        }
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: a loop over Arrays calling exp or log widens and computes what the scalar loop does",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kVecArrayMathSrc, 63570325);
+    if (!vecVerdictsApply()) return;
+    for (const char* fn : {"exp_all@", "log_all@"}) {
+        const LoopVecReport r = reportFor(reports, fn);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    }
+}
+
 // A nest whose access is contiguous along the inner loop and strided along the outer one --
 // a transpose, trsm's copies of B into row-major scratch and back. The outer loop widens, the
 // strided access moves as whole vectors transposed in registers, K in chunks of VF and a
