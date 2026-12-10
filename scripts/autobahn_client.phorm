@@ -50,7 +50,9 @@ function _parse_int(string s) -> int {
 // range. The PMD flag is left off here: /getCaseCount is a one-Text-
 // frame protocol query and compression isn't useful.
 function get_case_count() -> int {
-    WsClient c;
+    // Constructed: `WsClient c;` only zero-fills it, leaving its parser in server mode, which
+    // then refuses the suite's (correctly unmasked) frames as "an unmasked frame from the client".
+    WsClient c = WsClient();
     WsClientConfig cfg;
     auto res = ws_client_connect(&c, HOST, PORT, "/getCaseCount", cfg);
     if (res.tag == WsClientResult::error) {
@@ -73,7 +75,7 @@ function get_case_count() -> int {
 // the extension is supported.
 function run_case(int case_num) -> void {
     string path = `/runCase?case={case_num}&agent={AGENT}`;
-    WsClient c;
+    WsClient c = WsClient();
     WsClientConfig cfg;
     cfg.pmd_enabled = true;
     auto res = ws_client_connect(&c, HOST, PORT, path, cfg);
@@ -114,7 +116,7 @@ function run_case(int case_num) -> void {
 // once at the end so the HTML index references every case we ran.
 function update_reports() -> void {
     string path = `/updateReports?agent={AGENT}`;
-    WsClient c;
+    WsClient c = WsClient();
     WsClientConfig cfg;
     auto res = ws_client_connect(&c, HOST, PORT, path, cfg);
     if (res.tag == WsClientResult::error) {

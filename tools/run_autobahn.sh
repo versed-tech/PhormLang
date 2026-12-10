@@ -49,7 +49,9 @@ export PHORM_MODULES_PATH="$ROOT/scripts/modules"
 # suite's per-case budget.
 export PHORM_JIT=1
 # As the invoking user, so the report is not root's.
-DOCKER=(docker run --rm --network host --user "$(id -u):$(id -g)"
+# PYTHONUNBUFFERED: without a terminal the suite's output is buffered, and a container that is
+# stopped or fails leaves nothing in its log.
+DOCKER=(docker run --rm --network host --user "$(id -u):$(id -g)" -e PYTHONUNBUFFERED=1
         -v "$REPORT:/reports"
         -v "$ROOT/tools/fuzzing.py:/opt/pypy/site-packages/autobahntestsuite/fuzzing.py:ro")
 
