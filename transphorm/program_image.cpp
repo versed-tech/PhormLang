@@ -1,5 +1,6 @@
 #include <transphorm/program_image.h>
 
+#include <platphorm/flag_registry.h>   // Flag: perf-map
 #include <platphorm/image_run.h>
 
 #include <transphorm/callable_registry.h>   // resolveCallName: a function-pointer global's target
@@ -9,9 +10,50 @@
 #include <transphorm/type_registry.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>   // getpid: the perf map's file name
+#endif
+
+static Flag kPerfMap{"perf-map", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
+                     "Linux: write /tmp/perf-<pid>.map, so perf names the JIT's functions"};
+
+// THE PERF MAP: one "START SIZE NAME" line (hex, no 0x) per JIT function, in the file perf
+// looks for beside a process's anonymous executable memory. Without it a profile of JIT code
+// is one block of unnamed addresses. Written from ImageSymbols::add, the one place every JIT
+// function is named (crash reports read the same ranges), and flushed per line, so a server
+// killed mid-run still leaves a complete map.
+static void perfMapAdd(uintptr_t start, size_t size, const std::string& name) {
+    static const bool on = kPerfMap.asBool();
+    if (!on) return;
+#ifdef _WIN32
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "perf-map: perf maps are a Linux convention; nothing written on Windows\n");
+    }
+    (void)start; (void)size; (void)name;
+#else
+    static std::mutex m;
+    static FILE* f = [] {
+        char path[64];
+        std::snprintf(path, sizeof(path), "/tmp/perf-%d.map", static_cast<int>(getpid()));
+        FILE* out = std::fopen(path, "w");
+        if (!out) std::fprintf(stderr, "perf-map: cannot write %s\n", path);
+        return out;
+    }();
+    if (!f) return;
+    std::lock_guard<std::mutex> lk(m);
+    std::fprintf(f, "%llx %zx %s\n", static_cast<unsigned long long>(start), size, name.c_str());
+    std::fflush(f);
+#endif
+}
 
 // The images alive in this process. A program can compile and run another while its own image
 // is live, so the lookup searches all of them rather than one "current" image.
@@ -35,7 +77,9 @@ ImageSymbols::~ImageSymbols() {
 void ImageSymbols::add(const void* code, size_t size, const char* name) {
     std::lock_guard<std::mutex> lk(mutex_);
     auto start = reinterpret_cast<uintptr_t>(code);
-    ranges_[start] = Range{start + size, std::string(name ? name : "")};
+    Range& r = ranges_[start];
+    r = Range{start + size, std::string(name ? name : "")};
+    perfMapAdd(start, size, r.name);
 }
 
 // try_lock, not lock: the lookup runs inside the crash handler, where the crashing thread may
