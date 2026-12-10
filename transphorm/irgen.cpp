@@ -7000,6 +7000,15 @@ size_t IRGen::countLocalDeclarations(const Node& node, ISymbol name) {
     return n;
 }
 
+bool IRGen::declaredInLoopBody(const Node& node, ISymbol name, bool inLoop) {
+    if (node.kind == NodeKind::LAMBDA || node.kind == NodeKind::CLOSURE || node.kind == NodeKind::COROUTINE_LITERAL) return false;
+    if (inLoop && node.kind == NodeKind::VAR_DECL && node.varDecl.name == name) return true;
+    const Node* body = node.loopBody();
+    bool found = false;
+    node.forEachChild([&](const Node& c) { found = found || declaredInLoopBody(c, name, inLoop || &c == body); });
+    return found;
+}
+
 // THE local every `return` in `body` hands back, or an empty symbol when there
 // isn't one. That is the whole NRVO question apart from the types: if every return
 // names the same local, and it is neither a parameter (caller-owned) nor a global
@@ -7045,6 +7054,10 @@ ISymbol IRGen::singleReturnedLocal(const Node& body, const std::vector<ISymbol>&
     // there on each iteration and never dropped. The name says which local is returned only when
     // exactly one is declared.
     if (countLocalDeclarations(body, candidate) != 1) return ISymbol();
+    // Declared in a loop's body, it is built at the destination on every iteration, over the last
+    // one's value, which nothing drops: `while (true) { T t = f(); if (ok(t)) { return t; } }`
+    // leaked every `t` but the one returned.
+    if (declaredInLoopBody(body, candidate, false)) return ISymbol();
 
     return candidate;
 }
