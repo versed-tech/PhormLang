@@ -1,5 +1,5 @@
 // =============================================================================
-// http_compare.phorm -- Phorm's web stack raced against Node, Flask and FastAPI.
+// http_compare.phorm -- Phorm's web stack raced against Rust, Node, Flask, FastAPI and nginx.
 //
 // Same routes, same response bodies, one load generator, hardened the way
 // bench/native.phorm is hardened: powercfg clock pin, affinity mask on every
@@ -32,8 +32,13 @@
 //   phorm bench/http/http_compare.phorm [--servers a,b] [--rounds N]
 //        [--requests N] [--concurrency N] [--keepalive 0|1] [--affinity HEX]
 //
-// Requires on PATH / installed: node, python with flask + fastapi + uvicorn.
+// Requires on PATH / installed: node, python with flask + fastapi + uvicorn, cargo, nginx.
 // A server that fails to start is reported and skipped, not silently zero.
+//
+// nginx serves the three bodies with `return 200`, from a config this driver writes under
+// trace/http_compare_nginx (pid file, logs and temp directories there too, so it runs as the
+// user with no system configuration). It is a static-response ceiling, not an application
+// server: it parses the request and answers, which is what each route here does.
 // =============================================================================
 
 import io;
@@ -47,6 +52,7 @@ import oset;
 import args;
 import pipeline;
 import httpload;
+import fs;          // nginx's config, written under trace/
 
 string ROOT;
 string PHORM_EXE;
@@ -91,7 +97,42 @@ function Endpoint(string tag, string path) -> Endpoint {
 }
 
 function rust_exe(string name) -> string {
+#if (PLATFORM == "Windows")
     return ROOT + "/bench/http/rust_servers/target/release/" + name + ".exe";
+#else
+    return ROOT + "/bench/http/rust_servers/target/release/" + name;
+#endif
+}
+
+// nginx's config for the three routes, with `workers` worker processes, written to
+// trace/http_compare_nginx; that directory, the prefix nginx runs in. The bodies and content
+// types are node_bench_mw.js's, byte for byte.
+function nginx_prefix(int port, int workers) -> string {
+    const string dir = ROOT + "/trace/http_compare_nginx";
+    must(mkdir(dir));
+    string conf;
+    conf << "worker_processes " << workers << ";\n"
+         << "daemon off;\n"
+         << "pid " << dir << "/nginx.pid;\n"
+         << "error_log " << dir << "/error.log crit;\n"
+         << "events { worker_connections 4096; }\n"
+         << "http {\n"
+         << "    access_log off;\n"
+         << "    keepalive_requests 1000000;\n"
+         << "    client_body_temp_path " << dir << "/body;\n"
+         << "    proxy_temp_path " << dir << "/proxy;\n"
+         << "    fastcgi_temp_path " << dir << "/fastcgi;\n"
+         << "    uwsgi_temp_path " << dir << "/uwsgi;\n"
+         << "    scgi_temp_path " << dir << "/scgi;\n"
+         << "    server {\n"
+         << "        listen 127.0.0.1:" << port << ";\n"
+         << "        location = / { default_type text/html; return 200 '<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>'; }\n"
+         << "        location = /hello { default_type text/plain; return 200 'Hello, $arg_name!'; }\n"
+         << "        location = /api/users { default_type application/json; return 200 '[\"alice\",\"bob\",\"charlie\"]'; }\n"
+         << "    }\n"
+         << "}\n";
+    must(write_text(dir + "/nginx.conf", conf));
+    return dir;
 }
 
 // cargo build --release, mirroring bench/actor_vs_tokio.phorm.
@@ -166,6 +207,10 @@ function build_servers(string python_exe, int workers) -> ServerSpec[] {
     string[] fastapi_args = [ROOT + "/bench/http/fastapi_bench_server.py", "9103", to_string(workers)];
     push(all, ServerSpec("fastapi", python_exe, fastapi_args, 9103, false));
 
+    const string nginx_dir = nginx_prefix(9108, workers);
+    string[] nginx_args = ["-p", nginx_dir, "-c", nginx_dir + "/nginx.conf", "-e", nginx_dir + "/error.log"];
+    push(all, ServerSpec("nginx", "nginx", nginx_args, 9108, false));
+
     return all;
 }
 
@@ -207,7 +252,7 @@ function main(int argc, char** argv) -> int {
     push(specs, with_default(str_opt("affinity", char(0),
         "CPU affinity mask (hex) for server children; 0 = inherit"), "0"));
     push(specs, str_opt("servers", char(0),
-        "comma-separated subset of: phorm,rust-std,rust-tokio,node,flask,fastapi (default all)"));
+        "comma-separated subset of: phorm,phorm-min,phorm-min-thr,rust-std,rust-tokio,node,flask,fastapi,nginx (default all)"));
     push(specs, with_default(int_opt("workers", char(0),
         "server threads where the stack has a knob: PHORM_WORKERS and tokio worker_threads (default = concurrency)"), "0"));
     push(specs, flag("skip-build", char(0),
@@ -269,7 +314,10 @@ function main(int argc, char** argv) -> int {
     string host = "127.0.0.1";
 
     string saved = powercfg_pin(parse_hex_u64(mask_hex));
-    print(`[http_compare] clock pinned, affinity={mask_hex}, rounds={rounds}, servers={int(len(servers))}`);
+    // Said from what the pin did, not assumed: off Windows it caps the clock only with its helper,
+    // and reads the frequencies back before it says so.
+    const string clock = turbo_uncapped() ? "NOT capped (turbo free)" : "capped";
+    print(`[http_compare] clock {clock}, affinity={mask_hex}, rounds={rounds}, servers={int(len(servers))}`);
     print(`[http_compare] {requests} requests/endpoint, concurrency {concurrency}, keepalive={keepalive}`);
 
     umap<string, double[]> data;
@@ -287,9 +335,11 @@ function main(int argc, char** argv) -> int {
             }
             Process proc = pr.ok;
 
-            // uvicorn and flask take a moment to bind; give them a real window
-            // rather than declaring a slow starter dead.
-            if (!wait_for_server(host, spec.port, 15000)) {
+            // uvicorn and flask take a moment to bind, and a Phorm server's first start compiles
+            // it and its modules (server_demo cold: 11 s on beast's 8 server threads, which a
+            // 15 s window missed); give them a real window rather than declaring a slow starter
+            // dead. Only a server that never binds pays all of it.
+            if (!wait_for_server(host, spec.port, 120000)) {
                 print(`[http_compare]   {spec.label}: never accepted on port {spec.port}`);
                 kill(&proc);
                 continue;
