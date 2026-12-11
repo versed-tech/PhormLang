@@ -5,9 +5,8 @@
 // Coverage for the multiplex primitive `_actor_select_read` /
 // `io_select`. Each test exercises one of the four event sources (Bytes /
 // Message / Timeout / Error). The race-coverage tests at the bottom
-// hammer cancel-then-resubmit cycles to exercise the WaitSet generation
-// counter — a stale completion from a cancelled op must not write into
-// the next op's result slot.
+// hammer withdraw-then-resubmit cycles -- a completion from an op the actor
+// gave up on must not write into the next op's result slot.
 //
 // Timing rationale: we deliberately do NOT sleep_ms() to "give the
 // actor time to park" before main acts. Two facts make sleeps
@@ -28,8 +27,6 @@
 // semantics each branch validates.
 // ============================================================================
 
-#include <platphorm/actor_runtime.h>   // nextIoGenerationToken (WaitSet token invariant)
-#include <platphorm/io_backend.h>      // IoBackend::cancelOp / nextOpId contract
 #include <platphorm/runtime_helpers.h>
 
 #include <transphorm/phorm_runtime.h>  // Runtime (OutputCapture for the warning-text checks is in tools.h)
@@ -37,7 +34,6 @@
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
 
-#include <set>
 
 // Substitutes a freshly allocated __PORT__ before running. Every case here
 // binds a listener, and TCP ports are host-global -- a second conphorm (another
@@ -125,10 +121,9 @@ TEST_CASE("io_select: Message branch — mailbox send during park", "[actor][sel
 }
 
 // Timeout: nobody writes, nobody sends; the 30ms idle deadline expires
-// while the actor is parked. processExpiredTimers cancels the in-flight
-// read and notifyActor(Timer) wakes the actor. The cancellation
-// completion drains separately and is OR'd into readyMask — the
-// resume path's IoComplete+Timer combo correctly surfaces as Timeout.
+// while the actor is parked. processExpiredTimers wakes it with Timer, and
+// the actor withdraws its own read (Windows: cancels it and waits for the
+// aborted completion) -- Timer, or IoComplete+Timer, surfaces as Timeout.
 TEST_CASE("io_select: Timeout branch - idle deadline expiry", "[actor][select]") {
     // No write, no send -- main lets the 30ms idle fire.
     requireSelectReturns(selectServerProgram("        int g_result = -99;", "g_result = -1; ", R"(
@@ -141,6 +136,43 @@ TEST_CASE("io_select: Timeout branch - idle deadline expiry", "[actor][select]")
 // socket") without invoking the runtime primitive. Mostly a wrapper
 // sanity check; the wrapper is the user's first line of defense before
 // the runtime call.
+// A reader killed while its read is still with the backend. The read holds a reference on its
+// actor, so the actor -- and the stack the read's buffer is on -- is reclaimed only after the read
+// is withdrawn (Linux: unqueued) or cancelled and its completion waited for (Windows). Bytes that
+// arrive after the kill then land in nothing freed. Before, kill freed the stack under a pending
+// WSARecv, and the late bytes were written into it.
+TEST_CASE("io: an actor killed in a pending read is reclaimed after its read", "[actor][select]") {
+    requireSelectReturns(R"(
+        import io;
+
+        actor reader(int sock) receives int {
+            Socket s = Socket::handle(sock);
+            u8<256> buf;
+            SocketRW r = io_read(s, &buf[0], 256);
+        }
+
+        function main() -> int {
+            Socket l = listen_on("127.0.0.1", __PORT__);
+            if (l.tag == Socket::error) { return 91; }
+            Socket c = connect("127.0.0.1", __PORT__);
+            if (c.tag == Socket::error) { return 92; }
+            Socket srv = accept(l);
+            if (srv.tag == Socket::error) { return 93; }
+            actor<reader>* a = spawn(reader, srv.handle);
+            sleep_ms(20);   // the reader parks in its read
+            kill(a);
+            wait_for_actor(a, 5000);
+            string msg = "late bytes for a dead reader";
+            io_write(c, u8*(data(msg)), len(msg));
+            sleep_ms(50);   // a read still writing into a freed stack would land now
+            close_socket(c);
+            close_socket(srv);
+            close_socket(l);
+            return actor_exit_reason(a) == ExitReason::Killed ? 1 : 2;
+        }
+    )", 1);
+}
+
 TEST_CASE("io_select: Error branch — invalid Socket short-circuit", "[actor][select]") {
     requireSelectReturns(R"(
         import io;
@@ -162,29 +194,27 @@ TEST_CASE("io_select: Error branch — invalid Socket short-circuit", "[actor][s
 }
 
 // ============================================================================
-// Generation-counter regression
+// Withdraw-then-resubmit regression
 // ============================================================================
 //
-// Stress the cancel-then-resubmit loop. Each iteration:
+// Stress the withdraw-then-resubmit loop. Each iteration:
 //   1. Server enters select with 2s idle, a real connected client, no data.
 //   2. Main sends a mailbox message; eager-probe-or-wake returns Message.
-//   3. Cancel-on-Message cancels any pending read.
+//   3. The server withdraws its own pending read (Windows: cancels it and waits
+//      for its completion).
 //   4. Server calls receive(), then loops back into select.
-// Without the generation counter, the cancelled
-// read's late IOCP completion would race the next iteration's setWaiting,
-// potentially overwriting the new IO's wait.ioResult or firing a spurious
-// IoComplete bit. With the gen-guard, late completions are discarded
-// silently when their captured opGen no longer matches the actor's
-// current ioGeneration.
+// A withdrawn read whose completion still arrived after the next iteration's
+// arm would overwrite the new wait's ioResult or fire a spurious IoComplete.
+// The owner waiting for every op it gives up on is what rules that out.
 //
 // The test passes if the loop completes the configured iteration count
 // AND each iteration's receive() consumes its expected message — a
 // mismatched message would indicate cross-iteration contamination
 // from a stale wake.
-TEST_CASE("io_select: cancel-then-resubmit cycle (generation-counter regression)",
+TEST_CASE("io_select: cancel-then-resubmit cycle (withdraw regression)",
           "[actor][select][race]") {
-    // Main bursts all 50 messages back-to-back: per-iteration cancellation completions race
-    // with the next send/receive cycle exactly the way the gen-guard is designed to handle.
+    // Main bursts all 50 messages back-to-back: per-iteration withdrawals race with the next
+    // send/receive cycle.
     // A Timer, Bytes or Error result breaks the server out, so the test exits with a clear
     // non-50 iteration count rather than hanging. The pass condition is encoded as
     // 1000*iters - mismatches: 50 iters, 0 mismatches -> 50000.
@@ -212,55 +242,11 @@ TEST_CASE("io_select: cancel-then-resubmit cycle (generation-counter regression)
             })", "g_iters_done * 1000 - g_mismatch"), 50000);
 }
 
-// A cancellation ID must be safe to pass after its op has drained. That is not
-// a nicety: the timer thread snapshots wait.pendingIoOp under timerMutex_ and
-// cancels AFTER releasing it, so the op can complete in between -- and the
-// caller cannot detect that window, since holding a cancel token at all implies
-// believing the op is still in flight.
-//
-// A recycled identity (the OVERLAPPED address on Windows, the raw fd on Linux)
-// would let a late cancel abort whichever op inherited that address or fd. IDs
-// are never reused, so a stale one can only ever miss.
-TEST_CASE("cancelOp on a retired ID is a clean miss", "[actor][select]") {
-    IoBackend::ensureInitialized();
-    // Never-issued IDs: nothing to hit.
-    REQUIRE_FALSE(IoBackend::cancelOp(0));
-    REQUIRE_FALSE(IoBackend::cancelOp(~uint64_t(0)));
-    // An ID drawn but never attached to an op -- the shape of a token whose op
-    // has already drained and been retired from the cancel index.
-    REQUIRE_FALSE(IoBackend::cancelOp(IoBackend::nextOpId()));
-}
-
-// The WaitSet generation token must be unique across the whole PROCESS, not
-// merely monotonic within one actor. This is a unit-level guard because the
-// failure it prevents cannot be provoked on demand: it needs a dead actor's
-// abort to arrive after its RuntimeActor address has been recycled by a live
-// actor whose own first op is in flight.
-//
-// With a per-actor counter, `fetch_add` on a zero-initialised field gives EVERY
-// actor's first submit token 1. A stale completion holding token 1 then matches
-// the new actor's current token 1, passes the guard, and writes the dead
-// socket's ERROR_OPERATION_ABORTED (-995) into the live actor's WaitSet --
-// surfacing as SelectResult::Error on an idle select, with no Timer bit and the
-// deadline still live. Uniqueness by construction is what makes that
-// unrepresentable, so the invariant is what gets asserted.
-TEST_CASE("io generation tokens are globally unique", "[actor][select]") {
-    std::set<uint64_t> seen;
-    for (int i = 0; i < 10000; ++i) {
-        uint64_t token = nextIoGenerationToken();
-        // 0 is reserved for "no op in flight" -- a zero-initialised WaitSet
-        // must never compare equal to a real op's token.
-        REQUIRE(token != 0u);
-        REQUIRE(seen.insert(token).second);
-    }
-}
-
 // Variant: alternates Message and Timeout iterations to stress both
-// cancel paths (cancel-on-Message AND timer-cancellation-on-deadline)
-// in the same actor lifetime. Each kind of cancellation has its own
-// path through processExpiredTimers / select's resume code; a
-// gen-guard regression that only affected one of them would slip
-// through the prior test.
+// withdrawal causes (a message AND the deadline) in the same actor
+// lifetime. Each reaches the withdrawal through its own wake source; a
+// regression that only affected one of them would slip through the prior
+// test.
 //
 // Strategy without sleeps: spawn a separate "ticker" actor whose only
 // job is to send a message every other iteration, paced by mailbox
@@ -351,26 +337,21 @@ TEST_CASE("io_select: alternating Message/Timeout iterations",
                  + (g_odd_iter + 1) * 100000)"), 505);
 }
 
-// Sustained idle-timeout loop. Every iteration is one timer-fire + cancelOp +
+// Sustained idle-timeout loop. Every iteration is one timer-fire + withdrawal +
 // re-arm cycle, driven 100 times per run, and three hazards live in that cycle:
 //
 //   1. A wake is advisory -- the source publishes its bit into readyMask and
-//      claims the wake as two steps, and the timer path puts a cancelOp between
-//      them. That cancel's abort completion is itself a wake route, so the actor
-//      can decode Timeout, re-arm, and re-park before the timer's own wake
-//      lands on the NEW park, which then resumes with readyMask == 0.
-//      select returns -3 for that, and the Phorm wrapper has sentinels for -1
-//      and -2 only, so it falls through to _io_strerror(3) and surfaces as
-//      SelectResult::Error("The system cannot find the path specified") -- a
-//      filesystem error on a socket read.
-//   2. doCancelOp resolves the op by its never-reused ID and must not release
-//      the lock before calling CancelIoEx on &op->overlapped: the op can drain
-//      and be deleted in that gap and the address be reissued to the next
-//      submit, so the cancel aborts a live read belonging to a later park.
-//   3. A timers_ entry is only erased by expiring, so one whose select resolved
-//      by message or bytes outlives its park; a staleness check comparing a
-//      millisecond VALUE, which the next park re-arms to within the same
-//      millisecond, lets the leftover fire against a park it never belonged to.
+//      claims the wake as two steps, so the actor can decode Timeout, re-arm,
+//      and re-park before the timer's own wake lands on the NEW park, which
+//      then resumes with nothing set. The wait must park again rather than
+//      decode it: decoded, select returns a status the Phorm wrapper has no
+//      sentinel for, and it surfaces as SelectResult::Error on a socket read.
+//   2. The withdrawn read's completion (Windows) must be waited for, not left
+//      to land in the next park's wait as its result.
+//   3. A timers_ entry that outlived its park (a select resolved by message or
+//      bytes) would fire against the next park, which re-arms the same timeout
+//      within the same millisecond: a staleness check comparing the millisecond
+//      VALUE cannot tell them apart. A wait now drops its entry as it ends.
 //
 // None of the three is deterministic, so this is a stress, not a proof. It runs
 // SIX select actors rather than one: the window needs the timer thread to be

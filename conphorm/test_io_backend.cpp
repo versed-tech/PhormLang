@@ -206,7 +206,7 @@ static constexpr int kAcceptDeadlineSeconds = 30;
 // Expiry yields INVALID_SOCKET_HANDLE, which needs no new handling anywhere:
 // every call site already treats that as "close up and set serverDone".
 static SocketHandle acceptWithDeadline(SocketHandle listenSock, int seconds) {
-    if (!IoBackend::submitAccept(listenSock, nullptr, nullptr)) {
+    if (!IoBackend::submitAccept(listenSock)) {
         return INVALID_SOCKET_HANDLE;
     }
     const auto deadline =
@@ -508,7 +508,7 @@ static void runCppAsyncEchoServer(uint16_t port,
     state.bytesEchoed = &bytesEchoed;
 
     // Submit initial async accept
-    if (!IoBackend::submitAccept(listenSock, nullptr, nullptr)) {
+    if (!IoBackend::submitAccept(listenSock)) {
         why = "submitAccept failed, error " + std::to_string(IoBackend::getLastError());
         IoBackend::closeSocket(listenSock);
         // singleton manages shutdown
@@ -530,8 +530,7 @@ static void runCppAsyncEchoServer(uint16_t port,
                     if (completion.type == IoOpType::ACCEPT && completion.result.success) {
                         state.clientSocket = completion.result.acceptedSocket;
                         // Submit async read
-                        IoBackend::submitRead(state.clientSocket, state.buffer,
-                                          sizeof(state.buffer), nullptr, nullptr);
+                        IoBackend::submitRead(state.clientSocket, state.buffer, sizeof(state.buffer));
                         state.phase = CppAsyncEchoState::Phase::READING;
                     } else {
                         why = "accepting, ended by " +
@@ -546,8 +545,7 @@ static void runCppAsyncEchoServer(uint16_t port,
                             state.lastBytesRead = completion.result.bytesTransferred;
                             // Submit async write (echo)
                             IoBackend::submitWrite(state.clientSocket, state.buffer,
-                                               static_cast<size_t>(state.lastBytesRead),
-                                               nullptr, nullptr);
+                                               static_cast<size_t>(state.lastBytesRead));
                             state.phase = CppAsyncEchoState::Phase::WRITING;
                         } else {
                             why = "reading, ended by " +
@@ -1094,7 +1092,7 @@ TEST_CASE("IO - an accept that fails closes the socket it prepared", "[io_backen
     for (int round = 0; round < kRounds; ++round) {
         SocketHandle listener = openTestListenSocket(static_cast<uint16_t>(allocTestPort()));
         REQUIRE(listener != INVALID_SOCKET_HANDLE);
-        REQUIRE(IoBackend::submitAccept(listener, nullptr, nullptr));
+        REQUIRE(IoBackend::submitAccept(listener));
         IoBackend::closeSocket(listener);
         bool got = false;
         for (int wait = 0; wait < 50 && !got; ++wait) {
@@ -1131,7 +1129,7 @@ TEST_CASE("IO - an async read on a sync-connected socket completes", "[io_backen
     const char byte = 'x';
     REQUIRE(IoBackend::syncWrite(server, &byte, 1) == 1);
     char got = 0;
-    REQUIRE(IoBackend::submitRead(client, &got, 1, nullptr, nullptr));
+    REQUIRE(IoBackend::submitRead(client, &got, 1));
     bool done = false;
     std::vector<IoCompletion> completions;
     for (int wait = 0; wait < 20 && !done; ++wait) {

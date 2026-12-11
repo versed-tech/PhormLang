@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <chrono>
+#include <utility>   // std::pair: the I/O intrinsics' table
 
 // Portable monotonic timer for actor trace timing. std::chrono::steady_clock is
 // backed by QueryPerformanceCounter on MSVC and clock_gettime(CLOCK_MONOTONIC)
@@ -74,8 +75,9 @@ static ExecutionContext& getWorkerContext() {
 // is wrong. IRGen stamps instr.size + FLAG_SIGNED (stampCallReturnCanon) so
 // the extension happens here instead of costing a MOVX after every call.
 static inline void setInterceptResult(ExecutionContext& ctx,
-                                      const Instruction& instr, int32_t value) {
-    ctx.cpu.gpr[x64::RAX].set32(value);
+                                      const Instruction& instr, int64_t value) {
+    // The whole value (an accepted socket is 64-bit); canonicalized below to the CALL's width.
+    ctx.cpu.gpr[x64::RAX].val = value;
     // RAX only: unlike the dispatch paths, the intercept never copied RAX
     // into instr.callResult, so that register still holds an unrelated live
     // value and must not be touched.
@@ -240,251 +242,44 @@ ActorInterceptOutcome actorInterceptPreempt(RuntimeActor& runtimeActor, ActorSta
     return ActorInterceptOutcome::Continue;
 }
 
-// A resume of an I/O wait that is still armed (IoComplete enabled, the op in flight) with nothing
-// it waits for fired: a spurious wake, which the wake contract allows (a source publishes its
-// bit and wakes in two steps). Park again, as the JIT's actorAsyncIoYield does. Submitting
-// instead would put a second operation in flight beside the first (a second read into the
-// same buffer). Every completed I/O call clears enabledMask, so an armed IoComplete here can
-// only be this call's own op.
-static bool reparkIfStillWaiting(ActorState& state, ExecutionContext& ctx,
-                                 const WaitSet& w, uint32_t mask) {
-    if ((w.enabledMask & uint32_t(WaitSet::Bits::IoComplete)) == 0) return false;
-    if ((mask & w.enabledMask) != 0) return false;
-    ACTOR_DEBUG("Actor %p: spurious I/O resume (mask=0x%x enabled=0x%x), parking again",
-        (void*)state.runtimeActor, mask, w.enabledMask);
-    ctx.instrIndex--;
-    interpActorContextSwitch(state, ctx, true);
-    return true;
-}
-
-// accept / io_read / io_read_tmo / io_write / connect: submit async I/O and yield, or deliver the result.
+// accept / io_read / io_read_tmo / io_write / connect / io_park_wait / io_select: one step of the
+// call's I/O (actorIoStep, runtime_io.cpp, the JIT's own), its result delivered, or a switch out
+// with the CALL re-executed once the actor is woken -- with the same registers, so the same
+// request, which the step continues from the state it keeps in the actor.
 ActorInterceptOutcome actorInterceptIo(RuntimeActor& runtimeActor, ActorState& state,
                                        ExecutionContext& ctx, const Instruction& instr,
-                                       const CallableInfo* tgt,
-                                       const CallableRegistry::Builtins& bi) {
-    auto& w = runtimeActor.wait;
-    // Resume detection: if we already submitted (enabledMask
-    // has IoComplete) AND a relevant bit fired, the IOCP
-    // completion (or a timer cancellation) ran while we were
-    // suspended. Read the result, clear WaitSet, return.
-    uint32_t mask = w.readyMask.load(std::memory_order_acquire);
-    bool resumed = w.resumedFromIo(mask);
-    if (resumed) {
-        int32_t result = static_cast<int32_t>(w.ioResult);
-        if (tgt == bi.io_read_tmo) {
-            if (!(mask & uint32_t(WaitSet::Bits::IoComplete))) {
-                // The deadline won while the read is in flight: park again until the read
-                // completes, since it may hold bytes (abandonInFlightRead).
-                abandonInFlightRead(&runtimeActor);
-                ctx.instrIndex--;
-                interpActorContextSwitch(state, ctx, true);
-                return ActorInterceptOutcome::Return;
-            }
-            // -2 is the SocketRW::timeout sentinel the Phorm-side wrapper turns into its variant.
-            result = static_cast<int32_t>(decodeSettledRead(mask, w.ioResult, false));
-        }
-        if (tgt == bi.io_read_tmo && readAbortedUnasked(mask, w.ioResult)) {
-            // An abort nothing asked for (readAbortedUnasked): read again, by the submit below.
-            clearActorWaitSetForIo(&runtimeActor);
-        } else {
-            setInterceptResult(ctx, instr, result);
-            w.reset();
-            return ActorInterceptOutcome::Continue;
-        }
+                                       ActorIoCall call) {
+    auto arg = [&](int i) { return ctx.cpu.gpr[hwIndex(instr.callArgs[i])].val; };
+    ActorIoRequest req{};
+    switch (call) {
+        case ActorIoCall::Accept:
+            req = actorIoRequest(call, arg(0), nullptr, 0, -1, nullptr, 0);
+            break;
+        case ActorIoCall::Read:
+        case ActorIoCall::Write:
+            req = actorIoRequest(call, arg(0), reinterpret_cast<void*>(arg(1)), static_cast<size_t>(arg(2)), -1,
+                                 nullptr, 0);
+            break;
+        case ActorIoCall::ReadTmo:
+        case ActorIoCall::Select:
+            // A read_tmo with no deadline is a plain read, as phorm_io_read_tmo makes it.
+            req = actorIoRequest(call == ActorIoCall::ReadTmo && arg(3) < 0 ? ActorIoCall::Read : call, arg(0),
+                                 reinterpret_cast<void*>(arg(1)), static_cast<size_t>(arg(2)), arg(3), nullptr, 0);
+            break;
+        case ActorIoCall::Connect:
+            req = actorIoRequest(call, -1, nullptr, 0, -1, reinterpret_cast<const char*>(arg(0)),
+                                 static_cast<int>(arg(1)));
+            break;
+        case ActorIoCall::Park:
+            req = actorIoRequest(call, arg(0), nullptr, 0, arg(1), nullptr, 0);
+            break;
     }
-    if (reparkIfStillWaiting(state, ctx, w, mask)) return ActorInterceptOutcome::Return;
-
-    // Try-first (actorTryIoNow), as the native path does: a read or write that completes now
-    // returns its bytes without parking. A read_tmo's bytes beat its deadline.
-    if (tgt == bi.io_read || tgt == bi.io_read_tmo || tgt == bi.io_write) {
-        const int64_t sock = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
-        const void* buf = reinterpret_cast<const void*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-        const size_t sz = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-        int64_t now = 0;
-        if (actorTryIoNow(sock, buf, sz, tgt == bi.io_write, &now)) {
-            setInterceptResult(ctx, instr, static_cast<int32_t>(now));
-            return ActorInterceptOutcome::Continue;
-        }
-    }
-
-    int64_t actorPtr = reinterpret_cast<int64_t>(&runtimeActor);
-    // Submit-side WaitSet setup. The submit helpers
-    // (phorm_actor_submit_*) do their own enabledMask=IoComplete
-    // setup via actorIoSetWaiting; we do not duplicate it here.
-    int32_t submitted = 0;
-
-    if (tgt == bi.accept) {
-        int64_t sock = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
-        submitted = phorm_actor_submit_accept(sock, actorPtr);
-    } else if (tgt == bi.io_read) {
-        int64_t sock = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
-        void* buf = reinterpret_cast<void*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-        size_t sz = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-        submitted = phorm_actor_submit_read(sock, buf, sz, actorPtr);
-    } else if (tgt == bi.io_read_tmo) {
-        int64_t sock = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
-        void* buf = reinterpret_cast<void*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-        size_t sz = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-        int64_t tmo = ctx.cpu.gpr[hwIndex(instr.callArgs[3])];
-        submitted = phorm_actor_submit_read_tmo(sock, buf, sz, tmo, actorPtr);
-    } else if (tgt == bi.io_write) {
-        int64_t sock = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
-        const void* buf = reinterpret_cast<const void*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-        size_t sz = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-        submitted = phorm_actor_submit_write(sock, buf, sz, actorPtr);
-    } else if (tgt == bi.connect) {
-        const char* host = reinterpret_cast<const char*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-        int port = static_cast<int>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-        submitted = phorm_actor_submit_connect(host, port, actorPtr);
-    }
-
-    if (!submitted) {
-        // Submit failed synchronously. The submit helper's
-        // stageIoSubmitFailure already pre-set readyMask
-        // with IoComplete and a negative wait.ioResult. We
-        // can either consume here without yielding (return
-        // the error directly) OR yield and let the next
-        // tick observe the resumed state. Direct consume
-        // is faster and matches the JIT path's behaviour.
-        int32_t result = static_cast<int32_t>(w.ioResult);
-        if (result == 0) result = -1;
-        setInterceptResult(ctx, instr, result);
-        w.reset();
+    int64_t out = 0;
+    if (actorIoStep(&runtimeActor, req, &out) == ActorIoStepResult::Done) {
+        setInterceptResult(ctx, instr, out);
         return ActorInterceptOutcome::Continue;
     }
-
-    ACTOR_DEBUG("Actor %p: I/O submitted (%s), Suspended",
-        (void*)state.runtimeActor, instr.funcName.c_str());
-    ctx.instrIndex--;
-    interpActorContextSwitch(state, ctx, true);
-    return ActorInterceptOutcome::Return;
-}
-
-// Caller-issued I/O parking. Its own
-// branch rather than a member of the plain-IO list above for two
-// reasons: Timer means -2 here as it does for io_read_tmo, and a
-// ZERO result is meaningful (a watch reports overflow as zero
-// bytes) where the generic branch rewrites 0 to -1.
-ActorInterceptOutcome actorInterceptParkWait(RuntimeActor& runtimeActor, ActorState& state,
-                                             ExecutionContext& ctx, const Instruction& instr) {
-    auto& w = runtimeActor.wait;
-    int64_t token = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
-    uint32_t mask = w.readyMask.load(std::memory_order_acquire);
-    bool resumed = w.resumedFromIo(mask);
-    if (resumed) {
-        int32_t result = static_cast<int32_t>(w.ioResult);
-        if (mask & uint32_t(WaitSet::Bits::Timer)) {
-            result = -2;
-            phorm_io_park_discard(token);
-        }
-        setInterceptResult(ctx, instr, result);
-        w.reset();
-        return ActorInterceptOutcome::Continue;
-    }
-    if (reparkIfStillWaiting(state, ctx, w, mask)) return ActorInterceptOutcome::Return;
-
-    int64_t tmo = ctx.cpu.gpr[hwIndex(instr.callArgs[1])];
-    int32_t st = phorm_actor_submit_park(
-        token, tmo, reinterpret_cast<int64_t>(&runtimeActor));
-    if (st == 1) {
-        ACTOR_DEBUG("Actor %p: park submitted, Suspended",
-            (void*)state.runtimeActor);
-        ctx.instrIndex--;
-        interpActorContextSwitch(state, ctx, true);
-        return ActorInterceptOutcome::Return;
-    }
-    // 2 (already complete) and 0 (submit failed) both staged their
-    // value in the WaitSet, so neither needs a yield round-trip.
-    setInterceptResult(ctx, instr, static_cast<int32_t>(w.ioResult));
-    w.reset();
-    return ActorInterceptOutcome::Continue;
-}
-
-// Multiplex primitive -- wait on bytes / mailbox / idle.
-// Decoded separately from the plain IO branch above because
-// the resume path has different sentinel encodings (-1 for
-// Message, -2 for Timer) AND the submit path eagerly probes
-// the mailbox to short-circuit before any IO submission.
-ActorInterceptOutcome actorInterceptSelectRead(RuntimeActor& runtimeActor, ActorState& state,
-                                               ExecutionContext& ctx, const Instruction& instr) {
-    auto& w = runtimeActor.wait;
-    actorTrace("INTERP_SELECT actor %p enter enabled=0x%x readyMask=0x%x",
-               &runtimeActor, w.enabledMask,
-               w.readyMask.load(std::memory_order_acquire));
-
-    // Resume detection. enabledMask has IoComplete set if
-    // we previously submitted; if any of {IoComplete, Message,
-    // Timer} fired, we're resuming with a result to deliver.
-    uint32_t mask = w.readyMask.load(std::memory_order_acquire);
-    bool resumed = w.resumedFromIo(mask);
-    actorTrace("INTERP_SELECT actor %p resumed=%d mask=0x%x",
-               &runtimeActor, (int)resumed, mask);
-    if (resumed) {
-        if (!(mask & uint32_t(WaitSet::Bits::IoComplete))) {
-            // A message or the deadline won while the read is in flight: park again until the
-            // read completes, since it may hold bytes (abandonInFlightRead). The Message and
-            // Timer bits stay in readyMask for the decode.
-            abandonInFlightRead(&runtimeActor);
-            ctx.instrIndex--;
-            interpActorContextSwitch(state, ctx, true);
-            return ActorInterceptOutcome::Return;
-        }
-        if (readAbortedUnasked(mask, w.ioResult)) {
-            // An abort nothing asked for (readAbortedUnasked): select again, by the submit below.
-            clearActorWaitSetForIo(&runtimeActor);
-        } else {
-            const int32_t result = static_cast<int32_t>(decodeSettledRead(mask, w.ioResult, true));
-            // A negative result no message or deadline explains is a status out of the read
-            // itself: a real socket error. Announce it, as the native path does.
-            if (result < -2) {
-                std::fprintf(stderr,
-                    "[select-diag] INTERP read error with no message or deadline: ioResult=%lld "
-                    "mask=0x%x enabled=0x%x pendingOp=%llu\n",
-                    (long long)w.ioResult, mask, w.enabledMask, (unsigned long long)w.pendingIoOp);
-                std::fflush(stderr);
-            }
-            setInterceptResult(ctx, instr, result);
-            // The read has completed, so nothing of this wait is still in flight to land on the next.
-            clearActorWaitSetForIo(&runtimeActor);
-            return ActorInterceptOutcome::Continue;
-        }
-    }
-    if (reparkIfStillWaiting(state, ctx, w, mask)) return ActorInterceptOutcome::Return;
-
-    int64_t actorPtr = reinterpret_cast<int64_t>(&runtimeActor);
-    int64_t sock = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
-    void* buf  = reinterpret_cast<void*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-    size_t sz  = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    int64_t idle = ctx.cpu.gpr[hwIndex(instr.callArgs[3])];
-    int32_t s = phorm_actor_submit_select_read(sock, buf, sz, idle, actorPtr);
-    actorTrace("INTERP_SELECT actor %p submit-result=%d", &runtimeActor, s);
-
-    if (s == 2) {
-        // Mailbox was non-empty; no IO submitted, no yield.
-        // Surface Message immediately.
-        setInterceptResult(ctx, instr, -1);
-        return ActorInterceptOutcome::Continue;
-    }
-    if (s == 0) {
-        // Submit failed synchronously. Same drain pattern
-        // as the plain-IO branch -- error pre-staged in
-        // wait.ioResult by interpSubmitIo.
-        int32_t result = static_cast<int32_t>(w.ioResult);
-        // The other route to a user-visible Error: the submit
-        // itself failed. Distinguish it from the resume-decode
-        // case above, which has a different cause.
-        std::fprintf(stderr,
-            "[select-diag] INTERP submit FAILED, staged ioResult=%lld\n",
-            (long long)w.ioResult);
-        std::fflush(stderr);
-        if (result == 0) result = -1;
-        setInterceptResult(ctx, instr, result);
-        w.reset();
-        return ActorInterceptOutcome::Continue;
-    }
-
-    ACTOR_DEBUG("Actor %p: select_read submitted, Suspended",
-        (void*)state.runtimeActor);
+    ACTOR_DEBUG("Actor %p: I/O parked (%s)", (void*)state.runtimeActor, instr.funcName.c_str());
     ctx.instrIndex--;
     interpActorContextSwitch(state, ctx, true);
     return ActorInterceptOutcome::Return;
@@ -509,17 +304,15 @@ ActorInterceptOutcome actorInterceptCall(ActorRuntime* runtime, RuntimeActor& ru
                                      static_cast<int32_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])]));
     }
 
-    if (tgt == bi.accept || tgt == bi.io_read || tgt == bi.io_read_tmo ||
-        tgt == bi.io_write || tgt == bi.connect) {
-        return actorInterceptIo(runtimeActor, state, ctx, instr, tgt, bi);
-    }
-
-    if (tgt == bi.io_park_wait) {
-        return actorInterceptParkWait(runtimeActor, state, ctx, instr);
-    }
-
-    if (tgt == bi.actor_select_read) {
-        return actorInterceptSelectRead(runtimeActor, state, ctx, instr);
+    // The I/O calls, by their intrinsic: a closed set, so a table.
+    const std::pair<const CallableInfo*, ActorIoCall> ioCalls[] = {
+        {bi.accept, ActorIoCall::Accept},        {bi.io_read, ActorIoCall::Read},
+        {bi.io_read_tmo, ActorIoCall::ReadTmo},  {bi.io_write, ActorIoCall::Write},
+        {bi.connect, ActorIoCall::Connect},      {bi.io_park_wait, ActorIoCall::Park},
+        {bi.actor_select_read, ActorIoCall::Select},
+    };
+    for (const auto& [intrinsic, call] : ioCalls) {
+        if (tgt == intrinsic) return actorInterceptIo(runtimeActor, state, ctx, instr, call);
     }
 
     return ActorInterceptOutcome::NotHandled;

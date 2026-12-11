@@ -66,11 +66,6 @@ int32_t  phorm_io_park_wait(int64_t token, int64_t timeout_ms);
 // phorm_io_park_wait's answer outside an actor. A value no failure can take: an OS failure is
 // -(its error code), and codes are positive. io.phorm names it IO_PARK_NOT_AN_ACTOR.
 constexpr int32_t kIoParkNotAnActor = INT32_MIN;
-// Interpreter-path submit for the same wait: the interpreter cannot suspend
-// inside a C++ frame, so it submits here and yields at the IR dispatch
-// boundary. 2 = already complete (staged in the WaitSet), 1 = parked, 0 = failed.
-int32_t  phorm_actor_submit_park(int64_t token, int64_t timeout_ms, int64_t actorPtr);
-void     phorm_io_park_discard(int64_t token);
 // v1.2 multiplex primitive — wait on socket bytes, mailbox message, or
 // idle timer. See runtime_io.cpp for the int32 return-value encoding
 // (bytes / -1 Message / -2 Timeout / <-2 errno).
@@ -93,19 +88,6 @@ size_t   phorm_io_poll_start(int timeoutMs);
 uint8_t  phorm_io_poll_tag(size_t index);
 int64_t  phorm_io_poll_socket(size_t index);
 int32_t  phorm_io_poll_bytes(size_t index);
-
-// Actor-aware async I/O submission (actorPtr is RuntimeActor*, no map lookup).
-int32_t  phorm_actor_submit_accept(int64_t sock, int64_t actorPtr);
-int32_t  phorm_actor_submit_read(int64_t sock, void* buf, size_t size, int64_t actorPtr);
-int32_t  phorm_actor_submit_read_tmo(int64_t sock, void* buf, size_t size,
-                                       int64_t timeout_ms, int64_t actorPtr);
-// Returns 2 (mailbox already non-empty, skip yield), 1 (IO in flight),
-// or 0 (submit failed synchronously, error pre-staged in WaitSet).
-// See runtime_io.cpp for the encoding rationale.
-int32_t  phorm_actor_submit_select_read(int64_t sock, void* buf, size_t size,
-                                          int64_t idle_ms, int64_t actorPtr);
-int32_t  phorm_actor_submit_write(int64_t sock, const void* buf, size_t size, int64_t actorPtr);
-int32_t  phorm_actor_submit_connect(const char* host, int port, int64_t actorPtr);
 
 #ifdef __cplusplus
 }

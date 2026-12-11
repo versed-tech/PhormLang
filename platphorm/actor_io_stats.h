@@ -12,32 +12,34 @@
 
 // The counters: a closed set, named by kIoStatNames in the .cpp in this order.
 enum class IoStat : int {
-    // The actor-side operations (runtime_io.cpp), by kind: those submitted and parked, and the
-    // reads / writes the first try completed without parking (actorTryIoNow); a try that would
-    // have blocked, then parked.
+    // The actor-side operations (runtime_io.cpp), by kind: those parked, and the reads / writes
+    // the Linux try completed without parking; a try that would have blocked, then parked.
     ActorRead, ActorWrite, ActorAccept, ReadInline, WriteInline, TryWouldBlock,
-    // =2: at submit, would a non-blocking read / write have completed?
+    // =2: at a park, would a non-blocking read / write have completed?
     ProbeReadReady, ProbeReadEmpty, ProbeWriteReady, ProbeWriteFull,
     // The backend's syscalls. epoll_ctl is epoll's; a poll is epoll_wait or IOCP's
-    // GetQueuedCompletionStatusEx; a submit syscall is IOCP's WSARecv / WSASend (epoll's submit
-    // only arms); an op syscall is the syscall per completed op (epoll's read / write, IOCP's
-    // WSAGetOverlappedResult); a wake post is the eventfd write or PostQueuedCompletionStatus.
+    // GetQueuedCompletionStatusEx; a submit syscall is IOCP's WSARecv / WSASend / AcceptEx /
+    // ConnectEx for an actor; an op syscall is the syscall per completed op (epoll's read / write
+    // for the io_*_async API, IOCP's WSAGetOverlappedResult); a wake post is the eventfd write or
+    // PostQueuedCompletionStatus.
     EpollCtl, EpollCtlAdd, PollCalls, PollEvents, PollEmpty, PollCycles,
     SubmitSyscalls, SubmitSyscallCycles, OpSyscalls, OpEagainRequeue,
-    WakeupPosts, EventfdReads, EventfdReadMiss, EventfdRearm,
+    WakeupPosts,
     // Locks: acquisitions, the ones that found the lock held, cycles spent waiting for it. The
-    // io mutex is the backend's one global lock: epoll's ioMutex_, IOCP's opMutex_.
+    // io mutex is the backend's lock for the io_*_async ops and EXTERNAL channels: epoll's
+    // ioMutex_, IOCP's opMutex_ (an actor's op takes neither).
     IoMutexAcq, IoMutexContended, IoMutexWaitCycles, IoMutexHoldCycles,
     TimerMutexAcq, TimerMutexContended, TimerMutexWaitCycles,
     ShardMutexAcq, ShardMutexContended, ShardMutexWaitCycles,
     // The scheduler's per-park work.
-    ActorsVisit, GenTokens, IoParks, SpinCalls, SpinFoundWork, SpinCycles,
-    ParkPollCalls, ParkRescanLocks, ParkFoundWork,
+    IoParks, SpinCalls, SpinFoundWork, SpinCycles,
+    ParkPollCalls, ParkRescans, ParkFoundWork,
     // C++ heap calls (operator new / delete) on worker threads.
     HeapNew, HeapDelete,
-    // Per completed actor read / write: which threads it crossed, and where its time went:
-    // submit (arm the wait to the end of the submit), wait (submit end to epoll_wait returning
-    // it), syscall (the read/write in the poller), wake (syscall end to the actor running again).
+    // Per parked actor read / write: which threads it crossed, and where its time went: submit
+    // (arm to submit end), wait (submit end to the poll returning it), syscall (the poll's own
+    // work for it: IOCP's result fetch; epoll's edge count and wake), wake (to the actor running
+    // again).
     ReadDone, ReadPolledElsewhere, ReadResumedElsewhere, ReadResumedOnPoller,
     ReadSubmitCycles, ReadWaitCycles, ReadSyscallCycles, ReadWakeCycles,
     WriteDone, WritePolledElsewhere, WriteResumedElsewhere, WriteResumedOnPoller,

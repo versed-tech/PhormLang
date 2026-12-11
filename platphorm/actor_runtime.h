@@ -10,7 +10,8 @@
 
 #include <vector>
 #include <deque>
-#include <map>
+#include <set>
+#include <utility>   // std::pair: a timer entry's key
 #include <unordered_map>
 #include <functional>
 #include <thread>
@@ -43,6 +44,39 @@ struct Message {
 
     Message() : value(0), dropFn(0), boxed(false) {}
     Message(int64_t v, int64_t drop, bool cell) : value(v), dropFn(drop), boxed(cell) {}
+};
+
+// An actor's mailbox: a ring of messages under the actor's mailboxMutex, grown by doubling and
+// never shrunk, so a send allocates only when the ring grows. A std::deque allocated a block per
+// push on MSVC (its blocks hold 16 bytes, a Message is 24) and one more at construction.
+class MessageRing {
+public:
+    bool empty() const { return count_ == 0; }
+    size_t size() const { return count_; }
+    const Message& front() const { return buf_[head_]; }
+    void push_back(const Message& m) {
+        if (count_ == buf_.size()) grow();
+        buf_[(head_ + count_) & (buf_.size() - 1)] = m;
+        ++count_;
+    }
+    void pop_front() {
+        head_ = (head_ + 1) & (buf_.size() - 1);
+        --count_;
+    }
+    // Every message, oldest first, appended to `out`; the ring left empty.
+    void drainInto(std::vector<Message>& out) {
+        for (; count_ > 0; --count_) {
+            out.push_back(buf_[head_]);
+            head_ = (head_ + 1) & (buf_.size() - 1);
+        }
+        head_ = 0;
+    }
+
+private:
+    void grow();   // actor_runtime.cpp
+    std::vector<Message> buf_;   // a power of two long (0 before the first send)
+    size_t head_ = 0;
+    size_t count_ = 0;
 };
 
 // Forward decl — defined later in this header.
@@ -334,62 +368,25 @@ struct WaitSet {
 
     std::atomic<uint32_t> readyMask{0};   // OR'd by event sources, drained on resume
     uint32_t              enabledMask = 0; // what we're parked on; written before park, read on wake
+    RuntimeActor*         owner = nullptr; // the actor this is the wait of: reset() drops its timer
 
     // Per-condition payloads; only valid when the corresponding bit is in enabledMask.
     int64_t  timerDeadline = 0;    // steady_clock ms; 0 = no timer
-    // IoBackend cancellation ID; 0 = no pending cancellable IO. An ID rather
-    // than a handle because this outlives the op: the timer thread snapshots it
-    // and cancels later, by which point the op may have completed and had its
-    // OVERLAPPED address (or fd) reissued to someone else. IDs are never reused,
-    // so a late cancel misses instead of aborting the wrong op.
-    uint64_t pendingIoOp   = 0;
-    int64_t  ioResult      = 0;    // bytes/return value, populated by completion callback
-
-    // Monotonic generation counter, bumped at every actorIoSetWaiting.
-    // IO completion callbacks capture the gen at submit time and only
-    // write ioResult / fire IoComplete bit if the current generation
-    // still matches — discards stale completions from cancelled ops
-    // that drain after a new IO has been submitted on the same actor.
-    // Without this, a cancelled-then-resubmitted sequence (common in
-    // io_read_tmo retry loops and in select_read_msg's cancel-on-Message
-    // path) can race the late cancellation completion against the new
-    // op's result write.
-    // PROCESS-GLOBALLY UNIQUE, not per-actor-monotonic. Each submit draws a
-    // fresh token from one global counter (nextIoGenerationToken), so no two
-    // ops ever carry the same value -- across actors as well as within one.
-    //
-    // A per-actor counter is not enough. A RuntimeActor's address is recycled
-    // after the worker frees it, and every actor's FIRST submit would draw the
-    // same token, so a stale completion from a dead actor's first op could find
-    // a NEW actor at the same address with its own first select in flight and
-    // pass the guard. The abort status would then be written into the live
-    // actor's WaitSet as IoComplete with no Timer bit to explain it, which
-    // decodes as SelectResult::Error on a plain idle select.
-    //
-    // 64-bit so the counter cannot wrap back onto a token still in flight.
-    std::atomic<uint64_t> ioGeneration{0};
+    // The I/O wait's deadline registration (registerReadDeadline), 0 for none: a timer entry
+    // fires only for the registration it was made for. A per-actor count, never reused while the
+    // actor lives (a timer entry never outlives its actor), so a leftover entry from an earlier
+    // wait with the same deadline value is told apart exactly.
+    uint64_t deadlineSeq   = 0;
+    int64_t  ioResult      = 0;    // bytes/return value, written by the op's completion
 
     // Nothing waited on and nothing ready: the state a wait primitive leaves once it has
     // consumed its outcome, so the next one starts from a known state. Every payload goes
     // with it -- a field one site forgot would read as a stale result to the next primitive.
-    // ioGeneration is NOT touched: retiring a pending op's generation is its own decision.
     void reset();
     // Park on `enabled` (with a timer deadline, 0 = none): the same clean slate, then the
     // conditions. Must be visible before the worker's CAS to Suspended.
     void arm(uint32_t enabled, int64_t deadline);
-    // Woken from an I/O wait: parked on IoComplete, and one of the conditions it was
-    // parked on is in `ready` (a readyMask snapshot) -- the completion, or the timer.
-    bool resumedFromIo(uint32_t ready) const {
-        return (enabledMask & uint32_t(Bits::IoComplete)) && (ready & enabledMask) != 0;
-    }
 };
-
-// Draw a fresh, process-globally-unique I/O generation token. Defined in
-// runtime_io.cpp beside the counter. Anything that RETIRES an actor's pending
-// I/O (the JIT select resume path, the interpreter's select intercept) must
-// store a fresh token rather than increment the old one -- an increment can
-// land on a value another in-flight op is carrying.
-uint64_t nextIoGenerationToken();
 
 struct RuntimeActor;
 
@@ -412,46 +409,24 @@ void actorWaitOwnerCheck(const RuntimeActor* a, const char* where);
 void claimFiberStack(const uint8_t* base, const void* owner);
 void releaseFiberStack(const uint8_t* base, const void* owner);
 
-// Retire an actor's pending I/O and clear its WaitSet, in that order.
-//
-// Shared rather than open-coded because the ordering is load-bearing: a
-// private copy in the interpreter's select intercept would not follow a fix
-// to it. Both the native path and the interpreter call this.
-//
-// Defined in runtime_io.cpp beside the generation counter.
-void clearActorWaitSetForIo(RuntimeActor* actor);
+// The actor I/O calls (one per Phorm intrinsic) and what one carries.
+enum class ActorIoCall : uint8_t { Accept, Read, ReadTmo, Write, Connect, Select, Park };
+struct ActorIoRequest {
+    ActorIoCall call;
+    ActorIoArgs args;     // Connect's socket is made by the first step; Park's sock is its token
+    int64_t timeoutMs;    // ReadTmo, Select, Park: < 0 for none
+};
 
-// A cancellable read's wait (select, io_read_tmo) woken by a message or its deadline while the
-// read is still in flight. A cancel cannot take back bytes the read has already received: its
-// completion still carries them, and dropping that completion (as a retired generation does)
-// loses them, and on a stream everything after them is misread. So the read is cancelled and
-// its completion waited for: this cancels it and arms the wait for IoComplete alone, and the
-// caller parks again. The completion always comes, aborted or with the bytes. Shared by the
-// native path and the interpreter. Defined in runtime_io.cpp.
-void abandonInFlightRead(RuntimeActor* actor);
-
-// What a cancellable read's wait resolves to once the read itself has completed (`ready` holds
-// IoComplete): its bytes when it took any, a message or deadline that raced it waiting for the
-// next call; else -1 when a message won (`takesMessage`: select only); else -2 when the deadline
-// did; else the read's own result (0 at end of stream, or a negative error).
-int64_t decodeSettledRead(uint32_t ready, int64_t readResult, bool takesMessage);
-
-// Whether a settled cancellable read came back ABORTED with neither a message nor the deadline in
-// `ready` to have asked for it. Windows does this: after a cancel that loses to the data (the
-// cancel reports success, the read completes with its bytes anyway), the socket's NEXT receive
-// completes aborted, though nothing cancelled it. It took nothing, so the data is still in the
-// socket, and the wait reads again rather than reporting an error on a healthy connection.
-bool readAbortedUnasked(uint32_t ready, int64_t readResult);
-
-// Try-first for an actor's socket read / write (docs/plans/actor_io_linux.md, step A): the
-// non-blocking recv / send, issued before anything is armed or submitted. True with `*result` the
-// bytes moved (0: end of stream) when it completed now, charged to the running actor (a hundredth
-// of its budget plus the byte rule), so an actor whose socket is always ready still reaches a
-// preemption check. False when it would block, the fd is not a socket, or it failed: the caller
-// goes on to its submit path, which reports an error after a yield, as before. Linux only (an
-// epoll backend parks every op otherwise); false on Windows, whose IOCP completes in the submit.
-// Shared by the native path and the interpreter. Defined in runtime_io.cpp.
-bool actorTryIoNow(int64_t sock, const void* buf, size_t size, bool write, int64_t* result);
+// One step of an actor's I/O call, for BOTH engines (runtime_io.cpp): Done with the call's
+// result in *out, or Park, after which the actor switches out and, once woken, calls it again
+// with the same request (the JIT loops; the interpreter re-executes its CALL). The state between
+// steps lives in the actor (RuntimeActor::io, ioPhase), so a step can be re-entered from either.
+enum class ActorIoStepResult : uint8_t { Done, Park };
+ActorIoStepResult actorIoStep(RuntimeActor* actor, const ActorIoRequest& req, int64_t* out);
+// A call's request from its arguments, as each intrinsic takes them (unused ones zero / null /
+// -1): `sock` the socket, or the token for Park; host / port for Connect.
+ActorIoRequest actorIoRequest(ActorIoCall call, int64_t sock, void* buf, size_t size, int64_t timeoutMs,
+                              const char* host, int port);
 
 // What the actor-invariants checks keep per actor (actor_runtime.cpp's invariants section), in a
 // RuntimeActor only when the flag is on (RuntimeActor::diag).
@@ -479,6 +454,118 @@ struct ActorDiag {
     std::atomic<uint32_t> lifeNext{0};
 };
 
+// AN ACTOR'S STATUS AND ITS LIVE-REFERENCE COUNT ARE ONE ATOMIC WORD: the status in the low 8
+// bits, the count above them. The reclamation decision -- the last reference dropped while the
+// actor is Dead -- is then the drop itself (dropRef returns both at that instant), never a status
+// read after the drop, by which time a kill and its reclaim could have freed the actor. The two
+// views below give each half std::atomic's operations, so the sites that use one alone read as
+// before; a status write keeps the count, and a count change keeps the status.
+// docs/plans/actor_io_linux.md, step 4.
+struct ActorLifeWord {
+    static constexpr uint64_t kStatusBits = 0xFF;
+    static constexpr int kRefShift = 8;
+    std::atomic<uint64_t> word{uint64_t(ActorStatus::Created)};
+};
+
+class ActorStatusView {
+public:
+    explicit ActorStatusView(std::atomic<uint64_t>& w) : w_(w) {}
+    ActorStatusView(const ActorStatusView&) = delete;
+    ActorStatusView& operator=(const ActorStatusView&) = delete;
+    ActorStatus load() const { return of(w_.load(std::memory_order_seq_cst)); }
+    ActorStatus load(std::memory_order) const { return load(); }
+    void store(ActorStatus s) { exchange(s); }
+    ActorStatus exchange(ActorStatus s) {
+        uint64_t w = w_.load(std::memory_order_acquire);
+        while (!w_.compare_exchange_weak(w, with(w, s), std::memory_order_acq_rel)) {
+        }
+        return of(w);
+    }
+    // Fails only when the status is not `expected` (which then receives it): a count change
+    // meanwhile is retried, never reported as a failure.
+    bool compare_exchange_strong(ActorStatus& expected, ActorStatus desired) {
+        uint64_t w = w_.load(std::memory_order_acquire);
+        for (;;) {
+            if (of(w) != expected) {
+                expected = of(w);
+                return false;
+            }
+            if (w_.compare_exchange_weak(w, with(w, desired), std::memory_order_acq_rel)) return true;
+        }
+    }
+    bool compare_exchange_strong(ActorStatus& expected, ActorStatus desired, std::memory_order) {
+        return compare_exchange_strong(expected, desired);
+    }
+    bool compare_exchange_weak(ActorStatus& expected, ActorStatus desired) {
+        return compare_exchange_strong(expected, desired);
+    }
+
+private:
+    static ActorStatus of(uint64_t w) { return static_cast<ActorStatus>(w & ActorLifeWord::kStatusBits); }
+    static uint64_t with(uint64_t w, ActorStatus s) { return (w & ~ActorLifeWord::kStatusBits) | uint64_t(s); }
+    std::atomic<uint64_t>& w_;
+};
+
+class ActorRefsView {
+public:
+    explicit ActorRefsView(std::atomic<uint64_t>& w) : w_(w) {}
+    ActorRefsView(const ActorRefsView&) = delete;
+    ActorRefsView& operator=(const ActorRefsView&) = delete;
+    int load(std::memory_order) const { return refsOf(w_.load(std::memory_order_seq_cst)); }
+    int fetch_add(int n, std::memory_order) {
+        return refsOf(w_.fetch_add(uint64_t(n) << ActorLifeWord::kRefShift, std::memory_order_acq_rel));
+    }
+    int fetch_sub(int n, std::memory_order) {
+        return refsOf(w_.fetch_sub(uint64_t(n) << ActorLifeWord::kRefShift, std::memory_order_acq_rel));
+    }
+    // Fails only when the count is not `expected` (which then receives it).
+    bool compare_exchange_weak(int& expected, int desired, std::memory_order) {
+        uint64_t w = w_.load(std::memory_order_acquire);
+        for (;;) {
+            if (refsOf(w) != expected) {
+                expected = refsOf(w);
+                return false;
+            }
+            const uint64_t next = (uint64_t(desired) << ActorLifeWord::kRefShift) | (w & ActorLifeWord::kStatusBits);
+            if (w_.compare_exchange_weak(w, next, std::memory_order_acq_rel)) return true;
+        }
+    }
+    // Drop one reference; the count before the drop, and the status at that instant.
+    int dropRef(ActorStatus* statusAtDrop) {
+        const uint64_t w = w_.fetch_sub(uint64_t(1) << ActorLifeWord::kRefShift, std::memory_order_acq_rel);
+        *statusAtDrop = static_cast<ActorStatus>(w & ActorLifeWord::kStatusBits);
+        return refsOf(w);
+    }
+    // Take one reference unless the actor is Dead with none (a reclamation is then under way):
+    // one atomic step, where a count read and a status read could straddle that reclamation.
+    bool addRefUnlessReclaiming() {
+        uint64_t w = w_.load(std::memory_order_acquire);
+        for (;;) {
+            if (refsOf(w) == 0 && (w & ActorLifeWord::kStatusBits) == uint64_t(ActorStatus::Dead)) return false;
+            if (w_.compare_exchange_weak(w, w + (uint64_t(1) << ActorLifeWord::kRefShift),
+                                         std::memory_order_acq_rel)) {
+                return true;
+            }
+        }
+    }
+    // Kill: a reference taken and the status made Dead, in one step, unless the actor is Dead
+    // with no references (being reclaimed: nothing to do, false). `was` receives the status before.
+    bool addRefAndKill(ActorStatus* was) {
+        uint64_t w = w_.load(std::memory_order_acquire);
+        for (;;) {
+            *was = static_cast<ActorStatus>(w & ActorLifeWord::kStatusBits);
+            if (refsOf(w) == 0 && *was == ActorStatus::Dead) return false;
+            const uint64_t next = (((w >> ActorLifeWord::kRefShift) + 1) << ActorLifeWord::kRefShift) |
+                                  uint64_t(ActorStatus::Dead);
+            if (w_.compare_exchange_weak(w, next, std::memory_order_acq_rel)) return true;
+        }
+    }
+
+private:
+    static int refsOf(uint64_t w) { return static_cast<int>(w >> ActorLifeWord::kRefShift); }
+    std::atomic<uint64_t>& w_;
+};
+
 struct RuntimeActor {
     // THE HANDLE Phorm code holds: unique for the runtime's life, never reused. It was the
     // object's address, and a later actor allocated at a dead one's address then answered for
@@ -486,21 +573,18 @@ struct RuntimeActor {
     // so a dead actor's handle finds nothing.
     int64_t id = 0;
 
-    std::atomic<ActorStatus> status{ActorStatus::Created};
-
-    // Live-reference count for safe reclamation. A reference is held by
-    // (a) each entry currently in a run-queue shard, and (b) the worker
-    // currently processing the actor (the pop TRANSFERS the entry's
-    // reference to the worker — no inc/dec on pop). scheduleActor does +1
-    // on every push; the worker does -1 at the END of each iteration. The
-    // RuntimeActor is freed (cleanup) ONLY by the worker whose decrement
-    // takes the count to 0 while status is Dead. This guarantees the
-    // object outlives every run-queue entry and every processing worker,
-    // so a dangling entry's Runnable→Running CAS — or a concurrent
-    // worker / kill that scheduled an extra cleanup pop — can never touch
-    // freed memory. Reclamation is deferred to the last holder
-    // rather than done eagerly on the first Dead observation.
-    std::atomic<int> queueRefs{0};
+    // The status and the live-reference count: one word (ActorLifeWord), two views.
+    //
+    // A reference is held by (a) each entry currently in a run-queue shard (or a next slot),
+    // (b) the worker currently processing the actor (the pop TRANSFERS the entry's reference to
+    // the worker -- no inc/dec on pop), (c) an I/O op the backend holds, (d) a fired timer until
+    // its wake. The RuntimeActor is freed ONLY by the holder whose drop takes the count to 0
+    // while the status is Dead (reapIfLast), so it outlives every run-queue entry, worker, op and
+    // timer that can still touch it. Reclamation is deferred to the last holder rather than done
+    // eagerly on the first Dead observation.
+    ActorLifeWord lifeWord;
+    ActorStatusView status{lifeWord.word};
+    ActorRefsView queueRefs{lifeWord.word};
 
     // v1.2 unified parking state. See WaitSet above. Used by every
     // wait primitive (receive, receive_tmo, io_read_tmo, select).
@@ -509,10 +593,29 @@ struct RuntimeActor {
     // actor-io-stats: the in-flight I/O op's threads and times, from submit to resume.
     IoOpStamp ioStamp;
 
+    // Its one I/O operation (io_backend.h, ActorIoOp), and actorIoStep's state between steps:
+    // the phase (idle, waiting, withdrawing), the call's deadline (steady ms, 0 none), the socket a
+    // connect made, and the last deadline registration drawn (WaitSet::deadlineSeq).
+    ActorIoOp io;
+    uint8_t ioPhase = 0;
+    int64_t ioDeadline = 0;
+    SocketHandle ioConnectSock = INVALID_SOCKET_HANDLE;
+    uint64_t deadlineSeqDrawn = 0;
+
+    // Its one timer entry (ActorRuntime::timers_), written under timerMutex_: the deadline it is
+    // filed under (0: none; read without the lock to skip it), its kind, and for a Read entry the
+    // I/O deadline registration it was made for.
+    std::atomic<int64_t> timerKey{0};
+    uint8_t timerKind = 0;
+    uint64_t timerSeq = 0;
+
     // Message queue (mailbox) - stores typed messages
-    std::deque<Message> mailbox;
+    MessageRing mailbox;
     std::mutex mailboxMutex;
+    // For a thread outside the runtime blocked in the synchronous receive() (an actor parks on its
+    // WaitSet instead), and how many are: a send notifies only when one waits (under the mutex).
     std::condition_variable mailboxCV;
+    std::atomic<int> syncReceivers{0};
 
     // User data / continuation (for interpreter integration)
     void* userData = nullptr;
@@ -609,30 +712,31 @@ public:
     void removeDeathWaiter(int64_t target, int64_t waiter);
     Message receive(RuntimeActor* actor);
 
-    // Register an in-flight read for deadline-based cancellation. The
-    // caller has just submitted an IOCP read via
-    // IoBackend::submitReadCancellable and has its `outOpId`; the
-    // actor's WaitSet has IoComplete in enabledMask already (set by the
-    // submit-side helper). This call adds Timer to enabledMask, stamps
-    // wait.timerDeadline, wait.pendingIoOp, and inserts the timer entry.
-    // On expiry, processExpiredTimers calls IoBackend::cancelOp on the
-    // ID and notifyActor(Timer); the read's resume path reads
-    // wait.readyMask & Timer as the timeout signal. Idempotent w.r.t.
-    // early completions: a successful read clears wait.timerDeadline to
-    // 0 in the resume path, and the eventual timer fire is skipped by
-    // the staleness check.
-    void registerReadDeadline(RuntimeActor* actor, uint64_t opId, int64_t deadline_ms);
+    // A deadline for the actor's I/O wait: Timer added to the armed wait, wait.timerDeadline
+    // and wait.deadlineSeq stamped, the timer entry inserted. On expiry processExpiredTimers
+    // publishes Timer and wakes the actor, which withdraws its own op (only the owner cancels;
+    // actorIoStep). A wait that ends first leaves the entry stale (its seq no longer matches).
+    void registerReadDeadline(RuntimeActor* actor, int64_t deadline_ms);
 
     // Earliest pending deadline (in steady_clock ms), or 0 if no actor
     // is currently waiting on a timer. Workers use this to clamp the
-    // IOCP poll timeout so we wake in time to honor the deadline.
+    // poll timeout so we wake in time to honor the deadline. Lock-free
+    // (earliestDeadline_), so the drain loop's tick can ask it per tick.
     int64_t earliestDeadlineMs();
     // Pop expired entries from `timers_` and, for each whose
-    // `wait.timerDeadline` still matches, cancel any pending IO op
-    // (Read kind only) and call notifyActor(Timer). The actor's
-    // resume path observes the Timer bit in readyMask and surfaces
-    // the timeout to its caller.
+    // `wait.timerDeadline` still matches, publish Timer and wake the
+    // actor (notifyActor's rule). The actor's resume path observes the
+    // Timer bit in readyMask and surfaces the timeout to its caller.
     void processExpiredTimers();
+    // The drain loop's maintenance, every kTickPops pops: the deadlines that have passed, and the
+    // I/O completions already waiting (a zero-timeout poll). Without it both run only when a
+    // worker parks, and a worker whose actors never park -- their I/O completing inline --
+    // would starve them (BEAM checks every 2 x CONTEXT_REDS, tokio every 61 ticks).
+    void maintenanceTick(std::vector<IoCompletion>& completions);
+    static constexpr int kTickPops = 61;
+    // With no worker parked, a worker whose actor keeps it over spent budgets ticks at least this
+    // often (ms; about BEAM's every 2 x CONTEXT_REDS).
+    static constexpr int64_t kTickMs = 2;
 
     // Async I/O operations (suspends actor until complete)
     void closeSocket(SocketHandle socket);
@@ -662,6 +766,15 @@ public:
     // The push behind both: `takeRef` acquires the entry's reference under the shard
     // lock; false when the caller's reference becomes the entry's.
     void pushRunEntry(RuntimeActor* actor, bool takeRef);
+
+    // A parked actor woken (wakeIfParked): into the waking worker's next slot when an actor body
+    // there woke it, else scheduled. actor_runtime.cpp's t_nextSlot says what the slot is.
+    void scheduleWoken(RuntimeActor* actor);
+    // The drain loop's: the next slot's actor, or null (its turns used up, it is queued).
+    RuntimeActor* takeNextSlot();
+    // Workers in spinForWork, looking for work: a push skips the wake while one is (it will find
+    // the push, or park after a rescan that does), as Go's spinning count.
+    std::atomic<int> searching_{0};
 
     // Unified wakeup helper. Called by every event source
     // (IO completion, send, timer expiry) once the relevant condition
@@ -723,9 +836,14 @@ public:
     // THE MESSAGE TOO: a monitor installed after the target was cleaned up is answered
     // from here, and with the reason alone it would be told `Exception` and an empty message --
     // under the JIT a panicking actor is usually gone before the monitor() after its spawn.
+    // The reclaimed actors that did NOT end normally: their reason and message, by id.
     struct GraveEntry { ExitReason reason; std::string message; };
     std::mutex graveyardMutex_;
     std::unordered_map<int64_t, GraveEntry> graveyard_;
+    // A reclaimed actor's exit reason (and message into *message): its grave's, or Normal for an
+    // id this runtime issued that has none (a normal death leaves no entry); Unknown for an id it
+    // never issued.
+    ExitReason graveReason(int64_t id, std::string* message);
 
     // Monitor reference id source. Each `phorm_actor_monitor_install`
     // call atomically post-increments to get a fresh ref. 0 is reserved
@@ -745,8 +863,6 @@ public:
     void reapIfLast(RuntimeActor* actor);
     bool spinForWork(size_t homeShard);
     void parkAndPoll(int workerId, size_t homeShard, std::vector<IoCompletion>& completions);
-    void ioLoop();
-    void handleIoCompletion(const IoCompletion& completion);
 
     // Run queue: sharded per worker. One std::deque + std::mutex per
     // shard, sized to numWorkers at start(). Producers round-robin
@@ -817,28 +933,32 @@ public:
     // timers — Receive-kind timers don't have an IO op to cancel.
     // (The select primitive uses Read kind too, since it has
     // an in-flight IO that must be cancelled on timer expiry.)
+    // An actor has at most ONE deadline at a time (its current wait's), so the pending deadlines
+    // are a set of (deadline, actor), and the actor holds its entry's key (RuntimeActor::timerKey):
+    // a new wait's deadline replaces the old entry, a wait that ends drops its entry
+    // (WaitSet::reset), and a reclaimed actor's goes in O(log n). An entry so never outlives its
+    // wait. Read kind: an I/O wait's, matched to its registration by WaitSet::deadlineSeq.
     enum class TimerKind : uint8_t { Receive, Read };
-    struct TimerEntry {
-        RuntimeActor* actor;
-        TimerKind kind;
-        // The Read op this deadline was registered FOR. The staleness check at
-        // fire time compares wait.timerDeadline against the entry's deadline,
-        // which is a millisecond VALUE -- two consecutive parks with the same
-        // idle_ms arming in the same millisecond produce the same value, so a
-        // leftover entry can pass that check and cancel a LATER park's op.
-        // Never-reused, so comparing it to wait.pendingIoOp is exact. 0 for
-        // Receive-kind entries, which have no op.
-        uint64_t opId;
-    };
+    // Drop `actor`'s timer entry, if it has one: its wait ended (WaitSet::reset).
+    void dropTimer(RuntimeActor* actor);
     std::mutex timerMutex_;
-    std::multimap<int64_t, TimerEntry> timers_;
+    std::set<std::pair<int64_t, RuntimeActor*>> timers_;
+    // timers_'s first deadline (0 when empty), kept under timerMutex_ beside it and read without
+    // it, so a worker can ask whether anything is due without taking the lock.
+    std::atomic<int64_t> earliestDeadline_{0};
+    // timerMutex_ held: file `actor`'s deadline (replacing its entry, if any), and wake a parked
+    // worker when it is now the earliest, whose poll was clamped to a later one.
+    void addTimerLocked(RuntimeActor* actor, int64_t deadline, TimerKind kind, uint64_t seq);
+    // timerMutex_ held: drop `actor`'s entry, if any.
+    void dropTimerLocked(RuntimeActor* actor);
+    // timerMutex_ held: earliestDeadline_ from timers_.
+    void noteEarliestLocked();
 
     // Worker threads
     std::vector<std::thread> workers_;
     // Workers that have left workerLoop since start(): what stopWithin waits on, since a
     // std::thread cannot be joined against a deadline.
     std::atomic<int> workersExited_{0};
-    std::thread ioThread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> shuttingDown_{false};
     // stop()'s halves, shared with stopWithin.

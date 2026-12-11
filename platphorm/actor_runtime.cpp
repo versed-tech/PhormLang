@@ -76,7 +76,7 @@
 //   - tracked_b    — phorm_alloc tracker live bytes
 //   - tracked_n    — phorm_alloc tracker live count
 //   - actors       — live actors_ map size
-//   - graveyard    — graveyard_ map size (monotonic — every dead actor adds one)
+//   - graveyard    — graveyard_ map size (monotonic -- every actor that died abnormally adds one)
 //   - exits        — cumulative actor-exit counter (monotonic)
 //
 // All numbers are point-in-time at the dump call; cheap to capture (no
@@ -136,6 +136,22 @@ static bool s_runtimeStarted = false;
 // I/O completion callers, spawning threads). Consumed by scheduleActor to keep
 // a rescheduled actor on the worker that was just running it.
 static thread_local int t_homeShard = -1;
+// When this worker last ran its maintenance (a tick or a park's poll, steady ms), and whether a
+// tick is due at its next return to the drain loop (keepsWorkerAfterSpentBudget, maintenanceTick).
+static thread_local int64_t t_lastTickMs = 0;
+static thread_local bool t_tickDue = false;
+// The worker's NEXT SLOT (tokio's LIFO slot): the actor that the actor running here last woke,
+// run by this worker as soon as the waker yields, with no queue, no lock and no wake -- a request
+// and its reply between two actors stay on one core. It holds a reference on the actor. Taken at
+// most kNextSlotRuns times in a row, then sent to the queue, so a ping-pong pair cannot starve the
+// queue behind it (tokio caps it at 3 too).
+static thread_local RuntimeActor* t_nextSlot = nullptr;
+static thread_local int t_nextSlotRuns = 0;
+static constexpr int kNextSlotRuns = 3;
+// Whether the last actor this worker ran parked on I/O. Its next work is then a completion, which
+// a POLL delivers: spinning on the run queues first only delays that poll (the reviews measured
+// the spin finding work a third of the time on the echo path).
+static thread_local bool t_lastParkedOnIo = false;
 // Worker count the last start() resolved. Sticky across phorm_actor_shutdown
 // (which deletes the runtime), so a test or diagnostic can still ask how many
 // workers a finished run actually used.
@@ -290,6 +306,9 @@ inline bool g_actorStackPaint() {
     return on;
 }
 
+Flag kActorNextSlot{"actor-next-slot", FlagTier::Internal, CacheImpact::RuntimeOnly, true,
+    "an actor woken by the actor running on a worker runs next on that worker, before its queue. Default ON"};
+
 Flag kActorInvariants{"actor-invariants", FlagTier::Debug, CacheImpact::RuntimeOnly, false,
     "check the actor scheduler's invariants at every switch, park, wake, entry and stack free, printing [actor-invariant] with the actor's last lifecycle events when one breaks"};
 
@@ -353,7 +372,8 @@ public:
 // ran out, and the time from then until the actor resumed. Printed by ActorRuntime::stop.
 struct PreemptExpiryStats {
     std::atomic<int64_t> kept{};       // re-armed in place, nothing else to run (always counted)
-    std::atomic<int64_t> refused[4]{}; // not kept: no actor / stopping / not Running / queued work
+    // not kept: no actor / stopping / not Running / queued work / the worker's maintenance due
+    std::atomic<int64_t> refused[5]{};
     std::atomic<int> lastStatus{-1};
     std::atomic<int64_t> count[2]{};   // switched: [0] nothing runnable, [1] another actor runnable
     std::atomic<int64_t> ns[2]{};
@@ -606,9 +626,12 @@ void actorWaitOwnerCheck(const RuntimeActor* a, const char* where) {
                      where);
 }
 
-// A reference drop that must not take the count below zero.
-static int dropQueueRef(RuntimeActor* a, const char* where) {
-    const int prev = a->queueRefs.fetch_sub(1, std::memory_order_acq_rel);
+// A reference drop that must not take the count below zero: the count before it, and (when
+// `statusAtDrop` is given) the status at that same instant, from the one life word.
+static int dropQueueRef(RuntimeActor* a, const char* where, ActorStatus* statusAtDrop) {
+    ActorStatus st = ActorStatus::Created;
+    const int prev = a->queueRefs.dropRef(&st);
+    if (statusAtDrop) *statusAtDrop = st;
     if (prev <= 0) {
         actorInvariant(a, "a queue reference dropped below zero (x: the count before)", where, uint64_t(int64_t(prev)), 0,
                        0);
@@ -823,8 +846,9 @@ void ActorRuntime::stop() {
         std::fprintf(stderr, "preempt-stats kept running: %lld spent budgets re-armed in place\n",
                      (long long)s.kept.load());
         std::fprintf(stderr, "preempt-stats not kept: %lld no actor, %lld stopping, %lld not Running (last status %d), "
-                     "%lld work queued\n", (long long)s.refused[0].load(), (long long)s.refused[1].load(),
-                     (long long)s.refused[2].load(), s.lastStatus.load(), (long long)s.refused[3].load());
+                     "%lld work queued, %lld maintenance due\n", (long long)s.refused[0].load(),
+                     (long long)s.refused[1].load(), (long long)s.refused[2].load(), s.lastStatus.load(),
+                     (long long)s.refused[3].load(), (long long)s.refused[4].load());
         for (int w = 0; w < 2; ++w) {
             const int64_t c = s.count[w].load();
             const int64_t ns = s.ns[w].load();
@@ -903,9 +927,15 @@ void ActorRuntime::finishStop() {
     std::vector<Message> unreceived;
     // Each state, released after the shard locks are: releaseActorState runs Phorm code.
     std::vector<ActorState*> released;
+    // The I/O ops still with the backend: withdrawn, and the kernel done with each, before the
+    // actors that hold them (and the stacks their buffers are on) are freed.
+    std::vector<ActorIoOp*> inFlight;
     actors_.forEach([&](int64_t /*id*/, std::unique_ptr<RuntimeActor>& actor) {
-        for (const Message& m : actor->mailbox) unreceived.push_back(m);
-        actor->mailbox.clear();
+        if (actor->io.pending.load(std::memory_order_acquire)) inFlight.push_back(&actor->io);
+    });
+    if (!inFlight.empty()) IoBackend::actorAbandonAtShutdown(inFlight);
+    actors_.forEach([&](int64_t /*id*/, std::unique_ptr<RuntimeActor>& actor) {
+        actor->mailbox.drainInto(unreceived);
         auto* state = static_cast<ActorState*>(actor->userData);
         if (!state) return;
         reportAbnormalDeath(state);
@@ -966,10 +996,9 @@ void ActorRuntime::waitForCompletion() {
 #ifdef PHORM_SPAWN_TIMING
 // Sub-phases of spawnActor, which the coarse breakdown showed is the single
 // largest slice of a spawn (34%). Split three ways because they have completely
-// different fixes: constructing RuntimeActor is object cost (its std::deque
-// mailbox allocates on default-construction under MSVC, plus two mutexes and a
-// condition_variable), the field stores include a std::function copy, and the
-// map insert is a sharded lock.
+// different fixes: constructing RuntimeActor is object cost (two mutexes and a
+// condition_variable; the mailbox ring allocates only at the first send), the
+// field stores include a std::function copy, and the map insert is a sharded lock.
 struct SpawnActorSubTotals {
     uint64_t make_cy = 0;     // make_unique<RuntimeActor>
     uint64_t fields_cy = 0;   // status / userData / runCallback copy
@@ -993,6 +1022,8 @@ RuntimeActor* ActorRuntime::spawnActor(std::function<void(RuntimeActor&)> runCal
     noteRunnable(actor.get(), 1);
     actor->userData = userData;
     actor->runCallback = runCallback;
+    actor->io.owner = actor.get();
+    actor->wait.owner = actor.get();
 #ifdef PHORM_SPAWN_TIMING
     uint64_t s2 = __rdtsc();
 #endif
@@ -1055,39 +1086,35 @@ void ActorRuntime::killActor(RuntimeActor* actor) {
     // parked actor, and nothing but this kill can make it Dead meanwhile (no fiber
     // runs it; a wake makes it Runnable). Our caller holds the actor's shard lock,
     // so no reclaimer erases it while we look.
-    for (int refs = actor->queueRefs.load(std::memory_order_acquire);;) {
-        if (refs == 0 && actor->status.load() == ActorStatus::Dead) {
-            actorTrace("KILL actor %p no-op (Dead, reclaim pending)", actor);
-            return;
-        }
-        if (actor->queueRefs.compare_exchange_weak(refs, refs + 1, std::memory_order_acq_rel))
-            break;
+    // The reference and the Dead status are taken in ONE atomic step on the actor's life word, so
+    // no reclaim can fall between them.
+    ActorStatus expected = ActorStatus::Created;
+    if (!actor->queueRefs.addRefAndKill(&expected)) {
+        actorTrace("KILL actor %p no-op (Dead, reclaim pending)", actor);
+        return;
     }
-    ActorStatus expected = actor->status.load();
-    while (expected != ActorStatus::Dead) {
-        if (actor->status.compare_exchange_weak(expected, ActorStatus::Dead)) {
-            actorTrace("KILL actor %p from=%s", actor, toString(expected));
-            // Stamp the reason BEFORE waking waiters / scheduling cleanup
-            // so any observer that wakes on Dead sees Killed rather than
-            // the default Unknown.
-            auto* state = static_cast<ActorState*>(actor->userData);
-            if (state && state->canary == ActorState::CANARY &&
-                state->exitReason == ExitReason::Unknown) {
-                state->exitReason = ExitReason::Killed;
-            }
-            // Wake any C++ receive() waiter — predicate reads status==Dead.
-            actor->mailboxCV.notify_all();
-            // Schedule a cleanup pop so a worker reaps the dead actor. This
-            // is mandatory for a Suspended (parked) actor — nothing else
-            // references it — and harmless for Runnable/Running, where it
-            // merely adds one more run-queue entry. The RuntimeActor is
-            // reclaimed by whichever holder drops the LAST live reference
-            // (see RuntimeActor::queueRefs and the worker-loop reclamation
-            // gate), so an extra entry can neither double-free nor leave a
-            // dangling pointer.
-            scheduleActorWithHeldRef(actor);
-            return;
+    if (expected != ActorStatus::Dead) {
+        actorTrace("KILL actor %p from=%s", actor, toString(expected));
+        // Stamp the reason BEFORE waking waiters / scheduling cleanup
+        // so any observer that wakes on Dead sees Killed rather than
+        // the default Unknown.
+        auto* state = static_cast<ActorState*>(actor->userData);
+        if (state && state->canary == ActorState::CANARY &&
+            state->exitReason == ExitReason::Unknown) {
+            state->exitReason = ExitReason::Killed;
         }
+        // Wake any C++ receive() waiter — predicate reads status==Dead.
+        actor->mailboxCV.notify_all();
+        // Schedule a cleanup pop so a worker reaps the dead actor. This
+        // is mandatory for a Suspended (parked) actor — nothing else
+        // references it — and harmless for Runnable/Running, where it
+        // merely adds one more run-queue entry. The RuntimeActor is
+        // reclaimed by whichever holder drops the LAST live reference
+        // (see RuntimeActor::queueRefs and the worker-loop reclamation
+        // gate), so an extra entry can neither double-free nor leave a
+        // dangling pointer.
+        scheduleActorWithHeldRef(actor);
+        return;
     }
     // Already Dead, so already on a cleanup path -- but a reclaimer that dropped the
     // last reference may have seen our reserve under the shard lock and backed off,
@@ -1095,6 +1122,18 @@ void ActorRuntime::killActor(RuntimeActor* actor) {
     actorTrace("KILL actor %p (already Dead): cleanup entry only", actor);
     actor->mailboxCV.notify_all();
     scheduleActorWithHeldRef(actor);
+}
+
+ExitReason ActorRuntime::graveReason(int64_t id, std::string* message) {
+    {
+        std::lock_guard<std::mutex> gl(graveyardMutex_);
+        auto it = graveyard_.find(id);
+        if (it != graveyard_.end()) {
+            *message = it->second.message;
+            return it->second.reason;
+        }
+    }
+    return (id > 0 && id < nextActorId_.load(std::memory_order_acquire)) ? ExitReason::Normal : ExitReason::Unknown;
 }
 
 bool ActorRuntime::isActorAlive(RuntimeActor* actor) {
@@ -1109,11 +1148,11 @@ void ActorRuntime::send(RuntimeActor* actor, const Message& message) {
         std::lock_guard<std::mutex> lock(actor->mailboxMutex);
         actor->mailbox.push_back(message);
     }
-    // Wake any C++ thread blocked in the synchronous `receive()` path
-    // (non-actor receivers). Independent of the actor's WaitSet wake
-    // below — actor receivers go through the WaitSet path; this CV is
-    // only for cross-thread synchronous waiters.
-    actor->mailboxCV.notify_one();
+    // Wake a C++ thread blocked in the synchronous `receive()` path (a non-actor receiver), if
+    // one waits. Independent of the actor's WaitSet wake below -- actor receivers go through the
+    // WaitSet path. A waiter counts itself under the mutex before it checks the mailbox, so one
+    // that checked before this push is counted by now, and one that checks after sees the push.
+    if (actor->syncReceivers.load(std::memory_order_acquire) > 0) actor->mailboxCV.notify_one();
 
     // Route the wake through notifyActor: if the actor is parked on a
     // WaitSet that includes the Message bit, wake it; if it's parked
@@ -1122,6 +1161,14 @@ void ActorRuntime::send(RuntimeActor* actor, const Message& message) {
     // until the actor's resume path next checks it. Either way, no
     // stray wake-then-stale-receive bug.
     notifyActor(actor, WaitSet::Bits::Message);
+}
+
+void MessageRing::grow() {
+    // Doubled (8 at the first send), the messages moved to the front in order.
+    std::vector<Message> bigger(buf_.empty() ? 8 : buf_.size() * 2);
+    for (size_t i = 0; i < count_; ++i) bigger[i] = buf_[(head_ + i) & (buf_.size() - 1)];
+    buf_.swap(bigger);
+    head_ = 0;
 }
 
 // The mailbox's oldest message, taken. Caller holds mailboxMutex and has seen it non-empty.
@@ -1220,7 +1267,7 @@ bool ActorRuntime::tryReceiveOrSuspendWithTimeout(RuntimeActor* actor,
         // A resumed call keeps its deadline, and its timers_ entry, which is
         // erased only by expiring, still names it.
         actor->wait.arm(waitBits, deadline);
-        if (!resumed) timers_.emplace(deadline, TimerEntry{actor, TimerKind::Receive, 0});
+        if (!resumed) addTimerLocked(actor, deadline, TimerKind::Receive, 0);
         return false;
     }
     takeOldest(actor, message);
@@ -1252,7 +1299,7 @@ void ActorRuntime::armSleep(RuntimeActor* actor, int64_t deadline) {
     // path holds while it consumes one); Timer alone, so a send leaves the sleep parked.
     auto tlock = timerMutexLock(timerMutex_);
     actor->wait.arm(uint32_t(WaitSet::Bits::Timer), deadline);
-    timers_.emplace(deadline, TimerEntry{actor, TimerKind::Receive, 0});
+    addTimerLocked(actor, deadline, TimerKind::Receive, 0);
 }
 
 bool ActorRuntime::addDeathWaiter(int64_t target, int64_t waiter) {
@@ -1272,7 +1319,7 @@ void ActorRuntime::armDeathWait(RuntimeActor* actor, int64_t deadline, bool firs
     auto tlock = timerMutexLock(timerMutex_);
     const uint32_t bits = uint32_t(WaitSet::Bits::Death) | (deadline > 0 ? uint32_t(WaitSet::Bits::Timer) : 0u);
     actor->wait.arm(bits, deadline);
-    if (first && deadline > 0) timers_.emplace(deadline, TimerEntry{actor, TimerKind::Receive, 0});
+    if (first && deadline > 0) addTimerLocked(actor, deadline, TimerKind::Receive, 0);
 }
 
 void ActorRuntime::removeDeathWaiter(int64_t target, int64_t waiter) {
@@ -1285,19 +1332,60 @@ void ActorRuntime::removeDeathWaiter(int64_t target, int64_t waiter) {
 }
 
 int64_t ActorRuntime::earliestDeadlineMs() {
+    return earliestDeadline_.load(std::memory_order_acquire);
+}
+
+void ActorRuntime::noteEarliestLocked() {
+    earliestDeadline_.store(timers_.empty() ? 0 : timers_.begin()->first, std::memory_order_release);
+}
+
+void ActorRuntime::dropTimerLocked(RuntimeActor* actor) {
+    const int64_t key = actor->timerKey.load(std::memory_order_relaxed);
+    if (key == 0) return;
+    timers_.erase({key, actor});
+    actor->timerKey.store(0, std::memory_order_release);
+    noteEarliestLocked();
+}
+
+void ActorRuntime::dropTimer(RuntimeActor* actor) {
     auto lock = timerMutexLock(timerMutex_);
-    if (timers_.empty()) return 0;
-    return timers_.begin()->first;
+    dropTimerLocked(actor);
+}
+
+void ActorRuntime::addTimerLocked(RuntimeActor* actor, int64_t deadline, TimerKind kind, uint64_t seq) {
+    dropTimerLocked(actor);
+    const int64_t was = earliestDeadline_.load(std::memory_order_relaxed);
+    timers_.emplace(deadline, actor);
+    actor->timerKey.store(deadline, std::memory_order_release);
+    actor->timerKind = static_cast<uint8_t>(kind);
+    actor->timerSeq = seq;
+    noteEarliestLocked();
+    // A parked worker's poll is clamped to the earliest deadline it saw when it parked: one
+    // earlier than that would wait out the later one. Wake one to clamp again.
+    if ((was == 0 || deadline < was) && parkedWorkers_.load(std::memory_order_acquire) > 0) IoBackend::wakeup();
+}
+
+void ActorRuntime::maintenanceTick(std::vector<IoCompletion>& completions) {
+    t_lastTickMs = steadyNowMs();
+    processExpiredTimers();   // returns at once when nothing is due
+    // An actor op's completion is delivered inside the poll; `completions` holds only the
+    // io_*_async API's, which no actor waits for.
+    IoBackend::poll(completions, 0);
+    // A wake it took was for a parked worker, which this one is not: passed on.
+    for (int w = IoBackend::lastPollWakes(); w > 0; --w) IoBackend::wakeup();
 }
 
 void ActorRuntime::processExpiredTimers() {
     int64_t now = steadyNowMs();
-    // (actor, kind) for each fired timer; we drain timers_ under lock,
-    // then invoke side-effects (cancelOp, notifyActor) outside the lock
-    // to avoid holding timerMutex_ across IoBackend / scheduleActor calls.
+    // Nothing due: decided without the lock (every park comes here, most with no deadline due).
+    const int64_t due = earliestDeadlineMs();
+    if (due == 0 || due > now) return;
+    // Each fired timer's actor; we drain timers_ under lock, then wake outside it to avoid
+    // holding timerMutex_ across scheduleActor. A timer only publishes Timer and wakes: the actor
+    // withdraws its own I/O op if it has one (only the owner cancels; actorIoStep).
     // `actorId` is taken here, while the entry's reference keeps the actor alive, so the
     // perturb-build detector below can ask whether it is still live without reading it.
-    struct Fired { RuntimeActor* actor; int64_t actorId; TimerKind kind; uint64_t opId; };
+    struct Fired { RuntimeActor* actor; int64_t actorId; };
     std::vector<Fired> fired;
     // Every entry in `fired` has its deadline consumed and holds a reference on its actor, so
     // each must be woken once and its reference dropped once. The passes below do both; if
@@ -1325,41 +1413,24 @@ void ActorRuntime::processExpiredTimers() {
         auto lock = timerMutexLock(timerMutex_);
         while (!timers_.empty() && timers_.begin()->first <= now) {
             auto it = timers_.begin();
-            int64_t entryDeadline = it->first;
-            TimerEntry entry = it->second;
+            const int64_t entryDeadline = it->first;
+            RuntimeActor* a = it->second;
             timers_.erase(it);
+            a->timerKey.store(0, std::memory_order_release);
 
-            RuntimeActor* a = entry.actor;
-            // Staleness check: a successful wake (send / IO completion)
-            // clears wait.timerDeadline to 0 in its resume path, so an
-            // entry whose deadline no longer matches is stale and
-            // skipped.
+            // An entry is dropped when its wait ends (WaitSet::reset), so it is its actor's
+            // current deadline; these two checks are what a wait re-armed without a reset would
+            // need. The deadline: a resumed timed receive keeps its own across a spurious wake.
             if (a->wait.timerDeadline != entryDeadline) {
                 continue;
             }
-            // Snapshot the IO op handle while we still hold the lock —
-            // the resume path may null wait.pendingIoOp the instant we
-            // release timerMutex_. For Receive kind there's no op handle.
-            uint64_t op = (entry.kind == TimerKind::Read) ? a->wait.pendingIoOp : 0;
-            // Second staleness check, for Read entries only, and the one that
-            // is exact. The deadline test above compares a millisecond VALUE,
-            // and nothing removes a timers_ entry when its select resolves by
-            // message or bytes -- the entry is only erased by expiring. So a
-            // leftover entry outlives its park, and when the next park arms the
-            // same idle_ms within the same millisecond it produces the SAME
-            // deadline value and the leftover passes. It would then cancel a
-            // read belonging to a park it was never registered for.
-            //
-            // opIds are never reused, so this names exactly one op for all time,
-            // as cancellation does. It must come
-            // BEFORE the timerDeadline clear below: consuming the deadline on
-            // behalf of a stale entry would leave the LIVE park with no
-            // deadline, and its own entry would then be skipped by the check
-            // above and the park would never time out.
-            if (entry.kind == TimerKind::Read && op != entry.opId) {
-                actorTrace("TIMER stale entry actor %p deadline=%lld registeredOp=%llu pendingOp=%llu (skipped)",
+            // A Read entry names the I/O registration it was made for. It must come BEFORE the
+            // timerDeadline clear below: consuming the deadline on behalf of a stale entry would
+            // leave the LIVE wait with no deadline, and it would never time out.
+            if (a->timerKind == uint8_t(TimerKind::Read) && a->wait.deadlineSeq != a->timerSeq) {
+                actorTrace("TIMER stale entry actor %p deadline=%lld registered=%llu current=%llu (skipped)",
                            a, (long long)entryDeadline,
-                           (unsigned long long)entry.opId, (unsigned long long)op);
+                           (unsigned long long)a->timerSeq, (unsigned long long)a->wait.deadlineSeq);
                 continue;
             }
             // Keep the actor alive past the lock: everything below runs
@@ -1370,42 +1441,22 @@ void ActorRuntime::processExpiredTimers() {
             // drop through reapIfLast reclaims instead. Dead with no
             // references is a reclamation already under way: skip it.
             // The entry is pushed FIRST, so a failed push holds no reference.
-            fired.push_back({a, a->id, entry.kind, op});
-            {
-                int refs = a->queueRefs.load(std::memory_order_acquire);
-                bool held = false;
-                while (!held) {
-                    if (refs == 0 && a->status.load() == ActorStatus::Dead) break;
-                    racePerturbYield();  // expose a kill and reclaim between the check and the claim
-                    held = a->queueRefs.compare_exchange_weak(refs, refs + 1,
-                                                              std::memory_order_acq_rel);
-                }
-                if (!held) {
-                    fired.pop_back();
-                    continue;
-                }
+            fired.push_back({a, a->id});
+            racePerturbYield();  // expose a kill and reclaim before the claim
+            if (!a->queueRefs.addRefUnlessReclaiming()) {
+                fired.pop_back();
+                continue;
             }
             // Mark the deadline consumed so concurrent IO completion's
             // resume path (or a duplicate timer entry) treats subsequent
             // events as stale.
             a->wait.timerDeadline = 0;
         }
+        noteEarliestLocked();
     }
-    // For each fired timer: publish Timer FIRST, then cancel any pending IO.
-    //
-    // The order matters. Cancelling first makes IOCP deliver
-    // ERROR_OPERATION_ABORTED for the read WE just cancelled; that completion
-    // runs actorIoCallback -> notifyActor(IoComplete), which both sets the
-    // IoComplete bit AND wakes the actor. An actor resuming in the window
-    // before notifyActor(Timer) ran would decode IoComplete-with-no-Timer, miss
-    // the "cancelled read" case, and return the abort status as if it were a
-    // byte count -- SelectResult::Error on a plain idle timeout.
-    //
-    // Publishing Timer first closes it: the actor either sees Timer alone
-    // (decodes Timeout) or Timer+IoComplete (also decodes Timeout). It can
-    // never see an IoComplete caused by our own cancellation without
-    // the Timer bit that explains it. The late abort completion is discarded
-    // by the ioGeneration bump in the resume path.
+    // For each fired timer: publish Timer and wake. An actor with an I/O op in flight withdraws
+    // it itself once it runs (actorIoStep), and waits for the op's completion when one is still
+    // coming, so the Timer bit is always there to explain an abort it caused.
     // A fired entry's actor must still be live when this loop touches it outside timerMutex_:
     // gone from the map means reclaimed, and the touch is a use after free. The actor is not
     // read, only named, since it may be gone.
@@ -1420,35 +1471,10 @@ void ActorRuntime::processExpiredTimers() {
         const Fired& f = fired[guard.woken];
         reportIfReclaimed(f, "the Timer publish");
         racePerturbYield();  // expose a message winning after the deadline was consumed
-        // 1. Publish Timer WITHOUT waking. Any IoComplete produced by the
-        //    cancel in step 2 is now guaranteed to be accompanied by Timer.
+        // notifyActor's rule: only the source which actually set the bit owns the wake.
         const uint32_t prev = f.actor->wait.readyMask.fetch_or(
             uint32_t(WaitSet::Bits::Timer), std::memory_order_acq_rel);
-
-        // 2. Cancel while the actor is still parked. Doing this after the wake
-        //    would let the actor resume, decode Timeout, and re-enter select --
-        //    submitting a SECOND read on the same socket into the same buffer
-        //    while the first is still in flight, which can consume bytes the
-        //    new read then misses. cancelOp validates the handle against
-        //    pendingOps_ under its own lock, and the op cannot have been freed
-        //    here because it has not completed (that is why the timer fired).
-        if (f.kind == TimerKind::Read && f.opId) {
-            // Safe even though the snapshot above was taken under timerMutex_
-            // and the actor may have resumed and re-armed since: the ID names
-            // exactly one op for all time, so if that op already drained this
-            // is a clean miss rather than a cancel landing on its successor.
-            IoBackend::cancelOp(f.opId);
-        }
-
-        // Perturb window 4: between the cancel and the wake. cancelOp is itself
-        // a wake route -- the abort completion it provokes runs actorIoCallback
-        // -> notifyActor(IoComplete), which can resume the actor, let it decode
-        // Timer+IoComplete as Timeout, clear the WaitSet and re-arm before we
-        // get here. Our wake then lands on the NEW park, which has no bit set.
         racePerturbYield();  // expose the wake-after-re-arm window
-
-        // 3. Wake, preserving notifyActor's rule that only the source which
-        //    actually set the bit owns the wake.
         reportIfReclaimed(f, "the wake");
         if (!(prev & uint32_t(WaitSet::Bits::Timer))) {
             wakeIfParked(f.actor, WaitSet::Bits::Timer);
@@ -1462,22 +1488,17 @@ void ActorRuntime::processExpiredTimers() {
 }
 
 
-void ActorRuntime::registerReadDeadline(RuntimeActor* actor, uint64_t opId,
-                                         int64_t deadline_ms) {
-    if (!actor || !opId) return;
+void ActorRuntime::registerReadDeadline(RuntimeActor* actor, int64_t deadline_ms) {
     actorWaitOwnerCheck(actor, "registering a read deadline");
-    // Submit-side helper has already set wait.enabledMask=IoComplete and
-    // wait.pendingIoOp=0. Layer Timer on top. The Timer staleness
-    // rule keys on wait.timerDeadline; setting it after the timers_
-    // insertion is fine because the timer thread re-validates under
-    // timerMutex_ before firing (see processExpiredTimers).
+    // The wait is armed (IoComplete); Timer goes on top. The fields are written under
+    // timerMutex_, which the timer reads them under: a wait armed and timed out before this
+    // returns is still told apart by its seq.
+    const uint64_t seq = ++actor->deadlineSeqDrawn;
+    auto lock = timerMutexLock(timerMutex_);
     actor->wait.enabledMask |= uint32_t(WaitSet::Bits::Timer);
-    actor->wait.pendingIoOp  = opId;
+    actor->wait.deadlineSeq = seq;
     actor->wait.timerDeadline = deadline_ms;
-    {
-        auto lock = timerMutexLock(timerMutex_);
-        timers_.emplace(deadline_ms, TimerEntry{actor, TimerKind::Read, opId});
-    }
+    addTimerLocked(actor, deadline_ms, TimerKind::Read, seq);
 }
 
 Message ActorRuntime::receive(RuntimeActor* actor) {
@@ -1485,9 +1506,12 @@ Message ActorRuntime::receive(RuntimeActor* actor) {
 
     std::unique_lock<std::mutex> lock(actor->mailboxMutex);
 
+    // Counted under the mutex, before the first check (send says why that ordering matters).
+    actor->syncReceivers.fetch_add(1, std::memory_order_acq_rel);
     actor->mailboxCV.wait(lock, [actor]() {
         return !actor->mailbox.empty() || actor->status.load() == ActorStatus::Dead;
     });
+    actor->syncReceivers.fetch_sub(1, std::memory_order_acq_rel);
 
     if (actor->status.load() == ActorStatus::Dead || actor->mailbox.empty()) {
         return Message();
@@ -1593,6 +1617,8 @@ void ActorRuntime::workerLoop(int workerId) {
 
     const size_t numShards = runShards_.size();
     const size_t homeShard = static_cast<size_t>(workerId) % numShards;
+    int popsSinceTick = 0;
+    t_lastTickMs = steadyNowMs();   // nothing is overdue at a worker's start
 
     while (running_ && !shuttingDown_) {
         // Drain the run queue — run all ready actors before polling I/O.
@@ -1601,10 +1627,20 @@ void ActorRuntime::workerLoop(int workerId) {
         // non-empty shard it finds.
         while (running_) {
             size_t fromShard = homeShard;
-            RuntimeActor* actor = popRunnable(homeShard, fromShard);
-            if (!actor) break;
-            actorTrace("POP actor %p from queue", actor);
-            wakeForQueuedWork(fromShard);
+            if (++popsSinceTick >= kTickPops || t_tickDue) {
+                popsSinceTick = 0;
+                t_tickDue = false;
+                maintenanceTick(completions);
+            }
+            RuntimeActor* actor = takeNextSlot();
+            if (actor) {
+                actorTrace("POP actor %p from the next slot", actor);
+            } else {
+                actor = popRunnable(homeShard, fromShard);
+                if (!actor) break;
+                actorTrace("POP actor %p from queue", actor);
+                wakeForQueuedWork(fromShard);
+            }
 
             // CAS: Runnable → Running. Only one worker succeeds.
             ActorStatus expected = ActorStatus::Runnable;
@@ -1619,7 +1655,7 @@ void ActorRuntime::workerLoop(int workerId) {
                     // requeued — release the reference this run-queue entry
                     // carried and move on. The owner, or a later entry,
                     // reaches the reclamation gate at its own last drop.
-                    dropQueueRef(actor, "a run entry for an actor not Runnable");
+                    dropQueueRef(actor, "a run entry for an actor not Runnable", nullptr);
                     continue;
                 }
                 // Actor was killed externally (killActor pushed a Dead actor
@@ -1642,7 +1678,7 @@ void ActorRuntime::workerLoop(int workerId) {
                 // Corrupt ActorState — skip the cleanup teardown (it would
                 // deref the dead-canary state) but still release this entry's
                 // reference. "Should never happen" diagnostic path.
-                dropQueueRef(actor, "a dead canary");
+                dropQueueRef(actor, "a dead canary", nullptr);
                 continue;
             }
             settleAfterRun(actor, killedBeforeRun);
@@ -1650,11 +1686,50 @@ void ActorRuntime::workerLoop(int workerId) {
         }
 
         if (!running_) break;
-        if (spinForWork(homeShard)) continue;  // back to drain loop
+        if (!t_lastParkedOnIo && spinForWork(homeShard)) continue;  // back to drain loop
         parkAndPoll(workerId, homeShard, completions);
+    }
+    // An actor left in the next slot goes back to a queue, with the slot's reference.
+    if (RuntimeActor* left = t_nextSlot) {
+        t_nextSlot = nullptr;
+        pushRunEntry(left, false);
     }
 
     RUNTIME_DEBUG("Worker %d stopped", workerId);
+}
+
+RuntimeActor* ActorRuntime::takeNextSlot() {
+    RuntimeActor* actor = t_nextSlot;
+    if (!actor) {
+        t_nextSlotRuns = 0;
+        return nullptr;
+    }
+    t_nextSlot = nullptr;
+    if (t_nextSlotRuns < kNextSlotRuns) {
+        ++t_nextSlotRuns;
+        return actor;
+    }
+    // Its turn is used up: to the back of this worker's queue (the slot's reference with it).
+    t_nextSlotRuns = 0;
+    pushRunEntry(actor, false);
+    return nullptr;
+}
+
+void ActorRuntime::scheduleWoken(RuntimeActor* actor) {
+    static const bool slotOn = kActorNextSlot.asBool();
+    // Only for a wake made by an actor body on a worker: a wake from a poller, a timer or a
+    // thread outside the runtime has no actor about to yield here. A spawn never comes here (a
+    // spawned actor must not wait for its spawner to yield: pushRunEntry says why).
+    if (!slotOn || g_currentActorState == nullptr || t_homeShard < 0) {
+        scheduleActor(actor);
+        return;
+    }
+    actor->queueRefs.fetch_add(1, std::memory_order_acq_rel);   // the slot's reference
+    RuntimeActor* displaced = t_nextSlot;
+    t_nextSlot = actor;
+    actorTrace("NEXT_SLOT actor %p (displaced %p)", actor, displaced);
+    // The one it displaces is queued where any worker can take it, with the slot's reference.
+    if (displaced) pushRunEntry(displaced, false);
 }
 
 // The next runnable actor: the home shard first, then outward (home, home+1, ...),
@@ -1706,12 +1781,14 @@ RuntimeActor* ActorRuntime::popRunnable(size_t homeShard, size_t& fromShard) {
 // One actor preempted over and over, with every shard empty, wakes nobody: the storm the
 // own-shard skip exists to prevent does not arise.
 void ActorRuntime::wakeForQueuedWork(size_t fromShard) {
+    // The cheap reasons first, before the scan: nobody to wake, or a worker already searching.
+    const int parked = parkedWorkers_.load(std::memory_order_acquire);
+    if (parked == 0 || searching_.load(std::memory_order_acquire) > 0) return;
     bool queued = false;
     for (size_t k = 0; !queued && k < runShards_.size(); ++k)
         queued = runShards_[k]->size_.load(std::memory_order_acquire) > 0;
-    const int parked = parkedWorkers_.load(std::memory_order_acquire);
     actorTrace("WAKE_CHECK from=%zu queued=%d parked=%d", fromShard, (int)queued, parked);
-    if (!queued || parked == 0) return;
+    if (!queued) return;
     if (wakePending_.exchange(true, std::memory_order_acq_rel)) {
         actorTrace("WAKE_SKIP pending");
         return;
@@ -1769,6 +1846,7 @@ void ActorRuntime::settleAfterRun(RuntimeActor* actor, bool killedBeforeRun) {
     // inside runCallback (via tryReceiveOrSuspend* or the
     // io_read_tmo submit path), enabledMask is non-zero.
     uint32_t enabled = actor->wait.enabledMask;
+    t_lastParkedOnIo = !killedBeforeRun && (enabled & uint32_t(WaitSet::Bits::IoComplete)) != 0;
 
     if (killedBeforeRun) {
         // Status already Dead (killActor). Fall through to the
@@ -1894,26 +1972,35 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
     // pop from touching freed memory. The last holder
     // always reaches here, so a killed actor is still reliably reaped.
     //
-    // Dead is read BEFORE the drop. Read after it, a worker that parked
-    // the actor (Suspended) and dropped to zero could then see a kill's
-    // Dead -- and the kill's own cleanup pop reaches zero too, so two
-    // holders reclaim, the second through a stale state pointer. Once
-    // Dead the count never rises from zero (killActor will not take a
-    // reference on a Dead actor with none; every reschedule is a CAS that
-    // fails on Dead), so exactly one holder that saw Dead first reaches it.
+    // Dead is taken AT the drop, from the same atomic step (ActorLifeWord::dropRef), never read
+    // after it: read after, a worker that parked the actor (Suspended) and dropped to zero could
+    // see a kill's Dead -- and the kill's own cleanup pop reaches zero too, so two holders would
+    // reclaim, the second through a stale state pointer. Once Dead the count never rises from zero
+    // (killActor will not take a reference on a Dead actor with none; every reschedule is a CAS
+    // that fails on Dead), so exactly one holder's drop reaches zero on a Dead actor.
     const bool deadBeforeDrop = actor->status.load() == ActorStatus::Dead;
+    // A DEAD actor's I/O op still with the backend holds a reference that only its completion
+    // drops, and a read on a quiet socket may never complete: withdrawn here, by the holder that
+    // would otherwise leave the op's reference as the last. `pending` implies the op's reference,
+    // so two references are exactly this holder's and the op's: no worker runs the actor and
+    // none will. Withdrawn, the op drops its reference (Linux); cancelled, its completion comes
+    // and drops it (Windows), and the actor -- whose stack the op may be writing into -- is
+    // reclaimed only then. A second holder doing the same finds nothing to withdraw.
+    if (deadBeforeDrop && actor->io.pending.load(std::memory_order_acquire) &&
+        actor->queueRefs.load(std::memory_order_acquire) == 2) {
+        actorTrace("CLEANUP actor %p withdraws its I/O op", actor);
+        IoBackend::actorWithdraw(&actor->io);
+    }
     racePerturbYield();  // expose a death between the status read and the drop
-    const bool lastRef = (dropQueueRef(actor, "the reclamation gate") == 1);
-    if (!lastRef) return;
-    // The last drop of an actor that was live when we read its status: if it died
-    // since (a send ran it to completion on another worker, or a kill, whose own
-    // holders dropped while we stalled between the read and the drop), nobody else
-    // will reclaim it -- every other reference is gone -- so this drop must. Still
-    // live: any later death brings a new reference (a kill takes one, a run is
-    // scheduled with one), whose holder reclaims. The decision is made again under
-    // the shard lock below (Dead, no references, the state re-read), so two holders
-    // that both reach here cannot both reclaim.
-    if (!deadBeforeDrop && actor->status.load() != ActorStatus::Dead) return;
+    // The drop and the status at its instant, in one atomic step (ActorLifeWord). The last drop
+    // of a Dead actor reclaims it: whatever killed it or ran it to completion meanwhile, every
+    // other reference is gone, so this drop must. The last drop of a LIVE actor (a parked one)
+    // does not, and reads nothing after: any later death brings a new reference (a kill takes
+    // one, a run is scheduled with one), whose holder reclaims -- and may already have freed
+    // the actor, which a status read after the drop would then touch. The decision is made
+    // again under the shard lock below, so two holders cannot both reclaim.
+    ActorStatus atDrop = ActorStatus::Created;
+    if (dropQueueRef(actor, "the reclamation gate", &atDrop) != 1 || atDrop != ActorStatus::Dead) return;
     PROFILE("ActorRuntime::cleanupDead");
     actorTrace("CLEANUP actor %p", actor);
     if (g_actorInvariants()) {
@@ -1948,7 +2035,7 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
     std::string pendingExitMessage;
     // The messages its mailbox still holds, the mailbox's to drop -- after the shard lock, for
     // the same reason: a drop function is Phorm code.
-    std::deque<Message> unreceived;
+    std::vector<Message> unreceived;
 
     const bool erased = actors_.visitAndMaybeErase(id,
             [&](std::unique_ptr<RuntimeActor>& /*slot*/) -> bool {
@@ -1991,10 +2078,7 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
             if (actor->queueRefs.load(std::memory_order_acquire) != 0) {
                 return false;
             }
-            for (auto it = timers_.begin(); it != timers_.end(); ) {
-                if (it->second.actor == actor) it = timers_.erase(it);
-                else ++it;
-            }
+            dropTimerLocked(actor);
         }
         // Snapshot the exit reason into the graveyard
         // BEFORE we tear ActorState down. Phorm callers
@@ -2002,8 +2086,11 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
         // wait_for_actor returns true; once the erase at
         // the bottom of this lambda lands, future visits
         // miss and the graveyard is the only source.
+        // Only a death that was NOT normal is recorded: an id the runtime issued that is neither
+        // live nor in the graveyard ended normally (graveReason), so the common death costs no
+        // entry. Recording every one grew the map by ~70 bytes per actor ever spawned.
         if (state && state->canary == ActorState::CANARY) {
-            {
+            if (state->exitReason != ExitReason::Normal) {
                 std::lock_guard<std::mutex> gl(graveyardMutex_);
                 graveyard_[id] = GraveEntry{state->exitReason, deathMessage(state)};
             }
@@ -2016,8 +2103,7 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
         // doesn't double-hold.
         {
             std::lock_guard<std::mutex> mb(actor->mailboxMutex);
-            unreceived = std::move(actor->mailbox);
-            actor->mailbox.clear();
+            actor->mailbox.drainInto(unreceived);
         }
         {
             std::lock_guard<std::mutex> ml(actor->monitorsMutex);
@@ -2154,8 +2240,13 @@ bool ActorRuntime::spinForWork(size_t homeShard) {
     const int kSpinIters = spinItersFlag >= 0 ? spinItersFlag : 64;
     const bool stats = ioStatsOn();
     const uint64_t t0 = stats ? ioStatNow() : 0;
+    // Counted as searching while it spins: a push meanwhile skips its wake. Sequentially
+    // consistent with the push's queue-size store and parkAndPoll's rescan (pushRunEntry says
+    // why that ordering is what makes the skip safe).
+    searching_.fetch_add(1, std::memory_order_seq_cst);
     // actor-io-stats: the spin's count, whether it found work, and its cycles.
     auto account = [&](bool found) {
+        searching_.fetch_sub(1, std::memory_order_seq_cst);
         if (!stats) return found;
         ioStatAdd(IoStat::SpinCalls, 1);
         if (found) ioStatAdd(IoStat::SpinFoundWork, 1);
@@ -2191,15 +2282,16 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
     // We rescan one more time under each shard lock after the
     // fetch_add to close the lost-wakeup race with producers that
     // already loaded parkedWorkers_ (saw 0) before we incremented.
-    parkedWorkers_.fetch_add(1, std::memory_order_acq_rel);
+    // The rescan reads the size hints with no lock: the count and the reads are sequentially
+    // consistent with a push's size store and its loads of the counts (pushRunEntry says why
+    // that is enough). It took every shard's lock, eleven a request on Linux's echo.
+    parkedWorkers_.fetch_add(1, std::memory_order_seq_cst);
     ioStatCount(IoStat::ParkPollCalls);
     bool haveWork = false;
     for (size_t step = 0; step < numShards; ++step) {
         size_t idx = (homeShard + step) % numShards;
-        RunQueueShard& s = *runShards_[idx];
-        ioStatCount(IoStat::ParkRescanLocks);
-        auto lock = shardMutexLock(s.mtx);
-        if (!s.queue.empty()) { haveWork = true; break; }
+        ioStatCount(IoStat::ParkRescans);
+        if (runShards_[idx]->size_.load(std::memory_order_seq_cst) > 0) { haveWork = true; break; }
     }
     if (haveWork) {
         ioStatCount(IoStat::ParkFoundWork);
@@ -2221,6 +2313,9 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
         if (until < pollTimeoutMs) pollTimeoutMs = static_cast<int>(until);
     }
 
+    // An actor op's completion is delivered inside the poll, on this thread (actorIoComplete); its
+    // wake pushes to this worker's own shard, which it drains next. `completions` holds only the
+    // io_*_async API's, which no actor waits for.
     actorTrace("IOCP_POLL_ENTER worker=%d timeout=%d", workerId, pollTimeoutMs);
     int count = IoBackend::poll(completions, pollTimeoutMs);
     actorTrace("IOCP_POLL_EXIT worker=%d count=%d", workerId, count);
@@ -2231,33 +2326,12 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
     // (decremented) value.
     wakePending_.store(false, std::memory_order_release);
     actorTrace("PENDING_CLEAR worker=%d", workerId);
-    for (int i = 0; i < count; ++i) {
-        handleIoCompletion(completions[i]);
-    }
     // After the poll returns (whether due to IO completion, the
     // sentinel wakeup, or our deadline-clamped timeout), drain any
     // expired timed-receive entries so their actors wake with
     // `receiveTimedOut=true` and bail from receive(timeout) cleanly.
     processExpiredTimers();
-}
-
-void ActorRuntime::ioLoop() {
-    RUNTIME_DEBUG("I/O thread started");
-
-    std::vector<IoCompletion> completions;
-    completions.reserve(64);
-
-    while (running_ && !shuttingDown_) {
-        int count = IoBackend::poll(completions, 100);  // 100ms timeout (IOCP returns immediately on completion)
-
-        if (count > 0) {
-            for (const auto& completion : completions) {
-                handleIoCompletion(completion);
-            }
-        }
-    }
-
-    RUNTIME_DEBUG("I/O thread stopped");
+    t_lastTickMs = steadyNowMs();   // this was the maintenance a tick does
 }
 
 extern "C" void phorm_schedule_timing_dump() {
@@ -2398,8 +2472,13 @@ void ActorRuntime::pushRunEntry(RuntimeActor* actor, bool takeRef) {
         // this entry finishes its iteration. See RuntimeActor::queueRefs.
         if (takeRef) actor->queueRefs.fetch_add(1, std::memory_order_relaxed);
         s.queue.push_back(actor);
-        // Best-effort size hint read lock-free by worker spin-waits.
-        s.size_.store(static_cast<int>(s.queue.size()), std::memory_order_release);
+        // The size hint, read lock-free by spinning and parking workers. SEQUENTIALLY CONSISTENT,
+        // as the searching_ and parkedWorkers_ loads below and a parking worker's increment then
+        // rescan are: in that one order either this push sees the worker counted (searching,
+        // so it will find the push; or parked, so it is woken), or the worker's rescan, after
+        // its count, sees this size. A release store and an acquire load could each miss the
+        // other (a store-load reorder), and a worker would sleep its full poll on queued work.
+        s.size_.store(static_cast<int>(s.queue.size()), std::memory_order_seq_cst);
         // Push side of the run-queue scaling-bottleneck amplifier; see
         // the workerLoop pop-side comment for what this measures.
         racePerturbYield();
@@ -2479,7 +2558,13 @@ void ActorRuntime::pushRunEntry(RuntimeActor* actor, bool takeRef) {
 #ifdef PHORM_SPAWN_TIMING
     g_schedTotals.wasEmptyHits++;
 #endif
-    if (parkedWorkers_.load(std::memory_order_acquire) == 0) {
+    // A worker searching (spinForWork) will find this push, or count itself parked and rescan
+    // after: no wake needed (the size store above says why the ordering makes this safe).
+    if (searching_.load(std::memory_order_seq_cst) > 0) {
+        actorTrace("PUSH_WAKE_SKIP searching actor %p", actor);
+        return;
+    }
+    if (parkedWorkers_.load(std::memory_order_seq_cst) == 0) {
 #ifdef PHORM_SPAWN_TIMING
         uint64_t a2 = __rdtsc();
         g_schedTotals.wakeupSkip_cy += (a2 - a1);
@@ -2529,10 +2614,25 @@ int ActorRuntime::runnableApprox() const {
 bool ActorRuntime::keepsWorkerAfterSpentBudget(const RuntimeActor* self) {
     static const bool enabled = kActorKeepWorker.asBool();
     if (!enabled) return false;
+    // An actor kept in place never returns to its worker's drain loop, whose tick is the only
+    // thing besides a parked worker that runs the passed deadlines and the waiting completions.
+    // So a keep is refused, and the drain loop ticks at once (t_tickDue), when that work is
+    // there: a deadline has passed, or no worker is parked to deliver completions and this one
+    // has not ticked for kTickMs. Not run here: this is the actor's fiber, and a completion or a
+    // deadline can reclaim a dead actor, which runs its destructors. Only these refuse: a switch
+    // per budget costs a lone actor 8-10% (the keep's own test).
+    auto maintenanceDue = [this]() {
+        const int64_t now = steadyNowMs();
+        const int64_t due = earliestDeadlineMs();
+        if (due > 0 && due <= now) return true;
+        return parkedWorkers_.load(std::memory_order_acquire) == 0 && now - t_lastTickMs >= kTickMs;
+    };
     const int why = !self ? 0
                   : !running_.load(std::memory_order_acquire) ? 1
                   : self->status.load(std::memory_order_acquire) != ActorStatus::Running ? 2
-                  : runnableApprox() != 0 ? 3 : -1;
+                  : runnableApprox() != 0 || t_nextSlot != nullptr ? 3
+                  : maintenanceDue() ? 4 : -1;
+    if (why == 4) t_tickDue = true;
     if (why >= 0) {
         g_preemptExpiryStats.refused[why].fetch_add(1, std::memory_order_relaxed);
         if (why == 2) g_preemptExpiryStats.lastStatus.store(static_cast<int>(self->status.load()));
@@ -2599,28 +2699,7 @@ void ActorRuntime::wakeIfParked(RuntimeActor* actor, WaitSet::Bits bit) {
         actorTrace("WAKE actor %p bit=0x%x lands on a re-armed park (mask=0x0 enabled=0x%x)",
                    actor, uint32_t(bit), actor->wait.enabledMask);
     }
-    scheduleActor(actor);
-}
-
-void ActorRuntime::handleIoCompletion(const IoCompletion& completion) {
-    PROFILE("ActorRuntime::handleIoCompletion");
-    actorTrace("IOCP_COMPLETION type=%d success=%d bytes=%lld sock=%lld",
-        (int)completion.type, completion.result.success,
-        (long long)completion.result.bytesTransferred,
-        (long long)completion.result.socket);
-    RUNTIME_DEBUG("I/O completed, type=%d, success=%d, bytes=%lld",
-                  (int)completion.type, completion.result.success,
-                  (long long)completion.result.bytesTransferred);
-
-    // The callback will wake up the waiting actor. actor-io-stats: it reads the poll's stamp here.
-    if (completion.callback) {
-        IoCompletionStamp& stamp = ioStatCurrentCompletion();
-        stamp.tReady = completion.tReady;
-        stamp.tDone = completion.tDone;
-        stamp.pollThread = completion.pollThread;
-        completion.callback(completion.type, completion.result, completion.userData);
-        stamp = IoCompletionStamp{};
-    }
+    scheduleWoken(actor);
 }
 
 
@@ -3264,11 +3343,8 @@ extern "C" int phorm_actor_exit_reason(int64_t actorId) {
         }
     });
     if (!found) {
-        std::lock_guard<std::mutex> gl(s_runtime->graveyardMutex_);
-        auto it = s_runtime->graveyard_.find(actorId);
-        if (it != s_runtime->graveyard_.end()) {
-            result = (int)it->second.reason;
-        }
+        std::string unusedMessage;
+        result = (int)s_runtime->graveReason(actorId, &unusedMessage);
     }
     return result;
 }
@@ -3441,12 +3517,7 @@ extern "C" int64_t phorm_actor_monitor_install(
     // also try the graveyard so a freshly-cleaned-up target still
     // produces a useful reason for the watcher (Item 1's invariant).
     if (exitReasonInt == (int)ExitReason::Unknown) {
-        std::lock_guard<std::mutex> gl(s_runtime->graveyardMutex_);
-        auto it = s_runtime->graveyard_.find(targetActorId);
-        if (it != s_runtime->graveyard_.end()) {
-            exitReasonInt = (int)it->second.reason;
-            exitMessage   = it->second.message;
-        }
+        exitReasonInt = (int)s_runtime->graveReason(targetActorId, &exitMessage);
     }
     dispatchMonitorThunk(thunkFuncId, closureValue, ref,
                          exitReasonInt, exitMessage.c_str(), exitMessage.size(),
@@ -3564,6 +3635,9 @@ extern "C" void phorm_actor_entry() {
 #pragma warning(disable: 4297)  // throw in extern "C" — intentional for programming errors
 #endif
 void WaitSet::reset() {
+    // A wait that ends takes its timer entry with it: left, it would sit in timers_ until its
+    // deadline (a select loop with a long idle timeout files one per message).
+    if (owner && owner->timerKey.load(std::memory_order_acquire) != 0 && s_runtime) s_runtime->dropTimer(owner);
     arm(0, 0);
 }
 
@@ -3571,7 +3645,7 @@ void WaitSet::arm(uint32_t enabled, int64_t deadline) {
     enabledMask = enabled;
     readyMask.store(0, std::memory_order_release);
     timerDeadline = deadline;
-    pendingIoOp   = 0;
+    deadlineSeq   = 0;
     ioResult      = 0;
 }
 
