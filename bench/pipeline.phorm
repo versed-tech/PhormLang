@@ -452,7 +452,7 @@ export function powercfg_pin(u64 cpus) -> string {
             return "";
         }
         return string(_CPU_CAP_TOKEN) + list;
-    #endif
+    #else
 
     // Reclaim leftovers from a prior crashed bench BEFORE reading the active
     // scheme, so `saved` below is a real scheme and not a stale pin duplicate.
@@ -576,6 +576,7 @@ export function powercfg_pin(u64 cpus) -> string {
     // Restore token: "<original-scheme> <pinned-plan>". When the pinned plan is a
     // fresh duplicate it differs from the original and restore deletes it.
     return saved + " " + plan;
+    #endif
 }
 
 export function powercfg_restore(const string token) -> void {

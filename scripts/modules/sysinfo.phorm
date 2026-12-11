@@ -85,7 +85,7 @@ export function cpu_info() -> string {
     }
     return s;
 }
-export function os_name() -> string { return string("Linux"); }
+export function os_name() -> string { return "Linux"; }
 #else
 export function cpu_info() -> string {
     string[] argv = ["/usr/sbin/sysctl", "-n",
