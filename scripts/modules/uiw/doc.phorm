@@ -772,10 +772,9 @@ function _table_layout(UiCore* c, TableBlock* tb, i32 avail) -> TableLayout {
         }
         L.rowY.push(y + L.padV);
         L.rowH.push(h);
-        y += h + 2 * L.padV;
-        if (r == 0) { y += TABLE_RULE; }
+        y += h + 2 * L.padV + TABLE_RULE;
     }
-    L.height = y + TABLE_RULE;
+    L.height = y;
     return L;
 }
 
@@ -1236,19 +1235,19 @@ function draw_block(UiCore* c, State* d, size_t index, Rect col, Rect view, i32 
             }
         }
         case Block::Table(tb): {
-            // The rules first -- the box, a line between columns, one under the header -- then
+            // The rules first -- the top, a line between columns, one under each row (the last
+            // is the bottom) -- then
             // the selection, then each cell's text in its column.
             TableLayout L = _table_layout(c, &tb, col.w);
             u32 rule = style_of(c, "md.table").fg;
             _fill_in_view(c, Rect(col.x, top, L.width, TABLE_RULE), view, rule);
-            _fill_in_view(c, Rect(col.x, top + L.height - TABLE_RULE, L.width, TABLE_RULE), view, rule);
             for 0..tb.cols : ci {
                 i32 x = col.x + L.colX[ci] - L.pad - TABLE_RULE;
                 _fill_in_view(c, Rect(x, top, TABLE_RULE, L.height), view, rule);
             }
             _fill_in_view(c, Rect(col.x + L.width - TABLE_RULE, top, TABLE_RULE, L.height), view, rule);
-            if (L.rowY.len() > 1) {
-                i32 y = top + L.rowY[0] + L.rowH[0] + L.padV;
+            for 0..L.rowY.len() : r {
+                i32 y = top + L.rowY[r] + L.rowH[r] + L.padV;
                 _fill_in_view(c, Rect(col.x, y, L.width, TABLE_RULE), view, rule);
             }
             paint_selection(c, d, index, col, view, top);

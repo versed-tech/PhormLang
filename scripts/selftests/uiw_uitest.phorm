@@ -1590,7 +1590,9 @@ function text_faces_and_runs() -> int {
         spans.push(Span("Count", "md.th"));
         spans.push(Span("a", "default"));
         spans.push(Span("1", "default"));
-        size_t[] starts = [0, 1, 2, 3, 4];
+        spans.push(Span("b", "default"));
+        spans.push(Span("2", "default"));
+        size_t[] starts = [0, 1, 2, 3, 4, 5, 6];
         u8[] aligns = [u8(0), u8(2)];
         doc.add_table(d, spans, starts, 2, aligns);
         t.root = dv;
@@ -1600,7 +1602,10 @@ function text_faces_and_runs() -> int {
                                                  && substr(row_text(&b, 1), 8, 5) == "Count");
         fails += ok("a body row under it, the number right-aligned",
                     substr(row_text(&b, 3), 2, 1) == "a" && substr(row_text(&b, 3), 12, 1) == "1");
-        fails += eq_s("copied as tab-separated rows", doc.block_text(d, 0), "Key\tCount\na\t1");
+        fails += ok("a rule between body rows, and the next row under it",
+                    cell_at(&b, 4, 4).bg == cell_at(&b, 4, 0).bg && cell_at(&b, 4, 4).bg != cell_at(&b, 4, 3).bg
+                    && substr(row_text(&b, 5), 2, 1) == "b" && substr(row_text(&b, 5), 12, 1) == "2");
+        fails += eq_s("copied as tab-separated rows", doc.block_text(d, 0), "Key\tCount\na\t1\nb\t2");
         handle_mouse(&t, t.root, MouseEvent(12, 3, MOUSE_PRESS, MOUSE_LEFT));
         handle_mouse(&t, t.root, MouseEvent(13, 3, MOUSE_MOVE, MOUSE_NONE));
         handle_mouse(&t, t.root, MouseEvent(13, 3, MOUSE_RELEASE, MOUSE_LEFT));
