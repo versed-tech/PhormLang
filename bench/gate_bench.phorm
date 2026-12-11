@@ -1,0 +1,299 @@
+// =============================================================================
+// gate_bench.phorm -- the gate's benchmark stage: a performance regression fails the gate.
+//
+// Five benchmarks of the actor and thread I/O paths, all on loopback, under a minute in all:
+//   echo_actors / echo_poll / echo_threads   bench/http/loopback_ceiling.phorm, modes 0 / 2 / 1
+//   http_actors / http_threads               bench/http/phorm_min_server.phorm, modes 0 / 1,
+//                                            loaded by bench/http/actor_io_stats_load.phorm
+// Each is built once as an AOT image (no compile in a timed process), then the five run
+// interleaved for --rounds rounds, so a drift of the machine during the stage lands on all of
+// them alike. A round's number is microseconds per request (1e6 / req/s).
+//
+// Recorded every time into bench/results.db (results_db: tool "gate_bench", the machine, the
+// commit, the per-round values), and compared with the median of this machine's last
+// kBaselineRuns PASS runs of the same configuration since its latest ACCEPT. A benchmark
+// regresses when its median round is slower than that baseline by more than the largest of:
+// --threshold (Marc: 2%), three standard errors of this run's median (3 * round spread /
+// sqrt(rounds)), and three SDs of the baseline runs' medians -- the floor, widened only as far
+// as the benchmark's own measured noise says a difference that size could be chance. The
+// run-to-run term matters: echo_threads' rounds agree to ~4% while its runs move ~5% (where the
+// OS places 16 threads on 8 CPUs), and the rounds alone flagged a +6.9% on identical code. A
+// regression fails the stage. --accept records the run as the new baseline instead (a
+// deliberate trade-off). Until a machine has kMinBaselineRuns baseline runs nothing is judged:
+// the run records and passes, the baseline forming.
+//
+// Unpinned (Marc, 2026-12-11): the clock runs as the machine runs it, so a stopped stage leaves
+// nothing behind; the baseline is this machine's own unpinned runs. Interleaving the rounds and
+// comparing medians is what holds the noise down.
+//
+//   phorm -O2 bench/gate_bench.phorm [--rounds N] [--workers N] [--threshold F]
+//         [--server-mask HEX] [--client-mask HEX] [--accept] [--gate-run ID]
+// =============================================================================
+import std;
+import process;
+import fs;
+import args;
+import algorithm;
+import parsing;   // is_digit
+import sqlite;
+import pipeline;
+import results_db;
+import baseline;   // record_machine
+
+const string kTool = "gate_bench";
+const int kBaselineRuns = 5;
+// Below this many baseline runs their spread cannot be estimated, so nothing is judged: the run
+// records and passes, the baseline forming.
+const int kMinBaselineRuns = 3;
+const int kEchoRequests = 64000;
+const int kHttpRequests = 20000;
+
+string ROOT;
+
+struct Bench {
+    string name;
+    bool http;          // a server plus a load child; else one echo process
+    int mode;           // loopback_ceiling's mode, or phorm_min_server's
+}
+
+// An AOT image of `src` at `out`; whether it was built.
+function aot_build(const string phorm, const string src, const string out, const string modules) -> bool {
+    string[] argv = [phorm, "-O2", "--aot", src, "-o", out];
+    RunOpts o = RunOpts();
+    o.env_keys = ["PHORM_MODULES_PATH"];
+    o.env_vals = [modules];
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok || r.ok.exit_code != 0 || !is_file(out)) {
+        print(`[gate_bench] AOT build of {src} failed`);
+        if (r.tag == ProcResult<ProcessResult>::ok) { print(bytes_to_string(&r.ok.stderr)); }
+        return false;
+    }
+    return true;
+}
+
+// A character a printed double can contain. Past a million one prints as "1.17483e+06" (Linux's
+// thread server): digits and '.' alone read that as 6.
+function in_number(char c) -> bool {
+    return is_digit(c) || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-';
+}
+
+// The req/s figures in `text` (each "... N req/s", the number possibly after a '('), in order.
+function req_per_s(const string text) -> double[] {
+    double[] out;
+    size_t from = 0;
+    for (;;) {
+        const size_t at = find(text, " req/s", from);
+        if (at == NPOS) { break; }
+        size_t start = at;
+        while (start > 0 && in_number(text[start - 1])) { --start; }
+        out.push(parse_double_or_zero(substr(text, start, at - start)));
+        from = at + 6;
+    }
+    return out;
+}
+
+function exe(const string path) -> string {
+    #if (PLATFORM == "Windows")
+        return path + ".exe";
+    #else
+        return path;
+    #endif
+}
+
+// One round of `b`: microseconds per request, or 0 when the round failed.
+function run_round(const Bench* b, const string dir, int workers, u64 server_mask, u64 client_mask, int port) -> double {
+    RunOpts env = RunOpts();
+    env.env_keys = ["PHORM_WORKERS"];
+    env.env_vals = [to_string(workers)];
+    if (!b.http) {
+        string[] argv = [exe(dir + "/loopback_ceiling"), to_string(kEchoRequests), "8", "64", "5000",
+                         to_string(b.mode), to_string(workers)];
+        env.affinity_mask = server_mask | client_mask;
+        ProcResult<ProcessResult> r = run(&argv, env);
+        if (r.tag != ProcResult<ProcessResult>::ok || r.ok.exit_code != 0) { return 0.0; }
+        const double[] rps = req_per_s(bytes_to_string(&r.ok.stdout));
+        return len(rps) == 0 || rps[len(rps) - 1] <= 0.0 ? 0.0 : 1e6 / rps[len(rps) - 1];
+    }
+    string[] server = [exe(dir + "/phorm_min_server"), to_string(port), to_string(b.mode)];
+    env.affinity_mask = server_mask;
+    env.stdout_mode = Stdio::Null;
+    env.stderr_mode = Stdio::Null;
+    ProcResult<Process> sp = start(&server, env);
+    if (sp.tag != ProcResult<Process>::ok) { return 0.0; }
+    Process proc = sp.ok;
+    // The load waits for the server, drives the three routes and stops it (/quit).
+    string[] load = [exe(dir + "/actor_io_stats_load"), to_string(port), to_string(kHttpRequests), "1"];
+    RunOpts lo = RunOpts();
+    lo.affinity_mask = client_mask;
+    ProcResult<ProcessResult> lr = run(&load, lo);
+    ProcResult<int> ended = wait(&proc);
+    if (ended.tag != ProcResult<int>::ok) { must(kill(&proc)); }
+    if (lr.tag != ProcResult<ProcessResult>::ok || lr.ok.exit_code != 0) { return 0.0; }
+    const double[] rps = req_per_s(bytes_to_string(&lr.ok.stdout));
+    if (len(rps) != 3) { return 0.0; }
+    return 1e6 * 3.0 / (rps[0] + rps[1] + rps[2]);
+}
+
+function median(const double[] vals) -> double {
+    if (empty(vals)) { return 0.0; }
+    double[] s = vals;
+    sort(s);
+    const size_t n = len(s);
+    return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2.0;
+}
+
+// A benchmark's baseline: the median of the baseline runs' medians, how far those runs spread
+// (their sample SD as a fraction of their mean: the run-to-run noise, which a single run's
+// rounds understate -- echo_threads' rounds agree to ~4% while its runs move ~5%), and how many
+// runs there were.
+struct Base {
+    double us;
+    double run_spread;
+    int runs;
+}
+
+// The baseline per benchmark: this machine's last kBaselineRuns PASS / ACCEPT runs of `config`
+// since its latest ACCEPT, each run taken at its own median round.
+function baseline_of(Db* db, const string machine, const string config) -> SqliteResult<umap<string, Base>> {
+    umap<string, Base> out;
+    const string cfg = `%config={config} %`;
+    Stmt q = db.prepare("SELECT r.id, res.kernel, res.us FROM run r JOIN result res ON res.run_id = r.id"
+                        " WHERE r.id IN (SELECT id FROM run WHERE tool = ? AND machine = ? AND notes LIKE ?"
+                        "   AND (notes LIKE '%verdict=PASS%' OR notes LIKE '%verdict=ACCEPT%')"
+                        "   AND id >= (SELECT COALESCE(MAX(id), 0) FROM run WHERE tool = ? AND machine = ?"
+                        "              AND notes LIKE ? AND notes LIKE '%verdict=ACCEPT%')"
+                        "   ORDER BY id DESC LIMIT ?)")!;
+    bind_text(&q, 1, kTool)!;
+    bind_text(&q, 2, machine)!;
+    bind_text(&q, 3, cfg)!;
+    bind_text(&q, 4, kTool)!;
+    bind_text(&q, 5, machine)!;
+    bind_text(&q, 6, cfg)!;
+    bind_int(&q, 7, kBaselineRuns)!;
+    umap<string, double[]> per_run;   // "<run>#<kernel>" -> its rounds
+    while (next(&q)!) {
+        string key;
+        key << get_int(&q, 0) << "#" << get_text(&q, 1);
+        per_run[key].push(get_double(&q, 2));
+    }
+    finalize(&q);
+    umap<string, double[]> per_kernel;   // kernel -> each run's median
+    for per_run : key, vals {
+        const size_t hash = find(key, '#');
+        per_kernel[substr(key, hash + 1, len(key) - hash - 1)].push(median(vals));
+    }
+    for per_kernel : k, meds {
+        Base b;
+        b.us = median(meds);
+        b.runs = int(len(meds));
+        b.run_spread = b.runs >= 2 ? cov_pct(meds) / 100.0 : 0.0;
+        out[k] = b;
+    }
+    return SqliteResult<umap<string, Base>>::ok(move(out));
+}
+
+function main(int argc, char** argv) -> int {
+    ROOT = _derive_root_abs(argv[0], 2);
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("rounds", '\0', "rounds, all benchmarks interleaved"), "12"));
+    push(specs, with_default(int_opt("workers", '\0', "PHORM_WORKERS for every server"), "4"));
+    push(specs, with_default(str_opt("threshold", '\0', "the regression floor, a fraction"), "0.02"));
+    push(specs, with_default(str_opt("server-mask", '\0', "CPU mask (hex) for the servers"), "F0"));
+    push(specs, with_default(str_opt("client-mask", '\0', "CPU mask (hex) for the load"), "F00"));
+    push(specs, flag("accept", '\0', "record this run as the new baseline instead of comparing"));
+    push(specs, with_default(str_opt("gate-run", '\0', "the gate's run id, kept with the record"), "-"));
+    push(specs, str_opt("phorm", '\0', "the compiler that builds the images (default: this tree's)"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`[gate_bench] {parsed.error}`);
+        print(format_usage("bench/gate_bench.phorm", specs));
+        return 2;
+    }
+    ArgResult r = parsed.ok;
+    const int rounds = get_int_or(r, "rounds", 12);
+    const int workers = get_int_or(r, "workers", 4);
+    const double floor = parse_double_or_zero(get_str_or(r, "threshold", "0.02"));
+    const u64 server_mask = parse_hex_u64(get_str_or(r, "server-mask", "F0"));
+    const u64 client_mask = parse_hex_u64(get_str_or(r, "client-mask", "F00"));
+    const bool accept = get_flag(r, "accept");
+    const string gate_run = get_str_or(r, "gate-run", "-");
+
+    // The images, built once.
+    const string dir = ROOT + "/trace/gate_bench";
+    if (!is_dir(dir)) { must(mkdir(dir)); }
+    const string phorm = get_str_or(r, "phorm", phorm_exe_of(ROOT));
+    const string mods = ROOT + "/bench/http;" + ROOT + "/bench;" + ROOT + "/scripts/modules";
+    if (!aot_build(phorm, ROOT + "/bench/http/loopback_ceiling.phorm", exe(dir + "/loopback_ceiling"), mods) ||
+        !aot_build(phorm, ROOT + "/bench/http/phorm_min_server.phorm", exe(dir + "/phorm_min_server"), mods) ||
+        !aot_build(phorm, ROOT + "/bench/http/actor_io_stats_load.phorm", exe(dir + "/actor_io_stats_load"), mods)) {
+        print("GATE-RESULT: bench verdict=FAIL reason=build");
+        return 1;
+    }
+
+    Bench[] benches = [Bench{"echo_actors", false, 0}, Bench{"echo_poll", false, 2}, Bench{"echo_threads", false, 1},
+                       Bench{"http_actors", true, 0}, Bench{"http_threads", true, 1}];
+    umap<string, double[]> data;   // "<bench>#gate" -> its rounds (us per request)
+    int failed_rounds = 0;
+    for 0..rounds : round {
+        for benches : b {
+            const double us = run_round(b, dir, workers, server_mask, client_mask, 9640 + round * 2 + b.mode);
+            if (us <= 0.0) { ++failed_rounds; continue; }
+            data[b.name + "#gate"].push(us);
+        }
+    }
+    if (failed_rounds > 0) {
+        print(`[gate_bench] {failed_rounds} benchmark round(s) failed to run`);
+        print("GATE-RESULT: bench verdict=FAIL reason=run");
+        return 1;
+    }
+
+    // Compare with the baseline, then record (the run never counts toward its own baseline).
+    RunMeta m = git_meta();
+    m.machine = record_machine();
+    m.tool = kTool;
+    m.rounds = rounds;
+    m.opt_level = 2;
+    m.jit = false;
+    m.clock_pinned = false;
+    const string config = `w{workers}-r{rounds}`;
+    Db db = must(open(ROOT + "/bench/results.db"));
+    must(ensure_schema(&db));
+    umap<string, Base> base = must(baseline_of(&db, m.machine, config));
+    int regressions = 0;
+    print(`[gate_bench] {m.machine}, {config}, unpinned, baseline of up to {kBaselineRuns} runs`);
+    print("  benchmark       now us/req  baseline    change    allowed   (rounds' spread, runs' spread, runs)");
+    for benches : b {
+        double[] vals = data[b.name + "#gate"];
+        const double now = median(vals);
+        const double cov = cov_pct(vals);
+        string row;
+        row << "  " << b.name << repeat(" ", 16 - len(b.name)) << now;
+        if (base.contains(b.name) && base[b.name].runs >= kMinBaselineRuns) {
+            const Base was = base[b.name];
+            // The floor, widened by what this benchmark's own noise says a difference of this size
+            // could be: three standard errors of this run's median, three SDs of the baseline's runs.
+            const double within = 3.0 * cov / 100.0 / sqrt(double(rounds));
+            const double between = 3.0 * was.run_spread;
+            double allowed = floor;
+            if (within > allowed) { allowed = within; }
+            if (between > allowed) { allowed = between; }
+            const double change = (now - was.us) / was.us;
+            const bool regress = !accept && change > allowed;
+            if (regress) { ++regressions; }
+            row << "  " << was.us << "  " << change * 100.0 << "%  " << allowed * 100.0 << "%  (" << cov << "%, "
+                << was.run_spread * 100.0 << "%, " << was.runs << ")" << (regress ? "  REGRESSION" : "");
+        } else {
+            const int have = base.contains(b.name) ? base[b.name].runs : 0;
+            row << "  (baseline forming: " << have << " of " << kMinBaselineRuns << " runs)  rounds' spread " << cov
+                << "%";
+        }
+        print(row);
+    }
+    const string verdict = accept ? "ACCEPT" : regressions > 0 ? "FAIL" : "PASS";
+    m.notes = `config={config} verdict={verdict} gate={gate_run}`;
+    const int run_id = must(record_run(&db, &m));
+    must(record_tagged(&db, run_id, &data));
+    close(&db);
+    print(`GATE-RESULT: bench verdict={verdict == "ACCEPT" ? string("PASS") : verdict} attempted={len(benches)} failed={regressions}`);
+    return regressions > 0 ? 1 : 0;
+}
