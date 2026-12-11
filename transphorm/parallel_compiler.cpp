@@ -788,18 +788,35 @@ void ParallelCompiler::resolveModule(ISymbol q, int optLevel) {
     // rebuilds q's store entry from the new source.
     if (ModuleLoader::storeFullyBuilt(q)) {
         bool reusable = true;
+        // Why the entry is not reusable, said under recompile-reason as the other paths say theirs:
+        // a published entry judged stale within one session is the case a charging build once
+        // rebuilt (actor_preempt_variants.md, open question 2), and its cause must be readable.
+        static const bool explainStale = kRecompileReason.asBool() || kLazyIrDebug;
+        std::string staleWhy;
         if (!node.sourcePath.empty()) {
             uint64_t storeSrcHash = 0, storeIfaceHash = 0, storeFactsHash = 0;
-            reusable = ModuleLoader::getPublishedDepHashes(q, storeSrcHash, storeIfaceHash, storeFactsHash) &&
-                       node.sourceRead && storeSrcHash == node.sourceHash;
+            if (!ModuleLoader::getPublishedDepHashes(q, storeSrcHash, storeIfaceHash, storeFactsHash)) {
+                reusable = false;
+                staleWhy = "its published hashes cannot be read";
+            } else if (!node.sourceRead) {
+                reusable = false;
+                staleWhy = "its source could not be read";
+            } else if (storeSrcHash != node.sourceHash) {
+                reusable = false;
+                if (explainStale)
+                    staleWhy = "source hash " + std::to_string(node.sourceHash) + " != stored " +
+                               std::to_string(storeSrcHash);
+            }
             // Its own source is not all it was built from: a dependency recompiled since with a
             // different INTERFACE leaves this entry compiled against the old one, exactly the case
             // the fresh path below refuses (depInterfacesUnchanged).
-            reusable = reusable && depInterfacesUnchanged(q, nullptr);
+            if (reusable) reusable = depInterfacesUnchanged(q, explainStale ? &staleWhy : nullptr);
             // A static library's pmod is rebuilt without its source changing (--preempt or not,
             // a new archive): the entry is reusable only if it was loaded from the pmod there now.
-            if (reusable && ModuleReader::isStaticLibrary(node.pmodPath))
+            if (reusable && ModuleReader::isStaticLibrary(node.pmodPath)) {
                 reusable = ModuleLoader::storeHoldsPmod(q, node.pmodPath);
+                if (!reusable) staleWhy = "a static library whose pmod is not the one the store loaded";
+            }
         }
         if (reusable) {
             reused_.fetch_add(1, std::memory_order_relaxed);
@@ -809,8 +826,10 @@ void ParallelCompiler::resolveModule(ISymbol q, int optLevel) {
             fireDependents(q, optLevel);
             return;
         }
+        if (kRecompileReason.asBool())
+            std::fprintf(stderr, "[recompile] %s: store entry stale: %s\n", q.c_str(), staleWhy.c_str());
         if (kLazyIrDebug)
-            fprintf(stderr, "[resolve] '%s' -> store entry STALE (source changed) -> rebuild\n", q.c_str());
+            fprintf(stderr, "[resolve] '%s' -> store entry STALE (%s) -> rebuild\n", q.c_str(), staleWhy.c_str());
         ModuleLoader::retireStoreEntry(q);
     }
 
