@@ -478,6 +478,14 @@ private:
     // A socket a sync call hands out (created, accepted, connected): bound to the port, or
     // closed with lastError_ set and INVALID_SOCKET_HANDLE returned.
     SocketHandle handOutBound(SOCKET sock);
+    // A socket a sync accept or connect hands out: NOT bound -- a thread program's blocking
+    // recv / send on a socket bound to the port cost a thread-per-connection server 2-3%
+    // (docs/plans/actor_io_linux.md) -- but recorded, so the first overlapped op on it binds it
+    // (bindIfUnbound). io-bind-sync-accepted=1 binds it at once instead, for an A/B.
+    SocketHandle handOutUnbound(SOCKET sock);
+    // Before an overlapped op on `sock`: 0 when it is bound -- one relaxed load while no socket is
+    // unbound -- else it is bound now, 0 or the error.
+    DWORD bindIfUnbound(SOCKET sock);
     // An accept's new socket once AcceptEx is done with it: its context, TCP_NODELAY, bound to
     // the port. 0, or the error (the socket then closed).
     DWORD finishAccepted(SOCKET listenSock, SOCKET accepted);
@@ -525,6 +533,12 @@ private:
     // -- re-associating is an error, not a redundant call. Sockets are absent
     // from this: they associate at create/accept time on their own path.
     std::unordered_map<HANDLE, int> associatedHandles_;
+    // The sockets handOutUnbound handed out and no overlapped op has bound yet, and how many: a
+    // submit looks its socket up only while the count is not 0. A socket leaves at its first
+    // overlapped op or its close -- the close matters, as Windows reissues socket values.
+    std::mutex unboundMutex_;
+    std::unordered_set<SOCKET> unboundSockets_;
+    std::atomic<size_t> unboundCount_{0};
 #else
     int epollFd_ = -1;
     int wakeEventFd_ = -1;                    // eventfd registered with epoll for wakeup()

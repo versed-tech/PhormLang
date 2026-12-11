@@ -599,13 +599,6 @@ export function find(const string s, const string needle) -> size_t {
     return find(s, needle, 0);
 }
 
-export function find(const string s, const char* needle) -> size_t {
-    return find(s, string(needle), 0);
-}
-
-export function find(const string s, const char* needle, size_t start) -> size_t {
-    return find(s, string(needle), start);
-}
 
 export function rfind(const string s, const string needle) -> size_t {
     size_t slen = len(s);
@@ -623,13 +616,6 @@ export function rfind(const string s, const string needle) -> size_t {
         --i;
     }
     return NPOS;
-}
-
-// A LITERAL NEEDLE, explicitly. Without this overload `rfind(s, "ZZ")` decays the `char*` to a
-// `char` and matches `rfind(string, char)` exactly, answering where the last 'Z' is (9 for
-// "abcXYZ-dZZ", where 8 is right). `find` has `char*` forms for the same reason. `string(needle)` here picks the `string` overload; it is not a widening.
-export function rfind(const string s, const char* needle) -> size_t {
-    return rfind(s, string(needle));
 }
 
 export function find(const string s, char c) -> size_t {
@@ -1461,6 +1447,19 @@ export function find(string_view s, const char* needle, size_t start) -> size_t 
     return find(s, string_view(needle), start);
 }
 
+// A string's literal-needle searches are its view's: a needle copied into a `string` was a heap
+// allocation on every call once past the inline size (an HTTP server's 17-byte
+// "connection: close", per request).
+export function find(const string s, const char* needle) -> size_t {
+    const string_view sv = s;
+    return find(sv, needle, 0);
+}
+
+export function find(const string s, const char* needle, size_t start) -> size_t {
+    const string_view sv = s;
+    return find(sv, needle, start);
+}
+
 export function rfind(string_view s, string_view needle) -> size_t {
     if (needle.length == 0) { return s.length; }
     if (needle.length > s.length) { return NPOS; }
@@ -1532,6 +1531,15 @@ export function ends_with(string_view s, const char* suffix) -> bool {
 
 export function rfind(string_view s, const char* needle) -> size_t {
     return rfind(s, string_view(needle));
+}
+
+// A LITERAL NEEDLE, explicitly. Without this overload `rfind(s, "ZZ")` decays the `char*` to a
+// `char` and matches `rfind(string, char)` exactly, answering where the last 'Z' is (9 for
+// "abcXYZ-dZZ", where 8 is right). `find` has `char*` forms for the same reason. Searched through
+// the view, so the needle is not copied.
+export function rfind(const string s, const char* needle) -> size_t {
+    const string_view sv = s;
+    return rfind(sv, needle);
 }
 
 // --- string_view Zero-Copy Transforms ---

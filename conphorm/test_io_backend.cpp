@@ -1114,35 +1114,73 @@ TEST_CASE("IO - an accept that fails closes the socket it prepared", "[io_backen
 }
 #endif
 
-// A socket from the sync connect can be handed to an actor, whose reads are async: its read's
-// completion must arrive. On Windows the sync connect left the socket unbound to the completion
-// port (the sync accept bound its socket), so an actor's first read on it parked forever.
-TEST_CASE("IO - an async read on a sync-connected socket completes", "[io_backend][unit][exec]") {
-    REQUIRE(IoBackend::ensureInitialized());
-    const uint16_t port = static_cast<uint16_t>(allocTestPort());
-    SocketHandle listener = openTestListenSocket(port);
-    REQUIRE(listener != INVALID_SOCKET_HANDLE);
-    SocketHandle client = IoBackend::syncConnect("127.0.0.1", port);
-    REQUIRE(client != INVALID_SOCKET_HANDLE);
-    SocketHandle server = IoBackend::syncAccept(listener);
-    REQUIRE(server != INVALID_SOCKET_HANDLE);
-    const char byte = 'x';
-    REQUIRE(IoBackend::syncWrite(server, &byte, 1) == 1);
-    char got = 0;
-    REQUIRE(IoBackend::submitRead(client, &got, 1));
-    bool done = false;
-    std::vector<IoCompletion> completions;
-    for (int wait = 0; wait < 20 && !done; ++wait) {
-        IoBackend::poll(completions, 100);
-        for (const IoCompletion& c : completions) {
-            if (c.type == IoOpType::READ && c.result.socket == client) done = c.result.success;
-        }
+// A loopback connection made by the sync calls (a listener, a sync connect, a sync accept),
+// closed at scope end.
+struct SyncPair {
+    SocketHandle listener = INVALID_SOCKET_HANDLE;
+    SocketHandle client = INVALID_SOCKET_HANDLE;
+    SocketHandle server = INVALID_SOCKET_HANDLE;
+    SyncPair() {
+        REQUIRE(IoBackend::ensureInitialized());
+        const uint16_t port = static_cast<uint16_t>(allocTestPort());
+        listener = openTestListenSocket(port);
+        REQUIRE(listener != INVALID_SOCKET_HANDLE);
+        client = IoBackend::syncConnect("127.0.0.1", port);
+        REQUIRE(client != INVALID_SOCKET_HANDLE);
+        server = IoBackend::syncAccept(listener);
+        REQUIRE(server != INVALID_SOCKET_HANDLE);
     }
-    CHECK(done);
+    ~SyncPair() {
+        IoBackend::closeSocket(server);
+        IoBackend::closeSocket(client);
+        IoBackend::closeSocket(listener);
+    }
+};
+
+// Whether an async read submitted on `sock` completes successfully within two seconds.
+static bool asyncReadCompletes(SocketHandle sock) {
+    std::vector<IoCompletion> completions;
+    for (int wait = 0; wait < 20; ++wait) {
+        IoBackend::poll(completions, 100);
+        for (const IoCompletion& c : completions)
+            if (c.type == IoOpType::READ && c.result.socket == sock) return c.result.success;
+    }
+    return false;
+}
+
+// A socket from the sync connect can be handed to an actor, whose reads are async: its read's
+// completion must arrive. On Windows the sync connect once left the socket unbound to the
+// completion port with nothing to bind it later, so an actor's first read on it parked forever.
+TEST_CASE("IO - an async read on a sync-connected socket completes", "[io_backend][unit][exec]") {
+    SyncPair pair;
+    const char byte = 'x';
+    REQUIRE(IoBackend::syncWrite(pair.server, &byte, 1) == 1);
+    char got = 0;
+    REQUIRE(IoBackend::submitRead(pair.client, &got, 1));
+    CHECK(asyncReadCompletes(pair.client));
     CHECK(got == 'x');
-    IoBackend::closeSocket(server);
-    IoBackend::closeSocket(client);
-    IoBackend::closeSocket(listener);
+}
+
+// A sync accept hands its socket out unbound to the completion port (a thread's blocking calls on
+// a bound socket cost a thread-per-connection server 2-3%), and its first overlapped op binds it.
+// So the same socket used first by blocking calls, then by an async read -- a thread handing a
+// connection to an actor -- must still get that read's completion.
+TEST_CASE("IO - a sync-accepted socket used by blocking calls, then by an async read",
+          "[io_backend][unit][exec]") {
+    SyncPair pair;
+    // Blocking calls first, while the socket is unbound.
+    const char first = 'a';
+    REQUIRE(IoBackend::syncWrite(pair.client, &first, 1) == 1);
+    char got = 0;
+    REQUIRE(IoBackend::syncRead(pair.server, &got, 1) == 1);
+    CHECK(got == 'a');
+    // Then an async read on the same socket.
+    const char second = 'b';
+    REQUIRE(IoBackend::syncWrite(pair.client, &second, 1) == 1);
+    got = 0;
+    REQUIRE(IoBackend::submitRead(pair.server, &got, 1));
+    CHECK(asyncReadCompletes(pair.server));
+    CHECK(got == 'b');
 }
 
 TEST_CASE("IO - IoBackend poll with no pending ops returns 0", "[io_backend][unit][exec]") {

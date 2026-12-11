@@ -14,6 +14,7 @@
 
 #include <platphorm/io_backend.h>
 #include <platphorm/actor_io_stats.h>   // actor-io-stats: opMutex_, the submit and poll syscalls
+#include <platphorm/flag_registry.h>    // Flag: kIoBindSyncAccepted
 #include <platphorm/race_perturb.h>     // racePerturbYield -- widens the doPoll/release window
 
 #ifdef _WIN32
@@ -26,6 +27,8 @@
 #ifndef SOMAXCONN_HINT
 #define SOMAXCONN_HINT(b) (-(b))
 #endif
+
+extern Flag kIoBindSyncAccepted;   // runtime_flags.cpp; read only here
 
 // The completion key every socket is bound with. Never a handle value (handles are multiples
 // of 4), which an EXTERNAL handle's key is.
@@ -195,6 +198,22 @@ SocketHandle IoBackend::handOutBound(SOCKET sock) {
     return static_cast<SocketHandle>(sock);
 }
 
+SocketHandle IoBackend::handOutUnbound(SOCKET sock) {
+    static const bool eager = kIoBindSyncAccepted.asBool();
+    if (eager) return handOutBound(sock);
+    std::lock_guard<std::mutex> lock(unboundMutex_);
+    if (unboundSockets_.insert(sock).second) unboundCount_.fetch_add(1, std::memory_order_release);
+    return static_cast<SocketHandle>(sock);
+}
+
+DWORD IoBackend::bindIfUnbound(SOCKET sock) {
+    if (unboundCount_.load(std::memory_order_acquire) == 0) return 0;
+    std::lock_guard<std::mutex> lock(unboundMutex_);
+    if (unboundSockets_.erase(sock) == 0) return 0;
+    unboundCount_.fetch_sub(1, std::memory_order_release);
+    return bindSocketToPort(sock);
+}
+
 // TCP_NODELAY on a socket an accept produced: a small reply would otherwise wait for the peer's
 // ACK under Nagle. Every accept path's, sync and overlapped alike.
 static void noDelay(SOCKET sock) {
@@ -216,6 +235,11 @@ DWORD IoBackend::finishAccepted(SOCKET listenSock, SOCKET accepted) {
 
 void IoBackend::doCloseSocket(SocketHandle socket) {
     if (socket == INVALID_SOCKET_HANDLE) return;
+    if (unboundCount_.load(std::memory_order_acquire) != 0) {
+        std::lock_guard<std::mutex> lock(unboundMutex_);
+        if (unboundSockets_.erase(static_cast<SOCKET>(socket)) != 0)
+            unboundCount_.fetch_sub(1, std::memory_order_release);
+    }
     closesocket(static_cast<SOCKET>(socket));
 }
 
@@ -278,6 +302,10 @@ bool IoBackend::doSubmitAccept(SocketHandle listenSocket) {
 }
 
 bool IoBackend::submitTransfer(IoOpType type, SOCKET sock, char* buffer, size_t bufferSize) {
+    if (const DWORD err = bindIfUnbound(sock)) {
+        lastError_ = static_cast<int>(err);
+        return false;
+    }
     IoOperation* op = newSocketOp(type, sock);
     op->buffer = buffer;
     op->bufferSize = bufferSize;
@@ -557,6 +585,11 @@ ActorIoBegin IoBackend::doActorSubmit(ActorIoOp* op, const ActorIoArgs& args, in
         return ActorIoBegin::Pending;
     }
 
+    // A socket a sync accept or connect handed out joins the port at its first overlapped op.
+    if (const DWORD bindErr = bindIfUnbound(op->sock)) {
+        *result = -static_cast<int64_t>(bindErr);
+        return ActorIoBegin::Done;
+    }
     DWORD bytes = 0;
     BOOL inlineDone = FALSE;
     DWORD err = 0;
@@ -705,7 +738,7 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
         return INVALID_SOCKET_HANDLE;
     }
     noDelay(clientSock);
-    return handOutBound(clientSock);
+    return handOutUnbound(clientSock);
 }
 
 int64_t IoBackend::syncRead(SocketHandle socket, void* buffer, size_t size) {
@@ -744,9 +777,10 @@ SocketHandle IoBackend::doSyncConnect(const char* host, uint16_t port) {
         closesocket(sock);
         return INVALID_SOCKET_HANDLE;
     }
-    // Bound like the accepted ones: a connected socket handed to an actor would otherwise park
-    // its first read forever, the completion going nowhere.
-    return handOutBound(sock);
+    // Handed out like the accepted ones: unbound until its first overlapped op binds it, so a
+    // connected socket handed to an actor still completes there, and a thread's blocking calls
+    // on it pay for no port.
+    return handOutUnbound(sock);
 }
 
 // ---------------------------------------------------------------------------

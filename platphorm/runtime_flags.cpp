@@ -83,6 +83,7 @@ Flag kDispatchPublishTrace {"dispatch-publish-trace", FlagTier::Debug,  CacheImp
 Flag kProfileCompiler      {"profile-compiler",       FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "profile the compiler itself"};
 Flag kTraceDir             {"trace-dir",              FlagTier::Debug,  CacheImpact::RuntimeOnly, "",    "directory for per-thread trace files"};
 Flag kActorTrace           {"actor-trace",            FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "per-thread actor-runtime trace (phorm_trace.h)"};
+Flag kIoBindSyncAccepted   {"io-bind-sync-accepted",  FlagTier::Internal, CacheImpact::RuntimeOnly, false, "bind a socket a sync accept or connect hands out to the I/O completion port at once, rather than at its first overlapped op"};
 Flag kActorKeepWorker      {"actor-keep-worker",      FlagTier::Internal, CacheImpact::RuntimeOnly, true, "a spent reduction budget with no other actor runnable re-arms in place instead of switching to the worker. Default ON"};
 Flag kActorPreemptStats    {"actor-preempt-stats",    FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "count spent budgets by whether another actor was runnable, time each until the actor resumes, and print the totals when the actor runtime stops"};
 Flag kThreadTrace          {"thread-trace",           FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "per-thread thread-runtime trace (phorm_trace.h)"};
