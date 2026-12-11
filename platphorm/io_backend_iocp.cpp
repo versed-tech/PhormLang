@@ -2,6 +2,7 @@
 // Windows; the Linux epoll counterpart is io_backend_epoll.cpp.
 
 #include <platphorm/io_backend.h>
+#include <platphorm/actor_io_stats.h>   // actor-io-stats: opMutex_, the submit and poll syscalls
 #include <platphorm/race_perturb.h>   // racePerturbYield -- widens the doPoll/release window
 
 #ifdef _WIN32
@@ -62,7 +63,7 @@ void IoBackend::shutdown() {
 
     // Clean up pending operations
     {
-        std::lock_guard<std::mutex> lock(opMutex_);
+        auto lock = ioMutexLock(opMutex_);
         for (auto& [key, op] : pendingOps_) {
             delete op;
         }
@@ -125,14 +126,23 @@ SocketHandle IoBackend::doCreateSocket() {
         lastError_ = WSAGetLastError();
         return INVALID_SOCKET_HANDLE;
     }
+    return handOutBound(sock);
+}
 
-    // Associate with completion port
-    if (CreateIoCompletionPort((HANDLE)sock, completionPort_, (ULONG_PTR)sock, 0) == nullptr) {
-        lastError_ = GetLastError();
+DWORD IoBackend::bindSocketToPort(SOCKET sock) {
+    if (CreateIoCompletionPort(reinterpret_cast<HANDLE>(sock), completionPort_, static_cast<ULONG_PTR>(sock), 0) ==
+        nullptr) {
+        return GetLastError();
+    }
+    return 0;
+}
+
+SocketHandle IoBackend::handOutBound(SOCKET sock) {
+    if (const DWORD err = bindSocketToPort(sock)) {
+        lastError_ = static_cast<int>(err);
         closesocket(sock);
         return INVALID_SOCKET_HANDLE;
     }
-
     return static_cast<SocketHandle>(sock);
 }
 
@@ -153,14 +163,14 @@ IoOperation* IoBackend::newSocketOp(IoOpType type, SOCKET sock, IoCallback callb
 }
 
 void IoBackend::trackOp(IoOperation* op) {
-    std::lock_guard<std::mutex> lock(opMutex_);
+    auto lock = ioMutexLock(opMutex_);
     pendingOps_[&op->overlapped] = op;
     if (op->opId) cancellableOps_[op->opId] = op;
 }
 
 void IoBackend::dropFailedOp(IoOperation* op) {
     {
-        std::lock_guard<std::mutex> lock(opMutex_);
+        auto lock = ioMutexLock(opMutex_);
         pendingOps_.erase(&op->overlapped);
         if (op->opId) cancellableOps_.erase(op->opId);
     }
@@ -222,7 +232,12 @@ bool IoBackend::doSubmitRead(SocketHandle socket, void* buffer, size_t bufferSiz
     }
 
     DWORD flags = 0;
+    const uint64_t tSys = ioStatsOn() ? ioStatNow() : 0;
     int result = WSARecv(sock, &wsaBuf, 1, nullptr, &flags, &op->overlapped, nullptr);
+    if (tSys) {
+        ioStatAdd(IoStat::SubmitSyscalls, 1);
+        ioStatAdd(IoStat::SubmitSyscallCycles, ioStatNow() - tSys);
+    }
 
     if (result == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
         lastError_ = WSAGetLastError();
@@ -310,7 +325,7 @@ void* IoBackend::doPrepareExternal(int64_t handle) {
     op->pendingDiscard = 0;
     op->released = false;
 
-    std::lock_guard<std::mutex> lock(opMutex_);
+    auto lock = ioMutexLock(opMutex_);
     if (!associateHandle(h)) {
         delete op;
         return nullptr;
@@ -322,7 +337,7 @@ void* IoBackend::doPrepareExternal(int64_t handle) {
 
 int IoBackend::doClaimExternal(void* overlapped, IoCallback callback,
                                int64_t* outResult, uint64_t* outOpId) {
-    std::lock_guard<std::mutex> lock(opMutex_);
+    auto lock = ioMutexLock(opMutex_);
     auto it = pendingOps_.find(static_cast<OVERLAPPED*>(overlapped));
     if (it == pendingOps_.end()) return 0;
     IoOperation* op = it->second;
@@ -361,7 +376,7 @@ bool IoBackend::cancelSocketIo(SocketHandle sock) {
 
 bool IoBackend::doCancelExternal(int64_t token) {
     if (!token) return false;
-    std::lock_guard<std::mutex> lock(opMutex_);
+    auto lock = ioMutexLock(opMutex_);
     auto it = pendingOps_.find(reinterpret_cast<OVERLAPPED*>(token));
     if (it == pendingOps_.end()) return false;
     IoOperation* op = it->second;
@@ -371,7 +386,7 @@ bool IoBackend::doCancelExternal(int64_t token) {
 }
 
 void IoBackend::doDiscardExternalCompletion(void* overlapped) {
-    std::lock_guard<std::mutex> lock(opMutex_);
+    auto lock = ioMutexLock(opMutex_);
     auto it = pendingOps_.find(static_cast<OVERLAPPED*>(overlapped));
     if (it == pendingOps_.end()) return;
     IoOperation* op = it->second;
@@ -403,7 +418,7 @@ void IoBackend::doReleaseExternal(void* overlapped) {
     if (!overlapped) return;
     IoOperation* op = nullptr;
     {
-        std::lock_guard<std::mutex> lock(opMutex_);
+        auto lock = ioMutexLock(opMutex_);
         auto it = pendingOps_.find(static_cast<OVERLAPPED*>(overlapped));
         if (it == pendingOps_.end()) return;
         op = it->second;
@@ -438,7 +453,12 @@ bool IoBackend::doSubmitWrite(SocketHandle socket, const void* buffer, size_t bu
 
     trackOp(op);
 
+    const uint64_t tSys = ioStatsOn() ? ioStatNow() : 0;
     int result = WSASend(sock, &wsaBuf, 1, nullptr, 0, &op->overlapped, nullptr);
+    if (tSys) {
+        ioStatAdd(IoStat::SubmitSyscalls, 1);
+        ioStatAdd(IoStat::SubmitSyscallCycles, ioStatNow() - tSys);
+    }
 
     if (result == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
         lastError_ = WSAGetLastError();
@@ -546,7 +566,7 @@ bool IoBackend::doCancelOp(uint64_t opId) {
     // completion -- it queues an aborted one and returns -- so nothing blocks
     // here. The epoll backend holds its ioMutex_ for the whole of its
     // doCancelOp for the same reason.
-    std::lock_guard<std::mutex> lock(opMutex_);
+    auto lock = ioMutexLock(opMutex_);
     // Look up by ID, not by the OVERLAPPED address.
     // Lost race: completion already drained, the entry is gone, and because
     // IDs are never reused this MISSES rather than resolving to whichever
@@ -573,16 +593,7 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
         lastError_ = WSAGetLastError();
         return INVALID_SOCKET_HANDLE;
     }
-    // Associate the accepted socket with the IOCP so subsequent async I/O (e.g.
-    // an actor calling io_read / io_write on this handle) routes its completions
-    // back to the worker poll loop. Without this, an actor's async submit
-    // succeeds but the completion never arrives.
-    if (CreateIoCompletionPort((HANDLE)clientSock, completionPort_, (ULONG_PTR)clientSock, 0) == nullptr) {
-        lastError_ = GetLastError();
-        closesocket(clientSock);
-        return INVALID_SOCKET_HANDLE;
-    }
-    return static_cast<SocketHandle>(clientSock);
+    return handOutBound(clientSock);
 }
 
 int64_t IoBackend::syncRead(SocketHandle socket, void* buffer, size_t size) {
@@ -621,8 +632,9 @@ SocketHandle IoBackend::doSyncConnect(const char* host, uint16_t port) {
         closesocket(sock);
         return INVALID_SOCKET_HANDLE;
     }
-
-    return static_cast<SocketHandle>(sock);
+    // Bound like the accepted ones: a connected socket handed to an actor would otherwise park
+    // its first read forever, the completion going nowhere.
+    return handOutBound(sock);
 }
 
 int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
@@ -631,8 +643,17 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
     OVERLAPPED_ENTRY entries[64];
     ULONG numEntries = 0;
 
+    const bool stats = ioStatsOn();
+    const uint64_t tWait = stats ? ioStatNow() : 0;
     BOOL result = GetQueuedCompletionStatusEx(completionPort_, entries, 64,
                                                &numEntries, timeout, FALSE);
+    const uint64_t tReady = stats ? ioStatNow() : 0;
+    if (stats) {
+        ioStatAdd(IoStat::PollCalls, 1);
+        ioStatAdd(IoStat::PollCycles, tReady - tWait);
+        if (result) ioStatAdd(IoStat::PollEvents, numEntries);
+        else ioStatAdd(IoStat::PollEmpty, 1);
+    }
 
     if (!result) {
         DWORD err = GetLastError();
@@ -667,7 +688,7 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
         // not for one already in flight. A NON-external op is unaffected: it is erased
         // from `pendingOps_` under this lock, so release cannot find it and this loop
         // owns it outright from that point.
-        std::unique_lock<std::mutex> lock(opMutex_);
+        auto lock = ioMutexLock(opMutex_);
         {
             auto it = pendingOps_.find(overlapped);
             if (it != pendingOps_.end()) {
@@ -784,13 +805,28 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
                     int nodelay = 1;
                     setsockopt(op->acceptSocket, IPPROTO_TCP, TCP_NODELAY,
                                (char*)&nodelay, sizeof(nodelay));
-                    CreateIoCompletionPort((HANDLE)op->acceptSocket, completionPort_,
-                                           (ULONG_PTR)op->acceptSocket, 0);
-                    completion.result.acceptedSocket = static_cast<SocketHandle>(op->acceptSocket);
+                    if (const DWORD err = bindSocketToPort(op->acceptSocket)) {
+                        // Unbound, every overlapped op on it would park forever: a failed accept.
+                        completion.result.success = false;
+                        completion.result.errorCode = static_cast<int>(err);
+                        closesocket(op->acceptSocket);
+                    } else {
+                        completion.result.acceptedSocket = static_cast<SocketHandle>(op->acceptSocket);
+                    }
                 }
             } else {
                 completion.result.success = false;
                 completion.result.errorCode = WSAGetLastError();
+                // A failed accept still owns the socket AcceptEx was given; nothing else
+                // ever sees it, so it is closed here or never.
+                if (op->type == IoOpType::ACCEPT) closesocket(op->acceptSocket);
+            }
+            // actor-io-stats: this completion's stamp (dequeued at tReady, settled now, here).
+            if (stats) {
+                ioStatAdd(IoStat::OpSyscalls, 1);
+                completion.tReady = tReady;
+                completion.tDone = ioStatNow();
+                completion.pollThread = ioStatThread();
             }
 
             completions.push_back(completion);
@@ -806,6 +842,7 @@ void IoBackend::doWakeup() {
     // Null OVERLAPPED + key 0: doPoll's pendingOps_ lookup misses, so no
     // completion gets pushed; but GetQueuedCompletionStatusEx returns
     // immediately. One post per blocked worker is enough.
+    ioStatCount(IoStat::WakeupPosts);
     PostQueuedCompletionStatus(completionPort_, 0, 0, nullptr);
 }
 

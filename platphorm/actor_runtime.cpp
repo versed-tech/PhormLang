@@ -759,9 +759,10 @@ bool ActorRuntime::start(int numWorkers) {
 // destructor's drop of the body's live locals (a JIT actor; an interpreter actor's own teardown
 // does it), its stack, the state itself. The worker's reclaim and stop() both come here: an actor
 // killed just before shutdown is reaped by stop(), and its locals are as live as any other's.
-// `atShutdown`: stop()'s sweep of every actor still held, parked or runnable ones included, with
-// the workers joined; the stack checks below hold only for the worker's reclaim of a dead actor.
-static void releaseActorState(ActorState* state, bool atShutdown) {
+// It runs Phorm code (the env's drops, the frame destructor), so it runs with NO actors_ shard
+// lock held: a destructor that asks about an actor in the same shard (the dying one included)
+// would lock a mutex its own thread holds. It reads no RuntimeActor, which may be gone by then.
+static void releaseActorState(ActorState* state) {
     dropActorEnv(state);
 
     // TEMPORARY: how much of the fiber stack was actually used,
@@ -792,20 +793,6 @@ static void releaseActorState(ActorState* state, bool atShutdown) {
         // Natural-return death already cleared
         // currentSuspendId to -1 in the epilogue.
         phorm_actor_invoke_frame_dtor(state);
-        // A stack is freed only once its fiber is gone: Dead, and switched in nowhere.
-        RuntimeActor* a = state->runtimeActor;
-        if (g_actorInvariants() && a && !atShutdown) {
-            const unsigned long on = a->diag->onCpu.load(std::memory_order_acquire);
-            if (on != 0) {
-                actorInvariant(a, "its stack freed while switched in (x: the stack; y: the thread it is on)", nullptr,
-                               uint64_t(uintptr_t(state->stackBase)), on, 0);
-            }
-            const ActorStatus st = a->status.load();
-            if (st != ActorStatus::Dead) {
-                actorInvariant(a, "its stack freed while not Dead (x: the stack; y: the status, as ActorStatus)", nullptr,
-                               uint64_t(uintptr_t(state->stackBase)), uint64_t(st), 0);
-            }
-        }
         releaseFiberStack(state->stackBase, state);
         // Overflowed stack: release outright, never re-pool
         // (spent guard + scribbled region).
@@ -914,15 +901,18 @@ void ActorRuntime::finishStop() {
     // state. forEach+clear still runs under the (uncontended) per-shard locks.
     // Every mailbox's messages too, dropped once the shard locks are released.
     std::vector<Message> unreceived;
+    // Each state, released after the shard locks are: releaseActorState runs Phorm code.
+    std::vector<ActorState*> released;
     actors_.forEach([&](int64_t /*id*/, std::unique_ptr<RuntimeActor>& actor) {
         for (const Message& m : actor->mailbox) unreceived.push_back(m);
         actor->mailbox.clear();
         auto* state = static_cast<ActorState*>(actor->userData);
         if (!state) return;
         reportAbnormalDeath(state);
-        releaseActorState(state, true);
+        released.push_back(state);
         actor->userData = nullptr;
     });
+    for (ActorState* state : released) releaseActorState(state);
     actors_.clear();
     for (const Message& m : unreceived) phorm_drop_unreceived_message(m.value, m.dropFn, m.boxed, "a mailbox at shutdown");
 
@@ -2042,17 +2032,22 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
                 }
             }
         }
-        actor->userData = nullptr;
-        if (state) {
-#ifdef PHORM_SPAWN_TIMING
-            cu_free_start = __rdtsc();
-#endif
-            releaseActorState(state, false);
-#ifdef PHORM_SPAWN_TIMING
-            cu_free_end = __rdtsc();
-#endif
+        // A stack is freed only once its fiber is gone: Dead, and switched in nowhere. Checked
+        // here, while the RuntimeActor is held; the release itself runs after the erase.
+        if (g_actorInvariants() && state && !state->interpState && state->stackBase) {
+            const unsigned long on = actor->diag->onCpu.load(std::memory_order_acquire);
+            if (on != 0) {
+                actorInvariant(actor, "its stack freed while switched in (x: the stack; y: the thread it is on)",
+                               nullptr, uint64_t(uintptr_t(state->stackBase)), on, 0);
+            }
+            const ActorStatus st = actor->status.load();
+            if (st != ActorStatus::Dead) {
+                actorInvariant(actor, "its stack freed while not Dead (x: the stack; y: the status, as ActorStatus)",
+                               nullptr, uint64_t(uintptr_t(state->stackBase)), uint64_t(st), 0);
+            }
         }
-        return true;  // teardown complete -- erase the entry
+        actor->userData = nullptr;
+        return true;  // erase the entry; the state is released below, outside the lock
     });
 
     // The death notifications below run only if we actually
@@ -2060,6 +2055,19 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
     // kill re-referenced it (see the re-check above); that kill's
     // cleanup pop will run these when it reaps the actor.
     if (!erased) return;
+    // The state's teardown runs Phorm code (argument and frame destructors), so it runs here,
+    // after the erase and with no shard lock held, as the mailbox drop and the monitor thunks
+    // below do: under the lock, a destructor asking about an actor in this shard (the dying one
+    // included) would lock a mutex this thread holds.
+    if (state) {
+#ifdef PHORM_SPAWN_TIMING
+        cu_free_start = __rdtsc();
+#endif
+        releaseActorState(state);
+#ifdef PHORM_SPAWN_TIMING
+        cu_free_end = __rdtsc();
+#endif
+    }
     for (const Message& m : unreceived) phorm_drop_unreceived_message(m.value, m.dropFn, m.boxed, "an ended actor's mailbox");
     // Now that the target's shard lock is released, run
     // each watcher's thunk. The thunk pulls the

@@ -18,11 +18,15 @@ enum class IoStat : int {
     ActorRead, ActorWrite, ActorAccept, ReadInline, WriteInline, TryWouldBlock,
     // =2: at submit, would a non-blocking read / write have completed?
     ProbeReadReady, ProbeReadEmpty, ProbeWriteReady, ProbeWriteFull,
-    // The epoll backend's syscalls.
-    EpollCtl, EpollCtlAdd, EpollWaitCalls, EpollWaitEvents, EpollWaitEmpty, EpollWaitCycles,
-    OpSyscalls, OpEagainRequeue,
-    WakeupWrites, EventfdReads, EventfdReadMiss, EventfdRearm,
-    // Locks: acquisitions, the ones that found the lock held, cycles spent waiting for it.
+    // The backend's syscalls. epoll_ctl is epoll's; a poll is epoll_wait or IOCP's
+    // GetQueuedCompletionStatusEx; a submit syscall is IOCP's WSARecv / WSASend (epoll's submit
+    // only arms); an op syscall is the syscall per completed op (epoll's read / write, IOCP's
+    // WSAGetOverlappedResult); a wake post is the eventfd write or PostQueuedCompletionStatus.
+    EpollCtl, EpollCtlAdd, PollCalls, PollEvents, PollEmpty, PollCycles,
+    SubmitSyscalls, SubmitSyscallCycles, OpSyscalls, OpEagainRequeue,
+    WakeupPosts, EventfdReads, EventfdReadMiss, EventfdRearm,
+    // Locks: acquisitions, the ones that found the lock held, cycles spent waiting for it. The
+    // io mutex is the backend's one global lock: epoll's ioMutex_, IOCP's opMutex_.
     IoMutexAcq, IoMutexContended, IoMutexWaitCycles, IoMutexHoldCycles,
     TimerMutexAcq, TimerMutexContended, TimerMutexWaitCycles,
     ShardMutexAcq, ShardMutexContended, ShardMutexWaitCycles,
@@ -99,8 +103,14 @@ public:
         tHeld_ = ioStatNow();
     }
     ~IoStatLock() {
+        if (!released_) unlock();
+    }
+    // Release before the end of the scope, as unique_lock::unlock (IOCP's doPoll drops the lock
+    // once its op is its own).
+    void unlock() {
         if (on_ && hold_ != IoStat::Count) ioStatAdd(hold_, ioStatNow() - tHeld_);
         m_.unlock();
+        released_ = true;
     }
     IoStatLock(const IoStatLock&) = delete;
     IoStatLock& operator=(const IoStatLock&) = delete;
@@ -108,6 +118,7 @@ private:
     Mutex& m_;
     IoStat hold_;
     bool on_ = false;
+    bool released_ = false;
     uint64_t tHeld_ = 0;
 };
 

@@ -664,10 +664,10 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
     int n = epoll_wait(epollFd_, events, 64, timeoutMs);
     const uint64_t tReady = stats ? ioStatNow() : 0;
     if (stats) {
-        ioStatAdd(IoStat::EpollWaitCalls, 1);
-        ioStatAdd(IoStat::EpollWaitCycles, tReady - tWait);
-        if (n > 0) ioStatAdd(IoStat::EpollWaitEvents, static_cast<uint64_t>(n));
-        else if (n == 0) ioStatAdd(IoStat::EpollWaitEmpty, 1);
+        ioStatAdd(IoStat::PollCalls, 1);
+        ioStatAdd(IoStat::PollCycles, tReady - tWait);
+        if (n > 0) ioStatAdd(IoStat::PollEvents, static_cast<uint64_t>(n));
+        else if (n == 0) ioStatAdd(IoStat::PollEmpty, 1);
     }
     if (n < 0) {
         if (errno == EINTR) return 0;
@@ -786,7 +786,7 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
 void IoBackend::doWakeup() {
     if (wakeEventFd_ < 0) return;
     uint64_t one = 1;
-    ioStatCount(IoStat::WakeupWrites);
+    ioStatCount(IoStat::WakeupPosts);
     ssize_t w = write(wakeEventFd_, &one, sizeof(one));
     (void)w;  // best-effort: if the counter is saturated the pending wake suffices
 }

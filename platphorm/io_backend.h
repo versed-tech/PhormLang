@@ -439,6 +439,14 @@ private:
     void trackOp(IoOperation* op);
     // Withdraw and free an op whose submit failed.
     void dropFailedOp(IoOperation* op);
+    // Bind a socket the backend made (created, accepted, connected) to the completion port, so
+    // an actor's overlapped ops on it complete there. 0, or the error when it cannot (returned,
+    // not left in the shared lastError_ for a caller on another path to misread); the caller
+    // then closes it. Every socket the backend hands out comes through here.
+    DWORD bindSocketToPort(SOCKET sock);
+    // A socket a sync call hands out (created, accepted, connected): bound to the port, or
+    // closed with lastError_ set and INVALID_SOCKET_HANDLE returned.
+    SocketHandle handOutBound(SOCKET sock);
     bool  associateHandle(HANDLE h);          // once per handle; see io_backend_iocp.cpp
     void  forgetHandleAssociation(HANDLE h);  // drop one ref; MUST outlive nothing
     void* doPrepareExternal(int64_t handle);

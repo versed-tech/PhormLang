@@ -25,9 +25,9 @@ static constexpr size_t kStatCount = static_cast<size_t>(IoStat::Count);
 static const char* const kIoStatNames[] = {
     "actor_read", "actor_write", "actor_accept", "read_inline", "write_inline", "try_would_block",
     "probe_read_ready", "probe_read_empty", "probe_write_ready", "probe_write_full",
-    "epoll_ctl", "epoll_ctl_add", "epoll_wait_calls", "epoll_wait_events", "epoll_wait_empty", "epoll_wait_cycles",
-    "op_syscalls", "op_eagain_requeue",
-    "wakeup_writes", "eventfd_reads", "eventfd_read_miss", "eventfd_rearm",
+    "epoll_ctl", "epoll_ctl_add", "poll_calls", "poll_events", "poll_empty", "poll_cycles",
+    "submit_syscalls", "submit_syscall_cycles", "op_syscalls", "op_eagain_requeue",
+    "wakeup_posts", "eventfd_reads", "eventfd_read_miss", "eventfd_rearm",
     "io_mutex_acq", "io_mutex_contended", "io_mutex_wait_cycles", "io_mutex_hold_cycles",
     "timer_mutex_acq", "timer_mutex_contended", "timer_mutex_wait_cycles",
     "shard_mutex_acq", "shard_mutex_contended", "shard_mutex_wait_cycles",
