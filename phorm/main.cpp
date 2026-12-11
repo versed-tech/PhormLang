@@ -1,6 +1,7 @@
 // The phorm command: run a script or inline code, compile a module, or build an executable or
 // library ahead of time. `phorm --help` (printUsage) lists the forms.
 
+#include <platphorm/actor_io_stats.h>    // --flag actor-io-stats: worker threads' heap calls
 #include <platphorm/alloc_sites.h>       // --flag alloc-sites: the replacement operator new below
 #include <platphorm/allocator.h>          // PhormAllocator: the replacement operator new's heap
 #include <platphorm/cpu_features.h>       // dump-cpu
@@ -98,10 +99,12 @@ void* operator new(std::size_t size) {
 #endif
     if (!p) throw std::bad_alloc();
     if (phorm_alloc_sites_active()) phorm_alloc_site_record(p, size);
+    if (ioStatsKnownOn()) phorm_io_stats_note_heap(true);
     return p;
 }
 void operator delete(void* p) noexcept {
     if (p && phorm_alloc_sites_active()) phorm_alloc_site_forget(p);
+    if (p && ioStatsKnownOn()) phorm_io_stats_note_heap(false);
 #ifdef PHORM_HEAP_STATS
     uint64_t heapT0 = (p && compile_timing::heapStatsOn()) ? __rdtsc() : 0;
 #endif

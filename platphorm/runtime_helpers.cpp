@@ -60,6 +60,9 @@ static const RuntimeSymbol kRuntimeHelperSymbols[] = {
     PHORM_RUNTIME_SYMBOL(phorm_memcpy),
     PHORM_RUNTIME_SYMBOL(phorm_memset),
     PHORM_RUNTIME_SYMBOL(phorm_memmove),
+    PHORM_RUNTIME_SYMBOL(phorm_memcpy_charging),
+    PHORM_RUNTIME_SYMBOL(phorm_memset_charging),
+    PHORM_RUNTIME_SYMBOL(phorm_memmove_charging),
     PHORM_RUNTIME_SYMBOL(phorm_memcmp),
     PHORM_RUNTIME_SYMBOL(phorm_timer_start),
     PHORM_RUNTIME_SYMBOL(phorm_timer_elapsed_us),
@@ -695,12 +698,12 @@ extern "C" size_t phorm_stack_headroom(void) {
 // 256KB memcpy would hold its worker for 86us per quantum while other actors
 // get ~1us.
 //
-// phorm_actor_bump_bytes tests the current-actor pointer FIRST and keeps the
-// flag read, the division and the charge behind it, so non-actor code -- which
-// is most callers, the compiler's own copies included -- pays one load and a
-// predicted branch. It bumps the budget but never yields: the next
-// __check_preempt at a loop head does that, at a point the compiler already
-// proved safe.
+// Which copy charges is chosen by the BUILD, not tested at run time: the pipeline
+// (chargeRuntimeCopies, ahead of register allocation) retargets the copies of actor code (an actor body, a function an actor reaches, a charging
+// build's version) to the _charging forms, and plain code calls the plain ones, which never
+// look for an actor -- so a program with no actors pays no actor test on any copy. A charging
+// form bumps the budget but never yields: the next preemption check at a loop head does that,
+// at a point the compiler already proved safe.
 //
 // NOTE these are not the small-copy path. Aggregate copies go through
 // classifyCopyTier / emitInlineCopy and are emitted inline; what reaches here
@@ -712,16 +715,28 @@ extern "C" size_t phorm_stack_headroom(void) {
 extern "C" void phorm_actor_bump_bytes(size_t);
 
 extern "C" void* phorm_memcpy(void* dst, const void* src, size_t n) {
-    phorm_actor_bump_bytes(n);
     return std::memcpy(dst, src, n);
 }
 
 extern "C" void* phorm_memset(void* dst, int val, size_t n) {
-    phorm_actor_bump_bytes(n);
     return std::memset(dst, val, n);
 }
 
 extern "C" void phorm_memmove(void* dst, const void* src, size_t n) {
+    std::memmove(dst, src, n);
+}
+
+extern "C" void* phorm_memcpy_charging(void* dst, const void* src, size_t n) {
+    phorm_actor_bump_bytes(n);
+    return std::memcpy(dst, src, n);
+}
+
+extern "C" void* phorm_memset_charging(void* dst, int val, size_t n) {
+    phorm_actor_bump_bytes(n);
+    return std::memset(dst, val, n);
+}
+
+extern "C" void phorm_memmove_charging(void* dst, const void* src, size_t n) {
     phorm_actor_bump_bytes(n);
     std::memmove(dst, src, n);
 }

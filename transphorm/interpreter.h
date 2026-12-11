@@ -473,6 +473,9 @@ private:
     void intrinsic_memcpy(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_memset(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_memmove(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_memcpy_charging(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_memset_charging(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_memmove_charging(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_memcmp(ExecutionContext& ctx, Instruction& instr);
 
     // Read the i'th OVERFLOW arg (i >= NUM_PARAM_REGS) from the

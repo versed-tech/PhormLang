@@ -5,6 +5,7 @@
 // #define PHORM_SPAWN_TIMING
 
 #include <platphorm/actor_runtime.h>
+#include <platphorm/actor_io_stats.h>   // the I/O path's counters and timings (actor-io-stats)
 
 #include <platphorm/context_switch.h>
 #include <platphorm/coroutine_runtime.h>   // g_currentCoro: carried with the actor across workers
@@ -932,6 +933,8 @@ void ActorRuntime::finishStop() {
     if (dumpPeriod() > 0) {
         dumpRuntimeStats(this, "shutdown");
     }
+    // The workers have stopped: their I/O counters are final.
+    ioStatsDump();
 
     // Drop the exit-reason graveyard along with the actor map. Without
     // this, entries from every prior actor that ever ran would carry into
@@ -1192,7 +1195,7 @@ bool ActorRuntime::tryReceiveOrSuspendWithTimeout(RuntimeActor* actor,
         // and bails without parking. Armed as this call's wait with its
         // deadline already consumed, so the probe counts the bit as this call's.
         {
-            std::lock_guard<std::mutex> tlock(timerMutex_);
+            auto tlock = timerMutexLock(timerMutex_);
             actor->wait.arm(uint32_t(WaitSet::Bits::Timer), 0);
         }
         actor->wait.readyMask.fetch_or(uint32_t(WaitSet::Bits::Timer),
@@ -1209,7 +1212,7 @@ bool ActorRuntime::tryReceiveOrSuspendWithTimeout(RuntimeActor* actor,
         // call's own wait. Decided under timerMutex_, which the timer path
         // holds while it consumes a deadline (timerDeadline = 0).
         const uint32_t waitBits = uint32_t(WaitSet::Bits::Message) | uint32_t(WaitSet::Bits::Timer);
-        std::lock_guard<std::mutex> tlock(timerMutex_);
+        auto tlock = timerMutexLock(timerMutex_);
         const bool resumed = (actor->wait.enabledMask & uint32_t(WaitSet::Bits::Timer)) != 0;
         if (resumed && actor->wait.timerDeadline == 0) {
             // The timer has fired for this call and its Timer bit and wake are
@@ -1245,7 +1248,7 @@ bool ActorRuntime::receiveTimedOut(RuntimeActor* actor) {
     // here, under timerMutex_: while this call's deadline is unconsumed, its own
     // Timer bit cannot have been published, so any bit present is stale and
     // clearing it loses nothing.
-    std::lock_guard<std::mutex> tlock(timerMutex_);
+    auto tlock = timerMutexLock(timerMutex_);
     if ((w.enabledMask & uint32_t(WaitSet::Bits::Timer)) != 0 && w.timerDeadline == 0) {
         return true;
     }
@@ -1257,7 +1260,7 @@ void ActorRuntime::armSleep(RuntimeActor* actor, int64_t deadline) {
     actorWaitOwnerCheck(actor, "arming a sleep");
     // As tryReceiveOrSuspendWithTimeout arms its deadline, under timerMutex_ (which the timer
     // path holds while it consumes one); Timer alone, so a send leaves the sleep parked.
-    std::lock_guard<std::mutex> tlock(timerMutex_);
+    auto tlock = timerMutexLock(timerMutex_);
     actor->wait.arm(uint32_t(WaitSet::Bits::Timer), deadline);
     timers_.emplace(deadline, TimerEntry{actor, TimerKind::Receive, 0});
 }
@@ -1276,7 +1279,7 @@ bool ActorRuntime::addDeathWaiter(int64_t target, int64_t waiter) {
 void ActorRuntime::armDeathWait(RuntimeActor* actor, int64_t deadline, bool first) {
     actorWaitOwnerCheck(actor, "arming a wait for an actor's end");
     // As armSleep, under timerMutex_: Death, and Timer with a deadline. A message does not end it.
-    std::lock_guard<std::mutex> tlock(timerMutex_);
+    auto tlock = timerMutexLock(timerMutex_);
     const uint32_t bits = uint32_t(WaitSet::Bits::Death) | (deadline > 0 ? uint32_t(WaitSet::Bits::Timer) : 0u);
     actor->wait.arm(bits, deadline);
     if (first && deadline > 0) timers_.emplace(deadline, TimerEntry{actor, TimerKind::Receive, 0});
@@ -1292,7 +1295,7 @@ void ActorRuntime::removeDeathWaiter(int64_t target, int64_t waiter) {
 }
 
 int64_t ActorRuntime::earliestDeadlineMs() {
-    std::lock_guard<std::mutex> lock(timerMutex_);
+    auto lock = timerMutexLock(timerMutex_);
     if (timers_.empty()) return 0;
     return timers_.begin()->first;
 }
@@ -1329,7 +1332,7 @@ void ActorRuntime::processExpiredTimers() {
         }
     } guard{this, fired};
     {
-        std::lock_guard<std::mutex> lock(timerMutex_);
+        auto lock = timerMutexLock(timerMutex_);
         while (!timers_.empty() && timers_.begin()->first <= now) {
             auto it = timers_.begin();
             int64_t entryDeadline = it->first;
@@ -1482,7 +1485,7 @@ void ActorRuntime::registerReadDeadline(RuntimeActor* actor, uint64_t opId,
     actor->wait.pendingIoOp  = opId;
     actor->wait.timerDeadline = deadline_ms;
     {
-        std::lock_guard<std::mutex> lock(timerMutex_);
+        auto lock = timerMutexLock(timerMutex_);
         timers_.emplace(deadline_ms, TimerEntry{actor, TimerKind::Read, opId});
     }
 }
@@ -1572,6 +1575,7 @@ void ActorRuntime::workerLoop(int workerId) {
     // JIT frame corrupts RSP (else the fault is delivered with no stack -> the
     // process dies silently without a report). See fiber_seh::installThreadAltStack.
     fiber_seh::installThreadAltStack();
+    ioStatMarkWorkerThread();
 
     // This worker's Phorm TLS block, held for the whole worker lifetime.
     // Allocated HERE rather than lazily on first TLS_ADDR: an actor fiber that
@@ -1688,7 +1692,7 @@ RuntimeActor* ActorRuntime::popRunnable(size_t homeShard, size_t& fromShard) {
         // pass (we re-scan immediately), and the authoritative
         // emptiness check still happens below under the lock.
         if (s.size_.load(std::memory_order_acquire) <= 0) continue;
-        std::lock_guard<std::mutex> lock(s.mtx);
+        auto lock = shardMutexLock(s.mtx);
         if (s.queue.empty()) continue;
         RuntimeActor* actor = s.queue.front();
         s.queue.pop_front();
@@ -2001,7 +2005,7 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
         // is a leaf (held only across timers_ container ops), so taking
         // it under the shard lock adds no ordering hazard.
         {
-            std::lock_guard<std::mutex> tlock(timerMutex_);
+            auto tlock = timerMutexLock(timerMutex_);
             if (actor->queueRefs.load(std::memory_order_acquire) != 0) {
                 return false;
             }
@@ -2148,15 +2152,25 @@ bool ActorRuntime::spinForWork(size_t homeShard) {
     // a rebuild, since the right value is host- and workload-dependent.
     static const int spinItersFlag = kActorSpinIters.asInt();
     const int kSpinIters = spinItersFlag >= 0 ? spinItersFlag : 64;
+    const bool stats = ioStatsOn();
+    const uint64_t t0 = stats ? ioStatNow() : 0;
+    // actor-io-stats: the spin's count, whether it found work, and its cycles.
+    auto account = [&](bool found) {
+        if (!stats) return found;
+        ioStatAdd(IoStat::SpinCalls, 1);
+        if (found) ioStatAdd(IoStat::SpinFoundWork, 1);
+        ioStatAdd(IoStat::SpinCycles, ioStatNow() - t0);
+        return found;
+    };
     for (int spin = 0; spin < kSpinIters; ++spin) {
         for (size_t step = 0; step < numShards; ++step) {
             size_t idx = (homeShard + step) % numShards;
             if (runShards_[idx]->size_.load(std::memory_order_acquire) > 0)
-                return true;
+                return account(true);
         }
         _mm_pause();
     }
-    return false;
+    return account(false);
 }
 
 // Declare this worker parked and poll I/O, the timeout clamped to the next timed-receive
@@ -2178,14 +2192,17 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
     // fetch_add to close the lost-wakeup race with producers that
     // already loaded parkedWorkers_ (saw 0) before we incremented.
     parkedWorkers_.fetch_add(1, std::memory_order_acq_rel);
+    ioStatCount(IoStat::ParkPollCalls);
     bool haveWork = false;
     for (size_t step = 0; step < numShards; ++step) {
         size_t idx = (homeShard + step) % numShards;
         RunQueueShard& s = *runShards_[idx];
-        std::lock_guard<std::mutex> lock(s.mtx);
+        ioStatCount(IoStat::ParkRescanLocks);
+        auto lock = shardMutexLock(s.mtx);
         if (!s.queue.empty()) { haveWork = true; break; }
     }
     if (haveWork) {
+        ioStatCount(IoStat::ParkFoundWork);
         parkedWorkers_.fetch_sub(1, std::memory_order_acq_rel);
         return;
     }
@@ -2374,7 +2391,7 @@ void ActorRuntime::pushRunEntry(RuntimeActor* actor, bool takeRef) {
 #endif
     bool wasEmpty;
     {
-        std::lock_guard<std::mutex> lock(s.mtx);
+        auto lock = shardMutexLock(s.mtx);
         wasEmpty = s.queue.empty();
         // Acquire a live-reference for this queue entry BEFORE it becomes
         // visible to a popping worker. Released when the worker that pops
@@ -2595,9 +2612,14 @@ void ActorRuntime::handleIoCompletion(const IoCompletion& completion) {
                   (int)completion.type, completion.result.success,
                   (long long)completion.result.bytesTransferred);
 
-    // The callback will wake up the waiting actor
+    // The callback will wake up the waiting actor. actor-io-stats: it reads the poll's stamp here.
     if (completion.callback) {
+        IoCompletionStamp& stamp = ioStatCurrentCompletion();
+        stamp.tReady = completion.tReady;
+        stamp.tDone = completion.tDone;
+        stamp.pollThread = completion.pollThread;
         completion.callback(completion.type, completion.result, completion.userData);
+        stamp = IoCompletionStamp{};
     }
 }
 

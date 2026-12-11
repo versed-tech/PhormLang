@@ -136,6 +136,7 @@
     <ClCompile Include="image_library.cpp" />
     <ClCompile Include="runtime_flags.cpp" />
     <ClCompile Include="coroutine_runtime.cpp" />
+    <ClCompile Include="actor_io_stats.cpp" />
     <ClCompile Include="actor_runtime.cpp" />
     <ClCompile Include="actor_state.cpp" />
     <ClCompile Include="alloc_tracker.cpp" />
@@ -181,6 +182,7 @@
     <ClInclude Include="signal_defs.h" />
     <ClInclude Include="runtime_callbacks.h" />
     <ClInclude Include="coroutine_runtime.h" />
+    <ClInclude Include="actor_io_stats.h" />
     <ClInclude Include="actor_runtime.h" />
     <ClInclude Include="context_switch.h" />
     <ClInclude Include="cpu_features.h" />

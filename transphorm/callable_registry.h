@@ -878,6 +878,11 @@ public:
         CallableInfo* mem_copy = nullptr;
         CallableInfo* mem_set = nullptr;
         CallableInfo* mem_move = nullptr;
+        // Their charging forms, which actor code calls instead (the pipeline's chargeRuntimeCopies retargets):
+        // each charges the running actor for the length, then copies.
+        CallableInfo* mem_copy_charging = nullptr;
+        CallableInfo* mem_set_charging = nullptr;
+        CallableInfo* mem_move_charging = nullptr;
         // Runtime half of the `F(addr)` foreign-pointer cast: binds a reserved
         // funcId to an address and returns the funcId.
         CallableInfo* bind_foreign = nullptr;

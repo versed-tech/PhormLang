@@ -1,6 +1,6 @@
 ﻿#include <transphorm/interpreter.h>
 #include <inphorm/x64_regs.h>
-#include <platphorm/actor_runtime.h>   // phorm_actor_sleep_ms
+#include <platphorm/actor_runtime.h>   // phorm_actor_sleep_ms, phorm_actor_bump_bytes
 #include <platphorm/coroutine_runtime.h>
 #include <platphorm/runtime_helpers.h>
 #include <platphorm/runtime_io.h>
@@ -163,6 +163,27 @@ void Interpreter::intrinsic_memmove(ExecutionContext& ctx, Instruction& instr) {
     if (phorm_freeze_active())
         phorm_freeze_note_copy(dest, src, size);
     phorm_memmove(dest, src, size);
+}
+
+// Actor code's copies (the pipeline's chargeRuntimeCopies retargets them): the running actor is charged for the
+// length, the third argument of all three, and the copy is the plain one.
+static void chargeCopyLength(ExecutionContext& ctx, const Instruction& instr) {
+    phorm_actor_bump_bytes(static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])]));
+}
+
+void Interpreter::intrinsic_memcpy_charging(ExecutionContext& ctx, Instruction& instr) {
+    chargeCopyLength(ctx, instr);
+    intrinsic_memcpy(ctx, instr);
+}
+
+void Interpreter::intrinsic_memset_charging(ExecutionContext& ctx, Instruction& instr) {
+    chargeCopyLength(ctx, instr);
+    intrinsic_memset(ctx, instr);
+}
+
+void Interpreter::intrinsic_memmove_charging(ExecutionContext& ctx, Instruction& instr) {
+    chargeCopyLength(ctx, instr);
+    intrinsic_memmove(ctx, instr);
 }
 
 void Interpreter::intrinsic_memcmp(ExecutionContext& ctx, Instruction& instr) {

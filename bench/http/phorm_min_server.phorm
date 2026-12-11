@@ -54,10 +54,10 @@ function build_response(string_view target, bool keep) -> string {
             if (amp == NPOS) { amp = len(query); }
             if (amp > vs) { name = subview(query, vs, amp - vs); }
         }
-        ctype = "text/plain";
+        ctype =@ "text/plain";
         body_len = len(name) + 8;   // "Hello, " + name + "!"
     } else if (path == string_view("/api/users")) {
-        ctype = "application/json";
+        ctype =@ "application/json";
         body_len = len(USERS);
     }
 

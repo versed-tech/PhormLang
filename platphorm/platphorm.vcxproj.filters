@@ -9,6 +9,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="actor_io_stats.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="actor_runtime.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -132,6 +135,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="coroutine_runtime.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="actor_io_stats.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="actor_runtime.h">

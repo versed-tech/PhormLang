@@ -12,6 +12,10 @@
 // a static initializer when it is linked, so it is in place before any allocation; an image that
 // does not link the tracker allocates with no tracking at all.
 struct PhormAllocTracker {
+    // Whether track-allocs is on. Off, the heap calls none of the per-allocation hooks below
+    // (track, untrack, release): it asks once, at its first allocation or free, as the tracker
+    // itself fixes the flag's value then.
+    bool (*on)();
     // Records an allocation of `bytes` at `ptr` from `site`.
     void (*track)(void* ptr, size_t bytes, void* site, bool external);
     // Forgets `ptr`: the size of the live allocation it matched, or 0 when tracking is off. A

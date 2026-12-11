@@ -1,5 +1,6 @@
 #include <platphorm/runtime_io.h>
 
+#include <platphorm/actor_io_stats.h>
 #include <platphorm/actor_runtime.h>
 #include <platphorm/context_switch.h>
 #include <platphorm/io_backend.h>
@@ -23,6 +24,7 @@
 #else
 #include <unistd.h>
 #include <poll.h>
+#include <sys/socket.h>   // recv: actor-io-stats' read probe
 #endif
 
 // ============================================================================
@@ -144,6 +146,7 @@ extern "C" const char* phorm_io_strerror(int errorCode) {
 static std::atomic<uint64_t> g_nextIoGenerationToken{1};
 
 uint64_t nextIoGenerationToken() {
+    ioStatCount(IoStat::GenTokens);
     return g_nextIoGenerationToken.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -188,6 +191,7 @@ static int64_t actorAsyncIoYield(ActorState* state, const char* op) {
     // resumed to go round again.
     for (;;) {
         actorSwitchOutCheck(state, op);
+        ioStatCount(IoStat::IoParks);
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx, state->workerPeer);
         const uint32_t mask = actor->wait.readyMask.load(std::memory_order_acquire);
         if ((mask & actor->wait.enabledMask) != 0) break;
@@ -222,6 +226,7 @@ static int64_t actorAsyncIoYield(ActorState* state, const char* op) {
 static void actorIoCallback(int64_t actorId, uint64_t opGen, int64_t resultValue) {
     auto* runtime = static_cast<ActorRuntime*>(phorm_actor_runtime());
     if (!runtime || actorId == 0) return;
+    ioStatCount(IoStat::ActorsVisit);
     runtime->actors_.visit(actorId, [&](std::unique_ptr<RuntimeActor>& slot) {
         RuntimeActor& a = *slot;
         uint64_t curGen = a.wait.ioGeneration.load(std::memory_order_acquire);
@@ -254,6 +259,13 @@ static void actorIoCallback(int64_t actorId, uint64_t opGen, int64_t resultValue
                        (void*)&a, (unsigned long long)opGen, (long long)resultValue,
                        (unsigned long long)a.wait.pendingIoOp, a.wait.enabledMask,
                        a.wait.readyMask.load(std::memory_order_acquire));
+        }
+        // actor-io-stats: the poll that produced this completion, for the op's account at resume.
+        if (ioStatsOn()) {
+            const IoCompletionStamp& c = ioStatCurrentCompletion();
+            a.ioStamp.tReady = c.tReady;
+            a.ioStamp.tDone = c.tDone;
+            a.ioStamp.pollThread = c.pollThread;
         }
         // Result lives on the WaitSet, not the per-actor state, so the
         // resume path can read it without dereferencing through ActorState.
@@ -503,6 +515,7 @@ void clearActorWaitSetForIo(RuntimeActor* actor) {
     auto* runtime = static_cast<ActorRuntime*>(phorm_actor_runtime());
     if (runtime) {
         // The actor clears its own WaitSet, so it is alive and its id is safe to read.
+        ioStatCount(IoStat::ActorsVisit);
         runtime->actors_.visit(actor->id, [&](std::unique_ptr<RuntimeActor>&) { doClear(actor); });
     } else {
         // No runtime (teardown, or a non-actor caller): nothing can be racing
@@ -521,17 +534,51 @@ void clearActorWaitSetForIo(RuntimeActor* actor) {
 // Note: phorm_io_read_tmo does NOT use this wrapper — it needs to
 // inspect the Timer bit in readyMask BEFORE clearing, to distinguish
 // a real completion from a timer-cancelled one.
+//
+// `kind` is the op's actor-io-stats counter (ActorRead / ActorWrite / ActorAccept), IoStat::Count
+// for one the stats do not count (connect).
 template <typename Submit>
-static int64_t actorJitIoOp(ActorState* state, const char* op, Submit submit) {
+static int64_t actorJitIoOp(ActorState* state, const char* op, IoStat kind, Submit submit) {
     actorEntryCheck(state, op);
     RuntimeActor* actor = state->runtimeActor;
+    const bool stats = kind != IoStat::Count && ioStatsOn();
+    if (stats) {
+        ioStatAdd(kind, 1);
+        actor->ioStamp = IoOpStamp{};
+        actor->ioStamp.tArm = ioStatNow();
+        actor->ioStamp.submitThread = ioStatThread();
+        actor->ioStamp.write = kind == IoStat::ActorWrite;
+    }
     uint64_t opGen = actorIoSetWaiting(actor);
     if (!submit(actor, opGen)) {
         stageIoSubmitFailure(state, actor, op);
     }
+    if (stats) actor->ioStamp.tSubmitted = ioStatNow();
     int64_t result = actorAsyncIoYield(state, op);
+    if (stats && kind != IoStat::ActorAccept) ioStatOpResumed(actor->ioStamp);
     clearActorWaitSetForIo(actor);
     return result;
+}
+
+// actor-io-stats=2: would this read / write have completed without waiting? A syscall each, so
+// only at level 2, out of a timing run. Linux only: the question is the epoll backend's.
+static void probeReadiness(int64_t sock, bool write) {
+    if (ioStatsLevel() < 2) return;
+#ifndef _WIN32
+    const int fd = static_cast<int>(sock);
+    if (write) {
+        pollfd p{fd, POLLOUT, 0};
+        const bool ready = ::poll(&p, 1, 0) == 1 && (p.revents & POLLOUT);
+        ioStatAdd(ready ? IoStat::ProbeWriteReady : IoStat::ProbeWriteFull, 1);
+    } else {
+        char c;
+        const bool ready = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0;
+        ioStatAdd(ready ? IoStat::ProbeReadReady : IoStat::ProbeReadEmpty, 1);
+    }
+#else
+    (void)sock;
+    (void)write;
+#endif
 }
 
 extern "C" int64_t phorm_connect(const char* host, int port) {
@@ -543,7 +590,7 @@ extern "C" int64_t phorm_connect(const char* host, int port) {
         // can return it (IoResult itself doesn't carry the socket).
         auto clientSock = IoBackend::createSocket();
         if (clientSock == INVALID_SOCKET_HANDLE) return -static_cast<int64_t>(IoBackend::getLastError());
-        return actorJitIoOp(state, "connect", [&](RuntimeActor* a, uint64_t g) {
+        return actorJitIoOp(state, "connect", IoStat::Count, [&](RuntimeActor* a, uint64_t g) {
             bool ok = actorSubmitConnect(a, g, clientSock, host, port);
             if (!ok) IoBackend::closeSocket(clientSock);
             return ok;
@@ -558,7 +605,7 @@ extern "C" int64_t phorm_accept(int64_t sock) {
     ActorState* state = g_currentActorState;
     if (state && !state->interpState) {
         actorTrace("JIT_ACCEPT actor %p sock=%lld", state->runtimeActor, (long long)sock);
-        return actorJitIoOp(state, "accept", [sock](RuntimeActor* a, uint64_t g) {
+        return actorJitIoOp(state, "accept", IoStat::ActorAccept, [sock](RuntimeActor* a, uint64_t g) {
             return actorSubmitAccept(a, g, sock);
         });
     }
@@ -572,7 +619,8 @@ extern "C" int32_t phorm_io_read(int64_t sock, void* buf, size_t size) {
     if (state && !state->interpState) {
         actorTrace("JIT_READ actor %p sock=%lld size=%llu", state->runtimeActor,
                    (long long)sock, (unsigned long long)size);
-        return static_cast<int32_t>(actorJitIoOp(state, "read", [sock, buf, size](RuntimeActor* a, uint64_t g) {
+        probeReadiness(sock, /*write=*/false);
+        return static_cast<int32_t>(actorJitIoOp(state, "read", IoStat::ActorRead, [sock, buf, size](RuntimeActor* a, uint64_t g) {
             return actorSubmitRead(a, g, sock, buf, size);
         }));
     }
@@ -1023,7 +1071,8 @@ extern "C" int32_t phorm_io_write(int64_t sock, const void* buf, size_t size) {
     if (state && !state->interpState) {
         actorTrace("JIT_WRITE actor %p sock=%lld size=%llu", state->runtimeActor,
                    (long long)sock, (unsigned long long)size);
-        return static_cast<int32_t>(actorJitIoOp(state, "write", [sock, buf, size](RuntimeActor* a, uint64_t g) {
+        probeReadiness(sock, /*write=*/true);
+        return static_cast<int32_t>(actorJitIoOp(state, "write", IoStat::ActorWrite, [sock, buf, size](RuntimeActor* a, uint64_t g) {
             return actorSubmitWrite(a, g, sock, buf, size);
         }));
     }

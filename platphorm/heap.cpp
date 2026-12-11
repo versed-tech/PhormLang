@@ -60,6 +60,18 @@ static const PhormAllocTracker* allocTracker() {
     return g_allocTracker.load(std::memory_order_relaxed);
 }
 
+// The tracker whose per-allocation hooks run: the linked one while track-allocs is on, else
+// null, so an allocation or free with tracking off makes no call into it (two calls and a flag
+// read per free, measured at 0.6% of an HTTP server's samples). Fixed at the first use, as
+// the tracker's own allocTrackingOn is.
+static const PhormAllocTracker* activeTracker() {
+    static const PhormAllocTracker* const active = [] () -> const PhormAllocTracker* {
+        const PhormAllocTracker* t = allocTracker();
+        return t && t->on() ? t : nullptr;
+    }();
+    return active;
+}
+
 void phorm_heap_tracked_live(int64_t* count, int64_t* bytes) {
     *count = 0;
     *bytes = 0;
@@ -93,7 +105,8 @@ static size_t allocSizeLimitBytes() {
     }();
     return lim;
 }
-[[noreturn]] static void absurdSize(const char* who, size_t bytes, void* callSite) {
+[[noreturn]] static void absurdSize(const char* who, size_t bytes, void* returnAddress) {
+    void* callSite = _phorm_call_site_impl(returnAddress);
     char site[1024] = "<unknown>";   // the site and the chain of its callers
     if (callSite) {
         if (const PhormAllocTracker* t = allocTracker())
@@ -112,8 +125,10 @@ static size_t allocSizeLimitBytes() {
     std::fprintf(stderr, "[ALLOC-GUARD] %s\n", buf);
     throw std::runtime_error(buf);
 }
-#define checkAllocSize(who, bytes) \
-    do { if ((bytes) > allocSizeLimitBytes()) absurdSize((who), (bytes), getCallSite()); } while (0)
+// `ret` is the entry point's callerReturnAddress(): every heap entry captures that, and resolves
+// it to a site (the caller's hint, else the address) only where a site is used.
+#define checkAllocSize(who, bytes, ret) \
+    do { if ((bytes) > allocSizeLimitBytes()) absurdSize((who), (bytes), (ret)); } while (0)
 
 // The Phorm heap: PhormAllocator, except in an ASan build, which
 // keeps it on the CRT -- ASan puts redzones only on the allocations it intercepts, and
@@ -132,21 +147,23 @@ void* heapGrow(void* p, size_t n) { return phorm_allocator_realloc(p, n); }
 void  heapRelease(void* ptr) { phorm_allocator_free(ptr); }
 #endif
 
-// After an allocation: recorded when the tracker is linked.
-void track(void* ptr, size_t bytes, void* callSite) {
-    if (const PhormAllocTracker* t = allocTracker()) t->track(ptr, bytes, callSite, /*external=*/false);
+// After an allocation: recorded while tracking is on.
+void track(void* ptr, size_t bytes, void* ret) {
+    if (const PhormAllocTracker* t = activeTracker())
+        t->track(ptr, bytes, _phorm_call_site_impl(ret), /*external=*/false);
 }
 
-// A free: through the tracker when it is linked, else straight to the allocator -- where
+// A free: through the tracker while tracking is on, else straight to the allocator -- where
 // fill-freed cannot work, since only the tracker knows a freed block's size.
-void release(void* ptr, void* callSite, bool aligned) {
-    if (const PhormAllocTracker* t = allocTracker()) {
-        t->release(ptr, callSite, aligned);
+void release(void* ptr, void* ret, bool aligned) {
+    if (const PhormAllocTracker* t = activeTracker()) {
+        t->release(ptr, _phorm_call_site_impl(ret), aligned);
         return;
     }
     static const bool fillWithoutTracker = kFillFreed.asBool();
     if (fillWithoutTracker)
-        throw std::runtime_error("fill-freed needs the alloc tracker (track-allocs, linked)");
+        throw std::runtime_error("fill-freed needs track-allocs: only the tracker knows a freed block's size "
+                                 "(and an image without the tracker linked has none)");
     phorm_heap_release(ptr, aligned);
 }
 
@@ -178,23 +195,23 @@ extern "C" const char* phorm_heap_name(void) {
 extern "C" void* phorm_alloc(size_t bytes) {
     if (g_alloc_redirect) [[unlikely]]
         return g_alloc_redirect->bump(bytes, 16);
-    void* callSite = getCallSite();
-    checkAllocSize("phorm_alloc", bytes);
+    void* const ret = callerReturnAddress();
+    checkAllocSize("phorm_alloc", bytes, ret);
     void* ptr = heapAlloc(bytes);
     if (!ptr) { std::fprintf(stderr, "phorm_alloc: out of memory (%zu bytes)\n", bytes); std::abort(); }
     std::memset(ptr, 0, bytes);
-    track(ptr, bytes, callSite);
+    track(ptr, bytes, ret);
     return ptr;
 }
 
 extern "C" void* phorm_malloc(size_t bytes) {
     if (g_alloc_redirect) [[unlikely]]
         return g_alloc_redirect->bump(bytes, 16);
-    void* callSite = getCallSite();
-    checkAllocSize("phorm_malloc", bytes);
+    void* const ret = callerReturnAddress();
+    checkAllocSize("phorm_malloc", bytes, ret);
     void* ptr = heapAlloc(bytes);
     if (!ptr) { std::fprintf(stderr, "phorm_malloc: out of memory (%zu bytes)\n", bytes); std::abort(); }
-    track(ptr, bytes, callSite);
+    track(ptr, bytes, ret);
     return ptr;
 }
 
@@ -204,7 +221,7 @@ extern "C" void phorm_free(void* ptr) {
     // Capture the site HERE, not inside the tracker -- _ReturnAddress()
     // there would give an address inside phorm_free, collapsing every
     // free under `phorm_free+offset` in leak reports.
-    release(ptr, getCallSite(), /*aligned=*/false);
+    release(ptr, callerReturnAddress(), /*aligned=*/false);
 }
 
 extern "C" void* phorm_realloc(void* ptr, size_t newSize) {
@@ -220,13 +237,14 @@ extern "C" void* phorm_realloc(void* ptr, size_t newSize) {
         // foreign pointer flow); fall through to the real allocator so
         // we never over-read an unknown-size block.
     }
-    void* callSite = getCallSite();
+    void* const ret = callerReturnAddress();
     // Same absurd-size guard as phorm_alloc. realloc is the most common
     // place for the symptom to surface (capacity-doubling growth in
     // Array<T> / string `_grow` is the typical site that gets fed a
     // corrupt cap from a sub-64-bit chain-MOV substitution bug).
-    checkAllocSize("phorm_realloc", newSize);
-    const PhormAllocTracker* t = allocTracker();
+    checkAllocSize("phorm_realloc", newSize, ret);
+    const PhormAllocTracker* t = activeTracker();
+    void* const callSite = t ? _phorm_call_site_impl(ret) : nullptr;
     if (t && ptr && t->fillFreed()) {
         // Always move, so the old block is filled like any other free: a pointer kept
         // across a growth is exactly the stale pointer this mode exists to expose.
@@ -241,15 +259,15 @@ extern "C" void* phorm_realloc(void* ptr, size_t newSize) {
     if (t && ptr) t->untrack(ptr, callSite);
     void* result = heapGrow(ptr, newSize);
     if (!result && newSize > 0) { std::fprintf(stderr, "phorm_realloc: out of memory (%zu bytes)\n", newSize); std::abort(); }
-    track(result, newSize, callSite);
+    if (t && result) t->track(result, newSize, callSite, /*external=*/false);
     return result;
 }
 
 extern "C" void* phorm_malloc_aligned(size_t bytes, size_t alignment) {
     if (g_alloc_redirect) [[unlikely]]
         return g_alloc_redirect->bump(bytes, alignment ? alignment : 16);
-    void* callSite = getCallSite();
-    checkAllocSize("phorm_malloc_aligned", bytes);
+    void* const ret = callerReturnAddress();
+    checkAllocSize("phorm_malloc_aligned", bytes, ret);
 #ifdef _WIN32
     void* ptr = _aligned_malloc(bytes, alignment);
 #else
@@ -265,24 +283,24 @@ extern "C" void* phorm_malloc_aligned(size_t bytes, size_t alignment) {
                      bytes, alignment);
         std::abort();
     }
-    track(ptr, bytes, callSite);
+    track(ptr, bytes, ret);
     return ptr;
 }
 
 extern "C" void phorm_free_aligned(void* ptr) {
     if (!ptr) return;
     if (g_alloc_redirect) [[unlikely]] return;   // arena freed/handed off as a unit
-    release(ptr, getCallSite(), /*aligned=*/true);
+    release(ptr, callerReturnAddress(), /*aligned=*/true);
 }
 
 extern "C" void phorm_track_external_alloc(void* ptr, size_t bytes) {
     if (!ptr) return;
-    if (const PhormAllocTracker* t = allocTracker()) t->track(ptr, bytes, getCallSite(), /*external=*/true);
+    if (const PhormAllocTracker* t = activeTracker()) t->track(ptr, bytes, getCallSite(), /*external=*/true);
 }
 
 extern "C" void phorm_track_external_free(void* ptr) {
     if (!ptr) return;
-    if (const PhormAllocTracker* t = allocTracker()) t->untrack(ptr, getCallSite());
+    if (const PhormAllocTracker* t = activeTracker()) t->untrack(ptr, getCallSite());
 }
 
 static const RuntimeSymbol kHeapSymbols[] = {

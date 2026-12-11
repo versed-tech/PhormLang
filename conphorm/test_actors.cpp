@@ -9,7 +9,10 @@
 
 #include <transphorm/actor_charging.h>    // chargingPmodPath: where a module's charging build is cached
 #include <transphorm/ast.h>   // Program
+#include <transphorm/callable_registry.h>   // builtins(): the copies and their charging forms
+#include <transphorm/ir_core.h>             // Function, Instruction
 #include <transphorm/module_format.h>     // getModuleFilename
+#include <transphorm/op_registry.h>         // OpRegistry::CALL
 #include <transphorm/phorm_flags.h>       // kWorkers, kActorInlineCharge
 #include <transphorm/phorm_runtime.h>
 
@@ -2411,5 +2414,66 @@ TEST_CASE("Actor - wait_for_actor in an actor parks the actor, not its worker", 
     auto r = Runtime().run(Strng(source.c_str()), g_testOptLevel);
     REQUIRE(r.has_value());
     INFO("1 = all 64 waits saw the target end within 1 s of its message; else 1000 x the waits that saw it end + tenths of a second + 2");
+    CHECK(r.value() == 1);
+}
+
+// Which copy charges is the build's choice, not a run-time test: actor code's runtime-length copy
+// calls the charging form, which charges the running actor for the length (a 256 KB copy and a
+// 16-byte one are one instruction to every static cost), and plain code's calls the plain one,
+// which never looks for an actor -- an actor test on every copy cost a thread-per-connection HTTP
+// server 0.3% of its samples with no actor anywhere.
+TEST_CASE("Actor - actor code's copies charge, plain code's do not look for an actor", "[actors][exec]") {
+    const char* source = R"(
+        int g_copied;
+        #noinline function plain_copy(u8* d, u8* s, size_t n) -> void { memcpy(d, s, n); }
+        actor copier() receives int {
+            const int n = receive();
+            u8* a = alloc(64);
+            u8* b = alloc(64);
+            a[0] = 9;
+            memcpy(b, a, n);
+            memmove(a, b, n);
+            memset(b, 0, n);
+            g_copied = int(a[0]) + int(b[0]);
+            free(a);
+            free(b);
+        }
+        function main() -> int {
+            u8* x = alloc(8);
+            u8* y = alloc(8);
+            x[0] = 5;
+            plain_copy(y, x, 8);
+            const int plain = int(y[0]);
+            free(x);
+            free(y);
+            actor<copier>* c = spawn(copier);
+            send(c, 64);
+            if (!wait_for_actor(c, 5000)) { return 3; }
+            return plain == 5 && g_copied == 9 ? 1 : 2;
+        }
+    )";
+    Runtime rt;
+    IR* ir = generateTestIR(rt, source);
+    runTestPipeline(rt, ir);
+    const auto& b = rt.callables.builtins();
+    auto calls = [&](const char* fn, const CallableInfo* target) {
+        Function* f = findFunctionByName(ir, fn);
+        REQUIRE(f != nullptr);
+        int n = 0;
+        for (const auto& blk : f->blocks)
+            for (const Instruction& in : blk->instructions)
+                if (in.op == OpRegistry::CALL && in.callTarget == target) ++n;
+        return n;
+    };
+    CHECK(calls("plain_copy", b.mem_copy) == 1);
+    CHECK(calls("plain_copy", b.mem_copy_charging) == 0);
+    CHECK(calls("copier", b.mem_copy_charging) == 1);
+    CHECK(calls("copier", b.mem_move_charging) == 1);
+    CHECK(calls("copier", b.mem_set_charging) == 1);
+    CHECK(calls("copier", b.mem_copy) + calls("copier", b.mem_move) + calls("copier", b.mem_set) == 0);
+
+    auto r = Runtime().run(Strng(source), g_testOptLevel);
+    REQUIRE(r.has_value());
+    INFO("1 = both copies right; 2 = a copy wrong; 3 = the actor did not end");
     CHECK(r.value() == 1);
 }

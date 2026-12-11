@@ -3870,7 +3870,32 @@ void OptimizationPipeline::lowerHighLevel(CFG& cfg, PipelineResult& result) {
     am_.invalidate(ChangeKind::Cfg);
 }
 
+// Actor code's runtime-length copies call the charging forms, which charge the running actor for
+// the length (a 256 KB copy and a 16-byte one are the same instruction to every static cost).
+// Plain code keeps the plain ones, which never look for an actor: the choice is the build's.
+// Here, ahead of both allocators (the legacy arm runs no SSA pass), after every pass that knows
+// a copy by its callee (drop elaboration, borrow inference, the libcall simplifier). Same
+// signature and native ABI as the plain form, so a call already lowered keeps its arguments.
+static void chargeRuntimeCopies(CFG& cfg, const CallableRegistry& callables) {
+    if (!cfg.function || !cfg.function->isActorCode()) return;
+    const auto& b = callables.builtins();
+    const std::pair<const CallableInfo*, CallableInfo*> charging[] = {
+        {b.mem_copy, b.mem_copy_charging}, {b.mem_set, b.mem_set_charging}, {b.mem_move, b.mem_move_charging}};
+    for (auto& blk : cfg.blocks) {
+        if (!blk->irBlock) continue;
+        for (Instruction& in : blk->irBlock->instructions) {
+            if (in.op != OpRegistry::CALL) continue;
+            for (const auto& [plain, charged] : charging) {
+                if (in.callTarget != plain) continue;
+                retargetCall(in, charged);
+                break;
+            }
+        }
+    }
+}
+
 void OptimizationPipeline::allocateRegisters(CFG& cfg, PipelineResult& result) {
+    chargeRuntimeCopies(cfg, am_.getCallableRegistry());
     // ========================================================================
     // Mandatory Phase 5: Register Allocation
     // ========================================================================

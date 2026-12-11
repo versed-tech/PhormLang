@@ -1,0 +1,44 @@
+// Drive a running phorm_min_server as http_compare does (httpload: the three routes, 8 keep-alive
+// connections), then stop it cleanly, so its runtime shutdown prints [actor-io-stats]
+// (docs/plans/actor_io_linux.md). http_compare kills its servers, which would lose the dump.
+//
+//   phorm -O2 --flag actor-io-stats=1 bench/http/phorm_min_server.phorm PORT 0     (the server)
+//   phorm -O2 bench/http/actor_io_stats_load.phorm PORT REQUESTS_PER_ROUTE ROUNDS   (this)
+//
+// ROUNDS repeats the three routes against the same server process, as http_compare's rounds do.
+
+import std;
+import httpload;
+
+function main(int argc, char** argv) -> int {
+    if (argc != 4) {
+        print("usage: actor_io_stats_load PORT REQUESTS_PER_ROUTE ROUNDS");
+        return 2;
+    }
+    int port = 0;
+    int requests = 0;
+    int rounds = 0;
+    if (!parse_int(string(argv[1]), &port) || !parse_int(string(argv[2]), &requests) ||
+        !parse_int(string(argv[3]), &rounds)) {
+        print("PORT, REQUESTS_PER_ROUTE and ROUNDS are integers");
+        return 2;
+    }
+    if (!wait_for_server("127.0.0.1", port, 10000)) {
+        print(`no server on {port}`);
+        return 1;
+    }
+    string[] routes = ["/hello", "/", "/api/users"];
+    for 0..rounds : round {
+        for routes : r {
+            LoadResult res = http_load("127.0.0.1", port, r, requests, 8, 1, 10000);
+            print(`round {round} {r}: {res.ok}/{res.attempted} in {res.elapsed_ms} ms, {res.ok * 1000.0 / res.elapsed_ms} req/s`);
+        }
+    }
+    // /quit ends the connection actors; the acceptor is parked in accept and sees the flag only
+    // once that returns, so one more connection lets it end, and the runtime with it.
+    LoadResult quit = http_load("127.0.0.1", port, "/quit", 1, 1, 0, 5000);
+    if (quit.ok != 1) { print("the /quit request failed"); }
+    Socket last = connect("127.0.0.1", port);
+    if (last.tag == Socket::handle) { close_socket(last); }
+    return 0;
+}

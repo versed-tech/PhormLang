@@ -2900,6 +2900,14 @@ void CallableRegistry::registerMemoryIntrinsics() {
     builtins_.mem_copy = reg(ISYM("memcpy"),  {b.t_void, b.t_byte_ptr, cbp, b.t_size_t}, &Interpreter::intrinsic_memcpy);
     builtins_.mem_set  = reg(ISYM("memset"),  {b.t_void, b.t_byte_ptr, b.t_int, b.t_size_t}, &Interpreter::intrinsic_memset);
     builtins_.mem_move = reg(ISYM("memmove"), {b.t_void, b.t_byte_ptr, cbp, b.t_size_t}, &Interpreter::intrinsic_memmove);
+    // Never written in source: the pipeline (chargeRuntimeCopies) puts them in actor code in place of the three
+    // above, so the choice to charge is the build's and plain code never looks for an actor.
+    builtins_.mem_copy_charging = reg(ISYM("__memcpy_charging"),  {b.t_void, b.t_byte_ptr, cbp, b.t_size_t},
+                                      &Interpreter::intrinsic_memcpy_charging);
+    builtins_.mem_set_charging  = reg(ISYM("__memset_charging"),  {b.t_void, b.t_byte_ptr, b.t_int, b.t_size_t},
+                                      &Interpreter::intrinsic_memset_charging);
+    builtins_.mem_move_charging = reg(ISYM("__memmove_charging"), {b.t_void, b.t_byte_ptr, cbp, b.t_size_t},
+                                      &Interpreter::intrinsic_memmove_charging);
     reg(ISYM("memcmp"),  {b.t_int, cbp, cbp, b.t_size_t}, &Interpreter::intrinsic_memcmp);
 
     // The bit reinterprets behind memory's bit_cast<T>(v): a float's bits as the

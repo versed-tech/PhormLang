@@ -16,6 +16,8 @@
 
 #ifndef _WIN32
 
+#include <platphorm/actor_io_stats.h>
+
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE   // accept4
 #endif
@@ -44,8 +46,10 @@ static bool armFd(int epollFd, int fd, uint32_t events, int& lastError) {
     epoll_event ee{};
     ee.events = events;
     ee.data.fd = fd;
+    ioStatCount(IoStat::EpollCtl);
     if (epoll_ctl(epollFd, EPOLL_CTL_MOD, fd, &ee) < 0) {
         if (errno == ENOENT) {
+            ioStatCount(IoStat::EpollCtlAdd);
             if (epoll_ctl(epollFd, EPOLL_CTL_ADD, fd, &ee) < 0) {
                 lastError = errno;
                 return false;
@@ -171,7 +175,7 @@ bool IoBackend::initialize() {
 void IoBackend::shutdown() {
     if (!initialized_) return;
     {
-        std::lock_guard<std::mutex> lock(ioMutex_);
+        auto lock = ioMutexLock(ioMutex_);
         readOps_.clear();
         writeOps_.clear();
         cancellableReadIds_.clear();
@@ -235,7 +239,7 @@ void IoBackend::doCloseSocket(SocketHandle socket) {
     // accept()/io_read() then returns an error and it can observe shutdown + exit.
     bool wake = false;
     {
-        std::lock_guard<std::mutex> lock(ioMutex_);
+        auto lock = ioMutexLock(ioMutex_);
         auto cancelOne = [&](const EpollOp& o) {
             IoCompletion c{};
             c.type = o.type;
@@ -296,7 +300,7 @@ bool IoBackend::armWriteOp(int fd, const EpollOp& op) {
 
 bool IoBackend::doSubmitAccept(SocketHandle listenSocket, IoCallback callback, void* userData) {
     int fd = static_cast<int>(listenSocket);
-    std::lock_guard<std::mutex> lock(ioMutex_);
+    auto lock = ioMutexLock(ioMutex_);
     EpollOp op{};
     op.type = IoOpType::ACCEPT;
     op.socket = listenSocket;
@@ -316,7 +320,7 @@ bool IoBackend::doSubmitAccept(SocketHandle listenSocket, IoCallback callback, v
 bool IoBackend::doSubmitRead(SocketHandle socket, void* buffer, size_t bufferSize,
                              IoCallback callback, void* userData, uint64_t* outOpId) {
     int fd = static_cast<int>(socket);
-    std::lock_guard<std::mutex> lock(ioMutex_);
+    auto lock = ioMutexLock(ioMutex_);
     EpollOp op{};
     op.opId = outOpId ? nextOpId() : 0;   // 0 = not cancellable
     op.type = IoOpType::READ;
@@ -363,7 +367,7 @@ bool IoBackend::doSubmitRead(SocketHandle socket, void* buffer, size_t bufferSiz
 bool IoBackend::doSubmitReady(int64_t fd, IoCallback callback, void* userData,
                               uint64_t* outOpId) {
     int rawFd = static_cast<int>(fd);
-    std::lock_guard<std::mutex> lock(ioMutex_);
+    auto lock = ioMutexLock(ioMutex_);
     EpollOp op{};
     op.opId = outOpId ? nextOpId() : 0;
     op.type = IoOpType::EXTERNAL;
@@ -390,7 +394,7 @@ bool IoBackend::doSubmitReady(int64_t fd, IoCallback callback, void* userData,
 bool IoBackend::doSubmitWrite(SocketHandle socket, const void* buffer, size_t bufferSize,
                               IoCallback callback, void* userData) {
     int fd = static_cast<int>(socket);
-    std::lock_guard<std::mutex> lock(ioMutex_);
+    auto lock = ioMutexLock(ioMutex_);
     EpollOp op{};
     op.type = IoOpType::WRITE;
     op.socket = socket;
@@ -420,7 +424,7 @@ bool IoBackend::doSubmitConnect(SocketHandle socket, const char* host, uint16_t 
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(ioMutex_);
+    auto lock = ioMutexLock(ioMutex_);
     EpollOp op{};
     op.type = IoOpType::CONNECT;
     op.socket = socket;
@@ -454,7 +458,7 @@ bool IoBackend::cancelSocketIo(SocketHandle sock) {
 bool IoBackend::doCancelExternal(int64_t token) {
     uint64_t opId = 0;
     {
-        std::lock_guard<std::mutex> lock(ioMutex_);
+        auto lock = ioMutexLock(ioMutex_);
         auto it = readOps_.find(static_cast<int>(token));
         if (it == readOps_.end()) return false;
         for (const auto& e : it->second) {
@@ -467,7 +471,7 @@ bool IoBackend::doCancelExternal(int64_t token) {
 
 bool IoBackend::doCancelOp(uint64_t opId) {
     if (!opId) return false;
-    std::lock_guard<std::mutex> lock(ioMutex_);
+    auto lock = ioMutexLock(ioMutex_);
     // Resolve the ID to an fd. Lost race: the read already completed and
     // drained in doPoll, the ID was retired with it, and because IDs are never
     // reused this misses cleanly instead of resolving to a recycled fd.
@@ -647,7 +651,7 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
     // on a closed fd) before blocking: a closed fd never produces an epoll event,
     // so waiting for one would strand the parked actor. Return them immediately.
     {
-        std::lock_guard<std::mutex> lock(ioMutex_);
+        auto lock = ioMutexLock(ioMutex_);
         if (!pendingCompletions_.empty()) {
             completions.swap(pendingCompletions_);
             return static_cast<int>(completions.size());
@@ -657,12 +661,28 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
     epoll_event events[64];
     // epoll_wait uses -1 for an infinite wait, which is exactly the timeoutMs<0
     // convention the callers already pass.
+    const bool stats = ioStatsOn();
+    const uint64_t tWait = stats ? ioStatNow() : 0;
     int n = epoll_wait(epollFd_, events, 64, timeoutMs);
+    const uint64_t tReady = stats ? ioStatNow() : 0;
+    if (stats) {
+        ioStatAdd(IoStat::EpollWaitCalls, 1);
+        ioStatAdd(IoStat::EpollWaitCycles, tReady - tWait);
+        if (n > 0) ioStatAdd(IoStat::EpollWaitEvents, static_cast<uint64_t>(n));
+        else if (n == 0) ioStatAdd(IoStat::EpollWaitEmpty, 1);
+    }
     if (n < 0) {
         if (errno == EINTR) return 0;
         lastError_ = errno;
         return -1;
     }
+    // A completion's stamp: when the wait returned it and when its syscall finished, on this thread.
+    auto stamp = [&](IoCompletion& c) {
+        if (!stats) return;
+        c.tReady = tReady;
+        c.tDone = ioStatNow();
+        c.pollThread = ioStatThread();
+    };
 
     completions.reserve(n);
     for (int i = 0; i < n; i++) {
@@ -671,8 +691,15 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
 
         if (fd == wakeEventFd_) {
             uint64_t drain;
-            while (read(wakeEventFd_, &drain, sizeof(drain)) == static_cast<ssize_t>(sizeof(drain))) {}
-            std::lock_guard<std::mutex> lock(ioMutex_);
+            for (;;) {
+                ioStatCount(IoStat::EventfdReads);
+                if (read(wakeEventFd_, &drain, sizeof(drain)) != static_cast<ssize_t>(sizeof(drain))) {
+                    ioStatCount(IoStat::EventfdReadMiss);
+                    break;
+                }
+            }
+            auto lock = ioMutexLock(ioMutex_);
+            ioStatCount(IoStat::EventfdRearm);
             armFd(epollFd_, wakeEventFd_, EPOLLIN | EPOLLONESHOT, lastError_);
             continue;
         }
@@ -685,7 +712,7 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
         EpollOp rop{}, wop{};
         bool haveR = false, haveW = false;
         {
-            std::lock_guard<std::mutex> lock(ioMutex_);
+            auto lock = ioMutexLock(ioMutex_);
             if (fireRead) {
                 auto it = readOps_.find(fd);
                 if (it != readOps_.end() && !it->second.empty()) {
@@ -718,6 +745,8 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
 
         if (haveR) {
             IoCompletion c = performEpollOp(rop, lastError_);
+            ioStatCount(IoStat::OpSyscalls);
+            stamp(c);
             // A WAKE THAT FOUND NOTHING IS NOT A FAILURE once an fd can have
             // several waiters. Readiness says one operation may proceed; by the
             // time this waiter runs the syscall, another may already have taken
@@ -733,7 +762,8 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
                 (c.result.errorCode == EAGAIN || c.result.errorCode == EWOULDBLOCK) &&
                 (rop.type == IoOpType::ACCEPT || rop.type == IoOpType::READ);
             if (wouldBlock) {
-                std::lock_guard<std::mutex> lock(ioMutex_);
+                ioStatCount(IoStat::OpEagainRequeue);
+                auto lock = ioMutexLock(ioMutex_);
                 readOps_[fd].push_front(rop);
                 // The pop retired this op's cancel id; it is pending again.
                 if (rop.opId) cancellableReadIds_[rop.opId] = fd;
@@ -744,7 +774,12 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
                 completions.push_back(c);
             }
         }
-        if (haveW) completions.push_back(performEpollOp(wop, lastError_));
+        if (haveW) {
+            IoCompletion c = performEpollOp(wop, lastError_);
+            ioStatCount(IoStat::OpSyscalls);
+            stamp(c);
+            completions.push_back(c);
+        }
     }
 
     return static_cast<int>(completions.size());
@@ -753,6 +788,7 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
 void IoBackend::doWakeup() {
     if (wakeEventFd_ < 0) return;
     uint64_t one = 1;
+    ioStatCount(IoStat::WakeupWrites);
     ssize_t w = write(wakeEventFd_, &one, sizeof(one));
     (void)w;  // best-effort: if the counter is saturated the pending wake suffices
 }

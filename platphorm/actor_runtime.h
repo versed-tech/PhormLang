@@ -1,5 +1,6 @@
 #pragma once
 
+#include <platphorm/actor_io_stats.h>   // IoOpStamp: RuntimeActor::ioStamp
 #include <platphorm/context_switch.h>
 #include <platphorm/executable_status.h>
 #include <platphorm/io_backend.h>
@@ -495,6 +496,9 @@ struct RuntimeActor {
     // wait primitive (receive, receive_tmo, io_read_tmo, select).
     WaitSet wait;
 
+    // actor-io-stats: the in-flight I/O op's threads and times, from submit to resume.
+    IoOpStamp ioStamp;
+
     // Message queue (mailbox) - stores typed messages
     std::deque<Message> mailbox;
     std::mutex mailboxMutex;
@@ -956,8 +960,7 @@ void     phorm_actor_preempt_cold(int64_t suspendId, void* frame);
 // Charge work whose cost is a runtime ARGUMENT (bulk primitives). Bumps the
 // budget without yielding; the next check_preempt does the yielding.
 void     phorm_actor_bump_reductions(int64_t units);
-// Bulk-byte form. Tests the current-actor pointer before anything else, so it
-// is nearly free on the phorm_memcpy path in non-actor code.
+// Bulk-byte form, called by actor code's copies (phorm_memcpy_charging and its siblings).
 void     phorm_actor_bump_bytes(size_t n);
 
 // Shutdown at the end of a run. Normal (`fatal` false): wait for every actor to

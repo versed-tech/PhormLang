@@ -123,6 +123,11 @@ struct IoCompletion {
     IoResult result;
     void* userData;
     IoCallback callback;
+    // actor-io-stats: when the poll returned it, when its syscall finished, and which thread polled
+    // (ioStatNow / ioStatThread). Zero / -1 when stats are off or the backend does not stamp.
+    uint64_t tReady = 0;
+    uint64_t tDone = 0;
+    int pollThread = -1;
 };
 
 // =============================================================================
