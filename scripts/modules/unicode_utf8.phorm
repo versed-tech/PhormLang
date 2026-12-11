@@ -2,13 +2,15 @@
 // unicode_utf8.phorm -- UTF-8 and UTF-16, decoded, encoded and validated in one place
 // ============================================================================
 //
-// The one implementation the other modules use. It imports nothing and works on
-// code units (`u8*` / `u16*` + length), so a module as low as `string` can use it;
+// The one implementation the other modules use. It imports only the leaf `simd_scan` and works
+// on code units (`u8*` / `u16*` + length), so a module as low as `string` can use it;
 // `string` builds its string-level helpers (append_codepoint, decode_at, ...) on it.
 // Well-formedness is Unicode's Table 3-7: no overlongs, no surrogates, nothing past
 // U+10FFFF. An ill-formed sequence decodes as one error covering its maximal subpart
 // (Unicode 3.9, "U+FFFD Substitution of Maximal Subparts"), which is how many U+FFFD a
 // decoder that substitutes must emit.
+
+import simd_scan;   // ascii_prefix: validation skips ASCII runs
 
 export const u32 REPLACEMENT_CHARACTER = 0xFFFD;
 export const u32 MAX_SCALAR = 0x10FFFF;
@@ -154,12 +156,6 @@ export function utf8_encode(u32 cp, u8* out) -> u32 {
     return 4;
 }
 
-// Is p[0..n] well-formed UTF-8? The same well-formedness utf8_decode applies, checked
-// with SIMD over ASCII runs (Hoehrmann's DFA, below, for the rest).
-export function utf8_valid(const u8* p, size_t n) -> bool {
-    return simd_validate_utf8(p, n);
-}
-
 // Scalars in p[0..n], each ill-formed subpart counting as one.
 export function utf8_count(const u8* p, size_t n) -> size_t {
     size_t count = 0;
@@ -237,10 +233,31 @@ export function utf8_feed(Utf8State* st, u8 b) -> u32 {
     return st.state;
 }
 
-// Feed n bytes at once: the same state machine, with ASCII runs skipped by SIMD.
-export function utf8_feed_chunk(Utf8State* st, u8* src, size_t n) -> u32 {
-    st.state = simd_validate_utf8_chunk(st.state, src, n);
-    return st.state;
+// Feed n bytes at once: the same state machine, with ASCII runs skipped by SIMD. An ASCII byte
+// at a character boundary (state 0) leaves the state at 0, so a run of them is skipped whole
+// (simd_scan's ascii_prefix), asked only when the next byte is ASCII: text with none between
+// its characters pays no call per character. REJECT (12) stays rejected, so the scan stops there.
+export function utf8_feed_chunk(Utf8State* st, const u8* src, size_t n) -> u32 {
+    u32 state = st.state;
+    size_t i = 0;
+    while (i < n) {
+        if (state == 0 && src[i] < 0x80) {
+            i += ascii_prefix(src +@ i, n - i);
+            continue;
+        }
+        state = _UTF8D[256 + state + _UTF8D[src[i]]];
+        if (state == 12) { break; }
+        ++i;
+    }
+    st.state = state;
+    return state;
+}
+
+// Is p[0..n] well-formed UTF-8? The same well-formedness utf8_decode applies: Hoehrmann's DFA,
+// with ASCII runs skipped by SIMD (utf8_feed_chunk).
+export function utf8_valid(const u8* p, size_t n) -> bool {
+    Utf8State st;
+    return utf8_feed_chunk(&st, p, n) == 0;
 }
 
 // ----------------------------------------------------------------------------

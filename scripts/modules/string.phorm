@@ -5,6 +5,7 @@ import thin_array;   // the heap arm: one pointer, so the union stays 15 bytes
 import hash;   // `mix64` + the wyhash seeds behind _hash_bytes
 import unicode_utf8;   // the one UTF-8 implementation; the UTF-8 helpers below wrap it
 import float_decimal;  // to_string_shortest: a double's shortest text, correctly rounded
+import simd_scan;      // find: memchr / memmem
 
 // wyhash's seed constants, as used by ISymbol.cpp's fast_hash32.
 const u64 _HASH_SEED = 0xA0761D6478BD642F;
@@ -583,56 +584,6 @@ export function shrink_to_fit(string* s) -> void {
 
 // --- Search ---
 
-export function find(const string s, const string needle, size_t start) -> size_t {
-    size_t slen = len(s);
-    size_t nlen = len(needle);
-    if (nlen == 0) { return start; }
-    if (start + nlen > slen) { return NPOS; }
-    const char* sp = data(s);
-    const char* np = data(needle);
-
-    // Short needles (≤4 bytes — covers HTTP CRLF, JSON 2-3 byte escapes,
-    // common single-char punctuation searches) dispatch to the SSE2
-    // simd_memmem intrinsic. ~3-4x faster than the scalar memcmp loop on
-    // any input bigger than a few hundred bytes ; on shorter inputs the
-    // SIMD startup cost is amortised by the inner-loop pcmpeqb being
-    // dramatically faster than the byte-by-byte first-byte check.
-    if (nlen <= 4) {
-        size_t avail = slen - start;
-        size_t at = simd_memmem(sp +@ start, avail, np, nlen);
-        if (at == avail) { return NPOS; }
-        return start + at;
-    }
-
-    // Boyer-Moore-Horspool: skip table on last byte of window. `noinit`: the loop below
-    // writes all 256 entries before any read, so zero-filling 1 KB first would be dead work on
-    // every call.
-    int<256> skip = noinit;
-    int inlen = int(nlen);
-    int j = 0;
-    while (j < 256) {
-        skip[j] = inlen;
-        ++j;
-    }
-    j = 0;
-    while (j < inlen - 1) {
-        skip[int(u8(*(np +@ j)))] = inlen - 1 - j;
-        ++j;
-    }
-
-    // Search: compare window, skip by last byte of window on mismatch
-    size_t i = start;
-    size_t last = nlen - 1;
-    size_t limit = slen - nlen;
-    while (i <= limit) {
-        if (memcmp(u8*(sp +@ i), u8*(np), nlen) == 0) {
-            return i;
-        }
-        i += skip[int(u8(*(sp +@ (i + last))))];
-    }
-    return NPOS;
-}
-
 export function find(const string s, const string needle) -> size_t {
     return find(s, needle, 0);
 }
@@ -668,17 +619,6 @@ export function rfind(const string s, const string needle) -> size_t {
 // "abcXYZ-dZZ", where 8 is right). `find` has `char*` forms for the same reason. `string(needle)` here picks the `string` overload; it is not a widening.
 export function rfind(const string s, const char* needle) -> size_t {
     return rfind(s, string(needle));
-}
-
-export function find(const string s, char c, size_t start) -> size_t {
-    size_t slen = len(s);
-    const char* sp = data(s);
-    size_t i = start;
-    while (i < slen) {
-        if (*(sp +@ i) == c) { return i; }
-        ++i;
-    }
-    return NPOS;
 }
 
 export function find(const string s, char c) -> size_t {
@@ -1451,44 +1391,14 @@ export operator [] (string_view sv, size_t i) -> const char* {
 
 // --- string_view Search ---
 
+// The first `needle` at or after `start`, or NPOS: simd_scan's memmem, which takes any needle
+// length (a one-byte needle is its memchr, a longer one is filtered on its two rarest bytes).
 export function find(string_view s, string_view needle, size_t start) -> size_t {
-    size_t nlen = needle.length;
-    if (nlen == 0) { return start; }
-    if (start + nlen > s.length) { return NPOS; }
-
-    // Short needles (≤4 bytes) — see the string overload above for the
-    // SIMD rationale ; identical pattern, same simd_memmem dispatch.
-    if (nlen <= 4) {
-        size_t avail = s.length - start;
-        size_t at = simd_memmem(s.ptr +@ start, avail, needle.ptr, nlen);
-        if (at == avail) { return NPOS; }
-        return start + at;
-    }
-
-    // Boyer-Moore-Horspool. `noinit`: every entry is written below before any read.
-    int<256> skip = noinit;
-    int inlen = int(nlen);
-    int j = 0;
-    while (j < 256) {
-        skip[j] = inlen;
-        ++j;
-    }
-    j = 0;
-    while (j < inlen - 1) {
-        skip[int(u8(*(needle.ptr +@ j)))] = inlen - 1 - j;
-        ++j;
-    }
-
-    size_t i = start;
-    size_t last = nlen - 1;
-    size_t limit = s.length - nlen;
-    while (i <= limit) {
-        if (memcmp(u8*(s.ptr +@ i), u8*(needle.ptr), nlen) == 0) {
-            return i;
-        }
-        i += skip[int(u8(*(s.ptr +@ (i + last))))];
-    }
-    return NPOS;
+    if (needle.length == 0) { return start; }
+    if (start + needle.length > s.length) { return NPOS; }
+    const size_t avail = s.length - start;
+    const size_t at = memmem(u8*(s.ptr) +@ start, avail, u8*(needle.ptr), needle.length);
+    return at == avail ? NPOS : start + at;
 }
 
 export function find(string_view s, string_view needle) -> size_t {
@@ -1496,12 +1406,22 @@ export function find(string_view s, string_view needle) -> size_t {
 }
 
 export function find(string_view s, char c, size_t start) -> size_t {
-    size_t i = start;
-    while (i < s.length) {
-        if (*(s.ptr +@ i) == c) { return i; }
-        ++i;
-    }
-    return NPOS;
+    if (start >= s.length) { return NPOS; }
+    const size_t avail = s.length - start;
+    const size_t at = memchr(u8*(s.ptr) +@ start, avail, c);
+    return at == avail ? NPOS : start + at;
+}
+
+// A string's searches are its view's (simd_scan's memmem / memchr).
+export function find(const string s, const string needle, size_t start) -> size_t {
+    const string_view sv = s;
+    const string_view nv = needle;
+    return find(sv, nv, start);
+}
+
+export function find(const string s, char c, size_t start) -> size_t {
+    const string_view sv = s;
+    return find(sv, c, start);
 }
 
 export function find(string_view s, char c) -> size_t {

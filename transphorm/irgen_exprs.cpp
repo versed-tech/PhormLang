@@ -9028,34 +9028,6 @@ VReg IRGen::genFpMathIntrinsic(ISymbol name, TypeInfo::ConstPointer type,
 // Intrinsics that lower to one operation instead of a CALL.
 bool IRGen::tryGenInlineOpIntrinsic(ISymbol name, TypeInfo::ConstPointer returnType,
                                     const IntrinsicArgs& args, VReg& out) {
-    // =========================================================================
-    // simd_bsf : inline to a single TZCNT_RR instead of a CALL
-    // =========================================================================
-    // The C handler phorm_simd_bsf is just `_BitScanForward64` / `__builtin_ctzll`
-    // -- a 1-cycle hardware operation wrapped in 8 cycles of call overhead. The
-    // bitmap-walk hot loop (simdjson stage 1) calls it once per set bit, so
-    // the function-call dispatch wipes out the win that the SIMD classification
-    // built up. Recognize the call here, emit `tzcnt rd, rs1` directly, and the
-    // hot loop drops to ~1 cycle/iter (input-bit count + loop overhead).
-    //
-    // TZCNT's contract matches phorm_simd_bsf : `rs1 == 0 => rd == 64` is the
-    // BMI1-defined behavior (BSF on 0 is undefined ; TZCNT on 0 returns the
-    // operand width). Any future intrinsic-to-op inlining belongs in a sibling
-    // case here so the recognition site stays in one place.
-    if (name == ISYM("simd_bsf") && args.size() == 1) {
-        VReg srcReg = genExpr(*args[0], nullptr, NO_REG);
-        VReg resultReg = allocGprWord();   // TZCNT emitted at size 8 below
-        Instruction tzcnt;
-        tzcnt.op = Op::TZCNT_RR;
-        tzcnt.rd = resultReg;
-        tzcnt.rs1 = srcReg;
-        tzcnt.size = 8;
-        emit(tzcnt);
-        freeGpr(srcReg);
-        out = resultReg;
-        return true;
-    }
-
     if (VReg r = genFpMathIntrinsic(name, returnType, args); r != NO_REG) {
         out = r;
         return true;

@@ -6,7 +6,6 @@
 #include <platphorm/foreign_bind.h>
 #include <platphorm/runtime_helpers.h>
 #include <platphorm/runtime_io.h>
-#include <platphorm/runtime_simd.h>
 #include <platphorm/signal_runtime.h>
 #include <platphorm/thread_runtime.h>
 
@@ -32,24 +31,6 @@ const IntrinsicNative kIntrinsicNatives[] = {
     PHORM_INTRINSIC("memset",   phorm_memset),
     PHORM_INTRINSIC("memmove",  phorm_memmove),
     PHORM_INTRINSIC("memcmp",   phorm_memcmp),
-
-    // SIMD intrinsics.
-    PHORM_INTRINSIC("simd_xor_repeating_key",   phorm_simd_xor_repeating_key),
-    PHORM_INTRINSIC("simd_memmem",              phorm_simd_memmem),
-    PHORM_INTRINSIC("simd_classify",            phorm_simd_classify),
-    PHORM_INTRINSIC("simd_classify_until",      phorm_simd_classify_until),
-    PHORM_INTRINSIC("simd_parse_int_dec",       phorm_simd_parse_int_dec),
-    PHORM_INTRINSIC("simd_caseinsensitive_eq",  phorm_simd_caseinsensitive_eq),
-    PHORM_INTRINSIC("simd_validate_utf8",       phorm_simd_validate_utf8),
-    PHORM_INTRINSIC("simd_validate_utf8_chunk", phorm_simd_validate_utf8_chunk),
-    PHORM_INTRINSIC("simd_base64_encode",       phorm_simd_base64_encode),
-    PHORM_INTRINSIC("simd_base64_decode",       phorm_simd_base64_decode),
-    PHORM_INTRINSIC("simd_count_byte",          phorm_simd_count_byte),
-    PHORM_INTRINSIC("simd_compress_bitmap",     phorm_simd_compress_bitmap),
-    PHORM_INTRINSIC("simd_bsf",                 phorm_simd_bsf),
-    // memchr / simd_memchr -- same kernel under both names.
-    PHORM_INTRINSIC("memchr",                   phorm_memchr),
-    PHORM_INTRINSIC("simd_memchr",              phorm_memchr),
     PHORM_INTRINSIC("alloc",    phorm_alloc),
     PHORM_INTRINSIC("malloc",   phorm_malloc),
     PHORM_INTRINSIC("realloc",  phorm_realloc),

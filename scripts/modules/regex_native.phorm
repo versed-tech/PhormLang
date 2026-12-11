@@ -18,6 +18,8 @@ import array;
 import optional;
 import result;
 import umap;
+import bits;        // ctz
+import simd_scan;   // RARE_BYTE_RANK (rust-regex's byte frequencies, inverted)
 
 // =============================================================================
 // HIR — high-level intermediate representation
@@ -1973,38 +1975,6 @@ function _extract_required_chain(Hir* h, string[]* out) -> void {
     }
 }
 
-// Byte rareness rank, built once at compile time. Higher = MORE rare (better
-// reject signal). `freq` holds rust-regex's BYTE_FREQUENCIES verbatim
-// (aho-corasick `util/byte_frequencies.rs`, which regex-automata reuses) --
-// corpus-derived over code + logs + prose, so it rates structured-text bytes
-// correctly (space=255, 'e'=253 common ; '/'=224, ':'=226 common ; 'Q'=112 rare).
-// rust's convention is higher = more COMMON, so we store `255 - freq` to get
-// rareness. Note: high bytes 0xC0..0xFF are 255 (common) in rust, so they invert
-// to rareness 0 -- a literal non-ASCII byte is NOT chosen as a rare anchor here.
-export u8<256> RARE_BYTE_RANK = #run {
-    u8<256> freq = [
-         55,  52,  51,  50,  49,  48,  47,  46,  45, 103, 242,  66,  67, 229,  44,  43,
-         42,  41,  40,  39,  38,  37,  36,  35,  34,  33,  56,  32,  31,  30,  29,  28,
-        255, 148, 164, 149, 136, 160, 155, 173, 221, 222, 134, 122, 232, 202, 215, 224,
-        208, 220, 204, 187, 183, 179, 177, 168, 178, 200, 226, 195, 154, 184, 174, 126,
-        120, 191, 157, 194, 170, 189, 162, 161, 150, 193, 142, 137, 171, 176, 185, 167,
-        186, 112, 175, 192, 188, 156, 140, 143, 123, 133, 128, 147, 138, 146, 114, 223,
-        151, 249, 216, 238, 236, 253, 227, 218, 230, 247, 135, 180, 241, 233, 246, 244,
-        231, 139, 245, 243, 251, 235, 201, 196, 240, 214, 152, 182, 205, 181, 127,  27,
-        212, 211, 210, 213, 228, 197, 169, 159, 131, 172, 105,  80,  98,  96,  97,  81,
-        207, 145, 116, 115, 144, 130, 153, 121, 107, 132, 109, 110, 124, 111,  82, 108,
-        118, 141, 113, 129, 119, 125, 165, 117,  92, 106,  83,  72,  99,  93,  65,  79,
-        166, 237, 163, 199, 190, 225, 209, 203, 198, 217, 219, 206, 234, 248, 158, 239,
-        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
-    ];
-    u8<256> rank;
-    for 0..256 : k { rank[k] = 255 - freq[k]; }
-    return rank;
-};
-
 // Walk HIR, collect all REQUIRED single-byte literals
 // (ancestors only Concat/Group/Plus). Then return the rarest.
 function _collect_required_bytes_helper(Hir* h, int node_idx, u8[]* out) -> void {
@@ -3541,7 +3511,7 @@ function _pnfa_new_pos_class(PnfaBuilder* b, int class_idx) -> int {
 function _pnfa_add_follow(PnfaBuilder* b, u64 from_mask, u64 to_mask) -> void {
     u64 m = from_mask;
     while (m != 0) {
-        int p = simd_bsf(m);
+        int p = int(ctz(m));
         b.follow[p] = b.follow[p] | to_mask;
         m &= (m - 1);
     }
@@ -3847,7 +3817,7 @@ export function _build_pnfa(Hir* h) -> Pnfa {
         u64 f = p.follow[rp];
         u64 src_bit = u64(1) << rp;
         while (f != 0) {
-            int q = simd_bsf(f);
+            int q = int(ctz(f));
             p.rfollow[q] = p.rfollow[q] | src_bit;
             f &= (f - 1);
         }
@@ -3890,7 +3860,7 @@ export function _glushkov_match_any(Pnfa* p, char* input, size_t input_len) -> b
         u64 a = alive;
         u64 next = first_mask;  // fresh thread starting at this byte
         while (a != 0) {
-            int bit = simd_bsf(a);
+            int bit = int(ctz(a));
             next |= fol[bit];
             a &= (a - 1);
         }
@@ -3920,7 +3890,7 @@ export function _glushkov_count(Pnfa* p, char* input, size_t input_len) -> int {
         u64 a = alive;
         u64 next = first_mask;
         while (a != 0) {
-            int bit = simd_bsf(a);
+            int bit = int(ctz(a));
             next |= fol[bit];
             a &= (a - 1);
         }
@@ -3955,7 +3925,7 @@ export function _glushkov_find_end_from(Pnfa* p, char* input, size_t input_len,
         u64 a = alive;
         u64 next = first_mask;
         while (a != 0) {
-            int bit = simd_bsf(a);
+            int bit = int(ctz(a));
             next |= fol[bit];
             a &= (a - 1);
         }
@@ -4003,7 +3973,7 @@ export function _glushkov_anchored_greedy_end(Pnfa* p, char* input, size_t input
         u64 a = alive;
         u64 next = 0;
         while (a != 0) {
-            int bit = simd_bsf(a);
+            int bit = int(ctz(a));
             next |= fol[bit];
             a &= (a - 1);
         }
@@ -4067,7 +4037,7 @@ export function _glushkov_find_start(Pnfa* p, char* input, size_t end,
         u64 a = alive;
         u64 next = 0;
         while (a != 0) {
-            int bit = simd_bsf(a);
+            int bit = int(ctz(a));
             next |= rfol[bit];
             a &= (a - 1);
         }
@@ -4104,7 +4074,7 @@ function _glushkov_find_end(Pnfa* p, char* input, size_t input_len, size_t at_po
         u64 a = alive;
         u64 next = 0;
         while (a != 0) {
-            int bit = simd_bsf(a);
+            int bit = int(ctz(a));
             next |= fol[bit];
             a &= (a - 1);
         }
@@ -5500,7 +5470,7 @@ function _alt_lit_scan(Nfa* nfa, char* input, size_t input_len,
         if (mask == 0) { break; }        // exhausted
         u32 valid = mask;
         while (valid != 0) {
-            int bit = simd_bsf(valid);
+            int bit = int(ctz(valid));
             valid &= (valid - 1);
             // Candidate at absolute position at + i + bit. Verify against
             // each literal (up to nlits <= 8).
@@ -6613,7 +6583,7 @@ export function _simd_memmem_sse(u8* src, size_t n, u8* needle, size_t m) -> siz
                 PMOVMSKB eax, xmm0;
             }
             while (mask != 0) {
-                size_t bit = simd_bsf(mask);
+                size_t bit = ctz(mask);
                 size_t pos = i + bit;
                 if (pos > last) { break; }
                 // Hoist &src[pos] out of the k-loop : LICM can't fold the
@@ -7622,7 +7592,7 @@ function _scan_for_letter_ci_asm(u8* input, size_t n, size_t start,
             PMOVMSKB eax, xmm0;     // 16-bit position mask
         }
         if (mask != 0) {
-            int bit = simd_bsf(mask);
+            int bit = int(ctz(mask));
             return i + bit;
         }
         i += 16;
@@ -7756,7 +7726,7 @@ function _scan_for_literal_mula(u8* input, size_t n, size_t start,
             PMOVMSKB eax, xmm2;
         }
         while (mask != 0) {
-            int bit = simd_bsf(mask);
+            int bit = int(ctz(mask));
             mask &= (mask - 1);
             size_t cand = i + bit;
             if (needle_len == 2 ||

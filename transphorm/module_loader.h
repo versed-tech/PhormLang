@@ -325,7 +325,11 @@ public:
     // Parallel compile driver (parallel_compiler.{h,cpp}) store accessors: birth a module's Runtime IN the store
     // (it lives for that module's own compile only) and reach its per-module backend-job state,
     // without PerModule leaking out of the .cpp.
-    static Runtime& storeBirthRuntime(ISymbol module);    // create the entry + a fresh Runtime, return it
+    // Create the entry + a fresh Runtime, return it. Throws if a front end born on this entry is
+    // still running (another compile of the module in flight): the birth would free its Runtime.
+    static Runtime& storeBirthRuntime(ISymbol module);
+    // That entry's front end failed: a later compile of the module may birth it again.
+    static void storeFrontEndFailed(ISymbol module);
     static Runtime* storeRuntime(ISymbol module);          // the entry's Runtime, or null
     // Free the entry's Runtime once the module has published and nothing of it will run again (its
     // backend has drained, or its fresh load has published). Dependents read only its published

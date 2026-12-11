@@ -601,6 +601,21 @@ const char* mergeCopyDecline(CFGBlock* P, CFGBlock* M, int maxInstrs) {
     return blockCopyDecline(P, M, maxInstrs);
 }
 
+// May a copy of `B` keep an edge to B's loop header? Not: that copy is a second latch, and a
+// loop keeps one (LLVM's jump threading refuses a loop header as the threaded successor for the
+// same reason). The loop idioms, the unroller and the vectorizer read a counted loop through its
+// one latch: a copied latch turned simd_scan's 16-byte mask loop into a loop with two back edges
+// and the mask-build idiom declined it ("no counted affine IV"). `to` is the copy's decided
+// target, or nullptr when the copy keeps B's own branch. Returns nullptr when it may.
+static const char* latchCopyDecline(CFGBlock* B, CFGBlock* to) {
+    if (!B->loop) return nullptr;
+    CFGBlock* header = B->loop->header;
+    if (to) return to == header ? "a copy would branch to its loop's header: a second latch" : nullptr;
+    for (CFGBlock* s : B->successors)
+        if (s == header) return "a loop latch: the copy would keep its back edge, a second latch";
+    return nullptr;
+}
+
 // May a thread route an edge PAST this instruction? Only effects on registers and
 // flags may be skipped; a store, a call, an #asm block or an aggregate memory op
 // is refused. Compares and SETcc are named first because the table's
@@ -1409,6 +1424,8 @@ bool KnownPathEdge::decide(EdgeThread& out, BlockEdit& edit) {
     // of B leads to a decided branch under P's values, copy B for P.
     const char* stallDecline = (T && (decided == 0 || path.empty()) && stalledAtB && dupMax > 0)
         ? mergeCopyDecline(P, B, dupMax) : "";
+    // The copy keeps B's branch: B's back edge, if it has one.
+    if (!stallDecline) stallDecline = latchCopyDecline(B, nullptr);
     if (dbg && stallDecline && *stallDecline) {
         CFG_DEBUG_PRINT("JumpThread", "  paths: no copy of %s for %s: %s\n",
                         blockId(B).c_str(), blockId(P).c_str(), stallDecline);
@@ -1483,7 +1500,8 @@ bool KnownPathEdge::decide(EdgeThread& out, BlockEdit& edit) {
             edit.to = to;
             return true;
         }
-        const char* why = mergeCopyDecline(P, B, dupMax);
+        const char* why = latchCopyDecline(B, to);
+        if (!why) why = mergeCopyDecline(P, B, dupMax);
         // EVERY predecessor deciding B's branch makes the copy a split: each path through B
         // then runs straight to its own side, the copies' instructions replacing B's on each
         // path one for one, so it costs size and no dynamic work -- a larger bound

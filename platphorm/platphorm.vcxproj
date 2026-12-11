@@ -124,7 +124,6 @@
   <ItemGroup>
     <ClCompile Include="alloc_sites.cpp" />
     <ClCompile Include="runtime_helpers.cpp" />
-    <ClCompile Include="runtime_simd.cpp" />
     <ClCompile Include="runtime_io.cpp" />
     <ClCompile Include="flag_registry.cpp" />
     <ClCompile Include="image_run.cpp" />
@@ -175,7 +174,6 @@
     <ClInclude Include="allocator.h" />
     <ClInclude Include="heap.h" />
     <ClInclude Include="native_library.h" />
-    <ClInclude Include="runtime_simd.h" />
     <ClInclude Include="runtime_io.h" />
     <ClInclude Include="thread_runtime.h" />
     <ClInclude Include="tls_runtime.h" />

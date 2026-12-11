@@ -245,8 +245,11 @@ void emitCountAndBase(const FillSite& s, VReg addr0, ScevExpander& exp, InstrVec
 
 // ---- The mask-build idiom (loop_idiom.h) ------------------------------------
 
-// One equality the mask's bit tests: `(byte[start + k] | orImm) == rhs`.
+// One test the mask's bit makes: an equality, `(byte[start + k] | orImm) == rhs`, or a
+// byte's high bit, `byte[start + k] >= 0x80` (highBitSet) or `< 0x80` (an ASCII test).
 struct MaskTerm {
+    bool    highBit = false;        // the high-bit test, not an equality: no rhs
+    bool    highBitSet = true;      // which outcome is the term holding
     const Scev* start = nullptr;    // the byte the term reads is start + k
     bool    hasOr = false;          // the case fold: the byte ORed with a constant first
     int64_t orImm = 0;
@@ -277,6 +280,20 @@ struct MaskSite {
 // computes it. Null when it has no def inside the function.
 const Instruction* throughCopies(VReg v, const DefInstrMap& defIns) {
     return defThroughCopies(v, defIns, true);
+}
+
+// Is `v` zero on every path: a `mov 0` through copies, or a phi whose every argument is? The
+// phi is what jump threading leaves when it copies a block in front of a loop's preheader
+// (simd_scan's second mask loop starts from phi(0, 0) once the outer loop's entry guard is
+// threaded). `depth` bounds a walk through phis, which may cycle.
+static bool provablyZero(VReg v, const DefInstrMap& defIns, int depth) {
+    const Instruction* d = throughCopies(v, defIns);
+    if (!d) return false;
+    if (d->op == Op::MOV_RI) return d->imm == 0;
+    if (d->op != OpRegistry::PHI || depth == 0 || d->callArgs.empty()) return false;
+    for (VReg a : d->callArgs)
+        if (!provablyZero(a, defIns, depth - 1)) return false;
+    return true;
 }
 
 // A term's left side: a byte loaded at `start + k`, optionally ORed with a
@@ -370,8 +387,7 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
         if (in.callArgs.size() <= std::max(preIdx, latchIdx)) return "a malformed header phi";
         s.maskPhi = in.rd;
         s.join = in.callArgs[latchIdx];
-        const Instruction* init = throughCopies(in.callArgs[preIdx], defIns);
-        if (!init || init->op != Op::MOV_RI || init->imm != 0) return "the mask does not start at 0";
+        if (!provablyZero(in.callArgs[preIdx], defIns, 4)) return "the mask does not start at 0";
     }
     if (s.maskPhi == NO_REG) return "no value carried besides the IV";
 
@@ -418,11 +434,30 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
         const Instruction& jmp = ins[ins.size() - 1];
         const Instruction& jcc = ins[ins.size() - 2];
         const Instruction& cmp = ins[ins.size() - 3];
-        if (jmp.op != Op::X86_JMP || (jcc.op != Op::X86_JE && jcc.op != Op::X86_JNE))
-            return "a branch that is not an equality test";
+        if (jmp.op != Op::X86_JMP) return "a branch that is not an equality test";
         if (cmp.op != Op::CMP_RR && cmp.op != Op::CMP_RI) return "a branch that does not follow a compare";
+        // A HIGH-BIT TEST: the byte against 0x80, unsigned (`p[k] >= 0x80` or `< 0x80`). Its
+        // holding side is the one an equality's EQUAL edge would be: onward in an AND chain
+        // (the other goes to the join), to the update in an OR chain.
+        const bool highBitTest = (jcc.op == Op::X86_JB || jcc.op == Op::X86_JAE) &&
+                                 cmp.op == Op::CMP_RI &&
+                                 (cmp.imm == 0x80 || (cmp.size == 1 && cmp.imm == -0x80));
+        if (!highBitTest && jcc.op != Op::X86_JE && jcc.op != Op::X86_JNE)
+            return "a branch that is not an equality or high-bit test";
         BasicBlock* eqTarget = (jcc.op == Op::X86_JE) ? jcc.targetBlock : jmp.targetBlock;
         BasicBlock* neTarget = (jcc.op == Op::X86_JE) ? jmp.targetBlock : jcc.targetBlock;
+        bool highBitSet = true;
+        if (highBitTest) {
+            BasicBlock* setSide = (jcc.op == Op::X86_JAE) ? jcc.targetBlock : jmp.targetBlock;
+            BasicBlock* clearSide = (jcc.op == Op::X86_JAE) ? jmp.targetBlock : jcc.targetBlock;
+            const bool toJoin = setSide == joinBlock->irBlock || clearSide == joinBlock->irBlock;
+            const bool andChain = modeKnown ? !s.anyOf : toJoin;
+            BasicBlock* holds = andChain ? (setSide == joinBlock->irBlock ? clearSide : setSide)
+                                         : (setSide == s.setBlock->irBlock ? setSide : clearSide);
+            highBitSet = holds == setSide;
+            eqTarget = holds;
+            neTarget = holds == setSide ? clearSide : setSide;
+        }
         if (!modeKnown) {
             // The header's compare says which: its unequal edge to the join is an AND
             // chain (and a lone compare), its equal edge to the update an OR chain.
@@ -439,10 +474,12 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
 
         MaskTerm t;
         VReg lhs = cmp.rs1;
-        if (cmp.op == Op::CMP_RI) {
+        t.highBit = highBitTest;
+        t.highBitSet = highBitSet;
+        if (!highBitTest && cmp.op == Op::CMP_RI) {
             t.rhsIsImm = true;
             t.rhsImm = cmp.imm;
-        } else {
+        } else if (!highBitTest) {
             t.rhs = cmp.rs2;
             if (const Instruction* k = throughCopies(t.rhs, defIns); k && k->op == Op::MOV_RI) {
                 t.rhsIsImm = true;
@@ -450,32 +487,39 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
             }
         }
         if (const char* why = matchByteExpr(lhs, L, sev, defIns, t)) return why;
-        if (!t.rhsIsImm) {
-            if (!vregInvariantInLoop(t.rhs, L, defBlk)) return "a byte compared with a value that varies";
-            if (!exp.availableAt(t.rhs, iv.preheader)) return "a compared value not available ahead of the loop";
-        }
-        // EXACTNESS. The vector compares a byte lane with the low byte of the
-        // broadcast value. The loop compares at `cmpBytes` the byte (0..255, ORed
-        // with the fold constant) with the whole value -- the same answer only
-        // when the compare is one byte wide, or the value is itself a byte: a
-        // constant in 0..255, or an unsigned one-byte value (the class the spiller
-        // already relies on, reloading it zero-extended).
         t.cmpBytes = (cmp.size == 0) ? 8 : cmp.size;
-        if (t.hasOr && (t.orImm < 0 || t.orImm > 255)) return "a case-fold constant that is not a byte";
-        if (t.cmpBytes > 1) {
-            if (t.rhsIsImm) {
-                if (t.rhsImm < 0 || t.rhsImm > 255) return "a compared constant outside 0..255";
-            } else {
-                // A one-byte unsigned value, or one zero-extended from a byte: the
-                // implicit `u8 -> int` widening at the compare writes a fresh
-                // register (coerce-widen-value), whose class is the wide type but
-                // whose value is the byte's.
-                const Function::VRegType rt = cfg.function->typeOf(t.rhs);
-                const Instruction* wd = throughCopies(t.rhs, defIns);
-                const bool zextByte = wd && (wd->op == Op::MOVX_RR || wd->op == Op::MOVX_RM) &&
-                                      wd->size == 1 && !wd->hasFlag(FLAG_SIGNED);
-                if (!zextByte && (!rt.known || rt.bytes != 1 || rt.isSigned))
-                    return "a compared value not proven to fit a byte";
+        if (t.highBit) {
+            // No compared value. A byte's high bit is the same at every compare width (a
+            // zero-extended byte and a sign-extended one are at or above 0x80 exactly when
+            // bit 7 is set); a case fold that sets the bit would decide the test itself.
+            if (t.hasOr && (t.orImm & 0x80) != 0) return "a case-fold constant that sets the high bit";
+        } else {
+            if (!t.rhsIsImm) {
+                if (!vregInvariantInLoop(t.rhs, L, defBlk)) return "a byte compared with a value that varies";
+                if (!exp.availableAt(t.rhs, iv.preheader)) return "a compared value not available ahead of the loop";
+            }
+            // EXACTNESS. The vector compares a byte lane with the low byte of the
+            // broadcast value. The loop compares at `cmpBytes` the byte (0..255, ORed
+            // with the fold constant) with the whole value -- the same answer only
+            // when the compare is one byte wide, or the value is itself a byte: a
+            // constant in 0..255, or an unsigned one-byte value (the class the spiller
+            // already relies on, reloading it zero-extended).
+            if (t.hasOr && (t.orImm < 0 || t.orImm > 255)) return "a case-fold constant that is not a byte";
+            if (t.cmpBytes > 1) {
+                if (t.rhsIsImm) {
+                    if (t.rhsImm < 0 || t.rhsImm > 255) return "a compared constant outside 0..255";
+                } else {
+                    // A one-byte unsigned value, or one zero-extended from a byte: the
+                    // implicit `u8 -> int` widening at the compare writes a fresh
+                    // register (coerce-widen-value), whose class is the wide type but
+                    // whose value is the byte's.
+                    const Function::VRegType rt = cfg.function->typeOf(t.rhs);
+                    const Instruction* wd = throughCopies(t.rhs, defIns);
+                    const bool zextByte = wd && (wd->op == Op::MOVX_RR || wd->op == Op::MOVX_RM) &&
+                                          wd->size == 1 && !wd->hasFlag(FLAG_SIGNED);
+                    if (!zextByte && (!rt.known || rt.bytes != 1 || rt.isSigned))
+                        return "a compared value not proven to fit a byte";
+                }
             }
         }
         if (!exp.canExpand(t.start, iv.preheader)) return "a byte address not computable ahead of the loop";
@@ -706,6 +750,10 @@ std::vector<MaskSite> collectMaskSites(CFG& cfg, ScalarEvolution& sev, IdiomScan
             if (!terms.empty()) terms += s.anyOf ? " || " : " && ";
             terms += "(byte[" + sev.str(t.start) + " + k]";
             if (t.hasOr) terms += " | " + std::to_string(t.orImm);
+            if (t.highBit) {
+                terms += t.highBitSet ? ") >= 0x80" : ") < 0x80";
+                continue;
+            }
             terms += ") == ";
             terms += t.rhsIsImm ? std::to_string(t.rhsImm) : "v" + std::to_string(t.rhs.num());
         }
@@ -878,7 +926,10 @@ void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defB
     for (size_t i = 0; i < s.terms.size(); ++i) {
         const MaskTerm& t = s.terms[i];
         if (t.hasOr) orB[i] = bcastImm(t.orImm);
-        rhsB[i] = t.rhsIsImm ? bcastImm(t.rhsImm) : bcast(t.rhs);
+        // A high-bit term compares its bytes, as signed, with 0 (set: 0 > byte) or with
+        // 0xFF = -1 (clear: byte > -1).
+        if (t.highBit) rhsB[i] = bcastImm(t.highBitSet ? 0 : 0xFF);
+        else rhsB[i] = t.rhsIsImm ? bcastImm(t.rhsImm) : bcast(t.rhs);
     }
     VReg acc = NO_REG;
     for (size_t i = 0; i < s.terms.size(); ++i) {
@@ -890,7 +941,9 @@ void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defB
         setMemOperand(ld, RegAddr{addrs[i], NO_REG, 0, 0, 0});
         out.push_back(ld);
         const VReg lhs = t.hasOr ? vex3(Op::VPOR_RR, v, orB[i]) : v;
-        const VReg eq = vex3(Op::VPCMPEQB_RR, lhs, rhsB[i]);
+        const VReg eq = !t.highBit ? vex3(Op::VPCMPEQB_RR, lhs, rhsB[i])
+                      : t.highBitSet ? vex3(Op::VPCMPGTB_RR, rhsB[i], lhs)    // 0 > byte
+                                     : vex3(Op::VPCMPGTB_RR, lhs, rhsB[i]);   // byte > -1
         acc = (acc == NO_REG) ? eq : vex3(s.anyOf ? Op::VPOR_RR : Op::VPAND_RR, acc, eq);
     }
     // VPMOVMSKB at both widths: size 16 encodes `vpmovmskb r32, xmm`.

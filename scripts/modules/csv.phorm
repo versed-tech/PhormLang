@@ -12,6 +12,7 @@ import string;
 import result;
 import optional;
 import umap;
+import simd_scan;   // count_byte: the row estimate
 
 // =============================================================================
 // Types
@@ -221,8 +222,7 @@ export function csv_parse(const string input, CsvConfig cfg) -> CsvResult<CsvTab
     // pattern in json.phorm's _parse_array. Skips the SIMD call for tiny
     // inputs where the per-call overhead dominates the saved push growths.
     if (len(input) > 256) {
-        size_t lf_estimate = simd_count_byte(
-            data(input), len(input), '\n');
+        size_t lf_estimate = count_byte(u8*(data(input)), len(input), '\n');
         if (lf_estimate > 0) {
             reserve(&table.rows, lf_estimate);
         }

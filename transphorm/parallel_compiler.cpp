@@ -269,6 +269,13 @@ void ParallelCompiler::runFrontEndJob(ISymbol q, int optLevel) {
     setPhase(q, ModulePhase::FeStart);
     g_compileTrace.writef("[t%lu] FE-start   %-14s deps=%zu", tid, q.c_str(), node.deps.size());
     Runtime& rt = ModuleLoader::storeBirthRuntime(q);
+    // Until the front end publishes, the entry is in flight; a failure (a throw below, or the
+    // false return) clears that, so a later compile of the module may birth it again.
+    struct FrontEndFailGuard {
+        ISymbol q;
+        bool succeeded = false;
+        ~FrontEndFailGuard() { if (!succeeded) ModuleLoader::storeFrontEndFailed(q); }
+    } failGuard{q};
     rt.sourcePath = std::filesystem::absolute(node.sourcePath);
     rt.addModuleSearchPath(rt.sourcePath.parent_path());
     ModuleLoader::setOptLevel(optLevel);
@@ -295,6 +302,7 @@ void ParallelCompiler::runFrontEndJob(ISymbol q, int optLevel) {
     // diagnostic. Throw here so enqueueFrontEnd's catch path captureError's and skips
     // may-suspend.
     const bool ok = rt.runFrontEnd(node.pmodPath, static_cast<OptLevel>(optLevel));
+    failGuard.succeeded = ok;
     const uint32_t birth = ModuleLoader::storeBirthGen(q);
     setPhase(q, ok ? ModulePhase::FeDoneOk : ModulePhase::FeDoneFail);
     g_compileTrace.writef("[t%lu] FE-done    %s ok=%d state=%p birth=%u", tid, q.c_str(),
@@ -1023,37 +1031,64 @@ ParallelCompiler::orderedSourceModules() const {
     return out;
 }
 
-void Runtime::precompileImports(const std::string& sourceText) {
-    // 1. Compile the whole dependency DAG (the source's transitive import closure) into the store.
-    // Discover the roots from the source TEXT (not a sourcePath file) so -e / inline programs -- which
-    // have no source file -- work too; for a file program the string is its contents.
+void ParallelCompiler::discover(const std::vector<std::pair<ISymbol, std::filesystem::path>>& roots) {
+    buildDag(roots);
+}
+
+// A source's imports as DAG roots, each looked up from `importer` (empty for a program's own
+// imports). Discovered from the source TEXT (not a sourcePath file) so -e / inline programs -- which
+// have no source file -- work too; for a file the string is its contents.
+static std::vector<std::pair<ISymbol, std::filesystem::path>> importRoots(
+        const std::string& sourceText, const std::filesystem::path& importer) {
     std::vector<std::pair<ISymbol, std::filesystem::path>> roots;
     for (ISymbol dep : ModuleLoader::scanSourceImportsFromString(sourceText))
-        roots.push_back({dep, std::filesystem::path{}});
-    if (roots.empty()) return;   // nothing imported (e.g. a bare -e fragment with no std) -- no DAG
-    ParallelCompiler pc;
-    pc.compile(roots, callables, ModuleLoadFlags::Types);
+        roots.push_back({dep, importer});
+    return roots;
+}
 
-    // 2. The consuming program/module is the DAG's implicit root. Import the whole compiled closure into
-    // this Runtime's registry -- leaves-first, so the consumer's dep-globals accumulator is built exactly
-    // like a module's (runFrontEndJob) -- before the consumer is compiled. (parse() skips dep-compile
-    // once this has run; the consumer's own imports then resolve idempotently against what we place here.)
-    //
-    // This registry population is serial main-thread work (no pool fan-out), so its wall IS its CPU.
-    // It is the dominant unbucketed term of the compile wall (a fresh consumer registry is filled from
-    // the store on every compile), so time it into the Import stage bucket -- otherwise it hides in the
-    // CPU/Wall "Load/other" residual and drags the parallel-speedup ratio below 1 with no visible cause.
-    // NOTE: pc.compile above is deliberately NOT timed here -- it fans out across the compile pool, so
-    // its wall overlaps worker backend CPU already counted in cfgPipeline; bucketing its wall would
-    // double-count that overlap.
+// The consumer is the DAG's implicit root: import the whole closure into its registry --
+// leaves-first, so the consumer's dep-globals accumulator is built exactly like a module's
+// (runFrontEndJob), and in this order, which lays out its globals -- before the consumer is
+// compiled. (parse() skips dep-compile once this has run; the consumer's own imports then resolve
+// idempotently against what is placed here.) Every module of the closure is published by now:
+// one that is not is a broken invariant, named rather than skipped.
+//
+// This registry population is serial work (no pool fan-out), so its wall IS its CPU. It is the
+// dominant unbucketed term of the compile wall (a fresh consumer registry is filled from the store
+// on every compile), so it is timed into the Import stage bucket -- otherwise it hides in the
+// CPU/Wall "Load/other" residual and drags the parallel-speedup ratio below 1 with no visible
+// cause. The compile before it is deliberately NOT timed here: it fans out across the compile pool,
+// so its wall overlaps worker backend CPU already counted in cfgPipeline.
+static void importClosure(Runtime& rt, const ParallelCompiler& pc) {
     compile_timing::JobScope _jtImport(compile_timing::JobKind::Import, sym::NO_MODULE, sym::NO_MODULE, 0);
     for (const auto& [dep, pmodPath] : pc.orderedSourceModules()) {
-        ModuleLoader::importDependency(dep, ctx);
+        if (!ModuleLoader::importDependency(dep, rt.ctx))
+            throw std::runtime_error(std::string("importing module '") + dep.c_str() + "' into " +
+                                     (rt.sourcePath.empty() ? std::string("the program")
+                                                            : rt.sourcePath.string()) +
+                                     ": it is not published in the module store");
         // A static library's archive is named relative to its pmod, the one file whose place
         // is known here; the image that links it needs the whole path.
-        auto it = ctx.importedInterfaces.find(dep);
-        if (it != ctx.importedInterfaces.end() && it->second && it->second->staticLibrary)
+        auto it = rt.ctx.importedInterfaces.find(dep);
+        if (it != rt.ctx.importedInterfaces.end() && it->second && it->second->staticLibrary)
             it->second->staticLibrary->archive =
                 (pmodPath.parent_path() / it->second->staticLibrary->archive).string();
     }
+}
+
+void Runtime::precompileImports(const std::string& sourceText) {
+    const auto roots = importRoots(sourceText, std::filesystem::path{});
+    if (roots.empty()) return;   // nothing imported (e.g. a bare -e fragment with no std) -- no DAG
+    // The whole dependency DAG (the source's transitive import closure), compiled into the store.
+    ParallelCompiler pc;
+    pc.compile(roots, callables, ModuleLoadFlags::Types);
+    importClosure(*this, pc);
+}
+
+void Runtime::importPublishedClosure(const std::string& sourceText, const std::filesystem::path& importer) {
+    const auto roots = importRoots(sourceText, importer);
+    if (roots.empty()) return;
+    ParallelCompiler pc;
+    pc.discover(roots);
+    importClosure(*this, pc);
 }

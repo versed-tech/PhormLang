@@ -3606,7 +3606,81 @@ void IRGen::genAsmBlock(const Node& stmt) {
     currentFunc_->asmBlockPayloads.push_back(std::move(payload));
 
     lowerAsmInstructions(data, localOffsets, payloadIdx);
+    if (tryLiftSingleAsmInstruction(payloadIdx, pendingOutIndexStores)) {
+        currentFunc_->asmBlockPayloads.pop_back();   // the payload was this block's alone
+        return;
+    }
     emitAsmBlockMarshal(payloadIdx, pendingOutIndexStores);
+}
+
+// AN `#asm` BLOCK OF ONE PURE REGISTER INSTRUCTION IS THAT INSTRUCTION. `bits.ctz` is
+// `TZCNT rax, rcx` with in(rcx, x), out(rax, y): emitted as `TZCNT_RR y, x`, every pass sees an
+// ordinary instruction it can copy, fold, hoist and schedule, where an ASM_BLOCK is opaque to all
+// of them (no block copier clones one, WideScan reads it as an effect). That is what made the
+// SIMD intrinsics' removal cost WideScan its candidate walk: IRGen used to lower `simd_bsf` to
+// TZCNT_RR itself; `bits.ctz` reached the passes as an ASM_BLOCK.
+//
+// The lowering above already writes an instruction's fields in IR's three-address form
+// (`ADD rax, rcx` is rd=rax, rs1=rax, rs2=rcx), so each register slot maps by its operand-shape
+// role: a Def through the output pins, a Use through the input pins -- `rax` in rd and in rs1
+// become the output and the input variable, the three-address meaning. Declined, keeping the
+// ASM_BLOCK, unless that substitution is exact: one instruction, pure (asmBlockIsPure: no memory,
+// no pin mode), GPR pins only, every output full-width and register-resident and the one the
+// instruction defines, every slot a plain Def or Use, and no physical register left among its
+// uses or defs afterwards (an implicit operand, MUL's RDX, has no slot to rename).
+bool IRGen::tryLiftSingleAsmInstruction(int payloadIdx,
+                                        const std::vector<AsmPendingOutStore>& pendingOutIndexStores) {
+    const AsmBlockPayload& pl = currentFunc_->asmBlockPayloads[payloadIdx];
+    if (payloadIdx + 1 != static_cast<int>(currentFunc_->asmBlockPayloads.size())) return false;
+    if (pl.instructions.size() != 1 || !pendingOutIndexStores.empty() || !pl.callees.empty())
+        return false;
+    if (!pl.inputVregsXMM.empty() || !pl.outputVregsXMM.empty()) return false;
+    if (pl.outputVregsGPR.size() != 1) return false;
+    if (!InstrAccess::asmBlockIsPure(pl, nullptr)) return false;
+    for (uint8_t w : pl.outputWidthGPR)
+        if (w != 0 && w < 8) return false;
+    const EncoderInstruction& e = pl.instructions[0];
+    if (e.mask != NO_REG) return false;
+
+    auto inputOf = [&](VReg r) -> VReg {
+        for (size_t k = 0; k < pl.inputPhysGPR.size(); ++k)
+            if (r == physGpr(pl.inputPhysGPR[k]))
+                return currentFunc_->regOf(VRegId{static_cast<uint32_t>(pl.inputVregsGPR[k])});
+        return NO_REG;
+    };
+    const VReg output = currentFunc_->regOf(VRegId{static_cast<uint32_t>(pl.outputVregsGPR[0])});
+    const VReg outputPin = physGpr(pl.outputPhysGPR[0]);
+
+    Instruction ins(static_cast<const InstrCore&>(e));   // the core: a register op has no memory operand
+    const opshape::OperandShape sh = opshape::operandShape(e.op);
+    bool defined = false;
+    auto lift = [&](const opshape::Slot& sl, VReg& field) -> bool {
+        if (sl.role == opshape::Role::None) return field == NO_REG;
+        if (sl.cls != opshape::Cls::Gpr || field == NO_REG) return false;
+        if (sl.role == opshape::Role::Def) {
+            if (field != outputPin) return false;
+            field = output;
+            defined = true;
+            return true;
+        }
+        if (sl.role != opshape::Role::Use) return false;
+        field = inputOf(field);
+        return field != NO_REG;
+    };
+    if (!lift(sh.rd, ins.rd) || !lift(sh.rs1, ins.rs1) || !lift(sh.rs2, ins.rs2) ||
+        !lift(sh.rs3, ins.rs3) || !defined)
+        return false;
+    VRegList uses;
+    InstrAccess::getUses(ins, uses);
+    for (VReg u : uses)
+        if (!x64::isVirtualReg(u)) return false;
+    if (InstrAccess::getDef(ins) != output) return false;
+
+    if (kAsmDebug)
+        printf("[asm-debug] genAsmBlock fn=%s payloadIdx=%d lifted: %s\n",
+               currentFunc_->name.c_str(), payloadIdx, renderInstr(ins).c_str());
+    emit(std::move(ins));
+    return true;
 }
 
 // Stack-local slots (`local <type> name;` at top of block). Reserve

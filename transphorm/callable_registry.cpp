@@ -2902,60 +2902,6 @@ void CallableRegistry::registerMemoryIntrinsics() {
     builtins_.mem_move = reg(ISYM("memmove"), {b.t_void, b.t_byte_ptr, cbp, b.t_size_t}, &Interpreter::intrinsic_memmove);
     reg(ISYM("memcmp"),  {b.t_int, cbp, cbp, b.t_size_t}, &Interpreter::intrinsic_memcmp);
 
-    // SIMD intrinsics.
-    // simd_xor_repeating_key(buf, n, key, key_len) -> void   — WS frame masking
-    reg(ISYM("simd_xor_repeating_key"),
-        {b.t_void, b.t_byte_ptr, b.t_size_t, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_xor_repeating_key);
-    // simd_memmem(src, n, needle, m) -> size_t   — HTTP CRLF scan
-    reg(ISYM("simd_memmem"),
-        {b.t_size_t, cbp, b.t_size_t, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_memmem);
-    // simd_classify(src, n, dst, lo16, hi16) -> void   — pshufb 2-table classify
-    reg(ISYM("simd_classify"),
-        {b.t_void, cbp, b.t_size_t, b.t_byte_ptr, cbp, cbp},
-        &Interpreter::intrinsic_simd_classify);
-    // simd_classify_until(src, n, lo16, hi16, stop_mask) -> size_t   — fused classify+scan
-    reg(ISYM("simd_classify_until"),
-        {b.t_size_t, cbp, b.t_size_t, cbp, cbp, b.t_u8},
-        &Interpreter::intrinsic_simd_classify_until);
-    // simd_parse_int_dec(src, n, *out) -> size_t   — Content-Length, status, JSON int
-    reg(ISYM("simd_parse_int_dec"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_parse_int_dec);
-    // simd_caseinsensitive_eq(a, b, n) -> bool   — HTTP header-name match
-    reg(ISYM("simd_caseinsensitive_eq"),
-        {b.t_bool, cbp, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_caseinsensitive_eq);
-    // simd_validate_utf8(src, n) -> bool   — WS text-frame validation
-    reg(ISYM("simd_validate_utf8"),
-        {b.t_bool, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_validate_utf8);
-    // simd_validate_utf8_chunk(state, src, n) -> u32   — streaming variant
-    // (carry Höhrmann DFA state across calls ; for WS continuation frames)
-    reg(ISYM("simd_validate_utf8_chunk"),
-        {b.t_u32, b.t_u32, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_validate_utf8_chunk);
-    // simd_base64_encode(src, n, dst) -> size_t   — RFC 4648 §4 encode
-    reg(ISYM("simd_base64_encode"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_base64_encode);
-    // simd_base64_decode(src, n, dst, *out_n) -> bool   — RFC 4648 §4 decode
-    reg(ISYM("simd_base64_decode"),
-        {b.t_bool, cbp, b.t_size_t, b.t_byte_ptr, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_base64_decode);
-    // simd_count_byte(src, n, target) -> size_t   — pcmpeqb + popcnt
-    reg(ISYM("simd_count_byte"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_u8},
-        &Interpreter::intrinsic_simd_count_byte);
-    // simd_compress_bitmap(cls, n, mask, dst_u64) -> void   — class bytes -> bitmap
-    reg(ISYM("simd_compress_bitmap"),
-        {b.t_void, cbp, b.t_size_t, b.t_u8, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_compress_bitmap);
-    // simd_bsf(w) -> int   — lowest-set-bit index ; 64 if w == 0
-    reg(ISYM("simd_bsf"),
-        {b.t_int, b.t_u64},
-        &Interpreter::intrinsic_simd_bsf);
     // The bit reinterprets behind memory's bit_cast<T>(v): a float's bits as the
     // same-size integer and back. IRGen lowers each to one register move (MOVQ /
     // MOVD) the optimizer can fold and the vectorizer can widen; an #asm body is
@@ -2977,16 +2923,6 @@ void CallableRegistry::registerMemoryIntrinsics() {
         reg(ISYM("__copysign"), {t, t, t}, &Interpreter::intrinsic_lowered_inline);
         reg(ISYM("__fma"), {t, t, t, t}, &Interpreter::intrinsic_lowered_inline);
     }
-    // memchr / simd_memchr (src, n, target) -> size_t   — first occurrence
-    // of target byte. Registered under both names : `memchr` for parity
-    // with memcpy/memset/memmove/memcmp ; `simd_memchr` for parity with
-    // the simd_* surface. Same kernel.
-    reg(ISYM("memchr"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_u8},
-        &Interpreter::intrinsic_memchr);
-    reg(ISYM("simd_memchr"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_u8},
-        &Interpreter::intrinsic_memchr);
     builtins_.mem_heap_alloc = reg(ISYM("alloc"),   {b.t_byte_ptr, b.t_size_t}, &Interpreter::intrinsic_alloc);
     builtins_.mem_alloc = reg(ISYM("malloc"),  {b.t_byte_ptr, b.t_size_t}, &Interpreter::intrinsic_malloc);
     builtins_.mem_realloc = reg(ISYM("realloc"), {b.t_byte_ptr, b.t_byte_ptr, b.t_size_t}, &Interpreter::intrinsic_realloc);

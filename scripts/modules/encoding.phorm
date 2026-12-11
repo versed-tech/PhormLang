@@ -64,14 +64,32 @@ function _b64_decode_char(char c) -> int {
 export function base64_encode(const string input) -> string {
     size_t slen = len(input);
     if (slen == 0) { return string(); }
-    // SSSE3 path via simd_base64_encode : one allocation, one write,
-    // no per-byte push_back. Output size is ceil(n/3)*4.
-    size_t out_cap = ((slen + 2) / 3) * 4;
-    u8* buf = alloc(out_cap);
-    size_t n = simd_base64_encode(data(input), slen, buf);
-    string result = string(buf, n);
-    free(buf);
-    return result;
+    // Three bytes to four characters, into one allocation of the exact size, ceil(n/3)*4.
+    const u8* src = u8*(data(input));
+    string out;
+    reserve(&out, ((slen + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= slen) {
+        const u32 b0 = src[i];
+        const u32 b1 = src[i + 1];
+        const u32 b2 = src[i + 2];
+        const u32 v = (b0 << 16) | (b1 << 8) | b2;
+        push_back(&out, _b64_char(int(v >> 18)));
+        push_back(&out, _b64_char(int((v >> 12) & 63)));
+        push_back(&out, _b64_char(int((v >> 6) & 63)));
+        push_back(&out, _b64_char(int(v & 63)));
+        i += 3;
+    }
+    if (i < slen) {   // one or two bytes left: '=' pads the group to four
+        const u32 b0 = src[i];
+        const u32 b1 = i + 1 < slen ? src[i + 1] : 0;
+        const u32 v = (b0 << 16) | (b1 << 8);
+        push_back(&out, _b64_char(int(v >> 18)));
+        push_back(&out, _b64_char(int((v >> 12) & 63)));
+        push_back(&out, i + 1 < slen ? _b64_char(int((v >> 6) & 63)) : '=');
+        push_back(&out, '=');
+    }
+    return out;
 }
 
 export function base64_decode(const string input) -> EncodingResult<string> {

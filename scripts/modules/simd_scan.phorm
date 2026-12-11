@@ -1,0 +1,811 @@
+// simd_scan.phorm -- byte-buffer scans, as a LEAF module.
+//
+// Imports only `bits` (itself a leaf), so `string` can import it: string's `find` and regex's
+// prefilters share one memchr / memmem instead of a C++ intrinsic for one and a private copy
+// for the other. Its sibling `simd_lane` (a vector-lane API) is to come; these scans are the
+// byte-level users of what that will name. docs/plans/simd_modules.md.
+//
+// Every scan returns `n` (the haystack length) for not found, as the C library's would return
+// a null pointer.
+//
+// Most of the SIMD here is the vectorizer's: a constant 16- or 32-trip loop ORing `1 << k`
+// under a byte predicate becomes a broadcast, PCMPEQB and PMOVMSKB (Ssa::LoopIdiom, -O2;
+// vectorization.md E0). Only memmem_avx, the large-buffer kernel, is written in `#asm`.
+
+import bits;   // ctz: the index of a match mask's lowest set bit
+
+// Byte rareness rank. Higher = MORE rare (better reject signal). Each entry is
+// `255 - BYTE_FREQUENCIES[b]`, rust-regex's table (aho-corasick
+// `util/byte_frequencies.rs`, which regex-automata reuses), whose convention is
+// higher = more COMMON. Corpus-derived over code + logs + prose, so it rates
+// structured-text bytes correctly (space=0, 'e'=2 common ; '/'=31, ':'=29 common ;
+// 'Q'=143 rare). High bytes 0xC0..0xFF are 255 (common) in rust, so they are
+// rareness 0 -- a literal non-ASCII byte is NOT chosen as a rare anchor here.
+// Written out rather than computed in a `#run`: any comptime brings the comptime
+// machinery into this module's front end (~490 ms of a cold compile).
+export const u8<256> RARE_BYTE_RANK = [
+    200, 203, 204, 205, 206, 207, 208, 209, 210, 152,  13, 189, 188,  26, 211, 212,
+    213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 199, 223, 224, 225, 226, 227,
+      0, 107,  91, 106, 119,  95, 100,  82,  34,  33, 121, 133,  23,  53,  40,  31,
+     47,  35,  51,  68,  72,  76,  78,  87,  77,  55,  29,  60, 101,  71,  81, 129,
+    135,  64,  98,  61,  85,  66,  93,  94, 105,  62, 113, 118,  84,  79,  70,  88,
+     69, 143,  80,  63,  67,  99, 115, 112, 132, 122, 127, 108, 117, 109, 141,  32,
+    104,   6,  39,  17,  19,   2,  28,  37,  25,   8, 120,  75,  14,  22,   9,  11,
+     24, 116,  10,  12,   4,  20,  54,  59,  15,  41, 103,  73,  50,  74, 128, 228,
+     43,  44,  45,  42,  27,  58,  86,  96, 124,  83, 150, 175, 157, 159, 158, 174,
+     48, 110, 139, 140, 111, 125, 102, 134, 148, 123, 146, 145, 131, 144, 173, 147,
+    137, 114, 142, 126, 136, 130,  90, 138, 163, 149, 172, 183, 156, 162, 190, 176,
+     89,  18,  92,  56,  65,  30,  46,  52,  57,  38,  36,  49,  21,   7,  97,  16,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
+];
+
+// First index of `target` in src[0..n), or n. A 32-byte match mask per chunk,
+// then a scalar tail.
+export function memchr(const u8* src, size_t n, u8 target) -> size_t {
+    size_t i = 0;
+    while (i + 32 <= n) {
+        // Bit k set iff src[i + k] is the target byte.
+        size_t mask = 0;
+        for 0..32 : k {
+            if (src[i + k] == target) { mask |= size_t(1) << k; }
+        }
+        if (mask != 0) { return i + ctz(mask); }
+        i += 32;
+    }
+    while (i < n) {
+        if (src[i] == target) { return i; }
+        ++i;
+    }
+    return n;
+}
+
+// The length of the run of ASCII bytes (below 0x80) at the start of p[0..n): n when every
+// byte is ASCII. A UTF-8 validator's fast path: an ASCII byte is a whole character, so only the
+// bytes from here on need its state machine.
+export function ascii_prefix(const u8* p, size_t n) -> size_t {
+    size_t i = 0;
+    while (i + 32 <= n) {
+        // Bit k set iff p[i + k] is not ASCII.
+        size_t mask = 0;
+        for 0..32 : k {
+            if (p[i + k] >= 0x80) { mask |= size_t(1) << k; }
+        }
+        if (mask != 0) { return i + ctz(mask); }
+        i += 32;
+    }
+    while (i < n && p[i] < 0x80) { ++i; }
+    return i;
+}
+
+// How many bytes of src[0..n) are `target`: a 32-byte match mask per chunk (the vectorizer's
+// mask build), counted by POPCNT, then a scalar tail. Pre-sizing: rows of a CSV ('\n'), a
+// JSON document's structurals.
+export function count_byte(const u8* src, size_t n, u8 target) -> size_t {
+    size_t count = 0;
+    size_t i = 0;
+    while (i + 32 <= n) {
+        size_t mask = 0;
+        for 0..32 : k {
+            if (src[i + k] == target) { mask |= size_t(1) << k; }
+        }
+        count += popcount(mask);
+        i += 32;
+    }
+    while (i < n) {
+        if (src[i] == target) { ++count; }
+        ++i;
+    }
+    return count;
+}
+
+// ---- Byte classes: two 16-entry nibble tables, PSHUFB ----------------------------------------
+//
+// A byte's CLASS is lo_table[b & 0x0F] & hi_table[b >> 4]: the caller designs the two
+// 16-byte tables so each class bit marks one set of bytes (simdjson's structurals, parsing's
+// quote / backslash / control). PSHUFB looks a nibble up in 16 bytes, 32 lanes at once; no
+// vectorizer idiom produces it, so these are `#asm` (regex's Teddy computes classes the same
+// way). Each processes whole 32-byte chunks in the block and the rest in Phorm.
+
+// The scalar class of one byte, for the tails.
+function _class_of(u8 b, const u8* lo_table, const u8* hi_table) -> u8 {
+    return lo_table[b & 0x0F] & hi_table[b >> 4];
+}
+
+// dst[i] = the class of src[i], for every i in 0..n. dst has room for n bytes.
+export function classify(const u8* src, size_t n, u8* dst, const u8* lo_table,
+                         const u8* hi_table) -> void {
+    size_t done = 0;
+    if (n >= 32) {
+        const size_t last = n - 32;   // the last chunk's start
+        #asm out(rax, done), in(rcx, src), in(rdx, last), in(r8, dst),
+             in(r9, lo_table), in(r10, hi_table),
+             clobber(r11, xmm0, xmm1, xmm2, xmm7, xmm8, xmm9)
+        {
+            MOV  r11d, 15;
+            VMOVD xmm7, r11d;
+            VPBROADCASTB ymm7, xmm7;            // 0x0F in every lane
+            VBROADCASTI128 ymm8, [r9];          // lo table, both lanes
+            VBROADCASTI128 ymm9, [r10];         // hi table, both lanes
+            XOR  eax, eax;
+          classify_chunk:
+            CMP  rax, rdx;
+            JA   classify_done;
+            VMOVDQU ymm0, [rcx + rax];
+            VPAND   ymm1, ymm0, ymm7;           // low nibbles
+            VPSRLW  ymm2, ymm0, 4;
+            VPAND   ymm2, ymm2, ymm7;           // high nibbles
+            VPSHUFB ymm1, ymm8, ymm1;
+            VPSHUFB ymm2, ymm9, ymm2;
+            VPAND   ymm1, ymm1, ymm2;           // the classes
+            VMOVDQU [r8 + rax], ymm1;
+            ADD  rax, 32;
+            JMP  classify_chunk;
+          classify_done:
+            VZEROUPPER;
+        }
+    }
+    for done..n : i { dst[i] = _class_of(src[i], lo_table, hi_table); }
+}
+
+// The first i in 0..n whose class has a bit of `stop` set, or n: classify and the scan fused,
+// for "skip to the next interesting byte" (a JSON string's closing quote or escape) without
+// writing the classes out.
+export function classify_until(const u8* src, size_t n, const u8* lo_table, const u8* hi_table,
+                               u8 stop) -> size_t {
+    size_t pos = 0;
+    size_t hit = 0;
+    if (n >= 32) {
+        const size_t last = n - 32;
+        const u32 stop_bits = stop;
+        #asm out(rax, pos), out(r11, hit), in(rcx, src), in(rdx, last),
+             in(r8, lo_table), in(r9, hi_table), in(r10d, stop_bits),
+             clobber(xmm0, xmm1, xmm2, xmm5, xmm6, xmm7, xmm8, xmm9)
+        {
+            MOV  r11d, 15;
+            VMOVD xmm7, r11d;
+            VPBROADCASTB ymm7, xmm7;            // 0x0F in every lane
+            VMOVD xmm6, r10d;
+            VPBROADCASTB ymm6, xmm6;            // the stop bits in every lane
+            VPXOR ymm5, ymm5, ymm5;             // zero
+            VBROADCASTI128 ymm8, [r8];
+            VBROADCASTI128 ymm9, [r9];
+            XOR  eax, eax;
+          until_chunk:
+            CMP  rax, rdx;
+            JA   until_none;
+            VMOVDQU ymm0, [rcx + rax];
+            VPAND   ymm1, ymm0, ymm7;
+            VPSRLW  ymm2, ymm0, 4;
+            VPAND   ymm2, ymm2, ymm7;
+            VPSHUFB ymm1, ymm8, ymm1;
+            VPSHUFB ymm2, ymm9, ymm2;
+            VPAND   ymm1, ymm1, ymm2;           // the classes
+            VPAND   ymm1, ymm1, ymm6;           // their stop bits
+            VPCMPEQB ymm1, ymm1, ymm5;          // 0xFF where a byte has none
+            VPMOVMSKB r11d, ymm1;
+            NOT  r11d;                          // a bit per byte that stops
+            TEST r11d, r11d;
+            JNZ  until_found;
+            ADD  rax, 32;
+            JMP  until_chunk;
+          until_found:
+            TZCNT r11, r11;
+            ADD  rax, r11;                      // the stopping byte
+            MOV  r11d, 1;
+            JMP  until_end;
+          until_none:
+            XOR  r11d, r11d;                    // rax: the first byte not scanned
+          until_end:
+            VZEROUPPER;
+        }
+    }
+    if (hit != 0) { return pos; }
+    for pos..n : i {
+        if ((_class_of(src[i], lo_table, hi_table) & stop) != 0) { return i; }
+    }
+    return n;
+}
+
+// For each byte of cls[0..n), bit i of the little-endian u64 words at dst_words is set iff
+// (cls[i] & mask) != 0: classes compressed to one bit a byte, so a consumer walks the set bits
+// with ctz instead of every byte (simdjson's structural bitmap). dst_words has room for
+// ceil(n / 64) words; every one is written, bits past n clear.
+export function compress_bitmap(const u8* cls, size_t n, u8 mask, u64* dst_words) -> void {
+    size_t done = 0;
+    if (n >= 64) {
+        const size_t last = n - 64;   // the last whole 64-byte block's start
+        const u32 mask_bits = mask;
+        #asm out(rax, done), in(rcx, cls), in(rdx, last), in(r8, dst_words),
+             in(r9d, mask_bits),
+             clobber(r10, r11, xmm0, xmm1, xmm5, xmm6)
+        {
+            VMOVD xmm6, r9d;
+            VPBROADCASTB ymm6, xmm6;            // the mask in every lane
+            VPXOR ymm5, ymm5, ymm5;
+            XOR  eax, eax;
+          bitmap_block:
+            CMP  rax, rdx;
+            JA   bitmap_done;
+            VPAND    ymm0, ymm6, [rcx + rax];
+            VPCMPEQB ymm0, ymm0, ymm5;          // 0xFF where a byte has no mask bit
+            VPMOVMSKB r10d, ymm0;
+            NOT  r10d;                          // bytes 0..31 of the block
+            VPAND    ymm1, ymm6, [rcx + rax + 32];
+            VPCMPEQB ymm1, ymm1, ymm5;
+            VPMOVMSKB r11d, ymm1;
+            NOT  r11d;                          // bytes 32..63
+            SHL  r11, 32;
+            OR   r10, r11;
+            MOV  r11, rax;
+            SHR  r11, 3;                        // the block's word, in bytes: block / 64 * 8
+            MOV  [r8 + r11], r10;
+            ADD  rax, 64;
+            JMP  bitmap_block;
+          bitmap_done:
+            VZEROUPPER;
+        }
+    }
+    // The last word, partial or whole: its bits one by one.
+    if (done < n) {
+        u64 w = 0;
+        for done..n : i {
+            if ((cls[i] & mask) != 0) { w |= u64(1) << (i - done); }
+        }
+        dst_words[done / 64] = w;
+    }
+}
+
+// A haystack of at least this many bytes per needle byte repays choosing the needle's rare
+// pair (memmem_rare_pair, about 1 ns a needle byte) over filtering on its first and last
+// bytes. The most the rare pair saves is about 0.04 ns a haystack byte (a Cyrillic needle in
+// Cyrillic text, where the first and last bytes are UTF-8 lead bytes found everywhere), so it
+// breaks even near 32 bytes per needle byte: measured ~450 bytes for a 14-byte needle
+// (laptop, pinned, 2026-12-10, scripts/repro/memmem_rare_pair_probe.phorm).
+const size_t RARE_PAIR_BYTES_PER_NEEDLE_BYTE = 32;
+
+// First position of the m-byte needle in src[0..n), or n. Any m: an empty needle is at 0, a
+// one-byte needle is memchr's, a longer one is filtered on two of its bytes (memmem_pair):
+// its two rarest in a haystack long enough to repay choosing them, else its first and last.
+// A caller searching for one needle many times chooses once: MemmemFinder.
+export function memmem(const u8* src, size_t n, const u8* needle, size_t m) -> size_t {
+    if (m == 0) { return 0; }
+    if (m > n) { return n; }
+    if (m == 1) { return memchr(src, n, needle[0]); }
+    size_t o1 = 0;
+    size_t o2 = m - 1;
+    if (n >= RARE_PAIR_BYTES_PER_NEEDLE_BYTE * m) { memmem_rare_pair(needle, m, &o1, &o2); }
+    return memmem_pair(src, n, 0, needle, m, o1, o2);
+}
+
+// A needle prepared once for many searches, as Rust's memchr::memmem::Finder: its rare pair is
+// chosen at construction, so a search pays only the scan (an HTTP server finding "\r\n\r\n"
+// in every request). It BORROWS the needle, as a string_view does: the needle must outlive it.
+export struct MemmemFinder {
+    const u8* needle;
+    size_t m;
+    size_t o1;   // the filter pair's offsets (memmem_rare_pair), o1 < o2
+    size_t o2;
+}
+
+export function MemmemFinder(const u8* needle, size_t m) -> MemmemFinder {
+    MemmemFinder f;
+    f.needle =@ needle;
+    f.m = m;
+    f.o1 = 0;
+    f.o2 = m == 0 ? 0 : m - 1;
+    if (m >= 2) { memmem_rare_pair(needle, m, &f.o1, &f.o2); }
+    return f;
+}
+
+// First position of the finder's needle in src[0..n), or n: memmem without choosing a pair.
+export function memmem_find(const MemmemFinder* f, const u8* src, size_t n) -> size_t {
+    if (f.m == 0) { return 0; }
+    if (f.m > n) { return n; }
+    if (f.m == 1) { return memchr(src, n, f.needle[0]); }
+    return memmem_pair(src, n, 0, f.needle, f.m, f.o1, f.o2);
+}
+
+// SSE-only tiny-buffer variant : the needle's first and last bytes broadcast,
+// 16-byte PCMPEQB / PMOVMSKB per chunk on each, ANDed (the Mula filter, as
+// memmem_avx), inline byte-compare verify, scalar tail. Deliberately touches NO VEX-encoded
+// instructions -- staying in the SSE state avoids the ~70-cycle SSE↔AVX
+// transition penalty that dominates tiny-buffer calls into the AVX2
+// Muła kernel. No VZEROUPPER (nothing to zero) ; the dispatch stays
+// per-call cheap.
+// PRECONDITION : m >= 2. Inline SSE 16-byte chunk scan finds
+// first-byte candidates ; Phorm-side verifies each via inline byte-cmp.
+// The asm block is inlined into the outer loop (rather than factored to
+// a helper) : a 256-chunk 4KB scan would otherwise pay 256 CALL
+// prologues/epilogues, dominating the actual SIMD work. Same shape as
+// regex's `_alt_lit_scan` which faced the same tradeoff.
+export function memmem_sse(const u8* src, size_t n, const u8* needle, size_t m,
+                           size_t head, size_t tail) -> size_t {
+    if (m > n) { return n; }
+    size_t last = n - m;
+    size_t i = 0;
+    const u8 first = needle[0];
+    const u8 final = needle[m - 1];
+    const size_t to_final = m - 1;
+    if (last >= 15) {
+        size_t simd_end = last - 15;
+        while (i <= simd_end) {
+            // Bit k set iff the window at i + k has the needle's first AND last byte: a header
+            // line's "\r\nX-" no longer passes for "\r\n\r\n" (the AVX2 kernel's Mula filter).
+            // Both bytes are read before the test, on every k: the vectorizer widens a load
+            // only when every iteration makes it (a `&&` reading the second byte only after the
+            // first matched stays scalar), and then this is two compares, a PAND, a PMOVMSKB.
+            size_t mask = 0;
+            for 0..16 : k {
+                const u8 a = src[i + k];
+                const u8 z = src[i + k + to_final];
+                if (a == first && z == final) { mask |= size_t(1) << k; }
+            }
+            while (mask != 0) {
+                size_t bit = ctz(mask);
+                size_t pos = i + bit;
+                if (pos > last) { break; }
+                if (memmem_whole_at(src +@ pos, needle, m, head, tail)) { return pos; }
+                mask &= (mask - 1);
+            }
+            i += 16;
+        }
+    }
+    // Scalar tail : positions past simd_end (last 15 bytes).
+    while (i <= last) {
+        if (src[i] == first && src[i + to_final] == final &&
+            memmem_whole_at(src +@ i, needle, m, head, tail)) { return i; }
+        ++i;
+    }
+    return n;
+}
+
+// The kernels' one verify. A kernel filters on its m-byte needle's bytes; the WHOLE needle
+// is `head` bytes before it and `tail` after it (memmem_pair's rare-pair sub-needle,
+// or 0 / 0), so a candidate at `at` matches when all head + m + tail bytes do. Checking
+// them here keeps a candidate that fails outside the filter needle inside the kernel's
+// scan: returning it would make the caller re-enter the kernel once per such candidate (1282
+// times a call for `foo` on logs_1m, where the rare pair is the adjacent `fo`).
+// A byte loop rather than memcmp, which is a call per candidate. Exported for regex's windowed
+// prefilter scan, which verifies its candidates the same way.
+export function memmem_whole_at(const u8* at, const u8* needle, size_t m, size_t head, size_t tail) -> bool {
+    const u8* s = at -@ head;
+    const u8* w = needle -@ head;
+    for 0..(head + m + tail) : k {
+        if (s[k] != w[k]) { return false; }
+    }
+    return true;
+}
+
+// The offsets o1 < o2 of the needle's two RAREST bytes by RARE_BYTE_RANK (memchr::memmem's
+// rare-byte choice), at distinct values where the needle has two. The first/last Mula
+// filter lets through every position whose first and last bytes match; on Cyrillic those
+// are the commonest lead and continuation bytes (rebar's sherlock-ru: 10,385 candidates
+// for 724 matches), where the rarest pair passes 725. PRECONDITION: m >= 2.
+//
+// Between equally rare second bytes, the one FARTHER from the first: bytes next to each
+// other in text are correlated, so an adjacent pair passes far more. `foo` over logs_1m:
+// `fo` 1282 positions, `f?o` none.
+//
+// The best ranks so far are kept in locals, not re-read through the best index: re-reading
+// made every step wait for the last one's choice (a load of needle[a], then of its rank),
+// about 3 ns a needle byte, 40 ns for a 14-byte needle.
+export function memmem_rare_pair(const u8* needle, size_t m, size_t* o1, size_t* o2) -> void {
+    size_t a = 0;
+    u8 rank_a = RARE_BYTE_RANK[needle[0]];
+    for 1..m : i {
+        const u8 r = RARE_BYTE_RANK[needle[i]];
+        if (r > rank_a) { a = i; rank_a = r; }
+    }
+    const u8 byte_a = needle[a];
+    size_t b = m;
+    u8 rank_b = 0;
+    size_t dist_b = 0;
+    for 0..m : i {
+        if (i == a || needle[i] == byte_a) { continue; }
+        const u8 r = RARE_BYTE_RANK[needle[i]];
+        const size_t di = i > a ? i - a : a - i;
+        if (b == m || r > rank_b || (r == rank_b && di > dist_b)) {
+            b = i;
+            rank_b = r;
+            dist_b = di;
+        }
+    }
+    if (b == m) { b = a == 0 ? m - 1 : 0; }   // one byte value throughout: any other offset
+    *o1 = a < b ? a : b;
+    *o2 = a < b ? b : a;
+}
+
+// The first occurrence of `needle` (m bytes) at or after `pos` in data[0..n), or n:
+// the SUB-NEEDLE needle[o1..o2] -- the rare pair (memmem_rare_pair) as its first and last
+// bytes -- searched with a first/last kernel over the haystack shifted by o1, so a hit's
+// position is the whole needle's start; the bytes before o1 and after o2 are compared by the
+// kernel's verify, so its first hit is the answer. PRECONDITION: m >= 2.
+export function memmem_pair(const u8* data, size_t n, size_t pos, const u8* needle, size_t m,
+                            size_t o1, size_t o2) -> size_t {
+    if (n < m || pos > n - m) { return n; }
+    size_t tail = m - 1 - o2;
+    size_t m2 = o2 - o1 + 1;
+    const u8* sub = data +@ o1;
+    size_t n2 = n - o1 - tail;   // a sub-needle starting at p <= n2 - m2 leaves room for all
+    if (pos + m2 > n2) { return n; }
+    size_t off = _memmem_fl(sub +@ pos, n2 - pos, needle +@ o1, m2, o1, tail);
+    return off < n2 - pos ? pos + off : n;
+}
+
+// Dispatcher : picks between the SSE variant (no VZEROUPPER and no
+// SSE<->AVX transition penalty per call) below 32768 bytes and the AVX2 Mula
+// kernel (throughput at large sizes) from there up.
+// Filters on the needle's FIRST and LAST bytes (memmem picks better ones); a hit
+// has the whole needle, `head` bytes before it and `tail` after (memmem_whole_at).
+// PRECONDITION : m >= 2.
+function _memmem_fl(const u8* src, size_t n, const u8* needle, size_t m,
+                    size_t head, size_t tail) -> size_t {
+    // Threshold measured on Skylake-class hardware : inlined-asm SSE
+    // variant matches C++ SSE through ~16KB and slightly wins at 4KB ;
+    // AVX Muła kernel only pays off at ~64KB where its 2x throughput
+    // dominates the setup cost. Below the threshold, SSE avoids
+    // VZEROUPPER + SSE<->AVX state transitions entirely.
+    if (n < 32768) { return memmem_sse(src, n, needle, m, head, tail); }
+    // AVX path : build the two 32-byte first/last broadcast vectors ONCE via
+    // plain integer stores -- there is NO legacy-SSE MOVD in the VEX scan
+    // loop, so no Skylake AVX<->SSE transition penalty -- then hand pointers
+    // to the leaf kernel. Hot per-candidate callers (regex's nfa prefilter path)
+    // skip this by passing their prebuilt nfa broadcast buffers directly.
+    u8<32> fb;
+    u8<32> lb;
+    u8 fb0 = needle[0];
+    u8 lb0 = needle[m - 1];
+    for 0..32 : k {
+        fb[k] = fb0;
+        lb[k] = lb0;
+    }
+    return memmem_avx(src, n, needle, m, &fb[0], &lb[0], head, tail);
+}
+
+// PRECONDITION : m >= 2. Callers pass m==1 to memchr directly. First position of the m-byte
+// needle in src[0..n), or n. Mula first+last filter over 32 candidate starts per chunk,
+// the whole needle verified per candidate (`head` bytes before needle[0], `tail`
+// after needle[m-1]: memmem_whole_at), then a scalar tail. `first_bcast` /
+// `last_bcast` are the caller's prebuilt broadcasts of needle[0] / needle[m-1];
+// byte 0 of each is the byte itself.
+//
+// #asm, as Teddy is: regex keeps #asm for a routine Rust's regex stack writes with SIMD
+// intrinsics, and memchr::memmem is one. The plain loop (scan-loop split + wide scan +
+// candidate loop) runs at 1.03-1.16x of this by needle density; that loop's shape is
+// pinned by conphorm on a copy of it. regex_native's kernel, but verifying the whole
+// needle: returning a rare-pair sub-needle's hit that fails outside it, and re-entering
+// the kernel per such candidate, doubles `foo` over logs_1m (30.2 against 15.2 us).
+export function memmem_avx(const u8* src, size_t n, const u8* needle, size_t m,
+                           const u8* first_bcast, const u8* last_bcast,
+                           size_t head, size_t tail) -> size_t {
+    // Leaf AVX2 first+last Mula memmem. The two 32-byte broadcast vectors are
+    // PRE-COMPUTED by the caller (regex's nfa builds prefilter_first_bcast /
+    // _last_bcast once at hir_to_nfa time ; the generic dispatcher builds them
+    // once on its stack) and passed as pointers -- loaded here with a pure-VEX
+    // `VMOVDQU`, NEVER re-broadcast. This mirrors rust memchr::memmem, which
+    // `vmovdqa`s its broadcast vectors straight from the prebuilt Searcher
+    // struct. Skipping the per-call `MOVD`+`VPBROADCASTB` (a legacy-SSE op
+    // feeding a VEX loop) avoids the Skylake AVX<->SSE transition penalty that
+    // would dominate SHORT per-call scans (~9x on dense-hit /api/v).
+    //
+    // The whole scan + candidate verify + short tail runs in ONE #asm block.
+    // `head` / `tail` arrive in rsi / rdi, callee-saved on Win64, so the
+    // function saves them once per call; the scan itself touches only the
+    // volatile registers. Because the 32-byte first/last compares tile
+    // positions [0, last] with no gap (the last chunk at i = last-31 covers
+    // [last-31, last]), SIMD-region exhaustion means not-found directly -- the
+    // scalar tail is only reached when last < 31 (buffer too short for a single
+    // 32-byte last-lane load).
+    //
+    // Register plan (all volatile) :
+    //   rcx = src (kept)      rdx = n -> simd_end      rax = i / al scratch / ret
+    //   r8  = first_bcast ptr -> mask       r9 = last_bcast ptr -> scratch
+    //   r10 = needle ptr -> src_last (hot loop) -> k (verify, reloaded)
+    //   r11 = m -> scratch    ymm0/ymm2 = broadcasts   ymm1/ymm3 = scan
+    //   rsi = head            rdi = tail (read once, into slots)
+    // PRECONDITION : m >= 2.
+    size_t ret;
+    #asm out(rax, ret),
+         in(rcx, src), in(rdx, n),
+         in(r8, first_bcast), in(r9, last_bcast),
+         in(r10, needle), in(r11, m),
+         in(rsi, head), in(rdi, tail),
+         clobber(ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8,
+                 ymm9, ymm10, ymm11, ymm12)
+    {
+        local i64 n_slot;         // haystack length (not-found sentinel)
+        local i64 last_slot;      // last valid start = n - m
+        local i64 needle_slot;    // needle base ptr (tail filter)
+        local i64 mid_len_slot;   // m - 2 (the tail filter's last-byte index - 1)
+        local i64 src_last_slot;  // src + m - 1 (last-byte lane base)
+        local i64 i_slot;         // chunk counter spill across `al` reuse
+        local i64 pos_slot;       // candidate start (verify)
+        local i64 end1_slot;      // single-chunk bound = simd_end1 = last - 31
+        local i64 phase_slot;     // 64 = in 2x pair loop, 32 = in single-chunk loop
+        local i64 head_slot;      // whole-needle bytes before needle[0]
+        local i64 whole_slot;     // the whole needle = needle - head
+        local i64 whole_len_slot; // head + m + tail
+
+        // --- one-time setup : pure-VEX broadcast loads, no legacy SSE ---
+        VMOVDQU ymm0, [r8];              // ymm0 = broadcast(needle[0])
+        VMOVDQU ymm2, [r9];              // ymm2 = broadcast(needle[m-1])
+        MOV  [head_slot], rsi;
+        LEA  r9, [rsi + rdi];
+        ADD  r9, r11;
+        MOV  [whole_len_slot], r9;       // head + m + tail
+        MOV  r9, r10;
+        SUB  r9, rsi;
+        MOV  [whole_slot], r9;           // needle - head
+        MOV  [n_slot], rdx;              // stash n
+        MOV  [needle_slot], r10;         // stash needle
+        LEA  r9, [r11 - 2];              // mid_len = m - 2
+        MOV  [mid_len_slot], r9;
+        LEA  r10, [rcx + r11 - 1];       // src_last = src + (m - 1)
+        MOV  [src_last_slot], r10;
+        MOV  r9, rdx;
+        SUB  r9, r11;                    // r9 = last = n - m
+        MOV  [last_slot], r9;
+
+        CMP  r9, 31;
+        JB   tail_only;                  // last < 31 : no SIMD region
+
+        MOV  r11, r9;
+        SUB  r11, 31;                    // simd_end1 = last - 31 (single-chunk bound)
+        MOV  [end1_slot], r11;
+        XOR  eax, eax;                   // i = 0
+        CMP  r9, 255;
+        JAE  oct_setup;                  // last >= 255 : room for a 256B octet -> 8x loop
+        CMP  r9, 127;
+        JAE  quad_setup;                 // last >= 127 : room for a 128B quad -> 4x loop
+        MOV  rdx, r11;                   // else single-chunk only, bound = simd_end1
+        JMP  single_recheck;
+      oct_setup:
+        MOV  rdx, r9;
+        SUB  rdx, 255;                   // simd_end8 = last - 255 (all 8 chunks in range)
+        JMP  oct_recheck;
+      quad_setup:
+        MOV  rdx, r9;
+        SUB  rdx, 127;                   // simd_end4 = last - 127 (all 4 chunks in range)
+        JMP  quad_recheck;
+
+        // 8x tier : same OR-reduce, ONE VPMOVMSKB per 256B (p0 movemask /8). Keeps
+        // all 8 per-chunk masks (mask0/1 in ymm1/ymm4 ; mask2..7 in ymm7..ymm12,
+        // which survive the GP-only sub-walks) so a candidate is disambiguated as
+        // FOUR 64-bit halves. Exhaust falls into the 4x tier for the 128..255B
+        // remainder. 13 live YMM (ymm6..12 are Win64 callee-saved) : the extra
+        // movemask amortization is paid for with the added save/restore +
+        // front-end pressure.
+      oct_advance:                       // 8x no-candidate re-entry (256B stride)
+        ADD  rax, 256;
+      oct_recheck:
+        CMP  rax, rdx;                   // rdx = simd_end8 = last - 255
+        JA   oct_done;                   // < 8 chunks left -> 4x remainder
+      oct_scan:
+        VPCMPEQB ymm1,  ymm0, [rcx + rax];         VPCMPEQB ymm3, ymm2, [r10 + rax];         VPAND ymm1,  ymm1,  ymm3;   // mask0
+        VPCMPEQB ymm4,  ymm0, [rcx + rax + 32];    VPCMPEQB ymm5, ymm2, [r10 + rax + 32];    VPAND ymm4,  ymm4,  ymm5;   // mask1
+        VPCMPEQB ymm7,  ymm0, [rcx + rax + 64];    VPCMPEQB ymm3, ymm2, [r10 + rax + 64];    VPAND ymm7,  ymm7,  ymm3;   // mask2
+        VPCMPEQB ymm8,  ymm0, [rcx + rax + 96];    VPCMPEQB ymm5, ymm2, [r10 + rax + 96];    VPAND ymm8,  ymm8,  ymm5;   // mask3
+        VPCMPEQB ymm9,  ymm0, [rcx + rax + 128];   VPCMPEQB ymm3, ymm2, [r10 + rax + 128];   VPAND ymm9,  ymm9,  ymm3;   // mask4
+        VPCMPEQB ymm10, ymm0, [rcx + rax + 160];   VPCMPEQB ymm5, ymm2, [r10 + rax + 160];   VPAND ymm10, ymm10, ymm5;   // mask5
+        VPCMPEQB ymm11, ymm0, [rcx + rax + 192];   VPCMPEQB ymm3, ymm2, [r10 + rax + 192];   VPAND ymm11, ymm11, ymm3;   // mask6
+        VPCMPEQB ymm12, ymm0, [rcx + rax + 224];   VPCMPEQB ymm5, ymm2, [r10 + rax + 224];   VPAND ymm12, ymm12, ymm5;   // mask7
+        VPOR ymm6, ymm1, ymm4;
+        VPOR ymm6, ymm6, ymm7;
+        VPOR ymm6, ymm6, ymm8;
+        VPOR ymm6, ymm6, ymm9;
+        VPOR ymm6, ymm6, ymm10;
+        VPOR ymm6, ymm6, ymm11;
+        VPOR ymm6, ymm6, ymm12;                  // acc = OR of all 8 per-chunk masks
+        VPMOVMSKB r8d, ymm6;                     // ONE movemask / 256B
+        TEST r8, r8;
+        JE   oct_advance;                // no candidate in 256B -> advance 256
+        // candidate : walk 4 64-bit halves (0|1 @ rax, 2|3 @ +64, 4|5 @ +128, 6|7 @ +192)
+      oct_cand:
+        VPMOVMSKB r8d, ymm1;  VPMOVMSKB r9d, ymm4;  SHL r9, 32;  OR r8, r9;
+        JZ   oct_h1;
+        MOV  r11, 4;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_h1
+      oct_h1:
+        ADD  rax, 64;
+        VPMOVMSKB r8d, ymm7;  VPMOVMSKB r9d, ymm8;  SHL r9, 32;  OR r8, r9;
+        JZ   oct_h2;
+        MOV  r11, 5;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_h2
+      oct_h2:
+        ADD  rax, 64;
+        VPMOVMSKB r8d, ymm9;  VPMOVMSKB r9d, ymm10;  SHL r9, 32;  OR r8, r9;
+        JZ   oct_h3;
+        MOV  r11, 6;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_h3
+      oct_h3:
+        ADD  rax, 64;
+        VPMOVMSKB r8d, ymm11;  VPMOVMSKB r9d, ymm12;  SHL r9, 32;  OR r8, r9;
+        JZ   oct_wrap;
+        MOV  r11, 7;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_wrap
+      oct_wrap:
+        ADD  rax, 64;                    // rax was block+192 -> block+256 (next block)
+        JMP  oct_recheck;
+      oct_done:                          // 8x region exhausted : 4x remainder [rax, last]
+        MOV  rdx, [last_slot];
+        SUB  rdx, 127;                   // rdx = simd_end4
+        JMP  quad_recheck;
+
+        // PORT-0 MOVEMASK AMORTIZATION (4x unroll + OR-reduce).
+        //   VPMOVMSKB issues on ONE port (p0) at 1/cycle ; VPAND/VPOR issue on
+        //   THREE. A naive 32B/iter scan asks p0 for a movemask every 32 bytes,
+        //   which caps throughput. So (glibc memcmp/memchr-avx2 style ;
+        //   xoranth.net/memcmp-avx2):
+        //   process FOUR 32B chunks per iteration, AND each into its own
+        //   per-chunk mask, OR-reduce all four, and extract ONE VPMOVMSKB per
+        //   128 bytes -- quartering the p0 movemask rate. On a candidate the
+        //   four sub-masks are walked as TWO 64-bit halves (chunks 0|1 at base
+        //   rax, chunks 2|3 at rax+64) ; mask2/mask3 sit in ymm7/ymm8 which
+        //   survive the GP-only first-half walk. The single-chunk loop below
+        //   finishes the <128B remainder and carries the final-overlapping-
+        //   chunk tail fix.
+        //   MEASURED : only ~5% over the 2x variant's ~5% -- the larger loop hits
+        //   the front-end/DSB delivery limit, eating most of the theoretical
+        //   port gain.
+      quad_advance:                      // 4x no-candidate re-entry (128B stride)
+        ADD  rax, 128;
+      quad_recheck:
+        CMP  rax, rdx;                   // rdx = simd_end4 = last - 127
+        JA   quad_done;                  // < 4 chunks left -> single-chunk remainder
+      quad_scan:
+        VPCMPEQB ymm1, ymm0, [rcx + rax];        // chunk 0 first-byte lane
+        VPCMPEQB ymm3, ymm2, [r10 + rax];        // chunk 0 last-byte lane
+        VPAND    ymm1, ymm1, ymm3;               // ymm1 = mask0
+        VPCMPEQB ymm4, ymm0, [rcx + rax + 32];   // chunk 1
+        VPCMPEQB ymm5, ymm2, [r10 + rax + 32];
+        VPAND    ymm4, ymm4, ymm5;               // ymm4 = mask1
+        VPCMPEQB ymm7, ymm0, [rcx + rax + 64];   // chunk 2
+        VPCMPEQB ymm3, ymm2, [r10 + rax + 64];
+        VPAND    ymm7, ymm7, ymm3;               // ymm7 = mask2 (survives 1st-half walk)
+        VPCMPEQB ymm8, ymm0, [rcx + rax + 96];   // chunk 3
+        VPCMPEQB ymm5, ymm2, [r10 + rax + 96];
+        VPAND    ymm8, ymm8, ymm5;               // ymm8 = mask3 (survives 1st-half walk)
+        VPOR     ymm6, ymm1, ymm4;
+        VPOR     ymm6, ymm6, ymm7;
+        VPOR     ymm6, ymm6, ymm8;               // acc = mask0|mask1|mask2|mask3
+        VPMOVMSKB r8d, ymm6;                     // ONE movemask / 128B (p0 quartered)
+        TEST r8, r8;
+        JE   quad_advance;               // no candidate in 128B -> advance 128
+        // candidate : walk chunks 0|1 (base rax) as a 64-bit mask ; on exhaust
+        // walk chunks 2|3 (base rax+64).
+      quad_cand:
+        VPMOVMSKB r8d, ymm1;             // mask0 -> low 32
+        VPMOVMSKB r9d, ymm4;             // mask1 -> high 32
+        SHL  r9, 32;
+        OR   r8, r9;                     // combined mask for [rax, rax+63]
+        JZ   quad_second;                // first half empty -> second half
+        MOV  r11, 2;                     // phase 2 : first-half walk
+        MOV  [phase_slot], r11;
+        JMP  mask_walk;                  // walk-exhaust (phase 2) -> quad_second
+      quad_second:
+        ADD  rax, 64;                    // base of chunks 2|3
+        VPMOVMSKB r8d, ymm7;             // mask2 -> low 32
+        VPMOVMSKB r9d, ymm8;             // mask3 -> high 32
+        SHL  r9, 32;
+        OR   r8, r9;                     // combined mask for [rax, rax+63]
+        JZ   quad_wrap;                  // second half empty -> next 128B block
+        MOV  r11, 3;                     // phase 3 : second-half walk
+        MOV  [phase_slot], r11;
+        JMP  mask_walk;                  // walk-exhaust (phase 3) -> quad_wrap
+      quad_wrap:
+        ADD  rax, 64;                    // rax was block+64 -> block+128 (next block)
+        JMP  quad_recheck;
+
+      quad_done:                         // 4x region exhausted : finish [rax, last]
+        MOV  rdx, [end1_slot];           // bound = simd_end1 (single-chunk)
+      single_recheck:
+        CMP  rax, rdx;                   // rdx = simd_end1 = last - 31
+        JBE  single_scan;                // rax <= simd_end1 : chunk fully in range
+        // Overshoot : the 32-stride does NOT reach simd_end1 exactly unless
+        // (last-31) is a multiple of 32, so the final <32 positions would go
+        // unscanned -- a real miss of a needle only in the last <32 bytes. Do
+        // ONE final overlapping chunk clamped to simd_end1 ([last-31, last]).
+        LEA  r9, [rax - 32];             // base of the last chunk processed
+        CMP  r9, rdx;
+        JAE  not_found;                  // already reached simd_end1 -> covered
+        MOV  rax, rdx;                   // clamp the final chunk to simd_end1
+      single_scan:
+        VPCMPEQB ymm1, ymm0, [rcx + rax];   // first-byte lane
+        VPCMPEQB ymm3, ymm2, [r10 + rax];   // last-byte lane (r10 = src_last)
+        VPAND ymm1, ymm1, ymm3;
+        VPMOVMSKB r8d, ymm1;
+        TEST r8, r8;
+        JE   single_next;                // no candidate -> advance 32
+        MOV  r11, 32;                    // walk-exhaust returns to the single loop
+        MOV  [phase_slot], r11;
+        JMP  mask_walk;
+      single_next:
+        ADD  rax, 32;
+        JMP  single_recheck;
+
+      mask_walk:
+        MOV  [i_slot], rax;              // preserve chunk base (al reused as byte scratch)
+        TZCNT r9, r8;
+        ADD  r9, rax;                    // r9 = pos = base + bit
+        MOV  [pos_slot], r9;
+        LEA  r11, [rcx + r9];            // src + pos
+        MOV  r10, [head_slot];
+        SUB  r11, r10;                   // r11 = src + pos - head (the whole needle's start)
+        MOV  r9, [whole_slot];           // r9 = the whole needle
+        XOR  r10, r10;                   // r10 = k (clobbers src_last; reloaded post-verify)
+      verify_step:
+        CMP  r10, [whole_len_slot];
+        JAE  verified;
+        MOV  al, [r11 + r10];            // src[pos - head + k]
+        CMP  al, [r9 + r10];             // whole[k]
+        JNE  mismatch;
+        INC  r10;
+        JMP  verify_step;
+
+      verified:
+        MOV  rax, [pos_slot];            // ret = pos
+        VZEROUPPER;
+        JMP  done_asm;
+
+      mismatch:
+        MOV  rax, [i_slot];              // restore chunk base
+        LEA  r11, [r8 - 1];
+        AND  r8, r11;                    // clear lowest set bit
+        JNE  mask_walk;                  // more candidates -> walk next bit
+        MOV  r10, [src_last_slot];       // exhausted : reload src_last for the hot loop
+        MOV  r11, [phase_slot];
+        CMP  r11, 2;
+        JE   quad_second;                // 4x first-half exhausted -> walk second half
+        CMP  r11, 3;
+        JE   quad_wrap;                  // 4x second-half exhausted -> next 128B block
+        CMP  r11, 4;
+        JE   oct_h1;                     // 8x half0 exhausted -> half1
+        CMP  r11, 5;
+        JE   oct_h2;                     // 8x half1 exhausted -> half2
+        CMP  r11, 6;
+        JE   oct_h3;                     // 8x half2 exhausted -> half3
+        CMP  r11, 7;
+        JE   oct_wrap;                   // 8x half3 exhausted -> next 256B block
+        JMP  single_next;                // single-chunk phase -> advance 32
+
+      not_found:
+        MOV  rax, [n_slot];              // sentinel : ret = n (>= any avail)
+        VZEROUPPER;
+        JMP  done_asm;
+
+      tail_only:                         // last < 31 : scalar scan [0, last]
+        XOR  eax, eax;                   // i = 0
+      tail_loop:
+        CMP  rax, [last_slot];
+        JA   not_found;
+        MOV  r9, [needle_slot];
+        MOV  r8b, [r9];                  // needle[0]
+        CMP  r8b, [rcx + rax];           // src[i]
+        JNE  tail_next;
+        MOV  r11, [mid_len_slot];
+        MOV  r8b, [r9 + r11 + 1];        // needle[m-1] = needle[(m-2)+1]
+        MOV  r10, [src_last_slot];
+        CMP  r8b, [r10 + rax];           // src[i + m - 1]
+        JNE  tail_next;
+        LEA  r11, [rcx + rax];           // src + i
+        MOV  r10, [head_slot];
+        SUB  r11, r10;                   // src + i - head
+        MOV  r9, [whole_slot];           // the whole needle
+        XOR  r10, r10;                   // k
+      tail_verify:
+        CMP  r10, [whole_len_slot];
+        JAE  tail_hit;
+        MOV  r8b, [r11 + r10];
+        CMP  r8b, [r9 + r10];
+        JNE  tail_next;
+        INC  r10;
+        JMP  tail_verify;
+      tail_hit:
+        VZEROUPPER;                      // rax = i (match)
+        JMP  done_asm;
+      tail_next:
+        INC  rax;
+        JMP  tail_loop;
+      done_asm:
+    }
+    return ret;
+}

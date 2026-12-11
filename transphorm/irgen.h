@@ -2383,6 +2383,10 @@ public:
                        std::vector<ISymbol>& labelNames, AsmBlockPayload& dst);
     void emitAsmBlockMarshal(int payloadIdx,
                              const std::vector<AsmPendingOutStore>& pendingOutIndexStores);
+    // A block of ONE pure register instruction emitted as that IR instruction, its pins
+    // replaced by the values they marshal; false (nothing emitted) when it is not one.
+    bool tryLiftSingleAsmInstruction(int payloadIdx,
+                                     const std::vector<AsmPendingOutStore>& pendingOutIndexStores);
 
     // LValue handling for assignments
     void storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPointer type, bool valueConstructed, bool rhsMayAlias,

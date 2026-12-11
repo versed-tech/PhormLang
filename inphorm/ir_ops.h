@@ -349,11 +349,8 @@ enum class Op {
     // BMI1/SSE4.2 single-source GPR ops with F3 prefix : rd = op(rs1).
     //   F3 [REX.W] 0F BC /r  -- tzcnt rd, rs1  (count trailing zeros)
     // 64-bit only (size=8 implicit). rd is purely a destination ; rs1 is
-    // a pure source. Inlined replacement for `simd_bsf` intrinsic calls
-    // at IRGen time so the bitmap-walk hot loop (simdjson stage 1) gets
-    // a single ~1-cycle instruction instead of a 2-ns C function call.
-    // Defined as TZCNT (not BSF) so the `rd=64 on rs1==0` contract that
-    // phorm_simd_bsf documents is preserved by the inlined form.
+    // a pure source. TZCNT (not BSF): rs1 == 0 gives rd = 64, the operand width,
+    // where BSF leaves rd undefined.
     TZCNT_RR,           // tzcnt rd, rs1
 
     // =========================================================================

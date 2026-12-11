@@ -14,6 +14,7 @@
 // used after its loop is the shape a spiller can let go with no store (PHORM_VERIFY
 // spill-slot-value; the interpreter at -O2 then reads the 0xCC poison).
 import testkit;
+import bits;   // ctz
 
 function verify(u8* src, size_t pos, u8* needle, size_t m) -> bool {
     for 1..m : j { if (src[pos + j] != needle[j]) { return false; } }
@@ -34,7 +35,7 @@ function verify(u8* src, size_t pos, u8* needle, size_t m) -> bool {
             if (a == first && b == lastb) { mask |= size_t(1) << k; }
         }
         while (mask != 0) {
-            size_t pos = i + simd_bsf(mask);
+            size_t pos = i + ctz(mask);
             if (verify(src, pos, needle, m)) { return pos; }
             mask &= mask - 1;
         }
@@ -62,7 +63,7 @@ function verify(u8* src, size_t pos, u8* needle, size_t m) -> bool {
             if (a == first && b == lastb) { mask |= size_t(1) << k; }
         }
         while (mask != 0) {
-            size_t pos = i + simd_bsf(mask);
+            size_t pos = i + ctz(mask);
             if (verify(src, pos, needle, m)) { ++hits; }
             mask &= mask - 1;
         }
@@ -97,7 +98,7 @@ function verify(u8* src, size_t pos, u8* needle, size_t m) -> bool {
         if (mask == 0) { cur += 32; continue; }
         size_t next = cur + 32;
         while (mask != 0) {
-            size_t pos = cur + simd_bsf(mask);
+            size_t pos = cur + ctz(mask);
             mask &= mask - 1;
             if (pos >= skip && verify(src, pos, needle, m)) {
                 out[got] = pos;

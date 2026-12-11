@@ -13,7 +13,6 @@
 #include <platphorm/profile_scope.h>              // PHORM_PROFILE_COMPILER: thread-accounted JIT compile/emit scopes
 #include <platphorm/runtime_helpers.h>
 #include <platphorm/runtime_io.h>
-#include <platphorm/runtime_simd.h>
 #include <platphorm/signal_runtime.h>
 #include <platphorm/thread_runtime.h>
 

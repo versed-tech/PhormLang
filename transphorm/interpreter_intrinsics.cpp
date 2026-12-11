@@ -3,7 +3,6 @@
 #include <platphorm/actor_runtime.h>   // phorm_actor_sleep_ms
 #include <platphorm/coroutine_runtime.h>
 #include <platphorm/runtime_helpers.h>
-#include <platphorm/runtime_simd.h>
 #include <platphorm/runtime_io.h>
 #include <transphorm/type_registry.h>
 #include <transphorm/builtin_enums.h>
@@ -85,27 +84,6 @@ static inline bool isBogusPtr(uintptr_t p) {
     return false;
 }
 
-// ============================================================================
-// SIMD intrinsics (xor_repeating_key + memmem)
-// See platphorm/runtime_simd.h for kernel semantics.
-// ============================================================================
-
-void Interpreter::intrinsic_simd_xor_repeating_key(ExecutionContext& ctx, Instruction& instr) {
-    uint8_t*       buf     = reinterpret_cast<uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n       = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    const uint8_t* key     = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    size_t         key_len = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[3])]);
-    phorm_simd_xor_repeating_key(buf, n, key, key_len);
-}
-
-void Interpreter::intrinsic_simd_memmem(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src    = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n      = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    const uint8_t* needle = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    size_t         m      = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[3])]);
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(phorm_simd_memmem(src, n, needle, m));
-}
-
 // Read the i'th OVERFLOW arg (i >= NUM_PARAM_REGS) from the caller's
 // stack slot. Args in [0, NUM_PARAM_REGS) live in physregs after
 // cc_lowering rewrote callArgs to physreg indices ; handlers can keep
@@ -129,93 +107,6 @@ int64_t Interpreter::callArgValue(ExecutionContext& ctx, Instruction& instr, siz
     return callArg(ctx, i);
 }
 
-void Interpreter::intrinsic_simd_classify(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src      = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n        = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    uint8_t*       dst      = reinterpret_cast<uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    const uint8_t* lo_table = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[3])].val);
-    // 5th arg: register (R8) on SysV, stack overflow on Win64 -- resolve by ABI.
-    const uint8_t* hi_table = reinterpret_cast<const uint8_t*>(callArgValue(ctx, instr, 4));
-    phorm_simd_classify(src, n, dst, lo_table, hi_table);
-}
-
-void Interpreter::intrinsic_simd_classify_until(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src       = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n         = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    const uint8_t* lo_table  = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    const uint8_t* hi_table  = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[3])].val);
-    // 5th arg: register on SysV, stack overflow on Win64 -- resolve by ABI.
-    uint8_t        stop_mask = static_cast<uint8_t>(callArgValue(ctx, instr, 4));
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(
-        phorm_simd_classify_until(src, n, lo_table, hi_table, stop_mask));
-}
-
-void Interpreter::intrinsic_simd_parse_int_dec(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src  = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n    = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    int64_t*       out  = reinterpret_cast<int64_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(
-        phorm_simd_parse_int_dec(src, n, out));
-}
-
-void Interpreter::intrinsic_simd_caseinsensitive_eq(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* a = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    const uint8_t* b = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-    size_t         n = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])]);
-    ctx.cpu.gpr[x64::RAX] = phorm_simd_caseinsensitive_eq(a, b, n) ? 1 : 0;
-}
-
-void Interpreter::intrinsic_simd_validate_utf8(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n   = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    ctx.cpu.gpr[x64::RAX] = phorm_simd_validate_utf8(src, n) ? 1 : 0;
-}
-
-void Interpreter::intrinsic_simd_validate_utf8_chunk(ExecutionContext& ctx, Instruction& instr) {
-    uint32_t       state = static_cast<uint32_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])]);
-    const uint8_t* src   = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
-    size_t         n     = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])]);
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(
-        phorm_simd_validate_utf8_chunk(state, src, n));
-}
-
-void Interpreter::intrinsic_simd_base64_encode(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n   = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    uint8_t*       dst = reinterpret_cast<uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(
-        phorm_simd_base64_encode(src, n, dst));
-}
-
-void Interpreter::intrinsic_simd_base64_decode(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src   = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n     = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    uint8_t*       dst   = reinterpret_cast<uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
-    size_t*        out_n = reinterpret_cast<size_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[3])].val);
-    ctx.cpu.gpr[x64::RAX] = phorm_simd_base64_decode(src, n, dst, out_n) ? 1 : 0;
-}
-
-void Interpreter::intrinsic_simd_count_byte(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src    = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n      = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    uint8_t        target = static_cast<uint8_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])]);
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(
-        phorm_simd_count_byte(src, n, target));
-}
-
-void Interpreter::intrinsic_simd_compress_bitmap(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* cls       = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n         = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    uint8_t        mask      = static_cast<uint8_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])]);
-    uint64_t*      dst_words = reinterpret_cast<uint64_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[3])].val);
-    phorm_simd_compress_bitmap(cls, n, mask, dst_words);
-}
-
-void Interpreter::intrinsic_simd_bsf(ExecutionContext& ctx, Instruction& instr) {
-    uint64_t w = static_cast<uint64_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(phorm_simd_bsf(w));
-}
-
 // The bit reinterprets (__f64_bits, ...) and the IEEE math ops (__sqrt, __fma, ...) never
 // execute as calls: IRGen::genIntrinsic lowers each to its instruction. Reaching this means
 // a call survived that lowering, which is a compiler bug, not a value to guess.
@@ -224,13 +115,6 @@ void Interpreter::intrinsic_lowered_inline(ExecutionContext&, Instruction& instr
                            "); IRGen::genIntrinsic must lower it to its instruction");
 }
 
-void Interpreter::intrinsic_memchr(ExecutionContext& ctx, Instruction& instr) {
-    const uint8_t* src    = reinterpret_cast<const uint8_t*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
-    size_t         n      = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])]);
-    uint8_t        target = static_cast<uint8_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])]);
-    ctx.cpu.gpr[x64::RAX] = static_cast<int64_t>(
-        phorm_memchr(src, n, target));
-}
 
 void Interpreter::intrinsic_memcpy(ExecutionContext& ctx, Instruction& instr) {
     void* dest = reinterpret_cast<void*>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);

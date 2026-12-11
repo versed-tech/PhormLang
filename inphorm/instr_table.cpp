@@ -645,9 +645,8 @@ const InstrDesc kInstrTable[] = {
     // ---- BMI1 single-source GPR (F3 prefix + REX.W) ---------------------
     // TZCNT_RR : count trailing zeros. Pure (no flags-output dependency
     // visible to the IR — we don't model EFLAGS as a separate operand),
-    // no side effects. The IRGen path lowers `simd_bsf(w)` calls to this
-    // op so the bitmap-walk loop gets a single 1-cycle instruction
-    // instead of a 2-ns external CALL.
+    // no side effects. The vectorizers' scans emit it on a match mask, so a
+    // bitmap walk is a single 1-cycle instruction, not an external CALL.
     ROW_FASM_FW(TZCNT_RR,   false, true,  "tzcnt", BMI_RR_F3_64, rflag::ALL),
 
     // Load-fused SSE scalar-double arith with a general memory operand.

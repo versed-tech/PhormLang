@@ -25,6 +25,8 @@ import array;
 import string;
 import result;
 import umap;
+import simd_scan;   // classify, count_byte, compress_bitmap
+import bits;        // ctz: the structural bitmap's next set bit
 
 // ---------------------------------------------------------------------------
 // Stage 1 : structural index
@@ -80,27 +82,27 @@ export function build_structural_indices(const string input) -> size_t[] {
     u8<16> hi;
     _build_classify_tables(begin(lo), begin(hi));
 
-    simd_classify(data(input), n, begin(classes),
-                  begin(lo), begin(hi));
+    const u8* in = u8*(data(input));
+    classify(in, n, begin(classes), begin(lo), begin(hi));
 
     // Quick check : if the input contains NO quotes, we can skip the
     // in-string state machine entirely — every non-zero class byte is
     // a real structural. This is the common case for numeric-only
     // arrays / objects (no string keys or values), and lets stage 1
     // hit its architectural ceiling on that shape.
-    size_t quote_count = simd_count_byte(data(input), n, '"');
+    size_t quote_count = count_byte(in, n, '"');
 
     // Upper-bound pre-allocation via count_byte for each char.
     // count_byte itself is ~0.5 µs per call at 19KB (0.025
     // ns/byte): 7 calls = 3.5 µs amortized. Saves the
     // per-push grow-check + branch on the structural-walk hot loop.
-    size_t ub = simd_count_byte(data(input), n, ',')
-              + simd_count_byte(data(input), n, ':')
+    size_t ub = count_byte(in, n, ',')
+              + count_byte(in, n, ':')
               + quote_count
-              + simd_count_byte(data(input), n, '{')
-              + simd_count_byte(data(input), n, '}')
-              + simd_count_byte(data(input), n, '[')
-              + simd_count_byte(data(input), n, ']');
+              + count_byte(in, n, '{')
+              + count_byte(in, n, '}')
+              + count_byte(in, n, '[')
+              + count_byte(in, n, ']');
     resize(&indices, ub);
     size_t out = 0;
 
@@ -120,22 +122,20 @@ export function build_structural_indices(const string input) -> size_t[] {
         // unset bit — at typical 20-30 % structural density that's
         // 3-5x fewer hot-loop iterations and no per-byte branch.
         //
-        // Required for the win : simd_bsf inlined to a single TZCNT
-        // (NOT an external CALL). Without inlining, the call overhead
-        // (~2.2 ns each) erases the iteration savings. The
-        // IRGen recognition that delivers that inlining lives in
-        // transphorm/irgen_exprs.cpp's genIntrinsic.
+        // Required for the win : ctz inlined to a single TZCNT (NOT an
+        // external CALL). Without inlining, the call overhead (~2.2 ns
+        // each) erases the iteration savings. bits.ctz is a one-
+        // instruction #asm body, which the inliner takes.
         size_t word_count = (n + 63) / 64;
         u64[] bitmap;
         resize(&bitmap, word_count);
-        simd_compress_bitmap(begin(classes), n, 0xFF, begin(bitmap));
+        compress_bitmap(begin(classes), n, 0xFF, begin(bitmap));
         size_t w = 0;
         while (w < word_count) {
             u64 mask = bitmap[w];
             size_t base = w * 64;
             while (mask != 0) {
-                int bit = simd_bsf(mask);
-                indices[out] = base + bit;
+                indices[out] = base + ctz(mask);
                 ++out;
                 mask &= (mask - 1);
             }

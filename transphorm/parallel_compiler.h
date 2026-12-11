@@ -32,6 +32,13 @@ public:
     // runs the program -- the program is the DAG's implicit root and consumes the whole closure.
     std::vector<std::pair<ISymbol, std::filesystem::path>> orderedSourceModules() const;
 
+    // The DAG rooted at `roots` (each with the file it is imported from), discovered as compile()
+    // discovers it and compiled into nothing, for a consumer whose whole closure is already
+    // published: a charging build at the program link, which needs only orderedSourceModules().
+    // Never a compile, so never a module birth: two charging builds of overlapping closures in
+    // flight at once cannot replace each other's module Runtimes (storeBirthRuntime).
+    void discover(const std::vector<std::pair<ISymbol, std::filesystem::path>>& roots);
+
 private:
     // One module in the driver's own dependency DAG, discovered from source import
     // preambles (NOT pmod headers). Keyed by module qualifier in `dag_`.

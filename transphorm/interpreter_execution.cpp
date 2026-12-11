@@ -13,7 +13,6 @@
 #include <transphorm/interp_memory.h>  // storeSized, shared with MEM_FILL
 #include <transphorm/registry_debug.h>
 #include <transphorm/sse_round.h>   // sseRound: the ROUND* imm8, shared with ConstProp
-#include <platphorm/runtime_simd.h>  // phorm_simd_bsf, shared with the JIT-inlined TZCNT_RR
 #include <cmath>  // llrint/llrintf (CVT*2SI round-per-MXCSR), nearbyint/floor/ceil/trunc (ROUNDSS/SD), fma/fmaf
 #include <stdexcept>  // segmentBase rejects a segment its platform does not serve
 #include <string>     // to_string: the packed FMA width diagnostic
@@ -4166,10 +4165,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // defined-behavior contract (BSF on 0 is undefined ; TZCNT on 0 returns
     // the operand width).
     case Op::TZCNT_RR: {
-        // `tzcnt64` is shared with const_prop's fold -- see lzcnt64's note. It is
-        // what `phorm_simd_bsf` (the runtime `simd_bsf`) returns too, so the inlined
-        // TZCNT_RR form and the out-of-line call agree, including the BMI1 zero case
-        // the simd_intrinsics tests assert.
+        // `tzcnt64` is shared with const_prop's fold -- see lzcnt64's note.
         ctx.cpu.gpr[hwIndex(instr.rd)] =
             tzcnt64(static_cast<uint64_t>(ctx.cpu.gpr[hwIndex(instr.rs1)].val));
         break;

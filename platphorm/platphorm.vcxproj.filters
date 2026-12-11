@@ -57,9 +57,6 @@
     <ClCompile Include="runtime_helpers.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="runtime_simd.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="runtime_io.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -126,9 +123,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="runtime_helpers.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="runtime_simd.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="runtime_io.h">

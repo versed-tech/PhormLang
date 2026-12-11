@@ -2141,11 +2141,15 @@ std::vector<uint8_t> Runtime::publishModuleInterface(ModuleCompileState& st) {
 // runs, as for a program (Runtime::run). The parser loads nothing itself, so without this the first
 // name the preamble resolves -- `PLATFORM` in a `#from #if` -- finds no imported interface for the
 // modules it can see. Read in text mode, as compileModuleFrontEnd reads it.
-static void precompileModuleImports(Runtime& rt, const std::filesystem::path& source) {
+static std::string moduleSourceText(const std::filesystem::path& source) {
     std::string text;
     if (!readWholeFile(source, /*textMode=*/true, text))
         throw std::runtime_error("cannot open module source " + source.string());
-    rt.precompileImports(text);
+    return text;
+}
+
+static void precompileModuleImports(Runtime& rt, const std::filesystem::path& source) {
+    rt.precompileImports(moduleSourceText(source));
 }
 
 bool compileModuleFile(const std::filesystem::path& source, const std::filesystem::path& pmod,
@@ -2474,7 +2478,12 @@ std::unique_ptr<Runtime> Runtime::chargingFrontEnd(ISymbol module, const std::fi
     crt->sourcePath = std::filesystem::absolute(source);
     crt->chargingBuild = true;
     crt->addModuleSearchPath(crt->sourcePath.parent_path());
-    precompileModuleImports(*crt, crt->sourcePath);
+    // Its imports from the store, NOT compiled: the program's compile has published every one of
+    // them (charging is demanded at the program link). A compile here would be a compile inside a
+    // pool job, and charging builds run concurrently: two such compiles rebuilding one import each
+    // birthed its Runtime, and the second birth destroyed the first's mid-front-end (a gate crash in
+    // CallableRegistry::comptimeIntrinsics_). parallel_compile_two_tier.md: nested compiles stay serial.
+    crt->importPublishedClosure(moduleSourceText(crt->sourcePath), crt->sourcePath);
     if (!crt->runFrontEnd(pmod, level))
         throw std::runtime_error(std::string("actor charging: module '") + module.c_str() +
                                  "' failed to compile for its charging build (see diagnostics above)");

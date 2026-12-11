@@ -275,7 +275,7 @@ void memchrWindowAt(int level) {
             while (i + 32 <= n) {
                 size_t mask = 0;
                 for 0..32 : k { if (p[base + i + k] == u8(10)) { mask |= size_t(1) << k; } }
-                if (mask != 0) { return i + size_t(simd_bsf(u64(mask))); }
+                if (mask != 0) { return i + ctz(u64(mask)); }
                 i += 32;
             }
             while (i < n) {
@@ -417,7 +417,7 @@ void foldedScanBroadcastsAt(int level) {
             while (cur + 31 + m <= n) {
                 size_t mask = mask_fold(src, cur, m, first, lastb);
                 while (mask != 0) {
-                    size_t cand = cur + size_t(simd_bsf(u64(mask)));
+                    size_t cand = cur + ctz(u64(mask));
                     bool ok = true;
                     for 1..m - 1 : k { if ((src[cand + k] | 0x20) != needle[k]) { ok = false; } }
                     if (ok) { hits += 1; }
@@ -514,7 +514,7 @@ static const std::string kBatchRegionKernel = R"(
     function batch_take(u8* src, size_t cur, size_t mask, u8* needle, size_t m, int mode,
                         u64* out_hits, size_t* count) -> size_t {
         while (mask != 0) {
-            size_t cand = cur + size_t(simd_bsf(u64(mask)));
+            size_t cand = cur + ctz(u64(mask));
             if (batch_verify(src, cand, needle, m, mode)) {
                 out_hits[*count] = u64(cand);
                 *count += 1;
@@ -724,7 +724,7 @@ void memmemScanAt(int level) {
                     if (a == first && b == lastb) { mask |= size_t(1) << k; }
                 }
                 while (mask != 0) {
-                    size_t pos = i + size_t(simd_bsf(u64(mask)));
+                    size_t pos = i + ctz(u64(mask));
                     bool ok = true;
                     for 1..m - 1 : j { if (src[pos + j] != needle[j]) { ok = false; break; } }
                     if (ok) { return pos; }
@@ -782,6 +782,118 @@ TEST_CASE("Vector values: a memmem scan tests eight windows with one branch (v4)
     if (runsAtLevel(4)) memmemScanAt(4);
 }
 
+// The `main` the pair-scan tests share: 64 bytes of (j * 7) & 3, `subject(p, 5, f, l)` against
+// `reference` (an expression in p, f and l) for every pair of bytes f, l in 0..4, and the
+// subject finding something for (0, 0), so a scan that finds nothing cannot pass.
+static std::string pairScanMain(const std::string& subject, const std::string& reference) {
+    return "        function main() -> int {\n"
+           "            u8* p = alloc(64);\n"
+           "            for 0..64 : j { p[j] = u8((j * 7) & 3); }\n"
+           "            int bad = 0;\n"
+           "            for 0..4 : f {\n"
+           "                for 0..4 : l {\n"
+           "                    if (" + subject + "(p, 5, u8(f), u8(l)) != " + reference + ") { bad += 1; }\n"
+           "                }\n"
+           "            }\n"
+           "            if (" + subject + "(p, 5, u8(0), u8(0)) == 0) { bad += 100; }\n"
+           "            free(p);\n"
+           "            return bad;\n"
+           "        }\n";
+}
+
+TEST_CASE("Vector values: a mask of bytes' high bits is one compare against zero and a movemask",
+          "[vector][codegen][jit]") {
+    // `p[k] >= 0x80` (simd_scan's ascii_prefix: where the first non-ASCII byte is) and its
+    // complement `p[k] < 0x80` test a byte's high bit, which a signed compare with zero reads
+    // per lane (VPCMPGTB), so the mask-build idiom takes them as it takes an equality. The
+    // reference's trip is a parameter, which the idiom (16 or 32 bytes) never takes.
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        #noinline function high(u8* p) -> size_t {
+            size_t mask = 0;
+            for 0..32 : k { if (p[k] >= 0x80) { mask |= size_t(1) << k; } }
+            return mask;
+        }
+        #noinline function low(u8* p) -> size_t {
+            size_t mask = 0;
+            for 0..32 : k { if (p[k] < 0x80) { mask |= size_t(1) << k; } }
+            return mask;
+        }
+        #noinline function ref(u8* p, size_t n, bool want_high) -> size_t {
+            size_t mask = 0;
+            for 0..n : k { if ((p[k] >= 0x80) == want_high) { mask |= size_t(1) << k; } }
+            return mask;
+        }
+        function main() -> int {
+            u8* p = alloc(32);
+            int bad = 0;
+            for 0..8 : seed {
+                for 0..32 : j { p[j] = u8((j * 37 + seed * 101) & 255); }
+                if (high(p) != ref(p, 32, true)) { bad += 1; }
+                if (low(p) != ref(p, 32, false)) { bad += 1; }
+            }
+            for 0..32 : j { p[j] = 0x80; }
+            if (high(p) != ref(p, 32, true) || low(p) != 0) { bad += 100; }   // every bit, and none
+            free(p);
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
+    const std::string highBody = functionAsm(dump, "high@");
+    const std::string lowBody = functionAsm(dump, "low@");
+    REQUIRE(!highBody.empty());
+    REQUIRE(!lowBody.empty());
+    UNSCOPED_INFO(highBody);
+    UNSCOPED_INFO(lowBody);
+    CHECK(countOf(highBody, "vpcmpgtb") == 1);
+    CHECK(countOf(highBody, "vpmovmskb") == 1);
+    CHECK(countOf(lowBody, "vpcmpgtb") == 1);
+    CHECK(countOf(lowBody, "vpmovmskb") == 1);
+}
+
+TEST_CASE("Vector values: two mask loops back to back are both widened",
+          "[vector][codegen][jit]") {
+    // The second loop's constant entry guard (0 < 16) lets jump threading decide a path out of
+    // the first: it used to copy the first loop's LATCH for that path, leaving it two back edges
+    // ("no counted affine IV"), and to start the second mask from phi(0, 0) ("the mask does
+    // not start at 0"). Both loops then stayed scalar. A latch copy is declined now, as LLVM's
+    // jump threading declines one, and a phi of zeros is a zero start.
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        #noinline function two(u8* p, size_t m, u8 f, u8 l) -> size_t {
+            size_t acc = 0;
+            size_t i = 0;
+            while (i + 16 + m <= 64) {
+                size_t starts = 0;
+                for 0..16 : k { if (p[i + k] == f) { starts |= size_t(1) << k; } }
+                size_t ends = 0;
+                for 0..16 : k { if (p[i + k + m - 1] == l) { ends |= size_t(1) << k; } }
+                acc += starts & ends;
+                i += 16;
+            }
+            return acc;
+        }
+        #noinline function ref(u8* p, size_t m, u8 f, u8 l, size_t w) -> size_t {
+            size_t acc = 0;
+            size_t i = 0;
+            while (i + 16 + m <= 64) {
+                size_t mask = 0;
+                for 0..w : k { if (p[i + k] == f && p[i + k + m - 1] == l) { mask |= size_t(1) << k; } }
+                acc += mask;
+                i += 16;
+            }
+            return acc;
+        }
+    )" + pairScanMain("two", "ref(p, 5, u8(f), u8(l), 16)");
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
+    const std::string body = functionAsm(dump, "two@");
+    REQUIRE(!body.empty());
+    UNSCOPED_INFO(body);
+    CHECK(countOf(body, "vpmovmskb") == 2);
+}
+
 TEST_CASE("Vector values: a short-circuit load stays scalar, a load on every k is widened",
           "[vector][codegen][jit]") {
     // `a[k] == x && b[k] == y` reads b[k] only where a[k] matched; the vector form
@@ -807,20 +919,7 @@ TEST_CASE("Vector values: a short-circuit load stays scalar, a load on every k i
             }
             return mask;
         }
-        function main() -> int {
-            u8* p = alloc(64);
-            for 0..64 : j { p[j] = u8((j * 7) & 3); }
-            int bad = 0;
-            for 0..4 : f {
-                for 0..4 : l {
-                    if (sc(p, 5, u8(f), u8(l)) != both(p, 5, u8(f), u8(l))) { bad += 1; }
-                }
-            }
-            if (sc(p, 5, u8(0), u8(0)) == 0) { bad += 100; }   // the subject has matches
-            free(p);
-            return bad;
-        }
-    )";
+    )" + pairScanMain("sc", "both(p, 5, u8(f), u8(l))");
     const std::string dump = asmOfZeroExit(src);
     if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
     const std::string scBody = functionAsm(dump, "sc@");

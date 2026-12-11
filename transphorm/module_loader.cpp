@@ -102,6 +102,11 @@ struct PerModule {
     // How many times storeBirthRuntime replaced this entry's Runtime. >1 under a live FE/may-suspend
     // chain means a double-birth raced the previous compileState away (may-suspend null-state class).
     std::atomic<uint32_t> birthGen{0};
+    // A front end is running on this entry's Runtime: set at birth, cleared when that front end
+    // fails (a success publishes, after which a compile reuses the entry or retires it to a fresh
+    // PerModule). A second birth meanwhile would destroy the Runtime under the running front end, so
+    // storeBirthRuntime refuses it, naming the module, instead of freeing it.
+    std::atomic<bool> birthInFlight{false};
     BackendJobState backend;            // per-module Loop-A fork-join state
     PipelineConfig config;              // backend pass config; outlives the flood (flooded closures
                                         // capture it by ref, the flooding task returns before they run)
@@ -1330,6 +1335,10 @@ const SpecEntry* ModuleLoader::specGetForWait(ISymbol templateModule, ISymbol ma
 Runtime& ModuleLoader::storeBirthRuntime(ISymbol module) {
     PROFILE("Driver::storeBirthRuntime");   // per-module Runtime ctor (type + callable registry init)
     PerModule& pm = moduleEntry(module);
+    if (pm.birthInFlight.exchange(true, std::memory_order_acq_rel))
+        throw std::runtime_error(std::string("storeBirthRuntime: module '") + module.c_str() +
+                                 "' is already being compiled by another compile in this process; "
+                                 "two compiles of one module at once would destroy the first's Runtime");
     pm.runtime = std::make_unique<Runtime>();
     uint32_t gen = pm.birthGen.fetch_add(1, std::memory_order_relaxed) + 1;
     if (kLazyIrDebug) fprintf(stderr, "[storelife] BIRTH '%s' rt=%p gen=%u\n",
@@ -1338,6 +1347,10 @@ Runtime& ModuleLoader::storeBirthRuntime(ISymbol module) {
     compileTrace("[t%lu] BIRTH      %s rt=%p gen=%u", getCurrentThreadId(), module.c_str(),
                  (void*)pm.runtime.get(), gen);
     return *pm.runtime;
+}
+
+void ModuleLoader::storeFrontEndFailed(ISymbol module) {
+    moduleEntry(module).birthInFlight.store(false, std::memory_order_release);
 }
 
 void ModuleLoader::storeReleaseRuntime(ISymbol module) {
