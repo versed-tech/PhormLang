@@ -96,14 +96,22 @@ void phorm_heap_tracked_live(int64_t* count, int64_t* bytes) {
 // allocation is almost always a corrupted size_t. Tunable DOWN via
 // PHORM_ALLOC_LIMIT_MB to catch pathological-but-under-4GiB allocations (e.g.
 // an O(n^2) buffer growth, or a runaway reserve) with the offending Phorm call
-// site, which is far more useful than an eventual OOM. Read once (hot path).
-static size_t allocSizeLimitBytes() {
-    static const size_t lim = [] () -> size_t {
-        long mb = kAllocLimitMb.asInt();
-        if (mb > 0) return static_cast<size_t>(mb) << 20;
-        return size_t(1) << 32;  // 4 GiB default
-    }();
+// site, which is far more useful than an eventual OOM. Read once, lazily (a flag cannot be read at
+// static-init time), into a plain global rather than a function-local static: every allocation
+// reads it, and a local static's guard is checked on each read (0.16% of an HTTP server's samples).
+// Relaxed, a plain load on x86; two threads resolving it at once store the same value.
+static std::atomic<size_t> g_allocSizeLimit{0};   // 0 unread, else the limit
+
+static size_t allocSizeLimitBytesSlow() {
+    const long mb = kAllocLimitMb.asInt();
+    const size_t lim = mb > 0 ? static_cast<size_t>(mb) << 20 : size_t(1) << 32;   // 4 GiB default
+    g_allocSizeLimit.store(lim, std::memory_order_relaxed);
     return lim;
+}
+
+static size_t allocSizeLimitBytes() {
+    const size_t lim = g_allocSizeLimit.load(std::memory_order_relaxed);
+    return lim != 0 ? lim : allocSizeLimitBytesSlow();
 }
 [[noreturn]] static void absurdSize(const char* who, size_t bytes, void* returnAddress) {
     void* callSite = _phorm_call_site_impl(returnAddress);

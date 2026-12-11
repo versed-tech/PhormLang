@@ -12,8 +12,10 @@
 
 // The counters: a closed set, named by kIoStatNames in the .cpp in this order.
 enum class IoStat : int {
-    // The actor-side operations (runtime_io.cpp), by kind.
-    ActorRead, ActorWrite, ActorAccept,
+    // The actor-side operations (runtime_io.cpp), by kind: those submitted and parked, and the
+    // reads / writes the first try completed without parking (actorTryIoNow); a try that would
+    // have blocked, then parked.
+    ActorRead, ActorWrite, ActorAccept, ReadInline, WriteInline, TryWouldBlock,
     // =2: at submit, would a non-blocking read / write have completed?
     ProbeReadReady, ProbeReadEmpty, ProbeWriteReady, ProbeWriteFull,
     // The epoll backend's syscalls.

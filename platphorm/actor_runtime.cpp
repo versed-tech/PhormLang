@@ -1519,14 +1519,6 @@ SocketHandle ActorRuntime::syncAccept(SocketHandle listenSocket) {
     return IoBackend::syncAccept(listenSocket);
 }
 
-int64_t ActorRuntime::syncRead(SocketHandle socket, void* buffer, size_t size) {
-    return IoBackend::syncRead(socket, buffer, size);
-}
-
-int64_t ActorRuntime::syncWrite(SocketHandle socket, const void* buffer, size_t size) {
-    return IoBackend::syncWrite(socket, buffer, size);
-}
-
 size_t ActorRuntime::pendingIoCount() const {
     return pendingIo_.load();
 }

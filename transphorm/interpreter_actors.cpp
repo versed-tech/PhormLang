@@ -294,6 +294,19 @@ ActorInterceptOutcome actorInterceptIo(RuntimeActor& runtimeActor, ActorState& s
     }
     if (reparkIfStillWaiting(state, ctx, w, mask)) return ActorInterceptOutcome::Return;
 
+    // Try-first (actorTryIoNow), as the native path does: a read or write that completes now
+    // returns its bytes without parking. A read_tmo's bytes beat its deadline.
+    if (tgt == bi.io_read || tgt == bi.io_read_tmo || tgt == bi.io_write) {
+        const int64_t sock = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
+        const void* buf = reinterpret_cast<const void*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val);
+        const size_t sz = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[2])].val);
+        int64_t now = 0;
+        if (actorTryIoNow(sock, buf, sz, tgt == bi.io_write, &now)) {
+            setInterceptResult(ctx, instr, static_cast<int32_t>(now));
+            return ActorInterceptOutcome::Continue;
+        }
+    }
+
     int64_t actorPtr = reinterpret_cast<int64_t>(&runtimeActor);
     // Submit-side WaitSet setup. The submit helpers
     // (phorm_actor_submit_*) do their own enabledMask=IoComplete

@@ -560,6 +560,36 @@ static int64_t actorJitIoOp(ActorState* state, const char* op, IoStat kind, Subm
     return result;
 }
 
+// recv / send with MSG_DONTWAIT, not read / write on an O_NONBLOCK fd: a socket from the sync
+// accept or connect is blocking and can reach an actor, and O_NONBLOCK cannot be flipped (the
+// sync waits branch on it, and TLS reads the fd itself). ENOTSOCK lands in "failed": not eligible.
+bool actorTryIoNow(int64_t sock, const void* buf, size_t size, bool write, int64_t* result) {
+#ifdef _WIN32
+    (void)sock;
+    (void)buf;
+    (void)size;
+    (void)write;
+    (void)result;
+    return false;
+#else
+    const int fd = static_cast<int>(sock);
+    ssize_t n;
+    do {
+        // A read's buffer is the caller's writable one; the parameter is const for the write.
+        n = write ? ::send(fd, buf, size, MSG_DONTWAIT) : ::recv(fd, const_cast<void*>(buf), size, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) ioStatCount(IoStat::TryWouldBlock);
+        return false;
+    }
+    ioStatCount(write ? IoStat::WriteInline : IoStat::ReadInline);
+    phorm_actor_bump_reductions(actorReductionBudget() / 100);
+    phorm_actor_bump_bytes(static_cast<size_t>(n));
+    *result = n;
+    return true;
+#endif
+}
+
 // actor-io-stats=2: would this read / write have completed without waiting? A syscall each, so
 // only at level 2, out of a timing run. Linux only: the question is the epoll backend's.
 static void probeReadiness(int64_t sock, bool write) {
@@ -619,14 +649,15 @@ extern "C" int32_t phorm_io_read(int64_t sock, void* buf, size_t size) {
     if (state && !state->interpState) {
         actorTrace("JIT_READ actor %p sock=%lld size=%llu", state->runtimeActor,
                    (long long)sock, (unsigned long long)size);
+        int64_t now = 0;
+        if (actorTryIoNow(sock, buf, size, /*write=*/false, &now)) return static_cast<int32_t>(now);
         probeReadiness(sock, /*write=*/false);
         return static_cast<int32_t>(actorJitIoOp(state, "read", IoStat::ActorRead, [sock, buf, size](RuntimeActor* a, uint64_t g) {
             return actorSubmitRead(a, g, sock, buf, size);
         }));
     }
-    int64_t n = IoBackend::syncRead(static_cast<SocketHandle>(sock), buf, size);
-    if (n < 0) return -static_cast<int32_t>(IoBackend::getLastError());
-    return static_cast<int32_t>(n);
+    // Bytes, or the error negated: phorm_io_read's own encoding.
+    return static_cast<int32_t>(IoBackend::syncRead(static_cast<SocketHandle>(sock), buf, size));
 }
 
 // io_read with deadline. Same shape as phorm_io_read but additionally
@@ -680,6 +711,8 @@ extern "C" int32_t phorm_io_read_tmo(int64_t sock, void* buf, size_t size, int64
     // would clear unconditionally, losing the timer signal.
     actorEntryCheck(state, "io_read_tmo");
     RuntimeActor* actor = state->runtimeActor;
+    // Bytes already there beat the deadline: read them without arming anything.
+    if (int64_t now = 0; actorTryIoNow(sock, buf, size, /*write=*/false, &now)) return static_cast<int32_t>(now);
     // A loop over `state` and `actor`, never a call of this function: phorm_actor_select_read says
     // why (a thread_local read again after the actor has moved threads).
     for (;;) {
@@ -987,6 +1020,8 @@ extern "C" int32_t phorm_actor_select_read(int64_t sock, void* buf, size_t size,
             return -1;
         }
     }
+    // Bytes already there: IoComplete outranks the timer, and the mailbox was just found empty.
+    if (int64_t now = 0; actorTryIoNow(sock, buf, size, /*write=*/false, &now)) return static_cast<int32_t>(now);
 
     // Perturb window 1: probe said empty, we have not parked yet. A send or an
     // inbound byte landing in here is the "just missed it" case.
@@ -1071,14 +1106,15 @@ extern "C" int32_t phorm_io_write(int64_t sock, const void* buf, size_t size) {
     if (state && !state->interpState) {
         actorTrace("JIT_WRITE actor %p sock=%lld size=%llu", state->runtimeActor,
                    (long long)sock, (unsigned long long)size);
+        int64_t now = 0;
+        if (actorTryIoNow(sock, buf, size, /*write=*/true, &now)) return static_cast<int32_t>(now);
         probeReadiness(sock, /*write=*/true);
         return static_cast<int32_t>(actorJitIoOp(state, "write", IoStat::ActorWrite, [sock, buf, size](RuntimeActor* a, uint64_t g) {
             return actorSubmitWrite(a, g, sock, buf, size);
         }));
     }
-    int64_t n = IoBackend::syncWrite(static_cast<SocketHandle>(sock), buf, size);
-    if (n < 0) return -static_cast<int32_t>(IoBackend::getLastError());
-    return static_cast<int32_t>(n);
+    // Bytes, or the error negated: phorm_io_write's own encoding.
+    return static_cast<int32_t>(IoBackend::syncWrite(static_cast<SocketHandle>(sock), buf, size));
 }
 
 extern "C" void phorm_close_socket(int64_t sock) {

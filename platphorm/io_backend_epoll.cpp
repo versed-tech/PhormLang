@@ -595,7 +595,7 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
     }
 }
 
-int64_t IoBackend::doSyncRead(SocketHandle socket, void* buffer, size_t size) {
+int64_t IoBackend::syncRead(SocketHandle socket, void* buffer, size_t size) {
     const int fd = static_cast<int>(socket);
     for (;;) {
         ssize_t result = read(fd, buffer, size);
@@ -603,12 +603,11 @@ int64_t IoBackend::doSyncRead(SocketHandle socket, void* buffer, size_t size) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (waitFdReady(fd, POLLIN)) continue;
         }
-        lastError_ = errno;
-        return static_cast<int64_t>(result);
+        return -static_cast<int64_t>(errno);
     }
 }
 
-int64_t IoBackend::doSyncWrite(SocketHandle socket, const void* buffer, size_t size) {
+int64_t IoBackend::syncWrite(SocketHandle socket, const void* buffer, size_t size) {
     const int fd = static_cast<int>(socket);
     for (;;) {
         ssize_t result = write(fd, buffer, size);
@@ -616,8 +615,7 @@ int64_t IoBackend::doSyncWrite(SocketHandle socket, const void* buffer, size_t s
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (waitFdReady(fd, POLLOUT)) continue;
         }
-        lastError_ = errno;
-        return static_cast<int64_t>(result);
+        return -static_cast<int64_t>(errno);
     }
 }
 

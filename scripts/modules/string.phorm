@@ -808,35 +808,6 @@ export function repeat(const string s, size_t count) -> string {
     return result;
 }
 
-export function to_lower(const string s) -> string {
-    size_t n = len(s);
-    string result = s;
-    char* p = data(result);
-    size_t i = 0;
-    while (i < n) {
-        char c = *(p +@ i);
-        if (is_upper(c)) {
-            *(p +@ i) = char(int(c) + 32);
-        }
-        ++i;
-    }
-    return result;
-}
-
-export function to_upper(const string s) -> string {
-    size_t n = len(s);
-    string result = s;
-    char* p = data(result);
-    size_t i = 0;
-    while (i < n) {
-        char c = *(p +@ i);
-        if (is_lower(c)) {
-            *(p +@ i) = char(int(c) - 32);
-        }
-        ++i;
-    }
-    return result;
-}
 
 export function trim_left(const string s) -> string {
     size_t n = len(s);
@@ -1181,6 +1152,41 @@ export function string(string_view sv) -> string {
         _set_size(result.data.heap, n);
     }
     return result;
+}
+
+// Adds `delta` (mod 256) to each of the n bytes at p in [lo, lo + 26): ASCII case folding.
+// Branch-free, so the loop vectorizer can make it SIMD; a branch per byte mispredicts on mixed
+// text (an HTTP header lowercased per request).
+function _ascii_case_shift(char* p, size_t n, u8 lo, u8 delta) -> void {
+    for 0..n : i {
+        const u8 c = p[i];
+        const u8 add = c - lo < 26 ? delta : 0;   // u8 arithmetic: below lo wraps above 26
+        p[i] = char(c + add);
+    }
+}
+
+// An ASCII-lowercased copy, made in one allocation: copied once, then lowered in place.
+export function to_lower(string_view s) -> string {
+    string result = s;
+    _ascii_case_shift(data(result), len(result), 'A', 32);
+    return result;
+}
+
+export function to_lower(const string s) -> string {
+    const string_view v = s;
+    return to_lower(v);
+}
+
+// An ASCII-uppercased copy, made in one allocation (to_lower's twin).
+export function to_upper(string_view s) -> string {
+    string result = s;
+    _ascii_case_shift(data(result), len(result), 'a', 224);   // 224 = -32 mod 256
+    return result;
+}
+
+export function to_upper(const string s) -> string {
+    const string_view v = s;
+    return to_upper(v);
 }
 
 // --- string_view Core Accessors ---

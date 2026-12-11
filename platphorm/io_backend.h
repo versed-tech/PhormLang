@@ -386,12 +386,12 @@ public:
     static SocketHandle syncAccept(SocketHandle listenSocket) {
         return instance().doSyncAccept(listenSocket);
     }
-    static int64_t syncRead(SocketHandle socket, void* buffer, size_t size) {
-        return instance().doSyncRead(socket, buffer, size);
-    }
-    static int64_t syncWrite(SocketHandle socket, const void* buffer, size_t size) {
-        return instance().doSyncWrite(socket, buffer, size);
-    }
+    // A blocking read / write on a socket, for a thread that is not an actor: the bytes moved,
+    // or the platform's error code negated. Stateless -- no instance(), whose guard every call
+    // would check, and no lastError_, one member every thread would write: this is the
+    // per-request path of a thread-per-connection server.
+    static int64_t syncRead(SocketHandle socket, void* buffer, size_t size);
+    static int64_t syncWrite(SocketHandle socket, const void* buffer, size_t size);
     static SocketHandle syncConnect(const char* host, uint16_t port) {
         return instance().doSyncConnect(host, port);
     }
@@ -463,8 +463,6 @@ private:
     bool doCancelOp(uint64_t opId);
     bool doCancelExternal(int64_t token);   // see cancelExternal
     SocketHandle doSyncAccept(SocketHandle listenSocket);
-    int64_t      doSyncRead(SocketHandle socket, void* buffer, size_t size);
-    int64_t      doSyncWrite(SocketHandle socket, const void* buffer, size_t size);
     SocketHandle doSyncConnect(const char* host, uint16_t port);
     int          doPoll(std::vector<IoCompletion>& completions, int timeoutMs);
     void         doWakeup();

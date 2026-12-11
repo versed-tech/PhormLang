@@ -443,6 +443,16 @@ int64_t decodeSettledRead(uint32_t ready, int64_t readResult, bool takesMessage)
 // socket, and the wait reads again rather than reporting an error on a healthy connection.
 bool readAbortedUnasked(uint32_t ready, int64_t readResult);
 
+// Try-first for an actor's socket read / write (docs/plans/actor_io_linux.md, step A): the
+// non-blocking recv / send, issued before anything is armed or submitted. True with `*result` the
+// bytes moved (0: end of stream) when it completed now, charged to the running actor (a hundredth
+// of its budget plus the byte rule), so an actor whose socket is always ready still reaches a
+// preemption check. False when it would block, the fd is not a socket, or it failed: the caller
+// goes on to its submit path, which reports an error after a yield, as before. Linux only (an
+// epoll backend parks every op otherwise); false on Windows, whose IOCP completes in the submit.
+// Shared by the native path and the interpreter. Defined in runtime_io.cpp.
+bool actorTryIoNow(int64_t sock, const void* buf, size_t size, bool write, int64_t* result);
+
 // What the actor-invariants checks keep per actor (actor_runtime.cpp's invariants section), in a
 // RuntimeActor only when the flag is on (RuntimeActor::diag).
 struct ActorDiag {
@@ -629,8 +639,6 @@ public:
 
     // Synchronous I/O operations (for non-actor contexts)
     SocketHandle syncAccept(SocketHandle listenSocket);
-    int64_t syncRead(SocketHandle socket, void* buffer, size_t size);
-    int64_t syncWrite(SocketHandle socket, const void* buffer, size_t size);
 
     // Statistics
     size_t pendingIoCount() const;

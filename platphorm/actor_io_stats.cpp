@@ -23,7 +23,7 @@ std::atomic<int> g_ioStatsLevel{-1};
 static constexpr size_t kStatCount = static_cast<size_t>(IoStat::Count);
 
 static const char* const kIoStatNames[] = {
-    "actor_read", "actor_write", "actor_accept",
+    "actor_read", "actor_write", "actor_accept", "read_inline", "write_inline", "try_would_block",
     "probe_read_ready", "probe_read_empty", "probe_write_ready", "probe_write_full",
     "epoll_ctl", "epoll_ctl_add", "epoll_wait_calls", "epoll_wait_events", "epoll_wait_empty", "epoll_wait_cycles",
     "op_syscalls", "op_eagain_requeue",
@@ -136,10 +136,11 @@ void ioStatsDump() {
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_wall0).count();
     const double tscPerNs = secs > 0 ? double(__rdtsc() - g_tsc0.load()) / (secs * 1e9) : 0;
     auto at = [&](IoStat s) { return total[static_cast<size_t>(s)]; };
-    // Per op: per actor read + write + accept. Per request: per actor write (one per request in
-    // the HTTP servers); 0 when the run wrote nothing.
-    const uint64_t ops = at(IoStat::ActorRead) + at(IoStat::ActorWrite) + at(IoStat::ActorAccept);
-    const uint64_t reqs = at(IoStat::ActorWrite);
+    // Per op: per actor read + write + accept, parked or inline. Per request: per actor write
+    // (one per request in the HTTP servers), parked or inline; 0 when the run wrote nothing.
+    const uint64_t ops = at(IoStat::ActorRead) + at(IoStat::ActorWrite) + at(IoStat::ActorAccept) +
+                         at(IoStat::ReadInline) + at(IoStat::WriteInline);
+    const uint64_t reqs = at(IoStat::ActorWrite) + at(IoStat::WriteInline);
     std::fprintf(stderr, "[actor-io-stats] threads=%zu ops=%llu requests(writes)=%llu tsc=%.3f/ns wall=%.2fs\n",
                  threads, (unsigned long long)ops, (unsigned long long)reqs, tscPerNs, secs);
     std::fprintf(stderr, "[actor-io-stats] %-26s %14s %12s %12s\n", "counter", "total", "per op", "per request");

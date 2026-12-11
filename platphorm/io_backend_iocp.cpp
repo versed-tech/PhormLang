@@ -585,21 +585,17 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
     return static_cast<SocketHandle>(clientSock);
 }
 
-int64_t IoBackend::doSyncRead(SocketHandle socket, void* buffer, size_t size) {
+int64_t IoBackend::syncRead(SocketHandle socket, void* buffer, size_t size) {
     int result = recv(static_cast<SOCKET>(socket), static_cast<char*>(buffer),
                       static_cast<int>(size), 0);
-    if (result == SOCKET_ERROR) {
-        lastError_ = WSAGetLastError();
-    }
+    if (result == SOCKET_ERROR) return -static_cast<int64_t>(WSAGetLastError());
     return static_cast<int64_t>(result);
 }
 
-int64_t IoBackend::doSyncWrite(SocketHandle socket, const void* buffer, size_t size) {
+int64_t IoBackend::syncWrite(SocketHandle socket, const void* buffer, size_t size) {
     int result = ::send(static_cast<SOCKET>(socket), static_cast<const char*>(buffer),
                         static_cast<int>(size), 0);
-    if (result == SOCKET_ERROR) {
-        lastError_ = WSAGetLastError();
-    }
+    if (result == SOCKET_ERROR) return -static_cast<int64_t>(WSAGetLastError());
     return static_cast<int64_t>(result);
 }
 
