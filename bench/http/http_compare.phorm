@@ -168,7 +168,11 @@ function build_rust() -> bool {
 // FastAPI and Flask (served as WSGI by uvicorn, not by Flask's development server).
 // The thread-per-connection pair (phorm-min-thr, rust-std) runs a thread per
 // client connection, `--concurrency` of them, which is `workers` by default.
-function build_servers(string python_exe, int workers) -> ServerSpec[] {
+//
+// `pmin_aot`, when not empty, is phorm_min_server built ahead of time (`phorm --aot`): the
+// phorm-min pair runs that image instead of the compiler, so a machine with no Phorm build
+// (a Windows VM) can run them, and the rows measure the AOT image rather than the JIT.
+function build_servers(string python_exe, int workers, const string pmin_aot) -> ServerSpec[] {
     ServerSpec[] all;
 
     string[] phorm_args = ["-O2", ROOT + "/scripts/server_demo.phorm"];
@@ -182,13 +186,23 @@ function build_servers(string python_exe, int workers) -> ServerSpec[] {
     // (<-> rust-std). Without these, the Rust rows would be compared against
     // server_demo's routing + middleware, and framework overhead would read as
     // a language result.
-    string[] pmin_args = ["-O2", ROOT + "/bench/http/phorm_min_server.phorm", "9106", "0"];
-    ServerSpec pmin = ServerSpec("phorm-min", PHORM_EXE, pmin_args, 9106, true);
+    const bool aot = !empty(pmin_aot);
+    string pmin_exe = aot ? pmin_aot : PHORM_EXE;
+    string[] pmin_args;
+    string[] pmint_args;
+    if (!aot) {
+        pmin_args = ["-O2", ROOT + "/bench/http/phorm_min_server.phorm"];
+        pmint_args = ["-O2", ROOT + "/bench/http/phorm_min_server.phorm"];
+    }
+    push(pmin_args, "9106");
+    push(pmin_args, "0");
+    push(pmint_args, "9107");
+    push(pmint_args, "1");
+    ServerSpec pmin = ServerSpec("phorm-min", pmin_exe, pmin_args, 9106, true);
     pmin.workers = workers;
     push(all, pmin);
 
-    string[] pmint_args = ["-O2", ROOT + "/bench/http/phorm_min_server.phorm", "9107", "1"];
-    ServerSpec pmint = ServerSpec("phorm-min-thr", PHORM_EXE, pmint_args, 9107, true);
+    ServerSpec pmint = ServerSpec("phorm-min-thr", pmin_exe, pmint_args, 9107, true);
     pmint.workers = workers;
     push(all, pmint);
 
@@ -257,6 +271,8 @@ function main(int argc, char** argv) -> int {
         "server threads where the stack has a knob: PHORM_WORKERS and tokio worker_threads (default = concurrency)"), "0"));
     push(specs, flag("skip-build", char(0),
         "do not run cargo build for the Rust servers"));
+    push(specs, str_opt("phorm-min-aot", char(0),
+        "run phorm-min and phorm-min-thr from this AOT image of bench/http/phorm_min_server.phorm (phorm --aot) instead of the compiler"));
     push(specs, with_default(str_opt("python", char(0),
         "python interpreter for the flask/fastapi servers"),
         DEFAULT_PYTHON));
@@ -281,7 +297,8 @@ function main(int argc, char** argv) -> int {
     int workers = get_int_or(r, string_view("workers"), 0);
     if (workers <= 0) { workers = concurrency; }
 
-    ServerSpec[] all = build_servers(python_exe, workers);
+    const string pmin_aot = string(get_str_or(r, string_view("phorm-min-aot"), string_view("")));
+    ServerSpec[] all = build_servers(python_exe, workers, pmin_aot);
     ServerSpec[] servers;
     if (empty(want)) {
         for all : s { push(servers, s); }
@@ -319,6 +336,7 @@ function main(int argc, char** argv) -> int {
     const string clock = turbo_uncapped() ? "NOT capped (turbo free)" : "capped";
     print(`[http_compare] clock {clock}, affinity={mask_hex}, rounds={rounds}, servers={int(len(servers))}`);
     print(`[http_compare] {requests} requests/endpoint, concurrency {concurrency}, keepalive={keepalive}`);
+    if (!empty(pmin_aot)) { print(`[http_compare] phorm-min / phorm-min-thr: the AOT image {pmin_aot}`); }
 
     umap<string, double[]> data;
     oset<string> all_tags;
