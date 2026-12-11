@@ -4603,8 +4603,8 @@ void IRGen::emitCtorToAddr(VReg destAddr, const CallableInfo* ctor,
         }
     };
 
-    std::vector<bool> addrOfLocal(userArgs.size(), false);   // registers: origin unknown here
-    if (canExpandInline(ctor, addrOfLocal)) {
+    // Registers: their origin is unknown here.
+    if (canExpandInline(ctor, InlineSiteArgs::unknown(userArgs.size()))) {
         // Bind as the CALL would have passed: a passByPointer parameter is a cleanup
         // object the caller still owns (or a large POD it copied), so the body reads
         // through it and does not drop it (genParamArgument's contract).
@@ -7265,8 +7265,8 @@ void IRGen::genDropTemplates() {
                            dtor->isInline ? 1 : 0, dtor->inlineHotOnly ? 1 : 0, dtor->declAst ? 1 : 0);
         // Priced as at a loop site; whether it also expands outside loops is the same price at
         // depth 0, and the splice applies it per DROP.
-        if (dtor->signature.size() < 2 || !canExpandInlineAtDepth(dtor, {false}, 1)) continue;
-        const bool loopOnly = !canExpandInlineAtDepth(dtor, {false}, 0);
+        if (dtor->signature.size() < 2 || !canExpandInlineAtDepth(dtor, InlineSiteArgs::unknown(1), 1)) continue;
+        const bool loopOnly = !canExpandInlineAtDepth(dtor, InlineSiteArgs::unknown(1), 0);
 
         BasicBlock* savedBlock = currentBlock_;
         const size_t firstBlock = currentFunc_->blocks.size();

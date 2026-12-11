@@ -3621,6 +3621,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // rs3 (kMaskInImm4 tells the emitter to synthesize the imm8).
     case Op::VBLENDVPS_RR: blendLanes<int32_t>(ctx.cpu, instr); break;
     case Op::VBLENDVPD_RR: blendLanes<int64_t>(ctx.cpu, instr); break;
+    case Op::VPBLENDVB_RR: blendLanes<int8_t>(ctx.cpu, instr); break;
 
                          //======================================================================
                          // Type Conversions
@@ -3713,7 +3714,8 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     }
     // The selects by a k register run masked (executeMasked): unmasked they are `rd = rs2`, and
     // merge masking keeps rs1's lanes where the mask is clear.
-    case Op::VBLENDMPD_RR: case Op::VBLENDMPS_RR: case Op::VPBLENDMQ_RR: case Op::VPBLENDMD_RR: {
+    case Op::VBLENDMPD_RR: case Op::VBLENDMPS_RR: case Op::VPBLENDMQ_RR: case Op::VPBLENDMD_RR:
+    case Op::VPBLENDMB_RR: {
         VectorReg r{};
         std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rs2)], encodedVecBytes(instr));
         ctx.cpu.vec[hwIndex(instr.rd)] = r;

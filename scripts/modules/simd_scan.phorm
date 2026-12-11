@@ -266,6 +266,10 @@ export function compress_bitmap(const u8* cls, size_t n, u8 mask, u64* dst_words
 // (laptop, pinned, 2026-12-10, scripts/repro/memmem_rare_pair_probe.phorm).
 const size_t RARE_PAIR_BYTES_PER_NEEDLE_BYTE = 32;
 
+// Below this many haystack bytes the SSE kernel (memmem_sse) runs, from there the AVX2 one
+// (_memmem_fl).
+const size_t MEMMEM_SSE_BELOW = 32768;
+
 // First position of the m-byte needle in src[0..n), or n. Any m: an empty needle is at 0, a
 // one-byte needle is memchr's, a longer one is filtered on two of its bytes (memmem_pair):
 // its two rarest in a haystack long enough to repay choosing them, else its first and last.
@@ -274,9 +278,16 @@ export function memmem(const u8* src, size_t n, const u8* needle, size_t m) -> s
     if (m == 0) { return 0; }
     if (m > n) { return n; }
     if (m == 1) { return memchr(src, n, needle[0]); }
+    // A short haystack filters on the first and last bytes, where memmem_pair is the kernel on
+    // the whole haystack: called directly, as the layers between cost 4.7 ns of a 7.3 ns search
+    // for "\r\n\r\n" in a 95-byte request (beast, 2026-12-11, scripts/repro/memmem_short_probe.phorm).
+    if (n < RARE_PAIR_BYTES_PER_NEEDLE_BYTE * m) {
+        if (n < MEMMEM_SSE_BELOW) { return memmem_sse(src, n, needle, m, 0, 0); }
+        return _memmem_fl(src, n, needle, m, 0, 0);
+    }
     size_t o1 = 0;
     size_t o2 = m - 1;
-    if (n >= RARE_PAIR_BYTES_PER_NEEDLE_BYTE * m) { memmem_rare_pair(needle, m, &o1, &o2); }
+    memmem_rare_pair(needle, m, &o1, &o2);
     return memmem_pair(src, n, 0, needle, m, o1, o2);
 }
 
@@ -321,6 +332,35 @@ export function memmem_find(const MemmemFinder* f, const u8* src, size_t n) -> s
 // a helper) : a 256-chunk 4KB scan would otherwise pay 256 CALL
 // prologues/epilogues, dominating the actual SIMD work. Same shape as
 // regex's `_alt_lit_scan` which faced the same tradeoff.
+const size_t NO_HIT = ~size_t(0);
+
+// memmem_sse's 16 positions from `at`, the first `seen` of them skipped: the first whose window
+// holds the whole needle (memmem_whole_at), or NO_HIT.
+function _memmem_window(const u8* src, size_t at, size_t seen, const u8* needle, size_t m,
+                                size_t head, size_t tail) -> size_t {
+    const u8 first = needle[0];
+    const u8 final = needle[m - 1];
+    const size_t to_final = m - 1;
+    // Bit k set iff the window at at + k has the needle's first AND last byte: a header
+    // line's "\r\nX-" no longer passes for "\r\n\r\n" (the AVX2 kernel's Mula filter).
+    // Both bytes are read before the test, on every k: the vectorizer widens a load
+    // only when every iteration makes it (a `&&` reading the second byte only after the
+    // first matched stays scalar), and then this is two compares, a PAND, a PMOVMSKB.
+    size_t mask = 0;
+    for 0..16 : k {
+        const u8 a = src[at + k];
+        const u8 z = src[at + k + to_final];
+        if (a == first && z == final) { mask |= size_t(1) << k; }
+    }
+    mask &= ~((size_t(1) << seen) - 1);
+    while (mask != 0) {
+        const size_t pos = at + ctz(mask);
+        if (memmem_whole_at(src +@ pos, needle, m, head, tail)) { return pos; }
+        mask &= (mask - 1);
+    }
+    return NO_HIT;
+}
+
 export function memmem_sse(const u8* src, size_t n, const u8* needle, size_t m,
                            size_t head, size_t tail) -> size_t {
     if (m > n) { return n; }
@@ -330,30 +370,23 @@ export function memmem_sse(const u8* src, size_t n, const u8* needle, size_t m,
     const u8 final = needle[m - 1];
     const size_t to_final = m - 1;
     if (last >= 15) {
-        size_t simd_end = last - 15;
+        const size_t simd_end = last - 15;
         while (i <= simd_end) {
-            // Bit k set iff the window at i + k has the needle's first AND last byte: a header
-            // line's "\r\nX-" no longer passes for "\r\n\r\n" (the AVX2 kernel's Mula filter).
-            // Both bytes are read before the test, on every k: the vectorizer widens a load
-            // only when every iteration makes it (a `&&` reading the second byte only after the
-            // first matched stays scalar), and then this is two compares, a PAND, a PMOVMSKB.
-            size_t mask = 0;
-            for 0..16 : k {
-                const u8 a = src[i + k];
-                const u8 z = src[i + k + to_final];
-                if (a == first && z == final) { mask |= size_t(1) << k; }
-            }
-            while (mask != 0) {
-                size_t bit = ctz(mask);
-                size_t pos = i + bit;
-                if (pos > last) { break; }
-                if (memmem_whole_at(src +@ pos, needle, m, head, tail)) { return pos; }
-                mask &= (mask - 1);
-            }
+            const size_t hit = _memmem_window(src, i, 0, needle, m, head, tail);
+            if (hit != NO_HIT) { return hit; }
             i += 16;
         }
+        // The last window ends at `last`, overlapping the one before: its positions below i
+        // were scanned, so none is left to a byte-at-a-time tail. An HTTP request's "\r\n\r\n"
+        // is its last 4 bytes, so a short haystack's search always ended in that tail: 12
+        // positions of a 95-byte request.
+        if (i <= last) {
+            const size_t hit = _memmem_window(src, simd_end, i - simd_end, needle, m, head, tail);
+            if (hit != NO_HIT) { return hit; }
+        }
+        return n;
     }
-    // Scalar tail : positions past simd_end (last 15 bytes).
+    // A haystack under 16 positions: byte at a time.
     while (i <= last) {
         if (src[i] == first && src[i + to_final] == final &&
             memmem_whole_at(src +@ i, needle, m, head, tail)) { return i; }
@@ -436,7 +469,7 @@ export function memmem_pair(const u8* data, size_t n, size_t pos, const u8* need
 }
 
 // Dispatcher : picks between the SSE variant (no VZEROUPPER and no
-// SSE<->AVX transition penalty per call) below 32768 bytes and the AVX2 Mula
+// SSE<->AVX transition penalty per call) below MEMMEM_SSE_BELOW bytes and the AVX2 Mula
 // kernel (throughput at large sizes) from there up.
 // Filters on the needle's FIRST and LAST bytes (memmem picks better ones); a hit
 // has the whole needle, `head` bytes before it and `tail` after (memmem_whole_at).
@@ -448,7 +481,7 @@ function _memmem_fl(const u8* src, size_t n, const u8* needle, size_t m,
     // AVX Muła kernel only pays off at ~64KB where its 2x throughput
     // dominates the setup cost. Below the threshold, SSE avoids
     // VZEROUPPER + SSE<->AVX state transitions entirely.
-    if (n < 32768) { return memmem_sse(src, n, needle, m, head, tail); }
+    if (n < MEMMEM_SSE_BELOW) { return memmem_sse(src, n, needle, m, head, tail); }
     // AVX path : build the two 32-byte first/last broadcast vectors ONCE via
     // plain integer stores -- there is NO legacy-SSE MOVD in the VEX scan
     // loop, so no Skylake AVX<->SSE transition penalty -- then hand pointers

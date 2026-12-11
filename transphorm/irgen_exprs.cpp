@@ -75,10 +75,44 @@ static CallableInfo::InlinePolicy inlinePolicyOf(const CallableInfo* callable) {
     return CallableInfo::InlinePolicy::Never;
 }
 
+// Whether an argument at a site is a compile-time constant: a string literal, a constant
+// expression, or a parameter of an enclosing expansion whose own argument is one (resolved where
+// that expansion was called, one level out). The fast-path limit's second hint: expanding there
+// makes a literal's strlen and a memcpy's size constant (auto_inline_improvements.md 18.13-14).
+bool IRGen::siteArgConstant(const Node& arg, size_t level) {
+    if (arg.kind == NodeKind::STRING_LITERAL) return true;
+    int64_t k = 0;
+    if (tryFoldConstantInt(&arg, &k)) return true;
+    if (arg.kind != NodeKind::IDENTIFIER || level == 0) return false;
+    const InlineContext& ctx = inlineStack_[level - 1];
+    if (!ctx.paramNames || !ctx.argNodes) return false;
+    for (size_t i = 0; i < ctx.paramNames->size() && i < ctx.argNodes->size(); ++i)
+        if ((*ctx.paramNames)[i] == arg.identifier.name && (*ctx.argNodes)[i])
+            return siteArgConstant(*(*ctx.argNodes)[i], level - 1);
+    return false;
+}
+
+// The callable whose body holds the call being decided: the innermost expansion, else the
+// function being generated.
+const CallableInfo* IRGen::enclosingBodyCallable() const {
+    return inlineStack_.empty() ? selfCallable_ : inlineStack_.back().callable;
+}
+
+// The called-once SHRINK: expanding the only call deletes the callee's out-of-line body, so the
+// expansion is a net size LOSS. That holds only where nothing else names the callee afterwards.
+// The body holding the call names it again wherever THAT body is expanded or travels to importers
+// (dropCalledOnceBodies then keeps the callee: "still named"), and the expansion is pure growth --
+// string's `append` took its `_append_slow` back this way, five callee-saved pushes and a frame on
+// every append for a path that almost never runs (auto_inline_improvements.md 18.6). So the
+// enclosing body must be one no site expands. LLVM drops its last-call bonus at a cold site for
+// the same reason: the growth can keep a non-cold caller from being inlined.
 bool IRGen::inlineExpansionShrinks(const CallableInfo* callable) const {
     static const bool calledOnce = kInlineCalledOnce.asBool();
-    return calledOnce && inlinePolicyOf(callable) == CallableInfo::InlinePolicy::HotOnly &&
-           callable->inlineCallSites == 1 && callable->inlineBodyRemovable;
+    if (!calledOnce || inlinePolicyOf(callable) != CallableInfo::InlinePolicy::HotOnly ||
+        callable->inlineCallSites != 1 || !callable->inlineBodyRemovable)
+        return false;
+    const CallableInfo* enclosing = enclosingBodyCallable();
+    return !enclosing || inlinePolicyOf(enclosing) == CallableInfo::InlinePolicy::Never;
 }
 
 // An expansion that leaves the out-of-line body in place DUPLICATES every call edge inside
@@ -126,13 +160,26 @@ bool IRGen::argIsAddrOfLocal(const Node& arg, TypeInfo::ConstPointer paramType) 
     return false;   // a global
 }
 
-std::vector<bool> IRGen::argsAddrOfLocal(const CallableInfo* callable,
-                                         const std::vector<const Node*>& args) const {
-    std::vector<bool> out(args.size(), false);
+IRGen::InlineSiteArgs IRGen::InlineSiteArgs::unknown(size_t n) {
+    return InlineSiteArgs{std::vector<bool>(n, false), std::vector<bool>(n, false)};
+}
+
+bool IRGen::InlineSiteArgs::anyConstant() const {
+    for (bool c : constant) if (c) return true;
+    return false;
+}
+
+// Constants are asked only of a fast-path callee's site: no other decision reads them.
+IRGen::InlineSiteArgs IRGen::siteArgsOf(const CallableInfo* callable, const std::vector<const Node*>& args) {
+    InlineSiteArgs out = InlineSiteArgs::unknown(args.size());
     if (!callable) return out;
     const auto& sig = callable->signature;
-    for (size_t i = 0; i < args.size(); ++i)
-        if (args[i]) out[i] = argIsAddrOfLocal(*args[i], i + 1 < sig.size() ? sig[i + 1] : nullptr);
+    const bool fastPath = callable->inlineFastPath != CallableInfo::FastPathShape::None;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (!args[i]) continue;
+        out.addrOfLocal[i] = argIsAddrOfLocal(*args[i], i + 1 < sig.size() ? sig[i + 1] : nullptr);
+        if (fastPath) out.constant[i] = siteArgConstant(*args[i], inlineStack_.size());
+    }
     return out;
 }
 
@@ -140,9 +187,8 @@ std::vector<bool> IRGen::argsAddrOfLocal(const CallableInfo* callable,
 // function whose name contains it -- the callee's inline state and the verdict. Unlike
 // PHORM_INLINE_DEBUG it prints nothing elsewhere, so it does not reshape a parallel compile's
 // timing.
-bool IRGen::canExpandInline(const CallableInfo* callable,
-                            const std::vector<bool>& argAddrOfLocal) const {
-    return canExpandInlineAtDepth(callable, argAddrOfLocal, loopStack_.size());
+bool IRGen::canExpandInline(const CallableInfo* callable, const InlineSiteArgs& site) const {
+    return canExpandInlineAtDepth(callable, site, loopStack_.size());
 }
 
 // gcc's caller_growth_limits (ipa-inline.cc), "to avoid problems with non-linear behavior of
@@ -179,7 +225,7 @@ bool IRGen::inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost,
 }
 
 bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
-                                   const std::vector<bool>& argAddrOfLocal, size_t loopDepth) const {
+                                   const InlineSiteArgs& site, size_t loopDepth) const {
     // A body the called-once shrink removed cannot be called, so a site an expansion reaches
     // after that expands it whatever the price or the growth limit says: refusing would leave
     // a CALL to nothing, as for an auto-inline callee below (flywheel's `submit_prompt`, reached
@@ -190,7 +236,7 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
                            callable->name.c_str());
         return true;
     }
-    bool verdict = canExpandInlineImpl(callable, argAddrOfLocal, loopDepth);
+    bool verdict = canExpandInlineImpl(callable, site, loopDepth);
     // Only a HOT-ONLY callee may be refused: it keeps an out-of-line body for the sites that
     // do not expand. An auto-inline callee (`isInline`) has none -- the flag also means "no
     // out-of-line body needed" -- so refusing it leaves a CALL to nothing ("no callTarget for
@@ -199,7 +245,7 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
     // exempts always_inline. Every expansion's size counts toward the tally (genInlineBody).
     if (verdict && inlinePolicyOf(callable) == CallableInfo::InlinePolicy::HotOnly) {
         std::string why;
-        if (inlineGrowthExceeded(callable, InlineCostUnits::callsiteCost(argAddrOfLocal.size()), why)) {
+        if (inlineGrowthExceeded(callable, InlineCostUnits::callsiteCost(site.addrOfLocal.size()), why)) {
             INLINE_DEBUG_PRINT("[growth] in=%s callee=%s -> call (%s)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str(), why.c_str());
@@ -221,7 +267,8 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
 }
 
 bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
-                                const std::vector<bool>& argAddrOfLocal, size_t loopDepth) const {
+                                const InlineSiteArgs& site, size_t loopDepth) const {
+    const std::vector<bool>& argAddrOfLocal = site.addrOfLocal;
     const auto policy = inlinePolicyOf(callable);
     if (policy == CallableInfo::InlinePolicy::Never) {
         // The one Never that is not a verdict: eligible, but no body here to splice.
@@ -276,7 +323,12 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         // net shrink gets through there.
         // A body the auto-inline walk never estimated reports -1, which reads as UNKNOWN and
         // declines. Not "free": 0 is a real cost.
-        const int bodyCost = callable->inlineCost;
+        // The price of the body as THIS site's rule will emit it: outside any loop its own calls
+        // are decided by the outside-loop rule too, so it is priced that way (17).
+        const int depth = static_cast<int>(loopDepth);
+        const bool outsideLoop = depth == 0 && InlineCostUnits::outsideLoopRule();
+        const InlinePrice& price = callable->inlinePrice(outsideLoop);
+        const int bodyCost = price.cost;
         if (bodyCost < 0) {
             INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (cost UNKNOWN)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
@@ -286,8 +338,8 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
 
         // What SROA removes at THIS site, where the argument is a local's address.
         int sroaSaved = 0;
-        for (size_t i = 0; i < callable->inlineSroaCost.size() && i < argAddrOfLocal.size(); ++i)
-            if (argAddrOfLocal[i]) sroaSaved += callable->inlineSroaCost[i];
+        for (size_t i = 0; i < price.sroaCost.size() && i < argAddrOfLocal.size(); ++i)
+            if (argAddrOfLocal[i]) sroaSaved += price.sroaCost[i];
 
         // `inlineCallSites` is 0 when the census never counted this callable (an import, a
         // builtin), and 0 must read as unknown rather than as called-once -- granting the
@@ -300,41 +352,41 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         const int callsite = InlineCostUnits::callsiteCost(argAddrOfLocal.size());
         const int cost = bodyCost - sroaSaved - callsite - bonus;
 
-        const int threshold = InlineCostUnits::threshold(callable->inlineSingleBlock);
-        const int depth = static_cast<int>(loopDepth);
-        static const bool straightLine = kInlineStraightLine.asBool();
-        // gcc's limit for a callee not declared inline (want_inline_small_function_p): it
-        // inlines while the growth stays under max-inline-insns-auto, at any loop depth; its
-        // one refusal by frequency is a profile-COLD call, which a static nesting count
-        // cannot name. gcc counts instructions, the price is in InlineCostUnits.
-        // A RECURSIVE call is not one of these: gcc sends it to recursive_inlining, gated on
-        // depth and the recursive call's frequency, never to the small-function limit. Under
-        // that limit mutual_even_odd's `is_even` expands into itself copy after copy, burying
-        // the self tail call TRE turns into a loop (10.7 -> 66.7 us). Recursive here is
-        // what gcc's recursive_p means: a call back to the function being compiled, or to one
-        // already being expanded.
-        static const int autoMaxInsns = kInlineAutoMaxInsns.asInt();
+        const int threshold = InlineCostUnits::threshold(price.singleBlock);
+        // Outside a loop, gcc's small-function limit (InlineCostUnits::outsideLoopSmallGrowth),
+        // at any loop depth in gcc; its one refusal by frequency is a profile-COLD call, which a
+        // static nesting count cannot name. A RECURSIVE call is not one of these: under that
+        // limit mutual_even_odd's `is_even` expands into itself copy after copy, burying the
+        // self tail call TRE turns into a loop (10.7 -> 66.7 us). Recursive here is what gcc's
+        // recursive_p means: a call back to the function being compiled, or to one already
+        // being expanded.
         const bool recursive = callable == selfCallable_ || inlineDepthOf(callable) > 0;
-        const bool smallGrowth = autoMaxInsns > 0 && !recursive &&
-                                 cost < autoMaxInsns * InlineCostUnits::instr;
+        // gcc's two hints, each raising the small-function limit (outsideLoopSmallGrowthLimit).
+        const bool fastPath = callable->inlineFastPath != CallableInfo::FastPathShape::None;
+        const bool constantArg = site.anyConstant();
         const char* why;
         bool admit;
-        if (cost <= 0)                                { admit = true;  why = shrink ? "shrink" : "no cost"; }
-        else if (depth == 0 && !straightLine && smallGrowth) { admit = true; why = "small growth"; }
-        else if (depth == 0 && !straightLine)         { admit = false; why = "grows, not hot"; }
-        else if (cost < std::max(1, threshold))       { admit = true;  why = "under threshold"; }
-        else                                          { admit = false; why = "over threshold"; }
+        if (cost <= 0)                          { admit = true;  why = shrink ? "shrink" : "no cost"; }
+        else if (outsideLoop) {
+            admit = InlineCostUnits::outsideLoopSmallGrowth(cost, recursive, fastPath, constantArg);
+            why = admit ? "small growth" : "grows, not hot";
+        }
+        else if (cost < std::max(1, threshold)) { admit = true;  why = "under threshold"; }
+        else                                    { admit = false; why = "over threshold"; }
 
         // EVERY input and the verdict, at the one place the decision is made, so the price
         // can be checked. `in=` is the caller because the same callee is priced differently
         // at each of its sites.
         INLINE_DEBUG_PRINT(
-            "[price] in=%s callee=%s body=%d sroa=%d callsite=%d sites=%d depth=%d cost=%d "
-            "threshold=%d single=%d removable=%d shrink=%d -> %s (%s)\n",
+            "[price] in=%s callee=%s body=%d (%s price) sroa=%d callsite=%d sites=%d depth=%d cost=%d "
+            "threshold=%d single=%d removable=%d shrink=%d fastpath=%s const=%d limit=%d -> %s (%s)\n",
             currentFunc_ ? currentFunc_->name.c_str() : "<none>",
-            callable->name.c_str(), bodyCost, sroaSaved, callsite, callable->inlineCallSites,
-            depth, cost, threshold, callable->inlineSingleBlock ? 1 : 0,
+            callable->name.c_str(), bodyCost, outsideLoop ? "outside-loop" : "loop", sroaSaved, callsite,
+            callable->inlineCallSites,
+            depth, cost, threshold, price.singleBlock ? 1 : 0,
             callable->inlineBodyRemovable ? 1 : 0, shrink ? 1 : 0,
+            CallableInfo::fastPathShapeName(callable->inlineFastPath), constantArg ? 1 : 0,
+            InlineCostUnits::outsideLoopSmallGrowthLimit(fastPath, constantArg),
             admit ? "EXPAND" : "call", why);
         if (!admit) return false;
 
@@ -804,6 +856,8 @@ VReg IRGen::genInlineBody(const CallableInfo* callable,
     ctx.savedBlockNrvoName = blockNrvoName_;
     blockNrvoName_ = ISymbol();
     ctx.callerScopeCount = scopes_.size();
+    ctx.paramNames = &fd.paramNames;
+    ctx.argNodes = argNodes;
     inlineStack_.push_back(ctx);
 
     // Create a scope for inline body. Everything below it is the caller's, which is where an
@@ -1326,9 +1380,9 @@ VReg IRGen::emitCallOrInline(const CallableInfo* callable,
     // Inlinable callee: expand the body instead of emitting a CALL, so a
     // compiler-synthesized call site (container-for begin/end/neq/accessors)
     // inlines its own inlinable accessors exactly as a source-level call would.
-    std::vector<bool> addrOfLocal;
-    for (const InlineRegArg& a : srcArgs) addrOfLocal.push_back(a.addrOfLocal);
-    if (canExpandInline(callable, addrOfLocal)) {
+    InlineSiteArgs site = InlineSiteArgs::unknown(srcArgs.size());
+    for (size_t i = 0; i < srcArgs.size(); ++i) site.addrOfLocal[i] = srcArgs[i].addrOfLocal;
+    if (canExpandInline(callable, site)) {
         // size>8 struct return: the inline body NRVO-writes into the hidden
         // return slot, handed to beginInlineExpansion as the destination.
         const Dest dest = structRetSlot != NO_REG ? Dest{structRetSlot, callable->returnType()} : noDest();
@@ -4190,7 +4244,7 @@ VReg IRGen::genUserDefinedBinaryOp(const Node& expr, const Dest& dest, int32_t& 
     // Inline operator expansion
     {
         std::vector<const Node*> argPtrs = {binary.left.get(), binary.right.get()};
-        if (canExpandInline(binary.resolvedOp, argsAddrOfLocal(binary.resolvedOp, argPtrs)))
+        if (canExpandInline(binary.resolvedOp, siteArgsOf(binary.resolvedOp, argPtrs)))
             return genInlineExpansion(binary.resolvedOp, argPtrs, dest, owned);
     }
 
@@ -4995,7 +5049,7 @@ VReg IRGen::genUnary(const Node& expr, const Dest& dest, int32_t& owned) {
         // Inline operator expansion
         {
             std::vector<const Node*> argPtrs = {unary.operand.get()};
-            if (canExpandInline(unary.resolvedOp, argsAddrOfLocal(unary.resolvedOp, argPtrs)))
+            if (canExpandInline(unary.resolvedOp, siteArgsOf(unary.resolvedOp, argPtrs)))
                 return genInlineExpansion(unary.resolvedOp, argPtrs, dest, owned);
         }
 
@@ -5546,7 +5600,7 @@ VReg IRGen::genConstructorCall(const Node& expr, const Dest& dest, int32_t& owne
     {
         std::vector<const Node*> argPtrs;
         for (auto& a : call.args) argPtrs.push_back(a.get());
-        if (canExpandInline(ctor, argsAddrOfLocal(ctor, argPtrs)))
+        if (canExpandInline(ctor, siteArgsOf(ctor, argPtrs)))
             return genInlineExpansion(ctor, argPtrs, dest, owned);
     }
 
@@ -5707,8 +5761,7 @@ bool IRGen::tryGenIdentifierCall(const Node& expr, VReg& out, const Dest& dest, 
         }
         for (auto& a : call.args) argPtrs.push_back(a.get());
         if (&expr != treTailSelfCall_ &&
-            canExpandInline(call.resolvedCallable,
-                            argsAddrOfLocal(call.resolvedCallable, argPtrs))) {
+            canExpandInline(call.resolvedCallable, siteArgsOf(call.resolvedCallable, argPtrs))) {
             out = genInlineExpansion(call.resolvedCallable, argPtrs, dest, owned);
             return true;
         }
@@ -7742,7 +7795,7 @@ VReg IRGen::genIndex(const Node& expr, int32_t& owned) {
             for (const auto& idx : indexData.indices) {
                 argPtrs.push_back(idx.get());
             }
-            if (canExpandInline(resolved, argsAddrOfLocal(resolved, argPtrs)))
+            if (canExpandInline(resolved, siteArgsOf(resolved, argPtrs)))
                 return genInlineExpansion(resolved, argPtrs, noDest(), owned);   // an INDEX builds in none
         }
 

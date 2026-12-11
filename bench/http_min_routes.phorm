@@ -1,0 +1,101 @@
+// =============================================================================
+// http_min_routes.phorm -- the request handling of bench/http/phorm_min_server.phorm, as a module:
+// the Phorm side of bench/http/rust_servers/src/routes.rs, function for function (header_end,
+// handle_request, build_response), so the server and a request-path probe
+// (scripts/repro/http_route_probe.phorm, against routes.rs's route_bench) run the same code.
+// Here rather than in bench/http, which holds scripts and is not a module directory.
+//
+// Byte-identical responses to every other stack in http_compare: the same bodies, headers and
+// order, including the CORS header the Node and Rust servers set. Percent-decoding is omitted on
+// every stack alike.
+// =============================================================================
+
+import string;
+
+export const string HOME = "<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>";
+export const string USERS = "[\"alice\",\"bob\",\"charlie\"]";
+export const string QUIT_REPLY = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nquitting";
+
+// What one complete request asks for: a reply (how many bytes of the buffer the request took, and
+// whether to keep the connection), the quit request, or a request line without a target, which
+// ends the connection.
+export struct Handled {
+    string reply;
+    size_t consumed;
+    bool keep;
+    bool quit;
+    bool bad;
+}
+
+// The header block's end in `have`, or NPOS while it is incomplete. GET carries no body, so the
+// terminator ends the request.
+export function header_end(string_view have) -> size_t {
+    return find(have, "\r\n\r\n");
+}
+
+// One request, whose header block ends at `hdr_end` in `have`.
+export function handle_request(string_view have, size_t hdr_end) -> Handled {
+    Handled h;
+    string_view head = subview(have, 0, hdr_end);
+    // Request target is the second space-separated field of the request line.
+    size_t sp1 = find(head, " ");
+    if (sp1 == NPOS) { h.bad = true; return h; }
+    size_t sp2 = find(head, " ", sp1 + 1);
+    if (sp2 == NPOS) { h.bad = true; return h; }
+    string_view target = subview(head, sp1 + 1, sp2 - sp1 - 1);
+
+    // HTTP/1.1 defaults to keep-alive; header names are case-insensitive.
+    string head_lc = to_lower(head);
+    h.keep = find(head_lc, "connection: close") == NPOS;
+
+    if (target == string_view("/quit")) { h.quit = true; return h; }
+    h.reply = build_response(target, h.keep);
+    h.consumed = hdr_end + 4;
+    return h;
+}
+
+// The full response for a target, streamed into one string reserved up front, as Rust's server
+// writes into an exact-capacity Vec: no body, content-type or connection string of its own, and
+// no growth.
+export function build_response(string_view target, bool keep) -> string {
+    size_t q = find(target, "?");
+    string_view path = target;
+    string_view query = "";
+    if (q != NPOS) {
+        path = subview(target, 0, q);
+        query = subview(target, q + 1, len(target) - q - 1);
+    }
+
+    const bool hello = path == string_view("/hello");
+    string_view name = "World";
+    const char* ctype = "text/html";
+    size_t body_len = len(HOME);
+    if (hello) {
+        size_t np = find(query, "name=");
+        if (np != NPOS) {
+            size_t vs = np + 5;
+            size_t amp = find(query, "&", vs);
+            if (amp == NPOS) { amp = len(query); }
+            if (amp > vs) { name = subview(query, vs, amp - vs); }
+        }
+        ctype =@ "text/plain";
+        body_len = len(name) + 8;   // "Hello, " + name + "!"
+    } else if (path == string_view("/api/users")) {
+        ctype =@ "application/json";
+        body_len = len(USERS);
+    }
+
+    string r;
+    reserve(r, 160 + body_len);   // the header block is under 160 bytes
+    r << "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: " << ctype
+      << "\r\nContent-Length: " << body_len << "\r\nConnection: " << (keep ? "keep-alive" : "close")
+      << "\r\n\r\n";
+    if (hello) {
+        r << "Hello, " << name << '!';
+    } else if (path == string_view("/api/users")) {
+        r << USERS;
+    } else {
+        r << HOME;
+    }
+    return r;
+}

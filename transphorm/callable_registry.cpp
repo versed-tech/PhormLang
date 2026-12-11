@@ -34,6 +34,8 @@
 #include <mutex>
 #include <stdexcept>
 
+extern Flag kInlineHintPercent;
+
 // Extern / FFI calls marshal through the self-emitted stub
 // (JitCompiler::generateMarshalStub).
 
@@ -180,6 +182,52 @@ ISymbol qualifiedCallName(const CallableInfo* ci) {
 int InlineCostUnits::threshold(bool singleBlock) {
     static const int base = kInlineThreshold.asInt();
     return base + (singleBlock ? base * singleBlockBonusPercent / 100 : 0);
+}
+
+const char* CallableInfo::fastPathShapeName(FastPathShape s) {
+    switch (s) {
+        case FastPathShape::None:    return "none";
+        case FastPathShape::Guarded: return "guarded";
+        case FastPathShape::Wrapper: return "wrapper";
+    }
+    throw std::logic_error("fastPathShapeName: unknown FastPathShape");
+}
+
+bool InlineCostUnits::outsideLoopRule() {
+    static const bool straightLine = kInlineStraightLine.asBool();
+    return !straightLine;
+}
+
+// gcc's limit for a callee not declared inline (want_inline_small_function_p): it inlines while
+// the growth stays under max-inline-insns-auto; gcc counts instructions, the price is in these
+// units. A RECURSIVE call is not one of these: gcc sends it to recursive_inlining, never to the
+// small-function limit.
+//
+// Raised by HINTS as gcc's inline_insns_auto raises it: by inline-heuristics-hint-percent for one,
+// by its square for two (2x and 4x at the default 200). Here the first is the fast-path shape
+// (CallableInfo::inlineFastPath: a guard, a short common path, the rare path one call), the second
+// a constant argument at the site -- the analog of gcc's builtin_constant_p hint, since a literal
+// is what makes the body's strlen fold and its memcpy a MEM_COPY once it is expanded. The second
+// applies only with the first: a constant argument to any other callee is not this rule
+// (auto_inline_improvements.md 18.14).
+int InlineCostUnits::outsideLoopSmallGrowthLimit(bool fastPath, bool constantArg) {
+    static const int autoMaxInsns = kInlineAutoMaxInsns.asInt();
+    static const int64_t hintPercent = kInlineHintPercent.asInt();
+    const int64_t base = autoMaxInsns > 0 ? int64_t(autoMaxInsns) * instr : 0;
+    if (!fastPath) return static_cast<int>(base);
+    if (!constantArg) return static_cast<int>(base * hintPercent / 100);
+    // The percentage squared is a scale in units of 1/10000. gcc divides it by 100 (spd * spd,
+    // capped at 1000000, then / 100), which at the default 200 is 400x -- no limit at all; the
+    // square of a 2x hint is 4x.
+    return static_cast<int>(base * std::min<int64_t>(hintPercent * hintPercent, 1000000) / 10000);
+}
+
+bool InlineCostUnits::outsideLoopSmallGrowth(int cost, bool recursive, bool fastPath, bool constantArg) {
+    return !recursive && cost < outsideLoopSmallGrowthLimit(fastPath, constantArg);
+}
+
+bool InlineCostUnits::outsideLoopAdmits(int cost, bool recursive, bool fastPath, bool constantArg) {
+    return cost <= 0 || outsideLoopSmallGrowth(cost, recursive, fastPath, constantArg);
 }
 
 CallableRegistry::~CallableRegistry() {

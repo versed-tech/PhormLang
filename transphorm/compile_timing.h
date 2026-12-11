@@ -56,6 +56,9 @@ struct JobRecord {
     // FrontEnd/Main sub-phases (0 elsewhere). parse+typecheck+irgen are DISJOINT
     // self times and sum to the job's exclusiveNs; comptime is a labelled subset.
     uint64_t parseNs = 0, typeCheckNs = 0, irGenNs = 0, comptimeNs = 0;
+    // FrontEnd only: the inline decisions' share of typeCheckNs (BodyPhase::InlineDecide), so a
+    // critical path can say how much of its front ends the inline price is.
+    uint64_t inlineDecideNs = 0;
 
     // Backend only, and only on the per-pass-timed path: THIS ONE FUNCTION's
     // CFG_PASS_TIME breakdown, pass name -> inclusive ns.
@@ -262,9 +265,20 @@ BodyAgg collectBodyAgg();
 // the diffuse "body other" bucket can be read as volume x per-op cost rather than a hidden hot spot.
 // checkExpr/checkStmt = AST-node visits; lookup = identifier/variable scope-stack resolutions (each
 // walks innermost..outermost). Atomic -- runs on many FE workers.
-enum class BodyCounter { CheckExpr, CheckStmt, Lookup };
-struct BodyCounts { uint64_t checkExpr, checkStmt, lookup; };
+// The inline price estimator's work: InlineWalk = a body priced (estimateInlineCost),
+// InlineInPlace = a callee body walked in place inside one, InlineStmt = statements walked by
+// either (loops' dry runs included), of which InlineStmtInPlace inside a callee walked in place
+// and InlineStmtDry in a loop's dry run.
+enum class BodyCounter { CheckExpr, CheckStmt, Lookup, InlineWalk, InlineInPlace, InlineStmt,
+                         InlineStmtInPlace, InlineStmtDry };
+struct BodyCounts {
+    uint64_t checkExpr, checkStmt, lookup, inlineWalk, inlineInPlace, inlineStmt, inlineStmtInPlace,
+        inlineStmtDry;
+};
 void bumpBodyCounter(BodyCounter c);
+// Adds `n` at once: a caller that counts locally pays one shared add per batch, not one per event
+// (the front ends run on several threads, and per-event adds contend on the same line).
+void bumpBodyCounterBy(BodyCounter c, uint64_t n);
 BodyCounts collectBodyCounts();
 class BodyScope {
     BodyPhase phase_;

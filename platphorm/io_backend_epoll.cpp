@@ -135,6 +135,16 @@ static void adoptFd(int fd) {
     s.registered = false;
 }
 
+// A socket an accept produced, made ready to serve: TCP_NODELAY (a small reply would otherwise
+// wait for the peer's ACK under Nagle) and adopted as the backend's. Every accept path's, sync,
+// actor and io_*_async alike.
+static int acceptedSocket(int client) {
+    int nodelay = 1;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    adoptFd(client);
+    return client;
+}
+
 // A successful op on an fd others still wait on, in its direction: the edge that woke this one
 // may have readied more than it took (two connections, one edge), and edge-triggered readiness
 // does not say so again. The next waiter is woken to try (Go's baton).
@@ -189,11 +199,8 @@ static IoCompletion performEpollOp(const EpollOp& op, int& lastError) {
                 c.result.errorCode = errno;
                 lastError = errno;
             } else {
-                int nodelay = 1;
-                setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-                adoptFd(client);
                 c.result.success = true;
-                c.result.acceptedSocket = static_cast<SocketHandle>(client);
+                c.result.acceptedSocket = static_cast<SocketHandle>(acceptedSocket(client));
             }
             break;
         }
@@ -487,10 +494,7 @@ ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64
                 r = -static_cast<int64_t>(errno);
                 break;
             }
-            int nodelay = 1;
-            setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            adoptFd(client);
-            r = client;
+            r = acceptedSocket(client);
             break;
         }
         case ActorIoKind::Connect: {
@@ -697,10 +701,7 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
     const int fd = static_cast<int>(listenSocket);
     for (;;) {
         int clientFd = accept(fd, nullptr, nullptr);
-        if (clientFd >= 0) {
-            adoptFd(clientFd);
-            return static_cast<SocketHandle>(clientFd);
-        }
+        if (clientFd >= 0) return static_cast<SocketHandle>(acceptedSocket(clientFd));
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (waitFdReady(fd, POLLIN)) continue;
         }

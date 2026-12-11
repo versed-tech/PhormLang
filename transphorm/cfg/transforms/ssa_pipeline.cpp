@@ -2706,8 +2706,10 @@ void amMatchIndex(VReg v, int scale, AddrMode& am, const SsaDefUse& du,
 static constexpr int64_t kFlatReductionCostSeed = 100;
 
 // The set-suspend bracket drop elaboration placed around the suspend call at instrs[i] in an
-// actor body: `__actor_set_suspend(N >= 0, frame)` the last call before it and (-1, frame) the
-// first after (insertSetSuspendCalls). A pass that moves, drops or folds a preemption check
+// actor body: `__actor_set_suspend(N >= 0, frame)` the last call before it and (R, frame) the
+// first after, R its resume checkpoint, or -1 in a body without crash checkpoints
+// (insertSetSuspendCalls). Folded, the op's cold path restores the id from before the check
+// (phorm_actor_preempt_cold), which covers the same slots as R: a check defines nothing. A pass that moves, drops or folds a preemption check
 // carries its bracket with it -- left behind, a bracket costs two calls a turn and the check
 // suspends with no id recorded. `constantOf(r, &v)` answers a register's constant def.
 struct SuspendBracket {
@@ -2730,7 +2732,7 @@ SuspendBracket suspendBracketAt(const std::vector<Instruction>& instrs, size_t i
     while (post + 1 < instrs.size() && instrs[post + 1].op != OpRegistry::CALL) ++post;
     int64_t preId = -1, postId = 0;
     if (pre > 0 && post + 1 < instrs.size() && sets(instrs[pre - 1], &preId) && preId >= 0 &&
-        sets(instrs[post + 1], &postId) && postId == -1) {
+        sets(instrs[post + 1], &postId) && postId != preId) {
         b.pre = pre - 1;
         b.post = post + 1;
         b.id = static_cast<int32_t>(preId);

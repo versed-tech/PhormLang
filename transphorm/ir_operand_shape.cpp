@@ -237,7 +237,8 @@ OperandShape operandShape(Op op) {
         // the emitter synthesizes the trailing imm8 from rs3 via
         // kMaskInImm4.
         case Op::VBLENDVPS_RR:
-        case Op::VBLENDVPD_RR: {
+        case Op::VBLENDVPD_RR:
+        case Op::VPBLENDVB_RR: {
             OperandShape s;
             s.rd = def(X); s.rs1 = use(X); s.rs2 = use(X); s.rs3 = use(X);
             s.size = true;
@@ -674,7 +675,8 @@ OperandShape operandShape(Op op) {
         case Op::VPMAXSD_RR: case Op::VPMINSD_RR: case Op::VPMAXUD_RR: case Op::VPMINUD_RR:
         case Op::VPMAXSQ_RR: case Op::VPMINSQ_RR: case Op::VPMAXUQ_RR: case Op::VPMINUQ_RR:
         // The selects by a k register (always masked: the mask slot is InstrCore::mask).
-        case Op::VBLENDMPD_RR: case Op::VBLENDMPS_RR: case Op::VPBLENDMQ_RR: case Op::VPBLENDMD_RR: {
+        case Op::VBLENDMPD_RR: case Op::VBLENDMPS_RR: case Op::VPBLENDMQ_RR: case Op::VPBLENDMD_RR:
+        case Op::VPBLENDMB_RR: {
             auto s = rdRs1Rs2(X, X, X, true);
             s.size = true;
             return s;

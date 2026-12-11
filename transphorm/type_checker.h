@@ -2,6 +2,7 @@
 
 #include <transphorm/ast.h>  // includes callable_registry.h
 #include <transphorm/borrow_infer.h>   // BorrowBody (held by value)
+#include <transphorm/callable_registry.h>   // InlinePrice (held by value)
 #include <transphorm/comptime_arena.h>
 #include <transphorm/comptime_cond.h>   // VisibleModulesFn
 #include <transphorm/diagnostic.h>
@@ -505,11 +506,9 @@ public:
         // Call boundaries that SURVIVE expanding this body -- a benefit input to the
         // per-callsite price, not a gate. See CallableInfo::inlineSurvivingCalls.
         int survivingCalls = 0;
-        // The price's cost facts, in LLVM units. See estimateInlineCost.
-        int cost = -1;
-        std::vector<int> sroaByParam;
-        std::vector<bool> sroaOffByParam;
-        bool singleBlock = false;
+        // The prices at a loop site and outside any loop. See estimateInlineCost.
+        InlinePrice atLoop;
+        InlinePrice outsideLoop;
         // Can the out-of-line body be DELETED once every call site expands? Only if
         // nothing outside this module can reach it. See
         // CallableInfo::inlineBodyRemovable.
@@ -517,6 +516,8 @@ public:
         // Can an importing program resolve every callee this body names? See
         // CallableInfo::inlineCalleesVisible.
         bool calleesVisible = false;
+        // See CallableInfo::inlineFastPath.
+        CallableInfo::FastPathShape fastPath = CallableInfo::FastPathShape::None;
     };
     // `askVisibility`: fill `facts.calleesVisible`. Only the OWNER's check of a concrete
     // function can answer it -- the question is about this module's export set -- and only
@@ -633,6 +634,8 @@ public:
     // member is measured first.
     std::unordered_map<const CallableInfo*, bool> inlineCycle_;
     void measureInlineFacts(const Node& fn);
+    // An exported hot-only body's private callees, declared to importers so the body travels.
+    void declareReachableFromTransport(const Node& fn, InlineSizeFacts& facts);
     void measureInlineFactsBottomUp();
     bool inInlineCycle(const CallableInfo* callee) const;
     bool settledInline(const CallableInfo* callee) const;
@@ -745,6 +748,30 @@ public:
         std::vector<bool> sroaOffByParam; // parameter i's address escapes or is indexed
                                           // variably: SROA is off for whatever is passed there
         bool singleBlock = true;          // no conditional control flow
+        // Set by the loop-site walk: a call outside the body's loops that the outside-loop rule
+        // decides otherwise, or whose callee is priced otherwise outside loops, so the body's
+        // outside-loop price needs its own walk.
+        bool outsideLoopDiffers = false;
+        // Set by the loop-site walk: the most the outside-loop price can be below `cost` -- per
+        // call outside the body's loops, what the outside-loop rule charges less (a call where
+        // the loop rule walks a body, a callee's smaller outside-loop price). A call left
+        // standing only raises a price (it forgets memory, it turns SROA off through its
+        // arguments), so `cost - outsideLoopSavings` bounds the outside-loop price from below.
+        int outsideLoopSavings = 0;
+        // Statements the walk visited, the body's own and those of callees walked in place
+        // (loops' dry runs included): its work, for inline-cost-timings.
+        int stmtsWalked = 0;
+        // The known-memory list's largest size, and the entries loads and stores scanned in it,
+        // and the entries the state copies at joins and exits copied (inline-cost-timings).
+        int knownMax = 0;
+        long long knownScanned = 0;
+        long long stateCopied = 0;
+        // The known list when the walk ends: SSA entries (a local's fields) and memory ones.
+        int knownSsaEnd = 0;
+        int knownMemEnd = 0;
+        // The walk stopped once `cost` passed the most any site could admit (estimateInlineCost's
+        // `stopAt`): the price is a lower bound, over every threshold.
+        bool stopped = false;
     };
     // What the estimate reads of a declaration: an ordinary function's, an actor's or a
     // coroutine's, so one estimator prices all three.
@@ -755,11 +782,16 @@ public:
         const Node* body;
     };
     static CostedDecl costedDecl(const FunctionDeclData& fd);
-    void estimateInlineCost(const CostedDecl& decl, bool expandInlinable,
+    // `outsideLoop`: price the body as a site outside any loop emits it (its own calls outside
+    // its loops decided by the outside-loop rule), else as a loop site emits it.
+    // `stopAt`: stop the walk once the cost (without SROA credit) reaches it, as LLVM's
+    // shouldStop does; INT_MAX prices in full.
+    void estimateInlineCost(const CostedDecl& decl, bool expandInlinable, bool outsideLoop, int stopAt,
                             InlineCostEstimate& e) const;
     // gcc's self_size: the body's size before anything is inlined into it (stampSelfCost's).
     int selfCostOf(const CostedDecl& decl) const;
     void analyzeForInline(const Node& node, InlineAnalysis& result) const;
+    CallableInfo::FastPathShape fastPathShapeOf(const Node& body, const InlineAnalysis& result) const;
     // The verdicts shouldAutoInline's shape phase hands back.
     struct InlineShape {
         bool gatesExceptLoopAndSize{};

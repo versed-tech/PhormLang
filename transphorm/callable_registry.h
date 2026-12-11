@@ -190,6 +190,32 @@ struct InlineCostUnits {
     }
     // inline-threshold, plus the single-block bonus for a body with no conditional branch.
     static int threshold(bool singleBlock);
+    // Whether a site outside any loop has its own rule: gcc's, below (inline-straight-line off).
+    // With the flag on it is priced against the threshold as a loop site is.
+    static bool outsideLoopRule();
+    // The rule at a site outside any loop (decision 15, relaxed by inline-auto-max-insns): no
+    // cost, or growth under the small-function limit for a call that is not recursive. IRGen's
+    // site price and the estimator's nested sites both decide by it, so a body is priced as the
+    // site's own rule will emit it (auto_inline_improvements.md 17).
+    // `fastPath`: the callee has the fast-path shape; `constantArg`: the site passes a constant.
+    // Each raises the limit as one of gcc's hints does (outsideLoopSmallGrowthLimit).
+    static bool outsideLoopAdmits(int cost, bool recursive, bool fastPath, bool constantArg);
+    static bool outsideLoopSmallGrowth(int cost, bool recursive, bool fastPath, bool constantArg);
+    // The cost below which outsideLoopSmallGrowth admits (0: only a cost of zero or less).
+    static int outsideLoopSmallGrowthLimit(bool fastPath, bool constantArg);
+};
+
+// One inline price of a body (TypeChecker::estimateInlineCost), in InlineCostUnits. Cost -1 =
+// never estimated, read as unknown; 0 is a real cost. sroaCost[i]: the part of the cost that is
+// loads/stores through parameter i, free where a call site passes &local. sroaOff[i]: parameter
+// i disables SROA (it escapes, or is indexed variably), so once the body is inlined, SROA is off
+// for the caller's value passed there too. singleBlock: no conditional control flow, which earns
+// LLVM's single-block bonus.
+struct InlinePrice {
+    int cost = -1;
+    std::vector<int> sroaCost;
+    std::vector<bool> sroaOff;
+    bool singleBlock = false;
 };
 
 struct CallableInfo {
@@ -331,22 +357,28 @@ struct CallableInfo {
     // as unknown, never as "called once" -- reading it as one would expand every imported body
     // at every site on the strength of a field nobody filled in.
     int inlineSurvivingCalls = 0;
+    // The fast-path shape (auto_inline_improvements.md 18.12): a guard and a short common path,
+    // the rare path ONE call in return position (`append` over `_append_slow`), or a wrapper
+    // returning a call to such a body (`append_cstr`). Labelled, not yet acted on.
+    enum class FastPathShape : uint8_t { None, Guarded, Wrapper };
+    static const char* fastPathShapeName(FastPathShape s);
+    FastPathShape inlineFastPath = FastPathShape::None;
     int inlineCallSites = 0;
-    // The inline price's cost facts, in LLVM units (TypeChecker::estimateInlineCost). Cost -1 =
-    // never estimated, read as unknown; 0 is a real cost. SroaCost[i]: the part of the cost
-    // that is loads/stores through parameter i, free where a call site passes &local.
-    // SingleBlock: no conditional control flow, which earns LLVM's single-block bonus.
-    // SroaOff[i]: parameter i disables SROA (it escapes, or is indexed variably), so once
-    // the body is inlined, SROA is off for the caller's value passed there too.
-    int inlineCost = -1;
+    // The body's inline price as it is emitted at a site inside a loop (its own calls decided
+    // by the loop rule), and at a site outside any loop (calls outside its own loops decided by
+    // the outside-loop rule, InlineCostUnits::outsideLoopAdmits). The two differ only where a
+    // call in the body is expanded under one rule and not the other; the estimator walks the
+    // body a second time only then. auto_inline_improvements.md 17.
+    InlinePrice inlineAtLoop;
+    InlinePrice inlineOutsideLoop;
+    const InlinePrice& inlinePrice(bool outsideLoop) const {
+        return outsideLoop ? inlineOutsideLoop : inlineAtLoop;
+    }
     // The body's own size in the same LLVM units, for EVERY function with a body -- main and
     // constructors included, which the price never estimates. The inliner's growth limit
     // reads it on both sides of an edge (gcc's ipa size summary `self_size`). -1 = no body
     // estimated.
     int selfCost = -1;
-    std::vector<int> inlineSroaCost;
-    std::vector<bool> inlineSroaOff;
-    bool inlineSingleBlock = false;
 
     // Can the out-of-line body be DELETED once every call site has expanded? Only when
     // nothing outside this module can reach it, i.e. the name is not exported.

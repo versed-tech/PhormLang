@@ -1003,12 +1003,8 @@ function main() -> int {
     return len(s) == 3 ? 0 : 1;
 }
 )";
-    auto result = Runtime().run(Strng(src), g_testOptLevel);
-    REQUIRE(result.has_value());
-    CHECK(*result == 0);
-
     Runtime rt;
-    IR* ir = generateTestIR(rt, src);
+    IR* ir = runZeroThenIR(rt, src);
     REQUIRE(ir);
     CHECK(countCalls(*ir, ISYM("string.append$char*@string*@char*")) == 0);
     CHECK(countCalls(*ir, ISYM("string.to_string@const char*")) == 0);   // no temporary built

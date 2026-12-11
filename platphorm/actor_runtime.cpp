@@ -3752,12 +3752,16 @@ extern "C" void phorm_actor_sleep_ms(int64_t ms) {
 extern "C" void phorm_actor_check_preempt(int32_t cost) { phorm_actor_preempt_slow(cost); }
 
 // Recorded before the slow path, not only before a preemption: a stack overflow there ends the
-// actor, and its frame destructor drops the live set of the suspend id it finds.
+// actor, and its frame destructor drops the live set of the suspend id it finds. After it, the id
+// from before the check comes back -- what a check that does not preempt leaves -- not -1: an
+// actor preempted here that dies before its next checkpoint still drops what it owns.
 extern "C" void phorm_actor_preempt_cold(int64_t suspendId, void* frame) {
     const bool bracket = suspendId >= 0;
+    const ActorState* before = g_currentActorState;
+    const int32_t priorId = before ? before->currentSuspendId : -1;
     if (bracket) phorm_actor_set_suspend(static_cast<int32_t>(suspendId), frame);
     phorm_actor_preempt_slow(0);
-    if (bracket) phorm_actor_set_suspend(-1, frame);
+    if (bracket) phorm_actor_set_suspend(priorId, frame);
 }
 
 // A preemption check's work beyond its fast path: charge `cost` to the budget slot (0 when the

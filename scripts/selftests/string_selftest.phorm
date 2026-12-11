@@ -356,6 +356,24 @@ function main() -> int {
     append(&viaShift, cs);
     fails += eq_s("a const char* through << and append", viaShift, "f64f64");
     fails += eq_s("to_string of a const char*", to_string(cs), "f64");
+    // Integers, each width at its edges: a digit loop, with i64's least value, whose magnitude
+    // no i64 holds.
+    fails += eq_s("to_string int 0", to_string(0), "0");
+    fails += eq_s("to_string int 7", to_string(7), "7");
+    fails += eq_s("to_string int -7", to_string(-7), "-7");
+    fails += eq_s("to_string int 10", to_string(10), "10");
+    fails += eq_s("to_string int max", to_string(2147483647), "2147483647");
+    fails += eq_s("to_string int min", to_string(-2147483647 - 1), "-2147483648");
+    const i64 i64max = 9223372036854775807;
+    const i64 i64min = -9223372036854775807 - 1;
+    fails += eq_s("to_string i64 max", to_string(i64max), "9223372036854775807");
+    fails += eq_s("to_string i64 min", to_string(i64min), "-9223372036854775808");
+    fails += eq_s("to_string i64 -1", to_string(i64(-1)), "-1");
+    fails += eq_s("to_string size_t 0", to_string(size_t(0)), "0");
+    fails += eq_s("to_string size_t 1000", to_string(size_t(1000)), "1000");
+    fails += eq_s("to_string u64 max", to_string(u64(0) - u64(1)), "18446744073709551615");
+    fails += eq_s("to_string u32 max", to_string(u32(4294967295)), "4294967295");
+    fails += eq_s("an integer through <<", `[{size_t(140)}|{-3}]`, "[140|-3]");
     string eqs = "f64";
     fails += ok("a string equals a const char*", eqs == cs && !(eqs != cs));
     fails += eq_z("find of a const char*", find(eqs, cs), 0);
@@ -427,6 +445,26 @@ function main() -> int {
     append(&grown, "0123456789abcdefghij", 20);
     fails += ok("past the inline size it moves to the heap", !is_sso(grown));
     fails += eq_s("with every byte", grown, "0123456789abcdefghij");
+
+    // A string appended to ITSELF, where the append grows it: the source is the buffer the growth
+    // replaces (inline storage overwritten by the heap pointer, or a heap block reallocated), as
+    // C++'s s.append(s) / s.append(s.data(), n) must handle.
+    string selfInline = "abcdefgh";
+    append(&selfInline, data(selfInline), len(selfInline));
+    fails += eq_s("an inline string's own bytes, appended as a char*", selfInline, "abcdefghabcdefgh");
+    string selfHeap = "0123456789abcdefghijklmnopqrstuv";
+    shrink_to_fit(&selfHeap);
+    append(&selfHeap, data(selfHeap), len(selfHeap));
+    fails += eq_s("a full heap string's own bytes, appended as a char*", selfHeap,
+                  "0123456789abcdefghijklmnopqrstuv0123456789abcdefghijklmnopqrstuv");
+    string selfString = "abcdefgh";
+    selfString << selfString;
+    fails += eq_s("a string << itself", selfString, "abcdefghabcdefgh");
+    string selfView = "0123456789abcdefghijklmnopqrstuv";
+    shrink_to_fit(&selfView);
+    append(&selfView, view(selfView));
+    fails += eq_s("a heap string's own view appended", selfView,
+                  "0123456789abcdefghijklmnopqrstuv0123456789abcdefghijklmnopqrstuv");
 
     // A backtick string takes the escapes a "..." string does: \x, \u{...} (its brace is part of
     // the escape, not an interpolation), \{ and \} beside {{ and }}.

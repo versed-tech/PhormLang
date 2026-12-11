@@ -27,7 +27,6 @@ const u64 _HASH_P1   = 0xE7037ED1A0B428DB;
 #from "msvcrt" {
     extern function _snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
     extern function _snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
-    extern function _snprintf(char* buf, size_t n, char* fmt, i64 val, ...) -> int as _snprintf_i64;
     extern function _snprintf(char* buf, size_t n, char* fmt, double val, ...) -> int as _snprintf_double;
 }
 #else
@@ -38,7 +37,6 @@ const u64 _HASH_P1   = 0xE7037ED1A0B428DB;
     extern function strtod(const char* str, const char** endptr) -> double as _c_strtod;
     extern function snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
     extern function snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
-    extern function snprintf(char* buf, size_t n, char* fmt, i64 val, ...) -> int as _snprintf_i64;
     extern function snprintf(char* buf, size_t n, char* fmt, double val, ...) -> int as _snprintf_double;
 }
 #endif
@@ -458,31 +456,44 @@ export function from_char(char c, size_t count) -> string {
 // `+=` / `<<` operators be one-liners (`return append(s, x);`) and lets a
 // caller chain via UFCS: `s.append(a).append(b)`. `<<` is the left-associative
 // operator surface that chains in one expression (`s << a << b`); see below.
+// Through the fast-path append below, which also handles `other` being `*s` itself.
 export function append(string* s, const string other) -> string* {
-    size_t slen = len(*s);
-    size_t olen = len(other);
-    if (olen == 0) { return s; }
-    ensure_capacity(s, slen + olen);
-    memcpy(u8*(data(*s) +@ slen), u8*(data(other)), olen);
-    set_len(s, slen + olen);
-    return s;
+    return append(s, data(other), len(other));
 }
 
+// The length, then the general append: small enough to expand where it is called, so a literal's
+// strlen folds to a constant there (libcall-simplify), as libstdc++'s append(const char*).
 export function append_cstr(string* s, const char* src) -> string* {
-    size_t slen = len(*s);
-    size_t olen = _c_strlen(src);
-    if (olen == 0) { return s; }
-    ensure_capacity(s, slen + olen);
-    memcpy(u8*(data(*s) +@ slen), u8*(src), olen);
-    set_len(s, slen + olen);
-    return s;
+    return append(s, src, _c_strlen(src));
 }
 
+// The common case first, as Rust's Vec::extend_from_slice: a heap string with room takes a copy,
+// its new size and the NUL; the inline form, growth and the empty string are _append_slow.
 export function append(string* s, const char* src, size_t n) -> string* {
+    if ((s.info & STRING_IS_SSO) == 0 && s.data.heap.ptr !=@ null) {
+        const size_t slen = len(s.data.heap);
+        if (slen + n + 1 <= capacity(s.data.heap)) {
+            memcpy(u8*(s.data.heap.ptr +@ slen), u8*(src), n);
+            _set_size(s.data.heap, slen + n);
+            *(s.data.heap.ptr +@ (slen + n)) = 0;
+            return s;
+        }
+    }
+    return _append_slow(s, src, n);
+}
+
+function _append_slow(string* s, const char* src, size_t n) -> string* {
     if (n == 0) { return s; }
     size_t slen = len(*s);
+    // A source inside `s` itself (s.append(s)) lives in the storage the growth replaces -- the
+    // inline bytes the heap pointer overwrites, or a reallocated block -- so it is re-read at the
+    // same offset of the grown buffer. One unsigned compare also rejects a source below it.
+    const size_t off = size_t(src -@ data(*s));
+    const bool inside = off < slen;
     ensure_capacity(s, slen + n);
-    memcpy(u8*(data(*s) +@ slen), u8*(src), n);
+    const char* from = src;
+    if (inside) { from =@ data(*s) +@ off; }
+    memcpy(u8*(data(*s) +@ slen), u8*(from), n);
     set_len(s, slen + n);
     return s;
 }
@@ -1634,12 +1645,7 @@ export function to_string(string_view sv) -> string {
 }
 
 export function append(string* s, string_view sv) -> string* {
-    size_t slen = len(*s);
-    if (sv.length == 0) { return s; }
-    ensure_capacity(s, slen + sv.length);
-    memcpy(u8*(data(*s) +@ slen), u8*(sv.ptr), sv.length);
-    set_len(s, slen + sv.length);
-    return s;
+    return append(s, sv.ptr, sv.length);
 }
 
 export function view(const string s) -> string_view {
@@ -1658,22 +1664,31 @@ export function hash(string_view sv) -> size_t {
 
 // =============================================================================
 // to_string — Convert primitive types to string
-// Uses snprintf via FFI for formatting
+// Integers by a digit loop; floating point through snprintf via FFI.
 // =============================================================================
 
-export function to_string(int val) -> string {
-    char<32> buf;
-    int n = _snprintf_int(begin(buf), 32, "%d", val);
-    return string(begin(buf), n);
+// `val`'s decimal digits written backward into buf, ending before `end`; returns where they
+// start. A u64 has at most 20 digits. A libc `snprintf("%llu")` per number parsed its format
+// string every time: an HTTP response's Content-Length made it a per-request cost.
+function _decimal_into(char* buf, size_t end, u64 val) -> size_t {
+    size_t at = end;
+    while (true) {
+        --at;
+        buf[at] = char('0' + val % 10);
+        val /= 10;
+        if (val == 0) { return at; }
+    }
 }
+
+export function to_string(int val) -> string { return to_string(i64(val)); }
 
 // Every unsigned width prints through here. Each needs its own overload: without one, u64
 // would bind the SIGNED i64 overload below and u32 the int one, so both would print negative
 // at their top bit (`u64 x = u64(0) - u64(1)` gives -1).
 function _to_string_unsigned(size_t val) -> string {
-    char<32> buf;
-    int n = _snprintf_uint(begin(buf), 32, "%llu", val);
-    return string(begin(buf), n);
+    char<20> buf;
+    const size_t at = _decimal_into(begin(buf), 20, val);
+    return string(begin(buf) +@ at, 20 - at);
 }
 
 export function to_string(size_t val) -> string { return _to_string_unsigned(val); }
@@ -1685,9 +1700,13 @@ export function to_string(u32 val) -> string { return _to_string_unsigned(val); 
 // `i64 y = i64(-5); print(`{y}`)` gives 18446744073709551611. Narrower signed
 // types widen to `int` and take the %d overload.
 export function to_string(i64 val) -> string {
-    char<32> buf;
-    int n = _snprintf_i64(begin(buf), 32, "%lld", val);
-    return string(begin(buf), n);
+    if (val >= 0) { return _to_string_unsigned(val); }
+    // The magnitude in u64: -INT64_MIN does not fit an i64.
+    char<21> buf;
+    size_t at = _decimal_into(begin(buf), 21, u64(0) - u64(val));
+    --at;
+    buf[at] = '-';
+    return string(begin(buf) +@ at, 21 - at);
 }
 
 // `%g`-family formatting, the same on every platform. msvcrt prints a three-digit exponent

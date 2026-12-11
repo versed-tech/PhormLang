@@ -219,6 +219,10 @@ void requireTypeChecks(std::initializer_list<const char*> bodies, const char* pr
 // Compile `source` to un-pipelined IR on `rt` at the suite's opt level. The IR is owned by `rt`.
 [[nodiscard]] IR* generateTestIR(Runtime& rt, const char* source);
 
+// `source` runs (on its own Runtime) and returns 0 -- REQUIREd -- then its IR, generated on `irRt`,
+// which owns it: a decision a test reads from the IR, on a program shown to compute the right answer.
+[[nodiscard]] IR* runZeroThenIR(Runtime& irRt, const char* source);
+
 // REQUIREs `ir` (from generateTestIR), runs the optimization pipeline on it at the suite's
 // opt level, and REQUIREs its main function.
 void runTestPipeline(Runtime& rt, IR* ir);

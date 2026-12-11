@@ -2693,6 +2693,10 @@ public:
         // the pop: NRVO names are matched BY NAME, and the inlined body's locals are not
         // the block's however they are spelled.
         ISymbol savedBlockNrvoName;
+        // The caller's argument nodes, by the callee's parameter names (null for an expansion
+        // given evaluated arguments only): what a parameter stands for at a site inside the body.
+        const std::vector<ISymbol>* paramNames = nullptr;
+        const std::vector<const Node*>* argNodes = nullptr;
     };
     std::vector<InlineContext> inlineStack_;
     int inlineCounter_ = 0;
@@ -2788,14 +2792,23 @@ public:
     // residual call gcc keeps gets emitted. An EXPLICIT `#inline` is different
     // -- a directive asking for something impossible stays a hard error, thrown
     // in beginInlineExpansion.
-    // argAddrOfLocal[i]: argument i is a local's address (see argIsAddrOfLocal), which the
-    // price credits as gcc's SRA candidate.
-    bool canExpandInline(const CallableInfo* callable, const std::vector<bool>& argAddrOfLocal) const;
+    // What a site's arguments are, for its price. addrOfLocal[i]: argument i is a local's address
+    // (see argIsAddrOfLocal), which the price credits as gcc's SRA candidate. constant[i]: it is
+    // a compile-time constant there (siteArgConstant), the fast-path limit's second hint
+    // (InlineCostUnits::outsideLoopSmallGrowthLimit). A site that holds only registers knows
+    // neither: `unknown`.
+    struct InlineSiteArgs {
+        std::vector<bool> addrOfLocal;
+        std::vector<bool> constant;
+        static InlineSiteArgs unknown(size_t n);
+        bool anyConstant() const;
+    };
+    bool canExpandInline(const CallableInfo* callable, const InlineSiteArgs& site) const;
     // The same decision for a site at `loopDepth`, which need not be where IRGen is now: a drop
     // template is priced for the loop sites its DROPs will have.
-    bool canExpandInlineAtDepth(const CallableInfo* callable, const std::vector<bool>& argAddrOfLocal,
+    bool canExpandInlineAtDepth(const CallableInfo* callable, const InlineSiteArgs& site,
                                 size_t loopDepth) const;
-    bool canExpandInlineImpl(const CallableInfo* callable, const std::vector<bool>& argAddrOfLocal,
+    bool canExpandInlineImpl(const CallableInfo* callable, const InlineSiteArgs& site,
                              size_t loopDepth) const;
     // The self-call in `return expr` that tail recursion elimination will turn into a loop,
     // which self-inlining therefore leaves as a call; nullptr when there is none to leave.
@@ -2808,10 +2821,15 @@ public:
     // Is `arg`, bound to a parameter of `paramType`, the address of a local of the function
     // being generated: `&x`, an auto-ref'd `x`, or a by-address aggregate `x`?
     bool argIsAddrOfLocal(const Node& arg, TypeInfo::ConstPointer paramType) const;
-    std::vector<bool> argsAddrOfLocal(const CallableInfo* callable,
-                                      const std::vector<const Node*>& args) const;
+    InlineSiteArgs siteArgsOf(const CallableInfo* callable, const std::vector<const Node*>& args);
     // Expanding this callable deletes its out-of-line body (the called-once shrink).
     bool inlineExpansionShrinks(const CallableInfo* callable) const;
+    // The callable whose body holds the call being decided (the innermost expansion, else the
+    // function being generated): the called-once shrink asks whether that body is expanded elsewhere.
+    const CallableInfo* enclosingBodyCallable() const;
+    // An argument that is a compile-time constant at its site, through enclosing expansions'
+    // parameters (the `[site-const]` trace).
+    bool siteArgConstant(const Node& arg, size_t level);
     void countDuplicatedCallSites(const Node& node);
 
     // Bisection state for `inline-hot-max` (see the flag). Keyed on the CALLER so the

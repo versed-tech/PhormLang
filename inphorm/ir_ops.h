@@ -1518,6 +1518,11 @@ enum class Op {
     VFMADD132SD_RM_MEM, // vfmadd132sd xmm, xmm, [rs2 + rs3*scale + disp] ; rd.low = rd.low*mem + rs1.low
     VMOVDDUP_RR,       // vmovddup xmm, xmm ; both lanes = rs1's low double, the upper half zeroed
 
+    // Byte selects for the loop vectorizer's byte lanes (a select of byte lane data): AVX2's
+    // blend on each byte's top bit (VBLENDVPS's Is4 form), and AVX-512BW's on a k register.
+    VPBLENDVB_RR,      // vpblendvb ymm, ymm, ymm, ymm ; rs2's byte where rs3's byte is negative, else rs1's
+    VPBLENDMB_RR,      // vpblendmb zd{k}, zs1, zs2
+
     // =========================================================================
     // Sentinel
     // =========================================================================

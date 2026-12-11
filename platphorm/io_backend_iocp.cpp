@@ -195,11 +195,17 @@ SocketHandle IoBackend::handOutBound(SOCKET sock) {
     return static_cast<SocketHandle>(sock);
 }
 
+// TCP_NODELAY on a socket an accept produced: a small reply would otherwise wait for the peer's
+// ACK under Nagle. Every accept path's, sync and overlapped alike.
+static void noDelay(SOCKET sock) {
+    int nodelay = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+}
+
 DWORD IoBackend::finishAccepted(SOCKET listenSock, SOCKET accepted) {
     setsockopt(accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
                reinterpret_cast<const char*>(&listenSock), sizeof(listenSock));
-    int nodelay = 1;
-    setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    noDelay(accepted);
     // Unbound, every overlapped op on it would park forever: a failed accept.
     if (const DWORD err = bindSocketToPort(accepted)) {
         closesocket(accepted);
@@ -698,6 +704,7 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
         lastError_ = WSAGetLastError();
         return INVALID_SOCKET_HANDLE;
     }
+    noDelay(clientSock);
     return handOutBound(clientSock);
 }
 

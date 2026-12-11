@@ -1005,6 +1005,16 @@ Flag kInlineStraightLine {"inline-straight-line", FlagTier::Internal, CacheImpac
 // string.lifecycle -16.6% and string.build -7.7%, for +5% on server_demo's cold compile; 15
 // adds little more for a larger compile cost.
 Flag kInlineAutoMaxInsns {"inline-auto-max-insns", FlagTier::Internal, CacheImpact::ModuleOutput, 10, "expand a callsite outside any loop whose price is under this many instructions (gcc's max-inline-insns-auto, 15 at -O2); 0 = only a price of zero or less"};
+Flag kInlineTransportReachable {"inline-transport-reachable", FlagTier::Internal, CacheImpact::ModuleOutput, true, "an exported hot-only body whose only obstacle is a private callee travels, the callee declared to importers (rustc's reachability)"};
+Flag kInlineHintPercent {"inline-hint-percent", FlagTier::Internal, CacheImpact::ModuleOutput, 200, "scale (percent) of the outside-loop limit for a fast-path callee, squared when the site also passes a constant (gcc's inline-heuristics-hint-percent); 100 = no hint"};
+// auto_inline_improvements.md 17: a body priced as a site outside any loop emits it, its own calls
+// outside its loops decided by that rule. OFF prices it as a loop site emits it everywhere.
+// LLVM's shouldStop: a body's price walk stops once it passes the most any site could admit, so
+// a body far over every threshold is not priced to the last statement (powf_cr: 33 ms).
+Flag kInlineCostEarlyStop {"inline-cost-early-stop", FlagTier::Internal, CacheImpact::ModuleOutput, true, "stop a body's inline price walk once it passes the most any call site could admit (LLVM's shouldStop); 0 = price every body in full"};
+Flag kInlineCostSweep {"inline-cost-sweep", FlagTier::Internal, CacheImpact::RuntimeOnly, true, "drop the inline price walk's known entries of locals nothing can reach (prices identical; 0 = keep them, the walk quadratic in its inlined calls)"};
+Flag kInlineCostTimings {"inline-cost-timings", FlagTier::Debug, CacheImpact::RuntimeOnly, false, "print each priced body's inline estimate walks: time and statements walked, loop and outside-loop"};
+Flag kInlineOutsideLoopPrice {"inline-outside-loop-price", FlagTier::Internal, CacheImpact::ModuleOutput, true, "price a callsite outside any loop with the body as such a site emits it (its own calls decided by the same rule); 0 = the loop site's price everywhere"};
 Flag kLibcallSimplify {"libcall-simplify", FlagTier::Internal, CacheImpact::ModuleOutput, true, "fold strlen of a string literal to its length, and a memcpy of a constant size to an inline copy. Default ON"};
 Flag kInlineDrops {"inline-drops", FlagTier::Internal, CacheImpact::ModuleOutput, true, "expand an inline-eligible destructor's body at each DROP site instead of calling it. Default ON"};
 Flag kInlineLifecycle {"inline-lifecycle", FlagTier::Internal, CacheImpact::ModuleOutput, true, "auto-inline constructors, and bodies that declare a local needing construction, on the same price as any other call. Default ON"};

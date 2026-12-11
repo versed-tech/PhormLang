@@ -381,6 +381,24 @@ void printCriticalPath(const std::vector<compile_timing::JobRecord>& recs, uint6
                         " wall %s ms\n",
                 fmtMs(pathBusy + pathGap).c_str(), fmtMs(pathBusy).c_str(), fmtMs(pathGap).c_str(),
                 fmtMs(mainSelf).c_str(), fmtMs(wall).c_str());
+        // The front ends on the chain, and the inline price's share of them (BodyPhase::
+        // InlineDecide, credited per job): what shortening the price could take off the wall.
+        uint64_t feBusy = 0, feTc = 0, feInline = 0;
+        size_t feJobs = 0;
+        for (size_t idx : chain) {
+            const auto& r = recs[idx];
+            if (r.kind != JobKind::FrontEnd) continue;
+            ++feJobs;
+            feBusy += r.durNs();
+            feTc += r.typeCheckNs;
+            feInline += r.inlineDecideNs;
+        }
+        uint64_t mainInline = 0;
+        for (const auto& r : recs) if (r.kind == JobKind::Main) mainInline += r.inlineDecideNs;
+        fprintf(stderr, "  critical chain front ends: %zu jobs, %s ms (typecheck %s, inlineDecide %s) ;"
+                        " Main inlineDecide %s ms\n",
+                feJobs, fmtMs(feBusy).c_str(), fmtMs(feTc).c_str(), fmtMs(feInline).c_str(),
+                fmtMs(mainInline).c_str());
     }
 }
 
@@ -620,11 +638,14 @@ void printFrontEndBreakdowns(uint64_t feParse, uint64_t feTc, uint64_t feIr, uin
         if (bd.overloadNs || bd.inlineDecideNs || bd.selfCostNs) {
             const uint64_t named = bd.overloadNs + bd.inlineDecideNs + bd.selfCostNs;
             uint64_t other = tc.bodyNs > named ? tc.bodyNs - named : 0;
-            char bnote[128];
+            char bnote[256];
             snprintf(bnote, sizeof(bnote),
-                     "[visits: checkExpr=%llu checkStmt=%llu lookup=%llu]",
+                     "[visits: checkExpr=%llu checkStmt=%llu lookup=%llu; inline price: walks=%llu "
+                     "in-place=%llu stmts=%llu (in place %llu, dry run %llu)]",
                      (unsigned long long)bc.checkExpr, (unsigned long long)bc.checkStmt,
-                     (unsigned long long)bc.lookup);
+                     (unsigned long long)bc.lookup, (unsigned long long)bc.inlineWalk,
+                     (unsigned long long)bc.inlineInPlace, (unsigned long long)bc.inlineStmt,
+                     (unsigned long long)bc.inlineStmtInPlace, (unsigned long long)bc.inlineStmtDry);
             printMsGrid(stderr, 4, "body breakdown",
                         {{"overload", bd.overloadNs}, {"inlineDecide", bd.inlineDecideNs},
                          {"selfCost", bd.selfCostNs}, {"other", other}}, 120, bnote);

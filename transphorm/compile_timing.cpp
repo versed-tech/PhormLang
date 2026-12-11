@@ -335,19 +335,40 @@ BodyAgg collectBodyAgg() {
     return a;
 }
 static std::atomic<uint64_t> g_cntCheckExpr{0}, g_cntCheckStmt{0}, g_cntLookup{0};
+static std::atomic<uint64_t> g_cntInlineWalk{0}, g_cntInlineInPlace{0}, g_cntInlineStmt{0};
+static std::atomic<uint64_t> g_cntInlineStmtInPlace{0}, g_cntInlineStmtDry{0};
+static std::atomic<uint64_t>& bodyCounterSlot(BodyCounter c) {
+    switch (c) {
+        case BodyCounter::CheckExpr:     return g_cntCheckExpr;
+        case BodyCounter::CheckStmt:     return g_cntCheckStmt;
+        case BodyCounter::Lookup:        return g_cntLookup;
+        case BodyCounter::InlineWalk:    return g_cntInlineWalk;
+        case BodyCounter::InlineInPlace: return g_cntInlineInPlace;
+        case BodyCounter::InlineStmt:    return g_cntInlineStmt;
+        case BodyCounter::InlineStmtInPlace: return g_cntInlineStmtInPlace;
+        case BodyCounter::InlineStmtDry:     return g_cntInlineStmtDry;
+    }
+    throw std::logic_error("bodyCounterSlot: a BodyCounter with no slot");
+}
 void bumpBodyCounter(BodyCounter c) {
     if (!g_enabled) return;
-    switch (c) {
-        case BodyCounter::CheckExpr: g_cntCheckExpr.fetch_add(1, std::memory_order_relaxed); break;
-        case BodyCounter::CheckStmt: g_cntCheckStmt.fetch_add(1, std::memory_order_relaxed); break;
-        case BodyCounter::Lookup:    g_cntLookup.fetch_add(1, std::memory_order_relaxed);    break;
-    }
+    bodyCounterSlot(c).fetch_add(1, std::memory_order_relaxed);
+}
+void bumpBodyCounterBy(BodyCounter c, uint64_t n) {
+    if (!g_enabled || n == 0) return;
+    bodyCounterSlot(c).fetch_add(n, std::memory_order_relaxed);
 }
 BodyCounts collectBodyCounts() {
+    auto take = [](BodyCounter c) { return bodyCounterSlot(c).exchange(0, std::memory_order_relaxed); };
     BodyCounts c;
-    c.checkExpr = g_cntCheckExpr.exchange(0, std::memory_order_relaxed);
-    c.checkStmt = g_cntCheckStmt.exchange(0, std::memory_order_relaxed);
-    c.lookup    = g_cntLookup.exchange(0, std::memory_order_relaxed);
+    c.checkExpr     = take(BodyCounter::CheckExpr);
+    c.checkStmt     = take(BodyCounter::CheckStmt);
+    c.lookup        = take(BodyCounter::Lookup);
+    c.inlineWalk    = take(BodyCounter::InlineWalk);
+    c.inlineInPlace = take(BodyCounter::InlineInPlace);
+    c.inlineStmt    = take(BodyCounter::InlineStmt);
+    c.inlineStmtInPlace = take(BodyCounter::InlineStmtInPlace);
+    c.inlineStmtDry     = take(BodyCounter::InlineStmtDry);
     return c;
 }
 BodyScope::BodyScope(BodyPhase p) : phase_(p) {
@@ -361,7 +382,9 @@ BodyScope::~BodyScope() {
     uint64_t now = now_ns();
     uint64_t childDelta = g_stack.back().childInclNs - childAtStart_;
     uint64_t incl = now - start_;
-    addBodyPhaseNs(phase_, incl > childDelta ? incl - childDelta : 0);
+    const uint64_t self = incl > childDelta ? incl - childDelta : 0;
+    addBodyPhaseNs(phase_, self);
+    if (phase_ == BodyPhase::InlineDecide && g_activeFe != nullptr) g_activeFe->inlineDecideNs += self;
 }
 
 // --- registerDeclarations sub-breakdown (leaf, no outermost-wins) ----------------------------

@@ -113,6 +113,13 @@ IR* generateTestIR(Runtime& rt, const char* source) {
     return rt.generateIR(source, g_testOptLevel);
 }
 
+IR* runZeroThenIR(Runtime& irRt, const char* source) {
+    auto result = Runtime().run(Strng(source), g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+    return generateTestIR(irRt, source);
+}
+
 void runTestPipeline(Runtime& rt, IR* ir) {
     REQUIRE(ir != nullptr);
     rt.runPipeline(*ir, g_testOptLevel);

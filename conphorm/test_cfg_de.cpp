@@ -3358,6 +3358,44 @@ TEST_CASE("Move IR - use after move is compile error", "[move][drop]") {
     REQUIRE(rt.diag.hasError("Use of moved variable"));
 }
 
+// A variable that shadows a moved one is a different variable: moving it is its first move.
+// The "already moved" check asked every scope, so an inner `v` read as moved -- and so did a
+// transported body's parameter re-checked inside a caller that had moved a `v` of its own
+// (json's `set` over the inline `_member`). The same variable moved twice still fails.
+TEST_CASE("Move IR - a shadowing variable is moved independently of the one it shadows", "[move][drop]") {
+    Runtime rt;
+    auto result = rt.run(Strng(R"(
+        import string;
+        function take(string&& s) -> size_t { return len(s); }
+        function main() -> int {
+            string v = "abc";
+            size_t n = take(move(v));
+            {
+                string v = "de";
+                n += take(move(v));
+            }
+            return int(n) - 5;
+        }
+    )"), g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+
+    Runtime twice;
+    IR* ir = generateTestIR(twice, R"(
+        import string;
+        function take(string&& s) -> size_t { return len(s); }
+        function main() -> int {
+            string v = "abc";
+            size_t n = take(move(v));
+            n += take(move(v));
+            return int(n);
+        }
+    )");
+    REQUIRE(ir == nullptr);
+    // The second `move(v)` reads `v` first, so the lookup's use-of-moved check names it.
+    REQUIRE(twice.diag.hasError("Use of moved variable 'v'"));
+}
+
 // `f(params)` -- a heap string `s` and an empty `t`, then `between`, then a read of `s` --
 // called from main as f(args), must fail to compile as a use of `s` after its move.
 static void requireUseOfMovedS(const char* params, const char* between, const char* args) {

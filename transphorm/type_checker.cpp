@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <cfloat>    // FLT_MAX (a literal's float range)
+#include <chrono>    // inline-cost-timings
 #include <climits>   // INT_MAX
 #include <cmath>
 #include <cstdint>
@@ -49,6 +50,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+extern Flag kInlineOutsideLoopPrice;   // phorm_flags.cpp; read only here
+extern Flag kInlineCostTimings;        // phorm_flags.cpp; read only here
+extern Flag kInlineCostEarlyStop;      // phorm_flags.cpp; read only here
+extern Flag kInlineCostSweep;          // phorm_flags.cpp; read only here
+extern Flag kInlineTransportReachable; // phorm_flags.cpp; read only here
 
 // The pointer type to MATCH POINTER-ARITHMETIC overloads against.
 //
@@ -1281,14 +1288,14 @@ void TypeChecker::markAsMoved(const StringType& name) {
     }
 }
 
+// Asked of the scope the NAME BINDS TO, where markAsMoved recorded it, as the use-of-moved check
+// does: an inner variable of the same name is a different variable. Asking every scope read a
+// transported body's parameter as moved when the body was checked inside a caller that had
+// moved its own variable of that name (json's `set` moves its `v`, then re-checks the inline
+// `_member`, whose parameter is also `v`: "Cannot move variable 'v' -- already moved").
 bool TypeChecker::isVariableMoved(const StringType& name) const {
-    // Check if the variable is marked as moved in any scope
-    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
-        if (it->movedVariables.find(name) != it->movedVariables.end()) {
-            return true;
-        }
-    }
-    return false;
+    const Scope* s = bindingScope(name);
+    return s && s->movedVariables.count(name) != 0;
 }
 
 // A local of the body being checked, declared in a scope above its parameters' and above the
@@ -2727,6 +2734,10 @@ struct InlineCostRun {
     CallableRegistry& callables;
     const TypeChecker::CostedDecl& fd;
     const bool expandInlinable;
+    // The body priced as a site outside any loop emits it (estimateInlineCost).
+    const bool outsideLoop;
+    // The cost at which no site could admit the body (estimateInlineCost's `stopAt`).
+    const int stopAt;
     TypeChecker::InlineCostEstimate& e;
     const bool addrBinding;
     const bool threading;
@@ -2768,6 +2779,13 @@ struct InlineCostRun {
     std::unordered_map<ISymbol, std::string> vals{};
     int freshCount = 0;
     std::string fresh() { return std::string("?") + std::to_string(freshCount++); }
+    // The fresh keys that are string literals: a constant the site passes, as a "#" literal is
+    // (the fast-path limit's second hint; constantKey).
+    std::unordered_set<std::string> literalKeys{};
+    // Null is no constant here: IRGen's siteArgConstant folds integers and string literals only.
+    bool constantKey(const std::string& k) const {
+        return (!k.empty() && k[0] == '#' && k != "#null") || literalKeys.count(k);
+    }
     // HASH-CONSED ONE LEVEL DEEP. A compound key embedded as an operand of another is replaced
     // by a handle "$<n>" naming its text, so a key is its own shape over its operands' handles.
     // Embedding the full text would double a key per dependent statement (straight-line code
@@ -2878,11 +2896,12 @@ struct InlineCostRun {
     void nestedTrace(const CallableInfo* callee, int standalone, int sroaSaved, int callsite,
                      int threshold, bool expands) {
         if (!probeOps || !dry.empty()) return;
-        std::fprintf(stderr, "[size-probe] nested fn=%s in=%s callee=%s inline=%d body=%d sroa=%d "
+        // threshold -1: decided by the outside-loop rule (InlineCostUnits::outsideLoopAdmits).
+        std::fprintf(stderr, "[size-probe] nested fn=%s in=%s mode=%s callee=%s inline=%d body=%d sroa=%d "
                      "callsite=%d cost=%d threshold=%d -> %s\n",
-                     curFn, fd.name.c_str(), callee->name.c_str(), callee->isInline ? 1 : 0,
-                     callee->inlineCost, sroaSaved, callsite, standalone - callsite, threshold,
-                     expands ? "EXPAND" : "call");
+                     curFn, fd.name.c_str(), outsideLoop ? "outside-loop" : "loop", callee->name.c_str(),
+                     callee->isInline ? 1 : 0, standalone + sroaSaved, sroaSaved, callsite,
+                     standalone - callsite, threshold, expands ? "EXPAND" : "call");
     }
     void disableSroa(int p, const std::string& why) {
         if (p < 0 || sroaOff[static_cast<size_t>(p)]) return;
@@ -3064,6 +3083,7 @@ struct InlineCostRun {
         std::string ret;
     };
     State save() {
+        e.stateCopied += static_cast<long long>(known.size() + vals.size());
         return State{known, pure, vals, hasPending, pending, pendingHow, decided, std::string()};
     }
     void restore(const State& s) {
@@ -3253,6 +3273,8 @@ struct InlineCostRun {
         return -1;
     }
     std::string loadAt(const Access& a) {
+        e.knownScanned += static_cast<long long>(known.size());
+        if (static_cast<int>(known.size()) > e.knownMax) e.knownMax = static_cast<int>(known.size());
         for (const auto& k : known) if (k.sameAddress(a.addr)) return k.value;
         const int how = charge(a);
         if (how != -2) endStoreMerges();
@@ -3278,6 +3300,8 @@ struct InlineCostRun {
         escape(v);
         const int how = charge(a);
         if (!dry.empty()) dry.back().stores.push_back(a.addr);
+        e.knownScanned += static_cast<long long>(known.size());
+        if (static_cast<int>(known.size()) > e.knownMax) e.knownMax = static_cast<int>(known.size());
         known.erase(std::remove_if(known.begin(), known.end(),
                                    [&](const Addr& k) { return mayAlias(k, a.addr); }), known.end());
         Addr rec = a.addr;
@@ -3345,6 +3369,7 @@ struct InlineCostRun {
             forgetMemory();
             return fresh();
         }
+        ++inPlaceWalks;
         const auto& cfd = decl->functionDecl;
         const auto savedVals = vals;
         const auto savedAddrBound = addrBound;
@@ -3400,7 +3425,42 @@ struct InlineCostRun {
         locals.resize(savedLocals);
         curFn = savedFn;
         retType = savedRet;
+        sweepUnreachableLocals(retKey);
         return retKey.empty() ? fresh() : retKey;
+    }
+    // A known entry of a local nothing can reach again is dropped. An aggregate local's storage
+    // ("L<n>") is an SSA base: its entries are found and killed only through that base
+    // (mayAlias: SSA against memory never, SSA against SSA only on the same base), and the base
+    // is reached only through a name bound to it (`vals`, which holds every enclosing frame's
+    // names), a pointer to it ("&L<n>", a stored value), the value a callee returns, or a merge
+    // in flight (the pending store, the zero run). A callee walked in place leaves its locals
+    // behind when it returns; kept, they made `known` -- scanned by every load and store, copied
+    // at every exit -- grow with the body, and the walk quadratic in its inlined calls (a body
+    // of 800 dd steps: 2.8 s; auto_inline_improvements.md 17). Swept when `known` has doubled
+    // since the last sweep, so the sweep is amortized over the entries it removes.
+    size_t sweptSize = 0;
+    void sweepUnreachableLocals(const std::string& retKey) {
+        static const bool sweep = kInlineCostSweep.asBool();
+        if (!sweep || known.size() < 64 || known.size() < 2 * sweptSize) return;
+        std::unordered_set<std::string> live;
+        auto note = [&](const std::string& v) {
+            if (v.empty()) return;
+            live.insert(v[0] == '&' ? v.substr(1) : v);
+        };
+        for (const auto& nv : vals) note(nv.second);
+        for (const auto& k : known) note(k.value);
+        note(retKey);
+        if (hasPending) note(pending.base);
+        if (zeroRun.active) note(zeroRun.base);
+        auto isLocalStorage = [](const std::string& b) {
+            return b.size() > 1 && b[0] == 'L' && b[1] >= '0' && b[1] <= '9';
+        };
+        known.erase(std::remove_if(known.begin(), known.end(),
+                                   [&](const Addr& k) {
+                                       return k.ssa && isLocalStorage(k.base) && !live.count(k.base);
+                                   }),
+                    known.end());
+        sweptSize = known.size();
     }
 
     // A body call. A memory intrinsic is one instruction (visitCallBase). A callee the
@@ -3451,23 +3511,61 @@ struct InlineCostRun {
             } else
                 keys[i] = converted(rv(*a), a, pt);
         }
-        if (expandInlinable && callee && callee->inlineCost >= 0 && !tc.inInlineCycle(callee) &&
+        if (expandInlinable && callee && callee->inlineAtLoop.cost >= 0 && !tc.inInlineCycle(callee) &&
             (callee->isInline || callee->inlineHotOnly)) {
-            // The decision this inner site gets, from the callee's own estimate and the SROA
-            // its arguments earn.
-            int saved = 0;
-            for (size_t i = 0; i < keys.size() && i < callee->inlineSroaCost.size(); ++i)
-                if (sroaOfKey(keys[i]) >= 0 || isLocalAddrKey(keys[i])) saved += callee->inlineSroaCost[i];
-            const int standalone = callee->inlineCost - saved;
+            // The decision this inner site gets, by the rule that will decide it: outside any
+            // loop when the body is priced for such a site and no loop of the walk encloses
+            // the call, else the loop rule -- each from the callee's price under that rule and
+            // the SROA its arguments earn.
             const int innerCallsite = InlineCostUnits::callsiteCost(args.size());
-            const int innerThreshold = std::max(1, InlineCostUnits::threshold(callee->inlineSingleBlock));
-            const bool expands = callee->isInline || standalone - innerCallsite < innerThreshold;
+            auto standaloneOf = [&](const InlinePrice& p, int& saved) {
+                saved = 0;
+                for (size_t i = 0; i < keys.size() && i < p.sroaCost.size(); ++i)
+                    if (sroaOfKey(keys[i]) >= 0 || isLocalAddrKey(keys[i])) saved += p.sroaCost[i];
+                return p.cost - saved;
+            };
+            // The site's hints, as IRGen reads them (InlineSiteArgs).
+            const bool fastPathCallee = callee->inlineFastPath != CallableInfo::FastPathShape::None;
+            bool constantArg = false;
+            for (const std::string& k : keys) if (constantKey(k)) constantArg = true;
+            auto expandsUnder = [&](bool outside, int standalone) {
+                if (callee->isInline) return true;
+                if (outside)
+                    return InlineCostUnits::outsideLoopAdmits(standalone - innerCallsite, false, fastPathCallee,
+                                                             constantArg);
+                return standalone - innerCallsite <
+                       std::max(1, InlineCostUnits::threshold(callee->inlineAtLoop.singleBlock));
+            };
+            const bool siteOutside = InlineCostUnits::outsideLoopRule() && loopNest == 0;
+            const bool here = outsideLoop && siteOutside;
+            int saved = 0;
+            const int standalone = standaloneOf(callee->inlinePrice(here), saved);
+            const bool expands = expandsUnder(here, standalone);
+            // The loop-site walk notes where an outside-loop site would emit this call otherwise:
+            // decided the other way, or expanded at another price. Only then does the body need
+            // its own outside-loop walk.
+            // What the outside-loop rule would charge here instead, when the loop walk expands:
+            // the call, or the callee's outside-loop price (what that rule decides by).
+            static const bool outsidePrice = kInlineOutsideLoopPrice.asBool();
+            const bool noteOutside = outsidePrice && !outsideLoop && siteOutside;
+            int outsideCharge = innerCallsite;
+            if (noteOutside) {
+                int saved0 = 0;
+                const int standalone0 = standaloneOf(callee->inlineOutsideLoop, saved0);
+                const bool expands0 = expandsUnder(true, standalone0);
+                if (expands0 != expands || (expands && standalone0 != standalone)) e.outsideLoopDiffers = true;
+                if (expands0) outsideCharge = standalone0;
+            }
+            const int innerThreshold = here ? -1 : std::max(1, InlineCostUnits::threshold(callee->inlineAtLoop.singleBlock));
             nestedTrace(callee, standalone, saved, innerCallsite, innerThreshold, expands);
             if (expands) {
                 std::string bound;
                 for (const auto& k : keys) bound += (bound.empty() ? "" : ",") + k;
                 opTrace("expand", std::string(callee->name.c_str()) + "(" + bound + ")", 0, -1);
-                return expandInPlace(callee, keys, standalone);
+                const int before = e.cost;
+                std::string ret = expandInPlace(callee, keys, standalone);
+                if (noteOutside) e.outsideLoopSavings += std::max(0, (e.cost - before) - outsideCharge);
+                return ret;
             }
         } else if (expandInlinable && callee && probeOps && dry.empty()) {
             std::fprintf(stderr, "[size-probe] nested fn=%s in=%s callee=%s -> call (%s)\n",
@@ -3506,7 +3604,11 @@ struct InlineCostRun {
         case NodeKind::LITERAL: return std::string("#") + n.literal.value.c_str();
         case NodeKind::CHAR_LITERAL: return std::string("#") + n.charLiteral.value.c_str();
         case NodeKind::NULL_LITERAL: return "#null";
-        case NodeKind::STRING_LITERAL: return fresh();
+        case NodeKind::STRING_LITERAL: {
+            std::string k = fresh();
+            literalKeys.insert(k);
+            return k;
+        }
         case NodeKind::MEMBER_ACCESS:
             return load(n);
         case NodeKind::INDEX:
@@ -3811,8 +3913,22 @@ struct InlineCostRun {
     // the body clobbers comes from a DRY RUN of it, all state restored after. A name the loop
     // assigns holds a new value each iteration; after the loop, what is known is what every
     // exit -- a `break`, or the head / end where the loop can leave -- has in common.
+    // Loops of the walk enclosing the statement being walked, the body's own and those of callees
+    // walked in place: a call there is at a loop site whatever site the body is priced for.
+    int loopNest = 0;
+    // Statements walked inside a callee walked in place, and in a loop's dry run; with the
+    // in-place walks, added to the compile's counters once, when the walk ends.
+    uint64_t stmtsInPlace = 0;
+    uint64_t stmtsDry = 0;
+    uint64_t inPlaceWalks = 0;
     void loopRegion(const Node& region, const std::function<void()>& head,
                     const std::function<void()>& body, bool exitsAtHead, bool exitsAtEnd) {
+        ++loopNest;
+        loopRegionWalk(region, head, body, exitsAtHead, exitsAtEnd);
+        --loopNest;
+    }
+    void loopRegionWalk(const Node& region, const std::function<void()>& head,
+                        const std::function<void()>& body, bool exitsAtHead, bool exitsAtEnd) {
         std::vector<ISymbol> names;
         assigned(region, names);
         const PureBits pureBefore = pure;
@@ -3911,6 +4027,13 @@ struct InlineCostRun {
                      curFn, fd.name.c_str(), s.line, after - before, known.size());
     }
     void stmt(const Node& s) {
+        // LLVM's shouldStop: once the cost passes what any site could admit, the rest of the
+        // body cannot change a decision. Not inside a loop's dry run, whose cost is put back.
+        if (!e.stopped && dry.empty() && e.cost >= stopAt) e.stopped = true;
+        if (e.stopped) return;
+        ++e.stmtsWalked;
+        if (!chain.empty()) ++stmtsInPlace;
+        if (!dry.empty()) ++stmtsDry;
         switch (s.kind) {
         case NodeKind::BLOCK: for (const auto& c : s.block.statements) if (c) stmt(*c); return;
         case NodeKind::VAR_DECL:
@@ -4066,6 +4189,12 @@ struct InlineCostRun {
             if (byAddressParam(fd.type, i)) addrBound.insert(params[i]);
 
         if (fd.body) stmt(*fd.body);
+        for (const auto& k : known) (k.ssa ? e.knownSsaEnd : e.knownMemEnd) += 1;
+        using compile_timing::BodyCounter;
+        compile_timing::bumpBodyCounterBy(BodyCounter::InlineStmt, static_cast<uint64_t>(e.stmtsWalked));
+        compile_timing::bumpBodyCounterBy(BodyCounter::InlineStmtInPlace, stmtsInPlace);
+        compile_timing::bumpBodyCounterBy(BodyCounter::InlineStmtDry, stmtsDry);
+        compile_timing::bumpBodyCounterBy(BodyCounter::InlineInPlace, inPlaceWalks);
         // `cost` is the price at a site passing no local's address; a disabled parameter's
         // accesses stay in it everywhere (onDisableSROA).
         for (size_t i = 0; i < params.size(); ++i) {
@@ -4080,14 +4209,16 @@ TypeChecker::CostedDecl TypeChecker::costedDecl(const FunctionDeclData& fd) {
     return CostedDecl{fd.name, fd.type, fd.paramNames, fd.body.get()};
 }
 
-void TypeChecker::estimateInlineCost(const CostedDecl& fd, bool expandInlinable,
-                                     InlineCostEstimate& e) const {
+void TypeChecker::estimateInlineCost(const CostedDecl& fd, bool expandInlinable, bool outsideLoop,
+                                     int stopAt, InlineCostEstimate& e) const {
     static const bool addrBinding = kInlineCostAddrBinding.asBool();
     // The callee's own JumpThreading / GVN / InstSimplify, as the simplified IR LLVM prices
     // shows them: see decided conditions, guard-exit threading, the pointer-offset keys.
     static const bool threading = kInlineCostThreading.asBool();
     static const bool probe = kInlineSizeProbe.asBool();
-    InlineCostRun r{*this, types, callables, fd, expandInlinable, e, addrBinding, threading, probe, probe};
+    compile_timing::bumpBodyCounter(compile_timing::BodyCounter::InlineWalk);
+    InlineCostRun r{*this, types, callables, fd, expandInlinable, outsideLoop, stopAt, e, addrBinding,
+                    threading, probe, probe};
     r.run();
 }
 
@@ -4105,6 +4236,41 @@ static bool resolvesToOtherOverload(const Node& call, const TypeChecker::InlineA
         if (mine[i] != theirs[i]) return true;
     }
     return false;
+}
+
+// The fast-path shape (CallableInfo::FastPathShape). An ESCAPE is a surviving call into another
+// Phorm function; a call to an extern, intrinsic, native or IR op, or to a body that makes no
+// call, is a leaf of the path it is on (memcpy, strlen, `len`), not an escape. GUARDED: no loop, no self-call, exactly one escape, the operand
+// of a `return`, and another `return` -- the fast arm's early exit. WRAPPER: the one return is a
+// call to a guarded or wrapper body (callees are measured first, so its label is already stamped).
+CallableInfo::FastPathShape TypeChecker::fastPathShapeOf(const Node& body, const InlineAnalysis& result) const {
+    using Shape = CallableInfo::FastPathShape;
+    if (result.hasLoop || result.selfCallCount != 0 || result.hasNonCallDisqualifier) return Shape::None;
+    int returns = 0;
+    int escapes = 0;
+    const CallableInfo* tailEscape = nullptr;
+    std::function<void(const Node&, bool)> walk = [&](const Node& n, bool returnOperand) {
+        if (n.kind == NodeKind::RETURN_STMT) ++returns;
+        if (n.kind == NodeKind::CALL) {
+            const CallableInfo* ci = n.call.resolvedCallable;
+            // A body here that makes no call of its own (string's `len`, `data`: a branch on
+            // the inline bit) is part of the path's size, not a way out of it.
+            const bool callFree = ci && ci->declAst && (ci->isInline || ci->inlineHotOnly) &&
+                                  ci->inlineSurvivingCalls == 0;
+            const bool leaf = ci && ((ci->kind != CallableInfo::ImplKind::FUNCTION &&
+                                      ci->kind != CallableInfo::ImplKind::GENERIC) || callFree);
+            if (!leaf && !(ci && settledInline(ci))) {
+                ++escapes;
+                if (returnOperand) tailEscape = ci;
+            }
+        }
+        const Node* operand = n.kind == NodeKind::RETURN_STMT ? n.returnStmt.value.get() : nullptr;
+        n.forEachChild([&](const Node& c) { walk(c, &c == operand); });
+    };
+    walk(body, false);
+    if (escapes != 1 || !tailEscape) return Shape::None;
+    if (returns >= 2) return Shape::Guarded;
+    return tailEscape->inlineFastPath != Shape::None ? Shape::Wrapper : Shape::None;
 }
 
 void TypeChecker::analyzeForInline(const Node& node, InlineAnalysis& r) const {
@@ -4711,36 +4877,121 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
     facts.bodyStmts = result.stmtCount;
     facts.selfCalls = result.selfCallCount;
     facts.survivingCalls = result.survivingCallCount;
-    // The callsite price (IRGen's canExpandInline) is the estimate's only reader, and it reads
-    // it only for a body marked inline or hot-only -- see `alwaysMeasure`.
-    static const bool sizeProbe = kInlineSizeProbe.asBool();
-    if (alwaysMeasure || decision || facts.hotOnly || sizeProbe) {
-        InlineCostEstimate costEst;
-        estimateInlineCost(costedDecl(fd), /*expandInlinable=*/true, costEst);
-        if (sizeProbe) {
-            std::string sig;
-            for (size_t i = 1; fd.type && i < fd.type->fields.types.size(); ++i) {
-                if (i > 1) sig += ",";
-                sig += fd.type->fields.types[i] ? fd.type->fields.types[i]->name.c_str() : "?";
-            }
-            int sroa = 0;
-            for (int s : costEst.sroaByParam) sroa += s;
-            std::fprintf(stderr, "[size-probe] ast fn=%s.%s(%s) cost=%d sroa=%d single=%d\n",
-                         currentModuleName_.c_str(), fd.name.c_str(), sig.c_str(),
-                         costEst.cost, sroa, costEst.singleBlock ? 1 : 0);
-        }
-        facts.cost = costEst.cost;
-        facts.sroaByParam = costEst.sroaByParam;
-        facts.sroaOffByParam = costEst.sroaOffByParam;
-        facts.singleBlock = costEst.singleBlock;
-    }
+    facts.fastPath = fastPathShapeOf(*fd.body, result);
     // An exported body cannot be deleted when its call sites expand -- importers still
     // need it -- so the called-once SHRINK does not apply to it. See
     // CallableInfo::inlineBodyRemovable.
     // A destructor is never declared `export`, yet every importer that drops its type calls it,
     // so its body is as public as the type's and can never be deleted. Nor can a private one a
     // generic body names: an importer re-specializing that generic calls it.
-    facts.bodyRemovable = !declaredToImporters(fd.name) && fd.name != sym::KW_DESTRUCTOR;
+    const bool removable = !declaredToImporters(fd.name) && fd.name != sym::KW_DESTRUCTOR;
+    // The callsite price (IRGen's canExpandInline) is the estimate's only reader, and it reads
+    // it only for a body marked inline or hot-only -- see `alwaysMeasure`.
+    static const bool sizeProbe = kInlineSizeProbe.asBool();
+    if (alwaysMeasure || decision || facts.hotOnly || sizeProbe) {
+        auto priceOf = [](const InlineCostEstimate& est) {
+            return InlinePrice{est.cost, est.sroaByParam, est.sroaOffByParam, est.singleBlock};
+        };
+        // The loop-site price; the outside-loop one walks the body again only where the loop
+        // walk found a call an outside-loop site emits otherwise (17).
+        static const bool costTimings = kInlineCostTimings.asBool();
+        auto nowUs = [] {
+            return std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        // The most any site could admit (LLVM's shouldStop threshold, per body rather than per
+        // site): the largest threshold, the call this site removes, and -- where the body might
+        // be a removable called-once body (its site count is not final yet) -- the last-call
+        // bonus. A site's SROA credit is at most what the walk charged to SROA, which `cost`
+        // leaves out. A body expanded regardless of price is charged its stored price where a
+        // caller cannot walk it in place, so it is priced in full.
+        static const bool earlyStop = kInlineCostEarlyStop.asBool();
+        const int stopAt = !earlyStop || decision || fd.isInline
+            ? INT_MAX
+            : InlineCostUnits::threshold(true) + InlineCostUnits::callsiteCost(fd.paramNames.size()) +
+                  (removable ? InlineCostUnits::lastCallToStaticBonus : 0);
+        const double t0 = costTimings ? nowUs() : 0.0;
+        InlineCostEstimate atLoop;
+        estimateInlineCost(costedDecl(fd), /*expandInlinable=*/true, /*outsideLoop=*/false, stopAt, atLoop);
+        const double tLoop = costTimings ? nowUs() - t0 : 0.0;
+        facts.atLoop = priceOf(atLoop);
+        facts.outsideLoop = facts.atLoop;
+        // No walk where no decision can depend on the outside-loop price: a body expanded
+        // regardless of price (#inline, by keyword or verdict) charges its exact price to its
+        // callers, but any other is admitted outside loops only at a cost under the small-growth
+        // limit or, called once, under the last-call bonus. When even the bound
+        // (outsideLoopSavings), less every SROA credit and the call, stays over the limit and the
+        // loop price under the bonus, every outside-loop decision on this body comes out as with
+        // the loop price -- so that price stands, and callers' walks see no difference: the walk
+        // a caller needs only because its callee's price differs stops here.
+        // A stopped loop walk saw only part of the body, so its flag and its bound are partial: the
+        // outside-loop price, which may be far below the loop price, gets its own walk wherever it
+        // exists at all.
+        static const bool outsidePrice = kInlineOutsideLoopPrice.asBool();
+        // A fast-path body's sites may admit it under the hinted limit (outsideLoopSmallGrowthLimit).
+        const bool fastPathBody = facts.fastPath != CallableInfo::FastPathShape::None;
+        const bool mayDiffer = atLoop.stopped ? outsidePrice && InlineCostUnits::outsideLoopRule()
+                                              : atLoop.outsideLoopDiffers;
+        bool decided = false;
+        if (mayDiffer && !atLoop.stopped && !decision && !fd.isInline &&
+            atLoop.cost < InlineCostUnits::lastCallToStaticBonus) {
+            int sroa = 0;
+            for (int s : atLoop.sroaByParam) sroa += s;
+            const int lowest = atLoop.cost - atLoop.outsideLoopSavings - sroa -
+                               InlineCostUnits::callsiteCost(fd.paramNames.size());
+            // The most any site can allow: a fast-path body at a site passing a constant.
+            decided = !InlineCostUnits::outsideLoopAdmits(lowest, false, fastPathBody, true);
+        }
+        double tOutside = 0.0;
+        int outsideStmts = 0;
+        bool outsideStopped = false;
+        if (mayDiffer && !decided) {
+            // Outside any loop nothing is admitted above the small-growth limit and the call it
+            // removes (plus the last-call bonus where the body is removable), and a caller's
+            // outside-loop walk expands a callee by the same rule: so this walk stops sooner.
+            const int outsideStopAt = stopAt == INT_MAX ? INT_MAX
+                : InlineCostUnits::outsideLoopSmallGrowthLimit(fastPathBody, true) +
+                      InlineCostUnits::callsiteCost(fd.paramNames.size()) +
+                      (removable ? InlineCostUnits::lastCallToStaticBonus : 0);
+            const double t1 = costTimings ? nowUs() : 0.0;
+            InlineCostEstimate outside;
+            estimateInlineCost(costedDecl(fd), /*expandInlinable=*/true, /*outsideLoop=*/true, outsideStopAt,
+                               outside);
+            facts.outsideLoop = priceOf(outside);
+            tOutside = costTimings ? nowUs() - t1 : 0.0;
+            outsideStmts = outside.stmtsWalked;
+            outsideStopped = outside.stopped;
+        }
+        if (costTimings)
+            std::fprintf(stderr, "[inline-cost-time] fn=%s.%s loop_us=%.1f loop_stmts=%d cost=%d%s "
+                         "known_max=%d known_scanned=%lld state_copied=%lld known_end_ssa=%d known_end_mem=%d "
+                         "outside=%s outside_us=%.1f outside_stmts=%d%s\n",
+                         currentModuleName_.c_str(), fd.name.c_str(), tLoop, atLoop.stmtsWalked,
+                         atLoop.cost, atLoop.stopped ? " (stopped)" : "", atLoop.knownMax,
+                         atLoop.knownScanned, atLoop.stateCopied, atLoop.knownSsaEnd, atLoop.knownMemEnd,
+                         !mayDiffer ? "same" : decided ? "decided" : "walked",
+                         tOutside, outsideStmts, outsideStopped ? " (stopped)" : "");
+        if (sizeProbe) {
+            std::string sig;
+            for (size_t i = 1; fd.type && i < fd.type->fields.types.size(); ++i) {
+                if (i > 1) sig += ",";
+                sig += fd.type->fields.types[i] ? fd.type->fields.types[i]->name.c_str() : "?";
+            }
+            auto sroaOf = [](const InlinePrice& p) {
+                int s = 0;
+                for (int c : p.sroaCost) s += c;
+                return s;
+            };
+            std::fprintf(stderr, "[size-probe] ast fn=%s.%s(%s) cost=%d sroa=%d single=%d "
+                         "outside-loop cost=%d sroa=%d%s\n",
+                         currentModuleName_.c_str(), fd.name.c_str(), sig.c_str(),
+                         facts.atLoop.cost, sroaOf(facts.atLoop), facts.atLoop.singleBlock ? 1 : 0,
+                         facts.outsideLoop.cost, sroaOf(facts.outsideLoop),
+                         !mayDiffer ? ""
+                         : decided ? " (no walk: over the limit at its lowest)" : " (own walk)");
+        }
+    }
+    facts.bodyRemovable = removable;
     if (askVisibility) facts.calleesVisible = calleesVisibleToImporter(*fd.body);
     if (askVisibility && !facts.calleesVisible) {
         INLINE_DEBUG_PRINT("[visible] %s.%s: the body above names what importers cannot see "
@@ -5248,7 +5499,8 @@ int TypeChecker::selfCostOf(const CostedDecl& decl) const {
     compile_timing::BodyScope _bs(compile_timing::BodyPhase::SelfCost);
     if (!decl.body) return -1;
     InlineCostEstimate e;
-    estimateInlineCost(decl, /*expandInlinable=*/false, e);
+    // The growth limit reads the whole size: never stopped early.
+    estimateInlineCost(decl, /*expandInlinable=*/false, /*outsideLoop=*/false, INT_MAX, e);
     return std::max(0, e.cost);
 }
 
@@ -5256,12 +5508,11 @@ void TypeChecker::stampInlineFacts(CallableInfo& ci, const InlineSizeFacts& fact
     ci.inlineBodyStmts = facts.bodyStmts;
     ci.inlineSelfCalls = facts.selfCalls;
     ci.inlineSurvivingCalls = facts.survivingCalls;
-    ci.inlineCost = facts.cost;
-    ci.inlineSroaCost = facts.sroaByParam;
-    ci.inlineSroaOff = facts.sroaOffByParam;
-    ci.inlineSingleBlock = facts.singleBlock;
+    ci.inlineAtLoop = facts.atLoop;
+    ci.inlineOutsideLoop = facts.outsideLoop;
     ci.inlineBodyRemovable = facts.bodyRemovable;
     ci.inlineCalleesVisible = facts.calleesVisible;
+    ci.inlineFastPath = facts.fastPath;
 }
 
 bool TypeChecker::visibleToImporter(const CallableInfo* callee) const {
@@ -7863,9 +8114,47 @@ void TypeChecker::measureInlineFacts(const Node& fn) {
             // still needed for the cold callsites) while `declAst` must be set regardless.
             callable->inlineHotOnly = true;
             callable->declAst = &fn;
+            static const bool reachable = kInlineTransportReachable.asBool();
+            if (reachable && !facts.bodyRemovable && !facts.calleesVisible) declareReachableFromTransport(fn, facts);
             stampInlineFacts(*callable, facts);
         }
     }
+}
+
+// An exported hot-only body travels to importers, which expand it at their hot sites and call
+// what it calls. A private function of this module it calls is then reachable from the importer:
+// declared to importers as a transported body's mentions are (FN_PRIVATE, `privateToModule`:
+// callable, not nameable there), and its body stays. rustc's reachability rule, for the same case
+// (an `#[inline]` public function calling a private one). Without it the fast path of a
+// fast-path/slow-path pair never left its module: string's `append` stayed a call in every
+// importer because `_append_slow` is private (auto_inline_improvements.md 18.10).
+// Exactly the callees the body reaches, in one walk: not every name it mentions (a local or a
+// member sharing a private function's name would declare that function and keep its body).
+void TypeChecker::declareReachableFromTransport(const Node& fn, InlineSizeFacts& facts) {
+    bool blocked = false;
+    auto declare = [&](CallableInfo* ci) {
+        transportedMentions_.insert(ci->name);
+        ci->inlineBodyRemovable = false;
+    };
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        if (n.kind == NodeKind::IDENTIFIER && n.identifier.isFunctionRef)
+            for (auto* ci : callables.getOverloads(n.identifier.name))
+                if (ci->module == currentModuleName_ && !ci->isInline) declare(ci);
+        n.forEachStoredCallable([&](CallableInfo* ci) {
+            if (visibleToImporter(ci)) return;
+            // A private SOURCE function is declared; a specialization or synthesized callable has
+            // no interface entry to give it, so the body stays home.
+            if (ci->kind == CallableInfo::ImplKind::FUNCTION && !ci->instantiation && !ci->synthesized)
+                declare(ci);
+            else blocked = true;
+        });
+        n.forEachChild(walk);
+    };
+    walk(*fn.functionDecl.body);
+    facts.calleesVisible = !blocked;
+    INLINE_DEBUG_PRINT("[visible] %s.%s: its private callees are declared to importers -> %s\n",
+                       currentModuleName_.c_str(), fn.functionDecl.name.c_str(),
+                       facts.calleesVisible ? "travels" : "still blocked");
 }
 
 void TypeChecker::checkCoroutineFunctionDecl(const Node& fn) {

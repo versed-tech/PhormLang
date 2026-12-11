@@ -2412,13 +2412,19 @@ struct DropElaboration::SuspendRun {
         size_t instrIdx;
         int32_t suspendId;
         // Real suspend points (CORO_YIELD, actor_receive, ...) emit a
-        // pre-call (set currentSuspendId = N) BEFORE and a post-clear
-        // (set to -1) AFTER, so a successful resume past the suspend
-        // doesn't leave the actor "parked at N" for a later crash to
+        // pre-call (set currentSuspendId = N) BEFORE and a post-call
+        // (set it to `resumeId`) AFTER, so a successful resume past the
+        // suspend doesn't leave the body "parked at N" for a later crash to
         // mis-attribute. Alloc-def checkpoints (and the X86_RET clears
         // we add for actor bodies) emit a single set-call at instrIdx
         // -- the next checkpoint or natural exit overwrites it.
         bool isCheckpoint;
+        // What a real suspend's post-call sets: where the body has crash checkpoints, a
+        // checkpoint of the slots live just after the call (a body that dies before the next
+        // checkpoint still drops them -- an actor dying in `send` right after a preemptible
+        // call left its coroutine and that coroutine's pending message to leak); elsewhere
+        // -1, as there is no return clear to end a stale id.
+        int32_t resumeId = -1;
     };
     std::vector<InsertSite> insertSites;
 
@@ -2576,8 +2582,19 @@ void DropElaboration::SuspendRun::collectSuspendOps() {
                 "  suspend point id=%d block=%s instr=%zu live=%zu\n",
                 pt.suspendId, blk->label().c_str(), i, pt.liveSlots.size());
 
-            insertSites.push_back({blk, i, pt.suspendId, /*isCheckpoint=*/false});
+            InsertSite site{blk, i, pt.suspendId, /*isCheckpoint=*/false};
             de.func_->suspendPoints.push_back(std::move(pt));
+            if (needsCrashCheckpoints) {
+                Function::SuspendPoint resumed;
+                resumed.suspendId = nextSuspendId++;
+                collectLiveSlots(resumed, blk, i + 1);
+                CFG_DEBUG_PRINT("DropElaboration",
+                    "  resume checkpoint id=%d block=%s instr=%zu live=%zu\n",
+                    resumed.suspendId, blk->label().c_str(), i + 1, resumed.liveSlots.size());
+                site.resumeId = resumed.suspendId;
+                de.func_->suspendPoints.push_back(std::move(resumed));
+            }
+            insertSites.push_back(site);
         }
     }
 }
@@ -2681,11 +2698,18 @@ void DropElaboration::SuspendRun::scheduleAllocCheckpoints() {
         defsByBlock;
     for (const auto& [scopeId, allocs] : allocsByScope) {
         for (const auto& alloc : allocs) {
-            if (!alloc.defBlock) continue;
-            if (!alloc.hasStackStorage) continue;
-            if (!alloc.isStructMarker) continue;  // STACK_ALLOC-anchored only
-            if (!alloc.type) continue;
-            if (de.replacedAllocIds_.count(alloc.allocId)) continue;
+            // Which test keeps an allocation out of the checkpoints: each leaves it
+            // uncleaned if the body dies, so the reason is printed, not just skipped.
+            const char* skip = !alloc.defBlock ? "no def block"
+                             : !alloc.hasStackStorage ? "no stack storage"
+                             : !alloc.isStructMarker ? "not STACK_ALLOC-anchored"
+                             : !alloc.type ? "no type"
+                             : de.replacedAllocIds_.count(alloc.allocId) ? "replaced"
+                             : nullptr;
+            CFG_DEBUG_PRINT("DropElaboration", "  checkpoint candidate alloc_id=%d type=%s -> %s\n",
+                            alloc.allocId, alloc.type ? alloc.type->name.c_str() : "?",
+                            skip ? skip : "checkpointed");
+            if (skip) continue;
             defsByBlock[alloc.defBlock][alloc.defIndex].push_back(&alloc);
         }
     }
@@ -2739,13 +2763,15 @@ void DropElaboration::SuspendRun::insertSetSuspendCalls() {
         for (const auto& s : sites) {
             // Real suspend point:
             //   Pre-suspend:  __set_suspend(N)
-            //   Post-suspend: __set_suspend(-1) to clear the parked-at-N
-            //   state once the body resumes. Without the post-clear, a
-            //   body that successfully resumed past suspend N and then
-            //   returned naturally would still appear "parked at N" to
-            //   the death-cleanup path, which would re-run the frame
+            //   Post-suspend: __set_suspend(resumeId) to leave the parked-at-N
+            //   state once the body resumes. Without it, a body that
+            //   successfully resumed past suspend N and then returned
+            //   naturally would still appear "parked at N" to the
+            //   death-cleanup path, which would re-run the frame
             //   destructor over slots the body's own epilogue had
-            //   already cleaned — double-destroy crash.
+            //   already cleaned — double-destroy crash. resumeId is the
+            //   resume checkpoint (its live set, after the call) where the
+            //   body has crash checkpoints, -1 otherwise.
             //
             // Checkpoint (alloc-def, X86_RET clear):
             //   Single set-call at instrIdx — no post-clear. The next
@@ -2776,7 +2802,7 @@ void DropElaboration::SuspendRun::insertSetSuspendCalls() {
                 VReg postBase = de.minter_->mint(8, /*isSigned=*/false);
                 Instruction postBaseLea = frameOrPtrLea(postBase, physGpr(x64::RBP), 0);
                 VReg postReg = de.minter_->mint(8, /*isSigned=*/false);
-                Instruction postMov  = Instr::mov_ri(postReg, -1);
+                Instruction postMov  = Instr::mov_ri(postReg, s.resumeId);
                 Instruction postCall = Instr::call(
                     setSuspend, {postReg, postBase},
                     {i32Type, bytePtrType}, NO_REG, false, /*scopeId=*/-1, nullptr);

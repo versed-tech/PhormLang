@@ -994,8 +994,10 @@ PHORM_NOINLINE void freeSlow(void* p) {
 // block, a copy of the old contents, and a free. A LARGE / HUGE block copies what was asked
 // for, not its whole region.
 void* reallocAnywhere(void* p, size_t size) {
+    // realloc(null, n) is malloc(n): through its entry, whose inline free-list / bump path a fresh
+    // string or array buffer (reserve -> _grow -> realloc of null) otherwise always bypassed.
+    if (!p) return phorm_allocator_alloc(size);
     ThreadHeap& heap = currentHeap();
-    if (!p) return heap.allocate(size);
     if (size == 0) { phorm_allocator_free(p); return nullptr; }
     BlockHeader* b = blockOf(p);
     if (heapOf(p) == &heap && size <= usableSize(b)) {
