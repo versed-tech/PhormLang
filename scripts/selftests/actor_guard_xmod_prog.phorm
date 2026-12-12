@@ -1,8 +1,12 @@
-// actor_guard_xmod_selftest's program: an actor reaching gx_mid, so the charging builds run.
+// actor_guard_xmod_selftest's program: an actor reaching gx_mid, so the charging builds run, and
+// holding an owned string across that call, so the call is a suspend point with a live slot.
 import std;
 import guardx_mid_mod;
 int got = 0;
-actor a_mid(int n) { got = gx_mid(n); }
+actor a_mid(int n) {
+    string s = "owned by the body across the call, well past the inline size";
+    got = gx_mid(n) + int(len(s));
+}
 function main() -> int {
     actor<a_mid>* a = spawn(a_mid, 1000);
     while (alive(a)) { }

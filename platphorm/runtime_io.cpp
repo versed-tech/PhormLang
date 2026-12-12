@@ -14,7 +14,9 @@
 #include <cstring>
 #include <cstdarg>       // va_start / va_end
 #include <cerrno>
+#include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -276,15 +278,15 @@ static ActorIoStepResult ioFinishedNow(RuntimeActor* a, const ActorIoRequest& re
     return ActorIoStepResult::Park;
 }
 
-// Try the op; when it would block, arm the wait and hand it to the backend.
-static ActorIoStepResult ioAttempt(RuntimeActor* a, const ActorIoRequest& req, const ActorIoArgs& args,
-                                   int64_t* out) {
+// The op has been tried (`tried`, with its result `r` when Done); when it would block, arm the
+// wait and hand it to the backend.
+static ActorIoStepResult ioAfterTry(RuntimeActor* a, const ActorIoRequest& req, const ActorIoArgs& args,
+                                    ActorIoBegin tried, int64_t r, int64_t* out) {
     ActorIoOp* op = &a->io;
     const uint32_t enabled = uint32_t(WaitSet::Bits::IoComplete) |
                              (req.call == ActorIoCall::Select ? uint32_t(WaitSet::Bits::Message) : 0u);
     for (;;) {
-        int64_t r = 0;
-        if (IoBackend::actorTry(op, args, &r) == ActorIoBegin::Done) return ioFinishedNow(a, req, r, out);
+        if (tried == ActorIoBegin::Done) return ioFinishedNow(a, req, r, out);
         racePerturbYield();  // would block, not yet armed: a send or a byte landing now is "just missed"
         // Armed BEFORE the submit: its completion can arrive on another thread at once.
         a->wait.arm(enabled, 0);
@@ -293,6 +295,7 @@ static ActorIoStepResult ioAttempt(RuntimeActor* a, const ActorIoRequest& req, c
         a->wait.reset();
         if (b == ActorIoBegin::Done) return ioFinishedNow(a, req, r, out);
         // Retry: an edge arrived since the try.
+        tried = IoBackend::actorTry(op, args, &r);
     }
     if (a->ioDeadline > 0) actorRuntimeNow()->registerReadDeadline(a, a->ioDeadline);
     if (req.call == ActorIoCall::Select) reprobeMailboxAfterSelectArm(a);
@@ -308,6 +311,29 @@ static ActorIoStepResult ioAttempt(RuntimeActor* a, const ActorIoRequest& req, c
     }
     actorTrace("IO_PARK actor %p call=%d enabled=0x%x", a, int(req.call), a->wait.enabledMask);
     return ActorIoStepResult::Park;
+}
+
+#ifndef _WIN32
+// A read or write try's result as the try's verdict: -EAGAIN would block, anything else is done.
+static ActorIoBegin transferBegin(int64_t r) {
+    return r == -static_cast<int64_t>(EAGAIN) ? ActorIoBegin::Pending : ActorIoBegin::Done;
+}
+#endif
+
+// Try the op; when it would block, arm the wait and hand it to the backend. A Linux read or write
+// (a resumed one included: its fd became ready) tries straight through the backend's transfer.
+static ActorIoStepResult ioAttempt(RuntimeActor* a, const ActorIoRequest& req, const ActorIoArgs& args,
+                                   int64_t* out) {
+#ifndef _WIN32
+    if (args.kind == ActorIoKind::Read || args.kind == ActorIoKind::Write) {
+        const int64_t r = IoBackend::actorTransferTry(&a->io, static_cast<int>(args.sock), args.buf, args.size,
+                                                      args.kind == ActorIoKind::Write);
+        return ioAfterTry(a, req, args, transferBegin(r), r, out);
+    }
+#endif
+    int64_t r = 0;
+    const ActorIoBegin tried = IoBackend::actorTry(&a->io, args, &r);
+    return ioAfterTry(a, req, args, tried, r, out);
 }
 
 // Woken (or re-entered) with the op out: decode what fired.
@@ -430,16 +456,23 @@ ActorIoStepResult actorIoStep(RuntimeActor* a, const ActorIoRequest& req, int64_
 // actor, NEVER a call of the same function again: `g_currentActorState` is a thread_local, the
 // actor may resume on another thread after a switch, and a self-call compiled as a jump would keep
 // the FIRST thread's thread-local block.
-static int64_t actorIoRun(ActorState* state, const ActorIoRequest& req, const char* what) {
-    actorEntryCheck(state, what);
+static int64_t ioParkLoop(ActorState* state, const ActorIoRequest& req, const char* what,
+                          ActorIoStepResult step, int64_t out) {
     RuntimeActor* a = state->runtimeActor;
-    int64_t out = 0;
-    while (actorIoStep(a, req, &out) == ActorIoStepResult::Park) {
+    while (step == ActorIoStepResult::Park) {
         actorSwitchOutCheck(state, what);
         ioStatCount(IoStat::IoParks);
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx, state->workerPeer);
+        step = actorIoStep(a, req, &out);
     }
     return out;
+}
+
+static int64_t actorIoRun(ActorState* state, const ActorIoRequest& req, const char* what) {
+    actorEntryCheck(state, what);
+    int64_t out = 0;
+    const ActorIoStepResult step = actorIoStep(state->runtimeActor, req, &out);
+    return ioParkLoop(state, req, what, step, out);
 }
 
 // The JIT actor running this call, or null: outside an actor, or an interpreted one (the
@@ -447,6 +480,53 @@ static int64_t actorIoRun(ActorState* state, const ActorIoRequest& req, const ch
 static ActorState* jitActorHere() {
     ActorState* state = g_currentActorState;
     return (state && !state->interpState) ? state : nullptr;
+}
+
+#ifndef _WIN32
+// The invariant checks of a read or write's first step (Linux), behind one test of the switch: the
+// entry and wait-owner checks every step makes, and the state a completed call leaves -- phase
+// idle and no timer -- on which a try that completes skips ioDone's resets.
+static PHORM_NOINLINE void transferChecksOn(const ActorState* state, const RuntimeActor* a, const char* what) {
+    actorEntryCheckOn(state, what);
+    actorWaitOwnerCheckOn(a, "an I/O step");
+    if (a->ioPhase != kIoIdle || a->timerKey.load(std::memory_order_acquire) != 0)
+        throw std::logic_error("an actor's read or write began with its I/O phase or a wait timer still set (actor " +
+                               std::to_string(reinterpret_cast<uintptr_t>(a)) + ")");
+}
+
+// The rest of a read or write whose try would block (-EAGAIN) or failed (another -errno): the
+// steps from after the try, then the park loop. Its own frame, so the try's caller builds no
+// request. The deadline is this call's own (none): ioDone leaves an earlier io_read_tmo's behind.
+static PHORM_NOINLINE int64_t actorTransferSlow(ActorState* state, ActorIoCall call, int64_t sock, void* buf,
+                                                size_t size, int64_t tried, const char* what) {
+    RuntimeActor* a = state->runtimeActor;
+    const ActorIoRequest req = actorIoRequest(call, sock, buf, size, -1, nullptr, 0);
+    a->ioDeadline = ioDeadlineOf(req);
+    int64_t out = 0;
+    const ActorIoStepResult step = ioAfterTry(a, req, req.args, transferBegin(tried), tried, &out);
+    return ioParkLoop(state, req, what, step, out);
+}
+#endif
+
+// An actor's read or write (JIT). On Linux the syscall is tried first, two frames deep (this one
+// and the backend's), and the step machinery entered only when it would block or fails: about
+// half the reads and nearly every write complete in the try. Windows has nothing to try before
+// its submit.
+static inline int64_t actorTransfer(ActorState* state, ActorIoCall call, int64_t sock, void* buf, size_t size,
+                                    const char* what) {
+#ifdef _WIN32
+    return actorIoRun(state, actorIoRequest(call, sock, buf, size, -1, nullptr, 0), what);
+#else
+    RuntimeActor* a = state->runtimeActor;
+    if (g_actorInvariants()) transferChecksOn(state, a, what);
+    const int64_t r =
+        IoBackend::actorTransferTry(&a->io, static_cast<int>(sock), buf, size, call == ActorIoCall::Write);
+    if (r >= 0) {
+        actorChargeIoNow(static_cast<size_t>(r));
+        return r;
+    }
+    return actorTransferSlow(state, call, sock, buf, size, r, what);
+#endif
 }
 
 // ============================================================================
@@ -482,8 +562,7 @@ extern "C" int64_t phorm_accept(int64_t sock) {
 
 extern "C" int32_t phorm_io_read(int64_t sock, void* buf, size_t size) {
     if (ActorState* state = jitActorHere()) {
-        return static_cast<int32_t>(
-            actorIoRun(state, actorIoRequest(ActorIoCall::Read, sock, buf, size, -1, nullptr, 0), "read"));
+        return static_cast<int32_t>(actorTransfer(state, ActorIoCall::Read, sock, buf, size, "read"));
     }
     // Bytes, or the error negated: phorm_io_read's own encoding.
     return static_cast<int32_t>(IoBackend::syncRead(static_cast<SocketHandle>(sock), buf, size));
@@ -633,8 +712,8 @@ extern "C" int32_t phorm_actor_select_read(int64_t sock, void* buf, size_t size,
 extern "C" int32_t phorm_io_write(int64_t sock, const void* buf, size_t size) {
     if (ActorState* state = jitActorHere()) {
         // The request's buffer is writable for a read's sake; a write only reads it.
-        return static_cast<int32_t>(actorIoRun(
-            state, actorIoRequest(ActorIoCall::Write, sock, const_cast<void*>(buf), size, -1, nullptr, 0), "write"));
+        return static_cast<int32_t>(
+            actorTransfer(state, ActorIoCall::Write, sock, const_cast<void*>(buf), size, "write"));
     }
     // Bytes, or the error negated: phorm_io_write's own encoding.
     return static_cast<int32_t>(IoBackend::syncWrite(static_cast<SocketHandle>(sock), buf, size));

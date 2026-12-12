@@ -2391,12 +2391,6 @@ struct DropElaboration::SuspendRun {
     // them -- i.e. inside an actor function. In coroutines / plain
     // functions they fall through to sync I/O and don't suspend.
     bool inActor = false;
-    // Both actor and coroutine bodies need per-STACK_ALLOC checkpoints
-    // + a pre-epilogue __set_suspend(-1) clear so the cleanup paths
-    // (worker death-handler for actors, phorm_coro_destroy for coros)
-    // can find live owned slots when the body crashes (actor) or is
-    // destroyed mid-yield (coro).
-    bool needsCrashCheckpoints = false;
 
     std::unordered_map<int64_t, std::vector<CFGBlock*>> scopeEndBlocks;
 
@@ -2457,9 +2451,6 @@ DropElaboration::SuspendRun::SuspendRun(
     i32Type = de.types_->get(ISYM("i32"), sym::BUILTIN);
     bytePtrType = de.types_->builtins().t_byte_ptr;
     inActor = de.func_->isActor();
-    constexpr FunctionKind kSuspendableBodies =
-        FunctionKind::Actor | FunctionKind::Coroutine;
-    needsCrashCheckpoints = hasKind(de.func_->kind, kSuspendableBodies);
 }
 
 void DropElaboration::SuspendRun::collectScopeEnds() {
@@ -2584,16 +2575,14 @@ void DropElaboration::SuspendRun::collectSuspendOps() {
 
             InsertSite site{blk, i, pt.suspendId, /*isCheckpoint=*/false};
             de.func_->suspendPoints.push_back(std::move(pt));
-            if (needsCrashCheckpoints) {
-                Function::SuspendPoint resumed;
-                resumed.suspendId = nextSuspendId++;
-                collectLiveSlots(resumed, blk, i + 1);
-                CFG_DEBUG_PRINT("DropElaboration",
-                    "  resume checkpoint id=%d block=%s instr=%zu live=%zu\n",
-                    resumed.suspendId, blk->label().c_str(), i + 1, resumed.liveSlots.size());
-                site.resumeId = resumed.suspendId;
-                de.func_->suspendPoints.push_back(std::move(resumed));
-            }
+            Function::SuspendPoint resumed;
+            resumed.suspendId = nextSuspendId++;
+            collectLiveSlots(resumed, blk, i + 1);
+            CFG_DEBUG_PRINT("DropElaboration",
+                "  resume checkpoint id=%d block=%s instr=%zu live=%zu\n",
+                resumed.suspendId, blk->label().c_str(), i + 1, resumed.liveSlots.size());
+            site.resumeId = resumed.suspendId;
+            de.func_->suspendPoints.push_back(std::move(resumed));
             insertSites.push_back(site);
         }
     }
@@ -2835,14 +2824,22 @@ void DropElaboration::collectSuspendPoints(
 {
     func_->suspendPoints.clear();
 
+    // Only an actor or coroutine BODY has suspend points: its record (ActorState /
+    // CoroutineContext) is what a kill, destroy or crash reads, through the body's own
+    // __frame_dtor. Any other function -- a `$actor` version, a plain function charged in
+    // place -- has no record of its own: a set-suspend pair there writes nothing with no
+    // coroutine running, and with one running it would hand the coroutine body's frame dtor
+    // another function's id and frame.
+    constexpr FunctionKind kSuspendableBodies = FunctionKind::Actor | FunctionKind::Coroutine;
+    if (!hasKind(func_->kind, kSuspendableBodies)) return;
+
     SuspendRun run(*this, cfg, allocsByScope, consumed);
     run.collectScopeEnds();
     run.collectSuspendOps();
-
-    if (run.needsCrashCheckpoints) {
-        run.scheduleReturnClears();
-        run.scheduleAllocCheckpoints();
-    }
+    // Per-STACK_ALLOC checkpoints and a pre-epilogue clear, so a body that crashes (actor) or
+    // is destroyed mid-yield (coroutine) has its live owned slots found.
+    run.scheduleReturnClears();
+    run.scheduleAllocCheckpoints();
 
     if (func_->suspendPoints.empty()) return;
 

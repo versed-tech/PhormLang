@@ -44,6 +44,17 @@ export function banner_name(string line) -> string {
     return close == NPOS ? rest : substr(rest, 0, close);
 }
 
+// How many times `needle` occurs in `text` (a function's body, to count the calls it makes).
+export function count_of(const string text, const char* needle) -> int {
+    int n = 0;
+    size_t at = find(text, needle, size_t(0));
+    while (at != NPOS) {
+        ++n;
+        at = find(text, needle, at + size_t(1));
+    }
+    return n;
+}
+
 // The dump's functions: name -> normalized body.
 export function functions_of(string dump) -> umap<string, string> {
     umap<string, string> fns;

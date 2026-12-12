@@ -320,6 +320,12 @@ public:
     static ActorIoBegin actorTry(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {
         return instance().doActorTry(op, args, result);
     }
+#ifndef _WIN32
+    // Linux: actorTry's read or write half, for the read and write calls' own fast path: the
+    // count, or -errno, -EAGAIN when it would block. A result rather than an out-parameter, and no
+    // singleton (the try touches no backend member), so its callers keep a small frame.
+    static int64_t actorTransferTry(ActorIoOp* op, int fd, void* buf, size_t size, bool write);
+#endif
     // Hand it to the backend; the actor has armed its wait first. Windows issues the overlapped
     // call and is Done when it completed inline (a socket skips the port on success); Linux
     // queues the waiter on the fd's slot, or answers Retry when an edge arrived since the try.

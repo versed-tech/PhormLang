@@ -54,5 +54,9 @@ function main() -> int {
     fails += ok("parse_float(2.5q) rejected", !parse_float("2.5q", &fkept));
     fails += ok("parse_float(2.5q) leaves the target", fkept == 2.0);
 
+    // The CPUs this process may run on: at least the one it is running on.
+    const int cpus = allowed_cpus();
+    fails += ok(`allowed_cpus() is at least 1 ({cpus})`, cpus >= 1);
+
     return fails;
 }

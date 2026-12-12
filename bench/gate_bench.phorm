@@ -255,7 +255,10 @@ function main(int argc, char** argv) -> int {
     m.opt_level = 2;
     m.jit = false;
     m.clock_pinned = false;
-    const string config = `w{workers}-r{rounds}`;
+    // The CPUs the stage may use are part of what its numbers mean: a gate confined to 8 of a
+    // machine's 32 (gate_remote --cpus) ran every benchmark 14-48% slower than its 16-CPU
+    // baseline, the thread paths included, on unchanged code.
+    const string config = `w{workers}-r{rounds}-c{allowed_cpus()}`;
     Db db = must(open(ROOT + "/bench/results.db"));
     must(ensure_schema(&db));
     umap<string, Base> base = must(baseline_of(&db, m.machine, config));

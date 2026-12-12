@@ -517,28 +517,50 @@ static PHORM_NOINLINE int64_t tryOtherNow(int fd, const ActorIoArgs& args) {
     throw std::logic_error("tryOtherNow: a read or write, which transferNow tries");
 }
 
-ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {
-    const int fd = static_cast<int>(args.sock);
-    const int dir = directionOf(args.kind);
+// A try's bookkeeping before its syscall: the op names the fd, and notes its generation and its
+// direction's edge count BEFORE the syscall, so an edge from here on is either seen by the
+// syscall or makes the submit try again.
+static inline EpollFdSlot& beginTry(ActorIoOp* op, int fd, ActorIoKind kind) {
     EpollFdSlot& s = slotFor(fd);
     op->fd = fd;
-    op->kind = args.kind;
+    op->kind = kind;
     op->gen = s.gen.load(std::memory_order_acquire);
-    // Noted BEFORE the syscall: an edge from here on is either seen by the syscall or makes the
-    // submit try again.
-    op->edge = s.edges[dir].load(std::memory_order_acquire);
-    const int64_t r = args.kind == ActorIoKind::Read || args.kind == ActorIoKind::Write
-                          ? transferNow(fd, args.buf, args.size, args.kind == ActorIoKind::Write)
-                          : tryOtherNow(fd, args);
+    op->edge = s.edges[directionOf(kind)].load(std::memory_order_acquire);
+    return s;
+}
+
+// And after it: a success passes the baton to the fd's next waiter, a would-block (normalized to
+// -EAGAIN) is counted. The result, normalized.
+static inline int64_t endTry(EpollFdSlot& s, ActorIoKind kind, int64_t r) {
+    if (r >= 0) {
+        if (kind == ActorIoKind::Read) ioStatCount(IoStat::ReadInline);
+        if (kind == ActorIoKind::Write) ioStatCount(IoStat::WriteInline);
+        passBaton(s, directionOf(kind));
+        return r;
+    }
     if (r == -static_cast<int64_t>(EAGAIN) || r == -static_cast<int64_t>(EWOULDBLOCK)) {
         ioStatCount(IoStat::TryWouldBlock);
-        return ActorIoBegin::Pending;
+        return -static_cast<int64_t>(EAGAIN);
     }
-    if (r >= 0) {
-        if (args.kind == ActorIoKind::Read) ioStatCount(IoStat::ReadInline);
-        if (args.kind == ActorIoKind::Write) ioStatCount(IoStat::WriteInline);
-        passBaton(s, dir);
+    return r;
+}
+
+int64_t IoBackend::actorTransferTry(ActorIoOp* op, int fd, void* buf, size_t size, bool write) {
+    const ActorIoKind kind = write ? ActorIoKind::Write : ActorIoKind::Read;
+    EpollFdSlot& s = beginTry(op, fd, kind);
+    return endTry(s, kind, transferNow(fd, buf, size, write));
+}
+
+ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {
+    const int fd = static_cast<int>(args.sock);
+    int64_t r;
+    if (args.kind == ActorIoKind::Read || args.kind == ActorIoKind::Write) {
+        r = actorTransferTry(op, fd, args.buf, args.size, args.kind == ActorIoKind::Write);
+    } else {
+        EpollFdSlot& s = beginTry(op, fd, args.kind);
+        r = endTry(s, args.kind, tryOtherNow(fd, args));
     }
+    if (r == -static_cast<int64_t>(EAGAIN)) return ActorIoBegin::Pending;
     *result = r;
     return ActorIoBegin::Done;
 }

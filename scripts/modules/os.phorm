@@ -2,6 +2,7 @@
 
 import string;
 import array;
+import bits;   // popcount
 
 #from #if (PLATFORM == "Windows") "ucrtbase" #else "libc.so.6" #endif {
     extern function getenv(const char* name) -> char* as _c_getenv;
@@ -160,5 +161,35 @@ export function cpu_times() -> CpuTimes {
     t.user_us = usage[0] * 1000000 + usage[1];
     t.system_us = usage[2] * 1000000 + usage[3];
     return t;
+}
+#endif
+
+// How many CPUs this process may run on: its affinity, which `taskset` or `start /affinity`
+// narrows, not the machine's count. A timing run's numbers belong to this, not to the machine.
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function GetProcessAffinityMask(i64 process, u64* processMask, u64* systemMask) -> int as _os_GetProcessAffinityMask;
+}
+
+// One processor group's mask: a process confined to a group, as every process is by default.
+export function allowed_cpus() -> int {
+    u64 mine = 0;
+    u64 machine = 0;
+    if (_os_GetProcessAffinityMask(_os_GetCurrentProcess(), &mine, &machine) == 0) {
+        panic("allowed_cpus: GetProcessAffinityMask failed");
+    }
+    return int(popcount(mine));
+}
+#else
+#from "libc.so.6" {
+    extern function sched_getaffinity(int pid, size_t size, u64* mask) -> int as _os_sched_getaffinity;
+}
+
+export function allowed_cpus() -> int {
+    u64<16> mask;   // 1024 CPUs, glibc's cpu_set_t
+    if (_os_sched_getaffinity(0, size_t(128), begin(mask)) != 0) { panic("allowed_cpus: sched_getaffinity failed"); }
+    int n = 0;
+    for 0..16 : i { n += int(popcount(mask[i])); }
+    return n;
 }
 #endif

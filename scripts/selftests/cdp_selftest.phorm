@@ -196,9 +196,14 @@ function run(Browser* b, const string page_path) -> int {
     fails += ok("a confirm is accepted", str_has(page_log(b), "confirm:true"));
     fails += ok("... and recorded", len(b.dialogs) == 1 && b.dialogs[0] == "confirm: sure?");
 
-    // A reload keeps localStorage.
+    // A reload keeps localStorage. The window mark tells the two ways the count can come back 1
+    // apart (seen once, beast gate 2026-12-12, interp -O2 under the gate's load): the old document
+    // still answering (reload returned before the new one loaded), or a new one that read the
+    // storage before the first visit's write reached it.
     fails += eq_i("first visit", ev_int(b, "Number(localStorage.getItem('visits'))"), 1);
+    fails += eq_i("the page is marked", ev_int(b, "(window.__cdpMark = 1)"), 1);
     fails += done("reload", reload(b));
+    fails += eq_i("the reload made a new document", ev_int(b, "window.__cdpMark === undefined ? 1 : 0"), 1);
     fails += eq_i("a reload keeps localStorage", ev_int(b, "Number(localStorage.getItem('visits'))"), 2);
 
     // Waits: one met, one not, bounded.
