@@ -1,7 +1,12 @@
-// lu: ?getrf / ?getrs / ?gesv / ?laswp, and blas's ?trsm under them. A factorization is
+// lu: ?getrf / ?getrs / ?gesv / ?laswp and the symmetric positive definite Cholesky family
+// ?potrf / ?potrs / ?posv, and blas's ?trsm under them. A factorization is
 // checked by LAPACK's DGET01 ratio ||P A - L U||_1 / (n ||A||_1 eps),
 // a solve by DGET02's ||B - op(A) X||_1 / (||op(A)||_1 ||X||_1 n eps), both at most 30, LAPACK's
-// threshold; f64's pivots against plain partial-pivoting elimination in double. Shapes below and
+// threshold; f64's pivots against plain partial-pivoting elimination in double. Cholesky is
+// checked against a diagonal-dominant random SPD A by DGET01's ratio on its factor (A = R R^T
+// for Lower, A = R^T R for Upper), its solve by DGET02's residual, the triangle it must not
+// touch left as the caller's (-7 survives), and a non-positive-definite A reported at its
+// failing minor. Shapes below and
 // past getrf's 64-column panel and trsm's 64-order split, both layouts, padded leading dimensions,
 // f64 and f32. A different leading dimension, or a workspace given rather than allocated,
 // gives the same bits. A singular A reports its first zero pivot and leaves B alone; laswp with
@@ -220,6 +225,190 @@ function<T> solve_case(Layout layout, i64 n, i64 nrhs, Rng* g, T z) -> int {
     return fails;
 }
 
+// A random SPD n x n A, symmetric by construction: off-diagonals |A(i, j)| = |A(j, i)| in
+// [0, 1/(2 n)), the diagonal in [1, 1 + 1/(2 n)) -- strictly diagonally dominant, so Gershgorin
+// keeps every eigenvalue above 1 - (n - 1)/(2 n) > 0 at any order and precision.
+function<T> spd_mat(Layout layout, i64 n, Rng* g, T z) -> RandMat<T> {
+    RandMat<T> a = RandMat(layout, n, n, 2, g, z);
+    const T s = T(1) / T(double(2 * n));
+    // two passes: the second must not read an x0 the first already rewrote (one value per pair,
+    // so (i, j) and (j, i) get the same entry)
+    for 0..n : i {
+        for 0..n : j {
+            const i64 lo = minv(i, j);
+            const i64 hi = maxv(i, j);
+            const double av = absd(a.x0[mat_ix(layout, a.ld, lo, hi)]) * double(s);
+            a.x[mat_ix(layout, a.ld, i, j)] = T(i == j ? 1.0 + av : av);
+        }
+    }
+    for 0..n : i { for 0..n : j { a.x0[mat_ix(layout, a.ld, i, j)] = double(a.x[mat_ix(layout, a.ld, i, j)]); } }
+    return a;
+}
+
+// An n x n A in a fresh buffer of leading dimension ld, the entries outside the stored triangle
+// of `upper` set to -7 (what potrf must leave alone; a read of one shows up in the result).
+function<T> tri_copy(Layout layout, i64 n, const T* x, i64 ldx, i64 ld, bool upper) -> T* {
+    T* y = copy_mat(layout, n, n, x, ldx, ld);
+    for 0..n : i {
+        for 0..n : j {
+            if (upper ? j < i : j > i) { y[mat_ix(layout, ld, i, j)] = T(-7.0); }
+        }
+    }
+    return y;
+}
+
+// Whether the stored triangle of `upper` holds the same bits in X and Y.
+function<T> same_tri(Layout layout, i64 n, const T* x, i64 ldx, const T* y, i64 ldy, bool upper) -> bool {
+    for 0..n : i {
+        for 0..n : j {
+            if (upper ? j >= i : j <= i) {
+                if (x[mat_ix(layout, ldx, i, j)] != y[mat_ix(layout, ldy, i, j)]) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+// DGET01 for Cholesky: the stored factor R against A -- ||A - R R^T||_1 (Lower, A = R R^T) or
+// ||A - R^T R||_1 (Upper, A = R^T R), over n ||A||_1 eps.
+function<T> chol_ratio(Layout layout, i64 n, const double* a0, i64 lda, const T* f, i64 ldf, bool upper,
+                      double eps) -> double {
+    double worst = 0.0;
+    for 0..n : j {
+        double col = 0.0;
+        for 0..n : i {
+            double s = 0.0;
+            // (R R^T)(i, j) sums R(i, k) R(j, k) (Lower); (R^T R)(i, j) sums
+            // R(k, i) R(k, j) (Upper). Each factor is inside the stored triangle only for
+            // k <= min(i, j) -- Lower stores row >= column, Upper column >= row.
+            for 0..=minv(i, j) : k {
+                const double r1 =
+                    upper ? double(f[mat_ix(layout, ldf, k, i)]) : double(f[mat_ix(layout, ldf, i, k)]);
+                const double r2 =
+                    upper ? double(f[mat_ix(layout, ldf, k, j)]) : double(f[mat_ix(layout, ldf, j, k)]);
+                s += r1 * r2;
+            }
+            col += absd(s - a0[mat_ix(layout, lda, i, j)]);
+        }
+        worst = maxv(worst, col);
+    }
+    const double anorm = norm1(layout, n, n, a0, lda);
+    if (anorm == 0.0) { return worst == 0.0 ? 0.0 : 1e30; }
+    return worst / (double(maxv(n, i64(1))) * anorm * eps);
+}
+
+// One Cholesky of a random SPD n x n A, both triangles: DGET01's ratio on the stored factor,
+// the other triangle left as the caller's (-7 survives), and the same bits at ld + 5.
+function<T> potrf_case(Layout layout, i64 n, Rng* g, T z) -> int {
+    int fails = 0;
+    const double eps = eps_of(z);
+    for 0..2 : ui {
+        const bool upper = ui == 1;
+        const Uplo uplo = upper ? Uplo::Upper : Uplo::Lower;
+        const string what = `potrf {layout_name(layout)} {n}x{n} {prec_name(z)} {upper ? "upper" : "lower"}`;
+        RandMat<T> am = spd_mat(layout, n, g, z);
+        T* f = tri_copy(layout, n, am.x, am.ld, am.ld, upper);
+        const BlasResult r = vpotrf(layout, uplo, n, f, am.ld);
+        fails += ok(`${what}: reports ok`, r.tag == BlasResult::ok);
+        const double ratio = chol_ratio(layout, n, am.x0, am.ld, f, am.ld, upper, eps);
+        fails += ok(`${what}: A = R R^T or R^T R (ratio {ratio})`, ratio <= RATIO_MAX);
+        bool untouched = true;
+        for 0..n : i {
+            for 0..n : j {
+                if (upper ? j < i : j > i) { untouched = untouched && f[mat_ix(layout, am.ld, i, j)] == T(-7.0); }
+            }
+        }
+        fails += ok(`${what}: the other triangle left alone`, untouched);
+        // another leading dimension gives the same bits
+        const i64 ld2 = am.ld + 5;
+        T* f2 = tri_copy(layout, n, am.x, am.ld, ld2, upper);
+        const BlasResult r2 = vpotrf(layout, uplo, n, f2, ld2);
+        fails += ok(`${what}: the same bits at ld + 5`,
+                    r2.tag == BlasResult::ok && same_tri(layout, n, f, am.ld, f2, ld2, upper));
+        free(f2);
+        free(f);
+    }
+    return fails;
+}
+
+// Solves with a random SPD A, both triangles: potrs by DGET02's residual ratio, and posv the
+// same bits as potrf then potrs.
+function<T> spd_solve_case(Layout layout, i64 n, i64 nrhs, Rng* g, T z) -> int {
+    int fails = 0;
+    const string what = `spd {layout_name(layout)} n {n} nrhs {nrhs} {prec_name(z)}`;
+    const double eps = eps_of(z);
+    for 0..2 : ui {
+        const bool upper = ui == 1;
+        const Uplo uplo = upper ? Uplo::Upper : Uplo::Lower;
+        const string tri = upper ? "upper" : "lower";
+        RandMat<T> am = spd_mat(layout, n, g, z);
+        RandMat<T> bm = RandMat(layout, n, nrhs, 3, g, z);
+        T* f = copy_mat(layout, n, n, am.x, am.ld, am.ld);
+        fails += ok(`${what} {tri}: potrf reports ok`, vpotrf(layout, uplo, n, f, am.ld).tag == BlasResult::ok);
+        T* x = copy_mat(layout, n, nrhs, bm.x, bm.ld, bm.ld);
+        const BlasResult r = vpotrs(layout, uplo, n, nrhs, f, am.ld, x, bm.ld, null, 0);
+        const double ratio = solve_ratio(layout, false, n, nrhs, am.x0, am.ld, bm.x0, x, bm.ld, eps);
+        fails += ok(`${what} {tri}: potrs solves (ratio {ratio})`, r.tag == BlasResult::ok && ratio <= RATIO_MAX);
+        // posv: potrf and potrs in one call, the same bits
+        T* a2 = copy_mat(layout, n, n, am.x, am.ld, am.ld);
+        T* x2 = copy_mat(layout, n, nrhs, bm.x, bm.ld, bm.ld);
+        const BlasResult rs = vposv(layout, uplo, n, nrhs, a2, am.ld, x2, bm.ld, null, 0);
+        fails += ok(`${what} {tri}: posv the same bits as potrf, potrs`,
+                    rs.tag == BlasResult::ok && same_bits(layout, n, nrhs, x, bm.ld, x2, bm.ld));
+        free(x2);
+        free(a2);
+        free(x);
+        free(f);
+    }
+    return fails;
+}
+
+// A diagonal-dominant A with A(3, 3) = -1: the first failing leading minor is order 4.
+function<T> diag_not_positive_case(Layout layout, Rng* g, T z) -> int {
+    const i64 n = 9;
+    RandMat<T> am = spd_mat(layout, n, g, z);
+    am.x[mat_ix(layout, am.ld, 3, 3)] = T(-1.0);
+    T* f = copy_mat(layout, n, n, am.x, am.ld, am.ld);
+    const BlasResult r = vpotrf(layout, Uplo::Lower, n, f, am.ld);
+    int fails =
+        ok(`potrf {layout_name(layout)} {prec_name(z)}: A(3, 3) = -1 is not positive definite at 4`,
+           r.tag == BlasResult::error && r.error.tag == SolveError::not_positive_definite &&
+               r.error.not_positive_definite == 4);
+    free(f);
+    return fails;
+}
+
+// Not positive definite at a known minor: [[1, 2], [2, 1]]'s leading minor of order 2 is -1
+// (the correlation defeats it, not the diagonal), reported at 2, and posv leaves B as it was;
+// a diagonal-dominant A with A(3, 3) = -1 fails at 4, in f64 and f32.
+function not_positive_cases(Rng* g) -> int {
+    int fails = 0;
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        double<4> a;
+        a[mat_ix(layout, 2, 0, 0)] = 1.0;
+        a[mat_ix(layout, 2, 0, 1)] = 2.0;
+        a[mat_ix(layout, 2, 1, 0)] = 2.0;
+        a[mat_ix(layout, 2, 1, 1)] = 1.0;
+        double<4> b;
+        b[0] = 3.0;
+        b[1] = 4.0;
+        b[2] = 4.0;   // B(1, 0) at both layouts' entries (col: b[1], row: b[2])
+        b[3] = 7.0;
+        const BlasResult r = dpotrf(layout, Uplo::Lower, 2, &a[0], 2);
+        fails += ok(`potrf {layout_name(layout)}: [[1, 2], [2, 1]] is not positive definite at 2`,
+                    r.tag == BlasResult::error && r.error.tag == SolveError::not_positive_definite &&
+                        r.error.not_positive_definite == 2);
+        const BlasResult rs = dposv(layout, Uplo::Lower, 2, 1, &a[0], 2, &b[0], 2, null, 0);
+        const bool untouched = b[mat_ix(layout, 2, 0, 0)] == 3.0 && b[mat_ix(layout, 2, 1, 0)] == 4.0;
+        fails += ok(`posv {layout_name(layout)}: not positive definite, B left as it was`,
+                    rs.tag == BlasResult::error && untouched);
+    }
+    fails += diag_not_positive_case(Layout::ColMajor, g, 0.0);
+    fails += diag_not_positive_case(Layout::RowMajor, g, 0.0f);
+    return fails;
+}
+
 // A random triangle of order na in an na x na A (the other triangle NaN, never to be read), its
 // diagonal outweighing its row, so the solution stays in range in f32 at any order.
 function<T> tri_mat(Layout layout, bool upper, i64 na, Rng* g, T z) -> RandMat<T> {
@@ -377,6 +566,17 @@ function position_cases() -> int {
     fails += ok("trsm ldb < m is argument 12", position_of(dtrsm(cm, Side::Left, Uplo::Upper, nt, UnitDiag::NonUnit, 3, 2, 1.0, &m[0], 3, &m[0], 2, null, 0)) == 12);
     fails += ok("trsm lwork short is argument 14", position_of(dtrsm(cm, Side::Left, Uplo::Upper, nt, UnitDiag::NonUnit, 200, 2, 1.0, &m[0], 200, &m[0], 200, &m[0], 1)) == 14);
     fails += ok("laswp k2 < k1 is argument 6", position_of(dlaswp(cm, 2, &m[0], 4, 3, 2, &p[0], 1)) == 6);
+    fails += ok("potrf n < 0 is argument 3", position_of(dpotrf(cm, Uplo::Lower, -1, &m[0], 1)) == 3);
+    fails += ok("potrf lda < n is argument 5", position_of(dpotrf(cm, Uplo::Lower, 3, &m[0], 2)) == 5);
+    fails += ok("potrf lda < n (row) is argument 5", position_of(dpotrf(rm, Uplo::Lower, 3, &m[0], 2)) == 5);
+    fails += ok("potrs n < 0 is argument 3", position_of(dpotrs(cm, Uplo::Lower, -1, 1, &m[0], 1, &m[0], 1, null, 0)) == 3);
+    fails += ok("potrs nrhs < 0 is argument 4", position_of(dpotrs(cm, Uplo::Lower, 2, -1, &m[0], 2, &m[0], 2, null, 0)) == 4);
+    fails += ok("potrs lda < n is argument 6", position_of(dpotrs(cm, Uplo::Lower, 3, 2, &m[0], 2, &m[0], 2, null, 0)) == 6);
+    fails += ok("potrs ldb < nrhs (row) is argument 8", position_of(dpotrs(rm, Uplo::Lower, 2, 3, &m[0], 2, &m[0], 2, null, 0)) == 8);
+    fails += ok("potrs lwork short is argument 10", position_of(dpotrs(cm, Uplo::Lower, 200, 1, &m[0], 200, &m[0], 200, &m[0], 1)) == 10);
+    fails += ok("posv n < 0 is argument 3", position_of(dposv(cm, Uplo::Lower, -1, 1, &m[0], 1, &m[0], 1, null, 0)) == 3);
+    fails += ok("posv ldb < n is argument 8", position_of(dposv(cm, Uplo::Lower, 3, 1, &m[0], 3, &m[0], 2, null, 0)) == 8);
+    fails += ok("posv lwork short is argument 10", position_of(dposv(cm, Uplo::Lower, 200, 1, &m[0], 200, &m[0], 200, &m[0], 1)) == 10);
     return fails;
 }
 
@@ -403,9 +603,20 @@ function main() -> int {
         fails += trsm_case(layout, 9, 70, &g, 0.0);
         fails += trsm_case(layout, 150, 40, &g, 0.0);
         fails += trsm_case(layout, 40, 150, &g, 0.0f);
+        fails += potrf_case(layout, 1, &g, 0.0);
+        fails += potrf_case(layout, 2, &g, 0.0);
+        fails += potrf_case(layout, 9, &g, 0.0);
+        fails += potrf_case(layout, 70, &g, 0.0);
+        fails += potrf_case(layout, 5, &g, 0.0f);
+        fails += potrf_case(layout, 9, &g, 0.0f);
+        fails += spd_solve_case(layout, 1, 1, &g, 0.0);
+        fails += spd_solve_case(layout, 9, 3, &g, 0.0);
+        fails += spd_solve_case(layout, 150, 100, &g, 0.0);
+        fails += spd_solve_case(layout, 150, 100, &g, 0.0f);
     }
     fails += singular_cases(&g);
     fails += laswp_cases(&g);
+    fails += not_positive_cases(&g);
     fails += position_cases();
     if (fails == 0) { print("[OK] lu"); }
     return fails;

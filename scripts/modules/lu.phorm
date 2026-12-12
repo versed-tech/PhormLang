@@ -1,5 +1,6 @@
 // lu -- LU factorization with partial pivoting and its solves (the dense solve an implicit step
-// needs): ?laswp, ?getrf, ?getrs, ?gesv, f64 and f32.
+// needs): ?laswp, ?getrf, ?getrs, ?gesv, and the symmetric positive definite Cholesky family
+// ?potrf / ?potrs / ?posv, f64 and f32.
 //
 // Ports of LAPACK's (lapack-netlib/SRC dlaswp, dgetrf2, dgetrf, dgetrs, dgesv): the same pivoting,
 // the same recursive panel (getrf2), the same blocking (getrf's panels of GETRF_NB = 64 columns,
@@ -397,6 +398,127 @@ export function sgesv(Layout layout, i64 n, i64 nrhs, float* a, i64 lda, i64* ip
     return gesv<float>(layout, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
 }
 
+// ---- potrf, potrs, posv: symmetric positive definite (Cholesky) --------------------------
+
+// The work potrs needs: its two triangular solves' (the factorization needs none).
+export function<T> potrs_work_size(T z, Layout layout, i64 n, i64 nrhs) -> i64 {
+    return vtrsm_work(z, layout, Side::Left, n, nrhs);
+}
+export function dpotrs_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return potrs_work_size(0.0, layout, n, nrhs); }
+export function spotrs_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return potrs_work_size(0.0f, layout, n, nrhs); }
+
+// The work posv needs: its solve's, the factorization's is none.
+export function<T> posv_work_size(T z, Layout layout, i64 n, i64 nrhs) -> i64 {
+    return potrs_work_size(z, layout, n, nrhs);
+}
+export function dposv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return posv_work_size(0.0, layout, n, nrhs); }
+export function sposv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return posv_work_size(0.0f, layout, n, nrhs); }
+
+// A = U^T U (Upper) or L L^T (Lower) for an SPD A: the factor over the stored triangle, the
+// other triangle left as the caller's (LAPACK's DPOTRF, unblocked -- the same form DPBTRF runs
+// below its blocking threshold). not_positive_definite(j), 1-based, when the leading minor of
+// order j is not positive. Written once over both layouts through the row and column steps;
+// the ternaries pick the stored triangle's (row, col) per access.
+// LAPACKE_dpotrf's positions: 1 layout, 2 uplo, 3 n, 4 a, 5 lda.
+#inline function<T> potrf(Layout layout, Uplo uplo, i64 n, T* a, i64 lda) -> BlasResult {
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    lda_args(layout, n, n, lda, 5)!;
+    if (n == 0) { return BlasResult::ok(0); }
+    const i64 rs = row_step(layout, lda);
+    const i64 cs = col_step(layout, lda);
+    const bool upper = uplo == Uplo::Upper;
+    for 0..n : i {
+        // the diagonal: A(i,i) minus the squares of the factored entries leading to it
+        T s = *(at(a, rs, cs, i, i));
+        for 0..i : k {
+            const T t = *(at(a, rs, cs, upper ? k : i, upper ? i : k));
+            s -= t * t;
+        }
+        if (s <= T(0)) { return BlasResult::error(SolveError::not_positive_definite(int(i + 1))); }
+        s = sqrt(s);
+        *(at(a, rs, cs, i, i)) = s;
+        // the panel past the diagonal: Lower updates column i, Upper row i, one entry at a time
+        for (i + 1)..n : j {
+            T u = *(at(a, rs, cs, upper ? i : j, upper ? j : i));
+            for 0..i : k {
+                const T e1 = *(at(a, rs, cs, upper ? k : i, upper ? i : k));
+                const T e2 = *(at(a, rs, cs, upper ? k : j, upper ? j : k));
+                u -= e1 * e2;
+            }
+            *(at(a, rs, cs, upper ? i : j, upper ? j : i)) = u / s;
+        }
+    }
+    return BlasResult::ok(0);
+}
+export function dpotrf(Layout layout, Uplo uplo, i64 n, double* a, i64 lda) -> BlasResult {
+    return potrf<double>(layout, uplo, n, a, lda);
+}
+export function spotrf(Layout layout, Uplo uplo, i64 n, float* a, i64 lda) -> BlasResult {
+    return potrf<float>(layout, uplo, n, a, lda);
+}
+
+// A X = B with potrf's factor, B n x nrhs overwritten by X (LAPACK's DPOTRS): Lower solves
+// L Y = B then L^T X = Y; Upper solves U^T Y = B then U X = Y. The factor's diagonal is not
+// unit, so both solves are NonUnit.
+function<T> potrs_core(Layout layout, Uplo uplo, i64 n, i64 nrhs, const T* a, i64 lda, T* b, i64 ldb, T* work,
+                       i64 lwork) -> BlasResult {
+    const bool upper = uplo == Uplo::Upper;
+    vtrsm(layout, Side::Left, uplo, upper ? Transpose::Trans : Transpose::NoTrans, UnitDiag::NonUnit, n, nrhs, T(1),
+          a, lda, b, ldb, work, lwork)!;
+    vtrsm(layout, Side::Left, uplo, upper ? Transpose::NoTrans : Transpose::Trans, UnitDiag::NonUnit, n, nrhs, T(1),
+          a, lda, b, ldb, work, lwork)!;
+    return BlasResult::ok(0);
+}
+
+// LAPACKE_dpotrs's positions: 1 layout, 2 uplo, 3 n, 4 nrhs, 5 a, 6 lda, 7 b, 8 ldb; then
+// 9 work, 10 lwork.
+#inline function<T> potrs(Layout layout, Uplo uplo, i64 n, i64 nrhs, const T* a, i64 lda, T* b, i64 ldb, T* work,
+                          i64 lwork) -> BlasResult {
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (nrhs < 0) { return bad_argument(4, "nrhs < 0"); }
+    lda_args(layout, n, n, lda, 6)!;
+    ldb_args(layout, n, nrhs, ldb, 8)!;
+    const i64 need = potrs_work_size(T(0), layout, n, nrhs);
+    if (work !=@ null && lwork < need) { return bad_argument(10, "lwork below the work size"); }
+    if (n == 0 || nrhs == 0) { return BlasResult::ok(0); }
+    Workspace<T> ws = Workspace(work, need);
+    return potrs_core(layout, uplo, n, nrhs, a, lda, b, ldb, ws.p, need);
+}
+export function dpotrs(Layout layout, Uplo uplo, i64 n, i64 nrhs, const double* a, i64 lda, double* b, i64 ldb,
+                       double* work, i64 lwork) -> BlasResult {
+    return potrs<double>(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
+}
+export function spotrs(Layout layout, Uplo uplo, i64 n, i64 nrhs, const float* a, i64 lda, float* b, i64 ldb,
+                       float* work, i64 lwork) -> BlasResult {
+    return potrs<float>(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
+}
+
+// A X = B: potrf, then potrs (LAPACK's DPOSV; LAPACKE_dposv's positions: 1 layout, 2 uplo,
+// 3 n, 4 nrhs, 5 a, 6 lda, 7 b, 8 ldb; then 9 work, 10 lwork). A non-SPD A is reported at its
+// failing minor and B left as it was, as DPOSV leaves it.
+#inline function<T> posv(Layout layout, Uplo uplo, i64 n, i64 nrhs, T* a, i64 lda, T* b, i64 ldb, T* work,
+                         i64 lwork) -> BlasResult {
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (nrhs < 0) { return bad_argument(4, "nrhs < 0"); }
+    lda_args(layout, n, n, lda, 6)!;
+    ldb_args(layout, n, nrhs, ldb, 8)!;
+    const i64 need = posv_work_size(T(0), layout, n, nrhs);
+    if (work !=@ null && lwork < need) { return bad_argument(10, "lwork below the work size"); }
+    if (n == 0) { return BlasResult::ok(0); }
+    Workspace<T> ws = Workspace(work, need);
+    potrf(layout, uplo, n, a, lda)!;
+    if (nrhs == 0) { return BlasResult::ok(0); }
+    return potrs_core(layout, uplo, n, nrhs, a, lda, b, ldb, ws.p, need);
+}
+export function dposv(Layout layout, Uplo uplo, i64 n, i64 nrhs, double* a, i64 lda, double* b, i64 ldb,
+                      double* work, i64 lwork) -> BlasResult {
+    return posv<double>(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
+}
+export function sposv(Layout layout, Uplo uplo, i64 n, i64 nrhs, float* a, i64 lda, float* b, i64 ldb,
+                      float* work, i64 lwork) -> BlasResult {
+    return posv<float>(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
+}
+
 // ---- by precision, for generic callers ----------------------------------------------------
 
 export function vgetrf(Layout layout, i64 m, i64 n, double* a, i64 lda, i64* ipiv, double* work,
@@ -422,4 +544,26 @@ export function vgesv(Layout layout, i64 n, i64 nrhs, double* a, i64 lda, i64* i
 export function vgesv(Layout layout, i64 n, i64 nrhs, float* a, i64 lda, i64* ipiv, float* b, i64 ldb, float* work,
                       i64 lwork) -> BlasResult {
     return sgesv(layout, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+export function vpotrf(Layout layout, Uplo uplo, i64 n, double* a, i64 lda) -> BlasResult {
+    return dpotrf(layout, uplo, n, a, lda);
+}
+export function vpotrf(Layout layout, Uplo uplo, i64 n, float* a, i64 lda) -> BlasResult {
+    return spotrf(layout, uplo, n, a, lda);
+}
+export function vpotrs(Layout layout, Uplo uplo, i64 n, i64 nrhs, const double* a, i64 lda, double* b, i64 ldb,
+                       double* work, i64 lwork) -> BlasResult {
+    return dpotrs(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
+}
+export function vpotrs(Layout layout, Uplo uplo, i64 n, i64 nrhs, const float* a, i64 lda, float* b, i64 ldb,
+                       float* work, i64 lwork) -> BlasResult {
+    return spotrs(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
+}
+export function vposv(Layout layout, Uplo uplo, i64 n, i64 nrhs, double* a, i64 lda, double* b, i64 ldb, double* work,
+                      i64 lwork) -> BlasResult {
+    return dposv(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
+}
+export function vposv(Layout layout, Uplo uplo, i64 n, i64 nrhs, float* a, i64 lda, float* b, i64 ldb, float* work,
+                      i64 lwork) -> BlasResult {
+    return sposv(layout, uplo, n, nrhs, a, lda, b, ldb, work, lwork);
 }
