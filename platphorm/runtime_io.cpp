@@ -4,6 +4,7 @@
 #include <platphorm/actor_runtime.h>
 #include <platphorm/context_switch.h>
 #include <platphorm/io_backend.h>
+#include <platphorm/noinline.h>
 #include <platphorm/race_perturb.h>
 #include <platphorm/runtime_helpers.h>   // RuntimeSymbolList
 #include <platphorm/steady_ms.h>
@@ -243,28 +244,6 @@ static IoStat statOf(ActorIoCall c) {
     throw std::logic_error("statOf: an unknown ActorIoCall");
 }
 
-ActorIoRequest actorIoRequest(ActorIoCall call, int64_t sock, void* buf, size_t size, int64_t timeoutMs,
-                              const char* host, int port) {
-    ActorIoRequest r{};
-    r.call = call;
-    switch (call) {
-        case ActorIoCall::Accept: r.args.kind = ActorIoKind::Accept; break;
-        case ActorIoCall::Read:
-        case ActorIoCall::ReadTmo:
-        case ActorIoCall::Select: r.args.kind = ActorIoKind::Read; break;
-        case ActorIoCall::Write: r.args.kind = ActorIoKind::Write; break;
-        case ActorIoCall::Connect: r.args.kind = ActorIoKind::Connect; break;
-        case ActorIoCall::Park: r.args.kind = ActorIoKind::Ready; break;
-    }
-    r.args.sock = static_cast<SocketHandle>(sock);
-    r.args.buf = buf;
-    r.args.size = size;
-    r.args.host = host;
-    r.args.port = static_cast<uint16_t>(port);
-    r.timeoutMs = timeoutMs;
-    return r;
-}
-
 // The call is over: the wait cleared and the I/O idle again, the result handed back. A connect's
 // socket is the caller's now when it connected, and closed when it did not.
 static ActorIoStepResult ioDone(RuntimeActor* a, const ActorIoRequest& req, int64_t result, int64_t* out) {
@@ -286,8 +265,7 @@ static ActorIoStepResult ioDone(RuntimeActor* a, const ActorIoRequest& req, int6
 // retrying a failing accept in a loop would otherwise never give its worker up.
 static ActorIoStepResult ioFinishedNow(RuntimeActor* a, const ActorIoRequest& req, int64_t r, int64_t* out) {
     if (r >= 0) {
-        phorm_actor_bump_reductions(actorReductionBudget() / 100);
-        if (movesBytes(req.call)) phorm_actor_bump_bytes(static_cast<size_t>(r));
+        actorChargeIoNow(movesBytes(req.call) ? static_cast<size_t>(r) : 0);
         return ioDone(a, req, r, out);
     }
     actorTrace("IO_FAILED_NOW actor %p call=%d result=%lld", a, int(req.call), (long long)r);
@@ -401,33 +379,47 @@ static ActorIoStepResult ioResume(RuntimeActor* a, const ActorIoRequest& req, co
 #pragma warning(disable: 4297)  // throw in extern "C" -- intentional invariant violation
 #endif
 
-ActorIoStepResult actorIoStep(RuntimeActor* a, const ActorIoRequest& req, int64_t* out) {
-    actorWaitOwnerCheck(a, "an I/O step");
+// The deadline a call's first step sets: 0 for none.
+static int64_t ioDeadlineOf(const ActorIoRequest& req) {
+    return req.timeoutMs >= 0 ? steadyNowMs() + req.timeoutMs : 0;
+}
+
+// A connect's step: its socket is made by the first step and kept in the actor, so its args are a
+// copy carrying that socket. Its own function so the other calls' steps need no copy.
+static PHORM_NOINLINE ActorIoStepResult connectStep(RuntimeActor* a, const ActorIoRequest& req, int64_t* out) {
     ActorIoArgs args = req.args;
     if (a->ioPhase != kIoIdle) {
-        if (req.call == ActorIoCall::Connect) args.sock = a->ioConnectSock;
+        args.sock = a->ioConnectSock;
         return ioResume(a, req, args, out);
     }
-    if (req.call == ActorIoCall::Select) {
-        // Eager mailbox probe. mailboxMutex serialises with send(); a message already there is
-        // returned without touching the socket (the caller receive()s, and its next select parks).
-        std::lock_guard<std::mutex> lock(a->mailboxMutex);
-        if (!a->mailbox.empty()) {
-            *out = -1;
-            return ActorIoStepResult::Done;
-        }
+    IoBackend::ensureInitialized();
+    a->ioConnectSock = IoBackend::createSocket();
+    if (a->ioConnectSock == INVALID_SOCKET_HANDLE) {
+        *out = -static_cast<int64_t>(IoBackend::getLastError());
+        return ActorIoStepResult::Done;
     }
-    if (req.call == ActorIoCall::Connect) {
-        IoBackend::ensureInitialized();
-        a->ioConnectSock = IoBackend::createSocket();
-        if (a->ioConnectSock == INVALID_SOCKET_HANDLE) {
-            *out = -static_cast<int64_t>(IoBackend::getLastError());
-            return ActorIoStepResult::Done;
-        }
-        args.sock = a->ioConnectSock;
-    }
-    a->ioDeadline = req.timeoutMs >= 0 ? steadyNowMs() + req.timeoutMs : 0;
+    args.sock = a->ioConnectSock;
+    a->ioDeadline = ioDeadlineOf(req);
     return ioAttempt(a, req, args, out);
+}
+
+// Select's eager mailbox probe. mailboxMutex serialises with send(); a message already there is
+// returned without touching the socket (the caller receive()s, and its next select parks).
+static PHORM_NOINLINE bool mailboxHasMessage(RuntimeActor* a) {
+    std::lock_guard<std::mutex> lock(a->mailboxMutex);
+    return !a->mailbox.empty();
+}
+
+ActorIoStepResult actorIoStep(RuntimeActor* a, const ActorIoRequest& req, int64_t* out) {
+    actorWaitOwnerCheck(a, "an I/O step");
+    if (req.call == ActorIoCall::Connect) return connectStep(a, req, out);
+    if (a->ioPhase != kIoIdle) return ioResume(a, req, req.args, out);
+    if (req.call == ActorIoCall::Select && mailboxHasMessage(a)) {
+        *out = -1;
+        return ActorIoStepResult::Done;
+    }
+    a->ioDeadline = ioDeadlineOf(req);
+    return ioAttempt(a, req, req.args, out);
 }
 
 #ifdef _MSC_VER

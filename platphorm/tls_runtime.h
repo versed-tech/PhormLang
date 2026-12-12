@@ -129,4 +129,9 @@ int32_t phorm_preempt_slot_disp(int slot);
 // than before it (noinline.h).
 PHORM_NOINLINE int64_t phorm_preempt_slot_read(int slot);
 PHORM_NOINLINE void phorm_preempt_slot_write(int slot, int64_t value);
+// This thread's slot itself, for a caller that reads and writes it several times while staying
+// on this thread (the worker's frame around a run, a charge with no switch inside): one call
+// rather than one per access. The address belongs to the calling thread; never keep it across
+// a fiber switch.
+PHORM_NOINLINE int64_t* phorm_preempt_slot_addr(int slot);
 void phorm_preempt_slots_reserve();

@@ -80,12 +80,19 @@ extern "C" void phorm_actor_bump_reductions(int64_t units) {
         units = static_cast<int64_t>(actorReductionBudget());
     // A running actor's budget is in its worker's slot (tls_runtime.h), not in `state`.
     (void)state;
-    phorm_preempt_slot_write(PHORM_PREEMPT_BUDGET, phorm_preempt_slot_read(PHORM_PREEMPT_BUDGET) - units);
+    *phorm_preempt_slot_addr(PHORM_PREEMPT_BUDGET) -= units;
 }
 
 int actorReductionBudget() {
     static const int budget = kActorReductionBudget.asInt();
     return budget;
+}
+
+void actorChargeIoNow(size_t bytes) {
+    static const int perUnit = kReductionBytesPerUnit.asInt();
+    int64_t units = actorReductionBudget() / 100;
+    if (perUnit > 0) units += static_cast<int64_t>(bytes / static_cast<size_t>(perUnit));
+    phorm_actor_bump_reductions(units);
 }
 
 static const RuntimeSymbol kActorStateSymbols[] = {

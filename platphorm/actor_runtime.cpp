@@ -153,9 +153,20 @@ static constexpr int kNextSlotRuns = 3;
 // the worker that saw its readiness, not stealable, and nobody is woken for it. A second and later
 // go to the shard, and one other worker is woken after the poll (wakeAfterPoll).
 static thread_local bool t_inPoll = false;
+// The second and later actors a poll wakes, queued on this worker's shard in one batch as the poll
+// returns (flushPollBatch): one shard lock a poll rather than one a wake (13 wakes a poll at 16
+// connections on a worker), as Go's netpoll injects its list. Each holds its queue entry's
+// reference, taken as it joins.
+static constexpr int kPollBatchMax = 64;
+static thread_local RuntimeActor* t_pollBatch[kPollBatchMax];
+static thread_local int t_pollBatchLen = 0;
 struct InPollScope {
-    InPollScope() { t_inPoll = true; }
-    ~InPollScope() { t_inPoll = false; }
+    ActorRuntime* rt;
+    explicit InPollScope(ActorRuntime* r) : rt(r) { t_inPoll = true; }
+    ~InPollScope() {
+        t_inPoll = false;
+        rt->flushPollBatch();
+    }
 };
 // Whether this worker holds a searching_ count its waker took for it (wakeIdleSleeper): it was
 // posted off the idle semaphore and has not reached the queues yet, so a push meanwhile wakes
@@ -345,14 +356,12 @@ Flag kActorInvariants{"actor-invariants", FlagTier::Debug, CacheImpact::RuntimeO
 // A plain global read lazily, NOT a function-local static: it is read about ten times per message,
 // and a function-local static's thread-safe initialization checks a per-thread epoch on every
 // read. Relaxed, a plain load on x86; two threads resolving it at once both store the same value.
-static std::atomic<int> g_actorInvariantsState{-1};   // -1 unread, else the flag
+// The inline read is g_actorInvariants (actor_runtime.h).
+std::atomic<int> g_actorInvariantsState{-1};   // -1 unread, else the flag
 
-inline bool g_actorInvariants() {
-    int v = g_actorInvariantsState.load(std::memory_order_relaxed);
-    if (v < 0) {
-        v = kActorInvariants.asBool() ? 1 : 0;
-        g_actorInvariantsState.store(v, std::memory_order_relaxed);
-    }
+bool actorInvariantsResolve() {
+    const int v = kActorInvariants.asBool() ? 1 : 0;
+    g_actorInvariantsState.store(v, std::memory_order_relaxed);
     return v != 0;
 }
 
@@ -367,7 +376,7 @@ inline bool g_actorInvariants() {
 // <dir>/actor_trace.<pid>.<tid>.log. Multiple phorm.exe processes can
 // trace concurrently without clobbering.
 #include <platphorm/phorm_trace.h>
-static TraceCategory g_actorTraceCategory(kActorTrace, "actor_trace", /*flushEachWrite=*/false);
+TraceCategory g_actorTraceCategory(kActorTrace, "actor_trace", /*flushEachWrite=*/false);
 
 // Runtime toggle: call from anywhere (e.g., a single test's setup) to
 // enable actor tracing for just that scope without setting PHORM_ACTOR_TRACE
@@ -375,8 +384,6 @@ static TraceCategory g_actorTraceCategory(kActorTrace, "actor_trace", /*flushEac
 extern "C" void phorm_actor_trace_set_enabled(int on) {
     g_actorTraceCategory.setEnabled(on != 0);
 }
-
-void actorTrace(const char* fmt, ...);
 
 class TracedLock {
     std::unique_lock<std::mutex> lock_;
@@ -423,19 +430,15 @@ ActorRuntime::~ActorRuntime() {
 // to find. The buffer flushes
 // automatically when full and on atexit / SEH via TraceFileRegistry.
 
-bool actorTraceEnabled() { return g_actorTraceCategory.enabled(); }
-
-void actorTrace(const char* fmt, ...) {
-    if (!g_actorTraceCategory.enabled()) return;
+void actorTraceWrite(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
     g_actorTraceCategory.write(fmt, args);
     va_end(args);
 }
 
-// One lifecycle event of `a` into its ring (ActorDiag::life).
-static void noteLife(RuntimeActor* a, char what, char site) {
-    if (!g_actorInvariants()) return;
+// One lifecycle event of `a` into its ring (ActorDiag::life); noteLife checks the gate inline.
+static void noteLifeOn(RuntimeActor* a, char what, char site) {
     ActorDiag& d = *a->diag;
     const uint32_t at = d.lifeNext.fetch_add(1, std::memory_order_relaxed);
     ActorDiag::LifeEvent& e = d.life[at % ActorDiag::kLifeEvents];
@@ -443,6 +446,9 @@ static void noteLife(RuntimeActor* a, char what, char site) {
     e.site = site;
     e.tid = getCurrentThreadId();
     e.tsc = __rdtsc();
+}
+static inline void noteLife(RuntimeActor* a, char what, char site) {
+    if (g_actorInvariants()) noteLifeOn(a, what, site);
 }
 
 // =============================================================================
@@ -616,8 +622,8 @@ static void checkOnItsThread(const RuntimeActor* a, const char* what, const char
 // What a fiber holds as it switches back to its worker, checked at every yield and death switch:
 // it runs on the thread that switched it in, it is the thread's current actor, and it is Running
 // (Dead on a death or a kill).
-void actorSwitchOutCheck(const ActorState* s, const char* where) {
-    if (!g_actorInvariants() || !s || !s->runtimeActor) return;
+void actorSwitchOutCheckOn(const ActorState* s, const char* where) {
+    if (!s || !s->runtimeActor) return;
     RuntimeActor* a = s->runtimeActor;
     checkOnItsThread(a, "switches out on a thread other than the one that switched it in (x: this thread; y: that one)",
                      where);
@@ -636,8 +642,8 @@ void actorSwitchOutCheck(const ActorState* s, const char* where) {
 // The actor the calling fiber is, checked at a runtime entry: it must be switched in on this
 // thread. A stale or foreign state (one read through another thread's TLS block) names the culprit
 // here, before it arms, parks or switches out through another actor.
-void actorEntryCheck(const ActorState* s, const char* where) {
-    if (!g_actorInvariants() || !s || !s->runtimeActor) return;
+void actorEntryCheckOn(const ActorState* s, const char* where) {
+    if (!s || !s->runtimeActor) return;
     checkOnItsThread(s->runtimeActor, "a runtime entry on a thread the actor is not switched in on (x: this thread; y: "
                                       "the one it is on)",
                      where);
@@ -645,8 +651,8 @@ void actorEntryCheck(const ActorState* s, const char* where) {
 
 // A write to an actor's wait state, which only its own fiber (or, for an interpreted actor, its
 // worker) makes: the thread must be the one it is switched in on.
-void actorWaitOwnerCheck(const RuntimeActor* a, const char* where) {
-    if (!g_actorInvariants() || !a) return;
+void actorWaitOwnerCheckOn(const RuntimeActor* a, const char* where) {
+    if (!a) return;
     checkOnItsThread(a, "its wait state written from a thread it is not switched in on (x: this thread; y: the one it "
                         "is on)",
                      where);
@@ -1409,7 +1415,7 @@ void ActorRuntime::maintenanceTick(std::vector<IoCompletion>& completions) {
     // An actor op's completion is delivered inside the poll; `completions` holds only the
     // io_*_async API's, which no actor waits for.
     {
-        InPollScope inPoll;
+        InPollScope inPoll(this);
         IoBackend::poll(completions, 0);
     }
     wakeAfterPoll(static_cast<size_t>(t_homeShard));   // only a worker ticks: a shard of its own
@@ -1770,11 +1776,18 @@ RuntimeActor* ActorRuntime::takeNextSlot() {
 void ActorRuntime::scheduleWoken(RuntimeActor* actor) {
     static const bool slotOn = kActorNextSlot.asBool();
     static const bool pollSlotOn = kActorPollNextSlot.asBool();
-    // A wake made by this worker's own poll: the first takes the empty slot (t_inPoll says why).
-    if (pollSlotOn && t_inPoll && t_nextSlot == nullptr && t_homeShard >= 0) {
-        actor->queueRefs.fetch_add(1, std::memory_order_acq_rel);   // the slot's reference
-        t_nextSlot = actor;
-        actorTrace("NEXT_SLOT actor %p (from this worker's poll)", actor);
+    // A wake made by this worker's own poll: the first takes the empty slot (t_inPoll says why),
+    // the rest join the poll's batch for this worker's shard.
+    if (pollSlotOn && t_inPoll && t_homeShard >= 0) {
+        actor->queueRefs.fetch_add(1, std::memory_order_acq_rel);   // the slot's or the queue entry's
+        if (t_nextSlot == nullptr) {
+            t_nextSlot = actor;
+            actorTrace("NEXT_SLOT actor %p (from this worker's poll)", actor);
+            return;
+        }
+        if (t_pollBatchLen == kPollBatchMax) flushPollBatch();
+        t_pollBatch[t_pollBatchLen++] = actor;
+        actorTrace("POLL_BATCH actor %p", actor);
         return;
     }
     // Otherwise only for a wake made by an actor body on a worker: a wake from a timer or a
@@ -1921,6 +1934,24 @@ void ActorRuntime::sleepIdle(int timeoutMs) {
 // After this worker's own poll: the first actor it woke is in the next slot, and wakes nobody;
 // any more it woke are on its shard, so one other worker is woken for them (tokio notifies
 // another worker only when more than one task is queued).
+// The poll's batch onto this worker's shard, under one lock. No wake here: a worker's push to its
+// own shard wakes nobody (pushRunEntry, fast path 0), and wakeAfterPoll wakes one other worker
+// for what the poll queued.
+void ActorRuntime::flushPollBatch() {
+    const int n = t_pollBatchLen;
+    if (n == 0) return;
+    t_pollBatchLen = 0;
+    RunQueueShard& s = *runShards_[static_cast<size_t>(t_homeShard)];
+    {
+        auto lock = shardMutexLock(s.mtx);
+        for (int i = 0; i < n; ++i) s.queue.push_back(t_pollBatch[i]);
+        // Sequentially consistent, as pushRunEntry's size store (it says why).
+        s.size_.store(static_cast<int>(s.queue.size()), std::memory_order_seq_cst);
+        racePerturbYield();
+    }
+    actorTrace("PUSH_BATCH %d actors shard=%d", n, t_homeShard);
+}
+
 void ActorRuntime::wakeAfterPoll(size_t homeShard) {
     static const bool pollSlotOn = kActorPollNextSlot.asBool();
     if (!pollSlotOn) return;
@@ -2465,7 +2496,7 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
     actorTrace("IOCP_POLL_ENTER worker=%d timeout=%d", workerId, pollTimeoutMs);
     int count = 0;
     {
-        InPollScope inPoll;
+        InPollScope inPoll(this);
         count = IoBackend::poll(completions, pollTimeoutMs);
     }
     actorTrace("IOCP_POLL_EXIT worker=%d count=%d", workerId, count);
@@ -2538,7 +2569,8 @@ void ActorRuntime::pushRunEntry(RuntimeActor* actor, bool takeRef) {
     if (!actor) return;
     // BISECTION: PHORM_SKIP_SCHEDULE=1 makes schedule a no-op. Actors
     // never run — use only for isolated "measure spawn cost" runs.
-    if (kSkipSchedule) {
+    static const bool skipSchedule = kSkipSchedule.asBool();
+    if (skipSchedule) {
         static bool warned = false;
         if (!warned) { warned = true; std::fprintf(stderr, "[bisect] skip-schedule set -- actors never run\n"); }
         return;
@@ -2869,26 +2901,30 @@ static constexpr int64_t kIdleBudget = INT64_MAX / 4;
 // The switch-in / switch-out of the preemption slots (tls_runtime.h): while an actor runs, its
 // remaining budget lives in the WORKER's budget slot, where checks decrement it in place; between
 // runs it lives in ActorState::reductionsLeft. The previous values are restored on the way out,
-// so a thread running no actor is left with an idle budget and a zero limit.
+// so a thread running no actor is left with an idle budget and a zero limit. The scope lives on
+// the worker's frame, which the post-switch check holds to this thread, so the slots' addresses
+// are taken once and stay this thread's for the whole run.
 struct PreemptSlotScope {
     ActorState* state;
+    int64_t* budget;
+    int64_t* limit;
     int64_t prevBudget;
     int64_t prevLimit;
     explicit PreemptSlotScope(ActorState* s)
         : state(s),
-          prevBudget(phorm_preempt_slot_read(PHORM_PREEMPT_BUDGET)),
-          prevLimit(phorm_preempt_slot_read(PHORM_PREEMPT_STACK_LIMIT)) {
-        phorm_preempt_slot_write(PHORM_PREEMPT_BUDGET, state->reductionsLeft);
+          budget(phorm_preempt_slot_addr(PHORM_PREEMPT_BUDGET)),
+          limit(phorm_preempt_slot_addr(PHORM_PREEMPT_STACK_LIMIT)),
+          prevBudget(*budget),
+          prevLimit(*limit) {
+        *budget = state->reductionsLeft;
         // The limit it ran with: a coroutine's, when it was preempted inside one.
-        phorm_preempt_slot_write(PHORM_PREEMPT_STACK_LIMIT,
-                                 state->stackLimitNow ? state->stackLimitNow
-                                                      : static_cast<int64_t>(actorStackLimit(state)));
+        *limit = state->stackLimitNow ? state->stackLimitNow : static_cast<int64_t>(actorStackLimit(state));
     }
     ~PreemptSlotScope() {
-        state->reductionsLeft = static_cast<int>(phorm_preempt_slot_read(PHORM_PREEMPT_BUDGET));
-        state->stackLimitNow = phorm_preempt_slot_read(PHORM_PREEMPT_STACK_LIMIT);
-        phorm_preempt_slot_write(PHORM_PREEMPT_BUDGET, prevBudget > 0 ? prevBudget : kIdleBudget);
-        phorm_preempt_slot_write(PHORM_PREEMPT_STACK_LIMIT, prevLimit);
+        state->reductionsLeft = static_cast<int>(*budget);
+        state->stackLimitNow = *limit;
+        *budget = prevBudget > 0 ? prevBudget : kIdleBudget;
+        *limit = prevLimit;
     }
 };
 

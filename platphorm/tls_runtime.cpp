@@ -475,3 +475,16 @@ PHORM_NOINLINE void phorm_preempt_slot_write(int slot, int64_t value) {
         throw std::logic_error("phorm_preempt_slot_write: the preemption slots are not reserved");
     writePreemptSlot(slot, value);
 }
+
+PHORM_NOINLINE int64_t* phorm_preempt_slot_addr(int slot) {
+    if (!g_preemptReady.load(std::memory_order_acquire))
+        throw std::logic_error("phorm_preempt_slot_addr: the preemption slots are not reserved");
+#if defined(_WIN32)
+    if (g_slotOffsetVaries.load(std::memory_order_relaxed)) return &preemptSlots()[slot];
+    // The TEB's own address (NT_TIB::Self) plus the slot's displacement: the gs:[disp] the
+    // accessors read.
+    return reinterpret_cast<int64_t*>(__readgsqword(0x30) + static_cast<uint64_t>(g_preemptDisp[slot]));
+#else
+    return &phorm_preempt_slots[slot];
+#endif
+}

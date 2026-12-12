@@ -73,9 +73,9 @@ public:
     //              parallel-compile scheduler trace hunting a crash, whose events are per-module.
     TraceCategory(Flag& flag, const char* filePrefix, bool flushEachWrite);
 
-    // Resolves the gating flag on first call, memoized in state_. Out-of-line so
-    // this widely-included header needn't pull in the Flag definition.
-    bool enabled() const;
+    // The memoized state is read inline, a load and a compare at every call site; resolving
+    // the gating flag on first use is out of line so this header needn't pull in Flag.
+    bool enabled() const { return state_ >= 0 ? state_ != 0 : resolveEnabled(); }
 
     // Runtime toggle — forces enabled() regardless of the flag. Use to scope
     // tracing to a specific test or section without setting the env var. Cached
@@ -95,6 +95,8 @@ public:
     std::string threadFilePath() const;
 
 private:
+    bool resolveEnabled() const;
+
     Flag&       flag_;          // the gating flag
     const char* filePrefix_;
     bool        flushEachWrite_; // fflush per event (crash-durable, timing-perturbing)

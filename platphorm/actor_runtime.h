@@ -7,6 +7,7 @@
 #include <platphorm/io_backend.h>
 #include <platphorm/noinline.h>
 #include <platphorm/phorm_asan.h>   // PHORM_ASAN_BUILD: the worker's peer stack
+#include <platphorm/phorm_trace.h>  // TraceCategory: actorTrace's gate, inline
 #include <platphorm/sharded_map.h>
 
 #include <vector>
@@ -189,9 +190,17 @@ inline const char* toString(ExitReason r) {
 }
 
 // File-based trace for concurrent debugging (writes to trace/actor_trace.log)
-void actorTrace(const char* fmt, ...);
+extern TraceCategory g_actorTraceCategory;
 // Whether actorTrace writes anything: gate work done only to build its arguments.
-bool actorTraceEnabled();
+inline bool actorTraceEnabled() { return g_actorTraceCategory.enabled(); }
+// Formats and writes one event; call actorTrace, which checks the gate first.
+void actorTraceWrite(const char* fmt, ...);
+// The gate is checked at the call site, so a disabled trace on the request path costs a
+// load and a branch rather than a varargs call.
+template <typename... Args>
+inline void actorTrace(const char* fmt, Args... args) {
+    if (actorTraceEnabled()) actorTraceWrite(fmt, args...);
+}
 
 class ActorRuntime;
 
@@ -210,6 +219,9 @@ class ActorRuntime;
 //
 // The flag `actor-reduction-budget` (runtime_flags.cpp has its default and why), read once.
 int actorReductionBudget();
+// The charge for an I/O op that finished without waiting, in one bump: a hundredth of a budget,
+// plus `bytes` at the copy rate (phorm_actor_bump_bytes's).
+void actorChargeIoNow(size_t bytes);
 
 /**
  * ActorState - Per-actor interpreter execution state
@@ -397,14 +409,34 @@ void actorInvariant(RuntimeActor* a, const char* what, const char* where, uint64
 // Prints the reports a fiber queued; workers call it on their own stack, the crash handler too.
 void actorDrainInvariants();
 
+// --flag actor-invariants, read lazily: -1 unread, else the flag (actor_runtime.cpp).
+extern std::atomic<int> g_actorInvariantsState;
+bool actorInvariantsResolve();
+// Whether the invariant checks run: one relaxed load at each site, so a check that is off costs
+// a branch rather than a call.
+inline bool g_actorInvariants() {
+    const int v = g_actorInvariantsState.load(std::memory_order_relaxed);
+    return v >= 0 ? v != 0 : actorInvariantsResolve();
+}
+
+// The checks below, run when g_actorInvariants is on.
+void actorSwitchOutCheckOn(const ActorState* s, const char* where);
+void actorEntryCheckOn(const ActorState* s, const char* where);
+void actorWaitOwnerCheckOn(const RuntimeActor* a, const char* where);
 // Checked as an actor's fiber switches back to its worker: the thread, the current actor, the
 // status. `where` names the switch.
-void actorSwitchOutCheck(const ActorState* s, const char* where);
+inline void actorSwitchOutCheck(const ActorState* s, const char* where) {
+    if (g_actorInvariants()) actorSwitchOutCheckOn(s, where);
+}
 // Checked at a runtime entry that takes the actor from g_currentActorState: it is switched in on
 // this thread.
-void actorEntryCheck(const ActorState* s, const char* where);
+inline void actorEntryCheck(const ActorState* s, const char* where) {
+    if (g_actorInvariants()) actorEntryCheckOn(s, where);
+}
 // Checked at every write to an actor's wait state: it comes from the thread the actor is on.
-void actorWaitOwnerCheck(const RuntimeActor* a, const char* where);
+inline void actorWaitOwnerCheck(const RuntimeActor* a, const char* where) {
+    if (g_actorInvariants()) actorWaitOwnerCheckOn(a, where);
+}
 // The fiber-stack registry: an actor's or a coroutine's stack, claimed at allocation by its
 // owner and released at its free.
 void claimFiberStack(const uint8_t* base, const void* owner);
@@ -425,9 +457,29 @@ struct ActorIoRequest {
 enum class ActorIoStepResult : uint8_t { Done, Park };
 ActorIoStepResult actorIoStep(RuntimeActor* actor, const ActorIoRequest& req, int64_t* out);
 // A call's request from its arguments, as each intrinsic takes them (unused ones zero / null /
-// -1): `sock` the socket, or the token for Park; host / port for Connect.
-ActorIoRequest actorIoRequest(ActorIoCall call, int64_t sock, void* buf, size_t size, int64_t timeoutMs,
-                              const char* host, int port);
+// -1): `sock` the socket, or the token for Park; host / port for Connect. Inline: built once per
+// read and write, and its constant call folds the switch away.
+inline ActorIoRequest actorIoRequest(ActorIoCall call, int64_t sock, void* buf, size_t size, int64_t timeoutMs,
+                                     const char* host, int port) {
+    ActorIoRequest r{};
+    r.call = call;
+    switch (call) {
+        case ActorIoCall::Accept: r.args.kind = ActorIoKind::Accept; break;
+        case ActorIoCall::Read:
+        case ActorIoCall::ReadTmo:
+        case ActorIoCall::Select: r.args.kind = ActorIoKind::Read; break;
+        case ActorIoCall::Write: r.args.kind = ActorIoKind::Write; break;
+        case ActorIoCall::Connect: r.args.kind = ActorIoKind::Connect; break;
+        case ActorIoCall::Park: r.args.kind = ActorIoKind::Ready; break;
+    }
+    r.args.sock = static_cast<SocketHandle>(sock);
+    r.args.buf = buf;
+    r.args.size = size;
+    r.args.host = host;
+    r.args.port = static_cast<uint16_t>(port);
+    r.timeoutMs = timeoutMs;
+    return r;
+}
 
 // What the actor-invariants checks keep per actor (actor_runtime.cpp's invariants section), in a
 // RuntimeActor only when the flag is on (RuntimeActor::diag).
@@ -860,6 +912,8 @@ public:
     RuntimeActor* popRunnable(size_t homeShard, size_t& fromShard);
     void wakeForQueuedWork(size_t fromShard);
     void wakeAfterPoll(size_t homeShard);
+    // The actors this worker's poll woke after the first, onto its shard in one batch.
+    void flushPollBatch();
     void runActorCallback(RuntimeActor* actor);
     void settleAfterRun(RuntimeActor* actor, bool killedBeforeRun);
     void reapIfLast(RuntimeActor* actor);

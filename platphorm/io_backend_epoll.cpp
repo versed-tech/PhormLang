@@ -20,6 +20,7 @@
 #ifndef _WIN32
 
 #include <platphorm/actor_io_stats.h>
+#include <platphorm/noinline.h>
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE   // accept4
@@ -74,7 +75,8 @@ static constexpr int kSegmentBits = 12;
 static constexpr int kSegments = 256;   // fds below 1 << 20
 static std::atomic<EpollFdSlot*> g_segments[kSegments];
 
-static EpollFdSlot& slotFor(int fd) {
+// The first use of a segment, or an fd beyond the table.
+static PHORM_NOINLINE EpollFdSlot& slotForSlow(int fd) {
     const int seg = fd >> kSegmentBits;
     if (fd < 0 || seg >= kSegments) throw std::runtime_error("io backend: an fd beyond the slot table");
     EpollFdSlot* s = g_segments[seg].load(std::memory_order_acquire);
@@ -87,6 +89,15 @@ static EpollFdSlot& slotFor(int fd) {
         }
     }
     return s[fd & ((1 << kSegmentBits) - 1)];
+}
+
+// Inline: several lookups an op, each a load and an index once the segment exists.
+static inline EpollFdSlot& slotFor(int fd) {
+    const unsigned seg = static_cast<unsigned>(fd) >> kSegmentBits;   // a negative fd lands past the table
+    if (seg < unsigned(kSegments)) {
+        if (EpollFdSlot* s = g_segments[seg].load(std::memory_order_acquire)) return s[fd & ((1 << kSegmentBits) - 1)];
+    }
+    return slotForSlow(fd);
 }
 
 static int directionOf(ActorIoKind k) {
@@ -148,8 +159,7 @@ static int acceptedSocket(int client) {
 // A successful op on an fd others still wait on, in its direction: the edge that woke this one
 // may have readied more than it took (two connections, one edge), and edge-triggered readiness
 // does not say so again. The next waiter is woken to try (Go's baton).
-static void passBaton(int fd, int dir) {
-    EpollFdSlot& s = slotFor(fd);
+static void passBaton(EpollFdSlot& s, int dir) {
     if (s.waiting[dir].load(std::memory_order_relaxed) == 0) return;
     ActorIoOp* next;
     {
@@ -452,6 +462,17 @@ static bool fdReadyNow(int fd, short events) {
     return ::poll(&p, 1, 0) == 1 && p.revents != 0;
 }
 
+// Not a socket (a pipe, a tty): it cannot take MSG_DONTWAIT, so ask first, and move bytes only
+// once it is ready. The count, or -errno.
+static PHORM_NOINLINE int64_t transferNotSocket(int fd, void* buf, size_t size, bool write) {
+    for (;;) {
+        if (!fdReadyNow(fd, write ? POLLOUT : POLLIN)) return -static_cast<int64_t>(EAGAIN);
+        const ssize_t m = write ? ::write(fd, buf, size) : ::read(fd, buf, size);
+        if (m >= 0) return m;
+        if (errno != EINTR) return -static_cast<int64_t>(errno);
+    }
+}
+
 // The syscall's result: the count, or -errno. EINTR is retried.
 static int64_t transferNow(int fd, void* buf, size_t size, bool write) {
     for (;;) {
@@ -462,13 +483,38 @@ static int64_t transferNow(int fd, void* buf, size_t size, bool write) {
         if (n >= 0) return n;
         if (errno == EINTR) continue;
         if (errno != ENOTSOCK) return -static_cast<int64_t>(errno);
-        // Not a socket (a pipe, a tty): it cannot take MSG_DONTWAIT, so ask first, and move bytes
-        // only once it is ready.
-        if (!fdReadyNow(fd, write ? POLLOUT : POLLIN)) return -static_cast<int64_t>(EAGAIN);
-        const ssize_t m = write ? ::write(fd, buf, size) : ::read(fd, buf, size);
-        if (m >= 0) return m;
-        if (errno != EINTR) return -static_cast<int64_t>(errno);
+        return transferNotSocket(fd, buf, size, write);
     }
+}
+
+// A try of an accept, a connect or a readiness wait: the count / socket / 0, or -errno. Its own
+// function so the reads and writes, nearly every try, keep a small frame.
+static PHORM_NOINLINE int64_t tryOtherNow(int fd, const ActorIoArgs& args) {
+    switch (args.kind) {
+        case ActorIoKind::Accept: {
+            int client;
+            do { client = accept4(fd, nullptr, nullptr, SOCK_NONBLOCK); } while (client < 0 && errno == EINTR);
+            if (client < 0) return -static_cast<int64_t>(errno);
+            return acceptedSocket(client);
+        }
+        case ActorIoKind::Connect: {
+            // The first try starts the connect; a later one (after a write edge) reads its result.
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr != 0) return -static_cast<int64_t>(soErr);
+            sockaddr_in addr = {};
+            if (!resolveIpv4(args.host, args.port, addr)) return -static_cast<int64_t>(EINVAL);
+            if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 || errno == EISCONN) return fd;
+            if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) return -static_cast<int64_t>(EAGAIN);
+            return -static_cast<int64_t>(errno);
+        }
+        case ActorIoKind::Ready:
+            return fdReadyNow(fd, POLLIN) ? 0 : -static_cast<int64_t>(EAGAIN);
+        case ActorIoKind::Read:
+        case ActorIoKind::Write:
+            break;
+    }
+    throw std::logic_error("tryOtherNow: a read or write, which transferNow tries");
 }
 
 ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {
@@ -481,48 +527,9 @@ ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64
     // Noted BEFORE the syscall: an edge from here on is either seen by the syscall or makes the
     // submit try again.
     op->edge = s.edges[dir].load(std::memory_order_acquire);
-    int64_t r = 0;
-    switch (args.kind) {
-        case ActorIoKind::Read:
-        case ActorIoKind::Write:
-            r = transferNow(fd, args.buf, args.size, args.kind == ActorIoKind::Write);
-            break;
-        case ActorIoKind::Accept: {
-            int client;
-            do { client = accept4(fd, nullptr, nullptr, SOCK_NONBLOCK); } while (client < 0 && errno == EINTR);
-            if (client < 0) {
-                r = -static_cast<int64_t>(errno);
-                break;
-            }
-            r = acceptedSocket(client);
-            break;
-        }
-        case ActorIoKind::Connect: {
-            // The first try starts the connect; a later one (after a write edge) reads its result.
-            int soErr = 0;
-            socklen_t len = sizeof(soErr);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr != 0) {
-                r = -static_cast<int64_t>(soErr);
-                break;
-            }
-            sockaddr_in addr = {};
-            if (!resolveIpv4(args.host, args.port, addr)) {
-                r = -static_cast<int64_t>(EINVAL);
-                break;
-            }
-            if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 || errno == EISCONN) {
-                r = fd;
-            } else if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) {
-                r = -static_cast<int64_t>(EAGAIN);
-            } else {
-                r = -static_cast<int64_t>(errno);
-            }
-            break;
-        }
-        case ActorIoKind::Ready:
-            r = fdReadyNow(fd, POLLIN) ? 0 : -static_cast<int64_t>(EAGAIN);
-            break;
-    }
+    const int64_t r = args.kind == ActorIoKind::Read || args.kind == ActorIoKind::Write
+                          ? transferNow(fd, args.buf, args.size, args.kind == ActorIoKind::Write)
+                          : tryOtherNow(fd, args);
     if (r == -static_cast<int64_t>(EAGAIN) || r == -static_cast<int64_t>(EWOULDBLOCK)) {
         ioStatCount(IoStat::TryWouldBlock);
         return ActorIoBegin::Pending;
@@ -530,7 +537,7 @@ ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64
     if (r >= 0) {
         if (args.kind == ActorIoKind::Read) ioStatCount(IoStat::ReadInline);
         if (args.kind == ActorIoKind::Write) ioStatCount(IoStat::WriteInline);
-        passBaton(fd, dir);
+        passBaton(s, dir);
     }
     *result = r;
     return ActorIoBegin::Done;
