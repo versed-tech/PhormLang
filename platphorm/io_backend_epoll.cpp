@@ -60,13 +60,24 @@ struct EpollFdSlot {
     // connect), and the actors waiting per direction, oldest first.
     std::atomic<uint64_t> edges[2];
     std::atomic<int> waiting[2];
+    // Per direction, 1 + the edge count at which a transfer moved fewer bytes than it asked for
+    // (0: none): the fd was drained then, so until another edge a try would only return EAGAIN,
+    // and it goes to the submit without the syscall (tokio's PollEvented clears its readiness
+    // the same way). Any edge since makes the mark stale; the submit's recheck of the edge
+    // under the lock covers bytes that landed after the short transfer.
+    std::atomic<uint64_t> drainedAt[2];
     ActorIoOp* head[2] = {nullptr, nullptr};
     ActorIoOp* tail[2] = {nullptr, nullptr};
     EpollFdSlot() {
         for (int d = 0; d < 2; ++d) {
             edges[d].store(0, std::memory_order_relaxed);
             waiting[d].store(0, std::memory_order_relaxed);
+            drainedAt[d].store(0, std::memory_order_relaxed);
         }
+    }
+    // A new socket on this fd number: nothing is known drained.
+    void forgetDrained() {
+        for (int d = 0; d < 2; ++d) drainedAt[d].store(0, std::memory_order_relaxed);
     }
 };
 
@@ -144,6 +155,7 @@ static void adoptFd(int fd) {
     std::lock_guard<std::mutex> g(s.lock);
     s.owned = true;
     s.registered = false;
+    s.forgetDrained();
 }
 
 // A socket an accept produced, made ready to serve: TCP_NODELAY (a small reply would otherwise
@@ -347,6 +359,7 @@ void IoBackend::doCloseSocket(SocketHandle socket) {
         s.gen.fetch_add(1, std::memory_order_acq_rel);
         s.owned = false;
         s.registered = false;
+        s.forgetDrained();
         for (int d = 0; d < 2; ++d) {
             while (ActorIoOp* op = popWaiter(s, d)) {
                 op->next = released;
@@ -547,8 +560,18 @@ static inline int64_t endTry(EpollFdSlot& s, ActorIoKind kind, int64_t r) {
 
 int64_t IoBackend::actorTransferTry(ActorIoOp* op, int fd, void* buf, size_t size, bool write) {
     const ActorIoKind kind = write ? ActorIoKind::Write : ActorIoKind::Read;
+    const int dir = write ? 1 : 0;
     EpollFdSlot& s = beginTry(op, fd, kind);
-    return endTry(s, kind, transferNow(fd, buf, size, write));
+    // Drained at this very edge: the syscall could only say EAGAIN.
+    if (s.drainedAt[dir].load(std::memory_order_relaxed) == op->edge + 1) {
+        ioStatCount(IoStat::TrySkipped);
+        return -static_cast<int64_t>(EAGAIN);
+    }
+    const int64_t r = endTry(s, kind, transferNow(fd, buf, size, write));
+    // Fewer bytes than asked: the fd had no more at that moment. Not on 0 (end of stream: a read
+    // there answers 0 again, and no edge would come to wake one that waited instead).
+    if (r > 0 && static_cast<size_t>(r) < size) s.drainedAt[dir].store(op->edge + 1, std::memory_order_relaxed);
+    return r;
 }
 
 ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {

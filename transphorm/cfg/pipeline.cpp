@@ -524,11 +524,12 @@ void verifyNoClobberedUse(CFG& cfg) {
 
     verifySpilledParamSlots(fn, fname);
 
-    // Sound exclusion: inside an actor / coroutine body a `receive()` /
-    // `CORO_YIELD` is a FIBER context-switch -- the runtime saves and restores
-    // the whole register file, so caller-saved regs survive it, unlike a
-    // normal CALL. Our block-local clobber model would false-positive on
-    // those; skip fiber functions until it distinguishes context-switch calls.
+    // Exclusion: inside an actor / coroutine body a `receive()` / `CORO_YIELD`
+    // resumes the body after a FIBER context-switch, which this block-local
+    // model does not represent. (The switch keeps only the ABI's callee-saved
+    // set: CORO_YIELD is a full caller-saved clobber and `receive()` a call,
+    // so nothing volatile is live across either. Skipped until the model
+    // treats the switch as the call it is.)
     if (fn && (fn->isActor() || fn->isCoroutine())) return;
 
     const size_t nb = cfg.numBlocks();
@@ -750,8 +751,8 @@ static void verifyNoUninitSlotRead(CFG& cfg) {
 static void verifyParamMarshal(CFG& cfg) {
     if (!phorm_verify::enabled() || !cfg.function) return;
     Function* fn = cfg.function;
-    // Same fiber exclusion as verifyNoClobberedUse: a context-switch saves/
-    // restores the whole register file, so the arrival-reg model doesn't apply.
+    // Same fiber exclusion as verifyNoClobberedUse: the body resumes after a
+    // context switch, which the arrival-reg model does not represent.
     if (fn->isActor() || fn->isCoroutine()) return;
     CFGBlock* entry = cfg.entry;
     if (!entry || !entry->reachable) return;

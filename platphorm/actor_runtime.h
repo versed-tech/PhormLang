@@ -15,7 +15,6 @@
 #include <set>
 #include <utility>   // std::pair: a timer entry's key
 #include <unordered_map>
-#include <functional>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -298,7 +297,7 @@ struct ActorState {
     // Why the actor reached Dead. Stamped by each death-causing path:
     //   - completed via natural return -> Normal (set on the
     //     ctx.pc==nullptr branch in interpreter_actors.cpp /
-    //     actor_runtime.cpp's runCallback returns)
+    //     actor_runtime.cpp's actorRuntimeCallback returns)
     //   - kill() -> Killed (set by phorm_actor_kill before status
     //     transitions to Dead)
     //   - std::exception -> Exception, with exitMessage = e.what()
@@ -326,7 +325,7 @@ struct ActorState {
     char thrownWhat[192] = {};
     bool deathReported = false;
 
-    // True when the actor needs rescheduling after runCallback returns.
+    // True when the actor needs rescheduling after its run (actorRuntimeCallback) returns.
     // Set by actorRuntimeCallback for preemption/receive, consumed by worker loop.
     bool needsReschedule = false;
 
@@ -673,9 +672,6 @@ struct RuntimeActor {
     // User data / continuation (for interpreter integration)
     void* userData = nullptr;
 
-    // Callback when actor can run (has message or I/O completed)
-    std::function<void(RuntimeActor&)> runCallback;
-
     // Watchers. Populated by `phorm_actor_monitor_install`, drained
     // (under monitorsMutex) by the death path in cleanupDead, which
     // invokes each entry's thunk to deliver the synthesised message.
@@ -722,7 +718,9 @@ public:
     void waitForCompletion();  // Wait for all actors to finish
 
     // Actor management
-    RuntimeActor* spawnActor(std::function<void(RuntimeActor&)> runCallback, void* userData);
+    // Its run is always actorRuntimeCallback (actor_runtime.cpp), called directly: a worker
+    // returning through fewer frames after the actor switches back mispredicts fewer returns.
+    RuntimeActor* spawnActor(void* userData);
     void killActor(RuntimeActor* actor);
     bool isActorAlive(RuntimeActor* actor);
 
@@ -914,9 +912,10 @@ public:
     void wakeAfterPoll(size_t homeShard);
     // The actors this worker's poll woke after the first, onto its shard in one batch.
     void flushPollBatch();
-    void runActorCallback(RuntimeActor* actor);
     void settleAfterRun(RuntimeActor* actor, bool killedBeforeRun);
     void reapIfLast(RuntimeActor* actor);
+    // reapIfLast's reclamation, once its gate finds the last reference to a Dead actor.
+    void reclaimDead(RuntimeActor* actor, int64_t id, ActorState* state);
     bool spinForWork(size_t homeShard);
     void parkAndPoll(int workerId, size_t homeShard, std::vector<IoCompletion>& completions);
 

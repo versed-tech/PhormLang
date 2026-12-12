@@ -13,6 +13,7 @@
 #include <platphorm/flag_registry.h>     // kActorInvariants
 #include <platphorm/heap.h>          // phorm_heap_tracked_live: the stats dump
 #include <platphorm/image_run.h>          // phorm_register_actor_shutdown
+#include <platphorm/noinline.h>           // PHORM_NOINLINE: reclaimDead, out of the run's gate
 #include <platphorm/phorm_asan.h>         // PHORM_ASAN_BUILD; fiber switch and no-return annotations
 #include <platphorm/profile_scope.h>
 #include <platphorm/race_perturb.h>
@@ -1038,17 +1039,17 @@ void ActorRuntime::waitForCompletion() {
 // largest slice of a spawn (34%). Split three ways because they have completely
 // different fixes: constructing RuntimeActor is object cost (two mutexes and a
 // condition_variable; the mailbox ring allocates only at the first send), the
-// field stores include a std::function copy, and the map insert is a sharded lock.
+// field stores, and the map insert is a sharded lock.
 struct SpawnActorSubTotals {
     uint64_t make_cy = 0;     // make_unique<RuntimeActor>
-    uint64_t fields_cy = 0;   // status / userData / runCallback copy
+    uint64_t fields_cy = 0;   // status / userData
     uint64_t insert_cy = 0;   // actors_.insertOrAssign
     uint64_t count = 0;
 };
 static thread_local SpawnActorSubTotals g_spawnActorSub;
 #endif
 
-RuntimeActor* ActorRuntime::spawnActor(std::function<void(RuntimeActor&)> runCallback, void* userData) {
+RuntimeActor* ActorRuntime::spawnActor(void* userData) {
     PROFILE("ActorRuntime::spawnActor");
 #ifdef PHORM_SPAWN_TIMING
     uint64_t s0 = __rdtsc();
@@ -1061,7 +1062,6 @@ RuntimeActor* ActorRuntime::spawnActor(std::function<void(RuntimeActor&)> runCal
     if (g_actorInvariants()) actor->diag = std::make_unique<ActorDiag>();
     noteRunnable(actor.get(), 1);
     actor->userData = userData;
-    actor->runCallback = runCallback;
     actor->io.owner = actor.get();
     actor->wait.owner = actor.get();
 #ifdef PHORM_SPAWN_TIMING
@@ -1617,6 +1617,8 @@ static std::atomic<uint64_t> g_cleanup_freeState{0};
 static std::atomic<uint64_t> g_cleanup_count{0};
 #endif
 
+static void actorRuntimeCallback(RuntimeActor& runtimeActor);   // an actor's run: switch in, and back
+
 void ActorRuntime::workerLoop(int workerId) {
     RUNTIME_DEBUG("Worker %d started", workerId);
     // Counted on the way out, however the loop is left, for stopWithin.
@@ -1716,14 +1718,36 @@ void ActorRuntime::workerLoop(int workerId) {
                     continue;
                 }
                 // Actor was killed externally (killActor pushed a Dead actor
-                // onto the queue for cleanup). Skip runCallback and fall
+                // onto the queue for cleanup). Skip its run and fall
                 // through to the cleanup branch below.
                 killedBeforeRun = true;
             }
 
             if (!killedBeforeRun) {
                 workerBusy_[workerId].running.store(true, std::memory_order_relaxed);
-                runActorCallback(actor);
+                // The run, here in the loop's frame with actorRuntimeCallback (static, called
+                // once) in it: the switch back from the actor returns into the loop itself, one
+                // mispredicted return where a run function and the callback each added one. A
+                // worker never changes threads, so its thread_local reads around the switch are
+                // safe in one frame.
+                actorTrace("RUN actor %p", actor);
+                try {
+                    PROFILE("ActorRuntime::runCallback");
+                    actorRuntimeCallback(*actor);
+                } catch (const std::exception& e) {
+                    actorTrace("EXCEPTION actor %p: %s", actor, e.what());
+                    // Stamp the reason BEFORE the status transition so any observer that wakes on
+                    // Dead (a future monitor() etc.) sees a populated exitReason. The interpreter
+                    // path already stamps inside its own catch, but JIT-mode actors that throw
+                    // past their fiber land here without having been touched: the catch-all.
+                    auto* thrown = static_cast<ActorState*>(actor->userData);
+                    if (thrown && thrown->canary == ActorState::CANARY &&
+                        thrown->exitReason == ExitReason::Unknown) {
+                        thrown->exitReason = ExitReason::Exception;
+                        thrown->exitMessage = e.what();
+                    }
+                    actor->status.store(ActorStatus::Dead);
+                }
                 workerBusy_[workerId].running.store(false, std::memory_order_release);
             }
 
@@ -1958,31 +1982,6 @@ void ActorRuntime::wakeAfterPoll(size_t homeShard) {
     if (runShards_[homeShard]->size_.load(std::memory_order_acquire) > 0) wakeForQueuedWork(homeShard);
 }
 
-void ActorRuntime::runActorCallback(RuntimeActor* actor) {
-    actorTrace("RUN actor %p", actor);
-    try {
-        if (actor->runCallback) {
-            PROFILE("ActorRuntime::runCallback");
-            actor->runCallback(*actor);
-        }
-    } catch (const std::exception& e) {
-        actorTrace("EXCEPTION actor %p: %s", actor, e.what());
-        // Stamp the reason BEFORE the status transition so any
-        // observer that wakes on Dead (a future monitor() etc.)
-        // sees a populated exitReason. The interpreter path
-        // already stamps inside its own catch, but JIT-mode
-        // actors that throw past their fiber land here without
-        // having been touched, so this is the catch-all.
-        auto* state = static_cast<ActorState*>(actor->userData);
-        if (state && state->canary == ActorState::CANARY &&
-            state->exitReason == ExitReason::Unknown) {
-            state->exitReason = ExitReason::Exception;
-            state->exitMessage = e.what();
-        }
-        actor->status.store(ActorStatus::Dead);
-    }
-}
-
 // The actor's state after its run: dead (completed or killed), parked on its WaitSet,
 // rescheduled after a preemption.
 void ActorRuntime::settleAfterRun(RuntimeActor* actor, bool killedBeforeRun) {
@@ -2004,7 +2003,7 @@ void ActorRuntime::settleAfterRun(RuntimeActor* actor, bool killedBeforeRun) {
         }
     }
     // Snapshot the WaitSet state. If the actor parked itself
-    // inside runCallback (via tryReceiveOrSuspend* or the
+    // inside its run (via tryReceiveOrSuspend* or the
     // io_read_tmo submit path), enabledMask is non-zero.
     uint32_t enabled = actor->wait.enabledMask;
     t_lastParkedOnIo = !killedBeforeRun && (enabled & uint32_t(WaitSet::Bits::IoComplete)) != 0;
@@ -2020,7 +2019,7 @@ void ActorRuntime::settleAfterRun(RuntimeActor* actor, bool killedBeforeRun) {
         // matter here:
         //
         //   (A) A wake source (send / IO completion / timer)
-        //       fired DURING runCallback. The submit-side helper
+        //       fired DURING its run. The submit-side helper
         //       set enabledMask but the actor is still Running,
         //       so notifyActor's Suspended->Runnable CAS failed --
         //       readyMask carries the bit and we observe it now.
@@ -2162,6 +2161,13 @@ void ActorRuntime::reapIfLast(RuntimeActor* actor) {
     // again under the shard lock below, so two holders cannot both reclaim.
     ActorStatus atDrop = ActorStatus::Created;
     if (dropQueueRef(actor, "the reclamation gate", &atDrop) != 1 || atDrop != ActorStatus::Dead) return;
+    reclaimDead(actor, id, state);
+}
+
+// The reclamation, at the last drop of a Dead actor (reapIfLast's gate). Out of line: every run
+// passes the gate, and this part's locals (the monitor and mailbox snapshots, the visit's
+// captures) made that function's frame ~320 bytes, its set-up a quarter of its cost.
+PHORM_NOINLINE void ActorRuntime::reclaimDead(RuntimeActor* actor, int64_t id, ActorState* state) {
     PROFILE("ActorRuntime::cleanupDead");
     actorTrace("CLEANUP actor %p", actor);
     if (g_actorInvariants()) {
@@ -2935,7 +2941,7 @@ static void actorRuntimeCallback(RuntimeActor& runtimeActor) {
 
     ActorState* savedState = g_currentActorState;
     // The worker's current actor is this one for the callback and none after it, on every
-    // exit: an interpreted actor's exception passes through here to runActorCallback's
+    // exit: an interpreted actor's exception passes through here to the worker loop's
     // catch, and a hand-written restore before each return left the dead actor current.
     struct CurrentActorScope {
         ActorState* saved;
@@ -3095,8 +3101,8 @@ static void actorRuntimeCallback(RuntimeActor& runtimeActor) {
         actorDrainInvariants();   // what the fiber queued, printed here on the worker's own stack
     }
 
-    // Don't transition status here — we're still inside runCallback.
-    // The worker loop handles all status transitions after runCallback returns.
+    // Don't transition status here: we're still inside the actor's run.
+    // The worker loop handles all status transitions after the run returns.
     // state->completed is checked by the worker loop.
 
 }
@@ -3308,7 +3314,7 @@ extern "C" int64_t phorm_actor_spawn(void* funcPtr, void* interp, void* env, int
 #endif
 
     auto* runtime = ensureRuntime();
-    RuntimeActor* actor = runtime->spawnActor(actorRuntimeCallback, state);
+    RuntimeActor* actor = runtime->spawnActor(state);
     state->runtimeActor = actor;
     // The handle, read before the actor is scheduled: from then on another worker may run it
     // to its end and reclaim it before this function returns.

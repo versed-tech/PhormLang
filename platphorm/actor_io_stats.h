@@ -13,8 +13,9 @@
 // The counters: a closed set, named by kIoStatNames in the .cpp in this order.
 enum class IoStat : int {
     // The actor-side operations (runtime_io.cpp), by kind: those parked, and the reads / writes
-    // the Linux try completed without parking; a try that would have blocked, then parked.
-    ActorRead, ActorWrite, ActorAccept, ReadInline, WriteInline, TryWouldBlock,
+    // the Linux try completed without parking; a try that would have blocked, then parked; a try
+    // skipped because a short transfer had drained the fd at the current edge.
+    ActorRead, ActorWrite, ActorAccept, ReadInline, WriteInline, TryWouldBlock, TrySkipped,
     // =2: at a park, would a non-blocking read / write have completed?
     ProbeReadReady, ProbeReadEmpty, ProbeWriteReady, ProbeWriteFull,
     // The backend's syscalls. epoll_ctl is epoll's; a poll is epoll_wait or IOCP's

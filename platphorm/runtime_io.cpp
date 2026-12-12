@@ -456,8 +456,10 @@ ActorIoStepResult actorIoStep(RuntimeActor* a, const ActorIoRequest& req, int64_
 // actor, NEVER a call of the same function again: `g_currentActorState` is a thread_local, the
 // actor may resume on another thread after a switch, and a self-call compiled as a jump would keep
 // the FIRST thread's thread-local block.
-static int64_t ioParkLoop(ActorState* state, const ActorIoRequest& req, const char* what,
-                          ActorIoStepResult step, int64_t out) {
+// Inline in its callers, each of them a noinline frame reading no thread_local: after a resume the
+// fiber returns through that one frame, not this one too.
+static PHORM_ALWAYS_INLINE int64_t ioParkLoop(ActorState* state, const ActorIoRequest& req, const char* what,
+                                              ActorIoStepResult step, int64_t out) {
     RuntimeActor* a = state->runtimeActor;
     while (step == ActorIoStepResult::Park) {
         actorSwitchOutCheck(state, what);
@@ -468,7 +470,7 @@ static int64_t ioParkLoop(ActorState* state, const ActorIoRequest& req, const ch
     return out;
 }
 
-static int64_t actorIoRun(ActorState* state, const ActorIoRequest& req, const char* what) {
+static PHORM_NOINLINE int64_t actorIoRun(ActorState* state, const ActorIoRequest& req, const char* what) {
     actorEntryCheck(state, what);
     int64_t out = 0;
     const ActorIoStepResult step = actorIoStep(state->runtimeActor, req, &out);
@@ -495,16 +497,18 @@ static PHORM_NOINLINE void transferChecksOn(const ActorState* state, const Runti
 }
 
 // The rest of a read or write whose try would block (-EAGAIN) or failed (another -errno): the
-// steps from after the try, then the park loop. Its own frame, so the try's caller builds no
-// request. The deadline is this call's own (none): ioDone leaves an earlier io_read_tmo's behind.
-static PHORM_NOINLINE int64_t actorTransferSlow(ActorState* state, ActorIoCall call, int64_t sock, void* buf,
-                                                size_t size, int64_t tried, const char* what) {
+// steps from after the try, then the park loop, in this one frame. Its own frame, so the try's
+// caller builds no request; six register arguments and an int32 result, so the read and write
+// entries reach it by a tail call and a resumed fiber returns straight to the Phorm caller. The
+// deadline is this call's own (none): ioDone leaves an earlier io_read_tmo's behind.
+static PHORM_NOINLINE int32_t actorTransferSlow(ActorState* state, ActorIoCall call, int64_t sock, void* buf,
+                                                size_t size, int64_t tried) {
     RuntimeActor* a = state->runtimeActor;
     const ActorIoRequest req = actorIoRequest(call, sock, buf, size, -1, nullptr, 0);
     a->ioDeadline = ioDeadlineOf(req);
     int64_t out = 0;
     const ActorIoStepResult step = ioAfterTry(a, req, req.args, transferBegin(tried), tried, &out);
-    return ioParkLoop(state, req, what, step, out);
+    return static_cast<int32_t>(ioParkLoop(state, req, call == ActorIoCall::Write ? "write" : "read", step, out));
 }
 #endif
 
@@ -512,10 +516,10 @@ static PHORM_NOINLINE int64_t actorTransferSlow(ActorState* state, ActorIoCall c
 // and the backend's), and the step machinery entered only when it would block or fails: about
 // half the reads and nearly every write complete in the try. Windows has nothing to try before
 // its submit.
-static inline int64_t actorTransfer(ActorState* state, ActorIoCall call, int64_t sock, void* buf, size_t size,
-                                    const char* what) {
+static inline int32_t actorTransfer(ActorState* state, ActorIoCall call, int64_t sock, void* buf, size_t size) {
+    const char* what = call == ActorIoCall::Write ? "write" : "read";
 #ifdef _WIN32
-    return actorIoRun(state, actorIoRequest(call, sock, buf, size, -1, nullptr, 0), what);
+    return static_cast<int32_t>(actorIoRun(state, actorIoRequest(call, sock, buf, size, -1, nullptr, 0), what));
 #else
     RuntimeActor* a = state->runtimeActor;
     if (g_actorInvariants()) transferChecksOn(state, a, what);
@@ -523,9 +527,9 @@ static inline int64_t actorTransfer(ActorState* state, ActorIoCall call, int64_t
         IoBackend::actorTransferTry(&a->io, static_cast<int>(sock), buf, size, call == ActorIoCall::Write);
     if (r >= 0) {
         actorChargeIoNow(static_cast<size_t>(r));
-        return r;
+        return static_cast<int32_t>(r);
     }
-    return actorTransferSlow(state, call, sock, buf, size, r, what);
+    return actorTransferSlow(state, call, sock, buf, size, r);
 #endif
 }
 
@@ -562,7 +566,7 @@ extern "C" int64_t phorm_accept(int64_t sock) {
 
 extern "C" int32_t phorm_io_read(int64_t sock, void* buf, size_t size) {
     if (ActorState* state = jitActorHere()) {
-        return static_cast<int32_t>(actorTransfer(state, ActorIoCall::Read, sock, buf, size, "read"));
+        return actorTransfer(state, ActorIoCall::Read, sock, buf, size);
     }
     // Bytes, or the error negated: phorm_io_read's own encoding.
     return static_cast<int32_t>(IoBackend::syncRead(static_cast<SocketHandle>(sock), buf, size));
@@ -712,8 +716,7 @@ extern "C" int32_t phorm_actor_select_read(int64_t sock, void* buf, size_t size,
 extern "C" int32_t phorm_io_write(int64_t sock, const void* buf, size_t size) {
     if (ActorState* state = jitActorHere()) {
         // The request's buffer is writable for a read's sake; a write only reads it.
-        return static_cast<int32_t>(
-            actorTransfer(state, ActorIoCall::Write, sock, const_cast<void*>(buf), size, "write"));
+        return actorTransfer(state, ActorIoCall::Write, sock, const_cast<void*>(buf), size);
     }
     // Bytes, or the error negated: phorm_io_write's own encoding.
     return static_cast<int32_t>(IoBackend::syncWrite(static_cast<SocketHandle>(sock), buf, size));

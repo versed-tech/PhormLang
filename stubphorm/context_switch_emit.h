@@ -7,10 +7,10 @@
 // Emits the phorm_context_switch stub into `mb`. Emits only: it allocates no
 // executable memory, installs no pointer, and does not finalize the buffer.
 //
-// `srcReg` / `tgtReg` are the GPR ids the two SwitchContext pointers arrive in,
-// i.e. the host ABI's first two integer parameter registers -- RCX/RDX on
-// Win64, RDI/RSI on Sys-V. They are arguments rather than reads of
-// x64::PARAM_REG so that ONE host can emit both ABIs' blobs.
+// The ABI is an argument rather than the host's x64::PARAM_REG, so that ONE
+// host can emit both ABIs' blobs: it picks the registers the two
+// SwitchContext pointers arrive in (RCX/RDX on Win64, RDI/RSI on Sys-V) and
+// the callee-saved set the switch preserves.
 //
 // This translation unit is deliberately NOT part of platphorm.lib. Keeping it
 // out is what leaves the runtime with no reference to emit_synth / MachBuffer,
@@ -23,11 +23,12 @@
 #include <cstdint>
 #include <vector>
 
-void emitContextSwitchStub(int srcReg, int tgtReg, MachBuffer& mb);
-
-// The two ABIs the stub is frozen for. Which pair of argument registers the
-// context pointers arrive in is the ONLY thing that differs between the blobs.
+// The two ABIs the stub is frozen for. They differ in the pair of argument
+// registers the context pointers arrive in and in the callee-saved set the
+// switch preserves (Win64 adds RDI, RSI and XMM6-15).
 enum class StubAbi { Win64, SysV };
+
+void emitContextSwitchStub(StubAbi abi, MachBuffer& mb);
 
 // Emit and finalize one ABI's blob -- the bytes the generator commits and the
 // drift test compares against. Both callers come through here so the ABI ->

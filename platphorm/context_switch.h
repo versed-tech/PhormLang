@@ -20,15 +20,18 @@
 // SwitchContext — Full saved context for both JIT and interpreter modes
 // ============================================================================
 //
-// Saves ALL 16 GPRs and ALL 16 XMMs (low 64 bits), plus RIP, MXCSR, x87 CW.
-// This is necessary because:
-//   - In the interpreter, virtual registers map to all 16 GPR/XMM slots.
-//     Yield/suspend is not a CALL, so "volatile" regs can be live across it.
-//   - In JIT, yield compiles to `call phorm_coro_yield` so volatile regs
-//     are technically dead per ABI. But saving them too keeps the design uniform
-//     and removes any dependency on register allocation.
+// Room for all 16 GPRs and 16 XMMs, plus RIP, MXCSR and the x87 CW. Two users:
+//   - The phorm_context_switch stub saves and restores only the host ABI's
+//     callee-saved set (Sys-V: RBX, RBP, R12-R15; Win64 adds RDI, RSI and
+//     XMM6-15), RSP, RIP and the two control words: every way into a switch
+//     is a call, and a preemption's volatile state is on the actor's stack,
+//     put there by the register-preserving thunk (stubphorm/
+//     context_switch_emit.cpp says why in full). Its other slots go unused.
+//   - The interpreter keeps a suspended body's virtual registers in all 16 GPR
+//     slots by its own copies (interpSaveContext / interpRestoreContext):
+//     yield is not a CALL there, so every virtual register can be live.
 //
-// Layout matches the phorm_context_switch stub exactly (both modes).
+// Layout matches the stub's offsets exactly.
 
 struct alignas(16) SwitchContext {
     // All 16 GPRs in x64 index order (0-120)

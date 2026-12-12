@@ -23,7 +23,7 @@ std::atomic<int> g_ioStatsLevel{-1};
 static constexpr size_t kStatCount = static_cast<size_t>(IoStat::Count);
 
 static const char* const kIoStatNames[] = {
-    "actor_read", "actor_write", "actor_accept", "read_inline", "write_inline", "try_would_block",
+    "actor_read", "actor_write", "actor_accept", "read_inline", "write_inline", "try_would_block", "try_skipped",
     "probe_read_ready", "probe_read_empty", "probe_write_ready", "probe_write_full",
     "epoll_ctl", "epoll_ctl_add", "poll_calls", "poll_events", "poll_empty", "poll_cycles",
     "submit_syscalls", "submit_syscall_cycles", "op_syscalls", "op_eagain_requeue",

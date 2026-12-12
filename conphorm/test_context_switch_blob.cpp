@@ -247,19 +247,11 @@ TEST_CASE("preserve thunk: a clean upper state comes back clean", "[context_swit
 }
 
 // The two ABIs must actually differ. If the emit ever stopped honouring its
-// register arguments, both blobs would come out identical and the two cases
-// above would still pass -- each would agree with a fresh emit of the same
-// wrong bytes.
+// ABI argument, both blobs would come out identical and the two cases above
+// would still pass -- each would agree with a fresh emit of the same wrong
+// bytes. Win64's is the longer: it also keeps RSI, RDI and XMM6-15.
 TEST_CASE("context switch blob: the two ABIs differ", "[context_switch][blob]") {
-    REQUIRE(kPhormContextSwitchWin64Size == kPhormContextSwitchSysVSize);
-    bool anyDifferent = false;
-    for (size_t i = 0; i < kPhormContextSwitchWin64Size; ++i) {
-        if (kPhormContextSwitchWin64[i] != kPhormContextSwitchSysV[i]) {
-            anyDifferent = true;
-            break;
-        }
-    }
-    REQUIRE(anyDifferent);
+    REQUIRE(kPhormContextSwitchWin64Size > kPhormContextSwitchSysVSize);
 }
 
 // The host blob has to be CALLABLE, not merely present: a const array that
@@ -309,4 +301,123 @@ TEST_CASE("context switch blob: the host blob is mapped executable",
     }
     REQUIRE(found);
 #endif
+}
+
+// The switch RUN: the host blob between a caller built here and a fiber that overwrites every
+// callee-saved register. The stub keeps only the host ABI's callee-saved set (Sys-V RBX, RBP,
+// R12-R15; Win64 adds RSI, RDI and XMM6-15), which is its whole contract: what the caller held
+// there comes back, what the fiber left there does not.
+struct SwitchProbe {
+    SwitchContext main;
+    SwitchContext fiber;
+    int64_t in[8];
+    int64_t out[8];
+    alignas(16) uint8_t xin[10 * 16];
+    alignas(16) uint8_t xout[10 * 16];
+};
+SwitchProbe g_switchProbe;
+
+#if defined(_WIN32)
+const int kProbeSaved[] = {x64::RBX, x64::RBP, x64::RSI, x64::RDI, x64::R12, x64::R13, x64::R14, x64::R15};
+const int kProbeXmm = 10;   // xmm6-15
+const int kProbeArgA = x64::RCX;
+const int kProbeArgB = x64::RDX;
+#else
+const int kProbeSaved[] = {x64::RBX, x64::RBP, x64::R12, x64::R13, x64::R14, x64::R15};
+const int kProbeXmm = 0;
+const int kProbeArgA = x64::RDI;
+const int kProbeArgB = x64::RSI;
+#endif
+const int kProbeSavedCount = static_cast<int>(sizeof(kProbeSaved) / sizeof(kProbeSaved[0]));
+
+void probeMovImm(int reg, int64_t v, MachBuffer& mb) {
+    emit_synth(Op::MOV_RI, physGpr(reg), NO_REG, NO_REG, v, 0, 8, mb);
+}
+
+// phorm_context_switch(from, to) through the host blob.
+void probeSwitch(SwitchContext* from, SwitchContext* to, MachBuffer& mb) {
+    probeMovImm(kProbeArgA, reinterpret_cast<int64_t>(from), mb);
+    probeMovImm(kProbeArgB, reinterpret_cast<int64_t>(to), mb);
+    probeMovImm(x64::RAX, reinterpret_cast<int64_t>(phormContextSwitchBlob()), mb);
+    emit_synth(Op::CALL_R, physGpr(x64::RAX), NO_REG, NO_REG, 0, 0, 8, mb);
+}
+
+// A C function of no arguments: keeps its own caller's callee-saved state, loads `in` / `xin`
+// into the callee-saved set, switches to the fiber, and stores the set to `out` / `xout` once
+// the fiber switches back.
+std::vector<uint8_t> switchProbeCaller() {
+    const VReg rsp = physGpr(x64::RSP);
+    const VReg rax = physGpr(x64::RAX);
+    MachBuffer mb;
+    for (int i = 0; i < kProbeSavedCount; ++i) emit_synth(Op::PUSH_R, physGpr(kProbeSaved[i]), NO_REG, NO_REG, 0, 0, 8, mb);
+    // RSP is 8 mod 16 on entry; the frame holds its caller's xmm6-15 (Win64) and realigns it.
+    int frame = kProbeXmm * 16;
+    if ((8 + 8 * kProbeSavedCount + frame) % 16 != 0) frame += 8;
+    emit_synth(Op::SUB_RI, rsp, rsp, NO_REG, frame, 0, 8, mb);
+    for (int x = 0; x < kProbeXmm; ++x) emit_synth(Op::VMOVDQU_MR, rsp, physVec(6 + x), NO_REG, 0, 16 * x, 16, mb);
+    probeMovImm(x64::RAX, reinterpret_cast<int64_t>(&g_switchProbe), mb);
+    for (int i = 0; i < kProbeSavedCount; ++i)
+        emit_synth(Op::MOV_RM, physGpr(kProbeSaved[i]), rax, NO_REG, 0,
+                   static_cast<int32_t>(offsetof(SwitchProbe, in) + 8 * i), 8, mb);
+    for (int x = 0; x < kProbeXmm; ++x)
+        emit_synth(Op::VMOVDQU_RM, physVec(6 + x), rax, NO_REG, 0,
+                   static_cast<int32_t>(offsetof(SwitchProbe, xin) + 16 * x), 16, mb);
+    probeSwitch(&g_switchProbe.main, &g_switchProbe.fiber, mb);
+    probeMovImm(x64::RAX, reinterpret_cast<int64_t>(&g_switchProbe), mb);
+    for (int i = 0; i < kProbeSavedCount; ++i)
+        emit_synth(Op::MOV_MR, rax, physGpr(kProbeSaved[i]), NO_REG, 0,
+                   static_cast<int32_t>(offsetof(SwitchProbe, out) + 8 * i), 8, mb);
+    for (int x = 0; x < kProbeXmm; ++x)
+        emit_synth(Op::VMOVDQU_MR, rax, physVec(6 + x), NO_REG, 0,
+                   static_cast<int32_t>(offsetof(SwitchProbe, xout) + 16 * x), 16, mb);
+    for (int x = 0; x < kProbeXmm; ++x) emit_synth(Op::VMOVDQU_RM, physVec(6 + x), rsp, NO_REG, 0, 16 * x, 16, mb);
+    emit_synth(Op::ADD_RI, rsp, rsp, NO_REG, frame, 0, 8, mb);
+    for (int i = kProbeSavedCount; i-- > 0; ) emit_synth(Op::POP_R, physGpr(kProbeSaved[i]), NO_REG, NO_REG, 0, 0, 8, mb);
+    emit_synth(Op::X86_RET, NO_REG, NO_REG, NO_REG, 0, 0, 8, mb);
+    mb.finalize();
+    return std::vector<uint8_t>(mb.data(), mb.data() + mb.size());
+}
+
+// The fiber: overwrites the callee-saved set (the GPRs with a pattern, xmm6-15 from `xout`, which
+// the test fills with another) and switches back. It is never resumed.
+std::vector<uint8_t> switchProbeFiber() {
+    const VReg rax = physGpr(x64::RAX);
+    MachBuffer mb;
+    for (int i = 0; i < kProbeSavedCount; ++i) probeMovImm(kProbeSaved[i], 0x5A5A5A5A00000000LL + i, mb);
+    probeMovImm(x64::RAX, reinterpret_cast<int64_t>(&g_switchProbe), mb);
+    for (int x = 0; x < kProbeXmm; ++x)
+        emit_synth(Op::VMOVDQU_RM, physVec(6 + x), rax, NO_REG, 0,
+                   static_cast<int32_t>(offsetof(SwitchProbe, xout) + 16 * x), 16, mb);
+    probeSwitch(&g_switchProbe.fiber, &g_switchProbe.main, mb);
+    emit_synth(Op::X86_RET, NO_REG, NO_REG, NO_REG, 0, 0, 8, mb);
+    mb.finalize();
+    return std::vector<uint8_t>(mb.data(), mb.data() + mb.size());
+}
+
+TEST_CASE("context switch: the callee-saved set survives a fiber that overwrites it", "[context_switch][blob]") {
+    SwitchProbe& p = g_switchProbe;
+    p = SwitchProbe{};
+    for (int i = 0; i < 8; ++i) p.in[i] = 0x0123456789ABCD00LL + 0x1111 * i;
+    for (int i = 0; i < 10 * 16; ++i) {
+        p.xin[i] = static_cast<uint8_t>(i * 3 + 1);
+        p.xout[i] = 0xEE;
+    }
+    std::vector<uint8_t> stack(64 * 1024);
+    ExecBuf caller(switchProbeCaller());
+    ExecBuf fiber(switchProbeFiber());
+    // The fiber is entered by the blob's RET, as if just called: RSP 8 mod 16.
+    const uintptr_t top = (reinterpret_cast<uintptr_t>(stack.data() + stack.size()) & ~uintptr_t(15)) - 8;
+    p.fiber.rsp = static_cast<int64_t>(top);
+    p.fiber.rip = reinterpret_cast<int64_t>(fiber.mem);
+    p.fiber.mxcsr = 0x1F80;
+    p.fiber.x87cw = 0x037F;
+    reinterpret_cast<void (*)()>(caller.mem)();
+    for (int i = 0; i < kProbeSavedCount; ++i) {
+        INFO("callee-saved register " << kProbeSaved[i]);
+        REQUIRE(p.out[i] == p.in[i]);
+    }
+    for (int i = 0; i < kProbeXmm * 16; ++i) {
+        INFO("xmm" << 6 + i / 16 << " byte " << i % 16);
+        REQUIRE(p.xout[i] == p.xin[i]);
+    }
 }
