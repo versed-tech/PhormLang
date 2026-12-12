@@ -7909,7 +7909,10 @@ VReg IRGen::registerValueRoot(const Node& object, size_t& offset) {
             // it, and a loop over such structs stops vectorizing.
             const VReg held = lookup.local->home.reg;
             const auto& arrived = currentFunc_->paramVirtRegs;
-            return std::find(arrived.begin(), arrived.end(), held) != arrived.end() ? held : NO_REG;
+            const auto& fromXmm = currentFunc_->xmmWholeParamValues;
+            const bool own = std::find(arrived.begin(), arrived.end(), held) != arrived.end() ||
+                             std::find(fromXmm.begin(), fromXmm.end(), held) != fromXmm.end();
+            return own ? held : NO_REG;
         }
         case NodeKind::MEMBER_ACCESS: {
             if (!object.memberAccess.object) return NO_REG;

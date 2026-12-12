@@ -657,6 +657,12 @@ public:
     // worse failure than the leak this exists to fix.
     std::vector<std::pair<VReg, const TypeInfo*>> ownedParams;
 
+    // The GPR each by-value parameter that ARRIVED WHOLE IN AN XMM register (an 8-byte
+    // all-SSE aggregate, `{ double }` or `{ float, float }`) is moved to and held in. It is
+    // one of this function's own parameters as surely as a paramVirtRegs entry, but not
+    // that list's register: IRGen's field read (registerValueRoot) asks both.
+    std::vector<VReg> xmmWholeParamValues;
+
     // Spilled-param slots, keyed by param/hidden-ret-ptr vreg.
     //
     // A value live-in to the function entry -- a param, the hidden return ptr,
