@@ -7877,25 +7877,14 @@ void IRGen::setupParamValue(ISymbol name, TypeInfo::ConstPointer type, ParamSetu
 // Phase of setupParams: bind the MEMORY-class, Vector2-shaped and split-aggregate
 // parameters, after the ABI list is published.
 void IRGen::setupParamHomes(ParamSetupState& st) {
-    // MEMORY-class parameter: copy the incoming bytes into a home of OUR OWN.
-    //
-    // By value means the callee owns its copy, and owning it includes the copy
-    // having a stable ADDRESS: `operator [] (Vec3 v, int i) -> double*` returns
-    // `&v.x` and the caller dereferences it after the call. The caller's
-    // outgoing argument area is reused by the very next call it makes, so a
-    // parameter left living there hands out a pointer that dies almost at once.
-    // A home in our frame lasts exactly as long as the call.
-    //
-    // The ABI contract is untouched -- the caller still writes the object into
-    // the argument area, and a C caller cannot tell the difference -- and the
-    // copy is only paid by aggregates over 16 bytes passed by value.
+    // MEMORY-class parameter: the variable IS the caller's copy in its argument
+    // area, which the ABI gives the callee to read and write. It is stable for
+    // the whole call (the caller is suspended, and a tail call never passes
+    // arguments on the stack), and no pointer into a by-value parameter may
+    // outlive the call (the checker refuses returning one), so a second copy
+    // into our own frame would buy nothing.
     for (const MemParamHome& h : st.memParamHomes) {
-        const int32_t sz = static_cast<int32_t>((h.type->size + 7u) & ~size_t(7));
-        const int32_t off = allocStack(sz, static_cast<int32_t>(h.type->alignment));
-        VReg homeAddr = allocGprWord();
-        emitFrameAddr(homeAddr, off);
-        emitInlineCopy(homeAddr, h.incoming, h.type);
-        declareVar(h.name, VarInfo(Home::ofRegister(homeAddr, h.type, true),
+        declareVar(h.name, VarInfo(Home::ofRegister(h.incoming, h.type, true),
                                    Drop::AtScopeEnd, Own::Owned, h.type));
     }
 
