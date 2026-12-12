@@ -25,6 +25,9 @@ enum class IoStat : int {
     EpollCtl, EpollCtlAdd, PollCalls, PollEvents, PollEmpty, PollCycles,
     SubmitSyscalls, SubmitSyscallCycles, OpSyscalls, OpEagainRequeue,
     WakeupPosts,
+    // The scheduler's wake posts by reason: a push to a shard, work queued while workers sleep
+    // (wakeForQueuedWork), an earlier timer deadline, a wake passed on by a tick, stop.
+    WakeByPush, WakeForQueued, WakeByTimer, WakePassedOn, WakeAtStop,
     // Locks: acquisitions, the ones that found the lock held, cycles spent waiting for it. The
     // io mutex is the backend's lock for the io_*_async ops and EXTERNAL channels: epoll's
     // ioMutex_, IOCP's opMutex_ (an actor's op takes neither).

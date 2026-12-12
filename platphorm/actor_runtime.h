@@ -858,6 +858,7 @@ public:
     // reap it at its last reference; and with the queues empty, spin, then park on I/O.
     RuntimeActor* popRunnable(size_t homeShard, size_t& fromShard);
     void wakeForQueuedWork(size_t fromShard);
+    void wakeAfterPoll(size_t homeShard);
     void runActorCallback(RuntimeActor* actor);
     void settleAfterRun(RuntimeActor* actor, bool killedBeforeRun);
     void reapIfLast(RuntimeActor* actor);

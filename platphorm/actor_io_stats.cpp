@@ -28,6 +28,7 @@ static const char* const kIoStatNames[] = {
     "epoll_ctl", "epoll_ctl_add", "poll_calls", "poll_events", "poll_empty", "poll_cycles",
     "submit_syscalls", "submit_syscall_cycles", "op_syscalls", "op_eagain_requeue",
     "wakeup_posts",
+    "wake_by_push", "wake_for_queued", "wake_by_timer", "wake_passed_on", "wake_at_stop",
     "io_mutex_acq", "io_mutex_contended", "io_mutex_wait_cycles", "io_mutex_hold_cycles",
     "timer_mutex_acq", "timer_mutex_contended", "timer_mutex_wait_cycles",
     "shard_mutex_acq", "shard_mutex_contended", "shard_mutex_wait_cycles",
