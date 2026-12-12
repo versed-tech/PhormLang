@@ -141,36 +141,83 @@ TEST_CASE("io_select: Timeout branch - idle deadline expiry", "[actor][select]")
 // is withdrawn (Linux: unqueued) or cancelled and its completion waited for (Windows). Bytes that
 // arrive after the kill then land in nothing freed. Before, kill freed the stack under a pending
 // WSARecv, and the late bytes were written into it.
-TEST_CASE("io: an actor killed in a pending read is reclaimed after its read", "[actor][select]") {
-    requireSelectReturns(R"(
+// A program declaring `decls` whose main makes a connected pair on __PORT__ -- `l` the listener,
+// `c` the client, `srv` the accepted end (91 / 92 / 93 when one fails) -- runs `body`, closes the
+// three, and returns `result`.
+static std::string connectedPairProgram(const char* decls, const char* body, const char* result) {
+    return std::string(R"(
         import io;
-
-        actor reader(int sock) receives int {
-            Socket s = Socket::handle(sock);
-            u8<256> buf;
-            SocketRW r = io_read(s, &buf[0], 256);
-        }
-
+)") + decls + R"(
         function main() -> int {
             Socket l = listen_on("127.0.0.1", __PORT__);
             if (l.tag == Socket::error) { return 91; }
             Socket c = connect("127.0.0.1", __PORT__);
             if (c.tag == Socket::error) { return 92; }
             Socket srv = accept(l);
-            if (srv.tag == Socket::error) { return 93; }
+            if (srv.tag == Socket::error) { return 93; })" + body + R"(
+            close_socket(c);
+            close_socket(srv);
+            close_socket(l);
+            return )" + result + R"(;
+        }
+    )";
+}
+
+TEST_CASE("io: an actor killed in a pending read is reclaimed after its read", "[actor][select]") {
+    requireSelectReturns(connectedPairProgram(R"(
+        actor reader(int sock) receives int {
+            Socket s = Socket::handle(sock);
+            u8<256> buf;
+            SocketRW r = io_read(s, &buf[0], 256);
+        })", R"(
             actor<reader>* a = spawn(reader, srv.handle);
             sleep_ms(20);   // the reader parks in its read
             kill(a);
             wait_for_actor(a, 5000);
             string msg = "late bytes for a dead reader";
             io_write(c, u8*(data(msg)), len(msg));
-            sleep_ms(50);   // a read still writing into a freed stack would land now
-            close_socket(c);
-            close_socket(srv);
-            close_socket(l);
-            return actor_exit_reason(a) == ExitReason::Killed ? 1 : 2;
+            sleep_ms(50);   // a read still writing into a freed stack would land now)",
+        "actor_exit_reason(a) == ExitReason::Killed ? 1 : 2"), 1);
+}
+
+// A plain read is not a select: a message sent to its actor while it is parked does not end the
+// read. Two actors read one socket. The second is sent a message while both are parked; four
+// bytes complete the first, whose success passes a retry to the second (Linux: passBaton), and the
+// second's retry finds nothing. That retry used to count the message as a reason to settle and
+// threw on the fiber ("an op withdrawn with no message or deadline"); the read now parks again,
+// takes the next five bytes, and the message waits in the mailbox.
+TEST_CASE("io: a plain read sent a message while parked keeps reading", "[actor][select]") {
+    requireSelectReturns(connectedPairProgram(R"(
+        int g_first = -99;
+        int g_second = -99;
+
+        actor first_reader(int sock) receives int {
+            u8<64> buf;
+            SocketRW r = io_read(Socket::handle(sock), &buf[0], 64);
+            if (r.tag == SocketRW::bytes) { g_first = r.bytes; }
         }
-    )", 1);
+
+        actor second_reader(int sock) receives string {
+            u8<64> buf;
+            SocketRW r = io_read(Socket::handle(sock), &buf[0], 64);
+            if (r.tag == SocketRW::bytes) { g_second = r.bytes; }
+            string m = receive();
+            if (m != "ping") { g_second = -2; }
+        })", R"(
+            actor<first_reader>* a = spawn(first_reader, srv.handle);
+            sleep_ms(30);   // the first parks in its read, first in the socket's queue
+            actor<second_reader>* b = spawn(second_reader, srv.handle);
+            sleep_ms(30);   // the second parks behind it
+            send(b, "ping");
+            sleep_ms(30);
+            string four = "four";
+            io_write(c, u8*(data(four)), len(four));
+            sleep_ms(30);   // the first reads them; the second is retried and finds nothing
+            string five = "five!";
+            io_write(c, u8*(data(five)), len(five));
+            wait_for_actor(a, 5000);
+            wait_for_actor(b, 5000);)",
+        "g_first * 10 + g_second"), 45);
 }
 
 TEST_CASE("io_select: Error branch — invalid Socket short-circuit", "[actor][select]") {

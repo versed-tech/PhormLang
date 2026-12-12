@@ -9,7 +9,8 @@
 #     WORKERS   worker counts, comma list (1,2,4,8)
 #     POLLERS   actor-pollers values, comma list (0 = every parked worker polls; a value at or
 #               above the worker count is the same as 0 and is skipped); "tokio" adds tokio,
-#               "aot" the server's AOT image ($AOT below)
+#               "aot" the server's AOT image ($AOT below), "aot=NAME" the image NAME beside the
+#               compiler (several, to compare builds cell by cell in one run)
 #     REQUESTS  requests per route (three routes a cell)
 #
 # Run from the tree root under tools/cpu_lock.sh. Servers on cpus 8-11,24-27, load on
@@ -35,6 +36,8 @@ cell() {   # conns pollers workers
         taskset -c 8-11,24-27 $TOKIO $PORT $w > /dev/null 2>&1 &
     elif [ "$k" = aot ]; then
         PHORM_WORKERS=$w taskset -c 8-11,24-27 $AOT $PORT 0 > /dev/null 2>&1 &
+    elif [ "${k#aot=}" != "$k" ]; then
+        PHORM_WORKERS=$w taskset -c 8-11,24-27 "$(dirname $P)/${k#aot=}" $PORT 0 > /dev/null 2>&1 &
     else
         PHORM_WORKERS=$w taskset -c 8-11,24-27 $P -O2 --flag track-allocs=0 --flag actor-pollers=$k \
             bench/http/phorm_min_server.phorm $PORT 0 > /dev/null 2>&1 &
@@ -58,7 +61,7 @@ cell() {   # conns pollers workers
 for c in ${CONNS//,/ }; do
     for w in ${WORKERS//,/ }; do
         for k in ${POLLERS//,/ }; do
-            if [ "$k" != tokio ] && [ "$k" != aot ] && [ "$k" != 0 ] && [ "$k" -ge "$w" ]; then continue; fi
+            if [ "$k" != tokio ] && [ "$k" != aot ] && [ "${k#aot=}" = "$k" ] && [ "$k" != 0 ] && [ "$k" -ge "$w" ]; then continue; fi
             cell $c $k $w
         done
     done

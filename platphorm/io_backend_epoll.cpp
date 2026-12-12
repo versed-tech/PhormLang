@@ -20,6 +20,7 @@
 #ifndef _WIN32
 
 #include <platphorm/actor_io_stats.h>
+#include <platphorm/flag_registry.h>   // the step M A/B switches
 #include <platphorm/noinline.h>
 
 #ifndef _GNU_SOURCE
@@ -37,6 +38,11 @@
 #include <poll.h>
 #include <errno.h>
 #include <sys/time.h>  // timeval, for the SO_RCVTIMEO/SO_SNDTIMEO readback
+#include <sys/syscall.h>   // SYS_futex: SlotLock's sleep and wake
+#include <linux/futex.h>   // FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE
+#include <immintrin.h>     // _mm_pause: SlotLock's spin
+#include <atomic>
+#include <mutex>
 #include <chrono>      // steady_clock, for waitFdReady's EINTR-proof deadline
 #include <cstdio>      // snprintf, for getaddrinfo's service string
 #include <cstring>
@@ -50,8 +56,83 @@
 // the bare fd (the high word zero), which is how the poller tells the two apart.
 static constexpr uint64_t kSlotTag = uint64_t(1) << 63;
 
+// A/B switches for step M3 and cut (a) (docs/plans/actor_io_linux.md, step M).
+Flag kIoSlotInlineLock{"io-slot-inline-lock", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "lock an epoll fd slot with an inline futex lock instead of std::mutex"};
+Flag kIoSlotPlainCounters{"io-slot-plain-counters", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "write an epoll fd slot's waiter and edge counters, held under its lock, as a load and a store"};
+Flag kIoPendingFlag{"io-pending-flag", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "doPoll takes ioMutex_ for the synthetic completions only when their atomic flag is set"};
+
+static bool slotInlineLock() {
+    static const bool on = kIoSlotInlineLock.asBool();
+    return on;
+}
+static bool slotPlainCounters() {
+    static const bool on = kIoSlotPlainCounters.asBool();
+    return on;
+}
+
+// An fd slot's lock. Held across a few list operations, and sometimes across epoll_ctl (a socket's
+// first wait, every wait of a foreign fd), which can sleep in the kernel: so a contended taker
+// spins briefly, then sleeps on a futex rather than spinning through that. Drepper's three-state
+// futex mutex ("Futexes Are Tricky", mutex 3): 0 free, 1 held, 2 held with sleepers. Inline, one
+// atomic each way uncontended, where std::mutex is a call into glibc each way. The std::mutex
+// beside it serves the A/B switch.
+class SlotLock {
+public:
+    void lock() {
+        if (!slotInlineLock()) {
+            mutex_.lock();
+            return;
+        }
+        int c = 0;
+        if (!word_.compare_exchange_strong(c, 1, std::memory_order_acquire)) lockSlow();
+    }
+    void unlock() {
+        if (!slotInlineLock()) {
+            mutex_.unlock();
+            return;
+        }
+        if (word_.exchange(0, std::memory_order_release) == 2) wake();
+    }
+
+private:
+    PHORM_NOINLINE void lockSlow() {
+        // A short hold (the list operations) ends while we spin; a long one (epoll_ctl) sleeps us.
+        for (int spin = 0; spin < 100; ++spin) {
+            _mm_pause();
+            int c = 0;
+            if (word_.load(std::memory_order_relaxed) == 0 &&
+                word_.compare_exchange_strong(c, 1, std::memory_order_acquire))
+                return;
+        }
+        int c = word_.exchange(2, std::memory_order_acquire);
+        while (c != 0) {
+            syscall(SYS_futex, reinterpret_cast<int*>(&word_), FUTEX_WAIT_PRIVATE, 2, nullptr, nullptr, 0);
+            c = word_.exchange(2, std::memory_order_acquire);
+        }
+    }
+    PHORM_NOINLINE void wake() {
+        syscall(SYS_futex, reinterpret_cast<int*>(&word_), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+
+    std::atomic<int> word_{0};
+    std::mutex mutex_;
+};
+
+// `v += d` for a counter written only under its slot's lock: a plain load and store (lock-free
+// readers load it), or the atomic add under the A/B switch.
+template <typename T>
+static inline void addUnderSlotLock(std::atomic<T>& v, T d) {
+    if (slotPlainCounters())
+        v.store(v.load(std::memory_order_relaxed) + d, std::memory_order_release);
+    else
+        v.fetch_add(d, std::memory_order_acq_rel);
+}
+
 struct EpollFdSlot {
-    std::mutex lock;
+    SlotLock lock;
     // Moved by a close: an event or a waiter from before it is recognised and dropped.
     std::atomic<uint32_t> gen{1};
     bool owned = false;        // the backend made the fd (registered once, edge-triggered)
@@ -121,7 +202,7 @@ static void pushWaiter(EpollFdSlot& s, int dir, ActorIoOp* op) {
     if (s.tail[dir]) s.tail[dir]->next = op; else s.head[dir] = op;
     s.tail[dir] = op;
     op->queued = true;
-    s.waiting[dir].fetch_add(1, std::memory_order_relaxed);
+    addUnderSlotLock(s.waiting[dir], 1);
 }
 
 static ActorIoOp* popWaiter(EpollFdSlot& s, int dir) {
@@ -131,7 +212,7 @@ static ActorIoOp* popWaiter(EpollFdSlot& s, int dir) {
     if (!s.head[dir]) s.tail[dir] = nullptr;
     op->next = nullptr;
     op->queued = false;
-    s.waiting[dir].fetch_sub(1, std::memory_order_relaxed);
+    addUnderSlotLock(s.waiting[dir], -1);
     return op;
 }
 
@@ -143,7 +224,7 @@ static bool unlinkWaiter(EpollFdSlot& s, int dir, ActorIoOp* op) {
         if (s.tail[dir] == p) s.tail[dir] = prev;
         p->next = nullptr;
         p->queued = false;
-        s.waiting[dir].fetch_sub(1, std::memory_order_relaxed);
+        addUnderSlotLock(s.waiting[dir], -1);
         return true;
     }
     return false;
@@ -152,7 +233,7 @@ static bool unlinkWaiter(EpollFdSlot& s, int dir, ActorIoOp* op) {
 // The fd is the backend's from now: its first wait registers it once, edge-triggered.
 static void adoptFd(int fd) {
     EpollFdSlot& s = slotFor(fd);
-    std::lock_guard<std::mutex> g(s.lock);
+    std::lock_guard<SlotLock> g(s.lock);
     s.owned = true;
     s.registered = false;
     s.forgetDrained();
@@ -175,7 +256,7 @@ static void passBaton(EpollFdSlot& s, int dir) {
     if (s.waiting[dir].load(std::memory_order_relaxed) == 0) return;
     ActorIoOp* next;
     {
-        std::lock_guard<std::mutex> g(s.lock);
+        std::lock_guard<SlotLock> g(s.lock);
         next = popWaiter(s, dir);
     }
     if (next) actorIoComplete(next, kActorIoRetry);
@@ -355,7 +436,7 @@ void IoBackend::doCloseSocket(SocketHandle socket) {
     ActorIoOp* released = nullptr;
     {
         EpollFdSlot& s = slotFor(fd);
-        std::lock_guard<std::mutex> g(s.lock);
+        std::lock_guard<SlotLock> g(s.lock);
         s.gen.fetch_add(1, std::memory_order_acq_rel);
         s.owned = false;
         s.registered = false;
@@ -378,6 +459,7 @@ void IoBackend::doCloseSocket(SocketHandle socket) {
             c.result.success = false;
             c.result.errorCode = ECANCELED;
             pendingCompletions_.push_back(c);
+            pendingAny_.store(true, std::memory_order_release);
             wake = true;
         };
         if (auto it = readOps_.find(fd); it != readOps_.end()) {
@@ -591,7 +673,7 @@ ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64
 ActorIoBegin IoBackend::doActorSubmit(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {
     const int dir = directionOf(args.kind);
     EpollFdSlot& s = slotFor(op->fd);
-    std::lock_guard<std::mutex> g(s.lock);
+    std::lock_guard<SlotLock> g(s.lock);
     if (s.gen.load(std::memory_order_relaxed) != op->gen) {
         // Closed since the try.
         *result = -static_cast<int64_t>(ECANCELED);
@@ -634,7 +716,7 @@ ActorIoBegin IoBackend::doActorSubmit(ActorIoOp* op, const ActorIoArgs& args, in
 bool IoBackend::doActorWithdraw(ActorIoOp* op) {
     EpollFdSlot& s = slotFor(op->fd);
     {
-        std::lock_guard<std::mutex> g(s.lock);
+        std::lock_guard<SlotLock> g(s.lock);
         if (!op->queued || !unlinkWaiter(s, directionOf(op->kind), op)) return false;
     }
     // Nothing was moved: a readiness wait carries no bytes, so giving it up loses none.
@@ -646,7 +728,7 @@ void IoBackend::doActorAbandonAtShutdown(const std::vector<ActorIoOp*>& ops) {
     // The workers are joined: no wake is in flight, and a queued op is only a list entry.
     for (ActorIoOp* op : ops) {
         EpollFdSlot& s = slotFor(op->fd);
-        std::lock_guard<std::mutex> g(s.lock);
+        std::lock_guard<SlotLock> g(s.lock);
         if (op->queued) unlinkWaiter(s, directionOf(op->kind), op);
         op->pending.store(false, std::memory_order_release);
     }
@@ -660,7 +742,7 @@ bool IoBackend::doCancelExternal(int64_t token) {
     ActorIoOp* released = nullptr;
     {
         EpollFdSlot& s = slotFor(fd);
-        std::lock_guard<std::mutex> g(s.lock);
+        std::lock_guard<SlotLock> g(s.lock);
         while (ActorIoOp* op = popWaiter(s, 0)) {
             op->next = released;
             released = op;
@@ -826,9 +908,13 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
     // Hand back any synthetic completions queued by doCloseSocket (cancelled ops
     // on a closed fd) before blocking: a closed fd never produces an epoll event,
     // so waiting for one would strand the waiter. Return them immediately.
-    {
+    // The lock only when the flag says there is something (a push that sets it after this load
+    // is followed by a wake, so the next poll takes it).
+    static const bool flagged = kIoPendingFlag.asBool();
+    if (!flagged || pendingAny_.load(std::memory_order_acquire)) {
         auto lock = ioMutexLock(ioMutex_);
         if (!pendingCompletions_.empty()) {
+            pendingAny_.store(false, std::memory_order_relaxed);
             completions.swap(pendingCompletions_);
             return static_cast<int>(completions.size());
         }
@@ -868,11 +954,11 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
             ActorIoOp* woken[2] = {nullptr, nullptr};
             {
                 EpollFdSlot& s = slotFor(fd);
-                std::lock_guard<std::mutex> g(s.lock);
+                std::lock_guard<SlotLock> g(s.lock);
                 if (s.gen.load(std::memory_order_relaxed) != gen) continue;   // closed since
                 for (int d = 0; d < 2; ++d) {
                     if (!ready[d]) continue;
-                    s.edges[d].fetch_add(1, std::memory_order_acq_rel);
+                    addUnderSlotLock(s.edges[d], uint64_t(1));
                     woken[d] = popWaiter(s, d);
                 }
                 if (!s.owned && (s.head[0] || s.head[1])) {

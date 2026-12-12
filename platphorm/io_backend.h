@@ -559,5 +559,8 @@ private:
     // used by doCloseSocket to cancel a parked op on a closing fd (close() drops
     // the fd from epoll with NO event, unlike IOCP's closesocket cancellation).
     std::vector<IoCompletion> pendingCompletions_;
+    // Set under ioMutex_ with a push to pendingCompletions_, cleared under it with their hand-back:
+    // doPoll takes the lock only when it is set (rare: a close cancelling io_*_async ops).
+    std::atomic<bool> pendingAny_{false};
 #endif
 };

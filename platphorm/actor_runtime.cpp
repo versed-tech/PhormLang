@@ -1797,13 +1797,13 @@ RuntimeActor* ActorRuntime::takeNextSlot() {
     return nullptr;
 }
 
-void ActorRuntime::scheduleWoken(RuntimeActor* actor) {
+void ActorRuntime::scheduleWoken(RuntimeActor* actor, bool heldRef) {
     static const bool slotOn = kActorNextSlot.asBool();
     static const bool pollSlotOn = kActorPollNextSlot.asBool();
     // A wake made by this worker's own poll: the first takes the empty slot (t_inPoll says why),
     // the rest join the poll's batch for this worker's shard.
     if (pollSlotOn && t_inPoll && t_homeShard >= 0) {
-        actor->queueRefs.fetch_add(1, std::memory_order_acq_rel);   // the slot's or the queue entry's
+        if (!heldRef) actor->queueRefs.fetch_add(1, std::memory_order_acq_rel);   // the slot's or the queue entry's
         if (t_nextSlot == nullptr) {
             t_nextSlot = actor;
             actorTrace("NEXT_SLOT actor %p (from this worker's poll)", actor);
@@ -1818,10 +1818,13 @@ void ActorRuntime::scheduleWoken(RuntimeActor* actor) {
     // thread outside the runtime has no actor about to yield here. A spawn never comes here (a
     // spawned actor must not wait for its spawner to yield: pushRunEntry says why).
     if (!slotOn || g_currentActorState == nullptr || t_homeShard < 0) {
-        scheduleActor(actor);
+        if (heldRef)
+            scheduleActorWithHeldRef(actor);
+        else
+            scheduleActor(actor);
         return;
     }
-    actor->queueRefs.fetch_add(1, std::memory_order_acq_rel);   // the slot's reference
+    if (!heldRef) actor->queueRefs.fetch_add(1, std::memory_order_acq_rel);   // the slot's reference
     RuntimeActor* displaced = t_nextSlot;
     t_nextSlot = actor;
     actorTrace("NEXT_SLOT actor %p (displaced %p)", actor, displaced);
@@ -2827,22 +2830,41 @@ bool ActorRuntime::keepsWorkerAfterSpentBudget(const RuntimeActor* self) {
     return true;
 }
 
-void ActorRuntime::notifyActor(RuntimeActor* actor, WaitSet::Bits bit) {
-    if (!actor) return;
-    // OR the fired bit in. If the bit was already set, another source
-    // (or a duplicate firing of this source) has already handled the
-    // wake — this call is a no-op past the atomic.
-    uint32_t prev = actor->wait.readyMask.fetch_or(uint32_t(bit), std::memory_order_acq_rel);
-    if (prev & uint32_t(bit)) return;
-    // Perturb window 5: the same gap as window 4, on the non-timer sources.
-    // The bit is published but the wake has not fired, so the actor's fiber has
-    // room to consume the mask and re-arm underneath us.
+// notifyActor's publish: OR the fired bit in; false when it was already set, in which case another
+// source (or a duplicate firing of this source) has already handled the wake. Then perturb window
+// 5: the same gap as window 4, on the non-timer sources -- the bit is published but the wake has
+// not fired, so the actor's fiber has room to consume the mask and re-arm underneath us.
+static inline bool publishWakeBit(RuntimeActor* actor, WaitSet::Bits bit) {
+    const uint32_t prev = actor->wait.readyMask.fetch_or(uint32_t(bit), std::memory_order_acq_rel);
+    if (prev & uint32_t(bit)) return false;
     racePerturbYield();  // expose the wake-after-re-arm window
-    wakeIfParked(actor, bit);
+    return true;
+}
+
+void ActorRuntime::notifyActor(RuntimeActor* actor, WaitSet::Bits bit) {
+    if (actor && publishWakeBit(actor, bit)) wakeIfParked(actor, bit);
 }
 
 void ActorRuntime::wakeIfParked(RuntimeActor* actor, WaitSet::Bits bit) {
-    if (!actor) return;
+    if (actor && claimWake(actor, bit)) scheduleWoken(actor, false);
+}
+
+// A/B switch for step M cut (e) (docs/plans/actor_io_linux.md, step M).
+Flag kActorIoRefHandover{"actor-io-ref-handover", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "an I/O completion that wins its actor's wake hands the op's queue reference to the run-queue entry"};
+
+bool ActorRuntime::completeIoWake(RuntimeActor* actor) {
+    static const bool handover = kActorIoRefHandover.asBool();
+    if (!publishWakeBit(actor, WaitSet::Bits::IoComplete)) return false;
+    if (!claimWake(actor, WaitSet::Bits::IoComplete)) return false;
+    // The wake is won: the actor will run, so the op's reference -- whose only job was to keep the
+    // actor alive until this completion -- can be the run-queue entry's, sparing a take here and a
+    // drop in the caller.
+    scheduleWoken(actor, handover);
+    return handover;
+}
+
+bool ActorRuntime::claimWake(RuntimeActor* actor, WaitSet::Bits bit) {
     // The actor must be parked on this bit for it to count as a wake;
     // otherwise we're a stale event (the actor finished waiting on this
     // condition already, or never asked for it). Recording in readyMask
@@ -2850,7 +2872,7 @@ void ActorRuntime::wakeIfParked(RuntimeActor* actor, WaitSet::Bits bit) {
     // enabled, it'll see the bit pre-set on the next park and avoid
     // sleeping. Resume paths must clear readyMask + enabledMask after
     // consuming.
-    if ((actor->wait.enabledMask & uint32_t(bit)) == 0) return;
+    if ((actor->wait.enabledMask & uint32_t(bit)) == 0) return false;
     racePerturbYield();  // expose a wake stalled between its check and its claim
 
     // Race the wake. Multiple sources could be firing concurrently
@@ -2861,7 +2883,7 @@ void ActorRuntime::wakeIfParked(RuntimeActor* actor, WaitSet::Bits bit) {
     ActorStatus expected = ActorStatus::Suspended;
     if (!actor->status.compare_exchange_strong(expected, ActorStatus::Runnable,
                                                std::memory_order_acq_rel)) {
-        return;
+        return false;
     }
     noteRunnable(actor, 4);
     // We have just claimed the wake, so this actor WILL be resumed. If no
@@ -2884,7 +2906,7 @@ void ActorRuntime::wakeIfParked(RuntimeActor* actor, WaitSet::Bits bit) {
         actorTrace("WAKE actor %p bit=0x%x lands on a re-armed park (mask=0x0 enabled=0x%x)",
                    actor, uint32_t(bit), actor->wait.enabledMask);
     }
-    scheduleWoken(actor);
+    return true;
 }
 
 
@@ -2923,10 +2945,12 @@ struct PreemptSlotScope {
           prevBudget(*budget),
           prevLimit(*limit) {
         *budget = state->reductionsLeft;
+        state->runBudget = budget;
         // The limit it ran with: a coroutine's, when it was preempted inside one.
         *limit = state->stackLimitNow ? state->stackLimitNow : static_cast<int64_t>(actorStackLimit(state));
     }
     ~PreemptSlotScope() {
+        state->runBudget = nullptr;
         state->reductionsLeft = static_cast<int>(*budget);
         state->stackLimitNow = *limit;
         *budget = prevBudget > 0 ? prevBudget : kIdleBudget;
@@ -3823,19 +3847,8 @@ extern "C" void phorm_actor_entry() {
 #pragma warning(push)
 #pragma warning(disable: 4297)  // throw in extern "C" — intentional for programming errors
 #endif
-void WaitSet::reset() {
-    // A wait that ends takes its timer entry with it: left, it would sit in timers_ until its
-    // deadline (a select loop with a long idle timeout files one per message).
-    if (owner && owner->timerKey.load(std::memory_order_acquire) != 0 && s_runtime) s_runtime->dropTimer(owner);
-    arm(0, 0);
-}
-
-void WaitSet::arm(uint32_t enabled, int64_t deadline) {
-    enabledMask = enabled;
-    readyMask.store(0, std::memory_order_release);
-    timerDeadline = deadline;
-    deadlineSeq   = 0;
-    ioResult      = 0;
+void WaitSet::dropOwnerTimer() {
+    if (s_runtime) s_runtime->dropTimer(owner);
 }
 
 // Both receive primitives hand back the message WORD as sent: the value itself for

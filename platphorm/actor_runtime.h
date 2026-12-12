@@ -219,8 +219,10 @@ class ActorRuntime;
 // The flag `actor-reduction-budget` (runtime_flags.cpp has its default and why), read once.
 int actorReductionBudget();
 // The charge for an I/O op that finished without waiting, in one bump: a hundredth of a budget,
-// plus `bytes` at the copy rate (phorm_actor_bump_bytes's).
-void actorChargeIoNow(size_t bytes);
+// plus `bytes` at the copy rate (phorm_actor_bump_bytes's). `state` is the actor charged, the one
+// running: its run's budget slot needs no thread_local read.
+struct ActorState;
+void actorChargeIoNow(ActorState* state, size_t bytes);
 
 /**
  * ActorState - Per-actor interpreter execution state
@@ -265,6 +267,10 @@ struct ActorState {
     // reductionsLeft is for the budget: a coroutine's own limit while the actor runs inside one
     // (phorm_coro_resume), else the actor's. 0 until the first switch-out.
     int64_t stackLimitNow = 0;
+    // The budget slot of the worker running it, for the length of one run: set at switch-in
+    // (PreemptSlotScope), null after switch-out. Every charge between the two runs on that worker's
+    // thread, so the charge writes through it instead of looking the thread's slot up each time.
+    int64_t* runBudget = nullptr;
     // The coroutine the actor's fiber is inside when it switched out (g_currentCoro), reloaded at
     // switch-in for the same reason: g_currentCoro is per thread, and an actor that yields inside a
     // coroutine can resume on another worker, whose g_currentCoro is not its.
@@ -394,10 +400,22 @@ struct WaitSet {
     // Nothing waited on and nothing ready: the state a wait primitive leaves once it has
     // consumed its outcome, so the next one starts from a known state. Every payload goes
     // with it -- a field one site forgot would read as a stale result to the next primitive.
-    void reset();
+    // Inline (below RuntimeActor, whose timer key it reads): a resumed read arms and resets on
+    // every request.
+    inline void reset();
     // Park on `enabled` (with a timer deadline, 0 = none): the same clean slate, then the
     // conditions. Must be visible before the worker's CAS to Suspended.
-    void arm(uint32_t enabled, int64_t deadline);
+    void arm(uint32_t enabled, int64_t deadline) {
+        enabledMask = enabled;
+        readyMask.store(0, std::memory_order_release);
+        timerDeadline = deadline;
+        deadlineSeq   = 0;
+        ioResult      = 0;
+    }
+
+private:
+    // reset's rare half: the owner still has a timer entry, dropped from the runtime's timers.
+    void dropOwnerTimer();
 };
 
 struct RuntimeActor;
@@ -691,6 +709,13 @@ struct RuntimeActor {
     std::unique_ptr<ActorDiag> diag;
 };
 
+// A wait that ends takes its timer entry with it: left, it would sit in timers_ until its deadline
+// (a select loop with a long idle timeout files one per message).
+inline void WaitSet::reset() {
+    if (owner && owner->timerKey.load(std::memory_order_acquire) != 0) dropOwnerTimer();
+    arm(0, 0);
+}
+
 /**
  * ActorRuntime - High-performance actor scheduler with async I/O
  *
@@ -820,7 +845,11 @@ public:
 
     // A parked actor woken (wakeIfParked): into the waking worker's next slot when an actor body
     // there woke it, else scheduled. actor_runtime.cpp's t_nextSlot says what the slot is.
-    void scheduleWoken(RuntimeActor* actor);
+    // `heldRef`: the caller hands over a queue reference it holds, instead of one taken here.
+    void scheduleWoken(RuntimeActor* actor, bool heldRef);
+    // wakeIfParked's claim: the actor parked on `bit`, and this caller won its Suspended ->
+    // Runnable CAS (it must then schedule it).
+    bool claimWake(RuntimeActor* actor, WaitSet::Bits bit);
     // The drain loop's: the next slot's actor, or null (its turns used up, it is queued).
     RuntimeActor* takeNextSlot();
     // Workers in spinForWork, looking for work: a push skips the wake while one is (it will find
@@ -849,6 +878,11 @@ public:
     // Callers pass the fetch_or's previous value so the "someone else already
     // owns this wake" early-out is preserved.
     void wakeIfParked(RuntimeActor* actor, WaitSet::Bits bit);
+
+    // An I/O completion's wake (notifyActor's for IoComplete, in one call): true when the op's
+    // queue reference became the woken actor's run-queue entry's (actor-io-ref-handover), so the
+    // caller must not drop it; false when the caller still holds it.
+    bool completeIoWake(RuntimeActor* actor);
 
     // Owns all actors; entry erased by worker cleanup after an actor
     // reaches Dead. ShardedMap keeps spawn / send / kill / alive /

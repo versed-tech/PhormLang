@@ -3,6 +3,7 @@
 #include <platphorm/actor_io_stats.h>
 #include <platphorm/actor_runtime.h>
 #include <platphorm/context_switch.h>
+#include <platphorm/flag_registry.h>   // kActorIoResumeInPlace
 #include <platphorm/io_backend.h>
 #include <platphorm/noinline.h>
 #include <platphorm/race_perturb.h>
@@ -167,8 +168,9 @@ void actorIoComplete(ActorIoOp* op, int64_t result) {
     op->pending.store(false, std::memory_order_release);
     actorTrace("IO_COMPLETE actor %p result=%lld", a, (long long)result);
     ActorRuntime* runtime = actorRuntimeNow();
-    runtime->notifyActor(a, WaitSet::Bits::IoComplete);
-    runtime->reapIfLast(a);   // the op's reference
+    // The op's reference: handed to the woken actor's run-queue entry when this wake won, else
+    // dropped here.
+    if (!runtime->completeIoWake(a)) runtime->reapIfLast(a);
 }
 
 // What a read with a message or a deadline in its wait resolves to once the read has completed
@@ -267,7 +269,7 @@ static ActorIoStepResult ioDone(RuntimeActor* a, const ActorIoRequest& req, int6
 // retrying a failing accept in a loop would otherwise never give its worker up.
 static ActorIoStepResult ioFinishedNow(RuntimeActor* a, const ActorIoRequest& req, int64_t r, int64_t* out) {
     if (r >= 0) {
-        actorChargeIoNow(movesBytes(req.call) ? static_cast<size_t>(r) : 0);
+        actorChargeIoNow(static_cast<ActorState*>(a->userData), movesBytes(req.call) ? static_cast<size_t>(r) : 0);
         return ioDone(a, req, r, out);
     }
     actorTrace("IO_FAILED_NOW actor %p call=%d result=%lld", a, int(req.call), (long long)r);
@@ -347,7 +349,12 @@ static ActorIoStepResult ioResume(RuntimeActor* a, const ActorIoRequest& req, co
         return ActorIoStepResult::Park;
     }
     const bool takesMessage = req.call == ActorIoCall::Select;
-    const uint32_t askers = mask & (uint32_t(WaitSet::Bits::Message) | uint32_t(WaitSet::Bits::Timer));
+    // What may end the call without its I/O: the deadline, and a message only for a select. A
+    // send ORs Message into readyMask whatever the wait enabled, so a plain read or write can find
+    // it here; counted, a retry whose try would block (a passed baton, a second edge) settled the
+    // read with no reason to give and threw on the fiber.
+    const uint32_t askers =
+        mask & ((takesMessage ? uint32_t(WaitSet::Bits::Message) : 0u) | uint32_t(WaitSet::Bits::Timer));
     if (!(mask & uint32_t(WaitSet::Bits::IoComplete))) {
         // A message or the deadline won with the op still out: the owner withdraws it. Withdrawn,
         // it moved nothing. When its completion is still coming (Windows always: a cancelled op
@@ -457,24 +464,26 @@ ActorIoStepResult actorIoStep(RuntimeActor* a, const ActorIoRequest& req, int64_
 // actor may resume on another thread after a switch, and a self-call compiled as a jump would keep
 // the FIRST thread's thread-local block.
 // Inline in its callers, each of them a noinline frame reading no thread_local: after a resume the
-// fiber returns through that one frame, not this one too.
-static PHORM_ALWAYS_INLINE int64_t ioParkLoop(ActorState* state, const ActorIoRequest& req, const char* what,
-                                              ActorIoStepResult step, int64_t out) {
-    RuntimeActor* a = state->runtimeActor;
+// fiber returns through that one frame, not this one too. `resume(&out)` is the step after each
+// switch back (actorIoStep, or a read or write's own resumeTransfer).
+template <typename Resume>
+static PHORM_ALWAYS_INLINE int64_t ioParkLoop(ActorState* state, const char* what, ActorIoStepResult step,
+                                              int64_t out, Resume resume) {
     while (step == ActorIoStepResult::Park) {
         actorSwitchOutCheck(state, what);
         ioStatCount(IoStat::IoParks);
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx, state->workerPeer);
-        step = actorIoStep(a, req, &out);
+        step = resume(&out);
     }
     return out;
 }
 
 static PHORM_NOINLINE int64_t actorIoRun(ActorState* state, const ActorIoRequest& req, const char* what) {
     actorEntryCheck(state, what);
+    RuntimeActor* a = state->runtimeActor;
     int64_t out = 0;
-    const ActorIoStepResult step = actorIoStep(state->runtimeActor, req, &out);
-    return ioParkLoop(state, req, what, step, out);
+    const ActorIoStepResult step = actorIoStep(a, req, &out);
+    return ioParkLoop(state, what, step, out, [&](int64_t* o) { return actorIoStep(a, req, o); });
 }
 
 // The JIT actor running this call, or null: outside an actor, or an interpreted one (the
@@ -501,6 +510,38 @@ static PHORM_NOINLINE void transferChecksOn(const ActorState* state, const Runti
 // caller builds no request; six register arguments and an int32 result, so the read and write
 // entries reach it by a tail call and a resumed fiber returns straight to the Phorm caller. The
 // deadline is this call's own (none): ioDone leaves an earlier io_read_tmo's behind.
+// A/B switch for step M1 (docs/plans/actor_io_linux.md, step M).
+Flag kActorIoResumeInPlace{"actor-io-resume-in-place", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "a parked actor read or write woken by its own fd retries in the frame that parked it"};
+
+// One resume of a parked read or write. Its own fd's wake -- IoComplete with kActorIoRetry, the
+// steady state of a server -- is retried here: reset the wait, try, and finish on success; a try
+// that would block or failed goes on after the try (ioAfterTry), as the first try did, never back
+// through actorIoStep (which would repeat the syscall). Message is no reason to settle a plain
+// transfer and a Timer cannot be set for one (no deadline), so the test ignores both. Every other
+// wake (spurious, a withdraw, a failure reported after one yield) is actorIoStep's.
+static inline ActorIoStepResult resumeTransfer(ActorState* state, RuntimeActor* a, const ActorIoRequest& req,
+                                               int64_t* out) {
+    static const bool inPlace = kActorIoResumeInPlace.asBool();
+    if (inPlace && a->ioPhase == kIoWaiting &&
+        (a->wait.readyMask.load(std::memory_order_acquire) & uint32_t(WaitSet::Bits::IoComplete)) &&
+        a->wait.ioResult == kActorIoRetry) {
+        if (g_actorInvariants()) actorWaitOwnerCheckOn(a, "an I/O step");
+        if (ioStatsOn() && a->ioStamp.tArm != 0) ioStatOpResumed(a->ioStamp);
+        a->wait.reset();
+        const int64_t r = IoBackend::actorTransferTry(&a->io, static_cast<int>(req.args.sock), req.args.buf,
+                                                      req.args.size, req.args.kind == ActorIoKind::Write);
+        if (r >= 0) {
+            a->ioPhase = kIoIdle;
+            actorChargeIoNow(state, static_cast<size_t>(r));
+            *out = r;
+            return ActorIoStepResult::Done;
+        }
+        return ioAfterTry(a, req, req.args, transferBegin(r), r, out);
+    }
+    return actorIoStep(a, req, out);
+}
+
 static PHORM_NOINLINE int32_t actorTransferSlow(ActorState* state, ActorIoCall call, int64_t sock, void* buf,
                                                 size_t size, int64_t tried) {
     RuntimeActor* a = state->runtimeActor;
@@ -508,7 +549,8 @@ static PHORM_NOINLINE int32_t actorTransferSlow(ActorState* state, ActorIoCall c
     a->ioDeadline = ioDeadlineOf(req);
     int64_t out = 0;
     const ActorIoStepResult step = ioAfterTry(a, req, req.args, transferBegin(tried), tried, &out);
-    return static_cast<int32_t>(ioParkLoop(state, req, call == ActorIoCall::Write ? "write" : "read", step, out));
+    return static_cast<int32_t>(ioParkLoop(state, call == ActorIoCall::Write ? "write" : "read", step, out,
+                                           [&](int64_t* o) { return resumeTransfer(state, a, req, o); }));
 }
 #endif
 
@@ -526,7 +568,7 @@ static inline int32_t actorTransfer(ActorState* state, ActorIoCall call, int64_t
     const int64_t r =
         IoBackend::actorTransferTry(&a->io, static_cast<int>(sock), buf, size, call == ActorIoCall::Write);
     if (r >= 0) {
-        actorChargeIoNow(static_cast<size_t>(r));
+        actorChargeIoNow(state, static_cast<size_t>(r));
         return static_cast<int32_t>(r);
     }
     return actorTransferSlow(state, call, sock, buf, size, r);

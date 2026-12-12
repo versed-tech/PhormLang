@@ -5,6 +5,7 @@
 // and the context switch into an image that spawns none.
 
 #include <platphorm/actor_runtime.h>
+#include <platphorm/flag_registry.h>  // kActorChargeCached
 #include <platphorm/noinline.h>
 #include <platphorm/runtime_flags.h>   // kReductionBytesPerUnit, kActorReductionBudget
 #include <platphorm/runtime_helpers.h> // phorm_actor_profile_get / _set
@@ -70,17 +71,27 @@ extern "C" void phorm_actor_bump_bytes(size_t n) {
     phorm_actor_bump_reductions(static_cast<int64_t>(n / static_cast<size_t>(perUnit)));
 }
 
+// A/B switch for step M2 (docs/plans/actor_io_linux.md): charge through the run's slot pointer.
+Flag kActorChargeCached{"actor-charge-cached", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "charge a running actor's reductions through its run's budget-slot pointer, not a slot lookup per charge"};
+
+// Subtract `units` (> 0) from `state`'s running budget. Saturated rather than wrapped: a single
+// huge copy could otherwise underflow the counter and hand the actor an effectively unbounded
+// budget -- the precise opposite of what charging it is for. A running actor's budget is in its
+// worker's slot (tls_runtime.h), not in `state`: through the pointer its run set, or the slot of
+// the thread charging.
+static inline void chargeRunning(ActorState* state, int64_t units) {
+    static const bool cached = kActorChargeCached.asBool();
+    if (units > static_cast<int64_t>(actorReductionBudget()))
+        units = static_cast<int64_t>(actorReductionBudget());
+    int64_t* slot = cached && state->runBudget ? state->runBudget : phorm_preempt_slot_addr(PHORM_PREEMPT_BUDGET);
+    *slot -= units;
+}
+
 extern "C" void phorm_actor_bump_reductions(int64_t units) {
     ActorState* state = g_currentActorState;
     if (!state || units <= 0) return;
-    // Saturate rather than wrap. A single huge copy could otherwise underflow
-    // the counter and hand the actor an effectively unbounded budget -- the
-    // precise opposite of what charging it is for.
-    if (units > static_cast<int64_t>(actorReductionBudget()))
-        units = static_cast<int64_t>(actorReductionBudget());
-    // A running actor's budget is in its worker's slot (tls_runtime.h), not in `state`.
-    (void)state;
-    *phorm_preempt_slot_addr(PHORM_PREEMPT_BUDGET) -= units;
+    chargeRunning(state, units);
 }
 
 int actorReductionBudget() {
@@ -88,11 +99,12 @@ int actorReductionBudget() {
     return budget;
 }
 
-void actorChargeIoNow(size_t bytes) {
+void actorChargeIoNow(ActorState* state, size_t bytes) {
     static const int perUnit = kReductionBytesPerUnit.asInt();
-    int64_t units = actorReductionBudget() / 100;
+    static const int64_t perCall = actorReductionBudget() / 100;
+    int64_t units = perCall;
     if (perUnit > 0) units += static_cast<int64_t>(bytes / static_cast<size_t>(perUnit));
-    phorm_actor_bump_reductions(units);
+    if (units > 0) chargeRunning(state, units);
 }
 
 static const RuntimeSymbol kActorStateSymbols[] = {
