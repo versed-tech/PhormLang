@@ -156,6 +156,7 @@
     <ClCompile Include="signal_runtime.cpp" />
     <ClCompile Include="jit_unwind.cpp" />
     <ClCompile Include="io_backend_iocp.cpp" />
+    <ClCompile Include="idle_semaphore.cpp" />
     <ClCompile Include="runtime_callbacks.cpp" />
     <ClCompile Include="phorm_trace.cpp" />
     <ClCompile Include="profile_scope.cpp" />
@@ -194,6 +195,7 @@
     <ClInclude Include="fiber_seh.h" />
     <ClInclude Include="fiber_lock_audit.h" />
     <ClInclude Include="io_backend.h" />
+    <ClInclude Include="idle_semaphore.h" />
     <ClInclude Include="image_run.h" />
     <ClInclude Include="stack_danger.h" />
     <ClInclude Include="foreign_bind.h" />

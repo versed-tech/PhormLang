@@ -427,12 +427,6 @@ export function parallel(int count, int workers, closure(i64) -> void body) -> v
     int nw = workers;
     if (nw < 1) { nw = 1; }
     if (nw > count) { nw = count; }
-    // The `handles` buffer below IS the spawn cap: nw - 1 threads are spawned and
-    // every handle is stored, so nw - 1 has to fit in it. Clamped here rather than
-    // trusted from the caller, because the one-argument form passes thread_count()
-    // and a host with more hardware threads than the buffer has slots would write
-    // PAST it.
-    if (nw > 17) { nw = 17; }
 
     // Both counters live in THIS frame and are reached by address. parallel()
     // does not return until every worker has been joined, so the frame outlives
@@ -458,8 +452,10 @@ export function parallel(int count, int workers, closure(i64) -> void body) -> v
 
     i64 cnt = count;
 
-    // Spawn nw-1 worker threads
-    i64<16> handles;
+    // Spawn nw-1 worker threads. As many handles as threads: a caller whose items block (a
+    // load generator's connections) asks for one thread per item, past any fixed cap.
+    i64[] handles;
+    resize(handles, nw - 1);
     int w = 0;
     while (w < nw - 1) {
         closure() -> void worker = closure() -> void {

@@ -3,6 +3,7 @@
 #include <platphorm/actor_io_stats.h>   // IoOpStamp: RuntimeActor::ioStamp
 #include <platphorm/context_switch.h>
 #include <platphorm/executable_status.h>
+#include <platphorm/idle_semaphore.h>
 #include <platphorm/io_backend.h>
 #include <platphorm/noinline.h>
 #include <platphorm/phorm_asan.h>   // PHORM_ASAN_BUILD: the worker's peer stack
@@ -908,6 +909,26 @@ public:
     // consumer cores on every scheduleActor.
     alignas(64) std::atomic<int>  parkedWorkers_{0};
     alignas(64) std::atomic<bool> wakePending_{false};
+
+    // Few pollers (flag actor-pollers): at most pollerSlots_ parked workers sleep in
+    // IoBackend::poll; the rest sleep on idleSem_, each woken by its own post. 0: every parked
+    // worker polls. A parked worker registers its role (pollers_ or idleSleepers_) before its
+    // rescan, sequentially consistent with a push's size store and the waker's loads, as the
+    // parked count is (pushRunEntry). idleSleepers_ counts the registered sleepers no waker has
+    // claimed yet; a waker claims one, counts it as searching (it is on its way to the queues)
+    // and posts. A sleeper leaving on its own (rescan found work, timeout) unregisters itself if
+    // one is unclaimed, else takes the post that was claimed for it.
+    int pollerSlots_ = 0;
+    alignas(64) std::atomic<int> pollers_{0};
+    alignas(64) std::atomic<int> idleSleepers_{0};
+    IdleSemaphore idleSem_;
+    bool takePollerSlot();
+    bool wakeIdleSleeper();
+    void leaveIdleSleep();
+    void sleepIdle(int timeoutMs);
+    // A wake for queued work: an idle sleeper if one is registered, else the pollers' wakeup,
+    // deduped by wakePending_. `site`: the reason, counted. Whether a wake was sent.
+    bool postWake(IoStat site);
 
     // Per worker: whether it is inside an actor body right now. Awake is not free: a worker
     // running a body that does not yield (a long extern call) serves no push until it returns,

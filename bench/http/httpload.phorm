@@ -148,7 +148,9 @@ export function http_load(string host, int port, string path, int total,
     bool use_ka = keepalive != 0;
     size_t t0 = timer_start();
 
-    parallel(concurrency, closure(i64 wi) -> void {
+    // One thread per connection: a keep-alive connection holds its thread for all its requests,
+    // so fewer threads than connections would run the rest one after another.
+    parallel(concurrency, concurrency, closure(i64 wi) -> void {
         int worker = int(wi);
         int my_count = cp[worker];
         if (my_count <= 0) { return; }

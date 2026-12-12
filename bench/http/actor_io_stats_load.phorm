@@ -3,24 +3,26 @@
 // (docs/plans/actor_io_linux.md). http_compare kills its servers, which would lose the dump.
 //
 //   phorm -O2 --flag actor-io-stats=1 bench/http/phorm_min_server.phorm PORT 0     (the server)
-//   phorm -O2 bench/http/actor_io_stats_load.phorm PORT REQUESTS_PER_ROUTE ROUNDS   (this)
+//   phorm -O2 bench/http/actor_io_stats_load.phorm PORT REQUESTS_PER_ROUTE ROUNDS [CONNECTIONS]   (this)
 //
 // ROUNDS repeats the three routes against the same server process, as http_compare's rounds do.
+// CONNECTIONS: keep-alive connections at once (default 8, http_compare's).
 
 import std;
 import httpload;
 
 function main(int argc, char** argv) -> int {
-    if (argc != 4) {
-        print("usage: actor_io_stats_load PORT REQUESTS_PER_ROUTE ROUNDS");
+    if (argc != 4 && argc != 5) {
+        print("usage: actor_io_stats_load PORT REQUESTS_PER_ROUTE ROUNDS [CONNECTIONS]");
         return 2;
     }
     int port = 0;
     int requests = 0;
     int rounds = 0;
-    if (!parse_int(string(argv[1]), &port) || !parse_int(string(argv[2]), &requests) ||
-        !parse_int(string(argv[3]), &rounds)) {
-        print("PORT, REQUESTS_PER_ROUTE and ROUNDS are integers");
+    int connections = 8;
+    if (!parse_int(argv[1], &port) || !parse_int(argv[2], &requests) ||
+        !parse_int(argv[3], &rounds) || (argc == 5 && !parse_int(argv[4], &connections))) {
+        print("PORT, REQUESTS_PER_ROUTE, ROUNDS and CONNECTIONS are integers");
         return 2;
     }
     if (!wait_for_server("127.0.0.1", port, 10000)) {
@@ -30,7 +32,7 @@ function main(int argc, char** argv) -> int {
     string[] routes = ["/hello", "/", "/api/users"];
     for 0..rounds : round {
         for routes : r {
-            LoadResult res = http_load("127.0.0.1", port, r, requests, 8, 1, 10000);
+            LoadResult res = http_load("127.0.0.1", port, r, requests, connections, 1, 10000);
             print(`round {round} {r}: {res.ok}/{res.attempted} in {res.elapsed_ms} ms, {res.ok * 1000.0 / res.elapsed_ms} req/s`);
         }
     }

@@ -157,6 +157,16 @@ struct InPollScope {
     InPollScope() { t_inPoll = true; }
     ~InPollScope() { t_inPoll = false; }
 };
+// Whether this worker holds a searching_ count its waker took for it (wakeIdleSleeper): it was
+// posted off the idle semaphore and has not reached the queues yet, so a push meanwhile wakes
+// nobody else. Dropped at its first pop, or when its drain finds nothing (tokio's pre-counted
+// searcher, Go's nmspinning).
+static thread_local bool t_preCounted = false;
+static void dropPreCount(std::atomic<int>& searching) {
+    if (!t_preCounted) return;
+    t_preCounted = false;
+    searching.fetch_sub(1, std::memory_order_seq_cst);
+}
 // Whether the last actor this worker ran parked on I/O. Its next work is then a completion, which
 // a POLL delivers: spinning on the run queues first only delays that poll (the reviews measured
 // the spin finding work a third of the time on the echo path).
@@ -320,6 +330,10 @@ Flag kActorNextSlot{"actor-next-slot", FlagTier::Internal, CacheImpact::RuntimeO
 
 Flag kActorPollNextSlot{"actor-poll-next-slot", FlagTier::Internal, CacheImpact::RuntimeOnly, true,
     "an actor woken by a worker's own I/O poll runs next on that worker, in its next slot. Default ON"};
+Flag kActorPollers{"actor-pollers", FlagTier::Internal, CacheImpact::RuntimeOnly, 0,
+    "most idle workers asleep in the I/O poll at once; the rest sleep on a semaphore. 0 (default): all"};
+Flag kActorIdleSleepMs{"actor-idle-sleep-ms", FlagTier::Internal, CacheImpact::RuntimeOnly, 10,
+    "actor-pollers: longest a worker sleeps on the semaphore before it tries to poll again (ms)"};
 
 Flag kActorInvariants{"actor-invariants", FlagTier::Debug, CacheImpact::RuntimeOnly, false,
     "check the actor scheduler's invariants at every switch, park, wake, entry and stack free, printing [actor-invariant] with the actor's last lifecycle events when one breaks"};
@@ -780,6 +794,10 @@ bool ActorRuntime::start(int numWorkers) {
 
     // Start worker threads
     workersExited_ = 0;
+    {
+        const int k = kActorPollers.asInt();
+        pollerSlots_ = k > 0 && k < numWorkers ? k : 0;
+    }
     workerBusy_ = std::make_unique<WorkerBusy[]>(static_cast<size_t>(numWorkers));
     workers_.reserve(numWorkers);
     for (int i = 0; i < numWorkers; i++) {
@@ -893,6 +911,7 @@ bool ActorRuntime::stopWithin(std::chrono::steady_clock::time_point deadline, in
            std::chrono::steady_clock::now() < deadline) {
         ioStatCount(IoStat::WakeAtStop);
         IoBackend::wakeup();   // a worker idle in its poll sees !running_ now, not at its timeout
+        while (wakeIdleSleeper()) {}
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     stillBusy = workerCount - workersExited_.load(std::memory_order_acquire);
@@ -922,7 +941,9 @@ void ActorRuntime::beginStop() {
     shuttingDown_ = true;
     running_ = false;
 
-    // Workers will exit on next poll timeout (100ms max) when they see !running_.
+    // Workers will exit on next poll timeout (100ms max) when they see !running_. The idle
+    // sleepers now: a sleeper registering after this sees !running_ (parkAndPoll).
+    while (wakeIdleSleeper()) {}
 }
 
 // After every worker is joined.
@@ -1374,10 +1395,11 @@ void ActorRuntime::addTimerLocked(RuntimeActor* actor, int64_t deadline, TimerKi
     actor->timerSeq = seq;
     noteEarliestLocked();
     // A parked worker's poll is clamped to the earliest deadline it saw when it parked: one
-    // earlier than that would wait out the later one. Wake one to clamp again.
+    // earlier than that would wait out the later one. Wake one to clamp again: a poller, else an
+    // idle sleeper (it runs the expired timers when it wakes).
     if ((was == 0 || deadline < was) && parkedWorkers_.load(std::memory_order_acquire) > 0) {
         ioStatCount(IoStat::WakeByTimer);
-        IoBackend::wakeup();
+        if (pollers_.load(std::memory_order_acquire) > 0 || !wakeIdleSleeper()) IoBackend::wakeup();
     }
 }
 
@@ -1658,10 +1680,16 @@ void ActorRuntime::workerLoop(int workerId) {
             RuntimeActor* actor = takeNextSlot();
             if (actor) {
                 actorTrace("POP actor %p from the next slot", actor);
+                dropPreCount(searching_);
             } else {
                 actor = popRunnable(homeShard, fromShard);
-                if (!actor) break;
+                if (!actor) {
+                    if (t_preCounted) ioStatCount(IoStat::IdleWokenFoundNothing);
+                    dropPreCount(searching_);
+                    break;
+                }
                 actorTrace("POP actor %p from queue", actor);
+                dropPreCount(searching_);   // before the pass-on: a woken worker wakes the next
                 wakeForQueuedWork(fromShard);
             }
 
@@ -1712,6 +1740,7 @@ void ActorRuntime::workerLoop(int workerId) {
         if (!t_lastParkedOnIo && spinForWork(homeShard)) continue;  // back to drain loop
         parkAndPoll(workerId, homeShard, completions);
     }
+    dropPreCount(searching_);   // woken at stop
     // An actor left in the next slot goes back to a queue, with the slot's reference.
     if (RuntimeActor* left = t_nextSlot) {
         t_nextSlot = nullptr;
@@ -1820,13 +1849,73 @@ void ActorRuntime::wakeForQueuedWork(size_t fromShard) {
         queued = runShards_[k]->size_.load(std::memory_order_acquire) > 0;
     actorTrace("WAKE_CHECK from=%zu queued=%d parked=%d", fromShard, (int)queued, parked);
     if (!queued) return;
+    postWake(IoStat::WakeForQueued);
+}
+
+bool ActorRuntime::postWake(IoStat site) {
+    if (wakeIdleSleeper()) {
+        actorTrace("WAKE_POST idle sleeper");
+        ioStatCount(site);
+        return true;
+    }
+    // No sleeper registered: the pollers. None either, and the parked worker this wake is for
+    // registers after this load, so its rescan sees the work (the members' comment says why).
+    if (pollerSlots_ > 0 && pollers_.load(std::memory_order_seq_cst) == 0) return false;
     if (wakePending_.exchange(true, std::memory_order_acq_rel)) {
         actorTrace("WAKE_SKIP pending");
-        return;
+        return false;
     }
     actorTrace("WAKE_POST");
-    ioStatCount(IoStat::WakeForQueued);
+    ioStatCount(site);
     IoBackend::wakeup();
+    return true;
+}
+
+bool ActorRuntime::wakeIdleSleeper() {
+    int n = idleSleepers_.load(std::memory_order_seq_cst);
+    while (n > 0) {
+        if (idleSleepers_.compare_exchange_weak(n, n - 1, std::memory_order_seq_cst)) {
+            searching_.fetch_add(1, std::memory_order_seq_cst);   // the sleeper's, until it pops
+            ioStatCount(IoStat::IdleSemPosts);
+            idleSem_.post();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ActorRuntime::takePollerSlot() {
+    if (pollerSlots_ <= 0) {
+        pollers_.fetch_add(1, std::memory_order_seq_cst);
+        return true;
+    }
+    int n = pollers_.load(std::memory_order_relaxed);
+    while (n < pollerSlots_) {
+        if (pollers_.compare_exchange_weak(n, n + 1, std::memory_order_seq_cst)) return true;
+    }
+    return false;
+}
+
+// A registered sleeper leaving without a post of its own: its registration if a waker has not
+// claimed every one, else the post claimed for it, which comes with a searching_ count.
+void ActorRuntime::leaveIdleSleep() {
+    int n = idleSleepers_.load(std::memory_order_seq_cst);
+    while (n > 0) {
+        if (idleSleepers_.compare_exchange_weak(n, n - 1, std::memory_order_seq_cst)) return;
+    }
+    idleSem_.waitFor(-1);
+    t_preCounted = true;
+}
+
+void ActorRuntime::sleepIdle(int timeoutMs) {
+    static const int boundFlag = kActorIdleSleepMs.asInt();
+    const int bound = boundFlag > 0 ? boundFlag : 10;
+    if (idleSem_.waitFor(timeoutMs < bound ? timeoutMs : bound)) {
+        t_preCounted = true;
+    } else {
+        ioStatCount(IoStat::IdleSemTimeouts);
+        leaveIdleSleep();
+    }
 }
 
 // After this worker's own poll: the first actor it woke is in the next slot, and wakes nobody;
@@ -2328,14 +2417,23 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
     // that is enough). It took every shard's lock, eleven a request on Linux's echo.
     parkedWorkers_.fetch_add(1, std::memory_order_seq_cst);
     ioStatCount(IoStat::ParkPollCalls);
-    bool haveWork = false;
-    for (size_t step = 0; step < numShards; ++step) {
+    // The role, registered BEFORE the rescan as the count is: a poller slot, else the idle
+    // semaphore (actor-pollers). A stop after registering is seen here or claims the sleeper.
+    const bool poller = takePollerSlot();
+    if (!poller) {
+        ioStatCount(IoStat::PollerSlotMisses);
+        idleSleepers_.fetch_add(1, std::memory_order_seq_cst);
+    }
+    bool haveWork = !running_.load(std::memory_order_seq_cst);
+    for (size_t step = 0; !haveWork && step < numShards; ++step) {
         size_t idx = (homeShard + step) % numShards;
         ioStatCount(IoStat::ParkRescans);
-        if (runShards_[idx]->size_.load(std::memory_order_seq_cst) > 0) { haveWork = true; break; }
+        if (runShards_[idx]->size_.load(std::memory_order_seq_cst) > 0) haveWork = true;
     }
     if (haveWork) {
         ioStatCount(IoStat::ParkFoundWork);
+        if (poller) pollers_.fetch_sub(1, std::memory_order_acq_rel);
+        else leaveIdleSleep();
         parkedWorkers_.fetch_sub(1, std::memory_order_acq_rel);
         return;
     }
@@ -2354,6 +2452,13 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
         if (until < pollTimeoutMs) pollTimeoutMs = static_cast<int>(until);
     }
 
+    if (!poller) {
+        sleepIdle(pollTimeoutMs);
+        parkedWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+        processExpiredTimers();
+        return;
+    }
+
     // An actor op's completion is delivered inside the poll, on this thread (actorIoComplete); its
     // wake pushes to this worker's own shard, which it drains next. `completions` holds only the
     // io_*_async API's, which no actor waits for.
@@ -2364,6 +2469,8 @@ void ActorRuntime::parkAndPoll(int workerId, size_t homeShard,
         count = IoBackend::poll(completions, pollTimeoutMs);
     }
     actorTrace("IOCP_POLL_EXIT worker=%d count=%d", workerId, count);
+    // The slot first: the next worker to go idle polls while this one runs what it woke.
+    pollers_.fetch_sub(1, std::memory_order_acq_rel);
     parkedWorkers_.fetch_sub(1, std::memory_order_acq_rel);
     // Clear so the next producer can claim a fresh wake window.
     // Must happen AFTER the fetch_sub so a producer observing
@@ -2618,22 +2725,15 @@ void ActorRuntime::pushRunEntry(RuntimeActor* actor, bool takeRef) {
 #endif
         return;
     }
-    if (wakePending_.exchange(true, std::memory_order_acq_rel)) {
-        actorTrace("PUSH_WAKE_SKIP pending actor %p", actor);
-#ifdef PHORM_SPAWN_TIMING
-        uint64_t a2 = __rdtsc();
-        g_schedTotals.wakeupSkip_cy += (a2 - a1);
-        g_schedTotals.dedupeSkips++;
-#endif
-        return;
-    }
-    actorTrace("PUSH_WAKE_POST actor %p", actor);
-    ioStatCount(IoStat::WakeByPush);
-    IoBackend::wakeup();
+    actorTrace("PUSH_WAKE actor %p", actor);
+    const bool posted = postWake(IoStat::WakeByPush);
 #ifdef PHORM_SPAWN_TIMING
     uint64_t a2 = __rdtsc();
     g_schedTotals.wakeupPost_cy += (a2 - a1);
-    g_schedTotals.posts++;
+    if (posted) g_schedTotals.posts++;
+    else g_schedTotals.dedupeSkips++;
+#else
+    (void)posted;
 #endif
 }
 
@@ -2664,15 +2764,15 @@ bool ActorRuntime::keepsWorkerAfterSpentBudget(const RuntimeActor* self) {
     // An actor kept in place never returns to its worker's drain loop, whose tick is the only
     // thing besides a parked worker that runs the passed deadlines and the waiting completions.
     // So a keep is refused, and the drain loop ticks at once (t_tickDue), when that work is
-    // there: a deadline has passed, or no worker is parked to deliver completions and this one
-    // has not ticked for kTickMs. Not run here: this is the actor's fiber, and a completion or a
+    // there: a deadline has passed, or no worker is polling to deliver completions (a worker
+    // asleep on the idle semaphore does not) and this one has not ticked for kTickMs. Not run here: this is the actor's fiber, and a completion or a
     // deadline can reclaim a dead actor, which runs its destructors. Only these refuse: a switch
     // per budget costs a lone actor 8-10% (the keep's own test).
     auto maintenanceDue = [this]() {
         const int64_t now = steadyNowMs();
         const int64_t due = earliestDeadlineMs();
         if (due > 0 && due <= now) return true;
-        return parkedWorkers_.load(std::memory_order_acquire) == 0 && now - t_lastTickMs >= kTickMs;
+        return pollers_.load(std::memory_order_acquire) == 0 && now - t_lastTickMs >= kTickMs;
     };
     const int why = !self ? 0
                   : !running_.load(std::memory_order_acquire) ? 1

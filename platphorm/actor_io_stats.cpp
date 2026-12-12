@@ -34,6 +34,7 @@ static const char* const kIoStatNames[] = {
     "shard_mutex_acq", "shard_mutex_contended", "shard_mutex_wait_cycles",
     "io_parks", "spin_calls", "spin_found_work", "spin_cycles",
     "park_poll_calls", "park_rescans", "park_found_work",
+    "poller_slot_misses", "idle_sem_posts", "idle_sem_timeouts", "idle_woken_found_nothing",
     "heap_new", "heap_delete",
     "read_done", "read_polled_elsewhere", "read_resumed_elsewhere", "read_resumed_on_poller",
     "read_submit_cycles", "read_wait_cycles", "read_syscall_cycles", "read_wake_cycles",

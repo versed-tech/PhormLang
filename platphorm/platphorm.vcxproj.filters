@@ -75,6 +75,9 @@
     <ClCompile Include="io_backend_iocp.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="idle_semaphore.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="flag_registry.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -165,6 +168,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="io_backend.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="idle_semaphore.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="image_run.h">

@@ -37,6 +37,9 @@ enum class IoStat : int {
     // The scheduler's per-park work.
     IoParks, SpinCalls, SpinFoundWork, SpinCycles,
     ParkPollCalls, ParkRescans, ParkFoundWork,
+    // actor-pollers: parks that found every poller slot taken and slept on the idle semaphore,
+    // its posts, its sleeps that timed out, and woken sleepers whose drain found nothing.
+    PollerSlotMisses, IdleSemPosts, IdleSemTimeouts, IdleWokenFoundNothing,
     // C++ heap calls (operator new / delete) on worker threads.
     HeapNew, HeapDelete,
     // Per parked actor read / write: which threads it crossed, and where its time went: submit
