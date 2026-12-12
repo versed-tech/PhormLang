@@ -2929,7 +2929,7 @@ function _chrome_box(GlWindow* w, GlRect rc, float radius, float soft,
     line << " light="; _tr_f(&line, topLight);
     _frameTrace.push(line);
     #endif
-    _paint_quad(&w.glw, "chrome", &w.chrome.shader, &w.glw.white, quad);
+    _paint_quad(&w.glw, "chrome", &w.chrome.shader, &w.glw.gfx.white, quad);
 }
 
 // Apply `inset` to a shape's rect. A negative inset GROWS it, which is how a

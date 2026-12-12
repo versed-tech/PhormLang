@@ -773,7 +773,7 @@ void CCLowering::lowerCallArgsWin64(Instruction& call, InstrVec& output, TypeReg
     // now-zero local numOverflow (the overflow store loop above is also a
     // no-op since numOverflow==0). See lowerCallOverflowArgsSsa.
     if (!call.hasFlag(FLAG_CALL_OVERFLOW_LOWERED))
-        call.numStackArgs = static_cast<uint8_t>(numOverflow);
+        call.numStackArgs = static_cast<uint32_t>(numOverflow);
 
     // Build xmmArgMask from callArgTypes (compile-time, covers all args
     // including overflow -- interpreter uses it for FFI stack arg marshaling).
@@ -907,7 +907,7 @@ void CCLowering::lowerCallArgsSysVClassified(Instruction& call, InstrVec& output
         if (argLoc[i].reg >= 0) continue;
         ns += argLoc[i].stackSlots > 1 ? argLoc[i].stackSlots : 1u;
     }
-    call.numStackArgs = static_cast<uint8_t>(ns);
+    call.numStackArgs = static_cast<uint32_t>(ns);
 
     // Compact callArgs to the register-arg physregs (source order), xmmArgMask bit k
     // the class of the k-th: every consumer of a lowered call (the verifier, the

@@ -786,6 +786,9 @@ public:
     // How many local declarations in `node` are named `name`, nested function bodies (lambdas,
     // closures, coroutines) left out.
     static size_t countLocalDeclarations(const Node& node, ISymbol name);
+    // Whether a local named `name` is declared inside a loop's body in `node` (`inLoop`: `node` is
+    // in one already), nested function bodies left out.
+    static bool declaredInLoopBody(const Node& node, ISymbol name, bool inLoop);
     void scanForNRVO(const Node& body, const std::vector<ISymbol>& paramNames);
     // THE local every `return` in `body` names, or an empty symbol. Shared by
     // scanForNRVO (function-wide) and the inline expansion, which needs the same

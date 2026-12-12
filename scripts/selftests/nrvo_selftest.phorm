@@ -38,6 +38,15 @@ function shared_name(int n) -> string {
     string j = big_text(99);
     return j;
 }
+// The returned local is declared in a loop's body, and the loop goes round until it returns it.
+function loop_returned(int n) -> string {
+    int k = 0;
+    while (true) {
+        string t = big_text(k);
+        if (k >= n) { return t; }
+        ++k;
+    }
+}
 
 // --- large struct with copy ctor + dtor (dtor counting) ---
 int g_bb_dtor = 0;
@@ -292,6 +301,21 @@ function main() -> int {
     size_t sharedLeaked = size_t(alloc_live_count() - beforeShared);
     fails += ok("a returned name a loop's local shares: value survives", okShared);
     fails += eq_z("a returned name a loop's local shares leaks nothing", sharedLeaked, 0);
+
+    // --- a returned local declared in a loop's body ---------------------------
+    //
+    // Homed at the return slot, it was built there on each pass over the last pass's value, and
+    // only the one returned was ever dropped. A local declared in a loop's body is no candidate.
+    string wantLoop = big_text(3);
+    bool okLoop = false;
+    u64 beforeLoop = alloc_live_count();
+    {
+        string s = loop_returned(3);
+        okLoop = s == wantLoop;
+    }
+    size_t loopLeaked = size_t(alloc_live_count() - beforeLoop);
+    fails += ok("a local returned from a loop's body: value survives", okLoop);
+    fails += eq_z("a local returned from a loop's body leaks nothing", loopLeaked, 0);
 
     return fails;
 }

@@ -402,9 +402,9 @@ inline bool argInMemory(const TypeRegistry& types, TypeInfo::ConstPointer t) {
 
 // A MEMORY-class argument's footprint in 8-byte stack slots. The psABI rounds
 // the object up to whole eightbytes, so a 20-byte struct occupies three.
-inline uint8_t memoryArgSlots(TypeInfo::ConstPointer t) {
+inline uint32_t memoryArgSlots(TypeInfo::ConstPointer t) {
     if (!t) return 0;
-    return static_cast<uint8_t>((t->size + 7u) / 8u);
+    return static_cast<uint32_t>((t->size + 7u) / 8u);
 }
 
 // Build ONE argument's descriptor for x64::abiClassifyArgs.

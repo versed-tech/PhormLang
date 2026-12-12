@@ -8,7 +8,10 @@ import fs;
 // generated, not vendored and not test input.
 export function is_project_source(const string f) -> bool {
     string[] dirs = ["inphorm/", "platphorm/", "objphorm/", "cophorm/", "transphorm/", "prephorm/",
-                     "stubphorm/", "conphorm/", "phorm/", "scripts/", "tools/", "bench/"];
+                     "stubphorm/", "conphorm/", "phorm/", "scripts/", "tools/", "bench/",
+                     // The common layout of repositories kept beside this tree (robots and its
+                     // kind): the engine under modules/, the gate tests under tests/.
+                     "modules/", "tests/"];
     string ext = extension(f);
     if (ext != ".cpp" && ext != ".h" && ext != ".hpp" && ext != ".phorm") { return false; }
     if (ends_with(f, ".gen.cpp")) { return false; }   // generated: its generator owns the text

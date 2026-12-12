@@ -273,6 +273,97 @@ u32 _glk_windowFbo = 0;
 // afterwards" cannot establish "reachable during".
 export enum ClipWrite { ok, unreachable, refused };
 
+// --- what every window's input block and every Window carry ---------------------
+//
+// ON EVERY PLATFORM: what the event pump writes and the readers drain, whatever the
+// pump is. Each platform's input block (WndProcState, X11State) holds one as `io`
+// beside what only that platform has -- held keys, indexed in its own key vocabulary,
+// and the window manager's state.
+export struct InputIo {
+    // Win32 virtual-key codes on Windows, kit keys on X11: what each pump is handed.
+    int[] keyQueue;      // oldest first
+    int[] charQueue;     // UTF-16 code units, as WM_CHAR delivers them
+    int mouseX;
+    int mouseY;
+    float wheel;
+    // The horizontal axis, accumulated separately rather than packed with the
+    // vertical: a touchpad sends the two as different messages and a reader wants
+    // to ask about one without consuming the other.
+    float wheelX;
+    bool<8> mouseDown;
+    // HELD state and EDGE state, for the same reason the keyboard has both: a
+    // held button drags, a transition clicks. These are LATCHES consumed by the
+    // reader rather than a queue, which is all a click needs -- a down and an up
+    // inside one frame sets both, and the reader emits both.
+    bool<8> mousePressed;
+    bool<8> mouseReleased;
+    bool resized;        // for took_resize, which consumes it
+    bool sizeStale;      // for poll, which refreshes the window's size and consumes it
+    // The key that closes the window, or 0 for none, in the pump's own vocabulary (the
+    // queue's), so the pump compares without translating every keystroke.
+    int exitKey;
+};
+
+// Back to the state a window opens in: nothing queued, nothing held.
+function _glk_io_reset(InputIo* io) -> void {
+    clear(io.keyQueue);
+    clear(io.charQueue);
+    io.mouseX = 0;
+    io.mouseY = 0;
+    io.wheel = 0.0;
+    io.wheelX = 0.0;
+    memset(begin(io.mouseDown), 0, 8);
+    memset(begin(io.mousePressed), 0, 8);
+    memset(begin(io.mouseReleased), 0, 8);
+    io.resized = false;
+    io.sizeStale = false;
+    io.exitKey = 0;
+}
+
+// One place each, so the held bit and the edge latch cannot be updated out of
+// step -- the defect that makes a button read as down with no press ever seen.
+function _glk_press(InputIo* io, int button) -> void {
+    io.mouseDown[button] = true;
+    io.mousePressed[button] = true;
+}
+
+function _glk_release(InputIo* io, int button) -> void {
+    io.mouseDown[button] = false;
+    io.mouseReleased[button] = true;
+}
+
+// FOCUS LEFT: a button held then is reported RELEASED, not merely forgotten. Its up
+// goes to whoever took focus, so dropping the held bit silently would leave a drag
+// that began and never ended -- the widget stays in its dragging state with nothing
+// left to end it.
+function _glk_release_buttons(InputIo* io) -> void {
+    for 0..8 : b {
+        if (io.mouseDown[b]) { io.mouseReleased[b] = true; }
+    }
+    memset(begin(io.mouseDown), 0, 8);
+}
+
+// The renderer's own state, per window because the renderer is instanced per window.
+// Its GL objects must die BEFORE the context, so `close` releases them by hand and
+// zeroes the ids -- see the note there.
+export struct Renderer {
+    u32 quadVao;
+    u32 quadVbo;
+    Shader quad;      // the one program every draw call goes through
+    Texture white;    // 1x1 opaque white: a solid rect is a textured quad
+};
+
+// Frame timing and pacing, per window: two windows are two independent cadences, and
+// one shared timer would have the second `frame_time` of a frame answer ~0 for
+// whichever asked second.
+export struct FrameClock {
+    u64 frameTimer;
+    bool frameTimerStarted;
+    int targetFps;
+    u64 paceTimer;
+    bool pacing;
+};
+
 #if (PLATFORM == "Windows")
 
 // THE GL SHARE GROUP's root: the context the others share with; no handle = no group.
@@ -650,29 +741,11 @@ export struct WndProcState {
     int minW;
     int minH;
     u32 style;
-    bool<256> keyDown;
-    int[] keyQueue;     // virtual-key codes, oldest first
-    int[] charQueue;    // UTF-16 code units from WM_CHAR
-    int mouseX;
-    int mouseY;
-    float wheel;
-    // The horizontal axis, accumulated separately rather than packed with the
-    // vertical: a touchpad sends the two as different messages and a reader wants
-    // to ask about one without consuming the other.
-    float wheelX;
-    bool<8> mouseDown;
-    // HELD state and EDGE state, for the same reason the keyboard has both: a
-    // held button drags, a transition clicks. These are LATCHES consumed by the
-    // reader rather than a queue, which is all a click needs -- a down and an up
-    // inside one frame sets both, and the reader emits both.
-    bool<8> mousePressed;
-    bool<8> mouseReleased;
-    bool resized;          // for took_resize, which consumes it
-    bool sizeStale;        // for poll, which refreshes the window's size and consumes it
-    // The key that closes the window, or 0 for none. Stored TRANSLATED to a
-    // platform code, because the window procedure compares against the raw code
-    // it was handed and translating there would be a lookup per keystroke.
-    int exitKey;
+    bool<256> keyDown;     // by virtual-key code
+    // The queues, the mouse and the exit key, in virtual-key codes: the window
+    // procedure compares against the raw code it was handed, and translating there
+    // would be a lookup per keystroke.
+    InputIo io;
     // THE APP'S OWN MESSAGE HANDLERS, here rather than on `Window` for the
     // reason everything else in this block is: the window procedure has an HWND
     // and nothing else, and this is the block it can find from one.
@@ -706,18 +779,7 @@ function _glk_reset_state(WndProcState* s) -> void {
     // when a flash of white is least welcome.
     s.style = _WS_OVERLAPPEDWINDOW;
     memset(begin(s.keyDown), 0, _GLK_VK_COUNT);
-    clear(s.keyQueue);
-    clear(s.charQueue);
-    s.mouseX = 0;
-    s.mouseY = 0;
-    s.wheel = 0.0;
-    s.wheelX = 0.0;
-    memset(begin(s.mouseDown), 0, 8);
-    memset(begin(s.mousePressed), 0, 8);
-    memset(begin(s.mouseReleased), 0, 8);
-    s.resized = false;
-    s.sizeStale = false;
-    s.exitKey = 0;
+    _glk_io_reset(&s.io);
     // A REUSED SLOT MUST NOT INHERIT THE LAST WINDOW'S HANDLERS. That would be
     // the worst kind of leak here: the handler would fire for a window its author
     // never registered it on, and the symptom -- a window behaving like the one
@@ -752,18 +814,6 @@ function _glk_state(Hwnd hWnd) -> WndProcState* {
     return GetWindowLongPtrW(hWnd, _GWLP_USERDATA);
 }
 
-// One place each, so the held bit and the edge latch cannot be updated out of
-// step -- the defect that makes a button read as down with no press ever seen.
-function _glk_press(WndProcState* s, int button) -> void {
-    s.mouseDown[button] = true;
-    s.mousePressed[button] = true;
-}
-
-function _glk_release(WndProcState* s, int button) -> void {
-    s.mouseDown[button] = false;
-    s.mouseReleased[button] = true;
-}
-
 // --- window ------------------------------------------------------------------
 //
 // DECLARED AFTER WndProcState because it holds a pointer to one, and a struct
@@ -792,26 +842,13 @@ export struct Window {
     // Show it maximized when it is first mapped: a placement restored before the first
     // frame (`set_placement`).
     bool showMaximized;
-    // The renderer's own state, per window because the renderer is instanced
-    // per window. Its GL objects must die BEFORE the context, so `close` releases
-    // them by hand and zeroes the ids -- see the note there.
-    u32 quadVao;
-    u32 quadVbo;
-    Shader quad;      // the one program every draw call goes through
-    Texture white;    // 1x1 opaque white: a solid rect is a textured quad
     // The surface being drawn INTO, which is the window itself until a
     // render_to block swaps it. Kept separate from width/height so those always
     // mean "the window" -- see render_to.
     int surfaceW;
     int surfaceH;
-    // Frame timing and pacing, per window for the same reason the input state is:
-    // two windows are two independent cadences, and one shared timer would have
-    // the second `frame_time` of a frame answer ~0 for whichever asked second.
-    u64 frameTimer;
-    bool frameTimerStarted;
-    int targetFps;
-    u64 paceTimer;
-    bool pacing;
+    Renderer gfx;
+    FrameClock clock;
     // WHAT DWM WAS LAST TOLD, so `set_caption_style` can be called from the
     // frame loop. A pack is swappable at RUNTIME, so the caption has to follow a
     // theme change, and the alternatives to re-applying every frame are all
@@ -1156,8 +1193,8 @@ function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
     if (msg == _WM_CLOSE) { st.quit = true; return 0; }
     if (msg == _WM_DESTROY) { PostQuitMessage(0); return 0; }
     if (msg == _WM_SIZE) {
-        st.resized = true;
-        st.sizeStale = true;
+        st.io.resized = true;
+        st.io.sizeStale = true;
         return 0;
     }
 
@@ -1213,43 +1250,37 @@ function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
     // rather than caching around it.
     if (msg == _WM_KILLFOCUS) {
         memset(begin(st.keyDown), 0, _GLK_VK_COUNT);
-        // A BUTTON HELD WHEN FOCUS LEAVES IS REPORTED AS RELEASED, not merely
-        // forgotten. Its WM_*UP goes to whoever took focus, so dropping the held
-        // bit silently would leave a drag that began and never ended -- the
-        // widget stays in its dragging state with nothing left to end it. Same
-        // defect as a latched modifier, and the same fix.
-        for 0..3 : b {
-            if (st.mouseDown[b]) { st.mouseReleased[b] = true; }
-        }
-        memset(begin(st.mouseDown), 0, 8);
+        // The held buttons too: the same defect as a latched modifier, and the
+        // same fix.
+        _glk_release_buttons(&st.io);
         return 0;
     }
 
     if (msg == _WM_KEYDOWN || msg == _WM_SYSKEYDOWN) {
         int vk = int(wp & u64(255));
-        if (!st.keyDown[vk]) { push(st.keyQueue, vk); }
+        if (!st.keyDown[vk]) { push(st.io.keyQueue, vk); }
         st.keyDown[vk] = true;
-        if (st.exitKey != 0 && vk == st.exitKey) { st.quit = true; }
+        if (st.io.exitKey != 0 && vk == st.io.exitKey) { st.quit = true; }
         if (msg == _WM_KEYDOWN) { return 0; }
     } else if (msg == _WM_KEYUP || msg == _WM_SYSKEYUP) {
         st.keyDown[int(wp & u64(255))] = false;
         if (msg == _WM_KEYUP) { return 0; }
     } else if (msg == _WM_CHAR) {
-        push(st.charQueue, int(wp & u64(0xFFFF)));
+        push(st.io.charQueue, int(wp & u64(0xFFFF)));
         return 0;
     } else if (msg == _WM_MOUSEMOVE) {
         // The position is packed into lParam as two SIGNED 16-bit halves, and a
         // drag off the left or top edge really does deliver negatives -- masking
         // without sign-extending puts the cursor at 65000 instead of -1.
         size_t packed = bit_cast<size_t>(lp);
-        st.mouseX = i16(packed & size_t(0xFFFF));
-        st.mouseY = i16((packed >> size_t(16)) & size_t(0xFFFF));
+        st.io.mouseX = i16(packed & size_t(0xFFFF));
+        st.io.mouseY = i16((packed >> size_t(16)) & size_t(0xFFFF));
         return 0;
     } else if (msg == _WM_MOUSEWHEEL) {
         // The delta is a signed 16-bit value in the HIGH half of wParam, in
         // multiples of 120 (WHEEL_DELTA).
         int raw = i16((wp >> u64(16)) & u64(0xFFFF));
-        st.wheel += float(raw) / float(120);
+        st.io.wheel += float(raw) / float(120);
         return 0;
     } else if (msg == _WM_MOUSEHWHEEL) {
         // Same packing as the vertical wheel, and accumulated the same fractional
@@ -1263,14 +1294,14 @@ function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
         // the platform, so neither is negated to match the other; the consumer is
         // told which way is which and that is the end of it.
         int rawX = i16((wp >> u64(16)) & u64(0xFFFF));
-        st.wheelX += float(rawX) / float(120);
+        st.io.wheelX += float(rawX) / float(120);
         return 0;
-    } else if (msg == _WM_LBUTTONDOWN) { _glk_press(st, 0);   return 0; }
-    else if (msg == _WM_LBUTTONUP)     { _glk_release(st, 0); return 0; }
-    else if (msg == _WM_RBUTTONDOWN)   { _glk_press(st, 1);   return 0; }
-    else if (msg == _WM_RBUTTONUP)     { _glk_release(st, 1); return 0; }
-    else if (msg == _WM_MBUTTONDOWN)   { _glk_press(st, 2);   return 0; }
-    else if (msg == _WM_MBUTTONUP)     { _glk_release(st, 2); return 0; }
+    } else if (msg == _WM_LBUTTONDOWN) { _glk_press(&st.io, 0);   return 0; }
+    else if (msg == _WM_LBUTTONUP)     { _glk_release(&st.io, 0); return 0; }
+    else if (msg == _WM_RBUTTONDOWN)   { _glk_press(&st.io, 1);   return 0; }
+    else if (msg == _WM_RBUTTONUP)     { _glk_release(&st.io, 1); return 0; }
+    else if (msg == _WM_MBUTTONDOWN)   { _glk_press(&st.io, 2);   return 0; }
+    else if (msg == _WM_MBUTTONUP)     { _glk_release(&st.io, 2); return 0; }
 
     // THE APP'S TABLE: after everything the kit answers itself, before the
     // system default. That order is what makes the kit's own behaviour
@@ -1523,8 +1554,8 @@ export function poll(Window* w) -> bool {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (w.input.sizeStale) {
-        w.input.sizeStale = false;
+    if (w.input.io.sizeStale) {
+        w.input.io.sizeStale = false;
         _glk_read_client_size(w);
         _glk_rebind_resized(w);
     }
@@ -1761,46 +1792,6 @@ export function scale(Window* w) -> double {
     return dpi == 0 ? 1.0 : double(dpi) / 96.0;
 }
 
-// Seconds since this was last called. Built on the timer intrinsics rather than
-// QueryPerformanceCounter: the runtime already has a monotonic clock, and one
-// more FFI declaration to re-derive it would be a second source of truth.
-export function frame_time(Window* w) -> float {
-    if (!w.frameTimerStarted) {
-        w.frameTimer = timer_start();
-        w.frameTimerStarted = true;
-        return 0.0;   // no previous frame to measure against
-    }
-    double us = timer_elapsed_us(w.frameTimer);
-    w.frameTimer = timer_start();
-    return float(us / 1000000.0);
-}
-
-// --- frame pacing ------------------------------------------------------------
-//
-// A target frame rate, enforced by sleeping at the end of a frame. Held in the
-// window (see the fields there), and 0 means unlimited.
-//
-// Sleeping is a blunt instrument -- it cannot hit a rate more precisely than the
-// OS timer granularity -- but it is the difference between a UI idling at 60Hz
-// and one spinning a core.
-export function set_target_fps(Window* w, int fps) -> void {
-    w.targetFps = fps;
-    w.pacing = false;
-}
-
-// Call after swap. Named for what it does to the caller, not for what it sets.
-export function pace(Window* w) -> void {
-    if (w.targetFps <= 0) { return; }
-    double budgetUs = 1000000.0 / double(w.targetFps);
-    if (w.pacing) {
-        double spentUs = timer_elapsed_us(w.paceTimer);
-        double leftUs = budgetUs - spentUs;
-        if (leftUs > 1000.0) { sleep_ms(int(leftUs / 1000.0)); }
-    }
-    w.paceTimer = timer_start();
-    w.pacing = true;
-}
-
 // The key that closes the window, or 0 for none. Defaulting this to ESC is a
 // surprise in an app where ESC cancels a dialog, so the default is NONE and a
 // caller opts in.
@@ -1809,7 +1800,7 @@ export function pace(Window* w) -> void {
 // TRANSLATED, because the window procedure compares against the raw platform
 // code it was handed and translating there would be a lookup per keystroke.
 export function set_exit_key(Window* w, int key) -> void {
-    w.input.exitKey = (key == 0) ? 0 : _glk_to_vk(key);
+    w.input.io.exitKey = (key == 0) ? 0 : _glk_to_vk(key);
 }
 
 // --- input readers -----------------------------------------------------------
@@ -1839,32 +1830,13 @@ export function key_down(Window* w, int key) -> bool {
 // translation does not name also answers 0 and is DROPPED here rather than
 // handed up as a platform number the caller could not interpret.
 export function next_key(Window* w) -> int {
-    while (len(w.input.keyQueue) > 0) {
-        int vk = w.input.keyQueue[0];
-        erase(w.input.keyQueue, 0);
+    while (len(w.input.io.keyQueue) > 0) {
+        int vk = w.input.io.keyQueue[0];
+        erase(w.input.io.keyQueue, 0);
         int key = _glk_to_key(vk);
         if (key != 0) { return key; }
     }
     return 0;
-}
-
-// The next typed character as a UTF-16 code unit, or 0 when empty. Separate from
-// next_key because a keystroke and a character are not the same event: Shift+1
-// is one key and the character '!', and dead keys produce characters with no
-// press of their own.
-export function next_char(Window* w) -> int {
-    if (len(w.input.charQueue) == 0) { return 0; }
-    int cp = w.input.charQueue[0];
-    erase(w.input.charQueue, 0);
-    return cp;
-}
-
-export function mouse_x(Window* w) -> int { return w.input.mouseX; }
-export function mouse_y(Window* w) -> int { return w.input.mouseY; }
-
-export function mouse_down(Window* w, int button) -> bool {
-    if (button < 0 || button >= 8) { return false; }
-    return w.input.mouseDown[button];
 }
 
 #endif
@@ -2359,53 +2331,6 @@ export function xk_to_unicode(int ks) -> int {
 }
 
 #if (PLATFORM == "Windows")
-
-// The TRANSITIONS, consumed by reading, which is what a click is made of: a
-// button that went down since the last ask, and one that came up. `mouse_down`
-// answers a different question -- is it held NOW -- and a drag needs that one.
-//
-// Named `took_` like `took_resize` and for the same reason: reading is what
-// clears it, so two readers of the same edge is a bug the name warns about.
-export function took_press(Window* w, int button) -> bool {
-    if (button < 0 || button >= 8) { return false; }
-    if (!w.input.mousePressed[button]) { return false; }
-    w.input.mousePressed[button] = false;
-    return true;
-}
-
-export function took_release(Window* w, int button) -> bool {
-    if (button < 0 || button >= 8) { return false; }
-    if (!w.input.mouseReleased[button]) { return false; }
-    w.input.mouseReleased[button] = false;
-    return true;
-}
-
-// Accumulated wheel movement in notches, and CONSUMED by reading -- scrolling is
-// a delta, so a reader that does not take it must not see it again next frame.
-export function take_wheel(Window* w) -> float {
-    float v = w.input.wheel;
-    w.input.wheel = 0.0;
-    return v;
-}
-
-// The horizontal axis, consumed on the same terms. Separate from `take_wheel` so a
-// caller that handles only one axis does not silently swallow the other.
-// POSITIVE IS RIGHTWARD; see the WM_MOUSEHWHEEL arm for why that differs from the
-// vertical wheel's sign.
-export function take_wheel_x(Window* w) -> float {
-    float v = w.input.wheelX;
-    w.input.wheelX = 0.0;
-    return v;
-}
-
-// Did the window change size since this was last asked? Also consumed, since the
-// answer drives a one-off reallocation of the render targets. The size itself is
-// already current: poll refreshed it when the resize arrived.
-export function took_resize(Window* w) -> bool {
-    if (!w.input.resized) { return false; }
-    w.input.resized = false;
-    return true;
-}
 
 // The window's size and its surface's, from its client area: the one every viewport and
 // pixel coordinate is measured against.
@@ -3221,21 +3146,10 @@ export struct X11State {
     int minW;
     int minH;
     bool fixed;          // resizable(false)
-    bool<512> keyDown;
-    int[] keyQueue;      // kit keys, oldest first
-    int[] charQueue;     // UTF-16 code units, matching WM_CHAR
-    int mouseX;
-    int mouseY;
-    float wheel;
-    float wheelX;
-    bool<8> mouseDown;
-    bool<8> mousePressed;
-    bool<8> mouseReleased;
-    bool resized;
-    bool sizeStale;
+    bool<512> keyDown;   // by kit key
+    InputIo io;          // in kit keys: the pump translates every keystroke to one anyway
     int newW;
     int newH;
-    int exitKey;         // a kit key, 0 = none
     bool focusFlag;      // from FocusIn/FocusOut
     bool netStateSeen;   // _NET_WM_STATE has been read at least once
     bool netFocused;     // _NET_WM_STATE_FOCUSED, when the WM advertises it
@@ -3260,20 +3174,9 @@ function _glk_reset_xstate(X11State* s) -> void {
     s.minH = 0;
     s.fixed = false;
     memset(begin(s.keyDown), 0, _GLK_KEY_COUNT);
-    clear(s.keyQueue);
-    clear(s.charQueue);
-    s.mouseX = 0;
-    s.mouseY = 0;
-    s.wheel = 0.0;
-    s.wheelX = 0.0;
-    memset(begin(s.mouseDown), 0, 8);
-    memset(begin(s.mousePressed), 0, 8);
-    memset(begin(s.mouseReleased), 0, 8);
-    s.resized = false;
-    s.sizeStale = false;
+    _glk_io_reset(&s.io);
     s.newW = 0;
     s.newH = 0;
-    s.exitKey = 0;
     s.focusFlag = false;
     s.netStateSeen = false;
     s.netFocused = false;
@@ -3628,25 +3531,10 @@ export struct Window {
     // drawn frame.
     bool mapped;
     bool showMaximized;
-    // The renderer's own state, per window because the renderer is instanced
-    // per window. Its GL objects must die BEFORE the context, so `close` releases
-    // them by hand and zeroes the ids -- see the note there.
-    u32 quadVao;
-    u32 quadVbo;
-    Shader quad;      // the one program every draw call goes through
-    Texture white;    // 1x1 opaque white: a solid rect is a textured quad
-    // The surface being drawn INTO, which is the window itself until a
-    // render_to block swaps it. Kept separate from width/height so those always
-    // mean "the window" -- see render_to.
-    int surfaceW;
+    int surfaceW;        // the surface being drawn into, as on Windows
     int surfaceH;
-    // Frame timing and pacing, as on Windows. Headless keeps the old answers (no
-    // clock, no pacing) so the goldens stay deterministic.
-    u64 frameTimer;
-    bool frameTimerStarted;
-    int targetFps;
-    u64 paceTimer;
-    bool pacing;
+    Renderer gfx;
+    FrameClock clock;    // unused headless: no clock, no pacing, so the goldens stay deterministic
 };
 
 destructor Window { this.close(); }
@@ -3683,10 +3571,10 @@ function _glk_queue_cp(X11State* st, int cp) -> void {
     if (cp <= 0) { return; }
     if (cp >= 0x10000) {
         int v = cp - 0x10000;
-        push(st.charQueue, 0xd800 + (v >> 10));
-        push(st.charQueue, 0xdc00 + (v & 0x3ff));
+        push(st.io.charQueue, 0xd800 + (v >> 10));
+        push(st.io.charQueue, 0xdc00 + (v & 0x3ff));
     } else {
-        push(st.charQueue, cp);
+        push(st.io.charQueue, cp);
     }
 }
 
@@ -3700,13 +3588,18 @@ export function open(string title, int width, int height) -> GlResult<Window> {
     return _glk_open_x11(title, width, height);
 }
 
-// `title` is unused: a headless surface has no caption to put it in.
-function _glk_open_headless(int width, int height) -> GlResult<Window> {
-    Window w;
+// The size a window opens at, which is its surface's too until a render_to block swaps it.
+function _glk_size_new(Window* w, int width, int height) -> void {
     w.width = width;
     w.height = height;
     w.surfaceW = width;
     w.surfaceH = height;
+}
+
+// No title: a headless surface has no caption to put it in.
+function _glk_open_headless(int width, int height) -> GlResult<Window> {
+    Window w;
+    _glk_size_new(&w, width, height);
 
     string err;
     if (!_glk_egl_display(&err)) { return GlResult<Window>::error(err); }
@@ -3804,10 +3697,7 @@ function _glk_apply_size_hints(Window* w) -> void {
 
 function _glk_open_x11(string title, int width, int height) -> GlResult<Window> {
     Window w;
-    w.width = width;
-    w.height = height;
-    w.surfaceW = width;
-    w.surfaceH = height;
+    _glk_size_new(&w, width, height);
 
     string err;
     if (!_glk_x_display(&err)) { return GlResult<Window>::error(err); }
@@ -3926,12 +3816,7 @@ function _glk_event_time(i32 type, u8* raw) -> void {
 
 function _glk_release_held(X11State* st) -> void {
     memset(begin(st.keyDown), 0, _GLK_KEY_COUNT);
-    // A button held when focus leaves is reported RELEASED, not forgotten, as on
-    // Windows: otherwise a drag begun here never ends.
-    for 0..8 : b {
-        if (st.mouseDown[b]) { st.mouseReleased[b] = true; }
-    }
-    memset(begin(st.mouseDown), 0, 8);
+    _glk_release_buttons(&st.io);
 }
 
 function _glk_key_of(XInputEvent* e) -> int {
@@ -3949,9 +3834,9 @@ function _glk_on_key_press(X11State* st, u8* raw) -> void {
         // Queued only on the first press, as on Windows (:1169). With detectable
         // auto-repeat a held key sends presses only, so this is what keeps the OS
         // repeat out of the queue.
-        if (!st.keyDown[key]) { push(st.keyQueue, key); }
+        if (!st.keyDown[key]) { push(st.io.keyQueue, key); }
         st.keyDown[key] = true;
-        if (st.exitKey != 0 && key == st.exitKey) { st.quit = true; }
+        if (st.io.exitKey != 0 && key == st.io.exitKey) { st.quit = true; }
     }
     // The text, which is a different event from the key (Shift+1 is the key `1` and
     // the character `!`). Through the IM when there is one: it composes, and it is
@@ -3980,35 +3865,28 @@ function _glk_on_key_press(X11State* st, u8* raw) -> void {
     _glk_queue_cp(st, cp);
 }
 
+// The kit button for each X button, -1 for none. X: 1 left, 2 middle, 3 right, 4-7 the
+// wheel, 8/9 back/forward. Kit: 0 left, 1 right, 2 middle, 3/4 back/forward.
+const int<10> _GLK_X_BUTTONS = [-1, 0, 2, 1, -1, -1, -1, -1, 3, 4];
+// One wheel notch for X buttons 4-7: up, down, then left and right on the horizontal
+// axis (left is negative: plan 3.4's convention, measured at M3).
+const float<4> _GLK_X_NOTCH = [1.0, -1.0, -1.0, 1.0];
+
 function _glk_on_button(X11State* st, u8* raw, bool press) -> void {
     XInputEvent* e = raw;
-    st.mouseX = e.x;
-    st.mouseY = e.y;
+    st.io.mouseX = e.x;
+    st.io.mouseY = e.y;
     u32 b = e.detail;
-    // Buttons 4-7 are the wheel, presses only (each notch is a press and a release).
+    // The wheel counts presses only: each notch is a press and a release.
     if (b >= 4 && b <= 7) {
         if (!press) { return; }
-        if (b == 4) { st.wheel += 1.0; }
-        else if (b == 5) { st.wheel -= 1.0; }
-        else if (b == 6) { st.wheelX -= 1.0; }   // left (plan 3.4: convention, measured at M3)
-        else { st.wheelX += 1.0; }
+        if (b <= 5) { st.io.wheel += _GLK_X_NOTCH[b - 4]; }
+        else { st.io.wheelX += _GLK_X_NOTCH[b - 4]; }
         return;
     }
-    // X: 1 left, 2 middle, 3 right, 8/9 back/forward. Kit: 0 left, 1 right, 2 middle.
-    int kb = -1;
-    if (b == 1) { kb = 0; }
-    else if (b == 3) { kb = 1; }
-    else if (b == 2) { kb = 2; }
-    else if (b == 8) { kb = 3; }
-    else if (b == 9) { kb = 4; }
-    if (kb < 0) { return; }
-    if (press) {
-        st.mouseDown[kb] = true;
-        st.mousePressed[kb] = true;
-    } else {
-        st.mouseDown[kb] = false;
-        st.mouseReleased[kb] = true;
-    }
+    if (b >= 10 || _GLK_X_BUTTONS[b] < 0) { return; }
+    int kb = _GLK_X_BUTTONS[b];
+    if (press) { _glk_press(&st.io, kb); } else { _glk_release(&st.io, kb); }
 }
 
 function _glk_read_net_state(X11State* st) -> void {
@@ -4039,8 +3917,8 @@ function _glk_dispatch(X11State* st, i32 type, u8* raw) -> void {
     if (type == _ButtonRelease) { _glk_on_button(st, raw, false); return; }
     if (type == _MotionNotify || type == _EnterNotify || type == _LeaveNotify) {
         XInputEvent* e = raw;
-        st.mouseX = e.x;
-        st.mouseY = e.y;
+        st.io.mouseX = e.x;
+        st.io.mouseY = e.y;
         return;
     }
     if (type == _FocusIn || type == _FocusOut) {
@@ -4072,8 +3950,8 @@ function _glk_dispatch(X11State* st, i32 type, u8* raw) -> void {
         if (c.width != st.newW || c.height != st.newH) {
             st.newW = c.width;
             st.newH = c.height;
-            st.resized = true;
-            st.sizeStale = true;
+            st.io.resized = true;
+            st.io.sizeStale = true;
         }
         return;
     }
@@ -4140,8 +4018,8 @@ function _glk_pump() -> void {
 }
 
 function _glk_apply_resize(Window* w) -> void {
-    if (!w.input.sizeStale) { return; }
-    w.input.sizeStale = false;
+    if (!w.input.io.sizeStale) { return; }
+    w.input.io.sizeStale = false;
     w.width = w.input.newW;
     w.height = w.input.newH;
     w.surfaceW = w.width;
@@ -4268,12 +4146,6 @@ export function close(Window* w) -> void {
 }
 
 // --- size --------------------------------------------------------------------
-
-export function took_resize(Window* w) -> bool {
-    if (!_glk_is_x11(w) || !w.input.resized) { return false; }
-    w.input.resized = false;
-    return true;
-}
 
 // The smallest client area, as WM_NORMAL_HINTS' minimum (ICCCM 4.1.2.3). A window
 // already smaller than the new minimum is grown to it, as Windows' clamp does.
@@ -4902,45 +4774,11 @@ export function clipboard(Window* w) -> string {
     return out;
 }
 
-// --- pacing ------------------------------------------------------------------
-//
-// The Windows arm's, for an X11 window. Headless keeps the old answers: no clock and
-// no pacing, so a golden run is not timed by the machine it runs on.
-
-export function frame_time(Window* w) -> float {
-    if (!_glk_is_x11(w)) { return 0.0; }
-    if (!w.frameTimerStarted) {
-        w.frameTimer = timer_start();
-        w.frameTimerStarted = true;
-        return 0.0;
-    }
-    double us = timer_elapsed_us(w.frameTimer);
-    w.frameTimer = timer_start();
-    return float(us / 1000000.0);
-}
-
-export function set_target_fps(Window* w, int fps) -> void {
-    w.targetFps = fps;
-    w.pacing = false;
-}
-
-export function pace(Window* w) -> void {
-    if (!_glk_is_x11(w) || w.targetFps <= 0) { return; }
-    double budgetUs = 1000000.0 / double(w.targetFps);
-    if (w.pacing) {
-        double spentUs = timer_elapsed_us(w.paceTimer);
-        double leftUs = budgetUs - spentUs;
-        if (leftUs > 1000.0) { sleep_ms(int(leftUs / 1000.0)); }
-    }
-    w.paceTimer = timer_start();
-    w.pacing = true;
-}
-
 // Takes a KIT key code; 0 disables. Stored as a kit key: the pump translates every
 // keystroke to one anyway.
 export function set_exit_key(Window* w, int key) -> void {
     if (!_glk_is_x11(w)) { return; }
-    w.input.exitKey = key;
+    w.input.io.exitKey = key;
 }
 
 // --- input readers -----------------------------------------------------------
@@ -4954,56 +4792,128 @@ export function key_down(Window* w, int key) -> bool {
 }
 
 export function next_key(Window* w) -> int {
-    if (!_glk_is_x11(w) || len(w.input.keyQueue) == 0) { return 0; }
-    int key = w.input.keyQueue[0];
-    erase(w.input.keyQueue, 0);
+    if (!_glk_is_x11(w) || len(w.input.io.keyQueue) == 0) { return 0; }
+    int key = w.input.io.keyQueue[0];
+    erase(w.input.io.keyQueue, 0);
     return key;
 }
 
+#endif
+
+// --- input readers and pacing, on every platform --------------------------------
+//
+// What reads `InputIo` and `FrameClock` does not care which pump filled them. A
+// window with no input block -- a headless surface, or one closed -- answers
+// "nothing happened", has no clock and is not paced, so a golden run is not timed by
+// the machine it runs on.
+
+// The next typed character as a UTF-16 code unit, or 0 when empty. Separate from
+// next_key because a keystroke and a character are not the same event: Shift+1
+// is one key and the character '!', and dead keys produce characters with no
+// press of their own.
 export function next_char(Window* w) -> int {
-    if (!_glk_is_x11(w) || len(w.input.charQueue) == 0) { return 0; }
-    int cp = w.input.charQueue[0];
-    erase(w.input.charQueue, 0);
+    if (w.input ==@ null || len(w.input.io.charQueue) == 0) { return 0; }
+    int cp = w.input.io.charQueue[0];
+    erase(w.input.io.charQueue, 0);
     return cp;
 }
 
-export function mouse_x(Window* w) -> int { return _glk_is_x11(w) ? w.input.mouseX : 0; }
-export function mouse_y(Window* w) -> int { return _glk_is_x11(w) ? w.input.mouseY : 0; }
+export function mouse_x(Window* w) -> int { return w.input ==@ null ? 0 : w.input.io.mouseX; }
+export function mouse_y(Window* w) -> int { return w.input ==@ null ? 0 : w.input.io.mouseY; }
 
 export function mouse_down(Window* w, int button) -> bool {
-    if (!_glk_is_x11(w) || button < 0 || button >= 8) { return false; }
-    return w.input.mouseDown[button];
+    if (w.input ==@ null || button < 0 || button >= 8) { return false; }
+    return w.input.io.mouseDown[button];
 }
 
+// The TRANSITIONS, consumed by reading, which is what a click is made of: a
+// button that went down since the last ask, and one that came up. `mouse_down`
+// answers a different question -- is it held NOW -- and a drag needs that one.
+//
+// Named `took_` like `took_resize` and for the same reason: reading is what
+// clears it, so two readers of the same edge is a bug the name warns about.
 export function took_press(Window* w, int button) -> bool {
-    if (!_glk_is_x11(w) || button < 0 || button >= 8) { return false; }
-    if (!w.input.mousePressed[button]) { return false; }
-    w.input.mousePressed[button] = false;
+    if (w.input ==@ null || button < 0 || button >= 8) { return false; }
+    if (!w.input.io.mousePressed[button]) { return false; }
+    w.input.io.mousePressed[button] = false;
     return true;
 }
 
 export function took_release(Window* w, int button) -> bool {
-    if (!_glk_is_x11(w) || button < 0 || button >= 8) { return false; }
-    if (!w.input.mouseReleased[button]) { return false; }
-    w.input.mouseReleased[button] = false;
+    if (w.input ==@ null || button < 0 || button >= 8) { return false; }
+    if (!w.input.io.mouseReleased[button]) { return false; }
+    w.input.io.mouseReleased[button] = false;
     return true;
 }
 
+// Accumulated wheel movement in notches, and CONSUMED by reading -- scrolling is
+// a delta, so a reader that does not take it must not see it again next frame.
 export function take_wheel(Window* w) -> float {
-    if (!_glk_is_x11(w)) { return 0.0; }
-    float v = w.input.wheel;
-    w.input.wheel = 0.0;
+    if (w.input ==@ null) { return 0.0; }
+    float v = w.input.io.wheel;
+    w.input.io.wheel = 0.0;
     return v;
 }
 
+// The horizontal axis, consumed on the same terms. Separate from `take_wheel` so a
+// caller that handles only one axis does not silently swallow the other.
+// POSITIVE IS RIGHTWARD; see the WM_MOUSEHWHEEL arm for why that differs from the
+// vertical wheel's sign.
 export function take_wheel_x(Window* w) -> float {
-    if (!_glk_is_x11(w)) { return 0.0; }
-    float v = w.input.wheelX;
-    w.input.wheelX = 0.0;
+    if (w.input ==@ null) { return 0.0; }
+    float v = w.input.io.wheelX;
+    w.input.io.wheelX = 0.0;
     return v;
 }
 
-#endif
+// Did the window change size since this was last asked? Also consumed, since the
+// answer drives a one-off reallocation of the render targets. The size itself is
+// already current: poll refreshed it when the resize arrived.
+export function took_resize(Window* w) -> bool {
+    if (w.input ==@ null || !w.input.io.resized) { return false; }
+    w.input.io.resized = false;
+    return true;
+}
+
+// Seconds since this was last called. Built on the timer intrinsics rather than
+// QueryPerformanceCounter: the runtime already has a monotonic clock, and one
+// more FFI declaration to re-derive it would be a second source of truth.
+export function frame_time(Window* w) -> float {
+    if (w.input ==@ null) { return 0.0; }
+    FrameClock* c = &w.clock;
+    if (!c.frameTimerStarted) {
+        c.frameTimer = timer_start();
+        c.frameTimerStarted = true;
+        return 0.0;   // no previous frame to measure against
+    }
+    double us = timer_elapsed_us(c.frameTimer);
+    c.frameTimer = timer_start();
+    return float(us / 1000000.0);
+}
+
+// A target frame rate, enforced by sleeping at the end of a frame; 0 means unlimited.
+//
+// Sleeping is a blunt instrument -- it cannot hit a rate more precisely than the
+// OS timer granularity -- but it is the difference between a UI idling at 60Hz
+// and one spinning a core.
+export function set_target_fps(Window* w, int fps) -> void {
+    w.clock.targetFps = fps;
+    w.clock.pacing = false;
+}
+
+// Call after swap. Named for what it does to the caller, not for what it sets.
+export function pace(Window* w) -> void {
+    FrameClock* c = &w.clock;
+    if (w.input ==@ null || c.targetFps <= 0) { return; }
+    double budgetUs = 1000000.0 / double(c.targetFps);
+    if (c.pacing) {
+        double spentUs = timer_elapsed_us(c.paceTimer);
+        double leftUs = budgetUs - spentUs;
+        if (leftUs > 1000.0) { sleep_ms(int(leftUs / 1000.0)); }
+    }
+    c.paceTimer = timer_start();
+    c.pacing = true;
+}
 
 // --- the renderer, on every platform -----------------------------------------
 //
@@ -5151,18 +5061,18 @@ function _glk_init_renderer(Window* w, string* err) -> bool {
     // at every draw, so the draw path stays exactly what it was with one window.
     // These are BORROWS: `close` zeroes them unless it is the last one out, which
     // leaves the field destructors correctly inert.
-    w.quad.program = _glk_sharedProgram;
-    w.quad.ready = true;
-    w.quadVbo = _glk_sharedVbo;
-    w.white.id = _glk_sharedWhite;
-    w.white.width = 1;
-    w.white.height = 1;
+    w.gfx.quad.program = _glk_sharedProgram;
+    w.gfx.quad.ready = true;
+    w.gfx.quadVbo = _glk_sharedVbo;
+    w.gfx.white.id = _glk_sharedWhite;
+    w.gfx.white.width = 1;
+    w.gfx.white.height = 1;
 
     // THIS window's VAO, over the shared buffer. Not shareable, so every context
     // makes its own; the attribute layout it records is the same either way.
-    glGenVertexArrays(1, &w.quadVao);
-    glBindVertexArray(w.quadVao);
-    glBindBuffer(GL_ARRAY_BUFFER, w.quadVbo);
+    glGenVertexArrays(1, &w.gfx.quadVao);
+    glBindVertexArray(w.gfx.quadVao);
+    glBindBuffer(GL_ARRAY_BUFFER, w.gfx.quadVbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, 0, 8, null);
     glBindVertexArray(0);
@@ -5178,7 +5088,7 @@ function _glk_init_renderer(Window* w, string* err) -> bool {
 // ids are released here and zeroed, leaving those destructors correctly inert.
 function _glk_release_renderer(Window* w, bool member) -> void {
     // Never shared, so always this window's to delete.
-    if (w.quadVao != 0) { glDeleteVertexArrays(1, &w.quadVao); w.quadVao = 0; }
+    if (w.gfx.quadVao != 0) { glDeleteVertexArrays(1, &w.gfx.quadVao); w.gfx.quadVao = 0; }
 
     if (member) {
         // LAST ONE OUT DELETES THE SHARED OBJECTS. They belong to the group, not
@@ -5207,9 +5117,9 @@ function _glk_release_renderer(Window* w, bool member) -> void {
     }
     // Let go of the borrowed ids either way: they were never this window's to
     // free, and zeroing is what keeps the field destructors inert.
-    w.quadVbo = 0;
-    w.quad.program = 0;
-    w.white.id = 0;
+    w.gfx.quadVbo = 0;
+    w.gfx.quad.program = 0;
+    w.gfx.white.id = 0;
 }
 
 // --- frame -------------------------------------------------------------------
@@ -5276,23 +5186,23 @@ function _glk_shape_code(GlkShape s) -> float {
 
 function _glk_quad(Window* w, Texture* tex, Rect dst, Rect src,
                   Color tint, float radius, float thick, GlkShape shape) -> void {
-    w.quad.use();
-    w.quad.set("uShape", _glk_shape_code(shape));
+    w.gfx.quad.use();
+    w.gfx.quad.set("uShape", _glk_shape_code(shape));
     // The SURFACE size, not the window's: inside a render_to block these differ,
     // and the vertex shader maps pixels against whatever is actually being drawn
     // into.
-    w.quad.set("uResolution", float(w.surfaceW), float(w.surfaceH));
-    w.quad.set("uRect", dst.x, dst.y, dst.w, dst.h);
-    w.quad.set("uSrc", src.x, src.y, src.w, src.h);
-    w.quad.set("uSize", dst.w, dst.h);
-    w.quad.set("uRadius", radius);
-    w.quad.set("uThick", thick);
-    w.quad.set("uColor", tint);
-    w.quad.set_sampler("uTex", 0);
+    w.gfx.quad.set("uResolution", float(w.surfaceW), float(w.surfaceH));
+    w.gfx.quad.set("uRect", dst.x, dst.y, dst.w, dst.h);
+    w.gfx.quad.set("uSrc", src.x, src.y, src.w, src.h);
+    w.gfx.quad.set("uSize", dst.w, dst.h);
+    w.gfx.quad.set("uRadius", radius);
+    w.gfx.quad.set("uThick", thick);
+    w.gfx.quad.set("uColor", tint);
+    w.gfx.quad.set_sampler("uTex", 0);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex.id);
-    glBindVertexArray(w.quadVao);
+    glBindVertexArray(w.gfx.quadVao);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBindVertexArray(0);
 }
@@ -5300,11 +5210,11 @@ function _glk_quad(Window* w, Texture* tex, Rect dst, Rect src,
 const Rect GLK_FULL = Rect(0.0, 0.0, 1.0, 1.0);
 
 export function draw_rect(Window* w, Rect r, Color c) -> void {
-    _glk_quad(w, &w.white, r, GLK_FULL, c, 0.0, 0.0, GlkShape::rect);
+    _glk_quad(w, &w.gfx.white, r, GLK_FULL, c, 0.0, 0.0, GlkShape::rect);
 }
 
 export function draw_rect(Window* w, Rect r, Color c, float radius) -> void {
-    _glk_quad(w, &w.white, r, GLK_FULL, c, radius, 0.0, GlkShape::rect);
+    _glk_quad(w, &w.gfx.white, r, GLK_FULL, c, radius, 0.0, GlkShape::rect);
 }
 
 // FILLED SHAPES. Each is the same quad as a rect, sized to the shape's bounding
@@ -5332,7 +5242,7 @@ export function draw_circle(Window* w, Point centre, double radius, Color c) -> 
 
 // `rx` across, `ry` down.
 export function draw_ellipse(Window* w, Point centre, double rx, double ry, Color c) -> void {
-    _glk_quad(w, &w.white, _glk_box(centre, rx, ry), GLK_FULL, c, 0.0, 0.0, GlkShape::ellipse);
+    _glk_quad(w, &w.gfx.white, _glk_box(centre, rx, ry), GLK_FULL, c, 0.0, 0.0, GlkShape::ellipse);
 }
 
 // A regular polygon of `sides` corners on a circle of `radius`. `rotation` is the
@@ -5341,10 +5251,10 @@ export function draw_ellipse(Window* w, Point centre, double rx, double ry, Colo
 export function draw_polygon(Window* w, Point centre, int sides, double radius, double rotation,
                              Color c) -> void {
     if (sides < 3) { panic(`draw_polygon: {sides} sides, and a polygon needs at least 3`); }
-    w.quad.use();   // a uniform is set on the program in use
-    w.quad.set("uSides", float(sides));
-    w.quad.set("uRot", float(rotation));
-    _glk_quad(w, &w.white, _glk_box(centre, radius, radius), GLK_FULL, c, 0.0, 0.0, GlkShape::polygon);
+    w.gfx.quad.use();   // a uniform is set on the program in use
+    w.gfx.quad.set("uSides", float(sides));
+    w.gfx.quad.set("uRot", float(rotation));
+    _glk_quad(w, &w.gfx.white, _glk_box(centre, radius, radius), GLK_FULL, c, 0.0, 0.0, GlkShape::polygon);
 }
 
 // Any triangle, its corners in either winding.
@@ -5358,12 +5268,12 @@ export function draw_triangle(Window* w, Point a, Point b, Point c, Color col) -
     box.y = top - 1.0;
     box.w = right - left + 2.0;
     box.h = bottom - top + 2.0;
-    w.quad.use();   // a uniform is set on the program in use
+    w.gfx.quad.use();   // a uniform is set on the program in use
     // The corners relative to the box, which is the space the shader measures in.
-    w.quad.set("uP0", a.x - box.x, a.y - box.y);
-    w.quad.set("uP1", b.x - box.x, b.y - box.y);
-    w.quad.set("uP2", c.x - box.x, c.y - box.y);
-    _glk_quad(w, &w.white, box, GLK_FULL, col, 0.0, 0.0, GlkShape::triangle);
+    w.gfx.quad.set("uP0", a.x - box.x, a.y - box.y);
+    w.gfx.quad.set("uP1", b.x - box.x, b.y - box.y);
+    w.gfx.quad.set("uP2", c.x - box.x, c.y - box.y);
+    _glk_quad(w, &w.gfx.white, box, GLK_FULL, col, 0.0, 0.0, GlkShape::triangle);
 }
 
 // The same rect as an OUTLINE, stroked inside its own edge. `radius` is the
@@ -5377,7 +5287,7 @@ export function draw_triangle(Window* w, Point a, Point b, Point c, Color col) -
 export function draw_rect_outline(Window* w, Rect r, Color c, float radius,
                                   float thickness) -> void {
     if (thickness <= float(0.0)) { return; }
-    _glk_quad(w, &w.white, r, GLK_FULL, c, radius, thickness, GlkShape::rect);
+    _glk_quad(w, &w.gfx.white, r, GLK_FULL, c, radius, thickness, GlkShape::rect);
 }
 
 // Tint defaults to white at the call site rather than here, because a texture
@@ -5413,7 +5323,7 @@ export function draw_with(Window* w, Shader* s, Texture* tex, Rect dst) -> void 
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex.id);
-    glBindVertexArray(w.quadVao);
+    glBindVertexArray(w.gfx.quadVao);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBindVertexArray(0);
 }
@@ -5425,7 +5335,7 @@ export function draw_with(Window* w, Shader* s, Rect dst) -> void {
     s.use();
     s.set("uResolution", float(w.surfaceW), float(w.surfaceH));
     s.set("uRect", dst.x, dst.y, dst.w, dst.h);
-    glBindVertexArray(w.quadVao);
+    glBindVertexArray(w.gfx.quadVao);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBindVertexArray(0);
 }

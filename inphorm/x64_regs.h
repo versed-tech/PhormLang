@@ -575,11 +575,11 @@ inline void abiClassifyArgs(const AbiArgClass* cls, size_t count, bool hasSret,
     // one slot, which is every Win64 arg and every SysV scalar -- but a SysV
     // MEMORY-class aggregate occupies `stackSlots` of them, and the arg after
     // it starts past the whole object rather than 8 bytes in.
-    uint8_t s = 0;
+    uint32_t s = 0;
     for (size_t i = 0; i < count; ++i) {
         if (out[i].reg >= 0) continue;
         out[i].stackOrd = s;
-        s += out[i].stackSlots > 1 ? out[i].stackSlots : uint8_t(1);
+        s += out[i].stackSlots > 1 ? out[i].stackSlots : 1u;
     }
 }
 

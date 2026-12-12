@@ -12,7 +12,7 @@ namespace x64 {
 struct AbiArgPlacement {
     int8_t  reg;       // GPR/XMM physreg index, or -1 if passed on the stack
     bool    isFP;      // classified floating-point (XMM) vs integer (GPR)
-    uint8_t stackOrd;  // if reg<0: 0-based stack ordinal (source order)
+    uint32_t stackOrd; // if reg<0: 0-based 8-byte slot offset among the stack args
 
     // SysV aggregates only. An aggregate of 16 bytes or less occupies TWO
     // eightbytes, each independently INTEGER or SSE, so one argument can hold
@@ -23,7 +23,9 @@ struct AbiArgPlacement {
     // unaffected on scalars and on Win64.
     int8_t  reg2 = -1;      // second eightbyte's register, or -1 if it has none
     bool    isFP2 = false;  // second eightbyte's class
-    uint8_t stackSlots = 0; // MEMORY-class aggregate: 8-byte stack slots it fills
+    // MEMORY-class aggregate: 8-byte stack slots it fills. 32 bits, as stackOrd: a by-value
+    // struct of 2 KiB or more is 256 slots or more.
+    uint32_t stackSlots = 0;
 };
 
 // Per-argument input to the classifier.
@@ -38,7 +40,7 @@ struct AbiArgClass {
     bool    isFP = false;      // scalar: is it float/double
     uint8_t eightbytes = 0;    // 0 = scalar; 1 or 2 = SysV aggregate in registers
     bool    ebIsFP[2] = { false, false };  // per-eightbyte class when eightbytes>0
-    uint8_t memSlots = 0;      // >0 = SysV MEMORY class, N 8-byte stack slots
+    uint32_t memSlots = 0;     // >0 = SysV MEMORY class, N 8-byte stack slots
 };
 
 } // namespace x64

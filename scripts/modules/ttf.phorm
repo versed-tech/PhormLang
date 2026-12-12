@@ -16,6 +16,8 @@
 // why there is a reader per width rather than a cast over the bytes.
 import std;
 import raster;   // Pt / Contour / Bitmap: the geometry this hands downstream
+import image;
+import png;      // a bitmap emoji face's glyphs are PNGs (CBDT)
 
 // A parsed face. Holds the file bytes, because the tables are offsets INTO them
 // and the outline reader wants the same buffer for `glyf` -- copying each table out would
@@ -887,9 +889,10 @@ export function face_raster_sheared(Face* f, int glyph, i32 pixelSize, double sh
 // Each layer is an ordinary outline, so it rasterizes like any glyph -- sheared too -- and the
 // layers are composited bottom first.
 
-// Whether `f` colours its glyphs (COLR with a CPAL palette).
+// Whether `f` colours its glyphs: COLR with a CPAL palette, or CBDT pictures indexed by CBLC.
 export function face_has_color(Face* f) -> bool {
-    return face_has_table(f, "COLR") && face_has_table(f, "CPAL");
+    return (face_has_table(f, "COLR") && face_has_table(f, "CPAL"))
+        || (face_has_table(f, "CBDT") && face_has_table(f, "CBLC"));
 }
 
 struct _ColorLayer {
@@ -947,10 +950,221 @@ function _color_layers(Face* f, int glyph, _ColorLayer[]* out) -> bool {
     return out.len() > 0;
 }
 
-// Glyph `glyph` in its own colours: its layers rasterized (sheared like `face_raster_sheared`)
-// and composited bottom first into `rgba`, with `bmp` the composite's alpha. Not `ok` when the
-// glyph has no colour layers, so a caller falls back to the ordinary raster.
+// --- colour glyphs: CBDT pictures -------------------------------------------------------------
+//
+// A BITMAP emoji face -- Noto Color Emoji, the one Linux ships -- has no outlines at all: each
+// glyph is a PNG, drawn at one size or a few (strikes). CBLC indexes them per strike, CBDT holds
+// them. The strike nearest at or above the size asked for is taken and its picture scaled to that
+// size, so an emoji sits in a line of text at the text's size whatever the strike's.
+
+function _be_i8(u8[] d, size_t at) -> i32 {
+    i32 v = i32(be_u8(d, at));
+    return v >= 128 ? v - 256 : v;
+}
+
+// Where glyph `glyph`'s picture is: its record in CBDT (`at`, `length` bytes), the record's
+// format (17, 18 or 19) and, for 19, where its metrics are (in the index). False for a glyph the
+// strike has no picture of. `strike` is the strike's BitmapSize record in CBLC.
+function _cbdt_locate(Face* f, size_t cblc, size_t cbdt, size_t strike, int glyph,
+                      size_t* at, size_t* length, u32* imageFormat, size_t* metricsAt) -> bool {
+    size_t arr = cblc + be_u32(f.data, strike);
+    u32 count = be_u32(f.data, strike + 8);
+    u32 g = glyph;
+    for 0..count : k {
+        size_t e = arr + size_t(k) * 8;
+        u32 first = be_u16(f.data, e);
+        u32 last = be_u16(f.data, e + 2);
+        if (g < first || g > last) { continue; }
+        size_t sub = arr + be_u32(f.data, e + 4);
+        u32 indexFormat = be_u16(f.data, sub);
+        *imageFormat = be_u16(f.data, sub + 2);
+        size_t data = cbdt + be_u32(f.data, sub + 4);
+        size_t body = sub + 8;
+        size_t i = size_t(g - first);
+        switch (indexFormat) {
+            case 1: {
+                u32 o0 = be_u32(f.data, body + i * 4);
+                *at = data + o0;
+                *length = be_u32(f.data, body + (i + 1) * 4) - o0;
+            }
+            case 3: {
+                u32 o0 = be_u16(f.data, body + i * 2);
+                *at = data + o0;
+                *length = be_u16(f.data, body + (i + 1) * 2) - o0;
+            }
+            case 2: {
+                size_t size = be_u32(f.data, body);
+                *metricsAt = body + 4;
+                *at = data + i * size;
+                *length = size;
+            }
+            case 4: {
+                u32 n = be_u32(f.data, body);
+                bool found = false;
+                for 0..n : j {
+                    size_t pair = body + 4 + size_t(j) * 4;
+                    if (be_u16(f.data, pair) != g) { continue; }
+                    u32 o0 = be_u16(f.data, pair + 2);
+                    *at = data + o0;
+                    *length = be_u16(f.data, pair + 6) - o0;
+                    found = true;
+                    break;
+                }
+                if (!found) { return false; }
+            }
+            case 5: {
+                size_t size = be_u32(f.data, body);
+                *metricsAt = body + 4;
+                u32 n = be_u32(f.data, body + 12);
+                bool found = false;
+                for 0..n : j {
+                    if (be_u16(f.data, body + 16 + size_t(j) * 2) != g) { continue; }
+                    *at = data + j * size;
+                    *length = size;
+                    found = true;
+                    break;
+                }
+                if (!found) { return false; }
+            }
+            default: return false;
+        }
+        return *length > 0;
+    }
+    return false;
+}
+
+// The strike to draw `glyph` from at `pixelSize`: the smallest at or above it, else the largest
+// below; 0 when none has the glyph. Its ppem (the em in pixels) in `ppem`.
+function _cbdt_strike(Face* f, size_t cblc, int glyph, i32 pixelSize, i32* ppem) -> size_t {
+    u32 sizes = be_u32(f.data, cblc + 4);
+    size_t best = 0;
+    i32 bestPpem = 0;
+    for 0..sizes : k {
+        size_t s = cblc + 8 + size_t(k) * 48;
+        u32 start = be_u16(f.data, s + 40);
+        u32 end = be_u16(f.data, s + 42);
+        if (u32(glyph) < start || u32(glyph) > end) { continue; }
+        i32 p = i32(be_u8(f.data, s + 45));
+        bool better = best == 0
+                   || (p >= pixelSize && (bestPpem < pixelSize || p < bestPpem))
+                   || (p < pixelSize && bestPpem < pixelSize && p > bestPpem);
+        if (better) { best = s; bestPpem = p; }
+    }
+    *ppem = bestPpem;
+    return best;
+}
+
+// Glyph `glyph`'s CBDT picture scaled to `pixelSize`: not `ok` when it has none.
+function _raster_cbdt(Face* f, int glyph, i32 pixelSize) -> RasterGlyph {
+    RasterGlyph out = RasterGlyph();
+    u32 cblcOff = 0;
+    u32 cblcLen = 0;
+    u32 cbdtOff = 0;
+    u32 cbdtLen = 0;
+    if (!face_table(f, "CBLC", &cblcOff, &cblcLen) || !face_table(f, "CBDT", &cbdtOff, &cbdtLen)) {
+        return out;
+    }
+    i32 ppem = 0;
+    size_t strike = _cbdt_strike(f, cblcOff, glyph, pixelSize, &ppem);
+    if (strike == 0 || ppem <= 0) { return out; }
+    size_t at = 0;
+    size_t length = 0;
+    u32 imageFormat = 0;
+    size_t metricsAt = 0;
+    if (!_cbdt_locate(f, cblcOff, cbdtOff, strike, glyph, &at, &length, &imageFormat, &metricsAt)) {
+        return out;
+    }
+    // THE METRICS, in the strike's pixels: the picture's left bearing and its top above the
+    // baseline. Small (17) and big (18) metrics lead the record; 19's are the index's (big).
+    i32 bearingX = 0;
+    i32 bearingY = 0;
+    size_t pngAt = 0;
+    switch (imageFormat) {
+        case 17: {
+            bearingX = _be_i8(f.data, at + 2);
+            bearingY = _be_i8(f.data, at + 3);
+            pngAt = at + 9;
+        }
+        case 18: {
+            bearingX = _be_i8(f.data, at + 2);
+            bearingY = _be_i8(f.data, at + 3);
+            pngAt = at + 12;
+        }
+        case 19: {
+            if (metricsAt == 0) { return out; }
+            bearingX = _be_i8(f.data, metricsAt + 2);
+            bearingY = _be_i8(f.data, metricsAt + 3);
+            pngAt = at + 4;
+        }
+        default: return out;
+    }
+    size_t pngLen = be_u32(f.data, pngAt - 4);
+    if (pngAt + pngLen > at + length || pngAt + pngLen > len(f.data)) { return out; }
+    u8[] bytes;
+    resize(bytes, pngLen);
+    memcpy(begin(bytes), &f.data[pngAt], pngLen);
+    Image img;
+    if (!png_decode(&bytes, &img) || img.width <= 0 || img.height <= 0) { return out; }
+
+    double scale = double(pixelSize) / double(ppem);
+    out.advance = i32(double(int(face_advance(f, glyph))) * face_scale(f, pixelSize) + 0.5);
+    i32 w = i32(double(img.width) * scale + 0.5);
+    i32 h = i32(double(img.height) * scale + 0.5);
+    if (w < 1) { w = 1; }
+    if (h < 1) { h = 1; }
+    out.bmp = Bitmap(w, h);
+    resize(out.rgba, size_t(w) * size_t(h) * 4);
+    // A BOX FILTER over each output pixel's block of the picture, in PREMULTIPLIED colour so a
+    // transparent neighbour's colour does not bleed into the edge. A larger size than the strike's
+    // repeats pixels instead.
+    for 0..h : oy {
+        int y0 = int(oy) * img.height / int(h);
+        int y1 = (int(oy) + 1) * img.height / int(h);
+        if (y1 <= y0) { y1 = y0 + 1; }
+        for 0..w : ox {
+            int x0 = int(ox) * img.width / int(w);
+            int x1 = (int(ox) + 1) * img.width / int(w);
+            if (x1 <= x0) { x1 = x0 + 1; }
+            double r = 0.0;
+            double g = 0.0;
+            double b = 0.0;
+            double a = 0.0;
+            for y0..y1 : y {
+                for x0..x1 : x {
+                    size_t p = (size_t(y) * size_t(img.width) + x) * 4;
+                    double pa = img.pixels[p + 3];
+                    r += double(img.pixels[p]) * pa;
+                    g += double(img.pixels[p + 1]) * pa;
+                    b += double(img.pixels[p + 2]) * pa;
+                    a += pa;
+                }
+            }
+            size_t o = (size_t(oy) * size_t(w) + ox) * 4;
+            double n = double((y1 - y0) * (x1 - x0));
+            if (a > 0.0) {
+                out.rgba[o]     = u8(r / a + 0.5);
+                out.rgba[o + 1] = u8(g / a + 0.5);
+                out.rgba[o + 2] = u8(b / a + 0.5);
+            }
+            out.rgba[o + 3] = u8(a / n + 0.5);
+            out.bmp.cov[size_t(oy) * size_t(w) + ox] = out.rgba[o + 3];
+        }
+    }
+    out.left = i32(double(bearingX) * scale + (bearingX < 0 ? -0.5 : 0.5));
+    // `top` measures DOWN from the baseline, as the outline rasters' does.
+    out.top = 0 - i32(double(bearingY) * scale + 0.5);
+    out.ok = true;
+    return out;
+}
+
+// Glyph `glyph` in its own colours: its COLR layers rasterized (sheared like
+// `face_raster_sheared`) and composited bottom first into `rgba`, with `bmp` the composite's
+// alpha; or, in a bitmap face, its CBDT picture at `pixelSize` (upright: a picture is not
+// sheared). Not `ok` when the glyph has neither, so a caller falls back to the ordinary raster.
 export function face_raster_color(Face* f, int glyph, i32 pixelSize, double shear) -> RasterGlyph {
+    if (f.ok && pixelSize > 0 && !face_has_table(f, "COLR") && face_has_table(f, "CBDT")) {
+        return _raster_cbdt(f, glyph, pixelSize);
+    }
     RasterGlyph out = RasterGlyph();
     _ColorLayer[] layers;
     if (!f.ok || pixelSize <= 0 || !_color_layers(f, glyph, &layers)) { return out; }
