@@ -2178,7 +2178,7 @@ static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& 
                                         : Instr::mov_mr(physGpr(x64::RSP), slotDisp, argReg, 8));
                 }
                 instr.callArgs.resize(numRegSlots);
-                instr.numStackArgs = static_cast<uint8_t>(numOverflow);
+                instr.numStackArgs = static_cast<uint32_t>(numOverflow);
 #else
                 // SysV: place every argument with cc_lowering's classifier (classifyCallArgs ->
                 // sysv::fillArgClass, the one IRGen staged MEMORY arguments by), so this pass,
@@ -2224,7 +2224,7 @@ static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& 
                 instr.callArgs.resize(w);
                 // SLOTS, as cc_lowering counts them: the interpreter's FFI marshal copies
                 // numStackArgs eightbytes, and a by-value object occupies stackSlots of them.
-                instr.numStackArgs = static_cast<uint8_t>(numStackSlots);
+                instr.numStackArgs = static_cast<uint32_t>(numStackSlots);
 #endif
                 instr.setFlag(FLAG_CALL_OVERFLOW_LOWERED);
                 ++lowered;

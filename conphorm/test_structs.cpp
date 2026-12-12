@@ -386,6 +386,31 @@ TEST_CASE("Structs - a by-value stack struct widens the outgoing area past the c
     REQUIRE(*result == 0);
 }
 
+// A by-value struct of 2 KiB or more is 256 stack slots or more. The slot count and the ordinals
+// were 8 bits wide, so a 3304-byte struct counted as 157 slots and the arguments after it were
+// staged and read inside it: `b` from byte 1256 of `a`, `c` from byte 1160 (a physics engine's
+// mass matrix, built from a call taking its model and kinematics by value, ran its loop once).
+TEST_CASE("Structs - by-value structs past 255 stack slots keep the arguments after them", "[structs][abi]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        struct Big { i64 head; double<411> pad; i64 tail; }
+        struct Mid { i64 head; double<242> pad; i64 tail; }
+        struct Small { i64 x; i64 y; i64 z; }
+        #noinline
+        function take(const Big a, const Mid b, i64 k, const Small c) -> i64 {
+            return a.head + a.tail * 10 + b.head * 100 + b.tail * 1000 + k * 10000 + c.x * 100000 + c.z * 1000000;
+        }
+        function main() -> int {
+            Big a; a.head = 1; a.tail = 2;
+            Mid b; b.head = 3; b.tail = 4;
+            Small c; c.x = 6; c.z = 7;
+            return int(take(a, b, 5, c) - 7654321);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
 // Lifecycle tests are in test_ctor_dtor.cpp
 
 // A struct of 8 bytes or fewer passed by value arrives in a register, and reading a field of

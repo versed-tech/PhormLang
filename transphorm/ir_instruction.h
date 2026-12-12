@@ -571,7 +571,7 @@ struct Instruction : protected InstrCore {
     // terminator). `targetBlock` holds the DEFAULT block ; switchCases holds
     // the per-value cases. Empty for every non-SWITCH_BR instruction.
     std::vector<SwitchCaseEntry> switchCases;
-    uint8_t numStackArgs = 0;       // Number of overflow args pushed onto stack by CC lowering
+    uint32_t numStackArgs = 0;      // 8-byte stack-argument slots CC lowering placed (a by-value object takes several)
     const TypeInfo* callReturnType = nullptr;  // Return type of CALL (for DropElaboration)
     int64_t allocScopeId = -1;      // Scope ID for allocation CALLs (for DropElaboration)
     ReturnPoint* returnPoint = nullptr;  // Pointer to return point in ExecutionContext::returnPoints (for CALL)

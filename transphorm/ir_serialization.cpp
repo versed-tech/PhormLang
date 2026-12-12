@@ -576,7 +576,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
         instr.xmmArgMask = readVal<uint16_t>(data, offset, dataSize);
         instr.allocScopeId = readVal<int64_t>(data, offset, dataSize);
         instr.callReturnType = resolveTypeId(readVal<uint32_t>(data, offset, dataSize));
-        instr.numStackArgs = readVal<uint8_t>(data, offset, dataSize);
+        instr.numStackArgs = readVal<uint32_t>(data, offset, dataSize);
     };
 
     switch (enc) {
