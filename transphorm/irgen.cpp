@@ -7895,6 +7895,7 @@ void IRGen::setupParamHomes(ParamSetupState& st) {
         // the aggregate's own (possibly narrower) class.
         VReg reg = allocGprWord();
         emit(Instr::movq_rx(reg, p.xmm));
+        currentFunc_->xmmWholeParamValues.push_back(reg);
         declareVar(p.name, VarInfo(Home::ofRegister(reg, p.type, false), Drop::AtScopeEnd,
                                    Own::Owned, p.type));
     }
