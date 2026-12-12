@@ -3211,6 +3211,60 @@ TEST_CASE("LoopVec: a masked tail runs what the vector loop leaves", "[vec][loop
     }
 }
 
+// The full-vector tail (loop-vectorize-full-tail): with no masked tail (a 256-bit target), a map
+// of two parts runs the whole vectors its vector loop leaves one part at a time, then the scalar
+// loop the rest from where the tail stopped. Every trip from 0 past three of the loop's
+// iterations, a byte map (to_lower's shape) and an i32 map, each with a sentinel one past the
+// end. Right everywhere; where the tail is built, each map has one.
+static bool fullTailBuilt() {
+    const Flag* tail = FlagRegistry::instance().find("loop-vectorize-full-tail");
+    REQUIRE(tail);
+    return std::string(targetVecReg()) == "ymm" && tail->asBool();
+}
+
+TEST_CASE("LoopVec: a full-vector tail runs the whole vectors the vector loop leaves", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import memory;
+        #noinline function lower8(u8* p, i64 n) -> void {
+            for 0..n : i {
+                const u8 c = p[i];
+                const u8 add = c - u8(65) < u8(26) ? u8(32) : u8(0);
+                p[i] = c + add;
+            }
+        }
+        #noinline function map32(int* c, const int* a, i64 n) -> void {
+            for 0..n : i { c[i] = a[i] * 3 + 1; }
+        }
+        function main() -> int {
+            u8<200> s;
+            int<200> a; int<201> c;
+            for 0..200 : i { a[i] = int(i % 17) - 8; }
+            int bad = 0;
+            for (i64 n = 0; n <= 199; n += 1) {
+                for 0..200 : i { s[i] = u8(65 + int(i % 26)); }
+                lower8(&s[0], n);
+                for 0..200 : i {
+                    const u8 want = i < n ? u8(97 + int(i % 26)) : u8(65 + int(i % 26));
+                    if (s[i] != want) { bad += 1; }
+                }
+                c[n] = -77;
+                map32(&c[0], &a[0], n);
+                for (i64 i = 0; i < n; i += 1) { if (c[i] != a[i] * 3 + 1) { bad += 1; } }
+                if (c[n] != -77) { bad += 1000; }
+            }
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !fullTailBuilt()) return;   // the vectorizer is -O2's
+    for (const char* fn : {"lower8@", "map32@"}) {
+        const std::string f = functionAsm(all, fn);
+        INFO(f);
+        CHECK(f.find("vec.tail.check") != std::string::npos);
+        CHECK(f.find("vec.tail.b") != std::string::npos);
+    }
+}
+
 // The masked tail of a predicated body: the body's blocks copied --
 // a branched-over arm and its join included -- each arm's k ANDed with the tail's for its loads
 // and stores. The lane widths vec_width_crossover's predicated rows do not take: `fsel` branches

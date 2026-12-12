@@ -742,7 +742,7 @@ private:
     // the release delay, so reusing them soon costs nothing.
     void releaseSlab(BlockHeader* b) {
         SizeClass& sc = *b->owner;
-        if (sc.all_blocks.size() == 1) return;
+        if (keptWhenEmpty(b)) return;
         if (b->in_avail) availUnlink(sc, b);
         BlockHeader* moved = sc.all_blocks.back();
         sc.all_blocks[b->class_pos] = moved;
@@ -862,6 +862,8 @@ public:
     }
 
     PHORM_NOINLINE void slabEmptied(BlockHeader* b) { releaseSlab(b); }
+    // An empty block that stays (releaseSlab): its class's only one.
+    static bool keptWhenEmpty(const BlockHeader* b) noexcept { return b->owner->all_blocks.size() == 1; }
 
     // A free of `p` from a thread that does not own this heap. Seq_cst push then seq_cst
     // check, against abandon()'s seq_cst mark then drain: whichever runs second sees the
@@ -1052,7 +1054,9 @@ void phorm_allocator_free(void* p) {
             if (first && b->kind == BlockKind::SLAB && b->in_avail) {
                 *static_cast<void**>(p) = b->free_list;
                 b->free_list = p;
-                if (--b->used == 0) t_heap->slabEmptied(b);
+                // The steady state of a class allocating one object at a time keeps its only
+                // block: asked here, not behind slabEmptied's call on every free that empties it.
+                if (--b->used == 0 && !ThreadHeap::keptWhenEmpty(b)) t_heap->slabEmptied(b);
                 return;
             }
         }

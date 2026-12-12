@@ -1694,7 +1694,8 @@ export function to_string(int val) -> string { return to_string(i64(val)); }
 // would bind the SIGNED i64 overload below and u32 the int one, so both would print negative
 // at their top bit (`u64 x = u64(0) - u64(1)` gives -1).
 function _to_string_unsigned(size_t val) -> string {
-    char<20> buf;
+    // `noinit`: _decimal_into writes the digits from the end, and only [at, 20) is read.
+    char<20> buf = noinit;
     const size_t at = _decimal_into(begin(buf), 20, val);
     return string(begin(buf) +@ at, 20 - at);
 }
@@ -1709,8 +1710,9 @@ export function to_string(u32 val) -> string { return _to_string_unsigned(val); 
 // types widen to `int` and take the %d overload.
 export function to_string(i64 val) -> string {
     if (val >= 0) { return _to_string_unsigned(val); }
-    // The magnitude in u64: -INT64_MIN does not fit an i64.
-    char<21> buf;
+    // The magnitude in u64: -INT64_MIN does not fit an i64. `noinit` as in _to_string_unsigned:
+    // only the digits and the sign written below are read.
+    char<21> buf = noinit;
     size_t at = _decimal_into(begin(buf), 21, u64(0) - u64(val));
     --at;
     buf[at] = '-';

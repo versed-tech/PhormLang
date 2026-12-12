@@ -88,6 +88,8 @@ Flag kLoopVecWideGroupIndex{"loop-vectorize-wide-group-index", FlagTier::Interna
                             "a find-first group's window k takes its widened index as window 0's plus k*VF at 64 bits"};
 Flag kLoopVecMaskedTail{"loop-vectorize-masked-tail", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                         "a 512-bit map or reduction runs the elements its vector loop leaves (and a trip shorter than one vector iteration) as masked vector iterations, GCC's masked epilogue, not the scalar loop; =0 keeps the scalar loop"};
+Flag kLoopVecFullTail{"loop-vectorize-full-tail", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                      "where no masked tail runs, a map of several parts runs the whole vectors its vector loop leaves one part at a time before the scalar loop (a 98-byte to_lower: three 32-byte vectors, not one 64-byte step and 34 scalar bytes); =0 sends them all to the scalar loop"};
 Flag kLoopVecScalarFirst{"loop-vectorize-scalar-first", FlagTier::Tuning, CacheImpact::ModuleOutput, 16,
                          "a sentinel search (no trip count: a strlen) runs up to this many iterations as a scalar loop before its vector loop's windows, so a short one never pays for them; 0 goes straight to the windows"};
 
@@ -6824,6 +6826,18 @@ struct WidenRun {
     // (snapshotTail), else VP's zero-trip test enters the scalar loop.
     bool tailPlanned = false;
     bool maskedTail = false;
+    // ---- the full-vector tail (loop-vectorize-full-tail) ----
+    // Where no masked tail runs (AVX2, or masked tails off), a map of several parts leaves up to
+    // VF * parts - 1 elements: as many whole vectors of them as there are run one part at a time
+    // (LLVM's epilogue vectorization at the main loop's VF without its parts) -- TC asks whether a
+    // whole vector is left, each TBs[j] runs one unmasked -- and fewer than VF go on to the scalar
+    // loop, which resumes where the tail stopped (`tailResume`, VM's first phi). A map's parts
+    // admit no sum, arm or carried value (choosePartCount), so the copy needs no mask or merge.
+    // `fullTailPlanned`: this is the tail the plan takes; `fullTail`: the body was snapshotted.
+    bool fullTailPlanned = false;
+    bool fullTail = false;
+    VReg tailResume = NO_REG;
+    bool anyTail() const { return maskedTail || fullTail; }
     BasicBlock* TX = nullptr;          // VB's own exit: the IV and sums in loop-closed phis,
                                        // the form the unroller interleaving VB takes them in
     BasicBlock* TC = nullptr;
@@ -7150,14 +7164,17 @@ struct WidenRun {
     void emitLaneCall(const Instruction* inp);
     void finishBody();
     bool tailEligible() const;
+    bool fullTailEligible() const;
     void foldMaskedAdds();
     void snapshotTail();
     void emitTail();
+    void emitFullTail();
+    VReg tailCheckIv();
     // The blocks entering the scalar loop at its start: the checks, and VP when a planned tail
     // was given up (its zero-trip test enters it then).
     std::vector<BasicBlock*> startEdges() const {
         std::vector<BasicBlock*> s(vcs.begin(), vcs.end());
-        if (tailPlanned && !maskedTail) s.push_back(VP);
+        if (tailPlanned && !anyTail()) s.push_back(VP);
         return s;
     }
     // VB's body again for another vector at `base + k * VF` (the window groups' copies, a
@@ -7307,6 +7324,7 @@ void WidenRun::makeBlocks() {
         wrapHi = p.early.wrapSigned ? (int64_t(1) << (bits - 1)) - 1 : (int64_t(1) << bits) - 1;
     }
     tailPlanned = tailEligible();
+    if (!tailPlanned && fullTailEligible()) tailPlanned = fullTailPlanned = true;
 }
 
 // `v` elements as bytes (VPMOVMSKB's bits), or bytes as elements (`down`), into `out`.
@@ -11004,6 +11022,17 @@ bool WidenRun::tailEligible() const {
     return true;
 }
 
+// A map of several parts with no masked tail. choosePartCount gave parts only to a straight-line
+// body carrying nothing but the IV; the rest is what the masked tail asks for the same reasons.
+bool WidenRun::fullTailEligible() const {
+    static const bool on = kLoopVecFullTail.asBool();
+    if (!on || p.parts <= 1) return false;
+    if (p.descending || iv.step != 1 || e4 || sentinel || p.grouped || !p.laneCalls.empty()) return false;
+    if (!p.inductions.empty() || !p.ivLanes.empty() || !p.reductions.empty()) return false;
+    if (!p.interleaves.empty() || p.flatU != 0 || p.mapG != 0 || p.pairF64) return false;
+    return true;
+}
+
 // The one-part body (VB past its phis, before the parts are interleaved) for the tail, and the
 // emitted shape it needs: every memory access a whole-vector move (VMOVUPD / VMOVUPS / VMOVDQU,
 // which mask by lane), each sum's update one maskable op reading its accumulator. Anything else
@@ -11066,6 +11095,23 @@ void WidenRun::foldMaskedAdds() {
 
 void WidenRun::snapshotTail() {
     if (!tailPlanned) return;
+    if (fullTailPlanned) {
+        // One block (a map's parts: choosePartCount), its IV phi first and only.
+        const InstrVec& body = VH->instructions;
+        if (VT != VH || body.empty() || body[0].op != OpRegistry::PHI || !p.reductions.empty())
+            throw std::logic_error("widenLoop: a full tail's map is not one block opening with its IV phi");
+        for (size_t i = 1; i < body.size(); ++i)
+            if (body[i].op == OpRegistry::PHI) throw std::logic_error("widenLoop: a full tail's map has a second phi");
+        tailBlocks.assign(1, InstrVec(body.begin() + 1, body.end()));
+        fullTail = true;
+        tend = exp.mintLike(iv.ivPhiResult);
+        TX = cfgMakeBlock(cfg, "vec.exit").ir;
+        TC = cfgMakeBlock(cfg, "vec.tail.check").ir;
+        for (int j = 0; j + 1 < p.parts; ++j) TBs.push_back(cfgMakeBlock(cfg, "vec.tail").ir);
+        CFG_DEBUG_PRINT("LoopVec", "  %s: a full-vector tail of %zu instruction(s), up to %d vector(s)\n",
+                        blockId(iv.header).c_str(), tailBlocks[0].size(), p.parts - 1);
+        return;
+    }
     const InstrVec& b = VH->instructions;
     const size_t nPhi = 1 + p.reductions.size();
     auto giveUp = [&](const std::string& why) {
@@ -11130,6 +11176,7 @@ void WidenRun::snapshotTail() {
 // TBs[j]: one masked vector iteration at tiv + j*VF, the lanes [tiv + j*VF, tend) of its VF;
 // then, while elements are left, the next.
 void WidenRun::emitTail() {
+    if (fullTail) return emitFullTail();
     if (!maskedTail) return;
     // TX: VB's sums as they leave it, then TC. Not the IV: leaving VB it is `vend` (VP's), and
     // the unroller interleaving VB takes no exit phi of a value it does not carry.
@@ -11146,14 +11193,7 @@ void WidenRun::emitTail() {
     tx.push_back(Instr::jmp(TC));
 
     InstrVec& tc = TC->instructions;
-    const VReg tcIv = exp.mintLike(iv.ivPhiResult);
-    {
-        Instruction phi = ivPhi;
-        phi.rd = tcIv;
-        phi.callArgs.clear();
-        tc.push_back(phi);
-        addPhiFixup(fixups, TC, 0, "loopvec-tail-iv", {{VP, iv.ivInit}, {TX, vend}});
-    }
+    const VReg tcIv = tailCheckIv();
     for (size_t ri = 0; ri < p.reductions.size(); ++ri) {
         Instruction phi = Instr::phi(exp.mintVector(W), {});
         phi.size = W;
@@ -11265,6 +11305,64 @@ void WidenRun::emitTail() {
         end.push_back(Instr::jmp(VM));
         base = next;
     }
+}
+
+// TC's first instruction, for either tail: the IV the tail starts at, `init` when no vector
+// iteration ran (VP's zero-trip edge), `vend` after the vector loop (TX).
+VReg WidenRun::tailCheckIv() {
+    if (!TC->instructions.empty()) throw std::logic_error("widenLoop: TC is not empty before its IV phi");
+    Instruction phi = ivPhi;
+    phi.rd = exp.mintLike(iv.ivPhiResult);
+    phi.callArgs.clear();
+    TC->instructions.push_back(phi);
+    addPhiFixup(fixups, TC, 0, "loopvec-tail-iv", {{VP, iv.ivInit}, {TX, vend}});
+    return phi.rd;
+}
+
+// TX: VB's exit, then TC. TC: tiv = phi(VP: init, TX: vend); a whole vector left -> TBs[0], else
+// VM. TBs[j]: the map's one-part body at `base`, then the next while a whole vector is left. VM
+// opens with where the tail stopped: TC's tiv, or the IV past each TBs[j]'s vector.
+void WidenRun::emitFullTail() {
+    TX->instructions.push_back(Instr::jmp(TC));
+    // A whole vector left at `at`: tend - at >= VF, unsigned (no counter passes tend).
+    auto wholeVectorLeft = [&](InstrVec& out, VReg at, BasicBlock* yes) {
+        const VReg left = exp.mint();
+        out.push_back(withSize(Instr::sub_rr(left, tend, at), ivSize));
+        out.push_back(withSize(Instr::cmp_ri(left, p.vf), ivSize));
+        out.push_back(Instr::jae(yes));
+        out.push_back(Instr::jmp(VM));
+    };
+    InstrVec& tc = TC->instructions;
+    const VReg tcIv = tailCheckIv();
+    wholeVectorLeft(tc, tcIv, TBs[0]);
+    std::unordered_set<VReg> bodyDefs;
+    for (const Instruction& in : tailBlocks[0])
+        if (const VReg d = InstrAccess::getDef(in); d != NO_REG) bodyDefs.insert(d);
+    std::vector<std::pair<BasicBlock*, VReg>> resumeEdges{{TC, tcIv}};
+    VReg base = tcIv;
+    for (size_t j = 0; j < TBs.size(); ++j) {
+        std::unordered_map<VReg, VReg> R;
+        R[viv] = base;
+        InstrVec& tb = TBs[j]->instructions;
+        for (const Instruction& in : tailBlocks[0]) {
+            for (const VReg u : {in.rs1, in.rs2, in.rs3, in.mask})
+                if (u != NO_REG && bodyDefs.count(u) && !R.count(u))
+                    throw std::logic_error("widenLoop: the full tail copies a read before its def: " + renderInstr(in));
+            tb.push_back(cloneForPart(in, R));
+        }
+        const VReg next = exp.mintLike(iv.ivPhiResult);
+        tb.push_back(withSize(Instr::add_ri(next, base, p.vf), ivSize));
+        resumeEdges.push_back({TBs[j], next});
+        if (j + 1 == TBs.size()) tb.push_back(Instr::jmp(VM));
+        else wholeVectorLeft(tb, next, TBs[j + 1]);
+        base = next;
+    }
+    if (!VM->instructions.empty()) throw std::logic_error("widenLoop: VM is not empty before the full tail's resume phi");
+    Instruction phi = ivPhi;
+    phi.rd = tailResume = exp.mintLike(iv.ivPhiResult);
+    phi.callArgs.clear();
+    VM->instructions.push_back(phi);
+    addPhiFixup(fixups, VM, 0, "loopvec-full-tail-resume", std::move(resumeEdges));
 }
 
 VReg WidenRun::partIv(InstrVec& out, VReg base, int k) {
@@ -11412,7 +11510,7 @@ void WidenRun::emitLatch() {
         VB->instructions.push_back(withSize(Instr::cmp_rr(vnext, vend), p.latchCmp->size));
         if (p.descending) VB->instructions.push_back(iv.cmpSigned ? Instr::jg(VH) : Instr::ja(VH));
         else VB->instructions.push_back(iv.cmpSigned ? Instr::jl(VH) : Instr::jb(VH));
-        VB->instructions.push_back(Instr::jmp(maskedTail ? TX : VM));
+        VB->instructions.push_back(Instr::jmp(anyTail() ? TX : VM));
     } else {
         // VB: the window's exit lanes as mask bits (VPMOVMSKB: an element's every byte; a k
         // mask's KMOVQ: a bit a lane), any set -> EXC. VL: the next window while it starts below
@@ -11506,9 +11604,9 @@ void WidenRun::emitVectorPreheader() {
     VGE = windowGroups ? cfgMakeBlock(cfg, "vec.group.entry").ir : nullptr;
     if (tailPlanned) {
         // No whole vector iteration: straight to the tail, or (no tail after all) the scalar loop.
-        if (maskedTail) ph.push_back(withSize(Instr::add_rr(tend, iv.ivInit, trip), ivSize));
+        if (anyTail()) ph.push_back(withSize(Instr::add_rr(tend, iv.ivInit, trip), ivSize));
         ph.push_back(Instr::cmp_ri(vtrip, 0));
-        ph.push_back(Instr::je(maskedTail ? TC : SP));
+        ph.push_back(Instr::je(anyTail() ? TC : SP));
     }
     ph.push_back(Instr::jmp(windowGroups ? VGE : VH));
     VP->instructions = std::move(ph);
@@ -11849,6 +11947,12 @@ void WidenRun::emitMiddleEnd() {
             // Every source iteration ran vectorized (the trip was rounded up to them, the
             // find-first windows covered it, or the masked tail ran the rest).
             VM->instructions.push_back(Instr::jmp(E));
+        } else if (fullTail) {
+            // Done when the tail stopped at the trip's end; else fewer than VF are left, for the
+            // scalar loop from there (emitResumeValues: resumeIv is the tail's).
+            VM->instructions.push_back(withSize(Instr::cmp_rr(tailResume, tend), ivSize));
+            VM->instructions.push_back(Instr::je(E));
+            VM->instructions.push_back(Instr::jmp(SP));
         } else {
             // Done when the vector loop reached the trip. A hand-unrolled body's vtrip is rounded
             // up to whole groups and can pass it (two groups a zmm: trip 5, vtrip 8), so `>=`,
@@ -11876,7 +11980,7 @@ void WidenRun::emitExitValues() {
         for (const PlanLiveOut& lo : p.liveOut) {
             if (lo.v != v) continue;
             // The trip's end: the vector loop's, or with a tail the whole trip's.
-            const VReg end = maskedTail ? tend : vend;
+            const VReg end = anyTail() ? tend : vend;
             VReg cur = end;
             if (!lo.stepped) {
                 if (vlast == NO_REG) {
@@ -12020,7 +12124,7 @@ void WidenRun::emitResumeValues() {
     // An FP min / max whose result is a zero may hold the other zero's sign than the scalar
     // loop would: VM then resumes the scalar loop at the start, every carried value from its
     // start, and does not exit (planLoop admits one only where nothing else carries state).
-    resumeIv = vend;
+    resumeIv = fullTail ? tailResume : vend;
     resumeTotal = total;
     if (VM) {
         auto& vm = VM->instructions;
