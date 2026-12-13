@@ -358,6 +358,16 @@ inline const char* xmmName(int8_t reg) {
     return "XMM?";
 }
 
+// A physical register's name, whatever its file. A virtual register throws.
+inline const char* physRegName(VReg reg) {
+    static const char* maskNames[] = {"K0", "K1", "K2", "K3", "K4", "K5", "K6", "K7"};
+    const uint32_t n = PhysRegSet::physNumber(reg);
+    if (inRegFile(RegCls::Gpr, n)) return gprName(static_cast<int8_t>(n - kGprBase));
+    if (inRegFile(RegCls::Vec, n)) return xmmName(static_cast<int8_t>(n - kVecBase));
+    if (inRegFile(RegCls::Mask, n)) return maskNames[n - kMaskBase];
+    vregNotPhysical(n);
+}
+
 constexpr bool isCallerSaved(int8_t reg) {
     for (size_t i = 0; i < NUM_CALLER_SAVED; ++i) {
         if (CALLER_SAVED[i] == reg) return true;
@@ -390,6 +400,16 @@ constexpr PhysRegSet callerSavedRegs() {
 }
 inline constexpr PhysRegSet kCallerSavedRegs = callerSavedRegs();
 inline constexpr PhysRegSet kCallerSavedGprs = kCallerSavedRegs.onlyFile(RegCls::Gpr);
+
+// Every callee-saved register of the ABI, both files: the CALLEE_SAVED and XMM_CALLEE_SAVED
+// tables (RBP included, preserved whether or not it is the frame pointer).
+constexpr PhysRegSet calleeSavedRegs() {
+    PhysRegSet s;
+    for (size_t i = 0; i < NUM_CALLEE_SAVED; ++i) s.add(physGpr(CALLEE_SAVED[i]));
+    for (size_t i = 0; i < NUM_XMM_CALLEE_SAVED; ++i) s.add(physVec(XMM_CALLEE_SAVED[i]));
+    return s;
+}
+inline constexpr PhysRegSet kCalleeSavedRegs = calleeSavedRegs();
 
 // The allocator's boundary between PHYSICAL registers and COLOURS.
 //

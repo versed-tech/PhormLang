@@ -27,6 +27,7 @@
 // - Can spill parameters here for register pressure relief
 
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg.h>   // kFileSpan
 
 #include <transphorm/bump_arena.h>              // BumpArena / BumpAlloc (per-function scratch)
 #include <transphorm/execution_context.h>
@@ -67,27 +68,27 @@ enum class HintKind : uint8_t {
 
 struct AllocationHint {
     HintKind kind;
-    int8_t reg = -1;       // For SPECIFIC_REG: which physical register
+    VReg reg = NO_REG;     // For SPECIFIC_REG / REQUIRED_REG: which physical register
     int8_t slot = -1;      // For HOMESPACE_SLOT: which slot (0-3)
     int8_t priority = 0;   // Higher = try first
 
-    static AllocationHint specificReg(int8_t reg, int8_t priority) {
+    static AllocationHint specificReg(VReg reg, int8_t priority) {
         return {HintKind::SPECIFIC_REG, reg, -1, priority};
     }
-    static AllocationHint requiredReg(int8_t reg) {
+    static AllocationHint requiredReg(VReg reg) {
         return {HintKind::REQUIRED_REG, reg, -1, 100};  // Highest priority
     }
     static AllocationHint callerSaved(int8_t priority) {
-        return {HintKind::CALLER_SAVED, -1, -1, priority};
+        return {HintKind::CALLER_SAVED, NO_REG, -1, priority};
     }
     static AllocationHint calleeSaved(int8_t priority) {
-        return {HintKind::CALLEE_SAVED, -1, -1, priority};
+        return {HintKind::CALLEE_SAVED, NO_REG, -1, priority};
     }
     static AllocationHint callerScratch(int8_t priority) {
-        return {HintKind::CALLER_SCRATCH, -1, -1, priority};
+        return {HintKind::CALLER_SCRATCH, NO_REG, -1, priority};
     }
     static AllocationHint homespaceSlot(int8_t slot, int8_t priority) {
-        return {HintKind::HOMESPACE_SLOT, -1, slot, priority};
+        return {HintKind::HOMESPACE_SLOT, NO_REG, slot, priority};
     }
 };
 
@@ -116,7 +117,7 @@ struct LiveInterval {
     std::vector<AllocationHint, BumpAlloc<AllocationHint>> hints;
 
     // Allocation result
-    int8_t physReg = -1;       // Physical register (-1 if spilled)
+    VReg physReg = NO_REG;     // Physical register (NO_REG if spilled)
     int32_t spillSlot = 0;     // Stack offset if spilled (negative from FP, or positive for homespace)
     bool spillToHomespace;     // True if using homespace slot
 
@@ -132,7 +133,7 @@ struct LiveInterval {
 
     LiveInterval(VReg vr, size_t s, size_t e)
         : virtReg(vr), start(s), end(e), crossesCall(false), crossesDiv(false),
-          crossesShift(false), paramIndex(-1), physReg(-1), spillSlot(0),
+          crossesShift(false), paramIndex(-1), spillSlot(0),
           spillToHomespace(false) {}
 
     // Arena ctor: hints bump from `arena` (per-function scratch). Used by the
@@ -140,7 +141,7 @@ struct LiveInterval {
     LiveInterval(VReg vr, size_t s, size_t e, BumpArena& arena)
         : virtReg(vr), start(s), end(e), crossesCall(false), crossesDiv(false),
           crossesShift(false), paramIndex(-1), hints(BumpAlloc<AllocationHint>{arena}),
-          physReg(-1), spillSlot(0), spillToHomespace(false) {}
+          spillSlot(0), spillToHomespace(false) {}
 
     void addHint(AllocationHint hint) {
         hints.push_back(hint);
@@ -183,18 +184,19 @@ private:
     ArenaVec<size_t> divSites_;     // Instruction positions of IDIV/IMOD/UDIV/UMOD (RDX clobbered)
     ArenaVec<VReg> divDivisorVRegs_; // rs1 vreg of each div site — must NOT be allocated to RDX (the JIT emitter zeroes RDX between loading the divisor and DIV, see jit_emitter.cpp's IDIV/UDIV path)
     ArenaVec<size_t> shiftSites_;   // Instruction positions of SHL_RR/SHR_RR/SAR_RR (RCX clobbered by the emitter's materialise-into-CL move when rs1 wasn't allocated to RCX)
-    // physDefPoints_[R] = instruction indices where GPR physreg R is the
-    // EXPLICIT def — the `COPY RCX<-v` / `MOV RDX<-imm` arg-marshaling
-    // instructions cc_lowering inserts at call sites, `MOV RAX<-...` etc.
-    // A virtual interval that spans such a point can't be allocated R
-    // (the instruction overwrites R). The crossesCall/Div/Shift flags
-    // cover the *implicit* clobber points; this covers the explicit ones.
-    std::array<ArenaVec<size_t>, x64::NUM_GPRS> physDefPoints_;
-    // The same for the XMM file, at the XMM pass's instruction indices: the registers an
-    // #asm block writes or pins. The XMM pass knew calls only, so a double live across a
-    // block that clobbers it kept a register the block overwrote.
-    std::array<ArenaVec<size_t>, x64::NUM_XMM_REGS> xmmPhysDefPoints_;
-    std::array<bool, x64::NUM_GPRS> gprAllocated_;
+    // physDefPoints_[R.num()] = instruction indices where physical register R is an EXPLICIT
+    // def, indexed by register number (GPRs and vector registers alike). For a GPR: the
+    // `COPY RCX<-v` / `MOV RDX<-imm` arg-marshaling instructions cc_lowering inserts at call
+    // sites, and an #asm block's pins and writes. For a vector register: the registers an
+    // #asm block writes or pins (the XMM pass knew calls only, so a double live across a
+    // block that clobbers it kept a register the block overwrote). A virtual interval that
+    // spans such a point can't be allocated R (the instruction overwrites R). The
+    // crossesCall/Div/Shift flags cover the *implicit* clobber points; this covers the
+    // explicit ones.
+    std::array<ArenaVec<size_t>, kVecBase + kFileSpan> physDefPoints_;
+    // The registers held at the scan position, both files (the GPR scan and the XMM scan
+    // each touch only their own).
+    PhysRegSet allocated_;
     std::array<bool, 4> homespaceUsed_;  // 4 parameter slots
     int32_t nextSpillSlot_ = 0;
     bool modified_ = false;
@@ -226,7 +228,6 @@ private:
     // XMM register allocation (separate from GPR)
     ArenaVec<LiveInterval> xmmIntervals_;
     ArenaHashMap<VReg, size_t> xmmVirtToInterval_;
-    std::array<bool, 16> xmmAllocated_;  // XMM0-XMM15
 
     // Homespace offsets for parameters (from RBP, callee's view)
     // Windows x64: RCX home at [RBP+16], RDX at [RBP+24], R8 at [RBP+32], R9 at [RBP+40]
@@ -235,16 +236,16 @@ private:
 
     // XMM scratch registers: use x64::x64::XMM_SCRATCH1 / x64::x64::XMM_SCRATCH2
 
-    // Track callee-saved registers that were allocated (need push/pop in prologue/epilogue)
-    ArenaHashSet<int8_t> usedCalleeSaved_;
-    // Track callee-saved XMM registers that were allocated (need save/restore in prologue/epilogue)
-    ArenaHashSet<int8_t> usedXmmCalleeSaved_;
+    // The callee-saved registers this function uses, both files (saved in the prologue,
+    // restored in the epilogue)
+    PhysRegSet usedCalleeSaved_;
+    // Record `reg` in usedCalleeSaved_ when the ABI makes it callee-saved.
+    void noteIfCalleeSaved(VReg reg);
 
-    // True iff GPR physreg `reg` is explicitly written by some
-    // instruction strictly inside `(itv.start, itv.end)` — so `itv`'s
+    // True iff physical register `reg` (either file) is explicitly written by some
+    // instruction strictly inside `(itv.start, itv.end)` -- so `itv`'s
     // value would be clobbered there if allocated `reg`.
-    bool isClobberedInside(int8_t reg, const LiveInterval& itv) const;
-    bool isXmmClobberedInside(int8_t reg, const LiveInterval& itv) const;
+    bool isClobberedInside(VReg reg, const LiveInterval& itv) const;
     // The interval of a GPR virtual, or null: a physical register, an XMM virtual (those stay
     // virtual) or a vreg with no interval.
     const LiveInterval* gprIntervalOf(VReg r);
@@ -305,11 +306,12 @@ private:
     // Phase 5: Linear Scan Allocation
     void linearScan();
     void expireOldIntervals(std::vector<size_t>& active, size_t currentStart);
-    int8_t tryAllocCalleeSaved();
-    int8_t tryAllocCallerSaved();
-    int8_t tryAllocCallerScratch();
-    int8_t tryAllocAny();
-    int8_t tryAllocWithHints(LiveInterval& interval);
+    // Each returns a free physical register of its kind, or NO_REG.
+    VReg tryAllocCalleeSaved();
+    VReg tryAllocCallerSaved();
+    VReg tryAllocCallerScratch();
+    VReg tryAllocAny();
+    VReg tryAllocWithHints(LiveInterval& interval);
     void spillInterval(LiveInterval& interval);
     void spillXmmInterval(LiveInterval& interval);
 
@@ -320,15 +322,14 @@ private:
     // XMM Register Allocation (Phases 7-9)
     void buildXmmIntervals(CFG& cfg);
     void updateXmmInterval(VReg virtReg, size_t instrIdx, bool isDef);
-    static bool isXmmCalleeSaved(int8_t reg);
-    int8_t tryAllocXmmCalleeSaved();
-    int8_t tryAllocXmmAny();
+    VReg tryAllocXmmCalleeSaved();
+    VReg tryAllocXmmAny();
     void linearScanXmm();
     void rewriteXmmInstructions(CFG& cfg);
-    std::pair<int8_t, int32_t> resolveXmm(VReg reg);
-    // Whether `reg` (an XMM virtual) has a live interval; one without keeps its name in the
-    // rewrite (resolveXmm hands back its number).
-    bool hasXmmInterval(VReg reg) const;
+    // {register, spill slot} for an XMM operand: its allocated register, NO_REG and its slot
+    // when spilled, and `reg` itself when it is not an XMM virtual with an interval (it keeps
+    // its name in the rewrite).
+    std::pair<VReg, int32_t> resolveXmm(VReg reg);
     void rewriteXmmBlock(CFGBlock* block);
 
     // Phase 9.5: Scan for physical callee-saved registers in IR -- XMM

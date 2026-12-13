@@ -19,6 +19,13 @@
 #include <string>
 
 
+// Whether `r` is one of the ABI's integer parameter registers.
+static bool isParamGpr(VReg r) {
+    for (size_t i = 0; i < x64::NUM_PARAM_REGS; ++i)
+        if (r == physGpr(x64::PARAM_REG[i])) return true;
+    return false;
+}
+
 std::vector<DependencyRunner> RegisterAllocator::dependencies() {
     return { CFG2_ANALYSIS_DEP(LivenessAnalysis) };
 }
@@ -44,12 +51,11 @@ bool RegisterAllocator::run(CFG& cfg, AnalysisManager& am) {
     divDivisorVRegs_    = arenaVec<VReg>();
     shiftSites_         = arenaVec<size_t>();
     for (auto& v : physDefPoints_) v = arenaVec<size_t>();
-    for (auto& v : xmmPhysDefPoints_) v = arenaVec<size_t>();
-    gprAllocated_.fill(false);
+    // XMM_SCRATCH1/2 are reserved for spill/reload: held from the start, never freed.
+    allocated_ = PhysRegSet{physVec(x64::XMM_SCRATCH1), physVec(x64::XMM_SCRATCH2)};
     homespaceUsed_.fill(false);
     virtToInterval_     = arenaMap<VReg, size_t>();
-    usedCalleeSaved_    = arenaSet<int8_t>();
-    usedXmmCalleeSaved_ = arenaSet<int8_t>();
+    usedCalleeSaved_    = PhysRegSet{};
     func_ = cfg.function;
     // Vector values are created only by passes
     // that run at -O2, where this allocator never runs; its 8-byte slots and
@@ -64,9 +70,6 @@ bool RegisterAllocator::run(CFG& cfg, AnalysisManager& am) {
     // XMM allocation
     xmmIntervals_       = arenaVec<LiveInterval>();
     xmmVirtToInterval_  = arenaMap<VReg, size_t>();
-    xmmAllocated_.fill(false);
-    xmmAllocated_[x64::XMM_SCRATCH1] = true;  // Reserved for spill/reload
-    xmmAllocated_[x64::XMM_SCRATCH2] = true;  // Reserved for spill/reload
 
     // Trigger liveness -- extendIntervalsForLoops consults per-block liveOut to identify true loop-carried vregs (live at
     // a tail block's exit) vs. in-loop temps that fully die within an
@@ -150,7 +153,7 @@ bool RegisterAllocator::run(CFG& cfg, AnalysisManager& am) {
     scanPhysicalCalleeSaved(cfg);
 
     // Phase 10: Emit callee-saved register prologue/epilogue
-    if (!usedCalleeSaved_.empty() || !usedXmmCalleeSaved_.empty()) {
+    if (!usedCalleeSaved_.empty()) {
         emitCalleeSavedPrologueEpilogue(cfg);
     }
 
@@ -329,19 +332,18 @@ void RegisterAllocator::buildIntervals(CFG& cfg) {
         // The output marshal is the mirror: a pin still
         // holds its result until its own `COPY v, pin` reads it, so that read
         // is an occupancy point for every output defined before it.
-        if (instr.op == Op::COPY && !instr.isRdFP() && asmPins.hasIndexGpr(instr.rs1))
-            physDefPoints_[hwIndex(instr.rs1)].push_back(globalIdx);
-        if (!instr.isRdFP() && x64::isPhysicalIndex(instr.rd)) {
+        if (instr.op == Op::COPY && !instr.isRdFP() && x64::isPhysicalReg(instr.rs1) &&
+            asmPins.contains(instr.rs1))
+            physDefPoints_[instr.rs1.num()].push_back(globalIdx);
+        if (!instr.isRdFP() && x64::isPhysicalReg(instr.rd)) {
             VReg def = instr.rd;
-            bool tracked = asmPins.hasIndexGpr(def);
-            for (size_t r = 0; r < x64::NUM_PARAM_REGS && !tracked; ++r)
-                tracked = def == physGpr(x64::PARAM_REG[r]);
+            const bool tracked = asmPins.contains(def) || isParamGpr(def);
             // Only when `rd` is actually a def (not a memory-store base). For
             // CALL the result is in callResult, not rd, so this never fires
             // for CALL.
             bool rdIsUse = (instr.op == Op::MOV_MR ||
                             instr.op == Op::MOVSD_MR || instr.op == Op::MOVSS_MR);
-            if (tracked && !rdIsUse) physDefPoints_[hwIndex(def)].push_back(globalIdx);
+            if (tracked && !rdIsUse) physDefPoints_[def.num()].push_back(globalIdx);
         }
 
         // `#asm` reserved GPRs. The block's named in / out / clobber physregs
@@ -359,8 +361,7 @@ void RegisterAllocator::buildIntervals(CFG& cfg) {
         if (instr.op == Op::ASM_BLOCK && func_) {
             PhysRegSet reserved = InstrAccess::asmWrittenRegs(instr, *func_);
             if (const AsmBlockPayload* pl = func_->asmPayloadOf(instr)) reserved |= pl->inputs;
-            for (size_t r = 0; r < x64::NUM_GPRS; ++r)
-                if (reserved.contains(physGpr(static_cast<int>(r)))) physDefPoints_[r].push_back(globalIdx);
+            reserved.onlyFile(RegCls::Gpr).forEach([&](VReg r) { physDefPoints_[r.num()].push_back(globalIdx); });
         }
         ++globalIdx;
       }
@@ -628,14 +629,15 @@ void RegisterAllocator::markShiftCrossings() {
 void RegisterAllocator::verifyLegacyXmmAllocation(CFG& cfg) {
     if (!kVerify) return;
     for (const LiveInterval& iv : xmmIntervals_) {
-        if (iv.physReg < 0) continue;
+        if (iv.physReg == NO_REG) continue;
         auto fail = [&](const char* why) {
             throw std::runtime_error(std::string("RegAlloc(legacy) VERIFY: XMM v") + std::to_string(iv.virtReg.num()) +
-                                     " coloured xmm" + std::to_string(iv.physReg) + " but " + why + " [fn=" +
+                                     " coloured " + x64::physRegName(iv.physReg) + " but " + why + " [fn=" +
                                      cfg.function->name.c_str() + "]");
         };
-        if (iv.crossesCall && !isXmmCalleeSaved(iv.physReg)) fail("it is live across a CALL (caller-saved is clobbered)");
-        if (isXmmClobberedInside(iv.physReg, iv)) fail("that register is written inside its live range (an #asm clobber or pin)");
+        if (iv.crossesCall && !x64::kCalleeSavedRegs.contains(iv.physReg))
+            fail("it is live across a CALL (caller-saved is clobbered)");
+        if (isClobberedInside(iv.physReg, iv)) fail("that register is written inside its live range (an #asm clobber or pin)");
     }
 }
 
@@ -658,23 +660,23 @@ void RegisterAllocator::verifyLegacyAllocation(CFG& cfg) {
     const PhysRegSet divClob   = divClobberedGprs();                                          // RAX|RDX
     const PhysRegSet shiftClob = inphorm::implicitDefs(Op::SHL_RR).onlyFile(RegCls::Gpr);     // RCX
     for (const LiveInterval& iv : intervals_) {
-        if (iv.merged || iv.physReg < 0) continue;
-        const int r = iv.physReg;
+        if (iv.merged || iv.physReg == NO_REG) continue;
+        const VReg r = iv.physReg;
         auto fail = [&](const std::string& why) {
             throw std::runtime_error(std::string("RegAlloc(legacy) VERIFY: v")
                 + std::to_string(iv.virtReg.num()) + " coloured "
-                + x64::gprName(static_cast<int8_t>(r)) + " but " + why
+                + x64::physRegName(r) + " but " + why
                 + " [fn=" + cfg.function->name.c_str() + "]");
         };
-        if (iv.crossesCall  && !x64::isCalleeSaved(static_cast<int8_t>(r)))
+        if (iv.crossesCall  && !x64::kCalleeSavedRegs.contains(r))
             fail("it is live across a CALL (caller-saved is clobbered)");
-        if (iv.crossesDiv   && divClob.contains(physGpr(r)))
+        if (iv.crossesDiv   && divClob.contains(r))
             fail("it is live across an IDIV/DIV (RAX/RDX clobbered)");
-        if (iv.crossesShift && shiftClob.contains(physGpr(r)))
+        if (iv.crossesShift && shiftClob.contains(r))
             fail("it is live across a variable shift (RCX clobbered)");
-        if (iv.forbiddenGpr.contains(physGpr(r)))
+        if (iv.forbiddenGpr.contains(r))
             fail("that physreg is in its per-operand forbid mask (operandConstraints)");
-        if (isClobberedInside(static_cast<int8_t>(r), iv))
+        if (isClobberedInside(r, iv))
             fail("that physreg is written or held inside its live range "
                  "(a param-reg marshal or an #asm pin)");
     }
@@ -831,7 +833,7 @@ void RegisterAllocator::homeSpilledParams(CFG& cfg) {
         auto it = virtToInterval_.find(v);
         if (it == virtToInterval_.end()) return {false, 0};
         const LiveInterval& iv = intervals_[it->second];
-        if (iv.physReg >= 0) return {false, 0};  // stayed in a register
+        if (iv.physReg != NO_REG) return {false, 0};  // stayed in a register
         return {true, iv.spillSlot};
     };
 
@@ -839,17 +841,17 @@ void RegisterAllocator::homeSpilledParams(CFG& cfg) {
     // first param register, shifting the user params by one.
     const size_t regShift = (func_->hiddenRetPtrVReg != NO_REG) ? 1u : 0u;
 
-    struct Home { int32_t slot; int8_t reg; };
+    struct Home { int32_t slot; VReg reg; };
     std::vector<Home> homes;
     if (func_->hiddenRetPtrVReg != NO_REG) {
         auto [sp, slot] = spilledSlot(func_->hiddenRetPtrVReg);
-        if (sp) homes.push_back({slot, x64::PARAM_REG[0]});
+        if (sp) homes.push_back({slot, physGpr(x64::PARAM_REG[0])});
     }
     for (size_t i = 0; i < func_->paramVirtRegs.size() && i < 4; ++i) {
         size_t regIdx = i + regShift;
         if (regIdx >= x64::NUM_PARAM_REGS) continue;  // overflow (stack) param
         auto [sp, slot] = spilledSlot(func_->paramVirtRegs[i]);
-        if (sp) homes.push_back({slot, x64::PARAM_REG[regIdx]});
+        if (sp) homes.push_back({slot, physGpr(x64::PARAM_REG[regIdx])});
     }
     if (homes.empty()) return;
 
@@ -863,9 +865,9 @@ void RegisterAllocator::homeSpilledParams(CFG& cfg) {
     const size_t insertAt = cfgAfterPrologueSaves(*cfg.function->entryBlock);
     std::vector<Instruction> stores;
     for (const Home& h : homes) {
-        stores.push_back(Instr::mov_mr(physGpr(x64::RBP), h.slot, physGpr(h.reg)));   // [RBP + slot] = reg
+        stores.push_back(Instr::mov_mr(physGpr(x64::RBP), h.slot, h.reg));   // [RBP + slot] = reg
         CFG_DEBUG_PRINT("RegAlloc", "  home spilled param %s -> [RBP%+d]\n",
-                        x64::gprName(h.reg), h.slot);
+                        x64::physRegName(h.reg), h.slot);
     }
     instrs.insert(instrs.begin() + insertAt, stores.begin(), stores.end());
     modified_ = true;
@@ -910,7 +912,7 @@ void RegisterAllocator::collectHints(CFG& cfg) {
                     auto it = virtToInterval_.find(instr.rs2);
                     if (it != virtToInterval_.end()) {
                         intervals_[it->second].addHint(
-                            AllocationHint::specificReg(x64::RCX, /*priority=*/10));
+                            AllocationHint::specificReg(physGpr(x64::RCX), /*priority=*/10));
                         CFG_DEBUG_PRINT("RegAlloc", "Hint: v%d -> RCX (shift count, soft)\n",
                                        static_cast<int>(instr.rs2.num()));
                     }
@@ -930,7 +932,7 @@ void RegisterAllocator::collectHints(CFG& cfg) {
                         // elsewhere (jit_emitter_self.cpp), so this is a preference, not a
                         // hard requirement -- soft avoids the O(intervals) eviction scan.
                         const bool mulh = instr.op == Op::SMULH_RR || instr.op == Op::UMULH_RR;
-                        const int8_t want = mulh ? x64::RDX : x64::RAX;
+                        const VReg want = physGpr(mulh ? x64::RDX : x64::RAX);
                         intervals_[it->second].addHint(kLegacyReqRegEvict
                             ? AllocationHint::requiredReg(want)
                             : AllocationHint::specificReg(want, /*priority=*/90));
@@ -964,8 +966,8 @@ void RegisterAllocator::collectHints(CFG& cfg) {
                     // is a preference (avoid param-reg conflict), not a requirement.
                     // Soft drops the O(intervals) eviction scan.
                     intervals_[it->second].addHint(kLegacyReqRegEvict
-                        ? AllocationHint::requiredReg(x64::RAX)
-                        : AllocationHint::specificReg(x64::RAX, /*priority=*/90));
+                        ? AllocationHint::requiredReg(physGpr(x64::RAX))
+                        : AllocationHint::specificReg(physGpr(x64::RAX), /*priority=*/90));
                     CFG_DEBUG_PRINT("RegAlloc", "Constraint: v%d -> RAX (CALL_INDIRECT func ptr, %s)\n",
                                    static_cast<int>(instr.rs1.num()), kLegacyReqRegEvict ? "required" : "soft");
                 }
@@ -976,9 +978,10 @@ void RegisterAllocator::collectHints(CFG& cfg) {
             VReg rd = instr.rd;
             VReg rs1 = instr.rs1;
 
-            // Classify the COPY and add hints
-            bool rdIsPhys = x64::isPhysicalIndex(rd);
-            bool rs1IsPhys = x64::isPhysicalIndex(rs1);
+            // Classify the COPY and add hints. A GPR interval can only take a GPR, so only a
+            // physical GPR on the other side is a hint.
+            bool rdIsPhys = x64::isPhysicalReg(rd);
+            bool rs1IsPhys = x64::isPhysicalReg(rs1);
 
             if (rs1IsPhys && !rdIsPhys) {
                 // virt = COPY phys (e.g., v0 = COPY RCX for param)
@@ -989,10 +992,10 @@ void RegisterAllocator::collectHints(CFG& cfg) {
 
                     // Primary hint: use the specific physical register
                     // rs1 is known to be physical here (rs1IsPhys checked above)
-                    interval.addHint(AllocationHint::specificReg(static_cast<int8_t>(hwIndex(rs1)), 10));
+                    interval.addHint(AllocationHint::specificReg(rs1, 10));
 
                     // Secondary hints based on register class
-                    if (x64::isParamReg(static_cast<int8_t>(hwIndex(rs1)))) {
+                    if (isParamGpr(rs1)) {
                         // Parameter register - add homespace fallback if it's a param
                         if (interval.paramIndex >= 0 && interval.paramIndex < 4) {
                             interval.addHint(AllocationHint::homespaceSlot(
@@ -1003,7 +1006,7 @@ void RegisterAllocator::collectHints(CFG& cfg) {
                     addClassHints(interval);
 
                     CFG_DEBUG_PRINT("RegAlloc", "Hint: v%d prefers %s (COPY dest)\n",
-                                   static_cast<int>(rd.num()), x64::gprName(static_cast<int8_t>(hwIndex(rs1))));
+                                   static_cast<int>(rd.num()), x64::physRegName(rs1));
                 }
             } else if (rdIsPhys && !rs1IsPhys) {
                 // phys = COPY virt (e.g., RAX = COPY v1 for return)
@@ -1014,12 +1017,12 @@ void RegisterAllocator::collectHints(CFG& cfg) {
 
                     // Primary hint: use the specific physical register
                     // rd is known to be physical here (rdIsPhys checked above)
-                    interval.addHint(AllocationHint::specificReg(static_cast<int8_t>(hwIndex(rd)), 10));
+                    interval.addHint(AllocationHint::specificReg(rd, 10));
 
                     addClassHints(interval);
 
                     CFG_DEBUG_PRINT("RegAlloc", "Hint: v%d prefers %s (COPY source)\n",
-                                   static_cast<int>(rs1.num()), x64::gprName(static_cast<int8_t>(hwIndex(rd))));
+                                   static_cast<int>(rs1.num()), x64::physRegName(rd));
                 }
             }
         }
@@ -1074,10 +1077,10 @@ void RegisterAllocator::linearScan() {
         expireOldIntervals(active, interval.start);
 
         // Try to allocate using hints first (for copy coalescing)
-        int8_t reg = tryAllocWithHints(interval);
-        const bool fromHint = (reg >= 0);
+        VReg reg = tryAllocWithHints(interval);
+        const bool fromHint = (reg != NO_REG);
 
-        if (reg < 0) {
+        if (reg == NO_REG) {
             // No hint worked, fall back to standard allocation
             if (interval.crossesCall) {
                 // Must use callee-saved register or spill
@@ -1095,7 +1098,7 @@ void RegisterAllocator::linearScan() {
                       static_cast<int>(interval.virtReg.num()), interval.start, interval.end,
                       (int)interval.crossesCall, (int)interval.crossesDiv,
                       (int)interval.crossesShift, interval.forbiddenGpr.fileMask(RegCls::Gpr),
-                      reg >= 0 ? x64::gprName(reg) : "none (spill)",
+                      reg != NO_REG ? x64::physRegName(reg) : "none (spill)",
                       fromHint ? "hint" :
                           (interval.crossesCall ? "callee-saved pool" : "any pool"));
 
@@ -1117,57 +1120,55 @@ void RegisterAllocator::linearScan() {
         // the trace can name the rule instead of leaving a reader to infer it. Every
         // candidate considered is logged with its refusal, so the whole sequence is
         // auditable rather than only the winner.
-        auto refusal = [&](int8_t r) -> const char* {
-            if (r < 0) return nullptr;                    // spill: nothing to check
-            if (interval.crossesDiv   && divClob.contains(physGpr(r)))
+        auto refusal = [&](VReg r) -> const char* {
+            if (r == NO_REG) return nullptr;              // spill: nothing to check
+            if (interval.crossesDiv   && divClob.contains(r))
                 return "live across IDIV/DIV (RAX/RDX clobbered)";
-            if (interval.crossesShift && r == x64::RCX)
+            if (interval.crossesShift && r == physGpr(x64::RCX))
                 return "live across a variable shift (RCX clobbered)";
-            if (interval.forbiddenGpr.contains(physGpr(r)))
+            if (interval.forbiddenGpr.contains(r))
                 return "in the per-operand forbid mask";
             if (isClobberedInside(r, interval))
                 return "overwritten by an instruction inside the interval";
             return nullptr;
         };
-        if (reg >= 0 && refusal(reg) != nullptr) {
-            auto tmpBlocked = arenaVec<int8_t>();
-            while (reg >= 0) {
+        if (reg != NO_REG && refusal(reg) != nullptr) {
+            PhysRegSet tmpBlocked;
+            while (reg != NO_REG) {
                 const char* why = refusal(reg);
                 if (!why) break;
                 CFG_DEBUG_REG("RegAlloc", "  v%d: refuse %s -- %s\n",
-                              static_cast<int>(interval.virtReg.num()), x64::gprName(reg), why);
-                gprAllocated_[reg] = true;
-                tmpBlocked.push_back(reg);
+                              static_cast<int>(interval.virtReg.num()), x64::physRegName(reg), why);
+                allocated_.add(reg);
+                tmpBlocked.add(reg);
                 reg = interval.crossesCall ? tryAllocCalleeSaved() : tryAllocAny();
                 CFG_DEBUG_REG("RegAlloc", "  v%d: retry -> %s (%s)\n",
                               static_cast<int>(interval.virtReg.num()),
-                              reg >= 0 ? x64::gprName(reg) : "none (spill)",
+                              reg != NO_REG ? x64::physRegName(reg) : "none (spill)",
                               interval.crossesCall ? "callee-saved only" : "any");
             }
-            for (int8_t r : tmpBlocked) gprAllocated_[r] = false;
+            allocated_ -= tmpBlocked;
         }
 
-        if (reg < 0) {
+        if (reg == NO_REG) {
             spillInterval(interval);
             continue;
         }
 
         // Allocation succeeded
         interval.physReg = reg;
-        gprAllocated_[reg] = true;
+        allocated_.add(reg);
         active.push_back(i);
 
         // Track callee-saved registers for prologue/epilogue emission
-        if (x64::isCalleeSaved(reg)) {
-            usedCalleeSaved_.insert(reg);
-        }
+        noteIfCalleeSaved(reg);
 
         // The CONSTRAINTS alongside the choice. A bare `v99 -> RDX` cannot be
         // checked against the rules that were supposed to forbid it, so a colour
         // that violates one is indistinguishable from a legal one until
         // verifyLegacyAllocation throws much later and names no reason.
         CFG_DEBUG_REG("RegAlloc", "v%d -> %s  [%zu,%zu) call=%d div=%d shift=%d forbid=0x%04x\n",
-                     static_cast<int>(interval.virtReg.num()), x64::gprName(reg),
+                     static_cast<int>(interval.virtReg.num()), x64::physRegName(reg),
                      interval.start, interval.end,
                      (int)interval.crossesCall, (int)interval.crossesDiv,
                      (int)interval.crossesShift, interval.forbiddenGpr.fileMask(RegCls::Gpr));
@@ -1180,10 +1181,8 @@ void RegisterAllocator::expireOldIntervals(std::vector<size_t>& active, size_t c
             [&](size_t idx) {
                 if (intervals_[idx].end < currentStart) {
                     // Free the register
-                    int8_t reg = intervals_[idx].physReg;
-                    if (reg >= 0) {
-                        gprAllocated_[reg] = false;
-                    }
+                    const VReg reg = intervals_[idx].physReg;
+                    if (reg != NO_REG) allocated_.remove(reg);
                     return true;
                 }
                 return false;
@@ -1197,83 +1196,78 @@ const LiveInterval* RegisterAllocator::gprIntervalOf(VReg r) {
     return it == virtToInterval_.end() ? nullptr : &intervals_[it->second];
 }
 
-bool RegisterAllocator::isClobberedInside(int8_t reg, const LiveInterval& itv) const {
-    if (reg < 0 || reg >= static_cast<int8_t>(x64::NUM_GPRS)) return false;
+bool RegisterAllocator::isClobberedInside(VReg reg, const LiveInterval& itv) const {
     // Strictly inside (start, end): a clobber at itv.start is itv's own def (or a
-    // co-located def of a different reg — harmless); a clobber at itv.end is at
+    // co-located def of a different reg -- harmless); a clobber at itv.end is at
     // itv's last-use instruction, which reads itv before any write; anything in
-    // between overwrites itv's value. physDefPoints_[reg] is ascending, so
+    // between overwrites itv's value. physDefPoints_[reg.num()] is ascending, so
     // binary-search it.
-    return anySiteInOpenRange(physDefPoints_[reg], itv.start, itv.end);
+    return anySiteInOpenRange(physDefPoints_.at(reg.num()), itv.start, itv.end);
 }
 
-bool RegisterAllocator::isXmmClobberedInside(int8_t reg, const LiveInterval& itv) const {
-    if (reg < 0 || reg >= static_cast<int8_t>(x64::NUM_XMM_REGS)) return false;
-    return anySiteInOpenRange(xmmPhysDefPoints_[reg], itv.start, itv.end);
+void RegisterAllocator::noteIfCalleeSaved(VReg reg) {
+    if (x64::kCalleeSavedRegs.contains(reg)) usedCalleeSaved_.add(reg);
 }
 
-int8_t RegisterAllocator::tryAllocCalleeSaved() {
+VReg RegisterAllocator::tryAllocCalleeSaved() {
     // ABI callee-saved GPRs, minus RBP (reserved as the frame pointer). Read from
     // the x64:: table so this is correct per platform: Win64 keeps RSI/RDI callee-
     // saved, but System V does NOT (they are arg / caller-saved there). Hardcoding
     // the Win64 set would let the allocator treat RSI/RDI as preserved across a
     // call and silently miscompile on Linux.
     for (size_t i = 0; i < x64::NUM_CALLEE_SAVED; ++i) {
-        int8_t reg = x64::CALLEE_SAVED[i];
-        if (reg == x64::FP_REG) continue;   // RBP: frame pointer, not allocatable
-        if (!gprAllocated_[reg]) {
-            return reg;
-        }
+        if (x64::CALLEE_SAVED[i] == x64::FP_REG) continue;   // RBP: frame pointer, not allocatable
+        const VReg reg = physGpr(x64::CALLEE_SAVED[i]);
+        if (!allocated_.contains(reg)) return reg;
     }
-    return -1;
+    return NO_REG;
 }
 
-int8_t RegisterAllocator::tryAllocCallerSaved() {
+VReg RegisterAllocator::tryAllocCallerSaved() {
     // Caller-saved registers (Windows x64): RAX, RCX, RDX, R8-R11
     // NOTE: R10 and R11 are RESERVED for spill/reload scratch operations
     // Avoid RAX (return value) and parameter registers during calls
-    static const int8_t callerSaved[] = {
-        x64::R8, x64::R9,           // Non-param caller-saved first
-        x64::RCX, x64::RDX,         // Parameter registers (likely available between calls)
-        x64::RAX,            // Use if needed (will be copied for return)
+    static const VReg callerSaved[] = {
+        physGpr(x64::R8), physGpr(x64::R9),     // Non-param caller-saved first
+        physGpr(x64::RCX), physGpr(x64::RDX),   // Parameter registers (likely available between calls)
+        physGpr(x64::RAX),                      // Use if needed (will be copied for return)
     };
 
-    for (int8_t reg : callerSaved) {
-        if (!gprAllocated_[reg]) {
-            return reg;
-        }
+    for (VReg reg : callerSaved) {
+        if (!allocated_.contains(reg)) return reg;
     }
-    return -1;
+    return NO_REG;
 }
 
-int8_t RegisterAllocator::tryAllocCallerScratch() {
+VReg RegisterAllocator::tryAllocCallerScratch() {
     // R10 and R11 are RESERVED for spill/reload operations - do not allocate
     // Kept for hint processing; it never yields a register.
-    return -1;
+    return NO_REG;
 }
 
-int8_t RegisterAllocator::tryAllocAny() {
+VReg RegisterAllocator::tryAllocAny() {
     // Try caller-saved first (no save/restore overhead)
-    int8_t reg = tryAllocCallerSaved();
-    if (reg >= 0) return reg;
+    const VReg reg = tryAllocCallerSaved();
+    if (reg != NO_REG) return reg;
 
     // Fall back to callee-saved
     return tryAllocCalleeSaved();
 }
 
 // Try to allocate using hints (for copy coalescing)
-int8_t RegisterAllocator::tryAllocWithHints(LiveInterval& interval) {
+VReg RegisterAllocator::tryAllocWithHints(LiveInterval& interval) {
     // A div-crossing value can't accept a hint for any reg the div clobbers.
     const PhysRegSet divClob = divClobberedGprs();
+    const VReg rdx = physGpr(x64::RDX);
     for (const AllocationHint& hint : interval.hints) {
-        int8_t reg = -1;
+        VReg reg = NO_REG;
 
         switch (hint.kind) {
             case HintKind::REQUIRED_REG:
                 // Hard constraint -- must use this register.
                 // If occupied, evict the current occupant to a different register or spill.
-                if (hint.reg >= 0 && static_cast<size_t>(hint.reg) < x64::NUM_GPRS) {
-                    if (!gprAllocated_[hint.reg]) {
+                if (x64::isPhysicalReg(hint.reg)) {
+                    if (!allocated_.contains(hint.reg)) {
                         reg = hint.reg;
                     } else {
                         // Find and evict the occupant.
@@ -1281,22 +1275,22 @@ int8_t RegisterAllocator::tryAllocWithHints(LiveInterval& interval) {
                         // won't pick it back (ownership transfers to current interval).
                         for (size_t j = 0; j < intervals_.size(); ++j) {
                             if (intervals_[j].physReg == hint.reg && intervals_[j].end >= interval.start) {
-                                intervals_[j].physReg = -1;
+                                intervals_[j].physReg = NO_REG;
                                 // Block RDX for evictee if it crosses a div site
-                                bool blockRdx = intervals_[j].crossesDiv && !gprAllocated_[x64::RDX];
-                                if (blockRdx) gprAllocated_[x64::RDX] = true;
-                                int8_t newReg = intervals_[j].crossesCall ? tryAllocCalleeSaved() : tryAllocAny();
-                                if (blockRdx) gprAllocated_[x64::RDX] = false;
+                                bool blockRdx = intervals_[j].crossesDiv && !allocated_.contains(rdx);
+                                if (blockRdx) allocated_.add(rdx);
+                                VReg newReg = intervals_[j].crossesCall ? tryAllocCalleeSaved() : tryAllocAny();
+                                if (blockRdx) allocated_.remove(rdx);
                                 // Double-check: if evictee got RDX despite crossesDiv, retry
-                                if (newReg == x64::RDX && intervals_[j].crossesDiv) {
-                                    gprAllocated_[x64::RDX] = true;
+                                if (newReg == rdx && intervals_[j].crossesDiv) {
+                                    allocated_.add(rdx);
                                     newReg = intervals_[j].crossesCall ? tryAllocCalleeSaved() : tryAllocAny();
-                                    gprAllocated_[x64::RDX] = false;
+                                    allocated_.remove(rdx);
                                 }
                                 // Verify candidate doesn't conflict with another interval
-                                // that overlaps the evictee's range. gprAllocated_ only
+                                // that overlaps the evictee's range. allocated_ only
                                 // reflects the current scan position, not the full range.
-                                if (newReg >= 0) {
+                                if (newReg != NO_REG) {
                                     bool conflicts = false;
                                     for (size_t k = 0; k < intervals_.size(); ++k) {
                                         if (k == j) continue;
@@ -1307,23 +1301,21 @@ int8_t RegisterAllocator::tryAllocWithHints(LiveInterval& interval) {
                                             break;
                                         }
                                     }
-                                    if (conflicts) newReg = -1;  // Fall through to spill
+                                    if (conflicts) newReg = NO_REG;  // Fall through to spill
                                 }
-                                if (newReg >= 0) {
+                                if (newReg != NO_REG) {
                                     intervals_[j].physReg = newReg;
-                                    gprAllocated_[newReg] = true;
-                                    if (x64::isCalleeSaved(newReg)) {
-                                        usedCalleeSaved_.insert(newReg);
-                                    }
+                                    allocated_.add(newReg);
+                                    noteIfCalleeSaved(newReg);
                                     CFG_DEBUG_PRINT("RegAlloc", "Evicted v%d from %s -> %s (required by v%d)\n",
-                                                   static_cast<int>(intervals_[j].virtReg.num()), x64::gprName(hint.reg),
-                                                   x64::gprName(newReg), static_cast<int>(interval.virtReg.num()));
+                                                   static_cast<int>(intervals_[j].virtReg.num()), x64::physRegName(hint.reg),
+                                                   x64::physRegName(newReg), static_cast<int>(interval.virtReg.num()));
                                 } else {
                                     // Must spill the occupant -- free the register it held
-                                    gprAllocated_[hint.reg] = false;
+                                    allocated_.remove(hint.reg);
                                     spillInterval(intervals_[j]);
                                     CFG_DEBUG_PRINT("RegAlloc", "Evicted+spilled v%d from %s (required by v%d)\n",
-                                                   static_cast<int>(intervals_[j].virtReg.num()), x64::gprName(hint.reg),
+                                                   static_cast<int>(intervals_[j].virtReg.num()), x64::physRegName(hint.reg),
                                                    static_cast<int>(interval.virtReg.num()));
                                 }
                                 reg = hint.reg;
@@ -1336,30 +1328,29 @@ int8_t RegisterAllocator::tryAllocWithHints(LiveInterval& interval) {
 
             case HintKind::SPECIFIC_REG:
                 // Try the specific register if available
-                if (hint.reg >= 0 && static_cast<size_t>(hint.reg) < x64::NUM_GPRS &&
-                    !gprAllocated_[hint.reg]) {
+                if (x64::isPhysicalReg(hint.reg) && !allocated_.contains(hint.reg)) {
                     // R10 and R11 are reserved for spill/reload scratch
-                    if (hint.reg == x64::R10 || hint.reg == x64::R11) {
+                    if (hint.reg == physGpr(x64::R10) || hint.reg == physGpr(x64::R11)) {
                         continue;  // Skip this hint
                     }
-                    // RDX is clobbered by IDIV/DIV — skip for div-crossing intervals
-                    if (interval.crossesDiv && divClob.contains(physGpr(hint.reg))) {
+                    // RDX is clobbered by IDIV/DIV -- skip for div-crossing intervals
+                    if (interval.crossesDiv && divClob.contains(hint.reg)) {
                         continue;  // Skip this hint (div clobbers RAX:RDX)
                     }
                     // RCX is clobbered by the shift-count materialise-into-CL
                     // move emitted at every SHL/SHR/SAR _RR site whose rs1
-                    // wasn't already RCX — skip RCX hints for shift-crossers.
-                    if (hint.reg == x64::RCX && interval.crossesShift) {
+                    // wasn't already RCX -- skip RCX hints for shift-crossers.
+                    if (hint.reg == physGpr(x64::RCX) && interval.crossesShift) {
                         continue;  // Skip this hint
                     }
                     // Hard per-operand forbid (table-driven): never accept a
                     // hinted reg this interval is forbidden from (e.g. a
                     // variable-count shift's rd/rs1 must not be RCX).
-                    if (interval.forbiddenGpr.contains(physGpr(hint.reg))) {
+                    if (interval.forbiddenGpr.contains(hint.reg)) {
                         continue;  // Skip this hint
                     }
                     // For intervals crossing calls, only accept callee-saved
-                    if (interval.crossesCall && !x64::isCalleeSaved(hint.reg)) {
+                    if (interval.crossesCall && !x64::kCalleeSavedRegs.contains(hint.reg)) {
                         continue;  // Skip this hint
                     }
                     reg = hint.reg;
@@ -1388,14 +1379,14 @@ int8_t RegisterAllocator::tryAllocWithHints(LiveInterval& interval) {
                 continue;
         }
 
-        if (reg >= 0) {
+        if (reg != NO_REG) {
             CFG_DEBUG_PRINT("RegAlloc", "Hint succeeded: v%d -> %s\n",
-                           static_cast<int>(interval.virtReg.num()), x64::gprName(reg));
+                           static_cast<int>(interval.virtReg.num()), x64::physRegName(reg));
             return reg;
         }
     }
 
-    return -1;  // No hint worked
+    return NO_REG;  // No hint worked
 }
 
 void RegisterAllocator::spillInterval(LiveInterval& interval) {
@@ -1448,7 +1439,7 @@ void RegisterAllocator::spillXmmInterval(LiveInterval& interval) {
 //
 // Module-compiled functions may already have physical XMM registers assigned.
 // We scan all instructions for callee-saved XMM regs that are used as
-// operands, and add them to usedXmmCalleeSaved_ for save/restore.
+// operands, and add them to usedCalleeSaved_ for save/restore.
 //
 // An #asm block's clobbers are no operand, so they are folded in from its
 // payload, for BOTH classes -- the colourer is the only other source of
@@ -1456,26 +1447,16 @@ void RegisterAllocator::spillXmmInterval(LiveInterval& interval) {
 // as the SSA path's callee-saved promotion of asm-named registers.
 
 void RegisterAllocator::scanPhysicalCalleeSaved(CFG& cfg) {
-    // Check all XMM operand positions in instructions for physical callee-saved regs.
-    auto checkXmmReg = [&](int8_t reg) {
-        if (reg >= 0 && isXmmCalleeSaved(reg)) {
-            usedXmmCalleeSaved_.insert(reg);
-        }
-    };
-
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
         for (const auto& instr : block->irBlock->instructions) {
-            // Inputs too: the marshal COPY ahead of the block writes them.
+            // Inputs too: the marshal COPY ahead of the block writes them. RBP is the frame
+            // pointer, saved by the frame itself.
             const AsmBlockPayload* pl = func_ ? func_->asmPayloadOf(instr) : nullptr;
             if (pl) {
-                const PhysRegSet w = pl->pinned();
-                for (size_t r = 0; r < 16; ++r) {
-                    const int8_t reg = static_cast<int8_t>(r);
-                    if (w.contains(physGpr(reg)) && reg != x64::RBP && x64::isCalleeSaved(reg))
-                        usedCalleeSaved_.insert(reg);
-                    if (w.contains(physVec(reg))) checkXmmReg(reg);
-                }
+                PhysRegSet saved = pl->pinned() & x64::kCalleeSavedRegs;
+                saved.remove(physGpr(x64::RBP));
+                usedCalleeSaved_ |= saved;
             }
             // Skip prologue/epilogue instructions (PUSH_R, POP_R, ALLOC_LOCALS, etc.)
             if (instr.op == Op::PUSH_R || instr.op == Op::POP_R ||
@@ -1484,26 +1465,21 @@ void RegisterAllocator::scanPhysicalCalleeSaved(CFG& cfg) {
 
             // Physical callee-saved XMM regs sit in this instruction's XMM
             // operand positions -- identified via the shared classifier
-            // (getXmmDef + getXmmUses), not a stale per-op list. isXmmVirtual
-            // filters out virtuals (only physical 0-15 reach checkXmmReg, which
-            // keeps the callee-saved ones).
+            // (getXmmDef + getXmmUses), not a stale per-op list. isPhysicalXmm
+            // keeps the physical ones, noteIfCalleeSaved the callee-saved among them.
             {
                 VReg xd = InstrAccess::getXmmDef(instr);
-                if (xd != NO_REG && !InstrAccess::isXmmVirtual(xd, func_))
-                    checkXmmReg(static_cast<int8_t>(hwIndex(xd)));
+                if (x64::isPhysicalXmm(xd)) noteIfCalleeSaved(xd);
                 VRegList xu;
                 InstrAccess::getXmmUses(instr, xu);
                 for (VReg u : xu)
-                    if (!InstrAccess::isXmmVirtual(u, func_))
-                        checkXmmReg(static_cast<int8_t>(hwIndex(u)));
+                    if (x64::isPhysicalXmm(u)) noteIfCalleeSaved(u);
             }
         }
     }
 
-    if (!usedXmmCalleeSaved_.empty()) {
-        CFG_DEBUG_PRINT("RegAlloc", "Scanned %zu physical callee-saved XMM regs\n",
-                       usedXmmCalleeSaved_.size());
-    }
+    CFG_DEBUG_PRINT("RegAlloc", "Callee-saved in use: %d XMM\n",
+                    usedCalleeSaved_.onlyFile(RegCls::Vec).count());
 }
 
 // =========================================================================
@@ -1515,14 +1491,15 @@ void RegisterAllocator::scanPhysicalCalleeSaved(CFG& cfg) {
 // - POP_R before each X86_RET (in reverse order)
 
 void RegisterAllocator::emitCalleeSavedPrologueEpilogue(CFG& cfg) {
-    CFG_DEBUG_PRINT("RegAlloc", "Emitting callee-saved prologue/epilogue for %zu GPR, %zu XMM registers\n",
-                   usedCalleeSaved_.size(), usedXmmCalleeSaved_.size());
+    CFG_DEBUG_PRINT("RegAlloc", "Emitting callee-saved prologue/epilogue for %d GPR, %d XMM registers\n",
+                   usedCalleeSaved_.onlyFile(RegCls::Gpr).count(), usedCalleeSaved_.onlyFile(RegCls::Vec).count());
 
     // --- GPR callee-saved ---
     // Sort callee-saved registers for consistent ordering
     // Push order: RBX, RSI, RDI, R12, R13, R14, R15 (excluding RBP - handled separately)
-    static const int8_t calleeSavedOrder[] = {
-        x64::RBX, x64::RSI, x64::RDI, x64::R12, x64::R13, x64::R14, x64::R15
+    static const VReg calleeSavedOrder[] = {
+        physGpr(x64::RBX), physGpr(x64::RSI), physGpr(x64::RDI), physGpr(x64::R12),
+        physGpr(x64::R13), physGpr(x64::R14), physGpr(x64::R15)
     };
 
     // Allocate RBP-relative slots for GPR callee-saves. Mirrors the XMM
@@ -1530,15 +1507,15 @@ void RegisterAllocator::emitCalleeSavedPrologueEpilogue(CFG& cfg) {
     // (not PUSH_R) is what Windows x64 SEH requires for clean unwind
     // through a JIT frame: SAVE_NONVOL unwind codes read regs back from
     // RBP-relative slots, independent of any body-level RSP movement.
-    struct GprSaveInfo { int8_t reg; int32_t offset; };
-    std::vector<GprSaveInfo> regsToSave;
-    for (int8_t reg : calleeSavedOrder) {
-        if (usedCalleeSaved_.count(reg)) {
+    struct SaveInfo { VReg reg; int32_t offset; };
+    std::vector<SaveInfo> regsToSave;
+    for (VReg reg : calleeSavedOrder) {
+        if (usedCalleeSaved_.contains(reg)) {
             nextSpillSlot_ += 8;
             int32_t offset = -nextSpillSlot_;
             regsToSave.push_back({reg, offset});
             CFG_DEBUG_PRINT("RegAlloc", "  GPR callee-saved: %s -> [RBP%+d]\n",
-                            x64::gprName(reg), offset);
+                            x64::physRegName(reg), offset);
         }
     }
 
@@ -1548,16 +1525,15 @@ void RegisterAllocator::emitCalleeSavedPrologueEpilogue(CFG& cfg) {
     // UWOP_SAVE_XMM128 can only describe a 16-aligned slot. RBP is 16-aligned
     // here -- this frame pushes nothing between `push rbp` and the 16-rounded
     // `sub rsp` -- so a slot at a multiple of 16 below it is too.
-    struct XmmSaveInfo { int8_t reg; int32_t offset; };
-    std::vector<XmmSaveInfo> xmmToSave;
+    std::vector<SaveInfo> xmmToSave;
     for (size_t k = 0; k < x64::NUM_XMM_CALLEE_SAVED; ++k) {
-        const int8_t reg = x64::XMM_CALLEE_SAVED[k];
-        if (!usedXmmCalleeSaved_.count(reg)) continue;
+        const VReg reg = physVec(x64::XMM_CALLEE_SAVED[k]);
+        if (!usedCalleeSaved_.contains(reg)) continue;
         if (xmmToSave.empty()) nextSpillSlot_ = (nextSpillSlot_ + 15) & ~int32_t(15);
         nextSpillSlot_ += 16;
         int32_t offset = -nextSpillSlot_;
         xmmToSave.push_back({reg, offset});
-        CFG_DEBUG_PRINT("RegAlloc", "  XMM callee-saved: xmm%d -> [RBP%+d]\n", reg, offset);
+        CFG_DEBUG_PRINT("RegAlloc", "  XMM callee-saved: %s -> [RBP%+d]\n", x64::physRegName(reg), offset);
     }
 
     // Publish slot map onto Function so JIT unwind metadata generation
@@ -1567,11 +1543,14 @@ void RegisterAllocator::emitCalleeSavedPrologueEpilogue(CFG& cfg) {
     // path PUSHes GPR callee-saves and uses frameBuilder.gprCsr
     // instead — see ir_core.h). The field exists for the legacy
     // linear-scan (-O0 / PHORM_SSA_REGALLOC=0) path only.
+    // Both record hardware indices, which the unwind metadata encodes.
     cfg.function->gprSaveSlots.clear();
-    for (auto& info : regsToSave) cfg.function->gprSaveSlots.emplace_back(info.reg, info.offset);
+    for (auto& info : regsToSave)
+        cfg.function->gprSaveSlots.emplace_back(static_cast<int8_t>(hwIndex(info.reg)), info.offset);
     // The XMM saves go where the unwind metadata reads them, as the SSA path's do.
     cfg.function->frameBuilder.xmmCsr.clear();
-    for (auto& info : xmmToSave) cfg.function->frameBuilder.pushXmmCsr(info.reg, info.offset);
+    for (auto& info : xmmToSave)
+        cfg.function->frameBuilder.pushXmmCsr(static_cast<int8_t>(hwIndex(info.reg)), info.offset);
 
     if (regsToSave.empty() && xmmToSave.empty()) return;
 
@@ -1590,19 +1569,19 @@ void RegisterAllocator::emitCalleeSavedPrologueEpilogue(CFG& cfg) {
         // COPY/load *after* every legitimate save. Matches the SSA path's
         // emitCalleeSavedSaveRestore tagging.
         for (auto& info : regsToSave) {
-            Instruction save = Instr::mov_mr(physGpr(x64::RBP), info.offset, physGpr(info.reg));   // GPR source
+            Instruction save = Instr::mov_mr(physGpr(x64::RBP), info.offset, info.reg);   // GPR source
             save.setFlag(FLAG_PROLOGUE_SAVE);
             saveInstrs.push_back(save);
             CFG_DEBUG_PRINT("RegAlloc", "  Prologue: MOV [RBP%+d], %s\n",
-                            info.offset, x64::gprName(info.reg));
+                            info.offset, x64::physRegName(info.reg));
         }
 
         // XMM save: MOVAPS [RBP+offset], xmmN, built by Instr::movaps_mr.
         for (auto& info : xmmToSave) {
-            Instruction save = Instr::movaps_mr(physGpr(x64::RBP), info.offset, physVec(info.reg));
+            Instruction save = Instr::movaps_mr(physGpr(x64::RBP), info.offset, info.reg);
             save.setFlag(FLAG_PROLOGUE_SAVE);
             saveInstrs.push_back(save);
-            CFG_DEBUG_PRINT("RegAlloc", "  Prologue: MOVAPS [RBP%+d], xmm%d\n", info.offset, info.reg);
+            CFG_DEBUG_PRINT("RegAlloc", "  Prologue: MOVAPS [RBP%+d], %s\n", info.offset, x64::physRegName(info.reg));
         }
 
         instrs.insert(instrs.begin() + insertPos, saveInstrs.begin(), saveInstrs.end());
@@ -1624,16 +1603,16 @@ void RegisterAllocator::emitCalleeSavedPrologueEpilogue(CFG& cfg) {
 
                 // XMM restore first (reverse order): MOVAPS xmmN, [RBP+offset]
                 for (auto it = xmmToSave.rbegin(); it != xmmToSave.rend(); ++it) {
-                    restoreInstrs.push_back(Instr::xmm_csr_move(Instr::movaps_rm(physVec(it->reg), physGpr(x64::RBP), it->offset),
+                    restoreInstrs.push_back(Instr::xmm_csr_move(Instr::movaps_rm(it->reg, physGpr(x64::RBP), it->offset),
                                                                 cfg.function->holdsWideVectors()));
-                    CFG_DEBUG_PRINT("RegAlloc", "  Epilogue: MOVAPS xmm%d, [RBP%+d]\n", it->reg, it->offset);
+                    CFG_DEBUG_PRINT("RegAlloc", "  Epilogue: MOVAPS %s, [RBP%+d]\n", x64::physRegName(it->reg), it->offset);
                 }
 
                 // GPR restore (reverse order): MOV_RM reg, [RBP+offset]
                 for (auto it = regsToSave.rbegin(); it != regsToSave.rend(); ++it) {
-                    restoreInstrs.push_back(Instr::mov_rm(physGpr(it->reg), physGpr(x64::RBP), it->offset));   // GPR destination
+                    restoreInstrs.push_back(Instr::mov_rm(it->reg, physGpr(x64::RBP), it->offset));   // GPR destination
                     CFG_DEBUG_PRINT("RegAlloc", "  Epilogue: MOV %s, [RBP%+d]\n",
-                                    x64::gprName(it->reg), it->offset);
+                                    x64::physRegName(it->reg), it->offset);
                 }
 
                 instrs.insert(instrs.begin() + i, restoreInstrs.begin(), restoreInstrs.end());
@@ -1673,12 +1652,12 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
         if (instr.op == Op::COPY && !instr.isRdFP() && instr.size == 8) {
             const LiveInterval* src = gprIntervalOf(instr.rs1);
             const LiveInterval* dst = gprIntervalOf(instr.rd);
-            if (x64::isPhysicalIndex(instr.rd) && src && src->physReg < 0) {
+            if (x64::isPhysicalIndex(instr.rd) && src && src->physReg == NO_REG) {
                 newInstrs.push_back(Instr::mov_rm(instr.rd, physGpr(x64::RBP), src->spillSlot));
                 modified_ = true;
                 continue;
             }
-            if (x64::isPhysicalIndex(instr.rs1) && dst && dst->physReg < 0) {
+            if (x64::isPhysicalIndex(instr.rs1) && dst && dst->physReg == NO_REG) {
                 newInstrs.push_back(Instr::mov_mr(physGpr(x64::RBP), dst->spillSlot, instr.rs1));
                 modified_ = true;
                 continue;
@@ -1699,8 +1678,8 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
         auto rewriteUse = [&](VReg& slot) {
             const LiveInterval* iv = gprIntervalOf(slot);
             if (!iv) return;
-            if (iv->physReg >= 0) {
-                slot = physGpr(iv->physReg);
+            if (iv->physReg != NO_REG) {
+                slot = iv->physReg;
                 modified_ = true;
             } else {
                 reloadsNeeded.push_back({&slot, iv});
@@ -1709,8 +1688,8 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
         // A slot that takes its physical register when allocated and is left alone otherwise.
         auto rewriteIfAllocated = [&](VReg& slot) {
             const LiveInterval* iv = gprIntervalOf(slot);
-            if (iv && iv->physReg >= 0) {
-                slot = physGpr(iv->physReg);
+            if (iv && iv->physReg != NO_REG) {
+                slot = iv->physReg;
                 modified_ = true;
             }
         };
@@ -1759,21 +1738,21 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
 
         // Insert reloads before the instruction
         // Use R10 for first reload, R11 for second if multiple reloads needed
-        int8_t scratchRegs[] = { x64::R10, x64::R11 };
+        const VReg scratchRegs[] = { physGpr(x64::R10), physGpr(x64::R11) };
         size_t reloadIdx = 0;
         for (auto& [regPtr, interval] : reloadsNeeded) {
             // Alternate between scratch registers to avoid clobbering
-            int8_t scratchReg = scratchRegs[reloadIdx % 2];
+            const VReg scratchReg = scratchRegs[reloadIdx % 2];
             reloadIdx++;
 
             // Insert: scratchReg = MOV_RM [RBP + spillSlot]
-            newInstrs.push_back(Instr::mov_rm(physGpr(scratchReg), physGpr(x64::RBP), interval->spillSlot));
+            newInstrs.push_back(Instr::mov_rm(scratchReg, physGpr(x64::RBP), interval->spillSlot));
 
             // Update the operand to use scratch register
-            *regPtr = physGpr(scratchReg);
+            *regPtr = scratchReg;
 
             CFG_DEBUG_REG("RegAlloc", "Reload v%d from [RBP%+d] to %s\n",
-                         static_cast<int>(interval->virtReg.num()), interval->spillSlot, x64::gprName(scratchReg));
+                         static_cast<int>(interval->virtReg.num()), interval->spillSlot, x64::physRegName(scratchReg));
             modified_ = true;
         }
 
@@ -1791,8 +1770,8 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
             auto it = virtToInterval_.find(instr.rd);
             if (it != virtToInterval_.end()) {
                 const LiveInterval& interval = intervals_[it->second];
-                if (interval.physReg >= 0) {
-                    instr.rd = physGpr(interval.physReg);
+                if (interval.physReg != NO_REG) {
+                    instr.rd = interval.physReg;
                     modified_ = true;
                 } else {
                     // Need to spill after - use R11 as scratch for result
@@ -1864,19 +1843,19 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
             if (isEarlyClobberIn(preRewrite.rs1, instr.rs1) ||
                 isEarlyClobberIn(preRewrite.rs2, instr.rs2) ||
                 isEarlyClobberIn(preRewrite.rs3, instr.rs3)) {
-                int8_t borrowed = -1;
-                for (int8_t r : {x64::RAX, x64::RCX, x64::RDX, x64::RBX, x64::RSI, x64::RDI,
-                                 x64::R8, x64::R9, x64::R12, x64::R13, x64::R14, x64::R15}) {
-                    const VReg rv = physGpr(r);
-                    if (rv != instr.rs1 && rv != instr.rs2 && rv != instr.rs3) { borrowed = r; break; }
+                VReg borrowed = NO_REG;
+                for (VReg rv : {physGpr(x64::RAX), physGpr(x64::RCX), physGpr(x64::RDX), physGpr(x64::RBX),
+                                physGpr(x64::RSI), physGpr(x64::RDI), physGpr(x64::R8), physGpr(x64::R9),
+                                physGpr(x64::R12), physGpr(x64::R13), physGpr(x64::R14), physGpr(x64::R15)}) {
+                    if (rv != instr.rs1 && rv != instr.rs2 && rv != instr.rs3) { borrowed = rv; break; }
                 }
                 const int32_t park = spillInterval->spillSlot;
-                newInstrs.push_back(Instr::mov_mr(physGpr(x64::RBP), park, physGpr(borrowed)));
-                instr.rd = physGpr(borrowed);
+                newInstrs.push_back(Instr::mov_mr(physGpr(x64::RBP), park, borrowed));
+                instr.rd = borrowed;
                 newInstrs.push_back(instr);
-                newInstrs.push_back(Instr::mov_rm(physGpr(borrowed), physGpr(x64::RBP), park));
+                newInstrs.push_back(Instr::mov_rm(borrowed, physGpr(x64::RBP), park));
                 CFG_DEBUG_REG("RegAlloc", "Early-clobber rd v%d: borrowed %s, parked at [RBP%+d]\n",
-                              static_cast<int>(spillInterval->virtReg.num()), x64::gprName(borrowed), park);
+                              static_cast<int>(spillInterval->virtReg.num()), x64::physRegName(borrowed), park);
                 modified_ = true;
                 continue;
             }
@@ -1892,7 +1871,7 @@ void RegisterAllocator::rewriteBlock(CFGBlock* block) {
             newInstrs.push_back(Instr::mov_mr(physGpr(x64::RBP), spillInterval->spillSlot, physGpr(x64::R11)));
 
             CFG_DEBUG_REG("RegAlloc", "Spill v%d from %s to [RBP%+d]\n",
-                         static_cast<int>(spillInterval->virtReg.num()), x64::gprName(x64::R11),
+                         static_cast<int>(spillInterval->virtReg.num()), x64::physRegName(physGpr(x64::R11)),
                          spillInterval->spillSlot);
         }
     }
@@ -1938,8 +1917,7 @@ void RegisterAllocator::buildXmmIntervals(CFG& /*cfg*/) {
             if (instr.op == Op::ASM_BLOCK && func_) {
                 PhysRegSet reserved = InstrAccess::asmWrittenRegs(instr, *func_);
                 if (const AsmBlockPayload* pl = func_->asmPayloadOf(instr)) reserved |= pl->pinned();
-                for (size_t r = 0; r < x64::NUM_XMM_REGS; ++r)
-                    if (reserved.contains(physVec(static_cast<int>(r)))) xmmPhysDefPoints_[r].push_back(globalIdx);
+                reserved.onlyFile(RegCls::Vec).forEach([&](VReg r) { physDefPoints_[r.num()].push_back(globalIdx); });
             }
 
             globalIdx++;
@@ -1972,45 +1950,28 @@ void RegisterAllocator::updateXmmInterval(VReg virtReg, size_t instrIdx, bool is
     }
 }
 
-// Check if an XMM register is callee-saved (non-volatile on Windows x64: XMM6-XMM15)
-bool RegisterAllocator::isXmmCalleeSaved(int8_t reg) {
-    for (size_t i = 0; i < x64::NUM_XMM_CALLEE_SAVED; ++i) {
-        if (x64::XMM_CALLEE_SAVED[i] == reg) return true;
-    }
-    return false;
-}
-
-// Try to allocate a callee-saved XMM register, minus any scratch: the ABI's own list
-// (Win64 XMM6-XMM15; none on SysV, so a value live across a call spills there). A fixed
-// XMM6-and-up scan would hand a value live across a call, on SysV, a register every
-// callee may clobber.
-int8_t RegisterAllocator::tryAllocXmmCalleeSaved() {
+// Try to allocate a callee-saved XMM register: the ABI's own list (Win64 XMM6-XMM15; none
+// on SysV, so a value live across a call spills there). A fixed XMM6-and-up scan would hand
+// a value live across a call, on SysV, a register every callee may clobber. The scratch
+// registers are never free (allocated_ holds them from the start).
+VReg RegisterAllocator::tryAllocXmmCalleeSaved() {
     for (size_t k = 0; k < x64::NUM_XMM_CALLEE_SAVED; ++k) {
-        const int8_t r = x64::XMM_CALLEE_SAVED[k];
-        if (x64::isXmmScratch(r)) continue;
-        if (!xmmAllocated_[r]) {
-            return r;
-        }
+        const VReg r = physVec(x64::XMM_CALLEE_SAVED[k]);
+        if (!allocated_.contains(r)) return r;
     }
-    return -1;
+    return NO_REG;
 }
 
-// Try to allocate any XMM register (prefer XMM4-15 minus scratch, fall back to XMM0-3)
-int8_t RegisterAllocator::tryAllocXmmAny() {
-    // Prefer XMM4 and up for locals (avoid param regs)
-    for (int8_t r = 4; r < static_cast<int8_t>(x64::NUM_XMM_REGS); ++r) {
-        if (x64::isXmmScratch(r)) continue;
-        if (!xmmAllocated_[r]) {
-            return r;
-        }
+// Try to allocate any XMM register a VEX encoding can name: XMM4-15 first (avoiding the
+// parameter registers), then XMM0-3. The scratch registers are never free.
+VReg RegisterAllocator::tryAllocXmmAny() {
+    for (int hw = 4; hw < static_cast<int>(x64::NUM_XMM_REGS); ++hw) {
+        if (!allocated_.contains(physVec(hw))) return physVec(hw);
     }
-    // Fall back to XMM0-3
-    for (int8_t r = 0; r < 4; ++r) {
-        if (!xmmAllocated_[r]) {
-            return r;
-        }
+    for (int hw = 0; hw < 4; ++hw) {
+        if (!allocated_.contains(physVec(hw))) return physVec(hw);
     }
-    return -1;
+    return NO_REG;
 }
 
 void RegisterAllocator::linearScanXmm() {
@@ -2038,10 +1999,8 @@ void RegisterAllocator::linearScanXmm() {
             std::remove_if(active.begin(), active.end(),
                 [&](size_t idx) {
                     if (xmmIntervals_[idx].end < interval.start) {
-                        int8_t reg = xmmIntervals_[idx].physReg;
-                        if (reg >= 0 && reg < 16) {
-                            xmmAllocated_[reg] = false;
-                        }
+                        const VReg reg = xmmIntervals_[idx].physReg;
+                        if (reg != NO_REG) allocated_.remove(reg);
                         return true;
                     }
                     return false;
@@ -2049,37 +2008,35 @@ void RegisterAllocator::linearScanXmm() {
             active.end());
 
         // Allocate XMM register with call-crossing awareness
-        // XMM14-15 are reserved as scratch for spill/reload
+        // XMM_SCRATCH1/2 are reserved for spill/reload
         auto pick = [&]() { return interval.crossesCall ? tryAllocXmmCalleeSaved() : tryAllocXmmAny(); };
-        int8_t reg = pick();
+        VReg reg = pick();
         // A register an instruction inside the interval writes (an #asm block's clobber or
         // pin) cannot hold it: retry past each, the GPR scan's refusal rule.
-        std::vector<int8_t> blocked;
-        while (reg >= 0 && isXmmClobberedInside(reg, interval)) {
-            CFG_DEBUG_PRINT("RegAlloc", "  XMM v%d: refuse xmm%d -- overwritten inside the interval\n",
-                            static_cast<int>(interval.virtReg.num()), reg);
-            xmmAllocated_[reg] = true;
-            blocked.push_back(reg);
+        PhysRegSet blocked;
+        while (reg != NO_REG && isClobberedInside(reg, interval)) {
+            CFG_DEBUG_PRINT("RegAlloc", "  XMM v%d: refuse %s -- overwritten inside the interval\n",
+                            static_cast<int>(interval.virtReg.num()), x64::physRegName(reg));
+            allocated_.add(reg);
+            blocked.add(reg);
             reg = pick();
         }
-        for (int8_t b : blocked) xmmAllocated_[b] = false;
+        allocated_ -= blocked;
 
-        if (reg < 0) {
+        if (reg == NO_REG) {
             spillXmmInterval(interval);
             continue;
         }
 
         interval.physReg = reg;
-        xmmAllocated_[reg] = true;
+        allocated_.add(reg);
         active.push_back(i);
 
         // Track callee-saved XMM registers for save/restore in prologue/epilogue
-        if (isXmmCalleeSaved(reg)) {
-            usedXmmCalleeSaved_.insert(reg);
-        }
+        noteIfCalleeSaved(reg);
 
-        CFG_DEBUG_PRINT("RegAlloc", "XMM v%d -> xmm%d%s\n", static_cast<int>(interval.virtReg.num()), reg,
-                       interval.crossesCall ? " (crosses call, callee-saved)" : "");
+        CFG_DEBUG_PRINT("RegAlloc", "XMM v%d -> %s%s\n", static_cast<int>(interval.virtReg.num()),
+                       x64::physRegName(reg), interval.crossesCall ? " (crosses call, callee-saved)" : "");
         modified_ = true;
     }
 }
@@ -2093,20 +2050,12 @@ void RegisterAllocator::rewriteXmmInstructions(CFG& cfg) {
     }
 }
 
-// Resolve an XMM register: returns {physReg, spillSlot}.
-// physReg >= 0 means allocated; physReg < 0 means spilled (use spillSlot).
-std::pair<int8_t, int32_t> RegisterAllocator::resolveXmm(VReg reg) {
-    if (!InstrAccess::isXmmVirtual(reg, func_))
-        return {static_cast<int8_t>(reg.num()), 0};
+std::pair<VReg, int32_t> RegisterAllocator::resolveXmm(VReg reg) {
+    if (!InstrAccess::isXmmVirtual(reg, func_)) return {reg, 0};
     auto it = xmmVirtToInterval_.find(reg);
-    if (it == xmmVirtToInterval_.end())
-        return {static_cast<int8_t>(reg.num()), 0};
+    if (it == xmmVirtToInterval_.end()) return {reg, 0};
     const LiveInterval& interval = xmmIntervals_[it->second];
     return {interval.physReg, interval.spillSlot};
-}
-
-bool RegisterAllocator::hasXmmInterval(VReg reg) const {
-    return xmmVirtToInterval_.count(reg) != 0;
 }
 
 void RegisterAllocator::rewriteXmmBlock(CFGBlock* block) {
@@ -2115,53 +2064,55 @@ void RegisterAllocator::rewriteXmmBlock(CFGBlock* block) {
     newInstrs.reserve(instrs.size() * 2);
 
     // Emit XMM reload: scratchXmm = [RBP + spillSlot]
-    auto emitXmmReload = [&](int8_t scratchXmm, int32_t spillSlot) {
+    auto emitXmmReload = [&](VReg scratchXmm, int32_t spillSlot) {
         // Instr::movsd_rm, as the spill below: its op fixes rd as XMM.
-        newInstrs.push_back(Instr::movsd_rm(physVec(scratchXmm), physGpr(x64::RBP), spillSlot));
-        CFG_DEBUG_REG("RegAlloc", "XMM Reload from [RBP%+d] to xmm%d\n",
-                     spillSlot, scratchXmm);
+        newInstrs.push_back(Instr::movsd_rm(scratchXmm, physGpr(x64::RBP), spillSlot));
+        CFG_DEBUG_REG("RegAlloc", "XMM Reload from [RBP%+d] to %s\n",
+                     spillSlot, x64::physRegName(scratchXmm));
     };
 
     // Emit XMM spill: [RBP + spillSlot] = scratchXmm
-    auto emitXmmSpill = [&](int32_t spillSlot, int8_t scratchXmm) {
+    auto emitXmmSpill = [&](int32_t spillSlot, VReg scratchXmm) {
         // Instr::movsd_mr, not the four fields by hand: its op fixes rs1 as XMM.
-        newInstrs.push_back(Instr::movsd_mr(physGpr(x64::RBP), spillSlot, physVec(scratchXmm)));
-        CFG_DEBUG_REG("RegAlloc", "XMM Spill from xmm%d to [RBP%+d]\n",
-                     scratchXmm, spillSlot);
+        newInstrs.push_back(Instr::movsd_mr(physGpr(x64::RBP), spillSlot, scratchXmm));
+        CFG_DEBUG_REG("RegAlloc", "XMM Spill from %s to [RBP%+d]\n",
+                     x64::physRegName(scratchXmm), spillSlot);
     };
 
     // Resolve an XMM use operand: rewrite to physical or insert reload
     // Returns the register to use in the instruction: an operand that is not an XMM
     // virtual (a GPR address, an already physical register, NO_REG) passes through as it is.
-    auto resolveXmmUse = [&](VReg reg, int8_t scratch) -> VReg {
+    auto resolveXmmUse = [&](VReg reg, VReg scratch) -> VReg {
         if (!InstrAccess::isXmmVirtual(reg, func_))
             return reg;
         auto [physReg, spillSlot] = resolveXmm(reg);
-        if (physReg >= 0) {
+        if (physReg != NO_REG) {
             modified_ = true;
-            return hasXmmInterval(reg) ? physVec(physReg) : reg;
+            return physReg;
         }
         // Spilled: reload into scratch
         emitXmmReload(scratch, spillSlot);
         modified_ = true;
-        return physVec(scratch);
+        return scratch;
     };
 
     // Resolve an XMM def operand: rewrite to physical or scratch (caller stores after)
     // Returns {regToUse, needsSpill, spillSlot}
     struct DefResult { VReg reg; bool needsSpill; int32_t spillSlot; };
-    auto resolveXmmDef = [&](VReg reg, int8_t scratch) -> DefResult {
+    auto resolveXmmDef = [&](VReg reg, VReg scratch) -> DefResult {
         if (!InstrAccess::isXmmVirtual(reg, func_))
             return {reg, false, 0};
         auto [physReg, spillSlot] = resolveXmm(reg);
-        if (physReg >= 0) {
+        if (physReg != NO_REG) {
             modified_ = true;
-            return {hasXmmInterval(reg) ? physVec(physReg) : reg, false, 0};
+            return {physReg, false, 0};
         }
         // Spilled: write to scratch, caller will store
         modified_ = true;
-        return {physVec(scratch), true, spillSlot};
+        return {scratch, true, spillSlot};
     };
+    const VReg scratch1 = physVec(x64::XMM_SCRATCH1);
+    const VReg scratch2 = physVec(x64::XMM_SCRATCH2);
 
     for (size_t i = 0; i < instrs.size(); ++i) {
         Instruction instr = instrs[i];  // Copy so we can modify
@@ -2193,7 +2144,7 @@ void RegisterAllocator::rewriteXmmBlock(CFGBlock* block) {
         // spilled, the multiplicand rs3 is read from its spill slot by the memory form.
         if (useMask & 0b100) {
             auto spilled = [&](VReg r) {
-                return InstrAccess::isXmmVirtual(r, func_) && resolveXmm(r).first < 0;
+                return InstrAccess::isXmmVirtual(r, func_) && resolveXmm(r).first == NO_REG;
             };
             if (spilled(instr.rs1) && spilled(instr.rs2) && spilled(instr.rs3)) {
                 Op memOp;
@@ -2211,31 +2162,31 @@ void RegisterAllocator::rewriteXmmBlock(CFGBlock* block) {
                 const int32_t multSlot = resolveXmm(instr.rs3).second;
                 opshape::requireXmmRdRs1(memOp, "legacy XMM rewrite");
                 Instruction f{memOp};   // 231: rd = rs1 * [m] +/- rd, rd holding the addend
-                f.rd = resolveXmmUse(instr.rs1, x64::XMM_SCRATCH1);
-                f.rs1 = resolveXmmUse(instr.rs2, x64::XMM_SCRATCH2);
-                adoptLoadOperand(f, Instr::movsd_rm(physVec(x64::XMM_SCRATCH2), physGpr(x64::RBP), multSlot));
+                f.rd = resolveXmmUse(instr.rs1, scratch1);
+                f.rs1 = resolveXmmUse(instr.rs2, scratch2);
+                adoptLoadOperand(f, Instr::movsd_rm(scratch2, physGpr(x64::RBP), multSlot));
                 f.size = 8;
                 newInstrs.push_back(f);
-                const DefResult def = resolveXmmDef(instr.rd, x64::XMM_SCRATCH1);
-                if (def.needsSpill) emitXmmSpill(def.spillSlot, x64::XMM_SCRATCH1);
-                else newInstrs.push_back(Instr::movsd_rr(def.reg, physVec(x64::XMM_SCRATCH1)));
+                const DefResult def = resolveXmmDef(instr.rd, scratch1);
+                if (def.needsSpill) emitXmmSpill(def.spillSlot, scratch1);
+                else newInstrs.push_back(Instr::movsd_rr(def.reg, scratch1));
                 continue;
             }
-            int8_t nextScratch = x64::XMM_SCRATCH1;
-            int8_t sharedScratch = -1;
+            VReg nextScratch = scratch1;
+            VReg sharedScratch = NO_REG;
             for (VReg* r : {&instr.rs1, &instr.rs2, &instr.rs3}) {
                 const bool s = spilled(*r);
-                *r = resolveXmmUse(*r, s ? nextScratch : x64::XMM_SCRATCH1);
+                *r = resolveXmmUse(*r, s ? nextScratch : scratch1);
                 if (s) {
-                    if (sharedScratch < 0) sharedScratch = nextScratch;
-                    nextScratch = x64::XMM_SCRATCH2;
+                    if (sharedScratch == NO_REG) sharedScratch = nextScratch;
+                    nextScratch = scratch2;
                 }
             }
             const DefResult def =
-                resolveXmmDef(instr.rd, sharedScratch >= 0 ? sharedScratch : x64::XMM_SCRATCH1);
+                resolveXmmDef(instr.rd, sharedScratch != NO_REG ? sharedScratch : scratch1);
             instr.rd = def.reg;
             newInstrs.push_back(instr);
-            if (def.needsSpill) emitXmmSpill(def.spillSlot, static_cast<int8_t>(hwIndex(def.reg)));
+            if (def.needsSpill) emitXmmSpill(def.spillSlot, def.reg);
             continue;
         }
 
@@ -2246,20 +2197,20 @@ void RegisterAllocator::rewriteXmmBlock(CFGBlock* block) {
         // conversion makes of it anyway (`op rd, rs2`), so rs2 alone needs SCRATCH2.
         const bool bothUsesSpilled =
             hasXmmDef && (useMask & 0b01) && (useMask & 0b10) &&
-            InstrAccess::isXmmVirtual(instr.rs1, func_) && resolveXmm(instr.rs1).first < 0 &&
-            InstrAccess::isXmmVirtual(instr.rs2, func_) && resolveXmm(instr.rs2).first < 0;
+            InstrAccess::isXmmVirtual(instr.rs1, func_) && resolveXmm(instr.rs1).first == NO_REG &&
+            InstrAccess::isXmmVirtual(instr.rs2, func_) && resolveXmm(instr.rs2).first == NO_REG;
 
         if (useMask & 0b01) {
             instr.rs1 = resolveXmmUse(instr.rs1,
-                hasXmmDef && !bothUsesSpilled ? x64::XMM_SCRATCH2 : x64::XMM_SCRATCH1);
+                hasXmmDef && !bothUsesSpilled ? scratch2 : scratch1);
         }
         if (useMask & 0b10) {
-            instr.rs2 = resolveXmmUse(instr.rs2, x64::XMM_SCRATCH2);
+            instr.rs2 = resolveXmmUse(instr.rs2, scratch2);
         }
         if (hasXmmDef) {
             // getXmmDef only returns rd (FP stores classify rd as a use, so it
             // returns NO_REG there) -- rewrite rd as the XMM def.
-            auto def = resolveXmmDef(instr.rd, x64::XMM_SCRATCH1);
+            auto def = resolveXmmDef(instr.rd, scratch1);
             instr.rd = def.reg;
             spillRd = def.needsSpill;
             rdSpillSlot = def.spillSlot;
@@ -2270,7 +2221,7 @@ void RegisterAllocator::rewriteXmmBlock(CFGBlock* block) {
 
         // Insert spill after if rd was spilled
         if (spillRd) {
-            emitXmmSpill(rdSpillSlot, x64::XMM_SCRATCH1);
+            emitXmmSpill(rdSpillSlot, scratch1);
         }
     }
 
