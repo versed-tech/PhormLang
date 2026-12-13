@@ -147,6 +147,9 @@ typedef long long GLsizeiptr;
 #define GL_DEPTH24_STENCIL8 0x88F0
 #define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+/* multisampling (gl3d's MSAA target): the sample limit, and which framebuffer is bound */
+#define GL_MAX_SAMPLES 0x8D57
+#define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
 
 /* ---- strings and errors ---- */
 #define GL_NO_ERROR 0
@@ -255,6 +258,7 @@ typedef void (APIENTRYP PFNGLDELETEFRAMEBUFFERSPROC)(GLsizei n, const GLuint* fr
 typedef void (APIENTRYP PFNGLGENRENDERBUFFERSPROC)(GLsizei n, GLuint* renderbuffers);
 typedef void (APIENTRYP PFNGLBINDRENDERBUFFERPROC)(GLenum target, GLuint renderbuffer);
 typedef void (APIENTRYP PFNGLRENDERBUFFERSTORAGEPROC)(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
+typedef void (APIENTRYP PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
 typedef void (APIENTRYP PFNGLFRAMEBUFFERRENDERBUFFERPROC)(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
 typedef void (APIENTRYP PFNGLDELETERENDERBUFFERSPROC)(GLsizei n, const GLuint* renderbuffers);
 typedef void (APIENTRYP PFNGLBLITFRAMEBUFFERPROC)(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
@@ -336,6 +340,7 @@ GLAPI PFNGLDELETEFRAMEBUFFERSPROC glad_glDeleteFramebuffers;
 GLAPI PFNGLGENRENDERBUFFERSPROC glad_glGenRenderbuffers;
 GLAPI PFNGLBINDRENDERBUFFERPROC glad_glBindRenderbuffer;
 GLAPI PFNGLRENDERBUFFERSTORAGEPROC glad_glRenderbufferStorage;
+GLAPI PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC glad_glRenderbufferStorageMultisample;
 GLAPI PFNGLFRAMEBUFFERRENDERBUFFERPROC glad_glFramebufferRenderbuffer;
 GLAPI PFNGLDELETERENDERBUFFERSPROC glad_glDeleteRenderbuffers;
 GLAPI PFNGLBLITFRAMEBUFFERPROC glad_glBlitFramebuffer;
@@ -417,6 +422,7 @@ GLAPI PFNGLBLITFRAMEBUFFERPROC glad_glBlitFramebuffer;
 #define glGenRenderbuffers glad_glGenRenderbuffers
 #define glBindRenderbuffer glad_glBindRenderbuffer
 #define glRenderbufferStorage glad_glRenderbufferStorage
+#define glRenderbufferStorageMultisample glad_glRenderbufferStorageMultisample
 #define glFramebufferRenderbuffer glad_glFramebufferRenderbuffer
 #define glDeleteRenderbuffers glad_glDeleteRenderbuffers
 #define glBlitFramebuffer glad_glBlitFramebuffer

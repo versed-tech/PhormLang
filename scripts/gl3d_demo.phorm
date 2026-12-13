@@ -106,17 +106,18 @@ function main(int argc, char** argv) -> int {
         return 1;
     }
     s.font =@ &labelFont;
+    // 4x multisampling: the 3D view paints the background itself, so no clear().
+    s.samples = 4;
+    s.background = rgba(0x1B1F27FF);
 
     Mesh3D box = mesh_box();
     Mesh3D ball = mesh_sphere(48, 24);
     Mesh3D cap = mesh_capsule(0.18f, 0.3f, 32, 16);
     Mesh3D cyl = mesh_cylinder(24);
     Orbit orb = Orbit(vec3f(0.0, 0.0, 0.8), 6.0f);
-    Color background = rgba(0x1B1F27FF);
 
     if (len(shot) > 0) {
         viewport(0, 0, w.width, w.height);
-        clear(background);
         draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, 1.3);
         font_draw(&w, &hudFont, "gl3d demo", 12.0f, 24.0f, rgba(0xE8ECF2FF));
         glFinish();
@@ -138,7 +139,6 @@ function main(int argc, char** argv) -> int {
         if (dt > 0.0f) { fpsAvg = fpsAvg * 0.95f + (1.0f / dt) * 0.05f; }
         orbit_update(&orb, &w);
         viewport(0, 0, w.width, w.height);
-        clear(background);
         draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, t);
         font_draw(&w, &hudFont, `gl3d demo   {int(fpsAvg)} fps   left drag: turn   right drag: pan   wheel: zoom`,
                   12.0f, 24.0f, rgba(0xE8ECF2FF));

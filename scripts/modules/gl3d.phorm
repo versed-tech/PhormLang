@@ -413,7 +413,25 @@ export struct Label3D {
 // depth testing, after the scene: a contact normal inside a body stays visible.
 // begin_3d clears it. `font` is what label3d's text is drawn with; it must be set
 // (and outlive the frame) before a label is queued.
+//
+// `samples` > 0 turns on multisampling: the scene renders into the scene's own
+// multisample target (sized to the surface, made on first use) and end_3d resolves
+// it into the surface that was current at begin_3d -- the window or a render_to
+// target. With it on, the 3D view PAINTS the surface, cleared to `background`,
+// rather than drawing over what was there; 2D drawn after end_3d still lands on
+// top. The count asked for is capped at the driver's GL_MAX_SAMPLES;
+// `samplesUsed` says what the target has. 0 (the default) draws straight into the
+// surface, over its existing contents.
 export struct Scene3D {
+    int samples;
+    int samplesUsed;
+    Color background;
+    u32 msFbo;
+    u32 msColour;
+    u32 msDepth;
+    int msW;
+    int msH;
+    u32 resolveTo;
     Shader lit;
     Shader line;
     u32 lineVao;
@@ -435,6 +453,45 @@ export struct Scene3D {
 destructor Scene3D {
     if (this.lineVbo != 0) { glDeleteBuffers(1, &this.lineVbo); this.lineVbo = 0; }
     if (this.lineVao != 0) { glDeleteVertexArrays(1, &this.lineVao); this.lineVao = 0; }
+    _g3_drop_msaa(this);
+}
+
+function _g3_drop_msaa(Scene3D* s) -> void {
+    if (s.msFbo != 0) { glDeleteFramebuffers(1, &s.msFbo); s.msFbo = 0; }
+    if (s.msColour != 0) { glDeleteRenderbuffers(1, &s.msColour); s.msColour = 0; }
+    if (s.msDepth != 0) { glDeleteRenderbuffers(1, &s.msDepth); s.msDepth = 0; }
+    s.msW = 0;
+    s.msH = 0;
+    s.samplesUsed = 0;
+}
+
+// The multisample target at this size and sample count, (re)made when either
+// changes. An incomplete target is a driver refusing what GL 3.3 requires, so it
+// stops the program rather than drawing nothing.
+function _g3_msaa_target(Scene3D* s, int width, int height) -> void {
+    int maxSamples = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+    int want = s.samples < maxSamples ? s.samples : maxSamples;
+    if (s.msFbo != 0 && s.msW == width && s.msH == height && s.samplesUsed == want) { return; }
+    _g3_drop_msaa(s);
+    glGenRenderbuffers(1, &s.msColour);
+    glBindRenderbuffer(GL_RENDERBUFFER, s.msColour);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, want, GL_RGBA8, width, height);
+    glGenRenderbuffers(1, &s.msDepth);
+    glBindRenderbuffer(GL_RENDERBUFFER, s.msDepth);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, want, GL_DEPTH24_STENCIL8, width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glGenFramebuffers(1, &s.msFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s.msFbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s.msColour);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s.msDepth);
+    u32 status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != u32(GL_FRAMEBUFFER_COMPLETE)) {
+        panic(`gl3d: the {want}x multisample target ({width} x {height}) is incomplete: status {status}`);
+    }
+    s.msW = width;
+    s.msH = height;
+    s.samplesUsed = want;
 }
 
 // Needs a current GL context (an open Window).
@@ -481,6 +538,15 @@ export function begin_3d(Window* w, Scene3D* s, const Camera3D* c) -> void {
     clear(s.linesTop);
     clear(s.labels);
     s.onTop = false;
+    if (s.samples > 0) {
+        int current = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &current);
+        s.resolveTo = current;
+        _g3_msaa_target(s, w.surfaceW, w.surfaceH);
+        glBindFramebuffer(GL_FRAMEBUFFER, s.msFbo);
+        glClearColor(s.background.r, s.background.g, s.background.b, s.background.a);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
     glViewport(0, 0, w.surfaceW, w.surfaceH);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
@@ -631,6 +697,13 @@ export function end_3d(Window* w, Scene3D* s) -> void {
     glDisable(GL_DEPTH_TEST);
     _g3_flush_lines(s, &s.linesTop);
     glDisable(GL_CULL_FACE);
+    if (s.samples > 0) {
+        // Resolve into the surface begin_3d found bound, and draw on there again.
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, s.msFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.resolveTo);
+        glBlitFramebuffer(0, 0, s.msW, s.msH, 0, 0, s.msW, s.msH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, s.resolveTo);
+    }
     glViewport(0, 0, w.surfaceW, w.surfaceH);
     for 0..len(s.labels) : i {
         bool front = false;

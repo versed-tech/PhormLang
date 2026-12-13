@@ -235,6 +235,9 @@ export function load_bindings(BindGetProc get_proc) -> bool {
     _addr =@ get_proc("glRenderbufferStorage");
     if (_addr ==@ null) { ok = false; }
     glRenderbufferStorage = PFNGLRENDERBUFFERSTORAGEPROC(_addr);
+    _addr =@ get_proc("glRenderbufferStorageMultisample");
+    if (_addr ==@ null) { ok = false; }
+    glRenderbufferStorageMultisample = PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC(_addr);
     _addr =@ get_proc("glFramebufferRenderbuffer");
     if (_addr ==@ null) { ok = false; }
     glFramebufferRenderbuffer = PFNGLFRAMEBUFFERRENDERBUFFERPROC(_addr);

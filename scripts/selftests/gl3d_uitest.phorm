@@ -45,6 +45,18 @@ function count_lit(Window* w, int x0, int x1, int y0, int y1) -> int {
     return n;
 }
 
+// How many pixels of rows [y0, y1) are partly red: neither background nor red.
+function count_partial(Window* w, int y0, int y1) -> int {
+    int n = 0;
+    for y0..y1 : y {
+        for 0..W : x {
+            float r = w.pixel(x, y).r;
+            if (r > 0.08f && r < 0.92f) { n += 1; }
+        }
+    }
+    return n;
+}
+
 function flat(Scene3D* s) -> void {
     s.ambient = 1.0f;    // colour = base, whatever the light
     s.specular = 0.0f;
@@ -58,7 +70,7 @@ function main() -> int {
         return 0;
     }
     Window w = move(wr.ok);
-    expect_checks(22);
+    expect_checks(24);
     GlResult<Scene3D> sr = scene3d();
     fails += ok("the lit and line programs compile", sr.tag == GlResult<Scene3D>::ok);
     if (sr.tag == GlResult<Scene3D>::error) {
@@ -273,6 +285,45 @@ function main() -> int {
     // capital Ms leaves no column of their box unlit for long: count lit pixels.
     fails += ok("label3d: text above the anchor's baseline, nothing below it",
                 count_lit(&w, 74, 110, 104, 116) > 40 && count_lit(&w, 74, 110, 125, 140) == 0);
+
+    // ---- multisampling: blended edge pixels, the background painted, 2D on top ----
+    // A plane turned 30 degrees about z crosses the middle rows at two slanted edges.
+    // Drawn straight into the surface no pixel there is a blend; resolved from a
+    // 4x target the edge pixels are partly covered, so partly red.
+    flat(&s);
+    mat4f slanted = mat4_pose(vec3f(0.0, 0.0, 0.0), quat_from_axis_angle(vec3f(0.0, 0.0, 1.0), 0.5236f),
+                              vec3f(0.6, 0.6, 0.6));
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    draw_mesh(&s, &quad, slanted, red);
+    end_3d(&w, &s);
+    glFinish();
+    int blendsOff = count_partial(&w, H / 2 - 5, H / 2 + 6);
+    s.samples = 4;
+    s.background = bg;
+    begin_3d(&w, &s, &ortho);
+    draw_mesh(&s, &quad, slanted, red);
+    end_3d(&w, &s);
+    glFinish();
+    int blendsOn = count_partial(&w, H / 2 - 5, H / 2 + 6);
+    // Each slanted edge crosses 11 rows; most crossings leave a partly covered pixel
+    // (15 of the 22 measured under llvmpipe).
+    bool blended = s.samplesUsed > 1 && blendsOff == 0 && blendsOn >= 11;
+    if (!blended) {
+        print(`  msaa: samplesUsed {s.samplesUsed}, blended pixels in 11 rows: off {blendsOff}, on {blendsOn}`);
+    }
+    fails += ok("msaa: no blended edge pixel without it, the slanted edges blended with 4x", blended);
+    Color navy = rgba(0x000080FF);
+    s.background = navy;
+    clear(red);                          // overwritten: the MSAA view paints the surface
+    begin_3d(&w, &s, &ortho);
+    draw_mesh(&s, &quad, slanted, red);
+    end_3d(&w, &s);
+    draw_rect(&w, Rect(10.0, 10.0, 20.0, 20.0), green);
+    glFinish();
+    fails += ok("msaa: the view paints its background, and 2D after end_3d lands on top",
+                same(w.pixel(5, H - 5), navy) && same(w.pixel(20, 20), green) && same(w.pixel(W / 2, H / 2), red));
+    s.samples = 0;
 
     // ---- the orbit camera: yaw 0, pitch 0 looks from +x at the target ----
     Orbit orb = Orbit(vec3f(1.0, 2.0, 3.0), 4.0f);
