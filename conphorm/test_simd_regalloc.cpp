@@ -506,7 +506,7 @@ TEST_CASE("FpPoolLoads: a pool-loaded constant computes exactly", "[fpfold][rega
 // rounds to 1, so `- 1` reads -e^2 fused and 0 unfused. Returns the failure count.
 TEST_CASE("FpContract: register and constant-operand FMA forms round once",
           "[fpfold][ffp][exec]") {
-    if (!kSsaRegalloc.asBool() || !kFpContract.asBool()) {
+    if (!testUsesSsaRegalloc() || !kFpContract.asBool()) {
         SUCCEED("contraction runs in the SSA pipeline, under fp-contract");
         return;
     }
@@ -565,7 +565,7 @@ TEST_CASE("FpContract: a negated fma addend becomes one fused multiply-subtract"
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     for (const char* name : {"fms_d@", "fms_f@"}) {
         const std::string fn = functionAsm(all, name);
         INFO(fn);
@@ -611,7 +611,7 @@ TEST_CASE("FpContract: an accumulator carried through memory keeps its multiply 
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool() || !kFpContract.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !kFpContract.asBool()) return;
     const std::string fn = functionAsm(all, "gemv2@");
     INFO(fn);
     CHECK(countOf(fn, "vfmadd") == 0);
@@ -650,7 +650,7 @@ TEST_CASE("FpContract: a widened loop's negated fma addend becomes one packed mu
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     for (const char* name : {"l_f@", "l_d@"}) {
         const std::string fn = functionAsm(all, name);
         INFO(fn);
@@ -689,7 +689,7 @@ TEST_CASE("FpContract: a negated multiplicand of a constant is the constant nega
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     for (const char* name : {"nm_d@", "nm_f@", "l_d@"}) {
         const std::string fn = functionAsm(all, name);
         INFO(fn);
@@ -702,7 +702,7 @@ TEST_CASE("FpContract: a negated multiplicand of a constant is the constant nega
 // widened loop against its scalar function.
 TEST_CASE("FpContract: c - a*b is one fused negated multiply-add",
           "[fpfold][ffp][exec]") {
-    if (!kSsaRegalloc.asBool() || !kFpContract.asBool()) {
+    if (!testUsesSsaRegalloc() || !kFpContract.asBool()) {
         SUCCEED("contraction runs in the SSA pipeline, under fp-contract");
         return;
     }
@@ -728,7 +728,7 @@ TEST_CASE("FpContract: c - a*b is one fused negated multiply-add",
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     for (const char* name : {"sm_d@", "sm_f@", "l_d@"}) {
         const std::string fn = functionAsm(all, name);
         INFO(fn);
@@ -806,7 +806,7 @@ TEST_CASE("CopyProp: a scalar FP op reads a still-live source, not its copy",
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     const std::string fn = functionAsm(all, "two_sum_err@");
     INFO(fn);
     CHECK(countOf(fn, "movaps xmm") + countOf(fn, "movapd xmm") + countOf(fn, "vmovaps xmm") +
@@ -847,7 +847,7 @@ TEST_CASE("RematHoist: a loop with a call still hoists table addresses that fit 
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     const std::string fn = functionAsm(all, "lookups@");
     INFO(fn);
     // The hot loop is the innermost back-edge span holding the first body, whatever the
@@ -884,7 +884,7 @@ TEST_CASE("RematHoist: a loop with a call still hoists table addresses that fit 
 // oracle as above; returns the failure count.
 TEST_CASE("FpContract: a load folds into the FMA's memory operand",
           "[fpfold][ffp][exec]") {
-    if (!kSsaRegalloc.asBool() || !kFpContract.asBool()) {
+    if (!testUsesSsaRegalloc() || !kFpContract.asBool()) {
         SUCCEED("contraction runs in the SSA pipeline, under fp-contract");
         return;
     }
@@ -1014,7 +1014,7 @@ TEST_CASE("FpContract: a zmm FMA folds its load", "[fpfold][ffp][exec][loopvec][
 // gets the fused value; returns the failure count.
 TEST_CASE("FpContract: a map loop fuses the same in every lane, packed or scalar",
           "[fpfold][ffp][exec][loopvec]") {
-    if (!kSsaRegalloc.asBool() || !kFpContract.asBool()) {
+    if (!testUsesSsaRegalloc() || !kFpContract.asBool()) {
         SUCCEED("contraction runs in the SSA pipeline, under fp-contract");
         return;
     }
@@ -1059,7 +1059,7 @@ TEST_CASE("FpContract: a map loop fuses the same in every lane, packed or scalar
 // and an odd trip ends there.
 TEST_CASE("FpContract: a loop-carried accumulator chain stays unfused",
           "[fpfold][ffp][exec]") {
-    if (!kSsaRegalloc.asBool() || !kFpContract.asBool()) {
+    if (!testUsesSsaRegalloc() || !kFpContract.asBool()) {
         SUCCEED("contraction runs in the SSA pipeline, under fp-contract");
         return;
     }
@@ -1085,7 +1085,7 @@ TEST_CASE("FpContract: a loop-carried accumulator chain stays unfused",
 // 1); fused it would be -e^2.
 TEST_CASE("FpContract: a product with a reader that cannot fuse stays unfused for all",
           "[fpfold][ffp][exec]") {
-    if (!kSsaRegalloc.asBool() || !kFpContract.asBool()) {
+    if (!testUsesSsaRegalloc() || !kFpContract.asBool()) {
         SUCCEED("contraction runs in the SSA pipeline, under fp-contract");
         return;
     }
@@ -1113,7 +1113,7 @@ TEST_CASE("FpContract: a product with a reader that cannot fuse stays unfused fo
 // odd trip ends at -e^2. Returns the failure count.
 TEST_CASE("FpContract: eight independent loop-carried chains are fused",
           "[fpfold][ffp][exec]") {
-    if (!kSsaRegalloc.asBool() || !kFpContract.asBool()) {
+    if (!testUsesSsaRegalloc() || !kFpContract.asBool()) {
         SUCCEED("contraction runs in the SSA pipeline, under fp-contract");
         return;
     }
@@ -1221,7 +1221,7 @@ TEST_CASE("RegAlloc: XMM pressure on both sides of a call keeps the caller's xmm
     // with a def and two spilled XMM uses needs three scratch registers, it
     // reserves two) rather than colouring it. Its own xmm14 save path is
     // exercised by "#asm : a callee's xmm14 clobber follows the ABI".
-    if (!kSsaRegalloc.asBool()) {
+    if (!testUsesSsaRegalloc()) {
         SUCCEED("colouring onto xmm14/15 under this pressure is the SSA allocator's");
         return;
     }
@@ -1728,7 +1728,7 @@ TEST_CASE("RegAlloc: the spill sweep counts a copy's seat once and evicts a cons
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     const std::string fn = functionAsm(all, "k@");
     INFO(fn);
     // Stack memory operands inside an innermost loop, either base (a framed build addresses its frame
@@ -1772,7 +1772,7 @@ TEST_CASE("RegAlloc: the spill sweep does not evict a constant needed a few inst
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     const std::string fn = functionAsm(all, "k@");
     INFO(fn);
     const std::regex zero(R"(mov (e[a-z]+|r[0-9]+d), 0\s*$)");
@@ -1808,7 +1808,7 @@ static std::string mathLaneKernelAsm(const char* f, const char* x0) {
     for (size_t at; (at = s.find("F(")) != std::string::npos;) s.replace(at, 1, f);
     s.replace(s.find("X0"), 2, x0);
     const std::string all = asmOfZeroExit(s);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return std::string();
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return std::string();
     return functionAsm(all, "k@");
 }
 

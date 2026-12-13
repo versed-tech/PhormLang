@@ -4,7 +4,6 @@
 
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
-#include <transphorm/phorm_flags.h>    // kSsaRegalloc
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/analyses/dominance.h>
@@ -517,7 +516,7 @@ TEST_CASE("JumpThread: a merge every predecessor decides is split past the copy 
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     const std::string fn = functionAsm(all, "twice@");
     INFO(fn);
     CHECK(countOf(fn, "comisd") == 1);

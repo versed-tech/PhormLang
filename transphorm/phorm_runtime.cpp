@@ -1084,27 +1084,12 @@ PipelineConfig optLevelToConfig(OptLevel level) {
     config.runReassoc = o2;
     if (o2) config.maxOptIterations = 3;
 
-    // Allocator selection: the SSA-based allocator is the DEFAULT. It is faster
-    // than (or at parity with) the legacy linear-scan allocator on every benchmark
-    // (4-16x on register-pressure-bound kernels). Opt OUT to linear-scan with
-    // PHORM_SSA_REGALLOC=0. The flag is plumbed through every opt level;
-    // coloring/spilling decisions happen regardless of -O.
-    //
-    // Guard: the legacy linear-scan allocator is maintained only as an -O0
-    // fast-compile path. The optimization passes at -O1 and above produce IR
-    // shapes it still mishandles, and at -O2 the SSA allocator is wanted for
-    // code quality regardless. So at any level >= O1 always use SSA, ignoring
-    // the opt-out flag.
+    // Allocator selection: at -O1 and above always the SSA allocator, whose code is far better
+    // (4-16x on register-pressure-bound kernels) and which the optimization passes' IR shapes
+    // need. At -O0 the legacy linear-scan allocator by default, the fast-compile path (a cold
+    // compile of the cpp_std string TU 38% faster, Marc 2026-12-13); ssa-regalloc=1 takes SSA
+    // at -O0 too.
     config.useSsaRegalloc = ssaRegallocAtOptLevel(static_cast<int>(level));
-    static const bool ssaRegalloc = kSsaRegalloc.asBool();
-    if (o1 && !ssaRegalloc) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            fprintf(stderr, "note: PHORM_SSA_REGALLOC=0 (legacy linear-scan) is "
-                            "-O0 only; using the SSA allocator at -O1 and above.\n");
-        }
-    }
 
     // Opt-aware CODEGEN policy (frame-pointer omission / tco), sampled from THIS
     // level -- not read live from the global registry -- so the backend passes

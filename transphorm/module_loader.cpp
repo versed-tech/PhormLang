@@ -2654,10 +2654,7 @@ ModuleLoader::LoadResult ModuleLoader::loadModule(ISymbol qualifier,
                 // Match the pipeline's allocator selection (SSA forced at -O1+):
                 // the final-IR checks are SSA-shaped, so a legacy-compiled pmod
                 // skips them (its legacy arm was verified when it was built).
-                static const bool ssaRegallocFlag = kSsaRegalloc.asBool();
-                const bool ssaAlloc = ssaRegallocFlag
-                    || (getOptLevel() >= static_cast<int>(OptLevel::O1));
-                phorm_verify::checkFinalIr(*cfg, ssaAlloc);
+                phorm_verify::checkFinalIr(*cfg, ssaRegallocAtOptLevel(getOptLevel()));
             }
             g_lmVerifyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - _vT0).count();   // TEMP
         }

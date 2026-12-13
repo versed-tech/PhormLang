@@ -639,7 +639,7 @@ TEST_CASE("TRE Exec: deep self tail recursion is a loop in framed mode too",
     // linear-scan allocator is an -O0-only fast path that does not run it. So
     // the recursion legitimately stands there and 1e6 frames overflow -- the
     // documented "worse code" of that path, the same way TCO is off at -O0.
-    if (!kSsaRegalloc.asBool()) {
+    if (!testUsesSsaRegalloc()) {
         SUCCEED("TRE is SSA-pipeline-only; legacy linear-scan does not run it");
         return;
     }

@@ -3,7 +3,7 @@
 // ============================================================================
 
 #include <platphorm/actor_runtime.h>     // ActorRuntime::workerCount for the default-workers test
-#include <platphorm/flag_registry.h>     // Flag: kWorkers, kSsaRegalloc read
+#include <platphorm/flag_registry.h>     // Flag: kWorkers read
 #include <platphorm/runtime_flags.h>     // kJit: the parking wait is a compiled actor's
 #include <platphorm/runtime_helpers.h>   // alloc tracker accessors for cleanup tests
 
@@ -1959,7 +1959,7 @@ TEST_CASE("Actor - a check with an owned local alive across it records its suspe
     // Drop elaboration brackets such a check with __actor_set_suspend(N) before and (-1) after --
     // two calls at every loop head, which would undo what the inline check saves. Ssa::InlineCharge folds the pair into the op, whose cold path
     // records N around the slow path; the loop keeps no set-suspend call.
-    if (!kSsaRegalloc.asBool() || !kActorInlineCharge.asBool()) {
+    if (!testUsesSsaRegalloc() || !kActorInlineCharge.asBool()) {
         SUCCEED("the op form is the SSA pipeline's, under actor-inline-charge");
         return;
     }

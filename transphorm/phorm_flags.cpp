@@ -15,7 +15,7 @@ static bool tcoByOptLevel(int optLevel)        { return optLevel >= 1; }
 
 // ---- Build mode / codegen (ModuleOutput) -----------------------------------
 Flag kSsaRegalloc{"ssa-regalloc", FlagTier::Internal, CacheImpact::ModuleOutput,
-                  true, "SSA register allocator (default; =0 for legacy linear-scan)"};
+                  false, "SSA register allocator at -O0 (=1; the default there is legacy linear-scan; -O1 and up always SSA)"};
 // emitInlineCopy tier boundaries. Every compile-time-sized aggregate copy
 // becomes a MEM_COPY ; lower_mem_copy picks the JIT expansion by size. Both
 // ModuleOutput (they change emitted bytes -> recompile pmods) and tunable

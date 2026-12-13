@@ -2,7 +2,6 @@
 // Tests for array support in the GPR-first IR generator.
 
 #include <transphorm/op_registry.h>
-#include <transphorm/phorm_flags.h>   // kSsaRegalloc -- a panic does not unwind under legacy
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/cfg.h>

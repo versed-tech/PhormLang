@@ -203,7 +203,7 @@ TEST_CASE("Clobber masks hold at run time: what the emitter adds is counted",
 TEST_CASE("Clobber masks hold at run time: an actor's preemption check on its cold path",
           "[ipa-clobber][clobber-sentinel][exec][actors]") {
     if (!kIpaClobber.asBool() || jit_disabled()) return;   // no masks / no native code
-    if (!kSsaRegalloc.asBool()) return;                   // charging twins are SSA-pipeline-only
+    if (!testUsesSsaRegalloc()) return;                   // charging twins are SSA-pipeline-only
     Runtime rt;
     IR* ir = generateTestIR(rt, R"(
         #noinline function sum_to(int n) -> int {

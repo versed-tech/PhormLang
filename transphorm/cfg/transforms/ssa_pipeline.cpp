@@ -11060,8 +11060,9 @@ void SsaPipeline::lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRe
     // that would otherwise make fusion a 6.6x regression on unrolled loops.
     const bool doFpLoadFold = fpLoadFoldOn(runFpLoadFold_);
     // FP contraction before the load and constant folds, so a load or a
-    // constant can still become the fused op's memory operand. At EVERY level: a
-    // program's floating-point results must not depend on -O.
+    // constant can still become the fused op's memory operand. At EVERY level the SSA
+    // pipeline runs: a program's floating-point results must not depend on -O. The one
+    // exception is the legacy allocator, -O0's default, which runs no SSA pass (fp_contract.h).
     runSsaPass(PassId::SsaFpContract, cfg, am, [&]() -> bool {
         const size_t n = contractFpMulAdd(cfg, am);
         const size_t neg = foldNegatedFmaAddends(cfg);

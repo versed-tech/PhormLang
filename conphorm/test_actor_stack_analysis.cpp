@@ -11,7 +11,6 @@
 // Descriptor-layer capture because the analysis writes with fprintf(stderr),
 // which the Stream layer (std::cerr rdbuf) does not intercept.
 
-#include <transphorm/phorm_flags.h>   // kSsaRegalloc -- TRE runs only in the SSA pipeline
 #include <transphorm/phorm_runtime.h>
 
 #include <conphorm/catch.hpp>
@@ -125,7 +124,7 @@ TEST_CASE("actor stack: a recursion TRE turned into a loop is not warned about",
     // the recursion legitimately stands there and the warning legitimately
     // fires. A FlagOverride cannot bridge that: the flag does not put the pass
     // back into a pipeline that never runs it.
-    if (!kSsaRegalloc.asBool()) {
+    if (!testUsesSsaRegalloc()) {
         SUCCEED("TRE is SSA-pipeline-only; legacy linear-scan does not run it");
         return;
     }

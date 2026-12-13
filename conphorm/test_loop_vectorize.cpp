@@ -175,7 +175,7 @@ static std::vector<LoopVecReport> tracedVecRun(const std::string& src,
 static std::vector<LoopVecReport> requireScalarResult(const std::string& src, int64_t scalarResult) {
     std::optional<int64_t> result;
     std::vector<LoopVecReport> reports = tracedVecRun(src, result);
-    if (kSsaRegalloc.asBool()) CHECK(*result == scalarResult);
+    if (testUsesSsaRegalloc()) CHECK(*result == scalarResult);
     return reports;
 }
 

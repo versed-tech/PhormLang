@@ -1,10 +1,14 @@
 // Register Allocator Tests for IRGen
 // Tests for correctness of register allocation across complex control flow.
 
-#include <platphorm/flag_registry.h>    // Flag: kSsaRegalloc read
 
-#include <transphorm/phorm_flags.h>    // kSsaRegalloc
-#include <transphorm/phorm_runtime.h>
+#include <platphorm/flag_registry.h>    // FlagOverride
+
+#include <transphorm/ir_core.h>          // Function::realSpillBytes
+#include <transphorm/phorm_runtime.h>    // optLevelToConfig
+
+#include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/pipeline.h>     // runPipeline
 
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
@@ -723,7 +727,7 @@ TEST_CASE("RegAlloc: a remainder that rotates into a loop's divisor stays in rdx
         function main() -> int { return gcd_sum(40, 3) == i64(534) ? 0 : 1; }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     const std::string loop = innermostLoopLines(functionAsm(all, "gcd_sum@"));
     INFO(loop);
     CHECK(countOf(loop, "idiv") == 1);
@@ -789,7 +793,7 @@ TEST_CASE("RegAlloc: a value live across a shift or a divide, and no call, takes
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     for (const char* fn : { "shift_mix@", "div_mix@" }) {
         const std::string body = functionAsm(all, fn);
         INFO(body);
@@ -847,7 +851,7 @@ TEST_CASE("RegAlloc: a compare's result is zeroed ahead of the compare, not wide
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     for (const char* fn : { "less@", "above@", "below_bytes@" }) {
         const std::string body = functionAsm(all, fn);
         INFO(fn << "\n" << body);
@@ -858,4 +862,44 @@ TEST_CASE("RegAlloc: a compare's result is zeroed ahead of the compare, not wide
         // last result takes the element's register and its MOVZX, as it is meant to.
         CHECK(regToRegMovzx(body) <= (std::string(fn) == "below_bytes@" ? 1u : 0u));
     }
+}
+
+// The legacy allocator reuses a spill slot once every interval in it has ended, as it reuses a
+// register: four phases of pressure, each phase's values dead before the next, spill about what
+// one phase does. Each spilled interval used to take a slot of its own, so frames grew with a
+// function's length (laed6's 616 bytes under SSA were 4704), and gesdd's call chain overflowed
+// a default 16 KB actor stack once actors guarded it.
+TEST_CASE("RegAlloc: the legacy allocator reuses a spill slot once its intervals have ended",
+          "[regalloc]") {
+    const std::string phase = R"(
+            {
+                int a0 = idd(s + 1); int a1 = idd(s + 2); int a2 = idd(s + 3); int a3 = idd(s + 4);
+                int a4 = idd(s + 5); int a5 = idd(s + 6); int a6 = idd(s + 7); int a7 = idd(s + 8);
+                int a8 = idd(s + 9); int a9 = idd(s + 10); int b0 = idd(s + 11); int b1 = idd(s + 12);
+                int b2 = idd(s + 13); int b3 = idd(s + 14); int b4 = idd(s + 15); int b5 = idd(s + 16);
+                s = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + b0 + b1 + b2 + b3 + b4 + b5;
+            }
+    )";
+    auto source = [&](int phases) {
+        std::string body;
+        for (int i = 0; i < phases; ++i) body += phase;
+        return "#noinline function idd(int v) -> int { return v; }\n"
+               "#noinline function probe(int s) -> int {\n" + body + "    return s;\n}\n"
+               "function main() -> int { return probe(0) == 0 ? 1 : 0; }\n";
+    };
+    auto spillBytes = [&](int phases) {
+        Runtime rt;
+        auto cfg = buildCFGForFunction(rt, source(phases).c_str(), "probe");
+        REQUIRE(cfg);
+        REQUIRE(cfg->function);
+        FlagOverride legacy("ssa-regalloc", "0");
+        runPipeline(rt.callables, *cfg, optLevelToConfig(OptLevel::O0));
+        return cfg->function->realSpillBytes;
+    };
+    const int one = spillBytes(1);
+    const int four = spillBytes(4);
+    INFO("one phase " << one << " bytes, four phases " << four);
+    REQUIRE(one > 0);
+    CHECK(four < 2 * one);
+    requireRunsClean(Strng(source(4).c_str(), source(4).size()), 0);
 }

@@ -5,8 +5,9 @@
 // COMPILED ONLY: it re-derives the tables (Remez fits, and a search of ~10^5 candidates for each
 // of the log table's 128 invc), a build-time check of math_data rather than of the functions.
 // Interpreted it only repeats that arithmetic, past the sweep's per-run bound; math_selftest
-// checks the functions' results in every config.
-// selftest-configs: jit-O0 jit-O2
+// checks the functions' results in every config. At -O2 only: the committed bits come from
+// contracted arithmetic, which -O0 does not run.
+// selftest-configs: jit-O2
 
 import std;
 import dd;

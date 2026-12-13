@@ -19,10 +19,12 @@
 // the two (an inlined helper's) are seen through and deleted with the multiply.
 // Flag `fp-contract` (=0: separate multiply and add).
 //
-// Runs in the SSA pipeline at every -O level, so a result never depends on -O. The
-// legacy allocator's path (ssa-regalloc=0, an -O0 compile-speed fallback) does not run
-// it: that IR is two-address (`mov t, a; mulsd t, b; mov r, t; addsd r, c`), where the
-// product's name is written twice. There a rounding-sensitive multiply-add rounds twice.
+// Runs in the SSA pipeline at every -O level, so a result does not depend on which of
+// -O1 / -O2 built it. The legacy allocator's path, the -O0 default since 2026-12-13
+// (ssa-regalloc=1 takes SSA there), does not run it: that IR is two-address (`mov t, a;
+// mulsd t, b; mov r, t; addsd r, c`), where the product's name is written twice. There a
+// rounding-sensitive multiply-add rounds twice, so a default -O0 build can differ from an
+// optimized one in the last bit. Marc accepted that exception for -O0's compile speed.
 
 #include <transphorm/cfg/transforms/loop_invariance.h>   // DefInstrMap, VReg
 

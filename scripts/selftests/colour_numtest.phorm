@@ -3,6 +3,10 @@
 // ulp distance per component -- or, for a component whose terms cancel (a*, b*, Cb, Cr of a grey),
 // within a few epsilons of the terms' summed magnitude; the buffer over many colours against the
 // same colours one at a time, bit for bit; the sRGB transfer per value; and round trips.
+//
+// The ulp bounds hold with FP contraction, which -O0 does not run: the sRGB transfer's
+// polynomial without FMAs is a few ulp further off.
+// selftest-configs: interp-O2 jit-O2
 import colour;
 import colour_ref;
 import memory;

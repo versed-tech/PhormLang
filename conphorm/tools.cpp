@@ -13,7 +13,7 @@
 #include <transphorm/ir_core.h>         // Function (intFunction)
 #include <transphorm/module_loader.h>      // ModuleLoader (compileModuleFromSource fixture)
 #include <transphorm/op_registry.h>        // OpRegistry::DROP / CALL (isDropSite)
-#include <transphorm/phorm_flags.h>          // kModulesPath
+#include <transphorm/phorm_flags.h>          // kModulesPath, ssaRegallocAtOptLevel
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/program_image.h>
 #include <transphorm/symbols.h>
@@ -111,6 +111,10 @@ bool functionHasCall(Function* func, const char* callee) {
 
 IR* generateTestIR(Runtime& rt, const char* source) {
     return rt.generateIR(source, g_testOptLevel);
+}
+
+bool testUsesSsaRegalloc() {
+    return ssaRegallocAtOptLevel(static_cast<int>(g_testOptLevel));
 }
 
 IR* runZeroThenIR(Runtime& irRt, const char* source) {

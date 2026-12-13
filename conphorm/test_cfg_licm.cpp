@@ -1,7 +1,6 @@
 #include <transphorm/ir_instruction.h>
 #include <transphorm/mem_operand.h>   // memIndexReg
 #include <transphorm/op_registry.h>   // renderInstr
-#include <transphorm/phorm_flags.h>   // kSsaRegalloc
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/analyses/dominance.h>
@@ -920,7 +919,7 @@ TEST_CASE("LICM: an FP load of a const global leaves a loop that stores", "[licm
         }
     )";
     const std::string all = asmOfZeroExit(src);
-    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
     for (const char* name : {"f@", "g@"}) {
         const std::string fn = functionAsm(all, name);
         INFO(fn);

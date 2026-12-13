@@ -54,6 +54,11 @@ CpuidWords cpuTestV4Words(const char* vendor, uint32_t l1Eax);
 // Set via -O0, -O1, -O2 command line flags
 extern OptLevel g_testOptLevel;
 
+// Whether a compile at g_testOptLevel uses the SSA allocator: always at -O1 and up, at -O0 only
+// with ssa-regalloc=1 (legacy linear-scan is the -O0 default). The flag alone is not the answer:
+// it reads false at -O2, where SSA runs regardless.
+bool testUsesSsaRegalloc();
+
 // The `string` module's string type, by ordinary unqualified lookup.
 //
 // There is no builtin slot for it: `string` is a module-defined struct like any

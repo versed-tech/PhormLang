@@ -22,7 +22,6 @@
 #include <transphorm/ir_instruction.h>
 #include <transphorm/mem_operand.h>
 #include <transphorm/op_registry.h>
-#include <transphorm/phorm_flags.h>    // kSsaRegalloc
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/cfg.h>
@@ -153,7 +152,7 @@ std::string acrossCallResult(int extra) {
     return buf;
 }
 
-bool legacyAllocator() { return !kSsaRegalloc.asBool(); }
+bool legacyAllocator() { return !testUsesSsaRegalloc(); }
 
 }  // namespace
 

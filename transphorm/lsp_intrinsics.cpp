@@ -22,7 +22,6 @@
 #include <transphorm/lexer.h>
 #include <transphorm/module_loader.h>
 #include <transphorm/op_registry.h>
-#include <transphorm/phorm_flags.h>  // kSsaRegalloc
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/type_checker.h>   // ResolutionRecord, UfcsRecord
 #include <transphorm/type_info.h>
