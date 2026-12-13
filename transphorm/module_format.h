@@ -322,6 +322,12 @@ enum SectionType : uint32_t {
     // interfaceHash: the front-end publish has no internal functions, and a specialization's
     // facts follow from its template, which its own module's interface hashes.
     SECTION_INTERNAL_BORROW_FACTS = 20,
+    // Each exported function's StackSummary (stack_summary.h), a BACKEND fact (the actor stack
+    // analysis at the end of synthesizeBackendTail): a uint32_t count, then StackFactsEntry per
+    // function that has one. A dependent module's analysis prices a call into the function at
+    // it. Folded into neither hash: a changed summary changes a dependent's diagnostics only,
+    // never its code.
+    SECTION_STACK_FACTS       = 21,
 
     // Sentinel — one past the last section type. Each type appears at most once in
     // a pmod, so a section table holds at most (SECTION_TYPE_END - 1) entries; that
@@ -830,6 +836,14 @@ struct FunctionFactsEntry {
     uint32_t mangledNameStringId;
     uint16_t flags;                 // FN_FACT_BITS only
     uint16_t reserved;
+};
+
+// SECTION_STACK_FACTS: one per exported function with a known summary.
+struct StackFactsEntry {
+    uint32_t mangledNameStringId;
+    uint32_t bytes;
+    uint8_t unbounded;              // 1: no static bound
+    uint8_t reserved[3];
 };
 
 // The FunctionEntry flag bits that are backend facts, carried by

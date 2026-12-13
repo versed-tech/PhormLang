@@ -6,6 +6,7 @@
 #include <transphorm/freeze_reloc.h>   // FreezeReloc — shared freeze-image relocation struct
 #include <transphorm/ISymbol.h>
 #include <transphorm/operator_fixity.h>   // Assoc, Fixity
+#include <transphorm/stack_summary.h>   // StackSummary (held by value)
 #include <transphorm/Strng.h>
 #include <transphorm/symbols.h>
 #include <transphorm/type_info.h>
@@ -287,6 +288,10 @@ struct CallableInfo {
     // What the result and the body's stores may point into, per parameter (borrow_infer.h).
     // An interface fact: an importer's borrow check maps it onto its own arguments.
     BorrowFacts borrowFacts;
+
+    // The deepest stack a call to it reaches, its frame included (actor stack analysis): a
+    // backend fact of its module's compile, read by a dependent's analysis for a call into it.
+    StackSummary stackSummary;
 
     // PHORM_VERIFY only: the borrow check's frame for each temporary of this body, which IRGen's
     // audit compares with what it emits (borrow_frame_audit.h). Held by the callable, so a record

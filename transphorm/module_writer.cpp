@@ -53,6 +53,10 @@ uint16_t exportCallableFlags(const Function* fn) {
     return bits;
 }
 
+StackSummary exportStackSummary(const Function* fn) {
+    return fn && fn->callable ? fn->callable->stackSummary : StackSummary{};
+}
+
 const BorrowFacts& exportBorrowFacts(const Function* fn) {
     static const BorrowFacts unknown;
     if (!fn || !fn->callable || !borrowCheckEnabled()) return unknown;
@@ -466,7 +470,7 @@ uint32_t ModuleWriter::getTypeId(const TypeInfo* type) {
 void ModuleWriter::addExportedFunction(ISymbol name, ISymbol mangledName, TypeInfo::ConstPointer returnType,
                                        const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params,
                                        uint16_t flags, ISymbol sourceModule,
-                                       const BorrowFacts& borrow) {
+                                       const BorrowFacts& borrow, const StackSummary& stack) {
     ExportedFunction fn;
     fn.nameId = addString(name);
     fn.mangledNameId = addString(mangledName);
@@ -474,6 +478,7 @@ void ModuleWriter::addExportedFunction(ISymbol name, ISymbol mangledName, TypeIn
     fn.flags = flags;
     fn.sourceModuleId = sourceModule.empty() ? 0 : addString(sourceModule);
     fn.borrow = borrow;
+    fn.stack = stack;
     addBorrowPartStrings(borrow);
 
     for (const auto& [pname, ptype] : params) {
@@ -535,11 +540,12 @@ void ModuleWriter::addExportedActor(ISymbol name,
 void ModuleWriter::addExportedOperator(ISymbol lexeme, ISymbol mangledName, TypeInfo::ConstPointer returnType,
                                        const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params,
                                        Fixity fixity, uint16_t extraFlags,
-                                       ISymbol sourceModule, const BorrowFacts& borrow) {
+                                       ISymbol sourceModule, const BorrowFacts& borrow,
+                                       const StackSummary& stack) {
     // Operators are stored as functions with the FN_OPERATOR flag,
     // plus a fixity bit so the loader doesn't infer from param count.
     uint16_t flags = FN_OPERATOR | fixityFlagBits(fixity) | extraFlags;
-    addExportedFunction(lexeme, mangledName, returnType, params, flags, sourceModule, borrow);
+    addExportedFunction(lexeme, mangledName, returnType, params, flags, sourceModule, borrow, stack);
 }
 
 void ModuleWriter::addExportedConstant(ISymbol name, TypeInfo::ConstPointer type) {
@@ -606,6 +612,23 @@ void ModuleWriter::writeFunctionFacts(std::vector<uint8_t>& buffer) {
     if (facts.empty()) return;   // no section: factsHash stays 0
     append(buffer, static_cast<uint32_t>(facts.size()));
     for (const auto& e : facts) append(buffer, e);
+}
+
+void ModuleWriter::writeStackFacts(std::vector<uint8_t>& buffer) {
+    std::vector<StackFactsEntry> entries;
+    writtenFacts_.stack.clear();
+    for (const auto& fn : exportedFunctions_) {
+        if (!fn.stack.known) continue;
+        StackFactsEntry e{};
+        e.mangledNameStringId = fn.mangledNameId;
+        e.bytes = fn.stack.bytes;
+        e.unbounded = fn.stack.unbounded ? 1 : 0;
+        entries.push_back(e);
+        writtenFacts_.stack.emplace_back(stringAt(fn.mangledNameId), fn.stack);
+    }
+    if (entries.empty()) return;
+    append(buffer, static_cast<uint32_t>(entries.size()));
+    for (const auto& e : entries) append(buffer, e);
 }
 
 void ModuleWriter::writeBorrowFacts(const std::vector<ExportedFunction>& functions,
@@ -2127,6 +2150,7 @@ static compile_timing::Probe& sectionProbe(SectionType t) {
         compile_timing::Probe("writer.section.ACTOR_CHARGING"),
         compile_timing::Probe("writer.section.BORROW_FACTS"),
         compile_timing::Probe("writer.section.INTERNAL_BORROW_FACTS"),
+        compile_timing::Probe("writer.section.STACK_FACTS"),
     };
     static_assert(sizeof(probes) / sizeof(probes[0]) == SECTION_TYPE_END,
                   "sectionProbe: one probe per SectionType");
@@ -2162,6 +2186,7 @@ bool ModuleWriter::buildImage(std::vector<uint8_t>& image) {
     return assembleImage(image, {
         {SECTION_INTERFACE,         [this](std::vector<uint8_t>& b){ writeInterface(b); }},
         {SECTION_FUNCTION_FACTS,    [this](std::vector<uint8_t>& b){ writeFunctionFacts(b); }},
+        {SECTION_STACK_FACTS,       [this](std::vector<uint8_t>& b){ writeStackFacts(b); }},
         {SECTION_BORROW_FACTS,      [this](std::vector<uint8_t>& b){ writeBorrowFacts(exportedFunctions_, b); }},
         {SECTION_INTERNAL_BORROW_FACTS, [this](std::vector<uint8_t>& b){ writeBorrowFacts(internalFunctions_, b); }},
         {SECTION_STATIC_LIBRARY,    [this](std::vector<uint8_t>& b){

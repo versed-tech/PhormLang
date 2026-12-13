@@ -1573,11 +1573,11 @@ void Runtime::exportFunctionsToWriter(ModuleWriter& writer, IR& ir, TypeChecker&
         if (callables.getOperatorSyntax(name)) {
             Fixity fx = (func.callable ? func.callable->fixity : Fixity::INFIX);
             writer.addExportedOperator(name, func.mangledName(), func.returnType, func.params, fx,
-                                       flags, srcMod, exportBorrowFacts(&func));
+                                       flags, srcMod, exportBorrowFacts(&func), exportStackSummary(&func));
         } else {
             writer.addExportedFunction(name, func.mangledName(), func.returnType,
                                        exportedParams(func), flags, srcMod,
-                                       exportBorrowFacts(&func));
+                                       exportBorrowFacts(&func), exportStackSummary(&func));
         }
     };
     for (const auto& name : sortedByName(exports.callables)) {
@@ -1627,7 +1627,7 @@ void Runtime::exportFunctionsToWriter(ModuleWriter& writer, IR& ir, TypeChecker&
         }
         writer.addExportedFunction(site->name, site->mangledName,
                                    site->signature.empty() ? nullptr : site->signature[0],
-                                   params, FN_FOREIGN_SITE, ISymbol(), site->borrowFacts);
+                                   params, FN_FOREIGN_SITE, ISymbol(), site->borrowFacts, StackSummary{});
     }
 }
 
@@ -1658,7 +1658,7 @@ void Runtime::exportStructsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& c
                         ISymbol ctorSrcMod = (func->module != moduleNameSym) ? func->module : ISymbol();
                         writer.addExportedFunction(ctorBaseName, func->mangledName(), func->returnType, func->params,
                                                    exportCallableFlags(func.get()), ctorSrcMod,
-                                                   exportBorrowFacts(func.get()));
+                                                   exportBorrowFacts(func.get()), exportStackSummary(func.get()));
                     }
                 }
             }
@@ -1670,7 +1670,7 @@ void Runtime::exportStructsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& c
                         ISymbol dtorSrcMod = (func->module != moduleNameSym) ? func->module : ISymbol();
                         writer.addExportedFunction(sym::KW_DESTRUCTOR, func->mangledName(), func->returnType, func->params,
                                                    exportCallableFlags(func.get()), dtorSrcMod,
-                                                   exportBorrowFacts(func.get()));
+                                                   exportBorrowFacts(func.get()), exportStackSummary(func.get()));
                     }
                 }
             }
@@ -1709,7 +1709,7 @@ void Runtime::exportStructsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& c
             // No borrow facts: a synthesized member's follow from its signature
             // (borrow_infer.cpp, factsOf), in every module alike.
             writer.addExportedFunction(ci->name, ci->mangledName, ci->signature[0], params,
-                                       FN_SYNTHESIZED, ISymbol(), BorrowFacts());
+                                       FN_SYNTHESIZED, ISymbol(), BorrowFacts(), ci->stackSummary);
         }
     };
     for (TypeInfo::ConstPointer t : exportedLifecycleTypes(types, checker, moduleNameSym))
@@ -3772,13 +3772,20 @@ void Runtime::synthesizeBackendTail(IR& ir, const PipelineConfig& config) {
     // Each finding is reported by the compile whose code it is about (Marc, 2026-12-08): a
     // module's own compile reports its actors, and a program's build only what its own code takes
     // part in. A module compiled alone has not linked its imports' bodies, so a path into one is
-    // not counted, and the finding says so (ActorStackFinding::unlinkedCallee). A comptime
-    // sandbox's IR is neither, and is not analysed.
+    // counted at the deepest stack that module recorded for the callee (recordStackSummaries, at
+    // its own compile, carried in its image), or, where it recorded none, not counted, and the
+    // finding says so (ActorStackFinding::unlinkedCallee). A comptime sandbox's IR is neither,
+    // and is not analysed.
     static const bool actorStackCheck = kActorStackCheck.asBool();
     if (actorStackCheck) {
         const bool program = programGen_ && programIR_ == &ir;
         if (program || (compileState_ && compileState_->ir.get() == &ir)) {
             PROFILE("Backend::actorStackCheck");
+            if (!program) {
+                if (!compileState_->gen)
+                    throw std::logic_error("actor stack check: a module's compile with no IRGen to name it");
+                recordStackSummaries(ir, compileState_->gen->moduleName());
+            }
             reportActorStackFindings(
                 analyzeActorStacks(ir, program ? ActorStackScope::Program : ActorStackScope::Module));
         }

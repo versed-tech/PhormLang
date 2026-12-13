@@ -29,6 +29,9 @@
 struct ActorStackFrame {
     ISymbol name;
     size_t  bytes = 0;
+    // A function of another module, priced at the deepest stack its module recorded for it
+    // (StackSummary): `bytes` is that whole bound, its frame and its calls'.
+    bool summarized = false;
 };
 
 // Why a bound could not be computed. Only recursion reaches this now: an
@@ -45,6 +48,7 @@ struct ActorStackFinding {
     size_t  boundBytes  = 0;   // worst-case total; meaningless when unbounded
     ActorStackUnbounded unbounded = ActorStackUnbounded::No;
     ISymbol cause;             // the function that made it unbounded
+    bool causeImported = false;   // `cause` is another module's, whose summary has no bound
     std::vector<ActorStackFrame> path;   // worst path, actor entry first
 
     // The reported path crosses an indirect call widened to every
@@ -57,9 +61,10 @@ struct ActorStackFinding {
     // UNDER-estimate on this path.
     bool viaExtern = false;
 
-    // The reported path calls a Phorm function whose body is not in this IR: at a module's
-    // compile, a function of a module it imports. Not counted, so boundBytes is an
-    // UNDER-estimate on this path; the first such callee is named.
+    // The reported path calls a Phorm function whose body is not in this IR (at a module's
+    // compile, a function of a module it imports) and whose module recorded no stack summary
+    // for it. Not counted, so boundBytes is an UNDER-estimate on this path; the first such
+    // callee is named. A callee WITH a summary is counted at it, as a summarized frame.
     ISymbol unlinkedCallee;
 
     bool overBudget() const {
@@ -88,6 +93,13 @@ enum class ActorStackScope {
 // leaves the actor unbounded. Anything else is about a module's code alone, and was reported when
 // that module was compiled.
 std::vector<ActorStackFinding> analyzeActorStacks(IR& ir, ActorStackScope scope);
+
+// At a module's compile: the deepest stack each of `module`'s own functions reaches, recorded on
+// its callable (CallableInfo::stackSummary) for the module image, so that a dependent's analysis
+// prices a call into the function where it cannot follow the body (GNATstack's per-unit
+// summaries). Only `module`'s functions are written: a specialization homed at another module is
+// that module's to summarise.
+void recordStackSummaries(IR& ir, ISymbol module);
 
 // Print findings. Returns true if any actor is over budget (an error).
 bool reportActorStackFindings(const std::vector<ActorStackFinding>& findings);

@@ -777,6 +777,9 @@
     <ClInclude Include="hashmap.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="stack_summary.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="strng_hash.h">
       <Filter>Header Files</Filter>
     </ClInclude>

@@ -275,6 +275,65 @@ TEST_CASE("actor stack: a module's recursion is reported at its compile, not in 
     CHECK(cached.find("rec_actor") == std::string::npos);
 }
 
+// A module `callerName` beside `calleeDir`'s module, whose actor calls `call` (a function of that
+// module), spawned with a 32 KB stack by its exported run_<callerName>. Returns the program's
+// compile diagnostics, the caller compiled with its import already built.
+static std::string summarizedCalleeDiag(const std::filesystem::path& calleeDir, const char* calleeModule,
+                                        const char* callerName, const char* call) {
+    const std::string caller = std::string("import ") + calleeModule + R"(;
+        int g_sum_sink = 0;
+        actor sum_caller(int n) { g_sum_sink = g_sum_sink + )" + call + R"(; }
+        export function run_)" + callerName + R"(() -> int {
+            actor<sum_caller>* h = spawn<32>(sum_caller, 1);
+            wait_for_actor(h, 5000);
+            return g_sum_sink;
+        }
+    )";
+    std::ofstream(calleeDir / (std::string(callerName) + ".phorm")) << caller;
+    const std::string src = std::string("import ") + callerName + ";\n" +
+                            "function main() -> int { return run_" + callerName + "() >= 0 ? 0 : 1; }\n";
+    return stackDiagOf(src.c_str(), calleeDir);
+}
+
+TEST_CASE("actor stack: a call into another module counts the stack that module recorded for it",
+          "[actors][stack]") {
+    // The module's actor calls an imported function with a 20 KB frame. Its compile does not
+    // have that body, and counted nothing for it, so the 20 KB went unreported. The imported
+    // module records each exported function's deepest stack in its image, and the actor's
+    // compile counts the call at it: over half the 32 KB budget, so a warning naming the callee.
+    const std::filesystem::path dir = stackTestModule("stack_sum_callee", R"PH(
+        export #noinline function sum_big_frame(int seed) -> int {
+            u8<20000> buf;
+            buf[0] = u8(seed);
+            buf[19999] = u8(seed + 1);
+            return buf[0] + buf[19999];
+        }
+    )PH");
+    const std::string diag = summarizedCalleeDiag(dir, "stack_sum_callee", "stack_sum_caller",
+                                                  "sum_big_frame(n)");
+    INFO(diag);
+    CHECK(occurrences(diag, "actor stack_sum_caller.sum_caller (32 KB stack) reaches") == 1);
+    CHECK(diag.find("sum_big_frame") != std::string::npos);
+    CHECK(diag.find("its module's bound") != std::string::npos);
+    CHECK(diag.find("whose frames are not counted") == std::string::npos);
+}
+
+TEST_CASE("actor stack: a call into another module's recursion has no static bound",
+          "[actors][stack]") {
+    // The callee module's recursion is recorded as having no bound, so an actor calling into it
+    // has none either, named as the other module's.
+    const std::filesystem::path dir = stackTestModule("stack_sum_rec_callee", R"PH(
+        function sum_pong(int n) -> int { if (n <= 0) { return 0; } return 1 + sum_ping(n - 1); }
+        function sum_ping(int n) -> int { if (n <= 0) { return 0; } return 1 + sum_pong(n - 1); }
+        export #noinline function sum_rec(int n) -> int { return sum_ping(n); }
+    )PH");
+    const std::string diag = summarizedCalleeDiag(dir, "stack_sum_rec_callee", "stack_sum_rec_caller",
+                                                  "sum_rec(n)");
+    INFO(diag);
+    CHECK(occurrences(diag, "actor stack_sum_rec_caller.sum_caller (32 KB stack) has no static stack bound") == 1);
+    CHECK(diag.find("of another module, which recorded it as having none") != std::string::npos);
+}
+
 TEST_CASE("actor stack: a module's actor is reported in the program whose callback is on its path",
           "[actors][stack]") {
     // The module's actor calls through a function pointer the program sets. In the program, the

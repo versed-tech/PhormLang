@@ -18,6 +18,7 @@
 #include <transphorm/parser.h>
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/pmod_file.h>
+#include <transphorm/stack_summary.h>       // StackSummary: the writer's exported-function argument
 #include <transphorm/symbols.h>
 #include <transphorm/type_checker.h>
 #include <transphorm/type_registry.h>
@@ -1769,16 +1770,16 @@ TEST_CASE_METHOD(SerializationFixture, "Module Serialization - Function signatur
         // add(int, int) -> int
         writer.addExportedFunction(
             ISYM("add"), addMangle, intType,
-            {{ISYM("a"), intType}, {ISYM("b"), intType}}, 0, ISymbol(), BorrowFacts());
+            {{ISYM("a"), intType}, {ISYM("b"), intType}}, 0, ISymbol(), BorrowFacts(), StackSummary{});
 
         // sin(double) -> double
         writer.addExportedFunction(
             ISYM("sin"), sinMangle, doubleType,
-            {{ISYM("x"), doubleType}}, 0, ISymbol(), BorrowFacts());
+            {{ISYM("x"), doubleType}}, 0, ISymbol(), BorrowFacts(), StackSummary{});
 
         // print() -> void
         writer.addExportedFunction(
-            ISYM("print_hello"), printHelloMangle, voidType, {}, 0, ISymbol(), BorrowFacts());
+            ISYM("print_hello"), printHelloMangle, voidType, {}, 0, ISymbol(), BorrowFacts(), StackSummary{});
 
         requireWrite(writer, path);
     }
@@ -2680,7 +2681,7 @@ TEST_CASE_METHOD(SerializationFixture,"IR Serialization - Simple function roundt
             writer.addExportedFunction(ISYM("add"),
                 CallableRegistry::mangleName(ISYM("add"), {intType, intType, intType}),
                 intType,
-                {{ISYM("a"), intType}, {ISYM("b"), intType}}, 0, ISymbol(), BorrowFacts());
+                {{ISYM("a"), intType}, {ISYM("b"), intType}}, 0, ISymbol(), BorrowFacts(), StackSummary{});
         });
     }
 
@@ -3005,7 +3006,7 @@ TEST_CASE_METHOD(SerializationFixture,"IR Serialization - From source roundtrip"
                 auto* func = ir->getFunction(fnName);
                 if (func) {
                     writer.addExportedFunction(fnName, func->name, func->returnType, func->params, 0,
-                                               func->module, exportBorrowFacts(func));
+                                               func->module, exportBorrowFacts(func), exportStackSummary(func));
                 }
             }
         });
@@ -3556,7 +3557,7 @@ TEST_CASE_METHOD(SerializationFixture, "Module Serialization - Buffer type round
             ISYM("sum_buf"),
             CallableRegistry::mangleName(ISYM("sum_buf"), {intType, bufType}),
             intType,
-            {{ISYM("buf"), bufType}}, 0, ISymbol(), BorrowFacts());
+            {{ISYM("buf"), bufType}}, 0, ISymbol(), BorrowFacts(), StackSummary{});
         requireWrite(writer, path);
     }
 

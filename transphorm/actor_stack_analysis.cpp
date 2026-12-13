@@ -1,13 +1,16 @@
 #include <transphorm/actor_stack_analysis.h>
 
+#include <transphorm/actor_charging.h>   // isChargingName, plainOfChargingName
 #include <transphorm/callable_registry.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
+#include <transphorm/stack_summary.h>
 #include <transphorm/type_info.h>
 
 #include <transphorm/cfg/cfg_debug.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -50,8 +53,14 @@ struct StackNode {
     // Its frame is NOT counted -- see the note in buildGraph.
     bool callsExtern = false;
     // The first direct call to a Phorm function whose body is not in this IR (at a module's
-    // compile, a function of a module it imports). Not counted either.
+    // compile, a function of a module it imports) and that has no stack summary. Not counted.
     ISymbol unlinkedCallee;
+    // Its calls into functions whose bodies are not here but whose module summarised them
+    // (StackSummary): the deepest such summary and its callee, counted as a callee's would be,
+    // and the first one with no bound.
+    size_t importedBytes = 0;
+    ISymbol importedVia;
+    ISymbol importedUnbounded;
 };
 
 enum class Colour { White, Grey, Black };
@@ -60,10 +69,12 @@ struct NodeResult {
     size_t maxBytes = 0;
     ActorStackUnbounded unbounded = ActorStackUnbounded::No;
     int  cause      = -1;      // the node the recursion re-entered, when unbounded
+    ISymbol causeImported;     // or, at -1, the other module's function whose summary is unbounded
     int  bestSucc   = -1;
     bool viaWidened = false;   // chosen path crosses a widened indirect edge
     bool viaExtern  = false;   // chosen path calls something with no body
     ISymbol viaUnlinked;       // chosen path calls a body not in this IR: the first such callee
+    ISymbol viaImported;       // chosen path ends in another module's summarised function
 };
 
 // Resolve a CALL's callee to a Function, or null, through linkedFunction() --
@@ -113,6 +124,19 @@ static void widenIndirect(const Instruction& in,
     }
 }
 
+// The stack summary a call to `ci` is priced at. A module's actor code calls the charging version
+// of an imported function (`f$actor`), and that version is built only at the program's link, after
+// the module's compile: until then it has no summary of its own, and it is priced at its plain
+// function's. The two have one call graph (a charging version is the same body with reduction
+// checks), so the plain summary's recursion verdict is the charging version's; its bytes leave out
+// what the checks add to each frame.
+static StackSummary summaryOf(const CallableInfo* ci, const CallableRegistry& callables) {
+    if (!ci) return StackSummary{};
+    if (ci->stackSummary.known || !isChargingName(ci->mangledName)) return ci->stackSummary;
+    const CallableInfo* plain = callables.get(plainOfChargingName(ci->mangledName), ci->module);
+    return plain ? plain->stackSummary : StackSummary{};
+}
+
 static std::vector<StackNode> buildGraph(IR& ir,
                                          std::unordered_map<const Function*, int>& index) {
     std::vector<StackNode> nodes;
@@ -143,6 +167,19 @@ static std::vector<StackNode> buildGraph(IR& ir,
             if (std::find(seen.begin(), seen.end(), to) != seen.end()) return;
             seen.push_back(to);
             n.callees.push_back({to, widened});
+        };
+        // A call the bound cannot follow into (its body is not in this IR): priced at its
+        // module's summary when it has one, else named on the finding as not counted.
+        auto unfollowed = [&](const CallableInfo* ci, ISymbol name) {
+            const StackSummary s = summaryOf(ci, ir.callables);
+            if (!s.known) {
+                if (n.unlinkedCallee.empty()) n.unlinkedCallee = name;
+            } else if (s.unbounded) {
+                if (n.importedUnbounded.empty()) n.importedUnbounded = name;
+            } else if (s.bytes > n.importedBytes) {
+                n.importedBytes = s.bytes;
+                n.importedVia = name;
+            }
         };
 
         for (auto& blk : n.fn->blocks) {
@@ -196,14 +233,13 @@ static std::vector<StackNode> buildGraph(IR& ir,
                 }
                 if (!callee) {
                     // A Phorm function the bound cannot follow into: at a module's compile,
-                    // one of an imported module, whose body is not linked in. Not counted,
-                    // and named on the finding so the bound does not pass for complete.
+                    // one of an imported module, whose body is not linked in.
                     if (in.op == OpRegistry::CALL &&
                         (!in.callTarget || in.callTarget->kind == CallableInfo::ImplKind::FUNCTION)) {
                         CFG_DEBUG_PRINT("ActorStack", "  unfollowed CALL in %s -> %s (callTarget=%p)\n",
                                         n.fn->name.c_str(), in.funcName.c_str(),
                                         static_cast<const void*>(in.callTarget));
-                        if (n.unlinkedCallee.empty()) n.unlinkedCallee = in.funcName;
+                        unfollowed(in.callTarget, in.funcName);
                     }
                     continue;
                 }
@@ -211,7 +247,7 @@ static std::vector<StackNode> buildGraph(IR& ir,
                 if (it == index.end()) {   // body not linked into this IR
                     CFG_DEBUG_PRINT("ActorStack", "  unlinked callee in %s -> %s\n",
                                     n.fn->name.c_str(), callee->name.c_str());
-                    if (n.unlinkedCallee.empty()) n.unlinkedCallee = callee->name;
+                    unfollowed(callee->callable, callee->name);
                     continue;
                 }
                 addEdge(it->second, /*widened=*/false);
@@ -249,6 +285,7 @@ static const NodeResult& maxFrom(int idx,
             if (r.unbounded == ActorStackUnbounded::No) {
                 r.unbounded = sub.unbounded;
                 r.cause = sub.cause;
+                r.causeImported = sub.causeImported;
             }
             continue;
         }
@@ -261,7 +298,24 @@ static const NodeResult& maxFrom(int idx,
             r.viaWidened = e.widened || sub.viaWidened;
             r.viaExtern  = nodes[idx].callsExtern || sub.viaExtern;
             r.viaUnlinked = !nodes[idx].unlinkedCallee.empty() ? nodes[idx].unlinkedCallee : sub.viaUnlinked;
+            r.viaImported = sub.viaImported;
         }
+    }
+    // A call into another module's function counts its summary as a callee's result: a summary
+    // without a bound makes this node unbounded too (its cause is in that module).
+    const StackNode& node = nodes[idx];
+    if (!node.importedUnbounded.empty() && r.unbounded == ActorStackUnbounded::No) {
+        r.unbounded = ActorStackUnbounded::Recursion;
+        r.cause = -1;
+        r.causeImported = node.importedUnbounded;
+    }
+    if (node.importedBytes > r.maxBytes) {
+        r.maxBytes    = node.importedBytes;
+        r.bestSucc    = -1;
+        r.viaWidened  = false;
+        r.viaExtern   = node.callsExtern;
+        r.viaUnlinked = node.unlinkedCallee;
+        r.viaImported = node.importedVia;
     }
     r.maxBytes += frameBytes(nodes[idx].fn);
     colour[idx] = Colour::Black;
@@ -318,7 +372,8 @@ static bool programTakesPart(const IR& ir, const std::vector<StackNode>& nodes, 
                              const NodeResult& r, const std::vector<int>& path) {
     if (isProgramCode(nodes[actor].fn)) return true;
     if (ir.actorSpawnStackKB.count(nodes[actor].fn->name)) return true;   // it spawns the actor
-    if (r.unbounded != ActorStackUnbounded::No) return cycleHasProgramCode(nodes, r.cause);
+    // A recursion in another module's code (its summary has no bound) has no program code on it.
+    if (r.unbounded != ActorStackUnbounded::No) return r.cause >= 0 && cycleHasProgramCode(nodes, r.cause);
     for (int i : path)
         if (isProgramCode(nodes[i].fn)) return true;
     return false;
@@ -349,7 +404,8 @@ std::vector<ActorStackFinding> analyzeActorStacks(IR& ir, ActorStackScope scope)
         f.budgetBytes = budgetBytesFor(ir, nodes[i].fn);
         f.boundBytes  = r.maxBytes;
         f.unbounded   = r.unbounded;
-        f.cause       = r.cause >= 0 ? nodes[r.cause].fn->name : ISymbol();
+        f.cause       = r.cause >= 0 ? nodes[r.cause].fn->name : r.causeImported;
+        f.causeImported = r.cause < 0 && !r.causeImported.empty();
         f.viaWidened  = r.viaWidened;
         f.viaExtern   = r.viaExtern;
         f.unlinkedCallee = r.viaUnlinked;
@@ -357,8 +413,11 @@ std::vector<ActorStackFinding> analyzeActorStacks(IR& ir, ActorStackScope scope)
         std::vector<int> path;
         for (int cur = static_cast<int>(i); cur >= 0; cur = memo[cur].bestSucc) {
             path.push_back(cur);
-            f.path.push_back({nodes[cur].fn->name, frameBytes(nodes[cur].fn)});
+            f.path.push_back({nodes[cur].fn->name, frameBytes(nodes[cur].fn), false});
             if (memo[cur].bestSucc == cur) break;   // defensive
+            // The path ends in another module's function: its summary is the last frame.
+            if (memo[cur].bestSucc < 0 && !memo[cur].viaImported.empty())
+                f.path.push_back({memo[cur].viaImported, nodes[cur].importedBytes, true});
         }
         // Every actor, not just the ones over threshold. A bound BELOW the warn
         // line is the case that needs looking at when an actor overflows anyway:
@@ -383,6 +442,27 @@ std::vector<ActorStackFinding> analyzeActorStacks(IR& ir, ActorStackScope scope)
     return findings;
 }
 
+void recordStackSummaries(IR& ir, ISymbol module) {
+    std::unordered_map<const Function*, int> index;
+    std::vector<StackNode> nodes = buildGraph(ir, index);
+    // One walk for every function: a memoized result does not depend on the walk that reached
+    // it (see maxFrom), so no entry needs a clean colouring of its own.
+    std::vector<Colour> colour(nodes.size(), Colour::White);
+    std::vector<NodeResult> memo(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const Function* fn = nodes[i].fn;
+        if (fn->imported || !fn->callable || fn->callable->module != module) continue;
+        const NodeResult& r = maxFrom(static_cast<int>(i), nodes, colour, memo);
+        StackSummary s;
+        s.known = true;
+        s.unbounded = r.unbounded != ActorStackUnbounded::No;
+        s.bytes = s.unbounded ? 0 : static_cast<uint32_t>(r.maxBytes);
+        fn->callable->stackSummary = s;
+        CFG_DEBUG_PRINT("ActorStack", "summary %s: %s %u B\n", fn->name.c_str(),
+                        s.unbounded ? "unbounded" : "bound", s.bytes);
+    }
+}
+
 // The report for one finding, or "" when it is under the warning line. Sets `isError`.
 static std::string findingReport(const ActorStackFinding& f, bool& isError) {
     isError = false;
@@ -393,7 +473,8 @@ static std::string findingReport(const ActorStackFinding& f, bool& isError) {
         // its signature-matched candidates rather than giving up. The note
         // below is recursion-specific and would be nonsense on anything else.
         return "warning: actor " + actor + " (" + budgetKb + " KB stack) has no static stack bound: "
-               "recursion via " + (f.cause.empty() ? std::string("?") : f.cause.c_str()) + "\n"
+               "recursion via " + (f.cause.empty() ? std::string("?") : f.cause.c_str()) +
+               (f.causeImported ? ", of another module, which recorded it as having none" : "") + "\n"
                "  note: every function on the cycle passes the runtime stack guard at entry\n"
                "        (phorm_actor_check_preempt), so an overflow ends the actor with\n"
                "        StackOverflow, not the process -- except under the legacy linear-scan\n"
@@ -410,7 +491,8 @@ static std::string findingReport(const ActorStackFinding& f, bool& isError) {
                       " KB stack) reaches " + std::to_string(f.boundBytes) + " B along this path:\n";
     size_t depth = 0;
     for (const auto& fr : f.path) {
-        out += "  " + std::string(depth * 2, ' ') + fr.name.c_str() + "  " + std::to_string(fr.bytes) + " B\n";
+        out += "  " + std::string(depth * 2, ' ') + fr.name.c_str() + "  " + std::to_string(fr.bytes) + " B" +
+               (fr.summarized ? " (its module's bound, its calls included)" : "") + "\n";
         ++depth;
     }
     out += "  total = " + std::to_string(f.boundBytes) + " B " + (f.boundBytes > f.budgetBytes ? ">" : "<=") +

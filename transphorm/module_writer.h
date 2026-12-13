@@ -9,6 +9,7 @@
 #include <transphorm/module_facts.h>
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
+#include <transphorm/stack_summary.h>   // StackSummary (held by value)
 
 #include <vector>
 #include <unordered_map>
@@ -27,6 +28,8 @@ struct GenericTypeAlias;     // Forward declaration (defined in type_registry.h)
 uint16_t exportCallableFlags(const Function* fn);
 // Its callable's borrow facts, unknown (and so not written) when it has none.
 const BorrowFacts& exportBorrowFacts(const Function* fn);
+// Its callable's stack summary, unknown (and so not written) when it has none.
+StackSummary exportStackSummary(const Function* fn);
 
 // An internal function entry's flags (collectInternals).
 uint16_t internalEntryFlags(const Function* func);
@@ -54,11 +57,12 @@ public:
     // Module metadata
     void setModuleName(ISymbol name);
     void setSourceHash(uint64_t hash);
-    // Add exports. `borrow` is the function's inferred borrow facts (SECTION_BORROW_FACTS);
-    // an unknown one is not written.
+    // Add exports. `borrow` is the function's inferred borrow facts (SECTION_BORROW_FACTS), and
+    // `stack` its stack summary (SECTION_STACK_FACTS); an unknown one is not written.
     void addExportedFunction(ISymbol name, ISymbol mangledName, TypeInfo::ConstPointer returnType,
                              const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params,
-                             uint16_t flags, ISymbol sourceModule, const BorrowFacts& borrow);
+                             uint16_t flags, ISymbol sourceModule, const BorrowFacts& borrow,
+                             const StackSummary& stack);
     void addExportedStruct(const TypeInfo* type);
     void addExportedEnum(const TypeInfo* type);
     void addExportedActor(ISymbol name,
@@ -70,7 +74,7 @@ public:
     void addExportedOperator(ISymbol lexeme, ISymbol mangledName, TypeInfo::ConstPointer returnType,
                              const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params,
                              Fixity fixity, uint16_t extraFlags,
-                             ISymbol sourceModule, const BorrowFacts& borrow);
+                             ISymbol sourceModule, const BorrowFacts& borrow, const StackSummary& stack);
 
     // Add global variable (constants are globals with isConst=true; a
     // threadlocal is one whose offset resolves against the per-thread block).
@@ -245,6 +249,7 @@ private:
     void writeTemplateGlobals(std::vector<uint8_t>& buffer);// SECTION_TEMPLATE_GLOBALS
     void writeDependencies(std::vector<uint8_t>& buffer);
     void writeFunctionFacts(std::vector<uint8_t>& buffer);
+    void writeStackFacts(std::vector<uint8_t>& buffer);   // SECTION_STACK_FACTS
     struct ExportedFunction;
     // SECTION_BORROW_FACTS (exported functions) or SECTION_INTERNAL_BORROW_FACTS (internal).
     void writeBorrowFacts(const std::vector<ExportedFunction>& functions, std::vector<uint8_t>& buffer);
@@ -313,6 +318,7 @@ private:
         uint16_t flags;
         uint32_t sourceModuleId;  // Generic template's source module (0 = this module)
         BorrowFacts borrow;       // SECTION_BORROW_FACTS; written only when known
+        StackSummary stack;       // SECTION_STACK_FACTS; written only when known
     };
     std::vector<ExportedFunction> exportedFunctions_;
 

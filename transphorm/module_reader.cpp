@@ -36,6 +36,7 @@ void applyCallableFacts(CallableInfo& ci, const ModuleInterface::FunctionSig& fn
     if (flags & FN_INSTANTIATION) ci.instantiation = true;
     if (flags & FN_MOVES_OWNING_ARGS) ci.movesOwningArgs = true;
     if (fn.borrow.known) ci.borrowFacts = fn.borrow;
+    if (fn.stack.known) ci.stackSummary = fn.stack;
 }
 
 TypeInfo::Signature importedSignature(const TypeRegistry& types,
@@ -2094,7 +2095,35 @@ bool ModuleReader::decodeInterfaceBody() {
     shape_.borrowFacts.clear();
     if (!readBorrowFacts(SECTION_BORROW_FACTS)) return false;
     if (!readBorrowFacts(SECTION_INTERNAL_BORROW_FACTS)) return false;
+    if (!readStackFacts()) return false;
 
+    return true;
+}
+
+// SECTION_STACK_FACTS into shape_.stackFacts. An absent section is no summaries, not an error.
+bool ModuleReader::readStackFacts() {
+    shape_.stackFacts.clear();
+    const SectionEntry* sec = findSection(SECTION_STACK_FACTS);
+    if (!sec) return true;
+    if (sec->offset + sec->size > size_ || sec->size < sizeof(uint32_t)) {
+        error_ = "Stack facts section is malformed";
+        return false;
+    }
+    uint32_t count = 0;
+    std::memcpy(&count, base_ + sec->offset, sizeof(count));
+    if (sizeof(uint32_t) + size_t(count) * sizeof(StackFactsEntry) > sec->size) {
+        error_ = "Stack facts section is shorter than its count";
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        StackFactsEntry e;
+        std::memcpy(&e, base_ + sec->offset + sizeof(uint32_t) + i * sizeof(StackFactsEntry), sizeof(e));
+        StackSummary s;
+        s.known = true;
+        s.unbounded = e.unbounded != 0;
+        s.bytes = e.bytes;
+        shape_.stackFacts[e.mangledNameStringId] = s;
+    }
     return true;
 }
 
@@ -2185,6 +2214,8 @@ ModuleInterface::FunctionSig ModuleReader::functionSigOf(const FunctionEntry& en
     }
     auto borrow = shape_.borrowFacts.find(entry.mangledNameStringId);
     if (borrow != shape_.borrowFacts.end()) sig.borrow = borrow->second;
+    auto stack = shape_.stackFacts.find(entry.mangledNameStringId);
+    if (stack != shape_.stackFacts.end()) sig.stack = stack->second;
     return sig;
 }
 
@@ -3404,6 +3435,7 @@ static const char* dumpSectionName(uint32_t type) {
     case SECTION_ACTOR_CHARGING:        return "ACTOR_CHARGING";
     case SECTION_BORROW_FACTS:          return "BORROW_FACTS";
     case SECTION_INTERNAL_BORROW_FACTS: return "INTERNAL_BORROW_FACTS";
+    case SECTION_STACK_FACTS:           return "STACK_FACTS";
     default:                            return nullptr;
     }
 }

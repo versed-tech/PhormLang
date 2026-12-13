@@ -7,6 +7,7 @@
 #include <transphorm/ISymbol.h>
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
+#include <transphorm/stack_summary.h>   // StackSummary (held by value)
 #include <transphorm/type_registry.h>
 
 #include <cstdint>
@@ -44,6 +45,7 @@ struct ModuleInterface {
         uint16_t flags;
         ISymbol sourceModule;  // Generic template's source module (empty = this module)
         BorrowFacts borrow;    // SECTION_BORROW_FACTS; unknown when the module wrote none
+        StackSummary stack;    // SECTION_STACK_FACTS; unknown when the module wrote none
     };
     std::vector<FunctionSig> functions;
 
@@ -488,6 +490,7 @@ private:
     // caller adds the params, which the exported and internal tables store differently.
     ModuleInterface::FunctionSig functionSigOf(const FunctionEntry& entry);
     bool readBorrowFacts(SectionType type);
+    bool readStackFacts();   // SECTION_STACK_FACTS into shape_.stackFacts
 
     // Type resolution. resolveTypeId takes an id as the bytes spell it; resolveEntryTypeId an
     // id into this reader's table, as its entries spell them. The two differ only for a
@@ -610,6 +613,8 @@ private:
         std::vector<StoredGenericAlias>  genericAliases;
         // SECTION_BORROW_FACTS, by the function's mangled-name string id.
         std::unordered_map<uint32_t, BorrowFacts> borrowFacts;
+        // SECTION_STACK_FACTS, by the function's mangled-name string id.
+        std::unordered_map<uint32_t, StackSummary> stackFacts;
     };
     ModuleShape shape_;
 

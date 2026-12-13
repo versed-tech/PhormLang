@@ -1495,7 +1495,11 @@ std::shared_ptr<const ModuleFacts> ModuleLoader::storeFacts(ISymbol module) {
 
 void ModuleLoader::applyImportedFacts(CallableRegistry& callables, ISymbol self) {
     // Per module, its facts by mangled name; a module with none published is remembered too.
-    std::unordered_map<ISymbol, std::unordered_map<ISymbol, uint16_t>> byModule;
+    struct ByName {
+        std::unordered_map<ISymbol, uint16_t> bits;
+        std::unordered_map<ISymbol, StackSummary> stack;
+    };
+    std::unordered_map<ISymbol, ByName> byModule;
     std::unordered_set<ISymbol> none;
     for (const auto& up : callables.allCallables()) {
         CallableInfo* ci = up.get();
@@ -1504,13 +1508,16 @@ void ModuleLoader::applyImportedFacts(CallableRegistry& callables, ISymbol self)
         if (it == byModule.end()) {
             const std::shared_ptr<const ModuleFacts> f = storeFacts(ci->module);
             if (!f) { none.insert(ci->module); continue; }
-            it = byModule.emplace(ci->module, std::unordered_map<ISymbol, uint16_t>{}).first;
-            for (const auto& [name, bits] : f->bits) it->second.emplace(name, bits);
+            it = byModule.emplace(ci->module, ByName{}).first;
+            for (const auto& [name, bits] : f->bits) it->second.bits.emplace(name, bits);
+            for (const auto& [name, summary] : f->stack) it->second.stack.emplace(name, summary);
         }
         // Only a name the image lists, as a load ORs the facts in: a specialization built here
         // under that module's name carries this compile's own inferred facts.
-        auto b = it->second.find(ci->mangledName);
-        if (b == it->second.end()) continue;
+        auto s = it->second.stack.find(ci->mangledName);
+        if (s != it->second.stack.end()) ci->stackSummary = s->second;
+        auto b = it->second.bits.find(ci->mangledName);
+        if (b == it->second.bits.end()) continue;
         ci->purity = static_cast<CallableInfo::Purity>(purityFromFlags(b->second));
         ci->alwaysTerminates = terminatesFromFlags(b->second);
         ci->inertForActors = (b->second & FN_INERT_FOR_ACTORS) != 0;

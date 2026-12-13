@@ -666,6 +666,7 @@
     <ClInclude Include="Strng.h" />
     <ClInclude Include="ISymbol.h" />
     <ClInclude Include="symbols.h" />
+    <ClInclude Include="stack_summary.h" />
     <ClInclude Include="strng_hash.h" />
     <ClInclude Include="target_isa.h" />
     <ClInclude Include="type_checker.h" />
