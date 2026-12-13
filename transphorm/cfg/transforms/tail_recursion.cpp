@@ -21,6 +21,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -164,6 +165,26 @@ static bool rotateTreLoop(CFG& cfg, AnalysisManager& am, CFGBlock* header,
             }
         }
     }
+    // A value the guard defines is used only inside the guard: each of its two copies below gets
+    // its own names for them, and a use outside would need a merge of the two (a phi at the new
+    // header and at the exit) that this does not build.
+    {
+        VRegSet guardDefs;
+        for (size_t i = nphi; i < hins.size(); ++i) {
+            const VReg d = InstrAccess::getDef(hins[i]);
+            if (x64::isVirtualReg(d)) guardDefs.insert(d);
+        }
+        VRegList uses;
+        for (auto& blkPtr : cfg.blocks) {
+            CFGBlock* b = blkPtr.get();
+            if (b == header || !b->reachable || !b->irBlock) continue;   // the header is the guard
+            for (const Instruction& in : b->irBlock->instructions) {
+                uses.clear();
+                InstrAccess::getUses(in, uses);
+                for (VReg u : uses) if (guardDefs.count(u)) return bail("a guard value is used outside the guard");
+            }
+        }
+    }
     if (trace) treTrace(cfg.function, "rotate: shape OK (%zu phis, guard %zu)", nphi, hins.size() - nphi);
     long entryPredIdx = -1, bodyPredIdx = -1;
     for (size_t i = 0; i < header->predecessors.size(); ++i) {
@@ -245,11 +266,22 @@ static bool rotateTreLoop(CFG& cfg, AnalysisManager& am, CFGBlock* header,
 
     // Both terminators become a copy of the guard: the entry copy tests the
     // pre-loop values, the body copy tests what the next iteration would carry.
+    // Each copy names the values it defines afresh (cfgMintDef): with the header's
+    // names kept, every guard def was defined twice, which is not SSA, and the
+    // allocator, whose dead-def rule takes one def per value, gave a dead `r = 0`
+    // copied into the latch the register of a value live across it (fact_wrap at
+    // -O0, once the remat hoist stopped moving the constant out of the loop).
     const std::vector<Instruction> guard(hins.begin() + static_cast<long>(nphi), hins.end());
+    auto appendGuardCopy = [&](std::vector<Instruction>& to, std::unordered_map<VReg, VReg> M) {
+        for (const Instruction& g : guard) {
+            cfgMintDef(g, M, minter);
+            to.push_back(cfgCloneRemap(g, M));
+        }
+    };
     if (!eins.empty()) eins.pop_back();
-    for (const Instruction& g : guard) eins.push_back(cfgCloneRemap(g, toEntryVal));
+    appendGuardCopy(eins, toEntryVal);
     if (!bins.empty()) bins.pop_back();
-    for (const Instruction& g : guard) bins.push_back(cfgCloneRemap(g, toBodyVal));
+    appendGuardCopy(bins, toBodyVal);
 
     // RETURN, not a jump to the exit: a jump keeps this block a PREDECESSOR and
     // the exit phis gain a third incoming edge with no value for it.

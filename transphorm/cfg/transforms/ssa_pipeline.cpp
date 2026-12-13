@@ -10666,32 +10666,21 @@ void SsaPipeline::foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool didF
     // LoopAnalysis first so blk->loop is populated.
     // ------------------------------------------------------------------
     am.getResult<LoopAnalysis>(cfg);
-    {
-        // 2.35: hoist loop-invariant rematerializable chains to
-        // the preheader BEFORE 2.4, so the freshly-hoisted constant is now
-        // materialized outside the loop and step 2.4's loop-gate leaves it
-        // unfolded. No CFG structure change → cached LoopAnalysis stays valid.
-        size_t n = hoistRematChains(cfg, am);
+    // 2.35: hoist loop-invariant rematerializable chains to the preheader BEFORE 2.4, so the
+    // freshly-hoisted constant is materialized outside the loop and step 2.4's loop-gate leaves
+    // it unfolded. A loop optimization, so its row's level (O2) decides; it ran at every level
+    // before, and at -O0 its own liveness rebuild was most of its cost. The hoist moves defs
+    // into the preheader without changing the CFG's structure, so runSsaPass's Instrs
+    // invalidation is the whole of it: liveness and interference are rebuilt from the new
+    // positions (without that the colourer packed simultaneously-live hoisted constants into one
+    // register), and reachability, dominance and loops stay cached.
+    runSsaPass(PassId::SsaRematHoist, cfg, am, [&]() -> bool {
+        const size_t n = hoistRematChains(cfg, am);
         if (n && cfgDebugActive())
             CFG_DEBUG_PRINT("RematHoist", "%s: hoisted %zu remat chain(s) out of loops\n",
                             cfg.function ? cfg.function->name.c_str() : "?", n);
-        // The hoist moves defs from loop bodies into the preheader — it does
-        // NOT change loop/CFG STRUCTURE (so LoopAnalysis stays valid), but it
-        // DOES change instruction positions and therefore liveness /
-        // interference. Drop cached analyses so every downstream consumer
-        // (SsaLivenessAnalysis, InterferenceGraph, computeLiveAcrossCall) sees
-        // the hoisted defs' new loop-spanning live ranges. Without this the
-        // colourer builds interference on the pre-hoist liveness and packs
-        // simultaneously-live hoisted constants into one register.
-        // Instruction-only (defs moved between blocks; edges unchanged) → the
-        // subsequent Reach/Dom/Loop getResults are now cache hits.
-        if (n) {
-            am.invalidate(ChangeKind::Instrs);
-            am.getResult<ReachabilityAnalysis>(cfg);
-            am.getResult<DominanceAnalysis>(cfg);
-            am.getResult<LoopAnalysis>(cfg);
-        }
-    }
+        return n != 0;
+    });
 
     // ------------------------------------------------------------------
     // 2.355 (A / LSR step A): post-lowering SSA LICM -- hoist

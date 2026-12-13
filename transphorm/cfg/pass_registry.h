@@ -133,6 +133,9 @@ enum class PassLevel : uint8_t {
     X(SsaHoistIndexAddend,  "Ssa::HoistIndexAddend", SsaOpt,      false, Instrs, O2)               \
     X(SsaFoldLoadIntoAlu,   "Ssa::FoldLoadIntoAlu",  SsaOpt,      false, Instrs, O1)               \
     X(SsaBSwapRecognize,    "Ssa::BSwapRecognize",   SsaOpt,      false, Instrs, O2)               \
+    /* Loop-invariant rematerializable chains to the preheader, before the FP-constant  */        \
+    /* fold reads which constants are inside a loop: a loop optimization, as LICM is.   */        \
+    X(SsaRematHoist,        "Ssa::RematHoist",       SsaOpt,      false, Instrs, O2)               \
     X(SsaIndVarWiden,       "Ssa::IndVarWiden",      SsaOpt,      false, Instrs, O2)               \
     X(SsaLoopGuardElim,     "Ssa::LoopGuardElim",    SsaOpt,      false, Cfg   , O2)               \
     X(SsaJumpThread,        "Ssa::JumpThread",       SsaOpt,      false, Cfg   , O2)               \
