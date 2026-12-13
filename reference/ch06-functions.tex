@@ -505,25 +505,38 @@ function main() -> int {
 
 \subsection{State Across Calls}
 
-A closure's captures are its own copies, taken when it is created, and every call starts from them.
-State that must change from one call to the next lives outside the closure, and the closure
-captures a pointer to it. The pointer's referent must outlive the closure:
+A closure's captures are its own copies, taken when it is created, and they live as long as the
+closure does. A write to one changes the closure's copy, and the next call sees it; the variable
+outside the closure is never touched. A closure is therefore a small object with state:
 
 \begin{lstlisting}
-struct Pulse { int size; int dir; int minSize; int maxSize; }
+function make_pulse(int minSize, int maxSize) -> closure() -> int {
+    int size = minSize;
+    int dir = 1;
+    return closure () -> int {
+        int out = size;
+        size += dir;                // the closure's own size, kept for the next call
+        if (size == maxSize || size == minSize) { dir = -dir; }
+        return out;
+    };
+}
 
-Pulse p;
-p.size = 1; p.dir = 1; p.minSize = 1; p.maxSize = 4;
-Pulse* ps = &p;
-auto pulse = closure () -> int {
-    int out = ps.size;          // auto-deref through the captured pointer
-    ps.size += ps.dir;
-    if (ps.size >= ps.maxSize) { ps.size = ps.maxSize; ps.dir = -1; }
-    else if (ps.size <= ps.minSize) { ps.size = ps.minSize; ps.dir = 1; }
-    return out;
-};
+auto pulse = make_pulse(1, 4);
 // pulse() returns 1 2 3 4 3 2 1 2 ...
 \end{lstlisting}
+
+Copying a closure copies its state: the copy carries on from where the original was, and the two
+change independently from then on. State the closure should share with code outside it, or with
+another closure, lives outside and is reached through a captured pointer:
+
+\begin{lstlisting}
+int count = 0;
+int* pc = &count;
+auto tick = closure () -> void { pc += 1; };   // auto-deref: count += 1
+tick(); tick();                                // count == 2
+\end{lstlisting}
+
+The pointer's referent must outlive the closure.
 
 \subsection{Closure or Coroutine?}
 

@@ -1965,10 +1965,15 @@ public:
     void emitVoidCall(const CallableInfo* callable, std::vector<VReg> args,
                       std::vector<TypeInfo::ConstPointer> argTypes,
                       int64_t scopeId);
-    void emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout);
+    // Bind each env slot's variable. `writer`: a CLOSURE's body, which runs once per call: a plain
+    // capture it writes (Node::writesParam) is bound to its slot, so the write persists to the
+    // next call. Null where the env is bound once for the body's whole life (a coroutine, an
+    // actor), whose own copy already persists.
+    void emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout, const Node* writer);
     // Open the body of a function whose param 0 is its environment (`__env`): the
-    // function context, its scope and parameters, then the captures loaded from the env.
-    void beginEnvBody(Function* func, const EnvironmentLayout& envLayout);
+    // function context, its scope and parameters, then the captures loaded from the env
+    // (`writer` as emitEnvLoadVars).
+    void beginEnvBody(Function* func, const EnvironmentLayout& envLayout, const Node* writer);
     // The environment a coroutine function's or an actor's arguments travel in: one slot per
     // parameter of fnType, in order, laid out by type alone (so a spawn site, which has no
     // parameter names, builds the layout its body binds; pass placeholder names there).

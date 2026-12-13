@@ -241,8 +241,9 @@ VReg IRGen::genClosure(const Node& expr) {
         func->params.push_back({closure.paramNames[i], paramType});
     }
 
-    // 6-7. Initialize function context, load captured variables from environment
-    beginEnvBody(func.get(), envLayout);
+    // 6-7. Initialize function context, load captured variables from environment: a capture the
+    // body writes keeps the write for the next call.
+    beginEnvBody(func.get(), envLayout, closure.body.get());
     std::vector<ISymbol> bound = closure.paramNames;
     bound.insert(bound.end(), envLayout.names.begin(), envLayout.names.end());
     prescanBody(*closure.body, bound);
@@ -645,8 +646,9 @@ VReg IRGen::genCoroutineLiteral(const Node& expr) {
         throw std::runtime_error("genCoroutineLiteral: a coroutine literal reached IRGen with parameters");
     }
 
-    // 6-7. Initialize function context, load captured variables from environment
-    beginEnvBody(func.get(), envLayout);
+    // 6-7. Initialize function context, load captured variables from environment (once, for the
+    // coroutine's whole life: its copies persist without being bound to the env)
+    beginEnvBody(func.get(), envLayout, nullptr);
     prescanBody(*coroLit.body, envLayout.names);
 
     // Anything nested inside THIS coroutine's body inherits its module (the enclosing spec's).

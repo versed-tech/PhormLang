@@ -73,7 +73,7 @@ void IRGen::genActorFunctionDecl(const Node& decl) {
     // platform convention ever classifies an actor's parameters (genSpawnExpr builds the env
     // over the same layout). The env owns them; the body borrows.
     func->params.push_back({ISYM("__env"), types_.builtins().t_byte_ptr});
-    beginEnvBody(func.get(), paramEnvLayout(ad.paramNames, ad.type));
+    beginEnvBody(func.get(), paramEnvLayout(ad.paramNames, ad.type), nullptr);   // runs once
     // Its own size starts the inliner's growth tally (beginEnvBody reset it to "no size", which
     // the limit reads as "no limit").
     startSuspendableGrowthTally(ad.name, ad.selfCost);

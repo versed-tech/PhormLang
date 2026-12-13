@@ -3367,17 +3367,17 @@ EnvironmentLayout IRGen::paramEnvLayout(const std::vector<ISymbol>& paramNames,
     return layout;
 }
 
-void IRGen::beginEnvBody(Function* func, const EnvironmentLayout& envLayout) {
+void IRGen::beginEnvBody(Function* func, const EnvironmentLayout& envLayout, const Node* writer) {
     beginFunctionBody(func);
     pushScope();
     setupParams(func->params);
     // The env register that setupParams allocated for param[0] (__env).
-    emitEnvLoadVars(func->paramVirtRegs[0], envLayout);
+    emitEnvLoadVars(func->paramVirtRegs[0], envLayout, writer);
 }
 
 // Load captured variables from an environment buffer into local scope.
 // Declares each variable: a load from its slot, or the slot's address.
-void IRGen::emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout) {
+void IRGen::emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout, const Node* writer) {
     for (size_t i = 0; i < envLayout.size(); ++i) {
         TypeInfo::ConstPointer varType = envLayout.types[i];
         int32_t offset = static_cast<int32_t>(envLayout.offsets[i]);
@@ -3397,7 +3397,10 @@ void IRGen::emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout) {
         // of such a parameter does), and a mutation lands in the env. Loading the handle
         // into a register would make `return c` hand out the env's own buffer, and a
         // closure returning a captured int[] would double-free.
-        if (types_.needsCleanup(varType)) {
+        // A plain capture a closure's body writes is bound the same way, to its slot: the
+        // closure's copy is the env's, and a write a call makes is there at the next call.
+        // One only read is loaded below, so its reads stay in a register.
+        if (types_.needsCleanup(varType) || (writer && writer->writesParam(envLayout.names[i], false, types_))) {
             declareVar(envLayout.names[i],
                        VarInfo(Home::ofRegister(emitAddrAt(envReg, offset), varType, true),
                                Drop::Never, Own::Borrowed, varType));
@@ -7626,7 +7629,7 @@ const CallableInfo* IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::Co
     // Load the declared parameters out of the environment — same
     // sequence the closure body path emits.
     VReg envReg = bodyFunc->paramVirtRegs[0];
-    emitEnvLoadVars(envReg, layout);
+    emitEnvLoadVars(envReg, layout, nullptr);   // a coroutine's body: bound once for its life
 
     genBlock(body);
 
