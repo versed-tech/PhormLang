@@ -128,17 +128,6 @@ struct ClassState {
 // ("live across any call => callee-saved register"), and `forbid` carries the precise
 // per-value replacement when a refinement relaxes that rule. Relaxing one without
 // installing the other leaves a call-live value unconstrained.
-// WHY a colour was forbidden, parallel to `forbid`. A bare mask tells a colour
-// failure "RAX,RCX,RDX are out" and not which rule put them there, which is the
-// difference between a report you can act on and a register list you cannot.
-// Bits, because a value can collect a forbid from more than one rule.
-enum ForbidReason : uint32_t {
-    FORBID_NONE            = 0,
-    FORBID_OPERAND         = 1u << 0,  // the instruction pins/refuses this operand's register
-    FORBID_ACROSS_CLOBBER  = 1u << 1,  // value is live ACROSS an instruction that writes it
-    FORBID_ACROSS_CALL     = 1u << 2,  // live across a CALL, barred from that callee's real clobbers
-};
-
 struct AcrossCallConstraints {
     VRegToColors forbid;         // per-value forbidden colours
     VRegToU32 forbidReason;      // parallel ForbidReason bits; empty = unrecorded
@@ -222,6 +211,7 @@ public:
     // path and the recompute path both install a mask and each must carry its
     // own reasons; wiring only one leaves the report saying "not recorded".
     void setForbidReasonGpr(VRegToU32 m) { gpr_.pendingForbidReason = std::move(m); }
+    void setForbidReasonXmm(VRegToU32 m) { xmm_.pendingForbidReason = std::move(m); }
     void setForbiddenColorsXmm(VRegToColors m) { xmm_.pendingForbiddenColors = std::move(m); }
     void setPreferredColorsGpr(VRegToInt m) { gpr_.pendingPreferredColors = std::move(m); }
     void setPreferredColorsXmm(VRegToInt m) { xmm_.pendingPreferredColors = std::move(m); }

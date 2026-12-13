@@ -120,6 +120,12 @@ PhysRegSet siteGprClobbers(const Function* fn, const Instruction& in, AnalysisMa
 VRegToColors computeForbiddenGprColors(CFG& cfg, AnalysisManager& am, bool useRsp,
                                        bool hardForbidShiftRcx, VRegToU32* reasonsOut);
 
+// The vector analogue: per value, the XMM colours the colourer may not use (operand rules,
+// D7's 16..31 for a value held below 16, #asm pins, a SysV pair return's XMM0:XMM1), with
+// the rule behind each in `reasonsOut` (ForbidReason bits). BeladySpill's set-fit reads
+// the same map, so the spiller budgets exactly the seats the colourer gives.
+VRegToColors computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am, VRegToU32& reasonsOut);
+
 // Eliminate a rotated loop's entry guard when SCEV proves the
 // loop always runs >= 1 iteration (its skip edge is provably dead). Returns the
 // number of guards eliminated. PHORM_SCEV-gated (default-off). Runs in the SSA

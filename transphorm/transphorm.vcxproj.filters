@@ -1086,6 +1086,9 @@
     <ClInclude Include="cfg\transforms\fp_contract.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
+    <ClInclude Include="cfg\transforms\forbid_reason.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
     <ClInclude Include="cfg\transforms\integrated_alloc.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>

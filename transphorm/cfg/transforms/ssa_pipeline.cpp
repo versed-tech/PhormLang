@@ -64,6 +64,7 @@
 #include <transphorm/cfg/transforms/direct_call.h>             // directKnownCalls
 #include <transphorm/cfg/transforms/dominating_condition.h>    // provenSignedHeadroom
 #include <transphorm/cfg/transforms/eq_exit_unroll.h>          // unrollEqualityExitLoops
+#include <transphorm/cfg/transforms/forbid_reason.h>           // the provenance each forbid records
 #include <transphorm/cfg/transforms/fp_const_fold.h>
 #include <transphorm/cfg/transforms/fp_contract.h>             // contractFpMulAdd
 #include <transphorm/cfg/transforms/if_convert_arms.h>
@@ -145,6 +146,30 @@ static void noteCensus(const CFG& cfg, const char* site, size_t n) {
     if (!on || n == 0) return;
     fprintf(stderr, "[REGALLOC-CENSUS] %s %s %zu\n", cfg.function ? cfg.function->name.c_str() : "?", site, n);
 }
+Flag kConstraintTrace{"constraint-trace", FlagTier::Debug, CacheImpact::RuntimeOnly, "", "trace, for functions whose name contains this text, every colour constraint the allocator builds: each XMM forbid with its rule and the instruction behind it, and each value made must-callee with the clobber it is live across"};
+
+// The function constraint-trace names, or null when off or another function.
+static const char* constraintTraceFn(const Function* fn) {
+    static const std::string name = kConstraintTrace.asStr();
+    if (name.empty() || !fn || std::string(fn->name.c_str()).find(name) == std::string::npos) return nullptr;
+    return fn->name.c_str();
+}
+
+// One constraint-trace line: `v` took `what` (colours in `colors`, empty for a must-callee)
+// because of instruction `i` of `blk`.
+static void traceConstraint(const Function* fn, VReg v, const char* what, ColorSet colors,
+                            const CFGBlock* blk, size_t i, const Instruction& I) {
+    const char* name = constraintTraceFn(fn);
+    if (!name) return;
+    std::string regs;
+    colors.forEach([&](int c) {
+        if (!regs.empty()) regs += ",";
+        regs += "xmm" + std::to_string(c);
+    });
+    fprintf(stderr, "[CONSTRAINT] %s v%u %s%s%s at %s:%zu `%s`\n", name, static_cast<unsigned>(v.num()), what,
+            regs.empty() ? "" : " ", regs.c_str(), blockId(blk).c_str(), i, renderInstr(I).c_str());
+}
+
 Flag kFoldConstGuards{"fold-const-guards", FlagTier::Internal, CacheImpact::ModuleOutput, true, "SSA: after the loop passes, fold the branches whose compare is two constants (a constant-trip loop's entry guard and the vectorizer's and unroller's tests on the same trip). Default ON"};
 Flag kCalleePrefNeedsCall{"callee-pref-needs-call", FlagTier::Internal, CacheImpact::ModuleOutput, true, "a value live across only an instruction's implicit writes (a shift's RCX, a divide's RAX and RDX), and no call, takes no callee-saved preference"};
 
@@ -190,13 +215,21 @@ void computeLiveAcrossCall(CFG& cfg, AnalysisManager& am,
     // colour, and a callee-saved register buys it nothing. Required callee-saved, it took
     // xmm6..15, the seats a value held below 16 needs (fill_normal's lane-call loop at v4:
     // five ymm values there, the scalars then failing one point at a time).
-    auto recordVReg = [&](VReg vr, bool gprClobber, bool fullClobber, bool maskClobber) {
+    auto recordVReg = [&](VReg vr, bool gprClobber, bool fullClobber, bool maskClobber,
+                          const CFGBlock* blk, size_t i, const Instruction& I) {
         if (InstrAccess::isXmmVirtual(vr, fn)) {
-            if (fullClobber && !(fn && widerThanXmm(fn->typeOf(vr).bytes))) outXmm.insert(vr);
+            if (fullClobber && !(fn && widerThanXmm(fn->typeOf(vr).bytes))) {
+                outXmm.insert(vr);
+                traceConstraint(fn, vr, "must-callee (xmm, live across)", ColorSet{}, blk, i, I);
+            }
         } else if (InstrAccess::isMaskVirtual(vr, fn)) {
-            if (maskClobber) outMask.insert(vr);
+            if (maskClobber) {
+                outMask.insert(vr);
+                traceConstraint(fn, vr, "must-callee (mask, live across)", ColorSet{}, blk, i, I);
+            }
         } else if (gprClobber) {
             outGpr.insert(vr);
+            traceConstraint(fn, vr, "must-callee (gpr, live across)", ColorSet{}, blk, i, I);
         }
     };
     const bool masks = fn && fn->holdsMasks;
@@ -210,7 +243,7 @@ void computeLiveAcrossCall(CFG& cfg, AnalysisManager& am,
             const bool maskClobber = masks && InstrAccess::clobbersMaskFile(instrs[i].op);
             if (!gprClobber && !maskClobber) continue;
             forEachLiveAcross(*live, regional, blk.get(), i, [&](VReg vr) {
-                recordVReg(vr, gprClobber, fullClobber, maskClobber);
+                recordVReg(vr, gprClobber, fullClobber, maskClobber, blk.get(), i, instrs[i]);
             });
         }
     }
@@ -674,10 +707,12 @@ computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
 // specifically, not just "any caller-saved" or "any callee-saved".
 //
 // Returns a vreg -> forbid-mask map keyed by colour ; consumers route it
-// to the colourer via `setForbiddenColorsXmm`.
-static VRegToColors
-computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
+// to the colourer via `setForbiddenColorsXmm`. `reasonsOut` takes which rule
+// forbade each value (ForbidReason bits), as computeForbiddenGprColors' does.
+VRegToColors
+computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am, VRegToU32& reasonsOut) {
     VRegToColors forbidden(computeMaxVReg(cfg) + 1);
+    reasonsOut.assign(forbidden.size(), 0u);
     auto live = am.getResult<SsaLivenessAnalysis>(cfg);
     if (!live) return forbidden;
     const RegionalLivenessResult* regional = live->regionalIfEnabled(cfg, am);
@@ -687,6 +722,16 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
     const uint32_t kVecColors = allocatableXmmCount();
     const ColorSet evexColors = ColorSet::below(kVecColors) - ColorSet::below(x64::NUM_XMM_REGS);
     VRegList below16;   // InstrAccess::vecValuesBelow16's, per instruction
+
+    // Every forbid goes through here: the colours, the rule's reason bit, and the
+    // constraint-trace line naming the instruction behind it.
+    auto forbidAt = [&](VReg v, ColorSet colors, uint32_t why, const char* rule,
+                        const CFGBlock* b, size_t idx) {
+        addColorsGrowing(forbidden, v, colors);
+        if (v.num() >= reasonsOut.size()) reasonsOut.resize(v.num() + 1, 0u);
+        reasonsOut[v.num()] |= why;
+        traceConstraint(fn, v, rule, colors, b, idx, b->irBlock->instructions[idx]);
+    };
 
     // Every ASM_BLOCK's reserved physregs (in / out / clobber), of which the XMM ones count.
     // Same marshal-window hazard the GPR path guards (see Function::asmPins in
@@ -700,12 +745,13 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
     // Forbid `colors` on every XMM vreg live ACROSS instruction idx (live
     // before AND after). Shared by the marshal-COPY def-forbid and the
     // ASM_BLOCK forbid so the two can never diverge again.
-    auto applyXmmForbidLiveAcross = [&](CFGBlock* b, size_t idx, ColorSet colors) {
+    auto applyXmmForbidLiveAcross = [&](CFGBlock* b, size_t idx, ColorSet colors, uint32_t why,
+                                        const char* rule) {
         if (colors.empty() || !fn) return;
         forEachLiveAcross(*live, regional, b, idx, [&](VReg vr) {
             if (!x64::isVirtualReg(vr)) return;
             if (!InstrAccess::isXmmVirtual(vr, fn)) return;  // XMM only
-            addColorsGrowing(forbidden, vr, colors);
+            forbidAt(vr, colors, why, rule, b, idx);
         });
     };
 
@@ -726,7 +772,7 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
             auto applyOp = [&](VReg v, PhysRegSet physForbid) {
                 if (!x64::isVirtualReg(v)) return;
                 const ColorSet colors = x64::vecColorsOf(physForbid) & ColorSet::below(kVecColors);
-                if (!colors.empty()) addColorsGrowing(forbidden, v, colors);
+                if (!colors.empty()) forbidAt(v, colors, FORBID_OPERAND, "forbid (operand)", blk.get(), i);
             };
             applyOp(I.rd,  C.rd.forbidden);
             applyOp(I.rs1, C.rs1.forbidden);
@@ -735,7 +781,7 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
             if (fn && kVecColors > x64::NUM_XMM_REGS) {
                 below16.clear();
                 InstrAccess::vecValuesBelow16(I, *fn, below16);
-                for (VReg v : below16) addColorsGrowing(forbidden, v, evexColors);
+                for (VReg v : below16) forbidAt(v, evexColors, FORBID_LOW_BANK, "forbid (low bank)", blk.get(), i);
             }
 
             // #asm XMM pin marshal (`COPY xmmPin, v`): forbid the
@@ -744,7 +790,8 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
             // computeForbiddenGprColors.
             if (I.op == Op::COPY && I.isRdFP() && x64::isPhysicalXmm(I.rd) &&
                 asmPins.contains(physVec(hwIndex(I.rd)))) {
-                applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(PhysRegSet{physVec(hwIndex(I.rd))}));
+                applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(PhysRegSet{physVec(hwIndex(I.rd))}),
+                                         FORBID_ACROSS_CLOBBER, "forbid (across an #asm pin marshal)");
             }
 
             // An explicit write to an XMM parameter register -- an argument or return
@@ -756,7 +803,8 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
                 const VReg d = InstrAccess::getDef(I);
                 if (x64::isPhysicalXmm(d) &&
                     x64::isXmmParamReg(static_cast<int8_t>(hwIndex(d)))) {
-                    applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(PhysRegSet{physVec(hwIndex(d))}));
+                    applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(PhysRegSet{physVec(hwIndex(d))}),
+                                             FORBID_ACROSS_CLOBBER, "forbid (across a parameter-register write)");
                 }
             }
 
@@ -771,7 +819,8 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
             // the call did not use is dead, so naming both is never wrong.
             if (isCallOp(I.op) && I.callReturnType && I.callReturnType->isPairSizedAggregate()) {
                 const PhysRegSet pair{physVec(0), physVec(1)};
-                applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(pair));
+                applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(pair), FORBID_RETURN_PAIR,
+                                         "forbid (across a pair-return call)");
                 // And over the span to each half's copy-out, a value born in it included (the
                 // GPR twin's reason: a recompute right after the call).
                 const std::vector<int> readAt = firstReadsAfter(instrs, i, pair, RegCls::Vec);
@@ -780,7 +829,8 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
                     if (u <= static_cast<int>(i) + 1) return;   // read at once
                     forEachAliveInSpan(*live, regional, blk.get(), i, static_cast<size_t>(u) - 1, [&](VReg vr) {
                         if (x64::isVirtualReg(vr) && InstrAccess::isXmmVirtual(vr, fn))
-                            addColorsGrowing(forbidden, vr, x64::vecColorsOf(PhysRegSet{p}));
+                            forbidAt(vr, x64::vecColorsOf(PhysRegSet{p}), FORBID_RETURN_PAIR,
+                                     "forbid (alive while a pair return waits for its copy-out)", blk.get(), i);
                     });
                 });
             }
@@ -803,7 +853,8 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am) {
                        pinned.fileMask(RegCls::Vec), clobberColors.bits);
                 fflush(stdout);
             }
-            applyXmmForbidLiveAcross(blk.get(), i, clobberColors);
+            applyXmmForbidLiveAcross(blk.get(), i, clobberColors, FORBID_ACROSS_CLOBBER,
+                                     "forbid (across an #asm block's pins)");
         }
     }
     return forbidden;
@@ -1014,6 +1065,7 @@ struct AcrossCallConstraintState {
     VRegSet      lacGpr, lacXmm, lacMask;   // masks: no forbid (every k register is caller-saved)
     VRegToColors forbidGpr, forbidXmm;
     VRegToU32    reasonGpr;      // parallel ForbidReason bits for forbidGpr
+    VRegToU32    reasonXmm;      // and for forbidXmm
 };
 
 //
@@ -1023,6 +1075,13 @@ static AcrossCallConstraintState buildAcrossCallConstraints(
         CFG& cfg, AnalysisManager& am, bool useRsp, bool hardForbidShiftRcx,
         bool wantGpr, bool wantXmm) {
     AcrossCallConstraintState st;
+    // One header per build: a spill round rebuilds these from new IR, and its values'
+    // numbers mean what that IR says, so a trace line belongs to the build above it.
+    if (const char* name = constraintTraceFn(cfg.function)) {
+        static std::atomic<size_t> builds{0};
+        fprintf(stderr, "[CONSTRAINT] %s build %zu (%s%s%s)\n", name, ++builds, wantGpr ? "gpr" : "",
+                wantGpr && wantXmm ? "+" : "", wantXmm ? "xmm" : "");
+    }
     { CFG_PASS_TIME("Ssa::LiveAcrossCall");
       computeLiveAcrossCall(cfg, am, st.lacGpr, st.lacXmm, st.lacMask); }
     if (wantGpr) {
@@ -1030,7 +1089,7 @@ static AcrossCallConstraintState buildAcrossCallConstraints(
                                                  &st.reasonGpr);
         refineAcrossCallConstraints(cfg, am, useRsp, st.lacGpr, st.forbidGpr, &st.reasonGpr);
     }
-    if (wantXmm) st.forbidXmm = computeForbiddenXmmColors(cfg, am);
+    if (wantXmm) st.forbidXmm = computeForbiddenXmmColors(cfg, am, st.reasonXmm);
     return st;
 }
 
@@ -1046,13 +1105,12 @@ makeConstraintRecompute(bool useRsp, bool hardForbidShiftRcx) {
         switch (file) {
             case RegFile::GPR:
                 out.forbid = std::move(st.forbidGpr);
-                // GPR only: the XMM forbid builder has no provenance yet, and an empty
-                // vector reads as "unrecorded" rather than "no reason".
                 out.forbidReason = std::move(st.reasonGpr);
                 out.mustCalleeSaved = std::move(st.lacGpr);
                 break;
             case RegFile::XMM:
                 out.forbid = std::move(st.forbidXmm);
+                out.forbidReason = std::move(st.reasonXmm);
                 out.mustCalleeSaved = std::move(st.lacXmm);
                 break;
             case RegFile::MASK:   // no forbid: a crosser takes the spill-around-call path
@@ -1075,13 +1133,14 @@ static void applyColorConstraints(
         ColorSet callerSavedGpr, ColorSet callerSavedXmm,
         VRegToColors forbiddenGpr, VRegToColors forbiddenXmm,
         VRegToInt preferredGpr, VRegToInt preferredXmm,
-        VRegToU32 forbidReasonGpr) {
+        VRegToU32 forbidReasonGpr, VRegToU32 forbidReasonXmm) {
     color.setMustBeCalleeSavedGpr(std::move(mustCalleeSavedGpr));
     color.setMustBeCalleeSavedXmm(std::move(mustCalleeSavedXmm));
     color.setMustBeCalleeSavedMask(std::move(mustCalleeSavedMask));
     color.setCallerSavedColorsGpr(callerSavedGpr);
     color.setCallerSavedColorsXmm(callerSavedXmm);
     color.setForbidReasonGpr(std::move(forbidReasonGpr));
+    color.setForbidReasonXmm(std::move(forbidReasonXmm));
     color.setForbiddenColorsGpr(std::move(forbiddenGpr));
     color.setForbiddenColorsXmm(std::move(forbiddenXmm));
     color.setPreferredColorsGpr(std::move(preferredGpr));
@@ -11479,7 +11538,7 @@ void SsaPipeline::stageColorer(CFG& cfg, AnalysisManager& am,
         x64::gprCallerSavedColors(useRsp), x64::vecCallerSavedColors(),
         std::move(acc.forbidGpr), std::move(acc.forbidXmm),
         std::move(preferred.gpr), std::move(preferred.xmm),
-        std::move(acc.reasonGpr));
+        std::move(acc.reasonGpr), std::move(acc.reasonXmm));
 }
 
 // `c`'s colouring as the pipeline's: its colour counts, its colour maps, and the values it
