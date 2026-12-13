@@ -2755,21 +2755,25 @@ static bool dropKillTestAfter(std::vector<Instruction>& instrs, size_t i, const 
     return true;
 }
 
-// actor-kill-unwind in a frame owning nothing (drop elaboration placed none: Function::
-// killEdgesPlaced): each check left after the hoists and the clones' retirement gets its unwind edge
-// here, after unrolling and vectorizing, all to one landing that only returns -- there is nothing
-// to drop. A result needing cleanup comes back as a value the caller can drop
-// (killUnwindReturnValue; an NRVO object zeroed at entry). True if an edge was placed (edges
-// rebuilt, phis realigned).
+// actor-kill-unwind for the checks drop elaboration left to ReductionCost -- every check of a frame
+// owning nothing, and those of an owning frame at loop heads where nothing owned can be live
+// (insertCalleeChargeChecks' `allowAt`): each one left after the hoists and the clones' retirement
+// that has no kill test yet gets its unwind edge here, after unrolling and vectorizing, all to one
+// landing that only returns -- there is nothing to drop there. A result needing cleanup comes back
+// as a value the caller can drop (killUnwindReturnValue; an NRVO object zeroed at entry, unless
+// drop elaboration's edges already did). True if an edge was placed (edges rebuilt, phis realigned).
 static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo* checkPreempt,
-                               const TypeRegistry& types) {
+                               const CallableInfo* setSuspend, const TypeRegistry& types) {
     Function* fn = cfg.function;
-    if (!checkPreempt || !killUnwindsIn(*fn) || fn->killEdgesPlaced) return false;
-    auto isCheck = [&](const Instruction& in) { return in.op == OpRegistry::CALL && in.callTarget == checkPreempt; };
+    if (!checkPreempt || !killUnwindsIn(*fn)) return false;
+    auto needsEdge = [&](const std::vector<Instruction>& ins, size_t i) {
+        return ins[i].op == OpRegistry::CALL && ins[i].callTarget == checkPreempt &&
+               !killTestAfter(ins, i, setSuspend).found();
+    };
     bool any = false;
     for (auto& b : cfg.blocks)
         if (b->irBlock)
-            for (const Instruction& in : b->irBlock->instructions) any = any || isCheck(in);
+            for (size_t i = 0; i < b->irBlock->instructions.size(); ++i) any = any || needsEdge(b->irBlock->instructions, i);
     if (!any) return false;
     const std::vector<Instruction> epilogue = killUnwindEpilogue(cfg);
     if (epilogue.empty()) return false;
@@ -2783,7 +2787,7 @@ static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo*
         if (cb == landing.cfgb || !cb->irBlock) continue;
         auto& ins = cb->irBlock->instructions;
         for (size_t i = 0; i < ins.size(); ++i) {
-            if (!isCheck(ins[i])) continue;
+            if (!needsEdge(ins, i)) continue;
             const NewCfgBlock cont = cfgMakeBlock(cfg, "kill.cont");
             cont.ir->instructions.assign(ins.begin() + static_cast<long>(i) + 1, ins.end());
             ins.resize(i + 1);
@@ -2793,7 +2797,7 @@ static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo*
             break;   // the rest of the block is in `cont`, visited in its turn
         }
     }
-    killUnwindZeroNrvoAtEntry(cfg, types, minter);
+    if (!fn->killEdgesPlaced) killUnwindZeroNrvoAtEntry(cfg, types, minter);
     cfg.rebuildEdges();
     cfgRealignPhis(phiCaps, [](CFGBlock*) { return true; });
     actorChargeTrace("[KILL-UNWIND] fn=%s late edges=%d", fn->name.c_str(), made);
@@ -2828,7 +2832,8 @@ SuspendBracket suspendBracketAt(const std::vector<Instruction>& instrs, size_t i
     return b;
 }
 
-bool insertCalleeChargeChecks(CFG& cfg, AnalysisManager& am, VRegMinter& minter) {
+bool insertCalleeChargeChecks(CFG& cfg, AnalysisManager& am, VRegMinter& minter,
+                              const std::function<bool(const CFGBlock*)>& allowAt) {
     Function* fn = cfg.function;
     if (!fn || !fn->isActorCode()) return false;
     am.getResult<LoopAnalysis>(cfg);
@@ -2875,6 +2880,7 @@ bool insertCalleeChargeChecks(CFG& cfg, AnalysisManager& am, VRegMinter& minter)
             // Loop HEADERS only, and only if one is not already present
             // (a re-run of this pass must not stack a second charge).
             if (!blk->loop || blk->loop->header != blk.get()) continue;
+            if (!allowAt(blk.get())) continue;
             ++loopHeaders;
             if (hasCheck(*blk->irBlock)) {
                 ++headersChecked;
@@ -2896,8 +2902,8 @@ bool insertCalleeChargeChecks(CFG& cfg, AnalysisManager& am, VRegMinter& minter)
                       : hasCheck(*cfg.entry->irBlock)              ? "skip: entry already checked"
                                                                    : "inserted";
     }
-    if (chargesEntryInPlace(*fn) && checkPreempt && cfg.entry &&
-        cfg.entry->irBlock && !cfg.entry->loop && !hasCheck(*cfg.entry->irBlock)) {
+    if (chargesEntryInPlace(*fn) && checkPreempt && cfg.entry && cfg.entry->irBlock && !cfg.entry->loop &&
+        !hasCheck(*cfg.entry->irBlock) && allowAt(cfg.entry)) {
         int cost = blocksBodyCost(cfg.blocks, reductionCheckCost);
         if (cost < 1) cost = 1;
         CFG_DEBUG_PRINT("ReductionCost", "%s: on a call cycle, entry charge %d\n",
@@ -2930,7 +2936,7 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
     // per-header loop below so a single scan serves every mint, and so the pass has
     // exactly one name source (vreg_minter.h).
     VRegMinter minter(cfg);
-    bool changed = insertCalleeChargeChecks(cfg, am, minter);
+    bool changed = insertCalleeChargeChecks(cfg, am, minter, [](const CFGBlock*) { return true; });
 
     const CallableInfo* checkPreempt = am.getCallableRegistry().builtins().check_preempt;
     // IRGen's checks in an actor body carry drop elaboration's set-suspend bracket.
@@ -3124,7 +3130,7 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
         }
     }
     if (killEdgesDropped) cfg.rebuildEdges();
-    const bool lateEdges = placeLateKillEdges(cfg, minter, checkPreempt, am.getCallableRegistry().types());
+    const bool lateEdges = placeLateKillEdges(cfg, minter, checkPreempt, setSuspend, am.getCallableRegistry().types());
     if (killEdgesDropped || lateEdges) {
         am.invalidate(ChangeKind::Cfg);
         changed = true;

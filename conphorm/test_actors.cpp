@@ -2565,6 +2565,92 @@ TEST_CASE("Actor kill - a coroutine held outside the actor's frames ends dead",
     )", "5", "deadAndSpent()"));
 }
 
+TEST_CASE("Actor kill - a loop no owned value is live in gets its check late, so it still vectorizes",
+          "[actors][kill][exec]") {
+    // sgemv owns only its error returns' temporaries, none live in its loops. An early check (and
+    // its unwind edge) in a loop stops unrolling and vectorizing; giving every loop of any owning
+    // frame one changed gemv's summation order in an actor, so its result differed from main's in
+    // the last bits. Early now only where an owned value may be live at the loop head.
+    if (!kSsaRegalloc.asBool()) {
+        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
+        return;
+    }
+    requireRunsCleanNoLeak(R"(
+        import blas;
+        function fill(float* p, int n, int seed) -> void {
+            int s = seed;
+            for 0..n : i {
+                s = (s * 1103515245 + 12345) & 0x7fffffff;
+                p[i] = float(s % 2001 - 1000) / 1000.0f;
+            }
+        }
+        function run(float* m, float* x, float* y) -> void {
+            BlasResult r1 = sgemv(Layout::RowMajor, Transpose::NoTrans, 50, 100, 1.0f, m, 100, x, 1, 0.0f, y, 1);
+            BlasResult r2 = sgemv(Layout::RowMajor, Transpose::Trans, 50, 100, 1.0f, m, 100, x, 1, 0.0f, y +@ 50, 1);
+        }
+        float<5000> gm;
+        float<150> gx;
+        float<150> gy_main;
+        float<150> gy_actor;
+        actor worker() receives int {
+            int go = receive();
+            run(&gm[0], &gx[0], &gy_actor[0]);
+        }
+        function main() -> int {
+            fill(&gm[0], 5000, 7);
+            fill(&gx[0], 150, 11);
+            run(&gm[0], &gx[0], &gy_main[0]);
+            actor<worker>* a = spawn(worker);
+            send(a, 1);
+            wait_for_actor(a, 10000);
+            for 0..150 : i {
+                if (gy_main[i] != gy_actor[i]) { return 1; }
+            }
+            return 0;
+        }
+    )", 0);
+}
+
+TEST_CASE("Actor kill - unwind edges keep a promoted slot's loop-exit value", "[actors][kill][exec]") {
+    // `at` is address-taken, and LICM promotes it in the inner loop, leaving a phi at the loop's
+    // exit before drop elaboration runs. The owned locals give the loops early unwind edges, and
+    // the call before the inner loop is cut by one. The phi's arguments must follow its
+    // predecessors through the rebuilt edges: before, they kept their old order, so the loop exit
+    // took the value from before the loop and the actor's count came back 0 where main's is 3480.
+    if (!kSsaRegalloc.asBool()) {
+        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
+        return;
+    }
+    requireRunsCleanNoLeak(R"(
+        import string;
+        function step(i64* at, i64 n) -> void { at += n; }
+        #noinline
+        function label(int k) -> string { return to_string(k); }
+        function work(int rounds, int inner) -> i64 {
+            string held = "an owned local declared before the loops";
+            i64 at = 0;
+            for 0..rounds : k {
+                string l = label(int(k));
+                for 0..inner : j { step(&at, 3); }
+            }
+            return at + i64(len(held)) * 0;
+        }
+        i64 g_main = 0;
+        i64 g_actor = 0;
+        actor worker() receives int {
+            int n = receive();
+            g_actor = work(4, n);
+        }
+        function main() -> int {
+            g_main = work(4, 290);
+            actor<worker>* a = spawn(worker);
+            send(a, 290);
+            wait_for_actor(a, 10000);
+            return g_main == g_actor && g_main == 3480 ? 0 : 1;
+        }
+    )", 0);
+}
+
 TEST_CASE("Actor kill - an actor waiting for another's end unwinds", "[actors][cleanup][kill][exec]") {
     // worker waits without a limit for a sleeper that ends only once main releases it. The kill
     // ends the wait as a timeout and the body unwinds. Before, an interpreted actor's wait held its

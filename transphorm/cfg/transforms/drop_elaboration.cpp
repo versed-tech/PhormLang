@@ -90,19 +90,28 @@ bool killUnwindsIn(const Function& fn) {
 // suspend calls return at once, its checks still unwind it, it returns a real value its caller
 // drops, and its caller's edge unwinds that frame. Per function, not per call (the live sets come
 // later).
-static bool unwindOwnsAnything(const CFG& cfg, const TypeRegistry& types) {
-    const Function* fn = cfg.function;
-    if (hasKind(fn->kind, FunctionKind::Actor | FunctionKind::Coroutine) || !fn->ownedParams.empty())
-        return true;
+// The blocks declaring an owned local: a STACK_ALLOC of a type needing cleanup.
+static std::vector<const CFGBlock*> ownedLocalBlocks(const CFG& cfg, const TypeRegistry& types) {
+    std::vector<const CFGBlock*> out;
     for (const auto& b : cfg.blocks) {
         if (!b->irBlock) continue;
         for (const Instruction& in : b->irBlock->instructions) {
             if (in.op != OpRegistry::STACK_ALLOC) continue;
             TypeInfo::ConstPointer t = InstrAccess::stackAllocType(in);
-            if (t && types.needsCleanup(t)) return true;
+            if (t && types.needsCleanup(t)) {
+                out.push_back(b.get());
+                break;
+            }
         }
     }
-    return false;
+    return out;
+}
+
+static bool unwindOwnsAnything(const CFG& cfg, const TypeRegistry& types) {
+    const Function* fn = cfg.function;
+    if (hasKind(fn->kind, FunctionKind::Actor | FunctionKind::Coroutine) || !fn->ownedParams.empty())
+        return true;
+    return !ownedLocalBlocks(cfg, types).empty();
 }
 
 bool DropElaboration::run(CFG& cfg, AnalysisManager& am) {
@@ -2690,11 +2699,25 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
         return;
     }
     const std::vector<Instruction> unwindResult = killUnwindReturnValue(*func_, *types_, *minter_);
-    // Every check this function will have, here before the edges: a callee's loop-head and
-    // call-cycle checks are otherwise ReductionCost's, after this pass (it finds them present).
-    // Only where ReductionCost runs -- the SSA pipeline, as the marking predicts its charges
-    // (computeMaySuspendAttributes): under the legacy allocator a callee has no checks.
-    if (cfg.optLevel >= 0 && ssaRegallocAtOptLevel(cfg.optLevel)) insertCalleeChargeChecks(cfg, am, *minter_);
+    // A callee's loop-head and call-cycle checks where an owned value may be live, here before the
+    // edges, so their unwind paths drop it: an owned parameter is live everywhere, an owned local
+    // wherever its declaration dominates (IRGen's scopes nest, so a declaration whose scope covers a
+    // loop head precedes it). Every other check is ReductionCost's, after unrolling and vectorizing,
+    // with a late edge (placeLateKillEdges): a check in a loop stops both, and a loop that owns
+    // nothing needs none (an error path's temporary blocked gemv's vectorized loop, changing its
+    // summation order). Only where ReductionCost runs -- the SSA pipeline, as the marking predicts
+    // its charges (computeMaySuspendAttributes): under the legacy allocator a callee has no checks.
+    if (cfg.optLevel >= 0 && ssaRegallocAtOptLevel(cfg.optLevel)) {
+        am.getResult<DominanceAnalysis>(cfg);
+        const bool ownedParam = !func_->ownedParams.empty();
+        const std::vector<const CFGBlock*> owned = ownedLocalBlocks(cfg, *types_);
+        insertCalleeChargeChecks(cfg, am, *minter_, [&](const CFGBlock* head) {
+            if (ownedParam) return true;
+            for (const CFGBlock* b : owned)
+                if (b == head || DominanceAnalysis::dominates(b, head)) return true;
+            return false;
+        });
+    }
 
     // The scopes open at each block's entry, innermost last: IRGen's scopes nest, so the first
     // predecessor reached decides (a merge's predecessors agree).
@@ -2732,6 +2755,10 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
     std::sort(sites.begin(), sites.end(), [](const Site& a, const Site& b) {
         return a.block != b.block ? a.block < b.block : a.call > b.call;
     });
+    // LICM's slot promotion has already put phis in the IR (a promoted slot's value at a loop's
+    // exits), keyed by position on their block's predecessors: snapshot them, and give each split
+    // block's entries to the block that now ends with its terminator, before the edges are rebuilt.
+    std::vector<PhiArgsByPred> phiCaps = cfgSnapshotPhis(cfg);
     int made = 0;
     for (const Site& s : sites) {
         BasicBlock* bb = s.block->irBlock;
@@ -2764,12 +2791,14 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
         bb->instructions.resize(cut);
         appendKillTest(*bb, *minter_, unwindIR.get(), contIR.get());
         cfgAdoptBlock(cfg, std::move(unwindIR));
-        cfgAdoptBlock(cfg, std::move(contIR));
+        const NewCfgBlock cont = cfgAdoptBlock(cfg, std::move(contIR));
+        cfgRekeyPhiPred(phiCaps, s.block, cont.cfgb);
     }
     actorChargeTrace("[KILL-UNWIND] fn=%s unwind edges=%d", func_->name.c_str(), made);
     if (made == 0) return;
     killUnwindZeroNrvoAtEntry(cfg, *types_, *minter_);
     cfg.rebuildEdges();
+    cfgRealignPhis(phiCaps, [](CFGBlock*) { return true; });
     am.invalidate(ChangeKind::Cfg);
     am.getResult<ReachabilityAnalysis>(cfg);
     am.getResult<DominanceAnalysis>(cfg);
