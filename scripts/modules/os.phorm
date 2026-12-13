@@ -187,7 +187,7 @@ export function allowed_cpus() -> int {
 
 export function allowed_cpus() -> int {
     u64<16> mask;   // 1024 CPUs, glibc's cpu_set_t
-    if (_os_sched_getaffinity(0, size_t(128), begin(mask)) != 0) { panic("allowed_cpus: sched_getaffinity failed"); }
+    if (_os_sched_getaffinity(0, 128, begin(mask)) != 0) { panic("allowed_cpus: sched_getaffinity failed"); }
     int n = 0;
     for 0..16 : i { n += int(popcount(mask[i])); }
     return n;
