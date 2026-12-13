@@ -11108,11 +11108,26 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
             l->isPointer() && r->isPointer() && !explicitDeref && !literalWarned) {
             // Types are named because a synthesized node carries no location, and
             // without either the warning identifies nothing.
+            // Two char* are the common way to hit this unintentionally: `"a" + "b"`
+            // reads as concatenation and adds the two first characters instead.
+            // Only a comparison has an @-form that takes two pointers; `+@` / `-@`
+            // take a pointer and an integer, so for those the warning names the
+            // explicit dereference alone.
+            const bool isComparison = sym::isValueComparisonOp(expr.binary.lexeme);
+            const bool bothCharPtr =
+                l->pointee() && l->pointee()->name == sym::TYPE_CHAR &&
+                r->pointee() && r->pointee()->name == sym::TYPE_CHAR;
             warn(
                 Strng("Using value operator '") + expr.binary.lexeme.c_str() +
                 "' with two pointers ('" + l->name.c_str() + "' and '" + r->name.c_str() +
-                "') will compare dereferenced values. "
-                "Use @-suffix operators (e.g., '!=@') to compare pointer addresses, or use explicit dereference (e.g., '*p " + expr.binary.lexeme.c_str() + " *q') to suppress this warning.",
+                "') operates on the values they point to, not on the pointers. " +
+                (isComparison
+                     ? Strng("Use '") + expr.binary.lexeme.c_str() + "@' to compare the pointer addresses, or use"
+                     : Strng("Use")) +
+                " explicit dereference (e.g., '*p " + expr.binary.lexeme.c_str() + " *q') to suppress this warning." +
+                (bothCharPtr && expr.binary.lexeme == ISYM("+")
+                     ? Strng(" '+' does not join two 'char*' strings: build a string, e.g. string(a) + b.")
+                     : Strng("")),
                 expr.getLocation(), ""
             );
         }

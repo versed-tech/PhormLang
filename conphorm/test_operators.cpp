@@ -721,6 +721,34 @@ function main() -> int {
     CHECK(rt.diag.hasWarning("a string literal given for a value of type 'size_t' reads as its first character, 'i'"));
 }
 
+// A value operator on two pointers reads the pointees. The warning names that for every
+// such operator, offers the `@` form only where one takes two pointers (a comparison:
+// `+@` takes a pointer and an integer), and says outright that `+` does not join two
+// `char*` strings: `"a" + "b"` adds the two first characters.
+TEST_CASE("Operators: a value operator on two pointers is warned with its real meaning",
+          "[operators][warnings]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+function main() -> int {
+    char* a = "x";
+    char* b = "y";
+    char c = a + b;
+    if (a == b) { return 1; }
+    return c == char(int('x') + int('y')) ? 0 : 1;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+    CHECK(rt.diag.hasWarning("Using value operator '+' with two pointers ('char*' and 'char*') "
+                             "operates on the values they point to, not on the pointers. Use explicit "
+                             "dereference (e.g., '*p + *q') to suppress this warning. '+' does not join "
+                             "two 'char*' strings: build a string, e.g. string(a) + b."));
+    CHECK(rt.diag.hasWarning("Using value operator '==' with two pointers ('char*' and 'char*') "
+                             "operates on the values they point to, not on the pointers. Use '==@' to "
+                             "compare the pointer addresses, or use explicit dereference (e.g., "
+                             "'*p == *q') to suppress this warning."));
+}
+
 TEST_CASE("Operators: comparing aggregates without a user operator does not compile",
           "[operators][comparison]") {
     const char* shapes[] = {
