@@ -20,7 +20,7 @@
 
 extern "C" {
 int64_t phorm_tls_slot_disp_value = 0;
-int64_t phorm_preempt_slot_disp_value[2] = {0, 0};
+int64_t phorm_preempt_slot_disp_value[PHORM_PREEMPT_SLOTS] = {0, 0, 0};
 }
 
 // The slot as a thread-local of this image. On SysV it is THE slot: an executable places it in
@@ -48,6 +48,7 @@ __asm__(".section .tls$PHORM,\"dw\"\n"
         "phorm_preempt_slots:\n"
         "\t.quad 0\n"
         "\t.quad 0\n"
+        "\t.quad 0\n"
         "\t.text\n");
 // Their places in the TLS template (not any thread's copy).
 extern "C" char phorm_tls_block_slot[];
@@ -68,7 +69,7 @@ thread_local void* phorm_tls_block_slot = nullptr;
 }
 // The preemption slots (tls_runtime.h), the same way.
 extern "C" {
-thread_local int64_t phorm_preempt_slots[2] = {0, 0};
+thread_local int64_t phorm_preempt_slots[PHORM_PREEMPT_SLOTS] = {0, 0, 0};
 }
 #ifdef _WIN32
 static void*& tlsBlockSlot() { return phorm_tls_block_slot; }
@@ -248,12 +249,12 @@ void runThreadDtors(char* block) {
 std::once_flag g_slotOnce;
 
 // The preemption slots' displacements, reserved once (phorm_preempt_slots_reserve).
-int32_t g_preemptDisp[2] = {0, 0};
+int32_t g_preemptDisp[PHORM_PREEMPT_SLOTS] = {0, 0, 0};
 std::atomic<bool> g_preemptReady{false};
 std::once_flag g_preemptOnce;
 
 #ifdef _WIN32
-DWORD g_preemptIndex[2] = {TLS_OUT_OF_INDEXES, TLS_OUT_OF_INDEXES};
+DWORD g_preemptIndex[PHORM_PREEMPT_SLOTS] = {TLS_OUT_OF_INDEXES, TLS_OUT_OF_INDEXES, TLS_OUT_OF_INDEXES};
 
 void reservePreemptSlot(int slot) {
     const DWORD idx = TlsAlloc();
@@ -447,7 +448,7 @@ void phorm_preempt_slots_reserve() {
             g_preemptReady.store(true, std::memory_order_release);
             return;
         }
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < PHORM_PREEMPT_SLOTS; ++s) {
             reservePreemptSlot(s);
             verifyPreemptSlot(s);
             phorm_preempt_slot_disp_value[s] = g_preemptDisp[s];
@@ -479,4 +480,17 @@ PHORM_NOINLINE void phorm_preempt_slot_write(int slot, int64_t value) {
     if (!g_preemptReady.load(std::memory_order_acquire))
         throw std::logic_error("phorm_preempt_slot_write: the preemption slots are not reserved");
     writePreemptSlot(slot, value);
+}
+
+PHORM_NOINLINE int64_t* phorm_preempt_slot_addr(int slot) {
+    if (!g_preemptReady.load(std::memory_order_acquire))
+        throw std::logic_error("phorm_preempt_slot_addr: the preemption slots are not reserved");
+#if defined(_WIN32)
+    if (g_slotOffsetVaries.load(std::memory_order_relaxed)) return &preemptSlots()[slot];
+    // The TEB's own address (NT_TIB::Self) plus the slot's displacement: the gs:[disp] the
+    // accessors read.
+    return reinterpret_cast<int64_t*>(__readgsqword(0x30) + static_cast<uint64_t>(g_preemptDisp[slot]));
+#else
+    return &phorm_preempt_slots[slot];
+#endif
 }

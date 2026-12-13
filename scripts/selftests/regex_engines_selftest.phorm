@@ -158,46 +158,6 @@ function _walk(string pattern, string flags, string input, bool pcre2_lists) -> 
     return bad;
 }
 
-// _simd_memmem (which filters on the needle's rarest byte pair, _rare_pair) against a naive
-// search: generated haystacks over ASCII plus Cyrillic UTF-8 bytes, so the rare pair lands
-// anywhere in a needle, and needles cut from the haystack (most occur) of 2..40 bytes --
-// both kernels, the 16-byte window boundary, and haystacks short of one SIMD chunk.
-function _naive_find(u8* h, size_t n, u8* nd, size_t m) -> size_t {
-    if (m > n) { return n; }
-    for 0..n - m + 1 : p {
-        if (memcmp(h +@ p, nd, m) == 0) { return p; }
-    }
-    return n;
-}
-function _memmem_vs_naive() -> int {
-    u8<8> alphabet = [97, 98, 32, 0xD0, 0xD1, 0xB5, 0x80, 0xA8];   // a b ' ' and Cyrillic bytes
-    u64 seed = 0x9E3779B97F4A7C15;
-    int bad = 0;
-    for 0..400 : trial {
-        size_t n = trial % 7 == 0 ? 40 : 300 + (trial * 37) % 70000;
-        string h;
-        for 0..n : i {
-            seed = seed * 6364136223846793005 + 1442695040888963407;
-            push_back(&h, char(alphabet[int((seed >> 33) % 8)]));
-        }
-        seed = seed * 6364136223846793005 + 1442695040888963407;
-        size_t m = 2 + size_t((seed >> 33) % 39);
-        if (m > n) { m = n; }
-        size_t at = size_t((seed >> 13) % u64(n - m + 1));
-        string needle = string(data(&h) +@ at, m);
-        if (trial % 3 == 0) { needle[m / 2] = 'z'; }   // usually absent
-        u8* hp = data(&h);
-        u8* np = data(&needle);
-        size_t want = _naive_find(hp, n, np, m);
-        size_t got = _simd_memmem(hp, n, np, m);
-        if (got != want) {
-            print(`  _simd_memmem: haystack {n} bytes, needle {m} bytes: {got}, naive {want}`);
-            ++bad;
-        }
-    }
-    return bad;
-}
-
 // The fingerprint prefilter (the DFA's start state jumping to Teddy candidates) over a
 // haystack long enough for the SIMD sweep and the probation: case-insensitive literals
 // ASCII and Cyrillic, an alternation, and a dense letter pattern whose jumps are too short
@@ -491,7 +451,6 @@ function _ac_vs_engines(string pattern, string input) -> int {
 
 function main() -> int {
     int fails = 0;
-    fails += eq_i("_simd_memmem agrees with a naive search", _memmem_vs_naive(), 0);
     // Leftmost-first: the earlier arm wins at a start (a|ab), a later arm an earlier one
     // prefixes never matches, a match is kept over a later-starting one (abcd|bc on abcx),
     // and a state with no match of its own reports its failure state's (b inside abc).

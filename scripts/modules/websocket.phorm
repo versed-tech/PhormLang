@@ -339,17 +339,33 @@ function _ws_drain(string* buf, size_t n) -> void {
 // defines the unmask as `transformed[i] = original[i] ^ mask[i mod 4]`.
 // Also used to APPLY the mask on the encode path (XOR is its own inverse).
 //
-// Backed by simd_xor_repeating_key — SSE2 4-byte broadcast + xor loop,
-// 5.6x faster than the byte-at-a-time scalar on tiny frames (16 B) and
-// 25-28x on 1KB+ payloads. WS frame masking is mandatory on every
-// client→server frame so this is on the hot path.
+// Eight bytes at a time: the mask repeated into a u64 in memory order (a step of 8 keeps the
+// key's phase), the rest byte by byte. WS frame masking is mandatory on every client->server
+// frame, so this is on the hot path.
 function _ws_unmask(u8[]* payload, u32 mask) -> void {
     u8<4> m;
     m[0] = u8(mask >> 24);
     m[1] = u8(mask >> 16);
     m[2] = u8(mask >> 8);
     m[3] = u8(mask);
-    simd_xor_repeating_key(begin(*payload), len(*payload), begin(m), 4);
+    u8* p = begin(*payload);
+    const size_t n = len(*payload);
+    const u64 m0 = m[0];
+    const u64 m1 = m[1];
+    const u64 m2 = m[2];
+    const u64 m3 = m[3];
+    const u64 word = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+    const u64 pattern = word | (word << 32);
+    size_t i = 0;
+    while (i + 8 <= n) {
+        u64* q = u64*(p +@ i);
+        *q = *q ^ pattern;
+        i += 8;
+    }
+    while (i < n) {
+        p[i] ^= m[i & 3];
+        ++i;
+    }
 }
 
 // True for control opcodes (0x8 Close, 0x9 Ping, 0xA Pong). Non-control

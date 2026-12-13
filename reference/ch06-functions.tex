@@ -503,6 +503,58 @@ function main() -> int {
 }
 \end{lstlisting}
 
+\subsection{State Across Calls}
+
+A closure's captures are its own copies, taken when it is created, and they live as long as the
+closure does. A write to one changes the closure's copy, and the next call sees it; the variable
+outside the closure is never touched. A closure is therefore a small object with state:
+
+\begin{lstlisting}
+function make_pulse(int minSize, int maxSize) -> closure() -> int {
+    int size = minSize;
+    int dir = 1;
+    return closure () -> int {
+        int out = size;
+        size += dir;                // the closure's own size, kept for the next call
+        if (size == maxSize || size == minSize) { dir = -dir; }
+        return out;
+    };
+}
+
+auto pulse = make_pulse(1, 4);
+// pulse() returns 1 2 3 4 3 2 1 2 ...
+\end{lstlisting}
+
+Copying a closure copies its state: the copy carries on from where the original was, and the two
+change independently from then on. State the closure should share with code outside it, or with
+another closure, lives outside and is reached through a captured pointer:
+
+\begin{lstlisting}
+int count = 0;
+int* pc = &count;
+auto tick = closure () -> void { pc += 1; };   // auto-deref: count += 1
+tick(); tick();                                // count == 2
+\end{lstlisting}
+
+The pointer's referent must outlive the closure.
+
+\subsection{Closure or Coroutine?}
+
+Both keep something between calls; they differ in what. A closure keeps \emph{values}: its
+captures, and whatever it reaches through captured pointers. A coroutine
+(Section~\ref{sec:coroutines}) also keeps its \emph{position}: it stops at \texttt{yield} and
+continues from that line, with its loops, locals and recursive calls still in place.
+
+\begin{itemize}
+    \item When the state is a few values, as in the pulse above, use a closure: it is as clear,
+          and a call is an ordinary indirect call where a coroutine's resume switches stacks
+          (Section~\ref{sec:coroutine-when} gives the cost).
+    \item When the state is a position, in nested loops, a recursion or a sequence of steps, use
+          a coroutine. Written as a closure, that position has to be encoded by hand as data (loop
+          counters with their carries, an explicit stack, an enum of steps and a switch), which is
+          longer and where the mistakes are.
+\end{itemize}
+
 \subsection{Multiple Captures}
 
 Closures can capture multiple variables:

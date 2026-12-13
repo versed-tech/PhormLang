@@ -124,6 +124,11 @@ int         phorm_freeze_reloc_entry(size_t i, size_t* slotOff, size_t* targetOf
 void*    phorm_memcpy(void* dst, const void* src, size_t n);   // memcpy, returns dst
 void*    phorm_memset(void* dst, int val, size_t n);           // memset, returns dst
 void     phorm_memmove(void* dst, const void* src, size_t n);  // memmove
+// The charging forms: actor code's copies (the pipeline's chargeRuntimeCopies retargets them), which charge
+// the running actor for `n` bytes before copying. Plain code's never look for an actor.
+void*    phorm_memcpy_charging(void* dst, const void* src, size_t n);
+void*    phorm_memset_charging(void* dst, int val, size_t n);
+void     phorm_memmove_charging(void* dst, const void* src, size_t n);
 int      phorm_memcmp(const void* a, const void* b, size_t n); // memcmp
 
 // Allocation leak tracker dump. No-op unless built with PHORM_TRACK_ALLOCS.
@@ -253,12 +258,18 @@ void*    _phorm_call_site_impl(void* fallback);
 //     phorm_set_alloc_source_hint(getCallSite());
 //     // ... call into phorm_alloc / phorm_free ...
 //     phorm_set_alloc_source_hint(saved);
+//
+// callerReturnAddress() is the bare return address, an intrinsic with no call: an entry point
+// whose site is needed only sometimes (the heap's, when tracking is off) captures it and
+// resolves it with _phorm_call_site_impl only where the site is used, still within the call
+// that set the hint.
 #ifdef _MSC_VER
 #include <intrin.h>
-#define getCallSite() _phorm_call_site_impl(_ReturnAddress())
+#define callerReturnAddress() _ReturnAddress()
 #else
-#define getCallSite() _phorm_call_site_impl(__builtin_return_address(0))
+#define callerReturnAddress() __builtin_return_address(0)
 #endif
+#define getCallSite() _phorm_call_site_impl(callerReturnAddress())
 
 // Callback type for JIT-address-to-symbol lookup. Returns the name of the
 // JIT-compiled function whose code range contains addr, and writes the

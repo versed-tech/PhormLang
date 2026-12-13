@@ -473,6 +473,9 @@ private:
     void intrinsic_memcpy(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_memset(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_memmove(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_memcpy_charging(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_memset_charging(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_memmove_charging(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_memcmp(ExecutionContext& ctx, Instruction& instr);
 
     // Read the i'th OVERFLOW arg (i >= NUM_PARAM_REGS) from the
@@ -496,23 +499,8 @@ private:
     // index >= 4.
     int64_t callArgValue(ExecutionContext& ctx, Instruction& instr, size_t i) const;
 
-    // SIMD intrinsics -- see runtime_simd.h.
-    void intrinsic_simd_xor_repeating_key(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_memmem(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_classify(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_classify_until(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_parse_int_dec(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_caseinsensitive_eq(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_validate_utf8(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_validate_utf8_chunk(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_base64_encode(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_base64_decode(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_count_byte(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_compress_bitmap(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_simd_bsf(ExecutionContext& ctx, Instruction& instr);
     // An intrinsic IRGen always lowers inline (bit reinterprets, the IEEE math ops): reaching it throws.
     void intrinsic_lowered_inline(ExecutionContext& ctx, Instruction& instr);
-    void intrinsic_memchr(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_alloc(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_malloc(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_realloc(ExecutionContext& ctx, Instruction& instr);
@@ -641,6 +629,7 @@ private:
 
     void intrinsic_coro_create(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_resume(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_coro_resume_marked(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_yield(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_status(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_send(ExecutionContext& ctx, Instruction& instr);

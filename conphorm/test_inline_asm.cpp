@@ -57,6 +57,68 @@ static TypeCheckResult checkAsmGo(const char* T, const char* head, const char* b
 static constexpr const char* kMulsd = R"(
                 MULSD xmm0, xmm1;)";
 
+// How many instructions of `op` the function named `name` holds.
+static int countOpIn(IR* ir, const char* name, Op op) {
+    Function* f = findFunctionByName(ir, name);
+    REQUIRE(f != nullptr);
+    int n = 0;
+    for (const auto& b : f->blocks)
+        for (const Instruction& in : b->instructions)
+            if (in.op == op) ++n;
+    return n;
+}
+
+TEST_CASE("#asm : one pure register instruction is emitted as that IR instruction", "[asm][irgen]") {
+    // `bits.ctz` is `TZCNT rax, rcx`: as an ASM_BLOCK it is opaque to every pass (WideScan read it
+    // as an effect and dropped its candidate walk); lifted, it is an ordinary TZCNT_RR. A two-
+    // address op lifts to IR's three-address form: `ADD rax, rcx` with in(rax, a), in(rcx, b),
+    // out(rax, s) is `ADD_RR s, a, b`. Two instructions, or a memory operand, keep the block.
+    const char* src = R"(
+        #noinline function ctz_(u64 x) -> u64 {
+            u64 y;
+            #asm out(rax, y), in(rcx, x) { TZCNT rax, rcx; }
+            return y;
+        }
+        #noinline function add_(u64 a, u64 b) -> u64 {
+            u64 s;
+            #asm out(rax, s), in(rax, a), in(rcx, b) { ADD rax, rcx; }
+            return s;
+        }
+        #noinline function two_(u64 x) -> u64 {
+            u64 y;
+            #asm out(rax, y), in(rcx, x) { LZCNT rax, rcx; XOR rax, 63; }
+            return y;
+        }
+        #noinline function load_(u64* p) -> u64 {
+            u64 y;
+            #asm out(rax, y), in(rcx, p) { MOV rax, [rcx]; }
+            return y;
+        }
+        function main() -> int {
+            u64 v = 41;
+            int bad = 0;
+            if (ctz_(u64(8)) != 3 || ctz_(u64(0)) != 64) { bad += 1; }
+            if (add_(u64(40), u64(2)) != 42) { bad += 2; }
+            if (two_(u64(8)) != 3) { bad += 4; }
+            if (load_(&v) != 41) { bad += 8; }
+            return bad;
+        }
+    )";
+    Runtime rt;
+    IR* ir = generateTestIR(rt, src);
+    REQUIRE(ir != nullptr);
+    CHECK(countOpIn(ir, "ctz_", Op::ASM_BLOCK) == 0);
+    CHECK(countOpIn(ir, "ctz_", Op::TZCNT_RR) == 1);
+    CHECK(countOpIn(ir, "add_", Op::ASM_BLOCK) == 0);
+    CHECK(countOpIn(ir, "add_", Op::ADD_RR) == 1);
+    CHECK(countOpIn(ir, "two_", Op::ASM_BLOCK) == 1);
+    CHECK(countOpIn(ir, "load_", Op::ASM_BLOCK) == 1);
+    Runtime run;
+    const auto result = run.run(src, g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
+
 TEST_CASE("#asm : empty block parses + typechecks", "[asm][parse]") {
     // Smallest possible block -- no constraints, no instructions. Exercises
     // parser path through the constraint-list loop fall-through and the

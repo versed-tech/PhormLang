@@ -578,6 +578,8 @@
     <ClInclude Include="cfg\transforms\prune_dead_phis.h" />
     <ClInclude Include="cfg\transforms\phi_destruct.h" />
     <ClInclude Include="cfg\transforms\ssa_pipeline.h" />
+    <ClInclude Include="cfg\transforms\reduction_checks.h" />
+    <ClInclude Include="cfg\transforms\kill_unwind.h" />
     <ClInclude Include="cfg\transforms\reg_rewrite.h" />
     <ClInclude Include="cfg\transforms\spill_lower.h" />
     <ClInclude Include="cfg\transforms\block_layout.h" />

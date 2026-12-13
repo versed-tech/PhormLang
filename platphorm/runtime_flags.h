@@ -43,6 +43,7 @@ extern Flag kFatalStopMs;   // a panic's bounded stop of actors and threads (ima
 extern Flag kActorSched, kActorSchedWakeDepth, kActorSchedProbes, kActorSpinIters;
 extern Flag kReductionBytesPerUnit;
 extern Flag kActorReductionBudget;
+extern Flag kActorKillUnwind;     // a killed actor returns through its frames' drops (actor_kill_cleanup.md)
 extern Flag kActorStackPaint;   // 0xCD fill of JIT fiber stacks -> high-water mark
 extern Flag kAvTrace;           // every AV the fiber SEH handler sees, with its decision state
 extern Flag kStackBisect;

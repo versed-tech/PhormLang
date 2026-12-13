@@ -405,6 +405,7 @@ extern Flag kActorCycleChecks;
 extern Flag kActorModuleCharging;
 extern Flag kReductionCheckCost;
 extern Flag kActorInlineCharge;
+extern Flag kActorKillUnwindOnly;
 extern Flag kActorStackCheck;
 extern Flag kPurityReport;
 extern Flag kCsePureCalls;

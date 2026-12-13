@@ -59,18 +59,30 @@ void profile_dump();
 void profile_set_enabled(bool on);
 bool profile_is_enabled();
 
+// Set by profile_set_enabled; every scope reads it inline, so a scope costs a branch when off
+// (two sit on the actor scheduler's per-message path).
+extern bool g_profileScopesOn;
+
 struct ProfileScope {
     ProfileEntry* entry;
     uint64_t      start_ns;
     uint64_t      child_ns;    // wall time accumulated by direct children
     bool          is_outermost;
 
-    explicit ProfileScope(ProfileEntry* e);
-    ~ProfileScope();
+    explicit ProfileScope(ProfileEntry* e) : entry(e), start_ns(0), child_ns(0), is_outermost(false) {
+        if (g_profileScopesOn) begin();
+    }
+    ~ProfileScope() {
+        if (g_profileScopesOn) end();
+    }
 
     // Non-copyable, non-movable — stack-allocated only.
     ProfileScope(const ProfileScope&) = delete;
     ProfileScope& operator=(const ProfileScope&) = delete;
+
+private:
+    void begin();
+    void end();
 };
 
 #define PROFILE_CAT_INNER(a, b) a##b

@@ -164,11 +164,11 @@ TEST_CASE("InlineParams: a field address of a by-address parameter keeps its SRO
     REQUIRE(keep->callable);
     const CallableInfo& p = *pick->callable;
     const CallableInfo& k = *keep->callable;
-    REQUIRE(p.inlineSroaOff.size() == 1);
-    REQUIRE(k.inlineSroaOff.size() == 1);
-    CHECK_FALSE(p.inlineSroaOff[0]);
-    CHECK(p.inlineSroaCost[0] > 0);
-    CHECK(k.inlineSroaOff[0]);
+    REQUIRE(p.inlineAtLoop.sroaOff.size() == 1);
+    REQUIRE(k.inlineAtLoop.sroaOff.size() == 1);
+    CHECK_FALSE(p.inlineAtLoop.sroaOff[0]);
+    CHECK(p.inlineAtLoop.sroaCost[0] > 0);
+    CHECK(k.inlineAtLoop.sroaOff[0]);
 }
 
 TEST_CASE("InlinePrice: a widening costs the same written or implicit",
@@ -222,9 +222,9 @@ TEST_CASE("InlinePrice: a widening costs the same written or implicit",
         REQUIRE(i);
         REQUIRE(e->callable);
         REQUIRE(i->callable);
-        INFO(slot << ": written " << e->callable->inlineCost << ", implicit " << i->callable->inlineCost);
-        CHECK(e->callable->inlineCost >= 0);
-        CHECK(e->callable->inlineCost == i->callable->inlineCost);
+        INFO(slot << ": written " << e->callable->inlineAtLoop.cost << ", implicit " << i->callable->inlineAtLoop.cost);
+        CHECK(e->callable->inlineAtLoop.cost >= 0);
+        CHECK(e->callable->inlineAtLoop.cost == i->callable->inlineAtLoop.cost);
     }
 }
 
@@ -265,7 +265,7 @@ TEST_CASE("InlinePrice: a function's price does not depend on where its callees 
         for (const char* name : {"scan", "find2", "even", "odd"}) {
             const auto& overloads = rt.callables.getOverloads(ISymbol::intern(name));
             REQUIRE(overloads.size() == 1);
-            out.push_back(overloads[0]->inlineCost);
+            out.push_back(overloads[0]->inlineAtLoop.cost);
         }
         return out;
     };
@@ -297,8 +297,129 @@ TEST_CASE("InlinePrice: a keyword #inline constructor is measured",
     REQUIRE(ctor);
     const auto& mk = rt.callables.getOverloads(ISymbol::intern("mk"));
     REQUIRE(mk.size() == 1);
-    INFO("P " << ctor->inlineCost << ", mk " << mk[0]->inlineCost);
-    CHECK(ctor->inlineCost >= 0);
-    REQUIRE(mk[0]->inlineCost >= 0);
-    CHECK(mk[0]->inlineCost < InlineCostUnits::callsiteCost(1));
+    INFO("P " << ctor->inlineAtLoop.cost << ", mk " << mk[0]->inlineAtLoop.cost);
+    CHECK(ctor->inlineAtLoop.cost >= 0);
+    REQUIRE(mk[0]->inlineAtLoop.cost >= 0);
+    CHECK(mk[0]->inlineAtLoop.cost < InlineCostUnits::callsiteCost(1));
+}
+
+// The fast-path shape label (CallableInfo::inlineFastPath; auto_inline_improvements.md 18.12):
+// GUARDED is a guard and an early return, the rare path one call in return position; WRAPPER
+// returns a call to such a body. A call to a body that makes no call (`sum3`, hot-only for its
+// loop) is a leaf, as string's `len` and `data` are in `append(string*, const string)`. Not the
+// shape: two calls out, or the one call not returned. Each is called twice so no called-once
+// shrink takes its body.
+TEST_CASE("Inline facts: the fast-path shape is labelled", "[inline][fastpath]") {
+    if (kNoInline.asBool()) return;   // the [no-inline] gate config measures no inline facts
+    Runtime rt;
+    IR* ir = generateTestIR(rt, R"(
+        function slow(int x) -> int {
+            if (x > 1000000) { return slow(x - 1); }
+            return x * 3;
+        }
+        function fast(int x) -> int {
+            if (x < 100) { return x + 1; }
+            return slow(x);
+        }
+        function wrap(int x) -> int { return fast(x * 2); }
+        function sum3(int x) -> int {
+            int s = 0;
+            for 0..3 : i { s += x; }
+            return s;
+        }
+        function wrapLeaf(int x) -> int { return fast(sum3(x)); }
+        function twice(int x) -> int {
+            if (x < 100) { return slow(x); }
+            return slow(x + 1);
+        }
+        function kept(int x) -> int {
+            int a = slow(x);
+            if (a < 7) { return 0; }
+            return a + 1;
+        }
+        function main(int argc, char** argv) -> int {
+            int s = fast(argc) + fast(argc + 1) + wrap(argc) + wrap(argc + 2);
+            s += wrapLeaf(argc) + wrapLeaf(argc + 5);
+            s += twice(argc) + twice(argc + 3) + kept(argc) + kept(argc + 4);
+            return s == 0 ? 1 : 0;
+        }
+    )");
+    REQUIRE(ir);
+    using Shape = CallableInfo::FastPathShape;
+    auto shape = [&](const char* name) {
+        Function* f = findFunctionByName(ir, name);
+        REQUIRE(f);
+        REQUIRE(f->callable);
+        return f->callable->inlineFastPath;
+    };
+    CHECK(shape("fast") == Shape::Guarded);
+    CHECK(shape("wrap") == Shape::Wrapper);
+    {
+        Function* s3 = findFunctionByName(ir, "sum3");
+        REQUIRE(s3);
+        REQUIRE(s3->callable);
+        CHECK(s3->callable->inlineHotOnly);   // so the leaf path, not settledInline, admits it
+    }
+    CHECK(shape("wrapLeaf") == Shape::Wrapper);
+    CHECK(shape("twice") == Shape::None);
+    CHECK(shape("kept") == Shape::None);
+    CHECK(shape("slow") == Shape::None);
+}
+
+// The fast-path limit (InlineCostUnits::outsideLoopSmallGrowthLimit; auto_inline_improvements.md
+// 18.14): at a straight-line site the small-function limit (50 units at inline-auto-max-insns 10)
+// doubles for a fast-path callee and doubles again where the site passes a constant -- gcc's two
+// hints. `big` (cost 65) expands on its shape alone; `midNot` (80, two calls out: no shape) stays a
+// call; `bigger` (135) expands where its `k` is a literal and stays a call where it is not.
+TEST_CASE("Inline: a fast-path callee gets the hinted straight-line limit", "[inline][fastpath]") {
+    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    const char* src = R"(
+        function slow(int x) -> int {
+            if (x > 1000000) { return slow(x - 1); }
+            return x * 3;
+        }
+        function big(int x, int k) -> int {
+            if (x < 1000) {
+                int a = x * k + 3;
+                int b = a ^ (x << 2);
+                int c = (a + b) * (a - b) + k;
+                int d = c ^ (a >> 1);
+                return d + (b >> 2);
+            }
+            return slow(x);
+        }
+        function midNot(int x, int k) -> int {
+            if (x < 1000) {
+                int a = x * k + 3;
+                int b = a ^ (x << 2);
+                return a + (b >> 2);
+            }
+            return slow(x) + slow(x + 1);
+        }
+        function bigger(int x, int k) -> int {
+            if (x < 1000) {
+                int a = x * k + 3;
+                int b = a ^ (x << 2);
+                int c = (a + b) * (a - b) + k;
+                int d = c ^ (a >> 1);
+                int e = (d + a) * (c - b) ^ (d >> 3);
+                int f = (e ^ c) * 13 + (b >> 2);
+                int g = (f + d) * (e - a) ^ (f >> 5);
+                return g + (e >> 2);
+            }
+            return slow(x);
+        }
+        function main(int argc, char** argv) -> int {
+            int s = big(argc, 7) + big(argc + 1, argc);
+            s += midNot(argc, 7) + midNot(argc + 1, argc);
+            s += bigger(argc, 7) + bigger(argc + 1, argc);
+            return s == 0 ? 1 : 0;
+        }
+    )";
+    Runtime rt;
+    IR* ir = runZeroThenIR(rt, src);
+    REQUIRE(ir);
+    CHECK(countCalls(*ir, ISYM("big@int@int")) == 0);
+    CHECK(countCalls(*ir, ISYM("midNot@int@int")) == 2);
+    CHECK(countCalls(*ir, ISYM("bigger@int@int")) == 1);
 }

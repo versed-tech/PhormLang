@@ -1,20 +1,27 @@
 // Linux epoll implementation of IoBackend (see io_backend.h). Compiles only on
 // non-Windows; the Windows IOCP counterpart is io_backend_iocp.cpp.
 //
-// IOCP is a *proactor* (completion-based): you submit an operation and later
-// receive a completion carrying the transferred bytes. epoll is a *reactor*
-// (readiness-based): it only tells you a fd is ready. We emulate proactor
-// semantics on top of epoll: a submit arms the fd (EPOLLIN for read/accept,
-// EPOLLOUT for write/connect) with EPOLLONESHOT, and doPoll performs the actual
-// syscall the moment epoll reports readiness, packaging the result into the same
-// IoCompletion the IOCP path produces. EPOLLONESHOT delivers each ready event to
-// exactly one concurrently-polling worker (mirroring IOCP's single-dequeue), and
-// the fd is re-armed by the next submit (or by doPoll if the other direction is
-// still pending). An eventfd, itself armed EPOLLONESHOT, is the wakeup() channel.
+// AN ACTOR'S I/O IS READINESS-BASED, as Go's and tokio's: the actor issues the non-blocking
+// syscall itself, and only when it would block does it wait for the fd's next readiness edge,
+// then tries again. Each fd has a slot (FdSlot): its generation, whether the backend owns the fd,
+// a count of readiness edges per direction, and the actors waiting per direction. A socket the
+// backend made is registered once, edge-triggered for both directions; the poller bumps the
+// edge count and wakes the front waiter, and performs no syscall. The lost-wakeup rule: the
+// actor notes the edge count BEFORE its syscall and queues itself only if, under the slot's
+// lock, no edge has arrived since (else it tries again). An fd the backend did not make (a
+// library's park token) is armed one-shot per wait instead: its owner may close it without us.
+//
+// The io_*_async API (a program driving its own io_poll loop) keeps the proactor emulation:
+// a submit arms the fd EPOLLONESHOT and doPoll performs the syscall when it is ready.
+// An eventfd, itself armed EPOLLONESHOT, is the wakeup() channel.
 
 #include <platphorm/io_backend.h>
 
 #ifndef _WIN32
+
+#include <platphorm/actor_io_stats.h>
+#include <platphorm/flag_registry.h>   // the step M A/B switches
+#include <platphorm/noinline.h>
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE   // accept4
@@ -31,21 +38,241 @@
 #include <poll.h>
 #include <errno.h>
 #include <sys/time.h>  // timeval, for the SO_RCVTIMEO/SO_SNDTIMEO readback
-#include <algorithm>   // find_if, for locating a cancelled op within an fd's queue
+#include <sys/syscall.h>   // SYS_futex: SlotLock's sleep and wake
+#include <linux/futex.h>   // FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE
+#include <immintrin.h>     // _mm_pause: SlotLock's spin
+#include <atomic>
+#include <mutex>
 #include <chrono>      // steady_clock, for waitFdReady's EINTR-proof deadline
 #include <cstdio>      // snprintf, for getaddrinfo's service string
 #include <cstring>
+#include <stdexcept>
 
-// Arm (or re-arm) fd in the epoll interest list with the given event mask.
-// EPOLLONESHOT is expected to be part of `events`. Tries MOD first (the fd is
-// usually already registered but disarmed after its last oneshot fire); falls
-// back to ADD when the fd is not yet in the interest list. Caller holds ioMutex_.
-static bool armFd(int epollFd, int fd, uint32_t events, int& lastError) {
+// ---------------------------------------------------------------------------
+// The fd slots
+// ---------------------------------------------------------------------------
+
+// A slot registration's epoll data: this bit, the generation, the fd. An io_*_async arm carries
+// the bare fd (the high word zero), which is how the poller tells the two apart.
+static constexpr uint64_t kSlotTag = uint64_t(1) << 63;
+
+// A/B switches for step M3 and cut (a) (docs/plans/actor_io_linux.md, step M).
+Flag kIoSlotInlineLock{"io-slot-inline-lock", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "lock an epoll fd slot with an inline futex lock instead of std::mutex"};
+Flag kIoSlotPlainCounters{"io-slot-plain-counters", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "write an epoll fd slot's waiter and edge counters, held under its lock, as a load and a store"};
+Flag kIoPendingFlag{"io-pending-flag", FlagTier::Debug, CacheImpact::RuntimeOnly, true,
+    "doPoll takes ioMutex_ for the synthetic completions only when their atomic flag is set"};
+
+static bool slotInlineLock() {
+    static const bool on = kIoSlotInlineLock.asBool();
+    return on;
+}
+static bool slotPlainCounters() {
+    static const bool on = kIoSlotPlainCounters.asBool();
+    return on;
+}
+
+// An fd slot's lock. Held across a few list operations, and sometimes across epoll_ctl (a socket's
+// first wait, every wait of a foreign fd), which can sleep in the kernel: so a contended taker
+// spins briefly, then sleeps on a futex rather than spinning through that. Drepper's three-state
+// futex mutex ("Futexes Are Tricky", mutex 3): 0 free, 1 held, 2 held with sleepers. Inline, one
+// atomic each way uncontended, where std::mutex is a call into glibc each way. The std::mutex
+// beside it serves the A/B switch.
+class SlotLock {
+public:
+    void lock() {
+        if (!slotInlineLock()) {
+            mutex_.lock();
+            return;
+        }
+        int c = 0;
+        if (!word_.compare_exchange_strong(c, 1, std::memory_order_acquire)) lockSlow();
+    }
+    void unlock() {
+        if (!slotInlineLock()) {
+            mutex_.unlock();
+            return;
+        }
+        if (word_.exchange(0, std::memory_order_release) == 2) wake();
+    }
+
+private:
+    PHORM_NOINLINE void lockSlow() {
+        // A short hold (the list operations) ends while we spin; a long one (epoll_ctl) sleeps us.
+        for (int spin = 0; spin < 100; ++spin) {
+            _mm_pause();
+            int c = 0;
+            if (word_.load(std::memory_order_relaxed) == 0 &&
+                word_.compare_exchange_strong(c, 1, std::memory_order_acquire))
+                return;
+        }
+        int c = word_.exchange(2, std::memory_order_acquire);
+        while (c != 0) {
+            syscall(SYS_futex, reinterpret_cast<int*>(&word_), FUTEX_WAIT_PRIVATE, 2, nullptr, nullptr, 0);
+            c = word_.exchange(2, std::memory_order_acquire);
+        }
+    }
+    PHORM_NOINLINE void wake() {
+        syscall(SYS_futex, reinterpret_cast<int*>(&word_), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+
+    std::atomic<int> word_{0};
+    std::mutex mutex_;
+};
+
+// `v += d` for a counter written only under its slot's lock: a plain load and store (lock-free
+// readers load it), or the atomic add under the A/B switch.
+template <typename T>
+static inline void addUnderSlotLock(std::atomic<T>& v, T d) {
+    if (slotPlainCounters())
+        v.store(v.load(std::memory_order_relaxed) + d, std::memory_order_release);
+    else
+        v.fetch_add(d, std::memory_order_acq_rel);
+}
+
+struct EpollFdSlot {
+    SlotLock lock;
+    // Moved by a close: an event or a waiter from before it is recognised and dropped.
+    std::atomic<uint32_t> gen{1};
+    bool owned = false;        // the backend made the fd (registered once, edge-triggered)
+    bool registered = false;   // in the epoll set as the owned registration
+    // Readiness edges seen per direction (0: read, accept, a token's readability; 1: write,
+    // connect), and the actors waiting per direction, oldest first.
+    std::atomic<uint64_t> edges[2];
+    std::atomic<int> waiting[2];
+    // Per direction, 1 + the edge count at which a transfer moved fewer bytes than it asked for
+    // (0: none): the fd was drained then, so until another edge a try would only return EAGAIN,
+    // and it goes to the submit without the syscall (tokio's PollEvented clears its readiness
+    // the same way). Any edge since makes the mark stale; the submit's recheck of the edge
+    // under the lock covers bytes that landed after the short transfer.
+    std::atomic<uint64_t> drainedAt[2];
+    ActorIoOp* head[2] = {nullptr, nullptr};
+    ActorIoOp* tail[2] = {nullptr, nullptr};
+    EpollFdSlot() {
+        for (int d = 0; d < 2; ++d) {
+            edges[d].store(0, std::memory_order_relaxed);
+            waiting[d].store(0, std::memory_order_relaxed);
+            drainedAt[d].store(0, std::memory_order_relaxed);
+        }
+    }
+    // A new socket on this fd number: nothing is known drained.
+    void forgetDrained() {
+        for (int d = 0; d < 2; ++d) drainedAt[d].store(0, std::memory_order_relaxed);
+    }
+};
+
+// The slots, by fd: segments of 4096 allocated on first use and kept for the process's life.
+static constexpr int kSegmentBits = 12;
+static constexpr int kSegments = 256;   // fds below 1 << 20
+static std::atomic<EpollFdSlot*> g_segments[kSegments];
+
+// The first use of a segment, or an fd beyond the table.
+static PHORM_NOINLINE EpollFdSlot& slotForSlow(int fd) {
+    const int seg = fd >> kSegmentBits;
+    if (fd < 0 || seg >= kSegments) throw std::runtime_error("io backend: an fd beyond the slot table");
+    EpollFdSlot* s = g_segments[seg].load(std::memory_order_acquire);
+    if (!s) {
+        EpollFdSlot* fresh = new EpollFdSlot[size_t(1) << kSegmentBits];
+        if (g_segments[seg].compare_exchange_strong(s, fresh, std::memory_order_acq_rel)) {
+            s = fresh;
+        } else {
+            delete[] fresh;
+        }
+    }
+    return s[fd & ((1 << kSegmentBits) - 1)];
+}
+
+// Inline: several lookups an op, each a load and an index once the segment exists.
+static inline EpollFdSlot& slotFor(int fd) {
+    const unsigned seg = static_cast<unsigned>(fd) >> kSegmentBits;   // a negative fd lands past the table
+    if (seg < unsigned(kSegments)) {
+        if (EpollFdSlot* s = g_segments[seg].load(std::memory_order_acquire)) return s[fd & ((1 << kSegmentBits) - 1)];
+    }
+    return slotForSlow(fd);
+}
+
+static int directionOf(ActorIoKind k) {
+    return (k == ActorIoKind::Write || k == ActorIoKind::Connect) ? 1 : 0;
+}
+
+// The three list operations run under the slot's lock.
+static void pushWaiter(EpollFdSlot& s, int dir, ActorIoOp* op) {
+    op->next = nullptr;
+    if (s.tail[dir]) s.tail[dir]->next = op; else s.head[dir] = op;
+    s.tail[dir] = op;
+    op->queued = true;
+    addUnderSlotLock(s.waiting[dir], 1);
+}
+
+static ActorIoOp* popWaiter(EpollFdSlot& s, int dir) {
+    ActorIoOp* op = s.head[dir];
+    if (!op) return nullptr;
+    s.head[dir] = op->next;
+    if (!s.head[dir]) s.tail[dir] = nullptr;
+    op->next = nullptr;
+    op->queued = false;
+    addUnderSlotLock(s.waiting[dir], -1);
+    return op;
+}
+
+static bool unlinkWaiter(EpollFdSlot& s, int dir, ActorIoOp* op) {
+    ActorIoOp* prev = nullptr;
+    for (ActorIoOp* p = s.head[dir]; p; prev = p, p = p->next) {
+        if (p != op) continue;
+        if (prev) prev->next = p->next; else s.head[dir] = p->next;
+        if (s.tail[dir] == p) s.tail[dir] = prev;
+        p->next = nullptr;
+        p->queued = false;
+        addUnderSlotLock(s.waiting[dir], -1);
+        return true;
+    }
+    return false;
+}
+
+// The fd is the backend's from now: its first wait registers it once, edge-triggered.
+static void adoptFd(int fd) {
+    EpollFdSlot& s = slotFor(fd);
+    std::lock_guard<SlotLock> g(s.lock);
+    s.owned = true;
+    s.registered = false;
+    s.forgetDrained();
+}
+
+// A socket an accept produced, made ready to serve: TCP_NODELAY (a small reply would otherwise
+// wait for the peer's ACK under Nagle) and adopted as the backend's. Every accept path's, sync,
+// actor and io_*_async alike.
+static int acceptedSocket(int client) {
+    int nodelay = 1;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    adoptFd(client);
+    return client;
+}
+
+// A successful op on an fd others still wait on, in its direction: the edge that woke this one
+// may have readied more than it took (two connections, one edge), and edge-triggered readiness
+// does not say so again. The next waiter is woken to try (Go's baton).
+static void passBaton(EpollFdSlot& s, int dir) {
+    if (s.waiting[dir].load(std::memory_order_relaxed) == 0) return;
+    ActorIoOp* next;
+    {
+        std::lock_guard<SlotLock> g(s.lock);
+        next = popWaiter(s, dir);
+    }
+    if (next) actorIoComplete(next, kActorIoRetry);
+}
+
+// Arm (or re-arm) fd in the epoll interest list with the given event mask and data. Tries MOD
+// first (the fd is usually already registered but disarmed after its last oneshot fire); falls
+// back to ADD when the fd is not yet in the interest list.
+static bool armFd(int epollFd, int fd, uint32_t events, uint64_t data, int& lastError) {
     epoll_event ee{};
     ee.events = events;
-    ee.data.fd = fd;
+    ee.data.u64 = data;
+    ioStatCount(IoStat::EpollCtl);
     if (epoll_ctl(epollFd, EPOLL_CTL_MOD, fd, &ee) < 0) {
         if (errno == ENOENT) {
+            ioStatCount(IoStat::EpollCtlAdd);
             if (epoll_ctl(epollFd, EPOLL_CTL_ADD, fd, &ee) < 0) {
                 lastError = errno;
                 return false;
@@ -58,15 +285,12 @@ static bool armFd(int epollFd, int fd, uint32_t events, int& lastError) {
     return true;
 }
 
-// Perform the syscall a readiness event unblocked and package it as an
-// IoCompletion matching the IOCP path's field conventions. Runs OUTSIDE the
-// lock (the op was already removed from its map), so blocking is impossible --
-// the fd is ready.
+// Perform the syscall a readiness event unblocked for an io_*_async op and package it as an
+// IoCompletion matching the IOCP path's field conventions. Runs OUTSIDE the lock (the op was
+// already removed from its map), so blocking is impossible -- the fd is ready.
 static IoCompletion performEpollOp(const EpollOp& op, int& lastError) {
     IoCompletion c{};
     c.type = op.type;
-    c.userData = op.userData;
-    c.callback = op.callback;
     c.result.socket = op.socket;
 
     int fd = static_cast<int>(op.socket);
@@ -78,19 +302,9 @@ static IoCompletion performEpollOp(const EpollOp& op, int& lastError) {
                 c.result.errorCode = errno;
                 lastError = errno;
             } else {
-                int nodelay = 1;
-                setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
                 c.result.success = true;
-                c.result.acceptedSocket = static_cast<SocketHandle>(client);
+                c.result.acceptedSocket = static_cast<SocketHandle>(acceptedSocket(client));
             }
-            break;
-        }
-        case IoOpType::EXTERNAL: {
-            // Readiness only. The caller does its own read -- it knows what the
-            // fd is (an inotify record stream, a pipe) and this backend does
-            // not. Reporting 0 bytes is not EOF here; nothing was read.
-            c.result.success = true;
-            c.result.bytesTransferred = 0;
             break;
         }
         case IoOpType::READ:
@@ -107,23 +321,10 @@ static IoCompletion performEpollOp(const EpollOp& op, int& lastError) {
             }
             break;
         }
-        case IoOpType::CONNECT: {
-            // Async connect result: SO_ERROR is 0 on success, else the failure code.
-            int soErr = 0;
-            socklen_t len = sizeof(soErr);
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len);
-            if (soErr != 0) {
-                c.result.success = false;
-                c.result.errorCode = soErr;
-                lastError = soErr;
-            } else {
-                c.result.success = true;
-            }
-            break;
-        }
-        default:
-            c.result.success = false;
-            break;
+        case IoOpType::CONNECT:
+        case IoOpType::CLOSE:
+        case IoOpType::EXTERNAL:
+            throw std::logic_error("performEpollOp: not an io_*_async op type");
     }
     return c;
 }
@@ -144,11 +345,12 @@ bool IoBackend::initialize() {
         return false;
     }
 
-    // eventfd for wakeup(): a worker blocked in epoll_wait returns when another
-    // thread posts here. Armed EPOLLONESHOT so a single wakeup() releases exactly
-    // one worker (IOCP PostQueuedCompletionStatus semantics); doPoll re-arms it
-    // after draining. A wakeup() that races the disarmed window is not lost -- the
-    // eventfd counter stays nonzero, so the MOD re-arm fires immediately.
+    // eventfd for wakeup(): a worker blocked in epoll_wait returns when another thread writes
+    // here. Registered ONCE, edge-triggered, and never read (mio's form): every write is an edge,
+    // and an edge is delivered to one waiter, as IOCP's PostQueuedCompletionStatus wakes one. So
+    // a wake costs the write alone, where a one-shot arm cost a drain read and an epoll_ctl to
+    // re-arm per wake. Writes that land before a waiter takes the edge coalesce into it, as they
+    // did into the one-shot's. (The counter saturates only after 2^64 - 2 writes.)
     wakeEventFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wakeEventFd_ < 0) {
         lastError_ = errno;
@@ -156,7 +358,7 @@ bool IoBackend::initialize() {
         epollFd_ = -1;
         return false;
     }
-    if (!armFd(epollFd_, wakeEventFd_, EPOLLIN | EPOLLONESHOT, lastError_)) {
+    if (!armFd(epollFd_, wakeEventFd_, EPOLLIN | EPOLLET, static_cast<uint64_t>(wakeEventFd_), lastError_)) {
         close(wakeEventFd_);
         close(epollFd_);
         wakeEventFd_ = -1;
@@ -171,10 +373,9 @@ bool IoBackend::initialize() {
 void IoBackend::shutdown() {
     if (!initialized_) return;
     {
-        std::lock_guard<std::mutex> lock(ioMutex_);
+        auto lock = ioMutexLock(ioMutex_);
         readOps_.clear();
         writeOps_.clear();
-        cancellableReadIds_.clear();
     }
     if (wakeEventFd_ >= 0) { close(wakeEventFd_); wakeEventFd_ = -1; }
     if (epollFd_ >= 0)     { close(epollFd_);     epollFd_ = -1; }
@@ -209,6 +410,7 @@ SocketHandle IoBackend::doCreateListenSocket(const char* address, uint16_t port,
         return INVALID_SOCKET_HANDLE;
     }
 
+    adoptFd(sock);
     return static_cast<SocketHandle>(sock);
 }
 
@@ -218,41 +420,48 @@ SocketHandle IoBackend::doCreateSocket() {
         lastError_ = errno;
         return INVALID_SOCKET_HANDLE;
     }
+    adoptFd(sock);
     return static_cast<SocketHandle>(sock);
 }
 
 void IoBackend::doCloseSocket(SocketHandle socket) {
     if (socket == INVALID_SOCKET_HANDLE) return;
     int fd = static_cast<int>(socket);
-    // Cancel any in-flight op on this fd. A parked actor waiting on an async
-    // accept/read/write would otherwise NEVER resume: close() silently drops the
-    // fd from the epoll interest list with no event (unlike IOCP, where
-    // closesocket completes the pending op with ERROR_OPERATION_ABORTED). Without
-    // this, closing a listen socket to unblock the acceptor (webserver shutdown)
-    // leaks the acceptor actor -> ActorRuntime::waitForCompletion hangs forever.
-    // Synthesize a cancelled completion (ECANCELED) for each pending direction and
-    // wake a polling worker so it resumes the actor on its own thread; the actor's
-    // accept()/io_read() then returns an error and it can observe shutdown + exit.
+    // Every actor waiting on the fd is released with ECANCELED: close() drops the fd from the
+    // epoll set with NO event (unlike IOCP, where closesocket completes the pending op aborted),
+    // so a waiter would otherwise never resume -- closing a listen socket to unblock its
+    // acceptor (a server's shutdown) would leak the acceptor and hang waitForCompletion. The
+    // generation moves under the slot's lock, so an actor between its try and its queueing sees
+    // the close there instead of queueing on an fd number the next socket may take.
+    ActorIoOp* released = nullptr;
+    {
+        EpollFdSlot& s = slotFor(fd);
+        std::lock_guard<SlotLock> g(s.lock);
+        s.gen.fetch_add(1, std::memory_order_acq_rel);
+        s.owned = false;
+        s.registered = false;
+        s.forgetDrained();
+        for (int d = 0; d < 2; ++d) {
+            while (ActorIoOp* op = popWaiter(s, d)) {
+                op->next = released;
+                released = op;
+            }
+        }
+    }
+    // The io_*_async ops parked on it the same way, as synthetic ECANCELED completions.
     bool wake = false;
     {
-        std::lock_guard<std::mutex> lock(ioMutex_);
+        auto lock = ioMutexLock(ioMutex_);
         auto cancelOne = [&](const EpollOp& o) {
             IoCompletion c{};
             c.type = o.type;
-            c.userData = o.userData;
-            c.callback = o.callback;
             c.result.socket = o.socket;
             c.result.success = false;
             c.result.errorCode = ECANCELED;
             pendingCompletions_.push_back(c);
-            if (o.opId) cancellableReadIds_.erase(o.opId);
+            pendingAny_.store(true, std::memory_order_release);
             wake = true;
         };
-        // EVERY queued reader, not just one. Closing the fd invalidates all of
-        // them, and releasing only the first would leave the rest parked on a
-        // socket that no longer exists -- the very leak this cancellation
-        // exists to prevent, just harder to see once several actors can wait on
-        // one listener.
         if (auto it = readOps_.find(fd); it != readOps_.end()) {
             for (const EpollOp& o : it->second) cancelOne(o);
             readOps_.erase(it);
@@ -262,21 +471,22 @@ void IoBackend::doCloseSocket(SocketHandle socket) {
             writeOps_.erase(it);
         }
     }
-    // close() removes the fd from the epoll set (no dup outstanding), so no
-    // EPOLL_CTL_DEL is needed. Close before waking so the fd is already gone.
+    // close() removes the fd from the epoll set (no dup outstanding), so no EPOLL_CTL_DEL is
+    // needed. Closed before the waiters are woken, so the fd is already gone when they run.
     close(fd);
+    while (released) {
+        ActorIoOp* op = released;
+        released = op->next;
+        op->next = nullptr;
+        actorIoComplete(op, -static_cast<int64_t>(ECANCELED));
+    }
     if (wake) doWakeup();
 }
 
-// Undo the most recent push_back on an fd's read queue, dropping the fd's
-// entry if that emptied it.
-//
-// The empty-entry erase is not tidiness: `readOps_.count(fd)` is what the
-// submit paths and doPoll's re-arm decision read as "this fd has a pending
-// read", and an fd left mapped to an empty queue would answer yes forever --
-// re-arming EPOLLIN for a waiter that does not exist.
-//
-// Caller must hold ioMutex_.
+// Undo the most recent push_back on an fd's read queue, dropping the fd's entry if that
+// emptied it: `readOps_.count(fd)` is what the re-arm decision reads as "this fd has a pending
+// read", and an fd left mapped to an empty queue would answer yes forever. Caller must hold
+// ioMutex_.
 void IoBackend::popBackReadOp(int fd) {
     auto it = readOps_.find(fd);
     if (it == readOps_.end()) return;
@@ -284,238 +494,281 @@ void IoBackend::popBackReadOp(int fd) {
     if (it->second.empty()) readOps_.erase(it);
 }
 
-bool IoBackend::armWriteOp(int fd, const EpollOp& op) {
+// The io_*_async API's arm mask for `fd`: EPOLLONESHOT and each direction with an op pending.
+// Caller holds ioMutex_.
+static uint32_t asyncArmMask(bool reads, bool writes) {
+    return EPOLLONESHOT | (reads ? uint32_t(EPOLLIN) : 0u) | (writes ? uint32_t(EPOLLOUT) : 0u);
+}
+
+bool IoBackend::doSubmitAccept(SocketHandle listenSocket) {
+    int fd = static_cast<int>(listenSocket);
+    auto lock = ioMutexLock(ioMutex_);
+    EpollOp op{};
+    op.type = IoOpType::ACCEPT;
+    op.socket = listenSocket;
+    // QUEUE, do not replace: another caller may already be accepting on this listener.
+    readOps_[fd].push_back(op);
+    if (!armFd(epollFd_, fd, asyncArmMask(true, writeOps_.count(fd) != 0), static_cast<uint64_t>(fd), lastError_)) {
+        popBackReadOp(fd);
+        return false;
+    }
+    return true;
+}
+
+bool IoBackend::doSubmitRead(SocketHandle socket, void* buffer, size_t bufferSize) {
+    int fd = static_cast<int>(socket);
+    auto lock = ioMutexLock(ioMutex_);
+    EpollOp op{};
+    op.type = IoOpType::READ;
+    op.socket = socket;
+    op.buffer = static_cast<char*>(buffer);
+    op.bufferSize = bufferSize;
+    readOps_[fd].push_back(op);
+    if (!armFd(epollFd_, fd, asyncArmMask(true, writeOps_.count(fd) != 0), static_cast<uint64_t>(fd), lastError_)) {
+        popBackReadOp(fd);
+        return false;
+    }
+    return true;
+}
+
+bool IoBackend::doSubmitWrite(SocketHandle socket, const void* buffer, size_t bufferSize) {
+    int fd = static_cast<int>(socket);
+    auto lock = ioMutexLock(ioMutex_);
+    EpollOp op{};
+    op.type = IoOpType::WRITE;
+    op.socket = socket;
+    op.buffer = const_cast<char*>(static_cast<const char*>(buffer));
+    op.bufferSize = bufferSize;
     writeOps_[fd] = op;
-    uint32_t mask = EPOLLONESHOT | EPOLLOUT | (readOps_.count(fd) ? uint32_t(EPOLLIN) : 0u);
-    if (!armFd(epollFd_, fd, mask, lastError_)) {
+    if (!armFd(epollFd_, fd, asyncArmMask(readOps_.count(fd) != 0, true), static_cast<uint64_t>(fd), lastError_)) {
         writeOps_.erase(fd);
         return false;
     }
     return true;
 }
 
-bool IoBackend::doSubmitAccept(SocketHandle listenSocket, IoCallback callback, void* userData) {
-    int fd = static_cast<int>(listenSocket);
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    EpollOp op{};
-    op.type = IoOpType::ACCEPT;
-    op.socket = listenSocket;
-    op.userData = userData;
-    op.callback = callback;
-    // QUEUE, do not replace: another actor may already be accepting on this
-    // same listener, and overwriting its op would park it forever.
-    readOps_[fd].push_back(op);
-    uint32_t mask = EPOLLONESHOT | EPOLLIN | (writeOps_.count(fd) ? uint32_t(EPOLLOUT) : 0u);
-    if (!armFd(epollFd_, fd, mask, lastError_)) {
-        popBackReadOp(fd);
-        return false;
-    }
-    return true;
-}
-
-bool IoBackend::doSubmitRead(SocketHandle socket, void* buffer, size_t bufferSize,
-                             IoCallback callback, void* userData, uint64_t* outOpId) {
-    int fd = static_cast<int>(socket);
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    EpollOp op{};
-    op.opId = outOpId ? nextOpId() : 0;   // 0 = not cancellable
-    op.type = IoOpType::READ;
-    op.socket = socket;
-    op.buffer = static_cast<char*>(buffer);
-    op.bufferSize = bufferSize;
-    op.userData = userData;
-    op.callback = callback;
-    readOps_[fd].push_back(op);
-    // The cancel token is the never-reused opId, NOT the fd. fd numbers are
-    // recycled by the OS the instant a socket closes, so an fd token that lost
-    // the race to the completion could abort whatever op had since taken that
-    // fd. It is also
-    // why cancellation resolves an op WITHIN the fd's queue by id rather than
-    // taking whatever is at the front.
-    if (op.opId) {
-        cancellableReadIds_[op.opId] = fd;
-        *outOpId = op.opId;
-    }
-    uint32_t mask = EPOLLONESHOT | EPOLLIN | (writeOps_.count(fd) ? uint32_t(EPOLLOUT) : 0u);
-    if (!armFd(epollFd_, fd, mask, lastError_)) {
-        popBackReadOp(fd);
-        if (op.opId) cancellableReadIds_.erase(op.opId);
-        if (outOpId) *outOpId = 0;
-        return false;
-    }
-    return true;
-}
-
 // ---------------------------------------------------------------------------
-// Caller-issued operations
+// An actor's operation
 // ---------------------------------------------------------------------------
-//
-// Cheap here, and not by accident: this backend is a reactor emulating a
-// proactor, so "tell me when this fd is readable and let the caller do the
-// read" is the emulation with its last step removed. A buffer of size 0 marks
-// it -- the EXTERNAL completion below skips the read entirely rather than
-// issuing a zero-length one, which would be indistinguishable from EOF.
-//
-// THE LIMIT that does not appear on Windows: epoll only accepts a POLLABLE fd.
-// A regular file always reports ready, so file reads cannot park here and stay
-// synchronous until io_uring. Passing one is a caller error this layer cannot
-// detect.
-bool IoBackend::doSubmitReady(int64_t fd, IoCallback callback, void* userData,
-                              uint64_t* outOpId) {
-    int rawFd = static_cast<int>(fd);
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    EpollOp op{};
-    op.opId = outOpId ? nextOpId() : 0;
-    op.type = IoOpType::EXTERNAL;
-    op.socket = static_cast<SocketHandle>(fd);
-    op.buffer = nullptr;        // the CALLER reads; see the EXTERNAL case in doPoll
-    op.bufferSize = 0;
-    op.userData = userData;
-    op.callback = callback;
-    readOps_[rawFd].push_back(op);
-    if (op.opId) {
-        cancellableReadIds_[op.opId] = rawFd;
-        *outOpId = op.opId;
+
+// `fd` readable / writable now (or hung up, or in error: the syscall after reports which).
+static bool fdReadyNow(int fd, short events) {
+    pollfd p{fd, events, 0};
+    return ::poll(&p, 1, 0) == 1 && p.revents != 0;
+}
+
+// Not a socket (a pipe, a tty): it cannot take MSG_DONTWAIT, so ask first, and move bytes only
+// once it is ready. The count, or -errno.
+static PHORM_NOINLINE int64_t transferNotSocket(int fd, void* buf, size_t size, bool write) {
+    for (;;) {
+        if (!fdReadyNow(fd, write ? POLLOUT : POLLIN)) return -static_cast<int64_t>(EAGAIN);
+        const ssize_t m = write ? ::write(fd, buf, size) : ::read(fd, buf, size);
+        if (m >= 0) return m;
+        if (errno != EINTR) return -static_cast<int64_t>(errno);
     }
-    uint32_t mask = EPOLLONESHOT | EPOLLIN | (writeOps_.count(rawFd) ? uint32_t(EPOLLOUT) : 0u);
-    if (!armFd(epollFd_, rawFd, mask, lastError_)) {
-        popBackReadOp(rawFd);
-        if (op.opId) cancellableReadIds_.erase(op.opId);
-        if (outOpId) *outOpId = 0;
-        return false;
+}
+
+// The syscall's result: the count, or -errno. EINTR is retried.
+static int64_t transferNow(int fd, void* buf, size_t size, bool write) {
+    for (;;) {
+        // recv / send with MSG_DONTWAIT, not read / write on an O_NONBLOCK fd: a socket from the
+        // sync accept or connect is blocking and can reach an actor, and its O_NONBLOCK cannot
+        // be flipped (the sync waits branch on it, and TLS reads the fd itself).
+        const ssize_t n = write ? ::send(fd, buf, size, MSG_DONTWAIT) : ::recv(fd, buf, size, MSG_DONTWAIT);
+        if (n >= 0) return n;
+        if (errno == EINTR) continue;
+        if (errno != ENOTSOCK) return -static_cast<int64_t>(errno);
+        return transferNotSocket(fd, buf, size, write);
     }
+}
+
+// A try of an accept, a connect or a readiness wait: the count / socket / 0, or -errno. Its own
+// function so the reads and writes, nearly every try, keep a small frame.
+static PHORM_NOINLINE int64_t tryOtherNow(int fd, const ActorIoArgs& args) {
+    switch (args.kind) {
+        case ActorIoKind::Accept: {
+            int client;
+            do { client = accept4(fd, nullptr, nullptr, SOCK_NONBLOCK); } while (client < 0 && errno == EINTR);
+            if (client < 0) return -static_cast<int64_t>(errno);
+            return acceptedSocket(client);
+        }
+        case ActorIoKind::Connect: {
+            // The first try starts the connect; a later one (after a write edge) reads its result.
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr != 0) return -static_cast<int64_t>(soErr);
+            sockaddr_in addr = {};
+            if (!resolveIpv4(args.host, args.port, addr)) return -static_cast<int64_t>(EINVAL);
+            if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 || errno == EISCONN) return fd;
+            if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) return -static_cast<int64_t>(EAGAIN);
+            return -static_cast<int64_t>(errno);
+        }
+        case ActorIoKind::Ready:
+            return fdReadyNow(fd, POLLIN) ? 0 : -static_cast<int64_t>(EAGAIN);
+        case ActorIoKind::Read:
+        case ActorIoKind::Write:
+            break;
+    }
+    throw std::logic_error("tryOtherNow: a read or write, which transferNow tries");
+}
+
+// A try's bookkeeping before its syscall: the op names the fd, and notes its generation and its
+// direction's edge count BEFORE the syscall, so an edge from here on is either seen by the
+// syscall or makes the submit try again.
+static inline EpollFdSlot& beginTry(ActorIoOp* op, int fd, ActorIoKind kind) {
+    EpollFdSlot& s = slotFor(fd);
+    op->fd = fd;
+    op->kind = kind;
+    op->gen = s.gen.load(std::memory_order_acquire);
+    op->edge = s.edges[directionOf(kind)].load(std::memory_order_acquire);
+    return s;
+}
+
+// And after it: a success passes the baton to the fd's next waiter, a would-block (normalized to
+// -EAGAIN) is counted. The result, normalized.
+static inline int64_t endTry(EpollFdSlot& s, ActorIoKind kind, int64_t r) {
+    if (r >= 0) {
+        if (kind == ActorIoKind::Read) ioStatCount(IoStat::ReadInline);
+        if (kind == ActorIoKind::Write) ioStatCount(IoStat::WriteInline);
+        passBaton(s, directionOf(kind));
+        return r;
+    }
+    if (r == -static_cast<int64_t>(EAGAIN) || r == -static_cast<int64_t>(EWOULDBLOCK)) {
+        ioStatCount(IoStat::TryWouldBlock);
+        return -static_cast<int64_t>(EAGAIN);
+    }
+    return r;
+}
+
+int64_t IoBackend::actorTransferTry(ActorIoOp* op, int fd, void* buf, size_t size, bool write) {
+    const ActorIoKind kind = write ? ActorIoKind::Write : ActorIoKind::Read;
+    const int dir = write ? 1 : 0;
+    EpollFdSlot& s = beginTry(op, fd, kind);
+    // Drained at this very edge: the syscall could only say EAGAIN.
+    if (s.drainedAt[dir].load(std::memory_order_relaxed) == op->edge + 1) {
+        ioStatCount(IoStat::TrySkipped);
+        return -static_cast<int64_t>(EAGAIN);
+    }
+    const int64_t r = endTry(s, kind, transferNow(fd, buf, size, write));
+    // Fewer bytes than asked: the fd had no more at that moment. Not on 0 (end of stream: a read
+    // there answers 0 again, and no edge would come to wake one that waited instead).
+    if (r > 0 && static_cast<size_t>(r) < size) s.drainedAt[dir].store(op->edge + 1, std::memory_order_relaxed);
+    return r;
+}
+
+ActorIoBegin IoBackend::doActorTry(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {
+    const int fd = static_cast<int>(args.sock);
+    int64_t r;
+    if (args.kind == ActorIoKind::Read || args.kind == ActorIoKind::Write) {
+        r = actorTransferTry(op, fd, args.buf, args.size, args.kind == ActorIoKind::Write);
+    } else {
+        EpollFdSlot& s = beginTry(op, fd, args.kind);
+        r = endTry(s, args.kind, tryOtherNow(fd, args));
+    }
+    if (r == -static_cast<int64_t>(EAGAIN)) return ActorIoBegin::Pending;
+    *result = r;
+    return ActorIoBegin::Done;
+}
+
+ActorIoBegin IoBackend::doActorSubmit(ActorIoOp* op, const ActorIoArgs& args, int64_t* result) {
+    const int dir = directionOf(args.kind);
+    EpollFdSlot& s = slotFor(op->fd);
+    std::lock_guard<SlotLock> g(s.lock);
+    if (s.gen.load(std::memory_order_relaxed) != op->gen) {
+        // Closed since the try.
+        *result = -static_cast<int64_t>(ECANCELED);
+        return ActorIoBegin::Done;
+    }
+    const uint64_t data = kSlotTag | (uint64_t(op->gen) << 32) | uint32_t(op->fd);
+    if (s.owned && !s.registered) {
+        // Once, for both directions, edge-triggered. Registering reports the fd's state at that
+        // moment, so readiness that came before it is not lost.
+        epoll_event ee{};
+        ee.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+        ee.data.u64 = data;
+        ioStatCount(IoStat::EpollCtl);
+        ioStatCount(IoStat::EpollCtlAdd);
+        if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, op->fd, &ee) < 0 && errno != EEXIST) {
+            *result = -static_cast<int64_t>(errno);
+            return ActorIoBegin::Done;
+        }
+        s.registered = true;
+    }
+    if (s.edges[dir].load(std::memory_order_relaxed) != op->edge) return ActorIoBegin::Retry;
+    actorIoHold(op);
+    pushWaiter(s, dir, op);
+    if (!s.owned) {
+        // A foreign fd, armed for this wait (level-triggered, one shot), with both directions'
+        // waiters in the mask.
+        const uint32_t events = EPOLLONESHOT | (s.head[0] ? uint32_t(EPOLLIN | EPOLLRDHUP) : 0u) |
+                                (s.head[1] ? uint32_t(EPOLLOUT) : 0u);
+        int err = 0;
+        if (!armFd(epollFd_, op->fd, events, data, err)) {
+            unlinkWaiter(s, dir, op);
+            actorIoUnhold(op);
+            *result = -static_cast<int64_t>(err);
+            return ActorIoBegin::Done;
+        }
+    }
+    return ActorIoBegin::Pending;
+}
+
+bool IoBackend::doActorWithdraw(ActorIoOp* op) {
+    EpollFdSlot& s = slotFor(op->fd);
+    {
+        std::lock_guard<SlotLock> g(s.lock);
+        if (!op->queued || !unlinkWaiter(s, directionOf(op->kind), op)) return false;
+    }
+    // Nothing was moved: a readiness wait carries no bytes, so giving it up loses none.
+    actorIoUnhold(op);
     return true;
 }
 
-bool IoBackend::doSubmitWrite(SocketHandle socket, const void* buffer, size_t bufferSize,
-                              IoCallback callback, void* userData) {
-    int fd = static_cast<int>(socket);
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    EpollOp op{};
-    op.type = IoOpType::WRITE;
-    op.socket = socket;
-    op.buffer = const_cast<char*>(static_cast<const char*>(buffer));
-    op.bufferSize = bufferSize;
-    op.userData = userData;
-    op.callback = callback;
-    return armWriteOp(fd, op);
+void IoBackend::doActorAbandonAtShutdown(const std::vector<ActorIoOp*>& ops) {
+    // The workers are joined: no wake is in flight, and a queued op is only a list entry.
+    for (ActorIoOp* op : ops) {
+        EpollFdSlot& s = slotFor(op->fd);
+        std::lock_guard<SlotLock> g(s.lock);
+        if (op->queued) unlinkWaiter(s, directionOf(op->kind), op);
+        op->pending.store(false, std::memory_order_release);
+    }
 }
 
-bool IoBackend::doSubmitConnect(SocketHandle socket, const char* host, uint16_t port,
-                                IoCallback callback, void* userData) {
-    int fd = static_cast<int>(socket);
-
-    sockaddr_in addr = {};
-    if (!resolveIpv4(host, port, addr)) {
-        lastError_ = EINVAL;
-        return false;
+// Release the actors parked on this token now instead of at their deadline. The token is the
+// fd here: phorm_io_park_prepare hands it back unchanged, there being nothing to prepare for a
+// reactor. They report ECANCELED, as an fd's close does.
+bool IoBackend::doCancelExternal(int64_t token) {
+    const int fd = static_cast<int>(token);
+    ActorIoOp* released = nullptr;
+    {
+        EpollFdSlot& s = slotFor(fd);
+        std::lock_guard<SlotLock> g(s.lock);
+        while (ActorIoOp* op = popWaiter(s, 0)) {
+            op->next = released;
+            released = op;
+        }
     }
-
-    // The socket is non-blocking (createSocket uses SOCK_NONBLOCK), so connect
-    // returns EINPROGRESS; completion is signalled by EPOLLOUT. An immediate
-    // success (r == 0, e.g. loopback) still becomes writable right away.
-    int r = ::connect(fd, (sockaddr*)&addr, sizeof(addr));
-    if (r < 0 && errno != EINPROGRESS) {
-        lastError_ = errno;
-        return false;
+    const bool any = released != nullptr;
+    while (released) {
+        ActorIoOp* op = released;
+        released = op->next;
+        op->next = nullptr;
+        actorIoComplete(op, -static_cast<int64_t>(ECANCELED));
     }
-
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    EpollOp op{};
-    op.type = IoOpType::CONNECT;
-    op.socket = socket;
-    op.userData = userData;
-    op.callback = callback;
-    return armWriteOp(fd, op);
+    return any;
 }
 
-// Cancel the readiness wait in flight against this token, so a parked waiter is released
-// now instead of at its deadline.
-//
-// THE TOKEN IS THE fd HERE, not an OVERLAPPED -- `phorm_io_park_prepare` hands the fd back
-// unchanged on this platform, because epoll is a reactor and there is nothing to prepare.
-//
-// RESOLVED TO AN opId AND DELEGATED, rather than unqueued here: `doCancelOp` already
-// delivers the ECANCELED completion, re-arms the fd correctly when OTHER waiters remain,
-// and drops it from epoll when none do. A second copy of that would be a second chance to
-// get the re-arm wrong.
-//
-// The id lookup and the cancel are two lock acquisitions, and that is safe for the reason
-// ids are never reused: if the op drains in between, `doCancelOp` misses cleanly instead
-// of cancelling whatever inherited its place.
 bool IoBackend::cancelSocketIo(SocketHandle sock) {
     if (sock == INVALID_SOCKET_HANDLE) return false;
     // shutdown, not close: the descriptor stays its owner's to close, so it cannot be reused
-    // under a reader. A read queued on epoll sees the fd readable at end of stream; a blocking
-    // recv (OpenSSL's) returns 0.
+    // under a reader. A waiting reader sees the fd readable at end of stream; a blocking recv
+    // (OpenSSL's) returns 0.
     return ::shutdown(static_cast<int>(sock), SHUT_RDWR) == 0;
 }
 
-bool IoBackend::doCancelExternal(int64_t token) {
-    uint64_t opId = 0;
-    {
-        std::lock_guard<std::mutex> lock(ioMutex_);
-        auto it = readOps_.find(static_cast<int>(token));
-        if (it == readOps_.end()) return false;
-        for (const auto& e : it->second) {
-            if (e.type == IoOpType::EXTERNAL && e.opId) { opId = e.opId; break; }
-        }
-    }
-    if (!opId) return false;
-    return doCancelOp(opId);
-}
-
-bool IoBackend::doCancelOp(uint64_t opId) {
-    if (!opId) return false;
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    // Resolve the ID to an fd. Lost race: the read already completed and
-    // drained in doPoll, the ID was retired with it, and because IDs are never
-    // reused this misses cleanly instead of resolving to a recycled fd.
-    auto idIt = cancellableReadIds_.find(opId);
-    if (idIt == cancellableReadIds_.end()) return false;
-    int fd = idIt->second;
-    auto it = readOps_.find(fd);
-    if (it == readOps_.end()) { cancellableReadIds_.erase(idIt); return false; }
-    // Find the op CARRYING THIS ID within the fd's queue. Several waiters can
-    // be queued on one fd, so the front is not necessarily the one named --
-    // cancelling by position would release a stranger and leave the caller's
-    // own op pending. Belt and braces against a missed retire too: an fd may
-    // host a different op entirely (closed, reopened, resubmitted), and then no
-    // element matches and this is a clean miss.
-    auto& q = it->second;
-    auto opIt = std::find_if(q.begin(), q.end(),
-                             [opId](const EpollOp& e) { return e.opId == opId; });
-    if (opIt == q.end()) { cancellableReadIds_.erase(idIt); return false; }
-
-    // Deliver a cancellation completion (bytes==0, ECANCELED) so the waiter is
-    // released, mirroring the Windows CancelIoEx aborted-completion contract.
-    EpollOp op = *opIt;
-    q.erase(opIt);
-    if (q.empty()) readOps_.erase(it);
-    cancellableReadIds_.erase(idIt);
-    // Only drop EPOLLIN if this was the LAST reader; other queued waiters still
-    // need the fd armed.
-    const bool stillR = readOps_.count(fd) != 0;
-    uint32_t mask = (stillR ? (EPOLLONESHOT | EPOLLIN) : 0)
-                  | (writeOps_.count(fd) ? (EPOLLONESHOT | EPOLLOUT) : 0);
-    if (mask) {
-        armFd(epollFd_, fd, mask, lastError_);
-    } else {
-        epoll_event ee{};
-        epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, &ee);
-    }
-    // NOTE: the completion is delivered synchronously by the canceller here; the
-    // op is gone from the map so doPoll will not double-report it.
-    IoCompletion c{};
-    c.type = IoOpType::READ;
-    c.userData = op.userData;
-    c.callback = op.callback;
-    c.result.socket = op.socket;
-    c.result.success = false;
-    c.result.errorCode = ECANCELED;
-    if (c.callback) c.callback(c.type, c.result, c.userData);
-    return true;
-}
+// ---------------------------------------------------------------------------
+// Sync paths
+// ---------------------------------------------------------------------------
 
 // Milliseconds a wait in `events`' direction may take, from the fd's own
 // SO_RCVTIMEO/SO_SNDTIMEO, or -1 for "no bound". The kernel option is the only
@@ -582,7 +835,7 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
     const int fd = static_cast<int>(listenSocket);
     for (;;) {
         int clientFd = accept(fd, nullptr, nullptr);
-        if (clientFd >= 0) return static_cast<SocketHandle>(clientFd);
+        if (clientFd >= 0) return static_cast<SocketHandle>(acceptedSocket(clientFd));
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (waitFdReady(fd, POLLIN)) continue;
         }
@@ -591,7 +844,7 @@ SocketHandle IoBackend::doSyncAccept(SocketHandle listenSocket) {
     }
 }
 
-int64_t IoBackend::doSyncRead(SocketHandle socket, void* buffer, size_t size) {
+int64_t IoBackend::syncRead(SocketHandle socket, void* buffer, size_t size) {
     const int fd = static_cast<int>(socket);
     for (;;) {
         ssize_t result = read(fd, buffer, size);
@@ -599,12 +852,11 @@ int64_t IoBackend::doSyncRead(SocketHandle socket, void* buffer, size_t size) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (waitFdReady(fd, POLLIN)) continue;
         }
-        lastError_ = errno;
-        return static_cast<int64_t>(result);
+        return -static_cast<int64_t>(errno);
     }
 }
 
-int64_t IoBackend::doSyncWrite(SocketHandle socket, const void* buffer, size_t size) {
+int64_t IoBackend::syncWrite(SocketHandle socket, const void* buffer, size_t size) {
     const int fd = static_cast<int>(socket);
     for (;;) {
         ssize_t result = write(fd, buffer, size);
@@ -612,8 +864,7 @@ int64_t IoBackend::doSyncWrite(SocketHandle socket, const void* buffer, size_t s
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (waitFdReady(fd, POLLOUT)) continue;
         }
-        lastError_ = errno;
-        return static_cast<int64_t>(result);
+        return -static_cast<int64_t>(errno);
     }
 }
 
@@ -637,18 +888,33 @@ SocketHandle IoBackend::doSyncConnect(const char* host, uint16_t port) {
         return INVALID_SOCKET_HANDLE;
     }
 
+    adoptFd(sock);
     return static_cast<SocketHandle>(sock);
 }
 
+// ---------------------------------------------------------------------------
+// The poll
+// ---------------------------------------------------------------------------
+
+// The wakeup() events this thread's last poll took (lastPollWakes).
+static thread_local int t_pollWakes = 0;
+
+int IoBackend::lastPollWakes() { return t_pollWakes; }
+
 int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
     completions.clear();
+    t_pollWakes = 0;
 
     // Hand back any synthetic completions queued by doCloseSocket (cancelled ops
     // on a closed fd) before blocking: a closed fd never produces an epoll event,
-    // so waiting for one would strand the parked actor. Return them immediately.
-    {
-        std::lock_guard<std::mutex> lock(ioMutex_);
+    // so waiting for one would strand the waiter. Return them immediately.
+    // The lock only when the flag says there is something (a push that sets it after this load
+    // is followed by a wake, so the next poll takes it).
+    static const bool flagged = kIoPendingFlag.asBool();
+    if (!flagged || pendingAny_.load(std::memory_order_acquire)) {
+        auto lock = ioMutexLock(ioMutex_);
         if (!pendingCompletions_.empty()) {
+            pendingAny_.store(false, std::memory_order_relaxed);
             completions.swap(pendingCompletions_);
             return static_cast<int>(completions.size());
         }
@@ -657,7 +923,16 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
     epoll_event events[64];
     // epoll_wait uses -1 for an infinite wait, which is exactly the timeoutMs<0
     // convention the callers already pass.
+    const bool stats = ioStatsOn();
+    const uint64_t tWait = stats ? ioStatNow() : 0;
     int n = epoll_wait(epollFd_, events, 64, timeoutMs);
+    const uint64_t tReady = stats ? ioStatNow() : 0;
+    if (stats) {
+        ioStatAdd(IoStat::PollCalls, 1);
+        ioStatAdd(IoStat::PollCycles, tReady - tWait);
+        if (n > 0) ioStatAdd(IoStat::PollEvents, static_cast<uint64_t>(n));
+        else if (n == 0) ioStatAdd(IoStat::PollEmpty, 1);
+    }
     if (n < 0) {
         if (errno == EINTR) return 0;
         lastError_ = errno;
@@ -666,39 +941,68 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
 
     completions.reserve(n);
     for (int i = 0; i < n; i++) {
-        int fd = events[i].data.fd;
-        uint32_t ev = events[i].events;
+        const uint64_t data = events[i].data.u64;
+        const uint32_t ev = events[i].events;
 
-        if (fd == wakeEventFd_) {
-            uint64_t drain;
-            while (read(wakeEventFd_, &drain, sizeof(drain)) == static_cast<ssize_t>(sizeof(drain))) {}
-            std::lock_guard<std::mutex> lock(ioMutex_);
-            armFd(epollFd_, wakeEventFd_, EPOLLIN | EPOLLONESHOT, lastError_);
+        if (data & kSlotTag) {
+            // An actor's fd: count the edge, wake the front waiter of each ready direction. The
+            // waiter does the syscall itself.
+            const int fd = static_cast<int>(data & 0xFFFFFFFFu);
+            const uint32_t gen = static_cast<uint32_t>((data >> 32) & 0x7FFFFFFFu);
+            const bool ready[2] = {(ev & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0,
+                                   (ev & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0};
+            ActorIoOp* woken[2] = {nullptr, nullptr};
+            {
+                EpollFdSlot& s = slotFor(fd);
+                std::lock_guard<SlotLock> g(s.lock);
+                if (s.gen.load(std::memory_order_relaxed) != gen) continue;   // closed since
+                for (int d = 0; d < 2; ++d) {
+                    if (!ready[d]) continue;
+                    addUnderSlotLock(s.edges[d], uint64_t(1));
+                    woken[d] = popWaiter(s, d);
+                }
+                if (!s.owned && (s.head[0] || s.head[1])) {
+                    // A foreign fd's one shot is spent: armed again for the waiters left.
+                    const uint32_t again = EPOLLONESHOT | (s.head[0] ? uint32_t(EPOLLIN | EPOLLRDHUP) : 0u) |
+                                           (s.head[1] ? uint32_t(EPOLLOUT) : 0u);
+                    armFd(epollFd_, fd, again, data, lastError_);
+                }
+            }
+            for (ActorIoOp* op : woken) {
+                if (!op) continue;
+                if (stats) {
+                    IoCompletionStamp& stamp = ioStatCurrentCompletion();
+                    stamp.tReady = tReady;
+                    stamp.tDone = ioStatNow();
+                    stamp.pollThread = ioStatThread();
+                }
+                actorIoComplete(op, kActorIoRetry);
+                if (stats) ioStatCurrentCompletion() = IoCompletionStamp{};
+            }
             continue;
         }
 
-        // EPOLLERR/EPOLLHUP unblock whichever direction is pending so the waiter
-        // sees the failure (the syscall in performEpollOp then reports it).
+        const int fd = static_cast<int>(data);
+        if (fd == wakeEventFd_) {
+            ++t_pollWakes;   // a wakeup(): it only had to end the wait (never read; initialize says why)
+            continue;
+        }
+
+        // An io_*_async op. EPOLLERR/EPOLLHUP unblock whichever direction is pending so the
+        // caller sees the failure (the syscall in performEpollOp then reports it).
         bool fireRead  = (ev & (EPOLLIN  | EPOLLERR | EPOLLHUP)) != 0;
         bool fireWrite = (ev & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0;
 
         EpollOp rop{}, wop{};
         bool haveR = false, haveW = false;
         {
-            std::lock_guard<std::mutex> lock(ioMutex_);
+            auto lock = ioMutexLock(ioMutex_);
             if (fireRead) {
                 auto it = readOps_.find(fd);
                 if (it != readOps_.end() && !it->second.empty()) {
-                    // ONE waiter per readiness event, oldest first. A readiness
-                    // notification says a single operation can now proceed, not
-                    // that every queued one can -- draining the whole queue here
-                    // would have the others' accept/read block or spuriously
-                    // fail. Any that remain keep the fd armed via `stillR`
-                    // below, so the next event serves the next waiter.
+                    // ONE op per readiness event, oldest first: readiness says a single
+                    // operation can proceed. Any that remain keep the fd armed below.
                     rop = it->second.front(); haveR = true;
-                    // Retire the cancellation ID with the op, so a cancel
-                    // naming it from here on is a clean miss.
-                    if (rop.opId) cancellableReadIds_.erase(rop.opId);
                     it->second.pop_front();
                     if (it->second.empty()) readOps_.erase(it);
                 }
@@ -710,41 +1014,32 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
             // Re-arm the fd if the other direction still has a pending op.
             bool stillR = readOps_.count(fd) != 0;
             bool stillW = writeOps_.count(fd) != 0;
-            if (stillR || stillW) {
-                uint32_t mask = EPOLLONESHOT | (stillR ? uint32_t(EPOLLIN) : 0u) | (stillW ? uint32_t(EPOLLOUT) : 0u);
-                armFd(epollFd_, fd, mask, lastError_);
-            }
+            if (stillR || stillW) armFd(epollFd_, fd, asyncArmMask(stillR, stillW), static_cast<uint64_t>(fd), lastError_);
         }
 
         if (haveR) {
             IoCompletion c = performEpollOp(rop, lastError_);
-            // A WAKE THAT FOUND NOTHING IS NOT A FAILURE once an fd can have
-            // several waiters. Readiness says one operation may proceed; by the
-            // time this waiter runs the syscall, another may already have taken
-            // the connection or the bytes, and accept/read then reports EAGAIN.
-            // With a queue that is the ordinary race, and surfacing it would fail an actor that simply lost. Requeue at
-            // the FRONT -- this waiter was next in line and has not been served
-            // -- and re-arm so the next event reaches it.
-            //
-            // EXTERNAL is excluded: it reports readiness and performs no
-            // syscall, so it cannot see EAGAIN.
-            const bool wouldBlock =
-                !c.result.success &&
-                (c.result.errorCode == EAGAIN || c.result.errorCode == EWOULDBLOCK) &&
-                (rop.type == IoOpType::ACCEPT || rop.type == IoOpType::READ);
+            ioStatCount(IoStat::OpSyscalls);
+            // A wake that found nothing is not a failure once an fd can have several ops: another
+            // may already have taken the connection or the bytes. Requeue at the FRONT -- this op
+            // was next in line -- and re-arm so the next event reaches it.
+            const bool wouldBlock = !c.result.success &&
+                                    (c.result.errorCode == EAGAIN || c.result.errorCode == EWOULDBLOCK);
             if (wouldBlock) {
-                std::lock_guard<std::mutex> lock(ioMutex_);
+                ioStatCount(IoStat::OpEagainRequeue);
+                auto lock = ioMutexLock(ioMutex_);
                 readOps_[fd].push_front(rop);
-                // The pop retired this op's cancel id; it is pending again.
-                if (rop.opId) cancellableReadIds_[rop.opId] = fd;
-                uint32_t mask = EPOLLONESHOT | EPOLLIN
-                              | (writeOps_.count(fd) ? uint32_t(EPOLLOUT) : 0u);
-                armFd(epollFd_, fd, mask, lastError_);
+                armFd(epollFd_, fd, asyncArmMask(true, writeOps_.count(fd) != 0), static_cast<uint64_t>(fd),
+                      lastError_);
             } else {
                 completions.push_back(c);
             }
         }
-        if (haveW) completions.push_back(performEpollOp(wop, lastError_));
+        if (haveW) {
+            IoCompletion c = performEpollOp(wop, lastError_);
+            ioStatCount(IoStat::OpSyscalls);
+            completions.push_back(c);
+        }
     }
 
     return static_cast<int>(completions.size());
@@ -753,6 +1048,7 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
 void IoBackend::doWakeup() {
     if (wakeEventFd_ < 0) return;
     uint64_t one = 1;
+    ioStatCount(IoStat::WakeupPosts);
     ssize_t w = write(wakeEventFd_, &one, sizeof(one));
     (void)w;  // best-effort: if the counter is saturated the pending wake suffices
 }

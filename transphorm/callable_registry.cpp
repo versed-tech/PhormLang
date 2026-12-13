@@ -34,6 +34,8 @@
 #include <mutex>
 #include <stdexcept>
 
+extern Flag kInlineHintPercent;
+
 // Extern / FFI calls marshal through the self-emitted stub
 // (JitCompiler::generateMarshalStub).
 
@@ -180,6 +182,52 @@ ISymbol qualifiedCallName(const CallableInfo* ci) {
 int InlineCostUnits::threshold(bool singleBlock) {
     static const int base = kInlineThreshold.asInt();
     return base + (singleBlock ? base * singleBlockBonusPercent / 100 : 0);
+}
+
+const char* CallableInfo::fastPathShapeName(FastPathShape s) {
+    switch (s) {
+        case FastPathShape::None:    return "none";
+        case FastPathShape::Guarded: return "guarded";
+        case FastPathShape::Wrapper: return "wrapper";
+    }
+    throw std::logic_error("fastPathShapeName: unknown FastPathShape");
+}
+
+bool InlineCostUnits::outsideLoopRule() {
+    static const bool straightLine = kInlineStraightLine.asBool();
+    return !straightLine;
+}
+
+// gcc's limit for a callee not declared inline (want_inline_small_function_p): it inlines while
+// the growth stays under max-inline-insns-auto; gcc counts instructions, the price is in these
+// units. A RECURSIVE call is not one of these: gcc sends it to recursive_inlining, never to the
+// small-function limit.
+//
+// Raised by HINTS as gcc's inline_insns_auto raises it: by inline-heuristics-hint-percent for one,
+// by its square for two (2x and 4x at the default 200). Here the first is the fast-path shape
+// (CallableInfo::inlineFastPath: a guard, a short common path, the rare path one call), the second
+// a constant argument at the site -- the analog of gcc's builtin_constant_p hint, since a literal
+// is what makes the body's strlen fold and its memcpy a MEM_COPY once it is expanded. The second
+// applies only with the first: a constant argument to any other callee is not this rule
+// (auto_inline_improvements.md 18.14).
+int InlineCostUnits::outsideLoopSmallGrowthLimit(bool fastPath, bool constantArg) {
+    static const int autoMaxInsns = kInlineAutoMaxInsns.asInt();
+    static const int64_t hintPercent = kInlineHintPercent.asInt();
+    const int64_t base = autoMaxInsns > 0 ? int64_t(autoMaxInsns) * instr : 0;
+    if (!fastPath) return static_cast<int>(base);
+    if (!constantArg) return static_cast<int>(base * hintPercent / 100);
+    // The percentage squared is a scale in units of 1/10000. gcc divides it by 100 (spd * spd,
+    // capped at 1000000, then / 100), which at the default 200 is 400x -- no limit at all; the
+    // square of a 2x hint is 4x.
+    return static_cast<int>(base * std::min<int64_t>(hintPercent * hintPercent, 1000000) / 10000);
+}
+
+bool InlineCostUnits::outsideLoopSmallGrowth(int cost, bool recursive, bool fastPath, bool constantArg) {
+    return !recursive && cost < outsideLoopSmallGrowthLimit(fastPath, constantArg);
+}
+
+bool InlineCostUnits::outsideLoopAdmits(int cost, bool recursive, bool fastPath, bool constantArg) {
+    return cost <= 0 || outsideLoopSmallGrowth(cost, recursive, fastPath, constantArg);
 }
 
 CallableRegistry::~CallableRegistry() {
@@ -2900,62 +2948,16 @@ void CallableRegistry::registerMemoryIntrinsics() {
     builtins_.mem_copy = reg(ISYM("memcpy"),  {b.t_void, b.t_byte_ptr, cbp, b.t_size_t}, &Interpreter::intrinsic_memcpy);
     builtins_.mem_set  = reg(ISYM("memset"),  {b.t_void, b.t_byte_ptr, b.t_int, b.t_size_t}, &Interpreter::intrinsic_memset);
     builtins_.mem_move = reg(ISYM("memmove"), {b.t_void, b.t_byte_ptr, cbp, b.t_size_t}, &Interpreter::intrinsic_memmove);
+    // Never written in source: the pipeline (chargeRuntimeCopies) puts them in actor code in place of the three
+    // above, so the choice to charge is the build's and plain code never looks for an actor.
+    builtins_.mem_copy_charging = reg(ISYM("__memcpy_charging"),  {b.t_void, b.t_byte_ptr, cbp, b.t_size_t},
+                                      &Interpreter::intrinsic_memcpy_charging);
+    builtins_.mem_set_charging  = reg(ISYM("__memset_charging"),  {b.t_void, b.t_byte_ptr, b.t_int, b.t_size_t},
+                                      &Interpreter::intrinsic_memset_charging);
+    builtins_.mem_move_charging = reg(ISYM("__memmove_charging"), {b.t_void, b.t_byte_ptr, cbp, b.t_size_t},
+                                      &Interpreter::intrinsic_memmove_charging);
     reg(ISYM("memcmp"),  {b.t_int, cbp, cbp, b.t_size_t}, &Interpreter::intrinsic_memcmp);
 
-    // SIMD intrinsics.
-    // simd_xor_repeating_key(buf, n, key, key_len) -> void   — WS frame masking
-    reg(ISYM("simd_xor_repeating_key"),
-        {b.t_void, b.t_byte_ptr, b.t_size_t, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_xor_repeating_key);
-    // simd_memmem(src, n, needle, m) -> size_t   — HTTP CRLF scan
-    reg(ISYM("simd_memmem"),
-        {b.t_size_t, cbp, b.t_size_t, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_memmem);
-    // simd_classify(src, n, dst, lo16, hi16) -> void   — pshufb 2-table classify
-    reg(ISYM("simd_classify"),
-        {b.t_void, cbp, b.t_size_t, b.t_byte_ptr, cbp, cbp},
-        &Interpreter::intrinsic_simd_classify);
-    // simd_classify_until(src, n, lo16, hi16, stop_mask) -> size_t   — fused classify+scan
-    reg(ISYM("simd_classify_until"),
-        {b.t_size_t, cbp, b.t_size_t, cbp, cbp, b.t_u8},
-        &Interpreter::intrinsic_simd_classify_until);
-    // simd_parse_int_dec(src, n, *out) -> size_t   — Content-Length, status, JSON int
-    reg(ISYM("simd_parse_int_dec"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_parse_int_dec);
-    // simd_caseinsensitive_eq(a, b, n) -> bool   — HTTP header-name match
-    reg(ISYM("simd_caseinsensitive_eq"),
-        {b.t_bool, cbp, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_caseinsensitive_eq);
-    // simd_validate_utf8(src, n) -> bool   — WS text-frame validation
-    reg(ISYM("simd_validate_utf8"),
-        {b.t_bool, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_validate_utf8);
-    // simd_validate_utf8_chunk(state, src, n) -> u32   — streaming variant
-    // (carry Höhrmann DFA state across calls ; for WS continuation frames)
-    reg(ISYM("simd_validate_utf8_chunk"),
-        {b.t_u32, b.t_u32, cbp, b.t_size_t},
-        &Interpreter::intrinsic_simd_validate_utf8_chunk);
-    // simd_base64_encode(src, n, dst) -> size_t   — RFC 4648 §4 encode
-    reg(ISYM("simd_base64_encode"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_base64_encode);
-    // simd_base64_decode(src, n, dst, *out_n) -> bool   — RFC 4648 §4 decode
-    reg(ISYM("simd_base64_decode"),
-        {b.t_bool, cbp, b.t_size_t, b.t_byte_ptr, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_base64_decode);
-    // simd_count_byte(src, n, target) -> size_t   — pcmpeqb + popcnt
-    reg(ISYM("simd_count_byte"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_u8},
-        &Interpreter::intrinsic_simd_count_byte);
-    // simd_compress_bitmap(cls, n, mask, dst_u64) -> void   — class bytes -> bitmap
-    reg(ISYM("simd_compress_bitmap"),
-        {b.t_void, cbp, b.t_size_t, b.t_u8, b.t_byte_ptr},
-        &Interpreter::intrinsic_simd_compress_bitmap);
-    // simd_bsf(w) -> int   — lowest-set-bit index ; 64 if w == 0
-    reg(ISYM("simd_bsf"),
-        {b.t_int, b.t_u64},
-        &Interpreter::intrinsic_simd_bsf);
     // The bit reinterprets behind memory's bit_cast<T>(v): a float's bits as the
     // same-size integer and back. IRGen lowers each to one register move (MOVQ /
     // MOVD) the optimizer can fold and the vectorizer can widen; an #asm body is
@@ -2977,16 +2979,6 @@ void CallableRegistry::registerMemoryIntrinsics() {
         reg(ISYM("__copysign"), {t, t, t}, &Interpreter::intrinsic_lowered_inline);
         reg(ISYM("__fma"), {t, t, t, t}, &Interpreter::intrinsic_lowered_inline);
     }
-    // memchr / simd_memchr (src, n, target) -> size_t   — first occurrence
-    // of target byte. Registered under both names : `memchr` for parity
-    // with memcpy/memset/memmove/memcmp ; `simd_memchr` for parity with
-    // the simd_* surface. Same kernel.
-    reg(ISYM("memchr"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_u8},
-        &Interpreter::intrinsic_memchr);
-    reg(ISYM("simd_memchr"),
-        {b.t_size_t, cbp, b.t_size_t, b.t_u8},
-        &Interpreter::intrinsic_memchr);
     builtins_.mem_heap_alloc = reg(ISYM("alloc"),   {b.t_byte_ptr, b.t_size_t}, &Interpreter::intrinsic_alloc);
     builtins_.mem_alloc = reg(ISYM("malloc"),  {b.t_byte_ptr, b.t_size_t}, &Interpreter::intrinsic_malloc);
     builtins_.mem_realloc = reg(ISYM("realloc"), {b.t_byte_ptr, b.t_byte_ptr, b.t_size_t}, &Interpreter::intrinsic_realloc);
@@ -3011,7 +3003,7 @@ void CallableRegistry::registerHostIntrinsics() {
     reg(ISYM("timer_elapsed_s"), {b.t_f64, b.t_u64}, &Interpreter::intrinsic_timer_elapsed_s);
     reg(ISYM("sleep_ms"), {b.t_void, b.t_int}, &Interpreter::intrinsic_sleep_ms);
     // On an actor, parks it on a timer instead of blocking its worker (phorm_actor_sleep_ms).
-    reg(ISYM("actor_sleep_ms"), {b.t_void, b.t_int}, &Interpreter::intrinsic_actor_sleep_ms);
+    builtins_.actor_sleep = reg(ISYM("actor_sleep_ms"), {b.t_void, b.t_int}, &Interpreter::intrinsic_actor_sleep_ms);
     // Program args (os::args()).
     reg(ISYM("__argc"), {b.t_size_t, b.t_void}, &Interpreter::intrinsic_argc);
     reg(ISYM("__argv"), {b.t_char_ptr, b.t_size_t}, &Interpreter::intrinsic_argv);
@@ -3263,6 +3255,11 @@ void CallableRegistry::registerRuntimeInternals() {
     // __coro_resume: (coro_handle, result_ptr, payload_offset, payload_size) -> void
     // Writes ExecutableResult<T> into caller-provided result slot
     builtins_.coro_resume = regInternal(ISYM("__coro_resume"), {b.t_void, b.t_i64, b.t_byte_ptr, b.t_i64, b.t_i64}, &Interpreter::intrinsic_coro_resume);
+    // __coro_resume_marked: the same, then (suspend ids, frame base): a resume in an actor body with
+    // its set-suspend bracket folded in (drop elaboration; phorm_coro_resume_marked).
+    builtins_.coro_resume_marked =
+        regInternal(ISYM("__coro_resume_marked"), {b.t_void, b.t_i64, b.t_byte_ptr, b.t_i64, b.t_i64, b.t_i64, b.t_byte_ptr},
+                    &Interpreter::intrinsic_coro_resume_marked);
     // __coro_yield: value -> void (called from within coroutine)
     builtins_.coro_yield = regInternal(ISYM("__coro_yield"), {b.t_void, b.t_i64}, &Interpreter::intrinsic_coro_yield);
     // __coro_status: coro_handle -> int (ExecutableStatus enum value)

@@ -344,6 +344,44 @@ function probe_msgthru(int n) -> void {
 }
 
 // ---------------------------------------------------------------------------
+// pingpong -- a request and its reply between two actors
+// ---------------------------------------------------------------------------
+//
+// What msgthru is not: each message wakes a parked actor FROM ANOTHER ACTOR, which waits for the
+// answer. Phorm-only (no tokio twin): the partner's handle travels in a global, as a message
+// carries only an int. The cost a round trip measures is two wakes and two switches; where the
+// woken actor runs (the waker's worker, or another) is what it is for.
+actor pp_pong() receives int {
+    bool running = true;
+    while (running) {
+        int m = receive();
+        if (m < 0) { running = false; } else { send(g_pp_ping, m + 1); }
+    }
+}
+
+actor pp_ping(int rounds) receives int {
+    for 0..rounds : i {
+        send(g_pp_pong, i);
+        int r = receive();
+        if (r != i + 1) { panic(`pingpong: round {i} answered {r}`); }
+    }
+    send(g_pp_pong, -1);
+}
+
+actor<pp_ping>* g_pp_ping = null;
+actor<pp_pong>* g_pp_pong = null;
+
+function probe_pingpong(int rounds) -> void {
+    g_pp_pong =@ spawn(pp_pong);
+    u64 t0 = timer_start();
+    g_pp_ping =@ spawn(pp_ping, rounds);
+    wait_for_actor(g_pp_ping, 120000);
+    double us = timer_elapsed_us(t0);
+    wait_for_actor(g_pp_pong, 120000);
+    emit("phorm.pingpong.us_per_round_trip", us / rounds);
+}
+
+// ---------------------------------------------------------------------------
 // throughput -- aggregate work across concurrent actors
 // ---------------------------------------------------------------------------
 actor worker(int iters) {
@@ -564,33 +602,56 @@ function main(int argc, char** argv) -> int {
     // 1108-1962 us, the other seven 2-13 us).
     wait_for_actor(spawn(noop_actor, 0), -1);
 
-    if (probe == "latency") {
-        int workers = _arg(argc, argv, 2, 4);
-        probe_latency(_arg(argc, argv, 3, workers),
-                      _arg(argc, argv, 4, 40000),
-                      _arg(argc, argv, 5, 5000));
-    } else if (probe == "spawn") {
-        probe_spawn(_arg(argc, argv, 3, 2000));
-    } else if (probe == "msgthru") {
-        probe_msgthru(_arg(argc, argv, 3, 100000));
-    } else if (probe == "throughput") {
-        probe_throughput(_arg(argc, argv, 3, 8), _arg(argc, argv, 4, 200000));
-    } else if (probe == "mem") {
-        probe_mem(_arg(argc, argv, 3, 2000));
-    } else if (probe == "workload") {
-        int workers = _arg(argc, argv, 2, 4);
-        string distName = "uniform";
-        if (argc > 6) { distName = argv[6]; }
-        probe_workload(_arg(argc, argv, 3, workers),
-                       _arg(argc, argv, 4, 20000),
-                       _arg(argc, argv, 5, 50),
-                       distName);
-    } else {
-        probe_latency(4, 40000, 5000);
-        probe_spawn(2000);
-        probe_msgthru(100000);
-        probe_throughput(8, 200000);
-        probe_mem(2000);
+    for probes() : p {
+        if (probe == p.name) {
+            p.run(argc, argv);
+            return 0;
+        }
     }
+    // "all", or a name no probe has: the default set, at its default sizes.
+    probe_latency(4, 40000, 5000);
+    probe_spawn(2000);
+    probe_msgthru(100000);
+    probe_throughput(8, 200000);
+    probe_mem(2000);
     return 0;
+}
+
+// Each probe from its command line: argv[2] the worker count, its sizes from argv[3].
+function run_latency(int argc, char** argv) -> void {
+    int workers = _arg(argc, argv, 2, 4);
+    probe_latency(_arg(argc, argv, 3, workers), _arg(argc, argv, 4, 40000), _arg(argc, argv, 5, 5000));
+}
+function run_spawn(int argc, char** argv) -> void { probe_spawn(_arg(argc, argv, 3, 2000)); }
+function run_msgthru(int argc, char** argv) -> void { probe_msgthru(_arg(argc, argv, 3, 100000)); }
+function run_pingpong(int argc, char** argv) -> void { probe_pingpong(_arg(argc, argv, 3, 100000)); }
+function run_throughput(int argc, char** argv) -> void {
+    probe_throughput(_arg(argc, argv, 3, 8), _arg(argc, argv, 4, 200000));
+}
+function run_mem(int argc, char** argv) -> void { probe_mem(_arg(argc, argv, 3, 2000)); }
+function run_workload(int argc, char** argv) -> void {
+    int workers = _arg(argc, argv, 2, 4);
+    string distName = "uniform";
+    if (argc > 6) { distName = argv[6]; }
+    probe_workload(_arg(argc, argv, 3, workers), _arg(argc, argv, 4, 20000), _arg(argc, argv, 5, 50), distName);
+}
+
+// The probes, by the name the command line gives.
+struct Probe { string name; function_ptr(int, char**) -> void run; }
+function probe_of(const char* name, function_ptr(int, char**) -> void run) -> Probe {
+    Probe p;
+    p.name = name;
+    p.run = run;
+    return p;
+}
+function probes() -> Probe[] {
+    Probe[] all;
+    push(all, probe_of("latency", run_latency));
+    push(all, probe_of("spawn", run_spawn));
+    push(all, probe_of("msgthru", run_msgthru));
+    push(all, probe_of("pingpong", run_pingpong));
+    push(all, probe_of("throughput", run_throughput));
+    push(all, probe_of("mem", run_mem));
+    push(all, probe_of("workload", run_workload));
+    return all;
 }

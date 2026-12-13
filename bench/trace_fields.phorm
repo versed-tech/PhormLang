@@ -1,0 +1,21 @@
+// trace_fields -- reading the compiler's one-line traces: a `key=value` field of a line of
+// space-separated fields, and its number. Shared by the tools that summarize those traces
+// (PhormLang-private bench/inline_cost_fit.phorm, bench/inline_census.phorm).
+import string;
+
+// The value of `key=` in a line of space-separated fields, or "".
+export function field(string_view line, string_view key) -> string_view {
+    for split(line, ' ') : f {
+        const size_t eq = find(*f, "=");
+        if (eq == NPOS) { continue; }
+        if (subview(*f, 0, eq) == key) { return subview(*f, eq + 1, len(*f) - eq - 1); }
+    }
+    return "";
+}
+
+// A field's number, or -1 where it is not one.
+export function number(string_view v) -> double {
+    double d = 0.0;
+    if (!parse_double(v, &d)) { return -1.0; }
+    return d;
+}

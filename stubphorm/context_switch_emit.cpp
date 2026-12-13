@@ -10,13 +10,34 @@
 #include <stdexcept>
 #include <string>      // std::to_string: emitPreserveThunk's level diagnostic
 
-void emitContextSwitchStub(int srcReg, int tgtReg, MachBuffer& mb) {
-    // Full register save / restore context switch stub. Saves ALL 16 GPRs +
-    // 16 XMMs + MXCSR + x87 CW to the source context at [srcReg], then
-    // restores from the target context at [tgtReg]. The "switch RSP first,
-    // push resume RIP, restore GPRs (tgtReg last), ret" idiom completes the
-    // transition without a register scratch slot : RET pops the pushed
-    // RIP off the *target* stack and jumps to it.
+void emitContextSwitchStub(StubAbi abi, MachBuffer& mb) {
+    // Context switch stub: saves the ABI's CALLEE-SAVED registers, RSP, the
+    // resume RIP, MXCSR and the x87 CW to the source context at [srcReg],
+    // then restores them from the target context at [tgtReg]. The "switch RSP
+    // first, push resume RIP, restore, ret" idiom completes the transition
+    // without a register scratch slot : RET pops the pushed RIP off the
+    // *target* stack and jumps to it.
+    //
+    // ---- Why the callee-saved set is all it needs ----------------------
+    // Every way in is an ordinary call, after which the caller holds nothing
+    // in a volatile register:
+    //   - the C++ runtime calls phorm_context_switch as an extern "C"
+    //     function;
+    //   - compiled Phorm code never calls it directly: its yields, receives
+    //     and I/O are calls (CORO_YIELD is a full caller-saved clobber);
+    //   - a preemption reaches it from the middle of a loop only through the
+    //     register-preserving thunk (emitPreserveThunk below), which has
+    //     already put every volatile GPR and the whole vector file (ymm, or
+    //     zmm and the masks at v4) on the actor's own stack, and restores
+    //     them when the switch returns into it -- on whichever worker the
+    //     actor resumes. (Saving the full XMM file here never protected such
+    //     a loop anyway: it held the low 128 bits only.)
+    // A fresh fiber's first entry (phorm_actor_entry, phorm_coro_entry) takes
+    // no arguments, so no volatile register need be loaded for it. The
+    // interpreter keeps its virtual registers in a SwitchContext by its own
+    // copies (interpSaveContext / interpRestoreContext), never through here.
+    // Measured on the HTTP server: saving all 16 GPRs and 16 XMMs was ~5% of
+    // user cycles; the trim is docs/plans/actor_io_linux.md, fix J.
     //
     // ---- Cross-platform boundary ------------------------------------
     // The instruction bytes emitted here are pure x86-64 -- identical
@@ -25,16 +46,12 @@ void emitContextSwitchStub(int srcReg, int tgtReg, MachBuffer& mb) {
     //   1. Entry-arg convention. This stub is called as
     //      phorm_context_switch(from, to), so the two context pointers
     //      arrive in the host ABI's first two integer params : RCX/RDX
-    //      on Win64, RDI/RSI on Sys-V. That is exactly what srcReg and
-    //      tgtReg carry, so the body needs no entry shuffle and no
-    //      per-ABI branch.
+    //      on Win64, RDI/RSI on Sys-V. Both are volatile on their ABI, so
+    //      neither is restored.
     //
-    //   2. Callee-save set / save-area layout. Win64 callee-saves
-    //      RBX/RBP/RDI/RSI/R12-R15 plus XMM6-15 ; Sys-V callee-saves
-    //      RBX/RBP/R12-R15 only (no XMMs). The stub saves all 16 GPRs
-    //      and all 16 XMMs unconditionally -- correct on both ABIs,
-    //      just wastefully thorough on Sys-V. A future Sys-V build
-    //      could trim the XMM saves.
+    //   2. Callee-save set. Win64: RBX/RBP/RDI/RSI/R12-R15 plus XMM6-15.
+    //      Sys-V: RBX/RBP/R12-R15 only, no XMM. Both: RSP, MXCSR, x87 CW.
+    //      The save area keeps SwitchContext's layout (unsaved slots unused).
     //
     //   3. Unwind metadata. None. The stub has no C++ frame, and a
     //      fiber fault is recovered by the VEH rewriting Rip
@@ -44,6 +61,15 @@ void emitContextSwitchStub(int srcReg, int tgtReg, MachBuffer& mb) {
     // The RIP-relative `lea` below is a displacement INSIDE the emitted
     // sequence, so the finalized bytes are position-independent as long as
     // they stay one contiguous run.
+    const bool win64 = abi == StubAbi::Win64;
+    const int srcReg = win64 ? x64::RCX : x64::RDI;
+    const int tgtReg = win64 ? x64::RDX : x64::RSI;
+    static const int kSysVSaved[] = {x64::RBX, x64::RBP, x64::R12, x64::R13, x64::R14, x64::R15};
+    static const int kWin64Saved[] = {x64::RBX, x64::RBP, x64::RSI, x64::RDI,
+                                      x64::R12, x64::R13, x64::R14, x64::R15};
+    const int* saved = win64 ? kWin64Saved : kSysVSaved;
+    const int savedCount = win64 ? 8 : 6;
+    const int firstXmm = win64 ? 6 : 16;   // Win64's xmm6-15; none on Sys-V
 
     // Save-area layout per SwitchContext :
     //   gpr_offset[r]   = r * 8              ; 0..120
@@ -75,9 +101,10 @@ void emitContextSwitchStub(int srcReg, int tgtReg, MachBuffer& mb) {
                    144 + xreg * 16, 8, mb);
     };
 
-    // ---- Save GPRs to [srcReg + r*8] --------------------------------
-    // rax saved FIRST because the LEA below clobbers it.
-    for (int r = 0; r < 16; ++r) save_gpr(r);
+    // ---- Save the callee-saved GPRs and RSP to [srcReg + r*8] -------
+    // (RAX, which the LEA below takes, is volatile: nothing to save first.)
+    for (int i = 0; i < savedCount; ++i) save_gpr(saved[i]);
+    save_gpr(x64::RSP);
 
     // ---- lea rax, [.resume]   (RIP-relative) ------------------------
     // The LEA_R row with a RIP operand ; MachBuffer patches its rel32 when
@@ -96,8 +123,8 @@ void emitContextSwitchStub(int srcReg, int tgtReg, MachBuffer& mb) {
                physGpr(x64::RAX), NO_REG, 0,
                128, 8, mb);
 
-    // ---- Save XMMs / MXCSR / x87 CW ---------------------------------
-    for (int x = 0; x < 16; ++x) save_xmm(x);
+    // ---- Save the callee-saved XMMs / MXCSR / x87 CW ----------------
+    for (int x = firstXmm; x < 16; ++x) save_xmm(x);
     emit_synth(Op::STMXCSR_M, physGpr(srcReg),
                NO_REG, NO_REG, 0, 400, 8, mb);
     emit_synth(Op::FNSTCW_M, physGpr(srcReg),
@@ -111,21 +138,18 @@ void emitContextSwitchStub(int srcReg, int tgtReg, MachBuffer& mb) {
     emit_synth(Op::PUSH_M, physGpr(tgtReg),
                NO_REG, NO_REG, 0, 128, 8, mb);
 
-    // ---- Restore GPRs (skip rsp ; tgtReg last because we read through it) --
-    for (int r = 0; r < 16; ++r) {
-        if (r == x64::RSP || r == tgtReg) continue;
-        restore_gpr(r);
+    // ---- Restore the callee-saved GPRs / XMMs / MXCSR / x87 CW -----
+    // tgtReg, the base read through, is volatile on its ABI, so it is never
+    // among them and needs no restore-last ordering.
+    for (int i = 0; i < savedCount; ++i) {
+        if (saved[i] == tgtReg) throw std::logic_error("emitContextSwitchStub: tgtReg is callee-saved");
+        restore_gpr(saved[i]);
     }
-
-    // ---- Restore XMMs / MXCSR / x87 CW ------------------------------
-    for (int x = 0; x < 16; ++x) restore_xmm(x);
+    for (int x = firstXmm; x < 16; ++x) restore_xmm(x);
     emit_synth(Op::LDMXCSR_M, physGpr(tgtReg),
                NO_REG, NO_REG, 0, 400, 8, mb);
     emit_synth(Op::FLDCW_M, physGpr(tgtReg),
                NO_REG, NO_REG, 0, 404, 8, mb);
-
-    // Restore tgtReg LAST (it was our base register up to now).
-    restore_gpr(tgtReg);
 
     // ret -- pops the resume RIP we pushed earlier
     emit_synth(Op::X86_RET, NO_REG, NO_REG, NO_REG, 0, 0, 8, mb);
@@ -221,13 +245,8 @@ std::vector<uint8_t> preserveThunkBlob(StubAbi abi, int level) {
 }
 
 std::vector<uint8_t> contextSwitchBlob(StubAbi abi) {
-    // phorm_context_switch(from, to) : the two pointers land in the ABI's
-    // first two integer parameter registers.
-    const int srcReg = (abi == StubAbi::Win64) ? x64::RCX : x64::RDI;
-    const int tgtReg = (abi == StubAbi::Win64) ? x64::RDX : x64::RSI;
-
     MachBuffer mb;
-    emitContextSwitchStub(srcReg, tgtReg, mb);
+    emitContextSwitchStub(abi, mb);
     mb.finalize();
     return std::vector<uint8_t>(mb.data(), mb.data() + mb.size());
 }

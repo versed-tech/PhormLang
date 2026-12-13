@@ -12,6 +12,7 @@
 
 import string;
 import result;
+import simd_scan;   // classify_until: the quote / escape / control scan
 
 // --- Character classification (lookup-table based) ---
 //
@@ -178,7 +179,7 @@ export function _raw_find_any(const char* p, size_t n, const char* set, size_t s
 // Find first occurrence of quote, backslash, or control char (for JSON string scanning)
 // RFC 8259: control characters (U+0000 through U+001F) must be escaped.
 //
-// Backed by the simd_classify_until intrinsic with a hand-designed
+// Backed by simd_scan's classify_until with a hand-designed
 // (lo, hi) table pair. Class bit layout (no cross-product collisions —
 // verified by hand on all 256 input bytes) :
 //   bit 0 = control byte (hi=0 or hi=1 row covers 0x00..0x1F)
@@ -214,7 +215,7 @@ const u8<16> _QE_HI = [
     u8(0x00), u8(0x00), u8(0x00), u8(0x00) ];
 
 export function _raw_find_quote_or_escape(const char* p, size_t n) -> size_t {
-    return simd_classify_until(p, n, begin(_QE_LO), begin(_QE_HI), 0x07);
+    return classify_until(u8*(p), n, begin(_QE_LO), begin(_QE_HI), 0x07);
 }
 
 // Compare n bytes, return true if equal

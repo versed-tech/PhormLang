@@ -109,8 +109,7 @@ void flushAllTraceFiles() {
 TraceCategory::TraceCategory(Flag& flag, const char* filePrefix, bool flushEachWrite)
     : flag_(flag), filePrefix_(filePrefix), flushEachWrite_(flushEachWrite) {}
 
-bool TraceCategory::enabled() const {
-    if (state_ >= 0) return state_ != 0;   // forced via setEnabled, or already resolved
+bool TraceCategory::resolveEnabled() const {
     // A flag can't be read before FlagRegistry::init(). Some unwind/registration
     // code queries a category at static-init; treat as off then (the flag is still
     // at its default) WITHOUT memoizing, so it resolves properly once init() runs.

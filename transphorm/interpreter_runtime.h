@@ -20,6 +20,7 @@
 class Interpreter;
 struct BasicBlock;
 struct Function;
+struct Instruction;
 
 // ============================================================================
 // Interpreter-mode coroutine state (opaque to the pure runtime)
@@ -76,12 +77,42 @@ struct InterpActorState {
     // frame base, as the set-suspend bracket it folded did after the check (actorBeginRun).
     bool clearSuspendOnResume = false;
     void* suspendFrame = nullptr;
+    // A coroutine this actor resumed (directly or through coroutines it resumed) was preempted
+    // inside its body and saved there: each resumer up the chain re-runs its resume CALL, the
+    // actor's after switching out (interpCoroResume, runActorFromRuntime).
+    bool coroPreempted = false;
 };
+
+// Charges an interpreted actor's preemption check `cost` against the worker's budget slot; true
+// when the actor must switch out now, its reschedule set (interpreter_actors.cpp).
+bool interpActorPreemptDue(ActorState& state, int64_t cost);
+// Whether a plain nested interpreter run (Interpreter::callFunctionRegisterArgs: a runtime -> Phorm
+// callback, a frame destructor) is executing on this thread (interpreter.cpp).
+bool interpInPlainNestedRun();
+// What a preemption check charges: the PREEMPT_CHECK op's immediate, or the CALL form's argument.
+int64_t interpPreemptCheckCost(const ExecutionContext& ctx, const Instruction& check);
+// The flags a preemption check leaves, read by its kill edge's JNE: NE only when this thread's frame
+// slot says the actor was killed (actor-kill-unwind; interpreter_actors.cpp).
+struct CPUState;
+void interpSetPreemptCheckFlags(CPUState& cpu);
+// A context switch keeps no flags: resumed just past a preemption check (preempted there), the
+// check's flags are set again for its kill edge's JNE (interpreter_actors.cpp).
+void interpFlagsAfterPreemptedCheck(ExecutionContext& ctx);
 
 // Interpreter-mode context switch for actors.
 // Used by Interpreter::runActorFromRuntime() in interpreter_actors.cpp.
 struct ExecutionContext;
 void interpActorContextSwitch(ActorState& state, ExecutionContext& ctx, bool saving);
+
+// What a run loop does with a CALL after an interpreted actor's intercepts looked at it: not
+// theirs; done (its result delivered, run on); the actor switched out (Return); or the actor is to
+// switch out (SwitchOut) -- parked, the CALL rewound to run again when it is woken.
+enum class ActorInterceptOutcome { NotHandled, Continue, Return, SwitchOut };
+// The parking calls (I/O, actor_sleep_ms, wait_for_actor) of an interpreted actor -- in its own
+// code, or in a coroutine it resumed (interpCoroResume) -- as one step: Continue, SwitchOut or
+// NotHandled (interpreter_actors.cpp).
+ActorInterceptOutcome interpActorParkingCall(Interpreter& interp, ActorState& state, ExecutionContext& ctx,
+                                             const Instruction& instr);
 
 // Interpreter-mode context switch for coroutines.
 // Used by Interpreter::executeInstr() for CORO_YIELD in interpreter mode.

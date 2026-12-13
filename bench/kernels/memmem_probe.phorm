@@ -34,7 +34,7 @@ export function memmem_scan(u8* src, size_t n, u8* needle, size_t m,
             if (a == first && b == lastb) { mask |= size_t(1) << k; }
         }
         while (mask != 0) {
-            size_t pos = i + simd_bsf(mask);
+            size_t pos = i + ctz(mask);
             if (probe_verify(src, pos, needle, m)) { return pos; }
             mask &= mask - 1;
         }

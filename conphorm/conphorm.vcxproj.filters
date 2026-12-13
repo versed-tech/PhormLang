@@ -359,12 +359,6 @@
     <ClCompile Include="test_lexer_simd.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="test_simd_intrinsics.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="test_simd_intrinsics_bench.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="test_memory_leaks.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

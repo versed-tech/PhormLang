@@ -144,6 +144,15 @@ void     phorm_coro_resume(int64_t id, uint8_t* resultPtr,
 // worker's, init's -- never a fixed one. Null only from native code.
 void     phorm_coro_resume_on(void* resumerContext, int64_t id, uint8_t* resultPtr,
                                int64_t payloadOffset, int64_t payloadSize);
+// A resume in an actor body, with the set-suspend bracket drop elaboration would put around it
+// folded in (one call, not three): the body's suspend id is `suspendIds`' low half during the
+// resume and its high half after, at frame base `frame`.
+void     phorm_coro_resume_marked(int64_t id, uint8_t* resultPtr, int64_t payloadOffset,
+                                   int64_t payloadSize, int64_t suspendIds, void* frame);
+// The same for an interpreter resumer (phorm_coro_resume_on's context).
+void     phorm_coro_resume_marked_on(void* resumerContext, int64_t id, uint8_t* resultPtr,
+                                      int64_t payloadOffset, int64_t payloadSize, int64_t suspendIds,
+                                      void* frame);
 
 // Yield a value from inside a coroutine body.
 void     phorm_coro_yield(int64_t value);

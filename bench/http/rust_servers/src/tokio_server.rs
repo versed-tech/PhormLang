@@ -13,58 +13,50 @@
 #[path = "routes.rs"]
 mod routes;
 
-use routes::{request_target, route, wants_keep_alive, Action};
+use routes::{handle_request, header_end, Request, BUF_LEN, QUIT_REPLY};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-fn find_headers_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
+// The request handling is routes.rs's, the same steps as the Phorm server's; only the I/O awaits.
 async fn handle(mut stream: TcpStream) -> bool {
     let _ = stream.set_nodelay(true);
 
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
+    let mut buf = [0u8; BUF_LEN];
+    let mut total = 0usize;
 
     loop {
-        let head_end = loop {
-            if let Some(i) = find_headers_end(&buf) {
-                break i;
+        let hdr_end = loop {
+            if total > 0 {
+                if let Some(i) = header_end(&buf[..total]) {
+                    break i;
+                }
             }
-            match stream.read(&mut chunk).await {
-                Ok(0) => return false,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(_) => return false,
+            if total >= BUF_LEN {
+                return false;
+            }
+            match stream.read(&mut buf[total..]).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => total += n,
             }
         };
 
-        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-        let request_line = head.lines().next().unwrap_or("");
-        let target = request_target(request_line).to_string();
-        let keep = wants_keep_alive(&head);
-
-        buf.drain(..head_end + 4);
-
-        match route(&target, keep) {
-            Action::Quit => {
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nquitting",
-                    )
-                    .await;
-                let _ = stream.flush().await;
+        match handle_request(&buf[..total], hdr_end) {
+            Request::Bad => return false,
+            Request::Quit => {
+                let _ = stream.write_all(QUIT_REPLY).await;
                 return true;
             }
-            Action::Reply(bytes) => {
-                if stream.write_all(&bytes).await.is_err() {
+            Request::Reply(resp, consumed, keep) => {
+                if stream.write_all(&resp).await.is_err() {
+                    return false;
+                }
+                // Drop the consumed request, keeping any pipelined remainder.
+                buf.copy_within(consumed..total, 0);
+                total -= consumed;
+                if !keep {
                     return false;
                 }
             }
-        }
-
-        if !keep {
-            return false;
         }
     }
 }

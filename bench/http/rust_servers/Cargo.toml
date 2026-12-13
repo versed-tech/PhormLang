@@ -15,6 +15,12 @@ path = "src/std_server.rs"
 name = "rust_tokio_server"
 path = "src/tokio_server.rs"
 
+# The request path without sockets (routes.rs on one request in a loop): the twin of
+# scripts/repro/http_route_probe.phorm, for comparing the user-space work per request.
+[[bin]]
+name = "route_bench"
+path = "src/route_bench.rs"
+
 [dependencies]
 # Deliberately minimal, matching bench/actor_rs: no hyper, no axum. The point of
 # comparison here is the runtime, so a crate must not do the interesting part.

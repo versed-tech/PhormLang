@@ -71,6 +71,30 @@ TEST_CASE("InlineCensus: a later export is visible to the transport census",
                             "censusord.early@int", "censusord.later@int");
 }
 
+// The fast-path/slow-path pair: an exported hot-only `fast` whose rare arm calls a PRIVATE `slow`.
+// The importer can call `slow` only if the module declares it (rustc's reachability rule), and
+// without that `fast` stayed home and every importer's site a call -- string's `append` over its
+// private `_append_slow`.
+TEST_CASE("InlineCensus: a hot-only body calling a private function travels",
+          "[inline][census][modules][regression]") {
+    checkHotOnlyBodyTravels("censuspriv",
+                            "export function fast(int x) -> int {\n"
+                            "    if (x < 1000) { return x + 1; }\n"
+                            "    return slow(x);\n"
+                            "}\n"
+                            "function slow(int x) -> int {\n"
+                            "    if (x > 1000000) { return slow(x - 1); }\n"
+                            "    return x * 3;\n"
+                            "}\n",
+                            "import censuspriv;\n"
+                            "function main() -> int {\n"
+                            "    int s = 0;\n"
+                            "    for (int i = 0; i < 100; ++i) { s += fast(i); }\n"
+                            "    return s - 5000;\n"
+                            "}\n",
+                            "censuspriv.fast@int", "censuspriv.slow@int");
+}
+
 // A pointer type's built-in operators (`*p`, `p +@ n`, `p ==@ q`) are owned by the module of the
 // type pointed to, so `*c` for a module's own `Cell*` resolves to an operator of that module. It
 // is no function an importer could fail to find -- every registry makes a pointer type's
@@ -207,6 +231,15 @@ TEST_CASE("InlineCensus: a specialization built elsewhere keeps its builder's in
     std::filesystem::remove_all(dir);
 }
 
+// A recursive function: a body calling it keeps a surviving call, so that body is hot-only rather
+// than always-inline. The called-once tests below build on it.
+static const std::string kRecursiveSink = R"(
+        function sink(int n) -> int {
+            if (n <= 0) { return 0; }
+            return sink(n - 1) + 1;
+        }
+)";
+
 TEST_CASE("InlineCensus: an expansion that keeps its body duplicates the calls inside it",
           "[inline][census][regression]") {
     // `cold` is resolved ONCE in source, inside `check`, and `check` is expanded
@@ -218,11 +251,7 @@ TEST_CASE("InlineCensus: an expansion that keeps its body duplicates the calls i
     // call. `sink` is recursive so `cold` keeps a surviving call and
     // is hot-only rather than always-inline; `argc` keeps the `i > 100` branch
     // from folding away.
-    Strng source = R"(
-        function sink(int n) -> int {
-            if (n <= 0) { return 0; }
-            return sink(n - 1) + 1;
-        }
+    Strng source = Strng((kRecursiveSink + R"(
         function cold(int i) -> int {
             int a = i * 3;
             a += sink(i);
@@ -244,7 +273,7 @@ TEST_CASE("InlineCensus: an expansion that keeps its body duplicates the calls i
             s += check(argc + 3);
             return s - 4 * argc;
         }
-    )";
+    )").c_str());
 
     auto result = Runtime().run(source, g_testOptLevel);
     REQUIRE(result.has_value());
@@ -265,11 +294,7 @@ TEST_CASE("InlineCensus: an expansion that keeps its body duplicates the calls i
 TEST_CASE("InlineCensus: a called-once body is gone once its one call site expands",
           "[inline][census][regression]") {
     if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
-    Strng source = R"(
-        function sink(int n) -> int {
-            if (n <= 0) { return 0; }
-            return sink(n - 1) + 1;
-        }
+    Strng source = Strng((kRecursiveSink + R"(
         function helper(int x) -> int {
             int a = x * 3 + sink(x);
             a += x * x - 7;
@@ -288,7 +313,7 @@ TEST_CASE("InlineCensus: a called-once body is gone once its one call site expan
             s += apply(kept, 3);
             return s - 41;
         }
-    )";
+    )").c_str());
 
     auto result = Runtime().run(source, g_testOptLevel);
     REQUIRE(result.has_value());
@@ -302,6 +327,49 @@ TEST_CASE("InlineCensus: a called-once body is gone once its one call site expan
     CHECK_FALSE(functionHasCall(mainFn, "helper@int"));
     CHECK(findFunctionByName(ir, "helper") == nullptr);
     CHECK(findFunctionByName(ir, "kept") != nullptr);
+}
+
+// The shrink is a shrink only where the callee's body then goes away. `fast` is a fast path whose
+// rare arm calls `slow` (so `fast` is hot-only: it expands in `main`'s loop and keeps its own body
+// for the straight-line call). `slow` is called once, from `fast`, and private -- but `fast`'s body
+// names it again wherever `fast` expands, so `slow` stays, and expanding it into `fast` would only
+// grow the fast path (string's `append` took its `_append_slow` back this way: five callee-saved
+// pushes on every append). `fast` must keep calling `slow`.
+TEST_CASE("InlineCensus: no called-once shrink into a body that expands elsewhere",
+          "[inline][census][regression]") {
+    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    Strng source = Strng((kRecursiveSink + R"(
+        function slow(int x) -> int {
+            int b = x * 5 + sink(x);
+            b += x * x - 11;
+            b ^= x << 3;
+            b += (b >> 2) * 9;
+            b -= x * 21 + (b & 255);
+            return b + x * 17;
+        }
+        function fast(int x) -> int {
+            if (x < 100) { return x + 1; }
+            return slow(x);
+        }
+        function main() -> int {
+            int s = 0;
+            for 0..10 : i { s += fast(int(i) + 1); }   // a loop site: fast expands
+            s += fast(201);                             // a straight-line one: fast keeps its body
+            return s - 135709;
+        }
+    )").c_str());
+
+    auto result = Runtime().run(source, g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);   // fast(1..10) 65, fast(201) = slow(201) 135644
+
+    Runtime rt;
+    IR* ir = generateTestIR(rt, source.c_str());
+    REQUIRE(ir);
+    Function* fastFn = findFunctionByName(ir, "fast");
+    REQUIRE(fastFn);
+    CHECK(functionHasCall(fastFn, "slow@int"));
+    CHECK(findFunctionByName(ir, "slow") != nullptr);
 }
 
 // gcc's caller_growth_limits: once a function is LARGE (inline-large-function-insns), hot-only

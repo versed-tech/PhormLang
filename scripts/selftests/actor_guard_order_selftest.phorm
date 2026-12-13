@@ -24,13 +24,7 @@ function guards_in(const string what, string ipa) -> int {
         print(`{what}: no a_hold in the dump`);
         return -1;
     }
-    int n = 0;
-    size_t at = find(body, "__actor_set_suspend", size_t(0));
-    while (at != NPOS) {
-        ++n;
-        at = find(body, "__actor_set_suspend", at + size_t(1));
-    }
-    return n;
+    return count_of(body, "__actor_set_suspend");
 }
 
 function main() -> int {

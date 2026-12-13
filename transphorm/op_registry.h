@@ -147,6 +147,10 @@ struct OpRegistry {
     // strided store of a loop-invariant value; the JIT lowering (lower_mem_fill) is
     // `rep stos{b,w,d,q}`, the interpreter stores the elements directly.
     static Op MEM_FILL;
+    // A preemption slot (PhormPreemptSlot, the immediate) of this thread read into rd: one `mov`
+    // from seg:[disp] in JIT code. A kill's unwind edges test PHORM_PREEMPT_FRAMES with it
+    // (actor-kill-unwind).
+    static Op ACTOR_SLOT_LOAD;
 };
 
 // One-time registration. Safe to call multiple times -- subsequent calls

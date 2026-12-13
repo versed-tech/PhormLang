@@ -1,0 +1,316 @@
+// Self-test: simd_scan (memchr, memmem and its pieces, ascii_prefix), and unicode_utf8's
+// validation on top of ascii_prefix.
+//
+// Every scan is checked against a scalar reference written here, at the sizes where its
+// shape changes: around the 16- and 32-byte chunks (a hit in the last partial chunk is the
+// classic miss), and past 32768 bytes, where memmem switches from the SSE loop to the AVX2
+// kernel. These replace conphorm's test_simd_intrinsics.cpp, which tested the C++ intrinsics
+// this module took over from (docs/plans/simd_modules.md).
+import simd_scan;
+import unicode_utf8;
+import string;
+import array;
+import testkit;
+
+// The reference: first position of needle in hay from 0, or n.
+function ref_find(const string hay, const string needle) -> size_t {
+    const size_t n = len(hay);
+    const size_t m = len(needle);
+    if (m == 0) { return 0; }
+    if (m > n) { return n; }
+    for 0..(n - m + 1) : i {
+        size_t k = 0;
+        while (k < m && hay[i + k] == needle[k]) { ++k; }
+        if (k == m) { return i; }
+    }
+    return n;
+}
+
+function bytes_of(const string s) -> const u8* { return u8*(data(s)); }
+
+function scan_memmem(const string hay, const string needle) -> size_t {
+    return memmem(bytes_of(hay), len(hay), bytes_of(needle), len(needle));
+}
+
+function scan_finder(const string hay, const string needle) -> size_t {
+    const MemmemFinder f = MemmemFinder(bytes_of(needle), len(needle));
+    return memmem_find(&f, bytes_of(hay), len(hay));
+}
+
+// Printable filler from a fixed LCG, in a range the needles below never start with ('a'..'p').
+function filler(size_t n, u64 seed) -> string {
+    string s;
+    reserve(&s, n);
+    u64 x = seed;
+    for 0..n : i {
+        x = x * u64(6364136223846793005) + u64(1442695040888963407);
+        push_back(&s, char(u8('a') + u8((x >> 33) % u64(16))));
+    }
+    return s;
+}
+
+// `base` with `needle` written over it at `pos`.
+function planted(const string base, const string needle, size_t pos) -> string {
+    string s = base;
+    for 0..len(needle) : k { s[pos + k] = needle[k]; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    const size_t[] sizes = [size_t(0), size_t(1), size_t(2), size_t(3), size_t(4), size_t(15),
+                            size_t(16), size_t(17), size_t(31), size_t(32), size_t(33),
+                            size_t(63), size_t(64), size_t(65), size_t(80), size_t(127),
+                            size_t(128), size_t(255), size_t(256), size_t(257), size_t(319),
+                            size_t(320), size_t(1000)];
+
+    // --- memchr: the byte at every position, and absent ---
+    for sizes : sz {
+        const string base = filler(*sz, 7);
+        fails += eq_z(`memchr absent n={*sz}`, memchr(bytes_of(base), *sz, 'z'), *sz);
+        for 0..*sz : pos {
+            const string s = planted(base, "z", pos);
+            fails += eq_z(`memchr n={*sz} pos={pos}`, memchr(bytes_of(s), *sz, 'z'), pos);
+        }
+    }
+
+    // --- memmem: needles of every length 0..9 at every position, against the reference ---
+    const string[] needles = ["", "x", "\r\n", "xyz", "\r\n\r\n", "\\\"", "xyzwv", "qrstuv",
+                              "the_needle", "z\r\nz"];
+    for sizes : sz {
+        const string base = filler(*sz, 11);
+        for needles : nd {
+            fails += eq_z(`memmem absent n={*sz} m={len(*nd)}`, scan_memmem(base, *nd),
+                          ref_find(base, *nd));
+            if (len(*nd) == 0 || len(*nd) > *sz) { continue; }
+            for 0..(*sz - len(*nd) + 1) : pos {
+                const string s = planted(base, *nd, pos);
+                const size_t want = ref_find(s, *nd);
+                fails += eq_z(`memmem n={*sz} m={len(*nd)} pos={pos}`, scan_memmem(s, *nd), want);
+                fails += eq_z(`finder n={*sz} m={len(*nd)} pos={pos}`, scan_finder(s, *nd), want);
+            }
+        }
+    }
+
+    // --- memmem: windows matching the needle's first and last bytes but not its middle ---
+    // ("\rX\r\n" against "\r\n\r\n"): every one must be rejected, in a chunk or in the tail.
+    {
+        const size_t[] dsizes = [size_t(4), size_t(15), size_t(16), size_t(17), size_t(31),
+                                 size_t(32), size_t(33), size_t(80), size_t(300)];
+        for dsizes : sz {
+            string decoys;
+            for 0..*sz : i { push_back(&decoys, "\rX\r\n"[i % 4]); }
+            fails += eq_z(`memmem decoys only n={*sz}`, scan_memmem(decoys, "\r\n\r\n"),
+                          ref_find(decoys, "\r\n\r\n"));
+            for 0..(*sz - 3) : pos {
+                const string s = planted(decoys, "\r\n\r\n", pos);
+                fails += eq_z(`memmem decoys n={*sz} pos={pos}`, scan_memmem(s, "\r\n\r\n"),
+                              ref_find(s, "\r\n\r\n"));
+            }
+        }
+    }
+
+    // --- memmem past 32768 bytes (the AVX2 kernel): early, late, in the last 31, absent ---
+    {
+        const size_t n = 40000;
+        const string base = filler(n, 13);
+        const size_t[] at = [size_t(0), size_t(5), size_t(32767), size_t(32768), size_t(39000),
+                             n - 40, n - 31, n - 10, n - 4];
+        for needles : nd {
+            if (len(*nd) == 0) { continue; }
+            fails += eq_z(`memmem 40000 absent m={len(*nd)}`, scan_memmem(base, *nd),
+                          ref_find(base, *nd));
+            for at : p {
+                if (*p + len(*nd) > n) { continue; }
+                const string s = planted(base, *nd, *p);
+                fails += eq_z(`memmem 40000 m={len(*nd)} pos={*p}`, scan_memmem(s, *nd),
+                              ref_find(s, *nd));
+            }
+        }
+    }
+
+    // --- memmem on generated text where the rare pair lands anywhere in the needle ---
+    // Haystacks over ASCII plus Cyrillic UTF-8 bytes, 40 bytes or 300..70000 (so both
+    // kernels and both sides of the rare-pair threshold), needles of 2..40 bytes cut from
+    // the haystack (most occur; every third has its middle byte changed, so usually not).
+    {
+        const u8<8> alphabet = [97, 98, 32, 0xD0, 0xD1, 0xB5, 0x80, 0xA8];   // a b ' ' and Cyrillic bytes
+        u64 seed = 0x9E3779B97F4A7C15;
+        int bad = 0;
+        for 0..400 : trial {
+            const size_t n = trial % 7 == 0 ? 40 : 300 + (trial * 37) % 70000;
+            string h;
+            for 0..n : i {
+                seed = seed * 6364136223846793005 + 1442695040888963407;
+                push_back(&h, char(alphabet[int((seed >> 33) % 8)]));
+            }
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            size_t m = 2 + size_t((seed >> 33) % 39);
+            if (m > n) { m = n; }
+            const size_t at = size_t((seed >> 13) % u64(n - m + 1));
+            string needle = substr(h, at, m);
+            if (trial % 3 == 0) { needle[m / 2] = 'z'; }
+            if (scan_memmem(h, needle) != ref_find(h, needle)) {
+                print(`  memmem: haystack {n} bytes, needle {m} bytes disagrees with the reference`);
+                ++bad;
+            }
+        }
+        fails += eq_i("memmem on generated UTF-8 text agrees with the reference", bad, 0);
+    }
+
+    // --- memmem_pair from a later start, with the pair memmem_rare_pair picks ---
+    {
+        const string needle = "xyzwv";
+        size_t o1 = 0;
+        size_t o2 = 0;
+        memmem_rare_pair(bytes_of(needle), len(needle), &o1, &o2);
+        fails += ok("rare pair ordered and in range", o1 < o2 && o2 < len(needle));
+        string s = planted(planted(filler(200, 17), needle, 20), needle, 150);
+        fails += eq_z("memmem_pair from 0", memmem_pair(bytes_of(s), 200, 0, bytes_of(needle),
+                                                        5, o1, o2), 20);
+        fails += eq_z("memmem_pair from 21", memmem_pair(bytes_of(s), 200, 21, bytes_of(needle),
+                                                         5, o1, o2), 150);
+        fails += eq_z("memmem_pair from 151", memmem_pair(bytes_of(s), 200, 151,
+                                                          bytes_of(needle), 5, o1, o2), 200);
+    }
+
+    // --- ascii_prefix: all ASCII, and the first non-ASCII byte at every position ---
+    for sizes : sz {
+        const string base = filler(*sz, 19);
+        fails += eq_z(`ascii_prefix all n={*sz}`, ascii_prefix(bytes_of(base), *sz), *sz);
+        for 0..*sz : pos {
+            string s = base;
+            s[pos] = char(0xC3);
+            fails += eq_z(`ascii_prefix n={*sz} pos={pos}`, ascii_prefix(bytes_of(s), *sz), pos);
+        }
+    }
+
+    // --- count_byte: against a counted reference, with the target at every density ---
+    for sizes : sz {
+        const string base = filler(*sz, 29);
+        for 0..3 : density {
+            string s = base;
+            size_t want = 0;
+            for 0..*sz : i {
+                if (density > 0 && i % (density * 3) == 0) { s[i] = 'z'; }
+                if (s[i] == 'z') { ++want; }
+            }
+            fails += eq_z(`count_byte n={*sz} d={density}`, count_byte(bytes_of(s), *sz, 'z'), want);
+        }
+    }
+
+    // --- classify / classify_until / compress_bitmap: two table pairs, every byte value ---
+    {
+        // parsing's quote / backslash / control tables, and an arbitrary dense pair.
+        const u8<16> qe_lo = [0x01, 0x01, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
+                              0x01, 0x01, 0x01, 0x01, 0x05, 0x01, 0x01, 0x01];
+        const u8<16> qe_hi = [0x01, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x00,
+                              0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        u8<16> ar_lo;
+        u8<16> ar_hi;
+        for 0..16 : j {
+            ar_lo[j] = u8((j * 37 + 11) & 255);
+            ar_hi[j] = u8((j * 101 + 7) & 255);
+        }
+        // Every byte value, then a spread, in one 300-byte source.
+        string all;
+        for 0..300 : j { push_back(&all, char(u8((j * 7 + j / 256) & 255))); }
+        const size_t[] csizes = [size_t(0), size_t(1), size_t(31), size_t(32), size_t(33),
+                                 size_t(63), size_t(64), size_t(65), size_t(127), size_t(128),
+                                 size_t(129), size_t(256), size_t(300)];
+        for 0..2 : t {
+            const u8* lo = t == 0 ? begin(qe_lo) : begin(ar_lo);
+            const u8* hi = t == 0 ? begin(qe_hi) : begin(ar_hi);
+            for csizes : sz {
+                const u8* src = bytes_of(all);
+                u8[] cls;
+                resize(&cls, *sz + 1);
+                classify(src, *sz, begin(cls), lo, hi);
+                int wrong = 0;
+                for 0..*sz : i {
+                    if (cls[i] != (lo[src[i] & 0x0F] & hi[src[i] >> 4])) { ++wrong; }
+                }
+                fails += eq_i(`classify t={t} n={*sz}`, wrong, 0);
+                // The bitmap of every mask bit, word by word.
+                for 0..8 : b {
+                    const u8 mask = u8(1) << u8(b);
+                    u64[] words;
+                    resize(&words, (*sz + 63) / 64 + 1);
+                    compress_bitmap(begin(cls), *sz, mask, begin(words));
+                    int bad = 0;
+                    for 0..*sz : i {
+                        const bool want = (cls[i] & mask) != 0;
+                        const bool got = ((words[i / 64] >> u64(i % 64)) & u64(1)) != 0;
+                        if (want != got) { ++bad; }
+                    }
+                    // bits past n in the last word stay clear
+                    if (*sz % 64 != 0 && (words[*sz / 64] >> u64(*sz % 64)) != 0) { ++bad; }
+                    fails += eq_i(`compress_bitmap t={t} n={*sz} bit={b}`, bad, 0);
+                }
+            }
+            // classify_until: the first stopping byte, for every stop mask, from every start.
+            for 0..8 : b {
+                const u8 stop = u8(1) << u8(b);
+                for 0..60 : from {
+                    const u8* src = bytes_of(all) +@ from;
+                    const size_t n = len(all) - from;
+                    size_t want = n;
+                    for 0..n : i {
+                        if ((lo[src[i] & 0x0F] & hi[src[i] >> 4] & stop) != 0) { want = i; break; }
+                    }
+                    fails += eq_z(`classify_until t={t} bit={b} from={from}`,
+                                  classify_until(src, n, lo, hi, stop), want);
+                }
+            }
+        }
+        // parsing's own use: a JSON string body with its closing quote at every position.
+        for 0..80 : pos {
+            string body = filler(80, 31);
+            body[pos] = '"';
+            fails += eq_z(`classify_until quote at {pos}`,
+                          classify_until(bytes_of(body), 80, begin(qe_lo), begin(qe_hi), 0x07), pos);
+        }
+    }
+
+    // --- utf8_valid: well-formed and ill-formed samples, and ASCII runs around the chunks ---
+    {
+        const string[] good = ["", "abc", "straße", "Привет, мир", "日本語", "😀 ok", "a\u{10FFFF}b"];
+        for good : s {
+            fails += eq_b(`utf8_valid good "{*s}"`, utf8_valid(bytes_of(*s), len(*s)), true);
+        }
+        // Overlong, surrogate, truncated, past U+10FFFF, a lone continuation, a bad lead byte.
+        const string[] bad = ["\xC0\x80", "\xED\xA0\x80", "\xE2\x82", "\xF4\x90\x80\x80",
+                              "\x80", "\xF5\x80\x80\x80", "ab\xC3"];
+        for bad : s {
+            fails += eq_b(`utf8_valid bad len={len(*s)}`, utf8_valid(bytes_of(*s), len(*s)), false);
+        }
+        // An ASCII run ending on each side of a chunk edge, then a character or an error.
+        for sizes : sz {
+            const string base = filler(*sz, 23);
+            string ok_tail = base;
+            ok_tail << "é";
+            string bad_tail = base;
+            bad_tail << "\xC3";
+            fails += eq_b(`utf8_valid ascii {*sz} + é`, utf8_valid(bytes_of(ok_tail), len(ok_tail)), true);
+            fails += eq_b(`utf8_valid ascii {*sz} + cut`, utf8_valid(bytes_of(bad_tail), len(bad_tail)), false);
+        }
+    }
+
+    // --- utf8_feed_chunk: a message split at every byte ends in the whole message's state ---
+    {
+        const string[] msgs = ["Привет, мир -- and ASCII after it, long enough for a chunk",
+                               "😀😀 tail", "ok \xED\xA0\x80 bad"];
+        for msgs : msg {
+            Utf8State whole;
+            const u32 want = utf8_feed_chunk(&whole, bytes_of(*msg), len(*msg));
+            for 0..(len(*msg) + 1) : cut {
+                Utf8State st;
+                utf8_feed_chunk(&st, bytes_of(*msg), cut);
+                const u32 got = utf8_feed_chunk(&st, bytes_of(*msg) +@ cut, len(*msg) - cut);
+                fails += eq_u64(`feed_chunk split at {cut}`, got, want);
+            }
+        }
+    }
+
+    return fails;
+}

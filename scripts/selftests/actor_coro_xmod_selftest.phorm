@@ -1,0 +1,39 @@
+// A coroutine an actor iterates is actor code, from another module too: the actor creates it from
+// the coroutine's charging body, which calls the helper's charging version, so a kill landing while
+// the coroutine spins ends the actor, and its cleanup frees the body's string, the coroutine's
+// string, its environment and its fiber stack. Before, the coroutine body was plain code: the kill
+// never landed and shutdown hung joining the worker. The module runs the coroutine at compile time
+// too, so its charging build generates the coroutine again from its declaration.
+// The second program: a generator resumed inside a nested run (a destructor run by an environment
+// drop) is never preempted there, where nothing could run its resume again.
+import string;
+import umap;
+import testkit;
+import test_env;
+import determinism_kit;
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+    string dir = join(scripts_dir(), "selftests");
+    PhormRun run = run_phorm([string("-O2"), string("--flag"), string("dump-allocs=1"),
+                              join(dir, "actor_coro_xmod_prog.phorm")]);
+    fails += ok("the killed actor ended", run.ran && run.exitCode == 0);
+    fails += ok("nothing leaked", contains(run.out + run.err, string("[ALLOC] live=0 allocations")));
+    PhormRun d = dump_of("actor_coro_xmod_prog.phorm",
+                         [string("--flag"), string("force-recompile=1"),
+                          string("--flag"), string("dump-code-imports=1")]);
+    umap<string, string> fns = functions_of(d.out);
+    fails += ok("the coroutine body's charging version is in the dump",
+                contains(fns, string("coroxm_mod.__coro_cx_gen_body$actor")));
+    fails += ok("the actor's coroutine is created from it",
+                contains(raw_body(d.out, "coroxm_mod.cx_gen@int$actor"), string("__coro_cx_gen_body$actor]")));
+    fails += ok("which calls the helper's charging version",
+                contains(raw_body(d.out, "coroxm_mod.__coro_cx_gen_body$actor"), string("sig=cx_spin@int$actor")));
+    // -O0, where the interpreter was measured summing 3888 of 300000 before the fix.
+    PhormRun nested = run_phorm([string("-O0"), string("--flag"), string("actor-keep-worker=0"),
+                                 join(dir, "actor_coro_nested_prog.phorm")]);
+    fails += ok(`a generator in a nested run yields every value (exit {nested.exitCode})`,
+                nested.ran && nested.exitCode == 0);
+    return fails;
+}

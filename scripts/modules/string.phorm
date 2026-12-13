@@ -5,6 +5,7 @@ import thin_array;   // the heap arm: one pointer, so the union stays 15 bytes
 import hash;   // `mix64` + the wyhash seeds behind _hash_bytes
 import unicode_utf8;   // the one UTF-8 implementation; the UTF-8 helpers below wrap it
 import float_decimal;  // to_string_shortest: a double's shortest text, correctly rounded
+import simd_scan;      // find: memchr / memmem
 
 // wyhash's seed constants, as used by ISymbol.cpp's fast_hash32.
 const u64 _HASH_SEED = 0xA0761D6478BD642F;
@@ -26,7 +27,6 @@ const u64 _HASH_P1   = 0xE7037ED1A0B428DB;
 #from "msvcrt" {
     extern function _snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
     extern function _snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
-    extern function _snprintf(char* buf, size_t n, char* fmt, i64 val, ...) -> int as _snprintf_i64;
     extern function _snprintf(char* buf, size_t n, char* fmt, double val, ...) -> int as _snprintf_double;
 }
 #else
@@ -37,7 +37,6 @@ const u64 _HASH_P1   = 0xE7037ED1A0B428DB;
     extern function strtod(const char* str, const char** endptr) -> double as _c_strtod;
     extern function snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
     extern function snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
-    extern function snprintf(char* buf, size_t n, char* fmt, i64 val, ...) -> int as _snprintf_i64;
     extern function snprintf(char* buf, size_t n, char* fmt, double val, ...) -> int as _snprintf_double;
 }
 #endif
@@ -457,31 +456,44 @@ export function from_char(char c, size_t count) -> string {
 // `+=` / `<<` operators be one-liners (`return append(s, x);`) and lets a
 // caller chain via UFCS: `s.append(a).append(b)`. `<<` is the left-associative
 // operator surface that chains in one expression (`s << a << b`); see below.
+// Through the fast-path append below, which also handles `other` being `*s` itself.
 export function append(string* s, const string other) -> string* {
-    size_t slen = len(*s);
-    size_t olen = len(other);
-    if (olen == 0) { return s; }
-    ensure_capacity(s, slen + olen);
-    memcpy(u8*(data(*s) +@ slen), u8*(data(other)), olen);
-    set_len(s, slen + olen);
-    return s;
+    return append(s, data(other), len(other));
 }
 
+// The length, then the general append: small enough to expand where it is called, so a literal's
+// strlen folds to a constant there (libcall-simplify), as libstdc++'s append(const char*).
 export function append_cstr(string* s, const char* src) -> string* {
-    size_t slen = len(*s);
-    size_t olen = _c_strlen(src);
-    if (olen == 0) { return s; }
-    ensure_capacity(s, slen + olen);
-    memcpy(u8*(data(*s) +@ slen), u8*(src), olen);
-    set_len(s, slen + olen);
-    return s;
+    return append(s, src, _c_strlen(src));
 }
 
+// The common case first, as Rust's Vec::extend_from_slice: a heap string with room takes a copy,
+// its new size and the NUL; the inline form, growth and the empty string are _append_slow.
 export function append(string* s, const char* src, size_t n) -> string* {
+    if ((s.info & STRING_IS_SSO) == 0 && s.data.heap.ptr !=@ null) {
+        const size_t slen = len(s.data.heap);
+        if (slen + n + 1 <= capacity(s.data.heap)) {
+            memcpy(u8*(s.data.heap.ptr +@ slen), u8*(src), n);
+            _set_size(s.data.heap, slen + n);
+            *(s.data.heap.ptr +@ (slen + n)) = 0;
+            return s;
+        }
+    }
+    return _append_slow(s, src, n);
+}
+
+function _append_slow(string* s, const char* src, size_t n) -> string* {
     if (n == 0) { return s; }
     size_t slen = len(*s);
+    // A source inside `s` itself (s.append(s)) lives in the storage the growth replaces -- the
+    // inline bytes the heap pointer overwrites, or a reallocated block -- so it is re-read at the
+    // same offset of the grown buffer. One unsigned compare also rejects a source below it.
+    const size_t off = size_t(src -@ data(*s));
+    const bool inside = off < slen;
     ensure_capacity(s, slen + n);
-    memcpy(u8*(data(*s) +@ slen), u8*(src), n);
+    const char* from = src;
+    if (inside) { from =@ data(*s) +@ off; }
+    memcpy(u8*(data(*s) +@ slen), u8*(from), n);
     set_len(s, slen + n);
     return s;
 }
@@ -583,67 +595,10 @@ export function shrink_to_fit(string* s) -> void {
 
 // --- Search ---
 
-export function find(const string s, const string needle, size_t start) -> size_t {
-    size_t slen = len(s);
-    size_t nlen = len(needle);
-    if (nlen == 0) { return start; }
-    if (start + nlen > slen) { return NPOS; }
-    const char* sp = data(s);
-    const char* np = data(needle);
-
-    // Short needles (≤4 bytes — covers HTTP CRLF, JSON 2-3 byte escapes,
-    // common single-char punctuation searches) dispatch to the SSE2
-    // simd_memmem intrinsic. ~3-4x faster than the scalar memcmp loop on
-    // any input bigger than a few hundred bytes ; on shorter inputs the
-    // SIMD startup cost is amortised by the inner-loop pcmpeqb being
-    // dramatically faster than the byte-by-byte first-byte check.
-    if (nlen <= 4) {
-        size_t avail = slen - start;
-        size_t at = simd_memmem(sp +@ start, avail, np, nlen);
-        if (at == avail) { return NPOS; }
-        return start + at;
-    }
-
-    // Boyer-Moore-Horspool: skip table on last byte of window. `noinit`: the loop below
-    // writes all 256 entries before any read, so zero-filling 1 KB first would be dead work on
-    // every call.
-    int<256> skip = noinit;
-    int inlen = int(nlen);
-    int j = 0;
-    while (j < 256) {
-        skip[j] = inlen;
-        ++j;
-    }
-    j = 0;
-    while (j < inlen - 1) {
-        skip[int(u8(*(np +@ j)))] = inlen - 1 - j;
-        ++j;
-    }
-
-    // Search: compare window, skip by last byte of window on mismatch
-    size_t i = start;
-    size_t last = nlen - 1;
-    size_t limit = slen - nlen;
-    while (i <= limit) {
-        if (memcmp(u8*(sp +@ i), u8*(np), nlen) == 0) {
-            return i;
-        }
-        i += skip[int(u8(*(sp +@ (i + last))))];
-    }
-    return NPOS;
-}
-
 export function find(const string s, const string needle) -> size_t {
     return find(s, needle, 0);
 }
 
-export function find(const string s, const char* needle) -> size_t {
-    return find(s, string(needle), 0);
-}
-
-export function find(const string s, const char* needle, size_t start) -> size_t {
-    return find(s, string(needle), start);
-}
 
 export function rfind(const string s, const string needle) -> size_t {
     size_t slen = len(s);
@@ -659,24 +614,6 @@ export function rfind(const string s, const string needle) -> size_t {
         }
         if (i == 0) { break; }
         --i;
-    }
-    return NPOS;
-}
-
-// A LITERAL NEEDLE, explicitly. Without this overload `rfind(s, "ZZ")` decays the `char*` to a
-// `char` and matches `rfind(string, char)` exactly, answering where the last 'Z' is (9 for
-// "abcXYZ-dZZ", where 8 is right). `find` has `char*` forms for the same reason. `string(needle)` here picks the `string` overload; it is not a widening.
-export function rfind(const string s, const char* needle) -> size_t {
-    return rfind(s, string(needle));
-}
-
-export function find(const string s, char c, size_t start) -> size_t {
-    size_t slen = len(s);
-    const char* sp = data(s);
-    size_t i = start;
-    while (i < slen) {
-        if (*(sp +@ i) == c) { return i; }
-        ++i;
     }
     return NPOS;
 }
@@ -868,35 +805,6 @@ export function repeat(const string s, size_t count) -> string {
     return result;
 }
 
-export function to_lower(const string s) -> string {
-    size_t n = len(s);
-    string result = s;
-    char* p = data(result);
-    size_t i = 0;
-    while (i < n) {
-        char c = *(p +@ i);
-        if (is_upper(c)) {
-            *(p +@ i) = char(int(c) + 32);
-        }
-        ++i;
-    }
-    return result;
-}
-
-export function to_upper(const string s) -> string {
-    size_t n = len(s);
-    string result = s;
-    char* p = data(result);
-    size_t i = 0;
-    while (i < n) {
-        char c = *(p +@ i);
-        if (is_lower(c)) {
-            *(p +@ i) = char(int(c) - 32);
-        }
-        ++i;
-    }
-    return result;
-}
 
 export function trim_left(const string s) -> string {
     size_t n = len(s);
@@ -1243,6 +1151,41 @@ export function string(string_view sv) -> string {
     return result;
 }
 
+// Adds `delta` (mod 256) to each of the n bytes at p in [lo, lo + 26): ASCII case folding.
+// Branch-free, so the loop vectorizer can make it SIMD; a branch per byte mispredicts on mixed
+// text (an HTTP header lowercased per request).
+function _ascii_case_shift(char* p, size_t n, u8 lo, u8 delta) -> void {
+    for 0..n : i {
+        const u8 c = p[i];
+        const u8 add = c - lo < 26 ? delta : 0;   // u8 arithmetic: below lo wraps above 26
+        p[i] = char(c + add);
+    }
+}
+
+// An ASCII-lowercased copy, made in one allocation: copied once, then lowered in place.
+export function to_lower(string_view s) -> string {
+    string result = s;
+    _ascii_case_shift(data(result), len(result), 'A', 32);
+    return result;
+}
+
+export function to_lower(const string s) -> string {
+    const string_view v = s;
+    return to_lower(v);
+}
+
+// An ASCII-uppercased copy, made in one allocation (to_lower's twin).
+export function to_upper(string_view s) -> string {
+    string result = s;
+    _ascii_case_shift(data(result), len(result), 'a', 224);   // 224 = -32 mod 256
+    return result;
+}
+
+export function to_upper(const string s) -> string {
+    const string_view v = s;
+    return to_upper(v);
+}
+
 // --- string_view Core Accessors ---
 //
 // POINTER RECEIVERS on everything that only READS. A `string_view` is a pointer
@@ -1451,44 +1394,14 @@ export operator [] (string_view sv, size_t i) -> const char* {
 
 // --- string_view Search ---
 
+// The first `needle` at or after `start`, or NPOS: simd_scan's memmem, which takes any needle
+// length (a one-byte needle is its memchr, a longer one is filtered on its two rarest bytes).
 export function find(string_view s, string_view needle, size_t start) -> size_t {
-    size_t nlen = needle.length;
-    if (nlen == 0) { return start; }
-    if (start + nlen > s.length) { return NPOS; }
-
-    // Short needles (≤4 bytes) — see the string overload above for the
-    // SIMD rationale ; identical pattern, same simd_memmem dispatch.
-    if (nlen <= 4) {
-        size_t avail = s.length - start;
-        size_t at = simd_memmem(s.ptr +@ start, avail, needle.ptr, nlen);
-        if (at == avail) { return NPOS; }
-        return start + at;
-    }
-
-    // Boyer-Moore-Horspool. `noinit`: every entry is written below before any read.
-    int<256> skip = noinit;
-    int inlen = int(nlen);
-    int j = 0;
-    while (j < 256) {
-        skip[j] = inlen;
-        ++j;
-    }
-    j = 0;
-    while (j < inlen - 1) {
-        skip[int(u8(*(needle.ptr +@ j)))] = inlen - 1 - j;
-        ++j;
-    }
-
-    size_t i = start;
-    size_t last = nlen - 1;
-    size_t limit = s.length - nlen;
-    while (i <= limit) {
-        if (memcmp(u8*(s.ptr +@ i), u8*(needle.ptr), nlen) == 0) {
-            return i;
-        }
-        i += skip[int(u8(*(s.ptr +@ (i + last))))];
-    }
-    return NPOS;
+    if (needle.length == 0) { return start; }
+    if (start + needle.length > s.length) { return NPOS; }
+    const size_t avail = s.length - start;
+    const size_t at = memmem(u8*(s.ptr) +@ start, avail, u8*(needle.ptr), needle.length);
+    return at == avail ? NPOS : start + at;
 }
 
 export function find(string_view s, string_view needle) -> size_t {
@@ -1496,12 +1409,22 @@ export function find(string_view s, string_view needle) -> size_t {
 }
 
 export function find(string_view s, char c, size_t start) -> size_t {
-    size_t i = start;
-    while (i < s.length) {
-        if (*(s.ptr +@ i) == c) { return i; }
-        ++i;
-    }
-    return NPOS;
+    if (start >= s.length) { return NPOS; }
+    const size_t avail = s.length - start;
+    const size_t at = memchr(u8*(s.ptr) +@ start, avail, c);
+    return at == avail ? NPOS : start + at;
+}
+
+// A string's searches are its view's (simd_scan's memmem / memchr).
+export function find(const string s, const string needle, size_t start) -> size_t {
+    const string_view sv = s;
+    const string_view nv = needle;
+    return find(sv, nv, start);
+}
+
+export function find(const string s, char c, size_t start) -> size_t {
+    const string_view sv = s;
+    return find(sv, c, start);
 }
 
 export function find(string_view s, char c) -> size_t {
@@ -1522,6 +1445,19 @@ export function find(string_view s, const char* needle) -> size_t {
 
 export function find(string_view s, const char* needle, size_t start) -> size_t {
     return find(s, string_view(needle), start);
+}
+
+// A string's literal-needle searches are its view's: a needle copied into a `string` was a heap
+// allocation on every call once past the inline size (an HTTP server's 17-byte
+// "connection: close", per request).
+export function find(const string s, const char* needle) -> size_t {
+    const string_view sv = s;
+    return find(sv, needle, 0);
+}
+
+export function find(const string s, const char* needle, size_t start) -> size_t {
+    const string_view sv = s;
+    return find(sv, needle, start);
 }
 
 export function rfind(string_view s, string_view needle) -> size_t {
@@ -1595,6 +1531,15 @@ export function ends_with(string_view s, const char* suffix) -> bool {
 
 export function rfind(string_view s, const char* needle) -> size_t {
     return rfind(s, string_view(needle));
+}
+
+// A LITERAL NEEDLE, explicitly. Without this overload `rfind(s, "ZZ")` decays the `char*` to a
+// `char` and matches `rfind(string, char)` exactly, answering where the last 'Z' is (9 for
+// "abcXYZ-dZZ", where 8 is right). `find` has `char*` forms for the same reason. Searched through
+// the view, so the needle is not copied.
+export function rfind(const string s, const char* needle) -> size_t {
+    const string_view sv = s;
+    return rfind(sv, needle);
 }
 
 // --- string_view Zero-Copy Transforms ---
@@ -1708,12 +1653,7 @@ export function to_string(string_view sv) -> string {
 }
 
 export function append(string* s, string_view sv) -> string* {
-    size_t slen = len(*s);
-    if (sv.length == 0) { return s; }
-    ensure_capacity(s, slen + sv.length);
-    memcpy(u8*(data(*s) +@ slen), u8*(sv.ptr), sv.length);
-    set_len(s, slen + sv.length);
-    return s;
+    return append(s, sv.ptr, sv.length);
 }
 
 export function view(const string s) -> string_view {
@@ -1732,22 +1672,32 @@ export function hash(string_view sv) -> size_t {
 
 // =============================================================================
 // to_string — Convert primitive types to string
-// Uses snprintf via FFI for formatting
+// Integers by a digit loop; floating point through snprintf via FFI.
 // =============================================================================
 
-export function to_string(int val) -> string {
-    char<32> buf;
-    int n = _snprintf_int(begin(buf), 32, "%d", val);
-    return string(begin(buf), n);
+// `val`'s decimal digits written backward into buf, ending before `end`; returns where they
+// start. A u64 has at most 20 digits. A libc `snprintf("%llu")` per number parsed its format
+// string every time: an HTTP response's Content-Length made it a per-request cost.
+function _decimal_into(char* buf, size_t end, u64 val) -> size_t {
+    size_t at = end;
+    while (true) {
+        --at;
+        buf[at] = char('0' + val % 10);
+        val /= 10;
+        if (val == 0) { return at; }
+    }
 }
+
+export function to_string(int val) -> string { return to_string(i64(val)); }
 
 // Every unsigned width prints through here. Each needs its own overload: without one, u64
 // would bind the SIGNED i64 overload below and u32 the int one, so both would print negative
 // at their top bit (`u64 x = u64(0) - u64(1)` gives -1).
 function _to_string_unsigned(size_t val) -> string {
-    char<32> buf;
-    int n = _snprintf_uint(begin(buf), 32, "%llu", val);
-    return string(begin(buf), n);
+    // `noinit`: _decimal_into writes the digits from the end, and only [at, 20) is read.
+    char<20> buf = noinit;
+    const size_t at = _decimal_into(begin(buf), 20, val);
+    return string(begin(buf) +@ at, 20 - at);
 }
 
 export function to_string(size_t val) -> string { return _to_string_unsigned(val); }
@@ -1759,9 +1709,14 @@ export function to_string(u32 val) -> string { return _to_string_unsigned(val); 
 // `i64 y = i64(-5); print(`{y}`)` gives 18446744073709551611. Narrower signed
 // types widen to `int` and take the %d overload.
 export function to_string(i64 val) -> string {
-    char<32> buf;
-    int n = _snprintf_i64(begin(buf), 32, "%lld", val);
-    return string(begin(buf), n);
+    if (val >= 0) { return _to_string_unsigned(val); }
+    // The magnitude in u64: -INT64_MIN does not fit an i64. `noinit` as in _to_string_unsigned:
+    // only the digits and the sign written below are read.
+    char<21> buf = noinit;
+    size_t at = _decimal_into(begin(buf), 21, u64(0) - u64(val));
+    --at;
+    buf[at] = '-';
+    return string(begin(buf) +@ at, 21 - at);
 }
 
 // `%g`-family formatting, the same on every platform. msvcrt prints a three-digit exponent

@@ -1,30 +1,18 @@
-// A charging version's call into ANOTHER module's charging version that suspends must be a
-// guarded suspend point. guardx_mid_mod.gx_mid holds an owned string across a call to
-// guardx_leaf_mod.gx_spin, whose charging version holds preempt checks. gx_mid's charging version
-// is built in guardx_mid_mod's charging build, which holds guardx_leaf_mod's interface, not its
-// charging bodies: read through the callee's (absent) body, the call looked non-suspending and got
-// no `__coro_set_suspend` pair, so an actor preempted inside gx_spin sat at an unguarded suspend
-// point with the string live.
+// A call into ANOTHER module's charging version reads as one that may suspend, though the body
+// making it holds only that module's interface. The actor body a_mid calls guardx_mid_mod.gx_mid's
+// charging version, which calls guardx_leaf_mod.gx_spin's (preempt checks inside): a_mid's call is
+// a guarded suspend point, bracketed with `__actor_set_suspend`. gx_mid's charging version itself
+// holds no pair: only an actor or coroutine body has a suspend record to write (the runtime's
+// cleanup reads it through the body's own frame dtor), so a pair anywhere else wrote nothing, or,
+// with a coroutine running, another function's frame into that coroutine's record.
 import string;
 import umap;
 import testkit;
 import test_env;
 import determinism_kit;
 
-// The dump's raw text of function `name` (functions_of normalizes away the `; ...` comment that
-// names a call's target).
-function raw_body(const string dump, const string name) -> string {
-    string banner = `; ===== {name} =====`;
-    size_t start = find(dump, banner, size_t(0));
-    if (start == NPOS) { return ""; }
-    start += len(banner);
-    size_t end = find(dump, "; =====", start);
-    if (end == NPOS) { end = len(dump); }
-    return substr(dump, start, end - start);
-}
-
 function main() -> int {
-    expect_checks(4);
+    expect_checks(5);
     int fails = 0;
     PhormRun r = dump_of("actor_guard_xmod_prog.phorm",
                          [string("--flag"), string("force-recompile=1"),
@@ -36,12 +24,10 @@ function main() -> int {
                 try_get(fns, string("guardx_mid_mod.gx_mid@int$actor"), &body));
     fails += ok("it calls gx_spin's charging version",
                 contains(raw_body(r.out, "guardx_mid_mod.gx_mid@int$actor"), string("sig=gx_spin@int$actor")));
-    int guards = 0;
-    size_t at = find(body, "__coro_set_suspend", size_t(0));
-    while (at != NPOS) {
-        ++guards;
-        at = find(body, "__coro_set_suspend", at + size_t(1));
-    }
-    fails += ok(`the call is a guarded suspend point ({guards} __coro_set_suspend references)`, guards >= 2);
+    const int midGuards = count_of(body, "_set_suspend");
+    fails += ok(`gx_mid's charging version holds no set-suspend pair ({midGuards} references)`, midGuards == 0);
+    const int bodyGuards = count_of(raw_body(r.out, "a_mid"), "__actor_set_suspend");
+    fails += ok(`the actor body's call is a guarded suspend point ({bodyGuards} __actor_set_suspend references)`,
+                bodyGuards >= 2);
     return fails;
 }

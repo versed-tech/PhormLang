@@ -1288,8 +1288,7 @@ std::optional<int64_t> ConstantPropagation::foldUnary(Op op, int64_t a) const {
         // a constant-argument `bits.ilog2` differ from a runtime one, which is the
         // divergence class the width helpers next to these were extracted for.
         // `bits.phorm` lowers ilog2 / ctz / popcount through `#asm`, so foldAsmBlock
-        // is the main caller, but an IRGen-inlined TZCNT_RR on a constant folds here
-        // too.
+        // is the main caller, but a vectorizer's TZCNT_RR on a constant folds here too.
         case Op::LZCNT_RR:  return lzcnt64(static_cast<uint64_t>(a));
         case Op::TZCNT_RR:  return tzcnt64(static_cast<uint64_t>(a));
         case Op::POPCNT_RR: return popcnt64(static_cast<uint64_t>(a));

@@ -420,8 +420,11 @@ TEST_CASE("Array literal globals - constant elements are data, not init code",
         size_t initInstrs = 0;
         if (ir->initFunction)
             for (auto& b : ir->initFunction->blocks) initInstrs += b->instructions.size();
+        // Fewer instructions than BIG has elements: one store per element would be 400+. A
+        // fixed bound sat close to what inlined helpers add (a constant, not per element), and
+        // a change to the inliner's limits crossed it with the elements still data.
         INFO("__phorm_init instructions: " << initInstrs);
-        CHECK(initInstrs < 100);
+        CHECK(initInstrs < 400);
         // main builds two 400-element locals: one store per element would be 800+.
         size_t mainInstrs = 0;
         for (auto& f : ir->functions)
@@ -429,7 +432,7 @@ TEST_CASE("Array literal globals - constant elements are data, not init code",
                 for (auto& b : f->blocks) mainInstrs += b->instructions.size();
         INFO("main instructions: " << mainInstrs);
         CHECK(mainInstrs > 0);
-        CHECK(mainInstrs < 400);
+        CHECK(mainInstrs < 800);
     }
 }
 

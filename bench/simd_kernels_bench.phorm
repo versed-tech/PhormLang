@@ -2,12 +2,11 @@
 // simd_kernels_bench.phorm — kernel-vs-kernel micro-bench for the SIMD ports
 // =============================================================================
 //
-// Directly compares the C++ intrinsics (`simd_memchr` / `simd_memmem`)
-// against the Phorm `#asm` ports (`_simd_memchr` / `_simd_memmem`) on
-// IDENTICAL inputs. No regex engine, no `_scan_for_literal` wrapper --
-// just the raw kernel throughput. The port needs to at least MATCH the
-// intrinsic ; if it doesn't, the gap is in the kernel, not in the
-// engine.
+// Directly compares simd_scan's `memchr` / `memmem` (the library's, which
+// replaced the C++ intrinsics: docs/plans/simd_modules.md) against the
+// `#asm` kernels inlined below (`_simd_memchr` / `_simd_memmem`, regex_native's)
+// on IDENTICAL inputs. No regex engine, no `_scan_for_literal` wrapper --
+// just the raw kernel throughput.
 //
 // Coverage :
 //   - Buffer sizes : 64B, 4KB, 64KB, 1MB
@@ -15,24 +14,23 @@
 //   - Hit patterns : first-byte hit, mid-buffer hit, no hit
 //
 // Metric : per-call microseconds (the per-round MIN over ROUNDS measured
-// rounds, after a warm-up) and ratio (C++ / Phorm ; >1 = Phorm faster). The
-// across-round spread% is printed for the Phorm port so a ratio delta is only
+// rounds, after a warm-up) and ratio (module / #asm ; >1 = #asm faster). The
+// across-round spread% is printed for the #asm kernel so a ratio delta is only
 // believable when it exceeds the spread. Iters auto-scaled to ~10ms/round.
 //
-// Standalone : the Phorm `_simd_memchr` / `_simd_memmem` kernels are
+// Standalone : the `#asm` `_simd_memchr` / `_simd_memmem` kernels are
 // INLINED below (copied from scripts/modules/regex_native.phorm) rather
 // than imported, so this bench compiles without the regex engine and is a
 // self-contained A/B target for codegen experiments (e.g. addrmode fold
-// flags). Only `string` (interpolation / `len` / `data`) and `array`
-// (`MemchrCell[]`) are imported ; `alloc`/`free`, the C++ `simd_memchr`/
-// `simd_memmem` intrinsics, and the timer intrinsics are all built in.
+// flags).
 
 import string;
 import array;
+import simd_scan;   // memchr, memmem: the A side
+import bits;        // ctz, in the inlined kernels
 
 // =============================================================================
-// Inlined SIMD kernels (verbatim from regex_native.phorm) -- keep in sync if
-// the module versions change. `simd_bsf` is a built-in intrinsic.
+// Inlined SIMD kernels (verbatim from regex_native.phorm).
 // =============================================================================
 
 // SIMD memchr : first index of `target` in src[0..n), or `n` if absent.
@@ -144,7 +142,7 @@ function _simd_memmem_sse(u8* src, size_t n, u8* needle, size_t m) -> size_t {
                 PMOVMSKB eax, xmm0;
             }
             while (mask != 0) {
-                size_t bit = simd_bsf(mask);
+                size_t bit = ctz(mask);
                 size_t pos = i + bit;
                 if (pos > last) { break; }
                 u8* sbase = src +@ pos;
@@ -325,14 +323,23 @@ function _spread_pct(double[] xs) -> double {
     return (hi - lo) / lo * 100.0;
 }
 
-// Time `iters` calls of the memchr kernel (C++ intrinsic or Phorm port),
+// One cell's line: each side's per-call minimum, their ratio (>1 = #asm faster), the #asm
+// side's spread across rounds, and whether both computed the same sum.
+function _ab_summary(double[] module_r, double[] asm_r, size_t sink_module, size_t sink_asm) -> string {
+    const double module_us = _min_d(module_r);
+    const double asm_us = _min_d(asm_r);
+    const string ok = (sink_module == sink_asm) ? "OK" : "MISMATCH";
+    return `module={module_us} us | asm={asm_us} us (+-{_spread_pct(asm_r)}%) | ratio={module_us / asm_us}x | {ok}`;
+}
+
+// Time `iters` calls of the memchr kernel (simd_scan's or the inlined #asm one),
 // returning per-call microseconds and writing the summed result through `sink`
 // (checksum + anti-DCE).
-function _time_memchr(u8* buf, size_t n, u8 target, int iters, bool use_cpp, size_t* sink) -> double {
+function _time_memchr(u8* buf, size_t n, u8 target, int iters, bool use_module, size_t* sink) -> double {
     size_t total = 0;
     u64 t = timer_start();
-    if (use_cpp) {
-        for 0..iters : k { total = total + simd_memchr(buf, n, target); }
+    if (use_module) {
+        for 0..iters : k { total = total + memchr(buf, n, target); }
     } else {
         for 0..iters : k { total = total + _simd_memchr(buf, n, target); }
     }
@@ -341,11 +348,11 @@ function _time_memchr(u8* buf, size_t n, u8 target, int iters, bool use_cpp, siz
     return us / double(iters);
 }
 
-function _time_memmem(u8* buf, size_t n, u8* nptr, size_t m, int iters, bool use_cpp, size_t* sink) -> double {
+function _time_memmem(u8* buf, size_t n, u8* nptr, size_t m, int iters, bool use_module, size_t* sink) -> double {
     size_t total = 0;
     u64 t = timer_start();
-    if (use_cpp) {
-        for 0..iters : k { total = total + simd_memmem(buf, n, nptr, m); }
+    if (use_module) {
+        for 0..iters : k { total = total + memmem(buf, n, nptr, m); }
     } else {
         for 0..iters : k { total = total + _simd_memmem(buf, n, nptr, m); }
     }
@@ -395,24 +402,18 @@ function _run_memchr_cell(MemchrCell cell) -> void {
         buf[cell.hit_at] = cell.target;
     }
 
-    size_t sink_cpp = 0;
+    size_t sink_module = 0;
     size_t sink_asm = 0;
-    double[] cpp_r;
+    double[] module_r;
     double[] asm_r;
-    // Round 0 is the warm-up (discarded); interleave cpp/phorm each round so
+    // Round 0 is the warm-up (discarded); interleave module/#asm each round so
     // clock drift affects both equally.
     for 0..ROUNDS + 1 : r {
-        double c = _time_memchr(buf, cell.n, cell.target, cell.iters, true,  &sink_cpp);
+        double c = _time_memchr(buf, cell.n, cell.target, cell.iters, true,  &sink_module);
         double a = _time_memchr(buf, cell.n, cell.target, cell.iters, false, &sink_asm);
-        if (r > 0) { push(cpp_r, c); push(asm_r, a); }
+        if (r > 0) { push(module_r, c); push(asm_r, a); }
     }
-
-    double cpp_us = _min_d(cpp_r);
-    double asm_us = _min_d(asm_r);
-    double ratio = cpp_us / asm_us;
-    double asm_sp = _spread_pct(asm_r);
-    string ok = (sink_cpp == sink_asm) ? "OK" : "MISMATCH";
-    print(`  memchr {pad_right(cell.label, 24)} cpp={cpp_us} us | phorm={asm_us} us (+-{asm_sp}%) | ratio={ratio}x | {ok}`);
+    print(`  memchr {pad_right(cell.label, 24)} {_ab_summary(module_r, asm_r, sink_module, sink_asm)}`);
 
     free(buf);
 }
@@ -444,22 +445,16 @@ function _run_memmem_cell(MemmemCell cell) -> void {
         _place_needle(buf, cell.hit_at, nptr, m);
     }
 
-    size_t sink_cpp = 0;
+    size_t sink_module = 0;
     size_t sink_asm = 0;
-    double[] cpp_r;
+    double[] module_r;
     double[] asm_r;
     for 0..ROUNDS + 1 : r {
-        double c = _time_memmem(buf, cell.n, nptr, m, cell.iters, true,  &sink_cpp);
+        double c = _time_memmem(buf, cell.n, nptr, m, cell.iters, true,  &sink_module);
         double a = _time_memmem(buf, cell.n, nptr, m, cell.iters, false, &sink_asm);
-        if (r > 0) { push(cpp_r, c); push(asm_r, a); }
+        if (r > 0) { push(module_r, c); push(asm_r, a); }
     }
-
-    double cpp_us = _min_d(cpp_r);
-    double asm_us = _min_d(asm_r);
-    double ratio = cpp_us / asm_us;
-    double asm_sp = _spread_pct(asm_r);
-    string ok = (sink_cpp == sink_asm) ? "OK" : "MISMATCH";
-    print(`  memmem {pad_right(cell.label, 24)} m={m} cpp={cpp_us} us | phorm={asm_us} us (+-{asm_sp}%) | ratio={ratio}x | {ok}`);
+    print(`  memmem {pad_right(cell.label, 24)} m={m} {_ab_summary(module_r, asm_r, sink_module, sink_asm)}`);
 
     free(buf);
 }
@@ -471,7 +466,7 @@ function _run_memmem_cell(MemmemCell cell) -> void {
 function main() -> int {
     size_t npos = 0 - 1;
 
-    print(`-- simd_memchr kernel bench (C++ intrinsic vs Phorm #asm) --`);
+    print(`-- memchr kernel bench (simd_scan vs inlined #asm) --`);
     MemchrCell[] memchr_cells = [
         MemchrCell{"64B first-hit    ",   64,     u8('X'), 0,     500000},
         MemchrCell{"64B mid-hit      ",   64,     u8('X'), 32,    500000},
@@ -485,7 +480,7 @@ function main() -> int {
     for 0..int(len(memchr_cells)) : i { _run_memchr_cell(memchr_cells[i]); }
 
     print(``);
-    print(`-- simd_memmem kernel bench (C++ intrinsic vs Phorm #asm) --`);
+    print(`-- memmem kernel bench (simd_scan vs inlined #asm) --`);
     MemmemCell[] memmem_cells = [
         MemmemCell{"64B  m=3 mid-hit ",   64,     string("foo"),      32,   500000},
         MemmemCell{"64B  m=3 no-hit  ",   64,     string("foo"),      npos,         500000},

@@ -7,6 +7,10 @@
 import string;
 import testkit;
 
+struct Pair { int a; int b; }
+#noinline
+function poke_up(int* x) -> void { x += 1; }
+
 function main() -> int {
     int fails = 0;
     string s = "original";
@@ -29,5 +33,31 @@ function main() -> int {
     };
     fails += eq_i("a captured buffer takes the assigned bytes", g(), 9);
     fails += eq_i("the outer buffer is untouched", buf[0], 7);
+
+    // A plain capture is the closure's own copy too, and a write to it persists to the next
+    // call, as a string's does. It used to be loaded into a register at each call, and every
+    // write was lost when the call returned.
+    int n = 0;
+    double d = 0.5;
+    Pair p = Pair{1, 2};
+    int k = 10;
+    auto h = closure() -> int {
+        n += 1;
+        ++n;
+        d = d * 2.0;
+        p.a += 10;
+        poke_up(&k);
+        return n;
+    };
+    fails += eq_i("a plain capture's write persists (1st call)", h(), 2);
+    fails += eq_i("a plain capture's write persists (2nd call)", h(), 4);
+    auto hc = h;
+    fails += eq_i("a copy carries on from the state it was copied with", hc(), 6);
+    fails += eq_i("and the original separately", h(), 6);
+    fails += eq_i("the outer int is untouched", n, 0);
+    fails += eq_i("the outer struct is untouched", p.a, 1);
+    fails += eq_i("the outer int whose address the body takes is untouched", k, 10);
+    auto peek = closure() -> int { return int(d); };
+    fails += eq_i("a read-only capture sees its own copy", peek(), 0);
     return fails;
 }

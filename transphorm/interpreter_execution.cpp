@@ -13,7 +13,6 @@
 #include <transphorm/interp_memory.h>  // storeSized, shared with MEM_FILL
 #include <transphorm/registry_debug.h>
 #include <transphorm/sse_round.h>   // sseRound: the ROUND* imm8, shared with ConstProp
-#include <platphorm/runtime_simd.h>  // phorm_simd_bsf, shared with the JIT-inlined TZCNT_RR
 #include <cmath>  // llrint/llrintf (CVT*2SI round-per-MXCSR), nearbyint/floor/ceil/trunc (ROUNDSS/SD), fma/fmaf
 #include <stdexcept>  // segmentBase rejects a segment its platform does not serve
 #include <string>     // to_string: the packed FMA width diagnostic
@@ -3622,6 +3621,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // rs3 (kMaskInImm4 tells the emitter to synthesize the imm8).
     case Op::VBLENDVPS_RR: blendLanes<int32_t>(ctx.cpu, instr); break;
     case Op::VBLENDVPD_RR: blendLanes<int64_t>(ctx.cpu, instr); break;
+    case Op::VPBLENDVB_RR: blendLanes<int8_t>(ctx.cpu, instr); break;
 
                          //======================================================================
                          // Type Conversions
@@ -3714,7 +3714,8 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     }
     // The selects by a k register run masked (executeMasked): unmasked they are `rd = rs2`, and
     // merge masking keeps rs1's lanes where the mask is clear.
-    case Op::VBLENDMPD_RR: case Op::VBLENDMPS_RR: case Op::VPBLENDMQ_RR: case Op::VPBLENDMD_RR: {
+    case Op::VBLENDMPD_RR: case Op::VBLENDMPS_RR: case Op::VPBLENDMQ_RR: case Op::VPBLENDMD_RR:
+    case Op::VPBLENDMB_RR: {
         VectorReg r{};
         std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rs2)], encodedVecBytes(instr));
         ctx.cpu.vec[hwIndex(instr.rd)] = r;
@@ -4166,10 +4167,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // defined-behavior contract (BSF on 0 is undefined ; TZCNT on 0 returns
     // the operand width).
     case Op::TZCNT_RR: {
-        // `tzcnt64` is shared with const_prop's fold -- see lzcnt64's note. It is
-        // what `phorm_simd_bsf` (the runtime `simd_bsf`) returns too, so the inlined
-        // TZCNT_RR form and the out-of-line call agree, including the BMI1 zero case
-        // the simd_intrinsics tests assert.
+        // `tzcnt64` is shared with const_prop's fold -- see lzcnt64's note.
         ctx.cpu.gpr[hwIndex(instr.rd)] =
             tzcnt64(static_cast<uint64_t>(ctx.cpu.gpr[hwIndex(instr.rs1)].val));
         break;

@@ -883,7 +883,7 @@ void liveTracked(int64_t* count, int64_t* bytes) {
 }
 
 const PhormAllocTracker kAllocTracker = {
-    &trackAlloc, &trackFree, &releaseTracked, &fillFreedOn, &fillAndQuarantine, &formatSiteSymbol,
+    &allocTrackingOn, &trackAlloc, &trackFree, &releaseTracked, &fillFreedOn, &fillAndQuarantine, &formatSiteSymbol,
     &liveTracked,
 };
 

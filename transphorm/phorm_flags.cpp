@@ -172,6 +172,7 @@ Flag kFillIdiomMinElems   {"fill-idiom-min-elems",   FlagTier::Tuning,   CacheIm
 Flag kLoopIdiomMask       {"loop-idiom-mask",        FlagTier::Internal, CacheImpact::ModuleOutput, true, "turn a 16- or 32-trip loop building a bitmask of byte equalities into vector compares and a movemask"};
 Flag kLoopIdiomMaskHoist  {"loop-idiom-mask-hoist",  FlagTier::Internal, CacheImpact::ModuleOutput, true, "loop-idiom-mask places each broadcast out of every enclosing loop that runs the mask loop each iteration and keeps its byte invariant; off = the mask loop's preheader"};
 Flag kLoopIdiomMaskHoistOnly {"loop-idiom-mask-hoist-only", FlagTier::Debug, CacheImpact::ModuleOutput, "", "loop-idiom-mask-hoist applies only in functions whose name contains this text (bisection); empty = all"};
+Flag kActorKillUnwindOnly {"actor-kill-unwind-only", FlagTier::Debug, CacheImpact::ModuleOutput, "", "a kill's unwind edges go only in functions whose name contains this text (bisection); empty = all"};
 Flag kLoopIdiomMaskOnly   {"loop-idiom-mask-only",   FlagTier::Debug,    CacheImpact::ModuleOutput, "",   "loop-idiom-mask replaces only in functions whose name contains this text (bisection); empty = all"};
 Flag kPeepholeCrossBlockCmp {"peephole-cross-block-cmp", FlagTier::Internal, CacheImpact::ModuleOutput, true, "drop a compare that repeats its single predecessor's last flag-setting instruction with its inputs unchanged. Default ON"};
 Flag kSkipCse           {"skip-cse",             FlagTier::Internal, CacheImpact::ModuleOutput, false, "disable common-subexpression elimination"};
@@ -1000,7 +1001,21 @@ Flag kInlineThreshold {"inline-threshold", FlagTier::Internal, CacheImpact::Modu
 // clang at -O2 prices every site alike; OFF keeps the depth-0 refusal (a callsite outside any
 // loop expands only at cost <= 0).
 Flag kInlineStraightLine {"inline-straight-line", FlagTier::Internal, CacheImpact::ModuleOutput, false, "price a callsite outside any loop against inline-threshold too, as one inside a loop"};
-Flag kInlineAutoMaxInsns {"inline-auto-max-insns", FlagTier::Internal, CacheImpact::ModuleOutput, 0, "expand a callsite outside any loop whose price is under this many instructions (gcc's max-inline-insns-auto, 15 at -O2); 0 = only a price of zero or less"};
+// 10, not gcc's 15 (Marc, 2026-12-10; missed_optimization_review.md 3.21): it takes the small
+// accessors a call outside a loop was left to (string's len, set_len, destructor: 30-45 units),
+// string.lifecycle -16.6% and string.build -7.7%, for +5% on server_demo's cold compile; 15
+// adds little more for a larger compile cost.
+Flag kInlineAutoMaxInsns {"inline-auto-max-insns", FlagTier::Internal, CacheImpact::ModuleOutput, 10, "expand a callsite outside any loop whose price is under this many instructions (gcc's max-inline-insns-auto, 15 at -O2); 0 = only a price of zero or less"};
+Flag kInlineTransportReachable {"inline-transport-reachable", FlagTier::Internal, CacheImpact::ModuleOutput, true, "an exported hot-only body whose only obstacle is a private callee travels, the callee declared to importers (rustc's reachability)"};
+Flag kInlineHintPercent {"inline-hint-percent", FlagTier::Internal, CacheImpact::ModuleOutput, 200, "scale (percent) of the outside-loop limit for a fast-path callee, squared when the site also passes a constant (gcc's inline-heuristics-hint-percent); 100 = no hint"};
+// auto_inline_improvements.md 17: a body priced as a site outside any loop emits it, its own calls
+// outside its loops decided by that rule. OFF prices it as a loop site emits it everywhere.
+// LLVM's shouldStop: a body's price walk stops once it passes the most any site could admit, so
+// a body far over every threshold is not priced to the last statement (powf_cr: 33 ms).
+Flag kInlineCostEarlyStop {"inline-cost-early-stop", FlagTier::Internal, CacheImpact::ModuleOutput, true, "stop a body's inline price walk once it passes the most any call site could admit (LLVM's shouldStop); 0 = price every body in full"};
+Flag kInlineCostSweep {"inline-cost-sweep", FlagTier::Internal, CacheImpact::RuntimeOnly, true, "drop the inline price walk's known entries of locals nothing can reach (prices identical; 0 = keep them, the walk quadratic in its inlined calls)"};
+Flag kInlineCostTimings {"inline-cost-timings", FlagTier::Debug, CacheImpact::RuntimeOnly, false, "print each priced body's inline estimate walks: time and statements walked, loop and outside-loop"};
+Flag kInlineOutsideLoopPrice {"inline-outside-loop-price", FlagTier::Internal, CacheImpact::ModuleOutput, true, "price a callsite outside any loop with the body as such a site emits it (its own calls decided by the same rule); 0 = the loop site's price everywhere"};
 Flag kLibcallSimplify {"libcall-simplify", FlagTier::Internal, CacheImpact::ModuleOutput, true, "fold strlen of a string literal to its length, and a memcpy of a constant size to an inline copy. Default ON"};
 Flag kInlineDrops {"inline-drops", FlagTier::Internal, CacheImpact::ModuleOutput, true, "expand an inline-eligible destructor's body at each DROP site instead of calling it. Default ON"};
 Flag kInlineLifecycle {"inline-lifecycle", FlagTier::Internal, CacheImpact::ModuleOutput, true, "auto-inline constructors, and bodies that declare a local needing construction, on the same price as any other call. Default ON"};
@@ -1077,8 +1092,7 @@ Flag kReductionCheckCost   {"reduction-check-cost",   FlagTier::Tuning,   CacheI
 // PREEMPT_CHECK op just before allocation, which clobbers only the flags and expands into an
 // inline charge of the worker's budget slot with a register-preserving slow path. On by
 // default; actor-reduction-budget (35000) is calibrated for it.
-Flag kActorInlineCharge    {"actor-inline-charge",    FlagTier::Tuning,   CacheImpact::ModuleOutput, true,  "charge an actor's preemption check inline, calling out only to preempt and preserving every register"};
-// Walks the call graph from each actor entry summing worst-case frame sizes, and reports the path
+Flag kActorInlineCharge    {"actor-inline-charge",    FlagTier::Tuning,   CacheImpact::ModuleOutput, true,  "charge an actor's preemption check inline, calling out only to preempt and preserving every register"};// Walks the call graph from each actor entry summing worst-case frame sizes, and reports the path
 // when an actor can overflow its fiber stack -- the silent SEGV class you otherwise hit only on the
 // deepest input.
 //

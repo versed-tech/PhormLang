@@ -10,6 +10,7 @@
 import array;
 import string;
 import testkit;
+import bits;   // ctz
 
 const int WINDOWS = 8;
 
@@ -35,7 +36,7 @@ function mask16(u8* at, u8 a, u8 b, u8 d) -> size_t {
     for 0..WINDOWS : k {
         if (p + 16 > end) { return stopped(pos, p) + 1000; }
         size_t mask = mask16(in +@ p, a, u8(a + 1), u8(a + 2));
-        if (mask != 0) { return stopped(pos, p) + simd_bsf(mask); }
+        if (mask != 0) { return stopped(pos, p) + ctz(mask); }
         p += 16;
     }
     return stopped(pos, p);
@@ -47,7 +48,7 @@ function mask16(u8* at, u8 a, u8 b, u8 d) -> size_t {
     for 0..n : k {
         if (p + 16 > end) { return stopped(pos, p) + 1000; }
         size_t mask = mask16(in +@ p, a, u8(a + 1), u8(a + 2));
-        if (mask != 0) { return stopped(pos, p) + simd_bsf(mask); }
+        if (mask != 0) { return stopped(pos, p) + ctz(mask); }
         p += 16;
     }
     return stopped(pos, p);
@@ -60,7 +61,7 @@ function mask16(u8* at, u8 a, u8 b, u8 d) -> size_t {
     while (k < n) {
         if (p + 16 > end) { return stopped(pos, p) + 1000; }
         size_t mask = mask16(in +@ p, a, u8(a + 1), u8(a + 2));
-        if (mask != 0) { return stopped(pos, p) + simd_bsf(mask); }
+        if (mask != 0) { return stopped(pos, p) + ctz(mask); }
         p += 16;
         k += 2;
     }

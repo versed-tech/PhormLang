@@ -9,6 +9,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="actor_io_stats.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="actor_runtime.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -57,9 +60,6 @@
     <ClCompile Include="runtime_helpers.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="runtime_simd.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="runtime_io.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -73,6 +73,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="io_backend_iocp.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="idle_semaphore.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="flag_registry.cpp">
@@ -128,9 +131,6 @@
     <ClInclude Include="runtime_helpers.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="runtime_simd.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="runtime_io.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -138,6 +138,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="coroutine_runtime.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="actor_io_stats.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="actor_runtime.h">
@@ -165,6 +168,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="io_backend.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="idle_semaphore.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="image_run.h">

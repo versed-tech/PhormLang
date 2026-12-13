@@ -645,9 +645,8 @@ const InstrDesc kInstrTable[] = {
     // ---- BMI1 single-source GPR (F3 prefix + REX.W) ---------------------
     // TZCNT_RR : count trailing zeros. Pure (no flags-output dependency
     // visible to the IR — we don't model EFLAGS as a separate operand),
-    // no side effects. The IRGen path lowers `simd_bsf(w)` calls to this
-    // op so the bitmap-walk loop gets a single 1-cycle instruction
-    // instead of a 2-ns external CALL.
+    // no side effects. The vectorizers' scans emit it on a match mask, so a
+    // bitmap walk is a single 1-cycle instruction, not an external CALL.
     ROW_FASM_FW(TZCNT_RR,   false, true,  "tzcnt", BMI_RR_F3_64, rflag::ALL),
 
     // Load-fused SSE scalar-double arith with a general memory operand.
@@ -1547,6 +1546,10 @@ const InstrDesc kInstrTable[] = {
     ROW_X3_FASM_RM_MEM(VFMADD132SD_RM_MEM, true, false, "vfmadd132sd", AVX_SCALAR_3OP_RM_MEM),
     ROW_X1_FASM(VMOVDDUP_RR, false, true, "vmovddup", AVX_2OP_RR),
 
+    // The byte selects: VBLENDVPS's and VPBLENDMD's rows at byte lanes.
+    ROW_XU_FASM(VPBLENDVB_RR, false, true, "vpblendvb", AVX_BLENDV_RR, 0b111),
+    ROW_X3_FASM(VPBLENDMB_RR, false, true, "vpblendmb", EVEX_3OP_RR),
+
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc
     // rows live in the runtime extension table, not here.
@@ -1824,7 +1827,7 @@ uint8_t maskLaneBytes(Op op) {
         case Op::VBLENDMPS_RR: case Op::VPBLENDMD_RR:
             return 4;
         // Bytes (AVX-512BW).
-        case Op::VMOVDQU8_RM: case Op::VMOVDQU8_MR:
+        case Op::VMOVDQU8_RM: case Op::VMOVDQU8_MR: case Op::VPBLENDMB_RR:
             return 1;
         default:
             return 0;

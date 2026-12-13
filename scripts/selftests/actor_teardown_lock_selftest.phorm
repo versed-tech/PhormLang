@@ -1,0 +1,43 @@
+// actor_teardown_lock_selftest.phorm -- an actor's teardown runs Phorm code (its arguments'
+// destructors, its frame destructor) after its entry is erased, not under the actors_ shard lock.
+// Run under that lock, a destructor that asks about an actor in the same shard -- here the dying
+// actor itself, which is always in its own shard -- locks a mutex its own thread holds: the worker
+// deadlocks, and the program never ends. In a child, so a deadlock ends at the runner's watchdog
+// and fails the check rather than hanging the run.
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_program(const string dir) -> void {
+    must(write_text(join(dir, "tl_main.phorm"), "int g_alive_at_drop = 7;
+actor<tl_keeper>* g_self;
+struct Probe { int unused; }
+destructor Probe { g_alive_at_drop = alive(g_self) ? 1 : 0; }
+actor tl_keeper(Probe p) receives int {
+    const int done = receive();
+}
+function main() -> int {
+    Probe p;
+    actor<tl_keeper>* a = spawn(tl_keeper, move(p));
+    g_self =@ a;
+    send(a, 1);
+    if (!wait_for_actor(a, 5000)) { return 2; }
+    return g_alive_at_drop;
+}
+"));
+}
+
+function main() -> int {
+    expect_checks(1);
+    int fails = 0;
+    const string dir = scratch_dir("actor_teardown_lock");
+    write_program(dir);
+    const PhormRun r = run_phorm(["-O2", join(dir, "tl_main.phorm")]);
+    // 0: the destructor ran after the erase and found the actor gone. 1 would be a destructor that
+    // ran before the erase; 2 a wait that timed out; no exit at all is the deadlock.
+    fails += ok(`a dying actor's argument destructor asks about the actor itself and the program ends (exit {r.exitCode}, ran {r.ran}: {r.err} {r.error})`,
+                r.ran && r.exitCode == 0);
+    must(remove_all(dir));
+    return fails;
+}

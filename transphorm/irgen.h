@@ -213,6 +213,13 @@ public:
     void finishGenerate(const Program& program);
     void genOwnGlobalVars(const Program& program);
     void collectEntryExitHooks(const Program& program);
+    // This compile's own coroutine declarations into coroutineDecls_ before any is generated, so a
+    // #run's demand BFS can build one that __phorm_init calls (a global a coroutine call initializes).
+    void indexOwnCoroutineDecls(const Program& program);
+    // Pass 3's generation of an own coroutine declaration, which a #run's demand may do first.
+    void genOwnCoroutineDecl(const Node& decl);
+    // `ci`'s body was built into THIS IR (by Pass 3, or first by a #run's demand).
+    bool builtInThisIr(const CallableInfo* ci);
     void genProgramFunctions(const Program& program);
     void genPendingSpecializations();
 
@@ -920,6 +927,11 @@ public:
     // The name the next genFunction gives its function in place of the declaration's own: a
     // charging version generated from it (chargingVersion). Consumed by that genFunction.
     ISymbol mangledNameOverride_;
+    // This compile's coroutine declarations, by wrapper callable (its own indexed before Pass 2,
+    // indexOwnCoroutineDecls; the rest as generated): what a charging version is generated again
+    // from (chargingDeclaration), and what a #run's demand builds one from. Not
+    // CallableInfo::declAst, which its readers take as a FUNCTION_DECL.
+    std::unordered_map<const CallableInfo*, const Node*> coroutineDecls_;
 
     // Serve-site build-on-miss, GLUE case. The __dtor_<T>/__copy_<T> drop glue is the one cross-module
     // artifact with no pending AST and no producer -- it is a drop-elaboration (backend) product emitted
@@ -1953,10 +1965,15 @@ public:
     void emitVoidCall(const CallableInfo* callable, std::vector<VReg> args,
                       std::vector<TypeInfo::ConstPointer> argTypes,
                       int64_t scopeId);
-    void emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout);
+    // Bind each env slot's variable. `writer`: a CLOSURE's body, which runs once per call: a plain
+    // capture it writes (Node::writesParam) is bound to its slot, so the write persists to the
+    // next call. Null where the env is bound once for the body's whole life (a coroutine, an
+    // actor), whose own copy already persists.
+    void emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout, const Node* writer);
     // Open the body of a function whose param 0 is its environment (`__env`): the
-    // function context, its scope and parameters, then the captures loaded from the env.
-    void beginEnvBody(Function* func, const EnvironmentLayout& envLayout);
+    // function context, its scope and parameters, then the captures loaded from the env
+    // (`writer` as emitEnvLoadVars).
+    void beginEnvBody(Function* func, const EnvironmentLayout& envLayout, const Node* writer);
     // The environment a coroutine function's or an actor's arguments travel in: one slot per
     // parameter of fnType, in order, laid out by type alone (so a spawn site, which has no
     // parameter names, builds the layout its body binds; pass placeholder names there).
@@ -2386,6 +2403,10 @@ public:
                        std::vector<ISymbol>& labelNames, AsmBlockPayload& dst);
     void emitAsmBlockMarshal(int payloadIdx,
                              const std::vector<AsmPendingOutStore>& pendingOutIndexStores);
+    // A block of ONE pure register instruction emitted as that IR instruction, its pins
+    // replaced by the values they marshal; false (nothing emitted) when it is not one.
+    bool tryLiftSingleAsmInstruction(int payloadIdx,
+                                     const std::vector<AsmPendingOutStore>& pendingOutIndexStores);
 
     // LValue handling for assignments
     void storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPointer type, bool valueConstructed, bool rhsMayAlias,
@@ -2692,6 +2713,10 @@ public:
         // the pop: NRVO names are matched BY NAME, and the inlined body's locals are not
         // the block's however they are spelled.
         ISymbol savedBlockNrvoName;
+        // The caller's argument nodes, by the callee's parameter names (null for an expansion
+        // given evaluated arguments only): what a parameter stands for at a site inside the body.
+        const std::vector<ISymbol>* paramNames = nullptr;
+        const std::vector<const Node*>* argNodes = nullptr;
     };
     std::vector<InlineContext> inlineStack_;
     int inlineCounter_ = 0;
@@ -2787,14 +2812,23 @@ public:
     // residual call gcc keeps gets emitted. An EXPLICIT `#inline` is different
     // -- a directive asking for something impossible stays a hard error, thrown
     // in beginInlineExpansion.
-    // argAddrOfLocal[i]: argument i is a local's address (see argIsAddrOfLocal), which the
-    // price credits as gcc's SRA candidate.
-    bool canExpandInline(const CallableInfo* callable, const std::vector<bool>& argAddrOfLocal) const;
+    // What a site's arguments are, for its price. addrOfLocal[i]: argument i is a local's address
+    // (see argIsAddrOfLocal), which the price credits as gcc's SRA candidate. constant[i]: it is
+    // a compile-time constant there (siteArgConstant), the fast-path limit's second hint
+    // (InlineCostUnits::outsideLoopSmallGrowthLimit). A site that holds only registers knows
+    // neither: `unknown`.
+    struct InlineSiteArgs {
+        std::vector<bool> addrOfLocal;
+        std::vector<bool> constant;
+        static InlineSiteArgs unknown(size_t n);
+        bool anyConstant() const;
+    };
+    bool canExpandInline(const CallableInfo* callable, const InlineSiteArgs& site) const;
     // The same decision for a site at `loopDepth`, which need not be where IRGen is now: a drop
     // template is priced for the loop sites its DROPs will have.
-    bool canExpandInlineAtDepth(const CallableInfo* callable, const std::vector<bool>& argAddrOfLocal,
+    bool canExpandInlineAtDepth(const CallableInfo* callable, const InlineSiteArgs& site,
                                 size_t loopDepth) const;
-    bool canExpandInlineImpl(const CallableInfo* callable, const std::vector<bool>& argAddrOfLocal,
+    bool canExpandInlineImpl(const CallableInfo* callable, const InlineSiteArgs& site,
                              size_t loopDepth) const;
     // The self-call in `return expr` that tail recursion elimination will turn into a loop,
     // which self-inlining therefore leaves as a call; nullptr when there is none to leave.
@@ -2807,10 +2841,15 @@ public:
     // Is `arg`, bound to a parameter of `paramType`, the address of a local of the function
     // being generated: `&x`, an auto-ref'd `x`, or a by-address aggregate `x`?
     bool argIsAddrOfLocal(const Node& arg, TypeInfo::ConstPointer paramType) const;
-    std::vector<bool> argsAddrOfLocal(const CallableInfo* callable,
-                                      const std::vector<const Node*>& args) const;
+    InlineSiteArgs siteArgsOf(const CallableInfo* callable, const std::vector<const Node*>& args);
     // Expanding this callable deletes its out-of-line body (the called-once shrink).
     bool inlineExpansionShrinks(const CallableInfo* callable) const;
+    // The callable whose body holds the call being decided (the innermost expansion, else the
+    // function being generated): the called-once shrink asks whether that body is expanded elsewhere.
+    const CallableInfo* enclosingBodyCallable() const;
+    // An argument that is a compile-time constant at its site, through enclosing expansions'
+    // parameters (the `[site-const]` trace).
+    bool siteArgConstant(const Node& arg, size_t level);
     void countDuplicatedCallSites(const Node& node);
 
     // Bisection state for `inline-hot-max` (see the flag). Keyed on the CALLER so the
@@ -2871,8 +2910,9 @@ public:
     // kinds; the thin per-kind wrappers above unpack their AST node
     // and pass FunctionKind + body-name prefix ("__coro_" / "__gen_").
     // `selfCost`: the body's own size (the declaration's, set by the checker), the inliner's
-    // growth limit's base; -1 = none.
-    void genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
+    // growth limit's base; -1 = none. Returns the wrapper's callable. Under mangledNameOverride_
+    // (a charging version) the wrapper takes that name and the body its charging name.
+    const CallableInfo* genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
                                     const std::vector<ISymbol>& paramNames,
                                     const Node& body, FunctionKind bodyKind,
                                     const char* bodyPrefix, int selfCost);

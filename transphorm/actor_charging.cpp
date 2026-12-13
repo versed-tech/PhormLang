@@ -237,7 +237,10 @@ size_t retargetInertChargingCalls(Function& f, CallableRegistry& callables) {
 static bool chargeableKind(const IR& ir, const CallableRegistry& callables, const Function* f) {
     if (!f || !f->callable) return false;
     if (f->callable->kind != CallableInfo::ImplKind::FUNCTION) return false;
-    if (f->isActor() || f->isCoroutine() || f->comptimeWrapper || ir.isLifecycleFunction(f)) return false;
+    // A coroutine body is charged like any function: actor code creates its coroutines from the
+    // charging body (the charging build retargets the creating FUNC_ADDR), so what an actor iterates
+    // is preemptible and killable. Its frame destructor follows it under the charging name.
+    if (f->isActor() || f->comptimeWrapper || ir.isLifecycleFunction(f)) return false;
     return frameDtorBodyOf(*f, callables) == nullptr;
 }
 
@@ -510,6 +513,12 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
         CallableInfo* plain = f->callable;
         actorChargeTrace("[ACTOR-CHARGE] %s: renaming %s (pipelined=%d homed=%s)",
                          module.c_str(), f->name.c_str(), (int)f->isPipelined(), plain->module.c_str());
+        // Not pipelined, so no frame destructor yet: a coroutine body's is synthesized after its
+        // charging pipeline, under the charging name. One linked already is the plain body's, whose
+        // suspend ids are not this body's.
+        if (f->isCoroutine() && frameDtorOf(*f, callables))
+            throw std::logic_error(std::string("actor charging: coroutine body '") + f->name.c_str() +
+                                   "' has a frame destructor before its charging pipeline");
         CallableInfo* ci = chargingCallable(callables, plain);
         // What other units may point a call at: only what is homed here. Each user of a
         // specialization keeps its own copy.
@@ -584,6 +593,18 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
         };
         for (auto& blk : f->blocks)
             for (Instruction& in : blk->instructions) {
+                // A coroutine this charging code creates runs the charging body. (Renamed above, the
+                // plain callable holds no body now: the charging one says it is a coroutine.)
+                if (in.op == OpRegistry::FUNC_ADDR && in.callTarget) {
+                    auto it = chargingOf.find(in.callTarget);
+                    const Function* body = it != chargingOf.end() ? linkedFunction(it->second) : nullptr;
+                    if (body && body->isCoroutine()) {
+                        actorChargeTrace("[ACTOR-RETARGET] charging-build %s in fn=%s@%p coroutine %s -> $actor",
+                                         module.c_str(), f->name.c_str(), (void*)f, in.callTarget->mangledName.c_str());
+                        retargetCall(in, it->second);
+                    }
+                    continue;
+                }
                 if (in.op != OpRegistry::CALL || !in.callTarget) continue;
                 const char* why = "";
                 const CallableInfo* callee = in.callTarget;

@@ -44,9 +44,13 @@ export function<T> _grow(ThinArray<T> arr, size_t min_cap) -> void {
     if (new_cap < min_cap) { new_cap = min_cap; }
     if (new_cap < 4) { new_cap = 4; }
     const size_t sz = len(arr);
-    u8* old_block = null;
-    if (arr.ptr !=@ null) { old_block =@ u8*(arr.ptr) -@ 16; }
-    u8* new_block = realloc(old_block, 16 + new_cap * sizeof<T>());
+    const size_t bytes = 16 + new_cap * sizeof<T>();
+    // A first block is a plain allocation: realloc of null is one, through a wrapper and two
+    // more calls (phorm_realloc -> heapGrow -> reallocAnywhere), on every string's first heap
+    // buffer. The zero fill below covers the new block either way.
+    u8* new_block = null;
+    if (arr.ptr ==@ null) { new_block =@ malloc(bytes); }
+    else { new_block =@ realloc(u8*(arr.ptr) -@ 16, bytes); }
     memset(new_block +@ (16 + cur_cap * sizeof<T>()), 0, (new_cap - cur_cap) * sizeof<T>());
     *size_t*(new_block) = new_cap;
     *size_t*(new_block +@ 8) = sz;

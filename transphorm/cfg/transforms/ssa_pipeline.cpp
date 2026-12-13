@@ -13,6 +13,7 @@
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/actor_runtime.h>  // actorReductionBudget -- the hoist's soundness bound
+#include <platphorm/tls_runtime.h>   // PHORM_PREEMPT_FRAMES: a check's kill test
 
 #include <transphorm/actor_charging.h>   // isChargingName: the ReductionCost trace names a $actor body
 #include <transphorm/cfg_pass_timer.h>
@@ -71,6 +72,7 @@
 #include <transphorm/cfg/transforms/induction_rebase.h>
 #include <transphorm/cfg/transforms/integrated_alloc.h>  // IntegratedSpillColor
 #include <transphorm/cfg/transforms/jump_thread.h>             // threadCorrelatedMerges
+#include <transphorm/cfg/transforms/kill_unwind.h>   // a frame owning nothing: its checks' late edges
 #include <transphorm/cfg/transforms/latch_iv_sink.h>
 #include <transphorm/cfg/transforms/licm.h>              // relocated mid-level block (PHORM_MIDLEVEL_SSA)
 #include <transphorm/cfg/transforms/live_range_split.h>
@@ -90,6 +92,7 @@
 #include <transphorm/cfg/transforms/narrow_iv_recurrence.h>
 #include <transphorm/cfg/transforms/parallel_accumulators.h>
 #include <transphorm/cfg/transforms/reassociate.h>       // post-unroll add-chain reassociation
+#include <transphorm/cfg/transforms/reduction_checks.h>
 #include <transphorm/cfg/transforms/register_names_check.h>
 #include <transphorm/cfg/transforms/remat.h>
 #include <transphorm/cfg/transforms/scan_loop_split.h>   // splitScanLoops
@@ -2765,10 +2768,101 @@ void amMatchIndex(VReg v, int scale, AddrMode& am, const SsaDefUse& du,
 static constexpr int64_t kFlatReductionCostSeed = 100;
 
 // The set-suspend bracket drop elaboration placed around the suspend call at instrs[i] in an
-// actor body: `__actor_set_suspend(N >= 0, frame)` the last call before it and (-1, frame) the
-// first after (insertSetSuspendCalls). A pass that moves, drops or folds a preemption check
+// actor body: `__actor_set_suspend(N >= 0, frame)` the last call before it and (R, frame) the
+// first after, R its resume checkpoint, or -1 in a body without crash checkpoints
+// (insertSetSuspendCalls). Folded, the op's cold path restores the id from before the check
+// (phorm_actor_preempt_cold), which covers the same slots as R: a check defines nothing. A pass that moves, drops or folds a preemption check
 // carries its bracket with it -- left behind, a bracket costs two calls a turn and the check
 // suspends with no id recorded. `constantOf(r, &v)` answers a register's constant def.
+// The kill test drop elaboration placed after the check at instrs[i] (insertUnwindEdges): past the
+// check's set-suspend bracket and NOPs, `ACTOR_SLOT_LOAD r, PHORM_PREEMPT_FRAMES`, then `CMP_RI r, 0`
+// or `TEST_RR r, r`, then the `JNE` to the unwind block. found() false when the check has none.
+struct KillTest {
+    size_t load = SIZE_MAX;
+    size_t test = SIZE_MAX;
+    size_t jne = SIZE_MAX;
+    bool found() const { return load != SIZE_MAX; }
+};
+static KillTest killTestAfter(const std::vector<Instruction>& instrs, size_t i, const CallableInfo* setSuspend) {
+    KillTest k;
+    size_t at = i + 1;
+    while (at < instrs.size() && (instrs[at].op == OpRegistry::NOP ||
+                                  (instrs[at].op == OpRegistry::CALL && setSuspend &&
+                                   instrs[at].callTarget == setSuspend) ||
+                                  instrs[at].op == Op::MOV_RI || instrs[at].op == Op::LEA_R))
+        ++at;
+    if (at + 2 >= instrs.size()) return k;
+    const Instruction& load = instrs[at];
+    if (load.op != OpRegistry::ACTOR_SLOT_LOAD || load.imm != PHORM_PREEMPT_FRAMES) return k;
+    const Instruction& test = instrs[at + 1];
+    const bool tests = (test.op == Op::CMP_RI && test.rs1 == load.rd && test.imm == 0) ||
+                       (test.op == Op::TEST_RR && test.rs1 == load.rd && test.rs2 == load.rd);
+    if (!tests || instrs[at + 2].op != Op::X86_JNE) return k;
+    k.load = at;
+    k.test = at + 1;
+    k.jne = at + 2;
+    return k;
+}
+// The check at instrs[i] no longer suspends where it stands (ReductionCost hoisted it out of its
+// bounded loop, or retired it as an unroller's clone): its kill test goes, and with it the unwind
+// edge -- the loop ends within the quantum, and the next edge the actor reaches takes the kill.
+// True if there was one (the block's edges changed).
+static bool dropKillTestAfter(std::vector<Instruction>& instrs, size_t i, const CallableInfo* setSuspend) {
+    const KillTest k = killTestAfter(instrs, i, setSuspend);
+    if (!k.found()) return false;
+    for (size_t at : {k.load, k.test, k.jne}) instrs[at] = Instr::nop();
+    return true;
+}
+
+// actor-kill-unwind for the checks drop elaboration left to ReductionCost -- every check of a frame
+// owning nothing, and those of an owning frame at loop heads where nothing owned can be live
+// (insertCalleeChargeChecks' `allowAt`): each one left after the hoists and the clones' retirement
+// that has no kill test yet gets its unwind edge here, after unrolling and vectorizing, all to one
+// landing that only returns -- there is nothing to drop there. A result needing cleanup comes back
+// as a value the caller can drop (killUnwindReturnValue; an NRVO object zeroed at entry, unless
+// drop elaboration's edges already did). True if an edge was placed (edges rebuilt, phis realigned).
+static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo* checkPreempt,
+                               const CallableInfo* setSuspend, const TypeRegistry& types) {
+    Function* fn = cfg.function;
+    if (!checkPreempt || !killUnwindsIn(*fn)) return false;
+    auto needsEdge = [&](const std::vector<Instruction>& ins, size_t i) {
+        return ins[i].op == OpRegistry::CALL && ins[i].callTarget == checkPreempt &&
+               !killTestAfter(ins, i, setSuspend).found();
+    };
+    bool any = false;
+    for (auto& b : cfg.blocks)
+        if (b->irBlock)
+            for (size_t i = 0; i < b->irBlock->instructions.size(); ++i) any = any || needsEdge(b->irBlock->instructions, i);
+    if (!any) return false;
+    const std::vector<Instruction> epilogue = killUnwindEpilogue(cfg);
+    if (epilogue.empty()) return false;
+    std::vector<PhiArgsByPred> phiCaps = cfgSnapshotPhis(cfg);
+    const NewCfgBlock landing = cfgMakeBlock(cfg, "kill.unwind");
+    landing.ir->instructions = killUnwindReturnValue(*fn, types, minter);
+    landing.ir->instructions.insert(landing.ir->instructions.end(), epilogue.begin(), epilogue.end());
+    int made = 0;
+    for (size_t b = 0; b < cfg.blocks.size(); ++b) {
+        CFGBlock* cb = cfg.blocks[b].get();
+        if (cb == landing.cfgb || !cb->irBlock) continue;
+        auto& ins = cb->irBlock->instructions;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            if (!needsEdge(ins, i)) continue;
+            const NewCfgBlock cont = cfgMakeBlock(cfg, "kill.cont");
+            cont.ir->instructions.assign(ins.begin() + static_cast<long>(i) + 1, ins.end());
+            ins.resize(i + 1);
+            appendKillTest(*cb->irBlock, minter, landing.ir, cont.ir);
+            cfgRekeyPhiPred(phiCaps, cb, cont.cfgb);
+            ++made;
+            break;   // the rest of the block is in `cont`, visited in its turn
+        }
+    }
+    if (!fn->killEdgesPlaced) killUnwindZeroNrvoAtEntry(cfg, types, minter);
+    cfg.rebuildEdges();
+    cfgRealignPhis(phiCaps, [](CFGBlock*) { return true; });
+    actorChargeTrace("[KILL-UNWIND] fn=%s late edges=%d", fn->name.c_str(), made);
+    return true;
+}
+
 struct SuspendBracket {
     size_t pre = SIZE_MAX;
     size_t post = SIZE_MAX;
@@ -2789,7 +2883,7 @@ SuspendBracket suspendBracketAt(const std::vector<Instruction>& instrs, size_t i
     while (post + 1 < instrs.size() && instrs[post + 1].op != OpRegistry::CALL) ++post;
     int64_t preId = -1, postId = 0;
     if (pre > 0 && post + 1 < instrs.size() && sets(instrs[pre - 1], &preId) && preId >= 0 &&
-        sets(instrs[post + 1], &postId) && postId == -1) {
+        sets(instrs[post + 1], &postId) && postId != preId) {
         b.pre = pre - 1;
         b.post = post + 1;
         b.id = static_cast<int32_t>(preId);
@@ -2797,21 +2891,12 @@ SuspendBracket suspendBracketAt(const std::vector<Instruction>& instrs, size_t i
     return b;
 }
 
-static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
+bool insertCalleeChargeChecks(CFG& cfg, AnalysisManager& am, VRegMinter& minter,
+                              const std::function<bool(const CFGBlock*)>& allowAt) {
     Function* fn = cfg.function;
-    // Actor bodies carry checks from IRGen; actor-REACHABLE functions carry
-    // none and need them inserted here.
     if (!fn || !fn->isActorCode()) return false;
     am.getResult<LoopAnalysis>(cfg);
-    auto sev = am.getResult<ScalarEvolutionAnalysis>(cfg);
-
     bool changed = false;
-
-    // ONE minter for this pass, seeded once. It sits out here rather than inside the
-    // per-header loop below so a single scan serves every mint, and so the pass has
-    // exactly one name source (vreg_minter.h).
-    VRegMinter minter(cfg);
-
     // A function an actor merely CALLS carries no checks from IRGen, which
     // is per-function and runs before any call graph exists. Insert one at each
     // loop head here, where reachability IS known.
@@ -2821,20 +2906,6 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
     // marking, so `actorReachable` stays false and this does nothing -- exactly
     // the property the strip design could not provide.
     const CallableInfo* checkPreempt = am.getCallableRegistry().builtins().check_preempt;
-    // IRGen's checks in an actor body carry drop elaboration's set-suspend bracket.
-    const CallableInfo* setSuspend = fn->isActor() ? am.getCallableRegistry().builtins().actor_set_suspend : nullptr;
-    auto constantOf = [&](VReg r, int64_t* v) {
-        for (auto& b : cfg.blocks) {
-            if (!b->irBlock) continue;
-            for (const Instruction& in : b->irBlock->instructions) {
-                if (InstrAccess::getDef(in) != r) continue;
-                if (in.op != Op::MOV_RI) return false;
-                *v = in.imm;
-                return true;
-            }
-        }
-        return false;
-    };
     TypeInfo::ConstPointer i32Ty = am.getCallableRegistry().types().builtins().t_i32;
     static const int reductionCheckCost = kReductionCheckCost.asInt();
     // `mov cost ; call __check_preempt(cost)` at `at` in `bb`.
@@ -2868,12 +2939,13 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
             // Loop HEADERS only, and only if one is not already present
             // (a re-run of this pass must not stack a second charge).
             if (!blk->loop || blk->loop->header != blk.get()) continue;
+            if (!allowAt(blk.get())) continue;
             ++loopHeaders;
             if (hasCheck(*blk->irBlock)) {
                 ++headersChecked;
                 continue;
             }
-            // The loop below stamps the real body cost over the seed.
+            // stampReductionCosts stamps the real body cost over the seed.
             ++loopInserted;
             insertCheck(*blk->irBlock, cfgAfterPhis(*blk->irBlock), kFlatReductionCostSeed);
         }
@@ -2889,8 +2961,8 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
                       : hasCheck(*cfg.entry->irBlock)              ? "skip: entry already checked"
                                                                    : "inserted";
     }
-    if (chargesEntryInPlace(*fn) && checkPreempt && cfg.entry &&
-        cfg.entry->irBlock && !cfg.entry->loop && !hasCheck(*cfg.entry->irBlock)) {
+    if (chargesEntryInPlace(*fn) && checkPreempt && cfg.entry && cfg.entry->irBlock && !cfg.entry->loop &&
+        !hasCheck(*cfg.entry->irBlock) && allowAt(cfg.entry)) {
         int cost = blocksBodyCost(cfg.blocks, reductionCheckCost);
         if (cost < 1) cost = 1;
         CFG_DEBUG_PRINT("ReductionCost", "%s: on a call cycle, entry charge %d\n",
@@ -2908,6 +2980,39 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
                    ci ? ci->module.c_str() : "?", ci ? (int)ci->instantiation : -1,
                    ci ? (int)ci->synthesized : -1);
     }
+    return changed;
+}
+
+static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
+    Function* fn = cfg.function;
+    // Actor bodies carry checks from IRGen; actor-REACHABLE functions carry
+    // none and need them inserted here.
+    if (!fn || !fn->isActorCode()) return false;
+    am.getResult<LoopAnalysis>(cfg);
+    auto sev = am.getResult<ScalarEvolutionAnalysis>(cfg);
+
+    // ONE minter for this pass, seeded once. It sits out here rather than inside the
+    // per-header loop below so a single scan serves every mint, and so the pass has
+    // exactly one name source (vreg_minter.h).
+    VRegMinter minter(cfg);
+    bool changed = insertCalleeChargeChecks(cfg, am, minter, [](const CFGBlock*) { return true; });
+
+    const CallableInfo* checkPreempt = am.getCallableRegistry().builtins().check_preempt;
+    // IRGen's checks in an actor body carry drop elaboration's set-suspend bracket.
+    const CallableInfo* setSuspend = fn->isActor() ? am.getCallableRegistry().builtins().actor_set_suspend : nullptr;
+    auto constantOf = [&](VReg r, int64_t* v) {
+        for (auto& b : cfg.blocks) {
+            if (!b->irBlock) continue;
+            for (const Instruction& in : b->irBlock->instructions) {
+                if (InstrAccess::getDef(in) != r) continue;
+                if (in.op != Op::MOV_RI) return false;
+                *v = in.imm;
+                return true;
+            }
+        }
+        return false;
+    };
+    static const int reductionCheckCost = kReductionCheckCost.asInt();
     // One charge per loop. IRGen emits a single check per loop head, but the
     // unroller CLONES the body, so an unrolled loop arrives here with U copies.
     // Keeping them all would charge U * (whole unrolled body) per iteration --
@@ -2932,6 +3037,8 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
     };
 
     std::unordered_set<const LoopInfo*> charged;
+    // A retired or hoisted check's kill edge went with it (dropKillTestAfter): edges to rebuild.
+    bool killEdgesDropped = false;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         // A check outside any loop cannot be charged a body cost. IRGen only
@@ -2960,6 +3067,7 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
             // 'callArg'" out of RegRewrite. A def left dead is harmless --
             // DCE collects it and the allocator gives it no live range --
             // whereas a def left missing is fatal.
+            killEdgesDropped |= dropKillTestAfter(instrs, i, setSuspend);
             in = Instr::nop();
             changed = true;
         }
@@ -3065,6 +3173,7 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
                 // dead MOV_RI's `rd` and demanded a colour for a vreg with no
                 // live range ("uncolored virtual register ... in operand 'rd'").
                 // Instr::nop() is what the neighbouring CSE pass uses.
+                killEdgesDropped |= dropKillTestAfter(instrs, i, setSuspend);
                 call = Instr::nop();
                 changed = true;
                 continue;
@@ -3078,6 +3187,12 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
             ++i;   // past the mov, onto the check
             changed = true;
         }
+    }
+    if (killEdgesDropped) cfg.rebuildEdges();
+    const bool lateEdges = placeLateKillEdges(cfg, minter, checkPreempt, setSuspend, am.getCallableRegistry().types());
+    if (killEdgesDropped || lateEdges) {
+        am.invalidate(ChangeKind::Cfg);
+        changed = true;
     }
     if (actorChargeTraceOn() && !fn->isActor() && checkPreempt) {
         int surviving = 0;
@@ -3154,6 +3269,14 @@ static bool inlineChargeChecks(CFG& cfg, AnalysisManager& am) {
             check.imm = InstrAccess::packPreemptCheck(static_cast<int32_t>(cost), br.id);
             in = check;
             changed = true;
+            // Its kill test folds into it: the JNE after it reads the flags the check leaves (NE
+            // only when the actor was killed), which lower_preempt_check sets on its cold path
+            // alone -- the hot path pays nothing for the unwind edge.
+            const KillTest k = killTestAfter(instrs, i, setSuspend);
+            if (k.found()) {
+                instrs[k.load] = Instr::nop();
+                instrs[k.test] = Instr::nop();
+            }
         }
     }
     if (argRegs.empty()) return changed;

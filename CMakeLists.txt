@@ -185,6 +185,14 @@ target_compile_definitions(platphorm PRIVATE PHORM_TRACK_ALLOCS PHORM_ALLOC_TRAC
 # keeps only what it reaches of each runtime member it pulls in: the ELF counterpart of the MSVC
 # build's /Gy + /OPT:REF (aot_runtime_slicing.md). An archive member is otherwise linked whole.
 target_compile_options(platphorm PRIVATE -ffunction-sections -fdata-sections)
+# TLS descriptors for the runtime's thread-locals (g_currentActorState, g_currentCoro, the
+# worker's t_* state, read on every message). -fPIC makes each access a __tls_get_addr call that
+# the executable's link relaxes to a %fs load, but the code around it still saves the caller-saved
+# registers that call would clobber. A descriptor call preserves them all, relaxes the same way,
+# and stays correct in a shared library (where initial-exec would not: the block is ~64 KB).
+if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_compile_options(platphorm PRIVATE -mtls-dialect=gnu2)
+endif()
 # -pthread rather than whatever library check passes first: clang linking MinGW statically
 # links winpthreads only when asked this way.
 set(THREADS_PREFER_PTHREAD_FLAG ON)

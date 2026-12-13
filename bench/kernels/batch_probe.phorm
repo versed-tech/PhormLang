@@ -65,7 +65,7 @@ function _batch_verify(u8* src, size_t cand, u8* needle, size_t m, int mode) -> 
 function _batch_take(u8* src, size_t cur, size_t mask, u8* needle, size_t m, int mode,
                      u64* out_hits, size_t* count) -> size_t {
     while (mask != 0) {
-        size_t cand = cur + simd_bsf(mask);
+        size_t cand = cur + ctz(mask);
         if (_batch_verify(src, cand, needle, m, mode)) {
             out_hits[*count] = cand;
             *count += 1;

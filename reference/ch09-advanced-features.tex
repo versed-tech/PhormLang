@@ -476,6 +476,24 @@ coroutine fibonacci() -> int {
 }
 \end{lstlisting}
 
+\subsection{Ending a Coroutine}
+
+A coroutine ends when its body runs to the end, or at a bare \texttt{return;}. The type after
+\texttt{->} is what the coroutine \emph{yields}, not a return type, so there is no value to return:
+the next resume after the end reports \texttt{Done}. What the body owned is dropped as at any
+function's return.
+
+\begin{lstlisting}
+coroutine upTo(int n, int stop) -> int {
+    int i = 0;
+    while (i < n) {
+        if (i == stop) { return; }   // ends early: the caller sees Done
+        yield i;
+        ++i;
+    }
+}
+\end{lstlisting}
+
 \subsection{Creating and Resuming Coroutines}
 
 Use function call syntax to create a coroutine instance, and \texttt{resume()}
@@ -802,6 +820,122 @@ Each level of the recursion is a live coroutine with its own fiber stack,
 so a depth-\texttt{D} traversal holds \texttt{D} stacks and each yielded
 value passes through \texttt{D} context switches. For flat producers,
 prefer a closure or the iterator protocol, which need neither.
+
+\section{When to Use a Coroutine}
+\label{sec:coroutine-when}
+
+A coroutine is worth its cost in one situation: when \emph{where the code is} is the state. A
+closure (Section~\ref{sec:closures}) or an iterator starts from its first line on every call, so
+whatever it must remember between calls, including which loop it is in and which step comes next,
+has to be written down as data and decoded again on the next call. A coroutine stops at
+\texttt{yield} and continues from that line, with its loops, locals and recursive calls still in
+place. Where the state is a few numbers, the two are equally clear and the closure is much cheaper;
+where the state is a position in nested loops, a recursion or a sequence of steps, the coroutine is
+the shorter and the more obviously correct program.
+
+\subsection{Position as State}
+
+A producer over nested loops keeps both counters in its loops:
+
+\begin{lstlisting}
+struct Cell { int row; int col; }
+
+coroutine cells(int rows, int cols) -> Cell {
+    for 0..rows : r {
+        for 0..cols : c {
+            if ((r + c) % 2 == 0) { yield Cell{r, c}; }
+        }
+    }
+}
+
+for cells(2, 3) : c { print(`({c.row},{c.col})`); }   // (0,0)(0,2)(1,1)
+\end{lstlisting}
+
+As an iterator, the same producer holds \texttt{row} and \texttt{col} as fields, advances them by
+hand with the carry from one row to the next, and repeats the skip test at each step. The tree walk
+above is the stronger case: without a coroutine it needs an explicit stack of nodes and a record of
+which side of each node has been visited, which is exactly what the coroutine's own call stack
+holds.
+
+A sequence of steps is the third shape. A client's login exchange, driven by the caller one message
+at a time (\texttt{receives} gives it the server's replies):
+
+\begin{lstlisting}
+coroutine login(string user, string pass) -> string receives string {
+    yield `HELLO {user}`;
+    string reply = recv();
+    if (reply != "OK") { yield "QUIT"; return; }
+    yield `AUTH {pass}`;
+    reply = recv();
+    yield reply == "OK" ? "READY" : "QUIT";
+}
+
+auto c = login("ana", "secret");
+string first = resume(c).Value;     // "HELLO ana"
+send(c, "OK");
+string second = resume(c).Value;    // "AUTH secret"
+\end{lstlisting}
+
+The same exchange without a coroutine is a state machine: an enum naming each step, a struct
+carrying it, and a switch that re-enters at the right case:
+
+\begin{lstlisting}
+enum LoginStep { Hello, Auth, Finish, Over };
+struct Login { LoginStep step; string user; string pass; }
+
+function login_next(Login* l, string reply) -> string {
+    switch (l.step) {
+        case LoginStep::Hello:
+            l.step = LoginStep::Auth;
+            return `HELLO {l.user}`;
+        case LoginStep::Auth:
+            if (reply != "OK") { l.step = LoginStep::Over; return "QUIT"; }
+            l.step = LoginStep::Finish;
+            return `AUTH {l.pass}`;
+        case LoginStep::Finish:
+            l.step = LoginStep::Over;
+            return reply == "OK" ? "READY" : "QUIT";
+        case LoginStep::Over:
+            return "";
+    }
+    return "";
+}
+\end{lstlisting}
+
+Both produce the same messages. In the coroutine the order of the exchange is the order of the
+code; in the state machine it is spread over the cases, and a new step means a new enum value and a
+new case in the right place.
+
+\subsection{What a Resume Costs}
+
+Phorm's coroutines are \emph{stackful}: each has a fiber stack of its own, and every resume and
+every yield switches between that stack and the caller's. A resume and yield together cost a few
+tens of nanoseconds (about 45\,ns measured on a laptop core at 1.8\,GHz, a generator loop of three
+million iterations), where a call to a closure is one indirect call and a plain loop's step a few
+instructions. The cost is per resume, so what matters is how much work each resume does:
+
+\begin{itemize}
+    \item \textbf{Coarse-grained use is cheap}: one resume per animation frame, per network
+          message, per protocol step or per parsed record, each of which does far more than 45\,ns
+          of work.
+    \item \textbf{Fine-grained use is not}: a coroutine yielding each element of a tight loop over
+          small values (numbers, bytes, the nodes of a large tree) spends most of its time
+          switching. There, write the loop, or an iterator.
+\end{itemize}
+
+Languages whose generators compile to a state machine (Rust's iterators, C++ where the optimiser
+sees through the code) avoid the switch but cannot keep a recursion's stack; a stackful coroutine
+can, which is what makes the tree walk above possible as written.
+
+\subsection{Coroutines Inside Actors}
+
+Code a coroutine runs for an actor is actor code: the actor's preemption checks reach it, so a
+long-running coroutine body does not starve the actor's worker, and a \texttt{kill} lands in it and
+unwinds it with the actor. Its I/O parks the actor as the actor's own I/O does. This holds for a
+coroutine the actor creates, in its body or in a function it calls. A coroutine created elsewhere
+(by \texttt{main}, or a global's initializer) runs its plain body wherever it is resumed: an actor
+resuming one cannot be preempted or killed while its code runs, as during a long foreign call.
+Create the coroutine inside the actor that iterates it.
 
 \section{Actors}
 \label{sec:actors}

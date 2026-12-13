@@ -382,6 +382,24 @@ void printCriticalPath(const std::vector<compile_timing::JobRecord>& recs, uint6
                         " wall %s ms\n",
                 fmtMs(pathBusy + pathGap).c_str(), fmtMs(pathBusy).c_str(), fmtMs(pathGap).c_str(),
                 fmtMs(mainSelf).c_str(), fmtMs(wall).c_str());
+        // The front ends on the chain, and the inline price's share of them (BodyPhase::
+        // InlineDecide, credited per job): what shortening the price could take off the wall.
+        uint64_t feBusy = 0, feTc = 0, feInline = 0;
+        size_t feJobs = 0;
+        for (size_t idx : chain) {
+            const auto& r = recs[idx];
+            if (r.kind != JobKind::FrontEnd) continue;
+            ++feJobs;
+            feBusy += r.durNs();
+            feTc += r.typeCheckNs;
+            feInline += r.inlineDecideNs;
+        }
+        uint64_t mainInline = 0;
+        for (const auto& r : recs) if (r.kind == JobKind::Main) mainInline += r.inlineDecideNs;
+        fprintf(stderr, "  critical chain front ends: %zu jobs, %s ms (typecheck %s, inlineDecide %s) ;"
+                        " Main inlineDecide %s ms\n",
+                feJobs, fmtMs(feBusy).c_str(), fmtMs(feTc).c_str(), fmtMs(feInline).c_str(),
+                fmtMs(mainInline).c_str());
     }
 }
 
@@ -621,11 +639,14 @@ void printFrontEndBreakdowns(uint64_t feParse, uint64_t feTc, uint64_t feIr, uin
         if (bd.overloadNs || bd.inlineDecideNs || bd.selfCostNs) {
             const uint64_t named = bd.overloadNs + bd.inlineDecideNs + bd.selfCostNs;
             uint64_t other = tc.bodyNs > named ? tc.bodyNs - named : 0;
-            char bnote[128];
+            char bnote[256];
             snprintf(bnote, sizeof(bnote),
-                     "[visits: checkExpr=%llu checkStmt=%llu lookup=%llu]",
+                     "[visits: checkExpr=%llu checkStmt=%llu lookup=%llu; inline price: walks=%llu "
+                     "in-place=%llu stmts=%llu (in place %llu, dry run %llu)]",
                      (unsigned long long)bc.checkExpr, (unsigned long long)bc.checkStmt,
-                     (unsigned long long)bc.lookup);
+                     (unsigned long long)bc.lookup, (unsigned long long)bc.inlineWalk,
+                     (unsigned long long)bc.inlineInPlace, (unsigned long long)bc.inlineStmt,
+                     (unsigned long long)bc.inlineStmtInPlace, (unsigned long long)bc.inlineStmtDry);
             printMsGrid(stderr, 4, "body breakdown",
                         {{"overload", bd.overloadNs}, {"inlineDecide", bd.inlineDecideNs},
                          {"selfCost", bd.selfCostNs}, {"other", other}}, 120, bnote);
@@ -2145,11 +2166,15 @@ std::vector<uint8_t> Runtime::publishModuleInterface(ModuleCompileState& st) {
 // runs, as for a program (Runtime::run). The parser loads nothing itself, so without this the first
 // name the preamble resolves -- `PLATFORM` in a `#from #if` -- finds no imported interface for the
 // modules it can see. Read in text mode, as compileModuleFrontEnd reads it.
-static void precompileModuleImports(Runtime& rt, const std::filesystem::path& source) {
+static std::string moduleSourceText(const std::filesystem::path& source) {
     std::string text;
     if (!readWholeFile(source, /*textMode=*/true, text))
         throw std::runtime_error("cannot open module source " + source.string());
-    rt.precompileImports(text);
+    return text;
+}
+
+static void precompileModuleImports(Runtime& rt, const std::filesystem::path& source) {
+    rt.precompileImports(moduleSourceText(source));
 }
 
 bool compileModuleFile(const std::filesystem::path& source, const std::filesystem::path& pmod,
@@ -2478,7 +2503,12 @@ std::unique_ptr<Runtime> Runtime::chargingFrontEnd(ISymbol module, const std::fi
     crt->sourcePath = std::filesystem::absolute(source);
     crt->chargingBuild = true;
     crt->addModuleSearchPath(crt->sourcePath.parent_path());
-    precompileModuleImports(*crt, crt->sourcePath);
+    // Its imports from the store, NOT compiled: the program's compile has published every one of
+    // them (charging is demanded at the program link). A compile here would be a compile inside a
+    // pool job, and charging builds run concurrently: two such compiles rebuilding one import each
+    // birthed its Runtime, and the second birth destroyed the first's mid-front-end (a gate crash in
+    // CallableRegistry::comptimeIntrinsics_). parallel_compile_two_tier.md: nested compiles stay serial.
+    crt->importPublishedClosure(moduleSourceText(crt->sourcePath), crt->sourcePath);
     if (!crt->runFrontEnd(pmod, level))
         throw std::runtime_error(std::string("actor charging: module '") + module.c_str() +
                                  "' failed to compile for its charging build (see diagnostics above)");

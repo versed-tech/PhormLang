@@ -73,7 +73,7 @@ void IRGen::genActorFunctionDecl(const Node& decl) {
     // platform convention ever classifies an actor's parameters (genSpawnExpr builds the env
     // over the same layout). The env owns them; the body borrows.
     func->params.push_back({ISYM("__env"), types_.builtins().t_byte_ptr});
-    beginEnvBody(func.get(), paramEnvLayout(ad.paramNames, ad.type));
+    beginEnvBody(func.get(), paramEnvLayout(ad.paramNames, ad.type), nullptr);   // runs once
     // Its own size starts the inliner's growth tally (beginEnvBody reset it to "no size", which
     // the limit reads as "no limit").
     startSuspendableGrowthTally(ad.name, ad.selfCost);
@@ -2123,9 +2123,14 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
                 worklist.push_back(linked);
             return;
         }
-        // Need an AST to genFunction it.
-        if (!info->declAst) return;
-        genFunction(*info->declAst, info->module);
+        // Need an AST to genFunction it -- or, for one of this compile's coroutines, its declaration.
+        if (info->declAst) {
+            genFunction(*info->declAst, info->module);
+        } else if (auto coro = coroutineDecls_.find(info); coro != coroutineDecls_.end() && info->module == moduleName_) {
+            genOwnCoroutineDecl(*coro->second);
+        } else {
+            return;
+        }
         if (Function* linked = linkedFunction(info); linked && seen.insert(linked).second)
             worklist.push_back(linked);
     };

@@ -1246,11 +1246,14 @@ export function watch_wait(Watcher* w, int timeout_ms) -> FsResult<Array<FileEve
     }
 
     int n = _io_park_wait(w.ov, timeout_ms);
+    // However the wait ended, the watch's read is no longer in flight: a timeout cancels it
+    // and waits for its completion (a change that beat the deadline is returned, not dropped),
+    // and a failure completed it. The next wait arms again.
+    w.armed = false;
     if (n == IO_PARK_TIMEOUT) { return FsResult<Array<FileEvent>>::ok(empty); }
     if (n < 0) {
         return FsResult<Array<FileEvent>>::error(string("watch_wait failed: ") + io_park_failure(n));
     }
-    w.armed = false;
     FileEvent[] out = _fs_parse_records(w, n);
     _fs_arm(w);
     return FsResult<Array<FileEvent>>::ok(out);

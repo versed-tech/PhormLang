@@ -349,11 +349,8 @@ enum class Op {
     // BMI1/SSE4.2 single-source GPR ops with F3 prefix : rd = op(rs1).
     //   F3 [REX.W] 0F BC /r  -- tzcnt rd, rs1  (count trailing zeros)
     // 64-bit only (size=8 implicit). rd is purely a destination ; rs1 is
-    // a pure source. Inlined replacement for `simd_bsf` intrinsic calls
-    // at IRGen time so the bitmap-walk hot loop (simdjson stage 1) gets
-    // a single ~1-cycle instruction instead of a 2-ns C function call.
-    // Defined as TZCNT (not BSF) so the `rd=64 on rs1==0` contract that
-    // phorm_simd_bsf documents is preserved by the inlined form.
+    // a pure source. TZCNT (not BSF): rs1 == 0 gives rd = 64, the operand width,
+    // where BSF leaves rd undefined.
     TZCNT_RR,           // tzcnt rd, rs1
 
     // =========================================================================
@@ -1520,6 +1517,11 @@ enum class Op {
     // xmm. Appended at the end so only NUM_OPS shifts.
     VFMADD132SD_RM_MEM, // vfmadd132sd xmm, xmm, [rs2 + rs3*scale + disp] ; rd.low = rd.low*mem + rs1.low
     VMOVDDUP_RR,       // vmovddup xmm, xmm ; both lanes = rs1's low double, the upper half zeroed
+
+    // Byte selects for the loop vectorizer's byte lanes (a select of byte lane data): AVX2's
+    // blend on each byte's top bit (VBLENDVPS's Is4 form), and AVX-512BW's on a k register.
+    VPBLENDVB_RR,      // vpblendvb ymm, ymm, ymm, ymm ; rs2's byte where rs3's byte is negative, else rs1's
+    VPBLENDMB_RR,      // vpblendmb zd{k}, zs1, zs2
 
     // =========================================================================
     // Sentinel

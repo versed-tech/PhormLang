@@ -12,3 +12,13 @@
 #else
 #define PHORM_NOINLINE __attribute__((noinline))
 #endif
+
+// PHORM_ALWAYS_INLINE, the opposite: a helper that must become part of its caller's frame. Used
+// where the frame count itself costs: each frame a fiber returns through after a switch is a
+// return the CPU mispredicts, its return-address predictions having been made on the other stack.
+// A caller that absorbs a switch this way must itself read no thread_local (the rule above).
+#if defined(_MSC_VER)
+#define PHORM_ALWAYS_INLINE __forceinline
+#else
+#define PHORM_ALWAYS_INLINE inline __attribute__((always_inline))
+#endif

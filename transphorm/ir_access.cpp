@@ -376,7 +376,8 @@ bool InstrAccess::isMergeMasked(const Instruction& instr) {
     // A select by a k register reads rs1 as an operand of its own (EVEX.vvvv) and writes every
     // lane: nothing of rd's is kept, so it is a plain three-operand op.
     const bool select = instr.op == Op::VBLENDMPD_RR || instr.op == Op::VBLENDMPS_RR ||
-                        instr.op == Op::VPBLENDMQ_RR || instr.op == Op::VPBLENDMD_RR;
+                        instr.op == Op::VPBLENDMQ_RR || instr.op == Op::VPBLENDMD_RR ||
+                        instr.op == Op::VPBLENDMB_RR;
     // Nor a gather: its mask is its own operand (the lanes it loads), and a lane it leaves keeps
     // whatever rd held, as an AVX2 gather's does (no rs1 to pass through).
     return instr.mask != NO_REG && !(instr.evexBits & kEvexZeroing) && !isMemStore(instr.op) && !select &&

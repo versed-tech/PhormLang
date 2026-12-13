@@ -88,6 +88,8 @@ Flag kLoopVecWideGroupIndex{"loop-vectorize-wide-group-index", FlagTier::Interna
                             "a find-first group's window k takes its widened index as window 0's plus k*VF at 64 bits"};
 Flag kLoopVecMaskedTail{"loop-vectorize-masked-tail", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                         "a 512-bit map or reduction runs the elements its vector loop leaves (and a trip shorter than one vector iteration) as masked vector iterations, GCC's masked epilogue, not the scalar loop; =0 keeps the scalar loop"};
+Flag kLoopVecFullTail{"loop-vectorize-full-tail", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                      "where no masked tail runs, a map of several parts runs the whole vectors its vector loop leaves one part at a time before the scalar loop (a 98-byte to_lower: three 32-byte vectors, not one 64-byte step and 34 scalar bytes); =0 sends them all to the scalar loop"};
 Flag kLoopVecScalarFirst{"loop-vectorize-scalar-first", FlagTier::Tuning, CacheImpact::ModuleOutput, 16,
                          "a sentinel search (no trip count: a strlen) runs up to this many iterations as a scalar loop before its vector loop's windows, so a short one never pays for them; 0 goes straight to the windows"};
 
@@ -149,7 +151,9 @@ static VecElem elemOf(Op op) {
 // VPMULLQ). An arithmetic right shift of i64 (`sraq`: AVX2 has no VPSRAQ) is the logical shift
 // with the sign mask (VPCMPGTQ against zero) shifted into the vacated top bits. A rotate by an
 // immediate (`rot`: AVX2 has no packed rotate) is the two shifts' OR, `packed` the left one.
-// Byte lanes (`bytes` 1) are compare and copy only: a compare is their one op.
+// Byte lanes (`bytes` 1) take the compares and the ops whose result's low byte reads only its
+// operands' low bytes and that x86 has for bytes: add, sub and the bit logic (no byte multiply
+// or shift). Such an op computes the byte at any width; its bits above the byte are no lane's.
 struct IntLaneForm {
     enum class Src { Rs1, Rs2, Imm, Const };
     Op packed = OpRegistry::NOP;
@@ -162,10 +166,17 @@ struct IntLaneForm {
 
 static bool intLaneFormOf(const Instruction& in, uint8_t bytes, IntLaneForm& f) {
     using S = IntLaneForm::Src;
-    if (bytes == 1 && in.op != Op::CMP_RR && in.op != Op::CMP_RI) return false;
+    if (bytes == 1) switch (in.op) {
+        case Op::ADD_RR: case Op::ADD_RI: case Op::SUB_RR: case Op::SUB_RI:
+        case Op::AND_RR: case Op::AND_RI: case Op::OR_RR: case Op::OR_RI: case Op::XOR_RR: case Op::XOR_RI:
+        case Op::NEG_R: case Op::NOT_R: case Op::INC_R: case Op::DEC_R:
+        case Op::CMP_RR: case Op::CMP_RI:
+            break;
+        default: return false;
+    }
     const bool w4 = bytes == 4;
-    const Op add = w4 ? Op::VPADDD_RR : Op::VPADDQ_RR;
-    const Op sub = w4 ? Op::VPSUBD_RR : Op::VPSUBQ_RR;
+    const Op add = bytes == 1 ? Op::VPADDB_RR : w4 ? Op::VPADDD_RR : Op::VPADDQ_RR;
+    const Op sub = bytes == 1 ? Op::VPSUBB_RR : w4 ? Op::VPSUBD_RR : Op::VPSUBQ_RR;
     auto form = [&](Op packed, S a, S b, int64_t k) {
         f = {packed, a, b, k, false, false, false};
         return true;
@@ -844,11 +855,14 @@ struct VecPlan {
     // offset` at 64 bits (WidenRun::emitWideIvExt; gcc's split_constant_offset under -fwrapv,
     // proven from the range), so no narrow index sum reaches the unroller.
     std::unordered_map<const Instruction*, int64_t> wideIvExt;
-    // Byte lanes (`intBytes` 1, compare and copy only): whether the loads sign-extend, and
-    // each invariant a byte compare reads at a wider `width`. The compare matches the byte
-    // compare only while the invariant is in the byte's range; VC0 sends any other value to
-    // the scalar loop.
+    // Byte lanes (`intBytes` 1: compares, copies, selects and the byte arithmetic whose low byte
+    // reads only its operands' low bytes): whether the loads sign-extend; each compare at a
+    // wider width, with whether its bytes are sign-extended there (`byteCmpSx`); and each
+    // invariant such a compare reads (byteGuards). The compare matches the byte compare only
+    // while the invariant is in the extended byte's range; VC0 sends any other value to the
+    // scalar loop.
     bool byteSigned = false;
+    std::unordered_map<const Instruction*, bool> byteCmpSx;
     // Loads of an element narrower than the lanes, which extend into them as they load
     // (extendingLoadOf): the bytes of an int or i64 loop, the ints of an i64 one.
     std::unordered_set<const Instruction*> extLoads;
@@ -926,6 +940,7 @@ struct VecPlan {
     struct ByteGuard {
         VReg reg;
         uint8_t width;
+        bool sx;   // the compare's bytes are sign-extended (its range [-128, 127], else [0, 255])
     };
     std::vector<ByteGuard> byteGuards;
     AffineIV iv;
@@ -2510,8 +2525,11 @@ static Op extendingLoadOf(uint8_t from, uint8_t lane, bool sx) {
 // A `movx` of lane data that changes nothing: its operand, through copies, is a load that
 // already made that extension of the same low bytes. IRGen widens an operand to the width
 // it compares or computes at, after the load did.
+// At byte lanes any extension of a byte is: a lane is the byte, and how the scalar register
+// extends it matters only to a compare at a wider width (byteLaneExtension).
 static bool isIdentityExtension(const VecPlan& p, const Instruction& in, const DefInstrMap& defIns) {
     if (in.op != Op::MOVX_RR || !p.intData.count(in.rs1)) return false;
+    if (p.intBytes == 1) return in.extendSourceBytes() == 1;
     const bool sx = in.hasFlag(FLAG_SIGNED);
     const Instruction* d = defInstrOf(defIns, in.rs1);
     for (int hops = 0; d && hops < 8 &&
@@ -2581,11 +2599,26 @@ static bool mulHiOf(const Instruction& imul, const std::vector<const Instruction
     return true;
 }
 
+// How byte lane value `v`'s scalar register extends its byte, through copies: 1 sign-extended (a
+// `movsx` load or re-extension), 0 zero-extended, -1 neither (byte arithmetic, whose bits above
+// the byte no lane holds).
+static int byteLaneExtension(VReg v, const DefInstrMap& defIns) {
+    const Instruction* d = defInstrOf(defIns, v);
+    for (int hops = 0; d && hops < 8 && (d->op == Op::MOV_RR || d->op == Op::COPY); ++hops)
+        d = defInstrOf(defIns, d->rs1);
+    if (!d) return -1;
+    if ((d->op == Op::MOVX_RR && d->extendSourceBytes() == 1) || (d->op == Op::MOVX_RM && d->size == 1))
+        return d->hasFlag(FLAG_SIGNED) ? 1 : 0;
+    return -1;
+}
+
 // A compare reading byte lane data, at the compare's width w. At w 1 it is the byte compare.
-// Wider, each lane is its byte extended (`p.byteSigned`), and the compare orders as a byte
+// Wider, each lane operand is its byte extended one way (byteLaneExtension: a value byte
+// arithmetic computed has no extension, so it declines), and the compare orders as a byte
 // compare -- unsigned for zero-extended bytes, as the Jcc says for sign-extended ones
-// (byteLaneMask) -- while each other operand lies in the extended byte's range: a constant
-// checked here, an invariant at VC0 (a ByteGuard), so it must be defined before the loop.
+// (laneMask, by VecPlan::byteCmpSx) -- while each other operand lies in the extended byte's
+// range: a constant checked here, an invariant at VC0 (a ByteGuard), so it must be defined
+// before the loop.
 static void planByteCompare(VecPlan& p, const Instruction& in, const LoopInfo* L, const DefBlockMap& defBlk,
                             const DefInstrMap& defIns, std::vector<std::string>& declines) {
     const uint8_t w = in.size;
@@ -2594,14 +2627,31 @@ static void planByteCompare(VecPlan& p, const Instruction& in, const LoopInfo* L
         return;
     }
     if (w == 1) return;
+    int ext = -2;
+    for (VReg r : {in.rs1, in.op == Op::CMP_RR ? in.rs2 : NO_REG}) {
+        if (r == NO_REG || !p.intData.count(r)) continue;
+        const int e = byteLaneExtension(r, defIns);
+        if (e < 0) {
+            declines.push_back("a byte compared wider than the byte, of a value with no extension (" +
+                               renderInstr(in) + ")");
+            return;
+        }
+        if (ext >= 0 && e != ext) {
+            declines.push_back("a compare of bytes extended both ways (" + renderInstr(in) + ")");
+            return;
+        }
+        ext = e;
+    }
+    const bool sx = ext == 1;
+    p.byteCmpSx[&in] = sx;
     // `v` as the compare reads it: sign-extended from w for sign-extended bytes, else unsigned.
     auto inRange = [&](int64_t v) {
         if (w < 8) {
             const int sh = 64 - 8 * w;
-            v = p.byteSigned ? (static_cast<int64_t>(static_cast<uint64_t>(v) << sh) >> sh)
-                             : static_cast<int64_t>((static_cast<uint64_t>(v) << sh) >> sh);
+            v = sx ? (static_cast<int64_t>(static_cast<uint64_t>(v) << sh) >> sh)
+                   : static_cast<int64_t>((static_cast<uint64_t>(v) << sh) >> sh);
         }
-        return p.byteSigned ? v >= -128 && v <= 127 : v >= 0 && v <= 255;
+        return sx ? v >= -128 && v <= 127 : v >= 0 && v <= 255;
     };
     auto rangeDecline = [&]() {
         declines.push_back("a byte compared with a constant outside the byte's range (" + renderInstr(in) + ")");
@@ -2619,9 +2669,9 @@ static void planByteCompare(VecPlan& p, const Instruction& in, const LoopInfo* L
             continue;
         }
         const bool have = std::any_of(p.byteGuards.begin(), p.byteGuards.end(), [&](const VecPlan::ByteGuard& g) {
-            return g.reg == r && g.width == w;
+            return g.reg == r && g.width == w && g.sx == sx;
         });
-        if (!have) p.byteGuards.push_back({r, w});
+        if (!have) p.byteGuards.push_back({r, w, sx});
     }
 }
 
@@ -3224,10 +3274,11 @@ bool FlatMapRun::repeatsOperand(VReg ra, VReg rb, size_t r, size_t m) {
     return pa != pos.end() && pb != pos.end() && pa->second == pb->second;
 }
 
-// An immediate a class's members may differ in: an integer lane op's operand.
+// An immediate a class's members may differ in: an integer lane op's operand. Not at byte
+// lanes: a per-lane operand vector is a blend by dwords (blendByLane).
 bool FlatMapRun::immOperand(const Instruction& a) {
     IntLaneForm f;
-    return p.intLanes && intLaneFormOf(a, p.intBytes, f) && f.packed != OpRegistry::NOP && !f.shift &&
+    return p.intLanes && p.intBytes != 1 && intLaneFormOf(a, p.intBytes, f) && f.packed != OpRegistry::NOP && !f.shift &&
            (f.a == IntLaneForm::Src::Imm || f.b == IntLaneForm::Src::Imm);
 }
 
@@ -3316,7 +3367,8 @@ bool FlatMapRun::findMixed() {
                             record(VecPlan::MapSlot::Imm, [](const Instruction& x) { return VecPlan::MapValue{NO_REG, x.imm}; });
             if (!(m1 || m2 || mi)) continue;
             IntLaneForm f;
-            const bool packed = p.intLanes ? intLaneFormOf(a, p.intBytes, f) && f.packed != OpRegistry::NOP && !f.shift
+            const bool packed = p.intLanes ? p.intBytes != 1 && intLaneFormOf(a, p.intBytes, f) &&
+                                                 f.packed != OpRegistry::NOP && !f.shift
                                            : !isCopy(a) && packedOf(a.op) != OpRegistry::NOP && a.rs3 == NO_REG;
             if (!packed || ((m1 || m2) && a.rs1 == a.rs2)) {
                 why = "members that differ in an operand of " + renderInstr(a) + " (no packed op takes it per lane)";
@@ -4328,7 +4380,7 @@ void PlanRun::chooseLaneType() {
     // (extendingLoadOf), giving its readers the value the scalar `movzx` / `movsx` /
     // `movsxd` made. An `int` loads as `movsxd` (MOVX_RM of 4 bytes) into an i32 lane all
     // the same: the lane validation below admits only 4-byte readers of it. Bytes alone make
-    // byte lanes, which only compare and copy (planned below).
+    // byte lanes, which compare, copy, select and do byte arithmetic (planned below).
     // A loop that converts between float and double, or holds both, is an f64 loop whose
     // floats are half-width lanes (halfF32): four a vector iteration, as its doubles are. Its
     // float data must be unit-stride streams or a pair store group (each lane's two floats one
@@ -5074,20 +5126,27 @@ void PlanRun::checkLaneReaders() {
         if (widenSumOf(p, inp) >= 0) continue;   // a widening sum's extension or update
         if (readsFlags) {
             LaneCond c;
-            if (p.intBytes == 1)
-                declines.push_back("a select on byte lanes (" + renderInstr(in) + "; byte lanes compare and copy)");
-            else if (!src)
+            if (!src)
                 declines.push_back("a select of lane data on flags the loop moves (" + renderInstr(in) + ")");
             else if (!laneFlagSource(*src, p.intBytes) || !laneCondOf(in.op, laneFlagsOf(src->op), c))
                 declines.push_back("a flag reader with no integer lane form (" + renderInstr(in) + " after " +
                                    renderInstr(*src) + ")");
             else if (!laneOperand(in.rs1) || !laneOperand(in.rs2))
                 declines.push_back("a select of a value the loop moves (" + renderInstr(in) + ")");
+            // Byte arithmetic's flags are the byte's only at the byte's width.
+            else if (p.intBytes == 1 && laneFlagsOf(src->op) != LaneFlags::Cmp && src->size != 1)
+                declines.push_back("a select on the flags of byte arithmetic wider than the byte (" +
+                                   renderInstr(in) + " after " + renderInstr(*src) + ")");
             continue;
         }
         // A LEA computes, not addresses: `base + index * scale + disp` lane for lane
-        // (x * 3 is `lea [x + x*2]`), at any width the lanes' fits in.
-        if (in.op == Op::LEA_R && p.intBytes != 1) {
+        // (x * 3 is `lea [x + x*2]`), at any width the lanes' fits in; not bytes' (no byte shift
+        // scales the index).
+        if (in.op == Op::LEA_R) {
+            if (p.intBytes == 1) {
+                declines.push_back("byte lane data read by an op with no byte lane form (" + renderInstr(in) + ")");
+                continue;
+            }
             const MemOperand mo = memOperand(in);
             const RegAddr* ra = std::get_if<RegAddr>(&mo);
             if (ra && (in.size == 0 || in.size >= p.intBytes) && (ra->base == NO_REG || laneOperand(ra->base)) &&
@@ -5110,11 +5169,10 @@ void PlanRun::checkLaneReaders() {
         IntLaneForm f;
         if (p.intBytes == 1) {
             if (intLaneFormOf(in, 1, f) && laneSources(in, f)) {
-                planByteCompare(p, in, L, defBlk, defIns, declines);
+                if (f.packed == OpRegistry::NOP) planByteCompare(p, in, L, defBlk, defIns, declines);
                 continue;
             }
-            declines.push_back("byte lane data read by an op other than a compare or a copy (" +
-                               renderInstr(in) + ")");
+            declines.push_back("byte lane data read by an op with no byte lane form (" + renderInstr(in) + ")");
             continue;
         }
         if (intLaneFormOf(in, p.intBytes, f) && in.size == p.intBytes && laneSources(in, f)) continue;
@@ -6768,6 +6826,18 @@ struct WidenRun {
     // (snapshotTail), else VP's zero-trip test enters the scalar loop.
     bool tailPlanned = false;
     bool maskedTail = false;
+    // ---- the full-vector tail (loop-vectorize-full-tail) ----
+    // Where no masked tail runs (AVX2, or masked tails off), a map of several parts leaves up to
+    // VF * parts - 1 elements: as many whole vectors of them as there are run one part at a time
+    // (LLVM's epilogue vectorization at the main loop's VF without its parts) -- TC asks whether a
+    // whole vector is left, each TBs[j] runs one unmasked -- and fewer than VF go on to the scalar
+    // loop, which resumes where the tail stopped (`tailResume`, VM's first phi). A map's parts
+    // admit no sum, arm or carried value (choosePartCount), so the copy needs no mask or merge.
+    // `fullTailPlanned`: this is the tail the plan takes; `fullTail`: the body was snapshotted.
+    bool fullTailPlanned = false;
+    bool fullTail = false;
+    VReg tailResume = NO_REG;
+    bool anyTail() const { return maskedTail || fullTail; }
     BasicBlock* TX = nullptr;          // VB's own exit: the IV and sums in loop-closed phis,
                                        // the form the unroller interleaving VB takes them in
     BasicBlock* TC = nullptr;
@@ -6855,6 +6925,7 @@ struct WidenRun {
         bool bConst = false;       // a compare's b is the constant `bImm` (its immediate)
         int64_t bImm = 0;
         const Instruction* fpCmp = nullptr;   // Fp: the compare, whose operands each mask reads
+        bool byteSx = false;       // a byte compare at a wider width: its bytes sign-extended (byteCmpSx)
     };
     LaneFlagState flags{LaneFlags::Cmp, NO_REG, NO_REG, 0};
     std::map<LaneMask, VReg> masks;
@@ -7093,14 +7164,17 @@ struct WidenRun {
     void emitLaneCall(const Instruction* inp);
     void finishBody();
     bool tailEligible() const;
+    bool fullTailEligible() const;
     void foldMaskedAdds();
     void snapshotTail();
     void emitTail();
+    void emitFullTail();
+    VReg tailCheckIv();
     // The blocks entering the scalar loop at its start: the checks, and VP when a planned tail
     // was given up (its zero-trip test enters it then).
     std::vector<BasicBlock*> startEdges() const {
         std::vector<BasicBlock*> s(vcs.begin(), vcs.end());
-        if (tailPlanned && !maskedTail) s.push_back(VP);
+        if (tailPlanned && !anyTail()) s.push_back(VP);
         return s;
     }
     // VB's body again for another vector at `base + k * VF` (the window groups' copies, a
@@ -7250,6 +7324,7 @@ void WidenRun::makeBlocks() {
         wrapHi = p.early.wrapSigned ? (int64_t(1) << (bits - 1)) - 1 : (int64_t(1) << bits) - 1;
     }
     tailPlanned = tailEligible();
+    if (!tailPlanned && fullTailEligible()) tailPlanned = fullTailPlanned = true;
 }
 
 // `v` elements as bytes (VPMOVMSKB's bits), or bytes as elements (`down`), into `out`.
@@ -7515,11 +7590,11 @@ void WidenRun::emitRangeChecks() {
             ext.rd = exp.mint();
             ext.rs1 = v;
             ext.size = g.width;
-            if (p.byteSigned) ext.setFlag(FLAG_SIGNED);
+            if (g.sx) ext.setFlag(FLAG_SIGNED);
             B->instructions.push_back(ext);
             v = ext.rd;
         }
-        if (p.byteSigned) {
+        if (g.sx) {
             const VReg t = exp.mint();
             B->instructions.push_back(Instr::add_ri(t, v, 128));
             v = t;
@@ -8252,7 +8327,7 @@ VReg WidenRun::laneMask(LaneMask m) {
     // A byte compared wider (planByteCompare): zero-extended bytes order unsigned
     // whatever the Jcc; sign-extended ones keep the Jcc's order, since sign extension
     // keeps both the signed and the unsigned order of the bytes.
-    if (laneBytes == 1 && !p.byteSigned && flags.width > 1) {
+    if (laneBytes == 1 && !flags.byteSx && flags.width > 1) {
         if (m == LaneMask::Gt) m = LaneMask::UGt;
         else if (m == LaneMask::Lt) m = LaneMask::ULt;
     }
@@ -8377,13 +8452,15 @@ Instruction WidenRun::laneSelect(const Instruction& in) {
         return vop(Op::VPABSD_RR, exp.mintVector(W), flags.b, NO_REG, W);
     const VReg m = condMask(c);
     if (kMasks()) return kBlend(x, y, m);
-    return Instr::vblendv_rr(laneBytes == 4 ? Op::VBLENDVPS_RR : Op::VBLENDVPD_RR, exp.mintVector(W), x, y, m, W);
+    const Op blend = laneBytes == 1 ? Op::VPBLENDVB_RR : laneBytes == 4 ? Op::VBLENDVPS_RR : Op::VBLENDVPD_RR;
+    return Instr::vblendv_rr(blend, exp.mintVector(W), x, y, m, W);
 }
 
 // `set`'s lanes where k mask `k` holds, `unset`'s elsewhere: VBLENDM by the lanes' width (as
 // VBLENDV's PS / PD, the integer forms for an integer loop).
 Instruction WidenRun::kBlend(VReg unset, VReg set, VReg k) {
-    const Op op = laneBytes == 8 ? (p.intLanes ? Op::VPBLENDMQ_RR : Op::VBLENDMPD_RR)
+    const Op op = laneBytes == 1 ? Op::VPBLENDMB_RR
+                : laneBytes == 8 ? (p.intLanes ? Op::VPBLENDMQ_RR : Op::VBLENDMPD_RR)
                                  : (p.intLanes ? Op::VPBLENDMD_RR : Op::VBLENDMPS_RR);
     return kBlendAt(op, W, unset, set, k);
 }
@@ -10343,6 +10420,7 @@ void WidenRun::emitIntLaneForm(const Instruction* inp, int chunk, VReg d, bool s
                 flags.bConst = true;
                 flags.bImm = f.b == IntLaneForm::Src::Imm ? in.imm : f.k;
             }
+            if (auto sx = p.byteCmpSx.find(inp); sx != p.byteCmpSx.end()) flags.byteSx = sx->second;
         } else {
             const VReg nb = in.op == Op::NEG_R ? vectorOf(in.rs1) : NO_REG;
             flags = dq ? LaneFlagState{k, shiftedUp(r), shiftedUp(nb), flagBytes} : LaneFlagState{k, r, nb, flagBytes};
@@ -10944,6 +11022,17 @@ bool WidenRun::tailEligible() const {
     return true;
 }
 
+// A map of several parts with no masked tail. choosePartCount gave parts only to a straight-line
+// body carrying nothing but the IV; the rest is what the masked tail asks for the same reasons.
+bool WidenRun::fullTailEligible() const {
+    static const bool on = kLoopVecFullTail.asBool();
+    if (!on || p.parts <= 1) return false;
+    if (p.descending || iv.step != 1 || e4 || sentinel || p.grouped || !p.laneCalls.empty()) return false;
+    if (!p.inductions.empty() || !p.ivLanes.empty() || !p.reductions.empty()) return false;
+    if (!p.interleaves.empty() || p.flatU != 0 || p.mapG != 0 || p.pairF64) return false;
+    return true;
+}
+
 // The one-part body (VB past its phis, before the parts are interleaved) for the tail, and the
 // emitted shape it needs: every memory access a whole-vector move (VMOVUPD / VMOVUPS / VMOVDQU,
 // which mask by lane), each sum's update one maskable op reading its accumulator. Anything else
@@ -11006,6 +11095,23 @@ void WidenRun::foldMaskedAdds() {
 
 void WidenRun::snapshotTail() {
     if (!tailPlanned) return;
+    if (fullTailPlanned) {
+        // One block (a map's parts: choosePartCount), its IV phi first and only.
+        const InstrVec& body = VH->instructions;
+        if (VT != VH || body.empty() || body[0].op != OpRegistry::PHI || !p.reductions.empty())
+            throw std::logic_error("widenLoop: a full tail's map is not one block opening with its IV phi");
+        for (size_t i = 1; i < body.size(); ++i)
+            if (body[i].op == OpRegistry::PHI) throw std::logic_error("widenLoop: a full tail's map has a second phi");
+        tailBlocks.assign(1, InstrVec(body.begin() + 1, body.end()));
+        fullTail = true;
+        tend = exp.mintLike(iv.ivPhiResult);
+        TX = cfgMakeBlock(cfg, "vec.exit").ir;
+        TC = cfgMakeBlock(cfg, "vec.tail.check").ir;
+        for (int j = 0; j + 1 < p.parts; ++j) TBs.push_back(cfgMakeBlock(cfg, "vec.tail").ir);
+        CFG_DEBUG_PRINT("LoopVec", "  %s: a full-vector tail of %zu instruction(s), up to %d vector(s)\n",
+                        blockId(iv.header).c_str(), tailBlocks[0].size(), p.parts - 1);
+        return;
+    }
     const InstrVec& b = VH->instructions;
     const size_t nPhi = 1 + p.reductions.size();
     auto giveUp = [&](const std::string& why) {
@@ -11070,6 +11176,7 @@ void WidenRun::snapshotTail() {
 // TBs[j]: one masked vector iteration at tiv + j*VF, the lanes [tiv + j*VF, tend) of its VF;
 // then, while elements are left, the next.
 void WidenRun::emitTail() {
+    if (fullTail) return emitFullTail();
     if (!maskedTail) return;
     // TX: VB's sums as they leave it, then TC. Not the IV: leaving VB it is `vend` (VP's), and
     // the unroller interleaving VB takes no exit phi of a value it does not carry.
@@ -11086,14 +11193,7 @@ void WidenRun::emitTail() {
     tx.push_back(Instr::jmp(TC));
 
     InstrVec& tc = TC->instructions;
-    const VReg tcIv = exp.mintLike(iv.ivPhiResult);
-    {
-        Instruction phi = ivPhi;
-        phi.rd = tcIv;
-        phi.callArgs.clear();
-        tc.push_back(phi);
-        addPhiFixup(fixups, TC, 0, "loopvec-tail-iv", {{VP, iv.ivInit}, {TX, vend}});
-    }
+    const VReg tcIv = tailCheckIv();
     for (size_t ri = 0; ri < p.reductions.size(); ++ri) {
         Instruction phi = Instr::phi(exp.mintVector(W), {});
         phi.size = W;
@@ -11205,6 +11305,64 @@ void WidenRun::emitTail() {
         end.push_back(Instr::jmp(VM));
         base = next;
     }
+}
+
+// TC's first instruction, for either tail: the IV the tail starts at, `init` when no vector
+// iteration ran (VP's zero-trip edge), `vend` after the vector loop (TX).
+VReg WidenRun::tailCheckIv() {
+    if (!TC->instructions.empty()) throw std::logic_error("widenLoop: TC is not empty before its IV phi");
+    Instruction phi = ivPhi;
+    phi.rd = exp.mintLike(iv.ivPhiResult);
+    phi.callArgs.clear();
+    TC->instructions.push_back(phi);
+    addPhiFixup(fixups, TC, 0, "loopvec-tail-iv", {{VP, iv.ivInit}, {TX, vend}});
+    return phi.rd;
+}
+
+// TX: VB's exit, then TC. TC: tiv = phi(VP: init, TX: vend); a whole vector left -> TBs[0], else
+// VM. TBs[j]: the map's one-part body at `base`, then the next while a whole vector is left. VM
+// opens with where the tail stopped: TC's tiv, or the IV past each TBs[j]'s vector.
+void WidenRun::emitFullTail() {
+    TX->instructions.push_back(Instr::jmp(TC));
+    // A whole vector left at `at`: tend - at >= VF, unsigned (no counter passes tend).
+    auto wholeVectorLeft = [&](InstrVec& out, VReg at, BasicBlock* yes) {
+        const VReg left = exp.mint();
+        out.push_back(withSize(Instr::sub_rr(left, tend, at), ivSize));
+        out.push_back(withSize(Instr::cmp_ri(left, p.vf), ivSize));
+        out.push_back(Instr::jae(yes));
+        out.push_back(Instr::jmp(VM));
+    };
+    InstrVec& tc = TC->instructions;
+    const VReg tcIv = tailCheckIv();
+    wholeVectorLeft(tc, tcIv, TBs[0]);
+    std::unordered_set<VReg> bodyDefs;
+    for (const Instruction& in : tailBlocks[0])
+        if (const VReg d = InstrAccess::getDef(in); d != NO_REG) bodyDefs.insert(d);
+    std::vector<std::pair<BasicBlock*, VReg>> resumeEdges{{TC, tcIv}};
+    VReg base = tcIv;
+    for (size_t j = 0; j < TBs.size(); ++j) {
+        std::unordered_map<VReg, VReg> R;
+        R[viv] = base;
+        InstrVec& tb = TBs[j]->instructions;
+        for (const Instruction& in : tailBlocks[0]) {
+            for (const VReg u : {in.rs1, in.rs2, in.rs3, in.mask})
+                if (u != NO_REG && bodyDefs.count(u) && !R.count(u))
+                    throw std::logic_error("widenLoop: the full tail copies a read before its def: " + renderInstr(in));
+            tb.push_back(cloneForPart(in, R));
+        }
+        const VReg next = exp.mintLike(iv.ivPhiResult);
+        tb.push_back(withSize(Instr::add_ri(next, base, p.vf), ivSize));
+        resumeEdges.push_back({TBs[j], next});
+        if (j + 1 == TBs.size()) tb.push_back(Instr::jmp(VM));
+        else wholeVectorLeft(tb, next, TBs[j + 1]);
+        base = next;
+    }
+    if (!VM->instructions.empty()) throw std::logic_error("widenLoop: VM is not empty before the full tail's resume phi");
+    Instruction phi = ivPhi;
+    phi.rd = tailResume = exp.mintLike(iv.ivPhiResult);
+    phi.callArgs.clear();
+    VM->instructions.push_back(phi);
+    addPhiFixup(fixups, VM, 0, "loopvec-full-tail-resume", std::move(resumeEdges));
 }
 
 VReg WidenRun::partIv(InstrVec& out, VReg base, int k) {
@@ -11352,7 +11510,7 @@ void WidenRun::emitLatch() {
         VB->instructions.push_back(withSize(Instr::cmp_rr(vnext, vend), p.latchCmp->size));
         if (p.descending) VB->instructions.push_back(iv.cmpSigned ? Instr::jg(VH) : Instr::ja(VH));
         else VB->instructions.push_back(iv.cmpSigned ? Instr::jl(VH) : Instr::jb(VH));
-        VB->instructions.push_back(Instr::jmp(maskedTail ? TX : VM));
+        VB->instructions.push_back(Instr::jmp(anyTail() ? TX : VM));
     } else {
         // VB: the window's exit lanes as mask bits (VPMOVMSKB: an element's every byte; a k
         // mask's KMOVQ: a bit a lane), any set -> EXC. VL: the next window while it starts below
@@ -11446,9 +11604,9 @@ void WidenRun::emitVectorPreheader() {
     VGE = windowGroups ? cfgMakeBlock(cfg, "vec.group.entry").ir : nullptr;
     if (tailPlanned) {
         // No whole vector iteration: straight to the tail, or (no tail after all) the scalar loop.
-        if (maskedTail) ph.push_back(withSize(Instr::add_rr(tend, iv.ivInit, trip), ivSize));
+        if (anyTail()) ph.push_back(withSize(Instr::add_rr(tend, iv.ivInit, trip), ivSize));
         ph.push_back(Instr::cmp_ri(vtrip, 0));
-        ph.push_back(Instr::je(maskedTail ? TC : SP));
+        ph.push_back(Instr::je(anyTail() ? TC : SP));
     }
     ph.push_back(Instr::jmp(windowGroups ? VGE : VH));
     VP->instructions = std::move(ph);
@@ -11789,6 +11947,12 @@ void WidenRun::emitMiddleEnd() {
             // Every source iteration ran vectorized (the trip was rounded up to them, the
             // find-first windows covered it, or the masked tail ran the rest).
             VM->instructions.push_back(Instr::jmp(E));
+        } else if (fullTail) {
+            // Done when the tail stopped at the trip's end; else fewer than VF are left, for the
+            // scalar loop from there (emitResumeValues: resumeIv is the tail's).
+            VM->instructions.push_back(withSize(Instr::cmp_rr(tailResume, tend), ivSize));
+            VM->instructions.push_back(Instr::je(E));
+            VM->instructions.push_back(Instr::jmp(SP));
         } else {
             // Done when the vector loop reached the trip. A hand-unrolled body's vtrip is rounded
             // up to whole groups and can pass it (two groups a zmm: trip 5, vtrip 8), so `>=`,
@@ -11816,7 +11980,7 @@ void WidenRun::emitExitValues() {
         for (const PlanLiveOut& lo : p.liveOut) {
             if (lo.v != v) continue;
             // The trip's end: the vector loop's, or with a tail the whole trip's.
-            const VReg end = maskedTail ? tend : vend;
+            const VReg end = anyTail() ? tend : vend;
             VReg cur = end;
             if (!lo.stepped) {
                 if (vlast == NO_REG) {
@@ -11960,7 +12124,7 @@ void WidenRun::emitResumeValues() {
     // An FP min / max whose result is a zero may hold the other zero's sign than the scalar
     // loop would: VM then resumes the scalar loop at the start, every carried value from its
     // start, and does not exit (planLoop admits one only where nothing else carries state).
-    resumeIv = vend;
+    resumeIv = fullTail ? tailResume : vend;
     resumeTotal = total;
     if (VM) {
         auto& vm = VM->instructions;

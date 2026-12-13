@@ -11,6 +11,9 @@
 #include <unordered_map>
 #include <vector>
 
+// Constant-initialized, so a scope reached during static init reads false.
+bool g_profileScopesOn = false;
+
 namespace {
 
 // Function-local static avoids static-init-order issues — registry is
@@ -21,11 +24,6 @@ namespace {
 std::vector<ProfileEntry*>& registry() {
     static std::vector<ProfileEntry*> r;
     return r;
-}
-
-bool& enabled_flag() {
-    static bool e = false;
-    return e;
 }
 
 bool& atexit_registered() {
@@ -102,9 +100,7 @@ ProfileEntry* profile_get_entry(const char* name) {
     return e;
 }
 
-ProfileScope::ProfileScope(ProfileEntry* e)
-    : entry(e), start_ns(0), child_ns(0), is_outermost(false) {
-    if (!enabled_flag()) return;
+void ProfileScope::begin() {
     // Suppress recursive same-label re-entries from inflating inclusive_ns
     // (an outer call's wall already includes the inner call's wall). The
     // inner one still runs through the stack so its wall delta correctly
@@ -117,8 +113,7 @@ ProfileScope::ProfileScope(ProfileEntry* e)
     active_stack().push_back(this);
 }
 
-ProfileScope::~ProfileScope() {
-    if (!enabled_flag()) return;
+void ProfileScope::end() {
     uint64_t delta = now_ns() - start_ns;
     auto& stk = active_stack();
     // Pop ourselves before handing wall-delta to the parent so the parent
@@ -161,7 +156,7 @@ void profile_reset() {
 }
 
 void profile_set_enabled(bool on) {
-    enabled_flag() = on;
+    g_profileScopesOn = on;
     if (on && !atexit_registered()) {
         // Construct the registry BEFORE registering the atexit dump. Statics are
         // destroyed in reverse order of construction, and static dtors run before
@@ -176,7 +171,7 @@ void profile_set_enabled(bool on) {
 }
 
 bool profile_is_enabled() {
-    return enabled_flag();
+    return g_profileScopesOn;
 }
 
 void profile_dump() {

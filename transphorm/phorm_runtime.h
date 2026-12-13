@@ -503,6 +503,11 @@ struct Runtime {
     // Compile a source's transitive import DAG through the parallel-first driver and import the
     // published closure into this Runtime's registry, factored out for the entries that do not go through run() (tryTypeCheck, the LSP). Idempotent (warm store + per-consumer import cache); a no-op when the source imports nothing.
     void precompileImports(const std::string& sourceText);
+    // The same import, of a closure ALREADY published in the store: discovered, never compiled.
+    // A charging build's front end (at the program link, every module of its closure built by the
+    // program's compile); `importer` is the charged module's source, which its imports are found from.
+    // Throws naming a module of the closure that is not published.
+    void importPublishedClosure(const std::string& sourceText, const std::filesystem::path& importer);
 
     // Compile, execute, and capture stdout
     // Attempt to type check, returning result with error message if failed

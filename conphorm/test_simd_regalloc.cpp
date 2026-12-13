@@ -1923,6 +1923,7 @@ TEST_CASE("RegAlloc: fused AND_RM chain with spilled SIB index renames rs3",
         import array;
         import memory;
         import string;
+        import simd_scan;
         struct Nfa {
             string[] alt_literals;
             u8<16> lo0; u8<16> hi0; u8<16> lo1; u8<16> hi1;
@@ -1933,8 +1934,8 @@ TEST_CASE("RegAlloc: fused AND_RM chain with spilled SIB index renames rs3",
             int nlits = int(len(nfa.alt_literals));
             u8* fp0 = alloc(n); u8* fp1 = alloc(n);
             u8* fp2 = alloc(n); u8* fp3 = alloc(n);
-            simd_classify(u8*(input),              n,             fp0, &nfa.lo0[0], &nfa.hi0[0]);
-            simd_classify(u8*(input) +@ size_t(1), n - size_t(1), fp1, &nfa.lo1[0], &nfa.hi1[0]);
+            classify(u8*(input),              n,             fp0, &nfa.lo0[0], &nfa.hi0[0]);
+            classify(u8*(input) +@ size_t(1), n - size_t(1), fp1, &nfa.lo1[0], &nfa.hi1[0]);
             memset(fp2, u8(1), n); memset(fp3, u8(1), n);
             size_t i = 0;
             bool found = false;

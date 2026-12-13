@@ -212,6 +212,25 @@ void lower_addr_sentinel(LowerCtx& ctx) {
 // different worker, so a cached block pointer is a pointer into the previous
 // worker's block. TLS_ADDR's impure descriptor is what keeps the optimizer
 // off it; see tlsAddrDesc in op_registry.cpp.
+// A shared library's TLS entry `fn` called for rd: the entry answers in RAX and preserves every
+// other register, so RAX is kept in rd across the call and swapped back:
+//   mov rd, rax ; lea rax, [rip + entry] ; call rax ; swap rax, rd
+static void appendTlsEntryCall(InstrVec& seq, const JitEmitContext& emitCtx, VReg rd, OpndTlsBlockFn fn) {
+    const VReg rax = physGpr(x64::RAX);
+    auto put = [&](Instruction in) {
+        in.size = 8;
+        seq.push_back(in);
+    };
+    if (rd != rax) put(Instr::mov_rr(rd, rax));
+    seq.push_back(makeAddr(emitCtx, rax, fn));
+    seq.push_back(Instr::call_r(rax));
+    if (rd != rax) {
+        put(Instr::xor_rr(rax, rax, rd));
+        put(Instr::xor_rr(rd, rd, rax));
+        put(Instr::xor_rr(rax, rax, rd));
+    }
+}
+
 void lower_tls_addr(LowerCtx& ctx) {
     // The slot's displacement is the load's fixup (OpndTlsSlot). The JIT applies it at
     // placement through phorm_tls_slot_disp, which reserves the slot on demand: placement
@@ -233,23 +252,9 @@ void lower_tls_addr(LowerCtx& ctx) {
     InstrVec seq;
     if (ctx.emitCtx.tlsThroughEntry) {
         // A shared library: the slot is the library's own thread-local, so ask the library's
-        // entry, which answers the block in RAX and preserves every other register. RAX is kept in rd
-        // across the call and swapped back; the flags are not live across a TLS_ADDR (the add
-        // below clobbers them in every other lowering):
-        //   mov rd, rax ; lea rax, [rip + entry] ; call rax ; swap rax, rd
-        const VReg rax = physGpr(x64::RAX);
-        auto put = [&](Instruction in) {
-            in.size = 8;
-            seq.push_back(in);
-        };
-        if (rd != rax) put(Instr::mov_rr(rd, rax));
-        seq.push_back(makeAddr(ctx.emitCtx, rax, OpndTlsBlockFn{}));
-        seq.push_back(Instr::call_r(rax));
-        if (rd != rax) {
-            put(Instr::xor_rr(rax, rax, rd));
-            put(Instr::xor_rr(rd, rd, rax));
-            put(Instr::xor_rr(rax, rax, rd));
-        }
+        // entry (the flags are not live across a TLS_ADDR: the add below clobbers them in every
+        // other lowering).
+        appendTlsEntryCall(seq, ctx.emitCtx, rd, OpndTlsBlockFn{});
     } else if (ctx.emitCtx.imageCode) {
         // An AOT image is linked before the process reserves the slot, so the displacement
         // is a variable the runtime sets at startup, read through rd:
@@ -1002,6 +1007,29 @@ void lower_preempt_check(LowerCtx& ctx) {
     // through .coldpop for the budget branch of the variable form.
     std::vector<BasicBlock*> origSucc = ctx.currentBlock.successors;
     BasicBlock* cont = ctx.splitTail(ISymbol::intern("preempt.cont"));
+    // The check's kill edge (actor-kill-unwind): a JNE right after it reads the flags the
+    // check leaves -- NE only when the actor was killed, which only the cold path can learn. So the
+    // JNE leaves the hot path and its unwind block becomes a successor of the cold block alone.
+    // Block layout may have inverted it: `JE continue` with the unwind block laid out next. Then the
+    // JE becomes the hot path's JMP to `continue` and the unwind block is the check's other successor.
+    BasicBlock* unwind = nullptr;
+    {
+        auto& ci = cont->instructions;
+        size_t j = 0;
+        while (j < ci.size() && ci[j].op == OpRegistry::NOP) ++j;
+        if (j < ci.size() && ci[j].op == Op::X86_JNE) {
+            unwind = ci[j].targetBlock;
+            ci[j] = Instr::nop();   // in place: the tail keeps its own instructions' count
+        } else if (j < ci.size() && ci[j].op == Op::X86_JE) {
+            BasicBlock* onward = ci[j].targetBlock;
+            for (BasicBlock* s : origSucc)
+                if (s != onward) unwind = s;
+            if (!unwind)
+                throw std::logic_error("lower_preempt_check: an inverted kill branch with one successor");
+            ci[j] = Instr::jmp(onward);
+        }
+        if (unwind) origSucc.erase(std::remove(origSucc.begin(), origSucc.end(), unwind), origSucc.end());
+    }
     BasicBlock* coldPop = (viaVariable || viaEntry)
         ? ctx.insertBlockAfter(ctx.func.blocks.back().get(), ISymbol::intern("preempt.coldpop"))
         : nullptr;
@@ -1012,6 +1040,11 @@ void lower_preempt_check(LowerCtx& ctx) {
             if (p == &ctx.currentBlock) { p = cont; break; }
     cold->successors = { cont };
     cont->predecessors = { &ctx.currentBlock, cold };
+    if (unwind) {
+        cold->successors.push_back(unwind);
+        for (BasicBlock*& p : unwind->predecessors)
+            if (p == &ctx.currentBlock) p = cold;
+    }
     if (coldPop) {
         ctx.currentBlock.successors = { cont, coldPop, cold };
         coldPop->successors = { cold };
@@ -1100,11 +1133,67 @@ void lower_preempt_check(LowerCtx& ctx) {
     c.push_back(makeAddr(emitCtx, rcx, OpndTableEntry{thunk->funcId, false}));
     c.push_back(Instr::mov_rm(rcx, rcx, 0));
     c.push_back(Instr::call_r(rcx));
+    if (unwind) {
+        // Killed: the slow path left the frame slot nonzero. Compared with the registers still
+        // pushed (the image form loads the slot's displacement through RAX); the pops keep flags.
+        Instruction killed{Op::CMP_MI};
+        killed.size = 8;
+        killed.imm = 0;
+        if (viaVariable) {
+            c.push_back(makeAddr(emitCtx, rax, OpndTlsDisp{static_cast<int8_t>(PHORM_PREEMPT_FRAMES)}));
+            c.push_back(Instr::mov_rm(rax, rax, 0));
+            setMemOperand(killed, RegAddr{rax, NO_REG, 0, 0, kTcbSeg});
+        } else if (viaEntry) {
+            c.push_back(makeAddr(emitCtx, rax, OpndTlsBlockFn{true}));
+            c.push_back(Instr::call_r(rax));
+            setMemOperand(killed, RegAddr{rax, NO_REG, 0, 8 * PHORM_PREEMPT_FRAMES, 0});
+        } else {
+            setMemOperand(killed, RegAddr{NO_REG, NO_REG, 0, phorm_preempt_slot_disp(PHORM_PREEMPT_FRAMES), kTcbSeg});
+        }
+        c.push_back(killed);
+    }
     c.push_back(Instr::pop_r(rcx));
     c.push_back(Instr::pop_r(r11));
     c.push_back(Instr::pop_r(r10));
     c.push_back(Instr::pop_r(rax));
+    if (unwind) c.push_back(Instr::jne(unwind));
     c.push_back(Instr::jmp(cont));
+}
+
+// ACTOR_SLOT_LOAD: one preemption slot of this thread, read into rd. JIT code addresses it
+// absolutely, as PREEMPT_CHECK does:   mov rd, seg:[disp]
+// An AOT image loads the displacement first, through rd:
+//     lea rd, [rip + &disp[slot]] ; mov rd, [rd] ; mov rd, seg:[rd]
+// A static library reads the displacement the same way; a shared library, whose slots are its own
+// thread-locals, asks its entry for this thread's slots as PREEMPT_CHECK does -- the entry answers
+// in RAX and keeps every other register, so RAX is kept in rd across it and swapped back:
+//     mov rd, rax ; lea rax, [rip + entry] ; call rax ; xchg rax, rd ; mov rd, [rd + 8*slot]
+void lower_actor_slot(LowerCtx& ctx) {
+    const JitEmitContext& emitCtx = ctx.emitCtx;
+#ifdef _WIN32
+    constexpr uint8_t kTcbSeg = 0x65;
+#else
+    constexpr uint8_t kTcbSeg = 0x64;
+#endif
+    const int slot = static_cast<int>(ctx.instr.imm);
+    const VReg rd = ctx.instr.rd;
+    InstrVec seq;
+    RegAddr at;
+    if (emitCtx.tlsThroughEntry) {
+        appendTlsEntryCall(seq, emitCtx, rd, OpndTlsBlockFn{true});   // rd = &this thread's slots
+        at = RegAddr{rd, NO_REG, 0, 8 * slot, 0};
+    } else if (emitCtx.imageCode || emitCtx.libraryCode) {
+        seq.push_back(makeAddr(emitCtx, rd, OpndTlsDisp{static_cast<int8_t>(slot)}));
+        seq.push_back(Instr::mov_rm(rd, rd, 0));
+        at = RegAddr{rd, NO_REG, 0, 0, kTcbSeg};
+    } else {
+        at = RegAddr{NO_REG, NO_REG, 0, phorm_preempt_slot_disp(slot), kTcbSeg};
+    }
+    Instruction load = Instr::mov_rm(rd, rd, 0);
+    load.size = 8;
+    setMemOperand(load, at);
+    seq.push_back(load);
+    ctx.replaceInstrWith(std::move(seq));
 }
 
 // ============================================================================
@@ -1132,6 +1221,7 @@ void render_mem_copy_listing(const Instruction& in, std::string& out);
 void render_mem_zero_listing(const Instruction& in, std::string& out);
 void render_mem_fill_listing(const Instruction& in, std::string& out);
 void render_preempt_check_listing(const Instruction& in, std::string& out);
+void render_actor_slot_listing(const Instruction& in, std::string& out);
 
 void registerJitSelfEmitters() {
     // Address sentinels + func-id immediate.
@@ -1158,6 +1248,8 @@ void registerJitSelfEmitters() {
     registerRuntimeOp(OpRegistry::MEM_FILL,      lower_mem_fill,      render_mem_fill_listing);
     // An actor's preemption check.
     registerRuntimeOp(OpRegistry::PREEMPT_CHECK, lower_preempt_check, render_preempt_check_listing);
+    // A preemption slot read (a kill's unwind edges).
+    registerRuntimeOp(OpRegistry::ACTOR_SLOT_LOAD, lower_actor_slot, render_actor_slot_listing);
 }
 
 // ============================================================================

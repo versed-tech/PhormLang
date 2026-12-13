@@ -342,7 +342,10 @@ void IRGen::generateFiniFunction(IR& ir, CallableRegistry& callables, ISymbol mo
         VReg globalAddr = gen.allocGprWord();
         gen.emit(Instr::global_addr(globalAddr, offset, gen.globalOwner(gv.module)));
 
-        if (types.hasDestructor(type)) {
+        if (types.isHandle(type)) {
+            // A closure / coroutine / actor handle: DROP takes its VALUE, loaded from the global.
+            gen.emitGlueFieldDrop(globalAddr, 0, type);
+        } else if (types.hasDestructor(type)) {
             // User destructor handles all cleanup for this type.
             gen.emit(Instr::drop(globalAddr, type, 0));
         } else {
@@ -920,7 +923,12 @@ CallableInfo* IRGen::chargingVersion(IR& forIR, const CallableInfo* plain) {
     // declaration: it is synthesized again from its type, under the charging name.
     auto savedCtx = saveContext();
     mangledNameOverride_ = name;
-    if (decl) genFunction(*decl, plain->module);
+    if (decl && decl->kind == NodeKind::COROUTINE_FUNCTION_DECL) {
+        if (plain->module != moduleName_)
+            throw std::logic_error(std::string("actor charging: coroutine '") + qualifiedCallName(plain).c_str() +
+                                   "' is generated again outside its module '" + moduleName_.c_str() + "'");
+        genCoroutineFunctionDecl(*decl);
+    } else if (decl) genFunction(*decl, plain->module);
     else (this->*synthesize)(lifecycleType, *ir_);
     synthesizeLifecycle(*ir_);
     restoreContext(std::move(savedCtx));
@@ -947,7 +955,10 @@ const Node* IRGen::chargingDeclaration(const CallableInfo* plain) {
                                      qualifiedCallName(plain).c_str() + "' is homed at '" +
                                      specMod.c_str() + "', not its callable's module");
     }
-    return decl && decl->kind == NodeKind::FUNCTION_DECL ? decl : nullptr;
+    if (decl && decl->kind == NodeKind::FUNCTION_DECL) return decl;
+    // A coroutine declaration this compile generated (genCoroutineFunctionDecl).
+    auto it = coroutineDecls_.find(plain);
+    return it != coroutineDecls_.end() ? it->second : nullptr;
 }
 
 bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
@@ -2131,8 +2142,11 @@ Function* IRGen::cloneAndLinkImportedFunction(const Function* func, const Import
                     // mangled name is not unique across modules (two can each mint `unbox@Box<int>`).
                     // Function carries no owning-IR back-pointer, so the ir_ scan detects "not present
                     // here"; it runs only for a target not linked under its home, so it is rare.
+                    // Its OWN address is the body being linked here, never one to serve: served
+                    // again, its clone would reach this same FUNC_ADDR and serve itself without end.
                     ISymbol serveModule, serveName;
-                    if (splitModuleQualified(instr.funcName, serveModule, serveName)) {
+                    if (instr.funcName != qualFuncName &&
+                        splitModuleQualified(instr.funcName, serveModule, serveName)) {
                         CallableInfo* home = callables_.get(serveName, serveModule);
                         if (!linkedFunction(home)) {
                             bool inIr = false;
@@ -2461,6 +2475,36 @@ void IRGen::collectEntryExitHooks(const Program& program) {
     }
 }
 
+// The name of the wrapper a suspendable declaration `name` of function type `type` is called by.
+static ISymbol suspendableWrapperName(ISymbol name, TypeInfo::ConstPointer type) {
+    const TypeInfo::Signature signature(type->fields.types.begin(), type->fields.types.end());
+    return CallableRegistry::mangleName(name, signature);
+}
+
+bool IRGen::builtInThisIr(const CallableInfo* ci) {
+    return linkedFunction(ci) && ir_->getFunctionById(ci->funcId) == linkedFunction(ci);
+}
+
+void IRGen::indexOwnCoroutineDecls(const Program& program) {
+    for (const auto& stmt : program.statements) {
+        const Node* target = stmt.get();
+        if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
+            target = target->exportDecl.declaration.get();
+        if (target->kind != NodeKind::COROUTINE_FUNCTION_DECL) continue;
+        const auto& coro = target->coroutineFunctionDecl;
+        if (const CallableInfo* ci = callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))
+            coroutineDecls_[ci] = target;
+    }
+}
+
+void IRGen::genOwnCoroutineDecl(const Node& decl) {
+    // Already built into THIS IR by a #run's demand (as genProgramFunctions skips a function).
+    const auto& coro = decl.coroutineFunctionDecl;
+    if (builtInThisIr(callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))) return;
+    homeSource_ = !moduleName_.empty();
+    genCoroutineFunctionDecl(decl);
+}
+
 void IRGen::genProgramFunctions(const Program& program) {
     PROFILE("IRGen::genFunctionsPass");
     for (const auto& stmt : program.statements) {
@@ -2509,9 +2553,7 @@ void IRGen::genProgramFunctions(const Program& program) {
             // Already built into THIS IR on demand, by a #run that called it before Pass 3 got
             // here (evaluateRunBlock's demand BFS). A second genFunction appends a second body
             // under the same name and funcId, and the pmod then carries both in an arbitrary order.
-            if (const CallableInfo* ci = callables_.get(target->functionDecl.mangledName, moduleName_);
-                linkedFunction(ci) && ir_->getFunctionById(ci->funcId) == linkedFunction(ci))
-                continue;
+            if (builtInThisIr(callables_.get(target->functionDecl.mangledName, moduleName_))) continue;
 
             uint64_t _tIr = kTimingsDetail ? compile_timing::now_ns() : 0;
             genFunction(*target, moduleName_);
@@ -2520,8 +2562,7 @@ void IRGen::genProgramFunctions(const Program& program) {
                                                 compile_timing::now_ns() - _tIr);
         }
         else if (target->kind == NodeKind::COROUTINE_FUNCTION_DECL) {
-            homeSource_ = !moduleName_.empty();
-            genCoroutineFunctionDecl(*target);
+            genOwnCoroutineDecl(*target);
         }
         else if (target->kind == NodeKind::ACTOR_FUNCTION_DECL) {
             homeSource_ = !moduleName_.empty();
@@ -2698,6 +2739,7 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
     // any forward-referenced call. Walk in declaration order so on_entry fires in
     // source order (on_exit is reversed at emit time).
     collectEntryExitHooks(program);
+    indexOwnCoroutineDecls(program);
 
     // Pass 2: Generate __phorm_init if needed (for string globals, etc.)
     PMOD_LOG("Pass 2: before generateInitFunction: ir.globals.variables.size()="
@@ -3325,17 +3367,17 @@ EnvironmentLayout IRGen::paramEnvLayout(const std::vector<ISymbol>& paramNames,
     return layout;
 }
 
-void IRGen::beginEnvBody(Function* func, const EnvironmentLayout& envLayout) {
+void IRGen::beginEnvBody(Function* func, const EnvironmentLayout& envLayout, const Node* writer) {
     beginFunctionBody(func);
     pushScope();
     setupParams(func->params);
     // The env register that setupParams allocated for param[0] (__env).
-    emitEnvLoadVars(func->paramVirtRegs[0], envLayout);
+    emitEnvLoadVars(func->paramVirtRegs[0], envLayout, writer);
 }
 
 // Load captured variables from an environment buffer into local scope.
 // Declares each variable: a load from its slot, or the slot's address.
-void IRGen::emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout) {
+void IRGen::emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout, const Node* writer) {
     for (size_t i = 0; i < envLayout.size(); ++i) {
         TypeInfo::ConstPointer varType = envLayout.types[i];
         int32_t offset = static_cast<int32_t>(envLayout.offsets[i]);
@@ -3355,7 +3397,10 @@ void IRGen::emitEnvLoadVars(VReg envReg, const EnvironmentLayout& envLayout) {
         // of such a parameter does), and a mutation lands in the env. Loading the handle
         // into a register would make `return c` hand out the env's own buffer, and a
         // closure returning a captured int[] would double-free.
-        if (types_.needsCleanup(varType)) {
+        // A plain capture a closure's body writes is bound the same way, to its slot: the
+        // closure's copy is the env's, and a write a call makes is there at the next call.
+        // One only read is loaded below, so its reads stay in a register.
+        if (types_.needsCleanup(varType) || (writer && writer->writesParam(envLayout.names[i], false, types_))) {
             declareVar(envLayout.names[i],
                        VarInfo(Home::ofRegister(emitAddrAt(envReg, offset), varType, true),
                                Drop::Never, Own::Borrowed, varType));
@@ -4603,8 +4648,8 @@ void IRGen::emitCtorToAddr(VReg destAddr, const CallableInfo* ctor,
         }
     };
 
-    std::vector<bool> addrOfLocal(userArgs.size(), false);   // registers: origin unknown here
-    if (canExpandInline(ctor, addrOfLocal)) {
+    // Registers: their origin is unknown here.
+    if (canExpandInline(ctor, InlineSiteArgs::unknown(userArgs.size()))) {
         // Bind as the CALL would have passed: a passByPointer parameter is a cleanup
         // object the caller still owns (or a large POD it copied), so the body reads
         // through it and does not drop it (genParamArgument's contract).
@@ -7278,8 +7323,8 @@ void IRGen::genDropTemplates() {
                            dtor->isInline ? 1 : 0, dtor->inlineHotOnly ? 1 : 0, dtor->declAst ? 1 : 0);
         // Priced as at a loop site; whether it also expands outside loops is the same price at
         // depth 0, and the splice applies it per DROP.
-        if (dtor->signature.size() < 2 || !canExpandInlineAtDepth(dtor, {false}, 1)) continue;
-        const bool loopOnly = !canExpandInlineAtDepth(dtor, {false}, 0);
+        if (dtor->signature.size() < 2 || !canExpandInlineAtDepth(dtor, InlineSiteArgs::unknown(1), 1)) continue;
+        const bool loopOnly = !canExpandInlineAtDepth(dtor, InlineSiteArgs::unknown(1), 0);
 
         BasicBlock* savedBlock = currentBlock_;
         const size_t firstBlock = currentFunc_->blocks.size();
@@ -7544,10 +7589,13 @@ void IRGen::startSuspendableGrowthTally(ISymbol name, int selfCost) {
                        static_cast<const void*>(ir_));
 }
 
-void IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
-                                       const std::vector<ISymbol>& paramNames,
-                                       const Node& body, FunctionKind bodyKind,
-                                       const char* bodyPrefix, int selfCost) {
+const CallableInfo* IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
+                                                      const std::vector<ISymbol>& paramNames,
+                                                      const Node& body, FunctionKind bodyKind,
+                                                      const char* bodyPrefix, int selfCost) {
+    // A charging version (chargingVersion): taken first, as genFunction takes it.
+    const ISymbol overrideName = mangledNameOverride_;
+    mangledNameOverride_ = ISymbol();
     // Environment layout for the parameters, from the builder closures use. The env
     // OWNS each owning parameter for the coroutine's whole life (it can die before its
     // body ever runs): the call MOVES the argument in, so the layout keeps the
@@ -7560,6 +7608,7 @@ void IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type
     // ========================================================================
 
     std::string bodyFuncNameStr = std::string(bodyPrefix) + name.c_str() + "_body";
+    if (!overrideName.empty()) bodyFuncNameStr = chargingMangledName(ISymbol::intern(bodyFuncNameStr)).c_str();
     ISymbol bodyFuncName = ISymbol::intern(bodyFuncNameStr);
 
     auto savedContext = saveContext();
@@ -7580,7 +7629,7 @@ void IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type
     // Load the declared parameters out of the environment — same
     // sequence the closure body path emits.
     VReg envReg = bodyFunc->paramVirtRegs[0];
-    emitEnvLoadVars(envReg, layout);
+    emitEnvLoadVars(envReg, layout, nullptr);   // a coroutine's body: bound once for its life
 
     genBlock(body);
 
@@ -7601,11 +7650,7 @@ void IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type
 
     TypeInfo::ConstPointer returnType = type->fields.types[0];
 
-    TypeInfo::Signature signature;
-    for (const auto& paramType : type->fields.types) {
-        signature.push_back(paramType);
-    }
-    ISymbol wrapperFuncName = CallableRegistry::mangleName(name, signature);
+    ISymbol wrapperFuncName = overrideName.empty() ? suspendableWrapperName(name, type) : overrideName;
 
     auto wrapperFunc = std::make_unique<Function>(wrapperFuncName, returnType);
     for (size_t i = 0; i < paramNames.size(); ++i) {
@@ -7662,10 +7707,11 @@ void IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type
     genFrameExit(NO_REG, false);
 
     // finalizeFunction links the wrapper to its callable in this module.
-    finalizeFunction(std::move(wrapperFunc), moduleName_);
+    const CallableInfo* wrapper = finalizeFunction(std::move(wrapperFunc), moduleName_)->callable;
 
     clearCurrentFunc(__func__);
     currentBlock_ = nullptr;
+    return wrapper;
 }
 
 void IRGen::genCoroutineFunctionDecl(const Node& decl) {
@@ -7674,9 +7720,11 @@ void IRGen::genCoroutineFunctionDecl(const Node& decl) {
     const auto& coro = decl.coroutineFunctionDecl;
     // Coroutine FUNCTION decl (vs literal) — body still captures via
     // __env for any closed-over state, so flag it Coroutine | Closure.
-    genSuspendableFunctionDecl(coro.name, coro.type, coro.paramNames, *coro.body,
-                               FunctionKind::Coroutine | FunctionKind::Closure,
-                               "__coro_", coro.selfCost);
+    const bool chargingVersion = !mangledNameOverride_.empty();
+    const CallableInfo* wrapper = genSuspendableFunctionDecl(coro.name, coro.type, coro.paramNames, *coro.body,
+                                                             FunctionKind::Coroutine | FunctionKind::Closure,
+                                                             "__coro_", coro.selfCost);
+    if (!chargingVersion) coroutineDecls_[wrapper] = &decl;
 }
 
 // A SysV aggregate parameter is REWRITTEN into its one or two eightbytes as

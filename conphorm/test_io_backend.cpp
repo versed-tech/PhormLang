@@ -25,6 +25,8 @@
 #include <iostream>
 #ifndef _WIN32
 #include <sys/time.h>   // timeval for SO_RCVTIMEO (readWithDeadline)
+#else
+#include <windows.h>    // GetProcessHandleCount: the failed-accept leak test
 #endif
 
 // ============================================================================
@@ -204,7 +206,7 @@ static constexpr int kAcceptDeadlineSeconds = 30;
 // Expiry yields INVALID_SOCKET_HANDLE, which needs no new handling anywhere:
 // every call site already treats that as "close up and set serverDone".
 static SocketHandle acceptWithDeadline(SocketHandle listenSock, int seconds) {
-    if (!IoBackend::submitAccept(listenSock, nullptr, nullptr)) {
+    if (!IoBackend::submitAccept(listenSock)) {
         return INVALID_SOCKET_HANDLE;
     }
     const auto deadline =
@@ -506,7 +508,7 @@ static void runCppAsyncEchoServer(uint16_t port,
     state.bytesEchoed = &bytesEchoed;
 
     // Submit initial async accept
-    if (!IoBackend::submitAccept(listenSock, nullptr, nullptr)) {
+    if (!IoBackend::submitAccept(listenSock)) {
         why = "submitAccept failed, error " + std::to_string(IoBackend::getLastError());
         IoBackend::closeSocket(listenSock);
         // singleton manages shutdown
@@ -528,8 +530,7 @@ static void runCppAsyncEchoServer(uint16_t port,
                     if (completion.type == IoOpType::ACCEPT && completion.result.success) {
                         state.clientSocket = completion.result.acceptedSocket;
                         // Submit async read
-                        IoBackend::submitRead(state.clientSocket, state.buffer,
-                                          sizeof(state.buffer), nullptr, nullptr);
+                        IoBackend::submitRead(state.clientSocket, state.buffer, sizeof(state.buffer));
                         state.phase = CppAsyncEchoState::Phase::READING;
                     } else {
                         why = "accepting, ended by " +
@@ -544,8 +545,7 @@ static void runCppAsyncEchoServer(uint16_t port,
                             state.lastBytesRead = completion.result.bytesTransferred;
                             // Submit async write (echo)
                             IoBackend::submitWrite(state.clientSocket, state.buffer,
-                                               static_cast<size_t>(state.lastBytesRead),
-                                               nullptr, nullptr);
+                                               static_cast<size_t>(state.lastBytesRead));
                             state.phase = CppAsyncEchoState::Phase::WRITING;
                         } else {
                             why = "reading, ended by " +
@@ -1075,6 +1075,112 @@ TEST_CASE("IO - IoBackend create listen socket", "[io_backend][unit][exec]") {
 
     IoBackend::closeSocket(socket);
     // singleton manages shutdown
+}
+
+#ifdef _WIN32
+// IOCP's accept creates the client socket up front (AcceptEx needs one). An accept that fails --
+// its listener closed under it, a reset -- must close that socket: it was left open, one handle
+// leaked per failed accept. Each round parks an accept, closes the listener (the accept completes
+// aborted) and collects the completion; with the leak the handle count rises by one a round.
+TEST_CASE("IO - an accept that fails closes the socket it prepared", "[io_backend][unit][exec]") {
+    REQUIRE(IoBackend::ensureInitialized());
+    constexpr int kRounds = 64;
+    DWORD before = 0;
+    REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &before));
+    int failed = 0;
+    std::vector<IoCompletion> completions;
+    for (int round = 0; round < kRounds; ++round) {
+        SocketHandle listener = openTestListenSocket(static_cast<uint16_t>(allocTestPort()));
+        REQUIRE(listener != INVALID_SOCKET_HANDLE);
+        REQUIRE(IoBackend::submitAccept(listener));
+        IoBackend::closeSocket(listener);
+        bool got = false;
+        for (int wait = 0; wait < 50 && !got; ++wait) {
+            IoBackend::poll(completions, 100);
+            for (const IoCompletion& c : completions) {
+                if (c.type != IoOpType::ACCEPT) continue;
+                got = true;
+                if (!c.result.success) ++failed;
+                else IoBackend::closeSocket(c.result.acceptedSocket);
+            }
+        }
+        REQUIRE(got);
+    }
+    DWORD after = 0;
+    REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &after));
+    INFO("handles before " << before << ", after " << after << ", over " << kRounds << " failed accepts");
+    CHECK(failed == kRounds);
+    CHECK(after < before + kRounds / 2);
+}
+#endif
+
+// A loopback connection made by the sync calls (a listener, a sync connect, a sync accept),
+// closed at scope end.
+struct SyncPair {
+    SocketHandle listener = INVALID_SOCKET_HANDLE;
+    SocketHandle client = INVALID_SOCKET_HANDLE;
+    SocketHandle server = INVALID_SOCKET_HANDLE;
+    SyncPair() {
+        REQUIRE(IoBackend::ensureInitialized());
+        const uint16_t port = static_cast<uint16_t>(allocTestPort());
+        listener = openTestListenSocket(port);
+        REQUIRE(listener != INVALID_SOCKET_HANDLE);
+        client = IoBackend::syncConnect("127.0.0.1", port);
+        REQUIRE(client != INVALID_SOCKET_HANDLE);
+        server = IoBackend::syncAccept(listener);
+        REQUIRE(server != INVALID_SOCKET_HANDLE);
+    }
+    ~SyncPair() {
+        IoBackend::closeSocket(server);
+        IoBackend::closeSocket(client);
+        IoBackend::closeSocket(listener);
+    }
+};
+
+// Whether an async read submitted on `sock` completes successfully within two seconds.
+static bool asyncReadCompletes(SocketHandle sock) {
+    std::vector<IoCompletion> completions;
+    for (int wait = 0; wait < 20; ++wait) {
+        IoBackend::poll(completions, 100);
+        for (const IoCompletion& c : completions)
+            if (c.type == IoOpType::READ && c.result.socket == sock) return c.result.success;
+    }
+    return false;
+}
+
+// A socket from the sync connect can be handed to an actor, whose reads are async: its read's
+// completion must arrive. On Windows the sync connect once left the socket unbound to the
+// completion port with nothing to bind it later, so an actor's first read on it parked forever.
+TEST_CASE("IO - an async read on a sync-connected socket completes", "[io_backend][unit][exec]") {
+    SyncPair pair;
+    const char byte = 'x';
+    REQUIRE(IoBackend::syncWrite(pair.server, &byte, 1) == 1);
+    char got = 0;
+    REQUIRE(IoBackend::submitRead(pair.client, &got, 1));
+    CHECK(asyncReadCompletes(pair.client));
+    CHECK(got == 'x');
+}
+
+// A sync accept hands its socket out unbound to the completion port (a thread's blocking calls on
+// a bound socket cost a thread-per-connection server 2-3%), and its first overlapped op binds it.
+// So the same socket used first by blocking calls, then by an async read -- a thread handing a
+// connection to an actor -- must still get that read's completion.
+TEST_CASE("IO - a sync-accepted socket used by blocking calls, then by an async read",
+          "[io_backend][unit][exec]") {
+    SyncPair pair;
+    // Blocking calls first, while the socket is unbound.
+    const char first = 'a';
+    REQUIRE(IoBackend::syncWrite(pair.client, &first, 1) == 1);
+    char got = 0;
+    REQUIRE(IoBackend::syncRead(pair.server, &got, 1) == 1);
+    CHECK(got == 'a');
+    // Then an async read on the same socket.
+    const char second = 'b';
+    REQUIRE(IoBackend::syncWrite(pair.client, &second, 1) == 1);
+    got = 0;
+    REQUIRE(IoBackend::submitRead(pair.server, &got, 1));
+    CHECK(asyncReadCompletes(pair.server));
+    CHECK(got == 'b');
 }
 
 TEST_CASE("IO - IoBackend poll with no pending ops returns 0", "[io_backend][unit][exec]") {

@@ -1945,12 +1945,12 @@ TEST_CASE("LoopVec E4: find-first loops test aligned windows and keep every answ
                          {{"copy_until_neg@", "a store in a find-first loop"}});
 }
 
-// Byte lanes: u8 / i8 data at VF 32, compare and copy only. A byte compared at int width
+// Byte lanes: u8 / i8 data at VF 32. A byte compared at int width
 // against an invariant is the byte compare while the invariant is in the byte's range, which
 // the vector loop's entry checks (else the scalar loop): needles below, inside and above
 // it. Zero-extended bytes order unsigned (values >= 128 above the rest), sign-extended ones
 // as the compare says. Every base phase 0..32, trip 0..99, every hit position; a two-stream
-// byte mismatch; a byte copy. Declined: byte arithmetic.
+// byte mismatch; a byte copy and a byte add.
 static const char* kVecByteSrc = R"(
     import std;
     #noinline function find_u8(u8* b, int n, int want) -> int {
@@ -2046,8 +2046,99 @@ static const char* kVecByteSrc = R"(
 
 TEST_CASE("LoopVec bytes: u8 / i8 lanes compare and copy at VF 32", "[vec][loopvec]") {
     checkLoopVecVerdicts(kVecByteSrc,
-                         {"find_u8@", "above_u8@", "below_i8@", "mismatch_u8@", "find_tab@", "copy_u8@"},
-                         {{"bump_u8@", "byte lane data read by an op other than a compare or a copy"}});
+                         {"find_u8@", "above_u8@", "below_i8@", "mismatch_u8@", "find_tab@", "copy_u8@", "bump_u8@"},
+                         {});
+}
+
+// Byte arithmetic on byte lanes: add, sub and the bit logic (VPADDB / VPSUBB / VPAND ...), a
+// select (VPBLENDVB, VPBLENDMB at 512) and a re-extension of either signedness, which is the
+// byte itself. `case_shift` is string's to_lower / to_upper loop: a `movsx` load re-extended
+// unsigned, `c - lo < 26` compared as bytes, a select of `delta` or 0, a byte add. `band` compares
+// a zero-extended re-extension at int width under sign-extending loads, so its order is
+// unsigned and its invariant's range check [0, 255] whatever the loads. Each against a scalar
+// reference called per element; every base phase 0..32, trip 0..139, then longer trips through
+// the unrolled main loop. Declined: a byte multiply and a byte shift (x86 has neither).
+static const char* kVecByteArithSrc = R"(
+    import std;
+    #noinline function case_shift(char* p, size_t n, u8 lo, u8 delta) -> void {
+        for 0..n : i {
+            const u8 c = p[i];
+            const u8 add = c - lo < 26 ? delta : 0;
+            p[i] = char(c + add);
+        }
+    }
+    #noinline function ref_shift(u8 c, u8 lo, u8 delta) -> u8 { return c - lo < 26 ? u8(c + delta) : c; }
+    #noinline function mix_u8(u8* d, u8* s, int n, u8 k) -> void {
+        for 0..n : i { d[i] = u8(((s[i] ^ k) | 1) - (s[i] & k) + 3); }
+    }
+    #noinline function ref_mix(u8 c, u8 k) -> u8 { return u8(((c ^ k) | 1) - (c & k) + 3); }
+    #noinline function neg_u8(u8* d, u8* s, int n) -> void {
+        for 0..n : i { d[i] = u8(~s[i] - s[i]); }
+    }
+    #noinline function ref_neg(u8 c) -> u8 { return u8(~c - c); }
+    #noinline function band(u8* d, i8* s, int n, int lim) -> void {
+        for 0..n : i {
+            const u8 c = u8(s[i] + 5);
+            d[i] = int(c) < lim ? u8(1) : u8(2);
+        }
+    }
+    #noinline function ref_band(i8 v, int lim) -> u8 { return int(u8(v + 5)) < lim ? u8(1) : u8(2); }
+    #noinline function mul_u8(u8* d, u8* s, int n) -> void {
+        for 0..n : i { d[i] = u8(s[i] * 3); }
+    }
+    #noinline function shl_u8(u8* d, u8* s, int n) -> void {
+        for 0..n : i { d[i] = u8(s[i] << 1); }
+    }
+    function check(u8* raw, u8* dst, int shift, int n, int seed) -> int {
+        int bad = 0;
+        u8* b = raw +@ shift;
+        u8<4> los = [65, 97, 0, 200];
+        u8<4> deltas = [32, 224, 1, 77];
+        for 0..4 : c {
+            for 0..(n + 40) : k { b[k] = u8(k * 37 + seed); }
+            case_shift(char*(b), size_t(n), los[c], deltas[c]);
+            for 0..(n + 40) : k {
+                const u8 orig = u8(k * 37 + seed);
+                if (b[k] != (k < n ? ref_shift(orig, los[c], deltas[c]) : orig)) { bad += 1; }
+            }
+        }
+        for 0..(n + 40) : k { b[k] = u8(k * 37 + seed); }
+        for 0..(n + 40) : k { dst[k] = u8(0); }
+        mix_u8(dst, b, int(n), u8(seed));
+        for 0..(n + 40) : k { if (dst[k] != (k < n ? ref_mix(b[k], u8(seed)) : u8(0))) { bad += 1; } }
+        neg_u8(dst, b, int(n));
+        for 0..n : k { if (dst[k] != ref_neg(b[k])) { bad += 1; } }
+        mul_u8(dst, b, int(n));
+        for 0..n : k { if (dst[k] != u8(b[k] * 3)) { bad += 1; } }
+        shl_u8(dst, b, int(n));
+        for 0..n : k { if (dst[k] != u8(b[k] << 1)) { bad += 1; } }
+        int<7> lims = [-5, 0, 100, 133, 255, 256, 300];
+        i8* sb = i8*(b);
+        for 0..7 : t {
+            band(dst, sb, int(n), lims[t]);
+            for 0..n : k { if (dst[k] != ref_band(sb[k], lims[t])) { bad += 1; } }
+        }
+        return bad;
+    }
+    function main() -> int {
+        u8* raw = alloc(4096);
+        u8* dst = alloc(4096);
+        int bad = 0;
+        for 0..33 : shift {
+            for 0..140 : n { bad += check(raw, dst, int(shift), int(n), int(n + shift)); }
+        }
+        for 0..3 : shift {
+            for 140..700 : n { bad += check(raw, dst, int(shift), int(n), int(n)); }
+        }
+        free(raw); free(dst);
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec bytes: byte arithmetic, selects and re-extensions on byte lanes", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecByteArithSrc, {"case_shift@", "mix_u8@", "neg_u8@", "band@"},
+                         {{"mul_u8@", "byte lane data read by an op with no byte lane form"},
+                          {"shl_u8@", "byte lane data read by an op with no byte lane form"}});
 }
 
 // Sentinel loops: no count, the exit is the data's (strlen). The windows run from `init`
@@ -3117,6 +3208,60 @@ TEST_CASE("LoopVec: a masked tail runs what the vector loop leaves", "[vec][loop
             }
             prev = line;
         }
+    }
+}
+
+// The full-vector tail (loop-vectorize-full-tail): with no masked tail (a 256-bit target), a map
+// of two parts runs the whole vectors its vector loop leaves one part at a time, then the scalar
+// loop the rest from where the tail stopped. Every trip from 0 past three of the loop's
+// iterations, a byte map (to_lower's shape) and an i32 map, each with a sentinel one past the
+// end. Right everywhere; where the tail is built, each map has one.
+static bool fullTailBuilt() {
+    const Flag* tail = FlagRegistry::instance().find("loop-vectorize-full-tail");
+    REQUIRE(tail);
+    return std::string(targetVecReg()) == "ymm" && tail->asBool();
+}
+
+TEST_CASE("LoopVec: a full-vector tail runs the whole vectors the vector loop leaves", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import memory;
+        #noinline function lower8(u8* p, i64 n) -> void {
+            for 0..n : i {
+                const u8 c = p[i];
+                const u8 add = c - u8(65) < u8(26) ? u8(32) : u8(0);
+                p[i] = c + add;
+            }
+        }
+        #noinline function map32(int* c, const int* a, i64 n) -> void {
+            for 0..n : i { c[i] = a[i] * 3 + 1; }
+        }
+        function main() -> int {
+            u8<200> s;
+            int<200> a; int<201> c;
+            for 0..200 : i { a[i] = int(i % 17) - 8; }
+            int bad = 0;
+            for (i64 n = 0; n <= 199; n += 1) {
+                for 0..200 : i { s[i] = u8(65 + int(i % 26)); }
+                lower8(&s[0], n);
+                for 0..200 : i {
+                    const u8 want = i < n ? u8(97 + int(i % 26)) : u8(65 + int(i % 26));
+                    if (s[i] != want) { bad += 1; }
+                }
+                c[n] = -77;
+                map32(&c[0], &a[0], n);
+                for (i64 i = 0; i < n; i += 1) { if (c[i] != a[i] * 3 + 1) { bad += 1; } }
+                if (c[n] != -77) { bad += 1000; }
+            }
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !fullTailBuilt()) return;   // the vectorizer is -O2's
+    for (const char* fn : {"lower8@", "map32@"}) {
+        const std::string f = functionAsm(all, fn);
+        INFO(f);
+        CHECK(f.find("vec.tail.check") != std::string::npos);
+        CHECK(f.find("vec.tail.b") != std::string::npos);
     }
 }
 

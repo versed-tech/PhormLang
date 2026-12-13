@@ -33,6 +33,8 @@ import umap;
 import unicode_utf8;
 import unicode;   // CodepointSet, property_set, case_fold_simple, utf8_sequences (Unicode mode)
 import aho_corasick;   // a large alternation of literals (_alternation_literals)
+import simd_scan;      // memchr, memmem and its kernels, RARE_BYTE_RANK
+import bits;           // ctz: a match mask's lowest set bit
 #if (#defined(PROFILE_REGEX))
 import profile;   // gated: the engine slots compile in only under --define=PROFILE_REGEX
 #endif
@@ -1669,7 +1671,7 @@ export struct Nfa {
     ByteClasses byte_classes;
 
     // The Mula memmem scanners' broadcast buffers for the prefilter literal's RARE PAIR
-    // (_rare_pair: offsets prefilter_rare1 < prefilter_rare2), which the scan filters on
+    // (memmem_rare_pair: offsets prefilter_rare1 < prefilter_rare2), which the scan filters on
     // as the first and last bytes of the sub-needle between them (_memmem_by_pair).
     // Populated once at hir_to_nfa time so the scan hot path just reads pointers
     // (rebuilding per-call added ~26us / iter on dense-hit corpora).
@@ -1702,9 +1704,9 @@ export struct Nfa {
     // Pure-literal pattern fast path. When the HIR is a
     // chain of Literal nodes (no classes, no quantifiers, no groups)
     // find_all can skip the PikeState init + engine dispatch entirely
-    // and drive a tight simd_memmem loop. PikeState's heap allocation
+    // and drive a tight memmem loop. PikeState's heap allocation
     // (17 int[] resizes) is otherwise the cost of a zero-hit search
-    // (9.7us/iter for `the` on logs 50KB vs a 4.4us simd_memmem floor);
+    // (9.7us/iter for `the` on logs 50KB vs a 4.4us memmem floor);
     // on hit-dense corpora the fast path also saves _engine_run_at per hit.
     bool pure_literal_pattern;
     string pure_literal_bytes;
@@ -1747,13 +1749,13 @@ export struct Nfa {
     // element Class). `prefilter_literal` stores the LOWERCASE canonical
     // form ; the scanner branches to `_scan_for_letter_ci_asm` (SIMD
     // `PCMPEQB(hay,lo) ; PCMPEQB(hay,up) ; POR ; PMOVMSKB`) instead of
-    // `simd_memchr` for the anchor byte, and verify does `(b|0x20) ==
+    // `memchr` for the anchor byte, and verify does `(b|0x20) ==
     // needle[k]` for the tail. False iff every byte of the leading
     // literal is a case-sensitive Literal node.
     bool prefilter_case_insensitive;
     // Longest REQUIRED literal substring anywhere in the
     // pattern (NOT necessarily at the start). Used as a quick-reject
-    // before any engine work : if simd_memmem doesn't find this
+    // before any engine work : if memmem doesn't find this
     // substring in the input, the pattern can't match. Only enabled
     // when the leading-literal prefilter isn't already covering it
     // (i.e. patterns with no leading literal but with a required
@@ -1769,7 +1771,7 @@ export struct Nfa {
     // ALL literal runs (≥ 3 bytes each) whose
     // ancestors are only Concat/Group, in document order. Any
     // matching input MUST contain each chain element AND in the
-    // same order. Chained simd_memmem rejects on missing-or-mis-
+    // same order. Chained memmem rejects on missing-or-mis-
     // ordered. Stronger than required_literal alone for patterns
     // like `.*foo.*bar` where only ONE substring being present
     // wouldn't reject.
@@ -1777,7 +1779,7 @@ export struct Nfa {
     string[] required_chain;
     // Rare-byte anchor. A single required literal byte
     // (must appear in every matching input) chosen as the rarest
-    // by static English-text frequency. simd_memchr-reject before
+    // by static English-text frequency. memchr-reject before
     // the engine ; complements required_literal (≥3-byte runs) for patterns
     // whose only required literal is one byte (e.g. `\d+-\d+`
     // requires '-' but no ≥3-byte runs).
@@ -1786,7 +1788,7 @@ export struct Nfa {
     // Line-anchored fast path. Set when the HIR root
     // begins with ANCHOR_START_OF_LINE (i.e. `^...` with `m` flag).
     // The search loop then probes only positions 0 and after each
-    // '\n' via simd_memchr instead of running the engine at every
+    // '\n' via memchr instead of running the engine at every
     // byte (which fails the anchor 99% of the time anyway).
     //
     // `post_anchor_literal` : literal byte sequence that MUST follow
@@ -1808,7 +1810,7 @@ export struct Nfa {
     // Chain-anchored fast path for `(.*L1.*L2.*...LN.*)`-shape
     // patterns. When the HIR root is a Concat alternating `.*` (Star of
     // any-byte class) and literal runs, the match span can be computed
-    // by sequential simd_memmem for each Li -- no NFA simulation. Only
+    // by sequential memmem for each Li -- no NFA simulation. Only
     // enabled for the dotall `s` flag variant where `.` accepts all 256
     // bytes ; the line-bounded `.` variant would need a per-line scan.
     // Patterns with capture groups beyond the implicit whole-match fall
@@ -1820,12 +1822,12 @@ export struct Nfa {
     // dotall chain fastpath but for `.*L1.*L2...LN` WITHOUT the `s`
     // flag -- `.` matches any byte except '\n', so a chain is only
     // valid WITHIN a single line. `_chain_fastpath_match_at_lineseg`
-    // uses `simd_memchr('\n')` to segment the input and runs the
+    // uses `memchr('\n')` to segment the input and runs the
     // chain check per line.
     bool chain_fastpath_line_seg;
     // "Class-anchor-class" fastpath for patterns
     // of shape [cls]+X[cls]+ where X is a single literal byte (e.g.
-    // `\d+-\d+`). `simd_memchr(X)` finds candidates ; each is verified
+    // `\d+-\d+`). `memchr(X)` finds candidates ; each is verified
     // by checking the byte-class membership of X's neighbours, then
     // extended left/right to the full match span. On sherlock 1MB
     // `\d+-\d+` this drops engine dispatch from ~50K SBF candidate
@@ -1883,7 +1885,7 @@ export struct Nfa {
     // /"[^"]+"/-less, /[^/]+/-after-a-literal. The optional-bearing prefix is
     // expanded at compile time into concrete literal `litclass_forms` (longest
     // first, greedy). At match time : prefilter-memmem the leading literal ->
-    // memcmp the matching form -> simd_memchr(litclass_exit) for the class run
+    // memcmp the matching form -> memchr(litclass_exit) for the class run
     // -> emit the span. Pure scan + memchr, no DFA / engine per candidate.
     bool litclass_enabled;
     string[] litclass_forms;
@@ -2515,7 +2517,7 @@ function _extract_leading_literal(Hir* h, int hir_idx, string* out,
 // in the pattern. A "required literal run" is a maximal sequence of
 // HirBody::Literal nodes whose ANCESTORS are only Concat or Group
 // (NOT under Star/Quest/Plus/Alt/Repeat). The longest such run is
-// guaranteed to appear in any matching input, so simd_memmem for
+// guaranteed to appear in any matching input, so memmem for
 // that string is a sound quick-reject.
 //
 // Walks the HIR, tracking the current run of consecutive literals
@@ -2913,34 +2915,6 @@ function _extract_required_chain(Hir* h, string[]* out) -> void {
         push(out, current_run);
     }
 }
-
-// Byte rareness rank. Higher = MORE rare (better reject signal). Each entry is
-// `255 - BYTE_FREQUENCIES[b]`, rust-regex's table (aho-corasick
-// `util/byte_frequencies.rs`, which regex-automata reuses), whose convention is
-// higher = more COMMON. Corpus-derived over code + logs + prose, so it rates
-// structured-text bytes correctly (space=0, 'e'=2 common ; '/'=31, ':'=29 common ;
-// 'Q'=143 rare). High bytes 0xC0..0xFF are 255 (common) in rust, so they are
-// rareness 0 -- a literal non-ASCII byte is NOT chosen as a rare anchor here.
-// Written out rather than computed in a `#run`: any comptime brings the comptime
-// machinery into this module's front end (~490 ms of a cold compile).
-const u8<256> RARE_BYTE_RANK = [
-    200, 203, 204, 205, 206, 207, 208, 209, 210, 152,  13, 189, 188,  26, 211, 212,
-    213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 199, 223, 224, 225, 226, 227,
-      0, 107,  91, 106, 119,  95, 100,  82,  34,  33, 121, 133,  23,  53,  40,  31,
-     47,  35,  51,  68,  72,  76,  78,  87,  77,  55,  29,  60, 101,  71,  81, 129,
-    135,  64,  98,  61,  85,  66,  93,  94, 105,  62, 113, 118,  84,  79,  70,  88,
-     69, 143,  80,  63,  67,  99, 115, 112, 132, 122, 127, 108, 117, 109, 141,  32,
-    104,   6,  39,  17,  19,   2,  28,  37,  25,   8, 120,  75,  14,  22,   9,  11,
-     24, 116,  10,  12,   4,  20,  54,  59,  15,  41, 103,  73,  50,  74, 128, 228,
-     43,  44,  45,  42,  27,  58,  86,  96, 124,  83, 150, 175, 157, 159, 158, 174,
-     48, 110, 139, 140, 111, 125, 102, 134, 148, 123, 146, 145, 131, 144, 173, 147,
-    137, 114, 142, 126, 136, 130,  90, 138, 163, 149, 172, 183, 156, 162, 190, 176,
-     89,  18,  92,  56,  65,  30,  46,  52,  57,  38,  36,  49,  21,   7,  97,  16,
-      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
-];
 
 // Walk HIR, collect all REQUIRED single-byte literals
 // (ancestors only Concat/Group/Plus). Then return the rarest.
@@ -3707,7 +3681,7 @@ function _build_teddy_classifier(string[]* literals, int pos,
 
 // Top-level HIR -> NFA. Emits implicit save 0 / save 1 around the
 // True iff `cls` matches every byte EXCEPT exactly one -- that byte is the
-// single "exit" of a `[cls]+` run, so simd_memchr(exit) finds the run end.
+// single "exit" of a `[cls]+` run, so memchr(exit) finds the run end.
 function _class_single_exit(CharClass* cls, u8* exit_out) -> bool {
     int count = 0;
     int b = 0;
@@ -3913,7 +3887,7 @@ export function hir_to_nfa(Hir* h) -> Nfa {
         nfa.prefilter_rare1 = 0;
         nfa.prefilter_rare2 = len(lit) - 1;
         if (len(lit) >= 2) {
-            _rare_pair(data(lit), len(lit), &nfa.prefilter_rare1, &nfa.prefilter_rare2);
+            memmem_rare_pair(data(lit), len(lit), &nfa.prefilter_rare1, &nfa.prefilter_rare2);
         }
         u8 first_b = lit[nfa.prefilter_rare1];
         u8 last_b  = lit[nfa.prefilter_rare2];
@@ -4969,7 +4943,7 @@ function _pnfa_new_pos_range(PnfaBuilder* b, u8 lo, u8 hi) -> int {
 function _pnfa_add_follow(PnfaBuilder* b, u64 from_mask, u64 to_mask) -> void {
     u64 m = from_mask;
     while (m != 0) {
-        int p = simd_bsf(m);
+        int p = int(ctz(m));
         b.follow[p] = b.follow[p] | to_mask;
         m &= (m - 1);
     }
@@ -5306,7 +5280,7 @@ export function _build_pnfa(Hir* h) -> Pnfa {
         u64 f = p.follow[rp];
         u64 src_bit = u64(1) << rp;
         while (f != 0) {
-            int q = simd_bsf(f);
+            int q = int(ctz(f));
             p.rfollow[q] = p.rfollow[q] | src_bit;
             f &= (f - 1);
         }
@@ -5334,7 +5308,7 @@ const size_t PNFA_HIDE_CAP = 4096;
 function _pnfa_step(Pnfa* p, u64 s, u64 m) -> u64 {
     u64 out = 0;
     while (s != 0) {
-        int q = simd_bsf(s);
+        int q = int(ctz(s));
         s &= s - 1;
         out |= p.follow[q];
     }
@@ -5418,36 +5392,25 @@ export function _glushkov_match_any(Pnfa* p, char* input, size_t input_len) -> b
     _prof_add(PROF_GLUSHKOV, t0, input_len);
     return hit;
 }
+// One Glushkov step's union: `table[q]` for every position q set in `alive`, ORed into
+// `seed`. Over the follow table it advances the live positions a byte (`seed` = First lets a
+// fresh match start there too); over rfollow it steps them back a byte.
+function _follow_union(u64 alive, const u64* table, u64 seed) -> u64 {
+    u64 next = seed;
+    u64 a = alive;
+    while (a != 0) {
+        next |= table[ctz(a)];
+        a &= (a - 1);
+    }
+    return next;
+}
+
+// Any match at all: a first match end exists (the unanchored forward scan from 0, which a
+// nullable pattern -- `a*`, empty at 0 -- answers at once).
 function _glushkov_match_any_body(Pnfa* p, char* input, size_t input_len) -> bool {
     if (!p.supported) { return false; }
-    u64 last_mask = p.last;
-    u64 first_mask = p.first;
-    // Empty-string match only if pattern is nullable (e.g. `a*`).
-    if (p.nullable) { return true; }
-    // alive_after_byte_i = (follow_union(alive_before) | First)
-    //                       & byte_accept[byte_i]
-    // Initial alive (before any byte consumed) is empty -- fresh
-    // threads enter the alive set through the `| first` term inside
-    // the loop. Setting alive = first here would double-count and
-    // accept empty for non-nullable patterns (e.g. `a+`).
-    u64 alive = 0;
-    size_t pos = 0;
-    u64* fol = p.follow.ptr;
-    u64* bacc = p.byte_accept.ptr;
-    while (pos < input_len) {
-        u64 a = alive;
-        u64 next = first_mask;  // fresh thread starting at this byte
-        while (a != 0) {
-            int bit = simd_bsf(a);
-            next |= fol[bit];
-            a &= (a - 1);
-        }
-        next &= bacc[u8(input[pos])];
-        ++pos;
-        if ((next & last_mask) != 0) { return true; }
-        alive = next;
-    }
-    return false;
+    size_t end = 0;
+    return _glushkov_find_end_from_body(p, input, input_len, 0, &end);
 }
 
 // Count match-ends in a single forward pass. Each time (alive & last)
@@ -5465,14 +5428,7 @@ export function _glushkov_count(Pnfa* p, char* input, size_t input_len) -> int {
     u64* fol = p.follow.ptr;
     u64* bacc = p.byte_accept.ptr;
     while (pos < input_len) {
-        u64 a = alive;
-        u64 next = first_mask;
-        while (a != 0) {
-            int bit = simd_bsf(a);
-            next |= fol[bit];
-            a &= (a - 1);
-        }
-        next &= bacc[u8(input[pos])];
+        u64 next = _follow_union(alive, fol, first_mask) & bacc[u8(input[pos])];
         ++pos;
         if ((next & last_mask) != 0) {
             ++count;
@@ -5502,19 +5458,16 @@ function _glushkov_find_end_from_body(Pnfa* p, char* input, size_t input_len,
     if (p.nullable) { *out_end = at; return true; }
     u64 first_mask = p.first;
     u64 last_mask = p.last;
+    // alive_after_byte_i = (follow_union(alive_before) | First) & byte_accept[byte_i].
+    // Alive starts EMPTY: fresh threads enter through the `| First` term inside the loop.
+    // Starting it at First would count a thread twice and accept the empty string for a
+    // non-nullable pattern (`a+`).
     u64 alive = 0;
     size_t pos = at;
     u64* fol = p.follow.ptr;
     u64* bacc = p.byte_accept.ptr;
     while (pos < input_len) {
-        u64 a = alive;
-        u64 next = first_mask;
-        while (a != 0) {
-            int bit = simd_bsf(a);
-            next |= fol[bit];
-            a &= (a - 1);
-        }
-        next &= bacc[u8(input[pos])];
+        u64 next = _follow_union(alive, fol, first_mask) & bacc[u8(input[pos])];
         ++pos;
         if ((next & last_mask) != 0) { *out_end = pos; return true; }
         alive = next;
@@ -5562,14 +5515,7 @@ function _glushkov_anchored_greedy_end_body(Pnfa* p, char* input, size_t input_l
 
     u64* fol = p.follow.ptr;
     while (pos < input_len) {
-        u64 a = alive;
-        u64 next = 0;
-        while (a != 0) {
-            int bit = simd_bsf(a);
-            next |= fol[bit];
-            a &= (a - 1);
-        }
-        next &= bacc[u8(input[pos])];
+        u64 next = _follow_union(alive, fol, 0) & bacc[u8(input[pos])];
         ++pos;
         if ((next & last_mask) != 0) { last_end = pos; }
         if (next == 0) { return last_end; }
@@ -5633,14 +5579,7 @@ function _glushkov_find_start_body(Pnfa* p, char* input, size_t end,
         }
         if (pos <= lower_bound) { return best_start; }
         // Step backward : alive_new = reverse_follow_union(alive)
-        u64 a = alive;
-        u64 next = 0;
-        while (a != 0) {
-            int bit = simd_bsf(a);
-            next |= rfol[bit];
-            a &= (a - 1);
-        }
-        alive = next;
+        alive = _follow_union(alive, rfol, 0);
         --pos;
     }
 }
@@ -5670,14 +5609,7 @@ function _glushkov_find_end(Pnfa* p, char* input, size_t input_len, size_t at_po
     while (pos < input_len) {
         // Step : alive_next = (union of follow[p] for p in alive)
         //                     & byte_accept[input[pos]]
-        u64 a = alive;
-        u64 next = 0;
-        while (a != 0) {
-            int bit = simd_bsf(a);
-            next |= fol[bit];
-            a &= (a - 1);
-        }
-        next &= bacc[u8(input[pos])];
+        u64 next = _follow_union(alive, fol, 0) & bacc[u8(input[pos])];
         ++pos;
         if ((next & last_mask) != 0) {
             *out_match_end = pos;
@@ -5914,7 +5846,7 @@ export struct LazyDfa {
     // state's id or DFA_UNKNOWN / DFA_DEAD; transitions[row + num_classes] is the state's
     // ACCELERATION byte: ACCEL_UNCOMPUTED, ACCEL_NONE, or 0..255, the SINGLE byte on which
     // the state leaves its self-loop -- a state that self-loops on every byte but one (the
-    // [^ ]+ URL-body case) skips its run with a simd_memchr to that byte (_dfa_accel_byte).
+    // [^ ]+ URL-body case) skips its run with a memchr to that byte (_dfa_accel_byte).
     // In the row, so the hot loop reads it without the division a state index would cost.
     u32[] transitions;
     int stride;
@@ -6514,7 +6446,7 @@ function _onepass_run_at_body(OnePassDfa* dfa, char* input, size_t n, size_t fro
             for 0..ns_z : s { sl[s] = wk[s]; }
             u64 mw = smw[state];
             while (mw != 0) {
-                sl[size_t(simd_bsf(mw))] = pos;
+                sl[ctz(mw)] = pos;
                 mw &= mw - 1;
             }
             matched = true;
@@ -6525,7 +6457,7 @@ function _onepass_run_at_body(OnePassDfa* dfa, char* input, size_t n, size_t fro
         if ((nxt & 0x80000000) != 0) { break; }      // ONEPASS_DEAD : no edge
         u64 tw = tw_[idx];
         while (tw != 0) {
-            wk[size_t(simd_bsf(tw))] = pos;
+            wk[ctz(tw)] = pos;
             tw &= tw - 1;
         }
         state = nxt;
@@ -7054,7 +6986,7 @@ function _dfa_compute_transition_body(LazyDfa* dfa, Nfa* nfa, int state_idx, int
                      : _ctx_is_mid(cur_prev) ? DFA_CTX_MID0 : _byte_ctx(rep);
         u16 need = cur.look_need;
         while (need != 0 && !resolve) {
-            u16 k = u16(simd_bsf(need));
+            u16 k = u16(ctz(need));
             need &= need - 1;
             resolve = _look_holds(u8(k), cur_prev, next_ctx);
         }
@@ -7298,7 +7230,7 @@ function _dfa_clear_cache(LazyDfa* dfa, Nfa* nfa, int keep_idx) -> int {
 }
 
 // Quick-reject helper : returns true if the required
-// substring (if any) does NOT appear in input. Single simd_memmem
+// substring (if any) does NOT appear in input. Single memmem
 // call. Used by match/find/find_match/find_all/count_matches
 // before any engine work. For patterns like .*foo.*bar with no
 // matches, this returns in ~17us on a 1MB input instead of the
@@ -7318,7 +7250,7 @@ function _required_literal_rejects_body(Nfa* nfa, char* input, size_t input_len)
     }
     size_t lit_len = len(nfa.required_literal);
     if (input_len < lit_len) { return true; }
-    size_t off = _simd_memmem(input, input_len,
+    size_t off = memmem(input, input_len,
                               data(nfa.required_literal), lit_len);
     return off >= input_len;
 }
@@ -7326,7 +7258,7 @@ function _required_literal_rejects_body(Nfa* nfa, char* input, size_t input_len)
 // Reject input that doesn't contain ALL required
 // substrings in document order. For each chain element Lk, search
 // for it starting AFTER the previous element's match-end. If any
-// Lk isn't found, reject. Each simd_memmem is ~17us on 1MB and
+// Lk isn't found, reject. Each memmem is ~17us on 1MB and
 // short-circuits early when text shrinks past Lk-1's match-end.
 function _required_chain_rejects(Nfa* nfa, char* input, size_t input_len) -> bool {
     if (!nfa.required_chain_enabled) { return false; }
@@ -7343,7 +7275,7 @@ function _required_chain_rejects_body(Nfa* nfa, char* input, size_t input_len) -
         size_t lit_len = len(nfa.required_chain[i]);
         if (pos + lit_len > input_len) { return true; }
         size_t avail = input_len - pos;
-        size_t off = _simd_memmem(u8*(input) +@ pos, avail,
+        size_t off = memmem(u8*(input) +@ pos, avail,
                                   data(nfa.required_chain[i]), lit_len);
         if (off >= avail) { return true; }
         pos += off + lit_len;
@@ -7353,7 +7285,7 @@ function _required_chain_rejects_body(Nfa* nfa, char* input, size_t input_len) -
 }
 
 // Try to match a `.*L1.*L2.*...LN` chain at `start_pos`,
-// using sequential simd_memmem for each literal. Returns the match END
+// using sequential memmem for each literal. Returns the match END
 // position (= LN_end) on success, or -1 if no valid chain exists.
 //
 // Greedy LN handling : after finding the leftmost L1..L_{N-1} chain
@@ -7380,7 +7312,7 @@ function _chain_fastpath_match_at(Nfa* nfa, char* input, size_t input_len,
         size_t Li_len = len(Li);
         if (Li_len == 0 || cur + Li_len > input_len) { return -1; }
         size_t avail = input_len - cur;
-        size_t off = _simd_memmem(u8*(input) +@ cur, avail,
+        size_t off = memmem(u8*(input) +@ cur, avail,
                                   data(Li), Li_len);
         if (off >= avail) { return -1; }
         cur += off + Li_len;
@@ -7395,7 +7327,7 @@ function _chain_fastpath_match_at(Nfa* nfa, char* input, size_t input_len,
     size_t pos = cur;
     while (pos + LN_len <= input_len) {
         size_t avail = input_len - pos;
-        size_t off = _simd_memmem(u8*(input) +@ pos, avail,
+        size_t off = memmem(u8*(input) +@ pos, avail,
                                   data(LN), LN_len);
         if (off >= avail) { break; }
         last_LN_end = int(pos + off + LN_len);
@@ -7425,7 +7357,7 @@ function _cac_next_anchor(char* input, size_t input_len, size_t from_pos,
             if (u8(input[pos + k]) == anchor) { mask |= size_t(1) << k; }
         }
         while (mask != 0) {
-            size_t x = pos + simd_bsf(mask);
+            size_t x = pos + ctz(mask);
 if (_cac_neighbours_in(input, input_len, x, bmp)) { return x; }
             mask &= mask - 1;
         }
@@ -7439,11 +7371,11 @@ if (_cac_neighbours_in(input, input_len, x, bmp)) { return x; }
 }
 
 // `[cls]+ X [cls]+` fastpath. Scan for the anchor byte
-// (simd_memchr), and for each hit check that the immediate neighbours
+// (memchr), and for each hit check that the immediate neighbours
 // belong to the class. Extend left/right greedily to the full span.
 // Returns (start, end) via out-pointers on hit ; false on no match.
 //
-// The three-pointer scan (simd_memchr for X + O(1) class checks for
+// The three-pointer scan (memchr for X + O(1) class checks for
 // neighbours + linear class extend for the run boundaries) drops
 // sherlock 1MB `\d+-\d+` engine dispatch from ~50K SBF positions to
 // ~5K anchors * 5% digit-neighbour rate = ~250 confirmed candidates,
@@ -7470,7 +7402,7 @@ function _cac_fastpath_find_body(Nfa* nfa, char* input, size_t input_len,
         // Find the next anchor whose immediate neighbours are both in the
         // class. The anchor scan + the two neighbour tests loop inside one
         // function (_cac_next_anchor), so a dash-dense corpus does not pay a
-        // _simd_memchr call + anchor broadcast per failing candidate.
+        // memchr call + anchor broadcast per failing candidate.
         size_t X_at = _cac_next_anchor(input, input_len, search_from, anchor, bmp);
         if (X_at >= input_len) { return false; }
         // Extend left through the class, but never past start_pos (so
@@ -7533,10 +7465,10 @@ function _chain_fastpath_dispatch_body(Nfa* nfa, char* input, size_t input_len,
 // chain is valid only WITHIN a single line.
 //
 // Prose 1MB has ~16K lines averaging 60 bytes each ; iterating per-
-// line + running N simd_memmems per line dominates 1MB scan time
+// line + running N memmems per line dominates 1MB scan time
 // vs. a single Glushkov pass. Instead, we drive off L1 : one full-
-// input `simd_memmem(L1)` finds every candidate globally, and for
-// each hit we clip to the enclosing line via `simd_memchr('\n')`
+// input `memmem(L1)` finds every candidate globally, and for
+// each hit we clip to the enclosing line via `memchr('\n')`
 // forward from the hit and validate L2..LN within that clip. Sherlock
 // 1MB has <100 `foo` occurrences ; each triggers one memchr + one
 // memmem, i.e. ~200 SIMD passes instead of 48K.
@@ -7552,14 +7484,14 @@ function _chain_fastpath_match_at_lineseg(Nfa* nfa, char* input,
     size_t search_from = start_pos;
     while (search_from + L1_len <= input_len) {
         size_t avail = input_len - search_from;
-        size_t off = _simd_memmem(u8*(input) +@ search_from, avail,
+        size_t off = memmem(u8*(input) +@ search_from, avail,
                                   data(L1), L1_len);
         if (off >= avail) { return -1; }
         size_t L1_at = search_from + off;
         size_t L1_end = L1_at + L1_len;
         // Clip to the enclosing line -- L2..LN must fit in [L1_end, line_end).
         size_t clip_avail = input_len - L1_end;
-        size_t nl_off = _simd_memchr(u8*(input) +@ L1_end, clip_avail, '\n');
+        size_t nl_off = memchr(u8*(input) +@ L1_end, clip_avail, '\n');
         size_t line_end = (nl_off >= clip_avail) ? input_len : (L1_end + nl_off);
 
         // Walk L2..L_{N-1} within the clip.
@@ -7572,7 +7504,7 @@ function _chain_fastpath_match_at_lineseg(Nfa* nfa, char* input,
                 line_ok = false; break;
             }
             size_t sub_avail = line_end - cur;
-            size_t sub_off = _simd_memmem(u8*(input) +@ cur, sub_avail,
+            size_t sub_off = memmem(u8*(input) +@ cur, sub_avail,
                                           data(Li), Li_len);
             if (sub_off >= sub_avail) { line_ok = false; break; }
             cur += sub_off + Li_len;
@@ -7586,7 +7518,7 @@ function _chain_fastpath_match_at_lineseg(Nfa* nfa, char* input,
                 size_t pos = cur;
                 while (pos + LN_len <= line_end) {
                     size_t sub_avail = line_end - pos;
-                    size_t sub_off = _simd_memmem(u8*(input) +@ pos, sub_avail,
+                    size_t sub_off = memmem(u8*(input) +@ pos, sub_avail,
                                                   data(LN), LN_len);
                     if (sub_off >= sub_avail) { break; }
                     last_LN_end = int(pos + sub_off + LN_len);
@@ -7609,7 +7541,7 @@ function _chain_fastpath_match_at_lineseg(Nfa* nfa, char* input,
 }
 
 // Reject input that doesn't contain the rare anchor byte.
-// Single simd_memchr pass ; ~17us on 1MB.
+// Single memchr pass ; ~17us on 1MB.
 function _rare_byte_rejects(Nfa* nfa, char* input, size_t input_len) -> bool {
     if (!nfa.rare_byte_enabled) { return false; }
     u64 t0 = _prof_t0();
@@ -7619,7 +7551,7 @@ function _rare_byte_rejects(Nfa* nfa, char* input, size_t input_len) -> bool {
 }
 function _rare_byte_rejects_body(Nfa* nfa, char* input, size_t input_len) -> bool {
     if (input_len == 0) { return true; }
-    size_t off = _simd_memchr(input, input_len, nfa.rare_byte);
+    size_t off = memchr(input, input_len, nfa.rare_byte);
     return off >= input_len;
 }
 
@@ -7657,7 +7589,7 @@ function _nfa_rejects(Nfa* nfa, char* input, size_t input_len) -> bool {
     return _nfa_literal_rejects(nfa, input, input_len) || _first_byte_rejects(nfa, input, input_len);
 }
 
-// Debug flag for the _simd_memmem Muła combined-block AVX2 path.
+// Debug flag for the memmem Muła combined-block AVX2 path.
 // When true, each chunk emits an mfirst / mlast side-probe and prints
 // the mask compared against the AND-of-independent-scans. Left in the
 // source so an encoder regression on the VEX auto-SIB path surfaces via
@@ -7744,7 +7676,7 @@ function _teddy_next(u8* tbl, u8* offs, char* input, size_t n, TeddyScan* sc) ->
 #endif
     while (true) {
         if (sc.mask != 0) {
-            int bit = simd_bsf(sc.mask);
+            int bit = int(ctz(sc.mask));
             sc.mask &= sc.mask - 1;
             return sc.base + bit;
         }
@@ -8514,7 +8446,7 @@ struct DfaStep { int why; size_t pos; u32 state; size_t last_match; }
 }
 // A self-loop state's run: the offset of its exit byte `b` in src[0..n), or n.
 #noinline function _dfa_accel_skip(u8* src, size_t n, u8 b) -> size_t {
-    return _simd_memchr(src, n, b);
+    return memchr(src, n, b);
 }
 
 // Bit k set when at[k], k < 16, is a, b or d (the mask-build idiom: one 16-byte compare
@@ -8542,7 +8474,7 @@ const int FB_SHORT_WINDOWS = 8;
     for 0..FB_SHORT_WINDOWS : k {
         if (p + 16 > end) { return _first_byte_tail(in, pos, p, end, a, b, d); }
         size_t mask = _first_byte_mask16(in +@ p, a, b, d);
-        if (mask != 0) { return p + simd_bsf(mask); }
+        if (mask != 0) { return p + ctz(mask); }
         p += 16;
     }
     return _first_byte_next_long(in, pos, p, end, a, b, d);
@@ -8553,7 +8485,7 @@ const int FB_SHORT_WINDOWS = 8;
     size_t p = from;
     while (p + 16 <= end) {
         size_t mask = _first_byte_mask16(in +@ p, a, b, d);
-        if (mask != 0) { return p + simd_bsf(mask); }
+        if (mask != 0) { return p + ctz(mask); }
         p += 16;
     }
     return _first_byte_tail(in, pos, p, end, a, b, d);
@@ -8565,7 +8497,7 @@ function _first_byte_tail(u8* in, size_t pos, size_t p, size_t end, u8 a, u8 b, 
     if (end - pos >= 16) {
         size_t w = end - 16;   // overlaps the last full window; bits below p are scanned
         size_t mask = _first_byte_mask16(in +@ w, a, b, d) >> (p - w);
-        return mask != 0 ? p + simd_bsf(mask) : end;
+        return mask != 0 ? p + ctz(mask) : end;
     }
     while (p < end) {
         u8 c = in[p];
@@ -9756,166 +9688,13 @@ export function _revinner_start_probe(Re* r, char* input, size_t n, size_t lit_p
 // Search API
 // =============================================================================
 
-// Phorm-side memchr : returns first index of `target` in `src[0..n)`
-// or `n` if not found. Replaces the C++ `simd_memchr` intrinsic
-// (a thin `std::memchr` wrapper).
-//
-// Two-stage single-block AVX2 kernel :
-//   Stage 1 : 32-byte aligned-region scan over src[0..last_chunk),
-//             where last_chunk = n & ~31. All in one #asm block so
-//             the target broadcast lives in ymm0 across all iters.
-//   Stage 2 : if no Stage-1 hit AND (n & 31) != 0, do ONE more 32-byte
-//             scan at src[n-32..n] (unaligned, overlapping the last
-//             aligned chunk). Mask off bits < (n-32-last_chunk_end)
-//             to skip already-scanned positions. Zero scalar tail :
-//             every byte in [0..n) is covered by exactly one or two
-//             32-byte SIMD reads.
-//
-// n < 32 is the awkward case : the single overlapping load would
-// under-read. We fall through to a masked scalar loop, but it's
-// bounded at 31 bytes so its cost is O(1) not O(n).
-// Cross-module stub for isolating raw Phorm function-call overhead vs
-// the C++ intrinsic dispatch. Same signature as _simd_memchr but the
-// body does nothing but return 0. Kept in this module (not the bench
-// file) so the caller sees a cross-module import path identical to
-// how it reaches _simd_memchr.
-export function _simd_memchr_stub(u8* src, size_t n, u8 target) -> size_t {
-    return 0;
-}
-
-// First index of `target` in src[0..n), or n. A 32-byte match mask per chunk,
-// then a scalar tail.
-export function _simd_memchr(u8* src, size_t n, u8 target) -> size_t {
-    size_t i = 0;
-    while (i + 32 <= n) {
-        // Bit k set iff src[i + k] is the target byte.
-        size_t mask = 0;
-        for 0..32 : k {
-            if (src[i + k] == target) { mask |= size_t(1) << k; }
-        }
-        if (mask != 0) { return i + simd_bsf(mask); }
-        i += 32;
-    }
-    while (i < n) {
-        if (src[i] == target) { return i; }
-        ++i;
-    }
-    return n;
-}
-
-// Phorm-side memmem : Muła first+last byte AVX2 scan + memcmp verify.
-// Two 32-byte loads per chunk, one shifted by (m-1), AND their PCMPEQB
-// masks -- positions where the mask bit is set are candidates where
-// BOTH src[i]==needle[0] AND src[i+m-1]==needle[m-1] hold. Middle
-// bytes are verified by memcmp for m >= 3 ; m == 2 needs no verify
-// (the AND-mask IS the answer). m == 1 delegates to _simd_memchr.
-//
-// The outer chunk loop is Phorm-level because the mask-walk + verify
-// necessarily escapes to Phorm ; the ratio of "chunk scans" to
-// "verified matches" for prose text is >100 (first+last is highly
-// selective), so per-chunk boundary cost is amortised.
-//
-// Broadcast setup is hoisted into a dedicated one-shot #asm block that
-// leaks nothing to registers -- the chunk-scan block re-broadcasts
-// each iter (2-cycle amortized cost), which the register allocator
-// couldn't hoist anyway because #asm blocks are opaque.
-// SSE-only tiny-buffer variant. Mirrors the C++ intrinsic's shape :
-// single-byte broadcast, 16-byte PCMPEQB / PMOVMSKB per chunk, inline
-// byte-compare verify, scalar tail. Deliberately touches NO VEX-encoded
-// instructions -- staying in the SSE state avoids the ~70-cycle SSE↔AVX
-// transition penalty that dominates tiny-buffer calls into the AVX2
-// Muła kernel. No VZEROUPPER (nothing to zero) ; the dispatch stays
-// per-call cheap.
-// PRECONDITION : m >= 2. SIMD-augmented port of the C++ phorm_simd_memmem
-// (platphorm/runtime_simd.cpp:87). Inline SSE 16-byte chunk scan finds
-// first-byte candidates ; Phorm-side verifies each via inline byte-cmp.
-// The asm block is inlined into the outer loop (rather than factored to
-// a helper) : a 256-chunk 4KB scan would otherwise pay 256 CALL
-// prologues/epilogues, dominating the actual SIMD work. Same shape as
-// `_alt_lit_scan` which faced the same tradeoff.
-export function _simd_memmem_sse(u8* src, size_t n, u8* needle, size_t m,
-                                 size_t head, size_t tail) -> size_t {
-    if (m > n) { return n; }
-    size_t last = n - m;
-    size_t i = 0;
-    u8 first = needle[0];
-    if (last >= 15) {
-        size_t simd_end = last - 15;
-        while (i <= simd_end) {
-            // Bit k set iff src[i + k] is the needle's first byte.
-            size_t mask = 0;
-            for 0..16 : k {
-                if (src[i + k] == first) { mask |= size_t(1) << k; }
-            }
-            while (mask != 0) {
-                size_t bit = simd_bsf(mask);
-                size_t pos = i + bit;
-                if (pos > last) { break; }
-                if (_whole_needle_at(src +@ pos, needle, m, head, tail)) { return pos; }
-                mask &= (mask - 1);
-            }
-            i += 16;
-        }
-    }
-    // Scalar tail : positions past simd_end (last 15 bytes).
-    while (i <= last) {
-        if (src[i] == first && _whole_needle_at(src +@ i, needle, m, head, tail)) { return i; }
-        ++i;
-    }
-    return n;
-}
-
-// The kernels' one verify. A kernel filters on its m-byte needle's bytes; the WHOLE needle
-// is `head` bytes before it and `tail` after it (_memmem_by_pair's rare-pair sub-needle,
-// or 0 / 0), so a candidate at `at` matches when all head + m + tail bytes do. Checking
-// them here keeps a candidate that fails outside the filter needle inside the kernel's
-// scan: returning it would make the caller re-enter the kernel once per such candidate (1282
-// times a call for `foo` on logs_1m, where the rare pair is the adjacent `fo`).
-// A byte loop rather than memcmp, which is a call per candidate.
-function _whole_needle_at(u8* at, u8* needle, size_t m, size_t head, size_t tail) -> bool {
-    u8* s = at -@ head;
-    u8* w = needle -@ head;
-    for 0..(head + m + tail) : k {
-        if (s[k] != w[k]) { return false; }
-    }
-    return true;
-}
-
-// The offsets o1 < o2 of the needle's two RAREST bytes by RARE_BYTE_RANK (memchr::memmem's
-// rare-byte choice), at distinct values where the needle has two. The first/last Mula
-// filter lets through every position whose first and last bytes match; on Cyrillic those
-// are the commonest lead and continuation bytes (rebar's sherlock-ru: 10,385 candidates
-// for 724 matches), where the rarest pair passes 725. PRECONDITION: m >= 2.
-//
-// Between equally rare second bytes, the one FARTHER from the first: bytes next to each
-// other in text are correlated, so an adjacent pair passes far more. `foo` over logs_1m:
-// `fo` 1282 positions, `f?o` none.
-function _rare_pair(u8* needle, size_t m, size_t* o1, size_t* o2) -> void {
-    size_t a = 0;
-    for 1..m : i {
-        if (RARE_BYTE_RANK[needle[i]] > RARE_BYTE_RANK[needle[a]]) { a = i; }
-    }
-    size_t b = m;
-    for 0..m : i {
-        if (i == a || needle[i] == needle[a]) { continue; }
-        if (b == m || RARE_BYTE_RANK[needle[i]] > RARE_BYTE_RANK[needle[b]]) { b = i; continue; }
-        size_t di = i > a ? i - a : a - i;
-        size_t db = b > a ? b - a : a - b;
-        if (RARE_BYTE_RANK[needle[i]] == RARE_BYTE_RANK[needle[b]] && di > db) { b = i; }
-    }
-    if (b == m) { b = a == 0 ? m - 1 : 0; }   // one byte value throughout: any other offset
-    *o1 = a < b ? a : b;
-    *o2 = a < b ? b : a;
-}
-
-// The first occurrence of `needle` (m bytes) at or after `pos` in data[0..n), or n:
-// the SUB-NEEDLE needle[o1..o2] -- the rare pair as its first and last bytes -- searched
-// with a first/last kernel over the haystack shifted by o1, so a hit's position is the
-// whole needle's start; then the bytes before o1 and after o2 are compared. The kernel is
-// the windowed SSE / AVX prefilter scan with the caller's broadcasts of needle[o1] and
-// needle[o2] when `b1` is given, else _simd_memmem_fl.
+// The first occurrence of `needle` (m bytes) at or after `pos` in data[0..n), or n, by its
+// rare pair needle[o1], needle[o2] (memmem_rare_pair): the windowed SSE / AVX prefilter scan
+// with the caller's broadcasts of needle[o1] and needle[o2] when `b1` is given, else
+// simd_scan's memmem_pair.
 function _memmem_by_pair(u8* data, size_t n, size_t pos, u8* needle, size_t m, size_t o1,
                          size_t o2, u8* b1, u8* b2) -> size_t {
+    if (b1 ==@ null) { return memmem_pair(data, n, pos, needle, m, o1, o2); }
     if (n < m || pos > n - m) { return n; }
     size_t tail = m - 1 - o2;
     size_t m2 = o2 - o1 + 1;
@@ -9924,397 +9703,8 @@ function _memmem_by_pair(u8* data, size_t n, size_t pos, u8* needle, size_t m, s
     if (pos + m2 > n2) { return n; }
     // The kernel verifies the whole needle (the o1 bytes before the sub-needle, the tail
     // after it), so its first hit is the answer.
-    if (b1 !=@ null) {
-        size_t s = _scan_mula_window(sub, n2, pos, needle +@ o1, m2, b1, b2, o1, tail);
-        return s < n2 ? s : n;
-    }
-    size_t off = _simd_memmem_fl(sub +@ pos, n2 - pos, needle +@ o1, m2, o1, tail);
-    return off < n2 - pos ? pos + off : n;
-}
-
-// First position of the m-byte needle in src[0..n), or n, filtered on its rare pair.
-// PRECONDITION : m >= 2.
-export function _simd_memmem(u8* src, size_t n, u8* needle, size_t m) -> size_t {
-    size_t o1 = 0;
-    size_t o2 = m - 1;
-    _rare_pair(needle, m, &o1, &o2);
-    return _memmem_by_pair(src, n, 0, needle, m, o1, o2, null, null);
-}
-
-// Dispatcher : picks between the SSE variant (no VZEROUPPER and no
-// SSE<->AVX transition penalty per call) below 32768 bytes and the AVX2 Mula
-// kernel (throughput at large sizes) from there up.
-// Filters on the needle's FIRST and LAST bytes (_simd_memmem picks better ones); a hit
-// has the whole needle, `head` bytes before it and `tail` after (_whole_needle_at).
-// PRECONDITION : m >= 2.
-function _simd_memmem_fl(u8* src, size_t n, u8* needle, size_t m,
-                         size_t head, size_t tail) -> size_t {
-    // Threshold measured on Skylake-class hardware : inlined-asm SSE
-    // variant matches C++ SSE through ~16KB and slightly wins at 4KB ;
-    // AVX Muła kernel only pays off at ~64KB where its 2x throughput
-    // dominates the setup cost. Below the threshold, SSE avoids
-    // VZEROUPPER + SSE<->AVX state transitions entirely.
-    if (n < 32768) { return _simd_memmem_sse(src, n, needle, m, head, tail); }
-    // AVX path : build the two 32-byte first/last broadcast vectors ONCE via
-    // plain integer stores -- there is NO legacy-SSE MOVD in the VEX scan
-    // loop, so no Skylake AVX<->SSE transition penalty -- then hand pointers
-    // to the leaf kernel. Hot per-candidate callers (the nfa prefilter path)
-    // skip this by passing their prebuilt nfa broadcast buffers directly.
-    u8<32> fb;
-    u8<32> lb;
-    u8 fb0 = needle[0];
-    u8 lb0 = needle[m - 1];
-    for 0..32 : k {
-        fb[k] = fb0;
-        lb[k] = lb0;
-    }
-    return _simd_memmem_avx(src, n, needle, m, &fb[0], &lb[0], head, tail);
-}
-
-// PRECONDITION : m >= 2. Callers pass m==1 to _simd_memchr directly
-// (see e.g. _scan_for_substring). First position of the m-byte needle in
-// src[0..n), or n. Mula first+last filter over 32 candidate starts per chunk,
-// the whole needle verified per candidate (`head` bytes before needle[0], `tail`
-// after needle[m-1]: _whole_needle_at), then a scalar tail. `first_bcast` /
-// `last_bcast` are the caller's prebuilt broadcasts of needle[0] / needle[m-1];
-// byte 0 of each is the byte itself.
-//
-// #asm, as Teddy is: regex keeps #asm for a routine Rust's regex stack writes with SIMD
-// intrinsics, and memchr::memmem is one. The plain loop (scan-loop split + wide scan +
-// candidate loop) runs at 1.03-1.16x of this by needle density; that loop's shape is
-// pinned by conphorm on a copy of it. regex_native's kernel, but verifying the whole
-// needle: returning a rare-pair sub-needle's hit that fails outside it, and re-entering
-// the kernel per such candidate, doubles `foo` over logs_1m (30.2 against 15.2 us).
-export function _simd_memmem_avx(u8* src, size_t n, u8* needle, size_t m,
-                                 u8* first_bcast, u8* last_bcast,
-                                 size_t head, size_t tail) -> size_t {
-    // Leaf AVX2 first+last Mula memmem. The two 32-byte broadcast vectors are
-    // PRE-COMPUTED by the caller (the nfa builds prefilter_first_bcast /
-    // _last_bcast once at hir_to_nfa time ; the generic dispatcher builds them
-    // once on its stack) and passed as pointers -- loaded here with a pure-VEX
-    // `VMOVDQU`, NEVER re-broadcast. This mirrors rust memchr::memmem, which
-    // `vmovdqa`s its broadcast vectors straight from the prebuilt Searcher
-    // struct. Skipping the per-call `MOVD`+`VPBROADCASTB` (a legacy-SSE op
-    // feeding a VEX loop) avoids the Skylake AVX<->SSE transition penalty that
-    // would dominate SHORT per-call scans (~9x on dense-hit /api/v).
-    //
-    // The whole scan + candidate verify + short tail runs in ONE #asm block.
-    // `head` / `tail` arrive in rsi / rdi, callee-saved on Win64, so the
-    // function saves them once per call; the scan itself touches only the
-    // volatile registers. Because the 32-byte first/last compares tile
-    // positions [0, last] with no gap (the last chunk at i = last-31 covers
-    // [last-31, last]), SIMD-region exhaustion means not-found directly -- the
-    // scalar tail is only reached when last < 31 (buffer too short for a single
-    // 32-byte last-lane load).
-    //
-    // Register plan (all volatile) :
-    //   rcx = src (kept)      rdx = n -> simd_end      rax = i / al scratch / ret
-    //   r8  = first_bcast ptr -> mask       r9 = last_bcast ptr -> scratch
-    //   r10 = needle ptr -> src_last (hot loop) -> k (verify, reloaded)
-    //   r11 = m -> scratch    ymm0/ymm2 = broadcasts   ymm1/ymm3 = scan
-    //   rsi = head            rdi = tail (read once, into slots)
-    // PRECONDITION : m >= 2.
-    size_t ret;
-    #asm out(rax, ret),
-         in(rcx, src), in(rdx, n),
-         in(r8, first_bcast), in(r9, last_bcast),
-         in(r10, needle), in(r11, m),
-         in(rsi, head), in(rdi, tail),
-         clobber(ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8,
-                 ymm9, ymm10, ymm11, ymm12)
-    {
-        local i64 n_slot;         // haystack length (not-found sentinel)
-        local i64 last_slot;      // last valid start = n - m
-        local i64 needle_slot;    // needle base ptr (tail filter)
-        local i64 mid_len_slot;   // m - 2 (the tail filter's last-byte index - 1)
-        local i64 src_last_slot;  // src + m - 1 (last-byte lane base)
-        local i64 i_slot;         // chunk counter spill across `al` reuse
-        local i64 pos_slot;       // candidate start (verify)
-        local i64 end1_slot;      // single-chunk bound = simd_end1 = last - 31
-        local i64 phase_slot;     // 64 = in 2x pair loop, 32 = in single-chunk loop
-        local i64 head_slot;      // whole-needle bytes before needle[0]
-        local i64 whole_slot;     // the whole needle = needle - head
-        local i64 whole_len_slot; // head + m + tail
-
-        // --- one-time setup : pure-VEX broadcast loads, no legacy SSE ---
-        VMOVDQU ymm0, [r8];              // ymm0 = broadcast(needle[0])
-        VMOVDQU ymm2, [r9];              // ymm2 = broadcast(needle[m-1])
-        MOV  [head_slot], rsi;
-        LEA  r9, [rsi + rdi];
-        ADD  r9, r11;
-        MOV  [whole_len_slot], r9;       // head + m + tail
-        MOV  r9, r10;
-        SUB  r9, rsi;
-        MOV  [whole_slot], r9;           // needle - head
-        MOV  [n_slot], rdx;              // stash n
-        MOV  [needle_slot], r10;         // stash needle
-        LEA  r9, [r11 - 2];              // mid_len = m - 2
-        MOV  [mid_len_slot], r9;
-        LEA  r10, [rcx + r11 - 1];       // src_last = src + (m - 1)
-        MOV  [src_last_slot], r10;
-        MOV  r9, rdx;
-        SUB  r9, r11;                    // r9 = last = n - m
-        MOV  [last_slot], r9;
-
-        CMP  r9, 31;
-        JB   tail_only;                  // last < 31 : no SIMD region
-
-        MOV  r11, r9;
-        SUB  r11, 31;                    // simd_end1 = last - 31 (single-chunk bound)
-        MOV  [end1_slot], r11;
-        XOR  eax, eax;                   // i = 0
-        CMP  r9, 255;
-        JAE  oct_setup;                  // last >= 255 : room for a 256B octet -> 8x loop
-        CMP  r9, 127;
-        JAE  quad_setup;                 // last >= 127 : room for a 128B quad -> 4x loop
-        MOV  rdx, r11;                   // else single-chunk only, bound = simd_end1
-        JMP  single_recheck;
-      oct_setup:
-        MOV  rdx, r9;
-        SUB  rdx, 255;                   // simd_end8 = last - 255 (all 8 chunks in range)
-        JMP  oct_recheck;
-      quad_setup:
-        MOV  rdx, r9;
-        SUB  rdx, 127;                   // simd_end4 = last - 127 (all 4 chunks in range)
-        JMP  quad_recheck;
-
-        // 8x tier : same OR-reduce, ONE VPMOVMSKB per 256B (p0 movemask /8). Keeps
-        // all 8 per-chunk masks (mask0/1 in ymm1/ymm4 ; mask2..7 in ymm7..ymm12,
-        // which survive the GP-only sub-walks) so a candidate is disambiguated as
-        // FOUR 64-bit halves. Exhaust falls into the 4x tier for the 128..255B
-        // remainder. 13 live YMM (ymm6..12 are Win64 callee-saved) : the extra
-        // movemask amortization is paid for with the added save/restore +
-        // front-end pressure.
-      oct_advance:                       // 8x no-candidate re-entry (256B stride)
-        ADD  rax, 256;
-      oct_recheck:
-        CMP  rax, rdx;                   // rdx = simd_end8 = last - 255
-        JA   oct_done;                   // < 8 chunks left -> 4x remainder
-      oct_scan:
-        VPCMPEQB ymm1,  ymm0, [rcx + rax];         VPCMPEQB ymm3, ymm2, [r10 + rax];         VPAND ymm1,  ymm1,  ymm3;   // mask0
-        VPCMPEQB ymm4,  ymm0, [rcx + rax + 32];    VPCMPEQB ymm5, ymm2, [r10 + rax + 32];    VPAND ymm4,  ymm4,  ymm5;   // mask1
-        VPCMPEQB ymm7,  ymm0, [rcx + rax + 64];    VPCMPEQB ymm3, ymm2, [r10 + rax + 64];    VPAND ymm7,  ymm7,  ymm3;   // mask2
-        VPCMPEQB ymm8,  ymm0, [rcx + rax + 96];    VPCMPEQB ymm5, ymm2, [r10 + rax + 96];    VPAND ymm8,  ymm8,  ymm5;   // mask3
-        VPCMPEQB ymm9,  ymm0, [rcx + rax + 128];   VPCMPEQB ymm3, ymm2, [r10 + rax + 128];   VPAND ymm9,  ymm9,  ymm3;   // mask4
-        VPCMPEQB ymm10, ymm0, [rcx + rax + 160];   VPCMPEQB ymm5, ymm2, [r10 + rax + 160];   VPAND ymm10, ymm10, ymm5;   // mask5
-        VPCMPEQB ymm11, ymm0, [rcx + rax + 192];   VPCMPEQB ymm3, ymm2, [r10 + rax + 192];   VPAND ymm11, ymm11, ymm3;   // mask6
-        VPCMPEQB ymm12, ymm0, [rcx + rax + 224];   VPCMPEQB ymm5, ymm2, [r10 + rax + 224];   VPAND ymm12, ymm12, ymm5;   // mask7
-        VPOR ymm6, ymm1, ymm4;
-        VPOR ymm6, ymm6, ymm7;
-        VPOR ymm6, ymm6, ymm8;
-        VPOR ymm6, ymm6, ymm9;
-        VPOR ymm6, ymm6, ymm10;
-        VPOR ymm6, ymm6, ymm11;
-        VPOR ymm6, ymm6, ymm12;                  // acc = OR of all 8 per-chunk masks
-        VPMOVMSKB r8d, ymm6;                     // ONE movemask / 256B
-        TEST r8, r8;
-        JE   oct_advance;                // no candidate in 256B -> advance 256
-        // candidate : walk 4 64-bit halves (0|1 @ rax, 2|3 @ +64, 4|5 @ +128, 6|7 @ +192)
-      oct_cand:
-        VPMOVMSKB r8d, ymm1;  VPMOVMSKB r9d, ymm4;  SHL r9, 32;  OR r8, r9;
-        JZ   oct_h1;
-        MOV  r11, 4;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_h1
-      oct_h1:
-        ADD  rax, 64;
-        VPMOVMSKB r8d, ymm7;  VPMOVMSKB r9d, ymm8;  SHL r9, 32;  OR r8, r9;
-        JZ   oct_h2;
-        MOV  r11, 5;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_h2
-      oct_h2:
-        ADD  rax, 64;
-        VPMOVMSKB r8d, ymm9;  VPMOVMSKB r9d, ymm10;  SHL r9, 32;  OR r8, r9;
-        JZ   oct_h3;
-        MOV  r11, 6;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_h3
-      oct_h3:
-        ADD  rax, 64;
-        VPMOVMSKB r8d, ymm11;  VPMOVMSKB r9d, ymm12;  SHL r9, 32;  OR r8, r9;
-        JZ   oct_wrap;
-        MOV  r11, 7;  MOV [phase_slot], r11;  JMP mask_walk;    // exhaust -> oct_wrap
-      oct_wrap:
-        ADD  rax, 64;                    // rax was block+192 -> block+256 (next block)
-        JMP  oct_recheck;
-      oct_done:                          // 8x region exhausted : 4x remainder [rax, last]
-        MOV  rdx, [last_slot];
-        SUB  rdx, 127;                   // rdx = simd_end4
-        JMP  quad_recheck;
-
-        // PORT-0 MOVEMASK AMORTIZATION (4x unroll + OR-reduce).
-        //   VPMOVMSKB issues on ONE port (p0) at 1/cycle ; VPAND/VPOR issue on
-        //   THREE. A naive 32B/iter scan asks p0 for a movemask every 32 bytes,
-        //   which caps throughput. So (glibc memcmp/memchr-avx2 style ;
-        //   xoranth.net/memcmp-avx2):
-        //   process FOUR 32B chunks per iteration, AND each into its own
-        //   per-chunk mask, OR-reduce all four, and extract ONE VPMOVMSKB per
-        //   128 bytes -- quartering the p0 movemask rate. On a candidate the
-        //   four sub-masks are walked as TWO 64-bit halves (chunks 0|1 at base
-        //   rax, chunks 2|3 at rax+64) ; mask2/mask3 sit in ymm7/ymm8 which
-        //   survive the GP-only first-half walk. The single-chunk loop below
-        //   finishes the <128B remainder and carries the final-overlapping-
-        //   chunk tail fix.
-        //   MEASURED : only ~5% over the 2x variant's ~5% -- the larger loop hits
-        //   the front-end/DSB delivery limit, eating most of the theoretical
-        //   port gain.
-      quad_advance:                      // 4x no-candidate re-entry (128B stride)
-        ADD  rax, 128;
-      quad_recheck:
-        CMP  rax, rdx;                   // rdx = simd_end4 = last - 127
-        JA   quad_done;                  // < 4 chunks left -> single-chunk remainder
-      quad_scan:
-        VPCMPEQB ymm1, ymm0, [rcx + rax];        // chunk 0 first-byte lane
-        VPCMPEQB ymm3, ymm2, [r10 + rax];        // chunk 0 last-byte lane
-        VPAND    ymm1, ymm1, ymm3;               // ymm1 = mask0
-        VPCMPEQB ymm4, ymm0, [rcx + rax + 32];   // chunk 1
-        VPCMPEQB ymm5, ymm2, [r10 + rax + 32];
-        VPAND    ymm4, ymm4, ymm5;               // ymm4 = mask1
-        VPCMPEQB ymm7, ymm0, [rcx + rax + 64];   // chunk 2
-        VPCMPEQB ymm3, ymm2, [r10 + rax + 64];
-        VPAND    ymm7, ymm7, ymm3;               // ymm7 = mask2 (survives 1st-half walk)
-        VPCMPEQB ymm8, ymm0, [rcx + rax + 96];   // chunk 3
-        VPCMPEQB ymm5, ymm2, [r10 + rax + 96];
-        VPAND    ymm8, ymm8, ymm5;               // ymm8 = mask3 (survives 1st-half walk)
-        VPOR     ymm6, ymm1, ymm4;
-        VPOR     ymm6, ymm6, ymm7;
-        VPOR     ymm6, ymm6, ymm8;               // acc = mask0|mask1|mask2|mask3
-        VPMOVMSKB r8d, ymm6;                     // ONE movemask / 128B (p0 quartered)
-        TEST r8, r8;
-        JE   quad_advance;               // no candidate in 128B -> advance 128
-        // candidate : walk chunks 0|1 (base rax) as a 64-bit mask ; on exhaust
-        // walk chunks 2|3 (base rax+64).
-      quad_cand:
-        VPMOVMSKB r8d, ymm1;             // mask0 -> low 32
-        VPMOVMSKB r9d, ymm4;             // mask1 -> high 32
-        SHL  r9, 32;
-        OR   r8, r9;                     // combined mask for [rax, rax+63]
-        JZ   quad_second;                // first half empty -> second half
-        MOV  r11, 2;                     // phase 2 : first-half walk
-        MOV  [phase_slot], r11;
-        JMP  mask_walk;                  // walk-exhaust (phase 2) -> quad_second
-      quad_second:
-        ADD  rax, 64;                    // base of chunks 2|3
-        VPMOVMSKB r8d, ymm7;             // mask2 -> low 32
-        VPMOVMSKB r9d, ymm8;             // mask3 -> high 32
-        SHL  r9, 32;
-        OR   r8, r9;                     // combined mask for [rax, rax+63]
-        JZ   quad_wrap;                  // second half empty -> next 128B block
-        MOV  r11, 3;                     // phase 3 : second-half walk
-        MOV  [phase_slot], r11;
-        JMP  mask_walk;                  // walk-exhaust (phase 3) -> quad_wrap
-      quad_wrap:
-        ADD  rax, 64;                    // rax was block+64 -> block+128 (next block)
-        JMP  quad_recheck;
-
-      quad_done:                         // 4x region exhausted : finish [rax, last]
-        MOV  rdx, [end1_slot];           // bound = simd_end1 (single-chunk)
-      single_recheck:
-        CMP  rax, rdx;                   // rdx = simd_end1 = last - 31
-        JBE  single_scan;                // rax <= simd_end1 : chunk fully in range
-        // Overshoot : the 32-stride does NOT reach simd_end1 exactly unless
-        // (last-31) is a multiple of 32, so the final <32 positions would go
-        // unscanned -- a real miss of a needle only in the last <32 bytes. Do
-        // ONE final overlapping chunk clamped to simd_end1 ([last-31, last]).
-        LEA  r9, [rax - 32];             // base of the last chunk processed
-        CMP  r9, rdx;
-        JAE  not_found;                  // already reached simd_end1 -> covered
-        MOV  rax, rdx;                   // clamp the final chunk to simd_end1
-      single_scan:
-        VPCMPEQB ymm1, ymm0, [rcx + rax];   // first-byte lane
-        VPCMPEQB ymm3, ymm2, [r10 + rax];   // last-byte lane (r10 = src_last)
-        VPAND ymm1, ymm1, ymm3;
-        VPMOVMSKB r8d, ymm1;
-        TEST r8, r8;
-        JE   single_next;                // no candidate -> advance 32
-        MOV  r11, 32;                    // walk-exhaust returns to the single loop
-        MOV  [phase_slot], r11;
-        JMP  mask_walk;
-      single_next:
-        ADD  rax, 32;
-        JMP  single_recheck;
-
-      mask_walk:
-        MOV  [i_slot], rax;              // preserve chunk base (al reused as byte scratch)
-        TZCNT r9, r8;
-        ADD  r9, rax;                    // r9 = pos = base + bit
-        MOV  [pos_slot], r9;
-        LEA  r11, [rcx + r9];            // src + pos
-        MOV  r10, [head_slot];
-        SUB  r11, r10;                   // r11 = src + pos - head (the whole needle's start)
-        MOV  r9, [whole_slot];           // r9 = the whole needle
-        XOR  r10, r10;                   // r10 = k (clobbers src_last; reloaded post-verify)
-      verify_step:
-        CMP  r10, [whole_len_slot];
-        JAE  verified;
-        MOV  al, [r11 + r10];            // src[pos - head + k]
-        CMP  al, [r9 + r10];             // whole[k]
-        JNE  mismatch;
-        INC  r10;
-        JMP  verify_step;
-
-      verified:
-        MOV  rax, [pos_slot];            // ret = pos
-        VZEROUPPER;
-        JMP  done_asm;
-
-      mismatch:
-        MOV  rax, [i_slot];              // restore chunk base
-        LEA  r11, [r8 - 1];
-        AND  r8, r11;                    // clear lowest set bit
-        JNE  mask_walk;                  // more candidates -> walk next bit
-        MOV  r10, [src_last_slot];       // exhausted : reload src_last for the hot loop
-        MOV  r11, [phase_slot];
-        CMP  r11, 2;
-        JE   quad_second;                // 4x first-half exhausted -> walk second half
-        CMP  r11, 3;
-        JE   quad_wrap;                  // 4x second-half exhausted -> next 128B block
-        CMP  r11, 4;
-        JE   oct_h1;                     // 8x half0 exhausted -> half1
-        CMP  r11, 5;
-        JE   oct_h2;                     // 8x half1 exhausted -> half2
-        CMP  r11, 6;
-        JE   oct_h3;                     // 8x half2 exhausted -> half3
-        CMP  r11, 7;
-        JE   oct_wrap;                   // 8x half3 exhausted -> next 256B block
-        JMP  single_next;                // single-chunk phase -> advance 32
-
-      not_found:
-        MOV  rax, [n_slot];              // sentinel : ret = n (>= any avail)
-        VZEROUPPER;
-        JMP  done_asm;
-
-      tail_only:                         // last < 31 : scalar scan [0, last]
-        XOR  eax, eax;                   // i = 0
-      tail_loop:
-        CMP  rax, [last_slot];
-        JA   not_found;
-        MOV  r9, [needle_slot];
-        MOV  r8b, [r9];                  // needle[0]
-        CMP  r8b, [rcx + rax];           // src[i]
-        JNE  tail_next;
-        MOV  r11, [mid_len_slot];
-        MOV  r8b, [r9 + r11 + 1];        // needle[m-1] = needle[(m-2)+1]
-        MOV  r10, [src_last_slot];
-        CMP  r8b, [r10 + rax];           // src[i + m - 1]
-        JNE  tail_next;
-        LEA  r11, [rcx + rax];           // src + i
-        MOV  r10, [head_slot];
-        SUB  r11, r10;                   // src + i - head
-        MOV  r9, [whole_slot];           // the whole needle
-        XOR  r10, r10;                   // k
-      tail_verify:
-        CMP  r10, [whole_len_slot];
-        JAE  tail_hit;
-        MOV  r8b, [r11 + r10];
-        CMP  r8b, [r9 + r10];
-        JNE  tail_next;
-        INC  r10;
-        JMP  tail_verify;
-      tail_hit:
-        VZEROUPPER;                      // rax = i (match)
-        JMP  done_asm;
-      tail_next:
-        INC  rax;
-        JMP  tail_loop;
-      done_asm:
-    }
-    return ret;
+    size_t s = _scan_mula_window(sub, n2, pos, needle +@ o1, m2, b1, b2, o1, tail);
+    return s < n2 ? s : n;
 }
 
 // =============================================================================
@@ -10332,7 +9722,7 @@ const int BATCH_RARE = 2;      // the byte at rare_off filters, all m bytes veri
 
 // Bit k set iff candidate start cur + k has the needle's first and last bytes
 // (`first`, `lastb`: read once by _batch_region, before its loop). Both bytes are
-// read at every k, for the reason _simd_memmem_avx gives.
+// read at every k, for the reason simd_scan's memmem_avx gives.
 function _batch_mask_first_last(u8* src, size_t cur, size_t m, u8 first, u8 lastb) -> size_t {
     size_t mask = 0;
     for 0..32 : k {
@@ -10380,7 +9770,7 @@ function _batch_verify(u8* src, size_t cand, u8* needle, size_t m, int mode) -> 
 function _batch_take(u8* src, size_t cur, size_t mask, u8* needle, size_t m, int mode,
                      u64* out_hits, size_t* count) -> size_t {
     while (mask != 0) {
-        size_t cand = cur + simd_bsf(mask);
+        size_t cand = cur + ctz(mask);
         if (_batch_verify(src, cand, needle, m, mode)) {
             out_hits[*count] = cand;
             *count += 1;
@@ -10437,7 +9827,7 @@ function _batch_region(u8* src, size_t simd_end, u8* needle, size_t m, size_t ra
 // resume position to *next_start (== n when the input is fully scanned).
 //
 // First+last Muela filter + in-asm middle-byte verify + in-asm hit STORE : the
-// ENTIRE batch is one AVX2 pass. A _simd_memmem call PER HIT, for a dense
+// ENTIRE batch is one AVX2 pass. A memmem call PER HIT, for a dense
 // needle, sees a large remaining window at every candidate -> the dispatcher
 // picks the AVX kernel and pays its ~108ns fixed setup (VZEROUPPER + first/last
 // broadcast + frame) to scan only ~50 bytes to the next hit. 21K hits on
@@ -10579,20 +9969,20 @@ export function _scan_literal_batch_ci(u8* src, size_t n, u8* needle, size_t m,
 
 // SIMD memchr-style byte scan : returns the first index >= start
 // where input[i] == target, or `n` (end) if not found. Used by the
-// prefilter loop. Backed by _simd_memchr, whose returned offset is
+// prefilter loop. Backed by memchr, whose returned offset is
 // RELATIVE to the buffer we pass in.
 function _scan_for_byte(char* data_, size_t n, size_t start, u8 target) -> size_t {
     if (start >= n) { return n; }
     size_t avail = n - start;
-    size_t off = _simd_memchr(u8*(data_) +@ start, avail, target);
+    size_t off = memchr(u8*(data_) +@ start, avail, target);
     if (off >= avail) { return n; }
     return start + off;
 }
 
 // Multi-byte variant : scan for the WHOLE leading literal
-// at once via simd_memmem (first-byte SIMD scan + memcmp verify
-// in the runtime intrinsic). For multi-byte literals this is strictly
-// stronger than _scan_for_byte : every position simd_memmem returns
+// at once via simd_scan's memmem (a two-byte SIMD filter + the whole
+// needle verified). For multi-byte literals this is strictly
+// stronger than _scan_for_byte : every position memmem returns
 // is already a confirmed prefix match, so _engine_run_at's verify
 // only needs to check the *rest* of the regex (not re-confirm the
 // literal). False-positive candidate rate drops to ~zero for
@@ -10603,14 +9993,14 @@ function _scan_for_literal(char* data_, size_t n, size_t start,
     if (start >= n) { return n; }
     size_t avail = n - start;
     if (needle_len <= 1) {
-        // _simd_memmem is correct for needle_len==1 too, but
-        // _simd_memchr has a tighter inner loop on that shape.
-        size_t off = _simd_memchr(u8*(data_) +@ start, avail, needle[0]);
+        // memmem is correct for needle_len==1 too, but
+        // memchr has a tighter inner loop on that shape.
+        size_t off = memchr(u8*(data_) +@ start, avail, needle[0]);
         if (off >= avail) { return n; }
         return start + off;
     }
     if (avail < needle_len) { return n; }
-    size_t off = _simd_memmem(u8*(data_) +@ start, avail,
+    size_t off = memmem(u8*(data_) +@ start, avail,
                               needle, needle_len);
     if (off >= avail) { return n; }
     return start + off;
@@ -10655,7 +10045,7 @@ function _scan_for_letter_ci_asm(u8* input, size_t n, size_t start,
             if ((input[i + k] | 0x20) == letter_lower) { mask |= size_t(1) << k; }
         }
         if (mask != 0) {
-            int bit = simd_bsf(mask);
+            int bit = int(ctz(mask));
             return i + bit;
         }
         i += 16;
@@ -10756,7 +10146,7 @@ function _ascii_letter_upper_or_self(u8 b) -> u8 {
 // the 5 identical `_scan_for_literal(data_, n, pos, data(lit), len(lit))`
 // invocations stay in sync ; adding a new prefilter path only requires
 // touching this one function.
-// simd_memmem's runtime intrinsic uses a first-byte SIMD
+// memmem's runtime intrinsic uses a first-byte SIMD
 // scan + tail verify. When the needle's first byte is COMMON in the
 // corpus (e.g. `h` in `http` on English prose : ~5% density), the
 // false-first-byte verify cost dominates. Sherlock 1MB `http` takes
@@ -10770,7 +10160,7 @@ function _ascii_letter_upper_or_self(u8 b) -> u8 {
 // on prose : 5% * 1.5% (`p`) = 0.075%.
 //
 // Called from `_scan_prefilter` for needles of length 4..16.
-// A hit has the whole needle: `head` bytes before needle[0], `tail` after (_whole_needle_at).
+// A hit has the whole needle: `head` bytes before needle[0], `tail` after (memmem_whole_at).
 function _scan_for_literal_mula(u8* input, size_t n, size_t start,
                                   u8* needle, size_t needle_len,
                                   u8* first_ptr, u8* last_ptr,
@@ -10789,7 +10179,7 @@ function _scan_for_literal_mula(u8* input, size_t n, size_t start,
     // Chunk kernel needs (i + 16 + last_off) <= n.
     while (i + 16 + last_off <= n) {
         // Bit k set iff the needle's first and last bytes both match at i + k. Both
-        // are read at every k, for the reason _simd_memmem_avx gives.
+        // are read at every k, for the reason simd_scan's memmem_avx gives.
         size_t mask = 0;
         for 0..16 : k {
             u8 a = input[i + k];
@@ -10797,17 +10187,17 @@ function _scan_for_literal_mula(u8* input, size_t n, size_t start,
             if (a == first_byte && b == last_byte) { mask |= size_t(1) << k; }
         }
         while (mask != 0) {
-            int bit = simd_bsf(mask);
+            int bit = int(ctz(mask));
             mask &= (mask - 1);
             size_t cand = i + bit;
-            if (_whole_needle_at(input +@ cand, needle, needle_len, head, tail)) { return cand; }
+            if (memmem_whole_at(input +@ cand, needle, needle_len, head, tail)) { return cand; }
         }
         i += 16;
     }
     // Scalar tail : remaining <= 16 + last_off bytes.
     while (i + needle_len <= n) {
         if (input[i] == first_byte && input[i + last_off] == last_byte &&
-            _whole_needle_at(input +@ i, needle, needle_len, head, tail)) {
+            memmem_whole_at(input +@ i, needle, needle_len, head, tail)) {
             return i;
         }
         ++i;
@@ -10829,7 +10219,7 @@ function _scan_prefilter_needle(char* needle, size_t needle_len, bool ci, u8 anc
                                 char* data_, size_t n, size_t pos) -> size_t {
     if (needle_len == 1 && !ci) {
         size_t avail = n - pos;
-        size_t off = _simd_memchr(u8*(data_) +@ pos, avail, anchor);
+        size_t off = memchr(u8*(data_) +@ pos, avail, anchor);
         return (off >= avail) ? n : (pos + off);
     }
     if (ci) {
@@ -10844,14 +10234,14 @@ function _scan_prefilter_needle(char* needle, size_t needle_len, bool ci, u8 anc
 
 // The windowed first/last scan of needle (m bytes, 2..16) from `pos` in data[0..n): its
 // position, or n. `first_bcast` / `last_bcast` broadcast needle[0] and needle[m - 1]. A hit
-// has the whole needle, `head` bytes before needle[0] and `tail` after (_whole_needle_at);
+// has the whole needle, `head` bytes before needle[0] and `tail` after (memmem_whole_at);
 // the caller leaves `tail` bytes past data[n) readable.
 function _scan_mula_window(u8* data_, size_t n, size_t pos, u8* needle, size_t needle_len,
                            u8* first_bcast, u8* last_bcast, size_t head, size_t tail) -> size_t {
     {
         // Adaptive scan-distance dispatch. The 16-byte-SSE Muła has low
         // per-call overhead but half the throughput ; the 32-byte-AVX2
-        // _simd_memmem has ~3x throughput but a heavy per-call setup
+        // memmem has ~3x throughput but a heavy per-call setup
         // (SSE<->AVX transition) that swamps SHORT scans. Dense-hit inputs
         // (e.g. URLs in logs : ~150 B apart) call the prefilter thousands of
         // times with short scans -> the SSE kernel wins ; sparse-hit inputs
@@ -10879,7 +10269,7 @@ function _scan_mula_window(u8* data_, size_t n, size_t pos, u8* needle, size_t n
         // Call the leaf AVX kernel DIRECTLY with the nfa's prebuilt 32-byte
         // broadcast vectors -- no per-call re-broadcast, no dispatcher stack
         // build. This is the capsapi hot path (sparse-hit long remainder).
-        size_t off = _simd_memmem_avx(data_ +@ esc, rem, needle, needle_len,
+        size_t off = memmem_avx(data_ +@ esc, rem, needle, needle_len,
                                       first_bcast, last_bcast, head, tail);
         if (off >= rem) { return n; }
         return esc + off;
@@ -10900,7 +10290,7 @@ function _scan_prefilter_body(Nfa* nfa, char* data_, size_t n, size_t pos) -> si
     size_t needle_len = len(nfa.prefilter_literal);
     if (needle_len == 1 && !nfa.prefilter_case_insensitive) {
         size_t avail = n - pos;
-        size_t off = _simd_memchr(u8*(data_) +@ pos, avail, nfa.prefilter_anchor);
+        size_t off = memchr(u8*(data_) +@ pos, avail, nfa.prefilter_anchor);
         return (off >= avail) ? n : (pos + off);
     }
     return _scan_prefilter_needle(data(nfa.prefilter_literal), needle_len,
@@ -10923,7 +10313,7 @@ function _next_line_anchor_candidate(u8* d, size_t n, size_t cur,
         if (pos > 0 && d[pos - 1] != u8('\n')) {
             size_t avail = n - pos;
             if (avail == 0) { return n; }
-            size_t off = _simd_memchr(d +@ pos, avail, '\n');
+            size_t off = memchr(d +@ pos, avail, '\n');
             if (off >= avail) { return n; }
             pos += off + 1;
             if (pos > n) { return n; }
@@ -11540,7 +10930,7 @@ function _find_all_pure_literal(Re* r, char* d0, size_t n0, CaptureSet* out) -> 
     }
 }
 
-// Chain-anchored `.*L1.*L2../s` : sequential simd_memmem, no NFA.
+// Chain-anchored `.*L1.*L2../s` : sequential memmem, no NFA.
 function _find_all_chain(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
     char* d = d0;
     size_t n_in = n0;
@@ -11584,7 +10974,7 @@ function _find_all_altlit(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
 }
 
 // Literal-prefix + single-exit `[^X]+` run : memmem the leading
-// form, then simd_memchr the exit byte for the run end.
+// form, then memchr the exit byte for the run end.
 function _find_all_litclass(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
     char* d_ = d0;
     size_t n = n0;
@@ -11615,7 +11005,7 @@ function _find_all_litclass(Re* r, char* d0, size_t n0, CaptureSet* out) -> void
         // [cls]+ needs >= 1 class byte (a byte != exit) right after the form.
         if (cstart >= n || u8(d_[cstart]) == exit_b) { ++pos; continue; }
         size_t avail = n - cstart;
-        size_t off = _simd_memchr(u8*(d_) +@ cstart, avail, exit_b);
+        size_t off = memchr(u8*(d_) +@ cstart, avail, exit_b);
         size_t end = cstart + off;   // off == avail -> exit not found -> end = n
         _cs_bounds(out, pos, end);
         pos = _resume_after(&r._nfa, d0, n0, pos, end);
@@ -12203,7 +11593,7 @@ function _ss_scan_to_match(Re* r, u8* du, size_t n, u8* class_ptr, size_t start_
     size_t cand = 0;
     while (pos < n) {
         if (row == start_row) {
-            size_t off = _simd_memchr(du +@ pos, n - pos, anchor);
+            size_t off = memchr(du +@ pos, n - pos, anchor);
             pos = pos + off;
             if (pos >= n) { return NPOS; }
             cand = pos;
@@ -12386,15 +11776,15 @@ function _select_find_all(Re* r, size_t n0) -> FindAllKind {
 function _select_find_all_body(Re* r, size_t n0) -> FindAllKind {
     // Prefilter-only fast path. Skips all reject checks +
     // PikeState alloc + engine dispatch ; drives _scan_prefilter in a
-    // tight loop (plain simd_memmem for literal patterns, CI scanner
+    // tight loop (plain memmem for literal patterns, CI scanner
     // for case-insensitive). Zero-hit case (bench logs 50KB `the`)
-    // drops from 9.7us to ~4.4us (matching the raw simd_memmem floor).
+    // drops from 9.7us to ~4.4us (matching the raw memmem floor).
     if (r._nfa.pure_literal_pattern && _fa_on(FindAllKind::PureLiteral)) { return FindAllKind::PureLiteral; }
     // Pure `^<literal>/m` : a COMPLETE fused `\n`+lit scan that emits every
     // match from geometry. Ahead of the required-literal / rare-byte reject
     // pre-passes (see _find_all) : those scan the whole input to quick-reject, but this path
     // does its own full scan anyway, so a reject pre-pass is pure redundant work --
-    // a second `_simd_memmem` of the literal before this scan (~4us/1MB on
+    // a second `memmem` of the literal before this scan (~4us/1MB on
     // prose). Only when the literal fits the 64B
     // fused buffer ; else fall through to the general line_anchored path below.
     if (r._nfa.post_anchor_pure_literal && !r._nfa.prefilter_case_insensitive &&
@@ -12404,7 +11794,7 @@ function _select_find_all_body(Re* r, size_t n0) -> FindAllKind {
     }
     // Chain-anchored fast path (see _chain_fastpath_match_at).
     // For `.*L1.*L2.*...LN/s` the entire match loop is sequential
-    // simd_memmem -- no NFA simulation. Each match's leading `.*`
+    // memmem -- no NFA simulation. Each match's leading `.*`
     // absorbs from current pos to L1_start at zero cost.
     if (r._nfa.chain_fastpath_enabled && _fa_on(FindAllKind::Chain)) { return FindAllKind::Chain; }
     // Class-anchor-class fast path : `[cls]+X[cls]+`.
@@ -12421,7 +11811,7 @@ function _select_find_all_body(Re* r, size_t n0) -> FindAllKind {
     }
     // Literal-prefix + single-exit-[cls]+ fast path : prefilter-
     // memmem the leading literal, memcmp the matching expanded form, then
-    // simd_memchr the class exit byte for the run end -- NO DFA / engine /
+    // memchr the class exit byte for the run end -- NO DFA / engine /
     // capture machinery per candidate. Handles /https?://[^ ]+/, /GET [^ ]+/,
     // etc. Forms are pre-sorted longest-first so greedy s?-style optionals win.
     // Placed BEFORE the PikeState-building strategies : this path never touches
@@ -12453,7 +11843,7 @@ function _select_find_all_body(Re* r, size_t n0) -> FindAllKind {
         return FindAllKind::PrefilterGroupless;
     }
     // Line-anchored start (^... with m flag). Probe only
-    // positions 0 and after each '\n' via simd_memchr -- avoids the
+    // positions 0 and after each '\n' via memchr -- avoids the
     // per-byte engine call that fails the anchor 99% of the time.
     // DFA + Glushkov both bail on anchors so this drives the Pike
     // VM directly at each candidate.
