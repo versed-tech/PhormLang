@@ -1,6 +1,6 @@
 #include <transphorm/ir_access.h>
 
-#include <inphorm/encode_dispatch.h>   // evexEncodable: vecOperandBelow16
+#include <inphorm/encode_dispatch.h>   // evexEncodable, needsEvex: vecOperandBelow16, encodableWithItsRegisters
 #include <inphorm/encoder_instruction.h>   // kEvexZeroing: isMergeMasked
 #include <inphorm/instr_table.h>
 #include <inphorm/mem_access.h>   // isMemStore: isMergeMasked
@@ -530,6 +530,10 @@ bool InstrAccess::vecOperandBelow16(const Instruction& in, VReg v, const Functio
     const Function::VRegType t = fn.typeOf(v);
     if (!t.xmm) return false;
     return !t.known || t.bytes < 16 || !evexEncodable(in.core());
+}
+
+bool InstrAccess::encodableWithItsRegisters(const Instruction& in) {
+    return !needsEvex(opAndWidthOf(in.core())) || evexEncodable(in.core());
 }
 
 void InstrAccess::vecValuesBelow16(const Instruction& in, const Function& fn, VRegList& out) {

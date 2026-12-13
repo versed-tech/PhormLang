@@ -1454,7 +1454,14 @@ void dumpPassIr(const CFG& cfg, const char* passName) {
         size_t i = 0;
         for (const auto& in : blk->irBlock->instructions) {
             std::string rendered;
-            try { rendered = renderInstr(in); } catch (...) { rendered = "<corrupt>"; }
+            try { rendered = renderInstr(in); }
+            catch (const std::exception& e) {
+                rendered = std::string("<corrupt op=") + opToString(in.op)
+                         + " rd=" + std::to_string((int)in.rd.num())
+                         + " rs1=" + std::to_string((int)in.rs1.num())
+                         + ": " + e.what() + ">";
+            }
+            catch (...) { rendered = "<corrupt>"; }
             fprintf(stderr, "[PASS %s]   [%zu] %s%s", passName, i++, rendered.c_str(),
                     callArgsText(in, *blk).c_str());
             // Frame traffic has to be COUNTABLE from the dump. Before

@@ -1198,6 +1198,122 @@ TEST_CASE("Peephole: a compare that repeats an earlier one is dropped", "[cfg][p
     CHECK(countOf(body, "  test ") + countOf(body, "  cmp ") == 1);
 }
 
+// robots' P6e stand probe, reduced (cut by cut, the failure checked after each; its physics
+// replaced by #noinline stand-ins, since main inlines none of it). The accumulators start at
+// one shared zero, a 16-byte xorps, which may live in 16..31 on AVX-512 and does once the
+// doubles fill 0..15; its copies into the scalars are register copies, which take any bank.
+// Copy propagation then renamed a scalar movsd's source through that copy to xmm16, and a
+// scalar SSE/VEX op has no EVEX form: "MOVSD_RR has no EVEX form" at -O2. A rename is now
+// kept only when the instruction still encodes. Without AVX-512 there is no upper bank, and
+// the test only runs.
+TEST_CASE("Peephole: XMM copy propagation never renames a scalar op into 16..31",
+          "[cfg][peephole][evex][exec][regression]") {
+    const char* src = R"phorm(
+        import math;
+        import string;
+        struct worldS { double<64> q; }
+        struct standBody { double<40> sp; double sHip; double sKnee; double sAnk; double torsoZ; }
+        struct stepBufs { double* wG; double<32> tauZ; }
+        struct stepObs {
+            i64 ret; bool finite; i64 selfColl;
+            double roll; double yaw; double pitch; double comY; double comZ; double zTorso;
+        }
+        #noinline function standBodyMake() -> standBody {
+            standBody b;
+            for 0..40 : i { b.sp[i] = double(i) * 0.01; }
+            b.sHip = -0.2;
+            b.sKnee = 0.4;
+            b.sAnk = -0.2;
+            b.torsoZ = 1.03;
+            return b;
+        }
+        #noinline function buildWorld(worldS* w, const standBody* b) -> i64 {
+            for 0..64 : i { w.q[i] = b.sp[i % 40] + b.torsoZ; }
+            return 16;
+        }
+        #noinline function stepBufsNew() -> stepBufs {
+            stepBufs b;
+            b.wG = alloc(64 * 8);
+            memset(b.wG, 0, 64 * 8);
+            for 0..32 : i { b.tauZ[i] = 0; }
+            return b;
+        }
+        #noinline function stepBufsFree(stepBufs* b) -> void { free(b.wG); }
+        #noinline function obsStep(worldS* w, stepBufs* bufs, const double h,
+                                   const double hL, const double kL, const double aL,
+                                   const double hR, const double kR, const double aR) -> stepObs {
+            for 0..64 : i { w.q[i] = w.q[i] + h * (hL + kL + aL - hR - kR - aR + bufs.tauZ[i % 32]); }
+            stepObs o;
+            o.ret = 30;
+            o.finite = true;
+            o.selfColl = 0;
+            o.roll = w.q[1] * 1e-9;
+            o.yaw = w.q[2] * 1e-9;
+            o.pitch = w.q[3] * 1e-4;
+            o.comY = w.q[4] * 1e-6;
+            o.comZ = w.q[5];
+            o.zTorso = w.q[6];
+            return o;
+        }
+        #noinline function ok(char* what, bool pass) -> int {
+            if (!pass) { print(`FAIL {what}\n`); }
+            return pass ? 0 : 1;
+        }
+        function main() -> int {
+            int fails = 0;
+            print("a\n");
+            print("b\n");
+            print("c\n");
+            print("d\n\n");
+            const standBody body = standBodyMake();
+            const double sHip = body.sHip;
+            const double sKnee = body.sKnee;
+            const double sAnk = body.sAnk;
+            worldS w;
+            const i64 lay = buildWorld(&w, &body);
+            if (lay != 16) {
+                print(`layout {lay}\n`);
+                return 1;
+            }
+            stepBufs bufs = stepBufsNew();
+            i64 stepFail = 0;
+            i64 selfColl = 0;
+            i64 nonFinite = 0;
+            i64 fallStep = -1;
+            double zMin = 1e9;
+            double zSum200 = 0;
+            double maxAbsRoll = 0;
+            double maxAbsPitch = 0;
+            double maxAbsYaw = 0;
+            double comYDrift = 0;
+            const double z0 = zSum200 / 200.0;
+            for 0..500 : i {
+                const stepObs o = obsStep(&w, &bufs, 2e-3, sHip, sKnee, sAnk, sHip, sKnee, sAnk);
+                if (o.ret < 0) { stepFail++; }
+                if (!o.finite) { nonFinite++; }
+                selfColl = selfColl + o.selfColl;
+                if (fabs(o.roll) > maxAbsRoll) { maxAbsRoll = fabs(o.roll); }
+                if (fabs(o.pitch) > maxAbsPitch) { maxAbsPitch = fabs(o.pitch); }
+                if (fabs(o.yaw) > maxAbsYaw) { maxAbsYaw = fabs(o.yaw); }
+                if (o.zTorso < zMin) { zMin = o.zTorso; }
+            }
+            print(`roll={to_precision(maxAbsRoll * 57.29577951308232, 6)} pitch={to_precision(maxAbsPitch * 57.29577951308232, 6)} yaw={to_precision(maxAbsYaw * 57.29577951308232, 6)}\n`);
+            fails += ok("C1", fallStep < 0 && zMin >= 0.62 && zMin >= z0 - 0.35);
+            fails += ok("C2", nonFinite == 0);
+            fails += ok("C3", maxAbsRoll < 0.17453292519943295 && maxAbsYaw < 0.17453292519943295
+                        && comYDrift < 0.03 && maxAbsPitch < 0.2617993877991494);
+            fails += ok("C4", selfColl == 0);
+            fails += ok("C5", stepFail == 0);
+            stepBufsFree(&bufs);
+            return fails;
+        }
+    )phorm";
+    Runtime rt;
+    auto r = rt.run(Strng(src), g_testOptLevel);
+    REQUIRE(r.has_value());
+    CHECK(*r == 0);
+}
+
 // A local written and then copied whole through a pointer (`Big z; z.a = k; *dst = z;`, a
 // buffer's elements reset from a zeroed temporary) is a temporary: the copy's destination
 // takes the writes directly, and the temporary, which nothing else reads, goes with its copy.
