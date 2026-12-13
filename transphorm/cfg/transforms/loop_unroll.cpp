@@ -2957,9 +2957,8 @@ static bool regionRematChain(const RegionUnroll& r, VReg v, std::vector<const In
                              std::unordered_set<VReg>& seen, int depth) {
     if (depth > 6) return false;
     if (v == r.info->ivPhiResult) return true;   // the root
-    // A physreg is a re-readable leaf only if nothing in the region writes
-    // it. Both files count -- the conservative side, which merely declines a remat.
-    if (x64::isPhysicalIndex(v)) return hwIndex(v) < 16 && !r.regionWritten.sharesIndexWith(v);
+    // A physreg is a re-readable leaf only if nothing in the region writes it.
+    if (x64::isPhysicalIndex(v)) return hwIndex(v) < 16 && !r.regionWritten.contains(v);
     if (!r.regionDefs.count(v)) return true;          // loop-invariant leaf
     if (!seen.insert(v).second) return true;          // already collected
     auto it = r.regionDefInstr.find(v);

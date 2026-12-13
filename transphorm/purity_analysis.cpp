@@ -463,7 +463,7 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
         iw.gpr.forEach([&](VReg r) { blockDef.erase(r); });
         // Recorded only as a GPR the set says this writes: an xmm0 def is no def of RAX.
         const VReg d = iw.def;
-        if (iw.gpr.hasIndexGpr(d)) blockDef[d] = &in;
+        if (iw.gpr.holds(d)) blockDef[d] = &in;
     };
 
     // Which definition of each GPR reaches each block's entry, where every path agrees on one
@@ -484,11 +484,11 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
     auto frameStep = [&](PhysRegSet m, const Instruction& in, const InstrWrites& iw) -> PhysRegSet {
         auto held = [&](VReg r) {
             return r == physGpr(x64::RSP) || r == physGpr(x64::RBP) ||
-                   m.hasIndexGpr(r);
+                   m.holds(r);
         };
         const VReg d = iw.def;
         bool frame = false;
-        if (iw.gpr.hasIndexGpr(d)) {
+        if (iw.gpr.holds(d)) {
             if (in.op == Op::LEA_R) {
                 const MemOperand mo = memOperand(in);
                 const RegAddr* ra = std::get_if<RegAddr>(&mo);
@@ -498,7 +498,7 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
             }
         }
         m -= iw.gpr;
-        if (frame) m.add(sameIndexGpr(d));
+        if (frame) m.add(d);
         return m;
     };
     if (!order.empty() && !anySwitch) {
@@ -521,7 +521,7 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
                 const PhysRegSet gpr = writes[b][i].gpr;
                 gpr.forEach([&](VReg r) { d[static_cast<size_t>(hwIndex(r))] = kUnknown; });
                 const VReg def = writes[b][i].def;
-                if (gpr.hasIndexGpr(def))
+                if (gpr.holds(def))
                     d[static_cast<size_t>(hwIndex(def))] = &instrs[i];
             }
             return d;
@@ -559,7 +559,7 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
 
     // The frame registers at the instruction in hand (entryFrame, stepped through its block).
     PhysRegSet curFrame;
-    auto heldFrame = [&](VReg r) { return curFrame.hasIndexGpr(r); };
+    auto heldFrame = [&](VReg r) { return curFrame.holds(r); };
     auto afterInstr = [&](const Instruction& in, const InstrWrites& iw) {
         noteWrites(in, iw);
         curFrame = frameStep(curFrame, in, iw);

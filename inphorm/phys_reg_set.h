@@ -38,6 +38,9 @@ struct PhysRegSet {
         const uint32_t n = physNumber(r);
         return ((n < 64 ? lo >> n : hi >> (n - 64)) & 1u) != 0;
     }
+    // Whether `r` is a physical register in the set, for a question asked of any operand: a
+    // virtual register or NO_REG is in no set (contains throws for them).
+    constexpr bool holds(VReg r) const { return r.num() < kFirstVirtualNum && contains(r); }
     constexpr PhysRegSet& add(VReg r) {
         const uint32_t n = physNumber(r);
         if (n < 64) lo |= uint64_t{1} << n; else hi |= uint64_t{1} << (n - 64);
@@ -53,15 +56,6 @@ struct PhysRegSet {
     constexpr uint32_t fileMask(RegCls c) const;
     // The set's registers of file `c` alone.
     constexpr PhysRegSet onlyFile(RegCls c) const { return ofFile(c, fileMask(c)); }
-
-    // MIGRATION ONLY: whether the set holds a GPR or a vector register with physical register
-    // `r`'s HARDWARE INDEX, either file -- the union the passes took while the two files shared
-    // numbers 0..15. Since numbers name files (R0.4b) the exact question is contains(r); the
-    // passes still asking this keep their code identical until that change is made on its own.
-    constexpr bool sharesIndexWith(VReg r) const;
-    // MIGRATION ONLY, with sameIndexGpr below: whether `r` is a physical register (any file) and
-    // the GPR with its hardware index is in the set -- a 16-bit GPR mask tested at `r`.
-    constexpr bool hasIndexGpr(VReg r) const;
 
     constexpr bool empty() const { return lo == 0 && hi == 0; }
     constexpr int count() const { return std::popcount(lo) + std::popcount(hi); }
@@ -110,17 +104,4 @@ constexpr uint32_t PhysRegSet::fileMask(RegCls c) const {
     return static_cast<uint32_t>(size < 32 ? (w & ((uint64_t{1} << size) - 1)) : (w & 0xFFFFFFFFu));
 }
 
-constexpr bool PhysRegSet::sharesIndexWith(VReg r) const {
-    return (((fileMask(RegCls::Gpr) | fileMask(RegCls::Vec)) >> hwIndex(r)) & 1u) != 0;
-}
-
-// MIGRATION ONLY, sharesIndexWith's twin: the GPR with physical register `r`'s hardware index,
-// whatever `r`'s file -- what a 16-bit GPR mask recorded for `r` when x64::isPhysicalIndex (any
-// file) was its only test, so an xmm3 operand read as RBX. The GPR-liveness passes still asking
-// that keep their code identical through this until the exact question is made on its own.
-constexpr VReg sameIndexGpr(VReg r) { return physGpr(hwIndex(r)); }
-
-constexpr bool PhysRegSet::hasIndexGpr(VReg r) const {
-    return r.num() < kFirstVirtualNum && contains(sameIndexGpr(r));
-}
 

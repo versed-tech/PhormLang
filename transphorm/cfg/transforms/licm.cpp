@@ -1410,7 +1410,7 @@ bool LicmLoopRun::rematChainRec(size_t j, std::vector<size_t>& out,
             // BEFORE the absence-of-a-def rule, which would otherwise read the miss as
             // "defined outside the loop".
             if (x64::isPhysicalIndex(u)) {
-                if (loopWrittenAny.sharesIndexWith(u)) return false;
+                if (loopWrittenAny.contains(u)) return false;
                 continue;                                // written only outside: available
             }
             auto du = invariantDefIdx.find(u);

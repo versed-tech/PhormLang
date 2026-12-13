@@ -248,18 +248,14 @@ void AvailableExprsAnalysis::collectExpressions(CFG& cfg) {
 //
 // asmWrittenRegs is the shared answer to "what does this block write" (pipeline, loop_unroll,
 // peephole and reg_alloc all ask it); a second local copy of that question would drift apart.
-//
-// GPR and XMM are BOTH consulted (sharesIndexWith), over-killing a missed reuse rather than
-// guessing a class.
+// A register's number names its file, so an operand is killed only by a write of that register.
 bool AvailableExprsAnalysis::killsExpr(const Instruction& instr, size_t exprId) const {
     if (exprId >= allExprs_.size()) return true;   // unknown expression: assume the worst
     const Expression& e = allExprs_[exprId];
     if (instr.op == Op::ASM_BLOCK && fn_) {
         const PhysRegSet written = InstrAccess::asmWrittenRegs(instr, *fn_);
         if (!written.empty()) {
-            auto hit = [&written](VReg v) {
-                return x64::isPhysicalIndex(v) && written.sharesIndexWith(v);
-            };
+            auto hit = [&written](VReg v) { return written.holds(v); };
             if (hit(e.leftOperand) || hit(e.rightOperand)) return true;
         }
     }

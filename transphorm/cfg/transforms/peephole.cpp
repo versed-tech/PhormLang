@@ -168,7 +168,7 @@ static bool preservesCompareInputs(const Instruction& in, const Function& fn,
     for (VReg u : cmpUses) {
         if (u == NO_REG) continue;
         if (d == u) return false;
-        if (written.hasIndexGpr(u))
+        if (written.holds(u))
             return false;
     }
     return true;
@@ -429,24 +429,20 @@ static PhysRegSet callGprClobber(const Instruction& in) {
 }
 
 void gprUseKill(const Instruction& in, VRegList& usesScratch, PhysRegSet& g, PhysRegSet& k) {
-    // A GPR read: a gen unless killed earlier in the block. Any physical register counts, at its
-    // index's GPR (sameIndexGpr): the over-approximation the comment below describes.
+    // A GPR read: a gen unless killed earlier in the block. A register's number names its file,
+    // so a vector operand is no GPR read.
     auto gen = [&](VReg r) {
-        if (!x64::isPhysicalIndex(r)) return;
-        const VReg gr = sameIndexGpr(r);
-        if (!k.contains(gr)) g.add(gr);
+        if (!x64::isPhysicalReg(r)) return;
+        if (!k.contains(r)) g.add(r);
     };
-            // GPR uses -- every getUses operand that lands in the GPR index
-            // range, plus implicit (RAX at X86_RET / LEAVE_FRAME) and
+            // GPR uses -- every getUses operand that is a physical GPR,
+            // plus implicit (RAX at X86_RET / LEAVE_FRAME) and
             // callsite caller-saved reads. getUses is processed
             // UNCONDITIONALLY (not gated on !isRsFP): an FP store
             // `MOVSD [RBX], xmm0` has isRsFP set yet RBX (its GPR base) is a
             // genuine GPR use -- gating on isRsFP would drop it from gen and
-            // could then wrongly kill the MOV that loaded the base. Adding a
-            // misclassified XMM value operand here only ever ADDS a GPR gen
-            // bit -> a safe over-approximation (keeps a MOV alive), never a
-            // false-negative. Kill stays class-correct (below) -- that is
-            // what must never over-fire.
+            // could then wrongly kill the MOV that loaded the base. Kill is
+            // class-correct too (below) -- that is what must never over-fire.
             usesScratch.clear();
             InstrAccess::getUses(in, usesScratch);
             for (VReg u : usesScratch) gen(u);
@@ -471,7 +467,7 @@ void gprUseKill(const Instruction& in, VRegList& usesScratch, PhysRegSet& g, Phy
             // gprLiveOut would then report it dead-out and the arg-coalesce
             // pass below would trust that, retargeting a producer and
             // dropping a copy whose value is still read later.
-            if (const VReg d = InstrAccess::getGprDef(in); x64::isPhysicalIndex(d)) k.add(sameIndexGpr(d));
+            if (const VReg d = InstrAccess::getGprDef(in); x64::isPhysicalReg(d)) k.add(d);
             k |= callGprClobber(in);
 }
 
@@ -577,7 +573,7 @@ static void cmpTestPass(PeepholeRun& pr, CFGBlock* block) {
                     // redefinition in the block means what leaves is another value (the
                     // reverse DFA step re-uses the register for the stripped row).
                     if (deadAfter && !redefined) {
-                        if (gprLiveOut[block->id].hasIndexGpr(tmp)) {
+                        if (gprLiveOut[block->id].holds(tmp)) {
                             deadAfter = false;
                         }
                     }
@@ -709,7 +705,7 @@ static void blsrPass(PeepholeRun& pr, CFGBlock* block) {
                     // redefinition of the same index.
                     if (InstrAccess::getGprDef(instrs[k]) == t) break;
                 }
-                if (tDead && gprLiveOut[block->id].hasIndexGpr(t))
+                if (tDead && gprLiveOut[block->id].holds(t))
                     tDead = false;
                 if (!tDead) continue;
                 // CF-liveness scan : a CF read before a CF write is the only
@@ -957,7 +953,7 @@ static bool deadSelfExtend(const InstrVec& instrs, size_t i) {
                 // cannot disagree about what a RET reads.
                 if (J.op == Op::X86_RET && deadExtLeaRet()) {
                     if (x64::isCalleeSaved(static_cast<int8_t>(hwIndex(rd)))) return false;
-                    if (inphorm::implicitUses(J.core()).hasIndexGpr(rd))
+                    if (inphorm::implicitUses(J.core()).holds(rd))
                         return false;                       // the returned value
                     return true;                            // volatile scratch
                 }
@@ -1686,9 +1682,9 @@ static void verifyCoalesceDeadness(CFG& cfg, CFGBlock* block, InstrVec& ins, siz
                     // value.
                     auto redefines = [&](Instruction& q) {
                         if (InstrAccess::getGprDef(q) == vs) return true;
-                        if (callGprClobber(q).hasIndexGpr(vs)) return true;
+                        if (callGprClobber(q).holds(vs)) return true;
                         if (q.op != Op::ASM_BLOCK || !cfg.function) return false;
-                        return InstrAccess::writtenPhysRegs(q, *cfg.function).hasIndexGpr(vs);
+                        return InstrAccess::writtenPhysRegs(q, *cfg.function).holds(vs);
                     };
                     for (size_t k = j + 1; k < ins.size(); ++k) {
                         if (ins[k].op == OpRegistry::NOP) continue;
@@ -1766,7 +1762,7 @@ static void argCoalescePass(PeepholeRun& pr) {
             uscratch.clear();
             InstrAccess::getUses(in, uscratch);
             for (VReg u : uscratch) if (u == r) return true;
-            return inphorm::implicitUses(in.core()).hasIndexGpr(r);
+            return inphorm::implicitUses(in.core()).holds(r);
         };
 
         for (auto& block : cfg.blocks) {
@@ -1857,7 +1853,7 @@ static void argCoalescePass(PeepholeRun& pr) {
                     // `resolved = true` with `vsDead` still true SKIPS the gprLiveOut check
                     // below, so a value read in a SUCCESSOR block would be declared dead,
                     // its producer retargeted, and its marshal copy dropped.
-                    if (isCallSite(q.op) && callGprClobber(q).hasIndexGpr(vs)) {
+                    if (isCallSite(q.op) && callGprClobber(q).holds(vs)) {
                         resolved = true; break;
                     }
                     if (definesGpr(q, vs)) {
@@ -1868,7 +1864,7 @@ static void argCoalescePass(PeepholeRun& pr) {
                         resolved = true; break;
                     }
                 }
-                const bool vsLiveOut = gprLiveOut[block->id].hasIndexGpr(vs);
+                const bool vsLiveOut = gprLiveOut[block->id].holds(vs);
                 if (!resolved && vsLiveOut) vsDead = false;
                 if (!vsDead) {
                     CFG_DEBUG_PRINT("Peephole",

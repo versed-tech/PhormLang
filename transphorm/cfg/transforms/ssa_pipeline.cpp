@@ -413,7 +413,7 @@ ColorSet clobberColorsOf(const Instruction& I, const Function* fn, CFGBlock* blk
                     // purpose -- the general "forbid every physreg def" is
                     // over-constraining (the note above), but asm pins are
                     // genuinely occupied for the whole marshal window.
-                    if (asmPins.hasIndexGpr(def)) clobbered.add(sameIndexGpr(def));
+                    if (asmPins.holds(def)) clobbered.add(def);
                 }
             }
 
@@ -621,7 +621,7 @@ computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
                         // Stop at an earlier ASM_BLOCK -- its marshals are not ours.
                         if (instrs[k].op == Op::ASM_BLOCK) break;
                         const VReg d = InstrAccess::getDef(instrs[k]);
-                        if (pins.hasIndexGpr(d) && marshalOf[hwIndex(d)] < 0)
+                        if (pins.holds(d) && marshalOf[hwIndex(d)] < 0)
                             marshalOf[hwIndex(d)] = static_cast<int>(k);  // latest write = the marshal
                     }
                     pins.forEach([&](VReg p) {
@@ -12643,11 +12643,11 @@ static void auditOverlapClass(CFG& cfg, const VRegToInt& colors, const char* cls
                             const bool defGpr =
                                 slotCls(opshape::operandShape(ins[i].op).rd, d, ins[i].isRdFP()) ==
                                 RegCls::Gpr;
-                            const bool pinDef = defGpr && pins.hasIndexGpr(d);
+                            const bool pinDef = defGpr && pins.holds(d);
                             const bool atBlock = ins[i].op == Op::ASM_BLOCK;
                             if (pinDef || atBlock) {
                                 PhysRegSet hot;
-                                if (pinDef) hot.add(sameIndexGpr(d));
+                                if (pinDef) hot.add(d);
                                 if (atBlock && cfg.function && ins[i].asmBlockPayloadIdx >= 0) {
                                     const auto& pls = cfg.function->asmBlockPayloads;
                                     const size_t pi =

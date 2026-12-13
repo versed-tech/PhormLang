@@ -149,7 +149,7 @@ bool jccTakenForConstants(Op jcc, int64_t lhs, int64_t rhs, uint8_t size) {
 bool killsReg(const Instruction& in, const Function& fn, VReg r) {
     if (InstrAccess::isFullClobberCall(in.op)) return true;
     if (InstrAccess::getDef(in) == r) return true;
-    return InstrAccess::writtenPhysRegs(in, fn).hasIndexGpr(r);
+    return InstrAccess::writtenPhysRegs(in, fn).holds(r);
 }
 
 // ---- which GPRs hold a known constant -----------------------------------------
@@ -581,15 +581,14 @@ size_t eraseDeadStateWrites(CFG& cfg, PhysRegSet stateRegs) {
             VReg R = NO_REG; int64_t K = 0;
             if (!setsPhysRegToConstant(ins[i], R, K)) continue;
             if (!x64::isPhysicalIndex(R)) continue;
-            const VReg gr = sameIndexGpr(R);
-            if (!stateRegs.contains(gr)) continue;
-            bool live = liveOut[b->id].contains(gr);
+            if (!stateRegs.contains(R)) continue;
+            bool live = liveOut[b->id].contains(R);
             for (size_t j = i + 1; j < ins.size(); ++j) {
                 if (ins[j].op == OpRegistry::NOP) continue;
                 PhysRegSet gen, kill;
                 gprUseKill(ins[j], scratch, gen, kill);
-                if (gen.contains(gr)) { live = true; break; }
-                if (kill.contains(gr)) { live = false; break; }
+                if (gen.contains(R)) { live = true; break; }
+                if (kill.contains(R)) { live = false; break; }
             }
             if (live) continue;
             if (ins[i].op == Op::XOR_RR && !flagsDeadAfter(*b, i, fn)) continue;
@@ -642,7 +641,7 @@ size_t threadFsmDispatch(CFG& cfg, AnalysisManager& am) {
     if (threaded && deadWrites) {
         PhysRegSet stateRegs;
         for (const Cand& c : cands)
-            if (x64::isPhysicalIndex(c.r)) stateRegs.add(sameIndexGpr(c.r));
+            if (x64::isPhysicalIndex(c.r)) stateRegs.add(c.r);
         // The clones are new blocks: refresh reachability, which the liveness reads.
         am.invalidate(ChangeKind::Cfg);
         am.getResult<ReachabilityAnalysis>(cfg);
