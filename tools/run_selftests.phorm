@@ -124,25 +124,6 @@ function known_cfgs() -> SweepCfg[] {
 // deadline measures the load, not the scheduler.
 function declares_exclusive(string text) -> bool { return find(text, "// selftest-exclusive", 0) != NPOS; }
 
-// A TEST MAY NEED THE SSA ALLOCATOR: a line `// selftest-needs: ssa-regalloc` in its source holds
-// it out of the -O0 configs of a sweep run under the legacy allocator (PHORM_SSA_REGALLOC=0, which
-// only -O0 obeys: -O1 and above force SSA). For the actor-charging tests: the legacy -O0 fast path
-// charges no loop in a function an actor calls, by design (the charges are the SSA pipeline's),
-// so there they would assert what that path does not do. Its -O2 configs still run.
-function needs_ssa_regalloc(string text) -> bool {
-    return find(text, "// selftest-needs: ssa-regalloc", 0) != NPOS;
-}
-
-// `mask` without its -O0 configs when the test needs the SSA allocator and this sweep's children
-// run the legacy one (they inherit this driver's PHORM_SSA_REGALLOC).
-function without_legacy_o0(string path, string text, size_t mask) -> size_t {
-    if (!needs_ssa_regalloc(text) || getenv_or("PHORM_SSA_REGALLOC", "") != "0") { return mask; }
-    size_t kept = mask;
-    for g_cfgs : c, i { if (c.opt == "-O0") { kept &= ~(size_t(1) << i); } }
-    if (kept != mask) { print(`  legacy allocator: {path} runs its -O2 configs only (selftest-needs: ssa-regalloc)`); }
-    return kept;
-}
-
 function declared_cfg_mask(string path) -> Result<string, size_t> {
     size_t all = (1 << len(g_cfgs)) - 1;
     FsResult<string> text = read_text(path);
@@ -151,7 +132,7 @@ function declared_cfg_mask(string path) -> Result<string, size_t> {
     }
     string marker = "// selftest-configs:";
     size_t at = find(text.ok, marker, 0);
-    if (at == NPOS) { return Result<string, size_t>::ok(without_legacy_o0(path, text.ok, all)); }
+    if (at == NPOS) { return Result<string, size_t>::ok(all); }
     size_t from = at + len(marker);
     size_t eol = find(text.ok, '\n', from);
     if (eol == NPOS) { eol = len(text.ok); }
@@ -172,7 +153,7 @@ function declared_cfg_mask(string path) -> Result<string, size_t> {
         }
     }
     if (!named) { return Result<string, size_t>::error(`{path}: selftest-configs names no config`); }
-    return Result<string, size_t>::ok(without_legacy_o0(path, text.ok, mask));
+    return Result<string, size_t>::ok(mask);
 }
 
 function cfg_count(size_t mask) -> size_t {

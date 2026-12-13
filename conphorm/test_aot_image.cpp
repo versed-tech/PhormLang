@@ -17,7 +17,6 @@
 #include <transphorm/aot_image.h>
 #include <transphorm/intrinsic_natives.h>
 #include <transphorm/module_format.h>       // getModuleFilename
-#include <transphorm/phorm_flags.h>         // kSsaRegalloc: actor charging is SSA-pipeline-only
 #include <transphorm/phorm_runtime.h>
 
 #include <conphorm/catch.hpp>
@@ -541,10 +540,6 @@ TEST_CASE("AOT static library: an actor is preempted inside a library built with
           "[aot][exec]") {
     // The library's code is compiled before any program's actors exist; with --preempt its archive holds charging versions as a second member, and
     // an image whose actors reach the library links them. Without --preempt that is refused.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::filesystem::path dir = testTempDir() / "aot_preempt_library_src";
     std::filesystem::create_directories(dir);
     {

@@ -2545,8 +2545,7 @@ void Runtime::chargingBackEnd(Runtime& crt, ISymbol module, OptLevel level, Char
         }
     }
     const ChargingVersions charging =
-        makeChargingVersions(ir, crt.callables, *crt.compileState()->gen, module,
-                             ssaRegallocAtOptLevel(static_cast<int>(level)), view);
+        makeChargingVersions(ir, crt.callables, *crt.compileState()->gen, module, view);
     const bool callsIndirect = charging.callsIndirect || view.callsIndirect;
     {
         std::lock_guard<std::mutex> lk(built.mutex);
@@ -2583,7 +2582,7 @@ bool Runtime::calledFromOutside(const IR& ir, const Function& f) {
     return f.callable->module == st->moduleNameSym && st->checker->getExports().callables.count(f.callable->name) != 0;
 }
 
-void Runtime::splitModuleActorFunctions(IR& ir, bool ssaPipeline) {
+void Runtime::splitModuleActorFunctions(IR& ir) {
     static const bool on = kActorModuleCharging.asBool();
     ModuleCompileState* st = compileState();
     if (!on || !st || st->ir.get() != &ir) return;
@@ -2601,7 +2600,7 @@ void Runtime::splitModuleActorFunctions(IR& ir, bool ssaPipeline) {
     // program's link step does. Generated versions are actor code with calls of their own: to a
     // fixed point, re-deriving the facts after each round.
     for (;;) {
-        splitSharedActorFunctions(ir, callables, *st->gen, ssaPipeline, calledFromOutside);
+        splitSharedActorFunctions(ir, callables, *st->gen, calledFromOutside);
         bool generated = false;
         for (size_t i = 0; i < ir.functions.size(); ++i) {
             Function* f = ir.functions[i].get();
@@ -2640,10 +2639,10 @@ void Runtime::splitModuleActorFunctions(IR& ir, bool ssaPipeline) {
             });
         }
         if (!generated) break;
-        rederiveActorFacts(ir, callables, ssaPipeline);
+        rederiveActorFacts(ir, callables);
     }
     // The stubs' may-suspend reading reaches their callers' marking.
-    rederiveActorFacts(ir, callables, ssaPipeline);
+    rederiveActorFacts(ir, callables);
 }
 
 ChargingBuilt& Runtime::linkCharging() {
@@ -2676,7 +2675,7 @@ bool Runtime::demandChargingAtLink(ISymbol module) {
     return true;
 }
 
-void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
+void Runtime::linkActorChargingVersions(IR& ir) {
     static const bool on = kActorModuleCharging.asBool();
     if (!on) return;
     // This compile's own actor code: imported bodies arrive pipelined and are not visited. By index:
@@ -2731,7 +2730,7 @@ void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
         bool generated = false;
         // This program's own functions that actor code and other code share: actor code calls a
         // charging version and the plain body stays uncharged for the rest.
-        if (splitSharedActorFunctions(ir, callables, *programGen_, ssaPipeline,
+        if (splitSharedActorFunctions(ir, callables, *programGen_,
                                       [&](const Function& f) { return calledFromOutside(ir, f); }))
             anyGenerated = true;
 
@@ -2774,7 +2773,7 @@ void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
             }
         });
         if (!generated) break;
-        rederiveActorFacts(ir, callables, ssaPipeline);
+        rederiveActorFacts(ir, callables);
     }
     if (built.versions.empty() && !built.callsIndirect && !anyGenerated && libraryChargingCalls.empty()) return;
     // Serves the charging bodies and, through their calls, the rest of the charging closure.
@@ -2843,7 +2842,7 @@ void Runtime::linkActorChargingVersions(IR& ir, bool ssaPipeline) {
                                      "' was built but not served");
     // A charging version yields, so its callers' drop elaboration must see a suspend point; and
     // calls moved off plain bodies, so reachability is derived again rather than added to.
-    rederiveActorFacts(ir, callables, ssaPipeline);
+    rederiveActorFacts(ir, callables);
 }
 
 bool Runtime::finishModuleBackend(ModuleCompileState& st) {
@@ -2985,7 +2984,7 @@ void Runtime::beginModuleBackend(IR& ir, const PipelineConfig& config) {
         ModuleLoader::applyImportedFacts(callables, sym::NO_MODULE);
     }
 
-    computeFunctionFacts(ir, config.useSsaRegalloc);
+    computeFunctionFacts(ir);
 
     // Process the init function (global variable initialization) before the flood.
     pipelineInitFunction(ir, config);
@@ -3033,7 +3032,7 @@ static void reportUnreferencedBodies(const IR& ir, const CallableRegistry& calla
                  ir.buildUnit.c_str(), unnamed, bodies, unnamedInstrs, totalInstrs);
 }
 
-void Runtime::computeFunctionFacts(IR& ir, bool ssaPipeline) {
+void Runtime::computeFunctionFacts(IR& ir) {
     // Inter-procedural may-suspend analysis runs before any per-function
     // pass so drop-elaboration can detect indirect suspend points (e.g.
     // an actor body calling io.io_read which calls _io_read).
@@ -3048,9 +3047,9 @@ void Runtime::computeFunctionFacts(IR& ir, bool ssaPipeline) {
     IRGen* owner = programGen_ && programIR_ == &ir ? programGen_.get()
                  : compileState() && compileState()->ir.get() == &ir ? compileState()->gen.get() : nullptr;
     if (owner) owner->settleDeferredSpecs(ir);
-    computeMaySuspendAttributes(ir, callables, ssaPipeline);
-    if (programGen_ && programIR_ == &ir) linkActorChargingVersions(ir, ssaPipeline);
-    else splitModuleActorFunctions(ir, ssaPipeline);
+    computeMaySuspendAttributes(ir, callables);
+    if (programGen_ && programIR_ == &ir) linkActorChargingVersions(ir);
+    else splitModuleActorFunctions(ir);
 
     // Purity inference, EARLY -- gcc's `local-pure-const1` slot.
     //

@@ -1,4 +1,3 @@
-// selftest-needs: ssa-regalloc
 // Regression: json's work in an actor is preemptible. json's two top-level #asserts pipelined its
 // bodies before its charging build, which then made no version at all, and JsonObject's copy
 // constructor and destructor, served into that build from json's own, got none either: every

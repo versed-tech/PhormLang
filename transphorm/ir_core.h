@@ -1494,10 +1494,10 @@ Function* frameDtorBodyOf(const Function& dtor, const CallableRegistry& callable
 // Initialization (direct callers of yielding builtins):
 //   - F.maySuspend         = F directly invokes OpRegistry::CORO_YIELD or CALLs
 //                            __actor_receive / __actor_receive_tmo /
-//                            __check_preempt, or Ssa::ReductionCost will insert
-//                            one into F (chargesLoopHeadsInPlace /
-//                            chargesEntryInPlace; only when `ssaPipeline`, as
-//                            the legacy linear-scan path does not run it)
+//                            __check_preempt, or one will be inserted into F
+//                            (chargesLoopHeadsInPlace / chargesEntryInPlace):
+//                            by Ssa::ReductionCost, or by drop elaboration under
+//                            the legacy linear-scan allocator
 //   - F.maySuspendInActor  = F.maySuspend OR F directly CALLs the I/O
 //                            intrinsics _accept / _connect / _io_read /
 //                            _io_write (which yield only when the actor
@@ -1516,7 +1516,7 @@ Function* frameDtorBodyOf(const Function& dtor, const CallableRegistry& callable
 // alone. A caller outside a callee's call cycle reads the callee's pipelined answer,
 // not this (calleeMaySuspend), so the prediction above decides only for callers in
 // the cycle.
-void computeMaySuspendAttributes(IR& ir, CallableRegistry& callables, bool ssaPipeline);
+void computeMaySuspendAttributes(IR& ir, CallableRegistry& callables);
 
 // Whether a call to the builtin `c` suspends: always (receive, the preempt check), only in an actor
 // (the I/O the actor runtime intercepts), or not at all.

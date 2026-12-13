@@ -1,4 +1,3 @@
-// selftest-needs: ssa-regalloc
 // Regression: a struct's own copy constructor and destructor, reached by actor code through a
 // container's push (copy) and the drop glue (destructor), are charged like any function the
 // actor calls. They were linked plain, "no version in its charging build" (uge's Journal copied

@@ -378,7 +378,7 @@ std::unordered_set<const Function*> sharedChargingFunctions(
     return out;
 }
 
-bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen, bool ssaPipeline,
+bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen,
                                const std::function<bool(const Function&)>& calledFromOutside) {
     bool any = false;
     for (;;) {
@@ -423,14 +423,14 @@ bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen, 
         actorChargeTrace("[ACTOR-SPLIT] ir=%p round generated=%d", (void*)&ir, (int)generated);
         if (!generated) return any;
         any = true;
-        rederiveActorFacts(ir, callables, ssaPipeline);
+        rederiveActorFacts(ir, callables);
     }
 }
 
-void rederiveActorFacts(IR& ir, CallableRegistry& callables, bool ssaPipeline) {
+void rederiveActorFacts(IR& ir, CallableRegistry& callables) {
     do {
         clearActorFacts(ir);
-        computeMaySuspendAttributes(ir, callables, ssaPipeline);
+        computeMaySuspendAttributes(ir, callables);
     } while (syncActorDispatch(ir));
 }
 
@@ -466,7 +466,7 @@ std::vector<ISymbol> chargingCalleeModules(const IR& ir, const CallableRegistry&
 }
 
 ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen& gen, ISymbol module,
-                                      bool ssaPipeline, ChargingBuilt& built) {
+                                      ChargingBuilt& built) {
     // RENAMED IN PLACE, not cloned: this compile exists only to produce the charging versions
     // (the plain build published the plain ones), and Function::clone copies what a PIPELINED
     // body needs -- a fresh one loses IRGen's state, e.g. a SysV aggregate parameter's second
@@ -549,7 +549,7 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
         }
     }
     // Reachability and call cycles, which decide whether a specialization served pipelined charges.
-    computeMaySuspendAttributes(ir, callables, ssaPipeline);
+    computeMaySuspendAttributes(ir, callables);
     // A worklist: a specialization's charging version is generated here, un-pipelined, and its own
     // calls need the same treatment.
     for (size_t i = 0; i < charging.size(); ++i) {
@@ -631,7 +631,7 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
                              f->name.c_str(), (void*)f, d->mangledName.c_str(), (int)d->inertForActors, why);
             if (target) f->dropCallees[d] = target;
         }
-        if (generated) computeMaySuspendAttributes(ir, callables, ssaPipeline);
+        if (generated) computeMaySuspendAttributes(ir, callables);
     }
     // No charging body points at a literal pipelined before this build: its encloser's generated
     // version generated it again, charging-named, and points at that one, or the literal would run
@@ -650,7 +650,7 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
     // The facts follow the calls and drops as retargeted: derived again, not added to (they are only
     // ever set), so a plain body that only versions' former calls reached stops reading as actor
     // code, and a drop of a version that may suspend is a suspend point.
-    rederiveActorFacts(ir, callables, ssaPipeline);
+    rederiveActorFacts(ir, callables);
     if (out.callsIndirect) built.callsIndirect = true;
     return out;
 }

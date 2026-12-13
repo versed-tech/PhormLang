@@ -152,13 +152,13 @@ std::vector<ISymbol> chargingCalleeModules(const IR& ir, const CallableRegistry&
 // version, points their calls at charging versions -- this module's, or another module's in
 // `built` -- and marks them actor-reachable, so Ssa::ReductionCost charges them. Records them in
 // built.versions[module]. A call to a specialization served already pipelined goes to the charging
-// version `gen` provides (needsChargingSpecialization). `ssaPipeline` as computeMaySuspendAttributes.
+// version `gen` provides (needsChargingSpecialization).
 struct ChargingVersions {
     std::vector<Function*> functions;
     bool callsIndirect = false;   // one of them makes an indirect call
 };
 ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen& gen, ISymbol module,
-                                      bool ssaPipeline, ChargingBuilt& built);
+                                      ChargingBuilt& built);
 
 // `ci` is a specialization this compile was served already pipelined (from the spec store), whose
 // charging version could differ from it -- it would be charged, or it is not inert (it leads to a
@@ -183,12 +183,12 @@ std::unordered_set<const Function*> sharedChargingFunctions(
 // Gives each function sharedChargingFunctions picks a charging version (IRGen::chargingVersion):
 // actor code's calls go to it, a pointer's actor dispatch maps to it, and the facts are derived
 // again so the plain body stops being actor code. To a fixed point; true if it generated any.
-bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen, bool ssaPipeline,
+bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen,
                                const std::function<bool(const Function&)>& calledFromOutside);
 
 // The facts derived again after calls moved, with the dispatch flags that follow them and shape
 // them (syncActorDispatch), to a fixed point.
-void rederiveActorFacts(IR& ir, CallableRegistry& callables, bool ssaPipeline);
+void rederiveActorFacts(IR& ir, CallableRegistry& callables);
 
 // Clears what computeMaySuspendAttributes derives -- reachability, call cycles, may-suspend -- so it
 // can derive them again after calls were retargeted: they are only ever set, and a function whose

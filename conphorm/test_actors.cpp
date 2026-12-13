@@ -459,10 +459,6 @@ TEST_CASE("Actor - a loop in an imported module is preempted", "[actors][preempt
     // The module's bodies are compiled where no actor exists, so the actor calls its charging
     // version, built on demand; the plain body never charges (0 preemptions). #noinline, or the loop is expanded into the actor,
     // which charges itself.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::filesystem::path dir = testTempDir() / "actor_charging_src";
     std::filesystem::create_directories(dir);
     {
@@ -493,10 +489,6 @@ TEST_CASE("Actor - a loop in an imported module is preempted", "[actors][preempt
 // next program served `_um_find<string, string>` would call `string.hash@string$actor`, which
 // it does not have ("CALL: no callTarget"). Two programs in one session: the actor one first, then one with no actor.
 TEST_CASE("Actor - a specialization charged in place is not served to another program", "[actors][exec]") {
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     {
         Runtime rt;
         auto r = rt.run(R"(
@@ -547,10 +539,6 @@ TEST_CASE("Actor - a loop in a generic function is preempted however its special
     // A specialization's body is shared through the spec store, pipelined by whichever compile
     // built it, which need not know an actor reaches it. Served that uncharged body, both
     // consumers would report 0 preemptions.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::filesystem::path dir = testTempDir() / "actor_spec_charging_src";
     std::filesystem::create_directories(dir);
     {
@@ -597,10 +585,6 @@ TEST_CASE("Actor - a 16-byte result of a call that may suspend survives the susp
     // carries its charge when the actor's drop elaboration asks whether the call suspends. The
     // actor holds an owned string across the call: drop elaboration brackets a suspending call
     // only when something it would have to clean up is live.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::filesystem::path dir = testTempDir() / "actor_pair_src";
     std::filesystem::create_directories(dir);
     {
@@ -640,10 +624,6 @@ TEST_CASE("Actor - a module's charging build is cached beside its pmod", "[actor
     // A module's charging build is built once, loaded after, and rebuilt when the module
     // changes. Compared by bytes, not timestamps: an edit changes the source hash the
     // pmod's header records.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::filesystem::path dir = testTempDir() / "actor_cache_src";
     std::filesystem::create_directories(dir);
     auto writeModule = [&](const char* trailer) {
@@ -703,10 +683,6 @@ TEST_CASE("Actor - an imported module's actor demands charging builds only when 
     // actors builds and loads nothing extra"). Before 2026-11-19 every imported module's recorded
     // stub demand was built up front, which for a cacotopos program with no actor code was 51
     // charging builds and 45% of its backend.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     // Each section its own module names (`tag`): a process keeps the search paths its Runtimes
     // added, so a second directory's same-named modules would be ambiguous.
     auto writeModules = [](const std::filesystem::path& dir, const std::string& tag) {
@@ -774,10 +750,6 @@ TEST_CASE("Actor - a charging build's generated version calls a served specializ
     // actor (preemptions 0 here) -- in a bigger program, plain bodies charged in place instead,
     // PHORM_VERIFY's servable-body-charged in lapack_concurrency_numtest's svd -> bidiag chain
     // (2026-11-19).
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::filesystem::path dir = testTempDir() / "actor_served_spec";
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
@@ -833,10 +805,6 @@ TEST_CASE("Actor - a charging pmod that cannot be written costs only the next ru
     // The charging versions a compile builds are its own whether or not their pmod lands, as a
     // module's are: a failed write -- here a directory where the file goes, elsewhere another
     // process holding the same pmod open -- is reported, and the program still runs.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::filesystem::path dir = testTempDir() / "actor_cache_unwritable";
     std::filesystem::create_directories(dir);
     {
@@ -868,10 +836,6 @@ TEST_CASE("Actor - a charging pmod that cannot be written costs only the next ru
 }
 
 TEST_CASE("Actor - work reached through calls is preempted", "[actors][preemption][exec]") {
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     // 20000 iterations of `s += i & 7`: 70000 (both scaled with the budget). Charged per iteration
     // at the loop's body cost.
     SECTION("a loop in a callee") {
@@ -2043,10 +2007,6 @@ TEST_CASE("Actor - a function shared with non-actor code keeps an uncharged plai
     // Program-local functions. Charged in place, a function an actor also reaches would make every
     // other caller pay the check too (fib(32) from main: 650 -> 2060 us). Actor code calls
     // <fn>$actor and the plain body carries no check.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     auto bodyOf = [](const std::string& dump, const std::string& header) {
         const size_t at = dump.find("; ===== " + header);
         if (at == std::string::npos) return std::string();
@@ -2105,10 +2065,6 @@ TEST_CASE("Actor - a function shared with non-actor code keeps an uncharged plai
 // ends the actor there rather than the process faulting, and the interpreter's own stack overflow
 // is stamped StackOverflow, not a generic Exception. Legacy linear-scan inserts no entry check.
 static void requireDeepDiesOfStackOverflow(const char* decls) {
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     OutputCapture cap(OutputCapture::Err, OutputCapture::Layer::Descriptor);
     const std::string src = std::string(R"(
         function ping(int n) -> int { if (n < 0) { return 0; } return 1 + pong(n + 1); }
@@ -2194,10 +2150,6 @@ TEST_CASE("Actor - killed while preempted inside a callee charged in place clean
     // elaboration asked whether the call may suspend. The receive before it clears the
     // suspend id, so an unbracketed call leaves the frame dtor nothing to destroy and `s`
     // leaks when main kills the actor mid-call.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     SECTION("a loop") {
         requireRunsCleanNoLeak(R"(
             import string;
@@ -2275,10 +2227,6 @@ static std::string killedWorkerProgram(const char* decls, const char* sent, cons
     )";
 }
 static void requireKilledCleanly(const std::string& program) {
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     const std::string src = withFreshPort(program.c_str());
     requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
 }
@@ -2571,10 +2519,6 @@ TEST_CASE("Actor kill - a loop no owned value is live in gets its check late, so
     // its unwind edge) in a loop stops unrolling and vectorizing; giving every loop of any owning
     // frame one changed gemv's summation order in an actor, so its result differed from main's in
     // the last bits. Early now only where an owned value may be live at the loop head.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     requireRunsCleanNoLeak(R"(
         import blas;
         function fill(float* p, int n, int seed) -> void {
@@ -2617,10 +2561,6 @@ TEST_CASE("Actor kill - unwind edges keep a promoted slot's loop-exit value", "[
     // the call before the inner loop is cut by one. The phi's arguments must follow its
     // predecessors through the rebuilt edges: before, they kept their old order, so the loop exit
     // took the value from before the loop and the actor's count came back 0 where main's is 3480.
-    if (!kSsaRegalloc.asBool()) {
-        SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
-        return;
-    }
     requireRunsCleanNoLeak(R"(
         import string;
         function step(i64* at, i64 n) -> void { at += n; }

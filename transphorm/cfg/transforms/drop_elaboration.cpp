@@ -147,12 +147,21 @@ bool DropElaboration::run(CFG& cfg, AnalysisManager& am) {
         ~ClearMinter() { slot = nullptr; }
     } clearMinter{minter_};
 
+    // Under the legacy allocator, which runs no SSA pass and so no ReductionCost, every check of a
+    // function an actor calls is placed here: its loop heads, and its entry when it is on a call
+    // cycle, as the marking predicts (computeMaySuspendAttributes). Early, which stops unrolling and
+    // vectorizing; legacy (-O0 only) runs neither. A function with no return block (a loop that
+    // never ends, the one that most needs them) gets its checks and no unwind edges.
+    const bool legacyAllocator = cfg.optLevel >= 0 && !ssaRegallocAtOptLevel(cfg.optLevel);
+    if (legacyAllocator) insertCalleeChargeChecks(cfg, am, *minter_, [](const CFGBlock*) { return true; });
+
     // actor-kill-unwind: the early returns a kill takes, in place before any allocation is
     // tracked, so their drops come out as every other return's.
     // A frame owning nothing gets its edges from ReductionCost instead, after unrolling and
-    // vectorizing: a check here, with its exit, would cost its loops both.
+    // vectorizing: a check here, with its exit, would cost its loops both. Under the legacy
+    // allocator there is no ReductionCost, so every frame gets them here.
     func_->killEdgesPlaced = false;
-    if (killUnwindsIn(*func_) && unwindOwnsAnything(cfg, *types_)) {
+    if (killUnwindsIn(*func_) && (legacyAllocator || unwindOwnsAnything(cfg, *types_))) {
         insertUnwindEdges(cfg, am);
         func_->killEdgesPlaced = true;
     }
@@ -2705,8 +2714,7 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
     // loop head precedes it). Every other check is ReductionCost's, after unrolling and vectorizing,
     // with a late edge (placeLateKillEdges): a check in a loop stops both, and a loop that owns
     // nothing needs none (an error path's temporary blocked gemv's vectorized loop, changing its
-    // summation order). Only where ReductionCost runs -- the SSA pipeline, as the marking predicts
-    // its charges (computeMaySuspendAttributes): under the legacy allocator a callee has no checks.
+    // summation order). The legacy allocator's checks are all placed before this runs (run()).
     if (cfg.optLevel >= 0 && ssaRegallocAtOptLevel(cfg.optLevel)) {
         am.getResult<DominanceAnalysis>(cfg);
         const bool ownedParam = !func_->ownedParams.empty();

@@ -359,7 +359,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const std::unordered_
     // pass so drop-elab can detect indirect suspend points through
     // io module wrappers (io.io_read → _io_read, etc.).
     { PROFILE("pipelineAll::computeMaySuspend");
-      computeMaySuspendAttributes(target, callables_, ssaRegallocAtOptLevel(optLevel_)); }
+      computeMaySuspendAttributes(target, callables_); }
 
     // Pipeline initFunction if needed
     if (target.initFunction && !target.initFunction->isPipelined()) {

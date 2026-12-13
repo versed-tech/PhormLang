@@ -284,18 +284,18 @@ struct Runtime {
     // may-suspend (drop elaboration), the actor charging split (or, on the program, its link),
     // and the early purity run (the vectorizer's lane calls, pure-call CSE). Both backend paths'
     // pre-step: beginModuleBackend, and the cross-module scheduler's may-suspend task.
-    void computeFunctionFacts(IR& ir, bool ssaPipeline);
+    void computeFunctionFacts(IR& ir);
 
     // The program's actor-reachable code calls the
     // charging versions of the imported functions it calls: each module they live in gets a
     // charging build, transitively, and the calls are pointed at them and linked. No-op for a
-    // program without actors. `ssaPipeline` as computeMaySuspendAttributes takes it.
-    void linkActorChargingVersions(IR& ir, bool ssaPipeline);
+    // program without actors.
+    void linkActorChargingVersions(IR& ir);
     // A module compile's half of the same split (splitSharedActorFunctions): the module's own
     // actors call charging versions of what its exported, or otherwise shared, functions reach,
     // so an importer never pays for an actor it does not run (measured 3.3x on fib). No-op without
     // actors, and in a charging build, where every function is already a charging version.
-    void splitModuleActorFunctions(IR& ir, bool ssaPipeline);
+    void splitModuleActorFunctions(IR& ir);
     // Code outside this compile calls `f` by name: an exported function of the module `ir` is
     // being compiled as. A program exports nothing.
     bool calledFromOutside(const IR& ir, const Function& f);

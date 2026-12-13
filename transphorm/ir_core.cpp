@@ -1419,7 +1419,7 @@ static void directSuspendPoints(const Function& f, const CallableRegistry& calla
     }
 }
 
-void markDirectSuspenders(IR& ir, CallableRegistry& callables, bool ssaPipeline) {
+void markDirectSuspenders(IR& ir, CallableRegistry& callables) {
     auto& b = callables.builtins();
 
     // Initial pass -- direct callers of yielding builtins (and CORO_YIELD).
@@ -1441,14 +1441,15 @@ void markDirectSuspenders(IR& ir, CallableRegistry& callables, bool ssaPipeline)
                        "entry=%d -> %s", f->name.c_str(), (void*)f.get(), (int)f->isPipelined(),
                        (int)f->imported, (int)chargesLoopHeadsInPlace(*f), (int)hasReachableCycle(*f),
                        (int)chargesEntryInPlace(*f),
-                       !(ssaPipeline && b.check_preempt) ? "not-asked (no ssa pipeline)"
+                       !b.check_preempt                  ? "not-asked (no __check_preempt)"
                        : f->isPipelined()                ? "not-asked (pipelined: read its instructions)"
                        : reductionCostWouldCharge(*f)    ? "charge"
                                                          : "no-charge");
-        // Ssa::ReductionCost inserts a __check_preempt into this body inside its own pipeline,
-        // after its callers' drop elaboration has asked. It is a suspend point now. A body that
-        // arrived pipelined is not pipelined again: its own instructions say whether it charges.
-        if (ssaPipeline && b.check_preempt && reductionCostWouldCharge(*f)) {
+        // Ssa::ReductionCost (or, under the legacy allocator, drop elaboration) inserts a
+        // __check_preempt into this body inside its own pipeline, after its callers' drop
+        // elaboration has asked. It is a suspend point now. A body that arrived pipelined is not
+        // pipelined again: its own instructions say whether it charges.
+        if (b.check_preempt && reductionCostWouldCharge(*f)) {
             actorChargeTrace("[ACTOR-SUSPEND] fn=%s@%p why=predicted-charge", f->name.c_str(), (void*)f.get());
             f->set(Function::ActorFact::PredictedCharge, true);
             f->set(Function::ActorFact::MaySuspend, true);
@@ -1608,15 +1609,14 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
             "pipelined, and its marking, which a caller in its call cycle reads, said it does not");
 }
 
-void computeMaySuspendAttributes(IR& ir, CallableRegistry& callables, bool ssaPipeline) {
-    actorChargeTrace("[ACTOR-FACTS] derive ir=%p fns=%zu ssa=%d", (void*)&ir, ir.functions.size(),
-               (int)ssaPipeline);
+void computeMaySuspendAttributes(IR& ir, CallableRegistry& callables) {
+    actorChargeTrace("[ACTOR-FACTS] derive ir=%p fns=%zu", (void*)&ir, ir.functions.size());
     ActorCallGraph graph;
     graph.build(ir, callables);
     graph.markActorReachable();
     if (graph.cycleChecks) graph.markCallCycles();
 
-    markDirectSuspenders(ir, callables, ssaPipeline);
+    markDirectSuspenders(ir, callables);
     propagateMaySuspend(ir);
 
     // No stripping here. IRGen emits checks in actor bodies ONLY, and

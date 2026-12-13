@@ -390,7 +390,7 @@ void ParallelCompiler::runMaySuspendJob(ISymbol q, int optLevel) {
 
     // Whole-module facts (may-suspend, the actor split, early purity), complete before any of M's
     // per-function jobs exist.
-    rt->computeFunctionFacts(ir, ssaRegallocAtOptLevel(optLevel));
+    rt->computeFunctionFacts(ir);
     // IRGen has made every spawn of the module and no body is published yet (each is published
     // as its backend job finishes, the init below at once): an actor body carries its module's
     // spawn<N> budget into the copy a dependent takes and into the pmod.
