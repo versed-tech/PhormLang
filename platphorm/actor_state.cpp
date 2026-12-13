@@ -107,6 +107,17 @@ void actorChargeIoNow(ActorState* state, size_t bytes) {
     if (units > 0) chargeRunning(state, units);
 }
 
+bool actorKillUnwinds() {
+    static const bool unwinds = kActorKillUnwind.asBool();
+    return unwinds;
+}
+
+bool actorKilledNow(ActorState* state) {
+    if (!state->killRequested.load(std::memory_order_acquire)) return false;
+    phorm_preempt_slot_write(PHORM_PREEMPT_FRAMES, 1);
+    return true;
+}
+
 static const RuntimeSymbol kActorStateSymbols[] = {
     PHORM_RUNTIME_SYMBOL(phorm_actor_profile_get),
     PHORM_RUNTIME_SYMBOL(phorm_actor_profile_set),

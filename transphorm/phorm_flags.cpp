@@ -172,6 +172,7 @@ Flag kFillIdiomMinElems   {"fill-idiom-min-elems",   FlagTier::Tuning,   CacheIm
 Flag kLoopIdiomMask       {"loop-idiom-mask",        FlagTier::Internal, CacheImpact::ModuleOutput, true, "turn a 16- or 32-trip loop building a bitmask of byte equalities into vector compares and a movemask"};
 Flag kLoopIdiomMaskHoist  {"loop-idiom-mask-hoist",  FlagTier::Internal, CacheImpact::ModuleOutput, true, "loop-idiom-mask places each broadcast out of every enclosing loop that runs the mask loop each iteration and keeps its byte invariant; off = the mask loop's preheader"};
 Flag kLoopIdiomMaskHoistOnly {"loop-idiom-mask-hoist-only", FlagTier::Debug, CacheImpact::ModuleOutput, "", "loop-idiom-mask-hoist applies only in functions whose name contains this text (bisection); empty = all"};
+Flag kActorKillUnwindOnly {"actor-kill-unwind-only", FlagTier::Debug, CacheImpact::ModuleOutput, "", "a kill's unwind edges go only in functions whose name contains this text (bisection); empty = all"};
 Flag kLoopIdiomMaskOnly   {"loop-idiom-mask-only",   FlagTier::Debug,    CacheImpact::ModuleOutput, "",   "loop-idiom-mask replaces only in functions whose name contains this text (bisection); empty = all"};
 Flag kPeepholeCrossBlockCmp {"peephole-cross-block-cmp", FlagTier::Internal, CacheImpact::ModuleOutput, true, "drop a compare that repeats its single predecessor's last flag-setting instruction with its inputs unchanged. Default ON"};
 Flag kSkipCse           {"skip-cse",             FlagTier::Internal, CacheImpact::ModuleOutput, false, "disable common-subexpression elimination"};
@@ -1091,8 +1092,7 @@ Flag kReductionCheckCost   {"reduction-check-cost",   FlagTier::Tuning,   CacheI
 // PREEMPT_CHECK op just before allocation, which clobbers only the flags and expands into an
 // inline charge of the worker's budget slot with a register-preserving slow path. On by
 // default; actor-reduction-budget (35000) is calibrated for it.
-Flag kActorInlineCharge    {"actor-inline-charge",    FlagTier::Tuning,   CacheImpact::ModuleOutput, true,  "charge an actor's preemption check inline, calling out only to preempt and preserving every register"};
-// Walks the call graph from each actor entry summing worst-case frame sizes, and reports the path
+Flag kActorInlineCharge    {"actor-inline-charge",    FlagTier::Tuning,   CacheImpact::ModuleOutput, true,  "charge an actor's preemption check inline, calling out only to preempt and preserving every register"};// Walks the call graph from each actor entry summing worst-case frame sizes, and reports the path
 // when an actor can overflow its fiber stack -- the silent SEGV class you otherwise hit only on the
 // deepest input.
 //

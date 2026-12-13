@@ -1256,9 +1256,16 @@ void ActorCallGraph::build(IR& ir, CallableRegistry& callables) {
             if (c != SIZE_MAX) (viaDrop ? dropped : callees)[i].push_back(c);
         });
         for (auto& blk : fns[i]->blocks)
-            for (const auto& instr : blk->instructions)
+            for (const auto& instr : blk->instructions) {
                 if (instr.op == OpRegistry::CALL_INDIRECT)
                     callsIndirect[i] |= instr.hasFlag(FLAG_ACTOR_DISPATCH) ? kActorDispatch : kPlainDispatch;
+                // A coroutine created here runs its body on the creator's behalf: from actor code,
+                // on the actor's worker, as actor code (preemptible, killable).
+                if (const Function* body = coroutineBodyAddressed(instr)) {
+                    auto it = indexOf.find(const_cast<Function*>(body));
+                    if (it != indexOf.end()) callees[i].push_back(it->second);
+                }
+            }
     }
 }
 
@@ -1363,7 +1370,20 @@ BuiltinSuspend builtinSuspendKind(const CallableInfo* c, const CallableRegistry&
     // caller is (transitively) in an actor context.
     if (c == b.accept || c == b.connect || c == b.io_read || c == b.io_read_tmo || c == b.io_write)
         return BuiltinSuspend::InActorOnly;
+    // The other parks an actor takes (on a plain thread they block it): a timer, another actor's
+    // end, a readiness wait, a select.
+    if (c == b.actor_sleep || c == b.actor_wait || c == b.io_park_wait || c == b.actor_select_read)
+        return BuiltinSuspend::InActorOnly;
+    // Resuming a coroutine runs its body, which in actor code can park or be preempted (its I/O is
+    // intercepted, its loops charge): the actor switches out inside the resume.
+    if (c == b.coro_resume) return BuiltinSuspend::InActorOnly;
     return BuiltinSuspend::None;
+}
+
+const Function* coroutineBodyAddressed(const Instruction& instr) {
+    if (instr.op != OpRegistry::FUNC_ADDR || !instr.callTarget) return nullptr;
+    const Function* f = linkedFunction(instr.callTarget);
+    return f && f->isCoroutine() ? f : nullptr;
 }
 
 // The suspend points `f`'s own instructions hold, with no callee's answer: a yield, a preempt
@@ -1538,6 +1558,10 @@ void finishSuspendFacts(Function& f, const CallableRegistry& callables) {
         if (!blk || !inert) continue;
         for (const auto& instr : blk->instructions) {
             if (instr.op == OpRegistry::CALL_INDIRECT) { inert = false; why = "indirect-call"; break; }
+            // Its coroutine's body runs as its caller's code, and is reached by address, not by a
+            // call the drive orders before f: never inert, so actor code calls the version whose
+            // coroutine is the charging body.
+            if (coroutineBodyAddressed(instr)) { inert = false; why = "creates-coroutine"; break; }
             if ((instr.op != OpRegistry::CALL && instr.op != OpRegistry::TAIL_JMP) || !instr.callTarget) continue;
             if (instr.callTarget->kind != CallableInfo::ImplKind::FUNCTION) continue;   // extern / intrinsic / native
             const CallableInfo* t = instr.callTarget;

@@ -184,11 +184,16 @@ static int64_t decodeSettledRead(uint32_t ready, int64_t readResult, bool takesM
     return readResult;
 }
 
+// What an I/O call a kill ended returns (actor-kill-unwind): an error, which the calling
+// frame never reads -- its unwind edge follows the call.
+static constexpr int64_t kIoKilled = -static_cast<int64_t>(ECANCELED);
+
 // The same with no I/O result at all: the op was withdrawn before it moved anything.
 static int64_t settledWithoutIo(uint32_t ready, bool takesMessage) {
     if (takesMessage && (ready & uint32_t(WaitSet::Bits::Message))) return -1;
     if (ready & uint32_t(WaitSet::Bits::Timer)) return -2;
-    throw std::logic_error("settledWithoutIo: an op withdrawn with no message or deadline to ask for it");
+    if (ready & uint32_t(WaitSet::Bits::Kill)) return kIoKilled;
+    throw std::logic_error("settledWithoutIo: an op withdrawn with no message, deadline or kill to ask for it");
 }
 
 // actor-io-stats=2: would this read / write have completed without waiting? A syscall each, so
@@ -353,8 +358,10 @@ static ActorIoStepResult ioResume(RuntimeActor* a, const ActorIoRequest& req, co
     // send ORs Message into readyMask whatever the wait enabled, so a plain read or write can find
     // it here; counted, a retry whose try would block (a passed baton, a second edge) settled the
     // read with no reason to give and threw on the fiber.
+    // A kill asks as the deadline does (actor-kill-unwind).
     const uint32_t askers =
-        mask & ((takesMessage ? uint32_t(WaitSet::Bits::Message) : 0u) | uint32_t(WaitSet::Bits::Timer));
+        mask & ((takesMessage ? uint32_t(WaitSet::Bits::Message) : 0u) | uint32_t(WaitSet::Bits::Timer) |
+                uint32_t(WaitSet::Bits::Kill));
     if (!(mask & uint32_t(WaitSet::Bits::IoComplete))) {
         // A message or the deadline won with the op still out: the owner withdraws it. Withdrawn,
         // it moved nothing. When its completion is still coming (Windows always: a cancelled op
@@ -470,6 +477,15 @@ template <typename Resume>
 static PHORM_ALWAYS_INLINE int64_t ioParkLoop(ActorState* state, const char* what, ActorIoStepResult step,
                                               int64_t out, Resume resume) {
     while (step == ActorIoStepResult::Park) {
+        // Killed (actor-kill-unwind) with the op out: no park. The Kill bit a wake would
+        // have published is published here, and the resume withdraws the op as for a deadline --
+        // a withdraw that must wait for the op's completion parks for it, Kill no longer enabled.
+        RuntimeActor* a = state->runtimeActor;
+        if ((a->wait.enabledMask & uint32_t(WaitSet::Bits::Kill)) && actorKilledNow(state)) {
+            a->wait.readyMask.fetch_or(uint32_t(WaitSet::Bits::Kill), std::memory_order_acq_rel);
+            step = resume(&out);
+            continue;
+        }
         actorSwitchOutCheck(state, what);
         ioStatCount(IoStat::IoParks);
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx, state->workerPeer);

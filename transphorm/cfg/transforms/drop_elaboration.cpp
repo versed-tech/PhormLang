@@ -1,5 +1,8 @@
 #include <transphorm/cfg/transforms/drop_elaboration.h>
 
+#include <platphorm/runtime_flags.h>   // kActorKillUnwind
+#include <platphorm/tls_runtime.h>   // PHORM_PREEMPT_FRAMES: what a kill's unwind edges test
+
 #include <transphorm/actor_charging.h>   // retargetCall: a spliced template's call in actor code
 #include <transphorm/callable_registry.h>   // qualifiedCallName: an expansion's blocks name their destructor
 #include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME -- split this pass's own row
@@ -9,12 +12,17 @@
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>  // kOmitFp (frameless mode)
 
+#include <transphorm/cfg/analyses/dominance.h>   // re-run after the unwind edges are cut in
 #include <transphorm/cfg/analyses/loops.h>   // a loop-only drop template expands only inside a loop
 #include <transphorm/cfg/analyses/memory_location.h>   // droppedCallResultType
+#include <transphorm/cfg/analyses/reachability.h>   // re-run after the unwind edges are cut in
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgMakeBlock
+#include <transphorm/cfg/transforms/kill_unwind.h>   // the unwind edges' shared pieces, defined here
+#include <transphorm/cfg/transforms/reduction_checks.h>   // a callee's checks, before their unwind edges
 #include <transphorm/cfg/vreg_minter.h>   // fresh names for a spliced drop template and the handle-drop slot
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -22,6 +30,7 @@
 #include <optional>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace {
 // Drop-elaboration correlates stack allocations by their concrete
@@ -69,6 +78,32 @@ Instruction frameOrPtrLea(VReg rd, VReg baseReg, int32_t off) {
 }
 } // namespace
 
+bool killUnwindsIn(const Function& fn) {
+    static const bool on = kActorKillUnwind.asBool();
+    static const std::string only = kActorKillUnwindOnly.asStr();
+    return on && fn.isActorCode() && (only.empty() || std::string(fn.name.c_str()).find(only) != std::string::npos);
+}
+
+// actor-kill-unwind: edges after the suspend calls only where they drop something -- an actor or
+// coroutine body (the actor must end), or a function owning a local (a STACK_ALLOC of a type needing
+// cleanup) or a parameter. A frame with none runs on with the kill flag set until it returns: its
+// suspend calls return at once, its checks still unwind it, it returns a real value its caller
+// drops, and its caller's edge unwinds that frame. Per function, not per call (the live sets come
+// later).
+static bool unwindOwnsAnything(const CFG& cfg, const TypeRegistry& types) {
+    const Function* fn = cfg.function;
+    if (hasKind(fn->kind, FunctionKind::Actor | FunctionKind::Coroutine) || !fn->ownedParams.empty())
+        return true;
+    for (const auto& b : cfg.blocks) {
+        if (!b->irBlock) continue;
+        for (const Instruction& in : b->irBlock->instructions) {
+            if (in.op != OpRegistry::STACK_ALLOC) continue;
+            TypeInfo::ConstPointer t = InstrAccess::stackAllocType(in);
+            if (t && types.needsCleanup(t)) return true;
+        }
+    }
+    return false;
+}
 
 bool DropElaboration::run(CFG& cfg, AnalysisManager& am) {
     CFG_DEBUG_PRINT("DropElaboration", "%s: starting\n", cfg.function->name.c_str());
@@ -102,6 +137,16 @@ bool DropElaboration::run(CFG& cfg, AnalysisManager& am) {
         VRegMinter*& slot;
         ~ClearMinter() { slot = nullptr; }
     } clearMinter{minter_};
+
+    // actor-kill-unwind: the early returns a kill takes, in place before any allocation is
+    // tracked, so their drops come out as every other return's.
+    // A frame owning nothing gets its edges from ReductionCost instead, after unrolling and
+    // vectorizing: a check here, with its exit, would cost its loops both.
+    func_->killEdgesPlaced = false;
+    if (killUnwindsIn(*func_) && unwindOwnsAnything(cfg, *types_)) {
+        insertUnwindEdges(cfg, am);
+        func_->killEdgesPlaced = true;
+    }
 
     // Phase 1: Collect all allocations, keyed by scope ID for O(1) lookup
     std::unordered_map<int64_t, std::vector<TrackedAllocation>> allocsByScope;
@@ -1067,6 +1112,17 @@ struct ZeroInitIndex {
         }
         return best;
     }
+    // Some zero-init pair of the allocation's slot in a block dominating `target`: every path to
+    // it zeroed the slot. Asked of each block rather than of the first in block order, which is
+    // IRGen's layout only until a pass splits a block and appends its tail (a kill's unwind edges).
+    bool anyDominates(const TrackedAllocation& alloc, const CFGBlock* target) const {
+        if (!alloc.hasStackStorage) return false;
+        auto it = where.find(Key{alloc.stackOffset, static_cast<uint64_t>(alloc.type->size)});
+        if (it == where.end()) return false;
+        for (CFGBlock* b : it->second)
+            if (DominanceAnalysis::dominates(b, target)) return true;
+        return false;
+    }
 };
 
 // The blocks a dead-slot candidate's def block dominates, plus a by-block-id membership table.
@@ -1797,8 +1853,7 @@ std::vector<const TrackedAllocation*> DropElaboration::collectScopeDrops(
             ziBlock != zeroInitBlockFor(cfg, alloc))
             throw std::logic_error("DropElaboration: the zero-init index disagrees with "
                                    "the scan for alloc_id " + std::to_string(alloc.allocId));
-        const bool zeroedOnEveryPath =
-            ziBlock && DominanceAnalysis::dominates(ziBlock, domTarget);
+        const bool zeroedOnEveryPath = ziBlock && zeroInit.anyDominates(alloc, domTarget);
         if (alloc.defBlock && !DominanceAnalysis::dominates(alloc.defBlock, domTarget) &&
             !zeroedOnEveryPath) {
             CFG_DEBUG_PRINT("DropElaboration", "      alloc_id=%d defBlock %s does not dominate %s, skipping\n",
@@ -2522,6 +2577,10 @@ void DropElaboration::SuspendRun::collectLiveSlots(Function::SuspendPoint& pt, C
 }
 
 bool DropElaboration::SuspendRun::isSuspendInstr(const Instruction& instr) const {
+    return de.isSuspendOp(instr, inActor);
+}
+
+bool DropElaboration::isSuspendOp(const Instruction& instr, bool inActor) const {
     bool isSuspend = false;
     if (instr.op == OpRegistry::CORO_YIELD) {
         isSuspend = true;
@@ -2529,7 +2588,7 @@ bool DropElaboration::SuspendRun::isSuspendInstr(const Instruction& instr) const
         const CallableInfo* t = instr.callTarget;
         // Direct yielding builtins; the I/O ones only in an actor body (in a coroutine or plain
         // code they fall through to sync I/O).
-        const BuiltinSuspend kind = builtinSuspendKind(t, *de.callables_);
+        const BuiltinSuspend kind = builtinSuspendKind(t, *callables_);
         isSuspend = kind == BuiltinSuspend::Always || (kind == BuiltinSuspend::InActorOnly && inActor);
         // Indirect: any CALL into a Phorm function that may suspend, as this caller must read it
         // (calleeMaySuspend). For actor bodies the actor-context answer (covers I/O); for
@@ -2537,10 +2596,189 @@ bool DropElaboration::SuspendRun::isSuspendInstr(const Instruction& instr) const
         // `io.io_read` doesn't wrongly get a frame-dtor entry -- that path is sync).
         if (!isSuspend && opaqueChargingCallee(t)) isSuspend = true;   // never read its body
         else if (Function* callee = isSuspend ? nullptr : linkedFunction(t))
-            isSuspend = calleeMaySuspend(*de.func_, *callee, inActor);
+            isSuspend = calleeMaySuspend(*func_, *callee, inActor);
     }
     return isSuspend;
 }
+
+// Where the epilogue ending at `ret` (an X86_RET) starts: back over the WHOLE frame teardown, in
+// either frame mode -- framed `MOV RSP,RBP ; POP RBP`, or the `ADD RSP,N` autoSelectFrameless
+// (which runs before this pass) rewrote it to. Code that must run while the frame is still up
+// goes here.
+static size_t epilogueStart(const std::vector<Instruction>& instrs, size_t ret) {
+    size_t at = ret;
+    while (at >= 1) {
+        const Instruction& prev = instrs[at - 1];
+        const bool isPop = prev.op == Op::POP_R;
+        const bool isMovRspRbp = prev.op == Op::MOV_RR && prev.rd == physGpr(x64::RSP) &&
+                                 prev.rs1 == physGpr(x64::RBP);
+        const bool isAddRsp = prev.op == Op::ADD_RI && prev.rd == physGpr(x64::RSP);
+        if (!isPop && !isMovRspRbp && !isAddRsp) break;
+        --at;
+    }
+    return at;
+}
+
+std::vector<Instruction> killUnwindEpilogue(const CFG& cfg) {
+    for (const auto& blkOwned : cfg.blocks) {
+        if (!blkOwned->reachable || !blkOwned->irBlock) continue;
+        const auto& in = blkOwned->irBlock->instructions;
+        if (in.empty() || (in.back().op != Op::X86_RET && in.back().op != OpRegistry::RETURN)) continue;
+        const size_t from = in.back().op == Op::X86_RET ? epilogueStart(in, in.size() - 1) : in.size() - 1;
+        return std::vector<Instruction>(in.begin() + static_cast<long>(from), in.end());
+    }
+    return {};
+}
+
+// Store zero over `bytes` bytes at [base], in the widest stores that fit.
+static void appendZeroStores(std::vector<Instruction>& out, VRegMinter& minter, VReg base, size_t bytes) {
+    const VReg zero = minter.mint(8, /*isSigned=*/false);
+    out.push_back(Instr::mov_ri(zero, 0));
+    size_t at = 0;
+    for (uint8_t width : {uint8_t(8), uint8_t(4), uint8_t(2), uint8_t(1)})
+        for (; at + width <= bytes; at += width)
+            out.push_back(Instr::mov_mr(base, static_cast<int32_t>(at), zero, width));
+}
+
+// What a function's unwind path returns (actor-kill-unwind). The caller drops the result of
+// the call its own edge follows, as any produced value: so a value needing cleanup comes back as one
+// it can drop -- zero in the return registers, or through the hidden pointer a zeroed object (an
+// NRVO object instead stays as far as it was built: zeroed at entry, insertUnwindEdges, then
+// filled). Nothing for a value needing no cleanup: the caller never reads it.
+static std::vector<Instruction> unwindReturnValue(const Function& fn, const TypeRegistry& types,
+                                                  VRegMinter& minter) {
+    std::vector<Instruction> out;
+    if (!fn.returnType || !types.needsCleanup(fn.returnType)) return out;
+    if (fn.hiddenRetPtrVReg != NO_REG) {
+        if (!fn.hasNRVO) appendZeroStores(out, minter, fn.hiddenRetPtrVReg, fn.returnType->size);
+        out.push_back(Instr::copy(physGpr(x64::RAX), fn.hiddenRetPtrVReg));
+        return out;
+    }
+    const VReg zero = minter.mint(8, /*isSigned=*/false);
+    out.push_back(Instr::mov_ri(zero, 0));
+    out.push_back(Instr::copy(physGpr(x64::RAX), zero));
+    // A SysV aggregate of 9..16 bytes comes back in a register pair; one needing cleanup holds
+    // pointers, so both halves are GPRs.
+    if (fn.aggRetSlotVReg != NO_REG) out.push_back(Instr::copy(physGpr(x64::RDX), zero));
+    return out;
+}
+
+void appendKillTest(BasicBlock& bb, VRegMinter& minter, BasicBlock* unwind, BasicBlock* cont) {
+    VReg killed = minter.mint(8, /*isSigned=*/false);
+    Instruction load;
+    load.op = OpRegistry::ACTOR_SLOT_LOAD;
+    load.rd = killed;
+    load.imm = PHORM_PREEMPT_FRAMES;
+    load.size = 8;
+    bb.instructions.push_back(load);
+    bb.instructions.push_back(Instr::cmp_ri(killed, 0));
+    Instruction toUnwind = Instr::jne(unwind);
+    toUnwind.setFlag(FLAG_BRANCH_UNLIKELY);   // a kill is rare: the unwind block lays out cold
+    bb.instructions.push_back(toUnwind);
+    bb.instructions.push_back(Instr::jmp(cont));
+}
+
+void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
+    const std::vector<Instruction> epilogue = killUnwindEpilogue(cfg);
+    if (epilogue.empty()) {
+        actorChargeTrace("[KILL-UNWIND] fn=%s no return block: no unwind edges", func_->name.c_str());
+        return;
+    }
+    const std::vector<Instruction> unwindResult = unwindReturnValue(*func_, *types_, *minter_);
+    // Every check this function will have, here before the edges: a callee's loop-head and
+    // call-cycle checks are otherwise ReductionCost's, after this pass (it finds them present).
+    // Only where ReductionCost runs -- the SSA pipeline, as the marking predicts its charges
+    // (computeMaySuspendAttributes): under the legacy allocator a callee has no checks.
+    if (cfg.optLevel >= 0 && ssaRegallocAtOptLevel(cfg.optLevel)) insertCalleeChargeChecks(cfg, am, *minter_);
+
+    // The scopes open at each block's entry, innermost last: IRGen's scopes nest, so the first
+    // predecessor reached decides (a merge's predecessors agree).
+    std::unordered_map<const CFGBlock*, std::vector<int64_t>> openAtEntry;
+    std::vector<CFGBlock*> work{cfg.entry};
+    openAtEntry[cfg.entry] = {};
+    auto step = [](std::vector<int64_t>& open, const Instruction& in) {
+        if (in.op == OpRegistry::SCOPE_BEGIN) open.push_back(in.imm);
+        else if (in.op == OpRegistry::SCOPE_END) {
+            auto it = std::find(open.rbegin(), open.rend(), in.imm);
+            if (it != open.rend()) open.erase(std::next(it).base());
+        }
+    };
+    while (!work.empty()) {
+        CFGBlock* b = work.back();
+        work.pop_back();
+        std::vector<int64_t> open = openAtEntry.at(b);
+        for (const Instruction& in : b->irBlock->instructions) step(open, in);
+        for (CFGBlock* s : b->successors)
+            if (openAtEntry.emplace(s, open).second) work.push_back(s);
+    }
+
+    struct Site { CFGBlock* block; size_t call; };
+    std::vector<Site> sites;
+    for (auto& blkOwned : cfg.blocks) {
+        CFGBlock* blk = blkOwned.get();
+        if (!blk->reachable || !blk->irBlock || !openAtEntry.count(blk)) continue;
+        const auto& in = blk->irBlock->instructions;
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in[i].op != OpRegistry::CALL || !isSuspendOp(in[i], true)) continue;
+            sites.push_back({blk, i});
+        }
+    }
+    // Last site first within a block: a split keeps the earlier indices valid.
+    std::sort(sites.begin(), sites.end(), [](const Site& a, const Site& b) {
+        return a.block != b.block ? a.block < b.block : a.call > b.call;
+    });
+    int made = 0;
+    for (const Site& s : sites) {
+        BasicBlock* bb = s.block->irBlock;
+        size_t cut = cfgAfterCallResult(*bb, s.call);
+        // Past the stores that put the call's result in its slot, and the slot's STACK_ALLOC: on
+        // the unwind path the result is then defined, and dropped as any produced value -- what an
+        // unwinding callee returns is a value to drop (unwindReturnValue). Only plain moves and
+        // stores: nothing that reads the result runs before the edge.
+        for (size_t j = cut; j < bb->instructions.size(); ++j) {
+            const Op op = bb->instructions[j].op;
+            if (op == OpRegistry::STACK_ALLOC) {
+                cut = j + 1;
+                break;
+            }
+            const bool moves = op == Op::COPY || op == Op::MOV_RR || op == Op::MOV_RI || op == Op::MOV_MR ||
+                               op == Op::LEA_R || op == Op::MOVSD_MR || op == OpRegistry::NOP;
+            if (!moves) break;
+        }
+        std::vector<int64_t> open = openAtEntry.at(s.block);
+        for (size_t i = 0; i < cut; ++i) step(open, bb->instructions[i]);
+
+        const std::string n = std::to_string(made++);
+        auto contIR = std::make_unique<BasicBlock>(ISymbol::intern("unwind.cont." + n));
+        contIR->instructions.assign(bb->instructions.begin() + static_cast<long>(cut), bb->instructions.end());
+        auto unwindIR = std::make_unique<BasicBlock>(ISymbol::intern("unwind." + n));
+        for (auto it = open.rbegin(); it != open.rend(); ++it)
+            unwindIR->instructions.push_back(Instr::scope_end(*it));
+        for (const Instruction& r : unwindResult) unwindIR->instructions.push_back(r);
+        for (const Instruction& e : epilogue) unwindIR->instructions.push_back(e);
+        bb->instructions.resize(cut);
+        appendKillTest(*bb, *minter_, unwindIR.get(), contIR.get());
+        cfgAdoptBlock(cfg, std::move(unwindIR));
+        cfgAdoptBlock(cfg, std::move(contIR));
+    }
+    actorChargeTrace("[KILL-UNWIND] fn=%s unwind edges=%d", func_->name.c_str(), made);
+    if (made == 0) return;
+    // An NRVO object is built in the caller's slot, which the caller drops on its own unwind path:
+    // zeroed first thing, so it is a value to drop at every edge, before its declaration too.
+    if (func_->hasNRVO && func_->hiddenRetPtrVReg != NO_REG && func_->returnType &&
+        types_->needsCleanup(func_->returnType)) {
+        std::vector<Instruction> zero;
+        appendZeroStores(zero, *minter_, func_->hiddenRetPtrVReg, func_->returnType->size);
+        auto& entry = cfg.entry->irBlock->instructions;
+        entry.insert(entry.begin() + static_cast<long>(cfgAfterPrologueSaves(*cfg.entry->irBlock)),
+                     zero.begin(), zero.end());
+    }
+    cfg.rebuildEdges();
+    am.invalidate(ChangeKind::Cfg);
+    am.getResult<ReachabilityAnalysis>(cfg);
+    am.getResult<DominanceAnalysis>(cfg);
+}
+
 
 void DropElaboration::SuspendRun::collectSuspendOps() {
     for (auto& blkOwned : cfg.blocks) {
@@ -2639,12 +2877,9 @@ void DropElaboration::SuspendRun::scheduleReturnClears() {
             if (instrs[i].op == OpRegistry::RETURN) {
                 insertSites.push_back({blk, i, -1, /*isCheckpoint=*/true});
             } else if (instrs[i].op == Op::X86_RET) {
-                // Back up over the WHOLE epilogue, in either frame mode.
-                // The framed shape is `MOV RSP,RBP ; POP RBP ; RET`, but
-                // autoSelectFrameless runs BEFORE this pass and rewrites that
-                // pair to `ADD RSP,N` -- so matching only the framed shape
-                // would emit the clear AFTER the frame is torn down. Two things
-                // then go wrong at once, both silent until the callee is big:
+                // Back up over the WHOLE epilogue, in either frame mode (epilogueStart):
+                // emitted after the frame is torn down, two things go wrong at once, both
+                // silent until the callee is big:
                 //   - the CALL pushes its return address (and the callee's
                 //     whole frame) below the RESTORED RSP, i.e. on top of the
                 //     CALLER's frame -- exactly the corruption the comment
@@ -2654,19 +2889,7 @@ void DropElaboration::SuspendRun::scheduleReturnClears() {
                 //     the caller.
                 // A tiny callee scribbles on dead caller bytes and survives; a
                 // CRT formatting call does not.
-                size_t insertIdx = i;
-                while (insertIdx >= 1) {
-                    const Instruction& prev = instrs[insertIdx - 1];
-                    const bool isPop = (prev.op == Op::POP_R);
-                    const bool isMovRspRbp = (prev.op == Op::MOV_RR &&
-                                              prev.rd == physGpr(x64::RSP) &&
-                                              prev.rs1 == physGpr(x64::RBP));
-                    const bool isAddRsp = (prev.op == Op::ADD_RI &&
-                                           prev.rd == physGpr(x64::RSP));
-                    if (!isPop && !isMovRspRbp && !isAddRsp) break;
-                    --insertIdx;
-                }
-                insertSites.push_back({blk, insertIdx, -1, /*isCheckpoint=*/true});
+                insertSites.push_back({blk, epilogueStart(instrs, i), -1, /*isCheckpoint=*/true});
             }
         }
     }

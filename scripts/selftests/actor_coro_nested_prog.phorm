@@ -1,0 +1,35 @@
+// actor_coro_xmod_selftest's second program: a generator iterated to its end inside a destructor
+// that a coroutine's environment drop runs in an actor. Run with actor-keep-worker=0, so a spent
+// budget switches the actor out: the generator, resumed inside a nested run that cannot run its
+// resume again, must still yield every value. Returns 0 when it summed them all.
+import std;
+
+coroutine count(int n) -> int { for 0..n : i { yield 1; } }
+
+int summed = 0;
+
+struct Holder { int n; }
+destructor Holder {
+    int s = 0;
+    for count(this.n) : v { s += v; }
+    summed = s;
+}
+
+coroutine outer(Holder h) -> int { yield 1; yield 2; }
+
+actor worker() receives int {
+    int n = receive();
+    {
+        Holder h;
+        h.n = n;
+        coroutine<int> c = outer(move(h));
+        auto r = resume(c);
+    }
+}
+
+function main() -> int {
+    actor<worker>* a = spawn(worker);
+    send(a, 300000);
+    if (!wait_for_actor(a, 20000)) { return 2; }
+    return summed == 300000 ? 0 : 1;
+}

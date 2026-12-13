@@ -920,6 +920,10 @@ public:
     // The name the next genFunction gives its function in place of the declaration's own: a
     // charging version generated from it (chargingVersion). Consumed by that genFunction.
     ISymbol mangledNameOverride_;
+    // The coroutine declarations this compile generated, by wrapper callable: what a charging
+    // version is generated again from (chargingDeclaration). Not CallableInfo::declAst, which its
+    // readers take as a FUNCTION_DECL.
+    std::unordered_map<const CallableInfo*, const Node*> coroutineDecls_;
 
     // Serve-site build-on-miss, GLUE case. The __dtor_<T>/__copy_<T> drop glue is the one cross-module
     // artifact with no pending AST and no producer -- it is a drop-elaboration (backend) product emitted
@@ -2893,8 +2897,9 @@ public:
     // kinds; the thin per-kind wrappers above unpack their AST node
     // and pass FunctionKind + body-name prefix ("__coro_" / "__gen_").
     // `selfCost`: the body's own size (the declaration's, set by the checker), the inliner's
-    // growth limit's base; -1 = none.
-    void genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
+    // growth limit's base; -1 = none. Returns the wrapper's callable. Under mangledNameOverride_
+    // (a charging version) the wrapper takes that name and the body its charging name.
+    const CallableInfo* genSuspendableFunctionDecl(ISymbol name, TypeInfo::ConstPointer type,
                                     const std::vector<ISymbol>& paramNames,
                                     const Node& body, FunctionKind bodyKind,
                                     const char* bodyPrefix, int selfCost);

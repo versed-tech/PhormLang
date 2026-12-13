@@ -567,10 +567,20 @@ int64_t Interpreter::callFunctionOnContext(ExecutionContext& ctx, Function* func
 // loop to come back to. Running the callee to completion right here is what a
 // real `call` looks like from the block's point of view, and it leaves the
 // callee's register effects on the shared CPUState exactly as hardware would.
+// How many nested runs (this function's loop) are executing on this thread. Such a loop cannot run
+// a CALL again, so a coroutine resumed inside one may not give up the actor (interpCoroResume).
+static thread_local int t_plainNestedRuns = 0;
+
+bool interpInPlainNestedRun() { return t_plainNestedRuns > 0; }
+
 int64_t Interpreter::callFunctionRegisterArgs(ExecutionContext& ctx, Function* func) {
     if (!func || !func->entryBlock) {
         throw std::runtime_error("callFunctionRegisterArgs: invalid function");
     }
+    struct NestedRun {
+        NestedRun() { ++t_plainNestedRuns; }
+        ~NestedRun() { --t_plainNestedRuns; }
+    } nestedRun;
     if (ctx.cpu.gpr[x64::RSP] == 0) {
         throw std::runtime_error(
             "callFunctionRegisterArgs: RSP is 0 -- the context has no stack, so "

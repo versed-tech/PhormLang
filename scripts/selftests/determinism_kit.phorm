@@ -55,6 +55,18 @@ export function count_of(const string text, const char* needle) -> int {
     return n;
 }
 
+// The dump's raw text of function `name` (functions_of normalizes away the `; ...` comment that
+// names a call's target).
+export function raw_body(const string dump, const string name) -> string {
+    string banner = `; ===== {name} =====`;
+    size_t start = find(dump, banner, size_t(0));
+    if (start == NPOS) { return ""; }
+    start += len(banner);
+    size_t end = find(dump, "; =====", start);
+    if (end == NPOS) { end = len(dump); }
+    return substr(dump, start, end - start);
+}
+
 // The dump's functions: name -> normalized body.
 export function functions_of(string dump) -> umap<string, string> {
     umap<string, string> fns;

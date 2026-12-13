@@ -1,0 +1,26 @@
+// actor_coro_xmod_selftest's module: a coroutine whose body holds an owned string across a call to
+// a helper that never returns (charged, so preemptible in actor code). This module's charging
+// build gives the coroutine body and the helper their charging versions. The module's #assert runs
+// the coroutine at compile time, so the front end pipelines it before that build, which generates
+// it again from its declaration.
+import string;
+
+export #noinline function cx_spin(int n) -> int {
+    int acc = 0;
+    while (n > 0) { acc += n % 7; }
+    return acc;
+}
+
+export coroutine cx_gen(int n) -> int {
+    string held = "owned by the coroutine across the spin, well past the inline size";
+    yield int(len(held));
+    if (n > 0) { yield cx_spin(n); }
+}
+
+function _cx_runs_at_comptime() -> bool {
+    int s = 0;
+    for cx_gen(0) : v { s += v; }
+    return s == 65;
+}
+
+#assert(_cx_runs_at_comptime(), "coroxm_mod: cx_gen at compile time");

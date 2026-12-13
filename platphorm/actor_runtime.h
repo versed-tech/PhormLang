@@ -223,6 +223,12 @@ int actorReductionBudget();
 // running: its run's budget slot needs no thread_local read.
 struct ActorState;
 void actorChargeIoNow(ActorState* state, size_t bytes);
+// The running actor `state` was killed to unwind (actor-kill-unwind): its frame slot set, so the
+// compiled unwind edges fire, and true -- a park site then returns at once rather than park. A
+// plain read: a flag the fiber misses here, settleAfterRun's park re-reads.
+bool actorKilledNow(ActorState* state);
+// The kill unwinds the actor (actor-kill-unwind) rather than discarding its frames.
+bool actorKillUnwinds();
 
 /**
  * ActorState - Per-actor interpreter execution state
@@ -275,6 +281,10 @@ struct ActorState {
     // switch-in for the same reason: g_currentCoro is per thread, and an actor that yields inside a
     // coroutine can resume on another worker, whose g_currentCoro is not its.
     CoroutineContext* currentCoro = nullptr;
+    // Killed, to unwind (actor-kill-unwind): set by killActor, then a Kill wake. Read at
+    // switch-in (the frame slot the compiled unwind edges test) and by every park site, which
+    // returns at once instead of parking (actorKilledNow).
+    std::atomic<bool> killRequested{false};
     int preemptionCount = 0;
 
     // Execution flags
@@ -382,6 +392,7 @@ struct WaitSet {
         IoComplete = 1u << 1,   // pending I/O op completed (or errored)
         Timer      = 1u << 2,   // deadline expired
         Death      = 1u << 3,   // an actor this one waits for (wait_for_actor) ended
+        Kill       = 1u << 4,   // the actor was killed: it resumes and unwinds (actor-kill-unwind)
     };
 
     std::atomic<uint32_t> readyMask{0};   // OR'd by event sources, drained on resume
@@ -404,9 +415,11 @@ struct WaitSet {
     // every request.
     inline void reset();
     // Park on `enabled` (with a timer deadline, 0 = none): the same clean slate, then the
-    // conditions. Must be visible before the worker's CAS to Suspended.
+    // conditions. Must be visible before the worker's CAS to Suspended. Every park ends on a kill
+    // too (Kill); a cleared wait (enabled 0: reset) stays 0, which settleAfterRun reads as not
+    // parked.
     void arm(uint32_t enabled, int64_t deadline) {
-        enabledMask = enabled;
+        enabledMask = enabled != 0 ? enabled | uint32_t(Kill) : 0;
         readyMask.store(0, std::memory_order_release);
         timerDeadline = deadline;
         deadlineSeq   = 0;
@@ -746,7 +759,10 @@ public:
     // Its run is always actorRuntimeCallback (actor_runtime.cpp), called directly: a worker
     // returning through fewer frames after the actor switches back mispredicts fewer returns.
     RuntimeActor* spawnActor(void* userData);
-    void killActor(RuntimeActor* actor);
+    // `unwind`: the actor returns through its frames' drops (a program's kill(), under
+    // actor-kill-unwind); else it is discarded where it stands (a fatal stop: the process is ending,
+    // and its workers may no longer run what a kill would wake).
+    void killActor(RuntimeActor* actor, bool unwind);
     bool isActorAlive(RuntimeActor* actor);
 
     // Message passing (typed) — all take RuntimeActor* directly. send

@@ -11,18 +11,6 @@ import testkit;
 import test_env;
 import determinism_kit;
 
-// The dump's raw text of function `name` (functions_of normalizes away the `; ...` comment that
-// names a call's target).
-function raw_body(const string dump, const string name) -> string {
-    string banner = `; ===== {name} =====`;
-    size_t start = find(dump, banner, size_t(0));
-    if (start == NPOS) { return ""; }
-    start += len(banner);
-    size_t end = find(dump, "; =====", start);
-    if (end == NPOS) { end = len(dump); }
-    return substr(dump, start, end - start);
-}
-
 function main() -> int {
     expect_checks(5);
     int fails = 0;

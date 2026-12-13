@@ -934,6 +934,12 @@ public:
     // NRVO: when true, a local variable is aliased to the hidden return pointer
     bool hasNRVO = false;
 
+    // actor-kill-unwind, decided by drop elaboration in this pipeline run: its checks and suspend
+    // calls got their unwind edges there, with the drops (the function owns something). Otherwise
+    // its checks get theirs from Ssa::ReductionCost, after unrolling and vectorizing, to a landing
+    // that only returns. Not serialized: both halves run in the one pipeline.
+    bool killEdgesPlaced = false;
+
     // Cached dispatch table funcId (set from callable's ImplData::funcId)
     uint32_t funcId = UINT32_MAX;
 
@@ -1516,6 +1522,8 @@ void computeMaySuspendAttributes(IR& ir, CallableRegistry& callables, bool ssaPi
 // (the I/O the actor runtime intercepts), or not at all.
 enum class BuiltinSuspend { None, Always, InActorOnly };
 BuiltinSuspend builtinSuspendKind(const CallableInfo* c, const CallableRegistry& callables);
+// The coroutine body `instr` takes the address of (a FUNC_ADDR for __coro_create), or null.
+const Function* coroutineBodyAddressed(const Instruction& instr);
 
 // Sets f's pipelined suspend answer from the body its pipeline left: a suspend point it holds (a
 // preempt check ReductionCost inserted among them), or a call to a callee that may suspend

@@ -66,6 +66,11 @@ Flag kReductionBytesPerUnit {"reduction-bytes-per-unit", FlagTier::Tuning,  Cach
 // both benches stop improving (fib 4.9 ms, a 50M-iteration loop ~68 ms; no gain past it to
 // 100000) with another actor waiting 6.0 us; the wait grows ~0.17 us per 1000.
 Flag kActorReductionBudget  {"actor-reduction-budget",  FlagTier::Tuning,  CacheImpact::ModuleOutput, 35000, "reductions (instruction-cost units) an actor runs before it yields its worker"};
+// A kill resumes the actor and it returns through its frames' drops (docs/plans/actor_kill_cleanup.md
+// (A)): each preemption check of actor code, and each suspend call of a frame owning something, has
+// an unwind edge. Off, a kill discards the frames below the body and their locals leak.
+// ModuleOutput: the compiler emits the edges, the runtime's kill and switch read it.
+Flag kActorKillUnwind       {"actor-kill-unwind",       FlagTier::Internal, CacheImpact::ModuleOutput, true, "a killed actor returns through its frames' drops; off, only the body's own locals are dropped"};
 Flag kDumpRuntimeStats     {"dump-runtime-stats",     FlagTier::Debug,  CacheImpact::RuntimeOnly, 0,     "actor-runtime stats dump period (0 = off, N = every N actor exits)"};
 Flag kDebugLocks           {"debug-locks",            FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "debug actor lock ordering"};
 Flag kSkipSchedule         {"skip-schedule",          FlagTier::Debug,  CacheImpact::RuntimeOnly, false, "skip actor scheduling (debug)"};

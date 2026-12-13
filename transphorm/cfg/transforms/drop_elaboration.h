@@ -335,6 +335,18 @@ private:
 
     // The state collectSuspendPoints' phases share (defined in the .cpp).
     struct SuspendRun;
+
+    // A suspend op of this function: a yield, a yielding builtin (the I/O ones only `inActor`), or
+    // a call into a Phorm function that may suspend as this caller reads it.
+    bool isSuspendOp(const Instruction& instr, bool inActor) const;
+
+    // actor-kill-unwind, in a frame owning something: after each preemption check and each other
+    // suspend call, a branch on this thread's frame slot to a block that leaves every open scope
+    // and returns, so a killed actor returns through its drops. Runs before allocations are
+    // collected, so those blocks' drops are elaborated as any early return's -- the result of the
+    // call an edge follows included: an unwinding callee returns a value to drop (zero, or the
+    // NRVO object as far as it was built). A frame owning nothing: ReductionCost's checks, later.
+    void insertUnwindEdges(CFG& cfg, AnalysisManager& am);
 };
 
 // `drop-explicit`: replace every DROP in the function with explicit IR, run right after drop

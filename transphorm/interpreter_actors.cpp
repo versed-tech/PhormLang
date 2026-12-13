@@ -3,10 +3,12 @@
 #include <platphorm/race_perturb.h>  // racePerturbYield: the receive window (perturb builds)
 #include <platphorm/runtime_helpers.h>  // phorm_free
 #include <platphorm/runtime_io.h>
+#include <platphorm/steady_ms.h>   // steadyNowMs: an actor_sleep_ms deadline
 #include <platphorm/tls_runtime.h>  // the preemption slots: the budget the check charges
 
 #include <transphorm/callable_registry.h>
 #include <transphorm/crash_diagnostics.h>  // InterpCtxScope: an actor fault reports its Phorm frame
+#include <transphorm/interp_flags.h>   // setLogicFlags: the flags a check leaves its kill edge
 #include <transphorm/interpreter.h>
 #include <transphorm/interpreter_runtime.h>
 #include <transphorm/ir_access.h>   // InstrAccess: the PREEMPT_CHECK payload
@@ -130,6 +132,7 @@ void actorBeginRun(ActorState& state, ExecutionContext& ctx) {
     } else {
         // Subsequent resume: restore actor state
         interpActorContextSwitch(state, ctx, false);
+        interpFlagsAfterPreemptedCheck(ctx);
         auto* ia = static_cast<InterpActorState*>(state.interpState);
         if (ia->clearSuspendOnResume) {
             ia->clearSuspendOnResume = false;
@@ -141,7 +144,9 @@ void actorBeginRun(ActorState& state, ExecutionContext& ctx) {
 // Mark the actor finished with a normal exit and switch back to the worker.
 void actorFinishNormal(RuntimeActor& runtimeActor, ActorState& state, ExecutionContext& ctx) {
     state.completed = true;
-    state.exitReason = ExitReason::Normal;
+    // A killed actor ends here too, once it has unwound (actor-kill-unwind).
+    state.exitReason = state.killRequested.load(std::memory_order_acquire) ? ExitReason::Killed
+                                                                           : ExitReason::Normal;
     runtimeActor.status.store(ActorStatus::Dead);
     interpActorContextSwitch(state, ctx, true);
 }
@@ -166,6 +171,12 @@ ActorInterceptOutcome actorInterceptReceive(ActorRuntime* runtime, ActorState& s
     // short-circuit pre-set it. Either way: bail with RAX=0
     // and don't touch *out_ptr. Clear WaitSet for next primitive.
     if (isTmo && runtime && runtime->receiveTimedOut(state.runtimeActor)) {
+        w.reset();
+        setInterceptResult(ctx, instr, 0);
+        return ActorInterceptOutcome::Continue;
+    }
+    // Killed (actor-kill-unwind): no message, and the frame's unwind edge follows the call.
+    if (actorKilledNow(&state)) {
         w.reset();
         setInterceptResult(ctx, instr, 0);
         return ActorInterceptOutcome::Continue;
@@ -213,8 +224,8 @@ ActorInterceptOutcome actorInterceptReceive(ActorRuntime* runtime, ActorState& s
 
 // check_preempt: charge the reduction cost and yield when the budget is spent. `cost` is the
 // check's own: the CALL's argument register, or the PREEMPT_CHECK op's immediate.
-ActorInterceptOutcome actorInterceptPreempt(RuntimeActor& runtimeActor, ActorState& state,
-                                            ExecutionContext& ctx, int64_t cost) {
+bool interpActorPreemptDue(ActorState& state, int64_t cost) {
+    RuntimeActor& runtimeActor = *state.runtimeActor;
     // The CHECK'S cost -- do not reinstate a literal here. This
     // intercept and the JIT's phorm_actor_preempt_slow are two
     // independent implementations of one accounting rule; leaving
@@ -230,16 +241,51 @@ ActorInterceptOutcome actorInterceptPreempt(RuntimeActor& runtimeActor, ActorSta
         phorm_preempt_slot_write(PHORM_PREEMPT_BUDGET, actorReductionBudget());
         // The JIT's slow path's rule: nothing else to run keeps the worker.
         auto* live = static_cast<ActorRuntime*>(phorm_actor_runtime());
-        if (live && live->keepsWorkerAfterSpentBudget(&runtimeActor)) return ActorInterceptOutcome::Continue;
+        if (live && live->keepsWorkerAfterSpentBudget(&runtimeActor)) return false;
         // The status stays Running: the worker reschedules the actor after the
         // switch has saved it (settleAfterRun's needsReschedule branch), as for
         // the JIT. Suspended here, before the switch, is a status a stalled wake
         // could claim and schedule while the actor is still being saved.
         state.needsReschedule = true;
-        interpActorContextSwitch(state, ctx, true);
-        return ActorInterceptOutcome::Return;
+        return true;
     }
-    return ActorInterceptOutcome::Continue;
+    return false;
+}
+
+int64_t interpPreemptCheckCost(const ExecutionContext& ctx, const Instruction& check) {
+    // No defensive default for the CALL form: the compiler always passes the argument, and a pmod
+    // predating that cannot survive (the cache key includes the compiler binary hash).
+    return check.op == OpRegistry::PREEMPT_CHECK ? InstrAccess::preemptCheckCost(check)
+                                                 : static_cast<int32_t>(ctx.cpu.gpr[hwIndex(check.callArgs[0])]);
+}
+
+void interpSetPreemptCheckFlags(CPUState& cpu) {
+    setLogicFlags(cpu, phorm_preempt_slot_read(PHORM_PREEMPT_FRAMES), 8);
+}
+
+void interpFlagsAfterPreemptedCheck(ExecutionContext& ctx) {
+    if (ctx.pc && ctx.instrIndex > 0 && ctx.instrIndex <= ctx.pc->instructions.size() &&
+        ctx.pc->instructions[ctx.instrIndex - 1].op == OpRegistry::PREEMPT_CHECK)
+        interpSetPreemptCheckFlags(ctx.cpu);
+}
+
+ActorInterceptOutcome actorInterceptPreempt(ActorState& state, ExecutionContext& ctx, int64_t cost) {
+    // Killed: no switch; the check's unwind edge reads the frame slot this sets.
+    if (actorKilledNow(&state)) return ActorInterceptOutcome::Continue;
+    if (!interpActorPreemptDue(state, cost)) return ActorInterceptOutcome::Continue;
+    interpActorContextSwitch(state, ctx, true);
+    return ActorInterceptOutcome::Return;
+}
+
+// A coroutine this actor resumed was preempted inside its body (interpCoroResume saved it there):
+// the actor switches out with the resume CALL to run again, which continues the coroutine.
+static bool switchOutForPreemptedCoroutine(ActorState& state, ExecutionContext& ctx) {
+    auto* ia = static_cast<InterpActorState*>(state.interpState);
+    if (!ia->coroPreempted) return false;
+    ia->coroPreempted = false;
+    ctx.instrIndex--;
+    interpActorContextSwitch(state, ctx, true);
+    return true;
 }
 
 // accept / io_read / io_read_tmo / io_write / connect / io_park_wait / io_select: one step of the
@@ -275,7 +321,19 @@ ActorInterceptOutcome actorInterceptIo(RuntimeActor& runtimeActor, ActorState& s
             break;
     }
     int64_t out = 0;
-    if (actorIoStep(&runtimeActor, req, &out) == ActorIoStepResult::Done) {
+    ActorIoStepResult step;
+    // Killed with the op out (actor-kill-unwind): no park. The Kill bit a wake would have
+    // published is published here and the step withdraws the op, as the JIT's park loop does; a
+    // withdraw that waits for the op's completion parks for it, Kill no longer enabled.
+    while (true) {
+        auto& w = runtimeActor.wait;
+        if ((w.enabledMask & uint32_t(WaitSet::Bits::Kill)) && actorKilledNow(&state))
+            w.readyMask.fetch_or(uint32_t(WaitSet::Bits::Kill), std::memory_order_acq_rel);
+        step = actorIoStep(&runtimeActor, req, &out);
+        if (step == ActorIoStepResult::Done) break;
+        if (!(w.enabledMask & uint32_t(WaitSet::Bits::Kill)) || !actorKilledNow(&state)) break;
+    }
+    if (step == ActorIoStepResult::Done) {
         setInterceptResult(ctx, instr, out);
         return ActorInterceptOutcome::Continue;
     }
@@ -297,11 +355,23 @@ ActorInterceptOutcome actorInterceptCall(ActorRuntime* runtime, RuntimeActor& ru
         return actorInterceptReceive(runtime, state, ctx, instr, tgt, bi);
     }
 
-    if (tgt == bi.check_preempt) {
-        // No defensive default: the compiler always passes the argument, and a pmod predating
-        // that cannot survive (the cache key includes the compiler binary hash).
-        return actorInterceptPreempt(runtimeActor, state, ctx,
-                                     static_cast<int32_t>(ctx.cpu.gpr[hwIndex(instr.callArgs[0])]));
+    if (tgt == bi.check_preempt) return actorInterceptPreempt(state, ctx, interpPreemptCheckCost(ctx, instr));
+
+    // actor_sleep_ms parks the actor on a timer, as the JIT's phorm_actor_sleep_ms does, rather than
+    // block its worker: the CALL runs again at each resume, and a Timer already armed (the wait's
+    // enabled bits) says it is the same sleep. A kill ends it.
+    if (tgt == bi.actor_sleep && runtime) {
+        RuntimeActor* a = state.runtimeActor;
+        const int64_t ms = ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val;
+        const bool armed = (a->wait.enabledMask & uint32_t(WaitSet::Bits::Timer)) != 0;
+        if (ms <= 0 || (armed && runtime->receiveTimedOut(a)) || actorKilledNow(&state)) {
+            a->wait.reset();
+            return ActorInterceptOutcome::Continue;
+        }
+        if (!armed) runtime->armSleep(a, steadyNowMs() + ms);
+        ctx.instrIndex--;
+        interpActorContextSwitch(state, ctx, true);
+        return ActorInterceptOutcome::Return;
     }
 
     // The I/O calls, by their intrinsic: a closed set, so a table.
@@ -385,7 +455,8 @@ void Interpreter::runActorFromRuntime(RuntimeActor& runtimeActor, ActorState& st
                         : static_cast<int64_t>(ctx.cpu.gpr[x64::RBP]));
                 phorm_actor_set_suspend(suspendId, frame);
             }
-            if (actorInterceptPreempt(runtimeActor, state, ctx, InstrAccess::preemptCheckCost(instr)) ==
+            interpSetPreemptCheckFlags(ctx.cpu);
+            if (actorInterceptPreempt(state, ctx, interpPreemptCheckCost(ctx, instr)) ==
                 ActorInterceptOutcome::Return) {
                 if (suspendId >= 0 && !state.completed) {
                     auto* ia = static_cast<InterpActorState*>(state.interpState);
@@ -395,6 +466,7 @@ void Interpreter::runActorFromRuntime(RuntimeActor& runtimeActor, ActorState& st
                 return;
             }
             if (suspendId >= 0) phorm_actor_set_suspend(-1, frame);
+            interpSetPreemptCheckFlags(ctx.cpu);   // again: the intercept sets the slot when killed
             continue;
         }
 
@@ -438,6 +510,8 @@ void Interpreter::runActorFromRuntime(RuntimeActor& runtimeActor, ActorState& st
             }
         }
 #endif
+
+        if (switchOutForPreemptedCoroutine(state, ctx)) return;
 
         if (isReturnInstr && ctx.pc == nullptr) {
             ACTOR_DEBUG("Actor %p: completed (returned)", (void*)state.runtimeActor);

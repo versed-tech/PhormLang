@@ -20,6 +20,7 @@
 class Interpreter;
 struct BasicBlock;
 struct Function;
+struct Instruction;
 
 // ============================================================================
 // Interpreter-mode coroutine state (opaque to the pure runtime)
@@ -76,7 +77,27 @@ struct InterpActorState {
     // frame base, as the set-suspend bracket it folded did after the check (actorBeginRun).
     bool clearSuspendOnResume = false;
     void* suspendFrame = nullptr;
+    // A coroutine this actor resumed (directly or through coroutines it resumed) was preempted
+    // inside its body and saved there: each resumer up the chain re-runs its resume CALL, the
+    // actor's after switching out (interpCoroResume, runActorFromRuntime).
+    bool coroPreempted = false;
 };
+
+// Charges an interpreted actor's preemption check `cost` against the worker's budget slot; true
+// when the actor must switch out now, its reschedule set (interpreter_actors.cpp).
+bool interpActorPreemptDue(ActorState& state, int64_t cost);
+// Whether a plain nested interpreter run (Interpreter::callFunctionRegisterArgs: a runtime -> Phorm
+// callback, a frame destructor) is executing on this thread (interpreter.cpp).
+bool interpInPlainNestedRun();
+// What a preemption check charges: the PREEMPT_CHECK op's immediate, or the CALL form's argument.
+int64_t interpPreemptCheckCost(const ExecutionContext& ctx, const Instruction& check);
+// The flags a preemption check leaves, read by its kill edge's JNE: NE only when this thread's frame
+// slot says the actor was killed (actor-kill-unwind; interpreter_actors.cpp).
+struct CPUState;
+void interpSetPreemptCheckFlags(CPUState& cpu);
+// A context switch keeps no flags: resumed just past a preemption check (preempted there), the
+// check's flags are set again for its kill edge's JNE (interpreter_actors.cpp).
+void interpFlagsAfterPreemptedCheck(ExecutionContext& ctx);
 
 // Interpreter-mode context switch for actors.
 // Used by Interpreter::runActorFromRuntime() in interpreter_actors.cpp.

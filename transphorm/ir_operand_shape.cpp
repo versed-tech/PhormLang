@@ -67,6 +67,13 @@ OperandShape operandShape(Op op) {
     if (op == R::STACK_ALLOC || op == R::CONSUME_SLOT) return bespoke(InstrEncoding::ENC_RD_DISP);
     if (op == R::SCOPE_BEGIN || op == R::SCOPE_END)    return bespoke(InstrEncoding::ENC_IMM);
     if (op == R::PREEMPT_CHECK)        return bespoke(InstrEncoding::ENC_IMM);   // the cost
+    // The slot index in imm, its value in rd.
+    if (op == R::ACTOR_SLOT_LOAD) {
+        OperandShape s; s.hasBespoke = true;
+        s.bespoke = InstrEncoding::ENC_RD_IMM;
+        s.rd = def(G); s.imm = true;
+        return s;
+    }
     if (op == R::RETURN)               return bespoke(InstrEncoding::ENC_RETURN);
     if (op == R::GLOBAL_ADDR || op == R::RODATA_ADDR || op == R::TLS_ADDR)
                                        return bespoke(InstrEncoding::ENC_RD_DISP);

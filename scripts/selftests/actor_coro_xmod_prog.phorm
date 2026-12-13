@@ -1,0 +1,16 @@
+// actor_coro_xmod_selftest's program: an actor iterating coroxm_mod's coroutine, killed while the
+// coroutine spins. Returns 0 when the kill ended the actor.
+import std;
+import coroxm_mod;
+actor a_iter() receives int {
+    string s = "owned by the body across the loop, well past the inline size";
+    int n = receive();
+    for cx_gen(n) : v { print(`got {v} {len(s)}`); }
+}
+function main() -> int {
+    actor<a_iter>* a = spawn(a_iter);
+    send(a, 5);
+    sleep_ms(100);
+    kill(a);
+    return wait_for_actor(a, 5000) ? 0 : 1;
+}

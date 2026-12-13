@@ -2167,6 +2167,10 @@ void render_preempt_check_listing(const Instruction& in, std::string& out) {
     const int32_t suspendId = InstrAccess::preemptCheckSuspendId(in);
     if (suspendId >= 0) out.append(" suspend=" + std::to_string(suspendId));
 }
+void render_actor_slot_listing(const Instruction& in, std::string& out) {
+    out.append("actor_slot_load ");
+    out.append(std::to_string(in.imm));
+}
 void render_call_direct_listing(const Instruction& in, std::string& out) {
     out.append("call ");
     out.append(in.funcName.c_str());

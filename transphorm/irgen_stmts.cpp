@@ -2253,12 +2253,25 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
     // as the other for-each forms give it -- not at the end of the enclosing block.
     pushScope();
 
-    VReg genReg = genExpr(*forEach.source, nullptr, NO_REG);
-    // Not dropped at a statement's end but with the loop's scope, which the borrow frame
-    // audit is told.
-    if (const Node* maker = pendingMakerOf(genReg); maker && borrowFrameAuditEnabled())
-        frameAudit_.temps.push_back({maker, currentScopeId()});
-    consumeTemporary(genReg);
+    // An owned generator (`for gen(n) : v`) lives in a loop-owned frame slot, as a named
+    // `coroutine<T> c = gen(n);` does, so the frame destructor finds it: an actor killed while
+    // the loop runs (inside the generator, or between resumes) destroys it with its frame.
+    VReg genReg = NO_REG;
+    if (effectivelyOwnedExpr(*forEach.source)) {
+        // The slot is the temporary the borrow frame audit knows the source call by, dying with
+        // the loop: its record -- the last one, after any the source's own evaluation made --
+        // names that call, as the handle's did.
+        const size_t audited = frameAudit_.temps.size();
+        VReg slotAddr = emitOwnedSourceSlot(*forEach.source, genType);
+        if (borrowFrameAuditEnabled() && frameAudit_.temps.size() > audited)
+            frameAudit_.temps.back().first = forEach.source.get();
+        genReg = allocGprWord();
+        emitLoad(genReg, slotAddr, 0, 8, false);
+        freeGpr(slotAddr);
+    } else {
+        genReg = genExpr(*forEach.source, nullptr, NO_REG);
+        consumeTemporary(genReg);
+    }
 
     // Allocate result slot for ExecutableResult<T> (reused each iteration)
     VReg resultSlot = allocStackSlot(static_cast<int32_t>(resultType->size),

@@ -7,11 +7,14 @@
 #include <platphorm/runtime_callbacks.h>
 
 #include <transphorm/interpreter.h>
+#include <transphorm/ir_access.h>        // InstrAccess: a preemption check and its payload
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>         // kActorDebug
 
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 
 // ============================================================================
 // Interpreter Context Save/Restore
@@ -123,7 +126,23 @@ static void interpCoroResume(InterpreterHandle /*interpHandle*/, void* resumerCo
         }
     } else {
         interpCoroContextSwitch(ctx, execCtx, false);
+        interpFlagsAfterPreemptedCheck(execCtx);
     }
+
+    // Resumed by an interpreted actor, the body is that actor's code: its checks charge the actor,
+    // and a spent budget saves it where it stands, as a yield saves it but with no value (still
+    // Running, so the resume reads no result), for the resumer to run its resume again once the
+    // actor is switched back in (InterpActorState::coroPreempted). A kill lands there too. Only when
+    // every resumer up to the actor loop can run its resume again: resumed inside a plain nested run
+    // (a runtime -> Phorm callback, a frame destructor), it runs to its yield as it always did.
+    ActorState* const actor = g_currentActorState && g_currentActorState->interpState && !interpInPlainNestedRun()
+                                  ? g_currentActorState
+                                  : nullptr;
+    auto* const actorInterp = actor ? static_cast<InterpActorState*>(actor->interpState) : nullptr;
+    auto savePreempted = [&] {
+        actorInterp->coroPreempted = true;
+        interpCoroContextSwitch(ctx, execCtx, true);
+    };
 
     while (execCtx.pc != nullptr) {
         if (execCtx.instrIndex >= execCtx.pc->instructions.size()) {
@@ -139,6 +158,25 @@ static void interpCoroResume(InterpreterHandle /*interpHandle*/, void* resumerCo
 
         Instruction& instr = execCtx.pc->instructions[execCtx.instrIndex++];
 
+        if (actor && InstrAccess::isPreemptCheck(instr)) {
+            // A check folding an actor body's set-suspend bracket is an actor body's, never a
+            // coroutine's (Ssa::InlineCharge folds only there).
+            if (instr.op == OpRegistry::PREEMPT_CHECK && InstrAccess::preemptCheckSuspendId(instr) >= 0)
+                throw std::logic_error("interpCoroResume: a preemption check with an actor suspend id in '" +
+                                       std::string(execCtx.currentFunction->name.c_str()) + "'");
+            // Killed: no preemption; the check's unwind edge reads the frame slot this sets.
+            if (actorKilledNow(actor)) {
+                interpSetPreemptCheckFlags(execCtx.cpu);
+                continue;
+            }
+            interpSetPreemptCheckFlags(execCtx.cpu);
+            if (interpActorPreemptDue(*actor, interpPreemptCheckCost(execCtx, instr))) {
+                savePreempted();
+                break;
+            }
+            continue;
+        }
+
         if (instr.op == OpRegistry::CORO_YIELD) {
             ctx->yieldedValue = execCtx.cpu.gpr[hwIndex(instr.rs1)];
             ctx->status = ExecutableStatus::Suspended;
@@ -152,6 +190,13 @@ static void interpCoroResume(InterpreterHandle /*interpHandle*/, void* resumerCo
             ctx->status = ExecutableStatus::Dead;
             interpCoroContextSwitch(ctx, execCtx, true);
             throw;
+        }
+
+        // A coroutine this one resumed was preempted: this one runs that resume again too.
+        if (actorInterp && actorInterp->coroPreempted) {
+            execCtx.instrIndex--;
+            interpCoroContextSwitch(ctx, execCtx, true);
+            break;
         }
 
         if (execCtx.pc == nullptr) {

@@ -18,6 +18,7 @@
 #include <transphorm/interp_flags.h>                 // setCmpFlags / setLogicFlags / evalCond for the fused ops
 #include <transphorm/interp_memory.h>                // storeSized (MEM_FILL)
 #include <transphorm/interpreter.h>
+#include <transphorm/interpreter_runtime.h>          // interpSetPreemptCheckFlags (PREEMPT_CHECK)
 #include <transphorm/ir_access.h>                // InstrAccess::clobberMaskCallee
 #include <transphorm/ISymbol.h>                      // moduleQualifierDot
 #include <transphorm/macro_debug.h>
@@ -97,6 +98,7 @@ Op OpRegistry::CALL_INDIRECT      = Op::NUM_OPS;
 Op OpRegistry::GLOBAL_ADDR        = Op::NUM_OPS;
 Op OpRegistry::TLS_ADDR           = Op::NUM_OPS;
 Op OpRegistry::PREEMPT_CHECK      = Op::NUM_OPS;
+Op OpRegistry::ACTOR_SLOT_LOAD    = Op::NUM_OPS;
 Op OpRegistry::RODATA_ADDR        = Op::NUM_OPS;
 Op OpRegistry::FUNC_ADDR          = Op::NUM_OPS;
 Op OpRegistry::SWITCH_BR          = Op::NUM_OPS;
@@ -536,7 +538,13 @@ void handle_rodata_addr(ExecutionContext& ctx, Instruction& instr, Interpreter& 
 // PREEMPT_CHECK on the main execution path: nothing. An interpreted actor's run loop intercepts
 // the op before executeInstr (interpreter_actors.cpp, the same intercept as the CALL form's),
 // and code running on no actor is never preempted.
-void handle_preempt_check(ExecutionContext& /*ctx*/, Instruction& /*instr*/, Interpreter& /*interp*/) {}
+void handle_preempt_check(ExecutionContext& ctx, Instruction& /*instr*/, Interpreter& /*interp*/) {
+    interpSetPreemptCheckFlags(ctx.cpu);
+}
+
+void handle_actor_slot_load(ExecutionContext& ctx, Instruction& instr, Interpreter& /*interp*/) {
+    ctx.cpu.gpr[hwIndex(instr.rd)] = phorm_preempt_slot_read(static_cast<int>(instr.imm));
+}
 
 void handle_coro_yield(ExecutionContext& /*ctx*/, Instruction& /*instr*/, Interpreter& /*interp*/) {
     throw std::runtime_error(
@@ -1174,6 +1182,12 @@ InstrDesc preemptCheckDesc() {
     return d;
 }
 
+// ACTOR_SLOT_LOAD: side-effecting and impure, as TLS_ADDR: the slot's value changes across any
+// call that may switch fibers, so it may not be hoisted, shared or dropped. No flags.
+InstrDesc actorSlotLoadDesc() {
+    return makeRuntimeEmitDesc("ACTOR_SLOT_LOAD", /*side*/true, /*pure*/false, /*no_def*/false);
+}
+
 // CORO_YIELD. Same caller-saved clobber shape as DROP but with no
 // rd USE and is_no_def=true.
 InstrDesc coroYieldDesc() {
@@ -1320,6 +1334,7 @@ void initOpRegistry() {
     OpRegistry::GLOBAL_ADDR       = Op::NUM_OPS;
     OpRegistry::TLS_ADDR          = Op::NUM_OPS;
     OpRegistry::PREEMPT_CHECK     = Op::NUM_OPS;
+    OpRegistry::ACTOR_SLOT_LOAD   = Op::NUM_OPS;
     OpRegistry::RODATA_ADDR       = Op::NUM_OPS;
     OpRegistry::FUNC_ADDR         = Op::NUM_OPS;
     OpRegistry::SWITCH_BR         = Op::NUM_OPS;
@@ -1385,6 +1400,7 @@ void initOpRegistry() {
     registerOne(OpRegistry::TLS_ADDR,      tlsAddrDesc(),      handle_tls_addr);
     registerOne(OpRegistry::MEM_FILL,      memFillDesc(),      handle_mem_fill);
     registerOne(OpRegistry::PREEMPT_CHECK, preemptCheckDesc(), handle_preempt_check);
+    registerOne(OpRegistry::ACTOR_SLOT_LOAD, actorSlotLoadDesc(), handle_actor_slot_load);
 
     registerJitSelfEmitters();
 

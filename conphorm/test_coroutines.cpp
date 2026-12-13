@@ -92,3 +92,23 @@ function main() -> int {
     REQUIRE(rt.diag.hasErrors());
     REQUIRE(rt.diag.hasError("A coroutine literal takes no parameters"));
 }
+
+// The owned generator of a for-each sits in a loop-owned frame slot (so an actor's frame
+// destructor finds it when the actor is killed mid-loop): the loop's end drops it exactly once,
+// whether the generator ran out or the loop was left by break.
+TEST_CASE("Generator for-each - destroys its generator once, run out or left by break",
+          "[coroutines][cleanup][exec]") {
+    requireRunsCleanNoLeak(R"(
+import string;
+coroutine gen(int n) -> int {
+    string held = "generator-holds-this-string";
+    for 0..n : i { yield i + int(len(held)); }
+}
+function main() -> int {
+    int sum = 0;
+    for gen(4) : v { sum += v; }
+    for gen(100) : v { if (v > 30) { break; } sum += v; }
+    return sum;
+}
+)", 228);
+}

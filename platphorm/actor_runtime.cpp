@@ -910,7 +910,7 @@ bool ActorRuntime::stopWithin(std::chrono::steady_clock::time_point deadline, in
         RuntimeActor* actor = slot.get();
         auto* state = static_cast<ActorState*>(actor->userData);
         if (state && state->canary != ActorState::CANARY) return;   // already cleaned up
-        killActor(actor);
+        killActor(actor, /*unwind=*/false);
     });
     beginStop();
     const int workerCount = static_cast<int>(workers_.size());
@@ -1094,8 +1094,23 @@ RuntimeActor* ActorRuntime::spawnActor(void* userData) {
     return rawPtr;
 }
 
-void ActorRuntime::killActor(RuntimeActor* actor) {
+void ActorRuntime::killActor(RuntimeActor* actor, bool unwind) {
     if (!actor) return;
+    // actor-kill-unwind: a live actor that has run is woken to unwind through its
+    // own drops -- its frames own what the kill must free -- and then ends as any actor does, with
+    // Killed as its reason. One that never ran has no frames, and dies here as below.
+    if (unwind && actorKillUnwinds()) {
+        auto* state = static_cast<ActorState*>(actor->userData);
+        const ActorStatus st = actor->status.load(std::memory_order_acquire);
+        if (state && state->canary == ActorState::CANARY && !state->firstRun &&
+            st != ActorStatus::Dead && st != ActorStatus::Created) {
+            if (state->killRequested.exchange(true, std::memory_order_acq_rel)) return;   // unwinding already
+            if (state->exitReason == ExitReason::Unknown) state->exitReason = ExitReason::Killed;
+            actorTrace("KILL actor %p from=%s: unwinds", actor, toString(st));
+            notifyActor(actor, WaitSet::Bits::Kill);
+            return;
+        }
+    }
     // Transition to Dead from any live state — Running included. The
     // subtle race this opens (worker is mid-body when main kills) is
     // contained by the worker's park, a CAS Running→Suspended in
@@ -2063,7 +2078,11 @@ void ActorRuntime::settleAfterRun(RuntimeActor* actor, bool killedBeforeRun) {
             // wake.
             uint32_t fired =
                 actor->wait.readyMask.load(std::memory_order_acquire) & enabled;
-            if (fired != 0) {
+            // A kill (actor-kill-unwind) whose flag the fiber missed before it parked: the
+            // CAS above orders this read after the park, and a flag set later is followed by its
+            // Kill wake, which finds the actor Suspended. So a park site reads the flag plainly.
+            const bool killed = state && state->killRequested.load(std::memory_order_acquire);
+            if (fired != 0 || killed) {
                 ActorStatus expected2 = ActorStatus::Suspended;
                 if (actor->status.compare_exchange_strong(
                         expected2, ActorStatus::Runnable)) {
@@ -2948,6 +2967,9 @@ struct PreemptSlotScope {
         state->runBudget = budget;
         // The limit it ran with: a coroutine's, when it was preempted inside one.
         *limit = state->stackLimitNow ? state->stackLimitNow : static_cast<int64_t>(actorStackLimit(state));
+        // The frame slot (actor-kill-unwind) is zero but while a killed actor runs: set for one
+        // switched in killed, so its unwind edges fire from its first instruction.
+        if (state->killRequested.load(std::memory_order_acquire)) phorm_preempt_slot_write(PHORM_PREEMPT_FRAMES, 1);
     }
     ~PreemptSlotScope() {
         state->runBudget = nullptr;
@@ -2955,6 +2977,7 @@ struct PreemptSlotScope {
         state->stackLimitNow = *limit;
         *budget = prevBudget > 0 ? prevBudget : kIdleBudget;
         *limit = prevLimit;
+        if (state->killRequested.load(std::memory_order_acquire)) phorm_preempt_slot_write(PHORM_PREEMPT_FRAMES, 0);
     }
 };
 
@@ -3173,7 +3196,7 @@ extern "C" void phorm_actor_kill(int64_t rawVal) {
         racePerturbYield();  // expose Bug 1 window; safe — shard lock held
         auto* state = static_cast<ActorState*>(actor->userData);
         if (state && state->canary != ActorState::CANARY) return;  // already cleaned up
-        s_runtime->killActor(actor);
+        s_runtime->killActor(actor, /*unwind=*/true);
         // State cleanup is handled by the worker loop or shutdown.
     });
 }
@@ -3596,6 +3619,7 @@ static int actorWaitForEnd(ActorState* state, int64_t actorId, int64_t timeoutMs
         // A timer fires only once its deadline has passed, so a deadline checked after the arm
         // cannot have fired unseen.
         if (deadline > 0 && steadyNowMs() >= deadline) break;
+        if (actorKilledNow(state)) break;   // as a timeout
         actorSwitchOutCheck(state, "wait_for_actor");
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx, state->workerPeer);
     }
@@ -3800,12 +3824,16 @@ extern "C" void phorm_actor_entry() {
     // genActorFunctionDecl binds the declared parameters from it.
     try {
         using BodyFn = void (*)(void*);
+        // From here the actor has frames: a kill unwinds them (killActor) rather than dropping it.
+        state->firstRun = false;
         reinterpret_cast<BodyFn>(nativeCode)(reinterpret_cast<void*>(state->environmentPtr));
         // Body returned — actor is dead. Stamp Normal here on the JIT path;
         // the interpreter's equivalent sites in interpreter_actors.cpp do the
         // same on their three return-detection branches.
         state->completed = true;
-        state->exitReason = ExitReason::Normal;
+        // A killed actor ends here too, once it has unwound (actor-kill-unwind).
+        state->exitReason = state->killRequested.load(std::memory_order_acquire) ? ExitReason::Killed
+                                                                                 : ExitReason::Normal;
     } catch (const std::exception& e) {
         state->completed = true;
         if (state->exitReason == ExitReason::Unknown) {
@@ -3869,6 +3897,11 @@ extern "C" int64_t phorm_actor_receive() {
             return message.value;
         }
         racePerturbYield();  // expose a send between arming the receive and the switch out
+        // Killed: no message, and the receiving frame's unwind edge drops what it owns.
+        if (actorKilledNow(state)) {
+            state->runtimeActor->wait.reset();
+            return 0;
+        }
         // No message — actor parked on Message. Context-switch back to
         // worker thread (paired: actor will resume when a message
         // arrives via notifyActor(Message)).
@@ -3913,6 +3946,10 @@ extern "C" int32_t phorm_actor_receive_tmo(int64_t* wordOut, int64_t timeout_ms)
             return 0;
         }
         racePerturbYield();  // expose a send between arming the receive and the switch out
+        if (actorKilledNow(state)) {   // as a timeout: no message
+            actor->wait.reset();
+            return 0;
+        }
         // Paired: actor will resume when Message or Timer fires.
         actorSwitchOutCheck(state, "receive with a timeout");
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx,
@@ -3940,7 +3977,7 @@ extern "C" void phorm_actor_sleep_ms(int64_t ms) {
     s_runtime->armSleep(actor, steadyNowMs() + ms);
     // Parked until this wait's own timer fires: receiveTimedOut tells it from a late Timer bit
     // of an earlier wait (which it clears), and a wake without one parks again, still armed.
-    while (!s_runtime->receiveTimedOut(actor)) {
+    while (!s_runtime->receiveTimedOut(actor) && !actorKilledNow(state)) {
         actorSwitchOutCheck(state, "actor_sleep_ms");
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx, state->workerPeer);
     }
@@ -4037,6 +4074,12 @@ extern "C" void phorm_actor_preempt_slow(int64_t cost) {
     // paths must stay in step or the engines diverge silently.
     const int64_t left = phorm_preempt_slot_read(PHORM_PREEMPT_BUDGET) - cost;
     phorm_preempt_slot_write(PHORM_PREEMPT_BUDGET, left);
+    // Killed while it ran (actor-kill-unwind): no switch -- the check's unwind edge, on its
+    // cold path, reads the frame slot set here and the actor returns through its drops.
+    if (actorKilledNow(state)) {
+        if (left <= 0) phorm_preempt_slot_write(PHORM_PREEMPT_BUDGET, actorReductionBudget());
+        return;
+    }
     if (left <= 0) {
         state->preemptionCount++;
         phorm_preempt_slot_write(PHORM_PREEMPT_BUDGET, actorReductionBudget());

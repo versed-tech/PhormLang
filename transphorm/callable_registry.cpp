@@ -3003,7 +3003,7 @@ void CallableRegistry::registerHostIntrinsics() {
     reg(ISYM("timer_elapsed_s"), {b.t_f64, b.t_u64}, &Interpreter::intrinsic_timer_elapsed_s);
     reg(ISYM("sleep_ms"), {b.t_void, b.t_int}, &Interpreter::intrinsic_sleep_ms);
     // On an actor, parks it on a timer instead of blocking its worker (phorm_actor_sleep_ms).
-    reg(ISYM("actor_sleep_ms"), {b.t_void, b.t_int}, &Interpreter::intrinsic_actor_sleep_ms);
+    builtins_.actor_sleep = reg(ISYM("actor_sleep_ms"), {b.t_void, b.t_int}, &Interpreter::intrinsic_actor_sleep_ms);
     // Program args (os::args()).
     reg(ISYM("__argc"), {b.t_size_t, b.t_void}, &Interpreter::intrinsic_argc);
     reg(ISYM("__argv"), {b.t_char_ptr, b.t_size_t}, &Interpreter::intrinsic_argv);

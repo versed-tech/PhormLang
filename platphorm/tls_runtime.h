@@ -110,17 +110,22 @@ bool phorm_tls_slot_offset_is_constant();
 // Set when the slot is reserved, which the image's startup does before any of its code runs.
 extern int64_t phorm_tls_slot_disp_value;
 
+// PHORM_PREEMPT_FRAMES: nonzero while the running actor is killed and unwinding (actor-kill-unwind):
+// what its compiled unwind edges test.
+enum PhormPreemptSlot : int {
+    PHORM_PREEMPT_BUDGET = 0, PHORM_PREEMPT_STACK_LIMIT = 1, PHORM_PREEMPT_FRAMES = 2, PHORM_PREEMPT_SLOTS = 3
+};
+
 // The preemption slots' displacements as variables (indexed by PhormPreemptSlot), for the same
 // reason: an AOT image's inline preemption check (PREEMPT_CHECK) reads them. Set when the slots
 // are reserved (phorm_preempt_slots_reserve), which the image's startup does first.
-extern int64_t phorm_preempt_slot_disp_value[2];
+extern int64_t phorm_preempt_slot_disp_value[PHORM_PREEMPT_SLOTS];
 
 // Total block size, for the interpreter's bounds check.
 size_t phorm_tls_block_size();
 
 }  // extern "C"
 
-enum PhormPreemptSlot : int { PHORM_PREEMPT_BUDGET = 0, PHORM_PREEMPT_STACK_LIMIT = 1 };
 // The displacement JIT code bakes for one preemption slot; reserves the slots on first use.
 int32_t phorm_preempt_slot_disp(int slot);
 // This thread's value of a preemption slot. Reserving the slots is the first caller's job:

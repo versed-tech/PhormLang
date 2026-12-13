@@ -951,6 +951,7 @@ public:
         CallableInfo* actor_alive = nullptr;
         CallableInfo* actor_kill = nullptr;
         CallableInfo* actor_wait = nullptr;
+        CallableInfo* actor_sleep = nullptr;   // actor_sleep_ms: parks an actor on a timer
         CallableInfo* actor_exit_reason = nullptr;
         // Scheduler introspection: how many times the runtime preempted this
         // actor. Exists so a test can assert that preemption HAPPENS -- the

@@ -827,6 +827,18 @@ extern "C" void phorm_coro_destroy(int64_t selfAddr) {
         }
     }
     }
+    // Interpreter mode: its destroy runs the body's frame destructor (interpCoroDestroy) and frees
+    // the interpreter state. Before the env is dropped, as the JIT's frame destructor runs above:
+    // a parked local may refer into the env.
+    const bool interpreted = ctx.interpState != nullptr;   // cleared by its destroy
+    { CORO_PHASE(kPhDestroyFrameDtor);
+    if (interpreted) {
+        auto* cbs = getRuntimeCallbacks();
+        if (cbs && cbs->coroDestroyInterp) {
+            cbs->coroDestroyInterp(&ctx);
+        }
+    }
+    }
     // Destroy the env's owning slots (captures, or moved-in parameters) and free it,
     // through the routine closure destroy uses. After the frame destructor: the body
     // only borrows from the env, so its parked locals never refer to what this frees.
@@ -838,13 +850,7 @@ extern "C" void phorm_coro_destroy(int64_t selfAddr) {
     }
     }
     { CORO_PHASE(kPhDestroyStack);
-    if (ctx.interpState) {
-        // Interpreter mode: free opaque interpreter state
-        auto* cbs = getRuntimeCallbacks();
-        if (cbs && cbs->coroDestroyInterp) {
-            cbs->coroDestroyInterp(&ctx);
-        }
-    } else {
+    if (!interpreted) {
         // JIT mode: free VirtualAlloc'd stack
         releaseFiberStack(ctx.stackBase, &ctx);
         freeJitStack(ctx.stackBase, ctx.stackSize);
