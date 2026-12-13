@@ -19,6 +19,7 @@ import geom;
 import gl_kit;
 import gl_bindings;
 import gl3d;
+import gl_font;   // the label font
 import image;
 import testkit;
 
@@ -37,6 +38,13 @@ function same(Color got, Color want) -> bool {
     return near(got.r, want.r, 0.03) && near(got.g, want.g, 0.03) && near(got.b, want.b, 0.03);
 }
 
+// How many pixels in [x0, x1) x [y0, y1) have red above one half.
+function count_lit(Window* w, int x0, int x1, int y0, int y1) -> int {
+    int n = 0;
+    for x0..x1 : x { for y0..y1 : y { if (w.pixel(x, y).r > 0.5) { n += 1; } } }
+    return n;
+}
+
 function flat(Scene3D* s) -> void {
     s.ambient = 1.0f;    // colour = base, whatever the light
     s.specular = 0.0f;
@@ -50,7 +58,7 @@ function main() -> int {
         return 0;
     }
     Window w = move(wr.ok);
-    expect_checks(19);
+    expect_checks(22);
     GlResult<Scene3D> sr = scene3d();
     fails += ok("the lit and line programs compile", sr.tag == GlResult<Scene3D>::ok);
     if (sr.tag == GlResult<Scene3D>::error) {
@@ -237,6 +245,34 @@ function main() -> int {
     fails += ok("grid: the line at x = 0.5 is drawn, the space before it is not",
                 (same(w.pixel(170, H / 2 + 25), green) || same(w.pixel(169, H / 2 + 25), green)) &&
                 same(w.pixel(145, H / 2 + 25), bg));
+
+    // ---- on-top lines: seen through the body that hides a depth-tested one ----
+    // Both lines run behind a cube (z = -2, the cube's back face is at z = -1).
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    draw_mesh(&s, &box, mat4_identity<float>(), red);
+    line3d(&s, vec3f(-1.1, 0.25, -2.0), vec3f(1.1, 0.25, -2.0), green);
+    s.onTop = true;
+    line3d(&s, vec3f(-1.1, -0.25, -2.0), vec3f(1.1, -0.25, -2.0), green);
+    end_3d(&w, &s);
+    glFinish();
+    fails += ok("on-top lines: the depth-tested line is hidden by the cube, the on-top one is not",
+                same(w.pixel(W / 2, H / 2 - 25), red) &&
+                (same(w.pixel(W / 2, H / 2 + 25), green) || same(w.pixel(W / 2, H / 2 + 24), green)));
+
+    // ---- labels: text drawn just up and right of the anchor's projection ----
+    Font font = font_open("scripts/fonts/IosevkaAile-Regular.ttf", 20);
+    fails += ok("the bundled label font opens", font.ready);
+    s.font =@ &font;
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    label3d(&s, vec3f(-0.5, 0.0, 0.0), "MMMM", rgba(0xFFFFFFFF));
+    end_3d(&w, &s);
+    glFinish();
+    // The anchor projects to (70, 120); the baseline sits at (74, 116). A run of
+    // capital Ms leaves no column of their box unlit for long: count lit pixels.
+    fails += ok("label3d: text above the anchor's baseline, nothing below it",
+                count_lit(&w, 74, 110, 104, 116) > 40 && count_lit(&w, 74, 110, 125, 140) == 0);
 
     // ---- the orbit camera: yaw 0, pitch 0 looks from +x at the target ----
     Orbit orb = Orbit(vec3f(1.0, 2.0, 3.0), 4.0f);

@@ -19,6 +19,7 @@ import math;
 import gl_kit;
 import gl_bindings;
 import geom;
+import gl_font;   // label3d
 import image;     // Color
 
 // --- camera ------------------------------------------------------------------
@@ -396,16 +397,32 @@ const char* G3_LINE_FS =
 
 const int G3_LINE_FLOATS = 7;   // x y z r g b a per vertex
 
-// What a frame of 3D drawing needs: the two programs, the line batch, and the
-// lighting. `lightDir` is the direction the light TRAVELS (towards the scene);
-// `ambient` is the share of the colour an unlit face keeps; `specular` scales
-// the highlight (0 turns it off).
+// A text label anchored at a world point, queued until end_3d.
+export struct Label3D {
+    vec3f at;
+    string text;
+    Color colour;
+};
+
+// What a frame of 3D drawing needs: the two programs, the line batches, the
+// labels and the lighting. `lightDir` is the direction the light TRAVELS
+// (towards the scene); `ambient` is the share of the colour an unlit face keeps;
+// `specular` scales the highlight (0 turns it off).
+//
+// `onTop` routes the lines drawn while it is set to a second batch drawn without
+// depth testing, after the scene: a contact normal inside a body stays visible.
+// begin_3d clears it. `font` is what label3d's text is drawn with; it must be set
+// (and outlive the frame) before a label is queued.
 export struct Scene3D {
     Shader lit;
     Shader line;
     u32 lineVao;
     u32 lineVbo;
     float[] lines;
+    float[] linesTop;
+    bool onTop;
+    Label3D[] labels;
+    Font* font;
     float[] inst;
     mat4f viewProj;
     vec3f eye;
@@ -445,7 +462,8 @@ export function scene3d() -> GlResult<Scene3D> {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     s.viewProj = mat4_identity<float>();
     s.eye = vec3f(0.0f, 0.0f, 0.0f);
-    s.lightDir = normalize(vec3f(-0.4f, -0.3f, -1.0f));
+    // From above and to one side, low enough that vertical faces read too.
+    s.lightDir = normalize(vec3f(-0.5f, -0.8f, -0.9f));
     s.ambient = 0.25f;
     s.specular = 0.25f;
     s.lineWidth = 1.0f;
@@ -460,6 +478,9 @@ export function begin_3d(Window* w, Scene3D* s, const Camera3D* c) -> void {
     s.viewProj = camera_proj(c, aspect) * camera_view(c);
     s.eye = c.eye;
     clear(s.lines);
+    clear(s.linesTop);
+    clear(s.labels);
+    s.onTop = false;
     glViewport(0, 0, w.surfaceW, w.surfaceH);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
@@ -516,11 +537,29 @@ export function draw_meshes(Scene3D* s, Mesh3D* m, const mat4f[] models, const C
 // Batched until end_3d and drawn depth-tested, after the meshes: a contact normal
 // hidden behind a body stays hidden.
 
+function _g3_line_vertex(float[]* batch, vec3f p, Color c) -> void {
+    push(*batch, p.x); push(*batch, p.y); push(*batch, p.z);
+    push(*batch, c.r); push(*batch, c.g); push(*batch, c.b); push(*batch, c.a);
+}
+
 export function line3d(Scene3D* s, vec3f a, vec3f b, Color c) -> void {
-    push(s.lines, a.x); push(s.lines, a.y); push(s.lines, a.z);
-    push(s.lines, c.r); push(s.lines, c.g); push(s.lines, c.b); push(s.lines, c.a);
-    push(s.lines, b.x); push(s.lines, b.y); push(s.lines, b.z);
-    push(s.lines, c.r); push(s.lines, c.g); push(s.lines, c.b); push(s.lines, c.a);
+    float[]* batch = s.onTop ? &s.linesTop : &s.lines;
+    _g3_line_vertex(batch, a, c);
+    _g3_line_vertex(batch, b, c);
+}
+
+// Text at a world point, drawn after the scene (never hidden by it), its baseline
+// a few pixels up and right of the point's projection. A point behind the camera
+// draws nothing.
+export function label3d(Scene3D* s, vec3f at, string text, Color c) -> void {
+    if (s.font ==@ null) {
+        panic(`label3d("{text}"): the scene has no font; set Scene3D.font first`);
+    }
+    Label3D l;
+    l.at = at;
+    l.text = text;
+    l.colour = c;
+    push(s.labels, move(l));
 }
 
 // A point as three axis-aligned strokes of half length `size`.
@@ -569,28 +608,37 @@ export function grid3d(Scene3D* s, float half, float step, Color c) -> void {
     }
 }
 
-function _g3_flush_lines(Scene3D* s) -> void {
-    int count = int(len(s.lines)) / G3_LINE_FLOATS;
+function _g3_flush_lines(Scene3D* s, float[]* batch) -> void {
+    int count = int(len(*batch)) / G3_LINE_FLOATS;
     if (count == 0) { return; }
     s.line.use();
     s.line.set_mat4("uViewProj", begin(s.viewProj.m));
     glLineWidth(s.lineWidth);
     glBindVertexArray(s.lineVao);
     glBindBuffer(GL_ARRAY_BUFFER, s.lineVbo);
-    glBufferData(GL_ARRAY_BUFFER, int(len(s.lines)) * 4, begin(s.lines), GL_STREAM_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, int(len(*batch)) * 4, begin(*batch), GL_STREAM_DRAW);
     glDrawArrays(GL_LINES, 0, count);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
-    clear(s.lines);
+    clear(*batch);
 }
 
-// Draws the batched lines and hands the surface back to gl_kit's 2D state:
-// depth test and culling off.
+// Draws the batched lines (depth-tested, then the on-top ones), hands the
+// surface back to gl_kit's 2D state (depth test and culling off), and draws the
+// labels in it.
 export function end_3d(Window* w, Scene3D* s) -> void {
-    _g3_flush_lines(s);
-    glDisable(GL_CULL_FACE);
+    _g3_flush_lines(s, &s.lines);
     glDisable(GL_DEPTH_TEST);
+    _g3_flush_lines(s, &s.linesTop);
+    glDisable(GL_CULL_FACE);
     glViewport(0, 0, w.surfaceW, w.surfaceH);
+    for 0..len(s.labels) : i {
+        bool front = false;
+        Point p = project3d(w, s, s.labels[i].at, &front);
+        if (!front) { continue; }
+        font_draw(w, s.font, s.labels[i].text, p.x + 4.0f, p.y - 4.0f, s.labels[i].colour);
+    }
+    clear(s.labels);
 }
 
 // Where a world point lands on the surface, in gl_kit's pixel space (origin top
