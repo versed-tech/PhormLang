@@ -522,13 +522,14 @@ extern "C" int64_t phorm_coro_create(void* funcPtr, void* envPtr, int64_t envDro
 // Resume
 // ============================================================================
 
-extern "C" void phorm_coro_resume(int64_t id, uint8_t* resultPtr,
-                                   int64_t payloadOffset, int64_t payloadSize) {
-    phorm_coro_resume_on(nullptr, id, resultPtr, payloadOffset, payloadSize);
-}
-
-void phorm_coro_resume_on(void* resumerContext, int64_t id, uint8_t* resultPtr,
-                          int64_t payloadOffset, int64_t payloadSize) {
+// The resume, the one body behind its four entry points, inlined into each: a fiber switched back
+// to returns through every frame between it and native code, each a mispredicted return
+// (noinline.h), so a wrapper calling it would cost one more. `frame` non-null: a marked resume,
+// which records the actor body's suspend ids, `suspendIds`' low half during the resume and its
+// high half after (phorm_coro_resume_marked).
+static PHORM_ALWAYS_INLINE void coroResume(void* resumerContext, int64_t id, uint8_t* resultPtr,
+                                           int64_t payloadOffset, int64_t payloadSize, int64_t suspendIds,
+                                           void* frame) {
     CoroutineContext* ctx = phorm_coro_lookup(id);
     if (!ctx) {
         throw std::runtime_error("Invalid coroutine handle");
@@ -538,6 +539,12 @@ void phorm_coro_resume_on(void* resumerContext, int64_t id, uint8_t* resultPtr,
         resultPtr[0] = RESULT_TAG_DONE;
         return;
     }
+
+    // The actor is looked up once, before the switch (so a plain read: this is still the thread
+    // it ran on): its ActorState is the same after it, on whichever worker the actor then runs,
+    // where a thread-local read made earlier would not be.
+    ActorState* const marking = frame ? g_currentActorState : nullptr;
+    if (marking) actorRecordSuspend(marking, static_cast<int32_t>(suspendIds), frame);
 
     ctx->status = ExecutableStatus::Running;
     CoroutineContext* prevCoro = g_currentCoro;
@@ -671,6 +678,26 @@ void phorm_coro_resume_on(void* resumerContext, int64_t id, uint8_t* resultPtr,
     } else {
         resultPtr[0] = RESULT_TAG_DONE;
     }
+    if (marking) actorRecordSuspend(marking, static_cast<int32_t>(suspendIds >> 32), frame);
+}
+
+extern "C" void phorm_coro_resume(int64_t id, uint8_t* resultPtr, int64_t payloadOffset, int64_t payloadSize) {
+    coroResume(nullptr, id, resultPtr, payloadOffset, payloadSize, 0, nullptr);
+}
+
+void phorm_coro_resume_on(void* resumerContext, int64_t id, uint8_t* resultPtr, int64_t payloadOffset,
+                          int64_t payloadSize) {
+    coroResume(resumerContext, id, resultPtr, payloadOffset, payloadSize, 0, nullptr);
+}
+
+extern "C" void phorm_coro_resume_marked(int64_t id, uint8_t* resultPtr, int64_t payloadOffset,
+                                          int64_t payloadSize, int64_t suspendIds, void* frame) {
+    coroResume(nullptr, id, resultPtr, payloadOffset, payloadSize, suspendIds, frame);
+}
+
+void phorm_coro_resume_marked_on(void* resumerContext, int64_t id, uint8_t* resultPtr, int64_t payloadOffset,
+                                 int64_t payloadSize, int64_t suspendIds, void* frame) {
+    coroResume(resumerContext, id, resultPtr, payloadOffset, payloadSize, suspendIds, frame);
 }
 
 // ============================================================================
@@ -902,6 +929,7 @@ static const RuntimeSymbol kCoroutineRuntimeSymbols[] = {
     PHORM_RUNTIME_SYMBOL(phorm_coro_entry),
     PHORM_RUNTIME_SYMBOL(phorm_coro_create),
     PHORM_RUNTIME_SYMBOL(phorm_coro_resume),
+    PHORM_RUNTIME_SYMBOL(phorm_coro_resume_marked),
     PHORM_RUNTIME_SYMBOL(phorm_coro_yield),
     PHORM_RUNTIME_SYMBOL(phorm_coro_status),
     PHORM_RUNTIME_SYMBOL(phorm_coro_send),

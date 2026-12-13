@@ -104,6 +104,16 @@ void interpFlagsAfterPreemptedCheck(ExecutionContext& ctx);
 struct ExecutionContext;
 void interpActorContextSwitch(ActorState& state, ExecutionContext& ctx, bool saving);
 
+// What a run loop does with a CALL after an interpreted actor's intercepts looked at it: not
+// theirs; done (its result delivered, run on); the actor switched out (Return); or the actor is to
+// switch out (SwitchOut) -- parked, the CALL rewound to run again when it is woken.
+enum class ActorInterceptOutcome { NotHandled, Continue, Return, SwitchOut };
+// The parking calls (I/O, actor_sleep_ms, wait_for_actor) of an interpreted actor -- in its own
+// code, or in a coroutine it resumed (interpCoroResume) -- as one step: Continue, SwitchOut or
+// NotHandled (interpreter_actors.cpp).
+ActorInterceptOutcome interpActorParkingCall(Interpreter& interp, ActorState& state, ExecutionContext& ctx,
+                                             const Instruction& instr);
+
 // Interpreter-mode context switch for coroutines.
 // Used by Interpreter::executeInstr() for CORO_YIELD in interpreter mode.
 struct CoroutineContext;

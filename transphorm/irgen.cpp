@@ -342,7 +342,10 @@ void IRGen::generateFiniFunction(IR& ir, CallableRegistry& callables, ISymbol mo
         VReg globalAddr = gen.allocGprWord();
         gen.emit(Instr::global_addr(globalAddr, offset, gen.globalOwner(gv.module)));
 
-        if (types.hasDestructor(type)) {
+        if (types.isHandle(type)) {
+            // A closure / coroutine / actor handle: DROP takes its VALUE, loaded from the global.
+            gen.emitGlueFieldDrop(globalAddr, 0, type);
+        } else if (types.hasDestructor(type)) {
             // User destructor handles all cleanup for this type.
             gen.emit(Instr::drop(globalAddr, type, 0));
         } else {
@@ -2472,6 +2475,36 @@ void IRGen::collectEntryExitHooks(const Program& program) {
     }
 }
 
+// The name of the wrapper a suspendable declaration `name` of function type `type` is called by.
+static ISymbol suspendableWrapperName(ISymbol name, TypeInfo::ConstPointer type) {
+    const TypeInfo::Signature signature(type->fields.types.begin(), type->fields.types.end());
+    return CallableRegistry::mangleName(name, signature);
+}
+
+bool IRGen::builtInThisIr(const CallableInfo* ci) {
+    return linkedFunction(ci) && ir_->getFunctionById(ci->funcId) == linkedFunction(ci);
+}
+
+void IRGen::indexOwnCoroutineDecls(const Program& program) {
+    for (const auto& stmt : program.statements) {
+        const Node* target = stmt.get();
+        if (target->kind == NodeKind::EXPORT_DECL && target->exportDecl.declaration)
+            target = target->exportDecl.declaration.get();
+        if (target->kind != NodeKind::COROUTINE_FUNCTION_DECL) continue;
+        const auto& coro = target->coroutineFunctionDecl;
+        if (const CallableInfo* ci = callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))
+            coroutineDecls_[ci] = target;
+    }
+}
+
+void IRGen::genOwnCoroutineDecl(const Node& decl) {
+    // Already built into THIS IR by a #run's demand (as genProgramFunctions skips a function).
+    const auto& coro = decl.coroutineFunctionDecl;
+    if (builtInThisIr(callables_.get(suspendableWrapperName(coro.name, coro.type), moduleName_))) return;
+    homeSource_ = !moduleName_.empty();
+    genCoroutineFunctionDecl(decl);
+}
+
 void IRGen::genProgramFunctions(const Program& program) {
     PROFILE("IRGen::genFunctionsPass");
     for (const auto& stmt : program.statements) {
@@ -2520,9 +2553,7 @@ void IRGen::genProgramFunctions(const Program& program) {
             // Already built into THIS IR on demand, by a #run that called it before Pass 3 got
             // here (evaluateRunBlock's demand BFS). A second genFunction appends a second body
             // under the same name and funcId, and the pmod then carries both in an arbitrary order.
-            if (const CallableInfo* ci = callables_.get(target->functionDecl.mangledName, moduleName_);
-                linkedFunction(ci) && ir_->getFunctionById(ci->funcId) == linkedFunction(ci))
-                continue;
+            if (builtInThisIr(callables_.get(target->functionDecl.mangledName, moduleName_))) continue;
 
             uint64_t _tIr = kTimingsDetail ? compile_timing::now_ns() : 0;
             genFunction(*target, moduleName_);
@@ -2531,8 +2562,7 @@ void IRGen::genProgramFunctions(const Program& program) {
                                                 compile_timing::now_ns() - _tIr);
         }
         else if (target->kind == NodeKind::COROUTINE_FUNCTION_DECL) {
-            homeSource_ = !moduleName_.empty();
-            genCoroutineFunctionDecl(*target);
+            genOwnCoroutineDecl(*target);
         }
         else if (target->kind == NodeKind::ACTOR_FUNCTION_DECL) {
             homeSource_ = !moduleName_.empty();
@@ -2709,6 +2739,7 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
     // any forward-referenced call. Walk in declaration order so on_entry fires in
     // source order (on_exit is reversed at emit time).
     collectEntryExitHooks(program);
+    indexOwnCoroutineDecls(program);
 
     // Pass 2: Generate __phorm_init if needed (for string globals, etc.)
     PMOD_LOG("Pass 2: before generateInitFunction: ir.globals.variables.size()="
@@ -7616,11 +7647,7 @@ const CallableInfo* IRGen::genSuspendableFunctionDecl(ISymbol name, TypeInfo::Co
 
     TypeInfo::ConstPointer returnType = type->fields.types[0];
 
-    TypeInfo::Signature signature;
-    for (const auto& paramType : type->fields.types) {
-        signature.push_back(paramType);
-    }
-    ISymbol wrapperFuncName = overrideName.empty() ? CallableRegistry::mangleName(name, signature) : overrideName;
+    ISymbol wrapperFuncName = overrideName.empty() ? suspendableWrapperName(name, type) : overrideName;
 
     auto wrapperFunc = std::make_unique<Function>(wrapperFuncName, returnType);
     for (size_t i = 0; i < paramNames.size(); ++i) {

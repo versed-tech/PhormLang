@@ -629,6 +629,7 @@ private:
 
     void intrinsic_coro_create(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_resume(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_coro_resume_marked(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_yield(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_status(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_coro_send(ExecutionContext& ctx, Instruction& instr);

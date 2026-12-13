@@ -78,6 +78,7 @@ const IntrinsicNative kIntrinsicNatives[] = {
     // Coroutine runtime
     PHORM_INTRINSIC("__coro_create",      phorm_coro_create),
     PHORM_INTRINSIC("__coro_resume",      phorm_coro_resume),
+    PHORM_INTRINSIC("__coro_resume_marked", phorm_coro_resume_marked),
     PHORM_INTRINSIC("__coro_yield",       phorm_coro_yield),
     PHORM_INTRINSIC("__coro_status",      phorm_coro_status),
     PHORM_INTRINSIC("__coro_send",        phorm_coro_send),

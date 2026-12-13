@@ -229,6 +229,15 @@ void actorChargeIoNow(ActorState* state, size_t bytes);
 bool actorKilledNow(ActorState* state);
 // The kill unwinds the actor (actor-kill-unwind) rather than discarding its frames.
 bool actorKillUnwinds();
+// wait_for_actor in an actor parks it on its target's end and its deadline (steady ms, 0 none):
+// the JIT's loop and the interpreter's intercept, run again at each resume, both. Begin registers
+// the waiter (false: the target has already ended); each step arms the wait (`first`: with its
+// deadline's timer) and says whether it is over -- a kill ends it as a timeout -- or the actor
+// parks; end withdraws it.
+enum class DeathWaitStep { Ended, TimedOut, Park };
+bool actorDeathWaitBegin(ActorState* state, int64_t target);
+DeathWaitStep actorDeathWaitStep(ActorState* state, int64_t target, int64_t deadline, bool first);
+void actorDeathWaitEnd(ActorState* state, int64_t target);
 
 /**
  * ActorState - Per-actor interpreter execution state
@@ -356,6 +365,16 @@ struct ActorState {
     // scripts/modules/profile.phorm for the consumer.
     void* profileProducer = nullptr;
 };
+
+// The suspend record's trace (actor-trace), out of line: the id and frame window being recorded.
+void actorTraceSuspendRecord(const ActorState* s, int32_t suspendId, void* rbp);
+// Record that `s`'s body is at suspend point `suspendId` with frame base `rbp` (the frame destructor
+// drops that point's live set). Inline: a resume in a generator loop records twice an iteration.
+inline void actorRecordSuspend(ActorState* s, int32_t suspendId, void* rbp) {
+    if (actorTraceEnabled()) actorTraceSuspendRecord(s, suspendId, rbp);
+    s->currentSuspendId = suspendId;
+    if (suspendId >= 0) s->frameRbp = rbp;
+}
 
 /**
  * Actor - A lightweight concurrent execution unit
@@ -682,6 +701,8 @@ struct RuntimeActor {
     ActorIoOp io;
     uint8_t ioPhase = 0;
     int64_t ioDeadline = 0;
+    // An interpreted wait_for_actor's deadline across its resumes (steady ms, 0 none).
+    int64_t deathWaitDeadline = 0;
     SocketHandle ioConnectSock = INVALID_SOCKET_HANDLE;
     uint64_t deadlineSeqDrawn = 0;
 

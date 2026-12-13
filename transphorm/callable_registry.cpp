@@ -3255,6 +3255,11 @@ void CallableRegistry::registerRuntimeInternals() {
     // __coro_resume: (coro_handle, result_ptr, payload_offset, payload_size) -> void
     // Writes ExecutableResult<T> into caller-provided result slot
     builtins_.coro_resume = regInternal(ISYM("__coro_resume"), {b.t_void, b.t_i64, b.t_byte_ptr, b.t_i64, b.t_i64}, &Interpreter::intrinsic_coro_resume);
+    // __coro_resume_marked: the same, then (suspend ids, frame base): a resume in an actor body with
+    // its set-suspend bracket folded in (drop elaboration; phorm_coro_resume_marked).
+    builtins_.coro_resume_marked =
+        regInternal(ISYM("__coro_resume_marked"), {b.t_void, b.t_i64, b.t_byte_ptr, b.t_i64, b.t_i64, b.t_i64, b.t_byte_ptr},
+                    &Interpreter::intrinsic_coro_resume_marked);
     // __coro_yield: value -> void (called from within coroutine)
     builtins_.coro_yield = regInternal(ISYM("__coro_yield"), {b.t_void, b.t_i64}, &Interpreter::intrinsic_coro_yield);
     // __coro_status: coro_handle -> int (ExecutableStatus enum value)

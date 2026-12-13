@@ -20,6 +20,7 @@
 #include <platphorm/runtime_callbacks.h>
 #include <platphorm/runtime_flags.h>
 #include <platphorm/runtime_helpers.h>
+#include <platphorm/stack_danger.h>   // phormStackDangerBytes: the preemption slow path's overflow test
 #include <platphorm/steady_ms.h>
 #include <platphorm/symbol_resolve.h>
 #include <platphorm/tls_runtime.h>   // per-worker Phorm TLS block
@@ -3438,28 +3439,28 @@ extern "C" int64_t phorm_actor_self() {
 // saved RBP but whatever the caller most recently spilled near
 // top-of-stack. IRGen emits `__actor_set_suspend(N, rbp)` with RBP loaded
 // into the second arg register before the CALL.
-extern "C" void phorm_actor_set_suspend(int32_t suspendId, void* rbp) {
-    if (!g_currentActorState) return;
+// Never inlined: phorm_coro_resume_marked_on calls it after a resume that may have moved the actor
+// to another worker, and its read of g_currentActorState must be that thread's (noinline.h).
+void actorTraceSuspendRecord(const ActorState* s, int32_t suspendId, void* rbp) {
     // The checkpoint HISTORY is what a missed drop needs: the frame dtor drops
     // the live-set of whichever checkpoint was last recorded, so seeing only
     // the final value cannot distinguish "never advanced past the coroutine's
     // creation" from "advanced and then cleared".
-    actorTrace("SET_SUSPEND id=%d rbp=%p (was id=%d)",
-               suspendId, rbp, g_currentActorState->currentSuspendId);
+    actorTrace("SET_SUSPEND id=%d rbp=%p (was id=%d)", suspendId, rbp, s->currentSuspendId);
     // THE PRODUCER HALF of the frame window the dtor prints. The dtor showing
     // garbage answers nothing on its own: a slot can be garbage because it was
     // never initialised, or because it was valid here and got overwritten later.
     // Only the same window at both ends separates those, which is why this is
     // paired with the FRAME_DTOR dump rather than left to inference.
-    traceFrameWindow("SET_SUSPEND", rbp);
     // NO watermark sample here. This runs ON the fiber, so the sampling call and
     // the trace fprintf beside it deepen the mark they are reporting. Depth
     // attribution comes from traceStackFrames on the reclaim path, which runs on
     // the worker stack and perturbs nothing.
-    g_currentActorState->currentSuspendId = suspendId;
-    if (suspendId >= 0) {
-        g_currentActorState->frameRbp = rbp;
-    }
+    traceFrameWindow("SET_SUSPEND", rbp);
+}
+
+extern "C" void phorm_actor_set_suspend(int32_t suspendId, void* rbp) {
+    if (g_currentActorState) actorRecordSuspend(g_currentActorState, suspendId, rbp);
 }
 
 void phorm_actor_invoke_frame_dtor(ActorState* state) {
@@ -3601,31 +3602,38 @@ static bool actorEnded(int64_t actorId) {
 // tables, house bots and tournaments one at a time, each its whole 10 or 30 s, on the droplet's
 // one vCPU). Armed before each check, so an end between the check and the park publishes Death
 // for the worker's park probe; armed again after every wake, since arm clears what a wake left.
+bool actorDeathWaitBegin(ActorState* state, int64_t target) {
+    return s_runtime->addDeathWaiter(target, state->runtimeActor->id);
+}
+
+DeathWaitStep actorDeathWaitStep(ActorState* state, int64_t target, int64_t deadline, bool first) {
+    s_runtime->armDeathWait(state->runtimeActor, deadline, first);
+    racePerturbYield();  // expose an end landing between the arm and the check
+    if (actorEnded(target)) return DeathWaitStep::Ended;
+    // A timer fires only once its deadline has passed, so a deadline checked after the arm
+    // cannot have fired unseen.
+    if (deadline > 0 && steadyNowMs() >= deadline) return DeathWaitStep::TimedOut;
+    if (actorKilledNow(state)) return DeathWaitStep::TimedOut;
+    return DeathWaitStep::Park;
+}
+
+void actorDeathWaitEnd(ActorState* state, int64_t target) {
+    state->runtimeActor->wait.reset();
+    s_runtime->removeDeathWaiter(target, state->runtimeActor->id);
+}
+
 static int actorWaitForEnd(ActorState* state, int64_t actorId, int64_t timeoutMs) {
     actorEntryCheck(state, "wait_for_actor");
-    RuntimeActor* me = state->runtimeActor;
-    if (!s_runtime->addDeathWaiter(actorId, me->id)) return 1;
+    if (!actorDeathWaitBegin(state, actorId)) return 1;
     const int64_t deadline = timeoutMs > 0 ? steadyNowMs() + timeoutMs : 0;
-    int ended = 0;
-    bool first = true;
-    while (true) {
-        s_runtime->armDeathWait(me, deadline, first);
-        first = false;
-        racePerturbYield();  // expose an end landing between the arm and the check
-        if (actorEnded(actorId)) {
-            ended = 1;
-            break;
-        }
-        // A timer fires only once its deadline has passed, so a deadline checked after the arm
-        // cannot have fired unseen.
-        if (deadline > 0 && steadyNowMs() >= deadline) break;
-        if (actorKilledNow(state)) break;   // as a timeout
+    DeathWaitStep step = actorDeathWaitStep(state, actorId, deadline, true);
+    while (step == DeathWaitStep::Park) {
         actorSwitchOutCheck(state, "wait_for_actor");
         PHORM_PAIRED_TO_PEER(&state->actorCtx, &state->workerCtx, state->workerPeer);
+        step = actorDeathWaitStep(state, actorId, deadline, false);
     }
-    me->wait.reset();
-    s_runtime->removeDeathWaiter(actorId, me->id);
-    return ended;
+    actorDeathWaitEnd(state, actorId);
+    return step == DeathWaitStep::Ended ? 1 : 0;
 }
 
 // Block until the actor dies or timeoutMs elapses. Returns:
@@ -3633,9 +3641,9 @@ static int actorWaitForEnd(ActorState* state, int64_t actorId, int64_t timeoutMs
 //   0  — timed out, actor still alive
 // timeoutMs < 0  → wait forever
 // timeoutMs == 0 → non-blocking poll
-// On a compiled actor it parks the actor rather than its worker's thread (actorWaitForEnd); off
-// one, and on an interpreted actor (which runs on its worker's own stack, with nothing to park),
-// it waits on the thread.
+// On a compiled actor it parks the actor rather than its worker's thread (actorWaitForEnd); an
+// interpreted actor's is the interpreter's intercept (the same steps), so here only with a zero
+// timeout; off an actor it waits on the thread.
 extern "C" int phorm_actor_wait(int64_t actorId, int64_t timeoutMs) {
     if (!s_runtime || actorId == 0) return 1;  // null handle treated as dead
     ActorState* state = g_currentActorState;
@@ -4038,8 +4046,11 @@ extern "C" void phorm_actor_preempt_slow(int64_t cost) {
         volatile char dummy;
         uintptr_t rsp = reinterpret_cast<uintptr_t>(&dummy);
         uintptr_t base = reinterpret_cast<uintptr_t>(state->stackBase);
-        uintptr_t guardEnd = base + getPageSize();
-        if (rsp >= guardEnd && rsp < actorStackLimit(state)) {
+        // The limit the inline check compared against: the slot's, so a coroutine's while the actor
+        // runs inside one (its stack is not the actor's), and that stack's guard page below it.
+        const uintptr_t limit = static_cast<uintptr_t>(phorm_preempt_slot_read(PHORM_PREEMPT_STACK_LIMIT));
+        const uintptr_t guardEnd = limit - phormStackDangerBytes();
+        if (limit != 0 && rsp >= guardEnd && rsp < limit) {
             // Overflow imminent. Mark the actor dead with the right
             // reason and yield. The worker resumes on workerCtx, sees
             // Dead, and runs cleanup (which includes graveyard stash).

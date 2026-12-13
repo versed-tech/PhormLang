@@ -177,6 +177,18 @@ static void interpCoroResume(InterpreterHandle /*interpHandle*/, void* resumerCo
             continue;
         }
 
+        // A parking call (I/O, actor_sleep_ms, wait_for_actor) parks the actor, as in its own code:
+        // the coroutine is saved at the call, as at a spent check, which runs again once the actor
+        // is woken and its resumers run their resumes again.
+        if (actor && instr.op == OpRegistry::CALL) {
+            const ActorInterceptOutcome parked = interpActorParkingCall(*interp, *actor, execCtx, instr);
+            if (parked == ActorInterceptOutcome::Continue) continue;
+            if (parked == ActorInterceptOutcome::SwitchOut) {
+                savePreempted();
+                break;
+            }
+        }
+
         if (instr.op == OpRegistry::CORO_YIELD) {
             ctx->yieldedValue = execCtx.cpu.gpr[hwIndex(instr.rs1)];
             ctx->status = ExecutableStatus::Suspended;

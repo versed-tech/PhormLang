@@ -213,6 +213,13 @@ public:
     void finishGenerate(const Program& program);
     void genOwnGlobalVars(const Program& program);
     void collectEntryExitHooks(const Program& program);
+    // This compile's own coroutine declarations into coroutineDecls_ before any is generated, so a
+    // #run's demand BFS can build one that __phorm_init calls (a global a coroutine call initializes).
+    void indexOwnCoroutineDecls(const Program& program);
+    // Pass 3's generation of an own coroutine declaration, which a #run's demand may do first.
+    void genOwnCoroutineDecl(const Node& decl);
+    // `ci`'s body was built into THIS IR (by Pass 3, or first by a #run's demand).
+    bool builtInThisIr(const CallableInfo* ci);
     void genProgramFunctions(const Program& program);
     void genPendingSpecializations();
 
@@ -920,9 +927,10 @@ public:
     // The name the next genFunction gives its function in place of the declaration's own: a
     // charging version generated from it (chargingVersion). Consumed by that genFunction.
     ISymbol mangledNameOverride_;
-    // The coroutine declarations this compile generated, by wrapper callable: what a charging
-    // version is generated again from (chargingDeclaration). Not CallableInfo::declAst, which its
-    // readers take as a FUNCTION_DECL.
+    // This compile's coroutine declarations, by wrapper callable (its own indexed before Pass 2,
+    // indexOwnCoroutineDecls; the rest as generated): what a charging version is generated again
+    // from (chargingDeclaration), and what a #run's demand builds one from. Not
+    // CallableInfo::declAst, which its readers take as a FUNCTION_DECL.
     std::unordered_map<const CallableInfo*, const Node*> coroutineDecls_;
 
     // Serve-site build-on-miss, GLUE case. The __dtor_<T>/__copy_<T> drop glue is the one cross-module

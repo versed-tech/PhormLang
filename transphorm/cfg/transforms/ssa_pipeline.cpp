@@ -2758,14 +2758,13 @@ static bool dropKillTestAfter(std::vector<Instruction>& instrs, size_t i, const 
 // actor-kill-unwind in a frame owning nothing (drop elaboration placed none: Function::
 // killEdgesPlaced): each check left after the hoists and the clones' retirement gets its unwind edge
 // here, after unrolling and vectorizing, all to one landing that only returns -- there is nothing
-// to drop. Not in a function returning a value needing cleanup: its caller drops the result, and
-// this landing could hand back none it can drop; such a loop ends before the kill lands, at the
-// caller's edge. True if an edge was placed (edges rebuilt, phis realigned).
+// to drop. A result needing cleanup comes back as a value the caller can drop
+// (killUnwindReturnValue; an NRVO object zeroed at entry). True if an edge was placed (edges
+// rebuilt, phis realigned).
 static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo* checkPreempt,
                                const TypeRegistry& types) {
     Function* fn = cfg.function;
     if (!checkPreempt || !killUnwindsIn(*fn) || fn->killEdgesPlaced) return false;
-    if (fn->returnType && types.needsCleanup(fn->returnType)) return false;
     auto isCheck = [&](const Instruction& in) { return in.op == OpRegistry::CALL && in.callTarget == checkPreempt; };
     bool any = false;
     for (auto& b : cfg.blocks)
@@ -2776,7 +2775,8 @@ static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo*
     if (epilogue.empty()) return false;
     std::vector<PhiArgsByPred> phiCaps = cfgSnapshotPhis(cfg);
     const NewCfgBlock landing = cfgMakeBlock(cfg, "kill.unwind");
-    landing.ir->instructions = epilogue;
+    landing.ir->instructions = killUnwindReturnValue(*fn, types, minter);
+    landing.ir->instructions.insert(landing.ir->instructions.end(), epilogue.begin(), epilogue.end());
     int made = 0;
     for (size_t b = 0; b < cfg.blocks.size(); ++b) {
         CFGBlock* cb = cfg.blocks[b].get();
@@ -2793,6 +2793,7 @@ static bool placeLateKillEdges(CFG& cfg, VRegMinter& minter, const CallableInfo*
             break;   // the rest of the block is in `cont`, visited in its turn
         }
     }
+    killUnwindZeroNrvoAtEntry(cfg, types, minter);
     cfg.rebuildEdges();
     cfgRealignPhis(phiCaps, [](CFGBlock*) { return true; });
     actorChargeTrace("[KILL-UNWIND] fn=%s late edges=%d", fn->name.c_str(), made);

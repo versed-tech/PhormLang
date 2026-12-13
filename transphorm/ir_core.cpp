@@ -1376,7 +1376,7 @@ BuiltinSuspend builtinSuspendKind(const CallableInfo* c, const CallableRegistry&
         return BuiltinSuspend::InActorOnly;
     // Resuming a coroutine runs its body, which in actor code can park or be preempted (its I/O is
     // intercepted, its loops charge): the actor switches out inside the resume.
-    if (c == b.coro_resume) return BuiltinSuspend::InActorOnly;
+    if (c == b.coro_resume || c == b.coro_resume_marked) return BuiltinSuspend::InActorOnly;
     return BuiltinSuspend::None;
 }
 

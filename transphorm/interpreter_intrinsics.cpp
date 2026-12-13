@@ -834,6 +834,14 @@ void Interpreter::intrinsic_coro_resume(ExecutionContext& ctx, Instruction& inst
     phorm_coro_resume_on(&ctx, coroId, resultPtr, payloadOffset, payloadSize);
 }
 
+void Interpreter::intrinsic_coro_resume_marked(ExecutionContext& ctx, Instruction& instr) {
+    // __coro_resume_marked(coro_handle, result_ptr, payload_offset, payload_size, suspend_ids, frame)
+    // Args 4 and 5 are on the overflow stack on Win64 (callArgValue reads each the ABI's way).
+    auto arg = [&](size_t i) { return callArgValue(ctx, instr, i); };
+    phorm_coro_resume_marked_on(&ctx, arg(0), reinterpret_cast<uint8_t*>(arg(1)), arg(2), arg(3), arg(4),
+                                reinterpret_cast<void*>(arg(5)));
+}
+
 void Interpreter::intrinsic_coro_yield(ExecutionContext& ctx, Instruction& instr) {
     // __coro_yield(value: int64) -> void
     // In interpreter mode, yield is handled inline in phorm_coro_resume's loop

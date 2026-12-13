@@ -86,9 +86,6 @@ static inline void setInterceptResult(ExecutionContext& ctx,
     Interpreter::canonicalizeNarrowValue(ctx.cpu.gpr[x64::RAX], instr);
 }
 
-// What the run loop does with a CALL after the intercept arms looked at it.
-enum class ActorInterceptOutcome { NotHandled, Continue, Return };
-
 // First run: initialize the actor's virtual execution state; later runs: restore it.
 void actorBeginRun(ActorState& state, ExecutionContext& ctx) {
     if (state.firstRun) {
@@ -339,23 +336,13 @@ ActorInterceptOutcome actorInterceptIo(RuntimeActor& runtimeActor, ActorState& s
     }
     ACTOR_DEBUG("Actor %p: I/O parked (%s)", (void*)state.runtimeActor, instr.funcName.c_str());
     ctx.instrIndex--;
-    interpActorContextSwitch(state, ctx, true);
-    return ActorInterceptOutcome::Return;
+    return ActorInterceptOutcome::SwitchOut;
 }
 
-// Intercept actor-specific CALL intrinsics (receive, preempt, I/O).
-// Identity-compare against builtins_ pointers -- no name lookups.
-ActorInterceptOutcome actorInterceptCall(ActorRuntime* runtime, RuntimeActor& runtimeActor,
-                                         ActorState& state, ExecutionContext& ctx,
-                                         const Instruction& instr,
-                                         const CallableRegistry::Builtins& bi) {
+static ActorInterceptOutcome actorInterceptParking(ActorState& state, ExecutionContext& ctx,
+                                                   const Instruction& instr, const CallableRegistry::Builtins& bi) {
     const CallableInfo* tgt = instr.callTarget;
-
-    if (tgt == bi.actor_receive || tgt == bi.actor_receive_tmo) {
-        return actorInterceptReceive(runtime, state, ctx, instr, tgt, bi);
-    }
-
-    if (tgt == bi.check_preempt) return actorInterceptPreempt(state, ctx, interpPreemptCheckCost(ctx, instr));
+    auto* runtime = static_cast<ActorRuntime*>(phorm_actor_runtime());
 
     // actor_sleep_ms parks the actor on a timer, as the JIT's phorm_actor_sleep_ms does, rather than
     // block its worker: the CALL runs again at each resume, and a Timer already armed (the wait's
@@ -370,8 +357,34 @@ ActorInterceptOutcome actorInterceptCall(ActorRuntime* runtime, RuntimeActor& ru
         }
         if (!armed) runtime->armSleep(a, steadyNowMs() + ms);
         ctx.instrIndex--;
-        interpActorContextSwitch(state, ctx, true);
-        return ActorInterceptOutcome::Return;
+        return ActorInterceptOutcome::SwitchOut;
+    }
+
+    // wait_for_actor parks the actor on its target's end, as the JIT's does (actorDeathWaitStep),
+    // rather than block its worker: the CALL runs again at each resume, and Death among the wait's
+    // enabled bits says it is the same wait. A kill ends it as a timeout. A zero timeout is a poll,
+    // left to the intrinsic.
+    if (tgt == bi.actor_wait && runtime) {
+        RuntimeActor* a = state.runtimeActor;
+        const int64_t target = ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val;
+        const int64_t ms = ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val;
+        if (target == 0 || ms == 0) return ActorInterceptOutcome::NotHandled;
+        const bool waiting = (a->wait.enabledMask & uint32_t(WaitSet::Bits::Death)) != 0;
+        if (!waiting) {
+            if (!actorDeathWaitBegin(&state, target)) {
+                setInterceptResult(ctx, instr, 1);
+                return ActorInterceptOutcome::Continue;
+            }
+            a->deathWaitDeadline = ms > 0 ? steadyNowMs() + ms : 0;
+        }
+        const DeathWaitStep step = actorDeathWaitStep(&state, target, a->deathWaitDeadline, !waiting);
+        if (step == DeathWaitStep::Park) {
+            ctx.instrIndex--;
+            return ActorInterceptOutcome::SwitchOut;
+        }
+        actorDeathWaitEnd(&state, target);
+        setInterceptResult(ctx, instr, step == DeathWaitStep::Ended ? 1 : 0);
+        return ActorInterceptOutcome::Continue;
     }
 
     // The I/O calls, by their intrinsic: a closed set, so a table.
@@ -382,10 +395,27 @@ ActorInterceptOutcome actorInterceptCall(ActorRuntime* runtime, RuntimeActor& ru
         {bi.actor_select_read, ActorIoCall::Select},
     };
     for (const auto& [intrinsic, call] : ioCalls) {
-        if (tgt == intrinsic) return actorInterceptIo(runtimeActor, state, ctx, instr, call);
+        if (tgt == intrinsic) return actorInterceptIo(*state.runtimeActor, state, ctx, instr, call);
     }
 
     return ActorInterceptOutcome::NotHandled;
+}
+
+ActorInterceptOutcome interpActorParkingCall(Interpreter& interp, ActorState& state, ExecutionContext& ctx,
+                                             const Instruction& instr) {
+    return actorInterceptParking(state, ctx, instr, interp.getProgram().callables.builtins());
+}
+
+// Intercept actor-specific CALL intrinsics (receive, preempt, then the parking calls).
+// Identity-compare against builtins_ pointers -- no name lookups.
+static ActorInterceptOutcome actorInterceptCall(ActorRuntime* runtime, ActorState& state, ExecutionContext& ctx,
+                                                const Instruction& instr, const CallableRegistry::Builtins& bi) {
+    const CallableInfo* tgt = instr.callTarget;
+    if (tgt == bi.actor_receive || tgt == bi.actor_receive_tmo) {
+        return actorInterceptReceive(runtime, state, ctx, instr, tgt, bi);
+    }
+    if (tgt == bi.check_preempt) return actorInterceptPreempt(state, ctx, interpPreemptCheckCost(ctx, instr));
+    return actorInterceptParking(state, ctx, instr, bi);
 }
 
 // Run actor from ActorRuntime callback (interpreter mode)
@@ -436,10 +466,10 @@ void Interpreter::runActorFromRuntime(RuntimeActor& runtimeActor, ActorState& st
 #endif
 
         if (instr.op == OpRegistry::CALL) {
-            ActorInterceptOutcome outcome = actorInterceptCall(
-                runtime, runtimeActor, state, ctx, instr, program.callables.builtins());
+            ActorInterceptOutcome outcome = actorInterceptCall(runtime, state, ctx, instr, program.callables.builtins());
             if (outcome == ActorInterceptOutcome::Continue) continue;
-            if (outcome == ActorInterceptOutcome::Return) return;
+            if (outcome == ActorInterceptOutcome::SwitchOut) interpActorContextSwitch(state, ctx, true);
+            if (outcome != ActorInterceptOutcome::NotHandled) return;
         }
         // The check's op form: the same intercept, its cost the
         // immediate the CALL form carried in a register, and around it the set-suspend bracket

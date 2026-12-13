@@ -932,6 +932,7 @@ public:
         // Coroutine / generator runtime
         CallableInfo* coro_create = nullptr;
         CallableInfo* coro_resume = nullptr;
+        CallableInfo* coro_resume_marked = nullptr;   // a resume with its set-suspend bracket folded in
         CallableInfo* coro_yield = nullptr;
         CallableInfo* coro_status = nullptr;
         CallableInfo* coro_send = nullptr;

@@ -2099,33 +2099,56 @@ TEST_CASE("Actor - a function shared with non-actor code keeps an uncharged plai
     }
 }
 
-TEST_CASE("Actor - unbounded loop-free recursion ends the actor with StackOverflow",
-          "[actors][exec]") {
-    // Mutual recursion, which tail-recursion elimination cannot turn into a loop. Every function on
-    // the cycle charges at entry, which passes the runtime stack guard, so the JIT ends the actor
-    // there rather than the process faulting, and the interpreter's own stack overflow is stamped
-    // StackOverflow, not a generic Exception. Legacy linear-scan inserts no entry check: skipped.
+// Mutual recursion, which tail-recursion elimination cannot turn into a loop, run by actor `deep`
+// (declared in `decls`, after ping and pong): it must end with StackOverflow, reported on stderr.
+// Every function on the cycle charges at entry, which passes the runtime stack guard, so the JIT
+// ends the actor there rather than the process faulting, and the interpreter's own stack overflow
+// is stamped StackOverflow, not a generic Exception. Legacy linear-scan inserts no entry check.
+static void requireDeepDiesOfStackOverflow(const char* decls) {
     if (!kSsaRegalloc.asBool()) {
         SUCCEED("reachability charges are SSA-pipeline-only; legacy linear-scan does not run them");
         return;
     }
     OutputCapture cap(OutputCapture::Err, OutputCapture::Layer::Descriptor);
-    auto r = Runtime().run(Strng(R"(
+    const std::string src = std::string(R"(
         function ping(int n) -> int { if (n < 0) { return 0; } return 1 + pong(n + 1); }
         function pong(int n) -> int { if (n < 0) { return 0; } return 1 + ping(n + 1); }
-        actor deep() receives int { int first = receive(); int r = ping(first); }
+)") + decls + R"(
         function main() -> int {
             actor<deep>* a = spawn(deep);
             send(a, 0);
             wait_for_actor(a, 10000);
             return actor_exit_reason(a) == ExitReason::StackOverflow ? 42 : 0;
         }
-    )"), g_testOptLevel);
+    )";
+    auto r = Runtime().run(Strng(src.c_str(), src.size()), g_testOptLevel);
     const std::string err = cap.err();
     INFO(err);
     REQUIRE(r.has_value());
     CHECK(r.value() == 42);
     CHECK(err.find("[actor] deep died: StackOverflow") != std::string::npos);
+}
+
+TEST_CASE("Actor - unbounded loop-free recursion ends the actor with StackOverflow",
+          "[actors][exec]") {
+    requireDeepDiesOfStackOverflow(R"(
+        actor deep() receives int { int first = receive(); int r = ping(first); }
+    )");
+}
+
+TEST_CASE("Actor - unbounded recursion inside a coroutine the actor iterates ends it with StackOverflow",
+          "[actors][exec][coroutines]") {
+    // The recursion runs on the coroutine's stack, whose limit the inline check compares against.
+    // The preemption slow path tests the same limit (the slot's), so it ends the actor; before, it
+    // tested the actor's own stack, found nothing, and the JIT process faulted on the guard page.
+    requireDeepDiesOfStackOverflow(R"(
+        coroutine gen(int n) -> int { yield ping(n); }
+        actor deep() receives int {
+            int first = receive();
+            int sum = 0;
+            for gen(first) : v { sum += v; }
+        }
+    )");
 }
 
 TEST_CASE("Actor - an abnormal death is reported on stderr; a return or a kill is not",
@@ -2332,22 +2355,18 @@ TEST_CASE("Actor kill - a callee parked in sleep frees its locals", "[actors][cl
     )", "600000", "0"));
 }
 
-TEST_CASE("Actor kill - a callee parked in a read nobody answers frees its locals",
-          "[actors][cleanup][kill][exec][io]") {
-    requireKilledCleanly(R"(
+// A server program: the declarations, then an actor `server` that accepts one connection and runs
+// `served` on it (`client`, a Socket::handle), and a main that listens, spawns the server as `a`,
+// connects as `csock` and runs `rest` (`lsock` the listening socket).
+static std::string serverProgram(const char* decls, const char* served, const char* rest) {
+    return std::string(R"(
         import io;
         import string;
-        #noinline
-        function wait_read(Socket s) -> int {
-            string m = "owned-by-the-callee-across-the-read";
-            u8<64> buf;
-            SocketRW r = io_read(s, &buf[0], 64);
-            return int(len(m));
-        }
+)") + decls + R"(
         actor server(int listen_sock) receives int {
             Socket l = Socket::handle(listen_sock);
             Socket client = accept(l);
-            if (client.tag == Socket::handle) { print(`{wait_read(client)}`); }
+            if (client.tag == Socket::handle) { )" + served + R"( }
         }
         function main() -> int {
             Socket lsock = listen_on("127.0.0.1", __PORT__);
@@ -2355,14 +2374,86 @@ TEST_CASE("Actor kill - a callee parked in a read nobody answers frees its local
             actor<server>* a = spawn(server, lsock.handle);
             Socket csock = connect("127.0.0.1", __PORT__);
             if (csock.tag == Socket::error) { return 92; }
+)" + rest + R"(
+        }
+    )";
+}
+
+// Killing an actor parked in a read nobody answers: main kills the server 100 ms after connecting
+// and returns 0 if it ended within 5 s.
+static std::string killedReaderProgram(const char* decls, const char* served) {
+    return serverProgram(decls, served, R"(
             sleep_ms(100);
             kill(a);
             const bool ended = wait_for_actor(a, 5000);
             close_socket(csock);
             close_socket(lsock);
             return ended ? 0 : 1;
-        }
     )");
+}
+
+TEST_CASE("Actor kill - a callee parked in a read nobody answers frees its locals",
+          "[actors][cleanup][kill][exec][io]") {
+    requireKilledCleanly(killedReaderProgram(R"(
+        #noinline
+        function wait_read(Socket s) -> int {
+            string m = "owned-by-the-callee-across-the-read";
+            u8<64> buf;
+            SocketRW r = io_read(s, &buf[0], 64);
+            return int(len(m));
+        }
+    )", "print(`{wait_read(client)}`);"));
+}
+
+TEST_CASE("Actor kill - a coroutine parked in a read nobody answers frees its locals",
+          "[actors][cleanup][kill][exec][io][coroutines]") {
+    // The read is in a coroutine the actor iterates. Before, an interpreted actor's read there
+    // was the synchronous one: it held the worker, and the kill never landed.
+    requireKilledCleanly(killedReaderProgram(R"(
+        coroutine reads(int sock) -> int {
+            Socket s = Socket::handle(sock);
+            string m = "owned-by-the-coroutine-across-the-read";
+            u8<64> buf;
+            SocketRW r = io_read(s, &buf[0], 64);
+            yield int(len(m));
+        }
+    )", "for reads(client.handle) : v { print(`{v}`); }"));
+}
+
+TEST_CASE("Actor - a read in a coroutine the actor iterates parks the actor until data comes",
+          "[actors][exec][io][coroutines]") {
+    // The read parks the actor (interpreter: the coroutine saved at the call, as at a spent check)
+    // and frees the worker for the sender, which writes twice, 50 ms apart.
+    const std::string src = withFreshPort(serverProgram(R"(
+        coroutine reads(int sock) -> int {
+            Socket s = Socket::handle(sock);
+            u8<64> buf;
+            int total = 0;
+            while (total < 10) {
+                SocketRW r = io_read(s, &buf[total], 64 - total);
+                if (r.tag != SocketRW::bytes || r.bytes == 0) { break; }
+                total += r.bytes;
+                yield r.bytes;
+            }
+        }
+        int got = 0;
+        actor sender(int sock) receives int {
+            int go = receive();
+            Socket s = Socket::handle(sock);
+            actor_sleep_ms(50);
+            SocketRW w = io_write(s, "hello", 5);
+            actor_sleep_ms(50);
+            SocketRW w2 = io_write(s, "world", 5);
+        }
+    )", "for reads(client.handle) : v { got += v; }", R"(
+            actor<sender>* b = spawn(sender, csock.handle);
+            send(b, 1);
+            const bool ended = wait_for_actor(b, 5000) && wait_for_actor(a, 5000);
+            close_socket(csock);
+            close_socket(lsock);
+            return ended && got == 10 ? 0 : 1;
+    )").c_str());
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
 }
 
 TEST_CASE("Actor kill - a callee of a coroutine the actor iterates frees its locals",
@@ -2405,6 +2496,93 @@ TEST_CASE("Actor kill - a value being built for return is freed once",
             print(x.s);
         }
     )", "5", "0"));
+}
+
+TEST_CASE("Actor kill - a callee owning nothing and returning a value needing cleanup unwinds",
+          "[actors][cleanup][kill][exec]") {
+    // `forever` owns no local (its result is built in the caller's slot, or returned from a
+    // constructor), so drop elaboration places no edges and its loop's check gets a late edge. Its
+    // landing returns a value the caller drops: a zeroed one, or the NRVO object as far as it was
+    // built (zeroed at entry). Before, such a function got no late edges and the kill never landed.
+    requireKilledCleanly(killedWorkerProgram(R"(
+        struct Holder { string s; }
+        #noinline
+        function forever(int n) -> Holder {
+            Holder h;
+            int acc = 0;
+            while (n > 0) { acc += n % 7; }
+            h.s = "never";
+            return h;
+        }
+        actor worker() receives int {
+            string mine = "owned-by-the-body-across-the-call";
+            int first = receive();
+            Holder x = forever(first);
+            print(`{x.s} {len(mine)}`);
+        }
+    )", "5", "0"));
+    requireKilledCleanly(killedWorkerProgram(R"(
+        #noinline
+        function forever(int n) -> string {
+            int acc = 0;
+            while (n > 0) { acc += n % 7; }
+            return string("never");
+        }
+        actor worker() receives int {
+            string mine = "owned-by-the-body-across-the-call";
+            int first = receive();
+            string y = forever(first);
+            print(`{y} {len(mine)}`);
+        }
+    )", "5", "0"));
+}
+
+TEST_CASE("Actor kill - a coroutine held outside the actor's frames ends dead",
+          "[actors][cleanup][kill][exec][coroutines]") {
+    // The actor creates the coroutine into a global and is killed while the coroutine spins. The
+    // unwind returns through the coroutine's body too, so the coroutine is Dead afterwards, a later
+    // resume yields nothing, and its string and stack are freed (the global's drop at teardown).
+    // Before the unwind it was left Running, its saved context stale, and a resume ran into it.
+    requireKilledCleanly(killedWorkerProgram(R"(
+        coroutine gen(int n) -> int {
+            string held = "owned-by-the-coroutine-across-the-spin";
+            yield int(len(held));
+            yield spin(n);
+            yield 7;
+        }
+        coroutine<int> g = gen(0);
+        actor worker() receives int {
+            int first = receive();
+            g = gen(first);
+            int v = 0;
+            while (try_get(resume(g).Value, &v)) { print(`got {v}`); }
+        }
+        function deadAndSpent() -> int {
+            int v = 0;
+            if (!dead(g)) { return 2; }
+            return try_get(resume(g).Value, &v) ? 3 : 0;
+        }
+    )", "5", "deadAndSpent()"));
+}
+
+TEST_CASE("Actor kill - an actor waiting for another's end unwinds", "[actors][cleanup][kill][exec]") {
+    // worker waits without a limit for a sleeper that ends only once main releases it. The kill
+    // ends the wait as a timeout and the body unwinds. Before, an interpreted actor's wait held its
+    // worker's thread until the sleeper ended, so the kill landed only after main gave up.
+    requireKilledCleanly(killedWorkerProgram(R"(
+        bool released = false;
+        function release() -> int { released = true; return 0; }
+        actor sleeper() {
+            while (!released) { actor_sleep_ms(10); }
+        }
+        actor worker() receives int {
+            string mine = "owned-by-the-body-across-the-wait";
+            int first = receive();
+            actor<sleeper>* s = spawn(sleeper);
+            bool ended = wait_for_actor(s, -1);
+            print(`{ended} {first} {len(mine)}`);
+        }
+    )", "5", "release()"));
 }
 
 // The run-queue wake gate (ActorRuntime::pushSkipsWake). A push from inside an actor body -- a

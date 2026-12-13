@@ -2640,13 +2640,7 @@ static void appendZeroStores(std::vector<Instruction>& out, VRegMinter& minter, 
             out.push_back(Instr::mov_mr(base, static_cast<int32_t>(at), zero, width));
 }
 
-// What a function's unwind path returns (actor-kill-unwind). The caller drops the result of
-// the call its own edge follows, as any produced value: so a value needing cleanup comes back as one
-// it can drop -- zero in the return registers, or through the hidden pointer a zeroed object (an
-// NRVO object instead stays as far as it was built: zeroed at entry, insertUnwindEdges, then
-// filled). Nothing for a value needing no cleanup: the caller never reads it.
-static std::vector<Instruction> unwindReturnValue(const Function& fn, const TypeRegistry& types,
-                                                  VRegMinter& minter) {
+std::vector<Instruction> killUnwindReturnValue(const Function& fn, const TypeRegistry& types, VRegMinter& minter) {
     std::vector<Instruction> out;
     if (!fn.returnType || !types.needsCleanup(fn.returnType)) return out;
     if (fn.hiddenRetPtrVReg != NO_REG) {
@@ -2661,6 +2655,17 @@ static std::vector<Instruction> unwindReturnValue(const Function& fn, const Type
     // pointers, so both halves are GPRs.
     if (fn.aggRetSlotVReg != NO_REG) out.push_back(Instr::copy(physGpr(x64::RDX), zero));
     return out;
+}
+
+void killUnwindZeroNrvoAtEntry(CFG& cfg, const TypeRegistry& types, VRegMinter& minter) {
+    const Function* fn = cfg.function;
+    if (!fn->hasNRVO || fn->hiddenRetPtrVReg == NO_REG || !fn->returnType || !types.needsCleanup(fn->returnType))
+        return;
+    std::vector<Instruction> zero;
+    appendZeroStores(zero, minter, fn->hiddenRetPtrVReg, fn->returnType->size);
+    auto& entry = cfg.entry->irBlock->instructions;
+    entry.insert(entry.begin() + static_cast<long>(cfgAfterPrologueSaves(*cfg.entry->irBlock)), zero.begin(),
+                 zero.end());
 }
 
 void appendKillTest(BasicBlock& bb, VRegMinter& minter, BasicBlock* unwind, BasicBlock* cont) {
@@ -2684,7 +2689,7 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
         actorChargeTrace("[KILL-UNWIND] fn=%s no return block: no unwind edges", func_->name.c_str());
         return;
     }
-    const std::vector<Instruction> unwindResult = unwindReturnValue(*func_, *types_, *minter_);
+    const std::vector<Instruction> unwindResult = killUnwindReturnValue(*func_, *types_, *minter_);
     // Every check this function will have, here before the edges: a callee's loop-head and
     // call-cycle checks are otherwise ReductionCost's, after this pass (it finds them present).
     // Only where ReductionCost runs -- the SSA pipeline, as the marking predicts its charges
@@ -2733,7 +2738,7 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
         size_t cut = cfgAfterCallResult(*bb, s.call);
         // Past the stores that put the call's result in its slot, and the slot's STACK_ALLOC: on
         // the unwind path the result is then defined, and dropped as any produced value -- what an
-        // unwinding callee returns is a value to drop (unwindReturnValue). Only plain moves and
+        // unwinding callee returns is a value to drop (killUnwindReturnValue). Only plain moves and
         // stores: nothing that reads the result runs before the edge.
         for (size_t j = cut; j < bb->instructions.size(); ++j) {
             const Op op = bb->instructions[j].op;
@@ -2763,16 +2768,7 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
     }
     actorChargeTrace("[KILL-UNWIND] fn=%s unwind edges=%d", func_->name.c_str(), made);
     if (made == 0) return;
-    // An NRVO object is built in the caller's slot, which the caller drops on its own unwind path:
-    // zeroed first thing, so it is a value to drop at every edge, before its declaration too.
-    if (func_->hasNRVO && func_->hiddenRetPtrVReg != NO_REG && func_->returnType &&
-        types_->needsCleanup(func_->returnType)) {
-        std::vector<Instruction> zero;
-        appendZeroStores(zero, *minter_, func_->hiddenRetPtrVReg, func_->returnType->size);
-        auto& entry = cfg.entry->irBlock->instructions;
-        entry.insert(entry.begin() + static_cast<long>(cfgAfterPrologueSaves(*cfg.entry->irBlock)),
-                     zero.begin(), zero.end());
-    }
+    killUnwindZeroNrvoAtEntry(cfg, *types_, *minter_);
     cfg.rebuildEdges();
     am.invalidate(ChangeKind::Cfg);
     am.getResult<ReachabilityAnalysis>(cfg);
@@ -2972,7 +2968,35 @@ void DropElaboration::SuspendRun::insertSetSuspendCalls() {
                       return a.instrIdx > b.instrIdx;
                   });
         auto& instrs = blk->irBlock->instructions;
+        const auto& bi = de.callables_->builtins();
         for (const auto& s : sites) {
+            // A resume in an actor body takes its bracket as arguments (phorm_coro_resume_marked
+            // records both ids): one call where the pair made three, in a generator loop's every
+            // iteration.
+            Instruction& suspend = instrs[s.instrIdx];
+            if (!s.isCheckpoint && setSuspend == bi.actor_set_suspend && suspend.op == OpRegistry::CALL &&
+                suspend.callTarget == bi.coro_resume) {
+                VReg base = de.minter_->mint(8, /*isSigned=*/false);
+                Instruction baseLea = frameOrPtrLea(base, physGpr(x64::RBP), 0);
+                VReg ids = de.minter_->mint(8, /*isSigned=*/false);
+                const int64_t packed = (static_cast<int64_t>(s.resumeId) << 32) |
+                                       static_cast<int64_t>(static_cast<uint32_t>(s.suspendId));
+                Instruction idsMov = Instr::mov_ri(ids, packed);
+                suspend.callTarget = bi.coro_resume_marked;
+                suspend.funcName = qualifiedCallName(bi.coro_resume_marked);
+                suspend.callArgs.push_back(ids);
+                suspend.callArgs.push_back(base);
+                suspend.callArgTypes.push_back(de.types_->builtins().t_i64);
+                suspend.callArgTypes.push_back(bytePtrType);
+                // Six arguments: two on the stack under Win64, whose area IRGen sized for four.
+                if (suspend.callArgs.size() > x64::NUM_PARAM_REGS)
+                    de.func_->outgoingArgsCount =
+                        std::max(de.func_->outgoingArgsCount, suspend.callArgs.size() - x64::NUM_PARAM_REGS);
+                Instruction seq[] = {std::move(baseLea), std::move(idsMov)};
+                instrs.insert(instrs.begin() + s.instrIdx, std::make_move_iterator(std::begin(seq)),
+                              std::make_move_iterator(std::end(seq)));
+                continue;
+            }
             // Real suspend point:
             //   Pre-suspend:  __set_suspend(N)
             //   Post-suspend: __set_suspend(resumeId) to leave the parked-at-N

@@ -2123,9 +2123,14 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
                 worklist.push_back(linked);
             return;
         }
-        // Need an AST to genFunction it.
-        if (!info->declAst) return;
-        genFunction(*info->declAst, info->module);
+        // Need an AST to genFunction it -- or, for one of this compile's coroutines, its declaration.
+        if (info->declAst) {
+            genFunction(*info->declAst, info->module);
+        } else if (auto coro = coroutineDecls_.find(info); coro != coroutineDecls_.end() && info->module == moduleName_) {
+            genOwnCoroutineDecl(*coro->second);
+        } else {
+            return;
+        }
         if (Function* linked = linkedFunction(info); linked && seen.insert(linked).second)
             worklist.push_back(linked);
     };
