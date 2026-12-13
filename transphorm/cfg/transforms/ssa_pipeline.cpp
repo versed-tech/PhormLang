@@ -986,8 +986,20 @@ void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am,
             if (!call && inphorm::implicitDefs(instrs[i].core()).fileMask(RegCls::Gpr) == 0) continue;
             const PhysRegSet clobbers = siteGprClobbers(fn, instrs[i], am);
             if (hardSitesOnly && (clobbers & gprCaller) == gprCaller) continue;
-            forEachLiveAcross(*live, regional, blk.get(), i,
-                              [&](VReg vr) { note(vr, clobbers, call); });
+            size_t liveGpr = 0;
+            forEachLiveAcross(*live, regional, blk.get(), i, [&](VReg vr) {
+                if (!InstrAccess::isXmmVirtual(vr, fn) && !InstrAccess::isMaskVirtual(vr, fn)) ++liveGpr;
+                note(vr, clobbers, call);
+            });
+            // What the ABI assumption costs a call: the GPR values live across it, each held in a
+            // callee-saved register or spilled around it unless the callee's mask frees a
+            // volatile one. Per site (block, index) so repeated rounds count once.
+            const CallableInfo* ct = instrs[i].op == OpRegistry::CALL ? instrs[i].callTarget : nullptr;
+            if (call)
+                compileTrace("[across] site in '%s' b%u:%zu callee='%s.%s' live-gpr=%zu clobbers=0x%04x",
+                             fn->name.c_str(), blk->id, i, ct ? ct->module.c_str() : "?",
+                             ct ? ct->mangledName.c_str() : "<indirect>", liveGpr,
+                             clobbers.fileMask(RegCls::Gpr));
         }
     }
 
