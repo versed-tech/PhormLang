@@ -1,3 +1,4 @@
+// selftest-needs: ssa-regalloc
 // An actor must be preempted inside a destructor loop it runs by dropping a value: the drop calls
 // the destructor's charging version, as a call does, through the glue of the struct that holds the
 // array. Before, a DROP reached nothing in the actor reachability (it becomes a call only inside

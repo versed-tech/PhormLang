@@ -1,3 +1,4 @@
+// selftest-needs: ssa-regalloc
 // An actor must be preempted inside a loop it reaches through a served specialization that has no
 // loop of its own (umap.set reaching _um_rehash's). A charging build gave a served specialization a
 // charging version only if it charged itself, so the call stayed plain and the loop below it ran

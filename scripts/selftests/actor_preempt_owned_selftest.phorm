@@ -1,3 +1,4 @@
+// selftest-needs: ssa-regalloc
 // A module's OWN actor must be preempted inside another module's function it calls: its compile
 // points the call at that function's charging version (resolved where the program links), as a
 // program's actor gets. Before, the module compile left the call plain, and the actor ran the
