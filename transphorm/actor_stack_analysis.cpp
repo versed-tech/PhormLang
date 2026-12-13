@@ -477,8 +477,7 @@ static std::string findingReport(const ActorStackFinding& f, bool& isError) {
                (f.causeImported ? ", of another module, which recorded it as having none" : "") + "\n"
                "  note: every function on the cycle passes the runtime stack guard at entry\n"
                "        (phorm_actor_check_preempt), so an overflow ends the actor with\n"
-               "        StackOverflow, not the process -- except under the legacy linear-scan\n"
-               "        allocator, which inserts no such check\n";
+               "        StackOverflow, not the process\n";
     }
     if (f.boundBytes <= f.budgetBytes / 2) return "";
 

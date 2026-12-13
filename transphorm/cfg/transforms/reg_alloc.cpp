@@ -66,6 +66,7 @@ bool RegisterAllocator::run(CFG& cfg, AnalysisManager& am) {
                                  + "-byte vector values; only the SSA allocator places them");
     // Start spill slots AFTER space already allocated by IRGen for locals
     nextSpillSlot_ = func_ ? static_cast<int32_t>(func_->stackSize) : 0;
+    spillSlots_ = arenaVec<SpillSlot>();
 
     // XMM allocation
     xmmIntervals_       = arenaVec<LiveInterval>();
@@ -1409,11 +1410,8 @@ void RegisterAllocator::spillInterval(LiveInterval& interval) {
         }
     }
 
-    // Allocate stack spill slot (negative offset from FP)
-    nextSpillSlot_ += 8;  // 8 bytes per slot
-    interval.spillSlot = -nextSpillSlot_;
+    interval.spillSlot = takeSpillSlot(interval);
     interval.spillToHomespace = false;
-    if (func_) func_->realSpillBytes += 8;
 
     CFG_DEBUG_SPILL("RegAlloc", interval.virtReg, interval.spillSlot, false);
     modified_ = true;
@@ -1422,15 +1420,28 @@ void RegisterAllocator::spillInterval(LiveInterval& interval) {
 void RegisterAllocator::spillXmmInterval(LiveInterval& interval) {
     CFG_DEBUG_PRINT("RegAlloc", "Spilling XMM v%d\n", static_cast<int>(interval.virtReg.num()));
 
-    // Allocate stack spill slot (negative offset from FP, shared pool with GPR)
-    nextSpillSlot_ += 8;  // 8 bytes per slot (enough for double)
-    interval.spillSlot = -nextSpillSlot_;
+    interval.spillSlot = takeSpillSlot(interval);   // 8 bytes: enough for a double
     interval.spillToHomespace = false;
-    if (func_) func_->realSpillBytes += 8;
 
     CFG_DEBUG_PRINT("RegAlloc", "XMM spill v%d -> [RBP%+d]\n",
                    static_cast<int>(interval.virtReg.num()), interval.spillSlot);
     modified_ = true;
+}
+
+// A frame slot (negative offset from FP) for a spilled interval: one whose earlier
+// occupants all ended before this interval starts (the scan's own expiry rule, under which
+// a register is reused), else a new one. GPR and XMM intervals share the pool.
+int32_t RegisterAllocator::takeSpillSlot(const LiveInterval& interval) {
+    for (SpillSlot& s : spillSlots_) {
+        if (s.lastEnd < interval.start) {
+            s.lastEnd = interval.end;
+            return s.offset;
+        }
+    }
+    nextSpillSlot_ += 8;
+    if (func_) func_->realSpillBytes += 8;
+    spillSlots_.push_back({-nextSpillSlot_, interval.end});
+    return -nextSpillSlot_;
 }
 
 // =========================================================================

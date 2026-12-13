@@ -199,6 +199,12 @@ private:
     PhysRegSet allocated_;
     std::array<bool, 4> homespaceUsed_;  // 4 parameter slots
     int32_t nextSpillSlot_ = 0;
+    // The frame's 8-byte spill slots, each with the end of the latest interval spilled
+    // there. A slot takes an interval that starts after that end, so the intervals sharing
+    // a slot are disjoint whatever order they are spilled in (an evicted interval started
+    // before the scan position; the XMM scan runs after the GPR scan).
+    struct SpillSlot { int32_t offset; size_t lastEnd; };
+    ArenaVec<SpillSlot> spillSlots_;
     bool modified_ = false;
 
     // Per-function scratch arena (borrowed from AnalysisManager::scratch(), set at
@@ -314,6 +320,7 @@ private:
     VReg tryAllocWithHints(LiveInterval& interval);
     void spillInterval(LiveInterval& interval);
     void spillXmmInterval(LiveInterval& interval);
+    int32_t takeSpillSlot(const LiveInterval& interval);
 
     // Phase 6: Rewrite Instructions and Insert Spill Code
     void rewriteInstructions(CFG& cfg);
