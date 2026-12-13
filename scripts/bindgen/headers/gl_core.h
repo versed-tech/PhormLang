@@ -140,6 +140,14 @@ typedef long long GLsizeiptr;
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_DEPTH_ATTACHMENT 0x8D00
 #define GL_DEPTH_COMPONENT24 0x81A6
+/* shadow maps (gl3d): a depth texture sampled with a depth comparison */
+#define GL_DEPTH_COMPONENT 0x1902
+#define GL_TEXTURE_COMPARE_MODE 0x884C
+#define GL_TEXTURE_COMPARE_FUNC 0x884D
+#define GL_COMPARE_REF_TO_TEXTURE 0x884E
+#define GL_CLAMP_TO_BORDER 0x812D
+#define GL_TEXTURE_BORDER_COLOR 0x1004
+#define GL_NONE 0
 /* The X11 window draws into its own framebuffer and blits it to the window at swap:
  * Mesa resizes a window surface only at the next swap, an FBO the moment it is asked. */
 #define GL_READ_FRAMEBUFFER 0x8CA8
@@ -245,6 +253,9 @@ typedef void (APIENTRYP PFNGLBINDTEXTUREPROC)(GLenum target, GLuint texture);
 typedef void (APIENTRYP PFNGLTEXIMAGE2DPROC)(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void* pixels);
 typedef void (APIENTRYP PFNGLTEXSUBIMAGE2DPROC)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels);
 typedef void (APIENTRYP PFNGLTEXPARAMETERIPROC)(GLenum target, GLenum pname, GLint param);
+typedef void (APIENTRYP PFNGLTEXPARAMETERFVPROC)(GLenum target, GLenum pname, const GLfloat* params);
+typedef void (APIENTRYP PFNGLDRAWBUFFERPROC)(GLenum buf);
+typedef void (APIENTRYP PFNGLREADBUFFERPROC)(GLenum src);
 typedef void (APIENTRYP PFNGLDELETETEXTURESPROC)(GLsizei n, const GLuint* textures);
 typedef void (APIENTRYP PFNGLACTIVETEXTUREPROC)(GLenum texture);
 typedef void (APIENTRYP PFNGLGENERATEMIPMAPPROC)(GLenum target);
@@ -329,6 +340,9 @@ GLAPI PFNGLBINDTEXTUREPROC glad_glBindTexture;
 GLAPI PFNGLTEXIMAGE2DPROC glad_glTexImage2D;
 GLAPI PFNGLTEXSUBIMAGE2DPROC glad_glTexSubImage2D;
 GLAPI PFNGLTEXPARAMETERIPROC glad_glTexParameteri;
+GLAPI PFNGLTEXPARAMETERFVPROC glad_glTexParameterfv;
+GLAPI PFNGLDRAWBUFFERPROC glad_glDrawBuffer;
+GLAPI PFNGLREADBUFFERPROC glad_glReadBuffer;
 GLAPI PFNGLDELETETEXTURESPROC glad_glDeleteTextures;
 GLAPI PFNGLACTIVETEXTUREPROC glad_glActiveTexture;
 GLAPI PFNGLGENERATEMIPMAPPROC glad_glGenerateMipmap;
@@ -411,6 +425,9 @@ GLAPI PFNGLBLITFRAMEBUFFERPROC glad_glBlitFramebuffer;
 #define glTexImage2D glad_glTexImage2D
 #define glTexSubImage2D glad_glTexSubImage2D
 #define glTexParameteri glad_glTexParameteri
+#define glTexParameterfv glad_glTexParameterfv
+#define glDrawBuffer glad_glDrawBuffer
+#define glReadBuffer glad_glReadBuffer
 #define glDeleteTextures glad_glDeleteTextures
 #define glActiveTexture glad_glActiveTexture
 #define glGenerateMipmap glad_glGenerateMipmap

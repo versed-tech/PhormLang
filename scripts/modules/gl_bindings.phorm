@@ -113,6 +113,13 @@ export const int GL_RENDERBUFFER = 0x8D41;
 export const int GL_COLOR_ATTACHMENT0 = 0x8CE0;
 export const int GL_DEPTH_ATTACHMENT = 0x8D00;
 export const int GL_DEPTH_COMPONENT24 = 0x81A6;
+export const int GL_DEPTH_COMPONENT = 0x1902;
+export const int GL_TEXTURE_COMPARE_MODE = 0x884C;
+export const int GL_TEXTURE_COMPARE_FUNC = 0x884D;
+export const int GL_COMPARE_REF_TO_TEXTURE = 0x884E;
+export const int GL_CLAMP_TO_BORDER = 0x812D;
+export const int GL_TEXTURE_BORDER_COLOR = 0x1004;
+export const int GL_NONE = 0;
 export const int GL_READ_FRAMEBUFFER = 0x8CA8;
 export const int GL_DRAW_FRAMEBUFFER = 0x8CA9;
 export const int GL_DEPTH24_STENCIL8 = 0x88F0;
@@ -135,6 +142,7 @@ export const int GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
 // ---- buffers ----
 // ---- shaders ----
 // ---- framebuffers (render textures) ----
+// shadow maps (gl3d): a depth texture sampled with a depth comparison
 // The X11 window draws into its own framebuffer and blits it to the window at swap:
 // Mesa resizes a window surface only at the next swap, an FBO the moment it is asked.
 // multisampling (gl3d's MSAA target): the sample limit, and which framebuffer is bound
@@ -222,6 +230,9 @@ export using PFNGLBINDTEXTUREPROC = function_ptr(GLenum, GLuint) -> void;
 export using PFNGLTEXIMAGE2DPROC = function_ptr(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, u8*) -> void;
 export using PFNGLTEXSUBIMAGE2DPROC = function_ptr(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, u8*) -> void;
 export using PFNGLTEXPARAMETERIPROC = function_ptr(GLenum, GLenum, GLint) -> void;
+export using PFNGLTEXPARAMETERFVPROC = function_ptr(GLenum, GLenum, GLfloat*) -> void;
+export using PFNGLDRAWBUFFERPROC = function_ptr(GLenum) -> void;
+export using PFNGLREADBUFFERPROC = function_ptr(GLenum) -> void;
 export using PFNGLDELETETEXTURESPROC = function_ptr(GLsizei, GLuint*) -> void;
 export using PFNGLACTIVETEXTUREPROC = function_ptr(GLenum) -> void;
 export using PFNGLGENERATEMIPMAPPROC = function_ptr(GLenum) -> void;
@@ -305,6 +316,9 @@ export PFNGLBINDTEXTUREPROC glBindTexture = null;
 export PFNGLTEXIMAGE2DPROC glTexImage2D = null;
 export PFNGLTEXSUBIMAGE2DPROC glTexSubImage2D = null;
 export PFNGLTEXPARAMETERIPROC glTexParameteri = null;
+export PFNGLTEXPARAMETERFVPROC glTexParameterfv = null;
+export PFNGLDRAWBUFFERPROC glDrawBuffer = null;
+export PFNGLREADBUFFERPROC glReadBuffer = null;
 export PFNGLDELETETEXTURESPROC glDeleteTextures = null;
 export PFNGLACTIVETEXTUREPROC glActiveTexture = null;
 export PFNGLGENERATEMIPMAPPROC glGenerateMipmap = null;

@@ -25,10 +25,14 @@ const int H = 800;
 
 // The scene at time t (seconds), drawn into the current surface.
 function draw_scene(Window* w, Scene3D* s, Orbit* orb, Mesh3D* box, Mesh3D* ball, Mesh3D* cap,
-                    Mesh3D* cyl, double t) -> void {
+                    Mesh3D* cyl, Mesh3D* floor, double t) -> void {
     Camera3D cam = orbit_camera(orb);
     begin_3d(w, s, &cam);
 
+    // The floor the shadows fall on, a hair under the grid so its lines win the
+    // depth test.
+    draw_mesh(s, floor, mat4_pose(vec3f(0.0, 0.0, -0.002), quat_identity<float>(), vec3f(4.0, 4.0, 1.0)),
+              rgba(0x2A303BFF));
     s.lineWidth = 1.0f;
     grid3d(s, 4.0f, 0.5f, rgba(0x3A4150FF));
     axes3d(s, mat4_identity<float>(), 0.6f);
@@ -109,16 +113,21 @@ function main(int argc, char** argv) -> int {
     // 4x multisampling: the 3D view paints the background itself, so no clear().
     s.samples = 4;
     s.background = rgba(0x1B1F27FF);
+    // Shadows over the bodies' part of the grid.
+    s.shadowSize = 2048;
+    s.shadowExtent = 4.0f;
+    s.shadowCentre = vec3f(0.0, 0.0, 0.8);
 
     Mesh3D box = mesh_box();
     Mesh3D ball = mesh_sphere(48, 24);
     Mesh3D cap = mesh_capsule(0.18f, 0.3f, 32, 16);
     Mesh3D cyl = mesh_cylinder(24);
+    Mesh3D floor = mesh_plane();
     Orbit orb = Orbit(vec3f(0.0, 0.0, 0.8), 6.0f);
 
     if (len(shot) > 0) {
         viewport(0, 0, w.width, w.height);
-        draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, 1.3);
+        draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, &floor, 1.3);
         font_draw(&w, &hudFont, "gl3d demo", 12.0f, 24.0f, rgba(0xE8ECF2FF));
         glFinish();
         Image img = w.screenshot();
@@ -139,7 +148,7 @@ function main(int argc, char** argv) -> int {
         if (dt > 0.0f) { fpsAvg = fpsAvg * 0.95f + (1.0f / dt) * 0.05f; }
         orbit_update(&orb, &w);
         viewport(0, 0, w.width, w.height);
-        draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, t);
+        draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, &floor, t);
         font_draw(&w, &hudFont, `gl3d demo   {int(fpsAvg)} fps   left drag: turn   right drag: pan   wheel: zoom`,
                   12.0f, 24.0f, rgba(0xE8ECF2FF));
         w.swap();

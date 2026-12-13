@@ -1,0 +1,120 @@
+// gl3d_bench.phorm -- what a frame of many instances costs gl3d.
+//
+// N boxes on a square grid, each turning every frame, drawn with ONE draw_meshes
+// call. Per frame it times four parts and reports each part's median:
+//   poses  the caller building N model matrices (not gl3d's cost; the scale it sits on)
+//   pack   draw_meshes: gl3d packing the instances into its queue
+//   submit end_3d: the uploads and the draw calls (the shadow pass's too, when on)
+//   finish glFinish: the driver and the GPU doing the work submitted
+// `pack` is gl3d's own; `submit` is gl3d's calls plus whatever the driver does inside
+// them, and it and `finish` depend on the renderer named in the first line. Under Xvfb
+// that is llvmpipe, which shades vertices inside the draw call: its numbers say
+// nothing about a real GPU.
+//
+// Run:  phorm -O2 scripts/gl3d_bench.phorm [--frames F] [--shadows SIZE] [COUNT ...]
+//       (counts default to 1000 10000 50000; --shadows turns on a SIZE x SIZE shadow map)
+import std;
+import math;
+import geom;
+import gl_kit;
+import gl_bindings;   // glFinish
+import gl3d;
+import image;         // Color, rgba
+
+const int W = 1280;
+const int H = 800;
+
+function median(double[]* xs) -> double {
+    sort(*xs);
+    return (*xs)[len(*xs) / 2];
+}
+
+function bench_count(Window* w, Scene3D* s, Mesh3D* box, int count, int frames) -> void {
+    int side = int(ceil(sqrt(double(count))));
+    float spacing = 1.5f;
+    float half = float(side) * spacing * 0.5f;
+    Camera3D cam = Camera3D(vec3f(half * 1.2f, -half * 1.6f, half * 1.1f), vec3f(0.0, 0.0, 0.0),
+                            vec3f(0.0, 0.0, 1.0));
+    cam.far = half * 6.0f;
+    s.shadowExtent = half * 1.5f;    // the grid, with room for the boxes' height
+    mat4f[] models;
+    Color[] colours;
+    for 0..count : i {
+        push(models, mat4_identity<float>());
+        float hue = float(i % 7) / 7.0f;
+        push(colours, Color(0.3f + 0.6f * hue, 0.5f, 0.9f - 0.6f * hue, 1.0f));
+    }
+    double[] poses;
+    double[] packs;
+    double[] submits;
+    double[] finishes;
+    for 0..frames : f {
+        viewport(0, 0, w.width, w.height);
+        clear(rgba(0x1B1F27FF));
+        float t = float(f) * 0.016f;
+        i64 t0 = timer_start();
+        for 0..count : i {
+            float x = float(i % side) * spacing - half;
+            float y = float(i / side) * spacing - half;
+            quatf qf = quat_from_axis_angle(vec3f(0.0, 0.0, 1.0), t + float(i) * 0.01f);
+            models[i] = mat4_pose(vec3f(x, y, 0.5f), qf);
+        }
+        push(poses, timer_elapsed_us(t0));
+        begin_3d(w, s, &cam);
+        i64 t1 = timer_start();
+        draw_meshes(s, box, models, colours);
+        push(packs, timer_elapsed_us(t1));
+        i64 tS = timer_start();
+        end_3d(w, s);
+        push(submits, timer_elapsed_us(tS));
+        i64 t2 = timer_start();
+        glFinish();
+        push(finishes, timer_elapsed_us(t2));
+        w.swap();
+    }
+    print(`{count} instances: poses {int(median(&poses))} us, pack {int(median(&packs))} us, submit {int(median(&submits))} us, finish {int(median(&finishes))} us  (medians of {frames} frames)`);
+}
+
+function main(int argc, char** argv) -> int {
+    int frames = 60;
+    int shadows = 0;
+    int[] counts;
+    for 1..argc : i {
+        string a = argv[i];
+        int n = 0;
+        if (a == "--frames" && i + 1 < argc) {
+            if (!parse_int(argv[i + 1], &frames)) { print(`gl3d_bench: bad --frames`); return 1; }
+            i += 1;
+        } else if (a == "--shadows" && i + 1 < argc) {
+            if (!parse_int(argv[i + 1], &shadows)) { print(`gl3d_bench: bad --shadows`); return 1; }
+            i += 1;
+        } else if (parse_int(a, &n)) {
+            push(counts, n);
+        } else {
+            print(`gl3d_bench: unknown argument {a}`);
+            return 1;
+        }
+    }
+    if (len(counts) == 0) {
+        push(counts, 1000);
+        push(counts, 10000);
+        push(counts, 50000);
+    }
+    GlResult<Window> wr = open("gl3d bench", W, H);
+    if (wr.tag == GlResult<Window>::error) {
+        print(`gl3d_bench: no window: {wr.error}`);
+        return 1;
+    }
+    Window w = move(wr.ok);
+    GlResult<Scene3D> sr = scene3d();
+    if (sr.tag == GlResult<Scene3D>::error) {
+        print(`gl3d_bench: {sr.error}`);
+        return 1;
+    }
+    Scene3D s = move(sr.ok);
+    s.shadowSize = shadows;
+    Mesh3D box = mesh_box();
+    print(`renderer: {renderer()}`);
+    for counts : c { bench_count(&w, &s, &box, c, frames); }
+    return 0;
+}

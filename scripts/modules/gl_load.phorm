@@ -202,6 +202,15 @@ export function load_bindings(BindGetProc get_proc) -> bool {
     _addr =@ get_proc("glTexParameteri");
     if (_addr ==@ null) { ok = false; }
     glTexParameteri = PFNGLTEXPARAMETERIPROC(_addr);
+    _addr =@ get_proc("glTexParameterfv");
+    if (_addr ==@ null) { ok = false; }
+    glTexParameterfv = PFNGLTEXPARAMETERFVPROC(_addr);
+    _addr =@ get_proc("glDrawBuffer");
+    if (_addr ==@ null) { ok = false; }
+    glDrawBuffer = PFNGLDRAWBUFFERPROC(_addr);
+    _addr =@ get_proc("glReadBuffer");
+    if (_addr ==@ null) { ok = false; }
+    glReadBuffer = PFNGLREADBUFFERPROC(_addr);
     _addr =@ get_proc("glDeleteTextures");
     if (_addr ==@ null) { ok = false; }
     glDeleteTextures = PFNGLDELETETEXTURESPROC(_addr);

@@ -57,6 +57,19 @@ function count_partial(Window* w, int y0, int y1) -> int {
     return n;
 }
 
+// The shadow scene: the plane scaled to fill the view, and a box of half-size 0.2
+// floating 0.5 above it, both red, on black.
+function floating_box(Window* w, Scene3D* s, const Camera3D* c, Mesh3D* ground, Mesh3D* box) -> void {
+    clear(rgba(0x000000FF));
+    begin_3d(w, s, c);
+    draw_mesh(s, ground, mat4_pose(vec3f(0.0, 0.0, 0.0), quat_identity<float>(), vec3f(1.2, 1.2, 1.2)),
+              rgba(0xFF0000FF));
+    draw_mesh(s, box, mat4_pose(vec3f(0.0, 0.0, 0.5), quat_identity<float>(), vec3f(0.2, 0.2, 0.2)),
+              rgba(0xFF0000FF));
+    end_3d(w, s);
+    glFinish();
+}
+
 function flat(Scene3D* s) -> void {
     s.ambient = 1.0f;    // colour = base, whatever the light
     s.specular = 0.0f;
@@ -70,7 +83,7 @@ function main() -> int {
         return 0;
     }
     Window w = move(wr.ok);
-    expect_checks(24);
+    expect_checks(26);
     GlResult<Scene3D> sr = scene3d();
     fails += ok("the lit and line programs compile", sr.tag == GlResult<Scene3D>::ok);
     if (sr.tag == GlResult<Scene3D>::error) {
@@ -324,6 +337,36 @@ function main() -> int {
     fails += ok("msaa: the view paints its background, and 2D after end_3d lands on top",
                 same(w.pixel(5, H - 5), navy) && same(w.pixel(20, 20), green) && same(w.pixel(W / 2, H / 2), red));
     s.samples = 0;
+
+    // ---- shadows: a floating box's shadow on the plane, seen from straight above ----
+    // The light travels along (1, 0, -1): the box (half-size 0.2, centred 0.5 up)
+    // shadows the plane over x in [0.1, 0.9], beside where the camera sees the box
+    // (x in [-0.2, 0.2]). Lit, the plane reads ambient + (1 - ambient) cos 45 deg;
+    // shadowed, only the ambient.
+    s.ambient = 0.2f;
+    s.specular = 0.0f;
+    s.lightDir = normalize(vec3f(1.0f, 0.0f, -1.0f));
+    s.shadowExtent = 1.5f;
+    s.shadowCentre = vec3f(0.0f, 0.0f, 0.3f);
+    double litPlane = 0.2 + 0.8 * sqrt(0.5);
+    int inShadow = W / 2 + 60;     // world x = 0.6
+    int inLight = W / 2 - 60;      // world x = -0.6
+    floating_box(&w, &s, &ortho, &quad, &box);
+    double offShadowSpot = w.pixel(inShadow, H / 2).r;
+    s.shadowSize = 1024;
+    floating_box(&w, &s, &ortho, &quad, &box);
+    double onShadowSpot = w.pixel(inShadow, H / 2).r;
+    double onLightSpot = w.pixel(inLight, H / 2).r;
+    double onBoxTop = w.pixel(W / 2, H / 2).r;
+    bool shadowed = near(offShadowSpot, litPlane, 0.04) && near(onShadowSpot, 0.2, 0.04);
+    bool noAcne = near(onLightSpot, litPlane, 0.04) && near(onBoxTop, litPlane, 0.04);
+    if (!shadowed || !noAcne) {
+        print(`  shadows: off {offShadowSpot}; on: shadow {onShadowSpot}, light {onLightSpot}, box top {onBoxTop}; lit {litPlane}`);
+    }
+    fails += ok("shadows: the box's shadow keeps only the ambient term, and is lit with shadows off", shadowed);
+    fails += ok("shadows: no self-shadowing: the plane in the light and the box's top read fully lit", noAcne);
+    s.shadowSize = 0;
+    flat(&s);
 
     // ---- the orbit camera: yaw 0, pitch 0 looks from +x at the target ----
     Orbit orb = Orbit(vec3f(1.0, 2.0, 3.0), 4.0f);
