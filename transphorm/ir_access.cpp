@@ -9,6 +9,8 @@
 #include <inphorm/vreg.h>        // isVecWidth: definesVector
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flag_registry.h>   // Flag: kClobberMaskDebug
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/ir_core.h>                   // AsmBlockPayload
 #include <transphorm/ir_operand_shape.h>
@@ -17,6 +19,7 @@
 #include <transphorm/type_info.h>                 // TypeInfo::ConstPointer (stackAllocType)
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -311,12 +314,25 @@ const std::vector<const Function*>* InstrAccess::setMaskCallees(const std::vecto
     return prev;
 }
 
+static Flag kClobberMaskDebug{"clobber-mask-debug", FlagTier::Debug, CacheImpact::RuntimeOnly, false,
+    "trace each callee whose clobber mask a call does not use, with the reason (charging, unlinked, not computed, outside this compile)"};
+
+// One line per refusal, to be counted by reason: `module.callee: why`.
+static const Function* noClobberMask(const CallableInfo* ct, const char* why) {
+    static const bool on = kClobberMaskDebug.asBool();
+    if (on)
+        std::fprintf(stderr, "[ClobberMask] %s.%s: %s\n", ct ? ct->module.c_str() : "?",
+                     ct ? ct->mangledName.c_str() : "<no callable>", why);
+    return nullptr;
+}
+
 const Function* InstrAccess::clobberMaskCallee(const CallableInfo* ct) {
-    if (opaqueChargingCallee(ct)) return nullptr;   // the ABI set, never its body's mask
+    if (opaqueChargingCallee(ct)) return noClobberMask(ct, "opaque charging callee");   // the ABI set
     const Function* callee = linkedFunction(ct);
-    if (!callee || !callee->clobberMaskComputed) return nullptr;
+    if (!callee) return noClobberMask(ct, "no linked body");
+    if (!callee->clobberMaskComputed) return noClobberMask(ct, "mask not computed");
     if (t_maskCallees && !std::binary_search(t_maskCallees->begin(), t_maskCallees->end(), callee))
-        return nullptr;
+        return noClobberMask(ct, "outside this compile's mask set");
     return callee;
 }
 
