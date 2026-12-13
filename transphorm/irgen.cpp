@@ -1416,7 +1416,8 @@ Function* IRGen::consumePayloadFunction(ISymbol mangledName, const FunctionPaylo
         registerImportedCallable(callables_,
             ModuleInterface::FunctionSig{name, fn->mangledName(),
                                          fn->returnType, fn->params, flags ? *flags : uint16_t(0),
-                                         fn->module, imageReader.functionBorrowFactsOf(fn->mangledName())},
+                                         fn->module, imageReader.functionBorrowFactsOf(fn->mangledName()),
+                                         imageReader.functionStackSummaryOf(fn->mangledName())},
             owner);
     } else {
         ModuleReader reader(ctx_);

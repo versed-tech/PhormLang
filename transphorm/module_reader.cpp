@@ -2505,6 +2505,12 @@ BorrowFacts ModuleReader::functionBorrowFactsOf(ISymbol mangled) {
     return it == borrowByMangled_.end() ? BorrowFacts() : it->second;
 }
 
+StackSummary ModuleReader::functionStackSummaryOf(ISymbol mangled) {
+    indexFunctionFacts();
+    auto it = stackByMangled_.find(mangled);
+    return it == stackByMangled_.end() ? StackSummary{} : it->second;
+}
+
 void ModuleReader::indexFunctionFacts() {
     if (!flagsIndexed_) {
         flagsIndexed_ = true;
@@ -2519,6 +2525,8 @@ void ModuleReader::indexFunctionFacts() {
         }
         for (const auto& [nameId, facts] : shape_.borrowFacts)
             borrowByMangled_[getString(nameId)] = facts;
+        for (const auto& [nameId, summary] : shape_.stackFacts)
+            stackByMangled_[getString(nameId)] = summary;
         if (const SectionEntry* sec = findSection(SECTION_INTERNAL_META)) {
             readPos_ = sec->offset;
             InternalMetaHeader header;

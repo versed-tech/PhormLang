@@ -13,6 +13,7 @@
 #include <transphorm/module_format.h>    // FN_OPERATOR, FN_OP_INDEX
 #include <transphorm/module_reader.h>    // registerImportedCallable
 #include <transphorm/phorm_runtime.h>
+#include <transphorm/stack_summary.h>   // StackSummary: a FunctionSig field
 
 #include <transphorm/cfg/cfg.h>
 
@@ -648,7 +649,7 @@ TEST_CASE("Callables: an imported operator registers under the mangled name its 
     BorrowFacts facts;
     facts.known = true;
     ModuleInterface::FunctionSig sig{ISymbol::intern("[]"), actorName, i64, {{ISymbol(), i64}, {ISymbol(), i64}},
-                                     uint16_t(FN_OPERATOR | FN_OP_INDEX), mod, facts};
+                                     uint16_t(FN_OPERATOR | FN_OP_INDEX), mod, facts, StackSummary{}};
     CallableInfo* ci = registerImportedCallable(rt.callables, sig, mod);
     REQUIRE(ci);
     CHECK(ci != plain);

@@ -249,6 +249,8 @@ public:
     // The same entry's borrow facts (SECTION_BORROW_FACTS / SECTION_INTERNAL_BORROW_FACTS),
     // unknown when the image recorded none.
     BorrowFacts functionBorrowFactsOf(ISymbol mangled);
+    // The same entry's stack summary (SECTION_STACK_FACTS), unknown when the image recorded none.
+    StackSummary functionStackSummaryOf(ISymbol mangled);
     // Before the first type load: register only the types a decode actually reaches, as a
     // one-function payload's table would, not the image's whole table (a served image).
     void resolveTypesOnDemand() { typesOnDemand_ = true; }
@@ -641,10 +643,12 @@ private:
     uint32_t flags_ = 0;
 
     // functionFlagsOf's index: every function entry's flags by mangled name,
-    // functionNameOf's, its recorded name, and functionBorrowFactsOf's, its borrow facts.
+    // functionNameOf's, its recorded name, functionBorrowFactsOf's, its borrow facts, and
+    // functionStackSummaryOf's, its stack summary.
     std::unordered_map<ISymbol, uint16_t> flagsByMangled_;
     std::unordered_map<ISymbol, ISymbol> nameByMangled_;
     std::unordered_map<ISymbol, BorrowFacts> borrowByMangled_;
+    std::unordered_map<ISymbol, StackSummary> stackByMangled_;
     bool flagsIndexed_ = false;
     void indexFunctionFacts();
 
