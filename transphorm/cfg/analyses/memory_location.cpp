@@ -141,6 +141,10 @@ MemoryBaseClass memoryBaseClass(const MemoryLocation& L) {
     return {2, static_cast<int64_t>(L.frameSlot)};
 }
 
+MustAliasKey mustAliasKey(const MemoryLocation& L) {
+    return {memoryBaseClass(L), comparisonOffset(L), L.size};
+}
+
 // Do these two name the same base? Two locals always do -- they share the frame,
 // and the byte ranges above decide the rest.
 static bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b) {

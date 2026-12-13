@@ -218,12 +218,16 @@ TEST_CASE("alias: a Local slot id is a BYTE ADDRESS, so two spellings of one fie
     MemoryLocation indirect; indirect.frameSlot = structBase; indirect.offset = 2; indirect.size = 1;
     CHECK(alias(direct, indirect, nullptr) == AliasResult::MustAlias);
     CHECK(alias(indirect, direct, nullptr) == AliasResult::MustAlias);   // symmetric
+    // So their MustAlias keys agree: DSE looks for a store's overwrite among the stores with
+    // its key, and keyed by slot id it missed an overwrite through the other spelling.
+    CHECK(mustAliasKey(direct) == mustAliasKey(indirect));
 
     // PRECISION IS NOT LOST, which is the other half of the claim. The first two
     // bytes written as a word through the struct's own slot do not touch the third.
     MemoryLocation word; word.frameSlot = structBase; word.offset = 0; word.size = 2;
     CHECK(alias(word, direct,   nullptr) == AliasResult::NoAlias);
     CHECK(alias(word, indirect, nullptr) == AliasResult::NoAlias);
+    CHECK(!(mustAliasKey(word) == mustAliasKey(direct)));
 
     // Partial overlap stays partial: a 2-byte access at [RBP-2] covers the struct's
     // second and third bytes, so it overlaps the word without being it.
@@ -249,6 +253,7 @@ TEST_CASE("alias: a Local slot id is a BYTE ADDRESS, so two spellings of one fie
     s2.offset = 0; s2.size = 8;
     CHECK(alias(s1, s2, nullptr) == AliasResult::NoAlias);
     CHECK(alias(s1, s1, nullptr) == AliasResult::MustAlias);
+    CHECK(!(mustAliasKey(s1) == mustAliasKey(s2)));
 }
 
 TEST_CASE("traceAddrOrigin: slot-form fields at different offsets are DIFFERENT addresses",

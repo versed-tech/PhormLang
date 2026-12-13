@@ -25,7 +25,6 @@
 #include <string>
 #include <tuple>
 #include <vector>
-#include <unordered_map>
 #include <unordered_set>
 
 // Does this store write directly into one of `slots` (slot-form, by packed id)?
@@ -225,7 +224,11 @@ struct DseRun {
     const EscapeInfo& esc;
     const ReachingDefsResult& rd;
     const char* fnName;
-    std::unordered_map<uint64_t, std::vector<std::pair<CFGBlock*, MemoryLocation>>> storesByRoot{};
+    // Every precise store, by the bytes it writes (mustAliasKey): a store's MustAlias
+    // overwrites are all in its own group. By memoryBaseKey, which gives each Local its own
+    // key, an overwrite spelled through another Local id (a field's own byte id against a lea
+    // of its struct's slot plus the field offset) was in another group, and the store kept.
+    std::map<MustAliasKey, std::vector<std::pair<CFGBlock*, MemoryLocation>>> storesByBytes{};
     // Why the deadToExit walk declined, for the live-out trace.
     std::string dteBail{};
     bool changed{};
@@ -282,15 +285,13 @@ bool DseRun::wildcardReads(const MemoryAccess* a, const MemoryLocation& L) const
     return true;
 }
 
-// Index every precise store's block by its location root, for the cross-block
-// pre-filter ("does a MustAlias store post-dominate the start?").
-// Keyed on the BASE IDENTITY (memoryBaseKey), not on `root`: a frame-slot
-// location has root == NO_REG, so a root-only key drops every stack object
-// in the function into one bucket and the pre-filter stops pre-filtering.
+// Index every precise store's block by the bytes it writes, for the cross-block
+// pre-filter ("does a MustAlias store post-dominate the start?"): a group holds
+// exactly the stores that may be MustAlias overwrites of one another.
 void DseRun::indexStores() {
     for (const auto& acc : mssa.accesses) {
         if (acc->kind == MemoryAccessKind::Def && dsePrecise(acc->loc))
-            storesByRoot[memoryBaseKey(acc->loc)].push_back({acc->block, acc->loc});
+            storesByBytes[mustAliasKey(acc->loc)].push_back({acc->block, acc->loc});
     }
 }
 
@@ -302,8 +303,8 @@ bool DseRun::crossBlockDead(const MemoryLocation& L, CFGBlock* Bs1) const {
     // Pre-filter: some MustAlias-L store must post-dominate Bs1 (necessary --
     // otherwise a path runs to exit with L never overwritten).
     bool postDomKill = false;
-    auto rootIt = storesByRoot.find(memoryBaseKey(L));
-    if (rootIt != storesByRoot.end()) {
+    auto rootIt = storesByBytes.find(mustAliasKey(L));
+    if (rootIt != storesByBytes.end()) {
         for (const auto& bs : rootIt->second) {
             if (bs.first != Bs1 &&
                 alias(L, bs.second, &esc) == AliasResult::MustAlias &&

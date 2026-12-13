@@ -181,6 +181,25 @@ struct MemoryBaseClass {
 };
 MemoryBaseClass memoryBaseClass(const MemoryLocation& L);
 
+// The bytes a precise location names, in the terms `alias()` compares them by: its base
+// class, its first byte in that base's coordinate (comparisonOffset) and its size. When
+// `alias()` calls two precise locations MustAlias their keys are equal, so a pass looking for
+// a MustAlias partner need search only the locations with an equal key. Not the converse:
+// type-based aliasing still answers NoAlias for one range read as an int and as a double.
+struct MustAliasKey {
+    MemoryBaseClass base;
+    int64_t offset;
+    uint32_t size;
+    bool operator==(const MustAliasKey& o) const {
+        return base == o.base && offset == o.offset && size == o.size;
+    }
+    bool operator<(const MustAliasKey& o) const {
+        if (!(base == o.base)) return base < o.base;
+        return offset != o.offset ? offset < o.offset : size < o.size;
+    }
+};
+MustAliasKey mustAliasKey(const MemoryLocation& L);
+
 // Provably DISJOINT by index identity alone: same base, same index VREG, same
 // scale, and constant byte ranges that do not overlap. Sound on strict SSA
 // because one vreg is one value, so the index contributes an identical amount
