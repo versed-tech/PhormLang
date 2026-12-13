@@ -1496,14 +1496,27 @@ static void xmmCopyPropPass(PeepholeRun& pr, CFGBlock* block) {
         // only — the genuine-read marking is done afterward over the precise
         // getXmmUses set, so the post-substitute source is marked read while
         // the bypassed original stays in the dead-elim state).
-        auto substituteXmmSlotNoMark = [&](VReg* slot) {
+        // A copy may bridge a value down from 16..31 (`COPY xmm2, xmm16`), and an op with no
+        // EVEX form at its width (the scalar SSE/VEX moves and arithmetic) cannot name the
+        // upper register: the rename is kept only when `in` still encodes, else the slot keeps
+        // the low register and the bridging copy stays live through its read.
+        auto renameXmmSlot = [&](Instruction& in, VReg* slot, int8_t to) -> bool {
+            const VReg was = *slot;
+            *slot = physVec(static_cast<uint8_t>(to));
+            if (InstrAccess::encodableWithItsRegisters(in)) {
+                modified = true;
+                return true;
+            }
+            CFG_DEBUG_PRINT("Peephole", "xmm copy-prop: %s keeps xmm%u, cannot name xmm%u\n",
+                            opToString(in.op), (unsigned)hwIndex(was), (unsigned)to);
+            *slot = was;
+            return false;
+        };
+        auto substituteXmmSlotNoMark = [&](Instruction& in, VReg* slot) {
             if (!x64::isPhysicalXmm(*slot)) return;
             const int8_t orig = static_cast<int8_t>(hwIndex(*slot));
             const int8_t eq   = xEquiv[orig];
-            if (eq != orig) {
-                *slot = physVec(static_cast<uint8_t>(eq));
-                modified = true;
-            }
+            if (eq != orig) renameXmmSlot(in, slot, eq);
         };
 
         std::array<VReg*, 2> xSlots{};
@@ -1524,10 +1537,9 @@ static void xmmCopyPropPass(PeepholeRun& pr, CFGBlock* block) {
                 const int8_t origRs1  = static_cast<int8_t>(hwIndex(self.rs1));
                 const int8_t srcEquiv = xEquiv[origRs1];
                 const bool substituted =
-                    (srcEquiv != origRs1 && srcEquiv != static_cast<int8_t>(hwIndex(self.rd)));
+                    (srcEquiv != origRs1 && srcEquiv != static_cast<int8_t>(hwIndex(self.rd))) &&
+                    renameXmmSlot(self, &self.rs1, srcEquiv);
                 if (substituted) {
-                    self.rs1 = physVec(static_cast<uint8_t>(srcEquiv));
-                    modified = true;
                     xMarkRead(physVec(srcEquiv));
                 } else {
                     xMarkRead(physVec(origRs1));
@@ -1553,7 +1565,7 @@ static void xmmCopyPropPass(PeepholeRun& pr, CFGBlock* block) {
                 const VReg rd = self.rd;
                 const int n = xmmUseSlots(self, xSlots);
                 for (int s = 0; s < n; ++s) {
-                    if (*xSlots[s] != rd) substituteXmmSlotNoMark(xSlots[s]);
+                    if (*xSlots[s] != rd) substituteXmmSlotNoMark(self, xSlots[s]);
                 }
             }
 

@@ -1086,6 +1086,11 @@ struct InstrAccess {
     // by their class, since its xmmArgMask is set only after allocation) that vecOperandBelow16 holds below 16,
     // appended to `out`. What both the colourer and the spiller walk.
     static void vecValuesBelow16(const Instruction& in, const Function& fn, VRegList& out);
+    // Whether `in` encodes with the physical registers it names now: a register 16..31 (or a
+    // 512-bit width, or a mask) needs an EVEX form at its width. The colourer keeps such a
+    // register out of an op without one (vecOperandBelow16); a pass renaming registers after
+    // the colours are chosen asks this before it renames.
+    static bool encodableWithItsRegisters(const Instruction& in);
 
     // The GPR-side companion: a virtual in the GPR file (not an XMM one, not a mask). Most
     // GPR-only passes want this rather than a bare isVirtualReg.
