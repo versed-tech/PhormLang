@@ -8230,6 +8230,11 @@ void TypeChecker::checkActorFunctionDecl(const Node& fn) {
     currentFunction = nullptr;
 }
 
+bool TypeChecker::returnEndsCoroutine() const {
+    if (closureReturnType) return literalIsCoroutine_;
+    return currentFunction && currentFunction->kind == NodeKind::COROUTINE_FUNCTION_DECL;
+}
+
 void TypeChecker::checkReturnStmt(const Node& ret) {
     if (!currentFunction && !closureReturnType && runExprDepth_ == 0) {
         diag.error("'return' statement can only be used in function bodies", ret.getLocation(), "");
@@ -8286,7 +8291,7 @@ void TypeChecker::checkReturnStmt(const Node& ret) {
         actual = checkExpr(*ret.returnStmt.value, expected);
         returnValueExpr_ = savedReturnValue;
     }
-    else if (expected != callables.types().builtins().t_void) {
+    else if (expected != callables.types().builtins().t_void && !returnEndsCoroutine()) {
         diag.error("Non-void function must return a value", ret.getLocation(), "");
     }
 
@@ -11231,7 +11236,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprLambda(Node& expr,
         }
     }
     {
-        CallableLiteralScope literal(*this, lambdaType ? lambdaType->fields.types[0] : nullptr);
+        CallableLiteralScope literal(*this, lambdaType ? lambdaType->fields.types[0] : nullptr, false);
         checkStmt(*expr.lambda.body);
         checkReturnsOnAllPaths(*expr.lambda.body, closureReturnType, expr, "lambda");
     }
@@ -11295,7 +11300,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprClosure(Node& expr,
     }
     // closureType->fields.types[0] is the return type
     {
-        CallableLiteralScope literal(*this, closureType ? closureType->fields.types[0] : nullptr);
+        CallableLiteralScope literal(*this, closureType ? closureType->fields.types[0] : nullptr, false);
         checkStmt(*expr.closure.body);
         checkReturnsOnAllPaths(*expr.closure.body, closureReturnType, expr, "closure");
     }
@@ -11340,7 +11345,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCoroutineLiteral(
     // `coroutine() -> int { return 0; }` inside an actor, or any void
     // function, would fail with "expected 'void', got 'int'".
     {
-        CallableLiteralScope literal(*this, expr.coroutineLiteral.yieldType);
+        CallableLiteralScope literal(*this, expr.coroutineLiteral.yieldType, true);
         enterScope();
         checkStmt(*expr.coroutineLiteral.body);
         leaveScope();
@@ -16292,11 +16297,13 @@ TypeChecker::BodyContextScope::BodyContextScope(TypeChecker& checker, const Node
     tc.loopLabels_.clear();
 }
 
-TypeChecker::CallableLiteralScope::CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType)
-    : tc(checker), closureReturnType(checker.closureReturnType), blockExprDepth(checker.blockExprDepth),
-      runExprReturnType(checker.runExprReturnType_), runExprDepth(checker.runExprDepth_),
-      loopDepth(checker.loopDepth), loopLabels(std::move(checker.loopLabels_)) {
+TypeChecker::CallableLiteralScope::CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType,
+                                                        bool isCoroutine)
+    : tc(checker), closureReturnType(checker.closureReturnType), literalIsCoroutine(checker.literalIsCoroutine_),
+      blockExprDepth(checker.blockExprDepth), runExprReturnType(checker.runExprReturnType_),
+      runExprDepth(checker.runExprDepth_), loopDepth(checker.loopDepth), loopLabels(std::move(checker.loopLabels_)) {
     tc.closureReturnType = returnType;
+    tc.literalIsCoroutine_ = isCoroutine;
     tc.blockExprDepth = 0;
     tc.runExprReturnType_ = nullptr;
     tc.runExprDepth_ = 0;
@@ -16306,6 +16313,7 @@ TypeChecker::CallableLiteralScope::CallableLiteralScope(TypeChecker& checker, Ty
 
 TypeChecker::CallableLiteralScope::~CallableLiteralScope() {
     tc.closureReturnType = closureReturnType;
+    tc.literalIsCoroutine_ = literalIsCoroutine;
     tc.blockExprDepth = blockExprDepth;
     tc.runExprReturnType_ = runExprReturnType;
     tc.runExprDepth_ = runExprDepth;

@@ -148,6 +148,12 @@ public:
     int freshExpansionScopeId() { return nextExpansionScopeId_++; }
     const Node* currentFunction = nullptr;
     TypeInfo::ConstPointer closureReturnType = nullptr;  // Override return type when inside closure/lambda body
+    // The literal whose body is being checked (closureReturnType set) is a coroutine: its `-> T`
+    // is what it yields, so a bare `return;` ends it (checkReturnStmt).
+    bool literalIsCoroutine_ = false;
+    // The `return` being checked belongs to a coroutine (a coroutine function's body, or a
+    // coroutine literal's, not a closure inside either): a bare `return;` ends the coroutine.
+    bool returnEndsCoroutine() const;
     // The function body being checked: its parameter scope's index (SIZE_MAX outside one).
     size_t bodyScopeBase_ = SIZE_MAX;
     // The value of the `return` being checked, so a variant built as that whole value moves a
@@ -202,12 +208,14 @@ public:
     struct CallableLiteralScope {
         TypeChecker& tc;
         TypeInfo::ConstPointer closureReturnType;
+        bool literalIsCoroutine;
         int blockExprDepth;
         TypeInfo::ConstPointer runExprReturnType;
         int runExprDepth;
         int loopDepth;
         std::vector<ISymbol> loopLabels;
-        CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType);
+        // `isCoroutine`: the literal is a coroutine (literalIsCoroutine_).
+        CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType, bool isCoroutine);
         ~CallableLiteralScope();
         CallableLiteralScope(const CallableLiteralScope&) = delete;
         CallableLiteralScope& operator=(const CallableLiteralScope&) = delete;

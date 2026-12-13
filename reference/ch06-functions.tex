@@ -503,6 +503,45 @@ function main() -> int {
 }
 \end{lstlisting}
 
+\subsection{State Across Calls}
+
+A closure's captures are its own copies, taken when it is created, and every call starts from them.
+State that must change from one call to the next lives outside the closure, and the closure
+captures a pointer to it. The pointer's referent must outlive the closure:
+
+\begin{lstlisting}
+struct Pulse { int size; int dir; int minSize; int maxSize; }
+
+Pulse p;
+p.size = 1; p.dir = 1; p.minSize = 1; p.maxSize = 4;
+Pulse* ps = &p;
+auto pulse = closure () -> int {
+    int out = ps.size;          // auto-deref through the captured pointer
+    ps.size += ps.dir;
+    if (ps.size >= ps.maxSize) { ps.size = ps.maxSize; ps.dir = -1; }
+    else if (ps.size <= ps.minSize) { ps.size = ps.minSize; ps.dir = 1; }
+    return out;
+};
+// pulse() returns 1 2 3 4 3 2 1 2 ...
+\end{lstlisting}
+
+\subsection{Closure or Coroutine?}
+
+Both keep something between calls; they differ in what. A closure keeps \emph{values}: its
+captures, and whatever it reaches through captured pointers. A coroutine
+(Section~\ref{sec:coroutines}) also keeps its \emph{position}: it stops at \texttt{yield} and
+continues from that line, with its loops, locals and recursive calls still in place.
+
+\begin{itemize}
+    \item When the state is a few values, as in the pulse above, use a closure: it is as clear,
+          and a call is an ordinary indirect call where a coroutine's resume switches stacks
+          (Section~\ref{sec:coroutine-when} gives the cost).
+    \item When the state is a position, in nested loops, a recursion or a sequence of steps, use
+          a coroutine. Written as a closure, that position has to be encoded by hand as data (loop
+          counters with their carries, an explicit stack, an enum of steps and a switch), which is
+          longer and where the mistakes are.
+\end{itemize}
+
 \subsection{Multiple Captures}
 
 Closures can capture multiple variables:
