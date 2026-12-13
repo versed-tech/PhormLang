@@ -5,8 +5,8 @@
 // #define PHORM_SPAWN_TIMING
 
 #include <platphorm/actor_runtime.h>
-#include <platphorm/actor_io_stats.h>   // the I/O path's counters and timings (actor-io-stats)
 
+#include <platphorm/actor_io_stats.h>   // the I/O path's counters and timings (actor-io-stats)
 #include <platphorm/context_switch.h>
 #include <platphorm/coroutine_runtime.h>   // g_currentCoro: carried with the actor across workers
 #include <platphorm/fiber_seh.h>

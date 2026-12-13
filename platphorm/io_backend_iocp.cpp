@@ -12,9 +12,9 @@
 // an EXTERNAL op (its handle's own key) can be freed by release while a late packet for it is
 // still queued, and its packet is looked up instead.
 
-#include <platphorm/io_backend.h>
 #include <platphorm/actor_io_stats.h>   // actor-io-stats: opMutex_, the submit and poll syscalls
 #include <platphorm/flag_registry.h>    // Flag: kIoBindSyncAccepted
+#include <platphorm/io_backend.h>
 #include <platphorm/race_perturb.h>     // racePerturbYield -- widens the doPoll/release window
 
 #ifdef _WIN32
