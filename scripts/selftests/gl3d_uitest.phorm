@@ -1,0 +1,251 @@
+// gl3d: what the 3D layer draws, asserted on read-back pixels.
+//
+// Each check renders a scene whose image is known in closed form and reads the
+// pixels that decide it:
+//   * a cube under a perspective camera covers exactly its front face's
+//     projection (f / 4 of the half-width at distance 4), and every one of its
+//     six faces is wound counter-clockwise (turned to the camera, each survives
+//     back-face culling);
+//   * depth: the nearer of two overlapping cubes wins in either draw order;
+//   * lighting: an orthographic sphere lit head-on shows ambient + (1 - ambient)
+//     * n.l at radius r, where n.l = sqrt(1 - r^2);
+//   * instancing: one draw_meshes call puts the same pixels as one draw_mesh
+//     per instance;
+//   * lines and project3d: a debug line lands where project3d says its end is.
+// Colours compare to 8-bit rounding plus tessellation (0.03).
+import std;
+import math;
+import geom;
+import gl_kit;
+import gl_bindings;
+import gl3d;
+import image;
+import testkit;
+
+const int W = 240;
+const int H = 240;
+const int DIAGONAL = 9;   // instancing probes along a diagonal
+const int CENTRES = 3;    // and one at each instance's centre
+
+function near(double a, double b, double tol) -> bool {
+    double d = a - b;
+    if (d < 0.0) { d = -d; }
+    return d < tol;
+}
+
+function same(Color got, Color want) -> bool {
+    return near(got.r, want.r, 0.03) && near(got.g, want.g, 0.03) && near(got.b, want.b, 0.03);
+}
+
+function flat(Scene3D* s) -> void {
+    s.ambient = 1.0f;    // colour = base, whatever the light
+    s.specular = 0.0f;
+}
+
+function main() -> int {
+    int fails = 0;
+    GlResult<Window> wr = open("gl3d uitest", W, H);
+    if (wr.tag == GlResult<Window>::error) {
+        print(`gl3d: skipped, no window: {wr.error}`);
+        return 0;
+    }
+    Window w = move(wr.ok);
+    expect_checks(19);
+    GlResult<Scene3D> sr = scene3d();
+    fails += ok("the lit and line programs compile", sr.tag == GlResult<Scene3D>::ok);
+    if (sr.tag == GlResult<Scene3D>::error) {
+        print(`gl3d: {sr.error}`);
+        return fails;
+    }
+    Scene3D s = move(sr.ok);
+    Mesh3D box = mesh_box();
+    Mesh3D ball = mesh_sphere(64, 32);
+    Color bg = rgba(0x000000FF);
+    Color red = rgba(0xFF0000FF);
+    Color blue = rgba(0x0000FFFF);
+
+    // ---- a cube under perspective: its silhouette is its front face ----
+    Camera3D persp = Camera3D(vec3f(0.0, 0.0, 5.0), vec3f(0.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0));
+    float f = 1.0f / tan(persp.fovy / 2.0f);
+    int edge = int(f / 4.0f * float(W / 2));    // the front face at distance 4
+    flat(&s);
+    viewport(0, 0, W, H);
+    clear(bg);
+    begin_3d(&w, &s, &persp);
+    draw_mesh(&s, &box, mat4_identity<float>(), red);
+    end_3d(&w, &s);
+    glFinish();
+    fails += ok("perspective: inside the front face's projection is the cube",
+                same(w.pixel(W / 2 + edge - 4, H / 2), red) && same(w.pixel(W / 2, H / 2 - edge + 4), red));
+    fails += ok("perspective: just outside it is background",
+                same(w.pixel(W / 2 + edge + 4, H / 2), bg) && same(w.pixel(W / 2, H / 2 - edge - 4), bg));
+
+    // ---- every face wound counter-clockwise: turn each to the camera ----
+    // Lit head-on, so the face itself is full red. A wrongly wound face is culled
+    // and the box's inside walls show through it: they fill the same silhouette,
+    // but their normals are side-on or away, so they show only the ambient share.
+    s.ambient = 0.2f;
+    s.specular = 0.0f;
+    s.lightDir = vec3f(0.0, 0.0, -1.0);
+    int facesSeen = 0;
+    for 0..6 : k {
+        quatf q = quat_identity<float>();
+        if (k == 1) { q = quat_from_axis_angle(vec3f(1.0, 0.0, 0.0), float(PI)); }
+        if (k == 2) { q = quat_from_axis_angle(vec3f(1.0, 0.0, 0.0), float(PI / 2.0)); }
+        if (k == 3) { q = quat_from_axis_angle(vec3f(1.0, 0.0, 0.0), float(-PI / 2.0)); }
+        if (k == 4) { q = quat_from_axis_angle(vec3f(0.0, 1.0, 0.0), float(PI / 2.0)); }
+        if (k == 5) { q = quat_from_axis_angle(vec3f(0.0, 1.0, 0.0), float(-PI / 2.0)); }
+        clear(bg);
+        begin_3d(&w, &s, &persp);
+        draw_mesh(&s, &box, mat4_pose(vec3f(0.0, 0.0, 0.0), q), red);
+        end_3d(&w, &s);
+        glFinish();
+        if (same(w.pixel(W / 2, H / 2), red)) { facesSeen += 1; }
+    }
+    fails += ok("all six cube faces survive back-face culling when facing the camera", facesSeen == 6);
+    flat(&s);
+
+    // ---- depth: the nearer cube wins in either draw order ----
+    mat4f farM = mat4_identity<float>();
+    mat4f nearM = mat4_pose(vec3f(0.0, 0.0, 1.5), quat_identity<float>(), vec3f(0.5, 0.5, 0.5));
+    clear(bg);
+    begin_3d(&w, &s, &persp);
+    draw_mesh(&s, &box, nearM, blue);
+    draw_mesh(&s, &box, farM, red);
+    end_3d(&w, &s);
+    glFinish();
+    bool nearFirst = same(w.pixel(W / 2, H / 2), blue);
+    clear(bg);
+    begin_3d(&w, &s, &persp);
+    draw_mesh(&s, &box, farM, red);
+    draw_mesh(&s, &box, nearM, blue);
+    end_3d(&w, &s);
+    glFinish();
+    bool nearLast = same(w.pixel(W / 2, H / 2), blue);
+    fails += ok("depth: the nearer cube wins whatever the draw order", nearFirst && nearLast);
+    fails += ok("depth: the farther cube still shows around the nearer one",
+                same(w.pixel(W / 2 + edge - 4, H / 2), red));
+
+    // ---- lighting: a head-on sphere is ambient + (1 - ambient) * sqrt(1 - r^2) ----
+    Camera3D ortho = Camera3D(vec3f(0.0, 0.0, 5.0), vec3f(0.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0));
+    ortho.orthoHeight = 2.4f;                // 100 pixels per world unit
+    s.ambient = 0.2f;
+    s.specular = 0.0f;
+    s.lightDir = vec3f(0.0, 0.0, -1.0);      // travelling away from the camera
+    Color grey = rgba(0xCCCCCCFF);           // 0.8
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    // The pole turned to face sideways, so the camera looks at the equator.
+    draw_mesh(&s, &ball, mat4_pose(vec3f(0.0, 0.0, 0.0), quat_from_axis_angle(vec3f(1.0, 0.0, 0.0), float(PI / 2.0))), grey);
+    end_3d(&w, &s);
+    glFinish();
+    int litOk = 0;
+    for 0..3 : k {
+        double r = k == 0 ? 0.0 : (k == 1 ? 0.6 : 0.8);
+        double want = 0.8 * (0.2 + 0.8 * sqrt(1.0 - r * r));
+        Color c = w.pixel(W / 2 + int(r * 100.0), H / 2);
+        if (near(c.r, want, 0.03)) { litOk += 1; }
+        else { print(`  lighting at r = {r}: got {c.r}, want {want}`); }
+    }
+    fails += ok("lighting: Lambert at r = 0, 0.6, 0.8 on a head-on sphere", litOk == 3);
+    fails += ok("lighting: outside the sphere is background", same(w.pixel(W / 2 + 110, H / 2), bg));
+
+    // ---- instancing: one call == one call per instance ----
+    flat(&s);
+    mat4f[] models;
+    Color[] colours;
+    push(models, mat4_pose(vec3f(-0.8, 0.0, 0.0), quat_identity<float>(), vec3f(0.3, 0.3, 0.3)));
+    push(models, mat4_pose(vec3f(0.0, 0.5, -0.5), quat_from_axis_angle(vec3f(0.0, 0.0, 1.0), 0.5f), vec3f(0.4, 0.2, 0.3)));
+    push(models, mat4_pose(vec3f(0.8, -0.4, 0.2), quat_identity<float>(), vec3f(0.2, 0.5, 0.2)));
+    push(colours, red);
+    push(colours, rgba(0x00FF00FF));
+    push(colours, blue);
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    draw_meshes(&s, &box, models, colours);
+    end_3d(&w, &s);
+    glFinish();
+    Color[] batched;
+    for 0..DIAGONAL : k { push(batched, w.pixel(40 + 20 * k, 70 + 10 * k)); }
+    for 0..CENTRES : k { push(batched, w.pixel(W / 2 - 80 + 80 * k, H / 2)); }
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    for 0..3 : i { draw_mesh(&s, &box, models[i], colours[i]); }
+    end_3d(&w, &s);
+    glFinish();
+    int agree = 0;
+    for 0..DIAGONAL : k { if (same(w.pixel(40 + 20 * k, 70 + 10 * k), batched[k])) { agree += 1; } }
+    for 0..CENTRES : k { if (same(w.pixel(W / 2 - 80 + 80 * k, H / 2), batched[DIAGONAL + k])) { agree += 1; } }
+    fails += ok("instancing: one draw_meshes call == one draw_mesh per instance", agree == 12);
+    fails += ok("instancing: each instance drew in its colour",
+                same(batched[9], red) && same(batched[11], blue));
+
+    // ---- lines and project3d ----
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    line3d(&s, vec3f(-1.0, 0.3, 0.0), vec3f(1.0, 0.3, 0.0), rgba(0x00FF00FF));
+    end_3d(&w, &s);
+    glFinish();
+    bool front = false;
+    Point end = project3d(&w, &s, vec3f(1.0, 0.3, 0.0), &front);
+    fails += ok("project3d: the line's end lands at the pixel the camera says",
+                front && near(end.x, 220.0, 0.5) && near(end.y, 90.0, 0.5));
+    fails += ok("a debug line covers its projected path", same(w.pixel(W / 2, 90), rgba(0x00FF00FF)));
+    fails += ok("a debug line covers nothing beside it", same(w.pixel(W / 2, 80), bg));
+
+    // ---- the other builders, by silhouette from the side ----
+    // Seen from +x with z up, screen right is +y and screen up is +z; the ortho
+    // camera keeps 100 pixels per world unit. Each edge is probed 5 pixels in and out.
+    Camera3D side = Camera3D(vec3f(5.0, 0.0, 0.0), vec3f(0.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0));
+    side.orthoHeight = 2.4f;
+    Mesh3D cyl = mesh_cylinder(32);
+    clear(bg);
+    begin_3d(&w, &s, &side);
+    draw_mesh(&s, &cyl, mat4_pose(vec3f(0.0, 0.0, 0.0), quat_identity<float>(), vec3f(0.5, 0.5, 0.5)), red);
+    end_3d(&w, &s);
+    glFinish();
+    fails += ok("cylinder: a 1 x 1 square from the side",
+                same(w.pixel(W / 2 + 45, H / 2), red) && same(w.pixel(W / 2 + 55, H / 2), bg) &&
+                same(w.pixel(W / 2, H / 2 - 45), red) && same(w.pixel(W / 2, H / 2 - 55), bg));
+    Mesh3D cap = mesh_capsule(0.3f, 0.5f, 32, 16);
+    clear(bg);
+    begin_3d(&w, &s, &side);
+    draw_mesh(&s, &cap, mat4_identity<float>(), red);
+    end_3d(&w, &s);
+    glFinish();
+    fails += ok("capsule: radius 0.3 across, the caps reaching 0.8 along z",
+                same(w.pixel(W / 2 + 25, H / 2), red) && same(w.pixel(W / 2 + 35, H / 2), bg) &&
+                same(w.pixel(W / 2, H / 2 - 75), red) && same(w.pixel(W / 2, H / 2 - 85), bg) &&
+                same(w.pixel(W / 2, H / 2 + 75), red) && same(w.pixel(W / 2, H / 2 + 85), bg));
+    Mesh3D quad = mesh_plane();
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    draw_mesh(&s, &quad, mat4_pose(vec3f(0.0, 0.0, 0.0), quat_identity<float>(), vec3f(0.5, 0.5, 0.5)), red);
+    end_3d(&w, &s);
+    glFinish();
+    fails += ok("plane: a 1 x 1 square facing +z",
+                same(w.pixel(W / 2 + 45, H / 2 + 45), red) && same(w.pixel(W / 2 + 55, H / 2), bg));
+
+    // ---- the grid: a line every step, nothing between ----
+    Color green = rgba(0x00FF00FF);
+    clear(bg);
+    begin_3d(&w, &s, &ortho);
+    grid3d(&s, 1.0f, 0.5f, green);
+    end_3d(&w, &s);
+    glFinish();
+    // x = 0.5 lands on a pixel boundary (column 170): either neighbour may carry it.
+    fails += ok("grid: the line at x = 0.5 is drawn, the space before it is not",
+                (same(w.pixel(170, H / 2 + 25), green) || same(w.pixel(169, H / 2 + 25), green)) &&
+                same(w.pixel(145, H / 2 + 25), bg));
+
+    // ---- the orbit camera: yaw 0, pitch 0 looks from +x at the target ----
+    Orbit orb = Orbit(vec3f(1.0, 2.0, 3.0), 4.0f);
+    orb.yaw = 0.0f;
+    orb.pitch = 0.0f;
+    Camera3D oc = orbit_camera(&orb);
+    fails += ok("orbit: the eye sits dist along +x from the target, looking at it",
+                norm(oc.eye - vec3f(5.0, 2.0, 3.0)) < 1e-5f && norm(oc.target - vec3f(1.0, 2.0, 3.0)) < 1e-6f);
+
+    fails += ok("no GL error from the 3D layer", glGetError() == 0);
+    return fails;
+}

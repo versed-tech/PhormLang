@@ -1,0 +1,606 @@
+// gl3d.phorm -- 3D rendering over gl_kit: a camera, indexed meshes, one lit
+// program with instancing, and depth-tested debug lines.
+//
+// gl_kit is the window and the 2D surface; this module draws a 3D scene into the
+// same surface between begin_3d and end_3d, and leaves gl_kit's 2D state as it
+// found it (depth test and face culling off), so a HUD drawn afterwards with
+// gl_kit's 2D calls lands on top. Plan: PhormLang-private docs/plans/gl3d.md.
+//
+// Conventions (geom's): right-handed world, z up for the orbit camera, mat4
+// column-major as GL reads it, counter-clockwise front faces. Everything is
+// float: a physics state in double goes through geom's as_f32 once.
+//
+// Every mesh is drawn INSTANCED, a single draw included (one instance): one
+// vertex program serves both, and the per-instance model matrix and colour
+// travel in the mesh's own instance buffer, so a hundred boxes cost one call.
+
+import std;
+import math;
+import gl_kit;
+import gl_bindings;
+import geom;
+import image;     // Color
+
+// --- camera ------------------------------------------------------------------
+
+// A camera by eye, target and up. orthoHeight > 0 makes it orthographic, showing
+// that many world units vertically; 0 is a perspective camera with vertical
+// field of view `fovy` (radians).
+export struct Camera3D {
+    vec3f eye;
+    vec3f target;
+    vec3f up;
+    float fovy;
+    float near;
+    float far;
+    float orthoHeight;
+};
+
+export function Camera3D(vec3f eye, vec3f target, vec3f up) -> Camera3D {
+    Camera3D c;
+    c.eye = eye;
+    c.target = target;
+    c.up = up;
+    c.fovy = 0.8f;
+    c.near = 0.05f;
+    c.far = 500.0f;
+    c.orthoHeight = 0.0f;
+    return c;
+}
+
+export function camera_view(const Camera3D* c) -> mat4f {
+    return mat4_look_at(c.eye, c.target, c.up);
+}
+
+export function camera_proj(const Camera3D* c, float aspect) -> mat4f {
+    if (c.orthoHeight > 0.0f) {
+        float hh = c.orthoHeight / 2.0f;
+        float hw = hh * aspect;
+        return mat4_ortho(-hw, hw, -hh, hh, c.near, c.far);
+    }
+    return mat4_perspective(c.fovy, aspect, c.near, c.far);
+}
+
+// --- orbit controller ---------------------------------------------------------
+//
+// The viewer's camera: left drag turns around the target, right drag pans it,
+// the wheel moves closer or further. World z is up; yaw 0 looks from +x.
+
+export struct Orbit {
+    vec3f target;
+    float yaw;
+    float pitch;
+    float dist;
+    int lastX;
+    int lastY;
+    bool rotating;
+    bool panning;
+};
+
+export function Orbit(vec3f target, float dist) -> Orbit {
+    Orbit o;
+    o.target = target;
+    o.yaw = 0.6f;
+    o.pitch = 0.35f;
+    o.dist = dist;
+    o.lastX = 0;
+    o.lastY = 0;
+    o.rotating = false;
+    o.panning = false;
+    return o;
+}
+
+function _g3_orbit_eye_dir(const Orbit* o) -> vec3f {
+    float cp = cos(o.pitch);
+    return vec3f(cp * cos(o.yaw), cp * sin(o.yaw), sin(o.pitch));
+}
+
+export function orbit_camera(const Orbit* o) -> Camera3D {
+    vec3f eye = o.target + _g3_orbit_eye_dir(o) * o.dist;
+    return Camera3D(eye, o.target, vec3f(0.0f, 0.0f, 1.0f));
+}
+
+// Reads this frame's mouse and wheel from the window and moves the camera.
+export function orbit_update(Orbit* o, Window* w) -> void {
+    int mx = w.mouse_x();
+    int my = w.mouse_y();
+    int dx = mx - o.lastX;
+    int dy = my - o.lastY;
+    bool left = w.mouse_down(0);
+    bool right = w.mouse_down(1);
+    if (left && o.rotating) {
+        o.yaw -= float(dx) * 0.008f;
+        o.pitch += float(dy) * 0.008f;
+        if (o.pitch > 1.55f) { o.pitch = 1.55f; }
+        if (o.pitch < -1.55f) { o.pitch = -1.55f; }
+    }
+    if (right && o.panning) {
+        // Pan in the screen plane: right and up as the camera sees them.
+        vec3f fwd = -_g3_orbit_eye_dir(o);
+        vec3f rightV = normalize(cross(fwd, vec3f(0.0f, 0.0f, 1.0f)));
+        vec3f upV = cross(rightV, fwd);
+        float k = o.dist * 0.002f;
+        o.target = o.target - rightV * (float(dx) * k) + upV * (float(dy) * k);
+    }
+    o.rotating = left;
+    o.panning = right;
+    o.lastX = mx;
+    o.lastY = my;
+    float wheel = w.take_wheel();
+    if (wheel != 0.0f) {
+        o.dist *= pow(0.9f, wheel);
+        if (o.dist < 0.05f) { o.dist = 0.05f; }
+    }
+}
+
+// --- meshes ---------------------------------------------------------------------
+
+// An indexed triangle mesh on the GPU: position + normal per vertex, and its own
+// instance buffer (a model matrix and a colour per instance).
+export struct Mesh3D {
+    u32 vao;
+    u32 vbo;
+    u32 ebo;
+    u32 instVbo;
+    int indexCount;
+};
+
+destructor Mesh3D {
+    if (this.instVbo != 0) { glDeleteBuffers(1, &this.instVbo); this.instVbo = 0; }
+    if (this.ebo != 0) { glDeleteBuffers(1, &this.ebo); this.ebo = 0; }
+    if (this.vbo != 0) { glDeleteBuffers(1, &this.vbo); this.vbo = 0; }
+    if (this.vao != 0) { glDeleteVertexArrays(1, &this.vao); this.vao = 0; }
+}
+
+// The per-instance record: a column-major model matrix, then an RGBA colour.
+const int G3_INST_FLOATS = 20;
+const int G3_VERT_FLOATS = 6;
+
+// Uploads `verts` (x y z nx ny nz per vertex) and `idx` (three per triangle,
+// counter-clockwise from the front) once.
+export function mesh3d(float[] verts, u32[] idx) -> Mesh3D {
+    Mesh3D m;
+    m.indexCount = int(len(idx));
+    glGenVertexArrays(1, &m.vao);
+    glBindVertexArray(m.vao);
+    glGenBuffers(1, &m.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glBufferData(GL_ARRAY_BUFFER, int(len(verts)) * 4, begin(verts), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, 0, G3_VERT_FLOATS * 4, null);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, 0, G3_VERT_FLOATS * 4, null +@ 12);
+    glGenBuffers(1, &m.ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, int(len(idx)) * 4, begin(idx), GL_STATIC_DRAW);
+    // The instance attributes: four columns of the model matrix (2..5), the colour (6).
+    glGenBuffers(1, &m.instVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, m.instVbo);
+    for 0..5 : k {
+        u32 loc = u32(2 + k);
+        glEnableVertexAttribArray(loc);
+        glVertexAttribPointer(loc, 4, GL_FLOAT, 0, G3_INST_FLOATS * 4, null +@ (k * 16));
+        glVertexAttribDivisor(loc, 1);
+    }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return m;
+}
+
+function _g3_vert(float[]* v, vec3f p, vec3f n) -> void {
+    push(*v, p.x);
+    push(*v, p.y);
+    push(*v, p.z);
+    push(*v, n.x);
+    push(*v, n.y);
+    push(*v, n.z);
+}
+
+function _g3_tri(u32[]* idx, int a, int b, int c) -> void {
+    push(*idx, u32(a));
+    push(*idx, u32(b));
+    push(*idx, u32(c));
+}
+
+// The cube [-1, 1]^3 with flat faces: scale it by a box's half extents.
+export function mesh_box() -> Mesh3D {
+    float[] v;
+    u32[] idx;
+    // Each face: its normal and two in-plane axes u, w with u x w = normal, so the
+    // corners (-u-w, +u-w, +u+w, -u+w) run counter-clockwise seen from outside.
+    for 0..6 : face {
+        int f = int(face);
+        int axis = f / 2;
+        float sgn = f % 2 == 0 ? 1.0f : -1.0f;
+        vec3f n = vec3f(0.0f, 0.0f, 0.0f);
+        vec3f u = vec3f(0.0f, 0.0f, 0.0f);
+        vec3f wv = vec3f(0.0f, 0.0f, 0.0f);
+        if (axis == 0) { n = vec3f(sgn, 0.0f, 0.0f); u = vec3f(0.0f, sgn, 0.0f); wv = vec3f(0.0f, 0.0f, 1.0f); }
+        else if (axis == 1) { n = vec3f(0.0f, sgn, 0.0f); u = vec3f(0.0f, 0.0f, sgn); wv = vec3f(1.0f, 0.0f, 0.0f); }
+        else { n = vec3f(0.0f, 0.0f, sgn); u = vec3f(sgn, 0.0f, 0.0f); wv = vec3f(0.0f, 1.0f, 0.0f); }
+        int base = f * 4;
+        _g3_vert(&v, n - u - wv, n);
+        _g3_vert(&v, n + u - wv, n);
+        _g3_vert(&v, n + u + wv, n);
+        _g3_vert(&v, n - u + wv, n);
+        _g3_tri(&idx, base, base + 1, base + 2);
+        _g3_tri(&idx, base, base + 2, base + 3);
+    }
+    return mesh3d(v, idx);
+}
+
+// The unit sphere, `slices` around z and `stacks` from pole to pole.
+export function mesh_sphere(int slices, int stacks) -> Mesh3D {
+    float[] v;
+    u32[] idx;
+    _g3_sphere_part(&v, &idx, slices, stacks, 0.0f, 0.0f, 1.0f, 0, stacks);
+    return mesh3d(v, idx);
+}
+
+// Rings `s0..s1` of a sphere of radius r whose upper half is lifted by `top` and
+// lower half by `bottom` along z: the whole sphere with both zero, a capsule's
+// caps with the half length. Ring s is at polar angle PI * s / stacks.
+function _g3_sphere_part(float[]* v, u32[]* idx, int slices, int stacks, float top, float bottom,
+                         float r, int s0, int s1) -> void {
+    int first = int(len(*v)) / G3_VERT_FLOATS;
+    for s0..(s1 + 1) : s {
+        float theta = float(PI) * float(s) / float(stacks);
+        float z = cos(theta);
+        float rr = sin(theta);
+        float lift = z >= 0.0f ? top : -bottom;
+        for 0..(slices + 1) : k {
+            float phi = float(TAU) * float(k) / float(slices);
+            vec3f n = vec3f(rr * cos(phi), rr * sin(phi), z);
+            _g3_vert(v, vec3f(n.x * r, n.y * r, n.z * r + lift), n);
+        }
+    }
+    int row = slices + 1;
+    for 0..(s1 - s0) : s {
+        for 0..slices : k {
+            int a = first + s * row + k;
+            int b = a + row;
+            _g3_tri(idx, a, b, b + 1);
+            _g3_tri(idx, a, b + 1, a + 1);
+        }
+    }
+}
+
+// A capsule along z: radius `r`, the cylinder part from -halfLength to
+// +halfLength, hemispheres on both ends. Built at its size (a capsule does not
+// scale uniformly), with an even `stacks` so the equator ring exists.
+export function mesh_capsule(float r, float halfLength, int slices, int stacks) -> Mesh3D {
+    float[] v;
+    u32[] idx;
+    int half = stacks / 2;
+    _g3_sphere_part(&v, &idx, slices, half * 2, halfLength, halfLength, r, 0, half);
+    _g3_cylinder_side(&v, &idx, slices, r, halfLength);
+    _g3_sphere_part(&v, &idx, slices, half * 2, halfLength, halfLength, r, half, half * 2);
+    return mesh3d(v, idx);
+}
+
+function _g3_cylinder_side(float[]* v, u32[]* idx, int slices, float r, float h) -> void {
+    int first = int(len(*v)) / G3_VERT_FLOATS;
+    for 0..(slices + 1) : k {
+        float phi = float(TAU) * float(k) / float(slices);
+        vec3f n = vec3f(cos(phi), sin(phi), 0.0f);
+        _g3_vert(v, vec3f(n.x * r, n.y * r, h), n);
+        _g3_vert(v, vec3f(n.x * r, n.y * r, -h), n);
+    }
+    for 0..slices : k {
+        int a = first + 2 * k;
+        _g3_tri(idx, a, a + 1, a + 3);
+        _g3_tri(idx, a, a + 3, a + 2);
+    }
+}
+
+function _g3_disc(float[]* v, u32[]* idx, int slices, float z, float nz) -> void {
+    int centre = int(len(*v)) / G3_VERT_FLOATS;
+    vec3f n = vec3f(0.0f, 0.0f, nz);
+    _g3_vert(v, vec3f(0.0f, 0.0f, z), n);
+    for 0..(slices + 1) : k {
+        float phi = float(TAU) * float(k) / float(slices);
+        _g3_vert(v, vec3f(cos(phi), sin(phi), z), n);
+    }
+    for 0..slices : i {
+        if (nz > 0.0f) { _g3_tri(idx, centre, centre + 1 + i, centre + 2 + i); }
+        else { _g3_tri(idx, centre, centre + 2 + i, centre + 1 + i); }
+    }
+}
+
+// The cylinder of radius 1 from z = -1 to z = 1, with both caps.
+export function mesh_cylinder(int slices) -> Mesh3D {
+    float[] v;
+    u32[] idx;
+    _g3_cylinder_side(&v, &idx, slices, 1.0f, 1.0f);
+    _g3_disc(&v, &idx, slices, 1.0f, 1.0f);
+    _g3_disc(&v, &idx, slices, -1.0f, -1.0f);
+    return mesh3d(v, idx);
+}
+
+// The square [-1, 1]^2 in the z = 0 plane, facing +z.
+export function mesh_plane() -> Mesh3D {
+    float[] v;
+    u32[] idx;
+    vec3f n = vec3f(0.0f, 0.0f, 1.0f);
+    _g3_vert(&v, vec3f(-1.0f, -1.0f, 0.0f), n);
+    _g3_vert(&v, vec3f(1.0f, -1.0f, 0.0f), n);
+    _g3_vert(&v, vec3f(1.0f, 1.0f, 0.0f), n);
+    _g3_vert(&v, vec3f(-1.0f, 1.0f, 0.0f), n);
+    _g3_tri(&idx, 0, 1, 2);
+    _g3_tri(&idx, 0, 2, 3);
+    return mesh3d(v, idx);
+}
+
+// --- the scene ----------------------------------------------------------------
+
+const char* G3_LIT_VS =
+    "#version 330 core\n"
+    "layout(location = 0) in vec3 aPos;\n"
+    "layout(location = 1) in vec3 aNrm;\n"
+    "layout(location = 2) in vec4 aM0;\n"
+    "layout(location = 3) in vec4 aM1;\n"
+    "layout(location = 4) in vec4 aM2;\n"
+    "layout(location = 5) in vec4 aM3;\n"
+    "layout(location = 6) in vec4 aColor;\n"
+    "uniform mat4 uViewProj;\n"
+    "out vec3 vN;\n"
+    "out vec3 vW;\n"
+    "out vec4 vC;\n"
+    "void main(){\n"
+    "  mat4 M = mat4(aM0, aM1, aM2, aM3);\n"
+    "  vec4 w = M * vec4(aPos, 1.0);\n"
+    "  vW = w.xyz;\n"
+    // The inverse transpose carries normals under non-uniform scale.
+    "  vN = mat3(transpose(inverse(M))) * aNrm;\n"
+    "  vC = aColor;\n"
+    "  gl_Position = uViewProj * w;\n"
+    "}\n";
+
+// Blinn-Phong: ambient + (1 - ambient) * Lambert, plus a white highlight.
+const char* G3_LIT_FS =
+    "#version 330 core\n"
+    "in vec3 vN;\n"
+    "in vec3 vW;\n"
+    "in vec4 vC;\n"
+    "uniform vec3 uLightDir;\n"
+    "uniform vec3 uEye;\n"
+    "uniform float uAmbient;\n"
+    "uniform float uSpecular;\n"
+    "out vec4 fragColor;\n"
+    "void main(){\n"
+    "  vec3 n = normalize(vN);\n"
+    "  vec3 l = normalize(-uLightDir);\n"
+    "  float d = max(dot(n, l), 0.0);\n"
+    "  vec3 v = normalize(uEye - vW);\n"
+    "  vec3 h = normalize(l + v);\n"
+    "  float s = d > 0.0 ? pow(max(dot(n, h), 0.0), 32.0) * uSpecular : 0.0;\n"
+    "  fragColor = vec4(vC.rgb * (uAmbient + (1.0 - uAmbient) * d) + vec3(s), vC.a);\n"
+    "}\n";
+
+const char* G3_LINE_VS =
+    "#version 330 core\n"
+    "layout(location = 0) in vec3 aPos;\n"
+    "layout(location = 1) in vec4 aColor;\n"
+    "uniform mat4 uViewProj;\n"
+    "out vec4 vC;\n"
+    "void main(){\n"
+    "  vC = aColor;\n"
+    "  gl_Position = uViewProj * vec4(aPos, 1.0);\n"
+    "}\n";
+
+const char* G3_LINE_FS =
+    "#version 330 core\n"
+    "in vec4 vC;\n"
+    "out vec4 fragColor;\n"
+    "void main(){ fragColor = vC; }\n";
+
+const int G3_LINE_FLOATS = 7;   // x y z r g b a per vertex
+
+// What a frame of 3D drawing needs: the two programs, the line batch, and the
+// lighting. `lightDir` is the direction the light TRAVELS (towards the scene);
+// `ambient` is the share of the colour an unlit face keeps; `specular` scales
+// the highlight (0 turns it off).
+export struct Scene3D {
+    Shader lit;
+    Shader line;
+    u32 lineVao;
+    u32 lineVbo;
+    float[] lines;
+    float[] inst;
+    mat4f viewProj;
+    vec3f eye;
+    vec3f lightDir;
+    float ambient;
+    float specular;
+    float lineWidth;
+};
+
+destructor Scene3D {
+    if (this.lineVbo != 0) { glDeleteBuffers(1, &this.lineVbo); this.lineVbo = 0; }
+    if (this.lineVao != 0) { glDeleteVertexArrays(1, &this.lineVao); this.lineVao = 0; }
+}
+
+// Needs a current GL context (an open Window).
+export function scene3d() -> GlResult<Scene3D> {
+    GlResult<Shader> litR = shader(G3_LIT_VS, G3_LIT_FS);
+    if (litR.tag == GlResult<Shader>::error) {
+        return GlResult<Scene3D>::error(`gl3d: the lit program: {litR.error}`);
+    }
+    GlResult<Shader> lineR = shader(G3_LINE_VS, G3_LINE_FS);
+    if (lineR.tag == GlResult<Shader>::error) {
+        return GlResult<Scene3D>::error(`gl3d: the line program: {lineR.error}`);
+    }
+    Scene3D s;
+    s.lit = move(litR.ok);
+    s.line = move(lineR.ok);
+    glGenVertexArrays(1, &s.lineVao);
+    glBindVertexArray(s.lineVao);
+    glGenBuffers(1, &s.lineVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, s.lineVbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, 0, G3_LINE_FLOATS * 4, null);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, 0, G3_LINE_FLOATS * 4, null +@ 12);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    s.viewProj = mat4_identity<float>();
+    s.eye = vec3f(0.0f, 0.0f, 0.0f);
+    s.lightDir = normalize(vec3f(-0.4f, -0.3f, -1.0f));
+    s.ambient = 0.25f;
+    s.specular = 0.25f;
+    s.lineWidth = 1.0f;
+    return GlResult<Scene3D>::ok(move(s));
+}
+
+// Starts 3D drawing into the current surface (the window, or a render_to target)
+// with camera `c`: depth test and back-face culling on, depth cleared. Colour is
+// NOT cleared, so a 3D view can sit on a 2D background.
+export function begin_3d(Window* w, Scene3D* s, const Camera3D* c) -> void {
+    float aspect = float(w.surfaceW) / float(w.surfaceH > 0 ? w.surfaceH : 1);
+    s.viewProj = camera_proj(c, aspect) * camera_view(c);
+    s.eye = c.eye;
+    clear(s.lines);
+    glViewport(0, 0, w.surfaceW, w.surfaceH);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(1);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+}
+
+function _g3_push_instance(float[]* inst, mat4f model, Color c) -> void {
+    for 0..16 : i { push(*inst, model.m[i]); }
+    push(*inst, c.r);
+    push(*inst, c.g);
+    push(*inst, c.b);
+    push(*inst, c.a);
+}
+
+function _g3_draw_batch(Scene3D* s, Mesh3D* m, int count) -> void {
+    s.lit.use();
+    s.lit.set_mat4("uViewProj", begin(s.viewProj.m));
+    s.lit.set("uLightDir", s.lightDir.x, s.lightDir.y, s.lightDir.z);
+    s.lit.set("uEye", s.eye.x, s.eye.y, s.eye.z);
+    s.lit.set("uAmbient", s.ambient);
+    s.lit.set("uSpecular", s.specular);
+    glBindBuffer(GL_ARRAY_BUFFER, m.instVbo);
+    glBufferData(GL_ARRAY_BUFFER, int(len(s.inst)) * 4, begin(s.inst), GL_STREAM_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(m.vao);
+    glDrawElementsInstanced(GL_TRIANGLES, m.indexCount, GL_UNSIGNED_INT, null, count);
+    glBindVertexArray(0);
+}
+
+// One mesh at one pose, in one colour.
+export function draw_mesh(Scene3D* s, Mesh3D* m, mat4f model, Color c) -> void {
+    clear(s.inst);
+    _g3_push_instance(&s.inst, model, c);
+    _g3_draw_batch(s, m, 1);
+}
+
+// One mesh at many poses, in one call; colours[i] goes with models[i].
+export function draw_meshes(Scene3D* s, Mesh3D* m, const mat4f[] models, const Color[] colours) -> void {
+    if (len(models) != len(colours)) {
+        panic(`draw_meshes: {len(models)} models but {len(colours)} colours`);
+    }
+    if (len(models) == 0) { return; }
+    clear(s.inst);
+    for 0..len(models) : i { _g3_push_instance(&s.inst, models[i], colours[i]); }
+    _g3_draw_batch(s, m, int(len(models)));
+}
+
+// --- debug lines ------------------------------------------------------------------
+//
+// Batched until end_3d and drawn depth-tested, after the meshes: a contact normal
+// hidden behind a body stays hidden.
+
+export function line3d(Scene3D* s, vec3f a, vec3f b, Color c) -> void {
+    push(s.lines, a.x); push(s.lines, a.y); push(s.lines, a.z);
+    push(s.lines, c.r); push(s.lines, c.g); push(s.lines, c.b); push(s.lines, c.a);
+    push(s.lines, b.x); push(s.lines, b.y); push(s.lines, b.z);
+    push(s.lines, c.r); push(s.lines, c.g); push(s.lines, c.b); push(s.lines, c.a);
+}
+
+// A point as three axis-aligned strokes of half length `size`.
+export function cross3d(Scene3D* s, vec3f p, float size, Color c) -> void {
+    s.line3d(p - vec3f(size, 0.0f, 0.0f), p + vec3f(size, 0.0f, 0.0f), c);
+    s.line3d(p - vec3f(0.0f, size, 0.0f), p + vec3f(0.0f, size, 0.0f), c);
+    s.line3d(p - vec3f(0.0f, 0.0f, size), p + vec3f(0.0f, 0.0f, size), c);
+}
+
+// An arrow from `from` along `v` (a force, a normal), with a head a fifth of its
+// length. A zero vector draws nothing.
+export function arrow3d(Scene3D* s, vec3f from, vec3f v, Color c) -> void {
+    float n = norm(v);
+    if (n <= 0.0f) { return; }
+    vec3f tip = from + v;
+    s.line3d(from, tip, c);
+    vec3f d = v * (1.0f / n);
+    vec3f side = cross(d, vec3f(0.0f, 0.0f, 1.0f));
+    if (norm(side) < 1e-3f) { side = cross(d, vec3f(1.0f, 0.0f, 0.0f)); }
+    side = normalize(side);
+    vec3f other = cross(d, side);
+    float head = n * 0.2f;
+    vec3f back = tip - d * head;
+    s.line3d(tip, back + side * (head * 0.4f), c);
+    s.line3d(tip, back - side * (head * 0.4f), c);
+    s.line3d(tip, back + other * (head * 0.4f), c);
+    s.line3d(tip, back - other * (head * 0.4f), c);
+}
+
+// The three axes of a pose: x red, y green, z blue, each `size` long.
+export function axes3d(Scene3D* s, mat4f pose, float size) -> void {
+    vec3f o = mat4_transform_point(pose, vec3f(0.0f, 0.0f, 0.0f));
+    s.line3d(o, mat4_transform_point(pose, vec3f(size, 0.0f, 0.0f)), rgba(0xE04040FF));
+    s.line3d(o, mat4_transform_point(pose, vec3f(0.0f, size, 0.0f)), rgba(0x40C040FF));
+    s.line3d(o, mat4_transform_point(pose, vec3f(0.0f, 0.0f, size)), rgba(0x4060E0FF));
+}
+
+// A square grid on the z = 0 plane, `half` units from the origin each way, a line
+// every `step`.
+export function grid3d(Scene3D* s, float half, float step, Color c) -> void {
+    int n = int(half / step);
+    for (0 - n)..(n + 1) : i {
+        float t = float(i) * step;
+        s.line3d(vec3f(t, -half, 0.0f), vec3f(t, half, 0.0f), c);
+        s.line3d(vec3f(-half, t, 0.0f), vec3f(half, t, 0.0f), c);
+    }
+}
+
+function _g3_flush_lines(Scene3D* s) -> void {
+    int count = int(len(s.lines)) / G3_LINE_FLOATS;
+    if (count == 0) { return; }
+    s.line.use();
+    s.line.set_mat4("uViewProj", begin(s.viewProj.m));
+    glLineWidth(s.lineWidth);
+    glBindVertexArray(s.lineVao);
+    glBindBuffer(GL_ARRAY_BUFFER, s.lineVbo);
+    glBufferData(GL_ARRAY_BUFFER, int(len(s.lines)) * 4, begin(s.lines), GL_STREAM_DRAW);
+    glDrawArrays(GL_LINES, 0, count);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+    clear(s.lines);
+}
+
+// Draws the batched lines and hands the surface back to gl_kit's 2D state:
+// depth test and culling off.
+export function end_3d(Window* w, Scene3D* s) -> void {
+    _g3_flush_lines(s);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    glViewport(0, 0, w.surfaceW, w.surfaceH);
+}
+
+// Where a world point lands on the surface, in gl_kit's pixel space (origin top
+// left): for labels drawn afterwards with gl_kit's 2D calls. `inFront` is false
+// for a point behind the camera, whose position is meaningless.
+export function project3d(Window* w, Scene3D* s, vec3f p, bool* inFront) -> Point {
+    const float* m = begin(s.viewProj.m);
+    float cw = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+    *inFront = cw > 0.0f;
+    vec3f ndc = mat4_project(s.viewProj, p);
+    return Point((double(ndc.x) + 1.0) * 0.5 * double(w.surfaceW),
+                 (1.0 - double(ndc.y)) * 0.5 * double(w.surfaceH));
+}

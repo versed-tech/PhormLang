@@ -1,0 +1,183 @@
+// geom: vec3, quat and mat4. Every check is an identity with a known answer
+// (hand-computed, or a property that must hold to rounding): the cross basis,
+// norms, the quaternion closed form against q(0,v)q^-1, exp-map integration
+// against axis-angle composition, a matrix against the quaternion it was built
+// from, the inverse against the identity, and the projections against the
+// planes they map to -1 and +1. Tolerances are 1e-12 on O(1) doubles; the float
+// instantiation is checked at 1e-5.
+//
+// The vec3/quat checks came with the module from the robots repository
+// (robots tests/geom_test.phorm, 2026-12-12).
+import std;
+import geom;
+import rng;
+import testkit;
+
+function rv(Rng* g) -> vec3 {
+    return vec3(next_double(g) * 2 - 1, next_double(g) * 2 - 1, next_double(g) * 2 - 1);
+}
+
+// A random unit quaternion.
+function uq(Rng* g) -> quat {
+    return quat_normalize(quat(next_double(g), next_double(g), next_double(g), next_double(g)));
+}
+
+function vdist(vec3 a, vec3 b) -> double {
+    return fmax(fabs(a.x - b.x), fmax(fabs(a.y - b.y), fabs(a.z - b.z)));
+}
+
+function qdist(quat a, quat b) -> double {
+    return fmax(fmax(fabs(a.w - b.w), fabs(a.x - b.x)), fmax(fabs(a.y - b.y), fabs(a.z - b.z)));
+}
+
+function mdist(mat4 a, mat4 b) -> double {
+    double d = 0;
+    for 0..16 : i { d = fmax(d, fabs(a.m[i] - b.m[i])); }
+    return d;
+}
+
+// A random pose with a non-uniform scale: the matrices the renderer builds.
+function random_model(Rng* g) -> mat4 {
+    vec3 scale = vec3(0.5 + next_double(g), 0.5 + next_double(g), 0.5 + next_double(g));
+    return mat4_pose(rv(g) * 3.0, uq(g), scale);
+}
+
+function main() -> int {
+    expect_checks(36);
+    int fails = 0;
+    Rng g = 20261212;
+    const double eps = 1e-12;
+
+    // ---------------- vec3 ----------------
+    vec3 ex = vec3(1, 0, 0);
+    vec3 ey = vec3(0, 1, 0);
+    vec3 ez = vec3(0, 0, 1);
+    fails += ok("cross(e_x, e_y) == e_z", vdist(cross(ex, ey), ez) < eps);
+    vec3 a = rv(&g);
+    vec3 b = rv(&g);
+    fails += ok("cross is anticommutative", vdist(cross(a, b), -cross(b, a)) < eps);
+    fails += ok("dot((3,4,0),(0,1,0)) == 4", fabs(dot(vec3(3, 4, 0), vec3(0, 1, 0)) - 4) < eps);
+    fails += ok("norm((3,4,0)) == 5", fabs(norm(vec3(3, 4, 0)) - 5) < eps);
+    vec3 va = rv(&g);
+    vec3 vhat = normalize(va);
+    fails += ok("normalize: unit length and parallel",
+                fabs(norm(vhat) - 1) < eps && vdist(cross(va, vhat), vec3(0, 0, 0)) < eps);
+    double s = 2.7;
+    fails += ok("scalar multiplication distributes over addition",
+                vdist(s * (a + b), s * a + s * b) < eps);
+    fails += ok("a + (-a) == 0", vdist(a + (-a), vec3(0, 0, 0)) < eps);
+
+    // ---------------- quat ----------------
+    quat q0 = uq(&g);
+    fails += ok("identity quaternion rotates nothing",
+                vdist(quat_rotate(quat_identity<double>(), va), va) < eps);
+    quat qz = quat_from_axis_angle(ez, PI / 2);
+    fails += ok("axis-angle: 90deg about z maps x to y", vdist(quat_rotate(qz, ex), ey) < eps);
+    fails += ok("rotation preserves length", fabs(norm(quat_rotate(q0, va)) - norm(va)) < eps);
+    quat vq = quat(0, va.x, va.y, va.z);
+    quat back = (q0 * vq) * quat_inverse(q0);
+    fails += ok("quat_rotate matches q(0,v)q^-1",
+                vdist(quat_rotate(q0, va), vec3(back.x, back.y, back.z)) < eps);
+    quat qa = uq(&g);
+    quat qb = uq(&g);
+    quat qc = uq(&g);
+    fails += ok("quaternion product is associative", qdist((qa * qb) * qc, qa * (qb * qc)) < eps);
+    fails += ok("q * q^-1 == identity", qdist(qa * quat_inverse(qa), quat_identity<double>()) < eps);
+    quat scaled = quat(qa.w * 3.7, qa.x * 3.7, qa.y * 3.7, qa.z * 3.7);
+    fails += ok("normalize preserves the rotation",
+                vdist(quat_rotate(quat_normalize(scaled), va), quat_rotate(qa, va)) < eps);
+    vec3 omega = rv(&g) + vec3(0.3, 0.3, 0.3);
+    double t = 0.1 + next_double(&g) * 0.4;
+    quat lhs = quat_integrate(q0, omega, t);
+    quat rhs = quat_from_axis_angle(normalize(omega), norm(omega) * t) * q0;
+    fails += ok("exp-map integration == axis-angle composition", qdist(lhs, rhs) < eps);
+    vec3 tiny = vec3(1e-7, 2e-7, 5e-8);
+    quat lhs2 = quat_integrate(q0, tiny, 1e-3);
+    quat rhs2 = quat_from_axis_angle(normalize(tiny), norm(tiny) * 1e-3) * q0;
+    fails += ok("exp-map small-angle branch", qdist(lhs2, rhs2) < eps);
+    quat qZeroAxis = quat_from_axis_angle(vec3(0, 0, 0), 0.7);
+    fails += ok("axis-angle: zero axis gives the identity",
+                qdist(qZeroAxis, quat_identity<double>()) < eps);
+
+    // ---------------- mat4: algebra ----------------
+    mat4 I = mat4_identity<double>();
+    mat4 ma = random_model(&g);
+    mat4 mb = random_model(&g);
+    mat4 mc = random_model(&g);
+    fails += ok("I * A == A == A * I", mdist(I * ma, ma) < eps && mdist(ma * I, ma) < eps);
+    fails += ok("matrix product is associative", mdist((ma * mb) * mc, ma * (mb * mc)) < 1e-11);
+    fails += ok("transpose is an involution", mdist(mat4_transpose(mat4_transpose(ma)), ma) == 0);
+    fails += ok("A^-1 * A == I and A * A^-1 == I",
+                mdist(mat4_inverse(ma) * ma, I) < eps && mdist(ma * mat4_inverse(ma), I) < eps);
+    mat4 sing = mat4_scale(vec3(1, 0, 2));
+    fails += ok("a singular inverse is the zero matrix", mdist(mat4_inverse(sing), mat4()) == 0);
+    fails += ok("column-major: (row 0, column 3) is the x translation",
+                mat4_at(mat4_translate(vec3(4, 5, 6)), 0, 3) == 4 && mat4_translate(vec3(4, 5, 6)).m[12] == 4);
+
+    // ---------------- mat4: transforms ----------------
+    quat q1 = uq(&g);
+    vec3 p = rv(&g);
+    fails += ok("mat4_from_quat rotates as quat_rotate does",
+                vdist(mat4_transform_dir(mat4_from_quat(q1), p), quat_rotate(q1, p)) < eps);
+    vec3 pos = rv(&g) * 5.0;
+    fails += ok("mat4_pose: rotate, then translate",
+                vdist(mat4_transform_point(mat4_pose(pos, q1), p), quat_rotate(q1, p) + pos) < eps);
+    vec3 sc = vec3(2, 0.5, 3);
+    vec3 want = quat_rotate(q1, vec3(p.x * 2, p.y * 0.5, p.z * 3)) + pos;
+    fails += ok("mat4_pose with scale: scale in the body's axes first",
+                vdist(mat4_transform_point(mat4_pose(pos, q1, sc), p), want) < eps);
+    fails += ok("a direction ignores the translation",
+                vdist(mat4_transform_dir(mat4_translate(pos), p), p) < eps);
+    // Under non-uniform scale a tangent and its normal must stay perpendicular:
+    // the model matrix carries the tangent, the normal matrix the normal.
+    mat4 model = mat4_pose(pos, q1, vec3(4, 1, 0.25));
+    vec3 tangent = normalize(vec3(1, 1, 0));
+    vec3 normal = normalize(vec3(1, -1, 0.7));
+    tangent = normalize(cross(normal, cross(tangent, normal)));   // exactly perpendicular
+    vec3 tw = mat4_transform_dir(model, tangent);
+    vec3 nw = mat4_transform_dir(mat4_normal_matrix(model), normal);
+    vec3 nbad = mat4_transform_dir(model, normal);
+    fails += ok("the normal matrix keeps normals perpendicular under non-uniform scale",
+                fabs(dot(tw, nw)) < eps && fabs(dot(tw, nbad)) > 0.1);
+
+    // ---------------- mat4: camera ----------------
+    vec3 eye = vec3(3, -4, 2);
+    vec3 target = vec3(0.5, 1, 0.25);
+    mat4 view = mat4_look_at(eye, target, vec3(0, 0, 1));
+    fails += ok("look_at: the eye maps to the origin",
+                vdist(mat4_transform_point(view, eye), vec3(0, 0, 0)) < eps);
+    fails += ok("look_at: the target lies on -z at its distance",
+                vdist(mat4_transform_point(view, target), vec3(0, 0, -norm(target - eye))) < eps);
+    vec3 upView = mat4_transform_dir(view, vec3(0, 0, 1));
+    fails += ok("look_at: world up stays up on screen (+y, no x)",
+                fabs(upView.x) < eps && upView.y > 0);
+    mat4 top = mat4_look_at(vec3(0, 0, 5), vec3(0, 0, 0), vec3(0, 0, 1));
+    fails += ok("look_at: up parallel to the view still gives a rotation",
+                vdist(mat4_transform_point(top, vec3(0, 0, 0)), vec3(0, 0, -5)) < eps
+                && fabs(mat4_at(top, 0, 0) * mat4_at(top, 1, 1) - mat4_at(top, 0, 1) * mat4_at(top, 1, 0)) > 0.5);
+    double fovy = 1.0;
+    double aspect = 1.5;
+    mat4 proj = mat4_perspective(fovy, aspect, 0.1, 100.0);
+    double yEdge = 10.0 * tan(fovy / 2);
+    fails += ok("perspective: near -> -1, far -> +1",
+                fabs(mat4_project(proj, vec3(0, 0, -0.1)).z + 1) < 1e-9
+                && fabs(mat4_project(proj, vec3(0, 0, -100)).z - 1) < 1e-9);
+    vec3 edge = mat4_project(proj, vec3(yEdge * aspect, yEdge, -10));
+    fails += ok("perspective: the field of view's edge maps to x = y = 1",
+                fabs(edge.x - 1) < 1e-12 && fabs(edge.y - 1) < 1e-12);
+    mat4 orth = mat4_ortho(-2.0, 4.0, -1.0, 3.0, 0.5, 10.0);
+    fails += ok("ortho: the box's corners map to the clip cube's",
+                vdist(mat4_project(orth, vec3(-2, -1, -0.5)), vec3(-1, -1, -1)) < eps
+                && vdist(mat4_project(orth, vec3(4, 3, -10)), vec3(1, 1, 1)) < eps);
+
+    // ---------------- float ----------------
+    mat4f mf = as_f32(ma);
+    vec3f pf = as_f32(p);
+    vec3 pd = mat4_transform_point(ma, p);
+    vec3f got = mat4_transform_point(mf, pf);
+    fails += ok("the float instantiation agrees with double to float precision",
+                fabs(double(got.x) - pd.x) < 1e-5 && fabs(double(got.y) - pd.y) < 1e-5
+                && fabs(double(got.z) - pd.z) < 1e-5);
+
+    return fails;
+}

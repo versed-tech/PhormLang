@@ -1,0 +1,463 @@
+// geom.phorm -- vectors, quaternions and 4x4 matrices: the 3D geometry core.
+//
+// Shared by the robots physics engine (in double) and the gl3d renderer (in
+// float), and open to anything else working in 3D. It started in the robots
+// repository and moved here (Marc, 2026-12-12) so that there is one copy of the
+// math rather than one per project.
+//
+// Generic over the scalar type T (Phorm monomorphizes): `vec3`, `quat` and
+// `mat4` are double; `vec3f`, `quatf` and `mat4f` are float. `as_f32` converts
+// a double value for the renderer.
+//
+// Conventions:
+//   * right-handed world frame
+//   * quaternion = unit-norm (w, x, y, z); Hamilton product: (q1*q2) applies q2 then q1
+//   * quat_integrate takes a WORLD-frame angular velocity
+//   * mat4 is COLUMN-MAJOR, as OpenGL reads it: element (row r, column c) is
+//     m[c * 4 + r], so the translation sits in m[12], m[13], m[14]. A product
+//     a * b applies b first, then a, as for quaternions.
+//   * the projections produce OpenGL clip space: the camera looks down -z in
+//     view space and depth maps to [-1, 1]
+//   * invalid input is handled gracefully, not panicked: zero axis -> identity quat,
+//     zero-length normalize -> zero vector, singular mat4_inverse -> zero matrix
+//
+// Style: one field per declaration; every ctor sets every field.
+
+import math;
+
+// ---------------------------------------------------------------- vec3
+
+export struct<T> vec3_base {
+    T x;
+    T y;
+    T z;
+}
+
+export using vec3 = vec3_base<double>;
+export using vec3f = vec3_base<float>;
+
+export function<T> vec3_base(T x, T y, T z) -> vec3_base<T> {
+    vec3_base<T> r;
+    r.x = x;
+    r.y = y;
+    r.z = z;
+    return r;
+}
+
+export function<T> vec3_base() -> vec3_base<T> {
+    return vec3_base<T>(T(0), T(0), T(0));
+}
+
+export operator<T> + (vec3_base<T> a, vec3_base<T> b) -> vec3_base<T> {
+    return vec3_base<T>(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+export operator<T> - (vec3_base<T> a, vec3_base<T> b) -> vec3_base<T> {
+    return vec3_base<T>(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+export operator<T> - (vec3_base<T> a) -> vec3_base<T> {
+    return vec3_base<T>(-a.x, -a.y, -a.z);
+}
+
+export operator<T> * (T s, vec3_base<T> a) -> vec3_base<T> {
+    return vec3_base<T>(s * a.x, s * a.y, s * a.z);
+}
+
+export operator<T> * (vec3_base<T> a, T s) -> vec3_base<T> {
+    return vec3_base<T>(a.x * s, a.y * s, a.z * s);
+}
+
+export function<T> dot(vec3_base<T> a, vec3_base<T> b) -> T {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+export function<T> cross(vec3_base<T> a, vec3_base<T> b) -> vec3_base<T> {
+    return vec3_base<T>(a.y * b.z - a.z * b.y,
+                        a.z * b.x - a.x * b.z,
+                        a.x * b.y - a.y * b.x);
+}
+
+export function<T> norm_sq(vec3_base<T> a) -> T { return dot(a, a); }
+
+export function<T> norm(vec3_base<T> a) -> T { return sqrt(norm_sq(a)); }
+
+// Unit vector along a. Zero-length input gives the zero vector (documented, not a panic).
+export function<T> normalize(vec3_base<T> a) -> vec3_base<T> {
+    T n = norm(a);
+    if (n <= T(0)) { return vec3_base<T>(); }
+    return vec3_base<T>(a.x / n, a.y / n, a.z / n);
+}
+
+// ---------------------------------------------------------------- quat
+
+export struct<T> quat_base {
+    T w;
+    T x;
+    T y;
+    T z;
+}
+
+export using quat = quat_base<double>;
+export using quatf = quat_base<float>;
+
+export function<T> quat_base(T w, T x, T y, T z) -> quat_base<T> {
+    quat_base<T> r;
+    r.w = w;
+    r.x = x;
+    r.y = y;
+    r.z = z;
+    return r;
+}
+
+export function<T> quat_identity() -> quat_base<T> {
+    return quat_base<T>(T(1), T(0), T(0), T(0));
+}
+
+// Hamilton product: (a*b) as a rotation applies b first, then a.
+export operator<T> * (quat_base<T> a, quat_base<T> b) -> quat_base<T> {
+    return quat_base<T>(a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+                        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w);
+}
+
+// Rotate a vector by a UNIT quaternion: v' = q (0,v) q^-1, in the efficient closed form.
+export function<T> quat_rotate(quat_base<T> q, vec3_base<T> v) -> vec3_base<T> {
+    vec3_base<T> u = vec3_base<T>(q.x, q.y, q.z);
+    vec3_base<T> t = T(2) * cross(u, v);
+    return v + q.w * t + cross(u, t);
+}
+
+export function<T> quat_conjugate(quat_base<T> q) -> quat_base<T> {
+    return quat_base<T>(q.w, -q.x, -q.y, -q.z);
+}
+
+// Negation: the double cover -- q and -q are the same rotation.
+export operator<T> - (quat_base<T> q) -> quat_base<T> {
+    return quat_base<T>(-q.w, -q.x, -q.y, -q.z);
+}
+
+export function<T> quat_norm_sq(quat_base<T> q) -> T {
+    return q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+}
+
+// General inverse; for unit quaternions this equals the conjugate.
+export function<T> quat_inverse(quat_base<T> q) -> quat_base<T> {
+    T n = quat_norm_sq(q);
+    return quat_base<T>(q.w / n, -q.x / n, -q.y / n, -q.z / n);
+}
+
+export function<T> quat_normalize(quat_base<T> q) -> quat_base<T> {
+    T n = sqrt(quat_norm_sq(q));
+    if (n <= T(0)) { return quat_identity<T>(); }
+    return quat_base<T>(q.w / n, q.x / n, q.y / n, q.z / n);
+}
+
+// Quaternion for a rotation of `angle` about `axis` (normalized internally; a zero
+// axis gives the identity).
+export function<T> quat_from_axis_angle(vec3_base<T> axis, T angle) -> quat_base<T> {
+    // A zero axis must give the identity: normalize() returns the zero vector for
+    // it, and (cos(h), 0, 0, 0) is not a rotation unless angle == 0 -- multiplied
+    // into an orientation it would scale every later rotated vector by cos(h/2).
+    if (norm_sq(axis) <= T(0)) {
+        return quat_identity<T>();
+    }
+    vec3_base<T> a = normalize(axis);
+    T h = angle / T(2);
+    T s = sin(h);
+    return quat_base<T>(cos(h), a.x * s, a.y * s, a.z * s);
+}
+
+// The rotation increment dq(omega, h) of the exponential map: the quaternion of
+// a constant angular velocity `omega` over `h`. Exact for constant omega; the
+// small-angle branch is first order (error O(theta^2)).
+export function<T> quat_expmap_dq(vec3_base<T> omega, T h) -> quat_base<T> {
+    T wn = norm(omega);
+    T theta = wn * h;
+    quat_base<T> dq;
+    if (theta < T(1e-6)) {
+        // first order: dq = (1, omega*h/2); error O(theta^2), negligible at this theta
+        dq = quat_base<T>(T(1), omega.x * h / T(2), omega.y * h / T(2), omega.z * h / T(2));
+    } else {
+        // vector part must be axis * sin(theta/2) = omega * sin(theta/2) / |omega|
+        T sc = sin(theta / T(2)) / wn;
+        dq = quat_base<T>(cos(theta / T(2)), omega.x * sc, omega.y * sc, omega.z * sc);
+    }
+    return dq;
+}
+
+// Exponential-map orientation integration (MuJoCo mju_quatIntegrate / PhysX
+// integrateCore rotation): advance `q` by a constant WORLD-frame angular velocity
+// `omega` over `h`. Exact for constant omega; the small-angle branch is first order.
+export function<T> quat_integrate(quat_base<T> q, vec3_base<T> omega, T h) -> quat_base<T> {
+    return quat_normalize(quat_expmap_dq(omega, h) * q);
+}
+
+// ---------------------------------------------------------------- mat4
+
+export struct<T> mat4_base {
+    T<16> m;    // column-major: (row r, column c) is m[c * 4 + r]
+}
+
+export using mat4 = mat4_base<double>;
+export using mat4f = mat4_base<float>;
+
+// The zero matrix.
+export function<T> mat4_base() -> mat4_base<T> {
+    mat4_base<T> r;
+    for 0..16 : i { r.m[i] = T(0); }
+    return r;
+}
+
+export function<T> mat4_identity() -> mat4_base<T> {
+    mat4_base<T> r = mat4_base<T>();
+    r.m[0] = T(1);
+    r.m[5] = T(1);
+    r.m[10] = T(1);
+    r.m[15] = T(1);
+    return r;
+}
+
+// Element (row r, column c).
+export function<T> mat4_at(mat4_base<T> a, int r, int c) -> T {
+    return a.m[c * 4 + r];
+}
+
+// a * b: applies b first, then a.
+export operator<T> * (mat4_base<T> a, mat4_base<T> b) -> mat4_base<T> {
+    mat4_base<T> r;
+    for 0..4 : c {
+        for 0..4 : row {
+            T s = T(0);
+            for 0..4 : k { s = s + a.m[k * 4 + row] * b.m[c * 4 + k]; }
+            r.m[c * 4 + row] = s;
+        }
+    }
+    return r;
+}
+
+export function<T> mat4_transpose(mat4_base<T> a) -> mat4_base<T> {
+    mat4_base<T> r;
+    for 0..4 : c {
+        for 0..4 : row { r.m[c * 4 + row] = a.m[row * 4 + c]; }
+    }
+    return r;
+}
+
+// The point p (w = 1) transformed by an AFFINE matrix: the bottom row is taken
+// as (0, 0, 0, 1), so no divide. A projection goes through mat4_project instead.
+export function<T> mat4_transform_point(mat4_base<T> a, vec3_base<T> p) -> vec3_base<T> {
+    return vec3_base<T>(a.m[0] * p.x + a.m[4] * p.y + a.m[8] * p.z + a.m[12],
+                        a.m[1] * p.x + a.m[5] * p.y + a.m[9] * p.z + a.m[13],
+                        a.m[2] * p.x + a.m[6] * p.y + a.m[10] * p.z + a.m[14]);
+}
+
+// The direction d (w = 0): rotation and scale, no translation.
+export function<T> mat4_transform_dir(mat4_base<T> a, vec3_base<T> d) -> vec3_base<T> {
+    return vec3_base<T>(a.m[0] * d.x + a.m[4] * d.y + a.m[8] * d.z,
+                        a.m[1] * d.x + a.m[5] * d.y + a.m[9] * d.z,
+                        a.m[2] * d.x + a.m[6] * d.y + a.m[10] * d.z);
+}
+
+// The point p through a full 4x4 (a projection included), divided by w: clip
+// space to normalized device coordinates. w = 0 (a point on the camera plane)
+// gives the zero vector.
+export function<T> mat4_project(mat4_base<T> a, vec3_base<T> p) -> vec3_base<T> {
+    T w = a.m[3] * p.x + a.m[7] * p.y + a.m[11] * p.z + a.m[15];
+    if (w == T(0)) { return vec3_base<T>(); }
+    vec3_base<T> q = mat4_transform_point(a, p);
+    return vec3_base<T>(q.x / w, q.y / w, q.z / w);
+}
+
+export function<T> mat4_translate(vec3_base<T> t) -> mat4_base<T> {
+    mat4_base<T> r = mat4_identity<T>();
+    r.m[12] = t.x;
+    r.m[13] = t.y;
+    r.m[14] = t.z;
+    return r;
+}
+
+export function<T> mat4_scale(vec3_base<T> s) -> mat4_base<T> {
+    mat4_base<T> r = mat4_identity<T>();
+    r.m[0] = s.x;
+    r.m[5] = s.y;
+    r.m[10] = s.z;
+    return r;
+}
+
+// The rotation of a UNIT quaternion.
+export function<T> mat4_from_quat(quat_base<T> q) -> mat4_base<T> {
+    T xx = q.x * q.x;
+    T yy = q.y * q.y;
+    T zz = q.z * q.z;
+    T xy = q.x * q.y;
+    T xz = q.x * q.z;
+    T yz = q.y * q.z;
+    T wx = q.w * q.x;
+    T wy = q.w * q.y;
+    T wz = q.w * q.z;
+    mat4_base<T> r = mat4_identity<T>();
+    r.m[0] = T(1) - T(2) * (yy + zz);
+    r.m[1] = T(2) * (xy + wz);
+    r.m[2] = T(2) * (xz - wy);
+    r.m[4] = T(2) * (xy - wz);
+    r.m[5] = T(1) - T(2) * (xx + zz);
+    r.m[6] = T(2) * (yz + wx);
+    r.m[8] = T(2) * (xz + wy);
+    r.m[9] = T(2) * (yz - wx);
+    r.m[10] = T(1) - T(2) * (xx + yy);
+    return r;
+}
+
+// A body's pose as a model matrix: rotate by q, then translate to pos.
+export function<T> mat4_pose(vec3_base<T> pos, quat_base<T> q) -> mat4_base<T> {
+    mat4_base<T> r = mat4_from_quat(q);
+    r.m[12] = pos.x;
+    r.m[13] = pos.y;
+    r.m[14] = pos.z;
+    return r;
+}
+
+// The same with a scale applied first, in the body's own axes (a unit mesh
+// stretched to a box's extents).
+export function<T> mat4_pose(vec3_base<T> pos, quat_base<T> q, vec3_base<T> scale) -> mat4_base<T> {
+    return mat4_pose(pos, q) * mat4_scale(scale);
+}
+
+// The general inverse, by cofactors. A singular matrix (|det| = 0) gives the
+// zero matrix.
+export function<T> mat4_inverse(mat4_base<T> a) -> mat4_base<T> {
+    T<16> inv;
+    inv[0] = a.m[5] * a.m[10] * a.m[15] - a.m[5] * a.m[11] * a.m[14] - a.m[9] * a.m[6] * a.m[15]
+           + a.m[9] * a.m[7] * a.m[14] + a.m[13] * a.m[6] * a.m[11] - a.m[13] * a.m[7] * a.m[10];
+    inv[4] = -a.m[4] * a.m[10] * a.m[15] + a.m[4] * a.m[11] * a.m[14] + a.m[8] * a.m[6] * a.m[15]
+           - a.m[8] * a.m[7] * a.m[14] - a.m[12] * a.m[6] * a.m[11] + a.m[12] * a.m[7] * a.m[10];
+    inv[8] = a.m[4] * a.m[9] * a.m[15] - a.m[4] * a.m[11] * a.m[13] - a.m[8] * a.m[5] * a.m[15]
+           + a.m[8] * a.m[7] * a.m[13] + a.m[12] * a.m[5] * a.m[11] - a.m[12] * a.m[7] * a.m[9];
+    inv[12] = -a.m[4] * a.m[9] * a.m[14] + a.m[4] * a.m[10] * a.m[13] + a.m[8] * a.m[5] * a.m[14]
+            - a.m[8] * a.m[6] * a.m[13] - a.m[12] * a.m[5] * a.m[10] + a.m[12] * a.m[6] * a.m[9];
+    inv[1] = -a.m[1] * a.m[10] * a.m[15] + a.m[1] * a.m[11] * a.m[14] + a.m[9] * a.m[2] * a.m[15]
+           - a.m[9] * a.m[3] * a.m[14] - a.m[13] * a.m[2] * a.m[11] + a.m[13] * a.m[3] * a.m[10];
+    inv[5] = a.m[0] * a.m[10] * a.m[15] - a.m[0] * a.m[11] * a.m[14] - a.m[8] * a.m[2] * a.m[15]
+           + a.m[8] * a.m[3] * a.m[14] + a.m[12] * a.m[2] * a.m[11] - a.m[12] * a.m[3] * a.m[10];
+    inv[9] = -a.m[0] * a.m[9] * a.m[15] + a.m[0] * a.m[11] * a.m[13] + a.m[8] * a.m[1] * a.m[15]
+           - a.m[8] * a.m[3] * a.m[13] - a.m[12] * a.m[1] * a.m[11] + a.m[12] * a.m[3] * a.m[9];
+    inv[13] = a.m[0] * a.m[9] * a.m[14] - a.m[0] * a.m[10] * a.m[13] - a.m[8] * a.m[1] * a.m[14]
+            + a.m[8] * a.m[2] * a.m[13] + a.m[12] * a.m[1] * a.m[10] - a.m[12] * a.m[2] * a.m[9];
+    inv[2] = a.m[1] * a.m[6] * a.m[15] - a.m[1] * a.m[7] * a.m[14] - a.m[5] * a.m[2] * a.m[15]
+           + a.m[5] * a.m[3] * a.m[14] + a.m[13] * a.m[2] * a.m[7] - a.m[13] * a.m[3] * a.m[6];
+    inv[6] = -a.m[0] * a.m[6] * a.m[15] + a.m[0] * a.m[7] * a.m[14] + a.m[4] * a.m[2] * a.m[15]
+           - a.m[4] * a.m[3] * a.m[14] - a.m[12] * a.m[2] * a.m[7] + a.m[12] * a.m[3] * a.m[6];
+    inv[10] = a.m[0] * a.m[5] * a.m[15] - a.m[0] * a.m[7] * a.m[13] - a.m[4] * a.m[1] * a.m[15]
+            + a.m[4] * a.m[3] * a.m[13] + a.m[12] * a.m[1] * a.m[7] - a.m[12] * a.m[3] * a.m[5];
+    inv[14] = -a.m[0] * a.m[5] * a.m[14] + a.m[0] * a.m[6] * a.m[13] + a.m[4] * a.m[1] * a.m[14]
+            - a.m[4] * a.m[2] * a.m[13] - a.m[12] * a.m[1] * a.m[6] + a.m[12] * a.m[2] * a.m[5];
+    inv[3] = -a.m[1] * a.m[6] * a.m[11] + a.m[1] * a.m[7] * a.m[10] + a.m[5] * a.m[2] * a.m[11]
+           - a.m[5] * a.m[3] * a.m[10] - a.m[9] * a.m[2] * a.m[7] + a.m[9] * a.m[3] * a.m[6];
+    inv[7] = a.m[0] * a.m[6] * a.m[11] - a.m[0] * a.m[7] * a.m[10] - a.m[4] * a.m[2] * a.m[11]
+           + a.m[4] * a.m[3] * a.m[10] + a.m[8] * a.m[2] * a.m[7] - a.m[8] * a.m[3] * a.m[6];
+    inv[11] = -a.m[0] * a.m[5] * a.m[11] + a.m[0] * a.m[7] * a.m[9] + a.m[4] * a.m[1] * a.m[11]
+            - a.m[4] * a.m[3] * a.m[9] - a.m[8] * a.m[1] * a.m[7] + a.m[8] * a.m[3] * a.m[5];
+    inv[15] = a.m[0] * a.m[5] * a.m[10] - a.m[0] * a.m[6] * a.m[9] - a.m[4] * a.m[1] * a.m[10]
+            + a.m[4] * a.m[2] * a.m[9] + a.m[8] * a.m[1] * a.m[6] - a.m[8] * a.m[2] * a.m[5];
+    T det = a.m[0] * inv[0] + a.m[1] * inv[4] + a.m[2] * inv[8] + a.m[3] * inv[12];
+    mat4_base<T> r = mat4_base<T>();
+    if (det == T(0)) { return r; }
+    for 0..16 : i { r.m[i] = inv[i] / det; }
+    return r;
+}
+
+// The matrix that carries normals for model matrix `a`: the inverse transpose of
+// its upper 3x3, embedded in a mat4 (translation dropped). A normal transformed
+// by the model matrix itself tilts under non-uniform scale; this one does not.
+export function<T> mat4_normal_matrix(mat4_base<T> a) -> mat4_base<T> {
+    mat4_base<T> lin = a;
+    lin.m[3] = T(0);
+    lin.m[7] = T(0);
+    lin.m[11] = T(0);
+    lin.m[12] = T(0);
+    lin.m[13] = T(0);
+    lin.m[14] = T(0);
+    lin.m[15] = T(1);
+    return mat4_transpose(mat4_inverse(lin));
+}
+
+// The view matrix of a camera at `eye` looking at `target`, with `up` as the
+// screen's up direction. View space is right-handed with the camera looking down
+// -z. `up` parallel to the view direction has no screen up: the result is then
+// built from whichever world axis is least parallel to the view.
+export function<T> mat4_look_at(vec3_base<T> eye, vec3_base<T> target, vec3_base<T> up) -> mat4_base<T> {
+    vec3_base<T> f = normalize(target - eye);
+    vec3_base<T> s = cross(f, up);
+    if (norm_sq(s) <= T(1e-24)) {
+        T ax = f.x < T(0) ? -f.x : f.x;
+        T ay = f.y < T(0) ? -f.y : f.y;
+        T az = f.z < T(0) ? -f.z : f.z;
+        vec3_base<T> alt = vec3_base<T>(T(1), T(0), T(0));
+        if (ay <= ax && ay <= az) { alt = vec3_base<T>(T(0), T(1), T(0)); }
+        else if (az <= ax && az <= ay) { alt = vec3_base<T>(T(0), T(0), T(1)); }
+        s = cross(f, alt);
+    }
+    s = normalize(s);
+    vec3_base<T> u = cross(s, f);
+    mat4_base<T> r = mat4_identity<T>();
+    r.m[0] = s.x;
+    r.m[4] = s.y;
+    r.m[8] = s.z;
+    r.m[1] = u.x;
+    r.m[5] = u.y;
+    r.m[9] = u.z;
+    r.m[2] = -f.x;
+    r.m[6] = -f.y;
+    r.m[10] = -f.z;
+    r.m[12] = -dot(s, eye);
+    r.m[13] = -dot(u, eye);
+    r.m[14] = dot(f, eye);
+    return r;
+}
+
+// Perspective projection: vertical field of view `fovy` in radians, `aspect` =
+// width / height, near and far planes as positive distances (near > 0). Depth
+// maps near -> -1, far -> +1.
+export function<T> mat4_perspective(T fovy, T aspect, T near, T far) -> mat4_base<T> {
+    T f = T(1) / tan(fovy / T(2));
+    mat4_base<T> r = mat4_base<T>();
+    r.m[0] = f / aspect;
+    r.m[5] = f;
+    r.m[10] = (far + near) / (near - far);
+    r.m[11] = T(-1);
+    r.m[14] = T(2) * far * near / (near - far);
+    return r;
+}
+
+// Orthographic projection of the view-space box [left, right] x [bottom, top]
+// x [-near, -far] onto clip space.
+export function<T> mat4_ortho(T left, T right, T bottom, T top, T near, T far) -> mat4_base<T> {
+    mat4_base<T> r = mat4_identity<T>();
+    r.m[0] = T(2) / (right - left);
+    r.m[5] = T(2) / (top - bottom);
+    r.m[10] = T(-2) / (far - near);
+    r.m[12] = -(right + left) / (right - left);
+    r.m[13] = -(top + bottom) / (top - bottom);
+    r.m[14] = -(far + near) / (far - near);
+    return r;
+}
+
+// ---------------------------------------------------------------- to float
+//
+// The renderer works in float; a physics state in double is narrowed once, here.
+
+export function<T> as_f32(vec3_base<T> a) -> vec3f {
+    return vec3f(float(a.x), float(a.y), float(a.z));
+}
+
+export function<T> as_f32(quat_base<T> q) -> quatf {
+    return quatf(float(q.w), float(q.x), float(q.y), float(q.z));
+}
+
+export function<T> as_f32(mat4_base<T> a) -> mat4f {
+    mat4f r;
+    for 0..16 : i { r.m[i] = float(a.m[i]); }
+    return r;
+}

@@ -34,6 +34,24 @@ export function load_bindings(BindGetProc get_proc) -> bool {
     _addr =@ get_proc("glBlendEquation");
     if (_addr ==@ null) { ok = false; }
     glBlendEquation = PFNGLBLENDEQUATIONPROC(_addr);
+    _addr =@ get_proc("glDepthFunc");
+    if (_addr ==@ null) { ok = false; }
+    glDepthFunc = PFNGLDEPTHFUNCPROC(_addr);
+    _addr =@ get_proc("glDepthMask");
+    if (_addr ==@ null) { ok = false; }
+    glDepthMask = PFNGLDEPTHMASKPROC(_addr);
+    _addr =@ get_proc("glCullFace");
+    if (_addr ==@ null) { ok = false; }
+    glCullFace = PFNGLCULLFACEPROC(_addr);
+    _addr =@ get_proc("glFrontFace");
+    if (_addr ==@ null) { ok = false; }
+    glFrontFace = PFNGLFRONTFACEPROC(_addr);
+    _addr =@ get_proc("glPolygonOffset");
+    if (_addr ==@ null) { ok = false; }
+    glPolygonOffset = PFNGLPOLYGONOFFSETPROC(_addr);
+    _addr =@ get_proc("glLineWidth");
+    if (_addr ==@ null) { ok = false; }
+    glLineWidth = PFNGLLINEWIDTHPROC(_addr);
     _addr =@ get_proc("glPixelStorei");
     if (_addr ==@ null) { ok = false; }
     glPixelStorei = PFNGLPIXELSTOREIPROC(_addr);
@@ -64,6 +82,9 @@ export function load_bindings(BindGetProc get_proc) -> bool {
     _addr =@ get_proc("glDrawArraysInstanced");
     if (_addr ==@ null) { ok = false; }
     glDrawArraysInstanced = PFNGLDRAWARRAYSINSTANCEDPROC(_addr);
+    _addr =@ get_proc("glDrawElementsInstanced");
+    if (_addr ==@ null) { ok = false; }
+    glDrawElementsInstanced = PFNGLDRAWELEMENTSINSTANCEDPROC(_addr);
     _addr =@ get_proc("glCreateShader");
     if (_addr ==@ null) { ok = false; }
     glCreateShader = PFNGLCREATESHADERPROC(_addr);

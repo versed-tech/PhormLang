@@ -1262,7 +1262,7 @@ public:
     PHORM_NOINLINE void adaptOpenSlotLiteralArgs(Node& expr, ISymbol name, const AgreedSlotTypes& agreed,
                                                  ISymbol callQualifier, bool callLocalOnly,
                                                  std::vector<TypeInfo::ConstPointer>& argTypes);
-    PHORM_NOINLINE void adaptGenericLiteralArgs(Node& expr, ISymbol name,
+    PHORM_NOINLINE void adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::ConstPointer constructed,
                                                 std::vector<TypeInfo::ConstPointer>& argTypes);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprCallExplicitTypeArgs(
         Node& expr, ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes);

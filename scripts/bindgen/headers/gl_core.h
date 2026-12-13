@@ -86,6 +86,20 @@ typedef long long GLsizeiptr;
 #define GL_ZERO 0
 #define GL_FUNC_ADD 0x8006
 
+/* ---- depth, faces and polygon offset (3D: gl3d) ---- */
+#define GL_NEVER 0x0200
+#define GL_LESS 0x0201
+#define GL_EQUAL 0x0202
+#define GL_LEQUAL 0x0203
+#define GL_GREATER 0x0204
+#define GL_ALWAYS 0x0207
+#define GL_FRONT 0x0404
+#define GL_BACK 0x0405
+#define GL_FRONT_AND_BACK 0x0408
+#define GL_CW 0x0900
+#define GL_CCW 0x0901
+#define GL_POLYGON_OFFSET_FILL 0x8037
+
 /* ---- textures ---- */
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_TEXTURE0 0x84C0
@@ -151,6 +165,16 @@ typedef void (APIENTRYP PFNGLDISABLEPROC)(GLenum cap);
 typedef void (APIENTRYP PFNGLBLENDFUNCPROC)(GLenum sfactor, GLenum dfactor);
 typedef void (APIENTRYP PFNGLBLENDFUNCSEPARATEPROC)(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
 typedef void (APIENTRYP PFNGLBLENDEQUATIONPROC)(GLenum mode);
+/* Depth and face state for 3D (gl3d): which fragment wins, whether it writes
+ * depth, which winding is a front face and which faces are culled; polygon
+ * offset lifts an overlay (a wireframe, a contact patch) off the surface it
+ * lies on; the line width of debug lines. */
+typedef void (APIENTRYP PFNGLDEPTHFUNCPROC)(GLenum func);
+typedef void (APIENTRYP PFNGLDEPTHMASKPROC)(GLboolean flag);
+typedef void (APIENTRYP PFNGLCULLFACEPROC)(GLenum mode);
+typedef void (APIENTRYP PFNGLFRONTFACEPROC)(GLenum mode);
+typedef void (APIENTRYP PFNGLPOLYGONOFFSETPROC)(GLfloat factor, GLfloat units);
+typedef void (APIENTRYP PFNGLLINEWIDTHPROC)(GLfloat width);
 typedef void (APIENTRYP PFNGLPIXELSTOREIPROC)(GLenum pname, GLint param);
 typedef GLenum (APIENTRYP PFNGLGETERRORPROC)(void);
 typedef void (APIENTRYP PFNGLGETINTEGERVPROC)(GLenum pname, GLint* data);
@@ -168,6 +192,8 @@ typedef void (APIENTRYP PFNGLDRAWELEMENTSPROC)(GLenum mode, GLsizei count, GLenu
 /* Instancing (GL 3.3): one call draws a quad once per entry of a per-instance
  * buffer -- phosphor's sprite batch draws thousands of sprites in one call. */
 typedef void (APIENTRYP PFNGLDRAWARRAYSINSTANCEDPROC)(GLenum mode, GLint first, GLsizei count, GLsizei instancecount);
+/* The indexed form: one mesh (a box, a link's capsule) drawn once per instance. */
+typedef void (APIENTRYP PFNGLDRAWELEMENTSINSTANCEDPROC)(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount);
 
 /* ================= shaders ================= */
 typedef GLuint (APIENTRYP PFNGLCREATESHADERPROC)(GLenum type);
@@ -243,6 +269,12 @@ GLAPI PFNGLDISABLEPROC glad_glDisable;
 GLAPI PFNGLBLENDFUNCPROC glad_glBlendFunc;
 GLAPI PFNGLBLENDFUNCSEPARATEPROC glad_glBlendFuncSeparate;
 GLAPI PFNGLBLENDEQUATIONPROC glad_glBlendEquation;
+GLAPI PFNGLDEPTHFUNCPROC glad_glDepthFunc;
+GLAPI PFNGLDEPTHMASKPROC glad_glDepthMask;
+GLAPI PFNGLCULLFACEPROC glad_glCullFace;
+GLAPI PFNGLFRONTFACEPROC glad_glFrontFace;
+GLAPI PFNGLPOLYGONOFFSETPROC glad_glPolygonOffset;
+GLAPI PFNGLLINEWIDTHPROC glad_glLineWidth;
 GLAPI PFNGLPIXELSTOREIPROC glad_glPixelStorei;
 GLAPI PFNGLGETERRORPROC glad_glGetError;
 GLAPI PFNGLGETINTEGERVPROC glad_glGetIntegerv;
@@ -253,6 +285,7 @@ GLAPI PFNGLREADPIXELSPROC glad_glReadPixels;
 GLAPI PFNGLDRAWARRAYSPROC glad_glDrawArrays;
 GLAPI PFNGLDRAWELEMENTSPROC glad_glDrawElements;
 GLAPI PFNGLDRAWARRAYSINSTANCEDPROC glad_glDrawArraysInstanced;
+GLAPI PFNGLDRAWELEMENTSINSTANCEDPROC glad_glDrawElementsInstanced;
 GLAPI PFNGLCREATESHADERPROC glad_glCreateShader;
 GLAPI PFNGLSHADERSOURCEPROC glad_glShaderSource;
 GLAPI PFNGLCOMPILESHADERPROC glad_glCompileShader;
@@ -317,6 +350,12 @@ GLAPI PFNGLBLITFRAMEBUFFERPROC glad_glBlitFramebuffer;
 #define glBlendFunc glad_glBlendFunc
 #define glBlendFuncSeparate glad_glBlendFuncSeparate
 #define glBlendEquation glad_glBlendEquation
+#define glDepthFunc glad_glDepthFunc
+#define glDepthMask glad_glDepthMask
+#define glCullFace glad_glCullFace
+#define glFrontFace glad_glFrontFace
+#define glPolygonOffset glad_glPolygonOffset
+#define glLineWidth glad_glLineWidth
 #define glPixelStorei glad_glPixelStorei
 #define glGetError glad_glGetError
 #define glGetIntegerv glad_glGetIntegerv
@@ -327,6 +366,7 @@ GLAPI PFNGLBLITFRAMEBUFFERPROC glad_glBlitFramebuffer;
 #define glDrawArrays glad_glDrawArrays
 #define glDrawElements glad_glDrawElements
 #define glDrawArraysInstanced glad_glDrawArraysInstanced
+#define glDrawElementsInstanced glad_glDrawElementsInstanced
 #define glCreateShader glad_glCreateShader
 #define glShaderSource glad_glShaderSource
 #define glCompileShader glad_glCompileShader

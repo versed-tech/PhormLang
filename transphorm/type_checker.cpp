@@ -11262,6 +11262,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallConstructor(Node& expr) {
         else if (!argType) return nullptr;
         argTypes.push_back(argType);
     }
+    if (!structType->genericBase.empty()) adaptGenericLiteralArgs(expr, baseName, structType, argTypes);
     if (hasUnresolvedFuncArgs) {
         TypeInfo::ConstPointer failed = nullptr;
         if (checkExprCallResolveFuncArgs(expr, baseName, structType, argTypes, failed)) return failed;
@@ -11618,7 +11619,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
     if (!checkExprCallIdentifierArgs(expr, name, agreed, argTypes, hasUnresolvedFuncArgs)) return nullptr;
 
     adaptOpenSlotLiteralArgs(expr, name, agreed, callQualifier, callLocalOnly, argTypes);
-    adaptGenericLiteralArgs(expr, name, argTypes);
+    adaptGenericLiteralArgs(expr, name, nullptr, argTypes);
 
     // Handle compile-time type intrinsics via table lookup
     if (const auto* comptime = callables.comptimeIntrinsicFor(expr)) {
@@ -12061,7 +12062,7 @@ void TypeChecker::adaptOpenSlotLiteralArgs(Node& expr, ISymbol name, const Agree
 
 // checkExprCallIdentifier phase: re-check literal arguments against a generic callee's bound
 // parameter types.
-void TypeChecker::adaptGenericLiteralArgs(Node& expr, ISymbol name,
+void TypeChecker::adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::ConstPointer constructed,
                                           std::vector<TypeInfo::ConstPointer>& argTypes) {
     // Generic literal adaptation. A numeric literal arg to a generic
     // callee was checked against the abstract type-param `$0` (not a
@@ -12096,8 +12097,11 @@ void TypeChecker::adaptGenericLiteralArgs(Node& expr, ISymbol name,
         for (auto* g : callables.genericsIn(name, visibleHere())) {
             if (g->arity() != static_cast<int>(argTypes.size())) continue;
             std::unordered_map<ISymbol, TypeInfo::ConstPointer> b;
-            bool ok = true;
-            for (size_t i = 0; i < argTypes.size(); ++i) {
+            // A constructor call names the type it builds, which binds the template's
+            // parameters before any argument does: `Vf(0.5, 0.25)` with `using Vf = V<float>`
+            // is `V<float>`'s constructor, so its literals are floats, as in `V<float>(0.5, 0.25)`.
+            bool ok = !constructed || inferArgument(g->signature[0], constructed, b);
+            for (size_t i = 0; ok && i < argTypes.size(); ++i) {
                 if (isLiteralArg(*expr.call.args[i])) continue;
                 if (!argTypes[i] ||
                     !inferArgument(g->signature[i + 1], argTypes[i], b)) {
