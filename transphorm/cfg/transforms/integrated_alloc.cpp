@@ -26,6 +26,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/belady_spill.h>
 #include <transphorm/cfg/transforms/cssa_isolate.h>
+#include <transphorm/cfg/transforms/forbid_reason.h>  // the failure report names each rule
 #include <transphorm/cfg/transforms/fp_const_fold.h>  // foldPoolBroadcasts, after spilling
 #include <transphorm/cfg/transforms/live_range_split.h>  // insertOnEdge -- a phi repair that needs its own block
 #include <transphorm/cfg/transforms/recon_equiv.h>  // post-coloring reconstruction-equivalence re-check (PHORM_VERIFY)
@@ -447,13 +448,17 @@ void tracePhiAlignDecision(const InterferenceGraph& g, const ClassState& cs, VRe
 }
 
 // The registers a colour failure's forbid names, comma-separated, for its report: "forbids
-// RAX,RCX,RDX" says which rule is biting where a mask says nothing. By GPR names in both
-// classes, as the reports always printed them.
-std::string forbiddenRegNames(ColorSet forbid, uint32_t k, bool useRsp) {
+// RAX,RCX,RDX" says which rule is biting where a mask says nothing. Named in the value's own
+// file: a vector colour is the register's number, a mask colour c is k(c+1).
+std::string forbiddenRegNames(ColorSet forbid, uint32_t k, bool useRsp, RegFile file) {
     std::string names;
     (forbid & ColorSet::below(k)).forEach([&](int c) {
         if (!names.empty()) names += ",";
-        names += x64::gprName(x64::gprColorToPhys(c, useRsp));
+        switch (file) {
+            case RegFile::GPR:  names += x64::gprName(x64::gprColorToPhys(c, useRsp)); break;
+            case RegFile::XMM:  names += "xmm" + std::to_string(c); break;
+            case RegFile::MASK: names += "k" + std::to_string(c + 1); break;
+        }
     });
     return names;
 }
@@ -501,7 +506,7 @@ void IntegratedSpillColor::recordColorFailure(
             }
         const bool fUseRsp = traceCfg_ && traceCfg_->function
                              && traceCfg_->function->useRspAddressing;
-        const std::string forbidNames = forbiddenRegNames(forbid, k, fUseRsp);
+        const std::string forbidNames = forbiddenRegNames(forbid, k, fUseRsp, cs.file);
         char buf[640];
         std::snprintf(buf, sizeof(buf),
             "%s value v%d could not be assigned a register. "
@@ -1422,7 +1427,7 @@ void DomWalkColorRun::noteColorFailure(const Instruction& instr) {
     const unsigned nBlocked = static_cast<unsigned>(((occupied | forbid) & palette).count());
     // NAME the forbidden registers (forbiddenRegNames).
     const bool fUseRsp = fn && fn->useRspAddressing;
-    const std::string forbidNames = forbiddenRegNames(forbid, k, fUseRsp);
+    const std::string forbidNames = forbiddenRegNames(forbid, k, fUseRsp, cs.file);
     const char* verdict =
         nBlocked >= k
             ? "SATURATED: real pressure, the spiller should have "
@@ -1492,6 +1497,15 @@ void DomWalkColorRun::noteColorFailure(const Instruction& instr) {
         if (!whyText.empty()) whyText += " and ";
         whyText += "its defining instruction pins or refuses that operand's "
                    "register";
+    }
+    if (why & FORBID_LOW_BANK) {
+        if (!whyText.empty()) whyText += " and ";
+        whyText += "it is held below 16 (a scalar, or an op with no EVEX form at its "
+                   "width), so 16..31 are not its";
+    }
+    if (why & FORBID_RETURN_PAIR) {
+        if (!whyText.empty()) whyText += " and ";
+        whyText += "it is live while a call's pair return waits in XMM0:XMM1";
     }
     if (whyText.empty()) {
         char rb[128];

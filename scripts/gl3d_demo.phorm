@@ -1,0 +1,159 @@
+// gl3d_demo.phorm -- the 3D layer on screen: a scene of the physics primitives,
+// lit and instanced, with the debug overlays a physics viewer draws.
+//
+// Shows: an orbit camera (left drag turns, right drag pans, the wheel zooms), a
+// stack of boxes drawn in ONE instanced call, a swinging capsule pendulum, a
+// rolling sphere, a cylinder, a ground grid, contact normals drawn on top of the
+// bodies, each body's axes, and labels anchored to 3D points, with a 2D HUD on
+// top.
+//
+// Run:  phorm scripts/gl3d_demo.phorm                 (opens a window; close it to quit)
+//       phorm scripts/gl3d_demo.phorm --shot out.png  (renders one frame, saves it, exits)
+// From the repo root: the labels use the bundled scripts/fonts.
+import std;
+import math;
+import geom;
+import gl_kit;
+import gl_bindings;   // glFinish for the shot
+import gl_font;
+import gl3d;
+import image;         // Color, rgba
+import png;           // save_png
+
+const int W = 1280;
+const int H = 800;
+
+// The scene at time t (seconds), drawn into the current surface.
+function draw_scene(Window* w, Scene3D* s, Orbit* orb, Mesh3D* box, Mesh3D* ball, Mesh3D* cap,
+                    Mesh3D* cyl, Mesh3D* floor, double t) -> void {
+    Camera3D cam = orbit_camera(orb);
+    begin_3d(w, s, &cam);
+
+    // The floor the shadows fall on, a hair under the grid so its lines win the
+    // depth test.
+    draw_mesh(s, floor, mat4_pose(vec3f(0.0, 0.0, -0.002), quat_identity<float>(), vec3f(4.0, 4.0, 1.0)),
+              rgba(0x2A303BFF));
+    s.lineWidth = 1.0f;
+    grid3d(s, 4.0f, 0.5f, rgba(0x3A4150FF));
+    axes3d(s, mat4_identity<float>(), 0.6f);
+
+    // A stack of five boxes, one instanced call, each twisted a little more.
+    mat4f[] stack;
+    Color[] tints;
+    for 0..5 : i {
+        float z = 0.2f + 0.4f * float(i);
+        quatf q = quat_from_axis_angle(vec3f(0.0, 0.0, 1.0), 0.15f * float(i) + 0.1f * float(sin(t * 0.7)));
+        push(stack, mat4_pose(vec3f(-1.2, -0.6, z), q, vec3f(0.35, 0.25, 0.2)));
+        push(tints, rgba(i % 2 == 0 ? 0xD98C4AFF : 0xC7743AFF));
+    }
+    draw_meshes(s, box, stack, tints);
+
+    // A capsule pendulum hanging from a bar, swinging about x.
+    vec3f pivot = vec3f(0.6, 1.6, 2.0);
+    float swing = 0.6f * float(sin(t * 1.6));
+    quatf qs = quat_from_axis_angle(vec3f(1.0, 0.0, 0.0), swing);
+    mat4f hang = mat4_pose(pivot, qs);
+    mat4f bob = hang * mat4_translate(vec3f(0.0, 0.0, -0.8));
+    draw_mesh(s, cap, bob, rgba(0x5B8FD9FF));
+    draw_mesh(s, cyl, mat4_pose(pivot, quat_from_axis_angle(vec3f(0.0, 1.0, 0.0), float(PI / 2.0)),
+                                vec3f(0.04, 0.04, 0.6)), rgba(0x9AA3B0FF));
+    s.lineWidth = 2.0f;
+    line3d(s, pivot, mat4_transform_point(bob, vec3f(0.0, 0.0, 0.0)), rgba(0xE0E4EAFF));
+
+    // A sphere rolling on a circle: its contact point and normal on the floor.
+    float ang = float(t * 0.5);
+    vec3f centre = vec3f(1.4f * cos(ang), -1.3f + 0.6f * sin(ang), 0.3f);
+    quatf roll = quat_from_axis_angle(vec3f(-sin(ang), cos(ang), 0.0), float(t * 1.6));
+    draw_mesh(s, ball, mat4_pose(centre, roll, vec3f(0.3, 0.3, 0.3)), rgba(0x6CC48AFF));
+
+    // The overlays a viewer wants visible through bodies: contacts and frames.
+    s.onTop = true;
+    vec3f contact = vec3f(centre.x, centre.y, 0.0);
+    cross3d(s, contact, 0.06f, rgba(0xFFD24DFF));
+    arrow3d(s, contact, vec3f(0.0, 0.0, 0.5), rgba(0xFFD24DFF));
+    for 0..5 : i {
+        vec3f c = mat4_transform_point(stack[i], vec3f(0.0, 0.0, -1.0));
+        if (i == 0) { c.z = 0.0f; }
+        cross3d(s, c, 0.05f, rgba(0xFF6A6AFF));
+    }
+    axes3d(s, bob, 0.3f);
+    s.onTop = false;
+
+    Color ink = rgba(0xE8ECF2FF);
+    label3d(s, vec3f(-1.2, -0.6, 2.2), "stack: 5 boxes, 1 call", ink);
+    label3d(s, pivot, "pendulum", ink);
+    label3d(s, contact, "contact", rgba(0xFFD24DFF));
+    end_3d(w, s);
+}
+
+function main(int argc, char** argv) -> int {
+    string shot = "";
+    for 1..argc : i {
+        if (string(argv[i]) == "--shot" && i + 1 < argc) { shot = argv[i + 1]; }
+    }
+    GlResult<Window> wr = open("gl3d demo", W, H);
+    if (wr.tag == GlResult<Window>::error) {
+        print(`gl3d_demo: no window: {wr.error}`);
+        return 1;
+    }
+    Window w = move(wr.ok);
+    GlResult<Scene3D> sr = scene3d();
+    if (sr.tag == GlResult<Scene3D>::error) {
+        print(`gl3d_demo: {sr.error}`);
+        return 1;
+    }
+    Scene3D s = move(sr.ok);
+    Font labelFont = font_open("scripts/fonts/IosevkaAile-Regular.ttf", 16);
+    Font hudFont = font_open("scripts/fonts/Iosevka-Regular.ttf", 15);
+    if (!labelFont.ready || !hudFont.ready) {
+        print("gl3d_demo: the bundled fonts did not open: run it from the repo root");
+        return 1;
+    }
+    s.font =@ &labelFont;
+    // 4x multisampling: the 3D view paints the background itself, so no clear().
+    s.samples = 4;
+    s.background = rgba(0x1B1F27FF);
+    // Shadows over the bodies' part of the grid.
+    s.shadowSize = 2048;
+    s.shadowExtent = 4.0f;
+    s.shadowCentre = vec3f(0.0, 0.0, 0.8);
+
+    Mesh3D box = mesh_box();
+    Mesh3D ball = mesh_sphere(48, 24);
+    Mesh3D cap = mesh_capsule(0.18f, 0.3f, 32, 16);
+    Mesh3D cyl = mesh_cylinder(24);
+    Mesh3D floor = mesh_plane();
+    Orbit orb = Orbit(vec3f(0.0, 0.0, 0.8), 6.0f);
+
+    if (len(shot) > 0) {
+        viewport(0, 0, w.width, w.height);
+        draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, &floor, 1.3);
+        font_draw(&w, &hudFont, "gl3d demo", 12.0f, 24.0f, rgba(0xE8ECF2FF));
+        glFinish();
+        Image img = w.screenshot();
+        if (!save_png(&img, shot)) {
+            print(`gl3d_demo: could not write {shot}`);
+            return 1;
+        }
+        print(`gl3d_demo: wrote {shot}`);
+        return 0;
+    }
+
+    double t = 0.0;
+    float fpsAvg = 60.0f;
+    until (w.should_close()) {
+        w.poll();
+        float dt = w.frame_time();
+        t += double(dt);
+        if (dt > 0.0f) { fpsAvg = fpsAvg * 0.95f + (1.0f / dt) * 0.05f; }
+        orbit_update(&orb, &w);
+        viewport(0, 0, w.width, w.height);
+        draw_scene(&w, &s, &orb, &box, &ball, &cap, &cyl, &floor, t);
+        font_draw(&w, &hudFont, `gl3d demo   {int(fpsAvg)} fps   left drag: turn   right drag: pan   wheel: zoom`,
+                  12.0f, 24.0f, rgba(0xE8ECF2FF));
+        w.swap();
+        w.pace();
+    }
+    w.close();
+    return 0;
+}

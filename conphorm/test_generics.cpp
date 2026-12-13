@@ -65,6 +65,25 @@ function main() -> int { return 0; }
     REQUIRE(rt.diag.hasError("NoSuchType"));
 }
 
+// The alias names V<float>, which binds T before the literals are typed: they are floats, as
+// they are in V<float>(0.5, 0.25). They used to stay doubles and match no constructor.
+TEST_CASE("Generic - a constructor called through an alias types its literals from the alias",
+          "[generic][alias][literal]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+struct<T> V { T x; T y; }
+function<T> V(T x, T y) -> V<T> { V<T> r; r.x = x; r.y = y; return r; }
+using Vf = V<float>;
+function main() -> int {
+    Vf a = Vf(0.5, 0.25);
+    V<float> b = V<float>(0.5, 0.25);
+    return int((a.x + a.y + b.x + b.y) * 4.0f);
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 6);
+}
+
 TEST_CASE("Generic - global string-field dtor linked under lazy import", "[generic][lazy-ir]") {
     Runtime rt;
     auto result = rt.run(R"(

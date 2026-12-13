@@ -32,6 +32,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/pipeline.h>    // memDestAluFor: the folder's own table, not a copy
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgAfterPhis
+#include <transphorm/cfg/transforms/forbid_reason.h>   // FORBID_LOW_BANK: which values are held below 16
 #include <transphorm/cfg/transforms/live_range_split.h>  // insertOnEdge (critical-edge coupling code)
 #include <transphorm/cfg/transforms/loop_invariance.h>   // loopEntryPred (step 3.7)
 #include <transphorm/cfg/transforms/recon_equiv.h>
@@ -3163,45 +3164,39 @@ std::optional<bool> BeladyRun::setUp() {
         CFG_PASS_TIME("Belady::A5.crossLost");
         crossLost = crossingLostColours(cfg, am, fn, allGprColours, *liveness, regional, k_gpr_);
     }
-    // A 32-register vector file: the values held below 16 lose 16..31 (D7), from the answer the
-    // colourer forbids them by. Always, unlike the crossing clobbers' kill switch: a value that
-    // does not fit is one the colourer cannot seat.
+    // The vector colours each value loses are the ones the colourer forbids it, taken from the
+    // builder the colourer is staged from: D7's 16..31 for a value held below 16, an #asm
+    // block's pins, and XMM0:XMM1 while a call's pair return waits there. A copy of some of
+    // those rules here once left out the pair return, and the set-fit seated fifteen scalars
+    // on sixteen registers the colourer gave fourteen. Always, unlike the crossing clobbers'
+    // kill switch: a value that does not fit is one the colourer cannot seat.
     allXmmColours = ColorSet::below(k_xmm_);
-    if (k_xmm_ > x64::NUM_XMM_REGS && fn) {
-        const ColorSet upper = allXmmColours - ColorSet::below(x64::NUM_XMM_REGS);
-        VRegList below16;
-        for (auto& blk : cfg.blocks) {
-            if (!blk->reachable) continue;
-            for (const Instruction& I : blk->irBlock->instructions) {
-                below16.clear();
-                InstrAccess::vecValuesBelow16(I, *fn, below16);
-                for (VReg v : below16) {
-                    crossLost[v] |= upper;
-                    xmmBelow16 = true;
-                    xmmBelow16Values.insert(v);
-                }
+    uint32_t xmmMinSeats = k_xmm_;   // the fewest colours any vector value may take
+    if (fn) {
+        CFG_PASS_TIME("Belady::A5.xmmLost");
+        VRegToU32 why;
+        const VRegToColors xmmForbid = computeForbiddenXmmColors(cfg, am, why);
+        for (size_t n = 0; n < xmmForbid.size(); ++n) {
+            const ColorSet lost = xmmForbid[n] & allXmmColours;
+            if (lost.empty()) continue;
+            const VReg v = fn->regOf(VRegId{static_cast<uint32_t>(n)});
+            crossLost[v] |= lost;
+            xmmMinSeats = std::min(xmmMinSeats, static_cast<uint32_t>((allXmmColours - lost).count()));
+            if (n < why.size() && (why[n] & FORBID_LOW_BANK)) {
+                xmmBelow16 = true;
+                xmmBelow16Values.insert(v);
             }
         }
-        // An #asm block's vector pins, lost to every vector value crossing it, as the GPR pins
-        // are above. Below v4 a block pinning the whole file sends its crossers to memory by its
-        // own rule; here a block pinning xmm0..15 leaves a value held below 16 no register at all.
-        forEachAsmBlock(cfg, [&](CFGBlock& blk, size_t i, const AsmBlockPayload& pl) {
-            const ColorSet pins = x64::vecColorsOf(pl.pinned()) & allXmmColours;
-            if (pins.empty()) return;
-            forEachLiveAcross(*liveness, regional, &blk, i, [&](VReg v) {
-                if (!x64::isVirtualReg(v) || !InstrAccess::isXmmVirtual(v, fn)) return;
-                crossLost[v] |= pins;
-            });
-        });
     }
     { CFG_PASS_TIME("Belady::A6.operandForbid"); operandForbidSeats = operandForbidSeatsOf(cfg, fn, k_xmm_); }
 
     const LowPressureScan lowScan = [&] {
         CFG_PASS_TIME("Belady::A7.lowScan");
-        // With values held below 16, "low" is judged against the 16 they share: the scan has
-        // no per-value budget, and a peak of 17 of them has no colouring however many
-        // registers the rest could use.
-        const uint32_t kScanXmm = xmmBelow16 ? static_cast<uint32_t>(x64::NUM_XMM_REGS) : k_xmm_;
+        // With vector values that lose colours, "low" is judged against the fewest any of them
+        // may take: the scan has no per-value budget, and when the peak is at most every value's
+        // own count, any set of residents has a colouring (each may take at least that many).
+        // Values held below 16 alone make it the 16 they share.
+        const uint32_t kScanXmm = xmmMinSeats;
         return scanLowPressure(cfg, fn, liveness.get(), regional, k_gpr_, kScanXmm, k_mask_,
                                calleeBudget, acrossCallGpr);
     }();

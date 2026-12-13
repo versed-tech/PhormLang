@@ -68,6 +68,18 @@ export const int GL_ONE_MINUS_SRC_ALPHA = 0x0303;
 export const int GL_ONE = 1;
 export const int GL_ZERO = 0;
 export const int GL_FUNC_ADD = 0x8006;
+export const int GL_NEVER = 0x0200;
+export const int GL_LESS = 0x0201;
+export const int GL_EQUAL = 0x0202;
+export const int GL_LEQUAL = 0x0203;
+export const int GL_GREATER = 0x0204;
+export const int GL_ALWAYS = 0x0207;
+export const int GL_FRONT = 0x0404;
+export const int GL_BACK = 0x0405;
+export const int GL_FRONT_AND_BACK = 0x0408;
+export const int GL_CW = 0x0900;
+export const int GL_CCW = 0x0901;
+export const int GL_POLYGON_OFFSET_FILL = 0x8037;
 export const int GL_TEXTURE_2D = 0x0DE1;
 export const int GL_TEXTURE0 = 0x84C0;
 export const int GL_TEXTURE1 = 0x84C1;
@@ -101,11 +113,20 @@ export const int GL_RENDERBUFFER = 0x8D41;
 export const int GL_COLOR_ATTACHMENT0 = 0x8CE0;
 export const int GL_DEPTH_ATTACHMENT = 0x8D00;
 export const int GL_DEPTH_COMPONENT24 = 0x81A6;
+export const int GL_DEPTH_COMPONENT = 0x1902;
+export const int GL_TEXTURE_COMPARE_MODE = 0x884C;
+export const int GL_TEXTURE_COMPARE_FUNC = 0x884D;
+export const int GL_COMPARE_REF_TO_TEXTURE = 0x884E;
+export const int GL_CLAMP_TO_BORDER = 0x812D;
+export const int GL_TEXTURE_BORDER_COLOR = 0x1004;
+export const int GL_NONE = 0;
 export const int GL_READ_FRAMEBUFFER = 0x8CA8;
 export const int GL_DRAW_FRAMEBUFFER = 0x8CA9;
 export const int GL_DEPTH24_STENCIL8 = 0x88F0;
 export const int GL_DEPTH_STENCIL_ATTACHMENT = 0x821A;
 export const int GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+export const int GL_MAX_SAMPLES = 0x8D57;
+export const int GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6;
 export const int GL_NO_ERROR = 0;
 export const int GL_VENDOR = 0x1F00;
 export const int GL_RENDERER = 0x1F01;
@@ -116,12 +137,15 @@ export const int GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
 // ---- primitives ----
 // ---- scalar types ----
 // ---- capabilities and blending ----
+// ---- depth, faces and polygon offset (3D: gl3d) ----
 // ---- textures ----
 // ---- buffers ----
 // ---- shaders ----
 // ---- framebuffers (render textures) ----
+// shadow maps (gl3d): a depth texture sampled with a depth comparison
 // The X11 window draws into its own framebuffer and blits it to the window at swap:
 // Mesa resizes a window surface only at the next swap, an FBO the moment it is asked.
+// multisampling (gl3d's MSAA target): the sample limit, and which framebuffer is bound
 // ---- strings and errors ----
 // ================= frame and state =================
 export using PFNGLCLEARPROC = function_ptr(GLbitfield) -> void;
@@ -133,6 +157,16 @@ export using PFNGLDISABLEPROC = function_ptr(GLenum) -> void;
 export using PFNGLBLENDFUNCPROC = function_ptr(GLenum, GLenum) -> void;
 export using PFNGLBLENDFUNCSEPARATEPROC = function_ptr(GLenum, GLenum, GLenum, GLenum) -> void;
 export using PFNGLBLENDEQUATIONPROC = function_ptr(GLenum) -> void;
+// Depth and face state for 3D (gl3d): which fragment wins, whether it writes
+// depth, which winding is a front face and which faces are culled; polygon
+// offset lifts an overlay (a wireframe, a contact patch) off the surface it
+// lies on; the line width of debug lines.
+export using PFNGLDEPTHFUNCPROC = function_ptr(GLenum) -> void;
+export using PFNGLDEPTHMASKPROC = function_ptr(GLboolean) -> void;
+export using PFNGLCULLFACEPROC = function_ptr(GLenum) -> void;
+export using PFNGLFRONTFACEPROC = function_ptr(GLenum) -> void;
+export using PFNGLPOLYGONOFFSETPROC = function_ptr(GLfloat, GLfloat) -> void;
+export using PFNGLLINEWIDTHPROC = function_ptr(GLfloat) -> void;
 export using PFNGLPIXELSTOREIPROC = function_ptr(GLenum, GLint) -> void;
 export using PFNGLGETERRORPROC = function_ptr() -> GLenum;
 export using PFNGLGETINTEGERVPROC = function_ptr(GLenum, GLint*) -> void;
@@ -149,6 +183,8 @@ export using PFNGLDRAWELEMENTSPROC = function_ptr(GLenum, GLsizei, GLenum, u8*) 
 // Instancing (GL 3.3): one call draws a quad once per entry of a per-instance
 // buffer -- phosphor's sprite batch draws thousands of sprites in one call.
 export using PFNGLDRAWARRAYSINSTANCEDPROC = function_ptr(GLenum, GLint, GLsizei, GLsizei) -> void;
+// The indexed form: one mesh (a box, a link's capsule) drawn once per instance.
+export using PFNGLDRAWELEMENTSINSTANCEDPROC = function_ptr(GLenum, GLsizei, GLenum, u8*, GLsizei) -> void;
 // ================= shaders =================
 export using PFNGLCREATESHADERPROC = function_ptr(GLenum) -> GLuint;
 export using PFNGLSHADERSOURCEPROC = function_ptr(GLuint, GLsizei, GLchar**, GLint*) -> void;
@@ -194,6 +230,9 @@ export using PFNGLBINDTEXTUREPROC = function_ptr(GLenum, GLuint) -> void;
 export using PFNGLTEXIMAGE2DPROC = function_ptr(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, u8*) -> void;
 export using PFNGLTEXSUBIMAGE2DPROC = function_ptr(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, u8*) -> void;
 export using PFNGLTEXPARAMETERIPROC = function_ptr(GLenum, GLenum, GLint) -> void;
+export using PFNGLTEXPARAMETERFVPROC = function_ptr(GLenum, GLenum, GLfloat*) -> void;
+export using PFNGLDRAWBUFFERPROC = function_ptr(GLenum) -> void;
+export using PFNGLREADBUFFERPROC = function_ptr(GLenum) -> void;
 export using PFNGLDELETETEXTURESPROC = function_ptr(GLsizei, GLuint*) -> void;
 export using PFNGLACTIVETEXTUREPROC = function_ptr(GLenum) -> void;
 export using PFNGLGENERATEMIPMAPPROC = function_ptr(GLenum) -> void;
@@ -206,6 +245,7 @@ export using PFNGLDELETEFRAMEBUFFERSPROC = function_ptr(GLsizei, GLuint*) -> voi
 export using PFNGLGENRENDERBUFFERSPROC = function_ptr(GLsizei, GLuint*) -> void;
 export using PFNGLBINDRENDERBUFFERPROC = function_ptr(GLenum, GLuint) -> void;
 export using PFNGLRENDERBUFFERSTORAGEPROC = function_ptr(GLenum, GLenum, GLsizei, GLsizei) -> void;
+export using PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC = function_ptr(GLenum, GLsizei, GLenum, GLsizei, GLsizei) -> void;
 export using PFNGLFRAMEBUFFERRENDERBUFFERPROC = function_ptr(GLenum, GLenum, GLenum, GLuint) -> void;
 export using PFNGLDELETERENDERBUFFERSPROC = function_ptr(GLsizei, GLuint*) -> void;
 export using PFNGLBLITFRAMEBUFFERPROC = function_ptr(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) -> void;
@@ -220,6 +260,12 @@ export PFNGLDISABLEPROC glDisable = null;
 export PFNGLBLENDFUNCPROC glBlendFunc = null;
 export PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate = null;
 export PFNGLBLENDEQUATIONPROC glBlendEquation = null;
+export PFNGLDEPTHFUNCPROC glDepthFunc = null;
+export PFNGLDEPTHMASKPROC glDepthMask = null;
+export PFNGLCULLFACEPROC glCullFace = null;
+export PFNGLFRONTFACEPROC glFrontFace = null;
+export PFNGLPOLYGONOFFSETPROC glPolygonOffset = null;
+export PFNGLLINEWIDTHPROC glLineWidth = null;
 export PFNGLPIXELSTOREIPROC glPixelStorei = null;
 export PFNGLGETERRORPROC glGetError = null;
 export PFNGLGETINTEGERVPROC glGetIntegerv = null;
@@ -230,6 +276,7 @@ export PFNGLREADPIXELSPROC glReadPixels = null;
 export PFNGLDRAWARRAYSPROC glDrawArrays = null;
 export PFNGLDRAWELEMENTSPROC glDrawElements = null;
 export PFNGLDRAWARRAYSINSTANCEDPROC glDrawArraysInstanced = null;
+export PFNGLDRAWELEMENTSINSTANCEDPROC glDrawElementsInstanced = null;
 export PFNGLCREATESHADERPROC glCreateShader = null;
 export PFNGLSHADERSOURCEPROC glShaderSource = null;
 export PFNGLCOMPILESHADERPROC glCompileShader = null;
@@ -269,6 +316,9 @@ export PFNGLBINDTEXTUREPROC glBindTexture = null;
 export PFNGLTEXIMAGE2DPROC glTexImage2D = null;
 export PFNGLTEXSUBIMAGE2DPROC glTexSubImage2D = null;
 export PFNGLTEXPARAMETERIPROC glTexParameteri = null;
+export PFNGLTEXPARAMETERFVPROC glTexParameterfv = null;
+export PFNGLDRAWBUFFERPROC glDrawBuffer = null;
+export PFNGLREADBUFFERPROC glReadBuffer = null;
 export PFNGLDELETETEXTURESPROC glDeleteTextures = null;
 export PFNGLACTIVETEXTUREPROC glActiveTexture = null;
 export PFNGLGENERATEMIPMAPPROC glGenerateMipmap = null;
@@ -280,6 +330,7 @@ export PFNGLDELETEFRAMEBUFFERSPROC glDeleteFramebuffers = null;
 export PFNGLGENRENDERBUFFERSPROC glGenRenderbuffers = null;
 export PFNGLBINDRENDERBUFFERPROC glBindRenderbuffer = null;
 export PFNGLRENDERBUFFERSTORAGEPROC glRenderbufferStorage = null;
+export PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC glRenderbufferStorageMultisample = null;
 export PFNGLFRAMEBUFFERRENDERBUFFERPROC glFramebufferRenderbuffer = null;
 export PFNGLDELETERENDERBUFFERSPROC glDeleteRenderbuffers = null;
 export PFNGLBLITFRAMEBUFFERPROC glBlitFramebuffer = null;

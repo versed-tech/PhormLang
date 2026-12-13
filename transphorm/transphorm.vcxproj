@@ -572,6 +572,7 @@
     <ClInclude Include="cfg\transforms\slot_color.h" />
     <ClInclude Include="cfg\transforms\fp_const_fold.h" />
     <ClInclude Include="cfg\transforms\fp_contract.h" />
+    <ClInclude Include="cfg\transforms\forbid_reason.h" />
     <ClInclude Include="cfg\transforms\integrated_alloc.h" />
     <ClInclude Include="cfg\transforms\coalesce.h" />
     <ClInclude Include="cfg\transforms\prune_dead_phis.h" />

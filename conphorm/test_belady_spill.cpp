@@ -1245,3 +1245,108 @@ TEST_CASE("SpilledPhiLower: threaded spilled phis compute the right layout",
     // content column 400 - 144 = 256 wide.
     CHECK(result.value() == 556);
 }
+
+// robots' P6 push probe, reduced (cut by cut, the failure checked after each). Two 3x3
+// Cramer solves leave their matrix, right-hand side and solutions live across interpolated
+// prints, and the destructor of `w` keeps the right leg's solution alive past them. Each
+// `{double}` is a `to_string` whose string may come back in XMM0:XMM1 under SysV, so the
+// colourer forbids xmm0/xmm1 to every double crossing it, on top of D7's 16..31: fourteen
+// seats. The spiller read D7 and the #asm pins from its own copy of the vector rules, which
+// left out the pair return, so it budgeted sixteen, and at -O2 the colourer found fifteen
+// values for fourteen registers ("register allocation failed"). It now reads the colourer's
+// own forbid map. The matrix is zero, so the solutions are NaN; the test is that it compiles.
+TEST_CASE("BeladySpill: doubles live across a pair-return call are budgeted fourteen seats",
+          "[regalloc][spill][exec][regression]") {
+    auto result = Runtime().run(R"(
+        import string;
+        struct V3 { double x; double y; double z; }
+        struct Motion { V3<24> omega; V3<24> velOrigin; V3<24> velCom; V3<24> alpha; V3<24> aOrigin; V3<24> aCom; }
+        struct State { double<80> qvel; }
+        struct World { State st; }
+        destructor World { print(`{this.st.qvel[11]}`); }
+        function probe(const bool drivesOff, const double torsoZ, const bool negSign) -> void {
+            World w;
+            Motion mo;
+            double<9> JL;
+            double<9> JR;
+            for 0..6 : jj {
+                const i64 j = 6 + jj;
+                const i64 leg = jj < 3 ? 0 : 1;
+                const i64 foot = leg == 0 ? 3 : 6;
+                const i64 col = jj % 3;
+                if (leg == 0) {
+                    JL[0 * 3 + col] = mo.velCom[foot].x;
+                    JL[1 * 3 + col] = mo.velCom[foot].z;
+                    JL[2 * 3 + col] = mo.omega[foot].y;
+                } else {
+                    JR[0 * 3 + col] = mo.velCom[foot].x;
+                    JR[1 * 3 + col] = mo.velCom[foot].z;
+                    JR[2 * 3 + col] = mo.omega[foot].y;
+                }
+            }
+            const double dvx = 0.3;
+            const double sg = negSign ? -1 : 1;
+            double<3> bL;
+            double<3> bR;
+            bL[0] = sg * mo.velCom[3].x * dvx;
+            bL[1] = sg * mo.velCom[3].z * dvx;
+            bL[2] = sg * mo.omega[3].y * dvx;
+            bR[0] = sg * mo.velCom[6].x * dvx;
+            bR[1] = sg * mo.velCom[6].z * dvx;
+            bR[2] = sg * mo.omega[6].y * dvx;
+            double<3> xL;
+            double<3> xR;
+            {
+                const double det = JL[0] * (JL[4] * JL[8] - JL[5] * JL[7])
+                                 - JL[1] * (JL[3] * JL[8] - JL[5] * JL[6])
+                                 + JL[2] * (JL[3] * JL[7] - JL[4] * JL[6]);
+                xL[0] = (bL[0] * (JL[4] * JL[8] - JL[5] * JL[7])
+                         - JL[1] * (bL[1] * JL[8] - JL[5] * bL[2])
+                         + JL[2] * (bL[1] * JL[7] - JL[4] * bL[2])) / det;
+                xL[1] = (JL[0] * (bL[1] * JL[8] - JL[5] * bL[2])
+                         - bL[0] * (JL[3] * JL[8] - JL[5] * JL[6])
+                         + JL[2] * (JL[3] * bL[2] - bL[1] * JL[6])) / det;
+                xL[2] = (JL[0] * (JL[4] * bL[2] - bL[1] * JL[7])
+                         - JL[1] * (JL[3] * bL[2] - bL[1] * JL[6])
+                         + bL[0] * (JL[3] * JL[7] - JL[4] * JL[6])) / det;
+            }
+            {
+                const double det = JR[0] * (JR[4] * JR[8] - JR[5] * JR[7])
+                                 - JR[1] * (JR[3] * JR[8] - JR[5] * JR[6])
+                                 + JR[2] * (JR[3] * JR[7] - JR[4] * JR[6]);
+                xR[0] = (bR[0] * (JR[4] * JR[8] - JR[5] * JR[7])
+                         - JR[1] * (bR[1] * JR[8] - JR[5] * bR[2])
+                         + JR[2] * (bR[1] * JR[7] - JR[4] * bR[2])) / det;
+                xR[1] = (JR[0] * (bR[1] * JR[8] - JR[5] * bR[2])
+                         - bR[0] * (JR[3] * JR[8] - JR[5] * JR[6])
+                         + JR[2] * (JR[3] * bR[2] - bR[1] * JR[6])) / det;
+                xR[2] = (JR[0] * (JR[4] * bR[2] - bR[1] * JR[7])
+                         - JR[1] * (JR[3] * bR[2] - bR[1] * JR[6])
+                         + bR[0] * (JR[3] * JR[7] - JR[4] * JR[6])) / det;
+            }
+            {
+                print(`JL=({JL[0]},{JL[1]},{JL[2]};{JL[3]},{JL[4]},{JL[5]};{JL[6]},{JL[7]},{JL[8]})`);
+                print(`bL=({bL[0]},{bL[1]},{bL[2]})`);
+                print(`xLcramer=({xL[0]},{xL[1]},{xL[2]})`);
+                print(`residCramer=({JL[0] * xL[0] + JL[1] * xL[1] + JL[2] * xL[2] - bL[0]},`
+                      + `{JL[3] * xL[0] + JL[4] * xL[1] + JL[5] * xL[2] - bL[1]},`
+                      + `{JL[6] * xL[0] + JL[7] * xL[1] + JL[8] * xL[2] - bL[2]})`);
+            }
+            for 0..80 : i { w.st.qvel[i] = 0; }
+            w.st.qvel[0] = dvx;
+            w.st.qvel[6] = xL[0];
+            w.st.qvel[7] = xL[1];
+            w.st.qvel[8] = xL[2];
+            w.st.qvel[9] = xR[0];
+            w.st.qvel[10] = xR[1];
+            w.st.qvel[11] = xR[2];
+        }
+        function main() -> int {
+            const double torsoZ = 0.9;
+            probe(false, torsoZ, false);
+            return 7;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 7);
+}
