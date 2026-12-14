@@ -44,13 +44,19 @@ function _load_connect(string host, int port, const string trust, int timeout_ms
     _LoadConn c;
     c.timeout_ms = timeout_ms;
     Socket s = connect(host, port);
-    if (s.tag == Socket::error) { return c; }
+    if (s.tag == Socket::error) {
+        print(`[httpload] connect to {port} failed: {s.error}`);
+        return c;
+    }
     set_linger_zero(s);
     if (timeout_ms > 0) { set_recv_timeout(s, timeout_ms); }
     c.sock = s;
     if (!empty(trust)) {
         TlsResult<TlsConnection> t = tls_connect_on_trusting(s, TLS_NAME, trust);
-        if (t.tag != TlsResult<TlsConnection>::ok) { return c; }   // the socket is closed
+        if (t.tag != TlsResult<TlsConnection>::ok) {   // the socket is closed
+            print(`[httpload] TLS handshake with {port} failed: {t.error}`);
+            return c;
+        }
         c.tls =@ tls_box(move(t.ok));
     }
     c.open = true;
@@ -189,7 +195,7 @@ export function wait_for_server(string host, int port, int max_ms) -> bool {
 // fresh connection (which measures accept/connect as much as the handler).
 export function http_load(string host, int port, string path, int total,
                           int concurrency, int keepalive, int timeout_ms) -> LoadResult {
-    return _http_load(host, port, path, total, concurrency, keepalive, timeout_ms, string(""));
+    return _http_load(host, port, path, total, concurrency, keepalive, timeout_ms, "");
 }
 
 // The same over HTTPS: every connection a TLS session to a server presenting `trust` (a PEM

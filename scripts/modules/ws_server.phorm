@@ -595,7 +595,9 @@ export actor ws_connection(int clientSock, WsHandler handler,
             append(parser.buf, begin(buf), sr.Bytes);
         } else {
             // wss: io_select read ciphertext. What it completes goes to the parser; a record
-            // not all here yet gives nothing, and the loop waits again.
+            // not all here yet gives nothing, and the loop waits again. Nothing can be waiting
+            // inside the session at the handoff (OpenSSL reads ahead): a client sends no frame
+            // before our 101 (RFC 6455 section 4.1), so the upgrade request was all there was.
             TlsRead plain = tls_feed(conn.tls, begin(buf), sr.Bytes);
             if (plain.tag != TlsRead::bytes) { break; }
             if (len(plain.bytes) == 0) { continue; }

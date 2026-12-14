@@ -252,6 +252,7 @@ function TlsServer(TlsServer&& s) -> TlsServer {
     extern function SSL_CTX_new(void* method) -> void* as _SSL_CTX_new;
     extern function SSL_CTX_free(void* ctx) -> void as _SSL_CTX_free;
     extern function SSL_new(void* ctx) -> void* as _SSL_new;
+    extern function SSL_set_read_ahead(void* ssl, int yes) -> void as _SSL_set_read_ahead;
     // Certificate verification. OpenSSL defaults to SSL_VERIFY_NONE and loads
     // no trust store, so without these four the handshake completes against a
     // self-signed, expired or wrong-host certificate (all three are ACCEPTED).
@@ -925,12 +926,26 @@ const i16 _TLS_POLLIN = 1;
 const i16 _TLS_POLLOUT = 4;
 
 // Until `fd` is readable (`forRead`) or writable, or `timeoutMs` passes (negative: no limit).
-// poll's answer: > 0 ready, 0 the time passed, < 0 failed. A plain poll: inside an actor it holds
-// the worker thread for the wait, as a blocking socket would. A wait with no limit can still be
-// ended: `io_cancel` shuts the socket down, which makes it readable at once. A signal the program
+// Answers as poll does: > 0 ready, 0 the time passed, < 0 failed.
+//
+// INSIDE AN ACTOR A READ WAIT PARKS THE ACTOR (the runtime's readiness wait), freeing its worker.
+// A plain poll held the worker for the wait: an actor server's HTTPS connections could then wait
+// on only as many sockets at once as it had workers -- on beast 920k req/s at 32 connections, as
+// at 8, where plain HTTP scaled to 1.85M (2026-12-14). A write wait (OpenSSL's WANT_WRITE: the
+// socket's send buffer full) still polls, the runtime parking only on readable.
+//
+// Outside an actor, and for a write: a plain poll. A wait with no limit can still be ended:
+// `io_cancel` shuts the socket down, which makes it readable at once. A signal the program
 // handles interrupts poll (EINTR; it is never restarted) and is not an answer, so the wait goes
 // on -- from the start of `timeoutMs`, which a stream of signals could only lengthen.
 function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> int {
+    if (forRead) {
+        const int n = _io_park_wait(_io_park_prepare(fd), timeoutMs);   // the token is the fd here
+        if (n != IO_PARK_NOT_AN_ACTOR) {
+            if (n >= 0) { return 1; }
+            return n == IO_PARK_TIMEOUT ? 0 : n;
+        }
+    }
     _TlsPollFd p;
     p.fd = fd;
     p.events = forRead ? _TLS_POLLIN : _TLS_POLLOUT;
@@ -976,10 +991,21 @@ function _tls_retry(TlsConnection* conn, int rc) -> bool {
     return false;
 }
 
+// A session on `ctx`, READING AHEAD: without it OpenSSL reads each record in two syscalls, its
+// 5-byte header and then its body, and a request-response loop pays a whole extra read() per
+// message -- on beast an HTTPS request's server CPU rose 1.09 us over HTTP's for the Phorm thread
+// server, against rustls' 0.34 (2026-12-14). With it one read takes whatever has arrived, and
+// SSL_read serves what is left over from its buffer.
+function _tls_ssl_new(void* ctx) -> void* {
+    void* ssl = _SSL_new(ctx);
+    _SSL_set_read_ahead(ssl, 1);
+    return ssl;
+}
+
 function _tls_openssl_new(Socket sock) -> TlsConnection {
     TlsConnection conn = TlsConnection();
     conn.socket = sock;
-    conn.ctx.ssl =@ _SSL_new(conn.cred.ssl_ctx);
+    conn.ctx.ssl =@ _tls_ssl_new(conn.cred.ssl_ctx);
     return move(conn);
 }
 
@@ -1075,7 +1101,7 @@ function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem)
         }
     }
     conn.socket = sock;
-    conn.ctx.ssl =@ _SSL_new(conn.cred.ssl_ctx);
+    conn.ctx.ssl =@ _tls_ssl_new(conn.cred.ssl_ctx);
     // Chain verification alone does not check WHO the certificate is for:
     // set1_host makes a valid certificate for another name a handshake
     // failure. The SSL_ctrl call is SNI -- without it a virtual-hosted server
@@ -1112,7 +1138,7 @@ function _tls_server_load(const TlsServerFiles* files) -> TlsResult<TlsServer> {
 function _tls_accept_on(TlsServer* server, Socket sock) -> TlsResult<TlsConnection> {
     TlsConnection conn;   // no context of its own: its SSL references the server's
     conn.socket = sock;
-    conn.ctx.ssl =@ _SSL_new(server.ssl_ctx);
+    conn.ctx.ssl =@ _tls_ssl_new(server.ssl_ctx);
     _SSL_set_fd(conn.ctx.ssl, sock.handle);
     int rc = _SSL_accept(conn.ctx.ssl);
     while (rc != 1 && _tls_retry(&conn, rc)) { rc = _SSL_accept(conn.ctx.ssl); }
