@@ -854,6 +854,23 @@ TEST_CASE("explicit type arguments choose among a module's generic overloads", "
     CHECK(result.value() == 0);
 }
 
+// A call with explicit type arguments binds its arguments as any other call does. The
+// specialization was committed unchecked, so a fixed buffer reached a T* parameter: no
+// buffer-to-pointer conversion exists, the argument lowered to a null pointer, and the
+// callee's first store faulted at address 0 (store<double>(buf, ...) with double<48> buf).
+TEST_CASE("explicit type arguments do not bind a buffer to a pointer parameter", "[generics][typecheck]") {
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        function<T> store(T* buf, i64 b, T v) -> void { buf[b] = v; }
+        function main() -> int {
+            double<8> cfrc;
+            store<double>(cfrc, 1, 2.0);
+            return 0;
+        }
+    )");
+    REQUIRE(rt.diag.hasError("Argument type mismatch: expected 'double*' but got 'double<8>'"));
+}
+
 // The overloads must be ONE module's for the arguments to choose: two modules' generics of
 // one name, called unqualified with explicit arguments, are still ambiguous.
 TEST_CASE("explicit type arguments do not choose between two modules' generics", "[generics][module]") {
