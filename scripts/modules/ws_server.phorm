@@ -34,6 +34,7 @@ import pmd;
 import websocket;
 import server_sockets;   // release_client_socket: the web server's table, which this socket is in
 import thread;           // SpinLock / SpinGuard for the live connections' table
+import tls;              // wss: the TLS session the upgrade handed over with the socket
 
 // =============================================================================
 // WsConn — handle passed to user callbacks
@@ -56,11 +57,24 @@ export struct WsConn {
     // WsOutbound mailbox handlers) should compress before framing.
     // Captured at upgrade time and held for the connection's lifetime.
     bool pmd_active;
+    // wss: the TLS session over the socket, owned by the connection actor; null for ws.
+    TlsConnection* tls;
 };
 
 function WsConn() -> WsConn {
     WsConn result;
     return result;
+}
+
+// A whole frame onto the connection: the socket, or its TLS session (wss). Every write is the
+// connection actor's -- its callbacks run on its fiber and other actors' frames come through its
+// mailbox -- so one session is never written from two places at once.
+function _ws_write(WsConn* conn, const u8* bytes, size_t n) -> void {
+    if (conn.tls ==@ null) {
+        io_write_all(Socket::handle(conn.clientSock), bytes, n);
+        return;
+    }
+    tls_write_bytes(conn.tls, bytes, n);
 }
 
 // =============================================================================
@@ -168,12 +182,12 @@ export function ws_send_text(WsConn* conn, string msg) -> void {
     // bytes — wrap them as a u8[] for the (byte-typed) frame pipeline.
     u8[] frame = ws_encode_data_frame(conn.pmd_active, 0x1,
                                       Array<u8>(data(msg), len(msg)));
-    io_write_all(Socket::handle(conn.clientSock), begin(frame), len(frame));
+    _ws_write(conn, begin(frame), len(frame));
 }
 
 export function ws_send_binary(WsConn* conn, u8[] msg) -> void {
     u8[] frame = ws_encode_data_frame(conn.pmd_active, 0x2, msg);
-    io_write_all(Socket::handle(conn.clientSock), begin(frame), len(frame));
+    _ws_write(conn, begin(frame), len(frame));
 }
 
 // Shared encoder used by both the inline-callback senders and the
@@ -199,7 +213,7 @@ export function ws_encode_data_frame(bool pmd_active, u8 opcode, u8[] payload) -
 
 export function ws_close(WsConn* conn, u16 code, string reason) -> void {
     u8[] frame = ws_build_close(code, reason, 0);
-    io_write_all(Socket::handle(conn.clientSock), begin(frame), len(frame));
+    _ws_write(conn, begin(frame), len(frame));
 }
 
 // =============================================================================
@@ -429,14 +443,16 @@ export function ws_pmd_negotiate(string client_extensions, bool server_enabled) 
 // this module both because spawn() of an imported-module actor
 // needs the actor TypeInfo on the importer side and because the spawn-arg layout
 // is an internal detail of ws_connection.
-export function ws_handoff(int clientSock, WsHandler handler, WsConfig cfg, bool pmd_active) -> void {
+// `tls`: wss's session (tls_box'd), whose ownership comes with the socket's; null for ws.
+export function ws_handoff(int clientSock, WsHandler handler, WsConfig cfg, bool pmd_active,
+                           TlsConnection* tls) -> void {
     // 64 KB, not the 16 KB default: the connection's own frame is about 7 KB (the 4 KB read
     // buffer and the parser), and on top of it run the user's callbacks, zlib for
     // permessage-deflate and the TLS library for wss -- foreign frames the compile-time stack
     // analysis cannot measure. With the default, the analysis already counted 8.2 KB along one
     // path before any of those. A stack is memory per open connection, so not the 128 KB the
     // HTTP connection takes for its middleware chain.
-    spawn<64>(ws_connection, clientSock, clone(handler), cfg.idle_ping_ms, cfg.pong_timeout_ms, pmd_active);
+    spawn<64>(ws_connection, clientSock, clone(handler), cfg.idle_ping_ms, cfg.pong_timeout_ms, pmd_active, tls);
 }
 
 // =============================================================================
@@ -463,7 +479,7 @@ export function ws_handoff(int clientSock, WsHandler handler, WsConfig cfg, bool
 // io_write_all.
 export actor ws_connection(int clientSock, WsHandler handler,
                             int idle_ping_ms, int pong_timeout_ms,
-                            bool pmd_active) receives WsOutbound {
+                            bool pmd_active, TlsConnection* tls) receives WsOutbound {
     Socket client = Socket::handle(clientSock);
     WsParser parser = WsParser();
     // Stash the negotiated PMD state on the parser (so the recv path
@@ -475,6 +491,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
     WsConn conn;
     conn.clientSock = clientSock;
     conn.pmd_active = pmd_active;
+    conn.tls =@ tls;
     conn.data = handler.Callbacks.data;
     // Capture our own handle so callbacks (running inline on this
     // fiber) can hand it off to other actors for broadcast targeting.
@@ -505,7 +522,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
         if (rt == -2) {
             // Pong watchdog expired — the client never answered our Ping.
             u8[] out = ws_build_close(1011, "", 0);
-            io_write_all(client, begin(out), len(out));
+            _ws_write(&conn, begin(out), len(out));
             _ws_emit(&handler, &conn, WsEvent::Error("no pong within pong_timeout_ms"));
             finished = true;
             continue;
@@ -514,7 +531,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
             // Idle deadline — send a Ping (empty payload, FIN=1) and arm
             // the pong watchdog.
             u8[] ping = ws_build_frame(0x9, Array<u8>(), 0);
-            io_write_all(client, begin(ping), len(ping));
+            _ws_write(&conn, begin(ping), len(ping));
             ws_keepalive_pinged(&ka);
             continue;
         }
@@ -547,15 +564,15 @@ export actor ws_connection(int clientSock, WsHandler handler,
             case WsOutbound::Text:
                 u8[] ftext = ws_encode_data_frame(pmd_active, 0x1,
                                                   Array<u8>(data(cmd.Text), len(cmd.Text)));
-                io_write_all(client, begin(ftext), len(ftext));
+                _ws_write(&conn, begin(ftext), len(ftext));
             case WsOutbound::Binary:
                 u8[] fbin = ws_encode_data_frame(pmd_active, 0x2, cmd.Binary);
-                io_write_all(client, begin(fbin), len(fbin));
+                _ws_write(&conn, begin(fbin), len(fbin));
             case WsOutbound::Close:
                 // One Close only: a shutdown's (ws_close_all) after one already sent is dropped.
                 if (close_sent) { continue; }
                 u8[] fclose = ws_build_close(cmd.Close.code, cmd.Close.reason, 0);
-                io_write_all(client, begin(fclose), len(fclose));
+                _ws_write(&conn, begin(fclose), len(fclose));
                 close_sent = true;
                 // Nothing more is sent on it: a shutdown's wait (ws_close_all) is over for it.
                 _ws_untrack(conn.actor_ref);
@@ -577,7 +594,16 @@ export actor ws_connection(int clientSock, WsHandler handler,
         // (any frame is proof-of-life — ws_keepalive_on_rx does both).
         ws_keepalive_on_rx(&ka);
 
-        append(parser.buf, begin(buf), sr.Bytes);
+        if (conn.tls ==@ null) {
+            append(parser.buf, begin(buf), sr.Bytes);
+        } else {
+            // wss: io_select read ciphertext. What it completes goes to the parser; a record
+            // not all here yet gives nothing, and the loop waits again.
+            TlsRead plain = tls_feed(conn.tls, begin(buf), size_t(sr.Bytes));
+            if (plain.tag != TlsRead::bytes) { break; }
+            if (len(plain.bytes) == 0) { continue; }
+            append(parser.buf, u8*(data(plain.bytes)), len(plain.bytes));
+        }
 
         bool inner = true;
         while (inner && !finished) {
@@ -586,12 +612,12 @@ export actor ws_connection(int clientSock, WsHandler handler,
                 inner = false;
             } else if (pr.tag == ParseResult::Violation) {
                 u8[] out = ws_build_close(pr.Violation.code, "", 0);
-                io_write_all(client, begin(out), len(out));
+                _ws_write(&conn, begin(out), len(out));
                 _ws_emit(&handler, &conn, WsEvent::Error("protocol violation"));
                 finished = true;
             } else {
                 // ParseResult::Frame — handle control opcodes inline.
-                if (pr.Frame.opcode == 0x8) {
+                if (pr.Frame.opcode == WS_OP_CLOSE) {
                     // Client Close — validate per RFC 6455 §5.5.1 / §7.4
                     // and respond. The control-frame size cap (≤125) was
                     // already checked by the parser, so we only police
@@ -644,36 +670,36 @@ export actor ws_connection(int clientSock, WsHandler handler,
                         }
                     }
                     // The reply to a Close of ours is not answered (close_sent above).
-                    if (!close_sent) { io_write_all(client, begin(out), len(out)); }
+                    if (!close_sent) { _ws_write(&conn, begin(out), len(out)); }
                     _ws_emit(&handler, &conn, WsEvent::Close(info));
                     finished = true;
-                } else if (pr.Frame.opcode == 0x9) {
+                } else if (pr.Frame.opcode == WS_OP_PING) {
                     // Ping → auto-Pong with the same payload (RFC 6455 §5.5.3).
-                    u8[] out = ws_build_frame(0xA, pr.Frame.payload, 0);
-                    io_write_all(client, begin(out), len(out));
+                    u8[] out = ws_build_frame(WS_OP_PONG, pr.Frame.payload, 0);
+                    _ws_write(&conn, begin(out), len(out));
                     _ws_emit(&handler, &conn, WsEvent::Ping(pr.Frame.payload));
-                } else if (pr.Frame.opcode == 0xA) {
+                } else if (pr.Frame.opcode == WS_OP_PONG) {
                     // Pong (either a reply to our auto-ping or a peer-
                     // initiated heartbeat). The auto-ping watchdog state
                     // already cleared `awaiting_pong` above on any inbound
                     // frame; here we just surface it to the user callback.
                     _ws_emit(&handler, &conn, WsEvent::Pong(pr.Frame.payload));
-                } else if (pr.Frame.opcode == 0x1 || pr.Frame.opcode == 0x2 ||
-                           pr.Frame.opcode == 0x0) {
-                    // Data path: Text (0x1), Binary (0x2), or Continuation
-                    // (0x0). Reassemble across fragments per RFC 6455 §5.4.
-                    bool is_continuation = (pr.Frame.opcode == 0x0);
+                } else if (pr.Frame.opcode == WS_OP_TEXT || pr.Frame.opcode == WS_OP_BINARY ||
+                           pr.Frame.opcode == WS_OP_CONTINUATION) {
+                    // Data path: Text, Binary, or Continuation. Reassemble across fragments per
+                    // RFC 6455 §5.4.
+                    bool is_continuation = (pr.Frame.opcode == WS_OP_CONTINUATION);
 
                     // Validity gate before mutating parser state.
                     if (is_continuation && !parser.in_message) {
                         // Continuation without an open message → 1002.
                         u8[] out = ws_build_close(1002, "", 0);
-                        io_write_all(client, begin(out), len(out));
+                        _ws_write(&conn, begin(out), len(out));
                         finished = true;
                     } else if (!is_continuation && parser.in_message) {
                         // Starting a new data frame mid-fragmentation → 1002.
                         u8[] out = ws_build_close(1002, "", 0);
-                        io_write_all(client, begin(out), len(out));
+                        _ws_write(&conn, begin(out), len(out));
                         finished = true;
                     } else {
                         // First fragment? Capture the message opcode and
@@ -697,7 +723,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
                         append(parser.message_payload, begin(pr.Frame.payload), len(pr.Frame.payload));
                         if (len(parser.message_payload) > parser.max_message_bytes) {
                             u8[] out = ws_build_close(1009, "", 0);
-                            io_write_all(client, begin(out), len(out));
+                            _ws_write(&conn, begin(out), len(out));
                             _ws_emit(&handler, &conn, WsEvent::Error("message too big"));
                             finished = true;
                         } else if (pr.Frame.fin) {
@@ -712,7 +738,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
                                 auto inflated = pmd_inflate(parser.message_payload);
                                 if (inflated.tag == PmdResult<u8[]>::error) {
                                     u8[] out = ws_build_close(1007, "", 0);
-                                    io_write_all(client, begin(out), len(out));
+                                    _ws_write(&conn, begin(out), len(out));
                                     _ws_emit(&handler, &conn, WsEvent::Error("deflate decode error"));
                                     finished = true;
                                 } else if (mop == 0x1) {
@@ -722,7 +748,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
                                     string txt = string(begin(inflated.ok), len(inflated.ok));
                                     if (!utf8_valid(txt)) {
                                         u8[] out = ws_build_close(1007, "", 0);
-                                        io_write_all(client, begin(out), len(out));
+                                        _ws_write(&conn, begin(out), len(out));
                                         _ws_emit(&handler, &conn, WsEvent::Error("invalid utf8"));
                                         finished = true;
                                     } else {
@@ -737,7 +763,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
                                 // sequence (good prefix, missing tail).
                                 if (mop == 0x1 && parser.utf8.state != 0) {
                                     u8[] out = ws_build_close(1007, "", 0);
-                                    io_write_all(client, begin(out), len(out));
+                                    _ws_write(&conn, begin(out), len(out));
                                     _ws_emit(&handler, &conn, WsEvent::Error("truncated utf8"));
                                     finished = true;
                                 } else if (mop == 0x1) {
@@ -762,8 +788,13 @@ export actor ws_connection(int clientSock, WsHandler handler,
     }
     _ws_untrack(conn.actor_ref);
     // The web server's shutdown may have closed it (taking it out of the table): then its handle is
-    // not ours to close again, and may already be another socket's (server_sockets).
-    if (!release_client_socket(clientSock)) { return; }
+    // not ours to close again, and may already be another socket's (server_sockets) -- nothing may
+    // be written to it, the TLS session's end included.
+    if (!release_client_socket(clientSock)) {
+        tls_free(conn.tls, false);
+        return;
+    }
+    tls_free(conn.tls, true);
     shutdown_socket(client, 1);
     socket_trace("by-ws-connection", clientSock);
     close_socket(client);

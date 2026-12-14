@@ -17,12 +17,74 @@
 
 import std;
 import thread;
+import tls;
 
 export struct LoadResult {
     int    ok;           // responses that arrived with a 200 status
     int    attempted;
     double elapsed_ms;
 };
+
+// One load connection: a socket, or a TLS session over one (HTTPS). Every read and write of the
+// generator goes through it, so plain and HTTPS runs share the request loop.
+struct _LoadConn {
+    Socket sock;
+    TlsConnection* tls;
+    bool open;
+    int timeout_ms;
+};
+
+// The certificate's name, which the TLS client checks: the benchmark's servers present the test
+// certificate for localhost (scripts/testdata/tls) wherever they listen.
+const string TLS_NAME = "localhost";
+
+// A connection to `host:port`; HTTPS when `trust` (the servers' certificate, a PEM file) is not
+// empty. `open` false when it failed.
+function _load_connect(string host, int port, const string trust, int timeout_ms) -> _LoadConn {
+    _LoadConn c;
+    c.timeout_ms = timeout_ms;
+    Socket s = connect(host, port);
+    if (s.tag == Socket::error) { return c; }
+    set_linger_zero(s);
+    if (timeout_ms > 0) { set_recv_timeout(s, timeout_ms); }
+    c.sock = s;
+    if (!empty(trust)) {
+        TlsResult<TlsConnection> t = tls_connect_on_trusting(s, TLS_NAME, trust);
+        if (t.tag != TlsResult<TlsConnection>::ok) { return c; }   // the socket is closed
+        c.tls =@ tls_box(move(t.ok));
+    }
+    c.open = true;
+    return c;
+}
+
+function _load_write(_LoadConn* c, const char* src, size_t n) -> void {
+    if (c.tls ==@ null) {
+        io_write_all(c.sock, src, n);
+        return;
+    }
+    tls_write_bytes(c.tls, u8*(src), n);
+}
+
+// Some bytes into buf[0..cap); 0 at the end of the stream, on an error or a timeout.
+function _load_read(_LoadConn* c, u8* buf, size_t cap) -> size_t {
+    if (c.tls ==@ null) {
+        SocketRW rd = io_read(c.sock, buf, cap);
+        return rd.tag == SocketRW::bytes && rd.bytes > 0 ? size_t(rd.bytes) : 0;
+    }
+    TlsRead r = tls_read_tmo(c.tls, c.timeout_ms);
+    if (r.tag != TlsRead::bytes || len(r.bytes) == 0) { return 0; }
+    const size_t n = len(r.bytes) < cap ? len(r.bytes) : cap;
+    memcpy(buf, u8*(data(r.bytes)), n);
+    return n;
+}
+
+function _load_close(_LoadConn* c) -> void {
+    if (!c.open) { return; }
+    tls_free(c.tls, true);
+    c.tls =@ null;
+    close_socket(c.sock);
+    c.open = false;
+}
 
 // Read one full HTTP response: headers, then Content-Length bytes of body.
 // Returns true when the status line carries 200. Servers under comparison
@@ -36,13 +98,20 @@ export struct LoadResult {
 // for such a server instead of stalling.
 export function read_response_ex(Socket sock, u8* buf, size_t buf_size,
                                  bool* reusable) -> bool {
+    _LoadConn c;
+    c.sock = sock;
+    c.open = true;
+    return _read_response(&c, buf, buf_size, reusable);
+}
+
+function _read_response(_LoadConn* c, u8* buf, size_t buf_size, bool* reusable) -> bool {
     reusable = true;
     size_t total = 0;
 
     while (true) {
-        SocketRW rd = io_read(sock, buf +@ total, buf_size - total);
-        if (rd.tag == SocketRW::error || rd.bytes <= 0) { reusable = false; return false; }
-        total += rd.bytes;
+        const size_t got = _load_read(c, buf +@ total, buf_size - total);
+        if (got == 0) { reusable = false; return false; }
+        total += got;
 
         string_view raw = string_view(buf, total);
 
@@ -84,9 +153,9 @@ export function read_response_ex(Socket sock, u8* buf, size_t buf_size,
 
         size_t body_start = hdr_end + 4;
         while (total - body_start < cl) {
-            SocketRW rd2 = io_read(sock, buf +@ total, buf_size - total);
-            if (rd2.tag == SocketRW::error || rd2.bytes <= 0) { break; }
-            total += rd2.bytes;
+            const size_t more = _load_read(c, buf +@ total, buf_size - total);
+            if (more == 0) { break; }
+            total += more;
         }
         break;
     }
@@ -123,6 +192,20 @@ export function wait_for_server(string host, int port, int max_ms) -> bool {
 // fresh connection (which measures accept/connect as much as the handler).
 export function http_load(string host, int port, string path, int total,
                           int concurrency, int keepalive, int timeout_ms) -> LoadResult {
+    return _http_load(host, port, path, total, concurrency, keepalive, timeout_ms, string(""));
+}
+
+// The same over HTTPS: every connection a TLS session to a server presenting `trust` (a PEM
+// file: the test certificate, scripts/testdata/tls/localhost.crt.pem); an empty `trust` is plain
+// HTTP, http_load. With keep-alive the handshake is paid once per connection, as a browser or a
+// client library pays it.
+export function http_load_tls(string host, int port, string path, int total,
+                              int concurrency, int keepalive, int timeout_ms, const string trust) -> LoadResult {
+    return _http_load(host, port, path, total, concurrency, keepalive, timeout_ms, trust);
+}
+
+function _http_load(string host, int port, string path, int total,
+                    int concurrency, int keepalive, int timeout_ms, const string trust) -> LoadResult {
     LoadResult res;
     res.attempted = total;
 
@@ -162,16 +245,14 @@ export function http_load(string host, int port, string path, int total,
         int ok = 0;
 
         if (use_ka) {
-            Socket sock = connect(host, port);
-            if (sock.tag == Socket::error) { return; }
-            set_linger_zero(sock);
-            if (timeout_ms > 0) { set_recv_timeout(sock, timeout_ms); }
+            _LoadConn conn = _load_connect(host, port, trust, timeout_ms);
+            if (!conn.open) { return; }
             int last = my_count - 1;
             for 0..my_count : i {
-                if (i < last) { io_write_all(sock, ka_ptr, ka_len); }
-                else { io_write_all(sock, close_ptr, close_len); }
+                if (i < last) { _load_write(&conn, ka_ptr, ka_len); }
+                else { _load_write(&conn, close_ptr, close_len); }
                 bool reusable = true;
-                if (read_response_ex(sock, bp, 16384, &reusable)) { ++ok; }
+                if (_read_response(&conn, bp, 16384, &reusable)) { ++ok; }
                 else { reusable = false; }
                 // A close-only server (Flask/Werkzeug answers every request
                 // with Connection: close) would otherwise get the next request
@@ -179,23 +260,20 @@ export function http_load(string host, int port, string path, int total,
                 // the recv timeout -- a stall that reads as a hang rather than
                 // as "this server does not do keep-alive".
                 if (!reusable && i < last) {
-                    close_socket(sock);
-                    sock = connect(host, port);
-                    if (sock.tag == Socket::error) { break; }
-                    set_linger_zero(sock);
-                    if (timeout_ms > 0) { set_recv_timeout(sock, timeout_ms); }
+                    _load_close(&conn);
+                    conn = _load_connect(host, port, trust, timeout_ms);
+                    if (!conn.open) { break; }
                 }
             }
-            close_socket(sock);
+            _load_close(&conn);
         } else {
             for 0..my_count : i {
-                Socket sock = connect(host, port);
-                if (sock.tag == Socket::handle) {
-                    set_linger_zero(sock);
-                    if (timeout_ms > 0) { set_recv_timeout(sock, timeout_ms); }
-                    io_write_all(sock, close_ptr, close_len);
-                    if (read_response(sock, bp, 16384)) { ++ok; }
-                    close_socket(sock);
+                _LoadConn conn = _load_connect(host, port, trust, timeout_ms);
+                if (conn.open) {
+                    _load_write(&conn, close_ptr, close_len);
+                    bool reusable = true;
+                    if (_read_response(&conn, bp, 16384, &reusable)) { ++ok; }
+                    _load_close(&conn);
                 }
             }
         }

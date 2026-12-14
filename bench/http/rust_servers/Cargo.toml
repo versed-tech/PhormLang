@@ -27,6 +27,11 @@ path = "src/route_bench.rs"
 # (A framework-parity row against server_demo's routing + middleware would be a
 # separate entry -- axum or actix-web -- not this one.)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "macros"] }
+# HTTPS for the comparison's TLS table: rustls with its default crypto (aws-lc-rs), blocking for
+# rust_std_server and through tokio-rustls for rust_tokio_server. tls.rs loads the certificate
+# both use.
+rustls = "0.23"
+tokio-rustls = "0.26"
 
 # A fair opponent. The Phorm side is measured at -O2 with a real optimizer
 # behind it, so the Rust side gets LTO and a single codegen unit rather than

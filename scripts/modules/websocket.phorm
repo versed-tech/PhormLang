@@ -368,6 +368,14 @@ function _ws_unmask(u8[]* payload, u32 mask) -> void {
     }
 }
 
+// The frame opcodes RFC 6455 §5.2 defines; every other value is reserved.
+export const u8 WS_OP_CONTINUATION = 0x0;
+export const u8 WS_OP_TEXT = 0x1;
+export const u8 WS_OP_BINARY = 0x2;
+export const u8 WS_OP_CLOSE = 0x8;
+export const u8 WS_OP_PING = 0x9;
+export const u8 WS_OP_PONG = 0xA;
+
 // True for control opcodes (0x8 Close, 0x9 Ping, 0xA Pong). Non-control
 // data opcodes are 0x0 (Continuation), 0x1 (Text), 0x2 (Binary).
 function _ws_is_control(u8 opcode) -> bool {

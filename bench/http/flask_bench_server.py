@@ -40,7 +40,12 @@ if __name__ == "__main__":
     import uvicorn
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9091
     workers = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    # A third argument, a directory: HTTPS with the certificate there (scripts/testdata/tls).
+    tls_dir = sys.argv[3] if len(sys.argv) > 3 else None
+    tls = {"ssl_certfile": tls_dir + "/localhost.crt.pem",
+           "ssl_keyfile": tls_dir + "/localhost.key.pem"} if tls_dir else {}
     # An import string, not the object: uvicorn's worker processes import the app themselves.
     uvicorn.run("flask_bench_server:app", interface="wsgi", host="127.0.0.1", port=port,
                 workers=workers, log_level="error", access_log=False,
-                server_header=False, date_header=False)   # the other stacks send neither
+                server_header=False, date_header=False,   # the other stacks send neither
+                **tls)

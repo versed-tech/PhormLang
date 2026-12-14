@@ -8,19 +8,21 @@
 // this row is about the runtime. Framework parity against server_demo's routing
 // + middleware would be a separate entry.
 //
-// Usage: rust_tokio_server [port] [worker_threads]
+// Usage: rust_tokio_server [port] [worker_threads] [tls-dir]
+// With `tls-dir`, HTTPS with the certificate there (tls.rs), through tokio-rustls.
 
 #[path = "routes.rs"]
 mod routes;
+#[path = "tls.rs"]
+mod tls;
 
 use routes::{handle_request, header_end, Request, BUF_LEN, QUIT_REPLY};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 // The request handling is routes.rs's, the same steps as the Phorm server's; only the I/O awaits.
-async fn handle(mut stream: TcpStream) -> bool {
-    let _ = stream.set_nodelay(true);
-
+// Over the socket or a TLS stream on it.
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> bool {
     let mut buf = [0u8; BUF_LEN];
     let mut total = 0usize;
 
@@ -77,6 +79,10 @@ fn main() {
         .filter(|n| *n > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8));
 
+    let acceptor = std::env::args()
+        .nth(3)
+        .map(|dir| tokio_rustls::TlsAcceptor::from(tls::server_config(&dir)));
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_io()
@@ -92,8 +98,17 @@ fn main() {
         loop {
             match listener.accept().await {
                 Ok((s, _)) => {
+                    let _ = s.set_nodelay(true);
+                    let acceptor = acceptor.clone();
                     tokio::spawn(async move {
-                        if handle(s).await {
+                        let quit = match acceptor {
+                            None => handle(s).await,
+                            Some(a) => match a.accept(s).await {
+                                Ok(t) => handle(t).await,
+                                Err(_) => false,
+                            },
+                        };
+                        if quit {
                             std::process::exit(0);
                         }
                     });

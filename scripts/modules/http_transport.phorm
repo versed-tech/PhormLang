@@ -35,12 +35,15 @@ export using<T> TransportResult = Result<string, T>;
 // the socket is attached to it while it is in use, so a request ends a read in flight (see
 // io's IoCancel). Connect and the TLS handshake are not interruptible -- the socket exists only
 // once they return -- but a cancel issued meanwhile is seen at the next check.
+// `trust_pem`: a certificate (PEM file) a TLS connection trusts beside the system's -- a server
+// with its own, as the tests' localhost one (tls_connect_trusting). Empty: the system's alone.
 export struct Transport {
     int sock;
     bool open;
     bool use_tls;
     TlsConnection tls_conn;
     IoCancel* cancel;
+    string trust_pem;
 };
 
 function _transport_socket(Transport* t) -> Socket {
@@ -98,7 +101,7 @@ function _transport_connect(Transport* t, const ProxyRoute* via, const string ho
         return TransportResult<bool>::error(`connect failed: {s.error}`);
     }
     if (use_tls) {
-        TlsResult<TlsConnection> tr = tls_connect_on(s.ok, host);
+        TlsResult<TlsConnection> tr = tls_connect_on_trusting(s.ok, host, t.trust_pem);
         if (tr.tag == TlsResult<TlsConnection>::error) {
             return TransportResult<bool>::error(`tls_connect failed: {tr.error}`);
         }

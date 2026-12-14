@@ -17,20 +17,50 @@
 //   0 = actors  (async I/O + scheduler)      <-> rust_tokio_server
 //   1 = threads (blocking, one per connection) <-> rust_std_server
 //
-// Usage: phorm_min_server.phorm [port] [mode] [workers-unused]
-// PHORM_WORKERS sizes the actor pool in mode 0.
+// Usage: phorm_min_server.phorm [port] [mode] [tls-dir]
+// PHORM_WORKERS sizes the actor pool in mode 0. `tls-dir`, when given, serves HTTPS with the
+// certificate there (scripts/testdata/tls's files: localhost.crt.pem / .key.pem, localhost.pfx).
 // =============================================================================
 
 import std;
 import thread;
 import args;
+import tls;
 import http_min_routes;   // the request handling, shared with the request-path probe (routes.rs's twin)
+
+// Some request bytes into bp[total..cap): the socket's, or the TLS session's plaintext. 0 at
+// the end of the stream (or a record that would not fit, which no request here sends).
+function read_some(Socket sock, TlsConnection* tc, u8* bp, size_t total, size_t cap) -> size_t {
+    if (tc ==@ null) {
+        SocketRW rd = io_read(sock, bp +@ total, cap - total);
+        return rd.tag == SocketRW::bytes && rd.bytes > 0 ? size_t(rd.bytes) : 0;
+    }
+    TlsRead r = tls_read_tmo(tc, 0);
+    if (r.tag != TlsRead::bytes || len(r.bytes) == 0 || len(r.bytes) > cap - total) { return 0; }
+    memcpy(bp +@ total, u8*(data(r.bytes)), len(r.bytes));
+    return len(r.bytes);
+}
+
+function write_all(Socket sock, TlsConnection* tc, const string s) -> void {
+    if (tc ==@ null) {
+        io_write_all(sock, data(s), len(s));
+        return;
+    }
+    tls_write_bytes(tc, u8*(data(s)), len(s));
+}
 
 // One connection, request loop. Shared by both modes so the only difference
 // between them is how the connection is carried, not how HTTP is handled.
-// Returns true if the peer asked the server to quit.
-function serve_conn(int clientSock, bool* shutdown) -> bool {
+// Returns true if the peer asked the server to quit. `tls`: the server's credential when it
+// serves HTTPS, else null.
+function serve_conn(int clientSock, bool* shutdown, TlsServer* tls) -> bool {
     Socket sock = Socket::handle(clientSock);
+    TlsConnection* tc = null;
+    if (tls !=@ null) {
+        TlsResult<TlsConnection> made = tls_accept(tls, sock);
+        if (made.tag != TlsResult<TlsConnection>::ok) { return false; }   // the socket is closed
+        tc =@ tls_box(move(made.ok));
+    }
     u8<8192> buf;
     u8* bp = begin(buf);
     size_t total = 0;
@@ -45,20 +75,20 @@ function serve_conn(int clientSock, bool* shutdown) -> bool {
                 if (hdr_end != NPOS) { break; }
             }
             if (total >= 8192) { break; }
-            SocketRW rd = io_read(sock, bp +@ total, 8192 - total);
-            if (rd.tag != SocketRW::bytes || rd.bytes <= 0) { break; }
-            total += rd.bytes;
+            const size_t got = read_some(sock, tc, bp, total, 8192);
+            if (got == 0) { break; }
+            total += got;
         }
         if (hdr_end == NPOS) { break; }
 
         Handled h = handle_request(string_view(bp, total), hdr_end);
         if (h.bad) { break; }
         if (h.quit) {
-            io_write_all(sock, data(QUIT_REPLY), len(QUIT_REPLY));
+            write_all(sock, tc, QUIT_REPLY);
             quit = true;
             break;
         }
-        io_write_all(sock, data(h.reply), len(h.reply));
+        write_all(sock, tc, h.reply);
 
         // Drop the consumed request, keeping any pipelined remainder.
         size_t left = total - h.consumed;
@@ -68,38 +98,41 @@ function serve_conn(int clientSock, bool* shutdown) -> bool {
         if (!h.keep) { break; }
     }
 
+    tls_free(tc, true);   // the session ends while the socket is still this connection's
     close_socket(sock);
     return quit;
 }
 
 // --- mode 0: actors ---
 
-actor _conn(int clientSock, bool* shutdown) {
-    if (serve_conn(clientSock, shutdown)) { *shutdown = true; }
+actor _conn(int clientSock, bool* shutdown, TlsServer* tls) {
+    if (serve_conn(clientSock, shutdown, tls)) { *shutdown = true; }
 }
 
-actor _acceptor(int listenSock, bool* shutdown) {
+actor _acceptor(int listenSock, bool* shutdown, TlsServer* tls) {
     while (!*shutdown) {
         Socket client = accept(Socket::handle(listenSock));
         if (*shutdown) { break; }
         if (client.tag == Socket::handle) {
-            spawn<64>(_conn, client.handle, shutdown);
+            // 128 KB with TLS: a handshake overflows a 64 KB fiber.
+            if (tls ==@ null) { spawn<64>(_conn, client.handle, shutdown, tls); }
+            else { spawn<128>(_conn, client.handle, shutdown, tls); }
         }
     }
 }
 
-function run_actor_server(int port, bool* shutdown) -> void {
+function run_actor_server(int port, bool* shutdown, TlsServer* tls) -> void {
     Socket ls = listen(port);
     if (ls.tag == Socket::error) { print(`listen failed: {ls.error}`); return; }
     print(`listening on {port} (actors)`);
-    actor<_acceptor>* acc = spawn(_acceptor, ls.handle, shutdown);
+    actor<_acceptor>* acc = spawn(_acceptor, ls.handle, shutdown, tls);
     wait_for_actor(acc, 30000);
     close_socket(ls);
 }
 
 // --- mode 1: one OS thread per connection, blocking ---
 
-function run_thread_server(int port, bool* shutdown) -> void {
+function run_thread_server(int port, bool* shutdown, TlsServer* tls) -> void {
     Socket ls = listen(port);
     if (ls.tag == Socket::error) { print(`listen failed: {ls.error}`); return; }
     print(`listening on {port} (threads)`);
@@ -111,7 +144,7 @@ function run_thread_server(int port, bool* shutdown) -> void {
         if (client.tag == Socket::handle) {
             int cs = client.handle;
             Thread t = spawn_thread(closure() -> void {
-                if (serve_conn(cs, shutdown)) { *shutdown = true; }
+                if (serve_conn(cs, shutdown, tls)) { *shutdown = true; }
             });
             if (t.tag == Thread::ok) { push(conns, t); }
         }
@@ -124,10 +157,28 @@ function main(int argc, char** argv) -> int {
     int port = arg_int_or(argc, argv, 1, 9106);
     int mode = arg_int_or(argc, argv, 2, 0);
 
+    TlsServer srv;
+    TlsServer* tls = null;
+    if (argc > 3) {
+        const string dir = string(argv[3]);
+        TlsServerFiles files;
+        files.cert_pem = dir + "/localhost.crt.pem";
+        files.key_pem = dir + "/localhost.key.pem";
+        files.pfx = dir + "/localhost.pfx";
+        files.pfx_password = "phorm-test";
+        TlsResult<TlsServer> made = tls_server(files);
+        if (made.tag != TlsResult<TlsServer>::ok) {
+            print(`TLS: {made.error}`);
+            return 1;
+        }
+        srv = move(made.ok);
+        tls =@ &srv;
+    }
+
     bool shutdown = false;
     bool* shutdown_ptr = &shutdown;
 
-    if (mode == 1) { run_thread_server(port, shutdown_ptr); }
-    else { run_actor_server(port, shutdown_ptr); }
+    if (mode == 1) { run_thread_server(port, shutdown_ptr, tls); }
+    else { run_actor_server(port, shutdown_ptr, tls); }
     return 0;
 }

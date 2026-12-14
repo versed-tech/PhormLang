@@ -106,9 +106,19 @@ function rust_exe(string name) -> string {
 
 // nginx's config for the three routes, with `workers` worker processes, written to
 // trace/http_compare_nginx; that directory, the prefix nginx runs in. The bodies and content
-// types are node_bench_mw.js's, byte for byte.
-function nginx_prefix(int port, int workers) -> string {
+// types are node_bench_mw.js's, byte for byte. HTTPS with the certificate in `tls_dir` when it
+// is not empty.
+function nginx_prefix(int port, int workers, const string tls_dir) -> string {
     const string dir = ROOT + "/trace/http_compare_nginx";
+    string listen;
+    listen << "        listen 127.0.0.1:" << port;
+    if (empty(tls_dir)) {
+        listen << ";\n";
+    } else {
+        listen << " ssl;\n"
+               << "        ssl_certificate " << tls_dir << "/localhost.crt.pem;\n"
+               << "        ssl_certificate_key " << tls_dir << "/localhost.key.pem;\n";
+    }
     must(mkdir(dir));
     string conf;
     conf << "worker_processes " << workers << ";\n"
@@ -125,7 +135,7 @@ function nginx_prefix(int port, int workers) -> string {
          << "    uwsgi_temp_path " << dir << "/uwsgi;\n"
          << "    scgi_temp_path " << dir << "/scgi;\n"
          << "    server {\n"
-         << "        listen 127.0.0.1:" << port << ";\n"
+         << listen
          << "        location = / { default_type text/html; return 200 '<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>'; }\n"
          << "        location = /hello { default_type text/plain; return 200 'Hello, $arg_name!'; }\n"
          << "        location = /api/users { default_type application/json; return 200 '[\"alice\",\"bob\",\"charlie\"]'; }\n"
@@ -172,11 +182,17 @@ function build_rust() -> bool {
 // `pmin_aot`, when not empty, is phorm_min_server built ahead of time (`phorm --aot`): the
 // phorm-min pair runs that image instead of the compiler, so a machine with no Phorm build
 // (a Windows VM) can run them, and the rows measure the AOT image rather than the JIT.
-function build_servers(string python_exe, int workers, const string pmin_aot) -> ServerSpec[] {
+// `demo_aot` is the same for server_demo (the phorm row).
+//
+// `tls_dir`, when not empty, makes every server HTTPS with the certificate there: each takes the
+// directory as its last argument (nginx in its config).
+function build_servers(string python_exe, int workers, const string pmin_aot, const string demo_aot,
+                       const string tls_dir) -> ServerSpec[] {
     ServerSpec[] all;
 
-    string[] phorm_args = ["-O2", ROOT + "/scripts/server_demo.phorm"];
-    ServerSpec ph = ServerSpec("phorm", PHORM_EXE, phorm_args, 9091, true);
+    string[] phorm_args;
+    if (empty(demo_aot)) { phorm_args = ["-O2", ROOT + "/scripts/server_demo.phorm"]; }
+    ServerSpec ph = ServerSpec("phorm", empty(demo_aot) ? PHORM_EXE : demo_aot, phorm_args, 9091, true);
     ph.workers = workers;
     push(all, ph);
 
@@ -221,10 +237,15 @@ function build_servers(string python_exe, int workers, const string pmin_aot) ->
     string[] fastapi_args = [ROOT + "/bench/http/fastapi_bench_server.py", "9103", to_string(workers)];
     push(all, ServerSpec("fastapi", python_exe, fastapi_args, 9103, false));
 
-    const string nginx_dir = nginx_prefix(9108, workers);
+    const string nginx_dir = nginx_prefix(9108, workers, tls_dir);
     string[] nginx_args = ["-p", nginx_dir, "-c", nginx_dir + "/nginx.conf", "-e", nginx_dir + "/error.log"];
     push(all, ServerSpec("nginx", "nginx", nginx_args, 9108, false));
 
+    if (!empty(tls_dir)) {
+        for all : s {
+            if (s.label != "nginx") { push(s.argv_rest, tls_dir); }
+        }
+    }
     return all;
 }
 
@@ -273,6 +294,10 @@ function main(int argc, char** argv) -> int {
         "do not run cargo build for the Rust servers"));
     push(specs, str_opt("phorm-min-aot", char(0),
         "run phorm-min and phorm-min-thr from this AOT image of bench/http/phorm_min_server.phorm (phorm --aot) instead of the compiler"));
+    push(specs, str_opt("demo-aot", char(0),
+        "run the phorm row from this AOT image of scripts/server_demo.phorm instead of the compiler"));
+    push(specs, flag("tls", char(0),
+        "HTTPS: every server presents scripts/testdata/tls's test certificate, and the client trusts it"));
     push(specs, with_default(str_opt("python", char(0),
         "python interpreter for the flask/fastapi servers"),
         DEFAULT_PYTHON));
@@ -298,7 +323,11 @@ function main(int argc, char** argv) -> int {
     if (workers <= 0) { workers = concurrency; }
 
     const string pmin_aot = string(get_str_or(r, string_view("phorm-min-aot"), string_view("")));
-    ServerSpec[] all = build_servers(python_exe, workers, pmin_aot);
+    const string demo_aot = string(get_str_or(r, string_view("demo-aot"), string_view("")));
+    const bool use_tls = get_flag(r, string_view("tls"));
+    const string tls_dir = use_tls ? ROOT + "/scripts/testdata/tls" : string("");
+    const string trust = use_tls ? tls_dir + "/localhost.crt.pem" : string("");
+    ServerSpec[] all = build_servers(python_exe, workers, pmin_aot, demo_aot, tls_dir);
     ServerSpec[] servers;
     if (empty(want)) {
         for all : s { push(servers, s); }
@@ -336,7 +365,9 @@ function main(int argc, char** argv) -> int {
     const string clock = turbo_uncapped() ? "NOT capped (turbo free)" : "capped";
     print(`[http_compare] clock {clock}, affinity={mask_hex}, rounds={rounds}, servers={int(len(servers))}`);
     print(`[http_compare] {requests} requests/endpoint, concurrency {concurrency}, keepalive={keepalive}`);
+    if (use_tls) { print(`[http_compare] HTTPS, trusting {trust}`); }
     if (!empty(pmin_aot)) { print(`[http_compare] phorm-min / phorm-min-thr: the AOT image {pmin_aot}`); }
+    if (!empty(demo_aot)) { print(`[http_compare] phorm: the AOT image {demo_aot}`); }
 
     umap<string, double[]> data;
     oset<string> all_tags;
@@ -366,12 +397,12 @@ function main(int argc, char** argv) -> int {
             // Warm-up, untimed: JIT for Phorm, and first-request lazy setup for
             // every other stack. Timing it would charge each server for work
             // that a real deployment pays once.
-            LoadResult warm = http_load(host, spec.port, "/", 200, concurrency, keepalive, 5000);
+            LoadResult warm = http_load_tls(host, spec.port, "/", 200, concurrency, keepalive, 5000, trust);
 
             string[] pairs;
             for endpoints : ep {
-                LoadResult lr = http_load(host, spec.port, ep.path, requests,
-                                          concurrency, keepalive, 5000);
+                LoadResult lr = http_load_tls(host, spec.port, ep.path, requests,
+                                              concurrency, keepalive, 5000, trust);
                 if (lr.ok <= 0) {
                     print(`[http_compare]   {spec.label} {ep.tag}: 0/{requests} succeeded`);
                     continue;

@@ -146,6 +146,9 @@ export struct WsClientConfig {
     // `Authorization: Bearer KEY` a server authenticates by: a key belongs in a header, not in the
     // path's query, which proxies and logs keep).
     string[] headers;
+    // wss to a server with its own certificate: that certificate (PEM file), trusted beside the
+    // system's (http_transport's Transport.trust_pem). Empty: the system's alone.
+    string trust_pem;
 };
 
 function WsClientConfig() -> WsClientConfig {
@@ -260,6 +263,7 @@ export function ws_client_upgrade_request(const string host, int port, const str
 // (no ws_client_close needed) and an error string is returned.
 export function ws_client_connect(WsClient* c, const string host, int port, const string path,
                                   WsClientConfig cfg) -> WsClientResult {
+    c.tp.trust_pem = cfg.trust_pem;
     TransportResult<bool> tc = transport_connect(&c.tp, host, port, cfg.use_tls);
     if (tc.tag == TransportResult<bool>::error) {
         return WsClientResult::error(tc.error);

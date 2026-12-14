@@ -25,6 +25,7 @@ import encoding;
 import atomic;   // atomic_store_at for ServerConfig.bound_port
 import thread;   // SpinLock / SpinGuard for the live connections' count
 import server_sockets;   // the client-socket table, shared with ws_server
+import tls;      // HTTPS: ServerConfig.tls, the server credential and each connection's session
 #if (#defined(PROFILE_WEB))
 import profile;   // gated: ProfileZone/report compile in only under --define=PROFILE_WEB
 #endif
@@ -48,10 +49,40 @@ export using Middleware = function_ptr(HttpRequestView, closure(HttpRequestView)
 // of returning an `HttpResponse`, so the handler model does not assume every
 // route produces a finished response.
 
+// One connection's byte pipe: the accepted socket, and over it a TLS session when the server
+// serves HTTPS. The session is on the heap (tls_box) so a WebSocket upgrade can hand it to the
+// WebSocket's actor; null for plain HTTP, whose path is the socket calls it always was.
+struct _Peer {
+    Socket sock;
+    TlsConnection* tls;
+};
+
+// Some bytes appended to `into`, read into `buf` on the plain path; false at the end of the
+// stream or on an error.
+function _peer_read(_Peer* p, u8* buf, size_t cap, string* into) -> bool {
+    if (p.tls ==@ null) {
+        SocketRW rd = io_read(p.sock, buf, cap);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { return false; }
+        append(into, buf, size_t(rd.bytes));
+        return true;
+    }
+    TlsRead r = tls_read_tmo(p.tls, 0);
+    if (r.tag != TlsRead::bytes || len(r.bytes) == 0) { return false; }
+    append(into, r.bytes);
+    return true;
+}
+
+// All `n` bytes written; false when the connection broke.
+function _peer_write_all(_Peer* p, const char* src, size_t n) -> bool {
+    if (p.tls ==@ null) { return io_write_all(p.sock, src, n).tag != SocketRW::error; }
+    return tls_write_bytes(p.tls, u8*(src), n).tag == TlsResult<int>::ok;
+}
+
 // The handle a streaming route's handler writes through. Holds the connection's
-// socket and nothing else; the chunk framing is `http_proto`'s.
+// socket, and its TLS session when the server serves HTTPS; the chunk framing is `http_proto`'s.
 export struct StreamWriter {
     Socket sock;
+    TlsConnection* tls;
     // Sticky, because a caller in a loop should be able to check once at the
     // end rather than after every piece -- and a write that failed means the
     // peer is gone, so every later piece would fail identically.
@@ -70,8 +101,10 @@ export function stream_send(StreamWriter* w, const string piece) -> bool {
     if (len(piece) == 0) { return true; }
     HttpResult<string> enc = encode_chunk(piece);
     if (enc.tag == HttpResult<string>::error) { w.failed = true; return false; }
-    SocketRW rw = io_write(w.sock, data(enc.ok), len(enc.ok));
-    if (rw.tag == SocketRW::error) { w.failed = true; return false; }
+    _Peer p;
+    p.sock = w.sock;
+    p.tls =@ w.tls;
+    if (!_peer_write_all(&p, data(enc.ok), len(enc.ok))) { w.failed = true; return false; }
     return true;
 }
 
@@ -123,7 +156,16 @@ export struct ServerConfig {
     // port = 0 the OS picks a free port, and this is how the caller learns it --
     // a POINTER because the config is passed by value.
     int* bound_port;
+    // HTTPS (and wss for the WebSocket routes): the certificate and key, as tls_server reads
+    // them -- a PEM pair on Linux, a PFX and its password on Windows. Empty (the zero value) is
+    // plain HTTP.
+    TlsServerFiles tls;
 };
+
+// The config asks for HTTPS: the files for this platform are named.
+function _serves_tls(const ServerConfig* cfg) -> bool {
+    return !empty(cfg.tls.cert_pem) || !empty(cfg.tls.pfx);
+}
 
 function ServerConfig() -> ServerConfig {
     ServerConfig result;
@@ -923,7 +965,7 @@ function _needs_100_continue(string raw) -> bool {
 //      received yet, it bounds how long the connection sits idle
 //      between keep-alive requests before the server closes it. The
 //      timer resets on every call, so the idle budget is per-request.
-function _read_request(Socket client, ServerConfig* cfg, bool* shutdown, string* pending) -> string {
+function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* pending) -> string {
     string raw;
     if (!empty(*pending)) {
         raw = *pending;
@@ -958,7 +1000,7 @@ function _read_request(Socket client, ServerConfig* cfg, bool* shutdown, string*
         // from is fine — the kernel TX and RX paths are independent.
         if (!sent_100_continue && _needs_100_continue(raw)) {
             char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
-            io_write_all(client, cont, strlen(cont));
+            _peer_write_all(peer, cont, strlen(cont));
             sent_100_continue = true;
         }
 
@@ -968,9 +1010,7 @@ function _read_request(Socket client, ServerConfig* cfg, bool* shutdown, string*
             if (elapsed > double(cfg.read_timeout_ms)) { break; }
         }
 
-        SocketRW rd = io_read(client, begin(buf), 4096);
-        if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
-        append(&raw, begin(buf), rd.bytes);
+        if (!_peer_read(peer, begin(buf), 4096, &raw)) { break; }
 
         if (cfg.max_body_size > 0 && int(len(raw)) > cfg.max_body_size) { break; }
     }
@@ -1218,13 +1258,25 @@ function _has_connection_option(string_view hdr, char* option) -> bool {
 // Internal: Connection handler actor
 // =============================================================================
 
-actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shutdown) {
+// `tls`: the server's credential when it serves HTTPS, else null.
+actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shutdown, TlsServer* tls) {
     _ConnectionLife life;
     Socket client = Socket::handle(clientSock);
     // A full table (MAX_CLIENT_SOCKETS open): refused, closed at once.
     if (!track_client_socket(clientSock)) {
         close_socket(client);
         return;
+    }
+    _Peer peer;
+    peer.sock = client;
+    if (tls !=@ null) {
+        // The handshake, on this connection's own fiber. A failed one closes the socket.
+        TlsResult<TlsConnection> made = tls_accept(tls, client);
+        if (made.tag != TlsResult<TlsConnection>::ok) {
+            release_client_socket(clientSock);
+            return;
+        }
+        peer.tls =@ tls_box(move(made.ok));
     }
     int request_count = 0;
     // Persistent buffer for HTTP/1.1 pipelining: a single TCP read can
@@ -1241,10 +1293,13 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
     while (true) {
         if (*shutdown) { break; }
 
-        string raw = _read_request(client, cfg, shutdown, &pending);
+        string raw = _read_request(&peer, cfg, shutdown, &pending);
         if (empty(raw)) { break; }
         // Busy until the response is written; closed by shutdown meanwhile, it stops.
-        if (!mark_client_socket(clientSock, true)) { return; }
+        if (!mark_client_socket(clientSock, true)) {
+            tls_free(peer.tls, false);
+            return;
+        }
 
         ++request_count;
 
@@ -1305,16 +1360,17 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
                         set_header(&head, "Transfer-Encoding", "chunked");
                         set_header(&head, "Connection", "close");
                         build_response_into(&head, &resp_buf);
-                        io_write_all(client, data(resp_buf), len(resp_buf));
+                        _peer_write_all(&peer, data(resp_buf), len(resp_buf));
 
                         // HEAD gets the head and no body, same rule as below.
                         if (parsed.ok.method != "HEAD") {
                             StreamWriter w;
                             w.sock = client;
+                            w.tls =@ peer.tls;
                             sb.handler(parsed.ok, &w);
                             if (!w.failed) {
                                 string fin = encode_chunk_final();
-                                io_write_all(client, data(fin), len(fin));
+                                _peer_write_all(&peer, data(fin), len(fin));
                             }
                         }
                         break;
@@ -1390,8 +1446,11 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
             }
         }
 
-        io_write_all(client, data(resp_buf), len(resp_buf));
-        if (!mark_client_socket(clientSock, false)) { return; }
+        _peer_write_all(&peer, data(resp_buf), len(resp_buf));
+        if (!mark_client_socket(clientSock, false)) {
+            tls_free(peer.tls, false);
+            return;
+        }
 
         // 101 Switching Protocols hands ownership of the socket off
         // to a fresh ws_connection actor. We must not close or
@@ -1406,15 +1465,21 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
             // cross-module spawn can resolve the actor TypeInfo.
             // ws_cfg was captured by _try_ws_upgrade from the matched
             // route's WsRouteBinding — per-route keepalive cadence.
-            ws_handoff(clientSock, ws_handler, ws_cfg, ws_pmd_active);
+            // The TLS session goes with the socket (wss): the WebSocket's actor owns both now.
+            ws_handoff(clientSock, ws_handler, ws_cfg, ws_pmd_active, peer.tls);
             return;
         }
 
         if (!keep_alive) { break; }
     }
     // Shutdown may have closed it meanwhile (and taken it out of the table): then it is not ours
-    // to close, and its handle may already be another socket's.
-    if (!release_client_socket(clientSock)) { return; }
+    // to close, and its handle may already be another socket's -- nothing may be written to it.
+    if (!release_client_socket(clientSock)) {
+        tls_free(peer.tls, false);
+        return;
+    }
+    // The TLS session ends while the socket is still this connection's.
+    tls_free(peer.tls, true);
     // Proper TCP teardown: half-close send, then close
     shutdown_socket(client, 1);  // SD_SEND — tell client no more data
     socket_trace("by-http-connection", clientSock);
@@ -1433,7 +1498,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
 // outlives every actor that borrows it, and a pointer is all we
 // need. Avoids the shallow-copy aliasing trap from passing a
 // handle type by value and then transferring ownership downstream.
-actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdown) {
+actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdown, TlsServer* tls) {
     while (!*shutdown) {
         Socket client = accept(Socket::handle(listenSock));
         if (*shutdown) { break; }
@@ -1446,7 +1511,7 @@ actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdo
             // middleware overflows the 16 KB default fiber. Size the stack for
             // a realistic pipeline depth; the server knows its own workload.
             _connection_spawning();
-            spawn<128>(_connection, client.handle, routes, cfg, shutdown);
+            spawn<128>(_connection, client.handle, routes, cfg, shutdown, tls);
         }
     }
 }
@@ -1462,6 +1527,19 @@ export function serve(ServerConfig config, Route[] routes) -> void {
     _compress_enabled = config.compress;
     _compress_min_bytes = config.compress_min_bytes;
 
+    // HTTPS: the credential, loaded once and borrowed by every connection; it outlives them, as
+    // the routes do (serve waits for every connection before returning).
+    TlsServer tls_server_;
+    const bool use_tls = _serves_tls(&config);
+    if (use_tls) {
+        TlsResult<TlsServer> made = tls_server(config.tls);
+        if (made.tag != TlsResult<TlsServer>::ok) {
+            print(`TLS: {made.error}`);
+            return;
+        }
+        tls_server_ = move(made.ok);
+    }
+
     string bind_address = config.bind_address;
     if (empty(bind_address)) { bind_address = "0.0.0.0"; }
     Socket listen_sock = listen_on(bind_address, config.port);
@@ -1471,7 +1549,7 @@ export function serve(ServerConfig config, Route[] routes) -> void {
     }
     // The port actually bound: config.port, or the OS's choice when it is 0.
     int port = local_port(listen_sock);
-    print(`Listening on http://127.0.0.1:{port}/`);
+    print(`Listening on {use_tls ? string("https") : string("http")}://127.0.0.1:{port}/`);
 
     _shutdown_flag = false;
     _shutdown_ptr =@ &_shutdown_flag;
@@ -1479,7 +1557,9 @@ export function serve(ServerConfig config, Route[] routes) -> void {
     on_signal(Signal::INT, closure() -> void { request_shutdown(); });
     on_signal(Signal::TERM, closure() -> void { request_shutdown(); });
 
-    actor<_acceptor>* acc = spawn(_acceptor, listen_sock.handle, &routes, &config, _shutdown_ptr);
+    TlsServer* tls_ptr = null;
+    if (use_tls) { tls_ptr =@ &tls_server_; }
+    actor<_acceptor>* acc = spawn(_acceptor, listen_sock.handle, &routes, &config, _shutdown_ptr, tls_ptr);
     if (config.bound_port !=@ null) { atomic_store_at(config.bound_port, port); }
 
     // Wait until shutdown signal, or PHORM_AUTO_SHUTDOWN_SEC elapses (for
