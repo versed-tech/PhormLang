@@ -98,7 +98,7 @@ inline void addColorsGrowing(VRegToColors& m, VReg v, ColorSet colors) {
 }
 
 namespace vrList {
-    inline const VRegList* get(const VRegToVRegList& m, VReg v) {
+    inline const std::vector<VReg>* get(const VRegToVRegList& m, VReg v) {
         size_t vi = v.num();
         return vi < m.size() ? &m[vi] : nullptr;
     }

@@ -96,8 +96,12 @@ struct OperandShape {
     bool serializable = true;
 };
 
-// The authority. Returns the IR operand shape for `op`.
+// The authority. Returns the IR operand shape for `op`. Each op's answer is kept once worked out.
 OperandShape operandShape(Op op);
+
+// Forget every kept answer: the runtime ops were registered again (initOpRegistry after a test's
+// reset), so an Op value may now name another op.
+void clearOperandShapeCache();
 
 // The register file `op` fixes for its rd / rs1, from operandShape: Dynamic when the op leaves
 // it to the instruction (a COPY, an op past the static range). What Instruction::isRdFP /

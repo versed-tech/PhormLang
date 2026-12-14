@@ -522,14 +522,6 @@ int64_t InstrAccess::wrapToWidth(uint64_t v, uint8_t size) {
 // accessors because (a) callers reach the predicates through the InstrAccess
 // surface they already include and (b) `MemBasePos` is the same enum the
 // table exposes from inphorm/instr_table.h.
-bool InstrAccess::isRdUse(Op op) {
-    return desc(op).is_rd_use;
-}
-
-bool InstrAccess::isNoDef(Op op) {
-    return desc(op).is_no_def;
-}
-
 bool InstrAccess::isXmmVirtual(VReg reg, const Function* fn) {
     return fn && fn->isXmm(reg);
 }

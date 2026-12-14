@@ -7,6 +7,8 @@
 #include <transphorm/op_registry.h>
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -38,7 +40,33 @@ OperandShape bespoke(InstrEncoding e) {
     OperandShape s; s.hasBespoke = true; s.bespoke = e; return s;
 }
 
+// The shape of `op`, worked out: a ladder over the runtime-registered ops, then the switch.
+static OperandShape computeOperandShape(Op op);
+
+// operandShape is a function of the op alone, asked of every instruction by every pass that
+// reads operand roles, so each op's answer is kept once worked out. A slot's state: 0 empty,
+// 1 being filled, 2 filled. A thread that finds a slot empty fills it; one that loses that
+// race, or finds it being filled, returns its own (identical) answer without storing.
+static OperandShape g_shapes[MAX_OPS];
+static std::atomic<uint8_t> g_shapeState[MAX_OPS];
+
 OperandShape operandShape(Op op) {
+    const size_t i = static_cast<size_t>(op);
+    if (i < MAX_OPS && g_shapeState[i].load(std::memory_order_acquire) == 2) return g_shapes[i];
+    const OperandShape s = computeOperandShape(op);
+    uint8_t empty = 0;
+    if (i < MAX_OPS && g_shapeState[i].compare_exchange_strong(empty, 1, std::memory_order_acq_rel)) {
+        g_shapes[i] = s;
+        g_shapeState[i].store(2, std::memory_order_release);
+    }
+    return s;
+}
+
+void clearOperandShapeCache() {
+    for (auto& st : g_shapeState) st.store(0, std::memory_order_release);
+}
+
+static OperandShape computeOperandShape(Op op) {
     using R = OpRegistry;
 
     // ---- transient runtime ops: no wire form ------------------------------

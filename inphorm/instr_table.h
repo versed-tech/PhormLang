@@ -914,10 +914,24 @@ void resetRuntimeInstrs();
 // callers that want to enumerate the runtime range (e.g. a debug printer).
 size_t numRuntimeInstrs();
 
+// The runtime extension table (`registerInstr`): its rows, and how many are filled.
+extern InstrDesc g_runtimeInstrs[MAX_OPS - MAX_BUILTIN_OPS];
+extern size_t g_runtimeInstrCount;
+
+// Throws: `op` is in neither range.
+[[noreturn]] void descOutOfRange(Op op);
+
 // Lookup metadata for `op`. Dispatches by Op value: builtin range reads
 // from `kInstrTable`, runtime range reads from the extension table populated
-// via `registerInstr`. Throws on out-of-range Op.
-const InstrDesc& desc(Op op);
+// via `registerInstr`. Throws on out-of-range Op. Inline: every pass asks it
+// of every instruction.
+inline const InstrDesc& desc(Op op) {
+    const size_t i = static_cast<size_t>(op);
+    if (i < MAX_BUILTIN_OPS) return kInstrTable[i];
+    const size_t rt = i - MAX_BUILTIN_OPS;
+    if (rt < g_runtimeInstrCount) return g_runtimeInstrs[rt];
+    descOutOfRange(op);
+}
 
 // Whether `imm` sets only bits `op` defines (InstrDesc::imm_defined_bits): what the encoder and the
 // interpreter both require of an instruction.

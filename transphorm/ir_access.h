@@ -10,6 +10,7 @@
 //
 // Reference: reg_alloc.h buildIntervals() for the canonical def/use patterns.
 
+#include <inphorm/instr_table.h>   // desc: isRdUse / isNoDef inline
 #include <inphorm/ir_ops.h>
 #include <inphorm/x64_regs.h>      // x64::isVirtualReg -- traceSsaCopyOrigin's stop
 
@@ -1012,10 +1013,10 @@ struct InstrAccess {
     // rd as the value to drop. Public so SSA-construction primitives can
     // share the predicate instead of duplicating the case list — keep
     // this in sync with `getDef` and `getUses` in ir_access.cpp.
-    static bool isRdUse(Op op);
+    static bool isRdUse(Op op) { return desc(op).is_rd_use; }
 
     // Does this op define no register at all?
-    static bool isNoDef(Op op);
+    static bool isNoDef(Op op) { return desc(op).is_no_def; }
 
     // A COMPARE: CMP/TEST in every operand form. It writes only the flags, even in
     // the memory forms that carry their base in rd -- which is why `isMemStore`

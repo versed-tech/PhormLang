@@ -271,7 +271,7 @@ static void placePhisForVar(
             }
             // Initial phi inputs: same vreg from every predecessor.
             // Replaced during the rename pass's successor-input fill.
-            VRegList inputs(blk->predecessors.size(), v);
+            std::vector<VReg> inputs(blk->predecessors.size(), v);
             blk->irBlock->instructions.insert(
                 blk->irBlock->instructions.begin(),
                 Instr::phi(v, std::move(inputs)));

@@ -71,7 +71,7 @@ Flag kUnrollRemPreheader{"unroll-rem-preheader", FlagTier::Internal, CacheImpact
 // phi result vregs to erase and returns true. Runs ONLY on the recognizer's
 // would-reject path (an exit with phis), so the per-loop function scan to build
 // the use map is paid rarely.
-static bool exitPhisTransitivelyDead(CFG& cfg, CFGBlock* exit, VRegList& deadSet,
+static bool exitPhisTransitivelyDead(CFG& cfg, CFGBlock* exit, std::vector<VReg>& deadSet,
                               const std::unordered_set<VReg>& carriedExclude) {
     // Seed: the phi results defined in the exit block, EXCLUDING those already
     // claimed as carried loop-closed merges (they are live but
@@ -129,7 +129,7 @@ static bool exitPhisTransitivelyDead(CFG& cfg, CFGBlock* exit, VRegList& deadSet
 // Erase every phi in the function whose result is in `deadSet` (the transitively-
 // dead loop-closed set the recognizer proved harmless). Safe: no non-phi reads
 // any of them; the only readers are each other (also erased).
-static void eraseDeadPhiSet(CFG& cfg, const VRegList& deadSet) {
+static void eraseDeadPhiSet(CFG& cfg, const std::vector<VReg>& deadSet) {
     if (deadSet.empty()) return;
     std::unordered_set<VReg> dead(deadSet.begin(), deadSet.end());
     for (auto& blk : cfg.blocks) {

@@ -244,7 +244,9 @@ bool isBranchCompare(Op op);
 
 bool isJumpOp(Op op);               // JMP + every conditional Jcc + fused Jcc
 bool isCondJumpOp(Op op);           // conditional only (Jcc + fused), no JMP
-bool isCallOp(Op op);               // CALL / CALL_INDIRECT -- not TAIL_JMP, which does not return
+// CALL / CALL_INDIRECT -- not TAIL_JMP, which does not return. Inline: getDef asks it of
+// every instruction.
+inline bool isCallOp(Op op) { return op == OpRegistry::CALL || op == OpRegistry::CALL_INDIRECT; }
 bool isBlockTerminator(Op op);      // isJumpOp + RET / RETURN / SWITCH_BR / TAIL_JMP
 bool endsBlockUnconditionally(Op op);  // JMP / RET / RETURN / SWITCH_BR / TAIL_JMP
 

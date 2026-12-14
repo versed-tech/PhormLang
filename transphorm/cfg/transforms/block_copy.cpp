@@ -212,7 +212,8 @@ void copyBlockForPred(CFG& cfg, AnalysisManager& am, MentionIndex& mentions, VRe
             if (!bp->irBlock) continue;
             for (const Instruction& in : bp->irBlock->instructions) {
                 VRegList uses;
-                if (in.op == OpRegistry::PHI) uses = in.callArgs; else InstrAccess::getUses(in, uses);
+                if (in.op == OpRegistry::PHI) uses.assign(in.callArgs.begin(), in.callArgs.end());
+                else InstrAccess::getUses(in, uses);
                 bool reads = false;
                 for (VReg u : uses) if (defs.count(u)) reads = true;
                 if (reads) { show.push_back(bp.get()); break; }

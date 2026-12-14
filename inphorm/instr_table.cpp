@@ -5,7 +5,6 @@
 
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 // ============================================================================
 // Instruction Table — one row per Op
@@ -1658,16 +1657,13 @@ static PositionInvariantCheck _pos_check;
 // startup; populated by `registerInstr` calls (typically once at compiler
 // startup before any IR generation runs). Indexed by `op - RUNTIME_OPS_BEGIN`.
 //
-// Function-local static -- the static-initialisation-order problem doesn't
-// apply because no other inphorm code reads this table at static-init time.
-// First touch is `registerInstr` or `desc(op)` from the consumer's startup
-// path, both of which run during dynamic-init or later.
-namespace {
-std::vector<InstrDesc>& runtimeInstrTable() {
-    static std::vector<InstrDesc> g;
-    return g;
-}
-}
+// A fixed array rather than a growable one: the Op range already bounds it, and
+// desc(), inline in the header, reads it on every query of a runtime Op (PHI and
+// COPY among them, so every pass), which a function-local static's init guard
+// and a call into this library made a measurable cost of the whole compile.
+// Zero-initialised, so it needs no dynamic init.
+InstrDesc g_runtimeInstrs[MAX_OPS - MAX_BUILTIN_OPS];
+size_t g_runtimeInstrCount = 0;
 
 Op registerInstr(InstrDesc d) {
     // Runtime-registered Ops must declare a self_emit_kind the byte emitter
@@ -1696,27 +1692,28 @@ Op registerInstr(InstrDesc d) {
             "self_emit_kind=INVARIANT_VIOLATION (consumer routes before "
             "encoding) or SKIP (no machine-code shape)");
     }
-    auto& t = runtimeInstrTable();
     const size_t cap = MAX_OPS - MAX_BUILTIN_OPS;
-    if (t.size() >= cap) {
+    if (g_runtimeInstrCount >= cap) {
         throw std::runtime_error(
             "inphorm::registerInstr: runtime extension table full (cap = "
             + std::to_string(cap)
             + "). Raise MAX_OPS in instr_table.h to grow the runtime range.");
     }
     const Op assigned = static_cast<Op>(
-        static_cast<size_t>(RUNTIME_OPS_BEGIN) + t.size());
+        static_cast<size_t>(RUNTIME_OPS_BEGIN) + g_runtimeInstrCount);
     d.op = assigned;
-    t.push_back(d);
+    g_runtimeInstrs[g_runtimeInstrCount] = d;
+    ++g_runtimeInstrCount;
     return assigned;
 }
 
 void resetRuntimeInstrs() {
-    runtimeInstrTable().clear();
+    for (size_t i = 0; i < g_runtimeInstrCount; ++i) g_runtimeInstrs[i] = InstrDesc{};
+    g_runtimeInstrCount = 0;
 }
 
 size_t numRuntimeInstrs() {
-    return runtimeInstrTable().size();
+    return g_runtimeInstrCount;
 }
 
 uint8_t latencyOf(Op op) {
@@ -1775,24 +1772,20 @@ bool immWithinDefinedBits(Op op, int64_t imm) {
     return bits == 0 || (static_cast<uint64_t>(imm) >> bits) == 0;
 }
 
-const InstrDesc& desc(Op op) {
+// desc()'s fast path, inline in the header, tests against MAX_BUILTIN_OPS.
+static_assert(sizeof(kInstrTable) / sizeof(kInstrTable[0]) == MAX_BUILTIN_OPS,
+              "kInstrTable has one row per builtin Op");
+
+void descOutOfRange(Op op) {
     const size_t i = static_cast<size_t>(op);
-    if (i < kInstrTableSize) {
-        return kInstrTable[i];
-    }
-    const size_t rt = i - static_cast<size_t>(RUNTIME_OPS_BEGIN);
-    const auto& t = runtimeInstrTable();
-    if (rt >= t.size()) {
-        throw std::runtime_error(
-            "inphorm::desc: Op value " + std::to_string(i)
-            + " is out of range (builtin range [0, "
-            + std::to_string(kInstrTableSize)
-            + "); runtime range ["
-            + std::to_string(static_cast<size_t>(RUNTIME_OPS_BEGIN))
-            + ", " + std::to_string(static_cast<size_t>(RUNTIME_OPS_BEGIN) + t.size())
-            + "))");
-    }
-    return t[rt];
+    throw std::runtime_error(
+        "inphorm::desc: Op value " + std::to_string(i)
+        + " is out of range (builtin range [0, "
+        + std::to_string(kInstrTableSize)
+        + "); runtime range ["
+        + std::to_string(static_cast<size_t>(RUNTIME_OPS_BEGIN))
+        + ", " + std::to_string(static_cast<size_t>(RUNTIME_OPS_BEGIN) + g_runtimeInstrCount)
+        + "))");
 }
 
 // ============================================================================

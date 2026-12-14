@@ -12,6 +12,8 @@
 #include <inphorm/encoder_instruction.h>   // VReg, NO_REG, InstrFlagBits, EncoderInstruction
 #include <inphorm/ir_ops.h>
 
+#include <platphorm/small_vector.h>        // VRegList
+
 #include <transphorm/frame_slot.h>
 #include <transphorm/ISymbol.h>
 
@@ -48,12 +50,17 @@
 // dense BitVector sets are typed as BitVector explicitly.
 
 using VRegSet        = std::unordered_set<VReg>;
-using VRegList       = std::vector<VReg>;
+// A short list of registers, almost always an instruction's operands: inline up to 8, so the
+// per-instruction lists the passes build (getUses and its kin) do not allocate. Measured
+// 2026-12-13: as a std::vector, getUses' lists alone were 1.8M of a -O2 compile's 23.9M
+// allocations.
+using VRegList       = SmallVector<VReg, 8>;
 using VRegToInt      = std::vector<int>;       // index = VReg ; -1 = unset
 using VRegToU32      = std::vector<uint32_t>;  // index = VReg ;  0 = unset
 using VRegToColors   = std::vector<ColorSet>;  // index = VReg ; empty = unset
 using VRegToVReg     = std::unordered_map<VReg, VReg>;  // NO_REG sentinel doesn't fit a default-zero vector cleanly
-using VRegToVRegList = std::vector<VRegList>;  // index = VReg ; empty = unset
+// A vector of vectors, not of VRegList: one per register, so inline storage would only bloat it.
+using VRegToVRegList = std::vector<std::vector<VReg>>;  // index = VReg ; empty = unset
 
 struct TypeInfo;
 class TypeRegistry;

@@ -20,6 +20,7 @@
 #include <transphorm/interpreter.h>
 #include <transphorm/interpreter_runtime.h>          // interpSetPreemptCheckFlags (PREEMPT_CHECK)
 #include <transphorm/ir_access.h>                // InstrAccess::clobberMaskCallee
+#include <transphorm/ir_operand_shape.h>         // clearOperandShapeCache (re-registration)
 #include <transphorm/ISymbol.h>                      // moduleQualifierDot
 #include <transphorm/macro_debug.h>
 #include <transphorm/module_debug.h>                 // PMOD_LOG (v2 init/register trace)
@@ -1345,6 +1346,7 @@ void initOpRegistry() {
     resetRuntimeInstrs();
     runtimeOpLowerings().fill(nullptr);
     runtimeOpRenderers().fill(nullptr);
+    opshape::clearOperandShapeCache();
 
     // Registration order pins the runtime IDs. Reorder => cached pmod IR
     // becomes meaningless (Op values mismatch). The pmod compiler-hash
@@ -1649,10 +1651,6 @@ bool isCondJumpOp(Op op) {
 
 bool isJumpOp(Op op) {
     return op == Op::X86_JMP || isCondJumpOp(op);
-}
-
-bool isCallOp(Op op) {
-    return op == OpRegistry::CALL || op == OpRegistry::CALL_INDIRECT;
 }
 
 bool isFlagSettingCompare(Op op) {

@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstring>  // for memcpy
+#include <initializer_list>
+#include <iterator>  // std::distance
 #include <memory>
 #include <algorithm>
 #include <type_traits>  // std::is_trivially_copyable
@@ -109,16 +111,7 @@ public:
     }
 
     void resize(size_t n, T val) {
-        if (n > capacity_) {
-            // Need to grow - allocate on heap
-            size_t newCap = std::max(n, capacity_ * 2);
-            auto newStorage = std::make_unique<T[]>(newCap);
-            std::memcpy(newStorage.get(), data_, size_ * sizeof(T));
-            // unique_ptr move assignment automatically frees old storage
-            heap_storage_ = std::move(newStorage);
-            data_ = heap_storage_.get();
-            capacity_ = newCap;
-        }
+        grow(n);
         // Initialize new elements
         for (size_t i = size_; i < n; ++i) {
             data_[i] = val;
@@ -148,4 +141,70 @@ public:
 
     T& back() { return data_[size_ - 1]; }
     const T& back() const { return data_[size_ - 1]; }
+    T& front() { return data_[0]; }
+    const T& front() const { return data_[0]; }
+
+    // ---- the rest of std::vector's interface its callers use -------------------------------
+    SmallVector(std::initializer_list<T> init) : data_(inlinePtr()) { append(init.begin(), init.end()); }
+    SmallVector(size_t n, T val) : data_(inlinePtr()) { resize(n, val); }
+    template <class It, class = decltype(*std::declval<It>())>
+    SmallVector(It first, It last) : data_(inlinePtr()) { append(first, last); }
+
+    void reserve(size_t n) { grow(n); }
+
+    template <class It>
+    void assign(It first, It last) { clear(); append(first, last); }
+    void assign(size_t n, T val) { clear(); resize(n, val); }
+
+    // `pos` must point into this vector; returns the inserted element's position.
+    T* insert(const T* pos, T v) {
+        const size_t at = static_cast<size_t>(pos - data_);
+        grow(size_ + 1);
+        std::memmove(data_ + at + 1, data_ + at, (size_ - at) * sizeof(T));
+        data_[at] = v;
+        ++size_;
+        return data_ + at;
+    }
+    template <class It, class = decltype(*std::declval<It>())>
+    T* insert(const T* pos, It first, It last) {
+        const size_t at = static_cast<size_t>(pos - data_);
+        const size_t n = static_cast<size_t>(std::distance(first, last));
+        grow(size_ + n);
+        std::memmove(data_ + at + n, data_ + at, (size_ - at) * sizeof(T));
+        size_t k = at;
+        for (It it = first; it != last; ++it) data_[k++] = *it;
+        size_ += n;
+        return data_ + at;
+    }
+
+    T* erase(const T* pos) { return erase(pos, pos + 1); }
+    T* erase(const T* first, const T* last) {
+        const size_t a = static_cast<size_t>(first - data_);
+        const size_t b = static_cast<size_t>(last - data_);
+        std::memmove(data_ + a, data_ + b, (size_ - b) * sizeof(T));
+        size_ -= b - a;
+        return data_ + a;
+    }
+
+    void resize(size_t n) { resize(n, T{}); }
+
+    friend bool operator==(const SmallVector& a, const SmallVector& b) {
+        return a.size_ == b.size_ && std::equal(a.begin(), a.end(), b.begin());
+    }
+
+private:
+    // Room for at least `n` elements, doubling.
+    void grow(size_t n) {
+        if (n <= capacity_) return;
+        const size_t newCap = std::max(n, capacity_ * 2);
+        auto newStorage = std::make_unique<T[]>(newCap);
+        std::memcpy(newStorage.get(), data_, size_ * sizeof(T));
+        heap_storage_ = std::move(newStorage);
+        data_ = heap_storage_.get();
+        capacity_ = newCap;
+    }
+    template <class It>
+    void append(It first, It last) {
+        for (It it = first; it != last; ++it) push_back(*it);
+    }
 };

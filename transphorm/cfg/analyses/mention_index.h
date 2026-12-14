@@ -18,6 +18,7 @@
 
 #include <transphorm/cfg/cfg.h>
 
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -38,7 +39,7 @@ struct MentionIndex {
     // walk would find it).
     std::vector<CFGBlock*> blocksOf(VReg v) const;
     // The distinct blocks naming any of `vregs`.
-    std::vector<CFGBlock*> blocksNaming(const VRegList& vregs) const;
+    std::vector<CFGBlock*> blocksNaming(std::span<const VReg> vregs) const;
 
     // v's definitions in reachable blocks, in the order a walk of `cfg.blocks` meets
     // them. A pass on pre-SSA IR reads the first (or the count); buildDefBlockMap /

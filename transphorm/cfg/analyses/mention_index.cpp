@@ -49,7 +49,7 @@ std::vector<CFGBlock*> MentionIndex::blocksOf(VReg v) const {
     return out;
 }
 
-std::vector<CFGBlock*> MentionIndex::blocksNaming(const VRegList& vregs) const {
+std::vector<CFGBlock*> MentionIndex::blocksNaming(std::span<const VReg> vregs) const {
     std::vector<CFGBlock*> out;
     std::unordered_set<CFGBlock*> seen;
     for (VReg v : vregs) {

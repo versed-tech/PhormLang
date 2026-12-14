@@ -591,7 +591,7 @@ struct VRegCensus {
 
 VRegCensus censusVRegs(const CFG& cfg) {
     VRegCensus c;
-    std::vector<VReg> u;
+    VRegList u;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         for (auto& in : blk->irBlock->instructions) {
@@ -655,7 +655,7 @@ TEST_CASE("SpillInPlace: STORE-after-def + RELOAD-at-each-use, "
     // the same slot; v is now read ONLY by that SPILL.
     int spillOfV = 0, reloads = 0, otherReadsOfV = 0;
     std::set<VReg> reloadDsts;
-    std::vector<VReg> uu;
+    VRegList uu;
     for (auto& blk : cfg->blocks) {
         if (!blk->reachable) continue;
         for (auto& in : blk->irBlock->instructions) {

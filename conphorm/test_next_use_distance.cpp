@@ -105,7 +105,7 @@ TEST_CASE("NextUseDistance: use is 0, def is INF",
             const Instruction& instr = instrs[i];
             if (instr.op == OpRegistry::PHI) continue;  // phi is special
 
-            std::vector<VReg> uses;
+            VRegList uses;
             InstrAccess::getUses(instr, uses);
             for (VReg u : uses) {
                 if (!x64::isVirtualReg(u)) continue;
