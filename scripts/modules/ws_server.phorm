@@ -69,12 +69,9 @@ function WsConn() -> WsConn {
 // A whole frame onto the connection: the socket, or its TLS session (wss). Every write is the
 // connection actor's -- its callbacks run on its fiber and other actors' frames come through its
 // mailbox -- so one session is never written from two places at once.
+// A write that fails needs nothing here: the connection's read loop sees the broken connection.
 function _ws_write(WsConn* conn, const u8* bytes, size_t n) -> void {
-    if (conn.tls ==@ null) {
-        io_write_all(Socket::handle(conn.clientSock), bytes, n);
-        return;
-    }
-    tls_write_bytes(conn.tls, bytes, n);
+    tls_or_plain_write(Socket::handle(conn.clientSock), conn.tls, bytes, n);
 }
 
 // =============================================================================
@@ -599,7 +596,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
         } else {
             // wss: io_select read ciphertext. What it completes goes to the parser; a record
             // not all here yet gives nothing, and the loop waits again.
-            TlsRead plain = tls_feed(conn.tls, begin(buf), size_t(sr.Bytes));
+            TlsRead plain = tls_feed(conn.tls, begin(buf), sr.Bytes);
             if (plain.tag != TlsRead::bytes) { break; }
             if (len(plain.bytes) == 0) { continue; }
             append(parser.buf, u8*(data(plain.bytes)), len(plain.bytes));

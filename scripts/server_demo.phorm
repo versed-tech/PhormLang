@@ -54,7 +54,7 @@ function main(int argc, char** argv) -> int {
     cfg.compress = true;
     cfg.keep_alive_max = 0;  // unlimited requests per connection for benchmarks
     if (argc > 1) {
-        const string dir = string(argv[1]);
+        const string dir = argv[1];
         cfg.tls.cert_pem = dir + "/localhost.crt.pem";
         cfg.tls.key_pem = dir + "/localhost.key.pem";
         cfg.tls.pfx = dir + "/localhost.pfx";

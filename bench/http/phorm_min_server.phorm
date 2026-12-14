@@ -41,12 +41,9 @@ function read_some(Socket sock, TlsConnection* tc, u8* bp, size_t total, size_t 
     return len(r.bytes);
 }
 
+// A failed write shows as the next request read failing.
 function write_all(Socket sock, TlsConnection* tc, const string s) -> void {
-    if (tc ==@ null) {
-        io_write_all(sock, data(s), len(s));
-        return;
-    }
-    tls_write_bytes(tc, u8*(data(s)), len(s));
+    tls_or_plain_write(sock, tc, data(s), len(s));
 }
 
 // One connection, request loop. Shared by both modes so the only difference
@@ -160,7 +157,7 @@ function main(int argc, char** argv) -> int {
     TlsServer srv;
     TlsServer* tls = null;
     if (argc > 3) {
-        const string dir = string(argv[3]);
+        const string dir = argv[3];
         TlsServerFiles files;
         files.cert_pem = dir + "/localhost.crt.pem";
         files.key_pem = dir + "/localhost.key.pem";

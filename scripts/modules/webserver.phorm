@@ -74,8 +74,7 @@ function _peer_read(_Peer* p, u8* buf, size_t cap, string* into) -> bool {
 
 // All `n` bytes written; false when the connection broke.
 function _peer_write_all(_Peer* p, const char* src, size_t n) -> bool {
-    if (p.tls ==@ null) { return io_write_all(p.sock, src, n).tag != SocketRW::error; }
-    return tls_write_bytes(p.tls, u8*(src), n).tag == TlsResult<int>::ok;
+    return tls_or_plain_write(p.sock, p.tls, src, n);
 }
 
 // The handle a streaming route's handler writes through. Holds the connection's

@@ -57,12 +57,9 @@ function _load_connect(string host, int port, const string trust, int timeout_ms
     return c;
 }
 
+// A failed write shows as the response read that follows it failing.
 function _load_write(_LoadConn* c, const char* src, size_t n) -> void {
-    if (c.tls ==@ null) {
-        io_write_all(c.sock, src, n);
-        return;
-    }
-    tls_write_bytes(c.tls, u8*(src), n);
+    tls_or_plain_write(c.sock, c.tls, src, n);
 }
 
 // Some bytes into buf[0..cap); 0 at the end of the stream, on an error or a timeout.

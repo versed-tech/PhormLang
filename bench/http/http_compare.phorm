@@ -249,6 +249,13 @@ function build_servers(string python_exe, int workers, const string pmin_aot, co
     return all;
 }
 
+// Ends a server (its whole process tree). Said when it fails: a server left running holds its
+// port, and every later round of it would then read "never accepted".
+function stop_server(Process* proc, const string label) -> void {
+    Result<string, bool> k = kill(proc);
+    if (k.tag == Result<string, bool>::error) { print(`[http_compare]   {label}: could not stop it: {k.error}`); }
+}
+
 function start_server(const ServerSpec* spec, string mask_hex) -> ProcResult<Process> {
     string[] argv;
     push(argv, spec.exe);
@@ -276,29 +283,29 @@ function main(int argc, char** argv) -> int {
     DEFAULT_MODS = ROOT + "/bench/kernels;" + ROOT + "/bench;" + ROOT + "/scripts/modules";
 
     ArgSpec[] specs;
-    push(specs, with_default(int_opt("rounds", char(0),
+    push(specs, with_default(int_opt("rounds", 0,
         "measured rounds per server (interleaved)"), "5"));
-    push(specs, with_default(int_opt("requests", char(0),
+    push(specs, with_default(int_opt("requests", 0,
         "requests per endpoint per round"), "2000"));
-    push(specs, with_default(int_opt("concurrency", char(0),
+    push(specs, with_default(int_opt("concurrency", 0,
         "client connections"), "8"));
-    push(specs, with_default(int_opt("keepalive", char(0),
+    push(specs, with_default(int_opt("keepalive", 0,
         "1 = reuse a connection per worker, 0 = connect per request"), "1"));
-    push(specs, with_default(str_opt("affinity", char(0),
+    push(specs, with_default(str_opt("affinity", 0,
         "CPU affinity mask (hex) for server children; 0 = inherit"), "0"));
-    push(specs, str_opt("servers", char(0),
+    push(specs, str_opt("servers", 0,
         "comma-separated subset of: phorm,phorm-min,phorm-min-thr,rust-std,rust-tokio,node,flask,fastapi,nginx (default all)"));
-    push(specs, with_default(int_opt("workers", char(0),
+    push(specs, with_default(int_opt("workers", 0,
         "server threads where the stack has a knob: PHORM_WORKERS and tokio worker_threads (default = concurrency)"), "0"));
-    push(specs, flag("skip-build", char(0),
+    push(specs, flag("skip-build", 0,
         "do not run cargo build for the Rust servers"));
-    push(specs, str_opt("phorm-min-aot", char(0),
+    push(specs, str_opt("phorm-min-aot", 0,
         "run phorm-min and phorm-min-thr from this AOT image of bench/http/phorm_min_server.phorm (phorm --aot) instead of the compiler"));
-    push(specs, str_opt("demo-aot", char(0),
+    push(specs, str_opt("demo-aot", 0,
         "run the phorm row from this AOT image of scripts/server_demo.phorm instead of the compiler"));
-    push(specs, flag("tls", char(0),
+    push(specs, flag("tls", 0,
         "HTTPS: every server presents scripts/testdata/tls's test certificate, and the client trusts it"));
-    push(specs, with_default(str_opt("python", char(0),
+    push(specs, with_default(str_opt("python", 0,
         "python interpreter for the flask/fastapi servers"),
         DEFAULT_PYTHON));
 
@@ -306,25 +313,25 @@ function main(int argc, char** argv) -> int {
     ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
     if (parsed.tag == ArgsResult<ArgResult>::error) {
         print(`bench/http/http_compare: {parsed.error}`);
-        print(format_usage(string_view("bench/http/http_compare.phorm"), specs));
+        print(format_usage("bench/http/http_compare.phorm", specs));
         return 1;
     }
     ArgResult r = parsed.ok;
 
-    int rounds      = get_int_or(r, string_view("rounds"), 5);
-    int requests    = get_int_or(r, string_view("requests"), 2000);
-    int concurrency = get_int_or(r, string_view("concurrency"), 8);
-    int keepalive   = get_int_or(r, string_view("keepalive"), 1);
-    string mask_hex = string(get_str_or(r, string_view("affinity"), string_view("0")));
-    string want     = string(get_str_or(r, string_view("servers"), string_view("")));
-    string python_exe = string(get_str_or(r, string_view("python"), string_view(DEFAULT_PYTHON)));
+    int rounds      = get_int_or(r, "rounds", 5);
+    int requests    = get_int_or(r, "requests", 2000);
+    int concurrency = get_int_or(r, "concurrency", 8);
+    int keepalive   = get_int_or(r, "keepalive", 1);
+    string mask_hex = get_str_or(r, "affinity", "0");
+    string want     = get_str_or(r, "servers", "");
+    string python_exe = get_str_or(r, "python", DEFAULT_PYTHON);
 
-    int workers = get_int_or(r, string_view("workers"), 0);
+    int workers = get_int_or(r, "workers", 0);
     if (workers <= 0) { workers = concurrency; }
 
-    const string pmin_aot = string(get_str_or(r, string_view("phorm-min-aot"), string_view("")));
-    const string demo_aot = string(get_str_or(r, string_view("demo-aot"), string_view("")));
-    const bool use_tls = get_flag(r, string_view("tls"));
+    const string pmin_aot = get_str_or(r, "phorm-min-aot", "");
+    const string demo_aot = get_str_or(r, "demo-aot", "");
+    const bool use_tls = get_flag(r, "tls");
     const string tls_dir = use_tls ? ROOT + "/scripts/testdata/tls" : string("");
     const string trust = use_tls ? tls_dir + "/localhost.crt.pem" : string("");
     ServerSpec[] all = build_servers(python_exe, workers, pmin_aot, demo_aot, tls_dir);
@@ -348,7 +355,7 @@ function main(int argc, char** argv) -> int {
     for servers : s {
         if (s.label == "rust-std" || s.label == "rust-tokio") { wants_rust = true; }
     }
-    if (wants_rust && !get_flag(r, string_view("skip-build"))) {
+    if (wants_rust && !get_flag(r, "skip-build")) {
         if (!build_rust()) { return 1; }
     }
 
@@ -390,7 +397,7 @@ function main(int argc, char** argv) -> int {
             // dead. Only a server that never binds pays all of it.
             if (!wait_for_server(host, spec.port, 120000)) {
                 print(`[http_compare]   {spec.label}: never accepted on port {spec.port}`);
-                kill(&proc);
+                stop_server(&proc, spec.label);
                 continue;
             }
 
@@ -416,7 +423,7 @@ function main(int argc, char** argv) -> int {
             }
             if (!empty(pairs)) { record_round(&data, &all_tags, spec.label, pairs); }
 
-            kill(&proc);
+            stop_server(&proc, spec.label);
             // Let the listener drop before the next stack binds its own port.
             sleep_ms(200);
         }
