@@ -18,6 +18,13 @@ import wstring;    // PFXImportCertStore takes its password as UTF-16
 
 export using<T> TlsResult = Result<string, T>;
 
+// A HANDSHAKE waits at most this long for the peer's next message, on both sides: one silent that
+// long in the middle of it is gone (or was never a TLS peer: a server that failed to start but
+// whose listening socket still accepts). READS take their wait from the caller (`tls_read_tmo`),
+// because there the silence is the other side working: a model can think for minutes before its
+// first byte.
+const int _TLS_WAIT_MS = 30000;
+
 // ============================================================================
 // SChannel FFI
 // ============================================================================
@@ -54,6 +61,17 @@ const int SECPKG_ATTR_REMOTE_CERT_CONTEXT = 83;
 const int SCH_CREDENTIALS_VERSION = 5;
 const int CERT_ENCODING_X509_PKCS7 = 65537;   // X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
 const int CERT_FIND_ANY = 0;
+// CRYPT_MACHINE_KEYSET (0x20) | PKCS12_ALWAYS_CNG_KSP (0x200): the server's private key stored as
+// a CNG key in the MACHINE's key store, readable only by its creator; TlsServer's destructor
+// deletes it. Measured 2026-12-14, on the Acer and the HP, both Windows 26300:
+//   0 (a legacy CryptoAPI key in the user's store): works interactively; refused in an SSH
+//     session with key authentication (SEC_E_UNKNOWN_CREDENTIALS), which has no user password to
+//     protect a user key with.
+//   + PKCS12_NO_PERSIST_KEY (in memory only): SChannel refuses it anywhere (SEC_E_NO_CREDENTIALS):
+//     it uses the key from another process, which needs it stored.
+//   0x200 alone (CNG, user store): as 0.
+//   0x220: works in both.
+const int PFX_IMPORT_FLAGS = 544;
 
 #from "secur32" {
     extern function AcquireCredentialsHandleA(void* principal, char* package, int usage,
@@ -80,7 +98,18 @@ const int CERT_FIND_ANY = 0;
         void* findPara, void* prevCtx) -> void* as _CertFindInStore;
     extern function CertFreeCertificateContext(void* certCtx) -> int as _CertFreeCertCtx;
     extern function CertCloseStore(void* store, int flags) -> int as _CertCloseStore;
+    extern function CryptAcquireCertificatePrivateKey(void* certCtx, int flags, void* params, u64* key,
+        int* keySpec, int* callerFree) -> int as _CryptAcquireCertKey;
 }
+
+#from "ncrypt" {
+    extern function NCryptDeleteKey(u64 key, int flags) -> int as _NCryptDeleteKey;
+    extern function NCryptFreeObject(u64 obj) -> int as _NCryptFreeObject;
+}
+
+// CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG: the certificate's key as a CNG
+// handle, with no UI.
+const int CRYPT_ACQUIRE_CNG_SILENT = 262208;
 
 // CRYPT_DATA_BLOB: the PFX file's bytes.
 struct CryptDataBlob {
@@ -200,9 +229,21 @@ export struct TlsServer {
     void* store;   // HCERTSTORE the PFX was imported into
 };
 
+// The private key the import stored (PFX_IMPORT_FLAGS: a machine key container) is deleted with
+// the server: one is made on every start, and nothing else would remove it.
 destructor TlsServer {
     if (this.cred !=@ null) { _FreeCredHandle(this.cred); free(this.cred); this.cred =@ null; }
-    if (this.cert !=@ null) { _CertFreeCertCtx(this.cert); this.cert =@ null; }
+    if (this.cert !=@ null) {
+        u64 key = 0;
+        int spec = 0;
+        int callerFree = 0;
+        if (_CryptAcquireCertKey(this.cert, CRYPT_ACQUIRE_CNG_SILENT, null, &key, &spec, &callerFree) != 0) {
+            // NCryptDeleteKey frees the handle when it succeeds.
+            if (_NCryptDeleteKey(key, 0) != 0 && callerFree != 0) { _NCryptFreeObject(key); }
+        }
+        _CertFreeCertCtx(this.cert);
+        this.cert =@ null;
+    }
     if (this.store !=@ null) { _CertCloseStore(this.store, 0); this.store =@ null; }
 }
 
@@ -493,8 +534,12 @@ function _do_handshake(TlsConnection* conn, string host, int flags) -> TlsResult
     int recv_len = 0;
 
     while (rc == SEC_I_CONTINUE_NEEDED || rc == SEC_E_INCOMPLETE_MESSAGE) {
-        SocketRW rd = io_read(conn.socket, recv_buf +@ recv_len, size_t(65536 - recv_len));
+        SocketRW rd = io_read_tmo(conn.socket, recv_buf +@ recv_len, size_t(65536 - recv_len), _TLS_WAIT_MS);
         if (rd.tag == SocketRW::error) { free(recv_buf); return TlsResult<bool>::error(rd.error); }
+        if (rd.tag == SocketRW::timeout) {
+            free(recv_buf);
+            return TlsResult<bool>::error(`the server sent nothing for {_TLS_WAIT_MS / 1000} s during the TLS handshake`);
+        }
         if (rd.bytes <= 0) { rc = -1; break; }
         recv_len += rd.bytes;
 
@@ -595,7 +640,7 @@ function _tls_server_load(const TlsServerFiles* files) -> TlsResult<TlsServer> {
     CryptDataBlob blob = CryptDataBlob{i32(len(bytes)), u8*(data(bytes))};
     wstring password = files.pfx_password;
     TlsServer s;
-    s.store =@ _PFXImportCertStore(&blob, data(&password), 0);
+    s.store =@ _PFXImportCertStore(&blob, data(&password), PFX_IMPORT_FLAGS);
     if (s.store ==@ null) {
         return TlsResult<TlsServer>::error(`{files.pfx}: not imported (a wrong password, or not a PKCS#12 file)`);
     }
@@ -630,7 +675,11 @@ function _tls_accept_on(TlsServer* server, Socket sock) -> TlsResult<TlsConnecti
     int rc = SEC_E_INCOMPLETE_MESSAGE;
     while (true) {
         if (have == 0 || rc == SEC_E_INCOMPLETE_MESSAGE) {
-            SocketRW rd = io_read(sock, buf +@ have, size_t(65536 - have));
+            SocketRW rd = io_read_tmo(sock, buf +@ have, size_t(65536 - have), _TLS_WAIT_MS);
+            if (rd.tag == SocketRW::timeout) {
+                free(buf);
+                return TlsResult<TlsConnection>::error(`the client sent nothing for {_TLS_WAIT_MS / 1000} s during the TLS handshake`);
+            }
             if (rd.tag != SocketRW::bytes || rd.bytes <= 0) {
                 free(buf);
                 return TlsResult<TlsConnection>::error(string("the client closed during the TLS handshake"));
@@ -929,10 +978,6 @@ function _tls_discard(TlsConnection* conn) -> void { _tls_close(conn); }
 // call retried. WANT_WRITE never comes: on Linux OpenSSL writes to a memory BIO, which takes
 // everything (`_tls_flush` sends it), and on macOS to a blocking socket.
 const int _SSL_ERROR_WANT_READ = 2;
-// The HANDSHAKE waits at most this long for the peer: one silent that long in the middle of it is
-// gone. READS take their wait from the caller (`tls_read_tmo`), because there the silence is the
-// other side working: a model can think for minutes before its first byte.
-const int _TLS_WAIT_MS = 30000;
 
 // Retry `rc`? True after what OpenSSL asked for came. What it wrote first goes out first: a
 // handshake writes its message, then waits for the reply to it.

@@ -16,6 +16,7 @@ const size_t REQUEST_BYTES = 20000;
 const size_t REPLY_BYTES = 40000;
 
 int g_listen = 0;
+bool g_listenClosed = false;   // by the server, when it could not start
 string g_serverError = "";
 size_t g_requestSeen = 0;      // bytes of the trusted client's request the server read
 bool g_untrustedRefused = false;   // the server's side of the untrusted client's handshake failed
@@ -47,6 +48,9 @@ actor server() receives int {
     TlsResult<TlsServer> made = tls_server(server_files());
     if (made.tag != TlsResult<TlsServer>::ok) {
         g_serverError = made.error;
+        // The clients' connections are refused rather than left waiting for a handshake.
+        close_socket(Socket::handle(g_listen));
+        g_listenClosed = true;
         return;
     }
     TlsServer srv = move(made.ok);
@@ -102,7 +106,7 @@ function main() -> int {
     fails += ok("a client trusting only the system's certificates is refused", u.tag == TlsResult<TlsConnection>::error);
 
     while (alive(a)) { sleep_ms(20); }
-    close_socket(l);
+    if (!g_listenClosed) { close_socket(l); }
     fails += ok(`the server read the whole request ({g_requestSeen} bytes{empty(g_serverError) ? string("") : string(", ") + g_serverError})`,
                 g_requestSeen == REQUEST_BYTES && empty(g_serverError));
     fails += ok("and its side of the untrusted handshake failed too", g_untrustedRefused);
