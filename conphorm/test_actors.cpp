@@ -1868,6 +1868,42 @@ TEST_CASE("Actor - killed mid-receive runs frame dtor for owned string",
             return 0;)").c_str(), 0);
 }
 
+// The same source compiles to the same code. Drop elaboration splits a body at each suspension
+// site for its kill-unwind edge, and the order of the splits numbers the suspend points (the
+// immediates before each suspension) and orders the frame destructor's cases. It sorted the
+// sites by block POINTER, so two compiles -- two heaps -- numbered them differently. Two
+// Runtimes compile the body below; several sites in different blocks, each with an owned value
+// alive across it, so the order matters.
+TEST_CASE("Actor - a body's suspend points are numbered the same in every compile",
+          "[actors][cleanup]") {
+    const std::string src = R"(
+        import string;
+        actor waiter() receives int {
+            string a = "first-owned-value";
+            int x = receive();
+            if (x > 0) {
+                string b = "second-owned-value";
+                int y = receive();
+                if (y > 1) { string c = "third-owned-value"; int z = receive(); }
+            } else {
+                string d = "fourth-owned-value";
+                int w = receive();
+            }
+            for 0..3 : i { string e = "loop-owned-value"; int v = receive(); }
+        }
+        function main() -> int { return 0; }
+    )";
+    const std::string first = codeDumpOf(src, "asm");
+    const std::string second = codeDumpOf(src, "asm");
+    for (const char* fn : {"waiter", "__frame_dtor_waiter"}) {
+        const std::string a = functionAsm(first, fn);
+        INFO(fn);
+        REQUIRE(!a.empty());
+        CHECK(a == functionAsm(second, fn));
+    }
+    REQUIRE(countOf(functionAsm(first, "waiter"), "unwind.cont.") >= 2);   // the sites were split
+}
+
 TEST_CASE("Actor - normal completion past receive leaves currentSuspendId clean",
           "[actors][cleanup][exec]") {
     // Counterpart of the kill-before-receive case: receive returns

@@ -2759,9 +2759,12 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
             sites.push_back({blk, i});
         }
     }
-    // Last site first within a block: a split keeps the earlier indices valid.
+    // Last site first within a block: a split keeps the earlier indices valid. Blocks by id, not
+    // by pointer: the order the sites are split in is the order their unwind blocks are created,
+    // which numbers the suspend points and orders the frame destructor's cases, so pointer order
+    // (heap addresses, different every run) made the same source compile to different bytes.
     std::sort(sites.begin(), sites.end(), [](const Site& a, const Site& b) {
-        return a.block != b.block ? a.block < b.block : a.call > b.call;
+        return a.block != b.block ? a.block->id < b.block->id : a.call > b.call;
     });
     // LICM's slot promotion has already put phis in the IR (a promoted slot's value at a loop's
     // exits), keyed by position on their block's predecessors: snapshot them, and give each split
