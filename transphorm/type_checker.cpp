@@ -4513,10 +4513,9 @@ bool TypeChecker::shouldAutoInline(const Node& funcDecl, bool recordStats, bool 
     assert(funcDecl.kind == NodeKind::FUNCTION_DECL);
     const auto& fd = funcDecl.functionDecl;
 
-    // Global kill-switch: PHORM_NO_INLINE=1 disables auto-inlining. Useful
-    // for debugging IR/drop elaboration issues that get hidden by inlining.
-    static const bool noInline = kNoInline.asBool();
-    if (noInline) return false;
+    // Not at -O0, nor under no-inline (a kill switch for IR / drop elaboration issues that
+    // inlining hides).
+    if (!autoInlineAtOptLevel(ModuleLoader::getOptLevel())) return false;
     static const bool statsOn = kInlineStats.asBool();
 
     // #noinline directive: a per-function opt-out escape hatch. An

@@ -14,7 +14,6 @@
 #include <transphorm/comptime_defines.h>   // ComptimeDefineRegistry
 #include <transphorm/module_loader.h>      // ModuleLoader, getModuleFilename (module fixture)
 #include <transphorm/parser.h>             // Parser::parseExpression to build the condition AST
-#include <transphorm/phorm_flags.h>         // kNoInline (the [no-inline] gate config disables auto-inline)
 #include <transphorm/phorm_runtime.h>
 
 #include <conphorm/catch.hpp>
@@ -423,8 +422,8 @@ function main() -> int { return ctrl(21) + held(21); }
     // #noinline keeps the CALL in every config — the load-bearing invariant.
     REQUIRE(mainHasCall(*ir, ISYM("held")));
     // The contrast (control inlines away) only holds when auto-inline is on;
-    // the [no-inline] gate config disables it globally, inlining nothing.
-    if (!kNoInline.asBool()) {
+    // -O0 and the [no-inline] gate config inline nothing.
+    if (testAutoInlines()) {
         REQUIRE_FALSE(mainHasCall(*ir, ISYM("ctrl")));
     }
 }

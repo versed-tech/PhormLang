@@ -8,7 +8,6 @@
 // through N expansions takes the shrink at all N.
 
 #include <transphorm/module_loader.h>
-#include <transphorm/phorm_flags.h>             // kNoInline
 #include <transphorm/phorm_runtime.h>
 
 #include <conphorm/catch.hpp>
@@ -38,8 +37,8 @@ void checkHotOnlyBodyTravels(const char* module, const char* moduleText, const c
     REQUIRE(result.has_value());
     CHECK(*result == 50);
 
-    // The [no-inline] gate config disables auto-inline globally, so nothing expands there.
-    if (!kNoInline.asBool()) {
+    // -O0 and the [no-inline] gate config do not auto-inline, so nothing expands there.
+    if (testAutoInlines()) {
         Runtime irRt;
         irRt.addModuleSearchPath(dir.string());
         IR* ir = generateTestIR(irRt, src);
@@ -221,7 +220,7 @@ TEST_CASE("InlineCensus: a specialization built elsewhere keeps its builder's in
         REQUIRE(result.has_value());
         CHECK(*result == 38);
     }
-    if (!kNoInline.asBool()) {
+    if (testAutoInlines()) {
         Runtime irRt;
         irRt.addModuleSearchPath(dir.string());
         IR* ir = generateTestIR(irRt, src);
@@ -293,7 +292,7 @@ TEST_CASE("InlineCensus: an expansion that keeps its body duplicates the calls i
 // so its body must stay for the pointer call.
 TEST_CASE("InlineCensus: a called-once body is gone once its one call site expands",
           "[inline][census][regression]") {
-    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    if (!testAutoInlines()) return;   // -O0 and the [no-inline] gate config expand nothing
     Strng source = Strng((kRecursiveSink + R"(
         function helper(int x) -> int {
             int a = x * 3 + sink(x);
@@ -337,7 +336,7 @@ TEST_CASE("InlineCensus: a called-once body is gone once its one call site expan
 // pushes on every append). `fast` must keep calling `slow`.
 TEST_CASE("InlineCensus: no called-once shrink into a body that expands elsewhere",
           "[inline][census][regression]") {
-    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    if (!testAutoInlines()) return;   // -O0 and the [no-inline] gate config expand nothing
     Strng source = Strng((kRecursiveSink + R"(
         function slow(int x) -> int {
             int b = x * 5 + sink(x);
@@ -381,7 +380,7 @@ TEST_CASE("InlineCensus: no called-once shrink into a body that expands elsewher
 // and the expansions would more than double it, so some stay calls.
 TEST_CASE("InlineGrowth: a large function stops expanding hot-only calls past its growth limit",
           "[inline][growth]") {
-    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    if (!testAutoInlines()) return;   // -O0 and the [no-inline] gate config expand nothing
     std::string src =
         "function later(int x) -> int {\n"
         "    if (x > 1000000) { return later(x - 1); }\n"

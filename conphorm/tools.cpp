@@ -117,6 +117,10 @@ bool testUsesSsaRegalloc() {
     return ssaRegallocAtOptLevel(static_cast<int>(g_testOptLevel));
 }
 
+bool testAutoInlines() {
+    return autoInlineAtOptLevel(static_cast<int>(g_testOptLevel));
+}
+
 IR* runZeroThenIR(Runtime& irRt, const char* source) {
     auto result = Runtime().run(Strng(source), g_testOptLevel);
     REQUIRE(result.has_value());

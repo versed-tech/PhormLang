@@ -126,6 +126,10 @@ bool ssaRegallocAtOptLevel(int optLevel) {
     return kSsaRegalloc.asBool() || optLevel >= 1;
 }
 
+bool autoInlineAtOptLevel(int optLevel) {
+    return !kNoInline.asBool() && optLevel >= 1;
+}
+
 bool framelessAtOptLevel(int optLevel) {
     return snapshotCodegenFlags(optLevel).omitFp && ssaRegallocAtOptLevel(optLevel);
 }

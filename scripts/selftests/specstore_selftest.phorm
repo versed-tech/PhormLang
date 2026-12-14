@@ -213,7 +213,11 @@ function main() -> int {
     //                 the claim, steals, waits for the #run's build and takes its copy.
     //   box_sum<u8>   ss_right's backend job holds until ss_steal steals it; nobody else
     //                 builds it, so the job fills and the steal returns filled.
+    // At -O1: the #run's box_sum<i64> is a keyed backend job only when box_sum is inlined into
+    // the #run. -O0 does not auto-inline, and a #run's call is then built on demand, locally
+    // and unkeyed (parallel_glue_build.md), so there is no job for ss_left to steal.
     string[] holds;
+    holds.push(string("-O1"));
     holds.push(string("--flag"));
     // A specialization's name module-qualifies its type arguments: Array<ss_box.Box<i64>>.
     holds.push(string("spec-hold-fill=box_sum@Array<ss_box.Box<i64>>@ss_comptime=intent"));

@@ -74,6 +74,10 @@ CodegenFlags snapshotCodegenFlags(int optLevel);
 // build-level guard forces SSA from -O1 up regardless of the flag.
 bool ssaRegallocAtOptLevel(int optLevel);
 
+// Does a compile at `optLevel` auto-inline? Not at -O0, which runs what correctness needs
+// (an explicit #inline still expands); never under no-inline.
+bool autoInlineAtOptLevel(int optLevel);
+
 // Does a compile at `optLevel` address frame slots off RSP (FRAMELESS)
 // rather than through an RBP frame pointer? Frameless at -O1/-O2 by default.
 //

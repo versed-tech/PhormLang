@@ -3,7 +3,6 @@
 
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
-#include <transphorm/phorm_flags.h>     // kNoInline
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/analyses/reachability.h>
@@ -176,8 +175,8 @@ TEST_CASE("ConstProp: an FP constant's bits moved to a GPR fold to MOV_RI", "[cf
         function main() -> int { return 0; }
     )", "f");
     REQUIRE(cfg);
-    // The [no-inline] gate config leaves bit_cast a call, so f holds no move to fold.
-    if (kNoInline.asBool()) return;
+    // Without auto-inlining (-O0, the [no-inline] gate config) bit_cast stays a call, so f holds no move to fold.
+    if (!testAutoInlines()) return;
     REQUIRE(constPropCountDefs(*cfg, {Op::MOVD_RX, Op::VMOVD_RX}) == 1);   // the shape under test, before the pass
 
     AnalysisManager am(rt.callables);

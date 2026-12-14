@@ -13,7 +13,6 @@
 
 #include <transphorm/callable_registry.h>
 #include <transphorm/ir_core.h>
-#include <transphorm/phorm_flags.h>  // kNoInline
 #include <transphorm/phorm_runtime.h>
 
 #include <conphorm/catch.hpp>
@@ -134,9 +133,9 @@ TEST_CASE("InlineParams: a field address of a by-address parameter keeps its SRO
     // the credit at the `&` itself, nor miss the global store. (`pick` compares the cast
     // address rather than RETURNING it, string's `data` shape, which the borrow check
     // refuses for a by-value parameter.)
-    // The facts are stamped on a function marked inline, and the [no-inline] gate config
-    // disables auto-inline globally.
-    if (kNoInline.asBool()) return;
+    // The facts are stamped on a function marked inline, and -O0 and the [no-inline] gate
+    // config do not auto-inline.
+    if (!testAutoInlines()) return;
     Runtime rt;
     IR* ir = generateTestIR(rt, R"(
         struct Trio { i64 a; i64 b; i64 c; }
@@ -179,7 +178,7 @@ TEST_CASE("InlinePrice: a widening costs the same written or implicit",
     // and int-to-double operand. Pricing only the written one put regex_native's
     // _simd_memmem_sse on the threshold's edge, and removing a no-op conversion there decided
     // whether its dispatcher was inlined into a dozen callers.
-    if (kNoInline.asBool()) return;
+    if (!testAutoInlines()) return;
     Runtime rt;
     IR* ir = generateTestIR(rt, R"(
         function wide(i64 v) -> i64 { return v + 1; }
@@ -235,7 +234,7 @@ TEST_CASE("InlinePrice: a function's price does not depend on where its callees 
     // call: `find2` cost 55 with `scan` below it and 40 with `scan` above (regex_native's
     // `_simd_memmem` over `_simd_memmem_avx`). Two functions calling each other are recursion
     // to each other, whichever comes first.
-    if (kNoInline.asBool()) return;
+    if (!testAutoInlines()) return;
     const std::string scan =
         "function scan(const u8* p, size_t n, u8 c) -> size_t {\n"
         "    size_t i = 0;\n"
@@ -282,7 +281,7 @@ TEST_CASE("InlinePrice: a keyword #inline constructor is measured",
     // A constructor is never auto-inlined, so its measurement returned before it began; but one
     // declared `#inline` (math's `dd`) expands wherever it is called, and a caller's price walks
     // it in place. Unmeasured, it read there as a plain call.
-    if (kNoInline.asBool()) return;
+    if (!testAutoInlines()) return;
     Runtime rt;
     IR* ir = generateTestIR(rt, R"(
         struct P { double a; double b; }
@@ -310,7 +309,7 @@ TEST_CASE("InlinePrice: a keyword #inline constructor is measured",
 // shape: two calls out, or the one call not returned. Each is called twice so no called-once
 // shrink takes its body.
 TEST_CASE("Inline facts: the fast-path shape is labelled", "[inline][fastpath]") {
-    if (kNoInline.asBool()) return;   // the [no-inline] gate config measures no inline facts
+    if (!testAutoInlines()) return;   // -O0 and the [no-inline] gate config measure no inline facts
     Runtime rt;
     IR* ir = generateTestIR(rt, R"(
         function slow(int x) -> int {
@@ -372,7 +371,7 @@ TEST_CASE("Inline facts: the fast-path shape is labelled", "[inline][fastpath]")
 // hints. `big` (cost 65) expands on its shape alone; `midNot` (80, two calls out: no shape) stays a
 // call; `bigger` (135) expands where its `k` is a literal and stays a call where it is not.
 TEST_CASE("Inline: a fast-path callee gets the hinted straight-line limit", "[inline][fastpath]") {
-    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    if (!testAutoInlines()) return;   // -O0 and the [no-inline] gate config expand nothing
     const char* src = R"(
         function slow(int x) -> int {
             if (x > 1000000) { return slow(x - 1); }

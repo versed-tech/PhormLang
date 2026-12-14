@@ -59,6 +59,9 @@ extern OptLevel g_testOptLevel;
 // it reads false at -O2, where SSA runs regardless.
 bool testUsesSsaRegalloc();
 
+// Whether a compile at g_testOptLevel auto-inlines: not at -O0, never under no-inline.
+bool testAutoInlines();
+
 // The `string` module's string type, by ordinary unqualified lookup.
 //
 // There is no builtin slot for it: `string` is a module-defined struct like any

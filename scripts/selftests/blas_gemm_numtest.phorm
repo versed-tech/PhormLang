@@ -12,6 +12,10 @@
 //     either side of its thresholds; its workspace C's size, which shows it was taken;
 //   * the argument positions CBLAS names, lwork included.
 // The OpenBLAS comparison is bench/blas/blas_bench.phorm --check.
+//
+// Not interpreted at -O0: without inlining every element access is an interpreted call, past
+// the sweep's per-run bound. The interpreter checks it at -O2, the JIT at both levels.
+// selftest-configs: interp-O2 jit-O0 jit-O2
 import std;
 import rng;
 import blas;
