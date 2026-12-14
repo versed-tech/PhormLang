@@ -1319,6 +1319,39 @@ TEST_CASE("Peephole: XMM copy propagation never renames a scalar op into 16..31"
     CHECK(*r == 0);
 }
 
+// robots' p6dCompareS2, reduced cut by cut. `band` merges the two double parameters through a
+// PHI, which is each parameter's only use. The low-bank forbid read a value's uses through
+// getXmmUses, which lists no PHI input, so on AVX-512 the parameter took xmm16, and the
+// to_precision calls it is live across were bracketed by an 8-byte spill: a VEX-only MOVSD,
+// "MOVSD_MR has no EVEX form" at -O2. #noinline keeps the parameters parameters (inlined into
+// main, they are constants). Without AVX-512 there is no upper bank, and the test only runs.
+TEST_CASE("Colouring: a scalar used only as a PHI input stays in xmm0..15",
+          "[cfg][regalloc][evex][exec][regression]") {
+    const char* src = R"phorm(
+        import string;
+        struct cmpResult { bool ok; string report; }
+        #noinline function pickBands(const double band1, const double band2) -> cmpResult {
+            cmpResult out;
+            string rep;
+            for 0..2 : q {
+                const i64 kt = q == 0 ? 499 : 999;
+                const double band = q == 0 ? band1 : band2;
+                rep += to_precision(band, 8);
+            }
+            out.report = rep;
+            return out;
+        }
+        function main() -> int {
+            const cmpResult r = pickBands(0.008, 0.025);
+            return r.report == "0.0080.025" ? 0 : 1;
+        }
+    )phorm";
+    Runtime rt;
+    auto r = rt.run(Strng(src), g_testOptLevel);
+    REQUIRE(r.has_value());
+    CHECK(*r == 0);
+}
+
 // A local written and then copied whole through a pointer (`Big z; z.a = k; *dst = z;`, a
 // buffer's elements reset from a zeroed temporary) is a temporary: the copy's destination
 // takes the writes directly, and the temporary, which nothing else reads, goes with its copy.
