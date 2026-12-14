@@ -306,6 +306,16 @@ the same whatever the thread count. A compile's tasks can be drawn as a Gantt ch
 per thread. How it works, and how to draw the chart:
 [docs/parallel_compilation.md](docs/parallel_compilation.md).
 
+### Web servers and WebSockets
+
+An HTTP/1.1 server with routing, middleware and streamed responses (server-sent events), a
+WebSocket server and client, and HTTPS and WSS through the platform's TLS, each connection an
+actor. The WebSocket side passes the Autobahn test suite in full. Over HTTP, hand-written Phorm
+servers run level with hand-written Rust: on Linux within 2-5% of Rust's thread-per-connection
+server, and 10% ahead of tokio at 32 connections; over HTTPS they trail Rust (OpenSSL against
+rustls) on Linux and lead it (SChannel) on Windows. The API, and the full comparison against Rust,
+Node.js, Python and nginx on two machines: [docs/web.md](docs/web.md).
+
 The language reference is
 [a PDF with each release](https://github.com/versed-tech/PhormLang/releases/latest/download/phorm-reference.pdf);
 its source is in `reference/` (LaTeX; build it with `pdflatex phorm-reference.tex`, twice for the

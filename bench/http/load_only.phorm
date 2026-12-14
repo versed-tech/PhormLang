@@ -1,0 +1,35 @@
+// load_only.phorm -- httpload against a server started elsewhere, with the client's own cost.
+//
+//     phorm bench/http/load_only.phorm PORT REQUESTS [CONNECTIONS] [TRUST_PEM]
+//
+// Keep-alive connections (8 by default, as http_compare drives them) on /hello?name=Phorm, after a
+// warm-up on /; HTTPS when TRUST_PEM (the server's certificate) is given. Prints the wall time,
+// req/s and the client's own CPU per request: what tells a server's limit from the load
+// generator's, which http_compare's table alone cannot (servers bunched at one rate).
+import os;         // parse_int, cpu_times
+import string;
+import httpload;
+
+function main(int argc, char** argv) -> int {
+    int port = 0;
+    int requests = 0;
+    int conns = 8;
+    if (argc < 3 || !parse_int(argv[1], &port) || !parse_int(argv[2], &requests) ||
+        (argc > 3 && !parse_int(argv[3], &conns))) {
+        print("usage: load_only.phorm PORT REQUESTS [CONNECTIONS] [TRUST_PEM]");
+        return 1;
+    }
+    const string trust = argc > 4 ? string(argv[4]) : string("");
+    if (!wait_for_server("127.0.0.1", port, 60000)) {
+        print(`no server on {port}`);
+        return 1;
+    }
+    LoadResult warm = http_load_tls("127.0.0.1", port, "/", 2000, conns, 1, 5000, trust);
+    CpuTimes c0 = cpu_times();
+    LoadResult r = http_load_tls("127.0.0.1", port, "/hello?name=Phorm", requests, conns, 1, 5000, trust);
+    CpuTimes c1 = cpu_times();
+    const double user = double(c1.user_us - c0.user_us);
+    const double all = user + double(c1.system_us - c0.system_us);
+    print(`ok {r.ok}/{r.attempted} in {to_fixed(r.elapsed_ms, 1)} ms: {to_fixed(r.ok / r.elapsed_ms * 1000.0, 0)} req/s; client CPU {to_fixed(all / r.ok, 3)} us/req (user {to_fixed(user / r.ok, 3)})`);
+    return 0;
+}
