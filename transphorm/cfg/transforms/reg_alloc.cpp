@@ -81,6 +81,7 @@ bool RegisterAllocator::run(CFG& cfg, AnalysisManager& am) {
     // loop-extend / coalesce below (five consumers). The CFG block structure is
     // stable from here until rewriteInstructions (which rebuilds block bodies).
     rpo_ = cfg.reversePostOrder();
+    markIncomingHolds();
 
     // Phase 1: Build live intervals
     buildIntervals(cfg);
@@ -208,6 +209,21 @@ void RegisterAllocator::finalizeStackSize(CFG& cfg) {
 // Phase 1: Build Live Intervals
 // =========================================================================
 
+// How many instructions after `ins[i]` its parallel-move group runs: the distance to the
+// group's FLAG_PM_LAST copy, 0 for an instruction in no group. A group's copies happen at
+// once (CopyEliminationSsa resolves them as one move), so each member's destination is
+// live until the last of them: two members on one register leave one value, not two.
+// (SysV's six integer parameters: an unused one's copy kept RCX and the next was given
+// RCX too, `rcx <- rcx | rcx <- r8`, and the group resolved to the wrong value.)
+static size_t parallelGroupTail(const std::vector<Instruction>& ins, size_t i) {
+    if (!ins[i].hasFlag(FLAG_PM_MEMBER)) return 0;
+    size_t j = i;
+    while (j < ins.size() && !ins[j].hasFlag(FLAG_PM_LAST)) ++j;
+    if (j == ins.size())
+        throw std::runtime_error("parallelGroupTail: a parallel-move member with no FLAG_PM_LAST after it in its block");
+    return j - i;
+}
+
 void RegisterAllocator::buildIntervals(CFG& cfg) {
     CFG_DEBUG_PRINT("RegAlloc", "Building live intervals\n");
 
@@ -272,6 +288,7 @@ void RegisterAllocator::buildIntervals(CFG& cfg) {
         if (x64::isVirtualReg(instr.rd) && !InstrAccess::isXmmVirtual(instr.rd, func_)) {
             // For memory stores and DROP, rd is a USE, not a DEF
             updateInterval(instr.rd, globalIdx, !isRdAUse);
+            if (!isRdAUse) updateInterval(instr.rd, globalIdx + parallelGroupTail(block->irBlock->instructions, localIdx), false);
         }
 
         // Update intervals for source registers (uses)
@@ -638,7 +655,9 @@ void RegisterAllocator::verifyLegacyXmmAllocation(CFG& cfg) {
         };
         if (iv.crossesCall && !x64::kCalleeSavedRegs.contains(iv.physReg))
             fail("it is live across a CALL (caller-saved is clobbered)");
-        if (isClobberedInside(iv.physReg, iv)) fail("that register is written inside its live range (an #asm clobber or pin)");
+        if (isClobberedInside(iv.physReg, iv))
+            fail("that register is written or held inside its live range (an #asm clobber or pin, "
+                 "or an incoming parameter not yet read)");
     }
 }
 
@@ -679,7 +698,7 @@ void RegisterAllocator::verifyLegacyAllocation(CFG& cfg) {
             fail("that physreg is in its per-operand forbid mask (operandConstraints)");
         if (isClobberedInside(r, iv))
             fail("that physreg is written or held inside its live range "
-                 "(a param-reg marshal or an #asm pin)");
+                 "(a param-reg marshal, an #asm pin, or an incoming parameter not yet read)");
     }
 }
 
@@ -1202,8 +1221,30 @@ bool RegisterAllocator::isClobberedInside(VReg reg, const LiveInterval& itv) con
     // co-located def of a different reg -- harmless); a clobber at itv.end is at
     // itv's last-use instruction, which reads itv before any write; anything in
     // between overwrites itv's value. physDefPoints_[reg.num()] is ascending, so
-    // binary-search it.
-    return anySiteInOpenRange(physDefPoints_.at(reg.num()), itv.start, itv.end);
+    // binary-search it. An interval starting before an incoming value's last read
+    // would overwrite that value at its own def.
+    return itv.start < incomingHeldUntil_.at(reg.num()) ||
+           anySiteInOpenRange(physDefPoints_.at(reg.num()), itv.start, itv.end);
+}
+
+void RegisterAllocator::markIncomingHolds() {
+    incomingHeldUntil_.fill(0);
+    if (rpo_.empty()) return;
+    // The entry block is first in RPO, so its local index is the global one.
+    PhysRegSet written;
+    VRegList uses;
+    size_t idx = 0;
+    for (const Instruction& in : rpo_.front()->irBlock->instructions) {
+        if (InstrAccess::isFullClobberCall(in.op)) break;   // nothing arriving survives a call
+        uses.clear();
+        InstrAccess::getAllUses(in, uses);
+        for (VReg u : uses)
+            if ((x64::isPhysicalReg(u) || x64::isPhysicalXmm(u)) && !written.holds(u))
+                incomingHeldUntil_[u.num()] = idx;
+        for (VReg d : {InstrAccess::getGprDef(in), InstrAccess::getXmmDef(in)})
+            if (x64::isPhysicalReg(d) || x64::isPhysicalXmm(d)) written.add(d);
+        ++idx;
+    }
 }
 
 void RegisterAllocator::noteIfCalleeSaved(VReg reg) {
@@ -1905,7 +1946,9 @@ void RegisterAllocator::buildXmmIntervals(CFG& /*cfg*/) {
     auto& rpoBlocks = rpo_;   // shared RPO, computed once in run()
     size_t globalIdx = 0;
     for (auto* block : rpoBlocks) {
-        for (const Instruction& instr : block->irBlock->instructions) {
+        const auto& blockInstrs = block->irBlock->instructions;
+        for (size_t localIdx = 0; localIdx < blockInstrs.size(); ++localIdx) {
+            const Instruction& instr = blockInstrs[localIdx];
             // XMM operands come from the authoritative shared classifier
             // (InstrAccess::getXmmDef / getXmmUses), which is data-driven off
             // isRdFP / isRsFP + inphorm's implicit_xmm_uses table column,
@@ -1916,6 +1959,7 @@ void RegisterAllocator::buildXmmIntervals(CFG& /*cfg*/) {
             const VReg xmmDef = isCallOp(instr.op) ? NO_REG : InstrAccess::getXmmDef(instr);
             if (xmmDef != NO_REG && InstrAccess::isXmmVirtual(xmmDef, func_)) {
                 updateXmmInterval(xmmDef, globalIdx, true);
+                updateXmmInterval(xmmDef, globalIdx + parallelGroupTail(blockInstrs, localIdx), false);
             }
             VRegList xmmUses;
             InstrAccess::getXmmUses(instr, xmmUses);

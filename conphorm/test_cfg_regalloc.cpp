@@ -903,3 +903,32 @@ TEST_CASE("RegAlloc: the legacy allocator reuses a spill slot once its intervals
     CHECK(four < 2 * one);
     requireRunsClean(Strng(source(4).c_str(), source(4).size()), 0);
 }
+
+// The legacy allocator keeps a parameter's arrival register until its copy reads it, and gives
+// the copies of one parameter group distinct registers. SysV passes six integers and eight
+// doubles in registers: four unused doubles' copies all landed on xmm4, where the fifth arrives
+// (`e` read the fourth), and an unused integer's copy kept RCX while the closure arriving in R8
+// was given RCX too (`rcx <- rcx | rcx <- r8`). Win64's four never reach either; the legacy
+// allocator runs at -O0, so this guards the Linux -O0 legs.
+TEST_CASE("RegAlloc: the legacy allocator keeps arrival registers until their parameters are read",
+          "[regalloc]") {
+    FlagOverride legacy("ssa-regalloc", "0");
+    const char* source = R"(
+        function<C> apply5(int a, int b, int c, int d, C comp) -> bool { return comp(a, b); }
+        #noinline function last_two(double a, double b, double c, double d, double e, double f) -> double {
+            return e * 100.0 + f;
+        }
+        function main() -> int {
+            if (!apply5(1, 2, 3, 4, closure(int x, int y) -> bool { return x < y; })) { return 1; }
+            if (last_two(1.0, 2.0, 3.0, 4.0, -1.5, 2.5) != -147.5) { return 2; }
+            return 0;
+        }
+    )";
+    // The integer group computes the right value either way; its double write is what
+    // PHORM_VERIFY's copy-group check names (copy-group-transfer).
+    Runtime rt;
+    auto cfg = buildCFGForFunction(rt, source, "apply5");
+    REQUIRE(cfg);
+    requirePipelineVerifies(rt, *cfg, OptLevel::O0);
+    requireRunsClean(source, 0);
+}

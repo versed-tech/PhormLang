@@ -194,6 +194,12 @@ private:
     // crossesCall/Div/Shift flags cover the *implicit* clobber points; this covers the
     // explicit ones.
     std::array<ArenaVec<size_t>, kVecBase + kFileSpan> physDefPoints_;
+    // incomingHeldUntil_[R.num()] = the last instruction index at which the entry block reads
+    // the value physical register R arrived with (a parameter), before anything writes R; 0
+    // if it reads none. A value defined before that point cannot take R: its def would
+    // overwrite the parameter before its copy reads it. (SysV passes eight doubles and six
+    // integers in registers, so four unused parameters' copies landed on the fifth's xmm4.)
+    std::array<size_t, kVecBase + kFileSpan> incomingHeldUntil_;
     // The registers held at the scan position, both files (the GPR scan and the XMM scan
     // each touch only their own).
     PhysRegSet allocated_;
@@ -248,10 +254,12 @@ private:
     // Record `reg` in usedCalleeSaved_ when the ABI makes it callee-saved.
     void noteIfCalleeSaved(VReg reg);
 
-    // True iff physical register `reg` (either file) is explicitly written by some
-    // instruction strictly inside `(itv.start, itv.end)` -- so `itv`'s
-    // value would be clobbered there if allocated `reg`.
+    // True iff physical register `reg` (either file) cannot hold `itv`: some instruction
+    // strictly inside `(itv.start, itv.end)` explicitly writes it, or `itv` starts while
+    // `reg` still holds an incoming value the entry block reads later (incomingHeldUntil_).
     bool isClobberedInside(VReg reg, const LiveInterval& itv) const;
+    // Fills incomingHeldUntil_ from the entry block.
+    void markIncomingHolds();
     // The interval of a GPR virtual, or null: a physical register, an XMM virtual (those stay
     // virtual) or a vreg with no interval.
     const LiveInterval* gprIntervalOf(VReg r);
