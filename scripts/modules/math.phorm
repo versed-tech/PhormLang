@@ -75,6 +75,14 @@ export #inline function fmin(double a, double b) -> double {
 export #inline function isfinite(double x) -> bool {
     return (bit_cast<u64>(x) & 0x7FF0000000000000) != 0x7FF0000000000000;
 }
+// A NaN: the exponent all ones and a nonzero fraction, whatever the sign.
+export #inline function isnan(double x) -> bool {
+    return (bit_cast<u64>(x) & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000;
+}
+// +INF or -INF: the exponent all ones and a zero fraction.
+export #inline function isinf(double x) -> bool {
+    return (bit_cast<u64>(x) & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000;
+}
 
 // =============================================================================
 // exp and log: table-driven, branch-free, so a loop over them vectorizes.
@@ -83,6 +91,7 @@ export #inline function isfinite(double x) -> bool {
 // =============================================================================
 
 export const double INF = #run { return bit_cast<double>(u64(0x7FF0000000000000)); };   // static, so it folds
+export const double NAN = #run { return bit_cast<double>(u64(0x7FF8000000000000)); };   // the quiet NaN
 const double SHIFTER = 6755399441055744.0;   // 1.5 * 2^52: x + it rounds x to an integer in its low bits
 
 // The exp reduction (glibc's method): the low bits of z = x 128 / ln 2 + 1.5 * 2^52 are

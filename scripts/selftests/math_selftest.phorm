@@ -562,8 +562,28 @@ function normal_distribution() -> int {
     return fails;
 }
 
+#noinline function class_of(double x) -> int { return (isnan(x) ? 4 : 0) + (isinf(x) ? 2 : 0) + (isfinite(x) ? 1 : 0); }
+
+// isnan / isinf / isfinite: exactly one holds for every double, read from the bits, so a
+// NaN of either sign or payload is a NaN and the largest finite and the smallest subnormal
+// are finite. INF and NAN are the exported constants.
+function classification() -> int {
+    int fails = 0;
+    const double<6> finite = [0.0, -0.0, 1.0, -2.5, 5e-324, 1.7976931348623157e308];
+    for 0..6 : i { fails += ok(`{finite[i]} is finite only`, class_of(finite[i]) == 1); }
+    fails += ok("INF is infinite only", class_of(INF) == 2);
+    fails += ok("-INF is infinite only", class_of(-INF) == 2);
+    fails += ok("NAN is a NaN only", class_of(NAN) == 4);
+    fails += ok("-NAN is a NaN only", class_of(-NAN) == 4);
+    fails += ok("a signalling NaN's bits are a NaN", class_of(bit_cast<double>(u64(0x7FF0000000000001))) == 4);
+    fails += ok("INF * 0 is a NaN", class_of(INF * 0.0) == 4);
+    fails += ok("NAN is not equal to itself", NAN != NAN);
+    return fails;
+}
+
 function main() -> int {
     int fails = 0;
+    fails += classification();
     fails += normal_distribution();
     fails += hard("exp_d128 hard cases", &EXP_HARD_F[0], 2, exp_d128_1, exp_d128_n);
     fails += hard("log_d128 hard cases", &LOG_HARD_F[0], 6, log_d128_1, log_d128_n);
