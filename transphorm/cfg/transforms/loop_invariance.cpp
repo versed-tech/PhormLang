@@ -3,6 +3,7 @@
 #include <inphorm/ir_ops.h>             // defThroughCopies: the copy and extend ops
 #include <inphorm/x64_regs.h>           // defInstrOf: x64::isVirtualReg
 
+#include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>         // Function::name (DefInstrIndex::check's diagnostic)
 #include <transphorm/ir_instruction.h>
@@ -19,6 +20,7 @@
 // ============================================================================
 
 DefBlockMap buildDefBlockMap(CFG& cfg) {
+    CFG_PASS_TIME("Build::DefBlockMap");
     DefBlockMap defBlk;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -31,6 +33,7 @@ DefBlockMap buildDefBlockMap(CFG& cfg) {
 }
 
 DefInstrMap buildDefInstrMap(CFG& cfg) {
+    CFG_PASS_TIME("Build::DefInstrMap");
     DefInstrMap defIns;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;

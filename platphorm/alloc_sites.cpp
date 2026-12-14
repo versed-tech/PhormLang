@@ -31,6 +31,10 @@ struct AllocSite {
     int depth;
     size_t liveBytes;
     size_t liveCount;
+    // Every allocation made here, freed or not: the churn a compile pays the allocator for,
+    // which the live totals cannot show (a block freed a moment later leaves them unchanged).
+    size_t allocCount;
+    size_t allocBytes;
 };
 
 // `size` and a site's live totals are WEIGHTED: a sampled small block stands for g_rate blocks,
@@ -119,6 +123,8 @@ void phorm_alloc_site_record(void* p, size_t size) {
         }
         s.sites[site].liveBytes += size * weight;
         s.sites[site].liveCount += weight;
+        s.sites[site].allocBytes += size * weight;
+        s.sites[site].allocCount += weight;
     }
     {
         Shard& sh = shardFor(p);
@@ -166,27 +172,21 @@ static bool isAllocatorFrame(const char* sym) {
     return false;
 }
 
-void phorm_alloc_sites_report(int top, int frameLimit) {
-    if (!phorm_alloc_sites_active()) return;
-    tl_inside = true;
-    AllocSiteState& s = state();
-    std::vector<AllocSite> snapshot;
-    {
-        std::lock_guard<std::mutex> lk(s.sitesMu);
-        snapshot = s.sites;
-    }
+static double toMB(size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
+
+// The `top` stacks highest in `metric`, each with `numbers` (its figures, formatted) and up to
+// `frameLimit` frames that are not the allocator's.
+template <class Numbers>
+static void printTopStacks(const std::vector<AllocSite>& snapshot, size_t AllocSite::*metric, int top,
+                           int frameLimit, Numbers numbers) {
     std::vector<uint32_t> order(snapshot.size());
     for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-        return snapshot[a].liveBytes > snapshot[b].liveBytes;
+        return snapshot[a].*metric > snapshot[b].*metric;
     });
-    size_t totalBytes = 0;
-    for (const AllocSite& site : snapshot) totalBytes += site.liveBytes;
-    std::fprintf(stderr, "[alloc-sites] 1-in-%d sampled below %zu KB, every block at or above; live ~%zu MB across %zu stacks\n",
-        g_rate, kAlwaysRecordBytes / 1024, totalBytes / (1024 * 1024), snapshot.size());
     for (int i = 0; i < top && static_cast<size_t>(i) < order.size(); ++i) {
         const AllocSite& site = snapshot[order[i]];
-        if (site.liveBytes == 0) break;
+        if (site.*metric == 0) break;
         std::string frames;
         int named = 0;
         for (int f = 0; f < site.depth && named < frameLimit; ++f) {
@@ -197,18 +197,20 @@ void phorm_alloc_sites_report(int top, int frameLimit) {
             frames += sym;
             ++named;
         }
-        std::fprintf(stderr, "[alloc-sites] %7.1f MB %9zu  %s\n",
-            static_cast<double>(site.liveBytes) / (1024.0 * 1024.0),
-            site.liveCount, frames.c_str());
+        std::fprintf(stderr, "[alloc-sites] %s  %s\n", numbers(site).c_str(), frames.c_str());
     }
+}
 
-    // INCLUSIVE by function: every live byte counted once for each distinct function on its
-    // stack, so a subsystem (importDependency, IRGen::generate) gets one total however many
-    // distinct stacks it allocated through. Offsets are stripped; symbols cached per address.
+// INCLUSIVE by function: each site's `metric` counted once for each distinct function on its
+// stack, so a subsystem (importDependency, IRGen::generate, a pass) gets one total however many
+// distinct stacks it allocated through. Offsets are stripped; symbols cached per address.
+template <class Format>
+static void printInclusive(const std::vector<AllocSite>& snapshot, size_t AllocSite::*metric, int top,
+                           const char* what, Format format) {
     std::unordered_map<void*, std::string> nameOf;
     std::unordered_map<std::string, size_t> inclusive;
     for (const AllocSite& site : snapshot) {
-        if (site.liveBytes == 0) continue;
+        if (site.*metric == 0) continue;
         std::vector<const std::string*> seen;
         for (int f = 0; f < site.depth; ++f) {
             auto it = nameOf.find(site.frames[f]);
@@ -227,13 +229,51 @@ void phorm_alloc_sites_report(int top, int frameLimit) {
         std::vector<std::string> distinct;
         for (const std::string* n : seen)
             if (std::find(distinct.begin(), distinct.end(), *n) == distinct.end()) distinct.push_back(*n);
-        for (const std::string& n : distinct) inclusive[n] += site.liveBytes;
+        for (const std::string& n : distinct) inclusive[n] += site.*metric;
     }
     std::vector<std::pair<std::string, size_t>> byFn(inclusive.begin(), inclusive.end());
     std::sort(byFn.begin(), byFn.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-    std::fprintf(stderr, "[alloc-sites] inclusive by function (a byte counts once per function on its stack):\n");
+    std::fprintf(stderr, "[alloc-sites] %s inclusive by function (counted once per function on its stack):\n", what);
     for (int i = 0; i < top && static_cast<size_t>(i) < byFn.size(); ++i)
-        std::fprintf(stderr, "[alloc-sites]   %7.1f MB  %s\n",
-                     static_cast<double>(byFn[i].second) / (1024.0 * 1024.0), byFn[i].first.c_str());
+        std::fprintf(stderr, "[alloc-sites]   %s  %s\n", format(byFn[i].second).c_str(), byFn[i].first.c_str());
+}
+
+void phorm_alloc_sites_report(int top, int frameLimit) {
+    if (!phorm_alloc_sites_active()) return;
+    tl_inside = true;
+    AllocSiteState& s = state();
+    std::vector<AllocSite> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(s.sitesMu);
+        snapshot = s.sites;
+    }
+    size_t liveBytes = 0;
+    size_t allocCount = 0;
+    size_t allocBytes = 0;
+    for (const AllocSite& site : snapshot) {
+        liveBytes += site.liveBytes;
+        allocCount += site.allocCount;
+        allocBytes += site.allocBytes;
+    }
+    auto fmt = [](const char* f, double v) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), f, v);
+        return std::string(buf);
+    };
+    std::fprintf(stderr, "[alloc-sites] 1-in-%d sampled below %zu KB, every block at or above; live ~%zu MB across %zu stacks\n",
+        g_rate, kAlwaysRecordBytes / 1024, liveBytes / (1024 * 1024), snapshot.size());
+    printTopStacks(snapshot, &AllocSite::liveBytes, top, frameLimit, [&](const AllocSite& site) {
+        return fmt("%7.1f MB", toMB(site.liveBytes)) + fmt(" %9.0f", static_cast<double>(site.liveCount));
+    });
+    printInclusive(snapshot, &AllocSite::liveBytes, top, "live bytes",
+                   [&](size_t v) { return fmt("%7.1f MB", toMB(v)); });
+
+    // CHURN: every allocation, freed or not. What the allocator's time follows.
+    std::fprintf(stderr, "[alloc-sites] allocations made: ~%zu (~%.1f MB)\n", allocCount, toMB(allocBytes));
+    printTopStacks(snapshot, &AllocSite::allocCount, top, frameLimit, [&](const AllocSite& site) {
+        return fmt("%9.0f allocs", static_cast<double>(site.allocCount)) + fmt(" %7.1f MB", toMB(site.allocBytes));
+    });
+    printInclusive(snapshot, &AllocSite::allocCount, top, "allocations",
+                   [&](size_t v) { return fmt("%9.0f", static_cast<double>(v)); });
     tl_inside = false;
 }

@@ -6,7 +6,8 @@
 // Sampled allocation-site tracking for the C++ heap (`--flag alloc-sites=N`).
 //
 // Answers "who allocated the memory that is still alive" -- what a heap walk
-// cannot: a block's size names a type at best, never its owner. The executable's
+// cannot: a block's size names a type at best, never its owner -- and "who
+// allocates most often", which a sampling profiler folds into operator new. The executable's
 // replacement operator new/delete (phorm/main.cpp) call in here; every N-th
 // allocation records its call stack, a delete forgets it, and the report groups
 // the still-live samples by stack, scaled by N.
@@ -32,6 +33,7 @@ void phorm_alloc_site_record(void* p, size_t size);
 void phorm_alloc_site_forget(void* p);
 
 // Print the `top` call stacks holding the most live sampled bytes, scaled by the
-// sampling rate, to stderr, naming up to `frames` non-allocator frames of each.
-// Prints nothing when tracking is off.
+// sampling rate, to stderr, naming up to `frames` non-allocator frames of each;
+// then the same for allocations MADE, freed or not (the churn the allocator's time
+// follows), each also inclusive by function. Prints nothing when tracking is off.
 void phorm_alloc_sites_report(int top, int frames);

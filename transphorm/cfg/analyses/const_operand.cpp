@@ -1,10 +1,13 @@
 #include <transphorm/cfg/analyses/const_operand.h>
 
+#include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME
+
 #include <transphorm/cfg/analyses/dominance.h>   // the dom-tree interval test
 
 #include <unordered_set>
 
 void ConstOperandResolver::build(const CFG& cfg) {
+    CFG_PASS_TIME("Build::ConstOperandResolver");
     fnDef.clear();
     std::unordered_set<VReg> multi;
     for (auto& blk : cfg.blocks) {
