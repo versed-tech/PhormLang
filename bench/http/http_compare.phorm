@@ -110,8 +110,12 @@ function rust_exe(string name) -> string {
 // is not empty.
 function nginx_prefix(int port, int workers, const string tls_dir) -> string {
     const string dir = ROOT + "/trace/http_compare_nginx";
+    // reuseport: a listening socket per worker, so the kernel spreads connections over them.
+    // Without it the workers share one socket and never move a connection, and on beast all the
+    // client's keep-alive connections sat on ONE worker of eight (sampled with ss, 2026-12-14):
+    // a one-core nginx, which HTTPS's per-request cost made plain.
     string listen;
-    listen << "        listen 127.0.0.1:" << port;
+    listen << "        listen 127.0.0.1:" << port << " reuseport";
     if (empty(tls_dir)) {
         listen << ";\n";
     } else {
