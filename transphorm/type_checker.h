@@ -1306,6 +1306,10 @@ public:
                                                 std::vector<TypeInfo::ConstPointer>& argTypes);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprCallExplicitTypeArgs(
         Node& expr, ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes);
+    // Whether an argument binds to its parameter (compatibility or a converting ctor); reports why
+    // not. The one rule every call path holds its arguments to.
+    bool checkArgumentBinds(TypeInfo::ConstPointer argType, TypeInfo::ConstPointer paramType,
+                            Node& arg, const Node& call);
     // Unified overload resolution -- the largest single piece of the original
     // function. Same `fellThrough` contract as checkExprCallIdentifier.
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprCallOverloadResolve(

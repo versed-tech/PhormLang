@@ -12505,6 +12505,17 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallExplicitTypeArgs(
             args[i] = callables.types().registerFunctionPointer(fn->signature);
             bindFunctionArg(arg, fn, args[i]);
         }
+        // The type arguments chose the specialization, not the arguments, so nothing has yet
+        // held the arguments to its parameters. A literal argument first takes its parameter's
+        // type, as for any generic callee (adaptGenericLiteralArgs): `V<float>(0.5, 0.25)`.
+        for (size_t i = 0; i < args.size() && i + 1 < match.info->signature.size(); ++i) {
+            if (!args[i]) continue;
+            Node& arg = *expr.call.args[i];
+            const auto param = match.info->signature[i + 1];
+            if (builtFromLiterals(&arg))
+                if (auto adapted = checkExpr(arg, param)) args[i] = adapted;
+            if (!checkArgumentBinds(args[i], param, arg, expr)) return nullptr;
+        }
         return commitResolvedCall(expr, name, match.info, args, "explicit-type-args", ISymbol(), false);
     }
     diag.error(Strng("Cannot specialize '") + name.c_str() + "' with given type arguments",
@@ -12865,6 +12876,33 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallOverloadResolve(
     return nullptr;
 }
 
+// Whether an argument of `argType` binds to a parameter of `paramType`: as overload resolution
+// scored it (argumentCompatibility, which covers auto-deref -- a separate auto-deref test through
+// `pointee()`, which strips const, would let a `const P*` into a `P` parameter), or through a
+// converting constructor on the parameter type (incl. value-param ctors like Array<int>(int<3>),
+// specialized on demand). Reports why not and returns false otherwise.
+bool TypeChecker::checkArgumentBinds(TypeInfo::ConstPointer argType, TypeInfo::ConstPointer paramType,
+                                     Node& arg, const Node& call) {
+    if (callables.types().argumentCompatibility(argType, paramType) >= 0) return true;
+    if (findConvertingCtor(paramType, argType, &arg)) return true;
+    if (isNarrowing(argType, paramType)) {
+        diag.error(Strng("Cannot implicitly narrow argument from '") + argType->name.c_str() +
+            "' to '" + paramType->name.c_str() + "'. Use explicit cast: " +
+            paramType->name.c_str() + "(value)", call.getLocation(), "");
+        return false;
+    }
+    Strng msg = Strng("Argument type mismatch: expected '") + paramType->name.c_str() +
+                "' but got '" + argType->name.c_str() + "'";
+    // TypeRegistry::compatibility: a closure carries its environment, a function_ptr or lambda
+    // is a funcId, and nothing converts one into the other.
+    if (argType->isCallable() && paramType->isCallable() && argType->isClosure() != paramType->isClosure())
+        msg = msg + ". " + (paramType->isClosure()
+                                ? "A function is not a closure: wrap it in one, `closure(...) -> T { return f(...); }`"
+                                : "A closure is not a function pointer: it carries the variables it captured");
+    diag.error(msg, call.getLocation(), "");
+    return false;
+}
+
 // The variable-based call path: the callee is an expression rather than a
 // resolvable function name (a function pointer, a closure, a struct with
 // operator()). Reached when the callee is not an identifier at all, or when
@@ -12966,40 +13004,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallVariableCallee(
             // Argument had errors - already reported
             return nullptr;
         }
-
-        // An argument binds as overload resolution scored it (argumentCompatibility, which
-        // covers auto-deref): a separate auto-deref test through `pointee()`, which strips
-        // const, would let a `const P*` into a `P` parameter.
-        if (callables.types().argumentCompatibility(argType, expectedParamType) < 0) {
-            if (findConvertingCtor(expectedParamType, argType, expr.call.args[i].get())) {
-                // Valid — a converting constructor on the param type (incl.
-                // value-param ctors like Array<int>(int<3>), specialized on
-                // demand) materialises the arg. Fall through (no return).
-            }
-            else if (isNarrowing(argType, expectedParamType)) {
-                diag.error(Strng("Cannot implicitly narrow argument from '") + argType->name.c_str() +
-                    "' to '" + expectedParamType->name.c_str() + "'. Use explicit cast: " +
-                    expectedParamType->name.c_str() + "(value)", expr.getLocation(), "");
-                return nullptr;
-            }
-            else if (argType->isCallable() && expectedParamType->isCallable() &&
-                     argType->isClosure() != expectedParamType->isClosure()) {
-                // TypeRegistry::compatibility: a closure carries its environment, a function_ptr
-                // or lambda is a funcId, and nothing converts one into the other.
-                diag.error(Strng("Argument type mismatch: expected '") + expectedParamType->name.c_str() +
-                    "' but got '" + argType->name.c_str() + "'. " +
-                    (expectedParamType->isClosure()
-                         ? "A function is not a closure: wrap it in one, `closure(...) -> T { return f(...); }`"
-                         : "A closure is not a function pointer: it carries the variables it captured"),
-                    expr.getLocation(), "");
-                return nullptr;
-            }
-            else {
-                diag.error(Strng("Argument type mismatch: expected '") + expectedParamType->name.c_str() +
-                    "' but got '" + argType->name.c_str() + "'", expr.getLocation(), "");
-                return nullptr;
-            }
-        }
+        if (!checkArgumentBinds(argType, expectedParamType, *expr.call.args[i], expr)) return nullptr;
         // NOTE: We do NOT update argument's inferredType - IRGen handles auto-deref.
     }
     auto returnType = calleeType->fields.types[0];
