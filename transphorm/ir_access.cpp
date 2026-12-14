@@ -554,7 +554,10 @@ void InstrAccess::vecValuesBelow16(const Instruction& in, const Function& fn, VR
     // which RegRewrite and CC lowering set AFTER the colours are chosen, so a value whose only
     // use is a SysV call argument (passed in its register, no marshal copy) went unseen and
     // took xmm16. vecOperandBelow16 drops the GPR ones; a repeat is harmless.
-    if (isCallOp(in.op))
+    // A PHI's inputs (callArgs) are the value it merges, so they hold to the same rule: getXmmUses
+    // does not list them, and a scalar whose only use is a PHI input (a double parameter picked by
+    // `q == 0 ? b1 : b2`) took xmm16, to be spilled around a call with a VEX-only MOVSD.
+    if (isCallOp(in.op) || in.op == OpRegistry::PHI)
         for (VReg a : in.callArgs) operands.push_back(a);
     for (VReg v : operands)
         if (vecOperandBelow16(in, v, fn)) out.push_back(v);
