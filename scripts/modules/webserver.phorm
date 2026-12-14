@@ -1262,7 +1262,8 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
     _ConnectionLife life;
     Socket client = Socket::handle(clientSock);
     // A full table (MAX_CLIENT_SOCKETS open): refused, closed at once.
-    if (!track_client_socket(clientSock)) {
+    const int slot = track_client_socket(clientSock);
+    if (slot < 0) {
         close_socket(client);
         return;
     }
@@ -1272,7 +1273,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
         // The handshake, on this connection's own fiber. A failed one closes the socket.
         TlsResult<TlsConnection> made = tls_accept(tls, client);
         if (made.tag != TlsResult<TlsConnection>::ok) {
-            release_client_socket(clientSock);
+            release_client_socket(slot);
             return;
         }
         peer.tls =@ tls_box(move(made.ok));
@@ -1295,10 +1296,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
         string raw = _read_request(&peer, cfg, shutdown, &pending);
         if (empty(raw)) { break; }
         // Busy until the response is written; closed by shutdown meanwhile, it stops.
-        if (!mark_client_socket(clientSock, true)) {
-            tls_free(peer.tls, false);
-            return;
-        }
+        if (!mark_client_socket(slot, true)) { break; }
 
         ++request_count;
 
@@ -1446,10 +1444,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
         }
 
         _peer_write_all(&peer, data(resp_buf), len(resp_buf));
-        if (!mark_client_socket(clientSock, false)) {
-            tls_free(peer.tls, false);
-            return;
-        }
+        if (!mark_client_socket(slot, false)) { break; }
 
         // 101 Switching Protocols hands ownership of the socket off
         // to a fresh ws_connection actor. We must not close or
@@ -1465,7 +1460,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
             // ws_cfg was captured by _try_ws_upgrade from the matched
             // route's WsRouteBinding — per-route keepalive cadence.
             // The TLS session goes with the socket (wss): the WebSocket's actor owns both now.
-            ws_handoff(clientSock, ws_handler, ws_cfg, ws_pmd_active, peer.tls);
+            ws_handoff(clientSock, slot, ws_handler, ws_cfg, ws_pmd_active, peer.tls);
             return;
         }
 
@@ -1473,7 +1468,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
     }
     // Shutdown may have closed it meanwhile (and taken it out of the table): then it is not ours
     // to close, and its handle may already be another socket's -- nothing may be written to it.
-    if (!release_client_socket(clientSock)) {
+    if (!release_client_socket(slot)) {
         tls_free(peer.tls, false);
         return;
     }

@@ -440,8 +440,9 @@ export function ws_pmd_negotiate(string client_extensions, bool server_enabled) 
 // this module both because spawn() of an imported-module actor
 // needs the actor TypeInfo on the importer side and because the spawn-arg layout
 // is an internal detail of ws_connection.
+// `slot`: the socket's slot in the web server's table (server_sockets), which comes with it.
 // `tls`: wss's session (tls_box'd), whose ownership comes with the socket's; null for ws.
-export function ws_handoff(int clientSock, WsHandler handler, WsConfig cfg, bool pmd_active,
+export function ws_handoff(int clientSock, int slot, WsHandler handler, WsConfig cfg, bool pmd_active,
                            TlsConnection* tls) -> void {
     // 64 KB, not the 16 KB default: the connection's own frame is about 7 KB (the 4 KB read
     // buffer and the parser), and on top of it run the user's callbacks, zlib for
@@ -449,7 +450,7 @@ export function ws_handoff(int clientSock, WsHandler handler, WsConfig cfg, bool
     // analysis cannot measure. With the default, the analysis already counted 8.2 KB along one
     // path before any of those. A stack is memory per open connection, so not the 128 KB the
     // HTTP connection takes for its middleware chain.
-    spawn<64>(ws_connection, clientSock, clone(handler), cfg.idle_ping_ms, cfg.pong_timeout_ms, pmd_active, tls);
+    spawn<64>(ws_connection, clientSock, slot, clone(handler), cfg.idle_ping_ms, cfg.pong_timeout_ms, pmd_active, tls);
 }
 
 // =============================================================================
@@ -474,7 +475,7 @@ export function ws_handoff(int clientSock, WsHandler handler, WsConfig cfg, bool
 // callback executes the read loop is paused, so the callback's
 // `ws_send_*` calls are the only writer in scope and go straight to
 // io_write_all.
-export actor ws_connection(int clientSock, WsHandler handler,
+export actor ws_connection(int clientSock, int slot, WsHandler handler,
                             int idle_ping_ms, int pong_timeout_ms,
                             bool pmd_active, TlsConnection* tls) receives WsOutbound {
     Socket client = Socket::handle(clientSock);
@@ -790,7 +791,7 @@ export actor ws_connection(int clientSock, WsHandler handler,
     // The web server's shutdown may have closed it (taking it out of the table): then its handle is
     // not ours to close again, and may already be another socket's (server_sockets) -- nothing may
     // be written to it, the TLS session's end included.
-    if (!release_client_socket(clientSock)) {
+    if (!release_client_socket(slot)) {
         tls_free(conn.tls, false);
         return;
     }

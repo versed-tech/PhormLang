@@ -2,96 +2,101 @@
 // (webserver._connection) and the WebSocket actors they hand a socket to (ws_server.ws_connection),
 // which cannot import the web server (it imports them).
 //
-// Each socket is in the table from its accept until its owner releases it, marked busy while a
-// connection handles a request. Shutdown closes the idle ones (a connection waiting in a read)
-// and leaves a busy one to finish its response, see the flag and close itself: closing every
-// socket cut the response in flight, so the request that asked for the shutdown read an empty
-// reply.
+// Each socket has a SLOT from its accept until its owner releases it, idle or busy (a connection
+// handling a request). Shutdown closes the idle ones (a connection waiting in a read) and leaves a
+// busy one to finish its response, see the flag and close itself: closing every socket cut the
+// response in flight, so the request that asked for the shutdown read an empty reply.
 //
-// A socket is CLOSED BY EXACTLY ONE of them: its owner, when release_client_socket finds it still
-// in the table, or shutdown, which takes it out of the table as it closes it. A handle closed
-// twice is a bug that lands on a stranger: Windows reuses socket handle numbers at once, so the
-// second close kills whatever socket now has the number (the next server's listening socket, a
-// client's connection in the same process). The WebSocket actor once closed its socket without
-// taking it out of the table, so shutdown closed the stale number again, and closed it a second
-// time after shutdown had (uge_server_test's restart: the next server's listening socket refused
-// connections, and new client sockets were "not a socket").
+// A socket is CLOSED BY EXACTLY ONE of them: its owner, when release_client_socket finds it not
+// closed, or shutdown, which marks its slot closed as it closes it. A handle closed twice is a bug
+// that lands on a stranger: Windows reuses socket handle numbers at once, so the second close
+// kills whatever socket now has the number (the next server's listening socket, a client's
+// connection in the same process). The WebSocket actor once closed its socket without taking it
+// out of the table, so shutdown closed the stale number again (uge_server_test's restart: the next
+// server's listening socket refused connections, and new client sockets were "not a socket").
 //
-// Every connection actor writes the table, from any worker, so it is under a SpinLock: a holder
-// preempted at one of these loops' heads, with the other connections blocking every worker in an
-// OS lock's wait, is a hang (thread.phorm's SpinLock section).
+// THE OWNER ALWAYS RELEASES ITS SLOT, closed by shutdown or not, so a slot is never another
+// socket's while its owner holds it. That is what lets a request mark its slot busy and idle with
+// one compare-and-swap of the slot's state, no lock and no search: a shutdown's close and a mark
+// are the same word's transitions, so exactly one of them wins. The table's lock is taken only to
+// claim a slot and by shutdown's sweep, once per connection. It was a SpinLock held around a
+// search of every row, twice per request: with more connections than workers a holder preempted
+// in the search left the others spinning -- 80% of a server's CPU at 32 connections on 8 workers
+// (VTune, the Acer, 2026-12-14), 46k req/s where 8 connections did 214k.
 import io;       // Socket, close_socket
 import thread;   // SpinLock / SpinGuard
+import atomic;   // atomic_cas_at / atomic_load_at / atomic_store_at / atomic_exchange_at
 
 const int MAX_CLIENT_SOCKETS = 1024;
 
-int<1024> _active_sockets;
-bool<1024> _socket_busy;
-int _active_count = 0;
-SpinLock _sockets_lock;
+// A slot's state.
+const u32 _SLOT_FREE = 0;
+const u32 _SLOT_IDLE = 1;
+const u32 _SLOT_BUSY = 2;
+const u32 _SLOT_CLOSED = 3;   // closed by shutdown; its owner has not released it yet
 
-// `sock` in the table, idle. False when the table is full: the caller closes it and serves nothing.
-export function track_client_socket(int sock) -> bool {
-    SpinGuard g = &_sockets_lock;
-    if (_active_count >= MAX_CLIENT_SOCKETS) { return false; }
-    _active_sockets[_active_count] = sock;
-    _socket_busy[_active_count] = false;
-    ++_active_count;
-    return true;
-}
+int<1024> _slot_socket;
+u32<1024> _slot_state;
+int _slots_used = 0;   // slots claimed so far (the sweep's bound); a released slot is reused
+SpinLock _slots_lock;
 
-// The table's row `i` dropped (the last row moved into it). Under the lock.
-function _drop_row(int i) -> void {
-    _active_sockets[i] = _active_sockets[_active_count - 1];
-    _socket_busy[i] = _socket_busy[_active_count - 1];
-    --_active_count;
-}
-
-// `sock` marked busy or idle. False when shutdown has already closed it (it is no longer in the
-// table): its owner then stops, and does not close it.
-export function mark_client_socket(int sock, bool busy) -> bool {
-    SpinGuard g = &_sockets_lock;
-    for 0.._active_count : i {
-        if (_active_sockets[i] == sock) {
-            _socket_busy[i] = busy;
-            return true;
+// `sock` given a slot, idle: the slot, or -1 when the table is full (the caller closes the socket
+// and serves nothing).
+export function track_client_socket(int sock) -> int {
+    SpinGuard g = &_slots_lock;
+    for 0.._slots_used : i {
+        if (atomic_load_at(&_slot_state[i]) == _SLOT_FREE) {
+            _slot_socket[i] = sock;
+            atomic_store_at(&_slot_state[i], _SLOT_IDLE);
+            return i;
         }
     }
-    return false;
+    if (_slots_used >= MAX_CLIENT_SOCKETS) { return -1; }
+    const int slot = _slots_used;
+    _slot_socket[slot] = sock;
+    atomic_store_at(&_slot_state[slot], _SLOT_IDLE);
+    ++_slots_used;
+    return slot;
 }
 
-// `sock` taken out of the table by its owner, which then closes it: true. False when shutdown
-// already closed it (and took it out): the owner must not close it again.
-export function release_client_socket(int sock) -> bool {
-    SpinGuard g = &_sockets_lock;
-    for 0.._active_count : i {
-        if (_active_sockets[i] == sock) {
-            _drop_row(i);
-            return true;
-        }
-    }
-    return false;
+// The socket in `slot` marked busy or idle. False when shutdown has closed it: its owner then
+// stops, releases the slot, and does not close the socket.
+export function mark_client_socket(int slot, bool busy) -> bool {
+    u32 expected = busy ? _SLOT_IDLE : _SLOT_BUSY;
+    return atomic_cas_at(&_slot_state[slot], &expected, busy ? _SLOT_BUSY : _SLOT_IDLE);
 }
 
-// How many client sockets are in the table: what a test reads to see each released as its
-// connection ends (ws_client_selftest).
+// `slot` given back by its owner: true when the owner is to close its socket, false when shutdown
+// already did (the handle may be another socket's by now: nothing may be written to it).
+export function release_client_socket(int slot) -> bool {
+    return atomic_exchange_at(&_slot_state[slot], _SLOT_FREE) != _SLOT_CLOSED;
+}
+
+// How many slots are held: what a test reads to see each released as its connection ends
+// (https_selftest, ws_client_selftest).
 export function client_socket_count() -> int {
-    SpinGuard g = &_sockets_lock;
-    return _active_count;
+    SpinGuard g = &_slots_lock;
+    int held = 0;
+    for 0.._slots_used : i {
+        if (atomic_load_at(&_slot_state[i]) != _SLOT_FREE) { ++held; }
+    }
+    return held;
 }
 
-// Every idle client socket (and, with `busy_too`, every busy one) closed and taken out of the
-// table, so its owner does not close it again.
+// Every idle client socket (and, with `busy_too`, every busy one) closed, its slot marked closed so
+// its owner does not close it again.
 export function close_client_sockets(bool busy_too) -> void {
-    SpinGuard g = &_sockets_lock;
-    int i = 0;
-    while (i < _active_count) {
-        if (_socket_busy[i] && !busy_too) {
-            ++i;
-            continue;
+    SpinGuard g = &_slots_lock;
+    for 0.._slots_used : i {
+        u32 idle = _SLOT_IDLE;
+        bool taken = atomic_cas_at(&_slot_state[i], &idle, _SLOT_CLOSED);
+        if (!taken && busy_too) {
+            u32 busy = _SLOT_BUSY;
+            taken = atomic_cas_at(&_slot_state[i], &busy, _SLOT_CLOSED);
         }
-        socket_trace("by-shutdown", _active_sockets[i]);
-        close_socket(Socket::handle(_active_sockets[i]));
-        _drop_row(i);
+        if (taken) {
+            socket_trace("by-shutdown", _slot_socket[i]);
+            close_socket(Socket::handle(_slot_socket[i]));
+        }
     }
 }
