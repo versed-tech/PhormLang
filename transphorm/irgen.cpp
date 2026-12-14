@@ -6603,7 +6603,9 @@ void IRGen::emitTemporaryDrops(size_t fromIndex, const Node* frame) {
         if (!temp.type->isAddressCarried() && !types_.isHandle(temp.type)) {
             VReg tmpSlot = allocStackSlot(static_cast<int32_t>(temp.type->size),
                                           static_cast<int32_t>(temp.type->alignment));
-            emit(Instr::mov_mr(tmpSlot, 0, temp.reg));
+            // The value's own width: an 8-byte store into a smaller slot overwrites its
+            // neighbour (a 4-byte struct's spill reached the next temporary's tag byte).
+            emitStore(tmpSlot, 0, temp.reg, static_cast<uint8_t>(temp.type->size));
             dropReg = tmpSlot;
         }
 

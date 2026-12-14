@@ -92,6 +92,15 @@ function early_exit(bool f) -> Result<string, int> {
     return Result<string, int>::ok(v);
 }
 
+// The same with the Tag returned in a register at every level: spilled for its destructor at
+// the statement's end, it is stored at its own 4 bytes. An 8-byte store reached the Result
+// temporary beside it and overwrote its tag, and that Result's destructor freed its int as a
+// string.
+function early_exit_called(bool f) -> Result<string, int> {
+    int v = called_tag(3).id + fails(f)!;
+    return Result<string, int>::ok(v);
+}
+
 function main() -> int {
     int fails_ = 0;
     fails_ += eq_s("expression statement, callee returns a local", expr_stmt_local(), "~5~4=9;");
@@ -109,5 +118,9 @@ function main() -> int {
     g_log = "";
     Result<string, int> k = early_exit(false);
     fails_ += eq_s("the normal exit destroys them once", g_log, "~3");
+    g_log = "";
+    Result<string, int> kc = early_exit_called(false);
+    fails_ += eq_s("a register-returned temporary beside a Result, normal exit", g_log, "~3");
+    fails_ += eq_i("that Result keeps its value", kc.tag == Result<string, int>::ok ? kc.ok : -1, 10);
     return fails_;
 }
