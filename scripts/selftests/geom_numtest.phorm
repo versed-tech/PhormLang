@@ -43,7 +43,7 @@ function random_model(Rng* g) -> mat4 {
 }
 
 function main() -> int {
-    expect_checks(36);
+    expect_checks(39);
     int fails = 0;
     Rng g = 20261212;
     const double eps = 1e-12;
@@ -66,6 +66,13 @@ function main() -> int {
     fails += ok("scalar multiplication distributes over addition",
                 vdist(s * (a + b), s * a + s * b) < eps);
     fails += ok("a + (-a) == 0", vdist(a + (-a), vec3(0, 0, 0)) < eps);
+    vec3 acc = a;
+    acc += b;
+    fails += ok("a += b equals a + b", vdist(acc, a + b) < eps);
+    acc -= b;
+    fails += ok("(a += b) -= b equals a", vdist(acc, a) < eps);
+    acc *= s;
+    fails += ok("a *= s equals s * a", vdist(acc, s * a) < eps);
 
     // ---------------- quat ----------------
     quat q0 = uq(&g);

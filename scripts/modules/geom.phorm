@@ -68,6 +68,10 @@ export operator<T> * (vec3_base<T> a, T s) -> vec3_base<T> {
     return vec3_base<T>(a.x * s, a.y * s, a.z * s);
 }
 
+export operator<T> += (vec3_base<T>* a, vec3_base<T> b) -> void { a.x += b.x; a.y += b.y; a.z += b.z; }
+export operator<T> -= (vec3_base<T>* a, vec3_base<T> b) -> void { a.x -= b.x; a.y -= b.y; a.z -= b.z; }
+export operator<T> *= (vec3_base<T>* a, T s) -> void { a.x *= s; a.y *= s; a.z *= s; }
+
 export function<T> dot(vec3_base<T> a, vec3_base<T> b) -> T {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
