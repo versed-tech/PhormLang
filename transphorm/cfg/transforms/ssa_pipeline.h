@@ -51,7 +51,11 @@
 #include <transphorm/cfg/transforms/ssa_validate.h>
 
 #include <cstdint>
+#include <functional>
 #include <unordered_set>
+
+struct RegionalLivenessResult;
+struct SsaLivenessResult;
 
 
 
@@ -112,6 +116,22 @@ struct Function;
 // partial clobber's implicit defs, a call's refined callee mask (+ its argument marshal)
 // under PHORM_IPA_CLOBBER, else the caller-saved set; empty for none.
 PhysRegSet siteGprClobbers(const Function* fn, const Instruction& in, AnalysisManager& am);
+
+// Each #asm block's input marshal group made contiguous before the block: any other instruction
+// inside it (a reload or a remat put before a member copy) moved, in order, above its first copy.
+// The group is one parallel move, so its sources need no sibling pin forbidden -- but only with
+// nothing born among the copies. Throws if such an instruction reads a pin a member wrote.
+// Returns whether anything moved.
+bool keepAsmInputGroupsContiguous(CFG& cfg);
+
+// Every value alive in an #asm block's GPR pin window -- an input pin from its marshal to the
+// block (none for a contiguous input group, a parallel move), an output pin from the block to
+// its read-out -- with the pin's colours, `f(value,
+// colours)`; class filtering is the caller's. The one walk behind the colourer's forbid
+// (computeForbiddenGprColors) and BeladySpill's crossing fit, so the spiller budgets the seats
+// the colourer gives.
+void forEachAsmPinWindowValue(CFG& cfg, const SsaLivenessResult& live, const RegionalLivenessResult* regional,
+                              bool useRsp, const std::function<void(VReg, ColorSet)>& f);
 
 // Per-vreg GPR colours the colourer may not use: registers an instruction writes while
 // the value is live (call clobbers, param marshals, operand constraints) and the windows

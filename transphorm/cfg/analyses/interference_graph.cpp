@@ -43,6 +43,15 @@ bool vregInFile(VReg v, RegFile file, const Function* fn) {
     throw std::logic_error("vregInFile: a register file out of range");
 }
 
+const char* regFileName(RegFile file) {
+    switch (file) {
+        case RegFile::GPR:  return "gpr";
+        case RegFile::XMM:  return "xmm";
+        case RegFile::MASK: return "mask";
+    }
+    throw std::logic_error("regFileName: a register file out of range");
+}
+
 InterferenceGraph InterferenceGraph::build(CFG& cfg, AnalysisManager& am,
                                             RegFile cls) {
     // Probe : accumulate total V*V build time across every call site

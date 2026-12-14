@@ -123,6 +123,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -368,6 +369,70 @@ inline bool censusIsRematerializable(
 // computeLiveAcrossCall has external linkage so IntegratedSpillColor can re-seed
 // its mustBeCalleeSaved set from the post-spill IR. Declared in ssa_pipeline.h.
 
+// Whether `ins[i]` is one of an #asm block's input marshal copies: a parallel-move member
+// (FLAG_PM_MEMBER) whose run of members ends at an ASM_BLOCK. The run is contiguous by
+// keepAsmInputGroupsContiguous; one interrupted reads as no group, and keeps the sequential
+// forbids.
+static bool isAsmInputMarshal(const std::vector<Instruction>& ins, size_t i) {
+    if (!ins[i].hasFlag(FLAG_PM_MEMBER)) return false;
+    size_t j = i;
+    while (j < ins.size() && ins[j].hasFlag(FLAG_PM_MEMBER)) ++j;
+    return j < ins.size() && ins[j].op == Op::ASM_BLOCK;
+}
+
+// The members of the input marshal group before the ASM_BLOCK at `a`, as a range [head, a):
+// scanned back for the payload's input count, stopping at an earlier ASM_BLOCK or at another
+// group's last member. `head == a` when the block has no inputs.
+static size_t asmInputGroupHead(const std::vector<Instruction>& ins, size_t a, const AsmBlockPayload& pl) {
+    const size_t want = pl.inputVregsGPR.size() + pl.inputVregsXMM.size();
+    size_t head = a, found = 0;
+    for (size_t k = a; k-- > 0 && found < want;) {
+        if (ins[k].op == Op::ASM_BLOCK) break;
+        if (!ins[k].hasFlag(FLAG_PM_MEMBER)) continue;
+        if (found > 0 && ins[k].hasFlag(FLAG_PM_LAST)) break;   // another group's end
+        head = k;
+        ++found;
+    }
+    return head;
+}
+
+bool keepAsmInputGroupsContiguous(CFG& cfg) {
+    Function* fn = cfg.function;
+    if (!fn || fn->asmBlockPayloads.empty()) return false;
+    bool moved = false;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->irBlock) continue;
+        auto& ins = blk->irBlock->instructions;
+        for (size_t a = 0; a < ins.size(); ++a) {
+            const AsmBlockPayload* pl = fn->asmPayloadOf(ins[a]);
+            if (!pl) continue;
+            const size_t head = asmInputGroupHead(ins, a, *pl);
+            PhysRegSet pins;
+            std::vector<Instruction> others, members;
+            for (size_t k = head; k < a; ++k) {
+                if (ins[k].hasFlag(FLAG_PM_MEMBER)) {
+                    pins.add(InstrAccess::getDef(ins[k]));
+                    members.push_back(std::move(ins[k]));
+                    continue;
+                }
+                VRegList uses;
+                InstrAccess::getUses(ins[k], uses);
+                for (VReg u : uses)
+                    if (pins.holds(u))
+                        throw std::runtime_error(std::string("keepAsmInputGroupsContiguous: ") + fn->name.c_str() +
+                                                 ": " + renderInstr(ins[k]) + " inside an #asm input marshal group "
+                                                 "reads a pin a member already wrote; it cannot move above them");
+                others.push_back(std::move(ins[k]));
+            }
+            size_t w = head;
+            for (Instruction& o : others) ins[w++] = std::move(o);
+            for (Instruction& m : members) ins[w++] = std::move(m);
+            moved = moved || !others.empty();
+        }
+    }
+    return moved;
+}
+
 // The GPR colours instruction `I` (at `i` in `blk`) writes over, for every vreg live ACROSS
 // it: explicit param- and return-register defs, an #asm pin's marshal, the shift-by-CL
 // count register (under hardForbidShiftRcx), an ASM_BLOCK's named registers, and (SysV) a
@@ -387,7 +452,14 @@ ColorSet clobberColorsOf(const Instruction& I, const Function* fn, CFGBlock* blk
             // (push to callee-saved, fall back to caller-saved +
             // spill-around-call); making them hard wedges `replace` in string.phorm.
             PhysRegSet clobbered;
-            if (!I.isRdFP() && !I.isResultFP()) {
+            // An #asm input marshal forbids nothing here: its group is one parallel move
+            // (CopyEliminationSsa resolves it, breaking cycles), so a source live across a
+            // sibling's copy that dies at its own may hold the sibling's pin. A value live past
+            // the group is live across the ASM_BLOCK, whose pins it is forbidden below. The pin
+            // and param-register rules here assumed the copies run in sequence, which left a
+            // late source only pin registers (blas_kernels.sup_rv_*, 2026-12-14).
+            const bool asmMarshal = blk && blk->irBlock && isAsmInputMarshal(blk->irBlock->instructions, i);
+            if (!asmMarshal && !I.isRdFP() && !I.isResultFP()) {
                 VReg def = InstrAccess::getDef(I);
                 if (x64::isPhysicalIndex(def)) {
                     bool isParamReg = false;
@@ -544,6 +616,85 @@ static void forEachAliveInSpan(const SsaLivenessResult& live, const RegionalLive
     }
 }
 
+// A pinned input is marshalled by `COPY pinReg, v` and the pin stays live until the block reads
+// it. Those physregs are NOT in the virtual interference graph, so the colourer is blind to their
+// live ranges. A forbid covering only vregs live across the block INSTRUCTION misses that -- each
+// marshal source dies at its own `COPY pin, src`, BEFORE the block -- so a source live across a
+// SIBLING pin's marshal COPY (a full input group marshals ~10 pins in sequence) could be coloured
+// onto that sibling pin's register; the sequential marshal then overwrites it and the block reads
+// the wrong input (regex alt-arm collapse -- the Teddy hi-nibble classifier read a sibling arm's
+// table).
+//
+// So every value whose live range INTERSECTS a pin's window -- INCLUDING one BORN inside it --
+// may not hold the pin's register. "Live across an instruction" cannot express that, and the gap
+// IS the bug: a vreg defined at j and dead at j+1 is live across NOTHING. E.g. with 11 pinned
+// inputs: rcx marshalled at [21], v63 (=512) defined at [23] and dead at [24], block at [26]. v63
+// was coloured rcx, legally by the model since nothing said rcx was occupied, and the asm read 512
+// where 128 belonged. A missing correctness constraint, not a conservative tightening.
+//
+// PER-PIN windows rather than one union window: a value outside a given pin's window may still
+// use that register, and with ~11 pins a blanket window would leave almost nothing colourable.
+// An input pin's window runs from its own marshal to the block; an output pin's from the block to
+// the copy that reads it out (the out-copies run in sequence, and one coloured onto a pin a LATER
+// copy still has to read overwrites it: regex_native's reverse DFA copied its status (rax) into
+// r11 before reading `best` out of r11, so `best` came back as the status code).
+//
+// The colourer forbids these (computeForbiddenGprColors) and BeladySpill budgets them
+// (crossingLostColours), from this one walk.
+//
+// An input group kept CONTIGUOUS before its block (keepAsmInputGroupsContiguous) has no input
+// windows: its copies are one parallel move (FLAG_PM_MEMBER, resolved by CopyEliminationSsa with
+// cycle breaking), so a source alive across a sibling's copy dies at its own and may hold the
+// sibling's pin, a value alive past the group is live across the block (forbidden its pins at
+// the block), and nothing is born among them. Read as a sequence, the windows left a late source
+// only pin registers: blas_kernels.sup_rv_*'s eighth source, with seven pins marshalled before it
+// (2026-12-14, the Fable review's reading). A group something interrupts keeps the sequential
+// windows, which are sound for any order.
+void forEachAsmPinWindowValue(CFG& cfg, const SsaLivenessResult& live, const RegionalLivenessResult* regional,
+                              bool useRsp, const std::function<void(VReg, ColorSet)>& f) {
+    Function* fn = cfg.function;
+    if (!fn) return;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable) continue;
+        const auto& instrs = blk->irBlock->instructions;
+        for (size_t i = 0; i < instrs.size(); ++i) {
+            const AsmBlockPayload* plp = fn->asmPayloadOf(instrs[i]);
+            if (!plp) continue;
+            auto inSpan = [&](size_t from, size_t to, VReg pin) {
+                const ColorSet colours = x64::gprColorsOf(PhysRegSet{pin}, useRsp);
+                if (colours.empty()) return;
+                forEachAliveInSpan(live, regional, blk.get(), from, to, [&](VReg vr) { f(vr, colours); });
+            };
+            const PhysRegSet pins = plp->inputs.onlyFile(RegCls::Gpr);
+            const size_t head = asmInputGroupHead(instrs, i, *plp);
+            const bool contiguous = head < i && isAsmInputMarshal(instrs, head);
+            if (!pins.empty() && !contiguous) {
+                std::array<int, regFileSize(RegCls::Gpr)> marshalOf;
+                marshalOf.fill(-1);
+                for (size_t k = i; k-- > 0;) {
+                    // Stop at an earlier ASM_BLOCK -- its marshals are not ours.
+                    if (instrs[k].op == Op::ASM_BLOCK) break;
+                    const VReg d = InstrAccess::getDef(instrs[k]);
+                    if (pins.holds(d) && marshalOf[hwIndex(d)] < 0)
+                        marshalOf[hwIndex(d)] = static_cast<int>(k);  // latest write = the marshal
+                }
+                pins.forEach([&](VReg p) {
+                    const int m = marshalOf[hwIndex(p)];
+                    if (m >= 0) inSpan(static_cast<size_t>(m), i, p);
+                });
+            }
+            const PhysRegSet outs = plp->outputs.onlyFile(RegCls::Gpr);
+            if (!outs.empty()) {
+                const std::vector<int> unmarshalOf = firstReadsAfter(instrs, i, outs, RegCls::Gpr);
+                outs.forEach([&](VReg p) {
+                    const int u = unmarshalOf[hwIndex(p)];
+                    if (u > static_cast<int>(i) + 1) inSpan(i, static_cast<size_t>(u) - 1, p);   // else read at once
+                });
+            }
+        }
+    }
+}
+
 VRegToColors
 computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
                           bool useRsp,
@@ -564,90 +715,33 @@ computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
 
     Function* fn = cfg.function;
 
-    // Union of every ASM_BLOCK's reserved GPR physregs (in / out / clobber).
-    // A pinned input is marshalled by `COPY pinReg, v` and the pin stays live
-    // until the block reads it. Those physregs are NOT in the virtual
-    // interference graph, so the colourer is blind to their live ranges. The
-    // ASM_BLOCK forbid below only covers vregs live across the block INSTRUCTION
-    // -- but each marshal source dies at its own `COPY pin, src`, BEFORE the
-    // block, so a source is already dead by then and never sees the forbid. A
-    // source that is live across a SIBLING pin's marshal COPY (a full input
-    // group marshals ~10 pins in sequence) could thus be coloured onto that
-    // sibling pin's register; the sequential marshal then overwrites it and the
-    // block reads the wrong input (regex alt-arm collapse -- the Teddy hi-nibble
-    // classifier read a sibling arm's table). Treating a `COPY pinReg, v` as a
-    // physical-reg def (below) forbids the pin's colour for every vreg live
-    // across the marshal, exactly as the param-reg def-forbid already does.
+    // Union of every ASM_BLOCK's reserved GPR physregs (in / out / clobber). Treating a
+    // `COPY pinReg, v` as a physical-reg def (below) forbids the pin's colour for every vreg
+    // live across the marshal, exactly as the param-reg def-forbid already does.
     const PhysRegSet asmPins = fn ? fn->asmPins() : PhysRegSet{};
 
-    // Forbid `colors` on every GPR vreg whose live range INTERSECTS the span
-    // (from, to] -- INCLUDING one BORN inside it.
-    //
-    // "Live across an instruction" cannot express that, and the gap IS the bug: a vreg
-    // defined at j and dead at j+1 is live across NOTHING, so the pin-def forbid below
-    // (which asks for live-before AND live-after) never sees it. E.g. with 11 pinned
-    // inputs: rcx marshalled at [21], v63 (=512) defined at [23] and dead at [24], block
-    // at [26]. v63 was coloured rcx, legally by the model since nothing
-    // said rcx was occupied, and the asm read 512 where 128 belonged.
-    //
-    // A pin's register is occupied from its marshal to the block, so anything alive in that
-    // window genuinely cannot use it. This is a missing correctness constraint, not a
-    // conservative tightening.
+    // A register occupied over a window: forbidden to a GPR value alive in it.
+    auto forbidInWindow = [&](VReg vr, ColorSet colors) {
+        if (!InstrAccess::isGprVirtual(vr, fn)) return;   // GPR only
+        addColorsGrowing(forbidden, vr, colors);
+        noteReason(vr, FORBID_OPERAND);
+    };
+    // Each pin's register, to every GPR value alive in its window (forEachAsmPinWindowValue).
+    if (fn) forEachAsmPinWindowValue(cfg, *live, regional, useRsp, forbidInWindow);
+#ifndef _WIN32
+    // `colors` to every GPR value alive in (from, to] of `b`, one born inside included
+    // (forEachAliveInSpan): the SysV pair return's window below, as an #asm pin's.
     auto applyGprForbidInSpan = [&](CFGBlock* b, size_t from, size_t to, ColorSet colors) {
         if (colors.empty() || !fn) return;
-        forEachAliveInSpan(*live, regional, b, from, to, [&](VReg vr) {
-            if (!InstrAccess::isGprVirtual(vr, fn)) return;   // GPR only
-            addColorsGrowing(forbidden, vr, colors);
-            noteReason(vr, FORBID_OPERAND);
-        });
+        forEachAliveInSpan(*live, regional, b, from, to, [&](VReg vr) { forbidInWindow(vr, colors); });
     };
+#endif
 
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         const auto& instrs = blk->irBlock->instructions;
         for (size_t i = 0; i < instrs.size(); ++i) {
             const Instruction& I = instrs[i];
-
-            // Each GPR input pin is occupied from its own marshal to the block, so forbid
-            // its colour across exactly that window. PER-PIN rather than one union window:
-            // a value outside a given pin's window may still use that register, and with
-            // ~11 pins a blanket window would leave almost nothing colourable.
-            if (const AsmBlockPayload* plp = fn ? fn->asmPayloadOf(I) : nullptr) {
-                const PhysRegSet pins = plp->inputs.onlyFile(RegCls::Gpr);
-                if (!pins.empty()) {
-                    std::array<int, regFileSize(RegCls::Gpr)> marshalOf;
-                    marshalOf.fill(-1);
-                    for (size_t k = i; k-- > 0;) {
-                        // Stop at an earlier ASM_BLOCK -- its marshals are not ours.
-                        if (instrs[k].op == Op::ASM_BLOCK) break;
-                        const VReg d = InstrAccess::getDef(instrs[k]);
-                        if (pins.holds(d) && marshalOf[hwIndex(d)] < 0)
-                            marshalOf[hwIndex(d)] = static_cast<int>(k);  // latest write = the marshal
-                    }
-                    pins.forEach([&](VReg p) {
-                        const int m = marshalOf[hwIndex(p)];
-                        if (m < 0) return;
-                        applyGprForbidInSpan(blk.get(), static_cast<size_t>(m), i,
-                                             x64::gprColorsOf(PhysRegSet{p}, useRsp));
-                    });
-                }
-                // The mirror for OUTPUT pins: each is occupied from the block to the copy
-                // that reads it out, so nothing born or alive in between may take its
-                // register. The out-copies run in sequence, and one coloured onto a pin a
-                // LATER copy still has to read overwrites it: regex_native's reverse DFA
-                // copied its status (rax) into r11 before reading `best` out of r11, so
-                // `best` came back as the status code (50995 matches where 79 belonged).
-                const PhysRegSet outs = plp->outputs.onlyFile(RegCls::Gpr);
-                if (!outs.empty()) {
-                    const std::vector<int> unmarshalOf = firstReadsAfter(instrs, i, outs, RegCls::Gpr);
-                    outs.forEach([&](VReg p) {
-                        const int u = unmarshalOf[hwIndex(p)];
-                        if (u <= static_cast<int>(i) + 1) return;   // read at once
-                        applyGprForbidInSpan(blk.get(), i, static_cast<size_t>(u) - 1,
-                                             x64::gprColorsOf(PhysRegSet{p}, useRsp));
-                    });
-                }
-            }
 
             // Per-operand opcode-derived forbid masks come from the
             // single-source-of-truth inphorm::operandConstraints —
@@ -1097,6 +1191,11 @@ static AcrossCallConstraintState buildAcrossCallConstraints(
         fprintf(stderr, "[CONSTRAINT] %s build %zu (%s%s%s)\n", name, ++builds, wantGpr ? "gpr" : "",
                 wantGpr && wantXmm ? "+" : "", wantXmm ? "xmm" : "");
     }
+    // The #asm input groups stand contiguous before the constraints are read off: a spill round
+    // or Belady puts a source's reload right before its marshal copy, inside the group, and the
+    // forbids below drop the sequential pin windows only for a contiguous group.
+    { CFG_PASS_TIME("Ssa::AsmGroupsContiguous");
+      if (keepAsmInputGroupsContiguous(cfg)) am.invalidate(ChangeKind::Instrs); }
     { CFG_PASS_TIME("Ssa::LiveAcrossCall");
       computeLiveAcrossCall(cfg, am, st.lacGpr, st.lacXmm, st.lacMask); }
     if (wantGpr) {
@@ -12645,7 +12744,11 @@ static void auditOverlapClass(CFG& cfg, const VRegToInt& colors, const char* cls
                             const bool defGpr =
                                 slotCls(opshape::operandShape(ins[i].op).rd, d, ins[i].isRdFP()) ==
                                 RegCls::Gpr;
-                            const bool pinDef = defGpr && pins.holds(d);
+                            // A copy of a contiguous input group is one parallel move with its
+                            // siblings (forEachAsmPinWindowValue): a source on a sibling's pin is
+                            // resolved, not overwritten. A value live past the group is checked
+                            // at the block itself.
+                            const bool pinDef = defGpr && pins.holds(d) && !isAsmInputMarshal(ins, i);
                             const bool atBlock = ins[i].op == Op::ASM_BLOCK;
                             if (pinDef || atBlock) {
                                 PhysRegSet hot;

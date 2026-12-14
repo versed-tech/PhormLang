@@ -555,6 +555,19 @@ static std::unordered_map<VReg, ColorSet> crossingLostColours(CFG& cfg, Analysis
                             fn ? fn->name.c_str() : "?", v.num(), pins.bits, blockId(&blk).c_str(), i);
         });
     });
+    // And each pin's own window, from its marshal to the block and from the block to its
+    // read-out: the colourer forbids a pin's register to every value alive there, not only to
+    // those live across the block. Without it a value alive between the marshals took a seat
+    // the colourer then refused it (blas_kernels.sup_rv_*, seven pins at k=14: "14 of 14
+    // unavailable", 2026-12-14).
+    forEachAsmPinWindowValue(cfg, live, regional, useRspColours, [&](VReg v, ColorSet pins) {
+        if (!x64::isVirtualReg(v) || classifyVreg(v, fn) != RegClass::GPR) return;
+        const ColorSet lost = pins & allGprColours;
+        if (lost.empty()) return;
+        crossLost[v] |= lost;
+        CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit v%u loses an asm pin's window colours=0x%04x\n",
+                        fn ? fn->name.c_str() : "?", v.num(), lost.bits);
+    });
     CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit %zu value(s) with lost colours\n",
                     fn ? fn->name.c_str() : "?", crossLost.size());
     return crossLost;

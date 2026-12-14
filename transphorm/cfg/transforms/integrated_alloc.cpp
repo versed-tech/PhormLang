@@ -320,12 +320,19 @@ Flag kSetccOffCompare{"setcc-off-compare", FlagTier::Internal, CacheImpact::Modu
 Flag kBiasEvict{"bias-evict", FlagTier::Internal, CacheImpact::ModuleOutput, false,
     "bias repair moves the one value blocking a copy partner's colour to another free colour when the copy weight saved exceeds what the move breaks"};
 
+// A value takes the colour a live copy of its own value holds, ahead of every hint: the seat the
+// spiller counted the two as sharing (pressure-copy-values). Off, a copy can follow another hint
+// into a register the spiller never budgeted; colour_retry_guard_selftest turns it off to make a
+// colour failure happen on purpose.
+Flag kSameValueColour{"same-value-colour", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "a value takes the colour a live copy of its own value holds, ahead of every hint (=0: the hints choose)"};
+
 // Which rule inside pick() produced a colour. Both colouring paths (the PEO
 // sweep in tryColorOnce and the dom-walk sweep) report through this one
 // vocabulary; the dom-walk path has no reserve-aware step, so it simply never
 // yields ReserveAware. One scale, so the same value never names different
 // rules in the two traces.
-enum class PickVia { None, Preferred, Bias, ReserveAware, FirstFree, Scarcity, HighBank, CalleeSaved };
+enum class PickVia { None, Preferred, Bias, ReserveAware, FirstFree, Scarcity, HighBank, CalleeSaved, SameValue };
 
 static const char* pickViaName(PickVia v)
 {
@@ -338,6 +345,7 @@ static const char* pickViaName(PickVia v)
         case PickVia::Scarcity:     return "scarcity";
         case PickVia::HighBank:     return "high-bank";   // a 64-byte value in 16..31 (highBankFirst)
         case PickVia::CalleeSaved:  return "callee-saved";   // a value live across a call (needCallee)
+        case PickVia::SameValue:    return "same-value";     // the colour a live copy of its value holds
     }
     throw std::runtime_error("pickViaName: unhandled PickVia");
 }
@@ -595,6 +603,23 @@ struct ValuePartners {
     }
 };
 
+// Whether `v` takes the colour a live copy of its own value holds, `c`: v is live at a point at
+// k (markTightValues, empty when same-value-colour is off), and c is not taken. A value live
+// across a call takes a caller-saved c only when no callee-saved colour is free -- the one
+// that needs no save around each call is the better seat -- and is then saved around its calls
+// as the callee-saved fallback would save it (markIfCallerSaved). Refusing it outright cost a
+// register on SysV, where no XMM colour is callee-saved: the fallback put a copy live beside its
+// source on a second caller-saved colour, a seat the spiller had counted once (math_selftest's
+// main, 2026-12-14).
+static bool takeLiveValueColour(ClassState& cs, VReg v, int c, ColorSet used, bool needCallee) {
+    if (c < 0 || v.num() >= cs.tightValue.size() || !cs.tightValue[v.num()] || used.contains(c)) return false;
+    if (needCallee && cs.callerSaved.contains(c)) {
+        if (!(ColorSet::below(cs.k) - cs.callerSaved - used).empty()) return false;
+        markIfCallerSaved(cs, v, c, cs.callerSaved);
+    }
+    return true;
+}
+
 // The colours a not-yet-coloured value holding v's value could not share with v: its forbid
 // mask, and every caller-saved colour when it must be callee-saved. Value-based interference
 // lets such a partner take v's colour, but only when v chose one the partner may hold, and
@@ -613,8 +638,7 @@ static ColorSet valuePartnerForbid(const ifrules::CopyValues& values, const Valu
     auto add = [&](VReg p) {
         if (p == v || !x64::isVirtualReg(p) || cs.colorOf(p) >= 0) return;
         forbid |= cs.forbidOf(p);
-        const size_t pi = p.num();
-        if (pi < cs.mustBeCalleeSaved.size() && cs.mustBeCalleeSaved.test(pi)) forbid |= callerSaved;
+        if (cs.mustBeCallee(p)) forbid |= callerSaved;
     };
     add(root);
     for (VReg p : it->second) add(p);
@@ -692,10 +716,15 @@ bool IntegratedSpillColor::tryColorOnce(
 
         ColorSet used;
         bool overflow = false;
+        int liveValueColour = -1;   // a coloured neighbour holding v's own value
         g.neighbors(v).forEachSetBit([&](size_t b) {
             if (overflow) return;
             VReg n = g.nodeReg(b);
-            if (values.sameValue(n, v)) return;   // overlap, one value: may share
+            if (values.sameValue(n, v)) {   // overlap, one value: may share
+                const int c = cs.colorOf(n);
+                if (liveValueColour < 0 && c >= 0 && static_cast<uint32_t>(c) < k) liveValueColour = c;
+                return;
+            }
             int c = cs.colorOf(n);
             // Does interfering neighbour n carry an unsatisfied phi-align
             // need? (Evaluated regardless of whether n is coloured yet: the
@@ -736,14 +765,20 @@ bool IntegratedSpillColor::tryColorOnce(
         const bool needCallee = haveMask && cs.mustBeCallee(v);
 
         int picked = -1;
+        // The colour a coloured neighbour holding v's own value took, when v may hold it: the
+        // dom-walk colourer's rule (DomWalkColorRun::chooseColor), the seat the spiller counted.
+        if (takeLiveValueColour(cs, v, liveValueColour, used, needCallee)) {
+            picked = liveValueColour;
+            pickVia = PickVia::SameValue;
+        }
         // A colour v's same-value partners can share, ahead of the rules below (a
         // preference: with none free they choose as before). One value in one register is
         // the seat count the spiller planned with.
-        if (!needCallee) {
+        if (picked < 0 && !needCallee) {
             const ColorSet share = valuePartnerForbid(values, partners, cs, k, callerSaved, v);
             if (!share.empty()) picked = pick(used | share);
         }
-        if (needCallee) {
+        if (picked < 0 && needCallee) {
             pickCalleeSavedFirst(cs, v, used, forbidden, pick, [&] {
                 used = ColorSet{};
                 g.neighbors(v).forEachSetBit([&](size_t b) {
@@ -813,6 +848,9 @@ struct DomWalkColorRun {
     size_t interferePoint{};
     ColorSet used{};
     bool overflow{};
+    // The colour of a live value holding the def's own value (a copy and its source), -1 for
+    // none: the seat the spiller counted the two as sharing.
+    int liveValueColour{-1};
     // holder[c] = the live value occupying colour c at this point. Only
     // maintained under colorTrace_; it is what lets the trace say WHAT is
     // sitting in a volatile register rather than merely that it is taken.
@@ -1121,11 +1159,14 @@ ColorSet DomWalkColorRun::flagSourceColors(const Instruction& instr) const {
 void DomWalkColorRun::buildUsedFromLive(const Instruction& instr) {
     used = ColorSet{};
     overflow = false;
+    liveValueColour = -1;
     if (isc.colorTrace_) for (VReg& h : holder) h = NO_REG;
     forEachLiveAfter([&](VReg n) {
         if (overflow) return;
         if (n == def) return;
         if (values.sameValue(n, def)) {
+            const int c = cs.colorOf(n);
+            if (liveValueColour < 0 && c >= 0 && static_cast<uint32_t>(c) < k) liveValueColour = c;
             if (isc.colorTrace_) {
                 const Function::VRegType td = fn->typeOf(def);
                 const Function::VRegType tn = fn->typeOf(n);
@@ -1278,14 +1319,24 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
         // 2.58% loss of a callpress win). It is only worth a coalesce when
         // the shared pool is actually about to starve.
         uint32_t constrainedUncoloured = 0;
+        VRegList counted;
         auto scanNbr = [&](VReg n) {
             if (n == def || !x64::isVirtualReg(n) || !inClass(n)) return;
             const ColorSet nf = cs.forbidOf(n);
             if (nf.empty()) return;
+            if (std::find(counted.begin(), counted.end(), n) != counted.end()) return;
+            counted.push_back(n);
             nbrForbid |= nf;
             if (cs.colorOf(n) < 0) ++constrainedUncoloured;
         };
         forEachLiveAfter(scanNbr);
+        // A phi's siblings are its neighbours too: the block's phis take their values at once, so
+        // all are live together, but one defined below this one is not yet in the live set. Unseen,
+        // regex_native._dfa_run_at's unconstrained phi took the last register two call-crossing
+        // siblings below it could use (2026-12-14).
+        if (instr.op == OpRegistry::PHI)
+            for (const Instruction& sib : blk->irBlock->instructions)
+                if (sib.op == OpRegistry::PHI) scanNbr(sib.rd);
         nbrForbid &= palette;
 
         // Colours the constrained neighbours can still take. Taking one
@@ -1296,6 +1347,26 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
             if (freeInPool > constrainedUncoloured && !isc.scarcityForce_)
                 nbrForbid = ColorSet{};
         }
+    }
+
+    // A live value already holding the def's value has a colour: take it, ahead of every hint,
+    // where the def is live at a point at k (markTightValues). There the spiller counted the two
+    // as one seat (pressure-copy-values), so a second colour is a register it never budgeted:
+    // banded.dsbmv's copy of a loop phi, drawn to the colour of the phis it feeds while its
+    // source stayed live, left a reload with no register (2026-12-14). Elsewhere the hints
+    // choose, which saves a loop's back edge its move.
+    if (isc.colorTrace_ && liveValueColour >= 0)
+        std::fprintf(stderr, "[COLOR-SAMEVAL-RULE] v%d c%d: tight=%d used=%d forbidden=%d needCallee=%d "
+                     "calleeFree=0x%x reason=0x%x\n",
+                     static_cast<int>(def.num()), liveValueColour,
+                     def.num() < cs.tightValue.size() && cs.tightValue[def.num()] ? 1 : 0,
+                     used.contains(liveValueColour) ? 1 : 0, forbidden.contains(liveValueColour) ? 1 : 0,
+                     needCallee ? 1 : 0, (ColorSet::below(cs.k) - cs.callerSaved - used).bits,
+                     def.num() < cs.forbidReason.size() ? cs.forbidReason[def.num()] : 0u);
+    if (takeLiveValueColour(cs, def, liveValueColour, used, needCallee)) {
+        picked = liveValueColour;
+        pickVia = PickVia::SameValue;
+        return true;
     }
 
     // A colour the def's same-value partners can share, ahead of every preference below (a
@@ -1824,9 +1895,7 @@ void LiveVictimRound::traceFailingClique() {
         const ColorSet allowed = allDiag - forbid;
         allowedOf.push_back(allowed);
         const unsigned nAllowed = static_cast<unsigned>(allowed.count());
-        const size_t cvi = cv.num();
-        const bool mustCallee = cvi < cs.mustBeCalleeSaved.size()
-                                && cs.mustBeCalleeSaved.test(cvi);
+        const bool mustCallee = cs.mustBeCallee(cv);
         CFG_DEBUG_PRINT("IntegratedAlloc",
                         "  [clique] v%d : %s forbid=0x%x allowed=%u%s\n",
                         static_cast<int>(cv.num()), kind, forbid.bits, nAllowed,
@@ -3013,6 +3082,7 @@ struct ClassColorRun {
     std::shared_ptr<InterferenceGraph> getGraph();
     void reseedAcrossCallConstraints();
     void auditExit();
+    void markTightValues();
     bool sweep();
     void repairBias();
     bool retryWithScarcityForced();
@@ -3057,7 +3127,7 @@ void expandPendingToDense(CFG& cfg, AnalysisManager& am, ClassState& cs)
     cs.preferredColors = std::move(cs.pendingPreferredColors);
     cs.preferredColors.resize(nv, -1);
     cs.pendingPreferredColors.clear();
-    cs.spillAroundCall = BitVector(nv);
+    cs.resetSpillAroundCall();
 }
 
 bool IntegratedSpillColor::colorClassIntegrated(
@@ -3103,6 +3173,16 @@ bool ClassColorRun::execute()
         }
 
         if (cfg.function) ++cfg.function->colourRetries;
+        // The spiller budgets every point to k, so a failure here is a stage after it adding
+        // pressure it never counted. None does today (2026-12-14: no colour retry across 3,046
+        // functions at -O2): a finding, once per function and file, so one appearing fails the
+        // gate instead of being rescued silently. The remedy is in findings_queue ("the
+        // allocator's stages each re-derive register occupancy", Closed).
+        if (round == 0 && phorm_verify::enabled())
+            phorm_verify::record("ssa-colour", cfg.function ? cfg.function->name.c_str() : "?",
+                                 regFileName(cs.file), "colour-retry",
+                                 "colouring failed after spilling: a stage after the spiller added "
+                                 "register pressure it did not budget");
         if (retryWithScarcityForced()) continue;
 
         if (!relieveFailingClique(round)) return false;
@@ -3286,6 +3366,11 @@ void ClassColorRun::reseedAcrossCallConstraints()
     cs.forbidReason = std::move(rc.forbidReason);   // may be empty: unrecorded
     if (!cs.forbidReason.empty() && cs.forbidReason.size() < cs.numVars)
         cs.forbidReason.resize(cs.numVars, 0u);
+    // Both callers reseed between colouring attempts, colours already reset: in a class with no
+    // callee-saved colour the crossers are the values saved around calls, so mark the set just
+    // rebuilt. Marked from the old set, a value crossing a call only after a spill round's renames
+    // sat on a caller-saved colour unsaved (PHORM_VERIFY callsaved-across-call, SysV, 2026-12-14).
+    cs.resetSpillAroundCall();
 }
 
 // CFG_DEBUG=1 per-function allocator audit. Reports spill-round count
@@ -3318,9 +3403,33 @@ bool ClassColorRun::sweep()
     cs.partnerColor = partnerColor &&
         (partnerColorFn.empty() ||
          (cfg.function && std::string(cfg.function->name.c_str()).find(partnerColorFn) != std::string::npos));
+    markTightValues();
     return useDomWalk
         ? o.tryColorOnceDomWalk(cfg, am, cs, biasAdj, values, isXmm)
         : o.tryColorOnce(*gPtr, cs, biasAdj, values, isXmm);
+}
+
+// The values live at a point where the class's pressure, counted as the colourer's cliques,
+// reaches k: there the spiller seated a copy and its source as one register, and only there is a
+// second colour a register it never had. Elsewhere a copy follows its hints (a loop phi's colour
+// saves the back edge a move: GCD's remainder rotation). Rebuilt per attempt: a spill round
+// renames and reloads. The mask class is not counted (no copies of masks reach here).
+void ClassColorRun::markTightValues() {
+    static const bool sameValueColour = kSameValueColour.asBool();
+    cs.tightValue.clear();
+    if (!sameValueColour || cs.file == RegFile::MASK) return;
+    CFG_PASS_TIME("Ssa::Color::TightValues");
+    auto live = am.getResult<SsaLivenessAnalysis>(cfg);
+    if (!live) return;
+    cs.tightValue.assign(cs.colors.size(), false);
+    PressurePolicy pol{};
+    pol.colourerClique = true;
+    pol.onPoint = [&](const PressurePoint& pt) {
+        if ((isXmm ? pt.xmm : pt.gpr) < cs.k) return;
+        for (VReg v : isXmm ? pt.xmmLive : pt.gprLive)
+            if (v.num() < cs.tightValue.size()) cs.tightValue[v.num()] = true;
+    };
+    computePressure(cfg, cfg.function, live.get(), live->regionalIfEnabled(cfg, am), PressureBudget{}, pol);
 }
 
 // Re-seat surviving move-related pairs onto a shared colour after a successful colouring.
@@ -3365,7 +3474,7 @@ void ClassColorRun::resetColours()
 {
     cs.colors.assign(cs.numVars, -1);
     cs.numColors = 0;
-    cs.spillAroundCall = BitVector(cs.numVars);
+    cs.resetSpillAroundCall();
 }
 
 // COLOUR-ONLY retry, before any IR mutation. A clique can be perfectly

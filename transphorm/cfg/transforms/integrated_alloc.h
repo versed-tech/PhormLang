@@ -89,6 +89,10 @@ struct ClassState {
     // Whether a colour is picked to suit the value's same-value partners (value-partner-color,
     // narrowed by value-partner-color-fn); set per colouring attempt.
     bool partnerColor = false;
+    // tightValue[v]: v is live at a point where this class's pressure reaches k, where the
+    // spiller seated a copy and its source as one register, so a copy there takes its source's
+    // colour (same-value-colour). Size numVars, or empty when the rule is off; set per attempt.
+    std::vector<bool> tightValue;
 
     // Dense, built at colorClassIntegrated entry from the pending* fields.
     VRegToInt colors;             // size numVars; -1 = uncolored
@@ -118,8 +122,22 @@ struct ClassState {
         size_t vi = v.num();
         return vi < preferredColors.size() ? preferredColors[vi] : -1;
     }
+    // Whether some colour of this class survives a call. SysV's vector class has none: every
+    // XMM register is caller-saved.
+    bool     hasCalleeSaved() const { return !(ColorSet::below(k) - callerSaved).empty(); }
+    // Whether v must take a callee-saved colour: it crosses a call and the class has one. In a
+    // class without, the requirement cannot be met by any colour; such a value is saved around
+    // its calls whatever it takes (resetSpillAroundCall), and colours as any other value. Read as
+    // a requirement there, it switched off the rules that seat a copy with its source and spent
+    // registers the spiller had counted once (remez.err_peak, math_selftest's main, 2026-12-14).
     bool     mustBeCallee(VReg v) const {
-        return mustBeCalleeSaved.test(v.num());
+        return hasCalleeSaved() && v.num() < mustBeCalleeSaved.size() && mustBeCalleeSaved.test(v.num());
+    }
+    // spillAroundCall cleared for a colouring attempt: empty, or in a class with no callee-saved
+    // colour every value crossing a call, since no colour it can take survives one.
+    void     resetSpillAroundCall() {
+        spillAroundCall = BitVector(numVars);
+        if (!callerSaved.empty() && !hasCalleeSaved()) spillAroundCall |= mustBeCalleeSaved;
     }
 };
 

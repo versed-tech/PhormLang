@@ -53,6 +53,9 @@
 // (MASK, k1..k7).
 enum class RegFile : uint8_t { GPR, XMM, MASK };
 
+// "gpr", "xmm" or "mask".
+const char* regFileName(RegFile file);
+
 // Whether `v` is a value of class `file` in `fn`: an XMM or a mask virtual by its mint, a GPR
 // every other register. With no function, only GPR answers yes (no file is recorded).
 bool vregInFile(VReg v, RegFile file, const Function* fn);

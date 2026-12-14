@@ -1,0 +1,56 @@
+// Self-test: the SSA allocator's colour-retry guard. A colouring that fails after spilling means a
+// stage after the spiller added register pressure it did not budget; it is rescued by a spill
+// round, so nothing else would notice. Under the verifier it is a `colour-retry` finding, which
+// fails the gate (findings_queue, Closed 2026-12-14: none across 3,046 functions at -O2).
+//
+// --flag same-value-colour=0 makes such pressure: a copy of a loop phi in banded's sbmv then
+// follows its phis' colour while its source stays live, and colours only after a round (the case
+// that flag's rule fixed, 2026-12-14). A child compile with it must report the finding; the same
+// compile without it must not. In children, so the finding stays out of this process (a process
+// with a finding publishes no pmod). Forced recompiles, so banded is compiled, not loaded.
+// One config: the children are -O2 compiles of their own.
+// selftest-configs: jit-O2
+import string;
+import fs;        // write_text, join, remove_all
+import testkit;
+import test_env;  // run_phorm, scratch_dir
+
+const char* FIXTURE = "import banded;
+import blas;
+function main() -> int {
+    double<16> ab;
+    double<4> x;
+    double<4> y;
+    BlasResult res = dsbmv(Uplo::Upper, 4, 1, 1.0, &ab[0], 4, &x[0], 1, 0.0, &y[0], 1);
+    return res.tag == BlasResult::ok ? 0 : 1;
+}
+";
+
+// The fixture compiled and run by a child under the verifier, with `extra` flags; its output.
+function compile_fixture(const string file, string[] extra) -> PhormRun {
+    string[] args = ["-O2", "--flag", "verify=1", "--flag", "force-recompile=1"];
+    for extra : e { args.push(*e); }
+    args.push(file);
+    return run_phorm(args);
+}
+
+function main() -> int {
+    int fails = 0;
+    string dir = scratch_dir("colour_retry_guard");
+    string file = join(dir, "fixture.phorm");
+    must(write_text(file, string(FIXTURE)));
+
+    PhormRun pressed = compile_fixture(file, ["--flag", "same-value-colour=0"]);
+    fails += ok("the pressed compile ran", pressed.ran && pressed.exitCode == 0);
+    fails += ok("a copy off its live source's colour is a colour-retry finding",
+                contains(pressed.err, string("colour-retry")) || contains(pressed.out, string("colour-retry")));
+
+    string[] noFlags;
+    PhormRun plain = compile_fixture(file, noFlags);
+    fails += ok("the plain compile ran", plain.ran && plain.exitCode == 0);
+    fails += ok("the plain compile has no colour-retry finding",
+                !contains(plain.err, string("colour-retry")) && !contains(plain.out, string("colour-retry")));
+
+    must(remove_all(dir));
+    return fails;
+}
