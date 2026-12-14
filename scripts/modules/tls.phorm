@@ -15,6 +15,9 @@ import io;
 import encoding;   // base64_decode: a trusted certificate's PEM body to the DER SChannel reports
 import wstring;    // PFXImportCertStore takes its password as UTF-16
 #endif
+#if (PLATFORM == "Linux")
+import thread;     // SpinLock / SpinGuard: the shared client contexts' table
+#endif
 
 export using<T> TlsResult = Result<string, T>;
 
@@ -292,6 +295,7 @@ function TlsServer(TlsServer&& s) -> TlsServer {
     extern function TLS_client_method() -> void* as _TLS_client_method;
     extern function SSL_CTX_new(void* method) -> void* as _SSL_CTX_new;
     extern function SSL_CTX_free(void* ctx) -> void as _SSL_CTX_free;
+    extern function SSL_CTX_up_ref(void* ctx) -> int as _SSL_CTX_up_ref;
     extern function SSL_new(void* ctx) -> void* as _SSL_new;
     extern function SSL_set_read_ahead(void* ssl, int yes) -> void as _SSL_set_read_ahead;
     // Certificate verification. OpenSSL defaults to SSL_VERIFY_NONE and loads
@@ -1083,25 +1087,61 @@ function _tls_discard(TlsConnection* conn) -> void {
 
 #if (PLATFORM == "Linux")
 
+// THE CLIENT CONTEXTS ARE SHARED: one SSL_CTX per process for each trust setting (the system's
+// certificates, plus the `trust_pem` file of tls_connect_trusting when given), made on first use
+// and referenced by every connection (SSL_CTX_up_ref; a connection's TlsCred drops its reference).
+// A context per connection loaded the system's whole certificate bundle, and the trusted file,
+// for every connection: about 4.5 ms of CPU each, which on beast held an HTTPS load of 64
+// connections x 312 requests to 373k req/s where a long run reached 1.25M (2026-12-14). OpenSSL
+// shares a configured SSL_CTX between threads. A trusted file is therefore read once per process.
+struct _TlsClientCtx {
+    string trust;   // "" for the system's certificates alone
+    void* ctx;
+};
+_TlsClientCtx[] _client_ctxs;
+SpinLock _client_ctxs_lock;
+
+// A reference to the client context for `trust_pem`, the caller's to drop (SSL_CTX_free).
+function _tls_client_ctx(string_view trust_pem) -> TlsResult<void*> {
+    SpinGuard g = &_client_ctxs_lock;
+    for 0..len(_client_ctxs) : i {
+        if (_client_ctxs[i].trust == trust_pem) {
+            _SSL_CTX_up_ref(_client_ctxs[i].ctx);
+            return TlsResult<void*>::ok(_client_ctxs[i].ctx);
+        }
+    }
+    void* ctx = _SSL_CTX_new(_TLS_client_method());
+    _SSL_CTX_set_default_verify_paths(ctx);
+    _SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null);
+    if (len(trust_pem) > 0) {
+        string ca = trust_pem;
+        if (_SSL_CTX_load_verify_locations(ctx, data(ca), null) != 1) {
+            _SSL_CTX_free(ctx);
+            return TlsResult<void*>::error(`cannot load the trusted certificate {ca}`);
+        }
+    }
+    _TlsClientCtx entry;
+    entry.trust = trust_pem;
+    entry.ctx =@ ctx;
+    push(_client_ctxs, entry);   // the table's own reference, kept for the process
+    _SSL_CTX_up_ref(ctx);
+    return TlsResult<void*>::ok(ctx);
+}
+
+// A client connection on the system's certificates (macOS's shape, shared code calls it).
 function TlsConnection() -> TlsConnection {
     TlsConnection result;
-    result.cred.ssl_ctx =@ _SSL_CTX_new(_TLS_client_method());
-    _SSL_CTX_set_default_verify_paths(result.cred.ssl_ctx);
-    _SSL_CTX_set_verify(result.cred.ssl_ctx, SSL_VERIFY_PEER, null);
+    TlsResult<void*> ctx = _tls_client_ctx("");
+    if (ctx.tag == TlsResult<void*>::ok) { result.cred.ssl_ctx =@ ctx.ok; }
     return result;
 }
 
 // The host as a view; OpenSSL takes it NUL-terminated, so it is copied into a string once here.
 // `trust_pem`, when given, is one more certificate the server's chain may end at, beside the
-// system's (tls_connect_trusting): loaded before the SSL is made from the context.
+// system's (tls_connect_trusting).
 function _tls_handshake_on(Socket sock, string_view host, string_view trust_pem) -> TlsResult<TlsConnection> {
-    TlsConnection conn = TlsConnection();
-    if (len(trust_pem) > 0) {
-        string ca = trust_pem;
-        if (_SSL_CTX_load_verify_locations(conn.cred.ssl_ctx, data(ca), null) != 1) {
-            return TlsResult<TlsConnection>::error(`cannot load the trusted certificate {ca}`);
-        }
-    }
+    TlsConnection conn;
+    conn.cred.ssl_ctx =@ _tls_client_ctx(trust_pem)!;
     conn.socket = sock;
     conn.ctx.ssl =@ _tls_ssl_new(conn.cred.ssl_ctx);
     // Chain verification alone does not check WHO the certificate is for:
