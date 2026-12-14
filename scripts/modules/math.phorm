@@ -82,7 +82,7 @@ export #inline function isfinite(double x) -> bool {
 // computed in double and rounded once. The tables and fits are math_data's.
 // =============================================================================
 
-const double INF = #run { return bit_cast<double>(u64(0x7FF0000000000000)); };   // static, so it folds
+export const double INF = #run { return bit_cast<double>(u64(0x7FF0000000000000)); };   // static, so it folds
 const double SHIFTER = 6755399441055744.0;   // 1.5 * 2^52: x + it rounds x to an integer in its low bits
 
 // The exp reduction (glibc's method): the low bits of z = x 128 / ln 2 + 1.5 * 2^52 are
