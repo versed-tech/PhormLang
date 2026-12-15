@@ -273,7 +273,7 @@ export function simplex_json(const Simplex* s) -> JsonValue {
     set(o, "trial", json_floats(s.trial));
     set(o, "lower", json_floats(s.lower));
     set(o, "upper", json_floats(s.upper));
-    set(o, "evaluations", json_int(i64(s.evaluations)));
+    set(o, "evaluations", json_int(s.evaluations));
     return json_obj(o);
 }
 
@@ -298,7 +298,7 @@ export function simplex_of_json(const JsonValue v) -> Result<string, Simplex> {
     }
     s.f = floats_field(v, "f")!;
     s.phase = phase_named(as_string_or(v["phase"], ""))!;
-    s.k = size_t(as_int_or(v["k"], 0));
+    s.k = as_int_or(v["k"], 0);
     s.centroid = floats_field(v, "centroid")!;
     s.r = floats_field(v, "r")!;
     s.fr = as_float_or(v["fr"], 0.0);
