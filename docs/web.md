@@ -228,7 +228,8 @@ Thousands of requests per second, the mean of the three routes:
 On the Windows box the four fastest servers at 32 connections are within a few percent of each
 other because the load generator is the limit there: on Windows it spends about 10 us of CPU per
 request (mostly in the kernel's loopback path), so its three cores are busy at that rate
-(measured with `bench/http/load_only.phorm`, which reports the client's own CPU per request). Its
+(measured with `bench/http/server_cost.phorm`, which reports the CPU per request of each server
+and of the load generator). Its
 clock also moved during two of the four runs (a laptop's thermal state), so differences of a few
 percent there are noise.
 
@@ -276,6 +277,6 @@ It needs node, Python with flask, fastapi and uvicorn (`--python` names the inte
 and nginx on Linux; `--servers` picks a subset, and a server that does not start is reported, not
 counted. `--affinity` pins the servers (a hexadecimal CPU mask); pin the driver, which is also
 the load generator, to other cores (`taskset` on Linux, `start /affinity` on Windows).
-`bench/http/load_only.phorm PORT REQUESTS [CONNECTIONS] [TRUST_PEM]` drives one server started by
-hand and reports the load generator's own CPU per request, to tell a server's limit from the
-generator's.
+`bench/http/server_cost.phorm` (same options, plus `--connections 8,32`) reports the CPU each
+server spends per request, and the load generator's own, which tells a server that works harder
+from one that waits more, and a server's limit from the generator's.

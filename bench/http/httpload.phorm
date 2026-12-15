@@ -40,7 +40,7 @@ const string TLS_NAME = "localhost";
 
 // A connection to `host:port`; HTTPS when `trust` (the servers' certificate, a PEM file) is not
 // empty. `open` false when it failed.
-function _load_connect(string host, int port, const string trust, int timeout_ms) -> _LoadConn {
+function _load_connect(const string host, int port, const string trust, int timeout_ms) -> _LoadConn {
     _LoadConn c;
     c.timeout_ms = timeout_ms;
     Socket s = connect(host, port);
@@ -70,15 +70,9 @@ function _load_write(_LoadConn* c, const char* src, size_t n) -> void {
 
 // Some bytes into buf[0..cap); 0 at the end of the stream, on an error or a timeout.
 function _load_read(_LoadConn* c, u8* buf, size_t cap) -> size_t {
-    if (c.tls ==@ null) {
-        SocketRW rd = io_read(c.sock, buf, cap);
-        return rd.tag == SocketRW::bytes && rd.bytes > 0 ? size_t(rd.bytes) : 0;
-    }
-    TlsRead r = tls_read_tmo(c.tls, c.timeout_ms);
-    if (r.tag != TlsRead::bytes || len(r.bytes) == 0) { return 0; }
-    const size_t n = len(r.bytes) < cap ? len(r.bytes) : cap;
-    memcpy(buf, u8*(data(r.bytes)), n);
-    return n;
+    // A plain socket's wait is its receive timeout (set at connect); a TLS read is given its own.
+    SocketRW rd = tls_or_plain_read(c.sock, c.tls, buf, cap, c.tls ==@ null ? 0 : c.timeout_ms);
+    return rd.tag == SocketRW::bytes && rd.bytes > 0 ? size_t(rd.bytes) : 0;
 }
 
 function _load_close(_LoadConn* c) -> void {
@@ -175,7 +169,7 @@ export function read_response(Socket sock, u8* buf, size_t buf_size) -> bool {
 
 // Poll connect() until the server accepts. Caps the wait so a server that never
 // comes up fails loudly instead of hanging the driver.
-export function wait_for_server(string host, int port, int max_ms) -> bool {
+export function wait_for_server(const string host, int port, int max_ms) -> bool {
     int waited = 0;
     while (waited < max_ms) {
         Socket s = connect(host, port);
@@ -193,7 +187,7 @@ export function wait_for_server(string host, int port, int max_ms) -> bool {
 // the wall time. keepalive != 0 reuses one connection per worker and sends
 // Connection: close only on its last request; otherwise every request opens a
 // fresh connection (which measures accept/connect as much as the handler).
-export function http_load(string host, int port, string path, int total,
+export function http_load(const string host, int port, const string path, int total,
                           int concurrency, int keepalive, int timeout_ms) -> LoadResult {
     return _http_load(host, port, path, total, concurrency, keepalive, timeout_ms, "");
 }
@@ -202,12 +196,12 @@ export function http_load(string host, int port, string path, int total,
 // file: the test certificate, scripts/testdata/tls/localhost.crt.pem); an empty `trust` is plain
 // HTTP, http_load. With keep-alive the handshake is paid once per connection, as a browser or a
 // client library pays it.
-export function http_load_tls(string host, int port, string path, int total,
+export function http_load_tls(const string host, int port, const string path, int total,
                               int concurrency, int keepalive, int timeout_ms, const string trust) -> LoadResult {
     return _http_load(host, port, path, total, concurrency, keepalive, timeout_ms, trust);
 }
 
-function _http_load(string host, int port, string path, int total,
+function _http_load(const string host, int port, const string path, int total,
                     int concurrency, int keepalive, int timeout_ms, const string trust) -> LoadResult {
     LoadResult res;
     res.attempted = total;

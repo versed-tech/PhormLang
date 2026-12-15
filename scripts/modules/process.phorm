@@ -405,6 +405,8 @@ const int PIPE_ONE_INSTANCE = 1;
         -> int as _SetHandleInformation;
     extern function WaitForSingleObject(i64 handle, i32 ms) -> i32 as _WaitForSingleObject;
     extern function GetExitCodeProcess(i64 handle, void* exitCode) -> int as _GetExitCodeProcess;
+    // FILETIMEs: 100 ns units.
+    extern function GetProcessTimes(i64 handle, u64* creation, u64* exit, u64* kernel, u64* user) -> int as _GetProcessTimes;
     extern function TerminateProcess(i64 handle, i32 exitCode) -> int as _TerminateProcess;
     extern function SetProcessAffinityMask(i64 handle, u64 mask) -> int as _SetProcessAffinityMask;
     // RunOpts.kill_tree: the job object the child's tree runs in.
@@ -1220,6 +1222,23 @@ export function wait(Process* p) -> ProcResult<int> {
 // program (a self-test's configs run side by side).
 export function current_process_id() -> i64 { return _GetCurrentProcessId(); }
 
+// The CPU time the child has used so far (os.cpu_times' shape, for another process): its own
+// threads', not those of processes it started. Two readings subtracted give what a stretch of
+// work cost it -- a server's CPU per request, read by the driver loading it.
+export function cpu_times(Process* p) -> ProcResult<CpuTimes> {
+    u64 creation = 0;
+    u64 exit = 0;
+    u64 kernel = 0;
+    u64 user = 0;
+    if (_GetProcessTimes(p.hProcess, &creation, &exit, &kernel, &user) == 0) {
+        return ProcResult<CpuTimes>::error(string("GetProcessTimes failed"));
+    }
+    CpuTimes t;
+    t.user_us = i64(user / 10);
+    t.system_us = i64(kernel / 10);
+    return ProcResult<CpuTimes>::ok(t);
+}
+
 // Non-blocking poll. Returns Optional::value(code) if the child has
 // exited, Optional::none otherwise.
 export function try_wait(Process* p) -> Optional<int> {
@@ -1564,6 +1583,7 @@ const int O_CLOEXEC_ = 524288;     // 0x80000 -- close-on-exec
     extern function poll(void* fds, size_t nfds, int timeout) -> int as _poll;
     extern function write(i64 fd, void* buf, size_t n) -> i64 as _c_write;
     extern function waitpid(i64 pid, void* status, int options) -> int as _waitpid;
+    extern function sysconf(int name) -> i64 as _sysconf;   // _SC_CLK_TCK: /proc/PID/stat's tick
     extern function kill(i64 pid, int sig) -> int as _c_kill;
     // RunOpts.kill_tree: the child leads its own process group.
     extern function setpgid(i64 pid, i64 pgid) -> int as _setpgid;
@@ -1829,6 +1849,35 @@ export function wait(Process* p) -> ProcResult<int> {
 // This process's id: what makes a scratch name unique among concurrent copies of one
 // program (a self-test's configs run side by side).
 export function current_process_id() -> i64 { return _getpid(); }
+
+const int _SC_CLK_TCK = 2;
+
+// See the Windows one: here from /proc/PID/stat, whose utime and stime (fields 14 and 15) count
+// clock ticks. The fields are read after the LAST ')': the second field is the command name in
+// parentheses, which may itself hold spaces and parentheses.
+export function cpu_times(Process* p) -> ProcResult<CpuTimes> {
+    File f = file_open(`/proc/{p.pid}/stat`, "r");
+    if (f.tag != File::handle) { return ProcResult<CpuTimes>::error(`cannot read /proc/{p.pid}/stat`); }
+    const string stat = file_read_all(f);
+    file_close(f);
+    const size_t close_paren = rfind(stat, ")");
+    if (close_paren == NPOS) { return ProcResult<CpuTimes>::error(`/proc/{p.pid}/stat: no command field`); }
+    const string_view whole = stat;
+    string_view[] fields = split(substr(whole, close_paren + 2), ' ');   // fields[0] is field 3
+    // Ticks (100 a second): an int holds 248 days of a process's CPU.
+    int utime = 0;
+    int stime = 0;
+    if (len(fields) < 13 || !parse_int(fields[11], &utime) || !parse_int(fields[12], &stime)) {
+        return ProcResult<CpuTimes>::error(`/proc/{p.pid}/stat: no utime and stime`);
+    }
+    const i64 tick = _sysconf(_SC_CLK_TCK);
+    const i64 user = utime;
+    const i64 system = stime;
+    CpuTimes t;
+    t.user_us = user * 1000000 / tick;
+    t.system_us = system * 1000000 / tick;
+    return ProcResult<CpuTimes>::ok(t);
+}
 
 // Non-blocking poll. Returns Optional::value(code) if the child has
 // exited, Optional::none otherwise.

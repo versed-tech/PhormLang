@@ -149,13 +149,14 @@ export function transport_rx(Transport* t, int timeout_ms) -> RxOutcome {
     return RxOutcome::bytes(string(begin(buf), rw.bytes));
 }
 
-// Shut down and close the underlying TCP fd. For TLS the SSL context is freed
-// later by TlsConnection's field-recursive cleanup when the owner is destroyed;
-// `tls` has no explicit close, so only the fd inside it is handled here.
+// Shut down and close the underlying TCP fd. For TLS the session ends first, while the socket is
+// still this transport's: ended by the TlsConnection's destructor after the close instead, its
+// close_notify would go to whatever socket had reused the number by then.
 export function transport_teardown(Transport* t) -> void {
     // Before the close: once closed, the socket's number can be reused.
     if (t.cancel !=@ null) { io_cancel_detach(t.cancel); }
     if (t.use_tls) {
+        tls_close(&t.tls_conn);
         if (t.tls_conn.socket.tag == Socket::handle) {
             shutdown_socket(t.tls_conn.socket, 1);
             close_socket(t.tls_conn.socket);

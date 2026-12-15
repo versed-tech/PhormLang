@@ -323,7 +323,7 @@ function TlsServer(TlsServer&& s) -> TlsServer {
     extern function SSL_accept(void* ssl) -> int as _SSL_accept;
     // A client trusting one more certificate than the system's (tls_connect_trusting).
     extern function SSL_CTX_load_verify_locations(void* ctx, char* caFile, char* caPath) -> int as _SSL_CTX_load_verify_locations;
-    // Ciphertext read by someone else (tls_feed): the read side switched to a memory BIO.
+    // The session's BIO (Linux: _tls_attach_socket).
     extern function SSL_set_bio(void* ssl, void* rbio, void* wbio) -> void as _SSL_set_bio;
 }
 
@@ -331,13 +331,41 @@ function TlsServer(TlsServer&& s) -> TlsServer {
 
 #if (PLATFORM == "Linux")
 
+// The session's BIO, the one OpenSSL reads its ciphertext from and writes it to: a method of our
+// own whose read and write are Phorm functions over the runtime's I/O (_tls_attach_socket).
 #from "libcrypto.so.3" {
     extern function BIO_new(void* method) -> void* as _BIO_new;
-    extern function BIO_s_mem() -> void* as _BIO_s_mem;
-    extern function BIO_write(void* bio, const void* data, int len) -> int as _BIO_write;
-    extern function BIO_read(void* bio, void* data, int len) -> int as _BIO_read;
-    extern function BIO_ctrl_pending(void* bio) -> size_t as _BIO_ctrl_pending;
+    extern function BIO_get_new_index() -> int as _BIO_get_new_index;
+    extern function BIO_meth_new(int type, const char* name) -> void* as _BIO_meth_new;
+    extern function BIO_meth_set_write(void* method, u8* fn) -> int as _BIO_meth_set_write;
+    extern function BIO_meth_set_read(void* method, u8* fn) -> int as _BIO_meth_set_read;
+    extern function BIO_meth_set_ctrl(void* method, u8* fn) -> int as _BIO_meth_set_ctrl;
+    extern function BIO_set_data(void* bio, void* data) -> void as _BIO_set_data;
+    extern function BIO_get_data(void* bio) -> void* as _BIO_get_data;
+    extern function BIO_set_init(void* bio, int init) -> void as _BIO_set_init;
+    extern function BIO_set_flags(void* bio, int flags) -> void as _BIO_set_flags;
+    extern function BIO_clear_flags(void* bio, int flags) -> void as _BIO_clear_flags;
 }
+
+const int _BIO_TYPE_SOURCE_SINK = 1024;
+const int _BIO_CTRL_FLUSH = 11;
+const int _BIO_RETRY_READ = 9;      // BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY (BIO_set_retry_read)
+const int _BIO_CLEAR_RETRY = 15;    // BIO_FLAGS_RWS | BIO_FLAGS_SHOULD_RETRY (BIO_clear_retry_flags)
+const int _SSL_ERROR_WANT_READ = 2;
+
+// What the session's BIO reads from: its socket, through the runtime, waiting at most
+// `timeout_ms` (negative: no limit) for the current read; `timed_out` when that wait ran out.
+// `fed`: ws_server reads the socket itself and hands the bytes in (tls_feed), so the BIO serves
+// `pending` from `pending_at` on and never reads. On the heap, because a TlsConnection moves
+// (tls_box) and OpenSSL keeps this address; freed with the SSL (_tls_free_io).
+struct _TlsBio {
+    Socket sock;
+    int timeout_ms;
+    bool timed_out;
+    bool fed;
+    string pending;
+    size_t pending_at;
+};
 
 const int SSL_VERIFY_PEER = 1;
 const int SSL_FILETYPE_PEM = 1;
@@ -369,13 +397,11 @@ function TlsCred(TlsCred&& s) -> TlsCred {
     return result;
 }
 
-// `mem_rbio` / `mem_wbio`: the memory BIOs the session reads its ciphertext from and writes it to,
-// the runtime's reads and writes filling and draining them (`_tls_io_via_runtime`); owned by the
-// SSL, freed with it.
+// `io`: what the session's BIO reads from and writes to, a _TlsBio (_tls_io), the SSL's while it
+// lives. Untyped because the struct is exported and _TlsBio is not.
 export struct TlsCtx {
     void* ssl;
-    void* mem_rbio;
-    void* mem_wbio;
+    u8* io;
 };
 
 function TlsCtx() -> TlsCtx {
@@ -385,17 +411,25 @@ function TlsCtx() -> TlsCtx {
 
 destructor TlsCtx {
     if (this.ssl !=@ null) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl =@ null; }
+    _tls_free_io(&this.io);
 }
 
 function TlsCtx(TlsCtx&& s) -> TlsCtx {
     TlsCtx result;
     result.ssl =@ s.ssl;
-    result.mem_rbio =@ s.mem_rbio;
-    result.mem_wbio =@ s.mem_wbio;
+    result.io =@ s.io;
     s.ssl =@ null;
-    s.mem_rbio =@ null;
-    s.mem_wbio =@ null;
+    s.io =@ null;
     return result;
+}
+
+// The BIO's state freed, after its SSL (which writes through it as it ends).
+function _tls_free_io(u8** io) -> void {
+    if (*io ==@ null) { return; }
+    _TlsBio* state = *io;
+    destroy(state);
+    free(state);
+    *io =@ null;
 }
 
 // A server's credential: an SSL_CTX holding its certificate chain and key. One per server; each
@@ -435,7 +469,7 @@ function TlsCred() -> TlsCred { TlsCred result; _SSL_library_init(); result.ssl_
 destructor TlsCred { if (this.ssl_ctx !=@ null) { _SSL_CTX_free(this.ssl_ctx); this.ssl_ctx =@ null; } }
 function TlsCred(TlsCred&& s) -> TlsCred { TlsCred result; result.ssl_ctx =@ s.ssl_ctx; s.ssl_ctx =@ null; return result; }
 
-export struct TlsCtx { void* ssl; void* mem_rbio; void* mem_wbio; };   // the BIOs: Linux's; null here
+export struct TlsCtx { void* ssl; };   // the SSL reads and writes its blocking socket itself
 function TlsCtx() -> TlsCtx { TlsCtx result; return result; }
 destructor TlsCtx { if (this.ssl !=@ null) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl =@ null; } }
 function TlsCtx(TlsCtx&& s) -> TlsCtx { TlsCtx result; result.ssl =@ s.ssl; s.ssl =@ null; return result; }
@@ -462,11 +496,15 @@ export struct TlsServerFiles {
 // `pending` is ciphertext a handshake read past its last message (SChannel's SECBUFFER_EXTRA):
 // a client's first request often comes in the same packet as its handshake's end, and the
 // first read decrypts it before reading the socket. OpenSSL keeps its own, so it stays empty there.
+// `unread` (from `unread_at` on) is plaintext SChannel decrypted that a tls_read_into's buffer had
+// no room for, served by the next read; OpenSSL keeps that too.
 export struct TlsConnection {
     Socket socket;
     TlsCtx ctx;
     TlsCred cred;
     string pending;
+    string unread;
+    size_t unread_at;
 };
 
 destructor TlsConnection {
@@ -801,9 +839,9 @@ function _tls_post_handshake(TlsConnection* conn, u8* buf, int* have, SecBuffer*
     return true;
 }
 
-// One read of what the server sent, decrypted, waiting for it at most `timeoutMs` (0 or less:
-// until it comes or the socket is cancelled). See the OpenSSL one below for `TlsRead`.
-export function tls_read_tmo(TlsConnection* conn, int timeoutMs) -> TlsRead {
+// One read of what the peer sent, decrypted -- every whole record that came with it -- waiting for
+// it at most `timeoutMs` (0 or less: until it comes or the socket is cancelled).
+function _tls_read_records(TlsConnection* conn, int timeoutMs) -> TlsRead {
     u8* ctx = conn.ctx.handle;
     i32<6> sizes;
     memset(&sizes, 0, 24);
@@ -894,11 +932,25 @@ export function tls_read_tmo(TlsConnection* conn, int timeoutMs) -> TlsRead {
     return TlsRead::bytes(result_);
 }
 
-// One read, with no limit on the wait; "" when the stream has ended.
-export function tls_read(TlsConnection* conn) -> TlsResult<string> {
-    TlsRead r = tls_read_tmo(conn, 0);
-    if (r.tag == TlsRead::bytes) { return TlsResult<string>::ok(r.bytes); }
-    return TlsResult<string>::ok(string(""));
+// See the shared tls_read_into below: SChannel decrypts whole records, so what does not fit in
+// `cap` waits in `unread` for the next read.
+function _tls_read_into(TlsConnection* conn, u8* buf, size_t cap, int timeoutMs) -> SocketRW {
+    if (conn.unread_at == len(conn.unread)) {
+        TlsRead r = _tls_read_records(conn, timeoutMs);
+        if (r.tag == TlsRead::timeout) { return SocketRW::timeout(); }
+        if (r.tag != TlsRead::bytes) { return SocketRW::bytes(0); }
+        conn.unread = r.bytes;
+        conn.unread_at = 0;
+    }
+    const size_t left = len(conn.unread) - conn.unread_at;
+    const size_t n = left < cap ? left : cap;
+    memcpy(buf, u8*(data(conn.unread)) +@ conn.unread_at, n);
+    conn.unread_at += n;
+    if (conn.unread_at == len(conn.unread)) {
+        clear(&conn.unread);
+        conn.unread_at = 0;
+    }
+    return SocketRW::bytes(int(n));
 }
 
 // The fed bytes join what is pending; every whole record in them is decrypted, and a part of one
@@ -975,28 +1027,15 @@ function _tls_discard(TlsConnection* conn) -> void { _tls_close(conn); }
 
 #if (PLATFORM != "Windows")
 
-// WANT_READ IS NORMAL HERE: OpenSSL answers it whenever the next record has not all arrived -- a
-// handshake's first call always does. Treating that as failure made every HTTPS request from an
-// actor fail ("SSL_connect failed": flywheel's webfetch, 2026-12-07), and cut reads short at the
-// first gap between records. So it is answered with more ciphertext (`_tls_read_more`), and the
-// call retried. WANT_WRITE never comes: on Linux OpenSSL writes to a memory BIO, which takes
-// everything (`_tls_flush` sends it), and on macOS to a blocking socket.
-const int _SSL_ERROR_WANT_READ = 2;
-
-// Retry `rc`? True after what OpenSSL asked for came. What it wrote first goes out first: a
-// handshake writes its message, then waits for the reply to it.
-function _tls_retry(TlsConnection* conn, int rc) -> bool {
-    if (_SSL_get_error(conn.ctx.ssl, rc) != _SSL_ERROR_WANT_READ) { return false; }
-    if (!_tls_flush(conn)) { return false; }
-    u8<4096> scratch;
-    return _tls_read_more(conn, begin(scratch), 4096, _TLS_WAIT_MS) > 0;
-}
+// THE SESSION'S I/O BLOCKS, as far as OpenSSL can tell: on Linux its BIO reads and writes through
+// the runtime (a thread blocks in the kernel, an actor parks), on macOS it is a blocking socket.
+// So OpenSSL never answers WANT_WRITE, and WANT_READ only when a read's deadline passed
+// (_tls_timed_out) or, in ws_server's fed mode, when the fed bytes hold no whole record.
 
 // A session on `ctx`, READING AHEAD: without it OpenSSL reads each record in two calls, its
-// 5-byte header and then its body. Where it reads its socket itself (macOS) that is a whole extra
-// read() per message (on beast's Linux, before reads went through the runtime: 2.02 reads per
-// HTTPS request against 1.01, 2026-12-14); where it reads the runtime-filled memory BIO (Linux),
-// one BIO call instead of two.
+// 5-byte header and then its body -- on a socket, a whole extra read() per message (on beast:
+// 2.02 reads per HTTPS request against 1.01, 2026-12-14). With it one read takes whatever has
+// arrived, and SSL_read serves what is left over from its buffer.
 function _tls_ssl_new(void* ctx) -> void* {
     void* ssl = _SSL_new(ctx);
     _SSL_set_read_ahead(ssl, 1);
@@ -1011,12 +1050,12 @@ function _tls_openssl_new(Socket sock) -> TlsConnection {
 }
 
 function _tls_openssl_connect(TlsConnection* conn) -> TlsResult<bool> {
-    _SSL_set_fd(conn.ctx.ssl, conn.socket.handle);
-    _tls_io_via_runtime(conn);
-    int rc = _SSL_connect(conn.ctx.ssl);
-    while (rc != 1 && _tls_retry(conn, rc)) { rc = _SSL_connect(conn.ctx.ssl); }
-    // The last call wrote the client's Finished, which the server waits for.
-    if (rc != 1 || !_tls_flush(conn)) {
+    _tls_attach_socket(conn);
+    const int rc = _SSL_connect(conn.ctx.ssl);
+    if (rc != 1) {
+        if (_tls_timed_out(conn)) {
+            return TlsResult<bool>::error(`the server sent nothing for {_TLS_WAIT_MS / 1000} s during the TLS handshake`);
+        }
         return TlsResult<bool>::error(`SSL_connect failed (SSL error {_SSL_get_error(conn.ctx.ssl, rc)})`);
     }
     return TlsResult<bool>::ok(true);
@@ -1027,50 +1066,23 @@ export function tls_write(TlsConnection* conn, u8[] data_) -> TlsResult<int> {
 }
 
 export function tls_write_bytes(TlsConnection* conn, const u8* src, size_t dlen) -> TlsResult<int> {
-    int n = _SSL_write(conn.ctx.ssl, src, int(dlen));
-    while (n <= 0 && _tls_retry(conn, n)) { n = _SSL_write(conn.ctx.ssl, src, int(dlen)); }
-    if (n <= 0 || !_tls_flush(conn)) { return TlsResult<int>::error(string("SSL_write failed")); }
+    const int n = _SSL_write(conn.ctx.ssl, src, int(dlen));
+    if (n <= 0) { return TlsResult<int>::error(string("SSL_write failed")); }
     return TlsResult<int>::ok(n);
 }
 
-// THE PLAINTEXT THAT IS THERE, as soon as there is some: one record, waiting for it at most
-// `timeoutMs` (0 or less: until it comes or the socket is cancelled). This used to read on to the
-// end of the connection, so a streamed response reached its reader only once the server closed,
-// and a pause of 30 s anywhere in it (a model's first token) read as the end.
-export function tls_read_tmo(TlsConnection* conn, int timeoutMs) -> TlsRead {
-    u8* buf = alloc(16384);
-    while (true) {
-        int n = _SSL_read(conn.ctx.ssl, buf, 16384);
-        if (n > 0) {
-            string chunk = string(buf, n);
-            free(buf);
-            return TlsRead::bytes(chunk);
-        }
-        if (_SSL_get_error(conn.ctx.ssl, n) != _SSL_ERROR_WANT_READ) { break; }
-        // What reading wrote (a key update's answer) goes out before the wait.
-        if (!_tls_flush(conn)) { break; }
-        const int w = _tls_read_more(conn, buf, 16384, timeoutMs > 0 ? timeoutMs : -1);
-        if (w == 0) {
-            free(buf);
-            return TlsRead::timeout();
-        }
-        if (w < 0) { break; }
-    }
-    free(buf);
-    return TlsRead::closed();
-}
-
-// One record, with no limit on the wait; "" when the stream has ended.
-export function tls_read(TlsConnection* conn) -> TlsResult<string> {
-    TlsRead r = tls_read_tmo(conn, 0);
-    if (r.tag == TlsRead::bytes) { return TlsResult<string>::ok(r.bytes); }
-    return TlsResult<string>::ok(string(""));
+// See the shared tls_read_into below.
+function _tls_read_into(TlsConnection* conn, u8* buf, size_t cap, int timeoutMs) -> SocketRW {
+    _tls_set_deadline(conn, timeoutMs > 0 ? timeoutMs : -1);
+    const int n = _SSL_read(conn.ctx.ssl, buf, cap < 1073741824 ? int(cap) : 1073741824);
+    if (n > 0) { return SocketRW::bytes(n); }
+    if (_tls_timed_out(conn)) { return SocketRW::timeout(); }
+    return SocketRW::bytes(0);   // close_notify, the connection's end, or a failure: the end
 }
 
 function _tls_close(TlsConnection* conn) -> void {
     if (conn.ctx.ssl ==@ null) { return; }
-    _SSL_shutdown(conn.ctx.ssl);
-    _tls_flush(conn);   // the close_notify; a peer already gone has no use for it
+    _SSL_shutdown(conn.ctx.ssl);   // the close_notify, written through the BIO now
     _tls_discard(conn);
 }
 
@@ -1079,8 +1091,7 @@ function _tls_discard(TlsConnection* conn) -> void {
     if (conn.ctx.ssl ==@ null) { return; }
     _SSL_free(conn.ctx.ssl);
     conn.ctx.ssl =@ null;
-    conn.ctx.mem_rbio =@ null;
-    conn.ctx.mem_wbio =@ null;
+    _tls_drop_io(conn);
 }
 
 #endif
@@ -1181,73 +1192,130 @@ function _tls_accept_on(TlsServer* server, Socket sock) -> TlsResult<TlsConnecti
     TlsConnection conn;   // no context of its own: its SSL references the server's
     conn.socket = sock;
     conn.ctx.ssl =@ _tls_ssl_new(server.ssl_ctx);
-    _SSL_set_fd(conn.ctx.ssl, sock.handle);
-    _tls_io_via_runtime(&conn);
-    int rc = _SSL_accept(conn.ctx.ssl);
-    while (rc != 1 && _tls_retry(&conn, rc)) { rc = _SSL_accept(conn.ctx.ssl); }
-    // The last call wrote the server's Finished (and TLS 1.3's session tickets).
-    if (rc != 1 || !_tls_flush(&conn)) {
+    _tls_attach_socket(&conn);
+    const int rc = _SSL_accept(conn.ctx.ssl);
+    if (rc != 1) {
+        if (_tls_timed_out(&conn)) {
+            return TlsResult<TlsConnection>::error(`the client sent nothing for {_TLS_WAIT_MS / 1000} s during the TLS handshake`);
+        }
         return TlsResult<TlsConnection>::error(`SSL_accept failed (SSL error {_SSL_get_error(conn.ctx.ssl, rc)})`);
     }
     return TlsResult<TlsConnection>::ok(move(conn));
 }
 
-// THE SESSION'S CIPHERTEXT GOES THROUGH THE RUNTIME: OpenSSL reads from and writes to memory
-// BIOs, which the runtime's io_read fills (`_tls_read_more`) and its io_write_all drains
-// (`_tls_flush`). Called right after SSL_set_fd, so the handshake goes that way too. A thread
-// then blocks in one read or write as a plain socket's does, and an actor parks on the runtime's
-// edge-tracked readiness as its plain-HTTP I/O does. OpenSSL on the socket itself needed a
-// readiness wait around it: a poll held the actor's worker (an actor server served at most as
-// many HTTPS connections at once as it had workers: on beast 920k req/s at 32 connections, as at
-// 8, where plain HTTP reached 1.85M), and parking cost a read that found nothing and a scheduler
-// wake on every wait (990k -> 844k at 8 connections), 2026-12-14.
-function _tls_io_via_runtime(TlsConnection* conn) -> void {
-    conn.ctx.mem_rbio =@ _BIO_new(_BIO_s_mem());
-    conn.ctx.mem_wbio =@ _BIO_new(_BIO_s_mem());
-    _SSL_set_bio(conn.ctx.ssl, conn.ctx.mem_rbio, conn.ctx.mem_wbio);
-}
+// THE SESSION'S CIPHERTEXT GOES THROUGH THE RUNTIME, with no copy: OpenSSL's BIO is a method of
+// our own whose read is io_read_tmo and whose write io_write_all, straight to and from OpenSSL's
+// buffers. A thread blocks in the kernel and an actor parks on the runtime's edge-tracked
+// readiness, as in their plain-HTTP I/O, the handshake included. Measured on beast, 2026-12-14:
+// OpenSSL reading the socket itself needed a wait around it, and a poll held an actor's worker
+// (an actor server reached 920k req/s at 32 connections, as at 8, where plain HTTP did 1.85M);
+// memory BIOs the runtime filled and drained fixed that but copied every record twice more.
+void* _bio_method;
+SpinLock _bio_method_lock;
 
-// Sends what the session has written: the write BIO drained to the socket by the runtime. False
-// when the connection broke.
-function _tls_flush(TlsConnection* conn) -> bool {
-    u8<4096> chunk;
-    while (_BIO_ctrl_pending(conn.ctx.mem_wbio) > 0) {
-        const int n = _BIO_read(conn.ctx.mem_wbio, begin(chunk), 4096);
-        if (n <= 0) { return false; }
-        if (io_write_all(conn.socket, begin(chunk), n).tag == SocketRW::error) { return false; }
+function _tls_bio_method() -> void* {
+    SpinGuard g = &_bio_method_lock;
+    if (_bio_method ==@ null) {
+        function_ptr(void*, u8*, int) -> int rd = _tls_bio_read;
+        function_ptr(void*, const u8*, int) -> int wr = _tls_bio_write;
+        function_ptr(void*, int, i64, void*) -> i64 ct = _tls_bio_ctrl;
+        void* m = _BIO_meth_new(_BIO_get_new_index() | _BIO_TYPE_SOURCE_SINK, "phorm runtime socket");
+        _BIO_meth_set_read(m, c_callback(rd));
+        _BIO_meth_set_write(m, c_callback(wr));
+        _BIO_meth_set_ctrl(m, c_callback(ct));
+        _bio_method =@ m;
     }
-    return true;
+    return _bio_method;
 }
 
-// More ciphertext for the session: one runtime read into buf[0..cap), handed to OpenSSL. The
-// bytes read (> 0), 0 when `timeoutMs` (>= 0) passed first, < 0 at the end of the stream or on
-// an error.
-function _tls_read_more(TlsConnection* conn, u8* buf, size_t cap, int timeoutMs) -> int {
-    SocketRW r = io_read_tmo(conn.socket, buf, cap, timeoutMs);
-    if (r.tag == SocketRW::timeout) { return 0; }
-    if (r.tag != SocketRW::bytes || r.bytes <= 0) { return -1; }
-    if (_BIO_write(conn.ctx.mem_rbio, buf, r.bytes) != r.bytes) { return -1; }
+function _tls_io(TlsConnection* conn) -> _TlsBio* { return conn.ctx.io; }
+
+// The session's BIO on its socket, the handshake's wait (_TLS_WAIT_MS) its first deadline.
+function _tls_attach_socket(TlsConnection* conn) -> void {
+    _TlsBio* io = alloc(sizeof<_TlsBio>());
+    memset(io, 0, sizeof<_TlsBio>());
+    io.sock = conn.socket;
+    io.timeout_ms = _TLS_WAIT_MS;
+    void* bio = _BIO_new(_tls_bio_method());
+    _BIO_set_data(bio, io);
+    _BIO_set_init(bio, 1);
+    _SSL_set_bio(conn.ctx.ssl, bio, bio);   // one BIO both ways: the SSL takes the one reference
+    conn.ctx.io =@ io;
+}
+
+// OpenSSL's read: some ciphertext into buf, from the socket through the runtime or, fed, from what
+// ws_server handed in. > 0 the bytes; 0 the end; -1 with the retry flag set when there is nothing
+// yet (the deadline passed, or nothing fed), -1 without it on a failure.
+function _tls_bio_read(void* bio, u8* buf, int cap) -> int {
+    _BIO_clear_flags(bio, _BIO_CLEAR_RETRY);
+    _TlsBio* io = _BIO_get_data(bio);
+    if (io.fed) {
+        const size_t left = len(io.pending) - io.pending_at;
+        if (left == 0) {
+            _BIO_set_flags(bio, _BIO_RETRY_READ);
+            return -1;
+        }
+        const size_t n = left < size_t(cap) ? left : size_t(cap);
+        memcpy(buf, u8*(data(io.pending)) +@ io.pending_at, n);
+        io.pending_at += n;
+        if (io.pending_at == len(io.pending)) {
+            clear(&io.pending);
+            io.pending_at = 0;
+        }
+        return int(n);
+    }
+    SocketRW r = io_read_tmo(io.sock, buf, cap, io.timeout_ms);
+    if (r.tag == SocketRW::timeout) {
+        io.timed_out = true;
+        _BIO_set_flags(bio, _BIO_RETRY_READ);
+        return -1;
+    }
+    if (r.tag != SocketRW::bytes) { return -1; }
     return r.bytes;
 }
 
-// Bytes the caller read itself (ws_server's io_select), into the session's memory BIO; then the
-// plaintext of every whole record there.
+// OpenSSL's write: all of it to the socket through the runtime, or -1 when the connection broke.
+function _tls_bio_write(void* bio, const u8* buf, int n) -> int {
+    _BIO_clear_flags(bio, _BIO_CLEAR_RETRY);
+    _TlsBio* io = _BIO_get_data(bio);
+    if (io_write_all(io.sock, buf, n).tag == SocketRW::error) { return -1; }
+    return n;
+}
+
+// OpenSSL's control calls: a flush succeeds (every write went out whole); every other question
+// (pending bytes, kernel TLS, ...) is answered "none".
+function _tls_bio_ctrl(void* bio, int cmd, i64 num, void* ptr) -> i64 {
+    return cmd == _BIO_CTRL_FLUSH ? 1 : 0;
+}
+
+function _tls_set_deadline(TlsConnection* conn, int timeoutMs) -> void {
+    _TlsBio* io = _tls_io(conn);
+    io.timeout_ms = timeoutMs;
+    io.timed_out = false;
+}
+
+function _tls_timed_out(TlsConnection* conn) -> bool { return _tls_io(conn).timed_out; }
+
+function _tls_drop_io(TlsConnection* conn) -> void { _tls_free_io(&conn.ctx.io); }
+
+// Bytes the caller read itself (ws_server's io_select), handed to the session; then the
+// plaintext of every whole record now there. From the first feed on, the BIO reads only what is
+// fed.
 function _tls_feed(TlsConnection* conn, const u8* bytes, size_t n) -> TlsRead {
-    if (n > 0 && _BIO_write(conn.ctx.mem_rbio, bytes, int(n)) != int(n)) { return TlsRead::closed(); }
+    _TlsBio* io = _tls_io(conn);
+    io.fed = true;
+    append(&io.pending, bytes, n);
     string out = "";
-    u8* buf = alloc(16384);
+    u8<16384> buf;
     while (true) {
-        const int r = _SSL_read(conn.ctx.ssl, buf, 16384);
+        const int r = _SSL_read(conn.ctx.ssl, begin(buf), 16384);
         if (r > 0) {
-            append(&out, buf, size_t(r));
+            append(&out, begin(buf), r);
             continue;
         }
-        const int err = _SSL_get_error(conn.ctx.ssl, r);
-        free(buf);
-        _tls_flush(conn);   // what reading wrote (a key update's answer); a broken one shows next read
         // Out of whole records: what came so far, perhaps nothing. Anything else is the end -- after
         // what came before it, which this call returns (the next sees the end again).
-        if (err == _SSL_ERROR_WANT_READ || len(out) > 0) { return TlsRead::bytes(out); }
+        if (_SSL_get_error(conn.ctx.ssl, r) == _SSL_ERROR_WANT_READ || len(out) > 0) { return TlsRead::bytes(out); }
         return TlsRead::closed();
     }
 }
@@ -1282,14 +1350,16 @@ function _tls_accept_on(TlsServer* server, Socket sock) -> TlsResult<TlsConnecti
 
 function _tls_feed(TlsConnection* conn, const u8* bytes, size_t n) -> TlsRead { return TlsRead::closed(); }
 
-// LibreSSL reads and writes its socket itself here, a blocking one, so it never asks to wait and
-// there is nothing to send for it. A non-blocking socket still fails, as it did everywhere before
+// LibreSSL reads and writes its socket itself here, a blocking one: no deadline is kept (a read
+// waits until data or the end comes), and a non-blocking socket fails, as it did everywhere before
 // Linux's sessions went through the runtime.
-function _tls_io_via_runtime(TlsConnection* conn) -> void {}
+function _tls_attach_socket(TlsConnection* conn) -> void { _SSL_set_fd(conn.ctx.ssl, conn.socket.handle); }
 
-function _tls_flush(TlsConnection* conn) -> bool { return true; }
+function _tls_set_deadline(TlsConnection* conn, int timeoutMs) -> void {}
 
-function _tls_read_more(TlsConnection* conn, u8* buf, size_t cap, int timeoutMs) -> int { return -1; }
+function _tls_timed_out(TlsConnection* conn) -> bool { return false; }
+
+function _tls_drop_io(TlsConnection* conn) -> void {}
 
 #endif
 
@@ -1352,11 +1422,55 @@ export function tls_feed(TlsConnection* conn, const u8* bytes, size_t n) -> TlsR
     return _tls_feed(conn, bytes, n);
 }
 
+// ============================================================================
+// Reading (every platform)
+// ============================================================================
+
+// SOME PLAINTEXT, INTO THE CALLER'S BUFFER, as soon as there is some: at most `cap` bytes, waiting
+// for them at most `timeoutMs` (0 or less: until they come or the socket is cancelled). As
+// io_read_tmo answers: bytes(n) with n > 0, bytes(0) at the end of the stream (the peer's
+// close_notify, its close, or a failure), timeout when the wait passed with nothing. What a short
+// buffer leaves is the next read's. The read a server or a load generator wants: no allocation
+// and no copy beyond decryption into `buf` (OpenSSL); SChannel decrypts whole records and copies
+// out of them.
+export function tls_read_into(TlsConnection* conn, u8* buf, size_t cap, int timeoutMs) -> SocketRW {
+    return _tls_read_into(conn, buf, cap, timeoutMs);
+}
+
+// WHAT ONE READ FOUND, as a string (TlsRead): some plaintext, the caller's wait passing with none,
+// or the end. Answers as soon as there is some: this used to read on to the end of the
+// connection, so a streamed response reached its reader only once the server closed, and a pause
+// of 30 s anywhere in it (a model's first token) read as the end.
+export function tls_read_tmo(TlsConnection* conn, int timeoutMs) -> TlsRead {
+    string out;
+    resize(&out, 16384, ' ');
+    SocketRW r = _tls_read_into(conn, data(out), 16384, timeoutMs);
+    if (r.tag == SocketRW::timeout) { return TlsRead::timeout(); }
+    if (r.tag != SocketRW::bytes || r.bytes <= 0) { return TlsRead::closed(); }
+    resize(&out, r.bytes, ' ');
+    return TlsRead::bytes(out);
+}
+
+// One read, with no limit on the wait; "" when the stream has ended.
+export function tls_read(TlsConnection* conn) -> TlsResult<string> {
+    TlsRead r = tls_read_tmo(conn, 0);
+    if (r.tag == TlsRead::bytes) { return TlsResult<string>::ok(r.bytes); }
+    return TlsResult<string>::ok(string(""));
+}
+
 // Ends the TLS session and frees it, leaving the socket open: close the socket AFTER this. Freed
 // by its destructor instead, the session would end after the socket was closed, and OpenSSL's
 // close_notify would go to whatever socket reused the descriptor by then.
 export function tls_close(TlsConnection* conn) -> void {
     _tls_close(conn);
+}
+
+// Some bytes from a connection that is plain or TLS, into `buf`: through `tls` when it is not null
+// (tls_read_into), else straight from `sock`; `timeoutMs` as tls_read_into's. Answers as
+// io_read_tmo does. For a server or client that serves both.
+export function tls_or_plain_read(Socket sock, TlsConnection* tls, u8* buf, size_t cap, int timeoutMs) -> SocketRW {
+    if (tls !=@ null) { return tls_read_into(tls, buf, cap, timeoutMs); }
+    return timeoutMs > 0 ? io_read_tmo(sock, buf, cap, timeoutMs) : io_read(sock, buf, cap);
 }
 
 // All `n` bytes to a connection that is plain or TLS: through `tls` when it is not null, else

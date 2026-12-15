@@ -57,18 +57,12 @@ struct _Peer {
     TlsConnection* tls;
 };
 
-// Some bytes appended to `into`, read into `buf` on the plain path; false at the end of the
-// stream or on an error.
+// Some bytes appended to `into`, read into `buf` first (plaintext, over TLS); false at the end of
+// the stream or on an error.
 function _peer_read(_Peer* p, u8* buf, size_t cap, string* into) -> bool {
-    if (p.tls ==@ null) {
-        SocketRW rd = io_read(p.sock, buf, cap);
-        if (rd.tag == SocketRW::error || rd.bytes <= 0) { return false; }
-        append(into, buf, size_t(rd.bytes));
-        return true;
-    }
-    TlsRead r = tls_read_tmo(p.tls, 0);
-    if (r.tag != TlsRead::bytes || len(r.bytes) == 0) { return false; }
-    append(into, r.bytes);
+    SocketRW rd = tls_or_plain_read(p.sock, p.tls, buf, cap, 0);
+    if (rd.tag != SocketRW::bytes || rd.bytes <= 0) { return false; }
+    append(into, buf, rd.bytes);
     return true;
 }
 

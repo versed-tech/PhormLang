@@ -31,14 +31,8 @@ import http_min_routes;   // the request handling, shared with the request-path 
 // Some request bytes into bp[total..cap): the socket's, or the TLS session's plaintext. 0 at
 // the end of the stream (or a record that would not fit, which no request here sends).
 function read_some(Socket sock, TlsConnection* tc, u8* bp, size_t total, size_t cap) -> size_t {
-    if (tc ==@ null) {
-        SocketRW rd = io_read(sock, bp +@ total, cap - total);
-        return rd.tag == SocketRW::bytes && rd.bytes > 0 ? size_t(rd.bytes) : 0;
-    }
-    TlsRead r = tls_read_tmo(tc, 0);
-    if (r.tag != TlsRead::bytes || len(r.bytes) == 0 || len(r.bytes) > cap - total) { return 0; }
-    memcpy(bp +@ total, u8*(data(r.bytes)), len(r.bytes));
-    return len(r.bytes);
+    SocketRW rd = tls_or_plain_read(sock, tc, bp +@ total, cap - total, 0);
+    return rd.tag == SocketRW::bytes && rd.bytes > 0 ? size_t(rd.bytes) : 0;
 }
 
 // A failed write shows as the next request read failing.
