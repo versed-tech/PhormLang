@@ -1494,3 +1494,65 @@ TEST_CASE("StoreToLoad: a narrow load inside a wider stored register reads the r
         CHECK(countOf(body, "dword [") == 0);
     }
 }
+
+// The whole-store side of the same contract: a load that reads exactly what a store wrote
+// still reads only the store's WIDTH of the stored register. A struct stored whole and then
+// flipped a field at a time keeps the register's bits above that width live -- the next
+// field's -- and a plain register move carries the whole register (the interpreter copies
+// it; a coalesced copy leaves it in the JIT too). The reloads of the two halves are then
+// OR-recombined, and the OR cannot clear a bit the unflipped copy still sets: the 1->0
+// field write is lost. The forward must cut to the load's width and extend (MOVX_RR), as
+// the field path above does.
+//
+// The trigger shape: a FOUR-iteration loop, which the unroller fully expands, so each
+// copy's flip is an unconditional one-byte store in the same block as the whole-struct
+// store and the reloads (an 8-iteration copy is not expanded and stays correct). The
+// base sets only f0, f4, f5 to 1, so each flip is a 1->0 write; f0's flip lands in the
+// dword half and survives the leak (its load is the one the flip clobbers, so it reads
+// memory), f4/f5's land in the word half and are the ones the leak ate.
+TEST_CASE("StoreToLoad Exec: a width-equal load of a whole struct store cuts the stored register to the load's width",
+          "[cfg][memssa][stl][exec]") {
+    Runtime rt;
+    const std::string src = R"(
+        struct Preset6 { u8 f0; u8 f1; u8 f2; u8 f3; u8 f4; u8 f5; }
+
+        function presetBase() -> Preset6 {
+            Preset6 p;
+            p.f0 = 1; p.f1 = 0; p.f2 = 0; p.f3 = 0; p.f4 = 1; p.f5 = 1;
+            return p;
+        }
+
+        function presetFlipped(const i64 k) -> Preset6 {
+            Preset6 p = presetBase();
+            if (k == 0) { p.f0 = 0; }
+            if (k == 1) { p.f4 = 0; }
+            if (k == 2) { p.f5 = 0; }
+            return p;
+        }
+
+        function main() -> int {
+            i64<4> diffs;
+            for 0..4 : k {
+                const Preset6 p = presetFlipped(k);
+                const Preset6 r = presetBase();
+                i64 d = 0;
+                if (p.f0 != r.f0) { d += 1; }
+                if (p.f1 != r.f1) { d += 1; }
+                if (p.f2 != r.f2) { d += 1; }
+                if (p.f3 != r.f3) { d += 1; }
+                if (p.f4 != r.f4) { d += 1; }
+                if (p.f5 != r.f5) { d += 1; }
+                diffs[k] = d;
+            }
+            int bad = 0;
+            for 0..4 : k {
+                if (diffs[k] != (k < 3 ? 1 : 0)) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    // 0 is correct: every flip observed. The old compiler lost the f4/f5 flips (bad = 2).
+    auto result = rt.run(src.c_str(), g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 0);
+}

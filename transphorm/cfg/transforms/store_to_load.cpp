@@ -242,6 +242,21 @@ bool StlRun::valueSurvives(const MemoryAccess* S, CFGBlock* P, int upTo,
     return true;
 }
 
+// Load `ld` of a sub-qword width, forwarded from register `value`: `value` cut to the load's
+// width and extended as the load would have extended it. A sized MOV_RR is no such cut: the
+// interpreter copies the whole register and a coalesced copy keeps it whole in the JIT, so
+// the bits above the width, which the load never read, would reach its readers. A plain
+// load zero-extends.
+static Instruction narrowingMove(const Instruction& ld, VReg value) {
+    Instruction rep;
+    rep.op = Op::MOVX_RR;
+    rep.rd = ld.rd;
+    rep.rs1 = value;
+    rep.size = ld.size;
+    if (ld.op == Op::MOVX_RM && ld.hasFlag(FLAG_SIGNED)) rep.setFlag(FLAG_SIGNED);
+    return rep;
+}
+
 // The instruction that replaces load `ld` when it reads `value`, which a store `st`
 // wrote (for a memory phi, one store per edge and `value` the new phi). Null `why`
 // means `rep` is set. `wholeStore`: the load reads exactly the bytes the store wrote;
@@ -291,27 +306,21 @@ const char* StlRun::buildForward(const Instruction& st, const Instruction& ld, V
         // the upper half, but the interpreter copies the whole register, and a peephole that
         // knows the emitted form then drops the extension that follows it (`u64(p.lo) * 3`
         // read `p.hi` into the product under the interpreter at -O2).
-        const bool extending = ld.op == Op::MOVX_RM;
-        if (!extending && !(ld.op == Op::MOV_RM && ld.size == 4)) return "a field's load form not handled";
-        rep = Instruction();
-        rep.op = Op::MOVX_RR;
-        rep.rd = ld.rd;
-        rep.rs1 = value;
-        rep.size = ld.size;
-        if (extending && ld.hasFlag(FLAG_SIGNED)) rep.setFlag(FLAG_SIGNED);
+        if (ld.op != Op::MOVX_RM && !(ld.op == Op::MOV_RM && ld.size == 4)) return "a field's load form not handled";
+        rep = narrowingMove(ld, value);
     } else if (ld.op == Op::MOVX_RM && narrowUsesOnly(ld.rd, ld.size)) {
         // Extension not observable: a plain copy, which CopyProp then retires
         // entirely, leaving the recurrence one instruction per element instead of two.
         rep = Instr::mov_rr(ld.rd, value);
         rep.size = ld.size;
-    } else if (ld.op == Op::MOVX_RM) {
-        rep = Instruction();
-        rep.op = Op::MOVX_RR;
-        rep.rd = ld.rd;
-        rep.rs1 = value;
-        rep.size = ld.size;
-        if (ld.hasFlag(FLAG_SIGNED)) rep.setFlag(FLAG_SIGNED);
+    } else if (ld.op == Op::MOVX_RM || (ld.op == Op::MOV_RM && ld.size < 8)) {
+        // A plain narrow load too: the store wrote only its width of the register, and the
+        // bits above it can still be live (a struct value held in one register keeps its
+        // next field there), so it is cut like a field.
+        rep = narrowingMove(ld, value);
     } else if (ld.op == Op::MOV_RM) {
+        // Qword: the store wrote all 64 bits of the register, the load reads
+        // all 64 of them -- the plain copy is exact.
         rep = Instr::mov_rr(ld.rd, value);
         rep.size = ld.size;
     } else {
