@@ -6,11 +6,14 @@
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
 
+#include <transphorm/cfg/transforms/remat.h>   // isRematRootInstr: a cycle broken by a constant
 #include <transphorm/cfg/verify.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -41,11 +44,17 @@ struct ParallelMove {
     // >= 0 once a memory cycle break redirected this move to read the saved value
     // from a spill slot; it then reads no register (`src` is NO_REG).
     int32_t reloadSlot = -1;
+    // Set once a cycle break found `src` holding a constant its block defined before the group
+    // (pmRematSource): the move re-emits that definition into `dst` and reads no register.
+    // `rematOf` is the register it stands for, which the transfer check reads it as.
+    bool remat = false;
+    Instruction rematDef;
+    VReg rematOf = NO_REG;
 };
 
 // Whether `m`, not yet emitted, still reads register (`reg`, `isXmm`).
 bool pmReads(const ParallelMove& m, VReg reg, bool isXmm) {
-    return !m.emitted && m.reloadSlot < 0 && m.src == reg && m.isXmm == isXmm;
+    return !m.emitted && m.reloadSlot < 0 && !m.remat && m.src == reg && m.isXmm == isXmm;
 }
 
 // Whether emitting the moves IN ORDER would overwrite a register a later move
@@ -380,8 +389,13 @@ size_t CopyEliminationSsa::resolveAndEmit(InstrVec& copies,
                                            InstrVec& output,
                                            const Instruction* nextInstr,
                                            const CFGBlock* block) {
-    if (!phorm_verify::enabled())
-        return resolveAndEmitImpl(copies, output, nextInstr, block);
+    rematMoves_.clear();
+    deadRematDefs_.clear();
+    if (!phorm_verify::enabled()) {
+        const size_t eliminated = resolveAndEmitImpl(copies, output, nextInstr, block);
+        dropDeadRematDefs(output);
+        return eliminated;
+    }
 
     // `copies` is consumed by the implementation (swapped, drained), so the
     // group has to be snapshotted before it runs.
@@ -451,11 +465,20 @@ size_t CopyEliminationSsa::resolveAndEmit(InstrVec& copies,
         i = j;
     }
 
-    // ACTUAL: the emitted sequence means exactly what it says, in order.
+    // ACTUAL: the emitted sequence means exactly what it says, in order. A constant a cycle
+    // break re-emitted (pmRematSource) delivers what its source register held when the group
+    // began: the definition it copies was that register's last before the group.
     CopySimState actual;
     std::vector<std::pair<const Instruction*, CopySym>> actualReads;
-    for (size_t i = outStart; i < output.size(); ++i)
+    for (size_t i = outStart; i < output.size(); ++i) {
+        auto re = std::find_if(rematMoves_.begin(), rematMoves_.end(),
+                               [&](const std::pair<size_t, VReg>& r) { return r.first == i; });
+        if (re != rematMoves_.end()) {
+            actual.reg[static_cast<int>(output[i].rd.num())] = initialRegSym(static_cast<int>(re->second.num()));
+            continue;
+        }
         copySimApply(output[i], actual, actual, &actualReads);
+    }
 
     // Render the group with each member's provenance flags, so a violation says
     // what the classifier was working from rather than only what came out.
@@ -549,7 +572,20 @@ size_t CopyEliminationSsa::resolveAndEmit(InstrVec& copies,
         phorm_verify::record("post-copy_elim_ssa", fn_ ? std::string(fn_->name.c_str()) : std::string("?"), loc.str(),
                              "copy-group-scratch-clobber", d.str());
     }
+    dropDeadRematDefs(output);
     return eliminated;
+}
+
+// The definitions a cycle break re-emitted into every reader (pmRematSource) and nothing else
+// reads: removed once the group is checked, which is why they are only collected until then.
+void CopyEliminationSsa::dropDeadRematDefs(InstrVec& output) {
+    std::sort(deadRematDefs_.begin(), deadRematDefs_.end(), std::greater<size_t>());
+    for (size_t i : deadRematDefs_) {
+        CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: dropped %s (re-emitted at its readers)\n",
+                        renderInstr(output[i]).c_str());
+        output.erase(output.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    deadRematDefs_.clear();
 }
 
 size_t CopyEliminationSsa::resolveAndEmitImpl(InstrVec& copies,
@@ -1055,7 +1091,7 @@ size_t CopyEliminationSsa::resolveParallelMoves(InstrVec& copies,
     }
 
     if (cfgDebugActive()) dumpParallelMoveGroup(moves, block);
-    const size_t outStart_ = output.size();   // this group's output start (CFG_DEBUG)
+    const size_t outStart_ = output.size();   // this run's output start: the trace, and what a remat break may not reach into
 
     // Register identity is (index, class), in every comparison: see ParallelMove.
     if (!pmNeedsOrdering(moves)) {
@@ -1087,6 +1123,14 @@ size_t CopyEliminationSsa::resolveParallelMoves(InstrVec& copies,
                     "  parallel move: reg%d = [slot %d] (reload)\n",
                     static_cast<int>(hwIndex(m.dst)), m.reloadSlot);
                 output.push_back(Instr::reload(m.dst, m.reloadSlot));
+            } else if (m.remat) {
+                // A cycle break found its source holding a constant: define it here instead.
+                Instruction r = m.rematDef;
+                r.rd = m.dst;
+                CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: %s (remat of xmm%d)\n",
+                                renderInstr(r).c_str(), static_cast<int>(hwIndex(m.rematOf)));
+                rematMoves_.push_back({output.size(), m.rematOf});
+                output.push_back(r);
             } else {
                 CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: %s = %s (safe)\n",
                                x64::gprName(static_cast<int8_t>(hwIndex(m.dst))),
@@ -1098,7 +1142,7 @@ size_t CopyEliminationSsa::resolveParallelMoves(InstrVec& copies,
             continue;  // Rescan: dependencies may have changed
         }
         // No move is safe: every remaining one is on a cycle.
-        breakMoveCycle(moves, picker, output, emittedCount);
+        breakMoveCycle(moves, picker, output, outStart_, emittedCount);
     }
 
     if (cfgDebugActive()) dumpResolvedMoves(output, outStart_);
@@ -1332,8 +1376,59 @@ VReg PmScratchPicker::pick(bool isXmm, const std::vector<ParallelMove>& moves) {
 }
 
 // All remaining moves form cycles. Break one cycle.
+// A cycle with a vector register holding a constant: the block defined it before this run by a
+// definition reading no register (isRematRootInstr), and the run overwrites the register itself
+// (it is some move's destination), so its old value has no reader after the run but this run's
+// moves. Each unemitted move reading it re-emits the definition into its own destination instead
+// (ParallelMove::remat): it then reads no register, and the cycle is broken with no scratch and no
+// memory. With `needDead`, only where nothing since the definition read the register -- the
+// definition is then dead (`deadDef` its index in `output`); else `deadDef` is SIZE_MAX when
+// something did. Vector moves only: a GPR root (`mov r, 0`) may be emitted as `xor`, which writes
+// the flags a group's neighbours can be reading.
+bool pmRematSource(std::vector<ParallelMove>& moves, const InstrVec& output, size_t runStart, bool needDead,
+                   size_t& deadDef) {
+    VRegList scratch;
+    for (const ParallelMove& m : moves) {
+        if (!pmReads(m, m.src, m.isXmm) || !m.isXmm || m.src.cls != RegCls::Vec) continue;
+        const VReg r = m.src;
+        const bool overwritten = std::any_of(moves.begin(), moves.end(), [&](const ParallelMove& o) {
+            return o.isXmm && o.dst == r;
+        });
+        if (!overwritten) continue;
+        const uint32_t hw = hwIndex(r);
+        bool readSince = false;
+        size_t def = SIZE_MAX;
+        for (size_t k = output.size(); k-- > 0;) {
+            const PhysAccess a = physAccessOf(output[k], scratch);
+            if (x64::isPhysicalIndex(a.defXmm) && hwIndex(a.defXmm) == hw) { def = k; break; }
+            if (a.clobXmm[hw]) break;
+            if (a.useXmm[hw]) readSince = true;
+        }
+        if (def == SIZE_MAX || def >= runStart || !isRematRootInstr(output[def])) continue;
+        if (needDead && readSince) continue;
+        for (ParallelMove& o : moves) {
+            if (!pmReads(o, r, true)) continue;
+            o.remat = true;
+            o.rematDef = output[def];
+            o.rematOf = r;
+            o.src = NO_REG;
+        }
+        deadDef = readSince ? SIZE_MAX : def;
+        return true;
+    }
+    return false;
+}
+
 void CopyEliminationSsa::breakMoveCycle(std::vector<ParallelMove>& moves, PmScratchPicker& picker,
-                                        InstrVec& output, size_t& emittedCount) {
+                                        InstrVec& output, size_t runStart, size_t& emittedCount) {
+    // A constant in the cycle whose definition then dies costs nothing: before a scratch.
+    size_t deadDef = SIZE_MAX;
+    if (pmRematSource(moves, output, runStart, /*needDead=*/true, deadDef)) {
+        CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: cycle broken by re-emitting %s at its readers\n",
+                        renderInstr(output[deadDef]).c_str());
+        deadRematDefs_.push_back(deadDef);
+        return;
+    }
     for (auto& m : moves) {
         if (m.emitted) continue;
         // A reload-redirected move reads memory, not a register, so
@@ -1373,6 +1468,14 @@ void CopyEliminationSsa::breakMoveCycle(std::vector<ParallelMove>& moves, PmScra
             m.emitted = true;
             emittedCount++;
             pmSwapReaders(moves, m, emittedCount);
+            return;
+        }
+
+        // No free register, and a constant in the cycle still read since its definition: one
+        // load at its readers beats a store and a reload.
+        size_t keptDef = SIZE_MAX;
+        if (scratch == NO_REG && pmRematSource(moves, output, runStart, /*needDead=*/false, keptDef)) {
+            CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: cycle broken by re-emitting a constant at its readers\n");
             return;
         }
 

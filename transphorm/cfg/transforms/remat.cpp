@@ -33,7 +33,7 @@ static bool isRematRoot(Op op) {
 // handled as a chain LINK below, not a root.
 // The zero idiom before RegRewrite (fpZeroIdioms: rs1 unset) is a root too, as LLVM
 // rematerializes V_SET0.
-static bool isRematRootInstr(const Instruction& d) {
+bool isRematRootInstr(const Instruction& d) {
     return isRematRoot(d.op) ||
            (d.op == Op::LEA_R && d.rs1 == NO_REG && d.rs2 == NO_REG) ||
            InstrAccess::isUnboundFpZero(d);

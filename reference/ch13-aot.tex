@@ -1,8 +1,9 @@
 \chapter{Ahead-of-Time Compilation}
 \label{ch:aot}
 
-A Phorm program normally runs inside the compiler: \texttt{phorm prog.phorm} compiles it and
-runs it in the interpreter, with optional JIT compilation of its functions to native code.
+A Phorm program normally runs inside the compiler: \texttt{phorm prog.phorm} compiles its
+functions to native code just in time and runs them (\texttt{-{}-flag jit=0} runs it in the
+interpreter instead).
 Ahead-of-time (AOT) compilation instead produces a native artifact that runs without the
 compiler: an executable, a shared library for C callers, or a static library for other Phorm
 programs. The code in it is the same code a JIT run produces, from the same pipeline; what

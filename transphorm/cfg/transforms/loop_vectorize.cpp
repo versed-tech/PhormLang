@@ -8983,6 +8983,10 @@ void WidenRun::enterRegion(size_t ri) {
     BasicBlock* blk = cfgMakeBlock(cfg, "vec.arm").ir;
     BasicBlock* join = cfgMakeBlock(cfg, "vec.arm.join").ir;
     VB->instructions.push_back(skipOnCarry ? Instr::jb(join) : Instr::je(join));
+    // A region is branched over on the bet that no lane usually takes it (its region's `skip`),
+    // so the jump past it is the usual edge. Said on the jump, the region lays out and spills as
+    // the cold side: a value its code evicts is restored at its end, not on the loop's back edge.
+    VB->instructions.back().setFlag(FLAG_BRANCH_LIKELY);
     VB->instructions.push_back(Instr::jmp(blk));
     if (edgeMasks.empty()) {
         edgeMasks.resize(p.pred.blocks.size());

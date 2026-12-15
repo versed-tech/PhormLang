@@ -1089,7 +1089,18 @@ The compiler enforces:
     \item Type safety (every variable starts zero-initialized, a pointer as null)
     \item No pointer arithmetic without explicit operators
     \item Automatic cleanup (no manual free needed)
+    \item No read through a view or pointer after the variable it points into has gone
+          out of scope, and no return of one pointing into a local
+          (section ``Views of Locals'')
+    \item No read through a view or pointer after a call that may free or move the
+          storage it points into (section ``Views Across a Change''), with no lifetime
+          annotations: which calls may do so is inferred from their bodies
 \end{itemize}
+
+The compiler does \emph{not} check: array indexing, unless the program is built with
+\texttt{-{}-define=ARRAY\_CHECKED}; arithmetic on pointers with the \texttt{@}
+operators; a change to one element of a container; memory written by two threads or
+actors at once.
 
 \subsection{Runtime Behavior}
 
@@ -1222,8 +1233,10 @@ preprocessor symbol. The Release configuration of \texttt{platphorm} defines it
 by default, so \texttt{phorm.exe} and \texttt{conphorm.exe} built in Release
 get tracking automatically. When \texttt{PHORM\_TRACK\_ALLOCS} is
 \emph{not} defined, the \texttt{alloc}/\texttt{malloc}/\texttt{realloc}/
-\texttt{free} wrappers are plain \texttt{std::malloc}/\texttt{std::free} pairs
-with no added overhead: no branch, no atomic load, no return-address capture.
+\texttt{free} wrappers call the Phorm heap directly, behind one load of the
+tracker pointer: no lock, no return-address capture. An executable built ahead
+of time links the tracker only when built with
+\texttt{-{}-flag aot-track-allocs=1} or when its code queries the tracker.
 
 When tracking is enabled, every allocation goes through a mutex-protected
 hashmap keyed by the returned pointer. Each entry records:
