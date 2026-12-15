@@ -1,10 +1,12 @@
 #pragma once
 
+#include <transphorm/module_dep_hash.h>   // ModuleDepHash (depInterfacesUnchanged, recordedTable)
 #include <transphorm/module_loader.h>   // ISymbol, ModuleLoadFlags, CallableRegistry + findSource/scanSourceImports
 
 #include <atomic>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -113,11 +115,15 @@ private:
 
     // The interface-hash gate: true iff, for every source dep of q, the dep's CURRENT interface hash (in
     // the published store -- getPublishedDepHashes) equals the hash q recorded for it at q's build time
-    // (q's pmod, readDependencyHashes). A recompiled-but-interface-unchanged dep therefore does NOT
+    // (`recorded`: its resident store entry's table, or its pmod's for a module about to be loaded
+    // from it). A recompiled-but-interface-unchanged dep therefore does NOT
     // re-stale q. Safe by construction: q is only resolved once all deps have published, so every dep's
     // current interface hash is available; an absent stored hash reads 0 and forces a recompile.
     // When a dep's interface differs and `why` is non-null, it names the dep and both hashes.
-    bool depInterfacesUnchanged(ISymbol q, std::string* why);
+    bool depInterfacesUnchanged(ISymbol q, const std::vector<ModuleDepHash>& recorded, std::string* why);
+    // The table q is judged by: its resident store entry's (ModuleLoader::storeBuiltAgainst) when
+    // `resident`, else its pmod's. Null for a resident entry that recorded none.
+    std::shared_ptr<const std::vector<ModuleDepHash>> recordedTable(ISymbol q, bool resident) const;
     // Why each module's own pmod was stale, recorded with selfCurrent_ when
     // `--flag recompile-reason` is on.
     std::unordered_map<ISymbol, std::string> selfStaleWhy_;
@@ -156,16 +162,17 @@ private:
     int runOptLevel_ = 0;   // this compile's opt level, for a backend a tail starts
     void tryStartBackend(ISymbol q, int optLevel);
 
-    // A module whose pmod recorded a dependency's backend facts cannot be judged fresh while that
-    // dependency is being recompiled and its tail has not run: until then its facts read as none,
-    // and every such dependent would look stale -- one body edit recompiling the whole tree above
-    // it. So its resolution waits for those tails: resolveOnTail_[d] lists the modules waiting on
+    // A module whose image recorded a dependency's backend facts cannot be judged -- fresh from its
+    // pmod, or reusable as its resident store entry -- while that dependency is being recompiled and
+    // its tail has not run: until then its facts read as none, and every such dependent would look
+    // stale -- one body edit recompiling the whole tree above it, or a sound resident entry retired.
+    // So its resolution waits for those tails: resolveOnTail_[d] lists the modules waiting on
     // d, factWaits_[q] counts the tails q still waits for, and the tail re-resolves q at 0. Both
     // guarded by factWaitMu_, which a tail takes only after marking itself done.
     std::mutex factWaitMu_;
     std::unordered_map<ISymbol, std::vector<ISymbol>> resolveOnTail_;
     std::unordered_map<ISymbol, int> factWaits_;
-    bool deferUntilFactsFinal(ISymbol q, int optLevel);
+    bool deferUntilFactsFinal(ISymbol q, bool resident);
     void releaseFactWaiters(ISymbol d, int optLevel);
 
     // Critical-path scheduling weight: bLevel_[m] = the longest weighted path from m to the root

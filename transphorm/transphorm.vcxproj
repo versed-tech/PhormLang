@@ -674,6 +674,7 @@
     <ClInclude Include="type_registry.h" />
     <ClInclude Include="validation_registry.h" />
     <ClInclude Include="visible_set.h" />
+    <ClInclude Include="module_dep_hash.h" />
     <ClInclude Include="module_facts.h" />
     <ClInclude Include="module_format.h" />
     <ClInclude Include="module_writer.h" />

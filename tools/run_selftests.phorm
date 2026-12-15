@@ -85,6 +85,9 @@ int      g_timeout_ms = 300000;
 // the same binary. Only the first child to import a module runs its source path;
 // every module still gets one per opt level.
 bool     g_cold = false;
+// --compile-only: every child compiles its test and stops (`--norun`); a clean compile passes, a
+// compile error or a verifier finding fails it.
+bool     g_compile_only = false;
 // --aot : run each test as an AHEAD-OF-TIME IMAGE instead,
 // built at -O0 and at -O2 and executed -- two configs per test, since an image is always
 // native code. Same selection, workers, verdict and report as the ordinary sweep.
@@ -379,14 +382,21 @@ function prewarm_script() -> string {
 function run_prewarm(string script, string opt) -> CfgRun {
     RunOpts o = child_opts(false);
     o.env_vals[4] = "-1";
-    string[] argv = [g_phorm, opt, script];
-    return run_child(argv, o);
+    return run_child(phorm_argv(opt, script), o);
 }
 
 // Run one (test, config) through phorm.
 function run_cfg(string script, bool jit, string opt) -> CfgRun {
-    string[] argv = [g_phorm, opt, script];
-    return run_child(argv, child_opts(jit));
+    return run_child(phorm_argv(opt, script), child_opts(jit));
+}
+
+// A child's command line: the phorm under test at `opt` on `script`, compile only under
+// --compile-only.
+function phorm_argv(const string opt, const string script) -> string[] {
+    string[] argv = [g_phorm, opt];
+    if (g_compile_only) { push(argv, string("--norun")); }
+    push(argv, script);
+    return argv;
 }
 
 // Run one test as an AOT image at `opt`: build it with `phorm --aot`, then run the exe. The
@@ -718,6 +728,8 @@ function main(int argc, char** argv) -> int {
             "only test files whose NAME matches this pattern (* and ?), within the set"), ""),
         flag("aot", 0,
             "run each test as an ahead-of-time image (phorm --aot) at -O0 and -O2 instead"),
+        flag("compile-only", 0,
+            "compile each test, without running it (phorm --norun): what a machine that cannot run the code under test (PHORM_ISA=v4 on a v3 host) can still check, the verifier's findings included"),
         repeatable(with_choices(str_opt("config", 0,
             "run only this config; repeat for several (default: all four)"),
             ["interp-O0", "interp-O2", "jit-O0", "jit-O2"])),
@@ -751,6 +763,11 @@ function main(int argc, char** argv) -> int {
         must(mkdir(g_fail_dir));
     }
     g_aot = get_flag(&opts, "aot");
+    g_compile_only = get_flag(&opts, "compile-only");
+    if (g_aot && g_compile_only) {
+        print("run_selftests: --aot runs images; --compile-only runs nothing -- pick one");
+        return 2;
+    }
     SweepCfg[] known = known_cfgs();
     // The choices are checked by args, so every name here is one of `known`. Kept in
     // `known`'s order whatever order they were given in.

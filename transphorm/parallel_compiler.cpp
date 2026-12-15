@@ -9,7 +9,7 @@
 #include <transphorm/irgen.h>                // IRGen::consumeKeyedElsewhere (build once at the flood)
 #include <transphorm/module_format.h>        // hashSource
 #include <transphorm/module_loader.h>        // keySpecEntry, SpecEntry (the flood's component keys)
-#include <transphorm/module_reader.h>        // ModuleReader::readDependencyHashes (interface-hash staleness gate)
+#include <transphorm/module_reader.h>        // ModuleReader::readDependencyHashes, isStaticLibrary
 #include <transphorm/phorm_flags.h>          // kDumpDag, kCritPathSched
 #include <transphorm/phorm_runtime.h>        // Runtime, runFrontEnd, OptLevel
 #include <transphorm/pmod_file.h>            // the b-level read of a pmod's section table
@@ -691,7 +691,7 @@ void ParallelCompiler::onModuleBackendComplete(ISymbol q) {
                 uint64_t _t1 = compile_timing::now_ns();
                 bool _ok = rt->serializeModule(*st);
                 // Before the tail is marked done, which is what a dependent waits on to take them.
-                if (_ok) ModuleLoader::storeModuleFacts(q, st->writtenFacts);
+                if (_ok) ModuleLoader::storeWrittenImage(q, st->writtenFacts, st->writtenDeps);
                 static const bool recompileReason = kRecompileReason.asBool();
                 if (recompileReason && _ok)
                     std::fprintf(stderr, "[iface-hash] %s written-to-pmod %llu\n", q.c_str(),
@@ -727,24 +727,34 @@ void ParallelCompiler::captureError(std::exception_ptr e) {
     g_compileTrace.writef("[t%lu] EXCEPTION  captured", getCurrentThreadId());
 }
 
-bool ParallelCompiler::depInterfacesUnchanged(ISymbol q, std::string* why) {
+bool ParallelCompiler::depInterfacesUnchanged(ISymbol q, const std::vector<ModuleDepHash>& recorded,
+                                              std::string* why) {
     const Node& node = dag_.at(q);
     std::vector<ISymbol> sourced;   // an external stub has no interface hash and never gates
     for (ISymbol dep : node.deps)
         if (!dag_.at(dep).sourcePath.empty()) sourced.push_back(dep);
     // q is only resolved once all deps have published, so the deps' CURRENT hashes are in the
     // published store (both a fresh-loaded and a recompiled dep publish their interface bytes).
-    return ModuleLoader::recordedDepsCurrent(node.pmodPath, sourced, why);
+    return ModuleLoader::recordedDepsCurrent(recorded, sourced, why);
+}
+
+std::shared_ptr<const std::vector<ModuleDepHash>> ParallelCompiler::recordedTable(ISymbol q, bool resident) const {
+    if (resident) return ModuleLoader::storeBuiltAgainst(q);
+    return std::make_shared<const std::vector<ModuleDepHash>>(
+        ModuleReader::readDependencyHashes(dag_.at(q).pmodPath));
 }
 
 // See resolveOnTail_ in parallel_compiler.h. True when q's resolution now waits on some tail.
-bool ParallelCompiler::deferUntilFactsFinal(ISymbol q, int optLevel) {
-    (void)optLevel;
+bool ParallelCompiler::deferUntilFactsFinal(ISymbol q, bool resident) {
     const Node& node = dag_.at(q);
-    if (node.sourcePath.empty() || !selfCurrent_.at(q)) return false;   // it recompiles regardless
-    std::unordered_set<ISymbol> consumed;   // the deps whose facts q's pmod recorded
-    for (const auto& dh : ModuleReader::readDependencyHashes(node.pmodPath))
-        if (dh.factsHash != 0) consumed.insert(ISymbol::intern(dh.name.c_str(), dh.name.size()));
+    if (node.sourcePath.empty()) return false;   // an external stub consumes no facts
+    // Not resident and its own pmod stale: it recompiles regardless.
+    if (!resident && !selfCurrent_.at(q)) return false;
+    const auto table = recordedTable(q, resident);
+    if (!table) return false;   // a resident entry with no table is not reusable (resolveModule)
+    std::unordered_set<ISymbol> consumed;   // the deps whose facts q's image recorded
+    for (const ModuleDepHash& dh : *table)
+        if (dh.factsHash != 0) consumed.insert(dh.name);
     if (consumed.empty()) return false;
     std::lock_guard<std::mutex> lk(factWaitMu_);
     int waits = 0;
@@ -786,7 +796,14 @@ void ParallelCompiler::resolveModule(ISymbol q, int optLevel) {
     // entry's sourceHash matching the current source; sourceless/external stubs can't change, so they
     // stay unconditionally reusable. On a mismatch, fall through to the fresh/recompile path, which
     // rebuilds q's store entry from the new source.
-    if (ModuleLoader::storeFullyBuilt(q)) {
+    const bool resident = ModuleLoader::storeFullyBuilt(q);
+
+    // A dependency q took facts from is still being compiled: decide once they are final. Before the
+    // reuse test too: judged against a rebuilding dependency's facts before its tail, a sound
+    // resident entry reads stale, is retired, and takes every entry it filled with it.
+    if (deferUntilFactsFinal(q, resident)) return;
+
+    if (resident) {
         bool reusable = true;
         // Why the entry is not reusable, said under recompile-reason as the other paths say theirs:
         // a published entry judged stale within one session is the case a charging build once
@@ -809,8 +826,18 @@ void ParallelCompiler::resolveModule(ISymbol q, int optLevel) {
             }
             // Its own source is not all it was built from: a dependency recompiled since with a
             // different INTERFACE leaves this entry compiled against the old one, exactly the case
-            // the fresh path below refuses (depInterfacesUnchanged).
-            if (reusable) reusable = depInterfacesUnchanged(q, explainStale ? &staleWhy : nullptr);
+            // the fresh path below refuses (depInterfacesUnchanged). Judged by the table the entry
+            // recorded when it was filled, not the pmod on disk: another process may have replaced
+            // that file since, and its record says nothing about what this entry holds.
+            if (reusable) {
+                const auto table = recordedTable(q, true);
+                if (!table) {
+                    reusable = false;
+                    staleWhy = "its store entry recorded no dependency table";
+                } else {
+                    reusable = depInterfacesUnchanged(q, *table, explainStale ? &staleWhy : nullptr);
+                }
+            }
             // A static library's pmod is rebuilt without its source changing (--preempt or not,
             // a new archive): the entry is reusable only if it was loaded from the pmod there now.
             if (reusable && ModuleReader::isStaticLibrary(node.pmodPath)) {
@@ -831,17 +858,18 @@ void ParallelCompiler::resolveModule(ISymbol q, int optLevel) {
         if (kLazyIrDebug)
             fprintf(stderr, "[resolve] '%s' -> store entry STALE (%s) -> rebuild\n", q.c_str(), staleWhy.c_str());
         ModuleLoader::retireStoreEntry(q);
+        // Judged by its pmod from here on: its facts were judged final above against the entry's
+        // table, and the pmod's may name others.
+        if (deferUntilFactsFinal(q, false)) return;
     }
-
-    // A dependency q took facts from is still being compiled: decide once they are final.
-    if (deferUntilFactsFinal(q, optLevel)) return;
 
     // Fresh iff q's own pmod is current AND no dep's INTERFACE changed. A dep that recompiled only a body
     // leaves its interfaceHash unchanged, so q stays loadable. selfCurrent_ is read-only here; depInterfacesUnchanged reads
     // the deps' now-published interface hashes.
     static const bool recompileReason = kRecompileReason.asBool();
     std::string depWhy;
-    bool fresh = selfCurrent_.at(q) && depInterfacesUnchanged(q, recompileReason ? &depWhy : nullptr);
+    const auto pmodTable = recordedTable(q, false);
+    bool fresh = selfCurrent_.at(q) && depInterfacesUnchanged(q, *pmodTable, recompileReason ? &depWhy : nullptr);
     // A STATIC LIBRARY'S PMOD IS PINNED. It describes an archive, so
     // recompiling it from source would write a pmod with no manifest, and the program would then
     // compile the module itself instead of linking the archive -- silently. Stale is a rebuild the
@@ -852,7 +880,7 @@ void ParallelCompiler::resolveModule(ISymbol q, int optLevel) {
             ModuleLoader::isPmodFreshAgainst(node.pmodPath, node.sourcePath,
                                              node.sourceRead ? &node.sourceHash : nullptr, &why);
         else
-            depInterfacesUnchanged(q, &why);
+            depInterfacesUnchanged(q, *pmodTable, &why);
         // Reported as a failed front end is: the error is captured for compile() to rethrow, and
         // q's dependents are never fired.
         captureError(std::make_exception_ptr(std::runtime_error(

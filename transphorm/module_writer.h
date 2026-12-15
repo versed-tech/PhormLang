@@ -6,6 +6,7 @@
 #include <transphorm/borrow_facts.h>   // BorrowFacts (held by value)
 #include <transphorm/ir_core.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/module_dep_hash.h>   // ModuleDepHash (returned by value)
 #include <transphorm/module_facts.h>
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
@@ -183,6 +184,8 @@ public:
 
     // The backend facts the last image built here recorded (empty bits, hash 0 for none).
     const ModuleFacts& writtenFacts() const { return writtenFacts_; }
+    // The dependency table this writer records (SECTION_DEPENDENCIES), in its order.
+    std::vector<ModuleDepHash> dependencyHashes() const;
 
     // Flip to the internal string/type phase: capture the interface-partition
     // sizes so the two shared tables can be sliced into interface vs internal

@@ -216,22 +216,21 @@ Thousands of requests per second, the mean of the three routes:
 
 | server | HTTP, 8 connections | HTTP, 32 | HTTPS, 8 | HTTPS, 32 |
 |---|---:|---:|---:|---:|
-| phorm (framework) | 93.0 | 150 | 79.0 | 109 |
-| phorm-min (actors) | 119 | 160 | **92.4** | 110 |
-| phorm-min-thr (threads) | **121** | 157 | 87.5 | 111 |
-| rust-tokio | 84.4 | 108 | 76.6 | 84.6 |
-| rust-std (threads) | 118 | 158 | 76.3 | 99.9 |
-| node | 48.7 | 54.9 | 34.7 | 37.5 |
-| fastapi | 3.79 | 5.49 | 3.09 | 4.73 |
-| flask | 2.81 | 4.22 | 2.66 | 4.20 |
+| phorm (framework) | 93.0 | 150 | 76.7 | 108 |
+| phorm-min (actors) | 119 | 160 | **89.6** | **111** |
+| phorm-min-thr (threads) | **121** | 157 | 85.9 | 107 |
+| rust-tokio | 84.4 | 108 | 76.5 | 83.5 |
+| rust-std (threads) | 118 | 158 | 76.8 | 103 |
+| node | 48.7 | 54.9 | 36.1 | 38.2 |
+| fastapi | 3.79 | 5.49 | 3.10 | 4.82 |
+| flask | 2.81 | 4.22 | 2.68 | 4.23 |
 
 On the Windows box the four fastest servers at 32 connections are within a few percent of each
 other because the load generator is the limit there: on Windows it spends about 10 us of CPU per
 request (mostly in the kernel's loopback path), so its three cores are busy at that rate
 (measured with `bench/http/server_cost.phorm`, which reports the CPU per request of each server
-and of the load generator). Its
-clock also moved during two of the four runs (a laptop's thermal state), so differences of a few
-percent there are noise.
+and of the load generator). Its clock also moved during three of the four runs (a laptop's thermal
+state), so differences of a few percent there are noise.
 
 ### Reading the tables
 
@@ -250,7 +249,7 @@ percent there are noise.
   same pair is 0.22 us apart, so TLS adds about 0.4, most of it OpenSSL's record handling against
   rustls'. At 32 connections the servers are CPU-bound, and the thread server's 19% behind Rust
   there is that cost per request (3.87 against 3.22 us). On Windows, Phorm uses Windows' own TLS
-  (SChannel) and is 15-21% ahead of the Rust servers.
+  (SChannel) and is ahead of the Rust servers: 12-17% at 8 connections, 4-8% at 32.
 * **The framework.** `server_demo` routes the request, runs the CORS and compression middleware
   and parses the query into a map; that costs 25-40% against the hand-written server. It is
   behind nginx over HTTP (6% at 8 connections, 18% at 32) and a little ahead of it over HTTPS.
@@ -259,8 +258,9 @@ percent there are noise.
   workers share one socket and all the client's connections landed on one of its eight workers.
 * **node** runs a cluster of 8 processes; **flask** and **fastapi** run under uvicorn with 8
   worker processes. Python is 30-60 times slower than the compiled servers here. Over HTTPS on
-  Windows, uvicorn twice failed to answer a TLS handshake within 30 s (2 connections of 192); those
-  connections' requests are missing from its figures, which are per request served.
+  Windows, uvicorn now and then failed to answer a TLS handshake within 30 s (two connections of
+  192 in a run, for Flask or FastAPI); those connections' requests are missing from its figures,
+  which are per request served.
 
 ### Running it yourself
 

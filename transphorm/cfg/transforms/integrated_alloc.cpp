@@ -327,12 +327,17 @@ Flag kBiasEvict{"bias-evict", FlagTier::Internal, CacheImpact::ModuleOutput, fal
 Flag kSameValueColour{"same-value-colour", FlagTier::Internal, CacheImpact::ModuleOutput, true,
     "a value takes the colour a live copy of its own value holds, ahead of every hint (=0: the hints choose)"};
 
+// On a 32-register vector file, only a value live beside one held below 16 searches 16..31 first
+// (ClassState::lowNeighbour); the rest search from 0.
+Flag kLowNeighbourBank{"low-neighbour-bank", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "at v4, only vector values live beside one held below 16 take 16..31 first; the rest take 0..15 first (=0: every value that may use 16..31)"};
+
 // Which rule inside pick() produced a colour. Both colouring paths (the PEO
 // sweep in tryColorOnce and the dom-walk sweep) report through this one
 // vocabulary; the dom-walk path has no reserve-aware step, so it simply never
 // yields ReserveAware. One scale, so the same value never names different
 // rules in the two traces.
-enum class PickVia { None, Preferred, Bias, ReserveAware, FirstFree, Scarcity, HighBank, CalleeSaved, SameValue };
+enum class PickVia { None, Preferred, Bias, ReserveAware, FirstFree, Scarcity, HighBank, LowBank, CalleeSaved, SameValue };
 
 static const char* pickViaName(PickVia v)
 {
@@ -344,6 +349,7 @@ static const char* pickViaName(PickVia v)
         case PickVia::FirstFree:    return "firstFree";
         case PickVia::Scarcity:     return "scarcity";
         case PickVia::HighBank:     return "high-bank";   // a 64-byte value in 16..31 (highBankFirst)
+        case PickVia::LowBank:      return "low-bank";    // a value with no held neighbour in 0..15 (lowBankFirst)
         case PickVia::CalleeSaved:  return "callee-saved";   // a value live across a call (needCallee)
         case PickVia::SameValue:    return "same-value";     // the colour a live copy of its value holds
     }
@@ -399,7 +405,7 @@ static int pickColor(VReg v, int preferred, const std::vector<BiasEdge>* biasPar
         return bc;
     }
     int firstFree = -1;
-    const uint32_t start = cs.firstColor < k ? cs.firstColor : 0u;
+    const uint32_t start = cs.firstColor < k && cs.prefersHighBank(v) ? cs.firstColor : 0u;
     for (uint32_t i = 0; i < k; ++i) {
         const uint32_t c = (start + i) % k;   // from the class's first colour, wrapping
         if (used.contains(static_cast<int>(c))) continue;
@@ -908,6 +914,7 @@ struct DomWalkColorRun {
     void addDefConstraints(const Instruction& instr);
     bool chooseColor(const Instruction& instr, int& picked);
     bool highBankFirst() const;   // the def takes 16..31 first (chooseColor)
+    bool lowBankFirst() const;    // the def takes 0..15 first (chooseColor)
     void traceColorDecision(const Instruction& instr, int picked);
     void captureFailingClique();
     void noteColorFailure(const Instruction& instr);
@@ -1421,6 +1428,11 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
         picked = pick(used | ColorSet::below(x64::NUM_XMM_REGS));
         if (picked >= 0) pickVia = PickVia::HighBank;
         else picked = pick(used);
+    } else if (lowBankFirst()) {
+        // 0..15 first, its bias included, for a value with no held neighbour (lowBankFirst).
+        picked = pick(used | cs.upperBank());
+        if (picked >= 0) pickVia = PickVia::LowBank;
+        else picked = pick(used);
     } else {
         picked = pick(used);
     }
@@ -1431,10 +1443,24 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
 // holds, so they cost it nothing, and 0..15 are all a value held below 16 (D7: a scalar, an op
 // with no EVEX form) may take. Smallest-free spends them first: sin_fast's lane calls at 512
 // bits found the loop's zmm values in the low bank and coloured on a retry.
+// Not for one with no value held below 16 live beside it (ClassState::lowNeighbour): it takes no
+// seat such a value needs, and in 16..31 it would take one from a value that does have one.
 bool DomWalkColorRun::highBankFirst() const {
     if (cs.file != RegFile::XMM || k <= x64::NUM_XMM_REGS || !fn) return false;
+    if (!cs.prefersHighBank(def)) return false;
     const Function::VRegType t = fn->typeOf(def);
     return t.known && t.bytes == 64;
+}
+
+// A value with no value held below 16 live beside it takes 0..15 first, its bias included, in a
+// function where some value has one: a colour in 16..31 is worth nothing to it, and a neighbour
+// may need that seat. math_array.atan2 at v4/512: two loop phis that died before the lane region
+// took c23 / c24 by bias (their preheader partners had overflowed past 15), the twenty neighbour
+// phis then found 14 seats in 16..31, and six fell into 0..15, where the region's held values
+// then lacked one (2026-12-14). The search start (ClassState::prefersHighBank) alone does not
+// reach a bias or preferred colour. A function with no neighbour keeps its coalesces.
+bool DomWalkColorRun::lowBankFirst() const {
+    return cs.anyLowNeighbour && !cs.prefersHighBank(def);
 }
 
 // PHORM_COLOR_TRACE=<fn-substr> : per-def coloring decision with the
@@ -1611,12 +1637,10 @@ void DomWalkColorRun::noteColorFailure(const Instruction& instr) {
         // (`low`: forbidden 16..31) -- whether the low bank's sixteen seats went to values that
         // needed them.
         std::string all;
-        const ColorSet upperBank = k > x64::NUM_XMM_REGS && cs.file == RegFile::XMM
-                                       ? ColorSet::below(k) - ColorSet::below(x64::NUM_XMM_REGS) : ColorSet{};
         auto noteAll = [&](VReg n) {
             if (n == def || !x64::isVirtualReg(n) || !inClass(n)) return;
             all += " v" + std::to_string(static_cast<int>(n.num())) + "(c" + std::to_string(cs.colorOf(n));
-            if (!upperBank.empty() && (cs.forbidOf(n) & upperBank) == upperBank) all += ",low";
+            if (cs.heldBelow16(n)) all += ",low";
             all += ")";
         };
         forEachLiveAfter(noteAll);
@@ -3083,6 +3107,9 @@ struct ClassColorRun {
     void reseedAcrossCallConstraints();
     void auditExit();
     void markTightValues();
+    void markLowNeighbours();
+    template <class F>
+    void markLiveAt(std::vector<bool>& out, F&& qualifies);
     bool sweep();
     void repairBias();
     bool retryWithScarcityForced();
@@ -3150,6 +3177,7 @@ bool ClassColorRun::execute()
     // victim by farthest-next-use and emit per-use SPILL/RELOAD
     // (spillRoundLiveVictim); then retry. Functions that color first-try
     // (the vast majority) never enter a spill round.
+    bool spillRoundRun = false;
     for (int round = 0; round < roundBudget; ++round) {
         finalRound = round;
         if (sweep()) {
@@ -3173,17 +3201,25 @@ bool ClassColorRun::execute()
         }
 
         if (cfg.function) ++cfg.function->colourRetries;
-        // The spiller budgets every point to k, so a failure here is a stage after it adding
-        // pressure it never counted. None does today (2026-12-14: no colour retry across 3,046
-        // functions at -O2): a finding, once per function and file, so one appearing fails the
-        // gate instead of being rescued silently. The remedy is in findings_queue ("the
-        // allocator's stages each re-derive register occupancy", Closed).
-        if (round == 0 && phorm_verify::enabled())
+        // A first failure on a 32-register vector file can be a colour CHOICE: a value free to use
+        // any register took one of the sixteen low ones a value forbidden xmm16..31 then needs
+        // (math_array.expm1 at v4/256: 15 low-only values and one free value held all sixteen,
+        // two upper registers stood empty). Recolouring with the scarcity preference forced
+        // seats it without touching the IR.
+        if (retryWithScarcityForced()) continue;
+
+        // The spiller budgets every point to k, so a failure the recolouring cannot fix is a
+        // stage after it adding pressure it never counted. None does today (2026-12-14: no colour
+        // retry across 3,046 functions at -O2): a finding, once per function and file, before
+        // its first spill round, so one appearing fails the gate instead of being rescued
+        // silently. The remedy is in findings_queue ("the allocator's stages each re-derive
+        // register occupancy", Closed).
+        if (!spillRoundRun && phorm_verify::enabled())
             phorm_verify::record("ssa-colour", cfg.function ? cfg.function->name.c_str() : "?",
                                  regFileName(cs.file), "colour-retry",
                                  "colouring failed after spilling: a stage after the spiller added "
                                  "register pressure it did not budget");
-        if (retryWithScarcityForced()) continue;
+        spillRoundRun = true;
 
         if (!relieveFailingClique(round)) return false;
 
@@ -3404,6 +3440,7 @@ bool ClassColorRun::sweep()
         (partnerColorFn.empty() ||
          (cfg.function && std::string(cfg.function->name.c_str()).find(partnerColorFn) != std::string::npos));
     markTightValues();
+    markLowNeighbours();
     return useDomWalk
         ? o.tryColorOnceDomWalk(cfg, am, cs, biasAdj, values, isXmm)
         : o.tryColorOnce(*gPtr, cs, biasAdj, values, isXmm);
@@ -3419,17 +3456,52 @@ void ClassColorRun::markTightValues() {
     cs.tightValue.clear();
     if (!sameValueColour || cs.file == RegFile::MASK) return;
     CFG_PASS_TIME("Ssa::Color::TightValues");
+    markLiveAt(cs.tightValue, [&](const PressurePoint& pt, const std::vector<VReg>&) {
+        return (isXmm ? pt.xmm : pt.gpr) >= cs.k;
+    });
+}
+
+// out[v] for every value of this class live at a point `qualifies(point, its live values)`
+// accepts, the points counted as the colourer's cliques. Sized to the class's values.
+template <class F>
+void ClassColorRun::markLiveAt(std::vector<bool>& out, F&& qualifies) {
     auto live = am.getResult<SsaLivenessAnalysis>(cfg);
     if (!live) return;
-    cs.tightValue.assign(cs.colors.size(), false);
+    out.assign(cs.colors.size(), false);
     PressurePolicy pol{};
     pol.colourerClique = true;
     pol.onPoint = [&](const PressurePoint& pt) {
-        if ((isXmm ? pt.xmm : pt.gpr) < cs.k) return;
-        for (VReg v : isXmm ? pt.xmmLive : pt.gprLive)
-            if (v.num() < cs.tightValue.size()) cs.tightValue[v.num()] = true;
+        const std::vector<VReg>& here = isXmm ? pt.xmmLive : pt.gprLive;
+        if (!qualifies(pt, here)) return;
+        for (VReg v : here)
+            if (v.num() < out.size()) out[v.num()] = true;
     };
     computePressure(cfg, cfg.function, live.get(), live->regionalIfEnabled(cfg, am), PressureBudget{}, pol);
+}
+
+// The vector values live beside one held below 16 (ClassState::lowNeighbour), on a 32-register
+// vector file. With every value that may use 16..31 searching there first (firstColor), a loop
+// header's sixteen 512-bit phis filled 16..31, and the fourteen narrower phis live through the
+// inner loop took 0..13, where the loop's extracts feeding vextractf128 (no EVEX form) then
+// found one seat for three; four of the 512-bit phis had died before the inner loop
+// (rng.fill_normal at v4/512, a colour retry and a spill, 2026-12-14). The spiller's budget
+// counts only the held values (3 of 16 there), so the seats are the colourer's to leave.
+// Rebuilt per attempt: a spill round renames and reloads.
+void ClassColorRun::markLowNeighbours() {
+    static const bool lowNeighbourBank = kLowNeighbourBank.asBool();
+    cs.lowNeighbour.clear();
+    cs.anyLowNeighbour = false;
+    if (!lowNeighbourBank || cs.upperBank().empty()) return;
+    CFG_PASS_TIME("Ssa::Color::LowNeighbours");
+    // Only where 0..15 cannot hold every value live: more than sixteen of them, one held below 16
+    // among them. Elsewhere the low bank seats them all, held or not.
+    markLiveAt(cs.lowNeighbour, [&](const PressurePoint&, const std::vector<VReg>& here) {
+        if (here.size() <= x64::NUM_XMM_REGS) return false;
+        for (VReg v : here)
+            if (cs.heldBelow16(v)) return true;
+        return false;
+    });
+    cs.anyLowNeighbour = std::find(cs.lowNeighbour.begin(), cs.lowNeighbour.end(), true) != cs.lowNeighbour.end();
 }
 
 // Re-seat surviving move-related pairs onto a shared colour after a successful colouring.

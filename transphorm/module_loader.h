@@ -3,6 +3,7 @@
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_timing.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/module_dep_hash.h>   // ModuleDepHash (storeBuiltAgainst, recordedDepsCurrent)
 #include <transphorm/module_reader.h>
 
 #include <cstdint>
@@ -372,21 +373,32 @@ public:
                                      std::vector<uint8_t> bytes);
     // `backendTailPending`: a compiled module's backend tail is still to run; it synthesizes and
     // publishes lifecycle bodies (__phorm_fini) after the interface is out. A load has none.
+    // `builtAgainst`: the dependency table of the image published (storeBuiltAgainst); null for a
+    // compile, whose backend tail records it with the image it writes (storeWrittenImage).
     static void storeModuleInterface(ISymbol module, const LifecycleNames& lifecycle,
                                      const std::filesystem::path& pmodPath,
                                      std::shared_ptr<const std::vector<uint8_t>> bytes,
-                                     bool backendTailPending);
+                                     bool backendTailPending,
+                                     std::shared_ptr<const std::vector<ModuleDepHash>> builtAgainst);
     // False if `module` has not published.
     static bool storeLifecycleNames(ISymbol module, LifecycleNames& out);
     // `module`'s backend tail has run, successfully or not: everything it publishes is out, so a
     // body still missing from the spec store never will be. True for a module with no tail pending.
     static void markBackendTailDone(ISymbol module);
     static bool backendTailDone(ISymbol module);
-    // The backend facts `module`'s image recorded, published by its backend tail before it
-    // marks the tail done; null for a module not compiled in this process (or not yet done).
-    // Once set, getPublishedDepHashes reports their hash as the facts a dependent consumes.
-    static void storeModuleFacts(ISymbol module, ModuleFacts facts);
+    // What `module`'s written image recorded, published by its backend tail before it marks the
+    // tail done: its backend facts (null for a module not compiled in this process, or not yet
+    // done; once set, getPublishedDepHashes reports their hash as the facts a dependent consumes)
+    // and its dependency table (storeBuiltAgainst).
+    static void storeWrittenImage(ISymbol module, ModuleFacts facts, std::vector<ModuleDepHash> deps);
     static std::shared_ptr<const ModuleFacts> storeFacts(ISymbol module);
+    // The dependency table of the image `module`'s store entry was filled from -- the pmod it was
+    // loaded from, or the one its compile wrote -- recorded when the entry was filled; null until
+    // then. What the entry's reuse is judged by: the pmod on disk is a file another process may
+    // have replaced since (a twin gate leg sharing the cache), and judging the entry by THAT
+    // file's record once retired a sound entry mid-session (actor_preempt_variants.md, open
+    // question 2).
+    static std::shared_ptr<const std::vector<ModuleDepHash>> storeBuiltAgainst(ISymbol module);
     // Give `callables`' imports the final facts of every module compiled in this process, as
     // loading those modules' images would: a callable whose module published facts and lists
     // its mangled name takes those bits. Its own module's callables (`self`) are left alone.
@@ -412,6 +424,9 @@ public:
     // still has the interface hash `pmod` recorded for it, and the facts it consumed. When not and
     // `why` is non-null, it names the dep and both hashes.
     static bool recordedDepsCurrent(const std::filesystem::path& pmod,
+                                    const std::vector<ISymbol>& deps, std::string* why);
+    // The same, against a dependency table already in hand (a store entry's, storeBuiltAgainst).
+    static bool recordedDepsCurrent(const std::vector<ModuleDepHash>& recorded,
                                     const std::vector<ISymbol>& deps, std::string* why);
     // A module's charging build, cached on disk (actor_charging.h): publishes the charging versions
     // in the pmod `pmod` to the spec store by reference, as a fresh load publishes a module's.

@@ -93,6 +93,27 @@ struct ClassState {
     // spiller seated a copy and its source as one register, so a copy there takes its source's
     // colour (same-value-colour). Size numVars, or empty when the rule is off; set per attempt.
     std::vector<bool> tightValue;
+    // lowNeighbour[v]: on a 32-register vector file, v is live at a point where a value held below
+    // 16 is live too (low-neighbour-bank). Only such a value needs 16..31 first: one with no such
+    // neighbour can take no seat a held value needs, and 0..15 serve it (VEX for its ops). Size
+    // numVars, or empty when the rule is off or the file has no 16..31; set per attempt.
+    std::vector<bool> lowNeighbour;
+    // Whether any value is a low neighbour: only then does one without take 0..15 first.
+    bool anyLowNeighbour = false;
+    // Whether v searches 16..31 first: with the rule off, every value that may hold them.
+    bool prefersHighBank(VReg v) const {
+        return lowNeighbour.empty() || (v.num() < lowNeighbour.size() && lowNeighbour[v.num()]);
+    }
+    // 16..31 on a 32-register vector file; empty on any other file.
+    ColorSet upperBank() const {
+        return file == RegFile::XMM && k > x64::NUM_XMM_REGS
+                   ? ColorSet::below(k) - ColorSet::below(x64::NUM_XMM_REGS) : ColorSet{};
+    }
+    // Whether v is held below 16 (InstrAccess::vecValuesBelow16, staged as its forbid of 16..31).
+    bool heldBelow16(VReg v) const {
+        const ColorSet upper = upperBank();
+        return !upper.empty() && (forbidOf(v) & upper) == upper;
+    }
 
     // Dense, built at colorClassIntegrated entry from the pending* fields.
     VRegToInt colors;             // size numVars; -1 = uncolored

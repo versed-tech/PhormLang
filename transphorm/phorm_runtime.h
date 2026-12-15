@@ -11,6 +11,7 @@
 #include <transphorm/diagnostic.h>         // DiagnosticEngine (Runtime::diag, by value)
 #include <transphorm/ir_core.h>            // IR, Function
 #include <transphorm/ir_instruction.h>
+#include <transphorm/module_dep_hash.h>    // ModuleCompileState::writtenDeps (by value)
 #include <transphorm/module_facts.h>       // ModuleCompileState::writtenFacts (by value)
 #include <transphorm/opt_level.h>
 #include <transphorm/type_registry.h>
@@ -430,6 +431,10 @@ struct Runtime {
         // What serializeModule's image recorded as backend facts: the store publishes them to
         // dependents compiled in this process, which consume them as an image load would.
         ModuleFacts writtenFacts;
+        // And its dependency table: what the store entry was built against, the record a later
+        // compile in this process judges the entry's reuse by (never the pmod, which another
+        // process may replace).
+        std::vector<ModuleDepHash> writtenDeps;
         // Out of line, so this header does not need IRGen's definition to destroy `gen`.
         ~ModuleCompileState();
     };
