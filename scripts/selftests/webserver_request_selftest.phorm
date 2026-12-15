@@ -1,0 +1,153 @@
+// Self-test: the web server's request side -- reading and setting cookies, decoded form data,
+// multipart/form-data uploads, the read timeout against a client that sends nothing -- and
+// os_random_hex for the tokens a session cookie carries. Over a loopback server.
+import array;
+import io;
+import loopback_server;
+import os_random;
+import result;
+import string;
+import testkit;
+import thread;
+import umap;
+import webclient;
+import webserver;
+import http_proto;
+
+function _cookie(HttpRequestView req) -> HttpResponse {
+    string out = "session=";
+    append(&out, get_cookie(&req, "session"));
+    out << "; theme=";
+    append(&out, get_cookie(&req, "theme"));
+    return ok(out);
+}
+
+function _set(HttpRequestView req) -> HttpResponse {
+    HttpResponse r = ok("set");
+    Cookie sid = Cookie("sid", "abc123");
+    sid.http_only = true;
+    sid.secure = true;
+    sid.same_site = SameSite::strict;
+    sid.max_age = 3600;
+    set_cookie(&r, sid);
+    set_cookie(&r, Cookie("plain", "1"));
+    return r;
+}
+
+function _form(HttpRequestView req) -> HttpResponse {
+    umap<string, string> f = get_form_data(&req);
+    string out = "name=";
+    out << *get(f, "name") << "; pass=" << *get(f, "pass");
+    return ok(out);
+}
+
+function _upload(HttpRequestView req) -> HttpResponse {
+    const Result<string, FormPart[]> parts = get_multipart(&req);
+    if (parts.tag == Result<string, FormPart[]>::error) { return bad_request(parts.error); }
+    string out;
+    for 0..len(parts.ok) : i {
+        const FormPart p = parts.ok[i];
+        out << p.name << "|" << p.filename << "|" << p.content_type << "|" << p.data << "\n";
+    }
+    return ok(out);
+}
+
+function _send(const string method, const string url, const string content_type, const string body,
+               const string cookie) -> HttpResponse {
+    HttpRequest req;
+    req.method = method;
+    req.url = url;
+    req.body = body;
+    if (!empty(content_type)) { set_header(&req, "Content-Type", content_type); }
+    if (!empty(cookie)) { set_header(&req, "Cookie", cookie); }
+    const HttpResult<HttpResponse> r = http_send(req);
+    if (r.tag == HttpResult<HttpResponse>::error) {
+        HttpResponse failed;
+        failed.body = r.error;
+        return failed;
+    }
+    return r.ok;
+}
+
+function cookies(const string base) -> int {
+    int fails = 0;
+    const HttpResponse got = _send("GET", base + "/cookie", "", "", "a=1; session=xyz; theme=\"dark\"");
+    fails += eq_s("get_cookie, quoted value unquoted", got.body, "session=xyz; theme=dark");
+    const HttpResponse none = _send("GET", base + "/cookie", "", "", "");
+    fails += eq_s("get_cookie, no Cookie header", none.body, "session=; theme=");
+    const HttpResponse set = _send("GET", base + "/set", "", "", "");
+    const string[] lines = values(&set.headers, "Set-Cookie");
+    fails += eq_z("two Set-Cookie headers", len(lines), 2);
+    if (len(lines) == 2) {
+        fails += eq_s("set_cookie attributes", lines[0], "sid=abc123; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Strict");
+        fails += eq_s("a session cookie", lines[1], "plain=1; Path=/");
+    }
+    return fails;
+}
+
+function forms(const string base) -> int {
+    int fails = 0;
+    const HttpResponse got = _send("POST", base + "/form", "application/x-www-form-urlencoded",
+                                   "name=Ada+Lovelace&pass=a%26b%3Dc", "");
+    fails += eq_s("form fields decoded", got.body, "name=Ada Lovelace; pass=a&b=c");
+    return fails;
+}
+
+function uploads(const string base) -> int {
+    int fails = 0;
+    string body = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHello\r\n";
+    body << "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b.png\"\r\n";
+    body << "Content-Type: image/png\r\n\r\n\x89PNG\r\nbytes\r\n--XyZ--\r\n";
+    const HttpResponse got = _send("POST", base + "/upload", "multipart/form-data; boundary=XyZ", body, "");
+    fails += eq_s("multipart parts", got.body, "title|||Hello\nfile|a;b.png|image/png|\x89PNG\r\nbytes\n");
+    const HttpResponse bad = _send("POST", base + "/upload", "multipart/form-data; boundary=XyZ",
+                                   "--XyZ\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nno end", "");
+    fails += eq_i("an unclosed part is refused", bad.status, 400);
+    return fails;
+}
+
+// A client that connects and sends nothing is disconnected once the read timeout runs out,
+// not held open for good.
+function silent_client(int port) -> int {
+    Socket s = connect("127.0.0.1", port);
+    if (s.tag == Socket::error) { return ok("connect for the silent client", false); }
+    const size_t start = timer_start();
+    u8<64> buf;
+    const SocketRW rd = io_read_tmo(s, begin(buf), 64, 5000);
+    const double waited = timer_elapsed_ms(start);
+    close_socket(s);
+    int fails = ok("the server closed the silent connection", rd.tag != SocketRW::timeout);
+    fails += ok("within the read timeout's reach", waited < 3000.0);
+    return fails;
+}
+
+function tokens() -> int {
+    int fails = 0;
+    const Result<string, string> a = os_random_hex(16);
+    const Result<string, string> b = os_random_hex(16);
+    fails += ok("os_random_hex succeeds", a.tag == Result<string, string>::ok && b.tag == Result<string, string>::ok);
+    if (a.tag == Result<string, string>::ok && b.tag == Result<string, string>::ok) {
+        fails += eq_z("16 bytes are 32 hex digits", len(a.ok), 32);
+        fails += ok("two tokens differ", a.ok != b.ok);
+    }
+    return fails;
+}
+
+function main() -> int {
+    Route[] routes;
+    push(routes, get("/cookie", _cookie));
+    push(routes, get("/set", _set));
+    push(routes, post("/form", _form));
+    push(routes, post("/upload", _upload));
+    ServerConfig cfg = ServerConfig();
+    cfg.read_timeout_ms = 500;
+    int port = 0;
+    Thread srv = serve_loopback(cfg, routes, &port);
+    if (srv.tag != Thread::ok || port == 0) { return ok("the loopback server starts", false); }
+    string base = "http://127.0.0.1:";
+    base << port;
+    const int fails = cookies(base) + forms(base) + uploads(base) + silent_client(port) + tokens();
+    request_shutdown();
+    join(srv.ok);
+    return fails;
+}

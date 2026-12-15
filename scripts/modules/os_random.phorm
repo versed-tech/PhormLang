@@ -6,6 +6,7 @@
 
 import string;
 import array;
+import encoding;   // hex_encode, for os_random_hex
 import result;
 
 #if (PLATFORM == "Windows")
@@ -50,4 +51,12 @@ export function os_random_bytes(size_t n) -> Result<string, u8[]> {
         #endif
     }
     return Result<string, u8[]>::ok(out);
+}
+
+// `n` secure random bytes as 2n hex digits: a session id, a CSRF token, a nonce in a URL or a
+// cookie. 16 bytes (128 bits) is the usual size for a token an attacker must not guess.
+export function os_random_hex(size_t n) -> Result<string, string> {
+    const Result<string, u8[]> bytes = os_random_bytes(n);
+    if (bytes.tag == Result<string, u8[]>::error) { return Result<string, string>::error(bytes.error); }
+    return Result<string, string>::ok(hex_encode(bytes_to_string(&bytes.ok)));
 }

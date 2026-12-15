@@ -260,21 +260,30 @@ function _percent_decode(const string input, bool plus_is_space) -> EncodingResu
 // HTML entity encoding
 // ============================================================================
 
-export function html_encode(const string input) -> string {
-    size_t slen = len(input);
-    string result_;
-    size_t i = 0;
-    while (i < slen) {
-        char c = charAt(input, i);
-        if (c == '&') { append(&result_, "&amp;"); }
-        else if (c == '<') { append(&result_, "&lt;"); }
-        else if (c == '>') { append(&result_, "&gt;"); }
-        else if (c == '"') { append(&result_, "&quot;"); }
-        else if (c == '\'') { append(&result_, "&#39;"); }
-        else { push_back(&result_, c); }
-        ++i;
+// The characters HTML gives meaning, and the reference each becomes, position for position.
+const char* _HTML_SPECIAL = "&<>\"'";
+const char*<5> _HTML_REFERENCE = ["&amp;", "&lt;", "&gt;", "&quot;", "&#39;"];
+
+// Appends `input` to `out` with & < > " ' escaped: it then reads as itself inside an element
+// or a quoted attribute value.
+export function html_encode_into(string* out, string_view input) -> void {
+    for 0..len(input) : i {
+        const char c = input[i];
+        bool escaped = false;
+        for 0..5 : k {
+            if (c == _HTML_SPECIAL[k]) {
+                out << _HTML_REFERENCE[k];
+                escaped = true;
+            }
+        }
+        if (!escaped) { out << c; }
     }
-    return result_;
+}
+
+export function html_encode(const string input) -> string {
+    string out;
+    html_encode_into(&out, input);
+    return out;
 }
 
 export function html_decode(const string input) -> string {

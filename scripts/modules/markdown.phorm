@@ -19,7 +19,7 @@
 // line's indentation; elsewhere it is kept.
 
 import array;
-import html;
+import encoding;
 import parsing;
 import string;
 import umap;
@@ -331,7 +331,7 @@ function _indented_code(_Block[]* out, const string_view[] lines, size_t i) -> s
         code << '\n';
     }
     string html = "<pre><code>";
-    html_escape_into(&html, code);
+    html_encode_into(&html, code);
     html << "</code></pre>\n";
     _push(out, html);
     return last + 1;
@@ -351,11 +351,11 @@ function _fenced_code(_Block[]* out, const string_view[] lines, size_t i, size_t
         size_t w = 0;
         while (w < len(info) && !is_ws(info[w])) { ++w; }
         html << " class=\"language-";
-        html_escape_into(&html, _unescape(subview(info, 0, w)));
+        html_encode_into(&html, _unescape(subview(info, 0, w)));
         html << "\"";
     }
     html << ">";
-    html_escape_into(&html, code);
+    html_encode_into(&html, code);
     html << "</code></pre>\n";
     _push(out, html);
     return j < len(lines) ? j + 1 : j;
@@ -710,7 +710,7 @@ function _inline(_Md* md, string_view s) -> string {
                 text << "<br />\n";
                 i = _skip_spaces(s, i + 2);
             } else {
-                html_escape_into(&text, subview(s, i + 1, 1));
+                html_encode_into(&text, subview(s, i + 1, 1));
                 i += 2;
             }
             continue;
@@ -761,7 +761,7 @@ function _inline(_Md* md, string_view s) -> string {
             i = _skip_spaces(s, i + 1);
             continue;
         }
-        html_escape_into(&text, subview(s, i, 1));
+        html_encode_into(&text, subview(s, i, 1));
         ++i;
     }
     _flush(&nodes, &text);
@@ -807,7 +807,7 @@ function _code_span(string* text, string_view s, size_t i) -> size_t {
                 code = substr(code, 1, len(code) - 2);
             }
             text << "<code>";
-            html_escape_into(text, code);
+            html_encode_into(text, code);
             text << "</code>";
             return k + m;
         }
@@ -957,7 +957,7 @@ function _link(_Md* md, string* text, string_view s, size_t i, bool image) -> si
     }
     if (has_title) {
         text << " title=\"";
-        html_escape_into(text, title);
+        html_encode_into(text, title);
         text << "\"";
     }
     if (image) {
@@ -1064,7 +1064,7 @@ function _autolink(string* text, string_view s, size_t i) -> size_t {
     if (email) { text << "mailto:"; }
     _url_attr(text, body);
     text << "\">";
-    html_escape_into(text, body);
+    html_encode_into(text, body);
     text << "</a>";
     return e + 1;
 }

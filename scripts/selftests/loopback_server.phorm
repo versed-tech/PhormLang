@@ -10,12 +10,19 @@ import thread;
 // The caller checks the thread's tag and the port, and ends the server with
 // request_shutdown() and join().
 export function serve_loopback(Route[] routes, int* port) -> Thread {
+    ServerConfig cfg;
+    return serve_loopback(cfg, routes, port);
+}
+
+// The same with the caller's configuration (a short read_timeout_ms, say); its port, address
+// and bound_port are the loopback's.
+export function serve_loopback(ServerConfig config, Route[] routes, int* port) -> Thread {
     *port = 0;
     // Taken outside the closure, which captures everything by value: the server
     // stores the port through this pointer, into the caller's int.
     int* bound_out = port;
     Thread srv = spawn_thread(closure() -> void {
-        ServerConfig cfg;
+        ServerConfig cfg = config;
         cfg.port = 0;
         cfg.bind_address = "127.0.0.1";
         cfg.bound_port =@ bound_out;

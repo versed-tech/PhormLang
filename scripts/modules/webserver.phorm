@@ -22,6 +22,8 @@ import parsing;
 import websocket;
 import ws_server;
 import encoding;
+import optional; // ?? on a request header that may be absent
+import result;   // get_multipart's Result
 import atomic;   // atomic_store_at for ServerConfig.bound_port
 import thread;   // SpinLock / SpinGuard for the live connections' count
 import server_sockets;   // the client-socket table, shared with ws_server
@@ -59,8 +61,9 @@ struct _Peer {
 
 // Some bytes appended to `into`, read into `buf` first (plaintext, over TLS); false at the end of
 // the stream or on an error.
-function _peer_read(_Peer* p, u8* buf, size_t cap, string* into) -> bool {
-    SocketRW rd = tls_or_plain_read(p.sock, p.tls, buf, cap, 0);
+// At most `timeout_ms` waiting for bytes (0: no deadline); false on timeout, close or error.
+function _peer_read(_Peer* p, u8* buf, size_t cap, string* into, int timeout_ms) -> bool {
+    SocketRW rd = tls_or_plain_read(p.sock, p.tls, buf, cap, timeout_ms);
     if (rd.tag != SocketRW::bytes || rd.bytes <= 0) { return false; }
     append(into, buf, rd.bytes);
     return true;
@@ -394,7 +397,8 @@ export function get_body_json(HttpRequestView* req) -> JsonResult<JsonValue> {
 }
 
 // Parse URL-encoded form data from request body (application/x-www-form-urlencoded).
-// Same format as query strings: key=value&key2=value2
+// Same format as query strings: key=value&key2=value2. Names and values are decoded (`%XX`,
+// and `+` for a space); one whose escapes are malformed is kept as it was sent.
 export function get_form_data(HttpRequestView* req) -> umap<string, string> {
     umap<string, string> params;
     size_t pos = 0;
@@ -406,12 +410,17 @@ export function get_form_data(HttpRequestView* req) -> umap<string, string> {
 
         size_t eq = find(pair, "=");
         if (eq != NPOS) {
-            set(params, substr(pair, 0, eq), substr(pair, eq + 1));
+            set(params, _form_decode(substr(pair, 0, eq)), _form_decode(substr(pair, eq + 1)));
         } else {
-            set(params, pair, "");
+            set(params, _form_decode(pair), "");
         }
     }
     return params;
+}
+
+function _form_decode(const string s) -> string {
+    const EncodingResult<string> r = url_decode(s);
+    return r.tag == EncodingResult<string>::ok ? r.ok : s;
 }
 
 // Get a path parameter by name. Returns an empty view if not found. The result
@@ -420,6 +429,182 @@ export function get_param(HttpRequestView* req, string_view name) -> string_view
     string_view val;
     if (try_get(req.params, name, &val)) { return val; }
     return "";
+}
+
+// =============================================================================
+// Cookies (RFC 6265)
+// =============================================================================
+
+// The value of the cookie `name` the request carries, or an empty view when it carries none.
+// The view borrows the request, as get_param's does.
+export function get_cookie(HttpRequestView* req, string_view name) -> string_view {
+    const string_view header = get_header(req, "Cookie") ?? string_view();
+    const string_view[] pairs = split(header, ';');
+    for 0..len(pairs) : i {
+        const string_view pair = trim(pairs[i]);
+        const size_t eq = find(pair, '=');
+        if (eq == NPOS || trim(subview(pair, 0, eq)) != name) { continue; }
+        string_view value = trim(subview(pair, eq + 1));
+        if (len(value) >= 2 && value[0] == '"' && value[len(value) - 1] == '"') {
+            value = subview(value, 1, len(value) - 2);
+        }
+        return value;
+    }
+    return string_view();
+}
+
+// Who a cookie is sent with: SameSite's three values, or no attribute at all.
+export enum SameSite : u8 { unset, lax, strict, cross_site }
+
+function _same_site_text(SameSite s) -> const char* {
+    switch (s) {
+        case SameSite::unset: return "";
+        case SameSite::lax: return "Lax";
+        case SameSite::strict: return "Strict";
+        case SameSite::cross_site: return "None";
+    }
+}
+
+// A cookie to set. Make one with Cookie(name, value): a session cookie for the whole site;
+// then set what else it needs.
+export struct Cookie {
+    string name;
+    string value;          // sent as given: a token, or text the caller has encoded
+    string path;
+    string domain;         // empty: this host only
+    int max_age;           // seconds; -1 (Cookie()'s) is a session cookie, 0 deletes the cookie
+    bool http_only;        // not readable from the page's scripts
+    bool secure;           // sent over HTTPS only
+    SameSite same_site;
+};
+
+export function Cookie(const string name, const string value) -> Cookie {
+    Cookie c;
+    c.name = name;
+    c.value = value;
+    c.path = "/";
+    c.max_age = -1;
+    return c;
+}
+
+// Adds the Set-Cookie header for `c`; a response can set several.
+export function set_cookie(HttpResponse* resp, const Cookie c) -> void {
+    string line = c.name;
+    line << "=" << c.value;
+    if (!empty(c.path)) { line << "; Path=" << c.path; }
+    if (!empty(c.domain)) { line << "; Domain=" << c.domain; }
+    if (c.max_age >= 0) { line << "; Max-Age=" << c.max_age; }
+    if (c.http_only) { line << "; HttpOnly"; }
+    if (c.secure) { line << "; Secure"; }
+    if (c.same_site != SameSite::unset) { line << "; SameSite=" << _same_site_text(c.same_site); }
+    add_header(resp, "Set-Cookie", line);
+}
+
+// =============================================================================
+// multipart/form-data (RFC 7578): file uploads
+// =============================================================================
+
+// One part of a multipart/form-data body: a form field, or an uploaded file when `filename`
+// is set.
+export struct FormPart {
+    string name;
+    string filename;
+    string content_type;   // the part's own Content-Type; empty for a plain field
+    string data;
+};
+
+// The parameter `key` of a header value such as `form-data; name="a"; filename="b.png"` or
+// `multipart/form-data; boundary=x`, unquoted; empty when absent. Separators inside quotes
+// are part of the value.
+function _header_param(string_view value, string_view key) -> string {
+    size_t i = 0;
+    while (i < len(value)) {
+        // The next parameter starts after a ';' outside quotes.
+        while (i < len(value) && value[i] != ';') {
+            if (value[i] == '"') {
+                ++i;
+                while (i < len(value) && value[i] != '"') { ++i; }
+            }
+            ++i;
+        }
+        ++i;
+        while (i < len(value) && value[i] == ' ') { ++i; }
+        const size_t name_start = i;
+        while (i < len(value) && value[i] != '=' && value[i] != ';') { ++i; }
+        if (i >= len(value) || value[i] != '=') { continue; }
+        const bool match = to_lower(trim(subview(value, name_start, i - name_start))) == to_lower(key);
+        ++i;
+        string text;
+        if (i < len(value) && value[i] == '"') {
+            ++i;
+            while (i < len(value) && value[i] != '"') {
+                if (value[i] == '\\' && i + 1 < len(value)) { ++i; }
+                text << value[i];
+                ++i;
+            }
+            ++i;
+        } else {
+            while (i < len(value) && value[i] != ';') {
+                text << value[i];
+                ++i;
+            }
+            text = trim(text);
+        }
+        if (match) { return text; }
+    }
+    return string();
+}
+
+// The parts of a multipart/form-data request body. The body is whole by the time a handler
+// runs, so ServerConfig.max_body_size bounds an upload too. An error names what is malformed.
+export function get_multipart(HttpRequestView* req) -> Result<string, FormPart[]> {
+    const string_view content_type = get_header(req, "Content-Type") ?? string_view();
+    if (!starts_with(to_lower(content_type), "multipart/form-data")) {
+        return Result<string, FormPart[]>::error("not a multipart/form-data request");
+    }
+    const string boundary = _header_param(content_type, "boundary");
+    if (empty(boundary)) { return Result<string, FormPart[]>::error("no boundary in Content-Type"); }
+    string delim = "--";
+    delim << boundary;
+    string next_delim = "\r\n";
+    next_delim << delim;
+
+    const string_view body = req.body;
+    size_t pos = find(body, delim);
+    if (pos == NPOS) { return Result<string, FormPart[]>::error("the body has no boundary"); }
+    pos += len(delim);
+    FormPart[] parts;
+    while (true) {
+        // "--" after a boundary ends the body; otherwise a line break opens the next part.
+        if (pos + 2 <= len(body) && body[pos] == '-' && body[pos + 1] == '-') { break; }
+        if (pos + 2 > len(body) || body[pos] != '\r' || body[pos + 1] != '\n') {
+            return Result<string, FormPart[]>::error("a boundary is not followed by a line break");
+        }
+        pos += 2;
+        const size_t headers_end = find(body, "\r\n\r\n", pos);
+        if (headers_end == NPOS) { return Result<string, FormPart[]>::error("a part's headers do not end"); }
+        const size_t data_end = find(body, next_delim, headers_end + 4);
+        if (data_end == NPOS) { return Result<string, FormPart[]>::error("a part is not closed by a boundary"); }
+        FormPart part;
+        const string_view[] lines = split(subview(body, pos, headers_end - pos), '\n');
+        for 0..len(lines) : k {
+            const string_view line = trim(lines[k]);
+            const size_t colon = find(line, ':');
+            if (colon == NPOS) { continue; }
+            const string field = to_lower(trim(subview(line, 0, colon)));
+            const string_view value = trim(subview(line, colon + 1));
+            if (field == "content-disposition") {
+                part.name = _header_param(value, "name");
+                part.filename = _header_param(value, "filename");
+            } else if (field == "content-type") {
+                part.content_type = to_string(value);
+            }
+        }
+        part.data = subview(body, headers_end + 4, data_end - headers_end - 4);
+        push(parts, part);
+        pos = data_end + len(next_delim);
+    }
+    return Result<string, FormPart[]>::ok(parts);
 }
 
 // =============================================================================
@@ -997,19 +1182,27 @@ function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* p
             sent_100_continue = true;
         }
 
-        if (*shutdown) { break; }
+        // Shutdown, the read timeout, or a connection closed mid-request: nothing to answer, and
+        // the caller closes the connection. A partial request is never handed on to be parsed:
+        // parse_request accepts some truncated ones (no blank line after the headers, a body
+        // shorter than its Content-Length), which would then be answered.
+        if (*shutdown) { return string(); }
+        // Each read waits at most for what is left of the budget: a client that sends nothing,
+        // or stops partway, would otherwise hold the read (and its connection) forever.
+        int wait_ms = 0;
         if (cfg.read_timeout_ms > 0) {
-            double elapsed = timer_elapsed_ms(start_time);
-            if (elapsed > double(cfg.read_timeout_ms)) { break; }
+            const double left = double(cfg.read_timeout_ms) - timer_elapsed_ms(start_time);
+            if (left <= 0.0) { return string(); }
+            wait_ms = int(left) + 1;
         }
 
-        if (!_peer_read(peer, begin(buf), 4096, &raw)) { break; }
+        if (!_peer_read(peer, begin(buf), 4096, &raw, wait_ms)) { return string(); }
 
         if (cfg.max_body_size > 0 && int(len(raw)) > cfg.max_body_size) { break; }
     }
 
-    // Incomplete — return the raw buffer so parse_request rejects it and
-    // the connection loop closes. Leave pending empty.
+    // Over max_body_size: the headers are in hand, and the caller answers 413 from their
+    // Content-Length. Leave pending empty.
     return raw;
 }
 
