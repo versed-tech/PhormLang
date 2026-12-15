@@ -26,6 +26,7 @@
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>  // kOmitFp + SKIP_* + regalloc flags
 #include <transphorm/purity_analysis.h>   // localBodyPurity -- gcc's local-pure-const shape
+#include <transphorm/sysv_abi.h>          // returnsInRegisterPair: which calls occupy a return pair
 #include <transphorm/target_isa.h>        // targetIsa: the vector file's size (allocatableXmmCount)
 #include <transphorm/type_registry.h>
 
@@ -433,12 +434,26 @@ bool keepAsmInputGroupsContiguous(CFG& cfg) {
     return moved;
 }
 
+#ifndef _WIN32
+// Whether call `I` returns its value in a SysV register pair (RAX:RDX, XMM0:XMM1 or one of
+// each): the ABI's own predicate, sysv::returnsInRegisterPair, which the callee's return and the
+// caller's copy-out both use. A same-sized aggregate that needs cleanup (string) comes back
+// through a hidden pointer and leaves neither pair holding anything; the shape test these
+// forbids once used cost every vector value live across such a call two of its sixteen
+// low-bank seats (main of the atan2 actor test at v4 on Linux, 2026-12-14: 394 forbids, a
+// colour retry).
+static bool returnsInRegisterPair(const Instruction& I, const TypeRegistry& types) {
+    return isCallOp(I.op) && I.callReturnType && sysv::returnsInRegisterPair(types, I.callReturnType);
+}
+#endif
+
 // The GPR colours instruction `I` (at `i` in `blk`) writes over, for every vreg live ACROSS
 // it: explicit param- and return-register defs, an #asm pin's marshal, the shift-by-CL
 // count register (under hardForbidShiftRcx), an ASM_BLOCK's named registers, and (SysV) a
 // register-pair aggregate return. Gathered as registers, converted to colours once.
 ColorSet clobberColorsOf(const Instruction& I, const Function* fn, CFGBlock* blk, size_t i,
-                         bool useRsp, bool hardForbidShiftRcx, PhysRegSet asmPins) {
+                         bool useRsp, bool hardForbidShiftRcx, PhysRegSet asmPins,
+                         [[maybe_unused]] const TypeRegistry& types) {
             // Explicit physical *parameter*-register defs (a `MOV RCX, v`
             // already physical in the pre-pipeline IR). Restricted to the
             // param regs (RCX/RDX/R8/R9) on purpose: tracking *every* physreg
@@ -544,14 +559,11 @@ ColorSet clobberColorsOf(const Instruction& I, const Function* fn, CFGBlock* blk
             // back as its own address: `mov rax, [rsp+16]` (the restore) ran
             // between the call and `COPY staged, RAX`.
             //
-            // Shape test only -- there is no TypeRegistry here -- matching the
-            // post-call validity marking in pipeline.cpp. Forbidding whichever
-            // register the call did not actually use is never wrong: it is
-            // dead rather than live, so this only costs a little colourability
-            // at a rare site. Windows is excluded because it has no register-
-            // pair return at all: an aggregate this size comes back through a
-            // hidden pointer, and the forbid would constrain for nothing.
-            if (isCallOp(I.op) && I.callReturnType && I.callReturnType->isPairSizedAggregate()) {
+            // Only where the call really returns in a pair (returnsInRegisterPair): forbidding
+            // whichever register of it the call did not use is never wrong (it is dead rather
+            // than live), but a call that returns through a hidden pointer occupies neither.
+            // Windows is excluded because it has no register-pair return at all.
+            if (returnsInRegisterPair(I, types)) {
                 clobbered.add(physGpr(x64::RAX));
                 clobbered.add(physGpr(x64::RDX));
             }
@@ -768,7 +780,7 @@ computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
             // after the call (Belady's split around it, a 64-byte constant's broadcast) took RAX
             // for its constant, and the copy-out read that constant as string_view's pointer
             // (dse_cover_selftest at v4/512 on Linux).
-            if (isCallOp(I.op) && I.callReturnType && I.callReturnType->isPairSizedAggregate()) {
+            if (returnsInRegisterPair(I, am.getTypeRegistry())) {
                 const PhysRegSet pair{physGpr(x64::RAX), physGpr(x64::RDX)};
                 const std::vector<int> readAt = firstReadsAfter(instrs, i, pair, RegCls::Gpr);
                 pair.forEach([&](VReg p) {
@@ -781,7 +793,8 @@ computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
 #endif
 
             const ColorSet clobberColors = clobberColorsOf(I, fn, blk.get(), i, useRsp,
-                                                           hardForbidShiftRcx, asmPins);
+                                                           hardForbidShiftRcx, asmPins,
+                                                           am.getTypeRegistry());
             if (clobberColors.empty()) continue;
 
             forEachLiveAcross(*live, regional, blk.get(), i, [&](VReg vr) {
@@ -912,9 +925,10 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am, VRegToU32& reasonsOut) 
             // Vector) comes back in XMM0:XMM1, live from the CALL until the
             // copy-out reads it, so a vreg live across the call must not be
             // coloured there or its save-around-call restore lands on the
-            // return value. Same conservative shape test: whichever register
-            // the call did not use is dead, so naming both is never wrong.
-            if (isCallOp(I.op) && I.callReturnType && I.callReturnType->isPairSizedAggregate()) {
+            // return value. Only for a call that returns in a pair
+            // (returnsInRegisterPair); whichever register it did not use is
+            // dead, so naming both is never wrong.
+            if (returnsInRegisterPair(I, am.getTypeRegistry())) {
                 const PhysRegSet pair{physVec(0), physVec(1)};
                 applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(pair), FORBID_RETURN_PAIR,
                                          "forbid (across a pair-return call)");

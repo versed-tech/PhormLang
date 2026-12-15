@@ -3615,6 +3615,17 @@ TEST_CASE("LoopVec: rng's lane fills widen -- rotates, a lane step over a struct
 // can shrink liveness outside the region too. Kept liveness refreshed for the region alone leaves
 // the next loop's pressure query reading `y` as still live, which the verifier's kept-liveness
 // oracle checks.
+// Every finding of the open phorm_verify scope but `counted`'s, one line each, newline-joined. A
+// test scoped to one invariant also requires this empty: any other finding in its compile would
+// otherwise pass silently and still mark the process as having findings, failing unrelated tests
+// later in it (a colour-retry in main, seen 2026-12-14, failed two module tests).
+static std::string otherVerifyFindings(const char* counted) {
+    std::string out;
+    for (const auto& v : phorm_verify::results())
+        if (v.invariant != counted) out += v.invariant + " in " + v.function + ": " + v.detail + "\n";
+    return out;
+}
+
 // rng recompiled here, under the verifier, so its fills are what it checks: forced, with no
 // recompile-since stamp (a gate leg runs under one, and a pmod newer than it would be reused).
 TEST_CASE("LSR: a rewrite in a loop nest that drops a value's last read refreshes liveness past the region",
@@ -3640,11 +3651,14 @@ TEST_CASE("LSR: a rewrite in a loop nest that drops a value's last read refreshe
     std::vector<std::string> stale;
     for (const auto& v : phorm_verify::results())
         if (v.invariant == "kept-liveness-mismatch") stale.push_back(v.function + " " + v.detail);
+    const std::string others = otherVerifyFindings("kept-liveness-mismatch");
     phorm_verify::end();
     REQUIRE(r.has_value());
     CHECK(*r == 0);
     INFO((stale.empty() ? std::string() : stale.front()));
     CHECK(stale.empty());
+    INFO(others);
+    CHECK(others.empty());
 }
 
 // `double(i)` and `float(i)` of i64 lanes, which AVX2 has no packed instruction for: compiler-rt's
@@ -6532,10 +6546,13 @@ TEST_CASE("PhiDestruct: isolation copies fold into edge copies only where no def
     size_t overlaps = 0;
     for (const auto& v : phorm_verify::results())
         if (v.invariant == "independent-overlap") ++overlaps;
+    const std::string others = otherVerifyFindings("independent-overlap");
     phorm_verify::end();
     REQUIRE(r.has_value());
     CHECK(*r == 0);
     CHECK(overlaps == 0);
+    INFO(others);
+    CHECK(others.empty());
 }
 
 TEST_CASE("LoopVec V3: nested branched-over regions' joins take a zero defined around each", "[vec][loopvec]") {
@@ -6546,10 +6563,13 @@ TEST_CASE("LoopVec V3: nested branched-over regions' joins take a zero defined a
     size_t undef = 0;
     for (const auto& v : phorm_verify::results())
         if (v.invariant == "strict-ssa-undef") ++undef;
+    const std::string others = otherVerifyFindings("strict-ssa-undef");
     phorm_verify::end();
     REQUIRE(r.has_value());
     CHECK(*r == 0);
     CHECK(undef == 0);
+    INFO(others);
+    CHECK(others.empty());
 }
 
 TEST_CASE("LoopVec V3: a float loop's bit lanes compare and select at the floats' width", "[vec][loopvec]") {
