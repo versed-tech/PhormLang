@@ -1,10 +1,84 @@
 # Phorm
 
-Phorm is a systems programming language without a garbage collector: values are destroyed
-deterministically (RAII), and the compiler checks that no pointer or view is read after what it
-points into has been destroyed or reallocated, with no lifetime annotations. It compiles to
-x86-64 machine code, either just in time or ahead of time to an executable, and also has an
-interpreter.
+[![release](https://img.shields.io/github/v/release/versed-tech/PhormLang)](https://github.com/versed-tech/PhormLang/releases/latest)
+![platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20(x86--64)-blue)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+**A systems language with no garbage collector and no lifetime annotations, whose compiler
+checks that no pointer outlives what it points into, whose syntax the library can extend, and
+whose own backend competes with LLVM's.**
+
+[Why Phorm](#why-phorm) | [A tour](#the-language) | [Spotlights](#spotlights) |
+[Install](#using-a-release) | [Build](#building) | [Reference](#language-reference)
+
+```phorm
+import std;
+
+function first_after_push() -> int {
+    int[] a = [1];
+    int* p = at(a, 0);
+    push(a, 2);          // may reallocate a's storage
+    return *p;
+}
+```
+
+```
+error: `p` points into the storage of `a`, which the call to `push` on line 6 may have freed or moved
+  --> borrow_push.phorm:7:13
+   |
+ 7 |     return *p;
+   |             ^
+   |
+ = help: take `p` again after that change, or make the change after the last use of `p`
+
+note: the call to `push` is here
+  --> borrow_push.phorm:6:10
+```
+
+Nothing in that program is annotated. The compiler learned from `push`'s body that it may move
+the array's storage, and from `at`'s that `p` points into it.
+
+## Why Phorm
+
+**Memory safety you don't write down.** Values are destroyed deterministically (RAII), and the
+compiler refuses a read through a pointer or view whose target has gone out of scope, been moved,
+or may have been reallocated by a call, inferring which calls do from their bodies. Rust checks
+the same kind of error from lifetimes the programmer writes; Phorm asks for none, and is honest
+about what it therefore does not check: [docs/memory_safety.md](docs/memory_safety.md).
+
+**A small compiler, and a library that builds the rest.** `string`, arrays, maps and sets are
+ordinary structs in ordinary modules; the compiler knows none of them. String interpolation, the
+regex literal (whose pattern is compiled while the program compiles), map literals and `int[]`
+itself are library code that the compiler runs at compile time. A program adds its own literal
+syntax the same way, in about twenty lines: [docs/compile_time.md](docs/compile_time.md).
+
+**Its own backend, measured against the best.** No LLVM: an SSA optimizer, a graph-colouring
+register allocator, loop and SLP vectorizers (AVX2, AVX-512) and an x86-64 encoder written for
+Phorm, shared by the JIT and the ahead-of-time compiler. Across 106 kernels, scalar against
+scalar, its code beats clang's on 49 to 64 and trails it on 5 to 13, depending on the machine;
+every row is published, the losses first: [docs/codegen.md](docs/codegen.md).
+
+**Preemptive actors without a garbage collector.** Actors with mailboxes on an M:N scheduler
+that preempts a busy actor, each stack sized per spawn and checked at compile time. Under
+CPU-bound load the longest wait for a turn is 11 us on Linux, against 979 us for Rust's tokio; the
+price, a stack per actor, is in the same table: [docs/actors.md](docs/actors.md).
+
+**Numbers with their losses.** Every comparison here (clang, gcc and MSVC; tokio; Rust's
+`regex`; Rust, Node.js and nginx web servers; C and Rust executables) states its method and
+machines and prints the rows where Phorm loses.
+
+## Status
+
+Phorm is pre-1.0: the language and the standard library still change. It runs on x86-64, on
+Windows and Linux.
+
+## Using a release
+
+Releases for Windows and Linux are on the
+[releases page](https://github.com/versed-tech/PhormLang/releases). Unpack the archive and run
+`bin/phorm` (`bin\phorm.exe` on Windows): it finds the standard library in `lib/` beside it, so
+`PHORM_MODULES_PATH` is not needed. `doc/` holds the language reference and `editors/` the
+VS Code extension.
 
 ```phorm
 import std;
@@ -16,22 +90,10 @@ function main() -> int {
 }
 ```
 
-## Status
-
-Phorm is pre-1.0: the language and the standard library still change. It runs on x86-64,
-on Windows and Linux.
-
-## Using a release
-
-Releases for Windows and Linux are on the
-[releases page](https://github.com/versed-tech/PhormLang/releases). Unpack the archive and run
-`bin/phorm` (`bin\phorm.exe` on Windows): it finds the standard library in `lib/` beside it, so
-`PHORM_MODULES_PATH` is not needed. `doc/` holds the language reference and `editors/` the
-VS Code extension.
-
 ```
 bin/phorm -O2 hello.phorm                  # compile just in time and run
 bin/phorm -O2 --aot hello.phorm -o hello   # an executable (-o hello.exe on Windows)
+bin/phorm -e 'print(`2 + 2 = {2 + 2}`);'   # a one-liner
 ```
 
 Building from the source is [below](#building).
@@ -62,35 +124,15 @@ Buffer b = Buffer("b", 4096);   // at the end of the scope: "freed b", then "fre
 ### Views checked against what they point into
 
 The compiler refuses a read through a pointer or view after the value it points into has gone
-out of scope, or after a call that may free or move that value's storage. Which calls may do so
-is inferred from their bodies; nothing is annotated.
-
-```phorm
-import std;
-
-function first_after_push() -> int {
-    int[] a = [1];
-    int* p = at(a, 0);
-    push(a, 2);          // may reallocate a's storage
-    return *p;
-}
-```
-
-```
-error: `p` points into the storage of `a`, which the call to `push` on line 6 may have freed or moved
-  --> borrow_push.phorm:7:13
-   |
- 7 |     return *p;
-   |             ^
-   |
- = help: take `p` again after that change, or make the change after the last use of `p`
-```
+out of scope, or after a call that may free or move that value's storage (the example at the
+top). Which calls may do so is inferred from their bodies; nothing is annotated.
 
 What is not checked: array indexing is unchecked unless the program is built with
 `--define=ARRAY_CHECKED`; pointer arithmetic (below) is the programmer's; a change to one
 element of a container is not tracked; and nothing stops two threads or actors writing the same
 memory at once. The other checks (temporaries, scopes, moves), the runtime's allocation
 tracker, and the full list of gaps: [docs/memory_safety.md](docs/memory_safety.md).
+
 ### Copies and destruction, generated
 
 As in C++, the compiler writes the copy constructor and the destructor a struct needs from its
@@ -339,85 +381,27 @@ against C and Rust: [docs/aot.md](docs/aot.md).
 
 ### Its own backend
 
-An SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and an x86-64 encoder
-written for it, used by the JIT and by ahead-of-time compilation to an executable. No LLVM:
-`bench/native.phorm` times its code kernel by kernel against the same kernels in C++ compiled
-by MSVC, clang and gcc. On 106 kernels, scalar against scalar, Phorm's code is faster than
-clang's on 49-64 and slower on 5-13, depending on the machine; every row, the losses named:
+The same optimizer and x86-64 encoder serve the JIT, ahead-of-time executables and libraries,
+and the interpreter runs the same IR (`PHORM_JIT=0`). `phorm -O2 --flag dump-code=asm file.phorm`
+prints the machine code a program compiles to; how it compares with clang, gcc and MSVC is in
 [docs/codegen.md](docs/codegen.md).
 
 ## Spotlights
 
-Pages that go into one part in depth, with the machine code or the measurements behind it.
+Each page takes one part in depth, with the machine code or the measurements behind it, on a
+Linux machine (AMD Ryzen 9 9950X) and a Windows one (Intel Core i7-12650H).
 
-### Memory safety
-
-What the compiler refuses (a view of a temporary or of a variable gone out of scope, a pointer
-read after a call that may have reallocated what it points into, a use after a move), each with
-its real error message; what the runtime's allocation tracker reports; and a table of what is
-not checked: [docs/memory_safety.md](docs/memory_safety.md).
-
-### Syntax from libraries
-
-String interpolation, the regex literal (whose pattern is parsed while the program compiles),
-map literals and comprehensions are library functions the compiler runs, through `#literal`.
-The page writes a new literal in twenty lines, and shows `@json` and `@memoize` with what
-`--expand-macros` says they wrote: [docs/compile_time.md](docs/compile_time.md).
-
-### Actors
-
-Preemptive actors against Rust's tokio on two machines: under CPU-bound load the largest gap
-between an actor's turns is 11 us on Linux against tokio's 979 us, and a tokio task costs a tenth
-of the memory; the shared-heap caveat, both sides' wins and the limits:
-[docs/actors.md](docs/actors.md).
-
-### Code quality
-
-Phorm's code against gcc, clang and MSVC, kernel by kernel, scalar against scalar, on both
-machines, the kernels where Phorm is behind listed first: [docs/codegen.md](docs/codegen.md).
-
-### Executables and libraries
-
-`--aot` executables, C-callable shared libraries with a generated header, and their sizes and
-start-up against C and Rust, the heavier hello program included: [docs/aot.md](docs/aot.md).
-
-### Regular expressions
-
-A non-backtracking engine written in Phorm, Unicode by default, raced against Rust's `regex`
-crate in rebar, the benchmark that crate is measured with: across rebar's 52 curated benchmarks
-its geometric-mean speed ratio is 1.03 to Rust's 1.49 (1.00 is fastest everywhere), with every row,
-Rust's leads included: [docs/regex.md](docs/regex.md).
-
-### Vectorization
-
-At `-O2` the loop vectorizer turns a loop into one that handles four doubles at a time (eight
-with AVX-512, by default on cores with a full 512-bit datapath such as desktop Zen 5), behind a runtime check that its arrays do not overlap, with the scalar loop
-kept for that case and for the last few elements. Math functions such as `exp` and `log` are
-written so that a loop calling them widens too, branches included. An example, with its
-machine code before and after and how to
-see what the vectorizer did with your own loop:
-[docs/vectorization.md](docs/vectorization.md).
-
-### Parallel compilation
-
-The compiler uses every core it is given, at two levels: modules that don't import each
-other compile at the same time, and inside a module each function is optimized and compiled
-as a task of its own, all on one work-stealing thread pool. A module's dependents start once
-its interface is ready, while its own functions are still compiling. Editing a function's body
-recompiles only its module, not the modules that import it, and the output is byte-for-byte
-the same whatever the thread count. A compile's tasks can be drawn as a Gantt chart, one row
-per thread. How it works, and how to draw the chart:
-[docs/parallel_compilation.md](docs/parallel_compilation.md).
-
-### Web servers and WebSockets
-
-An HTTP/1.1 server with routing, middleware and streamed responses (server-sent events), a
-WebSocket server and client, and HTTPS and WSS through the platform's TLS, each connection an
-actor. The WebSocket side passes the Autobahn test suite in full. Over HTTP, hand-written Phorm
-servers run level with hand-written Rust: on Linux within 2-5% of Rust's thread-per-connection
-server, and 10% ahead of tokio at 32 connections; over HTTPS they trail Rust (OpenSSL against
-rustls) on Linux and lead it (SChannel) on Windows. The API, and the full comparison against Rust,
-Node.js, Python and nginx on two machines: [docs/web.md](docs/web.md).
+| Page | What it shows | The headline |
+|---|---|---|
+| [Memory safety](docs/memory_safety.md) | Each check with its real error message, the runtime's allocation tracker, and a table of what is not checked | Pointer errors caught with no annotations; the gaps listed |
+| [Syntax from libraries](docs/compile_time.md) | Interpolation, regex and map literals as library code; a new literal in twenty lines; `@json` and `@memoize` expanded | The compiler knows no library type |
+| [Code quality](docs/codegen.md) | Phorm against clang, gcc and MSVC on 106 kernels, scalar against scalar, losses first | Ahead of clang on 49-64 kernels, behind on 5-13 |
+| [Actors](docs/actors.md) | Preemption, per-spawn stacks checked at compile time, enum messages; against tokio | Longest wait for a turn 11 us against tokio's 979 us; a tokio task is ten times smaller |
+| [Regular expressions](docs/regex.md) | A non-backtracking Unicode engine written in Phorm, in rebar against Rust's `regex` | Geometric mean 1.03 to Rust's 1.49 over 52 benchmarks (1.00 fastest) |
+| [Web servers and WebSockets](docs/web.md) | HTTP/1.1, WebSockets (Autobahn passed in full), HTTPS; against Rust, Node.js, Python and nginx | Level with hand-written Rust over HTTP; latency percentiles |
+| [Vectorization](docs/vectorization.md) | A loop before and after, AVX2 and AVX-512, `exp` and `log` that widen | `exp` on floats 5x faster at 256 bits, 9x at 512 (Linux) |
+| [Parallel compilation](docs/parallel_compilation.md) | Modules and functions compiled on one work-stealing pool, byte-identical at any thread count | The standard library and `ast` at `-O2`: 4.2 s on one thread, 0.76 s on eight (Linux) |
+| [Executables and libraries](docs/aot.md) | `--aot` executables, C libraries with a generated header; sizes and start-up against C and Rust | A two-function C library in 2.5 KB (Windows); a heavier hello program, stated |
 
 ## Language reference
 
