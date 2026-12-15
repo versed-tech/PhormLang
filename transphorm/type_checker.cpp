@@ -1278,11 +1278,11 @@ TypeInfo::ConstPointer TypeChecker::lookupHygienic(ISymbol name,
     return best;
 }
 
-void TypeChecker::markAsMoved(const StringType& name) {
+void TypeChecker::markAsMoved(const StringType& name, SourceLocation at) {
     // Mark the variable as moved in the scope that contains it
     for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
         if (it->symbols.find(name) != it->symbols.end()) {
-            it->movedVariables.insert(name);
+            it->movedVariables.emplace(name, at);
             return;
         }
     }
@@ -1392,7 +1392,7 @@ void TypeChecker::moveReturnedPayload(Node& variantExpr, TypeInfo::ConstPointer 
     if (!(local ? returnedLocalMoves(ev.payload->identifier.name, type)
                 : returnedFieldMoves(*ev.payload)))
         return;
-    if (local) markAsMoved(ev.payload->identifier.name);
+    if (local) markAsMoved(ev.payload->identifier.name, ev.payload->getLocation());
     const int line = ev.payload->line;
     const int column = ev.payload->column;
     ev.payload = Node::makeMoveExpr(std::move(ev.payload));
@@ -1423,7 +1423,7 @@ void TypeChecker::restoreMoved(const MovedState& state) {
 
 void TypeChecker::mergeMoved(const MovedState& state) {
     for (size_t i = 0; i < scopes.size() && i < state.size(); ++i) {
-        scopes[i].movedVariables.insert(state[i].begin(), state[i].end());
+        scopes[i].movedVariables.insert(state[i].begin(), state[i].end());   // a move already here keeps its site
     }
 }
 
@@ -1536,7 +1536,7 @@ static bool hygiene_verify_enabled() {
     return on;
 }
 
-TypeInfo::ConstPointer TypeChecker::lookup(const StringType& name, const Node* node) const {
+TypeInfo::ConstPointer TypeChecker::lookup(const StringType& name, const Node* node, SourceLocation useAt) const {
     compile_timing::bumpBodyCounter(compile_timing::BodyCounter::Lookup);
     // Hygienic primary path. When the reference is an IDENTIFIER
     // node with a non-empty scope set, try the hygienic store
@@ -1559,11 +1559,13 @@ TypeInfo::ConstPointer TypeChecker::lookup(const StringType& name, const Node* n
     // Only check THIS scope's movedVariables, not all scopes — a parameter
     // in a nested scope (e.g., generic specialization) with the same name as
     // a moved variable in an outer scope is a different variable.
-    if (s->movedVariables.find(name) != s->movedVariables.end()) {
-        diag.error(Strng("Use of moved variable '") + name.c_str() + "'",
-                   node ? node->getLocation() : SourceLocation(),
+    // The variable exists; its USE is the error. Its type is returned, so the expression around
+    // it checks on and no second error ("Undefined variable") follows from this one.
+    if (const auto moved = s->movedVariables.find(name); moved != s->movedVariables.end()) {
+        diag.error(Strng("Use of moved variable '") + name.c_str() + "'", useAt,
                    "Value was previously moved. Use clone() if you need to keep a copy.");
-        return nullptr;
+        diag.note(Strng("'") + name.c_str() + "' is moved here", moved->second, "");
+        return found;
     }
     // Cross-check the legacy result against the hygienic store when
     // PHORM_HYGIENE_VERIFY is set. Only flag a real disagreement (both
@@ -7232,10 +7234,8 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
 // expand into a sequence (statements / call args), not into a single node,
 // so it cannot be substituted by this walker.
 //
-// Coverage: walks the common expression + statement node kinds. Kinds not
-// listed are treated as leaves (no recursion). The kind list is the
-// subset that can appear inside an inline `quote { ... }` body;
-// additions are mechanical when new constructs need it.
+// Coverage: every node kind. The ones named below are walked in reading order (the slots follow
+// it); the rest through Node::forEachChildSlot. A nested quote is left to number its own.
 // Walk a quote body in pre-order and harvest its splice placeholders into
 // the fills vector. Each SPLICE_EXPR / SPLICE_LIST_EXPR gets:
 //   - its `slot` set to its index in fills (0, 1, 2, ...)
@@ -7366,8 +7366,19 @@ void TypeChecker::collectSplices(Node& node,
         if (node.whileStmt.condition) collectSplices(*node.whileStmt.condition, fills, isList, modes);
         if (node.whileStmt.body)      collectSplices(*node.whileStmt.body,      fills, isList, modes);
         break;
+    // A quote inside this one numbers its own splices when it is checked; an `#asm` block's
+    // operands are not filled (fillHolesInPlace's ASM_BLOCK note says why).
+    case NodeKind::QUOTE_EXPR:
+    case NodeKind::ASM_BLOCK:
+        break;
     default:
-        // Leaves (LITERAL, IDENTIFIER, …) — nothing to recurse into.
+        // Every other kind: its children, as Node::forEachChildSlot lists them (leaves have
+        // none). This arm used to stop here, so a `$x` inside a struct literal, a loop, a `move`
+        // or a lambda kept no slot and reached the checker unfilled ("Unknown expression
+        // type"). The cases above stay for their reading order, which the slots follow.
+        node.forEachChildSlot([&](std::unique_ptr<Node>& c) {
+            if (c) collectSplices(*c, fills, isList, modes);
+        });
         break;
     }
 }
@@ -7556,7 +7567,7 @@ void TypeChecker::checkByValueArgsCopyable(const CallableInfo* ci,
         if (arg->kind != NodeKind::IDENTIFIER) continue;
         // Top-level const aside: a named value bound to a `const T` parameter is the same copy
         // (result's `!` takes a `const Result`, and `r!` on a named one copies its payload).
-        const TypeInfo::ConstPointer argType = lookup(arg->identifier.name, arg);
+        const TypeInfo::ConstPointer argType = lookup(arg->identifier.name, arg, arg->getLocation());
         if (!argType || argType->unwrap() != paramType->unwrap()) continue;
         rejectNonCopyableCopy(paramType, arg, "pass by value an lvalue of",
                               arg->getLocation());
@@ -8354,7 +8365,7 @@ void TypeChecker::checkReturnStmt(const Node& ret) {
         // The by-value `!` takes a NAMED Result, so for a non-copyable payload its
         // `return r.ok;` is refused here: it would empty the caller's Result in place.
         if (obj && obj->kind == NodeKind::IDENTIFIER) {
-            auto objType = lookup(obj->identifier.name, obj);
+            auto objType = lookup(obj->identifier.name, obj, obj->getLocation());
             if (objType && objType->isPointer()) {
                 rejectNonCopyableCopy(expected, rv, "return by value an lvalue of",
                                       ret.getLocation());
@@ -10117,7 +10128,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
         return expr.identifier.inferredType;
     }
 
-    auto type = lookup(lookupName, nullptr);
+    auto type = lookup(lookupName, nullptr, expr.getLocation());
 
     if (type && type->isFunctionPtr()) {
         // Variable in scope with function_ptr type — check if it's a function
@@ -11728,7 +11739,7 @@ ISymbol TypeChecker::resolveCallQualifier(Node& expr) {
         if (ma.object->kind == NodeKind::IDENTIFIER) {
             auto modIt = importedModules_.find(ma.object->identifier.name);
             bool known = (modIt != importedModules_.end());
-            bool shadowed = lookup(ma.object->identifier.name, nullptr) != nullptr;
+            bool shadowed = lookup(ma.object->identifier.name, nullptr, ma.object->getLocation()) != nullptr;
             MACRO_LOG("qualdbg: CALL member-access obj='%s' member='%s' "
                       "inImportedModules=%d shadowedByLocal=%d imports=%zu",
                       ma.object->identifier.name.c_str(), ma.member.c_str(),
@@ -12232,7 +12243,7 @@ AgreedSlotTypes TypeChecker::peekAgreedSlotTypes(Node& expr, ISymbol name, ISymb
         // covers function-pointer variables, which would otherwise hit
         // pass-1 with `agreed.types` all-null and early-return.
         if (overloads.empty()) {
-            auto varType = lookup(name, nullptr);
+            auto varType = lookup(name, nullptr, expr.getLocation());
             if (varType && types.isCallable(varType)) {
                 const auto& sig = varType->fields.types;
                 if (sig.size() >= 2) {
@@ -12770,7 +12781,7 @@ TypeInfo::ConstPointer TypeChecker::checkQualifiedCallableGlobal(
         const std::vector<CallableInfo*>& overloads) {
     std::string temp = std::string(callQualifier.c_str()) + "." + name.c_str();
     ISymbol qualifiedName = ISymbol::intern(temp);
-    auto varType = lookup(qualifiedName, nullptr);
+    auto varType = lookup(qualifiedName, nullptr, expr.getLocation());
     if (varType && types.isCallable(varType)) {
         auto newCallee = Node::makeIdentifier(name);
         newCallee->identifier.module = callQualifier;
@@ -12874,7 +12885,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallOverloadResolve(
     // so that path could only say "Cannot resolve function name" and bury this report.
     TypeInfo::ConstPointer varType = nullptr;
     if (!overloads.empty()) {
-        varType = lookup(name, nullptr);
+        varType = lookup(name, nullptr, expr.getLocation());
         if (varType && types.isCallable(varType) &&
             (!bindsFunction(name, nullptr) || overloads.size() == 1)) {
             // Fall through to variable-based call resolution at line below
@@ -13325,7 +13336,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMemberAccessNode(
     if (expr.memberAccess.object->kind == NodeKind::IDENTIFIER) {
         ISymbol moduleName = expr.memberAccess.object->identifier.name;
         auto modIt = importedModules_.find(moduleName);
-        if (modIt != importedModules_.end() && !lookup(moduleName, nullptr)) {
+        if (modIt != importedModules_.end() && !lookup(moduleName, nullptr, expr.getLocation())) {
             // Build qualified name for scope lookup. The MODULE the name was imported as:
             // imported globals are declared under the module's own name, never an alias.
             moduleName = modIt->second.originalName;
@@ -13333,7 +13344,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMemberAccessNode(
             ISymbol qualifiedName = ISymbol::intern(temp);
 
             // Look up in current scope (where imported globals/constants are declared)
-            auto varType = lookup(qualifiedName, nullptr);
+            auto varType = lookup(qualifiedName, nullptr, expr.getLocation());
             PMOD_LOG("TypeChecker: module global lookup: " << qualifiedName.c_str()
                 << " found=" << (varType ? "yes" : "no"));
             if (varType) {
@@ -13588,7 +13599,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprUnary(Node& expr, TypeInfo::ConstPo
         // so ask it.
         if (expr.unary.operand->kind == NodeKind::IDENTIFIER) {
             ISymbol name = expr.unary.operand->identifier.name;
-            auto declaredType = lookup(name, &expr);
+            auto declaredType = lookup(name, &expr, expr.getLocation());
             if (declaredType && types.isCallable(declaredType)
                 && !callables.overloadsIn(name, visibleHere()).empty()) {
                 // Function types are already callable - return as-is
@@ -14081,7 +14092,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprSpawn(Node& expr,
     // its type comes from its body's callable in the module that declares it.
     TypeInfo::ConstPointer actorFuncType = nullptr;
     if (actorT->module == currentModuleName_) {
-        actorFuncType = lookup(actorFuncName, nullptr);
+        actorFuncType = lookup(actorFuncName, nullptr, expr.getLocation());
     } else {
         const CallableInfo* body = nullptr;
         for (const CallableInfo* ci : callables.overloadsIn(actorFuncName, visibleHere())) {
@@ -14301,7 +14312,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMove(Node& expr,
                        moveData.value->getLocation(), "");
             return nullptr;
         }
-        markAsMoved(varName);
+        markAsMoved(varName, moveData.value->getLocation());
     }
 
     // Produce T&& type so overload resolution can pick move-aware overloads
@@ -14331,7 +14342,7 @@ void TypeChecker::checkWithStmt(const Node& w) {
         ISymbol name = objExpr->identifier.name;
 
         // Verify it exists and is a struct
-        auto type = lookup(name, nullptr);  // normal lookup -- finds variable type
+        auto type = lookup(name, nullptr, objExpr->getLocation());  // normal lookup -- finds variable type
         if (!type) {
             diag.error(Strng("'with' object '") + name.c_str() + "' is not declared",
                        w.getLocation(), "");
@@ -16492,7 +16503,7 @@ void TypeChecker::bindScopeBufferLens(Node& e) {
         e.call.callee->identifier.name == ISYM("len") && e.call.args.size() == 1 && e.call.args[0] &&
         e.call.args[0]->kind == NodeKind::IDENTIFIER && !e.call.args[0]->identifier.inferredType) {
         Node& operand = *e.call.args[0];
-        const TypeInfo::ConstPointer t = lookup(operand.identifier.name, &operand);
+        const TypeInfo::ConstPointer t = lookup(operand.identifier.name, &operand, operand.getLocation());
         if (CompileContext::concreteBuffer(t)) operand.identifier.inferredType = t;
         return;
     }

@@ -92,7 +92,8 @@ public:
         // not as variables: a parameter or local of function_ptr type is a different binding,
         // however its type compares with a same-named function's (bindsFunction).
         std::unordered_set<ISymbol> functions;
-        std::unordered_set<ISymbol> movedVariables;
+        // Each moved variable and where its first move is, which a later use's error points at.
+        std::unordered_map<ISymbol, SourceLocation> movedVariables;
         // Names declared here as a container-for's BINDING (`for c : p`): a cursor into the
         // container, so passing one where a `u8*` is wanted hands over the container's own
         // slot. Refused at the call (validateAutoRefArgs).
@@ -345,7 +346,9 @@ public:
     void declareHygienic(ISymbol name, const ScopeSet& scopeSet,
                           TypeInfo::ConstPointer type);
 
-    TypeInfo::ConstPointer lookup(const StringType& name, const Node* node) const;
+    // `node`: the IDENTIFIER being resolved, for its hygienic scope set (nullptr: the plain
+    // scope walk); `useAt`: where the name is used, which a use-after-move error points at.
+    TypeInfo::ConstPointer lookup(const StringType& name, const Node* node, SourceLocation useAt) const;
     // The scope whose binding of `name` the legacy walk finds (lookup's, barrier included), or null.
     const Scope* bindingScope(const StringType& name) const;
     // Whether `name` here is bound to a FUNCTION declaration rather than a variable (a hygienic
@@ -364,7 +367,8 @@ public:
     TypeInfo::ConstPointer lookupHygienic(ISymbol name, const ScopeSet& refScopeSet) const;
 
     // Move semantics support
-    void markAsMoved(const StringType& name);
+    // `at`: the move, for a later use's error.
+    void markAsMoved(const StringType& name, SourceLocation at);
     bool isVariableMoved(const StringType& name) const;
     // Whether `name`, the payload of a variant returned as a `return`'s whole value, is a
     // local of the body being checked that may move into a payload of type `payloadType`.
@@ -404,7 +408,7 @@ public:
                           const VisibleSet& scope) const;
     // Every open scope's moved set, outermost first: what a branch is checked from, and what
     // the branches that fall through are merged back into (checkIfStmt).
-    using MovedState = std::vector<std::unordered_set<ISymbol>>;
+    using MovedState = std::vector<std::unordered_map<ISymbol, SourceLocation>>;
     MovedState movedState() const;
     void restoreMoved(const MovedState& state);
     void mergeMoved(const MovedState& state);

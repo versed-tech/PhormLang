@@ -3,6 +3,7 @@
 
 #include <inphorm/ir_ops.h>
 
+#include <transphorm/diagnostic.h>   // Diagnostic: a use-after-move error's location
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/symbols.h>
@@ -3356,6 +3357,35 @@ TEST_CASE("Move IR - use after move is compile error", "[move][drop]") {
     )");
     REQUIRE(ir == nullptr);
     REQUIRE(rt.diag.hasError("Use of moved variable"));
+}
+
+// The error is the USE's, at the use, with a note at the move -- and it is the only one. The lookup
+// reported the move and then answered "no such variable", so a plain identifier read was also an
+// "Undefined variable", and the error had no location at all (the identifier check looked the
+// name up without its node).
+TEST_CASE("Move IR - a use after move is one error at the use, with a note at the move", "[move][drop]") {
+    Runtime rt;
+    IR* ir = generateTestIR(rt, R"(
+        import array;
+        function main() -> int {
+            int[] a = [1, 2, 3];
+            int[] b = move(a);
+            return a[0] + b[0];
+        }
+    )");
+    REQUIRE(ir == nullptr);
+    CHECK(rt.diag.numErrors() == 1);
+    CHECK_FALSE(rt.diag.hasError("Undefined variable"));
+    int useLine = 0, moveLine = 0;
+    for (const Diagnostic& d : rt.diag.all()) {
+        if (d.severity == DiagnosticSeverity::ERROR && std::string(d.message.c_str()).find("Use of moved variable 'a'") != std::string::npos)
+            useLine = d.location.startLine;
+        if (d.severity == DiagnosticSeverity::NOTE && std::string(d.message.c_str()).find("'a' is moved here") != std::string::npos)
+            moveLine = d.location.startLine;
+    }
+    // Source lines: 1 is the blank after R"(, 5 the move, 6 the use.
+    CHECK(moveLine == 5);
+    CHECK(useLine == 6);
 }
 
 // A variable that shadows a moved one is a different variable: moving it is its first move.

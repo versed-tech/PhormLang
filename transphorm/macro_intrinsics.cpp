@@ -853,6 +853,11 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
         fillHolesInPlace(node->index.array, fills);
         for (auto& i : node->index.indices) fillHolesInPlace(i, fills);
         break;
+    case NodeKind::STRUCT_LITERAL:
+        // A struct literal's values are a sequence, as a call's arguments are: `Version{$a, $b}`
+        // and `Version{$@parts}` both.
+        expandChildList(node->structLiteral.fieldValues, fills, /*stmtPosition*/ false);
+        break;
     case NodeKind::MEMBER_ACCESS:
         fillHolesInPlace(node->memberAccess.object, fills);
         if (node->memberAccess.memberExpr
@@ -1014,8 +1019,20 @@ static void fillHolesInPlace(std::unique_ptr<Node>& node,
     // AND test it -- and note that the asm body's own operands still need no
     // walk, since they name machine registers and block-local `local` slots
     // rather than Phorm nodes.
+    case NodeKind::ASM_BLOCK:
+        break;
+    // A quote inside the quote has splice slots of its own, filled when IT is applied; a splice
+    // with no slot (slot < 0) is one of those. Neither is this application's to fill.
+    case NodeKind::QUOTE_EXPR:
+    case NodeKind::SPLICE_EXPR:
+        break;
     default:
-        break;  // Leaves and kinds without splice-bearing children.
+        // Every other kind: its children, as Node::forEachChildSlot lists them (leaves have
+        // none). This arm used to stop here, so a `$x` inside a kind the cases above do not name
+        // -- a struct literal's value, a loop, a `move`, a lambda's body -- reached the checker
+        // unfilled ("Unknown expression type").
+        node->forEachChildSlot([&fills](std::unique_ptr<Node>& c) { fillHolesInPlace(c, fills); });
+        break;
     }
 }
 

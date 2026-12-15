@@ -12,6 +12,7 @@
 #include <transphorm/ast.h>
 #include <transphorm/callable_registry.h>
 #include <transphorm/comptime_arena.h>
+#include <transphorm/irgen.h>   // g_expand_macros: the post-expansion print
 #include <transphorm/module_format.h>
 #include <transphorm/module_loader.h>
 #include <transphorm/phorm_runtime.h>
@@ -475,6 +476,69 @@ TEST_CASE("Macro - a text splice is a statement inside a quoted function's body"
     )", g_testOptLevel);
     REQUIRE(result.has_value());
     REQUIRE(*result == 8);
+}
+
+// A `$` splice inside any node kind is numbered and filled. Both walkers -- the checker's
+// collectSplices, which gives each splice its slot, and the expansion's fillHolesInPlace -- named
+// only some kinds and stopped at the rest, so a splice inside a struct literal or a range-for was
+// left in place and reported as "Unknown expression type".
+TEST_CASE("Macro - a splice inside a struct literal and a range-for is filled",
+          "[macro][literal]") {
+    auto result = Runtime().run(R"(
+        import macro;
+        struct Version { int major; int minor; int patch; }
+        #literal ver // lambda (char* body, char* suffix) -> Syntax {
+            int a = 1;
+            int b = 4;
+            int c = 2;
+            return quote { Version{$a, $b, $c} };
+        }
+        function looped(Syntax fn) -> Syntax {
+            int n = 5;
+            int step = 3;
+            return quote {
+                function stepped() -> int {
+                    int total = 0;
+                    for 0..$n : i { total += $step; }
+                    return total;
+                }
+            };
+        }
+        @looped
+        function unused() -> int { return 0; }
+        function main() -> int {
+            Version v = ver/x/;
+            return v.major * 1000 + v.minor * 100 + v.patch * 10 + stepped();
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 1435);
+}
+
+// --expand-macros prints what a literal expanded to. The printer had no case for a graft (a
+// backtick string's use), a block expression, a range-for or an export, and printed each as a
+// numbered comment: `print(/* expr-AST:58 */)` where the interpolation's expansion belonged.
+TEST_CASE("Macro - --expand-macros prints an interpolation's expansion and a range-for",
+          "[macro][literal]") {
+    std::string text;
+    {
+        g_expand_macros = true;
+        OutputCapture cap(OutputCapture::Out, OutputCapture::Layer::Stream);
+        (void)Runtime().run(R"(
+            import string;
+            function main() -> int {
+                int n = 3;
+                for 0..n : i { print(`item {i}`); }
+                return 0;
+            }
+        )", g_testOptLevel);
+        g_expand_macros = false;
+        text = cap.out();
+    }
+    INFO(text);
+    CHECK(text.find("for 0..n : i {") != std::string::npos);
+    CHECK(text.find("__fs += \"item \"; __fs += to_string(i); __fs }") != std::string::npos);
+    CHECK(text.find("/* ") == std::string::npos);
 }
 
 TEST_CASE("Macro - a decorator on an export that is not a declaration is refused",

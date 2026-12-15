@@ -1043,6 +1043,10 @@ TEST_CASE("Tracker: double-free is detected and names both ends of the pair",
     REQUIRE(text.find("alloc (64B) at:") != std::string::npos);
     REQUIRE(text.find("first free at:") != std::string::npos);
     REQUIRE(text.find("offending free at:") != std::string::npos);
+    // The heading says what the record is: the full history's counts read "0 allocs / 0
+    // frees" above an allocation and a free, contradicting the lines under them.
+    CHECK(text.find("0 allocs / 0 frees") == std::string::npos);
+    CHECK(text.find("the block's last allocation and free:") != std::string::npos);
 }
 
 TEST_CASE("Tracker: free of a never-allocated pointer is detected",

@@ -379,8 +379,11 @@ static void formatSiteWithCallers(void* site, char* buf, size_t bufSize);
     char ptrBuf[32];
     std::snprintf(ptrBuf, sizeof(ptrBuf), "%p", ptr);
     diagnostic += ptrBuf;
-    diagnostic += "\n  history (" + std::to_string(n) + " allocs / "
-                + std::to_string(m) + " frees, ordered):\n";
+    // The counts are the full history's; in the compact mode it is empty and the record below is
+    // the last allocation and its free, so a count of 0 would contradict the lines it heads.
+    diagnostic += n + m > 0 ? "\n  history (" + std::to_string(n) + " allocs / " + std::to_string(m) +
+                                  " frees, ordered):\n"
+                            : std::string("\n  the block's last allocation and free:\n");
     diagnostic += history;
     diagnostic += "    offending free at: ";
     diagnostic += thisFree;

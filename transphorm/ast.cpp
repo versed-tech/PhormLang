@@ -8,6 +8,7 @@
 #include <transphorm/use_tally.h>       // ~Node forgets a freed imported-AST root
 
 #include <atomic>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -1884,7 +1885,21 @@ void ppGenericParams(const std::vector<ISymbol>& tps, std::ostream& os) {
 
 void ppKindFallback(const Node& n, int indent, std::ostream& os) {
     ppIndent(indent, os);
-    os << "/* AST:" << static_cast<int>(n.kind) << " */\n";
+    os << "/* " << nodeKindName(n.kind) << " */\n";
+}
+
+void ppBlock(const std::vector<std::unique_ptr<Node>>& stmts, int indent, std::ostream& os);
+bool isBlockStmt(const Node& n);
+
+// A loop's body after its header: a block on the header's line, else the statement indented below.
+void ppLoopBody(const Node* body, int indent, std::ostream& os) {
+    if (!body) return;
+    if (isBlockStmt(*body)) {
+        ppBlock(body->kind == NodeKind::BLOCK ? body->block.statements : body->blockExpr.statements, indent, os);
+    } else {
+        os << "\n";
+        ppNode(*body, indent + 1, os);
+    }
 }
 
 void ppFunctionSignature(const Node& n, std::ostream& os) {
@@ -2102,8 +2117,50 @@ void ppExpr(const Node& n, std::ostream& os) {
         os << " else ";
         if (n.ifExpr.elseBranch) ppExpr(*n.ifExpr.elseBranch, os);
         break;
+    case NodeKind::BLOCK_EXPR: {
+        // On one line: an expression has no indentation of its own. The last statement is the
+        // block's value, so it takes no `;` (what a backtick string expands to reads back as
+        // source).
+        std::ostringstream body;
+        const auto& stmts = n.blockExpr.statements;
+        for (size_t i = 0; i < stmts.size(); ++i) {
+            if (!stmts[i]) continue;
+            if (i + 1 == stmts.size() && stmts[i]->kind == NodeKind::EXPR_STMT && stmts[i]->exprStmt.expr)
+                ppExpr(*stmts[i]->exprStmt.expr, body);
+            else
+                ppNode(*stmts[i], 0, body);
+        }
+        std::string text = body.str();
+        for (char& c : text) if (c == '\n') c = ' ';
+        while (!text.empty() && text.back() == ' ') text.pop_back();
+        os << "{ " << text << " }";
+        break;
+    }
+    case NodeKind::GRAFT_DIRECTIVE:
+        // A literal handler's or `#graft`'s use: what it expanded to once checked, else the
+        // directive as written.
+        if (n.graftDirective.resolvedExpr) {
+            ppExpr(*n.graftDirective.resolvedExpr, os);
+        } else {
+            os << "#graft ";
+            if (n.graftDirective.sourceExpr) ppExpr(*n.graftDirective.sourceExpr, os);
+        }
+        break;
+    case NodeKind::MOVE_EXPR:
+        os << "move(";
+        if (n.moveExpr.value) ppExpr(*n.moveExpr.value, os);
+        os << ")";
+        break;
+    case NodeKind::BUFFER_LITERAL:
+        os << "[";
+        for (size_t i = 0; i < n.bufferLiteral.elements.size(); ++i) {
+            if (i) os << ", ";
+            if (n.bufferLiteral.elements[i]) ppExpr(*n.bufferLiteral.elements[i], os);
+        }
+        os << "]";
+        break;
     default:
-        os << "/* expr-AST:" << static_cast<int>(n.kind) << " */";
+        os << "/* " << nodeKindName(n.kind) << " */";
         break;
     }
 }
@@ -2195,14 +2252,35 @@ void ppNode(const Node& n, int indent, std::ostream& os) {
         os << "while (";
         if (n.whileStmt.condition) ppExpr(*n.whileStmt.condition, os);
         os << ") ";
-        if (n.whileStmt.body) {
-            if (isBlockStmt(*n.whileStmt.body)) {
-                ppBlock(n.whileStmt.body->block.statements, indent, os);
-            } else {
-                os << "\n";
-                ppNode(*n.whileStmt.body, indent + 1, os);
-            }
-        }
+        ppLoopBody(n.whileStmt.body.get(), indent, os);
+        break;
+    case NodeKind::EXPORT_DECL: {
+        // `export ` and the declaration, on the declaration's first line.
+        std::ostringstream decl;
+        if (n.exportDecl.declaration) ppNode(*n.exportDecl.declaration, indent, decl);
+        const std::string text = decl.str();
+        const size_t at = text.find_first_not_of(' ');
+        ppIndent(indent, os);
+        os << "export " << (at == std::string::npos ? text : text.substr(at));
+        break;
+    }
+    case NodeKind::RANGE_FOR_STMT:
+        ppIndent(indent, os);
+        os << "for ";
+        if (n.rangeForStmt.start) ppExpr(*n.rangeForStmt.start, os);
+        os << (n.rangeForStmt.inclusive ? "..=" : "..");
+        if (n.rangeForStmt.end) ppExpr(*n.rangeForStmt.end, os);
+        os << " : " << n.rangeForStmt.varName.c_str() << " ";
+        ppLoopBody(n.rangeForStmt.body.get(), indent, os);
+        break;
+    case NodeKind::FOREACH_STMT:
+        ppIndent(indent, os);
+        os << "for ";
+        if (n.forEachStmt.source) ppExpr(*n.forEachStmt.source, os);
+        os << " : " << n.forEachStmt.elementName.c_str();
+        if (n.forEachStmt.hasIndex) os << ", " << n.forEachStmt.indexName.c_str();
+        os << " ";
+        ppLoopBody(n.forEachStmt.body.get(), indent, os);
         break;
     case NodeKind::BREAK_STMT:
         ppIndent(indent, os);

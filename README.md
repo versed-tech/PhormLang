@@ -89,7 +89,8 @@ error: `p` points into the storage of `a`, which the call to `push` on line 6 ma
 What is not checked: array indexing is unchecked unless the program is built with
 `--define=ARRAY_CHECKED`; pointer arithmetic (below) is the programmer's; a change to one
 element of a container is not tracked; and nothing stops two threads or actors writing the same
-memory at once.
+memory at once. The other checks (temporaries, scopes, moves), the runtime's allocation
+tracker, and the full list of gaps: [docs/memory_safety.md](docs/memory_safety.md).
 ### Copies and destruction, generated
 
 As in C++, the compiler writes the copy constructor and the destructor a struct needs from its
@@ -225,6 +226,9 @@ const u64[] PRIMES = #run {     // the program holds only the finished table
 };
 ```
 
+String interpolation, the regex literal and `@json` are built this way; how, and how to write
+your own literal syntax: [docs/compile_time.md](docs/compile_time.md).
+
 ### Traits and compile-time assertions
 
 A program defines its own traits, attaches them to types, and queries them at compile time.
@@ -340,6 +344,20 @@ by MSVC, clang and gcc (`bench/README.md`).
 ## Spotlights
 
 Pages that go into one part in depth, with the machine code or the measurements behind it.
+
+### Memory safety
+
+What the compiler refuses (a view of a temporary or of a variable gone out of scope, a pointer
+read after a call that may have reallocated what it points into, a use after a move), each with
+its real error message; what the runtime's allocation tracker reports; and a table of what is
+not checked: [docs/memory_safety.md](docs/memory_safety.md).
+
+### Syntax from libraries
+
+String interpolation, the regex literal (whose pattern is parsed while the program compiles),
+map literals and comprehensions are library functions the compiler runs, through `#literal`.
+The page writes a new literal in twenty lines, and shows `@json` and `@memoize` with what
+`--expand-macros` says they wrote: [docs/compile_time.md](docs/compile_time.md).
 
 ### Vectorization
 
