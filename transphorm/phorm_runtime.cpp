@@ -3771,8 +3771,11 @@ void Runtime::synthesizeBackendTail(IR& ir, const PipelineConfig& config) {
                     throw std::logic_error("actor stack check: a module's compile with no IRGen to name it");
                 recordStackSummaries(ir, compileState_->gen->moduleName());
             }
-            reportActorStackFindings(
-                analyzeActorStacks(ir, program ? ActorStackScope::Program : ActorStackScope::Module));
+            // An error is a stack the compiler proved too small: the compile fails, as its message
+            // says, rather than running the actor into it (it printed "error:" and then ran).
+            if (reportActorStackFindings(
+                    analyzeActorStacks(ir, program ? ActorStackScope::Program : ActorStackScope::Module)))
+                throw std::runtime_error("an actor's stack is too small for the calls it makes (above)");
         }
     }
 }

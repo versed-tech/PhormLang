@@ -38,6 +38,85 @@ mutex or uses atomics (`atomic`), as it would between threads.
   with its `ExitReason` (a normal return, a kill, or a crash). A crashed actor runs the destructors
   of everything it owned, so a crash leaks nothing, and the process carries on.
 
+## Several kinds of message
+
+An actor that takes more than one kind of message receives an enum, one variant per kind, each
+carrying its own data, and dispatches on it with `switch`. A `switch` that misses a variant is a
+compile error, so a new kind of message cannot be silently ignored.
+
+```phorm
+struct Deposit { string account; int amount; }
+enum BankMsg : u8 { deposit(Deposit), report(int), stop }
+
+actor bank() receives BankMsg {
+    int balance = 0;
+    bool running = true;
+    while (running) {
+        BankMsg m = receive();
+        switch (m) {
+            case BankMsg::deposit(d): balance += d.amount;
+            case BankMsg::report(tag): print(`report {tag}: balance {balance}`);
+            case BankMsg::stop: running = false;
+        }
+    }
+}
+
+actor<bank>* b = spawn(bank);
+send(b, BankMsg::deposit(Deposit{"alice", 30}));
+send(b, BankMsg::deposit(Deposit{"bob", 12}));
+send(b, BankMsg::report(1));          // "report 1: balance 42"
+send(b, BankMsg::stop());
+wait_for_actor(b, -1);
+```
+
+Messages are taken in the order they arrived. What Erlang's selective receive adds to this is
+taking a later message that matches a pattern ahead of earlier ones that do not, leaving those in
+the mailbox; that has no equivalent here.
+
+## Stack size, chosen per spawn and checked at compile time
+
+Each actor runs on a stack of its own, 16 KB unless the spawn asks for more. `spawn<N>` gives that
+one actor N KB (4 to 1024); other spawns of the same actor are unaffected, so a heavy instance and
+a light one of the same code can live side by side. `PHORM_ACTOR_STACK_KB` changes the default for
+every spawn that names no size.
+
+```phorm
+actor<summer>* a = spawn<64>(summer, 2);    // this actor gets a 64 KB stack
+```
+
+The compiler adds up the stack frames along the deepest chain of calls each actor can make and
+compares the total with the smallest stack any of its spawns gives it. Over the stack is an error
+and the program is not run; over half of it is a warning. Both print the chain, so the fix
+(a bigger `spawn<N>`, or the large local moved to the heap) is named:
+
+```phorm
+function checksum(int seed) -> int {
+    u8<65536> scratch;              // a 64 KB local buffer
+    ...
+}
+actor worker(int seed) { print(`{checksum(seed)}`); }
+actor<worker>* w = spawn(worker, 1);   // the default 16 KB stack
+```
+
+```
+error: actor worker (16 KB stack) reaches 66032 B along this path:
+  worker  65664 B
+    string.to_string@i64$actor  96 B
+      string._to_string_unsigned@size_t$actor  96 B
+        string.string@const char*@size_t  80 B
+          thin_array._grow@ThinArray<char>@size_t  96 B
+  total = 66032 B > 16384 B budget
+  hint: heap-allocate the largest local on that path, or give the actor a
+        bigger stack with spawn<N>(...)
+```
+
+(`checksum` was inlined into `worker`, so its buffer is counted in `worker`'s frame.) The check
+cannot see everything: a recursion has no static bound and is a warning naming a function on the
+cycle; a call through a function pointer counts every function that could be its target, so its
+finding is at most a warning; a call into C is not counted, and the finding says so. What the
+check misses, the runtime still catches: a guard page and a check at each loop head end an
+overflowing actor with `ExitReason::StackOverflow`, and the process goes on.
+
 ## Preemption
 
 ```phorm
@@ -88,8 +167,8 @@ the yield is: the author's in tokio, the compiler's in Phorm.
 | spawn (us per task) | 0.80 | 0.34 | 1.59 | 0.85 |
 | a live task (bytes) | 4140 | 396 | 4162 | 450 |
 
-A parked actor owns a real stack (16 KB by default, `PHORM_ACTOR_STACK_KB`, of which about 4 KB is
-touched here). That stack is what makes it preemptible; tokio's state machine is a few hundred
+A parked actor owns a real stack (16 KB by default, per spawn with `spawn<N>`, of which about 4 KB
+is touched here). That stack is what makes it preemptible; tokio's state machine is a few hundred
 bytes, ten times less, and cheaper to start.
 
 **Messaging and plain work.**
@@ -106,19 +185,22 @@ it mixes each runtime's overhead with how each compiler compiled the work, and r
 ## Limits
 
 - **No isolation.** Shared heap, unsynchronised globals (above).
-- **No selective receive.** `receive()` takes the next message; there is no matching on message
-  shape.
+- **Messages in arrival order.** Several kinds of message are an enum dispatched with `switch`
+  (above); a later message cannot be taken ahead of earlier ones, as Erlang's selective receive
+  can.
 - **No links or supervision trees.** Monitoring is one-directional and does not propagate death.
 - **One process.** No distributed actors.
 - **Not preemptible inside foreign code**, or inside a coroutine created outside an actor.
 - **A stack per actor.** About 4 KB live per parked actor, against a few hundred bytes for a
-  stackless task.
+  stackless task. Its size is chosen per spawn (`spawn<N>`) and checked at compile time (above).
 
 ## Seeing what the runtime did
 
 | | |
 |---|---|
 | `PHORM_WORKERS=N` | Worker threads (default half the hardware threads). |
-| `PHORM_ACTOR_STACK_KB=N` | Each actor's stack size (4 to 1024, default 16). |
+| `spawn<N>(f, args...)` | This actor's stack size in KB (4 to 1024). |
+| `PHORM_ACTOR_STACK_KB=N` | The stack size of every spawn that names none (default 16). |
+| `--flag actor-stack-check=0` | Turns the compile-time stack check off. |
 | `bench/actor_vs_tokio.phorm` | The comparison above: `--workers N --hogs N --affinity HEX --rounds N`. |
 | `scripts/actor_preemption_demo.phorm` | Three busy actors taking turns on the workers. |

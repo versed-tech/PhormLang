@@ -20,21 +20,28 @@
 #include <fstream>
 #include <string>
 
-// Compile+run `src` and return what the compiler wrote to stderr.
+// Compile+run `src` in `rt` and return what the compiler wrote to stderr. An error finding stops
+// the compile by throwing (the CLI prints it and exits 1); its report is already on stderr, which
+// is what these tests read, so the throw is the expected end of such a compile.
+static std::string stackDiagIn(Runtime& rt, const char* src) {
+    OutputCapture cap(OutputCapture::Both, OutputCapture::Layer::Descriptor);
+    try {
+        (void)rt.run(src, g_testOptLevel);
+    } catch (const std::runtime_error&) {
+    }
+    return cap.err();
+}
+
 static std::string stackDiagOf(const char* src) {
     Runtime rt;
-    OutputCapture cap(OutputCapture::Both, OutputCapture::Layer::Descriptor);
-    (void)rt.run(src, g_testOptLevel);
-    return cap.err();
+    return stackDiagIn(rt, src);
 }
 
 // The same, with `moduleDir` on the module search path.
 static std::string stackDiagOf(const char* src, const std::filesystem::path& moduleDir) {
     Runtime rt;
     rt.addModuleSearchPath(moduleDir.string());
-    OutputCapture cap(OutputCapture::Both, OutputCapture::Layer::Descriptor);
-    (void)rt.run(src, g_testOptLevel);
-    return cap.err();
+    return stackDiagIn(rt, src);
 }
 
 // The stack diagnostics of a program whose actor `actorName` calls a helper with 20 KB of
@@ -81,6 +88,39 @@ TEST_CASE("actor stack: an oversized frame is reported with its path",
     CHECK(diag.find("error") != std::string::npos);
     // The budget must be named, and the bound must exceed it.
     CHECK(diag.find("16 KB stack") != std::string::npos);
+}
+
+// An error finding fails the compile. It used to be printed and then ignored, so the program ran
+// and the actor died of the StackOverflow the compiler had just proved.
+TEST_CASE("actor stack: an error finding stops the program from running", "[actors][stack]") {
+    Runtime rt;
+    OutputCapture cap(OutputCapture::Both, OutputCapture::Layer::Descriptor);
+    std::string thrown;
+    try {
+        (void)rt.run(R"(
+        import std;
+        int g_sink = 0;
+        function deep_helper(int seed) -> int {
+            u8<20000> buf;
+            buf[0] = u8(seed);
+            buf[19999] = u8(seed + 1);
+            return int(buf[0]) + int(buf[19999]);
+        }
+        actor over_budget(int n) { g_sink = g_sink + deep_helper(n); }
+        function main() -> int {
+            actor<over_budget>* h = spawn(over_budget, 1);
+            wait_for_actor(h, 5000);
+            return 7;
+        }
+        )", g_testOptLevel);
+    } catch (const std::runtime_error& e) {
+        thrown = e.what();
+    }
+    const std::string err = cap.err();
+    INFO(err);
+    CHECK(err.find("error: actor over_budget") != std::string::npos);
+    CHECK(thrown.find("stack is too small") != std::string::npos);
+    CHECK(err.find("StackOverflow") == std::string::npos);
 }
 
 TEST_CASE("actor stack: recursion is reported as having no static bound",

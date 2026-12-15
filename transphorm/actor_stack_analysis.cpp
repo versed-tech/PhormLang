@@ -402,6 +402,7 @@ std::vector<ActorStackFinding> analyzeActorStacks(IR& ir, ActorStackScope scope)
         ActorStackFinding f;
         f.actor       = nodes[i].fn->name;
         f.budgetBytes = budgetBytesFor(ir, nodes[i].fn);
+        f.budgetAssumed = scope == ActorStackScope::Module && !ir.actorSpawnStackKB.count(nodes[i].fn->name);
         f.boundBytes  = r.maxBytes;
         f.unbounded   = r.unbounded;
         f.cause       = r.cause >= 0 ? nodes[r.cause].fn->name : r.causeImported;
@@ -485,7 +486,7 @@ static std::string findingReport(const ActorStackFinding& f, bool& isError) {
     // signature-matched candidate set, which may include callees this
     // program can never actually reach through that pointer. Real enough to
     // report, not certain enough to call an error.
-    isError = f.boundBytes > f.budgetBytes && !f.viaWidened;
+    isError = f.boundBytes > f.budgetBytes && !f.viaWidened && !f.budgetAssumed;
     std::string out = std::string(isError ? "error" : "warning") + ": actor " + actor + " (" + budgetKb +
                       " KB stack) reaches " + std::to_string(f.boundBytes) + " B along this path:\n";
     size_t depth = 0;

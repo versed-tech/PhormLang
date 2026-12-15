@@ -56,6 +56,11 @@ struct ActorStackFinding {
     // program never reaches through that pointer. Caps severity at a warning.
     bool viaWidened = false;
 
+    // `budgetBytes` is the default stack ASSUMED for an actor this compile never spawns: a
+    // module compiled alone whose spawns are its importers'. Over it is a warning; the importer's
+    // build, which sees the spawn, is where it can be an error.
+    bool budgetAssumed = false;
+
     // The reported path calls something with no Phorm body. Those frames run
     // on the actor's fiber stack but cannot be measured, so boundBytes is an
     // UNDER-estimate on this path.

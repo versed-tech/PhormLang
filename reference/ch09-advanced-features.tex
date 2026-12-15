@@ -1029,7 +1029,7 @@ function main() -> int {
 
 The override is per-\emph{spawn}, not per-actor-type: different call sites of the same actor can request different stack sizes. \texttt{PHORM\_ACTOR\_STACK\_KB=N} sets the process-wide default if you want to change all unspecified spawns at once.
 
-\paragraph{Compile-time stack check.} The compiler adds up the stack frames along the deepest chain of calls each actor can make and compares the total with the smallest stack any of its spawns gives it, a spawn without \texttt{<N>} counting as the default. A total over the stack is an error, and one over half of it a warning; both print the chain. A call through a function pointer is assumed to reach any function whose address is taken and whose parameters match, and a cycle of calls (recursion) has no bound, which is a warning naming a function on the cycle. A finding is reported by the compile whose code it is about, as a C compiler warns where a file is compiled rather than where its header is included: a module's actors are checked when the module is compiled, and a program's build reports only the findings its own code takes part in (its own actors, the actors it spawns, and chains or cycles passing through its functions). A module compiled alone does not count the frames of the modules it imports; a chain into one says so.
+\paragraph{Compile-time stack check.} The compiler adds up the stack frames along the deepest chain of calls each actor can make and compares the total with the smallest stack any of its spawns gives it, a spawn without \texttt{<N>} counting as the default. A total over the stack is an error, which fails the compile, and one over half of it a warning; both print the chain. A call through a function pointer is assumed to reach any function whose address is taken and whose parameters match, so a chain through one is at most a warning, and a cycle of calls (recursion) has no bound, which is a warning naming a function on the cycle. A module compiled alone that never spawns its own actor knows only the default stack, not the size its importers will give it, so a total over that default is a warning there; the importer's build, which sees the spawn, makes it an error. A finding is reported by the compile whose code it is about, as a C compiler warns where a file is compiled rather than where its header is included: a module's actors are checked when the module is compiled, and a program's build reports only the findings its own code takes part in (its own actors, the actors it spawns, and chains or cycles passing through its functions). A module compiled alone does not count the frames of the modules it imports; a chain into one says so.
 
 \subsection{Message Passing}
 
@@ -1419,7 +1419,9 @@ function main() -> int {
 \subsection{Current Limitations}
 
 \begin{itemize}
-    \item No selective receive (pattern matching on messages)
+    \item Messages are received in arrival order. Several kinds of message are an enum the
+          actor dispatches with \texttt{switch}; what Erlang's selective receive adds, taking a
+          later message that matches a pattern ahead of earlier ones, has no equivalent
     \item No actor \emph{linking} (\texttt{link} / \texttt{trap\_exit}), so no supervision trees. Monitoring exists --- see \texttt{monitor} / \texttt{demonitor} above --- but it is one-directional and does not propagate death
     \item No distributed actors (cross-process/cross-machine)
 \end{itemize}
