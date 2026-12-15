@@ -169,7 +169,10 @@ The servers:
   static-response ceiling rather than an application server.
 
 Every server gets the same number of workers (8), its processes pinned to their own cores, and
-the same certificate for HTTPS. The load generator is Phorm (`bench/http/httpload.phorm`) on
+the same certificate for HTTPS. The Phorm servers run under the JIT, the default (`phorm -O2
+server.phorm`); `http_compare` can run them as ahead-of-time executables instead
+(`--phorm-min-aot`, `--demo-aot`). On the Windows box the servers' cores have 6 logical CPUs, so
+its 8 workers share them; the latency table below was run with 6. The load generator is Phorm (`bench/http/httpload.phorm`) on
 other cores, its keep-alive connections each sending a request and waiting for the reply. With 8
 connections a server is often idle between requests, so how quickly it wakes for the next one
 counts as much as its work per request; with 32 there is always a request waiting, and the work
@@ -192,9 +195,10 @@ Two machines: a recent Linux desktop and an older Windows laptop.
 | TLS for Phorm | OpenSSL 3.6.5 | SChannel |
 | the others | rustc 1.100, Node 26.12, Python 3.14 (Flask 3.1, FastAPI 0.166, uvicorn 0.56), nginx 1.30.6 | rustc 1.100, Node 24.14, Python 3.14 (Flask 3.1, FastAPI 0.168, uvicorn 0.57) |
 
-The clock is held down so that boost, power limits and temperature cannot move it during a run;
-the numbers are therefore lower than the same machines give at full speed, and comparable within
-a table rather than across the two machines.
+The clock is held down so that boost and power limits do not move it during a run; the numbers are
+therefore lower than the same machines give at full speed, and comparable within a table rather
+than across the two machines. On the Linux box that held. The Windows laptop's clock still moved
+with its temperature (below), so its table is read with a few percent of noise.
 
 ### Linux box
 
@@ -217,10 +221,12 @@ Thousands of requests per second, the mean of the three routes:
 | server | HTTP, 8 connections | HTTP, 32 | HTTPS, 8 | HTTPS, 32 |
 |---|---:|---:|---:|---:|
 | phorm (framework) | 93.0 | 150 | 76.7 | 108 |
-| phorm-min (actors) | 119 | 160 | **89.6** | **111** |
-| phorm-min-thr (threads) | **121** | 157 | 85.9 | 107 |
+| phorm-min (actors) | 119 | 160 | 89.6 | 111 |
+| phorm-min-thr (threads) | 121 | 157 | 85.9 | 107 |
 | rust-tokio | 84.4 | 108 | 76.5 | 83.5 |
 | rust-std (threads) | 118 | 158 | 76.8 | 103 |
+
+No figure is bold here: the leaders of each column are within the few percent the clock moved.
 | node | 48.7 | 54.9 | 36.1 | 38.2 |
 | fastapi | 3.79 | 5.49 | 3.10 | 4.82 |
 | flask | 2.81 | 4.22 | 2.68 | 4.23 |
@@ -261,6 +267,38 @@ state), so differences of a few percent there are noise.
   Windows, uvicorn now and then failed to answer a TLS handshake within 30 s (two connections of
   192 in a run, for Flask or FastAPI); those connections' requests are missing from its figures,
   which are per request served.
+
+### Latency
+
+`http_compare` also records every request's latency, from writing the request to having the whole
+response, and reports percentiles: the trimmed mean over rounds of each round's percentile, in
+microseconds, for the `/hello` route at 8 connections. The loop is closed (each connection sends
+its next request when the last is answered), so these are the latencies at the throughputs above,
+not at a fixed offered rate. Linux box as above; Windows box with 6 workers on its 6 server CPUs.
+
+| server | Linux HTTP p50 / p99 / p99.9 | Linux HTTPS p50 / p99 / p99.9 | Windows HTTP p50 / p99 / p99.9 | Windows HTTPS p50 / p99 / p99.9 |
+|---|---|---|---|---|
+| phorm (framework) | 14 / 21 / 27 | 16 / 24 / 30 | 47 / 328 / 1156 | 64 / 403 / 1603 |
+| phorm-min (actors) | 10 / 17 / 22 | 13 / 20 / 25 | 40 / 378 / 1136 | 51 / 798 / 1785 |
+| phorm-min-thr (threads) | 8 / 11 / 18 | 11 / 15 / 22 | 38 / 451 / 1686 | 49 / 936 / 2222 |
+| rust-tokio | 9 / 20 / 24 | 11 / 22 / 31 | 82 / 284 / 684 | 89 / 233 / 563 |
+| rust-std (threads) | 8 / 10 / 16 | 10 / 13 / 20 | 40 / 476 / 1405 | 47 / 721 / 2120 |
+| nginx | 10 / 15 / 20 | 15 / 22 / 32 | | |
+| node | 16 / 277 / 2418 | 25 / 222 / 1677 | 101 / 838 / 2651 | 163 / 851 / 1814 |
+| fastapi | 323 / 904 / 1179 | 359 / 1033 / 1326 | 2283 / 5263 / 11071 | 1480 / 4971 / 26283 |
+| flask | 364 / 930 / 1277 | 394 / 950 / 1240 | 1955 / 7562 / 17379 | 2010 / 6433 / 14224 |
+
+On the Linux box the compiled servers and nginx keep their slowest requests within a few tens of
+microseconds; Node's slowest are milliseconds. On the Windows box tokio has the lowest tail
+(p99.9 0.56-0.68 ms against 1.1-2.2 ms) at a higher median, the other compiled servers the lower
+median and a longer tail.
+
+### Limits
+
+* HTTP/1.1 only: no HTTP/2 or HTTP/3.
+* HTTPS through the platform's library: OpenSSL on Linux (certificate and key as PEM files),
+  SChannel on Windows (a PFX file). No ACME (automatic certificates).
+* These are loopback benchmarks: client and server on one machine, no network between them.
 
 ### Running it yourself
 

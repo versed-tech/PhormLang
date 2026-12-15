@@ -213,7 +213,10 @@ their types, a struct's fields, an enum's variants. It builds new code with `quo
 
 - Compile-time code runs in the compiler's interpreter, slower than compiled code. A `#run`
   that computes a large table costs compile time on every cold build (a cached module keeps its
-  result).
+  result). How much the standard library's own spends: compiling `std` and `ast` from nothing (42
+  modules, string interpolation throughout), compile-time code took 7-11 ms of a 712 ms `-O0`
+  compile on a Ryzen 9 9950X, 18-33 ms of 1346 ms on a Core i7-12650H laptop
+  ([parallel_compilation.md](parallel_compilation.md#how-long-it-takes) has the setup).
 - A program that calls the compiler at run time (the `compile` natives, comptime reflection)
   cannot be built ahead of time; everything on this page runs at compile time and can.
 - `--expand-macros` prints a handler's own `quote` bodies as a placeholder comment; the code

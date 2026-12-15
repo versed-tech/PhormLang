@@ -278,6 +278,19 @@ free(list);          // frees the first node only
 The external block is the JIT's own code page, kept on purpose. An executable built ahead of
 time links the tracker only when asked, with `--flag aot-track-allocs=1`.
 
+What it costs is per allocation. `bench/tracker_cost.phorm` times a million `alloc(64)` + `free`
+pairs on one pinned core, best of seven:
+
+| | untracked | tracked |
+|---|---|---|
+| Linux box (Ryzen 9 9950X) | 0.006 us | 0.070 us |
+| Windows box (Core i7-12650H) | 0.013 us | 0.106 us |
+
+About a tenth of a microsecond per allocation and free. Code that does not allocate in its hot
+loops pays nothing measurable: hash-map lookups, sorting and string search ran the same with the
+tracker on and off (`bench/ab.phorm`, within 0.7%). `--flag track-allocs=0` turns it off for a
+run where allocation is the hot path.
+
 ## What is not checked
 
 | | |

@@ -109,7 +109,32 @@ the cache decides by, are then a function of the source alone.
 
 This is checked by compiling the standard library and a large module once on one thread and
 then repeatedly on eight, with the pool's torture mode on (it shrinks the deques and yields
-at the points where threads race), and comparing every compiled module byte for byte.
+at the points where threads race), and comparing every compiled module byte for byte. The
+self-tests that do it are `scripts/selftests/program_determinism_selftest.phorm` (modules),
+`program_determinism_threads_selftest.phorm` (across thread counts) and
+`program_determinism_image_selftest.phorm` (executables built ahead of time).
+
+## How long it takes
+
+A program that imports the standard library and the `ast` module (42 modules, compiled from
+nothing, or loaded from their cached `.pmod` files), compile only (`--norun`), on one thread and on
+eight. Median of 7 runs, milliseconds; "parallel" is CPU time over wall time.
+
+| | Linux box (Ryzen 9 9950X) | Windows box (Core i7-12650H) |
+|---|---|---|
+| `-O2`, from nothing, 1 thread | 4155 | 6481 |
+| `-O2`, from nothing, 8 threads | 762 (5.5x; parallel 5.96) | 1508 (4.3x; parallel 6.07) |
+| `-O0` (its default, linear-scan register allocator), from nothing, 1 thread | 359 | 801 |
+| `-O0`, from nothing, 8 threads | 94 (3.8x) | 234 (3.4x) |
+| `-O0` with the `-O2` register allocator, 1 thread | 712 | 1346 |
+| `-O0` with the `-O2` register allocator, 8 threads | 192 (3.7x) | 373 (3.6x) |
+| every module cached, 1 thread | 15 | 38 |
+
+At `-O2` the backend (optimization and code generation) is most of the work, and it spreads across
+the threads; the front end (parsing and type checking, about 150 ms here on the Linux box) runs
+largely in module order. Code run at compile time (`#run`, literal handlers) takes 7-11 ms of
+the Linux box's 712 ms `-O0` compile. The program is two lines, `import std; import ast;` with an empty
+`main`, timed with `--flag compile-timings=1`.
 
 ## The JIT
 

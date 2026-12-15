@@ -334,12 +334,17 @@ shared library with a C header, for C to call.
 print(`{c_strlen("hello")}`);   // 5
 ```
 
+Executables, C libraries and static libraries, what they link, and their sizes and start-up
+against C and Rust: [docs/aot.md](docs/aot.md).
+
 ### Its own backend
 
 An SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and an x86-64 encoder
 written for it, used by the JIT and by ahead-of-time compilation to an executable. No LLVM:
 `bench/native.phorm` times its code kernel by kernel against the same kernels in C++ compiled
-by MSVC, clang and gcc (`bench/README.md`).
+by MSVC, clang and gcc. On 106 kernels, scalar against scalar, Phorm's code is faster than
+clang's on 49-64 and slower on 5-13, depending on the machine; every row, the losses named:
+[docs/codegen.md](docs/codegen.md).
 
 ## Spotlights
 
@@ -358,6 +363,23 @@ String interpolation, the regex literal (whose pattern is parsed while the progr
 map literals and comprehensions are library functions the compiler runs, through `#literal`.
 The page writes a new literal in twenty lines, and shows `@json` and `@memoize` with what
 `--expand-macros` says they wrote: [docs/compile_time.md](docs/compile_time.md).
+
+### Actors
+
+Preemptive actors against Rust's tokio on two machines: under CPU-bound load the largest gap
+between an actor's turns is 11 us on Linux against tokio's 979 us, and a tokio task costs a tenth
+of the memory; the shared-heap caveat, both sides' wins and the limits:
+[docs/actors.md](docs/actors.md).
+
+### Code quality
+
+Phorm's code against gcc, clang and MSVC, kernel by kernel, scalar against scalar, on both
+machines, the kernels where Phorm is behind listed first: [docs/codegen.md](docs/codegen.md).
+
+### Executables and libraries
+
+`--aot` executables, C-callable shared libraries with a generated header, and their sizes and
+start-up against C and Rust, the heavier hello program included: [docs/aot.md](docs/aot.md).
 
 ### Regular expressions
 

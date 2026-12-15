@@ -182,6 +182,27 @@ needed it. The slow path is placed after the loop and treated as rare, so the co
 iteration runs straight through, and the register it borrows is restored on its own way back
 rather than on every iteration.
 
+## How much faster
+
+`exp` and `log` over a buffer of 4096 values, 16 passes per call (`bench/kernels/math_fn.phorm`,
+run through `bench/ab.phorm`): every vectorizer off ("scalar") against the default build, one
+pinned core, 8 rounds over 4 code layouts, microseconds per call (lower is better). The spread
+across layouts was under 2.2% in every cell.
+
+| | scalar | 256-bit | 512-bit |
+|---|---|---|---|
+| Windows box (Intel Core i7-12650H, AVX2): `exp` double | 204.4 | 86.6 (2.4x) | |
+| `log` double | 321.1 | 130.6 (2.5x) | |
+| `exp` float | 243.0 | 44.3 (5.5x) | |
+| `log` float | 242.3 | 44.8 (5.4x) | |
+| Linux box (AMD Ryzen 9 9950X, AVX-512): `exp` double | 123.2 | 68.9 (1.8x) | 56.8 (2.2x) |
+| `log` double | 218.9 | 96.6 (2.3x) | 76.7 (2.9x) |
+| `exp` float | 130.4 | 24.3 (5.4x) | 13.9 (9.4x) |
+| `log` float | 165.2 | 29.4 (5.6x) | 16.8 (9.8x) |
+
+Floats gain about twice what doubles do: a register holds twice as many. The 512-bit column is the
+default on the Linux box's core.
+
 How accurate they are: `scripts/selftests/math_selftest.phorm` compares `exp` and `log` with
 correctly rounded results at a few thousand points across their range (run it with
 `TK_VERBOSE=1` for the counts). In double precision, `exp` is correctly rounded at all but 7 of
