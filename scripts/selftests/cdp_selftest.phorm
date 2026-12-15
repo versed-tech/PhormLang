@@ -54,7 +54,8 @@ sr.innerHTML = '<div style="position: relative; height: 60px"><button id="sbtn">
   '<div id="soverlay" style="position: absolute; left: 0; top: 25px; width: 300px; height: 35px; background: #ddd"></div></div>';
 sr.getElementById("sbtn").addEventListener("click", () => log.push("shadow"));
 sr.getElementById("sunder").addEventListener("click", () => log.push("sunder"));
-localStorage.setItem("visits", String(Number(localStorage.getItem("visits") || 0) + 1));
+window.visitsRead = localStorage.getItem("visits");
+localStorage.setItem("visits", String(Number(window.visitsRead || 0) + 1));
 console.log("hello", 42);
 setTimeout(() => {{ throw new Error("boom"); }}, 0);
 </script></body></html>`;
@@ -207,7 +208,12 @@ function run(Browser* b, const string page_path) -> int {
     fails += eq_i("the page is marked", ev_int(b, "(window.__cdpMark = 1)"), 1);
     fails += done("reload", reload(b));
     fails += eq_i("the reload made a new document", ev_int(b, "window.__cdpMark === undefined ? 1 : 0"), 1);
-    fails += eq_i("a reload keeps localStorage", ev_int(b, "Number(localStorage.getItem('visits'))"), 2);
+    // On a miss, what the new document's own script read tells a stale browser-side copy (it read
+    // null) from anything else.
+    const CdpResult<JsonValue> readAtLoad = evaluate(b, "String(window.visitsRead)");
+    const string read = readAtLoad.tag == CdpResult<JsonValue>::ok ? as_string_or(readAtLoad.ok, "?") : readAtLoad.error;
+    fails += eq_i(`a reload keeps localStorage (the new document's script read {read})`,
+                  ev_int(b, "Number(localStorage.getItem('visits'))"), 2);
 
     // Waits: one met, one not, bounded.
     fails += ok("wait_for a true condition", wait_for(b, "document.readyState === 'complete'", 2000).tag == CdpResult<bool>::ok);
