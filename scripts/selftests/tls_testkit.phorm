@@ -1,0 +1,26 @@
+// tls_testkit -- the self-tests' TLS server credential: scripts/testdata/tls's certificate for
+// localhost (made by make_test_cert.sh), as the files a server loads and the PEM a client trusts.
+// Self-tests run from the repository root, so the paths are relative to it.
+import string;
+import io;
+import tls;
+
+export const string TLS_TEST_CERT_PEM = "scripts/testdata/tls/localhost.crt.pem";
+
+// The test certificate and key: the PEM pair (Linux) and the PFX (Windows).
+export function tls_test_files() -> TlsServerFiles {
+    TlsServerFiles f;
+    f.cert_pem = TLS_TEST_CERT_PEM;
+    f.key_pem = "scripts/testdata/tls/localhost.key.pem";
+    f.pfx = "scripts/testdata/tls/localhost.pfx";
+    f.pfx_password = "phorm-test";
+    return f;
+}
+
+// A server on the test certificate. When it cannot start, `listen_handle` is closed, so a client
+// is refused at once rather than left waiting for a handshake nobody will answer.
+export function tls_test_server(int listen_handle) -> TlsResult<TlsServer> {
+    TlsResult<TlsServer> made = tls_server(tls_test_files());
+    if (made.tag != TlsResult<TlsServer>::ok) { close_socket(Socket::handle(listen_handle)); }
+    return made;
+}

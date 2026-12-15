@@ -44,7 +44,7 @@ const string _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 // Caller is responsible for trimming any surrounding whitespace
 // from the header value before calling — this function does no
 // header-syntax tolerance.
-export function compute_accept_key(string client_key) -> string {
+export function compute_accept_key(const string client_key) -> string {
     string concat_ = client_key;
     append(&concat_, _WS_GUID);
     Sha1Digest digest = sha1(concat_);

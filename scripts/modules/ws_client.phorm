@@ -90,8 +90,7 @@ export struct WsClient {
     bool closed;
     // RFC 6455 §5.5.2 ping/pong liveness, ticked from ws_client_recv's
     // timed read (no background thread). Disabled by default unless the
-    // WsClientConfig says otherwise; never active on the TLS transport
-    // (tls_read has no timed variant).
+    // WsClientConfig says otherwise.
     WsKeepalive ka;
 };
 
@@ -133,8 +132,7 @@ destructor WsClient {
 // set the keepalive cadence (RFC 6455 §5.5.2): every `idle_ping_ms` of
 // read-silence ws_client_recv Pings the server, and fails the connection
 // if no Pong arrives within `pong_timeout_ms`. `idle_ping_ms == 0`
-// disables keepalive; it's also inactive on the TLS transport (no timed
-// read). Defaults match ws_server (30 s ping / 10 s pong watchdog) —
+// disables keepalive. Defaults match ws_server (30 s ping / 10 s pong watchdog) —
 // since the timers only count *read-idle* time, an active transfer never
 // triggers a spurious ping.
 export struct WsClientConfig {
@@ -344,10 +342,8 @@ export function ws_client_connect(WsClient* c, const string host, int port, cons
         append(&c.parser.buf, trailing);
     }
 
-    // Arm keepalive — but only on the plain transport (the TLS path's
-    // tls_read can't take a deadline, so ws_keepalive_next stays inert
-    // there because ws_client_recv never asks for it on a TLS socket).
-    ws_keepalive_arm(&c.ka, c.tp.use_tls ? 0 : cfg.idle_ping_ms, cfg.pong_timeout_ms);
+    // Arm keepalive, on either transport (a TLS read takes a deadline too).
+    ws_keepalive_arm(&c.ka, cfg.idle_ping_ms, cfg.pong_timeout_ms);
 
     return WsClientResult::ok();
 }
@@ -425,8 +421,7 @@ export function ws_client_recv(WsClient* c) -> WsEvent {
 
 // As ws_client_recv, but waiting at most `timeout_ms` for the next event: none when nothing
 // complete arrived in time. The connection stays open and a partly received message is kept, so
-// the next call carries on where this one stopped. The plain transport only: a TLS read takes no
-// deadline (http_transport's RxOutcome), so over wss:// this waits as ws_client_recv does.
+// the next call carries on where this one stopped.
 export function ws_client_recv_within(WsClient* c, int timeout_ms) -> Optional<WsEvent> {
     bool timed_out = false;
     WsEvent ev = _ws_client_recv(c, timeout_ms > 0 ? timeout_ms : 1, &timed_out);
@@ -587,9 +582,8 @@ function _ws_client_recv(WsClient* c, int timeout_ms, bool* timed_out) -> WsEven
         // read is bounded by the current deadline (idle-ping interval, or
         // the pong watchdog if a Ping is outstanding); on expiry we send
         // a Ping, or — if a Ping is already unanswered — fail the
-        // connection (RFC 6455 §5.5.2). With keepalive off (incl. the
-        // TLS transport) ws_keepalive_next returns 0 → a plain blocking
-        // read.
+        // connection (RFC 6455 §5.5.2). With keepalive off
+        // ws_keepalive_next returns 0 → a plain blocking read.
         int rx_tmo_ms = ws_keepalive_next(&c.ka);
         if (rx_tmo_ms == -2) {
             return _ws_client_fail(c, 1002, "keepalive: pong timeout");

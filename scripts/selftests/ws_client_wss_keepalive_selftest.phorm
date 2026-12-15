@@ -1,0 +1,101 @@
+// ws_client_wss_keepalive_selftest.phorm -- the client's keepalive on a wss connection: a server
+// completes the TLS handshake and the upgrade, then goes silent without closing (it reads nothing,
+// so the client's Ping is never answered). The client, pinging after 200 ms of silence and giving
+// up 300 ms later, must fail the connection with a pong timeout well inside its read's 3 s limit.
+// A client whose keepalive is off over TLS waits out the limit instead: a connection a server
+// dropped without closing (a bot left at a dead table for hours) is never noticed.
+//
+// spawn<128>: a TLS handshake overflows the default 16 KB fiber stack.
+import std;
+import io;
+import tls;
+import websocket;
+import ws_client;
+import testkit;
+import tls_testkit;
+
+const string KEY_HEADER = "Sec-WebSocket-Key: ";
+
+string g_serverError = "";
+bool g_upgraded = false;    // the server answered the upgrade
+bool g_clientDone = false;  // the client has its verdict: the server may close
+
+// The upgrade request, read up to its blank line.
+function read_request(TlsConnection* conn) -> string {
+    string got = "";
+    while (!contains(got, "\r\n\r\n")) {
+        TlsResult<string> r = tls_read(conn);
+        if (r.tag != TlsResult<string>::ok || len(r.ok) == 0) { break; }
+        got += r.ok;
+    }
+    return got;
+}
+
+// Accepts one wss client on the listening socket it is sent, answers its upgrade, then is silent.
+actor silent_server() receives int {
+    const int listen_handle = receive();
+    TlsResult<TlsServer> made = tls_test_server(listen_handle);
+    if (made.tag != TlsResult<TlsServer>::ok) {
+        g_serverError = made.error;
+        return;
+    }
+    TlsServer srv = move(made.ok);
+    TlsResult<TlsConnection> c = tls_accept(&srv, accept(Socket::handle(listen_handle)));
+    if (c.tag != TlsResult<TlsConnection>::ok) {
+        g_serverError = `tls_accept: {c.error}`;
+        return;
+    }
+    TlsConnection conn = move(c.ok);
+    const string request = read_request(&conn);
+    const size_t at = find(request, KEY_HEADER);
+    if (at == NPOS) {
+        g_serverError = "the upgrade request has no Sec-WebSocket-Key";
+        return;
+    }
+    const string rest = substr(request, at + len(KEY_HEADER));
+    const string key = substr(rest, 0, find(rest, "\r\n"));
+    string reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+    reply << "Sec-WebSocket-Accept: " << compute_accept_key(key) << "\r\n\r\n";
+    TlsResult<int> w = tls_write(&conn, string_to_bytes(reply));
+    if (w.tag != TlsResult<int>::ok) {
+        g_serverError = `tls_write: {w.error}`;
+        return;
+    }
+    g_upgraded = true;
+    // Silent from here: nothing sent, nothing read, the connection left open.
+    while (!g_clientDone) { sleep_ms(20); }
+}
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    Socket l = listen_on("127.0.0.1", 0);
+    if (l.tag == Socket::error) { return ok(`listen: {l.error}`, false); }
+    actor<silent_server>* a = spawn<128>(silent_server);
+    send(a, l.handle);
+
+    WsClient ws = WsClient();
+    WsClientConfig cfg = WsClientConfig();
+    cfg.use_tls = true;
+    cfg.trust_pem = TLS_TEST_CERT_PEM;
+    ws_client_set_keepalive(&cfg, 200, 300);
+    const WsClientResult res = ws_client_connect(&ws, "localhost", local_port(l), "/", cfg);
+    fails += ok(`the wss client connects ({res.tag == WsClientResult::ok ? string("ok") : res.error}{empty(g_serverError) ? string("") : string(", ") + g_serverError})`,
+                res.tag == WsClientResult::ok && g_upgraded);
+    if (res.tag == WsClientResult::ok) {
+        const u64 t0 = timer_start();
+        const Optional<WsEvent> ev = ws_client_recv_within(&ws, 3000);
+        const double ms = timer_elapsed_ms(t0);
+        const bool failed = ev.tag == Optional<WsEvent>::value && ev.value.tag == WsEvent::Error;
+        fails += ok(`a silent server fails the connection on the keepalive ({failed ? ev.value.Error : string("no failure within 3 s")})`,
+                    failed && contains(ev.value.Error, "pong timeout"));
+        fails += ok(`and soon: {i64(ms)} ms, against 500 for the ping and its wait`, failed && ms < 1500);
+    } else {
+        fails += ok("(no connection: no keepalive to check)", false);
+        fails += ok("(no connection: no time to check)", false);
+    }
+    g_clientDone = true;
+    while (alive(a)) { sleep_ms(20); }
+    close_socket(l);
+    return fails;
+}

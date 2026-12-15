@@ -11,6 +11,7 @@ import std;
 import io;
 import tls;
 import testkit;
+import tls_testkit;
 
 const size_t REQUEST_BYTES = 20000;
 const size_t REPLY_BYTES = 40000;
@@ -34,22 +35,11 @@ function read_exactly(TlsConnection* conn, size_t want) -> string {
     return got;
 }
 
-function server_files() -> TlsServerFiles {
-    TlsServerFiles f;
-    f.cert_pem = "scripts/testdata/tls/localhost.crt.pem";
-    f.key_pem = "scripts/testdata/tls/localhost.key.pem";
-    f.pfx = "scripts/testdata/tls/localhost.pfx";
-    f.pfx_password = "phorm-test";
-    return f;
-}
-
 actor server() receives int {
     int unused = receive();
-    TlsResult<TlsServer> made = tls_server(server_files());
+    TlsResult<TlsServer> made = tls_test_server(g_listen);
     if (made.tag != TlsResult<TlsServer>::ok) {
         g_serverError = made.error;
-        // The clients' connections are refused rather than left waiting for a handshake.
-        close_socket(Socket::handle(g_listen));
         g_listenClosed = true;
         return;
     }
@@ -82,7 +72,7 @@ function main() -> int {
     actor<server>* a = spawn<128>(server);
     send(a, 1);
 
-    TlsResult<TlsConnection> c = tls_connect_trusting("localhost", port, "scripts/testdata/tls/localhost.crt.pem");
+    TlsResult<TlsConnection> c = tls_connect_trusting("localhost", port, TLS_TEST_CERT_PEM);
     fails += ok(`a client trusting the test certificate completes the handshake ({c.tag == TlsResult<TlsConnection>::ok ? string("ok") : c.error})`,
                 c.tag == TlsResult<TlsConnection>::ok);
     if (c.tag == TlsResult<TlsConnection>::ok) {
