@@ -240,6 +240,26 @@ TEST_CASE("Callables: buffer-literal arg lifts to Array<T> across overloads",
     REQUIRE(*r2 == 103);
 }
 
+TEST_CASE("Callables: an integer argument takes the double overload over the float one",
+          "[callables][overload][regression][exec]") {
+    // An integer converting to floating point ranked by the size it grew, so a float
+    // parameter (4 bytes) beat a double (8): sqrt(3) and sqrt(n) for an i64 n ran math's
+    // sqrt(float), 3.1e-8 off, silently. The precision an integer keeps is the double's.
+    Runtime rt;
+    auto r = rt.run(R"PH(
+        function pick(float x) -> int { return 4; }
+        function pick(double x) -> int { return 8; }
+        function main() -> int {
+            i32 a = 3;
+            i64 b = 3;
+            u8 c = 3;
+            return pick(3) * 1000 + pick(a) * 100 + pick(b) * 10 + pick(c) - 8888;
+        }
+    )PH", g_testOptLevel);
+    REQUIRE(r.has_value());
+    CHECK(*r == 0);
+}
+
 TEST_CASE("Callables: NRVO'd return not clobbered by a temp-producing arg",
           "[callables][nrvo][regression][exec]") {
     // `T b = f(<arg>)` where f returns an NRVO'd named local AND the argument is

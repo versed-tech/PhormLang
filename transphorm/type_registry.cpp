@@ -484,12 +484,13 @@ int TypeRegistry::compatibilityBase(TypeInfo::ConstPointer actual, TypeInfo::Con
     // Numeric widening
     if (isNumeric(actual) && isNumeric(expected)) {
         if (!canImplicitlyWiden(actual, expected)) return -1;
-        int sizeDiff = static_cast<int>(expected->size) - static_cast<int>(actual->size);
-        // Penalty for crossing type families (int -> float)
+        // Crossing families (int -> floating) costs most, and ranks the WIDER floating type
+        // first: what an integer keeps is precision, so double beats float (sqrt(3) is the
+        // double sqrt). Ranked by growth, float won.
         if (isIntegral(actual) && isFloatingPoint(expected)) {
-            return 100 + sizeDiff;
+            return 100 + (8 - static_cast<int>(expected->size));
         }
-        return sizeDiff + 1;
+        return static_cast<int>(expected->size) - static_cast<int>(actual->size) + 1;
     }
 
     // Function pointer / lambda / closure compatibility: match return type and param types.
