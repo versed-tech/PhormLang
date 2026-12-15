@@ -4873,6 +4873,41 @@ export function viaasm() -> int {
     runColdThenWarm(tempDir, program, 0, [] {});
 }
 
+// An imported #inline converting constructor reached only by a declaration's implicit conversion
+// (`dd e = 0.0;`). The loader registers no stub for it, so its borrow facts come from the checker
+// re-checking the transported body, as an explicit call does; the conversion did not, and borrow
+// inference refused the program ("no facts for 'dd@double'").
+TEST_CASE("Module Import - an implicit conversion through an imported #inline constructor", "[modules][borrow]") {
+    ModuleLoader::clear();
+    std::string tempDir = testTempDir().string();
+    std::string modSource = tempDir + "/conv_inline_mod.phorm";
+    std::string modPmod   = tempPmodPath("conv_inline_mod");
+    TempFile c1(modSource), c2(modPmod);
+    {
+        std::ofstream f(modSource);
+        f << R"(
+export struct Pair {
+    double hi;
+    double lo;
+}
+export #inline function Pair(double x) -> Pair {
+    Pair r;
+    r.hi = x;
+    r.lo = 0.0;
+    return r;
+}
+)";
+    }
+    const char* program = R"(
+        import conv_inline_mod;
+        function main() -> int {
+            Pair e = 2.5;
+            return e.hi == 2.5 ? 0 : 1;
+        }
+    )";
+    runColdThenWarm(tempDir, program, 0, [] {});
+}
+
 // The comptime sandbox lowers a module's prefix -- a const global's initializer and the functions it
 // calls -- when a backtick literal later in the module runs at compile time, BEFORE the module's inline
 // census. Those are the module's own functions, whose home is the module's own backend. Published to the

@@ -826,8 +826,8 @@ function filter_misses() -> int {
 function vector_cell(i64 n) -> Cell {
     Cell c;
     c.n = n;
-    c.x = alloc(n * 8);
-    c.y = alloc(n * 8);
+    c.x =@ alloc(n * 8);
+    c.y =@ alloc(n * 8);
     return c;
 }
 
@@ -879,8 +879,8 @@ function roof_row(string shape, bool fl, i64 n, Cell* c, i64 calls, i64 samples)
 }
 // The integer arrays the paced roofs write (`wd`), double- and float-sized.
 function alloc_paced(Cell* c) -> void {
-    c.wd = alloc(c.n * 8);
-    c.wdf = alloc(c.n * 4);
+    c.wd =@ alloc(c.n * 8);
+    c.wdf =@ alloc(c.n * 4);
     for 0..c.n : i {
         c.wd[i] = u64(i);
         c.wdf[i] = u32(i);
@@ -888,8 +888,8 @@ function alloc_paced(Cell* c) -> void {
 }
 // The L1 operand roof.update1's second kernel reads.
 function alloc_small(Cell* c, Rng* r) -> void {
-    c.small = alloc(SMALL * 8);
-    c.smallf = alloc(SMALL * 4);
+    c.small =@ alloc(SMALL * 8);
+    c.smallf =@ alloc(SMALL * 4);
     fill_random(r, c.small, SMALL);
     float_pair(c.small, c.smallf, SMALL);
 }
@@ -1218,14 +1218,14 @@ function measure_level2() -> void {
         Cell c;
         c.dim = d;
         c.n = d * d;
-        c.a = alloc(c.n * 8);
-        c.af = alloc(c.n * 4);
-        c.w1 = alloc(c.n * 8);
-        c.w1f = alloc(c.n * 4);
-        c.x = alloc(d * 8);
-        c.y = alloc(d * 8);
-        c.xf = alloc(d * 4);
-        c.yf = alloc(d * 4);
+        c.a =@ alloc(c.n * 8);
+        c.af =@ alloc(c.n * 4);
+        c.w1 =@ alloc(c.n * 8);
+        c.w1f =@ alloc(c.n * 4);
+        c.x =@ alloc(d * 8);
+        c.y =@ alloc(d * 8);
+        c.xf =@ alloc(d * 4);
+        c.yf =@ alloc(d * 4);
         alloc_small(&c, &r);
         alloc_paced(&c);
         fill_random(&r, c.a, c.n);
@@ -1383,12 +1383,12 @@ function measure_batch() -> void {
         const i64 flops = 2 * d * d * d * c.n;
         const i64 calls = flops >= 4000000 ? 1 : 4000000 / flops;
         const i64 elems = c.n * d * d;
-        c.a = alloc(elems * 8);
-        c.x = alloc(elems * 8);
-        c.y = alloc(elems * 8);
-        c.af = alloc(elems * 4);
-        c.xf = alloc(elems * 4);
-        c.yf = alloc(elems * 4);
+        c.a =@ alloc(elems * 8);
+        c.x =@ alloc(elems * 8);
+        c.y =@ alloc(elems * 8);
+        c.af =@ alloc(elems * 4);
+        c.xf =@ alloc(elems * 4);
+        c.yf =@ alloc(elems * 4);
         fill_random(&r, c.a, elems);
         fill_random(&r, c.x, elems);
         for 0..elems : i {
@@ -1407,9 +1407,9 @@ function measure_batch() -> void {
     Cell s;
     s.dim = 4;
     s.n = 32768;
-    s.a = alloc(s.n * 16 * 8);
-    s.x = alloc(s.n * 16 * 8);
-    s.y = alloc(s.n * 16 * 8);
+    s.a =@ alloc(s.n * 16 * 8);
+    s.x =@ alloc(s.n * 16 * 8);
+    s.y =@ alloc(s.n * 16 * 8);
     fill_random(&r, s.a, s.n * 16);
     fill_random(&r, s.x, s.n * 16);
     if (wanted(string("phorm.dgemm_stream"), 4)) {
@@ -1419,9 +1419,9 @@ function measure_batch() -> void {
     free(s.a); free(s.x); free(s.y);
     Cell t;
     t.n = 32768 * 16;
-    t.a = alloc(t.n * 8);
-    t.x = alloc(t.n * 8);
-    t.y = alloc(t.n * 8);
+    t.a =@ alloc(t.n * 8);
+    t.x =@ alloc(t.n * 8);
+    t.y =@ alloc(t.n * 8);
     fill_random(&r, t.x, t.n);
     fill_random(&r, t.y, t.n);
     row("roof.triad", t.n, roof_triad, &t, 1, 9);
@@ -1437,12 +1437,12 @@ function measure_level3() -> void {
         Cell c;
         c.dim = d;
         c.n = d;
-        c.a = alloc(d * d * 8);
-        c.x = alloc(d * d * 8);
-        c.y = alloc(d * d * 8);
-        c.af = alloc(d * d * 4);
-        c.xf = alloc(d * d * 4);
-        c.yf = alloc(d * d * 4);
+        c.a =@ alloc(d * d * 8);
+        c.x =@ alloc(d * d * 8);
+        c.y =@ alloc(d * d * 8);
+        c.af =@ alloc(d * d * 4);
+        c.xf =@ alloc(d * d * 4);
+        c.yf =@ alloc(d * d * 4);
         fill_random(&r, c.a, d * d);
         fill_random(&r, c.x, d * d);
         for 0..d * d : i {
@@ -1501,8 +1501,8 @@ function measure_band() -> void {
         const i64 n = each_n;
         if (!size_wanted(n)) { continue; }
         Cell c = vector_cell(n);
-        c.band = alloc(BAND_DIAGS * n * 8);
-        c.bandl = alloc(BAND_DIAGS * n * 8);
+        c.band =@ alloc(BAND_DIAGS * n * 8);
+        c.bandl =@ alloc(BAND_DIAGS * n * 8);
         fill_random(&r, c.x, n);
         fill_random(&r, c.y, n);
         fill_random(&r, c.band, BAND_DIAGS * n);
@@ -1602,22 +1602,22 @@ function measure_lu() -> void {
         Cell c;
         c.dim = d;
         c.n = d;
-        c.a = alloc(cells * 8);
-        c.x = alloc(cells * 8);
-        c.y = alloc(cells * 8);
-        c.lu = alloc(cells * 8);
-        c.bw = alloc(cells * 8);
-        c.af = alloc(cells * 4);
-        c.yf = alloc(cells * 4);
-        c.piv = alloc(d * 8);
-        c.piv32 = alloc(d * 4);
+        c.a =@ alloc(cells * 8);
+        c.x =@ alloc(cells * 8);
+        c.y =@ alloc(cells * 8);
+        c.lu =@ alloc(cells * 8);
+        c.bw =@ alloc(cells * 8);
+        c.af =@ alloc(cells * 4);
+        c.yf =@ alloc(cells * 4);
+        c.piv =@ alloc(d * 8);
+        c.piv32 =@ alloc(d * 4);
         fill_random(&r, c.a, cells);
         fill_random(&r, c.x, cells);
         for 0..cells : i { c.af[i] = float(c.a[i]); }
         c.lwork = maxv(maxv(dgesv_work_size(Layout::ColMajor, d, d), dgetrf_work_size(Layout::RowMajor, d, d)),
                        sgetrf_work_size(Layout::ColMajor, d, d));
-        c.work = alloc(maxv(c.lwork, i64(1)) * 8);
-        c.workf = alloc(maxv(c.lwork, i64(1)) * 4);
+        c.work =@ alloc(maxv(c.lwork, i64(1)) * 8);
+        c.workf =@ alloc(maxv(c.lwork, i64(1)) * 4);
         // the factors the solves use, and LAPACK's 1-based pivots for them
         dcopy(cells, c.a, 1, c.lu, 1);
         c.sink += double(position_of(dgetrf(Layout::ColMajor, d, d, c.lu, d, c.piv, c.work, c.lwork)));
@@ -1646,14 +1646,14 @@ function measure() -> void {
         const i64 n = each_n;
         if (!size_wanted(n)) { continue; }
         Cell c = vector_cell(n);
-        c.a = alloc(n * 8);
-        c.xf = alloc(n * 4);
-        c.yf = alloc(n * 4);
-        c.af = alloc(n * 4);
-        c.w1 = alloc(n * 8);
-        c.w2 = alloc(n * 8);
-        c.w1f = alloc(n * 4);
-        c.w2f = alloc(n * 4);
+        c.a =@ alloc(n * 8);
+        c.xf =@ alloc(n * 4);
+        c.yf =@ alloc(n * 4);
+        c.af =@ alloc(n * 4);
+        c.w1 =@ alloc(n * 8);
+        c.w2 =@ alloc(n * 8);
+        c.w1f =@ alloc(n * 4);
+        c.w2f =@ alloc(n * 4);
         alloc_small(&c, &r);
         alloc_paced(&c);
         fill_random(&r, c.x, n);

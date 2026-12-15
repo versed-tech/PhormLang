@@ -1238,7 +1238,7 @@ TEST_CASE("Peephole: XMM copy propagation never renames a scalar op into 16..31"
         }
         #noinline function stepBufsNew() -> stepBufs {
             stepBufs b;
-            b.wG = alloc(64 * 8);
+            b.wG =@ alloc(64 * 8);
             memset(b.wG, 0, 64 * 8);
             for 0..32 : i { b.tauZ[i] = 0; }
             return b;

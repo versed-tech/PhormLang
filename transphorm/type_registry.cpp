@@ -159,6 +159,23 @@ int TypeRegistry::derefCost(TypeInfo::ConstPointer actual,
     return compatibility(pointee, expected);
 }
 
+// See the header. DELIBERATELY NARROW: derefCost admits a deref wherever the pointee converts
+// at all, through a converting constructor included, and following it that far in place would
+// change which conversion a call resolves to. Widening one integer to another needs no
+// conversion beyond the load's own sign/zero extension, so it is the one conversion completed
+// in place; the target must be a register width.
+bool TypeRegistry::derefLoadsInPlace(TypeInfo::ConstPointer actual,
+                                     TypeInfo::ConstPointer expected) const {
+    if (!actual || !expected || !actual->isPointer()) return false;
+    // A u8* takes the pointer itself (`u8** -> u8*` is a pointer cast, not a deref).
+    if (expected->isPointer() && expected->base == builtins().t_u8) return false;
+    if (actual->pointsTo(expected)) return true;
+    TypeInfo::ConstPointer pointee = actual->pointee();
+    if (!pointee || derefCost(actual, expected) < 0) return false;
+    if (expected->isPointer()) return true;
+    return expected->size <= 8 && isIntegral(pointee) && isIntegral(expected);
+}
+
 bool TypeRegistry::isGenericPointer(TypeInfo::ConstPointer t) const {
     if (!t) return false;
     t = t->unwrap();

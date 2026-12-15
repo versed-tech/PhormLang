@@ -9947,25 +9947,12 @@ VReg IRGen::applyAutoDeref(VReg srcReg, TypeInfo::ConstPointer srcType,
     // a pointer wherever its pointee converts, so `int*` where `size_t` is wanted
     // type-checks as "deref then widen", and testing only the exact match would emit no
     // load and hand on the ADDRESS.
-    // DELIBERATELY NARROW: integral pointee to integral target only. The checker admits a
-    // deref wherever the pointee converts at all -- including through a converting
-    // constructor -- and following it that far here changes which conversion a call
-    // resolves to. Widening one integer to another needs no conversion beyond the load's
-    // own sign/zero extension, so it is the one case that can be completed in place.
+    // Which derefs complete in place is TypeRegistry::derefLoadsInPlace, shared with the
+    // checker's assignment between two pointers. A pointer read as a pointer (a pointer to a
+    // pointer into a pointer the pointee binds, adding const) loads the pointer's own value.
     TypeInfo::ConstPointer pointee = srcType->pointee();
-    const bool exactDeref = srcType->pointsTo(expectedType);
-    // WIDTH-TEST: integral to integral only; the target must be a register width.
-    const bool wideningDeref =
-        !exactDeref && pointee && expectedType->size <= 8 &&
-        types_.isIntegral(pointee) && types_.isIntegral(expectedType) &&
-        types_.derefCost(srcType, expectedType) >= 0;
-    // A pointer to a pointer into a pointer the pointee binds (adding const): derefCost's
-    // pointer case, which the checker ranks in the deref tier; the load is the pointer's own.
-    const bool pointerDeref = !exactDeref && pointee && expectedType->isPointer() &&
-                              types_.derefCost(srcType, expectedType) >= 0;
-
-    if ((exactDeref || wideningDeref || pointerDeref) &&
-        !(expectedType->isPointer() && expectedType->base == types_.builtins().t_u8)) {
+    if (types_.derefLoadsInPlace(srcType, expectedType)) {
+        const bool wideningDeref = !srcType->pointsTo(expectedType) && !expectedType->isPointer();
         if (wideningDeref) {
             // Loaded at the POINTEE's width and signedness, never the target's: sizing by
             // the target would read 8 bytes out of a 4-byte int.

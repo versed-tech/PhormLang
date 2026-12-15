@@ -1361,8 +1361,11 @@ public:
     PHORM_NOINLINE TypeInfo::ConstPointer checkBinaryAssignment(Node& expr,
                                                                 TypeInfo::ConstPointer l,
                                                                 TypeInfo::ConstPointer r);
-    PHORM_NOINLINE bool checkAssignmentTarget(Node& expr, TypeInfo::ConstPointer l,
-                                              TypeInfo::ConstPointer r);
+    PHORM_NOINLINE bool checkAssignmentTarget(Node& expr, TypeInfo::ConstPointer l);
+    // `p = q` between two pointers: reads through both, refused where that cannot assign.
+    PHORM_NOINLINE TypeInfo::ConstPointer checkAssignBetweenPointers(Node& expr,
+                                                                     TypeInfo::ConstPointer l,
+                                                                     TypeInfo::ConstPointer r);
     // A write through `target` to a const pointee (assignment or ++ / --): reported, true.
     bool refusedWriteThroughConst(TypeInfo::ConstPointer target, const Node& at);
     PHORM_NOINLINE TypeInfo::ConstPointer checkPointerAssignmentOp(Node& expr,

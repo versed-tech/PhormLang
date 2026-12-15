@@ -124,8 +124,8 @@ export struct TestMat {
 export function TestMat(Rng* r, const MatShape s) -> TestMat {
     TestMat t;
     t.size = s.arows * s.lda + 1;
-    t.a = alloc(t.size * 8);
-    t.af = alloc(t.size * 4);
+    t.a =@ alloc(t.size * 8);
+    t.af =@ alloc(t.size * 4);
     fill_random(r, t.a, t.size);
     float_pair(t.a, t.af, t.size);
     return t;
@@ -172,10 +172,10 @@ export struct TestVecs {
 }
 export function TestVecs(Rng* r, i64 span) -> TestVecs {
     TestVecs t;
-    t.x = alloc(span * 8);
-    t.y = alloc(span * 8);
-    t.xf = alloc(span * 4);
-    t.yf = alloc(span * 4);
+    t.x =@ alloc(span * 8);
+    t.y =@ alloc(span * 8);
+    t.xf =@ alloc(span * 4);
+    t.yf =@ alloc(span * 4);
     fill_random(r, t.x, span);
     fill_random(r, t.y, span);
     float_pair(t.x, t.xf, span);

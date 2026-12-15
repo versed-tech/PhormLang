@@ -6055,16 +6055,22 @@ void TypeChecker::checkWithExpansion(Program& program) {
     // run, so nothing is held back any more.
     drainSpecializationsExcept({});
 
-    // inline-drops: an imported destructor's transported body is parked until a checker meets
-    // a site that names it, and a DROP is no such site -- it exists only after IRGen. Recheck
-    // every parked destructor so IRGen's drop templates have a body to expand.
+    // An imported lifecycle member's transported body is parked until a checker meets a site
+    // that names it, and an implicit call is no such site. A constructor is called where a
+    // declaration, argument, return or store converts a value (`dd e = 0.0;`), or default- or
+    // copy-constructs one, and borrow inference needs the body's facts there: an #inline
+    // constructor has no out-of-line body, so its module exports none. A destructor's call, a
+    // DROP, exists only after IRGen (inline-drops: its templates need a body to expand). Recheck
+    // every such parked member.
     static const bool inlineDrops = kInlineDrops.asBool();
-    if (inlineDrops) {
-        std::vector<CallableInfo*> parkedDtors;
-        for (const auto& ci : callables.allCallables())
-            if (ci && ci->pendingInlineAst && ci->name == sym::KW_DESTRUCTOR) parkedDtors.push_back(ci.get());
-        for (CallableInfo* ci : parkedDtors) recheckConcreteInline(ci);
+    std::vector<CallableInfo*> parkedLifecycle;
+    for (const auto& ci : callables.allCallables()) {
+        if (!ci || !ci->pendingInlineAst) continue;
+        const bool dtor = ci->name == sym::KW_DESTRUCTOR;
+        if ((dtor && inlineDrops) || (!dtor &&CallableRegistry::classifyAsCtor(ci->name, ci->signature)))
+            parkedLifecycle.push_back(ci.get());
     }
+    for (CallableInfo* ci : parkedLifecycle) recheckConcreteInline(ci);
 
     // Tear down the persistent comptime context now that every
     // graft in this module has run -- BEFORE the artifact generate() (Pass 3.5) so no
@@ -10519,9 +10525,8 @@ bool TypeChecker::refusedWriteThroughConst(TypeInfo::ConstPointer target, const 
 }
 
 // What the left side of an assignment may not be: const, a const pointee written
-// through auto-deref, an enum's tag. Warns on the pointer `=` that was likely meant as `=@`.
-bool TypeChecker::checkAssignmentTarget(Node& expr, TypeInfo::ConstPointer l,
-                                        TypeInfo::ConstPointer r) {
+// through auto-deref, an enum's tag.
+bool TypeChecker::checkAssignmentTarget(Node& expr, TypeInfo::ConstPointer l) {
     // Check for assignment to const variable
     if (l->isConst()) {
         // Name the type: when the target's own declaration is not const, the const came from
@@ -10546,33 +10551,48 @@ bool TypeChecker::checkAssignmentTarget(Node& expr, TypeInfo::ConstPointer l,
         return false;
     }
 
-    // Warning: `p = expr` with pointers to one type on both sides.
-    // Catches the common typo where the author meant `p =@ expr`
-    // (pointer-set) -- for handle pointees the value-assign form
-    // ends up doing handle-struct copy/move semantics that are never
-    // meaningful for handle types and routinely produce hangs or
-    // crashes at runtime.
-    //
-    // Vardecl init paths don't reach this branch -- `T* p = e`
-    // produces a VAR_DECL with `init = e`, never a BINARY-ASSIGN.
-    //
-    // Compound assigns (+=, -=, etc.) are unaffected because
-    // they're never the right shape for a pointer-set anyway.
-    // Under the uniform-auto-deref rule every pointer-pointer `=`
-    // auto-derefs and copies the pointee, whatever the LHS shape.
-    // The warning fires on every such site so the author can decide
-    // between `=@` (rebind the slot) and `=` (value-copy the
-    // pointee). It catches the realloc-style typo and the
-    // handle-pointer typo with one rule.
-    if (expr.binary.lexeme == sym::OP_ASSIGN &&
-        l->isPointer() && r->isPointer() && l->base && r->base &&
-        l->base == r->base) {
-        Strng msg = Strng("Likely typo: '=' against pointer lvalue "
-                          "auto-derefs and copy-assigns the pointee. "
-                          "Use '=@' if you meant pointer rebind.");
-        warn(msg, expr.getLocation(), "");
-    }
     return true;
+}
+
+// `p = q` between two pointers, whatever they point to: under the uniform auto-deref rule it
+// assigns the value q points at to the value p points at, and p keeps pointing where it did.
+// Only `=@` rebinds. The read-through is admitted where IRGen completes it in place
+// (TypeRegistry::derefLoadsInPlace: the same pointee, an integer widening, a pointer read as
+// a pointer); anything else is refused with the `=@` it most likely meant. Before this the
+// rule asked for the same pointee on both sides, so a `u8*` (converting to any `T*`) slipped
+// past it and REBOUND silently -- `p = alloc(...)` rebinding while `p = q` copied -- and
+// `int* = const int*` was refused although it copies an int.
+//
+// Every assignment admitted here is warned, so the author decides between `=@` (rebind) and
+// `=` (copy the pointee): it catches the realloc-style typo and the handle-pointer typo (a
+// handle's value copy is never meaningful) with one rule. A declaration's initializer never
+// comes here -- `T* p = e` is a VAR_DECL -- so `T* p = alloc(...)` binds as before.
+TypeInfo::ConstPointer TypeChecker::checkAssignBetweenPointers(Node& expr, TypeInfo::ConstPointer l,
+                                                               TypeInfo::ConstPointer r) {
+    if (expr.binary.right->kind == NodeKind::NULL_LITERAL) {
+        diag.error("'=' through a pointer assigns the value it points at, and null points at "
+                   "nothing. Use '=@ null' to set the pointer to null.", expr.getLocation(), "");
+        return nullptr;
+    }
+    TypeInfo::ConstPointer target = l->pointee();
+    if (!types.derefLoadsInPlace(r, target)) {
+        TypeInfo::ConstPointer source = r->pointee();
+        if (source && isNarrowing(source, target)) {
+            diag.error(Strng("Cannot implicitly narrow '") + source->name.c_str() + "' to '" +
+                       target->name.c_str() + "'. Use explicit cast: " + target->name.c_str() +
+                       "(value), or '=@' to rebind the pointer", expr.getLocation(), "");
+            return nullptr;
+        }
+        diag.error(Strng("'=' between two pointers assigns the value one points at to the value "
+                         "the other points at, and '") + (source ? source->name.c_str() : "?") +
+                   "' does not assign to '" + target->name.c_str() +
+                   "'. Use '=@' to rebind the pointer.", expr.getLocation(), "");
+        return nullptr;
+    }
+    warn(Strng("Likely typo: '=' against pointer lvalue auto-derefs and copy-assigns the "
+               "pointee. Use '=@' if you meant pointer rebind."), expr.getLocation(), "");
+    setInferredType(expr, l->base);
+    return l->base;
 }
 
 // Pointer assignment operators (=@, +=@, -=@) - resolve via CallableRegistry
@@ -10648,7 +10668,7 @@ TypeInfo::ConstPointer TypeChecker::checkPointerAssignmentOp(Node& expr,
 
 TypeInfo::ConstPointer TypeChecker::checkBinaryAssignment(Node& expr, TypeInfo::ConstPointer l,
                                                           TypeInfo::ConstPointer r) {
-    if (!checkAssignmentTarget(expr, l, r)) return nullptr;
+    if (!checkAssignmentTarget(expr, l)) return nullptr;
     if (sym::isPointerAssignmentOp(expr.binary.lexeme))
         return checkPointerAssignmentOp(expr, l, r);
     // Plain `=` into a value: the target's type is the slot. Through a pointer it writes the
@@ -10673,9 +10693,11 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryAssignment(Node& expr, TypeInfo::
     // Auto-deref for assignment through pointers
     // With regular `=`, pointers auto-deref. Use `=@` for explicit pointer assignment.
 
-    // Case 1: T* = T* -> auto-deref both, assign values (*lhs = *rhs)
-    if (l->isPointer() && r->isPointer() &&
-        l->base == r->base) {
+    // Case 1: T* = U* -> auto-deref both, assign values (*lhs = *rhs); a compound assignment
+    // (`p += q`) reads through both when they point to one type
+    if (expr.binary.lexeme == sym::OP_ASSIGN && l->isPointer() && r->isPointer() && l->base && r->base)
+        return checkAssignBetweenPointers(expr, l, r);
+    if (l->isPointer() && r->isPointer() && l->base == r->base) {
         setInferredType(expr, l->base);
         return l->base;
     }

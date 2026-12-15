@@ -472,6 +472,84 @@ function main() -> int {
     REQUIRE_FALSE(refused.has_value());
 }
 
+// `p = q` between two pointers reads through BOTH, whatever they point to: the value q points at
+// is assigned to the value p points at, under the rules of an assignment to that value, and p
+// keeps pointing where it did. Only `=@` rebinds. `u8*` converting to any `T*` used to slip past
+// the read-through (whose rule asked for the same pointee on both sides), so `p = alloc(...)`
+// silently rebound while `p = q` of the same type copied, and a null pointer field given `=`
+// from an exact `T*` crashed. The same rule refused `int* = const int*` (a valid copy of an int)
+// as "Cannot assign 'const int*' to 'int*'".
+TEST_CASE("Operators: '=' between two pointers reads through both, whatever they point to",
+          "[operators][assign]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+function main() -> int {
+    u16 a = 1;
+    u8 b = 200;
+    u16* p = &a;
+    u8* q = &b;
+    p = q;
+    if (a != 200) { return 1; }
+    if (!(p ==@ &a)) { return 2; }
+    int c = 1;
+    int d = 5;
+    int* r = &c;
+    const int* s = &d;
+    r = s;
+    if (c != 5) { return 3; }
+    if (!(r ==@ &c)) { return 4; }
+    return 0;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+    CHECK(rt.diag.hasWarning("Likely typo: '=' against pointer lvalue auto-derefs"));
+
+    const char* refused[] = {
+        "struct S { int v; }\n"
+        "function main() -> int { S a; S* p = &a; u8* raw = alloc(16); p = raw; free(raw); return 0; }\n",
+        "struct S { int v; }\n"
+        "function main() -> int { S a; u8 b = 0; u8* p = &b; S* q = &a; p = q; return 0; }\n",
+    };
+    for (const char* src : refused) {
+        INFO(src);
+        Runtime bad;
+        CHECK_FALSE(bad.run(src, g_testOptLevel).has_value());
+        CHECK(bad.diag.hasError("Use '=@' to rebind the pointer"));
+    }
+
+    Runtime narrowing;
+    CHECK_FALSE(narrowing.run(
+        "function main() -> int { int a = 0; i64 b = 1; int* p = &a; i64* q = &b; p = q; return 0; }\n",
+        g_testOptLevel).has_value());
+    CHECK(narrowing.diag.hasError("Cannot implicitly narrow 'i64' to 'int'"));
+
+    Runtime toNull;
+    CHECK_FALSE(toNull.run(
+        "struct S { int v; }\n"
+        "function main() -> int { S a; S* p = &a; p = null; return 0; }\n",
+        g_testOptLevel).has_value());
+    CHECK(toNull.diag.hasError("Use '=@ null'"));
+
+    Runtime rebind;
+    auto rebound = rebind.run(R"(
+struct S { int v; }
+struct B { S* p; }
+function main() -> int {
+    B b;
+    b.p =@ alloc(sizeof<S>());
+    b.p.v = 3;
+    int v = b.p.v;
+    free(b.p);
+    b.p =@ null;
+    return v;
+}
+)", g_testOptLevel);
+    REQUIRE(rebound.has_value());
+    CHECK(*rebound == 3);
+    CHECK_FALSE(rebind.diag.hasWarnings());
+}
+
 // `++p` / `p--` on a `T*` step the value it points at, as `p += 1` does; `++@p` steps the
 // pointer. Were the plain form to step the pointer variable by one byte, a callee counting
 // through a `size_t*` would leave the caller's count at 0 (run_selftests' failure tally,

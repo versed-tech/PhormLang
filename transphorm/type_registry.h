@@ -229,6 +229,11 @@ public:
     // type-checks as "deref an `int*`, widen to `size_t`" and then emits the ADDRESS,
     // because `int` is not identically `size_t`.
     int derefCost(TypeInfo::ConstPointer actual, TypeInfo::ConstPointer expected) const;
+    // Whether reading through `actual` gives an `expected` with nothing but the load: the
+    // same pointee (const ignored), an integer widened by the load's own extension, or a
+    // pointer read as a pointer. What `applyAutoDeref` emits in place, and so what an
+    // assignment between two pointers may read through.
+    bool derefLoadsInPlace(TypeInfo::ConstPointer actual, TypeInfo::ConstPointer expected) const;
     // A u8* or void* (under any const): the generic pointer every T* converts to as itself.
     bool isGenericPointer(TypeInfo::ConstPointer t) const;
     // Full compatibility check : recursion-safe base conversions PLUS the

@@ -139,15 +139,15 @@ function sweep(bool isExp, u32 lo, u32 hi, Tally* t, i64* fallbacks, float* x, d
 // A function with no dd form: its f64 and f32 buffer forms (each a loop the vectorizer widens).
 struct F32Fn {
     const char* name;
-    function_ptr(i64, const double*, double*) -> void f64;
-    function_ptr(i64, const float*, float*) -> void f32;
+    function_ptr(i64, const double*, double*) -> void form64;
+    function_ptr(i64, const float*, float*) -> void form32;
 }
-function F32Fn(const char* name, function_ptr(i64, const double*, double*) -> void f64,
-               function_ptr(i64, const float*, float*) -> void f32) -> F32Fn {
+function F32Fn(const char* name, function_ptr(i64, const double*, double*) -> void form64,
+               function_ptr(i64, const float*, float*) -> void form32) -> F32Fn {
     F32Fn f;
     f.name =@ name;
-    f.f64 = f64;
-    f.f32 = f32;
+    f.form64 = form64;
+    f.form32 = form32;
     return f;
 }
 
@@ -157,9 +157,9 @@ function sweep_f64ref(const F32Fn* f, u32 lo, u32 hi, Tally* t, UlpErr* e, i64* 
     u32 u = lo;
     while (u < hi) {
         const i64 n = fill_chunk(u, hi, x, xd);
-        f.f64(n, xd, yd);
+        f.form64(n, xd, yd);
         for 0..n : i { r[i] = reference_f64(yd[i], alt +@ i, undecided); }
-        f.f32(n, x, y);
+        f.form32(n, x, y);
         tally(t, x, y, r, alt, n);
         ulp_err(e, x, y, yd, n);
         u += u32(n);
@@ -170,17 +170,17 @@ function sweep_f64ref(const F32Fn* f, u32 lo, u32 hi, Tally* t, UlpErr* e, i64* 
 // `pick` draws pair i of its sample into a and b.
 struct F32Fn2 {
     const char* name;
-    function_ptr(i64, const double*, const double*, double*) -> void f64;
-    function_ptr(i64, const float*, const float*, float*) -> void f32;
+    function_ptr(i64, const double*, const double*, double*) -> void form64;
+    function_ptr(i64, const float*, const float*, float*) -> void form32;
     function_ptr(i64, u64*, float*, float*) -> void pick;
 }
-function F32Fn2(const char* name, function_ptr(i64, const double*, const double*, double*) -> void f64,
-                function_ptr(i64, const float*, const float*, float*) -> void f32,
+function F32Fn2(const char* name, function_ptr(i64, const double*, const double*, double*) -> void form64,
+                function_ptr(i64, const float*, const float*, float*) -> void form32,
                 function_ptr(i64, u64*, float*, float*) -> void pick) -> F32Fn2 {
     F32Fn2 f;
     f.name =@ name;
-    f.f64 = f64;
-    f.f32 = f32;
+    f.form64 = form64;
+    f.form32 = form32;
     f.pick = pick;
     return f;
 }
@@ -252,9 +252,9 @@ function sweep_pairs(const F32Fn2* f, i64 pairs, Tally* t, UlpErr* e, float* at2
             ad[i] = a[i];
             bd[i] = b[i];
         }
-        f.f64(n, ad, bd, yd);
+        f.form64(n, ad, bd, yd);
         for 0..n : i { r[i] = reference_f64(yd[i], alt +@ i, undecided); }
-        f.f32(n, a, b, y);
+        f.form32(n, a, b, y);
         const i64 offBefore = t.off;
         tally(t, a, y, r, alt, n);
         const double worstBefore = e.worst;
