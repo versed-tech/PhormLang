@@ -6044,7 +6044,7 @@ bool Parser::parseStatementDirective(std::vector<std::unique_ptr<Node>>& out) {
     if (quoteDepth_ == 0 &&
         current.lexeme != ISYM("return") && current.lexeme != ISYM("run") &&
         current.lexeme != ISYM("inline") && current.lexeme != ISYM("SOB") &&
-        current.lexeme != ISYM("return_type") && current.lexeme != ISYM("insert")) {
+        current.lexeme != ISYM("return_type")) {
         reportError("Unexpected directive '#" + std::string(current.lexeme.c_str()) + "' in block");
         advance();
         return true;

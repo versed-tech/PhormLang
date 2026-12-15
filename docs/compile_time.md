@@ -1,4 +1,4 @@
-# Syntax from libraries: code that runs while the program compiles
+# Macros and syntax from libraries: code that runs while the program compiles
 
 Much of what looks like built-in syntax in Phorm is library code. Backtick string
 interpolation is a function in the `string` module; the `/regex/` literal is a function in the
@@ -6,13 +6,14 @@ interpolation is a function in the `string` module; the `/regex/` literal is a f
 list comprehensions are functions in `pair` and `comprehension`. Each is an ordinary Phorm
 function the compiler calls, through one mechanism a program can use too.
 
-Three entry points run your code at compile time:
+Four entry points run your code at compile time:
 
 | | |
 |---|---|
 | `#run { ... }` | A block run while compiling; its result is a constant in the program. |
+| `#graft macro(...)` | A macro: a function that returns code, built with `quote`, put where the `#graft` is. |
 | `#literal name // lambda ...` | A literal syntax: `name/text/suffix` is handed to the function, which returns the code it stands for. |
-| `@decorator` | A function that takes a declaration and returns the declarations to put in its place. |
+| `@decorator` | A macro that takes a declaration and returns the declarations to put in its place. |
 
 The code they run is ordinary Phorm with the whole language and standard library available,
 file I/O included. It runs in the compiler's interpreter, so a program using any of them still
@@ -119,11 +120,125 @@ error: ver/1.4/ is not major.minor.patch
    |                 ^^^
 ```
 
+## Macros: code that writes code
+
+A macro is an ordinary Phorm function that returns `Syntax`, a piece of program. `quote { ... }`
+builds one from code written as code, and two kinds of splice fill its holes: `$x` puts in a
+`Syntax` value (or a number or `char*`, as a literal), `$@xs` a list of them, and `#x` parses the
+text of a `char*` as code at that spot (an expression, a type, a name). `#graft` runs a macro
+where it is written and puts its result there.
+
+```phorm
+// x * x * ... * x, n factors, built while the program compiles.
+function power(Syntax x, int n) -> Syntax {
+    Syntax e = x;
+    for 1..n : _ { e = quote { $e * $x }; }
+    return e;
+}
+
+double r = 1.5;
+double v = #graft power(quote { r }, 4);   // 5.0625
+```
+
+`--expand-macros` shows what the program compiled: the multiplications, no call.
+
+```
+double v = { { { { r } * { r } } * { r } } * { r } };
+```
+
+### Reading a declaration
+
+A macro written as a decorator receives the declaration under it, and the `macro` module reads
+it: a struct's fields and their types, a function's parameters, return type and statements, an
+enum's variants, the type parameters of a generic. This one writes a `describe` function for
+any struct, from its fields:
+
+```phorm
+import std;
+import macro;
+
+function describe(Syntax decl) -> Syntax {
+    string sname = decl.name();
+    string[] fields = decl.field_names();
+    Syntax[] parts;
+    for 0..len(fields) : i {
+        string label = i == 0 ? `{fields[i]}=` : `, {fields[i]}=`;
+        char* f = data(&fields[i]);
+        char* l = data(&label);
+        push(parts, quote { out += $l; out += to_string(v.#f); });
+    }
+    char* s = data(&sname);
+    return quote {
+        $decl;                                // the struct itself, unchanged
+        function describe(#s v) -> string {
+            string out = $s;
+            out += "{";
+            $@parts;
+            out += "}";
+            return out;
+        }
+    };
+}
+
+@describe
+struct Point { int x; int y; }
+
+@describe
+struct Reading { string sensor; double value; }
+
+print(describe(Point{3, 4}));             // Point{x=3, y=4}
+print(describe(Reading{"t1", 21.5}));     // Reading{sensor=t1, value=21.5}
+```
+
+What it wrote for `Point`:
+
+```
+function describe(Point v) -> string {
+    string out = "Point";
+    out += "{";
+    out += "x=";
+    out += to_string(v.x);
+    out += ", y=";
+    out += to_string(v.y);
+    out += "}";
+    return out;
+}
+```
+
+### Hygiene
+
+A name a macro introduces never captures, or is captured by, a name in the code it is handed
+(Flatt's sets of scopes, as in Racket). Here the macro's `t` and the user's `t` sit in the same
+block and stay two variables:
+
+```phorm
+function inject(Syntax fn) -> Syntax {
+    Syntax[] stmts = body_stmts(fn);
+    return quote {
+        function wrapper(int x) -> int {
+            int t = 999;       // the macro's t
+            $@stmts            // the user's statements, at the same level
+        }
+    };
+}
+
+@inject
+function dbl(int x) -> int {
+    int t = 5;                 // the user's t
+    return t + x;
+}
+
+print(`{wrapper(5)}`);         // 10, not 1004
+```
+
+The whole system (every splice position, `gensym`, `compile_error`, the reflection queries) is
+chapter 12 of the [language reference](../README.md#language-reference).
+
 ## Decorators
 
 A decorator receives the declaration it is written on and returns the declarations that
-replace it. `@json`, from `json_derive`, writes a struct's JSON reader and writer from its
-fields:
+replace it. The standard library's are macros like the ones above. `@json`, from `json_derive`,
+writes a struct's JSON reader and writer from its fields:
 
 ```phorm
 import std;
@@ -204,10 +319,6 @@ function paths(int rows, int cols) -> u64 {
     return result;
 }
 ```
-
-A decorator reads the declaration through the `macro` module: a function's parameters and
-their types, a struct's fields, an enum's variants. It builds new code with `quote`, splices
-(`$x` for one node, `$@xs` for a list), or text parsed at the splice (`#x`).
 
 ## Limits
 

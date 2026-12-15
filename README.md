@@ -256,8 +256,10 @@ for counts : word, n { print(`{word}: {n}`); }   // the: 2, cat: 1, hat: 1, and:
 
 A `#run` block is ordinary Phorm, executed while the program compiles, with the whole language
 and standard library available, file I/O included; its result is a constant in the program.
-`#insert` turns a compile-time string into code, and macros are Phorm functions the compiler
-runs.
+A macro is a Phorm function that returns code: `quote { ... }` writes it, `$x` splices a piece
+in, and `#graft` puts the result where it is written. Decorators are macros that read the
+declaration under them (a struct's fields, a function's parameters) and write new ones, as
+`@json` writes a struct's JSON reader and writer. Names a macro introduces are hygienic.
 
 ```phorm
 const u64[] PRIMES = #run {     // the program holds only the finished table
@@ -269,10 +271,20 @@ const u64[] PRIMES = #run {     // the program holds only the finished table
     }
     return found;
 };
+
+// x * x * ... * x, n factors, built while the program compiles
+function power(Syntax x, int n) -> Syntax {
+    Syntax e = x;
+    for 1..n : _ { e = quote { $e * $x }; }
+    return e;
+}
+double r = 1.5;
+double v = #graft power(quote { r }, 4);   // compiles to r * r * r * r: 5.0625
 ```
 
-String interpolation, the regex literal and `@json` are built this way; how, and how to write
-your own literal syntax: [docs/compile_time.md](docs/compile_time.md).
+String interpolation, the regex literal and `@json` are built this way. Macros that read a
+struct's fields, hygiene, and writing your own literal syntax:
+[docs/compile_time.md](docs/compile_time.md).
 
 ### Traits and compile-time assertions
 
@@ -397,7 +409,7 @@ Linux machine (AMD Ryzen 9 9950X) and a Windows one (Intel Core i7-12650H).
 | Page | What it shows | The headline |
 |---|---|---|
 | [Memory safety](docs/memory_safety.md) | Each check with its real error message, the runtime's allocation tracker, and a table of what is not checked | Pointer errors caught with no annotations; the gaps listed |
-| [Syntax from libraries](docs/compile_time.md) | Interpolation, regex and map literals as library code; a new literal in twenty lines; `@json` and `@memoize` expanded | The compiler knows no library type |
+| [Macros and syntax from libraries](docs/compile_time.md) | `quote`, splices and `#graft`; a decorator that reads a struct's fields; hygiene; interpolation, regex and map literals as library code; a new literal in twenty lines | The compiler knows no library type |
 | [Code quality](docs/codegen.md) | Phorm against clang, gcc and MSVC on 106 kernels, scalar against scalar, losses first | Ahead of clang on 49-64 kernels, behind on 5-13 |
 | [Actors](docs/actors.md) | Preemption, per-spawn stacks checked at compile time, enum messages; against tokio | Longest wait for a turn 11 us against tokio's 979 us; a tokio task is ten times smaller |
 | [Regular expressions](docs/regex.md) | A non-backtracking Unicode engine written in Phorm, in rebar against Rust's `regex` | Geometric mean 1.03 to Rust's 1.49 over 52 benchmarks (1.00 fastest) |
