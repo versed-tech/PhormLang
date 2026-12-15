@@ -1727,7 +1727,7 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     }
 
     // The compile-time `#run` wrapper lives in a throwaway IR that gets
-    // discarded once evaluateInsertSource returns the captured value, so
+    // discarded once evaluateRunBlock returns the captured value, so
     // it never reaches the final-IR dump. Surface it under the same
     // DUMP_IR gate as the rest of the pipeline — the wrapper is real
     // executable IR (containing std calls, drop sequences, etc.)
@@ -2271,7 +2271,7 @@ IRGen::RunFreezeCapture IRGen::captureFrozenRunValue(Interpreter* interp, TypeIn
         throw std::runtime_error("IRGen: #run: " + freezeErr);
     }
     // v's frozen image is captured; the parent materialises an INDEPENDENT copy -- local
-    // via emitMaterializeFromImage, or non-#insert global via __phorm_thaw.
+    // via emitMaterializeFromImage, or a global via __phorm_thaw.
     if (fc.imaged) dropResult();
     fc.ran = true;
     return fc;
@@ -2279,8 +2279,7 @@ IRGen::RunFreezeCapture IRGen::captureFrozenRunValue(Interpreter* interp, TypeIn
 
 
 // Macro kernel: comptime-eval a Syntax-typed expression and read out the
-// resulting arena handle. Mirror of evaluateInsertSource specialized for
-// the Syntax case: wrap in `{ return src; }`, run evaluateRunBlock with
+// resulting arena handle: wrap in `{ return src; }`, run evaluateRunBlock with
 // t_syntax (which is in the isSimple set — fits in RAX), read raxValue.
 // The caller (TypeChecker::evaluateSyntaxOperand) sets
 // g_comptimeSyntaxArena so the __syn_*_lit / __syn_instantiate intrinsics
@@ -2291,8 +2290,7 @@ std::optional<int64_t> IRGen::evaluateSyntaxSource(Node& sourceExpr,
     ir_ = &ir;
     auto& b = types_.builtins();
 
-    // Validate source type. Mirrors evaluateInsertSource's per-NodeKind
-    // dispatch onto the right inferredType field; the union doesn't expose
+    // Validate source type: dispatch per NodeKind onto the right inferredType field; the union doesn't expose
     // a uniform accessor so we case on kind.
     TypeInfo::ConstPointer srcType = nullptr;
     switch (sourceExpr.kind) {
@@ -2411,7 +2409,7 @@ VReg IRGen::genRunExpr(const Node& expr, int32_t& owned) {
     }
 
     // Cache lookup. See runBlockCache() in callable_registry.h for the
-    // motivation: the throwaway IRGen built during typecheck-time #insert
+    // motivation: the throwaway IRGen built during typecheck-time #graft
     // evaluation and the post-typecheck parent IRGen each genRunExpr the
     // same source-level RUN_EXPR (each sees its own clone, which is why
     // we key on location rather than &expr). Reusing the captured value
@@ -2506,7 +2504,7 @@ VReg IRGen::genRunExpr(const Node& expr, int32_t& owned) {
         cache.emplace(cacheKey, std::move(entry));
         releaseComptimeChild(interp);
         if (freezeGlobalInitCtx_) {
-            // Non-#insert global: __phorm_thaw fills the global from the
+            // A global: __phorm_thaw fills the global from the
             // independent relocated image (generateInitFunction sees
             // pendingFreeze_, registers a FreezeThaw and SKIPS the
             // store). Return a cheap dummy -- no legacy emitCapturedValue

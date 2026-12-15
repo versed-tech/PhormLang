@@ -474,7 +474,7 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
     // no body here. A body served already pipelined (a specialization from the spec store) is not
     // renamed: pipelined once, it cannot be charged; its callers get a charging version instead.
     // This module's own function pipelined already, by the front end's comptime evaluation (a
-    // module-level #assert, #run or #insert pipelines every body in the IR: json's two #asserts
+    // module-level #assert, #run or #graft pipelines every body in the IR: json's two #asserts
     // left its charging build with none to rename, so every json call from actor code ran plain,
     // never preempted, and a SpinLock held by a preempted actor was waited for in plain code that
     // never gave the worker up), has its declaration: its version is generated from it. A lambda or

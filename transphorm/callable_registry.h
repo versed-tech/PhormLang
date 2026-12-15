@@ -1570,7 +1570,7 @@ public:
     // Cache of compile-time `#run` evaluations, shared across IRGen passes.
     //
     // The same RUN_EXPR is evaluated by every IRGen that processes its
-    // enclosing scope: the throwaway IRGen built inside expandInsertAtIndex
+    // enclosing scope: the throwaway IRGen built inside expandGraftAtIndex
     // (so the directive's source can read the global it depends on), the
     // parent IRGen that builds the final program, and any other transient
     // IRGen the typechecker spins up. Without dedup, each pass calls

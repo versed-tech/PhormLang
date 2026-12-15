@@ -23,7 +23,6 @@
 #include <transphorm/mem_operand.h>        // isMaskedStore: its #asm operand order
 #include <transphorm/module_debug.h>
 #include <transphorm/module_loader.h>      // ModuleLoader, ModuleInterface (imports)
-#include <transphorm/parser.h>     // For #insert expansion (re-enters parser on the result string)
 #include <transphorm/phorm_flags.h>       // kGraftTimings (per-graft comptime-cost probe)
 #include <transphorm/registry_debug.h>
 #include <transphorm/target_isa.h>        // targetIsa().level: #asm's AVX-512 registers need v4

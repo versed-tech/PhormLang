@@ -1,4 +1,4 @@
-// Regression: a module whose top-level #assert (or #run, #insert) runs code at compile time has
+// Regression: a module whose top-level #assert (or #run, #graft) runs code at compile time has
 // its bodies pipelined by that evaluation, before its charging build; the build renamed only
 // unpipelined bodies, so such a module had no charging version, and every call actor code made
 // into it ran plain: no preemption check at its loops. json has two #asserts, and uge's poker

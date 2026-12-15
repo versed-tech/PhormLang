@@ -100,23 +100,13 @@ public:
     // nodes from that buffer can resolve back to the right text. Buffers
     // accumulate for the lifetime of the engine; they are not unregistered.
     //
-    // `name` is an optional human-readable label (e.g. "main", "#insert at
-    // foo.phorm:42") shown in error headers. Empty name keeps the bare
-    // "--> line N:M" format.
+    // `name` is an optional human-readable label (e.g. a file's path) shown in
+    // error headers. Empty name keeps the bare "--> line N:M" format.
     int registerSource(const Strng& code, const Strng& name) {
-        return registerSource(code, name, SourceLocation());
-    }
-
-    // Three-arg form lets the caller record where the buffer was created
-    // (e.g. the `#insert` directive's location). LSP consumers walk this
-    // chain to remap diagnostics in synthetic buffers back to the user's
-    // file.
-    int registerSource(const Strng& code, const Strng& name, SourceLocation origin) {
         Buffer buf;
         buf.code = code;
         buf.lines = splitIntoLines(code);
         buf.name = name;
-        buf.origin = origin;
         int id = static_cast<int>(buffers_.size());
         buffers_.push_back(std::move(buf));
         return id;
@@ -256,17 +246,6 @@ public:
         return buffers_[sourceId].name;
     }
 
-    // Get the location where a buffer was created (e.g. the `#insert`
-    // directive site). Returns a default-constructed (sourceId=0,
-    // startLine=0) for the primary user file or unknown ids; LSP
-    // consumers test `.startLine != 0` to detect a real origin.
-    SourceLocation sourceOrigin(int sourceId) const {
-        if (sourceId < 0 || sourceId >= static_cast<int>(buffers_.size())) {
-            return SourceLocation();
-        }
-        return buffers_[sourceId].origin;
-    }
-
     // The lines of the buffer a location names (a module's source included), or null when it
     // has none: what a macro's spliced text is searched for to find where it was written.
     const std::vector<Strng>* sourceLines(int sourceId) const;
@@ -277,12 +256,6 @@ public:
         Strng code;
         std::vector<Strng> lines;
         Strng name;
-        // Where this buffer was created. For the user's main file this
-        // stays default-constructed (sourceId == 0, startLine == 0). For
-        // synthetic buffers (e.g. `#insert` expansions) this points at
-        // the directive site in the parent buffer so the LSP can remap
-        // diagnostics back to where the user wrote the directive.
-        SourceLocation origin;
     };
 
     // Resolves a module to its .phorm path ("" when it has none), for a location

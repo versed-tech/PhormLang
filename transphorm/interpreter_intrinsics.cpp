@@ -1116,7 +1116,7 @@ void Interpreter::intrinsic_thread_count(ExecutionContext& ctx, Instruction& /*i
 // Macro kernel â€” comptime syntax-arena intrinsics
 // ============================================================================
 // Each handler assumes g_comptimeSyntaxArena is non-null -- TypeChecker sets it before invoking
-// the comptime evaluator (evaluateRunBlock / evaluateInsertSource). If a
+// the comptime evaluator (evaluateRunBlock / evaluateSyntaxSource). If a
 // non-comptime context were ever to dispatch one of these, the type
 // checker's COMPTIME_ONLY rule on `Syntax` would have already rejected
 // the program, so reaching here with the arena nulled is an internal-

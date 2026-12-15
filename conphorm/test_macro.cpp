@@ -452,19 +452,19 @@ TEST_CASE("Macro - a text splice can be an exported or #noinline declaration or 
     REQUIRE(*result == 1112);
 }
 
-// `#insert` is not a directive (`#graft` places a macro's code). It used to be exempt from the
-// unknown-directive error and fell through to two unrelated parse errors.
-TEST_CASE("Macro - #insert in a block is named as an unknown directive", "[macro]") {
+// A directive that does not exist, written in a block, is named as one, not left to the
+// expression parser's errors.
+TEST_CASE("Macro - an unknown directive in a block is named", "[macro]") {
     auto result = Runtime().tryTypeCheck(R"(
         function main() -> int {
             int x = 1;
-            #insert foo();
+            #bogus foo();
             return x;
         }
     )");
     INFO(result.errorMessage);
     REQUIRE_FALSE(result.success);
-    CHECK(result.errorMessage.find("Unexpected directive '#insert' in block") != std::string::npos);
+    CHECK(result.errorMessage.find("Unexpected directive '#bogus' in block") != std::string::npos);
 }
 
 // A text splice is a statement in a block nested in the quote as it is at the quote's own

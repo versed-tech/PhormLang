@@ -429,9 +429,8 @@ function main() -> int { return ctrl(21) + held(21); }
 }
 
 // A type error in one function plus a backtick in a *later* function must report
-// the error, not SEGFAULT. Backtick interpolation expands at type-check time via
-// evaluateInsertCommon, which IR-gens the prefix [0, prefixEnd) to
-// comptime-evaluate the #literal handler. An earlier function that failed to
+// the error, not SEGFAULT. Backtick interpolation expands at type-check time: the
+// prefix [0, prefixEnd) is IR-genned to comptime-evaluate the #literal handler. An earlier function that failed to
 // type-check (here: an invalid `string(string)` ctor whose callee was left
 // untyped by error recovery) sits in that prefix, and IRGen -- which assumes a
 // well-typed AST -- would dereference the null callee type and crash. So the

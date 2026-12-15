@@ -164,7 +164,7 @@ public:
     // optLevelToConfig via snapshotCodegenFlags.
     void setOptLevel(int level);
 
-    // Comptime-eval seed: a comptime #insert/#literal handler reuses
+    // Comptime-eval seed: a comptime #graft/#literal handler reuses
     // functions already linked into the compile's base IR (via callables), but
     // they reference rodata/globals by offset into the IR they were built in.
     // Seeding this generation's data segments from that base IR (a copy -- RAII
@@ -2045,7 +2045,7 @@ public:
         size_t freezeRootOff  = 0;   // value root within the image
         std::vector<FreezeReloc> freezeRelocs;
         // The comptime child interpreter ran `runInit`, which CONSTRUCTS the
-        // prefix globals (any `export`/global decls preceding the #run/#insert
+        // prefix globals (any `export`/global decls preceding the #run/#graft
         // site that need construction — e.g. an `Array<int>` or a `umap`). Its
         // globalMemory is freed when `interp` is destroyed below, but the
         // phorm_alloc'd heap those constructors allocated is process-global and

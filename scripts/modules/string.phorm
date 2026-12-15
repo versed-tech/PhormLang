@@ -119,9 +119,8 @@ export function data(const string s) -> const char* {
 }
 
 // release — hand a string's contents out as an owned, plain,
-// NUL-terminated char*. Used by #literal/#insert handlers so the
-// compiler's macro boundary stays string-agnostic: it receives a raw
-// char* it can free with one plain free() at the #literal/#insert site.
+// NUL-terminated char*, which its receiver frees with one plain free()
+// (a C API that takes ownership of the text, say).
 //
 // Semantics (copy, not detach): allocate a fresh n+1 buffer,
 // copy the n bytes (SSO or heap, via the SSO-aware data()), NUL-
@@ -138,13 +137,9 @@ export function release(string* s) -> char* {
     return out;
 }
 
-// strdup -- own a raw char* by value. The #insert/#literal contract is
-// that every source yields an OWNED char* the compiler frees once at the boundary. A
-// string/rodata literal is NOT owned (rodata; freeing it traps), so a
-// handler/source producing a literal or a borrowed view must hand out
-// an owned copy explicitly:
-//   #insert strdup("function f() -> int { return 1; }");
-// Allocate cstr_len+1, copy, NUL-terminate, return the owned buffer.
+// strdup -- an owned copy of a C string, as C's strdup: allocate cstr_len+1, copy,
+// NUL-terminate, return the buffer, which its receiver frees. A string literal is rodata
+// and must never be freed, so a receiver that frees what it is given gets a copy.
 export function strdup(const char* s) -> char* {
     size_t n = cstr_len(s);
     char* out = alloc(n + 1);
