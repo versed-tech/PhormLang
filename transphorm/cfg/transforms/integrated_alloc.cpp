@@ -841,6 +841,7 @@ struct DomWalkColorRun {
     const bool isXmm;
     const SsaLivenessResult& liveness;
     const RegionalLivenessResult* regional;
+    AnalysisManager& am;
     Function* fn;
     const uint32_t k;
     const ColorSet callerSaved;
@@ -869,6 +870,12 @@ struct DomWalkColorRun {
     bool needCallee{};
     // Who holds each value (values' copy roots), built on first use.
     std::unique_ptr<ValuePartners> partners{};
+    // Interference over whole live ranges, for exchangeForLowBank; built on first use.
+    std::unique_ptr<InterferenceQuery> interference{};
+    // Every value this walk has coloured: where a colour's holders are found.
+    VRegList coloured{};
+    int exchangeForLowBank(const Instruction& instr);
+    bool colourFreeFor(VReg v, int c, const VRegList& moving);
 
     ColorSet partnerForbidOf(VReg v) {
         if (!partners) partners = std::make_unique<ValuePartners>(values);
@@ -1022,6 +1029,7 @@ bool DomWalkColorRun::colorEntryVreg(VReg v, F&& forEachLiveCb) {
             cs.spillAroundCall.test(v.num()) ? 1 : 0);
     }
     cs.colors[v.num()] = picked;
+    coloured.push_back(v);
     if (static_cast<uint32_t>(picked) + 1 > cs.numColors)
         cs.numColors = static_cast<uint32_t>(picked) + 1;
     return true;
@@ -1112,6 +1120,7 @@ bool DomWalkColorRun::colorDef(CFGBlock* b, size_t at) {
 
     int picked = -1;
     if (!chooseColor(instr, picked)) return false;
+    if (picked < 0) picked = exchangeForLowBank(instr);
     traceColorDecision(instr, picked);
     if (!flagSources.empty() && picked >= 0)
         CFG_DEBUG_PRINT("IntegratedAlloc", "  setcc v%d at %s:%zu: its compare's registers hold colours 0x%04x, "
@@ -1131,6 +1140,7 @@ bool DomWalkColorRun::colorDef(CFGBlock* b, size_t at) {
 
     traceDomPick(picked);
     cs.colors[def.num()] = picked;
+    coloured.push_back(def);
     takenColors.add(picked);
     if (static_cast<uint32_t>(picked) + 1 > cs.numColors) {
         cs.numColors = static_cast<uint32_t>(picked) + 1;
@@ -1463,6 +1473,98 @@ bool DomWalkColorRun::lowBankFirst() const {
     return cs.anyLowNeighbour && !cs.prefersHighBank(def);
 }
 
+// A DEF HELD BELOW 16 THAT FOUND 0..15 FULL, on a 32-register vector file: a live value n in
+// 0..15 that may use 16..31 moves to an upper colour u, and the def takes the seat c it leaves.
+// u must be free over n's whole live range (colours are a value's for its whole life), or every
+// value holding u that n meets must be able to take c over ITS whole range and not be live here
+// (they share u, so they never meet one another): then n and they exchange, a two-colour Kempe
+// interchange. The colour c, or -1 when no exchange exists. Which values reach a region
+// needing the low bank is not known where they are coloured: onest at v4 met its loop's held
+// def with sixteen loop-invariant broadcasts in 0..15 and xmm18 free -- left by a preheader
+// zero that took it first-free (it was live beside fourteen held scalars) and died at the loop
+// entry (2026-12-14), a colour retry and a spill; options at v4/256 needed the same with several
+// holders of each free upper colour. Only n alone in its colour (not a seat shared
+// with a copy of its own value), never a value that must be callee-saved (16..31 are
+// caller-saved in both ABIs), never into a colour a forbid refuses.
+int DomWalkColorRun::exchangeForLowBank(const Instruction& instr) {
+    const ColorSet upper = cs.upperBank();
+    if (!isXmm || upper.empty() || !kLowNeighbourBank.asBool() || (forbidden & upper) != upper) return -1;
+    if (!interference)
+        interference = std::make_unique<InterferenceQuery>(InterferenceQuery::build(cfg, am, cs.file));
+    VRegList live;
+    forEachLiveAfter([&](VReg n) {
+        if (n != def && x64::isVirtualReg(n) && inClass(n)) live.push_back(n);
+    });
+    // An operand dying here may share the def's register, as a def reuses a dying use's register
+    // anywhere, except the sources the instruction's lowering would overwrite before reading
+    // (ifrules::forEachEarlyClobberSource): those count as live here. options at v4/256 needed
+    // the def's own dying operand moved (Fable, 2026-12-14).
+    VRegList earlyClobber;
+    ifrules::forEachEarlyClobberSource(instr, [&](VReg s) { earlyClobber.push_back(s); });
+    auto isLive = [&](VReg v) {
+        return std::find(live.begin(), live.end(), v) != live.end() ||
+               std::find(earlyClobber.begin(), earlyClobber.end(), v) != earlyClobber.end();
+    };
+    for (VReg n : live) {
+        const int c = cs.colorOf(n);
+        if (c < 0 || upper.contains(c) || forbidden.contains(c)) continue;
+        if (cs.heldBelow16(n) || cs.mustBeCallee(n)) continue;
+        bool shared = false;
+        for (VReg w : live)
+            if (w != n && cs.colorOf(w) == c) shared = true;
+        if (shared) continue;
+        for (uint32_t u = x64::NUM_XMM_REGS; u < k; ++u) {
+            const int uc = static_cast<int>(u);
+            if (cs.forbidOf(n).contains(uc)) continue;
+            // The values holding u that n would meet: each takes c instead. They share u, so they
+            // never meet one another, and c is theirs if no other holder of c meets them.
+            VRegList holders;
+            for (VReg w : coloured)
+                if (w != n && cs.colorOf(w) == uc && interference->interferes(n, w)) holders.push_back(w);
+            VRegList moving = holders;
+            moving.push_back(n);
+            VReg blocker{};
+            const char* refused = nullptr;
+            for (VReg h : holders) {
+                blocker = h;
+                if (isLive(h)) refused = "a holder is live here";
+                else if (cs.forbidOf(h).contains(c) || cs.heldBelow16(h)) refused = "a holder may not take the seat";
+                else if (!colourFreeFor(h, c, moving)) refused = "the seat is not free over a holder's range";
+                if (refused) break;
+            }
+            if (!refused && !colourFreeFor(n, uc, moving)) refused = "not free over the value's range (a forced partner)";
+            if (refused) {
+                CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d -> c%d refused: %s (v%d)\n",
+                                static_cast<int>(def.num()), static_cast<int>(n.num()), c, uc, refused,
+                                static_cast<int>(blocker.num()));
+                continue;
+            }
+            CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d -> c%d, %zu holder(s) of c%d -> c%d\n",
+                            static_cast<int>(def.num()), static_cast<int>(n.num()), c, uc, holders.size(), uc, c);
+            for (VReg h : holders) cs.colors[h.num()] = c;
+            cs.colors[n.num()] = uc;
+            takenColors.add(uc);
+            if (u + 1 > cs.numColors) cs.numColors = u + 1;
+            return c;
+        }
+    }
+    return -1;
+}
+
+// Whether no value that interferes with v, by liveness or by a forced edge, holds colour c --
+// the values in `moving` aside, which are exchanging colours together.
+bool DomWalkColorRun::colourFreeFor(VReg v, int c, const VRegList& moving) {
+    auto isMoving = [&](VReg w) { return std::find(moving.begin(), moving.end(), w) != moving.end(); };
+    bool forcedTaken = false;
+    interference->forEachForcedPartner(v, [&](VReg p) {
+        if (!isMoving(p) && cs.colorOf(p) == c) forcedTaken = true;
+    });
+    if (forcedTaken) return false;
+    for (VReg w : coloured)
+        if (w != v && !isMoving(w) && cs.colorOf(w) == c && interference->interferes(v, w)) return false;
+    return true;
+}
+
 // PHORM_COLOR_TRACE=<fn-substr> : per-def coloring decision with the
 // colored live set the decision was made against. The single most
 // decisive datum for a same-color miscompile -- shows whether a
@@ -1733,7 +1835,7 @@ bool IntegratedSpillColor::tryColorOnceDomWalk(
     // active (the recolour pass: skipInternalSpillPhase_ + non-empty align
     // hints) the dispatcher forces useDomWalk=false (reserveWantsExplicitIg), so
     // this path never runs with reservation on.
-    DomWalkColorRun w{*this, cfg, cs, biasAdj, values, isXmm, *liveness, regional,
+    DomWalkColorRun w{*this, cfg, cs, biasAdj, values, isXmm, *liveness, regional, am,
                       cfg.function, cs.k, cs.callerSaved, !cs.callerSaved.empty()};
     if (!w.seedEntryLive()) return false;
 

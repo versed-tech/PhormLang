@@ -1466,9 +1466,12 @@ const InstrDesc kInstrTable[] = {
     ROW_X_FASM_RM_MEM(VADDPD_RC, false, true, "vaddpd", AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
     ROW_X_FASM_RM_MEM(VSUBPD_RC, false, true, "vsubpd", AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
     ROW_X_FASM_RM_MEM(VMULPD_RC, false, true, "vmulpd", AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
-    ROW_X_FASM_RM_MEM(VPAND_RC,  false, true, "vpand",  AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
-    ROW_X_FASM_RM_MEM(VPOR_RC,   false, true, "vpor",   AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
-    ROW_X_FASM_RM_MEM(VPXOR_RC,  false, true, "vpxor",  AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
+    // The bitwise three carry their EVEX names (vpandq / vporq / vpxorq), as their register
+    // forms do: without them a folded pool operand (foldPoolBroadcasts, after the spiller) held
+    // the op's registers below 16, a seat the spiller had not budgeted (options at v4/256).
+    ROW_X_FASM_RM_MEM_A(VPAND_RC, false, true, ROW_ASM_EVEX("vpand", "vpandq", AVX_PACKED_3OP_RM_MEM), SSE_RM_FP_CONST),
+    ROW_X_FASM_RM_MEM_A(VPOR_RC,  false, true, ROW_ASM_EVEX("vpor",  "vporq",  AVX_PACKED_3OP_RM_MEM), SSE_RM_FP_CONST),
+    ROW_X_FASM_RM_MEM_A(VPXOR_RC, false, true, ROW_ASM_EVEX("vpxor", "vpxorq", AVX_PACKED_3OP_RM_MEM), SSE_RM_FP_CONST),
     ROW_X_FASM_RM_MEM(VPADDQ_RC, false, true, "vpaddq", AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
     ROW_X_FASM_RM_MEM(VPSUBQ_RC, false, true, "vpsubq", AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
     ROW_X_PSEUDO(FMA_PD_RCA, 0b110),

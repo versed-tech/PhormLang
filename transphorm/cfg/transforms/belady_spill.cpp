@@ -4526,12 +4526,17 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
             if (cls == RegClass::XMM && xmmBelow16 && incoming != NO_REG && !lostOf(incoming).empty() &&
                 cfgDebugActive()) {
                 size_t low = 0;
-                for (VReg v : W) low += lostOf(v).empty() ? 0 : 1;
+                std::string held;   // which: a colour failure's live list names its own
+                for (VReg v : W) {
+                    if (lostOf(v).empty()) continue;
+                    ++low;
+                    held += " v" + std::to_string(v.num());
+                }
                 if (low >= 14)
                     CFG_DEBUG_PRINT("BeladySpill", "  low bank at %s[%zu]: v%u in, %zu of %zu resident held below 16, "
-                                    "seats %u, set fits %d\n",
+                                    "seats %u, set fits %d:%s\n",
                                     blockId(B).c_str(), pp, static_cast<unsigned>(incoming.num()), low, W.size(),
-                                    seatsOf(W, B), setFits(cls, W, incoming) ? 1 : 0);
+                                    seatsOf(W, B), setFits(cls, W, incoming) ? 1 : 0, held.c_str());
             }
             while (need()) {
                 ensureNud();  // about to consult next-use distances
