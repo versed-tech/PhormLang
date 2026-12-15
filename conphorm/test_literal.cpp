@@ -41,6 +41,34 @@ TEST_CASE("Literal - Handler compile_error surfaces as a diagnostic",
     REQUIRE(result.errorMessage.find("line 5:") != std::string::npos);
 }
 
+// An error inside a literal leaves the lexer after the literal, not inside it. It used to stop
+// at the bad escape, so recovery lexed the rest of the string as code: its closing quote opened
+// a string that never closed, and that error escaped the parse with no location, hiding the
+// located one (seen in a module as "Unterminated string literal" and nothing else).
+TEST_CASE("Literal - a bad escape is reported where it is, and lexing resumes after the literal",
+          "[literal]") {
+    auto inString = Runtime().tryTypeCheck(R"(
+        function ws(char c) -> bool { const char* s = " \t\f"; return c == s[0]; }
+        function bt(char c) -> bool { return c == '`'; }
+        function main() -> int { return 0; }
+    )");
+    INFO(inString.errorMessage);
+    REQUIRE_FALSE(inString.success);
+    CHECK(inString.errorMessage.find("Invalid escape sequence in string: \\f") != std::string::npos);
+    CHECK(inString.errorMessage.find("line 2:") != std::string::npos);
+    CHECK(inString.errorMessage.find("Unterminated") == std::string::npos);
+
+    auto inChar = Runtime().tryTypeCheck(R"(
+        function f() -> char { return '\q'; }
+        function g() -> char* { return "it's"; }
+        function main() -> int { return 0; }
+    )");
+    INFO(inChar.errorMessage);
+    REQUIRE_FALSE(inChar.success);
+    CHECK(inChar.errorMessage.find("Invalid escape sequence: \\q") != std::string::npos);
+    CHECK(inChar.errorMessage.find("Unterminated") == std::string::npos);
+}
+
 // The comprehension `[` handler is a #literal handler that uses the same
 // compile_error channel. It validates each generator's binder (the name after
 // ':') and rejects a non-identifier up front, so the user gets a

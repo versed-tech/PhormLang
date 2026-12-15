@@ -1,0 +1,131 @@
+// Self-test: markdown -- Markdown to HTML. Each case is Markdown and the HTML CommonMark's
+// reference renderer (cmark) writes for it, GitHub's table and strikethrough output for those;
+// the cases follow the spec's examples for each construct the module covers.
+import markdown;
+import string;
+import testkit;
+
+function md(const string label, const string text, const string want) -> int {
+    return eq_s(label, markdown_to_html(text), want);
+}
+
+function headings() -> int {
+    int fails = 0;
+    fails += md("atx h1", "# foo", "<h1>foo</h1>\n");
+    fails += md("atx h6", "###### foo", "<h6>foo</h6>\n");
+    fails += md("seven #s is a paragraph", "####### foo", "<p>####### foo</p>\n");
+    fails += md("# needs a space", "#5 bolt", "<p>#5 bolt</p>\n");
+    fails += md("closing #s dropped", "## foo ##", "<h2>foo</h2>\n");
+    fails += md("setext h1", "Foo *bar*\n=========", "<h1>Foo <em>bar</em></h1>\n");
+    fails += md("setext h2", "Foo\n---", "<h2>Foo</h2>\n");
+    MarkdownOptions opts = MarkdownOptions();
+    opts.heading_ids = true;
+    fails += eq_s("heading ids, unique", markdown_to_html("# Hello, World!\n## Hello, World!", opts),
+                  "<h1 id=\"hello-world\">Hello, World!</h1>\n<h2 id=\"hello-world-1\">Hello, World!</h2>\n");
+    return fails;
+}
+
+function leaf_blocks() -> int {
+    int fails = 0;
+    fails += md("thematic breaks", "***\n---\n___", "<hr />\n<hr />\n<hr />\n");
+    fails += md("soft break", "aaa\nbbb", "<p>aaa\nbbb</p>\n");
+    fails += md("two paragraphs", "aaa\n\nbbb", "<p>aaa</p>\n<p>bbb</p>\n");
+    fails += md("hard break, spaces", "foo  \nbar", "<p>foo<br />\nbar</p>\n");
+    fails += md("hard break, backslash", "foo\\\nbar", "<p>foo<br />\nbar</p>\n");
+    fails += md("indented code", "    a simple\n      indented code block",
+                "<pre><code>a simple\n  indented code block\n</code></pre>\n");
+    fails += md("tab indents code", "\tcode", "<pre><code>code\n</code></pre>\n");
+    fails += md("fenced code escapes", "```\n<\n >\n```", "<pre><code>&lt;\n &gt;\n</code></pre>\n");
+    fails += md("fence language is a class", "```ruby\ndef foo(x)\n  return 3\nend\n```",
+                "<pre><code class=\"language-ruby\">def foo(x)\n  return 3\nend\n</code></pre>\n");
+    fails += md("tilde fence", "~~~\naaa\n~~~", "<pre><code>aaa\n</code></pre>\n");
+    fails += md("CRLF line ends", "a\r\nb", "<p>a\nb</p>\n");
+    return fails;
+}
+
+function containers() -> int {
+    int fails = 0;
+    fails += md("block quote", "> # Foo\n> bar\n> baz",
+                "<blockquote>\n<h1>Foo</h1>\n<p>bar\nbaz</p>\n</blockquote>\n");
+    fails += md("lazy continuation", "> bar\nbaz", "<blockquote>\n<p>bar\nbaz</p>\n</blockquote>\n");
+    fails += md("a new bullet starts a new list", "- foo\n- bar\n+ baz",
+                "<ul>\n<li>foo</li>\n<li>bar</li>\n</ul>\n<ul>\n<li>baz</li>\n</ul>\n");
+    fails += md("ordered lists and start", "1. foo\n2. bar\n3) baz",
+                "<ol>\n<li>foo</li>\n<li>bar</li>\n</ol>\n<ol start=\"3\">\n<li>baz</li>\n</ol>\n");
+    fails += md("loose list", "- foo\n\n- bar\n\n\n- baz",
+                "<ul>\n<li>\n<p>foo</p>\n</li>\n<li>\n<p>bar</p>\n</li>\n<li>\n<p>baz</p>\n</li>\n</ul>\n");
+    fails += md("nested lists", "- a\n  - b\n    - c",
+                "<ul>\n<li>a\n<ul>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n");
+    fails += md("two paragraphs in an item", "- a\n\n  b", "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ul>\n");
+    fails += md("code in a tight item", "- a\n  ```\n  b\n  ```",
+                "<ul>\n<li>a\n<pre><code>b\n</code></pre>\n</li>\n</ul>\n");
+    fails += md("a list interrupts a paragraph", "a\n- b", "<p>a</p>\n<ul>\n<li>b</li>\n</ul>\n");
+    fails += md("14. does not interrupt", "The number of windows in my house is\n14.  The number of doors is 6.",
+                "<p>The number of windows in my house is\n14.  The number of doors is 6.</p>\n");
+    return fails;
+}
+
+function code_spans_and_emphasis() -> int {
+    int fails = 0;
+    fails += md("code span", "`foo`", "<p><code>foo</code></p>\n");
+    fails += md("code span, double backticks", "`` foo ` bar ``", "<p><code>foo ` bar</code></p>\n");
+    fails += md("code span keeps backticks", "` `` `", "<p><code>``</code></p>\n");
+    fails += md("unmatched backtick", "`foo", "<p>`foo</p>\n");
+    fails += md("em", "*foo bar*", "<p><em>foo bar</em></p>\n");
+    fails += md("not left-flanking", "a * foo bar*", "<p>a * foo bar*</p>\n");
+    fails += md("intraword *", "foo*bar*", "<p>foo<em>bar</em></p>\n");
+    fails += md("intraword _ is literal", "foo_bar_", "<p>foo_bar_</p>\n");
+    fails += md("_ around an intraword _", "_foo_bar_", "<p><em>foo_bar</em></p>\n");
+    fails += md("strong", "**foo bar**", "<p><strong>foo bar</strong></p>\n");
+    fails += md("strong inside em", "***strong emph***", "<p><em><strong>strong emph</strong></em></p>\n");
+    fails += md("strong nested in em", "*foo**bar**baz*", "<p><em>foo<strong>bar</strong>baz</em></p>\n");
+    fails += md("rule of three", "*foo**bar*", "<p><em>foo**bar</em></p>\n");
+    fails += md("triple run inside a word", "foo***bar***baz", "<p>foo<em><strong>bar</strong></em>baz</p>\n");
+    fails += md("strikethrough", "~~Hi~~ Hello", "<p><del>Hi</del> Hello</p>\n");
+    return fails;
+}
+
+function links_and_images() -> int {
+    int fails = 0;
+    fails += md("link with title", "[link](/uri \"title\")", "<p><a href=\"/uri\" title=\"title\">link</a></p>\n");
+    fails += md("bracketed destination", "[link](</my uri>)", "<p><a href=\"/my%20uri\">link</a></p>\n");
+    fails += md("balanced parens", "[link](foo(and(bar)))", "<p><a href=\"foo(and(bar))\">link</a></p>\n");
+    fails += md("inline content in a link", "[link *foo **bar** `#`*](/uri)",
+                "<p><a href=\"/uri\">link <em>foo <strong>bar</strong> <code>#</code></em></a></p>\n");
+    fails += md("no destination is text", "[link] here", "<p>[link] here</p>\n");
+    fails += md("image", "![foo](/url \"title\")", "<p><img src=\"/url\" alt=\"foo\" title=\"title\" /></p>\n");
+    fails += md("image alt is plain text", "![foo *bar*](train.jpg)", "<p><img src=\"train.jpg\" alt=\"foo bar\" /></p>\n");
+    fails += md("URI autolink", "<http://foo.bar.baz>", "<p><a href=\"http://foo.bar.baz\">http://foo.bar.baz</a></p>\n");
+    fails += md("email autolink", "<foo@bar.example.com>",
+                "<p><a href=\"mailto:foo@bar.example.com\">foo@bar.example.com</a></p>\n");
+    fails += md("script URL refused", "[x](javascript:alert(1))", "<p><a href=\"\">x</a></p>\n");
+    return fails;
+}
+
+function text() -> int {
+    int fails = 0;
+    fails += md("escaped emphasis", "\\*not emphasized*", "<p>*not emphasized*</p>\n");
+    fails += md("escaped backslash", "\\\\*emphasis*", "<p>\\<em>emphasis</em></p>\n");
+    fails += md("raw HTML is text", "<div>x</div>", "<p>&lt;div&gt;x&lt;/div&gt;</p>\n");
+    fails += md("special characters", "a < b & \"c\"", "<p>a &lt; b &amp; &quot;c&quot;</p>\n");
+    fails += md("character references kept", "&copy; &#169; &#xA9;", "<p>&copy; &#169; &#xA9;</p>\n");
+    fails += md("a bare & is escaped", "AT&T", "<p>AT&amp;T</p>\n");
+    return fails;
+}
+
+function tables() -> int {
+    int fails = 0;
+    fails += md("table with alignment", "| a | b |\n|:-|-:|\n| 1 | 2 |",
+                "<table>\n<thead>\n<tr>\n<th class=\"align-left\">a</th>\n<th class=\"align-right\">b</th>\n</tr>\n</thead>\n"
+                "<tbody>\n<tr>\n<td class=\"align-left\">1</td>\n<td class=\"align-right\">2</td>\n</tr>\n</tbody>\n</table>\n");
+    fails += md("escaped pipe, short row", "| a \\| b | c |\n|---|:-:|\n| x |",
+                "<table>\n<thead>\n<tr>\n<th>a | b</th>\n<th class=\"align-center\">c</th>\n</tr>\n</thead>\n"
+                "<tbody>\n<tr>\n<td>x</td>\n<td class=\"align-center\"></td>\n</tr>\n</tbody>\n</table>\n");
+    fails += md("no delimiter row, no table", "| a | b |\n| 1 | 2 |", "<p>| a | b |\n| 1 | 2 |</p>\n");
+    return fails;
+}
+
+function main() -> int {
+    return headings() + leaf_blocks() + containers() + code_spans_and_emphasis() + links_and_images() +
+           text() + tables();
+}

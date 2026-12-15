@@ -1,0 +1,1130 @@
+// markdown.phorm -- Markdown to HTML.
+//
+// markdown_to_html(text) translates Markdown into HTML, following CommonMark's rules and its
+// reference renderer's output, with GitHub's tables and strikethrough. It covers:
+//
+//   blocks:  ATX and setext headings, paragraphs, thematic breaks, fenced and indented code,
+//            block quotes, bullet and ordered lists (nested, tight and loose), tables
+//   inline:  code spans, emphasis and strong emphasis, strikethrough (~~), links and images
+//            ([text](url "title")), autolinks (<https://...>, <name@host>), backslash escapes,
+//            hard and soft line breaks, entity and numeric character references
+//
+// The HTML is plain and unstyled: everything about how it looks belongs to the page's CSS. Where
+// the Markdown carries a choice the CSS needs, it becomes a class name: a fenced code block's
+// language (`<code class="language-phorm">`) and a table column's alignment (`class="align-left"`,
+// `"align-center"`, `"align-right"`).
+//
+// Not covered: reference-style links ([text][label] with a definition elsewhere) and raw HTML,
+// which is escaped and shows as text. A tab counts as spaces to the next multiple of four in a
+// line's indentation; elsewhere it is kept.
+
+import array;
+import html;
+import parsing;
+import string;
+import umap;
+
+export struct MarkdownOptions {
+    bool heading_ids;   // give each heading an id made from its text, for links to it
+};
+
+export function MarkdownOptions() -> MarkdownOptions {
+    MarkdownOptions o;
+    return o;
+}
+
+struct _Md {
+    MarkdownOptions opts;
+    umap<string, int> ids;   // heading ids given so far, for making each one unique
+};
+
+struct _Block {
+    bool is_para;
+    string html;          // the block, as it renders on its own
+    string inline_html;   // a paragraph's content, for a tight list item
+};
+
+export function markdown_to_html(string_view text) -> string {
+    return markdown_to_html(text, MarkdownOptions());
+}
+
+export function markdown_to_html(string_view text, MarkdownOptions opts) -> string {
+    _Md md;
+    md.opts = opts;
+    const string norm = _normalize(text);
+    const string_view[] lines = _split_lines(norm);
+    const _Block[] blocks = _blocks(&md, lines);
+    string out;
+    for 0..len(blocks) : i { out << blocks[i].html; }
+    return out;
+}
+
+// =============================================================================
+// Character classes
+// =============================================================================
+
+function _in(const char* set, char c) -> bool {
+    size_t i = 0;
+    while (set[i] != 0) {
+        if (set[i] == c) { return true; }
+        ++i;
+    }
+    return false;
+}
+
+// ASCII punctuation, as CommonMark's escapes and flanking rules define it. Whitespace, digits
+// and letters are the parsing module's classes.
+function _is_punct(char c) -> bool { return _in("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", c); }
+
+// =============================================================================
+// Lines
+// =============================================================================
+
+// Line endings made '\n', and tabs in a line's leading whitespace made spaces to the next
+// multiple of four, so indentation is counted in columns from here on.
+function _normalize(string_view src) -> string {
+    string out;
+    size_t col = 0;
+    bool leading = true;
+    size_t i = 0;
+    while (i < len(src)) {
+        const char c = src[i];
+        if (c == '\r') {
+            out << '\n';
+            if (i + 1 < len(src) && src[i + 1] == '\n') { ++i; }
+            col = 0;
+            leading = true;
+        } else if (c == '\n') {
+            out << '\n';
+            col = 0;
+            leading = true;
+        } else if (c == '\t' && leading) {
+            const size_t n = 4 - col % 4;
+            for 0..n : _ { out << ' '; }
+            col += n;
+        } else {
+            if (c != ' ') { leading = false; }
+            out << c;
+            ++col;
+        }
+        ++i;
+    }
+    return out;
+}
+
+function _split_lines(string_view s) -> string_view[] {
+    string_view[] lines;
+    size_t start = 0;
+    for 0..len(s) : i {
+        if (s[i] == '\n') {
+            push(lines, subview(s, start, i - start));
+            start = i + 1;
+        }
+    }
+    if (start < len(s)) { push(lines, subview(s, start)); }
+    return lines;
+}
+
+function _rest(string_view s, size_t k) -> string_view {
+    if (k >= len(s)) { return string_view(); }
+    return subview(s, k);
+}
+
+function _indent(string_view s) -> size_t {
+    size_t n = 0;
+    while (n < len(s) && s[n] == ' ') { ++n; }
+    return n;
+}
+
+function _is_blank(string_view s) -> bool {
+    for 0..len(s) : i {
+        if (!is_ws(s[i])) { return false; }
+    }
+    return true;
+}
+
+// At most `n` leading spaces removed.
+function _strip_upto(string_view s, size_t n) -> string_view {
+    size_t k = 0;
+    while (k < n && k < len(s) && s[k] == ' ') { ++k; }
+    return _rest(s, k);
+}
+
+// =============================================================================
+// Block starts
+// =============================================================================
+
+// `t` is a line with its indentation (at most three spaces) removed.
+
+function _atx(string_view t, int* level, string_view* content) -> bool {
+    size_t n = 0;
+    while (n < len(t) && t[n] == '#') { ++n; }
+    if (n == 0 || n > 6) { return false; }
+    if (n < len(t) && t[n] != ' ') { return false; }
+    string_view c = trim(_rest(t, n));
+    // A closing run of '#' goes, when a space (or nothing) precedes it.
+    size_t e = len(c);
+    while (e > 0 && c[e - 1] == '#') { --e; }
+    if (e < len(c) && (e == 0 || c[e - 1] == ' ')) { c = trim(subview(c, 0, e)); }
+    *level = int(n);
+    *content = c;
+    return true;
+}
+
+function _thematic_break(string_view t) -> bool {
+    if (len(t) == 0 || !_in("-*_", t[0])) { return false; }
+    const char ch = t[0];
+    size_t count = 0;
+    for 0..len(t) : i {
+        if (t[i] == ch) { ++count; }
+        else if (t[i] != ' ') { return false; }
+    }
+    return count >= 3;
+}
+
+function _fence_open(string_view t, char* ch, size_t* n, string_view* info) -> bool {
+    if (len(t) < 3 || !_in("`~", t[0])) { return false; }
+    const char c = t[0];
+    size_t k = 0;
+    while (k < len(t) && t[k] == c) { ++k; }
+    if (k < 3) { return false; }
+    const string_view rest = trim(_rest(t, k));
+    // A backtick fence's info string has no backtick: it would read as a code span.
+    if (c == '`' && find(rest, '`') != NPOS) { return false; }
+    *ch = c;
+    *n = k;
+    *info = rest;
+    return true;
+}
+
+function _fence_close(string_view line, char ch, size_t n) -> bool {
+    const size_t ind = _indent(line);
+    if (ind >= 4) { return false; }
+    const string_view t = _rest(line, ind);
+    size_t k = 0;
+    while (k < len(t) && t[k] == ch) { ++k; }
+    return k >= n && _is_blank(_rest(t, k));
+}
+
+struct _Marker {
+    bool ordered;
+    char ch;          // '-', '+' or '*'; '.' or ')' for an ordered list
+    int start;        // an ordered list's first number
+    size_t content;   // the column the item's content starts at
+    bool empty;       // nothing follows the marker on its line
+};
+
+// A list item's marker at the start of `line` (indented at most three spaces).
+function _list_marker(string_view line, _Marker* m) -> bool {
+    const size_t ind = _indent(line);
+    if (ind >= 4) { return false; }
+    const string_view t = _rest(line, ind);
+    if (len(t) == 0) { return false; }
+    size_t width = 0;
+    if (_in("-+*", t[0])) {
+        m.ordered = false;
+        m.ch = t[0];
+        width = 1;
+    } else {
+        size_t d = 0;
+        int value = 0;
+        while (d < len(t) && d < 9 && is_digit(t[d])) {
+            value = value * 10 + int(t[d] - '0');
+            ++d;
+        }
+        if (d == 0 || d >= len(t) || !_in(".)", t[d])) { return false; }
+        m.ordered = true;
+        m.ch = t[d];
+        m.start = value;
+        width = d + 1;
+    }
+    if (width < len(t) && t[width] != ' ') { return false; }
+    const size_t after = ind + width;
+    const string_view rest = _rest(t, width);
+    m.empty = _is_blank(rest);
+    const size_t spaces = _indent(rest);
+    // One to four spaces open the content; five or more mean the content is indented code.
+    m.content = (m.empty || spaces > 4) ? after + 1 : after + spaces;
+    return true;
+}
+
+// Whether `line` starts a block that ends a paragraph above it.
+function _interrupts(string_view line) -> bool {
+    const size_t ind = _indent(line);
+    if (ind >= 4) { return false; }
+    const string_view t = _rest(line, ind);
+    int level = 0;
+    string_view content;
+    char ch = 0;
+    size_t n = 0;
+    string_view info;
+    if (_atx(t, &level, &content) || _thematic_break(t) || _fence_open(t, &ch, &n, &info)) { return true; }
+    if (len(t) > 0 && t[0] == '>') { return true; }
+    _Marker m;
+    // An empty item, or an ordered one not starting at 1, does not interrupt a paragraph.
+    return _list_marker(line, &m) && !m.empty && (!m.ordered || m.start == 1);
+}
+
+// =============================================================================
+// Blocks
+// =============================================================================
+
+function _push(_Block[]* out, string html) -> void {
+    _Block b;
+    b.html = html;
+    push(out, b);
+}
+
+function _blocks(_Md* md, const string_view[] lines) -> _Block[] {
+    _Block[] out;
+    const size_t n = len(lines);
+    size_t i = 0;
+    while (i < n) {
+        const string_view line = lines[i];
+        if (_is_blank(line)) {
+            ++i;
+            continue;
+        }
+        const size_t ind = _indent(line);
+        if (ind >= 4) {
+            i = _indented_code(&out, lines, i);
+            continue;
+        }
+        const string_view t = _rest(line, ind);
+        int level = 0;
+        string_view content;
+        char fch = 0;
+        size_t flen = 0;
+        string_view info;
+        _Marker m;
+        if (_fence_open(t, &fch, &flen, &info)) {
+            i = _fenced_code(&out, lines, i, ind, fch, flen, info);
+        } else if (_atx(t, &level, &content)) {
+            _push(&out, _heading(md, level, content));
+            ++i;
+        } else if (_thematic_break(t)) {
+            _push(&out, "<hr />\n");
+            ++i;
+        } else if (t[0] == '>') {
+            i = _blockquote(md, &out, lines, i);
+        } else if (_list_marker(line, &m)) {
+            i = _list(md, &out, lines, i, m);
+        } else if (i + 1 < n && _table_start(t, lines[i + 1])) {
+            i = _table(md, &out, lines, i);
+        } else {
+            i = _paragraph(md, &out, lines, i);
+        }
+    }
+    return out;
+}
+
+function _indented_code(_Block[]* out, const string_view[] lines, size_t i) -> size_t {
+    size_t j = i;
+    size_t last = i;
+    while (j < len(lines) && (_is_blank(lines[j]) || _indent(lines[j]) >= 4)) {
+        if (!_is_blank(lines[j])) { last = j; }
+        ++j;
+    }
+    string code;
+    for i..last + 1 : k {
+        append(&code, _strip_upto(lines[k], 4));
+        code << '\n';
+    }
+    string html = "<pre><code>";
+    html_escape_into(&html, code);
+    html << "</code></pre>\n";
+    _push(out, html);
+    return last + 1;
+}
+
+function _fenced_code(_Block[]* out, const string_view[] lines, size_t i, size_t ind, char fch,
+                      size_t flen, string_view info) -> size_t {
+    string code;
+    size_t j = i + 1;
+    while (j < len(lines) && !_fence_close(lines[j], fch, flen)) {
+        append(&code, _strip_upto(lines[j], ind));
+        code << '\n';
+        ++j;
+    }
+    string html = "<pre><code";
+    if (len(info) > 0) {
+        size_t w = 0;
+        while (w < len(info) && !is_ws(info[w])) { ++w; }
+        html << " class=\"language-";
+        html_escape_into(&html, _unescape(subview(info, 0, w)));
+        html << "\"";
+    }
+    html << ">";
+    html_escape_into(&html, code);
+    html << "</code></pre>\n";
+    _push(out, html);
+    return j < len(lines) ? j + 1 : j;
+}
+
+function _heading(_Md* md, int level, string_view content) -> string {
+    const string inner = _inline(md, content);
+    string html = "<h";
+    html << level;
+    if (md.opts.heading_ids) {
+        html << " id=\"";
+        html << _unique_id(md, _slug(inner));
+        html << "\"";
+    }
+    html << ">" << inner << "</h" << level << ">\n";
+    return html;
+}
+
+function _blockquote(_Md* md, _Block[]* out, const string_view[] lines, size_t i) -> size_t {
+    string_view[] inner;
+    size_t j = i;
+    while (j < len(lines)) {
+        const string_view lj = lines[j];
+        const size_t ij = _indent(lj);
+        if (ij < 4 && ij < len(lj) && lj[ij] == '>') {
+            string_view r = _rest(lj, ij + 1);
+            if (len(r) > 0 && r[0] == ' ') { r = _rest(r, 1); }
+            push(inner, r);
+            ++j;
+            continue;
+        }
+        // A paragraph's lazy continuation: a line that starts no block of its own.
+        const bool continues = len(inner) > 0 && !_is_blank(inner[len(inner) - 1]);
+        if (!_is_blank(lj) && continues && !_interrupts(lj)) {
+            push(inner, lj);
+            ++j;
+            continue;
+        }
+        break;
+    }
+    string html = "<blockquote>\n";
+    const _Block[] blocks = _blocks(md, inner);
+    for 0..len(blocks) : k { html << blocks[k].html; }
+    html << "</blockquote>\n";
+    _push(out, html);
+    return j;
+}
+
+// One list item's lines, its marker and indentation removed.
+struct _Item {
+    string_view[] lines;
+};
+
+function _same_list(_Marker a, _Marker b) -> bool { return a.ordered == b.ordered && a.ch == b.ch; }
+
+function _list(_Md* md, _Block[]* out, const string_view[] lines, size_t i, _Marker first) -> size_t {
+    _Item[] items;
+    bool loose = false;
+    size_t j = i;
+    while (j < len(lines)) {
+        _Marker m;
+        const string_view lj = lines[j];
+        if (_thematic_break(_rest(lj, _indent(lj))) || !_list_marker(lj, &m) || !_same_list(m, first)) { break; }
+        _Item it;
+        push(it.lines, _rest(lj, m.content));
+        ++j;
+        while (j < len(lines)) {
+            const string_view l = lines[j];
+            if (_is_blank(l)) {
+                push(it.lines, string_view());
+                ++j;
+                continue;
+            }
+            if (_indent(l) >= m.content) {
+                push(it.lines, _rest(l, m.content));
+                ++j;
+                continue;
+            }
+            // A lazy continuation of the item's last paragraph. Any list marker starts an item
+            // instead, even one that could not interrupt a paragraph elsewhere (`2.`).
+            const string_view prev = it.lines[len(it.lines) - 1];
+            _Marker other;
+            if (!_is_blank(prev) && !_interrupts(l) && !_list_marker(l, &other)) {
+                push(it.lines, l);
+                ++j;
+                continue;
+            }
+            break;
+        }
+        // Blank lines at the item's end separate it from the next item: the list is loose if
+        // another item follows them.
+        size_t keep = len(it.lines);
+        while (keep > 1 && _is_blank(it.lines[keep - 1])) { --keep; }
+        const bool trailing_blank = keep < len(it.lines);
+        _Item kept;
+        for 0..keep : k { push(kept.lines, it.lines[k]); }
+        if (_blank_between_children(kept.lines)) { loose = true; }
+        push(items, kept);
+        _Marker next;
+        if (trailing_blank && j < len(lines) && _list_marker(lines[j], &next) && _same_list(next, first)) {
+            loose = true;
+        }
+    }
+    string html;
+    if (first.ordered) {
+        html << "<ol";
+        if (first.start != 1) { html << " start=\"" << first.start << "\""; }
+        html << ">\n";
+    } else {
+        html << "<ul>\n";
+    }
+    for 0..len(items) : k { html << _list_item(md, items[k].lines, loose); }
+    html << (first.ordered ? "</ol>\n" : "</ul>\n");
+    _push(out, html);
+    return j;
+}
+
+// Whether a blank line inside the item separates two of its own blocks (not lines of a nested
+// list's item, nor lines inside a fenced code block).
+function _blank_between_children(const string_view[] lines) -> bool {
+    bool in_fence = false;
+    char fch = 0;
+    size_t flen = 0;
+    bool after_blank = false;
+    bool seen_content = false;
+    for 0..len(lines) : k {
+        const string_view l = lines[k];
+        if (in_fence) {
+            if (_fence_close(l, fch, flen)) { in_fence = false; }
+            continue;
+        }
+        if (_is_blank(l)) {
+            if (seen_content) { after_blank = true; }
+            continue;
+        }
+        if (after_blank && _indent(l) == 0) { return true; }
+        after_blank = false;
+        seen_content = true;
+        string_view info;
+        if (_fence_open(_rest(l, _indent(l)), &fch, &flen, &info)) { in_fence = true; }
+    }
+    return false;
+}
+
+function _list_item(_Md* md, const string_view[] lines, bool loose) -> string {
+    const _Block[] blocks = _blocks(md, lines);
+    string html = "<li>";
+    if (loose) {
+        if (len(blocks) > 0) { html << '\n'; }
+        for 0..len(blocks) : k { html << blocks[k].html; }
+    } else {
+        // A tight item's paragraphs are its text, without <p>.
+        for 0..len(blocks) : k {
+            if (blocks[k].is_para) {
+                html << blocks[k].inline_html;
+                if (k + 1 < len(blocks)) { html << '\n'; }
+            } else {
+                if (k == 0) { html << '\n'; }
+                html << blocks[k].html;
+            }
+        }
+    }
+    html << "</li>\n";
+    return html;
+}
+
+function _paragraph(_Md* md, _Block[]* out, const string_view[] lines, size_t i) -> size_t {
+    string text;
+    size_t j = i;
+    while (j < len(lines)) {
+        const string_view l = lines[j];
+        if (_is_blank(l)) { break; }
+        // A setext underline turns the paragraph above it into a heading.
+        if (j > i && _indent(l) < 4) {
+            const int level = _setext_level(trim(l));
+            if (level > 0) {
+                _push(out, _heading(md, level, trim(text)));
+                return j + 1;
+            }
+        }
+        if (j > i && _interrupts(l)) { break; }
+        if (j > i) { text << '\n'; }
+        append(&text, _rest(l, _indent(l)));
+        ++j;
+    }
+    const string inner = _inline(md, trim(text));
+    _Block b;
+    b.is_para = true;
+    b.inline_html = inner;
+    b.html << "<p>" << inner << "</p>\n";
+    push(out, b);
+    return j;
+}
+
+function _setext_level(string_view t) -> int {
+    if (len(t) == 0 || !_in("=-", t[0])) { return 0; }
+    for 0..len(t) : k {
+        if (t[k] != t[0]) { return 0; }
+    }
+    return t[0] == '=' ? 1 : 2;
+}
+
+// =============================================================================
+// Tables
+// =============================================================================
+
+// A table's alignment per column: 0 none, 1 left, 2 center, 3 right.
+function _align_class(int a) -> const char* {
+    switch (a) {
+        case 1: return " class=\"align-left\"";
+        case 2: return " class=\"align-center\"";
+        case 3: return " class=\"align-right\"";
+        default: return "";
+    }
+}
+
+// A row's cells: the outer pipes dropped, split at each unescaped '|', each cell trimmed.
+function _cells(string_view row) -> string_view[] {
+    string_view r = trim(row);
+    if (len(r) > 0 && r[0] == '|') { r = _rest(r, 1); }
+    if (len(r) > 0 && r[len(r) - 1] == '|' && (len(r) < 2 || r[len(r) - 2] != '\\')) {
+        r = subview(r, 0, len(r) - 1);
+    }
+    string_view[] cells;
+    size_t start = 0;
+    size_t k = 0;
+    while (k < len(r)) {
+        if (r[k] == '\\' && k + 1 < len(r)) {
+            k += 2;
+            continue;
+        }
+        if (r[k] == '|') {
+            push(cells, trim(subview(r, start, k - start)));
+            start = k + 1;
+        }
+        ++k;
+    }
+    push(cells, trim(_rest(r, start)));
+    return cells;
+}
+
+// The delimiter row under a table's header: each cell dashes, with a colon at either end for
+// alignment.
+function _delimiter_row(string_view line, int[]* aligns) -> bool {
+    if (_indent(line) >= 4 || find(line, '|') == NPOS && find(line, '-') == NPOS) { return false; }
+    const string_view[] cells = _cells(line);
+    for 0..len(cells) : k {
+        const string_view c = cells[k];
+        if (len(c) == 0) { return false; }
+        const bool left = c[0] == ':';
+        const bool right = c[len(c) - 1] == ':';
+        const size_t a = left ? 1 : 0;
+        const size_t b = right ? len(c) - 1 : len(c);
+        if (b <= a) { return false; }
+        for a..b : x {
+            if (c[x] != '-') { return false; }
+        }
+        push(aligns, left && right ? 2 : (right ? 3 : (left ? 1 : 0)));
+    }
+    return true;
+}
+
+function _table_start(string_view header, string_view next) -> bool {
+    if (find(header, '|') == NPOS) { return false; }
+    int[] aligns;
+    return _delimiter_row(next, &aligns) && len(_cells(header)) == len(aligns);
+}
+
+function _table_row(_Md* md, string* html, string_view row, const int[] aligns, const char* tag) -> void {
+    const string_view[] cells = _cells(row);
+    html << "<tr>\n";
+    for 0..len(aligns) : k {
+        html << "<" << tag << _align_class(aligns[k]) << ">";
+        if (k < len(cells)) { html << _inline(md, _unescape_pipes(cells[k])); }
+        html << "</" << tag << ">\n";
+    }
+    html << "</tr>\n";
+}
+
+// `\|` in a cell is a literal pipe.
+function _unescape_pipes(string_view s) -> string {
+    string out;
+    size_t k = 0;
+    while (k < len(s)) {
+        if (s[k] == '\\' && k + 1 < len(s) && s[k + 1] == '|') {
+            out << '|';
+            k += 2;
+            continue;
+        }
+        out << s[k];
+        ++k;
+    }
+    return out;
+}
+
+function _table(_Md* md, _Block[]* out, const string_view[] lines, size_t i) -> size_t {
+    int[] aligns;
+    _delimiter_row(lines[i + 1], &aligns);
+    string html = "<table>\n<thead>\n";
+    _table_row(md, &html, lines[i], aligns, "th");
+    html << "</thead>\n";
+    size_t j = i + 2;
+    bool body = false;
+    while (j < len(lines) && !_is_blank(lines[j]) && !_interrupts(lines[j])) {
+        if (!body) {
+            html << "<tbody>\n";
+            body = true;
+        }
+        _table_row(md, &html, lines[j], aligns, "td");
+        ++j;
+    }
+    if (body) { html << "</tbody>\n"; }
+    html << "</table>\n";
+    _push(out, html);
+    return j;
+}
+
+// =============================================================================
+// Inline content
+// =============================================================================
+
+// A run of emphasis delimiters (`*`, `_`, `~`) waiting to be matched, or a piece of finished
+// HTML between them.
+struct _Node {
+    bool is_delim;
+    string html;          // the finished HTML of a text piece
+    char ch;
+    size_t count;         // delimiters of the run not yet used by a match
+    size_t orig;          // the run's length as written
+    bool can_open;
+    bool can_close;
+    string open_tags;     // tags this run opens, written after its unused delimiters
+    string close_tags;    // tags this run closes, written before its unused delimiters
+};
+
+function _flush(_Node[]* nodes, string* text) -> void {
+    if (len(*text) == 0) { return; }
+    _Node n;
+    n.html = *text;
+    push(nodes, n);
+    clear(text);
+}
+
+function _inline(_Md* md, string_view s) -> string {
+    _Node[] nodes;
+    string text;
+    size_t i = 0;
+    while (i < len(s)) {
+        const char c = s[i];
+        if (c == '\\' && i + 1 < len(s) && (s[i + 1] == '\n' || _is_punct(s[i + 1]))) {
+            if (s[i + 1] == '\n') {
+                text << "<br />\n";
+                i = _skip_spaces(s, i + 2);
+            } else {
+                html_escape_into(&text, subview(s, i + 1, 1));
+                i += 2;
+            }
+            continue;
+        }
+        if (c == '`') {
+            i = _code_span(&text, s, i);
+            continue;
+        }
+        if (c == '!' && i + 1 < len(s) && s[i + 1] == '[') {
+            const size_t end = _link(md, &text, s, i + 1, true);
+            if (end > 0) {
+                i = end;
+                continue;
+            }
+        }
+        if (c == '[') {
+            const size_t end = _link(md, &text, s, i, false);
+            if (end > 0) {
+                i = end;
+                continue;
+            }
+        }
+        if (c == '<') {
+            const size_t end = _autolink(&text, s, i);
+            if (end > 0) {
+                i = end;
+                continue;
+            }
+        }
+        if (c == '&') {
+            const size_t end = _entity(s, i);
+            if (end > 0) {
+                append(&text, subview(s, i, end - i));
+                i = end;
+                continue;
+            }
+        }
+        if (_in("*_~", c)) {
+            i = _delimiter_run(&nodes, &text, s, i);
+            continue;
+        }
+        if (c == '\n') {
+            // Two or more spaces before a line end make a hard break; fewer, a soft one.
+            size_t spaces = 0;
+            while (spaces < len(text) && text[len(text) - 1 - spaces] == ' ') { ++spaces; }
+            set_len(&text, len(text) - spaces);
+            text << (spaces >= 2 ? "<br />\n" : "\n");
+            i = _skip_spaces(s, i + 1);
+            continue;
+        }
+        html_escape_into(&text, subview(s, i, 1));
+        ++i;
+    }
+    _flush(&nodes, &text);
+    _match_emphasis(&nodes);
+    string out;
+    for 0..len(nodes) : k {
+        const _Node n = nodes[k];
+        if (!n.is_delim) {
+            out << n.html;
+            continue;
+        }
+        out << n.close_tags;
+        for 0..n.count : _ { out << n.ch; }
+        out << n.open_tags;
+    }
+    return out;
+}
+
+function _skip_spaces(string_view s, size_t i) -> size_t {
+    size_t k = i;
+    while (k < len(s) && s[k] == ' ') { ++k; }
+    return k;
+}
+
+// A code span: a run of backticks, its content, and a run of exactly as many. Without the
+// closing run the backticks are literal.
+function _code_span(string* text, string_view s, size_t i) -> size_t {
+    size_t n = 0;
+    while (i + n < len(s) && s[i + n] == '`') { ++n; }
+    size_t k = i + n;
+    while (k < len(s)) {
+        if (s[k] != '`') {
+            ++k;
+            continue;
+        }
+        size_t m = 0;
+        while (k + m < len(s) && s[k + m] == '`') { ++m; }
+        if (m == n) {
+            string code;
+            for i + n..k : x { code << (s[x] == '\n' ? ' ' : s[x]); }
+            // One space at each end goes, when both are there and the content is not all spaces.
+            if (len(code) >= 2 && code[0] == ' ' && code[len(code) - 1] == ' ' && !_is_blank(code)) {
+                code = substr(code, 1, len(code) - 2);
+            }
+            text << "<code>";
+            html_escape_into(text, code);
+            text << "</code>";
+            return k + m;
+        }
+        k += m;
+    }
+    for 0..n : _ { text << '`'; }
+    return i + n;
+}
+
+// An emphasis delimiter run, with whether it can open or close emphasis (CommonMark's
+// left- and right-flanking rules).
+function _delimiter_run(_Node[]* nodes, string* text, string_view s, size_t i) -> size_t {
+    const char c = s[i];
+    size_t n = 0;
+    while (i + n < len(s) && s[i + n] == c) { ++n; }
+    const char before = i > 0 ? s[i - 1] : ' ';
+    const char after = i + n < len(s) ? s[i + n] : ' ';
+    const bool left = !is_ws(after) && (!_is_punct(after) || is_ws(before) || _is_punct(before));
+    const bool right = !is_ws(before) && (!_is_punct(before) || is_ws(after) || _is_punct(after));
+    _flush(nodes, text);
+    _Node d;
+    d.is_delim = true;
+    d.ch = c;
+    d.count = n;
+    d.orig = n;
+    if (c == '_') {
+        d.can_open = left && (!right || _is_punct(before));
+        d.can_close = right && (!left || _is_punct(after));
+    } else {
+        d.can_open = left;
+        d.can_close = right;
+    }
+    push(nodes, d);
+    return i + n;
+}
+
+// CommonMark's emphasis matching: each closing run, left to right, takes the nearest opening
+// run of the same character that it may pair with.
+function _match_emphasis(_Node[]* nodes) -> void {
+    size_t c = 0;
+    while (c < len(*nodes)) {
+        _Node* closer = &(*nodes)[c];
+        if (!closer.is_delim || !closer.can_close || closer.count == 0) {
+            ++c;
+            continue;
+        }
+        size_t o = c;
+        bool found = false;
+        while (o > 0) {
+            --o;
+            _Node* opener = &(*nodes)[o];
+            if (!opener.is_delim || opener.ch != closer.ch || !opener.can_open || opener.count == 0) { continue; }
+            // Strikethrough pairs two tildes with two.
+            if (closer.ch == '~' && (opener.count != 2 || closer.count != 2)) { continue; }
+            // The rule of three: a run that can both open and close pairs only when the two
+            // lengths are not together a multiple of three, unless both are.
+            const bool both = opener.can_close || closer.can_open;
+            if (both && (opener.orig + closer.orig) % 3 == 0 && (opener.orig % 3 != 0 || closer.orig % 3 != 0)) {
+                continue;
+            }
+            found = true;
+            break;
+        }
+        if (!found) {
+            ++c;
+            continue;
+        }
+        _Node* opener = &(*nodes)[o];
+        const size_t use = (closer.count >= 2 && opener.count >= 2) ? 2 : 1;
+        const char* tag = closer.ch == '~' ? "del" : (use == 2 ? "strong" : "em");
+        string open = "<";
+        open << tag << ">" << opener.open_tags;
+        opener.open_tags = open;
+        closer.close_tags << "</" << tag << ">";
+        opener.count -= use;
+        closer.count -= use;
+        // Delimiters between the pair can no longer match anything.
+        for o + 1..c : k {
+            _Node* mid = &(*nodes)[k];
+            if (mid.is_delim) {
+                mid.can_open = false;
+                mid.can_close = false;
+            }
+        }
+    }
+}
+
+// A link `[text](dest "title")`, or an image `![alt](src "title")` (`i` at its '['). Returns
+// the index after it, or 0 when there is none here.
+function _link(_Md* md, string* text, string_view s, size_t i, bool image) -> size_t {
+    const size_t close = _bracket_end(s, i);
+    if (close == 0 || close + 1 >= len(s) || s[close + 1] != '(') { return 0; }
+    size_t k = _skip_ws(s, close + 2);
+    string dest;
+    if (k < len(s) && s[k] == '<') {
+        size_t e = k + 1;
+        while (e < len(s) && s[e] != '>' && s[e] != '\n' && s[e] != '<') {
+            if (s[e] == '\\' && e + 1 < len(s)) { ++e; }
+            ++e;
+        }
+        if (e >= len(s) || s[e] != '>') { return 0; }
+        dest = _unescape(subview(s, k + 1, e - k - 1));
+        k = e + 1;
+    } else {
+        size_t e = k;
+        int depth = 0;
+        while (e < len(s) && !is_ws(s[e]) && s[e] > 31) {
+            if (s[e] == '\\' && e + 1 < len(s)) {
+                e += 2;
+                continue;
+            }
+            if (s[e] == '(') { ++depth; }
+            if (s[e] == ')') {
+                if (depth == 0) { break; }
+                --depth;
+            }
+            ++e;
+        }
+        dest = _unescape(subview(s, k, e - k));
+        k = e;
+    }
+    k = _skip_ws(s, k);
+    string title;
+    bool has_title = false;
+    if (k < len(s) && _in("\"'(", s[k])) {
+        const char q = s[k] == '(' ? ')' : s[k];
+        size_t e = k + 1;
+        while (e < len(s) && s[e] != q) {
+            if (s[e] == '\\' && e + 1 < len(s)) { ++e; }
+            ++e;
+        }
+        if (e >= len(s)) { return 0; }
+        title = _unescape(subview(s, k + 1, e - k - 1));
+        has_title = true;
+        k = _skip_ws(s, e + 1);
+    }
+    if (k >= len(s) || s[k] != ')') { return 0; }
+    const string inner = _inline(md, subview(s, i + 1, close - i - 1));
+    if (image) {
+        text << "<img src=\"";
+        _url_attr(text, dest);
+        text << "\" alt=\"" << _strip_tags(inner) << "\"";
+    } else {
+        text << "<a href=\"";
+        _url_attr(text, dest);
+        text << "\"";
+    }
+    if (has_title) {
+        text << " title=\"";
+        html_escape_into(text, title);
+        text << "\"";
+    }
+    if (image) {
+        text << " />";
+    } else {
+        text << ">" << inner << "</a>";
+    }
+    return k + 1;
+}
+
+// The ']' matching the '[' at `i`, past escapes and code spans; 0 when there is none.
+function _bracket_end(string_view s, size_t i) -> size_t {
+    int depth = 0;
+    size_t k = i;
+    while (k < len(s)) {
+        const char c = s[k];
+        if (c == '\\' && k + 1 < len(s)) {
+            k += 2;
+            continue;
+        }
+        if (c == '`') {
+            string scratch;
+            const size_t after = _code_span(&scratch, s, k);
+            k = after;
+            continue;
+        }
+        if (c == '[') { ++depth; }
+        if (c == ']') {
+            --depth;
+            if (depth == 0) { return k; }
+        }
+        ++k;
+    }
+    return 0;
+}
+
+// Spaces and at most one line end.
+function _skip_ws(string_view s, size_t i) -> size_t {
+    size_t k = _skip_spaces(s, i);
+    if (k < len(s) && s[k] == '\n') { k = _skip_spaces(s, k + 1); }
+    return k;
+}
+
+// Backslash escapes resolved: `\` before punctuation is dropped.
+function _unescape(string_view s) -> string {
+    string out;
+    size_t k = 0;
+    while (k < len(s)) {
+        if (s[k] == '\\' && k + 1 < len(s) && _is_punct(s[k + 1])) { ++k; }
+        out << s[k];
+        ++k;
+    }
+    return out;
+}
+
+// A URL as an attribute value: characters a URL may hold as they are (with & escaped for
+// HTML), everything else percent-encoded byte by byte. A script URL is refused.
+function _url_attr(string* out, string_view url) -> void {
+    const string lower = to_lower(url);
+    if (starts_with(lower, "javascript:") || starts_with(lower, "vbscript:") ||
+        (starts_with(lower, "data:") && !starts_with(lower, "data:image/"))) {
+        return;
+    }
+    for 0..len(url) : k {
+        const char c = url[k];
+        if (c == '&') {
+            out << "&amp;";
+        } else if (is_alnum(c) || _in("-._~!$'()*+,;=:/?#@%", c)) {
+            out << c;
+        } else {
+            out << '%' << _hex_digit(u8(c) >> 4) << _hex_digit(u8(c) & 15);
+        }
+    }
+}
+
+function _hex_digit(u8 v) -> char { return "0123456789ABCDEF"[v]; }
+
+function _strip_tags(string_view html) -> string {
+    string out;
+    bool in_tag = false;
+    for 0..len(html) : k {
+        const char c = html[k];
+        if (c == '<') { in_tag = true; }
+        else if (c == '>' && in_tag) { in_tag = false; }
+        else if (!in_tag) { out << c; }
+    }
+    return out;
+}
+
+// An autolink `<scheme:...>` or `<name@host>` at `i`; returns the index after it, or 0.
+function _autolink(string* text, string_view s, size_t i) -> size_t {
+    size_t e = i + 1;
+    while (e < len(s) && s[e] != '>' && s[e] != '<' && !is_ws(s[e])) { ++e; }
+    if (e >= len(s) || s[e] != '>' || e == i + 1) { return 0; }
+    const string_view body = subview(s, i + 1, e - i - 1);
+    // A scheme: a letter, then 1 to 31 letters, digits, '+', '.' or '-', then ':'.
+    size_t c = 0;
+    while (c < len(body) && (is_alnum(body[c]) || _in("+.-", body[c]))) { ++c; }
+    const bool uri = c >= 2 && c <= 32 && is_alpha(body[0]) && c < len(body) && body[c] == ':';
+    const size_t at = find(body, '@');
+    const bool email = !uri && at != NPOS && at > 0 && at + 1 < len(body) && find(body, ':') == NPOS;
+    if (!uri && !email) { return 0; }
+    text << "<a href=\"";
+    if (email) { text << "mailto:"; }
+    _url_attr(text, body);
+    text << "\">";
+    html_escape_into(text, body);
+    text << "</a>";
+    return e + 1;
+}
+
+// A character reference at `i` (`&name;`, `&#123;`, `&#x1F;`), kept as written for the
+// browser to read; returns the index after it, or 0.
+function _entity(string_view s, size_t i) -> size_t {
+    size_t k = i + 1;
+    if (k < len(s) && s[k] == '#') {
+        ++k;
+        const bool hex = k < len(s) && (s[k] == 'x' || s[k] == 'X');
+        if (hex) { ++k; }
+        const size_t start = k;
+        while (k < len(s) && k - start < 7 && (hex ? _in("0123456789abcdefABCDEF", s[k]) : is_digit(s[k]))) { ++k; }
+        if (k == start || k >= len(s) || s[k] != ';') { return 0; }
+        return k + 1;
+    }
+    const size_t start = k;
+    while (k < len(s) && k - start < 32 && is_alnum(s[k])) { ++k; }
+    if (k == start || !is_alpha(s[start]) || k >= len(s) || s[k] != ';') { return 0; }
+    return k + 1;
+}
+
+// =============================================================================
+// Heading ids
+// =============================================================================
+
+// A heading's text as an id: letters and digits lowercased, spaces and hyphens as '-',
+// character references and other punctuation dropped.
+function _slug(string_view html) -> string {
+    const string text = _strip_tags(html);
+    string out;
+    size_t k = 0;
+    while (k < len(text)) {
+        const char c = text[k];
+        if (c == '&') {
+            while (k < len(text) && text[k] != ';') { ++k; }
+        } else if (is_alnum(c)) {
+            out << ((c >= 'A' && c <= 'Z') ? char(c + 32) : c);
+        } else if ((c == ' ' || c == '-') && len(out) > 0 && out[len(out) - 1] != '-') {
+            out << '-';
+        } else if (u8(c) >= 128) {
+            out << c;
+        }
+        ++k;
+    }
+    while (len(out) > 0 && out[len(out) - 1] == '-') { set_len(&out, len(out) - 1); }
+    return len(out) > 0 ? out : string("section");
+}
+
+// `slug`, or `slug-1`, `slug-2`, ... when an earlier heading has it.
+function _unique_id(_Md* md, string slug) -> string {
+    const int* seen = lookup(md.ids, slug);
+    if (seen ==@ null) {
+        set(md.ids, slug, 0);
+        return slug;
+    }
+    const int next = *seen + 1;
+    set(md.ids, slug, next);
+    string id = slug;
+    id << '-' << next;
+    return id;
+}

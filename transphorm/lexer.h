@@ -220,6 +220,10 @@ private:
     // One escape, at the character after its backslash: its bytes appended to `out`.
     // `inString` picks the literal kind the errors name.
     void readEscape(std::string& out, bool inString);
+    // After an error inside a string or character literal: the rest of the literal skipped
+    // (to its closing `quote`; a character literal also ends at its line), so the parser's
+    // recovery resumes after it instead of lexing the literal's text as code.
+    void skipRestOfLiteral(char quote);
 
     // Sigil literal scanning. Called from tryIdentifierOrKeyword after an
     // IDENT was consumed and the next char is a master-table open-delim

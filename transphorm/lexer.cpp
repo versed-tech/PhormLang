@@ -613,36 +613,58 @@ Token Lexer::tryCharLiteral() {
     int startCol = column;
     advance(); // consume opening '
 
-    if (pos >= sourceSize_) {
-        throw std::runtime_error("Unterminated character literal");
-    }
-
-    char c = source[pos];
-
-    if (c == '\'') {
-        throw std::runtime_error("Empty character literal");
-    }
-
     std::string value;
-    if (c == '\\') {
-        advance(); // consume backslash
-        readEscape(value, false);
-    } else {
-        value += c;
-        advance();
-    }
-    // A char is one byte: \u{...} past U+007F is several.
-    if (value.size() != 1) {
-        throw std::runtime_error("A character literal is one byte; this escape encodes " +
-                                 std::to_string(value.size()) + " (use a string literal)");
-    }
+    try {
+        if (pos >= sourceSize_) {
+            throw std::runtime_error("Unterminated character literal");
+        }
 
-    if (pos >= sourceSize_ || source[pos] != '\'') {
-        throw std::runtime_error("Unterminated character literal");
+        char c = source[pos];
+
+        if (c == '\'') {
+            throw std::runtime_error("Empty character literal");
+        }
+
+        if (c == '\\') {
+            advance(); // consume backslash
+            readEscape(value, false);
+        } else {
+            value += c;
+            advance();
+        }
+        // A char is one byte: \u{...} past U+007F is several.
+        if (value.size() != 1) {
+            throw std::runtime_error("A character literal is one byte; this escape encodes " +
+                                     std::to_string(value.size()) + " (use a string literal)");
+        }
+
+        if (pos >= sourceSize_ || source[pos] != '\'') {
+            throw std::runtime_error("Unterminated character literal");
+        }
+    } catch (const std::runtime_error&) {
+        skipRestOfLiteral('\'');
+        throw;
     }
     advance(); // consume closing '
 
     return Token(Token::Type::CHAR_LITERAL, ISymbol::intern(value.data(), value.size()), startLine, startCol);
+}
+
+void Lexer::skipRestOfLiteral(char quote) {
+    while (pos < sourceSize_) {
+        const char c = source[pos];
+        if (c == '\\') {
+            advance();
+            if (pos < sourceSize_) advance();
+            continue;
+        }
+        if (c == quote) {
+            advance();
+            return;
+        }
+        if (quote == '\'' && c == '\n') return;
+        advance();
+    }
 }
 
 void Lexer::readEscape(std::string& out, bool inString) {
@@ -727,7 +749,12 @@ Token Lexer::tryStringLiteral() {
 
         if (c == '\\') {
             advance(); // consume backslash
-            readEscape(value, true);
+            try {
+                readEscape(value, true);
+            } catch (const std::runtime_error&) {
+                skipRestOfLiteral('"');
+                throw;
+            }
             continue;
         }
 
