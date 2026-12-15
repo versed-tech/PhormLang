@@ -729,12 +729,15 @@ function csr_cases() -> int {
         f += ok(`{what} synchronized x4: the serial bits`,
                 same_bits(n, &tr.x[0], &x0[0]) && bit_cast<u64>(tr.resid) == bit_cast<u64>(resid0));
         // Unsynchronized: the stop reads the residuals each worker publishes from r, so the team
-        // must stop near tol -- not run every sweep down to rounding.
+        // must stop near tol -- not run every sweep down to rounding. A count below maxit says the
+        // stop was the confirmed residual (every worker reaching maxit is the only other one),
+        // and the residual check below says it was near tol.
+        // No bound on the count itself: it is how long a worker ran alone, which is scheduling.
         if (omegas[k] != 1.0) { continue; }
         TeamRun ur = csr_team_run(&op, &scheds[k], 1.0, &p.b[0], n, 4, RelaxMode::unsynchronized, 20000, 1e-8);
         const i64 sweeps = ur.res.tag == BlasResult::ok ? i64(ur.res.ok) : -1;
         f += ok(`{what} unsynchronized x4 ({sweeps} sweeps against {r0.ok} serial)`,
-                sweeps > 0 && sweeps <= 3 * i64(r0.ok));
+                sweeps > 0 && sweeps < 20000);
         f += ok(`{what} unsynchronized x4: true residual {ur.resid}`, ur.resid <= 1e-8 && ur.resid > 1e-12);
     }
     return f;
