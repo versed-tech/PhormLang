@@ -1,0 +1,29 @@
+// html.phorm -- text made safe to put in HTML.
+//
+// html_escape replaces the four characters HTML gives meaning (& < > ") with their character
+// references, so the text reads as itself inside an element or inside a double-quoted attribute
+// value. A single quote is left alone: every attribute this library writes is double-quoted.
+
+import string;
+
+// The characters escaped, and the reference each becomes, position for position.
+const char* _HTML_SPECIAL = "&<>\"";
+const char*<4> _HTML_REFERENCE = ["&amp;", "&lt;", "&gt;", "&quot;"];
+
+// Appends `s` to `out`, escaped.
+export function html_escape_into(string* out, string_view s) -> void {
+    for 0..len(s) : i {
+        const char c = s[i];
+        bool escaped = false;
+        for 0..4 : k {
+            if (c == _HTML_SPECIAL[k]) { out << _HTML_REFERENCE[k]; escaped = true; }
+        }
+        if (!escaped) { out << c; }
+    }
+}
+
+export function html_escape(string_view s) -> string {
+    string out;
+    html_escape_into(&out, s);
+    return out;
+}

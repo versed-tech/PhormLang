@@ -245,9 +245,7 @@ import umap;
 
 umap<string, int> counts;
 for split("the cat and the hat", ' ') : word {
-    const string w = word;
-    int* n = get(counts, w);
-    if (n !=@ null) { ++*n; } else { set(counts, w, 1); }
+    ++*get(counts, string(word));   // get inserts 0 for a word not seen yet
 }
 for counts : word, n { print(`{word}: {n}`); }   // the: 2, cat: 1, hat: 1, and: 1
 ```
