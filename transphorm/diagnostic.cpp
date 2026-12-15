@@ -182,8 +182,8 @@ void DiagnosticEngine::renderSourceSnippet(std::ostream& os, const Diagnostic& d
     const Strng color = useColor ? diag.colorCode() : Strng("");
     const Strng reset = useColor ? Diagnostic::resetColor() : Strng("");
 
-    // Include the buffer's name when one is set (e.g. "#insert at foo.phorm:42", or
-    // a module's path) so a location outside the main source says which file.
+    // Include the buffer's name when one is set (a file's or a module's path) so a
+    // location outside the main source says which file.
     os << "  " << color << "-->" << reset << " ";
     if (buffer && !buffer->name.empty()) {
         os << buffer->name << ":";

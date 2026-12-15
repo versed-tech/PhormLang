@@ -2870,8 +2870,8 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
 // =========================================================================
 void IRGen::flushDtorValidation() {
     if (!ir_) return;
-    // Skip in a throwaway comptime prefix-eval. Resolving a `#literal`/`#insert`
-    // directive (e.g. backtick interpolation, now a #literal sigil) compiles
+    // Skip in a throwaway comptime prefix-eval. Resolving a `#literal` or `#graft`
+    // (e.g. backtick interpolation, a #literal sigil) compiles
     // the program statements *before* the directive into a throwaway IR just to
     // run the handler. That partial compile must NOT run destructor validation:
     // the validation registry is shared and accumulating, so the prefix pass

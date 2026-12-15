@@ -24,7 +24,7 @@
 // enforces the same at the type-system level).
 //
 // The thread-local pointer below is set by TypeChecker before invoking
-// the comptime evaluator (evaluateRunBlock / evaluateInsertSource path)
+// the comptime evaluator (evaluateRunBlock / evaluateSyntaxSource path)
 // and cleared after, so the comptime intrinsic handlers in
 // interpreter_intrinsics.cpp can reach the arena without threading a
 // reference through the Interpreter's intrinsic handler signature
@@ -125,7 +125,7 @@ private:
 };
 
 // Thread-local pointer to the arena active for the current comptime
-// evaluation. TypeChecker sets this around evaluateInsertSource /
+// evaluation. TypeChecker sets this around evaluateSyntaxSource /
 // evaluateRunBlock callouts; comptime intrinsics dereference it. nullptr
 // when no comptime evaluation is in progress.
 extern thread_local SyntaxArena* g_comptimeSyntaxArena;

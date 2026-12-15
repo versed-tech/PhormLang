@@ -5,7 +5,7 @@
 #include <cstdio>
 
 // COMPTIME_DEBUG -> PHORM_COMPTIME_DEBUG (--flag comptime-debug). Verbose tracing
-// for the comptime-execution machinery (#run freeze/thaw, #literal/#insert).
+// for the comptime-execution machinery (#run freeze/thaw, #literal/#graft).
 // Distinct from cfg-debug (CFG pipeline), dump-ir (IR text), dump-trace (whole-
 // program instruction trace). The gate reads the flag directly.
 //

@@ -231,7 +231,7 @@ public:
     // engine, captures the assigned sourceId, and stamps every Token / Node
     // produced by this Parser with it. This is the right constructor for
     // any caller that owns a freshly-allocated buffer (the primary user
-    // file, a synthetic buffer produced by `#insert`, a per-test source).
+    // file, a per-test source).
     Parser(std::string_view source, CompileContext& ctx,
            DiagnosticEngine& diagnostics);
 

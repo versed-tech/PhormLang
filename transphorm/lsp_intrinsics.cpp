@@ -442,12 +442,8 @@ static size_t compileImpl(const char* source, size_t len, bool collectLsp,
     ModuleLoader::restoreSearchPaths(searchMark);
 
     // --- Collect diagnostics ---
-    // Diagnostics fired against synthetic buffers (e.g. `#insert` expansions)
-    // carry positions in a buffer the editor doesn't have. Walk each
-    // location's origin chain back to a sourceId=0 anchor so the editor
-    // squiggle lands on the user's code (typically the `#insert` directive
-    // site). When we remap, prefix the message with the synthetic buffer
-    // name so the user can still see which expansion produced the error.
+    // A diagnostic in another buffer (sourceId != 0: a module's source, another source this
+    // runtime parsed) has positions in text the editor is not showing, so it is not sent.
     for (const auto& d : rt.diag.all()) {
         DiagRecord rec;
         switch (d.severity) {
@@ -455,32 +451,13 @@ static size_t compileImpl(const char* source, size_t len, bool collectLsp,
             case DiagnosticSeverity::WARNING: rec.severity = 1; break;
             case DiagnosticSeverity::NOTE:    rec.severity = 2; break;
         }
-        SourceLocation loc = d.location;
-        std::string ctx;
-        if (loc.sourceId != 0) {
-            // Capture the innermost buffer name for the message prefix.
-            Strng innerName = rt.diag.sourceName(loc.sourceId);
-            if (!innerName.empty()) ctx = std::string(" (in ") + innerName.c_str() + ")";
-            // Walk to the first ancestor in the user's main file.
-            int hops = 0;
-            while (loc.sourceId != 0 && hops < 16) {
-                SourceLocation origin = rt.diag.sourceOrigin(loc.sourceId);
-                if (origin.startLine == 0) break;       // no anchor; bail
-                loc = origin;
-                ++hops;
-            }
-            if (loc.sourceId != 0) {
-                // No anchor reached source 0 — skip rather than emit a
-                // location the editor can't render. This shouldn't happen
-                // in normal flow but is the safe fallback.
-                continue;
-            }
-        }
+        const SourceLocation& loc = d.location;
+        if (loc.sourceId != 0) continue;
         rec.startLine = loc.startLine;
         rec.startCol  = loc.startColumn;
         rec.endLine   = loc.endLine;
         rec.endCol    = loc.endColumn;
-        rec.message   = (Strng(d.message.c_str()) + ctx.c_str()).c_str();
+        rec.message   = d.message.c_str();
         t_compile.diags.push_back(std::move(rec));
     }
 
@@ -543,16 +520,10 @@ static size_t compileImpl(const char* source, size_t len, bool collectLsp,
         // position + kind-specific fields (with endLine/endCol because
         // includeEndPosition is true on this context).
         //
-        // Filter top-level statements that came from a synthetic buffer
-        // (sourceId != 0, typically `#insert` expansions). Those nodes have
-        // positions in a buffer the editor doesn't have, so emitting them
-        // would point the LSP at coordinates the user can't navigate to.
-        // The filtering only affects top-level decls; sub-expressions
-        // inside a sourceId=0 stmt — including any non-zero sourceId
-        // descendants — still serialize because Node::serialize recurses
-        // into them. In practice such mixed parents only arise via
-        // future-only paths (e.g. statement-level #insert), so this filter
-        // alone keeps the LSP coherent for the supported top-level case.
+        // Filter top-level statements from another buffer (sourceId != 0): their positions are
+        // in text the editor is not showing, so emitting them would point the LSP at coordinates
+        // the user cannot navigate to. Only top-level statements are filtered; their
+        // sub-expressions serialize with them, since Node::serialize recurses into them.
         uint32_t emittedCount = 0;
         for (const auto& stmt : program->statements) {
             if (!stmt) continue;

@@ -17,7 +17,7 @@ struct SourceLocation {
     int endColumn = 0;
     // Identifies which buffer registered with DiagnosticEngine this location
     // refers to. The snippet printer uses this to pull the right text when
-    // multiple buffers coexist (e.g. main file + synthetic `#insert` buffers).
+    // multiple buffers coexist.
     // 0 is the default for empty / synthesized locations not tied to a buffer.
     // -1 is "no source". Below -1 it names a MODULE's source file rather than an
     // engine buffer (moduleSourceId): a node decoded from a .pmod carries it, so a
