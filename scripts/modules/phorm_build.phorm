@@ -29,6 +29,15 @@ export function _win(string p) -> string {
     #endif
 }
 
+// `path` as this platform names an executable: with `.exe` on Windows, as given elsewhere.
+export function exe_path(const string path) -> string {
+    #if (PLATFORM == "Windows")
+        return path + ".exe";
+    #else
+        return path;
+    #endif
+}
+
 #if (PLATFORM != "Windows")
 #from "libc.so.6" {
     extern function realpath(const char* path, char* resolved) -> char* as _pb_realpath;
@@ -57,8 +66,8 @@ export function linux_build_dir(const string root) -> string {
 // it has one, else in the tree's own `build/`, where the README's `cmake -B build` puts it.
 export function tree_program(const string root, const string name) -> string {
     #if (PLATFORM == "Windows")
-        const string msbuild = root + "/x64/Release/" + name + ".exe";
-        return is_file(msbuild) ? msbuild : root + "/build/" + name + ".exe";
+        const string msbuild = exe_path(root + "/x64/Release/" + name);
+        return is_file(msbuild) ? msbuild : exe_path(root + "/build/" + name);
     #else
         const string outside = linux_build_dir(root) + "/" + name;
         return is_file(outside) ? outside : root + "/build/" + name;

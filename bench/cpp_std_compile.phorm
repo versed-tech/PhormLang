@@ -39,6 +39,7 @@ import fs;
 import pipeline;    // powercfg_pin, run_pinned_ex, trimmed_mean, cov_pct, record_round,
                     // render_table, phorm_exe, _win, split_csv
 import ladder_fit;  // fit_exponent / shape_of_series -- shared with the other ladder drivers
+import phorm_build; // exe_path: a runner's executable name
 import results_db;  // tu_result: this run recorded for a like-for-like before/after
 import native_cc;   // cc_flags -- the ONE definition of the reference compilers' flags,
                     // shared with native.phorm / disasm.phorm / codegen_compare. Used by the
@@ -593,7 +594,7 @@ function run_tags_for(Mod m) -> string[] {
 function qtag(Mod m, string tag) -> string { return m.name + "." + tag; }
 
 function exec_exe(Cfg c, Mod m) -> string {
-    return OUTDIR + "/" + m.run + "_" + c.name + ".exe";
+    return exe_path(OUTDIR + "/" + m.run + "_" + c.name);
 }
 
 // Unlike the compile phase this LINKS (no `-c`): the artifact has to run. A failed build

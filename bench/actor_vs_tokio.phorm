@@ -26,12 +26,13 @@ import optional;
 import fs;
 import args;
 import pipeline;
+import phorm_build;   // exe_path
 import math;
 
 string ROOT = "";
 
 function rs_exe() -> string {
-    return _win(ROOT + "/bench/actor_rs/target/release/actor_rs.exe");
+    return _win(exe_path(ROOT + "/bench/actor_rs/target/release/actor_rs"));
 }
 
 function build_rust() -> bool {

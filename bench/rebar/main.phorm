@@ -15,6 +15,7 @@
 // sits out.
 import std;
 import regex;
+import simd_scan;   // memchr: the line splitter
 #if (#defined(PROFILE_REGEX))
 import profile;   // --profile's report: regex's engine slots (bench/rebar/profile.conf)
 #endif
@@ -185,7 +186,7 @@ function _for_lines(char* d, size_t n, regex.Re* r, bool captures) -> u64 {
     regex.CaptureSet caps;
     regex.ReCache cache;
     while (start < n) {
-        size_t end = start + _simd_memchr(u8*(d) +@ start, n - start, '\n');
+        size_t end = start + memchr(u8*(d) +@ start, n - start, '\n');
         size_t stop = end;
         if (stop > start && d[stop - 1] == '\r') { --stop; }
         if (captures) {

@@ -1,0 +1,35 @@
+// tracker_cost.phorm -- what the allocation tracker adds to one allocation and its free.
+//
+// One million alloc(64) + free pairs, timed, best of seven: run it with the tracker off and on
+// (PHORM_TRACK_ALLOCS=0 / 1, a run-time flag, so one binary serves both) on a pinned core and
+// compare. The cost is per allocation: code that does not allocate in its hot loops pays
+// nothing (bench/ab.phorm over hmap_mixed, qsort_int and strfind, tracker 0 against 1: within
+// noise), and docs/memory_safety.md quotes this.
+//
+//   PHORM_TRACK_ALLOCS=0 phorm -O2 bench/tracker_cost.phorm
+//   PHORM_TRACK_ALLOCS=1 phorm -O2 bench/tracker_cost.phorm
+import std;
+
+#noinline function churn(int n) -> u64 {
+    u64 sum = 0;
+    for 0..n : i {
+        u8* p = alloc(64);
+        p[0] = u8(i);
+        sum += p[0];
+        free(p);
+    }
+    return sum;
+}
+
+function main() -> int {
+    double best = 1e30;
+    u64 s = 0;
+    for 0..7 : r {
+        const u64 t = timer_start();
+        s += churn(1000000);
+        const double ms = timer_elapsed_ms(t);
+        if (ms < best) { best = ms; }
+    }
+    print(`{to_fixed(best * 1000.0 / 1000000.0, 4)} us per alloc+free ({s & 1})`);
+    return 0;
+}

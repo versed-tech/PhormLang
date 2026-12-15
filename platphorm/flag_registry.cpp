@@ -294,9 +294,20 @@ void FlagRegistry::applyEnvironment() {
             f->setFromString(v);
 }
 
+void FlagRegistry::applyConfigLayer() {
+    const std::string cfg = kConfig.currentString();
+    if (cfg.empty()) return;
+    try {
+        applyConfigFile(cfg);
+    } catch (...) {
+        initialized_ = true;
+        throw;
+    }
+}
+
 void FlagRegistry::initFromEnvironment() {
     applyEnvironment();
-    if (std::string cfg = kConfig.currentString(); !cfg.empty()) applyConfigFile(cfg);
+    applyConfigLayer();
     initialized_ = true;
 }
 
@@ -320,7 +331,7 @@ std::vector<char*> FlagRegistry::init(int argc, char** argv) {
         if (a == "--config") { if (j + 1 < argc) kConfig.setFromString(argv[++j]); }
         else if (a.rfind("--config=", 0) == 0) kConfig.setFromString(a.substr(9));
     }
-    if (std::string cfg = kConfig.currentString(); !cfg.empty()) applyConfigFile(cfg);
+    applyConfigLayer();
 
     // Command line: --flags (aggregate) then --flag (individual). Consume only
     // our tokens; pass every other arg through; stop at the first operand (a

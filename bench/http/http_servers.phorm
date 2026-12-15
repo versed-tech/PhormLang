@@ -14,6 +14,7 @@ import array;
 import result;
 import process;
 import pipeline;    // _derive_root_abs, phorm_exe_of, parse_hex_u64, _win
+import phorm_build; // exe_path
 import fs;          // nginx's config, written under trace/
 
 // Where the servers are: the tree's root, the Phorm compiler that runs the Phorm servers, and the
@@ -64,11 +65,7 @@ function ServerSpec(string label, string exe, string[] argv_rest, int port,
 }
 
 function rust_exe(const ServerEnv* env, string name) -> string {
-#if (PLATFORM == "Windows")
-    return env.root + "/bench/http/rust_servers/target/release/" + name + ".exe";
-#else
-    return env.root + "/bench/http/rust_servers/target/release/" + name;
-#endif
+    return exe_path(env.root + "/bench/http/rust_servers/target/release/" + name);
 }
 
 // nginx's config for the three routes, with `workers` worker processes, written to

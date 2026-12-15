@@ -57,5 +57,15 @@ function main() -> int {
 
     string[] success = ["-e", "int a = 010;"];
     fails += check_run("a compile that succeeds", run_phorm(success), "");
+
+    // A config file that is not there is a reported error and exit 1. The registry was left
+    // uninitialized when it threw, so the run's exit path, which reads run-phases, threw again
+    // and the process died in std::terminate with "flag read before FlagRegistry::init()".
+    PhormRun missing = run_phorm([string("--config"), scratch_file("no_such_config.conf"), string("-e"),
+                                  string("int a = 0;")]);
+    fails += ok("a missing config file: the child ran", missing.ran);
+    fails += eq_i("a missing config file: exit 1", missing.exitCode, 1);
+    fails += ok("a missing config file: says so", contains(missing.err, string("config file not found")));
+    fails += ok("a missing config file: no second throw", !contains(missing.err, string("FlagRegistry::init")));
     return fails;
 }

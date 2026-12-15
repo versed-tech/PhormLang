@@ -304,6 +304,16 @@ function main() -> int {
     FsResult<string> rn = read_text(path);
     fails += eq_z("read_text keeps NUL bytes", rn.tag == FsResult<string>::ok ? len(rn.ok) : 0, 3);
 
+    // A file whose reported size is not its content: Linux's /proc files report 0. read_text
+    // trusted the size and returned "" for /proc/self/statm.
+    #if (PLATFORM != "Windows")
+        FsResult<string> statm = read_text("/proc/self/statm");
+        fails += ok("read_text reads a /proc file (size 0, content)",
+                    statm.tag == FsResult<string>::ok && len(statm.ok) > 0);
+        FsResult<u8[]> sb = read_bytes("/proc/self/statm");
+        fails += ok("read_bytes reads a /proc file", sb.tag == FsResult<u8[]>::ok && len(sb.ok) > 0);
+    #endif
+
     must(remove(path));
     fails += ok("removed -> absent", !exists(path));
     fails += ok("remove_all of what is not there succeeds: nothing is there", remove_all(path).tag == FsResult<bool>::ok);

@@ -13,6 +13,7 @@ import std;
 import fs;
 import process;
 import pipeline;
+import phorm_build;   // exe_path: rebar's executable name
 
 function main(int argc, char** argv) -> int {
     string rebar_dir;
@@ -48,7 +49,7 @@ function main(int argc, char** argv) -> int {
         return 2;
     }
     string[] cmd;
-    push(&cmd, join(rebar_dir, "target/release/rebar.exe"));
+    push(&cmd, exe_path(join(rebar_dir, "target/release/rebar")));
     push(&cmd, string("measure"));
     for rest : r { push(&cmd, *r); }
     RunOpts opts = RunOpts();

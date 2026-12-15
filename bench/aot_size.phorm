@@ -1,0 +1,158 @@
+// aot_size.phorm -- what an ahead-of-time build costs: file size and start-up time of a hello
+// program in Phorm (phorm --aot), C and Rust, and the size of a two-function arithmetic library
+// built with phorm --aot-shared beside the same library in C. For docs/aot.md.
+//
+//   phorm bench/aot_size.phorm [--runs N]
+//
+// Run from the repository root with every compiler on PATH: on Windows `cl` (a VS developer
+// environment) and `rustc`; elsewhere `cc` and `rustc`. A compiler that is not there leaves its
+// row out, said so, rather than failing the run. Each build uses the language's ordinary
+// release spelling and nothing else -- no stripping, no size flags -- since the question is what
+// a plain release build of each costs; the commands are printed with the table.
+//
+// Start-up: each program is started N times (default 30) and the FASTEST start-to-exit time is
+// reported, which drops scheduler and cache noise and keeps the cost the program itself has.
+// The spawn is the same process.run for every row, so its own cost is the same in each.
+import std;
+import process;
+import fs;
+import args;
+import pipeline;      // _derive_root_abs
+import phorm_build;   // phorm_exe_of, exe_path, _win
+
+string ROOT = "";
+string OUT = "";
+
+struct Row { string what; string path; string command; };
+
+// Run `argv` from OUT; true when it exited 0. Its output is printed when it did not.
+function build(string[] argv) -> bool {
+    RunOpts o = RunOpts();
+    o.cwd = _win(OUT);
+    // Absolute: the builds run from OUT, where the caller's relative module path names nothing.
+    o.env_keys = ["PHORM_MODULES_PATH"];
+    o.env_vals = [_win(ROOT + "/scripts/modules")];
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        print(`[aot_size]   {argv[0]}: could not start ({r.error})`);
+        return false;
+    }
+    if (r.ok.exit_code != 0) {
+        print(`[aot_size]   {argv[0]} failed (exit {r.ok.exit_code}):`);
+        print(bytes_to_string(&r.ok.stderr));
+        print(bytes_to_string(&r.ok.stdout));
+        return false;
+    }
+    return true;
+}
+
+function joined(string[] argv) -> string {
+    string out;
+    for argv : a { out += (empty(out) ? "" : " ") + a; }
+    return out;
+}
+
+// Build with `argv` into `path`; a row when it worked.
+function try_row(Row[]* rows, string what, string path, string[] argv) -> void {
+    print(`[aot_size] {what}: {joined(argv)}`);
+    if (build(argv)) { push(rows, Row{what, path, joined(argv)}); }
+}
+
+// The fastest of `runs` start-to-exit times of `exe`, in milliseconds.
+function startup_ms(string exe, int runs) -> double {
+    double best = 1e30;
+    for 0..runs : i {
+        string[] argv = [_win(exe)];
+        RunOpts o = RunOpts();
+        const u64 t = timer_start();
+        ProcResult<ProcessResult> r = run(&argv, o);
+        const double ms = timer_elapsed_ms(t);
+        if (r.tag != Result<string, ProcessResult>::ok || r.ok.exit_code != 0) { return -1.0; }
+        if (ms < best) { best = ms; }
+    }
+    return best;
+}
+
+function size_kb(const string path) -> string {
+    FsResult<FileInfo> s = stat(path);
+    return s.tag == FsResult<FileInfo>::ok ? to_fixed(double(s.ok.size) / 1024.0, 1) : string("-");
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("runs", 0, "start-up runs per program (the fastest is reported)"), "30"));
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/aot_size: {parsed.error}`);
+        print(format_usage("bench/aot_size.phorm", specs));
+        return 1;
+    }
+    const int runs = get_int_or(parsed.ok, "runs", 30);
+    ROOT = _derive_root_abs(argv[0], 2);
+    OUT = ROOT + "/trace/aot_size";
+    must(mkdir(OUT));
+    const string src = ROOT + "/bench/aot_size/";
+
+    Row[] programs;
+    try_row(&programs, "phorm", exe_path(OUT + "/hello_phorm"),
+            [phorm_exe_of(ROOT), string("-O2"), string("--aot"), _win(src + "hello.phorm"), string("-o"),
+             _win(exe_path(OUT + "/hello_phorm"))]);
+    #if (PLATFORM == "Windows")
+        try_row(&programs, "c (msvc)", OUT + "/hello_c.exe",
+                [string("cl"), string("/nologo"), string("/O2"), _win(src + "hello.c"), string("/Fe:hello_c.exe")]);
+    #else
+        try_row(&programs, "c (cc)", OUT + "/hello_c",
+                [string("cc"), string("-O2"), src + "hello.c", string("-o"), string("hello_c")]);
+    #endif
+    try_row(&programs, "rust", exe_path(OUT + "/hello_rs"),
+            [string("rustc"), string("-C"), string("opt-level=2"), _win(src + "hello.rs"), string("-o"),
+             _win(exe_path(OUT + "/hello_rs"))]);
+
+    Row[] libraries;
+    #if (PLATFORM == "Windows")
+        try_row(&libraries, "phorm", OUT + "/arith_phorm.dll",
+                [phorm_exe_of(ROOT), string("-O2"), string("--aot-shared"), _win(src + "arith.phorm"), string("-o"),
+                 _win(OUT + "/arith_phorm.dll")]);
+        try_row(&libraries, "c (msvc)", OUT + "/arith_c.dll",
+                [string("cl"), string("/nologo"), string("/O2"), string("/LD"), _win(src + "arith.c"),
+                 string("/Fe:arith_c.dll")]);
+    #else
+        try_row(&libraries, "phorm", OUT + "/libarith_phorm.so",
+                [phorm_exe_of(ROOT), string("-O2"), string("--aot-shared"), src + "arith.phorm", string("-o"),
+                 OUT + "/libarith_phorm.so"]);
+        try_row(&libraries, "c (cc)", OUT + "/libarith_c.so",
+                [string("cc"), string("-O2"), string("-shared"), string("-fPIC"), src + "arith.c", string("-o"),
+                 string("libarith_c.so")]);
+    #endif
+
+    print("");
+    print(`hello, a plain release build of each; start-up the fastest of {runs} runs`);
+    #if (PLATFORM == "Windows")
+        // An MSVC or rustc release image keeps its symbols in a separate .pdb: nothing to strip.
+        print("language        size (KB)   start-up (ms)");
+    #else
+        // An ELF release image carries its symbols, which a static runtime (phorm's, rust's)
+        // multiplies: the stripped copy (strip -o) is the size a shipped binary would be.
+        print("language        size (KB)   stripped (KB)   start-up (ms)");
+    #endif
+    for programs : p {
+        const double ms = startup_ms(p.path, runs);
+        string stripped = "";
+        #if (PLATFORM != "Windows")
+            const string copy = p.path + ".stripped";
+            stripped = build([string("strip"), string("-o"), copy, p.path]) ? size_kb(copy) : string("-");
+            stripped = pad_left(stripped, 13) + "   ";
+        #endif
+        print(`{pad_right(p.what, 16)}{pad_left(size_kb(p.path), 9)}   {stripped}{pad_left(ms < 0.0 ? string("failed") : to_fixed(ms, 2), 13)}`);
+    }
+    print("");
+    print("a library of two arithmetic functions");
+    print("language        size (KB)");
+    for libraries : l { print(`{pad_right(l.what, 16)}{pad_left(size_kb(l.path), 9)}`); }
+    print("");
+    print("built with:");
+    for programs : p { print(`  {p.command}`); }
+    for libraries : l { print(`  {l.command}`); }
+    return 0;
+}

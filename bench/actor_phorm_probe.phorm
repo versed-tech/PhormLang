@@ -40,7 +40,13 @@ function working_set_bytes() -> u64 {
     if (ok == 0) { return 0; }
     return pmc.workingSetSize;
 #else
-    return 0;
+    // As actor_rs's: /proc/self/statm's second field, the resident pages, at 4096 bytes each.
+    Result<string, string> text = read_text("/proc/self/statm");
+    if (text.tag != Result<string, string>::ok) { return 0; }
+    string_view[] fields = split(text.ok, ' ');
+    int pages = 0;
+    if (len(fields) < 2 || !parse_int(fields[1], &pages)) { return 0; }
+    return u64(pages) * 4096;
 #endif
 }
 

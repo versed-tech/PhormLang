@@ -39,6 +39,7 @@ import sqlite;
 import pipeline;
 import results_db;
 import baseline;   // record_machine
+import phorm_build; // exe_path
 
 const string kTool = "gate_bench";
 const int kBaselineRuns = 5;
@@ -92,21 +93,13 @@ function req_per_s(const string text) -> double[] {
     return out;
 }
 
-function exe(const string path) -> string {
-    #if (PLATFORM == "Windows")
-        return path + ".exe";
-    #else
-        return path;
-    #endif
-}
-
 // One round of `b`: microseconds per request, or 0 when the round failed.
 function run_round(const Bench* b, const string dir, int workers, u64 server_mask, u64 client_mask, int port) -> double {
     RunOpts env = RunOpts();
     env.env_keys = ["PHORM_WORKERS"];
     env.env_vals = [to_string(workers)];
     if (!b.http) {
-        string[] argv = [exe(dir + "/loopback_ceiling"), to_string(kEchoRequests), "8", "64", "5000",
+        string[] argv = [exe_path(dir + "/loopback_ceiling"), to_string(kEchoRequests), "8", "64", "5000",
                          to_string(b.mode), to_string(workers)];
         env.affinity_mask = server_mask | client_mask;
         ProcResult<ProcessResult> r = run(&argv, env);
@@ -114,7 +107,7 @@ function run_round(const Bench* b, const string dir, int workers, u64 server_mas
         const double[] rps = req_per_s(bytes_to_string(&r.ok.stdout));
         return len(rps) == 0 || rps[len(rps) - 1] <= 0.0 ? 0.0 : 1e6 / rps[len(rps) - 1];
     }
-    string[] server = [exe(dir + "/phorm_min_server"), to_string(port), to_string(b.mode)];
+    string[] server = [exe_path(dir + "/phorm_min_server"), to_string(port), to_string(b.mode)];
     env.affinity_mask = server_mask;
     env.stdout_mode = Stdio::Null;
     env.stderr_mode = Stdio::Null;
@@ -122,7 +115,7 @@ function run_round(const Bench* b, const string dir, int workers, u64 server_mas
     if (sp.tag != ProcResult<Process>::ok) { return 0.0; }
     Process proc = sp.ok;
     // The load waits for the server, drives the three routes and stops it (/quit).
-    string[] load = [exe(dir + "/actor_io_stats_load"), to_string(port), to_string(kHttpRequests), "1"];
+    string[] load = [exe_path(dir + "/actor_io_stats_load"), to_string(port), to_string(kHttpRequests), "1"];
     RunOpts lo = RunOpts();
     lo.affinity_mask = client_mask;
     ProcResult<ProcessResult> lr = run(&load, lo);
@@ -223,9 +216,9 @@ function main(int argc, char** argv) -> int {
     if (!is_dir(dir)) { must(mkdir(dir)); }
     const string phorm = get_str_or(r, "phorm", phorm_exe_of(ROOT));
     const string mods = ROOT + "/bench/http;" + ROOT + "/bench;" + ROOT + "/scripts/modules";
-    if (!aot_build(phorm, ROOT + "/bench/http/loopback_ceiling.phorm", exe(dir + "/loopback_ceiling"), mods) ||
-        !aot_build(phorm, ROOT + "/bench/http/phorm_min_server.phorm", exe(dir + "/phorm_min_server"), mods) ||
-        !aot_build(phorm, ROOT + "/bench/http/actor_io_stats_load.phorm", exe(dir + "/actor_io_stats_load"), mods)) {
+    if (!aot_build(phorm, ROOT + "/bench/http/loopback_ceiling.phorm", exe_path(dir + "/loopback_ceiling"), mods) ||
+        !aot_build(phorm, ROOT + "/bench/http/phorm_min_server.phorm", exe_path(dir + "/phorm_min_server"), mods) ||
+        !aot_build(phorm, ROOT + "/bench/http/actor_io_stats_load.phorm", exe_path(dir + "/actor_io_stats_load"), mods)) {
         print("GATE-RESULT: bench verdict=FAIL reason=build");
         return 1;
     }

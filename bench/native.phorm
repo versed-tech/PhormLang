@@ -44,6 +44,7 @@ import fs;
 import args;       // strict CLI parsing (shared with bench/ab.phorm)
 import native_cc;  // cc_flags -- the ONE definition of the reference compilers
 import pipeline;
+import phorm_build; // exe_path: a twin's executable name
 import baseline;    // machine_id -- results are not portable across machines
 import results_db;  // --db: append this run to a SQLite results database
 
@@ -175,13 +176,7 @@ function _stamp_text(string ver, bool vectorize) -> string {
 
 // The executable a config's harness is built into, in OUTDIR: `bench_<cfg>`, with `.exe` on
 // Windows.
-function twin_exe(string cfg) -> string {
-    #if (PLATFORM == "Windows")
-        return string("bench_") + cfg + ".exe";
-    #else
-        return string("bench_") + cfg;
-    #endif
-}
+function twin_exe(string cfg) -> string { return exe_path(string("bench_") + cfg); }
 
 // A reference compiler column: its config name, the program to run, and its command-line style
 // (native_cc's: "clang", "gcc" or "msvc").

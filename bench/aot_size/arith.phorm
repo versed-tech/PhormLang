@@ -1,0 +1,8 @@
+// A library of arithmetic alone, which bench/aot_size.phorm builds with --aot-shared beside
+// arith.c: code that calls nothing outside itself compiles to a library with no runtime.
+
+export function add(i64 a, i64 b) -> i64 { return a + b; }
+
+export function dot3(const double* a, const double* b) -> double {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}

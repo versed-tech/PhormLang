@@ -231,6 +231,11 @@ private:
     FlagRegistry() = default;
     // The environment layers both inits apply: PHORM_FLAGS, then each PHORM_NAME.
     void applyEnvironment();
+    // The config-file layer both inits apply (kConfig's file, when one is named). A file that
+    // cannot be read throws, and the run stops on it -- but its exit path still reads flags
+    // (run-phases), so the registry is marked initialized first, answering from the layers
+    // already applied, rather than throwing again and terminating the process.
+    void applyConfigLayer();
     // Whether `canonical` is one of the foreign names (setForeignFlagNames).
     bool isForeign(const std::string& canonical) const;
     std::vector<Flag*> flags_;

@@ -478,6 +478,24 @@ export function temp_dir() -> string {
 // File read/write (whole file convenience)
 // ============================================================================
 
+// Every byte of `f` from where it stands to its end, into `out`; "" on success, else the read's
+// error. The reported size is only where the buffer starts: a Linux /proc or /sys file reports 0
+// and has content (statm, cpuinfo), a file can grow while it is read, and a read may return less
+// than asked for. So it reads until a read returns nothing.
+function _read_to_end(File f, size_t sizeHint, u8[]* out) -> string {
+    resize(out, sizeHint > 0 ? sizeHint + 1 : size_t(4096));   // +1: the end is seen in one read
+    size_t total = 0;
+    while (true) {
+        if (total == len(*out)) { resize(out, len(*out) * 2); }
+        FileRW rw = file_read(f, &(*out)[total], len(*out) - total);
+        if (rw.tag == FileRW::error) { return rw.error; }
+        if (rw.bytes <= 0) { break; }
+        total += rw.bytes;
+    }
+    resize(out, total);
+    return "";
+}
+
 export function read_text(const string path) -> FsResult<string> {
     if (!file_exists(data(path))) {
         string m; m << "file not found: " << path;
@@ -487,24 +505,14 @@ export function read_text(const string path) -> FsResult<string> {
     if (f.tag == File::error) {
         return FsResult<string>::error(f.error);
     }
-    int sz = _file_size(f.handle);
-    if (sz <= 0) {
-        file_close(f);
-        if (sz == 0) { return FsResult<string>::ok(string("")); }
-        return FsResult<string>::error(string("failed to get file size"));
-    }
-    u8* buf = alloc(sz + 1);
-    FileRW rw = file_read(f, buf, sz);
+    u8[] bytes;
+    const string err = _read_to_end(f, file_size(f), &bytes);
     file_close(f);
-    if (rw.tag == FileRW::error) {
-        free(buf);
-        return FsResult<string>::error(rw.error);
-    }
+    if (!empty(err)) { return FsResult<string>::error(err); }
     // The bytes read, by length: a file may hold NULs, and string(char*) would stop at the
     // first.
-    string result_ = string(buf, size_t(rw.bytes));
-    free(buf);
-    return FsResult<string>::ok(result_);
+    if (empty(bytes)) { return FsResult<string>::ok(string("")); }
+    return FsResult<string>::ok(string(begin(bytes), len(bytes)));
 }
 
 // A list file's entries: its lines, trimmed, without the blank ones and `#` comments.
@@ -616,28 +624,10 @@ export function read_bytes(const string path) -> FsResult<u8[]> {
     if (f.tag == File::error) {
         return FsResult<u8[]>::error(f.error);
     }
-    size_t sz = file_size(f);
     u8[] out;
-    if (sz == 0) { file_close(f); return FsResult<u8[]>::ok(out); }
-    resize(out, sz);
-    // Drive file_read in a loop — short reads are legal even on local
-    // disks (e.g. when the underlying handle is a pipe redirected from
-    // elsewhere) and silently dropping the tail would surface as a
-    // confusing "data shorter than file_size" much later.
-    size_t total = 0;
-    while (total < sz) {
-        FileRW rw = file_read(f, &out[total], sz - total);
-        if (rw.tag == FileRW::error) {
-            file_close(f);
-            return FsResult<u8[]>::error(rw.error);
-        }
-        if (rw.bytes <= 0) { break; }
-        total += rw.bytes;
-    }
+    const string err = _read_to_end(f, file_size(f), &out);
     file_close(f);
-    if (total != sz) {
-        resize(out, total);
-    }
+    if (!empty(err)) { return FsResult<u8[]>::error(err); }
     return FsResult<u8[]>::ok(out);
 }
 

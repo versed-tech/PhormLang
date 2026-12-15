@@ -1,0 +1,7 @@
+// The hello program bench/aot_size.phorm builds ahead of time, beside hello.c and hello.rs.
+import string;
+
+function main() -> int {
+    print("Hello, world!");
+    return 0;
+}

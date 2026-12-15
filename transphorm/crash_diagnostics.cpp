@@ -56,29 +56,33 @@ std::atomic<ExecutionContext*> g_lastCtx{nullptr};
 // The PHORM-level call stack, innermost first: the executing function, then each interpreted
 // CALL it is inside, read from the context's call chain (ExecutionContext::callChain), which
 // is exact at every opt level -- a frameless frame records no geometry to walk the stack by.
-// `frame(depth, fn, instrIndex)` per frame. Allocates nothing: the crash dump calls it.
+// `frame(depth, fn, block, instrIndex)` per frame: instrIndex counts within `block` (the
+// interpreter steps a block's instructions), so a frame names its call site only with its block
+// -- the caller's is where it resumes, the instruction after the CALL. Allocates nothing: the
+// crash dump calls it.
 template <typename Frame>
 static void forEachPhormFrame(const ExecutionContext* ctx, Frame frame) {
-    frame(0, ctx->currentFunction, ctx->instrIndex);
+    frame(0, ctx->currentFunction, ctx->pc, ctx->instrIndex);
     int depth = 1;
     for (size_t i = ctx->callChain.size(); i-- > 0; ++depth) {
         const ReturnPoint* rp = ctx->callChain[i];
-        if (rp && rp->func) frame(depth, rp->func, rp->instrIdx);
+        if (rp && rp->func) frame(depth, rp->func, rp->block, rp->instrIdx);
     }
 }
 
 static void dumpPhormCallStack(ExecutionContext* ctx) {
     if (!ctx || !ctx->currentFunction) return;
     fiber_seh::crashPrintf("  [interp] Phorm call stack (innermost first):\n");
-    forEachPhormFrame(ctx, [](int depth, const Function* fn, size_t idx) {
-        fiber_seh::crashPrintf("    #%-2d %s  (instrIndex=%zu)\n", depth, fn->name.c_str(), idx);
+    forEachPhormFrame(ctx, [](int depth, const Function* fn, const BasicBlock* block, size_t idx) {
+        fiber_seh::crashPrintf("    #%-2d %s  (block %s, instrIndex=%zu)\n", depth, fn->name.c_str(),
+                               block ? block->label.c_str() : "?", idx);
     });
 }
 
 std::string phormCallChain(ExecutionContext* ctx) {
     std::string out;
     if (!ctx || !ctx->currentFunction) return out;
-    forEachPhormFrame(ctx, [&](int depth, const Function* fn, size_t) {
+    forEachPhormFrame(ctx, [&](int depth, const Function* fn, const BasicBlock*, size_t) {
         if (depth) out += " <- ";
         out += fn->name.c_str();
     });
