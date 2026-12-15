@@ -359,6 +359,13 @@ map literals and comprehensions are library functions the compiler runs, through
 The page writes a new literal in twenty lines, and shows `@json` and `@memoize` with what
 `--expand-macros` says they wrote: [docs/compile_time.md](docs/compile_time.md).
 
+### Regular expressions
+
+A non-backtracking engine written in Phorm, Unicode by default, raced against Rust's `regex`
+crate in rebar, the benchmark that crate is measured with: across rebar's 52 curated benchmarks
+its geometric-mean speed ratio is 1.03 to Rust's 1.49 (1.00 is fastest everywhere), with every row,
+Rust's leads included: [docs/regex.md](docs/regex.md).
+
 ### Vectorization
 
 At `-O2` the loop vectorizer turns a loop into one that handles four doubles at a time (eight
