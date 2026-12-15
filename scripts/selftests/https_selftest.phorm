@@ -1,0 +1,140 @@
+// https_selftest.phorm -- the web server serving HTTPS and wss: ServerConfig.tls names the test
+// certificate (scripts/testdata/tls: the PEM pair on Linux, the PFX on Windows), and
+//   * an HTTPS request gets its response, and two requests on one kept-alive connection both do;
+//   * a wss client (ws_client, trusting that certificate) has a short text and a 20000-byte one
+//     (past a 16 KB TLS record) echoed;
+//   * every connection's socket is released from the server's table once it ends, the TLS
+//     session ended first (tls_free) on the paths where the socket is still the server's.
+// Self-tests run from the repository root.
+import webserver;
+import websocket;
+import ws_server;
+import ws_client;
+import server_sockets;   // client_socket_count
+import thread;
+import string;
+import io;
+import tls;
+import testkit;
+
+const string CERT_PEM = "scripts/testdata/tls/localhost.crt.pem";
+
+int g_port = 0;
+
+function hello(HttpRequestView req) -> HttpResponse { return ok("hello over tls"); }
+
+function _on_ws_event(WsConn* conn, WsEvent ev) -> void {
+    switch (ev) {
+    case WsEvent::Text(msg): ws_send_text(conn, msg);
+    default:
+    }
+}
+
+function _upgrade(HttpRequestView req) -> WsHandler {
+    WsCallbacks cb;
+    cb.on_event = _on_ws_event;
+    return ws_callbacks(cb);
+}
+
+// Every response on one TLS connection until the server closes it.
+function read_to_close(TlsConnection* conn) -> string {
+    string got = "";
+    while (true) {
+        TlsResult<string> r = tls_read(conn);
+        if (r.tag != TlsResult<string>::ok || len(r.ok) == 0) { break; }
+        got += r.ok;
+    }
+    return got;
+}
+
+function send_text(TlsConnection* conn, const string s) -> bool {
+    return tls_write_bytes(conn, u8*(data(s)), len(s)).tag == TlsResult<int>::ok;
+}
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+    int* port_out = &g_port;
+    Thread srv = spawn_thread(closure() -> void {
+        Route[] routes;
+        push(routes, get("/hello", hello));
+        push(routes, ws("/echo", _upgrade, WsConfig()));
+        ServerConfig cfg;
+        cfg.port = 0;
+        cfg.bind_address = "127.0.0.1";
+        cfg.bound_port =@ port_out;
+        cfg.tls.cert_pem = "scripts/testdata/tls/localhost.crt.pem";
+        cfg.tls.key_pem = "scripts/testdata/tls/localhost.key.pem";
+        cfg.tls.pfx = "scripts/testdata/tls/localhost.pfx";
+        cfg.tls.pfx_password = "phorm-test";
+        serve(cfg, routes);
+    });
+    if (wait_for_bound_port(port_out, 5000) == 0) {
+        request_shutdown();
+        join(srv.ok);
+        return ok("the HTTPS server came up", false);
+    }
+
+    // One request, the connection closed after it.
+    TlsResult<TlsConnection> c1 = tls_connect_trusting("localhost", g_port, CERT_PEM);
+    string one = "";
+    if (c1.tag == TlsResult<TlsConnection>::ok) {
+        TlsConnection conn = move(c1.ok);
+        send_text(&conn, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        one = read_to_close(&conn);
+    }
+    fails += ok(`an HTTPS request gets its response ({c1.tag == TlsResult<TlsConnection>::ok ? string("connected") : c1.error})`,
+                contains(one, "HTTP/1.1 200") && contains(one, "hello over tls"));
+
+    // Two on one kept-alive connection: the second asks the server to close.
+    TlsResult<TlsConnection> c2 = tls_connect_trusting("localhost", g_port, CERT_PEM);
+    string two = "";
+    if (c2.tag == TlsResult<TlsConnection>::ok) {
+        TlsConnection conn = move(c2.ok);
+        send_text(&conn, "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\nGET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        two = read_to_close(&conn);
+    }
+    size_t answers = 0;
+    size_t at = find(two, string("hello over tls"));
+    while (at != NPOS) {
+        ++answers;
+        at = find(two, string("hello over tls"), at + 1);
+    }
+    fails += ok(`two requests on one kept-alive HTTPS connection both get theirs ({answers})`, answers == 2);
+
+    // wss: a short text and one past a TLS record, each echoed.
+    WsClient wc = WsClient();
+    WsClientConfig cfg = WsClientConfig();
+    cfg.use_tls = true;
+    cfg.trust_pem = CERT_PEM;
+    cfg.idle_ping_ms = 0;
+    WsClientResult res = ws_client_connect(&wc, "localhost", g_port, "/echo", cfg);
+    fails += ok(`a wss client completes its upgrade ({res.tag == WsClientResult::error ? res.error : string("ok")})`,
+                res.tag != WsClientResult::error);
+    string shortEcho = "";
+    string longEcho = "";
+    string big = "";
+    for 0..20000 : i { push_back(&big, char(97 + int(i % 26))); }
+    if (res.tag != WsClientResult::error) {
+        ws_client_send_text(&wc, "ping over wss");
+        WsEvent e1 = ws_client_recv(&wc);
+        if (e1.tag == WsEvent::Text) { shortEcho = e1.Text; }
+        ws_client_send_text(&wc, big);
+        WsEvent e2 = ws_client_recv(&wc);
+        if (e2.tag == WsEvent::Text) { longEcho = e2.Text; }
+        ws_client_close(&wc, 1000, "");
+    }
+    fails += ok(`a short text over wss is echoed ("{shortEcho}")`, shortEcho == "ping over wss");
+    fails += ok(`a 20000-byte text over wss is echoed whole ({len(longEcho)} bytes)`, longEcho == big);
+
+    int waited = 0;
+    while (client_socket_count() > 0 && waited < 3000) {
+        sleep_ms(10);
+        waited += 10;
+    }
+    fails += ok(`every connection's socket is released once it ends ({client_socket_count()} left)`,
+                client_socket_count() == 0);
+    request_shutdown();
+    join(srv.ok);
+    return fails;
+}

@@ -17,12 +17,17 @@
  *
  * `workers` cluster processes share the port, so Node gets the parallelism
  * every other stack gets; one Node process is one event loop on one core.
- * Usage: node node_bench_mw.js [port] [workers]
+ * Usage: node node_bench_mw.js [port] [workers] [tls-dir]
+ * With `tls-dir`, HTTPS with the certificate there (scripts/testdata/tls's test one).
  */
 const cluster = require('cluster');
 const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const pathMod = require('path');
 const port = parseInt(process.argv[2]) || 9091;
 const workers = parseInt(process.argv[3]) || 1;
+const tlsDir = process.argv[4];
 
 if (cluster.isPrimary && workers > 1) {
     for (let i = 0; i < workers; i++) cluster.fork();
@@ -36,7 +41,7 @@ if (cluster.isPrimary && workers > 1) {
 const HOME = '<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>';
 const USERS = JSON.stringify(['alice', 'bob', 'charlie']);
 
-const server = http.createServer((req, res) => {
+const handler = (req, res) => {
     res.sendDate = false;   // the Phorm and Rust servers send no Date header
     res.setHeader('Access-Control-Allow-Origin', '*');
 
@@ -74,6 +79,11 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, {'Content-Type': 'text/html',
                         'Content-Length': Buffer.byteLength(HOME)});
     res.end(HOME);
-});
+};
+
+const server = tlsDir
+    ? https.createServer({key: fs.readFileSync(pathMod.join(tlsDir, 'localhost.key.pem')),
+                          cert: fs.readFileSync(pathMod.join(tlsDir, 'localhost.crt.pem'))}, handler)
+    : http.createServer(handler);
 
 server.listen(port, '127.0.0.1', () => console.log(`listening on ${port}`));

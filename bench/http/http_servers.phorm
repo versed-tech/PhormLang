@@ -1,0 +1,266 @@
+// =============================================================================
+// http_servers.phorm -- the servers bench/http races, and how to start and stop them.
+//
+// One list for every driver: http_compare.phorm (the throughput table) and server_cost.phorm (CPU
+// per request) start the same servers the same way, so the two report on the same programs.
+//
+// Every stack serves the same three routes with the same bodies (http_compare.phorm's header
+// states the parity). Ports are distinct per stack: servers run one at a time, but a just-killed
+// listener can leave its port in TIME_WAIT and make the next start flaky.
+// =============================================================================
+
+import string;
+import array;
+import result;
+import process;
+import pipeline;    // _derive_root_abs, phorm_exe_of, parse_hex_u64, _win
+import fs;          // nginx's config, written under trace/
+
+// Where the servers are: the tree's root, the Phorm compiler that runs the Phorm servers, and the
+// module path they get.
+export struct ServerEnv {
+    string root;
+    string phorm_exe;
+    string mods;
+};
+
+// The environment of the tree a driver runs from: `argv0` is the driver's own path, `depth` how
+// many directories below the root it sits (bench/http/x.phorm: 3).
+export function server_env(char* argv0, int depth) -> ServerEnv {
+    ServerEnv e;
+    e.root = _derive_root_abs(argv0, depth);
+    e.phorm_exe = phorm_exe_of(e.root);
+    e.mods = e.root + "/bench/kernels;" + e.root + "/bench;" + e.root + "/scripts/modules";
+    return e;
+}
+
+// The Python on PATH: on Windows the `py` launcher (a bare `python` there is often the Store's
+// stub, which runs nothing), elsewhere python3.
+#if (PLATFORM == "Windows")
+export const char* DEFAULT_PYTHON = "py";
+#else
+export const char* DEFAULT_PYTHON = "python3";
+#endif
+
+export struct ServerSpec {
+    string   label;
+    string   exe;
+    string[] argv_rest;
+    int      port;
+    bool     needs_phorm_env;   // Phorm children need modules path + JIT
+    int      workers;           // PHORM_WORKERS for Phorm children
+};
+
+function ServerSpec(string label, string exe, string[] argv_rest, int port,
+                    bool needs_phorm_env) -> ServerSpec {
+    ServerSpec s;
+    s.label = label;
+    s.exe = exe;
+    s.argv_rest = argv_rest;
+    s.port = port;
+    s.needs_phorm_env = needs_phorm_env;
+    s.workers = 8;
+    return s;
+}
+
+function rust_exe(const ServerEnv* env, string name) -> string {
+#if (PLATFORM == "Windows")
+    return env.root + "/bench/http/rust_servers/target/release/" + name + ".exe";
+#else
+    return env.root + "/bench/http/rust_servers/target/release/" + name;
+#endif
+}
+
+// nginx's config for the three routes, with `workers` worker processes, written to
+// trace/http_compare_nginx; that directory, the prefix nginx runs in. The bodies and content
+// types are node_bench_mw.js's, byte for byte. HTTPS with the certificate in `tls_dir` when it
+// is not empty.
+function nginx_prefix(const ServerEnv* env, int port, int workers, const string tls_dir) -> string {
+    const string dir = env.root + "/trace/http_compare_nginx";
+    // reuseport: a listening socket per worker, so the kernel spreads connections over them.
+    // Without it the workers share one socket and never move a connection, and on beast all the
+    // client's keep-alive connections sat on ONE worker of eight (sampled with ss, 2026-12-14):
+    // a one-core nginx, which HTTPS's per-request cost made plain.
+    string listen;
+    listen << "        listen 127.0.0.1:" << port << " reuseport";
+    if (empty(tls_dir)) {
+        listen << ";\n";
+    } else {
+        listen << " ssl;\n"
+               << "        ssl_certificate " << tls_dir << "/localhost.crt.pem;\n"
+               << "        ssl_certificate_key " << tls_dir << "/localhost.key.pem;\n";
+    }
+    must(mkdir(dir));
+    string conf;
+    conf << "worker_processes " << workers << ";\n"
+         << "daemon off;\n"
+         << "pid " << dir << "/nginx.pid;\n"
+         << "error_log " << dir << "/error.log crit;\n"
+         << "events { worker_connections 4096; }\n"
+         << "http {\n"
+         << "    access_log off;\n"
+         << "    keepalive_requests 1000000;\n"
+         << "    client_body_temp_path " << dir << "/body;\n"
+         << "    proxy_temp_path " << dir << "/proxy;\n"
+         << "    fastcgi_temp_path " << dir << "/fastcgi;\n"
+         << "    uwsgi_temp_path " << dir << "/uwsgi;\n"
+         << "    scgi_temp_path " << dir << "/scgi;\n"
+         << "    server {\n"
+         << listen
+         << "        location = / { default_type text/html; return 200 '<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>'; }\n"
+         << "        location = /hello { default_type text/plain; return 200 'Hello, $arg_name!'; }\n"
+         << "        location = /api/users { default_type application/json; return 200 '[\"alice\",\"bob\",\"charlie\"]'; }\n"
+         << "    }\n"
+         << "}\n";
+    must(write_text(dir + "/nginx.conf", conf));
+    return dir;
+}
+
+// cargo build --release of the Rust servers, mirroring bench/actor_vs_tokio.phorm. `who` names the
+// driver in what it prints.
+export function build_rust(const ServerEnv* env, const string who) -> bool {
+    print(`[{who}] building the Rust servers (cargo build --release)...`);
+    string[] argv = ["cargo", "build", "--release"];
+    RunOpts o = RunOpts();
+    o.cwd = _win(env.root + "/bench/http/rust_servers");
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok) {
+        print(`[{who}] cargo not found or failed to start.`);
+        return false;
+    }
+    if (r.ok.exit_code != 0) {
+        print(`[{who}] cargo build failed (exit {r.ok.exit_code}).`);
+        // A common cause: MSYS's /usr/bin/link shadowing MSVC link.exe, which only happens when
+        // the driver was launched from a bash shell. Said, rather than a bare exit code.
+        print(`[{who}]   if this says link.exe failed, run the driver from`);
+        print(`[{who}]   PowerShell (the VS environment), or pass --skip-build.`);
+        string e = bytes_to_string(&r.ok.stderr);
+        if (!empty(e)) { print(e); }
+        return false;
+    }
+    return true;
+}
+
+// Every server, in the order the tables print them.
+//
+// `workers` sets every stack's parallelism: PHORM_WORKERS for the Phorm servers, tokio's
+// worker_threads, node `cluster` workers, and uvicorn worker processes for FastAPI and Flask
+// (served as WSGI by uvicorn, not by Flask's development server). The thread-per-connection pair
+// (phorm-min-thr, rust-std) runs a thread per client connection.
+//
+// `pmin_aot`, when not empty, is phorm_min_server built ahead of time (`phorm --aot`): the
+// phorm-min pair runs that image instead of the compiler, so a machine with no Phorm build can run
+// them, and the rows measure the AOT image rather than the JIT. `demo_aot` is the same for
+// server_demo (the phorm row).
+//
+// `tls_dir`, when not empty, makes every server HTTPS with the certificate there: each takes the
+// directory as its last argument (nginx in its config).
+export function build_servers(const ServerEnv* env, string python_exe, int workers, const string pmin_aot,
+                              const string demo_aot, const string tls_dir) -> ServerSpec[] {
+    ServerSpec[] all;
+
+    string[] phorm_args;
+    if (empty(demo_aot)) { phorm_args = ["-O2", env.root + "/scripts/server_demo.phorm"]; }
+    ServerSpec ph = ServerSpec("phorm", empty(demo_aot) ? env.phorm_exe : demo_aot, phorm_args, 9091, true);
+    ph.workers = workers;
+    push(all, ph);
+
+    // Hand-rolled Phorm, the like-for-like opponent for the Rust/Node rows: same three-branch
+    // match on raw sockets, no framework. phorm-min is actors (<-> rust-tokio), phorm-min-thr is
+    // thread-per-connection (<-> rust-std). Without these, the Rust rows would be compared against
+    // server_demo's routing + middleware, and framework overhead would read as a language result.
+    const bool aot = !empty(pmin_aot);
+    string pmin_exe = aot ? pmin_aot : env.phorm_exe;
+    string[] pmin_args;
+    string[] pmint_args;
+    if (!aot) {
+        pmin_args = ["-O2", env.root + "/bench/http/phorm_min_server.phorm"];
+        pmint_args = ["-O2", env.root + "/bench/http/phorm_min_server.phorm"];
+    }
+    push(pmin_args, "9106");
+    push(pmin_args, "0");
+    push(pmint_args, "9107");
+    push(pmint_args, "1");
+    ServerSpec pmin = ServerSpec("phorm-min", pmin_exe, pmin_args, 9106, true);
+    pmin.workers = workers;
+    push(all, pmin);
+
+    ServerSpec pmint = ServerSpec("phorm-min-thr", pmin_exe, pmint_args, 9107, true);
+    pmint.workers = workers;
+    push(all, pmint);
+
+    string[] rstd_args = ["9104"];
+    push(all, ServerSpec("rust-std", rust_exe(env, "rust_std_server"), rstd_args, 9104, false));
+
+    string[] rtok_args = ["9105", to_string(workers)];
+    push(all, ServerSpec("rust-tokio", rust_exe(env, "rust_tokio_server"), rtok_args, 9105, false));
+
+    string[] node_args = [env.root + "/bench/http/node_bench_mw.js", "9101", to_string(workers)];
+    push(all, ServerSpec("node", "node", node_args, 9101, false));
+
+    string[] flask_args = [env.root + "/bench/http/flask_bench_server.py", "9102", to_string(workers)];
+    push(all, ServerSpec("flask", python_exe, flask_args, 9102, false));
+
+    string[] fastapi_args = [env.root + "/bench/http/fastapi_bench_server.py", "9103", to_string(workers)];
+    push(all, ServerSpec("fastapi", python_exe, fastapi_args, 9103, false));
+
+    const string nginx_dir = nginx_prefix(env, 9108, workers, tls_dir);
+    string[] nginx_args = ["-p", nginx_dir, "-c", nginx_dir + "/nginx.conf", "-e", nginx_dir + "/error.log"];
+    push(all, ServerSpec("nginx", "nginx", nginx_args, 9108, false));
+
+    if (!empty(tls_dir)) {
+        for all : s {
+            if (s.label != "nginx") { push(s.argv_rest, tls_dir); }
+        }
+    }
+    return all;
+}
+
+// The servers of `all` named in `want` (comma-separated), in `all`'s order; every one when `want`
+// is empty.
+export function select_servers(const ServerSpec[] all, const string want) -> ServerSpec[] {
+    ServerSpec[] picked;
+    if (empty(want)) {
+        for all : s { push(picked, s); }
+        return picked;
+    }
+    string_view[] names = split(want, ',');
+    for all : s {
+        for names : n {
+            if (n == s.label) {
+                push(picked, s);
+                break;
+            }
+        }
+    }
+    return picked;
+}
+
+// A server started on the CPUs of `mask_hex` (hexadecimal; "0" inherits), its output discarded.
+export function start_server(const ServerEnv* env, const ServerSpec* spec, const string mask_hex) -> ProcResult<Process> {
+    string[] argv;
+    push(argv, spec.exe);
+    for spec.argv_rest : a { push(argv, a); }
+
+    RunOpts opts = RunOpts();
+    opts.affinity_mask = parse_hex_u64(mask_hex);
+    // Swallow the child's chatter: uvicorn and node both write banners, and a full pipe would
+    // block the server mid-benchmark.
+    opts.stdout_mode = Stdio::Null;
+    opts.stderr_mode = Stdio::Null;
+    // node and uvicorn run their workers as child processes, which a plain kill of the parent
+    // would leave running, holding the port.
+    opts.kill_tree = true;
+    if (spec.needs_phorm_env) {
+        opts.env_keys = ["PHORM_MODULES_PATH", "PHORM_JIT", "PHORM_WORKERS"];
+        opts.env_vals = [env.mods, "1", to_string(spec.workers)];
+    }
+    return start(&argv, opts);
+}
+
+// Ends a server (its whole process tree). Said when it fails: a server left running holds its
+// port, and every later start of it would then fail. `who` names the driver.
+export function stop_server(Process* proc, const string label, const string who) -> void {
+    Result<string, bool> k = kill(proc);
+    if (k.tag == Result<string, bool>::error) { print(`[{who}]   {label}: could not stop it: {k.error}`); }
+}

@@ -1,0 +1,114 @@
+// tls_server_selftest.phorm -- a TLS server: tls_server loads the test certificate (the PEM pair
+// on Linux, the PFX on Windows), tls_accept shakes hands on an accepted socket, and a client that
+// trusts that certificate (tls_connect_trusting) sends a 20000-byte request and reads a
+// 40000-byte reply: both past one 16 KB record, so records are split and a handshake's leftover
+// (the client's first record, often in the handshake's last packet) is read. A client trusting
+// only the system's certificates is refused.
+//
+// The certificate is scripts/testdata/tls's, a test credential for localhost; self-tests run from
+// the repository root. spawn<128>: a TLS handshake overflows the default 16 KB fiber stack.
+import std;
+import io;
+import tls;
+import testkit;
+
+const size_t REQUEST_BYTES = 20000;
+const size_t REPLY_BYTES = 40000;
+
+int g_listen = 0;
+bool g_listenClosed = false;   // by the server, when it could not start
+string g_serverError = "";
+size_t g_requestSeen = 0;      // bytes of the trusted client's request the server read
+bool g_untrustedRefused = false;   // the server's side of the untrusted client's handshake failed
+
+function reply_byte(size_t i) -> char { return char(65 + int(i % 26)); }
+
+// Reads until `want` bytes have come or the stream ends.
+function read_exactly(TlsConnection* conn, size_t want) -> string {
+    string got = "";
+    while (len(got) < want) {
+        TlsResult<string> r = tls_read(conn);
+        if (r.tag != TlsResult<string>::ok || len(r.ok) == 0) { break; }
+        got += r.ok;
+    }
+    return got;
+}
+
+function server_files() -> TlsServerFiles {
+    TlsServerFiles f;
+    f.cert_pem = "scripts/testdata/tls/localhost.crt.pem";
+    f.key_pem = "scripts/testdata/tls/localhost.key.pem";
+    f.pfx = "scripts/testdata/tls/localhost.pfx";
+    f.pfx_password = "phorm-test";
+    return f;
+}
+
+actor server() receives int {
+    int unused = receive();
+    TlsResult<TlsServer> made = tls_server(server_files());
+    if (made.tag != TlsResult<TlsServer>::ok) {
+        g_serverError = made.error;
+        // The clients' connections are refused rather than left waiting for a handshake.
+        close_socket(Socket::handle(g_listen));
+        g_listenClosed = true;
+        return;
+    }
+    TlsServer srv = move(made.ok);
+    // The trusted client: its request, then the reply.
+    Socket first = accept(Socket::handle(g_listen));
+    TlsResult<TlsConnection> c = tls_accept(&srv, first);
+    if (c.tag != TlsResult<TlsConnection>::ok) {
+        g_serverError = `tls_accept: {c.error}`;
+        return;
+    }
+    TlsConnection conn = move(c.ok);
+    g_requestSeen = len(read_exactly(&conn, REQUEST_BYTES));
+    u8[] reply;
+    for 0..REPLY_BYTES : i { push(reply, u8(reply_byte(i))); }
+    TlsResult<int> w = tls_write(&conn, reply);
+    if (w.tag != TlsResult<int>::ok) { g_serverError = `tls_write: {w.error}`; }
+    // The untrusted client: its handshake fails, and so does ours.
+    Socket second = accept(Socket::handle(g_listen));
+    g_untrustedRefused = tls_accept(&srv, second).tag == TlsResult<TlsConnection>::error;
+}
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+    Socket l = listen_on("127.0.0.1", 0);
+    if (l.tag == Socket::error) { return ok(`listen: {l.error}`, false); }
+    g_listen = l.handle;
+    const int port = local_port(l);
+    actor<server>* a = spawn<128>(server);
+    send(a, 1);
+
+    TlsResult<TlsConnection> c = tls_connect_trusting("localhost", port, "scripts/testdata/tls/localhost.crt.pem");
+    fails += ok(`a client trusting the test certificate completes the handshake ({c.tag == TlsResult<TlsConnection>::ok ? string("ok") : c.error})`,
+                c.tag == TlsResult<TlsConnection>::ok);
+    if (c.tag == TlsResult<TlsConnection>::ok) {
+        TlsConnection conn = move(c.ok);
+        u8[] request;
+        for 0..REQUEST_BYTES : i { push(request, u8('q')); }
+        TlsResult<int> w = tls_write(&conn, request);
+        fails += ok("its 20000-byte request is written", w.tag == TlsResult<int>::ok && w.ok == int(REQUEST_BYTES));
+        const string reply = read_exactly(&conn, REPLY_BYTES);
+        bool same = len(reply) == REPLY_BYTES;
+        for 0..len(reply) : i {
+            if (reply[i] != reply_byte(i)) { same = false; break; }
+        }
+        fails += ok(`the 40000-byte reply arrives whole and in order ({len(reply)} bytes)`, same);
+    } else {
+        fails += ok("(no connection: request not sent)", false);
+        fails += ok("(no connection: no reply)", false);
+    }
+
+    TlsResult<TlsConnection> u = tls_connect("localhost", port);
+    fails += ok("a client trusting only the system's certificates is refused", u.tag == TlsResult<TlsConnection>::error);
+
+    while (alive(a)) { sleep_ms(20); }
+    if (!g_listenClosed) { close_socket(l); }
+    fails += ok(`the server read the whole request ({g_requestSeen} bytes{empty(g_serverError) ? string("") : string(", ") + g_serverError})`,
+                g_requestSeen == REQUEST_BYTES && empty(g_serverError));
+    fails += ok("and its side of the untrusted handshake failed too", g_untrustedRefused);
+    return fails;
+}

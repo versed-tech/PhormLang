@@ -31,7 +31,9 @@ function handle_quit(HttpRequestView req) -> HttpResponse {
     return ok("quitting");
 }
 
-function main() -> int {
+// server_demo.phorm [tls-dir]: with a directory, HTTPS with the certificate there --
+// scripts/testdata/tls's test one, as bench/http/http_compare.phorm --tls passes it.
+function main(int argc, char** argv) -> int {
     // use(logging);  // disabled for benchmarking — prints 2 lines per request
     use(cors);
     use(compression);
@@ -51,6 +53,13 @@ function main() -> int {
     cfg.cache_max_bytes = 10485760;  // 10MB
     cfg.compress = true;
     cfg.keep_alive_max = 0;  // unlimited requests per connection for benchmarks
+    if (argc > 1) {
+        const string dir = argv[1];
+        cfg.tls.cert_pem = dir + "/localhost.crt.pem";
+        cfg.tls.key_pem = dir + "/localhost.key.pem";
+        cfg.tls.pfx = dir + "/localhost.pfx";
+        cfg.tls.pfx_password = "phorm-test";
+    }
     serve(cfg, routes);
     return 0;
 }

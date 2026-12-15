@@ -35,12 +35,15 @@ export using<T> TransportResult = Result<string, T>;
 // the socket is attached to it while it is in use, so a request ends a read in flight (see
 // io's IoCancel). Connect and the TLS handshake are not interruptible -- the socket exists only
 // once they return -- but a cancel issued meanwhile is seen at the next check.
+// `trust_pem`: a certificate (PEM file) a TLS connection trusts beside the system's -- a server
+// with its own, as the tests' localhost one (tls_connect_trusting). Empty: the system's alone.
 export struct Transport {
     int sock;
     bool open;
     bool use_tls;
     TlsConnection tls_conn;
     IoCancel* cancel;
+    string trust_pem;
 };
 
 function _transport_socket(Transport* t) -> Socket {
@@ -98,7 +101,7 @@ function _transport_connect(Transport* t, const ProxyRoute* via, const string ho
         return TransportResult<bool>::error(`connect failed: {s.error}`);
     }
     if (use_tls) {
-        TlsResult<TlsConnection> tr = tls_connect_on(s.ok, host);
+        TlsResult<TlsConnection> tr = tls_connect_on_trusting(s.ok, host, t.trust_pem);
         if (tr.tag == TlsResult<TlsConnection>::error) {
             return TransportResult<bool>::error(`tls_connect failed: {tr.error}`);
         }
@@ -146,13 +149,14 @@ export function transport_rx(Transport* t, int timeout_ms) -> RxOutcome {
     return RxOutcome::bytes(string(begin(buf), rw.bytes));
 }
 
-// Shut down and close the underlying TCP fd. For TLS the SSL context is freed
-// later by TlsConnection's field-recursive cleanup when the owner is destroyed;
-// `tls` has no explicit close, so only the fd inside it is handled here.
+// Shut down and close the underlying TCP fd. For TLS the session ends first, while the socket is
+// still this transport's: ended by the TlsConnection's destructor after the close instead, its
+// close_notify would go to whatever socket had reused the number by then.
 export function transport_teardown(Transport* t) -> void {
     // Before the close: once closed, the socket's number can be reused.
     if (t.cancel !=@ null) { io_cancel_detach(t.cancel); }
     if (t.use_tls) {
+        tls_close(&t.tls_conn);
         if (t.tls_conn.socket.tag == Socket::handle) {
             shutdown_socket(t.tls_conn.socket, 1);
             close_socket(t.tls_conn.socket);

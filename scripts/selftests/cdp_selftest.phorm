@@ -148,10 +148,13 @@ function run(Browser* b, const string page_path) -> int {
     fails += ok("a button covered inside a shadow root is refused, naming what covers it",
                 covered_in.tag == CdpResult<bool>::error && str_has(covered_in.error, "covered by div#soverlay"));
     fails += ok("... and was not clicked", !str_has(page_log(b), "sunder"));
-    b.timeout_ms = 300;
+    // The limit also bounds each command's answer, so it must cover one evaluate in a loaded gate:
+    // at 300 ms an interpreted run met "no answer" before "no such element" (2026-12-14).
+    b.timeout_ms = 800;
     const CdpResult<bool> missing = click_element(b, element_css("#no-such-thing"));
     b.timeout_ms = keep;
-    fails += ok("a missing element is an error", missing.tag == CdpResult<bool>::error && str_has(missing.error, "no such element"));
+    fails += ok(`a missing element is an error ({missing.tag == CdpResult<bool>::error ? missing.error : string("ok")})`,
+                missing.tag == CdpResult<bool>::error && str_has(missing.error, "no such element"));
 
     // Keys and text: a field filled, Enter submits its form; a key reaches the document.
     fails += done("fill(b, '#name', 'Ada')", fill(b, "#name", "Ada"));

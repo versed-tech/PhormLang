@@ -1,0 +1,67 @@
+// A small web server: routes with a path parameter and a query, middleware, a streamed response
+// (server-sent events) and a WebSocket echo. docs/web.md walks through it.
+//
+//     phorm scripts/web_example.phorm           http://localhost:8080
+//     phorm scripts/web_example.phorm --tls     https://localhost:8443 (the test certificate)
+import webserver;
+import http_proto;
+import ws_server;
+import websocket;
+import os;
+
+function hello(HttpRequestView req) -> HttpResponse {
+    HeaderView query = get_query(&req);
+    string_view name = "World";
+    try_get(&query, "name", &name);
+    return ok(`Hello, {name}!`);
+}
+
+function user(HttpRequestView req) -> HttpResponse {
+    return ok(`user number {get_param(&req, "id")}`);
+}
+
+// Server-sent events: one line a second, sent as it is made.
+function ticks(HttpRequestView req, StreamWriter* w) -> void {
+    for 1..6 : i {
+        if (!stream_send(w, `data: tick {i}\n\n`)) { return; }   // the client went away
+        sleep_ms(1000);
+    }
+}
+
+function echo_event(WsConn* conn, WsEvent ev) -> void {
+    switch (ev) {
+    case WsEvent::Text(msg):
+        ws_send_text(conn, msg);
+    default:
+    }
+}
+
+function echo(HttpRequestView req) -> WsHandler {
+    WsCallbacks cb;
+    cb.on_event = echo_event;
+    return ws_callbacks(cb);
+}
+
+function main(int argc, char** argv) -> int {
+    use(logging);
+    use(cors);
+
+    Route[] routes = [
+        get("/hello", hello),
+        get("/users/{id:int}", user),
+        stream("/ticks", ticks, "text/event-stream"),
+        ws("/echo", echo)
+    ];
+
+    ServerConfig cfg = ServerConfig();
+    cfg.port = 8080;
+    if (argc > 1 && string(argv[1]) == "--tls") {
+        cfg.port = 8443;
+        cfg.tls.cert_pem = "scripts/testdata/tls/localhost.crt.pem";
+        cfg.tls.key_pem = "scripts/testdata/tls/localhost.key.pem";
+        cfg.tls.pfx = "scripts/testdata/tls/localhost.pfx";
+        cfg.tls.pfx_password = "phorm-test";
+    }
+    serve(cfg, routes);
+    return 0;
+}

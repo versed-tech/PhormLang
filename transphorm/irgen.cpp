@@ -687,6 +687,21 @@ bool IRGen::materializeFromSpecEntry(ISymbol mangledName, ISymbol templateModule
     return buildSpecLocally(mangledName, templateModule);
 }
 
+// The spec store's entry for a module-qualified call name, as a diagnostic says it: absent, or
+// filled / unfilled with its producer key, publishing claim and filler.
+static std::string specEntryStateOf(ISymbol callName) {
+    ISymbol module, mangled;
+    if (!splitModuleQualified(callName, module, mangled)) return "a script function, no spec entry";
+    const SpecEntry* e = ModuleLoader::specGetForWait(module, mangled);
+    if (!e) return "no spec entry in '" + std::string(module.c_str()) + "'";
+    const uint32_t by = e->builtBy.load(std::memory_order_acquire);
+    return std::string("its spec entry in '") + module.c_str() + "' is " +
+           (e->pipelined.load(std::memory_order_acquire) ? "filled" : "unfilled") +
+           ", producer key " + std::to_string(e->producerKey.load(std::memory_order_acquire)) +
+           ", publishing " + (e->publishing.load(std::memory_order_acquire) ? "claimed" : "unclaimed") +
+           ", built by " + (by ? ISymbol::fromIndex(by).c_str() : "nobody");
+}
+
 CallableInfo* IRGen::resolveOrServe(ISymbol mangledName, ISymbol module) {
     if (CallableInfo* ci = callables_.get(mangledName, module)) return ci;
     if (!module.empty() && materializeFromSpecEntry(mangledName, module))
@@ -2111,6 +2126,16 @@ Function* IRGen::cloneAndLinkImportedFunction(const Function* func, const Import
                         if (instr.callTarget && !instr.callReturnType) {
                             instr.callReturnType = instr.callTarget->returnType();
                         }
+                        // Unresolved and not a charging stub (whose link below expects a later
+                        // failure, naming its build): nothing will ever bind this call, and
+                        // the JIT's lowering would throw far from here with only its name
+                        // (2026-12-14, a beast gate: `array.push<string_view>`'s call to
+                        // `memory.store_at<string_view>`). Said here, with the entry's state.
+                        if (!instr.callTarget && !isChargingName(instr.funcName))
+                            throw std::runtime_error("cloneAndLink: '" + std::string(qualFuncName.c_str()) +
+                                                     "' calls '" + instr.funcName.c_str() +
+                                                     "', which resolves to nothing here (" +
+                                                     specEntryStateOf(instr.funcName) + ")");
                         if (!instr.callTarget) {
                             PMOD_LOG("cloneAndLink '" << qualFuncName.c_str()
                                      << "': CALL '" << instr.funcName.c_str() << "' UNRESOLVED");

@@ -98,10 +98,21 @@ export function file_write(File f, const string str) -> FileRW {
     return file_write(f, data(str), len(str));
 }
 
+// The rest of the file. A file whose size reads 0 is read to its end in pieces: Linux's /proc and
+// /sys files all report 0 and hold content (a process's /proc/PID/stat), as a pipe or a
+// character device may; returning "" for them read every one of those as empty.
 export function file_read_all(File f) -> string {
     if (f.tag == File::error) { return ""; }
     size_t sz = file_size(f);
-    if (sz == 0) { return ""; }
+    if (sz == 0) {
+        string out;
+        u8<4096> chunk;
+        while (true) {
+            const int n = _file_read(f.handle, begin(chunk), 4096);
+            if (n <= 0) { return out; }
+            append(&out, begin(chunk), n);
+        }
+    }
     // Allocate a ThinArray<char>-formatted buffer (string's heap arm):
     // [capacity(8)][size(8)][data...NUL]
     u8* block = alloc(16 + sz + 1);

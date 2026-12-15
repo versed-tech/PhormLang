@@ -5,22 +5,22 @@
 // you before any runtime is involved. The request handling is routes.rs's, the
 // same steps as the Phorm server's.
 //
-// Usage: rust_std_server [port]
+// Usage: rust_std_server [port] [tls-dir]
+// With `tls-dir`, HTTPS with the certificate there (tls.rs).
 
 #[path = "routes.rs"]
 mod routes;
+#[path = "tls.rs"]
+mod tls;
 
 use routes::{handle_request, header_end, Request, BUF_LEN, QUIT_REPLY};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::process;
 use std::thread;
 
-fn handle(mut stream: TcpStream) -> bool {
-    // Nagle would batch small responses and add ~40ms to a request/response
-    // ping-pong on loopback. Every other server in the comparison has it off.
-    let _ = stream.set_nodelay(true);
-
+// One connection's requests, over the socket or a TLS stream on it.
+fn handle<S: Read + Write>(mut stream: S) -> bool {
     let mut buf = [0u8; BUF_LEN];
     let mut total = 0usize;
 
@@ -69,14 +69,27 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(9104);
 
+    let tls = std::env::args().nth(2).map(|dir| tls::server_config(&dir));
+
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind failed");
     println!("listening on {}", port);
 
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
+                // Nagle would batch small responses and add ~40ms to a request/response
+                // ping-pong on loopback. Every other server in the comparison has it off.
+                let _ = s.set_nodelay(true);
+                let tls = tls.clone();
                 thread::spawn(move || {
-                    if handle(s) {
+                    let quit = match tls {
+                        None => handle(s),
+                        Some(config) => match rustls::ServerConnection::new(config) {
+                            Ok(conn) => handle(rustls::StreamOwned::new(conn, s)),
+                            Err(_) => false,
+                        },
+                    };
+                    if quit {
                         process::exit(0);
                     }
                 });

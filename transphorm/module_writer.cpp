@@ -597,6 +597,14 @@ void ModuleWriter::addDependency(ISymbol moduleName, uint64_t hash, uint64_t dep
     dependencies_.push_back(dep);
 }
 
+std::vector<ModuleDepHash> ModuleWriter::dependencyHashes() const {
+    std::vector<ModuleDepHash> out;
+    out.reserve(dependencies_.size());
+    for (const StoredDependency& d : dependencies_)
+        out.push_back(ModuleDepHash{stringAt(d.nameId), d.hash, d.interfaceHash, d.factsHash});
+    return out;
+}
+
 void ModuleWriter::writeFunctionFacts(std::vector<uint8_t>& buffer) {
     std::vector<FunctionFactsEntry> facts;
     writtenFacts_.bits.clear();

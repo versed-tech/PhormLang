@@ -9,6 +9,11 @@
 // compile without it must not. In children, so the finding stays out of this process (a process
 // with a finding publishes no pmod). Forced recompiles, so banded is compiled, not loaded.
 // One config: the children are -O2 compiles of their own.
+//
+// THE CHILDREN BUILD v3 CODE, whatever the gate's leg: the pressure exists with sixteen vector
+// registers, and at v4/256 the thirty-two absorb it (a finding at v3 and v4/512, none at v4/256:
+// compiled by hand, 2026-12-14), so a v4/256 leg asked the fixture for a case it does not hold.
+// v3 runs on every machine the gate does.
 // selftest-configs: jit-O2
 import string;
 import fs;        // write_text, join, remove_all
@@ -28,7 +33,8 @@ function main() -> int {
 
 // The fixture compiled and run by a child under the verifier, with `extra` flags; its output.
 function compile_fixture(const string file, string[] extra) -> PhormRun {
-    string[] args = ["-O2", "--flag", "verify=1", "--flag", "force-recompile=1"];
+    string[] args = ["-O2", "--flag", "verify=1", "--flag", "force-recompile=1", "--flag", "isa=v3",
+                     "--flag", "vector-width=256"];
     for extra : e { args.push(*e); }
     args.push(file);
     return run_phorm(args);

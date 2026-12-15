@@ -119,6 +119,9 @@ struct PerModule {
     // The facts this module's image recorded, published by its backend tail; null until then,
     // and for a module loaded from its pmod (its importers took the facts from the image).
     std::shared_ptr<const ModuleFacts> facts;
+    // The dependency table of the image this entry was filled from (ModuleLoader::storeBuiltAgainst):
+    // set by a fresh load from the pmod it read, or by the backend tail from the image it wrote.
+    std::shared_ptr<const std::vector<ModuleDepHash>> builtAgainst;
     // This module's PUBLISHED interface bytes (the pmod's interface sections) + its pmod path -- the one
     // cross-thread home a dependent PULLS at its front-end (tryGetPublishedInterface ->
     // resolveConsumerInterface). Set at this module's publish under moduleStoreMutex_; non-null is
@@ -1443,13 +1446,15 @@ void ModuleLoader::storeModuleInterface(ISymbol module, const IR& ir,
                                         nameOf(ir.finiFunction), nameOf(ir.entryFunction),
                                         nameOf(ir.exitFunction), nameOf(ir.tlsDtorFunction)},
                          pmodPath, std::make_shared<const std::vector<uint8_t>>(std::move(bytes)),
-                         true);   // compiled: its backend tail is still to run
+                         true,       // compiled: its backend tail is still to run
+                         nullptr);   // and records the table of the image it writes
 }
 
 void ModuleLoader::storeModuleInterface(ISymbol module, const LifecycleNames& lifecycle,
                                         const std::filesystem::path& pmodPath,
                                         std::shared_ptr<const std::vector<uint8_t>> bytes,
-                                        bool backendTailPending) {
+                                        bool backendTailPending,
+                                        std::shared_ptr<const std::vector<ModuleDepHash>> builtAgainst) {
     // Publish UNDER the lock, so tryGetPublishedInterface reads (also under the lock) never race the
     // write. This is the single interface publish; a non-empty interfaceBytes is a dependent's "dep
     // is published" signal.
@@ -1462,6 +1467,7 @@ void ModuleLoader::storeModuleInterface(ISymbol module, const LifecycleNames& li
     slot->lifecycle = lifecycle;
     slot->backendTailPending.store(backendTailPending, std::memory_order_release);
     slot->facts.reset();   // a republish is a new compile: its facts are not out yet
+    slot->builtAgainst = std::move(builtAgainst);
 }
 
 void ModuleLoader::markBackendTailDone(ISymbol module) {
@@ -1478,13 +1484,20 @@ bool ModuleLoader::backendTailDone(ISymbol module) {
            !it->second->backendTailPending.load(std::memory_order_acquire);
 }
 
-void ModuleLoader::storeModuleFacts(ISymbol module, ModuleFacts facts) {
+void ModuleLoader::storeWrittenImage(ISymbol module, ModuleFacts facts, std::vector<ModuleDepHash> deps) {
     std::lock_guard<compile_timing::TimedMutex> lk(moduleStoreMutex_);
     auto it = moduleStore_.find(module);
     if (it == moduleStore_.end() || !it->second)
-        throw std::runtime_error(std::string("storeModuleFacts: '") + module.c_str() +
+        throw std::runtime_error(std::string("storeWrittenImage: '") + module.c_str() +
                                  "' has no store entry");
     it->second->facts = std::make_shared<const ModuleFacts>(std::move(facts));
+    it->second->builtAgainst = std::make_shared<const std::vector<ModuleDepHash>>(std::move(deps));
+}
+
+std::shared_ptr<const std::vector<ModuleDepHash>> ModuleLoader::storeBuiltAgainst(ISymbol module) {
+    std::lock_guard<compile_timing::TimedMutex> lk(moduleStoreMutex_);
+    auto it = moduleStore_.find(module);
+    return (it == moduleStore_.end() || !it->second) ? nullptr : it->second->builtAgainst;
 }
 
 std::shared_ptr<const ModuleFacts> ModuleLoader::storeFacts(ISymbol module) {
@@ -1610,11 +1623,15 @@ std::filesystem::file_time_type ModuleLoader::recompileEpoch() {
 
 bool ModuleLoader::recordedDepsCurrent(const std::filesystem::path& pmod,
                                        const std::vector<ISymbol>& deps, std::string* why) {
-    // The pmod's stored per-dep hashes -- recorded IN it at its build: each dep's interfaceHash, and
-    // the factsHash of the dep's interface as it consumed it (0 = it carried no facts).
-    std::unordered_map<ISymbol, ModuleReader::DepHash> stored;
-    for (const auto& dh : ModuleReader::readDependencyHashes(pmod))
-        stored[ISymbol::intern(dh.name.c_str(), dh.name.size())] = dh;
+    return recordedDepsCurrent(ModuleReader::readDependencyHashes(pmod), deps, why);
+}
+
+bool ModuleLoader::recordedDepsCurrent(const std::vector<ModuleDepHash>& recorded,
+                                       const std::vector<ISymbol>& deps, std::string* why) {
+    // The image's stored per-dep hashes -- recorded IN it at its build: each dep's interfaceHash,
+    // and the factsHash of the dep's interface as it consumed it (0 = it carried no facts).
+    std::unordered_map<ISymbol, ModuleDepHash> stored;
+    for (const ModuleDepHash& dh : recorded) stored[dh.name] = dh;
 
     for (ISymbol dep : deps) {
         uint64_t curSrc = 0, curIface = 0, curFacts = 0;
@@ -1627,7 +1644,7 @@ bool ModuleLoader::recordedDepsCurrent(const std::filesystem::path& pmod,
         if (curIface != storedIface) {
             if (why) *why = std::string("dep '") + dep.c_str() + "' interface " + std::to_string(curIface)
                 + " != recorded " + (it != stored.end() ? std::to_string(storedIface) : std::string("(none)"))
-                + "; " + std::to_string(stored.size()) + " dep hashes read from the pmod";
+                + "; " + std::to_string(stored.size()) + " dep hashes recorded";
             return false;
         }
         // FACTS: invalidated only by facts it CONSUMED. A recorded 0 means it compiled against an
@@ -1832,7 +1849,9 @@ bool ModuleLoader::loadFreshModuleIntoStore(ISymbol q, const std::filesystem::pa
                          LifecycleNames{mangledOfCallName(index.init), mangledOfCallName(index.thaw),
                                         mangledOfCallName(index.fini), mangledOfCallName(index.entry),
                                         mangledOfCallName(index.exit), mangledOfCallName(index.tlsDtor)},
-                         pmodPath, image, false);   // loaded: its lifecycle bodies are already in the store
+                         pmodPath, image,
+                         false,   // loaded: its lifecycle bodies are already in the store
+                         std::make_shared<const std::vector<ModuleDepHash>>(reader.dependencyHashes()));
     lap(compile_timing::LoadPhase::PublishInterface);
     if (kLazyIrDebug) {
         fprintf(stderr, "[storelife] FRESHLOAD '%s' (from %s) fns=[", q.c_str(),

@@ -2022,7 +2022,7 @@ TEST_CASE("Module dependencies are recorded in name order rather than intern ord
     const std::string& userPmod = userMod.file.path;
 
     std::vector<std::string> names;
-    for (const auto& dh : ModuleReader::readDependencyHashes(userPmod)) names.push_back(dh.name);
+    for (const auto& dh : ModuleReader::readDependencyHashes(userPmod)) names.push_back(dh.name.c_str());
     INFO("dependencies of ifo_user: " << names.size());
     REQUIRE(std::find(names.begin(), names.end(), std::string(zeta.c_str())) != names.end());
     REQUIRE(std::find(names.begin(), names.end(), std::string(alpha.c_str())) != names.end());

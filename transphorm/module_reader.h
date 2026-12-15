@@ -5,6 +5,7 @@
 #include <transphorm/borrow_facts.h>   // BorrowFacts (held by value)
 #include <transphorm/ir_core.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/module_dep_hash.h>   // ModuleDepHash (returned by value)
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
@@ -314,12 +315,12 @@ public:
     static bool readHeaderHashes(const std::vector<uint8_t>& bytes, uint64_t& srcHash,
                                  uint64_t& ifaceHash, uint64_t& factsHash);
 
-    // Read dependency names + their stored hashes from a .pmod file.
-    // `hash` is the dep's expectedHash; `interfaceHash` is the dep's interfaceHash
-    // recorded at this module's build time (0 when none was recorded); `factsHash` is the
-    // dep's factsHash as this module consumed it (0 = consumed none). Empty on error.
-    struct DepHash { std::string name; uint64_t hash; uint64_t interfaceHash; uint64_t factsHash; };
-    static std::vector<DepHash> readDependencyHashes(const std::filesystem::path& path);
+    // The dependency table of the .pmod file at `path`, read without opening the whole image.
+    // Empty on error.
+    static std::vector<ModuleDepHash> readDependencyHashes(const std::filesystem::path& path);
+    // The dependency table of the image this reader has open: what a store entry loaded from it
+    // was built against.
+    std::vector<ModuleDepHash> dependencyHashes() const;
     // Whether the pmod at `path` is a static library's (SECTION_STATIC_LIBRARY), from its header
     // and section table alone. False when it is absent or unreadable.
     static bool isStaticLibrary(const std::filesystem::path& path);
@@ -354,6 +355,10 @@ public:
     const std::string& getError() const { return error_; }
 
 private:
+    // A dependency table from the bytes of an image's SECTION_INTERFACE_STRINGS and
+    // SECTION_DEPENDENCIES: the one parse readDependencyHashes and dependencyHashes share.
+    static std::vector<ModuleDepHash> parseDependencyHashes(const uint8_t* strBytes, size_t strSize,
+                                                            const uint8_t* depBytes, size_t depSize);
     // Section lookup
     const SectionEntry* findSection(SectionType type) const;
     // Does `sec` lie inside the file? If not, error_ names it (`what`) and false comes back.

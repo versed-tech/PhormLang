@@ -2907,6 +2907,7 @@ bool Runtime::serializeModule(ModuleCompileState& st) {
         return false;
     }
     st.writtenFacts = writer.writtenFacts();
+    st.writtenDeps = writer.dependencyHashes();
 
     // A dependent that needs this module's INTERNALS is served per-function from the
     // canonical spec store (every function published at its backend completion), not from

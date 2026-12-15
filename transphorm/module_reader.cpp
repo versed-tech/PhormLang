@@ -257,9 +257,9 @@ bool ModuleReader::readSection(const std::filesystem::path& path, uint32_t type,
     return readPmodRange(file, entry.offset, entry.size, bytes);
 }
 
-std::vector<ModuleReader::DepHash> ModuleReader::readDependencyHashes(const std::filesystem::path& path) {
+std::vector<ModuleDepHash> ModuleReader::readDependencyHashes(const std::filesystem::path& path) {
     PROFILE("ModuleReader::readDependencyHashes");
-    std::vector<DepHash> result;
+    std::vector<ModuleDepHash> result;
 
     // Only the four pieces this needs, read from the file: the header, the section
     // table, the interface strings and the dependency table. A whole pmod is not.
@@ -291,40 +291,57 @@ std::vector<ModuleReader::DepHash> ModuleReader::readDependencyHashes(const std:
     std::vector<uint8_t> strBytes, depBytes;
     if (!readPmodRange(file, stringSec->offset, stringSec->size, strBytes)) return result;
     if (!readPmodRange(file, depSec->offset, depSec->size, depBytes)) return result;
+    return parseDependencyHashes(strBytes.data(), strBytes.size(), depBytes.data(), depBytes.size());
+}
 
+std::vector<ModuleDepHash> ModuleReader::dependencyHashes() const {
+    if (header_.flags & MODULE_SYMBOL_STRINGS)
+        throw std::runtime_error("dependencyHashes: a symbol-string image records no dependency table");
+    const SectionEntry* stringSec = findSection(SECTION_INTERFACE_STRINGS);
+    const SectionEntry* depSec = findSection(SECTION_DEPENDENCIES);
+    if (!depSec) return {};   // no dependencies is valid
+    if (!stringSec || stringSec->offset + stringSec->size > size_ || depSec->offset + depSec->size > size_)
+        throw std::runtime_error("dependencyHashes: the open image's dependency table is out of bounds");
+    return parseDependencyHashes(base_ + stringSec->offset, stringSec->size,
+                                 base_ + depSec->offset, depSec->size);
+}
+
+std::vector<ModuleDepHash> ModuleReader::parseDependencyHashes(const uint8_t* strBytes, size_t strSize,
+                                                               const uint8_t* depBytes, size_t depSize) {
+    std::vector<ModuleDepHash> result;
     // Offsets below are within each section's own bytes.
-    auto strIn = [&](size_t off, size_t len) { return off + len <= strBytes.size(); };
-    auto depIn = [&](size_t off, size_t len) { return off + len <= depBytes.size(); };
+    auto strIn = [&](size_t off, size_t len) { return off + len <= strSize; };
+    auto depIn = [&](size_t off, size_t len) { return off + len <= depSize; };
 
     if (!strIn(0, sizeof(StringTableHeader))) return result;
-    const auto* strHeader = reinterpret_cast<const StringTableHeader*>(strBytes.data());
+    const auto* strHeader = reinterpret_cast<const StringTableHeader*>(strBytes);
 
     const size_t strEntriesOff = sizeof(StringTableHeader);
     if (!strIn(strEntriesOff, strHeader->count * sizeof(StringEntry))) return result;
-    const auto* strEntries = reinterpret_cast<const StringEntry*>(strBytes.data() + strEntriesOff);
+    const auto* strEntries = reinterpret_cast<const StringEntry*>(strBytes + strEntriesOff);
 
     const size_t strDataOff = strEntriesOff + strHeader->count * sizeof(StringEntry);
     if (!strIn(strDataOff, strHeader->dataSize)) return result;
-    const char* strData = reinterpret_cast<const char*>(strBytes.data() + strDataOff);
+    const char* strData = reinterpret_cast<const char*>(strBytes + strDataOff);
 
     if (!depIn(0, sizeof(DependencyTableHeader))) return result;
-    const auto* depHeader = reinterpret_cast<const DependencyTableHeader*>(depBytes.data());
+    const auto* depHeader = reinterpret_cast<const DependencyTableHeader*>(depBytes);
 
     const size_t depEntriesOff = sizeof(DependencyTableHeader);
     if (!depIn(depEntriesOff, depHeader->count * sizeof(DependencyEntry))) return result;
-    const auto* depEntries = reinterpret_cast<const DependencyEntry*>(depBytes.data() + depEntriesOff);
+    const auto* depEntries = reinterpret_cast<const DependencyEntry*>(depBytes + depEntriesOff);
 
     result.reserve(depHeader->count);
     for (uint32_t i = 0; i < depHeader->count; ++i) {
-        DepHash dh;
+        ModuleDepHash dh;
         if (depEntries[i].moduleNameStringId < strHeader->count) {
             const auto& se = strEntries[depEntries[i].moduleNameStringId];
-            dh.name = std::string(strData + se.offset, se.length);
+            dh.name = ISymbol::intern(strData + se.offset, se.length);
         }
         dh.hash = depEntries[i].expectedHash;
         dh.interfaceHash = depEntries[i].depInterfaceHash;
         dh.factsHash = depEntries[i].depFactsHash;
-        result.push_back(std::move(dh));
+        result.push_back(dh);
     }
     return result;
 }
