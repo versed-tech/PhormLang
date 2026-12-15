@@ -1,8 +1,10 @@
 # Phorm
 
-Phorm is a systems programming language with memory safety without a garbage collector, built
-on deterministic destruction (RAII) and static analysis. It compiles to x86-64 machine code,
-either just in time or ahead of time to an executable, and also has an interpreter.
+Phorm is a systems programming language without a garbage collector: values are destroyed
+deterministically (RAII), and the compiler checks that no pointer or view is read after what it
+points into has been destroyed or reallocated, with no lifetime annotations. It compiles to
+x86-64 machine code, either just in time or ahead of time to an executable, and also has an
+interpreter.
 
 ```phorm
 import std;
@@ -19,15 +21,30 @@ function main() -> int {
 Phorm is pre-1.0: the language and the standard library still change. It runs on x86-64,
 on Windows and Linux.
 
+## Using a release
+
+Releases for Windows and Linux are on the
+[releases page](https://github.com/versed-tech/PhormLang/releases). Unpack the archive and run
+`bin/phorm` (`bin\phorm.exe` on Windows): it finds the standard library in `lib/` beside it, so
+`PHORM_MODULES_PATH` is not needed. `doc/` holds the language reference and `editors/` the
+VS Code extension.
+
+```
+bin/phorm -O2 hello.phorm                  # compile just in time and run
+bin/phorm -O2 --aot hello.phorm -o hello   # an executable (-o hello.exe on Windows)
+```
+
+Building from the source is [below](#building).
+
 ## The language
 
 Each snippet below is part of a program like the one above: declarations at the top level,
 statements inside a function.
 
-### Memory safety without a garbage collector
+### Memory without a garbage collector
 
 Values are destroyed when they go out of scope, in reverse order; the compiler inserts the
-destructor calls and checks ownership statically.
+destructor calls.
 
 ```phorm
 struct Buffer { string name; u8* data; }
@@ -42,6 +59,37 @@ Buffer a = Buffer("a", 1024);
 Buffer b = Buffer("b", 4096);   // at the end of the scope: "freed b", then "freed a"
 ```
 
+### Views checked against what they point into
+
+The compiler refuses a read through a pointer or view after the value it points into has gone
+out of scope, or after a call that may free or move that value's storage. Which calls may do so
+is inferred from their bodies; nothing is annotated.
+
+```phorm
+import std;
+
+function first_after_push() -> int {
+    int[] a = [1];
+    int* p = at(a, 0);
+    push(a, 2);          // may reallocate a's storage
+    return *p;
+}
+```
+
+```
+error: `p` points into the storage of `a`, which the call to `push` on line 6 may have freed or moved
+  --> borrow_push.phorm:7:13
+   |
+ 7 |     return *p;
+   |             ^
+   |
+ = help: take `p` again after that change, or make the change after the last use of `p`
+```
+
+What is not checked: array indexing is unchecked unless the program is built with
+`--define=ARRAY_CHECKED`; pointer arithmetic (below) is the programmer's; a change to one
+element of a container is not tracked; and nothing stops two threads or actors writing the same
+memory at once.
 ### Copies and destruction, generated
 
 As in C++, the compiler writes the copy constructor and the destructor a struct needs from its
@@ -208,7 +256,8 @@ const char* CONFIG_DIR = ".config";
 ### Errors as values
 
 A function that can fail returns `Result<E, T>`, and `!` hands an error on to the caller. There
-are no exceptions.
+are no exceptions. A call whose `Result` nothing uses is a warning; `must(...)` takes the value
+where an error cannot happen, and stops the program with the error if it does.
 
 ```phorm
 function parse_port(const string s) -> Result<string, int> {
@@ -241,7 +290,8 @@ join(t.ok);                 // total is 499501
 ### Actors
 
 Actors with mailboxes, on an M:N scheduler with preemption. I/O inside an actor yields the
-actor instead of blocking its thread.
+actor instead of blocking its thread. Actors share one heap, as threads do, and a global is not
+synchronised between them: state two actors change goes behind a mutex or uses atomics.
 
 ```phorm
 actor summer(int count) receives int {
@@ -283,12 +333,18 @@ print(`{c_strlen("hello")}`);   // 5
 ### Its own backend
 
 An SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and an x86-64 encoder
-written for it, used by the JIT and by ahead-of-time compilation to an executable.
+written for it, used by the JIT and by ahead-of-time compilation to an executable. No LLVM:
+`bench/native.phorm` times its code kernel by kernel against the same kernels in C++ compiled
+by MSVC, clang and gcc (`bench/README.md`).
+
+## Spotlights
+
+Pages that go into one part in depth, with the machine code or the measurements behind it.
 
 ### Vectorization
 
 At `-O2` the loop vectorizer turns a loop into one that handles four doubles at a time (eight
-with AVX-512), behind a runtime check that its arrays do not overlap, with the scalar loop
+with AVX-512, by default on cores with a full 512-bit datapath such as desktop Zen 5), behind a runtime check that its arrays do not overlap, with the scalar loop
 kept for that case and for the last few elements. Math functions such as `exp` and `log` are
 written so that a loop calling them widens too, branches included. An example, with its
 machine code before and after and how to
@@ -316,24 +372,12 @@ server, and 10% ahead of tokio at 32 connections; over HTTPS they trail Rust (Op
 rustls) on Linux and lead it (SChannel) on Windows. The API, and the full comparison against Rust,
 Node.js, Python and nginx on two machines: [docs/web.md](docs/web.md).
 
+## Language reference
+
 The language reference is
 [a PDF with each release](https://github.com/versed-tech/PhormLang/releases/latest/download/phorm-reference.pdf);
 its source is in `reference/` (LaTeX; build it with `pdflatex phorm-reference.tex`, twice for the
 table of contents).
-
-## Using a release
-
-Releases for Windows and Linux are on the
-[releases page](https://github.com/versed-tech/PhormLang/releases). Unpack the archive and run
-`bin/phorm` (`bin\phorm.exe` on Windows): it finds the standard library in `lib/` beside it, so
-`PHORM_MODULES_PATH` is not needed. `doc/` holds the language reference and `editors/` the
-VS Code extension.
-
-```
-bin/phorm -O2 hello.phorm
-```
-
-The rest of this file is about building and testing from the source.
 
 ## Building
 

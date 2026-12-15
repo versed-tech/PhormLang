@@ -1313,22 +1313,9 @@ The actor runtime provides M:N scheduling (many actors on few OS threads):
 
 \subsubsection{Performance}
 
-\begin{table}[ht]
-\centering
-\begin{tabular}{llr}
-\toprule
-\textbf{Server} & \textbf{Mode} & \textbf{req/s} \\
-\midrule
-Phorm HTTP server & JIT, 1 worker & 11,374 \\
-Phorm HTTP server & JIT, server\_demo (routing) & 10,277 \\
-IIS 10 & native & 9,366 \\
-Node.js & single-threaded & 9,061 \\
-Phorm HTTP server & interpreter, 1 worker & 4,102 \\
-Python http.server & single-threaded & 3,873 \\
-\bottomrule
-\end{tabular}
-\caption{HTTP server throughput (10,000 requests, 10 concurrent, raw socket client)}
-\end{table}
+HTTP and HTTPS throughput of the actor and thread servers, against Rust (std threads and
+tokio), Node.js, Python and nginx on a Linux and a Windows machine, with the method and the
+commands that reproduce it, is in \texttt{docs/web.md} in the repository.
 
 \begin{table}[ht]
 \centering
@@ -1343,21 +1330,6 @@ Python http.server & single-threaded & 3,873 \\
 \bottomrule
 \end{tabular}
 \caption{Spawn-heavy scaling, JIT, 10\,000 actors per run. The 1$\rightarrow$8 regression is 1.12$\times$ on spawn-only and 1.22$\times$ on spawn+wait (down from 2.0$\times$ before the scheduleActor coalescer and spin-before-park landed).}
-\end{table}
-
-\begin{table}[ht]
-\centering
-\begin{tabular}{rr}
-\toprule
-\textbf{Workers} & \textbf{req/s} \\
-\midrule
-1 & 47,000 \\
-2 & 79,000 \\
-4 & 126,000 \\
-8 & 140,000 \\
-\bottomrule
-\end{tabular}
-\caption{HTTP in-process bench (JIT, 64\,000 requests keep-alive, concurrency 8). 3$\times$ throughput gain from 1 to 8 workers --- I/O-dominated workloads scale linearly to \texttt{PHORM\_WORKERS}.}
 \end{table}
 
 \subsection{Message Ownership and Move Semantics}

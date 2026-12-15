@@ -49,6 +49,11 @@ using DefLookup = std::function<const Instruction*(VReg)>;
 // True iff `v`'s def is a constant-rooted chain (see file header).
 bool isRematerializable(VReg v, const DefLookup& defOf, int depth);
 
+// True iff `d` is a chain's ROOT: it reads no register and no memory that can change (a
+// constant, a pool constant, a fixed address, an unbound zero), so a copy of it with another
+// destination, emitted anywhere, defines the same value.
+bool isRematRootInstr(const Instruction& d);
+
 // Collect v's rematerializable def-chain into `chainOut` in ROOT-FIRST order
 // (the `MOV_RI` first, v's own def last). Returns false (chainOut untouched)
 // if v is not rematerializable. Mirrors isRematerializable's op set exactly.

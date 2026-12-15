@@ -29,6 +29,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 
@@ -137,8 +138,18 @@ private:
     PmScratchPicker makeScratchPicker(const Instruction* nextInstr, const InstrSpan later,
                                       const Instruction* groupNext, const CFGBlock* block,
                                       const std::vector<std::pair<VReg, bool>>& reserved);
+    // `runStart`: where this run's output begins in `output`, which a constant's definition
+    // re-emitted at its readers must precede.
     void breakMoveCycle(std::vector<ParallelMove>& moves, PmScratchPicker& picker,
-                        InstrVec& output, size_t& emittedCount);
+                        InstrVec& output, size_t runStart, size_t& emittedCount);
+
+    // Per resolveAndEmit group: the constants a cycle break re-emitted in place of a move
+    // ((index in output, the register each stands for), which the transfer check reads as that
+    // register's value at the group's start), and the definitions that left dead, erased by
+    // dropDeadRematDefs once the group is checked.
+    std::vector<std::pair<size_t, VReg>> rematMoves_;
+    std::vector<size_t> deadRematDefs_;
+    void dropDeadRematDefs(InstrVec& output);
 
     // Emit a single COPY as the appropriate instruction
     void emitCopy(Instruction& copy, InstrVec& output);

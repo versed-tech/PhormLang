@@ -2,8 +2,11 @@
 
 At `-O2`, Phorm's optimizer turns loops into vector code. The loop vectorizer widens an
 innermost loop so that each iteration handles several elements at once: four doubles in a
-256-bit `ymm` register on an AVX2 machine (`--flag vector-width=512` asks for eight with
-AVX-512, where the processor has it). A runtime check makes sure the arrays do not overlap,
+256-bit `ymm` register, or eight in a 512-bit `zmm` register with AVX-512. By default the
+compiler builds 512-bit loops only on cores with a full 512-bit datapath, such as desktop Zen 5;
+on cores that run 512-bit instructions as two 256-bit halves (Zen 4, mobile Zen 5) and on
+Intel's AVX-512 cores it stays at 256, as gcc and clang do. `--flag vector-width=512` or `256`
+overrides the choice. A runtime check makes sure the arrays do not overlap,
 and the original scalar loop stays behind it, both for that case and for the last few
 elements. The SLP vectorizer packs similar independent operations in straight-line code
 into vector instructions too.
@@ -135,7 +138,7 @@ vec.overlap.b11:
 The vector loop computes four `e^x` an iteration:
 
 ```
-vec.body.b14:
+vec.body.b13:
   vmovupd ymm9, [rax + r9*8 + 0]            ; x[i .. i+3]
   vmovapd ymm10, ymm0
   vfmadd231pd ymm10, ymm9, [rip -> const pool]
@@ -153,15 +156,19 @@ vec.body.b14:
   ...
   vfmadd231pd ymm10, ymm10, ymm11
   vptest ymm13, ymm8                        ; any lane outside the fast range?
-  je -> vec.arm.join.b16
-vec.arm.b15:
-  ...                                       ; the edge cases, all four lanes, then blended in
-vec.arm.join.b16:
+  jne -> vec.arm.b15
+vec.arm.join.b14:
   vmovupd [rcx + r9*8 + 0], ymm10           ; y[i .. i+3]
   add r9, 4
   cmp r9, rdx
-  jb -> spill.edge.b13
-vec.middle.b17:
+  jb -> vec.body.b13
+  jmp -> vec.middle.b16
+vec.arm.b15:
+  ...                                       ; the edge cases, all four lanes, then blended in
+  vblendvpd ymm10, ymm10, ymm8, ymm9
+  vbroadcastsd ymm8, [rip -> const pool]    ; the range constant back, for the next test
+  jmp -> vec.arm.join.b14
+vec.middle.b16:
   cmp rdx, r8                               ; elements left: the scalar loop finishes them
   je -> rangefor.end.b10
 ```
@@ -171,10 +178,15 @@ the two table lookups as `vgatherqpd`, the integer work on the exponent as `vpsl
 `vpaddq`. The scalar loop's branch to the edge cases (a NaN, an infinity, a result too large
 or too small for the fast path) has become one `vptest` per four elements. When any lane
 needs the slow path, all four run it and `vblendvpd` keeps its result only in the lanes that
-needed it.
+needed it. The slow path is placed after the loop and treated as rare, so the common
+iteration runs straight through, and the register it borrows is restored on its own way back
+rather than on every iteration.
 
-The vector loop and the scalar loop give the same results, bit for bit: a test compiles loops
-like this one calling `exp` and `log` both ways and compares a hash of every result.
+The vector loop and the scalar loop give the same results, bit for bit: the conphorm test "a
+loop over Arrays calling exp or log widens and computes what the scalar loop does"
+(`conphorm/test_loop_vectorize.cpp`) runs loops like this one calling `exp` and `log`, checks
+that they widened, and compares a hash of every result with the scalar loop's. The tests tagged
+`[vec-differential]` do the same for the other math functions that widen.
 
 ## Seeing what the vectorizer did with your loop
 
@@ -183,7 +195,7 @@ like this one calling `exp` and `log` both ways and compares a hash of every res
 | `--flag trace-loopvec=1` | For every innermost loop: widened, widened behind a runtime check, or declined, with the reasons. |
 | `--flag dump-code=asm` | The machine code the run would execute (`--flag dump-code-imports=1` adds module functions). |
 | `--flag loop-vectorize=0` | Turns the loop vectorizer off, for comparison. |
-| `--flag vector-width=256` / `512` | The widest vector the vectorizers build; `512` needs AVX-512 (`isa=v4`). |
+| `--flag vector-width=256` / `512` | The widest vector the vectorizers build, instead of the default chosen by core (`auto`); `512` needs AVX-512 (`isa=v4`). |
 
 A loop is most likely to widen when its body reads and writes arrays at the loop index, with
 no calls that cannot be inlined, and when its arrays do not depend on one another. The
