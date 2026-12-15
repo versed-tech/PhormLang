@@ -9,6 +9,7 @@
 - **RAII, generics and preemptive actors**
 - **syntax extended by library code, not the compiler**
 - **its own optimizing backend, no LLVM**
+- **parallel compilation on every core, function by function**
 
 [Why Phorm](#why-phorm) | [A tour](#the-language) | [Spotlights](#spotlights) |
 [Install](#using-a-release) | [Build](#building) | [Reference](#language-reference)
