@@ -202,15 +202,15 @@ Thousands of requests per second, the mean of the three routes:
 
 | server | HTTP, 8 connections | HTTP, 32 | HTTPS, 8 | HTTPS, 32 |
 |---|---:|---:|---:|---:|
-| phorm (framework) | 567 | 762 | 452 | 530 |
-| phorm-min (actors) | 772 | **1250** | 577 | 752 |
-| phorm-min-thr (threads) | 964 | 1161 | 661 | 675 |
-| rust-tokio | 778 | 1131 | 652 | 842 |
-| rust-std (threads) | **986** | 1221 | **746** | **868** |
-| nginx | 604 | 930 | 402 | 520 |
-| node | 237 | 235 | 183 | 181 |
-| fastapi | 19.5 | 26.7 | 17.2 | 25.2 |
-| flask | 16.8 | 18.7 | 15.4 | 17.6 |
+| phorm (framework) | 567 | 762 | 463 | 572 |
+| phorm-min (actors) | 772 | **1250** | 602 | 821 |
+| phorm-min-thr (threads) | 964 | 1161 | 676 | 725 |
+| rust-tokio | 778 | 1131 | 665 | 871 |
+| rust-std (threads) | **986** | 1221 | **756** | **900** |
+| nginx | 604 | 930 | 408 | 514 |
+| node | 237 | 235 | 183 | 184 |
+| fastapi | 19.5 | 26.7 | 19.5 | 26.6 |
+| flask | 16.8 | 18.7 | 19.3 | 18.4 |
 
 ### Windows box
 
@@ -245,11 +245,12 @@ percent there are noise.
   parked actor goes through the scheduler. With 32 the actors serve more requests than the
   threads, over HTTP and HTTPS: 32 threads on 8 cores is what the actor runtime avoids.
 * **HTTPS.** On Linux, Phorm uses OpenSSL and the Rust servers rustls. Over HTTPS the Phorm thread
-  server spends about 1 us more CPU per request than Rust's (`perf` on the Linux box): about 0.3 of
-  it in the TLS library (OpenSSL's part 0.7 us against at most 0.4 for rustls), as much again in the kernel,
-  the rest in the server's own code and the C library. The thread server also gains little from
-  32 HTTPS connections (661 to 675) where Rust's gains 16%, which we have not explained yet. On
-  Windows, Phorm uses Windows' own TLS (SChannel) and is 15-21% ahead of the Rust servers.
+  server spends about 0.65 us more CPU per request than Rust's (3.33 against 2.69 us at 8
+  connections, measured with `bench/http/server_cost.phorm`, clock not capped); over plain HTTP the
+  same pair is 0.22 us apart, so TLS adds about 0.4, most of it OpenSSL's record handling against
+  rustls'. At 32 connections the servers are CPU-bound, and the thread server's 19% behind Rust
+  there is that cost per request (3.87 against 3.22 us). On Windows, Phorm uses Windows' own TLS
+  (SChannel) and is 15-21% ahead of the Rust servers.
 * **The framework.** `server_demo` routes the request, runs the CORS and compression middleware
   and parses the query into a map; that costs 25-40% against the hand-written server. It is
   behind nginx over HTTP (6% at 8 connections, 18% at 32) and a little ahead of it over HTTPS.
