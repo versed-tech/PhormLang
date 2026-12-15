@@ -28,6 +28,7 @@
 #include <conphorm/tools.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -8424,6 +8425,32 @@ TEST_CASE("LoopVec: a table read at an index from the lanes' bits is a qword gat
     CHECK(countOf(u, qgather.c_str()) >= 2);
     CHECK(countOf(d, "vgatherqpd") == 0);
     CHECK(countOf(pr, "vgatherdpd ymm") >= 2);
+    // A gather merges into its destination, so it waits on the value the register held unless
+    // that is zeroed first: every gather, VEX or EVEX (the k-masked forms at 512), follows a
+    // vpxor of its own destination. Without it lut_u's two gathers into one register chain, each
+    // waiting for the last (math's exp f64 ran 26% slower at 512 than at 256 on Zen 5).
+    for (const std::string* fn : {&u, &pr}) {
+        std::istringstream lines(*fn);
+        std::string line, prev;
+        int gathers = 0;
+        while (std::getline(lines, line)) {
+            const size_t g = line.find_first_not_of(" \t");
+            if (g != std::string::npos && (line.compare(g, 7, "vgather") == 0 || line.compare(g, 8, "vpgather") == 0)) {
+                const size_t reg = line.find("mm", g);   // the destination: xmmN / ymmN / zmmN
+                REQUIRE(reg != std::string::npos);
+                size_t end = reg + 2;
+                while (end < line.size() && std::isdigit(static_cast<unsigned char>(line[end]))) end++;
+                const std::string zeroed = "xmm" + line.substr(reg + 2, end - reg - 2) + ",";
+                INFO(prev);
+                INFO(line);
+                CHECK(prev.find("vpxor") != std::string::npos);
+                CHECK(prev.find(zeroed) != std::string::npos);
+                gathers++;
+            }
+            if (line.find_first_not_of(" \t") != std::string::npos) prev = line;
+        }
+        CHECK(gathers >= 2);
+    }
 }
 
 // A parallel move with no free register breaks its cycle through a spill slot (CopyElimSsa),

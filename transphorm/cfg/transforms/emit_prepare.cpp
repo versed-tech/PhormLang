@@ -24,6 +24,7 @@
 // functions ; each public function's switch covers ONLY its own concern.
 
 #include <inphorm/ir_ops.h>          // opToString, isScalarFpMinMax
+#include <inphorm/mem_access.h>      // isVecGather
 #include <inphorm/x64_regs.h>
 
 #include <transphorm/ir_access.h>          // setMemOperand -- an add becoming an lea
@@ -794,6 +795,19 @@ void emit2AddrConvert(Function& func) {
             // them.
             if (is_self_reg_move(instr)) continue;
 
+            // A gather merges into rd where its mask is clear, VEX and EVEX forms alike: zero
+            // rd first. Under an all-ones mask that keeps it from waiting on the value rd held
+            // (two gathers into one register a loop iteration otherwise chain through it, each
+            // waiting for the last); under an arm's lanes (whose other lanes the arm's merge
+            // discards) it makes the lanes it does not read 0 rather than whatever the register
+            // held.
+            if (isVecGather(op)) {
+                Instruction z{Op::VPXOR_RR};
+                z.rd = z.rs1 = z.rs2 = instr.rd;
+                z.size = 16;
+                prefix_buf.push_back(z);
+            }
+
             switch (op) {
                 // ------------------------------------------------------------
                 // 3-addr -> 2-addr conversion
@@ -862,21 +876,6 @@ void emit2AddrConvert(Function& func) {
                 case Op::XOR_RM:
                     normalize_arith_rm(instr, prefix_buf);
                     break;
-
-                // A gather merges into rd where its mask is clear: zero rd first. Under an
-                // all-ones mask that keeps it from waiting on the value rd held; under an
-                // arm's lanes (whose other lanes the arm's merge discards) it makes the lanes
-                // it does not read 0 rather than whatever the register held.
-                case Op::VPGATHERDD_RM:
-                case Op::VGATHERDPS_RM:
-                case Op::VGATHERDPD_RM:
-                case Op::VGATHERQPD_RM: {
-                    Instruction z{Op::VPXOR_RR};
-                    z.rd = z.rs1 = z.rs2 = instr.rd;
-                    z.size = 16;
-                    prefix_buf.push_back(z);
-                    break;
-                }
 
                 // ------------------------------------------------------------
                 // SSE arithmetic
