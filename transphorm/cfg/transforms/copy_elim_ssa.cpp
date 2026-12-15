@@ -48,7 +48,7 @@ struct ParallelMove {
     // (pmRematSource): the move re-emits that definition into `dst` and reads no register.
     // `rematOf` is the register it stands for, which the transfer check reads it as.
     bool remat = false;
-    Instruction rematDef;
+    Instruction rematDef{};
     VReg rematOf = NO_REG;
 };
 
