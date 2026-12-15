@@ -4,9 +4,11 @@
 ![platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20(x86--64)-blue)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**A systems language with no garbage collector and no lifetime annotations, whose compiler
-checks that no pointer outlives what it points into, whose syntax the library can extend, and
-whose own backend competes with LLVM's.**
+**A systems language with:**
+- **pointer-lifetime checks without annotations**
+- **RAII, generics and preemptive actors**
+- **syntax extended by library code, not the compiler**
+- **its own optimizing backend, no LLVM**
 
 [Why Phorm](#why-phorm) | [A tour](#the-language) | [Spotlights](#spotlights) |
 [Install](#using-a-release) | [Build](#building) | [Reference](#language-reference)
