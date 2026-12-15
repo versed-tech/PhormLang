@@ -125,6 +125,36 @@ TEST_CASE("InlineParams: a numeric argument is converted, not aliased, into its 
     CHECK(result.value() == 32863);
 }
 
+TEST_CASE("InlineParams: a captured pointer passed to a borrowed parameter is read, not aliased",
+          "[inline][params][closure][exec][regression]") {
+    // Shared state reached through a captured pointer (reference ch06): the closure's `op`
+    // lives in its environment, so its home holds the ADDRESS of the pointer, not the
+    // pointer. Inlining push(op, r) bound push's borrowed `arr` to that home as if it held
+    // the pointer, so push grew the environment as an array and freed a pointer it never
+    // allocated (-O1 and -O2, where push is auto-inlined).
+    Strng source = R"(
+        import array;
+        struct Rd { i64 dst; i64 edge; i64 x; }
+        #noinline function each(i64 n, closure(const Rd) -> void visit) -> void {
+            for 0..n : k { Rd r; r.dst = k; r.edge = k * 2; r.x = k * 3; visit(r); }
+        }
+        #noinline function reads_of(i64 n) -> Rd[] {
+            Rd[] out;
+            Rd[]* op = &out;
+            each(n, closure(const Rd r) -> void { push(op, r); });
+            return out;
+        }
+        function main() -> int {
+            const Rd[] v = reads_of(3);
+            return len(v) == 3 ? 0 : 1;
+        }
+    )";
+
+    auto result = Runtime().run(source, g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
+}
+
 TEST_CASE("InlineParams: a field address of a by-address parameter keeps its SROA credit",
           "[inline][params][sroa]") {
     // `&t.a` is a constant offset into the parameter (LLVM's SROAArgValues): the loads of

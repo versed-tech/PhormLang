@@ -932,14 +932,18 @@ void IRGen::bindInlineAliasVar(const InlineParamSite& site, const InlinePreEvalA
     // leave the inlined param with no storage. isPointerParam=true means the
     // home holds the address, so member access reads through either a
     // register base or a `mov reg, [rbp+off]` load of the pointer value.
+    //
+    // A pointer variable whose home holds the ADDRESS of its storage (a closure's
+    // captured pointer lives in the environment) is not the pointer: its value is
+    // read first, or the parameter would alias the storage the pointer sits in.
     } else if (!paramType->isPointer() && callerVar.type &&
                callerVar.type->pointsTo(paramType) &&
                types_.needsCleanup(paramType)) {
         const Home& h = callerVar.home;
-        declareVar(fd.paramNames[i],
-                   VarInfo(h.inRegister() ? Home::ofRegister(h.reg, paramType, true)
-                                          : Home::ofSlot(h.slot, paramType, true),
-                           Drop::Never, Own::Borrowed, paramType));
+        const Home home = h.holdsAddress()    ? Home::ofRegister(inlineArgAsCaller(site, false), paramType, true)
+                          : h.inRegister()    ? Home::ofRegister(h.reg, paramType, true)
+                                              : Home::ofSlot(h.slot, paramType, true);
+        declareVar(fd.paramNames[i], VarInfo(home, Drop::Never, Own::Borrowed, paramType));
     // Same shape -- arg is `T*`, param is a by-value `T` -- but the type
     // does NOT need cleanup, so the parameter is a VALUE and the callee
     // may assign to it. Binding the caller's pointer as a borrow (the
