@@ -11,8 +11,13 @@
 // Mirrors the Phorm harness's setup/prep/run/checksum and parameters exactly:
 // matmul n=512 Bsize=32, sha1 1 MiB, iters 20M, fib n=30, reps=5.
 
-#include <windows.h>   // QueryPerformance* — TSC calibration
-#include <intrin.h>    // __rdtsc
+#if defined(_WIN32)
+#  include <windows.h>   // QueryPerformance* -- TSC calibration
+#  include <intrin.h>    // __rdtsc
+#else
+#  include <time.h>        // clock_gettime -- TSC calibration
+#  include <x86intrin.h>   // __rdtsc, _mm_lfence
+#endif
 #include <cmath>       // std::floor (run_band's checksum)
 #include <cstdio>
 #include <cstring>
@@ -177,16 +182,26 @@ static volatile long long g_sink;   // defeat dead-store elimination of results
 
 // ---- timing: rdtsc cycles, calibrated to us via the invariant TSC ----------
 static double g_tsc_hz = 0.0;
-static void calibrate_tsc() {
-    LARGE_INTEGER qf, q0, q1;
+// Seconds on the OS's monotonic clock, for calibrating the TSC against.
+static double monotonic_seconds() {
+#if defined(_WIN32)
+    LARGE_INTEGER qf, q;
     QueryPerformanceFrequency(&qf);
-    QueryPerformanceCounter(&q0);
+    QueryPerformanceCounter(&q);
+    return double(q.QuadPart) / double(qf.QuadPart);
+#else
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
+#endif
+}
+static void calibrate_tsc() {
+    const double s0 = monotonic_seconds();
     unsigned long long c0 = __rdtsc();
-    LARGE_INTEGER target; target.QuadPart = q0.QuadPart + qf.QuadPart / 20; // ~50ms
-    do { QueryPerformanceCounter(&q1); } while (q1.QuadPart < target.QuadPart);
+    double s1 = s0;
+    do { s1 = monotonic_seconds(); } while (s1 - s0 < 0.05);   // ~50ms
     unsigned long long c1 = __rdtsc();
-    double secs = double(q1.QuadPart - q0.QuadPart) / double(qf.QuadPart);
-    g_tsc_hz = double(c1 - c0) / secs;
+    g_tsc_hz = double(c1 - c0) / (s1 - s0);
 }
 static inline unsigned long long rdtsc_lfence() {
     _mm_lfence(); unsigned long long t = __rdtsc(); _mm_lfence(); return t;

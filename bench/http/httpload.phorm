@@ -23,7 +23,23 @@ export struct LoadResult {
     int    ok;           // responses that arrived with a 200 status
     int    attempted;
     double elapsed_ms;
+    // Each 200 response's latency, in microseconds: from writing the request to having the whole
+    // response (with keep-alive off, from opening the connection), as nearest-rank percentiles.
+    // Closed loop: a connection sends its next request when the last one is answered, so these are
+    // the latencies at the throughput the run reached, not at a fixed offered rate.
+    double p50_us;
+    double p90_us;
+    double p99_us;
+    double p999_us;
 };
+
+// The nearest-rank `q` quantile (0 < q <= 1) of `sorted`, which is in ascending order.
+function _quantile(const double[] sorted, double q) -> double {
+    if (empty(sorted)) { return 0.0; }
+    size_t rank = size_t(ceil(q * double(len(sorted))));
+    if (rank < 1) { rank = 1; }
+    return sorted[rank - 1];
+}
 
 // One load connection: a socket, or a TLS session over one (HTTPS). Every read and write of the
 // generator goes through it, so plain and HTTPS runs share the request loop.
@@ -225,6 +241,16 @@ function _http_load(const string host, int port, const string path, int total,
     resize(results, concurrency);
     int* rp = begin(results);
 
+    // Every request's latency, in us (-1: it failed). Worker w fills its own slice, from offs[w],
+    // allocated here so the timed region allocates nothing.
+    double[] lat;
+    resize(lat, total);
+    double* lp = begin(lat);
+    int[] offs;
+    resize(offs, concurrency);
+    for 1..concurrency : ci { offs[ci] = offs[ci - 1] + counts[ci - 1]; }
+    int* op = begin(offs);
+
     bool use_ka = keepalive != 0;
     size_t t0 = timer_start();
 
@@ -240,17 +266,24 @@ function _http_load(const string host, int port, const string path, int total,
         u8<16384> buf;
         u8* bp = begin(buf);
         int ok = 0;
+        double* my_lat = lp +@ op[worker];
+        for 0..my_count : i { my_lat[i] = -1.0; }
 
         if (use_ka) {
             _LoadConn conn = _load_connect(host, port, trust, timeout_ms);
             if (!conn.open) { return; }
             int last = my_count - 1;
             for 0..my_count : i {
+                const u64 sent = timer_start();
                 if (i < last) { _load_write(&conn, ka_ptr, ka_len); }
                 else { _load_write(&conn, close_ptr, close_len); }
                 bool reusable = true;
-                if (_read_response(&conn, bp, 16384, &reusable)) { ++ok; }
-                else { reusable = false; }
+                if (_read_response(&conn, bp, 16384, &reusable)) {
+                    my_lat[i] = timer_elapsed_us(sent);
+                    ++ok;
+                } else {
+                    reusable = false;
+                }
                 // A close-only server (Flask/Werkzeug answers every request
                 // with Connection: close) would otherwise get the next request
                 // written into a dead socket, and the read would block until
@@ -265,11 +298,15 @@ function _http_load(const string host, int port, const string path, int total,
             _load_close(&conn);
         } else {
             for 0..my_count : i {
+                const u64 opened = timer_start();
                 _LoadConn conn = _load_connect(host, port, trust, timeout_ms);
                 if (conn.open) {
                     _load_write(&conn, close_ptr, close_len);
                     bool reusable = true;
-                    if (_read_response(&conn, bp, 16384, &reusable)) { ++ok; }
+                    if (_read_response(&conn, bp, 16384, &reusable)) {
+                        my_lat[i] = timer_elapsed_us(opened);
+                        ++ok;
+                    }
                     _load_close(&conn);
                 }
             }
@@ -281,5 +318,12 @@ function _http_load(const string host, int port, const string path, int total,
     int ok_total = 0;
     for 0..concurrency : w { ok_total += results[w]; }
     res.ok = ok_total;
+    double[] answered;
+    for lat : v { if (v >= 0.0) { push(answered, v); } }
+    sort(answered);
+    res.p50_us = _quantile(answered, 0.5);
+    res.p90_us = _quantile(answered, 0.9);
+    res.p99_us = _quantile(answered, 0.99);
+    res.p999_us = _quantile(answered, 0.999);
     return res;
 }

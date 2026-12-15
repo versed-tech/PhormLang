@@ -182,6 +182,12 @@ needed it. The slow path is placed after the loop and treated as rare, so the co
 iteration runs straight through, and the register it borrows is restored on its own way back
 rather than on every iteration.
 
+How accurate they are: `scripts/selftests/math_selftest.phorm` compares `exp` and `log` with
+correctly rounded results at a few thousand points across their range (run it with
+`TK_VERBOSE=1` for the counts). In double precision, `exp` is correctly rounded at all but 7 of
+4191 points and `log` at all but 2 of 3664, and no result is off by more than 1 ulp; the same
+test checks that the vector form returns the scalar form's bits at every point.
+
 The vector loop and the scalar loop give the same results, bit for bit: the conphorm test "a
 loop over Arrays calling exp or log widens and computes what the scalar loop does"
 (`conphorm/test_loop_vectorize.cpp`) runs loops like this one calling `exp` and `log`, checks

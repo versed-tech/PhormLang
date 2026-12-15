@@ -173,6 +173,32 @@ function _stamp_text(string ver, bool vectorize) -> string {
     return s;
 }
 
+// The executable a config's harness is built into, in OUTDIR: `bench_<cfg>`, with `.exe` on
+// Windows.
+function twin_exe(string cfg) -> string {
+    #if (PLATFORM == "Windows")
+        return string("bench_") + cfg + ".exe";
+    #else
+        return string("bench_") + cfg;
+    #endif
+}
+
+// A reference compiler column: its config name, the program to run, and its command-line style
+// (native_cc's: "clang", "gcc" or "msvc").
+struct RefCc { string cfg; string exe; string style; }
+
+// The reference columns this platform has: MSVC on Windows only. Every one listed must build the
+// corpus (run_hardened_pipeline bails otherwise), so a column is here only where its compiler is.
+function reference_ccs() -> RefCc[] {
+    RefCc[] out;
+    push(out, RefCc{"clang", "clang++", "clang"});
+    push(out, RefCc{"gcc", "g++", "gcc"});
+    #if (PLATFORM == "Windows")
+        push(out, RefCc{"msvc", "cl", "msvc"});
+    #endif
+    return out;
+}
+
 // Compile + link one binary. `style` is "clang", "gcc" or "msvc": it picks the
 // option syntax (-O2/-o vs MSVC /O2 /Fe:) AND the vectorizer-off spelling, which
 // is NOT shared between the two unix-style compilers -- gcc REJECTS clang's
@@ -187,7 +213,7 @@ function _stamp_text(string ver, bool vectorize) -> string {
 // passed in rather than probed here because the caller already has it, and each
 // probe is a process spawn.
 function compile(string name, string exe, string style, bool vectorize, string ver) -> bool {
-    string out = string("bench_") + name + ".exe";
+    string out = twin_exe(name);
     string exe_path = OUTDIR + string("/") + out;
     string stamp_path = OUTDIR + string("/") + name + ".stamp";
     string want = _stamp_text(ver, vectorize);
@@ -238,7 +264,7 @@ function compile(string name, string exe, string style, bool vectorize, string v
 // pass that manufactures vector code, as the C columns' flags do (cc_flags): a vectorized
 // Phorm column against scalar C measured the vectorizer, not the code.
 function build_phorm(bool vectorize) -> bool {
-    string out = OUTDIR + "/bench_phorm.exe";
+    string out = OUTDIR + "/" + twin_exe("phorm");
     string[] argv = [phorm_exe_of(ROOT), "-O2", "--aot"];
     if (!vectorize) { for phorm_scalar_flags() : f { push(argv, f); } }
     push(argv, _win(ROOT + "/bench/harness.phorm"));
@@ -345,7 +371,7 @@ function packed_simd_functions(string obj) -> oset<string> {
 // Run a built binary and echo its BENCHRESULT/CHECKSUM lines.
 function run_binary(string name) -> bool {
     string[] argv;
-    push(argv, OUTDIR + string("/bench_") + name + ".exe");  // abs path: CreateProcess won't search cwd
+    push(argv, OUTDIR + string("/") + twin_exe(name));  // abs path: CreateProcess won't search cwd
     ProcResult<ProcessResult> r = run(argv, run_opts());
     if (r.tag == Result<string, ProcessResult>::error) {
         print(`[native]   run failed: {r.error}`);
@@ -393,12 +419,11 @@ function run_one_round_ex(string cfg, string mask_hex) -> RunOutcome {
     string[] argv;
     RunOpts opts = RunOpts();   // stdout/stderr Capture by default
     opts.affinity_mask = parse_hex_u64(mask_hex);
+    argv = [_win(OUTDIR + "/" + twin_exe(cfg))];
     if (cfg == "phorm") {
-        argv = [_win(OUTDIR + "/bench_phorm.exe")];
         // harness.phorm takes the whole comma-separated list as argv[1].
         if (!empty(BENCH_KERNELS)) { push(argv, BENCH_KERNELS); }
     } else {
-        argv = [_win(OUTDIR + "/bench_" + cfg + ".exe")];
         // kernels/cpp/harness.cpp matches argv entries one name at a time.
         for split_csv(BENCH_KERNELS) : k { push(argv, k); }
     }
@@ -428,10 +453,18 @@ function run_hardened_pipeline(int rounds, string mask_hex, bool vectorize,
     // OUTDIR is the compilers' cwd (objs + exe land here); create it so a fresh
     // checkout doesn't fail CreateProcess with error 267 (invalid directory).
     must(mkdir(OUTDIR));
-    bool ok_clang = compile("clang", "clang++", "clang", vectorize, compiler_version("clang++"));
-    bool ok_gcc   = compile("gcc",   "g++",     "gcc",   vectorize, compiler_version("g++"));
-    bool ok_msvc  = compile("msvc",  "cl",      "msvc",  vectorize, compiler_version("cl"));
-    // BAIL if ANY twin failed to build, not only if all three did.
+    string[] cfgs = ["phorm"];
+    string failed = "";
+    bool ok_msvc = false;
+    for reference_ccs() : cc {
+        if (compile(cc.cfg, cc.exe, cc.style, vectorize, compiler_version(cc.exe))) {
+            push(cfgs, cc.cfg);
+            if (cc_is_msvc(cc.style)) { ok_msvc = true; }
+        } else {
+            failed += (empty(failed) ? "" : ",") + cc.cfg;
+        }
+    }
+    // BAIL if ANY twin failed to build, not only if all of them did.
     //
     // Aborting only when nothing compiled would let one broken twin silently
     // DROP that column: `cfgs` below is built from these flags, and
@@ -441,8 +474,8 @@ function run_hardened_pipeline(int rounds, string mask_hex, bool vectorize,
     // recorded run then enters results.db with a column that was never
     // measured. A compiler that cannot build the corpus is a broken bench, not
     // a smaller one.
-    if (!ok_clang || !ok_gcc || !ok_msvc) {
-        print(`[bench_native] twin build FAILED (clang={ok_clang} gcc={ok_gcc} msvc={ok_msvc}) -- aborting`);
+    if (!empty(failed)) {
+        print(`[bench_native] twin build FAILED ({failed}) -- aborting`);
         return 1;
     }
     if (!build_phorm(vectorize)) {
@@ -452,11 +485,6 @@ function run_hardened_pipeline(int rounds, string mask_hex, bool vectorize,
 
     string saved = powercfg_pin(parse_hex_u64(mask_hex));
     print(`[bench_native] clock pinned (turbo capped), affinity={mask_hex}, rounds={rounds}, mode={mode_label}`);
-
-    string[] cfgs = ["phorm"];
-    if (ok_clang) { push(cfgs, "clang"); }
-    if (ok_gcc)   { push(cfgs, "gcc"); }
-    if (ok_msvc)  { push(cfgs, "msvc"); }
 
     // Flat data store : key is `tag#cfg`, value is round-mins. Avoids the
     // nested `umap<umap<>>` instantiation Phorm chokes on.
@@ -642,13 +670,12 @@ function run_hardened_pipeline(int rounds, string mask_hex, bool vectorize,
         string[] ov_cols;
         string[] ov_keys;
         string[] ov_vals;
-        for cfgs : c {
-            if (c == "phorm") { continue; }   // the phorm column's identity is the SHA
-            string exe = (c == "clang") ? string("clang++")
-                       : (c == "gcc")   ? string("g++") : string("cl");
-            string ver = compiler_version(exe);
+        // The phorm column's identity is the SHA; the reference columns', their compiler.
+        for reference_ccs() : cc {
+            if (!contains(cfgs, cc.cfg)) { continue; }
+            string ver = compiler_version(cc.exe);
             if (empty(ver)) { continue; }
-            push(ov_cols, c);
+            push(ov_cols, cc.cfg);
             push(ov_keys, string("compiler"));
             push(ov_vals, ver);
         }
@@ -743,16 +770,16 @@ function main(int argc, char** argv) -> int {
     if (rounds > 0) { return run_hardened_pipeline(rounds, mask_hex, vectorize, db_path); }
 
     // Legacy paths : just build or build-and-run-once.
-    print(vectorize ? "[native] mode: VECTORIZED (clang+gcc+msvc -O2)"
-                    : "[native] mode: scalar (clang -fno-vectorize, gcc -fno-tree-vectorize, msvc /DPHORM_NOVEC)");
-    bool ok_clang = compile("clang", "clang++", "clang", vectorize, compiler_version("clang++"));
-    bool ok_gcc   = compile("gcc",   "g++",     "gcc",   vectorize, compiler_version("g++"));
-    bool ok_msvc  = compile("msvc",  "cl",      "msvc",  vectorize, compiler_version("cl"));
-    if (!build_only) {
-        if (ok_clang) { run_binary("clang"); }
-        if (ok_gcc)   { run_binary("gcc"); }
-        if (ok_msvc)  { run_binary("msvc"); }
+    string columns = "";
+    for reference_ccs() : cc { columns += (empty(columns) ? "" : ", ") + cc.cfg; }
+    print(vectorize ? `[native] mode: VECTORIZED ({columns} at their -O2)`
+                    : `[native] mode: scalar ({columns} with their vectorizers off)`);
+    bool any = false;
+    for reference_ccs() : cc {
+        if (!compile(cc.cfg, cc.exe, cc.style, vectorize, compiler_version(cc.exe))) { continue; }
+        any = true;
+        if (!build_only) { run_binary(cc.cfg); }
     }
-    if (!ok_clang && !ok_gcc && !ok_msvc) { print("[native] no compiler succeeded"); return 1; }
+    if (!any) { print("[native] no compiler succeeded"); return 1; }
     return 0;
 }

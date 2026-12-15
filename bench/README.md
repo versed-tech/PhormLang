@@ -7,9 +7,10 @@ against their usual opponents.
 
 Run every command from the repository root. The drivers spawn
 `x64/Release/phorm.exe` from the checkout they live in, so build Release first
-(see the main README, "Building"). The drivers target Windows: they pin the clock with
-`powercfg` (a failure to do so is reported, not fatal) and the MSVC column uses
-`cl.exe`.
+(see the main README, "Building"). On Windows the drivers pin the clock with `powercfg` (a
+failure to do so is reported, not fatal) and the MSVC column uses `cl.exe`. `native.phorm`
+also runs on Linux, with clang and gcc as its reference columns (there is no MSVC there) and the
+affinity mask applied with `sched_setaffinity`.
 
 ## Read this before quoting a number
 

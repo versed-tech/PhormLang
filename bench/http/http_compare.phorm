@@ -64,6 +64,23 @@ function Endpoint(string tag, string path) -> Endpoint {
     return e;
 }
 
+// The percentiles the latency table reports, in its row order.
+const string[] LATENCY_QUANTILES = ["p50", "p90", "p99", "p99.9"];
+
+// One round's percentiles of `lr` for `server` on endpoint `tag`, appended to `latency`.
+function record_latency(umap<string, double[]>* latency, const string tag, const string server,
+                        const LoadResult* lr) -> void {
+    const double[] vals = [lr.p50_us, lr.p90_us, lr.p99_us, lr.p999_us];
+    for LATENCY_QUANTILES : q, i {
+        const string key = tag + " " + q + "#" + server;
+        if (!contains(latency, key)) {
+            double[] none;
+            set(latency, key, none);
+        }
+        push(get(latency, key), vals[i]);
+    }
+}
+
 function main(int argc, char** argv) -> int {
     const ServerEnv env = server_env(argv[0], 3);
 
@@ -153,6 +170,8 @@ function main(int argc, char** argv) -> int {
     if (!empty(demo_aot)) { print(`[http_compare] phorm: the AOT image {demo_aot}`); }
 
     umap<string, double[]> data;
+    // Latency percentiles, each round's: "<endpoint> <pNN>#<server>" -> us.
+    umap<string, double[]> latency;
     oset<string> all_tags;
     string[] labels;
     for servers : s { push(labels, s.label); }
@@ -196,6 +215,7 @@ function main(int argc, char** argv) -> int {
                 double us_per_req = (lr.elapsed_ms * 1000.0) / double(lr.ok);
                 push(pairs, ep.tag);
                 push(pairs, to_string(us_per_req));
+                record_latency(&latency, ep.tag, spec.label, &lr);
             }
             if (!empty(pairs)) { record_round(&data, &all_tags, spec.label, pairs); }
 
@@ -234,6 +254,23 @@ function main(int argc, char** argv) -> int {
         }
         print(row);
     }
+    print("");
+    print(`Latency (us, each request's; trimmed mean over rounds of each round's percentile; {keepalive != 0 ? "write to full response" : "connect to full response"}):`);
+    print("");
+    print(header);
+    for tag_list : tag {
+        for LATENCY_QUANTILES : q {
+            string row = pad_right(tag + " " + q, 14);
+            for labels : l {
+                string key = tag + " " + q + "#" + l;
+                row += pad_left(contains(&latency, key) ? to_fixed(trimmed_mean(*get(&latency, key)), 0) : string("-"), 15);
+            }
+            print(row);
+        }
+    }
+    print("");
+    print("Closed loop: each connection sends its next request once the last is answered,");
+    print("so a row is the latency at the throughput above, not at a fixed offered rate.");
     print("");
     print("Every stack answers the same request with the same bytes, and the load");
     print("client is Phorm, so the generator is not the bottleneck. Read a delta only");
