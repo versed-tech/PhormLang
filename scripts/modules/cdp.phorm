@@ -540,10 +540,15 @@ export function navigate(Browser* b, const string url) -> CdpResult<bool> {
 // The page reloaded, as by the browser's reload button (localStorage and cookies kept).
 export function reload(Browser* b) -> CdpResult<bool> {
     _await_storage_in_browser(b, "reload")!;
+    // The old document is marked, so the wait below knows the new one: a load event alone is not
+    // tied to this reload, and a read in a new document whose parser had not yet reached its
+    // inline script saw the old count (a third beast gate, 2026-12-15, after the storage wait).
+    evaluate(b, "window.__cdpReloading = true")!;
     b.loaded = false;
     umap<string, JsonValue> none;
     cdp_call(b, "Page.reload", json_obj(none))!;
-    return _await_load(b, "reload");
+    _await_load(b, "reload")!;
+    return wait_for(b, "window.__cdpReloading === undefined && document.readyState === 'complete'", b.timeout_ms);
 }
 
 // Waits (up to the timeout) until the browser process holds the page's localStorage as the page
