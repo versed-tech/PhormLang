@@ -606,42 +606,42 @@ const EncDesc kEncTable[] = {
     /* [585] Op::VADDPD_RC          */ { EncDesc::EncKind::SINGLE        , 1306, 3, 1734, 3 },
     /* [586] Op::VSUBPD_RC          */ { EncDesc::EncKind::SINGLE        , 1309, 3, 1737, 3 },
     /* [587] Op::VMULPD_RC          */ { EncDesc::EncKind::SINGLE        , 1312, 3, 1740, 3 },
-    /* [588] Op::VPAND_RC           */ { EncDesc::EncKind::SINGLE        , 1315, 3, 0, 0 },
-    /* [589] Op::VPOR_RC            */ { EncDesc::EncKind::SINGLE        , 1318, 3, 0, 0 },
-    /* [590] Op::VPXOR_RC           */ { EncDesc::EncKind::SINGLE        , 1321, 3, 0, 0 },
-    /* [591] Op::VPADDQ_RC          */ { EncDesc::EncKind::SINGLE        , 1324, 3, 1743, 3 },
-    /* [592] Op::VPSUBQ_RC          */ { EncDesc::EncKind::SINGLE        , 1327, 3, 1746, 3 },
+    /* [588] Op::VPAND_RC           */ { EncDesc::EncKind::SINGLE        , 1315, 3, 1743, 3 },
+    /* [589] Op::VPOR_RC            */ { EncDesc::EncKind::SINGLE        , 1318, 3, 1746, 3 },
+    /* [590] Op::VPXOR_RC           */ { EncDesc::EncKind::SINGLE        , 1321, 3, 1749, 3 },
+    /* [591] Op::VPADDQ_RC          */ { EncDesc::EncKind::SINGLE        , 1324, 3, 1752, 3 },
+    /* [592] Op::VPSUBQ_RC          */ { EncDesc::EncKind::SINGLE        , 1327, 3, 1755, 3 },
     /* [593] Op::FMA_PD_RCA         */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
     /* [594] Op::FMA_PD_RCM         */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
-    /* [595] Op::VFMADD213PD_RC     */ { EncDesc::EncKind::SINGLE        , 1330, 3, 1749, 3 },
-    /* [596] Op::VFMADD231PD_RC     */ { EncDesc::EncKind::SINGLE        , 1333, 3, 1752, 3 },
-    /* [597] Op::VADDPD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1336, 3, 1755, 3 },
-    /* [598] Op::VSUBPD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1339, 3, 1758, 3 },
-    /* [599] Op::VMULPD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1342, 3, 1761, 3 },
-    /* [600] Op::VADDPS_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1345, 3, 1764, 3 },
-    /* [601] Op::VSUBPS_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1348, 3, 1767, 3 },
-    /* [602] Op::VMULPS_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1351, 3, 1770, 3 },
-    /* [603] Op::VPAND_RM_MEM       */ { EncDesc::EncKind::SINGLE        , 1354, 3, 1773, 3 },
-    /* [604] Op::VPXOR_RM_MEM       */ { EncDesc::EncKind::SINGLE        , 1357, 3, 1776, 3 },
-    /* [605] Op::VPADDQ_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1360, 3, 1779, 3 },
-    /* [606] Op::VPSUBQ_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1363, 3, 1782, 3 },
+    /* [595] Op::VFMADD213PD_RC     */ { EncDesc::EncKind::SINGLE        , 1330, 3, 1758, 3 },
+    /* [596] Op::VFMADD231PD_RC     */ { EncDesc::EncKind::SINGLE        , 1333, 3, 1761, 3 },
+    /* [597] Op::VADDPD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1336, 3, 1764, 3 },
+    /* [598] Op::VSUBPD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1339, 3, 1767, 3 },
+    /* [599] Op::VMULPD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1342, 3, 1770, 3 },
+    /* [600] Op::VADDPS_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1345, 3, 1773, 3 },
+    /* [601] Op::VSUBPS_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1348, 3, 1776, 3 },
+    /* [602] Op::VMULPS_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1351, 3, 1779, 3 },
+    /* [603] Op::VPAND_RM_MEM       */ { EncDesc::EncKind::SINGLE        , 1354, 3, 1782, 3 },
+    /* [604] Op::VPXOR_RM_MEM       */ { EncDesc::EncKind::SINGLE        , 1357, 3, 1785, 3 },
+    /* [605] Op::VPADDQ_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1360, 3, 1788, 3 },
+    /* [606] Op::VPSUBQ_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1363, 3, 1791, 3 },
     /* [607] Op::VPCMPGTQ_RM_MEM    */ { EncDesc::EncKind::SINGLE        , 1366, 3, 0, 0 },
     /* [608] Op::VPTEST_RR          */ { EncDesc::EncKind::SINGLE        , 1369, 1, 0, 0 },
-    /* [609] Op::VFMADD132PD_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1370, 3, 1785, 3 },
+    /* [609] Op::VFMADD132PD_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1370, 3, 1794, 3 },
     /* [610] Op::VPEXTRQ_RRI        */ { EncDesc::EncKind::SINGLE        , 1373, 1, 0, 0 },
     /* [611] Op::VINSERTF128_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1374, 3, 0, 0 },
     /* [612] Op::VMOVHPD_RM_MEM     */ { EncDesc::EncKind::SINGLE        , 1377, 3, 0, 0 },
-    /* [613] Op::VPERMD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1380, 3, 1788, 3 },
-    /* [614] Op::VADDPS_RC          */ { EncDesc::EncKind::SINGLE        , 1383, 3, 1791, 3 },
-    /* [615] Op::VSUBPS_RC          */ { EncDesc::EncKind::SINGLE        , 1386, 3, 1794, 3 },
-    /* [616] Op::VMULPS_RC          */ { EncDesc::EncKind::SINGLE        , 1389, 3, 1797, 3 },
-    /* [617] Op::VPADDD_RC          */ { EncDesc::EncKind::SINGLE        , 1392, 3, 1800, 3 },
-    /* [618] Op::VPSUBD_RC          */ { EncDesc::EncKind::SINGLE        , 1395, 3, 1803, 3 },
+    /* [613] Op::VPERMD_RM_MEM      */ { EncDesc::EncKind::SINGLE        , 1380, 3, 1797, 3 },
+    /* [614] Op::VADDPS_RC          */ { EncDesc::EncKind::SINGLE        , 1383, 3, 1800, 3 },
+    /* [615] Op::VSUBPS_RC          */ { EncDesc::EncKind::SINGLE        , 1386, 3, 1803, 3 },
+    /* [616] Op::VMULPS_RC          */ { EncDesc::EncKind::SINGLE        , 1389, 3, 1806, 3 },
+    /* [617] Op::VPADDD_RC          */ { EncDesc::EncKind::SINGLE        , 1392, 3, 1809, 3 },
+    /* [618] Op::VPSUBD_RC          */ { EncDesc::EncKind::SINGLE        , 1395, 3, 1812, 3 },
     /* [619] Op::VPCMPGTD_RC        */ { EncDesc::EncKind::SINGLE        , 1398, 3, 0, 0 },
     /* [620] Op::FMA_PS_RCA         */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
     /* [621] Op::FMA_PS_RCM         */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
-    /* [622] Op::VFMADD213PS_RC     */ { EncDesc::EncKind::SINGLE        , 1401, 3, 1806, 3 },
-    /* [623] Op::VFMADD231PS_RC     */ { EncDesc::EncKind::SINGLE        , 1404, 3, 1809, 3 },
+    /* [622] Op::VFMADD213PS_RC     */ { EncDesc::EncKind::SINGLE        , 1401, 3, 1815, 3 },
+    /* [623] Op::VFMADD231PS_RC     */ { EncDesc::EncKind::SINGLE        , 1404, 3, 1818, 3 },
     /* [624] Op::FNMA_SD_RRR        */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
     /* [625] Op::FNMA_SS_RRR        */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
     /* [626] Op::FNMA_PD_RRR        */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
@@ -650,14 +650,14 @@ const EncDesc kEncTable[] = {
     /* [629] Op::VFNMADD213SD_RR    */ { EncDesc::EncKind::SINGLE        , 1408, 1, 0, 0 },
     /* [630] Op::VFNMADD231SS_RR    */ { EncDesc::EncKind::SINGLE        , 1409, 1, 0, 0 },
     /* [631] Op::VFNMADD231SD_RR    */ { EncDesc::EncKind::SINGLE        , 1410, 1, 0, 0 },
-    /* [632] Op::VFNMADD213PS_RR    */ { EncDesc::EncKind::SINGLE        , 1411, 1, 1812, 1 },
-    /* [633] Op::VFNMADD213PD_RR    */ { EncDesc::EncKind::SINGLE        , 1412, 1, 1813, 1 },
+    /* [632] Op::VFNMADD213PS_RR    */ { EncDesc::EncKind::SINGLE        , 1411, 1, 1821, 1 },
+    /* [633] Op::VFNMADD213PD_RR    */ { EncDesc::EncKind::SINGLE        , 1412, 1, 1822, 1 },
     /* [634] Op::VFNMADD213SS_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1413, 3, 0, 0 },
     /* [635] Op::VFNMADD213SD_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1416, 3, 0, 0 },
     /* [636] Op::VFNMADD231SS_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1419, 3, 0, 0 },
     /* [637] Op::VFNMADD231SD_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1422, 3, 0, 0 },
-    /* [638] Op::VFNMADD213PD_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1425, 3, 1814, 3 },
-    /* [639] Op::VFNMADD213PS_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1428, 3, 1817, 3 },
+    /* [638] Op::VFNMADD213PD_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1425, 3, 1823, 3 },
+    /* [639] Op::VFNMADD213PS_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1428, 3, 1826, 3 },
     /* [640] Op::VPERM2F128_RRRI    */ { EncDesc::EncKind::SINGLE        , 1431, 1, 0, 0 },
     /* [641] Op::SMULH_RR           */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
     /* [642] Op::UMULH_RR           */ { EncDesc::EncKind::NONE          , 0, 1, 0, 0 },
@@ -665,16 +665,16 @@ const EncDesc kEncTable[] = {
     /* [644] Op::MUL_R              */ { EncDesc::EncKind::BY_SIZE       , 1436, 1, 0, 0 },
     /* [645] Op::VPMOVZXBD_X_RM     */ { EncDesc::EncKind::SINGLE        , 1440, 3, 0, 0 },
     /* [646] Op::VPMOVSXBD_X_RM     */ { EncDesc::EncKind::SINGLE        , 1443, 3, 0, 0 },
-    /* [647] Op::VPMOVZXBQ_RM       */ { EncDesc::EncKind::SINGLE        , 1446, 3, 1820, 3 },
-    /* [648] Op::VPMOVSXBQ_RM       */ { EncDesc::EncKind::SINGLE        , 1449, 3, 1823, 3 },
-    /* [649] Op::VPMOVZXWD_RM       */ { EncDesc::EncKind::SINGLE        , 1452, 3, 1826, 3 },
-    /* [650] Op::VPMOVSXWD_RM       */ { EncDesc::EncKind::SINGLE        , 1455, 3, 1829, 3 },
-    /* [651] Op::VPMOVZXWQ_RM       */ { EncDesc::EncKind::SINGLE        , 1458, 3, 1832, 3 },
-    /* [652] Op::VPMOVSXWQ_RM       */ { EncDesc::EncKind::SINGLE        , 1461, 3, 1835, 3 },
+    /* [647] Op::VPMOVZXBQ_RM       */ { EncDesc::EncKind::SINGLE        , 1446, 3, 1829, 3 },
+    /* [648] Op::VPMOVSXBQ_RM       */ { EncDesc::EncKind::SINGLE        , 1449, 3, 1832, 3 },
+    /* [649] Op::VPMOVZXWD_RM       */ { EncDesc::EncKind::SINGLE        , 1452, 3, 1835, 3 },
+    /* [650] Op::VPMOVSXWD_RM       */ { EncDesc::EncKind::SINGLE        , 1455, 3, 1838, 3 },
+    /* [651] Op::VPMOVZXWQ_RM       */ { EncDesc::EncKind::SINGLE        , 1458, 3, 1841, 3 },
+    /* [652] Op::VPMOVSXWQ_RM       */ { EncDesc::EncKind::SINGLE        , 1461, 3, 1844, 3 },
     /* [653] Op::VFMADD132SD_RM_MEM */ { EncDesc::EncKind::SINGLE        , 1464, 3, 0, 0 },
-    /* [654] Op::VMOVDDUP_RR        */ { EncDesc::EncKind::SINGLE        , 1467, 1, 1838, 1 },
+    /* [654] Op::VMOVDDUP_RR        */ { EncDesc::EncKind::SINGLE        , 1467, 1, 1847, 1 },
     /* [655] Op::VPBLENDVB_RR       */ { EncDesc::EncKind::SINGLE        , 1468, 1, 0, 0 },
-    /* [656] Op::VPBLENDMB_RR       */ { EncDesc::EncKind::SINGLE        , 1469, 0, 1839, 1 },
+    /* [656] Op::VPBLENDMB_RR       */ { EncDesc::EncKind::SINGLE        , 1469, 0, 1848, 1 },
 };
 
 const size_t kEncTableSize = sizeof(kEncTable) / sizeof(kEncTable[0]);
@@ -4173,199 +4173,217 @@ const EncRow kEncodingPool[] = {
     { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
     // [1742] Op::VMULPD_RC EVEX size=64 variant=2 (fasm="vmulpd", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1743] Op::VPADDQ_RC EVEX size=64 variant=0 (fasm="vpaddq", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1744] Op::VPADDQ_RC EVEX size=64 variant=1 (fasm="vpaddq", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1745] Op::VPADDQ_RC EVEX size=64 variant=2 (fasm="vpaddq", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1746] Op::VPSUBQ_RC EVEX size=64 variant=0 (fasm="vpsubq", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1747] Op::VPSUBQ_RC EVEX size=64 variant=1 (fasm="vpsubq", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1748] Op::VPSUBQ_RC EVEX size=64 variant=2 (fasm="vpsubq", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1749] Op::VFMADD213PD_RC EVEX size=64 variant=0 (fasm="vfmadd213pd", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0627 },
-    // [1750] Op::VFMADD213PD_RC EVEX size=64 variant=1 (fasm="vfmadd213pd", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0627 },
-    // [1751] Op::VFMADD213PD_RC EVEX size=64 variant=2 (fasm="vfmadd213pd", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0627 },
-    // [1752] Op::VFMADD231PD_RC EVEX size=64 variant=0 (fasm="vfmadd231pd", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0627 },
-    // [1753] Op::VFMADD231PD_RC EVEX size=64 variant=1 (fasm="vfmadd231pd", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0627 },
-    // [1754] Op::VFMADD231PD_RC EVEX size=64 variant=2 (fasm="vfmadd231pd", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0627 },
-    // [1755] Op::VADDPD_RM_MEM EVEX size=64 variant=0 (fasm="vaddpd", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1756] Op::VADDPD_RM_MEM EVEX size=64 variant=1 (fasm="vaddpd", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1757] Op::VADDPD_RM_MEM EVEX size=64 variant=2 (fasm="vaddpd", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1758] Op::VSUBPD_RM_MEM EVEX size=64 variant=0 (fasm="vsubpd", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1759] Op::VSUBPD_RM_MEM EVEX size=64 variant=1 (fasm="vsubpd", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1760] Op::VSUBPD_RM_MEM EVEX size=64 variant=2 (fasm="vsubpd", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1761] Op::VMULPD_RM_MEM EVEX size=64 variant=0 (fasm="vmulpd", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1762] Op::VMULPD_RM_MEM EVEX size=64 variant=1 (fasm="vmulpd", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1763] Op::VMULPD_RM_MEM EVEX size=64 variant=2 (fasm="vmulpd", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1764] Op::VADDPS_RM_MEM EVEX size=64 variant=0 (fasm="vaddps", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
-    // [1765] Op::VADDPS_RM_MEM EVEX size=64 variant=1 (fasm="vaddps", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
-    // [1766] Op::VADDPS_RM_MEM EVEX size=64 variant=2 (fasm="vaddps", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
-    // [1767] Op::VSUBPS_RM_MEM EVEX size=64 variant=0 (fasm="vsubps", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
-    // [1768] Op::VSUBPS_RM_MEM EVEX size=64 variant=1 (fasm="vsubps", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
-    // [1769] Op::VSUBPS_RM_MEM EVEX size=64 variant=2 (fasm="vsubps", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
-    // [1770] Op::VMULPS_RM_MEM EVEX size=64 variant=0 (fasm="vmulps", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
-    // [1771] Op::VMULPS_RM_MEM EVEX size=64 variant=1 (fasm="vmulps", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
-    // [1772] Op::VMULPS_RM_MEM EVEX size=64 variant=2 (fasm="vmulps", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
-    // [1773] Op::VPAND_RM_MEM EVEX size=64 variant=0 (fasm="vpandq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1743] Op::VPAND_RC EVEX size=64 variant=0 (fasm="vpandq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xDB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1774] Op::VPAND_RM_MEM EVEX size=64 variant=1 (fasm="vpandq", predicate=Predicate::DISP_FITS_I8)
+    // [1744] Op::VPAND_RC EVEX size=64 variant=1 (fasm="vpandq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xDB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1775] Op::VPAND_RM_MEM EVEX size=64 variant=2 (fasm="vpandq", predicate=Predicate::ALWAYS)
+    // [1745] Op::VPAND_RC EVEX size=64 variant=2 (fasm="vpandq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xDB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1776] Op::VPXOR_RM_MEM EVEX size=64 variant=0 (fasm="vpxorq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1746] Op::VPOR_RC EVEX size=64 variant=0 (fasm="vporq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0xEB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1747] Op::VPOR_RC EVEX size=64 variant=1 (fasm="vporq", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0xEB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1748] Op::VPOR_RC EVEX size=64 variant=2 (fasm="vporq", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0xEB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1749] Op::VPXOR_RC EVEX size=64 variant=0 (fasm="vpxorq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xEF,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1777] Op::VPXOR_RM_MEM EVEX size=64 variant=1 (fasm="vpxorq", predicate=Predicate::DISP_FITS_I8)
+    // [1750] Op::VPXOR_RC EVEX size=64 variant=1 (fasm="vpxorq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xEF,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1778] Op::VPXOR_RM_MEM EVEX size=64 variant=2 (fasm="vpxorq", predicate=Predicate::ALWAYS)
+    // [1751] Op::VPXOR_RC EVEX size=64 variant=2 (fasm="vpxorq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xEF,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1779] Op::VPADDQ_RM_MEM EVEX size=64 variant=0 (fasm="vpaddq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1752] Op::VPADDQ_RC EVEX size=64 variant=0 (fasm="vpaddq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1780] Op::VPADDQ_RM_MEM EVEX size=64 variant=1 (fasm="vpaddq", predicate=Predicate::DISP_FITS_I8)
+    // [1753] Op::VPADDQ_RC EVEX size=64 variant=1 (fasm="vpaddq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1781] Op::VPADDQ_RM_MEM EVEX size=64 variant=2 (fasm="vpaddq", predicate=Predicate::ALWAYS)
+    // [1754] Op::VPADDQ_RC EVEX size=64 variant=2 (fasm="vpaddq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1782] Op::VPSUBQ_RM_MEM EVEX size=64 variant=0 (fasm="vpsubq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1755] Op::VPSUBQ_RC EVEX size=64 variant=0 (fasm="vpsubq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
-    // [1783] Op::VPSUBQ_RM_MEM EVEX size=64 variant=1 (fasm="vpsubq", predicate=Predicate::DISP_FITS_I8)
+    // [1756] Op::VPSUBQ_RC EVEX size=64 variant=1 (fasm="vpsubq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
-    // [1784] Op::VPSUBQ_RM_MEM EVEX size=64 variant=2 (fasm="vpsubq", predicate=Predicate::ALWAYS)
+    // [1757] Op::VPSUBQ_RC EVEX size=64 variant=2 (fasm="vpsubq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
-    // [1785] Op::VFMADD132PD_RM_MEM EVEX size=64 variant=0 (fasm="vfmadd132pd", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x98,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0627 },
-    // [1786] Op::VFMADD132PD_RM_MEM EVEX size=64 variant=1 (fasm="vfmadd132pd", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x98,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0627 },
-    // [1787] Op::VFMADD132PD_RM_MEM EVEX size=64 variant=2 (fasm="vfmadd132pd", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x98,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0627 },
-    // [1788] Op::VPERMD_RM_MEM EVEX size=64 variant=0 (fasm="vpermd", predicate=Predicate::DISP_ZERO_BASE_OK)
-    { /*opcode=*/{0x36,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0E25 },
-    // [1789] Op::VPERMD_RM_MEM EVEX size=64 variant=1 (fasm="vpermd", predicate=Predicate::DISP_FITS_I8)
-    { /*opcode=*/{0x36,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0E25 },
-    // [1790] Op::VPERMD_RM_MEM EVEX size=64 variant=2 (fasm="vpermd", predicate=Predicate::ALWAYS)
-    { /*opcode=*/{0x36,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0E25 },
-    // [1791] Op::VADDPS_RC EVEX size=64 variant=0 (fasm="vaddps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1758] Op::VFMADD213PD_RC EVEX size=64 variant=0 (fasm="vfmadd213pd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0627 },
+    // [1759] Op::VFMADD213PD_RC EVEX size=64 variant=1 (fasm="vfmadd213pd", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0627 },
+    // [1760] Op::VFMADD213PD_RC EVEX size=64 variant=2 (fasm="vfmadd213pd", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0627 },
+    // [1761] Op::VFMADD231PD_RC EVEX size=64 variant=0 (fasm="vfmadd231pd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0627 },
+    // [1762] Op::VFMADD231PD_RC EVEX size=64 variant=1 (fasm="vfmadd231pd", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0627 },
+    // [1763] Op::VFMADD231PD_RC EVEX size=64 variant=2 (fasm="vfmadd231pd", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0627 },
+    // [1764] Op::VADDPD_RM_MEM EVEX size=64 variant=0 (fasm="vaddpd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1765] Op::VADDPD_RM_MEM EVEX size=64 variant=1 (fasm="vaddpd", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1766] Op::VADDPD_RM_MEM EVEX size=64 variant=2 (fasm="vaddpd", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1767] Op::VSUBPD_RM_MEM EVEX size=64 variant=0 (fasm="vsubpd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1768] Op::VSUBPD_RM_MEM EVEX size=64 variant=1 (fasm="vsubpd", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1769] Op::VSUBPD_RM_MEM EVEX size=64 variant=2 (fasm="vsubpd", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1770] Op::VMULPD_RM_MEM EVEX size=64 variant=0 (fasm="vmulpd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1771] Op::VMULPD_RM_MEM EVEX size=64 variant=1 (fasm="vmulpd", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1772] Op::VMULPD_RM_MEM EVEX size=64 variant=2 (fasm="vmulpd", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1773] Op::VADDPS_RM_MEM EVEX size=64 variant=0 (fasm="vaddps", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
-    // [1792] Op::VADDPS_RC EVEX size=64 variant=1 (fasm="vaddps", predicate=Predicate::DISP_FITS_I8)
+    // [1774] Op::VADDPS_RM_MEM EVEX size=64 variant=1 (fasm="vaddps", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
-    // [1793] Op::VADDPS_RC EVEX size=64 variant=2 (fasm="vaddps", predicate=Predicate::ALWAYS)
+    // [1775] Op::VADDPS_RM_MEM EVEX size=64 variant=2 (fasm="vaddps", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
-    // [1794] Op::VSUBPS_RC EVEX size=64 variant=0 (fasm="vsubps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1776] Op::VSUBPS_RM_MEM EVEX size=64 variant=0 (fasm="vsubps", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
-    // [1795] Op::VSUBPS_RC EVEX size=64 variant=1 (fasm="vsubps", predicate=Predicate::DISP_FITS_I8)
+    // [1777] Op::VSUBPS_RM_MEM EVEX size=64 variant=1 (fasm="vsubps", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
-    // [1796] Op::VSUBPS_RC EVEX size=64 variant=2 (fasm="vsubps", predicate=Predicate::ALWAYS)
+    // [1778] Op::VSUBPS_RM_MEM EVEX size=64 variant=2 (fasm="vsubps", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
-    // [1797] Op::VMULPS_RC EVEX size=64 variant=0 (fasm="vmulps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1779] Op::VMULPS_RM_MEM EVEX size=64 variant=0 (fasm="vmulps", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
-    // [1798] Op::VMULPS_RC EVEX size=64 variant=1 (fasm="vmulps", predicate=Predicate::DISP_FITS_I8)
+    // [1780] Op::VMULPS_RM_MEM EVEX size=64 variant=1 (fasm="vmulps", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
-    // [1799] Op::VMULPS_RC EVEX size=64 variant=2 (fasm="vmulps", predicate=Predicate::ALWAYS)
+    // [1781] Op::VMULPS_RM_MEM EVEX size=64 variant=2 (fasm="vmulps", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
-    // [1800] Op::VPADDD_RC EVEX size=64 variant=0 (fasm="vpaddd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1782] Op::VPAND_RM_MEM EVEX size=64 variant=0 (fasm="vpandq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0xDB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1783] Op::VPAND_RM_MEM EVEX size=64 variant=1 (fasm="vpandq", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0xDB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1784] Op::VPAND_RM_MEM EVEX size=64 variant=2 (fasm="vpandq", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0xDB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1785] Op::VPXOR_RM_MEM EVEX size=64 variant=0 (fasm="vpxorq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0xEF,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1786] Op::VPXOR_RM_MEM EVEX size=64 variant=1 (fasm="vpxorq", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0xEF,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1787] Op::VPXOR_RM_MEM EVEX size=64 variant=2 (fasm="vpxorq", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0xEF,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1788] Op::VPADDQ_RM_MEM EVEX size=64 variant=0 (fasm="vpaddq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1789] Op::VPADDQ_RM_MEM EVEX size=64 variant=1 (fasm="vpaddq", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1790] Op::VPADDQ_RM_MEM EVEX size=64 variant=2 (fasm="vpaddq", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0xD4,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1791] Op::VPSUBQ_RM_MEM EVEX size=64 variant=0 (fasm="vpsubq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0617 },
+    // [1792] Op::VPSUBQ_RM_MEM EVEX size=64 variant=1 (fasm="vpsubq", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0617 },
+    // [1793] Op::VPSUBQ_RM_MEM EVEX size=64 variant=2 (fasm="vpsubq", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0xFB,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0617 },
+    // [1794] Op::VFMADD132PD_RM_MEM EVEX size=64 variant=0 (fasm="vfmadd132pd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x98,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0627 },
+    // [1795] Op::VFMADD132PD_RM_MEM EVEX size=64 variant=1 (fasm="vfmadd132pd", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x98,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0627 },
+    // [1796] Op::VFMADD132PD_RM_MEM EVEX size=64 variant=2 (fasm="vfmadd132pd", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x98,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0627 },
+    // [1797] Op::VPERMD_RM_MEM EVEX size=64 variant=0 (fasm="vpermd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x36,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0E25 },
+    // [1798] Op::VPERMD_RM_MEM EVEX size=64 variant=1 (fasm="vpermd", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x36,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0E25 },
+    // [1799] Op::VPERMD_RM_MEM EVEX size=64 variant=2 (fasm="vpermd", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x36,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0E25 },
+    // [1800] Op::VADDPS_RC EVEX size=64 variant=0 (fasm="vaddps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
+    // [1801] Op::VADDPS_RC EVEX size=64 variant=1 (fasm="vaddps", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
+    // [1802] Op::VADDPS_RC EVEX size=64 variant=2 (fasm="vaddps", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x58,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
+    // [1803] Op::VSUBPS_RC EVEX size=64 variant=0 (fasm="vsubps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
+    // [1804] Op::VSUBPS_RC EVEX size=64 variant=1 (fasm="vsubps", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
+    // [1805] Op::VSUBPS_RC EVEX size=64 variant=2 (fasm="vsubps", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x5C,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
+    // [1806] Op::VMULPS_RC EVEX size=64 variant=0 (fasm="vmulps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0611 },
+    // [1807] Op::VMULPS_RC EVEX size=64 variant=1 (fasm="vmulps", predicate=Predicate::DISP_FITS_I8)
+    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0611 },
+    // [1808] Op::VMULPS_RC EVEX size=64 variant=2 (fasm="vmulps", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x59,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0611 },
+    // [1809] Op::VPADDD_RC EVEX size=64 variant=0 (fasm="vpaddd", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xFE,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0615 },
-    // [1801] Op::VPADDD_RC EVEX size=64 variant=1 (fasm="vpaddd", predicate=Predicate::DISP_FITS_I8)
+    // [1810] Op::VPADDD_RC EVEX size=64 variant=1 (fasm="vpaddd", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xFE,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0615 },
-    // [1802] Op::VPADDD_RC EVEX size=64 variant=2 (fasm="vpaddd", predicate=Predicate::ALWAYS)
+    // [1811] Op::VPADDD_RC EVEX size=64 variant=2 (fasm="vpaddd", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xFE,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0615 },
-    // [1803] Op::VPSUBD_RC EVEX size=64 variant=0 (fasm="vpsubd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1812] Op::VPSUBD_RC EVEX size=64 variant=0 (fasm="vpsubd", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xFA,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0615 },
-    // [1804] Op::VPSUBD_RC EVEX size=64 variant=1 (fasm="vpsubd", predicate=Predicate::DISP_FITS_I8)
+    // [1813] Op::VPSUBD_RC EVEX size=64 variant=1 (fasm="vpsubd", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xFA,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0615 },
-    // [1805] Op::VPSUBD_RC EVEX size=64 variant=2 (fasm="vpsubd", predicate=Predicate::ALWAYS)
+    // [1814] Op::VPSUBD_RC EVEX size=64 variant=2 (fasm="vpsubd", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xFA,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0615 },
-    // [1806] Op::VFMADD213PS_RC EVEX size=64 variant=0 (fasm="vfmadd213ps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1815] Op::VFMADD213PS_RC EVEX size=64 variant=0 (fasm="vfmadd213ps", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0625 },
-    // [1807] Op::VFMADD213PS_RC EVEX size=64 variant=1 (fasm="vfmadd213ps", predicate=Predicate::DISP_FITS_I8)
+    // [1816] Op::VFMADD213PS_RC EVEX size=64 variant=1 (fasm="vfmadd213ps", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0625 },
-    // [1808] Op::VFMADD213PS_RC EVEX size=64 variant=2 (fasm="vfmadd213ps", predicate=Predicate::ALWAYS)
+    // [1817] Op::VFMADD213PS_RC EVEX size=64 variant=2 (fasm="vfmadd213ps", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xA8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0625 },
-    // [1809] Op::VFMADD231PS_RC EVEX size=64 variant=0 (fasm="vfmadd231ps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1818] Op::VFMADD231PS_RC EVEX size=64 variant=0 (fasm="vfmadd231ps", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0625 },
-    // [1810] Op::VFMADD231PS_RC EVEX size=64 variant=1 (fasm="vfmadd231ps", predicate=Predicate::DISP_FITS_I8)
+    // [1819] Op::VFMADD231PS_RC EVEX size=64 variant=1 (fasm="vfmadd231ps", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0625 },
-    // [1811] Op::VFMADD231PS_RC EVEX size=64 variant=2 (fasm="vfmadd231ps", predicate=Predicate::ALWAYS)
+    // [1820] Op::VFMADD231PS_RC EVEX size=64 variant=2 (fasm="vfmadd231ps", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xB8,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0625 },
-    // [1812] Op::VFNMADD213PS_RR EVEX size=64 variant=0 (fasm="vfnmadd213ps", predicate=Predicate::ALWAYS)
+    // [1821] Op::VFNMADD213PS_RR EVEX size=64 variant=0 (fasm="vfnmadd213ps", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0025 },
-    // [1813] Op::VFNMADD213PD_RR EVEX size=64 variant=0 (fasm="vfnmadd213pd", predicate=Predicate::ALWAYS)
+    // [1822] Op::VFNMADD213PD_RR EVEX size=64 variant=0 (fasm="vfnmadd213pd", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0027 },
-    // [1814] Op::VFNMADD213PD_RM_MEM EVEX size=64 variant=0 (fasm="vfnmadd213pd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1823] Op::VFNMADD213PD_RM_MEM EVEX size=64 variant=0 (fasm="vfnmadd213pd", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0627 },
-    // [1815] Op::VFNMADD213PD_RM_MEM EVEX size=64 variant=1 (fasm="vfnmadd213pd", predicate=Predicate::DISP_FITS_I8)
+    // [1824] Op::VFNMADD213PD_RM_MEM EVEX size=64 variant=1 (fasm="vfnmadd213pd", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0627 },
-    // [1816] Op::VFNMADD213PD_RM_MEM EVEX size=64 variant=2 (fasm="vfnmadd213pd", predicate=Predicate::ALWAYS)
+    // [1825] Op::VFNMADD213PD_RM_MEM EVEX size=64 variant=2 (fasm="vfnmadd213pd", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0627 },
-    // [1817] Op::VFNMADD213PS_RM_MEM EVEX size=64 variant=0 (fasm="vfnmadd213ps", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1826] Op::VFNMADD213PS_RM_MEM EVEX size=64 variant=0 (fasm="vfnmadd213ps", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0625 },
-    // [1818] Op::VFNMADD213PS_RM_MEM EVEX size=64 variant=1 (fasm="vfnmadd213ps", predicate=Predicate::DISP_FITS_I8)
+    // [1827] Op::VFNMADD213PS_RM_MEM EVEX size=64 variant=1 (fasm="vfnmadd213ps", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0625 },
-    // [1819] Op::VFNMADD213PS_RM_MEM EVEX size=64 variant=2 (fasm="vfnmadd213ps", predicate=Predicate::ALWAYS)
+    // [1828] Op::VFNMADD213PS_RM_MEM EVEX size=64 variant=2 (fasm="vfnmadd213ps", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0xAC,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0625 },
-    // [1820] Op::VPMOVZXBQ_RM EVEX size=64 variant=0 (fasm="vpmovzxbq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1829] Op::VPMOVZXBQ_RM EVEX size=64 variant=0 (fasm="vpmovzxbq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x32,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x04A5 },
-    // [1821] Op::VPMOVZXBQ_RM EVEX size=64 variant=1 (fasm="vpmovzxbq", predicate=Predicate::DISP_FITS_I8)
+    // [1830] Op::VPMOVZXBQ_RM EVEX size=64 variant=1 (fasm="vpmovzxbq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x32,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x04A5 },
-    // [1822] Op::VPMOVZXBQ_RM EVEX size=64 variant=2 (fasm="vpmovzxbq", predicate=Predicate::ALWAYS)
+    // [1831] Op::VPMOVZXBQ_RM EVEX size=64 variant=2 (fasm="vpmovzxbq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x32,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x04A5 },
-    // [1823] Op::VPMOVSXBQ_RM EVEX size=64 variant=0 (fasm="vpmovsxbq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1832] Op::VPMOVSXBQ_RM EVEX size=64 variant=0 (fasm="vpmovsxbq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x22,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x04A5 },
-    // [1824] Op::VPMOVSXBQ_RM EVEX size=64 variant=1 (fasm="vpmovsxbq", predicate=Predicate::DISP_FITS_I8)
+    // [1833] Op::VPMOVSXBQ_RM EVEX size=64 variant=1 (fasm="vpmovsxbq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x22,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x04A5 },
-    // [1825] Op::VPMOVSXBQ_RM EVEX size=64 variant=2 (fasm="vpmovsxbq", predicate=Predicate::ALWAYS)
+    // [1834] Op::VPMOVSXBQ_RM EVEX size=64 variant=2 (fasm="vpmovsxbq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x22,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x04A5 },
-    // [1826] Op::VPMOVZXWD_RM EVEX size=64 variant=0 (fasm="vpmovzxwd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1835] Op::VPMOVZXWD_RM EVEX size=64 variant=0 (fasm="vpmovzxwd", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x33,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x05A5 },
-    // [1827] Op::VPMOVZXWD_RM EVEX size=64 variant=1 (fasm="vpmovzxwd", predicate=Predicate::DISP_FITS_I8)
+    // [1836] Op::VPMOVZXWD_RM EVEX size=64 variant=1 (fasm="vpmovzxwd", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x33,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x05A5 },
-    // [1828] Op::VPMOVZXWD_RM EVEX size=64 variant=2 (fasm="vpmovzxwd", predicate=Predicate::ALWAYS)
+    // [1837] Op::VPMOVZXWD_RM EVEX size=64 variant=2 (fasm="vpmovzxwd", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x33,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x05A5 },
-    // [1829] Op::VPMOVSXWD_RM EVEX size=64 variant=0 (fasm="vpmovsxwd", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1838] Op::VPMOVSXWD_RM EVEX size=64 variant=0 (fasm="vpmovsxwd", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x23,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x05A5 },
-    // [1830] Op::VPMOVSXWD_RM EVEX size=64 variant=1 (fasm="vpmovsxwd", predicate=Predicate::DISP_FITS_I8)
+    // [1839] Op::VPMOVSXWD_RM EVEX size=64 variant=1 (fasm="vpmovsxwd", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x23,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x05A5 },
-    // [1831] Op::VPMOVSXWD_RM EVEX size=64 variant=2 (fasm="vpmovsxwd", predicate=Predicate::ALWAYS)
+    // [1840] Op::VPMOVSXWD_RM EVEX size=64 variant=2 (fasm="vpmovsxwd", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x23,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x05A5 },
-    // [1832] Op::VPMOVZXWQ_RM EVEX size=64 variant=0 (fasm="vpmovzxwq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1841] Op::VPMOVZXWQ_RM EVEX size=64 variant=0 (fasm="vpmovzxwq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x34,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0525 },
-    // [1833] Op::VPMOVZXWQ_RM EVEX size=64 variant=1 (fasm="vpmovzxwq", predicate=Predicate::DISP_FITS_I8)
+    // [1842] Op::VPMOVZXWQ_RM EVEX size=64 variant=1 (fasm="vpmovzxwq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x34,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0525 },
-    // [1834] Op::VPMOVZXWQ_RM EVEX size=64 variant=2 (fasm="vpmovzxwq", predicate=Predicate::ALWAYS)
+    // [1843] Op::VPMOVZXWQ_RM EVEX size=64 variant=2 (fasm="vpmovzxwq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x34,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0525 },
-    // [1835] Op::VPMOVSXWQ_RM EVEX size=64 variant=0 (fasm="vpmovsxwq", predicate=Predicate::DISP_ZERO_BASE_OK)
+    // [1844] Op::VPMOVSXWQ_RM EVEX size=64 variant=0 (fasm="vpmovsxwq", predicate=Predicate::DISP_ZERO_BASE_OK)
     { /*opcode=*/{0x24,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x01, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_ZERO_BASE_OK, /*evex_info=*/0x0525 },
-    // [1836] Op::VPMOVSXWQ_RM EVEX size=64 variant=1 (fasm="vpmovsxwq", predicate=Predicate::DISP_FITS_I8)
+    // [1845] Op::VPMOVSXWQ_RM EVEX size=64 variant=1 (fasm="vpmovsxwq", predicate=Predicate::DISP_FITS_I8)
     { /*opcode=*/{0x24,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x02, /*imm_size=*/0, /*disp_size=*/1, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::DISP_FITS_I8, /*evex_info=*/0x0525 },
-    // [1837] Op::VPMOVSXWQ_RM EVEX size=64 variant=2 (fasm="vpmovsxwq", predicate=Predicate::ALWAYS)
+    // [1846] Op::VPMOVSXWQ_RM EVEX size=64 variant=2 (fasm="vpmovsxwq", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x24,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x03, /*imm_size=*/0, /*disp_size=*/4, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0525 },
-    // [1838] Op::VMOVDDUP_RR EVEX size=64 variant=0 (fasm="vmovddup", predicate=Predicate::ALWAYS)
+    // [1847] Op::VMOVDDUP_RR EVEX size=64 variant=0 (fasm="vmovddup", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x12,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x001F },
-    // [1839] Op::VPBLENDMB_RR EVEX size=64 variant=0 (fasm="vpblendmb", predicate=Predicate::ALWAYS)
+    // [1848] Op::VPBLENDMB_RR EVEX size=64 variant=0 (fasm="vpblendmb", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x66,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0025 },
 };
 
