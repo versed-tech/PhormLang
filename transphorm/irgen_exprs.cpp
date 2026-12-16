@@ -4305,10 +4305,11 @@ VReg IRGen::emitBuiltinCompoundArith(VReg lhs, VReg rhs, ISymbol lexeme,
         auto targetFP = isD ? types_.builtins().t_double : types_.builtins().t_float;
         Op fop = selectFloatArithOp(base, isD);
 
-        // The right side converts from its OWN type: an int added to a double
-        // accumulator is an int until it is converted.
+        // Both callers generate the right side against the target's type, which widens it
+        // (genValue -> applyAutoDeref), so it arrives in that type. Converting it again from
+        // its source type read a widened float as a float: `s += f` added 0 for 0.5f.
         VReg xs1 = ensureInXmm(lhs, targetType, targetFP);
-        VReg xs2 = ensureInXmm(rhs, getExprType(rhsNode), targetFP);
+        VReg xs2 = ensureInXmm(rhs, targetType, targetFP);
         return emitFpArith(fop, isD, allocXmmFor(targetFP), lhs, rhs, xs1, xs2);
     }
 

@@ -43,6 +43,42 @@ function main() -> int {
     REQUIRE_FALSE(result.has_value());
 }
 
+TEST_CASE("Compound assignment - a float right side widens into a double once",
+          "[operators][compound][float][regression][exec]") {
+    // The right side is generated against the target's type, which already widens it; the
+    // compound arithmetic then widened it again from its source type, so a float became a
+    // double and was read once more as a float: `s += f` added the low half of the double,
+    // 0 for 0.5f. Integers survived only because a second widening of an XMM value they
+    // never matched was a no-op.
+    Runtime rt;
+    auto result = rt.run(R"(
+import array;
+function main() -> int {
+    const float f = 0.5f;
+    float[] a = [0.25f, 4.0f];
+    double s = 1.0;
+    s += f;                    // 1.5
+    s -= a[0];                 // 1.25
+    s *= a[1];                 // 5
+    s /= f;                    // 10
+    double[] v = [1.0, 2.0];
+    for v : d { d += f; }      // through the auto-deref binding: 1.5, 2.5
+    i32 n = -3;
+    u32 m = 4000000000;
+    double w = 0.0;
+    w += n;
+    w += m;                    // integers still widen from their own type
+    int bad = 0;
+    if (s != 10.0) { bad += 1; }
+    if (v[0] != 1.5 || v[1] != 2.5) { bad += 10; }
+    if (w != 3999999997.0) { bad += 100; }
+    return bad;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
+
 TEST_CASE("#operator - using undefined custom op is error", "[operators][custom-op][error]") {
     Runtime rt;
     auto result = rt.run(R"(
