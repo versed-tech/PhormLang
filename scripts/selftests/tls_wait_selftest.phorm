@@ -71,6 +71,62 @@ actor client() receives int {
     transport_teardown(&t);
 }
 
+// One try: s_server on a port the OS picks, and the client against it.
+struct ServerTry {
+    bool ok;          // the client got through
+    bool lost_port;   // the server had exited before the client could connect
+    string why;       // what went wrong, with what the server said
+};
+
+function try_server(const string cert, const string key, const string dir) -> ServerTry {
+    ServerTry t;
+    g_shortWait = "";
+    g_longWait = "";
+    g_waitedS = 0;
+    g_stillOpen = false;
+    // A port the OS chooses, freed for the server: a fixed one can be any other process's.
+    Socket probe = listen(0);
+    if (probe.tag == Socket::error) {
+        t.why = `listen: {probe.error}`;
+        return t;
+    }
+    g_port = local_port(probe);
+    close_socket(probe);
+
+    const string errors = `{dir}/s_server.err`;
+    string feed = `sleep {SILENT_S}; printf 'HELLO\\n'; sleep 60`;
+    // exec: the process started IS s_server (its input the feed), so its exit is seen; in a pipe
+    // the shell would outlive it, waiting on the feed's sleep.
+    string serve = `exec openssl s_server -quiet -naccept 1 -accept {g_port} -cert {cert} -key {key} 2> {errors} < <({feed})`;
+    string[] argv = ["bash", "-c", serve];
+    RunOpts opts = RunOpts();
+    opts.kill_tree = true;
+    ProcResult<Process> server = start(&argv, opts);
+    if (server.tag != ProcResult<Process>::ok) {
+        t.why = `start s_server: {server.error}`;
+        return t;
+    }
+    Process srv = server.ok;
+
+    actor<client>* a = spawn<128>(client);
+    send(a, 1);
+    while (alive(a)) { sleep_ms(50); }
+    t.ok = g_shortWait != "could not connect";
+    const Optional<int> exited = try_wait(&srv);
+    if (!t.ok) {
+        const FsResult<string> err = read_text(errors);
+        const string said = err.tag == FsResult<string>::ok ? trim(err.ok) : string("(no stderr)");
+        if (exited.tag == Optional<int>::value) {
+            t.lost_port = true;
+            t.why = `s_server on port {g_port} exited ({exited.value}) before the client connected: {said}`;
+        } else {
+            t.why = `could not connect to s_server on port {g_port}, which still runs: {said}`;
+        }
+    }
+    if (exited.tag == Optional<int>::none && kill(&srv).tag != ProcResult<bool>::ok) { print("  (could not stop s_server)"); }
+    return t;
+}
+
 function main() -> int {
     expect_checks(4);
     int fails = 0;
@@ -92,26 +148,17 @@ function main() -> int {
         for 0..4 : i { fails += ok("(skipped: no openssl)", true); }
         return fails;
     }
-    // A port the OS chooses, freed for the server: a fixed one can be any other process's.
-    Socket probe = listen(0);
-    if (probe.tag == Socket::error) { return ok(`listen: {probe.error}`, false); }
-    g_port = local_port(probe);
-    close_socket(probe);
-
-    string feed = `sleep {SILENT_S}; printf 'HELLO\\n'; sleep 60`;
-    string serve = `({feed}) | exec openssl s_server -quiet -naccept 1 -accept {g_port} -cert {cert} -key {key}`;
-    string[] argv = ["sh", "-c", serve];
-    RunOpts opts = RunOpts();
-    opts.kill_tree = true;
-    ProcResult<Process> server = start(&argv, opts);
-    if (server.tag != ProcResult<Process>::ok) { return ok(`start s_server: {server.error}`, false); }
-    Process srv = server.ok;
     setenv("SSL_CERT_FILE", data(cert));
-
-    actor<client>* a = spawn<128>(client);
-    send(a, 1);
-    while (alive(a)) { sleep_ms(50); }
-    if (kill(&srv).tag != ProcResult<bool>::ok) { print("  (could not stop s_server)"); }
+    // The port is free between the probe's close and the server's bind, and anything else running
+    // (the gate's other networked tests) can be handed it as its own local port: the server then
+    // exits at startup. Such a try is started again on a new port; any other failure is reported.
+    for 0..3 : n {
+        const ServerTry t = try_server(cert, key, dir);
+        if (t.ok) { break; }
+        g_shortWait = t.why;
+        if (!t.lost_port) { break; }
+        print(`  (try {n + 1}: {t.why}; again on a new port)`);
+    }
 
     fails += ok(`a read with a 500 ms deadline on a silent stream times out, not closes ({g_shortWait})`,
                 g_shortWait == "timeout");
