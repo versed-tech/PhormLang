@@ -1,0 +1,188 @@
+// Self-test: blog_server over a loopback server -- the admin API refused without the program's
+// say-so; a post saved, hidden while a draft, published, its pages and the feed; an image
+// uploaded and served, a fake refused; the subscription flow (honeypot, a bad address, the
+// confirmation link once, a notice queued, unsubscribe), the rate limit, and a post deleted.
+import array;
+import blog_server;
+import blog_store;
+import blog_render;
+import http_proto;
+import loopback_server;
+import optional;
+import result;
+import string;
+import testkit;
+import thread;
+import webclient;
+import webserver;
+
+SpinLock g_link_lock;
+string g_link;          // the last confirmation link the blog asked to send
+int g_links = 0;
+
+function _admin_ok(HttpRequestView req) -> bool {
+    return (get_header(&req, "X-Test-Admin") ?? string_view()) == "yes";
+}
+
+function _send_confirmation(const string email, const string link) -> void {
+    SpinGuard held = &g_link_lock;
+    g_link = link;
+    ++g_links;
+}
+
+function _links() -> int {
+    SpinGuard held = &g_link_lock;
+    return g_links;
+}
+
+string g_base;
+
+function _call(const string method, const string path, const string body, const string content_type,
+               bool admin, const string client) -> HttpResponse {
+    HttpRequest req;
+    req.method = method;
+    req.url = g_base + path;
+    req.body = body;
+    if (!empty(content_type)) { set_header(&req, "Content-Type", content_type); }
+    if (admin) { set_header(&req, "X-Test-Admin", "yes"); }
+    if (!empty(client)) { set_header(&req, "X-Real-IP", client); }
+    set_header(&req, "Accept", "application/json");
+    return answer_of(req);
+}
+
+function _get(const string path) -> HttpResponse { return _call("GET", path, "", "", false, ""); }
+
+function _header(const HttpResponse r, const string name) -> string {
+    string v;
+    if (try_get(&r.headers, name, &v)) { return v; }
+    return string();
+}
+
+const char* SOURCE = "---\ntitle: Hello, Blog\nsummary: The first post.\ntags: news\nseries: Start\nseries_pos: 1\n---\n"
+                     "# A heading\n\nSome *text*.\n";
+
+function posts(i64* id) -> int {
+    int fails = 0;
+    fails += eq_i("the admin API without the program's say-so", _call("GET", "/blog/admin/api/posts", "", "", false, "").status, 401);
+    const HttpResponse saved = _call("POST", "/blog/admin/api/posts", SOURCE, "text/plain", true, "");
+    fails += eq_i("a post saved", saved.status, 200);
+    fails += has_s("its slug", saved.body, "\"slug\":\"hello-blog\"");
+    const size_t at = find(saved.body, "\"id\":");
+    if (at != NPOS) { *id = i64(saved.body[at + 5] - '0'); }
+    fails += eq_i("a draft is not shown", _get("/blog/hello-blog").status, 404);
+    const HttpResponse preview = _call("POST", "/blog/admin/api/preview", SOURCE, "text/plain", true, "");
+    fails += has_s("a preview renders, headings with ids", preview.body, "<h1 id=\\\"a-heading\\\">A heading</h1>");
+    string status_path = "/blog/admin/api/posts/";
+    status_path << *id << "/status";
+    fails += eq_i("published", _call("POST", status_path, "published", "text/plain", true, "").status, 200);
+    const HttpResponse page = _get("/blog/hello-blog");
+    fails += eq_i("the post's page", page.status, 200);
+    fails += has_s("its text", page.body, "<em>text</em>");
+    fails += has_s("as HTML", _header(page, "Content-Type"), "text/html");
+    fails += has_s("the index lists it", _get("/blog/").body, "<a href=\"/blog/hello-blog\">Hello, Blog</a>");
+    fails += has_s("its tag's page", _get("/blog/tag/news").body, "Posts about news");
+    fails += eq_i("its series' page", _get("/blog/series/start").status, 200);
+    const HttpResponse feed = _get("/blog/feed.xml");
+    fails += has_s("the feed is Atom", _header(feed, "Content-Type"), "application/atom+xml");
+    fails += has_s("the feed has it", feed.body, "<id>http://example.test/blog/hello-blog</id>");
+    fails += eq_i("an unknown post", _get("/blog/no-such-post").status, 404);
+    return fails;
+}
+
+function images() -> int {
+    int fails = 0;
+    string png = "\x89PNG\r\n\x1A\nfake but starts right";
+    string body = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"Logo One.PNG\"\r\nContent-Type: image/png\r\n\r\n";
+    body << png << "\r\n--B--\r\n";
+    const HttpResponse up = _call("POST", "/blog/admin/api/images", body, "multipart/form-data; boundary=B", true, "");
+    fails += eq_i("an image uploaded", up.status, 200);
+    fails += has_s("under a clean name", up.body, "logo-one.png");
+    const HttpResponse got = _get("/blog/images/logo-one.png");
+    fails += eq_i("served", got.status, 200);
+    fails += eq_s("its bytes", got.body, png);
+    fails += eq_s("its type", _header(got, "Content-Type"), "image/png");
+    fails += eq_s("not sniffed", _header(got, "X-Content-Type-Options"), "nosniff");
+    string fake = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.png\"\r\nContent-Type: image/png\r\n\r\n<svg/>\r\n--B--\r\n";
+    fails += eq_i("a file that is not what it says refused",
+                  _call("POST", "/blog/admin/api/images", fake, "multipart/form-data; boundary=B", true, "").status, 415);
+    return fails;
+}
+
+function subscriptions(i64 id) -> int {
+    int fails = 0;
+    const string form = "application/x-www-form-urlencoded";
+    const int before = _links();
+    fails += eq_i("a bot's form (honeypot filled) looks accepted",
+                  _call("POST", "/blog/subscribe", "email=bot%40example.com&website=spam", form, false, "").status, 200);
+    fails += eq_i("and sends nothing", _links(), before);
+    fails += eq_i("not an address", _call("POST", "/blog/subscribe", "email=nope", form, false, "").status, 400);
+    const HttpResponse asked = _call("POST", "/blog/subscribe", "email=ann%40example.com&source=%2Fblog%2F", form, false, "");
+    fails += eq_i("an address", asked.status, 200);
+    fails += has_s("told to check their inbox", asked.body, "Check your inbox");
+    fails += eq_i("a confirmation sent", _links(), before + 1);
+    string link;
+    {
+        SpinGuard held = &g_link_lock;
+        link = g_link;
+    }
+    fails += has_s("its link", link, "http://example.test/blog/subscribe/confirm?t=");
+    const string path = substr(link, len("http://example.test"));
+    fails += has_s("confirmed", _get(path).body, "Subscribed");
+    fails += eq_i("the link works once", _get(path).status, 400);
+
+    string notify = "/blog/admin/api/posts/";
+    notify << id << "/notify";
+    fails += has_s("a notice queued for the subscriber", _call("POST", notify, "", "", true, "").body, "\"queued\":1");
+    fails += has_s("the subscribers as CSV", _call("GET", "/blog/admin/api/subscribers.csv", "", "", true, "").body,
+                   "\"ann@example.com\",\"/blog/\"");
+    string token;
+    {
+        SpinGuard held = &blog().lock;
+        const Notice[] waiting = must(pending_notices(&blog().store, 10));
+        if (len(waiting) == 1) { token = waiting[0].unsubscribe_token; }
+    }
+    fails += ok("the notice carries an unsubscribe token", !empty(token));
+    string unsub = "/blog/unsubscribe?t=";
+    unsub << token;
+    fails += has_s("unsubscribing asks first", _get(unsub).body, "<button type=\"submit\">Unsubscribe</button>");
+    fails += eq_i("unsubscribed", _call("POST", unsub, "", "", false, "").status, 200);
+    fails += ok("no subscriber left", !contains(_call("GET", "/blog/admin/api/subscribers", "", "", true, "").body, "ann@"));
+
+    int refused = 0;
+    for 0..6 : i {
+        string body = "email=c";
+        body << i << "%40example.com";
+        if (_call("POST", "/blog/subscribe", body, form, false, "198.51.100.7").status == 429) { ++refused; }
+    }
+    fails += eq_i("the sixth request in an hour from one address refused", refused, 1);
+    return fails;
+}
+
+function deleting(i64 id) -> int {
+    string path = "/blog/admin/api/posts/";
+    path << id;
+    int fails = eq_i("deleted", _call("DELETE", path, "", "", true, "").status, 200);
+    fails += eq_i("its page gone", _get("/blog/hello-blog").status, 404);
+    return fails;
+}
+
+function main() -> int {
+    BlogConfig cfg = BlogConfig();
+    cfg.db_path = ":memory:";
+    cfg.look.name = "Test Blog";
+    cfg.look.base = "/blog";
+    cfg.look.origin = "http://example.test";
+    cfg.hooks.admin_ok = _admin_ok;
+    cfg.hooks.send_confirmation = _send_confirmation;
+    if (start_blog(cfg).tag != bool!::ok) { return ok("the blog starts", false); }
+    int port = 0;
+    Thread srv = serve_loopback(blog_routes(), &port);
+    if (srv.tag != Thread::ok || port == 0) { return ok("the loopback server starts", false); }
+    g_base = "http://127.0.0.1:";
+    g_base << port;
+    i64 id = 0;
+    const int fails = posts(&id) + images() + subscriptions(id) + deleting(id);
+    request_shutdown();
+    join(srv.ok);
+    return fails;
+}

@@ -2,8 +2,21 @@
 // served on 127.0.0.1 from a thread of its own, on a port the OS picks (port 0),
 // so two runs on one machine never reach each other's server.
 import array;
-import webserver;
+import http_proto;
 import thread;
+import webclient;
+import webserver;
+
+// The server's answer to `req`; when no answer came, a response with status 0 whose body says why.
+export function answer_of(HttpRequest req) -> HttpResponse {
+    const HttpResult<HttpResponse> r = http_send(req);
+    if (r.tag == HttpResult<HttpResponse>::error) {
+        HttpResponse failed;
+        failed.body = r.error;
+        return failed;
+    }
+    return r.ok;
+}
 
 // Starts the server and waits up to 5 seconds for it to listen. `*port` is the
 // port it took, or 0 when it did not come up (it is then shut down and joined).

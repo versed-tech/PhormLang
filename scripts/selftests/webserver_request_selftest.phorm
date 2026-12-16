@@ -60,13 +60,7 @@ function _send(const string method, const string url, const string content_type,
     req.body = body;
     if (!empty(content_type)) { set_header(&req, "Content-Type", content_type); }
     if (!empty(cookie)) { set_header(&req, "Cookie", cookie); }
-    const HttpResult<HttpResponse> r = http_send(req);
-    if (r.tag == HttpResult<HttpResponse>::error) {
-        HttpResponse failed;
-        failed.body = r.error;
-        return failed;
-    }
-    return r.ok;
+    return answer_of(req);
 }
 
 function cookies(const string base) -> int {

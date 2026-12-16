@@ -16,8 +16,8 @@
 import array;
 import blog_store;
 import datetime;
-import encoding;   // html_encode_into
-import markdown;   // slugify
+import encoding;
+import markdown;
 import string;
 
 // How the site's pages look and where the blog lives.

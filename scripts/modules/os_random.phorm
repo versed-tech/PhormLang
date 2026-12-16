@@ -6,7 +6,7 @@
 
 import string;
 import array;
-import encoding;   // hex_encode, for os_random_hex
+import encoding;
 import result;
 
 #if (PLATFORM == "Windows")

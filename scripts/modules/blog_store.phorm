@@ -27,11 +27,11 @@
 // Every time is Unix seconds, passed in by the caller (a test owns its clock). The store holds one
 // connection: pass it by pointer, never copy it.
 import array;
-import markdown;   // slugify
+import markdown;
 import optional;
-import os;         // parse_int
+import os;
 import result;
-import sql_proto;  // Params, sqlp
+import sql_proto;
 import sqlite;
 import string;
 
