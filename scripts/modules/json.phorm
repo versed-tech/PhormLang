@@ -992,13 +992,17 @@ export operator [](const JsonValue* v, const string key) -> JsonValue {
     return JsonValue::Null();
 }
 
-export operator [](const JsonValue* v, int index) -> JsonValue {
-    if (v.tag == JsonValue::Arr) {
-        if (index >= 0 && index < len(v.Arr)) {
-            return v.Arr[index];
-        }
-    }
+// The receiver is a pointer, so an index with no overload of its own type reaches the built-in
+// pointer subscript instead: `(&v)[i]` with a size_t `i` read the JsonValue `i` places past `v`
+// before this overload existed. Both index types come here.
+export operator [](const JsonValue* v, size_t index) -> JsonValue {
+    if (v.tag == JsonValue::Arr && index < len(v.Arr)) { return v.Arr[index]; }
     return JsonValue::Null();
+}
+
+export operator [](const JsonValue* v, int index) -> JsonValue {
+    if (index < 0) { return JsonValue::Null(); }
+    return v[size_t(index)];
 }
 
 // =============================================================================

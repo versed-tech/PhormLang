@@ -44,6 +44,14 @@ function main() -> int {
     if (rarr.tag == JsonResult<JsonValue>::ok) {
         const JsonValue arr = rarr.ok;
         fails += eq_i64("const arr[1]", as_int(arr[1]) ?? -1, 8);
+        // A size_t index, through a pointer as through a value: the bounds-checked subscript,
+        // never the built-in pointer one (which read past the value), and Null past the end.
+        const size_t one = 1;
+        const size_t past = 2;
+        fails += eq_i64("(&arr)[size_t 1]", as_int((&arr)[one]) ?? -1, 8);
+        fails += eq_i64("arr[size_t 1]", as_int(arr[one]) ?? -1, 8);
+        fails += ok("(&arr)[size_t 2] is null", is_null((&arr)[past]));
+        fails += ok("(&arr)[-1] is null", is_null((&arr)[-1]));
     }
 
     // Float parsing: fraction + exponent. The NEGATIVE-exponent path divides
