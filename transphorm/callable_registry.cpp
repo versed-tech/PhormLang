@@ -3007,6 +3007,8 @@ void CallableRegistry::registerHostIntrinsics() {
     // Program args (os::args()).
     reg(ISYM("__argc"), {b.t_size_t, b.t_void}, &Interpreter::intrinsic_argc);
     reg(ISYM("__argv"), {b.t_char_ptr, b.t_size_t}, &Interpreter::intrinsic_argv);
+    // What main returned, for an #on_exit hook (os::main_result()).
+    reg(ISYM("__main_result"), {b.t_int, b.t_void}, &Interpreter::intrinsic_main_result);
     reg(ISYM("on_signal"), {b.t_void, b.t_int, b.t_byte_ptr}, &Interpreter::intrinsic_on_signal);
     // Per-actor scratch slot for the user-side profile module
     // (scripts/modules/profile.phorm). Underscored -- the profile module

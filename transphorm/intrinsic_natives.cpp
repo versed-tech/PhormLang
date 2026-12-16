@@ -4,6 +4,7 @@
 #include <platphorm/context_switch_blob.h>   // the preserving thunk (__preserve_thunk)
 #include <platphorm/coroutine_runtime.h>
 #include <platphorm/foreign_bind.h>
+#include <platphorm/image_run.h>   // phorm_main_result
 #include <platphorm/runtime_helpers.h>
 #include <platphorm/runtime_io.h>
 #include <platphorm/signal_runtime.h>
@@ -54,6 +55,7 @@ const IntrinsicNative kIntrinsicNatives[] = {
     PHORM_INTRINSIC("actor_sleep_ms",     phorm_actor_sleep_ms),
     PHORM_INTRINSIC("__argc",             phorm_argc),   // os::args()
     PHORM_INTRINSIC("__argv",             phorm_argv),
+    PHORM_INTRINSIC("__main_result",      phorm_main_result),   // os::main_result()
     PHORM_INTRINSIC("on_signal",          phorm_on_signal),
     PHORM_INTRINSIC("_actor_profile_get", phorm_actor_profile_get),
     PHORM_INTRINSIC("_actor_profile_set", phorm_actor_profile_set),

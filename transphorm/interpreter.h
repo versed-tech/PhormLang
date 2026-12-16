@@ -167,8 +167,9 @@ public:
     /// escaping main), so an atexit hook still runs when it matters most: stop
     /// the actors and threads, run the `#on_exit` hooks, then runFini -- skipped
     /// when a fatal stop left something running. `fatal` guards each callee
-    /// individually and bounds the stop. See the definition.
-    void finishRun(bool fatal);
+    /// individually and bounds the stop. `mainResult` is what main returned, which the
+    /// hooks can read (__main_result). See the definition.
+    void finishRun(bool fatal, int mainResult);
     /// The `#on_exit` hooks, once.
     void runExitHooks(bool fatal);
 
@@ -525,6 +526,7 @@ private:
     void intrinsic_actor_sleep_ms(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_argc(ExecutionContext& ctx, Instruction& instr);   // os::args()
     void intrinsic_argv(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_main_result(ExecutionContext& ctx, Instruction& instr);   // os::main_result()
     void intrinsic_on_signal(ExecutionContext& ctx, Instruction& instr);
     // Per-actor scratch slot for the user-side profile module
     // (scripts/modules/profile.phorm). get/set on the void* stored in

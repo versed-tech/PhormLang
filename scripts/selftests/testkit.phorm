@@ -107,6 +107,14 @@ export function expect_checks(size_t n) -> void { g_tk_expect = n; }
               + `expected at least {g_tk_expect} -- the rest never ran)`);
         return;
     }
+    // A main that returned nonzero (or panicked) failed, whatever the checks said: a test
+    // that reports its own failure through its exit code must not print `[ok]`.
+    const int rc = main_result();
+    if (rc != 0 && g_tk_fails == 0) {
+        print(`  [FAIL] {g_tk_name}  ({us} us, {g_tk_checks} checks, main returned {rc} `
+              + `with no failed check)`);
+        return;
+    }
     if (g_tk_fails == 0) {
         print(`  [ok]   {g_tk_name}  ({us} us, {g_tk_checks} checks)`);
     } else {

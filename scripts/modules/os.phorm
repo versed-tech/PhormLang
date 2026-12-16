@@ -120,6 +120,12 @@ export function args() -> string[] {
     return out;
 }
 
+// What main returned, for an #on_exit hook: the runtime records it after main returns and
+// before the hooks run (1 when main panicked instead). 0 anywhere before that.
+export function main_result() -> int {
+    return __main_result();
+}
+
 // The CPU time this process has used so far, in microseconds: in its own code (user) and in the
 // kernel on its behalf (system). Two readings subtracted give what a stretch of work cost.
 export struct CpuTimes {

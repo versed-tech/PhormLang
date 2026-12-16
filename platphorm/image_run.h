@@ -113,7 +113,14 @@ void phorm_register_thread_shutdown(int (*shutdown)(bool fatal, int budgetMs));
 // budget. Returns how many are still running; when nonzero, says so on stderr and counts the run
 // (phorm_teardown_kept_memory_runs), and the caller must skip global teardown and keep the
 // program's memory, since their bodies can still reach all of it.
-int phorm_stop_runtimes(bool fatal, const std::function<void()>& exitHooks);
+// `mainResult` is what main returned, recorded before the hooks run so they can read it
+// (phorm_main_result); a fatal stop passes kPhormFatalMainResult.
+int phorm_stop_runtimes(bool fatal, int mainResult, const std::function<void()>& exitHooks);
+// The main result a fatal stop records: main did not return, and the host exits with 1.
+constexpr int kPhormFatalMainResult = 1;
+// What main returned, for an #on_exit hook (the __main_result intrinsic): 0 until a run's stop
+// records it, so it reads 0 anywhere before main has returned or failed.
+extern "C" int phorm_main_result();
 // How many fatal stops in this process left something running. A run compares it before and
 // after to learn whether it must keep its memory; a host that exits with it nonzero should leave
 // with std::_Exit after flushing, not through static destructors the stragglers may be using.
@@ -170,7 +177,8 @@ void phorm_image_start(const PhormImageEntries& entries);
 
 // The second half: phorm_stop_runtimes, then the exit hooks and the fini -- the fini skipped
 // when something is still running. `fatal` also reports and swallows each step's exception.
-void phorm_image_stop(ImageRun& run, bool fatal);
+// `mainResult` as phorm_stop_runtimes takes it.
+void phorm_image_stop(ImageRun& run, bool fatal, int mainResult);
 
 // Run `entries` to the end. `argv` (argc entries) reaches main only when it takes arguments.
 // A panic or exception escaping main still runs the exit hooks and fini (once). Returns main's

@@ -50,7 +50,13 @@ void phorm_run_throw_cleanup() {
     if (void (*f)() = g_throwCleanup.load()) f();
 }
 
-int phorm_stop_runtimes(bool fatal, const std::function<void()>& exitHooks) {
+// What main returned, for the #on_exit hooks; written by the stop, before the hooks run.
+static std::atomic<int> g_mainResult{0};
+
+extern "C" int phorm_main_result() { return g_mainResult.load(); }
+
+int phorm_stop_runtimes(bool fatal, int mainResult, const std::function<void()>& exitHooks) {
+    g_mainResult.store(mainResult);
     static const int budgetMs = static_cast<int>(kFatalStopMs.asInt());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budgetMs);
     auto msLeft = [&deadline] {
@@ -115,11 +121,11 @@ static void runExitHooks(ImageRun& run, bool fatal) {
     }
 }
 
-void phorm_image_stop(ImageRun& run, bool fatal) {
+void phorm_image_stop(ImageRun& run, bool fatal, int mainResult) {
     if (run.stopRan) return;
     run.stopRan = true;
     // Something still running can reach the globals: then __phorm_fini must not run.
-    if (phorm_stop_runtimes(fatal, [&run, fatal] { runExitHooks(run, fatal); }) > 0) return;
+    if (phorm_stop_runtimes(fatal, mainResult, [&run, fatal] { runExitHooks(run, fatal); }) > 0) return;
     if (run.finiRan) return;
     run.finiRan = true;
     runShutdownStep(fatal, "[fini] global teardown", [&run] {
@@ -130,10 +136,10 @@ void phorm_image_stop(ImageRun& run, bool fatal) {
 
 static void imageFatalShutdownHook() {
     if (t_imageRun) {
-        phorm_image_stop(*t_imageRun, /*fatal=*/true);
+        phorm_image_stop(*t_imageRun, /*fatal=*/true, kPhormFatalMainResult);
         return;
     }
-    phorm_stop_runtimes(/*fatal=*/true, [] {});
+    phorm_stop_runtimes(/*fatal=*/true, kPhormFatalMainResult, [] {});
 }
 
 // One of the optional startup steps: run when the image set it, refused when the image has
@@ -254,7 +260,7 @@ int64_t phorm_run_image(const PhormImageEntries& e, int argc, const char* const*
         ImageRun& run;
         bool armed = true;
         ~FatalShutdown() {
-            if (armed) phorm_image_stop(run, /*fatal=*/true);
+            if (armed) phorm_image_stop(run, /*fatal=*/true, kPhormFatalMainResult);
         }
     } fatalShutdown{run};
 
@@ -267,6 +273,6 @@ int64_t phorm_run_image(const PhormImageEntries& e, int argc, const char* const*
     phorm_run_phase("main returned");
 
     fatalShutdown.armed = false;
-    phorm_image_stop(run, /*fatal=*/false);
+    phorm_image_stop(run, /*fatal=*/false, static_cast<int>(result));
     return result;
 }

@@ -1,0 +1,79 @@
+// testkit's verdict counts main's return: a test whose checks all pass but whose main returns
+// nonzero (or panics) failed, and must not print `[ok]`. Each case is a child program, since the
+// verdict is printed by testkit's #on_exit hook after the child's main returns. os::main_result()
+// is what the hook reads; the runtime records it before the hooks run, on the normal path
+// (interpreter, JIT, AOT image) and the fatal one.
+import array;
+import string;
+import result;
+import fs;
+import process;
+import testkit;
+import test_env;
+
+// The child: one passing check, then `tail` (a return or a panic).
+function child_source(const string tail) -> string {
+    string src = "import string;\nimport testkit;\n";
+    src += "function main() -> int {\n    int fails = ok(\"a passing check\", true);\n    ";
+    src += tail;
+    src += "\n}\n";
+    return src;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += ok("GATE_PHORM_BIN is published by the runner", phorm_bin().len() > 0);
+    string dir = scratch_dir("testkit_main_result");
+    // testkit lives beside the self-tests, which a child's module path does not include.
+    string selftests = join(scripts_dir(), "selftests");
+
+    string nonzero = join(dir, "returns3.phorm");
+    string panics = join(dir, "panics.phorm");
+    string zero = join(dir, "returns0.phorm");
+    must(write_text(nonzero, child_source("return fails + 3;")));
+    must(write_text(panics, child_source("panic(\"stop\");\n    return fails;")));
+    must(write_text(zero, child_source("return fails;")));
+
+    string[] runNonzero = [nonzero];
+    PhormRun r3 = run_phorm_before(runNonzero, selftests);
+    fails += eq_i("main returning 3 exits 3", r3.exitCode, 3);
+    fails += ok("and its verdict is [FAIL]", contains(r3.out, string("[FAIL]")));
+    fails += ok("naming main's return", contains(r3.out, string("main returned 3")));
+    fails += ok("not [ok]", !contains(r3.out, string("[ok]")));
+
+    string[] runPanics = [panics];
+    PhormRun rp = run_phorm_before(runPanics, selftests);
+    fails += ok("a panicking main exits nonzero", rp.exitCode != 0);
+    fails += ok("and its verdict is [FAIL]", contains(rp.out, string("[FAIL]")));
+    fails += ok("not [ok]", !contains(rp.out, string("[ok]")));
+
+    string[] runZero = [zero];
+    PhormRun r0 = run_phorm_before(runZero, selftests);
+    fails += eq_i("main returning 0 exits 0", r0.exitCode, 0);
+    fails += ok("and its verdict is [ok]", contains(r0.out, string("[ok]")));
+
+    // The AOT image path records main's return in its own runner (phorm_run_image).
+#if (PLATFORM == "Windows")
+    string exe = join(dir, "returns3.exe");
+#else
+    string exe = join(dir, "returns3");
+#endif
+    string[] build = ["--aot", nonzero, "-o", exe];
+    PhormRun built = run_phorm_before(build, selftests);
+    fails += eq_i("the AOT image builds", built.exitCode, 0);
+    if (built.exitCode != 0) { print(built.out + built.err); }
+    RunOpts o = RunOpts();
+    o.timeout_ms = 30000;
+    string[] runExe = [exe];
+    ProcResult<ProcessResult> ran = run(&runExe, o);
+    fails += ok("the AOT image runs", ran.tag == Result<string, ProcessResult>::ok);
+    if (ran.tag == Result<string, ProcessResult>::ok) {
+        fails += eq_i("and exits 3", ran.ok.exit_code, 3);
+        string out = string(begin(ran.ok.stdout), len(ran.ok.stdout));
+        fails += ok("with the verdict [FAIL], main returned 3",
+                    contains(out, string("main returned 3")));
+    }
+
+    must(remove_all(dir));
+    return fails;
+}

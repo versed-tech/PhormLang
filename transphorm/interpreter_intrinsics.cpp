@@ -2,6 +2,7 @@
 #include <inphorm/x64_regs.h>
 #include <platphorm/actor_runtime.h>   // phorm_actor_sleep_ms, phorm_actor_bump_bytes
 #include <platphorm/coroutine_runtime.h>
+#include <platphorm/image_run.h>   // phorm_main_result
 #include <platphorm/runtime_helpers.h>
 #include <platphorm/runtime_io.h>
 #include <transphorm/type_registry.h>
@@ -333,6 +334,11 @@ void Interpreter::intrinsic_argc(ExecutionContext& ctx, Instruction& /*instr*/) 
 void Interpreter::intrinsic_argv(ExecutionContext& ctx, Instruction& instr) {
     int64_t i = ctx.cpu.gpr[hwIndex(instr.callArgs[0])];
     ctx.cpu.gpr[x64::RAX] = reinterpret_cast<int64_t>(phorm_argv(i));
+}
+
+// os::main_result(): what main returned, for an #on_exit hook.
+void Interpreter::intrinsic_main_result(ExecutionContext& ctx, Instruction& /*instr*/) {
+    ctx.cpu.gpr[x64::RAX] = phorm_main_result();
 }
 
 void Interpreter::intrinsic_on_signal(ExecutionContext& ctx, Instruction& instr) {

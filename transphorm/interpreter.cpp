@@ -55,7 +55,7 @@ static void interpFatalShutdownHook() {
         g_currentInterpreter->stopAfterPanic();
         return;
     }
-    phorm_stop_runtimes(/*fatal=*/true, [] {});
+    phorm_stop_runtimes(/*fatal=*/true, kPhormFatalMainResult, [] {});
 }
 
 // See the declaration.
@@ -831,8 +831,8 @@ void Interpreter::runDepThaws() {
 //     use-after-free. The hooks run either way: globals
 //     are alive, and they are where external state (a terminal mode, a lock
 //     file) is put back.
-void Interpreter::finishRun(bool fatal) {
-    keptMemory_ = phorm_stop_runtimes(fatal, [this, fatal] { runExitHooks(fatal); }) > 0;
+void Interpreter::finishRun(bool fatal, int mainResult) {
+    keptMemory_ = phorm_stop_runtimes(fatal, mainResult, [this, fatal] { runExitHooks(fatal); }) > 0;
     if (keptMemory_) return;
     runShutdownStep(fatal, "[fini] global teardown", [this] { runFini(); });
 }
@@ -840,7 +840,7 @@ void Interpreter::finishRun(bool fatal) {
 void Interpreter::stopAfterPanic() {
     if (panicStopped_) return;
     panicStopped_ = true;
-    finishRun(/*fatal=*/true);
+    finishRun(/*fatal=*/true, kPhormFatalMainResult);
 }
 
 void Interpreter::runExitHooks(bool fatal) {
@@ -1245,7 +1245,7 @@ void Interpreter::run(bool printInstructions) {
     // sees globals still alive), then __phorm_fini destroys needsCleanup globals in
     // reverse declaration order -- all after the actors and threads, so nothing is
     // still reading a global.
-    finishRun(/*fatal=*/false);
+    finishRun(/*fatal=*/false, static_cast<int>(mainCtx_.returnValue));
 
     // Clear thread-local interpreter pointer
     g_currentInterpreter = nullptr;

@@ -240,7 +240,8 @@ extern "C" void phorm_library_shutdown() {
     g_libraryState = LibraryState::ShutDown;
     phorm_library_ready = 0;
     if (was != LibraryState::Ready) return;   // nothing ran, or init failed part way
-    reported("shutdown", [] { phorm_image_stop(g_libraryRun, /*fatal=*/false); });
+    // A library has no main: its exit hooks read 0.
+    reported("shutdown", [] { phorm_image_stop(g_libraryRun, /*fatal=*/false, 0); });
     // The handler, the unwind frames and the thread-exit callback are this library's, and the
     // host may unload it now. FlsFree runs the callback here for every thread still armed, which
     // frees each block (threadExitCallback).
