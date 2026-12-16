@@ -1,0 +1,145 @@
+// Self-test: blog_store -- a post's header read, posts saved, replaced and moved between draft,
+// published and trash, tags and series, images, the subscription lifecycle (double opt-in,
+// resend limit, expiry, unsubscribe) and the outbox of notices. On an in-memory database.
+import array;
+import blog_store;
+import optional;
+import result;
+import string;
+import testkit;
+
+function source(const string text) -> PostSource {
+    return must(parse_post_source(text));
+}
+
+function headers() -> int {
+    int fails = 0;
+    const PostSource s = source("---\ntitle: Why Phorm?\nsummary: The start.\ntags: Language, design ,\n"
+                                "series: Building Phorm\nseries_pos: 2\nhn: https://hn.example/1\n---\n# Hi\n\nText.\n");
+    fails += eq_s("title", s.title, "Why Phorm?");
+    fails += eq_s("slug from the title", s.slug, "why-phorm");
+    fails += eq_s("summary", s.summary, "The start.");
+    fails += eq_z("two tags, the empty one dropped", len(s.tags), 2);
+    if (len(s.tags) == 2) { fails += eq_s("tags lowercased", s.tags[0], "language"); }
+    fails += eq_s("series", s.series, "Building Phorm");
+    fails += eq_i("series position", s.series_pos, 2);
+    fails += eq_s("hn link", s.hn_url, "https://hn.example/1");
+    fails += eq_s("the body after the header", s.markdown, "# Hi\n\nText.\n");
+    fails += eq_s("an explicit slug, slugified", source("---\ntitle: T\nslug: My Post\n---\n").slug, "my-post");
+    fails += ok("no header refused", parse_post_source("# Hi").tag == PostSource!::error);
+    fails += ok("no title refused", parse_post_source("---\nsummary: x\n---\n").tag == PostSource!::error);
+    fails += ok("an unknown field refused", parse_post_source("---\ntitle: T\ncolour: red\n---\n").tag == PostSource!::error);
+    fails += ok("an unclosed header refused", parse_post_source("---\ntitle: T\n").tag == PostSource!::error);
+    return fails;
+}
+
+function posts(BlogStore* st) -> int {
+    int fails = 0;
+    const i64 a = must(save_post(st, source("---\ntitle: First\ntags: x, y\nseries: S\nseries_pos: 2\n---\nA\n"), "<p>A</p>\n", 100));
+    const i64 b = must(save_post(st, source("---\ntitle: Second\ntags: y\nseries: S\nseries_pos: 1\n---\nB\n"), "<p>B</p>\n", 200));
+    fails += ok("two posts", a != b);
+    fails += eq_z("both drafts", len(must(posts_in(st, PostStatus::draft))), 2);
+    fails += eq_z("none published", len(must(posts_in(st, PostStatus::published))), 0);
+
+    // Saved again under its slug: replaced, its tags too, its status kept.
+    fails += ok("publish First", must(set_status(st, a, PostStatus::published, 300)));
+    const i64 again = must(save_post(st, source("---\ntitle: First\ntags: z\nseries: S\nseries_pos: 2\n---\nA2\n"), "<p>A2</p>\n", 400));
+    fails += ok("the same post", again == a);
+    const Post? first = must(post_by_slug(st, "first"));
+    fails += ok("found by slug", first.tag == Optional<Post>::value);
+    if (first.tag == Optional<Post>::value) {
+        fails += eq_s("contents replaced", first.value.html, "<p>A2</p>\n");
+        fails += ok("still published", first.value.status == PostStatus::published);
+        fails += ok("published when first published", first.value.published == 300);
+        fails += eq_z("tags replaced", len(first.value.source.tags), 1);
+    }
+
+    fails += ok("publish Second", must(set_status(st, b, PostStatus::published, 500)));
+    const Post[] published = must(posts_in(st, PostStatus::published));
+    fails += eq_z("two published", len(published), 2);
+    if (len(published) == 2) { fails += eq_s("newest first", published[0].source.title, "Second"); }
+    const Post[] series = must(posts_in_series(st, "S"));
+    if (len(series) == 2) { fails += eq_s("a series in its order", series[0].source.title, "Second"); }
+    fails += eq_z("tagged y: Second only now", len(must(posts_tagged(st, "Y"))), 1);
+    const TagCount[] tags = must(published_tags(st));
+    fails += eq_z("two tags in use", len(tags), 2);
+
+    fails += ok("trash First", must(set_status(st, a, PostStatus::trashed, 600)));
+    fails += eq_z("one published", len(must(posts_in(st, PostStatus::published))), 1);
+    fails += ok("no such post", set_status(st, 9999, PostStatus::draft, 700).tag == bool!::error);
+    fails += ok("deleted for good", must(delete_post(st, a)));
+    fails += ok("gone", must(post_by_id(st, a)).tag == Optional<Post>::none);
+    return fails;
+}
+
+function images_kept(BlogStore* st) -> int {
+    int fails = 0;
+    u8[] png = [137, 80, 78, 71, 0, 255];
+    fails += ok("an image saved", must(save_image(st, "a.png", "image/png", png, 10)));
+    const Image? img = must(image(st, "a.png"));
+    fails += ok("read back", img.tag == Optional<Image>::value);
+    if (img.tag == Optional<Image>::value) {
+        fails += eq_s("its type", img.value.mime, "image/png");
+        fails += eq_z("its bytes", len(img.value.bytes), 6);
+        if (len(img.value.bytes) == 6) { fails += eq_i("a zero byte kept", img.value.bytes[4], 0); }
+    }
+    const ImageInfo[] all = must(images(st));
+    fails += eq_z("listed", len(all), 1);
+    if (len(all) == 1) { fails += ok("its size", all[0].size == 6); }
+    fails += ok("deleted", must(delete_image(st, "a.png")));
+    fails += ok("no image", must(image(st, "a.png")).tag == Optional<Image>::none);
+    return fails;
+}
+
+function subscriptions(BlogStore* st) -> int {
+    int fails = 0;
+    const i64 day = 86400;
+    fails += ok("a new address: confirm it",
+        must(subscribe(st, "Ann@Example.com", "/blog/why", "h1", 1000 + 2 * day, "u1", 1000, day)) == Subscribe::send_confirmation);
+    fails += ok("again at once: too soon",
+        must(subscribe(st, "ann@example.com", "/blog", "h2", 1100 + 2 * day, "u2", 1100, day)) == Subscribe::too_soon);
+    fails += ok("a wrong token confirms nothing", !must(confirm_subscriber(st, "nope", 1200)));
+    fails += ok("again a day later: a new token",
+        must(subscribe(st, "ann@example.com", "/blog", "h3", 1000 + 3 * day, "u3", 1000 + day, day)) == Subscribe::send_confirmation);
+    fails += ok("the replaced token confirms nothing", !must(confirm_subscriber(st, "h1", 1000 + day)));
+    fails += ok("an expired token confirms nothing", !must(confirm_subscriber(st, "h3", 1000 + 4 * day)));
+    fails += ok("the current token confirms", must(confirm_subscriber(st, "h3", 1000 + 2 * day)));
+    fails += ok("a confirmed address: nothing to send",
+        must(subscribe(st, "ANN@example.com", "", "h4", 0, "u4", 1000 + 5 * day, day)) == Subscribe::already_confirmed);
+    fails += ok("a second subscriber",
+        must(subscribe(st, "bob@example.com", "", "hb", 9 * day, "ub", 1000, day)) == Subscribe::send_confirmation);
+    const Subscriber[] all = must(subscribers(st));
+    fails += eq_z("two subscribers", len(all), 2);
+    int confirmed = 0;
+    for all : s { if (s.confirmed != 0) { ++confirmed; } }
+    fails += eq_i("one confirmed", confirmed, 1);
+    return fails;
+}
+
+function outbox(BlogStore* st) -> int {
+    int fails = 0;
+    const i64 post = must(save_post(st, source("---\ntitle: News\n---\nN\n"), "<p>N</p>\n", 2000));
+    fails += eq_i("a notice for the confirmed subscriber only", must(queue_notices(st, post, 2001)), 1);
+    fails += eq_i("queued once", must(queue_notices(st, post, 2002)), 0);
+    const Notice[] waiting = must(pending_notices(st, 10));
+    fails += eq_z("one waiting", len(waiting), 1);
+    if (len(waiting) == 1) {
+        fails += eq_s("to the confirmed address", waiting[0].email, "Ann@Example.com");
+        fails += eq_s("with their unsubscribe token", waiting[0].unsubscribe_token, "u1");
+        fails += ok("a try failed, to retry", must(notice_failed(st, waiting[0].id, "timeout", false, 2003)));
+        fails += eq_z("still waiting", len(must(pending_notices(st, 10))), 1);
+        fails += ok("sent", must(notice_sent(st, waiting[0].id, 2004)));
+    }
+    const NoticeCounts c = must(notice_counts(st, post));
+    fails += ok("counted: none waiting, one sent", c.waiting == 0 && c.sent == 1 && c.failed == 0);
+    fails += ok("unsubscribed", must(unsubscribe(st, "u1")));
+    fails += ok("an unknown token unsubscribes nothing", !must(unsubscribe(st, "u1")));
+    fails += eq_z("their mail gone with them", len(must(pending_notices(st, 10))), 0);
+    return fails;
+}
+
+function main() -> int {
+    BlogStore st;
+    if (open_blog(&st, ":memory:").tag != bool!::ok) { return ok("open an in-memory blog", false); }
+    return headers() + posts(&st) + images_kept(&st) + subscriptions(&st) + outbox(&st);
+}

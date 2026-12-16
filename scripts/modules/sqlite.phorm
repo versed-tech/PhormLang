@@ -398,7 +398,7 @@ export function step_with(Stmt* q, SqliteResult<bool>[] binds) -> SqliteResult<b
 // One cell bound to parameter `idx` with the bind for its kind. SQLite has no bool, date or
 // time storage: a bool binds as 0 / 1, and a date, time or timestamp as its ISO text
 // (datetime.to_string: `YYYY-MM-DD`, `HH:MM:SS`, `YYYY-MM-DD HH:MM:SS`, with the offset).
-function bind_cell(Stmt* q, size_t idx, Cell c) -> SqliteResult<bool> {
+function bind_cell(Stmt* q, size_t idx, const Cell c) -> SqliteResult<bool> {
     if (c.tag == Cell::Null)        { return bind_null(q, idx); }
     if (c.tag == Cell::Int)         { return bind_int(q, idx, c.Int); }
     if (c.tag == Cell::Double)      { return bind_double(q, idx, c.Double); }
@@ -414,7 +414,7 @@ function bind_cell(Stmt* q, size_t idx, Cell c) -> SqliteResult<bool> {
 
 // Bind every value of `p` (parameter 1 is p's first) and step: the first bind that failed,
 // without stepping, or the step's own result. `s.execute(sqlp[7, "O'Malley", null])!`.
-export function execute(Stmt* q, Params p) -> SqliteResult<bool> {
+export function execute(Stmt* q, const Params p) -> SqliteResult<bool> {
     for 0..len(p.values) : i {
         SqliteResult<bool> b = bind_cell(q, i + 1, p.values[i]);
         if (b.tag != SqliteResult<bool>::ok) { return b; }
@@ -423,7 +423,7 @@ export function execute(Stmt* q, Params p) -> SqliteResult<bool> {
 }
 
 // The same, from a list built in place.
-export function execute(Stmt* q, Cell[] values) -> SqliteResult<bool> {
+export function execute(Stmt* q, const Cell[] values) -> SqliteResult<bool> {
     Params p;
     p.values = values;
     return execute(q, p);
@@ -605,6 +605,11 @@ export function is_null(Stmt* q, char* name) -> bool { return is_null(q, col_of(
 // immediately after the INSERT whose id is wanted.
 export function last_insert_rowid(Db* db) -> i64 {
     return _sqlite3_last_insert_rowid(db.handle);
+}
+
+// The rows the last INSERT, UPDATE or DELETE on `db` changed (exec reports the same for its own).
+export function changes(Db* db) -> int {
+    return _sqlite3_changes(db.handle);
 }
 
 export function libversion() -> string {

@@ -1,0 +1,127 @@
+// Self-test: blog_render -- the index, a post (in a series, with discussion links), a tag's page,
+// a message, and the Atom feed: links under the blog's base, dates, every inserted value escaped,
+// the subscription form and its honeypot.
+import array;
+import blog_render;
+import blog_store;
+import string;
+import testkit;
+
+function look() -> SiteLook {
+    SiteLook l;
+    l.name = "Notes";
+    l.description = "Notes on <things>";
+    l.base = "/blog";
+    l.origin = "https://example.com";
+    l.author = "A. Writer";
+    l.head = "<link rel=\"stylesheet\" href=\"/site.css\">";
+    l.header = "<header class=\"site\">site</header>";
+    l.footer = "<footer class=\"site\">foot</footer>";
+    return l;
+}
+
+function post(i64 id, const string slug, const string title, i64 published) -> Post {
+    Post p;
+    p.id = id;
+    p.source.slug = slug;
+    p.source.title = title;
+    p.source.summary = "A summary & more";
+    p.source.series = "Building It";
+    p.source.series_pos = int(id);
+    push(p.source.tags, "design");
+    p.html = "<p>Body</p>\n";
+    p.status = PostStatus::published;
+    p.published = published;
+    p.updated = published + 60;
+    return p;
+}
+
+function index_page() -> int {
+    int fails = 0;
+    Post[] posts;
+    push(posts, post(2, "second", "Second <post>", 1765800000));
+    push(posts, post(1, "first", "First", 1765700000));
+    TagCount[] tags;
+    TagCount t;
+    t.tag = "design";
+    t.posts = 2;
+    push(tags, t);
+    const string html = render_index(look(), posts, tags);
+    fails += ok("a document", starts_with(html, "<!DOCTYPE html>"));
+    fails += has_s("the site's head markup", html, "<link rel=\"stylesheet\" href=\"/site.css\">");
+    fails += has_s("the site's header", html, "<header class=\"site\">site</header>");
+    fails += has_s("a title escaped", html, "Second &lt;post&gt;");
+    fails += has_s("a post linked under the base", html, "<a href=\"/blog/second\">");
+    fails += has_s("a date, readable and machine-readable", html,
+                   "<time datetime=\"2025-12-15T12:00:00Z\">December 15, 2025</time>");
+    fails += has_s("a summary escaped", html, "A summary &amp; more");
+    fails += has_s("the topics", html, "<a href=\"/blog/tag/design\">design</a> (2)");
+    fails += has_s("the description escaped", html, "content=\"Notes on &lt;things&gt;\"");
+    fails += has_s("the feed advertised", html, "href=\"/blog/feed.xml\"");
+    fails += has_s("the canonical address", html, "href=\"https://example.com/blog/\"");
+    fails += has_s("the subscription form", html, "<form method=\"post\" action=\"/blog/subscribe\">");
+    fails += has_s("its honeypot, hidden", html, "name=\"website\" tabindex=\"-1\" autocomplete=\"off\" hidden");
+    fails += has_s("its source, the page", html, "name=\"source\" value=\"/blog/\"");
+    fails += has_s("its component", html, "src=\"/blog/static/blog-subscribe.js\"");
+    return fails;
+}
+
+function post_page() -> int {
+    int fails = 0;
+    Post p = post(1, "first", "First", 1765700000);
+    p.source.hn_url = "https://news.example/item?id=1&x=2";
+    Post[] series;
+    push(series, p);
+    push(series, post(2, "second", "Second", 1765800000));
+    const string html = render_post(look(), p, series);
+    fails += has_s("the title", html, "<h1>First</h1>");
+    fails += has_s("the page title with the site's", html, "<title>First | Notes</title>");
+    fails += has_s("the post's HTML as it is", html, "<p>Body</p>");
+    fails += has_s("its tags", html, "<a href=\"/blog/tag/design\">design</a>");
+    fails += has_s("its series linked", html, "<a href=\"/blog/series/building-it\">Building It</a>");
+    fails += has_s("itself in the series, not a link", html, "<li><strong>First</strong></li>");
+    fails += has_s("the next one linked", html, "<li><a href=\"/blog/second\">Second</a></li>");
+    fails += has_s("where it is discussed, the link escaped", html,
+                   "<a href=\"https://news.example/item?id=1&amp;x=2\">Hacker News</a>");
+    fails += ok("no Reddit link without one", !contains(html, "Reddit"));
+    Post alone = post(3, "alone", "Alone", 1765900000);
+    Post[] just;
+    push(just, alone);
+    fails += ok("no series list for a series of one", !contains(render_post(look(), alone, just), "post-series"));
+    return fails;
+}
+
+function other_pages() -> int {
+    int fails = 0;
+    Post[] posts;
+    push(posts, post(1, "first", "First", 1765700000));
+    fails += has_s("a tag's page", render_tag(look(), "design", posts), "<h1>Posts about design</h1>");
+    fails += has_s("a series' page", render_series(look(), "Building It", posts), "<h1>Building It</h1>");
+    const string msg = render_message(look(), "Subscribed", "You're in <now>.");
+    fails += has_s("a message, escaped", msg, "<p>You&#39;re in &lt;now&gt;.</p>");
+    fails += has_s("a way back", msg, "<a href=\"/blog/\">Notes</a>");
+    return fails;
+}
+
+function feed() -> int {
+    int fails = 0;
+    Post[] posts;
+    push(posts, post(2, "second", "Second <post>", 1765800000));
+    push(posts, post(1, "first", "First", 1765700000));
+    const string xml = render_atom(look(), posts, 1765999999);
+    fails += ok("an XML document", starts_with(xml, "<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
+    fails += has_s("an Atom feed", xml, "<feed xmlns=\"http://www.w3.org/2005/Atom\">");
+    fails += has_s("its own address", xml, "<link rel=\"self\" href=\"https://example.com/blog/feed.xml\"/>");
+    fails += has_s("updated when its newest post was", xml, "<updated>2025-12-15T12:01:00Z</updated>");
+    fails += has_s("an entry's id, its address", xml, "<id>https://example.com/blog/second</id>");
+    fails += has_s("a title escaped", xml, "<title>Second &lt;post&gt;</title>");
+    fails += has_s("the content as escaped HTML", xml, "<content type=\"html\">&lt;p&gt;Body&lt;/p&gt;");
+    fails += has_s("a category per tag", xml, "<category term=\"design\"/>");
+    Post[] none;
+    fails += has_s("an empty feed dated now", render_atom(look(), none, 1765999999), "<updated>2025-12-17T19:33:19Z</updated>");
+    return fails;
+}
+
+function main() -> int {
+    return index_page() + post_page() + other_pages() + feed();
+}

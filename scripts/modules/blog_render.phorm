@@ -1,0 +1,379 @@
+// blog_render -- a blog's pages and its Atom feed: the index, a post, a tag's posts, a series in
+// order, a short message (a subscription confirmed, a page not found), and the feed.
+//
+// The HTML is plain and unstyled; how it looks is the site's, given as a SiteLook: the markup
+// its pages carry in <head> (stylesheets, scripts), at the top of <body> and at its foot. What
+// the CSS needs to tell parts apart are class names: `blog-index`, `post-list`, `post`,
+// `post-meta`, `post-tags`, `post-series`, `post-discuss`, `blog-tags`, `blog-subscribe`.
+// Every value put into the HTML (a title, a tag, a summary) is escaped; a post's own HTML is
+// the markdown module's, put in as it is.
+//
+// Links are under SiteLook.base, where the blog is mounted ("/blog"):
+//   base/                 the index          base/<slug>            a post
+//   base/tag/<tag>        a tag's posts      base/series/<slug>     a series (its name slugified)
+//   base/feed.xml         the Atom feed      base/subscribe         the subscription form's target
+//   base/static/blog-subscribe.js            the form's web component (BLOG_SUBSCRIBE_JS)
+import array;
+import blog_store;
+import datetime;
+import encoding;
+import markdown;
+import string;
+
+// How the site's pages look and where the blog lives.
+export struct SiteLook {
+    string name;          // the blog's name: page titles and the feed's
+    string description;   // the index's description, for search engines and the feed
+    string base;          // where the blog is mounted, without a trailing '/': "/blog"
+    string origin;        // the site's scheme and host, for absolute links: "https://versed.tech"
+    string author;        // the feed's author
+    string head;          // markup every page's <head> carries: stylesheets, scripts
+    string header;        // markup at the top of every page's <body>
+    string footer;        // markup at the foot of every page's <body>
+};
+
+// =============================================================================
+// Dates
+// =============================================================================
+
+function _utc(i64 secs) -> DateTime {
+    Instant i;
+    i.secs = secs;
+    return to_datetime(i);
+}
+
+// "December 15, 2026".
+function _date_text(string* out, i64 secs) -> void {
+    const DateTime t = _utc(secs);
+    out << month_name(t.date.month) << " " << t.date.day << ", " << t.date.year;
+}
+
+// "2026-12-15T09:30:00Z": RFC 3339, as Atom and <time datetime> take it.
+function _rfc3339(i64 secs) -> string {
+    return format(_utc(secs), "%Y-%m-%dT%H:%M:%SZ");
+}
+
+// =============================================================================
+// Pieces
+// =============================================================================
+
+function _esc(string* out, string_view text) -> void { html_encode_into(out, text); }
+
+// The opening of a page: its <head>, the site's header, and <main>.
+function _open(string* out, const SiteLook look, string_view title, string_view description, string_view path) -> void {
+    out << "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+        << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>";
+    _esc(out, title);
+    if (title != string_view(look.name)) {
+        out << " | ";
+        _esc(out, look.name);
+    }
+    out << "</title>\n";
+    if (len(description) > 0) {
+        out << "<meta name=\"description\" content=\"";
+        _esc(out, description);
+        out << "\">\n";
+    }
+    out << "<link rel=\"canonical\" href=\"";
+    _esc(out, look.origin);
+    _esc(out, path);
+    out << "\">\n<link rel=\"alternate\" type=\"application/atom+xml\" title=\"";
+    _esc(out, look.name);
+    out << "\" href=\"";
+    _esc(out, look.base);
+    out << "/feed.xml\">\n" << look.head << "</head>\n<body>\n" << look.header << "\n<main class=\"blog\">\n";
+}
+
+function _close(string* out, const SiteLook look) -> void {
+    out << "</main>\n" << look.footer << "\n</body>\n</html>\n";
+}
+
+function _post_link(string* out, const SiteLook look, const Post p) -> void {
+    out << "<a href=\"";
+    _esc(out, look.base);
+    out << "/";
+    _esc(out, p.source.slug);
+    out << "\">";
+    _esc(out, p.source.title);
+    out << "</a>";
+}
+
+function _time(string* out, i64 secs) -> void {
+    out << "<time datetime=\"" << _rfc3339(secs) << "\">";
+    _date_text(out, secs);
+    out << "</time>";
+}
+
+function _tag_links(string* out, const SiteLook look, const string[] tags) -> void {
+    if (len(tags) == 0) { return; }
+    out << " <span class=\"post-tags\">";
+    for 0..len(tags) : i {
+        if (i > 0) { out << ", "; }
+        out << "<a href=\"";
+        _esc(out, look.base);
+        out << "/tag/";
+        _esc(out, tags[i]);
+        out << "\">";
+        _esc(out, tags[i]);
+        out << "</a>";
+    }
+    out << "</span>";
+}
+
+// A list of posts with their dates and summaries: the index's, a tag's, a series'.
+function _post_list(string* out, const SiteLook look, const Post[] posts) -> void {
+    out << "<ul class=\"post-list\">\n";
+    for posts : p {
+        out << "<li>";
+        _post_link(out, look, *p);
+        out << " <span class=\"post-meta\">";
+        _time(out, p.published);
+        out << "</span>";
+        if (!empty(p.source.summary)) {
+            out << "<p>";
+            _esc(out, p.source.summary);
+            out << "</p>";
+        }
+        out << "</li>\n";
+    }
+    out << "</ul>\n";
+}
+
+// The subscription form for the page at `source_path`: a plain form that works without
+// JavaScript, which the <blog-subscribe> component enhances (its result shown in place). The
+// `website` field is a honeypot: hidden from people, and a submission that fills it is a bot's.
+export function subscribe_form(const SiteLook look, string_view source_path) -> string {
+    string out = "<blog-subscribe class=\"blog-subscribe\">\n<form method=\"post\" action=\"";
+    _esc(&out, look.base);
+    out << "/subscribe\">\n<label>Get new posts by email <input type=\"email\" name=\"email\" required "
+        << "autocomplete=\"email\" placeholder=\"you@example.com\"></label>\n"
+        << "<input type=\"text\" name=\"website\" tabindex=\"-1\" autocomplete=\"off\" hidden aria-hidden=\"true\">\n"
+        << "<input type=\"hidden\" name=\"source\" value=\"";
+    _esc(&out, source_path);
+    out << "\">\n<button type=\"submit\">Subscribe</button>\n"
+        << "<p class=\"subscribe-note\">One email to confirm, then one for each new post. "
+        << "Every email has a link to unsubscribe.</p>\n"
+        << "<p class=\"subscribe-status\" role=\"status\"></p>\n</form>\n</blog-subscribe>\n"
+        << "<script type=\"module\" src=\"";
+    _esc(&out, look.base);
+    out << "/static/blog-subscribe.js\"></script>\n";
+    return out;
+}
+
+// The <blog-subscribe> component: it posts the form it wraps with fetch, asking for JSON
+// ({"message": ...}), and shows the message in the form's status line instead of leaving the
+// page. Without JavaScript the form posts and the server answers with a page.
+export const char* BLOG_SUBSCRIBE_JS =
+    "class BlogSubscribe extends HTMLElement {\n"
+    "  connectedCallback() {\n"
+    "    const form = this.querySelector('form');\n"
+    "    const status = this.querySelector('.subscribe-status');\n"
+    "    if (!form || !status) return;\n"
+    "    form.addEventListener('submit', async (event) => {\n"
+    "      event.preventDefault();\n"
+    "      const button = form.querySelector('button');\n"
+    "      if (button) button.disabled = true;\n"
+    "      try {\n"
+    "        const reply = await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form)),\n"
+    "                                                 headers: { 'Accept': 'application/json' } });\n"
+    "        const answer = await reply.json();\n"
+    "        status.textContent = answer.message;\n"
+    "        if (reply.ok) form.reset();\n"
+    "      } catch (error) {\n"
+    "        status.textContent = 'That did not go through. Please try again.';\n"
+    "      } finally {\n"
+    "        if (button) button.disabled = false;\n"
+    "      }\n"
+    "    });\n"
+    "  }\n"
+    "}\n"
+    "customElements.define('blog-subscribe', BlogSubscribe);\n";
+
+// =============================================================================
+// Pages
+// =============================================================================
+
+// The index: the published posts, newest first, the tags in use, and the subscription form.
+export function render_index(const SiteLook look, const Post[] posts, const TagCount[] tags) -> string {
+    string out;
+    string path = look.base;
+    path << "/";
+    _open(&out, look, look.name, look.description, path);
+    out << "<section class=\"blog-index\">\n<h1>";
+    _esc(&out, look.name);
+    out << "</h1>\n";
+    if (len(posts) == 0) { out << "<p>Nothing published yet.</p>\n"; }
+    else { _post_list(&out, look, posts); }
+    if (len(tags) > 0) {
+        out << "<p class=\"blog-tags\">Topics:";
+        for 0..len(tags) : i {
+            out << (i == 0 ? " " : ", ") << "<a href=\"";
+            _esc(&out, look.base);
+            out << "/tag/";
+            _esc(&out, tags[i].tag);
+            out << "\">";
+            _esc(&out, tags[i].tag);
+            out << "</a> (" << tags[i].posts << ")";
+        }
+        out << "</p>\n";
+    }
+    out << subscribe_form(look, path) << "</section>\n";
+    _close(&out, look);
+    return out;
+}
+
+// A post: its title, date and tags, its text, its place in its series (the series' published
+// posts, in order, given as `series`; empty when it is in none), where it is discussed, and the
+// subscription form.
+export function render_post(const SiteLook look, const Post p, const Post[] series) -> string {
+    string out;
+    string path = look.base;
+    path << "/" << p.source.slug;
+    _open(&out, look, p.source.title, p.source.summary, path);
+    out << "<article class=\"post\">\n<header>\n<h1>";
+    _esc(&out, p.source.title);
+    out << "</h1>\n<p class=\"post-meta\">";
+    if (p.published != 0) { _time(&out, p.published); }
+    else { out << "Draft"; }
+    _tag_links(&out, look, p.source.tags);
+    out << "</p>\n</header>\n" << p.html;
+    if (len(series) > 1) {
+        out << "<nav class=\"post-series\">\n<p>Part of <a href=\"";
+        _esc(&out, look.base);
+        out << "/series/" << slugify(p.source.series) << "\">";
+        _esc(&out, p.source.series);
+        out << "</a>:</p>\n<ol>\n";
+        for series : s {
+            out << "<li>";
+            if (s.id == p.id) {
+                out << "<strong>";
+                _esc(&out, s.source.title);
+                out << "</strong>";
+            } else {
+                _post_link(&out, look, *s);
+            }
+            out << "</li>\n";
+        }
+        out << "</ol>\n</nav>\n";
+    }
+    if (!empty(p.source.hn_url) || !empty(p.source.reddit_url)) {
+        out << "<p class=\"post-discuss\">Discuss this post on";
+        if (!empty(p.source.hn_url)) {
+            out << " <a href=\"";
+            _esc(&out, p.source.hn_url);
+            out << "\">Hacker News</a>";
+        }
+        if (!empty(p.source.hn_url) && !empty(p.source.reddit_url)) { out << " or"; }
+        if (!empty(p.source.reddit_url)) {
+            out << " <a href=\"";
+            _esc(&out, p.source.reddit_url);
+            out << "\">Reddit</a>";
+        }
+        out << ".</p>\n";
+    }
+    out << "</article>\n" << subscribe_form(look, path);
+    _close(&out, look);
+    return out;
+}
+
+// The published posts tagged `tag`.
+export function render_tag(const SiteLook look, const string tag, const Post[] posts) -> string {
+    string out;
+    string path = look.base;
+    path << "/tag/" << tag;
+    string title = "Posts about ";
+    title << tag;
+    _open(&out, look, title, "", path);
+    out << "<section class=\"blog-index\">\n<h1>";
+    _esc(&out, title);
+    out << "</h1>\n";
+    _post_list(&out, look, posts);
+    out << "</section>\n";
+    _close(&out, look);
+    return out;
+}
+
+// A series' published posts, in order.
+export function render_series(const SiteLook look, const string series, const Post[] posts) -> string {
+    string out;
+    string path = look.base;
+    path << "/series/" << slugify(series);
+    _open(&out, look, series, "", path);
+    out << "<section class=\"blog-index\">\n<h1>";
+    _esc(&out, series);
+    out << "</h1>\n";
+    _post_list(&out, look, posts);
+    out << "</section>\n";
+    _close(&out, look);
+    return out;
+}
+
+// A short page: a title and a message (`text`, escaped), with a link back to the index.
+export function render_message(const SiteLook look, const string title, const string text) -> string {
+    string out;
+    string path = look.base;
+    path << "/";
+    _open(&out, look, title, "", path);
+    out << "<section class=\"blog-message\">\n<h1>";
+    _esc(&out, title);
+    out << "</h1>\n<p>";
+    _esc(&out, text);
+    out << "</p>\n<p><a href=\"";
+    _esc(&out, look.base);
+    out << "/\">";
+    _esc(&out, look.name);
+    out << "</a></p>\n</section>\n";
+    _close(&out, look);
+    return out;
+}
+
+// The Atom feed (RFC 4287) of the published posts, newest first; `now` dates it when there are none.
+export function render_atom(const SiteLook look, const Post[] posts, i64 now) -> string {
+    string home = look.origin;
+    home << look.base << "/";
+    i64 updated = now;
+    if (len(posts) > 0) {
+        updated = 0;
+        for posts : p { if (p.updated > updated) { updated = p.updated; } }
+    }
+    string out = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n<title>";
+    _esc(&out, look.name);
+    out << "</title>\n<subtitle>";
+    _esc(&out, look.description);
+    out << "</subtitle>\n<link href=\"";
+    _esc(&out, home);
+    out << "\"/>\n<link rel=\"self\" href=\"";
+    _esc(&out, home);
+    out << "feed.xml\"/>\n<id>";
+    _esc(&out, home);
+    out << "</id>\n<updated>" << _rfc3339(updated) << "</updated>\n<author><name>";
+    _esc(&out, look.author);
+    out << "</name></author>\n";
+    for posts : p {
+        string url = home;
+        url << p.source.slug;
+        out << "<entry>\n<title>";
+        _esc(&out, p.source.title);
+        out << "</title>\n<link href=\"";
+        _esc(&out, url);
+        out << "\"/>\n<id>";
+        _esc(&out, url);
+        out << "</id>\n<published>" << _rfc3339(p.published) << "</published>\n<updated>" << _rfc3339(p.updated)
+            << "</updated>\n";
+        for p.source.tags : t {
+            out << "<category term=\"";
+            _esc(&out, *t);
+            out << "\"/>\n";
+        }
+        if (!empty(p.source.summary)) {
+            out << "<summary>";
+            _esc(&out, p.source.summary);
+            out << "</summary>\n";
+        }
+        out << "<content type=\"html\">";
+        _esc(&out, p.html);
+        out << "</content>\n</entry>\n";
+    }
+    out << "</feed>\n";
+    return out;
+}

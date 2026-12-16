@@ -1,0 +1,628 @@
+// blog_server -- a blog's routes for the web server: its public pages (blog_render), the email
+// subscription flow, and a JSON API for an admin page, over a blog_store database.
+//
+//   start_blog(cfg)!;                       // opens the database
+//   Route[] routes = blog_routes();         // mounted at cfg.look.base, e.g. "/blog"
+//   ... add the program's own routes (its admin page, its login) ...
+//   serve(server_cfg, routes);
+//
+// What is the program's, not the blog's, comes in as hooks (BlogHooks): whether a request may
+// use the admin API (a login, a session, a CSRF check), and sending a confirmation email. The
+// program also sends the new-post notices: it reads the outbox through blog() (taking its lock),
+// rendering each from the post.
+//
+// Public routes, under base:
+//   GET  /  /{slug}  /tag/{tag}  /series/{slug}  /feed.xml  /images/{name}  /static/blog-subscribe.js
+//   POST /subscribe                    a form post or fetch: email, source, the `website` honeypot
+//   GET  /subscribe/confirm?t=TOKEN    confirms
+//   GET  /unsubscribe?t=TOKEN          asks; POST does it (RFC 8058 one-click posts here too)
+// Admin API, under base/admin/api, every call refused unless hooks.admin_ok says yes:
+//   GET posts  GET posts/{id}  POST posts (a post's source)  POST preview (a post's source)
+//   POST posts/{id}/status (draft | published | trashed)  POST posts/{id}/notify  DELETE posts/{id}
+//   GET images  POST images (multipart)  DELETE images/{name}  GET subscribers  GET subscribers.csv
+//
+// Rendered pages are kept in memory, keyed by path, and dropped whenever a post or an image
+// changes: a burst of readers reads memory.
+import array;
+import blog_render;
+import blog_store;
+import datetime;
+import encoding;
+import http_proto;
+import json;
+import markdown;
+import optional;
+import os;
+import os_random;
+import result;
+import sha256;
+import string;
+import thread;
+import umap;
+import webserver;
+
+// What the program decides for the blog.
+export struct BlogHooks {
+    function_ptr(HttpRequestView) -> bool admin_ok;              // may this request use the admin API
+    function_ptr(const string, const string) -> void send_confirmation;   // (address, the link to confirm)
+};
+
+export struct BlogConfig {
+    string db_path;
+    SiteLook look;
+    BlogHooks hooks;
+    i64 confirm_valid_s;           // how long a confirmation link works
+    i64 resend_after_s;            // the least time between two confirmations to one address
+    int subscribe_per_hour;        // subscription requests one client address may make in an hour
+    size_t max_image_bytes;
+};
+
+export function BlogConfig() -> BlogConfig {
+    BlogConfig c;
+    c.confirm_valid_s = 2 * 86400;
+    c.resend_after_s = 86400;
+    c.subscribe_per_hour = 5;
+    c.max_image_bytes = 4 * 1024 * 1024;
+    return c;
+}
+
+// The blog's state: its database, behind `lock` (connections run on several workers).
+export struct Blog {
+    BlogStore store;
+    SpinLock lock;
+    BlogConfig cfg;
+    umap<string, string> pages;            // rendered pages by path
+    umap<string, i64[]> subscribe_times;   // client address -> its recent subscription requests
+};
+function Blog(Blog* src) -> Blog = delete;
+
+Blog g_blog;
+
+export function blog() -> Blog* { return &g_blog; }
+
+// Opens the blog's database: call before serving its routes.
+export function start_blog(const BlogConfig cfg) -> bool! {
+    g_blog.cfg = cfg;
+    return open_blog(&g_blog.store, cfg.db_path);
+}
+
+function _now() -> i64 { return now().secs; }
+
+// Every page rendered so far goes: a post or an image changed.
+function _changed() -> void { clear(&g_blog.pages); }
+
+// =============================================================================
+// Responses
+// =============================================================================
+
+function _html(int code, const string body) -> HttpResponse {
+    HttpResponse r = status(code, body);
+    set_header(&r, "Content-Type", "text/html; charset=utf-8");
+    return r;
+}
+
+function _json(int code, const JsonValue v) -> HttpResponse {
+    HttpResponse r = status(code, stringify(v));
+    set_header(&r, "Content-Type", "application/json");
+    set_header(&r, "Cache-Control", "no-store");
+    return r;
+}
+
+function _json_message(int code, const string message) -> HttpResponse {
+    return _json(code, json_obj({"message": json_str(message)}));
+}
+
+function _not_found() -> HttpResponse {
+    return _html(404, render_message(g_blog.cfg.look, "Not found", "There is no page here."));
+}
+
+function _failed(const string why) -> HttpResponse {
+    print(`blog_server: {why}`);
+    return _html(500, render_message(g_blog.cfg.look, "Something went wrong", "Please try again later."));
+}
+
+// The page under `key` ("index", "post:<slug>", "tag:<tag>", "series:<slug>", "feed"), from
+// memory or rendered by `render` from the key (called under the lock).
+function _page(const string key, function_ptr(const string) -> string! render) -> HttpResponse {
+    SpinGuard held = &g_blog.lock;
+    const string* kept = lookup(g_blog.pages, key);
+    if (kept !=@ null) { return _html(200, *kept); }
+    const string! made = render(key);
+    if (made.tag == string!::error) {
+        if (made.error == "not found") { return _not_found(); }
+        return _failed(made.error);
+    }
+    set(g_blog.pages, key, made.ok);
+    return _html(200, made.ok);
+}
+
+// =============================================================================
+// Public pages
+// =============================================================================
+
+function _render_index(const string path) -> string! {
+    const Post[] posts = posts_in(&g_blog.store, PostStatus::published)!;
+    const TagCount[] tags = published_tags(&g_blog.store)!;
+    return string!::ok(render_index(g_blog.cfg.look, posts, tags));
+}
+
+function _index(HttpRequestView req) -> HttpResponse { return _page("index", _render_index); }
+
+function _render_post(const string key) -> string! {
+    const Post? found = post_by_slug(&g_blog.store, substr(key, 5))!;   // after "post:"
+    if (found.tag == Optional<Post>::none || found.value.status != PostStatus::published) {
+        return string!::error("not found");
+    }
+    Post[] series;
+    if (!empty(found.value.source.series)) { series = posts_in_series(&g_blog.store, found.value.source.series)!; }
+    return string!::ok(render_post(g_blog.cfg.look, found.value, series));
+}
+
+function _post(HttpRequestView req) -> HttpResponse {
+    string key = "post:";
+    append(&key, get_param(&req, "slug"));
+    return _page(key, _render_post);
+}
+
+function _render_tag(const string key) -> string! {
+    const string tag = substr(key, 4);   // after "tag:"
+    const Post[] posts = posts_tagged(&g_blog.store, tag)!;
+    if (len(posts) == 0) { return string!::error("not found"); }
+    return string!::ok(render_tag(g_blog.cfg.look, tag, posts));
+}
+
+function _tag(HttpRequestView req) -> HttpResponse {
+    string key = "tag:";
+    append(&key, get_param(&req, "tag"));
+    return _page(key, _render_tag);
+}
+
+function _render_series(const string key) -> string! {
+    const string slug = substr(key, 7);   // after "series:"
+    // A series is named in its posts; its address is its name slugified.
+    for posts_in(&g_blog.store, PostStatus::published)! : p {
+        if (!empty(p.source.series) && slugify(p.source.series) == slug) {
+            const Post[] posts = posts_in_series(&g_blog.store, p.source.series)!;
+            return string!::ok(render_series(g_blog.cfg.look, p.source.series, posts));
+        }
+    }
+    return string!::error("not found");
+}
+
+function _series(HttpRequestView req) -> HttpResponse {
+    string key = "series:";
+    append(&key, get_param(&req, "slug"));
+    return _page(key, _render_series);
+}
+
+function _render_feed(const string key) -> string! {
+    const Post[] posts = posts_in(&g_blog.store, PostStatus::published)!;
+    return string!::ok(render_atom(g_blog.cfg.look, posts, _now()));
+}
+
+function _feed(HttpRequestView req) -> HttpResponse {
+    HttpResponse r = _page("feed", _render_feed);
+    if (r.status == 200) { set_header(&r, "Content-Type", "application/atom+xml; charset=utf-8"); }
+    return r;
+}
+
+function _image(HttpRequestView req) -> HttpResponse {
+    Image? found;
+    {
+        SpinGuard held = &g_blog.lock;
+        const Image?! got = image(&g_blog.store, to_string(get_param(&req, "name")));
+        if (got.tag == Image?!::error) { return _failed(got.error); }
+        found = got.ok;
+    }
+    if (found.tag == Optional<Image>::none) { return _not_found(); }
+    HttpResponse r = status(200, bytes_to_string(&found.value.bytes));
+    set_header(&r, "Content-Type", found.value.mime);
+    set_header(&r, "Cache-Control", "public, max-age=86400");
+    set_header(&r, "X-Content-Type-Options", "nosniff");
+    return r;
+}
+
+function _subscribe_js(HttpRequestView req) -> HttpResponse {
+    HttpResponse r = status(200, BLOG_SUBSCRIBE_JS);
+    set_header(&r, "Content-Type", "text/javascript; charset=utf-8");
+    set_header(&r, "Cache-Control", "public, max-age=3600");
+    return r;
+}
+
+// =============================================================================
+// Subscriptions
+// =============================================================================
+
+// An address of the usual shape: one '@', something before it, a dot in what follows, no space.
+function _email_ok(const string email) -> bool {
+    if (len(email) < 6 || len(email) > 254) { return false; }
+    const size_t at = find(email, '@');
+    if (at == NPOS || at == 0 || find(email, '@', at + 1) != NPOS) { return false; }
+    const size_t dot = find(email, '.', at + 2);
+    if (dot == NPOS || dot + 1 >= len(email)) { return false; }
+    for 0..len(email) : i {
+        if (email[i] <= ' ' || email[i] == '<' || email[i] == '>' || email[i] == '"') { return false; }
+    }
+    return true;
+}
+
+// Whether the client at `address` may ask again: at most cfg.subscribe_per_hour an hour. Called
+// under the lock.
+function _allowed(const string address, i64 now) -> bool {
+    i64[] recent;
+    const i64[]* times = lookup(g_blog.subscribe_times, address);
+    if (times !=@ null) {
+        for *times : t { if (now - *t < 3600) { push(recent, *t); } }
+    }
+    const bool ok = len(recent) < size_t(g_blog.cfg.subscribe_per_hour);
+    if (ok) { push(recent, now); }
+    set(g_blog.subscribe_times, address, recent);
+    return ok;
+}
+
+function _wants_json(HttpRequestView* req) -> bool {
+    const string_view accept = get_header(req, "Accept") ?? string_view();
+    return contains(accept, "application/json");
+}
+
+function _answer(bool json, int code, const string title, const string message) -> HttpResponse {
+    if (json) { return _json_message(code, message); }
+    return _html(code, render_message(g_blog.cfg.look, title, message));
+}
+
+// The same answer for a new address, a pending one and a confirmed one, so the form does not
+// tell anyone who is subscribed.
+const char* CHECK_INBOX = "Check your inbox for a link to confirm your subscription.";
+
+function _subscribe(HttpRequestView req) -> HttpResponse {
+    const bool json = _wants_json(&req);
+    umap<string, string> form = get_form_data(&req);
+    const string* honeypot = lookup(form, "website");
+    if (honeypot !=@ null && !empty(*honeypot)) { return _answer(json, 200, "Almost there", CHECK_INBOX); }
+    const string* given = lookup(form, "email");
+    const string email = given ==@ null ? string() : trim(*given);
+    if (!_email_ok(email)) { return _answer(json, 400, "Not an address", "That does not look like an email address."); }
+    const string* from = lookup(form, "source");
+    const string source = from ==@ null ? string() : *from;
+    const string client = to_string(get_header(&req, "X-Real-IP") ?? string_view());
+
+    const Result<string, string> token = os_random_hex(16);
+    const Result<string, string> unsub = os_random_hex(16);
+    if (token.tag == Result<string, string>::error || unsub.tag == Result<string, string>::error) {
+        return _failed("no randomness for a confirmation token");
+    }
+    const i64 now = _now();
+    Subscribe outcome;
+    {
+        SpinGuard held = &g_blog.lock;
+        if (!_allowed(client, now)) {
+            return _answer(json, 429, "Too many requests", "Too many requests from here. Please try again later.");
+        }
+        const Subscribe! done = subscribe(&g_blog.store, email, source, sha256_hex(sha256(token.ok)),
+                                          now + g_blog.cfg.confirm_valid_s, unsub.ok, now, g_blog.cfg.resend_after_s);
+        if (done.tag == Subscribe!::error) { return _failed(done.error); }
+        outcome = done.ok;
+    }
+    if (outcome == Subscribe::send_confirmation && g_blog.cfg.hooks.send_confirmation !=@ null) {
+        string link = g_blog.cfg.look.origin;
+        link << g_blog.cfg.look.base << "/subscribe/confirm?t=" << token.ok;
+        g_blog.cfg.hooks.send_confirmation(email, link);
+    }
+    return _answer(json, 200, "Almost there", CHECK_INBOX);
+}
+
+function _query(HttpRequestView* req, string_view name) -> string {
+    string_view v;
+    if (try_get(get_query(req), name, &v)) { return to_string(v); }
+    return string();
+}
+
+function _confirm(HttpRequestView req) -> HttpResponse {
+    const string token = _query(&req, "t");
+    bool confirmed = false;
+    if (!empty(token)) {
+        SpinGuard held = &g_blog.lock;
+        const bool! done = confirm_subscriber(&g_blog.store, sha256_hex(sha256(token)), _now());
+        if (done.tag == bool!::error) { return _failed(done.error); }
+        confirmed = done.ok;
+    }
+    if (confirmed) { return _answer(false, 200, "Subscribed", "You will get an email when a new post is published."); }
+    return _answer(false, 400, "Link not valid", "That link has expired or was already used. Subscribe again for a new one.");
+}
+
+// GET asks first: a mail scanner following every link must not unsubscribe anyone.
+function _unsubscribe_ask(HttpRequestView req) -> HttpResponse {
+    const string token = _query(&req, "t");
+    string body = "<form method=\"post\" action=\"";
+    html_encode_into(&body, g_blog.cfg.look.base);
+    body << "/unsubscribe?t=";
+    html_encode_into(&body, token);
+    body << "\"><button type=\"submit\">Unsubscribe</button></form>";
+    string page = render_message(g_blog.cfg.look, "Unsubscribe", "Stop the emails about new posts?");
+    // The form goes after the message, inside the page's section.
+    const size_t at = find(page, "</section>");
+    if (at != NPOS) { insert(&page, at, body); }
+    return _html(200, page);
+}
+
+function _unsubscribe(HttpRequestView req) -> HttpResponse {
+    const string token = _query(&req, "t");
+    if (!empty(token)) {
+        SpinGuard held = &g_blog.lock;
+        const bool! done = unsubscribe(&g_blog.store, token);
+        if (done.tag == bool!::error) { return _failed(done.error); }
+    }
+    return _answer(false, 200, "Unsubscribed", "You will get no more emails from this blog.");
+}
+
+// =============================================================================
+// Admin API
+// =============================================================================
+
+function _admin(HttpRequestView* req) -> bool {
+    return g_blog.cfg.hooks.admin_ok !=@ null && g_blog.cfg.hooks.admin_ok(*req);
+}
+
+function _refused() -> HttpResponse { return _json_message(401, "not signed in"); }
+
+function _strings(const string[] xs) -> JsonValue {
+    JsonValue[] out;
+    for xs : x { push(out, json_str(*x)); }
+    return json_arr(out);
+}
+
+function _post_json(const Post p, bool with_text) -> JsonValue {
+    JsonValue v = json_obj({"id": json_int(p.id), "slug": json_str(p.source.slug), "title": json_str(p.source.title),
+                            "summary": json_str(p.source.summary), "status": json_str(status_name(p.status)),
+                            "tags": _strings(p.source.tags), "series": json_str(p.source.series),
+                            "series_pos": json_int(p.source.series_pos), "hn": json_str(p.source.hn_url),
+                            "reddit": json_str(p.source.reddit_url), "created": json_int(p.created),
+                            "updated": json_int(p.updated), "published": json_int(p.published)});
+    if (with_text) { map_set(&v, "markdown", json_str(p.source.markdown)); }
+    return v;
+}
+
+// A post's HTML from its Markdown: headings get ids, for links to them.
+function _render_markdown(const string text) -> string {
+    MarkdownOptions opts = MarkdownOptions();
+    opts.heading_ids = true;
+    return markdown_to_html(text, opts);
+}
+
+function _api_posts(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    JsonValue[] out;
+    SpinGuard held = &g_blog.lock;
+    for [PostStatus::draft, PostStatus::published, PostStatus::trashed] : s {
+        const Post[]! posts = posts_in(&g_blog.store, *s);
+        if (posts.tag == Post[]!::error) { return _json_message(500, posts.error); }
+        for posts.ok : p { push(out, _post_json(*p, false)); }
+    }
+    return _json(200, json_arr(out));
+}
+
+// The route's {id:int} (the router has checked it is digits); 0, which no post has, when it is
+// too large for an int.
+function _id_param(HttpRequestView* req) -> i64 {
+    int id = 0;
+    if (!parse_int(to_string(get_param(req, "id")), &id)) { return 0; }
+    return id;
+}
+
+function _api_post(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    SpinGuard held = &g_blog.lock;
+    const Post?! found = post_by_id(&g_blog.store, _id_param(&req));
+    if (found.tag == Post?!::error) { return _json_message(500, found.error); }
+    if (found.ok.tag == Optional<Post>::none) { return _json_message(404, "no such post"); }
+    return _json(200, _post_json(found.ok.value, true));
+}
+
+// POST posts: the body is a post's source, its header and Markdown; saved as a draft, or
+// replacing the post with its slug.
+function _api_save(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    const PostSource! src = parse_post_source(req.body);
+    if (src.tag == PostSource!::error) { return _json_message(400, src.error); }
+    const string html = _render_markdown(src.ok.markdown);
+    SpinGuard held = &g_blog.lock;
+    const i64! id = save_post(&g_blog.store, src.ok, html, _now());
+    if (id.tag == i64!::error) { return _json_message(500, id.error); }
+    _changed();
+    return _json(200, json_obj({"id": json_int(id.ok), "slug": json_str(src.ok.slug)}));
+}
+
+// POST preview: the post's source rendered, nothing saved.
+function _api_preview(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    const PostSource! src = parse_post_source(req.body);
+    if (src.tag == PostSource!::error) { return _json_message(400, src.error); }
+    return _json(200, json_obj({"title": json_str(src.ok.title), "slug": json_str(src.ok.slug),
+                                "html": json_str(_render_markdown(src.ok.markdown))}));
+}
+
+function _api_status(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    const PostStatus! s = status_named(trim(req.body));
+    if (s.tag == PostStatus!::error) { return _json_message(400, s.error); }
+    SpinGuard held = &g_blog.lock;
+    const bool! done = set_status(&g_blog.store, _id_param(&req), s.ok, _now());
+    if (done.tag == bool!::error) { return _json_message(404, done.error); }
+    _changed();
+    return _json_message(200, status_name(s.ok));
+}
+
+function _api_notify(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    SpinGuard held = &g_blog.lock;
+    const i64 id = _id_param(&req);
+    const Post?! found = post_by_id(&g_blog.store, id);
+    if (found.tag == Post?!::error) { return _json_message(500, found.error); }
+    if (found.ok.tag == Optional<Post>::none || found.ok.value.status != PostStatus::published) {
+        return _json_message(400, "only a published post is announced");
+    }
+    const int! queued = queue_notices(&g_blog.store, id, _now());
+    if (queued.tag == int!::error) { return _json_message(500, queued.error); }
+    return _json(200, json_obj({"queued": json_int(queued.ok)}));
+}
+
+function _api_delete(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    SpinGuard held = &g_blog.lock;
+    const bool! done = delete_post(&g_blog.store, _id_param(&req));
+    if (done.tag == bool!::error) { return _json_message(500, done.error); }
+    _changed();
+    return _json_message(done.ok ? 200 : 404, done.ok ? "deleted" : "no such post");
+}
+
+function _api_images(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    SpinGuard held = &g_blog.lock;
+    const ImageInfo[]! all = images(&g_blog.store);
+    if (all.tag == ImageInfo[]!::error) { return _json_message(500, all.error); }
+    JsonValue[] out;
+    for all.ok : i {
+        push(out, json_obj({"name": json_str(i.name), "mime": json_str(i.mime), "size": json_int(i.size),
+                            "created": json_int(i.created)}));
+    }
+    return _json(200, json_arr(out));
+}
+
+// The image types the blog takes, and the bytes each file starts with, position for position.
+const char*<4> IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const char*<4> IMAGE_MAGIC = ["\x89PNG", "\xFF\xD8\xFF", "GIF8", "RIFF"];
+
+// Whether `data` is an image of type `mime`, by its first bytes (a WebP's RIFF also names WEBP).
+function _image_ok(const string mime, const string data) -> bool {
+    for 0..4 : k {
+        if (mime != IMAGE_TYPES[k]) { continue; }
+        if (!starts_with(data, IMAGE_MAGIC[k])) { return false; }
+        return k != 3 || (len(data) >= 12 && substr(data, 8, 4) == "WEBP");
+    }
+    return false;
+}
+
+// An uploaded file's name as the blog keeps it: lowercase letters, digits, '.', '-' and '_'.
+function _image_name(const string filename) -> string {
+    string out;
+    for 0..len(filename) : i {
+        const char c = filename[i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { out << c; }
+        else if (c >= 'A' && c <= 'Z') { out << char(c + 32); }
+        else if (c == ' ') { out << '-'; }
+    }
+    return out;
+}
+
+// POST images: a multipart form; each file part is stored under its file name.
+function _api_upload(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    const Result<string, FormPart[]> parts = get_multipart(&req);
+    if (parts.tag == Result<string, FormPart[]>::error) { return _json_message(400, parts.error); }
+    JsonValue[] saved;
+    const i64 now = _now();
+    SpinGuard held = &g_blog.lock;
+    for parts.ok : p {
+        if (empty(p.filename)) { continue; }
+        const string name = _image_name(p.filename);
+        if (empty(name) || name[0] == '.') { return _json_message(400, `'{p.filename}' is not a usable file name`); }
+        if (len(p.data) > g_blog.cfg.max_image_bytes) { return _json_message(413, `{p.filename} is too large`); }
+        if (!_image_ok(p.content_type, p.data)) {
+            return _json_message(415, `{p.filename} is not a PNG, JPEG, GIF or WebP image`);
+        }
+        const bool! done = save_image(&g_blog.store, name, p.content_type, string_to_bytes(p.data), now);
+        if (done.tag == bool!::error) { return _json_message(500, done.error); }
+        push(saved, json_str(name));
+    }
+    _changed();
+    return _json(200, json_obj({"saved": json_arr(saved)}));
+}
+
+function _api_delete_image(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    SpinGuard held = &g_blog.lock;
+    const bool! done = delete_image(&g_blog.store, to_string(get_param(&req, "name")));
+    if (done.tag == bool!::error) { return _json_message(500, done.error); }
+    _changed();
+    return _json_message(done.ok ? 200 : 404, done.ok ? "deleted" : "no such image");
+}
+
+function _api_subscribers(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    SpinGuard held = &g_blog.lock;
+    const Subscriber[]! all = subscribers(&g_blog.store);
+    if (all.tag == Subscriber[]!::error) { return _json_message(500, all.error); }
+    JsonValue[] out;
+    for all.ok : s {
+        push(out, json_obj({"email": json_str(s.email), "source": json_str(s.source), "created": json_int(s.created),
+                            "confirmed": json_int(s.confirmed)}));
+    }
+    return _json(200, json_arr(out));
+}
+
+// A CSV field: quoted, its quotes doubled (RFC 4180).
+function _csv(string* out, const string field) -> void {
+    out << '"';
+    for 0..len(field) : i {
+        if (field[i] == '"') { out << '"'; }
+        out << field[i];
+    }
+    out << '"';
+}
+
+function _api_subscribers_csv(HttpRequestView req) -> HttpResponse {
+    if (!_admin(&req)) { return _refused(); }
+    SpinGuard held = &g_blog.lock;
+    const Subscriber[]! all = subscribers(&g_blog.store);
+    if (all.tag == Subscriber[]!::error) { return _json_message(500, all.error); }
+    string out = "email,source,created,confirmed\r\n";
+    for all.ok : s {
+        _csv(&out, s.email);
+        out << ',';
+        _csv(&out, s.source);
+        out << ',' << s.created << ',' << s.confirmed << "\r\n";
+    }
+    HttpResponse r = status(200, out);
+    set_header(&r, "Content-Type", "text/csv; charset=utf-8");
+    set_header(&r, "Content-Disposition", "attachment; filename=\"subscribers.csv\"");
+    return r;
+}
+
+// =============================================================================
+// Routes
+// =============================================================================
+
+function _at(const string path) -> string {
+    string out = g_blog.cfg.look.base;
+    out << path;
+    return out;
+}
+
+// The blog's routes, mounted at cfg.look.base. The fixed paths come before the post's `{slug}`.
+export function blog_routes() -> Route[] {
+    Route[] r;
+    push(r, get(_at("/"), _index));
+    push(r, get(_at("/feed.xml"), _feed));
+    push(r, get(_at("/static/blog-subscribe.js"), _subscribe_js));
+    push(r, get(_at("/images/{name}"), _image));
+    push(r, get(_at("/tag/{tag}"), _tag));
+    push(r, get(_at("/series/{slug}"), _series));
+    push(r, post(_at("/subscribe"), _subscribe));
+    push(r, get(_at("/subscribe/confirm"), _confirm));
+    push(r, get(_at("/unsubscribe"), _unsubscribe_ask));
+    push(r, post(_at("/unsubscribe"), _unsubscribe));
+    push(r, get(_at("/admin/api/posts"), _api_posts));
+    push(r, post(_at("/admin/api/posts"), _api_save));
+    push(r, post(_at("/admin/api/preview"), _api_preview));
+    push(r, get(_at("/admin/api/posts/{id:int}"), _api_post));
+    push(r, post(_at("/admin/api/posts/{id:int}/status"), _api_status));
+    push(r, post(_at("/admin/api/posts/{id:int}/notify"), _api_notify));
+    push(r, del(_at("/admin/api/posts/{id:int}"), _api_delete));
+    push(r, get(_at("/admin/api/images"), _api_images));
+    push(r, post(_at("/admin/api/images"), _api_upload));
+    push(r, del(_at("/admin/api/images/{name}"), _api_delete_image));
+    push(r, get(_at("/admin/api/subscribers"), _api_subscribers));
+    push(r, get(_at("/admin/api/subscribers.csv"), _api_subscribers_csv));
+    push(r, get(_at("/{slug}"), _post));
+    return r;
+}

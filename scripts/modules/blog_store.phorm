@@ -1,0 +1,601 @@
+// blog_store -- a blog's posts, tags, series, images, email subscribers and mail outbox, in one
+// SQLite database.
+//
+// A post is written as Markdown with a header of fields (parse_post_source):
+//
+//     ---
+//     title: Why Phorm
+//     slug: why-phorm              (optional: the title, slugified)
+//     summary: One line for the index and the feed.
+//     tags: language, design
+//     series: Building Phorm       (optional, with its place in the series)
+//     series_pos: 1
+//     hn: https://news.ycombinator.com/item?id=...
+//     reddit: https://www.reddit.com/r/...
+//     ---
+//     The text of the post.
+//
+// The store keeps a post's Markdown and its HTML side by side: the caller renders the HTML once,
+// when it saves, so a page request never parses Markdown. A post is a draft, published or in
+// the trash; saving a post again (the same slug) replaces its contents and keeps its status.
+// Images are kept in the database too, so a backup is one file.
+//
+// Subscribers confirm their address (double opt-in): the caller makes a confirmation token, mails
+// it, and stores only its hash; following the link confirms. A notice of a new post is queued in
+// the outbox for every confirmed subscriber, and the caller's sender drains it.
+//
+// Every time is Unix seconds, passed in by the caller (a test owns its clock). The store holds one
+// connection: pass it by pointer, never copy it.
+import array;
+import markdown;
+import optional;
+import os;
+import result;
+import sql_proto;
+import sqlite;
+import string;
+
+// The schema this module writes; a database at an older one is brought up to it by open_blog.
+const int SCHEMA_VERSION = 1;
+
+export struct BlogStore {
+    Db db;
+};
+function BlogStore(BlogStore* src) -> BlogStore = delete;
+
+// Opens (creating it if needed) the blog's database at `path`, and brings its schema up to date.
+export function open_blog(BlogStore* st, const string path) -> bool! {
+    st.db = open(path)!;
+    exec(&st.db, "PRAGMA journal_mode = WAL")!;
+    Stmt q = prepare(&st.db, "PRAGMA user_version")!;
+    const int version = next(&q)! ? get_int(&q, 0) : 0;
+    if (version > SCHEMA_VERSION) {
+        return bool!::error(`{path} is at schema {version}, newer than this blog_store's {SCHEMA_VERSION}`);
+    }
+    if (version < 1) { _schema_1(st)!; }
+    return bool!::ok(true);
+}
+
+function _schema_1(BlogStore* st) -> bool! {
+    begin_transaction(&st.db)!;
+    exec(&st.db,
+        "CREATE TABLE posts ("
+        "  id INTEGER PRIMARY KEY,"
+        "  slug TEXT NOT NULL UNIQUE,"
+        "  title TEXT NOT NULL,"
+        "  summary TEXT NOT NULL DEFAULT '',"
+        "  series TEXT NOT NULL DEFAULT '',"
+        "  series_pos INTEGER NOT NULL DEFAULT 0,"
+        "  hn_url TEXT NOT NULL DEFAULT '',"
+        "  reddit_url TEXT NOT NULL DEFAULT '',"
+        "  markdown TEXT NOT NULL,"
+        "  html TEXT NOT NULL,"
+        "  status TEXT NOT NULL CHECK (status IN ('draft', 'published', 'trashed')),"
+        "  created INTEGER NOT NULL,"
+        "  updated INTEGER NOT NULL,"
+        "  published INTEGER NOT NULL DEFAULT 0);"
+        "CREATE TABLE post_tags ("
+        "  post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,"
+        "  tag TEXT NOT NULL,"
+        "  PRIMARY KEY (post_id, tag));"
+        "CREATE TABLE images ("
+        "  name TEXT PRIMARY KEY,"
+        "  mime TEXT NOT NULL,"
+        "  bytes BLOB NOT NULL,"
+        "  created INTEGER NOT NULL);"
+        "CREATE TABLE subscribers ("
+        "  id INTEGER PRIMARY KEY,"
+        "  email TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+        "  source TEXT NOT NULL DEFAULT '',"
+        "  created INTEGER NOT NULL,"
+        "  confirmed INTEGER NOT NULL DEFAULT 0,"
+        "  confirm_hash TEXT NOT NULL DEFAULT '',"
+        "  confirm_expires INTEGER NOT NULL DEFAULT 0,"
+        "  confirm_sent INTEGER NOT NULL DEFAULT 0,"
+        "  unsubscribe_token TEXT NOT NULL UNIQUE);"
+        "CREATE TABLE outbox ("
+        "  id INTEGER PRIMARY KEY,"
+        "  subscriber_id INTEGER NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,"
+        "  post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,"
+        "  created INTEGER NOT NULL,"
+        "  sent INTEGER NOT NULL DEFAULT 0,"
+        "  tries INTEGER NOT NULL DEFAULT 0,"
+        "  failed INTEGER NOT NULL DEFAULT 0,"
+        "  last_error TEXT NOT NULL DEFAULT '',"
+        "  UNIQUE (subscriber_id, post_id));"
+        "PRAGMA user_version = 1;")!;
+    commit(&st.db)!;
+    return bool!::ok(true);
+}
+
+// =============================================================================
+// Posts
+// =============================================================================
+
+export enum PostStatus : u8 { draft, published, trashed }
+
+export function status_name(PostStatus s) -> const char* {
+    switch (s) {
+        case PostStatus::draft: return "draft";
+        case PostStatus::published: return "published";
+        case PostStatus::trashed: return "trashed";
+    }
+}
+
+export function status_named(const string name) -> PostStatus! {
+    if (name == "draft") { return PostStatus!::ok(PostStatus::draft); }
+    if (name == "published") { return PostStatus!::ok(PostStatus::published); }
+    if (name == "trashed") { return PostStatus!::ok(PostStatus::trashed); }
+    return PostStatus!::error(`no post status '{name}'`);
+}
+
+// A post as its author writes it: the header's fields and the Markdown after it.
+export struct PostSource {
+    string slug;
+    string title;
+    string summary;
+    string[] tags;
+    string series;
+    int series_pos;
+    string hn_url;
+    string reddit_url;
+    string markdown;
+};
+
+// A post as the store keeps it.
+export struct Post {
+    i64 id;
+    PostSource source;
+    string html;
+    PostStatus status;
+    i64 created;
+    i64 updated;
+    i64 published;   // when it was first published; 0 for one never published
+};
+
+// The fields a post's header may set, and their names, position for position.
+enum _HeaderField : u8 { title, slug, summary, series, series_pos, hn, reddit, tags }
+const _HeaderField<8> _HEADER_FIELDS = [_HeaderField::title, _HeaderField::slug, _HeaderField::summary,
+    _HeaderField::series, _HeaderField::series_pos, _HeaderField::hn, _HeaderField::reddit, _HeaderField::tags];
+const char*<8> _HEADER_FIELD_NAMES = ["title", "slug", "summary", "series", "series_pos", "hn", "reddit", "tags"];
+
+function _header_field(const string name, _HeaderField* out) -> bool {
+    for 0..8 : k {
+        if (name == _HEADER_FIELD_NAMES[k]) {
+            *out = _HEADER_FIELDS[k];
+            return true;
+        }
+    }
+    return false;
+}
+
+// A post's source from its text: a `---` header of `name: value` lines, then the Markdown. The
+// title is required; the slug defaults to the title's.
+export function parse_post_source(const string text) -> PostSource! {
+    PostSource src;
+    const string_view all = text;
+    const string_view[] lines = split(all, '\n');
+    if (len(lines) == 0 || trim(lines[0]) != "---") {
+        return PostSource!::error("a post starts with a `---` line and its header");
+    }
+    size_t i = 1;
+    bool closed = false;
+    while (i < len(lines)) {
+        const string_view line = trim(lines[i]);
+        ++i;
+        if (line == "---") {
+            closed = true;
+            break;
+        }
+        if (len(line) == 0) { continue; }
+        const size_t colon = find(line, ':');
+        if (colon == NPOS) { return PostSource!::error(`header line '{line}' has no ':'`); }
+        const string name = to_lower(trim(subview(line, 0, colon)));
+        const string value = trim(subview(line, colon + 1));
+        _HeaderField field;
+        if (!_header_field(name, &field)) { return PostSource!::error(`no header field '{name}'`); }
+        switch (field) {
+            case _HeaderField::title: src.title = value;
+            case _HeaderField::slug: src.slug = value;
+            case _HeaderField::summary: src.summary = value;
+            case _HeaderField::series: src.series = value;
+            case _HeaderField::series_pos:
+                if (!parse_int(value, &src.series_pos)) { return PostSource!::error(`series_pos '{value}' is not a number`); }
+            case _HeaderField::hn: src.hn_url = value;
+            case _HeaderField::reddit: src.reddit_url = value;
+            case _HeaderField::tags:
+                for split(value, ',') : t {
+                    const string tag = to_lower(trim(*t));
+                    if (len(tag) > 0) { push(src.tags, tag); }
+                }
+        }
+    }
+    if (!closed) { return PostSource!::error("the header has no closing `---` line"); }
+    if (empty(src.title)) { return PostSource!::error("the header has no title"); }
+    src.slug = slugify(empty(src.slug) ? src.title : src.slug);
+    // The text's own last line break leaves an empty last piece: it is not a line of its own.
+    size_t end = len(lines);
+    if (end > i && len(lines[end - 1]) == 0) { --end; }
+    string body;
+    while (i < end) {
+        append(&body, lines[i]);
+        body << '\n';
+        ++i;
+    }
+    src.markdown = body;
+    return PostSource!::ok(src);
+}
+
+// Saves `src` with its rendered `html`: a new post as a draft, or, when a post has its slug, that
+// post's contents replaced (its status kept). The post's id.
+export function save_post(BlogStore* st, const PostSource src, const string html, i64 now) -> i64! {
+    begin_transaction(&st.db)!;
+    i64! id = _save_post(st, src, html, now);
+    if (id.tag == i64!::error) {
+        const bool! undone = rollback(&st.db);
+        if (undone.tag == bool!::error) { return i64!::error(`{id.error}; and the rollback failed: {undone.error}`); }
+        return id;
+    }
+    commit(&st.db)!;
+    return id;
+}
+
+function _save_post(BlogStore* st, const PostSource src, const string html, i64 now) -> i64! {
+    Stmt find_q = prepare(&st.db, "SELECT id FROM posts WHERE slug = ?")!;
+    i64 id = 0;
+    if (execute(&find_q, sqlp[src.slug])!) { id = get_i64(&find_q, 0); }
+    if (id == 0) {
+        Stmt ins = prepare(&st.db,
+            "INSERT INTO posts (slug, title, summary, series, series_pos, hn_url, reddit_url, markdown, html, "
+            "status, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)")!;
+        execute(&ins, sqlp[src.slug, src.title, src.summary, src.series, src.series_pos, src.hn_url,
+                           src.reddit_url, src.markdown, html, now, now])!;
+        id = last_insert_rowid(&st.db);
+    } else {
+        Stmt upd = prepare(&st.db,
+            "UPDATE posts SET title = ?, summary = ?, series = ?, series_pos = ?, hn_url = ?, reddit_url = ?, "
+            "markdown = ?, html = ?, updated = ? WHERE id = ?")!;
+        execute(&upd, sqlp[src.title, src.summary, src.series, src.series_pos, src.hn_url, src.reddit_url,
+                           src.markdown, html, now, id])!;
+        Stmt clear = prepare(&st.db, "DELETE FROM post_tags WHERE post_id = ?")!;
+        execute(&clear, sqlp[id])!;
+    }
+    Stmt tag = prepare(&st.db, "INSERT OR IGNORE INTO post_tags (post_id, tag) VALUES (?, ?)")!;
+    for src.tags : t {
+        reset(&tag);
+        execute(&tag, sqlp[id, *t])!;
+    }
+    return i64!::ok(id);
+}
+
+// Moves post `id` to `status`; publishing it the first time records when.
+export function set_status(BlogStore* st, i64 id, PostStatus status, i64 now) -> bool! {
+    Stmt q = prepare(&st.db,
+        "UPDATE posts SET status = ?, updated = ?, "
+        "published = CASE WHEN ? = 'published' AND published = 0 THEN ? ELSE published END WHERE id = ?")!;
+    const string name = status_name(status);
+    execute(&q, sqlp[name, now, name, now, id])!;
+    if (changes(&st.db) != 1) { return bool!::error(`no post {id}`); }
+    return bool!::ok(true);
+}
+
+// Deletes post `id` for good, its tags and outbox entries with it.
+export function delete_post(BlogStore* st, i64 id) -> bool! {
+    Stmt q = prepare(&st.db, "DELETE FROM posts WHERE id = ?")!;
+    execute(&q, sqlp[id])!;
+    return bool!::ok(changes(&st.db) == 1);
+}
+
+const char* POST_COLUMNS =
+    "id, slug, title, summary, series, series_pos, hn_url, reddit_url, markdown, html, status, created, updated, published";
+
+function _post_from(BlogStore* st, Stmt* q) -> Post! {
+    Post p;
+    p.id = get_i64(q, 0);
+    p.source.slug = get_text(q, 1);
+    p.source.title = get_text(q, 2);
+    p.source.summary = get_text(q, 3);
+    p.source.series = get_text(q, 4);
+    p.source.series_pos = get_int(q, 5);
+    p.source.hn_url = get_text(q, 6);
+    p.source.reddit_url = get_text(q, 7);
+    p.source.markdown = get_text(q, 8);
+    p.html = get_text(q, 9);
+    p.status = status_named(get_text(q, 10))!;
+    p.created = get_i64(q, 11);
+    p.updated = get_i64(q, 12);
+    p.published = get_i64(q, 13);
+    Stmt tags = prepare(&st.db, "SELECT tag FROM post_tags WHERE post_id = ? ORDER BY tag")!;
+    bool more = execute(&tags, sqlp[p.id])!;
+    while (more) {
+        push(p.source.tags, get_text(&tags, 0));
+        more = next(&tags)!;
+    }
+    return Post!::ok(p);
+}
+
+// The posts a query over `posts` selects, `where` and `order` its clauses, `params` its values.
+function _posts(BlogStore* st, const string where, const string order, const Cell[] params) -> Post[]! {
+    string sql = "SELECT ";
+    sql << POST_COLUMNS << " FROM posts " << where << " " << order;
+    Stmt q = prepare(&st.db, sql)!;
+    Post[] out;
+    bool more = execute(&q, params)!;
+    while (more) {
+        push(out, _post_from(st, &q)!);
+        more = next(&q)!;
+    }
+    return Post[]!::ok(out);
+}
+
+function _one(Post[]! found) -> Post?! {
+    const Post[] posts = found!;
+    if (len(posts) == 0) { return Post?!::ok(Optional<Post>::none()); }
+    return Post?!::ok(Optional<Post>::value(posts[0]));
+}
+
+export function post_by_id(BlogStore* st, i64 id) -> Post?! {
+    return _one(_posts(st, "WHERE id = ?", "", sqlp[id]));
+}
+
+export function post_by_slug(BlogStore* st, const string slug) -> Post?! {
+    return _one(_posts(st, "WHERE slug = ?", "", sqlp[slug]));
+}
+
+// The posts in `status`: the published by when they were published, the others by when they
+// were last changed, newest first.
+export function posts_in(BlogStore* st, PostStatus status) -> Post[]! {
+    const string order = status == PostStatus::published ? string("ORDER BY published DESC, id DESC")
+                                                         : string("ORDER BY updated DESC, id DESC");
+    return _posts(st, "WHERE status = ?", order, sqlp[status_name(status)]);
+}
+
+// The published posts tagged `tag`, newest first.
+export function posts_tagged(BlogStore* st, const string tag) -> Post[]! {
+    return _posts(st, "WHERE status = 'published' AND id IN (SELECT post_id FROM post_tags WHERE tag = ?)",
+                  "ORDER BY published DESC, id DESC", sqlp[to_lower(tag)]);
+}
+
+// The published posts of series `series`, in their order in it.
+export function posts_in_series(BlogStore* st, const string series) -> Post[]! {
+    return _posts(st, "WHERE status = 'published' AND series = ?", "ORDER BY series_pos, published", sqlp[series]);
+}
+
+// A tag and how many published posts carry it.
+export struct TagCount {
+    string tag;
+    int posts;
+};
+
+// Every tag on a published post, with its count, by name.
+export function published_tags(BlogStore* st) -> TagCount[]! {
+    Stmt q = prepare(&st.db,
+        "SELECT t.tag, count(*) FROM post_tags t JOIN posts p ON p.id = t.post_id "
+        "WHERE p.status = 'published' GROUP BY t.tag ORDER BY t.tag")!;
+    TagCount[] out;
+    bool more = next(&q)!;
+    while (more) {
+        TagCount c;
+        c.tag = get_text(&q, 0);
+        c.posts = get_int(&q, 1);
+        push(out, c);
+        more = next(&q)!;
+    }
+    return TagCount[]!::ok(out);
+}
+
+// =============================================================================
+// Images
+// =============================================================================
+
+export struct Image {
+    string name;
+    string mime;
+    u8[] bytes;
+    i64 created;
+};
+
+// Stores `bytes` as image `name` (a later one of the same name replaces it).
+export function save_image(BlogStore* st, const string name, const string mime, const u8[] bytes, i64 now) -> bool! {
+    Stmt q = prepare(&st.db, "INSERT OR REPLACE INTO images (name, mime, bytes, created) VALUES (?, ?, ?, ?)")!;
+    Params p;
+    add_text(&p, name);
+    add_text(&p, mime);
+    add_bytes(&p, bytes);
+    add_i64(&p, now);
+    execute(&q, p)!;
+    return bool!::ok(true);
+}
+
+export function image(BlogStore* st, const string name) -> Image?! {
+    Stmt q = prepare(&st.db, "SELECT name, mime, bytes, created FROM images WHERE name = ?")!;
+    if (!execute(&q, sqlp[name])!) { return Image?!::ok(Optional<Image>::none()); }
+    Image img;
+    img.name = get_text(&q, 0);
+    img.mime = get_text(&q, 1);
+    img.bytes = get_blob(&q, 2);
+    img.created = get_i64(&q, 3);
+    return Image?!::ok(Optional<Image>::value(img));
+}
+
+// An image's name, type, size and age, without its bytes: the admin's list.
+export struct ImageInfo {
+    string name;
+    string mime;
+    i64 size;
+    i64 created;
+};
+
+export function images(BlogStore* st) -> ImageInfo[]! {
+    Stmt q = prepare(&st.db, "SELECT name, mime, length(bytes), created FROM images ORDER BY created DESC, name")!;
+    ImageInfo[] out;
+    bool more = next(&q)!;
+    while (more) {
+        ImageInfo i;
+        i.name = get_text(&q, 0);
+        i.mime = get_text(&q, 1);
+        i.size = get_i64(&q, 2);
+        i.created = get_i64(&q, 3);
+        push(out, i);
+        more = next(&q)!;
+    }
+    return ImageInfo[]!::ok(out);
+}
+
+export function delete_image(BlogStore* st, const string name) -> bool! {
+    Stmt q = prepare(&st.db, "DELETE FROM images WHERE name = ?")!;
+    execute(&q, sqlp[name])!;
+    return bool!::ok(changes(&st.db) == 1);
+}
+
+// =============================================================================
+// Subscribers
+// =============================================================================
+
+// What a subscription request comes to.
+export enum Subscribe : u8 {
+    send_confirmation,   // a new or still unconfirmed address: mail it the token
+    already_confirmed,   // nothing to do (and nothing to tell a stranger)
+    too_soon             // a confirmation went to it less than `resend_after` ago
+}
+
+// `email` asks to subscribe. A new address is stored unconfirmed with `confirm_hash` (the hash of
+// the token the caller will mail), valid until `expires`, and `unsubscribe_token`; a pending one
+// gets the new hash, unless one was sent less than `resend_after` seconds ago.
+export function subscribe(BlogStore* st, const string email, const string source, const string confirm_hash,
+                          i64 expires, const string unsubscribe_token, i64 now, i64 resend_after) -> Subscribe! {
+    Stmt q = prepare(&st.db, "SELECT id, confirmed, confirm_sent FROM subscribers WHERE email = ?")!;
+    if (!execute(&q, sqlp[email])!) {
+        Stmt ins = prepare(&st.db,
+            "INSERT INTO subscribers (email, source, created, confirm_hash, confirm_expires, confirm_sent, "
+            "unsubscribe_token) VALUES (?, ?, ?, ?, ?, ?, ?)")!;
+        execute(&ins, sqlp[email, source, now, confirm_hash, expires, now, unsubscribe_token])!;
+        return Subscribe!::ok(Subscribe::send_confirmation);
+    }
+    const i64 id = get_i64(&q, 0);
+    if (get_i64(&q, 1) != 0) { return Subscribe!::ok(Subscribe::already_confirmed); }
+    if (now - get_i64(&q, 2) < resend_after) { return Subscribe!::ok(Subscribe::too_soon); }
+    Stmt upd = prepare(&st.db,
+        "UPDATE subscribers SET confirm_hash = ?, confirm_expires = ?, confirm_sent = ? WHERE id = ?")!;
+    execute(&upd, sqlp[confirm_hash, expires, now, id])!;
+    return Subscribe!::ok(Subscribe::send_confirmation);
+}
+
+// Confirms the subscriber whose unexpired token hashes to `confirm_hash`; false when none does.
+export function confirm_subscriber(BlogStore* st, const string confirm_hash, i64 now) -> bool! {
+    Stmt q = prepare(&st.db,
+        "UPDATE subscribers SET confirmed = ?, confirm_hash = '' "
+        "WHERE confirm_hash = ? AND confirm_hash != '' AND confirmed = 0 AND confirm_expires >= ?")!;
+    execute(&q, sqlp[now, confirm_hash, now])!;
+    return bool!::ok(changes(&st.db) == 1);
+}
+
+// Removes the subscriber with `unsubscribe_token`, their queued mail with them; false when none.
+export function unsubscribe(BlogStore* st, const string unsubscribe_token) -> bool! {
+    Stmt q = prepare(&st.db, "DELETE FROM subscribers WHERE unsubscribe_token = ?")!;
+    execute(&q, sqlp[unsubscribe_token])!;
+    return bool!::ok(changes(&st.db) == 1);
+}
+
+export struct Subscriber {
+    i64 id;
+    string email;
+    string source;
+    i64 created;
+    i64 confirmed;   // when; 0 for not yet
+};
+
+export function subscribers(BlogStore* st) -> Subscriber[]! {
+    Stmt q = prepare(&st.db, "SELECT id, email, source, created, confirmed FROM subscribers ORDER BY created DESC, id DESC")!;
+    Subscriber[] out;
+    bool more = next(&q)!;
+    while (more) {
+        Subscriber s;
+        s.id = get_i64(&q, 0);
+        s.email = get_text(&q, 1);
+        s.source = get_text(&q, 2);
+        s.created = get_i64(&q, 3);
+        s.confirmed = get_i64(&q, 4);
+        push(out, s);
+        more = next(&q)!;
+    }
+    return Subscriber[]!::ok(out);
+}
+
+// =============================================================================
+// Outbox: notices of a new post
+// =============================================================================
+
+// Queues a notice of post `post_id` for every confirmed subscriber not already sent one; how many.
+export function queue_notices(BlogStore* st, i64 post_id, i64 now) -> int! {
+    Stmt q = prepare(&st.db,
+        "INSERT OR IGNORE INTO outbox (subscriber_id, post_id, created) "
+        "SELECT id, ?, ? FROM subscribers WHERE confirmed != 0")!;
+    execute(&q, sqlp[post_id, now])!;
+    return int!::ok(changes(&st.db));
+}
+
+// A notice waiting to go: to whom, about which post, and the subscriber's unsubscribe token.
+export struct Notice {
+    i64 id;
+    i64 post_id;
+    string email;
+    string unsubscribe_token;
+    int tries;
+};
+
+// Up to `limit` notices not yet sent and not given up on, oldest first.
+export function pending_notices(BlogStore* st, int limit) -> Notice[]! {
+    Stmt q = prepare(&st.db,
+        "SELECT o.id, o.post_id, s.email, s.unsubscribe_token, o.tries FROM outbox o "
+        "JOIN subscribers s ON s.id = o.subscriber_id WHERE o.sent = 0 AND o.failed = 0 "
+        "ORDER BY o.created, o.id LIMIT ?")!;
+    Notice[] out;
+    bool more = execute(&q, sqlp[limit])!;
+    while (more) {
+        Notice n;
+        n.id = get_i64(&q, 0);
+        n.post_id = get_i64(&q, 1);
+        n.email = get_text(&q, 2);
+        n.unsubscribe_token = get_text(&q, 3);
+        n.tries = get_int(&q, 4);
+        push(out, n);
+        more = next(&q)!;
+    }
+    return Notice[]!::ok(out);
+}
+
+export function notice_sent(BlogStore* st, i64 id, i64 now) -> bool! {
+    Stmt q = prepare(&st.db, "UPDATE outbox SET sent = ?, tries = tries + 1 WHERE id = ?")!;
+    execute(&q, sqlp[now, id])!;
+    return bool!::ok(changes(&st.db) == 1);
+}
+
+// A try at notice `id` failed with `error`; `give_up` ends its tries (a permanent failure, or the
+// last try).
+export function notice_failed(BlogStore* st, i64 id, const string error, bool give_up, i64 now) -> bool! {
+    Stmt q = prepare(&st.db, "UPDATE outbox SET tries = tries + 1, last_error = ?, failed = ? WHERE id = ?")!;
+    const i64 failed_at = give_up ? now : 0;
+    execute(&q, sqlp[error, failed_at, id])!;
+    return bool!::ok(changes(&st.db) == 1);
+}
+
+// A post's notices: how many wait, went, and were given up on.
+export struct NoticeCounts {
+    int waiting;
+    int sent;
+    int failed;
+};
+
+export function notice_counts(BlogStore* st, i64 post_id) -> NoticeCounts! {
+    Stmt q = prepare(&st.db,
+        "SELECT coalesce(sum(sent = 0 AND failed = 0), 0), coalesce(sum(sent != 0), 0), coalesce(sum(failed != 0), 0) "
+        "FROM outbox WHERE post_id = ?")!;
+    NoticeCounts c;
+    if (execute(&q, sqlp[post_id])!) {
+        c.waiting = get_int(&q, 0);
+        c.sent = get_int(&q, 1);
+        c.failed = get_int(&q, 2);
+    }
+    return NoticeCounts!::ok(c);
+}
