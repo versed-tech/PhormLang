@@ -2993,7 +2993,7 @@ function pow_small(u64 m, i64 n) -> u64 {
     if (ky > 0 && r != u64(1)) {
         if (ky > 24) return no;   // no 2^25th root of an odd 1 < mx < 2^24 is an integer
         for 0..ky : s {
-            const u64 q = u64(__sqrt(double(r)));
+            const u64 q = u64(__sqrt(r));
             if (q * q != r) return no;
             r = q;
         }

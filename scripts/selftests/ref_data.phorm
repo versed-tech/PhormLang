@@ -58,7 +58,6 @@ export function ref_offset(const RefData* d, const char* name, u64 width, u64 co
         at = body + pad8(n * w);
     }
     panic(`ref_data: no table {name}; rerun the generator`);
-    return 0;
 }
 
 // Table `name` as `count` elements of T, copied out of the file.
