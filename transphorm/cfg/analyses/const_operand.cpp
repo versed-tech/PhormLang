@@ -12,11 +12,13 @@ void ConstOperandResolver::build(const CFG& cfg) {
     std::unordered_set<VReg> multi;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
-        for (const Instruction& in : blk->irBlock->instructions) {
+        const auto& instrs = blk->irBlock->instructions;
+        for (size_t i = 0; i < instrs.size(); ++i) {
+            const Instruction& in = instrs[i];
             const VReg d = InstrAccess::getDef(in);
             if (d == NO_REG) continue;
             if (multi.count(d)) continue;
-            if (!fnDef.emplace(d, DefSite{&in, blk.get()}).second) {
+            if (!fnDef.emplace(d, DefSite{&in, blk.get(), i}).second) {
                 multi.insert(d);
                 fnDef.erase(d);
             }
@@ -68,18 +70,25 @@ bool ConstOperandResolver::resolve(const CFGBlock& block, size_t instrIdx, VReg 
         // a real UDIV and UMOD per element).
         auto it = fnDef.find(v);
         if (it == fnDef.end()) return false;             // absent = multi-def or no def
+        // A unique def in THIS block lies after the use: the scan above saw every
+        // instruction before it. It reaches the use only around a loop, not on its first
+        // execution -- the loop-body/header hole the dominance clause closes, inside one
+        // block, where dominates() is vacuously true.
+        if (it->second.block == &block) return false;
         if (!dominates(it->second.block, &block)) return false;
         const Instruction* d = it->second.instr;
         if (d->op == Op::MOV_RI) { outVal = d->imm; return true; }
         const VReg s = InstrAccess::copySource(*d);
         if (s == NO_REG) return false;
-        // Keep walking, now anchored in the def's own block. `hops` bounds it: the
-        // in-block loop's own guard resets on each hop, and a pre-SSA copy CYCLE
-        // (`v = w` in one block, `w = v` in another) would otherwise recurse forever.
+        // Keep walking in the def's own block, from the COPY, as the in-block arm does
+        // (`upto = i`): the copy read its source there. From the block's end, `m = k;
+        // k = 0;` answered m = 0. `hops` bounds the walk: the in-block loop's own guard
+        // resets on each hop, and a pre-SSA copy CYCLE (`v = w` in one block, `w = v` in
+        // another) would otherwise recurse forever.
         if (hops >= 8) return false;
         if (!it->second.block->irBlock) return false;
         return resolve(*it->second.block,
-                       it->second.block->irBlock->instructions.size(),
+                       it->second.index,
                        s, outVal, hops + 1);
     }
     return false;

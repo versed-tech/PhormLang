@@ -27,11 +27,12 @@
 
 #include <transphorm/cfg/cfg.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 
 struct ConstOperandResolver {
-    struct DefSite { const Instruction* instr; const CFGBlock* block; };
+    struct DefSite { const Instruction* instr; const CFGBlock* block; size_t index; };
 
     // vreg -> its UNIQUE def and that def's block. A vreg defined more than once is
     // ABSENT rather than present-with-one-def, which is exactly what the cross-block

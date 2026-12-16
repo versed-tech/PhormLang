@@ -803,6 +803,32 @@ TEST_CASE("ConstProp: a constant from a dominating block decides the branch it r
     CHECK(body.find("unswitch") == std::string::npos);
 }
 
+TEST_CASE("ConstProp: a copy reads its source where it stands, not where the block ends",
+          "[cfg][const_prop][regression][exec]") {
+    // `m = k; k = 0;` in one block: following m's copy into that block, the resolver
+    // looked for k's last def from the block's END, found `k = 0` below the copy, and
+    // folded the loop bound `i < m` to `i < 0`. The prune ran once or not at all: 0 at -O1,
+    // 1 at -O2, 4 at -O0 (robots' convexPolygonClip compaction).
+    const std::string src = R"(
+        #noinline function prune(i64* xs, i64 n) -> i64 {
+            i64 k = n;
+            for 0..2 : pass { if (xs[pass] < 0) { k -= 1; } }
+            const i64 m = k;
+            k = 0;
+            for 0..m : i {
+                if (xs[i] >= 0) { if (k != i) { xs[k] = xs[i]; } k += 1; }
+            }
+            return k;
+        }
+        function main() -> int {
+            i64<4> xs;
+            xs[0] = 1; xs[1] = 2; xs[2] = 3; xs[3] = 4;
+            return prune(&xs[0], 4) == 4 ? 0 : 1;
+        }
+    )";
+    requireRunsClean(Strng(src.c_str(), src.size()), 0);
+}
+
 // x / C for a C whose reciprocal is exact (a power of two whose inverse is a normal number)
 // is x * (1/C): the same bits for every x, at a multiply's latency. Both round the same real
 // number, so subnormal and overflowing results agree too; a divisor like 3 has no exact
