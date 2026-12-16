@@ -35,15 +35,15 @@ function headers() -> int {
 
 function posts(BlogStore* st) -> int {
     int fails = 0;
-    const i64 a = must(save_post(st, source("---\ntitle: First\ntags: x, y\nseries: S\nseries_pos: 2\n---\nA\n"), "<p>A</p>\n", 100));
-    const i64 b = must(save_post(st, source("---\ntitle: Second\ntags: y\nseries: S\nseries_pos: 1\n---\nB\n"), "<p>B</p>\n", 200));
+    const i64 a = must(save_post(st, 0, source("---\ntitle: First\ntags: x, y\nseries: S\nseries_pos: 2\n---\nA\n"), "<p>A</p>\n", 100));
+    const i64 b = must(save_post(st, 0, source("---\ntitle: Second\ntags: y\nseries: S\nseries_pos: 1\n---\nB\n"), "<p>B</p>\n", 200));
     fails += ok("two posts", a != b);
     fails += eq_z("both drafts", len(must(posts_in(st, PostStatus::draft))), 2);
     fails += eq_z("none published", len(must(posts_in(st, PostStatus::published))), 0);
 
-    // Saved again under its slug: replaced, its tags too, its status kept.
+    // Saved again by its id: replaced, its tags too, its status kept.
     fails += ok("publish First", must(set_status(st, a, PostStatus::published, 300)));
-    const i64 again = must(save_post(st, source("---\ntitle: First\ntags: z\nseries: S\nseries_pos: 2\n---\nA2\n"), "<p>A2</p>\n", 400));
+    const i64 again = must(save_post(st, a, source("---\ntitle: First\ntags: z\nseries: S\nseries_pos: 2\n---\nA2\n"), "<p>A2</p>\n", 400));
     fails += ok("the same post", again == a);
     const Post? first = must(post_by_slug(st, "first"));
     fails += ok("found by slug", first.tag == Optional<Post>::value);
@@ -53,6 +53,15 @@ function posts(BlogStore* st) -> int {
         fails += ok("published when first published", first.value.published == 300);
         fails += eq_z("tags replaced", len(first.value.source.tags), 1);
     }
+
+    // The slug is a field: changed with the rest, and one another post has is refused.
+    fails += eq_i64("renamed, the same post", must(save_post(st, a, source("---\ntitle: First\nslug: one\ntags: z\nseries: S\nseries_pos: 2\n---\nA3\n"), "<p>A3</p>\n", 410)), a);
+    fails += ok("found by its new slug", must(post_by_slug(st, "one")).tag == Optional<Post>::value);
+    fails += ok("not by its old one", must(post_by_slug(st, "first")).tag == Optional<Post>::none);
+    fails += ok("another post's slug refused", save_post(st, a, source("---\ntitle: First\nslug: second\n---\nA\n"), "<p>A</p>\n", 420).tag == i64!::error);
+    fails += ok("a new post with a taken slug refused", save_post(st, 0, source("---\ntitle: Second\n---\nB\n"), "<p>B</p>\n", 430).tag == i64!::error);
+    fails += ok("an id no post has refused", save_post(st, 9999, source("---\ntitle: Ghost\n---\nG\n"), "<p>G</p>\n", 440).tag == i64!::error);
+    fails += ok("nothing made by the refusals", must(post_by_slug(st, "ghost")).tag == Optional<Post>::none);
 
     fails += ok("publish Second", must(set_status(st, b, PostStatus::published, 500)));
     const Post[] published = must(posts_in(st, PostStatus::published));
@@ -118,7 +127,7 @@ function subscriptions(BlogStore* st) -> int {
 
 function outbox(BlogStore* st) -> int {
     int fails = 0;
-    const i64 post = must(save_post(st, source("---\ntitle: News\n---\nN\n"), "<p>N</p>\n", 2000));
+    const i64 post = must(save_post(st, 0, source("---\ntitle: News\n---\nN\n"), "<p>N</p>\n", 2000));
     fails += eq_i("a notice for the confirmed subscriber only", must(queue_notices(st, post, 2001)), 1);
     fails += eq_i("queued once", must(queue_notices(st, post, 2002)), 0);
     const Notice[] waiting = must(pending_notices(st, 10));

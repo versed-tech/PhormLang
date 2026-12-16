@@ -17,7 +17,9 @@
 //
 // The store keeps a post's Markdown and its HTML side by side: the caller renders the HTML once,
 // when it saves, so a page request never parses Markdown. A post is a draft, published or in
-// the trash; saving a post again (the same slug) replaces its contents and keeps its status.
+// the trash. A post is its id; its slug, its address, is one of its fields like its title.
+// save_post_at saves an existing post by its id instead, so its slug can change: the slug it had
+// is kept (renamed_post), for a link to the old address to be sent on to the new.
 // Images are kept in the database too, so a backup is one file.
 //
 // Subscribers confirm their address (double opt-in): the caller makes a confirmation token, mails
@@ -226,46 +228,50 @@ export function parse_post_source(const string text) -> PostSource! {
     return PostSource!::ok(src);
 }
 
-// Saves `src` with its rendered `html`: a new post as a draft, or, when a post has its slug, that
-// post's contents replaced (its status kept). The post's id.
-export function save_post(BlogStore* st, const PostSource src, const string html, i64 now) -> i64! {
+// Saves `src` with its rendered `html` as post `id`, its slug included (its status kept), or as a
+// new draft when `id` is 0. The post's id. A slug is the post's address, so one another post
+// has is refused, as is an `id` no post has.
+export function save_post(BlogStore* st, i64 id, const PostSource src, const string html, i64 now) -> i64! {
     begin_transaction(&st.db)!;
-    i64! id = _save_post(st, src, html, now);
-    if (id.tag == i64!::error) {
+    i64! saved = _save_post(st, id, src, html, now);
+    if (saved.tag == i64!::error) {
         const bool! undone = rollback(&st.db);
-        if (undone.tag == bool!::error) { return i64!::error(`{id.error}; and the rollback failed: {undone.error}`); }
-        return id;
+        if (undone.tag == bool!::error) { return i64!::error(`{saved.error}; and the rollback failed: {undone.error}`); }
+        return saved;
     }
     commit(&st.db)!;
-    return id;
+    return saved;
 }
 
-function _save_post(BlogStore* st, const PostSource src, const string html, i64 now) -> i64! {
-    Stmt find_q = prepare(&st.db, "SELECT id FROM posts WHERE slug = ?")!;
-    i64 id = 0;
-    if (execute(&find_q, sqlp[src.slug])!) { id = get_i64(&find_q, 0); }
+function _save_post(BlogStore* st, i64 id, const PostSource src, const string html, i64 now) -> i64! {
+    Stmt owner = prepare(&st.db, "SELECT id FROM posts WHERE slug = ? AND id <> ?")!;
+    if (execute(&owner, sqlp[src.slug, id])!) {
+        return i64!::error(`the slug '{src.slug}' is another post's`);
+    }
+    i64 saved = id;
     if (id == 0) {
         Stmt ins = prepare(&st.db,
             "INSERT INTO posts (slug, title, summary, series, series_pos, hn_url, reddit_url, markdown, html, "
             "status, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)")!;
         execute(&ins, sqlp[src.slug, src.title, src.summary, src.series, src.series_pos, src.hn_url,
                            src.reddit_url, src.markdown, html, now, now])!;
-        id = last_insert_rowid(&st.db);
+        saved = last_insert_rowid(&st.db);
     } else {
         Stmt upd = prepare(&st.db,
-            "UPDATE posts SET title = ?, summary = ?, series = ?, series_pos = ?, hn_url = ?, reddit_url = ?, "
-            "markdown = ?, html = ?, updated = ? WHERE id = ?")!;
-        execute(&upd, sqlp[src.title, src.summary, src.series, src.series_pos, src.hn_url, src.reddit_url,
-                           src.markdown, html, now, id])!;
+            "UPDATE posts SET slug = ?, title = ?, summary = ?, series = ?, series_pos = ?, hn_url = ?, "
+            "reddit_url = ?, markdown = ?, html = ?, updated = ? WHERE id = ?")!;
+        execute(&upd, sqlp[src.slug, src.title, src.summary, src.series, src.series_pos, src.hn_url,
+                           src.reddit_url, src.markdown, html, now, id])!;
+        if (changes(&st.db) != 1) { return i64!::error(`no post has the id {id}`); }
         Stmt clear = prepare(&st.db, "DELETE FROM post_tags WHERE post_id = ?")!;
         execute(&clear, sqlp[id])!;
     }
     Stmt tag = prepare(&st.db, "INSERT OR IGNORE INTO post_tags (post_id, tag) VALUES (?, ?)")!;
     for src.tags : t {
         reset(&tag);
-        execute(&tag, sqlp[id, *t])!;
+        execute(&tag, sqlp[saved, *t])!;
     }
-    return i64!::ok(id);
+    return i64!::ok(saved);
 }
 
 // Moves post `id` to `status`; publishing it the first time records when.

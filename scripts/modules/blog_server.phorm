@@ -418,19 +418,23 @@ function _api_post(HttpRequestView req) -> HttpResponse {
     return _json(200, _post_json(found.ok.value, true));
 }
 
-// POST posts: the body is a post's source, its header and Markdown; saved as a draft, or
-// replacing the post with its slug.
-function _api_save(HttpRequestView req) -> HttpResponse {
-    if (!_admin(&req)) { return _refused(); }
+// The request's body, a post's source (its header and Markdown), saved as post `id`, or as a new
+// draft for 0.
+function _save(HttpRequestView* req, i64 id) -> HttpResponse {
+    if (!_admin(req)) { return _refused(); }
     const PostSource! src = parse_post_source(req.body);
     if (src.tag == PostSource!::error) { return _json_message(400, src.error); }
     const string html = _render_markdown(src.ok.markdown);
     SpinGuard held = &g_blog.lock;
-    const i64! id = save_post(&g_blog.store, src.ok, html, _now());
-    if (id.tag == i64!::error) { return _json_message(500, id.error); }
+    const i64! saved = save_post(&g_blog.store, id, src.ok, html, _now());
+    if (saved.tag == i64!::error) { return _json_message(400, saved.error); }
     _changed();
-    return _json(200, json_obj({"id": json_int(id.ok), "slug": json_str(src.ok.slug)}));
+    return _json(200, json_obj({"id": json_int(saved.ok), "slug": json_str(src.ok.slug)}));
 }
+
+// POST posts: a new post. POST posts/{id}: that post.
+function _api_save(HttpRequestView req) -> HttpResponse { return _save(&req, 0); }
+function _api_save_post(HttpRequestView req) -> HttpResponse { return _save(&req, _id_param(&req)); }
 
 // POST preview: the post's source rendered, nothing saved.
 function _api_preview(HttpRequestView req) -> HttpResponse {
@@ -615,6 +619,7 @@ export function blog_routes() -> Route[] {
     push(r, post(_at("/admin/api/posts"), _api_save));
     push(r, post(_at("/admin/api/preview"), _api_preview));
     push(r, get(_at("/admin/api/posts/{id:int}"), _api_post));
+    push(r, post(_at("/admin/api/posts/{id:int}"), _api_save_post));
     push(r, post(_at("/admin/api/posts/{id:int}/status"), _api_status));
     push(r, post(_at("/admin/api/posts/{id:int}/notify"), _api_notify));
     push(r, del(_at("/admin/api/posts/{id:int}"), _api_delete));

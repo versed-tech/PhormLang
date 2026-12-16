@@ -86,6 +86,17 @@ function posts(i64* id) -> int {
     fails += has_s("the feed is Atom", _header(feed, "Content-Type"), "application/atom+xml");
     fails += has_s("the feed has it", feed.body, "<id>http://example.test/blog/hello-blog</id>");
     fails += eq_i("an unknown post", _get("/blog/no-such-post").status, 404);
+    // Saved again by its id with another slug: the same post, at its new address.
+    string post_path = "/blog/admin/api/posts/";
+    post_path << *id;
+    const HttpResponse renamed = _call("POST", post_path, "---\ntitle: Hello, Blog\nslug: hello\n---\nSome *text*.\n",
+                                       "text/plain", true, "");
+    fails += has_s("saved by its id, the same post", renamed.body, `"id":{*id}`);
+    fails += eq_i("at its new slug", _get("/blog/hello").status, 200);
+    fails += eq_i("not at its old one", _get("/blog/hello-blog").status, 404);
+    fails += eq_i("an id no post has", _call("POST", "/blog/admin/api/posts/999", SOURCE, "text/plain", true, "").status, 400);
+    const HttpResponse back = _call("POST", post_path, SOURCE, "text/plain", true, "");
+    fails += eq_i("and back", back.status, 200);
     return fails;
 }
 
