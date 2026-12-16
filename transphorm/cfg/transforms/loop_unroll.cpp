@@ -4715,6 +4715,25 @@ static bool collapseLoopBodyChains(CFG& cfg) {
 // `k` in the latch): under `unroll-rejoin` the phis move into the split block with the work,
 // so the join becomes an ordinary body block the region clone copies, as LLVM's unroller
 // clones the latch with the rest of the body. Otherwise it is left alone and declined.
+// The index of `blk`'s first jump, past its phis; its size when it has none.
+static size_t firstJumpIndex(const BasicBlock& blk) {
+    const auto& ins = blk.instructions;
+    size_t i = cfgAfterPhis(blk);
+    while (i < ins.size() && !isJumpOp(ins[i].op)) ++i;
+    return i;
+}
+
+// Whether `blk` holds code after its first jump: code on one out-edge (cfgEdgeInsertPoint's
+// placement, which the SLP vectorizer uses for an exit phi's lane extracts), run only when
+// that edge is taken. No unroll path can keep it: they rebuild or retarget the latch, so
+// dedicateLatchExitEdges moves it onto its own block first.
+static bool hasEdgeCode(const BasicBlock& blk) {
+    const auto& ins = blk.instructions;
+    for (size_t i = firstJumpIndex(blk); i < ins.size(); ++i)
+        if (!isJumpOp(ins[i].op) && ins[i].op != OpRegistry::NOP) return true;
+    return false;
+}
+
 static bool hoistLatchWork(CFG& cfg) {
     static const bool moveJoinPhis = kUnrollRejoin.asBool();
     bool any = false, split = false;
@@ -4747,6 +4766,10 @@ static bool hoistLatchWork(CFG& cfg) {
         CFGBlock* latch = iv.latch;
         if (latch == iv.header || latch->predecessors.empty()) continue;
         BasicBlock* lb = latch->irBlock;
+        // Edge code dedicateLatchExitEdges could not move: the control suffix's scan stops at
+        // it and would count the branches before it as work, moving them out of the latch.
+        // Left for the recognizer to decline.
+        if (hasEdgeCode(*lb)) continue;
         const bool joinPhis = cfgAfterPhis(*lb) != 0;
         if (joinPhis && (!moveJoinPhis || conditionalBlocksAreSelectArms(cfg, L, latch))) continue;
         const size_t begin = [&]{ CFG_PASS_TIME("Unroll::HoistLatchWork.Suffix");
@@ -4899,6 +4922,80 @@ static bool forEachInnermostAffineLoop(CFG& cfg, Visit&& visit) {
         AffineIV iv;
         if (!analyzeAffineIV(cfg, L, iv, constDefs)) continue;
         any = visit(L, iv, mentions) || any;
+    }
+    return any;
+}
+
+// LLVM's LoopSimplify, the dedicated-exit half, for the edge code a latch can hold
+// (hasEdgeCode): each run of instructions after the latch's first jump moves onto a new block
+// `latch.exit` on the edge it belongs to (the next jump's), which then jumps on to the old
+// target. The latch is left holding control alone, and the new block is a dedicated exit, so
+// closeLoopLiveOuts gives the loop values the moved code reads their exit phis. A run whose
+// edge's target the latch reaches by a second jump stays (the new block could not take one
+// edge alone); hoistLatchWork leaves such a latch and the recognizer declines it.
+static bool dedicateLatchExitEdges(CFG& cfg) {
+    std::vector<CFGBlock*> latches;
+    forEachInnermostAffineLoop(cfg, [&](LoopInfo*, const AffineIV& iv, MentionIndex&) {
+        if (iv.latch && iv.latch->irBlock && hasEdgeCode(*iv.latch->irBlock)) latches.push_back(iv.latch);
+        return false;
+    });
+    if (latches.empty()) return false;
+    std::vector<PhiFixup> fixups;
+    std::unordered_map<const BasicBlock*, std::pair<size_t, size_t>> fixupsOf;   // target -> range
+    bool any = false;
+    for (CFGBlock* latch : latches) {
+        InstrVec& ins = latch->irBlock->instructions;
+        const size_t first = firstJumpIndex(*latch->irBlock);
+        auto jumpsTo = [&](const BasicBlock* t) {
+            size_t n = 0;
+            for (size_t i = first; i < ins.size(); ++i) n += isJumpOp(ins[i].op) && ins[i].targetBlock == t;
+            return n;
+        };
+        InstrVec kept(ins.begin(), ins.begin() + static_cast<std::ptrdiff_t>(first));
+        InstrVec run;
+        for (size_t i = first; i < ins.size(); ++i) {
+            const Instruction& in = ins[i];
+            if (!isJumpOp(in.op)) {
+                if (in.op != OpRegistry::NOP) run.push_back(in);
+                continue;
+            }
+            BasicBlock* T = in.targetBlock;
+            if (run.empty() || jumpsTo(T) != 1) {
+                kept.insert(kept.end(), run.begin(), run.end());
+                run.clear();
+                kept.push_back(in);
+                continue;
+            }
+            CFGBlock* Tc = nullptr;
+            for (CFGBlock* s : latch->successors)
+                if (s->irBlock == T) Tc = s;
+            if (!Tc)
+                throw std::logic_error("dedicateLatchExitEdges: " + blockId(latch) + " jumps to '" +
+                                       T->label.c_str() + "', not one of its successors");
+            if (!fixupsOf.count(T)) {
+                const size_t from = fixups.size();
+                recordPhiFixups({ Tc }, "dedicateLatchExitEdges", fixups);
+                fixupsOf[T] = { from, fixups.size() };
+            }
+            NewCfgBlock E = cfgMakeBlock(cfg, "latch.exit");
+            E.ir->instructions = std::move(run);
+            run.clear();
+            E.ir->instructions.push_back(Instr::jmp(T));
+            const auto [from, to] = fixupsOf[T];
+            for (size_t f = from; f < to; ++f)
+                for (auto& [pred, v] : fixups[f].edges)
+                    if (pred == latch->irBlock) pred = E.ir;
+            Instruction j = in;
+            j.targetBlock = E.ir;
+            kept.push_back(j);
+            any = true;
+        }
+        kept.insert(kept.end(), run.begin(), run.end());
+        ins = std::move(kept);
+    }
+    if (any) {
+        cfg.rebuildEdges();
+        applyPhiFixups(fixups);
     }
     return any;
 }
@@ -5169,9 +5266,17 @@ void unrollPrepare(CFG& cfg, AnalysisManager& am, bool dump) {
             am.getResult<LoopAnalysis>(cfg);        // repopulate on the merged CFG
         }
     }
+    // A latch's exit-edge code onto its own block, first: the exit phis below are given at
+    // that block, and every later step assumes a latch holding control alone.
+    am.getResult<LoopAnalysis>(cfg);
+    const bool dedicated = [&]{ CFG_PASS_TIME("Unroll::DedicateLatchExits");
+                                return dedicateLatchExitEdges(cfg); }();
+    if (dedicated) {
+        am.invalidate();
+        am.getResult<LoopAnalysis>(cfg);
+    }
     // Before recognition, which declines a latch still carrying work; and before
     // the partial unroll, which declines a loop value read after the loop.
-    am.getResult<LoopAnalysis>(cfg);
     const bool hoistedLiveOuts = [&]{ CFG_PASS_TIME("Unroll::HoistLiveOuts");
                                       return hoistInvariantLiveOuts(cfg); }();
     if (hoistedLiveOuts) {

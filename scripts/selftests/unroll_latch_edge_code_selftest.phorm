@@ -1,0 +1,58 @@
+// A loop whose latch carries code on its exit edge. At -O2 the SLP vectorizer pairs the two
+// accumulators below into one vector and extracts its lanes on the loop's exit edge; the exit
+// block has other predecessors, so the extracts sit in the latch between its back-edge Jcc and
+// its exit JMP (cfgEdgeInsertPoint's placement). The unroller after SLP once read them as loop
+// work and moved the latch's branch into the block before it, leaving stale edges ("requireSuccessor:
+// rangefor.rem.advance jumps to rangefor.rem.header"). The unroller now gives that edge code
+// its own exit block first (dedicateLatchExitEdges). Reported from the robots P7 probe
+// (s6_footf's composite COM). Every trip count 0..7 runs the unrolled loop, its remainder, or
+// neither.
+import string;
+import testkit;
+
+struct Link { double mass; double pad; }
+struct Model { Link<16> links; }
+struct World { int nlink; Model mdl; }
+struct Trace { double<8> px; double<8> py; double mass; }
+
+// The probe's function, its shape kept: the mass-weighted x and y of each link.
+#noinline function com(World* w, double* xi, Trace* tr, const i64 kk) -> void {
+    double cx = 0;
+    double cy = 0;
+    double mt = 0;
+    for 0..w.nlink : b {
+        const i64 idx = (b + 1) * 3;
+        const double mb = w.mdl.links[b].mass;
+        cx += mb * xi[idx];
+        cy += mb * xi[idx + 1];
+        mt += mb;
+    }
+    tr.px[kk] = mt != 0 ? cx / mt : 0;
+    tr.py[kk] = mt != 0 ? cy / mt : 0;
+    if (kk == 0) { tr.mass = mt; }
+}
+
+function main() -> int {
+    World w;
+    double<64> xi;
+    for 0..64 : i { xi[i] = double(i) * 0.5; }
+    for 0..16 : l { w.mdl.links[l].mass = double(l + 1); }
+    Trace tr;
+    int fails = 0;
+    for 0..8 : n {
+        w.nlink = int(n);
+        com(&w, &xi[0], &tr, i64(n));
+        double cx = 0;
+        double cy = 0;
+        double mt = 0;
+        for 0..n : b {
+            const double m = double(b + 1);
+            cx += m * xi[(b + 1) * 3];
+            cy += m * xi[(b + 1) * 3 + 1];
+            mt += m;
+        }
+        fails += ok(`x, {n} links`, tr.px[n] == (mt != 0 ? cx / mt : 0));
+        fails += ok(`y, {n} links`, tr.py[n] == (mt != 0 ? cy / mt : 0));
+    }
+    return fails;
+}
