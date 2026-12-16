@@ -1092,27 +1092,39 @@ function _entity(string_view s, size_t i) -> size_t {
 // Heading ids
 // =============================================================================
 
-// A heading's text as an id: letters and digits lowercased, spaces and hyphens as '-',
-// character references and other punctuation dropped.
-function _slug(string_view html) -> string {
-    const string text = _strip_tags(html);
+// `text` as a part of a URL or an id: ASCII letters and digits lowercased, a run of spaces and
+// hyphens one '-', other ASCII punctuation dropped, other bytes (UTF-8) kept; "section" when
+// nothing is left. "Hello, World!" is "hello-world".
+export function slugify(string_view text) -> string {
     string out;
-    size_t k = 0;
-    while (k < len(text)) {
+    for 0..len(text) : k {
         const char c = text[k];
-        if (c == '&') {
-            while (k < len(text) && text[k] != ';') { ++k; }
-        } else if (is_alnum(c)) {
+        if (is_alnum(c)) {
             out << ((c >= 'A' && c <= 'Z') ? char(c + 32) : c);
         } else if ((c == ' ' || c == '-') && len(out) > 0 && out[len(out) - 1] != '-') {
             out << '-';
         } else if (u8(c) >= 128) {
             out << c;
         }
-        ++k;
     }
     while (len(out) > 0 && out[len(out) - 1] == '-') { set_len(&out, len(out) - 1); }
     return len(out) > 0 ? out : string("section");
+}
+
+// A heading's id from its HTML: its text, tags and character references dropped, slugified.
+function _slug(string_view html) -> string {
+    const string tagged = _strip_tags(html);
+    string text;
+    size_t k = 0;
+    while (k < len(tagged)) {
+        if (tagged[k] == '&') {
+            while (k < len(tagged) && tagged[k] != ';') { ++k; }
+        } else {
+            text << tagged[k];
+        }
+        ++k;
+    }
+    return slugify(text);
 }
 
 // `slug`, or `slug-1`, `slug-2`, ... when an earlier heading has it.
