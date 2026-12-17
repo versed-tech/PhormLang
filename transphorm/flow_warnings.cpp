@@ -19,6 +19,7 @@
 
 #include <transphorm/ast.h>
 #include <transphorm/callable_registry.h>   // CallableInfo::signature
+#include <transphorm/const_fold.h>          // foldConstInt
 #include <transphorm/diagnostic.h>
 #include <transphorm/symbols.h>
 #include <transphorm/type_checker.h>
@@ -29,6 +30,7 @@
 #include <functional>
 #include <initializer_list>
 #include <iterator>   // std::back_inserter
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -118,14 +120,16 @@ static bool sameFlow(const FlowState& a, const FlowState& b) {
 
 // Reports one finding: the message, where, and the suggestion.
 using FlowWarn = std::function<void(const Strng&, SourceLocation, const char*)>;
+// The initializer of the unit's `const` global an identifier names, or null.
+using ConstGlobalFn = std::function<const Node*(const Node&)>;
 
 class FlowWarningWalker {
 public:
     FlowWarningWalker(FlowWarn warn, const TypeRegistry& types,
                       std::function<bool(const Node&)> completes,
-                      std::function<bool(const Node&)> exhaustive)
+                      std::function<bool(const Node&)> exhaustive, ConstGlobalFn constGlobal)
         : warn_(std::move(warn)), types_(types), completes_(std::move(completes)),
-          exhaustive_(std::move(exhaustive)) {}
+          exhaustive_(std::move(exhaustive)), constGlobal_(std::move(constGlobal)) {}
 
     void run(const Node& body) {
         scopes_.emplace_back();
@@ -164,24 +168,64 @@ private:
     const TypeRegistry& types_;
     std::function<bool(const Node&)> completes_;
     std::function<bool(const Node&)> exhaustive_;
+    ConstGlobalFn constGlobal_;
     std::vector<Var> vars_;
     std::unordered_map<const Node*, int> declIndex_;        // a declaration walked again keeps its local
-    std::vector<std::unordered_map<ISymbol, int>> scopes_;  // name -> local, -1 for one not followed
+    // A name in scope: its local (-1 for one not followed), and its value if it is a `const`
+    // local whose initializer folds.
+    struct Binding {
+        int var = -1;
+        std::optional<int64_t> constant;
+    };
+    std::vector<std::unordered_map<ISymbol, Binding>> scopes_;
     std::vector<Loop*> loops_;
     FlowState st_;
     // Findings are recorded on the pass that settles a loop, not the ones that find its fixpoint:
     // an early pass sees a local as Zero that a later iteration assigns.
     bool recording_ = true;
 
-    int lookup(ISymbol name) const {
+    const Binding* binding(ISymbol name) const {
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
             auto found = it->find(name);
-            if (found != it->end()) return found->second;
+            if (found != it->end()) return &found->second;
         }
-        return -1;
+        return nullptr;
+    }
+    int lookup(ISymbol name) const {
+        const Binding* b = binding(name);
+        return b ? b->var : -1;
     }
     void declareUntracked(ISymbol name) {
-        if (!name.empty()) scopes_.back()[name] = -1;
+        if (!name.empty()) scopes_.back()[name] = Binding{};
+    }
+
+    // The value of an integer expression at compile time: literals, the unit's `const` globals,
+    // and `const` locals of this body. A global's initializer folds through globals only: the
+    // checker resolved its names where it was declared, not here.
+    std::optional<int64_t> foldGlobal(const Node& e) const {
+        return foldConstInt(e, types_, [this](const Node& n) -> ConstLeaf {
+            if (n.kind != NodeKind::IDENTIFIER) return {false, std::nullopt};
+            const Node* init = constGlobal_(n);
+            return {true, init ? foldGlobal(*init) : std::nullopt};
+        });
+    }
+    std::optional<int64_t> foldHere(const Node& e) const {
+        return foldConstInt(e, types_, [this](const Node& n) -> ConstLeaf {
+            if (n.kind != NodeKind::IDENTIFIER) return {false, std::nullopt};
+            if (const Node* init = constGlobal_(n)) return {true, foldGlobal(*init)};
+            const Binding* b = binding(n.identifier.name);
+            return {true, b ? b->constant : std::nullopt};
+        });
+    }
+    // Whether a range loop's body runs at least once: both bounds constant, the range not empty.
+    bool runsOnce(const RangeForStmtData& r) const {
+        if (!r.start || !r.end) return false;
+        const std::optional<int64_t> lo = foldHere(*r.start), hi = foldHere(*r.end);
+        if (!lo || !hi) return false;
+        const bool isSigned = !r.loopVarType || types_.isSigned(r.loopVarType);
+        if (isSigned) return r.inclusive ? *lo <= *hi : *lo < *hi;
+        const uint64_t ulo = static_cast<uint64_t>(*lo), uhi = static_cast<uint64_t>(*hi);
+        return r.inclusive ? ulo <= uhi : ulo < uhi;
     }
     // The local `decl` declares, its state reset. A bool with an initializer is followed for its
     // guard only.
@@ -213,7 +257,7 @@ private:
             auto at = std::find(g.whenTrue.begin(), g.whenTrue.end(), v);
             if (at != g.whenTrue.end()) g.whenTrue.erase(at);
         }
-        scopes_.back()[d.name] = v;
+        scopes_.back()[d.name] = Binding{v, std::nullopt};
     }
 
     bool tracked(int v) const { return v >= 0 && vars_[v].tracked; }
@@ -570,6 +614,8 @@ private:
             BoolGuard guard;
             if (s.varDecl.init) condValue(*s.varDecl.init, &guard);
             declare(s);
+            if (s.varDecl.isConst && s.varDecl.init && !s.varDecl.name.empty())
+                scopes_.back()[s.varDecl.name].constant = foldHere(*s.varDecl.init);
             const int v = lookup(s.varDecl.name);
             if (s.varDecl.init && v >= 0 && vars_[v].isBool && st_.reachable) st_.guards[v] = std::move(guard);
             break;
@@ -603,7 +649,9 @@ private:
             if (s.rangeForStmt.end) expr(*s.rangeForStmt.end);
             scopes_.emplace_back();
             declareUntracked(s.rangeForStmt.varName);
-            loop(s, nullptr, *s.rangeForStmt.body, nullptr, false, true);
+            // A constant non-empty range is tested after its body, as a `do` loop is: no path
+            // leaves it before one iteration.
+            loop(s, nullptr, *s.rangeForStmt.body, nullptr, runsOnce(s.rangeForStmt), true);
             scopes_.pop_back();
             break;
         case NodeKind::FOREACH_STMT:
@@ -673,7 +721,7 @@ private:
     void nestedBody(const Node& body) {
         markCaptures(body);
         if (!recording_) return;
-        FlowWarningWalker inner(warn_, types_, completes_, exhaustive_);
+        FlowWarningWalker inner(warn_, types_, completes_, exhaustive_, constGlobal_);
         inner.run(body);
     }
     void markCaptures(const Node& n) {
@@ -801,6 +849,10 @@ void TypeChecker::warnFlow(const Node& body) {
     };
     FlowWarningWalker walker(warn, types,
                              [this](const Node& s) { return canCompleteNormally(s); },
-                             [this](const Node& s) { return exhaustiveSwitches_.count(&s) != 0; });
+                             [this](const Node& s) { return exhaustiveSwitches_.count(&s) != 0; },
+                             [this](const Node& id) -> const Node* {
+                                 auto ref = constGlobalRefs_.find(&id);
+                                 return ref == constGlobalRefs_.end() ? nullptr : ref->second;
+                             });
     walker.run(body);
 }

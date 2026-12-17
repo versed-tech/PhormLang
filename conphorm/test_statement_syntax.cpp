@@ -150,6 +150,30 @@ function main() -> int { return 0; }
     CHECK_FALSE(diagnosticsHave(all, "may still be zero"));
 }
 
+// A range whose bounds are constants and not empty runs its body at least once, so a local the
+// body assigns is assigned after it: no zero-iteration path exists. The bound may be a literal,
+// a const local or a const global of the unit; a parameter of the same name as a const global
+// is the parameter, a runtime bound.
+TEST_CASE("Flow warnings: a constant non-empty range runs its body", "[warnings][flow]") {
+    const std::string all = flowWarningsOf(R"(
+const i64 FILE_N = 2000;
+const i64 EMPTY_N = 0;
+function lit() -> i64 { i64 a; for 0..3 : i { a = i; } return a; }
+function incl() -> i64 { i64 b; for 0..=0 : i { b = i + 1; } return b; }
+function local() -> i64 { const i64 n = 2000; i64 c; for 0..n : i { c = i; } return c; }
+function glob() -> i64 { i64 d; for 0..FILE_N : i { d = i; } return d; }
+function expr() -> i64 { i64 e; for 1..FILE_N * 2 : i { e = i; } return e; }
+function empty() -> i64 { i64 z1; for 0..EMPTY_N : i { z1 = i; } return z1; }
+function shadow(i64 FILE_N) -> i64 { i64 z2; for 0..FILE_N : i { z2 = i; } return z2; }
+function runtime(i64 n) -> i64 { i64 z3; for 0..n : i { z3 = i; } return z3; }
+function main() -> int { return 0; }
+)");
+    for (const char* name : {"'a'", "'b'", "'c'", "'d'", "'e'"})
+        CHECK_FALSE(diagnosticsHave(all, (std::string(name) + " may still be zero").c_str()));
+    for (const char* name : {"'z1'", "'z2'", "'z3'"})
+        CHECK(diagnosticsHave(all, (std::string(name) + " may still be zero").c_str()));
+}
+
 TEST_CASE("Flow warnings: a pointer dereferenced where no path assigned it", "[warnings][flow]") {
     const std::string all = flowWarningsOf(R"(
 function f() -> int { int* p; return *p; }

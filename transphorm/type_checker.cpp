@@ -5132,6 +5132,7 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // Global variables are declared in global scope
         // For now, just declare with the specified type
         auto& gv = stmt.globalVarDecl;
+        if (gv.isConst && gv.init) constGlobalInits_[gv.name] = gv.init.get();
         if (gv.typeInfo) {
             declare(gv.name, globalUseType(gv.typeInfo, gv.isConst));
         } else if (gv.init && literalOnly(*gv.init)) {
@@ -10198,6 +10199,10 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
     else if (type) {
         // In-scope non-function: covers locals, params, globals.
         resKind = ResolutionKind::Local;
+        if (currentModuleName_ == unitModule_ && !scopes.empty() && bindingScope(lookupName) == &scopes.front()) {
+            auto init = constGlobalInits_.find(lookupName);
+            if (init != constGlobalInits_.end()) constGlobalRefs_[&expr] = init->second;
+        }
     }
     else if (!type) {
         // Not in variable scope — check callable registry for function

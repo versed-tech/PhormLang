@@ -1120,6 +1120,11 @@ public:
     // Auto globals with a literal-only initializer, deduced in registerDeclarations, so a
     // later declaration sees their type; the statement pass does not check them again.
     std::unordered_set<const Node*> globalsCheckedEarly_;
+    // The unit's `const` globals with an initializer, by name, and each identifier the checker
+    // resolved to one of them (not a local or parameter of the same name): the flow warnings
+    // fold a loop bound through these.
+    std::unordered_map<ISymbol, const Node*> constGlobalInits_;
+    std::unordered_map<const Node*, const Node*> constGlobalRefs_;
     void processPendingCtorDtorSpecializations();
 
     // An `#inline` callee whose body returns through `#return_type` (`!` does: it returns the
