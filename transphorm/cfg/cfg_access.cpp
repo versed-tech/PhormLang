@@ -273,6 +273,11 @@ bool flagsDeadAfter(const CFGBlock& block, size_t at, const Function& fn) {
     return flagsDeadFrom(block, at + 1, fn, seen);
 }
 
+bool flagsDeadAtEntry(const CFGBlock& block, const Function& fn) {
+    std::unordered_set<const CFGBlock*> seen;
+    return flagsDeadFrom(block, 0, fn, seen);
+}
+
 bool flagsReadAfter(const CFGBlock& block, size_t at, const Function& fn) {
     return InstrAccess::flagDefs(block.irBlock->instructions[at], fn) != 0 &&
            !flagsDeadAfter(block, at, fn);

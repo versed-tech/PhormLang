@@ -164,6 +164,39 @@ function sum_in_case(int m) -> int {
     return t;
 }
 
+// A switch on a range loop's index, under a test of the same bound. Post-RA the
+// switch's own `cmp i, 4` is redundant with the loop body's and Peephole drops it,
+// so the switch branches on the body's flags; FsmThread then threads the loop's
+// entry (i == 0 known) past the body's compare to the switch, and a copy without
+// that compare left the switch branching on flags nothing had set: the first
+// iteration took the out-of-set arm (-O2, the robots tree's s5ExtremeOf,
+// 2026-12-17). The buffer gives the body work between its test and the switch.
+function code_of(const i64 i) -> int {
+    switch (i) {
+        case 0: return 10;
+        case 1: return 11;
+        case 2: return 12;
+        case 3: return 13;
+    }
+    return -1000;
+}
+
+#noinline function add_code(const int k, int* total) -> void { *total += k; }
+
+function closed_set_total() -> int {
+    int total = 0;
+    for 0..4 : i {
+        int<64> scratch;
+        if (i < 4) {
+            add_code(code_of(i), &total);
+        } else {
+            add_code(1, &total);
+        }
+        scratch[0] = total;
+    }
+    return total;
+}
+
 // Cases that bind nothing still compare the TAG. With no binding in any case
 // the whole enum value was compared, which for an enum carried by address (a
 // string payload) is its address, so `case Value::none()` never matched.
@@ -350,6 +383,7 @@ function main() -> int {
     fails += eq_i("foreach-in-case runs on its match", sum_in_case(1), 60);
     fails += eq_i("foreach-in-case leaves other case", sum_in_case(2), 7);
     fails += eq_i("foreach-in-case leaves default",    sum_in_case(5), -1);
+    fails += eq_i("a switch on a loop index threaded from the loop's entry", closed_set_total(), 46);
 
     // --- fallthrough accumulator register allocation ---
     fails += eq_i("fallthrough accumulator pick(0)", pick(0), 13);

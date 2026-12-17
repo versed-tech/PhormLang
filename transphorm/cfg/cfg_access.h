@@ -209,6 +209,10 @@ bool endsWithSoleTerminator(const BasicBlock* block);
 // whole view of them.
 bool flagsDeadAfter(const CFGBlock& block, size_t at, const Function& fn);
 
+// The same question at `block`'s head: does any path from its entry read the flags
+// before overwriting them? An edge newly made INTO a block must set what it reads.
+bool flagsDeadAtEntry(const CFGBlock& block, const Function& fn);
+
 // Does the instruction at `at` set flags that something after it reads? Then it cannot
 // be replaced by an instruction that sets none -- a constant (ConstProp), a copy or
 // nothing at all (CSE) -- even when its VALUE is known: the abs lowering's

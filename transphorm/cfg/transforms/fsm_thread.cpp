@@ -14,7 +14,7 @@
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/loops.h>       // the per-loop duplication budget
 #include <transphorm/cfg/analyses/reachability.h>
-#include <transphorm/cfg/cfg_access.h>                         // flagsDeadAfter
+#include <transphorm/cfg/cfg_access.h>                         // flagsDeadAfter, flagsDeadAtEntry
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>                // cfgMakeBlock
 #include <transphorm/cfg/transforms/erase_nops.h>
@@ -453,17 +453,22 @@ CFGBlock* cloneFsmChain(CFG& cfg, const Cand& c, size_t& dupInstrs) {
         nb.ir->instructions = st.blk->irBlock->instructions;
         auto& ins = nb.ir->instructions;
 
+        // The original block the path continues to: the clone that stands for it
+        // reads what it reads before its own compare.
+        const CFGBlock* cont = (i + 1 < c.path.size()) ? c.path[i + 1].blk : c.target;
         if (st.resolvedTest) {
-            // We decided this compare, so it and its branch are dead.
-            // Drop the [cmp][jcc][jmp] group and go straight on.
-            ins.resize(ins.size() - 3);
+            // We decided this compare, so its branch is dead: drop the [jcc][jmp]
+            // and go straight on. The compare goes too unless its flags are read
+            // past it: post-RA a later identical compare is removed as redundant
+            // (Peephole), so the block it continues to can branch on these flags.
+            const bool flagsRead = !flagsDeadAtEntry(*cont, *cfg.function);
+            ins.resize(ins.size() - (flagsRead ? 2 : 3));
             ins.push_back(Instr::jmp(next->irBlock));
         } else {
             // Branch on something else (the loop bound). Keep it, and
             // retarget ONLY the edge that continued the path; the other
             // still belongs to the original block (the loop exit).
-            BasicBlock* wanted = (i + 1 < c.path.size())
-                ? c.path[i + 1].blk->irBlock : c.target->irBlock;
+            BasicBlock* wanted = cont->irBlock;
             for (Instruction& in : ins)
                 if (isJumpOp(in.op) && in.targetBlock == wanted)
                     in.targetBlock = next->irBlock;
