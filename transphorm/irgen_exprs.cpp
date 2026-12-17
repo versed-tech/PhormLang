@@ -8851,7 +8851,7 @@ void IRGen::storeBufferLiteralElements(const Node& literal, TypeInfo::ConstPoint
             if (!emitCopyConstruct(destElem, elemReg, elemType)) {
                 // No copy/default ctor: memcpy bytes then deep-copy fields.
                 // (emitCopyConstruct frees elemReg only on success.)
-                if (elemSize <= 8) {
+                if (!elemType->isAddressCarried()) {
                     emitStore(destElem, 0, elemReg, static_cast<uint8_t>(elemSize));
                     const int32_t tmpOff = spillToSlot(elemReg, elemType, 8);
                     freeGpr(elemReg);
@@ -8866,9 +8866,11 @@ void IRGen::storeBufferLiteralElements(const Node& literal, TypeInfo::ConstPoint
                 }
             }
             freeGpr(destElem);
-        } else if (elemSize > 8) {
+        } else if (elemType->isAddressCarried()) {
             // Moved in by bytes, through the tier-selected copy every other caller uses (an
-            // inline copy up to the vector tier, a call above it).
+            // inline copy up to the vector tier, a call above it). A buffer element is carried
+            // by address whatever its size: `int<2><2> a = [[1, 2], [3, 4]]` stored each row's
+            // address when this tested size > 8.
             VReg destElem = elementAddress();
             emitMemcpy(destElem, elemReg, elemSize);
             freeGpr(destElem);
