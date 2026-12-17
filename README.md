@@ -61,6 +61,12 @@ Phorm, shared by the JIT and the ahead-of-time compiler. Across 106 kernels, sca
 scalar, its code beats clang's on 49 to 64 and trails it on 5 to 13, depending on the machine;
 every row is published, the losses first: [docs/codegen.md](docs/codegen.md).
 
+**Fast feedback while you edit.** Phorm can put several cores to work even on a single large
+module. On a Ryzen 9 9950X, the 43-module example took 94 ms to compile from scratch at
+`-O0` on eight threads and 14 ms with modules cached on one thread.
+See [the measurements and scheduler](docs/parallel_compilation.md) or
+[explore a recorded compile](https://versed.tech/phormlang/#s-parallel).
+
 **Preemptive actors without a garbage collector.** Actors with mailboxes on an M:N scheduler
 that preempts a busy actor, each stack sized per spawn and checked at compile time. Under
 CPU-bound load the longest wait for a turn is 11 us on Linux, against 979 us for Rust's tokio; the
@@ -413,7 +419,7 @@ Linux machine (AMD Ryzen 9 9950X) and a Windows one (Intel Core i7-12650H).
 | [Regular expressions](docs/regex.md) | A non-backtracking Unicode engine written in Phorm, in rebar against Rust's `regex` | Geometric mean 1.03 to Rust's 1.49 over 52 benchmarks (1.00 fastest) |
 | [Web servers and WebSockets](docs/web.md) | HTTP/1.1, WebSockets (Autobahn passed in full), HTTPS; against Rust, Node.js, Python and nginx | Level with hand-written Rust over HTTP; latency percentiles |
 | [Vectorization](docs/vectorization.md) | A loop before and after, AVX2 and AVX-512, `exp` and `log` that widen | `exp` on floats 5x faster at 256 bits, 9x at 512 (Linux) |
-| [Parallel compilation](docs/parallel_compilation.md) | Modules and functions compiled on one work-stealing pool, byte-identical at any thread count | The standard library and `ast` at `-O2`: 4.2 s on one thread, 0.76 s on eight (Linux) |
+| [Parallel compilation](docs/parallel_compilation.md) | Modules and functions compiled on one work-stealing pool, byte-identical at any thread count | A cold Linux build of `std` and `ast` at `-O2` took 4,084 ms on one thread and 725 ms on eight (5.6x) |
 | [Executables and libraries](docs/aot.md) | `--aot` executables, C libraries with a generated header; sizes and start-up against C and Rust | A two-function C library in 2.5 KB (Windows); a heavier hello program, stated |
 
 ## Language reference

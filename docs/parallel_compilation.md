@@ -1,20 +1,57 @@
 # Parallel compilation
 
-Phorm compiles in parallel at two levels:
+## How long does it take?
 
-* **across modules:** the modules a program imports are compiled at the same time when they
-  don't depend on each other, and a module's dependents start as soon as its interface exists;
-* **within a module:** each function's optimization, register allocation and code generation
-  is a task of its own.
+**94 ms from scratch, 14 ms with the modules cached.** That's the time to compile a program
+importing `std` and `ast` on a Ryzen 9 9950X. The cold build used eight threads at `-O0`.
+The cached build ran on one thread. At `-O2`, eight threads cut the cold
+build from 4.08 seconds to 725 ms.
 
-Both levels share one work-stealing thread pool. Parallel compilation is always on, and it
-always gives the same output: every compiled module is byte-for-byte the same whatever the
-thread count or the order the threads happened to finish in.
+These are the medians of seven compile-only runs (`--norun`) in milliseconds. Cold runs
+rebuild all 43 modules. Cached runs load their `.pmod` files. The default `-O0` build uses
+linear scan for register allocation. The last two rows substitute the SSA allocator
+used at `-O2`. The parallelism figure divides CPU time by wall time.
 
-The code is in `transphorm/parallel_compiler.{h,cpp}` (the scheduler) and
-`transphorm/work_stealing_pool.{h,cpp}` (the pool).
+| | Linux box (Ryzen 9 9950X) | Windows box (Core i7-12650H) |
+|---|---|---|
+| every module cached, 1 thread | 14 | 38 |
+| `-O0`, from nothing, 8 threads | 94 (3.7x) | 234 (3.4x) |
+| `-O0` (its default, linear-scan register allocator), from nothing, 1 thread | 351 | 801 |
+| `-O2`, from nothing, 8 threads | 725 (5.6x; parallel 6.09) | 1508 (4.3x; parallel 6.07) |
+| `-O2`, from nothing, 1 thread | 4084 | 6481 |
+| `-O0` with the `-O2` register allocator, 8 threads | 184 (3.8x) | 373 (3.6x) |
+| `-O0` with the `-O2` register allocator, 1 thread | 700 | 1346 |
 
-## The module graph
+The Linux column is commit 5c5ce67 on eight cores of an otherwise idle machine (CPUs 8-15
+and their SMT siblings). The Windows column was measured earlier, at 464b900.
+
+The input was `import std; import ast;` with an empty `main`. These are compile times.
+They exclude running the program. The cached row measures an unchanged module graph.
+An edit that changes a widely used interface can cost close to a cold build.
+
+## Where does the parallelism come from?
+
+**You can keep a large module in one file.** Suppose three workers finish small modules
+while a fourth is still compiling a large one. If a module is the smallest unit of work,
+three workers have to wait. Phorm lets them take individual functions from the large
+module as soon as its front end and imported backend facts are ready.
+
+```text
+Illustrative schedule, time runs left to right
+
+One task per module                    Phorm, tasks within modules too
+T0  [large front end][all functions]   T0  [large front end][f1][f5]
+T1  [small module]                     T1  [small module]   [f2][f6]
+T2  [small module]                     T2  [small module]   [f3][f7]
+T3  [small module]                     T3  [small module]   [f4][f8]
+```
+
+Go arrived at a similar division of work. Its [build tool](https://go.dev/src/cmd/go/internal/work/exec.go)
+schedules independent packages and its [compiler](https://go.dev/src/cmd/compile/internal/gc/compile.go)
+distributes functions among backend workers. Phorm puts both levels on one pool inside the
+compiler. Parallel compilation is on by default.
+
+### The module graph
 
 Before compiling anything, the compiler reads the `import` lines of the program and of every
 module they reach, and builds the dependency graph from them. A circular import is an error
@@ -25,7 +62,7 @@ none, the leaves, start first. When a module is ready (see below), each module t
 it lowers its count, and any that reach zero start. The schedule is therefore not a fixed
 order: a module starts the moment the last module it imports is ready.
 
-## One module's compile
+### When can an importer start?
 
 A module's compile is a short chain of tasks on the pool:
 
@@ -48,7 +85,7 @@ its dependencies' backends worked out. So a module's backend starts only when it
 end is done and every module it imports has run its tail. That is an edge in the schedule,
 not a wait: nothing blocks a thread for it.
 
-## The pool
+### One pool for modules, functions and the JIT
 
 The pool has one deque of tasks per thread (a Chase-Lev deque): a thread pushes and pops its
 own tasks at one end, and an idle thread steals from the other end of someone else's.
@@ -58,10 +95,11 @@ then stolen ones, until the tasks it waits for are done. This is what keeps nest
 fan-out cheap: a module's task that splits into per-function tasks keeps working instead of
 holding a thread idle.
 
-It also cannot deadlock. A module is started only when the modules it needs are ready, so a
-module's task never waits on another module's task. The only waits inside the pool are a
-task waiting for the tasks it started itself, and a waiting thread always makes progress on
-available work.
+A `#run` block can need a function body from an imported module whose interface is already
+available but whose backend is still running. While waiting for that module's backend to
+finish, the worker runs other ready tasks. Even with one thread, it can run the imported
+module's final tasks itself. This wait cannot form a cycle because the imported module
+doesn't wait for its importer.
 
 Each thread also owns a bump allocator for a task's scratch memory, reset per task, so
 short-lived allocations in the optimizer do not contend on the heap.
@@ -69,79 +107,29 @@ short-lived allocations in the optimizer do not contend on the heap.
 The pool exists only while something is compiling: the first compile creates its threads
 and the last one to finish stops them, so a program never runs beside idle compiler threads.
 
-## Why the threads do not get in each other's way
-
-* **Each module has its own registries.** The type registry and the registry of functions
-  and operators belong to one module's compile, not to the process. Two modules compiling at
-  once are touching different tables.
-* **Names are interned in a lock-free table**, shared by every thread.
-* **Compile-time code runs per thread.** A `#run` block or a macro runs in an interpreter
-  built for that evaluation, over the module's own registries, and the little ambient state
-  it needs is thread-local.
-
-## Compile-time code that needs compiled code
-
-A module's compile-time code can call into another module, or need a generic instantiated,
-whose code is a task that has not run yet. The task is keyed, so the thread that needs it
-does not wait for the pool to reach it: it takes that task (and the other tasks of its call
-graph) and runs them on the spot, then carries on.
-
-## Not recompiling what has not changed
-
-The `.pmod` files are a cache. When a module becomes ready, the scheduler decides whether to
-load it or recompile it:
-
-* its own source or the compiler changed: recompile;
-* the **interface** of a module it imports changed: recompile;
-* otherwise, load the `.pmod`, even if a module it imports was recompiled.
-
-The last rule is what keeps an edit cheap. Changing the body of a function changes that
-module's code but not its interface, so the modules above it are loaded, not recompiled.
-This is decided per module as the schedule reaches it, because whether an import's interface
-changed is known only once that import has published.
-
-## The same output whatever the thread count
-
-Threads finish in a different order on every run, so any part of the compiler that walks a
-collection the threads filled (the module's functions, its globals, a hash map) sorts it by
-name before writing or numbering anything. A module's `.pmod`, and the hash of its interface
-the cache decides by, are then a function of the source alone.
-
-This is checked by compiling the standard library and a large module once on one thread and
-then repeatedly on eight, with the pool's torture mode on (it shrinks the deques and yields
-at the points where threads race), and comparing every compiled module byte for byte. The
-self-tests that do it are `scripts/selftests/program_determinism_selftest.phorm` (modules),
-`program_determinism_threads_selftest.phorm` (across thread counts) and
-`program_determinism_image_selftest.phorm` (executables built ahead of time).
-
-## How long it takes
-
-A program that imports the standard library and the `ast` module (42 modules, compiled from
-nothing, or loaded from their cached `.pmod` files), compile only (`--norun`), on one thread and on
-eight. Median of 7 runs, milliseconds; "parallel" is CPU time over wall time.
-
-| | Linux box (Ryzen 9 9950X) | Windows box (Core i7-12650H) |
-|---|---|---|
-| `-O2`, from nothing, 1 thread | 4155 | 6481 |
-| `-O2`, from nothing, 8 threads | 762 (5.5x; parallel 5.96) | 1508 (4.3x; parallel 6.07) |
-| `-O0` (its default, linear-scan register allocator), from nothing, 1 thread | 359 | 801 |
-| `-O0`, from nothing, 8 threads | 94 (3.8x) | 234 (3.4x) |
-| `-O0` with the `-O2` register allocator, 1 thread | 712 | 1346 |
-| `-O0` with the `-O2` register allocator, 8 threads | 192 (3.7x) | 373 (3.6x) |
-| every module cached, 1 thread | 15 | 38 |
-
-At `-O2` the backend (optimization and code generation) is most of the work, and it spreads across
-the threads; the front end (parsing and type checking, about 150 ms here on the Linux box) runs
-largely in module order. Code run at compile time (`#run`, literal handlers) takes 7-11 ms of
-the Linux box's 712 ms `-O0` compile. The program is two lines, `import std; import ast;` with an empty
-`main`, timed with `--flag compile-timings=1`.
-
-## The JIT
-
 When a program runs just in time, turning each function's IR into machine code is also a
 task per function on the same pool.
 
-## Seeing it: a timeline of one compile
+See the [module scheduler](../transphorm/parallel_compiler.cpp) and
+[work-stealing pool](../transphorm/work_stealing_pool.cpp).
+
+## Watch the compiler work
+
+[Explore six recorded builds](https://versed.tech/phormlang/#s-parallel). Each row is a
+thread. Hover or tap a bar, or use the slider and arrow keys to inspect individual tasks.
+Each view has its own time scale.
+
+* **One module.** The array view isolates 284 backend tasks from the first recording.
+  All eight threads worked on that one module. The clock starts at its first backend task.
+* **One versus eight threads.** Compare the cold `std` and `ast` runs at `-O0`, then
+  switch to eight threads at `-O2` to see the extra work in the backend.
+* **Cold versus cached.** Try both the import example and [the GL widget demo](../scripts/ui_gl_demo.phorm).
+  With the demo's imports cached, the compiler still distributes hundreds of function
+  tasks from the application and its specializations across the pool.
+
+The recordings are single runs on the same machine, cores and build as the table's Linux
+column: 43 modules for the import example and 85 for the demo. The table's figures are
+medians of seven runs, so a recording's length can differ from its row by several percent.
 
 The compiler records every task it runs (which thread, when it started and ended, its kind,
 module and function). `scripts/gantt.phorm` draws those records as a Gantt chart, one row per
@@ -168,7 +156,86 @@ Green bars are front ends, blue are per-function backend tasks, orange is writin
 files. The gaps are threads with nothing to run, which mostly happens when the modules that
 remain are waiting on a module still being compiled.
 
-## Controls
+## What makes this difficult?
+
+### Shared state
+
+* **Each module has its own registries.** The type registry and the registry of functions
+  and operators belong to one module's compile, not to the process. Two modules compiling at
+  once are touching different tables.
+* **Names are interned in a lock-free table**, shared by every thread.
+* **Compile-time code runs per thread.** A `#run` block or a macro runs in an interpreter
+  built for that evaluation, over the module's own registries, and the little ambient state
+  it needs is thread-local.
+
+### A macro can need a function before its module finishes
+
+A module's compile-time code can call into another module, or need a generic instantiated,
+whose code is a task that has not run yet. The task is keyed, so the thread that needs it
+does not wait for the pool to reach it: it takes that task (and the other tasks of its call
+graph) and runs them on the spot, then carries on.
+
+The [specialization test](../scripts/selftests/specstore_selftest.phorm) forces the issue.
+It holds back the final stage of `ss_box` until `ss_comptime` has run its front end.
+The compile-time call must work even under that ordering.
+
+### Which edits can reuse the cache?
+
+The `.pmod` files are a cache. When a module becomes ready, the scheduler decides whether to
+load it or recompile it:
+
+* its own source or the compiler changed: recompile;
+* the **interface** of a module it imports changed: recompile;
+* otherwise, load the `.pmod`, even if a module it imports was recompiled.
+
+The last rule is what keeps an edit cheap. Changing the body of a function changes that
+module's code but not its interface, so the modules above it are loaded, not recompiled.
+This is decided per module as the schedule reaches it, because whether an import's interface
+changed is known only once that import has published. A generic body or macro is different:
+importers compile it themselves, so it is part of the interface, and changing it recompiles
+them. And if a cached importer used
+facts computed by a dependency's backend, the scheduler defers that cache decision until
+those facts are final. Treating unfinished facts as absent would trigger needless rebuilds.
+
+## How do we check that scheduling preserves the output?
+
+Consider a call to a destructor inserted during drop elaboration. It was missing from
+the original call graph. If register allocation used whichever information happened to
+be available, one run could assume the full set of registers the calling convention
+allows the destructor to overwrite. Another could use the smaller set the compiled
+destructor actually overwrites. Both programs could return the right answer and still
+contain different instructions. The [thread-count regression](../scripts/selftests/program_determinism_threads_selftest.phorm)
+checks the generated code and function placement for this case.
+
+Threads finish in a different order on every run, so any part of the compiler that walks a
+collection the threads filled (the module's functions, its globals, a hash map) sorts it by
+name before writing or numbering anything. A module's `.pmod`, and the hash of its interface
+the cache decides by, are then independent of worker completion order.
+
+This is checked by compiling the standard library and a large module once on one thread and
+then repeatedly on eight, with the pool's torture mode on (it shrinks the deques and yields
+at the points where threads race), and comparing every compiled module byte for byte. The
+self-tests that do it are `scripts/selftests/program_determinism_selftest.phorm` (modules),
+`program_determinism_threads_selftest.phorm` (across thread counts) and
+`program_determinism_image_selftest.phorm` (executables built ahead of time).
+
+The [pool tests](../conphorm/test_work_stealing.cpp) separately exercise nested joins,
+deque growth, contention and exactly-once execution.
+
+## Where does scaling stop?
+
+At `-O2` the backend (optimization and code generation) is most of the work, and it spreads across
+the threads; the front end (parsing, type checking and generating IR, about 300 ms here on the
+Linux box at `-O2`, 150 ms at `-O0`) runs largely in module order. Code run at compile time
+(`#run`, literal handlers) takes 7-11 ms of the Linux box's 700 ms `-O0` compile with the SSA
+allocator.
+
+At eight threads the default development build finishes sooner than the optimized build
+but gets a smaller speedup. It spends less time on the independent work. A single expensive
+function can also leave one worker busy after the others finish. The timeline shows whether
+that happens in your program.
+
+### Controls
 
 | | |
 |---|---|
