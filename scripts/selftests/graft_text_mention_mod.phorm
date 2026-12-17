@@ -1,0 +1,30 @@
+// Helper module for graft_text_mention_selftest: a PRIVATE function this module calls only
+// inside a backtick literal of an exported generic. The generic is checked where it is
+// instantiated, in the importer; a private function is callable there only if this module
+// declares it to importers, which it does for the names the generic's raw body mentions. The
+// backtick literal is still raw text in that body (its #literal handler expands it at the
+// check), so its call went unnoticed: "Undefined variable 'kind_name'" in the importer. At -O1
+// and up, an inlinable helper travels inlined and hid it; `#noinline` keeps it a call.
+import string;
+
+#noinline
+function kind_name(const int k) -> string {
+    if (k == 0) { return "zero"; }
+    return "other";
+}
+
+#noinline
+function kind_tag(const int k) -> string {
+    if (k == 0) { return "z"; }
+    return "o";
+}
+
+// The private call only inside the interpolation.
+export function<T> describe(const T* p) -> string {
+    return `kind: {kind_name(p[0])}`;
+}
+
+// Two private calls in one literal, the second nested in an expression.
+export function<T> describe_both(const T* p) -> string {
+    return `{kind_name(p[0])}/{kind_tag(p[0] + 1)}`;
+}

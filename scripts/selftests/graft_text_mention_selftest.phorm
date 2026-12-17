@@ -1,0 +1,17 @@
+// Regression: a module's private function called only inside a backtick literal of an
+// exported generic was not declared to importers, so instantiating the generic failed to
+// compile (see graft_text_mention_mod.phorm).
+import string;
+import testkit;
+import graft_text_mention_mod;
+
+function main() -> int {
+    expect_checks(3);
+    const int zero = 0;
+    const int one = 1;
+    int fails = 0;
+    fails += eq_s("a private call inside a generic's backtick literal", describe<int>(&zero), "kind: zero");
+    fails += eq_s("the same generic at another value", describe<int>(&one), "kind: other");
+    fails += eq_s("two private calls in one literal", describe_both<int>(&zero), "zero/o");
+    return fails;
+}

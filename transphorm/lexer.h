@@ -188,6 +188,10 @@ public:
     // keeps the source spelling, for positions and tools.
     static ISymbol intLiteralText(ISymbol lexeme);
 
+    // The length of the identifier starting `view`, 0 when none starts there: the lexer's one
+    // identifier rule, also how the checker finds the names in a #literal handler's raw text.
+    static size_t measureIdentifierLength(std::string_view view);
+
 private:
     CompileContext& ctx_;          // owns the registries + segments (threaded through for downstream use)
     CallableRegistry& callables_;  // = ctx_.callables (historical lexing sites)
@@ -242,7 +246,5 @@ private:
     Token scanSigilBodyAndSuffix(ISymbol prefix, char open, char close,
                                  bool nestable, int startLine, int startCol);
 
-    // Measure length for identifier/number
-    static size_t measureIdentifierLength(std::string_view view);
     static size_t measureNumberLength(std::string_view view);
 };

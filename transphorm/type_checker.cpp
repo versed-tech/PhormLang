@@ -19,6 +19,7 @@
 #include <transphorm/interpreter.h>  // Forward-declared in irgen.h; RunBlockResult dtor needs complete type
 #include <transphorm/ir_operand_shape.h>   // opshape per-slot Cls for asm-mnemonic disambiguation (MOVD/MOVQ)
 #include <transphorm/irgen.h>      // For comptime evaluation (comptimeGen_ compiles + interprets the prefix)
+#include <transphorm/lexer.h>      // measureIdentifierLength: the names in a #graft's raw text
 #include <transphorm/macro_debug.h>
 #include <transphorm/mem_operand.h>        // isMaskedStore: its #asm operand order
 #include <transphorm/module_debug.h>
@@ -46,6 +47,7 @@
 #include <mutex>     // std::once_flag / call_once (inline-stats init)
 #include <optional>  // BodyContextScope held across a body check
 #include <string>    // std::to_string in diagnostics
+#include <string_view>   // a #graft text's words
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -747,18 +749,35 @@ bool TypeChecker::operatesOnPrivateType(const CallableInfo* ci) const {
     return false;
 }
 
+// Every identifier in a #graft's raw string argument. The handler that expands it (a backtick
+// literal's, a regex's) runs only when the body is checked, which for a generic is at its
+// instantiation in the importer, so its calls are not nodes yet; each identifier-shaped word of
+// the text stands in for them, whatever the handler's syntax.
+static void collectTextMentions(ISymbol text, std::unordered_set<ISymbol>& out) {
+    const std::string_view s(text.c_str(), text.size());
+    for (size_t i = 0; i < s.size();) {
+        const size_t len = Lexer::measureIdentifierLength(s.substr(i));
+        if (len == 0) { ++i; continue; }
+        out.insert(ISymbol::intern(s.data() + i, len));
+        i += len;
+    }
+}
+
 // The names a raw (unchecked) generic body could resolve to a function: what a call or a
-// function value names, a UFCS member, an operator's lexeme. A name that is not a function
-// costs nothing -- only a function of this module by that name is declared.
-static void collectMentions(const Node& node, std::unordered_set<ISymbol>& out) {
+// function value names, a UFCS member, an operator's lexeme, a word of a #graft's raw text. A
+// name that is not a function costs nothing -- only a function of this module by that name is
+// declared.
+static void collectMentions(const Node& node, std::unordered_set<ISymbol>& out, bool inGraft) {
     switch (node.kind) {
-        case NodeKind::IDENTIFIER:    out.insert(node.identifier.name); break;
-        case NodeKind::MEMBER_ACCESS: out.insert(node.memberAccess.member); break;
-        case NodeKind::BINARY:        out.insert(node.binary.lexeme); break;
-        case NodeKind::UNARY:         out.insert(node.unary.lexeme); break;
+        case NodeKind::IDENTIFIER:     out.insert(node.identifier.name); break;
+        case NodeKind::MEMBER_ACCESS:  out.insert(node.memberAccess.member); break;
+        case NodeKind::BINARY:         out.insert(node.binary.lexeme); break;
+        case NodeKind::UNARY:          out.insert(node.unary.lexeme); break;
+        case NodeKind::STRING_LITERAL: if (inGraft) collectTextMentions(node.stringLiteral.value, out); break;
+        case NodeKind::GRAFT_DIRECTIVE: inGraft = true; break;
         default: break;
     }
-    node.forEachChild([&](const Node& child) { collectMentions(child, out); });
+    node.forEachChild([&](const Node& child) { collectMentions(child, out, inGraft); });
 }
 
 bool TypeChecker::loadModule(ISymbol modulePath, ISymbol alias) {
@@ -5033,7 +5052,7 @@ void TypeChecker::registerDeclarations(Node& stmt) {
     if (stmt.kind == NodeKind::FUNCTION_DECL && stmt.functionDecl.body &&
         (!stmt.functionDecl.typeParams.empty() || !stmt.functionDecl.valueParams.empty() ||
          stmt.functionDecl.isInline))
-        collectMentions(*stmt.functionDecl.body, transportedMentions_);
+        collectMentions(*stmt.functionDecl.body, transportedMentions_, false);
     if (stmt.kind == NodeKind::FUNCTION_DECL) {
         registerFunctionDecl(stmt);
     }
