@@ -4078,14 +4078,22 @@ VReg IRGen::genBinaryNode(const Node& expr, VReg preLhs, bool hasPreLhs) {
         VReg rhs = genExpr(*binary.right, rhsFp, NO_REG);
         return genFloatOp(expr, lhs, rhs, lhsFp, rhsFp, resultType);
     } else {
-        // Integer arithmetic: pass resultType for auto-deref (`sum + elem`
-        // where elem is int* but result is int).
-        VReg lhs = lhsFromPre(expr, resultType, preLhs, hasPreLhs);
-        VReg rhs = genExpr(*binary.right, resultType, NO_REG);
-        if (!sym::isValueComparisonOp(lexeme)) return genIntegerOp(expr, lhs, rhs, lhsType, resultType);
-        const TypeInfo::ConstPointer cmpType = intCompareType(lhsType, rhsType);
-        lhs = widenToCompare(lhs, lhsType, cmpType);
-        rhs = widenToCompare(rhs, rhsType, cmpType);
+        if (!sym::isValueComparisonOp(lexeme)) {
+            // Integer arithmetic: pass resultType for auto-deref (`sum + elem`
+            // where elem is int* but result is int).
+            VReg lhs = lhsFromPre(expr, resultType, preLhs, hasPreLhs);
+            VReg rhs = genExpr(*binary.right, resultType, NO_REG);
+            return genIntegerOp(expr, lhs, rhs, lhsType, resultType);
+        }
+        // A comparison's result is a bool, which says nothing about its operands: each is
+        // read at the value type the checker's auto-dereference gave it (reconcileDeref, as
+        // genPrimitiveCondBranch does), so `p == q` on two `int*` compares the ints.
+        const TypeRegistry::DerefPair dp = types_.reconcileDeref(lhsType, rhsType, /*pointerOp=*/false);
+        VReg lhs = lhsFromPre(expr, dp.left, preLhs, hasPreLhs);
+        VReg rhs = genExpr(*binary.right, dp.right, NO_REG);
+        const TypeInfo::ConstPointer cmpType = intCompareType(dp.left, dp.right);
+        lhs = widenToCompare(lhs, dp.left, cmpType);
+        rhs = widenToCompare(rhs, dp.right, cmpType);
         return genIntegerOp(expr, lhs, rhs, cmpType, resultType);
     }
 }

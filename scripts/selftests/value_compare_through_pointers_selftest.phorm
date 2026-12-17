@@ -1,0 +1,66 @@
+// A comparison whose operands are pointers compares what they point to (reference ch07, Null
+// Pointers: plain `==` compares through the pointers; `==@` compares addresses). Used as a
+// VALUE (`bool b = p == q`, a return), the comparison once read each operand at the result's
+// type, bool, so a pointer operand was never dereferenced and the low 32 bits of the two
+// addresses were compared: two `int*` to equal ints answered false. A condition (`if (p == q)`)
+// was right all along. Reported from the robots P7 parts table (const char* names). Each
+// comparison sits in its own #noinline function so nothing folds it away, and each is checked
+// as a value and as a condition.
+import string;
+import testkit;
+
+#noinline function eqPP(int* p, int* q) -> bool { return p == q; }
+#noinline function nePP(int* p, int* q) -> bool { return p != q; }
+#noinline function ltPP(int* p, int* q) -> bool { return p < q; }
+#noinline function gePP(int* p, int* q) -> bool { return p >= q; }
+#noinline function eqPV(int* p, int v) -> bool { return p == v; }
+#noinline function eqVP(int v, int* p) -> bool { return v == p; }
+#noinline function ltPV(int* p, int v) -> bool { return p < v; }
+#noinline function eqCC(const char* p, const char* q) -> bool { return p == q; }
+#noinline function eqU8I(u8* p, int v) -> bool { return p == v; }
+#noinline function ltI64(i64* p, i64* q) -> bool { return p < q; }
+#noinline function eqPPCond(int* p, int* q) -> bool {
+    if (p == q) { return true; }
+    return false;
+}
+#noinline function eqAddr(int* p, int* q) -> bool { return p ==@ q; }
+
+function main() -> int {
+    expect_checks(17);
+    int fails = 0;
+    int a = 7;
+    int b = 7;
+    int c = 9;
+    int neg = -3;
+    fails += ok("p == q, two int* to equal ints, as a value", eqPP(&a, &b));
+    fails += ok("p == q, two int* to different ints, as a value", !eqPP(&a, &c));
+    fails += ok("p == q, as a condition", eqPPCond(&a, &b) && !eqPPCond(&a, &c));
+    fails += ok("p != q", !nePP(&a, &b) && nePP(&a, &c));
+    fails += ok("p < q orders the ints", ltPP(&a, &c) && !ltPP(&c, &a));
+    fails += ok("p < q is signed", ltPP(&neg, &a));
+    fails += ok("p >= q", gePP(&a, &b) && !gePP(&a, &c));
+    fails += ok("p == v", eqPV(&a, 7) && !eqPV(&a, 8));
+    fails += ok("v == p", eqVP(7, &a) && !eqVP(8, &a));
+    fails += ok("p < v", ltPV(&a, 8) && !ltPV(&a, 7));
+    char<4> sa;
+    sa[0] = 's'; sa[1] = 'a'; sa[2] = 0;
+    char<4> sb;
+    sb[0] = 's'; sb[1] = 'b'; sb[2] = 0;
+    char<4> ta;
+    ta[0] = 't'; ta[1] = 'a'; ta[2] = 0;
+    fails += ok("two char* compare their first characters", eqCC(&sa[0], &sb[0]));
+    fails += ok("two char* with different first characters", !eqCC(&sa[0], &ta[0]));
+    u8 small = 200;
+    fails += ok("a u8* against an int reads the u8 (200, not sign-extended)", eqU8I(&small, 200));
+    i64 big = i64(1) << 40;
+    i64 bigger = (i64(1) << 40) + 1;
+    fails += ok("two i64* compare at 64 bits", ltI64(&big, &bigger) && !ltI64(&bigger, &big));
+    i64 hiA = i64(1) << 33;
+    i64 hiB = i64(1) << 34;
+    fails += ok("i64s equal in their low 32 bits are not equal", !ltI64(&hiA, &hiA) && ltI64(&hiA, &hiB));
+    fails += ok("==@ still compares addresses", !eqAddr(&a, &b) && eqAddr(&a, &a));
+    int* pa = &a;
+    const bool inline_ = pa == &b;
+    fails += ok("a value comparison in main", inline_);
+    return fails;
+}
