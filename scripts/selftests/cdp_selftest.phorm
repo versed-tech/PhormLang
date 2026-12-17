@@ -200,20 +200,18 @@ function run(Browser* b, const string page_path) -> int {
     fails += ok("a confirm is accepted", str_has(page_log(b), "confirm:true"));
     fails += ok("... and recorded", len(b.dialogs) == 1 && b.dialogs[0] == "confirm: sure?");
 
-    // A reload keeps localStorage. The window mark tells the two ways the count can come back 1
-    // apart (seen once, beast gate 2026-12-12, interp -O2 under the gate's load): the old document
-    // still answering (reload returned before the new one loaded), or a new one that read the
-    // storage before the first visit's write reached it.
+    // A reload keeps localStorage. A page's writes reach the browser asynchronously, and the new
+    // document can read the storage before the old one's last write lands, so a read-add-write
+    // across a reload (the page's own visit count) can lose a visit: Chrome does not promise it
+    // (it came back 1, not 2, in beast gates 2026-12-12, -14 and -17). What it does promise is
+    // that the write arrives: a key only the test writes shows up in the new document.
     fails += eq_i("first visit", ev_int(b, "Number(localStorage.getItem('visits'))"), 1);
+    fails += eq_i("a key is stored", ev_int(b, "(localStorage.setItem('kept', 'yes'), 1)"), 1);
     fails += eq_i("the page is marked", ev_int(b, "(window.__cdpMark = 1)"), 1);
     fails += done("reload", reload(b));
     fails += eq_i("the reload made a new document", ev_int(b, "window.__cdpMark === undefined ? 1 : 0"), 1);
-    // On a miss, what the new document's own script read tells a stale browser-side copy (it read
-    // null) from anything else.
-    const CdpResult<JsonValue> readAtLoad = evaluate(b, "String(window.visitsRead)");
-    const string read = readAtLoad.tag == CdpResult<JsonValue>::ok ? as_string_or(readAtLoad.ok, "?") : readAtLoad.error;
-    fails += eq_i(`a reload keeps localStorage (the new document's script read {read})`,
-                  ev_int(b, "Number(localStorage.getItem('visits'))"), 2);
+    fails += ok("a reload keeps localStorage",
+                wait_for(b, "localStorage.getItem('kept') === 'yes'", b.timeout_ms).tag == CdpResult<bool>::ok);
 
     // Waits: one met, one not, bounded.
     fails += ok("wait_for a true condition", wait_for(b, "document.readyState === 'complete'", 2000).tag == CdpResult<bool>::ok);
