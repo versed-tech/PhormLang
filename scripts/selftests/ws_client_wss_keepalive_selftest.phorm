@@ -56,12 +56,16 @@ actor silent_server() receives int {
     const string key = substr(rest, 0, find(rest, "\r\n"));
     string reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
     reply << "Sec-WebSocket-Accept: " << compute_accept_key(key) << "\r\n\r\n";
+    // Set before the reply goes out: the client can read it and check this flag before
+    // this actor runs again (a beast gate, 2026-12-17, saw the connect succeed with the
+    // flag still false).
+    g_upgraded = true;
     TlsResult<int> w = tls_write(&conn, string_to_bytes(reply));
     if (w.tag != TlsResult<int>::ok) {
+        g_upgraded = false;
         g_serverError = `tls_write: {w.error}`;
         return;
     }
-    g_upgraded = true;
     // Silent from here: nothing sent, nothing read, the connection left open.
     while (!g_clientDone) { sleep_ms(20); }
 }
