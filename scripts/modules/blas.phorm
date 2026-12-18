@@ -1250,24 +1250,105 @@ export function strmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, 
 // x = op(A)^-1 x, A n x n triangular (CBLAS's ?trsv, positions as cblas_?trsv's): one right-hand
 // side, where ?trsm's blocked form is all overhead. Reference BLAS's loops, column-major (a
 // row-major A is the column-major A^T, so its call flips both the triangle and the transpose),
-// each column one unit-stride axpy (no transpose) or one dot (transpose). A strided x runs
-// through a contiguous copy (gemv's reason).
+// one dot per column (transpose), or (no transpose) in blocks of TRSV_NB columns: the diagonal
+// block solved column by column, then the rest of x updated by the whole block in one pass
+// (OpenBLAS's form). Column by column, each axpy wrote the element the next column starts from,
+// a dependence through memory per column: 1.45x OpenBLAS's time at n 12-30 (Zen 5,
+// 2026-12-18). No column is skipped for a zero x[j] (reference BLAS's test; OpenBLAS has none).
+// A strided x runs through a contiguous copy (gemv's reason).
+const i64 TRSV_NB = 4;
+
+// x[lo..hi) -= A(lo..hi, j0..j0+b) x[j0..j0+b): a block's columns applied to the rest of x, a
+// full block's four in one pass.
+#inline function<T> trsv_block_update(i64 j0, i64 b, i64 lo, i64 hi, const T* a, i64 lda, T* x) -> void {
+    if (b == 4) {
+        const T* c0 = a +@ j0 * lda;
+        const T* c1 = c0 +@ lda;
+        const T* c2 = c1 +@ lda;
+        const T* c3 = c2 +@ lda;
+        const T t0 = x[j0];
+        const T t1 = x[j0 + 1];
+        const T t2 = x[j0 + 2];
+        const T t3 = x[j0 + 3];
+        for lo..hi : i { x[i] -= t0 * c0[i] + t1 * c1[i] + t2 * c2[i] + t3 * c3[i]; }
+        return;
+    }
+    for 0..b : q {
+        const T t = x[j0 + q];
+        const T* c = a +@ (j0 + q) * lda;
+        for lo..hi : i { x[i] -= t * c[i]; }
+    }
+}
+
+// The diagonal block's solve, a full block in straight-line scalars: a loop there runs 0-3
+// iterations behind the vectorizer's overlap check (about 60 instructions), which per column
+// cost more than the arithmetic. Upper runs its columns last to first, Lower first to last. A
+// short block runs column by column.
+#inline function<T> trsv_diag(bool upper, i64 j0, i64 b, bool unit, const T* a, i64 lda, T* x) -> void {
+    const T* d = a +@ (j0 + j0 * lda);   // A(j0, j0)
+    if (b == 4) {
+        const T* c1 = d +@ lda;
+        const T* c2 = c1 +@ lda;
+        const T* c3 = c2 +@ lda;
+        T x0 = x[j0];
+        T x1 = x[j0 + 1];
+        T x2 = x[j0 + 2];
+        T x3 = x[j0 + 3];
+        if (upper) {
+            if (!unit) { x3 = x3 / c3[3]; }
+            x2 -= x3 * c3[2];
+            x1 -= x3 * c3[1];
+            x0 -= x3 * c3[0];
+            if (!unit) { x2 = x2 / c2[2]; }
+            x1 -= x2 * c2[1];
+            x0 -= x2 * c2[0];
+            if (!unit) { x1 = x1 / c1[1]; }
+            x0 -= x1 * c1[0];
+            if (!unit) { x0 = x0 / d[0]; }
+        } else {
+            if (!unit) { x0 = x0 / d[0]; }
+            x1 -= x0 * d[1];
+            x2 -= x0 * d[2];
+            x3 -= x0 * d[3];
+            if (!unit) { x1 = x1 / c1[1]; }
+            x2 -= x1 * c1[2];
+            x3 -= x1 * c1[3];
+            if (!unit) { x2 = x2 / c2[2]; }
+            x3 -= x2 * c2[3];
+            if (!unit) { x3 = x3 / c3[3]; }
+        }
+        x[j0] = x0;
+        x[j0 + 1] = x1;
+        x[j0 + 2] = x2;
+        x[j0 + 3] = x3;
+        return;
+    }
+    for 0..b : s {
+        const i64 q = upper ? b - 1 - s : s;
+        const T* col = d +@ q * lda;
+        if (!unit) { x[j0 + q] = x[j0 + q] / col[q]; }
+        const T t = x[j0 + q];
+        const i64 lo = upper ? 0 : q + 1;
+        const i64 hi = upper ? q : b;
+        for lo..hi : i { x[j0 + i] -= t * col[i]; }
+    }
+}
+
 #inline function<T, size_t L> trsv_cm(bool upper, bool trans, bool unit, i64 n, const T* a, i64 lda, T* x) -> void {
     if (!trans && upper) {
-        for (i64 j = n - 1; j >= 0; --j) {
-            const T* col = a +@ j * lda;
-            if (x[j] != T(0)) {
-                if (!unit) { x[j] = x[j] / col[j]; }
-                axpy(j, T(0) - x[j], col, 1, x, 1);
-            }
+        // the last block first, any short block at the top
+        i64 j1 = n;
+        while (j1 > 0) {
+            const i64 j0 = j1 > TRSV_NB ? j1 - TRSV_NB : 0;
+            trsv_diag<T>(true, j0, j1 - j0, unit, a, lda, x);
+            trsv_block_update<T>(j0, j1 - j0, 0, j0, a, lda, x);
+            j1 = j0;
         }
     } else if (!trans) {
-        for 0..n : j {
-            const T* col = a +@ j * lda;
-            if (x[j] != T(0)) {
-                if (!unit) { x[j] = x[j] / col[j]; }
-                axpy(n - j - 1, T(0) - x[j], col +@ (j + 1), 1, x +@ (j + 1), 1);
-            }
+        for (i64 j0 = 0; j0 < n; j0 += TRSV_NB) {
+            const i64 j1 = smaller(j0 + TRSV_NB, n);
+            trsv_diag<T>(false, j0, j1 - j0, unit, a, lda, x);
+            trsv_block_update<T>(j0, j1 - j0, j1, n, a, lda, x);
         }
     } else if (upper) {
         for 0..n : j {
@@ -2211,7 +2292,7 @@ const i64 SUP_NC = 64;    // its column block: 256 x 64 doubles of B, 128 KB, he
             const i64 rows = smaller(6, n - j);
             i64 i = 0;
             while (i < m) {
-                const i64 w = sup_width<T>(m - i);
+                const i64 w = sup_width<T>(smaller(16, m - i));   // the tile's 16 columns
                 sup_rv(rows, w, 1, k, bq +@ j * ldb, ldb, 1, 0, aq +@ i, lda, 0, &tile[0], 16, 0, &tcoef[0]);
                 for 0..rows : r {
                     for 0..w : p {
