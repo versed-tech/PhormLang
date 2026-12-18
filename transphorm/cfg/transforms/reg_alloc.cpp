@@ -26,6 +26,13 @@ static bool isParamGpr(VReg r) {
     return false;
 }
 
+// Whether `r` is one of the ABI's floating-point parameter registers.
+static bool isParamXmm(VReg r) {
+    for (size_t i = 0; i < x64::NUM_XMM_PARAM_REGS; ++i)
+        if (r == physVec(x64::XMM_PARAM_REG[i])) return true;
+    return false;
+}
+
 std::vector<DependencyRunner> RegisterAllocator::dependencies() {
     return { CFG2_ANALYSIS_DEP(LivenessAnalysis) };
 }
@@ -1961,6 +1968,11 @@ void RegisterAllocator::buildXmmIntervals(CFG& /*cfg*/) {
                 updateXmmInterval(xmmDef, globalIdx, true);
                 updateXmmInterval(xmmDef, globalIdx + parallelGroupTail(blockInstrs, localIdx), false);
             }
+            // A parameter register's write, the GPR pass's rule: the copies cc_lowering marshals
+            // a call's arguments with. A value live across one cannot sit in that register.
+            // tryAllocXmmAny skips XMM0-3, which covers Win64's four; SysV's XMM4-7 need this.
+            if (xmmDef != NO_REG && x64::isPhysicalXmm(xmmDef) && isParamXmm(xmmDef))
+                physDefPoints_[xmmDef.num()].push_back(globalIdx);
             VRegList xmmUses;
             InstrAccess::getXmmUses(instr, xmmUses);
             for (VReg u : xmmUses) {

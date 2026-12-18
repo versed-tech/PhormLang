@@ -932,3 +932,33 @@ TEST_CASE("RegAlloc: the legacy allocator keeps arrival registers until their pa
     requirePipelineVerifies(rt, *cfg, OptLevel::O0);
     requireRunsClean(source, 0);
 }
+
+// The caller's side of the same SysV gap: a double live across a call's argument marshal may
+// not sit in a parameter register the marshal writes before reading it. The constant 1.5 was
+// given xmm4, the fifth argument's copy overwrote it, and the seventh argument read the fifth's
+// value (`movapd xmm4, xmm14 ; ... ; movapd xmm6, xmm4`). The call before it makes the
+// locals cross a call, so they spill (SysV has no callee-saved XMM) and each is reloaded one
+// at a time, interleaved with the marshal: only the constant stays in a register across it.
+TEST_CASE("RegAlloc: the legacy allocator keeps a double out of the argument registers the call writes",
+          "[regalloc]") {
+    FlagOverride legacy("ssa-regalloc", "0");
+    const char* source = R"(
+        #noinline function seventh(double a, double b, double c, double d, double e, double g,
+                                   double hh) -> double {
+            return hh;
+        }
+        #noinline function touch() -> int { return 0; }
+        function main() -> int {
+            const double q = 0.1;
+            const double qv = 0.0;
+            const double q0 = 0.3;
+            const double kp = 250.0;
+            const double kd = 30.0;
+            const double rp = 0.0072973;
+            if (touch() != 0) { return 2; }
+            if (seventh(q, qv, q0, kp, kd, rp, 1.5) != 1.5) { return 1; }
+            return 0;
+        }
+    )";
+    requireRunsClean(source, 0);
+}
