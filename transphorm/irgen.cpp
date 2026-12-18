@@ -1582,6 +1582,7 @@ Function* IRGen::materializeImportedFunction(CallableInfo* ci) {
     if (!needsBody(ci)) return linkedFunction(ci);
     ISymbol mod = ci->module;
     if (mod.empty()) return nullptr;
+    if (comptimeEval_ && mod != comptimeUnit_) comptimeRanModules_.insert(mod);
     BodyNeededNow needNow(*this);   // a materialization is for code about to run
     // A function of the comptime sandbox's own unit, reached from its prefix: built from its
     // declaration, never asked of the store, where the unit -- the module mid-compile -- may

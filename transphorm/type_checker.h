@@ -268,6 +268,9 @@ public:
     std::unique_ptr<IRGen> comptimeGen_;
     std::unique_ptr<IR>    comptimeIR_;
     void finalizeComptimeEvals();
+    // The other modules whose code this unit's comptime evals ran (IRGen::comptimeRanModules),
+    // gathered as the sandbox is torn down: the unit's pmod records their source hashes.
+    std::unordered_set<ISymbol> comptimeRanModules_;
 
     // Track unqualified function names -> set of modules that define them
     // If set has 1 entry: can use unqualified. If >1: must qualify (ambiguous).
@@ -480,6 +483,8 @@ public:
     bool operatesOnPrivateType(const CallableInfo* ci) const;
 
     // Get imported module interfaces (for IRGen to add globals)
+    // The other modules whose code this unit's comptime evals ran; complete once the check is done.
+    const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
     const std::unordered_map<ISymbol, ImportedModule>& getImportedModules() const {
         return importedModules_;
     }

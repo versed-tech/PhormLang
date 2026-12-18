@@ -1965,9 +1965,13 @@ void Runtime::exportDependenciesToWriter(ModuleWriter& writer, TypeChecker& chec
     // alias (`import math as m`) is a key the store does not know, and a module imported
     // under an alias and its own name has two keys. In name order: the import map is hashed,
     // and addDependency interns each name into the interface partition.
+    // Plus every module whose code the comptime evals ran (TypeChecker::comptimeRanModules), imported
+    // or reached only through an import's code: their source hashes gate this image as well.
     std::unordered_set<ISymbol> depModules;
     for (const auto& [importedAs, modInfo] : checker.getImportedModules())
         depModules.insert(modInfo.originalName);
+    const std::unordered_set<ISymbol>& ran = checker.comptimeRanModules();
+    depModules.insert(ran.begin(), ran.end());
     for (ISymbol modKey : sortedByName(depModules)) {
         // Dependency-record hashes. A dep is published/consumed/recorded on DIFFERENT worker
         // threads, so the thread_local getInterfaceHash of the loading thread isn't
@@ -1979,7 +1983,7 @@ void Runtime::exportDependenciesToWriter(ModuleWriter& writer, TypeChecker& chec
             throw std::runtime_error("Cannot get published interface for dependency '" +
                 std::string(modKey.c_str()) + "'");
         }
-        writer.addDependency(modKey, depSrcHash, depIfaceHash, depFactsHash);
+        writer.addDependency(modKey, depSrcHash, depIfaceHash, depFactsHash, ran.count(modKey) != 0);
     }
 }
 

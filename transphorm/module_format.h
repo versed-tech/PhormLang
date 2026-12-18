@@ -850,9 +850,14 @@ struct StackFactsEntry {
 // SECTION_FUNCTION_FACTS rather than the hashed interface.
 constexpr uint16_t FN_FACT_BITS = FN_PURITY_MASK | FN_TERMINATES | FN_INERT_FOR_ACTORS;
 
+// DependencyEntry::flags.
+constexpr uint32_t DEP_RAN_AT_COMPTIME = 1;   // my comptime evals ran this module's code: its SOURCE
+                                              // hash (expectedHash) gates me, not only its interface
+
 struct DependencyEntry {
     uint32_t moduleNameStringId;
-    uint64_t expectedHash;
+    uint32_t flags;                   // DEP_* bits
+    uint64_t expectedHash;            // the module's source hash at my build
     uint64_t depInterfaceHash;        // This dep's interfaceHash at MY build time (interface-hash staleness)
     uint64_t depFactsHash;            // This dep's factsHash in the interface I CONSUMED, 0 if it carried
                                       // none. A non-zero value re-stales me when the dep's facts change;

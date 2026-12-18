@@ -102,7 +102,7 @@ public:
     // build time (staleness). No compilation-time base/size -- a body's global disp is module-local
     // + portable, base is a per-consumer runtime decision.
     void addDependency(ISymbol moduleName, uint64_t hash, uint64_t depInterfaceHash,
-                       uint64_t depFactsHash);
+                       uint64_t depFactsHash, bool ranAtComptime);
 
     // Add generic type template (struct/enum with type params + ctor/dtor templates);
     // `flags` are GenericTemplateFlag bits.
@@ -371,6 +371,7 @@ private:
         uint64_t hash;
         uint64_t interfaceHash;   // dep's interfaceHash at my build time (staleness check)
         uint64_t factsHash;       // dep's factsHash as I consumed it; 0 = I consumed no facts
+        bool ranAtComptime;       // my comptime ran its code: its source hash gates me
     };
     std::vector<StoredDependency> dependencies_;
 

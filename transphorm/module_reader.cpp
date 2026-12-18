@@ -341,6 +341,7 @@ std::vector<ModuleDepHash> ModuleReader::parseDependencyHashes(const uint8_t* st
         dh.hash = depEntries[i].expectedHash;
         dh.interfaceHash = depEntries[i].depInterfaceHash;
         dh.factsHash = depEntries[i].depFactsHash;
+        dh.ranAtComptime = (depEntries[i].flags & DEP_RAN_AT_COMPTIME) != 0;
         result.push_back(dh);
     }
     return result;

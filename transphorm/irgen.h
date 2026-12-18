@@ -439,6 +439,11 @@ public:
     // store instead would race the unit's own backend, still to come or mid-flight.
     ISymbol comptimeUnit_;
     std::unordered_map<const CallableInfo*, const Node*> comptimePrefixDecls_;
+    // The modules whose function bodies the comptime sandbox pulled in to run (another unit's,
+    // materializeImportedFunction): the unit's comptime output depends on their code, not only on
+    // their interfaces, so the unit's pmod records their source hashes (comptimeRanModules).
+    std::unordered_set<ISymbol> comptimeRanModules_;
+    const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
     // Whether `fn`, built by this IRGen, goes to the spec store: not when this is the comptime sandbox
     // and `fn` is its unit's own (see the definition).
     bool publishesBuilt(const Function* fn) const;

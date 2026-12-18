@@ -1,10 +1,11 @@
 // blas_gemm_numtest.phorm -- Level 3 gemm against a naive double reference.
 // C = alpha op(A) op(B) + beta C:
-//   * every m % 6, n % 8 and k % 4 remainder (the microkernel's MR, NR and unroll), both
-//     layouts, all four transpose pairs, a padded lda / ldb / ldc, alpha 0, beta 0 over a NaN
-//     in C (it must not survive), k = 0 (C = beta C) and zero dimensions;
-//   * the block edges: m past MC (72), k past KC (256), so a second A block and a second k
-//     block (where beta is no longer applied) are both reached;
+//   * small shapes over the AVX2 tile's remainders (m % 6, n % 8, k % 4), both layouts, all
+//     four transpose pairs, a padded lda / ldb / ldc, alpha 0, beta 0 over a NaN in C (it must
+//     not survive), k = 0 (C = beta C) and zero dimensions;
+//   * the block edges, from the target's tile and block constants: m past MC, k past KC, so a
+//     second A block and a second k block (where beta is no longer applied) are both reached,
+//     and full MR x NR tiles beside edges of every kind;
 //   * each element of C within the bound of its k-term sum, C's padding and the element past
 //     it untouched;
 //   * a workspace given (exactly dgemm_work_size) and none give the same bits;
@@ -155,6 +156,9 @@ function gemm_case(Rng* r, Layout layout, Transpose tra, Transpose trb, i64 m, i
     return fails;
 }
 
+// v rounded up to whole tiles of t.
+function whole(i64 v, i64 t) -> i64 { return (v + t - 1) / t * t; }
+
 function gemm_cases() -> int {
     int fails = 0;
     Rng r = 11;
@@ -182,9 +186,14 @@ function gemm_cases() -> int {
             }
         }
     }
-    // The block edges, one (alpha, beta): a second A block (m > MC) and a second k block
-    // (k > KC), an exact block, and every tile edge at once.
-    i64[] big = [73, 9, 257,   72, 8, 256,   7, 17, 300,   80, 17, 4];
+    // The block edges, one (alpha, beta), from the target's tiles and blocks (both precisions'):
+    // a second A block (m > MC) and a second k block (k > KC), an exact block, full tiles with
+    // every tile edge at once (an edge MR - 1 tall runs as bands of the sup kernels' rows), and a
+    // small k.
+    i64[] big = [DGEMM_MC + 1, DGEMM_NR + 1, DGEMM_KC + 1,   DGEMM_MC, DGEMM_NR, DGEMM_KC,
+                 SGEMM_MC + 1, SGEMM_NR + 1, SGEMM_KC + 1,
+                 3 * DGEMM_MR - 1, 3 * DGEMM_NR - 1, 300,   3 * SGEMM_MR - 1, 3 * SGEMM_NR - 1, 300,
+                 7, 17, 300,   80, 17, 4];
     for layouts : layout {
         for transes : tra {
             for transes : trb {
@@ -246,7 +255,7 @@ function gemm_positions() -> int {
                 position_of(dgemm(rm, nt, nt, 7, 9, 5, 1.0, &a[0], 5, &b[0], 9, 0.0, &c[0], 9, &w[0], 4)) == 16);
     fails += ok("gemm with no workspace ignores lwork",
                 dgemm(rm, nt, nt, 2, 2, 2, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 2, null, 0).tag == BlasResult::ok);
-    // sgemm shares the checks; its work size is its own (6 x 16 tiles, MC 168).
+    // sgemm shares the checks; its work size is its own (its tile, the target's).
     float<64> af;
     float<64> bf;
     float<64> cf;
@@ -257,8 +266,10 @@ function gemm_positions() -> int {
                 position_of(sgemm(rm, nt, nt, 2, 3, 2, 1.0, &af[0], 2, &bf[0], 2, 0.0, &cf[0], 3, null, 0)) == 11);
     fails += ok("sgemm lwork below the work size is argument 16",
                 position_of(sgemm(rm, nt, nt, 7, 9, 5, 1.0, &af[0], 5, &bf[0], 9, 0.0, &cf[0], 9, &wf[0], 4)) == 16);
-    fails += ok("sgemm's work size is its tiles' (16 wide), not dgemm's",
-                sgemm_work_size(rm, nt, nt, 7, 17, 5) == 12 * 5 + 5 * 32 && dgemm_work_size(rm, nt, nt, 7, 17, 5) == 12 * 5 + 5 * 24);
+    // 7 x 17 x 5: A's 7 rows and B's 17 columns padded to whole tiles, each times k.
+    fails += ok("sgemm's work size is its tiles', not dgemm's",
+                sgemm_work_size(rm, nt, nt, 7, 17, 5) == whole(7, SGEMM_MR) * 5 + 5 * whole(17, SGEMM_NR) &&
+                dgemm_work_size(rm, nt, nt, 7, 17, 5) == whole(7, DGEMM_MR) * 5 + 5 * whole(17, DGEMM_NR));
     return fails;
 }
 

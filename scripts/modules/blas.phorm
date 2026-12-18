@@ -1412,10 +1412,10 @@ export function vtrsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, 
 // gemm_takes_sup picks (small k, or a narrow C) runs the blocked sup path instead, unpacked; one
 // gemm_transposes picks (a narrow, tall C with a long k) runs as its transpose on that path.
 
-export const i64 DGEMM_MC = 72;
+export const i64 DGEMM_MC = DGEMM_MR * 12;   // whole MR-tall panels
 export const i64 DGEMM_KC = 256;
 export const i64 DGEMM_NC = 4080;
-export const i64 SGEMM_MC = 168;
+export const i64 SGEMM_MC = SGEMM_MR * 28;
 export const i64 SGEMM_KC = 256;
 export const i64 SGEMM_NC = 4080;
 
@@ -1504,12 +1504,17 @@ export function sgemm_work_size(Layout layout, Transpose ta, Transpose tb, i64 m
                             // packed panels as the strided matrices they are (A's element (i, p)
                             // at p MR + i, B's (p, j) at p NR + j). A full tile into a local one
                             // cost the padding's rows as well: 32 rows were 36's time, 1.16x
-                            // OpenBLAS at 992 x 32 x 992.
-                            i64 j = 0;
-                            while (j < cols) {
-                                const i64 w = sup_width<T>(cols - j);
-                                sup_rv(rows, w, 1, kc, apanel, 1, mr, 0, bpanel +@ j, nr, 0, ct +@ j, ldc, 0, &coef[0]);
-                                j += w;
+                            // OpenBLAS at 992 x 32 x 992. The sup kernels are at most
+                            // SUP_ROWS tall, so a taller tile goes in bands of them.
+                            for (i64 i = 0; i < rows; i += SUP_ROWS) {
+                                const i64 h = smaller(SUP_ROWS, rows - i);
+                                i64 j = 0;
+                                while (j < cols) {
+                                    const i64 w = sup_width<T>(cols - j);
+                                    sup_rv(h, w, 1, kc, apanel +@ i, 1, mr, 0, bpanel +@ j, nr, 0,
+                                           ct +@ (i * ldc + j), ldc, 0, &coef[0]);
+                                    j += w;
+                                }
                             }
                         }
                     }
@@ -2226,11 +2231,11 @@ const i64 SUP_NC = 64;    // its column block: 256 x 64 doubles of B, 128 KB, he
         for (i64 jc = 0; jc < n; jc += SUP_NC) {
             const i64 j1 = jc + smaller(SUP_NC, n - jc);
             if (!tb) {
-                for (i64 i = 0; i < m; i += 6) {
+                for (i64 i = 0; i < m; i += SUP_ROWS) {
                     i64 j = jc;
                     while (j < j1) {
                         const i64 w = sup_width<T>(j1 - j);
-                        sup_rv(smaller(6, m - i), w, count, kc, a +@ (i * rsa + pc * csa), rsa, csa, sa, b +@ (pc * ldb + j),
+                        sup_rv(smaller(SUP_ROWS, m - i), w, count, kc, a +@ (i * rsa + pc * csa), rsa, csa, sa, b +@ (pc * ldb + j),
                                ldb, sb, c +@ (i * ldc + j), ldc, sc, &kcoef[0]);
                         j += w;
                     }
@@ -2275,8 +2280,8 @@ const i64 SUP_NC = 64;    // its column block: 256 x 64 doubles of B, 128 KB, he
         const T* aq = a +@ q * sa;
         const T* bq = b +@ q * sb;
         T* cq = c +@ q * sc;
-        for (i64 j = 0; j < n; j += 6) {
-            const i64 rows = smaller(6, n - j);
+        for (i64 j = 0; j < n; j += SUP_ROWS) {
+            const i64 rows = smaller(SUP_ROWS, n - j);
             i64 i = 0;
             while (i < m) {
                 const i64 w = sup_width<T>(smaller(16, m - i));   // the tile's 16 columns
