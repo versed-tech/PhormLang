@@ -808,12 +808,7 @@ void dumpParallelMoveGroup(const std::vector<ParallelMove>& moves, const CFGBloc
 void dumpResolvedMoves(const InstrVec& output, size_t outStart) {
     std::ostringstream o;
     o << "  resolved -> " << (output.size() - outStart) << " ops:";
-    for (size_t k = outStart; k < output.size(); ++k) {
-        const Instruction& e = output[k];
-        if (e.op == OpRegistry::SPILL)        o << "  SPILL r" << static_cast<int>(hwIndex(e.rs1)) << "->[s" << e.spillSlot() << "]";
-        else if (e.op == OpRegistry::RELOAD)  o << "  RELOAD r" << static_cast<int>(hwIndex(e.rd)) << "<-[s" << e.spillSlot() << "]";
-        else                          o << "  r" << static_cast<int>(hwIndex(e.rd)) << "<-r" << static_cast<int>(hwIndex(e.rs1));
-    }
+    for (size_t k = outStart; k < output.size(); ++k) o << "  " << renderInstr(output[k]);
     CFG_DEBUG_PRINT("CopyElimSsa", "%s\n", o.str().c_str());
 }
 
@@ -1132,10 +1127,10 @@ size_t CopyEliminationSsa::resolveParallelMoves(InstrVec& copies,
                 rematMoves_.push_back({output.size(), m.rematOf});
                 output.push_back(r);
             } else {
-                CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: %s = %s (safe)\n",
-                               x64::gprName(static_cast<int8_t>(hwIndex(m.dst))),
-                               x64::gprName(static_cast<int8_t>(hwIndex(m.src))));
+                const size_t at = output.size();
                 emitMoveInstr(m.src, m.dst, m.isXmm, output);
+                for (size_t k = at; k < output.size(); ++k)
+                    CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: %s (safe)\n", renderInstr(output[k]).c_str());
             }
             m.emitted = true;
             emittedCount++;
