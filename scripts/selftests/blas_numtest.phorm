@@ -575,6 +575,189 @@ function ger_cases() -> int {
     return fails;
 }
 
+// The element (i, j) of a symmetric A as ?symv reads it: from the stored triangle only.
+function sym_at(const double* a, Layout layout, i64 lda, bool upper, i64 i, i64 j) -> double {
+    const i64 lo = i < j ? i : j;
+    const i64 hi = i < j ? j : i;
+    return upper ? a_at(a, layout, lda, lo, hi) : a_at(a, layout, lda, hi, lo);
+}
+
+// The storage index of element (i, j) of a matrix with leading dimension ld.
+function mat_idx(Layout layout, i64 ld, i64 i, i64 j) -> i64 {
+    return layout == Layout::RowMajor ? i * ld + j : i + j * ld;
+}
+
+// symv: y = alpha A x + beta y over every size, both layouts and triangles, strides incl.
+// negative, alpha 0 and beta 0 / 1; the triangle not stored holds random values that must not
+// be read. Each element against a naive double reference within gamma(n + 2) of its absolute
+// terms, in double and float. Then the argument positions.
+function symv_cases() -> int {
+    int fails = 0;
+    Rng r = 11;
+    double[] alphas = [1.0, -0.75, 0.0];
+    double[] betas = [0.0, 1.0, 0.5];
+    Uplo[] uplos = [Uplo::Upper, Uplo::Lower];
+    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
+    i64[] dims = [0, 1, 2, 3, 5, 8, 17, 33];
+    i64[] incs = [1, 2, -1];
+    i64 cases = 0;
+    for dims : each_n {
+        const i64 n = each_n;
+        for layouts : each_layout {
+            const MatShape s = mat_shape(n, n, each_layout, 3);
+            TestMat mat = TestMat(&r, s);
+            for uplos : each_uplo {
+                const bool upper = each_uplo == Uplo::Upper;
+                for incs : each_inc {
+                    const i64 inc = each_inc;
+                    const i64 span = vector_extent(n, inc) + 1;
+                    TestVecs vecs = TestVecs(&r, span);
+                    double* y = alloc(span * 8);
+                    float* yf = alloc(span * 4);
+                    for alphas : each_alpha {
+                        for betas : each_beta {
+                            const double alpha = each_alpha;
+                            const double beta = each_beta;
+                            for 0..span : i {
+                                y[i] = vecs.y[i];
+                                yf[i] = vecs.yf[i];
+                            }
+                            const BlasResult rd = dsymv(each_layout, each_uplo, n, alpha, mat.a, s.lda, vecs.x, inc,
+                                                        beta, y, inc);
+                            const BlasResult rf = ssymv(each_layout, each_uplo, n, float(alpha), mat.af, s.lda,
+                                                        vecs.xf, inc, float(beta), yf, inc);
+                            if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
+                                fails += ok(`symv n={n}: a valid call reported an error`, false);
+                                continue;
+                            }
+                            cases += 1;
+                            for 0..n : i {
+                                double want = beta * vecs.y[at(i, n, inc)];
+                                double scale = absd(want);
+                                for 0..n : j {
+                                    const double t = alpha * sym_at(mat.a, each_layout, s.lda, upper, i, j) *
+                                                     vecs.x[at(j, n, inc)];
+                                    want += t;
+                                    scale += absd(t);
+                                }
+                                const double gd = d_got(y, at(i, n, inc));
+                                const double gf = yf[at(i, n, inc)];
+                                if (!(absd(gd - want) <= 2.0 * gamma(n + 2, U_D) * scale) ||
+                                    !(absd(gf - want) <= 2.0 * gamma(n + 2, U_F) * scale)) {
+                                    fails += ok(`symv {s.row ? "row" : "col"} {upper ? "upper" : "lower"} n={n} inc={inc} alpha={alpha} beta={beta} y[{i}]: d {gd} f {gf} want {want}`, false);
+                                }
+                            }
+                        }
+                    }
+                    free(y);
+                    free(yf);
+                }
+            }
+        }
+    }
+    fails += ok(`symv: {cases} cases checked`, cases > 0);
+    double<4> v4;
+    double<16> m16;
+    fails += ok("symv n < 0 is argument 3", position_of(dsymv(Layout::RowMajor, Uplo::Upper, -1, 1.0, &m16[0], 2, &v4[0], 1, 0.0, &v4[0], 1)) == 3);
+    fails += ok("symv lda < n is argument 6", position_of(dsymv(Layout::RowMajor, Uplo::Upper, 3, 1.0, &m16[0], 2, &v4[0], 1, 0.0, &v4[0], 1)) == 6);
+    fails += ok("symv incx == 0 is argument 8", position_of(dsymv(Layout::ColMajor, Uplo::Lower, 2, 1.0, &m16[0], 2, &v4[0], 0, 0.0, &v4[0], 1)) == 8);
+    fails += ok("symv incy == 0 is argument 11", position_of(dsymv(Layout::ColMajor, Uplo::Lower, 2, 1.0, &m16[0], 2, &v4[0], 1, 0.0, &v4[0], 0)) == 11);
+    return fails;
+}
+
+// syrk: C = alpha op(A) op(A)^T + beta C over every n x k, both layouts, triangles and
+// transposes, alpha 0 and beta 0 / 1; the triangle not written must come back bit-identical.
+// Each written element against a naive double reference within gamma(k + 2) of its absolute
+// terms, in double and float. Then the argument positions.
+function syrk_cases() -> int {
+    int fails = 0;
+    Rng r = 13;
+    double[] alphas = [1.0, -0.75, 0.0];
+    double[] betas = [0.0, 1.0, 0.5];
+    Uplo[] uplos = [Uplo::Upper, Uplo::Lower];
+    Transpose[] transes = [Transpose::NoTrans, Transpose::Trans];
+    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
+    i64[] ns = [0, 1, 2, 5, 8, 17];
+    i64[] ks = [0, 1, 3, 8, 33];
+    i64 cases = 0;
+    for ns : each_n {
+        const i64 n = each_n;
+        for ks : each_k {
+            const i64 k = each_k;
+            for layouts : each_layout {
+                const MatShape cs = mat_shape(n, n, each_layout, 2);
+                TestMat c0 = TestMat(&r, cs);
+                double* c = alloc(c0.size * 8);
+                float* cf = alloc(c0.size * 4);
+                for transes : each_trans {
+                    const bool t = each_trans != Transpose::NoTrans;
+                    const MatShape ash = t ? mat_shape(k, n, each_layout, 3) : mat_shape(n, k, each_layout, 3);
+                    TestMat mat = TestMat(&r, ash);
+                    for uplos : each_uplo {
+                        const bool upper = each_uplo == Uplo::Upper;
+                        for alphas : each_alpha {
+                            for betas : each_beta {
+                                const double alpha = each_alpha;
+                                const double beta = each_beta;
+                                for 0..c0.size : i {
+                                    c[i] = c0.a[i];
+                                    cf[i] = c0.af[i];
+                                }
+                                const BlasResult rd = dsyrk(each_layout, each_uplo, each_trans, n, k, alpha, mat.a,
+                                                            ash.lda, beta, c, cs.lda);
+                                const BlasResult rf = ssyrk(each_layout, each_uplo, each_trans, n, k, float(alpha),
+                                                            mat.af, ash.lda, float(beta), cf, cs.lda);
+                                if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
+                                    fails += ok(`syrk n={n} k={k}: a valid call reported an error`, false);
+                                    continue;
+                                }
+                                cases += 1;
+                                for 0..n : i {
+                                    for 0..n : j {
+                                        const i64 idx = mat_idx(each_layout, cs.lda, i, j);
+                                        const bool written = upper ? i <= j : i >= j;
+                                        const double gd = d_got(c, idx);
+                                        const double gf = cf[idx];
+                                        if (!written) {
+                                            if (bit_cast<u64>(gd) != bit_cast<u64>(c0.a[idx]) || gf != c0.af[idx]) {
+                                                fails += ok(`syrk n={n} k={k}: C[{i},{j}] outside the triangle was written`, false);
+                                            }
+                                            continue;
+                                        }
+                                        double want = beta * c0.a[idx];
+                                        double scale = absd(want);
+                                        for 0..k : l {
+                                            const double p = alpha * op_at_layout(mat.a, each_layout, ash.lda, t, i, l) *
+                                                             op_at_layout(mat.a, each_layout, ash.lda, t, j, l);
+                                            want += p;
+                                            scale += absd(p);
+                                        }
+                                        if (!(absd(gd - want) <= 2.0 * gamma(k + 2, U_D) * scale) ||
+                                            !(absd(gf - want) <= 2.0 * gamma(k + 2, U_F) * scale)) {
+                                            fails += ok(`syrk {cs.row ? "row" : "col"} {upper ? "upper" : "lower"} {t ? "T" : "N"} n={n} k={k} alpha={alpha} beta={beta} C[{i},{j}]: d {gd} f {gf} want {want}`, false);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                free(c);
+                free(cf);
+            }
+        }
+    }
+    fails += ok(`syrk: {cases} cases checked`, cases > 0);
+    double<16> m16;
+    double<16> c16;
+    fails += ok("syrk n < 0 is argument 4", position_of(dsyrk(Layout::RowMajor, Uplo::Upper, Transpose::NoTrans, -1, 2, 1.0, &m16[0], 2, 0.0, &c16[0], 2)) == 4);
+    fails += ok("syrk k < 0 is argument 5", position_of(dsyrk(Layout::RowMajor, Uplo::Upper, Transpose::NoTrans, 2, -1, 1.0, &m16[0], 2, 0.0, &c16[0], 2)) == 5);
+    fails += ok("syrk lda < k (row-major, N) is argument 8", position_of(dsyrk(Layout::RowMajor, Uplo::Upper, Transpose::NoTrans, 2, 3, 1.0, &m16[0], 2, 0.0, &c16[0], 2)) == 8);
+    fails += ok("syrk lda < n (row-major, T) is argument 8", position_of(dsyrk(Layout::RowMajor, Uplo::Lower, Transpose::Trans, 3, 2, 1.0, &m16[0], 2, 0.0, &c16[0], 3)) == 8);
+    fails += ok("syrk ldc < n is argument 11", position_of(dsyrk(Layout::ColMajor, Uplo::Lower, Transpose::NoTrans, 3, 2, 1.0, &m16[0], 3, 0.0, &c16[0], 2)) == 11);
+    return fails;
+}
+
 // A triangular A's element (i, j) as ?trmm / ?trmv read it: zero outside the triangle, one on
 // the diagonal when it is unit.
 function tri_at(const double* a, Layout layout, i64 lda, bool upper, bool unit, i64 i, i64 j) -> double {
@@ -829,6 +1012,8 @@ function main() -> int {
     fails += max_cases();
     fails += gemv_cases();
     fails += ger_cases();
+    fails += symv_cases();
+    fails += syrk_cases();
     fails += trmm_cases();
     fails += nrm2_extremes();
     fails += placement_cases();
