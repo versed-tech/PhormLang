@@ -2065,6 +2065,19 @@ TypeInfo::ConstPointer TypeChecker::commitResolvedCall(
     return best->returnType();
 }
 
+// A built-in operator's pointer operand is the pointer itself. Auto-ref, a value's address passed
+// where a function expects T*, is a call's conversion: on `*` it would make `*b` the identity
+// `*(&b)`, and on `++@` advance a temporary address.
+static bool autoRefsBuiltinOperand(const CallableInfo* info,
+                                   const std::vector<TypeInfo::ConstPointer>& argTypes) {
+    if (info->kind != CallableInfo::ImplKind::IR_OP) return false;
+    for (size_t i = 0; i < argTypes.size() && i + 1 < info->signature.size(); ++i) {
+        const TypeInfo::ConstPointer param = info->signature[i + 1];
+        if (param && param->isPointer() && argTypes[i] && !argTypes[i]->isPointer()) return true;
+    }
+    return false;
+}
+
 TypeChecker::OverloadResolution TypeChecker::resolveCallableSteps(
     ISymbol name, Fixity fixity, OverloadDomain domain,
     const std::vector<TypeInfo::ConstPointer>& argTypes, bool skipIrOps,
@@ -2154,6 +2167,7 @@ TypeChecker::OverloadResolution TypeChecker::resolveCallableSteps(
     std::vector<OverloadCandidate> candidates;
     for (auto* info : overloads) {
         if (info->isGeneric() || servedSpecializationAwaitingAst(info)) continue;
+        if (autoRefsBuiltinOperand(info, argTypes)) continue;
         const int cost = callables.types().compatibility(argTypes, info->signature);
         OVERLOAD_LOG(info->name.c_str() << CallableRegistry::renderArgTypes(argTypes)
                      << ": candidate " << CallableRegistry::renderSignature(info->signature)
