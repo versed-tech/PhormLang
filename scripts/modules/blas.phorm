@@ -1022,7 +1022,9 @@ export function sger(Layout layout, i64 m, i64 n, float alpha, const float* x, i
 // y = alpha A x + beta y, A n x n symmetric with only its `uplo` triangle read (CBLAS's ?symv,
 // positions as cblas_?symv's). Reference BLAS's loops, column-major: a symmetric A is its own
 // transpose, so a row-major A is the column-major one with the other triangle stored. Each
-// column of the stored triangle is read once, for both its axpy into y and its dot with x.
+// column of the stored triangle is read once, for both its axpy into y and its dot with x. (One
+// axpy call and one dot call per column instead was measured 2026-12-18 in the robots solver at
+// n = 24: 0.4 us a step slower, the calls outweighing the vector dot.)
 #inline function<T> symv_cm(bool upper, i64 n, T alpha, const T* a, i64 lda, const T* x, T* y) -> void {
     for 0..n : j {
         const T t1 = alpha * x[j];
@@ -1086,36 +1088,57 @@ export function vsymv(Layout l, Uplo u, i64 n, float alpha, const float* a, i64 
 }
 
 // C = alpha A A^T + beta C (NoTrans, A n x k) or alpha A^T A + beta C (Trans, A k x n), only
-// C's `uplo` triangle written (CBLAS's ?syrk, positions as cblas_?syrk's). Reference BLAS's
-// loops, column-major; a row-major call is the column-major one with BOTH the triangle and the
-// transpose flipped (row-major A is column-major A^T, row-major C the other triangle). The
-// column-major NoTrans form updates a column of C by one axpy per column of A (unit stride);
-// Trans forms each element as one dot of two columns of A.
-#inline function<T, size_t L> syrk_cm(bool upper, bool trans, i64 n, i64 k, T alpha, const T* a, i64 lda, T beta,
-                                      T* c, i64 ldc) -> void {
-    for 0..n : j {
-        const i64 lo = upper ? 0 : j;
-        const i64 hi = upper ? j + 1 : n;
-        T* cj = c +@ j * ldc;
-        if (alpha == T(0)) {
-            beta_scale<T>(hi - lo, beta, cj +@ lo, 1);
-        } else if (!trans) {
-            beta_scale<T>(hi - lo, beta, cj +@ lo, 1);
-            for 0..k : l {
-                const T* al = a +@ l * lda;
-                axpy(hi - lo, alpha * al[j], al +@ lo, 1, cj +@ lo, 1);   // a zero A(j,l) skips (reference)
-            }
-        } else {
-            const T* aj = a +@ j * lda;
-            for lo..hi : i {
-                const T s = reduce<DotTerm, T, T, L>(k, a +@ i * lda, 1, aj, 1);
-                cj[i] = beta == T(0) ? alpha * s : alpha * s + beta * cj[i];
+// C's `uplo` triangle written (CBLAS's ?syrk, positions as cblas_?syrk's). Column-major terms:
+// a row-major call is the column-major one with BOTH the triangle and the
+// transpose flipped (row-major A is column-major A^T, row-major C the other triangle). Blocked
+// on gemm, SYRK_NB columns of C at a time: the block's rectangle off the diagonal is one gemm
+// straight into C, the diagonal block one gemm into a buffer whose triangle is then added. An
+// unblocked form (an axpy per column pair, reference BLAS's loops) lost to a full dgemm at the
+// robots solver's n = 24, k = 12-18: the calls, not the flops, set the time there.
+const i64 SYRK_NB = 16;
+#inline function<T> syrk_cm(bool upper, bool trans, i64 n, i64 k, T alpha, const T* a, i64 lda, T beta, T* c,
+                            i64 ldc) -> void {
+    if (alpha == T(0)) {
+        for 0..n : j { beta_scale<T>(upper ? j + 1 : n - j, beta, c +@ (j * ldc + (upper ? 0 : j)), 1); }
+        return;
+    }
+    // Rows r.. of op(A) (C = op(A) op(A)^T): NoTrans's rows of A, Trans's columns.
+    const i64 rstep = trans ? lda : 1;
+    const Transpose ta = trans ? Transpose::Trans : Transpose::NoTrans;
+    const Transpose tb = trans ? Transpose::NoTrans : Transpose::Trans;
+    T* none = null;
+    T<256> blk = noinit;   // SYRK_NB^2, each block's gemm writes it whole (beta 0)
+    for (i64 j0 = 0; j0 < n; j0 += SYRK_NB) {
+        const i64 jn = minv(SYRK_NB, n - j0);
+        const T* aj = a +@ j0 * rstep;
+        // the rectangle off the diagonal block: rows 0..j0 (Upper) or j0 + jn..n (Lower)
+        const i64 r0 = upper ? 0 : j0 + jn;
+        const i64 rn = upper ? j0 : n - j0 - jn;
+        if (rn > 0) {
+            vgemm(Layout::ColMajor, ta, tb, rn, jn, k, alpha, a +@ r0 * rstep, lda, aj, lda, beta,
+                  c +@ (r0 + j0 * ldc), ldc, none, 0)!;
+        }
+        // the diagonal block, its triangle only
+        vgemm(Layout::ColMajor, ta, tb, jn, jn, k, alpha, aj, lda, aj, lda, T(0), &blk[0], jn, none, 0)!;
+        // beta's three cases hoisted: each inner loop a plain stream the vectorizer takes (a
+        // test per element measured 0.035 us of a 0.12 us call at n = 12)
+        for 0..jn : j {
+            T* cj = c +@ (j0 + (j0 + j) * ldc);
+            const T* bj = &blk[j * jn];
+            const i64 lo = upper ? 0 : j;
+            const i64 hi = upper ? j + 1 : jn;
+            if (beta == T(0)) {
+                for lo..hi : i { cj[i] = bj[i]; }
+            } else if (beta == T(1)) {
+                for lo..hi : i { cj[i] += bj[i]; }
+            } else {
+                for lo..hi : i { cj[i] = bj[i] + beta * cj[i]; }
             }
         }
     }
 }
-#inline function<T, size_t L> syrk(Layout layout, Uplo uplo, Transpose trans, i64 n, i64 k, T alpha, const T* a,
-                                   i64 lda, T beta, T* c, i64 ldc) -> BlasResult {
+#inline function<T> syrk(Layout layout, Uplo uplo, Transpose trans, i64 n, i64 k, T alpha, const T* a, i64 lda,
+                         T beta, T* c, i64 ldc) -> BlasResult {
     const bool row = layout == Layout::RowMajor;
     const bool upper = (uplo == Uplo::Upper) != row;
     const bool t = (trans != Transpose::NoTrans) != row;
@@ -1125,16 +1148,16 @@ export function vsymv(Layout l, Uplo u, i64 n, float alpha, const float* a, i64 
     if (lda < (nrowa > 1 ? nrowa : 1)) { return bad_argument(8, "lda < max(1, a stored row's length)"); }
     if (ldc < (n > 1 ? n : 1)) { return bad_argument(11, "ldc < max(1, n)"); }
     if (n == 0 || ((alpha == T(0) || k == 0) && beta == T(1))) { return BlasResult::ok(0); }
-    syrk_cm<T, L>(upper, t, n, k, k == 0 ? T(0) : alpha, a, lda, beta, c, ldc);
+    syrk_cm<T>(upper, t, n, k, k == 0 ? T(0) : alpha, a, lda, beta, c, ldc);
     return BlasResult::ok(0);
 }
 export function dsyrk(Layout layout, Uplo uplo, Transpose trans, i64 n, i64 k, double alpha, const double* a,
                       i64 lda, double beta, double* c, i64 ldc) -> BlasResult {
-    return syrk<double, 16>(layout, uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
+    return syrk<double>(layout, uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
 }
 export function ssyrk(Layout layout, Uplo uplo, Transpose trans, i64 n, i64 k, float alpha, const float* a,
                       i64 lda, float beta, float* c, i64 ldc) -> BlasResult {
-    return syrk<float, 32>(layout, uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
+    return syrk<float>(layout, uplo, trans, n, k, alpha, a, lda, beta, c, ldc);
 }
 // ?syrk by precision (the Level 1 overloads' reason).
 export function vsyrk(Layout l, Uplo u, Transpose t, i64 n, i64 k, double alpha, const double* a, i64 lda,
@@ -1183,16 +1206,36 @@ export function vsyrk(Layout l, Uplo u, Transpose t, i64 n, i64 k, float alpha, 
         }
     }
 }
-#inline function<T> trmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const T* a, i64 lda, T* x,
-                         i64 incx) -> BlasResult {
+// ?trmv's and ?trsv's shared argument checks (the same positions), ok(0) when they pass.
+function tri_vec_args(i64 n, i64 lda, i64 incx) -> BlasResult {
     if (n < 0) { return bad_argument(5, "n < 0"); }
     if (lda < (n > 1 ? n : 1)) { return bad_argument(7, "lda < max(1, n)"); }
     if (incx == 0) { return bad_argument(9, "incx == 0"); }
-    if (n == 0) { return BlasResult::ok(0); }
+    return BlasResult::ok(0);
+}
+
+// A triangular operand's call in column-major terms: a row-major A is the column-major A^T, so
+// the triangle and the transpose both flip.
+struct TriCm {
+    bool upper;
+    bool trans;
+    bool unit;
+}
+function tri_cm(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag) -> TriCm {
     const bool row = layout == Layout::RowMajor;
-    const bool upper = (uplo == Uplo::Upper) != row;
-    const bool t = (trans != Transpose::NoTrans) != row;
-    trmv_cm(upper, t, diag == UnitDiag::Unit, n, a, lda, x, incx);
+    TriCm c;
+    c.upper = (uplo == Uplo::Upper) != row;
+    c.trans = (trans != Transpose::NoTrans) != row;
+    c.unit = diag == UnitDiag::Unit;
+    return c;
+}
+
+#inline function<T> trmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const T* a, i64 lda, T* x,
+                         i64 incx) -> BlasResult {
+    tri_vec_args(n, lda, incx)!;
+    if (n == 0) { return BlasResult::ok(0); }
+    const TriCm c = tri_cm(layout, uplo, trans, diag);
+    trmv_cm(c.upper, c.trans, c.unit, n, a, lda, x, incx);
     return BlasResult::ok(0);
 }
 export function dtrmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const double* a, i64 lda,
@@ -1202,6 +1245,78 @@ export function dtrmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, 
 export function strmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const float* a, i64 lda,
                       float* x, i64 incx) -> BlasResult {
     return trmv<float>(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+
+// x = op(A)^-1 x, A n x n triangular (CBLAS's ?trsv, positions as cblas_?trsv's): one right-hand
+// side, where ?trsm's blocked form is all overhead. Reference BLAS's loops, column-major (a
+// row-major A is the column-major A^T, so its call flips both the triangle and the transpose),
+// each column one unit-stride axpy (no transpose) or one dot (transpose). A strided x runs
+// through a contiguous copy (gemv's reason).
+#inline function<T, size_t L> trsv_cm(bool upper, bool trans, bool unit, i64 n, const T* a, i64 lda, T* x) -> void {
+    if (!trans && upper) {
+        for (i64 j = n - 1; j >= 0; --j) {
+            const T* col = a +@ j * lda;
+            if (x[j] != T(0)) {
+                if (!unit) { x[j] = x[j] / col[j]; }
+                axpy(j, T(0) - x[j], col, 1, x, 1);
+            }
+        }
+    } else if (!trans) {
+        for 0..n : j {
+            const T* col = a +@ j * lda;
+            if (x[j] != T(0)) {
+                if (!unit) { x[j] = x[j] / col[j]; }
+                axpy(n - j - 1, T(0) - x[j], col +@ (j + 1), 1, x +@ (j + 1), 1);
+            }
+        }
+    } else if (upper) {
+        for 0..n : j {
+            const T* col = a +@ j * lda;
+            T t = x[j] - reduce<DotTerm, T, T, L>(j, col, 1, x, 1);
+            if (!unit) { t = t / col[j]; }
+            x[j] = t;
+        }
+    } else {
+        for (i64 j = n - 1; j >= 0; --j) {
+            const T* col = a +@ j * lda;
+            T t = x[j] - reduce<DotTerm, T, T, L>(n - j - 1, col +@ (j + 1), 1, x +@ (j + 1), 1);
+            if (!unit) { t = t / col[j]; }
+            x[j] = t;
+        }
+    }
+}
+#inline function<T, size_t L> trsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const T* a,
+                                   i64 lda, T* x, i64 incx) -> BlasResult {
+    tri_vec_args(n, lda, incx)!;
+    if (n == 0) { return BlasResult::ok(0); }
+    const TriCm c = tri_cm(layout, uplo, trans, diag);
+    if (incx == 1) {
+        trsv_cm<T, L>(c.upper, c.trans, c.unit, n, a, lda, x);
+        return BlasResult::ok(0);
+    }
+    T* none = null;
+    Workspace<T> xs = Workspace(none, n);
+    copy(n, x, incx, xs.p, 1);
+    trsv_cm<T, L>(c.upper, c.trans, c.unit, n, a, lda, xs.p);
+    copy(n, xs.p, 1, x, incx);
+    return BlasResult::ok(0);
+}
+export function dtrsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const double* a, i64 lda,
+                      double* x, i64 incx) -> BlasResult {
+    return trsv<double, 16>(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+export function strsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const float* a, i64 lda,
+                      float* x, i64 incx) -> BlasResult {
+    return trsv<float, 32>(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+// ?trsv by precision (the Level 1 overloads' reason).
+export function vtrsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const double* a, i64 lda,
+                      double* x, i64 incx) -> BlasResult {
+    return dtrsv(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+export function vtrsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const float* a, i64 lda,
+                      float* x, i64 incx) -> BlasResult {
+    return strsv(layout, uplo, trans, diag, n, a, lda, x, incx);
 }
 
 // ---- Level 3: gemm ------------------------------------------------------------------------

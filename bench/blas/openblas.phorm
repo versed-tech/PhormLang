@@ -131,6 +131,16 @@ export #from #if (PLATFORM == "Windows") "libopenblas.dll" #else "libopenblas.so
                                 const double* a, int lda, double* b, int ldb) -> void;
     extern function cblas_strsm(int order, int side, int uplo, int transa, int diag, int m, int n, float alpha,
                                 const float* a, int lda, float* b, int ldb) -> void;
+    // the symmetric positive definite family and the Level 2/3 routines under it
+    extern function cblas_dtrsv(int order, int uplo, int trans, int diag, int n, const double* a, int lda, double* x,
+                                int incx) -> void;
+    extern function cblas_dsymv(int order, int uplo, int n, double alpha, const double* a, int lda, const double* x,
+                                int incx, double beta, double* y, int incy) -> void;
+    extern function cblas_dsyrk(int order, int uplo, int trans, int n, int k, double alpha, const double* a, int lda,
+                                double beta, double* c, int ldc) -> void;
+    extern function LAPACKE_dpotrf(int layout, char uplo, int n, double* a, int lda) -> int;
+    extern function LAPACKE_dposv(int layout, char uplo, int n, int nrhs, double* a, int lda, double* b,
+                                  int ldb) -> int;
 }
 
 // LAPACKE's matrix layouts (lapacke.h): the same codes as CBLAS's.

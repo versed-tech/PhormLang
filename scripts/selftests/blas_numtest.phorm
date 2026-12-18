@@ -587,75 +587,97 @@ function mat_idx(Layout layout, i64 ld, i64 i, i64 j) -> i64 {
     return layout == Layout::RowMajor ? i * ld + j : i + j * ld;
 }
 
+// The sweeps the Level 2/3 cases share: every value of each enum argument, the square sizes
+// (17 and 33 past a SIMD block with a remainder) and the vector strides, a negative one included.
+function all_layouts() -> Layout[] { return [Layout::RowMajor, Layout::ColMajor]; }
+function all_uplos() -> Uplo[] { return [Uplo::Upper, Uplo::Lower]; }
+function all_transes() -> Transpose[] { return [Transpose::NoTrans, Transpose::Trans]; }
+function all_diags() -> UnitDiag[] { return [UnitDiag::NonUnit, UnitDiag::Unit]; }
+function square_dims() -> i64[] { return [0, 1, 2, 3, 5, 8, 17, 33]; }
+function vec_incs() -> i64[] { return [1, 2, -1]; }
+
+// One square matrix's checks: n, its shape and contents, the case count to add to; the failures.
+using SquareCheck = function_ptr(Rng*, i64, const MatShape*, TestMat*, i64*) -> int;
+
+// `check` on a random n x n matrix (leading dimension padded) of every square size and layout,
+// then that the sweep checked something; the failures.
+function square_sweep(const char* name, Rng* r, SquareCheck check) -> int {
+    int fails = 0;
+    i64 cases = 0;
+    i64[] dims = square_dims();
+    Layout[] layouts = all_layouts();
+    for dims : each_n {
+        for layouts : each_layout {
+            const MatShape s = mat_shape(each_n, each_n, each_layout, 3);
+            TestMat mat = TestMat(r, s);
+            fails += check(r, each_n, &s, &mat, &cases);
+        }
+    }
+    fails += ok(`{name}: {cases} cases checked`, cases > 0);
+    return fails;
+}
+
 // symv: y = alpha A x + beta y over every size, both layouts and triangles, strides incl.
 // negative, alpha 0 and beta 0 / 1; the triangle not stored holds random values that must not
 // be read. Each element against a naive double reference within gamma(n + 2) of its absolute
 // terms, in double and float. Then the argument positions.
-function symv_cases() -> int {
+function symv_mat(Rng* r, i64 n, const MatShape* s, TestMat* mat, i64* cases) -> int {
     int fails = 0;
-    Rng r = 11;
     double[] alphas = [1.0, -0.75, 0.0];
     double[] betas = [0.0, 1.0, 0.5];
-    Uplo[] uplos = [Uplo::Upper, Uplo::Lower];
-    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
-    i64[] dims = [0, 1, 2, 3, 5, 8, 17, 33];
-    i64[] incs = [1, 2, -1];
-    i64 cases = 0;
-    for dims : each_n {
-        const i64 n = each_n;
-        for layouts : each_layout {
-            const MatShape s = mat_shape(n, n, each_layout, 3);
-            TestMat mat = TestMat(&r, s);
-            for uplos : each_uplo {
-                const bool upper = each_uplo == Uplo::Upper;
-                for incs : each_inc {
-                    const i64 inc = each_inc;
-                    const i64 span = vector_extent(n, inc) + 1;
-                    TestVecs vecs = TestVecs(&r, span);
-                    double* y = alloc(span * 8);
-                    float* yf = alloc(span * 4);
-                    for alphas : each_alpha {
-                        for betas : each_beta {
-                            const double alpha = each_alpha;
-                            const double beta = each_beta;
-                            for 0..span : i {
-                                y[i] = vecs.y[i];
-                                yf[i] = vecs.yf[i];
-                            }
-                            const BlasResult rd = dsymv(each_layout, each_uplo, n, alpha, mat.a, s.lda, vecs.x, inc,
-                                                        beta, y, inc);
-                            const BlasResult rf = ssymv(each_layout, each_uplo, n, float(alpha), mat.af, s.lda,
-                                                        vecs.xf, inc, float(beta), yf, inc);
-                            if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
-                                fails += ok(`symv n={n}: a valid call reported an error`, false);
-                                continue;
-                            }
-                            cases += 1;
-                            for 0..n : i {
-                                double want = beta * vecs.y[at(i, n, inc)];
-                                double scale = absd(want);
-                                for 0..n : j {
-                                    const double t = alpha * sym_at(mat.a, each_layout, s.lda, upper, i, j) *
-                                                     vecs.x[at(j, n, inc)];
-                                    want += t;
-                                    scale += absd(t);
-                                }
-                                const double gd = d_got(y, at(i, n, inc));
-                                const double gf = yf[at(i, n, inc)];
-                                if (!(absd(gd - want) <= 2.0 * gamma(n + 2, U_D) * scale) ||
-                                    !(absd(gf - want) <= 2.0 * gamma(n + 2, U_F) * scale)) {
-                                    fails += ok(`symv {s.row ? "row" : "col"} {upper ? "upper" : "lower"} n={n} inc={inc} alpha={alpha} beta={beta} y[{i}]: d {gd} f {gf} want {want}`, false);
-                                }
-                            }
+    Uplo[] uplos = all_uplos();
+    i64[] incs = vec_incs();
+    const Layout layout = s.row ? Layout::RowMajor : Layout::ColMajor;
+    for uplos : each_uplo {
+        const bool upper = each_uplo == Uplo::Upper;
+        for incs : each_inc {
+            const i64 inc = each_inc;
+            const i64 span = vector_extent(n, inc) + 1;
+            TestVecs vecs = TestVecs(r, span);
+            double* y = alloc(span * 8);
+            float* yf = alloc(span * 4);
+            for alphas : each_alpha {
+                for betas : each_beta {
+                    const double alpha = each_alpha;
+                    const double beta = each_beta;
+                    for 0..span : i {
+                        y[i] = vecs.y[i];
+                        yf[i] = vecs.yf[i];
+                    }
+                    const BlasResult rd = dsymv(layout, each_uplo, n, alpha, mat.a, s.lda, vecs.x, inc, beta, y, inc);
+                    const BlasResult rf = ssymv(layout, each_uplo, n, float(alpha), mat.af, s.lda, vecs.xf, inc,
+                                                float(beta), yf, inc);
+                    if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
+                        fails += ok(`symv n={n}: a valid call reported an error`, false);
+                        continue;
+                    }
+                    *cases += 1;
+                    for 0..n : i {
+                        double want = beta * vecs.y[at(i, n, inc)];
+                        double scale = absd(want);
+                        for 0..n : j {
+                            const double t = alpha * sym_at(mat.a, layout, s.lda, upper, i, j) * vecs.x[at(j, n, inc)];
+                            want += t;
+                            scale += absd(t);
+                        }
+                        const double gd = d_got(y, at(i, n, inc));
+                        const double gf = yf[at(i, n, inc)];
+                        if (!(absd(gd - want) <= 2.0 * gamma(n + 2, U_D) * scale) ||
+                            !(absd(gf - want) <= 2.0 * gamma(n + 2, U_F) * scale)) {
+                            fails += ok(`symv {s.row ? "row" : "col"} {upper ? "upper" : "lower"} n={n} inc={inc} alpha={alpha} beta={beta} y[{i}]: d {gd} f {gf} want {want}`, false);
                         }
                     }
-                    free(y);
-                    free(yf);
                 }
             }
+            free(y);
+            free(yf);
         }
     }
-    fails += ok(`symv: {cases} cases checked`, cases > 0);
+    return fails;
+}
+function symv_cases() -> int {
+    Rng r = 11;
+    int fails = square_sweep("symv", &r, symv_mat);
     double<4> v4;
     double<16> m16;
     fails += ok("symv n < 0 is argument 3", position_of(dsymv(Layout::RowMajor, Uplo::Upper, -1, 1.0, &m16[0], 2, &v4[0], 1, 0.0, &v4[0], 1)) == 3);
@@ -674,10 +696,10 @@ function syrk_cases() -> int {
     Rng r = 13;
     double[] alphas = [1.0, -0.75, 0.0];
     double[] betas = [0.0, 1.0, 0.5];
-    Uplo[] uplos = [Uplo::Upper, Uplo::Lower];
-    Transpose[] transes = [Transpose::NoTrans, Transpose::Trans];
-    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
-    i64[] ns = [0, 1, 2, 5, 8, 17];
+    Uplo[] uplos = all_uplos();
+    Transpose[] transes = all_transes();
+    Layout[] layouts = all_layouts();
+    i64[] ns = [0, 1, 2, 5, 8, 17, 40];   // 17 and 40 span more than one SYRK_NB block
     i64[] ks = [0, 1, 3, 8, 33];
     i64 cases = 0;
     for ns : each_n {
@@ -770,6 +792,86 @@ function tri_op(const double* a, Layout layout, i64 lda, bool upper, bool unit, 
     return trans ? tri_at(a, layout, lda, upper, unit, j, i) : tri_at(a, layout, lda, upper, unit, i, j);
 }
 
+// trsv: x = op(A)^-1 b over every triangle, transpose, diagonal and layout, x at strides 1, 2,
+// -1. A's diagonal is moved to 2 + |a_ii| so the systems are well conditioned; b = op(A) x0, and
+// the solve is checked by its residual, the backward-stable bound: |op(A) x - b|_i within
+// gamma(n + 2) of sum_j |op(A)_ij x_j| + |b_i|, both precisions. Then the argument positions.
+function trsv_mat(Rng* r, i64 n, const MatShape* s, TestMat* mat, i64* cases) -> int {
+    int fails = 0;
+    Uplo[] uplos = all_uplos();
+    Transpose[] transes = all_transes();
+    UnitDiag[] diags = all_diags();
+    i64[] incs = vec_incs();
+    const Layout layout = s.row ? Layout::RowMajor : Layout::ColMajor;
+    for 0..n : i {
+        const i64 d = mat_idx(layout, s.lda, i, i);
+        mat.af[d] = float(2.0 + absd(mat.a[d]));
+        mat.a[d] = mat.af[d];
+    }
+    for uplos : each_uplo {
+        const bool upper = each_uplo == Uplo::Upper;
+        for transes : each_trans {
+            const bool t = each_trans != Transpose::NoTrans;
+            for diags : each_diag {
+                const bool unit = each_diag == UnitDiag::Unit;
+                for incs : each_inc {
+                    const i64 inc = each_inc;
+                    const i64 span = vector_extent(n, inc) + 1;
+                    TestVecs vecs = TestVecs(r, span);   // x0 is vecs.x
+                    double* b = alloc(span * 8);
+                    double* x = alloc(span * 8);
+                    float* xf = alloc(span * 4);
+                    for 0..span : i { b[i] = vecs.x[i]; }
+                    for 0..n : i {
+                        double bi = 0.0;
+                        for 0..n : j { bi += tri_op(mat.a, layout, s.lda, upper, unit, t, i, j) * vecs.x[at(j, n, inc)]; }
+                        b[at(i, n, inc)] = bi;
+                    }
+                    for 0..span : i {
+                        x[i] = b[i];
+                        xf[i] = float(b[i]);
+                    }
+                    const BlasResult rd = dtrsv(layout, each_uplo, each_trans, each_diag, n, mat.a, s.lda, x, inc);
+                    const BlasResult rf = strsv(layout, each_uplo, each_trans, each_diag, n, mat.af, s.lda, xf, inc);
+                    if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
+                        fails += ok(`trsv n={n}: a valid call reported an error`, false);
+                    } else {
+                        *cases += 1;
+                        for 0..n : i {
+                            double rdv = 0.0 - b[at(i, n, inc)];
+                            double rfv = rdv;
+                            double scale = absd(b[at(i, n, inc)]);
+                            for 0..n : j {
+                                const double aij = tri_op(mat.a, layout, s.lda, upper, unit, t, i, j);
+                                rdv += aij * d_got(x, at(j, n, inc));
+                                rfv += aij * double(xf[at(j, n, inc)]);
+                                scale += absd(aij * x[at(j, n, inc)]);
+                            }
+                            if (!(absd(rdv) <= 4.0 * gamma(n + 2, U_D) * scale) ||
+                                !(absd(rfv) <= 4.0 * gamma(n + 2, U_F) * scale)) {
+                                fails += ok(`trsv {s.row ? "row" : "col"} {upper ? "upper" : "lower"} {t ? "T" : "N"} {unit ? "unit" : "nonunit"} n={n} inc={inc} row {i}: residual d {rdv} f {rfv} scale {scale}`, false);
+                            }
+                        }
+                    }
+                    free(b);
+                    free(x);
+                    free(xf);
+                }
+            }
+        }
+    }
+    return fails;
+}
+function trsv_cases() -> int {
+    Rng r = 17;
+    int fails = square_sweep("trsv", &r, trsv_mat);
+    double<16> m16;
+    fails += ok("trsv n < 0 is argument 5", position_of(dtrsv(Layout::RowMajor, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, -1, &m16[0], 2, &m16[0], 1)) == 5);
+    fails += ok("trsv lda < n is argument 7", position_of(dtrsv(Layout::RowMajor, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, 3, &m16[0], 2, &m16[0], 1)) == 7);
+    fails += ok("trsv incx == 0 is argument 9", position_of(dtrsv(Layout::ColMajor, Uplo::Lower, Transpose::Trans, UnitDiag::Unit, 2, &m16[0], 2, &m16[0], 0)) == 9);
+    return fails;
+}
+
 // trmm: B = alpha op(A) B or alpha B op(A) over every side, triangle, transpose, diagonal and
 // layout, alpha 1 / -0.75 / 0, padded leading dimensions, against the dense product of the masked
 // triangle (double, float-exact inputs), each element within the summation bound of its
@@ -783,7 +885,7 @@ function trmm_cases() -> int {
     // reference cheap for the interpreter
     i64[] dims = [0, 1, 3, 8, 17, 70];
     double[] alphas = [1.0, -0.75, 0.0];
-    i64[] incs = [1, 2, -1];
+    i64[] incs = vec_incs();
     for 0..2 : li {
         const Layout layout = li == 0 ? Layout::RowMajor : Layout::ColMajor;
         const bool row = layout == Layout::RowMajor;
@@ -1015,6 +1117,7 @@ function main() -> int {
     fails += symv_cases();
     fails += syrk_cases();
     fails += trmm_cases();
+    fails += trsv_cases();
     fails += nrm2_extremes();
     fails += placement_cases();
     if (fails == 0) { print("[OK] blas"); }

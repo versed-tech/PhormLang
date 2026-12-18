@@ -415,38 +415,42 @@ export function dposv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return 
 export function sposv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return posv_work_size(0.0f, layout, n, nrhs); }
 
 // A = U^T U (Upper) or L L^T (Lower) for an SPD A: the factor over the stored triangle, the
-// other triangle left as the caller's (LAPACK's DPOTRF, unblocked -- the same form DPBTRF runs
-// below its blocking threshold). not_positive_definite(j), 1-based, when the leading minor of
-// order j is not positive. Written once over both layouts through the row and column steps;
-// the ternaries pick the stored triangle's (row, col) per access.
+// other triangle left as the caller's (LAPACK's DPOTF2, unblocked -- the form DPOTRF runs below
+// its blocking threshold). not_positive_definite(j), 1-based, when the leading minor of order
+// j is not positive (or NaN, as DPOTF2's DISNAN). DPOTF2's loops, column-major (a row-major A
+// is the column-major A^T, the other triangle): per column j one dot for the diagonal, ONE gemv
+// for the rest of its row (Upper) or column (Lower) against the factored part, and one scale by
+// the diagonal's reciprocal -- never a division per element.
 // LAPACKE_dpotrf's positions: 1 layout, 2 uplo, 3 n, 4 a, 5 lda.
 #inline function<T> potrf(Layout layout, Uplo uplo, i64 n, T* a, i64 lda) -> BlasResult {
     if (n < 0) { return bad_argument(3, "n < 0"); }
     lda_args(layout, n, n, lda, 5)!;
     if (n == 0) { return BlasResult::ok(0); }
-    const i64 rs = row_step(layout, lda);
-    const i64 cs = col_step(layout, lda);
-    const bool upper = uplo == Uplo::Upper;
-    for 0..n : i {
-        // the diagonal: A(i,i) minus the squares of the factored entries leading to it
-        T s = *(at(a, rs, cs, i, i));
-        for 0..i : k {
-            const T t = *(at(a, rs, cs, upper ? k : i, upper ? i : k));
-            s -= t * t;
-        }
-        if (s <= T(0)) { return BlasResult::error(SolveError::not_positive_definite(int(i + 1))); }
-        s = sqrt(s);
-        *(at(a, rs, cs, i, i)) = s;
-        // the panel past the diagonal: Lower updates column i, Upper row i, one entry at a time
-        for (i + 1)..n : j {
-            T u = *(at(a, rs, cs, upper ? i : j, upper ? j : i));
-            for 0..i : k {
-                const T e1 = *(at(a, rs, cs, upper ? k : i, upper ? i : k));
-                const T e2 = *(at(a, rs, cs, upper ? k : j, upper ? j : k));
-                u -= e1 * e2;
+    const bool upper = (uplo == Uplo::Upper) != (layout == Layout::RowMajor);
+    // Element (i, j) is a[i + j * lda]. Upper's factored part above row j is the columns'
+    // heads (unit stride, rows 0..j); Lower's left of column j is the rows' heads (stride lda).
+    const i64 along = upper ? 1 : lda;    // down the factored part of row/column j
+    const i64 across = upper ? lda : 1;   // along row j (Upper) / column j (Lower) past the diagonal
+    for 0..n : j {
+        T* head = a +@ (upper ? j * lda : j);   // the factored part of column j (Upper) / row j (Lower)
+        T* ajj = a +@ (j + j * lda);
+        const T d = *ajj - vdot(j, head, along, head, along);
+        if (!(d > T(0))) { return BlasResult::error(SolveError::not_positive_definite(int(j + 1))); }
+        const T s = sqrt(d);
+        *ajj = s;
+        const i64 rest = n - j - 1;
+        if (rest == 0) { continue; }
+        T* tail = ajj +@ across;   // row j past the diagonal (Upper), column j below it (Lower)
+        if (j > 0) {
+            if (upper) {
+                vgemv(Layout::ColMajor, Transpose::Trans, j, rest, T(-1), a +@ (j + 1) * lda, lda, head, 1, T(1),
+                      tail, lda)!;
+            } else {
+                vgemv(Layout::ColMajor, Transpose::NoTrans, rest, j, T(-1), a +@ (j + 1), lda, head, lda, T(1),
+                      tail, 1)!;
             }
-            *(at(a, rs, cs, upper ? i : j, upper ? j : i)) = u / s;
         }
+        vscal(rest, T(1) / s, tail, across);
     }
     return BlasResult::ok(0);
 }
@@ -459,10 +463,17 @@ export function spotrf(Layout layout, Uplo uplo, i64 n, float* a, i64 lda) -> Bl
 
 // A X = B with potrf's factor, B n x nrhs overwritten by X (LAPACK's DPOTRS): Lower solves
 // L Y = B then L^T X = Y; Upper solves U^T Y = B then U X = Y. The factor's diagonal is not
-// unit, so both solves are NonUnit.
+// unit, so both solves are NonUnit. One right-hand side is two ?trsv: ?trsm's blocked form is
+// all overhead there (at n = 24 it was two thirds of the robots solver's posv).
 function<T> potrs_core(Layout layout, Uplo uplo, i64 n, i64 nrhs, const T* a, i64 lda, T* b, i64 ldb, T* work,
                        i64 lwork) -> BlasResult {
     const bool upper = uplo == Uplo::Upper;
+    if (nrhs == 1) {
+        const i64 inc = layout == Layout::RowMajor ? ldb : 1;   // B's one column
+        vtrsv(layout, uplo, upper ? Transpose::Trans : Transpose::NoTrans, UnitDiag::NonUnit, n, a, lda, b, inc)!;
+        vtrsv(layout, uplo, upper ? Transpose::NoTrans : Transpose::Trans, UnitDiag::NonUnit, n, a, lda, b, inc)!;
+        return BlasResult::ok(0);
+    }
     vtrsm(layout, Side::Left, uplo, upper ? Transpose::Trans : Transpose::NoTrans, UnitDiag::NonUnit, n, nrhs, T(1),
           a, lda, b, ldb, work, lwork)!;
     vtrsm(layout, Side::Left, uplo, upper ? Transpose::NoTrans : Transpose::Trans, UnitDiag::NonUnit, n, nrhs, T(1),
