@@ -217,6 +217,55 @@ function hessian_cells(Rng* r, i64 n, i64 k) -> int {
     return 0;
 }
 
+// posv with many right-hand sides, B row-major n x nrhs (the engine's M^-1 [rhs, J^T] solve):
+// ours against LAPACKE_dpotrf + two cblas_dtrsm (CBLAS takes row-major without a copy).
+function multi_rhs_cells(Rng* r, i64 n, i64 nrhs) -> int {
+    double<LD * LD> p;
+    double<LD * LD> a;
+    double<LD * 66> b0;
+    double<LD * 66> b;
+    double<LWORK> work;
+    fill_spd(r, n, &p[0]);
+    for 0..n * nrhs : i { b0[i] = next_double(r); }
+    const i64 need = posv_work_size(0.0, Layout::RowMajor, n, nrhs);
+    if (need > LWORK) {
+        print(`SHAPE FAIL posv_multi n={n} nrhs={nrhs}: work need {need}`);
+        return 1;
+    }
+    Cell cell;
+    cell.ours = 1.0e9;
+    cell.ref = 1.0e9;
+    for 0..ROUNDS : round {
+        double t1 = 0.0;
+        double t2 = 0.0;
+        for 0..REPS / 4 : c {
+            restore(n, &p[0], &a[0]);
+            for 0..n * nrhs : i { b[i] = b0[i]; }
+            u64 t = timer_start();
+            const BlasResult ro = vposv(Layout::RowMajor, Uplo::Lower, n, nrhs, &a[0], LD, &b[0], nrhs, &work[0],
+                                        LWORK);
+            t1 += timer_elapsed_us(t);
+            restore(n, &p[0], &a[0]);
+            for 0..n * nrhs : i { b[i] = b0[i]; }
+            t = timer_start();
+            const int io = LAPACKE_dpotrf(LAPACK_COL_MAJOR, 'U', int(n), &a[0], int(LD));
+            cblas_dtrsm(CBLAS_ROW_MAJOR, CBLAS_LEFT, CBLAS_LOWER, CBLAS_NO_TRANS, CBLAS_NON_UNIT, int(n), int(nrhs),
+                        1.0, &a[0], int(LD), &b[0], int(nrhs));
+            cblas_dtrsm(CBLAS_ROW_MAJOR, CBLAS_LEFT, CBLAS_LOWER, CBLAS_TRANS, CBLAS_NON_UNIT, int(n), int(nrhs),
+                        1.0, &a[0], int(LD), &b[0], int(nrhs));
+            t2 += timer_elapsed_us(t);
+            if (ro.tag != BlasResult::ok || io != 0) {
+                print(`SHAPE FAIL posv_multi n={n} nrhs={nrhs}`);
+                return 1;
+            }
+        }
+        cell.ours = least(cell.ours, t1 / double(REPS / 4));
+        cell.ref = least(cell.ref, t2 / double(REPS / 4));
+    }
+    report("posv_multi", n, nrhs, &cell);
+    return 0;
+}
+
 function main() -> int {
     openblas_set_num_threads(1);
     Rng r;
@@ -226,6 +275,10 @@ function main() -> int {
     for ns : n {
         if (factor_cells(&r, n) != 0) { return 1; }
         if (vector_cells(&r, n) != 0) { return 1; }
+        i64[] nrhss = [17, 33, 65];
+        for nrhss : q {
+            if (multi_rhs_cells(&r, n, q) != 0) { return 1; }
+        }
         for ks : k {
             if (hessian_cells(&r, n, k) != 0) { return 1; }
         }

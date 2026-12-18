@@ -1913,52 +1913,6 @@ export function vtrmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, 
 
 const i64 TRSM_NB = 64;   // the largest triangle trsm's loops solve directly; a larger one splits
 
-// trsm's right side, column-major: reference BLAS's DTRSM loops, the same operations in the same
-// order (a zero A(k, j) skipped where it skips one, the diagonal applied as a multiply by its
-// reciprocal, as there).
-#inline function<T> trsm_right_loops(bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a, i64 lda,
-                                     T* b, i64 ldb) -> void {
-    if (!trans) {
-        for 0..n : q {
-            const i64 j = upper ? q : n - 1 - q;
-            T* bj = b +@ j * ldb;
-            if (alpha != T(1)) { for 0..m : i { bj[i] *= alpha; } }
-            const i64 k0 = upper ? 0 : j + 1;
-            const i64 k1 = upper ? j : n;
-            for k0..k1 : k {
-                const T akj = a[k + j * lda];
-                if (akj != T(0)) {
-                    const T* bk = b +@ k * ldb;
-                    for 0..m : i { bj[i] -= akj * bk[i]; }
-                }
-            }
-            if (!unit) {
-                const T r = T(1) / a[j + j * lda];
-                for 0..m : i { bj[i] *= r; }
-            }
-        }
-    } else {
-        for 0..n : q {
-            const i64 k = upper ? n - 1 - q : q;
-            T* bk = b +@ k * ldb;
-            if (!unit) {
-                const T r = T(1) / a[k + k * lda];
-                for 0..m : i { bk[i] *= r; }
-            }
-            const i64 j0 = upper ? 0 : k + 1;
-            const i64 j1 = upper ? k : n;
-            for j0..j1 : j {
-                const T ajk = a[j + k * lda];
-                if (ajk != T(0)) {
-                    T* bj = b +@ j * ldb;
-                    for 0..m : i { bj[i] -= ajk * bk[i]; }
-                }
-            }
-            if (alpha != T(1)) { for 0..m : i { bk[i] *= alpha; } }
-        }
-    }
-}
-
 // Columns 0 .. bw of one solved row xi (rows w apart in `scratch`, both already offset to the
 // slice): alpha times itself, less coef_k times each solved row k, divided by d. `bw` is a
 // constant where this is inlined, so the slice's lanes are registers (full unrolling, then SLP's
@@ -1975,6 +1929,65 @@ const i64 TRSM_NB = 64;   // the largest triangle trsm's loops solve directly; a
     }
     if (!unit) { for 0..bw : c { acc[c] /= d; } }
     for 0..bw : c { xi[c] = acc[c]; }
+}
+
+// One whole solved line of `len` elements, the solved lines k at xs + k * stride: in register
+// slices of w, w/2, w/4 and w/8 (trsm_row_slice, each its own constant width) and the last few
+// elements one at a time. Never a short loop per (k, line) pair: each of those paid the
+// vectorizer's overlap check, which at a small triangle was most of the solve. Out of line: its
+// four slices' register buffers (up to 64 elements each) inlined into trsm_cm, which recurses,
+// overflowed a 16 KB actor stack (lapack_concurrency_numtest, 2026-12-18).
+#noinline function<T> trsm_line(T* xi, const T* xs, i64 stride, i64 len, i64 nk, i64 kfirst, i64 kstep, const T* ai,
+                              i64 astep, T alpha, bool unit, T d) -> void {
+    const i64 w = TRMM_BLOCK_BYTES / i64(sizeof<T>());
+    i64 c0 = 0;
+    while (len - c0 >= w) {
+        trsm_row_slice(xi +@ c0, xs +@ c0, stride, w, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+        c0 += w;
+    }
+    if (len - c0 >= w / 2) {
+        trsm_row_slice(xi +@ c0, xs +@ c0, stride, w / 2, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+        c0 += w / 2;
+    }
+    if (len - c0 >= w / 4) {
+        trsm_row_slice(xi +@ c0, xs +@ c0, stride, w / 4, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+        c0 += w / 4;
+    }
+    if (len - c0 >= w / 8) {
+        trsm_row_slice(xi +@ c0, xs +@ c0, stride, w / 8, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+        c0 += w / 8;
+    }
+    for c0..len : c {
+        T v = alpha * xi[c];
+        for 0..nk : s {
+            const i64 k = kfirst + s * kstep;
+            v -= ai[k * astep] * xs[k * stride + c];
+        }
+        if (!unit) { v /= d; }
+        xi[c] = v;
+    }
+}
+
+// trsm's right side, column-major: X op(A) = alpha B, B's columns contiguous, so each solved
+// column is one line built in registers (trsm_line) from the columns already solved -- the
+// left side's form with no copy, B's own columns being its lines. The subtractions run in
+// reference DTRSM's k order (falling for an upper A transposed); alpha and the diagonal apply
+// once per element, where DTRSM scales by alpha first (untransposed) or last (transposed) and
+// multiplies by the diagonal's reciprocal: the same values to rounding. A zero A(k, j) is
+// subtracted where DTRSM skips it.
+#inline function<T> trsm_right_cols(bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a, i64 lda,
+                                    T* b, i64 ldb) -> void {
+    const bool down = upper == trans;   // columns solved from the last
+    const bool kdown = upper && trans;
+    for 0..n : q {
+        const i64 j = down ? n - 1 - q : q;
+        const i64 nk = down ? n - 1 - j : j;
+        const i64 kfirst = kdown ? n - 1 : (down ? j + 1 : 0);
+        const i64 kstep = kdown ? -1 : 1;
+        const T* aj = trans ? a +@ j : a +@ j * lda;   // op(A)(k, j) at aj[k * astep]
+        const i64 astep = trans ? lda : 1;
+        trsm_line(b +@ j * ldb, b, ldb, m, nk, kfirst, kstep, aj, astep, alpha, unit, a[j + j * lda]);
+    }
 }
 
 // The left side's loops by rows of B, TRMM_BLOCK_BYTES of B's columns at a time: the block copied
@@ -2007,33 +2020,7 @@ const i64 TRSM_NB = 64;   // the largest triangle trsm's loops solve directly; a
             const i64 kstep = kdown ? -1 : 1;
             const T* ai = trans ? a +@ i * lda : a +@ i;   // op(A)(i, k) at ai[k * astep]
             const i64 astep = trans ? 1 : lda;
-            const T d = a[i + i * lda];
-            i64 c0 = 0;
-            if (cw == w) {
-                trsm_row_slice(xi, scratch, w, w, nk, kfirst, kstep, ai, astep, alpha, unit, d);
-                c0 = w;
-            }
-            if (cw - c0 >= w / 2) {
-                trsm_row_slice(xi +@ c0, scratch +@ c0, w, w / 2, nk, kfirst, kstep, ai, astep, alpha, unit, d);
-                c0 += w / 2;
-            }
-            if (cw - c0 >= w / 4) {
-                trsm_row_slice(xi +@ c0, scratch +@ c0, w, w / 4, nk, kfirst, kstep, ai, astep, alpha, unit, d);
-                c0 += w / 4;
-            }
-            if (cw - c0 >= w / 8) {
-                trsm_row_slice(xi +@ c0, scratch +@ c0, w, w / 8, nk, kfirst, kstep, ai, astep, alpha, unit, d);
-                c0 += w / 8;
-            }
-            for c0..cw : c {
-                T v = alpha * xi[c];
-                for 0..nk : s {
-                    const i64 k = kfirst + s * kstep;
-                    v -= ai[k * astep] * scratch[k * w + c];
-                }
-                if (!unit) { v /= d; }
-                xi[c] = v;
-            }
+            trsm_line(xi, scratch, w, cw, nk, kfirst, kstep, ai, astep, alpha, unit, a[i + i * lda]);
         }
         for 0..cw : c {
             T* bc = b +@ (j0 + c) * ldb;
@@ -2047,7 +2034,7 @@ const i64 TRSM_NB = 64;   // the largest triangle trsm's loops solve directly; a
 
 // B = alpha op(A)^-1 B (Left) or alpha B op(A)^-1 (Right), column-major, A's triangle of order
 // na (m Left, n Right). Up to TRSM_NB, the left side by trsm_left_rows (in the first
-// trsm_scratch elements of `work`), the right side by trsm_right_loops. Larger, LAPACK's recursive shape: split the
+// trsm_scratch elements of `work`), the right side by trsm_right_cols. Larger, LAPACK's recursive shape: split the
 // triangle in two, solve the half op(A) makes independent of the other, update the other by one
 // gemm (B_s = alpha B_s - op(A)_off X_f), and solve it with alpha 1 -- so a large solve's flops are
 // gemm's. The off-diagonal block is A12 for an upper A and A21 for a lower one, transposed with
@@ -2060,7 +2047,7 @@ function<T> trsm_cm(bool left, bool upper, bool trans, bool unit, i64 m, i64 n, 
         if (left) {
             trsm_left_rows(upper, trans, unit, m, n, alpha, a, lda, b, ldb, work);
         } else {
-            trsm_right_loops(upper, trans, unit, m, n, alpha, a, lda, b, ldb);
+            trsm_right_cols(upper, trans, unit, m, n, alpha, a, lda, b, ldb);
         }
         return BlasResult::ok(0);
     }
