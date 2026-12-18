@@ -5554,6 +5554,25 @@ void BeladyRun::hoistFreeConstants() {
             // costs a store at its def and a reload on each exit edge that wants it -- about
             // one per ENTRY of L -- where the constant costs one instruction per execution of
             // its block. So it pays when that block runs well more often than L is entered.
+            // Except a value a phi past one of L's exits takes from L: the phi pass ran earlier
+            // and kept that phi resident because the value was resident at L's exit, and
+            // displacing it now would leave the phi's operand nowhere.
+            auto feedsExitPhi = [&](VReg t) {
+                for (CFGBlock* LB : L->blocks) {
+                    if (!LB->reachable) continue;
+                    for (CFGBlock* S : LB->successors) {
+                        if (!S || !S->reachable || !S->irBlock || L->contains(S)) continue;
+                        for (size_t j = 0; j < S->predecessors.size(); ++j) {
+                            if (S->predecessors[j] != LB) continue;
+                            for (const Instruction& I : S->irBlock->instructions) {
+                                if (I.op != OpRegistry::PHI) break;
+                                if (j < I.callArgs.size() && I.callArgs[j] == t) return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            };
             std::vector<VReg> transit;
             {
                 std::unordered_set<VReg> rdefs, ruses;
@@ -5564,6 +5583,11 @@ void BeladyRun::hoistFreeConstants() {
                 for (VReg t : Wentry[L->header->id].gpr) {
                     if (rdefs.count(t) || ruses.count(t) || headerPhis.count(t)) continue;
                     if (unspillable.count(t) || isForced(t)) continue;
+                    if (feedsExitPhi(t)) {
+                        CFG_DEBUG_PRINT("BeladySpill", "  const-hoist keep v%d resident in %s: a phi past an exit takes it\n",
+                                        static_cast<int>(t.num()), blockId(L->header).c_str());
+                        continue;
+                    }
                     bool throughout = true;
                     for (CFGBlock* LB : L->blocks) {
                         if (!LB->reachable) continue;

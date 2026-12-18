@@ -1350,3 +1350,79 @@ TEST_CASE("BeladySpill: doubles live across a pair-return call are budgeted four
     REQUIRE(result.has_value());
     CHECK(result.value() == 7);
 }
+
+// The constant hoist runs after the phi pass, and may displace a value resident across a
+// loop to seat the constant. Here the inlined diff's sample count is precomputed ahead of
+// its unswitched loop and carried to the merge after it, where a phi takes it from the
+// loop's exit; the phi pass kept that phi resident because the count was resident there.
+// Displacing the count left the phi reading nothing ("is neither resident nor reloaded",
+// -O2): a value a phi past the loop's exit takes is not displaced.
+TEST_CASE("BeladySpill: the constant hoist keeps a value an exit phi takes resident",
+          "[belady][spill][regalloc][exec][regression]") {
+    auto result = Runtime().run(R"(
+        import string;
+        import math;
+
+        const i64 N = 4000;
+        const i64 STRIDE = 96;
+
+        function diff(const double* a, const double* b, const i64 nChan, double* maxOut,
+                      double* rmsOut) -> void {
+            double mx = 0;
+            double s = 0;
+            i64 n = 0;
+            for 0..N : k {
+                const i64 base = k * STRIDE;
+                for 0..nChan : c {
+                    const double d = b[base + c] - a[base + c];
+                    const double ad = fabs(d);
+                    if (ad > mx) { mx = ad; }
+                    s += d * d;
+                    n += 1;
+                }
+            }
+            *maxOut = mx;
+            *rmsOut = sqrt(s / double(n));
+        }
+
+        #noinline function pick(i64 i) -> i64 { return i % 3; }
+
+        function main() -> int {
+            const i64 recN = N * STRIDE;
+            double* bufA = alloc(sizeof<double>() * size_t(recN));
+            double* bufB = alloc(sizeof<double>() * size_t(recN));
+            double* bufC = alloc(sizeof<double>() * size_t(recN));
+            for 0..recN : i { bufA[i] = 0; bufB[i] = 0; bufC[i] = 0; }
+            bufB[5] = 2.0;
+            bufC[7] = 3.0;
+            string recAll;
+            int bad = 0;
+            for 0..12 : pi {
+                const u64 seed = u64(557000557) + u64(pi);
+                const i64 cfg = pick(i64(pi));
+                string path;
+                path << "seed_" << to_string(seed) << ".xml";
+                const i64 nChan = 50 + cfg;
+                double maxBA = 0;
+                double rmsBA = 0;
+                double maxCA = 0;
+                double rmsCA = 0;
+                double maxCB = 0;
+                double rmsCB = 0;
+                diff(bufA, bufB, nChan, &maxBA, &rmsBA);
+                diff(bufA, bufC, nChan, &maxCA, &rmsCA);
+                diff(bufB, bufC, nChan, &maxCB, &rmsCB);
+                if (maxBA != 2.0 || maxCA != 3.0 || maxCB != 3.0) { bad += 1; }
+                recAll << to_string(maxBA) << " " << to_string(rmsBA) << " "
+                       << to_string(maxCA) << " " << to_string(rmsCA) << " "
+                       << to_string(maxCB) << " " << to_string(rmsCB) << "\n";
+            }
+            free(bufA);
+            free(bufB);
+            free(bufC);
+            return bad + (len(recAll) > 0 ? 0 : 100);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
+}
