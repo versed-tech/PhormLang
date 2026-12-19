@@ -3504,6 +3504,11 @@ static size_t cseNullaryImmDefs(CFG& cfg) {
                 if (it != rename.end()) slot = it->second;
             });
 
+            // A call ends the reuse: materializing the address again after it costs one
+            // instruction, holding it across costs a callee-saved register (the frame-slot
+            // LEAs follow the same rule, AvailableExprsAnalysis::exprsKilledByCall).
+            if (isCallOp(I.op)) { firstDef.clear(); continue; }
+
             // Then consider I as a CSE candidate. PHIs live at the block head
             // before any GLOBAL_ADDR could appear, so `rename` is empty when
             // they're visited — PHI callArgs are never rewritten by this pass.

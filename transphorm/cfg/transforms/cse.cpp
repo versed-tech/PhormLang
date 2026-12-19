@@ -337,6 +337,9 @@ struct CseRun {
     // def per vreg -- CSE also runs before SSA construction.
     std::vector<std::unordered_map<VReg, int>> lastDefInBlock =
         std::vector<std::unordered_map<VReg, int>>(cfg.numBlocks());
+    // Per block: the index of its last call (-1 for none), the only instruction there that can
+    // kill an expression in exprsKilledByCall.
+    std::vector<int> lastCallInBlock = std::vector<int>(cfg.numBlocks(), -1);
 
     void indexDefs() {
         for (auto& blk : cfg.blocks) {
@@ -346,6 +349,7 @@ struct CseRun {
             killedAnywhere |= blockKill[blk->id];
             int idx = 0;
             for (const Instruction& in : blk->irBlock->instructions) {
+                if (isCallOp(in.op)) lastCallInBlock[blk->id] = idx;
                 VReg d = InstrAccess::getDef(in);
                 if (d != NO_REG) {
                     lastDefInBlock[blk->id][d] = idx;
@@ -407,6 +411,10 @@ struct CseRun {
             auto it = lastDef.find(v);
             if (it != lastDef.end() && it->second > cand) cand = it->second;
         }
+        // A call kills the exprsKilledByCall set; the block's last call is the only one that can.
+        if (lastCallInBlock[blk->id] > cand && aea.killsExpr(
+                blk->irBlock->instructions[static_cast<size_t>(lastCallInBlock[blk->id])], exprId))
+            cand = lastCallInBlock[blk->id];
         if (cand <= fromIdx) return false;
         return aea.killsExpr(blk->irBlock->instructions[cand], exprId);
     }
@@ -934,6 +942,14 @@ struct CseRun {
             // before the use -- so it is defence in depth, not a second authority.
             if (instr.op == Op::ASM_BLOCK)
                 InstrAccess::asmWrittenRegs(instr, *cfg.function).forEach([&](VReg r) { killRecordsFor(r); });
+            // A call ends the frame-slot addresses' reuse (exprsKilledByCall): recomputing one
+            // after the call is one `lea`, holding it across costs a callee-saved register.
+            if (isCallOp(instr.op)) {
+                for (uint32_t exprId : aea.exprsKilledByCall()) {
+                    const bool wasLocal = localExprToReg.erase(exprId) != 0;
+                    if (killGlobal || wasLocal) exprToReg.erase(exprId);
+                }
+            }
         }
     }
 };
