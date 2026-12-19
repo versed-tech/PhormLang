@@ -660,7 +660,7 @@ Flag kBbSpineRotate        {"bb-spine-rotate",        FlagTier::Internal, CacheI
 // Scored on hot-weighted taken-branch cost, applied only on a strict improvement.
 // Default OFF; =1 enables.
 Flag kBbLatchBeforeHeader  {"bb-latch-before-header", FlagTier::Internal, CacheImpact::ModuleOutput, false, "block-layout: for a multi-latch loop, move the run ending at one latch to sit immediately before the header, so that path re-enters by fall-through"};
-Flag kLoopMergeLatches     {"loop-merge-latches",     FlagTier::Internal, CacheImpact::ModuleOutput, false, "loop analysis: build one natural loop per HEADER carrying every back edge into it, instead of one loop per back edge. Default OFF; =1 enables."};
+Flag kLoopMergeLatches     {"loop-merge-latches",     FlagTier::Internal, CacheImpact::ModuleOutput, true,  "loop analysis: build one natural loop per HEADER carrying every back edge into it, instead of one loop per back edge (=0 restores the per-edge loops)"};
 // BranchProbabilityAnalysis (cfg/analyses/branch_probability.cpp)
 // per-heuristic gates. bp-loop (above) is the Ball-Larus Loop Branch Heuristic;
 // these are the remaining ones. bp-scan-exit is the load-bearing rule: at a
