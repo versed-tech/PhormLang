@@ -155,6 +155,8 @@ enum class PassLevel : uint8_t {
     X(SsaLoopUnswitch,      "Ssa::LoopUnswitch",     SsaOpt,      false, Cfg   , O2)               \
     X(SsaLoopRotate,        "Ssa::LoopRotate",       SsaOpt,      false, Cfg   , ByConfig)         \
     /* At every level: a program's floating-point results must not depend on -O. */               \
+    /* FpRecurrenceMark only sets FLAG_FP_UNFUSED, which no analysis reads.          */               \
+    X(SsaFpRecurrenceMark,  "Ssa::FpRecurrenceMark", SsaOpt,      false, Instrs, O0)               \
     X(SsaFpContract,        "Ssa::FpContract",       SsaOpt,      false, Instrs, O0)               \
     X(SsaFoldFpLoadIntoSse, "Ssa::FoldFpLoadIntoSse",SsaOpt,      false, Instrs, ByConfig)         \
     X(SsaFoldVecLoad,       "Ssa::FoldVecLoad",      SsaOpt,      false, Instrs, O1)               \
@@ -186,6 +188,10 @@ enum class PassLevel : uint8_t {
     X(SsaLatchIvSink,       "Ssa::LatchIvSink",      SsaOpt,      true , Instrs, O2)               \
     X(SsaZextNonNeg,        "Ssa::ZextNonNeg",       SsaOpt,      false, Instrs, O1)               \
     X(SsaNarrowZextMask,    "Ssa::NarrowZextMask",   SsaOpt,      false, Instrs, O1)               \
+    /* After every optimization, before CallSplits: a large constant MEM_COPY as the      */        \
+    /* memcpy call it is emitted as (libcall_simplify.h). Mandatory: lower_mem_copy has   */        \
+    /* no expansion for that tier.                                                        */        \
+    X(SsaLargeCopyCalls,    "Ssa::LargeCopyCalls",   SsaOpt,      false, Instrs, O0)               \
     X(SsaNarrowWideLoads,   "Ssa::NarrowWideLoads",  SsaOpt,      false, Instrs, O1)               \
     /* A constant whose only uses are stores, stored as an immediate: after every pass     */        \
     /* that matches a store by its value register or reads a constant from its MOV_RI.     */        \

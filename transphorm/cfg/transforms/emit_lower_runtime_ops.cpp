@@ -817,12 +817,13 @@ void lower_mem_copy(LowerCtx& ctx) {
     }
     case CopyTier::Ymm: break;                    // handled above (early return)
     case CopyTier::Memcpy:
-        // emitInlineCopy emits a memcpy CALL for this tier, never a MEM_COPY, so
-        // a Memcpy-sized MEM_COPY reaching here means the tier boundaries drifted
-        // between IRGen and now (e.g. a flag re-read).
+        // A copy of this tier is a MEM_COPY through the optimizations and a memcpy
+        // CALL after them (largeCopiesToCalls: Ssa::LargeCopyCalls, or before the
+        // legacy path's CC lowering). One reaching here skipped that lowering, or
+        // the tier boundaries drifted since it ran (e.g. a flag re-read).
         throw std::runtime_error(
             "lower_mem_copy : MEM_COPY reached the Memcpy tier (size="
-            + std::to_string(n) + ") -- emitInlineCopy should have emitted a call");
+            + std::to_string(n) + ") -- largeCopiesToCalls should have made it a call");
     }
     ctx.replaceInstrWith(std::move(out));
 }

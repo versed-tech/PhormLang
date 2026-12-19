@@ -63,6 +63,29 @@ static std::string describe(const LoopVecReport& r) {
     return s;
 }
 
+// Function `fn`'s outer nest widens (`transposed`: transposing it) at the target's width -- at
+// 512 bits a zmm of elements of `elemBytes` -- and at 512 bits its scalar nest widens again at
+// half that, as the remainder; at 256 nothing is a remainder. With or without a range check:
+// a nest over three separate allocations needs none.
+static void checkOuterNestWidths(const std::vector<LoopVecReport>& reports, const char* fn, int elemBytes,
+                                 bool transposed) {
+    bool full = false, remainder = false;
+    for (const LoopVecReport& r : reports) {
+        if (r.function.rfind(fn, 0) != 0 || r.verdict == LoopVecVerdict::Decline ||
+            !anyContains(r.notes, "outer loop over"))
+            continue;
+        if (transposed && !anyContains(r.notes, "transposed")) continue;
+        const bool rem = anyContains(r.notes, "the remainder of a zmm nest");
+        INFO(describe(r));
+        CHECK(r.vf == (rem ? targetLanes(elemBytes) / 2 : targetLanes(elemBytes)));
+        if (rem) remainder = true;
+        else full = true;
+    }
+    INFO("function " << fn);
+    CHECK(full);
+    CHECK(remainder == runsAtVectorBits(512));
+}
+
 // A differential program's data helpers: fill a buffer from a seed, and fold one into a hash.
 // The label of the first loop block (a `.body` or `.header` label) in one function's listing
 // that executes a VZEROUPPER, or empty when none does.
@@ -167,6 +190,14 @@ static std::vector<LoopVecReport> tracedVecRun(const std::string& src,
     return reports;
 }
 
+// The reports of function `fn`'s loops (every one, unlike reportFor).
+static std::vector<LoopVecReport> reportsOf(const std::vector<LoopVecReport>& reports, const char* fn) {
+    std::vector<LoopVecReport> found;
+    for (const LoopVecReport& r : reports)
+        if (r.function.rfind(fn, 0) == 0) found.push_back(r);
+    return found;
+}
+
 // Runs `src` (traced) and requires it to return `scalarResult`, what its scalar loops compute.
 // A [vec-differential] case runs in every leg, vectorized, and in the loop-vectorize-off leg,
 // scalar: both halves against the one value, each in its own process, as the gate compares any
@@ -202,10 +233,14 @@ std::string widenedAsm(const std::string& src, const char* fn) {
 // A packed multiply, add or subtract takes its loaded operand as a memory source, as the scalar
 // ops and the FMAs already do: `vmulpd ymm, ymm, [mem]`, one fused uop where `vmovupd` + `vmulpd`
 // are two. A subtract folds only its subtrahend. A separate load for every vector puts
-// blas.scal 12-17% behind OpenBLAS's dscal / sscal in L2.
+// blas.scal 12-17% behind OpenBLAS's dscal / sscal in L2. An abs's AND (blas.asum) reads its
+// load as `vpand`'s memory operand, whatever move loaded it.
 static const char* const kVecLoadOperandSrc = R"(
     import memory;
+    import math;
     #noinline function scale(double* x, double a, int n) -> void { for 0..n : i { x[i] *= a; } }
+    #noinline function absd(double* z, const double* x, int n) -> void { for 0..n : i { z[i] = fabs(x[i]); } }
+    #noinline function absf(float* z, const float* x, int n) -> void { for 0..n : i { z[i] = fabs(x[i]); } }
     #noinline function diff(double* z, const double* x, const double* y, int n) -> void {
         for 0..n : i { z[i] = x[i] - y[i]; }
     }
@@ -243,6 +278,12 @@ static const char* const kVecLoadOperandSrc = R"(
             if (zf[i] != float(4 * i)) { ++bad; }
             if (wf[i] != float(2 * i)) { ++bad; }
             if (xf[i] != float(i) * 0.5f) { ++bad; }
+        }
+        absd(y, z, n);
+        absf(yf, wf, n);
+        for 0..n : i {
+            if (y[i] != double(2 * i) - double(i) * 0.5) { ++bad; }
+            if (yf[i] != float(2 * i)) { ++bad; }
         }
         free(x); free(y); free(z); free(xf); free(yf); free(zf); free(wf);
         return bad;
@@ -286,6 +327,13 @@ void loadOperandAt(const std::string& reg) {
     INFO(difff);
     CHECK(n(difff, "vsubps") > 0);
     CHECK(n(difff, "vmovups") == n(difff, "vsubps"));
+    for (const char* fn : {"absd@", "absf@"}) {
+        const std::string abs = vecLoopLines(fn, reg);
+        INFO(abs);
+        CHECK(countOf(abs, "vpand") > 0);
+        CHECK(countOf(abs, "vandp") == 0);
+        CHECK(n(abs, "vmovupd") + n(abs, "vmovups") == 0);   // every load folded
+    }
 }
 
 TEST_CASE("LoopVec: a packed multiply, add or subtract reads its loaded operand from memory", "[vec][loopvec][exec]") {
@@ -295,6 +343,76 @@ TEST_CASE("LoopVec: a packed multiply, add or subtract reads its loaded operand 
 TEST_CASE("LoopVec: a packed multiply, add or subtract reads its loaded operand from memory (512)",
           "[vec][loopvec][exec][zmm]") {
     if (runsAtVectorBits(512)) loadOperandAt("zmm");
+}
+
+// A reduction's partial sums, a 512-byte buffer, passed by value to an inlined tree after the
+// loop: blas's reduce_wide at 512 bits. The copy is above the inline copy tiers, and while it
+// was a memcpy CALL in the IR the buffer counted as escaped (a call took its address), so the
+// sums loop stayed in memory -- a load, add and store per vector -- behind an overlap check
+// against x. As a MEM_COPY until after the optimizations, the buffer promotes: the sums loop
+// is left to full unrolling, with no overlap check at any width, and at 512 bits the outer
+// loop keeps its sums in zmm registers.
+TEST_CASE("LoopVec: a sums buffer copied by value after its loop stays in registers", "[vec][loopvec][sra][exec]") {
+    const std::string src = R"(
+        import memory;
+        #inline function<size_t N> tree(double<N> s) -> double {
+            double t = 0.0;
+            for 0..N : k { t += s[k]; }
+            return t;
+        }
+        #noinline function wide(i64 n, const double* x) -> double {
+            double<64> s;
+            const i64 lanes = 64;
+            const i64 m = n - n % lanes;
+            i64 i = 0;
+            while (i < m) {
+                for 0..lanes : k { s[k] += x[i + k]; }
+                i += lanes;
+            }
+            double sum = tree(s);
+            for i..n : j { sum += x[j]; }
+            return sum;
+        }
+        function main() -> int {
+            double* x = alloc(8 * 1000);
+            int bad = 0;
+            for 0..1000 : k { x[k] = double(k % 9); }
+            for 0..1000 : n {
+                double ref = 0.0;
+                for 0..n : k { ref += x[k]; }
+                if (wide(n, x) != ref) { ++bad; }
+            }
+            free(x);
+            return bad;
+        }
+    )";
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (!vecVerdictsApply()) return;
+    const std::vector<LoopVecReport> wide = reportsOf(reports, "wide@");
+    REQUIRE(!wide.empty());
+    for (const LoopVecReport& r : wide) {
+        INFO(describe(r));
+        CHECK(r.checks.empty());   // the buffer is no pointer's: nothing to check it against
+    }
+    const std::string fnAsm = functionAsm(asmOfZeroExit(src), "wide@");
+    const std::string loop = innermostLoopLines(fnAsm);
+    INFO(loop);
+    if (runsAtVectorBits(512)) CHECK(countOf(loop, "vaddpd zmm") == 8);
+    // No LANE spilled anywhere, at any width: the exit's in-order sum reads each lane as it is
+    // extracted, just before its add (slp-sink-extracts), so the vectors and the sum are all that
+    // is live. Extracted all at the exit's top, past SRA's copies, 64 lanes were live at once
+    // and 48 to 52 spilled.
+    {
+        INFO(fnAsm);
+        CHECK(countOf(fnAsm, "vmovsd [rsp") == 0);
+    }
+    // No sums stored in the loop, at any width. Below 512 the exit's in-order sum over 64 lanes
+    // needs more registers than are free, and two accumulators are spilled at the exit: their
+    // stores belong on the exit edge, once, not after their def in the loop, every pass
+    // (SpilledPhiLower sank an exit phi's edge store into the loop).
+    CHECK(countOf(loop, "vmovupd [") + countOf(loop, "vmovdqu [") + countOf(loop, "vmovapd [") == 0);
 }
 
 TEST_CASE("LoopVec: vectorized loops compute what the scalar loops do", "[vec][loopvec][vec-differential]") {
@@ -864,13 +982,8 @@ TEST_CASE("LoopVec M4: an outer loop widened across its IV computes what the sca
     // naive / naivef: LoopVersion's fast copy of the j loop widens (its original copy, the
     // fallback when the no-wrap check fails, may not). naivei is called once and expands into
     // naiveconst, which has no out-of-line copy of it left: its loop widens THERE.
-    for (const char* fn : {"naive@", "naiveconst@", "naivef@"}) {
-        bool widened = false;
-        for (const LoopVecReport& r : reports)
-            if (r.function.rfind(fn, 0) == 0 && r.verdict == LoopVecVerdict::WidenWithCheck) widened = true;
-        INFO("function " << fn);
-        CHECK(widened);
-    }
+    for (const char* fn : {"naive@", "naiveconst@", "naivef@"})
+        checkOuterNestWidths(reports, fn, std::string(fn) == "naivef@" ? 4 : 8, false);
     // tri: nothing widens. Its j loop may not even be an outer candidate -- LoopVersion
     // copies the inner loop, and a loop with two inner loops is not one the outer-loop widening takes.
     for (const LoopVecReport& r : reports) {
@@ -1078,13 +1191,9 @@ TEST_CASE("LoopVec M6: a transposing nest widens its outer loop and computes wha
     const std::vector<LoopVecReport> reports = requireScalarResult(kVecTransposeSrc, 519053871);
     if (!vecVerdictsApply()) return;
     for (const char* fn : {"tr_in@", "tr_out@", "tr_scale@", "tr_in_d@", "tr_out_d@", "tr_while@", "tr_square@"}) {
-        bool transposed = false;
-        for (const LoopVecReport& r : reports)
-            if (r.function.rfind(fn, 0) == 0 && r.verdict == LoopVecVerdict::WidenWithCheck &&
-                anyContains(r.notes, "transposed"))
-                transposed = true;
-        INFO("function " << fn);
-        CHECK(transposed);
+        const bool f32 = std::string(fn).rfind("_d@") == std::string::npos && std::string(fn) != "tr_while@" &&
+                         std::string(fn) != "tr_square@";
+        checkOuterNestWidths(reports, fn, f32 ? 4 : 8, true);
     }
 }
 
@@ -1500,6 +1609,69 @@ TEST_CASE("LoopVec: a hand-unrolled body of 64 bytes is a zmm a group at 512 bit
     }
 }
 
+// A hand-unrolled 32-byte body with an induction beside the IV: at 512 bits two groups a zmm,
+// and the scalar loop resumes `j` at the iterations the vector loop ran -- vtrip over the
+// group, not vtrip (the IV moves four a pass). Every trip that is a multiple of four to 196:
+// those of an odd group count leave one group to the scalar loop. `inbody` reads j in its
+// lanes (not widened at either width) and checks the same values.
+static const char* const kVecGroupedInductionSrc = R"(
+#noinline function grpind(double* y, const double* x, i64 n) -> i64 {
+    i64 j = 7;
+    i64 i = 0;
+    while (i < n) {
+        y[i] = x[i] * 2.0; y[i + 1] = x[i + 1] * 2.0; y[i + 2] = x[i + 2] * 2.0; y[i + 3] = x[i + 3] * 2.0;
+        j += 3;
+        i += 4;
+    }
+    return j;
+}
+#noinline function inbody(i64* y, const i64* x, i64 n) -> i64 {
+    i64 j = 7;
+    i64 i = 0;
+    while (i < n) {
+        y[i] = x[i] + j; y[i + 1] = x[i + 1] + j; y[i + 2] = x[i + 2] + j; y[i + 3] = x[i + 3] + j;
+        j += 3;
+        i += 4;
+    }
+    return j;
+}
+function main() -> int {
+    double<200> x; double<200> y; i64<200> a; i64<200> b;
+    for 0..200 : k { x[k] = k % 9; a[k] = k * 5 - 300; }
+    int bad = 0;
+    i64 n = 0;
+    while (n <= 196) {
+        for 0..200 : k { y[k] = -1.0; b[k] = -1; }
+        if (grpind(&y[0], &x[0], n) != 7 + 3 * (n / 4)) { bad += 1; }
+        for 0..200 : k { if (y[k] != (k < n ? 2.0 * x[k] : -1.0)) { bad += 1; } }
+        if (inbody(&b[0], &a[0], n) != 7 + 3 * (n / 4)) { bad += 1; }
+        for 0..200 : k { if (b[k] != (k < n ? a[k] + 7 + 3 * (i64(k) / 4) : -1)) { bad += 1; } }
+        n += 4;
+    }
+    return bad;
+}
+)";
+
+TEST_CASE("LoopVec: a hand-unrolled 32-byte body with an induction is two groups a zmm", "[vec][loopvec][zmm]") {
+    if (runsAtVectorBits(512))
+        checkLoopVecNotes(kVecGroupedInductionSrc, {"grpind@"}, {}, {{"grpind@", "512 bits: two groups of 4 a vector"}});
+    else
+        checkLoopVecVerdicts(kVecGroupedInductionSrc, {"grpind@"}, {});
+    if (!vecVerdictsApply()) return;
+    std::optional<int64_t> r;
+    const std::vector<LoopVecReport> reports = tracedVecRun(kVecGroupedInductionSrc, r);
+    for (const LoopVecReport& rep : reportsOf(reports, "grpind@")) {
+        INFO(describe(rep));
+        CHECK(rep.vf == targetLanes(8));
+    }
+    const std::vector<LoopVecReport> in = reportsOf(reports, "inbody@");
+    CHECK(!in.empty());
+    for (const LoopVecReport& rep : in) {   // j read in the lanes: kept scalar at either width
+        INFO(describe(rep));
+        CHECK(rep.verdict == LoopVecVerdict::Decline);
+    }
+}
+
 // A loop of a constant trip under the vector width runs no vector iteration, so widening it adds
 // only the preheader, the overlap check and a vector body that never executes, in front of the
 // scalar loop that does the work. `block` is the shape a generic over a block operator gives a
@@ -1615,7 +1787,7 @@ TEST_CASE("LoopVec: a constant-trip loop keeps no guard, trip test or scalar rem
         const std::string body = functionAsm(dump, fn);
         INFO(body);
         REQUIRE(!body.empty());
-        CHECK(countOf(body, " -> ") == 1);          // the vector loop's back edge
+        CHECK(countOf(body, " -> ") == 0);          // the vector loop's constant trip, fully unrolled
         CHECK(countOf(body, "  movzx ") == 0);      // no scalar byte loop
         CHECK(countOf(body, "  push ") == countOf(body, "  push rbp"));   // a frame's, no other
     }
@@ -3537,6 +3709,16 @@ TEST_CASE("LoopVec: Box-Muller's pairs widen -- integer bit lanes in a group, st
     // (halfpair, its doubles a group too) and in element order (halfpair2, unit-stride doubles).
     checkLoopVecNotes(kVecBoxMullerSrc, {"ipairs@", "bm@", "chunked@", "bmf@", "halfpair@", "halfpair2@"}, {},
                       {{"chunked@", "a strip-mined trip of at most 256"}});
+    // The float pair store at the target's width: at 512 bits eight lanes, the pairs one zmm
+    // (two ymm unpacks, a block shuffle), not AVX2's four.
+    if (!vecVerdictsApply()) return;
+    std::optional<int64_t> r;
+    const std::vector<LoopVecReport> reports = tracedVecRun(kVecBoxMullerSrc, r);
+    for (const char* f : {"bmf@", "halfpair@", "halfpair2@"})
+        for (const LoopVecReport& rep : reportsOf(reports, f)) {
+            INFO(describe(rep));
+            CHECK(rep.vf == targetLanes(8));
+        }
 }
 
 // rng's lane fills: xoshiro256** stepped over eight lane states in a local struct. rot64 / rot32:
@@ -4247,6 +4429,15 @@ TEST_CASE("LoopVec: flat maps widen at 512 bits", "[vec][loopvec][zmm]") {
 TEST_CASE("LoopVec: groups of three load and store as interleave groups", "[vec][loopvec]") {
     checkLoopVecVerdicts(kVecInterleave3Src, {"scale3@", "rot3@", "fold3@", "mix32@", "scale3f@", "rot3i@", "rgb@"},
                          {});
+    // At 512 bits a group of three is three zmm, each split or merged by two VPERMT2s.
+    if (!runsAtVectorBits(512) || g_testOptLevel != OptLevel::O2) return;
+    const std::string dump = asmOfZeroExit(kVecInterleave3Src);
+    for (const char* fn : {"rot3@", "rot3i@", "fold3@", "rgb@"}) {
+        const std::string loop = innermostLoopLines(functionAsm(dump, fn));
+        INFO(fn << "\n" << loop);
+        CHECK(countOf(loop, "vpermt2") >= 6);
+        CHECK(countOf(loop, "ymm") == 0);
+    }
 }
 
 // Find-first loops spelled `while (i < n && cond)`: the latch is inverted (`Jcc exit ; jmp
@@ -5262,6 +5453,50 @@ static const char* kVecGatherSrc = R"(
 TEST_CASE("LoopVec: a load through an index array widens as a gather", "[vec][loopvec]") {
     // gstore's gather is checked clear of its store (VecPlan::GatherScan).
     checkLoopVecVerdicts(kVecGatherSrc, {"gsum@", "gneg@", "gstore@"}, {{"gcsr@", "a CSR row"}});
+}
+
+// A gather whose loop stores into the table it gathers from: the offset scan (GatherScan) finds
+// the overlap and the loop runs in order. At 512 bits the loop is a zmm (the scan stays 32 bytes
+// a step, its own loop over the gathered offsets). Against an in-order reference through a
+// #noinline read, every trip to 200 and stores starting below, inside and past the offsets.
+static const char* kVecGatherOverlapSrc = R"(
+    import std;
+    #noinline function at(int* a, int i) -> int { return a[i]; }
+    #noinline function gstore(int* a, int* idx, int* out, int n) -> void {
+        for 0..n : i { out[i] = a[idx[i]] + 1; }
+    }
+    function main() -> int {
+        int* a = alloc(4 * 1300); int* b = alloc(4 * 1300); int* idx = alloc(4 * 200);
+        for 0..200 : k { idx[k] = (int(k) * 613) % 1000; }
+        int<5> offs;
+        offs[0] = 0; offs[1] = 150; offs[2] = 400; offs[3] = 990; offs[4] = 1050;
+        int bad = 0;
+        for 0..201 : n {
+            for 0..5 : j {
+                const int o = offs[j];
+                for 0..1300 : k { a[k] = (int(k) * 7919) % 100001 - 50000; b[k] = a[k]; }
+                gstore(a, idx, a +@ o, int(n));
+                for 0..n : i { b[o + int(i)] = at(b, idx[i]) + 1; }
+                for 0..1300 : k { if (a[k] != b[k]) { bad += 1; } }
+            }
+        }
+        free(a); free(b); free(idx);
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a gather into its own table runs in order at the target width", "[vec][loopvec][exec]") {
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(kVecGatherOverlapSrc, result);
+    CHECK(*result == 0);
+    if (!vecVerdictsApply()) return;
+    const std::vector<LoopVecReport> g = reportsOf(reports, "gstore@");
+    REQUIRE(!g.empty());
+    for (const LoopVecReport& r : g) {
+        INFO(describe(r));
+        CHECK(r.verdict != LoopVecVerdict::Decline);
+        CHECK(r.vf == targetLanes(4));
+    }
 }
 
 // Gathers of the other widths through an i32 index the gather owns: f32 (VGATHERDPS, eight
@@ -7034,6 +7269,31 @@ static const std::string kSlpCarriedFns = std::string(kCdot4Fn) + R"(
         }
         return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
     }
+    // blas reduce's shape for floats: 32 partial sums, two zmm or four ymm, a fixed tree after.
+    #noinline function csumbuf32f(const float* x, i64 n) -> float {
+        float<32> s;
+        i64 i = 0;
+        while (i < n) {
+            for 0..i64(32) : j { s[j] += x[i + j]; }
+            i += 32;
+        }
+        float<8> t;
+        for 0..i64(8) : j { t[j] = (s[j] + s[j + 8]) + (s[j + 16] + s[j + 24]); }
+        return ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+    }
+    // Sixteen partial sums, one zmm, added in order after the loop: no tree to vectorize, so
+    // every lane is read out of the accumulator on its own.
+    #noinline function csumbuf16f(const float* x, i64 n) -> float {
+        float<16> s;
+        i64 i = 0;
+        while (i < n) {
+            for 0..i64(16) : j { s[j] += x[i + j]; }
+            i += 16;
+        }
+        float r = 0.0;
+        for 0..i64(16) : j { r += s[j]; }
+        return r;
+    }
     #noinline function csum4i(const i64* x, i64 n) -> i64 {
         i64 s0 = 0; i64 s1 = 0; i64 s2 = 0; i64 s3 = 0;
         i64 i = 0;
@@ -7089,6 +7349,16 @@ static const std::string kSlpCarriedFns = std::string(kCdot4Fn) + R"(
             i += 4;
         }
         return (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    }
+    // Eight widened lanes: one zmm (vcvtps2pd zmm, ymm) at 512 bits, two ymm at 256.
+    #noinline function cdsdot8buf(const float* x, const float* y, i64 n) -> double {
+        double<8> acc;
+        i64 i = 0;
+        while (i < n) {
+            for 0..i64(8) : j { acc[j] += double(x[i + j]) * double(y[i + j]); }
+            i += 8;
+        }
+        return ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
     }
     // Lane maxima initialized by a short loop over the buffer: the loop vectorizer leaves that
     // loop to full unrolling, so the buffer promotes and the maxima stay in a register.
@@ -7158,17 +7428,22 @@ static const std::string kSlpCarriedFns = std::string(kCdot4Fn) + R"(
     }
 )";
 
-// After the O2 pipeline, `slp-carried` set to `carried`: the packed accumulating ops in `fn` (a
-// packed add, or a packed FMA once FpContract fuses one) -- one a vector accumulator, a pass --
-// and the vector stores in its loop, which a register accumulator needs none of. The loop is
-// the block that is its own successor (these kernels' loops are one block); the prologue's
-// callee-saved XMM saves are vector stores too, and are not the accumulator's.
+// After the O2 pipeline, `slp-carried` set to `carried`: the vector accumulators in `fn` --
+// the registers its packed accumulating ops write (a packed add, or a packed FMA once
+// FpContract fuses one) -- and the vector stores in its loop, which a register accumulator
+// needs none of. Registers, not ops: an unrolled loop updates each accumulator once a copy,
+// and its remainder once more, in the one register. The loop is a block that is its own
+// successor (a rotated loop of these kernels is one block); the prologue's callee-saved XMM
+// saves are vector stores too, and are not the accumulator's.
 struct CarriedCounts {
     int packed = -1;
     int vectorStores = -1;
-    int loopMaxPacked = -1;   // VMAXPD / VMAXPS in the loop
+    int loopMaxPacked = -1;   // the registers VMAXPD / VMAXPS write in the loops
     int loopMaxScalar = -1;   // MAXSD / MAXSS in the loop
-    int loopVectorReads = -1; // packed loads in the loop, alone or an op's memory operand
+    int loopVectorReads = -1; // packed loads a pass of the body, alone or an op's memory operand
+    int widest = -1;          // the widest packed accumulating op's bytes
+    int extract128 = -1;      // VEXTRACTF32X4: a zmm's 128-bit lane out in one shuffle
+    int extract256 = -1;      // VEXTRACTF64X4
 };
 static CarriedCounts carriedCountsWith(const char* fn, const char* flag, const char* value) {
     CarriedCounts c;
@@ -7179,20 +7454,36 @@ static CarriedCounts carriedCountsWith(const char* fn, const char* flag, const c
         const FlagOverride f(flag, value);
         runPipeline(rt.callables, *cfg, optLevelToConfig(g_testOptLevel));
     }
+    std::vector<VReg> accumulators, maxima;
+    int loopAccumulates = 0;   // the accumulating ops in the loop blocks: one an accumulator, a pass
+    auto noteReg = [](std::vector<VReg>& regs, VReg r) {
+        if (std::find(regs.begin(), regs.end(), r) == regs.end()) regs.push_back(r);
+    };
     c.packed = 0;
     c.vectorStores = 0;
     c.loopMaxPacked = 0;
     c.loopMaxScalar = 0;
     c.loopVectorReads = 0;
+    c.widest = 0;
+    c.extract128 = 0;
+    c.extract256 = 0;
     for (const auto& b : cfg->blocks) {
         if (!b || !b->irBlock) continue;
         const bool loop = std::find(b->successors.begin(), b->successors.end(), b.get()) != b->successors.end();
         for (const Instruction& in : b->irBlock->instructions) {
             const std::string m = opToString(in.op);   // the op's name: VADDPD_RR, VFMADD231PD_RM_MEM
-            const bool fmaPacked = m.rfind("VFMADD", 0) == 0 &&
-                                   (m.find("PD_") != std::string::npos || m.find("PS_") != std::string::npos);
-            if (m.rfind("VADDP", 0) == 0 || m.rfind("VPADD", 0) == 0 || fmaPacked) ++c.packed;
-            if (loop && m.rfind("VMAXP", 0) == 0) ++c.loopMaxPacked;
+            // The pseudo (FMA_PD_RRR) until emission, an encoded VFMADD when a load folded into it.
+            const bool fmaPacked = in.op == Op::FMA_PD_RRR || in.op == Op::FMA_PS_RRR ||
+                                   (m.rfind("VFMADD", 0) == 0 &&
+                                    (m.find("PD_") != std::string::npos || m.find("PS_") != std::string::npos));
+            if (m.rfind("VADDP", 0) == 0 || m.rfind("VPADD", 0) == 0 || fmaPacked) {
+                c.widest = std::max(c.widest, static_cast<int>(in.size));
+                noteReg(accumulators, in.rd);
+                if (loop) ++loopAccumulates;
+            }
+            if (in.op == Op::VEXTRACTF32X4_RRI) ++c.extract128;
+            if (in.op == Op::VEXTRACTF64X4_RRI) ++c.extract256;
+            if (loop && m.rfind("VMAXP", 0) == 0) noteReg(maxima, in.rd);
             const bool packedName = m.find("PD_") != std::string::npos || m.find("PS_") != std::string::npos ||
                                     m.find("DQU_") != std::string::npos;
             if (loop && packedName && m.find("_RM") != std::string::npos) ++c.loopVectorReads;
@@ -7202,6 +7493,11 @@ static CarriedCounts carriedCountsWith(const char* fn, const char* flag, const c
                           m.rfind("MOVUP", 0) == 0 || m.rfind("MOVAP", 0) == 0)) ++c.vectorStores;
         }
     }
+    c.packed = static_cast<int>(accumulators.size());
+    c.loopMaxPacked = static_cast<int>(maxima.size());
+    // The passes of the body the loops hold, each accumulator updated once a pass (a peeled
+    // remainder, straight-line blocks, has accumulates but no loop reads).
+    if (loopAccumulates > 0) c.loopVectorReads = c.loopVectorReads * c.packed / loopAccumulates;
     return c;
 }
 static CarriedCounts slpCarriedCounts(const char* fn, const char* carried) {
@@ -7211,12 +7507,141 @@ static int slpPackedAccumulates(const char* fn, const char* carried) {
     return slpCarriedCounts(fn, carried).packed;
 }
 
+// csum4i unrolled and split (ParallelAcc): the remainder loop's sums start as phis of its
+// preheader, a join of the edge that skips the main loop (zeros) and the main loop's combined
+// lanes. They are one vector phi there, its edges' trees built before their blocks' branches:
+// the main loop's vector halved (an extract and an add) rather than its lanes moved to GPRs and
+// packed back. The exit's phis (zeros, the halved vector past the remainder, the remainder's
+// lanes) are one vector phi too, and the return's sum of its lanes one fold (an integer sum
+// reassociates exactly): one lane moved to a GPR in the whole function, the result. cxor4 has
+// 4-byte lanes and a 16-byte remainder, csum8d eight i32 lanes. The values every n, every width:
+// the zero tree once sat after a branch, and CSE took it for the main loop's own zeros on the
+// other path (256 bits returned garbage).
+TEST_CASE("SLP: a remainder loop's sums start from the main loop's vector", "[vec][loopvec][slp][exec]") {
+    const std::string src = std::string("import std;\n") + kSlpCarriedFns + R"(
+        #noinline function cxor4(const i32* x, i64 n) -> i32 {
+            i32 a0 = 0; i32 a1 = 0; i32 a2 = 0; i32 a3 = 0;
+            i64 i = 0;
+            while (i < n) {
+                a0 ^= x[i]; a1 ^= x[i + 1]; a2 ^= x[i + 2]; a3 ^= x[i + 3];
+                i += 4;
+            }
+            return (a0 ^ a1) ^ (a2 ^ a3);
+        }
+        #noinline function csum8d(const i32* x, i64 n) -> i32 {
+            i32 a0 = 0; i32 a1 = 0; i32 a2 = 0; i32 a3 = 0; i32 a4 = 0; i32 a5 = 0; i32 a6 = 0; i32 a7 = 0;
+            i64 i = 0;
+            while (i < n) {
+                a0 += x[i]; a1 += x[i + 1]; a2 += x[i + 2]; a3 += x[i + 3];
+                a4 += x[i + 4]; a5 += x[i + 5]; a6 += x[i + 6]; a7 += x[i + 7];
+                i += 8;
+            }
+            return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+        }
+        function main() -> int {
+            i64* w = alloc(8 * 400);
+            i32* d = alloc(4 * 400);
+            for 0..400 : k {
+                w[k] = i64(k) * 7 - 300;
+                d[k] = i32(k * 7919 % 1000) - 400;
+            }
+            int bad = 0;
+            for 0..51 : q {
+                const i64 n = i64(q) * 4;
+                i64 iw = 0;
+                i32 ix = 0;
+                for 0..n : i {
+                    iw += w[i];
+                    ix ^= d[i];
+                }
+                if (csum4i(w, n) != iw) { bad += 1; }
+                if (cxor4(d, n) != ix) { bad += 1; }
+                const i64 m = n * 2;
+                i32 is = 0;
+                for 0..m : i { is += d[i]; }
+                if (csum8d(d, m) != is) { bad += 1; }
+            }
+            free(w);
+            free(d);
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (!vecVerdictsApply()) return;
+    for (const char* name : {"csum4i@", "cxor4@", "csum8d@"}) {
+        const std::string fn = functionAsm(dump, name);
+        INFO(name << "\n" << fn);
+        CHECK(countOf(fn, "vmovq xmm") + countOf(fn, "vmovd xmm") == 0);   // no GPR into a vector
+        CHECK(countOf(fn, "vinsertf128") == 0);
+        CHECK(countOf(fn, "vmovq r") + countOf(fn, "vmovd e") + countOf(fn, "vmovd r") == 1);   // the result
+    }
+}
+
+// The library's 512-bit reduction shape: a `float<128>` of partial sums, promoted by SRA to
+// vectors before SLP runs, then a fixed tree over its lanes (blas's reduce_wide at 512 bits). The
+// tree's s[k] are SRA's lane extracts, which SLP records as its vectors' lanes, as LLVM's SLP
+// reads an extractelement: the tree folds as vector adds in the order written, one scalar add
+// left. Before, SLP knew only lanes it extracted itself, and the tree was 127 scalar adds with
+// 112 lanes spilled -- at every width (blas.sasum / blas.sdot, 2026-12-18).
+TEST_CASE("SLP: a promoted buffer's lanes are its vectors' lanes, so a tree over them folds packed",
+          "[vec][slp][sra][exec]") {
+    const std::string src = R"(
+        function tree(const float<128> s) -> float {
+            return ((((((s[0] + s[64]) + (s[32] + s[96])) + ((s[16] + s[80]) + (s[48] + s[112]))) + (((s[8] + s[72])
+                  + (s[40] + s[104])) + ((s[24] + s[88]) + (s[56] + s[120])))) + ((((s[4] + s[68]) + (s[36] + s[100]))
+                  + ((s[20] + s[84]) + (s[52] + s[116]))) + (((s[12] + s[76]) + (s[44] + s[108])) + ((s[28] + s[92])
+                  + (s[60] + s[124]))))) + (((((s[2] + s[66]) + (s[34] + s[98])) + ((s[18] + s[82]) + (s[50] + s[114])))
+                  + (((s[10] + s[74]) + (s[42] + s[106])) + ((s[26] + s[90]) + (s[58] + s[122])))) + ((((s[6] + s[70])
+                  + (s[38] + s[102])) + ((s[22] + s[86]) + (s[54] + s[118]))) + (((s[14] + s[78]) + (s[46] + s[110]))
+                  + ((s[30] + s[94]) + (s[62] + s[126])))))) + ((((((s[1] + s[65]) + (s[33] + s[97])) + ((s[17]
+                  + s[81]) + (s[49] + s[113]))) + (((s[9] + s[73]) + (s[41] + s[105])) + ((s[25] + s[89]) + (s[57]
+                  + s[121])))) + ((((s[5] + s[69]) + (s[37] + s[101])) + ((s[21] + s[85]) + (s[53] + s[117]))) + (((s[13]
+                  + s[77]) + (s[45] + s[109])) + ((s[29] + s[93]) + (s[61] + s[125]))))) + (((((s[3] + s[67]) + (s[35]
+                  + s[99])) + ((s[19] + s[83]) + (s[51] + s[115]))) + (((s[11] + s[75]) + (s[43] + s[107])) + ((s[27]
+                  + s[91]) + (s[59] + s[123])))) + ((((s[7] + s[71]) + (s[39] + s[103])) + ((s[23] + s[87]) + (s[55]
+                  + s[119]))) + (((s[15] + s[79]) + (s[47] + s[111])) + ((s[31] + s[95]) + (s[63] + s[127]))))));
+        }
+        #noinline function sdot128(const float* x, const float* y, i64 n) -> float {
+            float<128> s;
+            i64 i = 0;
+            while (i + 128 <= n) {
+                for 0..i64(128) : j { s[j] += x[i + j] * y[i + j]; }
+                i += 128;
+            }
+            return tree(s);
+        }
+        function main() -> int {
+            float* x = alloc(4 * 1024);
+            float* y = alloc(4 * 1024);
+            for 0..1024 : k {
+                x[k] = float(k % 7) - 3.0;
+                y[k] = float(k % 5) + 0.5;
+            }
+            float ref = 0.0;   // every partial sum an exact half-integer: any order gives these bits
+            for 0..1024 : k { ref += x[k] * y[k]; }
+            const float got = sdot128(x, y, 1024);
+            free(x);
+            free(y);
+            return got == ref ? 0 : 1;
+        }
+    )";
+    const std::string fn = functionAsm(asmOfZeroExit(src), "sdot128@");
+    if (!vecVerdictsApply()) return;
+    INFO(fn);
+    CHECK(countOf(fn, "vaddss") == 1);   // the last pair; every level above it packed
+    CHECK(countOf(fn, "vmovss [rsp") + countOf(fn, "vmovsd [rsp") == 0);   // no lane spilled
+}
+
 TEST_CASE("SLP: loop-carried accumulators become vector phis", "[vec][loopvec][slp]") {
     if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
     CHECK(slpPackedAccumulates("cdot4", "1") == 1);      // four f64 lanes, one ymm
-    CHECK(slpPackedAccumulates("cdot16", "1") == 4);     // sixteen, four ymm
+    CHECK(slpPackedAccumulates("cdot16", "1") == 16 / targetLanes(8));   // sixteen: four ymm, two zmm
     CHECK(slpPackedAccumulates("csum8f", "1") == 1);     // eight f32 lanes
-    CHECK(slpPackedAccumulates("csum4i", "1") == 1);     // four i64 lanes
+    // Four i64 lanes, one ymm at least. An integer sum reassociates, so once the loop unrolls
+    // ParallelAcc may split it for its latency: over two ymm, or eight lanes in one zmm.
+    const CarriedCounts sumi = slpCarriedCounts("csum4i", "1");
+    CHECK(sumi.packed >= 1);
+    CHECK(sumi.widest == 8 * targetLanes(8));   // the target's vector: a zmm at 512, ymm below
     // s1 is read outside its own sum, so no four-lane bundle holds it; s2 and s3 still pair
     // as one 128-bit accumulator.
     CHECK(slpPackedAccumulates("cdotpeek", "1") == 1);
@@ -7242,6 +7667,10 @@ TEST_CASE("SLP: loop-carried accumulators become vector phis", "[vec][loopvec][s
     // A lane load two nodes read (abs), and float lanes widened to double: one accumulator each.
     CHECK(slpPackedAccumulates("casumbuf", "1") == 1);
     CHECK(slpPackedAccumulates("cdsdotbuf", "1") == 1);
+    const CarriedCounts w8 = slpCarriedCounts("cdsdot8buf", "1");
+    CHECK(w8.packed == static_cast<int>(8 / targetLanes(8)));
+    CHECK(w8.widest == static_cast<int>(8 * targetLanes(8)));
+    CHECK(w8.vectorStores == 0);
     // A buffer initialized by a loop full unrolling flattens: the loop vectorizer leaves that
     // loop alone, so the maxima are one packed register in the loop; widened, the buffer's
     // address escaped into the alias check and the maxima ran scalar through memory.
@@ -7262,6 +7691,27 @@ TEST_CASE("SLP: loop-carried accumulators become vector phis", "[vec][loopvec][s
         INFO("function " << fn);
         CHECK(slpPackedAccumulates(fn, "0") == 0);
     }
+}
+
+// At 512 bits SLP builds zmm trees: a carried bundle of sixteen doubles or floats is one zmm
+// accumulator. Before, SLP's widths were ymm and xmm only, so blas's reductions (their 32 or 64
+// partial sums) ran in ymm on a 512-bit target while the loop vectorizer's maps ran in zmm.
+TEST_CASE("SLP: carried accumulators are zmm at 512 bits", "[vec][loopvec][slp][evex]") {
+    if (g_testOptLevel != OptLevel::O2 || !runsAtVectorBits(512)) return;
+    const CarriedCounts d16 = slpCarriedCounts("cdot16", "1");
+    CHECK(d16.packed == 2);
+    CHECK(d16.widest == 64);
+    const CarriedCounts f32 = slpCarriedCounts("csumbuf32f", "1");
+    CHECK(f32.widest == 64);
+    CHECK(f32.vectorStores == 0);
+    // Eight floats are a ymm's worth: no zmm to fill.
+    CHECK(slpCarriedCounts("csum8f", "1").widest == 32);
+    // Each of sixteen lanes read out alone: a lane above the low 128 bits comes out of the zmm in
+    // one VEXTRACTF32X4, not a VEXTRACTF64X4 and then a VEXTRACTF128.
+    const CarriedCounts in16 = slpCarriedCounts("csumbuf16f", "1");
+    CHECK(in16.widest == 64);
+    CHECK(in16.extract128 >= 3);
+    CHECK(in16.extract256 == 0);
 }
 
 // Every lane is its own sum in its own order, so the result is the scalar loop's bit for bit:
@@ -7285,7 +7735,9 @@ void slpHalfBlockAt(int level) {
         CHECK(countOf(fn, "vinsertf128") == 0);   // no gather
         CHECK(countOpAt(level, fn, "vmovdqu [rsp", "vmovdqu64 [rsp") + countOf(fn, "vmovupd [rsp") +
               countOf(fn, "movsd [rsp") == 0);   // no spill
-        CHECK(countOf(fn, "vaddpd ymm") >= 7);   // the exit tree's whole-vector levels
+        // The exit tree's whole-vector levels: 32 sums in eight ymm or four zmm, one add fewer.
+        CHECK(countOf(fn, (std::string("vaddpd ") + targetVecReg()).c_str()) >=
+              static_cast<size_t>(32 / targetLanes(8) - 1));
     }
 }
 
@@ -7624,6 +8076,13 @@ TEST_CASE("SLP: loop-carried accumulators keep every lane's sum exactly", "[vec]
             for 1..n : i { if (x[i] > mxv) { mxv = x[i]; } }
             if (cmaxbuf(x, n) != mxv) { bad += 8192; }
             if (cdsdotbuf(f, f, n) != (ld[0] + ld[1]) + (ld[2] + ld[3])) { bad += 4096; }
+            double<8> l8;
+            for 0..i64(8) : k {
+                i64 i = k;
+                while (i < n) { l8[k] += double(f[i]) * double(f[i]); i += 8; }
+            }
+            const double r8 = ((l8[0] + l8[1]) + (l8[2] + l8[3])) + ((l8[4] + l8[5]) + (l8[6] + l8[7]));
+            if (cdsdot8buf(f, f, n) != r8) { bad += 524288; }
             // The zero-trip edge: the exit's vector phi takes the initial vector there.
             if (cdotbuf(x, y, 0) != 0.0 || cdot4(x, y, 0) != 0.0) { bad += 128; }
             if (cdotbuf(x, y, 4) != (x[0] * y[0] + x[1] * y[1]) + (x[2] * y[2] + x[3] * y[3])) { bad += 256; }
@@ -7644,6 +8103,27 @@ TEST_CASE("SLP: loop-carried accumulators keep every lane's sum exactly", "[vec]
             if (csum8f(f, n) != rf8) { bad += 4; }
             if (csumbuf8f(f, n) != rf8) { bad += 64; }
             if (csumbuf8f(f, 0) != 0.0 || csum8f(f, 0) != 0.0) { bad += 512; }
+            float<32> l32;
+            for 0..i64(32) : k {
+                float s = 0.0;
+                i64 i = k;
+                while (i < n) { s += f[i]; i += 32; }
+                l32[k] = s;
+            }
+            float<8> t32;
+            for 0..i64(8) : k { t32[k] = (l32[k] + l32[k + 8]) + (l32[k + 16] + l32[k + 24]); }
+            const float rf32 = ((t32[0] + t32[1]) + (t32[2] + t32[3])) + ((t32[4] + t32[5]) + (t32[6] + t32[7]));
+            if (csumbuf32f(f, n) != rf32) { bad += 131072; }
+            float<16> l16;
+            for 0..i64(16) : k {
+                float s = 0.0;
+                i64 i = k;
+                while (i < n) { s += f[i]; i += 16; }
+                l16[k] = s;
+            }
+            float rf16 = 0.0;
+            for 0..i64(16) : k { rf16 += l16[k]; }
+            if (csumbuf16f(f, n) != rf16) { bad += 262144; }
             i64 iw = 0;
             for 0..n : i { iw += w[i]; }
             if (csum4i(w, n) != iw) { bad += 8; }
@@ -7867,7 +8347,11 @@ TEST_CASE("LoopVec: blas's abs reductions keep VZEROUPPER out of their loops",
         const std::string body = functionAsm(dump, fn);
         INFO(fn << ":\n" << body);
         REQUIRE(!body.empty());
-        CHECK(body.find("vandpd ymm") != std::string::npos);   // abs is one op a vector
+        // abs is one op a vector: an AND, as `vpand` when it reads its load from memory.
+        size_t ands = 0;
+        for (const char* op : {"vandpd ymm", "vandpd zmm", "vpand ymm", "vpandq ymm", "vpandq zmm"})
+            ands += countOf(body, op);
+        CHECK(ands > 0);
         CHECK(vzeroupperLoopLabel(body).empty());
     }
 }
@@ -7981,9 +8465,9 @@ TEST_CASE("LICM: every FP lane of a frame buffer a loop updates is promoted",
 // lane for lane, become one vector op on it whatever their other operands are -- here loads of
 // `w`, which no store seeds. `wdiv`'s exit divides each lane by its weight before an in-order
 // sum: one `vdivpd` for four divides, each lane's quotient its scalar's, so the sum is bit for
-// bit the scalar order's. `wdot`'s products are NOT bundled: each has one reader, an add,
-// which fp-contract fuses with it, so the scalar form's multiplies cost nothing and a vector
-// multiply would round them twice.
+// bit the scalar order's. `wdot`'s products are bundled too: their readers are the adds of
+// the exit's sum, a loop as written, which FpContract leaves unfused (Ssa::FpRecurrenceMark),
+// so a vector multiply rounds each product as the scalar one does and the adds stay in order.
 TEST_CASE("SLP: ops over a carried vector's lanes and loads become one vector op", "[vec][slp][exec]") {
     const std::string kernel = R"(
         #noinline function KERNEL(i64 n, const double* x, const double* y, const double* w) -> double {
@@ -8041,7 +8525,11 @@ TEST_CASE("SLP: ops over a carried vector's lanes and loads become one vector op
     REQUIRE(!dot.empty());
     CHECK(countOf(div, "vdivpd ymm") == 1);
     CHECK(countOf(div, "vdivsd") == 0);
-    CHECK(countOf(dot, "vfmadd231sd") == 4);
+    // The loop's (once a copy, unrolled) and the exit's four products, none left scalar.
+    CHECK(countOf(dot, "vmulpd ymm") >= 2);
+    CHECK(countOf(dot, "vmulsd") == 0);
+    CHECK(countOf(dot, "vfmadd") == 0);
+    CHECK(countOf(dot, "vaddsd") == 4);
 }
 
 // Eight systems of a batched tridiagonal solve down both sweeps in fixed lanes, d, b and the
@@ -8162,8 +8650,11 @@ TEST_CASE("SLP: a fixed-width body's carried lanes, divides and select become ve
     REQUIRE(!w.empty());
     // The rows' loops are versioned on a check that e, d and b do not meet within a row; their
     // scalar fallbacks keep their divides.
-    CHECK(countOf(w, "vdivpd ymm") >= 6);   // two a sweep's row, and the last row's
-    CHECK(countOf(w, "blendv") >= 2);       // the failure flags, one a half
+    // Two ymm a sweep's row, and the last row's; a zmm does two ymm's lanes (a row loop is one
+    // zmm graph at 512 bits).
+    CHECK(countOf(w, "vdivpd ymm") + 2 * countOf(w, "vdivpd zmm") >= 6);
+    // The failure flags: a VBLENDV a ymm half, or at 512 bits one VBLENDMPD on a k mask.
+    CHECK(countOf(w, "blendv") + 2 * countOf(w, "vblendmpd zmm") >= 2);
 }
 
 // THE LANE REPACK (the lane-user seed's lanes-with-lanes case, under the same flag): a carried
@@ -8217,9 +8708,11 @@ static std::string laneRepackSource() {
 }
 
 // What the repack program returns at -O2, the repack on or off: the bits are the claim. SLP runs
-// only at -O2, so it is checked there (at -O0 the SSA pipeline fuses the program's scalar
-// multiply-adds, Ssa::FpContract, which the -O2 vector ops leave unfused: another value).
-static const int64_t kLaneRepackResultO2 = 383737124;
+// only at -O2, so it is checked there: on here, off in the gate's slp-lane-repack-off leg. The
+// scalar build (PHORM_LOOP_VECTORIZE=0 PHORM_SLP_VECTORIZE=0) returned the same when this value
+// last moved (2026-12-18, run by hand; no leg turns both off): which multiply-adds fuse is
+// decided on the loops as written (Ssa::FpRecurrenceMark), so packing them does not change it.
+static const int64_t kLaneRepackResultO2 = 898702851;
 
 TEST_CASE("SLP: with the lane repack off a carried reduction's values are the same (needs PHORM_SLP_LANE_REPACK=0)",
           "[.slp-lane-repack-off]") {
@@ -8424,7 +8917,8 @@ TEST_CASE("LoopVec: a table read at an index from the lanes' bits is a qword gat
     const std::string qgather = std::string("vgatherqpd ") + targetVecReg();   // with a k mask at 512
     CHECK(countOf(u, qgather.c_str()) >= 2);
     CHECK(countOf(d, "vgatherqpd") == 0);
-    CHECK(countOf(pr, "vgatherdpd ymm") >= 2);
+    // pair's gathers scan their offsets against y's store, at either width (a zmm at 512).
+    CHECK(countOf(pr, (std::string("vgatherdpd ") + targetVecReg()).c_str()) >= 2);
     // A gather merges into its destination, so it waits on the value the register held unless
     // that is zeroed first: every gather, VEX or EVEX (the k-masked forms at 512), follows a
     // vpxor of its own destination. Without it lut_u's two gathers into one register chain, each
@@ -8674,7 +9168,7 @@ TEST_CASE("LoopVec: a table bucket from a clamped float is a permute", "[vec][lo
 // A select's arm reading a global, `z > 0.5 ? z : G - z`. The read lies inside G and cannot
 // fault, so if-conversion runs the arm on both paths (ifconv-global-loads); the read is then in
 // the body, and the vector loop checks G's bytes against the stream it writes, G's address
-// re-emitted in the preheader (scev-remat-global-addr). Either missing keeps the loop scalar
+// re-emitted in the preheader (scev-remat-roots). Either missing keeps the loop scalar
 // (atan2's `below ? z : PIO2 - z`). Every lane against the scalar formula, trips 0..40.
 TEST_CASE("LoopVec: a select's arm reading a global widens", "[vec][loopvec][exec]") {
     const char* src = R"(
@@ -8701,6 +9195,99 @@ TEST_CASE("LoopVec: a select's arm reading a global widens", "[vec][loopvec][exe
         }
     )";
     widenedAsm(src, "glob_sel@");
+}
+
+// A program summing the squares of x into the local `float<128> s` 128 at a time, then s's lanes
+// in order: function `fn`, `top` beside it, `decls` after s and `body` in the step loop (k over
+// `lanes`, from `i`). Over x[i] = i % 5 for 512 elements, main returns 0 when the sum is 3061
+// (102 * 30 + 0 + 1).
+static std::string localSquaresSource(const char* fn, const char* top, const char* decls, const char* body) {
+    std::ostringstream src;
+    src << "import memory;\n" << top << "\n"
+        << "#noinline function " << fn << "(i64 n, const float* x) -> float {\n"
+        << "    float<128> s;\n"
+        << "    " << decls << "\n"
+        << "    const i64 lanes = 128;\n"
+        << "    i64 i = 0;\n"
+        << "    while (i + 128 <= n) {\n"
+        << body << "\n"
+        << "        i += 128;\n"
+        << "    }\n"
+        << "    float sum = 0.0f;\n"
+        << "    for 0..128 : k { sum += s[k]; }\n"
+        << "    return sum;\n"
+        << "}\n"
+        << "function main() -> int {\n"
+        << "    float<512> x;\n"
+        << "    for 0..512 : i { x[i] = float(i % 5); }\n"
+        << "    return " << fn << "(512, &x[0]) == 3061.0f ? 0 : 1;\n"
+        << "}\n";
+    return src.str();
+}
+
+// Two local buffers share the frame as their base, but each access stays inside its own buffer
+// in every iteration (an index leaving it is undefined), so `s[k] += t[k] * x[i + k]` needs no
+// check of s against t. A check would use both addresses as values: they escape, and SRA could
+// no longer promote the buffers (walk8's back sweep stayed scalar). Promoted, `s` is the while
+// loop's carried vectors and reaches the sum after it through a phi past the loop's exit (SSA's
+// pruned placement), which the runtime unroll of that loop must not take for a loop-closed
+// merge: it rewired only exit phis, and the remainder's path read `s` undefined.
+TEST_CASE("LoopVec: two local buffers need no overlap check", "[vec][loopvec][exec]") {
+    const std::string src = localSquaresSource("two", "", "float<128> t;",
+                                               "for 0..lanes : k { t[k] = x[i + k]; }\n"
+                                               "for 0..lanes : k { s[k] += t[k] * x[i + k]; }");
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (!vecVerdictsApply()) return;
+    size_t widened = 0;
+    for (const LoopVecReport& r : reportsOf(reports, "two@")) {
+        INFO(describe(r));
+        CHECK(r.checks.empty());
+        if (r.verdict == LoopVecVerdict::Widen) ++widened;
+    }
+    CHECK(widened == 2);
+}
+
+// A local whose address escapes (to `seed`) may be what x points at, so the loop checks the
+// buffer against x. Its address is a frame-slot LEA, which the expander re-emits in the
+// preheader as it does a global's (scev-remat-roots): with only globals rematerialized the
+// check base "does not expand" and the loop stays scalar.
+TEST_CASE("LoopVec: a check against an escaped local expands its address", "[vec][loopvec][exec]") {
+    const std::string src =
+        localSquaresSource("esc", "#noinline function seed(float* p, i64 n) -> void { for 0..n : k { p[k] = 0.0f; } }",
+                           "seed(&s[0], 128);", "for 0..lanes : k { s[k] += x[i + k] * x[i + k]; }");
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (!vecVerdictsApply()) return;
+    size_t checked = 0;
+    for (const LoopVecReport& r : reportsOf(reports, "esc@")) {
+        INFO(describe(r));
+        CHECK(!anyContains(r.declines, "does not expand"));
+        if (r.verdict == LoopVecVerdict::WidenWithCheck) ++checked;
+    }
+    CHECK(checked == 1);
+}
+
+// A local buffer whose address never escapes cannot overlap memory reached through a pointer
+// argument in any iteration: the proof is about objects (alias analysis's different-base
+// rules), not one execution's offsets. Planning asked for a runtime check of the buffer
+// against x and y, then could not expand it, and dot128f's k loop ran scalar: 21x the time.
+TEST_CASE("LoopVec: a local buffer needs no overlap check against pointer arguments", "[vec][loopvec][exec]") {
+    const std::string src =
+        laneDotSource("dot128f", "float", 128, "", LaneExit::InOrder) + laneDotMain("dot128f", "float");
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (!vecVerdictsApply()) return;
+    size_t widened = 0;
+    for (const LoopVecReport& r : reportsOf(reports, "dot128f@")) {
+        INFO(describe(r));
+        CHECK(r.checks.empty());
+        if (r.verdict == LoopVecVerdict::Widen) ++widened;
+    }
+    CHECK(widened >= 1);
 }
 
 // A const double from a constant expression, `1.0 / 0.0`, is computed at compile time and read

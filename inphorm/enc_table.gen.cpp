@@ -675,6 +675,9 @@ const EncDesc kEncTable[] = {
     /* [654] Op::VMOVDDUP_RR        */ { EncDesc::EncKind::SINGLE        , 1467, 1, 1847, 1 },
     /* [655] Op::VPBLENDVB_RR       */ { EncDesc::EncKind::SINGLE        , 1468, 1, 0, 0 },
     /* [656] Op::VPBLENDMB_RR       */ { EncDesc::EncKind::SINGLE        , 1469, 0, 1848, 1 },
+    /* [657] Op::VEXTRACTF32X4_RRI  */ { EncDesc::EncKind::SINGLE        , 1469, 0, 1849, 1 },
+    /* [658] Op::VINSERTF32X4_RRRI  */ { EncDesc::EncKind::SINGLE        , 1469, 0, 1850, 1 },
+    /* [659] Op::VSHUFF64X2_RRRI    */ { EncDesc::EncKind::SINGLE        , 1469, 0, 1851, 1 },
 };
 
 const size_t kEncTableSize = sizeof(kEncTable) / sizeof(kEncTable[0]);
@@ -4385,6 +4388,12 @@ const EncRow kEncodingPool[] = {
     { /*opcode=*/{0x12,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x001F },
     // [1848] Op::VPBLENDMB_RR EVEX size=64 variant=0 (fasm="vpblendmb", predicate=Predicate::ALWAYS)
     { /*opcode=*/{0x66,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/0, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0025 },
+    // [1849] Op::VEXTRACTF32X4_RRI EVEX size=64 variant=0 (fasm="vextractf32x4", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x19,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x80, /*imm_size=*/1, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0000, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0835 },
+    // [1850] Op::VINSERTF32X4_RRRI EVEX size=64 variant=0 (fasm="vinsertf32x4", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x18,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/1, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0835 },
+    // [1851] Op::VSHUFF64X2_RRRI EVEX size=64 variant=0 (fasm="vshuff64x2", predicate=Predicate::ALWAYS)
+    { /*opcode=*/{0x23,0x00,0x00}, /*opcode_len=*/1, /*prefix=*/0x00, /*rex_rule=*/0x00, /*has_modrm=*/true, /*modrm_rule=*/0x00, /*imm_size=*/1, /*disp_size=*/0, /*reg_in_opcode=*/0, /*vex_info=*/0x0008, /*predicate=*/Predicate::ALWAYS, /*evex_info=*/0x0837 },
 };
 
 const size_t kEncodingPoolSize = sizeof(kEncodingPool) / sizeof(kEncodingPool[0]);

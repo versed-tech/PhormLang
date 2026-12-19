@@ -710,7 +710,7 @@ static SubInfer infer_ri_accumulator(const InferDigitConfig& cfg, const char* ac
                   static_cast<long long>(cfg.imm_value));
     if (!fasm_assemble(snippet, B, error)) return sub;
 
-    char buf[200];
+    char buf[sizeof(snippet) + 128];   // a message quotes the whole snippet
     size_t cur = 0;
     if (cfg.expected_prefix != 0) {
         if (B.empty() || B[cur] != cfg.expected_prefix) {
@@ -3587,6 +3587,12 @@ EvexForm evexFormOf(InstrDesc::FasmKind k) {
         return evexOnly("Yd, Z1, #", ModRm::make_swapped(ModRm::Mod::RegReg), 0, 1);
     case FK::EVEX_INSERT_256_RRI:       // AVX_INSERT_RRI's routing, one size up
         return evexOnly("Zd, Z1, Y2, #", rdReg, Vex::kVvvvFromRs1, 1);
+    case FK::EVEX_EXTRACT_128_RRI:      // EVEX_EXTRACT_256_RRI's routing, an xmm destination
+        return evexOnly("Xd, Z1, #", ModRm::make_swapped(ModRm::Mod::RegReg), 0, 1);
+    case FK::EVEX_INSERT_128_RRI:       // EVEX_INSERT_256_RRI's routing, an xmm inserted
+        return evexOnly("Zd, Z1, X2, #", rdReg, Vex::kVvvvFromRs1, 1);
+    case FK::EVEX_3OP_RRI:              // EVEX_3OP_RR's routing plus an imm8
+        return evexOnly("Zd, Z1, Z2, #", rdReg, Vex::kVvvvFromRs1, 1);
     case FK::EVEX_SHIFT_IMM_RRI:        // AVX_SHIFT_IMM_RRI's: the destination in vvvv, a /digit in reg
         return evexOnly("Zd, Z1, #", ModRm::make_with_ext(ModRm::Mod::RegReg, 0), Vex::kVvvvFromRd, 1);
     case FK::EVEX_3OP_RR:               // AVX_3OP_RR's routing
@@ -3643,6 +3649,9 @@ const char* vecLengthTemplateOf(InstrDesc::FasmKind k) {
     case FK::AVX_SHIFT_IMM_RRI:         return "Zd, Z1, #";
     case FK::EVEX_EXTRACT_256_RRI:      return "Yd, Z1, #";
     case FK::EVEX_INSERT_256_RRI:       return "Zd, Z1, Y2, #";
+    case FK::EVEX_EXTRACT_128_RRI:      return "Xd, Z1, #";
+    case FK::EVEX_INSERT_128_RRI:       return "Zd, Z1, X2, #";
+    case FK::EVEX_3OP_RRI:              return "Zd, Z1, Z2, #";
     case FK::EVEX_SHIFT_IMM_RRI:        return "Zd, Z1, #";
     case FK::EVEX_3OP_RR:               return "Zd, Z1, Z2";
     case FK::EVEX_CMP_K_RRI:            return "Kd, Z1, Z2, #";

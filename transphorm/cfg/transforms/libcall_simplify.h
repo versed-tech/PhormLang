@@ -4,7 +4,9 @@
 // work, known at compile time.
 //
 //   strlen(p)            p the address of a string literal  -> the constant length
-//   memcpy(dst, src, n)  n a compile-time constant           -> MEM_COPY (inline tiers),
+//   memcpy(dst, src, n)  n a compile-time constant           -> MEM_COPY (any size: the
+//                                                               large tier is a call again
+//                                                               only in largeCopiesToCalls),
 //                                                               or nothing when n is 0
 //
 // The references: LLVM's LibCallSimplifier::optimizeStringLength (SimplifyLibCalls.cpp)
@@ -28,3 +30,13 @@ class CallableRegistry;
 // Returns how many calls were folded. `rodata` may be null (a CFG with no IR behind it);
 // strlen folding then declines.
 size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const RodataSegment* rodata);
+
+// A constant-size copy is a MEM_COPY whatever its size, through every optimization: a
+// `memcpy` call takes its operands' addresses as values, so a frame buffer copied by one
+// counts as escaped, and no alias proof, promotion or copy split sees it (a 512-byte
+// partial-sum buffer passed by value to an inlined tree stayed in memory, its loop behind
+// an overlap check against the input). Only the emitted code wants the call: above the
+// inline tiers (classifyCopyTier's Memcpy) a MEM_COPY becomes `memcpy(dst, src, n)` here,
+// after the last optimization and before anything that places calls (CallSplits, CC
+// lowering). Returns how many it made.
+size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables);

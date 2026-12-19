@@ -98,8 +98,10 @@ bool writesVexVectorDest(Op op) {
             const opshape::Slot rd = opshape::operandShape(o).rd;
             if (!rd.isDef() || opshape::fixedRdClass(o) != opshape::Cls::Xmm) continue;
             const EncDesc& d = enc(o);
-            if (d.kind == EncDesc::EncKind::NONE || d.variants_per_cell == 0) continue;
-            t[i] = rowIsVexOrEvex(kEncodingPool[d.pool_index]);
+            if (d.kind == EncDesc::EncKind::NONE) continue;
+            // An EVEX-only op (no VEX cell: VINSERTF32X4 at ymm) is an EVEX write all the same.
+            if (d.variants_per_cell == 0) t[i] = d.evex_variants_per_cell != 0;
+            else t[i] = rowIsVexOrEvex(kEncodingPool[d.pool_index]);
         }
         return t;
     }();
@@ -3806,7 +3808,8 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     }
     // vinsertf128: rs1, with the 128-bit lane imm names (among the width's) replaced by rs2's
     // low 128 bits.
-    case Op::VINSERTF128_RRRI: {
+    case Op::VINSERTF128_RRRI:
+    case Op::VINSERTF32X4_RRRI: {
         VectorReg r = ctx.cpu.vec[hwIndex(instr.rs1)];
         const VectorReg b = ctx.cpu.vec[hwIndex(instr.rs2)];
         const int h = static_cast<int>(instr.imm & (encodedVecBytes(instr) / 16 - 1));
@@ -3894,6 +3897,24 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         ctx.cpu.vec[hwIndex(instr.rd)] = r;
         break;
     }
+    // vshuff64x2 zd, zs1, zs2, imm8: the low half of rd's 128-bit lanes from rs1, the high half
+    // from rs2, each lane the one its imm8 field names -- two bits a lane at zmm, one at ymm.
+    case Op::VSHUFF64X2_RRRI: {
+        const VectorReg a = ctx.cpu.vec[hwIndex(instr.rs1)];
+        const VectorReg b = ctx.cpu.vec[hwIndex(instr.rs2)];
+        const uint8_t imm = static_cast<uint8_t>(instr.imm);
+        const int lanes = static_cast<int>(encodedVecBytes(instr) / 16);
+        const int bits = lanes == 4 ? 2 : 1;
+        VectorReg r{};
+        for (int lane = 0; lane < lanes; ++lane) {
+            const VectorReg& src = lane < lanes / 2 ? a : b;
+            const int from = (imm >> (bits * lane)) & (lanes - 1);
+            r.i64[lane * 2] = src.i64[from * 2];
+            r.i64[lane * 2 + 1] = src.i64[from * 2 + 1];
+        }
+        ctx.cpu.vec[hwIndex(instr.rd)] = r;
+        break;
+    }
     // vcmpsd / vcmpss xd, xs1, xs2, imm8 (avxScalarCompareMask).
     case Op::VCMPSD_RRRI:
         ctx.cpu.vec[hwIndex(instr.rd)] = avxScalarCompareMask<double>(ctx.cpu.vec[hwIndex(instr.rs1)],
@@ -3920,7 +3941,8 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // vextractf128 xd, ys1, imm8: the 128-bit lane imm names (among the source width's) of rs1,
     // into an xmm whose bytes above 16 are zeroed.
     case Op::VEXTRACTF128_RRI:
-    case Op::VEXTRACTI128_RRI: {
+    case Op::VEXTRACTI128_RRI:
+    case Op::VEXTRACTF32X4_RRI: {
         const VectorReg a = ctx.cpu.vec[hwIndex(instr.rs1)];
         const int h = static_cast<int>(instr.imm & (encodedVecBytes(instr) / 16 - 1));
         VectorReg r{};

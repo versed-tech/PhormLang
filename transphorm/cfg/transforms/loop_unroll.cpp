@@ -1346,18 +1346,27 @@ static void noteUnrollEdit(CFG& cfg, const UnrollEditMark& m, const std::vector<
     }
 }
 
-// Does any instruction past the loop, other than a phi (whose uses are per-edge), read one
-// of `vals`? Blocks in `loop`, unreachable ones and `skip` are not read. Only the blocks the
-// index says name one of `vals` can, so only those are read: the walk of every block it was
-// ran per unrolled loop, loops x function (UnrollOne::Preflight, 61 ms and growth exponent 1.90
-// on a generated program of byte scans).
+// Does any instruction past the loop read one of `vals`? Blocks in `loop`, unreachable ones and
+// `skip` are not read. A phi's uses are per edge: one on an edge from inside the loop is an
+// exit phi's, the loop-closed merge. One on an edge from OUTSIDE it is a read at the end of
+// that block, past the exit: counted when `phiEdges` (a block past the exit merging the exit
+// and a guard's skip, `phi(exit: v, skip: zero)`, as SRA's pruned SSA places it; a runtime
+// unroll's remainder path then reaches it with v never defined). The region clone handles
+// those edges itself. Only the blocks the index says name one of `vals` can read one, so only
+// those are read: the walk of every block it was ran per unrolled loop, loops x function
+// (UnrollOne::Preflight, 61 ms and growth exponent 1.90 on a generated program of byte scans).
 static bool readOutsideLoop(const MentionIndex& mentions, const LoopInfo* loop,
-                            const std::unordered_set<VReg>& vals, const BasicBlock* skip) {
+                            const std::unordered_set<VReg>& vals, const BasicBlock* skip, bool phiEdges) {
     VRegList us;
     for (CFGBlock* b : mentions.blocksNaming(VRegList(vals.begin(), vals.end()))) {
         if (!b->reachable || !b->irBlock || b->irBlock == skip || loop->contains(b)) continue;
         for (const Instruction& in : b->irBlock->instructions) {
-            if (in.op == OpRegistry::PHI) continue;
+            if (in.op == OpRegistry::PHI) {
+                if (!phiEdges) continue;
+                for (size_t p = 0; p < in.callArgs.size() && p < b->predecessors.size(); ++p)
+                    if (vals.count(in.callArgs[p]) && !loop->contains(b->predecessors[p])) return true;
+                continue;
+            }
             us.clear();
             InstrAccess::getAllUses(in, us);
             for (VReg u : us)
@@ -1499,7 +1508,8 @@ struct FlatUnrollPlan {
     int U;                          // the unroll count, lowered to a divisor of an exact trip
     bool exactTrip;                 // both ends constant: U divides the trip, no guard, no remainder
     uint8_t cmpWidth;               // the latch compare's width; 0 when there is none (exact trip)
-    Op contOp;                      // the latch's continue Jcc
+    VReg cmpLhs;                    // the register it compares: ivStepped or a copy of it
+    Op contOp;                     // the latch's continue Jcc
     size_t firstWork, workEnd;      // the header's work slice, [firstWork, workEnd)
     std::vector<int> carriedHdrIdx; // each carried phi's index in the header
     // The remainder is PEELED (buildPeeledRemainder):
@@ -1554,12 +1564,13 @@ static const char* flatUnrollPreflight(CFG& cfg, const UnrollInfo& info, FlatUnr
     // edited -- a test left comparing against the original bound runs the U-way loop
     // past the end.
     const Instruction* latchCmp =
-        latchIvCompare(info.latch->irBlock, info.ivStepped);
+        latchIvCompare(info.loop, info.latch->irBlock, info.ivStepped);
     if (!plan.exactTrip && !latchCmp)
         return "latch does not compare the stepped IV exactly once";
     // Kept as a width, not the pointer: on a single-block loop the latch IS the header,
     // whose vector the copies are spliced into.
     plan.cmpWidth = latchCmp ? latchCmp->size : 0;
+    plan.cmpLhs = latchCmp ? latchCmp->rs1 : NO_REG;
     // The main loop reuses the latch's continue Jcc untouched (only its bound is retargeted
     // to nmain); the guard and remainder use the SAME predicate. An inclusive `for lo..=hi`
     // continues on JLE, and hardcoding the exclusive JL dropped the final iteration in the
@@ -1584,7 +1595,7 @@ static const char* flatUnrollPreflight(CFG& cfg, const UnrollInfo& info, FlatUnr
     // carried below); a direct read has no merge. The early fold chain's CSE makes
     // this shape: one frame-slot `lea` shared by three sibling loops, defined in the
     // first loop's header.
-    if (readOutsideLoop(mentions, info.loop, loopVRegDefs(info.loop), nullptr))
+    if (readOutsideLoop(mentions, info.loop, loopVRegDefs(info.loop), nullptr, /*phiEdges=*/true))
         return "a loop value is read directly outside the loop";
     // The IV phi must be the first header instruction and the header must end
     // in a single JMP (to advance). Work = the instructions in between.
@@ -1625,7 +1636,7 @@ static const char* flatUnrollPreflight(CFG& cfg, const UnrollInfo& info, FlatUnr
             carriedVals.insert(c.latchInput);
         }
         // Exit-phi uses are the merge, handled; readOutsideLoop reads past them.
-        if (readOutsideLoop(mentions, info.loop, carriedVals, nullptr))
+        if (readOutsideLoop(mentions, info.loop, carriedVals, nullptr, /*phiEdges=*/true))
             return "carried value has a direct out-of-loop use (do-while shape) -- not threaded "
                    "in the remainder yet";
     }
@@ -1741,17 +1752,22 @@ static FlatUnrollGuard buildFlatUnrollGuard(CFG& cfg, const UnrollInfo& info,
 }
 
 // The main loop's latch, surgically rather than rebuilt: its compare against the stepped IV
-// reads nmain instead, and its exit edge goes to `remGuard`, whichever branch takes it -- the
-// JMP of `CMP ; Jcc header ; JMP exit`, or the Jcc of a rotated `CMP ; Jcc exit ; JMP header`.
-static void retargetFlatLatch(BasicBlock* latch, VReg ivStepped, VReg nmain, BasicBlock* exit,
+// (`cmpLhs`, the register preflight's latchIvCompare found it reading) reads nmain instead,
+// and its exit edge goes to `remGuard`, whichever branch takes it -- the JMP of
+// `CMP ; Jcc header ; JMP exit`, or the Jcc of a rotated `CMP ; Jcc exit ; JMP header`.
+static void retargetFlatLatch(BasicBlock* latch, VReg cmpLhs, VReg nmain, BasicBlock* exit,
                               BasicBlock* remGuard) {
+    int retargeted = 0;
     for (auto& in : latch->instructions) {
-        if ((in.op == Op::CMP_RR || in.op == Op::CMP_RI) && in.rs1 == ivStepped) {
+        if ((in.op == Op::CMP_RR || in.op == Op::CMP_RI) && in.rs1 == cmpLhs) {
             in.op = Op::CMP_RR;
             in.rs2 = nmain;
             in.imm = 0;
+            ++retargeted;
         }
     }
+    if (retargeted != 1)
+        throw std::logic_error("unrollOne: the latch's compare of the stepped IV was not found exactly once");
     if (cfgRetargetEdges(*latch, exit, remGuard) != 1)
         throw std::logic_error("unrollOne: the latch has no single exit edge to send to the remainder");
 }
@@ -1949,7 +1965,7 @@ static bool unrollOne(CFG& cfg, const UnrollInfo& info, int requestedU,
     const char* fnName = cfg.function ? cfg.function->name.c_str() : "?";
     const std::string hlblS = blockId(info.header);   // bind: blockId returns by value
     const char* hlbl = hlblS.c_str();
-    FlatUnrollPlan plan{requestedU, false, 0, OpRegistry::NOP, 0, 0, {}};
+    FlatUnrollPlan plan{requestedU, false, 0, NO_REG, OpRegistry::NOP, 0, 0, {}};
     std::optional<cfg_pass_timer::Scope> phase;
     phase.emplace("UnrollOne::Preflight");
     if (const char* why = flatUnrollPreflight(cfg, info, plan, mentions)) {
@@ -2101,6 +2117,7 @@ static bool unrollOne(CFG& cfg, const UnrollInfo& info, int requestedU,
     BasicBlock* remLat = nullptr;
     if (!plan.remainderPeeled) {
         remHdr = cfgMakeBlock(cfg, "rangefor.rem.header").ir;
+        remHdr->unrollRemainder = true;
         remAdv = cfgMakeBlock(cfg, "rangefor.rem.advance").ir;
         remLat = cfgMakeBlock(cfg, "rangefor.rem.latch").ir;
     }
@@ -2113,7 +2130,7 @@ static bool unrollOne(CFG& cfg, const UnrollInfo& info, int requestedU,
     //    `i_next <cont> nmain` test, exiting to the remainder.
     // ------------------------------------------------------------------
     advance->instructions[advanceIdxAdj].imm *= U;   // `add iv, step` or `sub iv, -step`
-    retargetFlatLatch(latch, ivStepped, g.nmain, exit, remPre.ir);
+    retargetFlatLatch(latch, plan.cmpLhs, g.nmain, exit, remPre.ir);
 
     // ------------------------------------------------------------------
     // 4-5. The remainder: its entry, then the 1-way rolled loop -- or, peeled, straight-line
@@ -2570,7 +2587,7 @@ static const char* regionUnrollPreflight(CFG& cfg, const UnrollInfo& info, VRegM
     const VReg ivStepped = info.ivStepped;
     r.contOp = latchContinueJcc(r.latch, r.header);
     if (r.contOp == OpRegistry::NOP) return "latch has no invertible conditional branch";
-    const Instruction* latchCmp = latchIvCompare(r.latch, ivStepped);
+    const Instruction* latchCmp = latchIvCompare(info.loop, r.latch, ivStepped);
     if (!r.complete && !latchCmp) return "latch does not compare the stepped IV exactly once";
     r.cmpWidth = latchCmp ? latchCmp->size : 0;
 
@@ -2595,7 +2612,7 @@ static const char* regionUnrollPreflight(CFG& cfg, const UnrollInfo& info, VRegM
     // MOSTLY fine (the rolled loop still feeds them on its own edge) -- with one
     // exception, below.
     r.loopSet.insert(info.loop->blocks.begin(), info.loop->blocks.end());
-    if (readOutsideLoop(mentions, info.loop, r.regionDefs, r.eeTarget))
+    if (readOutsideLoop(mentions, info.loop, r.regionDefs, r.eeTarget, /*phiEdges=*/false))
         return "region value used outside the loop and outside the exit target";
     // THE EXCEPTION: an incoming on the edge FROM the early-exit target. "The rolled
     // loop still feeds it" is what makes a phi use safe, and that stops being true for
@@ -5346,6 +5363,12 @@ void UnrollRun::recognizeTargets() {
     const MentionIndex recognizeMentions(cfg);
     for (auto& Lp : cfg.loops) {
         if (onlyHeaders && !onlyHeaders->count(Lp->header->irBlock)) continue;
+        if (Lp->header->irBlock->unrollRemainder) {
+            if (dump && cfgDebugFnMatches(fnName))
+                std::fprintf(stderr, "[UNROLL-DECLINE] %s loop@%s : a remainder, under U iterations\n",
+                             fnName, blockId(Lp->header).c_str());
+            continue;
+        }
         UnrollInfo info;
         const bool recognized = [&]{ CFG_PASS_TIME("Unroll::Recognize");
                                      return recognizeUnrollableLoop(cfg, Lp.get(), info, constDefs,
@@ -5518,6 +5541,7 @@ void UnrollRun::partialSweep(const std::vector<int>& factorOf, VRegMinter& minte
             }
             if (cloned) {
                 ++done;
+                info.header->irBlock->unrollRemainder = true;   // the original stays as the rolled loop
                 // Same staleness as the partial path below, and more of it: this
                 // one DUPLICATES CFG blocks, so it grows the instruction stream and
                 // changes the block set. Liveness is dropped here for the next

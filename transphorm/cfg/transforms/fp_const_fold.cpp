@@ -17,7 +17,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/loop_invariance.h>   // constantBits, DefInstrMap
 #include <transphorm/cfg/transforms/remat.h>             // isRematerializable
-#include <transphorm/cfg/transforms/ssa_pipeline.h>      // xmmPressureBudget
+#include <transphorm/cfg/transforms/reg_budget.h>      // xmmPressureBudget
 
 #include <algorithm>
 #include <cstdint>

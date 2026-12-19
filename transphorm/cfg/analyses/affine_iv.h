@@ -142,7 +142,9 @@ Op latchContinueJcc(const BasicBlock* latch, const BasicBlock* header);
 // own or repeats ahead of the loop, and whose width every compare it synthesizes must
 // share -- a 64-bit compare of 32-bit IV values orders a negative one above every
 // positive one. nullptr unless there is exactly one, which the caller declines on.
-const Instruction* latchIvCompare(const BasicBlock* latch, VReg ivStepped);
+// Through copies within L: the phi may carry `mov v23, v22` while the latch compares
+// v22 (findIVPhi accepts the pair on the same grounds); both are one value.
+const Instruction* latchIvCompare(LoopInfo* L, const BasicBlock* latch, VReg ivStepped);
 
 // The ordered conditional jumps the IV recognizer accepts as a loop's exit test: the
 // signed ones (JL/JLE/JG/JGE), and under `affine-iv-unsigned` the unsigned ones

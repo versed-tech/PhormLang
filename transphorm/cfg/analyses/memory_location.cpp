@@ -147,7 +147,7 @@ MustAliasKey mustAliasKey(const MemoryLocation& L) {
 
 // Do these two name the same base? Two locals always do -- they share the frame,
 // and the byte ranges above decide the rest.
-static bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b) {
+bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b) {
     return memoryBaseClass(a) == memoryBaseClass(b);
 }
 

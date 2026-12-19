@@ -17,7 +17,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>
 #include <transphorm/cfg/transforms/loop_invariance.h>   // buildDefInstrMap / buildDefBlockMap
-#include <transphorm/cfg/transforms/ssa_pipeline.h>      // xmmPressureBudget
+#include <transphorm/cfg/transforms/reg_budget.h>      // xmmPressureBudget
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <climits>

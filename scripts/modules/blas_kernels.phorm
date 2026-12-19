@@ -36,13 +36,25 @@ export #inline function<T> op_at(const T* x, bool trans, i64 ld, i64 r, i64 s) -
 // last one zero-padded. A panel is kc * MR elements.
 export function<T, size_t MR> pack_a(const T* a, bool trans, i64 lda, i64 r0, i64 mc, i64 p0, i64 kc, T* ap) -> void {
     const i64 mr = i64(MR);
-    i64 out = 0;
     for (i64 ir = 0; ir < mc; ir += mr) {
         const i64 rows = mc - ir < mr ? mc - ir : mr;
-        for 0..kc : p {
-            for 0..rows : i { ap[out + i] = op_at<T>(a, trans, lda, r0 + ir + i, p0 + p); }
-            for rows..mr : i { ap[out + i] = T(0); }
-            out += mr;
+        T* panel = ap +@ ir * kc;
+        if (trans) {
+            // op(A) = A^T: a step's MR elements are contiguous in A's row p0 + p.
+            for 0..kc : p {
+                const T* src = a +@ ((p0 + p) * lda + r0 + ir);
+                for 0..rows : i { panel[p * mr + i] = src[i]; }
+                for rows..mr : i { panel[p * mr + i] = T(0); }
+            }
+        } else {
+            // A's rows are contiguous along k: one row at a time, read in order, written MR apart.
+            for 0..rows : i {
+                const T* src = a +@ ((r0 + ir + i) * lda + p0);
+                for 0..kc : p { panel[p * mr + i] = src[p]; }
+            }
+            for rows..mr : i {
+                for 0..kc : p { panel[p * mr + i] = T(0); }
+            }
         }
     }
 }

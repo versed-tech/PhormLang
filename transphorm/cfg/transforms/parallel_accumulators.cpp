@@ -21,7 +21,7 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>
 #include <transphorm/cfg/transforms/loop_deletion.h>     // closedAccumulatorOnExit: what the exit-value rewrite takes
 #include <transphorm/cfg/transforms/loop_invariance.h>   // innermostSingleLatchSelected
-#include <transphorm/cfg/transforms/ssa_pipeline.h>      // allocatableGprCount
+#include <transphorm/cfg/transforms/reg_budget.h>      // allocatableGprCount
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <algorithm>

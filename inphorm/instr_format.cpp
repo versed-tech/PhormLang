@@ -399,6 +399,7 @@ std::optional<std::string> FormatInstrRun::vecAlu() {
             return two(gname(in.rd, 8), std::string(memSize(8)) + " " + fmtMem(in, mbase, midx));
         // VSHUFPS: 3-op plus imm8.
         case FK::AVX_3OP_RRI:
+        case FK::EVEX_3OP_RRI:
             return m + " " + xname(in.rd, vecBytes) + ", " + xname(in.rs1, vecBytes) + ", " +
                    xname(in.rs2, vecBytes) + ", " + immStr(in.imm);
         // VINSERTF128: ymm destination and source, the xmm half inserted, imm8.
@@ -418,6 +419,13 @@ std::optional<std::string> FormatInstrRun::vecAlu() {
         // VINSERTF64X4: zmm destination and source, the ymm half inserted, imm8.
         case FK::EVEX_INSERT_256_RRI:
             return m + " " + xname(in.rd, 64) + ", " + xname(in.rs1, 64) + ", " + xname(in.rs2, 32) + ", " +
+                   immStr(in.imm);
+        // VEXTRACTF32X4: xmm destination, zmm source, imm8.
+        case FK::EVEX_EXTRACT_128_RRI:
+            return m + " " + xname(in.rd, 16) + ", " + xname(in.rs1, 64) + ", " + immStr(in.imm);
+        // VINSERTF32X4: zmm destination and source, the xmm lane inserted, imm8.
+        case FK::EVEX_INSERT_128_RRI:
+            return m + " " + xname(in.rd, 64) + ", " + xname(in.rs1, 64) + ", " + xname(in.rs2, 16) + ", " +
                    immStr(in.imm);
         // VPEXTRQ: a GPR destination, the xmm source, imm8.
         case FK::AVX_GPR_FROM_XMM_RI:

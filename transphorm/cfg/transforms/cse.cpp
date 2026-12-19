@@ -19,7 +19,7 @@
 #include <transphorm/cfg/analyses/ssa_liveness.h>        // SsaLivenessAnalysis, regionalIfEnabled
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
-#include <transphorm/cfg/transforms/ssa_pipeline.h>                    // allocatableGprCount -- the allocator's k
+#include <transphorm/cfg/transforms/reg_budget.h>                    // allocatableGprCount -- the allocator's k
 
 #include <unordered_map>
 #include <unordered_set>

@@ -176,7 +176,8 @@ TEST_CASE("full unroll: a lane loop over a local accumulator buffer is flattened
     const std::string fn = functionAsm(asmOfZeroExit(src), "dot64f@");
     INFO(fn);
     REQUIRE(!fn.empty());
-    CHECK(countOf(fn, "vfmadd231ps ymm") >= 8);
+    // 64 lanes: eight ymm products, or four zmm at 512 bits.
+    CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(64 / targetLanes(4)));
     CHECK(countOf(fn, "movss [") == 0);
 }
 
@@ -207,5 +208,5 @@ TEST_CASE("full unroll: a lane loop whose terms are converted copies is still fl
     const std::string fn = functionAsm(asmOfZeroExit(src), "dotc@");
     INFO(fn);
     REQUIRE(!fn.empty());
-    CHECK(countOf(fn, "vfmadd231ps ymm") >= 8);
+    CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(64 / targetLanes(4)));
 }

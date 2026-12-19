@@ -155,7 +155,7 @@ const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpan
         if (anyDefUsedOutsideLoop(*mentions, L, defs)) return "a loop value is used after the loop";
     }
 
-    const Instruction* latchCmp = latchIvCompare(s.latch->irBlock, iv.ivStepped);
+    const Instruction* latchCmp = latchIvCompare(L, s.latch->irBlock, iv.ivStepped);
     if (!latchCmp) return "the latch does not compare the stepped IV exactly once";
     s.cmpWidth = (latchCmp->size == 0) ? 8 : latchCmp->size;
     const Op contOp = latchContinueJcc(s.latch->irBlock, L->header->irBlock);

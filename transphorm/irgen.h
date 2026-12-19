@@ -1294,11 +1294,9 @@ public:
     bool lvalueIsInEnumPayload(const Node& lv);
     int untypedAccessDepth_ = 0;   // > 0: emitting a store into an enum payload, left untagged
     // Copy `bytes` between two addresses, tier-selected via classifyCopyTier -- the
-    // entry point every "copy these bytes" caller wants. emitMemcpyCall is the raw
-    // call, reserved for the ladder's largest tier; see their definitions for why
+    // entry point every "copy these bytes" caller wants; see its definition for why
     // the tiering lives behind this name.
     void emitMemcpy(VReg destReg, VReg srcReg, size_t bytes);
-    void emitMemcpyCall(VReg destReg, VReg srcReg, size_t bytes);
     // A private copy of the `type` value at `srcAddr` in a fresh frame slot; frees
     // `srcAddr` and returns the copy's address.
     VReg emitPrivateCopy(VReg srcAddr, TypeInfo::ConstPointer type);

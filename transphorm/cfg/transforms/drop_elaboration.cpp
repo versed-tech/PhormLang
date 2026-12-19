@@ -1578,9 +1578,10 @@ void deadSlotReportUnrecordedMoves(CFG& cfg, const TrackedAllocation& alloc,
         if (!recorded) {
             for (auto& bb : cfg.blocks) {
                 for (const auto& in : bb->irBlock->instructions) {
-                    // Either lowering of a shallow move: the MEM_COPY op (rs2 is
-                    // the source address) or the mem_copy CALL emitMemcpy emits
-                    // before lowering (arg 1 is the source), known by its target.
+                    // Either form of a shallow move: the MEM_COPY op (rs2 is the
+                    // source address; every copy IRGen makes, any size) or a
+                    // mem_copy CALL the program makes itself (arg 1 is the source),
+                    // known by its target.
                     const bool movesOut =
                         (in.op == OpRegistry::MEM_COPY && addrRegs.count(in.rs2)) ||
                         (in.op == OpRegistry::CALL && in.callArgs.size() >= 2 &&

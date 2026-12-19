@@ -47,6 +47,7 @@
 #include <transphorm/cfg/transforms/loop_rotation.h>
 #include <transphorm/cfg/transforms/loop_tail_dup.h>
 #include <transphorm/cfg/transforms/reg_alloc.h>  // isVirtualReg (checkStrictSsa)
+#include <transphorm/cfg/transforms/reg_budget.h>  // allocatableGprCount / allocatableXmmCount: the colorer's k
 #include <transphorm/cfg/transforms/ssa_pipeline.h>
 #include <transphorm/cfg/verify.h>
 #include <transphorm/cfg/ymm_legacy.h>
@@ -3862,6 +3863,12 @@ void OptimizationPipeline::lowerHighLevel(CFG& cfg, PipelineResult& result) {
     // match where CC-lowering already placed values.
     // ========================================================================
     if (!config_.useSsaRegalloc) {
+        // The SSA path makes these calls at the end of its optimizations (Ssa::LargeCopyCalls).
+        { CFG_PASS_TIME("LargeCopyCalls");
+          if (largeCopiesToCalls(cfg, am_.getCallableRegistry())) {
+              result.hadChanges = true;
+              am_.invalidate(ChangeKind::Instrs);
+          } }
         CFG_PASS_TIME("CCLowering(pre-SSA)");
         if (am_.runTransform<CCLowering>(cfg)) {
             result.hadChanges = true;

@@ -3103,7 +3103,16 @@ AotLibraryManifest writeAotLibrary(IR& ir, IR* chargingIr, ISymbol module,
     std::vector<std::string> argv = {pathUtf8(linker.exe), "/LIB", "/NOLOGO",
                                      "/OUT:" + pathUtf8(archive)};
 #else
-    const std::filesystem::path ar = findOnPath("ar", [](const std::filesystem::path&) { return true; });
+    std::filesystem::path ar;
+#if defined(_WIN32)
+    // MinGW: the linker's toolchain's own archiver, beside it (resolveLinker: the compiler that
+    // built this one), so a machine whose PATH has no binutils still archives -- and with the
+    // toolchain the runtime's archives came from.
+    if (const std::filesystem::path beside = resolveLinker().exe.parent_path() / "ar.exe";
+        std::filesystem::is_regular_file(beside))
+        ar = beside;
+#endif
+    if (ar.empty()) ar = findOnPath("ar", [](const std::filesystem::path&) { return true; });
     if (ar.empty())
         throw std::runtime_error("aot: no `ar` on PATH to archive a static library; install "
                                  "binutils");

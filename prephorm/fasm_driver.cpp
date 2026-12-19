@@ -5,6 +5,18 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sys/mman.h>
+#endif
+
+// fasm_Assemble: the Windows DLL's entry is Win64-convention (__stdcall is a no-op on x64),
+// libfasm.so's System V -- each the platform's own, so one plain pointer type serves both.
+typedef int (*fasm_Assemble_t)(const char* source, void* memory, int memory_size, int passes_limit, void* display_pipe);
+
 const char* get_fasm_error_code(int code) {
     switch (code) {
     case -101: return "FASMERR_FILE_NOT_FOUND";
@@ -69,8 +81,6 @@ const char* get_fasm_return_code(int code) {
 
 namespace prephorm {
 
-// Global handle to FASM.DLL
-static HMODULE g_hFasm = NULL;
 static fasm_Assemble_t g_fasm_Assemble = NULL;
 
 // Persistent temp buffer for FASM assembly output.
@@ -78,55 +88,78 @@ static fasm_Assemble_t g_fasm_Assemble = NULL;
 static void* g_fasmTempBuffer = NULL;
 static const size_t FASM_TEMP_SIZE = 1024 * 1024;
 
-// Initialize FASM.DLL
+// The platform's half: load the library, find fasm_Assemble, and the scratch buffer below
+// 2 GB (FASM keeps 32-bit pointers to it). Allocated once and never freed until
+// fasm_cleanup(): repeated VirtualAlloc/VirtualFree cycles caused ASan shadow byte conflicts.
+#ifdef _WIN32
+static HMODULE g_fasmLib = NULL;
+static const char* const kFasmLib = "FASMX64.DLL";   // beside prephorm.exe (Directory.Build.targets)
+
+static bool fasm_load() {
+    g_fasmLib = LoadLibraryA(kFasmLib);
+    if (!g_fasmLib) return false;
+    g_fasm_Assemble = (fasm_Assemble_t)GetProcAddress(g_fasmLib, "fasm_Assemble");
+    return true;
+}
+static void fasm_unload() {
+    if (g_fasmLib) FreeLibrary(g_fasmLib);
+    g_fasmLib = NULL;
+}
+static void* low_buffer() {
+    for (uintptr_t hint = 0x10000000; hint <= 0x70000000; hint += 0x10000000)
+        if (void* p = VirtualAlloc((LPVOID)hint, FASM_TEMP_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) return p;
+    return NULL;
+}
+static void free_low_buffer(void* p) { VirtualFree(p, 0, MEM_RELEASE); }
+#else
+static void* g_fasmLib = NULL;
+static const char* const kFasmLib = "libfasm.so";   // beside prephorm, found through its $ORIGIN runpath
+
+static bool fasm_load() {
+    g_fasmLib = dlopen(kFasmLib, RTLD_NOW);
+    if (!g_fasmLib) {
+        std::fprintf(stderr, "[prephorm] %s\n", dlerror());
+        return false;
+    }
+    g_fasm_Assemble = (fasm_Assemble_t)dlsym(g_fasmLib, "fasm_Assemble");
+    return true;
+}
+static void fasm_unload() {
+    if (g_fasmLib) dlclose(g_fasmLib);
+    g_fasmLib = NULL;
+}
+static void* low_buffer() {
+    void* p = mmap(NULL, FASM_TEMP_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void free_low_buffer(void* p) { munmap(p, FASM_TEMP_SIZE); }
+#endif
+
 bool fasm_init() {
-    g_hFasm = LoadLibraryA("FASMX64.DLL");
-    if (!g_hFasm) {
-        std::fprintf(stderr, "[prephorm] Could not load FASMX64.DLL\n");
+    if (!fasm_load()) {
+        std::fprintf(stderr, "[prephorm] Could not load %s\n", kFasmLib);
         return false;
     }
-
-    g_fasm_Assemble = (fasm_Assemble_t)GetProcAddress(g_hFasm, "fasm_Assemble");
     if (!g_fasm_Assemble) {
-        std::fprintf(stderr, "[prephorm] Could not find fasm_Assemble function\n");
-        FreeLibrary(g_hFasm);
-        g_hFasm = NULL;
+        std::fprintf(stderr, "[prephorm] Could not find fasm_Assemble in %s\n", kFasmLib);
+        fasm_unload();
         return false;
     }
-
-    // Allocate persistent temp buffer for FASM (reused across all compilations).
-    // Allocated once and never freed until fasm_cleanup(). Avoids repeated
-    // VirtualAlloc/VirtualFree cycles that cause ASan shadow byte conflicts.
-    // FASM uses 32-bit internal pointers — the buffer MUST be in the low 2GB.
+    if (!g_fasmTempBuffer) g_fasmTempBuffer = low_buffer();
     if (!g_fasmTempBuffer) {
-        for (uintptr_t hint = 0x10000000; hint <= 0x70000000; hint += 0x10000000) {
-            g_fasmTempBuffer = VirtualAlloc((LPVOID)hint, FASM_TEMP_SIZE,
-                                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (g_fasmTempBuffer) break;
-        }
-        if (!g_fasmTempBuffer) {
-            std::fprintf(stderr, "[prephorm] Could not allocate FASM temp buffer in low 2GB\n");
-            FreeLibrary(g_hFasm);
-            g_hFasm = NULL;
-            g_fasm_Assemble = NULL;
-            return false;
-        }
+        std::fprintf(stderr, "[prephorm] Could not allocate FASM temp buffer in low 2GB\n");
+        fasm_unload();
+        g_fasm_Assemble = NULL;
+        return false;
     }
-
     return true;
 }
 
-// Cleanup FASM.DLL
 void fasm_cleanup() {
-    if (g_fasmTempBuffer) {
-        VirtualFree(g_fasmTempBuffer, 0, MEM_RELEASE);
-        g_fasmTempBuffer = NULL;
-    }
-    if (g_hFasm) {
-        FreeLibrary(g_hFasm);
-        g_hFasm = NULL;
-        g_fasm_Assemble = NULL;
-    }
+    if (g_fasmTempBuffer) free_low_buffer(g_fasmTempBuffer);
+    g_fasmTempBuffer = NULL;
+    fasm_unload();
+    g_fasm_Assemble = NULL;
 }
 
 // Compile assembly source into the persistent temp buffer.

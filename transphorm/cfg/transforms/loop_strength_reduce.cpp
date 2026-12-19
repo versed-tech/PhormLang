@@ -23,7 +23,7 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>                    // insertPosBeforeTerminators (hoist point)
 #include <transphorm/cfg/transforms/dominating_condition.h>         // decidedByDominatingGuard: the loop is entered
 #include <transphorm/cfg/transforms/loop_invariance.h>             // loopEntryPred: the hoist target for invariant bases
-#include <transphorm/cfg/transforms/ssa_pipeline.h>               // allocatableGprCount -- the register budget
+#include <transphorm/cfg/transforms/reg_budget.h>               // allocatableGprCount -- the register budget
 #include <transphorm/cfg/verify.h>                                 // phorm_verify: the kept-liveness oracle
 
 #include <algorithm>

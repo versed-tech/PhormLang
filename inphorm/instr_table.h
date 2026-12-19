@@ -751,6 +751,15 @@ struct InstrDesc {
         EVEX_VEC_FROM_K,
                         // `<mn> zd, ks1` -- VPMOVM2Q / VPMOVM2D (EVEX.F3.0F38 38): each lane
                         // all ones where its mask bit is set; rd in reg, the k in rm. EVEX only.
+        EVEX_EXTRACT_128_RRI,
+                        // `<mn> xmm, zmm, imm8` -- VEXTRACTF32X4 (EVEX.512.66.0F3A.W0 19):
+                        // EVEX_EXTRACT_256_RRI's map with an xmm destination, EVEX only.
+        EVEX_INSERT_128_RRI,
+                        // `<mn> zmm, zmm, xmm, imm8` -- VINSERTF32X4 (EVEX.512.66.0F3A.W0 18):
+                        // EVEX_INSERT_256_RRI's map with an xmm inserted, EVEX only.
+        EVEX_3OP_RRI,
+                        // `<mn> zd, zs1, zs2, imm8` with no VEX form -- VSHUFF64X2
+                        // (EVEX.512.66.0F3A.W1 23): EVEX_3OP_RR's routing plus an imm8.
     };
     const char* fasm_mnemonic = nullptr;
     FasmKind    fasm_kind = FasmKind::UNSUPPORTED;
@@ -831,6 +840,23 @@ struct InstrDesc {
     // (VRNDSCALE's scale), so the same instruction would differ by its registers.
     uint8_t     imm_defined_bits  = 0;
 };
+
+// The case labels of the FasmKinds with no VEX form (their one cell is EVEX: prephorm's
+// evexFormOf), for prephorm's switches that treat them as one family -- nothing to infer or
+// collect at VEX, one cell to emit.
+#define PHORM_CASES_EVEX_ONLY_FASM_KINDS                         \
+    case InstrDesc::FasmKind::EVEX_EXTRACT_256_RRI:              \
+    case InstrDesc::FasmKind::EVEX_INSERT_256_RRI:               \
+    case InstrDesc::FasmKind::EVEX_EXTRACT_128_RRI:              \
+    case InstrDesc::FasmKind::EVEX_INSERT_128_RRI:               \
+    case InstrDesc::FasmKind::EVEX_3OP_RRI:                      \
+    case InstrDesc::FasmKind::EVEX_SHIFT_IMM_RRI:                \
+    case InstrDesc::FasmKind::EVEX_3OP_RR:                       \
+    case InstrDesc::FasmKind::EVEX_CMP_K_RRI:                    \
+    case InstrDesc::FasmKind::EVEX_CMP_K_RMI:                    \
+    case InstrDesc::FasmKind::EVEX_GATHER:                       \
+    case InstrDesc::FasmKind::EVEX_GATHER_HALF_INDEX:            \
+    case InstrDesc::FasmKind::EVEX_VEC_FROM_K
 
 // Lookup the SelfEmitKind for `op`. Built around an explicit switch
 // so MSVC's C4061 warns when a new Op is added without a case.

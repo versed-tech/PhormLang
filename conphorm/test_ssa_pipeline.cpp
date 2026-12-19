@@ -22,6 +22,7 @@
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/pipeline.h>           // autoSelectFrameless (production frame-mode stage)
+#include <transphorm/cfg/transforms/reg_budget.h>
 #include <transphorm/cfg/transforms/ssa_pipeline.h>
 
 #include <conphorm/catch.hpp>

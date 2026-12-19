@@ -216,7 +216,10 @@ TEST_CASE("SRA: a 256-byte accumulator buffer promotes", "[cfg][sra][exec]") {
     const std::string fn = functionAsm(asmOfZeroExit(src), "dot32@");
     INFO(fn);
     REQUIRE(!fn.empty());
-    CHECK(countOf(fn, "vfmadd231pd ymm") + countOf(fn, "vaddpd ymm") >= 8);
+    // The 32 sums' vectors at the target width (eight ymm, four zmm), fused or not.
+    const std::string vr = targetVecReg();
+    CHECK(countOf(fn, ("vfmadd231pd " + vr).c_str()) + countOf(fn, ("vaddpd " + vr).c_str()) >=
+          static_cast<size_t>(32 / targetLanes(8)));
     CHECK(countOf(fn, "movsd [") == 0);
 }
 
@@ -274,6 +277,26 @@ TEST_CASE("SRA: a buffer whose address reaches a phi promotes", "[cfg][sra][exec
     const std::string fn = functionAsm(asmOfZeroExit(src), "dot64f@");
     INFO(fn);
     REQUIRE(!fn.empty());
-    CHECK(countOf(fn, "vfmadd231ps ymm") >= 8);
+    CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(64 / targetLanes(4)));
     CHECK(countOf(fn, "movss [") == 0);   // no lane stored back
+}
+
+// A buffer the loop vectorizer widened is written as whole vectors and read back one lane at a
+// time by the in-order sum after the loop. 128 lanes are past the early full unroll, so the k
+// loop reaches SRA as vector stores, not the scalars dot64f's does; an element load inside a
+// vector partition then "may alias" it, and every lane stayed in memory: a vector load, FMA
+// and store per vector per step, 2.4x dot64f's time at 512 bits. Promoted as LLVM's SROA does
+// (vector promotion), the partition is one vector register and each lane read an extract.
+// It needs the vector loop's constant trip (128 lanes, whole vectors) fully unrolled too: its
+// end bound a constant, no masked tail and no entry check, or an indexed access remains.
+TEST_CASE("SRA: a buffer written as vectors and read as lanes promotes", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA and the loop vectorizer run at -O2
+    const std::string src =
+        laneDotSource("dot128f", "float", 128, "", LaneExit::InOrder) + laneDotMain("dot128f", "float");
+    const std::string fn = functionAsm(asmOfZeroExit(src), "dot128f@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(128 / targetLanes(4)));
+    CHECK(countOf(fn, "movss [") == 0);    // no lane stored
+    CHECK(countOf(fn, "vmovups [") == 0);  // no vector stored: the only stores were the buffer's
 }

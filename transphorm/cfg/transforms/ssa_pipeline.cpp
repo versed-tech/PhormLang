@@ -75,6 +75,7 @@
 #include <transphorm/cfg/transforms/jump_thread.h>             // threadCorrelatedMerges
 #include <transphorm/cfg/transforms/kill_unwind.h>   // a frame owning nothing: its checks' late edges
 #include <transphorm/cfg/transforms/latch_iv_sink.h>
+#include <transphorm/cfg/transforms/libcall_simplify.h>        // largeCopiesToCalls
 #include <transphorm/cfg/transforms/licm.h>              // relocated mid-level block (PHORM_MIDLEVEL_SSA)
 #include <transphorm/cfg/transforms/live_range_split.h>
 #include <transphorm/cfg/transforms/load_cse.h>
@@ -94,6 +95,7 @@
 #include <transphorm/cfg/transforms/parallel_accumulators.h>
 #include <transphorm/cfg/transforms/reassociate.h>       // post-unroll add-chain reassociation
 #include <transphorm/cfg/transforms/reduction_checks.h>
+#include <transphorm/cfg/transforms/reg_budget.h>
 #include <transphorm/cfg/transforms/register_names_check.h>
 #include <transphorm/cfg/transforms/remat.h>
 #include <transphorm/cfg/transforms/scan_loop_split.h>   // splitScanLoops
@@ -2768,14 +2770,20 @@ void amMatchIndex(VReg v, int scale, AddrMode& am, const SsaDefUse& du,
     // user; requiring one makes the hop free by construction rather than trading
     // an instruction for a spill in an already-tight loop body. In the shape this
     // targets the source is the loop IV, which every copy reads.
+    //
+    // A shared COPY hops whatever its source's uses: the copy and its source are one value,
+    // and so one register (ifrules::buildCopyValues), so reading the source instead lengthens
+    // no live range. An unrolled copy's lane-0 index is that shape: `mov v1, (iv + K)`, read
+    // by every array the lane loads.
     for (int hop = 0; hop < 8 && x64::isVirtualReg(cur); ++hop) {
         auto di = du.defOf.find(cur);
         if (di == du.defOf.end()) break;
         Instruction* d = di->second;
         if (du.uses(cur) != 1) {
-            if (kSkipAmOffset) break;
-            if (d->op != Op::ADD_RI && d->op != Op::SUB_RI) break;
-            if (!x64::isVirtualReg(d->rs1) || du.uses(d->rs1) <= 1) break;
+            const bool copy = InstrAccess::virtualCopySource(*d) != NO_REG && !d->isRdFP();
+            if (!copy && kSkipAmOffset) break;
+            if (!copy && d->op != Op::ADD_RI && d->op != Op::SUB_RI) break;
+            if (!copy && (!x64::isVirtualReg(d->rs1) || du.uses(d->rs1) <= 1)) break;
             // The node survives for its other users, so nothing at or below it
             // may be deleted either -- it still references its own operands.
             canConsume = false;
@@ -7478,9 +7486,13 @@ static size_t foldVecLoadIntoVex(CFG& cfg) {
         Op memOp;
         Op loadOp = Op::VMOVDQU_RM;
         bool commutes = true;
+        bool bitwise = false;   // takes any of the three packed moves: an AND has no lane type
         switch (I.op) {
             case Op::VPCMPEQB_RR: memOp = Op::VPCMPEQB_RM_MEM; break;
             case Op::VPOR_RR:     memOp = Op::VPOR_RM_MEM; break;
+            // An FP abs or sign mask (blas.asum's |x|): VANDPD / VANDPS on a load is VPAND on its
+            // memory, one fused uop where it was a move and an AND.
+            case Op::VPAND_RR: case Op::VANDPD_RR: case Op::VANDPS_RR: memOp = Op::VPAND_RM_MEM; bitwise = true; break;
             case Op::VADDPD_RR:   memOp = Op::VADDPD_RM_MEM; loadOp = Op::VMOVUPD_RM; break;
             case Op::VMULPD_RR:   memOp = Op::VMULPD_RM_MEM; loadOp = Op::VMOVUPD_RM; break;
             case Op::VSUBPD_RR:   memOp = Op::VSUBPD_RM_MEM; loadOp = Op::VMOVUPD_RM; commutes = false; break;
@@ -7505,9 +7517,13 @@ static size_t foldVecLoadIntoVex(CFG& cfg) {
             commutes = loadOp == Op::VMOVDQU_RM ? (pred == 0 || pred == 4) : ((pred & 3) == 0);
         }
         if (loadOp != Op::VMOVDQU_RM && !fpOps) return;
+        auto loadsFor = [&](Op op) {
+            if (!bitwise) return op == loadOp;
+            return op == Op::VMOVDQU_RM || ((op == Op::VMOVUPD_RM || op == Op::VMOVUPS_RM) && fpOps);
+        };
         auto tryFold = [&](VReg loadReg, VReg keep) -> bool {
             Instruction* ld = singleUseDef(du, loadReg);
-            if (!ld || ld->op != loadOp || ld->size != I.size || ld->mask != NO_REG) return false;
+            if (!ld || !loadsFor(ld->op) || ld->size != I.size || ld->mask != NO_REG) return false;
             if (slotAddress(*ld)) return false;
             if (!loadReachesUnclobbered(instrs, idx, ld)) return false;
             const uint8_t width = I.size;
@@ -10096,6 +10112,12 @@ static bool closeComputableLoops(CFG& cfg, AnalysisManager& am) {
 
 // Steps 2.05b-2.05d: rotation, then closed-form deletion and unswitching ahead of the unroller.
 void SsaPipeline::closeLoopsEarly(CFG& cfg, AnalysisManager& am) {
+    // 2.05a. Which FP adds stay unfused, decided on the loops as written, before the first
+    // pass that copies or reshapes one: FpContract reads the marks the copies carry, so a
+    // scalar and a vectorized build fuse the same source operations (fp_contract.h).
+    runSsaPass(PassId::SsaFpRecurrenceMark, cfg, am, [&]() -> bool {
+        return markUnfusedFpRecurrences(cfg, am) != 0;
+    });
     // ------------------------------------------------------------------
     // 2.05b. Closed-form loop deletion, BEFORE the unroller.
     //
@@ -11177,7 +11199,7 @@ void SsaPipeline::lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRe
     // pipeline runs: a program's floating-point results must not depend on -O. The one
     // exception is the legacy allocator, -O0's default, which runs no SSA pass (fp_contract.h).
     runSsaPass(PassId::SsaFpContract, cfg, am, [&]() -> bool {
-        const size_t n = contractFpMulAdd(cfg, am);
+        const size_t n = contractFpMulAdd(cfg);
         const size_t neg = foldNegatedFmaAddends(cfg);
         if ((n || neg) && cfgDebugActive())
             CFG_DEBUG_PRINT("FpContract", "%s: contracted %zu multiply-add(s), folded %zu negated addend(s)\n",
@@ -11680,6 +11702,9 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     });
     runSsaPass(PassId::SsaNarrowZextMask, cfg, am, [&]() -> bool {
         return narrowZextMask(cfg) != 0;
+    });
+    runSsaPass(PassId::SsaLargeCopyCalls, cfg, am, [&]() -> bool {
+        return largeCopiesToCalls(cfg, am.getCallableRegistry()) != 0;
     });
 
     // Last of the optimizations: see narrowWideLoads for why nothing may follow it

@@ -4446,29 +4446,15 @@ VReg IRGen::emitEnumPayloadLoad(VReg enumAddr, size_t payloadOffset,
     return reg;
 }
 
-// THE RAW CALL, and the tier ladder's LARGEST tier only. Everything else that
-// wants "copy N bytes" goes through emitMemcpy below, which picks the tier.
-//
-// Not folded into the tier switch: a genuinely large copy belongs here, because
-// memcpy is a leaf that owns the register file and beats any inline expansion
-// that would have to save and restore its scratch registers per copy.
-void IRGen::emitMemcpyCall(VReg destReg, VReg srcReg, size_t bytes) {
-    VReg sizeReg = allocGprFor(types_.builtins().t_size_t);
-    emit(Instr::mov_ri(sizeReg, static_cast<int64_t>(bytes)));
-    std::vector<VReg> args = {destReg, srcReg, sizeReg};
-    std::vector<TypeInfo::ConstPointer> argTypes = {
-        types_.builtins().t_byte_ptr, types_.builtins().t_byte_ptr, types_.builtins().t_size_t};
-    emit(Instr::call(callables_.builtins().mem_copy, args, std::move(argTypes), NO_REG, false, -1, nullptr));
-    freeGpr(sizeReg);
-}
-
 // Copy `bytes` between two addresses, TIER-SELECTED. This is what every caller in
 // the tree means by "memcpy these bytes", so it consults the classifier instead of
 // emitting a call outright: every by-value parameter materialisation, return-slot
 // write, global init, field/payload store, closure-env clone and rodata load comes
 // through here. The window the ladder inlines is 9..256 bytes (classifyCopyTier
-// inlines up to `inline-copy-vec128-max`); only above that is the call the right
-// answer.
+// inlines up to `inline-copy-vec128-max`); only above that is a call the right
+// answer, and even then not here: a larger copy is a MEM_COPY too, the memcpy CALL
+// made after the optimizations (largeCopiesToCalls), so until then nothing reads
+// the copy as a call taking its slots' addresses.
 //
 // `span<T>` is the smallest and hottest instance: 16 bytes (one pointer, one
 // length), passed BY VALUE to its `operator []`, so an unconditional call would
@@ -4476,8 +4462,7 @@ void IRGen::emitMemcpyCall(VReg destReg, VReg srcReg, size_t bytes) {
 // `array`'s 0.46, whose 8-byte `Array<T>` lands in a register).
 //
 // With the tier choice behind the name every caller already uses, no caller can
-// bypass it, and exactly one place decides. The raw call keeps a name that says
-// what it does.
+// bypass it, and exactly one place decides.
 void IRGen::emitMemcpy(VReg destReg, VReg srcReg, size_t bytes) {
     emitInlineCopyBytes(destReg, srcReg, bytes);
 }
@@ -4513,19 +4498,16 @@ void IRGen::emitInlineCopyBytes(VReg destReg, VReg srcReg, size_t bytes) {
     // classifyCopyTier picks the tier by size. The INLINE tiers (Scalar / Vec128
     // / opt-in Ymm / opt-in Rep) lower to MEM_COPY, whose scratch register in rd
     // must match the tier (GPR for Scalar, XMM/YMM for the vector tiers, none for
-    // Rep). The default LARGE path is the Memcpy tier -- a plain memcpy CALL,
-    // also freeze-safe (the memcpy intrinsic's interp handler does noteCopy).
-    // Small/medium copies inline (no call, no register-preservation tax); large
-    // copies go to memcpy, a leaf that owns the register file and beats any
-    // inline expansion that would have to save/restore its scratch regs per copy.
+    // Rep). The default LARGE path is the Memcpy tier, which emits a memcpy call,
+    // a leaf that owns the register file and beats any inline expansion that would
+    // have to save/restore its scratch regs per copy. It is still a MEM_COPY here,
+    // with no scratch, and becomes the call only after the optimizations
+    // (largeCopiesToCalls): as a call, its operands' addresses would read as
+    // escaped and hide the buffers it copies from every alias proof.
     if (bytes == 0) return;
     CopyTier tier = classifyCopyTier(bytes);
-    if (tier == CopyTier::Memcpy) {           // default large-copy path: a call
-        emitMemcpyCall(destReg, srcReg, bytes);   // (freeze-safe: memcpy intrinsic noteCopy)
-        return;
-    }
     bool isXmm = false;
-    const uint8_t scratchBytes = copyTierScratchBytes(tier, isXmm);
+    const uint8_t scratchBytes = tier == CopyTier::Memcpy ? 0 : copyTierScratchBytes(tier, isXmm);
     VReg tmp = NO_REG;
     if (scratchBytes != 0) tmp = isXmm ? allocXmmChunk(scratchBytes) : allocGprWord();
     // The vector tiers' scratch is XMM-class, and the register says so: every

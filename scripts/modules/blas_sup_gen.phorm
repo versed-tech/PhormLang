@@ -269,7 +269,7 @@ function sup_rv_dispatch_src(SupIsa* isa) -> string {
     s += "    switch (m * 64 + w) {\n";   // widths reach 32 (floats at 512 bits)
     for 1..RV_ROWS + 1 : m {
         for isa.widths : w {
-            s += `        case {i64(m) * 64 + *w}: {sup_rv_name(isa, i64(m), *w)}(count, k, a, rsa, csa, sa, b, rsb, sb, c, rsc, sc, coef); return;\n`;
+            s += `        case {m * 64 + *w}: {sup_rv_name(isa, m, *w)}(count, k, a, rsa, csa, sa, b, rsb, sb, c, rsc, sc, coef); return;\n`;
         }
     }
     s += "    }\n";
@@ -475,7 +475,7 @@ export function sup_kernels() -> Syntax {
     push(keep, `export const i64 SUP_ROWS = {RV_ROWS};   // the tallest rv kernel\n`);
     for isas : isa {
         for 1..RV_ROWS + 1 : m {
-            for isa.widths : w { push(keep, sup_rv_src(isa, i64(m), *w)); }
+            for isa.widths : w { push(keep, sup_rv_src(isa, m, *w)); }
         }
         push(keep, sup_rv_dispatch_src(isa));
         push(keep, sup_rv_width_src(isa));

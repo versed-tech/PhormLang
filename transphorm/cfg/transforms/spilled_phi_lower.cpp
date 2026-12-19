@@ -9,6 +9,7 @@
 #include <transphorm/phorm_flags.h>
 
 #include <transphorm/cfg/analyses/dominance.h>
+#include <transphorm/cfg/analyses/loops.h>   // LoopAnalysis, LoopInfo
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgEdgeInsertPoint, replaceVRegUse
 #include <transphorm/cfg/transforms/live_range_split.h>   // insertOnSplitEdges
@@ -168,6 +169,7 @@ bool SpilledPhiLower::run(CFG& cfg, AnalysisManager& am) {
     if (r.spilledPhi.empty()) return false;
     r.minter.emplace(cfg);
 
+    am.getResult<LoopAnalysis>(cfg);   // CFGBlock::loop, for findSinkSite
     { CFG_PASS_TIME("PhiLower::Collect"); r.collectActions(); }
     r.buildSlotLiveness();
     r.buildSlotNeeds();
@@ -786,11 +788,27 @@ bool PhiLowerRun::sinkIsSafe(const std::vector<CFGBlock*>& chain, size_t sinkIdx
         return true;
 }
 
+// Whether `outer` is `inner` or one of its enclosing loops (no loop encloses every loop).
+static bool loopEnclosesOrIs(const LoopInfo* outer, const LoopInfo* inner) {
+        for (const LoopInfo* l = inner; l; l = l->parent)
+            if (l == outer) return true;
+        return outer == nullptr;
+}
+
 std::pair<BasicBlock*, size_t> PhiLowerRun::findSinkSite(CFGBlock* pred, CFGBlock* succ,
                                                          VReg src, int32_t S) {
         std::vector<CFGBlock*> chain;   // collected from `pred` upward
         CFGBlock* b = pred;
         for (int guard = 0; b && guard < 8; ++guard) {
+            // Never into a loop the edge leaves: the edge runs once an exit, a block in that loop
+            // every iteration (a loop's live-out accumulator, stored for an exit phi, was stored
+            // on every pass of its loop). BeladySpiller's store placement refuses the same move.
+            if (!loopEnclosesOrIs(b->loop, succ->loop)) {
+                CFG_DEBUG_PRINT("SpilledPhiLower",
+                    "    [walk] v%d: %s is in a loop the edge to %s leaves -> keep at edge\n",
+                    static_cast<int>(src.num()), blockId(b).c_str(), blockId(succ).c_str());
+                return {nullptr, 0};
+            }
             chain.push_back(b);
             long d = lastDefIndexInPred(b->irBlock, src);
             CFG_DEBUG_PRINT("SpilledPhiLower",

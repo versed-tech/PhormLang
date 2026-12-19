@@ -47,9 +47,19 @@ struct FmaShape {
 // this pass would fuse into its reader costs the scalar form nothing.
 bool fmaShapeOf(Op op, FmaShape& s);
 
-// Contracts every eligible pair in `cfg`; returns how many. Needs the loops (for the
-// accumulator rule), which it requests from `am`.
-size_t contractFpMulAdd(CFG& cfg, AnalysisManager& am);
+// Ssa::FpRecurrenceMark: sets FLAG_FP_UNFUSED on each add or subtract on a loop-carried FP
+// chain (through a header phi, or through memory at a loop-invariant address) of a loop that
+// carries fewer than `fp-contract-min-chains` chains, where an FMA's latency would sit on
+// the recurrence. Runs ONCE, before any pass copies or reshapes a loop (rotation, peeling,
+// versioning, unrolling, vectorizing): every later copy of the add, packed forms included,
+// carries the mark, so which adds fuse is decided by the loop as written. A count taken
+// after those passes differs between builds -- a peeled remainder's adds are no longer on a
+// chain, an interleaved vector loop carries more -- and a scalar and a vectorized build then
+// round differently. Returns how many it marked; needs the loops, requested from `am`.
+size_t markUnfusedFpRecurrences(CFG& cfg, AnalysisManager& am);
+
+// Contracts every eligible pair in `cfg` but the marked adds; returns how many.
+size_t contractFpMulAdd(CFG& cfg);
 
 // An FMA / FMS whose addend is a negation (`x ^ sign`, through FP copies) reads x and
 // becomes the other: fma(a, b, -c) is a*b - c, exactly (a NaN c's sign aside, which IEEE

@@ -1552,6 +1552,11 @@ const InstrDesc kInstrTable[] = {
     ROW_XU_FASM(VPBLENDVB_RR, false, true, "vpblendvb", AVX_BLENDV_RR, 0b111),
     ROW_X3_FASM(VPBLENDMB_RR, false, true, "vpblendmb", EVEX_3OP_RR),
 
+    // A zmm's 128-bit lanes: VEXTRACTF128 / VINSERTF128 one size up, as the 64X4 pair is.
+    ROW_X1_FASM(VEXTRACTF32X4_RRI, false, true, "vextractf32x4", EVEX_EXTRACT_128_RRI),
+    ROW_X3_FASM(VINSERTF32X4_RRRI, false, true, "vinsertf32x4", EVEX_INSERT_128_RRI),
+    ROW_X3_FASM(VSHUFF64X2_RRRI, false, true, "vshuff64x2", EVEX_3OP_RRI),
+
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc
     // rows live in the runtime extension table, not here.

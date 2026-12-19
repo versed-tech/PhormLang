@@ -1,24 +1,20 @@
 #pragma once
 
 // ============================================================================
-// FASM driver -- prephorm-private FASM.DLL wrapper
+// FASM driver -- prephorm-private FASM library wrapper
 // ============================================================================
 //
-// LoadLibrary("FASMX64.DLL") + a one-shot 1 MiB scratch buffer FASM uses to
-// emit assembled bytes. Exposes the byte oracle prephorm probes during
-// enc_table.gen.cpp generation.
+// FASM loaded at run time -- FASMX64.DLL on Windows, libfasm.so on Linux (the same
+// engine and entry points, built as a fixed low-address image; see fasm_driver.cpp) --
+// plus a one-shot 1 MiB scratch buffer FASM uses to emit assembled bytes. Exposes the
+// byte oracle prephorm probes during enc_table.gen.cpp generation.
 //
 // It lives here so `inphorm.lib` carries zero FASM symbols: prephorm is the sole
 // consumer of this header and the only binary in the repo that links FASM.
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <cstdint>
 #include <string>
 #include <vector>
-
-// FASM.DLL interface
-typedef int(__stdcall* fasm_Assemble_t)(const char* source, void* memory, int memory_size, int passes_limit, void* display_pipe);
 
 // FASM return codes
 #define FASM_OK 0
@@ -34,26 +30,28 @@ typedef int(__stdcall* fasm_Assemble_t)(const char* source, void* memory, int me
 #define FASM_WRITE_FAILED -8
 #define FASM_INVALID_DEFINITION -9
 
+// FASM's 32-bit words (DWORD in its Windows headers): its addresses are 32-bit, which is why
+// the scratch buffer lives below 4 GB.
 struct FASM_STATE {
-    DWORD condition;
+    uint32_t condition;
     union {
-        DWORD output_length;
-        DWORD error_code;
+        uint32_t output_length;
+        uint32_t error_code;
     };
     union {
-        DWORD output_data;
-        DWORD error_line;
+        uint32_t output_data;
+        uint32_t error_line;
     };
 };
 
 struct LINE_HEADER {
-    DWORD file_path;
-    DWORD line_number;
+    uint32_t file_path;
+    uint32_t line_number;
     union {
-        DWORD file_offset;
-        DWORD macro_calling_line;
+        uint32_t file_offset;
+        uint32_t macro_calling_line;
     };
-    DWORD macro_line;
+    uint32_t macro_line;
 };
 
 // The FASMERR_* / FASM_* name of an error or return code, "CODE_UNKNOWN" otherwise.

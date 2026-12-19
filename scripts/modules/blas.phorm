@@ -21,8 +21,11 @@
 // shape alone, never on a buffer's address or on anything chosen at run time. A unit
 // stride reduction keeps sixteen (double) or thirty-two (float) partial sums -- the
 // vectorizer packs them into four ymm accumulators, as OpenBLAS's Haswell kernels keep
-// four -- and from 64 doubles / 128 floats twice that, eight ymm, then one fixed tree over
-// them and the tail in order. Which of the two depends on n alone.
+// four -- and from 64 doubles / 128 floats twice that, eight ymm, then halves them, adding
+// what is left in blocks of half, a quarter and an eighth of that many as each level reaches
+// their width (reduce_finish), and the fewer than an eighth left in order. Which path depends
+// on n alone. Twice the partial sums at 512 bits measured no faster (2026-12-18, beast, core
+// 9: sasum / ddot at n = 2048 and 4096 equal, n = 31 to 1000 up to 25% slower).
 //
 // No threads and no allocation inside a routine: every routine runs on the
 // caller's thread or actor, on the caller's buffers.
@@ -59,40 +62,11 @@ export function vector_extent(i64 n, i64 inc) -> i64 {
 export function<A> larger(A a, A b) -> A { return a > b ? a : b; }
 export function<A> smaller(A a, A b) -> A { return a < b ? a : b; }
 
-// The partial sums' fixed trees: sixteen doubles, thirty-two floats, VERTICAL first -- lane k
-// with lane k + n/2, then k + n/4, ... -- so each level pairs lane k of one accumulator vector
-// with lane k of another, and SLP's lane repack reduces whole vectors (three `vaddpd ymm` and
-// a half `vaddpd xmm` for sixteen doubles) instead of extracting every lane. A fixed order all
-// the same: the result depends on the shape alone. Written out: a helper reading a part
-// of the buffer would copy all of it, which keeps the buffer from promoting.
-function tree(const double<16> s) -> double {
-    return (((s[0] + s[8]) + (s[4] + s[12])) + ((s[2] + s[10]) + (s[6] + s[14])))
-         + (((s[1] + s[9]) + (s[5] + s[13])) + ((s[3] + s[11]) + (s[7] + s[15])));
-}
-function tree(const float<32> s) -> float {
-    return ((((s[0] + s[16]) + (s[8] + s[24])) + ((s[4] + s[20]) + (s[12] + s[28])))
-          + (((s[2] + s[18]) + (s[10] + s[26])) + ((s[6] + s[22]) + (s[14] + s[30]))))
-         + ((((s[1] + s[17]) + (s[9] + s[25])) + ((s[5] + s[21]) + (s[13] + s[29])))
-          + (((s[3] + s[19]) + (s[11] + s[27])) + ((s[7] + s[23]) + (s[15] + s[31]))));
-}
-// The wide reduction's (reduce_wide): thirty-two doubles, sixty-four floats, eight ymm.
-function tree(const double<32> s) -> double {
-    return ((((s[0] + s[16]) + (s[8] + s[24])) + ((s[4] + s[20]) + (s[12] + s[28])))
-          + (((s[2] + s[18]) + (s[10] + s[26])) + ((s[6] + s[22]) + (s[14] + s[30]))))
-         + ((((s[1] + s[17]) + (s[9] + s[25])) + ((s[5] + s[21]) + (s[13] + s[29])))
-          + (((s[3] + s[19]) + (s[11] + s[27])) + ((s[7] + s[23]) + (s[15] + s[31]))));
-}
-function tree(const float<64> s) -> float {
-    return (((((s[0] + s[32]) + (s[16] + s[48])) + ((s[8] + s[40]) + (s[24] + s[56])))
-           + (((s[4] + s[36]) + (s[20] + s[52])) + ((s[12] + s[44]) + (s[28] + s[60]))))
-          + ((((s[2] + s[34]) + (s[18] + s[50])) + ((s[10] + s[42]) + (s[26] + s[58])))
-           + (((s[6] + s[38]) + (s[22] + s[54])) + ((s[14] + s[46]) + (s[30] + s[62])))))
-         + (((((s[1] + s[33]) + (s[17] + s[49])) + ((s[9] + s[41]) + (s[25] + s[57])))
-           + (((s[5] + s[37]) + (s[21] + s[53])) + ((s[13] + s[45]) + (s[29] + s[61]))))
-          + ((((s[3] + s[35]) + (s[19] + s[51])) + ((s[11] + s[43]) + (s[27] + s[59])))
-           + (((s[7] + s[39]) + (s[23] + s[55])) + ((s[15] + s[47]) + (s[31] + s[63])))));
-}
-// gemv N's per-row sums (two ymm a row, `dot4`): eight doubles, sixteen floats, vertical.
+// gemv N's per-row sums' fixed trees (two ymm a row, `dot4`): eight doubles, sixteen floats,
+// VERTICAL first -- lane k with lane k + n/2, then k + n/4, ... -- so each level pairs lane k of
+// one accumulator vector with lane k of another, and SLP's lane repack reduces whole vectors
+// instead of extracting every lane. A fixed order all the same: the result depends on the
+// shape alone.
 function tree(const double<8> s) -> double {
     return ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
 }
@@ -100,7 +74,8 @@ function tree(const float<16> s) -> float {
     return (((s[0] + s[8]) + (s[4] + s[12])) + ((s[2] + s[10]) + (s[6] + s[14])))
          + (((s[1] + s[9]) + (s[5] + s[13])) + ((s[3] + s[11]) + (s[7] + s[15])));
 }
-// The lane maxima's fixed trees, the same shapes. #inline because the lane repack works on
+// The lane maxima's fixed trees, the same vertical shape over sixteen doubles and thirty-two
+// floats. #inline because the lane repack works on
 // the loop's accumulator vectors and needs the tree in the same function: `tree` makes no
 // call and is inlined anyway, but `lanemax` calls `larger`, which the inliner prices as a
 // call boundary.
@@ -128,11 +103,44 @@ function<A> term(AbsTerm k, A a, A b) -> A { return fabs(a); }
 function<A> term(SumTerm k, A a, A b) -> A { return a; }
 function<A> term(SquareTerm k, A a, A b) -> A { return a * a; }
 
+// The end of a unit-stride reduction from L partial sums, elements i..n-1 of x and y left, fewer
+// than L: the sums halved, lane k with lane k + L/2, then the L/2 elements after i added when
+// that many are left; halved again and an L/4 block, again and an L/8 block (a zmm, a ymm and an
+// xmm of floats at L = 32), each block as wide as the sums it lands in, so every level is whole
+// vectors; then halved down to one lane, and the fewer than L/8 elements left added in order.
+#inline function<K, T, A, size_t L> reduce_finish(A<L> s, i64 n, i64 i, const T* x, const T* y) -> A {
+    K kind;
+    const i64 b2 = i64(L) / 2;
+    const i64 b4 = i64(L) / 4;
+    const i64 b8 = i64(L) / 8;
+    i64 j = i;
+    for 0..b2 : k { s[k] += s[k + b2]; }
+    if (n - j >= b2) {
+        for 0..b2 : k { s[k] += term(kind, A(x[j + k]), A(y[j + k])); }
+        j += b2;
+    }
+    for 0..b4 : k { s[k] += s[k + b4]; }
+    if (n - j >= b4) {
+        for 0..b4 : k { s[k] += term(kind, A(x[j + k]), A(y[j + k])); }
+        j += b4;
+    }
+    for 0..b8 : k { s[k] += s[k + b8]; }
+    if (n - j >= b8) {
+        for 0..b8 : k { s[k] += term(kind, A(x[j + k]), A(y[j + k])); }
+        j += b8;
+    }
+    for 0..i64(L) / 16 : k { s[k] += s[k + i64(L) / 16]; }
+    for 0..i64(L) / 32 : k { s[k] += s[k + i64(L) / 32]; }
+    A sum = s[0];
+    for j..n : q { sum += term(kind, A(x[q]), A(y[q])); }
+    return sum;
+}
+
 // The unit-stride reduction from n = 4L up: 2L partial sums (eight ymm chains, where four leave
 // the vector add's latency uncovered), then ONE L-wide block into lanes 0..L-1 when L or more
-// remain (so the in-order tail is under L, as reduce's own), the fixed tree, the tail. Below 4L
-// the four chains are faster: eight cost more to zero and save (xmm6-9 are Windows's callee-saved)
-// and to fold than they gain. The choice is by n alone, so the order is still the shape's.
+// remain, the 2L sums folded to L, and reduce_finish. Below 4L the four chains are faster: eight
+// cost more to zero and save (xmm6-9 are Windows's callee-saved) and to fold than they gain. The
+// choice is by n alone, so the order is still the shape's.
 #inline function<K, T, A, size_t L> reduce_wide(i64 n, const T* x, const T* y) -> A {
     K kind;
     A<L * 2> s;
@@ -148,14 +156,13 @@ function<A> term(SquareTerm k, A a, A b) -> A { return a * a; }
         for 0..half : k { s[k] += term(kind, A(x[i + k]), A(y[i + k])); }
         i += half;
     }
-    A sum = tree(s);
-    for i..n : j { sum += term(kind, A(x[j]), A(y[j])); }
-    return sum;
+    A<L> t;
+    for 0..half : k { t[k] = s[k] + s[k + half]; }
+    return reduce_finish<K, T, A, L>(t, n, i, x, y);
 }
 
-// sum of term(x_i, y_i) over n elements, data T summed in A: L partial sums, a fixed tree
-// over them, and the tail in order, at unit stride (reduce_wide's 2L from n = 4L); walked in
-// order otherwise. n <= 0 is 0.
+// sum of term(x_i, y_i) over n elements, data T summed in A: L partial sums and reduce_finish
+// at unit stride (reduce_wide's 2L from n = 4L); walked in order otherwise. n <= 0 is 0.
 #inline function<K, T, A, size_t L> reduce(i64 n, const T* x, i64 incx, const T* y, i64 incy) -> A {
     K kind;
     A sum;
@@ -170,9 +177,7 @@ function<A> term(SquareTerm k, A a, A b) -> A { return a * a; }
             for 0..lanes : k { s[k] += term(kind, A(x[i + k]), A(y[i + k])); }
             i += lanes;
         }
-        sum = tree(s);
-        for m..n : j { sum += term(kind, A(x[j]), A(y[j])); }
-        return sum;
+        return reduce_finish<K, T, A, L>(s, n, i, x, y);
     }
     const T* px = walk_from(x, n, incx);
     const T* py = walk_from(y, n, incy);

@@ -1110,6 +1110,9 @@
     <ClInclude Include="cfg\transforms\ssa_pipeline.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
+    <ClInclude Include="cfg\transforms\reg_budget.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
     <ClInclude Include="cfg\transforms\reg_rewrite.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>

@@ -392,6 +392,55 @@ const char* kSixStreamDot = R"(
     }
 )";
 
+// A latch may compare the stepped IV while the phi carries a copy of it (`add v1, v0, 4 ;
+// mov v2, v1 ; cmp v1, n`, as SLP leaves cdot4): one value, so the loop unrolls, and the
+// compare re-aimed at the U-way loop's own bound is that one. Re-aiming a compare of v2
+// alone left `cmp v1, n` in place, and the U-way loop's last pass ran past n into the
+// sentinels. The remainder runs fewer than U passes and stays rolled: unrolled again after
+// SLP, it was eight copies its trip never reached.
+static const std::string kCopyLatchDot = std::string(kCdot4Fn) + R"(
+    function main() -> int {
+        double<128> x;
+        double<128> y;
+        for 0..128 : i {
+            if (i < 64) { x[i] = i % 5; } else { x[i] = 1000.0; }
+            y[i] = 2.0;
+        }
+        int bad = 0;
+        i64 n = 0;
+        while (n <= 64) {
+            double e = 0.0;
+            for 0..n : i { e += x[i] * y[i]; }
+            if (cdot4(&x[0], &y[0], n) != e) { bad += 1; }
+            n += 4;
+        }
+        return bad;
+    }
+)";
+
+TEST_CASE("flat unroll: a latch comparing the stepped IV's copy unrolls to its own bound",
+          "[unroll][slp][exec]") {
+    const std::string fn = functionAsm(asmOfZeroExit(kCopyLatchDot), "cdot4@");
+    if (g_testOptLevel != OptLevel::O2) return;   // unrolling and SLP run at -O2
+    INFO(fn);
+    // A loop by its back edge, `jl -> <label>` with the label starting `prefix`: the block it
+    // jumps to up to the jump. The remainder's body may be its header or the preheader merged
+    // into it, so its label is not fixed.
+    auto accumulatesIn = [&](const char* prefix) {
+        const size_t jump = fn.find(std::string("jl -> ") + prefix);
+        if (jump == std::string::npos) return size_t{0};
+        const size_t name = jump + 6, end = fn.find_first_of(" \n", name);
+        const size_t at = fn.find(fn.substr(name, end - name) + ":");
+        if (at == std::string::npos || at > jump) return size_t{0};
+        const std::string body = fn.substr(at, jump - at);
+        return countOf(body, "vaddpd") + countOf(body, "vfmadd");
+    };
+    CHECK(accumulatesIn("while.body") >= 2);
+    CHECK(accumulatesIn("rangefor.rem.") == 1);
+    // The remainder carries on the main loop's accumulator: no lane is moved to rebuild it.
+    CHECK(countOf(fn, "vunpcklpd") + countOf(fn, "vinsertf128") == 0);
+}
+
 TEST_CASE("flat unroll: one sum whose copies' temporaries overlap unrolls only as far as they fit",
           "[unroll][exec]") {
     {

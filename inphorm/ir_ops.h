@@ -1522,6 +1522,10 @@ enum class Op {
     // blend on each byte's top bit (VBLENDVPS's Is4 form), and AVX-512BW's on a k register.
     VPBLENDVB_RR,      // vpblendvb ymm, ymm, ymm, ymm ; rs2's byte where rs3's byte is negative, else rs1's
     VPBLENDMB_RR,      // vpblendmb zd{k}, zs1, zs2
+    VEXTRACTF32X4_RRI, // vextractf32x4 xd, zs1, imm8 ; 128-bit lane imm&3 of zs1 (VEXTRACTF128 at zmm)
+    VINSERTF32X4_RRRI, // vinsertf32x4 zd, zs1, xs2, imm8 ; zs1 with 128-bit lane imm&3 replaced by xs2
+    VSHUFF64X2_RRRI,   // vshuff64x2 zd, zs1, zs2, imm8 ; 128-bit lanes 0,1 from zs1 and 2,3 from zs2,
+                       // each by its 2-bit field of imm8 (a zmm transpose's lane moves)
 
     // =========================================================================
     // Sentinel

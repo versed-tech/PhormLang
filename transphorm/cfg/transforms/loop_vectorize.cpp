@@ -1,7 +1,6 @@
 #include <transphorm/cfg/transforms/loop_vectorize.h>
 
 #include <inphorm/avx_predicate.h>   // the branch compare's lane mask (predicated bodies)
-#include <inphorm/encode_dispatch.h>   // evexEncodable: chooseVectorWidth
 #include <inphorm/encoder_instruction.h>   // kEvexZeroing: the masked tail's loads
 #include <inphorm/instr_table.h>   // maskLaneBytes: the masked tail's sum updates
 #include <inphorm/ir_ops.h>       // opToString, isCmovccRR
@@ -35,7 +34,8 @@
 #include <transphorm/cfg/transforms/loop_copy.h>         // cloneAsBoundedPrefix: a sentinel loop's scalar first trips
 #include <transphorm/cfg/transforms/loop_invariance.h>   // instrInvariantInLoop
 #include <transphorm/cfg/transforms/loop_unroll.h>      // fullUnrollTakes / fullUnrollNeverTakes
-#include <transphorm/cfg/transforms/vec_build.h>         // vop, packedOf, packedMoveOf
+#include <transphorm/cfg/transforms/reg_budget.h>       // the outer nest's interleave budget
+#include <transphorm/cfg/transforms/vec_build.h>         // vop, packedOf, packedMoveOf, hasZmmForm
 #include <transphorm/cfg/verify.h>         // phorm_verify::enabled (MentionIndex::checkCovers)
 #include <transphorm/cfg/vreg_minter.h>
 #include <transphorm/cfg/ymm_legacy.h>   // firstStayingLegacyInYmm: whether a vector loop's exit cleans
@@ -390,6 +390,7 @@ static Instruction packedFpOp(const Instruction& in, VReg rd, VectorOf&& vectorO
     if (in.rs3 != NO_REG) v.rs3 = vectorOf(in.rs3);
     v.imm = in.imm;
     v.size = static_cast<uint8_t>(vecWidth(rd.bytes()));
+    v.flags |= in.flags & FLAG_FP_UNFUSED;   // fused as the scalar op is (fp_contract.h)
     return v;
 }
 
@@ -403,8 +404,7 @@ static void checkSteppedLatch(LoopInfo* L, const AffineIV& iv, std::vector<std::
     if (!iv.boundRematChain.empty()) declines.push_back("the bound is defined inside the loop");
     if (loopDedicatedPreheader(L) != iv.preheader) declines.push_back("no dedicated preheader");
     stepped = resolveCopy(L, iv.ivStepped);
-    latchCmp = latchIvCompare(iv.latch->irBlock, iv.ivStepped);
-    if (!latchCmp) latchCmp = latchIvCompare(iv.latch->irBlock, stepped);
+    latchCmp = latchIvCompare(L, iv.latch->irBlock, iv.ivStepped);
     if (!latchCmp) declines.push_back("the latch does not compare the stepped IV");
 }
 
@@ -3566,6 +3566,9 @@ struct PlanRun {
     // An f32 loop's double pairs ahead of the f64 loop's half-width floats where both could take
     // the loop: the second plan, after the first (half-width) one declined.
     bool pairsFirst = false;
+    // The function's MemorySSA, built on first request (planning edits nothing, so one stays
+    // valid for every loop's plan).
+    std::function<const MemorySSAResult&()> memorySsa;
     VecPlan p;
     std::vector<std::string>& declines = p.declines;
     std::vector<std::string>& notes = p.notes;
@@ -3596,6 +3599,7 @@ struct PlanRun {
     const std::function<bool(VReg)> uniform = [this](VReg r) { return regInvariant(r, L, defBlk, defIns, fn); };
 
     bool isDead(const Instruction& in);
+    bool separated(const Instruction& a, const Instruction& b);
     void collectBody(const std::vector<CFGBlock*>& order);
     void noteMaskFeeds(const Instruction* c);
     const VecAccess* accessOf(const Instruction* in);
@@ -3652,6 +3656,48 @@ bool PlanRun::isDead(const Instruction& in) {
     const VReg d = InstrAccess::getDef(in);
     return d != NO_REG && !usedAnywhere.count(d) && InstrAccess::isPure(in.op) &&
            InstrAccess::flagDefs(in, fn) == 0;
+}
+
+// Whether two of loop L's accesses never touch the same bytes in ANY two iterations, so no
+// runtime check pairs them: by what they are (accessesSeparated's type rules), else by the
+// objects they name, as alias analysis proves it -- a local buffer no pointer reaches against
+// a pointer's access (a reduction's partial sums against x and y). A proof between two
+// DIFFERENT bases is taken; one within a base compares offsets, which separate the accesses
+// of one iteration and not those of two -- except between two locals, whose spans
+// (disjointWithinBase) are frame bytes the same in every iteration: an exact access's own,
+// an indexed one's whole object (an index leaving its buffer is undefined). All locals share
+// the frame as their base, and without that walk8's sweeps checked their row buffers against
+// each other, using the buffers' addresses as values, so SRA could no longer promote them.
+// MemorySSA is asked only when the type rules do not settle it.
+static bool accessesDisjoint(const Instruction& a, const Instruction& b, const LoopInfo* L,
+                             const std::function<const MemorySSAResult&()>& memorySsa) {
+    if (accessesSeparated(a, b)) return true;
+    const MemorySSAResult& m = memorySsa();
+    auto locOf = [&](const Instruction& in) -> const MemoryLocation* {
+        for (CFGBlock* B : L->blocks) {
+            const auto& ins = B->irBlock->instructions;
+            for (size_t i = 0; i < ins.size(); ++i)
+                if (&ins[i] == &in) {
+                    const MemoryAccess* acc = m.accessFor(B, static_cast<int>(i));
+                    return acc ? &acc->loc : nullptr;
+                }
+        }
+        return nullptr;
+    };
+    const MemoryLocation* la = locOf(a);
+    const MemoryLocation* lb = locOf(b);
+    if (!la || !lb) return false;
+    bool disjoint = false;
+    if (!sameMemoryBase(*la, *lb)) disjoint = alias(*la, *lb, &m.escInfo) == AliasResult::NoAlias;
+    else if (isLocalSlot(*la) && isLocalSlot(*lb)) disjoint = disjointWithinBase(*la, *lb);
+    else return false;
+    CFG_DEBUG_PRINT("LoopVec", "    objects %s: %s | %s\n", disjoint ? "disjoint" : "may meet",
+                    describeMemoryLocation(*la).c_str(), describeMemoryLocation(*lb).c_str());
+    return disjoint;
+}
+
+bool PlanRun::separated(const Instruction& a, const Instruction& b) {
+    return accessesDisjoint(a, b, L, memorySsa);
 }
 
 void PlanRun::collectBody(const std::vector<CFGBlock*>& order) {
@@ -4994,7 +5040,7 @@ void PlanRun::planInvariantPoints() {
         if (p.grouped) declines.push_back("an invariant-address access in a hand-unrolled body");
         for (const VecAccess& s : accesses) {
             if (!s.affine || s.step == 0 || (!q.writes && !s.store)) continue;
-            if (accessesSeparated(*q.in, *s.in)) continue;
+            if (separated(*q.in, *s.in)) continue;
             const bool have = std::any_of(p.pointChecks.begin(), p.pointChecks.end(), [&](const VecPlan::PointCheck& c) {
                 return c.point == q.addr && c.start == s.start && c.step == s.step;
             });
@@ -5004,7 +5050,7 @@ void PlanRun::planInvariantPoints() {
     for (size_t i = 0; i < pts.size(); ++i)
         for (size_t j = i + 1; j < pts.size(); ++j) {
             if (!pts[i].writes && !pts[j].writes) continue;
-            if (accessesSeparated(*pts[i].in, *pts[j].in)) continue;
+            if (separated(*pts[i].in, *pts[j].in)) continue;
             const Scev* a = pts[i].addr;
             const Scev* b = pts[j].addr;
             if (a->id > b->id) std::swap(a, b);
@@ -5568,7 +5614,7 @@ void PlanRun::planGathers() {
                     declines.push_back("a gather in a loop that stores other than to a stream (" + renderInstr(*st) + ")");
                     continue;
                 }
-                if (!accessesSeparated(*g.load, *st)) s.stores.push_back({sa->start, sa->step});
+                if (!separated(*g.load, *st)) s.stores.push_back({sa->start, sa->step});
             }
             if (s.stores.empty()) continue;
             if (g.computed) {   // no index stream to scan for the bytes it reads
@@ -6154,7 +6200,7 @@ void PlanRun::checkDependences() {
             const VecAccess& b = accesses[j];
             if (!a.store && !b.store) continue;
             if (!a.affine || !b.affine) continue;   // already a decline above
-            if (accessesSeparated(*a.in, *b.in)) continue;
+            if (separated(*a.in, *b.in)) continue;
             const ScalarEvolution::ScevDependence d = sev.testDependence(a.addr, b.addr, L);
             if (d.kind == ScalarEvolution::ScevDepKind::Independent) continue;
             if (d.kind == ScalarEvolution::ScevDepKind::LoopCarried) {
@@ -6255,12 +6301,6 @@ void PlanRun::chooseVectorWidth() {
         return;
     }
     if (zmmGroup) return;
-    if (p.grouped && !p.inductions.empty()) {
-        // An induction resumes at `init + step * vtrip`, vtrip in iterations; two groups a zmm count
-        // it in the IV's units.
-        p.notes.push_back("256 bits: a hand-unrolled body of 32 bytes with an induction (two groups a zmm resume none)");
-        return;
-    }
     if (p.grouped) p.notes.push_back("512 bits: two groups of " + std::to_string(ivStep) + " a vector");
     const int elemBytes = p.intLanes ? p.intBytes : (p.f64 ? 8 : 4);
     p.vecBytes = static_cast<uint8_t>(kMaxVecBytes);
@@ -6277,15 +6317,12 @@ std::string PlanRun::refusalAt512() {
              }))
         why = "a min / max with no lane op";
     // Gathers are the EVEX forms at 512 (a k mask) and a table permute a VPERMD of the table in a
-    // register (permTableReg), but for a gather loop that scans its offsets against its stores
-    // (the scan is AVX2 code).
-    else if (!p.gatherScans.empty()) why = "a gather's offset scan against the stores";
-    // A pair is two VPERMT2s at 512 (emitInterleavePairZmm); a group of three, and an f64 loop's
-    // float pair (stored as 16-byte halves), keep their AVX2 shapes.
-    else if (std::any_of(p.interleaves.begin(), p.interleaves.end(), [&](const VecPlan::Interleave& g) {
-                 return g.lane.size() != 2 || (p.halfF32 && g.lane[0]->size == 4);
-             }))
-        why = "interleave groups of three, or an f64 loop's float pairs (AVX2's two-lane shapes)";
+    // register (permTableReg). A gather loop that scans its offsets against its stores keeps its
+    // scan at 32 bytes a step (emitGatherScans): the scan is its own loop over the vtrip offsets
+    // the vector loop gathers, at either width, and a gather takes no masked tail (a tail's
+    // accesses are whole-vector moves), so no offset past vtrip is gathered out of order.
+    // A pair is one VPERMT2 a vector at 512, a group of three two (emitInterleaveZmm); an f64
+    // loop's float pair store is two ymm unpacks and a block shuffle (emitInterleave).
     // A scalar FP compare's mask (an if-converted select's VCMPSD / VCMPSS, and the FP logic of two
     // such masks) is a k register at 512 (VCMPPD into k, KANDQ ...), where there is no compare into
     // a vector: so only where every read of it is a blend's mask (VBLENDMPD), more mask logic, or a
@@ -6330,9 +6367,7 @@ std::string PlanRun::refusalAt512() {
             if (qwordSar) return renderInstr(*in) + " (a qword arithmetic shift)";
             const Op packed = packedOf(in->op);
             if (packed == OpRegistry::NOP) continue;
-            Instruction z{packed};
-            z.size = kMaxVecBytes;
-            if (!evexEncodable(z.core())) return renderInstr(*in) + " has no 512-bit packed form";
+            if (!hasZmmForm(packed)) return renderInstr(*in) + " has no 512-bit packed form";
         }
     }
     return why ? std::string(why) : std::string();
@@ -6563,11 +6598,13 @@ void PlanRun::checkExpansions() {
 VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
                  const DefBlockMap& defBlk, const DefInstrMap& defIns,
                  const ConstDefIndex& constDefs, const MentionIndex& mentions,
-                 const std::unordered_set<VReg>& usedAnywhere, bool pairsFirst) {
+                 const std::unordered_set<VReg>& usedAnywhere, bool pairsFirst,
+                 const std::function<const MemorySSAResult&()>& memorySsa) {
     std::optional<PlanRun> built;
     { CFG_PASS_TIME("LoopVec::P.Construct"); built.emplace(cfg, sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere); }
     PlanRun& run = *built;
     run.pairsFirst = pairsFirst;
+    run.memorySsa = memorySsa;
     // Each step timed under its own name: planLoop took 66 ms a loop in blas.sgemv (2026-11-19)
     // and one row could not say which step.
     { CFG_PASS_TIME("LoopVec::P.findShape"); run.findShape(); }
@@ -6680,18 +6717,26 @@ struct VecExpanded {
 // A constant trip (constantTrip) is two constants, so the vector loop's trip is one scalar
 // evolution can read: the unroller then sees it exact and unrolls by a divisor of it, with no
 // remainder loop.
-static std::pair<VReg, VReg> emitVectorTrip(ScevExpander& exp, const AffineIV& iv, VReg bound,
-                                            int vf, bool roundUp, bool leaveOne, InstrVec& c0) {
+struct VectorTrip {
+    VReg trip, vtrip;
+    int64_t tripConst, vtripConst;   // their values when constants, else -1
+};
+// The vector loop's iterations of a constant trip T (as emitVectorTrip's arguments).
+static int64_t constantVectorTrip(const AffineIV& iv, int64_t T, int vf, bool roundUp, bool leaveOne) {
+    const int64_t m = -static_cast<int64_t>(vf);
+    return roundUp ? ((T + iv.step - 1) & m) : leaveOne ? ((T - 1) & m) : (T & m);
+}
+static VectorTrip emitVectorTrip(ScevExpander& exp, const AffineIV& iv, VReg bound,
+                                 int vf, bool roundUp, bool leaveOne, InstrVec& c0) {
     if (const int64_t T = constantTrip(iv); T > 0) {
-        const int64_t m = -static_cast<int64_t>(vf);
-        const int64_t vt = roundUp ? ((T + iv.step - 1) & m) : leaveOne ? ((T - 1) & m) : (T & m);
+        const int64_t vt = constantVectorTrip(iv, T, vf, roundUp, leaveOne);
         const VReg trip = exp.mint(), vtrip = exp.mint();
         c0.push_back(Instr::mov_ri(trip, T));
         c0.push_back(Instr::mov_ri(vtrip, vt));
         CFG_DEBUG_PRINT("LoopVec", "  constant trip %lld: trip v%u and vtrip v%u = %lld (%d a vector iteration) as constants\n",
                         static_cast<long long>(T), static_cast<unsigned>(trip.num()), static_cast<unsigned>(vtrip.num()),
                         static_cast<long long>(vt), vf);
-        return {trip, vtrip};
+        return {trip, vtrip, T, vt};
     }
     VReg trip = exp.mint();
     // Descending (step -1, a `>` / `>=` latch): `init - bound`.
@@ -6723,7 +6768,16 @@ static std::pair<VReg, VReg> emitVectorTrip(ScevExpander& exp, const AffineIV& i
     } else {
         c0.push_back(Instr::and_ri(vtrip, trip, -static_cast<int64_t>(vf)));
     }
-    return {trip, vtrip};
+    return {trip, vtrip, -1, -1};
+}
+
+// `rd = init + n` (`init - n` counting down), the IV's value `n` iterations in: one constant
+// when both are, so the loop it bounds is one the full unroller's affine recognition reads as
+// constant-trip (it resolves a bound through copies, not arithmetic).
+static Instruction ivAfter(VReg rd, const AffineIV& iv, VReg n, int64_t nConst, bool down, uint8_t size) {
+    if (iv.initIsConst && nConst >= 0)
+        return withSize(Instr::mov_ri(rd, down ? iv.initConst - nConst : iv.initConst + nConst), size);
+    return withSize(down ? Instr::sub_rr(rd, iv.ivInit, n) : Instr::add_rr(rd, iv.ivInit, n), size);
 }
 
 // Build the vector loop beside the scalar one:
@@ -6867,6 +6921,7 @@ struct WidenRun {
     // ---- the entry check ----
     VReg bound = NO_REG;
     VReg trip = NO_REG, vtrip = NO_REG;
+    int64_t tripConst = -1, vtripConst = -1;   // VectorTrip's
     VReg w0 = NO_REG;
     VReg w0Off = NO_REG;
 
@@ -7077,6 +7132,13 @@ struct WidenRun {
     // vectors, so the vector loop runs every source iteration and nothing resumes the scalar loop.
     // Two groups a zmm leave a group to it.
     bool groupedWhole() const { return p.grouped && p.vf == std::llabs(iv.step); }
+    // A constant trip of whole vector iterations: the vector loop runs it all, so VM leaves
+    // without its trip compare -- unless an FP min / max needs that compare for its fallback.
+    bool constantWhole() const {
+        return tripConst > 0 && vtripConst == tripConst && !p.grouped &&
+               std::none_of(p.reductions.begin(), p.reductions.end(),
+                            [](const PlanReduction& r) { return r.fpMinMax; });
+    }
     VReg maskAnd(VReg a, VReg b);
     VReg maskAndNot(VReg a, VReg b);   // ~a & b
     VReg maskOr(VReg a, VReg b);
@@ -7136,9 +7198,22 @@ struct WidenRun {
     bool emitFpBranch(const Instruction* inp);
     bool emitInterleave(const Instruction* inp);
     template <class Next>
-    bool emitInterleavePairZmm(const Instruction* inp, const VecPlan::Interleave& g, Next next);
+    bool emitInterleaveZmm(const Instruction* inp, const VecPlan::Interleave& g, Next next);
     VReg pairPermuteIndex(bool merge, bool second);
     VReg pairIndex[4] = {NO_REG, NO_REG, NO_REG, NO_REG};   // pairPermuteIndex's, by (merge, second)
+    VReg triplePermuteIndex(bool merge, int which, int step);
+    std::map<int, VReg> tripleIndex;   // triplePermuteIndex's, by (merge, which, step)
+    // The permute indices' lane ops into VP, at the loop's lane width: dwords or qwords, n lanes.
+    struct IndexLanes {
+        WidenRun* run = nullptr;
+        int kind = 0;   // laneOffsetsOf's kind
+        Op add = OpRegistry::NOP, sub = OpRegistry::NOP, sll = OpRegistry::NOP, srl = OpRegistry::NOP;
+        int n = 0;
+        int log2n = 0;
+        VReg op(Op o, VReg a, VReg b) const;
+        VReg shift(Op o, VReg a, int count) const;
+    };
+    IndexLanes indexLanes();
     bool emitIntLane(const Instruction* inp, int chunk);
     bool emitBitMove(const Instruction* inp, int chunk);
     // The integer lanes' width: an integer loop's, or an FP loop's bit lanes' (its element's).
@@ -7268,7 +7343,9 @@ void WidenRun::makeBlocks() {
         findLowGuard = !(iv.initIsConst && iv.initConst >= findLo + (p.vf - 1));
     }
     if (headroom > 0) vcs.push_back(cfgMakeBlock(cfg, "vec.check.max").ir);
-    if (!p.early.sentinel) {   // a sentinel loop has no bound to test
+    // A sentinel loop has no bound to test, and a constant trip of at least one passes it: its
+    // `init` and `bound` are constants and the loop runs (a trip of 0 may be a do-while, which runs).
+    if (!p.early.sentinel && constantTrip(iv) <= 0) {
         VCE = cfgMakeBlock(cfg, "vec.check.entry").ir;
         vcs.push_back(VCE);
     }
@@ -7323,8 +7400,12 @@ void WidenRun::makeBlocks() {
         wrapLo = p.early.wrapSigned ? -(int64_t(1) << (bits - 1)) : 0;
         wrapHi = p.early.wrapSigned ? (int64_t(1) << (bits - 1)) - 1 : (int64_t(1) << bits) - 1;
     }
-    tailPlanned = tailEligible();
-    if (!tailPlanned && fullTailEligible()) tailPlanned = fullTailPlanned = true;
+    // A constant trip of whole vector iterations leaves no remainder for a tail: one would never
+    // run, and its indexed accesses keep a local buffer the loop sums into from scalar replacement.
+    const int64_t T = constantTrip(iv);
+    const bool remainder = T <= 0 || constantVectorTrip(iv, T, p.vf * p.parts, p.grouped, p.flatGaps) != T;
+    tailPlanned = remainder && tailEligible();
+    if (!tailPlanned && remainder && fullTailEligible()) tailPlanned = fullTailPlanned = true;
 }
 
 // `v` elements as bytes (VPMOVMSKB's bits), or bytes as elements (`down`), into `out`.
@@ -7427,10 +7508,12 @@ void WidenRun::emitEntryCheck() {
         ce.push_back(Instr::jmp(VC0));
     }
     InstrVec& c0 = VC0->instructions;
-    const std::pair<VReg, VReg> tripPair = sentinel ? std::pair<VReg, VReg>{NO_REG, NO_REG}
-                                        : emitVectorTrip(exp, iv, bound, p.vf * p.parts, p.grouped, p.flatGaps, c0);
-    trip = tripPair.first;
-    vtrip = tripPair.second;
+    const VectorTrip vt = sentinel ? VectorTrip{NO_REG, NO_REG, -1, -1}
+                                   : emitVectorTrip(exp, iv, bound, p.vf * p.parts, p.grouped, p.flatGaps, c0);
+    trip = vt.trip;
+    vtrip = vt.vtrip;
+    tripConst = vt.tripConst;
+    vtripConst = vt.vtripConst;
     w0 = iv.ivInit;                       // the first window's start
     w0Off = NO_REG;                       // ... and how many elements below `init` it is
     if (e4) {
@@ -7477,8 +7560,8 @@ void WidenRun::emitEntryCheck() {
         // (Rows of 1 to 15 elements measured +36% vectorized.)
         c0.push_back(Instr::cmp_ri(vtrip, 2 * p.vf));
         c0.push_back(Instr::jb(SP));
-    } else if (!tailPlanned) {   // with a tail, VP tests it: past the overlap checks
-        c0.push_back(Instr::cmp_ri(vtrip, 0));
+    } else if (!tailPlanned && vtripConst <= 0) {   // with a tail, VP tests it: past the overlap
+        c0.push_back(Instr::cmp_ri(vtrip, 0));      // checks; a constant vector trip needs none
         c0.push_back(Instr::je(SP));
     }
     c0.push_back(Instr::jmp(checkAfter(firstOverlap)));
@@ -9540,7 +9623,8 @@ void WidenRun::emitFlatChunkSum(int chunk) {
     }
     const Op addOp = !p.intLanes ? (p.f64 ? Op::VADDPD_RR : Op::VADDPS_RR)
                    : laneBytes == 8 ? Op::VPADDQ_RR : Op::VPADDD_RR;
-    const Instruction add = vop(addOp, exp.mintVector(W), flatAcc, chunkValue, W);
+    Instruction add = vop(addOp, exp.mintVector(W), flatAcc, chunkValue, W);
+    add.flags |= p.reductions.front().chain.front()->flags & FLAG_FP_UNFUSED;   // the sum's adds'
     VB->instructions.push_back(add);
     flatAcc = add.rd;
 }
@@ -9976,43 +10060,101 @@ VReg WidenRun::condMask(const LaneCond& c) {
 VReg WidenRun::pairPermuteIndex(bool merge, bool second) {
     const int key = (merge ? 2 : 0) + (second ? 1 : 0);
     if (pairIndex[key] != NO_REG) return pairIndex[key];
-    const bool q = laneBytes == 8;
-    const int kind = q ? 8 : 4;
-    auto op2 = [&](Op o, VReg a, VReg b) {
-        const Instruction v = vop(o, exp.mintVector(W), a, b, W);
-        ph.push_back(v);
-        return v.rd;
-    };
-    auto shiftBy = [&](Op o, VReg a, int count) {
-        Instruction v = vop(o, exp.mintVector(W), a, NO_REG, W);
-        v.imm = count;
-        ph.push_back(v);
-        return v.rd;
-    };
-    const Op add = q ? Op::VPADDQ_RR : Op::VPADDD_RR;
-    const int n = W / laneBytes;
+    const IndexLanes x = indexLanes();
     VReg idx;
     if (!merge) {
-        idx = laneOffsetsOf(2, kind);
-        if (second) idx = op2(add, idx, vectorOfImm(1));
+        idx = laneOffsetsOf(2, x.kind);
+        if (second) idx = x.op(x.add, idx, vectorOfImm(1));
     } else {
         // (k >> 1) + (k & 1) * n, plus n/2 for the upper half.
-        const VReg ramp = laneOffsetsOf(1, kind);
-        const VReg half = shiftBy(q ? Op::VPSRLQ_RRI : Op::VPSRLD_RRI, ramp, 1);
-        const VReg low = op2(Op::VPAND_RR, ramp, vectorOfImm(1));
-        int log2n = 0;
-        while ((1 << log2n) < n) ++log2n;
-        idx = op2(add, half, shiftBy(q ? Op::VPSLLQ_RRI : Op::VPSLLD_RRI, low, log2n));
-        if (second) idx = op2(add, idx, vectorOfImm(n / 2));
+        const VReg ramp = laneOffsetsOf(1, x.kind);
+        const VReg half = x.shift(x.srl, ramp, 1);
+        const VReg low = x.op(Op::VPAND_RR, ramp, vectorOfImm(1));
+        idx = x.op(x.add, half, x.shift(x.sll, low, x.log2n));
+        if (second) idx = x.op(x.add, idx, vectorOfImm(x.n / 2));
     }
     pairIndex[key] = idx;
     return idx;
 }
 
-// An interleave pair at 512 bits (emitInterleave): its loads split, or its store merged, by
-// two-table permutes. `next` steps an access to the group's next vector.
+// A group of three at 512 bits: each vector two two-table permutes, `step` 1 over the first two
+// tables and `step` 2 over that result and the third. n lanes a vector, lane j.
+//   Split, member `which` = m: lane j is element e = 3j + m of (L0, L1, L2). Step 1 takes e from
+//   (L0, L1) (an e of 2n or more reads a lane step 2 replaces); step 2 keeps lane j of the first
+//   table where e < 2n, else takes e - n -- lane e - 2n of L2.
+//   Merge, output vector `which` = o: lane j is element E = o n + j, member m = E mod 3's
+//   element k = E div 3 (k = (43 E) >> 7, exact for E < 64: 3n is at most 48). Step 1 takes k
+//   + m n from (A0, A1) (m = 2 reads a lane step 2 replaces); step 2 keeps lane j where m < 2,
+//   else takes n + k -- A2's lane k.
+// Step 2's choice is a mask, 0 - h, h the 0 / 1 of `e >= 2n` (e >> log2 2n) or of `m == 2`
+// (m >> 1): lane j + ((other - j) & mask).
+VReg WidenRun::triplePermuteIndex(bool merge, int which, int step) {
+    const int key = (merge ? 100 : 0) + which * 10 + step;
+    if (auto it = tripleIndex.find(key); it != tripleIndex.end()) return it->second;
+    const IndexLanes x = indexLanes();
+    const VReg j = laneOffsetsOf(1, x.kind);
+    auto times = [&](VReg v, std::initializer_list<int> shifts) {   // v times the sum of 2^s
+        VReg sum = NO_REG;
+        for (int s : shifts) {
+            const VReg t = s == 0 ? v : x.shift(x.sll, v, s);
+            sum = sum == NO_REG ? t : x.op(x.add, sum, t);
+        }
+        return sum;
+    };
+    auto choose = [&](VReg h, VReg other) {   // j where h is 0, `other` where it is 1
+        const VReg mask = x.op(x.sub, vectorOfImm(0), h);
+        return x.op(x.add, j, x.op(Op::VPAND_RR, x.op(x.sub, other, j), mask));
+    };
+    VReg idx;
+    if (!merge) {
+        VReg e = laneOffsetsOf(3, x.kind);
+        if (which != 0) e = x.op(x.add, e, vectorOfImm(which));
+        idx = step == 1 ? e : choose(x.shift(x.srl, e, x.log2n + 1), x.op(x.sub, e, vectorOfImm(x.n)));
+    } else {
+        VReg e = j;
+        if (which != 0) e = x.op(x.add, e, vectorOfImm(which * x.n));
+        const VReg k = x.shift(x.srl, times(e, {5, 3, 1, 0}), 7);
+        const VReg m = x.op(x.sub, e, times(k, {1, 0}));
+        idx = step == 1 ? x.op(x.add, k, x.shift(x.sll, m, x.log2n))
+                        : choose(x.shift(x.srl, m, 1), x.op(x.add, k, vectorOfImm(x.n)));
+    }
+    tripleIndex.emplace(key, idx);
+    return idx;
+}
+
+// The lane ops an index vector is built with in VP, at the loop's lane width (dwords or qwords).
+WidenRun::IndexLanes WidenRun::indexLanes() {
+    const bool q = laneBytes == 8;
+    IndexLanes x;
+    x.run = this;
+    x.kind = q ? 8 : 4;
+    x.add = q ? Op::VPADDQ_RR : Op::VPADDD_RR;
+    x.sub = q ? Op::VPSUBQ_RR : Op::VPSUBD_RR;
+    x.sll = q ? Op::VPSLLQ_RRI : Op::VPSLLD_RRI;
+    x.srl = q ? Op::VPSRLQ_RRI : Op::VPSRLD_RRI;
+    x.n = W / laneBytes;
+    while ((1 << x.log2n) < x.n) ++x.log2n;
+    return x;
+}
+
+VReg WidenRun::IndexLanes::op(Op o, VReg a, VReg b) const {
+    const Instruction v = vop(o, run->exp.mintVector(run->W), a, b, run->W);
+    run->ph.push_back(v);
+    return v.rd;
+}
+
+VReg WidenRun::IndexLanes::shift(Op o, VReg a, int count) const {
+    Instruction v = vop(o, run->exp.mintVector(run->W), a, NO_REG, run->W);
+    v.imm = count;
+    run->ph.push_back(v);
+    return v.rd;
+}
+
+// An interleave group of two or three at 512 bits (emitInterleave): its loads split, or its store
+// merged, by two-table permutes -- one a vector for a pair, two for three (triplePermuteIndex).
+// `next` steps an access to the group's next vector.
 template <class Next>
-bool WidenRun::emitInterleavePairZmm(const Instruction* inp, const VecPlan::Interleave& g, Next next) {
+bool WidenRun::emitInterleaveZmm(const Instruction* inp, const VecPlan::Interleave& g, Next next) {
     const Instruction& in = *inp;
     const Op permOp = laneBytes == 4 ? Op::PERMT2_PS_RRR : Op::PERMT2_PD_RRR;
     auto permute = [&](VReg idx, VReg t0, VReg t1) {
@@ -10020,6 +10162,14 @@ bool WidenRun::emitInterleavePairZmm(const Instruction* inp, const VecPlan::Inte
         v.rs3 = t1;
         VB->instructions.push_back(v);
         return v.rd;
+    };
+    const size_t N = g.lane.size();
+    if (N != 2 && N != 3) throw std::logic_error("widenLoop: an interleave group of " + std::to_string(N));
+    // Vector `which` of the split (merge): member which's lanes (the stored vector which's).
+    auto shuffled = [&](bool merge, int which, const std::vector<VReg>& t) {
+        if (N == 2) return permute(pairPermuteIndex(merge, which == 1), t[0], t[1]);
+        const VReg first = permute(triplePermuteIndex(merge, which, 1), t[0], t[1]);
+        return permute(triplePermuteIndex(merge, which, 2), first, t[2]);
     };
     if (!g.store) {
         auto at = [&](const Instruction* m) { return std::find(p.body.begin(), p.body.end(), m); };
@@ -10033,27 +10183,33 @@ bool WidenRun::emitInterleavePairZmm(const Instruction* inp, const VecPlan::Inte
         l0.op = Op::VMOVUPD_RM;
         l0.rd = exp.mintVector(W);
         l0.size = W;
-        Instruction l1 = next(l0);
-        l1.rd = exp.mintVector(W);
-        VB->instructions.push_back(l0);
-        VB->instructions.push_back(l1);
-        M[g.lane[0]->rd] = permute(pairPermuteIndex(false, false), l0.rd, l1.rd);
-        M[g.lane[1]->rd] = permute(pairPermuteIndex(false, true), l0.rd, l1.rd);
+        std::vector<Instruction> loads{l0};
+        while (loads.size() < N) {
+            loads.push_back(next(loads.back()));
+            loads.back().rd = exp.mintVector(W);
+        }
+        std::vector<VReg> t;
+        for (const Instruction& l : loads) {
+            VB->instructions.push_back(l);
+            t.push_back(l.rd);
+        }
+        for (size_t m = 0; m < N; ++m) M[g.lane[m]->rd] = shuffled(false, static_cast<int>(m), t);
         for (const Instruction* m : g.lane) vec.insert(m->rd);
-        CFG_DEBUG_PRINT("LoopVec", "  %s: an interleave pair's loads split by VPERMT2 (zmm)\n", fn.name.c_str());
+        CFG_DEBUG_PRINT("LoopVec", "  %s: an interleave group of %zu's loads split by VPERMT2 (zmm)\n", fn.name.c_str(), N);
         return true;
     }
     if (++storeSeen[&g] < g.lane.size()) return true;   // written at the last member
-    const VReg even = vectorOf(g.lane[0]->rs1), odd = vectorOf(g.lane[1]->rs1);
+    std::vector<VReg> members;
+    for (const Instruction* m : g.lane) members.push_back(vectorOf(m->rs1));
     Instruction s = cfgCloneRemap(*g.lane[0], M);
     s.op = Op::VMOVUPD_MR;
     s.size = W;
-    s.rs1 = permute(pairPermuteIndex(true, false), even, odd);
-    VB->instructions.push_back(s);
-    s = next(s);
-    s.rs1 = permute(pairPermuteIndex(true, true), even, odd);
-    VB->instructions.push_back(s);
-    CFG_DEBUG_PRINT("LoopVec", "  %s: an interleave pair's store merged by VPERMT2 (zmm)\n", fn.name.c_str());
+    for (size_t o = 0; o < N; ++o) {
+        if (o > 0) s = next(s);
+        s.rs1 = shuffled(true, static_cast<int>(o), members);
+        VB->instructions.push_back(s);
+    }
+    CFG_DEBUG_PRINT("LoopVec", "  %s: an interleave group of %zu's store merged by VPERMT2 (zmm)\n", fn.name.c_str(), N);
     return true;
 }
 
@@ -10069,11 +10225,11 @@ bool WidenRun::emitInterleave(const Instruction* inp) {
             a->disp += width;
             return c;
         };
-        // A pair at 512 bits: two-table permutes (VPERMT2PD / PS) over the group's two vectors.
-        // Split: member m is lanes m, m+2, ... of (L0, L1); merge: the vectors' lanes 0, n, 1, n+1,
-        // ... of (even, odd) and their upper half. Each in element order: no VPERMPD.
-        if (kMasks() && g->lane.size() == 2 && !(p.halfF32 && g->lane[0]->size == 4))
-            return emitInterleavePairZmm(inp, *g, secondHalf);
+        // A pair or a group of three at 512 bits: two-table permutes (VPERMT2PD / PS) over the
+        // group's vectors. A pair's split: member m is lanes m, m+2, ... of (L0, L1); its merge:
+        // the vectors' lanes 0, n, 1, n+1, ... of (even, odd) and their upper half. Three: two
+        // permutes a vector (triplePermuteIndex). Each in element order: no VPERMPD.
+        if (kMasks() && !(p.halfF32 && g->lane[0]->size == 4)) return emitInterleaveZmm(inp, *g, secondHalf);
         auto perm = [&](VReg x) {                 // qwords 0,2,1,3: the even / odd split's order
             if (!p.interleaveInOrder) return x;
             Instruction v = vop(Op::VPERMPD_RRI, exp.mintVector(W), x, NO_REG, W);
@@ -10171,30 +10327,46 @@ bool WidenRun::emitInterleave(const Instruction* inp) {
         }
         if (++storeSeen[g] < g->lane.size()) return true;   // written at the last member
         // An f64 loop's float pair (halfF32): each lane's two floats one qword, from the members'
-        // four-float vectors. VUNPCKL/HPS pairs them; in the split's order (lanes 0,2,1,3) that
-        // gives qwords 0,2 and 1,3, which VUNPCKL/HPD puts back in element order. Two 16-byte stores.
+        // half-width float vectors. VUNPCKL/HPS pairs them. At 256 bits (four floats an xmm), in
+        // the split's order (lanes 0,2,1,3) that gives qwords 0,2 and 1,3, which VUNPCKL/HPD puts
+        // back in element order; two 16-byte stores. At 512 (eight floats a ymm, in element order:
+        // emitInterleaveZmm's groups are) the in-lane unpacks give pairs 0,1 | 4,5 and 2,3 | 6,7:
+        // joined, the 128-bit blocks are pairs 01 45 23 67, which VSHUFF64X2 0xD8 orders for one
+        // 64-byte store.
         if (p.halfF32 && g->lane[0]->size == 4) {
             if (g->lane.size() != 2) throw std::logic_error("widenLoop: a half-width float group of other than two");
-            auto shuffle16 = [&](Op op, VReg x, VReg y) {
-                Instruction v = vop(op, exp.mintVector(kXmmBytes), x, y, kXmmBytes);
+            auto shuffleHalf = [&](Op op, VReg x, VReg y) {
+                Instruction v = vop(op, exp.mintVector(HW), x, y, HW);
                 VB->instructions.push_back(v);
                 return v.rd;
             };
             const VReg a = vectorOfFor(g->lane[0]->rs1, true), b = vectorOfFor(g->lane[1]->rs1, true);
-            VReg lo = shuffle16(Op::VUNPCKLPS_RR, a, b), hi = shuffle16(Op::VUNPCKHPS_RR, a, b);
+            VReg lo = shuffleHalf(Op::VUNPCKLPS_RR, a, b), hi = shuffleHalf(Op::VUNPCKHPS_RR, a, b);
+            if (W == kMaxVecBytes) {
+                const VReg joined = joinHalves(lo, hi, VB->instructions);
+                Instruction v = vop(Op::VSHUFF64X2_RRRI, exp.mintVector(W), joined, joined, W);
+                v.imm = 0xD8;
+                VB->instructions.push_back(v);
+                Instruction s = cfgCloneRemap(*g->lane[0], M);
+                s.op = Op::VMOVUPD_MR;
+                s.size = W;
+                s.rs1 = v.rd;
+                VB->instructions.push_back(s);
+                return true;
+            }
             if (!p.interleaveInOrder) {
                 const VReg l = lo;
-                lo = shuffle16(Op::VUNPCKLPD_RR, l, hi);
-                hi = shuffle16(Op::VUNPCKHPD_RR, l, hi);
+                lo = shuffleHalf(Op::VUNPCKLPD_RR, l, hi);
+                hi = shuffleHalf(Op::VUNPCKHPD_RR, l, hi);
             }
             Instruction s = cfgCloneRemap(*g->lane[0], M);
             s.op = Op::VMOVUPD_MR;
-            s.size = kXmmBytes;
+            s.size = HW;
             s.rs1 = lo;
             VB->instructions.push_back(s);
             OpndAddr* ad = std::get_if<OpndAddr>(&s.operand);
             if (!ad) throw std::logic_error("widenLoop: an interleave group's access has no register address");
-            ad->disp += kXmmBytes;
+            ad->disp += HW;
             s.rs1 = hi;
             VB->instructions.push_back(s);
             return true;
@@ -11598,8 +11770,7 @@ void WidenRun::emitVectorPreheader() {
     // for a find-first loop the bound itself, the windows covering every element.
     if (e4 && !sentinel) ph.push_back(withSize(Instr::mov_rr(vend, bound), ivSize));
     else if (!e4)
-        ph.push_back(withSize(p.descending ? Instr::sub_rr(vend, iv.ivInit, vtrip) : Instr::add_rr(vend, iv.ivInit, vtrip),
-                              ivSize));
+        ph.push_back(ivAfter(vend, iv, vtrip, vtripConst, p.descending, ivSize));
     // Window groups (gcc's find-first loop): `findGroup` windows a test -- each VB's window
     // body cloned at `g + k * VF`, their masks OR'ed, one VPMOVMSKB -- while every window of
     // the group, and one past it, starts below `bound` (each then lies in a page the scalar
@@ -11608,9 +11779,11 @@ void WidenRun::emitVectorPreheader() {
     VGE = windowGroups ? cfgMakeBlock(cfg, "vec.group.entry").ir : nullptr;
     if (tailPlanned) {
         // No whole vector iteration: straight to the tail, or (no tail after all) the scalar loop.
-        if (anyTail()) ph.push_back(withSize(Instr::add_rr(tend, iv.ivInit, trip), ivSize));
-        ph.push_back(Instr::cmp_ri(vtrip, 0));
-        ph.push_back(Instr::je(anyTail() ? TC : SP));
+        if (anyTail()) ph.push_back(ivAfter(tend, iv, trip, tripConst, false, ivSize));
+        if (vtripConst <= 0) {
+            ph.push_back(Instr::cmp_ri(vtrip, 0));
+            ph.push_back(Instr::je(anyTail() ? TC : SP));
+        }
     }
     ph.push_back(Instr::jmp(windowGroups ? VGE : VH));
     VP->instructions = std::move(ph);
@@ -11882,35 +12055,8 @@ void WidenRun::emitMiddleTotals() {
             VM->instructions.push_back(
                 Instr::vblendv_rr(r.bytes == 4 ? Op::VBLENDVPS_RR : Op::VBLENDVPD_RR, rd, a, b, m, size));
         };
-        // A zmm's upper 256 bits onto its lower 256 first (VEXTRACT*64X4, EVEX only): the ymm fold
-        // below then reads a ymm. `foldBytes` is the width `last` holds.
-        uint8_t foldBytes = W;
-        if (W == kMaxVecBytes) {
-            Instruction h4 = vop(r.isInt ? Op::VEXTRACTI64X4_RRI : Op::VEXTRACTF64X4_RRI,
-                                 exp.mintVector(kYmmBytes), last, NO_REG, W);
-            h4.imm = 1;
-            VM->instructions.push_back(h4);
-            const VReg s0 = exp.mintVector(kYmmBytes);
-            combine(s0, last, h4.rd, kYmmBytes);
-            last = s0;
-            foldBytes = kYmmBytes;
-        }
-        Instruction hi = vop(Op::VEXTRACTF128_RRI, exp.mintVector(kXmmBytes), last, NO_REG, foldBytes);
-        hi.imm = 1;
-        VM->instructions.push_back(hi);
-        const VReg s1 = exp.mintVector(kXmmBytes), t1 = exp.mintVector(kXmmBytes);
-        combine(s1, last, hi.rd, kXmmBytes);                                          // the halves
-        VM->instructions.push_back(vop(Op::VUNPCKHPD_RR, t1, s1, s1, kXmmBytes));    // the high 64 bits down
-        VReg lo = s1, up = t1;
-        if (four) {
-            const VReg s2 = exp.mintVector(kXmmBytes), t2 = exp.mintVector(kXmmBytes);
-            combine(s2, s1, t1, kXmmBytes);                                           // 4 -> 2 lanes
-            Instruction sh = vop(Op::VSHUFPS_RRRI, t2, s2, s2, kXmmBytes);
-            sh.imm = 1;                                                        // lane 1 to lane 0
-            VM->instructions.push_back(sh);
-            lo = s2;
-            up = t2;
-        }
+        const LaneFold fold = emitLaneFold(last, W, r.isInt, four, exp.minter(), VM->instructions, combine);
+        const VReg lo = fold.lo, up = fold.up;
         const VReg sum = exp.mintLike(r.acc);
         if (r.fpMinMax) {
             combine(sum, lo, up, kXmmBytes);   // lane 0 (every lane started at `init`)
@@ -11947,9 +12093,10 @@ void WidenRun::emitMiddleEnd() {
     if (VM) {
         if (cleanUpper) VM->instructions.push_back(Instruction{Op::VZEROUPPER});
         vmAfterSums = VM->instructions.size();
-        if (groupedWhole() || e4 || maskedTail) {
+        if (groupedWhole() || e4 || maskedTail || constantWhole()) {
             // Every source iteration ran vectorized (the trip was rounded up to them, the
-            // find-first windows covered it, or the masked tail ran the rest).
+            // find-first windows covered it, the masked tail ran the rest, or a constant trip
+            // is whole vectors).
             VM->instructions.push_back(Instr::jmp(E));
         } else if (fullTail) {
             // Done when the tail stopped at the trip's end; else fewer than VF are left, for the
@@ -12117,14 +12264,26 @@ void WidenRun::emitExitValues() {
 }
 
 void WidenRun::emitResumeValues() {
-    // Each induction where VM hands the scalar loop the rest of the trip: `init + step * vtrip`.
-    if (VM && !e4 && !groupedWhole())
+    // Each induction where VM hands the scalar loop the rest of the trip: `init + step * n`, n the
+    // iterations the vector loop ran. vtrip is in the IV's units, so n is vtrip over the IV's
+    // step: a grouped body's IV moves a group an iteration (two groups a zmm leave one group to
+    // the scalar loop). The step divides VF, a power of two, so it is one too.
+    if (VM && !e4 && !groupedWhole() && !p.inductions.empty()) {
+        const int64_t per = std::llabs(iv.step);
+        if (!std::has_single_bit(static_cast<uint64_t>(per)))
+            throw std::logic_error("widenLoop: an induction's resume under an IV step of " + std::to_string(per));
+        VReg iters = vtrip;
+        if (per > 1) {
+            iters = exp.mint();
+            vmPre.push_back(Instr::shr_ri(iters, vtrip, static_cast<uint8_t>(std::countr_zero(static_cast<uint64_t>(per)))));
+        }
         for (size_t k = 0; k < p.inductions.size(); ++k) {
             const VReg t = exp.mint();
             indResume[k] = exp.mintLike(p.inductions[k].phi->rd);
-            vmPre.push_back(Instr::imul_ri(t, vtrip, p.inductions[k].step));
+            vmPre.push_back(Instr::imul_ri(t, iters, p.inductions[k].step));
             vmPre.push_back(Instr::add_rr(indResume[k], p.inductions[k].init, t));
         }
+    }
     // An FP min / max whose result is a zero may hold the other zero's sign than the scalar
     // loop would: VM then resumes the scalar loop at the start, every carried value from its
     // start, and does not exit (planLoop admits one only where nothing else carries state).
@@ -12291,7 +12450,8 @@ struct OuterPlan {
     const Instruction* guardCmp = nullptr;      // a range-for's: L's header tests K's first trip
     std::vector<std::string> declines, notes;
     bool f64 = true;
-    int vf = 4;
+    uint8_t vecBytes = kLoopVecBytes;            // the vectors': a ymm, or a zmm at 512 bits
+    int vf = 4;                                  // vecBytes / the element
     int ic = 1;                                  // vectors of L's IV per vector iteration
     std::unordered_set<VReg> varying;           // values that differ per lane
     std::vector<CFGBlock*> blocks;              // clone order: L's header, K's, L's latch
@@ -12349,8 +12509,11 @@ static bool leavesOutside(const Scev* s, LoopInfo* L, const DefBlockMap& defBlk,
     return true;
 }
 
+// `remainder`: L is the scalar nest a zmm nest leaves its last iterations to (fewer than VF * IC
+// of them), widened at 256 bits, one vector an iteration: up to 7 floats or 3 doubles stay scalar.
 static OuterPlan planOuterLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
-                               const DefBlockMap& defBlk, const ConstDefIndex& constDefs, const MentionIndex& mentions) {
+                               const DefBlockMap& defBlk, const ConstDefIndex& constDefs, const MentionIndex& mentions,
+                               bool remainder, const std::function<const MemorySSAResult&()>& memorySsa) {
     const Function& fn = *cfg.function;
     OuterPlan p;
     p.L = L;
@@ -12453,8 +12616,7 @@ static OuterPlan planOuterLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp
     p.blocks.push_back(ik.header);
     if (ik.latch != ik.header) p.blocks.push_back(ik.latch);
     p.blocks.push_back(LL);
-    const Instruction* innerCmp = latchIvCompare(ik.latch->irBlock, ik.ivStepped);
-    if (!innerCmp) innerCmp = latchIvCompare(ik.latch->irBlock, resolveCopy(K, ik.ivStepped));
+    const Instruction* innerCmp = latchIvCompare(K, ik.latch->irBlock, ik.ivStepped);
     if (!innerCmp) { declines.push_back("the inner latch does not compare its stepped IV"); return p; }
     p.innerCmp = innerCmp;
 
@@ -12652,19 +12814,43 @@ static OuterPlan planOuterLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp
     p.f64 = !sawF32;
     for (CFGBlock* B : p.blocks)
         for (const Instruction& in : B->irBlock->instructions) declineOtherWidthFpOp(in, p.f64, declines);
-    p.vf = p.f64 ? 4 : 8;
     if (!declines.empty()) return p;
+
+    // The width: a zmm at a 512-bit target where every packed op the clone makes has a 512-bit
+    // (EVEX) form; the transposes, lane assembly and extraction have both widths.
+    if (remainder) {
+        p.notes.push_back("256 bits, one vector an iteration: the remainder of a zmm nest");
+    } else if (targetIsa().vectorBits >= 512) {
+        std::string narrow;
+        for (CFGBlock* B : p.blocks)
+            for (const Instruction& in : B->irBlock->instructions) {
+                const Op packed = packedOf(in.op);
+                if (packed == OpRegistry::NOP || !narrow.empty()) continue;
+                if (!hasZmmForm(packed)) narrow = renderInstr(in) + " has no 512-bit packed form";
+            }
+        // A constant trip under a zmm's lanes runs no zmm iteration: its remainder nest would
+        // do all the work (a 4x4 block's rows at eight doubles a vector).
+        const int64_t zmmLanes = static_cast<int64_t>(kMaxVecBytes / (p.f64 ? 8 : 4));
+        if (const int64_t trip = constantTrip(p.iv); narrow.empty() && trip >= 0 && trip < zmmLanes)
+            narrow = "a constant trip of " + std::to_string(trip) + ", under one zmm of " + std::to_string(zmmLanes);
+        if (narrow.empty()) p.vecBytes = static_cast<uint8_t>(kMaxVecBytes);
+        else p.notes.push_back("256 bits: " + narrow);
+    }
+    p.vf = p.vecBytes / (p.f64 ? 8 : 4);
 
     // Interleave: a reduction K carries per lane is one add chain per vector, latency-bound;
     // `ic` vectors of L's IV at once are `ic` independent chains, the uniform loads and the
-    // address arithmetic shared. Each chain holds its accumulator and a product across K.
+    // address arithmetic shared. Each chain holds its accumulator and a product across K, in
+    // the registers a few uniform values leave: the sixteen a ymm nest's VEX ops can name, or
+    // at zmm, every op EVEX, the whole file.
     static const int icFlag = static_cast<int>(kLoopVecInterleave.asInt());
     if (icFlag != 1 && icFlag != 2 && icFlag != 4 && icFlag != 8)
         throw std::invalid_argument("loop-vectorize-interleave must be 1, 2, 4 or 8, not " +
                                     std::to_string(icFlag));
-    if (reductions > 0) {
+    if (reductions > 0 && !remainder) {
+        const int regs = static_cast<int>(p.vecBytes == kMaxVecBytes ? allocatableXmmCount() : xmmPressureBudget());
         p.ic = icFlag;
-        while (p.ic > 1 && 2 * reductions * p.ic > 12) p.ic /= 2;   // 16 ymm, a few uniform
+        while (p.ic > 1 && 2 * reductions * p.ic > regs - 4) p.ic /= 2;
     }
 
     // The range check: every store against every other access whose address differs.
@@ -12688,7 +12874,7 @@ static OuterPlan planOuterLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp
             const NestAccess& a = p.accesses[i];
             const NestAccess& b = p.accesses[j];
             if (!a.store && !b.store) continue;
-            if (accessesSeparated(*a.in, *b.in)) continue;
+            if (accessesDisjoint(*a.in, *b.in, L, memorySsa)) continue;
             if (a.addr == b.addr) continue;    // one element, each lane its own, in order
             p.checks.push_back({i, j});
         }
@@ -12751,6 +12937,7 @@ struct OuterWidenRun {
     BasicBlock* SP = nullptr;
     VReg trip = NO_REG;
     VReg vtrip = NO_REG;
+    int64_t vtripConst = -1;   // VectorTrip's
     int step = 0;
 
     // The clone. `M` maps every value to its counterpart -- a per-lane vector to copy 0's;
@@ -12762,7 +12949,7 @@ struct OuterWidenRun {
     std::unordered_set<VReg> vec{}, rep{};
     std::map<std::pair<VReg, const BasicBlock*>, VReg> bcast{};   // (uniform value, block) -> broadcast
     InstrVec ph{};
-    const uint8_t W = kLoopVecBytes;
+    const uint8_t W = p.vecBytes;
     VReg vj = NO_REG;
     VReg vnext = NO_REG;
     VReg vend = NO_REG;
@@ -12855,11 +13042,14 @@ void OuterWidenRun::emitEntryCheck() {
         VC0->instructions.push_back(Instr::mov_ri(bound, iv.boundConst));
     }
     step = p.vf * p.ic;
-    const auto [tripReg, vtripReg] = emitVectorTrip(exp, iv, bound, step, false, false, VC0->instructions);
-    trip = tripReg;
-    vtrip = vtripReg;
-    VC0->instructions.push_back(Instr::cmp_ri(vtrip, 0));
-    VC0->instructions.push_back(Instr::je(SP));
+    const VectorTrip vt = emitVectorTrip(exp, iv, bound, step, false, false, VC0->instructions);
+    trip = vt.trip;
+    vtrip = vt.vtrip;
+    vtripConst = vt.vtripConst;
+    if (vtripConst <= 0) {   // a constant vector trip runs
+        VC0->instructions.push_back(Instr::cmp_ri(vtrip, 0));
+        VC0->instructions.push_back(Instr::je(SP));
+    }
     VC0->instructions.push_back(Instr::jmp(vcs.size() > 1 ? vcs[1] : VP));
 }
 
@@ -13220,10 +13410,11 @@ void OuterWidenRun::cloneTransposed() {
         kbound = exp.mint();
         KCP->instructions.push_back(Instr::mov_ri(kbound, ik.boundConst));
     }
-    const auto [ktrip, kvt] = emitVectorTrip(exp, kAt, kbound, p.vf, false, false, KCP->instructions);
+    const VectorTrip kt = emitVectorTrip(exp, kAt, kbound, p.vf, false, false, KCP->instructions);
+    const VReg ktrip = kt.trip, kvt = kt.vtrip;
     const VReg kvend = exp.mintLike(ik.ivPhiResult), kend = exp.mintLike(ik.ivPhiResult);
-    KCP->instructions.push_back(withSize(Instr::add_rr(kvend, kAt.ivInit, kvt), ivKSize));
-    KCP->instructions.push_back(withSize(Instr::add_rr(kend, kAt.ivInit, ktrip), ivKSize));
+    KCP->instructions.push_back(ivAfter(kvend, kAt, kvt, kt.vtripConst, false, ivKSize));
+    KCP->instructions.push_back(ivAfter(kend, kAt, ktrip, kt.tripConst, false, ivKSize));
     KCP->instructions.push_back(Instr::cmp_ri(kvt, 0));
     KCP->instructions.push_back(Instr::je(KRP));
     KCP->instructions.push_back(Instr::jmp(KC));
@@ -13266,7 +13457,7 @@ void OuterWidenRun::cloneTransposed() {
                             kc.push_back(c);
                             rows.push_back(c.rd);
                         }
-                        loaded[&in] = emitTranspose(rows, p.f64, exp.minter(), kc);
+                        loaded[&in] = emitTranspose(rows, p.f64, W, exp.minter(), kc);
                     }
                     bind(in.rd, 0, loaded.at(&in)[j], true);
                     continue;
@@ -13275,7 +13466,7 @@ void OuterWidenRun::cloneTransposed() {
                 if (j == 0) h.ea = laneAddr(in, kc);
                 h.vals.push_back(vectorOf(in.rs1, 0, KC, kc));
                 if (j + 1 < vf) continue;
-                const std::vector<VReg> cols = emitTranspose(h.vals, p.f64, exp.minter(), kc);
+                const std::vector<VReg> cols = emitTranspose(h.vals, p.f64, W, exp.minter(), kc);
                 for (size_t l = 0; l < vf; ++l) {
                     Instruction c = packedAt(in, laneAt(h.ea, a, l));
                     c.rs1 = cols[l];
@@ -13314,13 +13505,13 @@ void OuterWidenRun::cloneTransposed() {
                     kr.push_back(c);
                     lanes.push_back(c.rd);
                 }
-                bind(in.rd, 0, emitAssembleLanes(lanes, p.f64, exp.minter(), kr), true);
+                bind(in.rd, 0, emitAssembleLanes(lanes, p.f64, W, exp.minter(), kr), true);
                 continue;
             }
             const VReg v = vectorOf(in.rs1, 0, KR, kr);
             for (size_t l = 0; l < vf; ++l) {
                 Instruction c = scalarAt(in, laneAt(ea, a, l));
-                c.rs1 = emitExtractLane(v, static_cast<int>(l), p.f64, exp.minter(), kr);
+                c.rs1 = emitExtractLane(v, static_cast<int>(l), p.f64, W, exp.minter(), kr);
                 kr.push_back(c);
             }
         }
@@ -13372,7 +13563,7 @@ void OuterWidenRun::closePhis() {
 }
 
 void OuterWidenRun::emitTail() {
-    ph.push_back(withSize(Instr::add_rr(vend, iv.ivInit, vtrip), ivSize));
+    ph.push_back(ivAfter(vend, iv, vtrip, vtripConst, false, ivSize));
     ph.push_back(Instr::jmp(VH));
     VP->instructions = std::move(ph);
 
@@ -13497,10 +13688,13 @@ struct ScalarFirst {
     std::vector<BasicBlock*> pending;
 };
 
+// `outerRemainders`: the headers of the scalar nests zmm outer nests resume in, each planned
+// again (deferred) as a remainder (planOuterLoop).
 static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
                            const std::unordered_set<const BasicBlock*>* only,
                            std::unordered_set<const BasicBlock*>& deferred,
-                           std::unordered_set<const BasicBlock*>& bodies, ScalarFirst& sf) {
+                           std::unordered_set<const BasicBlock*>& bodies, ScalarFirst& sf,
+                           std::unordered_set<const BasicBlock*>& outerRemainders) {
     am.getResult<LoopAnalysis>(cfg);
     // A function with no loop to plan (an innermost one, or one around a single innermost one)
     // needs none of the round's whole-function setup below.
@@ -13519,7 +13713,13 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
 
     // Query: every innermost loop's plan, before any edit.
     std::vector<VecPlan> plans;
-    std::shared_ptr<const MemorySSAResult> mssa;   // built only for a loop full unrolling takes
+    // Built on first request: a loop full unrolling takes, a pair of accesses only the objects
+    // they name separate. Every plan of the round is made before its first edit.
+    std::shared_ptr<const MemorySSAResult> mssa;
+    const std::function<const MemorySSAResult&()> memorySsa = [&]() -> const MemorySSAResult& {
+        if (!mssa) mssa = am.getResult<MemorySSAAnalysis>(cfg);
+        return *mssa;
+    };
     // Whether a block's innermost loop may yet be flattened by full unrolling, asked once a loop.
     std::unordered_map<const LoopInfo*, bool> flattened;
     auto flattens = [&](const CFGBlock* B) {
@@ -13540,13 +13740,15 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
             CFG_PASS_COUNT("LoopVec::Plan.Loops(1ms=1)", 1);
             {
                 CFG_PASS_TIME("LoopVec::Plan.PlanLoop");
-                plans.push_back(planLoop(cfg, *sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere, false));
+                plans.push_back(planLoop(cfg, *sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere, false,
+                                         memorySsa));
             }
             // A loop of floats and doubles the f64 loop's half-width floats could not take: an f32
             // loop of double pairs, else the first plan with the second's reasons as notes.
             if (!plans.back().declines.empty() && plans.back().halfF32 && kLoopVecF64Pairs.asBool()) {
                 CFG_PASS_TIME("LoopVec::Plan.PlanLoopPairs");
-                VecPlan alt = planLoop(cfg, *sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere, true);
+                VecPlan alt = planLoop(cfg, *sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere, true,
+                                       memorySsa);
                 if (alt.pairF64 && alt.declines.empty()) {
                     plans.back() = std::move(alt);
                 } else {
@@ -13577,9 +13779,8 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
             if (!late && plans.back().declines.empty() && kLoopVecDeferLocal.asBool() &&
                 [&] { CFG_PASS_TIME("LoopVec::Plan.FullUnrollEarly"); return fullUnrollTakes(cfg, L, *sev, constDefs, mentions); }()) {
                 CFG_PASS_TIME("LoopVec::Plan.PromotableLocal");
-                if (!mssa) mssa = am.getResult<MemorySSAAnalysis>(cfg);
                 std::string keptBy;
-                if (touchesPromotableLocal(cfg, L, *mssa, flattens, keptBy))
+                if (touchesPromotableLocal(cfg, L, memorySsa(), flattens, keptBy))
                     plans.back().declines.push_back("a trip full unrolling flattens, over a local buffer it promotes");
                 else if (!keptBy.empty())
                     plans.back().notes.push_back("not left to full unrolling: the local stays memory for an indexed "
@@ -13611,7 +13812,8 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
             if (only && !only->count(L->header->irBlock)) continue;
             auto inner = innerWidens.find(L->children[0]);
             if (inner != innerWidens.end() && inner->second->unitStrides.empty()) continue;
-            outers.push_back(planOuterLoop(cfg, *sev, exp, L, defBlk, constDefs, mentions));
+            outers.push_back(planOuterLoop(cfg, *sev, exp, L, defBlk, constDefs, mentions,
+                                           outerRemainders.count(L->header->irBlock) != 0, memorySsa));
             OuterPlan& op = outers.back();
             if (inner != innerWidens.end() && op.declines.empty()) {
                 if (op.transposed)
@@ -13777,6 +13979,13 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
         }
         widenOuterLoop(cfg, exp, *chosenOuter[i], outerExpanded[i], cleanUpper, fixups);
         ++widened;
+        // A zmm nest leaves up to VF * IC - 1 iterations to the scalar nest, headed by L's own
+        // header still: planned again, as their remainder.
+        if (chosenOuter[i]->vecBytes == kMaxVecBytes) {
+            BasicBlock* h = chosenOuter[i]->L->header->irBlock;
+            deferred.insert(h);
+            outerRemainders.insert(h);
+        }
     }
     cfg.rebuildEdges();
     applyPhiFixups(fixups);
@@ -13969,15 +14178,15 @@ static bool vectorizeLoops(CFG& cfg, AnalysisManager& am, bool late, const std::
     static const int scalarFirstTrips = kLoopVecScalarFirst.asInt();
     ScalarFirst sf;
     sf.trips = late ? 0 : scalarFirstTrips;
-    std::unordered_set<const BasicBlock*> deferred;
+    std::unordered_set<const BasicBlock*> deferred, outerRemainders;
     const bool split = kLoopVectorize && splitLoopEntries(cfg, am);
-    bool changed = vectorizeRound(cfg, am, trace, late, only, deferred, bodies, sf) || split;
+    bool changed = vectorizeRound(cfg, am, trace, late, only, deferred, bodies, sf, outerRemainders) || split;
     changed = copyScalarFirstTrips(cfg, am, sf, deferred) || changed;
     while (!deferred.empty()) {
         am.invalidate();                         // the last round's edits
         const std::unordered_set<const BasicBlock*> again = std::move(deferred);
         deferred.clear();
-        changed = vectorizeRound(cfg, am, trace, late, &again, deferred, bodies, sf) || changed;
+        changed = vectorizeRound(cfg, am, trace, late, &again, deferred, bodies, sf, outerRemainders) || changed;
         changed = copyScalarFirstTrips(cfg, am, sf, deferred) || changed;
     }
     return changed;

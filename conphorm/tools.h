@@ -117,6 +117,12 @@ bool testAutoInlines();
 // loop was widened at all, not for one about the width (that one is a 256 / 512 pair of cases).
 [[nodiscard]] const char* targetVecReg();
 
+// The packed products in a listing at the vectorizers' width, fused or not: `vfmadd231<sfx>` plus
+// `vmul<sfx>` on a ymm, or a zmm at 512 bits (`sfx` "ps" or "pd"). Whether a product fuses with its
+// accumulation is fp-contract's call (a loop needs enough independent chains), so a test about the
+// lanes being vectorized counts both.
+[[nodiscard]] size_t vectorProductsIn(const std::string& listing, const char* sfx);
+
 // How many times an operation occurs in a listing at x86-64-v`level`: `vexForm` (a mnemonic
 // with its operand prefix, "vpor ymm"), and at v4 its EVEX spelling `evexForm` ("vporq ymm")
 // too. At v4 one operation prints either way, by the registers the allocator gave it (EVEX

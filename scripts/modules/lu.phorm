@@ -6,8 +6,10 @@
 // the same recursive panel (getrf2), the same blocking (getrf's panels of GETRF_NB = 64 columns,
 // ILAENV's choice for DGETRF), the same order of operations, BLAS's part through this library's
 // trsm and gemm. Both layouts, written once over a matrix's row and column steps (blas's row_step /
-// col_step) rather than LAPACKE's transposed copies: a row-major factorization is the column-major
-// one of the same matrix, its row interchanges contiguous.
+// col_step): a row-major factorization is the column-major one of the same matrix, its row
+// interchanges contiguous. Only a row-major panel is copied out column-major (getrf_panel), not
+// the whole matrix as LAPACKE does: dgetrf_row 512 / 1024 measured 1200 / 7274 us that way, 1020
+// / 6411 copying panels, 2699 / 13850 factoring them in place.
 //
 // Argument order and positions are LAPACKE's, then work and lwork (?getrf_work_size,
 // ?getrs_work_size, ?gesv_work_size; a null work allocates it). What a routine reports: ok(0),
@@ -25,6 +27,11 @@ import math;     // fabs
 import blas;
 
 const i64 GETRF_NB = 64;     // getrf's panel width: ILAENV(1, 'DGETRF') in reference LAPACK
+// A row-major matrix's, its panels copied out (getrf_panel). Measured 2026-12-18 (beast, Zen 5,
+// one core) over 32 / 64 / 128 / unblocked: dgetrf_row 128 / 256 / 512 / 1024 at 32 against 64
+// -12 / -16 / -8 / -2%; column-major mixed within 4%, so it keeps LAPACK's 64.
+const i64 GETRF_ROWS_NB = 32;
+#inline function getrf_nb(Layout layout) -> i64 { return layout == Layout::RowMajor ? GETRF_ROWS_NB : GETRF_NB; }
 // getrf2's base: a column-major panel this narrow or narrower is getf2's, whole. Measured over
 // 4 / 8 / 16 / 32: 8 is fastest in
 // every getrf cell, both precisions -- against recursing to single columns, dgetrf 32 / 64 / 128
@@ -228,19 +235,38 @@ function<T> getrf2(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T* wor
     return BlasResult::ok(info);
 }
 
+// One panel of getrf's, m x n. A row-major panel taller than GETF2_ROWS_MAX_M is copied out
+// column-major into `work`, factored there, and copied back: its pivot searches, scales and
+// getrf2's recursion then walk contiguous columns, where in place each is a column lda apart.
+function<T> getrf_panel(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T* work, i64 lwork) -> BlasResult {
+    if (layout == Layout::ColMajor || m <= GETF2_ROWS_MAX_M) { return getrf2(layout, m, n, a, lda, ipiv, work, lwork); }
+    const i64 size = m * n;
+    for 0..m : i {
+        const T* r = a +@ i * lda;
+        for 0..n : j { work[i + j * m] = r[j]; }
+    }
+    const int info = getrf2(Layout::ColMajor, m, n, work, m, ipiv, work +@ size, lwork - size)!;
+    for 0..m : i {
+        T* r = a +@ i * lda;
+        for 0..n : j { r[j] = work[i + j * m]; }
+    }
+    return BlasResult::ok(info);
+}
+
 // The blocked factorization (LAPACK's DGETRF): panels of GETRF_NB columns, each factored by
 // getrf2, its interchanges applied to the columns either side, the block row to its right solved
 // and the trailing matrix updated by one gemm. A matrix no wider than a panel is getrf2 whole.
 // ok(info) as getrf2's. `work` holds getrf_work_size's elements.
 function<T> getrf_core(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T* work, i64 lwork) -> BlasResult {
     const i64 mn = minv(m, n);
-    if (GETRF_NB >= mn) { return getrf2(layout, m, n, a, lda, ipiv, work, lwork); }
+    const i64 nb = getrf_nb(layout);
+    if (nb >= mn) { return getrf_panel(layout, m, n, a, lda, ipiv, work, lwork); }
     const i64 rs = row_step(layout, lda);
     const i64 cs = col_step(layout, lda);
     int info = 0;
-    for (i64 j = 0; j < mn; j += GETRF_NB) {
-        const i64 jb = minv(mn - j, GETRF_NB);
-        const int iinfo = getrf2(layout, m - j, jb, at(a, rs, cs, j, j), lda, ipiv +@ j, work, lwork)!;
+    for (i64 j = 0; j < mn; j += nb) {
+        const i64 jb = minv(mn - j, nb);
+        const int iinfo = getrf_panel(layout, m - j, jb, at(a, rs, cs, j, j), lda, ipiv +@ j, work, lwork)!;
         if (info == 0 && iinfo > 0) { info = iinfo + int(j); }
         for j..minv(m, j + jb) : i { ipiv[i] += j; }
         laswp(layout, j, a, lda, j, j + jb - 1, ipiv, 1);
@@ -264,8 +290,12 @@ function<T> getrf_core(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T*
 export function<T> getrf_work_size(T z, Layout layout, i64 m, i64 n) -> i64 {
     if (m <= 0 || n <= 0) { return 0; }
     const i64 mn = minv(m, n);
-    return maxv(vtrsm_work(z, layout, Side::Left, mn, n),
-                vgemm_work(z, layout, Transpose::NoTrans, Transpose::NoTrans, m, n, mn));
+    const i64 blas = maxv(vtrsm_work(z, layout, Side::Left, mn, n),
+                          vgemm_work(z, layout, Transpose::NoTrans, Transpose::NoTrans, m, n, mn));
+    if (layout == Layout::ColMajor) { return blas; }
+    // getrf_panel's copy of the widest panel, and the column-major factorization of it
+    const i64 nb = minv(mn, getrf_nb(layout));
+    return maxv(blas, m * nb + getrf_work_size(z, Layout::ColMajor, m, nb));
 }
 export function dgetrf_work_size(Layout layout, i64 m, i64 n) -> i64 { return getrf_work_size(0.0, layout, m, n); }
 export function sgetrf_work_size(Layout layout, i64 m, i64 n) -> i64 { return getrf_work_size(0.0f, layout, m, n); }
