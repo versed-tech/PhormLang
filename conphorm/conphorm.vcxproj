@@ -189,6 +189,7 @@
     <ClInclude Include="map_reference_check.h" />
     <ClInclude Include="simd_scalar_refs.h" />
     <ClInclude Include="tools.h" />
+    <ClInclude Include="vec3_args_sources.h" />
     <ClInclude Include="listing_blocks.h" />
   </ItemGroup>
   <ItemGroup>

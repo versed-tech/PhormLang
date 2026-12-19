@@ -13,6 +13,7 @@
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/reachability.h>
 #include <transphorm/cfg/cfg_access.h>
+#include <transphorm/cfg/transforms/stack_staged_args.h>   // a call argument its callee never receives
 
 #include <algorithm>
 #include <atomic>                           // per-invocation trace id (see runAnalysis)
@@ -153,6 +154,7 @@ struct SlotEscapeRun {
     const ReachingDefsResult& rd;
     MemorySSAResult* result;
     const uint32_t runId;
+    TypeRegistry& types;   // stackStagedArgMask: which call arguments the callee never receives
     std::unordered_map<VReg, int32_t> slotOfAddr{};   // derived vreg -> its slot
     // WHICH use escaped a slot, not merely that one did: "escaped" does not
     // distinguish a call argument from a stored address from an op this does not
@@ -255,7 +257,7 @@ MemorySSAAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     // enumerating every leak, only on recognising the few safe uses.
     {
         cfg_pass_timer::Scope _slotEscape("MSSA::SlotEscape");
-        SlotEscapeRun s{cfg, rd, result.get(), runId};
+        SlotEscapeRun s{cfg, rd, result.get(), runId, am.getTypeRegistry()};
         s.seed();
         s.propagate();
         s.classifyUses();
@@ -401,6 +403,21 @@ void SlotEscapeRun::classifyUses() {
                 const auto link = linkBase.find(&in);
                 const VReg linkFrom = link == linkBase.end() ? NO_REG : link->second;
                 const bool memOp = isMemStore(in.op) || isMemLoad(in.op);
+                // A pointer to an object the call takes by value in the outgoing area: the
+                // callee never receives it (stackStagedArgMask), so it is not a leak. Only
+                // when EVERY position holding `u` is one; the same address also passed as an
+                // ordinary argument does reach the callee.
+                const uint64_t staged = isCallOp(in.op) ? stackStagedArgMask(in, types) : 0;
+                auto onlyStaged = [&](VReg u) {
+                    if (staged == 0) return false;
+                    bool any = false;
+                    for (size_t ai = 0; ai < in.callArgs.size(); ++ai) {
+                        if (in.callArgs[ai] != u) continue;
+                        if (((staged >> ai) & 1u) == 0) return false;
+                        any = true;
+                    }
+                    return any;
+                };
                 uses.clear();
                 InstrAccess::getUses(in, uses);
                 for (VReg u : uses) {
@@ -459,6 +476,7 @@ void SlotEscapeRun::classifyUses() {
                         sretOnlyCandidate.insert(it->second);
                         continue;
                     }
+                    if (onlyStaged(u)) continue;
                     markEscaped(it->second, "address used as a value", &in);
                 }
                 // Call arguments are not always in getUses post-lowering.
@@ -475,6 +493,7 @@ void SlotEscapeRun::classifyUses() {
                         sretOnlyCandidate.insert(it->second);
                         continue;
                     }
+                    if (onlyStaged(a)) continue;
                     markEscaped(it->second, "passed as a call argument", &in);
                 }
             }

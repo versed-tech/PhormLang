@@ -894,8 +894,10 @@ JitSelfEmitResult emitFunction(Function& func, JitEmitContext& emitCtx) {
     uint64_t _passT = ctStep ? pcNowNs() : 0;
     { EMIT_TIME("pass1_lowerRuntimeOps");    emitLowerRuntimeOps(func, emitCtx); }
     // The frame addresses LeaBaseFold left for this point: lowering has just made their
-    // MEM_COPY / MEM_ZERO uses into moves it can rebase (FLAG_FOLD_AFTER_LOWERING).
-    { EMIT_TIME("pass1b_leaBaseFold");       foldLeaBaseIntoMem(func, LeaFoldStage::AfterLowering); }
+    // MEM_COPY / MEM_ZERO uses into moves it can rebase (FLAG_FOLD_AFTER_LOWERING). Those
+    // were proved dead at the return already, so the return answer is not asked: true, the
+    // conservative one.
+    { EMIT_TIME("pass1b_leaBaseFold");       foldLeaBaseIntoMem(func, LeaFoldStage::AfterLowering, true); }
     { EMIT_TIME("pass2_cursorIndepRewrite"); emitCursorIndependentRewrites(func); }
     { EMIT_TIME("pass2b_elideLeafFrame");    emitElideLeafFrame(func); }
     { EMIT_TIME("pass3_2addrConvert");       emit2AddrConvert(func); }

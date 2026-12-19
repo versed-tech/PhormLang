@@ -263,6 +263,11 @@ int64_t comparisonOffset(const MemoryLocation& L);
 // the same predicate the alias code uses, not a re-spelled frameSlotKind check.
 bool isLocalSlot(const MemoryLocation& L);
 
+// Is this location in the area a call's callee owns: the outgoing stack arguments (and
+// Win64's shadow space)? The callee reads its stack arguments there and may write them,
+// though no address of the area is ever passed to it, so every call reaches it.
+bool isCalleeArgArea(const MemoryLocation& L);
+
 // A precise, sized access to a frame local: known bytes [comparisonOffset, + size) of one
 // local, which SRA and dead-store elimination can reason about by range.
 bool isExactLocalRange(const MemoryLocation& L);

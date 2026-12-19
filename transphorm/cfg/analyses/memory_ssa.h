@@ -130,6 +130,7 @@ struct MemorySSAResult {
         if (L.readOnly) return false;                     // a const global: no callee writes it
         if (!slotModRef) return true;                     // refinement off
         if (L.frameSlot < 0) return true;                 // not a frame object
+        if (isCalleeArgArea(L)) return true;              // the callee's own arguments
         if (escapedFrameSlots.count(L.frameSlot) != 0) return true;
         // An SRET-ONLY slot is reachable by the ONE call that writes it and by no
         // other. Without the caller-supplied access we cannot tell which call is
@@ -151,6 +152,7 @@ struct MemorySSAResult {
         if (L.readOnly) return false;                     // a const global: no callee writes it
         if (!slotModRef) return true;
         if (L.frameSlot < 0) return true;
+        if (isCalleeArgArea(L)) return true;
         if (escapedFrameSlots.count(L.frameSlot) != 0) return true;
         auto it = sretWriters.find(L.frameSlot);
         if (it == sretWriters.end()) return false;        // local, no sret writer

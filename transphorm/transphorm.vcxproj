@@ -531,6 +531,7 @@
     <ClInclude Include="cfg\drop_callees.h" />
     <ClInclude Include="cfg\pipeline.h" />
     <ClInclude Include="cfg\transforms\cc_lowering.h" />
+    <ClInclude Include="cfg\transforms\stack_staged_args.h" />
     <ClInclude Include="cfg\transforms\drop_elaboration.h" />
     <ClInclude Include="cfg\transforms\ssa_construct.h" />
     <ClInclude Include="cfg\transforms\ssa_rename.h" />

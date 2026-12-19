@@ -70,6 +70,9 @@ struct CopyForwardRun {
     void collectReads();
     bool readElsewhere(const MemoryLocation& src, const MemoryAccess* copy) const;
     const char* writesOf(CFGBlock* blk, int copyIdx, const MemoryLocation& src, std::vector<Write>& writes) const;
+    int wholeCopyInto(CFGBlock* blk, int copyIdx, const MemoryLocation& src) const;
+    const char* sourceUnwritten(CFGBlock* blk, int from, int to, const MemoryLocation& s) const;
+    bool edited(CFGBlock* blk, int idx) const;
     void forward(CFGBlock* blk, int copyIdx);
     bool apply();
 };
@@ -188,6 +191,66 @@ const char* CopyForwardRun::writesOf(CFGBlock* blk, int copyIdx, const MemoryLoc
     return covered == all ? nullptr : "not wholly written in the copy's block";
 }
 
+// The index of the newest write before `copyIdx` that may touch `src`, when it is a
+// MEM_COPY filling exactly `src`, all of it; -1 otherwise (no such write, or a different one
+// first). A by-value argument is copied into a temporary and the temporary into the outgoing
+// area (IRGen's copyArgumentToTempSlot, then stageMemoryArgs): this finds the first copy.
+int CopyForwardRun::wholeCopyInto(CFGBlock* blk, int copyIdx, const MemoryLocation& src) const {
+    const auto& ins = blk->irBlock->instructions;
+    for (int j = copyIdx - 1; j >= 0; --j) {
+        const MemoryAccess* a = mssa.accessFor(blk, j);
+        if (!a || a->kind != MemoryAccessKind::Def) continue;
+        const Instruction& w = ins[static_cast<size_t>(j)];
+        if (w.op == OpRegistry::NOP) continue;
+        if (!a->loc.wildcard) {
+            if (alias(a->loc, src, &mssa.escInfo) == AliasResult::NoAlias) continue;
+            return -1;
+        }
+        if (accessIsCall(a)) {
+            if (mssa.callCanReach(src, a)) return -1;
+            continue;
+        }
+        if (w.op != OpRegistry::MEM_COPY) return -1;
+        const MemoryLocation into = rangeLoc(w.rs1, blk, static_cast<size_t>(j), rd, w.imm, cfg.function);
+        if (alias(into, src, &mssa.escInfo) == AliasResult::NoAlias) continue;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        const bool whole = !into.imprecise && into.size == src.size &&
+                           exactOverlapWithin(src, into, lo, hi) && lo == 0 && hi == static_cast<int64_t>(src.size);
+        return whole ? j : -1;
+    }
+    return -1;
+}
+
+// Null when nothing in (from, to) of `blk` may write a byte of `s`; otherwise why not.
+const char* CopyForwardRun::sourceUnwritten(CFGBlock* blk, int from, int to, const MemoryLocation& s) const {
+    const auto& ins = blk->irBlock->instructions;
+    for (int j = from + 1; j < to; ++j) {
+        const MemoryAccess* a = mssa.accessFor(blk, j);
+        if (!a || a->kind != MemoryAccessKind::Def) continue;
+        const Instruction& w = ins[static_cast<size_t>(j)];
+        if (w.op == OpRegistry::NOP) continue;
+        if (!a->loc.wildcard) {
+            if (alias(a->loc, s, &mssa.escInfo) != AliasResult::NoAlias) return "a write between may change the first copy's source";
+            continue;
+        }
+        if (accessIsCall(a)) {
+            if (mssa.callCanReach(s, a)) return "a call between may change the first copy's source";
+            continue;
+        }
+        if (w.op != OpRegistry::MEM_COPY) return "an opaque write between the two copies";
+        const MemoryLocation into = rangeLoc(w.rs1, blk, static_cast<size_t>(j), rd, w.imm, cfg.function);
+        if (alias(into, s, &mssa.escInfo) != AliasResult::NoAlias) return "another copy between may change the first copy's source";
+    }
+    return nullptr;
+}
+
+bool CopyForwardRun::edited(CFGBlock* blk, int idx) const {
+    for (const Edit& e : edits)
+        if (e.blk == blk && e.idx == idx) return true;
+    return false;
+}
+
 void CopyForwardRun::forward(CFGBlock* blk, int copyIdx) {
     const auto& ins = blk->irBlock->instructions;
     const Instruction& copy = ins[static_cast<size_t>(copyIdx)];
@@ -204,6 +267,26 @@ void CopyForwardRun::forward(CFGBlock* blk, int copyIdx) {
     const MemoryLocation dst = rangeLoc(copy.rs1, blk, static_cast<size_t>(copyIdx), rd, copy.imm, cfg.function);
     if (alias(dst, src, &mssa.escInfo) != AliasResult::NoAlias) return decline("its destination may be the local");
     if (readElsewhere(src, mssa.accessFor(blk, copyIdx))) return decline("the local is read elsewhere");
+
+    // A COPY OF A COPY. When the local's bytes are all one earlier MEM_COPY's, from S, this
+    // copy can read S itself, and the first copy, whose result nothing else reads, goes.
+    // S must still hold those bytes here and must not be this copy's destination.
+    if (const int first = wholeCopyInto(blk, copyIdx, src); first >= 0) {
+        const Instruction& w = ins[static_cast<size_t>(first)];
+        const MemoryLocation s = rangeLoc(w.rs2, blk, static_cast<size_t>(first), rd, w.imm, cfg.function);
+        if (alias(dst, s, &mssa.escInfo) != AliasResult::NoAlias)
+            return decline("the first copy's source may be its destination");
+        if (const char* why = sourceUnwritten(blk, first, copyIdx, s)) return decline(why);
+        if (edited(blk, first)) return decline("the first copy is already being rewritten");
+        Instruction direct = copy;
+        direct.rs2 = w.rs2;
+        CFG_DEBUG_PRINT("CopyForward", "  %s %s:%d %s reads %s's source instead\n", fnName,
+                        blockId(blk).c_str(), copyIdx, renderInstr(copy).c_str(), renderInstr(w).c_str());
+        edits.push_back({blk, first, {Instr::nop()}});
+        edits.push_back({blk, copyIdx, {direct}});
+        return;
+    }
+
     std::vector<Write> writes;
     if (const char* why = writesOf(blk, copyIdx, src, writes)) return decline(why);
 

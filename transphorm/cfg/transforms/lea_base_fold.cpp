@@ -10,6 +10,7 @@
 #include <transphorm/ir_operand_shape.h>
 #include <transphorm/mem_operand.h>   // RegAddr, memOperand, setMemOperand
 #include <transphorm/op_registry.h>   // isCallOp, renderInstr
+#include <transphorm/type_registry.h>
 
 #include <transphorm/cfg/cfg_debug.h>
 
@@ -17,6 +18,12 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+bool returnsInGprs(const Function& fn, const TypeRegistry& types) {
+    const TypeInfo::ConstPointer rt = TypeRegistry::withoutConst(fn.returnType);
+    if (!rt || rt == types.builtins().t_void) return false;
+    return !types.isFloatingPoint(rt);
+}
 
 // Fold a base+disp LEA into every mem op that uses its dest as the base --
 //   lea P,[B+C] ; M1 [P + D1] ; ... ; Mn [P + idx*s + Dn]
@@ -32,7 +39,7 @@
 // clobbered by a call) is the base of a mem op below and nothing else. Anything
 // the walk cannot account for -- another read of P, an ASM_BLOCK, a write to the
 // lea's base, the block's end with P still live -- refuses the fold.
-size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage) {
+size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
     // Frame-mode gate: only frameless functions (useRspAddressing). Their stack
     // slots are RSP-relative, which the uninit-slot verifier does NOT track, so
     // folding a slot-base lea is invisible to it. A FRAMED function addresses
@@ -158,9 +165,12 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage) {
                     continue;
                 }
                 if (readsGpr(in, P)) { stop = "a read no address can take"; break; }
-                // The return ends P unless it returns P (RAX, or RDX on SysV: its implicit uses).
+                // The return ends P unless it returns P: RAX, or RDX on SysV, are its implicit
+                // uses whatever the function returns, so ask whether it returns a value in
+                // them at all. A marked lea was already proved dead here by the pipeline run.
                 if (in.op == Op::X86_RET) {
-                    if (InstrAccess::touchesGprReg(in, P, scratch)) { stop = "returned"; break; }
+                    if (stage == LeaFoldStage::Pipeline && retInGprs &&
+                        InstrAccess::touchesGprReg(in, P, scratch)) { stop = "returned"; break; }
                     dead = true;
                     break;
                 }

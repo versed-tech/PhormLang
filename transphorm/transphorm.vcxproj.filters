@@ -978,6 +978,9 @@
     <ClInclude Include="cfg\transforms\cc_lowering.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
+    <ClInclude Include="cfg\transforms\stack_staged_args.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
     <ClInclude Include="cfg\transforms\drop_elaboration.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>

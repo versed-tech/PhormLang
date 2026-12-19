@@ -4026,7 +4026,8 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
     // can't run earlier.) Local rewrite, no analysis → no invalidate needed.
     if (passRunsAt(PassId::LeaBaseFold, cfg.optLevel)) {
       { CFG_PASS_TIME("LeaBaseFold");
-        if (cfg.function && foldLeaBaseIntoMem(*cfg.function, LeaFoldStage::Pipeline))
+        if (cfg.function && foldLeaBaseIntoMem(*cfg.function, LeaFoldStage::Pipeline,
+                                               returnsInGprs(*cfg.function, am_.getTypeRegistry())))
             result.hadChanges = true; }
       result.passesRun++;
       dumpPassIr(cfg, "Post::LeaBaseFold");

@@ -15,6 +15,7 @@
 #include <conphorm/catch.hpp>
 #include <conphorm/cfg_transform_test.h>
 #include <conphorm/tools.h>
+#include <conphorm/vec3_args_sources.h>
 
 #include <string>
 
@@ -539,28 +540,12 @@ TEST_CASE("CSE: computations over equal constants merge", "[cfg][cse]") {
 TEST_CASE("CSE: a frame-slot address is recomputed after a call, not held across it",
           "[cfg][cse]") {
     if (g_testOptLevel != OptLevel::O2) return;   // the callee-saved choice is the -O2 allocator's
-    const std::string src = R"(
-        struct V3 { double x; double y; double z; }
-        #noinline function det3(const V3 a, const V3 b, const V3 c) -> double {
-            return a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x) +
-                   a.z * (b.x * c.y - b.y * c.x);
-        }
-        #noinline function fwd(const V3 a, const V3 b, const V3 c) -> double {
-            return det3(a, b, c) - det3(c, b, a);
-        }
-        function main() -> int {
-            V3 a; a.x = 1.0; a.y = 0.0; a.z = 0.0;
-            V3 b; b.x = 0.0; b.y = 1.0; b.z = 0.0;
-            V3 c; c.x = 0.0; c.y = 0.0; c.z = 1.0;
-            return int(fwd(a, b, c)) - 2;
-        }
-    )";
-    const std::string body = functionAsm(codeDumpOf(src, "asm"), "fwd@");
+    const std::string body = functionAsm(codeDumpOf(kVec3ArgsSrcForward, "asm"), "fwd@");
     REQUIRE(!body.empty());
     CHECK(countOf(body, "call") == 2);
     CHECK(countOf(body, "push") == countOf(body, "push rbp"));   // no callee-saved register taken
     Runtime rt;
-    auto result = rt.run(src.c_str(), g_testOptLevel);
+    auto result = rt.run(kVec3ArgsSrcForward, g_testOptLevel);
     REQUIRE(result.has_value());
     REQUIRE(result.value() == 0);
 }

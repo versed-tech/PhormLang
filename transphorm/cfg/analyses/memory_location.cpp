@@ -56,6 +56,12 @@ bool isLocalSlot(const MemoryLocation& L) {
     return isLocalFrameSlot(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});
 }
 
+bool isCalleeArgArea(const MemoryLocation& L) {
+    if (L.frameSlot < 0) return false;
+    const FrameSlotKind k = frameSlotKind(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});
+    return k == FrameSlotKind::OutgoingArg || k == FrameSlotKind::Shadow;
+}
+
 bool isExactLocalRange(const MemoryLocation& L) {
     return !L.wildcard && !L.imprecise && L.size != 0 && isLocalSlot(L);
 }
