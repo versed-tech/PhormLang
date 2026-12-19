@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -210,6 +211,80 @@ static uint64_t biasEdgeWeight(const BiasEdge& e) {
     return e.freq ? e.freq : 1u;
 }
 
+// Each value the code places in a fixed register with no copy in the IR to say so, and the
+// block it happens in: a call's result arrives in the return register and a returned value
+// leaves in it. On any other colour the emitter copies it, so these weigh like copies to that
+// register, at the block's frequency.
+template <class F>
+static void forEachReturnRegisterValue(const CFG& cfg, F&& f) {
+    for (const auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (const Instruction& in : blk->irBlock->instructions) {
+            if (isCallOp(in.op)) { if (x64::isVirtualReg(in.callResult)) f(in.callResult, blk.get()); }
+            else if (in.op == OpRegistry::RETURN) { if (x64::isVirtualReg(in.retValue)) f(in.retValue, blk.get()); }
+        }
+    }
+}
+
+// The return register's colour in each class (-1: none returned there).
+static int returnColourOf(RegFile file, bool useRsp) {
+    switch (file) {
+        case RegFile::GPR: return x64::gprPhysToColor(x64::RET_REG, useRsp);
+        case RegFile::XMM: return x64::XMM_RET_REG;
+        case RegFile::MASK: return -1;   // no mask value is returned in a register
+    }
+    throw std::logic_error("returnColourOf: unknown register file");
+}
+
+void IntegratedSpillColor::brokenCopyWeights(CFG& cfg, AnalysisManager& am,
+                                             const VRegToInt& gprA, const VRegToInt& xmmA,
+                                             const VRegToInt& gprB, const VRegToInt& xmmB,
+                                             uint64_t& weightA, uint64_t& weightB) {
+    const BiasAdj adj = buildBiasAdjacency(cfg, am);
+    // A value's register, class and colour together (GPR and XMM colours share numbers); -1
+    // when the colouring left it uncoloured.
+    auto seat = [](const VRegToInt& gpr, const VRegToInt& xmm, size_t vi) -> int {
+        if (vi < gpr.size() && gpr[vi] >= 0) return gpr[vi];
+        if (vi < xmm.size() && xmm[vi] >= 0) return 1000 + xmm[vi];
+        return -1;
+    };
+    weightA = 0;
+    weightB = 0;
+    for (size_t vi = 0; vi < adj.size(); ++vi) {
+        for (const BiasEdge& e : adj[vi]) {
+            const size_t pi = e.partner.num();
+            if (pi <= vi) continue;   // each copy once: the builder adds it at both ends
+            const int a1 = seat(gprA, xmmA, vi), a2 = seat(gprA, xmmA, pi);
+            const int b1 = seat(gprB, xmmB, vi), b2 = seat(gprB, xmmB, pi);
+            if (a1 < 0 || a2 < 0 || b1 < 0 || b2 < 0) continue;
+            if (a1 != a2) weightA += biasEdgeWeight(e);
+            if (b1 != b2) weightB += biasEdgeWeight(e);
+            // Each copy the two colourings disagree on, so a choice between them can be traced
+            // to the copies that decided it.
+            if ((a1 != a2) != (b1 != b2))
+                CFG_DEBUG_PRINT("PhiAlignColor", "    v%zu / v%zu weight %llu: %s (first c%d/c%d, recolour c%d/c%d)\n",
+                                vi, pi, static_cast<unsigned long long>(biasEdgeWeight(e)),
+                                a1 != a2 ? "recolour joins" : "recolour breaks", a1, a2, b1, b2);
+        }
+    }
+    // And each value off the return register its call or return puts it in.
+    const bool useRsp = cfg.function->useRspAddressing;
+    const int gprRet = returnColourOf(RegFile::GPR, useRsp), xmmRet = 1000 + returnColourOf(RegFile::XMM, useRsp);
+    forEachReturnRegisterValue(cfg, [&](VReg v, const CFGBlock* blk) {
+        const size_t vi = v.num();
+        const int a = seat(gprA, xmmA, vi), b = seat(gprB, xmmB, vi);
+        if (a < 0 || b < 0) return;
+        const int want = a >= 1000 ? xmmRet : gprRet;
+        const uint64_t w = std::max<uint64_t>(BlockFrequencyAnalysis::freq(blk), 1u);
+        if (a != want) weightA += w;
+        if (b != want) weightB += w;
+        if ((a != want) != (b != want))
+            CFG_DEBUG_PRINT("PhiAlignColor", "    v%zu return register, weight %llu: %s (first c%d, recolour c%d)\n",
+                            vi, static_cast<unsigned long long>(w),
+                            a != want ? "recolour seats it" : "recolour moves it off", a, b);
+    });
+}
+
 // Returns a free colour held by a copy partner, or -1 for "no opinion".
 //
 // TWO POLICIES:
@@ -319,6 +394,15 @@ Flag kSetccOffCompare{"setcc-off-compare", FlagTier::Internal, CacheImpact::Modu
 // tryHintRecoloring / evict-for-hint, gcc's improve_allocation, with one level of eviction).
 Flag kBiasEvict{"bias-evict", FlagTier::Internal, CacheImpact::ModuleOutput, false,
     "bias repair moves the one value blocking a copy partner's colour to another free colour when the copy weight saved exceeds what the move breaks"};
+
+// Bias rotation: after the one-value-at-a-time fixpoint, a broken copy whose wanted colour one
+// group of copy-joined values blocks, that group itself wanting the colour the next one holds,
+// and so on until the chain closes into a cycle or reaches a colour nothing interfering holds,
+// is resolved by moving the whole chain at once. No single re-seat can: erfc_f64's back edge
+// recomputes five constants into a 5-cycle of each other's phi colours, five copies every
+// iteration, and cos_f32's loop phis sat in three groups on three colours.
+Flag kBiasRotate{"bias-rotate", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "bias repair re-seats a chain of copy-joined groups at once when each one's wanted colour is held only by the next, closing in a cycle or a free colour"};
 
 // A value takes the colour a live copy of its own value holds, ahead of every hint: the seat the
 // spiller counted the two as sharing (pressure-copy-values). Off, a copy can follow another hint
@@ -2649,6 +2733,10 @@ struct ColourOccupancy {
     std::vector<uint32_t> vregOffset;  // CSR: vreg -> range in `points`
     std::vector<uint32_t> points;      // point ids, grouped by vreg
     std::vector<uint16_t> occ;         // k * numPoints live-value counts
+    // Per cell, the XOR of (vreg id + 1) over the values counted there: where the count is 1 it
+    // names the one holder, so a value's blockers on a colour are read off its own points
+    // instead of tested against every holder of the colour.
+    std::vector<uint32_t> idXor;       // k * numPoints
 
     // A value's points, as a half-open CSR range.
     uint32_t begin(size_t vi) const { return vregOffset[vi]; }
@@ -2666,6 +2754,22 @@ struct ColourOccupancy {
         return false;
     }
 
+    // Calls f(vreg id) for the value holding c at each point where v is live or defined (an id
+    // can repeat). False, part way, when a point holds c more than once: its holders cannot be
+    // named, and the caller tests them instead.
+    template <class F> bool forEachHolderAt(VReg v, int c, F&& f) const {
+        const size_t vi = v.num();
+        if (!usable || c < 0 || static_cast<uint32_t>(c) >= k || !inRange(vi)) return false;
+        const size_t row = static_cast<size_t>(c) * numPoints;
+        for (uint32_t i = begin(vi), e = end(vi); i < e; ++i) {
+            const uint16_t n = occ[row + points[i]];
+            if (n == 0u) continue;
+            if (n != 1u) return false;
+            f(idXor[row + points[i]] - 1u);
+        }
+        return true;
+    }
+
     // Maintain the map across a re-seat. Every colour change in the pass must come
     // through here, or the map and the colouring drift apart -- the failure mode
     // being a "free" answer for a colour that is not, which is a miscompile rather
@@ -2673,15 +2777,18 @@ struct ColourOccupancy {
     void moved(VReg v, int oldC, int newC) {
         const size_t vi = v.num();
         if (!usable || !inRange(vi)) return;
+        const uint32_t id = static_cast<uint32_t>(vi) + 1u;
         for (uint32_t i = begin(vi), e = end(vi); i < e; ++i) {
             const uint32_t p = points[i];
             if (oldC >= 0 && static_cast<uint32_t>(oldC) < k) {
-                uint16_t& slot = occ[static_cast<size_t>(oldC) * numPoints + p];
-                if (slot != 0u) --slot;
+                const size_t cell = static_cast<size_t>(oldC) * numPoints + p;
+                if (occ[cell] != 0u) --occ[cell];
+                idXor[cell] ^= id;
             }
             if (newC >= 0 && static_cast<uint32_t>(newC) < k) {
-                uint16_t& slot = occ[static_cast<size_t>(newC) * numPoints + p];
-                if (slot != UINT16_MAX) ++slot;
+                const size_t cell = static_cast<size_t>(newC) * numPoints + p;
+                if (occ[cell] != UINT16_MAX) ++occ[cell];
+                idXor[cell] ^= id;
             }
         }
     }
@@ -2722,23 +2829,38 @@ static bool buildColourOccupancy(ColourOccupancy& o, const CFG& cfg,
 
     // occ is k rows of numPoints counts. Bail rather than reserve something absurd.
     const uint64_t occCells = static_cast<uint64_t>(k) * o.numPoints;
-    if (occCells > (64u << 20)) return false;          // 128MB of uint16 counts
+    if (occCells > (32u << 20)) return false;          // 192MB of counts and id XORs
+
+    // Each value's points, each once: a live def is both live after its instruction and
+    // defined there, and counted twice that point would hide its id in the cell's XOR. Points
+    // are visited in increasing order within a block, so a repeat is the value's last point.
+    std::vector<uint32_t> lastPoint(numVars, UINT32_MAX);
+    auto forEachPoint = [&](auto&& visit) {
+        std::fill(lastPoint.begin(), lastPoint.end(), UINT32_MAX);
+        for (auto& blkPtr : cfg.blocks) {
+            if (!blkPtr || !blkPtr->reachable || !blkPtr->irBlock || blkPtr->id >= nb) continue;
+            CFGBlock* B = blkPtr.get();
+            const size_t n = B->irBlock->instructions.size();
+            const uint32_t base = o.pointBase[B->id];
+            auto at = [&](VReg v, uint32_t p) {
+                if (!inClass(v) || lastPoint[v.num()] == p) return;
+                lastPoint[v.num()] = p;
+                visit(v, p);
+            };
+            for (size_t i = 0; i <= n; ++i) {
+                const uint32_t p = base + static_cast<uint32_t>(i);
+                forEachLiveVReg(*live, regional, B, i, [&](VReg v) { at(v, p); });
+                // Def points, so a DEAD def still occupies its own birth point (see the
+                // struct comment: omitting it permits a dead def to alias a value live
+                // across it, and the write then clobbers that value).
+                if (i < n) at(InstrAccess::getDef(B->irBlock->instructions[i]), p + 1u);
+            }
+        }
+    };
 
     std::vector<uint32_t> cnt(numVars + 1, 0u);
-    auto countPoint = [&](VReg v) { if (inClass(v)) ++cnt[v.num()]; };
-
     uint64_t total = 0;
-    for (auto& blkPtr : cfg.blocks) {
-        if (!blkPtr || !blkPtr->reachable || !blkPtr->irBlock || blkPtr->id >= nb) continue;
-        CFGBlock* B = blkPtr.get();
-        const size_t n = B->irBlock->instructions.size();
-        for (size_t i = 0; i <= n; ++i) forEachLiveVReg(*live, regional, B, i, countPoint);
-        // Def points, so a DEAD def still occupies its own birth point (see the
-        // struct comment: omitting it permits a dead def to alias a value live
-        // across it, and the write then clobbers that value).
-        for (size_t i = 0; i < n; ++i)
-            countPoint(InstrAccess::getDef(B->irBlock->instructions[i]));
-    }
+    forEachPoint([&](VReg v, uint32_t) { ++cnt[v.num()]; });
     for (size_t vi = 0; vi < numVars; ++vi) total += cnt[vi];
     if (total > (12u << 20)) return false;             // 48MB of point ids
 
@@ -2748,33 +2870,19 @@ static bool buildColourOccupancy(ColourOccupancy& o, const CFG& cfg,
     o.points.assign(static_cast<size_t>(total), 0u);
 
     std::vector<uint32_t> fill(o.vregOffset.begin(), o.vregOffset.end() - 1);
-    for (auto& blkPtr : cfg.blocks) {
-        if (!blkPtr || !blkPtr->reachable || !blkPtr->irBlock || blkPtr->id >= nb) continue;
-        CFGBlock* B = blkPtr.get();
-        const size_t n = B->irBlock->instructions.size();
-        const uint32_t base = o.pointBase[B->id];
-        auto place = [&](VReg v, uint32_t p) {
-            if (!inClass(v)) return;
-            o.points[fill[v.num()]++] = p;
-        };
-        for (size_t i = 0; i <= n; ++i) {
-            const uint32_t p = base + static_cast<uint32_t>(i);
-            forEachLiveVReg(*live, regional, B, i, [&](VReg v) { place(v, p); });
-        }
-        for (size_t i = 0; i < n; ++i)
-            place(InstrAccess::getDef(B->irBlock->instructions[i]),
-                  base + static_cast<uint32_t>(i) + 1u);
-    }
+    forEachPoint([&](VReg v, uint32_t p) { o.points[fill[v.num()]++] = p; });
 
     o.occ.assign(static_cast<size_t>(occCells), 0u);
+    o.idXor.assign(static_cast<size_t>(occCells), 0u);
     for (size_t vi = 0; vi < numVars; ++vi) {
         const int c = static_cast<int>(cs.colors[vi]);
         if (c < 0 || static_cast<uint32_t>(c) >= k) continue;
         if (!inClass(cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)}))) continue;
-        uint16_t* row = o.occ.data() + static_cast<size_t>(c) * o.numPoints;
+        const size_t row = static_cast<size_t>(c) * o.numPoints;
         for (uint32_t i = o.vregOffset[vi], e = o.vregOffset[vi + 1]; i < e; ++i) {
-            uint16_t& slot = row[o.points[i]];
+            uint16_t& slot = o.occ[row + o.points[i]];
             if (slot != UINT16_MAX) ++slot;
+            o.idXor[row + o.points[i]] ^= static_cast<uint32_t>(vi) + 1u;
         }
     }
     o.usable = true;
@@ -2806,6 +2914,18 @@ struct BiasRepairStats {
     size_t reRepairs = 0;
     size_t distinctMoved = 0;
     size_t evicted = 0;       // repairs that moved a blocker first (bias-evict)
+    size_t rotations = 0;     // chains re-seated at once (bias-rotate)
+    // The rotation's work: sets started, groups admitted to them, holders stepped over and
+    // interference queries asked, which is where its cost grows with the function.
+    size_t rotSets = 0;
+    size_t rotGroups = 0;
+    size_t rotHolderSteps = 0;
+    size_t rotQueries = 0;
+    size_t rotOccQueries = 0; // neighbour queries standing in for a holder scan
+    size_t rotSkipped = 0;    // starts not retried: nothing they consulted had changed
+    size_t rotFreeSteps = 0;  // holder steps finding a free colour a set member holds
+    size_t rotStale = 0;      // of all holder steps, entries no longer holding the colour
+    size_t rotScans = 0;      // blocker scans over a wanted colour's holders
 };
 
 // Shared body for both biasRepairColors entry points.
@@ -2813,13 +2933,17 @@ struct BiasRepairStats {
 // two graph queries that differ between the IG and IQ paths -- the
 // rest (canTake's policy checks, sameTier, the fixpoint loop) is
 // representation-agnostic.
-template<class InterferesQ, class NeighbourColorQ>
+// `blockersQ(v, c, f)` calls f(w) for each value w holding c that may interfere with v (a
+// superset is allowed, repeats too) and returns false when it cannot name them; the rotation
+// then tests every holder of c.
+template<class InterferesQ, class NeighbourColorQ, class BlockersQ>
 static size_t biasRepairColorsCore(
     const CFG& cfg,
     ClassState& cs,
     const BiasAdj& biasAdj,
     InterferesQ interferesQ,
     NeighbourColorQ anyNeighbourHasColorQ,
+    BlockersQ blockersQ,
     ColourOccupancy* occ,
     BiasRepairStats& st)
 {
@@ -2867,10 +2991,18 @@ static size_t biasRepairColorsCore(
             holdersOf[static_cast<size_t>(c0)].push_back(cfg.function->regOf(VRegId{static_cast<uint32_t>(wi)}));
     }
     std::vector<uint8_t> everMoved(cs.colors.size(), 0u);
+    // Each colour's last change, counted in re-seats: a value entering or leaving it. The
+    // rotation retries a failed start only once a colour it consulted has changed.
+    uint64_t epoch = 0;
+    std::vector<uint64_t> colourEpoch(k, 0u);
     auto recolour = [&](VReg w, int c) {
+        const int old = static_cast<int>(cs.colors[w.num()]);
+        ++epoch;
+        if (old >= 0 && static_cast<uint32_t>(old) < k) colourEpoch[static_cast<size_t>(old)] = epoch;
+        if (c >= 0 && static_cast<uint32_t>(c) < k) colourEpoch[static_cast<size_t>(c)] = epoch;
         // The occupancy map is maintained HERE, in the one place a colour changes,
         // which is the only way it stays in step with the colouring.
-        if (occ) occ->moved(w, static_cast<int>(cs.colors[w.num()]), c);
+        if (occ) occ->moved(w, old, c);
         cs.colors[w.num()] = c;
         if (c >= 0 && static_cast<uint32_t>(c) < k)
             holdersOf[static_cast<size_t>(c)].push_back(w);
@@ -2889,7 +3021,10 @@ static size_t biasRepairColorsCore(
     auto policyAllows = [&](VReg v, int c) -> bool {
         if (c < 0 || static_cast<uint32_t>(c) >= k) return false;
         if (x64::isPhysicalIndex(v)) return false;         // parameter / physreg vreg
-        if (cs.preferredColorOf(v) >= 0) return false;  // ABI hint -- leave in place
+        // A hinted value stays where it is, unless the move takes it onto its hint: the
+        // colourer's greedy pass can miss a hint (erfc_f64's back-edge recomputes, each hinted
+        // to its phi's colour, all landed elsewhere), and refusing that move keeps the miss.
+        if (const int pc = cs.preferredColorOf(v); pc >= 0 && pc != c) return false;
         if (forbidden(v, c)) return false;
         if (haveMask && cs.mustBeCallee(v) && callerSaved.contains(c)) {
             return false;                               // must stay callee-saved
@@ -2915,10 +3050,24 @@ static size_t biasRepairColorsCore(
     // leaving a copy on the loop's back edge. Ties move, as LLVM's do: an
     // equal-cost move can expose a chained one.
     static const bool netGain = kBiasRepairNetGain.asBool();
+    // Fixed registers (forEachReturnRegisterValue): the IR has no copy into or out of the return
+    // register, so no bias edge carries one, and a re-seat off it looked free: tre_fp's rotation
+    // moved a call result off xmm0 and put a movapd after the call. Each such value wants the
+    // return register's colour, weighted by its block's frequency, priced with its copies below.
+    const int retColour = returnColourOf(cs.file, cfg.function->useRspAddressing);
+    struct FixedWant { size_t blockId; uint64_t w; };
+    std::vector<std::vector<FixedWant>> fixedWant(cs.colors.size());
+    if (retColour >= 0 && static_cast<uint32_t>(retColour) < k)
+        forEachReturnRegisterValue(cfg, [&](VReg v, const CFGBlock* blk) {
+            if (v.num() >= cs.colors.size() || colorOf(v) < 0) return;   // the other class's
+            fixedWant[v.num()].push_back({ blk->id, std::max<uint64_t>(BlockFrequencyAnalysis::freq(blk), 1u) });
+        });
     auto brokenWeight = [&](VReg x, int c) -> uint64_t {
         const size_t xi = x.num();
-        if (xi >= biasAdj.size()) return 0;
         uint64_t w = 0;
+        if (xi < fixedWant.size() && c != retColour)
+            for (const FixedWant& f : fixedWant[xi]) w += f.w;
+        if (xi >= biasAdj.size()) return w;
         for (const BiasEdge& e : biasAdj[xi])
             if (colorOf(e.partner) != c) w += biasEdgeWeight(e);
         return w;
@@ -2985,87 +3134,598 @@ static size_t biasRepairColorsCore(
     };
 
     size_t repaired = 0;
-    bool changed = true;
-    int guard = 0;
-    // Fixpoint: re-seating one endpoint can satisfy a chained move next round.
-    while (changed && guard++ < 8) {
-        changed = false;
-        ++st.rounds;
-        for (size_t vi = 0; vi < biasAdj.size(); ++vi) {
-            const std::vector<BiasEdge>& partners = biasAdj[vi];
-            if (partners.empty()) continue;
-            VReg v = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
-            int cv = colorOf(v);
-            if (cv < 0) continue;
-            if (protectedV.count(v)) continue;          // param/hidden-ret/spilled-param
-            ++st.vregVisits;
-            for (const BiasEdge& e : partners) {
-                VReg n = e.partner;
-                int cn = colorOf(n);
-                if (cn < 0 || cn == cv) continue;       // unset, or already shared
-                if (protectedV.count(n)) continue;      // don't share a protected color
-                ++st.interferesCalls;
-                if (interferesQ(v, n)) continue;        // real move — cannot share
-                if (!sameTier(cv, cn)) continue;        // cross-tier = real call-survival copy
-                ++st.edgeVisits;
-                const size_t roundSlot = (st.rounds >= 1 && st.rounds <= 8)
-                                       ? st.rounds - 1 : 7;
-                // EACH VALUE IS RE-SEATED AT MOST ONCE per pass, which is what makes
-                // this a fixpoint rather than an oscillator.
-                //
-                // A value with two bias partners on different colours cannot satisfy
-                // both: it moves to the first partner's colour, which breaks the
-                // second, so the next round moves it to the second's, breaking the
-                // first, forever. Ungated, only `guard < 8` stops it, and the
-                // colouring becomes a function of where the cap falls.
-                //
-                // With the gate, the first beneficial move for a value wins (partner
-                // order is the bias order, so the preferred copy is tried first),
-                // total moves are bounded by the value count, and the later rounds
-                // still do real work: a value that could not move earlier may become
-                // free once a NEIGHBOUR vacates a colour. The cap stays as a belt.
-                const size_t vIdx = v.num();
-                const size_t nIdx = n.num();
-                const bool vFree = vIdx >= everMoved.size() || !everMoved[vIdx];
-                const bool nFree = nIdx >= everMoved.size() || !everMoved[nIdx];
-                // Which value moved, onto which colour, for which partner -- and every
-                // current holder of that colour with the interference answer the move
-                // relied on. A re-seat that overlays two live values is only visible
-                // later, as a post-colouring VERIFY finding naming neither the move nor
-                // the query that allowed it.
-                auto traceReseat = [&](VReg moved, int toColour, VReg partner) {
-                    if (!cfgDebugActive()) return;
-                    std::string hs;
-                    for (VReg w : holdersOf[static_cast<size_t>(toColour)]) {
-                        if (w == moved || cs.colorOf(w) != toColour) continue;
-                        hs += " v" + std::to_string(static_cast<int>(w.num())) + "=" +
-                              (interferesQ(moved, w) ? "I" : "-");
-                    }
-                    CFG_DEBUG_PRINT("IntegratedAlloc",
-                        "  bias-repair: re-seat v%d -> c%d (partner v%d); holders:%s\n",
-                        static_cast<int>(moved.num()), toColour, static_cast<int>(partner.num()), hs.c_str());
-                };
-                if (vFree && profitable(v, cv, cn) && canTake(v, cn)) {
-                    traceReseat(v, cn, n);
-                    recolour(v, cn); ++repaired; ++st.repairedInRound[roundSlot];
-                    changed = true; cv = cn; break;
-                }
-                if (nFree && profitable(n, cn, cv) && canTake(n, cv)) {
-                    traceReseat(n, cv, v);
-                    recolour(n, cv); ++repaired; ++st.repairedInRound[roundSlot];
-                    changed = true;
-                } else if (evict) {
-                    // Neither end could take the other's colour as it stands: try making room.
-                    if (vFree && tryEvictInto(v, cv, cn)) {
-                        ++repaired; ++st.repairedInRound[roundSlot];
+    // Fixpoint: re-seating one endpoint can satisfy a chained move next round. Run again after
+    // each rotation pass below, which can vacate a colour a value was waiting for.
+    auto fixpoint = [&]() {
+        bool changed = true;
+        int guard = 0;
+        while (changed && guard++ < 8) {
+            changed = false;
+            ++st.rounds;
+            for (size_t vi = 0; vi < biasAdj.size(); ++vi) {
+                const std::vector<BiasEdge>& partners = biasAdj[vi];
+                if (partners.empty()) continue;
+                VReg v = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
+                int cv = colorOf(v);
+                if (cv < 0) continue;
+                if (protectedV.count(v)) continue;          // param/hidden-ret/spilled-param
+                ++st.vregVisits;
+                for (const BiasEdge& e : partners) {
+                    VReg n = e.partner;
+                    int cn = colorOf(n);
+                    if (cn < 0 || cn == cv) continue;       // unset, or already shared
+                    if (protectedV.count(n)) continue;      // don't share a protected color
+                    ++st.interferesCalls;
+                    if (interferesQ(v, n)) continue;        // real move: cannot share
+                    if (!sameTier(cv, cn)) continue;        // cross-tier = real call-survival copy
+                    ++st.edgeVisits;
+                    const size_t roundSlot = (st.rounds >= 1 && st.rounds <= 8)
+                                           ? st.rounds - 1 : 7;
+                    // EACH VALUE IS RE-SEATED AT MOST ONCE per pass, which is what makes
+                    // this a fixpoint rather than an oscillator.
+                    //
+                    // A value with two bias partners on different colours cannot satisfy
+                    // both: it moves to the first partner's colour, which breaks the
+                    // second, so the next round moves it to the second's, breaking the
+                    // first, forever. Ungated, only `guard < 8` stops it, and the
+                    // colouring becomes a function of where the cap falls.
+                    //
+                    // With the gate, the first beneficial move for a value wins (partner
+                    // order is the bias order, so the preferred copy is tried first),
+                    // total moves are bounded by the value count, and the later rounds
+                    // still do real work: a value that could not move earlier may become
+                    // free once a NEIGHBOUR vacates a colour. The cap stays as a belt.
+                    const size_t vIdx = v.num();
+                    const size_t nIdx = n.num();
+                    const bool vFree = vIdx >= everMoved.size() || !everMoved[vIdx];
+                    const bool nFree = nIdx >= everMoved.size() || !everMoved[nIdx];
+                    // Which value moved, onto which colour, for which partner -- and every
+                    // current holder of that colour with the interference answer the move
+                    // relied on. A re-seat that overlays two live values is only visible
+                    // later, as a post-colouring VERIFY finding naming neither the move nor
+                    // the query that allowed it.
+                    auto traceReseat = [&](VReg moved, int toColour, VReg partner) {
+                        if (!cfgDebugActive()) return;
+                        std::string hs;
+                        for (VReg w : holdersOf[static_cast<size_t>(toColour)]) {
+                            if (w == moved || cs.colorOf(w) != toColour) continue;
+                            hs += " v" + std::to_string(static_cast<int>(w.num())) + "=" +
+                                  (interferesQ(moved, w) ? "I" : "-");
+                        }
+                        CFG_DEBUG_PRINT("IntegratedAlloc",
+                            "  bias-repair: re-seat v%d -> c%d (partner v%d); holders:%s\n",
+                            static_cast<int>(moved.num()), toColour, static_cast<int>(partner.num()), hs.c_str());
+                    };
+                    if (vFree && profitable(v, cv, cn) && canTake(v, cn)) {
+                        traceReseat(v, cn, n);
+                        recolour(v, cn); ++repaired; ++st.repairedInRound[roundSlot];
                         changed = true; cv = cn; break;
                     }
-                    if (nFree && tryEvictInto(n, cn, cv)) {
-                        ++repaired; ++st.repairedInRound[roundSlot];
+                    if (nFree && profitable(n, cn, cv) && canTake(n, cv)) {
+                        traceReseat(n, cv, v);
+                        recolour(n, cv); ++repaired; ++st.repairedInRound[roundSlot];
                         changed = true;
+                    } else if (evict) {
+                        // Neither end could take the other's colour as it stands: try making room.
+                        if (vFree && tryEvictInto(v, cv, cn)) {
+                            ++repaired; ++st.repairedInRound[roundSlot];
+                            changed = true; cv = cn; break;
+                        }
+                        if (nFree && tryEvictInto(n, cn, cv)) {
+                            ++repaired; ++st.repairedInRound[roundSlot];
+                            changed = true;
+                        }
                     }
                 }
             }
+        }
+    };
+    fixpoint();
+    // Rotation (bias-rotate). The fixpoint moves one value at a time, so a broken copy whose
+    // wanted colour is held by a value that itself wants the colour the next one holds stays
+    // broken: no single re-seat frees anything, and eviction needs a colour the blocker can go
+    // to. And a value is rarely alone on its colour: the copies it already shares a colour with
+    // (a loop's header phi, the phi joining the paths through its body, the values feeding them)
+    // hold that colour as one, and moving one of them breaks the rest.
+    //
+    // So the rotation moves GROUPS: a value's group is everything reachable from it over copies
+    // that holds the same colour. Follow a chain of groups, each one's broken copies (summed by
+    // the colour at their far end) naming the colour it wants and the values holding that colour
+    // that interfere with any member, all of them in one group, naming the next, until it closes
+    // on its start (a cycle: the groups trade colours) or reaches a colour no interfering value
+    // holds (the last group takes it, the first one's colour goes free). Each group then holds a
+    // colour only the group it replaced held among its neighbours, so the result is a colouring;
+    // it is kept when the broken copy weight over the members' copies falls. cos_f32's vector
+    // loop: the header phi, the arm-join phi and the lane path's values were three groups on
+    // three colours, a 3-cycle of moves on the hot path every iteration.
+    // Where each copy runs, for the traces below (debug only): the blocks holding a move between
+    // two values or a phi edge joining them, by the pair. A weight says how often; this says
+    // which copy, so a move in the listing can be traced to the decision that left it.
+    std::map<std::pair<uint32_t, uint32_t>, std::string> copyAt;
+    auto pairOf = [](VReg a, VReg b) {
+        const uint32_t x = static_cast<uint32_t>(a.num()), y = static_cast<uint32_t>(b.num());
+        return x < y ? std::make_pair(x, y) : std::make_pair(y, x);
+    };
+    if (cfgDebugActive()) {
+        auto note = [&](VReg a, VReg b, const std::string& at) {
+            std::string& s = copyAt[pairOf(a, b)];
+            if (s.find(at) == std::string::npos) s += (s.empty() ? "" : ",") + at;
+        };
+        for (const auto& blk : cfg.blocks) {
+            if (!blk->reachable || !blk->irBlock) continue;
+            const std::string name = std::string(blk->irBlock->label.c_str()) + "#" + std::to_string(blk->id);
+            // The three sources the bias edges come from (the builder above): a phi's edge, named
+            // by its predecessor since a preheader's copy and a back edge's differ in rate; a move;
+            // and a two-address operation's tie to the source it reuses.
+            for (const Instruction& in : blk->irBlock->instructions) {
+                if (in.op == OpRegistry::PHI) {
+                    for (size_t ai = 0; ai < in.callArgs.size(); ++ai) {
+                        if (in.callArgs[ai] == NO_REG) continue;
+                        const CFGBlock* p = ai < blk->predecessors.size() ? blk->predecessors[ai] : nullptr;
+                        const std::string from = p && p->irBlock
+                            ? std::string(p->irBlock->label.c_str()) + "#" + std::to_string(p->id) : "?";
+                        note(in.rd, in.callArgs[ai], "phi@" + name + "<-" + from);
+                    }
+                    continue;
+                }
+                const VReg s = InstrAccess::moveSource(in);
+                if (s != NO_REG && in.rd != NO_REG) { note(in.rd, s, name); continue; }
+                ifrules::forEachTwoAddrReuseSource(in, [&](VReg src) { note(in.rd, src, "tie@" + name); });
+            }
+        }
+    }
+    auto copyWhere = [&](VReg a, VReg b) -> std::string {
+        auto it = copyAt.find(pairOf(a, b));
+        return it == copyAt.end() ? std::string("?") : it->second;
+    };
+    static const bool rotate = kBiasRotate.asBool();
+    if (rotate) {
+        constexpr size_t kMaxGroup = 32;
+        // A pow loop's constants, phi'd through its arms by the spiller, each one colour over
+        // from its header phi, close only as one chain of about 30 groups; 16 stopped it short
+        // and left 14 moves on the back edge.
+        constexpr size_t kMaxChain = 64;
+        auto movable = [&](VReg x) {
+            return !protectedV.count(x) && !x64::isPhysicalIndex(x) && colorOf(x) >= 0;
+        };
+        // The rotation's interference queries, counted (BiasRotateCost).
+        auto rq = [&](VReg a, VReg b) { ++st.rotQueries; return interferesQ(a, b); };
+        // x's group, or empty when it is larger than kMaxGroup (left to the fixpoint).
+        auto groupOf = [&](VReg x) -> std::vector<VReg> {
+            const int c = colorOf(x);
+            std::vector<VReg> g{ x };
+            VRegSet seen{ x };
+            for (size_t at = 0; at < g.size(); ++at) {
+                const size_t gi = g[at].num();
+                if (gi >= biasAdj.size()) continue;
+                for (const BiasEdge& e : biasAdj[gi]) {
+                    const VReg p = e.partner;
+                    if (seen.count(p) || colorOf(p) != c || !movable(p)) continue;
+                    seen.insert(p);
+                    g.push_back(p);
+                    if (g.size() > kMaxGroup) return {};
+                }
+            }
+            return g;
+        };
+        auto contains = [](const std::vector<VReg>& g, VReg v) {
+            return std::find(g.begin(), g.end(), v) != g.end();
+        };
+        // The colour the group's broken copies want, by summed weight; -1 if none. Under debug,
+        // `table` gets every candidate colour and its weight.
+        auto wantedOf = [&](const std::vector<VReg>& g, std::string* table) -> int {
+            const int cg = colorOf(g.front());
+            std::map<int, uint64_t> byColour;
+            for (VReg m : g) {
+                const size_t mi = m.num();
+                if (mi >= biasAdj.size()) continue;
+                for (const BiasEdge& e : biasAdj[mi]) {
+                    const int cp = colorOf(e.partner);
+                    if (cp < 0 || cp == cg || protectedV.count(e.partner) || contains(g, e.partner)) continue;
+                    if (!sameTier(cg, cp) || rq(m, e.partner)) continue;
+                    byColour[cp] += biasEdgeWeight(e);
+                }
+            }
+            // A call result or returned value off the return register wants it back.
+            if (cg != retColour && retColour >= 0 && sameTier(cg, retColour))
+                for (VReg m : g)
+                    if (m.num() < fixedWant.size())
+                        for (const FixedWant& f : fixedWant[m.num()]) byColour[retColour] += f.w;
+            int best = -1;
+            uint64_t bestW = 0;
+            for (const auto& [c, w] : byColour) {
+                if (best < 0 || w > bestW) { best = c; bestW = w; }
+                if (table) *table += " c" + std::to_string(c) + "=" + std::to_string(w);
+            }
+            return best;
+        };
+        auto groupText = [&](const std::vector<VReg>& g) {
+            std::string s = "{";
+            for (VReg m : g) s += " v" + std::to_string(static_cast<int>(m.num()));
+            return s + " }";
+        };
+        // Which group of the set under construction holds each value (-1: none), reset per start.
+        std::vector<int> inSet(cs.colors.size(), -1);
+        // How many members of that set hold each colour now. Where none does, "a holder outside
+        // the set interferes with m" is the neighbour query, answered from m's own live points
+        // instead of a scan of the colour's holders, which was most of the rotation's cost.
+        std::vector<uint32_t> setHolds(k, 0u);
+        // The colours the set under construction has read: its members', their copy partners',
+        // and every colour whose holders it asked about. A failed set reads nothing else that
+        // can change (policy and interference are fixed through the repair), so it would fail
+        // again until one of these colours changes. `consultedAll` is false once a set has read
+        // something not recorded here (a group past its cap, never admitted).
+        ColorSet consulted;
+        bool consultedAll = true;
+        auto consult = [&](int c) { if (c >= 0 && static_cast<uint32_t>(c) < k) consulted.add(c); };
+        auto outsideHolderMeets = [&](VReg m, int c) {
+            ++st.rotOccQueries;
+            return anyNeighbourHasColorQ(m, c, holdersOf[static_cast<size_t>(c)]);
+        };
+        // The holders of c that may meet a member of g, stamped with `candEpoch`; false when they
+        // cannot be named. A holder loop still walks c's holders in their order, so the sets come
+        // out as before, but tests only the stamped ones: harness_main's scans had met about 2300
+        // holders each, testing each against the group.
+        std::vector<uint32_t> candStamp(cs.colors.size(), 0u);
+        uint32_t candEpoch = 0;
+        auto markCandidates = [&](const std::vector<VReg>& g, int c) -> bool {
+            if (++candEpoch == 0u) {
+                std::fill(candStamp.begin(), candStamp.end(), 0u);
+                candEpoch = 1u;
+            }
+            for (VReg m : g) {
+                const bool named = blockersQ(m, c, [&](VReg w) {
+                    if (w.num() < candStamp.size()) candStamp[w.num()] = candEpoch;
+                });
+                if (!named) return false;
+            }
+            return true;
+        };
+        // The set's unit: a value's whole group, or the value alone. Groups first: they keep the
+        // copies a group already shares. Values second: moving one member out of its group breaks
+        // a cheaper copy to reach a hotter one (pow_f64's arm-join phi v2273 joins its header phi
+        // only without v2253, whose own neighbour holds the colour). The weight check decides.
+        auto unitOf = [&](VReg x, bool wholeGroups) -> std::vector<VReg> {
+            return wholeGroups ? groupOf(x) : std::vector<VReg>{ x };
+        };
+        // What seating a value on `c` adds to the function beyond its copies: a callee-saved
+        // colour no value holds yet costs a save in the prologue and a restore in the epilogue,
+        // priced at the entry's frequency. exp_f32's rotation sent a blocker to rbp, free and
+        // first of its tier, to join two copies, and put a push and a pop in every call.
+        const uint64_t saveRestore = cfg.entry ? 2 * std::max<uint64_t>(BlockFrequencyAnalysis::freq(cfg.entry), 1u) : 2u;
+        auto heldByAny = [&](int c) {
+            for (VReg w : holdersOf[static_cast<size_t>(c)])
+                if (colorOf(w) == c) return true;
+            return false;
+        };
+        auto openingCost = [&](int c) -> uint64_t {
+            return haveMask && !callerSaved.contains(c) && !heldByAny(c) ? saveRestore : 0u;
+        };
+        // A colour `g` can take with nothing in its way: no value holding it outside the set
+        // interferes with a member, and policy lets every member take it. The cheapest by the
+        // members' broken copies and its opening cost; -1 when there is none. For a blocker with
+        // no copy to follow, which only has to make room.
+        auto freeColourOf = [&](const std::vector<VReg>& g) -> int {
+            const int cg = colorOf(g.front());
+            int best = -1;
+            uint64_t bestW = 0;
+            for (int c = 0; c < static_cast<int>(k); ++c) {
+                if (c == cg || !sameTier(cg, c)) continue;
+                consult(c);
+                bool ok = true;
+                for (VReg m : g) ok = ok && policyAllows(m, c);
+                if (ok && setHolds[static_cast<size_t>(c)] == 0u) {
+                    for (VReg m : g)
+                        if (outsideHolderMeets(m, c)) { ok = false; break; }
+                } else if (ok) {
+                    const bool named = markCandidates(g, c);
+                    for (VReg w : holdersOf[static_cast<size_t>(c)]) {
+                        if (!ok) break;
+                        ++st.rotFreeSteps;
+                        if (colorOf(w) != c) { ++st.rotStale; continue; }
+                        if (inSet[w.num()] >= 0) continue;
+                        if (named && candStamp[w.num()] != candEpoch) continue;
+                        for (VReg m : g)
+                            if (rq(m, w)) { ok = false; break; }
+                    }
+                }
+                if (!ok) continue;
+                uint64_t w = openingCost(c);
+                for (VReg m : g) w += brokenWeight(m, c);
+                if (best < 0 || w < bestW) { best = c; bestW = w; }
+            }
+            return best;
+        };
+        // One set from `x0`; true when it was applied.
+        auto trySet = [&](VReg x0, bool wholeGroups) -> bool {
+            // The set: the start's unit, then every unit holding a colour a member wants and
+            // interfering with that member, each wanting a colour of its own, or, wanting none,
+            // a colour free for it. It closes when every blocker is already in it; then all of it
+            // moves at once. A chain is the case where each member has one blocking unit, a cycle
+            // the case where the last one's is the start's; cos_f32's arm-join phi is blocked by
+            // two, both leaving.
+            std::vector<std::vector<VReg>> chain;
+            std::vector<int> to;
+            bool closes = true;
+            const char* stop = "";
+            // The set's record, printed with its outcome: each group, why it joined (the start, or
+            // the member it blocks on which colour), and the colours its broken copies want.
+            const bool dbg = cfgDebugActive();
+            std::vector<std::string> why;
+            std::vector<std::string> wants;
+            auto admit = [&](std::vector<VReg> g, std::string because) -> bool {
+                if (g.empty()) { stop = "group cap"; consultedAll = false; return false; }
+                if (chain.size() >= kMaxChain) { stop = "set cap"; consultedAll = false; return false; }
+                ++st.rotGroups;
+                for (VReg m : g) {
+                    inSet[m.num()] = static_cast<int>(chain.size());
+                    ++setHolds[static_cast<size_t>(colorOf(m))];
+                    consult(colorOf(m));
+                    if (m.num() < biasAdj.size())
+                        for (const BiasEdge& e : biasAdj[m.num()]) consult(colorOf(e.partner));
+                }
+                chain.push_back(std::move(g));
+                to.push_back(-1);
+                why.push_back(std::move(because));
+                wants.emplace_back();
+                return true;
+            };
+            ++st.rotSets;
+            closes = admit(unitOf(x0, wholeGroups), "start");
+            for (size_t i = 0; closes && i < chain.size(); ++i) {
+                int c = wantedOf(chain[i], dbg ? &wants[i] : nullptr);
+                bool allowed = c >= 0;
+                for (VReg m : chain[i]) allowed = allowed && policyAllows(m, c);
+                if (!allowed) {
+                    // The start must follow a copy; a blocker need only leave.
+                    if (i == 0) { stop = c < 0 ? "no broken copy" : "policy"; closes = false; break; }
+                    c = freeColourOf(chain[i]);
+                    if (c < 0) { stop = "blocker with no free colour"; closes = false; break; }
+                    if (dbg) wants[i] += " (free c" + std::to_string(c) + ")";
+                }
+                to[i] = c;
+                consult(c);
+                // A free colour has no holder outside the set in the way, by its choice; a wanted
+                // one has none either when no holder at all meets a member.
+                if (!allowed) continue;
+                bool met = false;
+                for (VReg m : chain[i])
+                    if (outsideHolderMeets(m, c)) { met = true; break; }
+                if (!met) continue;
+                ++st.rotScans;
+                const bool named = markCandidates(chain[i], c);
+                for (VReg w : holdersOf[static_cast<size_t>(c)]) {
+                    ++st.rotHolderSteps;
+                    if (colorOf(w) != c) { ++st.rotStale; continue; }
+                    if (inSet[w.num()] >= 0) continue;
+                    if (named && candStamp[w.num()] != candEpoch) continue;
+                    VReg hit = NO_REG;
+                    for (VReg m : chain[i])
+                        if (rq(m, w)) { hit = m; break; }
+                    if (hit == NO_REG) continue;
+                    std::string because;
+                    if (dbg)
+                        because = "blocks group " + std::to_string(i) + " on c" + std::to_string(c) + " (v" +
+                                  std::to_string(static_cast<int>(w.num())) + " meets v" +
+                                  std::to_string(static_cast<int>(hit.num())) + ")";
+                    if (!movable(w)) { stop = "fixed blocker"; closes = false; break; }
+                    if (!admit(unitOf(w, wholeGroups), std::move(because))) { closes = false; break; }
+                }
+            }
+            for (const std::vector<VReg>& g : chain)
+                for (VReg m : g) {
+                    inSet[m.num()] = -1;
+                    --setHolds[static_cast<size_t>(colorOf(m))];
+                }
+            auto printSet = [&](const char* outcome) {
+                if (!dbg) return;
+                CFG_DEBUG_PRINT("IntegratedAlloc", "  bias-rotate set from v%d (%s): %s\n",
+                                static_cast<int>(x0.num()), wholeGroups ? "groups" : "values", outcome);
+                for (size_t i = 0; i < chain.size(); ++i)
+                    CFG_DEBUG_PRINT("IntegratedAlloc", "    group %zu %s c%d -> c%d, %s; wants%s\n", i,
+                                    groupText(chain[i]).c_str(), colorOf(chain[i].front()), to[i],
+                                    why[i].c_str(), wants[i].empty() ? " nothing" : wants[i].c_str());
+            };
+            if (!closes) {
+                if (chain.size() > 1) printSet((std::string("stops: ") + stop).c_str());
+                CFG_DEBUG_PRINT("BiasRotateStop", "  v%d %s: %s after %zu groups\n", static_cast<int>(x0.num()),
+                                wholeGroups ? "groups" : "values", stop, chain.size());
+                return false;
+            }
+            // A single value alone is the fixpoint's; a single group moving onto a free colour
+            // is not, and is kept here.
+            if (chain.empty() || (chain.size() == 1 && chain[0].size() == 1)) return false;
+            // Two groups that do not interfere may share a colour, and so be sent to one: then
+            // they must not interfere with each other either.
+            bool clash = false;
+            std::string clashText;
+            for (size_t a = 0; a < chain.size() && !clash; ++a)
+                for (size_t b = a + 1; b < chain.size() && !clash; ++b) {
+                    if (to[a] != to[b]) continue;
+                    for (VReg x : chain[a])
+                        for (VReg y : chain[b])
+                            if (!clash && rq(x, y)) {
+                                clash = true;
+                                if (dbg)
+                                    clashText = "rejected: groups " + std::to_string(a) + " and " +
+                                                std::to_string(b) + " both go to c" + std::to_string(to[a]) +
+                                                " and v" + std::to_string(static_cast<int>(x.num())) +
+                                                " meets v" + std::to_string(static_cast<int>(y.num()));
+                            }
+                }
+            if (clash) { printSet(clashText.c_str()); return false; }
+            std::vector<int> from(chain.size());
+            uint64_t before = 0, after = 0;
+            // Each copy of a member whose state the move changes, once per pair.
+            struct EdgeState { VReg a, b; uint64_t w; bool brokenBefore; };
+            std::vector<EdgeState> edges;
+            std::set<std::pair<uint32_t, uint32_t>> seenEdge;
+            for (size_t i = 0; i < chain.size(); ++i) {
+                from[i] = colorOf(chain[i].front());
+                for (VReg m : chain[i]) {
+                    before += brokenWeight(m, from[i]);
+                    if (!dbg || m.num() >= biasAdj.size()) continue;
+                    for (const BiasEdge& e : biasAdj[m.num()])
+                        if (seenEdge.insert(pairOf(m, e.partner)).second)
+                            edges.push_back({ m, e.partner, biasEdgeWeight(e), colorOf(e.partner) != from[i] });
+                }
+            }
+            // The callee-saved colours the function saves before the move and after it, each a
+            // save and a restore: a colour the set leaves can close one, a colour it takes can
+            // open one, unless a value outside the set holds it either way.
+            std::set<uint32_t> memberIds;
+            for (const std::vector<VReg>& g : chain)
+                for (VReg m : g) memberIds.insert(static_cast<uint32_t>(m.num()));
+            std::set<int> touched(from.begin(), from.end());
+            touched.insert(to.begin(), to.end());
+            uint64_t savesBefore = 0, savesAfter = 0;
+            for (int c : touched) {
+                if (!haveMask || callerSaved.contains(c)) continue;
+                bool outside = false;
+                for (VReg w : holdersOf[static_cast<size_t>(c)])
+                    if (colorOf(w) == c && !memberIds.count(static_cast<uint32_t>(w.num()))) { outside = true; break; }
+                bool left = false, taken = false;
+                for (size_t i = 0; i < chain.size(); ++i) {
+                    left = left || from[i] == c;
+                    taken = taken || to[i] == c;
+                }
+                if (outside || left) savesBefore += saveRestore;
+                if (outside || taken) savesAfter += saveRestore;
+            }
+            before += savesBefore;
+            after += savesAfter;
+            for (size_t i = 0; i < chain.size(); ++i)
+                for (VReg m : chain[i]) cs.colors[m.num()] = to[i];
+            for (size_t i = 0; i < chain.size(); ++i)
+                for (VReg m : chain[i]) after += brokenWeight(m, to[i]);
+            std::vector<std::string> changes;
+            for (const EdgeState& es : edges) {
+                const bool brokenAfter = colorOf(es.a) != colorOf(es.b);
+                if (brokenAfter == es.brokenBefore) continue;
+                changes.push_back("v" + std::to_string(static_cast<int>(es.a.num())) + " / v" +
+                                  std::to_string(static_cast<int>(es.b.num())) + " weight " + std::to_string(es.w) +
+                                  " at " + copyWhere(es.a, es.b) +
+                                  (brokenAfter ? ": joined -> broken" : ": broken -> joined"));
+            }
+            for (size_t i = 0; i < chain.size(); ++i)
+                for (VReg m : chain[i]) cs.colors[m.num()] = from[i];
+            if (dbg) {
+                std::string outcome = std::string(after < before ? "applied" : "rejected") + ", weight " +
+                                      std::to_string(before) + " -> " + std::to_string(after);
+                if (savesBefore != savesAfter)
+                    outcome += " (callee saves " + std::to_string(savesBefore) + " -> " + std::to_string(savesAfter) + ")";
+                printSet(outcome.c_str());
+                for (const std::string& ch : changes)
+                    CFG_DEBUG_PRINT("IntegratedAlloc", "      %s\n", ch.c_str());
+            }
+            if (after >= before) return false;
+            for (size_t i = 0; i < chain.size(); ++i) {
+                for (VReg m : chain[i]) recolour(m, to[i]);
+                repaired += chain[i].size();
+            }
+            ++st.rotations;
+            return true;
+        };
+        // Each value starts at most one set per pass; a group's start spends the group. A set
+        // can vacate a colour that an earlier start, or a single value, was blocked on (pow_f64's
+        // back-edge constant v2312 waited on c11, which another set moved v2283 off after v2312's
+        // own set had hit the cap), so the passes and the fixpoint alternate until a round applies
+        // no set. Every applied set lowers the broken weight, so the rounds end; the cap is a belt.
+        constexpr int kMaxRotateRounds = 4;
+        // Per pass kind, each start's last failure: the epoch after it (0: none) and the colours
+        // it consulted. Most starts fail the same way every round (harness_main: 1317 of 1818
+        // starts that reached a scan were tried in all four rounds), and a round runs again when
+        // any set applied, however far away.
+        struct Failure { uint64_t at = 0; ColorSet consulted; };
+        std::vector<Failure> failed[2] = { std::vector<Failure>(biasAdj.size()), std::vector<Failure>(biasAdj.size()) };
+        auto unchangedSince = [&](const Failure& f) {
+            if (f.at == 0) return false;
+            bool same = true;
+            f.consulted.forEach([&](int c) { same = same && colourEpoch[static_cast<size_t>(c)] < f.at; });
+            return same;
+        };
+        for (int round = 0; round < kMaxRotateRounds; ++round) {
+            const size_t appliedBefore = st.rotations;
+            for (const bool wholeGroups : { true, false }) {
+                std::vector<uint8_t> tried(cs.colors.size(), 0u);
+                std::vector<Failure>& failedHere = failed[wholeGroups ? 0 : 1];
+                for (size_t vi = 0; vi < biasAdj.size(); ++vi) {
+                    if (biasAdj[vi].empty() || (vi < tried.size() && tried[vi])) continue;
+                    const VReg x0 = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
+                    if (!movable(x0)) continue;
+                    for (VReg m : unitOf(x0, wholeGroups))
+                        if (m.num() < tried.size()) tried[m.num()] = 1u;
+                    if (unchangedSince(failedHere[vi])) { ++st.rotSkipped; continue; }
+                    consulted = ColorSet();
+                    consultedAll = true;
+                    if (trySet(x0, wholeGroups)) failedHere[vi] = Failure();
+                    else failedHere[vi] = consultedAll ? Failure{ epoch + 1, consulted } : Failure();
+                }
+            }
+            if (st.rotations == appliedBefore) break;
+            fixpoint();
+        }
+    }
+    // Every copy the fixpoint leaves broken, once per pair, and what kept each end off the
+    // other's colour: a real interference, a tier, or per direction a value already moved, a
+    // policy refusal (pinned, hinted, forbidden, callee-only), a net loss over the value's
+    // other copies, or the holders of the colour it would need that interfere with it. A copy
+    // left on a loop's back edge is otherwise visible only in the listing.
+    if (cfgDebugActive()) {
+        auto whyNot = [&](VReg x, int to) -> std::string {
+            const size_t xi = x.num();
+            if (protectedV.count(x)) return "protected";
+            if (xi < everMoved.size() && everMoved[xi]) return "moved-already";
+            if (!policyAllows(x, to)) {
+                if (const int pc = cs.preferredColorOf(x); pc >= 0 && pc != to) return "hinted c" + std::to_string(pc);
+                if (forbidden(x, to)) return "forbidden";
+                return "policy";
+            }
+            std::string hs;
+            for (VReg w : holdersOf[static_cast<size_t>(to)])
+                if (w != x && colorOf(w) == to && interferesQ(x, w))
+                    hs += " v" + std::to_string(static_cast<int>(w.num()));
+            if (!hs.empty()) return "held-by" + hs;
+            const uint64_t here = brokenWeight(x, colorOf(x)), there = brokenWeight(x, to);
+            if (there > here) return "net-loss";
+            // Nothing in the way: the fixpoint would have taken it, unless no pass ran after it
+            // became free.
+            return "free (" + std::to_string(here) + " -> " + std::to_string(there) + ")";
+        };
+        for (size_t vi = 0; vi < biasAdj.size(); ++vi) {
+            if (biasAdj[vi].empty()) continue;   // as the fixpoint: only ids with copies name a register
+            const VReg v = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
+            const int cv = colorOf(v);
+            if (cv < 0) continue;
+            for (const BiasEdge& e : biasAdj[vi]) {
+                const VReg n = e.partner;
+                const int cn = colorOf(n);
+                if (cn < 0 || cn == cv || n.num() < vi) continue;
+                if (protectedV.count(v) || protectedV.count(n)) continue;   // as the fixpoint
+                if (x64::isPhysicalIndex(v) || x64::isPhysicalIndex(n)) continue;
+                std::string why;
+                if (interferesQ(v, n)) why = "interfere";
+                else if (!sameTier(cv, cn)) why = "tier";
+                else why = "v" + std::to_string(static_cast<int>(v.num())) + "->c" + std::to_string(cn) + ": " +
+                           whyNot(v, cn) + "; v" + std::to_string(static_cast<int>(n.num())) + "->c" +
+                           std::to_string(cv) + ": " + whyNot(n, cv);
+                CFG_DEBUG_PRINT("IntegratedAlloc", "  bias-broken v%d c%d / v%d c%d weight %llu at %s: %s\n",
+                                static_cast<int>(v.num()), cv, static_cast<int>(n.num()), cn,
+                                static_cast<unsigned long long>(biasEdgeWeight(e)),
+                                copyWhere(v, n).c_str(), why.c_str());
+            }
+        }
+        // Every call result or returned value left off the return register: a copy at its call
+        // or return.
+        for (size_t vi = 0; vi < fixedWant.size(); ++vi) {
+            if (fixedWant[vi].empty()) continue;
+            const VReg v = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
+            const int cv = colorOf(v);
+            if (cv < 0 || cv == retColour) continue;
+            for (const FixedWant& f : fixedWant[vi])
+                CFG_DEBUG_PRINT("IntegratedAlloc", "  fixed-broken v%d c%d, return register c%d, weight %llu at #%zu: %s\n",
+                                static_cast<int>(vi), cv, retColour, static_cast<unsigned long long>(f.w), f.blockId,
+                                whyNot(v, retColour).c_str());
         }
     }
     st.repaired = repaired;
@@ -3089,9 +3749,15 @@ static void reportBiasRepairStats(const CFG& cfg, const char* path,
         st.repairedInRound[3], st.repairedInRound[4], st.repairedInRound[5],
         st.repairedInRound[6], st.repairedInRound[7]);
     CFG_DEBUG_PRINT("IntegratedAlloc",
-        "  bias-repair[%s] %s: distinctMoved=%zu reRepairs=%zu evicted=%zu\n",
+        "  bias-repair[%s] %s: distinctMoved=%zu reRepairs=%zu evicted=%zu rotations=%zu\n",
         path, cfg.function ? cfg.function->name.c_str() : "?",
-        st.distinctMoved, st.reRepairs, st.evicted);
+        st.distinctMoved, st.reRepairs, st.evicted, st.rotations);
+    CFG_DEBUG_PRINT("BiasRotateCost",
+        "  %s: sets=%zu skipped=%zu groups=%zu scans=%zu holderSteps=%zu freeSteps=%zu stale=%zu queries=%zu "
+        "neighbourQueries=%zu applied=%zu\n",
+        cfg.function ? cfg.function->name.c_str() : "?",
+        st.rotSets, st.rotSkipped, st.rotGroups, st.rotScans, st.rotHolderSteps, st.rotFreeSteps, st.rotStale,
+        st.rotQueries, st.rotOccQueries, st.rotations);
 }
 
 
@@ -3115,8 +3781,15 @@ size_t IntegratedSpillColor::biasRepairColors(
         });
         return found;
     };
+    auto blockersQ = [&](VReg v, int c, auto&& f) {
+        g.neighbors(v).forEachSetBit([&](size_t b) {
+            const VReg w = g.nodeReg(b);
+            if (cs.colorOf(w) == c) f(w);
+        });
+        return true;
+    };
     size_t rep = biasRepairColorsCore(cfg, cs, biasAdj,
-                                      interferesQ, anyNeighbourHasColorQ,
+                                      interferesQ, anyNeighbourHasColorQ, blockersQ,
                                       /*occ=*/nullptr, st);
     reportBiasRepairStats(cfg, "ig", st);
     return rep;
@@ -3180,8 +3853,15 @@ size_t IntegratedSpillColor::biasRepairColors(
         }
         return viaScan;
     };
+    // The occupancy names the one holder at each of v's points; the forced partners it cannot
+    // see are added. Under the verify harness the scan stays the reference.
+    auto blockersQ = [&](VReg v, int c, auto&& f) {
+        if (occ == nullptr || !occ->usable || verify) return false;
+        q.forEachForcedPartner(v, [&](VReg w) { if (cs.colorOf(w) == c) f(w); });
+        return occ->forEachHolderAt(v, c, [&](uint32_t id) { f(cfg.function->regOf(VRegId{ id })); });
+    };
     size_t rep = biasRepairColorsCore(cfg, cs, biasAdj,
-                                      interferesQ, anyNeighbourHasColorQ, occ, st);
+                                      interferesQ, anyNeighbourHasColorQ, blockersQ, occ, st);
     reportBiasRepairStats(cfg, "iq", st);
     return rep;
 }

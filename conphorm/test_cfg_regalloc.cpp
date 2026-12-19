@@ -11,6 +11,7 @@
 #include <transphorm/cfg/pipeline.h>     // runPipeline
 
 #include <conphorm/catch.hpp>
+#include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
 #include <string>
@@ -733,6 +734,143 @@ TEST_CASE("RegAlloc: a remainder that rotates into a loop's divisor stays in rdx
     CHECK(countOf(loop, "idiv") == 1);
     CHECK(countOf(loop, "mov eax, edx") == 0);
     CHECK(countOf(loop, "mov") <= 2);
+}
+
+// Register-to-register vector moves in a listing's text.
+static size_t vectorRegMoves(const std::string& text) {
+    size_t n = 0;
+    for (size_t at = 0; at < text.size();) {
+        const size_t eol = text.find('\n', at);
+        const size_t end = eol == std::string::npos ? text.size() : eol;
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        const bool move = line.rfind("  vmovaps ", 0) == 0 || line.rfind("  vmovapd ", 0) == 0;
+        if (move && line.find('[') == std::string::npos) ++n;
+    }
+    return n;
+}
+
+// At full zmm pressure a vectorized loop's constants are re-made on its back edge, each into a
+// register its phi's colour is meant to match. Three things kept them apart, each a move per
+// iteration:
+//  * the recolour hinted each constant to its phi's colour, missed some, and bias repair would
+//    not move a hinted value even onto its own hint;
+//  * five constants each wanting the colour the next held formed a cycle no single re-seat
+//    breaks (bias-rotate re-seats the chain at once);
+//  * a parallel move re-made a constant at its destination only to break a cycle, one per
+//    cycle (pm-remat-constants: every constant the move overwrites).
+// erfc's back edge carried 2 moves and, after the spiller's seat change, 7; cos's hot path 33.
+// Then two more, found on the way:
+//  * the recolour that aligns phis elsewhere can leave the hot loop's copies broken, both ends
+//    hinted to one colour and neither on it; it is now kept only if it leaves no more copy
+//    weight broken than the first colouring (cos's back edge: 3 moves);
+//  * a set of moves can vacate the colour a value was waiting for after that value's own turn
+//    (pow's back-edge constant, held off by a value another set moved later), so the sets and
+//    the single re-seats alternate until nothing applies (pow's back edge: 1 move).
+// Each value is checked against the scalar call.
+TEST_CASE("RegAlloc: a vectorized loop's constants are re-made in their phis' registers on the back edge",
+          "[regalloc][vec][exec][regression]") {
+    const std::string src = R"(
+        import math;
+        #noinline function erfc_loop(const double* x, double* y, const i64 n) -> void {
+            for 0..2 : t {
+                const double d = double(t) * 0.0009765625;
+                for 0..n : i { y[i] = erfc((x[i] + d) * 0.5 + 1.0); }
+            }
+        }
+        #noinline function cos_loop(const float* x, float* y, const i64 n) -> void {
+            for 0..n : i { y[i] = cos(x[i]); }
+        }
+        #noinline function pow_loop(const double* x, const double* e, double* y, const i64 n) -> void {
+            for 0..2 : t {
+                const double d = double(t) * 0.0009765625;
+                for 0..n : i { y[i] = pow(x[i] + d, e[i] * 0.3); }
+            }
+        }
+        function main() -> int {
+            double<64> xd;
+            double<64> yd;
+            double<64> ed;
+            double<64> pd;
+            float<64> xf;
+            float<64> yf;
+            for 0..64 : i {
+                xd[i] = double(i) * 0.0625 - 2.0;
+                ed[i] = double(i) * 0.125 - 3.0;
+                xf[i] = float(i) * 0.25f - 8.0f;
+            }
+            erfc_loop(&xd[0], &yd[0], 64);
+            cos_loop(&xf[0], &yf[0], 64);
+            pow_loop(&xd[0], &ed[0], &pd[0], 64);
+            int bad = 0;
+            for 0..64 : i {
+                if (abs(yd[i] - erfc((xd[i] + 0.0009765625) * 0.5 + 1.0)) > 1e-15) { bad += 1; }
+                if (abs(yf[i] - cos(xf[i])) > 1e-6f) { bad += 1; }
+                const double p = pow(xd[i] + 0.0009765625, ed[i] * 0.3);
+                if (p != pd[i] && !(p != p && pd[i] != pd[i]) && abs(pd[i] - p) > 1e-15 * abs(p)) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;   // 32 zmm
+
+    // The loop body and the blocks that branch back to it: the moves each iteration runs.
+    auto hotMoves = [](const std::string& fnAsm, size_t& backEdge) {
+        size_t n = 0;
+        backEdge = 0;
+        for (const ListingBlock& b : listingBlocks(fnAsm)) {
+            const bool back = b.text.find("-> vec.body") != std::string::npos;
+            if (b.label.rfind("vec.body", 0) != 0 && !back) continue;
+            n += vectorRegMoves(b.text);
+            if (back && b.label.rfind("vec.body", 0) != 0) backEdge += vectorRegMoves(b.text);
+        }
+        return n;
+    };
+    const std::string erfcAsm = functionAsm(all, "erfc_loop@");
+    INFO("erfc_loop:\n" << erfcAsm);
+    REQUIRE(!erfcAsm.empty());
+    size_t erfcBack = 0;
+    hotMoves(erfcAsm, erfcBack);
+    CHECK(erfcBack <= 1);   // the loop value's own move; every constant re-made in place
+
+    const std::string cosAsm = functionAsm(all, "cos_loop@");
+    INFO("cos_loop:\n" << cosAsm);
+    REQUIRE(!cosAsm.empty());
+    size_t cosBack = 0;
+    CHECK(hotMoves(cosAsm, cosBack) <= 10);
+    CHECK(cosBack == 0);
+
+    const std::string powAsm = functionAsm(all, "pow_loop@");
+    INFO("pow_loop:\n" << powAsm);
+    REQUIRE(!powAsm.empty());
+    size_t powBack = 0;
+    hotMoves(powAsm, powBack);
+    CHECK(powBack == 0);
+}
+
+// A call's result arrives in the return register. Bias repair priced only the copies the IR
+// names, and there is none from the return register, so moving the result off it looked free:
+// a rotation moved tre_fp's call results off xmm0 to join two phi copies, and each call pair
+// gained a `movapd` copying the result out of xmm0. The repair now prices a call result or a
+// returned value off the return register like a copy, at its block's frequency. The value is
+// the Fibonacci number it computes (tre_fp(n) is F(n + 1)).
+TEST_CASE("RegAlloc: a call's result is not moved off the return register for a cheaper copy",
+          "[regalloc][exec][regression]") {
+    const std::string src = R"(
+        #noinline function tre_fp(int n) -> double {
+            if (n < 2) { return 1.0; }
+            return tre_fp(n - 1) + tre_fp(n - 2);
+        }
+        function main() -> int { return tre_fp(20) == 10946.0 ? 0 : 1; }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
+    const std::string fn = functionAsm(all, "tre_fp@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "movapd xmm") == 0);
+    CHECK(countOf(fn, "movaps xmm") == 0);
 }
 
 // A value live across a shift by a register is barred from rcx and nothing else, and one live

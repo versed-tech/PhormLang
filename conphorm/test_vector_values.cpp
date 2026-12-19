@@ -28,6 +28,7 @@
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <conphorm/catch.hpp>
+#include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
 #include <string>
@@ -629,28 +630,19 @@ TEST_CASE("Vector values: regex's batch scan holds its broadcasts in registers (
 struct WideLoop { std::string block, latch; };
 
 static std::vector<WideLoop> wideLoops(const std::string& body, int level) {
-    std::vector<std::string> lines;
-    for (size_t p = 0; p < body.size();) {
-        const size_t e = body.find('\n', p);
-        lines.push_back(body.substr(p, e == std::string::npos ? std::string::npos : e - p));
-        if (e == std::string::npos) break;
-        p = e + 1;
-    }
-    auto isLabel = [](const std::string& l) { return !l.empty() && l.back() == ':'; };
+    const std::vector<ListingBlock> blocks = listingBlocks(body);
     std::vector<WideLoop> out;
-    for (size_t i = 1; i < lines.size(); ++i) {
-        if (lines[i].find("vpmovmskb") == std::string::npos) continue;
-        if (lines[i - 1].find("  vpor ymm") != 0 && !(level >= 4 && lines[i - 1].find("  vporq ymm") == 0)) continue;
-        size_t start = i;
-        while (start > 0 && !isLabel(lines[start])) --start;
-        size_t latch = i;
-        while (latch < lines.size() && !isLabel(lines[latch])) ++latch;
-        size_t end = latch < lines.size() ? latch + 1 : latch;
-        while (end < lines.size() && !isLabel(lines[end])) ++end;
-        WideLoop w;
-        for (size_t k = start; k < latch; ++k) w.block += lines[k] + "\n";
-        for (size_t k = latch; k < end; ++k) w.latch += lines[k] + "\n";
-        out.push_back(w);
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        const std::string& text = blocks[b].text;
+        for (size_t at = text.find("vpmovmskb"); at != std::string::npos; at = text.find("vpmovmskb", at + 1)) {
+            const size_t lineStart = text.rfind('\n', at);
+            if (lineStart == std::string::npos || lineStart == 0) continue;
+            const size_t prevStart = text.rfind('\n', lineStart - 1);
+            const std::string prev = text.substr(prevStart == std::string::npos ? 0 : prevStart + 1,
+                                                 lineStart - (prevStart == std::string::npos ? 0 : prevStart + 1));
+            if (prev.find("  vpor ymm") != 0 && !(level >= 4 && prev.find("  vporq ymm") == 0)) continue;
+            out.push_back({text, b + 1 < blocks.size() ? blocks[b + 1].text : std::string()});
+        }
     }
     return out;
 }

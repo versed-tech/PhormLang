@@ -25,6 +25,7 @@
 #include <transphorm/cfg/verify.h>   // phorm_verify::begin / results
 
 #include <conphorm/catch.hpp>
+#include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
 #include <algorithm>
@@ -90,16 +91,8 @@ static void checkOuterNestWidths(const std::vector<LoopVecReport>& reports, cons
 // The label of the first loop block (a `.body` or `.header` label) in one function's listing
 // that executes a VZEROUPPER, or empty when none does.
 std::string vzeroupperLoopLabel(const std::string& body) {
-    std::string label;
-    size_t at = 0;
-    while (at < body.size()) {
-        const size_t eol = body.find('\n', at);
-        const std::string line = body.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
-        at = eol == std::string::npos ? body.size() : eol + 1;
-        if (!line.empty() && line[0] != ' ' && line.back() == ':') label = line;
-        const bool inLoop = label.find(".body") != std::string::npos || label.find(".header") != std::string::npos;
-        if (inLoop && line.find("vzeroupper") != std::string::npos) return label;
-    }
+    for (const ListingBlock& b : listingBlocks(body))
+        if (isLoopLabel(b.label) && b.text.find("vzeroupper") != std::string::npos) return b.label;
     return "";
 }
 

@@ -438,6 +438,14 @@ public:
     // the analysis manager: it requests block frequency itself.
     static BiasAdj buildBiasAdjacency(CFG& cfg, AnalysisManager& am);
 
+    // The weight of the copies each of two colourings of the same IR leaves broken (ends on
+    // different colours), over the copies whose ends both colourings coloured. A colouring is a
+    // GPR and an XMM map. The phi-alignment recolour is kept unless it leaves more.
+    static void brokenCopyWeights(CFG& cfg, AnalysisManager& am,
+                                  const VRegToInt& gprA, const VRegToInt& xmmA,
+                                  const VRegToInt& gprB, const VRegToInt& xmmB,
+                                  uint64_t& weightA, uint64_t& weightB);
+
     // Spill round: surgical dead-RELOAD removal scoped to
     // members of the just-reported failingClique_. Returns the number
     // of RELOADs removed (0 = no progress, caller falls through to

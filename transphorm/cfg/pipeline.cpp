@@ -31,6 +31,7 @@
 #include <transphorm/type_registry.h>  // dropImpliedCallees: canonical, needsCleanup
 #include <transphorm/work_stealing_pool.h>            // stealJobFor: drive a callee's backend job
 
+#include <transphorm/cfg/analyses/block_frequency.h>   // the MoveCost report's block frequencies
 #include <transphorm/cfg/analyses/liveness.h>     // block liveOut for the slot-RMW dead-reg test
 #include <transphorm/cfg/analyses/memory_location.h>   // droppedCallResultType
 #include <transphorm/cfg/cfg_access.h>   // entryDefinedVRegs (checkStrictSsa), buildSsaDefUse
@@ -4265,6 +4266,40 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
     dumpPassIr(cfg, "Post::BlockLayout");
 }
 
+// The register-to-register moves the function ships (a self-move is elided by the emitter and not
+// counted), per block with its frequency, and their sum weighted by it: the cost the allocator's
+// copy weights stand for, read off the stream the emitter receives. A static count of the listing
+// cannot tell a move on a cold path from one on a loop's back edge. Under PHORM_CFG_DEBUG, tag
+// MoveCost.
+static void reportMoveCost(const CFG& cfg) {
+    if (!cfgDebugTagActive("MoveCost")) return;
+    // Each block also by its emission index, as the listing names it (`label.bN`).
+    std::map<const BasicBlock*, size_t> emitted;
+    if (cfg.function)
+        for (size_t bi = 0; bi < cfg.function->blocks.size(); ++bi) emitted[cfg.function->blocks[bi].get()] = bi;
+    size_t moves = 0;
+    uint64_t weighted = 0;
+    for (const auto& blk : cfg.blocks) {
+        if (!blk || !blk->reachable || !blk->irBlock) continue;
+        size_t here = 0;
+        for (const Instruction& in : blk->irBlock->instructions)
+            if (isRegToRegMove(in.op) && in.rd != in.rs1) ++here;
+        // Every block, moves or none: its frequency weights another build's listing of it too.
+        const uint64_t f = BlockFrequencyAnalysis::freq(blk.get());
+        moves += here;
+        weighted += f * here;
+        const auto at = emitted.find(blk->irBlock);
+        const std::string listed = at == emitted.end() ? std::string("unplaced")
+                                                         : std::string(blk->irBlock->label.c_str()) + ".b" + std::to_string(at->second);
+        CFG_DEBUG_PRINT("MoveCost", "  %s (%s): %zu at %llu\n", blockId(blk.get()).c_str(), listed.c_str(), here,
+                        static_cast<unsigned long long>(f));
+    }
+    CFG_DEBUG_PRINT("MoveCost", "%s: moves %zu weighted %llu (entry = %llu)\n",
+                    cfg.function ? cfg.function->name.c_str() : "?", moves,
+                    static_cast<unsigned long long>(weighted),
+                    static_cast<unsigned long long>(BlockFrequencyAnalysis::kEntryFreq));
+}
+
 void OptimizationPipeline::finishFinalIr(CFG& cfg, PipelineResult& result) {
     // Dependency-breaking scalar-FP copies (runs last, after every pass that
     // pattern-matches MOVSD_RR/MOVSS_RR — remat / peephole / cSSA / coalescer
@@ -4354,6 +4389,7 @@ void OptimizationPipeline::finishFinalIr(CFG& cfg, PipelineResult& result) {
       for (auto& blk : cfg.blocks)
           if (blk && blk->irBlock) eraseNops(blk->irBlock->instructions); }
     result.passesRun++;
+    reportMoveCost(cfg);
     // Final-IR soundness checks (shared with the module-loader's import-time
     // verification so cached .pmod code is covered too).
     { CFG_PASS_TIME("VerifyFinalIr");

@@ -36,6 +36,14 @@
 // the GPR scratch's index (a lost copy).
 // ===========================================================================
 
+// A constant the group overwrites, defined in the block by an instruction reading no
+// register and read by nothing since, is re-defined into each move's destination
+// (pmRematSource) before the group is ordered, not only when it is chosen to break a
+// cycle: `broadcast r ; mov d, r` becomes `broadcast d`, and a cycle whose members are
+// such constants shrinks to the moves of the values that are not.
+Flag kPmRematConstants{"pm-remat-constants", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "a parallel move re-defines every constant it overwrites at its readers, not only one per cycle break"};
+
 struct ParallelMove {
     VReg src;
     VReg dst;
@@ -114,6 +122,10 @@ void pmRedirectReadersToSlot(std::vector<ParallelMove>& moves, const ParallelMov
         }
     }
 }
+
+// Defined beside breakMoveCycle, its first user.
+bool pmRematSource(std::vector<ParallelMove>& moves, const InstrVec& output, size_t runStart, bool needDead,
+                   size_t& deadDef);
 
 // ===========================================================================
 // Copy-group transfer verification (PHORM_VERIFY).
@@ -1099,6 +1111,19 @@ size_t CopyEliminationSsa::resolveParallelMoves(InstrVec& copies,
     CFG_DEBUG_PRINT("CopyElimSsa", "Resolving parallel move conflict in %zu copies\n", moves.size());
 
     PmScratchPicker picker = makeScratchPicker(nextInstr, later, groupNext, block, reserved);
+
+    // Every dead constant source first (kPmRematConstants): erfc_f64's back edge is the 4-cycle
+    // c1 <- c24 <- c14 <- c17 <- c1 with three of its sources broadcasts made in the block, which
+    // one cycle break left as three moves where one is the loop value's.
+    static const bool rematConstants = kPmRematConstants.asBool();
+    if (rematConstants) {
+        size_t deadDef = SIZE_MAX;
+        while (pmRematSource(moves, output, outStart_, /*needDead=*/true, deadDef)) {
+            CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: re-emitting %s at its readers\n",
+                            renderInstr(output[deadDef]).c_str());
+            deadRematDefs_.push_back(deadDef);
+        }
+    }
 
     // Parallel move resolution (Hack et al.):
     // 1. Emit moves whose dst is not a source of any remaining move

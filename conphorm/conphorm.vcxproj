@@ -125,6 +125,7 @@
     <ClCompile Include="test_autoref.cpp" />
     <ClCompile Include="test_hashmap.cpp" />
     <ClCompile Include="tools.cpp" />
+    <ClCompile Include="listing_blocks.cpp" />
     <ClCompile Include="test_ifconv_pressure.cpp" />
     <ClCompile Include="test_shallow_fold_pressure.cpp" />
     <ClCompile Include="test_ssa_construct.cpp" />
@@ -188,6 +189,7 @@
     <ClInclude Include="map_reference_check.h" />
     <ClInclude Include="simd_scalar_refs.h" />
     <ClInclude Include="tools.h" />
+    <ClInclude Include="listing_blocks.h" />
   </ItemGroup>
   <ItemGroup>
     <MASM Include="dispatch_asm.asm">

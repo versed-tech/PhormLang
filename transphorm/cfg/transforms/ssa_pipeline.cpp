@@ -12083,9 +12083,10 @@ static void rematCensus(CFG& cfg, const VRegList& clique) {
     // SSA-destruction edge copies become self-moves RegRewrite drops and the
     // parallel-move resolver has no permutation cycle to break (removing the
     // preheader-permutation spill slot — the pressure(8)/(12) "0 spill"
-    // residue). Soft hints never regress a colouring; we adopt pass 2 only
-    // if it also succeeds, else keep pass 1. Skipped when nothing is
-    // misaligned (the common case: bias already coalesced everything).
+    // residue). The hints are soft, and the greedy pass can miss them, so pass
+    // 2 is adopted only if it succeeds AND leaves no more copy weight broken
+    // than pass 1. Skipped when nothing is misaligned (the common case: bias
+    // already coalesced everything).
 void SsaPipeline::alignPhiColors(CFG& cfg, AnalysisManager& am,
                                  const ConstraintSplits& constraintSplits, SsaColorRun& r) {
     if (!coloringFailed_ && !kNoCoalesce) {
@@ -12149,7 +12150,23 @@ void SsaPipeline::alignPhiColors(CFG& cfg, AnalysisManager& am,
             if (ca.failed())
                 CFG_DEBUG_PRINT("PhiAlignColor", "  recolour FAILED, the first colouring stands: %s\n",
                                 ca.failureSummary().c_str());
-            if (!ca.failed()) adoptColoring(ca, r);
+            if (!ca.failed()) {
+                // Kept unless it leaves more copy weight broken than the first colouring. The
+                // hints are soft and the greedy pass can miss them: cos_f32's first colouring
+                // joined every phi copy on its vector loop's hot path, and the recolour, fixing
+                // one misaligned phi elsewhere, left four of them broken, both ends hinted to one
+                // colour and neither on it.
+                uint64_t firstW = 0, recolourW = 0;
+                IntegratedSpillColor::brokenCopyWeights(cfg, am, gprColors_, xmmColors_,
+                                                        ca.gprColors(), ca.xmmColors(), firstW, recolourW);
+                // A tie adopts the recolour, as before this check: nothing priced prefers the
+                // first, and the recolour is the one with its phis aligned.
+                const bool better = recolourW <= firstW;
+                CFG_DEBUG_PRINT("PhiAlignColor", "  broken copy weight: first %llu, recolour %llu: %s\n",
+                                static_cast<unsigned long long>(firstW), static_cast<unsigned long long>(recolourW),
+                                better ? "recolour adopted" : "the first colouring stands");
+                if (better) adoptColoring(ca, r);
+            }
         }
     }
 }
