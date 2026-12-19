@@ -1253,13 +1253,14 @@ export function strmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, 
 }
 
 // x = op(A)^-1 x, A n x n triangular (CBLAS's ?trsv, positions as cblas_?trsv's): one right-hand
-// side, where ?trsm's blocked form is all overhead. Reference BLAS's loops, column-major (a
-// row-major A is the column-major A^T, so its call flips both the triangle and the transpose),
-// one dot per column (transpose), or (no transpose) in blocks of TRSV_NB columns: the diagonal
-// block solved column by column, then the rest of x updated by the whole block in one pass
-// (OpenBLAS's form). Column by column, each axpy wrote the element the next column starts from,
-// a dependence through memory per column: 1.45x OpenBLAS's time at n 12-30 (Zen 5,
-// 2026-12-18). No column is skipped for a zero x[j] (reference BLAS's test; OpenBLAS has none).
+// side, where ?trsm's blocked form is all overhead. Column-major (a row-major A is the column-major
+// A^T, so its call flips both the triangle and the transpose). No transpose: blocks of TRSV_NB
+// columns, the diagonal block solved column by column, then the rest of x updated by the whole
+// block in one pass (OpenBLAS's form) -- column by column, each axpy wrote the element the next
+// column starts from, a dependence through memory per column: 1.45x OpenBLAS's time at n 12-30
+// (Zen 5, 2026-12-18). Transpose: four ROWS at a time in mju_cholSolve's form, the diagonal
+// reciprocals together and the off-diagonal dots sharing one load of x. No column is skipped for a
+// zero x[j] (reference BLAS's test; OpenBLAS has none).
 // A strided x runs through a contiguous copy (gemv's reason).
 const i64 TRSV_NB = 4;
 
@@ -1356,11 +1357,51 @@ const i64 TRSV_NB = 4;
             trsv_block_update<T>(j0, j1 - j0, j1, n, a, lda, x);
         }
     } else if (upper) {
-        for 0..n : j {
-            const T* col = a +@ j * lda;
-            T t = x[j] - reduce<DotTerm, T, T, L>(j, col, 1, x, 1);
-            if (!unit) { t = t / col[j]; }
-            x[j] = t;
+        // Forward substitution on U^T, four rows at a time in mju_cholSolve's form
+        // (engine_util_solve.c:353-395): the four diagonal reciprocals computed together, the four
+        // off-diagonal dots sharing ONE load of x per element, then the 4x4 block in scalars.
+        // Measured per row at n 4..32 (Zen 5, 2026-12-19): 0.0028 us, against 0.031 for one dot
+        // per row through reduce inside this function. Rows past the last full block run one at
+        // a time.
+        i64 i = 0;
+        const i64 n4 = n - n % 4;
+        while (i < n4) {
+            const T* r0 = a +@ i * lda;
+            const T* r1 = r0 +@ lda;
+            const T* r2 = r1 +@ lda;
+            const T* r3 = r2 +@ lda;
+            const T v0 = unit ? T(1) : T(1) / r0[i];
+            const T v1 = unit ? T(1) : T(1) / r1[i + 1];
+            const T v2 = unit ? T(1) : T(1) / r2[i + 2];
+            const T v3 = unit ? T(1) : T(1) / r3[i + 3];
+            T s0 = x[i];
+            T s1 = x[i + 1];
+            T s2 = x[i + 2];
+            T s3 = x[i + 3];
+            for 0..i : k {
+                const T u = x[k];
+                s0 -= r0[k] * u;
+                s1 -= r1[k] * u;
+                s2 -= r2[k] * u;
+                s3 -= r3[k] * u;
+            }
+            const T x0 = s0 * v0;
+            const T x1 = (s1 - r1[i] * x0) * v1;
+            const T x2 = (s2 - r2[i] * x0 - r2[i + 1] * x1) * v2;
+            const T x3 = (s3 - r3[i] * x0 - r3[i + 1] * x1 - r3[i + 2] * x2) * v3;
+            x[i] = x0;
+            x[i + 1] = x1;
+            x[i + 2] = x2;
+            x[i + 3] = x3;
+            i += 4;
+        }
+        while (i < n) {
+            const T* col = a +@ i * lda;
+            T t = x[i];
+            for 0..i : k { t -= col[k] * x[k]; }
+            if (!unit) { t = t / col[i]; }
+            x[i] = t;
+            i += 1;
         }
     } else {
         for (i64 j = n - 1; j >= 0; --j) {
