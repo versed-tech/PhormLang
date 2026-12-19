@@ -655,7 +655,10 @@ VReg IRGen::genInlineExpansion(const CallableInfo* callable,
                     argGlobal = &candidates->begin()->second;
                 }
             }
-            if (argGlobal && !derefConverts(argGlobal->type)) {
+            // An address-carried POD value needs the same private storage as
+            // an evaluated array element. The global alias path borrows it.
+            if (argGlobal && !derefConverts(argGlobal->type) &&
+                !(paramType->isAddressCarriedAsDeclared() && !types_.needsCleanup(paramType))) {
                 preEvalArgs[i].kind = InlinePreEvalArg::ALIAS_GLOBAL;
                 preEvalArgs[i].globalInfo = argGlobal;
                 continue;
@@ -1238,10 +1241,10 @@ void IRGen::bindInlineEvaluated(const InlineParamSite& site, const InlinePreEval
     // reg-arg one used by synthesized call sites, whose args are always
     // EVALUATED and would otherwise bind the caller's register directly.
     //
-    // Skipped for by-address bindings (large values, borrows): those
-    // carry an ADDRESS in `pea.reg`, and copying the pointer would not
-    // isolate anything -- the large-value path already memcpys into a
-    // private slot, and a borrow is meant to alias.
+    // For address-carried POD, genExpr can return the caller's storage
+    // (an indexed element, dereference or field). Snapshot the bytes as
+    // for ALIAS_VAR, even if the body only reads the parameter: a second
+    // argument may write the same storage. A borrow must keep its address.
     // A cleanup-type parameter's register does NOT always hold the caller's
     // ADDRESS: at some call sites `pea.reg` genuinely holds a VALUE, and
     // `borrowedLValue` is the only thing that distinguishes them (the
@@ -1250,7 +1253,10 @@ void IRGen::bindInlineEvaluated(const InlineParamSite& site, const InlinePreEval
     // When pea.borrowedLValue is set, pea.reg is the borrowed lvalue ADDRESS --
     // read through it, and don't drop it (the caller owns the underlying value).
     // Mirrors the ALIAS_VAR needsCleanup borrow branch.
-    if (vi.home.kind == HomeKind::RegValue && pea.reg != NO_REG &&
+    if (!pea.borrowedLValue && pea.reg != NO_REG &&
+        paramType->isAddressCarriedAsDeclared() && !types_.needsCleanup(paramType)) {
+        vi.home = Home::ofRegister(emitPrivateCopy(pea.reg, paramType), paramType, true);
+    } else if (vi.home.kind == HomeKind::RegValue && pea.reg != NO_REG &&
         fd.body && fd.body->writesParam(fd.paramNames[i], false, types_)) {
         const bool xmm = types_.isFloatingPoint(paramType);
         VReg privateReg = xmm ? allocXmmFor(paramType) : allocGprFor(paramType);
