@@ -62,6 +62,7 @@ import iv_shapes;      // bench/kernels/iv_shapes.phorm -- geometric / count-dow
 import mem_loops;      // bench/kernels/mem_loops.phorm -- copy / fill loops
 import spmv;           // bench/kernels/spmv.phorm -- CSR sparse matrix-vector product
 import band_solve;     // bench/kernels/band_solve.phorm -- banded's tridiagonal and band solvers
+import vec3_args;      // bench/kernels/vec3_args.phorm -- 3-vector structs across calls
 import math_fn;        // bench/kernels/math_fn.phorm -- math's exp / log over buffers
 import call_shapes;    // bench/kernels/call_shapes.phorm -- mutual recursion / leaves / tree
 import int_idioms;     // bench/kernels/int_idioms.phorm -- mul-high / divide by constant
@@ -1511,6 +1512,40 @@ function run_band_ptsv_batch(BatchState* s) -> void {
     s.status = ptsv_batch_solve(s.d, s.e, s.b, s.info, int(s.n), int(s.m));
 }
 
+// vec3_args: 1024 points and 256 ellipsoids with their directions, every number band_value's
+// dyadic draw so both harnesses hold the same bits; the sizes in [0.5, 1.5). The kernels
+// return their own fixed-point sums.
+struct Vec3ArgsState { V3* p; Obj* objs; V3* dirs; int n; int nobj; int iters; i64 acc; }
+destructor Vec3ArgsState { free(this.p); free(this.objs); free(this.dirs); }
+function vec3_args_setup() -> Vec3ArgsState {
+    Vec3ArgsState s;
+    s.n = 1024;
+    s.nobj = 256;
+    s.iters = 100;
+    s.acc = 0;
+    s.p =@ alloc(size_t(s.n) * sizeof<V3>());
+    s.objs =@ alloc(size_t(s.nobj) * sizeof<Obj>());
+    s.dirs =@ alloc(size_t(s.nobj) * sizeof<V3>());
+    int x = 314159265;
+    for 0..s.n : i { s.p[i] = v3(band_value(&x), band_value(&x), band_value(&x)); }
+    for 0..s.nobj : i {
+        for 0..9 : k { s.objs[i].mat[k] = band_value(&x); }
+        s.objs[i].pos = v3(band_value(&x), band_value(&x), band_value(&x));
+        for 0..3 : k { s.objs[i].size[k] = 1.0 + 0.5 * band_value(&x); }
+        s.dirs[i] = v3(band_value(&x), band_value(&x), band_value(&x));
+    }
+    return s;
+}
+function vec3_args_checksum(Vec3ArgsState* s) -> i64 { return s.acc; }
+@kernel("vec3_forward", "vec3_args_setup", "", "vec3_args_checksum")
+function run_vec3_forward(Vec3ArgsState* s) -> void { s.acc = vec3_forward(s.p, s.n, s.iters); }
+@kernel("vec3_inline", "vec3_args_setup", "", "vec3_args_checksum")
+function run_vec3_inline(Vec3ArgsState* s) -> void { s.acc = vec3_inline(s.p, s.n, s.iters); }
+@kernel("vec3_support", "vec3_args_setup", "", "vec3_args_checksum")
+function run_vec3_support(Vec3ArgsState* s) -> void {
+    s.acc = vec3_support(s.objs, s.dirs, s.nobj, s.iters * 4);
+}
+
 // math_fn: exp and log over 4096 elements, 16 passes a call. Inputs by exact arithmetic, so
 // both harnesses hold the same bits: exp's in [-10, 10), log's in [0.001, 1515).
 struct MathFnState { double* x; double* y; float* xf; float* yf; double* lx; float* lxf; int n; int iters; i64 acc; }
@@ -2006,6 +2041,9 @@ export function harness_main(int argc, char** argv) -> int {
     if (_want(filt, "band_gbtrf"))    { report_ck("band_gbtrf",    _band_gbtrf_bench(reps)); }
     if (_want(filt, "band_gbsv"))     { report_ck("band_gbsv",     _band_gbsv_bench(reps)); }
     if (_want(filt, "band_ptsv_batch")) { report_ck("band_ptsv_batch", _band_ptsv_batch_bench(reps)); }
+    if (_want(filt, "vec3_forward"))  { report_ck("vec3_forward",  _vec3_forward_bench(reps)); }
+    if (_want(filt, "vec3_inline"))   { report_ck("vec3_inline",   _vec3_inline_bench(reps)); }
+    if (_want(filt, "vec3_support"))  { report_ck("vec3_support",  _vec3_support_bench(reps)); }
     if (_want(filt, "exp_f64"))       { report_ck("exp_f64",       _exp_f64_bench(reps)); }
     if (_want(filt, "exp_f64_asm"))   { report_ck("exp_f64_asm",   _exp_f64_asm_bench(reps)); }
     if (_want(filt, "exp_f32"))       { report_ck("exp_f32",       _exp_f32_bench(reps)); }
@@ -2179,6 +2217,9 @@ export function harness_main(int argc, char** argv) -> int {
     if (_want(filt, "band_gbtrf"))    { report_min(zs, "band_gbtrf"); }
     if (_want(filt, "band_gbsv"))     { report_min(zs, "band_gbsv"); }
     if (_want(filt, "band_ptsv_batch")) { report_min(zs, "band_ptsv_batch"); }
+    if (_want(filt, "vec3_forward"))  { report_min(zs, "vec3_forward"); }
+    if (_want(filt, "vec3_inline"))   { report_min(zs, "vec3_inline"); }
+    if (_want(filt, "vec3_support"))  { report_min(zs, "vec3_support"); }
     if (_want(filt, "exp_f64"))       { report_min(zs, "exp_f64"); }
     if (_want(filt, "exp_f64_asm"))   { report_min(zs, "exp_f64_asm"); }
     if (_want(filt, "exp_f32"))       { report_min(zs, "exp_f32"); }
