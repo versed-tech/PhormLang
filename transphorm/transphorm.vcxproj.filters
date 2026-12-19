@@ -298,6 +298,9 @@
     <ClCompile Include="cfg\transforms\load_cse.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
+    <ClCompile Include="cfg\transforms\lea_base_fold.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
     <ClCompile Include="cfg\transforms\sra.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
@@ -1033,6 +1036,9 @@
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\load_cse.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\lea_base_fold.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\sra.h">

@@ -43,6 +43,7 @@
 #include <transphorm/cfg/transforms/erase_nops.h>
 #include <transphorm/cfg/transforms/frame_finalize.h>
 #include <transphorm/cfg/transforms/fsm_thread.h>
+#include <transphorm/cfg/transforms/lea_base_fold.h>
 #include <transphorm/cfg/transforms/libcall_simplify.h>
 #include <transphorm/cfg/transforms/load_cse.h>
 #include <transphorm/cfg/transforms/loop_rotation.h>
@@ -2822,150 +2823,6 @@ static size_t foldCrossClassSlotMoves(CFG& cfg) {
 // ============================================================================
 
 // ============================================================================
-// Fold a base+disp LEA into an adjacent mem op that uses
-// its dest as the base —
-//   lea P,[B+C] ; M [P + idx*s + D]   ->   M [B + idx*s + (C+D)]   ; drop lea
-// A frame-array access (`&w[0]`) becomes a fresh `lea base,[rsp+C]` per access,
-// which clang folds straight into the load's SIB. Runs
-// POST-FrameFinalize: the frame-slot lea is only resolved to a concrete
-// [RSP+disp] there, so earlier passes (foldAddressModes pre-FrameFinalize,
-// Peephole) see only the symbolic slot form and can't fold it.
-// Post-RA / final IR (physical regs). Safety: the lea must immediately produce
-// the mem op's base, have no index of its own, and its value be dead after the
-// use — a load whose dst==P kills it in place; otherwise a forward scan proves
-// it dead before any read.
-static size_t foldLeaBaseIntoMem(CFG& cfg) {
-    // Frame-mode gate: only frameless functions (useRspAddressing). Their stack
-    // slots are RSP-relative, which the uninit-slot verifier does NOT track, so
-    // folding a slot-base lea is invisible to it. A FRAMED function addresses
-    // slots off RBP, whose validity the verifier infers from the lea's
-    // address-escape (AddrTaken); folding the lea away loses that signal and
-    // yields false "uninit slot read" positives (umap arrays). frameless is the
-    // -O2 default, so this still covers the hot path (incl. the sha1 target).
-    if (!cfg.function || !cfg.function->useRspAddressing) return 0;
-    size_t folded = 0;
-    for (auto& blk : cfg.blocks) {
-        if (!blk->reachable || !blk->irBlock) continue;
-        auto& instrs = blk->irBlock->instructions;
-        // P is a GPR (a lea dest is always an address in a GPR). Post-RA the VReg
-        // index space is SHARED between GPR and XMM, so the dead-check MUST be
-        // class-aware: a MOVSD/etc. operand with the same INDEX as P is a DIFFERENT
-        // (XMM) register, not a use/def of the GPR P. Classing it blindly (the
-        // raw getUses/getDef index) is the recurring class bug — it made this fold
-        // drop a still-live lea (FP-test miscompile). Use the per-operand
-        // opshape Cls, falling back to the register's own file only for Dynamic.
-        auto isUseRole = [](opshape::Role r) {
-            return r == opshape::Role::Use || r == opshape::Role::UseDef;
-        };
-        auto gprUse = [&](const Instruction& in, const opshape::Slot& s, VReg r,
-                          VReg P) -> bool {
-            if (r != P || !isUseRole(s.role)) return false;
-            return s.cls == opshape::Cls::Gpr ||
-                   (s.cls == opshape::Cls::Dynamic && !in.isRsFP());
-        };
-        auto deadAfter = [&](VReg P, size_t at) -> bool {
-            for (size_t k = at + 1; k < instrs.size(); ++k) {
-                const Instruction& in = instrs[k];
-                if (in.op == OpRegistry::NOP) continue;
-                const opshape::OperandShape sh = opshape::operandShape(in.op);
-                if (gprUse(in, sh.rs1, in.rs1, P) || gprUse(in, sh.rs2, in.rs2, P) ||
-                    gprUse(in, sh.rs3, in.rs3, P)) return false;      // GPR read -> live
-                if (InstrAccess::isRdUse(in.op) && in.rd == P && !in.isRdFP())
-                    return false;                                     // store base read
-                for (size_t a = 0; a < in.callArgs.size(); ++a)
-                    if (in.callArgs[a] == P && !((in.xmmArgMask >> a) & 1u))
-                        return false;                                 // GPR call arg
-                if (in.op == OpRegistry::RETURN && in.retValue == P &&
-                    !in.hasFlag(FLAG_RESULT_FP)) return false;
-                if (isCallOp(in.op) && InstrAccess::callClobbersGprReg(in, P))
-                    return true;                                      // call clobbers
-                // getGprDef, NOT `getDef(in) == P && !in.isRdFP()`: the CALL above
-                // only returns early when P is CALLER-saved, so an FP-returning
-                // call with a CALLEE-saved P falls through to here. Its getDef is
-                // the XMM callResult and rd is NO_REG (so isRdFP() is false), and
-                // XMM<P> aliases GPR P post-RegRewrite -- concluding "dead" for a
-                // callee-saved register the call actually preserved.
-                if (InstrAccess::getGprDef(in) == P && P != NO_REG)
-                    return true;                                      // GPR redefine -> dead
-            }
-            return false;                                            // block end: conservative
-        };
-        for (size_t i = 0; i + 1 < instrs.size(); ++i) {
-            Instruction& lea = instrs[i];
-            if (lea.op != Op::LEA_R) continue;
-            const MemOperand leaAddr = memOperand(lea);
-            const RegAddr* la = std::get_if<RegAddr>(&leaAddr);      // not an unresolved slot
-            if (!la || la->index != NO_REG) continue;                // base+disp only
-            const VReg P = lea.rd, B = la->base;
-            if (P == NO_REG || !x64::isPhysicalIndex(P)) continue;
-            if (B == NO_REG || B == P) continue;
-            // Frameless frame base = RSP (the function is useRspAddressing per the
-            // gate above). Fold only RSP-base leas — the function's stack slots.
-            if (B != physGpr(x64::RSP)) continue;
-            size_t j = i + 1;
-            while (j < instrs.size() && instrs[j].op == OpRegistry::NOP) ++j;
-            if (j >= instrs.size()) continue;
-            Instruction& m = instrs[j];
-            // The mem ops this folds into, and each one's register operand that is
-            // NOT part of the address (the address itself comes from memOperand):
-            //   load    MOV_RM/MOVSD_RM/MOVSS_RM    : dst=rd (a def)
-            //   store   MOV_MR/MOVSD_MR/MOVSS_MR    : val=rs1
-            //   ld-op   ADD_RM..XOR_RM / *SD_RM_MEM : other=rs1
-            VReg other = NO_REG;
-            switch (m.op) {
-                case Op::MOV_RM: case Op::MOVX_RM: case Op::MOVSD_RM: case Op::MOVSS_RM:
-                    break;
-                case Op::MOV_MR: case Op::MOVSD_MR: case Op::MOVSS_MR:
-                case Op::BT_MR:  // store-shaped : bit-index reg=rs1
-                    other = m.rs1; break;
-                case Op::ADD_RM: case Op::SUB_RM: case Op::AND_RM:
-                case Op::OR_RM:  case Op::XOR_RM:
-                case Op::CMP_RM: case Op::TEST_RM:
-                case Op::ADDSD_RM_MEM: case Op::SUBSD_RM_MEM:
-                case Op::MULSD_RM_MEM: case Op::DIVSD_RM_MEM:
-                case Op::ADDSS_RM_MEM: case Op::SUBSS_RM_MEM:
-                case Op::MULSS_RM_MEM: case Op::DIVSS_RM_MEM:
-                // VEX 3-op scalar SSE mem-source (same slot layout as the
-                // legacy _RM_MEM group above : rs2 = base, rs3 = index).
-                case Op::VADDSD_RM_MEM: case Op::VSUBSD_RM_MEM:
-                case Op::VMULSD_RM_MEM: case Op::VDIVSD_RM_MEM:
-                case Op::VADDSS_RM_MEM: case Op::VSUBSS_RM_MEM:
-                case Op::VMULSS_RM_MEM: case Op::VDIVSS_RM_MEM:
-                    other = m.rs1; break;
-                default: continue;
-            }
-            const MemOperand mAddr = memOperand(m);
-            const RegAddr* ma = std::get_if<RegAddr>(&mAddr);        // not an unresolved slot
-            if (!ma || ma->base != P || ma->index == P || other == P) continue;
-            const long long nd = static_cast<long long>(ma->disp) + la->disp;
-            if (nd < INT32_MIN || nd > INT32_MAX) continue;
-            // The lea's value in P must be dead after the mem op: either the mem
-            // op redefines P (a load whose dst==P reads its base then overwrites
-            // it), or a forward scan proves no later read before redefinition.
-            // The mem op kills P in place only if it GPR-redefines P (a GPR load
-            // whose dst==P reads its base then overwrites it). An XMM def with the
-            // same index is NOT a kill of the GPR P.
-            const bool safe = (InstrAccess::getGprDef(m) == P && P != NO_REG) ||
-                              deadAfter(P, j);
-            if (!safe) continue;
-            RegAddr rebased = *ma;
-            rebased.base = B;
-            rebased.disp = static_cast<int32_t>(nd);
-            setMemOperand(m, rebased);
-            lea = Instr::nop();
-            ++folded;
-            // `la` points into `leaAddr`, a copy, so it still names the lea's
-            // displacement now that the lea itself is a NOP.
-            CFG_DEBUG_PRINT("LeaBaseFold", "%s: dropped lea %s,[%s%+d] into mem op\n",
-                cfg.function ? cfg.function->name.c_str() : "?",
-                x64::gprName(static_cast<int8_t>(hwIndex(P))),
-                x64::gprName(static_cast<int8_t>(hwIndex(B))), (int)la->disp);
-        }
-    }
-    return folded;
-}
-
-// ============================================================================
 // OptimizationPipeline::run
 // ============================================================================
 
@@ -4169,7 +4026,8 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
     // can't run earlier.) Local rewrite, no analysis → no invalidate needed.
     if (passRunsAt(PassId::LeaBaseFold, cfg.optLevel)) {
       { CFG_PASS_TIME("LeaBaseFold");
-        if (foldLeaBaseIntoMem(cfg)) result.hadChanges = true; }
+        if (cfg.function && foldLeaBaseIntoMem(*cfg.function, LeaFoldStage::Pipeline))
+            result.hadChanges = true; }
       result.passesRun++;
       dumpPassIr(cfg, "Post::LeaBaseFold");
     }

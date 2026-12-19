@@ -398,6 +398,7 @@
     <ClCompile Include="cfg\transforms\select_setcc.cpp" />
     <ClCompile Include="cfg\transforms\switch_table.cpp" />
     <ClCompile Include="cfg\transforms\load_cse.cpp" />
+    <ClCompile Include="cfg\transforms\lea_base_fold.cpp" />
     <ClCompile Include="cfg\transforms\sra.cpp" />
     <ClCompile Include="cfg\transforms\store_to_load.cpp" />
     <ClCompile Include="cfg\transforms\narrow_iv_recurrence.cpp" />
@@ -551,6 +552,7 @@
     <ClInclude Include="cfg\transforms\libcall_simplify.h" />
     <ClInclude Include="cfg\transforms\loop_rotation.h" />
     <ClInclude Include="cfg\transforms\load_cse.h" />
+    <ClInclude Include="cfg\transforms\lea_base_fold.h" />
     <ClInclude Include="cfg\transforms\sra.h" />
     <ClInclude Include="cfg\transforms\store_to_load.h" />
     <ClInclude Include="cfg\transforms\narrow_iv_recurrence.h" />

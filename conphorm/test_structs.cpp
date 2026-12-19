@@ -473,3 +473,38 @@ TEST_CASE("Structs - a field of a register-held struct is read without a slot", 
         CHECK(memoryOperands == 0);
     }
 }
+
+// A by-value struct copied into a call's outgoing argument area is stored there directly,
+// [rsp + C], with no `lea` forming the address first. The copy is a MEM_COPY until the
+// emitter lowers it, so LeaBaseFold marks the lea (FLAG_FOLD_AFTER_LOWERING) and the
+// emitter folds it into the moves the lowering made. fwd hands three 24-byte structs to
+// each of two calls: six outgoing areas, each written by three qword stores.
+TEST_CASE("Structs - a by-value struct is stored into the outgoing area without a lea", "[structs][codegen]") {
+    const std::string src = R"(
+        struct V3 { double x; double y; double z; }
+        #noinline function det3(const V3 a, const V3 b, const V3 c) -> double {
+            return a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x) +
+                   a.z * (b.x * c.y - b.y * c.x);
+        }
+        #noinline function fwd(const V3 a, const V3 b, const V3 c) -> double {
+            return det3(a, b, c) - det3(c, b, a);
+        }
+        function main() -> int {
+            V3 a; a.x = 1.0; a.y = 0.0; a.z = 0.0;
+            V3 b; b.x = 0.0; b.y = 1.0; b.z = 0.0;
+            V3 c; c.x = 0.0; c.y = 0.0; c.z = 1.0;
+            return int(fwd(a, b, c)) - 2;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel == OptLevel::O0) return;   // LeaBaseFold runs from -O1
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address, so there is no outgoing copy to fold.
+    const std::string body = functionAsm(dump, "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    if (countOf(body, "push rbp") != 0) return;   // framed: slots are RBP-relative, no fold
+    for (const char* area : { "qword [rsp + 0], ", "qword [rsp + 24], ", "qword [rsp + 48], " })
+        CHECK(countOf(body, area) == 2);
+#endif
+}
