@@ -23,7 +23,11 @@
 #include <conphorm/tools.h>
 #include <conphorm/vec3_args_sources.h>
 
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 
 // ============================================================================
 // Clone Verification Tests for Structs
@@ -576,6 +580,57 @@ TEST_CASE("Structs - a by-value struct of doubles is staged as qwords held acros
 #endif
 }
 
+// A by-value struct of doubles BUILT in the caller (an inlined constructor returning it) is
+// staged as qword moves too, and its words reach the outgoing area as the doubles they are:
+// `movsd [rsp + N], x`, with no temporary in between. Staging reads the argument's temporary
+// as qwords where the constructor stored doubles; scalar replacement takes such a qword access
+// of a double's full width as the double's bits (the same rule for the copy split as for the
+// promotion: before, the split refused the two classes, and both temporaries stayed in memory,
+// copied qword by qword), and the store fold stores the double itself where its bits were
+// moved to a GPR only to be stored (`movq r, x; mov qword [m], r`). The GJK twin's kernels pass
+// such arguments: gjk_s2d was 296 instructions against 87 with the block copy.
+TEST_CASE("Structs - a by-value struct built from doubles reaches the outgoing area as doubles", "[structs][codegen]") {
+    const std::string src = R"(
+struct V3 { double x; double y; double z; }
+function v3(double x, double y, double z) -> V3 {
+    V3 r;
+    r.x = x;
+    r.y = y;
+    r.z = z;
+    return r;
+}
+function pointAt(const double* st, i64 i) -> V3 { return v3(st[i], st[i + 1], st[i + 2]); }
+#noinline function dist2(const V3 a, const V3 b) -> double {
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double dz = b.z - a.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+#noinline function sumPairs(const double* st, i64 n) -> double {
+    double s = 0.0;
+    for 0..n : i { s += dist2(pointAt(st, i * 6), pointAt(st, i * 6 + 3)); }
+    return s;
+}
+function main() -> int {
+    double<12> st;
+    for 0..12 : k { st[k] = 0.5 * double(k); }
+    // Each pair is 1.5 apart in every coordinate: 3 * 2.25, twice.
+    return sumPairs(&st[0], 2) == 13.5 ? 0 : 1;
+}
+)";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA and the store folds are -O2's
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address: nothing is staged.
+    const std::string body = functionAsm(dump, "sumPairs@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "movq r") == 0);
+    CHECK(countOf(body, "mov qword [") == 0);
+    CHECK(countOf(body, "movsd [") >= 6);   // the outgoing area's base may be a hoisted lea of rsp
+#endif
+}
+
 // With the frame pointer kept, a stack-passed argument is read straight off RBP, as frameless
 // reads it off RSP. LeaBaseFold left framed functions alone, so det3 held each argument's
 // address in RDI, RSI and RDX, IPA-RA reported those clobbered to fwd, and fwd took four
@@ -595,6 +650,151 @@ TEST_CASE("Structs - a framed function reads its stack arguments off RBP with no
     INFO(fwd);
     REQUIRE(!fwd.empty());
     CHECK(countOf(fwd, "  push ") - countOf(fwd, "  push rbp") <= 1);
+#endif
+}
+
+// The stores in `body` (one function's listing) of a qword just loaded from the caller's
+// argument area to anywhere but the outgoing area ([rsp + 0..47], six words), each as its
+// line. A load is from the caller's area when it reads above the return address: off RBP
+// at +16 and up with a frame pointer, off RSP past the frame, the pushes and the return
+// address without one.
+static std::string incomingWordSpills(const std::string& body) {
+    const size_t pushes = countOf(body, "  push ");
+    const size_t subAt = body.find("sub rsp, ");
+    const long frame = subAt == std::string::npos ? 0 : std::strtol(body.c_str() + subAt + 9, nullptr, 10);
+    const bool framed = countOf(body, "push rbp") != 0 && countOf(body, "mov rbp, rsp") != 0;
+    const long incomingBase = frame + 8 * static_cast<long>(pushes) + 8;
+    auto dispAfter = [](const std::string& s, const char* base) -> long {
+        const size_t at = s.find(base);
+        return at == std::string::npos ? -1 : std::strtol(s.c_str() + at + std::strlen(base), nullptr, 10);
+    };
+    auto fromIncoming = [&](const std::string& src) {
+        if (framed) return dispAfter(src, "qword [rbp + ") >= 16;
+        return dispAfter(src, "qword [rsp + ") >= incomingBase;
+    };
+    std::unordered_map<std::string, bool> heldIncoming;
+    std::string found;
+    std::istringstream lines(body);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const size_t op = line.find_first_not_of(' ');
+        if (op == std::string::npos) continue;
+        const size_t sp = line.find(' ', op);
+        if (sp == std::string::npos) continue;
+        const std::string mnem = line.substr(op, sp - op);
+        const std::string operands = line.substr(sp + 1);
+        const size_t comma = operands.find(", ");
+        if (comma == std::string::npos) continue;
+        const std::string dst = operands.substr(0, comma);
+        const std::string src = operands.substr(comma + 2);
+        // A spill goes into the frame; a store through any other base is the program's own.
+        if (mnem == "mov" && dst.rfind("qword [", 0) == 0) {
+            const bool frame = dst.find("[rsp ") == 6 || dst.find("[rbp ") == 6;
+            const long out = dispAfter(dst, "qword [rsp + ");
+            const bool outgoing = out >= 0 && out < 48 && dst.find("[rsp + ") == 6;
+            if (frame && !outgoing && heldIncoming[src]) found += line + "\n";
+            continue;
+        }
+        if (dst.find('[') != std::string::npos) continue;
+        // A write under a narrower name (eax, r8d) redefines the whole register.
+        std::string reg = dst;
+        if (reg.size() == 3 && reg[0] == 'e') reg[0] = 'r';
+        else if (reg.size() >= 3 && reg[0] == 'r' && (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b'))
+            reg.pop_back();
+        heldIncoming[reg] = mnem == "mov" && fromIncoming(src);
+    }
+    return found;
+}
+
+// A word of a stack-passed by-value struct is never spilled: nothing in tri writes its
+// arguments and their addresses never leave it, so a word evicted across a call is
+// loaded again from the caller's area where it is next used, as a spill would be
+// reloaded, with no store and no slot (remat-invariant-arg-loads; gcc's S2D, the GJK
+// solver this has the shape of, reads them the same way). Before, the staged words that
+// load CSE merged were spilled to the frame and reloaded across the calls.
+TEST_CASE("Structs - a stack-passed struct's words are reloaded from the caller's area and never spilled", "[structs][codegen]") {
+    const std::string src = R"(
+struct V3 { double x; double y; double z; }
+#noinline function seg(double* lam, V3* p, const V3 a, const V3 b) -> i64 {
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double dz = b.z - a.z;
+    const double t = -(a.x * dx + a.y * dy + a.z * dz) / (dx * dx + dy * dy + dz * dz);
+    lam[0] = 1.0 - t;
+    lam[1] = t;
+    p.x = a.x + t * dx;
+    p.y = a.y + t * dy;
+    p.z = a.z + t * dz;
+    return t > 0.0 && t < 1.0 ? 2 : 1;
+}
+#noinline function tri(double* bary, V3* pOut, const V3 s1, const V3 s2, const V3 s3) -> i64 {
+    double dmin = 1.0e300;
+    i64 best = 0;
+    V3 bestP;
+    {
+        double<4> lam;
+        V3 p;
+        const i64 dim = seg(&lam[0], &p, s2, s3);
+        const double x = s2.x * lam[0] + s3.x * lam[1];
+        const double y = s2.y * lam[0] + s3.y * lam[1];
+        const double z = s2.z * lam[0] + s3.z * lam[1];
+        dmin = x * x + y * y + z * z;
+        bary[0] = 0.0; bary[1] = lam[0]; bary[2] = lam[1];
+        best = dim;
+        bestP = p;
+    }
+    {
+        double<4> lam;
+        V3 p;
+        const i64 dim = seg(&lam[0], &p, s1, s3);
+        const double x = s1.x * lam[0] + s3.x * lam[1];
+        const double y = s1.y * lam[0] + s3.y * lam[1];
+        const double z = s1.z * lam[0] + s3.z * lam[1];
+        const double d = x * x + y * y + z * z;
+        if (d < dmin) {
+            bary[0] = lam[0]; bary[1] = 0.0; bary[2] = lam[1];
+            dmin = d;
+            best = dim;
+            bestP = p;
+        }
+    }
+    {
+        double<4> lam;
+        V3 p;
+        const i64 dim = seg(&lam[0], &p, s1, s2);
+        const double x = s1.x * lam[0] + s2.x * lam[1];
+        const double y = s1.y * lam[0] + s2.y * lam[1];
+        const double z = s1.z * lam[0] + s2.z * lam[1];
+        const double d = x * x + y * y + z * z;
+        if (d < dmin) {
+            bary[0] = lam[0]; bary[1] = lam[1]; bary[2] = 0.0;
+            best = dim;
+            bestP = p;
+        }
+    }
+    *pOut = bestP;
+    return best;
+}
+function main() -> int {
+    V3 a; a.x = 1.0; a.y = -1.0; a.z = 0.5;
+    V3 b; b.x = -1.0; b.y = -1.0; b.z = 0.5;
+    V3 c; c.x = 0.0; c.y = -3.0; c.z = 0.5;
+    double<4> bary;
+    V3 p;
+    const i64 dim = tri(&bary[0], &p, a, b, c);
+    // The nearest edge to the origin is a-b at y = -1: t = 0.5, p = (0, -1, 0.5), squared
+    // distance 1.25 against 2.05 on the other two.
+    return dim == 2 && p.x == 0.0 && p.y == -1.0 && p.z == 0.5 && bary[2] == 0.0 ? 0 : 1;
+}
+)";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the staged words are held from -O2's load CSE
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address: there is no caller's copy to reload.
+    const std::string body = functionAsm(dump, "tri@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(incomingWordSpills(body) == std::string());
 #endif
 }
 

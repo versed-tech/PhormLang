@@ -63,6 +63,7 @@ import mem_loops;      // bench/kernels/mem_loops.phorm -- copy / fill loops
 import spmv;           // bench/kernels/spmv.phorm -- CSR sparse matrix-vector product
 import band_solve;     // bench/kernels/band_solve.phorm -- banded's tridiagonal and band solvers
 import vec3_args;      // bench/kernels/vec3_args.phorm -- 3-vector structs across calls
+import gjk_simplex;    // bench/kernels/gjk_simplex.phorm -- the robots engine's GJK simplex solvers
 import math_fn;        // bench/kernels/math_fn.phorm -- math's exp / log over buffers
 import call_shapes;    // bench/kernels/call_shapes.phorm -- mutual recursion / leaves / tree
 import int_idioms;     // bench/kernels/int_idioms.phorm -- mul-high / divide by constant
@@ -1546,6 +1547,23 @@ function run_vec3_support(Vec3ArgsState* s) -> void {
     s.acc = vec3_support(s.objs, s.dirs, s.nobj, s.iters * 4);
 }
 
+// gjk_simplex: the 256 captured states live in the kernel module, the same bits as the C++
+// twin's; 40 passes a call. The kernels return their own fixed-point sums.
+struct GjkState { int iters; i64 acc; }
+function gjk_setup() -> GjkState {
+    GjkState s;
+    s.iters = 40;
+    s.acc = 0;
+    return s;
+}
+function gjk_checksum(GjkState* s) -> i64 { return s.acc; }
+@kernel("gjk_s1d", "gjk_setup", "", "gjk_checksum")
+function run_gjk_s1d(GjkState* s) -> void { s.acc = gjk_s1d(&gjkStP[0], &gjkStN[0], s.iters); }
+@kernel("gjk_s2d", "gjk_setup", "", "gjk_checksum")
+function run_gjk_s2d(GjkState* s) -> void { s.acc = gjk_s2d(&gjkStP[0], &gjkStN[0], s.iters); }
+@kernel("gjk_s3d", "gjk_setup", "", "gjk_checksum")
+function run_gjk_s3d(GjkState* s) -> void { s.acc = gjk_s3d(&gjkStP[0], &gjkStN[0], s.iters); }
+
 // math_fn: exp and log over 4096 elements, 16 passes a call. Inputs by exact arithmetic, so
 // both harnesses hold the same bits: exp's in [-10, 10), log's in [0.001, 1515).
 struct MathFnState { double* x; double* y; float* xf; float* yf; double* lx; float* lxf; int n; int iters; i64 acc; }
@@ -2044,6 +2062,9 @@ export function harness_main(int argc, char** argv) -> int {
     if (_want(filt, "vec3_forward"))  { report_ck("vec3_forward",  _vec3_forward_bench(reps)); }
     if (_want(filt, "vec3_inline"))   { report_ck("vec3_inline",   _vec3_inline_bench(reps)); }
     if (_want(filt, "vec3_support"))  { report_ck("vec3_support",  _vec3_support_bench(reps)); }
+    if (_want(filt, "gjk_s1d"))       { report_ck("gjk_s1d",       _gjk_s1d_bench(reps)); }
+    if (_want(filt, "gjk_s2d"))       { report_ck("gjk_s2d",       _gjk_s2d_bench(reps)); }
+    if (_want(filt, "gjk_s3d"))       { report_ck("gjk_s3d",       _gjk_s3d_bench(reps)); }
     if (_want(filt, "exp_f64"))       { report_ck("exp_f64",       _exp_f64_bench(reps)); }
     if (_want(filt, "exp_f64_asm"))   { report_ck("exp_f64_asm",   _exp_f64_asm_bench(reps)); }
     if (_want(filt, "exp_f32"))       { report_ck("exp_f32",       _exp_f32_bench(reps)); }
@@ -2220,6 +2241,9 @@ export function harness_main(int argc, char** argv) -> int {
     if (_want(filt, "vec3_forward"))  { report_min(zs, "vec3_forward"); }
     if (_want(filt, "vec3_inline"))   { report_min(zs, "vec3_inline"); }
     if (_want(filt, "vec3_support"))  { report_min(zs, "vec3_support"); }
+    if (_want(filt, "gjk_s1d"))       { report_min(zs, "gjk_s1d"); }
+    if (_want(filt, "gjk_s2d"))       { report_min(zs, "gjk_s2d"); }
+    if (_want(filt, "gjk_s3d"))       { report_min(zs, "gjk_s3d"); }
     if (_want(filt, "exp_f64"))       { report_min(zs, "exp_f64"); }
     if (_want(filt, "exp_f64_asm"))   { report_min(zs, "exp_f64_asm"); }
     if (_want(filt, "exp_f32"))       { report_min(zs, "exp_f32"); }

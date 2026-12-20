@@ -24,6 +24,7 @@
 #include <transphorm/cfg/analyses/ssa_liveness.h>
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
+#include <transphorm/cfg/transforms/arg_slot_form.h>  // argRematTraceOn
 #include <transphorm/cfg/transforms/belady_spill.h>
 #include <transphorm/cfg/transforms/cssa_isolate.h>
 #include <transphorm/cfg/transforms/forbid_reason.h>  // the failure report names each rule
@@ -2211,6 +2212,7 @@ struct LiveVictimRound {
     uint32_t bestDistance{};
     int bestUseCountFallback = -1;
     bool victimIsRemat{};
+    bool victimRematFree{};   // its recompute reads no memory (a constant chain)
     int32_t slot{};
     InstrVec rematChain{};
     size_t numRegReloads{}, numRegRemats{}, numPhiReloads{}, numPhiRemats{};
@@ -2378,7 +2380,7 @@ void LiveVictimRound::cacheRematChains() {
         if (x64::isPhysicalIndex(v)) continue;
         if (alreadySpilled.count(v)) continue;
         InstrVec chain;
-        if (collectRematChain(v, defLookupOf(defOf), chain) && !chain.empty()) {
+        if (collectRematChain(v, defLookupOf(defOf), isc.argSlots_, chain) && !chain.empty()) {
             rematChainOf[v] = std::move(chain);
         }
     }
@@ -2473,6 +2475,9 @@ void LiveVictimRound::pickBeladyVictim() {
         // phi-arg path (reload at the predecessor tail) instead, which genuinely
         // removes the value from registers across the failing point.
         const bool vIsRemat = rematChainOf.count(v) > 0 && pUses == 0;
+        // A recompute that reads memory (an invariant parameter load) costs a load at
+        // every use: no store, but no free constant either.
+        const bool vRematFree = vIsRemat && !rematChainLoads(rematChainOf.at(v));
 
         // Remat-aware victim selection.
         // Prefer remat candidates strongly -- emitting recomputes at
@@ -2485,10 +2490,15 @@ void LiveVictimRound::pickBeladyVictim() {
         // non-remat candidates, Belady wins. This makes "is there a
         // remat candidate in the failing clique?" the top-level
         // question, with Belady as the inner refinement.
-        if (victimIsRemat && !vIsRemat) {
+        //
+        // The crossover is for a FREE recompute only. A load-rooted one ranks with the
+        // spills by Belady distance: at a hot use it is a reload, and the rule would
+        // otherwise evict a value read every iteration ahead of one read once after
+        // the loop.
+        if (victimRematFree && !vRematFree) {
             continue;  // current best is remat; non-remat can't beat it
         }
-        const bool classUpgrade = vIsRemat && !victimIsRemat;
+        const bool classUpgrade = vRematFree && !victimRematFree;
 
         if (nud) {
             // Belady: pick the vreg whose next use after the failing
@@ -2514,6 +2524,7 @@ void LiveVictimRound::pickBeladyVictim() {
                 bestUseCountFallback = totalUses;
                 victim = v;
                 victimIsRemat = vIsRemat;
+                victimRematFree = vRematFree;
             }
         } else {
             // Fallback path: static use-count proxy.
@@ -2521,6 +2532,7 @@ void LiveVictimRound::pickBeladyVictim() {
                 bestUseCountFallback = totalUses;
                 victim = v;
                 victimIsRemat = vIsRemat;
+                victimRematFree = vRematFree;
             }
         }
     }
@@ -2854,6 +2866,10 @@ size_t IntegratedSpillColor::spillRoundLiveVictim(
             r.victimIsRemat = false;
         }
     }
+    if (r.victimIsRemat && rematChainLoads(r.rematChain) && argRematTraceOn())
+        std::fprintf(stderr, "[ArgRemat] %s: picker: victim v%u recomputes from %s (distance %u)\n",
+                     cfg.function ? cfg.function->name.c_str() : "?", r.victim.num(),
+                     renderInstr(r.rematChain.front()).c_str(), r.bestDistance);
 
     r.emitRegularUses(minter);
     r.emitPhiUses(minter);
@@ -4769,6 +4785,10 @@ void dumpAllocatorInput(const CFG& cfg) {
     dumpRawIrIfNamed(cfg, "ALLOC_IN", dumpAllocIn);
 }
 
+void IntegratedSpillColor::setInvariantArgSlots(const InvariantArgSlots* s) {
+    argSlots_ = s;
+}
+
 void IntegratedSpillColor::runBeladySpillStep(CFG& cfg, AnalysisManager& am) {
     // PHORM_VERIFY: snapshot the strict-SSA IR BEFORE the internal
     // BeladySpiller mutates it -- the SAME pre-spill ground truth
@@ -4779,6 +4799,7 @@ void IntegratedSpillColor::runBeladySpillStep(CFG& cfg, AnalysisManager& am) {
     // post-color check fires, the bug is in a stage between them).
     if (reconVerify_) reconPreSpillIr_ = snapshotPreSpill(cfg);
     BeladySpiller spill(gpr_.k, xmm_.k, mask_.k);
+    spill.setInvariantArgSlots(argSlots_);
     // Memory-pinned accumulating variables (PHORM_MEM_PIN_VARS, OFF).
     // setForcedSpill's contract is already exactly memory-only residency
     // -- "never kept resident in W (reload-at-use, dead right after the

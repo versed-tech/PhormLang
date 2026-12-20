@@ -352,6 +352,12 @@
     <ClCompile Include="cfg\transforms\integrated_alloc.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
+    <ClCompile Include="cfg\transforms\arg_slot_form.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\invariant_arg_slots.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
     <ClCompile Include="cfg\transforms\coalesce.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
@@ -1105,6 +1111,12 @@
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\integrated_alloc.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\arg_slot_form.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\invariant_arg_slots.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\coalesce.h">

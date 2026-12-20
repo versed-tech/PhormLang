@@ -45,6 +45,8 @@
 #include <unordered_set>
 #include <vector>
 
+struct InvariantArgSlots;   // cfg/transforms/invariant_arg_slots.h
+
 
 // One copy/phi affinity edge: the partner vreg, and the block frequency of the
 // copy that relates the two. The frequency is gcc's `ira_allocno_copy::freq`
@@ -284,6 +286,10 @@ public:
         constraintRecompute_ = std::move(f);
     }
 
+    // The invariant parameter bytes (Ssa::ArgSlotForm), for the spiller's and the victim
+    // picker's remat roots: one fact, computed before either runs. Owned by SsaPipeline.
+    void setInvariantArgSlots(const InvariantArgSlots* s);
+
     // Result accessors. gprColors()/xmmColors() return dense
     // std::vector<int> (indexed by VReg ; -1 = uncolored).
     int colorOf(VReg v) const;
@@ -478,6 +484,7 @@ public:
 
     // Pipeline-supplied per-class constraint recompute (see setConstraintRecompute).
     std::function<AcrossCallConstraints(CFG&, AnalysisManager&, RegFile)> constraintRecompute_;
+    const InvariantArgSlots* argSlots_ = nullptr;   // see setInvariantArgSlots
     // Assert no colour landed on a forbidden register (recomputed from the final IR
     // via constraintRecompute_). Throws on violation; no-op if the callback is empty.
     void checkForbiddenColors(CFG& cfg, AnalysisManager& am) const;

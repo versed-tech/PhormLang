@@ -418,6 +418,8 @@
     <ClCompile Include="cfg\transforms\fp_const_fold.cpp" />
     <ClCompile Include="cfg\transforms\fp_contract.cpp" />
     <ClCompile Include="cfg\transforms\integrated_alloc.cpp" />
+    <ClCompile Include="cfg\transforms\arg_slot_form.cpp" />
+    <ClCompile Include="cfg\transforms\invariant_arg_slots.cpp" />
     <ClCompile Include="cfg\transforms\coalesce.cpp" />
     <ClCompile Include="cfg\transforms\prune_dead_phis.cpp" />
     <ClCompile Include="cfg\transforms\phi_destruct.cpp" />
@@ -577,6 +579,8 @@
     <ClInclude Include="cfg\transforms\fp_contract.h" />
     <ClInclude Include="cfg\transforms\forbid_reason.h" />
     <ClInclude Include="cfg\transforms\integrated_alloc.h" />
+    <ClInclude Include="cfg\transforms\arg_slot_form.h" />
+    <ClInclude Include="cfg\transforms\invariant_arg_slots.h" />
     <ClInclude Include="cfg\transforms\coalesce.h" />
     <ClInclude Include="cfg\transforms\prune_dead_phis.h" />
     <ClInclude Include="cfg\transforms\phi_destruct.h" />

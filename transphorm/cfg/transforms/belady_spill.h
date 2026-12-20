@@ -75,6 +75,7 @@ struct MemPinCandidates {
 };
 
 struct BeladyRun;   // one run()'s working state (belady_spill.cpp)
+struct InvariantArgSlots;   // cfg/transforms/invariant_arg_slots.h
 
 class BeladySpiller {
 public:
@@ -129,6 +130,11 @@ public:
     void setForcedSpill(const VRegSet* s) {
         forcedSpill_ = s;
     }
+
+    // The bytes of the stack-passed aggregate parameters nothing writes (Ssa::ArgSlotForm),
+    // which make a load of them a remat root. Owned by SsaPipeline; nullptr = constant
+    // roots only.
+    void setInvariantArgSlots(const InvariantArgSlots* s);
 
     // PROMOTE-ON-EVICTION (PHORM_MEM_PIN_ON_EVICT). Instead of forcing every
     // structural candidate memory-only up front, hand them in as CANDIDATES: a
@@ -197,6 +203,7 @@ public:
     uint32_t maxPressureXmm_ = 0;
     uint32_t numRemats_ = 0;
     const VRegSet* forcedSpill_ = nullptr;
+    const InvariantArgSlots* argSlots_ = nullptr;
     const MemPinCandidates* memPinCandidates_ = nullptr;
     // Classes promoted to memory-only during the walk, by eviction. Grows only.
     VRegSet dynamicPinned_;

@@ -200,6 +200,9 @@ enum class PassLevel : uint8_t {
     /* A constant whose only uses are stores, stored as an immediate: after every pass     */        \
     /* that matches a store by its value register or reads a constant from its MOV_RI.     */        \
     X(SsaFoldStoreImm,      "Ssa::FoldStoreImm",     SsaOpt,      false, Instrs, O1)               \
+    /* A movq / movd of an XMM value whose only uses are stores, stored from the XMM: the  */        \
+    /* same placement, the same driver (store_imm.h).                                     */        \
+    X(SsaFoldStoreBits,     "Ssa::FoldStoreBits",    SsaOpt,      false, Instrs, O1)               \
     /* A variable shift as shlx / shrx / sarx: after every pass that reads a shift by its */        \
     /* legacy opcode, before allocation would seat the count in rcx.                      */        \
     X(SsaFlaglessShifts,    "Ssa::FlaglessShifts",   SsaOpt,      false, Instrs, O1)               \
@@ -210,6 +213,9 @@ enum class PassLevel : uint8_t {
     X(SsaCallSplits,        "Ssa::CallSplits",       SsaRegalloc, false, Instrs, O0)               \
     X(SsaFmaLoadOperand,    "Ssa::FmaLoadOperand",   SsaRegalloc, false, Instrs, ByConfig)         \
     X(SsaTieGatherMasks,    "Ssa::TieGatherMasks",   SsaRegalloc, false, Instrs, ByConfig)         \
+    /* A stack-passed aggregate parameter addressed in slot form, and its unwritten bytes */      \
+    /* as remat roots: last before allocation, after every pass that reads an address.    */      \
+    X(SsaArgSlotForm,       "Ssa::ArgSlotForm",      SsaRegalloc, false, Instrs, O1)               \
     X(SsaLiveAcrossCall,    "Ssa::LiveAcrossCall",   SsaRegalloc, false, Instrs, O0)               \
     X(SsaSpillColor,        "Ssa::SpillColor",       SsaRegalloc, false, All   , O0)               \
     X(SsaPhiAlignColor,     "Ssa::PhiAlignColor",    SsaRegalloc, false, Instrs, O0)               \

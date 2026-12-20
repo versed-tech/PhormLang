@@ -50,6 +50,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/frame_layout.h>
 #include <transphorm/cfg/pass_runner.h>        // runSsaPass funnel (timing + phase-gated verify)
+#include <transphorm/cfg/transforms/arg_slot_form.h>              // argSlotForm: the parameters' slot form and invariant bytes
 #include <transphorm/cfg/transforms/byte_combine.h>               // combineBytePermutations / mergeByteStores
 #include <transphorm/cfg/transforms/call_split.h>
 #include <transphorm/cfg/transforms/cc_lowering.h>           // classifyCallArgs -- the call-argument colour hints
@@ -106,7 +107,7 @@
 #include <transphorm/cfg/transforms/spill_in_place.h>
 #include <transphorm/cfg/transforms/spilled_phi_lower.h>
 #include <transphorm/cfg/transforms/sra.h>
-#include <transphorm/cfg/transforms/store_imm.h>         // foldStoreImmediates
+#include <transphorm/cfg/transforms/store_imm.h>         // foldStoreImmediates, foldStoreCrossFileMoves
 #include <transphorm/cfg/transforms/store_to_load.h>
 #include <transphorm/cfg/transforms/strength_reduce.h>   // relocated mid-level block (PHORM_MIDLEVEL_SSA)
 #include <transphorm/cfg/transforms/switch_table.h>      // lowerSwitchOfConstants
@@ -7950,12 +7951,14 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
             if (!B->reachable || !B->irBlock) continue;
             for (auto& in : B->irBlock->instructions) {
                 VReg d = InstrAccess::getDef(in);
-                if (d == NO_REG || !isRematerializable(d, defLookupOf(defOf), 0)) continue;
+                // Constant roots only: the hoist runs before the parameter fact exists, and
+                // budgets a hoisted recompute as free, which a load is not.
+                if (d == NO_REG || !isRematerializable(d, defLookupOf(defOf), /*argSlots=*/nullptr, 0)) continue;
                 // The hoist budgets GPR and XMM seats; a mask stays where it is (it
                 // recomputes in one k instruction).
                 if (InstrAccess::isMaskVirtual(d, fn)) continue;
                 InstrVec chain;
-                if (!collectRematChain(d, defLookupOf(defOf), chain)) continue;
+                if (!collectRematChain(d, defLookupOf(defOf), /*argSlots=*/nullptr, chain)) continue;
                 // A chain member that defines a PHYSICAL register is not safe to
                 // lift. The "rematerializable => loop-invariant, so hoisting is
                 // unconditionally correct" argument above rests on SSA: a virtual
@@ -11918,6 +11921,10 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     runSsaPass(PassId::SsaFoldStoreImm, cfg, am, [&]() -> bool {
         return foldStoreImmediates(cfg) != 0;
     });
+    // An XMM value's bits moved to a GPR only to be stored, stored from the XMM.
+    runSsaPass(PassId::SsaFoldStoreBits, cfg, am, [&]() -> bool {
+        return foldStoreCrossFileMoves(cfg) != 0;
+    });
 
     // Changes which instruction computes a value and nothing else: no use added or removed.
     runSsaPass(PassId::SsaFlaglessShifts, cfg, am, [&]() -> bool {
@@ -11946,6 +11953,13 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     // Last before colouring: nothing after it can share a gather's mask again.
     if (runVectorize_ && (kTraceLoopVec || kLoopVectorize))
         runSsaPass(PassId::SsaTieGatherMasks, cfg, am, [&]() -> bool { return tieGatherMasks(cfg) != 0; });
+    // Last before allocation: the stack-passed aggregate parameters in slot form, and the
+    // bytes of them nothing writes, for the spiller's remat roots. Cleared first, so a run
+    // at a level this pass skips hands the colourers no fact.
+    argSlots_.params.clear();
+    runSsaPass(PassId::SsaArgSlotForm, cfg, am, [&]() -> bool {
+        return argSlotForm(cfg, am, argSlots_) != 0;
+    });
 
     static const bool sizeProbe = kInlineSizeProbe.asBool();
     if (sizeProbe) probeIrInlineSize(cfg, am);
@@ -11989,6 +12003,7 @@ void SsaPipeline::stageColorer(CFG& cfg, AnalysisManager& am,
     // from an unrefined computeLiveAcrossCall, would discard the per-callee
     // refinement.
     c.setConstraintRecompute(makeConstraintRecompute(useRsp, hardForbidShiftRcx_));
+    c.setInvariantArgSlots(&argSlots_);
     applyColorConstraints(c,
         std::move(acc.lacGpr), std::move(acc.lacXmm), std::move(acc.lacMask),
         x64::gprCallerSavedColors(useRsp), x64::vecCallerSavedColors(),

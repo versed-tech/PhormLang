@@ -1,0 +1,180 @@
+// Self-test: a word of a stack-passed by-value struct is reloaded from the caller's argument
+// area after a call instead of being spilled, but only while nothing has written those bytes
+// (remat-invariant-arg-loads). Each case reads a parameter word, then changes the parameter
+// in one of the ways that write its slot -- in place, through an escaped address, through a
+// pointer kept in a global, by assigning a call's result, in a loop that LICM promotes and
+// writes back, by tail recursion -- crosses a call so the value it read is evicted, and then
+// uses the value read before the change. A reload of the slot there reads the new bytes and
+// changes the result. Where the optimizer turns a field into a value the slot is never
+// written; the runtime-indexed `wide` cases keep the struct in memory, so one write covers a
+// known word and the other any word. The read-only, register-pressure and large-struct cases
+// check that the reloads that do happen read the right words (--flag arg-remat-trace=1 shows
+// each slot's verdict and each reload).
+import testkit;
+
+struct V3 { double x; double y; double z; }
+struct Wide { double<16> w; }
+
+i64 g_calls = 0;
+double* g_ptr = null;
+
+function v3(double x, double y, double z) -> V3 {
+    V3 r;
+    r.x = x;
+    r.y = y;
+    r.z = z;
+    return r;
+}
+
+// A call the optimizer cannot see through: every caller-saved register is lost across it.
+#noinline function side() -> void { ++g_calls; }
+#noinline function side_write() -> void { g_ptr += 1000.0; }
+#noinline function bump(V3* p) -> void { p.x = p.x + 10.0; }
+#noinline function make(double x) -> V3 { return v3(x, -x, 2.0 * x); }
+
+// Nothing writes the parameters: every word may be reloaded from the caller's area.
+#noinline function read_only(const V3 a, const V3 b) -> double {
+    const double d0 = a.x * b.x + a.y * b.y + a.z * b.z;
+    side();
+    const double d1 = a.x - b.x + a.y - b.y + a.z - b.z;
+    side();
+    return d0 * 100.0 + d1 + a.x * a.y * b.z;
+}
+
+#noinline function written_in_place(V3 s) -> double {
+    const double x0 = s.x;
+    s.x = 7.0;
+    side();
+    return x0 * 100.0 + s.x;
+}
+
+#noinline function escaped_to_call(V3 s) -> double {
+    const double x0 = s.x;
+    bump(&s);
+    side();
+    return x0 * 100.0 + s.x;
+}
+
+#noinline function escaped_to_global(V3 s) -> double {
+    const double y0 = s.y;
+    g_ptr =@ &s.y;
+    side_write();
+    side();
+    const double y1 = s.y;
+    g_ptr =@ null;
+    return y0 * 10000.0 + y1;
+}
+
+#noinline function assigned_from_call(V3 s) -> double {
+    const double x0 = s.x;
+    s = make(x0 + 1.0);
+    side();
+    return x0 * 100.0 + s.x + s.z;
+}
+
+#noinline function loop_writeback(V3 s, int n) -> double {
+    const double x0 = s.x;
+    for 0..n : i { s.x += double(i); }
+    side();
+    return x0 * 1000.0 + s.x;
+}
+
+#noinline function tail(V3 s, i64 n, double acc) -> double {
+    const double x = s.x;
+    side();
+    if (n == 0) { return acc + x; }
+    return tail(v3(s.y, s.z, x + 1.0), n - 1, acc + x * 2.0 + s.z);
+}
+
+function tail_reference(V3 s0, i64 n0, double acc0) -> double {
+    V3 s = s0;
+    i64 n = n0;
+    double acc = acc0;
+    while (n != 0) {
+        acc += s.x * 2.0 + s.z;
+        s = v3(s.y, s.z, s.x + 1.0);
+        --n;
+    }
+    return acc + s.x;
+}
+
+// Eighteen doubles live across each call, more than the sixteen XMM registers, and one
+// parameter written in the middle.
+#noinline function pressure(const V3 a, const V3 b, V3 c, const V3 d, const V3 e, const V3 f) -> double {
+    const double s0 = a.x + 2.0 * a.y + 3.0 * a.z + 5.0 * b.x + 7.0 * b.y + 11.0 * b.z;
+    const double c0 = c.y;
+    side();
+    c.y = 0.5;
+    const double s1 = c.x * d.x + c.y * d.y + c.z * d.z + e.x * f.x + e.y * f.y + e.z * f.z;
+    side();
+    const double s2 = a.x * f.z - a.z * f.x + b.y * e.y - c.z * d.x + c0;
+    side();
+    return s0 + 10.0 * s1 + 100.0 * s2 + a.y * b.z * c.x * d.y * e.z * f.x;
+}
+
+// 128 bytes: copied with the bulk-copy tier, read by runtime index so the struct stays in
+// memory, one word written. With a constant index the write covers bytes [24, 32) of the
+// slot and the other words stay reloadable; with a runtime index it may write any of them.
+#noinline function wide(Wide v, int n) -> double {
+    double before = 0.0;
+    for 0..n : i { before += v.w[i] * double(i + 1); }
+    side();
+    const double w3 = v.w[3];
+    const double w5 = v.w[5];
+    v.w[3] = -1.0;
+    side();
+    double after = 0.0;
+    for 0..n : i { after += v.w[i]; }
+    return before + 1000.0 * w3 + after + 100.0 * w5;
+}
+
+#noinline function wide_at(Wide v, int n, int k) -> double {
+    const double w3 = v.w[3];
+    const double w5 = v.w[5];
+    v.w[k] = -1.0;
+    side();
+    double after = 0.0;
+    for 0..n : i { after += v.w[i]; }
+    return 1000.0 * w3 + after + 100.0 * w5;
+}
+
+function main() -> int {
+    int fails = 0;
+    const V3 a = v3(1.5, -2.0, 0.25);
+    const V3 b = v3(-0.5, 3.0, 4.0);
+
+    fails += eq_f("read_only", read_only(a, b), (-0.75 - 6.0 + 1.0) * 100.0 + (2.0 - 5.0 - 3.75) + 1.5 * -2.0 * 4.0, 1e-9);
+    fails += eq_f("written_in_place", written_in_place(a), 157.0, 1e-9);
+    fails += eq_f("escaped_to_call", escaped_to_call(a), 161.5, 1e-9);
+    fails += eq_f("escaped_to_global", escaped_to_global(a), -20000.0 + 998.0, 1e-9);
+    fails += eq_f("assigned_from_call", assigned_from_call(a), 150.0 + 2.5 + 5.0, 1e-9);
+    fails += eq_f("loop_writeback", loop_writeback(a, 5), 1500.0 + 11.5, 1e-9);
+    fails += eq_f("tail", tail(a, 7, 0.0), tail_reference(a, 7, 0.0), 1e-9);
+
+    const V3 c = v3(0.75, -1.25, 2.0);
+    const V3 d = v3(3.0, 0.5, -1.0);
+    const V3 e = v3(-2.0, 1.0, 1.5);
+    const V3 f = v3(0.5, -3.0, 2.5);
+    const double s0 = 1.5 + 2.0 * -2.0 + 3.0 * 0.25 + 5.0 * -0.5 + 7.0 * 3.0 + 11.0 * 4.0;
+    const double s1 = 0.75 * 3.0 + 0.5 * 0.5 + 2.0 * -1.0 + -2.0 * 0.5 + 1.0 * -3.0 + 1.5 * 2.5;
+    const double s2 = 1.5 * 2.5 - 0.25 * 0.5 + 3.0 * 1.0 - 2.0 * 3.0 + -1.25;
+    const double prod = -2.0 * 4.0 * 0.75 * 0.5 * 1.5 * 0.5;
+    fails += eq_f("pressure", pressure(a, b, c, d, e, f), s0 + 10.0 * s1 + 100.0 * s2 + prod, 1e-9);
+
+    Wide w;
+    double before = 0.0;
+    double after = 0.0;
+    for 0..16 : i {
+        w.w[i] = 0.5 * double(i) - 3.0;
+        before += w.w[i] * double(i + 1);
+        after += i == 3 ? -1.0 : w.w[i];
+    }
+    fails += eq_f("wide", wide(w, 16), before + 1000.0 * w.w[3] + after + 100.0 * w.w[5], 1e-9);
+    fails += eq_f("wide_at 3", wide_at(w, 16, 3), 1000.0 * w.w[3] + after + 100.0 * w.w[5], 1e-9);
+    fails += eq_f("wide_at 5", wide_at(w, 16, 5), 1000.0 * w.w[3] + (after + w.w[3] + 1.0 - w.w[5] - 1.0) + 100.0 * w.w[5], 1e-9);
+    fails += ok("wide: the caller's copy is unchanged", w.w[3] == -1.5);
+    fails += ok("side ran", g_calls > 0);
+
+    if (fails == 0) { print("[OK] arg_slot_remat"); }
+    return fails;
+}

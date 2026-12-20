@@ -1,9 +1,12 @@
 #include <transphorm/cfg/transforms/remat.h>
 
 #include <inphorm/ir_ops.h>
+#include <inphorm/mem_access.h>                  // isMemLoad (rematChainLoads)
 
 #include <transphorm/ir_access.h>                // InstrAccess::isXmmVirtual, isGprVirtual
 #include <transphorm/op_registry.h>
+
+#include <transphorm/cfg/transforms/invariant_arg_slots.h>
 
 #include <optional>
 
@@ -67,7 +70,12 @@ DefLookup defLookupOf(const std::unordered_map<VReg, const Instruction*>& defOf)
     };
 }
 
-bool isRematerializable(VReg v, const DefLookup& defOf, int depth) {
+// A root for this caller: a constant one, or, given the fact, an invariant parameter load.
+static bool isRematRootFor(const Instruction& d, const InvariantArgSlots* argSlots) {
+    return isRematRootInstr(d) || (argSlots && isInvariantArgLoad(*argSlots, d));
+}
+
+bool isRematerializable(VReg v, const DefLookup& defOf, const InvariantArgSlots* argSlots, int depth) {
     if (depth > 8) return false;          // SSA ⇒ no cycle; bound anyway
     const Instruction* def = defOf(v);
     if (!def) return false;
@@ -77,13 +85,18 @@ bool isRematerializable(VReg v, const DefLookup& defOf, int depth) {
     // reset from being hoisted to the outer preheader (where it would
     // only run once per outer-loop invocation -- see FLAG_NO_HOIST).
     if (d.hasFlag(FLAG_NO_HOIST)) return false;
-    if (isRematRootInstr(d)) return true;  // constant / baked-address root
+    if (isRematRootFor(d, argSlots)) return true;  // constant / baked-address / invariant-load root
     if (isRematChainLink(d))
-        return isRematerializable(d.rs1, defOf, depth + 1);  // walk the chain
+        return isRematerializable(d.rs1, defOf, argSlots, depth + 1);  // walk the chain
     return false;
 }
 
-bool collectRematChain(VReg v, const DefLookup& defOf, InstrVec& chainOut) {
+bool rematChainLoads(const InstrVec& chain) {
+    return !chain.empty() && isMemLoad(chain.front().op);
+}
+
+bool collectRematChain(VReg v, const DefLookup& defOf, const InvariantArgSlots* argSlots,
+                       InstrVec& chainOut) {
     InstrVec rev;         // v-first; reversed at the end
     VReg cur = v;
     for (int depth = 0; depth <= 8; ++depth) {
@@ -91,7 +104,7 @@ bool collectRematChain(VReg v, const DefLookup& defOf, InstrVec& chainOut) {
         if (!def) return false;
         const Instruction& d = *def;
         rev.push_back(d);
-        if (isRematRootInstr(d)) {         // root reached (const / baked address)
+        if (isRematRootFor(d, argSlots)) {   // root reached (const / baked address / invariant load)
             chainOut.assign(rev.rbegin(), rev.rend());
             return true;
         }

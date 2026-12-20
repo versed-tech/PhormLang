@@ -142,7 +142,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
         pol.addDefAtPoint = false;
         pol.countPhysical = false;
         pol.include = [&](VReg v) {
-            return defs.count(v) != 0 || uses.count(v) != 0 || !isRematerializable(v, defLookup, 0);
+            return defs.count(v) != 0 || uses.count(v) != 0 || !isRematerializable(v, defLookup, /*argSlots=*/nullptr, 0);
         };
         const PressureResult pr = computePressure(cfg, cfg.function, live.get(), regional, PressureBudget{}, pol);
         const uint32_t k = xmmPressureBudget();

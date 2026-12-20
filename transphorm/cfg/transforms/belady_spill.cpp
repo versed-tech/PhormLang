@@ -31,6 +31,7 @@
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/pipeline.h>    // memDestAluFor: the folder's own table, not a copy
+#include <transphorm/cfg/transforms/arg_slot_form.h>   // argRematTraceOn
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgAfterPhis
 #include <transphorm/cfg/transforms/forbid_reason.h>   // FORBID_LOW_BANK: which values are held below 16
 #include <transphorm/cfg/transforms/live_range_split.h>  // insertOnEdge (critical-edge coupling code)
@@ -869,7 +870,11 @@ struct SpillDefs {
 //
 // `liveRemat`: values recomputable FROM LIVE INPUTS at a reload point (GCC lra-remat): their
 // def is one cheap register-only op. Copies, for the same staleness reason as above.
-static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromLive, SpillDefs& d) {
+//
+// `argSlots`: with it, a load of an invariant parameter byte roots a chain too; its
+// recompute is that load, a reload with no store.
+static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromLive,
+                             const InvariantArgSlots* argSlots, SpillDefs& d) {
     const bool renderDefs = cfgDebugActive();
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
@@ -890,11 +895,16 @@ static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromL
         }
     }
     const DefLookup defLookup = defLookupOf(d.defOf);
+    const bool argTrace = argSlots && argRematTraceOn();
     for (auto& [v, in] : d.defOf) {
         (void)in;
         InstrVec chain;
-        if (collectRematChain(v, defLookup, chain))
+        if (collectRematChain(v, defLookup, argSlots, chain)) {
+            if (argTrace && rematChainLoads(chain))
+                std::fprintf(stderr, "[ArgRemat] %s: belady: v%u recomputes from %s\n",
+                             fn ? fn->name.c_str() : "?", v.num(), renderInstr(chain.front()).c_str());
             d.rematChains.emplace(v, std::move(chain));
+        }
     }
     if (rematFromLive)
         for (auto& [v, in] : d.defOf) {
@@ -2101,6 +2111,7 @@ struct BeladyRun {
     uint32_t& maxPressureXmm_;
     uint32_t& numRemats_;
     const VRegSet*& forcedSpill_;
+    const InvariantArgSlots*& argSlots_;
     const MemPinCandidates*& memPinCandidates_;
     VRegSet& dynamicPinned_;
     VRegToVReg& freshToOrig_;
@@ -2113,7 +2124,7 @@ struct BeladyRun {
           numSpillsMask_(s.numSpillsMask_), numReloadsMask_(s.numReloadsMask_),
           maxSlot_(s.maxSlot_), maxPressureGpr_(s.maxPressureGpr_),
           maxPressureXmm_(s.maxPressureXmm_), numRemats_(s.numRemats_),
-          forcedSpill_(s.forcedSpill_), memPinCandidates_(s.memPinCandidates_),
+          forcedSpill_(s.forcedSpill_), argSlots_(s.argSlots_), memPinCandidates_(s.memPinCandidates_),
           dynamicPinned_(s.dynamicPinned_), freshToOrig_(s.freshToOrig_),
           entryLiveInSpillSlots_(s.entryLiveInSpillSlots_) {}
 
@@ -2446,6 +2457,10 @@ struct BeladyRun {
     uint32_t seatsWith(const VRegSet& W, VReg incoming, const CFGBlock* B) const;
     bool sharesSeat(const VRegSet& W, VReg v, const CFGBlock* B) const;
 };
+
+void BeladySpiller::setInvariantArgSlots(const InvariantArgSlots* s) {
+    argSlots_ = s;
+}
 
 bool BeladySpiller::run(CFG& cfg, AnalysisManager& am) {
     BeladyRun r(*this, cfg, am);
@@ -3426,7 +3441,7 @@ std::optional<bool> BeladyRun::setUp() {
     if (lowPressure && !(rematFromLive && !acrossCallGpr.empty()) && !ymmFn)
         return lowPressureNoOp();
 
-    { CFG_PASS_TIME("Belady::A8.spillDefs"); collectSpillDefs(cfg, fn, rematFromLive, spillDefs); }
+    { CFG_PASS_TIME("Belady::A8.spillDefs"); collectSpillDefs(cfg, fn, rematFromLive, argSlots_, spillDefs); }
     CFG_PASS_TIME("Belady::A9.callSplitsAndAfter");
     if (rematFromLive && !liveRematDef.empty() && !acrossCallGpr.empty())
         splitApproved = approveCallSplits(

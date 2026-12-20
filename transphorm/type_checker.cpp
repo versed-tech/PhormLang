@@ -5147,6 +5147,18 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // For now, just declare with the specified type
         auto& gv = stmt.globalVarDecl;
         if (gv.isConst && gv.init) constGlobalInits_[gv.name] = gv.init.get();
+        // A buffer length the parser could not read as a literal (`double<256 * 12>`) is a
+        // deferred type of length ZERO until folded. Fold it HERE, before the global is
+        // declared: every function body is checked against the declared type and IRGen lays
+        // out the global's storage from it, so an unfolded one gave a zero-length global
+        // that writes ran past into its neighbours. Locals fold in checkVarDecl. A name in
+        // the length resolves when declared above, which is this pass's order too.
+        if (gv.typeInfo) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            if (!resolveDeferredBufferSize(gv.typeInfo, noBindings, /*lastChance=*/true,
+                                           gv.name, stmt.getLocation()))
+                return;
+        }
         if (gv.typeInfo) {
             declare(gv.name, globalUseType(gv.typeInfo, gv.isConst));
         } else if (gv.init && literalOnly(*gv.init)) {

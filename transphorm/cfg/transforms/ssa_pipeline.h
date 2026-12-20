@@ -43,6 +43,7 @@
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/transforms/belady_spill.h>
 #include <transphorm/cfg/transforms/coalesce.h>
+#include <transphorm/cfg/transforms/invariant_arg_slots.h>
 #include <transphorm/cfg/transforms/phi_destruct.h>
 #include <transphorm/cfg/transforms/prune_dead_phis.h>
 #include <transphorm/cfg/transforms/reg_rewrite.h>
@@ -311,4 +312,6 @@ public:
     VRegToInt xmmColors_;
     VRegToInt maskColors_;
     std::vector<std::pair<VReg, VReg>> coalescedPairs_;
+    // Ssa::ArgSlotForm's fact for this function, staged on every colourer (stageColorer).
+    InvariantArgSlots argSlots_;
 };

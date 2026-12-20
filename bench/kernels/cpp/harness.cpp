@@ -108,6 +108,11 @@ struct Obj { M9 mat; V3 pos; double size[3]; };
 long long vec3_forward(const V3*, int, int);
 long long vec3_inline(const V3*, int, int);
 long long vec3_support(const Obj*, const V3*, int, int);
+extern const double gjkStP[3072];                                         // gjk_simplex
+extern const long long gjkStN[256];
+long long gjk_s1d(const double*, const long long*, int);
+long long gjk_s2d(const double*, const long long*, int);
+long long gjk_s3d(const double*, const long long*, int);
 long long exp_f64(const double*, double*, int, int);    // math_fn (the C library's exp)
 long long exp_f32(const float*, float*, int, int);
 long long log_f64(const double*, double*, int, int);    // math_fn (the C library's log)
@@ -1035,6 +1040,14 @@ static void run_vec3_args() {
     free(p); free(objs); free(dirs);
 }
 
+// gjk_simplex: the 256 captured states live in the kernel file, the same bits on both sides.
+static void run_gjk_simplex() {
+    const int iters = 40;
+    if (want("gjk_s1d")) bench_scalar("gjk_s1d", [&]{ return gjk_s1d(gjkStP, gjkStN, iters); });
+    if (want("gjk_s2d")) bench_scalar("gjk_s2d", [&]{ return gjk_s2d(gjkStP, gjkStN, iters); });
+    if (want("gjk_s3d")) bench_scalar("gjk_s3d", [&]{ return gjk_s3d(gjkStP, gjkStN, iters); });
+}
+
 // math_fn: harness.phorm's math_fn_setup, the same inputs bit for bit.
 static void run_math_fn() {
     const int n = 4096, iters = 16;
@@ -1326,6 +1339,7 @@ int main(int argc, char** argv) {
     run_spmv();
     run_band();
     run_vec3_args();
+    run_gjk_simplex();
     run_math_fn();
     run_call_shapes();
     run_int_idioms();

@@ -826,7 +826,7 @@ void LicmLoopRun::decideHoists() {
         if (rematGate) {
             VReg d = InstrAccess::getDef(cand);
             if (d != NO_REG && useInLoop.count(d) != 0 &&
-                isRematerializable(d, defOf, 0)) {
+                isRematerializable(d, defOf, /*argSlots=*/nullptr, 0)) {
                 if (cfgDebugActive())
                     CFG_DEBUG_PRINT("LICM",
                                     "      DECLINE %s : rematerializable root (%d in-loop use(s))\n",
