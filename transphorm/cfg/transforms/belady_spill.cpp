@@ -491,10 +491,17 @@ static uint32_t allocatableIn(const PhysRegSet& regs, RegClass c, uint32_t k) {
     throw std::logic_error("allocatableIn: a register class out of range");
 }
 
+// The registers of class `c` a value crossing a site that takes `lost` may still hold: k less
+// those of them it loses.
+static uint32_t crossingSeats(PhysRegSet lost, RegClass c, uint32_t k) {
+    const uint32_t n = allocatableIn(lost, c, k);
+    return k > n ? k - n : 0u;
+}
+
 // The registers of class `c` a value live across `I` may still hold: k less those `I` takes
 // from it. An `#asm` block takes its pins and clobbers of the file; a confining site
-// (isCalleeConfiningSite) the registers it destroys, for the GPRs those this callee really
-// writes (siteGprClobbers); any other instruction none here.
+// (isCalleeConfiningSite) the registers of the file it destroys, at a call those its callee
+// really writes (siteClobbers, the colourer's own answer); any other instruction none here.
 static uint32_t siteSeats(const Function* fn, const Instruction& I, RegClass c, uint32_t k,
                           AnalysisManager& am) {
     if (const AsmBlockPayload* pl = fn ? fn->asmPayloadOf(I) : nullptr) {
@@ -502,31 +509,57 @@ static uint32_t siteSeats(const Function* fn, const Instruction& I, RegClass c, 
         return k > reserved ? k - reserved : 0u;
     }
     if (!isCalleeConfiningSite(fn, I, fileOf(c), k)) return k;
-    const PhysRegSet lost = c == RegClass::GPR ? siteGprClobbers(fn, I, am) : x64::kCallerSavedRegs;
-    const uint32_t n = allocatableIn(lost, c, k);
-    return k > n ? k - n : 0u;
+    const PhysRegSet lost = siteClobbers(fn, I, am, fileOf(c));
+    const uint32_t seats = crossingSeats(lost, c, k);
+    CFG_DEBUG_PRINT("SiteSeats", "  %s: %s `%s` leaves %u of %u seats\n", fn ? fn->name.c_str() : "?",
+                    c == RegClass::GPR ? "gpr" : c == RegClass::XMM ? "vec" : "mask",
+                    renderInstr(I).c_str(), seats, k);
+    return seats;
 }
 
+// The seats of class `c` the function's calls leave its confined values: k less every register
+// some site's crossers lose (computeAcrossCallClobberMasks, per value), or the whole
+// caller-saved set when no value crosses a site the masks can name.
 static uint32_t calleeSeatsOf(CFG& cfg, AnalysisManager& am, const Function* fn, RegClass c, uint32_t k) {
     PhysRegSet calls;
-    if (c == RegClass::GPR) {
-        std::unordered_map<VReg, PhysRegSet> ipaClobber;
-        computeAcrossCallClobberMasks(cfg, am, ipaClobber, false, nullptr);
-        if (ipaClobber.empty()) {
-            calls = x64::kCallerSavedGprs;
-        } else {
-            for (const auto& [vr, m] : ipaClobber) { (void)vr; calls |= m; }
-        }
-    } else {
+    std::unordered_map<VReg, PhysRegSet> ipaClobber;
+    computeAcrossCallClobberMasks(cfg, am, fileOf(c), ipaClobber, false, nullptr);
+    if (ipaClobber.empty()) {
         calls = x64::kCallerSavedRegs.onlyFile(fileOf(c));
+    } else {
+        for (const auto& [vr, m] : ipaClobber) { (void)vr; calls |= m; }
     }
     PhysRegSet lost;
     if (allocatableIn(calls, c, k) < k) lost |= calls;
     if (fn)
         for (const auto& pl : fn->asmBlockPayloads)
             if (asmReserved(pl, fileOf(c)) < k) lost |= pl.pinned().onlyFile(fileOf(c));
-    const uint32_t n = allocatableIn(lost, c, k);
-    return k > n ? k - n : 0u;
+    const uint32_t seats = crossingSeats(lost, c, k);
+    CFG_DEBUG_PRINT("SiteSeats", "%s: %s callee seats %u of %u (%s; %zu crossing value(s))\n",
+                    fn ? fn->name.c_str() : "?", c == RegClass::GPR ? "gpr" : c == RegClass::XMM ? "vec" : "mask",
+                    seats, k, ipaClobber.empty() ? "no value crosses a refinable site: the ABI set"
+                                                 : "the union of the crossed sites' clobbers",
+                    ipaClobber.size());
+    return seats;
+}
+
+// The hard forbids of the values of `file` live across sites whose clobbers are narrower than
+// the caller-saved set (computeAcrossCallClobberMasks with hardSitesOnly), as colours within
+// `all`, added to `crossLost`. A value crossing a whole-set site is only steered to
+// callee-saved (the colourer may still seat it in a volatile and spill around the call), so it
+// takes nothing here; one crossing only narrower sites is FORBIDDEN their registers.
+static void addCrossingClobberColours(CFG& cfg, AnalysisManager& am, const Function* fn, RegCls file,
+                                      ColorSet all, std::unordered_map<VReg, ColorSet>& crossLost) {
+    std::unordered_map<VReg, PhysRegSet> hardClobber;
+    computeAcrossCallClobberMasks(cfg, am, file, hardClobber, true, nullptr);
+    const bool useRspColours = fn && fn->useRspAddressing;
+    for (const auto& [vr, m] : hardClobber) {
+        const ColorSet lost = (file == RegCls::Gpr ? x64::gprColorsOf(m, useRspColours) : x64::vecColorsOf(m)) & all;
+        if (!lost.empty()) crossLost[vr] |= lost;
+        CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit %s v%u loses phys=0x%08x colours=0x%08x\n",
+                        fn ? fn->name.c_str() : "?", file == RegCls::Gpr ? "gpr" : "vec", vr.num(),
+                        m.fileMask(file), lost.bits);
+    }
 }
 
 // The colours each GPR value may NOT hold (nonzero entries only): what every site it crosses
@@ -551,15 +584,8 @@ static std::unordered_map<VReg, ColorSet> crossingLostColours(CFG& cfg, Analysis
     static const bool crossingFit = kSpillCrossingFit.asBool();
     std::unordered_map<VReg, ColorSet> crossLost;
     if (!crossingFit) return crossLost;
-    std::unordered_map<VReg, PhysRegSet> hardClobber;
-    computeAcrossCallClobberMasks(cfg, am, hardClobber, true, nullptr);
+    addCrossingClobberColours(cfg, am, fn, RegCls::Gpr, allGprColours, crossLost);
     const bool useRspColours = fn && fn->useRspAddressing;
-    for (const auto& [vr, m] : hardClobber) {
-        const ColorSet lost = x64::gprColorsOf(m, useRspColours) & allGprColours;
-        if (!lost.empty()) crossLost[vr] = lost;
-        CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit v%u loses phys=0x%04x colours=0x%04x\n",
-                        fn ? fn->name.c_str() : "?", vr.num(), m.fileMask(RegCls::Gpr), lost.bits);
-    }
     // An #asm block's pins: the colourer forbids them to every value crossing the block
     // (computeForbiddenGprColors), and implicitDefs cannot see a payload, so without this the
     // fit would leave one value more resident than the registers its crossers may use ("15 of
@@ -3360,12 +3386,21 @@ std::optional<bool> BeladyRun::setUp() {
             if (lost.empty()) continue;
             const VReg v = fn->regOf(VRegId{static_cast<uint32_t>(n)});
             crossLost[v] |= lost;
-            xmmMinSeats = std::min(xmmMinSeats, static_cast<uint32_t>((allXmmColours - lost).count()));
             if (n < why.size() && (why[n] & FORBID_LOW_BANK)) {
                 xmmBelow16 = true;
                 xmmBelow16Values.insert(v);
             }
         }
+        // And the registers a narrower call takes from a vector value crossing it, which the
+        // colourer forbids it once the callee's mask relaxes it (refineAcrossCallConstraints):
+        // the GPR crossing-fit rule for the vector file, under the same switch.
+        std::unordered_map<VReg, ColorSet> vecCrossing;
+        if (kSpillCrossingFit.asBool())
+            addCrossingClobberColours(cfg, am, fn, RegCls::Vec, allXmmColours, vecCrossing);
+        for (const auto& [v, lost] : vecCrossing) crossLost[v] |= lost;
+        for (const auto& [v, lost] : crossLost)
+            if (InstrAccess::isXmmVirtual(v, fn))
+                xmmMinSeats = std::min(xmmMinSeats, static_cast<uint32_t>((allXmmColours - lost).count()));
     }
     { CFG_PASS_TIME("Belady::A6.operandForbid"); operandForbidSeats = operandForbidSeatsOf(cfg, fn, k_xmm_); }
 

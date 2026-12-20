@@ -532,12 +532,26 @@ size_t self_emit_kind_size(SelfEmitKind kind, const EncoderInstruction& instr) {
             // (i)div rs2 (3) + mov rd, (rax|rdx) (3) = ~12-13 bytes.
             return 13;
 
-        case SelfEmitKind::SSE_NONCOMM_RR:
-            // After emit_prepare's 2-addr conversion the common case
-            // reduces to a DISPATCH (3-4 bytes : F2 / F3 + opcode +
-            // ModRM). The 3-addr fallback that emits a stack-temp
-            // sequence is much longer (~10 bytes) but rare.
-            return 4;
+        case SelfEmitKind::SSE_NONCOMM_RR: {
+            // After emit_prepare's 2-addr conversion (rs2 == NO_REG) the op is
+            // a DISPATCH of its own row. The 3-addr case (rd == rs2 != rs1) is
+            // its VEX three-operand twin (emitSseNonCommRR), sized as that op:
+            // 4 bytes with a two-byte VEX prefix, more with xmm8-15 or EVEX.
+            EncoderInstruction twin = instr;
+            if (instr.rs2 != NO_REG) {
+                switch (instr.op) {
+                    case Op::SUBSS_RR: twin.op = Op::VSUBSS_RRR; break;
+                    case Op::SUBSD_RR: twin.op = Op::VSUBSD_RRR; break;
+                    case Op::DIVSS_RR: twin.op = Op::VDIVSS_RRR; break;
+                    case Op::DIVSD_RR: twin.op = Op::VDIVSD_RRR; break;
+                    default:
+                        throw std::runtime_error(std::string("self_emit_kind_size: SSE_NONCOMM_RR on ") +
+                                                 opToString(instr.op));
+                }
+            }
+            const EncRow& row = enc_row(enc(twin.op), twin.size, false, twin);
+            return predict_row_size(row, twin, desc(twin.op).mem_base_pos);
+        }
 
         // The kinds below DO have non-NONE EncDesc rows ; the encoder
         // takes the encode_row path for them. Reaching here means an

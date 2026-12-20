@@ -87,6 +87,7 @@ inline bool g_expand_macros = false;
 struct ModuleInterface;   // module_reader.h (only used by-pointer in ImportContext)
 struct AsmPendingOutStore;   // irgen_stmts.cpp: an `#asm` out() written through memory
 struct ParamSetupState;   // irgen.cpp: setupParams' accumulated state
+namespace x64 { struct AbiArgPlacement; }   // inphorm/abi_arg.h -- by reference
 struct IfExprRun;   // irgen_exprs.cpp: the state genIfExpr's phases share
 struct Runtime;     // phorm_runtime.h: the compile that owns this generator (owner())
 
@@ -2921,8 +2922,8 @@ public:
                                     const char* bodyPrefix, int selfCost);
     void genActorFunctionDecl(const Node& decl);
     void setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params);
-    bool setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool onStack,
-                            ParamSetupState& st);   // split / XMM / stack-by-value param; true = handled
+    bool setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type,
+                            const x64::AbiArgPlacement& loc, ParamSetupState& st);   // split / XMM / stack-by-value param; true = handled
     void setupParamValue(ISymbol name, TypeInfo::ConstPointer type, ParamSetupState& st);   // ordinary param
     void setupParamHomes(ParamSetupState& st);   // bind the MEMORY / Vector2 / aggregate homes
 

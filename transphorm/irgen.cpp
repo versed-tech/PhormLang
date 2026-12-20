@@ -7774,8 +7774,8 @@ struct ParamSetupState {
 
 // Phase of setupParams: a parameter that arrives split, in an XMM register, or on the
 // stack by value. Returns true when the parameter is fully handled here.
-bool IRGen::setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool onStack,
-                               ParamSetupState& st) {
+bool IRGen::setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type,
+                               const x64::AbiArgPlacement& loc, ParamSetupState& st) {
     // Vector2-shaped: arrives in an XMM register, but the body wants the
     // raw 8 bytes as a value in a GPR (Phorm's form for a <=8-byte
     // aggregate). One ABI parameter, one bitcast -- the mirror of what the
@@ -7793,11 +7793,17 @@ bool IRGen::setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool o
     // carrying its ADDRESS -- cc_lowering LEAs the incoming slot into this
     // vreg -- and the variable is bound after the loop to a copy in a home of
     // our own.
-    if (onStack) {
+    if (loc.stackSlots > 0) {
         const VReg vIn = allocGprWord();   // address of the incoming slot
         st.abiParams.push_back({name, type});
         st.abiVRegs.push_back(vIn);
         st.memParamHomes.push_back({name, type, vIn});
+        // The object is the callee's own copy (setupParamHomes), so the analyses may treat
+        // it as a frame object; one with something to drop is left out, because its
+        // destructor reads it through this address only after the SSA pipeline.
+        if (!types_.needsCleanup(type))
+            currentFunc_->stackAggParams.push_back(
+                {vIn, currentFunc_->frameBuilder.stackParamSlot(loc.stackOrd)});
         return true;
     }
 
@@ -8016,7 +8022,7 @@ void IRGen::setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPoin
     for (size_t i = 0; i < params.size(); ++i) {
         const auto& [name, type] = params[i];
 
-        if (setupParamAbiSplit(name, type, paramLoc[i].stackSlots > 0, st)) continue;
+        if (setupParamAbiSplit(name, type, paramLoc[i], st)) continue;
 
         setupParamValue(name, type, st);
     }

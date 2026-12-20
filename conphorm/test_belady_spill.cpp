@@ -21,9 +21,12 @@
 
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flag_registry.h>          // Flag: kIpaClobber read
+
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/op_registry.h>
+#include <transphorm/phorm_flags.h>            // kIpaClobber
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/analyses/next_use_distance.h>
@@ -1436,6 +1439,48 @@ TEST_CASE("BeladySpill: a double across a call that leaves it no register is spi
     REQUIRE(!str.empty());
     for (const ListingBlock& b : listingBlocks(str))
         if (isLoopLabel(b.label)) CHECK(frameDoubleMoves(b.text) == 0);
+}
+
+// A callee's published mask narrows what a call takes from the vector file as it does from the
+// GPRs: `bump` and `pick` write no xmm register, so the doubles `held` keeps across them need
+// no callee-saved register (SysV has none) and no spill. `pick` READS its three double
+// arguments, so its mask leaves out xmm0-2, yet the caller's marshal writes them before the
+// call: a value held there would be destroyed, which the results check.
+TEST_CASE("BeladySpill: doubles across a call whose callee writes no xmm stay in registers",
+          "[belady][spill][regalloc][exec][regression]") {
+    const std::string src = R"(
+        #noinline function bump(const int k) -> int { return k * 3 + 1; }
+        #noinline function pick(const double a, const double b, const double c) -> int {
+            if (a < b) { return 1; }
+            if (b < c) { return 2; }
+            return 3;
+        }
+        #noinline function held(const double a, const double b, const int n) -> double {
+            const double x0 = a + b;
+            const double x1 = a - b;
+            const double x2 = a * b;
+            const double x3 = a * a - b;
+            int acc = 0;
+            for 0..n : k {
+                acc += bump(k);
+                acc += pick(x3 - k, x2, x1);
+            }
+            return x0 + x1 * 2.0 + x2 * 4.0 + x3 * 8.0 + acc;
+        }
+        function main() -> int {
+            int bad = 0;
+            if (held(3.0, 2.0, 4) != 117.0) { bad += 1; }
+            if (held(1.5, -0.5, 3) != 42.0) { bad += 1; }
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (!testUsesSsaRegalloc() || !kIpaClobber.asBool()) return;   // the masks are ipa-clobber's
+
+    const std::string fn = functionAsm(dump, "held@");
+    INFO("held:\n" << fn);
+    REQUIRE(!fn.empty());
+    CHECK(frameDoubleMoves(fn) == 0);
 }
 
 // No mask register survives a call in either ABI, so a mask held across one keeps no seat

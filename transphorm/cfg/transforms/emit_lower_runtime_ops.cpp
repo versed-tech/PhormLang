@@ -34,6 +34,7 @@
 #include <transphorm/target_isa.h>    // targetIsa: the preserving thunk of the target's level
 #include <transphorm/type_registry.h>
 
+#include <transphorm/cfg/cfg_debug.h>   // CFG_DEBUG_PRINT: the leaf-frame rebase trace
 #include <transphorm/cfg/transforms/emit_passes.h>
 #include <transphorm/cfg/transforms/lowering_clobber_check.h>
 #include <transphorm/cfg/transforms/zero_stores.h>
@@ -1480,13 +1481,16 @@ void emitElideLeafFrame(Function& func) {
     // `alias_parity` stack-param battery returned garbage and 5-argument
     // `_drop_axis@Rect@i32@i32@u8*@bool*` took an access violation.
     //
-    // So check the precondition directly: no memory operand may be addressed
-    // off RSP. That catches EVERY frame access by construction rather than by
-    // enumerating the shapes that can reach the frame -- FrameFinalize binds
-    // every frame slot, of every kind, through `setMemBaseReg`, so a frame
-    // access is exactly an operand whose base is RSP. Enumerating instead
-    // (stack params, param homes, ...) makes each shape omitted from the list
-    // silent stack corruption, which is how this pass got here.
+    // So every memory operand addressed off RSP is found directly and rebased
+    // by the SUB's size (below). That catches EVERY frame access by construction
+    // rather than by enumerating the shapes that can reach the frame --
+    // FrameFinalize binds every frame slot, of every kind, through
+    // `setMemBaseReg`, so a frame access is exactly an operand whose base is RSP.
+    // Enumerating instead (stack params, param homes, ...) makes each shape
+    // omitted from the list silent stack corruption, which is how this pass got
+    // here. With stackSize == 0 each such access is a POSITIVE displacement past
+    // the SUB's allocation, into the caller's area; one that is not (an operand
+    // inside the pad itself) refuses the elision.
     //
     // `memBaseReg` / `memIndexReg` are also the class-SAFE way to ask. Post-RA
     // the GPR and XMM files share the register index space, so a blanket
@@ -1502,19 +1506,6 @@ void emitElideLeafFrame(Function& func) {
     // and its fixed-size buffers are frame locals, which would make stackSize
     // non-zero and fail the check above. Adding dynamic stack allocation means
     // revisiting this.
-    //
-    // The cost is real and bounded: a call-free leaf taking more than four
-    // arguments keeps its frame. Rewriting each `[rsp + disp]` by -8 instead
-    // would recover those -- `setMemBaseReg`'s siblings can reach the operands
-    // -- worth doing once measurement says that class earns the exposure.
-    for (const auto& blk : func.blocks) {
-        if (!blk) continue;
-        for (const auto& in : blk->instructions) {
-            if (in.op == Op::ASM_BLOCK) return;
-            if (memBaseReg(in) == physGpr(x64::RSP)) return;
-            if (memIndexReg(in) == physGpr(x64::RSP)) return;
-        }
-    }
     //
     // FrameLayout stamped the SUB with newSize + the frameless +8 parity pad, so
     // with stackSize == 0 it is `sub rsp,8` (frameless) or `sub rsp,0` (RBP
@@ -1534,6 +1525,25 @@ void emitElideLeafFrame(Function& func) {
     // assert it, at the same cost as the epilogue's check.
     if (!flagsDeadAfterElidedRsp(entry, subIdx, func)) return;
 
+    // The accesses off RSP, rebased by the deleted SUB's size at the commit. That
+    // class is every call-free leaf taking a stack argument, on SysV any struct of
+    // more than 16 bytes by value (vec3_args' det3_n: `sub rsp,8` / `add rsp,8`
+    // around 13 instructions).
+    const int64_t pad = entry[subIdx].imm;
+    std::vector<Instruction*> rspAccesses;
+    for (const auto& blk : func.blocks) {
+        if (!blk) continue;
+        for (auto& in : blk->instructions) {
+            if (in.op == Op::ASM_BLOCK) return;
+            if (memIndexReg(in) == physGpr(x64::RSP)) return;
+            if (memBaseReg(in) != physGpr(x64::RSP)) continue;
+            const MemOperand addr = memOperand(in);
+            const RegAddr* r = std::get_if<RegAddr>(&addr);
+            if (!r || r->disp < pad) return;
+            rspAccesses.push_back(&in);
+        }
+    }
+
     std::vector<std::pair<BasicBlock*, size_t>> addSites;
     if (func.useRspAddressing) {
         for (auto& blk : func.blocks) {
@@ -1548,13 +1558,22 @@ void emitElideLeafFrame(Function& func) {
         }
     }
 
-    // Commit. Erase back-to-front within each block so earlier indices stay
-    // valid (one block can hold more than one return site).
+    // Commit. The rebase first: the erasures below move the instructions the
+    // collected pointers name. Then erase back-to-front within each block so
+    // earlier indices stay valid (one block can hold more than one return site).
+    for (Instruction* in : rspAccesses) {
+        RegAddr r = std::get<RegAddr>(memOperand(*in));
+        r.disp -= static_cast<int32_t>(pad);
+        setMemOperand(*in, r);
+    }
     for (auto it = addSites.rbegin(); it != addSites.rend(); ++it) {
         auto& ins = it->first->instructions;
         ins.erase(ins.begin() + static_cast<ptrdiff_t>(it->second));
     }
     entry.erase(entry.begin() + static_cast<ptrdiff_t>(subIdx));
+    if (cfgDebugActive() && !rspAccesses.empty())
+        CFG_DEBUG_PRINT("LeafFrame", "%s: frame elided, %zu stack access(es) rebased by -%lld\n",
+                        func.name.c_str(), rspAccesses.size(), static_cast<long long>(pad));
 
     // Tell the unwind registration. It cannot re-derive this by reading the
     // prologue: the emit snapshot is restored before registerJitFunc runs, so

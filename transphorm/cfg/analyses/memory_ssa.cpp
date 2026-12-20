@@ -300,6 +300,11 @@ void SlotEscapeRun::markEscaped(int32_t slot, const char* why, const Instruction
 
 // Every slot-form lea's result is a tracked address of its slot.
 void SlotEscapeRun::seed() {
+        // A stack-passed aggregate parameter's vreg is its slot's address from entry, as
+        // though the LEA cc_lowering gives it later were already there.
+        if (cfg.function)
+            for (const auto& [v, slot] : cfg.function->stackAggParams)
+                slotOfAddr[v] = static_cast<int32_t>(slot.raw);
         for (auto& b : cfg.blocks)
             if (b->reachable && b->irBlock)
                 for (const Instruction& in : b->irBlock->instructions) seedFrom(in);
@@ -1321,6 +1326,16 @@ static void boundIndexedAccess(MemoryLocation& loc, const Function* fn) {
 // FROM that adjusted size, and only then can the indexed bound refine it. Deriving
 // `maxSize` first leaves the two disagreeing about the same access.
 static void finalizeLoc(MemoryLocation& loc, int64_t byteCount, const Function* fn) {
+    // An address rooted at a stack-passed aggregate parameter is its StackParam slot
+    // (Function::stackAggParams), first, so the steps below see the frame object.
+    if (fn && !loc.wildcard && loc.root != NO_REG && loc.frameSlot < 0) {
+        for (const auto& [v, slot] : fn->stackAggParams) {
+            if (v != loc.root) continue;
+            loc.frameSlot = static_cast<int32_t>(slot.raw);
+            loc.root = NO_REG;
+            break;
+        }
+    }
     setLocExtent(loc, byteCount);
     // AN INDEXED ACCESS IS NEVER EXACT, and `imprecise` alone does not say so: a
     // location can carry `index` while `imprecise` is false. Deriving `maxSize` from `size` for those would assert the

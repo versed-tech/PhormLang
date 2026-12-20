@@ -452,6 +452,20 @@ void markIfCallerSaved(ClassState& cs, VReg v, int picked, ColorSet callerSaved)
     if (picked >= 0 && callerSaved.contains(picked)) cs.spillAroundCall.set(v.num());
 }
 
+// The values whose colour may not change once given: parameters, the hidden return pointer and
+// spilled parameters. cc_lowering homes them by `paramVirtRegs` / `hiddenRetPtrVReg` and (for
+// spilled ones) stores the incoming physreg into `spilledParamSlots` at entry, deferred outside
+// the IR; re-colouring one breaks that store/reload pairing (verifier: "missing-reload -- spilled
+// param ... colour-register never written"). Bias repair and the low-bank exchange both re-seat.
+static VRegSet unreseatableValues(const Function* fn) {
+    VRegSet out;
+    if (!fn) return out;
+    for (VReg p : fn->paramVirtRegs) out.insert(p);
+    if (fn->hiddenRetPtrVReg != NO_REG) out.insert(fn->hiddenRetPtrVReg);
+    for (const auto& kv : fn->spilledParamSlots) out.insert(kv.first);
+    return out;
+}
+
 // A value live across a call: a callee-saved colour if one is free; else, with `rebuild`
 // recomputing `used` without the caller-saved exclusion (false when that overflows the class),
 // any free colour, the value then saved around each call it crosses (markIfCallerSaved).
@@ -959,7 +973,15 @@ struct DomWalkColorRun {
     // Every value this walk has coloured: where a colour's holders are found.
     VRegList coloured{};
     int exchangeForLowBank(const Instruction& instr);
-    bool colourFreeFor(VReg v, int c, const VRegList& moving);
+    // The most values one exchange's Kempe chain may take in: it runs only where colouring would
+    // otherwise fail, and each member scans the holders of two colours.
+    static constexpr size_t kKempeChainCap = 256;
+    // The free colours outside `nbrForbid` fewest of the constrained neighbours `nbrs` may take.
+    ColorSet leastConstrainingColours(const VRegList& nbrs, ColorSet nbrForbid);
+    // The colours the def's live neighbours, early-clobber sources and sibling phis hold: `used`
+    // before its forbid joins it (addDefConstraints).
+    ColorSet usedByLive{};
+    int relaxedCrosserFallback();
 
     ColorSet partnerForbidOf(VReg v) {
         if (!partners) partners = std::make_unique<ValuePartners>(values);
@@ -1204,7 +1226,19 @@ bool DomWalkColorRun::colorDef(CFGBlock* b, size_t at) {
 
     int picked = -1;
     if (!chooseColor(instr, picked)) return false;
-    if (picked < 0) picked = exchangeForLowBank(instr);
+    if (picked < 0) {
+        picked = exchangeForLowBank(instr);
+        // A value live across a call seated by the exchange is saved around each call it crosses
+        // when its seat is caller-saved, as pickCalleeSavedFirst's own fallback marks it.
+        if (needCallee) {
+            markIfCallerSaved(cs, def, picked, cs.callerSaved);
+            CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange seated v%d, live across a call, in c%d: %s\n",
+                            static_cast<int>(def.num()), picked,
+                            picked >= 0 && cs.callerSaved.contains(picked) ? "caller-saved, saved around each call"
+                                                                           : "kept by the callee");
+        }
+    }
+    if (picked < 0) picked = relaxedCrosserFallback();
     traceColorDecision(instr, picked);
     if (!flagSources.empty() && picked >= 0)
         CFG_DEBUG_PRINT("IntegratedAlloc", "  setcc v%d at %s:%zu: its compare's registers hold colours 0x%04x, "
@@ -1336,6 +1370,7 @@ void DomWalkColorRun::addDefConstraints(const Instruction& instr) {
     }
 
     // Per-clobber-point forbidden colours -- same as tryColorOnce.
+    usedByLive = used;
     forbid = cs.forbidOf(def);
     forbidden = forbid & palette;
     used |= forbidden;
@@ -1412,7 +1447,15 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
     // preference, and can take the callee-saved seats that asm-pinned neighbours
     // need while volatiles it could use are free. The failure proved the ordinary
     // order insufficient, so the retry spends what the neighbours cannot use.
+    //
+    // Within the redirect the def takes the least constraining colour (GCC's assign_hard_reg
+    // costs a register by the conflicting allocnos that want it): the one the fewest constrained
+    // neighbours still to be coloured may take. A colour only some of them are forbidden may be
+    // the one another needs: in sin_fast's lane loop at v4, nine free phis took xmm0..8, forbidden
+    // to the values crossing the lane call, and left their sibling, a phi held below 16, no colour
+    // while xmm16..31 stood empty.
     ColorSet nbrForbid;
+    VRegList counted;
     if (!needCallee && (forbid.empty() || isc.scarcityForce_)) {
         // Also count the constrained neighbours that still NEED a colour.
         // Applied unconditionally the preference costs a coalesce at every
@@ -1420,7 +1463,6 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
         // 2.58% loss of a callpress win). It is only worth a coalesce when
         // the shared pool is actually about to starve.
         uint32_t constrainedUncoloured = 0;
-        VRegList counted;
         auto scanNbr = [&](VReg n) {
             if (n == def || !x64::isVirtualReg(n) || !inClass(n)) return;
             const ColorSet nf = cs.forbidOf(n);
@@ -1505,13 +1547,23 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
         // preferred hint first WITHIN the restricted set, and the
         // unrestricted fallback keeps every colour legal, so this narrows
         // preference only, never legality.
-        picked = pick(used | (palette - nbrForbid));
+        const char* tier = "a least constraining colour";
+        picked = pick(used | (palette - leastConstrainingColours(counted, nbrForbid)));
+        if (picked < 0) {
+            tier = "a colour some constrained neighbour is refused";
+            picked = pick(used | (palette - nbrForbid));
+        }
         // Report the redirect itself, not the sub-rule that fired inside
         // the restricted set: "this def was moved off the shared pool" is
         // the fact a trace reader needs, and it makes every redirect
         // visible per decision in [COLOR-DOM] instead of only as a total.
-        if (picked >= 0) pickVia = PickVia::Scarcity;
-        else picked = pick(used);
+        if (picked >= 0) {
+            pickVia = PickVia::Scarcity;
+        } else {
+            tier = "none of the redirect's colours free: any";
+            picked = pick(used);
+        }
+        CFG_DEBUG_PRINT("IntegratedAlloc", "  scarcity v%d took c%d: %s\n", static_cast<int>(def.num()), picked, tier);
     } else if (preferCalleeSoft) {
         picked = pick(used | callerSaved);
         if (picked < 0) picked = pick(used);   // volatile is still legal
@@ -1557,6 +1609,50 @@ bool DomWalkColorRun::lowBankFirst() const {
     return cs.anyLowNeighbour && !cs.prefersHighBank(def);
 }
 
+// The free colours a scarcity redirect may give the def: those the fewest of its constrained
+// neighbours `nbrs` may take (only colours inside `nbrForbid`, refused to some neighbour, can
+// score below all of them). Coloured neighbours count as well as those still to be coloured: a
+// low-bank exchange may yet move one, and only into a colour still free. sin_fast's lane loop at
+// v4/256: counting only the uncoloured, nine loop phis took c0..8 rather than 16..31, and the
+// seven held values in c9..15 then had nowhere to move to seat the held phi below them.
+ColorSet DomWalkColorRun::leastConstrainingColours(const VRegList& nbrs, ColorSet nbrForbid) {
+    ColorSet best;
+    uint32_t bestCount = UINT32_MAX;
+    (nbrForbid - used).forEach([&](int c) {
+        uint32_t wanting = 0;
+        for (VReg n : nbrs)
+            if (!cs.forbidOf(n).contains(c)) ++wanting;
+        if (wanting < bestCount) {
+            bestCount = wanting;
+            best = ColorSet{};
+        }
+        if (wanting == bestCount) best.add(c);
+    });
+    CFG_DEBUG_PRINT("IntegratedAlloc", "  scarcity v%d: colours 0x%08x are wanted by %u of %zu constrained neighbour(s)\n",
+                    static_cast<int>(def.num()), best.bits, bestCount, nbrs.size());
+    return best;
+}
+
+// A RELAXED CROSSER THAT FOUND NO SEAT: a value the across-call refinement forbade its crossed
+// calls' writes (refineAcrossCallConstraints) takes one of them after all, and is saved around
+// each call writing it (emitSpillAroundCall brackets from the finished allocation, and the
+// verifier accepts a value marked spillAroundCall). That is the fallback the value had before
+// the refinement relaxed it: a must-callee value with no callee-saved seat takes a caller-saved
+// one (pickCalleeSavedFirst). The spiller budgets the refined seats only at the calls it binds
+// (seatsAtSite); one run less often than its loop it brackets, counting on this fallback:
+// bm at v3, six values crossing sin_far's lane call (xmm0..10 written) in a cold arm, five
+// seats. Colours another rule forbids stay refused. The colour, or -1.
+int DomWalkColorRun::relaxedCrosserFallback() {
+    const ColorSet relaxed = cs.relaxedLostOf(def) & palette;
+    if (relaxed.empty()) return -1;
+    const int picked = pick(usedByLive | (forbidden - relaxed));
+    CFG_DEBUG_PRINT("IntegratedAlloc", "  relaxed crosser v%d found no seat outside its calls' writes 0x%08x: %s c%d\n",
+                    static_cast<int>(def.num()), relaxed.bits,
+                    picked >= 0 ? "takes one, saved around the calls writing it," : "none free either,", picked);
+    if (picked >= 0) cs.spillAroundCall.set(def.num());
+    return picked;
+}
+
 // A DEF HELD BELOW 16 THAT FOUND 0..15 FULL, on a 32-register vector file: a live value n in
 // 0..15 that may use 16..31 moves to an upper colour u, and the def takes the seat c it leaves.
 // u must be free over n's whole live range (colours are a value's for its whole life), or every
@@ -1567,9 +1663,14 @@ bool DomWalkColorRun::lowBankFirst() const {
 // def with sixteen loop-invariant broadcasts in 0..15 and xmm18 free -- left by a preheader
 // zero that took it first-free (it was live beside fourteen held scalars) and died at the loop
 // entry (2026-12-14), a colour retry and a spill; options at v4/256 needed the same with several
-// holders of each free upper colour. Only n alone in its colour (not a seat shared
-// with a copy of its own value), never a value that must be callee-saved (16..31 are
-// caller-saved in both ABIs), never into a colour a forbid refuses.
+// holders of each free upper colour. A copy of n's own value sharing its seat moves with it;
+// never a value that must be callee-saved (16..31 are caller-saved in both ABIs) or a parameter,
+// never into a colour a forbid refuses.
+// When the def also crosses a call that writes part of 0..15, its seats are fewer still, and n
+// may move to any colour the def is refused, a low one included (where a held n may go too):
+// pow_loop at v4/512, a held extract crossing pow_special (xmm0..9 written) found xmm10..15 held
+// by loop phis that had taken them first-free while 0..9 were full, and 0..9 had emptied since.
+// The upper bank is tried first.
 int DomWalkColorRun::exchangeForLowBank(const Instruction& instr) {
     const ColorSet upper = cs.upperBank();
     if (!isXmm || upper.empty() || !kLowNeighbourBank.asBool() || (forbidden & upper) != upper) return -1;
@@ -1583,70 +1684,95 @@ int DomWalkColorRun::exchangeForLowBank(const Instruction& instr) {
     // anywhere, except the sources the instruction's lowering would overwrite before reading
     // (ifrules::forEachEarlyClobberSource): those count as live here. options at v4/256 needed
     // the def's own dying operand moved (Fable, 2026-12-14).
-    VRegList earlyClobber;
-    ifrules::forEachEarlyClobberSource(instr, [&](VReg s) { earlyClobber.push_back(s); });
-    auto isLive = [&](VReg v) {
-        return std::find(live.begin(), live.end(), v) != live.end() ||
-               std::find(earlyClobber.begin(), earlyClobber.end(), v) != earlyClobber.end();
+    // So do the def's forced partners (its early-clobber sources and sibling phis, a dead one
+    // included, which no live set holds): the def may share a colour with none of them.
+    VRegList constrained = live;
+    auto addConstrained = [&](VReg s) {
+        if (s != def && x64::isVirtualReg(s) && inClass(s) &&
+            std::find(constrained.begin(), constrained.end(), s) == constrained.end())
+            constrained.push_back(s);
     };
+    ifrules::forEachEarlyClobberSource(instr, addConstrained);
+    interference->forEachForcedPartner(def, addConstrained);
+    auto isConstrained = [&](VReg v) {
+        return std::find(constrained.begin(), constrained.end(), v) != constrained.end();
+    };
+    // The colours n may move to: 16..31, then the low ones the def is refused.
+    std::vector<int> targets;
+    for (uint32_t u = x64::NUM_XMM_REGS; u < k; ++u) targets.push_back(static_cast<int>(u));
+    for (uint32_t u = 0; u < x64::NUM_XMM_REGS; ++u)
+        if (forbidden.contains(static_cast<int>(u))) targets.push_back(static_cast<int>(u));
+    const VRegSet fixedSeat = unreseatableValues(fn);
+    // The coloured values by colour: a chain only ever looks at the holders of its two colours.
+    std::vector<VRegList> byColour(k);
+    for (VReg w : coloured) {
+        const int cw = cs.colorOf(w);
+        if (cw >= 0 && static_cast<uint32_t>(cw) < k) byColour[static_cast<size_t>(cw)].push_back(w);
+    }
     for (VReg n : live) {
         const int c = cs.colorOf(n);
         if (c < 0 || upper.contains(c) || forbidden.contains(c)) continue;
-        if (cs.heldBelow16(n) || cs.mustBeCallee(n)) continue;
-        bool shared = false;
-        for (VReg w : live)
-            if (w != n && cs.colorOf(w) == c) shared = true;
-        if (shared) continue;
-        for (uint32_t u = x64::NUM_XMM_REGS; u < k; ++u) {
-            const int uc = static_cast<int>(u);
+        if (cs.mustBeCallee(n)) continue;
+        for (const int uc : targets) {
             if (cs.forbidOf(n).contains(uc)) continue;
-            // The values holding u that n would meet: each takes c instead. They share u, so they
-            // never meet one another, and c is theirs if no other holder of c meets them.
-            VRegList holders;
-            for (VReg w : coloured)
-                if (w != n && cs.colorOf(w) == uc && interference->interferes(n, w)) holders.push_back(w);
-            VRegList moving = holders;
-            moving.push_back(n);
+            // The Kempe chain of n in colours c and u: n, every value of the other colour that a
+            // member meets (by liveness or a forced edge), and so on. Exchanging c and u across
+            // it keeps every pair apart that was apart, so it is a colouring again, provided each
+            // member may take its new colour and none but n is live here (one holding u would
+            // take c, the def's seat). One level of it (n and the holders of u it meets) was the
+            // whole exchange before: sin_fast's lane loop at v4/256 needed a holder of xmm1 moved
+            // whose new seat xmm10 another value held further along.
+            // A copy of a member's own value sharing its colour where they overlap moves with it:
+            // the spiller counted the two as one seat there (takeLiveValueColour), and left
+            // behind it would hold a second register.
+            VRegList chain{n};
             VReg blocker{};
             const char* refused = nullptr;
-            for (VReg h : holders) {
-                blocker = h;
-                if (isLive(h)) refused = "a holder is live here";
-                else if (cs.forbidOf(h).contains(c) || cs.heldBelow16(h)) refused = "a holder may not take the seat";
-                else if (!colourFreeFor(h, c, moving)) refused = "the seat is not free over a holder's range";
+            auto inChain = [&](VReg w) { return std::find(chain.begin(), chain.end(), w) != chain.end(); };
+            for (size_t q = 0; q < chain.size() && !refused; ++q) {
+                const VReg a = chain[q];
+                const int from = cs.colorOf(a);
+                const int to = from == c ? uc : c;
+                blocker = a;
+                if (isConstrained(a) && from == uc) refused = "a member holding u is live here";
+                else if (cs.forbidOf(a).contains(to)) refused = "a chain member may not take the other colour";
+                else if (cs.mustBeCallee(a)) refused = "a chain member must be callee-saved";
+                else if (fixedSeat.count(a)) refused = "a chain member may not be re-seated (a parameter)";
                 if (refused) break;
+                auto join = [&](VReg w) {
+                    if (w != a && cs.colorOf(w) == to && !inChain(w)) chain.push_back(w);
+                };
+                for (VReg w : byColour[static_cast<size_t>(to)])
+                    if (w != a && !inChain(w) && interference->interferes(a, w)) join(w);
+                interference->forEachForcedPartner(a, join);
+                for (VReg w : byColour[static_cast<size_t>(from)])
+                    if (w != a && !inChain(w) && values.sameValue(a, w) && interference->interferes(a, w))
+                        chain.push_back(w);
+                if (chain.size() > kKempeChainCap) refused = "the chain is longer than the cap";
             }
-            if (!refused && !colourFreeFor(n, uc, moving)) refused = "not free over the value's range (a forced partner)";
+            // The def takes c: no value it may not share a colour with may keep c.
+            if (!refused)
+                for (VReg w : constrained)
+                    if (!inChain(w) && cs.colorOf(w) == c) {
+                        blocker = w;
+                        refused = "a value live here keeps the seat";
+                        break;
+                    }
             if (refused) {
                 CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d -> c%d refused: %s (v%d)\n",
                                 static_cast<int>(def.num()), static_cast<int>(n.num()), c, uc, refused,
                                 static_cast<int>(blocker.num()));
                 continue;
             }
-            CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d -> c%d, %zu holder(s) of c%d -> c%d\n",
-                            static_cast<int>(def.num()), static_cast<int>(n.num()), c, uc, holders.size(), uc, c);
-            for (VReg h : holders) cs.colors[h.num()] = c;
-            cs.colors[n.num()] = uc;
+            CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d -> c%d, a chain of %zu exchanging c%d and c%d\n",
+                            static_cast<int>(def.num()), static_cast<int>(n.num()), c, uc, chain.size(), c, uc);
+            for (VReg a : chain) cs.colors[a.num()] = cs.colorOf(a) == c ? uc : c;
             takenColors.add(uc);
-            if (u + 1 > cs.numColors) cs.numColors = u + 1;
+            if (static_cast<uint32_t>(uc) + 1 > cs.numColors) cs.numColors = static_cast<uint32_t>(uc) + 1;
             return c;
         }
     }
     return -1;
-}
-
-// Whether no value that interferes with v, by liveness or by a forced edge, holds colour c --
-// the values in `moving` aside, which are exchanging colours together.
-bool DomWalkColorRun::colourFreeFor(VReg v, int c, const VRegList& moving) {
-    auto isMoving = [&](VReg w) { return std::find(moving.begin(), moving.end(), w) != moving.end(); };
-    bool forcedTaken = false;
-    interference->forEachForcedPartner(v, [&](VReg p) {
-        if (!isMoving(p) && cs.colorOf(p) == c) forcedTaken = true;
-    });
-    if (forcedTaken) return false;
-    for (VReg w : coloured)
-        if (w != v && !isMoving(w) && cs.colorOf(w) == c && interference->interferes(v, w)) return false;
-    return true;
 }
 
 // PHORM_COLOR_TRACE=<fn-substr> : per-def coloring decision with the
@@ -2952,18 +3078,8 @@ static size_t biasRepairColorsCore(
     const ColorSet callerSaved = cs.callerSaved;
     const bool haveMask = !callerSaved.empty();
 
-    // Params / hidden-ret-ptr / spilled-params are NOT re-seatable: cc_lowering
-    // homes them by `paramVirtRegs`/`hiddenRetPtrVReg` and (for spilled ones)
-    // stores the incoming physreg into `spilledParamSlots` at entry, deferred
-    // outside the IR. Re-coloring such a vreg breaks that store/reload pairing
-    // (verifier: "missing-reload — spilled param ... colour-register never
-    // written"). Protect both endpoints of any move touching one.
-    VRegSet protectedV;
-    if (const Function* fn = cfg.function) {
-        for (VReg p : fn->paramVirtRegs) protectedV.insert(p);
-        if (fn->hiddenRetPtrVReg != NO_REG) protectedV.insert(fn->hiddenRetPtrVReg);
-        for (const auto& kv : fn->spilledParamSlots) protectedV.insert(kv.first);
-    }
+    // Protect both endpoints of any move touching a value not re-seatable (unreseatableValues).
+    const VRegSet protectedV = unreseatableValues(cfg.function);
 
     auto colorOf = [&](VReg v) -> int { return cs.colorOf(v); };
 
@@ -3933,6 +4049,9 @@ void expandPendingToDense(CFG& cfg, AnalysisManager& am, ClassState& cs)
     cs.forbidReason = std::move(cs.pendingForbidReason);
     if (!cs.forbidReason.empty()) cs.forbidReason.resize(nv, 0u);
     cs.pendingForbidReason.clear();
+    cs.relaxedLost = std::move(cs.pendingRelaxedLost);
+    cs.relaxedLost.resize(nv);
+    cs.pendingRelaxedLost.clear();
     cs.preferredColors = std::move(cs.pendingPreferredColors);
     cs.preferredColors.resize(nv, -1);
     cs.pendingPreferredColors.clear();
@@ -4163,16 +4282,19 @@ void ClassColorRun::reseedAcrossCallConstraints()
     // recomputes the same thing and can disagree; without both numbers side
     // by side, "the constraint is stale" and "the two masks differ" are
     // indistinguishable, and they need opposite fixes.
-    if (o.colorTrace_ && cs.file == RegFile::GPR) {
+    if (o.colorTrace_) {
+        const char* file = cs.file == RegFile::GPR ? "gpr" : cs.file == RegFile::XMM ? "xmm" : "mask";
         for (VReg tv : rc.mustCalleeSaved)
-            fprintf(stderr, "[RESEED] %s v%d mustCallee=1 forbid=0x%x\n",
-                    cfg.function ? cfg.function->name.c_str() : "?", static_cast<int>(tv.num()),
+            fprintf(stderr, "[RESEED] %s %s v%d mustCallee=1 forbid=0x%x\n",
+                    cfg.function ? cfg.function->name.c_str() : "?", file, static_cast<int>(tv.num()),
                     colorsOf(rc.forbid, tv).bits);
         for (size_t tv = 0; tv < rc.forbid.size(); ++tv)
             if (!rc.forbid[tv].empty() && !rc.mustCalleeSaved.count(cfg.function->regOf(VRegId{static_cast<uint32_t>(tv)})))
-                fprintf(stderr, "[RESEED] %s v%d mustCallee=0 forbid=0x%x (relaxed)\n",
-                        cfg.function ? cfg.function->name.c_str() : "?", (int)tv,
-                        rc.forbid[tv].bits);
+                fprintf(stderr, "[RESEED] %s %s v%d mustCallee=0 forbid=0x%x (%s)\n",
+                        cfg.function ? cfg.function->name.c_str() : "?", file, (int)tv,
+                        rc.forbid[tv].bits,
+                        tv < rc.forbidReason.size() && (rc.forbidReason[tv] & FORBID_ACROSS_CALL)
+                            ? "relaxed across a call" : "forbidden, not across a call");
     }
     cs.mustBeCalleeSaved = BitVector(cs.numVars);
     for (VReg v : rc.mustCalleeSaved) {
@@ -4184,6 +4306,8 @@ void ClassColorRun::reseedAcrossCallConstraints()
     cs.forbidReason = std::move(rc.forbidReason);   // may be empty: unrecorded
     if (!cs.forbidReason.empty() && cs.forbidReason.size() < cs.numVars)
         cs.forbidReason.resize(cs.numVars, 0u);
+    cs.relaxedLost = std::move(rc.relaxedLost);
+    if (cs.relaxedLost.size() < cs.numVars) cs.relaxedLost.resize(cs.numVars);
     // Both callers reseed between colouring attempts, colours already reset: in a class with no
     // callee-saved colour the crossers are the values saved around calls, so mark the set just
     // rebuilt. Marked from the old set, a value crossing a call only after a spill round's renames
@@ -4926,17 +5050,23 @@ void IntegratedSpillColor::verifyAllocation(CFG& cfg, AnalysisManager& am) {
         // If a program still miscompiles with zero hits here, the lie is in the mask (a
         // callee clobbering more than it published), and the next place to look is the
         // callee's published mask against its own final allocation.
-        std::unordered_map<VReg, PhysRegSet> ipaClobber;
-        if (kIpaClobber) computeAcrossCallClobberMasks(cfg, am, ipaClobber, false, nullptr);
+        // The mask file is never refined (siteClobbers), so its values take the blanket rule.
+        std::unordered_map<VReg, PhysRegSet> ipaClobberGpr, ipaClobberVec;
+        if (kIpaClobber) {
+            computeAcrossCallClobberMasks(cfg, am, RegCls::Gpr, ipaClobberGpr, false, nullptr);
+            computeAcrossCallClobberMasks(cfg, am, RegCls::Vec, ipaClobberVec, false, nullptr);
+        }
         auto check = [&](const VRegSet& lac, const ClassState& cs,
                          const char* clsName) {
             const bool isGpr = (&cs == &gpr_);
+            const bool isVec = (&cs == &xmm_);
             for (VReg v : lac) {
                 int c = cs.colorOf(v);
                 if (c < 0) continue;                              // spilled / uncoloured
                 if (!cs.callerSaved.contains(c)) continue;        // callee-saved: safe
                 if (cs.spillAroundCall.test(v.num())) continue;        // spilled around call: safe
-                if (kIpaClobber && isGpr) {
+                if (kIpaClobber && (isGpr || isVec)) {
+                    const auto& ipaClobber = isGpr ? ipaClobberGpr : ipaClobberVec;
                     auto it = ipaClobber.find(v);
                     // Absent = crosses no refinable site; fall through to the blanket rule
                     // rather than silently treating the value as unconstrained.
@@ -4945,11 +5075,12 @@ void IntegratedSpillColor::verifyAllocation(CFG& cfg, AnalysisManager& am) {
                         // COLOUR: convert, exactly as refineAcrossCallConstraints does when it
                         // builds the forbid from the same source.
                         const bool useRsp = cfg.function && cfg.function->useRspAddressing;
-                        const ColorSet clobColors = x64::gprColorsOf(it->second, useRsp);
-                        compileTrace("[verify-ipa] '%s' v%d colour=%d physmask=0x%04x "
-                                     "colormask=0x%04x %s",
-                                     fname.c_str(), static_cast<int>(v.num()), c,
-                                     it->second.fileMask(RegCls::Gpr), clobColors.bits,
+                        const ColorSet clobColors = isGpr ? x64::gprColorsOf(it->second, useRsp)
+                                                          : x64::vecColorsOf(it->second);
+                        compileTrace("[verify-ipa] '%s' %s v%d colour=%d physmask=0x%08x "
+                                     "colormask=0x%08x %s",
+                                     fname.c_str(), clsName, static_cast<int>(v.num()), c,
+                                     it->second.fileMask(isGpr ? RegCls::Gpr : RegCls::Vec), clobColors.bits,
                                      clobColors.contains(c) ? "VIOLATION" : "relaxed-ok");
                         if (!clobColors.contains(c)) continue;
                     }
@@ -5565,15 +5696,25 @@ struct RegisterValueFlow {
 // staged mask cannot catch it, whereas recomputing from the IR can.
 // For every coloured vreg, its colour must not be in its recomputed forbid mask; a
 // violation means the value sits on a register a clobber/constraint site destroys -> a
-// miscompile. Throws loudly. No-op when constraintRecompute_ is unset.
+// miscompile. Throws loudly. No-op when constraintRecompute_ is unset. A value saved around
+// its calls (spillAroundCall) may sit on the colours only the across-call refinement forbids
+// it (relaxedCrosserFallback): the save keeps it, as for a must-callee value in a volatile.
 void IntegratedSpillColor::checkForbiddenColors(CFG& cfg, AnalysisManager& am) const {
     if (!constraintRecompute_) return;
     auto check = [&](const ClassState& cs, const char* clsName) {
-        const VRegToColors forbid = constraintRecompute_(cfg, am, cs.file).forbid;
+        const AcrossCallConstraints rc = constraintRecompute_(cfg, am, cs.file);
+        const VRegToColors& forbid = rc.forbid;
         for (size_t v = 0; v < cs.colors.size(); ++v) {
             int c = cs.colors[v];
             if (c < 0) continue;
-            const ColorSet f = v < forbid.size() ? forbid[v] : ColorSet{};
+            ColorSet f = v < forbid.size() ? forbid[v] : ColorSet{};
+            if (v < cs.spillAroundCall.size() && cs.spillAroundCall.test(v) && v < rc.relaxedLost.size()) {
+                if (f.contains(c) && rc.relaxedLost[v].contains(c))
+                    CFG_DEBUG_PRINT("IntegratedAlloc", "%s: forbid check: %s v%zu in c%d, forbidden by the "
+                                    "across-call refinement alone, saved around its calls: accepted\n",
+                                    cfg.function ? cfg.function->name.c_str() : "?", clsName, v, c);
+                f -= rc.relaxedLost[v];
+            }
             if (f.contains(c)) {
                 char buf[64];
                 std::snprintf(buf, sizeof(buf), "0x%x", f.bits);

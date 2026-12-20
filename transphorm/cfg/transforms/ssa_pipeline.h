@@ -84,14 +84,22 @@ void computeLiveAcrossCall(CFG& cfg, AnalysisManager& am,
 //
 // `crossesCall`, when given, takes the values live across a CALL among those sites: the rest
 // cross only an instruction's own implicit writes (a shift's RCX, a divide's RAX and RDX).
-void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am,
+//
+// Per register file: the values of `file` and that file's sites (siteClobbers). A vector wider
+// than an xmm is left out: no register keeps its upper half across an ABI call, so
+// emitSpillAroundCall brackets it whatever the callee writes.
+void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
                                    std::unordered_map<VReg, PhysRegSet>& clobberOf,
                                    bool hardSitesOnly, VRegSet* crossesCall);
 struct Function;
-// The GPRs one instruction clobbers, as computeAcrossCallClobberMasks reads each site: a
-// partial clobber's implicit defs, a call's refined callee mask (+ its argument marshal)
-// under PHORM_IPA_CLOBBER, else the caller-saved set; empty for none.
-PhysRegSet siteGprClobbers(const Function* fn, const Instruction& in, AnalysisManager& am);
+// The registers of `file` one instruction clobbers, as computeAcrossCallClobberMasks reads each
+// site; empty for none. GPRs: a partial clobber's implicit defs. Vectors: none but a site
+// clobbering every caller-saved vector (clobbersCallerSavedVectors). Either file at a call: its
+// refined callee mask plus the argument marshal's registers of that file under
+// PHORM_IPA_CLOBBER, else the caller-saved set. Masks: the caller-saved set at a site
+// clobbering the mask file, never refined (the colourer has no mask forbid to hold a narrower
+// answer, and BeladySpill must count what the colourer enforces).
+PhysRegSet siteClobbers(const Function* fn, const Instruction& in, AnalysisManager& am, RegCls file);
 
 // Each #asm block's input marshal group made contiguous before the block: any other instruction
 // inside it (a reload or a remat put before a member copy) moved, in order, above its first copy.

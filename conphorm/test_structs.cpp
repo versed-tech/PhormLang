@@ -13,6 +13,7 @@
 
 #include <transphorm/ast.h>   // Program
 #include <transphorm/op_registry.h>
+#include <transphorm/phorm_flags.h>    // snapshotCodegenFlags: the frame model under test
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/sysv_abi.h>      // sysv::classify / argInRegisterPair / isAggregate
 
@@ -511,5 +512,37 @@ TEST_CASE("Structs - a by-value argument is copied once, parameter to outgoing a
     INFO(body);
     REQUIRE(!body.empty());
     CHECK(countOf(body, "mov qword [") == 18);
+#endif
+}
+
+// The temporaries a by-value argument was staged from leave nothing behind once the outgoing
+// copies read the parameter directly: no address of them is computed (a stack-placed argument's
+// pointer is dropped before colouring, whatever the argument count) and the locals area ends at
+// the deepest byte still reached, so fwd's frame is its outgoing area alone, 72 bytes and the
+// alignment pad: `sub rsp, 88` without a frame pointer, `sub rsp, 80` after `push rbp` with one.
+// Without a frame pointer det3, a leaf reading its arguments from the caller's area, keeps no
+// frame either: the elision rebases those reads instead of refusing. (With one, the parameter
+// and outgoing-area addresses stay LEAs: LeaBaseFold folds RSP-based ones; those are not a
+// temporary's, which would be RBP-negative.)
+TEST_CASE("Structs - a by-value argument's temporaries leave no frame behind", "[structs][codegen]") {
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    if (g_testOptLevel != OptLevel::O2) return;   // CopyForward runs at -O2
+    const bool frameless = snapshotCodegenFlags(static_cast<int>(g_testOptLevel)).omitFp;
+    const std::string leaf = functionAsm(dump, "det3@");
+    INFO(leaf);
+    REQUIRE(!leaf.empty());
+    if (frameless) CHECK(countOf(leaf, "rsp, ") == 0);
+#ifndef _WIN32
+    const std::string body = functionAsm(dump, "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "[rbp + -") == 0);
+    CHECK(countOf(body, "[rbp - ") == 0);
+    if (frameless) {
+        CHECK(countOf(body, "lea ") == 0);
+        CHECK(countOf(body, "sub rsp, 88") == 1);
+    } else {
+        CHECK(countOf(body, "sub rsp, 80") == 1);
+    }
 #endif
 }

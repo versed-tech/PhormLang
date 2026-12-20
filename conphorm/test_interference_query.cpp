@@ -14,6 +14,7 @@
 // Any mismatch is a bug in the Boissinot adapter (or in the explicit
 // graph -- the test surfaces either).
 
+#include <platphorm/flag_registry.h>
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/analyses/interference_graph.h>
@@ -21,10 +22,13 @@
 #include <transphorm/cfg/analyses/ssa_liveness.h>
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/transforms/cssa_isolate.h>
+#include <transphorm/ir_instruction.h>   // Instruction, FLAG_PARALLEL_COPY
 
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 
@@ -160,6 +164,55 @@ TEST_CASE("InterferenceQuery : equivalence with float ops (XMM)",
             return int(c);
         }
     )", true);
+}
+
+
+// CssaIsolate's block-end isolation copies are one FLAG_PARALLEL_COPY run. Inside a run liveness
+// keeps the pre-run set, so the query places every member after the whole run, as the dom-walk
+// does (ifrules::defInterferePoint). At i + 1 the query disagreed with the graph both ways here:
+// two back-edge destinations read as apart though both are live after the run (so the low-bank
+// exchange's Kempe chain could give them one colour), and the entry run's sources read as meeting
+// the destinations copied before them. The isolation is maximal (cssa-min-isolate=0), so each phi
+// input of the loop gets a copy and each edge carries a run of three or more.
+TEST_CASE("InterferenceQuery : a parallel copy's destinations interfere after CssaIsolate",
+          "[ssa][interference][query]") {
+    FlagOverride maximal("cssa-min-isolate", "0");
+    Runtime rt;
+    auto cfg = buildSsaCfg(rt, R"(
+        function main(int argc, char** argv) -> int {
+            double a = double(argc);
+            double b = a + 1.0;
+            double c = a + 2.0;
+            double s = 0.0;
+            for 0..argc + 8 : i {
+                const double t = a;
+                a = b;
+                b = c;
+                c = t;
+                s = s + a * c;
+            }
+            return int(s + a - b);
+        }
+    )");
+    REQUIRE(cfg);
+    AnalysisManager am(rt.callables);
+    CssaIsolate cssa;
+    cssa.run(*cfg, am);
+    size_t longestRun = 0;
+    for (const auto& blk : cfg->blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        size_t run = 0;
+        for (const Instruction& in : blk->irBlock->instructions) {
+            run = in.hasFlag(FLAG_PARALLEL_COPY) ? run + 1 : 0;
+            longestRun = std::max(longestRun, run);
+        }
+    }
+    INFO("isolation copies inserted: " << cssa.numCopiesInserted());
+    REQUIRE(longestRun >= 3);
+    AnalysisManager after(rt.callables);
+    auto xmmG = InterferenceGraph::build(*cfg, after, RegFile::XMM);
+    auto xmmQ = InterferenceQuery::build(*cfg, after, RegFile::XMM);
+    CHECK(compareAnalyses(xmmG, xmmQ, "XMM") == "");
 }
 
 

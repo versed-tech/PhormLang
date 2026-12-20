@@ -120,6 +120,11 @@ struct ClassState {
     BitVector mustBeCalleeSaved;  // size numVars; bit set = constrained
     VRegToColors forbiddenColors; // size numVars; empty = no forbid
     VRegToU32 forbidReason;       // parallel ForbidReason bits; empty = unrecorded
+    // The colours the across-call refinement alone forbids each value (refineAcrossCallConstraints):
+    // those of its crossed calls' writes no other rule refuses it. A value that finds no other
+    // seat may take one of them, saved around the calls that write it, as a must-callee value
+    // takes a caller-saved one (relaxedCrosserFallback). Empty = none.
+    VRegToColors relaxedLost;
     VRegToInt preferredColors;    // size numVars; -1 = no preferred
     BitVector spillAroundCall;    // size numVars; bit set = needs SPILL/RELOAD around CALLs
 
@@ -129,6 +134,7 @@ struct ClassState {
     VRegSet   pendingMustBeCalleeSaved;
     VRegToColors pendingForbiddenColors;
     VRegToU32 pendingForbidReason;   // parallel provenance for the above
+    VRegToColors pendingRelaxedLost;
     VRegToInt pendingPreferredColors;
 
     // Dense accessors. Out-of-range v returns the "absent" sentinel for
@@ -139,6 +145,7 @@ struct ClassState {
         return vi < colors.size() ? colors[vi] : -1;
     }
     ColorSet forbidOf(VReg v) const { return colorsOf(forbiddenColors, v); }
+    ColorSet relaxedLostOf(VReg v) const { return colorsOf(relaxedLost, v); }
     int      preferredColorOf(VReg v) const {
         size_t vi = v.num();
         return vi < preferredColors.size() ? preferredColors[vi] : -1;
@@ -171,6 +178,7 @@ struct AcrossCallConstraints {
     VRegToColors forbid;         // per-value forbidden colours
     VRegToU32 forbidReason;      // parallel ForbidReason bits; empty = unrecorded
     VRegSet   mustCalleeSaved;   // values still under the blanket rule
+    VRegToColors relaxedLost;    // per-value colours only the across-call refinement forbids
 };
 
 // Remove every RELOAD whose result nothing reads (phi arguments count as reads),
@@ -252,6 +260,8 @@ public:
     void setForbidReasonGpr(VRegToU32 m) { gpr_.pendingForbidReason = std::move(m); }
     void setForbidReasonXmm(VRegToU32 m) { xmm_.pendingForbidReason = std::move(m); }
     void setForbiddenColorsXmm(VRegToColors m) { xmm_.pendingForbiddenColors = std::move(m); }
+    void setRelaxedLostGpr(VRegToColors m) { gpr_.pendingRelaxedLost = std::move(m); }
+    void setRelaxedLostXmm(VRegToColors m) { xmm_.pendingRelaxedLost = std::move(m); }
     void setPreferredColorsGpr(VRegToInt m) { gpr_.pendingPreferredColors = std::move(m); }
     void setPreferredColorsXmm(VRegToInt m) { xmm_.pendingPreferredColors = std::move(m); }
 

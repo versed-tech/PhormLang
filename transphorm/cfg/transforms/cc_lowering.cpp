@@ -581,6 +581,16 @@ size_t classifyCallArgs(const Instruction& call, TypeRegistry& types,
     return nClassify;
 }
 
+bool callHasStackArg(const Instruction& call, TypeRegistry& types) {
+    if (!isCallOp(call.op) || call.callArgs.size() > 64 || call.callArgTypes.size() > 64) return false;
+    x64::AbiArgClass cls[64]{};
+    x64::AbiArgPlacement loc[64]{};
+    const size_t n = classifyCallArgs(call, types, cls, loc);
+    for (size_t i = 0; i < n; ++i)
+        if (loc[i].reg < 0) return true;
+    return false;
+}
+
 uint64_t stackStagedArgMask(const Instruction& call, TypeRegistry& types) {
 #ifdef _WIN32
     (void)call; (void)types;
