@@ -7964,6 +7964,21 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
     if (deduced) {
         declare(decl.globalVarDecl.name, globalUseType(type, decl.globalVarDecl.isConst));
     }
+
+    // A const integer global the parser could not fold, as its initializer reads the length of
+    // an auto table typed only here (`const size_t BUY_INS = len(BUY_IN_EDGES) + 1`), folds
+    // now, and is recorded as the parser records the others: the module's interface carries its
+    // value, so an importer's `double<BUY_INS>` folds too.
+    if (decl.globalVarDecl.isConst && decl.globalVarDecl.init && type && types.isIntegral(type->unwrap())) {
+        auto& named = ctx.namedConstants[ctx.compileUnit];
+        if (!named.count(decl.globalVarDecl.name)) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            const auto mark = diag.mark();
+            const auto [ok, value] = foldComptimeConstant(*decl.globalVarDecl.init, noBindings);
+            diag.rewind(mark);
+            if (ok) named[decl.globalVarDecl.name] = CompileContext::NamedConstant{value, type->unwrap()};
+        }
+    }
 }
 
 void TypeChecker::checkStructDecl(const Node& sd) {

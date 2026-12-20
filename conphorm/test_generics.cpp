@@ -811,6 +811,30 @@ TEST_CASE("an imported named constant is a value template argument", "[generics]
     }
 }
 
+// A constant made of the length of the module's auto table (`len(EDGES) + 1`): the parser cannot
+// fold it (the table is typed only by the checker), so its value reached no interface, and the
+// importer's `double<BUY_INS>` was "not a compile-time constant".
+TEST_CASE("an imported constant of an auto table's length sizes a buffer", "[generics][comptime][module]") {
+    const std::string modPath = (testTempDir() / "auto_len_const_mod.pmod").string();
+    REQUIRE(compileModuleFromSource(R"(
+        const auto EDGES = [30.0, 50.0, 90.0, 110.0];
+        export const size_t BUY_INS = len(EDGES) + 1;
+    )", "auto_len_const_mod", modPath, g_testOptLevel));
+    Runtime rt;
+    rt.addModuleSearchPath(testTempDir());
+    auto result = rt.run(R"(
+        import auto_len_const_mod;
+        struct Seating { double<BUY_INS> share; }
+        function main() -> int {
+            Seating s;
+            i64<BUY_INS * 2> both;
+            return int(len(s.share)) - 5 + int(len(both)) - 10;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
+}
+
 // A generic struct's CONVERTING constructor has a type parameter of its own: U comes from the
 // argument, never from `Box<double>`. Specializing the struct's constructors from each
 // `Box<...>`'s own type arguments alone would leave this one with `$1` and its body failing to
