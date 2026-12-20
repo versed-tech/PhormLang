@@ -5191,6 +5191,20 @@ void TypeChecker::registerDeclarations(Node& stmt) {
 // registerDeclarations: a FUNCTION_DECL -- duplicate check, then a generic template, an operator
 // or an ordinary function.
 void TypeChecker::registerFunctionDecl(Node& stmt) {
+    // A buffer length written as an expression in a non-generic signature (`const
+    // i64<len(TABLE)> x`) folds here, in declaration order as a struct field's does: left
+    // unfolded, the parameter matched no argument ("expected 'i64<expr:...>'"). A generic's
+    // folds when it is specialized.
+    if (stmt.functionDecl.typeParams.empty() && stmt.functionDecl.valueParams.empty() && stmt.functionDecl.type) {
+        TypeInfo::Signature folded;
+        bool changed = false;
+        for (const auto& t : stmt.functionDecl.type->fields.types) {
+            folded.push_back(foldSignatureBufferSizes(t));
+            changed = changed || folded.back() != t;
+        }
+        if (changed) stmt.functionDecl.type = types.registerFunctionPointer(std::move(folded));
+    }
+
     // Build signature in CallableInfo format: [returnType, param1, param2, ...]
     // For no-param functions: [returnType, void] (parser uses void as sentinel)
     TypeInfo::Signature sig;
@@ -16607,6 +16621,26 @@ bool TypeChecker::resolveDeferredBufferSize(
                "parameter in scope or a const global of integer type, and len() of "
                "a const buffer global declared above it.", loc, "");
     return false;
+}
+
+TypeInfo::ConstPointer TypeChecker::foldSignatureBufferSizes(TypeInfo::ConstPointer type) {
+    if (!type) return type;
+    if (type->kind == TypeInfo::Kind::CONST_) {
+        const auto base = foldSignatureBufferSizes(type->base);
+        return base == type->base ? type : types.registerConst(base);
+    }
+    if (type->kind == TypeInfo::Kind::POINTER) {
+        const auto base = foldSignatureBufferSizes(type->base);
+        return base == type->base ? type : types.registerPointer(base);
+    }
+    if (type->kind == TypeInfo::Kind::RVALUEREF) {
+        const auto base = foldSignatureBufferSizes(type->base);
+        return base == type->base ? type : types.registerRvalueRef(base);
+    }
+    if (!type->isBuffer() || !type->bufferSizeExpr) return type;
+    const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+    const auto [ok, val] = foldComptimeConstant(*type->bufferSizeExpr, noBindings);
+    return ok ? types.registerBuffer(foldSignatureBufferSizes(type->base), static_cast<size_t>(val)) : type;
 }
 
 CallableInfo* TypeChecker::findConvertingCtor(TypeInfo::ConstPointer targetType,

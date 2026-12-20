@@ -1317,6 +1317,27 @@ TEST_CASE("Const - a struct field sized by len() of a const auto table of enum v
     REQUIRE(*result == 0);
 }
 
+// A function's parameter and return types sized by len() of a table: never folded (only
+// declarations were), the parameter was `i64<expr:...>` and matched no argument.
+TEST_CASE("Const - a signature sized by len() of a table", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Goal : u8 { vpip, pfr, wtsd }
+        const auto GOALS = [Goal::vpip, Goal::pfr, Goal::wtsd];
+        const int<2> PAIR = [1, 2];
+        function sum(const i64<len(GOALS)> x) -> i64 { return x[0] + x[1] + x[2]; }
+        function bump(i64<len(GOALS)>* x) -> void { (*x)[2] += 10; }
+        function pair() -> i64<len(PAIR)> { i64<len(PAIR)> p = [3, 4]; return p; }
+        function main() -> int {
+            i64<len(GOALS)> v = [1, 2, 3];
+            bump(&v);
+            const i64<len(PAIR)> p = pair();
+            return int(sum(v)) - 16 + int(p[0] + p[1]) - 7;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
 // And of variants with literal payloads.
 TEST_CASE("Const - a struct field sized by len() of a const auto table of payload variants", "[const][exec]") {
     auto result = Runtime().run(R"(

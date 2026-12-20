@@ -1747,6 +1747,11 @@ public:
         ISymbol declName,
         const SourceLocation& loc);
 
+    // `type` with every buffer length written as an expression (`i64<len(TABLE)>`) folded,
+    // through const, pointers and `&&`: a non-generic function's parameter and return
+    // types, which no declaration's check reaches. One that does not fold stays as it is.
+    TypeInfo::ConstPointer foldSignatureBufferSizes(TypeInfo::ConstPointer type);
+
     // NTTP value-param bindings channel: value-param index -> bound
     // integral value. Transient per generic candidate in
     // trySpecializeGeneric (cleared per candidate); written by
