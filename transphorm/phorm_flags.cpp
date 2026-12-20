@@ -24,6 +24,10 @@ Flag kInlineCopyScalarMax{"inline-copy-scalar-max", FlagTier::Internal, CacheImp
                           32,   "max bytes for the scalar (GPR mov-pair) copy tier; above -> VEX.128"};
 Flag kInlineCopyVec128Max{"inline-copy-vec128-max", FlagTier::Internal, CacheImpact::ModuleOutput,
                           256,  "max bytes for the inline VEX.128 copy tier; above -> memcpy call (default)"};
+// The VEX.128 copy and fill tiers write 16-byte chunks then an 8 and a 4, no byte twice
+// (vec128Pieces); off, the final 16-byte chunk overlaps at n - 16 as before 2026-12-20.
+Flag kVec128NoOverlap{"vec128-no-overlap", FlagTier::Internal, CacheImpact::ModuleOutput,
+                      true, "VEX.128 copy/fill: 16-byte chunks then 8 and 4 bytes, no overlapping final chunk"};
 // Opt-in reference tiers. Their max defaults EQUAL vec128-max so the Ymm/Rep
 // bands are empty and large copies take the memcpy call. Raise above vec128-max
 // (and, for rep, above ymm-max) to route large copies through the aligned YMM
@@ -38,9 +42,9 @@ Flag kInlineCopyRepMax   {"inline-copy-rep-max",    FlagTier::Internal, CacheImp
 // emitInlineCopy (which emits MEM_COPY for the inline tiers and a plain memcpy
 // call for Memcpy) and lower_mem_copy (the MEM_COPY expansion). Reads the flags
 // once each (cached statics ; fixed per process). The `< 16` / `< 32` floors
-// keep the vector tiers' OVERLAPPING final chunk (at offset n - width) from
-// underflowing if a sweep lowers a boundary below the tier's chunk width
-// (VEX.128 needs n>=16, VEX.256 needs n>=32). Ymm/Rep are skipped when their max
+// keep a vector tier from being chosen below its chunk width if a sweep lowers a
+// boundary (VEX.128 needs n>=16; VEX.256, whose final chunk overlaps at offset
+// n - 32, needs n>=32). Ymm/Rep are skipped when their max
 // <= the previous tier's max (the default), so the ladder collapses to
 // scalar -> VEX.128 -> memcpy.
 CopyTier classifyCopyTier(size_t bytes) {
@@ -49,7 +53,11 @@ CopyTier classifyCopyTier(size_t bytes) {
     static const size_t ymmMax    = static_cast<size_t>(kInlineCopyYmmMax.asInt());
     static const size_t repMax    = static_cast<size_t>(kInlineCopyRepMax.asInt());
     if (bytes <= scalarMax || bytes < 16) return CopyTier::Scalar;
-    if (bytes <= vec128Max || bytes < 32) return CopyTier::Vec128;
+    // VEX.128 writes 16-byte chunks then an 8 and a 4 (vec128Pieces): a size that leaves
+    // 1-3 bytes has no XMM move to finish it without overlapping, and goes to the GPR tier.
+    static const bool noOverlap = kVec128NoOverlap.asBool();
+    if (bytes <= vec128Max || bytes < 32)
+        return bytes % 4 == 0 || !noOverlap ? CopyTier::Vec128 : CopyTier::Scalar;
     if (bytes <= ymmMax)                  return CopyTier::Ymm;   // empty by default
     if (bytes <= repMax)                  return CopyTier::Rep;   // empty by default
     return CopyTier::Memcpy;
@@ -84,16 +92,20 @@ Flag kInlineZeroYmmMax   {"inline-zero-ymm-max",    FlagTier::Internal, CacheImp
 
 // Classify an N-byte zero-fill into its lowering tier. Single source of truth
 // for emitInlineZero (scratch reg class in rd) and lower_mem_zero (expansion).
-// The `< 16` / `< 32` floors keep the vector tiers' OVERLAPPING final chunk (at
-// n - width) from underflowing if a sweep lowers a boundary below the chunk
-// width. Ymm is skipped when its max <= vec128-max (the default), collapsing the
-// ladder to scalar -> VEX.128 -> memset.
+// The `< 16` / `< 32` floors keep a vector tier from being chosen below its chunk
+// width if a sweep lowers a boundary (VEX.256's final chunk overlaps at n - 32).
+// Ymm is skipped when its max <= vec128-max (the default), collapsing the ladder
+// to scalar -> VEX.128 -> memset.
 ZeroTier classifyZeroTier(size_t bytes) {
     static const size_t scalarMax = static_cast<size_t>(kInlineZeroScalarMax.asInt());
     static const size_t vec128Max = static_cast<size_t>(kInlineZeroVec128Max.asInt());
     static const size_t ymmMax    = static_cast<size_t>(kInlineZeroYmmMax.asInt());
     if (bytes <= scalarMax || bytes < 16) return ZeroTier::Scalar;
-    if (bytes <= vec128Max || bytes < 32) return ZeroTier::Vec128;
+    // As classifyCopyTier: the VEX.128 tier stores without overlap, so 1-3 leftover bytes
+    // send the fill to the GPR tier.
+    static const bool noOverlap = kVec128NoOverlap.asBool();
+    if (bytes <= vec128Max || bytes < 32)
+        return bytes % 4 == 0 || !noOverlap ? ZeroTier::Vec128 : ZeroTier::Scalar;
     if (bytes <= ymmMax)                  return ZeroTier::Ymm;   // empty by default
     return ZeroTier::Memzero;
 }

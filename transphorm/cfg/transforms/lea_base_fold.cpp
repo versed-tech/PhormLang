@@ -3,6 +3,8 @@
 #include <inphorm/vreg.h>        // hwIndex, physGpr
 #include <inphorm/x64_regs.h>    // isPhysicalIndex, gprName, RSP
 
+#include <platphorm/flag_registry.h>   // lea-fold-vex-moves
+
 #include <transphorm/basic_block.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -18,6 +20,20 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+Flag kLeaFoldVexMoves{"lea-fold-vex-moves", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "LeaBaseFold folds a lea'd base into the VEX loads and stores of a copy, as into the legacy ones"};
+
+// The VEX moves foldInto takes beside the legacy ones (lea-fold-vex-moves).
+static bool isVexMove(Op op) {
+    switch (op) {
+        case Op::VMOVSD_RM: case Op::VMOVSS_RM: case Op::VMOVDQU_RM: case Op::VMOVUPD_RM: case Op::VMOVUPS_RM:
+        case Op::VMOVSD_MR: case Op::VMOVSS_MR: case Op::VMOVDQU_MR: case Op::VMOVUPD_MR: case Op::VMOVUPS_MR:
+            return true;
+        default:
+            return false;
+    }
+}
 
 bool returnsInGprs(const Function& fn, const TypeRegistry& types) {
     const TypeInfo::ConstPointer rt = TypeRegistry::withoutConst(fn.returnType);
@@ -40,14 +56,16 @@ bool returnsInGprs(const Function& fn, const TypeRegistry& types) {
 // the walk cannot account for -- another read of P, an ASM_BLOCK, a write to the
 // lea's base, the block's end with P still live -- refuses the fold.
 size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
-    // Frame-mode gate: only frameless functions (useRspAddressing). Their stack
-    // slots are RSP-relative, which the uninit-slot verifier does NOT track, so
-    // folding a slot-base lea is invisible to it. A FRAMED function addresses
-    // slots off RBP, whose validity the verifier infers from the lea's
-    // address-escape (AddrTaken); folding the lea away loses that signal and
-    // yields false "uninit slot read" positives (umap arrays). frameless is the
-    // -O2 default, so this still covers the hot path (incl. the sha1 target).
-    if (!fn.useRspAddressing) return 0;
+    // Which bases fold. RSP always: the uninit-slot verifier tracks only RBP slots.
+    // In a FRAMED function, RBP too, but only where every folded address lands at a
+    // non-negative displacement: the caller's area (incoming stack arguments), which
+    // the verifier seeds as written on entry. A local below RBP stays behind its lea,
+    // because the verifier infers the local's validity from that lea's address-escape
+    // (AddrTaken), and folding it away gave false "uninit slot read" reports (umap
+    // arrays). Without the RBP case a framed callee holds each stack argument's address
+    // in a volatile register, and IPA-RA hands its callers that clobber.
+    const bool framed = !fn.useRspAddressing;
+    const VReg RSP = physGpr(x64::RSP), RBP = physGpr(x64::RBP);
     size_t folded = 0;
     // P is a GPR (a lea dest is always an address in a GPR). Post-RA the VReg
     // index space is SHARED between GPR and XMM, so the dead-check MUST be
@@ -81,11 +99,23 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
         //   load    MOV_RM/MOVSD_RM/MOVSS_RM    : dst=rd (a def)
         //   store   MOV_MR/MOVSD_MR/MOVSS_MR    : val=rs1
         //   ld-op   ADD_RM..XOR_RM / *SD_RM_MEM : other=rs1
+        // The VEX moves are the same layout (ir_operand_shape's XMM load and store groups).
+        // Without them every VEX.128 copy kept its lea'd base: a 24-byte argument copied as
+        // 16 + 8 went `lea rax,[rsp]; vmovdqu [rax],xmm0` where gcc writes `movups
+        // %xmm0,(%rsp)`, and the callee's loads, through a lea'd base too, no longer matched
+        // the stores by rsp and displacement (vec3_forward 550 us against 465 with qword
+        // copies, which this fold did reach; the stalls were loads waiting, none blocked).
+        static const bool foldVex = kLeaFoldVexMoves.asBool();
+        if (!foldVex && isVexMove(m.op)) return false;
         VReg other = NO_REG;
         switch (m.op) {
             case Op::MOV_RM: case Op::MOVX_RM: case Op::MOVSD_RM: case Op::MOVSS_RM:
+            case Op::VMOVSD_RM: case Op::VMOVSS_RM: case Op::VMOVDQU_RM:
+            case Op::VMOVUPD_RM: case Op::VMOVUPS_RM:
                 break;
             case Op::MOV_MR: case Op::MOVSD_MR: case Op::MOVSS_MR:
+            case Op::VMOVSD_MR: case Op::VMOVSS_MR: case Op::VMOVDQU_MR:
+            case Op::VMOVUPD_MR: case Op::VMOVUPS_MR:
             case Op::BT_MR:  // store-shaped : bit-index reg=rs1
                 other = m.rs1; break;
             case Op::ADD_RM: case Op::SUB_RM: case Op::AND_RM:
@@ -130,9 +160,12 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
             const VReg P = lea.rd, B = la->base;
             if (P == NO_REG || !x64::isPhysicalIndex(P)) continue;
             if (B == NO_REG || B == P) continue;
-            // Frameless frame base = RSP (the function is useRspAddressing per the
-            // gate above). Fold only RSP-base leas -- the function's stack slots.
-            if (B != physGpr(x64::RSP)) continue;
+            // The function's stack slots: RSP-based, or in a framed function RBP-based
+            // (the bases rule above). A framed function's own `lea rbp,[rsp+C]` sets the
+            // frame pointer and is never an address to fold.
+            const bool rbpBase = framed && B == RBP;
+            if (B != RSP && !rbpBase) continue;
+            if (framed && P == RBP) continue;
             // Walk to P's death, collecting its uses. `dead` stays false when the walk
             // meets something it cannot account for, or the block ends with P live.
             uses.clear();
@@ -193,25 +226,37 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
             }
             if (dead && waitsForLowering) {
                 lea.setFlag(FLAG_FOLD_AFTER_LOWERING);
-                CFG_DEBUG_PRINT("LeaBaseFold", "%s: lea %s,[rsp%+d] waits for MEM_COPY / MEM_ZERO lowering\n",
-                    fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))), (int)la->disp);
+                CFG_DEBUG_PRINT("LeaBaseFold", "%s: lea %s,[%s%+d] waits for MEM_COPY / MEM_ZERO lowering\n",
+                    fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))),
+                    x64::gprName(static_cast<int8_t>(hwIndex(B))), (int)la->disp);
                 continue;
             }
             if (!dead || uses.empty()) {
-                CFG_DEBUG_PRINT("LeaBaseFold", "%s: kept lea %s,[rsp%+d] (%zu uses): %s at %zu (%s)\n",
-                    fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))), (int)la->disp,
+                CFG_DEBUG_PRINT("LeaBaseFold", "%s: kept lea %s,[%s%+d] (%zu uses): %s at %zu (%s)\n",
+                    fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))),
+                    x64::gprName(static_cast<int8_t>(hwIndex(B))), (int)la->disp,
                     uses.size(), dead ? "no use" : stop, stopAt,
                     stopAt < instrs.size() ? renderInstr(instrs[stopAt]).c_str() : "-");
                 continue;
+            }
+            if (rbpBase) {
+                bool local = false;
+                for (const auto& [k, rebased] : uses) local = local || rebased.disp < 0;
+                if (local) {
+                    CFG_DEBUG_PRINT("LeaBaseFold", "%s: kept lea %s,[rbp%+d]: it addresses a local, "
+                        "whose validity the uninit-slot verifier reads from this lea\n",
+                        fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))), (int)la->disp);
+                    continue;
+                }
             }
             for (const auto& [k, rebased] : uses) setMemOperand(instrs[k], rebased);
             lea = Instr::nop();
             ++folded;
             // `la` points into `leaAddr`, a copy, so it still names the lea's
             // displacement now that the lea itself is a NOP.
-            CFG_DEBUG_PRINT("LeaBaseFold", "%s: dropped lea %s,[rsp%+d] into %zu mem ops\n",
-                fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))), (int)la->disp,
-                uses.size());
+            CFG_DEBUG_PRINT("LeaBaseFold", "%s: dropped lea %s,[%s%+d] into %zu mem ops\n",
+                fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))),
+                x64::gprName(static_cast<int8_t>(hwIndex(B))), (int)la->disp, uses.size());
         }
     }
     return folded;

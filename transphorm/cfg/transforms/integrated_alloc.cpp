@@ -387,6 +387,12 @@ static int pickBiasColor(VReg v,
 Flag kSetccOffCompare{"setcc-off-compare", FlagTier::Internal, CacheImpact::ModuleOutput, true,
     "colour a setcc's result off the registers its compare reads, when another is free"};
 
+// prefer-callee-crossers takes a callee-saved seat the function does not save yet only in a
+// loop, where the save is paid once and the freed volatile serves every trip; outside one it
+// would add a save and a restore per call while a volatile the crossed calls keep is free.
+Flag kPreferCalleeFreshInLoops{"prefer-callee-fresh-in-loops", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "a relaxed call-crosser prefers a callee-saved register the function does not save yet only inside a loop"};
+
 // Bias repair may EVICT for a copy (register_preferences.md, the committed "affinity hints with
 // eviction"; regalloc_review_2026_11.md Q2): when a value's copy partner holds a colour that one
 // interfering value blocks, move that blocker to another free colour and take the partner's,
@@ -1001,16 +1007,19 @@ struct DomWalkColorRun {
     // outside it would cost the function a push and a pop to take.
     ColorSet takenColors{};
 
+    // Outside a loop, the callee-saved colours nothing has taken yet: one costs the function a
+    // save and a restore on every call, paid back only by work that runs once a call. In a loop
+    // (the save once, the work every trip) or without clobber masks, none.
+    ColorSet freshCalleeSavedOutsideLoop() const {
+        return haveMask && !LoopAnalysis::isInLoop(blk) ? palette - callerSaved - takenColors : ColorSet{};
+    }
+
     int pick(ColorSet taken) {
         if (!flagSources.empty()) {
-            // Off the compare's registers. Outside a loop, not onto a callee-saved one nothing
-            // has used yet: that trades one MOVZX for a save and a restore on every call. In
-            // a loop the MOVZX runs every trip and the save once.
-            const ColorSet fresh = haveMask && !LoopAnalysis::isInLoop(blk)
-                                       ? palette - callerSaved - takenColors
-                                       : ColorSet{};
+            // Off the compare's registers, and not onto a fresh callee-saved one outside a
+            // loop: that trades one MOVZX for a save and a restore on every call.
             const int c = pickColor(def, preferred, biasPartners, cs, k,
-                                    taken | flagSources | fresh, ColorSet{}, nullptr,
+                                    taken | flagSources | freshCalleeSavedOutsideLoop(), ColorSet{}, nullptr,
                                     isc.colorTrace_, pickVia);
             if (c >= 0) return c;
         }
@@ -1565,8 +1574,20 @@ bool DomWalkColorRun::chooseColor(const Instruction& instr, int& picked) {
         }
         CFG_DEBUG_PRINT("IntegratedAlloc", "  scarcity v%d took c%d: %s\n", static_cast<int>(def.num()), picked, tier);
     } else if (preferCalleeSoft) {
-        picked = pick(used | callerSaved);
-        if (picked < 0) picked = pick(used);   // volatile is still legal
+        // A callee-saved seat leaves the volatiles to short-lived values in a loop
+        // (register_preferences.md, findings 13-14). Outside a loop a fresh one only adds a
+        // save and a restore per call while volatiles the crossed calls leave alone are free:
+        // fwd_n's nine words across det3_n took six fresh ones, 768 -> 915 us.
+        static const bool freshOnlyInLoops = kPreferCalleeFreshInLoops.asBool();
+        const ColorSet fresh = freshOnlyInLoops ? freshCalleeSavedOutsideLoop() : ColorSet{};
+        picked = pick(used | callerSaved | fresh);
+        if (picked < 0) {
+            if (isc.colorTrace_ && !(palette - callerSaved - used).empty())
+                std::fprintf(stderr, "[PREFER-CALLEE] v%d: no callee-saved seat the function already saves, "
+                                     "outside a loop: a fresh one skipped (0x%x)\n",
+                             static_cast<int>(def.num()), fresh.bits);
+            picked = pick(used);   // volatile is still legal
+        }
     } else if (highBankFirst()) {
         // 16..31 first, for a value that may hold them (highBankFirst says which and why).
         // Reported as the rule (as Scarcity is) when it seated the value in 16..31; a fallback

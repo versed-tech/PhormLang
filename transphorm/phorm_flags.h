@@ -54,6 +54,7 @@ extern Flag kSsaRegalloc;   // SSA register allocator (=0 legacy linear-scan)
 // rebuild.
 extern Flag kInlineCopyScalarMax; // <= this -> scalar GPR unroll; above -> VEX.128
 extern Flag kInlineCopyVec128Max; // <= this -> VEX.128; above -> memcpy call (default)
+extern Flag kVec128NoOverlap;     // VEX.128 tiers: no overlapping final chunk (vec128Pieces)
 extern Flag kInlineCopyYmmMax;    // opt-in: > vec128-max enables the aligned YMM loop up to here
 extern Flag kInlineCopyRepMax;    // opt-in: > ymm-max enables rep movsb up to here
 extern Flag kOmitFp;        // frame-pointer omission (opt-aware: framed O0 / frameless O1+)

@@ -738,13 +738,50 @@ void emitAlignedYmmCopy(LowerCtx& ctx, VReg dst, VReg src, VReg ymm, size_t n) {
               std::make_move_iterator(epi.end()));
 }
 
+// The VEX.128 tier's pieces of an n-byte copy or fill, in order: 16-byte chunks, then
+// an 8 and a 4 as needed (classifyCopyTier / classifyZeroTier give this tier only
+// n % 4 == 0). No byte is written twice. An overlapping final 16-byte chunk (n - 16)
+// did: a 24-byte struct went out as [0,16) and [8,24), and a 16-byte load of [0,16)
+// then overlapped the younger store only in part, so it could not be forwarded and
+// waited for both stores to reach the cache. Every by-value struct argument read by its
+// callee paid that (bench/kernels/vec3_args.phorm vec3_forward ~1100 us against ~505
+// with 8-byte chunks, 2026-12-19). gcc copies 24 bytes as 16 + 8 for the same reason.
+struct Vec128Piece { int32_t off; uint8_t width; Op load; Op store; };
+static std::vector<Vec128Piece> vec128Pieces(size_t n) {
+    std::vector<Vec128Piece> pieces;
+    size_t off = 0;
+    while (n - off >= 16) {
+        pieces.push_back({static_cast<int32_t>(off), 16, Op::VMOVDQU_RM, Op::VMOVDQU_MR});
+        off += 16;
+    }
+    static const bool noOverlap = kVec128NoOverlap.asBool();
+    if (!noOverlap && off < n) {   // the overlapping final chunk, for the A/B (vec128-no-overlap=0)
+        pieces.push_back({static_cast<int32_t>(n - 16), 16, Op::VMOVDQU_RM, Op::VMOVDQU_MR});
+        return pieces;
+    }
+    if (n - off >= 8) {
+        pieces.push_back({static_cast<int32_t>(off), 8, Op::VMOVSD_RM, Op::VMOVSD_MR});
+        off += 8;
+    }
+    if (n - off >= 4) {
+        pieces.push_back({static_cast<int32_t>(off), 4, Op::VMOVSS_RM, Op::VMOVSS_MR});
+        off += 4;
+    }
+    if (off != n)
+        throw std::runtime_error("vec128Pieces: " + std::to_string(n) +
+                                 " bytes leave a remainder no XMM move writes; the tier classifier admits only n % 4 == 0");
+    CFG_DEBUG_PRINT("CopyTier", "VEX.128 %zu bytes: %zu piece(s), last %u bytes at %d\n", n,
+                    pieces.size(), static_cast<unsigned>(pieces.back().width), pieces.back().off);
+    return pieces;
+}
+
 // MEM_COPY : expand the freeze-transparent aggregate copy (dst=rs1, src=rs2,
 // size=imm) inline. classifyCopyTier (the SAME classifier emitInlineCopy used
 // to choose the scratch class in rd) picks the expansion by size, mirroring
 // what a tuned memcpy does internally :
 //
 //   Scalar : GPR temp (rd), largest-chunk-first 8/4/2/1 load/store pairs.
-//   Vec128 : XMM temp (rd), unrolled 16-byte VEX.128 chunks + overlapping tail.
+//   Vec128 : XMM temp (rd), vec128Pieces: 16-byte VEX.128 chunks, then 8 and 4.
 //            VEX.128 zeroes bits 255:128 -> no AVX-dirty state, no vzeroupper.
 //   Ymm    : YMM temp (rd), the aligned runtime loop (emitAlignedYmmCopy).
 //   Rep    : `rep movsb`, constant code size for the largest copies.
@@ -784,17 +821,9 @@ void lower_mem_copy(LowerCtx& ctx) {
     }
     case CopyTier::Vec128: {
         VReg vtmp = ctx.instr.rd;                 // XMM temp
-        const uint8_t W = 16;                     // VEX.128 ; n >= 16 guaranteed
-        size_t off = 0;
-        while (n - off >= W) {
-            out.push_back(vec_load (Op::VMOVDQU_RM, vtmp, src, static_cast<int32_t>(off), W));
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, static_cast<int32_t>(off), vtmp, W));
-            off += W;
-        }
-        if (off < n) {                            // overlapping final chunk
-            int32_t tail = static_cast<int32_t>(n - W);
-            out.push_back(vec_load (Op::VMOVDQU_RM, vtmp, src, tail, W));
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, tail, vtmp, W));
+        for (const Vec128Piece& p : vec128Pieces(n)) {
+            out.push_back(vec_load (p.load, vtmp, src, p.off, p.width));
+            out.push_back(vec_store(p.store, dst, p.off, vtmp, p.width));
         }
         break;
     }
@@ -846,8 +875,8 @@ void appendScalarZeroStores(InstrVec& out, VReg dst, int32_t disp, size_t n, VRe
 //
 //   Scalar : GPR temp (rd), zeroed with `mov rd,0` (encoder -> `xor`), then
 //            largest-chunk-first 8/4/2/1 stores.
-//   Vec128 : XMM temp (rd), `vxorps xd,xd,xd` once, unrolled 16-byte VEX.128
-//            VMOVDQU stores + overlapping tail. VEX.128 leaves no AVX-dirty
+//   Vec128 : XMM temp (rd), `vxorps xd,xd,xd` once, then vec128Pieces' stores
+//            (16-byte chunks, then 8 and 4). VEX.128 leaves no AVX-dirty
 //            state -> no vzeroupper.
 //   Ymm    : YMM temp (rd), `vpxor yd,yd,yd` once, straight-line 32-byte VEX.256
 //            VMOVDQU stores + overlapping tail + one vzeroupper (unlike copy's
@@ -866,17 +895,9 @@ void lower_mem_zero(LowerCtx& ctx) {
         break;
     case ZeroTier::Vec128: {
         VReg vtmp = ctx.instr.rd;                 // XMM temp
-        const uint8_t W = 16;                     // VEX.128 ; n >= 16 guaranteed
         out.push_back(Instr::vxorps_zero(vtmp));   // zero once; VEX, as the stores are
-        size_t off = 0;
-        while (n - off >= W) {
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, static_cast<int32_t>(off), vtmp, W));
-            off += W;
-        }
-        if (off < n) {                            // overlapping final chunk
-            int32_t tail = static_cast<int32_t>(n - W);
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, tail, vtmp, W));
-        }
+        for (const Vec128Piece& p : vec128Pieces(n))
+            out.push_back(vec_store(p.store, dst, p.off, vtmp, p.width));
         break;
     }
     case ZeroTier::Ymm: {

@@ -40,6 +40,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cassert>
+#include <cstdio>    // std::fprintf: the arg-staging trace
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -187,6 +188,22 @@ IRGen::InlineSiteArgs IRGen::siteArgsOf(const CallableInfo* callable, const std:
 // function whose name contains it -- the callee's inline state and the verdict. Unlike
 // PHORM_INLINE_DEBUG it prints nothing elsewhere, so it does not reshape a parallel compile's
 // timing.
+bool IRGen::inlineTracedHere() const {
+    static const std::string traceFn = kInlineTraceFn.asStr();
+    return !traceFn.empty() && currentFunc_ &&
+           std::string(currentFunc_->name.c_str()).find(traceFn) != std::string::npos;
+}
+
+// A decision's reason, under PHORM_INLINE_DEBUG everywhere or under inline-trace-fn for the
+// function it names: the verdict line alone ("-> call") cannot say which rule refused.
+#define INLINE_DECISION_PRINT(fmt, ...) \
+    do { \
+        if (inlineDebugEnabled() || inlineTracedHere()) { \
+            std::fprintf(stderr, "[inline] " fmt, ##__VA_ARGS__); \
+            std::fflush(stderr); \
+        } \
+    } while (0)
+
 bool IRGen::canExpandInline(const CallableInfo* callable, const InlineSiteArgs& site) const {
     return canExpandInlineAtDepth(callable, site, loopStack_.size());
 }
@@ -231,7 +248,7 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
     // a CALL to nothing, as for an auto-inline callee below (flywheel's `submit_prompt`, reached
     // again through `app_key` expanded into the served `app_run$WidgetTree`).
     if (callable && callable->bodyDroppedCalledOnce && callable->declAst) {
-        INLINE_DEBUG_PRINT("[called-once] in=%s callee=%s -> INLINE (its body was dropped)\n",
+        INLINE_DECISION_PRINT("[called-once] in=%s callee=%s -> INLINE (its body was dropped)\n",
                            currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                            callable->name.c_str());
         return true;
@@ -246,15 +263,13 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
     if (verdict && inlinePolicyOf(callable) == CallableInfo::InlinePolicy::HotOnly) {
         std::string why;
         if (inlineGrowthExceeded(callable, InlineCostUnits::callsiteCost(site.addrOfLocal.size()), why)) {
-            INLINE_DEBUG_PRINT("[growth] in=%s callee=%s -> call (%s)\n",
+            INLINE_DECISION_PRINT("[growth] in=%s callee=%s -> call (%s)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str(), why.c_str());
             verdict = false;
         }
     }
-    static const std::string traceFn = kInlineTraceFn.asStr();
-    if (!traceFn.empty() && currentFunc_ && callable
-        && std::string(currentFunc_->name.c_str()).find(traceFn) != std::string::npos) {
+    if (callable && inlineTracedHere()) {
         std::fprintf(stderr, "[inline-trace] module='%s' in='%s' callee='%s' policy=%d declAst=%d "
                      "isInline=%d hotOnly=%d callSites=%d removable=%d loopDepth=%zu -> %s\n",
                      moduleName_.c_str(), currentFunc_->name.c_str(), callable->mangledName.c_str(),
@@ -273,7 +288,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
     if (policy == CallableInfo::InlinePolicy::Never) {
         // The one Never that is not a verdict: eligible, but no body here to splice.
         if (callable && callable->inlineHotOnly && !callable->declAst)
-            INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (hot-only, no body AST)\n",
+            INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (hot-only, no body AST)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str());
         return false;
@@ -330,7 +345,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         const InlinePrice& price = callable->inlinePrice(outsideLoop);
         const int bodyCost = price.cost;
         if (bodyCost < 0) {
-            INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (cost UNKNOWN)\n",
+            INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (cost UNKNOWN)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str());
             return false;
@@ -377,7 +392,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         // EVERY input and the verdict, at the one place the decision is made, so the price
         // can be checked. `in=` is the caller because the same callee is priced differently
         // at each of its sites.
-        INLINE_DEBUG_PRINT(
+        INLINE_DECISION_PRINT(
             "[price] in=%s callee=%s body=%d (%s price) sroa=%d callsite=%d sites=%d depth=%d cost=%d "
             "threshold=%d single=%d removable=%d shrink=%d fastpath=%s const=%d limit=%d -> %s (%s)\n",
             currentFunc_ ? currentFunc_->name.c_str() : "<none>",
@@ -395,7 +410,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         if (!onlyFn.empty()) {
             const char* cn = currentFunc_ ? currentFunc_->name.c_str() : "";
             if (std::string(cn).find(onlyFn) == std::string::npos) {
-                INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (inline-hot-fn filter)\n",
+                INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (inline-hot-fn filter)\n",
                                    cn, callable->name.c_str());
                 return false;
             }
@@ -405,13 +420,13 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
             const void* key = static_cast<const void*>(currentFunc_);
             if (key != hotExpandFn_) { hotExpandFn_ = key; hotExpandCount_ = 0; }
             if (hotExpandCount_ >= hotMax) {
-                INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (inline-hot-max %d reached)\n",
+                INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (inline-hot-max %d reached)\n",
                                    currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                    callable->name.c_str(), hotMax);
                 return false;
             }
             ++hotExpandCount_;
-            INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> EXPAND #%d\n",
+            INLINE_DECISION_PRINT("[price] in=%s callee=%s -> EXPAND #%d\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str(), hotExpandCount_);
         }
@@ -3411,6 +3426,11 @@ void IRGen::splitAggregateArgs([[maybe_unused]] const CallableInfo* callee,   //
 #endif
 }
 
+static Flag kArgWordStaging{"arg-word-staging", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "stage a stack-passed all-double aggregate argument as qword moves, not a block copy"};
+static Flag kTraceArgStaging{"trace-arg-staging", FlagTier::Debug, CacheImpact::RuntimeOnly, false,
+    "IRGen: print how each stack-passed aggregate argument is staged, and why"};
+
 // See the declaration.
 void IRGen::stageMemoryArgs(const CallableInfo* callee,
                             const std::vector<VReg>& args,
@@ -3476,9 +3496,46 @@ void IRGen::stageMemoryArgs(const CallableInfo* callee,
         maxOutgoingArgs_ = std::max(maxOutgoingArgs_,
                                     static_cast<size_t>(loc[i].stackOrd) +
                                         static_cast<size_t>(loc[i].stackSlots));
+        // An object of doubles small enough that its copy would be word moves anyway
+        // (the Scalar tier) is staged as those words, each a load into a value and a
+        // store to its outgoing slot. As a MEM_COPY the words exist only after
+        // lowering, so a function passing the same by-value parameter to two calls
+        // read it from memory before each (fwd_n in bench/kernels/vec3_args.phorm);
+        // as values, the loads before the second call are the first call's, and a
+        // value the callee does not clobber stays in its register across it, as
+        // gcc's IPA-RA keeps them (vec3_forward 379 us; 503 with -fno-ipa-ra).
+        static const bool wordStaging = kArgWordStaging.asBool();
+        static const bool traceStaging = kTraceArgStaging.asBool();
+        const size_t bytes = argTypes[i]->size;
+        const bool scalarTier = classifyCopyTier(bytes) == CopyTier::Scalar;
+        const bool allSse = sysv::allEightbytesSse(types_, argTypes[i]);
+        const bool asWords = wordStaging && scalarTier && allSse;
+        if (traceStaging)
+            std::fprintf(stderr, "[arg-staging] %s: argument %zu (%s, %zu bytes) %s\n",
+                         currentFunc_->name.c_str(), i, argTypes[i]->name.c_str(), bytes,
+                         asWords ? "as qwords" :
+                         !wordStaging ? "copied: arg-word-staging is off" :
+                         !scalarTier ? "copied: past the scalar copy tier" :
+                         "copied: an eightbyte is not all floating point");
         VReg dst = allocGprWord();   // outgoing-arg slot address
         emit(Instr::lea_r_slot(
             dst, currentFunc_->frameBuilder.outgoingArgSlot(loc[i].stackOrd)));
+        if (asWords) {
+            // Scalar qwords: scalar replacement turns each 8-byte load of the argument's
+            // temporary into a value and drops the temporary. GPR moves, not XMM: the
+            // callee's own loads read them back at 8 bytes, and the XMM form (16 + 8, or
+            // scalar) measured 18% slower (allocator_quality.md, the 24-byte arguments).
+            // SLP takes no seed from these stores (slp-call-arg-stores).
+            for (size_t w = 0; w < bytes / 8; ++w) {
+                const VReg word = allocGprWord();
+                const int32_t off = static_cast<int32_t>(w * 8);
+                emit(Instr::mov_rm(word, args[i], off));
+                emit(Instr::mov_mr(dst, off, word));
+                freeGpr(word);
+            }
+            freeGpr(dst);
+            continue;
+        }
         // emitInlineCopy, not unrolled stores: MEM_COPY reports a byte-copy to
         // the #run freeze barrier rather than having each eightbyte classified
         // as a pointer -- the same reason the aggregate assignment path uses it.

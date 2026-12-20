@@ -7,6 +7,7 @@
 #include <inphorm/x64_regs.h>        // isVirtualReg
 
 #include <transphorm/cfg_pass_timer.h>   // the driver's phases under PHORM_COMPILE_TIMINGS
+#include <transphorm/frame_slot.h>        // frameSlotKind: a call's outgoing argument area
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -96,6 +97,24 @@ private:
 VReg virtualCopyOrigin(VReg r, const DefInstrMap& defIns) {
     return InstrAccess::traceSsaOriginVia(r, [&](VReg v) { return defInstrOf(defIns, v); },
                                           [](const Instruction& d) { return InstrAccess::virtualCopySource(d); });
+}
+
+Flag kSlpCallArgStores{"slp-call-arg-stores", FlagTier::Tuning, CacheImpact::ModuleOutput, false,
+    "SLP may seed from stores into a call's outgoing argument area"};
+
+// Whether `base` (an address's origin) is a call's outgoing argument area. The callee reads that
+// area with its own widths, which this function cannot see: a by-value aggregate staged as qword
+// stores and widened to a 16-byte store is read back as qwords, and loses the same-width stack
+// store forwarding (vec3_forward, 24-byte arguments: +6.5% with the stores paired). LLVM's
+// by-value argument is a memcpy its SLP never seeds from; our block copy lowers after SLP.
+bool intoCallArgArea(VReg base, const DefInstrMap& defIns) {
+    const Instruction* d = defInstrOf(defIns, base);
+    if (!d || d->op != Op::LEA_R) return false;
+    const MemOperand mo = memOperand(*d);
+    const SlotAddr* s = std::get_if<SlotAddr>(&mo);
+    if (!s) return false;
+    const FrameSlotKind k = frameSlotKind(s->slot);
+    return k == FrameSlotKind::OutgoingArg || k == FrameSlotKind::Shadow;
 }
 
 SlpAddr slpAddr(const Instruction& in, const DefInstrMap& defIns) {
@@ -560,6 +579,12 @@ struct SlpBlock {
             if (!seedStore(in, e)) continue;
             const SlpAddr a = slpAddr(in, defIns_);
             if (!a.ok) continue;
+            static const bool callArgStores = kSlpCallArgStores.asBool();
+            if (!callArgStores && intoCallArgArea(a.base, defIns_)) {
+                CFG_DEBUG_PRINT("Slp", "%s %s: no seed -- a store into a call's argument area (%s)\n",
+                                fn_.name.c_str(), blk_->label.c_str(), renderInstr(in).c_str());
+                continue;
+            }
             streams[{a.base, a.index, a.scale, in.op, e.bytes}].push_back({a.disp, &in});
         }
         std::vector<SeedStream> out;

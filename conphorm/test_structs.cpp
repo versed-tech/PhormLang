@@ -11,6 +11,8 @@
 // and the unresolved-function_ptr-field cases assert the program fails to
 // COMPILE cleanly (rather than crashing the compiler).
 
+#include <platphorm/flag_registry.h>   // FlagOverride
+
 #include <transphorm/ast.h>   // Program
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>    // snapshotCodegenFlags: the frame model under test
@@ -519,7 +521,9 @@ TEST_CASE("Structs - a by-value argument is copied once, parameter to outgoing a
 // copies read the parameter directly: no address of them is computed (a stack-placed argument's
 // pointer is dropped before colouring, whatever the argument count) and the locals area ends at
 // the deepest byte still reached, so fwd's frame is its outgoing area alone, 72 bytes and the
-// alignment pad: `sub rsp, 88` without a frame pointer, `sub rsp, 80` after `push rbp` with one.
+// least alignment pad: the return address, the pushes (rbp with a frame pointer, a callee-saved
+// register holding a word across the calls) and the SUB together a multiple of 16, rounded
+// once (frame-align-once: `push rbx; sub rsp, 80`, where rounding twice made it 96).
 // Without a frame pointer det3, a leaf reading its arguments from the caller's area, keeps no
 // frame either: the elision rebases those reads instead of refusing. (With one, the parameter
 // and outgoing-area addresses stay LEAs: LeaBaseFold folds RSP-based ones; those are not a
@@ -538,11 +542,113 @@ TEST_CASE("Structs - a by-value argument's temporaries leave no frame behind", "
     REQUIRE(!body.empty());
     CHECK(countOf(body, "[rbp + -") == 0);
     CHECK(countOf(body, "[rbp - ") == 0);
-    if (frameless) {
-        CHECK(countOf(body, "lea ") == 0);
-        CHECK(countOf(body, "sub rsp, 88") == 1);
-    } else {
-        CHECK(countOf(body, "sub rsp, 80") == 1);
-    }
+    if (frameless) CHECK(countOf(body, "lea ") == 0);
+    const size_t pushes = countOf(body, "  push ");
+    size_t frame = 72;
+    while ((8 + 8 * pushes + frame) % 16 != 0) frame += 8;
+    const std::string sub = "sub rsp, " + std::to_string(frame) + "\n";
+    INFO(sub);
+    CHECK(countOf(body, sub.c_str()) == 1);
+#endif
+}
+
+// A by-value struct of doubles small enough for the scalar copy tier is staged into the
+// outgoing area as qword moves (arg-word-staging), each a value scalar replacement keeps: fwd
+// reads its nine words once and holds them across the first call for the second, as gcc's
+// IPA-RA does (vec3_forward 868 -> 761 us). SLP pairs none of the stores into 16-byte ones
+// (slp-call-arg-stores): det3 reads its arguments as qwords, and a 16-byte store under
+// two qword loads loses the store forwarding (833 us paired).
+TEST_CASE("Structs - a by-value struct of doubles is staged as qwords held across the calls", "[structs][codegen]") {
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA and the per-callee clobbers are -O2's
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address: nothing is staged.
+    const std::string body = functionAsm(dump, "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    // Each parameter word loaded once, from the caller's area (off RSP, or RBP when the frame
+    // pointer is kept); a call through the table (nodirectcall) adds a load of its target
+    // through another base.
+    CHECK(countOf(body, ", qword [rsp + ") + countOf(body, ", qword [rbp + ") == 9);
+    CHECK(countOf(body, "mov qword [") == 18);
+    CHECK(countOf(body, "vmovdqu") == 0);
+    CHECK(countOf(body, "vmovup") == 0);
+#endif
+}
+
+// With the frame pointer kept, a stack-passed argument is read straight off RBP, as frameless
+// reads it off RSP. LeaBaseFold left framed functions alone, so det3 held each argument's
+// address in RDI, RSI and RDX, IPA-RA reported those clobbered to fwd, and fwd took four
+// callee-saved registers for the words it holds across the calls. A local's lea stays: the
+// uninit-slot verifier reads a local's validity from it.
+TEST_CASE("Structs - a framed function reads its stack arguments off RBP with no lea", "[structs][codegen]") {
+    if (g_testOptLevel != OptLevel::O2) return;
+#ifndef _WIN32
+    const FlagOverride framed("omit-fp", "0");
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    const std::string det3 = functionAsm(dump, "det3@");
+    INFO(det3);
+    REQUIRE(!det3.empty());
+    CHECK(countOf(det3, "  lea ") == countOf(det3, "  lea rbp, "));   // the frame pointer's own
+    CHECK(countOf(det3, "[rbp + ") >= 9);
+    const std::string fwd = functionAsm(dump, "fwd@");
+    INFO(fwd);
+    REQUIRE(!fwd.empty());
+    CHECK(countOf(fwd, "  push ") - countOf(fwd, "  push rbp") <= 1);
+#endif
+}
+
+// The VEX.128 copy tier writes 16-byte chunks, then an 8 and a 4, no byte twice
+// (vec128-no-overlap). An overlapping final chunk at n - 16 made a later 16-byte load of
+// the copy overlap two stores in part, which store forwarding cannot serve.
+TEST_CASE("Structs - a 40-byte copy is 16 + 16 + 8 bytes with no overlap", "[structs][codegen]") {
+    const std::string src = R"(
+struct S40 { i64 a; i64 b; i64 c; i64 d; i64 e; }
+#noinline function cp(S40* d, const S40* s) { d = s; }
+function main() -> int {
+    S40 x;
+    x.a = 1; x.b = 2; x.c = 3; x.d = 4; x.e = 5;
+    S40 y;
+    cp(&y, &x);
+    return y.a + y.b + y.c + y.d + y.e == 15 ? 0 : 1;
+}
+)";
+    const std::string body = functionAsm(asmOfZeroExit(src), "cp@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "vmovdqu [") == 2);   // the stores, at + 0 and + 16
+    CHECK(countOf(body, " + 16], xmm") == 1);
+    CHECK(countOf(body, "vmovsd [") == 1);    // and the 8-byte tail at + 32
+    CHECK(countOf(body, " + 32], xmm") == 1);
+    CHECK(countOf(body, "+ 24]") == 0);
+}
+
+// A by-value struct copied into the outgoing area with VEX moves is stored there directly,
+// [rsp + C], as a qword copy is: LeaBaseFold folds the lea'd base into the VEX loads and
+// stores too (lea-fold-vex-moves). Kept, the callee's loads no longer matched the stores by
+// rsp and displacement (vec3_forward 550 us against 465).
+TEST_CASE("Structs - a VEX copy into the outgoing area is stored without a lea", "[structs][codegen]") {
+    const std::string src = R"(
+struct S40 { i64 a; i64 b; i64 c; i64 d; i64 e; }
+#noinline function sum(S40 s) -> i64 { return s.a + s.b + s.c + s.d + s.e; }
+#noinline function pass(const S40* p) -> i64 { return sum(*p); }
+function main() -> int {
+    S40 x;
+    x.a = 1; x.b = 2; x.c = 3; x.d = 4; x.e = 5;
+    return pass(&x) == 15 ? 0 : 1;
+}
+)";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel == OptLevel::O0) return;   // LeaBaseFold runs from -O1
+#ifndef _WIN32
+    // Win64 passes a 40-byte aggregate by address: no outgoing copy.
+    const std::string body = functionAsm(dump, "pass@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    if (countOf(body, "push rbp") != 0) return;   // framed: slots are RBP-relative, no fold
+    CHECK(countOf(body, "lea ") == 0);
+    CHECK(countOf(body, "vmovdqu [rsp + 0], ") == 1);
+    CHECK(countOf(body, "vmovdqu [rsp + 16], ") == 1);
+    CHECK(countOf(body, "vmovsd [rsp + 32], ") == 1);
 #endif
 }

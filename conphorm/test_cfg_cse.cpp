@@ -541,9 +541,17 @@ TEST_CASE("CSE: a frame-slot address is recomputed after a call, not held across
           "[cfg][cse]") {
     if (g_testOptLevel != OptLevel::O2) return;   // the callee-saved choice is the -O2 allocator's
     const std::string body = functionAsm(codeDumpOf(kVec3ArgsSrcForward, "asm"), "fwd@");
+    INFO(body);
     REQUIRE(!body.empty());
     CHECK(countOf(body, "call") == 2);
-    CHECK(countOf(body, "push") == countOf(body, "push rbp"));   // no callee-saved register taken
+    // The staged words cross both calls as values: nine of them, and det3 clobbers only R10 of
+    // the volatiles, which leaves eight. So one word takes a callee-saved register (on SysV;
+    // Win64 passes the structs by address); an address held across the calls would take another.
+#ifdef _WIN32
+    CHECK(countOf(body, "push") == countOf(body, "push rbp"));
+#else
+    CHECK(countOf(body, "push") - countOf(body, "push rbp") <= 1);
+#endif
     Runtime rt;
     auto result = rt.run(kVec3ArgsSrcForward, g_testOptLevel);
     REQUIRE(result.has_value());

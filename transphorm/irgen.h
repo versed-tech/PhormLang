@@ -2834,6 +2834,9 @@ public:
                                 size_t loopDepth) const;
     bool canExpandInlineImpl(const CallableInfo* callable, const InlineSiteArgs& site,
                              size_t loopDepth) const;
+    // Whether the function being generated matches `--flag inline-trace-fn`: its inline
+    // decisions then print their reasons as PHORM_INLINE_DEBUG would, for it alone.
+    bool inlineTracedHere() const;
     // The self-call in `return expr` that tail recursion elimination will turn into a loop,
     // which self-inlining therefore leaves as a call; nullptr when there is none to leave.
     const Node* treTailSelfCall(const Node& expr) const;
