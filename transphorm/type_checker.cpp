@@ -58,6 +58,11 @@ extern Flag kInlineCostEarlyStop;      // phorm_flags.cpp; read only here
 extern Flag kInlineCostSweep;          // phorm_flags.cpp; read only here
 extern Flag kInlineTransportReachable; // phorm_flags.cpp; read only here
 
+static Flag kWarnPointerIndex{"warn-pointer-index", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
+    "warn where p[i], p a pointer to a struct with an operator [], indexes what p points to rather than stepping p"};
+static Flag kWarnPointerOps{"warn-pointer-ops", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
+    "warn where a value operator with an @ form (+ - == != < <= > >=) between two pointers works on the values they point to"};
+
 // The pointer type to MATCH POINTER-ARITHMETIC overloads against.
 //
 // `++@`, `--@`, `+=@` and friends move the POINTER. The pointee's constness is
@@ -11187,7 +11192,8 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
         l_deref = dp.left;
         r_deref = dp.right;
         // Comparing two pointers by value is easy to write by accident --
-        // warn (unless the user showed intent with an explicit `*`).
+        // warn under warn-pointer-ops (opt-in), unless the user showed intent with an
+        // explicit `*`.
         //
         // ONLY for the operators that actually HAVE an @-suffix counterpart,
         // because that counterpart is the remedy the message offers. The
@@ -11209,7 +11215,7 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
             std::find(at_form_ops.begin(), at_form_ops.end(), expr.binary.lexeme)
                 != at_form_ops.end();
         if (hasAtForm && dp.derefLeft && dp.derefRight &&
-            l->isPointer() && r->isPointer() && !explicitDeref && !literalWarned) {
+            l->isPointer() && r->isPointer() && !explicitDeref && !literalWarned && kWarnPointerOps.asBool()) {
             // Types are named because a synthesized node carries no location, and
             // without either the warning identifies nothing.
             // Two char* are the common way to hit this unintentionally: `"a" + "b"`
@@ -13286,6 +13292,16 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
                 std::fprintf(stderr, "[OVERLOAD] [](%s) -> %s  picked %s [%s]\n", resolveBase->traceName().c_str(),
                              route, info ? info->mangledName.c_str() : "?", info ? info->module.c_str() : "?");
             if (!constReceiverOk(info)) { reportConstReceiver(); return nullptr; }
+            // `a[i]` on a pointer is `*(a +@ i)`, but on a pointer to a struct with an `operator []`
+            // it reads through the pointer instead, the same syntax meaning the other thing: said
+            // under warn-pointer-index (opt-in, as the natural code indexes through such pointers),
+            // unless the dereference is written.
+            if (baseIsPtrToUserType && kWarnPointerIndex.asBool()) {
+                warn(Strng("Indexing '") + baseType->name.c_str() + "' indexes the '" +
+                     baseUnwrapped->base->name.c_str() + "' it points to with its operator [], not the " +
+                     "pointer (as a pointer's '[]' would, '*(p +@ i)'). Write '(*p)[i]' to say so.",
+                     expr.getLocation(), "");
+            }
             expr.index.resolvedOp = ownedCallable(info);
             // An index is an argument of the operator ([ret, receiver, index...]), and a string
             // literal for it reads as its first character, as for a call's (`arr["i"]` is
