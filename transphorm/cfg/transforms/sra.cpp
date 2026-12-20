@@ -403,6 +403,13 @@ static bool exactPartitions(const CFG& cfg, const MemoryLocation& R, const Memor
                     if (alias(e.src, R, &esc) != AliasResult::NoAlias) copiedOn = true;
                     continue;
                 }
+                // Which end, resolved to what: an end that failed to resolve to its object
+                // (a selected address, a slot kind alias() cannot separate) reads as this.
+                SRA_TRACE("  %s partitions: copy ends %s <- %s (dst %s, src %s)\n",
+                          describeMemoryLocation(R).c_str(), describeMemoryLocation(e.dst).c_str(),
+                          describeMemoryLocation(e.src).c_str(),
+                          alias(e.dst, R, &esc) == AliasResult::NoAlias ? "apart" : "may touch",
+                          alias(e.src, R, &esc) == AliasResult::NoAlias ? "apart" : "may touch");
             }
             // Another copy touching R: not this round.
             return refuse(a, "another copy or wildcard access touches it");

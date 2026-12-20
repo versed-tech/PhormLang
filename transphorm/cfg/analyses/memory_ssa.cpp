@@ -647,8 +647,7 @@ void SlotEscapeRun::publish() {
         // "only the sret call writes it" cannot do so unless this is published too.
         // Assigned after the sret adjustment above, so it is the final set.
         result->escInfo.sretOnlySlots = result->sretOnlySlots;
-        result->escInfo.slotDerivedAddrs.clear();
-        for (const auto& kv : slotOfAddr) result->escInfo.slotDerivedAddrs.insert(kv.first);
+        result->escInfo.slotDerivedAddrs = slotOfAddr;
         result->escInfo.haveFrameSlotInfo = true;
 
         // Which slots are callee-visible. A silent set here is indistinguishable

@@ -103,15 +103,26 @@ struct EscapeInfo {
     // must not be proved disjoint from `buf`, or LICM keeps `buf` in registers past the
     // read. Whether the location walk resolved that pointer back to
     // its slot must not decide soundness, so the derivation's own answer is asked.
+    // It reaches THAT slot, not every one: a vreg the derivation reaches from two slots
+    // escapes both (SlotEscapeRun::track), so the escaped set already answers for them, and
+    // a local whose address no derivation carries has no pointer to it. (Answering yes for
+    // any derived pointer kept every vec3 temporary of convexProjectOriginPlane in memory:
+    // its `vmin`, one of three by-value parameters' addresses, reached them all.)
     bool pointerMayReachSlot(int32_t slot, VReg ptrRoot) const {
-        if (!haveFrameSlotInfo) return true;
-        return escapedFrameSlots.count(slot) != 0 ||
-               sretOnlySlots.count(slot) != 0 ||
-               slotDerivedAddrs.count(ptrRoot) != 0;
+        return pointerReachWhy(slot, ptrRoot) != nullptr;
+    }
+    // Why a pointer rooted at `ptrRoot` may reach `slot`, or null when it cannot.
+    const char* pointerReachWhy(int32_t slot, VReg ptrRoot) const {
+        if (!haveFrameSlotInfo) return "no frame-slot information";
+        if (escapedFrameSlots.count(slot) != 0) return "the slot escapes";
+        if (sretOnlySlots.count(slot) != 0) return "the slot is a call's sret destination";
+        const auto it = slotDerivedAddrs.find(ptrRoot);
+        if (it != slotDerivedAddrs.end() && it->second == slot) return "the pointer is derived from the slot";
+        return nullptr;
     }
     // Every vreg the slot-escape derivation found holding an address derived from a
-    // frame slot (MemorySSA's `slotOfAddr`).
-    std::unordered_set<VReg> slotDerivedAddrs;
+    // frame slot, and that slot (MemorySSA's `slotOfAddr`).
+    std::unordered_map<VReg, int32_t> slotDerivedAddrs;
 
     // Query methods
     EscapeState getState(VReg virtReg) const {
