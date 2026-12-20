@@ -144,9 +144,14 @@ export function<T> end(span<T>* sp) -> T* {
 
 // Element access as an LVALUE, so `sp[i] = x` writes through the view. Returns
 // `T*` and lets auto-deref do the rest, exactly as `operator [](string_view)`
-// returns `char*`. Non-const, so a `const span<T>` cannot reach it -- reads on a
-// const span go through `at`.
+// returns `char*`. Non-const, so a `const span<T>` cannot reach it; a const span
+// gets the overload below, which hands back a `const T*` and so cannot write --
+// the pair Array's and string's `[]` are.
 export operator<T> [] (span<T>* sp, size_t i) -> T* {
+    return sp.ptr +@ i;
+}
+
+export operator<T> [] (const span<T>* sp, size_t i) -> const T* {
     return sp.ptr +@ i;
 }
 

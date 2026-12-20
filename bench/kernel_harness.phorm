@@ -88,7 +88,7 @@ function matmul_setup() -> MatmulState {
     // registered Flag system, and a raw getenv of one comes back null.
     s.Bsize = 32;
     char* bsEnv = getenv("BENCH_BSIZE");
-    if (bsEnv !=@ null) { parse_int(bsEnv, &s.Bsize); }
+    if (bsEnv !=@ null && !parse_int(bsEnv, &s.Bsize)) { panic(`BENCH_BSIZE is not an integer: {bsEnv}`); }
     size_t bytes = size_t(s.n * s.n) * 8;
     s.A =@ alloc(bytes); s.B =@ alloc(bytes); s.C =@ alloc(bytes);
     for 0..(s.n * s.n) : i {
@@ -378,7 +378,7 @@ function sort_prep(SortState* s) -> void {
 }
 function sort_checksum(SortState* s) -> i64 {
     i64 sum = 0;
-    for 0..s.n : i { sum = sum + i64(s.a[i]); }
+    for 0..s.n : i { sum = sum + s.a[i]; }
     return sum;
 }
 @kernel("qsort_int", "sort_setup", "sort_prep", "sort_checksum")
@@ -777,8 +777,8 @@ function mem_setup() -> MemState {
     s.liters = 40;
     s.src =@ alloc(size_t(s.n) * 4);
     s.dst =@ alloc(size_t(s.n) * 4);
-    s.p  =@ alloc(size_t(s.n) * sizeof<Vec3>());
-    s.q  =@ alloc(size_t(s.n) * sizeof<Vec3>());
+    s.p  =@ alloc(s.n * sizeof<Vec3>());
+    s.q  =@ alloc(s.n * sizeof<Vec3>());
     s.px =@ alloc(size_t(s.n) * 4);
     s.py =@ alloc(size_t(s.n) * 4);
     s.pz =@ alloc(size_t(s.n) * 4);
@@ -797,7 +797,7 @@ function mem_setup() -> MemState {
     }
     // Scrambled singly-linked chain over the node array, built by walking a
     // stride coprime with ln so every node is visited exactly once.
-    s.nodes =@ alloc(size_t(s.ln) * sizeof<Node>());
+    s.nodes =@ alloc(s.ln * sizeof<Node>());
     for 0..s.ln : i { s.nodes[i].val = i % 9; s.nodes[i].pad = 0; }
     int stride = 397;                 // coprime with 1024
     int cur = 0;
@@ -1431,7 +1431,7 @@ function ptsv_prep(TriState* s) -> void {
     band_copy(s.e, s.e0, s.n);
     band_copy(s.b, s.b0, s.n);
 }
-function tri_checksum(TriState* s) -> i64 { return band_fixed_sum(s.b, s.n) + i64(s.status); }
+function tri_checksum(TriState* s) -> i64 { return band_fixed_sum(s.b, s.n) + s.status; }
 @kernel("band_gtsv", "tri_setup", "gtsv_prep", "tri_checksum")
 function run_band_gtsv(TriState* s) -> void { s.status = gtsv_solve(s.dl, s.d, s.du, s.b, int(s.n)); }
 @kernel("band_ptsv", "tri_setup", "ptsv_prep", "tri_checksum")
@@ -1471,9 +1471,9 @@ function gb_prep(GbState* s) -> void {
 function gbtrf_checksum(GbState* s) -> i64 {
     i64 p = 0;
     for 0..s.n : i { p += s.ipiv[i]; }
-    return band_fixed_sum(s.ab +@ (s.kl + s.ku) * s.n, s.n) + p + i64(s.status);
+    return band_fixed_sum(s.ab +@ (s.kl + s.ku) * s.n, s.n) + p + s.status;
 }
-function gbsv_checksum(GbState* s) -> i64 { return band_fixed_sum(s.b, s.n) + i64(s.status); }
+function gbsv_checksum(GbState* s) -> i64 { return band_fixed_sum(s.b, s.n) + s.status; }
 @kernel("band_gbtrf", "gb_setup", "gb_prep", "gbtrf_checksum")
 function run_band_gbtrf(GbState* s) -> void { s.status = gbtrf_factor(s.ab, s.ipiv, int(s.n), int(s.kl), int(s.ku)); }
 @kernel("band_gbsv", "gb_setup", "gb_prep", "gbsv_checksum")
@@ -1507,7 +1507,7 @@ function batch_prep(BatchState* s) -> void {
     band_copy(s.e, s.e0, s.n * s.m);
     band_copy(s.b, s.b0, s.n * s.m);
 }
-function batch_checksum(BatchState* s) -> i64 { return band_fixed_sum(s.b, s.n * s.m) + i64(s.status); }
+function batch_checksum(BatchState* s) -> i64 { return band_fixed_sum(s.b, s.n * s.m) + s.status; }
 @kernel("band_ptsv_batch", "batch_setup", "batch_prep", "batch_checksum")
 function run_band_ptsv_batch(BatchState* s) -> void {
     s.status = ptsv_batch_solve(s.d, s.e, s.b, s.info, int(s.n), int(s.m));
@@ -1524,9 +1524,9 @@ function vec3_args_setup() -> Vec3ArgsState {
     s.nobj = 256;
     s.iters = 100;
     s.acc = 0;
-    s.p =@ alloc(size_t(s.n) * sizeof<V3>());
-    s.objs =@ alloc(size_t(s.nobj) * sizeof<Obj>());
-    s.dirs =@ alloc(size_t(s.nobj) * sizeof<V3>());
+    s.p =@ alloc(s.n * sizeof<V3>());
+    s.objs =@ alloc(s.nobj * sizeof<Obj>());
+    s.dirs =@ alloc(s.nobj * sizeof<V3>());
     int x = 314159265;
     for 0..s.n : i { s.p[i] = v3(band_value(&x), band_value(&x), band_value(&x)); }
     for 0..s.nobj : i {
@@ -1586,7 +1586,7 @@ function math_fn_setup() -> MathFnState {
     // in order, a branch in the function under test always predicts and the row measures
     // nothing a caller's data would see. harness.cpp's run_math_fn draws the same swaps.
     u64 lcg = 0x9E3779B97F4A7C15;
-    i64 i = i64(s.n) - 1;
+    i64 i = s.n - 1;
     while (i > 0) {
         lcg = lcg * u64(6364136223846793005) + u64(1442695040888963407);
         const i64 j = i64((lcg >> 33) % u64(i + 1));

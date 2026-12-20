@@ -87,7 +87,7 @@ struct OursRun {
 }
 function ours_start(Poisson* p, string method, int threads) -> OursRun {
     OursRun o;
-    o.a = PoissonCsr(p.grid.m);
+    o.a = p.grid.m;
     for 0..p.grid.m * p.grid.m : i { push(o.x, 0.0); }
     o.row.method = method;
     o.row.threads = threads;
@@ -161,7 +161,7 @@ function hypre_vector(i64 n, u8** ij, u8** par) -> void {
 // vectors (f = b, the rest zero).
 function hypre_setup(Poisson* p) -> Hypre {
     const i64 n = p.grid.m * p.grid.m;
-    PoissonCsr a = PoissonCsr(p.grid.m);
+    PoissonCsr a = p.grid.m;
     Hypre h;
     h.n = n;
     for 0..n : i { push(h.idx, int(i)); }
@@ -216,7 +216,7 @@ function mk(int status, char* what) -> void {
 
 function mkl_setup(Poisson* p) -> Mkl {
     Mkl k;
-    PoissonCsr a = PoissonCsr(p.grid.m);
+    PoissonCsr a = p.grid.m;
     k.n = a.n;
     for 0..a.n + 1 : i { push(k.rowptr, a.rowptr[i]); }
     for 0..a.n : i {
@@ -342,7 +342,7 @@ function hypre_solve(Hypre* h, Poisson* p, int relax_type, string method, int th
         hy(hypre_BoomerAMGRelax(h.a, h.f, null, relax_type, 0, 1.0, 1.0, null, h.u, h.v, h.z), "BoomerAMGRelax");
         row.resid = hypre_residual(h, nb);
         if (row.resid <= tol) {
-            row.sweeps = i64(it);
+            row.sweeps = it;
             break;
         }
     }
@@ -430,32 +430,32 @@ function round_at(Poisson* p, Hypre* h, Mkl* mkl, const Schedule* jac, const Sch
 // interleaved; the table keeps each method's fastest round. The clock is pinned for the run.
 function main(int argc, char** argv) -> int {
     int m = 64;
-    if (argc > 1 && !parse_int(string(argv[1]), &m)) { panic("relax_check: m must be an integer"); }
+    if (argc > 1 && !parse_int(argv[1], &m)) { panic("relax_check: m must be an integer"); }
     double tol = 1e-8;
-    if (argc > 2 && !parse_double(string(argv[2]), &tol)) { panic("relax_check: tol must be a number"); }
+    if (argc > 2 && !parse_double(argv[2], &tol)) { panic("relax_check: tol must be a number"); }
     int rounds = 1;
-    if (argc > 3 && !parse_int(string(argv[3]), &rounds)) { panic("relax_check: rounds must be an integer"); }
+    if (argc > 3 && !parse_int(argv[3], &rounds)) { panic("relax_check: rounds must be an integer"); }
     int[] counts;
     if (argc > 4) {
         for split(string(argv[4]), ',') : part {
             int w = 0;
-            if (!parse_int(string(part), &w) || w < 1 || w > 16) { panic("relax_check: threads are 1 .. 16"); }
+            if (!parse_int(*part, &w) || w < 1 || w > 16) { panic("relax_check: threads are 1 .. 16"); }
             push(counts, w);
         }
     } else {
         counts = [1, 4, 8];
     }
-    Rng g = Rng(7);
+    Rng g = 7;
     Poisson p = Poisson(&g, i64(m));
     const i64 nb = i64(m) * i64(m);
     Schedule jac = jacobi_schedule(nb);
     Schedule gs = gauss_seidel_schedule(nb);
     Schedule sgs = symmetric_gauss_seidel_schedule(nb);
-    PoissonCsr pc = PoissonCsr(i64(m));
+    PoissonCsr pc = i64(m);
     const CsrOpD cop = csr_op(&pc);
     Schedule mc = multicolour_schedule(&cop);
 
-    const string pinToken = powercfg_pin(u64(0));   // pins no CPUs: off Windows, the clock stays uncapped
+    const string pinToken = powercfg_pin(0);   // pins no CPUs: off Windows, the clock stays uncapped
     hy(HYPRE_Initialize(), "Initialize");
     Hypre h = hypre_setup(&p);
     Mkl mkl = mkl_setup(&p);

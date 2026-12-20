@@ -3306,7 +3306,7 @@ function _glk_read_scale() -> void {
             XrmValue v;
             if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &vtype, &v) != 0 && v.addr !=@ null) {
                 double dpi = 0.0;
-                if (parse_double(string(v.addr), &dpi) && dpi >= 48.0 && dpi <= 960.0) {
+                if (parse_double(v.addr, &dpi) && dpi >= 48.0 && dpi <= 960.0) {
                     s = dpi / 96.0;
                 }
             }

@@ -1,7 +1,9 @@
 // Self-test: algorithm module — reverse / sort / is_sorted / min_element /
-// max_element / binary_search / index_of / unique.
+// max_element / binary_search / index_of / unique, and the rearranging ones on POD
+// arguments (a fixed buffer, a span).
 import algorithm;
 import array;
+import span;
 import string;
 import testkit;
 
@@ -24,8 +26,103 @@ function sort_pointers(int n) -> int {
     return wrong;
 }
 
+// The rearranging functions change a POD argument in place: a fixed buffer of
+// numbers and a span are copied when passed by value (only a type needing
+// cleanup is a borrow), so these took the container by value and sorted a copy,
+// leaving the caller's buffer as it was. 64 elements is past the insertion
+// threshold, so the quicksort path runs as well.
+function in_place_pod() -> int {
+    int fails = 0;
+    int<64> b;
+    for 0..64 : i { b[i] = int((i * 37 + 11) % 64); }
+    sort(b);
+    int bad = 0;
+    for 0..64 : i { if (b[i] != int(i)) { ++bad; } }
+    fails += eq_i("sort sorts a fixed buffer in place", bad, 0);
+    sort(b, lambda(const int x, const int y) -> bool { return x > y; });
+    fails += ok("sort with a comparator sorts a fixed buffer in place", b[0] == 63 && b[63] == 0);
+    reverse(b);
+    fails += ok("reverse reverses a fixed buffer in place", b[0] == 0 && b[63] == 63);
+    swap(b, 0, 63);
+    fails += ok("swap swaps in a fixed buffer", b[0] == 63 && b[63] == 0);
+
+    int<6> u = [1, 1, 2, 3, 3, 4];
+    const size_t nu = unique(u);
+    fails += ok("unique compacts a fixed buffer in place", nu == 4 && u[1] == 2 && u[2] == 3 && u[3] == 4);
+
+    int<7> h = [4, 9, 1, 7, 3, 8, 2];
+    make_heap(h);
+    fails += ok("make_heap orders a fixed buffer in place", h[0] == 9 && is_heap(h));
+    sort_heap(h);
+    fails += ok("sort_heap sorts a fixed buffer in place", h[0] == 1 && h[6] == 9 && is_sorted(h));
+
+    double<5> d = [3.0, 1.0, 5.0, 2.0, 4.0];
+    span<double> s = span(&d[0], size_t(5));
+    sort(s);
+    fails += ok("sort through a span sorts the buffer under it", d[0] == 1.0 && d[4] == 5.0);
+    return fails;
+}
+
+// How far xs is from `before` sorted: each element out of order, and each of the values
+// 0..k whose count changed.
+function sort_errors(const int[] xs, const int[] before, size_t k) -> int {
+    int wrong = 0;
+    int[] seen;
+    resize(seen, k);
+    for 0..len(xs) : i {
+        if (i > 0 && xs[i] < xs[i - 1]) { ++wrong; }
+        seen[xs[i]] += 1;
+    }
+    for 0..len(before) : i { seen[before[i]] -= 1; }
+    for 0..k : v { if (seen[v] != 0) { ++wrong; } }
+    return wrong;
+}
+
+// The quicksort is a loop that sets ranges aside on a fixed stack. Large inputs of several
+// shapes reach each of its paths: a pivot equal to its ancestor's (3 distinct values), the
+// heapsort fallback (a limit of 2, through _quicksort_c), a long ascending-then-descending
+// run, and string elements, whose ancestor pivot is read in place in the array.
+function sort_shapes() -> int {
+    int fails = 0;
+    const size_t n = 20000;
+    int[] few;
+    int[] spread;
+    int[] pipe;
+    u64 x = 12345;
+    for 0..n : i {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        const int r = int(x >> 33);
+        push(few, r % 3);
+        push(spread, r % 1000);
+        push(pipe, i < n / 2 ? int(i) : int(n - i));
+    }
+    int[] few0 = few;
+    int[] spread0 = spread;
+    int[] pipe0 = pipe;
+
+    sort(few);
+    fails += eq_i("sort of 20000 elements of 3 values", sort_errors(few, few0, 3), 0);
+    sort(pipe);
+    fails += eq_i("sort of an ascending-then-descending 20000", sort_errors(pipe, pipe0, n), 0);
+    int[] heap = spread0;
+    _quicksort_c(&heap, len(heap), 2, lambda(const int a, const int b) -> bool { return a < b; });
+    fails += eq_i("quicksort falling back to heapsort below depth 2", sort_errors(heap, spread0, 1000), 0);
+
+    string[] words;
+    for 0..n : i { push(words, pad_left(to_string(spread0[i]), 3)); }
+    sort(spread);
+    fails += eq_i("sort of 20000 elements of 1000 values", sort_errors(spread, spread0, 1000), 0);
+    sort(words);
+    int wrong = 0;
+    for 0..n : i { if (words[i] != pad_left(to_string(spread[i]), 3)) { ++wrong; } }
+    fails += eq_i("sort of 20000 strings of 1000 values", wrong, 0);
+    return fails;
+}
+
 function main() -> int {
     int fails = 0;
+    fails += in_place_pod();
+    fails += sort_shapes();
     int[] a;
     a.push(5); a.push(3); a.push(8); a.push(1); a.push(3); a.push(9);
 

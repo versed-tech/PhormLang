@@ -18,7 +18,6 @@ function even_loop(int n) -> int {
         x = x - 2;
         if (x == 0) { return 1; }
     }
-    return -1;
 }
 
 // A third exit below `lo`: a negative start never reaches 0 or 1 before it.
@@ -31,7 +30,6 @@ function even_floor(int n, int lo) -> int {
         x = x - 2;
         if (x == 0) { return 1; }
     }
-    return -1;
 }
 
 // An accumulator read on both exits, step 4: only starts divisible by 4 reach 0.
@@ -45,7 +43,6 @@ function sum_down4(int n) -> int {
         x = x - 4;
         if (x == 0) { return s; }
     }
-    return -1;
 }
 
 // Upward by 4 to a constant.
@@ -59,7 +56,6 @@ function up_to(int n) -> int {
         x = x + 4;
         if (x == 64) { return s; }
     }
-    return -1;
 }
 
 // Unit step: the count is always exact.
@@ -73,7 +69,6 @@ function count_down1(int n) -> int {
         k = k - 1;
         if (k == 0) { return s; }
     }
-    return -2;
 }
 
 function wide_down(i64 n) -> i64 {
@@ -86,7 +81,6 @@ function wide_down(i64 n) -> i64 {
         x = x - i64(2);
         if (x == i64(0)) { return s; }
     }
-    return i64(-1);
 }
 
 // References: ordered loops (a counted latch) the equality-exit pass does not take.

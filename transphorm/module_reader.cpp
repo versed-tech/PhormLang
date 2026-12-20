@@ -31,6 +31,7 @@ void applyCallableFacts(CallableInfo& ci, const ModuleInterface::FunctionSig& fn
     ci.purity = static_cast<CallableInfo::Purity>(purityFromFlags(flags));
     ci.alwaysTerminates = terminatesFromFlags(flags);
     ci.noReturn = noReturnFromFlags(flags);
+    ci.noDiscard = (flags & FN_NO_DISCARD) != 0;
     ci.inertForActors = (flags & FN_INERT_FOR_ACTORS) != 0;
     if (flags & FN_SYNTHESIZED) ci.synthesized = true;
     if (flags & FN_INSTANTIATION) ci.instantiation = true;

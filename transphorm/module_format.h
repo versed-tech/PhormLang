@@ -700,6 +700,10 @@ enum FunctionFlags : uint16_t {
     // a served body from its entry must know it, or actor code's call to it is not given a charging
     // version (needsChargingSpecialization) and the plain body is charged in place instead.
     FN_INSTANTIATION = 1 << 14,
+    // CallableInfo::noDiscard: the consumer's checker warns a call whose value nothing uses.
+    // An interface fact; without it an imported `#nodiscard` warned only where the body was
+    // transported for inlining, so at -O2 and not at -O0.
+    FN_NO_DISCARD = 1 << 15,
 };
 constexpr uint16_t FN_FIXITY_MASK = FN_OP_PREFIX | FN_OP_POSTFIX | FN_OP_INDEX;
 constexpr uint16_t FN_PURITY_MASK = FN_PURE | FN_CONST;

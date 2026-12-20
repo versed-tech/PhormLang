@@ -147,7 +147,7 @@ function main() -> int {
     int<2><2> called = [[tens(1), tens(2)], [tens(3), tens(4)]];
     fails += eq_i("nested literal of calls", called[0][0] + called[0][1] * 2 + called[1][0] * 3 + called[1][1] * 4, 300);
     u8<4><2> bytes = [[1, 2, 3, 4], [5, 6, 7, 8]];
-    fails += eq_i("nested literal, 4-byte rows", int(bytes[0][3]) + int(bytes[1][0]) * 10, 54);
+    fails += eq_i("nested literal, 4-byte rows", bytes[0][3] + int(bytes[1][0]) * 10, 54);
     int<3><2> wide = [[1, 2, 3], [4, 5, 6]];
     fails += eq_i("nested literal, 12-byte rows", wide[0][2] + wide[1][0] * 10, 43);
     int rows_sum = 0;

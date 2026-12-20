@@ -29,14 +29,19 @@
 //   phorm -O2 bench/gate_bench.phorm [--rounds N] [--workers N] [--threshold F]
 //         [--server-mask HEX] [--client-mask HEX] [--accept] [--gate-run ID]
 // =============================================================================
-import std;
+import string;
+import array;
+import umap;
+import result;
+import math;
+import os;          // allowed_cpus
 import process;
 import fs;
 import args;
-import algorithm;
 import parsing;   // is_digit
 import sqlite;
 import pipeline;
+import stats;       // median, cov_pct
 import results_db;
 import baseline;   // record_machine
 import phorm_build; // exe_path
@@ -127,14 +132,6 @@ function run_round(const Bench* b, const string dir, int workers, u64 server_mas
     return 1e6 * 3.0 / (rps[0] + rps[1] + rps[2]);
 }
 
-function median(const double[] vals) -> double {
-    if (empty(vals)) { return 0.0; }
-    double[] s = vals;
-    sort(s);
-    const size_t n = len(s);
-    return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2.0;
-}
-
 // A benchmark's baseline: the median of the baseline runs' medians, how far those runs spread
 // (their sample SD as a fraction of their mean: the run-to-run noise, which a single run's
 // rounds understate -- echo_threads' rounds agree to ~4% while its runs move ~5%), and how many
@@ -173,13 +170,13 @@ function baseline_of(Db* db, const string machine, const string config) -> Sqlit
     umap<string, double[]> per_kernel;   // kernel -> each run's median
     for per_run : key, vals {
         const size_t hash = find(key, '#');
-        per_kernel[substr(key, hash + 1, len(key) - hash - 1)].push(median(vals));
+        per_kernel[substr(key, hash + 1, len(key) - hash - 1)].push(median(*vals));
     }
     for per_kernel : k, meds {
         Base b;
-        b.us = median(meds);
+        b.us = median(*meds);
         b.runs = int(len(meds));
-        b.run_spread = b.runs >= 2 ? cov_pct(meds) / 100.0 : 0.0;
+        b.run_spread = b.runs >= 2 ? cov_pct(*meds) / 100.0 : 0.0;
         out[k] = b;
     }
     return SqliteResult<umap<string, Base>>::ok(move(out));
@@ -268,7 +265,7 @@ function main(int argc, char** argv) -> int {
             const Base was = base[b.name];
             // The floor, widened by what this benchmark's own noise says a difference of this size
             // could be: three standard errors of this run's median, three SDs of the baseline's runs.
-            const double within = 3.0 * cov / 100.0 / sqrt(double(rounds));
+            const double within = 3.0 * cov / 100.0 / sqrt(rounds);
             const double between = 3.0 * was.run_spread;
             double allowed = floor;
             if (within > allowed) { allowed = within; }

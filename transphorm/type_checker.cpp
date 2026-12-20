@@ -5282,6 +5282,7 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
         if (callable) {
             stmt.functionDecl.mangledName = callable->mangledName;
             callable->declAst = &stmt;
+            callable->noDiscard = stmt.functionDecl.noDiscard;
         }
         if (callable && stmt.functionDecl.isInline) {
             callable->isInline = true;
@@ -5327,6 +5328,7 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
     if (callable) {
         stmt.functionDecl.mangledName = callable->mangledName;
         callable->declAst = &stmt;
+        callable->noDiscard = stmt.functionDecl.noDiscard;
     }
 
     // Validate main() signature: must be main() -> int or
@@ -5823,6 +5825,7 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     bodyContext.reset();
 
     ci->declAst = cloned.get();
+    ci->noDiscard = cloned->functionDecl.noDiscard;
     ci->pendingInlineAst = nullptr;         // rechecked; declAst now authoritative
     noteBorrowBody(ci, cloned.get());
     callables.ownAst(std::move(cloned));
@@ -8456,14 +8459,15 @@ void TypeChecker::warnDiscardedResult(const Node& expr, TypeInfo::ConstPointer t
         }
     } else if (expr.kind == NodeKind::BINARY || expr.kind == NodeKind::UNARY) {
         // An operator is a call written another way, but only a DECLARED one: a built-in (the
-        // `=` of `r = attempt();`) has no declaration, and its value is the assignment's own.
+        // `=` of `r = attempt();`) is lowered in place, and its value is the assignment's own.
+        // Not `declAst`: an imported operator has none unless its body was transported.
         fn = expr.kind == NodeKind::BINARY ? expr.binary.resolvedOp : expr.unary.resolvedOp;
-        if (!fn || !fn->declAst) return;
+        if (!isCallOperator(fn)) return;
         name = Strng("operator ") + (expr.kind == NodeKind::BINARY ? expr.binary.lexeme : expr.unary.lexeme).c_str();
     } else {
         return;
     }
-    const bool marked = fn && fn->declAst && fn->declAst->kind == NodeKind::FUNCTION_DECL && fn->declAst->functionDecl.noDiscard;
+    const bool marked = fn && fn->noDiscard;
     const bool mustUse = (type->unwrap()->flags & callables.types().bits().MUST_USE) != 0;
     if (!marked && !mustUse) return;
     // The type's own name without its arguments (`Result`, not `Result<string,bool>` again).
@@ -16512,6 +16516,10 @@ bool TypeChecker::spliceResolvedComptimeIf(
     std::vector<std::unique_ptr<Node>> spliced;
     if (branch && branch->kind == NodeKind::BLOCK)
         spliced = std::move(branch->block.statements);
+    // A nested `#if` or `#assert` ending the branch is resolved in its turn and marks its own.
+    if (!spliced.empty() && spliced.back() && spliced.back()->kind != NodeKind::COMPTIME_IF &&
+        spliced.back()->kind != NodeKind::ASSERT_DIRECTIVE)
+        spliced.back()->endsComptimeBranch = true;
     stmts.erase(stmts.begin() + i);
     stmts.insert(stmts.begin() + i,
                  std::make_move_iterator(spliced.begin()),
@@ -17399,6 +17407,7 @@ CallableInfo* TypeChecker::registerSpecialization(
     }
     specializedAst->functionDecl.mangledName = specializedCallable->mangledName;
     specializedCallable->instantiation = true;
+    specializedCallable->noDiscard = specializedAst->functionDecl.noDiscard;
     specializedCallable->specializationArgs = specKey;
     // A private template's instance is as private as the template.
     specializedCallable->privateToModule = generic->privateToModule;

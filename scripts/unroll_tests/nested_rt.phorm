@@ -1,3 +1,4 @@
+// Expected warnings: the explicit `i64(...)` casts are part of the loop shape under test.
 import string;
 function main() -> int {
     i64 acc = i64(0);

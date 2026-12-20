@@ -508,7 +508,9 @@ private:
         for (size_t i = 0; i < count; ++i) {
             const Node* s = list[i].get();
             if (!s) continue;
-            if (before && !reported && recording_ && !completes_(*before)) {
+            // After a statement a resolved `#if` left behind, another build or instantiation
+            // takes the other branch and reaches this one.
+            if (before && !reported && recording_ && !before->endsComptimeBranch && !completes_(*before)) {
                 reported = true;
                 warn_("unreachable code: the statement before it never completes", s->getLocation(), "");
             }

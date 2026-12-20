@@ -30,7 +30,7 @@ function main() -> int {
     Boxed bx = Boxed::pair(Pair{4, 5});
     Boxed* bp = &bx;
     Pair got;
-    fails += eq_i("struct payload through a pointer", try_get(bp.pair, &got) ? 1 : 0, 1);
-    fails += eq_i("its fields", got.a * 10 + got.b, 45);
+    fails += eq_i("struct payload through a pointer, and its fields",
+                  try_get(bp.pair, &got) ? got.a * 10 + got.b : -1, 45);
     return fails;
 }

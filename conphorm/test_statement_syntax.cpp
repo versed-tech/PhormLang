@@ -199,6 +199,33 @@ function main() -> int { return 0; }
     CHECK(count == 2);
 }
 
+// A resolved `#if` leaves only its taken branch, so `both<int>`'s `return 0;` follows a return.
+// It is reached by `both<double>` and is not unreachable; a statement after a return INSIDE the
+// branch is dead in every instantiation and still is.
+TEST_CASE("Flow warnings: the statement after a resolved #if is reached in another build", "[warnings][flow]") {
+    const std::string all = flowWarningsOf(R"(
+function<T> both(T v) -> int {
+    #if (T == int)
+        return 1;
+    #endif
+    return 0;
+}
+function<T> inner(T v) -> int {
+    #if (T == int)
+        return 1;
+        print("dead");
+    #endif
+    return 0;
+}
+function main() -> int { return both(1) + both(1.5) + inner(2); }
+)");
+    size_t count = 0;
+    for (size_t at = all.find("unreachable code"); at != std::string::npos; at = all.find("unreachable code", at + 1))
+        ++count;
+    // The `print` only; before the splice was marked, `both<int>`'s `return 0;` made it 2.
+    CHECK(count == 1);
+}
+
 // An assignment is an expression with its target's value after the store (reference ch04,
 // "Type of the left-hand side"). It made no value at all: `(z = 5) + 1` read a garbage register
 // under the JIT and stopped the interpreter.

@@ -9,6 +9,8 @@
 import string;
 import testkit;
 
+// Expected warnings: every comparison of two pointers below, written plain because the plain
+// spelling, comparing through the pointers, is what this test checks.
 #noinline function eqPP(int* p, int* q) -> bool { return p == q; }
 #noinline function nePP(int* p, int* q) -> bool { return p != q; }
 #noinline function ltPP(int* p, int* q) -> bool { return p < q; }
@@ -60,7 +62,7 @@ function main() -> int {
     fails += ok("i64s equal in their low 32 bits are not equal", !ltI64(&hiA, &hiA) && ltI64(&hiA, &hiB));
     fails += ok("==@ still compares addresses", !eqAddr(&a, &b) && eqAddr(&a, &a));
     int* pa = &a;
-    const bool inline_ = pa == &b;
+    const bool inline_ = pa == &b;   // expected warning: the same plain comparison, inline
     fails += ok("a value comparison in main", inline_);
     return fails;
 }

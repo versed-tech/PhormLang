@@ -36,7 +36,8 @@ import optional;
 import result;
 import args;
 import sqlite;
-import pipeline;   // trimmed_mean / cov_pct -- the SAME reduction render_table uses
+import pipeline;   // render_table, best, format_us, split_csv
+import stats;      // trimmed_mean / cov_pct -- the SAME reduction render_table uses
 import results_db; // kRefFloorUs: below it a C++ reference was optimised away; reported, not guessed at
 
 // Never believe a delta smaller than this even if both runs looked quiet.

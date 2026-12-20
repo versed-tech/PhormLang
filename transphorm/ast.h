@@ -1540,6 +1540,11 @@ struct Node {
     // Node type tag
     NodeKind kind;
 
+    // The last statement a resolved `#if` spliced in place of itself. Whether it completes is
+    // this build's or this instantiation's answer only: the statement after it is reached in
+    // another, so it is not called unreachable (FlowWarningWalker::walkList).
+    bool endsComptimeBranch = false;
+
     // Union of all node data types
     union {
         LiteralData literal;

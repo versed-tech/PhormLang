@@ -42,6 +42,7 @@ uint16_t exportCallableFlags(const Function* fn) {
     uint16_t bits = purityFlagBits(static_cast<uint8_t>(fn->callable->purity),
                                    fn->callable->alwaysTerminates);
     if (fn->callable->noReturn) bits |= FN_NO_RETURN;
+    if (fn->callable->noDiscard) bits |= FN_NO_DISCARD;
     if (fn->callable->synthesized) bits |= FN_SYNTHESIZED;
     if (fn->callable->movesOwningArgs) bits |= FN_MOVES_OWNING_ARGS;
     if (fn->callable->inertForActors) bits |= FN_INERT_FOR_ACTORS;

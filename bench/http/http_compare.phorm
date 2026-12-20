@@ -52,6 +52,7 @@ import umap;
 import oset;
 import args;
 import pipeline;
+import stats;      // trimmed_mean
 import httpload;
 import http_servers;
 

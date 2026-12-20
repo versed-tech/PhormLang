@@ -1,6 +1,7 @@
 import string;
 import array;
-import pipeline;   // trimmed_mean, cov_pct, powercfg_pin/restore, turbo_uncapped
+import pipeline;   // best, powercfg_pin/restore, turbo_uncapped
+import stats;      // trimmed_mean, cov_pct
 
 // hmap_ladder.phorm -- prices EVERY difference between bench/kernels/hmap.phorm
 // and gcc's code for the same source, ONE CHANGE PER STEP, for BOTH halves of
@@ -115,7 +116,7 @@ function _pin_affinity(u64 mask) -> void {
 }
 
 function clear_used(u8* used, int cap) -> void {
-    for 0..cap : i { used[i] = u8(0); }
+    for 0..cap : i { used[i] = 0; }
 }
 
 // ===========================================================================
@@ -126,7 +127,7 @@ function clear_used(u8* used, int cap) -> void {
 // L0 -- baseline.
 function l0(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
     int mask = cap - 1;
-    i64 sum = i64(0);
+    i64 sum = 0;
     for 0..n : k {
         int h = k * 31;
         h = (h ^ (h >> 13)) * 17;
@@ -135,7 +136,7 @@ function l0(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
         if (h < 0) { h = -h & mask; }
         while (true) {
             if (used[h] == u8(0)) { break; }
-            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            if (keys[h] == k) { sum = sum + vals[h]; break; }
             h = (h + 1) & mask;
         }
     }
@@ -145,7 +146,7 @@ function l0(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
 // L-D1 -- ONLY k*31 as an additive IV.
 function l_d1(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
     int mask = cap - 1;
-    i64 sum = i64(0);
+    i64 sum = 0;
     int k31 = 0;
     for 0..n : k {
         int h = k31;
@@ -155,7 +156,7 @@ function l_d1(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
         if (h < 0) { h = -h & mask; }
         while (true) {
             if (used[h] == u8(0)) { break; }
-            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            if (keys[h] == k) { sum = sum + vals[h]; break; }
             h = (h + 1) & mask;
         }
         k31 += 31;
@@ -166,7 +167,7 @@ function l_d1(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
 // L-D2 -- L-D1 plus *17 as (x<<4)+x.
 function l_d2(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
     int mask = cap - 1;
-    i64 sum = i64(0);
+    i64 sum = 0;
     int k31 = 0;
     for 0..n : k {
         int h = k31;
@@ -177,7 +178,7 @@ function l_d2(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
         if (h < 0) { h = -h & mask; }
         while (true) {
             if (used[h] == u8(0)) { break; }
-            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            if (keys[h] == k) { sum = sum + vals[h]; break; }
             h = (h + 1) & mask;
         }
         k31 += 31;
@@ -196,7 +197,7 @@ function l_d2(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
 // the LOOP BOUND.
 function l_d3(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
     int mask = cap - 1;
-    i64 sum = i64(0);
+    i64 sum = 0;
     int k31 = 0;
     for 0..n : k {
         int h = k31;
@@ -206,7 +207,7 @@ function l_d3(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
         h = h & mask;
         while (true) {
             if (used[h] == u8(0)) { break; }
-            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            if (keys[h] == k) { sum = sum + vals[h]; break; }
             h = (h + 1) & mask;
         }
         k31 += 31;
@@ -219,7 +220,7 @@ function l_d3(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
 // compiler; what this rung still adds is the register placement. See the CAUTION.
 function l_d4(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
     int mask = cap - 1;
-    i64 sum = i64(0);
+    i64 sum = 0;
     int k31 = 0;
     for 0..n : k {
         int h = k31;
@@ -228,9 +229,9 @@ function l_d4(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
         h = h ^ (h >> 7);
         h = h & mask;
         while (true) {
-            size_t hh = size_t(h);
+            size_t hh = h;
             if (used[hh] == u8(0)) { break; }
-            if (keys[hh] == k) { sum = sum + i64(vals[hh]); break; }
+            if (keys[hh] == k) { sum = sum + vals[hh]; break; }
             h = (h + 1) & mask;
         }
         k31 += 31;
@@ -242,7 +243,7 @@ function l_d4(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
 // full stack, so it is also the whole lookup-side gap.
 function l_d5(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
     int mask = cap - 1;
-    i64 sum = i64(0);
+    i64 sum = 0;
     int k31 = 0;
     for 0..n : k {
         int h = k31;
@@ -251,10 +252,10 @@ function l_d5(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
         h = h ^ (h >> 7);
         h = h & mask;
         while (true) {
-            size_t hh = size_t(h);
+            size_t hh = h;
             u8* slot = used +@ hh;
             if (*slot == u8(0)) { break; }
-            if (keys[hh] == k) { sum = sum + i64(vals[hh]); break; }
+            if (keys[hh] == k) { sum = sum + vals[hh]; break; }
             h = (h + 1) & mask;
         }
         k31 += 31;
@@ -279,7 +280,7 @@ function i0(int* keys, int* vals, u8* used, int cap, int n) -> void {
         if (h < 0) { h = -h & mask; }
         while (true) {
             if (used[h] == u8(0)) {
-                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+                used[h] = 1; keys[h] = k; vals[h] = k * 7 + 1; break;
             }
             if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
             h = (h + 1) & mask;
@@ -299,7 +300,7 @@ function i_d1(int* keys, int* vals, u8* used, int cap, int n) -> void {
         if (h < 0) { h = -h & mask; }
         while (true) {
             if (used[h] == u8(0)) {
-                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+                used[h] = 1; keys[h] = k; vals[h] = k * 7 + 1; break;
             }
             if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
             h = (h + 1) & mask;
@@ -321,7 +322,7 @@ function i_d2(int* keys, int* vals, u8* used, int cap, int n) -> void {
         if (h < 0) { h = -h & mask; }
         while (true) {
             if (used[h] == u8(0)) {
-                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+                used[h] = 1; keys[h] = k; vals[h] = k * 7 + 1; break;
             }
             if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
             h = (h + 1) & mask;
@@ -342,7 +343,7 @@ function i_d3(int* keys, int* vals, u8* used, int cap, int n) -> void {
         h = h & mask;
         while (true) {
             if (used[h] == u8(0)) {
-                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+                used[h] = 1; keys[h] = k; vals[h] = k * 7 + 1; break;
             }
             if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
             h = (h + 1) & mask;
@@ -362,9 +363,9 @@ function i_d4(int* keys, int* vals, u8* used, int cap, int n) -> void {
         h = h ^ (h >> 7);
         h = h & mask;
         while (true) {
-            size_t hh = size_t(h);
+            size_t hh = h;
             if (used[hh] == u8(0)) {
-                used[hh] = u8(1); keys[hh] = k; vals[hh] = k * 7 + 1; break;
+                used[hh] = 1; keys[hh] = k; vals[hh] = k * 7 + 1; break;
             }
             if (keys[hh] == k) { vals[hh] = k * 7 + 1; break; }
             h = (h + 1) & mask;
@@ -386,10 +387,10 @@ function i_d5(int* keys, int* vals, u8* used, int cap, int n) -> void {
         h = h ^ (h >> 7);
         h = h & mask;
         while (true) {
-            size_t hh = size_t(h);
+            size_t hh = h;
             u8* slot = used +@ hh;
             if (*slot == u8(0)) {
-                *slot = u8(1); keys[hh] = k; vals[hh] = k * 7 + 1; break;
+                *slot = 1; keys[hh] = k; vals[hh] = k * 7 + 1; break;
             }
             if (keys[hh] == k) { vals[hh] = k * 7 + 1; break; }
             h = (h + 1) & mask;
@@ -409,7 +410,7 @@ function run_l(int idx, int* keys, int* vals, u8* used, int cap, int n) -> i64 {
         case 4: return l_d4(keys, vals, used, cap, n);
         case 5: return l_d5(keys, vals, used, cap, n);
     }
-    return i64(0);
+    return 0;
 }
 
 function run_i(int idx, int* keys, int* vals, u8* used, int cap, int n) -> void {
@@ -445,9 +446,9 @@ function main() -> int {
     int reps = 6;
     int NR = 6;              // baseline + 5 cumulative rungs
 
-    int* keys = int*(alloc(size_t(cap) * 4));
-    int* vals = int*(alloc(size_t(cap) * 4));
-    u8* used = alloc(size_t(cap));
+    int* keys = alloc(size_t(cap) * 4);
+    int* vals = alloc(size_t(cap) * 4);
+    u8* used = alloc(cap);
 
     // --- correctness gates, BEFORE any timing -----------------------------
     clear_used(used, cap);
@@ -455,7 +456,7 @@ function main() -> int {
     i64 ref = l0(keys, vals, used, cap, n);
     for 1..NR : r {
         clear_used(used, cap);
-        run_i(int(r), keys, vals, used, cap, n);
+        run_i(r, keys, vals, used, cap, n);
         i64 got = l0(keys, vals, used, cap, n);
         if (got != ref) {
             print(`LADDER BROKEN: insert rung {r} builds a different map ({got} != {ref})`);
@@ -466,7 +467,7 @@ function main() -> int {
     clear_used(used, cap);
     i0(keys, vals, used, cap, n);
     for 0..NR : r {
-        i64 got = run_l(int(r), keys, vals, used, cap, n);
+        i64 got = run_l(r, keys, vals, used, cap, n);
         if (got != ref) {
             print(`LADDER BROKEN: lookup rung {r} disagrees ({got} != {ref})`);
             free(keys); free(vals); free(used);
@@ -475,11 +476,11 @@ function main() -> int {
     }
     print(`checksum {ref} (all 12 rungs agree)`);
 
-    _pin_affinity(u64(4));            // core 2, matching the bench default
+    _pin_affinity(4);            // core 2, matching the bench default
     #if (PLATFORM == "Windows")
-    string tok = powercfg_pin(u64(4));
+    string tok = powercfg_pin(4);
     #else
-    string tok = powercfg_pin(u64(0));   // _pin_affinity pins nothing off Windows
+    string tok = powercfg_pin(0);   // _pin_affinity pins nothing off Windows
     #endif
     if (turbo_uncapped()) {
         print("WARNING: turbo is NOT capped (needs an elevated shell).");
@@ -488,11 +489,11 @@ function main() -> int {
 
     // Warmup: JIT entry, page-in and cache fill, so round 1 is not the outlier
     // that skews every reduction after it.
-    i64 sink = i64(0);
-    for 0..NR : w { sink += run_l(int(w), keys, vals, used, cap, n); }
+    i64 sink = 0;
+    for 0..NR : w { sink += run_l(w, keys, vals, used, cap, n); }
     for 0..NR : w {
         clear_used(used, cap);
-        run_i(int(w), keys, vals, used, cap, n);
+        run_i(w, keys, vals, used, cap, n);
     }
 
     // --- phase A: lookup, against the map I0 built ------------------------

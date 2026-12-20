@@ -10,6 +10,9 @@ import array;
 import string;
 import testkit;
 
+// Expected warnings: the explicit conversions between sized integers, which would happen by
+// themselves, are written out because they are what this test checks.
+
 // --- globals (module-export color pattern) ---
 const u32 WHITE   = 0xFFFFFFFF;
 const u8  MAX_U8  = 255;

@@ -13,7 +13,10 @@
 //
 // Run:  phorm -O2 scripts/gl3d_bench.phorm [--frames F] [--shadows SIZE] [COUNT ...]
 //       (counts default to 1000 10000 50000; --shadows turns on a SIZE x SIZE shadow map)
-import std;
+import string;
+import array;
+import os;            // parse_int
+import stats;         // median
 import math;
 import geom;
 import gl_kit;
@@ -24,13 +27,8 @@ import image;         // Color, rgba
 const int W = 1280;
 const int H = 800;
 
-function median(double[]* xs) -> double {
-    sort(*xs);
-    return (*xs)[len(*xs) / 2];
-}
-
 function bench_count(Window* w, Scene3D* s, Mesh3D* box, int count, int frames) -> void {
-    int side = int(ceil(sqrt(double(count))));
+    int side = int(ceil(sqrt(count)));
     float spacing = 1.5f;
     float half = float(side) * spacing * 0.5f;
     Camera3D cam = Camera3D(vec3f(half * 1.2f, -half * 1.6f, half * 1.1f), vec3f(0.0, 0.0, 0.0),
@@ -72,7 +70,7 @@ function bench_count(Window* w, Scene3D* s, Mesh3D* box, int count, int frames) 
         push(finishes, timer_elapsed_us(t2));
         w.swap();
     }
-    print(`{count} instances: poses {int(median(&poses))} us, pack {int(median(&packs))} us, submit {int(median(&submits))} us, finish {int(median(&finishes))} us  (medians of {frames} frames)`);
+    print(`{count} instances: poses {int(median(poses))} us, pack {int(median(packs))} us, submit {int(median(submits))} us, finish {int(median(finishes))} us  (medians of {frames} frames)`);
 }
 
 function main(int argc, char** argv) -> int {

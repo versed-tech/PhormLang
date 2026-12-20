@@ -66,6 +66,7 @@ import fs;
 import os;
 import args;
 import pipeline;
+import stats;      // trimmed_mean
 
 // Split raw text into lines, tolerating the bat's CRLF.
 function _lines(string raw) -> string[] {

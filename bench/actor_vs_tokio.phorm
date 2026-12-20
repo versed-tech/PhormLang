@@ -26,6 +26,7 @@ import optional;
 import fs;
 import args;
 import pipeline;
+import stats;      // trimmed_mean, cov_pct
 import phorm_build;   // exe_path
 import math;
 

@@ -6,6 +6,9 @@
 // in that plain code held its worker from the preempted holder.
 //
 // Each probe does one large piece of json work in an actor and reads its preemptions.
+//
+// Expected warnings, one per probe: "no static stack bound: recursion via json.__dtor_JsonValue".
+// A JsonValue's drop recurses through its nesting, and running that in an actor is the test.
 import string;
 import array;
 import json;
@@ -18,39 +21,39 @@ i64 g_drop_preemptions = -1;
 
 function big_object(int n) -> JsonValue {
     JsonObject members;
-    for 0..n : i { set(&members, `k{i}`, json_int(i64(i))); }
+    for 0..n : i { set(&members, `k{i}`, json_int(i)); }
     return json_obj(members);
 }
 
 actor stringify_probe(int n) {
     const JsonValue v = big_object(n);
-    const i64 before = i64(actor_preemption_count(self()));
+    const i64 before = actor_preemption_count(self());
     const string text = stringify(v);
-    g_stringify_preemptions = len(text) == 0 ? -2 : i64(actor_preemption_count(self())) - before;
+    g_stringify_preemptions = len(text) == 0 ? -2 : actor_preemption_count(self()) - before;
 }
 
 actor parse_probe(int n) {
     const string text = stringify(big_object(n));
-    const i64 before = i64(actor_preemption_count(self()));
+    const i64 before = actor_preemption_count(self());
     const JsonResult<JsonValue> v = json_parse(text);
-    g_parse_preemptions = v.tag != JsonResult<JsonValue>::ok ? -2 : i64(actor_preemption_count(self())) - before;
+    g_parse_preemptions = v.tag != JsonResult<JsonValue>::ok ? -2 : actor_preemption_count(self()) - before;
 }
 
 actor copy_probe(int n) {
     const JsonValue v = big_object(n);
     JsonValue[] copies;
-    const i64 before = i64(actor_preemption_count(self()));
+    const i64 before = actor_preemption_count(self());
     push(&copies, v);   // JsonValue's copy glue, then JsonObject's copy constructor
-    g_copy_preemptions = i64(actor_preemption_count(self())) - before;
+    g_copy_preemptions = actor_preemption_count(self()) - before;
 }
 
 actor drop_probe(int n) {
     i64 before = 0;
     {
         JsonValue v = big_object(n);
-        before = i64(actor_preemption_count(self()));
+        before = actor_preemption_count(self());
     }   // JsonValue's drop glue, then JsonObject's destructor
-    g_drop_preemptions = i64(actor_preemption_count(self())) - before;
+    g_drop_preemptions = actor_preemption_count(self()) - before;
 }
 
 function main() -> int {

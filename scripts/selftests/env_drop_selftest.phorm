@@ -36,8 +36,7 @@ function t_coroutine_literal_capture_lifetimes() -> int {
     {
         auto c = coroutine () -> int { yield int(len(s)); yield 1; };
         int y;
-        try_get(resume(c).Value, &y);
-        f += eq_i("destroyed after one resume", y, 49);
+        f += eq_i("destroyed after one resume", try_get(resume(c).Value, &y) ? y : -1, 49);
     }
     {
         // Never resumed: only the env drop can release the capture.
