@@ -1400,6 +1400,23 @@ TEST_CASE("Const - a constant of len() of an auto table yields to a parameter or
     REQUIRE(rt.diag.hasError("is not a compile-time constant"));
 }
 
+// And of casts of literals: a typed table of numbers (`i64(2000)`), which waited for the statement
+// pass as a cast was not a literal.
+TEST_CASE("Const - a struct field sized by len() of a const auto table of casts", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        const auto CLOCKS = [i64(2000), i64(10000), i64(30000)];
+        struct Counts { i64<len(CLOCKS)> n; }
+        i64<len(CLOCKS) * 2> g_hist;
+        function main() -> int {
+            Counts c;
+            const i64 last = CLOCKS[2];
+            return int(len(c.n)) - 3 + int(len(g_hist)) - 6 + int(last / 10000) - 3;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
 // And of variants with literal payloads.
 TEST_CASE("Const - a struct field sized by len() of a const auto table of payload variants", "[const][exec]") {
     auto result = Runtime().run(R"(
