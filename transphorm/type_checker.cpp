@@ -5021,7 +5021,8 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
 
 // Helper to register declarations from a statement (handles BLOCK nodes for 'from' blocks)
 // Whether `e` is made of literals alone -- numbers, characters, strings, null, and buffer and
-// struct literals of those -- so its type depends on no declaration.
+// struct literals and enum variants of those -- so its type depends on no declaration after it
+// (a struct literal's struct and a variant's enum are declared above it).
 static bool literalOnly(const Node& e) {
     switch (e.kind) {
         case NodeKind::LITERAL:
@@ -5030,7 +5031,8 @@ static bool literalOnly(const Node& e) {
         case NodeKind::NULL_LITERAL:
             return true;
         case NodeKind::BUFFER_LITERAL:
-        case NodeKind::STRUCT_LITERAL: {
+        case NodeKind::STRUCT_LITERAL:
+        case NodeKind::ENUM_VARIANT_EXPR: {
             bool all = true;
             e.forEachChild([&all](const Node& c) { if (!literalOnly(c)) all = false; });
             return all;

@@ -1297,3 +1297,38 @@ TEST_CASE("Const - a struct sized by a table declared below it is refused", "[co
     REQUIRE(rt.diag.hasErrors());
     REQUIRE(rt.diag.hasError("is not a compile-time constant"));
 }
+
+// A table of enum variants is made of literals too: deduced as it is registered, it sizes a
+// struct below it. It waited for the statement pass, after the struct was laid out, and the
+// field's length was "not a compile-time constant".
+TEST_CASE("Const - a struct field sized by len() of a const auto table of enum variants", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Goal : u8 { vpip, pfr, wtsd }
+        const auto GOALS = [Goal::vpip, Goal::pfr, Goal::wtsd];
+        struct Scored { bool<len(GOALS)> on; }
+        function main() -> int {
+            Scored s;
+            int at = 0;
+            for GOALS : g, k { if (*g == Goal::wtsd) { s.on[k] = true; at = int(k); } }
+            return int(sizeof<Scored>()) - 3 + int(len(s.on)) - 3 + at - 2 + (s.on[2] ? 0 : 1);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// And of variants with literal payloads.
+TEST_CASE("Const - a struct field sized by len() of a const auto table of payload variants", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Shape : u8 { dot, square(int) }
+        const auto SHAPES = [Shape::dot(), Shape::square(3), Shape::square(5)];
+        struct Seen { int<len(SHAPES)> by; }
+        function main() -> int {
+            Seen s;
+            for SHAPES : x, k { ++s.by[k]; }
+            return int(len(s.by)) - 3 + s.by[0] + s.by[1] + s.by[2] - 3;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
