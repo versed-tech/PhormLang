@@ -33,7 +33,7 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>                        // insertPosBeforeTerminators (shared hoist point)
 #include <transphorm/cfg/transforms/loop_invariance.h>                 // loopDedicatedPreheader
 #include <transphorm/cfg/transforms/remat.h>
-#include <transphorm/cfg/transforms/ssa_pipeline.h>                    // allocatableGprCount -- the allocator's k
+#include <transphorm/cfg/transforms/reg_budget.h>                    // allocatableGprCount -- the allocator's k
 #include <transphorm/cfg/transforms/ssa_rename.h>
 #include <transphorm/cfg/vreg_minter.h>                 // the one way to mint a fresh vreg
 #include <transphorm/cfg/ymm_legacy.h>                  // firstStayingLegacyInYmm: the vector speculation gate
@@ -826,7 +826,7 @@ void LicmLoopRun::decideHoists() {
         if (rematGate) {
             VReg d = InstrAccess::getDef(cand);
             if (d != NO_REG && useInLoop.count(d) != 0 &&
-                isRematerializable(d, defOf, 0)) {
+                isRematerializable(d, defOf, /*argSlots=*/nullptr, 0)) {
                 if (cfgDebugActive())
                     CFG_DEBUG_PRINT("LICM",
                                     "      DECLINE %s : rematerializable root (%d in-loop use(s))\n",

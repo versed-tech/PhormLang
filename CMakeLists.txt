@@ -163,6 +163,59 @@ file(GLOB TRANSPHORM_SRC CONFIGURE_DEPENDS
 # --- inphorm : self-emit x86-64 byte encoder (no transphorm dep) -------------
 add_library(inphorm STATIC ${INPHORM_SRC})
 
+# --- cophorm + prephorm : the generator of inphorm/enc_table.gen.cpp ----------
+# As on Windows (cophorm.vcxproj, prephorm.vcxproj): cophorm is the encoder's table-free half,
+# prephorm learns each row's encoding by assembling probes with FASM and writes the table and
+# the encoder-matrix goldens. FASM is libfasm.so here, FASMX64.DLL there: not in the
+# repository, so it is deps/libfasm.so or the FASM_SO environment variable at configure time.
+# Without it the committed table is used and nothing below runs.
+set(COPHORM_SRC instr_table ir_ops encode_row encode_primitives mem_access mach_buffer
+    operand_constraints instr_format vreg phys_reg_set color_set)
+list(TRANSFORM COPHORM_SRC PREPEND ${CMAKE_SOURCE_DIR}/inphorm/)
+list(TRANSFORM COPHORM_SRC APPEND .cpp)
+set(PHORM_FASM_SO "" CACHE FILEPATH "libfasm.so for prephorm (default: deps/libfasm.so, else $FASM_SO)")
+if(NOT PHORM_FASM_SO)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/deps/libfasm.so)
+    set(PHORM_FASM_SO ${CMAKE_SOURCE_DIR}/deps/libfasm.so CACHE FILEPATH "" FORCE)
+  elseif(DEFINED ENV{FASM_SO} AND EXISTS "$ENV{FASM_SO}")
+    set(PHORM_FASM_SO "$ENV{FASM_SO}" CACHE FILEPATH "" FORCE)
+  endif()
+endif()
+if(PHORM_FASM_SO AND NOT WIN32)
+  add_library(cophorm STATIC ${COPHORM_SRC})
+  file(GLOB PREPHORM_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/prephorm/*.cpp)
+  add_executable(prephorm ${PREPHORM_SRC})
+  target_link_libraries(prephorm PRIVATE cophorm ${CMAKE_DL_LIBS})
+  # libfasm.so beside prephorm, found through the $ORIGIN runpath (dlopen searches the
+  # caller's DT_RUNPATH), as FASMX64.DLL is found beside prephorm.exe.
+  set_target_properties(prephorm PROPERTIES BUILD_RPATH "$ORIGIN")
+  add_custom_command(TARGET prephorm POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PHORM_FASM_SO} $<TARGET_FILE_DIR:prephorm>/libfasm.so)
+  # The regeneration, when the table, its shapes or the generator changed (the MSBuild target's
+  # Inputs). prephorm rewrites both files on every run and exits 0 (unchanged) or 3 (changed),
+  # both success. The stamp, not the tracked files, is the OUTPUT: a custom command's outputs
+  # and byproducts are deleted by `make clean`. inphorm depends on the target, so the fresh
+  # table compiles in the same build.
+  set(ENC_TABLE_INPUTS
+      ${CMAKE_SOURCE_DIR}/inphorm/instr_table.cpp ${CMAKE_SOURCE_DIR}/inphorm/instr_table.h
+      ${CMAKE_SOURCE_DIR}/inphorm/ir_ops.h ${CMAKE_SOURCE_DIR}/inphorm/enc_table.h ${PREPHORM_SRC})
+  file(GLOB PREPHORM_HDR CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/prephorm/*.h)
+  list(APPEND ENC_TABLE_INPUTS ${PREPHORM_HDR})
+  add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/enc_table.stamp
+    COMMAND sh -c "\"$0\" --write --out \"$1\" --write-matrix-goldens \"$2\"; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 3 ]"
+            $<TARGET_FILE:prephorm> ${CMAKE_SOURCE_DIR}/inphorm/enc_table.gen.cpp
+            ${CMAKE_SOURCE_DIR}/inphorm/encoder_matrix.goldens
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/enc_table.stamp
+    DEPENDS prephorm ${ENC_TABLE_INPUTS}
+    COMMENT "prephorm : regenerating enc_table.gen.cpp (table or generator changed)"
+    VERBATIM)
+  add_custom_target(regen_enc_table DEPENDS ${CMAKE_BINARY_DIR}/enc_table.stamp)
+  add_dependencies(inphorm regen_enc_table)
+  message(STATUS "prephorm: regenerating the encoder table with ${PHORM_FASM_SO}")
+else()
+  message(STATUS "prephorm: no libfasm.so (deps/ or FASM_SO): the committed enc_table.gen.cpp is used")
+endif()
+
 # --- platphorm : runtime layer (actor scheduler, fibers, context switch, I/O).
 #     Does NOT link the encoder: the context-switch stub's bytes are frozen and
 #     committed (context_switch_blob.gen.cpp), so nothing here emits at runtime.

@@ -120,6 +120,9 @@ const char* fasm_kind_name(InstrDesc::FasmKind k) {
         case InstrDesc::FasmKind::AVX_3OP_RRI:       return "AVX_3OP_RRI";
         case InstrDesc::FasmKind::EVEX_EXTRACT_256_RRI: return "EVEX_EXTRACT_256_RRI";
         case InstrDesc::FasmKind::EVEX_INSERT_256_RRI: return "EVEX_INSERT_256_RRI";
+        case InstrDesc::FasmKind::EVEX_EXTRACT_128_RRI: return "EVEX_EXTRACT_128_RRI";
+        case InstrDesc::FasmKind::EVEX_INSERT_128_RRI: return "EVEX_INSERT_128_RRI";
+        case InstrDesc::FasmKind::EVEX_3OP_RRI: return "EVEX_3OP_RRI";
         case InstrDesc::FasmKind::EVEX_SHIFT_IMM_RRI: return "EVEX_SHIFT_IMM_RRI";
         case InstrDesc::FasmKind::EVEX_3OP_RR:       return "EVEX_3OP_RR";
         case InstrDesc::FasmKind::KMASK_FROM_GPR:    return "KMASK_FROM_GPR";
@@ -571,15 +574,7 @@ InferResult run_vex_inference(const InstrDesc& d) {
         case InstrDesc::FasmKind::AVX_EXTRACT_RRI:
             if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
             return infer_avx_extract_rri(d.fasm_mnemonic, "xmm0, ymm1, 0");
-        case InstrDesc::FasmKind::EVEX_EXTRACT_256_RRI:   // EVEX only: no VEX cell (evexFormOf)
-        case InstrDesc::FasmKind::EVEX_INSERT_256_RRI:
-        case InstrDesc::FasmKind::EVEX_SHIFT_IMM_RRI:
-        case InstrDesc::FasmKind::EVEX_3OP_RR:
-        case InstrDesc::FasmKind::EVEX_CMP_K_RRI:
-        case InstrDesc::FasmKind::EVEX_CMP_K_RMI:
-        case InstrDesc::FasmKind::EVEX_GATHER:
-        case InstrDesc::FasmKind::EVEX_GATHER_HALF_INDEX:
-        case InstrDesc::FasmKind::EVEX_VEC_FROM_K:
+        PHORM_CASES_EVEX_ONLY_FASM_KINDS:   // EVEX only: no VEX cell (evexFormOf)
             r.ok = true;
             return r;
         case InstrDesc::FasmKind::AVX_GPR_FROM_XMM_RI:

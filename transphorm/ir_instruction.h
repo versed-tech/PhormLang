@@ -318,7 +318,19 @@ enum InstrFlags : InstrFlagBits {
     // lowering may write a register and restore it.
     FLAG_LOWERED             = 1u << 30,
 
-    // No free bit.
+    // On an FP add or subtract: Ssa::FpRecurrenceMark found it on a loop-carried chain of a
+    // loop with too few chains to hide an FMA's latency, so FpContract leaves it unfused.
+    // Decided once, on the loop as written, and carried by every copy and packed form of the
+    // add, so a peeled, unrolled or vectorized copy rounds as the scalar one does.
+    FLAG_FP_UNFUSED          = 1u << 0,
+
+    // On a frame-slot `lea P,[rsp+C]`: LeaBaseFold found every read of P to be a mem op's
+    // base or a MEM_COPY / MEM_ZERO address, which it cannot rebase until emitLowerRuntimeOps
+    // expands them into moves. The emitter folds the lea after that expansion, and only on
+    // this mark, so the fold keeps the opt level the pipeline ran it at.
+    FLAG_FOLD_AFTER_LOWERING = 1u << 1,
+
+    // Free: none.
 
     // FLAG_LOCK (bit 19) and FLAG_SETCC_BYTE (bit 20) are defined in
     // inphorm/encoder_instruction.h -- the encoder consumes them (encode_row emits the
@@ -343,7 +355,8 @@ constexpr bool flagBitsAreDistinct() {
         FLAG_PROMO_PRELOAD, FLAG_CALL_DIRECT_REL32, FLAG_LOCK, FLAG_SETCC_BYTE,
         FLAG_ACTOR_DISPATCH, FLAG_DROP_CALL, FLAG_BRANCH_UNLIKELY,
         FLAG_BRANCH_LIKELY, FLAG_STORE_AFTER_DEF, FLAG_TBAA_INT, FLAG_TBAA_FP,
-        FLAG_FMA_LOAD_ADDEND, FLAG_FMA_LOAD_MUL, FLAG_READS_CONST};
+        FLAG_FMA_LOAD_ADDEND, FLAG_FMA_LOAD_MUL, FLAG_READS_CONST, FLAG_LOWERED, FLAG_FP_UNFUSED,
+        FLAG_FOLD_AFTER_LOWERING};
     InstrFlagBits seen = 0;
     for (InstrFlagBits f : all) {
         if (f == 0 || (f & (f - 1)) != 0 || (seen & f) != 0) return false;

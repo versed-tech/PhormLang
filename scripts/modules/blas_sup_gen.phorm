@@ -1,5 +1,6 @@
-// blas_sup_gen -- generates the small, unpacked GEMM kernel family (BLIS's gemmsup): every MR x W tile kernel an edge needs, written once as a generator and grafted
-// into blas_kernels. Compile-time only: nothing here runs in a program.
+// blas_sup_gen -- generates the GEMM kernels: the small, unpacked family (BLIS's gemmsup), every
+// MR x W tile kernel an edge needs, and the packed microkernel (gemm_ukr), each written once as a
+// generator and grafted into blas_kernels. Compile-time only: nothing here runs in a program.
 //
 // An rv kernel computes one m_r x w tile of a row-stored C over k steps:
 //     C = alpha * (A B) + beta * C
@@ -8,9 +9,12 @@
 // being read. coef holds [alpha, beta]. Strides are in elements.
 //
 // A width is at most two vector PIECES, which is what keeps every kernel inside 16 registers:
-// B's pieces in ymm0 / ymm1, A's broadcasts alternating ymm2 / ymm3, and the accumulators
-// ymm4.. (row i, piece p at 4 + i * pieces + p; 6 rows x 2 pieces is ymm4-15). An edge wider
-// than one kernel is split by the caller into kernels of the widths below.
+// B's pieces in registers 0 / 1, A's broadcasts alternating 2 / 3, and the accumulators 4..
+// (row i, piece p at 4 + i * pieces + p; 6 rows x 2 pieces is 4-15). A piece is a ymm, or a
+// zmm on a 512-bit target (vec_bytes), which doubles every width in the same registers: at the
+// robots solver's 24 x 24 x 12 Trans x NoTrans product (Zen 5, 2026-12-18) 1.70x OpenBLAS's
+// time became 1.24x. An edge wider than one kernel is split by the caller into kernels of the
+// widths below.
 import std;
 import macro;
 
@@ -25,6 +29,17 @@ struct SupIsa {
     i64[] widths;      // the kernel widths, widest first
 }
 
+// The widest piece, the target's vector width: a 512-bit target (VECTOR_WIDTH, from the CPU or
+// --flag vector-width) takes zmm pieces, so a two-piece row is twice as wide in the same
+// sixteen registers (6 x 16 doubles where 256 bits gives 6 x 8).
+function vec_bytes() -> i64 {
+    #if (VECTOR_WIDTH == 512)
+    return 64;
+    #else
+    return 32;
+    #endif
+}
+
 function sup_isa_d() -> SupIsa {
     SupIsa i;
     i.tag = "d";
@@ -33,7 +48,7 @@ function sup_isa_d() -> SupIsa {
     i.p = "PD";
     i.s = "SD";
     i.bcast = "VBROADCASTSD";
-    i.widths = [8, 6, 4, 2, 1];
+    i.widths = vec_bytes() == 64 ? [16, 8, 6, 4, 2, 1] : [8, 6, 4, 2, 1];
     return i;
 }
 
@@ -45,12 +60,12 @@ function sup_isa_s() -> SupIsa {
     i.p = "PS";
     i.s = "SS";
     i.bcast = "VBROADCASTSS";
-    i.widths = [16, 12, 8, 4, 2, 1];
+    i.widths = vec_bytes() == 64 ? [32, 16, 12, 8, 4, 2, 1] : [16, 12, 8, 4, 2, 1];
     return i;
 }
 
-// A piece of a tile row: 32 bytes (ymm), 16 (xmm), 8 (the low half of an xmm, two floats) or
-// one element; at `off` bytes into the row.
+// A piece of a tile row: 64 bytes (zmm, a 512-bit target only), 32 (ymm), 16 (xmm), 8 (the low
+// half of an xmm, two floats) or one element; at `off` bytes into the row.
 struct Piece {
     i64 bytes;
     i64 off;
@@ -61,7 +76,7 @@ function pieces_of(SupIsa* isa, i64 w) -> Piece[] {
     Piece[] out;
     i64 left = w * isa.size;
     i64 off = 0;
-    i64[] sizes = [32, 16, 8];
+    i64[] sizes = vec_bytes() == 64 ? [64, 32, 16, 8] : [32, 16, 8];
     for sizes : sz {
         while (left >= *sz && (*sz >= isa.size * 2 || *sz == isa.size)) {
             Piece p;
@@ -81,8 +96,13 @@ function pieces_of(SupIsa* isa, i64 w) -> Piece[] {
     return out;
 }
 
-// The register of a piece's size: ymm for 32 bytes, else its xmm.
-function reg(Piece* p, int n) -> string { return p.bytes == 32 ? `ymm{n}` : `xmm{n}`; }
+// The register of a piece's size: zmm for 64 bytes, ymm for 32, else its xmm.
+function reg(Piece* p, int n) -> string { return p.bytes == 64 ? `zmm{n}` : p.bytes == 32 ? `ymm{n}` : `xmm{n}`; }
+
+// The register a broadcast for a row whose widest piece is `p` writes: zmm under a zmm piece
+// (a ymm write would zero the upper half the zmm FMAs read), else ymm (VBROADCASTSD has no xmm
+// form, and the narrower pieces read its low lanes).
+function bcast_reg(Piece* p, int n) -> string { return p.bytes == 64 ? `zmm{n}` : `ymm{n}`; }
 
 // A vector move of a piece between `r` and memory `m` (load when `load`).
 function vmove(SupIsa* isa, Piece* p, const string r, const string m, bool load) -> string {
@@ -113,6 +133,10 @@ function a_row(i64 i) -> string {
     if (r == 1) { return `[{base} + r8]`; }
     return `[{base} + r8*2]`;
 }
+
+// The rv kernels' heights, 1 .. RV_ROWS: six rows of two pieces fill registers 4-15. Grafted
+// as SUP_ROWS, the band a caller splits a taller tile into.
+const i64 RV_ROWS = 6;
 
 function sup_rv_name(SupIsa* isa, i64 m, i64 w) -> string { return `sup_rv_{isa.tag}{m}x{w}`; }
 
@@ -155,7 +179,7 @@ function sup_rv_src(SupIsa* isa, i64 m, i64 w) -> string {
     for 0..np : q { s += vmove(isa, &ps[q], reg(&ps[q], int(q)), `[r9 + {ps[q].off}]`, true); }
     for 0..m : i {
         const int br = 2 + int(i % 2);
-        s += `        {isa.bcast} ymm{br}, {a_row(i)};\n`;
+        s += `        {isa.bcast} {bcast_reg(&ps[0], br)}, {a_row(i)};\n`;
         for 0..np : q {
             const int acc = 4 + int(i * np + q);
             s += arith(isa, &ps[q], "VFMADD231", reg(&ps[q], acc), reg(&ps[q], int(q)), reg(&ps[q], br));
@@ -179,8 +203,8 @@ function sup_rv_src(SupIsa* isa, i64 m, i64 w) -> string {
 function epilogue(SupIsa* isa, const string name, i64 m, Piece[]* ps) -> string {
     const i64 np = i64(len(*ps));
     string s = `        {name}_post:\n`;
-    s += `        {isa.bcast} ymm0, [rdx];\n`;
-    s += `        {isa.bcast} ymm3, [rdx + {isa.size}];\n`;
+    s += `        {isa.bcast} {bcast_reg(&(*ps)[0], 0)}, [rdx];\n`;
+    s += `        {isa.bcast} {bcast_reg(&(*ps)[0], 3)}, [rdx + {isa.size}];\n`;
     for 0..m : i {
         for 0..np : q {
             Piece* p = &(*ps)[q];
@@ -242,10 +266,10 @@ function clobbers(i64 accs, bool r12) -> string {
 function sup_rv_dispatch_src(SupIsa* isa) -> string {
     const string e = isa.elem;
     string s = `export function sup_rv(i64 m, i64 w, i64 count, i64 k, const {e}* a, i64 rsa, i64 csa, i64 sa, const {e}* b, i64 rsb, i64 sb, {e}* c, i64 rsc, i64 sc, const {e}* coef) -> void {{\n`;
-    s += "    switch (m * 32 + w) {\n";
-    for 1..7 : m {
+    s += "    switch (m * 64 + w) {\n";   // widths reach 32 (floats at 512 bits)
+    for 1..RV_ROWS + 1 : m {
         for isa.widths : w {
-            s += `        case {i64(m) * 32 + *w}: {sup_rv_name(isa, i64(m), *w)}(count, k, a, rsa, csa, sa, b, rsb, sb, c, rsc, sc, coef); return;\n`;
+            s += `        case {m * 64 + *w}: {sup_rv_name(isa, m, *w)}(count, k, a, rsa, csa, sa, b, rsb, sb, c, rsc, sc, coef); return;\n`;
         }
     }
     s += "    }\n";
@@ -384,13 +408,74 @@ function sup_rd_width_src() -> string {
     return s;
 }
 
+// ---- the packed microkernel: C = alpha * (Ap Bp) + beta * C over one MR x NR tile ----
+//
+// Ap is MR elements a k step and Bp NR (blas_kernels' packed panels), so the loop is rv's with
+// both pointers moving by a panel row and no strides. A row is two pieces of the target's vector
+// width (NR 8 doubles / 16 floats at 256 bits, 16 / 32 at 512), and MR fills the register file
+// with accumulators past rv's four (registers 4 .. 4 + 2 MR): six rows in AVX2's sixteen, fourteen
+// in AVX-512's thirty-two (BLIS's skx kernel is the same 14 rows of two zmm).
+function ukr_rows() -> i64 { return vec_bytes() == 64 ? 14 : 6; }
+function ukr_cols(SupIsa* isa) -> i64 { return 2 * vec_bytes() / isa.size; }
+
+function gemm_ukr_src(SupIsa* isa) -> string {
+    const i64 mr = ukr_rows();
+    const i64 nr = ukr_cols(isa);
+    Piece[] ps = pieces_of(isa, nr);
+    const string e = isa.elem;
+    const string name = `ukr_{isa.tag}{mr}x{nr}`;
+    string s = `export function gemm_ukr(i64 k, const {e}* ap, const {e}* bp, {e}* c, i64 ldc, const {e}* coef) -> void {{\n`;
+    s += `    const i64 ldc_bytes = ldc * {isa.size};\n`;
+    s += "    #asm in(rax, ap), in(r9, bp), in(rcx, c), in(rdi, ldc_bytes), in(rsi, k), in(rdx, coef),\n";
+    s += `         {clobbers(mr * 2, false)}\n`;
+    s += "    {\n";
+    for 0..mr * 2 : x { s += `        VXORPS ymm{4 + x}, ymm{4 + x}, ymm{4 + x};\n`; }
+    s += "        TEST rsi, rsi;\n";
+    s += `        JE {name}_post;\n`;
+    s += `        {name}_loop:\n`;
+    for 0..2 : q { s += vmove(isa, &ps[q], reg(&ps[q], int(q)), `[r9 + {ps[q].off}]`, true); }
+    for 0..mr : i {
+        const int br = 2 + int(i % 2);
+        s += `        {isa.bcast} {bcast_reg(&ps[0], br)}, [rax + {i * isa.size}];\n`;
+        for 0..2 : q {
+            s += arith(isa, &ps[q], "VFMADD231", reg(&ps[q], 4 + int(i * 2) + int(q)), reg(&ps[q], int(q)), reg(&ps[q], br));
+        }
+    }
+    s += `        ADD rax, {mr * isa.size};\n`;
+    s += `        ADD r9, {nr * isa.size};\n`;
+    s += "        DEC rsi;\n";
+    s += `        JNE {name}_loop;\n`;
+    s += epilogue(isa, name, mr, &ps);
+    s += "        VZEROUPPER;\n";
+    s += "    }\n";
+    s += "}\n";
+    return s;
+}
+
+// Both precisions' packed microkernels and their tile shapes (DGEMM_MR ..., for the packing and
+// the blocked loop), as declarations to graft.
+export function gemm_ukr_kernels() -> Syntax {
+    string[] keep;
+    SupIsa[] isas = [sup_isa_d(), sup_isa_s()];
+    for isas : isa {
+        const string up = isa.tag == "d" ? "DGEMM" : "SGEMM";
+        push(keep, gemm_ukr_src(isa));
+        push(keep, `export const i64 {up}_MR = {ukr_rows()};\n`);
+        push(keep, `export const i64 {up}_NR = {ukr_cols(isa)};\n`);
+    }
+    char*[] srcs;
+    for 0..keep.len() : i { srcs.push(keep[i].data()); }
+    return quote { #@srcs; };
+}
+
 // Every rv and rd kernel of both precisions and their dispatchers, as declarations to graft.
 export function sup_kernels() -> Syntax {
     string[] keep;
     SupIsa[] isas = [sup_isa_d(), sup_isa_s()];
+    push(keep, `export const i64 SUP_ROWS = {RV_ROWS};   // the tallest rv kernel\n`);
     for isas : isa {
-        for 1..7 : m {
-            for isa.widths : w { push(keep, sup_rv_src(isa, i64(m), *w)); }
+        for 1..RV_ROWS + 1 : m {
+            for isa.widths : w { push(keep, sup_rv_src(isa, m, *w)); }
         }
         push(keep, sup_rv_dispatch_src(isa));
         push(keep, sup_rv_width_src(isa));

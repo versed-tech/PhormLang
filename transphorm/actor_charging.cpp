@@ -134,6 +134,7 @@ CallableInfo* chargingCallable(CallableRegistry& callables, const CallableInfo* 
     // What a caller's code generation reads off its callee. Purity is left uninferred: a charging
     // version may yield, so it must never be treated as pure.
     ci->noReturn = plain->noReturn;
+    ci->noDiscard = plain->noDiscard;
     ci->movesOwningArgs = plain->movesOwningArgs;
     ci->borrowFacts = plain->borrowFacts;
     ci->instantiation = plain->instantiation;

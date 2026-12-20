@@ -11,6 +11,8 @@
 // sherlock 1 MB, "QZXJ" (0 first+last candidates) times the scan and "http" (965) adds
 // the candidate path.
 
+import bits;   // ctz: a match mask's lowest set bit
+
 function probe_verify(u8* src, size_t cand, u8* needle, size_t m) -> bool {
     for 1..m - 1 : k {
         u8 b = src[cand + k];

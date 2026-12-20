@@ -167,16 +167,12 @@ TEST_CASE("Listing fidelity - every expanding kind shows each machine instructio
         CHECK(has(fp, vex ? R"(\n  vaddsd xmm\d+, xmm\d+, \[rip -> const pool\]\n)"
                           : R"(\n  addsd xmm\d+, \[rip -> const pool\]\n)"));
         CHECK(has(fp, R"(\n  db( 0x[0-9A-F]{2},){7} 0x[0-9A-F]{2}\n)"));
-        // A non-commutative op whose result lands in its second source: the 3-operand form
-        // writes it directly; legacy SSE spills the source and subtracts it from memory.
+        // A non-commutative op whose result lands in its second source: the 3-operand VEX form
+        // writes it directly at every level, legacy SSE included (every target has AVX: isa
+        // v3 or v4), so no scratch store to the stack.
         const std::string sub = listingOf(all, "fpsub");
-        if (vex) {
-            CHECK(has(sub, R"(\n  vsubsd xmm\d+, xmm\d+, xmm\d+\n)"));
-            CHECK_FALSE(has(sub, R"(movsd \[rsp)"));
-        } else {
-            CHECK(has(sub, R"(\n  movsd \[rsp \+ \d+\], xmm\d+\n)"));
-            CHECK(has(sub, R"(\n  subsd xmm\d+, \[rsp \+ \d+\]\n)"));
-        }
+        CHECK(has(sub, R"(\n  vsubsd xmm\d+, xmm\d+, xmm\d+\n)"));
+        CHECK_FALSE(has(sub, R"(movsd \[rsp)"));
     }
     // Stack probe: all eight instructions, branch targets as offsets.
     CHECK(has(listingOf(all, "bigframe"),

@@ -368,6 +368,7 @@ function main() -> int {
     { GBox<GBox<int>> nested = GBox<GBox<int>>{GBox<int>{42}}; fails += eq_i("generic struct nested", nested.value.value, 42); }
     { GBox<int> b = GBox<int>{55}; fails += eq_i("generic struct as function param", g_unbox(b), 55); }
     { GBox<int> a = GBox<int>{10}; GBox<int> b = GBox<int>{20}; fails += eq_i("generic struct spec caching", a.value + b.value, 30); }
+    // Expected warning: the specific constructor called explicitly is what this checks.
     { GBoxSC<int> b = GBoxSC(5); fails += eq_i("generic struct specific ctor", b.value, 105); }
     { GBoxTC<int> b = GBoxTC<int>{77}; fails += eq_i("generic struct template ctor auto-spec", b.value, 77); }
     { g_dtorRan = 0; { GBoxDtor<int> b = GBoxDtor<int>{42}; } fails += eq_i("generic struct template destructor", g_dtorRan, 1); }
@@ -400,6 +401,7 @@ function main() -> int {
     { GContainer<string> c = GContainer<string>{["hello", "world"]};
       fails += eq_s("generic struct T[] field string 0", c.items[0], "hello");
       fails += eq_s("generic struct T[] field string 1", c.items[1], "world"); }
+    // Expected warning, these two: `+` on the two pointers `get` returns adds their values.
     { omap<string, int> m = {"a": 1, "b": 2}; GBox<omap<string, int>> b = GBox<omap<string, int>>{m};
       fails += eq_i("generic struct omap field", get(b.value, "a") + get(b.value, "b"), 3); }
     { umap<string, int> m = {"x": 10, "y": 20}; GBox<umap<string, int>> b = GBox<umap<string, int>>{m};

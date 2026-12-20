@@ -164,6 +164,12 @@ public:
         return it == exprsByOperand_.end() ? kNone : it->second;
     }
 
+    // The ids of every expression a CALL kills: the frame-slot LEAs. Their value
+    // survives a call, but one `lea` after it is cheaper than holding the address in a
+    // callee-saved register across it (a push and a pop, and a register taken). The same
+    // index role as exprsUsingOperand: killsExpr renders the verdict, this says whom to ask.
+    const std::vector<uint32_t>& exprsKilledByCall() const { return callKilled_; }
+
 private:
     // The function the current expression table belongs to. Needed because an ASM_BLOCK's set of
     // written registers lives in its payload on the Function, while `InstrAccess::getDef` -- what
@@ -186,6 +192,10 @@ private:
     // is still asked about each candidate -- the index only narrows WHO it is asked
     // about -- so CSE and these block sets never disagree about a kill.
     std::unordered_map<VReg, std::vector<uint32_t>> exprsByOperand_;
+
+    // exprsKilledByCall's list, and the same fact per expression id for killsExpr.
+    std::vector<uint32_t> callKilled_;
+    std::vector<bool> isCallKilled_;
 
     void collectExpressions(CFG& cfg);
     void buildOperandIndex();

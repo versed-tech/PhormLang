@@ -1,0 +1,115 @@
+// vec3_args kernel -- bench tool input (pure module, no imports but math).
+//
+// WHAT IT MEASURES: how small 3-vector structs cross function boundaries, the
+// shapes the robots engine's GJK port (physics_contact.convexS2D and the convex
+// supports) is built from and runs about 1.5x slower than MuJoCo's C on. Each
+// kernel isolates one shape:
+//
+//   vec3_forward     a #noinline function taking three `const V3` by value and
+//                    passing them on to another #noinline one (convexS2D handing
+//                    s1, s2, s3 to convexProjectOriginPlane). Under SysV a
+//                    24-byte struct travels in memory, so one copy into the
+//                    outgoing area is the ABI's; any other copy is ours.
+//   vec3_inline      the same two functions without #noinline: whether the
+//                    inliner takes leaves of this size (gcc and clang do).
+//   vec3_support     a #noinline ellipsoid support (convexEllipsoidSupport) whose
+//                    inlinable helpers take the object's `const double<9>` rotation
+//                    by value (convexMatTVec3, convexGlobalCoord).
+//
+// bench/kernels/cpp/vec3_args.cpp is the C++ twin: the same structs passed by value
+// (the matrix as a struct holding the nine doubles, C++'s spelling of a fixed array
+// by value), the same operation order, NOINLINE where this file says #noinline.
+// Every result is summed into a double the kernel returns rounded to 1/1024, so
+// the two sides agree bit for bit (no FMA in either: the C++ is built for baseline
+// x86-64 and the bench runs Phorm with contraction off).
+import math;
+
+export struct V3 { double x; double y; double z; }
+
+export function v3(double x, double y, double z) -> V3 {
+    V3 r;
+    r.x = x;
+    r.y = y;
+    r.z = z;
+    return r;
+}
+
+// The operators and helpers as geom.phorm writes them.
+export operator + (V3 a, V3 b) -> V3 { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+export function vdot(V3 a, V3 b) -> double { return a.x * b.x + a.y * b.y + a.z * b.z; }
+export function vcross(V3 a, V3 b) -> V3 {
+    return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+
+// ---- vec3_forward / vec3_inline: convexDet3 called from a convexS2D-shaped caller.
+export #noinline function det3_n(const V3 a, const V3 b, const V3 c) -> double {
+    return vdot(a, vcross(b, c));
+}
+export #noinline function fwd_n(const V3 a, const V3 b, const V3 c) -> double {
+    return det3_n(a, b, c) - det3_n(c, b, a);
+}
+export function det3_i(const V3 a, const V3 b, const V3 c) -> double {
+    return vdot(a, vcross(b, c));
+}
+export function fwd_i(const V3 a, const V3 b, const V3 c) -> double {
+    return det3_i(a, b, c) - det3_i(c, b, a);
+}
+
+export function vec3_forward(const V3* p, int n, int iters) -> i64 {
+    double acc = 0.0;
+    for 0..iters : r {
+        for 0..n - 2 : i {
+            acc += fwd_n(p[i], p[i + 1], p[i + 2]);
+        }
+    }
+    return i64(acc * 1024.0);
+}
+
+export function vec3_inline(const V3* p, int n, int iters) -> i64 {
+    double acc = 0.0;
+    for 0..iters : r {
+        for 0..n - 2 : i {
+            acc += fwd_i(p[i], p[i + 1], p[i + 2]);
+        }
+    }
+    return i64(acc * 1024.0);
+}
+
+// ---- vec3_support: convexEllipsoidSupport over a convexObj-shaped object.
+export struct Obj { double<9> mat; V3 pos; double<3> size; }
+
+export function mat_tvec(const double<9> m, const V3 d) -> V3 {
+    return v3(m[0] * d.x + m[3] * d.y + m[6] * d.z,
+              m[1] * d.x + m[4] * d.y + m[7] * d.z,
+              m[2] * d.x + m[5] * d.y + m[8] * d.z);
+}
+export function global_coord(const double<9> m, const V3 pos, const double l1, const double l2,
+                             const double l3) -> V3 {
+    return v3(m[0] * l1 + m[1] * l2 + m[2] * l3 + pos.x,
+              m[3] * l1 + m[4] * l2 + m[5] * l3 + pos.y,
+              m[6] * l1 + m[7] * l2 + m[8] * l3 + pos.z);
+}
+export #noinline function ellipsoid_support(const Obj* o, const V3 dir) -> V3 {
+    const V3 ld = mat_tvec(o.mat, dir);
+    const double sx = ld.x * o.size[0];
+    const double sy = ld.y * o.size[1];
+    const double sz = ld.z * o.size[2];
+    const double norm2 = sx * sx + sy * sy + sz * sz;
+    if (norm2 < 1e-30) {
+        return o.pos + v3(o.mat[0] * o.size[0], o.mat[3] * o.size[0], o.mat[6] * o.size[0]);
+    }
+    const double inv = 1.0 / sqrt(norm2);
+    return global_coord(o.mat, o.pos, sx * inv * o.size[0], sy * inv * o.size[1],
+                        sz * inv * o.size[2]);
+}
+
+export function vec3_support(const Obj* objs, const V3* dirs, int n, int iters) -> i64 {
+    double acc = 0.0;
+    for 0..iters : r {
+        for 0..n : i {
+            const V3 s = ellipsoid_support(&objs[i], dirs[i]);
+            acc += s.x + s.y + s.z;
+        }
+    }
+    return i64(acc * 1024.0);
+}

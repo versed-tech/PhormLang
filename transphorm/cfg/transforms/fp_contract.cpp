@@ -11,6 +11,7 @@
 #include <transphorm/phorm_flags.h>   // kFpContract
 
 #include <transphorm/cfg/analyses/loops.h>
+#include <transphorm/cfg/analyses/scev.h>   // a buffer index's trip count
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/cfg_access.h>   // buildSsaDefUse
@@ -53,17 +54,12 @@ Op fnmaOf(Op fms) {
     }
 }
 
-size_t contractFpMulAdd(CFG& cfg, AnalysisManager& am) {
+size_t markUnfusedFpRecurrences(CFG& cfg, AnalysisManager& am) {
     static const bool on = kFpContract.asBool();
     if (!on || !cfg.function) return 0;
     const Function& fn = *cfg.function;
     am.getResult<LoopAnalysis>(cfg);
-
-    // Each instruction's block, so the multiply and its reader can be held to one.
-    std::unordered_map<const Instruction*, const CFGBlock*> blockOf;
-    const SsaDefUse du = buildSsaDefUse(cfg, [&](Instruction& in, CFGBlock& blk) {
-        blockOf[&in] = &blk;
-    });
+    const SsaDefUse du = buildSsaDefUse(cfg, [](Instruction&, CFGBlock&) {});
 
     // The adds on a loop-carried FP accumulator (`acc = acc + a*b`, or an unrolled
     // chain of them back into the header phi). An FMA there puts its own latency on
@@ -80,7 +76,17 @@ size_t contractFpMulAdd(CFG& cfg, AnalysisManager& am) {
     // -- the crossover sits at the latency x ports product, not lower.
     // `fp-contract-min-chains` is that crossover.
     static const size_t minChains = static_cast<size_t>(kFpContractMinChains.asInt());
-    std::unordered_map<const LoopInfo*, std::vector<std::vector<const Instruction*>>> chainsOf;
+    // A loop's chains: how many, and the adds on them.
+    struct Chains {
+        size_t count = 0;
+        std::vector<Instruction*> adds;
+    };
+    std::unordered_map<const LoopInfo*, Chains> chainsOf;
+    auto addChains = [&](const LoopInfo* L, size_t n, const std::vector<Instruction*>& adds) {
+        Chains& c = chainsOf[L];
+        c.count += n;
+        c.adds.insert(c.adds.end(), adds.begin(), adds.end());
+    };
     // An add's accumulator side: the operand that is not a product.
     auto accumulatorOf = [&](const Instruction& add, const FmaShape& sh) {
         auto isProduct = [&](VReg r) {
@@ -98,16 +104,16 @@ size_t contractFpMulAdd(CFG& cfg, AnalysisManager& am) {
             if (!fn.typeOf(phi.rd).xmm) continue;
             for (size_t p = 0; p < preds.size() && p < phi.callArgs.size(); ++p) {
                 if (!blk->loop || !blk->loop->contains(preds[p])) continue;   // the back edge
-                std::vector<const Instruction*> path;
+                std::vector<Instruction*> path;
                 VReg v = phi.callArgs[p];
                 for (int hops = 0; hops < 64 && v != NO_REG; ++hops) {
                     if (v == phi.rd) {
-                        if (!path.empty()) chainsOf[blk->loop].push_back(path);
+                        if (!path.empty()) addChains(blk->loop, 1, path);
                         break;
                     }
                     auto d = du.defOf.find(v);
                     if (d == du.defOf.end()) break;
-                    const Instruction* def = d->second;
+                    Instruction* def = d->second;
                     const VReg src = InstrAccess::fpCopySource(fn, *def);
                     if (src != NO_REG) { v = src; continue; }
                     FmaShape sh;
@@ -126,7 +132,7 @@ size_t contractFpMulAdd(CFG& cfg, AnalysisManager& am) {
     // the next iteration's load, with the add's latency on it as on a phi-carried one: fused,
     // the loop ran 1.11x behind clang's unfused mulsd + addsd. One
     // chain per address, so an unrolled loop's copies of the add are one chain, not several.
-    auto findDef = [&](VReg v) -> const Instruction* {
+    auto findDef = [&](VReg v) -> Instruction* {
         auto it = du.defOf.find(v);
         return it == du.defOf.end() ? nullptr : it->second;
     };
@@ -134,47 +140,97 @@ size_t contractFpMulAdd(CFG& cfg, AnalysisManager& am) {
     // The load and the store each compute `&t[i]`, so the two are different vregs naming one
     // address: compared by traceAddrOrigin (same base value, index value, scale, offset), the
     // identity LoadCSE uses, and invariant when that base and index are.
+    //
+    // A BUFFER of partial sums is the same recurrence over several addresses: `for 0..4 : k {
+    // s[k] += x[i + k] * y[i + k]; }` in a loop over i stores each s[k] back where the next
+    // outer iteration loads it. The address is not invariant in the k loop, but the k loop's
+    // exact trip count T gives the addresses the outer loop revisits: T chains of the outer
+    // loop, as four accumulators written out would be (full unrolling and SRA make them that
+    // later, after this decision).
     static const bool memoryChains = kFpContractMemoryChains.asBool();
     const DefBlockMap defBlk = buildDefBlockMap(cfg);
+    ScalarEvolution* se = nullptr;
+    // The trip count of `L` when `index` steps through it by a constant from a constant start,
+    // or 0.
+    auto periodicTrip = [&](VReg index, LoopInfo* L) -> int64_t {
+        if (index == NO_REG || !L->parent) return 0;
+        if (!se) se = am.getResult<ScalarEvolutionAnalysis>(cfg).get();
+        const Scev* s = se->getSCEV(index);
+        while (s && (s->kind == ScevKind::SExt || s->kind == ScevKind::ZExt)) s = s->operands[0];
+        if (!s || s->kind != ScevKind::AddRec || s->loop != L || !ScalarEvolution::isConstant(s->operands[0]) ||
+            !ScalarEvolution::isConstant(s->step) || s->step->constVal == 0)
+            return 0;
+        const ScevTripCount t = se->getTripCount(L);
+        return t.kind == ScevTripCount::Exact ? t.trip : 0;
+    };
     for (auto& blk : cfg.blocks) {
         if (!memoryChains) break;
         if (!blk->reachable || !blk->irBlock || !blk->loop) continue;
-        const LoopInfo* L = blk->loop;
-        std::vector<std::pair<InstrAccess::AddrOrigin, std::vector<const Instruction*>>> byAddr;
+        LoopInfo* L = blk->loop;
+        struct AddrChains {
+            InstrAccess::AddrOrigin addr;
+            const LoopInfo* carrier;   // the loop the recurrence goes round
+            size_t chains;             // the addresses it revisits
+            std::vector<Instruction*> adds;
+        };
+        std::vector<AddrChains> byAddr;
         for (const Instruction& st : blk->irBlock->instructions) {
             if (st.op != Op::MOVSD_MR && st.op != Op::MOVSS_MR) continue;
             const MemOperand sm = memOperand(st);
             if (!std::get_if<RegAddr>(&sm)) continue;
             const InstrAccess::AddrOrigin sa = InstrAccess::traceAddrOrigin(st, findDef);
-            if (!vregInvariantInLoop(sa.base.origin, L, defBlk) || !vregInvariantInLoop(sa.index.origin, L, defBlk))
-                continue;
+            const LoopInfo* carrier = L;
+            size_t chains = 1;
+            if (!vregInvariantInLoop(sa.base.origin, L, defBlk) || !vregInvariantInLoop(sa.index.origin, L, defBlk)) {
+                const int64_t trip = L->parent && vregInvariantInLoop(sa.base.origin, L->parent, defBlk)
+                                         ? periodicTrip(sa.index.origin, L) : 0;
+                if (trip <= 0) continue;
+                carrier = L->parent;
+                chains = static_cast<size_t>(trip);
+            }
             VRegList vals;
             InstrAccess::getXmmUses(st, vals);
             if (vals.size() != 1) continue;
-            const Instruction* add = rootDef(vals[0]);
+            Instruction* add = rootDef(vals[0]);
             FmaShape sh;
             if (!add || !fmaShapeOf(add->op, sh)) continue;
             const Instruction* ld = rootDef(accumulatorOf(*add, sh));
             if (!ld || ld->op != (st.op == Op::MOVSD_MR ? Op::MOVSD_RM : Op::MOVSS_RM)) continue;
             if (!(InstrAccess::traceAddrOrigin(*ld, findDef) == sa)) continue;
-            auto it = std::find_if(byAddr.begin(), byAddr.end(), [&](const auto& e) { return e.first == sa; });
-            if (it == byAddr.end()) byAddr.push_back({sa, {add}});
-            else it->second.push_back(add);
+            auto it = std::find_if(byAddr.begin(), byAddr.end(), [&](const AddrChains& e) { return e.addr == sa; });
+            if (it == byAddr.end()) byAddr.push_back({sa, carrier, chains, {add}});
+            else it->adds.push_back(add);
         }
-        for (auto& [addr, path] : byAddr) chainsOf[L].push_back(path);
+        for (const AddrChains& a : byAddr) addChains(a.carrier, a.chains, a.adds);
     }
-    std::unordered_map<const Instruction*, bool> onRecurrence;
+    size_t marked = 0;
     for (const auto& [L, chains] : chainsOf) {
-        const bool hidden = chains.size() >= minChains;
+        const bool hidden = chains.count >= minChains;
         if (cfgDebugActive())
-            CFG_DEBUG_PRINT("FpContract", "%s: loop@%s carries %zu FP chain(s) -- %s\n",
+            CFG_DEBUG_PRINT("FpRecurrenceMark", "%s: loop@%s carries %zu FP chain(s) -- %s\n",
                             fn.name.c_str(), L && L->header ? blockId(L->header).c_str() : "?",
-                            chains.size(), hidden ? "enough to hide FMA latency, fused"
-                                                  : "too few, the adds on them stay unfused");
+                            chains.count, hidden ? "enough to hide FMA latency, fused"
+                                                 : "too few, the adds on them stay unfused");
         if (hidden) continue;
-        for (const auto& path : chains)
-            for (const Instruction* a : path) onRecurrence[a] = true;
+        for (Instruction* a : chains.adds) {
+            if (a->flags & FLAG_FP_UNFUSED) continue;
+            a->flags |= FLAG_FP_UNFUSED;
+            ++marked;
+        }
     }
+    return marked;
+}
+
+size_t contractFpMulAdd(CFG& cfg) {
+    static const bool on = kFpContract.asBool();
+    if (!on || !cfg.function) return 0;
+    const Function& fn = *cfg.function;
+
+    // Each instruction's block, so the multiply and its reader can be held to one.
+    std::unordered_map<const Instruction*, const CFGBlock*> blockOf;
+    const SsaDefUse du = buildSsaDefUse(cfg, [&](Instruction& in, CFGBlock& blk) {
+        blockOf[&in] = &blk;
+    });
 
     // A product contracts into EVERY reader or into none, LLVM's aggressive FMA fusion (x86
     // with FMA): each reader becomes an FMA of the product's multiplicands, and the multiply
@@ -203,10 +259,10 @@ size_t contractFpMulAdd(CFG& cfg, AnalysisManager& am) {
         for (Instruction& in : blk->irBlock->instructions) {
             FmaShape sh;
             if (!fmaShapeOf(in.op, sh)) continue;
-            if (onRecurrence.count(&in)) {
+            if (in.flags & FLAG_FP_UNFUSED) {
                 if (cfgDebugActive())
-                    CFG_DEBUG_PRINT("FpContract", "%s: %s -- not contracted: on a loop-carried "
-                                    "FP chain\n", fn.name.c_str(), renderInstr(in).c_str());
+                    CFG_DEBUG_PRINT("FpContract", "%s: %s -- not contracted: marked on a "
+                                    "loop-carried FP chain\n", fn.name.c_str(), renderInstr(in).c_str());
                 continue;
             }
             auto decline = [&](const char* why, const Instruction* d) -> Instruction* {

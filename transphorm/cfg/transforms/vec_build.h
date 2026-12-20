@@ -9,6 +9,7 @@
 #include <inphorm/encoder_instruction.h>   // VReg
 
 #include <cstdint>
+#include <functional>   // emitLaneFold's combine
 #include <vector>
 
 struct Instruction;
@@ -58,23 +59,43 @@ Op packedOf(Op op);
 // Whether a packed FP op's lanes are doubles (else floats). A lane-neutral op has no answer.
 bool packedIsF64(Op packed);
 
-// The transpose of a square block in registers: `rows` holds VF 256-bit vectors of VF lanes
-// (f64 4, f32 8), and the result's vector j holds every row's lane j, in row order. f64:
-// vunpcklpd / vunpckhpd, then vperm2f128 0x20 / 0x31 (8 shuffles); f32: vunpcklps / vunpckhps,
-// vshufps 0x44 / 0xEE, vperm2f128 (24) -- OpenBLAS omatcopy_rt's 4x4-per-half network, its
-// halves then exchanged.
-std::vector<VReg> emitTranspose(const std::vector<VReg>& rows, bool f64, VRegMinter& minter,
+// The transpose of a square block in registers: `rows` holds VF vectors of `width` bytes (32 or
+// 64) and VF lanes (f64 4 / 8, f32 8 / 16), and the result's vector j holds every row's lane j, in
+// row order. In every 128-bit lane first: vunpcklp* / vunpckhp*, and for f32 vshufps 0x44 / 0xEE
+// (OpenBLAS omatcopy_rt's 4x4 network). Then the 128-bit lanes: at ymm vperm2f128 0x20 / 0x31
+// (f64 8 shuffles, f32 24); at zmm two rounds of vshuff64x2, 0x44 / 0xEE then 0x88 / 0xDD
+// (f64 24, f32 64).
+std::vector<VReg> emitTranspose(const std::vector<VReg>& rows, bool f64, uint8_t width, VRegMinter& minter,
                                 std::vector<Instruction>& out);
 
-// One 256-bit vector from VF scalar FP values (`lanes`, each an XMM value's low element),
-// lane i from lanes[i]: pairs by vunpcklp*, f32 quads by vshufps 0x44, the halves joined by
-// vinsertf128.
-VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, VRegMinter& minter,
+// One vector of `width` bytes from VF scalar FP values (`lanes`, each an XMM value's low
+// element), lane i from lanes[i]: pairs by vunpcklp*, f32 quads by vshufps 0x44, the 128-bit
+// parts joined by vinsertf128 (ymm) or vinsertf32x4 (zmm).
+VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, uint8_t width, VRegMinter& minter,
                        std::vector<Instruction>& out);
 
-// Lane `lane` of 256-bit vector `v` in the low element of an XMM value (the high half by
-// vextractf128, a lane past 0 within a half by vunpckhpd / vshufps), for a scalar store.
-VReg emitExtractLane(VReg v, int lane, bool f64, VRegMinter& minter, std::vector<Instruction>& out);
+// Lane `lane` of vector `v` of `width` bytes (16, 32 or 64) in the low element of an XMM value
+// (its 128-bit part by vextractf128 / vextractf32x4, a lane past 0 within it by vunpckhpd /
+// vshufps), for a scalar store or move. `f64` is the lane size (8 bytes, else 4): the shuffles
+// move bits, so an integer lane takes the same ones.
+VReg emitExtractLane(VReg v, int lane, bool f64, uint8_t width, VRegMinter& minter, std::vector<Instruction>& out);
+
+// The lanes of the `width`-byte vector `v` folded pairwise toward lane 0 of an xmm, as a
+// reduction leaves its accumulator: a zmm's high 256 bits onto its low 256 (VEXTRACTI64X4 /
+// VEXTRACTF64X4 by `isInt`), the high 128 onto the low (VEXTRACTF128), and with 4-byte lanes the
+// high 64 onto the low. `combine(rd, a, b, bytes)` emits one fold's lane op into `out`. The last
+// fold is the caller's (a sum's start added, a min's NaN rule): lane 0 of combine(lo, up), whose
+// `up` is `lo`'s next lane brought down (VUNPCKHPD, or VSHUFPS 1 with 4-byte lanes).
+struct LaneFold {
+    VReg lo;
+    VReg up;
+};
+LaneFold emitLaneFold(VReg v, uint8_t width, bool isInt, bool fourByteLanes, VRegMinter& minter,
+                      std::vector<Instruction>& out, const std::function<void(VReg, VReg, VReg, uint8_t)>& combine);
+
+// Whether packed op `packed` has a 512-bit form: its EVEX encoding (VPAND has none, its zmm
+// forms are VPANDD / VPANDQ). What keeps a loop, a nest or an SLP tree at 256 bits.
+bool hasZmmForm(Op packed);
 
 // A packed bitwise op (and / or / xor): the same bits whatever the lanes hold, so it widens
 // in an f64 or an f32 loop alike -- the scalar forms serve both widths (a float's sign mask

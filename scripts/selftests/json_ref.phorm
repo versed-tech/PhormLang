@@ -594,8 +594,6 @@ function _parse_array(ParseState* ps, JsonScratch* sc) -> JsonResult<JsonValue> 
         advance(ps);  // skip ','
         skip_ws(ps);
     }
-    // unreachable
-    return JsonResult<JsonValue>::error(parse_error(ps, "unterminated array"));
 }
 
 // An object being parsed: its members are a run on `sc.members` from `base`, and `obj` -- the
@@ -697,8 +695,6 @@ function _parse_object(ParseState* ps, JsonScratch* sc) -> JsonResult<JsonValue>
         advance(ps);  // skip ','
         skip_ws(ps);
     }
-    // unreachable
-    return JsonResult<JsonValue>::error(parse_error(ps, "unterminated object"));
 }
 
 function _parse_value(ParseState* ps, JsonScratch* sc) -> JsonResult<JsonValue> {

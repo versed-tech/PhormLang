@@ -668,6 +668,12 @@ size_t countOf(const std::string& text, const char* needle) {
     return n;
 }
 
+size_t vectorProductsIn(const std::string& listing, const char* sfx) {
+    const std::string fused = std::string("vfmadd231") + sfx + " " + targetVecReg();
+    const std::string mul = std::string("vmul") + sfx + " " + targetVecReg();
+    return countOf(listing, fused.c_str()) + countOf(listing, mul.c_str());
+}
+
 size_t pointerCallsIn(const std::string& listing) {
     size_t n = 0;
     for (size_t from = 0; from < listing.size();) {

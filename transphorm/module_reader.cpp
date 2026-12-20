@@ -31,6 +31,7 @@ void applyCallableFacts(CallableInfo& ci, const ModuleInterface::FunctionSig& fn
     ci.purity = static_cast<CallableInfo::Purity>(purityFromFlags(flags));
     ci.alwaysTerminates = terminatesFromFlags(flags);
     ci.noReturn = noReturnFromFlags(flags);
+    ci.noDiscard = (flags & FN_NO_DISCARD) != 0;
     ci.inertForActors = (flags & FN_INERT_FOR_ACTORS) != 0;
     if (flags & FN_SYNTHESIZED) ci.synthesized = true;
     if (flags & FN_INSTANTIATION) ci.instantiation = true;
@@ -341,6 +342,7 @@ std::vector<ModuleDepHash> ModuleReader::parseDependencyHashes(const uint8_t* st
         dh.hash = depEntries[i].expectedHash;
         dh.interfaceHash = depEntries[i].depInterfaceHash;
         dh.factsHash = depEntries[i].depFactsHash;
+        dh.ranAtComptime = (depEntries[i].flags & DEP_RAN_AT_COMPTIME) != 0;
         result.push_back(dh);
     }
     return result;

@@ -19,6 +19,7 @@
 // sets the subset it needs and leaves the rest at their (belady-shaped) defaults.
 
 #include <inphorm/color_set.h>
+#include <inphorm/vreg.h>   // RegCls
 
 #include <transphorm/cfg/analyses/ssa_liveness.h>
 #include <transphorm/cfg/cfg.h>
@@ -55,13 +56,15 @@ bool pressureSeatsCopyValues();
 // allocatable register leaves the values crossing it none -- so it cannot also mean "none".
 constexpr uint32_t kNoPressureBudget = UINT32_MAX;
 
-// Budget for one pressure query. `calleeGpr` is the callee-saved GPR sub-budget
-// (k_gpr - the seats crossed calls and `#asm` pins take).
+// Budget for one pressure query. `calleeGpr`, `calleeXmm` and `calleeMask` are each class's
+// callee-saved sub-budget: k less the registers its confining sites take (calleeSeatsOf).
 struct PressureBudget {
     uint32_t gpr = kNoPressureBudget;
     uint32_t xmm = kNoPressureBudget;
     uint32_t calleeGpr = kNoPressureBudget;
     uint32_t mask = kNoPressureBudget;   // the AVX-512 opmasks, counted apart from both
+    uint32_t calleeXmm = kNoPressureBudget;
+    uint32_t calleeMask = kNoPressureBudget;
 };
 
 // One counted point, for PressurePolicy::onPoint: the counts after counting it, and the
@@ -89,9 +92,11 @@ struct PressurePolicy {
     // Split each counted vreg into INVARIANT (not in this set) vs LOCAL (in it) at
     // the peak point, for the per-class headroom math. null = no split.
     const std::unordered_set<VReg>* defsInRegion = nullptr;
-    // GPR vregs whose live range crosses a full-clobber call (callee-saved
-    // required). null = no callee-saved sub-budget tracking (belady passes it).
+    // Each class's values confined to callee-saved seats (collectCalleeConfined). null = no
+    // callee-saved sub-budget tracking for that class (belady passes all three).
     const std::unordered_set<VReg>* calleeGpr = nullptr;
+    const std::unordered_set<VReg>* calleeXmm = nullptr;
+    const std::unordered_set<VReg>* calleeMask = nullptr;
     // Count the instruction's def at each point as pressure (belady: true, its
     // "pressure just after defining at i"; the unroll walk uses liveBefore only).
     bool addDefAtPoint = true;
@@ -122,10 +127,11 @@ struct PressurePolicy {
 struct PressureResult {
     uint32_t peakGpr = 0, peakXmm = 0, peakMask = 0;
     uint32_t peakGprCallee = 0;                 // callee-saved-required GPR peak
+    uint32_t peakXmmCallee = 0, peakMaskCallee = 0;
     // Invariant/local split captured AT the class peak (0 unless defsInRegion set).
     uint32_t invGprAtPeak = 0, locGprAtPeak = 0;
     uint32_t invXmmAtPeak = 0, locXmmAtPeak = 0;
-    bool overBudget = false;                    // exceeded gpr/xmm/calleeGpr/mask budget
+    bool overBudget = false;                    // exceeded any class's budget or callee sub-budget
 };
 
 // The values a region DEFINES and USES; a phi's inputs count as uses. What the
@@ -173,15 +179,20 @@ bool fitsWithDelta(const PressureResult& base, const PressureBudget& budget,
 
 class AnalysisManager;
 
-// A full-clobber call, or an `#asm` block that pins every allocatable caller-saved GPR: a value
-// live across it can only sit in a callee-saved register.
-bool isCalleeConfiningSite(const Function* fn, const Instruction& I);
+// Whether a value of register file `file` live across `I` can only sit in a callee-saved
+// register: `I` destroys every caller-saved register of the file (a full-clobber call for the
+// GPRs, an ABI call for the vectors, any clobber of the opmask file for the masks), or it is an
+// `#asm` block pinning every one of them among the file's `k` allocatable registers.
+bool isCalleeConfiningSite(const Function* fn, const Instruction& I, RegCls file, uint32_t k);
 
-// The GPR values live across a CONSTRAINT SITE -- a full-clobber call or an `#asm` block, whose
-// pins forbid the same registers a call clobbers. BeladySpill's callee-saved sub-budget set, and
-// the candidate set its cold/transit rules consider.
-void collectAcrossConstraintGprs(CFG& cfg, const Function* fn, const SsaLivenessResult* live,
-                                 const RegionalLivenessResult* regional, VRegSet& out);
+// The values of `file` live across a confining site that leaves the file a seat (`seatsAt(I)`
+// nonzero): the ones that must take a callee-saved register. BeladySpill's callee-saved
+// sub-budget set, and for the GPRs the candidate set its cold/transit rules consider. A site
+// leaving no seat confines nothing: BeladySpill sends what crosses it to memory there. Nor does
+// an ABI call confine a vector wider than an xmm, which keeps no register across it.
+void collectCalleeConfined(CFG& cfg, const Function* fn, const SsaLivenessResult* live,
+                           const RegionalLivenessResult* regional, RegCls file, uint32_t k,
+                           const std::function<uint32_t(const Instruction&)>& seatsAt, VRegSet& out);
 
 // The ONE definition of a "hot" block of a loop, and of a value "hot in an enclosing loop".
 // `cold-by-freq` (default): a block whose frequency is at least `cold-freq-pct` of its loop

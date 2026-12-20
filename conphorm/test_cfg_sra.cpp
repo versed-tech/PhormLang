@@ -216,7 +216,10 @@ TEST_CASE("SRA: a 256-byte accumulator buffer promotes", "[cfg][sra][exec]") {
     const std::string fn = functionAsm(asmOfZeroExit(src), "dot32@");
     INFO(fn);
     REQUIRE(!fn.empty());
-    CHECK(countOf(fn, "vfmadd231pd ymm") + countOf(fn, "vaddpd ymm") >= 8);
+    // The 32 sums' vectors at the target width (eight ymm, four zmm), fused or not.
+    const std::string vr = targetVecReg();
+    CHECK(countOf(fn, ("vfmadd231pd " + vr).c_str()) + countOf(fn, ("vaddpd " + vr).c_str()) >=
+          static_cast<size_t>(32 / targetLanes(8)));
     CHECK(countOf(fn, "movsd [") == 0);
 }
 
@@ -262,6 +265,58 @@ TEST_CASE("SRA: a by-value struct an inlined callee reads one field of leaves no
     CHECK(countOf(fn, "vmovdqu") == 0);
 }
 
+// A pointer selected among by-value parameters reaches those parameters, not the function's
+// other locals. `m` is one of three parameters' addresses (robots' convexProjectOriginPlane
+// picks the vertex nearest the origin this way); the inlined `dot(n, *m)` copies through it.
+// pointerMayReachSlot answered yes for ANY pointer derived from a slot, so that one copy
+// "may touch" every vec3 temporary, none partitioned, and the function kept them all in a
+// 1.1 KB frame (501 instructions where 195 do; the step 12.1 us against 10.6).
+TEST_CASE("SRA: a pointer selected among by-value parameters leaves the temporaries promoted", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA runs at -O2
+    const std::string src = R"(
+        struct V3 { double x; double y; double z; }
+        function sub(const V3 a, const V3 b) -> V3 { V3 r; r.x = a.x - b.x; r.y = a.y - b.y; r.z = a.z - b.z; return r; }
+        function cross(const V3 a, const V3 b) -> V3 {
+            V3 r;
+            r.x = a.y * b.z - a.z * b.y;
+            r.y = a.z * b.x - a.x * b.z;
+            r.z = a.x * b.y - a.y * b.x;
+            return r;
+        }
+        function dot(const V3 a, const V3 b) -> double { return a.x * b.x + a.y * b.y + a.z * b.z; }
+        #noinline function plane(V3* res, const V3 v1, const V3 v2, const V3 v3) -> i64 {
+            const V3 d21 = sub(v2, v1);
+            const V3 d32 = sub(v3, v2);
+            const double a = dot(v1, v1);
+            const double b = dot(v2, v2);
+            const double c = dot(v3, v3);
+            const V3* m = (a <= b && a <= c) ? &v1 : (b <= c ? &v2 : &v3);
+            const V3 n = cross(d32, d21);
+            const double nm = dot(n, *m);
+            const double nn = dot(n, n);
+            if (nn == 0.0) { return 1; }
+            res.x = n.x * (nm / nn);
+            res.y = n.y * (nm / nn);
+            res.z = n.z * (nm / nn);
+            return 0;
+        }
+        function mk(double x, double y, double z) -> V3 { V3 r; r.x = x; r.y = y; r.z = z; return r; }
+        function main() -> int {
+            V3 r;
+            // n = cross((-4, 2, 1.5), (3, -1, -2.5)) = (-3.5, -5.5, -2); m = v3 (|v3|^2 = 13 is
+            // the least), dot(n, m) = -20.5, dot(n, n) = 46.5
+            if (plane(&r, mk(1.0, 2.0, 3.0), mk(4.0, 1.0, 0.5), mk(0.0, 3.0, 2.0)) != 0) { return 1; }
+            const double k = -20.5 / 46.5;
+            if (r.x != -3.5 * k || r.y != -5.5 * k || r.z != -2.0 * k) { return 2; }
+            return 0;
+        }
+    )";
+    const std::string fn = functionAsm(asmOfZeroExit(src), "plane@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "qword [") == 0);   // no temporary moved through memory a qword at a time
+}
+
 // A buffer whose address reaches a phi still promotes. Summed in order after the loop, the
 // unrolled exit reads the 64 lanes through one address that two predecessors computed, `v149 =
 // phi(lea [s], lea [s])`; counting the phi as "address used as a value" would escape the
@@ -274,6 +329,26 @@ TEST_CASE("SRA: a buffer whose address reaches a phi promotes", "[cfg][sra][exec
     const std::string fn = functionAsm(asmOfZeroExit(src), "dot64f@");
     INFO(fn);
     REQUIRE(!fn.empty());
-    CHECK(countOf(fn, "vfmadd231ps ymm") >= 8);
+    CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(64 / targetLanes(4)));
     CHECK(countOf(fn, "movss [") == 0);   // no lane stored back
+}
+
+// A buffer the loop vectorizer widened is written as whole vectors and read back one lane at a
+// time by the in-order sum after the loop. 128 lanes are past the early full unroll, so the k
+// loop reaches SRA as vector stores, not the scalars dot64f's does; an element load inside a
+// vector partition then "may alias" it, and every lane stayed in memory: a vector load, FMA
+// and store per vector per step, 2.4x dot64f's time at 512 bits. Promoted as LLVM's SROA does
+// (vector promotion), the partition is one vector register and each lane read an extract.
+// It needs the vector loop's constant trip (128 lanes, whole vectors) fully unrolled too: its
+// end bound a constant, no masked tail and no entry check, or an indexed access remains.
+TEST_CASE("SRA: a buffer written as vectors and read as lanes promotes", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA and the loop vectorizer run at -O2
+    const std::string src =
+        laneDotSource("dot128f", "float", 128, "", LaneExit::InOrder) + laneDotMain("dot128f", "float");
+    const std::string fn = functionAsm(asmOfZeroExit(src), "dot128f@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(128 / targetLanes(4)));
+    CHECK(countOf(fn, "movss [") == 0);    // no lane stored
+    CHECK(countOf(fn, "vmovups [") == 0);  // no vector stored: the only stores were the buffer's
 }

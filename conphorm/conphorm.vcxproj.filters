@@ -188,6 +188,9 @@
     <ClCompile Include="tools.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="listing_blocks.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="test_cfg_simplify_ssa.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -419,6 +422,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="tools.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="vec3_args_sources.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="listing_blocks.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

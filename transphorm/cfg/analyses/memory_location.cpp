@@ -56,6 +56,12 @@ bool isLocalSlot(const MemoryLocation& L) {
     return isLocalFrameSlot(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});
 }
 
+bool isCalleeArgArea(const MemoryLocation& L) {
+    if (L.frameSlot < 0) return false;
+    const FrameSlotKind k = frameSlotKind(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});
+    return k == FrameSlotKind::OutgoingArg || k == FrameSlotKind::Shadow;
+}
+
 bool isExactLocalRange(const MemoryLocation& L) {
     return !L.wildcard && !L.imprecise && L.size != 0 && isLocalSlot(L);
 }
@@ -147,7 +153,7 @@ MustAliasKey mustAliasKey(const MemoryLocation& L) {
 
 // Do these two name the same base? Two locals always do -- they share the frame,
 // and the byte ranges above decide the rest.
-static bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b) {
+bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b) {
     return memoryBaseClass(a) == memoryBaseClass(b);
 }
 
@@ -988,6 +994,11 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
         if (cfgDebugActive()) {
             const bool slotA = a.frameSlot >= 0 && b.frameSlot < 0 && b.root != NO_REG;
             const bool slotB = b.frameSlot >= 0 && a.frameSlot < 0 && a.root != NO_REG;
+            // Why the pointer may reach the slot ("no": it cannot, and the rule proves NoAlias).
+            const char* why = !esc || !(slotA || slotB) ? "-"
+                            : slotA ? esc->pointerReachWhy(a.frameSlot, b.root)
+                                    : esc->pointerReachWhy(b.frameSlot, a.root);
+            const char* reach = why ? why : "no";
             CFG_DEBUG_PRINT("AliasPtrLocal",
                 // SET SIZE identifies WHICH EscapeInfo this is. Several passes call
                 // alias() and each supplies its own, so "the slot escapes" can mean
@@ -995,7 +1006,7 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
                 // result that never had the frame-slot walk run over it" -- and only
                 // the first is a fact about the program.
                 "%s vs %s: esc=%d flag=%d haveSlotInfo=%d nEsc=%d shapeA=%d shapeB=%d"
-                " aSlot=%d bSlot=%d aRoot=%d bRoot=%d escA=%d escB=%d\n",
+                " aSlot=%d bSlot=%d aRoot=%d bRoot=%d escA=%d escB=%d reach=%s\n",
                 describeMemoryLocation(a).c_str(), describeMemoryLocation(b).c_str(),
                 esc ? 1 : 0, kAliasPtrVsLocal.asBool() ? 1 : 0,
                 esc ? (esc->haveFrameSlotInfo ? 1 : 0) : -1,
@@ -1003,7 +1014,8 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
                 slotA ? 1 : 0, slotB ? 1 : 0,
                 a.frameSlot, b.frameSlot, (int)a.root.num(), (int)b.root.num(),
                 (esc && a.frameSlot >= 0) ? (esc->frameSlotEscapes(a.frameSlot) ? 1 : 0) : -1,
-                (esc && b.frameSlot >= 0) ? (esc->frameSlotEscapes(b.frameSlot) ? 1 : 0) : -1);
+                (esc && b.frameSlot >= 0) ? (esc->frameSlotEscapes(b.frameSlot) ? 1 : 0) : -1,
+                reach);
         }
         // `pointerMayReachSlot`, NOT `frameSlotEscapes`: an sret-only slot is absent from
         // the escaped set yet IS written through the hidden return pointer, so it is

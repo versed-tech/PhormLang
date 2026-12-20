@@ -177,10 +177,12 @@ private:
     // vreg -> its def block (absent = param / entry value, dominates everything; null = a
     // def a consumer erased or is about to, forget, which is available nowhere).
     std::unordered_map<VReg, CFGBlock*> defBlk_;
-    // vreg -> its GLOBAL_ADDR: an address with no operands, re-emitted wherever a leaf is
-    // needed that its def does not dominate (a global read by a select's arm, the arm hoisted
-    // into a loop's body, its address a vectorizer overlap check's point).
-    std::unordered_map<VReg, Instruction> globalAddrs_;
+    // vreg -> its def when that is a remat root (isRematRootInstr: a global's or a frame
+    // slot's address, a constant), re-emitted wherever a leaf is needed that its def does not
+    // dominate (a global read by a select's arm, the arm hoisted into a loop's body, its
+    // address a vectorizer overlap check's point; a local buffer's address LICM leaves in the
+    // loop as rematerializable).
+    std::unordered_map<VReg, Instruction> rematRoots_;
     // Freshly-created recurrences: Scev* (AddRec) -> its phi vreg (share one IV).
     std::unordered_map<const Scev*, VReg> madeRec_;
 

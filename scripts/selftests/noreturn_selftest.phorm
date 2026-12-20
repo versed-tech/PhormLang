@@ -39,12 +39,18 @@ function name_of(Kind k) -> string {
     if (k.tag == Kind::second) { return "second"; }
     if (k.tag == Kind::third)  { return "third"; }
     panic("a Kind that is not one of the three");
-    return "";
 }
 
 // A guard-then-panic helper with NO return: this one really does diverge.
 function always_panics(char* why) -> void {
     panic(why);
+}
+
+// A non-void function that ends in a call to it, with no `return` after: it compiles only
+// if the call is known to diverge, and a "missing return" error otherwise.
+function ends_in_always_panics(bool done) -> int {
+    if (done) { return 1; }
+    always_panics("unreachable by construction");
 }
 
 // THE CALLER, with an owning struct BY VALUE and a return type that needs a hidden slot.
@@ -118,15 +124,10 @@ function main() -> int {
     fails += eq_s("the caller's own copy is untouched", p.label, "label");
     fails += eq_z("including its array", p.tags.len(), 2);
 
-    // THE INFERENCE THAT MUST SURVIVE. `always_panics` has no `return`, so it diverges
-    // and the statement after a call to it is unreachable. Reaching the `ok` below means
-    // the guard was not taken; the call is never made, so nothing panics.
-    bool impossible = false;
-    if (impossible) {
-        always_panics("unreachable by construction");
-        fails += ok("a diverging helper's fall-through is not executed", false);
-    }
-    fails += ok("a guard-then-panic helper still compiles as diverging", true);
+    // THE INFERENCE THAT MUST SURVIVE. `always_panics` has no `return`, so it diverges,
+    // and `ends_in_always_panics` needs no `return` after calling it. Taking the guard
+    // means the call is never made, so nothing panics.
+    fails += eq_i("a guard-then-panic helper still compiles as diverging", ends_in_always_panics(true), 1);
 
     return fails;
 }

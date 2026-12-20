@@ -17,7 +17,7 @@
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/loop_invariance.h>                 // buildDefInstrMap
-#include <transphorm/cfg/transforms/ssa_pipeline.h>                    // allocatableGprCount
+#include <transphorm/cfg/transforms/reg_budget.h>                    // allocatableGprCount
 #include <transphorm/cfg/verify.h>                       // checkSameLocationClaim (group cross-check)
 
 #include <algorithm>

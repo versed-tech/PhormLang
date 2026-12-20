@@ -145,9 +145,10 @@ constexpr bool widerThanXmm(uint32_t bytes) { return vregWidthLog(bytes) > vregW
 // The widest vector the compiler builds (a zmm): the largest vector spill slot.
 constexpr uint32_t kMaxVecBytes = 64;
 // An xmm, which is also one 128-bit lane of a wider vector (AVX2's in-lane shuffles, the
-// 128-bit extract / insert folds), and a ymm.
+// 128-bit extract / insert folds), a ymm, which is also half of a zmm, and a zmm.
 constexpr uint8_t kXmmBytes = 16;
 constexpr uint8_t kYmmBytes = 32;
+constexpr uint8_t kZmmBytes = 64;
 
 constexpr VReg VReg::sentinel(int32_t n) {
     if (n >= -1 || n < -(1 << (kVRegIdBits - 1))) vregNumberOutOfRange(static_cast<uint32_t>(n));

@@ -36,6 +36,14 @@
 // the GPR scratch's index (a lost copy).
 // ===========================================================================
 
+// A constant the group overwrites, defined in the block by an instruction reading no
+// register and read by nothing since, is re-defined into each move's destination
+// (pmRematSource) before the group is ordered, not only when it is chosen to break a
+// cycle: `broadcast r ; mov d, r` becomes `broadcast d`, and a cycle whose members are
+// such constants shrinks to the moves of the values that are not.
+Flag kPmRematConstants{"pm-remat-constants", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "a parallel move re-defines every constant it overwrites at its readers, not only one per cycle break"};
+
 struct ParallelMove {
     VReg src;
     VReg dst;
@@ -114,6 +122,10 @@ void pmRedirectReadersToSlot(std::vector<ParallelMove>& moves, const ParallelMov
         }
     }
 }
+
+// Defined beside breakMoveCycle, its first user.
+bool pmRematSource(std::vector<ParallelMove>& moves, const InstrVec& output, size_t runStart, bool needDead,
+                   size_t& deadDef);
 
 // ===========================================================================
 // Copy-group transfer verification (PHORM_VERIFY).
@@ -808,12 +820,7 @@ void dumpParallelMoveGroup(const std::vector<ParallelMove>& moves, const CFGBloc
 void dumpResolvedMoves(const InstrVec& output, size_t outStart) {
     std::ostringstream o;
     o << "  resolved -> " << (output.size() - outStart) << " ops:";
-    for (size_t k = outStart; k < output.size(); ++k) {
-        const Instruction& e = output[k];
-        if (e.op == OpRegistry::SPILL)        o << "  SPILL r" << static_cast<int>(hwIndex(e.rs1)) << "->[s" << e.spillSlot() << "]";
-        else if (e.op == OpRegistry::RELOAD)  o << "  RELOAD r" << static_cast<int>(hwIndex(e.rd)) << "<-[s" << e.spillSlot() << "]";
-        else                          o << "  r" << static_cast<int>(hwIndex(e.rd)) << "<-r" << static_cast<int>(hwIndex(e.rs1));
-    }
+    for (size_t k = outStart; k < output.size(); ++k) o << "  " << renderInstr(output[k]);
     CFG_DEBUG_PRINT("CopyElimSsa", "%s\n", o.str().c_str());
 }
 
@@ -1105,6 +1112,19 @@ size_t CopyEliminationSsa::resolveParallelMoves(InstrVec& copies,
 
     PmScratchPicker picker = makeScratchPicker(nextInstr, later, groupNext, block, reserved);
 
+    // Every dead constant source first (kPmRematConstants): erfc_f64's back edge is the 4-cycle
+    // c1 <- c24 <- c14 <- c17 <- c1 with three of its sources broadcasts made in the block, which
+    // one cycle break left as three moves where one is the loop value's.
+    static const bool rematConstants = kPmRematConstants.asBool();
+    if (rematConstants) {
+        size_t deadDef = SIZE_MAX;
+        while (pmRematSource(moves, output, outStart_, /*needDead=*/true, deadDef)) {
+            CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: re-emitting %s at its readers\n",
+                            renderInstr(output[deadDef]).c_str());
+            deadRematDefs_.push_back(deadDef);
+        }
+    }
+
     // Parallel move resolution (Hack et al.):
     // 1. Emit moves whose dst is not a source of any remaining move
     // 2. Break cycles with a scratch register
@@ -1132,10 +1152,10 @@ size_t CopyEliminationSsa::resolveParallelMoves(InstrVec& copies,
                 rematMoves_.push_back({output.size(), m.rematOf});
                 output.push_back(r);
             } else {
-                CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: %s = %s (safe)\n",
-                               x64::gprName(static_cast<int8_t>(hwIndex(m.dst))),
-                               x64::gprName(static_cast<int8_t>(hwIndex(m.src))));
+                const size_t at = output.size();
                 emitMoveInstr(m.src, m.dst, m.isXmm, output);
+                for (size_t k = at; k < output.size(); ++k)
+                    CFG_DEBUG_PRINT("CopyElimSsa", "  parallel move: %s (safe)\n", renderInstr(output[k]).c_str());
             }
             m.emitted = true;
             emittedCount++;

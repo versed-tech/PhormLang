@@ -15,6 +15,7 @@
 #include <conphorm/catch.hpp>
 #include <conphorm/cfg_transform_test.h>
 #include <conphorm/tools.h>
+#include <conphorm/vec3_args_sources.h>
 
 #include <string>
 
@@ -529,4 +530,53 @@ TEST_CASE("CSE: computations over equal constants merge", "[cfg][cse]") {
     const std::string body = functionAsm(codeDumpOf(src, "asm"), "two@");
     REQUIRE(!body.empty());
     CHECK(countOf(body, "imul") == 1);
+}
+
+// An address with no inputs -- a frame slot's LEA, a global's -- is not held across a call:
+// one instruction after the call recomputes it, where holding it costs a callee-saved
+// register, saved and restored. fwd forwards three by-value structs to two calls, so the
+// outgoing-area addresses of the first call are wanted again by the second
+// (bench/kernels/vec3_args.phorm, vec3_forward).
+TEST_CASE("CSE: a frame-slot address is recomputed after a call, not held across it",
+          "[cfg][cse]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the callee-saved choice is the -O2 allocator's
+    const std::string body = functionAsm(codeDumpOf(kVec3ArgsSrcForward, "asm"), "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "call") == 2);
+    // The staged words cross both calls as values: nine of them, and det3 clobbers only R10 of
+    // the volatiles, which leaves eight. So one word takes a callee-saved register (on SysV;
+    // Win64 passes the structs by address); an address held across the calls would take another.
+#ifdef _WIN32
+    CHECK(countOf(body, "push") == countOf(body, "push rbp"));
+#else
+    CHECK(countOf(body, "push") - countOf(body, "push rbp") <= 1);
+#endif
+    Runtime rt;
+    auto result = rt.run(kVec3ArgsSrcForward, g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 0);
+}
+
+TEST_CASE("CSE: a global's address is materialized again after a call, not held across it",
+          "[cfg][cse]") {
+    if (g_testOptLevel != OptLevel::O2) return;
+    const std::string src = R"(
+        double<64> G;
+        #noinline function touch(i64 k) -> i64 { return k + 1; }
+        #noinline function use(i64 k) -> double {
+            const double a = G[k];
+            const i64 j = touch(k);
+            return a + G[j];
+        }
+        function main() -> int { for 0..64 : i { G[i] = double(i); } return int(use(3)) - 7; }
+    )";
+    const std::string body = functionAsm(codeDumpOf(src, "asm"), "use@");
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "&globals") == 2);
+    CHECK(countOf(body, "push") == countOf(body, "push rbp"));   // no callee-saved register taken
+    Runtime rt;
+    auto result = rt.run(src.c_str(), g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 0);
 }

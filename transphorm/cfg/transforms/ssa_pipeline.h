@@ -43,6 +43,7 @@
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/transforms/belady_spill.h>
 #include <transphorm/cfg/transforms/coalesce.h>
+#include <transphorm/cfg/transforms/invariant_arg_slots.h>
 #include <transphorm/cfg/transforms/phi_destruct.h>
 #include <transphorm/cfg/transforms/prune_dead_phis.h>
 #include <transphorm/cfg/transforms/reg_rewrite.h>
@@ -56,30 +57,6 @@
 
 struct RegionalLivenessResult;
 struct SsaLivenessResult;
-
-
-
-// Number of allocatable GPR colors under the current frame-pointer policy:
-// 14 normally, 15 under frame-pointer omission (6b) where RBP rejoins the
-// allocatable pool. The production SsaPipeline must be constructed with this
-// (not a hardcoded 14) so the colorer's `k` matches its caller-saved mask —
-// otherwise `haveMask` is false and live-across-CALL → callee-saved forcing
-// is silently skipped, clobbering call-live values. Tests that pass a tighter
-// budget (e.g. k_gpr=2 to force spilling) bypass this intentionally.
-uint32_t allocatableGprCount(bool useRsp);
-
-// Number of allocatable XMM colors: the whole vector file (no reserved scratch; the colorer's
-// k_xmm), 16 below x86-64-v4 and 32 at it. The XMM twin of allocatableGprCount, for the same
-// reason: the allocator's k, read from one place.
-uint32_t allocatableXmmCount();
-
-// The vector-register budget the passes' PRESSURE heuristics judge a loop against (constant
-// folding into memory operands, LICM-style hoists, accumulator splits, load reuse, remat
-// hoists): 16 on every target. At v4 the 16 extra registers serve only values free of D7's
-// low-sixteen rule, and a heuristic counting them would keep scalars in registers they cannot
-// have (values touched by VEX-only ops see sixteen). Whether a
-// vector-only loop's heuristics should see 32 is P3's to measure.
-uint32_t xmmPressureBudget();
 
 // The set of vregs that are live ACROSS a register-clobbering instruction
 // (full-clobber CALL/DROP/CORO_YIELD, or a partial GPR clobber like IDIV /
@@ -108,14 +85,22 @@ void computeLiveAcrossCall(CFG& cfg, AnalysisManager& am,
 //
 // `crossesCall`, when given, takes the values live across a CALL among those sites: the rest
 // cross only an instruction's own implicit writes (a shift's RCX, a divide's RAX and RDX).
-void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am,
+//
+// Per register file: the values of `file` and that file's sites (siteClobbers). A vector wider
+// than an xmm is left out: no register keeps its upper half across an ABI call, so
+// emitSpillAroundCall brackets it whatever the callee writes.
+void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
                                    std::unordered_map<VReg, PhysRegSet>& clobberOf,
                                    bool hardSitesOnly, VRegSet* crossesCall);
 struct Function;
-// The GPRs one instruction clobbers, as computeAcrossCallClobberMasks reads each site: a
-// partial clobber's implicit defs, a call's refined callee mask (+ its argument marshal)
-// under PHORM_IPA_CLOBBER, else the caller-saved set; empty for none.
-PhysRegSet siteGprClobbers(const Function* fn, const Instruction& in, AnalysisManager& am);
+// The registers of `file` one instruction clobbers, as computeAcrossCallClobberMasks reads each
+// site; empty for none. GPRs: a partial clobber's implicit defs. Vectors: none but a site
+// clobbering every caller-saved vector (clobbersCallerSavedVectors). Either file at a call: its
+// refined callee mask plus the argument marshal's registers of that file under
+// PHORM_IPA_CLOBBER, else the caller-saved set. Masks: the caller-saved set at a site
+// clobbering the mask file, never refined (the colourer has no mask forbid to hold a narrower
+// answer, and BeladySpill must count what the colourer enforces).
+PhysRegSet siteClobbers(const Function* fn, const Instruction& in, AnalysisManager& am, RegCls file);
 
 // Each #asm block's input marshal group made contiguous before the block: any other instruction
 // inside it (a reload or a remat put before a member copy) moved, in order, above its first copy.
@@ -327,4 +312,6 @@ public:
     VRegToInt xmmColors_;
     VRegToInt maskColors_;
     std::vector<std::pair<VReg, VReg>> coalescedPairs_;
+    // Ssa::ArgSlotForm's fact for this function, staged on every colourer (stageColorer).
+    InvariantArgSlots argSlots_;
 };

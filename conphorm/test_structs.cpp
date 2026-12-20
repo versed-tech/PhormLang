@@ -11,15 +11,23 @@
 // and the unresolved-function_ptr-field cases assert the program fails to
 // COMPILE cleanly (rather than crashing the compiler).
 
+#include <platphorm/flag_registry.h>   // FlagOverride
+
 #include <transphorm/ast.h>   // Program
 #include <transphorm/op_registry.h>
+#include <transphorm/phorm_flags.h>    // snapshotCodegenFlags: the frame model under test
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/sysv_abi.h>      // sysv::classify / argInRegisterPair / isAggregate
 
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
+#include <conphorm/vec3_args_sources.h>
 
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 
 // ============================================================================
 // Clone Verification Tests for Structs
@@ -472,4 +480,375 @@ TEST_CASE("Structs - a field of a register-held struct is read without a slot", 
         }
         CHECK(memoryOperands == 0);
     }
+}
+
+// A by-value struct copied into a call's outgoing argument area is stored there directly,
+// [rsp + C], with no `lea` forming the address first. The copy is a MEM_COPY until the
+// emitter lowers it, so LeaBaseFold marks the lea (FLAG_FOLD_AFTER_LOWERING) and the
+// emitter folds it into the moves the lowering made. fwd hands three 24-byte structs to
+// each of two calls: six outgoing areas, each written by three qword stores.
+TEST_CASE("Structs - a by-value struct is stored into the outgoing area without a lea", "[structs][codegen]") {
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    if (g_testOptLevel == OptLevel::O0) return;   // LeaBaseFold runs from -O1
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address, so there is no outgoing copy to fold.
+    const std::string body = functionAsm(dump, "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    if (countOf(body, "push rbp") != 0) return;   // framed: slots are RBP-relative, no fold
+    for (const char* area : { "qword [rsp + 0], ", "qword [rsp + 24], ", "qword [rsp + 48], " })
+        CHECK(countOf(body, area) == 2);
+#endif
+}
+
+// A by-value argument is copied once, from the parameter to the outgoing area. IRGen copies it
+// into a temporary first (against a later argument changing it) and the temporary into the
+// area; CopyForward has the second copy read the parameter and drops the first. fwd passes
+// three 24-byte structs to each of two calls: 18 qword stores, where the temporaries made 36.
+// Stores only: a call through the table (nodirectcall) adds a qword load of its target. The
+// outgoing area is the callee's, so the stores into
+// it must also survive dead-store elimination once SRA has made them plain stores (main):
+// the zero exit checks that.
+TEST_CASE("Structs - a by-value argument is copied once, parameter to outgoing area", "[structs][codegen]") {
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    if (g_testOptLevel != OptLevel::O2) return;   // CopyForward runs at -O2
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address: no outgoing copy at all.
+    const std::string body = functionAsm(dump, "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "mov qword [") == 18);
+#endif
+}
+
+// The temporaries a by-value argument was staged from leave nothing behind once the outgoing
+// copies read the parameter directly: no address of them is computed (a stack-placed argument's
+// pointer is dropped before colouring, whatever the argument count) and the locals area ends at
+// the deepest byte still reached, so fwd's frame is its outgoing area alone, 72 bytes and the
+// least alignment pad: the return address, the pushes (rbp with a frame pointer, a callee-saved
+// register holding a word across the calls) and the SUB together a multiple of 16, rounded
+// once (frame-align-once: `push rbx; sub rsp, 80`, where rounding twice made it 96).
+// Without a frame pointer det3, a leaf reading its arguments from the caller's area, keeps no
+// frame either: the elision rebases those reads instead of refusing. (With one, the parameter
+// and outgoing-area addresses stay LEAs: LeaBaseFold folds RSP-based ones; those are not a
+// temporary's, which would be RBP-negative.)
+TEST_CASE("Structs - a by-value argument's temporaries leave no frame behind", "[structs][codegen]") {
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    if (g_testOptLevel != OptLevel::O2) return;   // CopyForward runs at -O2
+    const bool frameless = snapshotCodegenFlags(static_cast<int>(g_testOptLevel)).omitFp;
+    const std::string leaf = functionAsm(dump, "det3@");
+    INFO(leaf);
+    REQUIRE(!leaf.empty());
+    if (frameless) CHECK(countOf(leaf, "rsp, ") == 0);
+#ifndef _WIN32
+    const std::string body = functionAsm(dump, "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "[rbp + -") == 0);
+    CHECK(countOf(body, "[rbp - ") == 0);
+    if (frameless) CHECK(countOf(body, "lea ") == 0);
+    const size_t pushes = countOf(body, "  push ");
+    size_t frame = 72;
+    while ((8 + 8 * pushes + frame) % 16 != 0) frame += 8;
+    const std::string sub = "sub rsp, " + std::to_string(frame) + "\n";
+    INFO(sub);
+    CHECK(countOf(body, sub.c_str()) == 1);
+#endif
+}
+
+// A by-value struct of doubles small enough for the scalar copy tier is staged into the
+// outgoing area as qword moves (arg-word-staging), each a value scalar replacement keeps: fwd
+// reads its nine words once and holds them across the first call for the second, as gcc's
+// IPA-RA does (vec3_forward 868 -> 761 us). SLP pairs none of the stores into 16-byte ones
+// (slp-call-arg-stores): det3 reads its arguments as qwords, and a 16-byte store under
+// two qword loads loses the store forwarding (833 us paired).
+TEST_CASE("Structs - a by-value struct of doubles is staged as qwords held across the calls", "[structs][codegen]") {
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA and the per-callee clobbers are -O2's
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address: nothing is staged.
+    const std::string body = functionAsm(dump, "fwd@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    // Each parameter word loaded once, from the caller's area (off RSP, or RBP when the frame
+    // pointer is kept); a call through the table (nodirectcall) adds a load of its target
+    // through another base.
+    CHECK(countOf(body, ", qword [rsp + ") + countOf(body, ", qword [rbp + ") == 9);
+    CHECK(countOf(body, "mov qword [") == 18);
+    CHECK(countOf(body, "vmovdqu") == 0);
+    CHECK(countOf(body, "vmovup") == 0);
+#endif
+}
+
+// A by-value struct of doubles BUILT in the caller (an inlined constructor returning it) is
+// staged as qword moves too, and its words reach the outgoing area as the doubles they are:
+// `movsd [rsp + N], x`, with no temporary in between. Staging reads the argument's temporary
+// as qwords where the constructor stored doubles; scalar replacement takes such a qword access
+// of a double's full width as the double's bits (the same rule for the copy split as for the
+// promotion: before, the split refused the two classes, and both temporaries stayed in memory,
+// copied qword by qword), and the store fold stores the double itself where its bits were
+// moved to a GPR only to be stored (`movq r, x; mov qword [m], r`). The GJK twin's kernels pass
+// such arguments: gjk_s2d was 296 instructions against 87 with the block copy.
+TEST_CASE("Structs - a by-value struct built from doubles reaches the outgoing area as doubles", "[structs][codegen]") {
+    const std::string src = R"(
+struct V3 { double x; double y; double z; }
+function v3(double x, double y, double z) -> V3 {
+    V3 r;
+    r.x = x;
+    r.y = y;
+    r.z = z;
+    return r;
+}
+function pointAt(const double* st, i64 i) -> V3 { return v3(st[i], st[i + 1], st[i + 2]); }
+#noinline function dist2(const V3 a, const V3 b) -> double {
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double dz = b.z - a.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+#noinline function sumPairs(const double* st, i64 n) -> double {
+    double s = 0.0;
+    for 0..n : i { s += dist2(pointAt(st, i * 6), pointAt(st, i * 6 + 3)); }
+    return s;
+}
+function main() -> int {
+    double<12> st;
+    for 0..12 : k { st[k] = 0.5 * double(k); }
+    // Each pair is 1.5 apart in every coordinate: 3 * 2.25, twice.
+    return sumPairs(&st[0], 2) == 13.5 ? 0 : 1;
+}
+)";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA and the store folds are -O2's
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address: nothing is staged.
+    const std::string body = functionAsm(dump, "sumPairs@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "movq r") == 0);
+    CHECK(countOf(body, "mov qword [") == 0);
+    CHECK(countOf(body, "movsd [") >= 6);   // the outgoing area's base may be a hoisted lea of rsp
+#endif
+}
+
+// With the frame pointer kept, a stack-passed argument is read straight off RBP, as frameless
+// reads it off RSP. LeaBaseFold left framed functions alone, so det3 held each argument's
+// address in RDI, RSI and RDX, IPA-RA reported those clobbered to fwd, and fwd took four
+// callee-saved registers for the words it holds across the calls. A local's lea stays: the
+// uninit-slot verifier reads a local's validity from it.
+TEST_CASE("Structs - a framed function reads its stack arguments off RBP with no lea", "[structs][codegen]") {
+    if (g_testOptLevel != OptLevel::O2) return;
+#ifndef _WIN32
+    const FlagOverride framed("omit-fp", "0");
+    const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
+    const std::string det3 = functionAsm(dump, "det3@");
+    INFO(det3);
+    REQUIRE(!det3.empty());
+    CHECK(countOf(det3, "  lea ") == countOf(det3, "  lea rbp, "));   // the frame pointer's own
+    CHECK(countOf(det3, "[rbp + ") >= 9);
+    const std::string fwd = functionAsm(dump, "fwd@");
+    INFO(fwd);
+    REQUIRE(!fwd.empty());
+    CHECK(countOf(fwd, "  push ") - countOf(fwd, "  push rbp") <= 1);
+#endif
+}
+
+// The stores in `body` (one function's listing) of a qword just loaded from the caller's
+// argument area to anywhere but the outgoing area ([rsp + 0..47], six words), each as its
+// line. A load is from the caller's area when it reads above the return address: off RBP
+// at +16 and up with a frame pointer, off RSP past the frame, the pushes and the return
+// address without one.
+static std::string incomingWordSpills(const std::string& body) {
+    const size_t pushes = countOf(body, "  push ");
+    const size_t subAt = body.find("sub rsp, ");
+    const long frame = subAt == std::string::npos ? 0 : std::strtol(body.c_str() + subAt + 9, nullptr, 10);
+    const bool framed = countOf(body, "push rbp") != 0 && countOf(body, "mov rbp, rsp") != 0;
+    const long incomingBase = frame + 8 * static_cast<long>(pushes) + 8;
+    auto dispAfter = [](const std::string& s, const char* base) -> long {
+        const size_t at = s.find(base);
+        return at == std::string::npos ? -1 : std::strtol(s.c_str() + at + std::strlen(base), nullptr, 10);
+    };
+    auto fromIncoming = [&](const std::string& src) {
+        if (framed) return dispAfter(src, "qword [rbp + ") >= 16;
+        return dispAfter(src, "qword [rsp + ") >= incomingBase;
+    };
+    std::unordered_map<std::string, bool> heldIncoming;
+    std::string found;
+    std::istringstream lines(body);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const size_t op = line.find_first_not_of(' ');
+        if (op == std::string::npos) continue;
+        const size_t sp = line.find(' ', op);
+        if (sp == std::string::npos) continue;
+        const std::string mnem = line.substr(op, sp - op);
+        const std::string operands = line.substr(sp + 1);
+        const size_t comma = operands.find(", ");
+        if (comma == std::string::npos) continue;
+        const std::string dst = operands.substr(0, comma);
+        const std::string src = operands.substr(comma + 2);
+        // A spill goes into the frame; a store through any other base is the program's own.
+        if (mnem == "mov" && dst.rfind("qword [", 0) == 0) {
+            const bool frame = dst.find("[rsp ") == 6 || dst.find("[rbp ") == 6;
+            const long out = dispAfter(dst, "qword [rsp + ");
+            const bool outgoing = out >= 0 && out < 48 && dst.find("[rsp + ") == 6;
+            if (frame && !outgoing && heldIncoming[src]) found += line + "\n";
+            continue;
+        }
+        if (dst.find('[') != std::string::npos) continue;
+        // A write under a narrower name (eax, r8d) redefines the whole register.
+        std::string reg = dst;
+        if (reg.size() == 3 && reg[0] == 'e') reg[0] = 'r';
+        else if (reg.size() >= 3 && reg[0] == 'r' && (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b'))
+            reg.pop_back();
+        heldIncoming[reg] = mnem == "mov" && fromIncoming(src);
+    }
+    return found;
+}
+
+// A word of a stack-passed by-value struct is never spilled: nothing in tri writes its
+// arguments and their addresses never leave it, so a word evicted across a call is
+// loaded again from the caller's area where it is next used, as a spill would be
+// reloaded, with no store and no slot (remat-invariant-arg-loads; gcc's S2D, the GJK
+// solver this has the shape of, reads them the same way). Before, the staged words that
+// load CSE merged were spilled to the frame and reloaded across the calls.
+TEST_CASE("Structs - a stack-passed struct's words are reloaded from the caller's area and never spilled", "[structs][codegen]") {
+    const std::string src = R"(
+struct V3 { double x; double y; double z; }
+#noinline function seg(double* lam, V3* p, const V3 a, const V3 b) -> i64 {
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double dz = b.z - a.z;
+    const double t = -(a.x * dx + a.y * dy + a.z * dz) / (dx * dx + dy * dy + dz * dz);
+    lam[0] = 1.0 - t;
+    lam[1] = t;
+    p.x = a.x + t * dx;
+    p.y = a.y + t * dy;
+    p.z = a.z + t * dz;
+    return t > 0.0 && t < 1.0 ? 2 : 1;
+}
+#noinline function tri(double* bary, V3* pOut, const V3 s1, const V3 s2, const V3 s3) -> i64 {
+    double dmin = 1.0e300;
+    i64 best = 0;
+    V3 bestP;
+    {
+        double<4> lam;
+        V3 p;
+        const i64 dim = seg(&lam[0], &p, s2, s3);
+        const double x = s2.x * lam[0] + s3.x * lam[1];
+        const double y = s2.y * lam[0] + s3.y * lam[1];
+        const double z = s2.z * lam[0] + s3.z * lam[1];
+        dmin = x * x + y * y + z * z;
+        bary[0] = 0.0; bary[1] = lam[0]; bary[2] = lam[1];
+        best = dim;
+        bestP = p;
+    }
+    {
+        double<4> lam;
+        V3 p;
+        const i64 dim = seg(&lam[0], &p, s1, s3);
+        const double x = s1.x * lam[0] + s3.x * lam[1];
+        const double y = s1.y * lam[0] + s3.y * lam[1];
+        const double z = s1.z * lam[0] + s3.z * lam[1];
+        const double d = x * x + y * y + z * z;
+        if (d < dmin) {
+            bary[0] = lam[0]; bary[1] = 0.0; bary[2] = lam[1];
+            dmin = d;
+            best = dim;
+            bestP = p;
+        }
+    }
+    {
+        double<4> lam;
+        V3 p;
+        const i64 dim = seg(&lam[0], &p, s1, s2);
+        const double x = s1.x * lam[0] + s2.x * lam[1];
+        const double y = s1.y * lam[0] + s2.y * lam[1];
+        const double z = s1.z * lam[0] + s2.z * lam[1];
+        const double d = x * x + y * y + z * z;
+        if (d < dmin) {
+            bary[0] = lam[0]; bary[1] = lam[1]; bary[2] = 0.0;
+            best = dim;
+            bestP = p;
+        }
+    }
+    *pOut = bestP;
+    return best;
+}
+function main() -> int {
+    V3 a; a.x = 1.0; a.y = -1.0; a.z = 0.5;
+    V3 b; b.x = -1.0; b.y = -1.0; b.z = 0.5;
+    V3 c; c.x = 0.0; c.y = -3.0; c.z = 0.5;
+    double<4> bary;
+    V3 p;
+    const i64 dim = tri(&bary[0], &p, a, b, c);
+    // The nearest edge to the origin is a-b at y = -1: t = 0.5, p = (0, -1, 0.5), squared
+    // distance 1.25 against 2.05 on the other two.
+    return dim == 2 && p.x == 0.0 && p.y == -1.0 && p.z == 0.5 && bary[2] == 0.0 ? 0 : 1;
+}
+)";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the staged words are held from -O2's load CSE
+#ifndef _WIN32
+    // Win64 passes a 24-byte aggregate by address: there is no caller's copy to reload.
+    const std::string body = functionAsm(dump, "tri@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(incomingWordSpills(body) == std::string());
+#endif
+}
+
+// The VEX.128 copy tier writes 16-byte chunks, then an 8 and a 4, no byte twice
+// (vec128-no-overlap). An overlapping final chunk at n - 16 made a later 16-byte load of
+// the copy overlap two stores in part, which store forwarding cannot serve.
+TEST_CASE("Structs - a 40-byte copy is 16 + 16 + 8 bytes with no overlap", "[structs][codegen]") {
+    const std::string src = R"(
+struct S40 { i64 a; i64 b; i64 c; i64 d; i64 e; }
+#noinline function cp(S40* d, const S40* s) { d = s; }
+function main() -> int {
+    S40 x;
+    x.a = 1; x.b = 2; x.c = 3; x.d = 4; x.e = 5;
+    S40 y;
+    cp(&y, &x);
+    return y.a + y.b + y.c + y.d + y.e == 15 ? 0 : 1;
+}
+)";
+    const std::string body = functionAsm(asmOfZeroExit(src), "cp@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "vmovdqu [") == 2);   // the stores, at + 0 and + 16
+    CHECK(countOf(body, " + 16], xmm") == 1);
+    CHECK(countOf(body, "vmovsd [") == 1);    // and the 8-byte tail at + 32
+    CHECK(countOf(body, " + 32], xmm") == 1);
+    CHECK(countOf(body, "+ 24]") == 0);
+}
+
+// A by-value struct copied into the outgoing area with VEX moves is stored there directly,
+// [rsp + C], as a qword copy is: LeaBaseFold folds the lea'd base into the VEX loads and
+// stores too (lea-fold-vex-moves). Kept, the callee's loads no longer matched the stores by
+// rsp and displacement (vec3_forward 550 us against 465).
+TEST_CASE("Structs - a VEX copy into the outgoing area is stored without a lea", "[structs][codegen]") {
+    const std::string src = R"(
+struct S40 { i64 a; i64 b; i64 c; i64 d; i64 e; }
+#noinline function sum(S40 s) -> i64 { return s.a + s.b + s.c + s.d + s.e; }
+#noinline function pass(const S40* p) -> i64 { return sum(*p); }
+function main() -> int {
+    S40 x;
+    x.a = 1; x.b = 2; x.c = 3; x.d = 4; x.e = 5;
+    return pass(&x) == 15 ? 0 : 1;
+}
+)";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel == OptLevel::O0) return;   // LeaBaseFold runs from -O1
+#ifndef _WIN32
+    // Win64 passes a 40-byte aggregate by address: no outgoing copy.
+    const std::string body = functionAsm(dump, "pass@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    if (countOf(body, "push rbp") != 0) return;   // framed: slots are RBP-relative, no fold
+    CHECK(countOf(body, "lea ") == 0);
+    CHECK(countOf(body, "vmovdqu [rsp + 0], ") == 1);
+    CHECK(countOf(body, "vmovdqu [rsp + 16], ") == 1);
+    CHECK(countOf(body, "vmovsd [rsp + 32], ") == 1);
+#endif
 }

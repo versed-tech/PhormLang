@@ -700,6 +700,10 @@ enum FunctionFlags : uint16_t {
     // a served body from its entry must know it, or actor code's call to it is not given a charging
     // version (needsChargingSpecialization) and the plain body is charged in place instead.
     FN_INSTANTIATION = 1 << 14,
+    // CallableInfo::noDiscard: the consumer's checker warns a call whose value nothing uses.
+    // An interface fact; without it an imported `#nodiscard` warned only where the body was
+    // transported for inlining, so at -O2 and not at -O0.
+    FN_NO_DISCARD = 1 << 15,
 };
 constexpr uint16_t FN_FIXITY_MASK = FN_OP_PREFIX | FN_OP_POSTFIX | FN_OP_INDEX;
 constexpr uint16_t FN_PURITY_MASK = FN_PURE | FN_CONST;
@@ -850,9 +854,14 @@ struct StackFactsEntry {
 // SECTION_FUNCTION_FACTS rather than the hashed interface.
 constexpr uint16_t FN_FACT_BITS = FN_PURITY_MASK | FN_TERMINATES | FN_INERT_FOR_ACTORS;
 
+// DependencyEntry::flags.
+constexpr uint32_t DEP_RAN_AT_COMPTIME = 1;   // my comptime evals ran this module's code: its SOURCE
+                                              // hash (expectedHash) gates me, not only its interface
+
 struct DependencyEntry {
     uint32_t moduleNameStringId;
-    uint64_t expectedHash;
+    uint32_t flags;                   // DEP_* bits
+    uint64_t expectedHash;            // the module's source hash at my build
     uint64_t depInterfaceHash;        // This dep's interfaceHash at MY build time (interface-hash staleness)
     uint64_t depFactsHash;            // This dep's factsHash in the interface I CONSUMED, 0 if it carried
                                       // none. A non-zero value re-stales me when the dep's facts change;

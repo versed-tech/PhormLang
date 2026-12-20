@@ -1,16 +1,116 @@
-// stats -- descriptive statistics of a data matrix (numerics library):
-// its column means, and its columns' sample covariance and correlation matrices. A data matrix
-// is a `matrix` with an observation a row and a variable a column, as on a worksheet.
+// stats -- descriptive statistics (numerics library).
 //
-// The covariance is (X - mean)^T (X - mean) / (rows - 1), the product through the core's gemm
-// (matrix.multiply); its two triangles are made equal afterwards, so a consumer reading either
-// one (dsyev reads one) sees the same matrix.
+// Of a sample, read through a `const span<double>` (a `double[]`, a buffer or a span passes
+// as one): its mean, sample standard deviation and coefficient of variation, trimmed mean,
+// median, quartiles and percentiles. A statistic of no values is undefined, so an empty
+// sample panics, naming the function; a caller with a sentinel for "no data" checks the
+// length first. The order statistics sort a copy and leave the caller's values in place.
+//
+// Of a data matrix: its column means, and its columns' sample covariance and correlation
+// matrices. A data matrix is a `matrix` with an observation a row and a variable a column,
+// as on a worksheet. The covariance is (X - mean)^T (X - mean) / (rows - 1), the product
+// through the core's gemm (matrix.multiply); its two triangles are made equal afterwards, so
+// a consumer reading either one (dsyev reads one) sees the same matrix.
 import string;
 import array;
+import span;
+import algorithm;
 import result;
 import math;
 import blas;
 import matrix;
+
+// ---- a sample ----------------------------------------------------------------------------
+
+function _need_values(const span<double> xs, char* what) -> void {
+    if (len(xs) == 0) { panic(`stats.{what}: no values`); }
+}
+
+// The values sorted, in an array of their own.
+function _sorted(const span<double> xs) -> double[] {
+    double[] s;
+    reserve(s, len(xs));
+    for 0..len(xs) : i { push(s, xs[i]); }
+    sort(s);
+    return s;
+}
+
+export function mean(const span<double> xs) -> double {
+    _need_values(xs, "mean");
+    double sum = 0.0;
+    for 0..len(xs) : i { sum += xs[i]; }
+    return sum / double(len(xs));
+}
+
+// The sample standard deviation (divided by n - 1). One value shows no spread: 0.
+export function sample_sd(const span<double> xs) -> double {
+    _need_values(xs, "sample_sd");
+    const size_t n = len(xs);
+    if (n == 1) { return 0.0; }
+    const double m = mean(xs);
+    double ss = 0.0;
+    for 0..n : i {
+        const double d = xs[i] - m;
+        ss += d * d;
+    }
+    return sqrt(ss / double(n - 1));
+}
+
+// The coefficient of variation in percent: the sample standard deviation over the mean. A
+// mean of 0 has none, reported as 0.
+export function cov_pct(const span<double> xs) -> double {
+    const double m = mean(xs);
+    if (m == 0.0) { return 0.0; }
+    return sample_sd(xs) / m * 100.0;
+}
+
+// The mean with the lowest and the highest value dropped, once there are three or more;
+// fewer are averaged whole. Robust to one outlying round without discarding signal at small n.
+export function trimmed_mean(const span<double> xs) -> double {
+    _need_values(xs, "trimmed_mean");
+    double[] s = _sorted(xs);
+    const size_t n = len(s);
+    const size_t drop = n >= 3 ? 1 : 0;
+    double sum = 0.0;
+    for drop..n - drop : i { sum += s[i]; }
+    return sum / double(n - 2 * drop);
+}
+
+function _median_of_sorted(const double[] s) -> double {
+    const size_t n = len(s);
+    return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2.0;
+}
+
+// The middle value, or the mean of the two middle ones for an even count.
+export function median(const span<double> xs) -> double {
+    _need_values(xs, "median");
+    return _median_of_sorted(_sorted(xs));
+}
+
+export struct Quartiles {
+    double q1;
+    double median;
+    double q3;
+}
+
+// The quartiles by nearest rank: Q1 the sorted value at (n - 1) / 4, Q3 the one at
+// 3 (n - 1) / 4 (both rounded down), and the median as `median` gives it.
+export function quartiles(const span<double> xs) -> Quartiles {
+    _need_values(xs, "quartiles");
+    double[] s = _sorted(xs);
+    const size_t n = len(s);
+    return Quartiles{s[(n - 1) / 4], _median_of_sorted(s), s[3 * (n - 1) / 4]};
+}
+
+// The p-th quantile (p in [0, 1]) by nearest rank: the sorted value at (n - 1) p, rounded.
+export function percentile(const span<double> xs, double p) -> double {
+    _need_values(xs, "percentile");
+    if (p < 0.0 || p > 1.0) { panic(`stats.percentile: p = {p} is outside [0, 1]`); }
+    double[] s = _sorted(xs);
+    return s[size_t(double(len(s) - 1) * p + 0.5)];
+}
+
+// ---- a data matrix -------------------------------------------------------------------------
 
 export function column_means(const matrix x) -> double[] {
     double[] m;

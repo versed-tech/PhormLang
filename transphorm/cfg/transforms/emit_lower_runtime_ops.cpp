@@ -34,6 +34,7 @@
 #include <transphorm/target_isa.h>    // targetIsa: the preserving thunk of the target's level
 #include <transphorm/type_registry.h>
 
+#include <transphorm/cfg/cfg_debug.h>   // CFG_DEBUG_PRINT: the leaf-frame rebase trace
 #include <transphorm/cfg/transforms/emit_passes.h>
 #include <transphorm/cfg/transforms/lowering_clobber_check.h>
 #include <transphorm/cfg/transforms/zero_stores.h>
@@ -737,13 +738,50 @@ void emitAlignedYmmCopy(LowerCtx& ctx, VReg dst, VReg src, VReg ymm, size_t n) {
               std::make_move_iterator(epi.end()));
 }
 
+// The VEX.128 tier's pieces of an n-byte copy or fill, in order: 16-byte chunks, then
+// an 8 and a 4 as needed (classifyCopyTier / classifyZeroTier give this tier only
+// n % 4 == 0). No byte is written twice. An overlapping final 16-byte chunk (n - 16)
+// did: a 24-byte struct went out as [0,16) and [8,24), and a 16-byte load of [0,16)
+// then overlapped the younger store only in part, so it could not be forwarded and
+// waited for both stores to reach the cache. Every by-value struct argument read by its
+// callee paid that (bench/kernels/vec3_args.phorm vec3_forward ~1100 us against ~505
+// with 8-byte chunks, 2026-12-19). gcc copies 24 bytes as 16 + 8 for the same reason.
+struct Vec128Piece { int32_t off; uint8_t width; Op load; Op store; };
+static std::vector<Vec128Piece> vec128Pieces(size_t n) {
+    std::vector<Vec128Piece> pieces;
+    size_t off = 0;
+    while (n - off >= 16) {
+        pieces.push_back({static_cast<int32_t>(off), 16, Op::VMOVDQU_RM, Op::VMOVDQU_MR});
+        off += 16;
+    }
+    static const bool noOverlap = kVec128NoOverlap.asBool();
+    if (!noOverlap && off < n) {   // the overlapping final chunk, for the A/B (vec128-no-overlap=0)
+        pieces.push_back({static_cast<int32_t>(n - 16), 16, Op::VMOVDQU_RM, Op::VMOVDQU_MR});
+        return pieces;
+    }
+    if (n - off >= 8) {
+        pieces.push_back({static_cast<int32_t>(off), 8, Op::VMOVSD_RM, Op::VMOVSD_MR});
+        off += 8;
+    }
+    if (n - off >= 4) {
+        pieces.push_back({static_cast<int32_t>(off), 4, Op::VMOVSS_RM, Op::VMOVSS_MR});
+        off += 4;
+    }
+    if (off != n)
+        throw std::runtime_error("vec128Pieces: " + std::to_string(n) +
+                                 " bytes leave a remainder no XMM move writes; the tier classifier admits only n % 4 == 0");
+    CFG_DEBUG_PRINT("CopyTier", "VEX.128 %zu bytes: %zu piece(s), last %u bytes at %d\n", n,
+                    pieces.size(), static_cast<unsigned>(pieces.back().width), pieces.back().off);
+    return pieces;
+}
+
 // MEM_COPY : expand the freeze-transparent aggregate copy (dst=rs1, src=rs2,
 // size=imm) inline. classifyCopyTier (the SAME classifier emitInlineCopy used
 // to choose the scratch class in rd) picks the expansion by size, mirroring
 // what a tuned memcpy does internally :
 //
 //   Scalar : GPR temp (rd), largest-chunk-first 8/4/2/1 load/store pairs.
-//   Vec128 : XMM temp (rd), unrolled 16-byte VEX.128 chunks + overlapping tail.
+//   Vec128 : XMM temp (rd), vec128Pieces: 16-byte VEX.128 chunks, then 8 and 4.
 //            VEX.128 zeroes bits 255:128 -> no AVX-dirty state, no vzeroupper.
 //   Ymm    : YMM temp (rd), the aligned runtime loop (emitAlignedYmmCopy).
 //   Rep    : `rep movsb`, constant code size for the largest copies.
@@ -783,17 +821,9 @@ void lower_mem_copy(LowerCtx& ctx) {
     }
     case CopyTier::Vec128: {
         VReg vtmp = ctx.instr.rd;                 // XMM temp
-        const uint8_t W = 16;                     // VEX.128 ; n >= 16 guaranteed
-        size_t off = 0;
-        while (n - off >= W) {
-            out.push_back(vec_load (Op::VMOVDQU_RM, vtmp, src, static_cast<int32_t>(off), W));
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, static_cast<int32_t>(off), vtmp, W));
-            off += W;
-        }
-        if (off < n) {                            // overlapping final chunk
-            int32_t tail = static_cast<int32_t>(n - W);
-            out.push_back(vec_load (Op::VMOVDQU_RM, vtmp, src, tail, W));
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, tail, vtmp, W));
+        for (const Vec128Piece& p : vec128Pieces(n)) {
+            out.push_back(vec_load (p.load, vtmp, src, p.off, p.width));
+            out.push_back(vec_store(p.store, dst, p.off, vtmp, p.width));
         }
         break;
     }
@@ -817,12 +847,13 @@ void lower_mem_copy(LowerCtx& ctx) {
     }
     case CopyTier::Ymm: break;                    // handled above (early return)
     case CopyTier::Memcpy:
-        // emitInlineCopy emits a memcpy CALL for this tier, never a MEM_COPY, so
-        // a Memcpy-sized MEM_COPY reaching here means the tier boundaries drifted
-        // between IRGen and now (e.g. a flag re-read).
+        // A copy of this tier is a MEM_COPY through the optimizations and a memcpy
+        // CALL after them (largeCopiesToCalls: Ssa::LargeCopyCalls, or before the
+        // legacy path's CC lowering). One reaching here skipped that lowering, or
+        // the tier boundaries drifted since it ran (e.g. a flag re-read).
         throw std::runtime_error(
             "lower_mem_copy : MEM_COPY reached the Memcpy tier (size="
-            + std::to_string(n) + ") -- emitInlineCopy should have emitted a call");
+            + std::to_string(n) + ") -- largeCopiesToCalls should have made it a call");
     }
     ctx.replaceInstrWith(std::move(out));
 }
@@ -844,8 +875,8 @@ void appendScalarZeroStores(InstrVec& out, VReg dst, int32_t disp, size_t n, VRe
 //
 //   Scalar : GPR temp (rd), zeroed with `mov rd,0` (encoder -> `xor`), then
 //            largest-chunk-first 8/4/2/1 stores.
-//   Vec128 : XMM temp (rd), `vxorps xd,xd,xd` once, unrolled 16-byte VEX.128
-//            VMOVDQU stores + overlapping tail. VEX.128 leaves no AVX-dirty
+//   Vec128 : XMM temp (rd), `vxorps xd,xd,xd` once, then vec128Pieces' stores
+//            (16-byte chunks, then 8 and 4). VEX.128 leaves no AVX-dirty
 //            state -> no vzeroupper.
 //   Ymm    : YMM temp (rd), `vpxor yd,yd,yd` once, straight-line 32-byte VEX.256
 //            VMOVDQU stores + overlapping tail + one vzeroupper (unlike copy's
@@ -864,17 +895,9 @@ void lower_mem_zero(LowerCtx& ctx) {
         break;
     case ZeroTier::Vec128: {
         VReg vtmp = ctx.instr.rd;                 // XMM temp
-        const uint8_t W = 16;                     // VEX.128 ; n >= 16 guaranteed
         out.push_back(Instr::vxorps_zero(vtmp));   // zero once; VEX, as the stores are
-        size_t off = 0;
-        while (n - off >= W) {
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, static_cast<int32_t>(off), vtmp, W));
-            off += W;
-        }
-        if (off < n) {                            // overlapping final chunk
-            int32_t tail = static_cast<int32_t>(n - W);
-            out.push_back(vec_store(Op::VMOVDQU_MR, dst, tail, vtmp, W));
-        }
+        for (const Vec128Piece& p : vec128Pieces(n))
+            out.push_back(vec_store(p.store, dst, p.off, vtmp, p.width));
         break;
     }
     case ZeroTier::Ymm: {
@@ -1479,13 +1502,16 @@ void emitElideLeafFrame(Function& func) {
     // `alias_parity` stack-param battery returned garbage and 5-argument
     // `_drop_axis@Rect@i32@i32@u8*@bool*` took an access violation.
     //
-    // So check the precondition directly: no memory operand may be addressed
-    // off RSP. That catches EVERY frame access by construction rather than by
-    // enumerating the shapes that can reach the frame -- FrameFinalize binds
-    // every frame slot, of every kind, through `setMemBaseReg`, so a frame
-    // access is exactly an operand whose base is RSP. Enumerating instead
-    // (stack params, param homes, ...) makes each shape omitted from the list
-    // silent stack corruption, which is how this pass got here.
+    // So every memory operand addressed off RSP is found directly and rebased
+    // by the SUB's size (below). That catches EVERY frame access by construction
+    // rather than by enumerating the shapes that can reach the frame --
+    // FrameFinalize binds every frame slot, of every kind, through
+    // `setMemBaseReg`, so a frame access is exactly an operand whose base is RSP.
+    // Enumerating instead (stack params, param homes, ...) makes each shape
+    // omitted from the list silent stack corruption, which is how this pass got
+    // here. With stackSize == 0 each such access is a POSITIVE displacement past
+    // the SUB's allocation, into the caller's area; one that is not (an operand
+    // inside the pad itself) refuses the elision.
     //
     // `memBaseReg` / `memIndexReg` are also the class-SAFE way to ask. Post-RA
     // the GPR and XMM files share the register index space, so a blanket
@@ -1501,19 +1527,6 @@ void emitElideLeafFrame(Function& func) {
     // and its fixed-size buffers are frame locals, which would make stackSize
     // non-zero and fail the check above. Adding dynamic stack allocation means
     // revisiting this.
-    //
-    // The cost is real and bounded: a call-free leaf taking more than four
-    // arguments keeps its frame. Rewriting each `[rsp + disp]` by -8 instead
-    // would recover those -- `setMemBaseReg`'s siblings can reach the operands
-    // -- worth doing once measurement says that class earns the exposure.
-    for (const auto& blk : func.blocks) {
-        if (!blk) continue;
-        for (const auto& in : blk->instructions) {
-            if (in.op == Op::ASM_BLOCK) return;
-            if (memBaseReg(in) == physGpr(x64::RSP)) return;
-            if (memIndexReg(in) == physGpr(x64::RSP)) return;
-        }
-    }
     //
     // FrameLayout stamped the SUB with newSize + the frameless +8 parity pad, so
     // with stackSize == 0 it is `sub rsp,8` (frameless) or `sub rsp,0` (RBP
@@ -1533,6 +1546,25 @@ void emitElideLeafFrame(Function& func) {
     // assert it, at the same cost as the epilogue's check.
     if (!flagsDeadAfterElidedRsp(entry, subIdx, func)) return;
 
+    // The accesses off RSP, rebased by the deleted SUB's size at the commit. That
+    // class is every call-free leaf taking a stack argument, on SysV any struct of
+    // more than 16 bytes by value (vec3_args' det3_n: `sub rsp,8` / `add rsp,8`
+    // around 13 instructions).
+    const int64_t pad = entry[subIdx].imm;
+    std::vector<Instruction*> rspAccesses;
+    for (const auto& blk : func.blocks) {
+        if (!blk) continue;
+        for (auto& in : blk->instructions) {
+            if (in.op == Op::ASM_BLOCK) return;
+            if (memIndexReg(in) == physGpr(x64::RSP)) return;
+            if (memBaseReg(in) != physGpr(x64::RSP)) continue;
+            const MemOperand addr = memOperand(in);
+            const RegAddr* r = std::get_if<RegAddr>(&addr);
+            if (!r || r->disp < pad) return;
+            rspAccesses.push_back(&in);
+        }
+    }
+
     std::vector<std::pair<BasicBlock*, size_t>> addSites;
     if (func.useRspAddressing) {
         for (auto& blk : func.blocks) {
@@ -1547,13 +1579,22 @@ void emitElideLeafFrame(Function& func) {
         }
     }
 
-    // Commit. Erase back-to-front within each block so earlier indices stay
-    // valid (one block can hold more than one return site).
+    // Commit. The rebase first: the erasures below move the instructions the
+    // collected pointers name. Then erase back-to-front within each block so
+    // earlier indices stay valid (one block can hold more than one return site).
+    for (Instruction* in : rspAccesses) {
+        RegAddr r = std::get<RegAddr>(memOperand(*in));
+        r.disp -= static_cast<int32_t>(pad);
+        setMemOperand(*in, r);
+    }
     for (auto it = addSites.rbegin(); it != addSites.rend(); ++it) {
         auto& ins = it->first->instructions;
         ins.erase(ins.begin() + static_cast<ptrdiff_t>(it->second));
     }
     entry.erase(entry.begin() + static_cast<ptrdiff_t>(subIdx));
+    if (cfgDebugActive() && !rspAccesses.empty())
+        CFG_DEBUG_PRINT("LeafFrame", "%s: frame elided, %zu stack access(es) rebased by -%lld\n",
+                        func.name.c_str(), rspAccesses.size(), static_cast<long long>(pad));
 
     // Tell the unwind registration. It cannot re-derive this by reading the
     // prologue: the emit snapshot is restored before registerJitFunc runs, so

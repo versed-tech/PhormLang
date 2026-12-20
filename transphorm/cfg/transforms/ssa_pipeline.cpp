@@ -50,6 +50,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/frame_layout.h>
 #include <transphorm/cfg/pass_runner.h>        // runSsaPass funnel (timing + phase-gated verify)
+#include <transphorm/cfg/transforms/arg_slot_form.h>              // argSlotForm: the parameters' slot form and invariant bytes
 #include <transphorm/cfg/transforms/byte_combine.h>               // combineBytePermutations / mergeByteStores
 #include <transphorm/cfg/transforms/call_split.h>
 #include <transphorm/cfg/transforms/cc_lowering.h>           // classifyCallArgs -- the call-argument colour hints
@@ -75,6 +76,7 @@
 #include <transphorm/cfg/transforms/jump_thread.h>             // threadCorrelatedMerges
 #include <transphorm/cfg/transforms/kill_unwind.h>   // a frame owning nothing: its checks' late edges
 #include <transphorm/cfg/transforms/latch_iv_sink.h>
+#include <transphorm/cfg/transforms/libcall_simplify.h>        // largeCopiesToCalls
 #include <transphorm/cfg/transforms/licm.h>              // relocated mid-level block (PHORM_MIDLEVEL_SSA)
 #include <transphorm/cfg/transforms/live_range_split.h>
 #include <transphorm/cfg/transforms/load_cse.h>
@@ -94,6 +96,7 @@
 #include <transphorm/cfg/transforms/parallel_accumulators.h>
 #include <transphorm/cfg/transforms/reassociate.h>       // post-unroll add-chain reassociation
 #include <transphorm/cfg/transforms/reduction_checks.h>
+#include <transphorm/cfg/transforms/reg_budget.h>
 #include <transphorm/cfg/transforms/register_names_check.h>
 #include <transphorm/cfg/transforms/remat.h>
 #include <transphorm/cfg/transforms/scan_loop_split.h>   // splitScanLoops
@@ -104,7 +107,7 @@
 #include <transphorm/cfg/transforms/spill_in_place.h>
 #include <transphorm/cfg/transforms/spilled_phi_lower.h>
 #include <transphorm/cfg/transforms/sra.h>
-#include <transphorm/cfg/transforms/store_imm.h>         // foldStoreImmediates
+#include <transphorm/cfg/transforms/store_imm.h>         // foldStoreImmediates, foldStoreCrossFileMoves
 #include <transphorm/cfg/transforms/store_to_load.h>
 #include <transphorm/cfg/transforms/strength_reduce.h>   // relocated mid-level block (PHORM_MIDLEVEL_SSA)
 #include <transphorm/cfg/transforms/switch_table.h>      // lowerSwitchOfConstants
@@ -996,21 +999,32 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am, VRegToU32& reasonsOut) 
 // tightening direction, and the forbid installed here is
 // always a strict subset of the caller-saved set the baseline already denies.
 
-// The GPRs a CALL's argument marshal writes. CCLowering runs POST-pipeline, so until then
-// a call carries virtual `callArgs` and its `COPY argReg, v` defs do not exist: the CALL
-// stands for them. Any narrowing of a call's clobbers to its callee's mask must add these
-// back, since the mask describes only what the CALLEE destroys. Placement is lowerCall's
-// own, so SysV's classified sequences and aggregate eightbytes match what is emitted.
-PhysRegSet callArgMarshalGprs(const Instruction& call, TypeRegistry& types) {
+// The registers a CALL's argument marshal writes, GPRs and vectors. CCLowering runs
+// POST-pipeline, so until then a call carries virtual `callArgs` and its `COPY argReg, v` defs
+// do not exist: the CALL stands for them. Any narrowing of a call's clobbers to its callee's
+// mask must add these back, since the mask describes only what the CALLEE destroys. Placement
+// is lowerCall's own, so SysV's classified sequences and aggregate eightbytes match what is
+// emitted.
+static PhysRegSet callArgMarshalRegs(const Instruction& call, TypeRegistry& types) {
     x64::AbiArgClass cls[64];
     x64::AbiArgPlacement loc[64];
     const size_t n = classifyCallArgs(call, types, cls, loc);
     PhysRegSet s;
     for (size_t i = 0; i < n; ++i) {
-        if (loc[i].reg >= 0 && !loc[i].isFP)   s.add(physGpr(loc[i].reg));
-        if (loc[i].reg2 >= 0 && !loc[i].isFP2) s.add(physGpr(loc[i].reg2));
+        if (loc[i].reg >= 0)  s.add(loc[i].isFP ? physVec(loc[i].reg) : physGpr(loc[i].reg));
+        if (loc[i].reg2 >= 0) s.add(loc[i].isFP2 ? physVec(loc[i].reg2) : physGpr(loc[i].reg2));
     }
     return s;
+}
+
+static const char* regFileName(RegCls file) {
+    switch (file) {
+        case RegCls::Gpr:  return "gpr";
+        case RegCls::Vec:  return "vec";
+        case RegCls::Mask: return "mask";
+        case RegCls::Invalid: break;
+    }
+    throw std::logic_error("regFileName: a register file out of range");
 }
 
 // Per-vreg union of the registers actually clobbered across the call sites (and implicit-def
@@ -1019,47 +1033,85 @@ PhysRegSet callArgMarshalGprs(const Instruction& call, TypeRegistry& types) {
 // decides how many values to evict against the callee-saved sub-budget BEFORE colouring, so
 // refining only the colourer changes nothing at all.
 //
-// The GPRs `in` clobbers, empty when it clobbers none: a partial clobber's implicit defs; a
-// full-clobber call's callee mask plus its argument marshal when PHORM_IPA_CLOBBER refines
-// it, the whole caller-saved set otherwise.
-PhysRegSet siteGprClobbers(const Function* fn, const Instruction& in, AnalysisManager& am) {
-    const bool fullClobber = InstrAccess::isFullClobberCall(in.op);
-    const PhysRegSet implicit = inphorm::implicitDefs(in.core()).onlyFile(RegCls::Gpr);
-    if (!fullClobber) return implicit;
-    const PhysRegSet gprCaller = x64::kCallerSavedGprs;
-    if (!kIpaClobber) return gprCaller;
+// A register set as its registers' names, for the trace lines.
+static std::string regSetText(PhysRegSet s) {
+    std::string out;
+    s.forEach([&](VReg r) {
+        if (!out.empty()) out += ",";
+        out += x64::physRegName(r);
+    });
+    return out.empty() ? "none" : out;
+}
+
+// Whether `in` is a site of `file` at all: a register of the file live across it can lose its
+// register there. GPRs: a full-clobber call or any implicit GPR write (a shift's RCX, a divide's
+// RAX:RDX). Vectors: an instruction clobbering every caller-saved vector (the ABI calls), as
+// computeLiveAcrossCall and isCalleeConfiningSite read it. Masks: one clobbering the mask file.
+static bool isClobberSite(const Instruction& in, RegCls file) {
+    switch (file) {
+        case RegCls::Gpr:
+            return InstrAccess::isFullClobberCall(in.op) ||
+                   inphorm::implicitDefs(in.core()).fileMask(RegCls::Gpr) != 0;
+        case RegCls::Vec:  return InstrAccess::clobbersCallerSavedVectors(in);
+        case RegCls::Mask: return InstrAccess::clobbersMaskFile(in.op);
+        case RegCls::Invalid: break;
+    }
+    throw std::logic_error("isClobberSite: a register file out of range");
+}
+
+// See the declaration. Each answer at a call says which rule gave it, under constraint-trace
+// for the named function and in the compile trace for every function.
+PhysRegSet siteClobbers(const Function* fn, const Instruction& in, AnalysisManager& am, RegCls file) {
+    if (!isClobberSite(in, file)) return PhysRegSet{};
+    const PhysRegSet abi = x64::kCallerSavedRegs.onlyFile(file);
+    const bool call = InstrAccess::isFullClobberCall(in.op);
+    // A GPR site that is no call writes only its own implicit defs.
+    if (file == RegCls::Gpr && !call) return inphorm::implicitDefs(in.core()).onlyFile(RegCls::Gpr);
+    const CallableInfo* ct = (in.op == OpRegistry::CALL) ? in.callTarget : nullptr;
+    auto decide = [&](PhysRegSet clobbers, const char* why) {
+        compileTrace("[refine] site in '%s' file=%s callee='%s' clobbers=%s (%s)",
+                     fn ? fn->name.c_str() : "?", regFileName(file),
+                     ct ? ct->mangledName.c_str() : "<indirect>", regSetText(clobbers).c_str(), why);
+        if (const char* name = constraintTraceFn(fn))
+            fprintf(stderr, "[SITE-CLOBBER] %s file=%s `%s` clobbers %s (%s)\n", name, regFileName(file),
+                    renderInstr(in).c_str(), regSetText(clobbers).c_str(), why);
+        return clobbers;
+    };
+    if (!call) return decide(abi, "not a call: the ABI set");
+    if (!kIpaClobber) return decide(abi, "ipa-clobber off: the ABI set");
+    // The opmask file is never refined: the colourer holds a mask value across a call only
+    // in a callee-saved seat (there are none) or bracketed, with no forbid that could carry a
+    // narrower answer, and BeladySpill must count what the colourer enforces.
+    if (file == RegCls::Mask) return decide(abi, "mask file: no mask forbid, the ABI set");
     // Refinable only for a DIRECT call whose callee body has a computed mask. Everything
     // else -- CALL_INDIRECT, DROP, extern/FFI, an uncomputed callee -- widens to the ABI set
     // and reproduces the baseline. `function` is a UNION member discriminated by `kind`,
     // sharing storage with externFunc / intrinsicHandler / nativeFunc. Only
     // ImplKind::FUNCTION may be read as a Function*; anything else is a native address
-    // wearing a Function's shape.
-    const CallableInfo* ct = (in.op == OpRegistry::CALL) ? in.callTarget : nullptr;
-    // The mask through clobberMaskCallee, which also refuses a callee outside this
-    // function's drive list; linkedFunction only for the trace, which reports a linked
-    // callee whose mask is not computed yet.
-    const Function* callee = linkedFunction(ct);
+    // wearing a Function's shape. clobberMaskCallee also refuses a callee outside this
+    // function's drive list; linkedFunction tells a linked callee whose mask is not computed
+    // yet from no callee at all.
     const Function* masked = InstrAccess::clobberMaskCallee(ct);
-    const PhysRegSet cm = masked ? masked->clobberMask.onlyFile(RegCls::Gpr) : gprCaller;
-    compileTrace("[refine] site in '%s' callee='%s' %p computed=%d callee-mask=0x%04x "
-                 "implicit=0x%04x full=0x%04x",
-                 fn ? fn->name.c_str() : "?", ct ? ct->mangledName.c_str() : "<indirect>", (void*)callee,
-                 callee ? (int)callee->clobberMaskComputed : -1,
-                 cm.fileMask(RegCls::Gpr), implicit.fileMask(RegCls::Gpr), gprCaller.fileMask(RegCls::Gpr));
+    if (!masked) {
+        const Function* callee = linkedFunction(ct);
+        return decide(abi, !ct ? "not a direct call: the ABI set"
+                           : !callee ? "callee not linked: the ABI set"
+                           : !callee->clobberMaskComputed ? "callee mask not computed yet: the ABI set"
+                                                          : "callee outside the drive list: the ABI set");
+    }
     // REPLACE, do not OR. `implicitDefs` for a CALL already encodes the ABI caller-saved
     // set -- the very worst case being refined away here -- so OR-ing it back in would pin
     // every value's mask at the full set and make the refinement a no-op.
-    PhysRegSet clobbers = cm;
-    // ...plus the argument marshal (callArgMarshalGprs). Without it (Move Exec,
+    // ...plus the argument marshal (callArgMarshalRegs). Without it (Move Exec,
     // destructible enum payload): in `make`, `lea rcx,[rbx+1]` was live across a move-ctor
     // call whose mask is 0x0005 (RCX preserved), so it kept RCX; the marshal then did
     // `mov rcx, r8` and the post-call `mov [rcx], rax` stored the moved value into the
-    // SOURCE slot.
-    if (masked) clobbers |= callArgMarshalGprs(in, am.getTypeRegistry());
-    return clobbers;
+    // SOURCE slot. A double argument's xmm marshal is the same hazard for the vectors.
+    return decide((masked->clobberMask | callArgMarshalRegs(in, am.getTypeRegistry())).onlyFile(file),
+                  "the callee's mask and the argument marshal");
 }
 
-void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am,
+void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
                                    std::unordered_map<VReg, PhysRegSet>& clobberOf,
                                    bool hardSitesOnly, VRegSet* crossesCall) {
     if (!kIpaClobber) return;
@@ -1073,13 +1125,22 @@ void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am,
     // exactly -- querying the wrong one null-derefs inside this pass.
     const RegionalLivenessResult* regional = live->regionalIfEnabled(cfg, am);
 
-    const PhysRegSet gprCaller = x64::kCallerSavedGprs;
+    const PhysRegSet abi = x64::kCallerSavedRegs.onlyFile(file);
+    const char* traceName = constraintTraceFn(fn);
 
-    auto note = [&](VReg vr, PhysRegSet clobbers, bool call) {
-        // GPR class only
-        if (InstrAccess::isXmmVirtual(vr, fn) || InstrAccess::isMaskVirtual(vr, fn)) return;
-        clobberOf[vr] |= clobbers;
-        if (call && crossesCall) crossesCall->insert(vr);
+    // The values of `file` this function counts. A vector wider than an xmm keeps no register
+    // across an ABI call whatever the callee writes (emitSpillAroundCall brackets it), so no
+    // mask can relax it: it is no candidate.
+    auto inFile = [&](VReg vr) {
+        const bool vec = InstrAccess::isXmmVirtual(vr, fn);
+        const bool mask = InstrAccess::isMaskVirtual(vr, fn);
+        switch (file) {
+            case RegCls::Gpr:  return !vec && !mask;
+            case RegCls::Vec:  return vec && !widerThanXmm(fn->typeOf(vr).bytes);
+            case RegCls::Mask: return mask;
+            case RegCls::Invalid: break;
+        }
+        throw std::logic_error("computeAcrossCallClobberMasks: a register file out of range");
     };
 
     for (auto& blk : cfg.blocks) {
@@ -1088,57 +1149,92 @@ void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am,
         if (!blk || !blk->reachable || !blk->irBlock) continue;
         const auto& instrs = blk->irBlock->instructions;
         for (size_t i = 0; i < instrs.size(); ++i) {
-            // A full-clobber call whose callee clobbers nothing still notes its 0: that
+            if (!isClobberSite(instrs[i], file)) continue;
+            // A full-clobber call whose callee clobbers nothing still notes its empty set: that
             // entry is what relaxes a value out of the callee-saved constraint.
             const bool call = InstrAccess::isFullClobberCall(instrs[i].op);
-            if (!call && inphorm::implicitDefs(instrs[i].core()).fileMask(RegCls::Gpr) == 0) continue;
-            const PhysRegSet clobbers = siteGprClobbers(fn, instrs[i], am);
-            if (hardSitesOnly && (clobbers & gprCaller) == gprCaller) continue;
-            size_t liveGpr = 0;
+            const PhysRegSet clobbers = siteClobbers(fn, instrs[i], am, file);
+            const bool full = (clobbers & abi) == abi;
+            if (hardSitesOnly && full) continue;
+            size_t crossing = 0;
             forEachLiveAcross(*live, regional, blk.get(), i, [&](VReg vr) {
-                if (!InstrAccess::isXmmVirtual(vr, fn) && !InstrAccess::isMaskVirtual(vr, fn)) ++liveGpr;
-                note(vr, clobbers, call);
+                if (!inFile(vr)) return;
+                ++crossing;
+                clobberOf[vr] |= clobbers;
+                if (call && crossesCall) crossesCall->insert(vr);
+                if (traceName)
+                    fprintf(stderr, "[ACROSS-SITE] %s file=%s v%u crosses %s:%zu, loses %s%s\n", traceName,
+                            regFileName(file), static_cast<unsigned>(vr.num()), blockId(blk.get()).c_str(), i,
+                            regSetText(clobbers).c_str(), full ? " (the whole caller-saved set)" : "");
             });
-            // What the ABI assumption costs a call: the GPR values live across it, each held in a
-            // callee-saved register or spilled around it unless the callee's mask frees a
-            // volatile one. Per site (block, index) so repeated rounds count once.
+            // What the ABI assumption costs a call: the values of the file live across it, each
+            // held in a callee-saved register or spilled around it unless the callee's mask frees
+            // a volatile one. Per site (block, index) so repeated rounds count once.
             const CallableInfo* ct = instrs[i].op == OpRegistry::CALL ? instrs[i].callTarget : nullptr;
             if (call)
-                compileTrace("[across] site in '%s' b%u:%zu callee='%s.%s' live-gpr=%zu clobbers=0x%04x",
+                compileTrace("[across] site in '%s' b%u:%zu callee='%s.%s' file=%s live=%zu clobbers=%s",
                              fn->name.c_str(), blk->id, i, ct ? ct->module.c_str() : "?",
-                             ct ? ct->mangledName.c_str() : "<indirect>", liveGpr,
-                             clobbers.fileMask(RegCls::Gpr));
+                             ct ? ct->mangledName.c_str() : "<indirect>", regFileName(file), crossing,
+                             regSetText(clobbers).c_str());
         }
     }
-
 }
 
 // Colourer-side half: turn the per-vreg masks into a narrower constraint. A value whose
 // crossed calls clobber strictly less than the full caller-saved set is dropped from
 // `mustBeCalleeSaved` and given a forbid of only those colours, so it may sit in a volatile
 // register nothing in its live range touches.
-static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, bool useRsp,
-                                        VRegSet& lacGpr, VRegToColors& forbiddenGpr,
-                                        VRegToU32* reasonsOut) {
+// Per register file (GPRs and vectors; the mask file is never refined, siteClobbers). Every
+// value's outcome is traced under constraint-trace: relaxed with its forbid, or kept
+// must-callee and why.
+// `relaxedLost` takes, per relaxed value, the colours this refinement forbids it that no
+// earlier rule did: the seats it may still fall back to, saved around the calls writing them.
+static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls file, bool useRsp,
+                                        VRegSet& lac, VRegToColors& forbidden,
+                                        VRegToU32* reasonsOut, VRegToColors& relaxedLost) {
     if (!kIpaClobber) return;
+    if (file != RegCls::Gpr && file != RegCls::Vec)
+        throw std::logic_error("refineAcrossCallConstraints: only the GPR and vector files are refined");
     Function* fn = cfg.function;
     if (!fn) return;
     std::unordered_map<VReg, PhysRegSet> clobberOf;
     VRegSet crossesCall;
-    computeAcrossCallClobberMasks(cfg, am, clobberOf, false, &crossesCall);
+    computeAcrossCallClobberMasks(cfg, am, file, clobberOf, false, &crossesCall);
 
-    const PhysRegSet gprCaller = x64::kCallerSavedGprs;
+    const PhysRegSet abi = x64::kCallerSavedRegs.onlyFile(file);
+    const char* traceName = constraintTraceFn(fn);
+    auto outcome = [&](VReg vr, PhysRegSet clobbers, const char* what) {
+        if (traceName)
+            fprintf(stderr, "[REFINE] %s file=%s v%u loses %s: %s\n", traceName, regFileName(file),
+                    static_cast<unsigned>(vr.num()), regSetText(clobbers).c_str(), what);
+    };
 
     size_t nRelaxed = 0, nFullMask = 0, nNotInLac = 0;
     for (const auto& [vr, clobbers] : clobberOf) {
-        if ((clobbers & gprCaller) == gprCaller) { ++nFullMask; continue; }  // no better than baseline
-        if (!lacGpr.count(vr)) { ++nNotInLac; continue; }                    // not constrained anyway
+        if ((clobbers & abi) == abi) {   // no better than baseline
+            ++nFullMask;
+            outcome(vr, clobbers, "kept must-callee (a crossed site takes the whole caller-saved set)");
+            continue;
+        }
+        if (!lac.count(vr)) {   // not constrained anyway
+            ++nNotInLac;
+            outcome(vr, clobbers, "not must-callee to begin with");
+            continue;
+        }
         ++nRelaxed;
-        // Registers -> colours, through x64::gprColorsOf, which the across-call verifier
-        // shares so the side that BUILDS this forbid and the side that CHECKS it cannot
+        // Registers -> colours, through x64::gprColorsOf / vecColorsOf, which the across-call
+        // verifier shares so the side that BUILDS this forbid and the side that CHECKS it cannot
         // disagree about the units (they did: the verifier was indexing the physreg mask by
         // a colour, which names a different register).
-        forbiddenGpr[vr.num()] |= x64::gprColorsOf(clobbers, useRsp);
+        const ColorSet lost = file == RegCls::Gpr ? x64::gprColorsOf(clobbers, useRsp) : x64::vecColorsOf(clobbers);
+        const ColorSet onlyHere = lost - colorsOf(forbidden, vr);
+        addColorsGrowing(relaxedLost, vr, onlyHere);
+        addColorsGrowing(forbidden, vr, lost);
+        outcome(vr, clobbers, "relaxed, forbidden only those");
+        if (traceName)
+            fprintf(stderr, "[REFINE] %s file=%s v%u: colours 0x%08x forbidden by the refinement alone "
+                    "(its fallback seats, saved around the calls writing them)\n",
+                    traceName, regFileName(file), static_cast<unsigned>(vr.num()), onlyHere.bits);
         // Provenance: this is the IPA refinement, the most informative reason of
         // the set -- the value is barred from THIS callee's real clobbers rather
         // than from the whole volatile file. It is also the one that was missing,
@@ -1150,10 +1246,13 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, bool useR
         if (reasonsOut)
             vrU32::orGrowing(*reasonsOut, vr,
                              !needsCall || crossesCall.count(vr) ? FORBID_ACROSS_CALL : FORBID_ACROSS_CLOBBER);
-        lacGpr.erase(vr);
+        lac.erase(vr);
     }
-    compileTrace("[refine] fn='%s' candidates=%zu relaxed=%zu fullmask=%zu notInLac=%zu lacSize=%zu",
-                 fn->name.c_str(), clobberOf.size(), nRelaxed, nFullMask, nNotInLac, lacGpr.size());
+    compileTrace("[refine] fn='%s' file=%s candidates=%zu relaxed=%zu fullmask=%zu notInLac=%zu lacSize=%zu",
+                 fn->name.c_str(), regFileName(file), clobberOf.size(), nRelaxed, nFullMask, nNotInLac, lac.size());
+    if (traceName)
+        fprintf(stderr, "[REFINE] %s file=%s candidates=%zu relaxed=%zu kept-must-callee=%zu not-must-callee=%zu\n",
+                traceName, regFileName(file), clobberOf.size(), nRelaxed, nFullMask, nNotInLac);
 
     // Per-value record of WHICH registers each call-crossing value must avoid. Without this
     // nothing in the build identifies the across-call set once the refinement drops it from
@@ -1162,9 +1261,9 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, bool useR
     // "did this call-crossing value get a volatile register, and did it keep it".
     if (kPressureTrace) {
         for (const auto& [vr, clobbers] : clobberOf) {
-            fprintf(stderr, "[ACROSSCALL] %s v%d clobber=0x%04x relaxed=%d\n",
-                    fn->name.c_str(), (int)vr.num(), clobbers.fileMask(RegCls::Gpr),
-                    ((clobbers & gprCaller) == gprCaller) ? 0 : 1);
+            fprintf(stderr, "[ACROSSCALL] %s file=%s v%d clobber=0x%08x relaxed=%d\n",
+                    fn->name.c_str(), regFileName(file), (int)vr.num(), clobbers.fileMask(file),
+                    ((clobbers & abi) == abi) ? 0 : 1);
         }
     }
 }
@@ -1189,6 +1288,7 @@ struct AcrossCallConstraintState {
     VRegToColors forbidGpr, forbidXmm;
     VRegToU32    reasonGpr;      // parallel ForbidReason bits for forbidGpr
     VRegToU32    reasonXmm;      // and for forbidXmm
+    VRegToColors relaxedGpr, relaxedXmm;   // the refinement's own part of each (relaxedLost)
 };
 
 //
@@ -1215,9 +1315,14 @@ static AcrossCallConstraintState buildAcrossCallConstraints(
     if (wantGpr) {
         st.forbidGpr = computeForbiddenGprColors(cfg, am, useRsp, hardForbidShiftRcx,
                                                  &st.reasonGpr);
-        refineAcrossCallConstraints(cfg, am, useRsp, st.lacGpr, st.forbidGpr, &st.reasonGpr);
+        refineAcrossCallConstraints(cfg, am, RegCls::Gpr, useRsp, st.lacGpr, st.forbidGpr, &st.reasonGpr,
+                                    st.relaxedGpr);
     }
-    if (wantXmm) st.forbidXmm = computeForbiddenXmmColors(cfg, am, st.reasonXmm);
+    if (wantXmm) {
+        st.forbidXmm = computeForbiddenXmmColors(cfg, am, st.reasonXmm);
+        refineAcrossCallConstraints(cfg, am, RegCls::Vec, useRsp, st.lacXmm, st.forbidXmm, &st.reasonXmm,
+                                    st.relaxedXmm);
+    }
     return st;
 }
 
@@ -1235,11 +1340,13 @@ makeConstraintRecompute(bool useRsp, bool hardForbidShiftRcx) {
                 out.forbid = std::move(st.forbidGpr);
                 out.forbidReason = std::move(st.reasonGpr);
                 out.mustCalleeSaved = std::move(st.lacGpr);
+                out.relaxedLost = std::move(st.relaxedGpr);
                 break;
             case RegFile::XMM:
                 out.forbid = std::move(st.forbidXmm);
                 out.forbidReason = std::move(st.reasonXmm);
                 out.mustCalleeSaved = std::move(st.lacXmm);
+                out.relaxedLost = std::move(st.relaxedXmm);
                 break;
             case RegFile::MASK:   // no forbid: a crosser takes the spill-around-call path
                 out.mustCalleeSaved = std::move(st.lacMask);
@@ -1261,7 +1368,8 @@ static void applyColorConstraints(
         ColorSet callerSavedGpr, ColorSet callerSavedXmm,
         VRegToColors forbiddenGpr, VRegToColors forbiddenXmm,
         VRegToInt preferredGpr, VRegToInt preferredXmm,
-        VRegToU32 forbidReasonGpr, VRegToU32 forbidReasonXmm) {
+        VRegToU32 forbidReasonGpr, VRegToU32 forbidReasonXmm,
+        VRegToColors relaxedLostGpr, VRegToColors relaxedLostXmm) {
     color.setMustBeCalleeSavedGpr(std::move(mustCalleeSavedGpr));
     color.setMustBeCalleeSavedXmm(std::move(mustCalleeSavedXmm));
     color.setMustBeCalleeSavedMask(std::move(mustCalleeSavedMask));
@@ -1271,6 +1379,8 @@ static void applyColorConstraints(
     color.setForbidReasonXmm(std::move(forbidReasonXmm));
     color.setForbiddenColorsGpr(std::move(forbiddenGpr));
     color.setForbiddenColorsXmm(std::move(forbiddenXmm));
+    color.setRelaxedLostGpr(std::move(relaxedLostGpr));
+    color.setRelaxedLostXmm(std::move(relaxedLostXmm));
     color.setPreferredColorsGpr(std::move(preferredGpr));
     color.setPreferredColorsXmm(std::move(preferredXmm));
 }
@@ -2172,7 +2282,7 @@ SpillAroundCallResult emitSpillAroundCall(
             const inphorm::ImplicitOperands C =
                 inphorm::implicitOperands(instrs[i].core());
             PhysRegSet gprClobbers = C.defs.onlyFile(RegCls::Gpr);
-            const PhysRegSet xmmClobbers = C.defs.onlyFile(RegCls::Vec);
+            PhysRegSet xmmClobbers = C.defs.onlyFile(RegCls::Vec);
             // Every k register at whatever destroys the file (an #asm block names none).
             const PhysRegSet maskClobbers =
                 holdsMasks && InstrAccess::clobbersMaskFile(instrs[i].op)
@@ -2183,20 +2293,18 @@ SpillAroundCallResult emitSpillAroundCall(
                 continue;
             // `implicitOperands` answers per OPCODE, so a CALL reads as
             // clobbering the whole caller-saved set. Narrow it to what this
-            // CALLEE really writes, or the membership rule below brackets
-            // values that provably survive the call -- the IPA-RA win
+            // CALLEE really writes (siteClobbers: its mask plus the argument
+            // marshal, the colourer's own answer), or the membership rule below
+            // brackets values that provably survive the call -- the IPA-RA win
             // (gcc's IPA-RA holds values in r8-r11 across the call with no
-            // save/restore).
+            // save/restore). Without the marshal (bitset_selftest, SysV -O0):
+            // `seen`, live in RDI across `len(&b)`, got no save/restore and the
+            // marshal overwrote it with `&b`.
+            if (InstrAccess::isFullClobberCall(instrs[i].op))
+                xmmClobbers = xmmClobbers & siteClobbers(cfg.function, instrs[i], am, RegCls::Vec);
             if (!gprClobbers.empty()) {
-                PhysRegSet real;
-                gprClobbers.forEach([&](VReg r) {
-                    if (InstrAccess::callClobbersGprReg(instrs[i], r)) real.add(r);
-                });
-                // The callee's mask omits the argument marshal. Without it
-                // (bitset_selftest, SysV -O0): `seen`, live in RDI across `len(&b)`,
-                // got no save/restore and the marshal overwrote it with `&b`.
-                if (instrs[i].op == OpRegistry::CALL)
-                    real |= callArgMarshalGprs(instrs[i], am.getTypeRegistry()) & gprClobbers;
+                const PhysRegSet real = InstrAccess::isFullClobberCall(instrs[i].op)
+                    ? gprClobbers & siteClobbers(cfg.function, instrs[i], am, RegCls::Gpr) : gprClobbers;
                 static const bool dropMaskTrace = kDropMaskTrace.asBool();
                 if (dropMaskTrace) {
                     const CallableInfo* ct = instrs[i].callTarget;
@@ -2261,11 +2369,26 @@ SpillAroundCallResult emitSpillAroundCall(
                 // lives. An instruction that clobbers the whole caller-saved XMM set
                 // is exactly an ABI call boundary (CALL / DROP / CORO_YIELD). A
                 // VZEROUPPER destroys the same upper halves and nothing else.
-                if ((abiCall || ymmUpper) && cfg.function && widerThanXmm(cfg.function->typeOf(vr).bytes))
+                if ((abiCall || ymmUpper) && cfg.function && widerThanXmm(cfg.function->typeOf(vr).bytes)) {
                     spillVregs.push_back(vr);
+                    return;
+                }
+                if (abiCall)
+                    if (const char* name = constraintTraceFn(cfg.function))
+                        fprintf(stderr, "[BRACKET] %s v%u in %s across %s:%zu: not saved, the site "
+                                        "clobbers only %s\n",
+                                name, static_cast<unsigned>(vr.num()), x64::xmmName(static_cast<int8_t>(xval)),
+                                blockId(blk.get()).c_str(), i, regSetText(xmmClobbers).c_str());
             };
             forEachLiveAcross(*live, regional, blk.get(), i, considerVReg);
             if (spillVregs.empty()) continue;
+            if (const char* name = constraintTraceFn(cfg.function)) {
+                std::string saved;
+                for (VReg v : spillVregs) saved += " v" + std::to_string(v.num());
+                fprintf(stderr, "[BRACKET] %s saved and restored across %s:%zu `%s`:%s (site clobbers %s)\n",
+                        name, blockId(blk.get()).c_str(), i, renderInstr(instrs[i]).c_str(), saved.c_str(),
+                        regSetText(gprClobbers | xmmClobbers | maskClobbers).c_str());
+            }
             R.spillsInserted += spillVregs.size();  // IR is about to be mutated
 
             // Log + count when a SPILL/RELOAD
@@ -2313,6 +2436,43 @@ SpillAroundCallResult emitSpillAroundCall(
     return R;
 }
 
+// How far below RBP the code still reaches into the locals area IRGen reserved: the deepest
+// byte of any slot-form Local access ([RBP - N + off] reaches byte N - off), of a parameter home
+// (its displacement was fixed below the locals when it was claimed), of an #asm block's `local`
+// (baked [rbp + disp]), and of a slot a suspend point exposes to the frame destructor, which
+// reads it from outside this function. Every other frame access is slot-form
+// (verifyNoConcreteRbpGprAccess), so a byte past this is not read or written by anything.
+struct LocalsReach {
+    int64_t deepest = 0;
+    size_t accesses = 0;
+};
+static LocalsReach localsReach(const CFG& cfg) {
+    LocalsReach r;
+    const Function* fn = cfg.function;
+    if (!fn) return r;
+    auto reach = [&](int64_t byte) { r.deepest = std::max(r.deepest, byte); ++r.accesses; };
+    for (const auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (const auto& in : blk->irBlock->instructions) {
+            if (const std::optional<SlotAddr> sa = slotAddress(in)) {
+                const FrameSlotKind kind = frameSlotKind(sa->slot);
+                const uint32_t idx = frameSlotIndex(sa->slot);
+                if (kind == FrameSlotKind::Local)
+                    reach(static_cast<int64_t>(idx) - sa->offset);
+                else if (kind == FrameSlotKind::ParamHome && idx < fn->frameBuilder.paramHome.size())
+                    reach(-static_cast<int64_t>(fn->frameBuilder.paramHome[idx].rbpDisp));
+            }
+            if (const AsmBlockPayload* pl = fn->asmPayloadOf(in))
+                for (const auto& e : pl->instructions)
+                    if (e.hasFlag(FLAG_FRAME_SLOT) && e.disp < 0) reach(-static_cast<int64_t>(e.disp));
+        }
+    }
+    for (const auto& sp : fn->suspendPoints)
+        for (const auto& ls : sp.liveSlots)
+            if (ls.stackOffset < 0) reach(-static_cast<int64_t>(ls.stackOffset));
+    return r;
+}
+
 // Pre-coloring lowering of overflow call arguments. The x64 ABI passes args 1-4 in registers and args 5+ on
 // the stack. Until CC-lowering runs (deferred to post-allocator for the SSA
 // path), a CALL still carries ALL its arg vregs as operands, so a high-arity
@@ -2334,7 +2494,9 @@ SpillAroundCallResult emitSpillAroundCall(
 // CCLowering pre-allocation, so the flag is never set there.
 static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& types) {
     [[maybe_unused]] Function* fn = cfg.function;   // Win64 branch: isXmmVirtual
+#ifdef _WIN32
     const size_t numRegSlots = static_cast<size_t>(x64::NUM_PARAM_REGS);
+#endif
     size_t lowered = 0;   // # calls whose overflow args were spilled (IR mutated)
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
@@ -2344,9 +2506,19 @@ static size_t lowerCallOverflowArgsSsa(CFG& cfg, [[maybe_unused]] TypeRegistry& 
         out.reserve(instrs.size() + 4);
         for (auto& instr : instrs) {
             const bool isCall = isCallOp(instr.op);
-            if (isCall &&
-                instr.callArgs.size() > numRegSlots &&
-                !instr.hasFlag(FLAG_CALL_OVERFLOW_LOWERED)) {
+#ifdef _WIN32
+            const bool hasStackArg = instr.callArgs.size() > numRegSlots;
+#else
+            // Not the argument count: a by-value object of more than 16 bytes goes on the stack
+            // with a single argument, and its pointer then stays a use of the temporary it was
+            // staged from until cc_lowering, after colouring -- the address is computed into a
+            // register for nothing and the temporary keeps its frame slot (vec3_args' fwd_n:
+            // three dead LEAs, 144 bytes of locals per call). Seven doubles, conversely, all go
+            // in registers.
+            const bool hasStackArg = isCall && !instr.hasFlag(FLAG_CALL_OVERFLOW_LOWERED) &&
+                                     callHasStackArg(instr, types);
+#endif
+            if (isCall && hasStackArg && !instr.hasFlag(FLAG_CALL_OVERFLOW_LOWERED)) {
 #ifdef _WIN32
                 // Win64: positional. Args past NUM_PARAM_REGS spill in source
                 // order to [RSP + SHADOW + (idx - numRegSlots)*8].
@@ -2768,14 +2940,20 @@ void amMatchIndex(VReg v, int scale, AddrMode& am, const SsaDefUse& du,
     // user; requiring one makes the hop free by construction rather than trading
     // an instruction for a spill in an already-tight loop body. In the shape this
     // targets the source is the loop IV, which every copy reads.
+    //
+    // A shared COPY hops whatever its source's uses: the copy and its source are one value,
+    // and so one register (ifrules::buildCopyValues), so reading the source instead lengthens
+    // no live range. An unrolled copy's lane-0 index is that shape: `mov v1, (iv + K)`, read
+    // by every array the lane loads.
     for (int hop = 0; hop < 8 && x64::isVirtualReg(cur); ++hop) {
         auto di = du.defOf.find(cur);
         if (di == du.defOf.end()) break;
         Instruction* d = di->second;
         if (du.uses(cur) != 1) {
-            if (kSkipAmOffset) break;
-            if (d->op != Op::ADD_RI && d->op != Op::SUB_RI) break;
-            if (!x64::isVirtualReg(d->rs1) || du.uses(d->rs1) <= 1) break;
+            const bool copy = InstrAccess::virtualCopySource(*d) != NO_REG && !d->isRdFP();
+            if (!copy && kSkipAmOffset) break;
+            if (!copy && d->op != Op::ADD_RI && d->op != Op::SUB_RI) break;
+            if (!copy && (!x64::isVirtualReg(d->rs1) || du.uses(d->rs1) <= 1)) break;
             // The node survives for its other users, so nothing at or below it
             // may be deleted either -- it still references its own operands.
             canConsume = false;
@@ -3495,6 +3673,11 @@ static size_t cseNullaryImmDefs(CFG& cfg) {
                 auto it = rename.find(slot);
                 if (it != rename.end()) slot = it->second;
             });
+
+            // A call ends the reuse: materializing the address again after it costs one
+            // instruction, holding it across costs a callee-saved register (the frame-slot
+            // LEAs follow the same rule, AvailableExprsAnalysis::exprsKilledByCall).
+            if (isCallOp(I.op)) { firstDef.clear(); continue; }
 
             // Then consider I as a CSE candidate. PHIs live at the block head
             // before any GLOBAL_ADDR could appear, so `rename` is empty when
@@ -7478,9 +7661,13 @@ static size_t foldVecLoadIntoVex(CFG& cfg) {
         Op memOp;
         Op loadOp = Op::VMOVDQU_RM;
         bool commutes = true;
+        bool bitwise = false;   // takes any of the three packed moves: an AND has no lane type
         switch (I.op) {
             case Op::VPCMPEQB_RR: memOp = Op::VPCMPEQB_RM_MEM; break;
             case Op::VPOR_RR:     memOp = Op::VPOR_RM_MEM; break;
+            // An FP abs or sign mask (blas.asum's |x|): VANDPD / VANDPS on a load is VPAND on its
+            // memory, one fused uop where it was a move and an AND.
+            case Op::VPAND_RR: case Op::VANDPD_RR: case Op::VANDPS_RR: memOp = Op::VPAND_RM_MEM; bitwise = true; break;
             case Op::VADDPD_RR:   memOp = Op::VADDPD_RM_MEM; loadOp = Op::VMOVUPD_RM; break;
             case Op::VMULPD_RR:   memOp = Op::VMULPD_RM_MEM; loadOp = Op::VMOVUPD_RM; break;
             case Op::VSUBPD_RR:   memOp = Op::VSUBPD_RM_MEM; loadOp = Op::VMOVUPD_RM; commutes = false; break;
@@ -7505,9 +7692,13 @@ static size_t foldVecLoadIntoVex(CFG& cfg) {
             commutes = loadOp == Op::VMOVDQU_RM ? (pred == 0 || pred == 4) : ((pred & 3) == 0);
         }
         if (loadOp != Op::VMOVDQU_RM && !fpOps) return;
+        auto loadsFor = [&](Op op) {
+            if (!bitwise) return op == loadOp;
+            return op == Op::VMOVDQU_RM || ((op == Op::VMOVUPD_RM || op == Op::VMOVUPS_RM) && fpOps);
+        };
         auto tryFold = [&](VReg loadReg, VReg keep) -> bool {
             Instruction* ld = singleUseDef(du, loadReg);
-            if (!ld || ld->op != loadOp || ld->size != I.size || ld->mask != NO_REG) return false;
+            if (!ld || !loadsFor(ld->op) || ld->size != I.size || ld->mask != NO_REG) return false;
             if (slotAddress(*ld)) return false;
             if (!loadReachesUnclobbered(instrs, idx, ld)) return false;
             const uint8_t width = I.size;
@@ -7685,10 +7876,10 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
     // across the loop's worst call. The per-class maximum over the loop's full-clobber calls.
     static const bool acrossCalls = kRematHoistAcrossCalls.asBool();
     std::unordered_map<LoopInfo*, std::pair<int,int>> acrossOf;  // (gpr, xmm)
-    // The GPR colours none of the loop's calls clobber: callee-saved, and under
+    // Per file (gpr, xmm), the colours none of the loop's calls clobber: callee-saved, and under
     // PHORM_IPA_CLOBBER also the volatile ones a known callee leaves alone (the colourer
-    // seats a value there across the call; siteGprClobbers is its own reading).
-    std::unordered_map<LoopInfo*, int> gprKeptOf;
+    // seats a value there across the call; siteClobbers is its own reading).
+    std::unordered_map<LoopInfo*, std::pair<int,int>> keptOf;
     if (live) {
         for (LoopInfo* L : loops) {
             const bool calls = loopHasClobberCall(L);
@@ -7705,7 +7896,8 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
                     const auto& ins = B->irBlock->instructions;
                     for (size_t i = 0; i < ins.size(); ++i) {
                         if (!InstrAccess::isFullClobberCall(ins[i].op)) continue;
-                        clobbered |= siteGprClobbers(fn, ins[i], am);
+                        clobbered |= siteClobbers(fn, ins[i], am, RegCls::Gpr) |
+                                     siteClobbers(fn, ins[i], am, RegCls::Vec);
                         int g = 0, x = 0;
                         std::string names;
                         forEachLiveAcross(*live, regional2, B, i, [&](VReg vr) {
@@ -7726,18 +7918,19 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
                 }
                 acrossOf[L] = across;
                 const bool useRspL = fn->useRspAddressing;
-                gprKeptOf[L] = (ColorSet::below(static_cast<uint32_t>(x64::gprColorCount(useRspL)))
-                                - x64::gprColorsOf(clobbered, useRspL)).count();
+                keptOf[L] = {
+                    static_cast<int>((ColorSet::below(static_cast<uint32_t>(x64::gprColorCount(useRspL)))
+                                      - x64::gprColorsOf(clobbered, useRspL)).count()),
+                    static_cast<int>((ColorSet::below(xmmPressureBudget()) - x64::vecColorsOf(clobbered)).count())};
             }
-            CFG_DEBUG_PRINT("RematHoist", "  loop %s: gpr peak %u xmm %u%s live across its calls gpr %d xmm %d\n",
+            CFG_DEBUG_PRINT("RematHoist", "  loop %s: gpr peak %u xmm %u%s live across its calls gpr %d xmm %d"
+                            ", registers its calls keep gpr %d xmm %d\n",
                             blockId(L->header).c_str(), pr.peakGpr, pr.peakXmm, calls ? "," : "; no calls,",
-                            across.first, across.second);
+                            across.first, across.second, keptOf[L].first, keptOf[L].second);
         }
     }
     const int kGpr = x64::gprColorCount(cfg.function->useRspAddressing);
     const int kXmm = static_cast<int>(xmmPressureBudget());
-    // XMM has no per-callee mask: its callee-saved registers are what a call keeps.
-    const int kXmmCallee = static_cast<int>(x64::NUM_XMM_CALLEE_SAVED);
 
     // Collect every rematerializable def in a loop with its full chain, THEN
     // process longest-chain-first. A chain leaf (e.g. the `MOVQ_XR` lift) has a
@@ -7758,12 +7951,14 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
             if (!B->reachable || !B->irBlock) continue;
             for (auto& in : B->irBlock->instructions) {
                 VReg d = InstrAccess::getDef(in);
-                if (d == NO_REG || !isRematerializable(d, defLookupOf(defOf), 0)) continue;
+                // Constant roots only: the hoist runs before the parameter fact exists, and
+                // budgets a hoisted recompute as free, which a load is not.
+                if (d == NO_REG || !isRematerializable(d, defLookupOf(defOf), /*argSlots=*/nullptr, 0)) continue;
                 // The hoist budgets GPR and XMM seats; a mask stays where it is (it
                 // recomputes in one k instruction).
                 if (InstrAccess::isMaskVirtual(d, fn)) continue;
                 InstrVec chain;
-                if (!collectRematChain(d, defLookupOf(defOf), chain)) continue;
+                if (!collectRematChain(d, defLookupOf(defOf), /*argSlots=*/nullptr, chain)) continue;
                 // A chain member that defines a PHYSICAL register is not safe to
                 // lift. The "rematerializable => loop-invariant, so hoisting is
                 // unconditionally correct" argument above rests on SSA: a virtual
@@ -7885,7 +8080,7 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
         auto acr = acrossOf.find(c.L);
         if (acr != acrossOf.end()) {
             const int across = c.xmm ? acr->second.second : acr->second.first;
-            const int kept = c.xmm ? kXmmCallee : gprKeptOf[c.L];
+            const int kept = c.xmm ? keptOf[c.L].second : keptOf[c.L].first;
             if (across + hoisted >= kept) {
                 CFG_DEBUG_PRINT("RematHoist",
                     "  decline hoist into %s: live across its calls %d + hoisted %d >= registers its calls keep %d\n",
@@ -10096,6 +10291,12 @@ static bool closeComputableLoops(CFG& cfg, AnalysisManager& am) {
 
 // Steps 2.05b-2.05d: rotation, then closed-form deletion and unswitching ahead of the unroller.
 void SsaPipeline::closeLoopsEarly(CFG& cfg, AnalysisManager& am) {
+    // 2.05a. Which FP adds stay unfused, decided on the loops as written, before the first
+    // pass that copies or reshapes one: FpContract reads the marks the copies carry, so a
+    // scalar and a vectorized build fuse the same source operations (fp_contract.h).
+    runSsaPass(PassId::SsaFpRecurrenceMark, cfg, am, [&]() -> bool {
+        return markUnfusedFpRecurrences(cfg, am) != 0;
+    });
     // ------------------------------------------------------------------
     // 2.05b. Closed-form loop deletion, BEFORE the unroller.
     //
@@ -10685,7 +10886,17 @@ void SsaPipeline::foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool didF
     // indexed access at SSA entry, and only the fold above gives each copy its constant
     // offset. Before load-op fusion, which would make those loads memory operands SRA
     // declines. SLP then finds the buffer's lanes as plain values (vector accumulators).
+    // The branches on two constants first: a fully unrolled loop's entry guard (`cmp 0, 16`)
+    // still has its zero-trip edge here, which the guard fold after the loop passes would
+    // remove, and SRA's must-defined analysis takes that edge as a path that skips the loop.
+    // A `= noinit` buffer the loop fills then reads as possibly uninitialised and stays in
+    // memory (a zeroed one does not: its MEM_ZERO defines every path). Nothing between here
+    // and that fold reads a loop's guard.
     static const bool sraLate = kSraLate.asBool();
+    static const bool foldConstGuards = kFoldConstGuards.asBool();
+    if (sraLate && didFullUnroll && runLoadCSE_ && foldConstGuards)
+        runSsaPass(PassId::SsaPreSraConstProp, cfg, am,
+                   [&]() -> bool { return constPropAndFoldBranches(cfg, am); });
     if (sraLate && didFullUnroll && runLoadCSE_)
         runSsaPass(PassId::SsaLateSra, cfg, am, [&]() -> bool {
             return am.runTransform<ScalarReplacement>(cfg);
@@ -11110,6 +11321,13 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
             ifConvertToFixpoint(cfg, am, IfConvSlot::Late, true, changed);
             return changed;
         });
+    // Dead stores out of SLP's way, as LLVM runs DSEPass after its full unroll and SROA and
+    // before SLPVectorizerPass. Every local starts zeroed, so a buffer whose lanes the unrolled
+    // code then writes carries a MEM_ZERO those writes made dead; SLP may not move a load
+    // across it, and the late DSE that removes it runs after SLP.
+    if (slp && runDSE_ && didFullUnroll)
+        runSsaPass(PassId::SsaPreSlpDSE, cfg, am,
+                   [&]() -> bool { return am.runTransform<DeadStoreElimination>(cfg); });
     std::unordered_set<const BasicBlock*> slpLoops;
     if (slp)
         runSsaPass(PassId::SsaSlpVectorize, cfg, am, [&]() -> bool { return runSlpVectorizer(cfg, am, slpLoops) != 0; });
@@ -11177,7 +11395,7 @@ void SsaPipeline::lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRe
     // pipeline runs: a program's floating-point results must not depend on -O. The one
     // exception is the legacy allocator, -O0's default, which runs no SSA pass (fp_contract.h).
     runSsaPass(PassId::SsaFpContract, cfg, am, [&]() -> bool {
-        const size_t n = contractFpMulAdd(cfg, am);
+        const size_t n = contractFpMulAdd(cfg);
         const size_t neg = foldNegatedFmaAddends(cfg);
         if ((n || neg) && cfgDebugActive())
             CFG_DEBUG_PRINT("FpContract", "%s: contracted %zu multiply-add(s), folded %zu negated addend(s)\n",
@@ -11681,6 +11899,9 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     runSsaPass(PassId::SsaNarrowZextMask, cfg, am, [&]() -> bool {
         return narrowZextMask(cfg) != 0;
     });
+    runSsaPass(PassId::SsaLargeCopyCalls, cfg, am, [&]() -> bool {
+        return largeCopiesToCalls(cfg, am.getCallableRegistry()) != 0;
+    });
 
     // Last of the optimizations: see narrowWideLoads for why nothing may follow it
     // that adds a use. CallSplits' copies come after, and only forward the value.
@@ -11699,6 +11920,10 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     // and adds none, so it may follow narrowWideLoads.
     runSsaPass(PassId::SsaFoldStoreImm, cfg, am, [&]() -> bool {
         return foldStoreImmediates(cfg) != 0;
+    });
+    // An XMM value's bits moved to a GPR only to be stored, stored from the XMM.
+    runSsaPass(PassId::SsaFoldStoreBits, cfg, am, [&]() -> bool {
+        return foldStoreCrossFileMoves(cfg) != 0;
     });
 
     // Changes which instruction computes a value and nothing else: no use added or removed.
@@ -11728,6 +11953,13 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     // Last before colouring: nothing after it can share a gather's mask again.
     if (runVectorize_ && (kTraceLoopVec || kLoopVectorize))
         runSsaPass(PassId::SsaTieGatherMasks, cfg, am, [&]() -> bool { return tieGatherMasks(cfg) != 0; });
+    // Last before allocation: the stack-passed aggregate parameters in slot form, and the
+    // bytes of them nothing writes, for the spiller's remat roots. Cleared first, so a run
+    // at a level this pass skips hands the colourers no fact.
+    argSlots_.params.clear();
+    runSsaPass(PassId::SsaArgSlotForm, cfg, am, [&]() -> bool {
+        return argSlotForm(cfg, am, argSlots_) != 0;
+    });
 
     static const bool sizeProbe = kInlineSizeProbe.asBool();
     if (sizeProbe) probeIrInlineSize(cfg, am);
@@ -11771,12 +12003,14 @@ void SsaPipeline::stageColorer(CFG& cfg, AnalysisManager& am,
     // from an unrefined computeLiveAcrossCall, would discard the per-callee
     // refinement.
     c.setConstraintRecompute(makeConstraintRecompute(useRsp, hardForbidShiftRcx_));
+    c.setInvariantArgSlots(&argSlots_);
     applyColorConstraints(c,
         std::move(acc.lacGpr), std::move(acc.lacXmm), std::move(acc.lacMask),
         x64::gprCallerSavedColors(useRsp), x64::vecCallerSavedColors(),
         std::move(acc.forbidGpr), std::move(acc.forbidXmm),
         std::move(preferred.gpr), std::move(preferred.xmm),
-        std::move(acc.reasonGpr), std::move(acc.reasonXmm));
+        std::move(acc.reasonGpr), std::move(acc.reasonXmm),
+        std::move(acc.relaxedGpr), std::move(acc.relaxedXmm));
 }
 
 // `c`'s colouring as the pipeline's: its colour counts, its colour maps, and the values it
@@ -12058,9 +12292,10 @@ static void rematCensus(CFG& cfg, const VRegList& clique) {
     // SSA-destruction edge copies become self-moves RegRewrite drops and the
     // parallel-move resolver has no permutation cycle to break (removing the
     // preheader-permutation spill slot — the pressure(8)/(12) "0 spill"
-    // residue). Soft hints never regress a colouring; we adopt pass 2 only
-    // if it also succeeds, else keep pass 1. Skipped when nothing is
-    // misaligned (the common case: bias already coalesced everything).
+    // residue). The hints are soft, and the greedy pass can miss them, so pass
+    // 2 is adopted only if it succeeds AND leaves no more copy weight broken
+    // than pass 1. Skipped when nothing is misaligned (the common case: bias
+    // already coalesced everything).
 void SsaPipeline::alignPhiColors(CFG& cfg, AnalysisManager& am,
                                  const ConstraintSplits& constraintSplits, SsaColorRun& r) {
     if (!coloringFailed_ && !kNoCoalesce) {
@@ -12124,7 +12359,23 @@ void SsaPipeline::alignPhiColors(CFG& cfg, AnalysisManager& am,
             if (ca.failed())
                 CFG_DEBUG_PRINT("PhiAlignColor", "  recolour FAILED, the first colouring stands: %s\n",
                                 ca.failureSummary().c_str());
-            if (!ca.failed()) adoptColoring(ca, r);
+            if (!ca.failed()) {
+                // Kept unless it leaves more copy weight broken than the first colouring. The
+                // hints are soft and the greedy pass can miss them: cos_f32's first colouring
+                // joined every phi copy on its vector loop's hot path, and the recolour, fixing
+                // one misaligned phi elsewhere, left four of them broken, both ends hinted to one
+                // colour and neither on it.
+                uint64_t firstW = 0, recolourW = 0;
+                IntegratedSpillColor::brokenCopyWeights(cfg, am, gprColors_, xmmColors_,
+                                                        ca.gprColors(), ca.xmmColors(), firstW, recolourW);
+                // A tie adopts the recolour, as before this check: nothing priced prefers the
+                // first, and the recolour is the one with its phis aligned.
+                const bool better = recolourW <= firstW;
+                CFG_DEBUG_PRINT("PhiAlignColor", "  broken copy weight: first %llu, recolour %llu: %s\n",
+                                static_cast<unsigned long long>(firstW), static_cast<unsigned long long>(recolourW),
+                                better ? "recolour adopted" : "the first colouring stands");
+                if (better) adoptColoring(ca, r);
+            }
         }
     }
 }
@@ -13238,6 +13489,23 @@ void SsaPipeline::lowerSpillsAndFrame(CFG& cfg, AnalysisManager& am) {
     // BELOW that, otherwise it overlaps a live local (e.g. a saved RBX landing
     // on top of a copy of an Array<int> at [RBP-8]).
     {
+        // The locals area ends at the deepest byte still reached. IRGen sized it for every
+        // temporary it made, and SRA, CopyForward and DSE since took many apart: a by-value
+        // argument's copy, once the outgoing copy reads the parameter directly, leaves its
+        // slot reserved and never touched (vec3_args' det3_n: a 120-byte frame in a leaf with
+        // no memory use). Locals are RBP-relative and do not move; only the unreached tail
+        // goes, and the spill area starts above it.
+        if (cfg.function) {
+            Function* fn = cfg.function;
+            const LocalsReach lr = localsReach(cfg);
+            const size_t reached = (static_cast<size_t>(lr.deepest) + 7) & ~size_t(7);
+            if (reached < fn->stackSize) {
+                CFG_DEBUG_PRINT("FrameSize", "%s: locals %zu -> %zu (deepest byte reached %lld, %zu access(es))\n",
+                                fn->name.c_str(), fn->stackSize, reached,
+                                static_cast<long long>(lr.deepest), lr.accesses);
+                fn->stackSize = reached;
+            }
+        }
         const int32_t baseOffset = static_cast<int32_t>(
             cfg.function ? cfg.function->stackSize : 0);
         // Stack-slot coloring (LLVM StackSlotColoring): overlay spill slots
@@ -13305,6 +13573,14 @@ void SsaPipeline::lowerSpillsAndFrame(CFG& cfg, AnalysisManager& am) {
         // SSA semantics: spillSlotsSize tracks just the spill+saves
         // portion (NOT including locals); see FrameLayout::finalize header.
         fn->spillSlotsSize = static_cast<size_t>(spillSlotsBytesUsed_);
+        // What the frame is made of, against what the code still reaches.
+        if (cfgDebugActive()) {
+            const LocalsReach lr = localsReach(cfg);
+            CFG_DEBUG_PRINT("FrameSize", "%s: locals reserved %zu, deepest byte reached %lld "
+                            "(%zu access(es)); spills+saves %d; param homes %zu; outgoing args %zu\n",
+                            fn->name.c_str(), localsSize, static_cast<long long>(lr.deepest), lr.accesses,
+                            spillSlotsBytesUsed_, fn->frameBuilder.paramHome.size(), fn->outgoingArgsCount);
+        }
         FrameLayout::finalize(cfg, localsPlusSpills);
     }
 

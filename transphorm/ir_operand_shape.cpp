@@ -728,7 +728,7 @@ static OperandShape computeOperandShape(Op op) {
         }
         // VSHUFPS: 3-op plus imm8, sized.
         case Op::VSHUFPS_RRRI: case Op::VPBLENDD_RRRI:
-        case Op::VPALIGNR_RRRI: case Op::VPERM2I128_RRRI: case Op::VPERM2F128_RRRI:
+        case Op::VPALIGNR_RRRI: case Op::VPERM2I128_RRRI: case Op::VPERM2F128_RRRI: case Op::VSHUFF64X2_RRRI:
         case Op::VCMPPD_RRRI: case Op::VCMPPS_RRRI: {
             auto s = rdRs1Rs2(X, X, X, true); s.imm = true; s.size = true; return s;
         }
@@ -738,14 +738,15 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VROUNDSD_RRRI: case Op::VROUNDSS_RRRI: {
             auto s = rdRs1Rs2(X, X, X, true); s.imm = true; return s;
         }
-        // VEXTRACTF128: xmm <- one 128-bit half of a ymm, imm8 picks it; the 64X4s a ymm <- a zmm's.
+        // VEXTRACTF128: xmm <- one 128-bit half of a ymm, imm8 picks it; the 64X4s a ymm <- a zmm's;
+        // VEXTRACTF32X4 an xmm <- one of a zmm's four 128-bit lanes.
         case Op::VEXTRACTF128_RRI: case Op::VEXTRACTI128_RRI:
-        case Op::VEXTRACTI64X4_RRI: case Op::VEXTRACTF64X4_RRI: {
+        case Op::VEXTRACTI64X4_RRI: case Op::VEXTRACTF64X4_RRI: case Op::VEXTRACTF32X4_RRI: {
             OperandShape s; s.rd = def(X); s.rs1 = use(X); s.imm = true; s.size = true; return s;
         }
         // VINSERTF128: rs1 with one 128-bit half replaced by rs2, imm8 picks it; VINSERTF64X4 a
-        // zmm's 256-bit half.
-        case Op::VINSERTF128_RRRI: case Op::VINSERTF64X4_RRRI: {
+        // zmm's 256-bit half; VINSERTF32X4 one of a zmm's 128-bit lanes.
+        case Op::VINSERTF128_RRRI: case Op::VINSERTF64X4_RRRI: case Op::VINSERTF32X4_RRRI: {
             auto s = rdRs1Rs2(X, X, X, true);
             s.imm = true;
             s.size = true;

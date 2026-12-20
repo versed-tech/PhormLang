@@ -24,6 +24,15 @@ struct BufHolder4 { char<4> slot; };
 operator [] (BufHolder4* h, int i) -> char<4>* { return &h.slot; }
 enum   NC : u8 { Red, Green, Blue };   // for the noinit-enum path
 
+// Globals whose length is an expression, each followed by a neighbour. The length was
+// left unfolded for a global (a zero-length type), so filling it wrote over the next
+// global, and over code pointers in an AOT build (a call to address 0).
+const int kExprRows = 8;
+double<16 * 12> gExprBuf;
+i64 gAfterExprBuf = 7;
+int<kExprRows * 3> gNamedBuf;
+i64 gAfterNamedBuf = 9;
+
 function sum3(int<3> buf) -> int { return buf[0] + buf[1] + buf[2]; }
 function modify(int<3> buf) -> int { buf[0] = 999; return buf[0]; }
 function make_buf() -> int<3> { int<3> buf = [10, 20, 30]; return buf; }
@@ -138,7 +147,7 @@ function main() -> int {
     int<2><2> called = [[tens(1), tens(2)], [tens(3), tens(4)]];
     fails += eq_i("nested literal of calls", called[0][0] + called[0][1] * 2 + called[1][0] * 3 + called[1][1] * 4, 300);
     u8<4><2> bytes = [[1, 2, 3, 4], [5, 6, 7, 8]];
-    fails += eq_i("nested literal, 4-byte rows", int(bytes[0][3]) + int(bytes[1][0]) * 10, 54);
+    fails += eq_i("nested literal, 4-byte rows", bytes[0][3] + int(bytes[1][0]) * 10, 54);
     int<3><2> wide = [[1, 2, 3], [4, 5, 6]];
     fails += eq_i("nested literal, 12-byte rows", wide[0][2] + wide[1][0] * 10, 43);
     int rows_sum = 0;
@@ -336,6 +345,17 @@ function main() -> int {
         small[1] = "zz";
         fails += ok("unrolled form copies deeply too",
                     smallCopy[0] == "a" && smallCopy[1] == "bb");
+    }
+
+    // --- a global's length given as an expression ---
+    {
+        fails += eq_z("global double<16 * 12> has 192 elements", len(gExprBuf), 192);
+        fails += eq_z("global int<kExprRows * 3> has 24 elements", len(gNamedBuf), 24);
+        for 0..len(gExprBuf) : i { gExprBuf[i] = 1.0; }
+        for 0..len(gNamedBuf) : i { gNamedBuf[i] = 5; }
+        fails += eq_i64("filling the expression-length global leaves its neighbour", gAfterExprBuf, 7);
+        fails += eq_i64("filling the named-length global leaves its neighbour", gAfterNamedBuf, 9);
+        fails += eq_f("the expression-length global's last element", gExprBuf[191], 1.0, 0.0);
     }
 
     return fails;

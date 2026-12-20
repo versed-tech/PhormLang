@@ -54,6 +54,7 @@ extern Flag kSsaRegalloc;   // SSA register allocator (=0 legacy linear-scan)
 // rebuild.
 extern Flag kInlineCopyScalarMax; // <= this -> scalar GPR unroll; above -> VEX.128
 extern Flag kInlineCopyVec128Max; // <= this -> VEX.128; above -> memcpy call (default)
+extern Flag kVec128NoOverlap;     // VEX.128 tiers: no overlapping final chunk (vec128Pieces)
 extern Flag kInlineCopyYmmMax;    // opt-in: > vec128-max enables the aligned YMM loop up to here
 extern Flag kInlineCopyRepMax;    // opt-in: > ymm-max enables rep movsb up to here
 extern Flag kOmitFp;        // frame-pointer omission (opt-aware: framed O0 / frameless O1+)
@@ -436,7 +437,7 @@ extern Flag kFoldConstGlobalImport;
 extern Flag kIfConvSkipNops;
 extern Flag kIfConvGlobalLoads;   // an arm's in-bounds global read is speculable (A/B)
 extern Flag kStaticInitFp;        // a const FP global's constant initializer folded (A/B)
-extern Flag kScevRematGlobalAddr; // SCEV expansion re-emits a GLOBAL_ADDR (A/B)
+extern Flag kScevRematRoots;    // SCEV expansion re-emits a global's or frame slot's address (A/B)
 extern Flag kIfConvArmCountsWork;
 extern Flag kIfConvMultiPredMerge, kIfConvMultiPhi, kIfConvDiscountTransit, kIfConvKeepIvBranch,
     kSdivSignBranch, kSsaLowerSwitch, kSpeculateArms, kSpeculateArmMaxOps;
@@ -597,7 +598,8 @@ CopyTier classifyCopyTier(size_t bytes);
 // The scratch register an INLINE tier's MEM_COPY carries in rd: its width in bytes (0 =
 // none, the Rep tier's fixed registers) and whether it is XMM-class. Shared by every
 // producer of MEM_COPY so the tier -> scratch mapping has one definition. Throws for
-// CopyTier::Memcpy, which is a call, not a MEM_COPY.
+// CopyTier::Memcpy, whose MEM_COPY carries no scratch and becomes a call after the
+// optimizations (largeCopiesToCalls).
 uint8_t copyTierScratchBytes(CopyTier tier, bool& isXmm);
 
 // ---- Inline zero-fill tier classification ----------------------------------

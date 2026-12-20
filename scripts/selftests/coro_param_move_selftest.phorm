@@ -67,23 +67,20 @@ function main() -> int {
     auto g3 = lenStr("a temporary string long enough for the heap");
     string junk3 = "a different string, the same length xxxxxxx";
     int y3;
-    try_get(resume(g3).Value, &y3);
-    fails += eq_i("temporary string moved in", y3, 43);
+    fails += eq_i("temporary string moved in", try_get(resume(g3).Value, &y3) ? y3 : -1, 43);
 
     // A named string.
     string s = "a named string long enough for the heap buffer";
     auto g4 = lenStr(move(s));
     int y4;
-    try_get(resume(g4).Value, &y4);
-    fails += eq_i("named string moved in", y4, 46);
+    fails += eq_i("named string moved in", try_get(resume(g4).Value, &y4) ? y4 : -1, 46);
 
     // An owning buffer of one int[].
     int[]<1> b;
     b[0] = mkA(4, 5);
     auto g5 = firstOfBuf(move(b));
     int y5;
-    try_get(resume(g5).Value, &y5);
-    fails += eq_i("int[]<1> moved in", y5, 2);
+    fails += eq_i("int[]<1> moved in", try_get(resume(g5).Value, &y5) ? y5 : -1, 2);
 
     // Never resumed: only the env drop can release the argument.
     {
@@ -108,8 +105,7 @@ function main() -> int {
     int[] kept = mkA(3, 4);
     auto g9 = peek(&kept);
     int y9;
-    try_get(resume(g9).Value, &y9);
-    fails += eq_i("a pointer argument is read", y9, 2);
+    fails += eq_i("a pointer argument is read", try_get(resume(g9).Value, &y9) ? y9 : -1, 2);
     fails += eq_i("and the caller still owns it", int(len(kept)), 2);
     return fails;
 }

@@ -611,6 +611,8 @@ function main() -> int {
         fails += potrf_case(layout, 9, &g, 0.0f);
         fails += spd_solve_case(layout, 1, 1, &g, 0.0);
         fails += spd_solve_case(layout, 9, 3, &g, 0.0);
+        fails += spd_solve_case(layout, 24, 1, &g, 0.0);    // one right-hand side: the ?trsv path
+        fails += spd_solve_case(layout, 24, 1, &g, 0.0f);
         fails += spd_solve_case(layout, 150, 100, &g, 0.0);
         fails += spd_solve_case(layout, 150, 100, &g, 0.0f);
     }

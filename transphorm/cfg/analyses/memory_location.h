@@ -226,6 +226,12 @@ bool boundedSpan(const MemoryLocation& L, int64_t& lo, uint32_t& n);
 // clause is this function.
 bool disjointWithinBase(const MemoryLocation& a, const MemoryLocation& b);
 
+// Whether two locations name one base object (memoryBaseClass). A NoAlias alias() gives
+// two locations of DIFFERENT bases is a fact about the objects and holds wherever the
+// accesses run; one between two of the SAME base compares their offsets, which hold for
+// one execution of each (`[p + i*4]` and `[p + i*4 + 4]` meet across a loop's iterations).
+bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b);
+
 // For two EXACT accesses (neither imprecise nor wildcard) into one base: the bytes of `a`
 // that `b` touches, as [lo, hi) from a's first byte (lo == hi when none). False when that
 // cannot be told -- a different or unknown base, or a side whose offset is not a constant.
@@ -256,6 +262,11 @@ int64_t comparisonOffset(const MemoryLocation& L);
 // that asks "is this a stack object I can reason about by offset" must ask it with
 // the same predicate the alias code uses, not a re-spelled frameSlotKind check.
 bool isLocalSlot(const MemoryLocation& L);
+
+// Is this location in the area a call's callee owns: the outgoing stack arguments (and
+// Win64's shadow space)? The callee reads its stack arguments there and may write them,
+// though no address of the area is ever passed to it, so every call reaches it.
+bool isCalleeArgArea(const MemoryLocation& L);
 
 // A precise, sized access to a frame local: known bytes [comparisonOffset, + size) of one
 // local, which SRA and dead-store elimination can reason about by range.

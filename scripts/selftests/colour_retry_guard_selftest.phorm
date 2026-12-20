@@ -44,7 +44,7 @@ function main() -> int {
     int fails = 0;
     string dir = scratch_dir("colour_retry_guard");
     string file = join(dir, "fixture.phorm");
-    must(write_text(file, string(FIXTURE)));
+    must(write_text(file, FIXTURE));
 
     PhormRun pressed = compile_fixture(file, ["--flag", "same-value-colour=0"]);
     fails += ok("the pressed compile ran", pressed.ran && pressed.exitCode == 0);

@@ -1878,15 +1878,13 @@ bool SelfEmitRun::emitSseNonCommRR(const Instruction& instr, const EncoderInstru
                 const Op op = instr.op;
                 // Non-commutative SSE binop (SUBSS/SUBSD/DIVSS/DIVSD).
                 // emit_prepare folds the easy cases to 2-addr (rs2 ==
-                // NO_REG) ; the rd == rs2 != rs1 case stays 3-addr
-                // because there's no SUBSS_RM-with-arbitrary-base IR
-                // (only the FP-const-pool form). Spill through the stack :
-                //
-                //   sub rsp, 16
-                //   mov[ss|sd] [rsp], rs2        (rs2 == rd here)
-                //   mov[ss|sd] rd, rs1
-                //   <op> rd, [rsp]
-                //   add rsp, 16
+                // NO_REG) ; the rd == rs2 != rs1 case stays 3-addr, which
+                // the two-operand legacy form cannot express. Its VEX form
+                // can, `vsubsd rd, rs1, rs2`, and the target has AVX (the
+                // vectorizer emits it unconditionally; vexScalarEverywhere
+                // rewrites every scalar op to it from -O1). This used to go
+                // through a stack scratch, `sub rsp,16` / store / reload /
+                // `add rsp,16`, an RSP adjustment in the middle of the body.
                 //
                 // For the normalised 2-addr case, just dispatch.
                 if (instr.rs2 == NO_REG) {
@@ -1898,22 +1896,16 @@ bool SelfEmitRun::emitSseNonCommRR(const Instruction& instr, const EncoderInstru
                 if (instr.rd != instr.rs2 || instr.rd == instr.rs1) {
                     return fail("SSE_NONCOMM_RR : unexpected un-normalized shape");
                 }
-                // Every step is a table row: the RR op's memory-source sibling reads
-                // the spilled rs2 back from [rsp] (mod=00 + SIB, the rows' zero-disp form).
-                const bool is_ss = (op == Op::SUBSS_RR || op == Op::DIVSS_RR);
-                const bool is_sub = (op == Op::SUBSS_RR || op == Op::SUBSD_RR);
-                const Op store = is_ss ? Op::MOVSS_MR : Op::MOVSD_MR;
-                const Op move  = is_ss ? Op::MOVSS_RR : Op::MOVSD_RR;
-                const Op memOp = is_ss ? (is_sub ? Op::SUBSS_RM_MEM : Op::DIVSS_RM_MEM)
-                                       : (is_sub ? Op::SUBSD_RM_MEM : Op::DIVSD_RM_MEM);
-                const VReg rsp = physGpr(x64::RSP);
-                if (!emit_synth(Op::SUB_RI, rsp, NO_REG, NO_REG, 16, 0, 8, mb) ||
-                    !emit_synth(store, rsp, instr.rs2, NO_REG, 0, 0, 8, mb) ||
-                    !emit_synth(move, instr.rd, instr.rs1, NO_REG, 0, 0, 8, mb) ||
-                    !emit_synth(memOp, instr.rd, instr.rd, rsp, 0, 0, 8, mb) ||
-                    !emit_synth(Op::ADD_RI, rsp, NO_REG, NO_REG, 16, 0, 8, mb)) {
-                    return fail("SSE_NONCOMM_RR : spill sequence missing EncRow");
+                Op vexOp;
+                switch (op) {
+                    case Op::SUBSS_RR: vexOp = Op::VSUBSS_RRR; break;
+                    case Op::SUBSD_RR: vexOp = Op::VSUBSD_RRR; break;
+                    case Op::DIVSS_RR: vexOp = Op::VDIVSS_RRR; break;
+                    case Op::DIVSD_RR: vexOp = Op::VDIVSD_RRR; break;
+                    default: return fail("SSE_NONCOMM_RR : not a non-commutative scalar op");
                 }
+                if (!emit_synth(vexOp, instr.rd, instr.rs1, instr.rs2, 0, 0, 8, mb))
+                    return fail("SSE_NONCOMM_RR : VEX three-operand form missing EncRow");
                 return true;
 }
 

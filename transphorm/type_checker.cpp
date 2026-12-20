@@ -2065,6 +2065,19 @@ TypeInfo::ConstPointer TypeChecker::commitResolvedCall(
     return best->returnType();
 }
 
+// A built-in operator's pointer operand is the pointer itself. Auto-ref, a value's address passed
+// where a function expects T*, is a call's conversion: on `*` it would make `*b` the identity
+// `*(&b)`, and on `++@` advance a temporary address.
+static bool autoRefsBuiltinOperand(const CallableInfo* info,
+                                   const std::vector<TypeInfo::ConstPointer>& argTypes) {
+    if (info->kind != CallableInfo::ImplKind::IR_OP) return false;
+    for (size_t i = 0; i < argTypes.size() && i + 1 < info->signature.size(); ++i) {
+        const TypeInfo::ConstPointer param = info->signature[i + 1];
+        if (param && param->isPointer() && argTypes[i] && !argTypes[i]->isPointer()) return true;
+    }
+    return false;
+}
+
 TypeChecker::OverloadResolution TypeChecker::resolveCallableSteps(
     ISymbol name, Fixity fixity, OverloadDomain domain,
     const std::vector<TypeInfo::ConstPointer>& argTypes, bool skipIrOps,
@@ -2154,6 +2167,7 @@ TypeChecker::OverloadResolution TypeChecker::resolveCallableSteps(
     std::vector<OverloadCandidate> candidates;
     for (auto* info : overloads) {
         if (info->isGeneric() || servedSpecializationAwaitingAst(info)) continue;
+        if (autoRefsBuiltinOperand(info, argTypes)) continue;
         const int cost = callables.types().compatibility(argTypes, info->signature);
         OVERLOAD_LOG(info->name.c_str() << CallableRegistry::renderArgTypes(argTypes)
                      << ": candidate " << CallableRegistry::renderSignature(info->signature)
@@ -5135,6 +5149,18 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // For now, just declare with the specified type
         auto& gv = stmt.globalVarDecl;
         if (gv.isConst && gv.init) constGlobalInits_[gv.name] = gv.init.get();
+        // A buffer length the parser could not read as a literal (`double<256 * 12>`) is a
+        // deferred type of length ZERO until folded. Fold it HERE, before the global is
+        // declared: every function body is checked against the declared type and IRGen lays
+        // out the global's storage from it, so an unfolded one gave a zero-length global
+        // that writes ran past into its neighbours. Locals fold in checkVarDecl. A name in
+        // the length resolves when declared above, which is this pass's order too.
+        if (gv.typeInfo) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            if (!resolveDeferredBufferSize(gv.typeInfo, noBindings, /*lastChance=*/true,
+                                           gv.name, stmt.getLocation()))
+                return;
+        }
         if (gv.typeInfo) {
             declare(gv.name, globalUseType(gv.typeInfo, gv.isConst));
         } else if (gv.init && literalOnly(*gv.init)) {
@@ -5258,6 +5284,7 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
         if (callable) {
             stmt.functionDecl.mangledName = callable->mangledName;
             callable->declAst = &stmt;
+            callable->noDiscard = stmt.functionDecl.noDiscard;
         }
         if (callable && stmt.functionDecl.isInline) {
             callable->isInline = true;
@@ -5303,6 +5330,7 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
     if (callable) {
         stmt.functionDecl.mangledName = callable->mangledName;
         callable->declAst = &stmt;
+        callable->noDiscard = stmt.functionDecl.noDiscard;
     }
 
     // Validate main() signature: must be main() -> int or
@@ -5799,6 +5827,7 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     bodyContext.reset();
 
     ci->declAst = cloned.get();
+    ci->noDiscard = cloned->functionDecl.noDiscard;
     ci->pendingInlineAst = nullptr;         // rechecked; declAst now authoritative
     noteBorrowBody(ci, cloned.get());
     callables.ownAst(std::move(cloned));
@@ -6968,6 +6997,9 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
 // IR, and (2) the artifact re-materialises anything it genuinely needs. Then free the
 // comptime IR + gen. Idempotent; no-op when no graft ran.
 void TypeChecker::finalizeComptimeEvals() {
+    if (comptimeGen_)
+        comptimeRanModules_.insert(comptimeGen_->comptimeRanModules().begin(),
+                                   comptimeGen_->comptimeRanModules().end());
     if (!comptimeIR_) { comptimeGen_.reset(); return; }
     // Tear down the persistent comptime interpreter (runFini) FIRST, while
     // comptimeIR_ and the ci->function links its destructors dispatch through are still
@@ -8429,14 +8461,15 @@ void TypeChecker::warnDiscardedResult(const Node& expr, TypeInfo::ConstPointer t
         }
     } else if (expr.kind == NodeKind::BINARY || expr.kind == NodeKind::UNARY) {
         // An operator is a call written another way, but only a DECLARED one: a built-in (the
-        // `=` of `r = attempt();`) has no declaration, and its value is the assignment's own.
+        // `=` of `r = attempt();`) is lowered in place, and its value is the assignment's own.
+        // Not `declAst`: an imported operator has none unless its body was transported.
         fn = expr.kind == NodeKind::BINARY ? expr.binary.resolvedOp : expr.unary.resolvedOp;
-        if (!fn || !fn->declAst) return;
+        if (!isCallOperator(fn)) return;
         name = Strng("operator ") + (expr.kind == NodeKind::BINARY ? expr.binary.lexeme : expr.unary.lexeme).c_str();
     } else {
         return;
     }
-    const bool marked = fn && fn->declAst && fn->declAst->kind == NodeKind::FUNCTION_DECL && fn->declAst->functionDecl.noDiscard;
+    const bool marked = fn && fn->noDiscard;
     const bool mustUse = (type->unwrap()->flags & callables.types().bits().MUST_USE) != 0;
     if (!marked && !mustUse) return;
     // The type's own name without its arguments (`Result`, not `Result<string,bool>` again).
@@ -16485,6 +16518,10 @@ bool TypeChecker::spliceResolvedComptimeIf(
     std::vector<std::unique_ptr<Node>> spliced;
     if (branch && branch->kind == NodeKind::BLOCK)
         spliced = std::move(branch->block.statements);
+    // A nested `#if` or `#assert` ending the branch is resolved in its turn and marks its own.
+    if (!spliced.empty() && spliced.back() && spliced.back()->kind != NodeKind::COMPTIME_IF &&
+        spliced.back()->kind != NodeKind::ASSERT_DIRECTIVE)
+        spliced.back()->endsComptimeBranch = true;
     stmts.erase(stmts.begin() + i);
     stmts.insert(stmts.begin() + i,
                  std::make_move_iterator(spliced.begin()),
@@ -17372,6 +17409,7 @@ CallableInfo* TypeChecker::registerSpecialization(
     }
     specializedAst->functionDecl.mangledName = specializedCallable->mangledName;
     specializedCallable->instantiation = true;
+    specializedCallable->noDiscard = specializedAst->functionDecl.noDiscard;
     specializedCallable->specializationArgs = specKey;
     // A private template's instance is as private as the template.
     specializedCallable->privateToModule = generic->privateToModule;

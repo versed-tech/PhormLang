@@ -1,7 +1,8 @@
 #include <transphorm/cfg/transforms/vec_build.h>
 
+#include <inphorm/encode_dispatch.h> // evexEncodable: hasZmmForm
 #include <inphorm/ir_ops.h>          // opToString
-#include <inphorm/vreg.h>            // kXmmBytes, kYmmBytes, vecWidth
+#include <inphorm/vreg.h>            // kXmmBytes, kYmmBytes, kZmmBytes, vecWidth
 
 #include <transphorm/ir_instruction.h>
 #include <transphorm/ir_operand_shape.h>   // requireXmmRdRs1: vop's op fixes its classes
@@ -42,9 +43,16 @@ static Instruction vopImm(Op op, VReg rd, VReg a, VReg b, uint8_t size, int64_t 
     return v;
 }
 
-std::vector<VReg> emitTranspose(const std::vector<VReg>& rows, bool f64, VRegMinter& minter,
+// The lanes of a vector of `width` bytes, the transposes' and the lane helpers' one check of it.
+static size_t lanesAt(uint8_t width, bool f64, const char* who) {
+    if (width != kYmmBytes && width != kZmmBytes)
+        throw std::logic_error(std::string(who) + ": a vector of " + std::to_string(width) + " bytes (32 or 64)");
+    return width / (f64 ? 8 : 4);
+}
+
+std::vector<VReg> emitTranspose(const std::vector<VReg>& rows, bool f64, uint8_t width, VRegMinter& minter,
                                 std::vector<Instruction>& out) {
-    const size_t vf = f64 ? 4 : 8;
+    const size_t vf = lanesAt(width, f64, "emitTranspose");
     if (rows.size() != vf)
         throw std::logic_error("emitTranspose: " + std::to_string(rows.size()) + " rows for a " +
                                std::to_string(vf) + "-lane block");
@@ -52,45 +60,55 @@ std::vector<VReg> emitTranspose(const std::vector<VReg>& rows, bool f64, VRegMin
         out.push_back(v);
         return v.rd;
     };
-    auto mint = [&] { return minter.mintVector(kYmmBytes); };
-    // The pairs: each 128-bit half of t holds two rows' elements interleaved.
+    auto mint = [&] { return minter.mintVector(width); };
+    // The pairs: each 128-bit lane of t holds two rows' elements interleaved.
     const Op lo = f64 ? Op::VUNPCKLPD_RR : Op::VUNPCKLPS_RR;
     const Op hi = f64 ? Op::VUNPCKHPD_RR : Op::VUNPCKHPS_RR;
     std::vector<VReg> t;
     for (size_t i = 0; i < vf; i += 2) {
-        t.push_back(push(vop(lo, mint(), rows[i], rows[i + 1], kYmmBytes)));
-        t.push_back(push(vop(hi, mint(), rows[i], rows[i + 1], kYmmBytes)));
+        t.push_back(push(vop(lo, mint(), rows[i], rows[i + 1], width)));
+        t.push_back(push(vop(hi, mint(), rows[i], rows[i + 1], width)));
     }
-    // f32: four rows' elements per half (s), each half then one 4x4 block of the result.
+    // The blocks: R rows each (f64 2, f32 4), whose vector c holds, in 128-bit lane k, the
+    // block's rows' element R*k + c -- s[b*R + c]. f32: four rows' elements a lane, by vshufps.
+    const size_t R = f64 ? 2 : 4;
     std::vector<VReg> s = t;
     if (!f64) {
         s.clear();
-        for (size_t g = 0; g < 2; ++g) {   // rows 0-3, rows 4-7
+        for (size_t g = 0; g < vf / 4; ++g) {
             const VReg* q = &t[g * 4];
-            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[0], q[2], kYmmBytes, 0x44)));
-            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[0], q[2], kYmmBytes, 0xEE)));
-            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[1], q[3], kYmmBytes, 0x44)));
-            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[1], q[3], kYmmBytes, 0xEE)));
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[0], q[2], width, 0x44)));
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[0], q[2], width, 0xEE)));
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[1], q[3], width, 0x44)));
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[1], q[3], width, 0xEE)));
         }
     }
-    // The halves: column j < vf/2 from the low halves of the first and second row groups,
-    // column j + vf/2 from their high halves.
-    const size_t h = vf / 2;
+    // Column R*k + c is lane k of every block's vector c, in block order.
     std::vector<VReg> cols(vf, NO_REG);
-    for (size_t j = 0; j < h; ++j) {
-        // f64: s = t = {lo01, hi01, lo23, hi23}; the pair for column j is (s[j], s[j + 2]).
-        // f32: s = {c0..c3 of rows 0-3, c0..c3 of rows 4-7}; the pair is (s[j], s[j + 4]).
-        const VReg a = s[j];
-        const VReg b = s[j + h];
-        cols[j] = push(vopImm(Op::VPERM2F128_RRRI, mint(), a, b, kYmmBytes, 0x20));
-        cols[j + h] = push(vopImm(Op::VPERM2F128_RRRI, mint(), a, b, kYmmBytes, 0x31));
+    for (size_t c = 0; c < R; ++c) {
+        if (width == kYmmBytes) {   // two blocks, two lanes
+            const VReg a = s[c], b = s[R + c];
+            cols[c] = push(vopImm(Op::VPERM2F128_RRRI, mint(), a, b, width, 0x20));
+            cols[R + c] = push(vopImm(Op::VPERM2F128_RRRI, mint(), a, b, width, 0x31));
+            continue;
+        }
+        // Four blocks, four lanes: blocks 0,1 then 2,3 paired by lane halves (P = b0.L0 b0.L1
+        // b1.L0 b1.L1, P' the lanes 2 and 3), then each column the even or odd lanes of P and Q.
+        const VReg p0 = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), s[c], s[R + c], width, 0x44));
+        const VReg p1 = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), s[c], s[R + c], width, 0xEE));
+        const VReg q0 = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), s[2 * R + c], s[3 * R + c], width, 0x44));
+        const VReg q1 = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), s[2 * R + c], s[3 * R + c], width, 0xEE));
+        cols[c] = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), p0, q0, width, 0x88));
+        cols[R + c] = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), p0, q0, width, 0xDD));
+        cols[2 * R + c] = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), p1, q1, width, 0x88));
+        cols[3 * R + c] = push(vopImm(Op::VSHUFF64X2_RRRI, mint(), p1, q1, width, 0xDD));
     }
     return cols;
 }
 
-VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, VRegMinter& minter,
+VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, uint8_t width, VRegMinter& minter,
                        std::vector<Instruction>& out) {
-    const size_t vf = f64 ? 4 : 8;
+    const size_t vf = lanesAt(width, f64, "emitAssembleLanes");
     if (lanes.size() != vf)
         throw std::logic_error("emitAssembleLanes: " + std::to_string(lanes.size()) + " lanes for " +
                                std::to_string(vf));
@@ -102,22 +120,33 @@ VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, VRegMinter& min
     for (size_t i = 0; i < vf; i += 2)
         pairs.push_back(push(vop(f64 ? Op::VUNPCKLPD_RR : Op::VUNPCKLPS_RR, minter.mintVector(kXmmBytes), lanes[i],
                                  lanes[i + 1], kXmmBytes)));
-    std::vector<VReg> halves = pairs;   // f64: one pair a half
+    std::vector<VReg> parts = pairs;   // the 128-bit parts; f64: one pair a part
     if (!f64) {
-        halves.clear();
+        parts.clear();
         for (size_t i = 0; i < pairs.size(); i += 2)
-            halves.push_back(push(vopImm(Op::VSHUFPS_RRRI, minter.mintVector(kXmmBytes), pairs[i], pairs[i + 1], kXmmBytes, 0x44)));
+            parts.push_back(push(vopImm(Op::VSHUFPS_RRRI, minter.mintVector(kXmmBytes), pairs[i], pairs[i + 1], kXmmBytes, 0x44)));
     }
-    return push(vopImm(Op::VINSERTF128_RRRI, minter.mintVector(kYmmBytes), halves[0], halves[1], kYmmBytes, 1));
+    if (width == kYmmBytes)
+        return push(vopImm(Op::VINSERTF128_RRRI, minter.mintVector(kYmmBytes), parts[0], parts[1], kYmmBytes, 1));
+    VReg z = parts[0];   // its upper lanes each replaced below
+    for (size_t i = 1; i < parts.size(); ++i)
+        z = push(vopImm(Op::VINSERTF32X4_RRRI, minter.mintVector(kZmmBytes), z, parts[i], kZmmBytes,
+                        static_cast<int64_t>(i)));
+    return z;
 }
 
-VReg emitExtractLane(VReg v, int lane, bool f64, VRegMinter& minter, std::vector<Instruction>& out) {
-    const int perHalf = f64 ? 2 : 4;
-    if (lane < 0 || lane >= 2 * perHalf) throw std::logic_error("emitExtractLane: lane " + std::to_string(lane));
+VReg emitExtractLane(VReg v, int lane, bool f64, uint8_t width, VRegMinter& minter, std::vector<Instruction>& out) {
+    const int perHalf = f64 ? 2 : 4;   // a 128-bit part's lanes
+    // An xmm too (SRA's 16-byte partitions, SLP's 128-bit trees): its one part needs no extract.
+    if (width != kXmmBytes && width != kYmmBytes && width != kZmmBytes)
+        throw std::logic_error("emitExtractLane: a vector of " + std::to_string(width) + " bytes (16, 32 or 64)");
+    if (lane < 0 || lane >= width / (f64 ? 8 : 4))
+        throw std::logic_error("emitExtractLane: lane " + std::to_string(lane));
     VReg half = v;
-    if (lane >= perHalf) {
-        Instruction top = vop(Op::VEXTRACTF128_RRI, minter.mintVector(kXmmBytes), v, NO_REG, kYmmBytes);
-        top.imm = 1;
+    if (const int part = lane / perHalf; part > 0) {
+        Instruction top = width == kYmmBytes ? vop(Op::VEXTRACTF128_RRI, minter.mintVector(kXmmBytes), v, NO_REG, width)
+                                             : vop(Op::VEXTRACTF32X4_RRI, minter.mintVector(kXmmBytes), v, NO_REG, width);
+        top.imm = part;
         out.push_back(top);
         half = top.rd;
     }
@@ -127,6 +156,42 @@ VReg emitExtractLane(VReg v, int lane, bool f64, VRegMinter& minter, std::vector
                               : vopImm(Op::VSHUFPS_RRRI, minter.mintVector(kXmmBytes), half, half, kXmmBytes, k);
     out.push_back(e);
     return e.rd;
+}
+
+LaneFold emitLaneFold(VReg v, uint8_t width, bool isInt, bool fourByteLanes, VRegMinter& minter,
+                      std::vector<Instruction>& out, const std::function<void(VReg, VReg, VReg, uint8_t)>& combine) {
+    if (width != kXmmBytes && width != kYmmBytes && width != kZmmBytes)
+        throw std::logic_error("emitLaneFold: a vector of " + std::to_string(width) + " bytes (16, 32 or 64)");
+    VReg last = v;
+    if (width == kZmmBytes) {
+        Instruction h4 = vop(isInt ? Op::VEXTRACTI64X4_RRI : Op::VEXTRACTF64X4_RRI, minter.mintVector(kYmmBytes), v,
+                             NO_REG, kZmmBytes);
+        h4.imm = 1;
+        out.push_back(h4);
+        last = minter.mintVector(kYmmBytes);
+        combine(last, v, h4.rd, kYmmBytes);
+    }
+    if (width != kXmmBytes) {
+        Instruction hi = vop(Op::VEXTRACTF128_RRI, minter.mintVector(kXmmBytes), last, NO_REG, kYmmBytes);
+        hi.imm = 1;
+        out.push_back(hi);
+        const VReg s = minter.mintVector(kXmmBytes);
+        combine(s, last, hi.rd, kXmmBytes);
+        last = s;
+    }
+    const VReg t1 = minter.mintVector(kXmmBytes);
+    out.push_back(vop(Op::VUNPCKHPD_RR, t1, last, last, kXmmBytes));   // the high 64 bits down
+    if (!fourByteLanes) return {last, t1};
+    const VReg s2 = minter.mintVector(kXmmBytes), t2 = minter.mintVector(kXmmBytes);
+    combine(s2, last, t1, kXmmBytes);                                    // 4 -> 2 lanes
+    out.push_back(vopImm(Op::VSHUFPS_RRRI, t2, s2, s2, kXmmBytes, 1));   // lane 1 to lane 0
+    return {s2, t2};
+}
+
+bool hasZmmForm(Op packed) {
+    Instruction z{packed};
+    z.size = kZmmBytes;
+    return evexEncodable(z.core());
 }
 
 Instruction broadcastInto(VReg rd, VReg scalar, bool f64) {

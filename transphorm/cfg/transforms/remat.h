@@ -30,6 +30,13 @@
 // def), so "rematerialize every rematerializable eviction" is the right
 // policy — a value used inside a hot loop has a *near* next-use and is never
 // the eviction victim.
+//
+// ONE MEMORY ROOT: a load of bytes of a stack-passed aggregate parameter that nothing
+// in the function writes (InvariantArgSlots, computed once before allocation). Its
+// recompute is that load, a reload with no store and no slot. Only a caller that holds
+// the fact passes it: the spiller and the victim picker. Everything else passes null
+// and sees constant roots only -- fp_const_fold asks "is this a constant", and the
+// loop hoists budget a recompute as free.
 
 #include <transphorm/ir_access.h>                 // InstrAccess::forEachUseSlot (bindRematInputs)
 #include <transphorm/ir_instruction.h>
@@ -41,13 +48,16 @@
 #include <unordered_map>
 #include <vector>
 
+struct InvariantArgSlots;
+
 
 // A vreg's single (pre-spill SSA) defining instruction, or nullptr: a map lookup for
 // a caller holding one, an index lookup (MentionIndex) for one that does not.
 using DefLookup = std::function<const Instruction*(VReg)>;
 
-// True iff `v`'s def is a constant-rooted chain (see file header).
-bool isRematerializable(VReg v, const DefLookup& defOf, int depth);
+// True iff `v`'s def is a constant-rooted chain (see file header), or, with `argSlots`,
+// one rooted at an invariant parameter load.
+bool isRematerializable(VReg v, const DefLookup& defOf, const InvariantArgSlots* argSlots, int depth);
 
 // True iff `d` is a chain's ROOT: it reads no register and no memory that can change (a
 // constant, a pool constant, a fixed address, an unbound zero), so a copy of it with another
@@ -56,8 +66,14 @@ bool isRematRootInstr(const Instruction& d);
 
 // Collect v's rematerializable def-chain into `chainOut` in ROOT-FIRST order
 // (the `MOV_RI` first, v's own def last). Returns false (chainOut untouched)
-// if v is not rematerializable. Mirrors isRematerializable's op set exactly.
-bool collectRematChain(VReg v, const DefLookup& defOf, InstrVec& chainOut);
+// if v is not rematerializable. Mirrors isRematerializable's op set exactly, `argSlots`
+// included.
+bool collectRematChain(VReg v, const DefLookup& defOf, const InvariantArgSlots* argSlots,
+                       InstrVec& chainOut);
+
+// Is `chain`'s root a memory load (an invariant parameter load)? Its recompute costs a
+// load at every use, not the free constant a register-only root is.
+bool rematChainLoads(const InstrVec& chain);
 
 // A DefLookup over a vreg -> def map.
 DefLookup defLookupOf(const std::unordered_map<VReg, const Instruction*>& defOf);

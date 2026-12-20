@@ -21,9 +21,12 @@
 
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flag_registry.h>          // Flag: kIpaClobber read
+
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/op_registry.h>
+#include <transphorm/phorm_flags.h>            // kIpaClobber
 #include <transphorm/phorm_runtime.h>
 
 #include <transphorm/cfg/analyses/next_use_distance.h>
@@ -37,6 +40,7 @@
 #include <transphorm/cfg/transforms/spill_in_place.h>
 
 #include <conphorm/catch.hpp>
+#include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
 #include <algorithm>
@@ -1349,4 +1353,250 @@ TEST_CASE("BeladySpill: doubles live across a pair-return call are budgeted four
     )", g_testOptLevel);
     REQUIRE(result.has_value());
     CHECK(result.value() == 7);
+}
+
+// The lines of a listing that move a double between a register and the frame: a spill's
+// store, a reload, or a save around a call.
+static size_t frameDoubleMoves(const std::string& text) {
+    size_t n = 0;
+    for (size_t at = 0; at < text.size();) {
+        const size_t eol = text.find('\n', at);
+        const std::string line = text.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+        at = eol == std::string::npos ? text.size() : eol + 1;
+        if (line.find("movsd") != std::string::npos &&
+            (line.find("[rsp") != std::string::npos || line.find("[rbp") != std::string::npos))
+            ++n;
+    }
+    return n;
+}
+
+// A call takes a class's registers from the values held across it, and the spiller counts
+// what is left of each class at each call: a SysV call leaves a double none (no XMM is
+// callee-saved there). The spiller once budgeted only the GPRs, so each double held across
+// a call was saved before it and restored after it, at every call: a loop calling once per
+// iteration stored and reloaded each invariant on every iteration (convexGjk's). Now a
+// double crossing a call that leaves it no register is spilled once and reloaded at its next
+// use, and one held through a loop it is not read in is dropped at the loop's header. A
+// double read on the hot path, with a call only on a cold arm, stays in its register on the
+// hot path. Under Win64 xmm6..15 survive a call, so these hold there too, with no traffic.
+TEST_CASE("BeladySpill: a double across a call that leaves it no register is spilled once, not per call",
+          "[belady][spill][regalloc][exec][regression]") {
+    const std::string src = R"(
+        #noinline function touch(const int k) -> int { return k * 3 + 1; }
+        #noinline function rare(const int k) -> int { return k - 1; }
+        #noinline function once(const double d) -> double { return d + 0.5; }
+        #noinline function invariants(const double a, const double b, const double c, const int n) -> double {
+            const double x0 = a - b;
+            const double x1 = b - c;
+            const double x2 = c - a;
+            const double nrm = x0 * x0 + x1 * x1 + x2 * x2;
+            int acc = 0;
+            for 0..n : k { acc += touch(k); }
+            return x0 + x1 + x2 + nrm + acc;
+        }
+        #noinline function hot_cold(const double scale, const int n) -> double {
+            double acc = 0.0;
+            for 0..n : k {
+                acc += scale * k;
+                if (k % 1000 == 999) { acc += rare(k); }
+            }
+            return acc;
+        }
+        #noinline function straight(const double a, const double b, const int n) -> double {
+            const double s = a * b;
+            const double t = once(a);
+            double acc = t;
+            for 0..n : k { acc += s * k; }
+            return acc;
+        }
+        function main() -> int {
+            int bad = 0;
+            if (invariants(1.0, 2.0, 4.0, 5) != 49.0) { bad += 1; }
+            if (hot_cold(0.5, 3000) != 2255244.0) { bad += 1; }
+            if (straight(2.0, 3.0, 10) != 272.5) { bad += 1; }
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (!testUsesSsaRegalloc()) return;   // the budgets are the SSA spiller's
+
+    const std::string inv = functionAsm(dump, "invariants@");
+    INFO("invariants:\n" << inv);
+    REQUIRE(!inv.empty());
+    for (const ListingBlock& b : listingBlocks(inv))
+        if (b.text.find("call ") != std::string::npos) CHECK(frameDoubleMoves(b.text) == 0);
+    CHECK(frameDoubleMoves(inv) <= 8);   // each of the four stored once and reloaded once
+
+    const std::string hot = functionAsm(dump, "hot_cold@");
+    INFO("hot_cold:\n" << hot);
+    REQUIRE(!hot.empty());
+    for (const ListingBlock& b : listingBlocks(hot))
+        if (b.text.find("call ") == std::string::npos && b.label.find("entry") == std::string::npos)
+            CHECK(frameDoubleMoves(b.text) == 0);
+
+    const std::string str = functionAsm(dump, "straight@");
+    INFO("straight:\n" << str);
+    REQUIRE(!str.empty());
+    for (const ListingBlock& b : listingBlocks(str))
+        if (isLoopLabel(b.label)) CHECK(frameDoubleMoves(b.text) == 0);
+}
+
+// A callee's published mask narrows what a call takes from the vector file as it does from the
+// GPRs: `bump` and `pick` write no xmm register, so the doubles `held` keeps across them need
+// no callee-saved register (SysV has none) and no spill. `pick` READS its three double
+// arguments, so its mask leaves out xmm0-2, yet the caller's marshal writes them before the
+// call: a value held there would be destroyed, which the results check.
+TEST_CASE("BeladySpill: doubles across a call whose callee writes no xmm stay in registers",
+          "[belady][spill][regalloc][exec][regression]") {
+    const std::string src = R"(
+        #noinline function bump(const int k) -> int { return k * 3 + 1; }
+        #noinline function pick(const double a, const double b, const double c) -> int {
+            if (a < b) { return 1; }
+            if (b < c) { return 2; }
+            return 3;
+        }
+        #noinline function held(const double a, const double b, const int n) -> double {
+            const double x0 = a + b;
+            const double x1 = a - b;
+            const double x2 = a * b;
+            const double x3 = a * a - b;
+            int acc = 0;
+            for 0..n : k {
+                acc += bump(k);
+                acc += pick(x3 - k, x2, x1);
+            }
+            return x0 + x1 * 2.0 + x2 * 4.0 + x3 * 8.0 + acc;
+        }
+        function main() -> int {
+            int bad = 0;
+            if (held(3.0, 2.0, 4) != 117.0) { bad += 1; }
+            if (held(1.5, -0.5, 3) != 42.0) { bad += 1; }
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (!testUsesSsaRegalloc() || !kIpaClobber.asBool()) return;   // the masks are ipa-clobber's
+
+    const std::string fn = functionAsm(dump, "held@");
+    INFO("held:\n" << fn);
+    REQUIRE(!fn.empty());
+    CHECK(frameDoubleMoves(fn) == 0);
+}
+
+// No mask register survives a call in either ABI, so a mask held across one keeps no seat
+// there and is spilled at the call. At v4 the vectorized `if` below holds its lane masks across
+// `sin`'s far-argument lane call; each lane's result must land under the right mask.
+TEST_CASE("BeladySpill: a mask held across a lane call is spilled and comes back intact",
+          "[belady][spill][regalloc][exec][regression]") {
+    const std::string src = R"(
+        import math;
+        #noinline function guarded(const double* a, double* b, const i64 n) -> void {
+            for 0..n : i {
+                if (a[i] > 0.25) { b[i] = sin(a[i]) + a[i]; }
+            }
+        }
+        function main() -> int {
+            double<64> a;
+            double<64> b;
+            for 0..64 : i {
+                a[i] = double(i % 7) * 0.1;
+                b[i] = -1.0;
+            }
+            guarded(&a[0], &b[0], 64);
+            int bad = 0;
+            for 0..64 : i {
+                const double want = a[i] > 0.25 ? sin(a[i]) + a[i] : -1.0;
+                if (b[i] != want) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    // The lane masks are k registers at v4/512 only; at v4/256 the compare yields a ymm, held across
+    // the call like any vector.
+    if (g_testOptLevel != OptLevel::O2 || !runsAtLevel(4) || !runsAtVectorBits(512)) return;
+    const std::string fn = functionAsm(dump, "guarded@");
+    INFO(fn);
+    bool maskAcrossCall = false;   // not vacuous: a mask is reloaded right after a lane call
+    for (const ListingBlock& b : listingBlocks(fn)) {
+        const size_t call = b.text.find("call ");
+        if (call != std::string::npos && b.text.find("kmovq k", call) != std::string::npos) maskAcrossCall = true;
+    }
+    CHECK(maskAcrossCall);
+}
+
+// The constant hoist runs after the phi pass, and may displace a value resident across a
+// loop to seat the constant. Here the inlined diff's sample count is precomputed ahead of
+// its unswitched loop and carried to the merge after it, where a phi takes it from the
+// loop's exit; the phi pass kept that phi resident because the count was resident there.
+// Displacing the count left the phi reading nothing ("is neither resident nor reloaded",
+// -O2): a value a phi past the loop's exit takes is not displaced.
+TEST_CASE("BeladySpill: the constant hoist keeps a value an exit phi takes resident",
+          "[belady][spill][regalloc][exec][regression]") {
+    auto result = Runtime().run(R"(
+        import string;
+        import math;
+
+        const i64 N = 4000;
+        const i64 STRIDE = 96;
+
+        function diff(const double* a, const double* b, const i64 nChan, double* maxOut,
+                      double* rmsOut) -> void {
+            double mx = 0;
+            double s = 0;
+            i64 n = 0;
+            for 0..N : k {
+                const i64 base = k * STRIDE;
+                for 0..nChan : c {
+                    const double d = b[base + c] - a[base + c];
+                    const double ad = fabs(d);
+                    if (ad > mx) { mx = ad; }
+                    s += d * d;
+                    n += 1;
+                }
+            }
+            *maxOut = mx;
+            *rmsOut = sqrt(s / double(n));
+        }
+
+        #noinline function pick(i64 i) -> i64 { return i % 3; }
+
+        function main() -> int {
+            const i64 recN = N * STRIDE;
+            double* bufA = alloc(sizeof<double>() * size_t(recN));
+            double* bufB = alloc(sizeof<double>() * size_t(recN));
+            double* bufC = alloc(sizeof<double>() * size_t(recN));
+            for 0..recN : i { bufA[i] = 0; bufB[i] = 0; bufC[i] = 0; }
+            bufB[5] = 2.0;
+            bufC[7] = 3.0;
+            string recAll;
+            int bad = 0;
+            for 0..12 : pi {
+                const u64 seed = u64(557000557) + u64(pi);
+                const i64 cfg = pick(i64(pi));
+                string path;
+                path << "seed_" << to_string(seed) << ".xml";
+                const i64 nChan = 50 + cfg;
+                double maxBA = 0;
+                double rmsBA = 0;
+                double maxCA = 0;
+                double rmsCA = 0;
+                double maxCB = 0;
+                double rmsCB = 0;
+                diff(bufA, bufB, nChan, &maxBA, &rmsBA);
+                diff(bufA, bufC, nChan, &maxCA, &rmsCA);
+                diff(bufB, bufC, nChan, &maxCB, &rmsCB);
+                if (maxBA != 2.0 || maxCA != 3.0 || maxCB != 3.0) { bad += 1; }
+                recAll << to_string(maxBA) << " " << to_string(rmsBA) << " "
+                       << to_string(maxCA) << " " << to_string(rmsCA) << " "
+                       << to_string(maxCB) << " " << to_string(rmsCB) << "\n";
+            }
+            free(bufA);
+            free(bufB);
+            free(bufC);
+            return bad + (len(recAll) > 0 ? 0 : 100);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
 }

@@ -62,5 +62,11 @@ struct BasicBlock {
     // of a 64B line delivers few bytes; gcc aligns such blocks for the same reason.
     bool alignJumpTarget = false;
 
+    // The header of a partial unroll's remainder: the rolled loop running the iterations the
+    // U-way loop leaves, fewer than U. No later unroll slot unrolls it again (LLVM marks its
+    // remainder llvm.loop.unroll.disable): a remainder unrolled 8 ways by the post-SLP slot
+    // never ran its U-way body, three iterations being all it ever sees.
+    bool unrollRemainder = false;
+
     BasicBlock(ISymbol lbl) : label(lbl) {}
 };

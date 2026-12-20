@@ -17,7 +17,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/loop_invariance.h>   // constantBits, DefInstrMap
 #include <transphorm/cfg/transforms/remat.h>             // isRematerializable
-#include <transphorm/cfg/transforms/ssa_pipeline.h>      // xmmPressureBudget
+#include <transphorm/cfg/transforms/reg_budget.h>      // xmmPressureBudget
 
 #include <algorithm>
 #include <cstdint>
@@ -142,7 +142,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
         pol.addDefAtPoint = false;
         pol.countPhysical = false;
         pol.include = [&](VReg v) {
-            return defs.count(v) != 0 || uses.count(v) != 0 || !isRematerializable(v, defLookup, 0);
+            return defs.count(v) != 0 || uses.count(v) != 0 || !isRematerializable(v, defLookup, /*argSlots=*/nullptr, 0);
         };
         const PressureResult pr = computePressure(cfg, cfg.function, live.get(), regional, PressureBudget{}, pol);
         const uint32_t k = xmmPressureBudget();

@@ -6,9 +6,13 @@
 //
 // Run a probe directly, or let the driver do it:
 //   phorm bench/actor_phorm_probe.phorm latency 4 40000 20000
-import std;
-import algorithm;
+import string;
+import array;
+import result;
+import math;
+import fs;          // read_text
 import os;
+import stats;       // percentile
 
 #if (PLATFORM == "Windows")
 #from "kernel32" {
@@ -46,7 +50,7 @@ function working_set_bytes() -> u64 {
     string_view[] fields = split(text.ok, ' ');
     int pages = 0;
     if (len(fields) < 2 || !parse_int(fields[1], &pages)) { return 0; }
-    return u64(pages) * 4096;
+    return pages * 4096;
 #endif
 }
 
@@ -215,14 +219,6 @@ function emit(string tag, double v) -> void {
     print(`BENCHRESULT {tag} {to_fixed(v, 4)}`);
 }
 
-function percentile(double[]* xs, double p) -> double {
-    size_t n = len(xs);
-    if (n == 0) { return 0.0; }
-    size_t idx = size_t((n - 1) * p + 0.5);   // narrowing: keep
-    if (idx >= n) { idx = n - 1; }
-    return xs[idx];
-}
-
 // ---------------------------------------------------------------------------
 // latency -- responsiveness while a CPU-bound actor runs
 // ---------------------------------------------------------------------------
@@ -268,9 +264,8 @@ actor pinger(int iters, u64 spawnedAt) {
         push(gaps, gap);
     }
     g_completion_us = timer_elapsed_us(spawnedAt);
-    sort(gaps);
-    g_gaps_p99 = percentile(&gaps, 0.99);
-    g_gaps_max = percentile(&gaps, 1.0);
+    g_gaps_p99 = percentile(gaps, 0.99);
+    g_gaps_max = percentile(gaps, 1.0);
 }
 
 function probe_latency(int hogs, int hogIters, int pingIters) -> void {
@@ -526,11 +521,10 @@ actor wl_pinger(int budgetUs) {
         double e = timer_elapsed_us(start);
         if (e >= budgetUs) { running = false; }
     }
-    sort(gaps);
-    g_wl_p50 = percentile(&gaps, 0.50);
-    g_wl_p99 = percentile(&gaps, 0.99);
-    g_wl_p999 = percentile(&gaps, 0.999);
-    g_wl_max = percentile(&gaps, 1.0);
+    g_wl_p50 = percentile(gaps, 0.50);
+    g_wl_p99 = percentile(gaps, 0.99);
+    g_wl_p999 = percentile(gaps, 0.999);
+    g_wl_max = percentile(gaps, 1.0);
     g_wl_samples = len(gaps);
     g_wl_stop = 1;
 }

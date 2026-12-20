@@ -42,6 +42,7 @@ uint16_t exportCallableFlags(const Function* fn) {
     uint16_t bits = purityFlagBits(static_cast<uint8_t>(fn->callable->purity),
                                    fn->callable->alwaysTerminates);
     if (fn->callable->noReturn) bits |= FN_NO_RETURN;
+    if (fn->callable->noDiscard) bits |= FN_NO_DISCARD;
     if (fn->callable->synthesized) bits |= FN_SYNTHESIZED;
     if (fn->callable->movesOwningArgs) bits |= FN_MOVES_OWNING_ARGS;
     if (fn->callable->inertForActors) bits |= FN_INERT_FOR_ACTORS;
@@ -588,12 +589,13 @@ void ModuleWriter::addExternFunction(ISymbol alias, ISymbol symbol,
 }
 
 void ModuleWriter::addDependency(ISymbol moduleName, uint64_t hash, uint64_t depInterfaceHash,
-                                 uint64_t depFactsHash) {
+                                 uint64_t depFactsHash, bool ranAtComptime) {
     StoredDependency dep;
     dep.nameId = addString(moduleName);
     dep.hash = hash;
     dep.interfaceHash = depInterfaceHash;
     dep.factsHash = depFactsHash;
+    dep.ranAtComptime = ranAtComptime;
     dependencies_.push_back(dep);
 }
 
@@ -601,7 +603,7 @@ std::vector<ModuleDepHash> ModuleWriter::dependencyHashes() const {
     std::vector<ModuleDepHash> out;
     out.reserve(dependencies_.size());
     for (const StoredDependency& d : dependencies_)
-        out.push_back(ModuleDepHash{stringAt(d.nameId), d.hash, d.interfaceHash, d.factsHash});
+        out.push_back(ModuleDepHash{stringAt(d.nameId), d.hash, d.interfaceHash, d.factsHash, d.ranAtComptime});
     return out;
 }
 
@@ -1779,6 +1781,7 @@ void ModuleWriter::writeDependencies(std::vector<uint8_t>& buffer) {
     for (const auto& dep : dependencies_) {
         DependencyEntry entry;
         entry.moduleNameStringId = dep.nameId;
+        entry.flags = dep.ranAtComptime ? DEP_RAN_AT_COMPTIME : 0;
         entry.expectedHash = dep.hash;
         entry.depInterfaceHash = dep.interfaceHash;   // dep's interfaceHash at my build time
         entry.depFactsHash = dep.factsHash;           // dep's factsHash as I consumed it (0 = none)

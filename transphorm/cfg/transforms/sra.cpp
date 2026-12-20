@@ -17,6 +17,7 @@
 #include <transphorm/cfg/analyses/reachability.h>
 #include <transphorm/cfg/bitvector.h>                    // liveInOf's fixpoint, a bit a scalar
 #include <transphorm/cfg/transforms/ssa_rename.h>
+#include <transphorm/cfg/transforms/vec_build.h>         // emitExtractLane: a lane read's extract
 #include <transphorm/cfg/verify.h>                       // phorm_verify: the access index's oracle
 #include <transphorm/cfg/vreg_minter.h>                  // the one way to mint a fresh vreg
 
@@ -58,13 +59,19 @@ std::vector<DependencyRunner> ScalarReplacement::dependencies() {
 }
 
 enum class SraSiteKind { Load, Store, StoreImm, Zero };
-enum class SraCls { GPR, DBL, FLT };
+// VF32 / VF64: a vector of float / double lanes, the partition's width (16, 32 or 64 bytes).
+enum class SraCls { GPR, DBL, FLT, VF32, VF64 };
+
+static bool isVectorCls(SraCls c) { return c == SraCls::VF32 || c == SraCls::VF64; }
 
 struct SraSite {
     CFGBlock* block;
     int index;
     SraSiteKind kind;
     SraCls cls;   // the access's own class; a GPR one in an FP promotion moves bits (rewriteSraSites)
+    // A load of one lane of a vector partition (LLVM SROA's vector promotion: an element access
+    // of a slice used as a whole vector), its scalar extracted from the vector; -1 otherwise.
+    int lane = -1;
 };
 
 // The exact-access family promoted: a qword or dword GPR load / store / store-immediate, a
@@ -89,22 +96,65 @@ static bool classifyExact(const Instruction& in, SraSiteKind& kind, SraCls& cls)
     return false;
 }
 
+// A whole-vector load or store of float or double lanes, unmasked: a vector loop's access to
+// a local buffer it sums into, which promotes as one vector register.
+static bool classifyVector(const Instruction& in, SraSiteKind& kind, SraCls& cls) {
+    const uint8_t sz = in.operandBytes();
+    if (in.mask != NO_REG || (sz != 16 && sz != 32 && sz != 64)) return false;
+    switch (in.op) {
+        case Op::VMOVUPS_RM: kind = SraSiteKind::Load;  cls = SraCls::VF32; return true;
+        case Op::VMOVUPS_MR: kind = SraSiteKind::Store; cls = SraCls::VF32; return true;
+        case Op::VMOVUPD_RM: kind = SraSiteKind::Load;  cls = SraCls::VF64; return true;
+        case Op::VMOVUPD_MR: kind = SraSiteKind::Store; cls = SraCls::VF64; return true;
+        default: return false;
+    }
+}
+
+// Whether `in`, an exact access of kind `k`, moves a whole `w`-byte value's bits: a plain load
+// or store of exactly that width. A GPR access of a float or double scalar must be one: its bits
+// cross the register files by movd / movq (rewriteSraSites); an extending load, a narrower
+// access or a store of an immediate is no such move.
+static bool sraAccessMovesBits(SraSiteKind k, const Instruction& in, uint32_t w) {
+    return ((k == SraSiteKind::Load && in.op == Op::MOV_RM) || (k == SraSiteKind::Store && in.op == Op::MOV_MR)) &&
+           in.operandBytes() == w;
+}
+
+// THE ONE RULE for the class of a `size`-byte partition accessed in two classes, asked by the
+// candidate decision and by the copy split's partitions alike: the same class joins to itself;
+// a GPR class whose accesses all move the bits (`aBits` / `bBits`, sraAccessMovesBits) joins a
+// float or a double of that width to the FP class. A float and a double, a vector and a scalar,
+// or a GPR access that is no plain move of the width do not join.
+static bool joinSraCls(SraCls a, bool aBits, SraCls b, bool bBits, uint32_t size, SraCls& out) {
+    if (a == b) { out = a; return true; }
+    if (a != SraCls::GPR && b != SraCls::GPR) return false;
+    const SraCls fp = a == SraCls::GPR ? b : a;
+    const bool gprBits = a == SraCls::GPR ? aBits : bBits;
+    if (fp != SraCls::DBL && fp != SraCls::FLT) return false;
+    if (size != (fp == SraCls::FLT ? 4u : 8u) || !gprBits) return false;
+    out = fp;
+    return true;
+}
+
 static const char* clsName(SraCls c) {
     switch (c) {
         case SraCls::GPR: return "GPR";
         case SraCls::DBL: return "DBL";
         case SraCls::FLT: return "FLT";
+        case SraCls::VF32: return "VF32";
+        case SraCls::VF64: return "VF64";
     }
     throw std::runtime_error("SRA: unknown register class");
 }
 
-// A new register holding a part of class `c` and `size` bytes: a GPR value, or a double /
-// float in the XMM file.
+// A new register holding a part of class `c` and `size` bytes: a GPR value, a double / float
+// in the XMM file, or a vector of them.
 static VReg mintPart(VRegMinter& minter, SraCls c, size_t size) {
     switch (c) {
         case SraCls::GPR: return minter.mint(static_cast<uint8_t>(size), /*isSigned=*/false);
         case SraCls::DBL:
         case SraCls::FLT: return minter.mintXmm(static_cast<uint8_t>(size));
+        case SraCls::VF32:
+        case SraCls::VF64: return minter.mintVector(static_cast<uint8_t>(size));
     }
     throw std::runtime_error("SRA: unknown register class");
 }
@@ -185,6 +235,22 @@ static std::vector<const SraSite*> firstUndefinedLoads(
             auto d = firstDef.find(s.block);
             const bool defBefore = d != firstDef.end() && d->second < s.index;
             if (!defBefore && !bit(in[s.block->id], c)) { first[c] = &s; break; }
+        }
+        // The path that leaves it undefined: back from the load through a predecessor whose
+        // exit lacks the def, to the entry (or a block already on the path, a loop).
+        if (kSraTrace && first[c]) {
+            std::string path = blockId(first[c]->block);
+            std::unordered_set<const CFGBlock*> onPath{first[c]->block};
+            for (const CFGBlock* B = first[c]->block; B != cfg.entry;) {
+                const CFGBlock* next = nullptr;
+                for (CFGBlock* P : B->predecessors)
+                    if (P->reachable && !bit(out[P->id], c)) { next = P; break; }
+                if (!next) break;
+                path += " <- " + blockId(next);
+                if (!onPath.insert(next).second) break;
+                B = next;
+            }
+            SRA_TRACE("  undefined along %s\n", path.c_str());
         }
     }
     return first;
@@ -312,12 +378,36 @@ struct SraPart {
     int64_t off;
     uint32_t size;   // one register's access (classifyExact), so it mints as a vreg width
     SraCls cls;
-    bool operator==(const SraPart& o) const { return off == o.off && size == o.size && cls == o.cls; }
+    bool movesBits;  // a GPR part: every access is a plain move of its width (sraAccessMovesBits)
+    bool operator==(const SraPart& o) const {
+        return off == o.off && size == o.size && cls == o.cls && movesBits == o.movesBits;
+    }
 };
 
+// "+0 DBL8, +8 GPR8 ...": the parts a split moves, for its trace line.
+static std::string describeSraParts(const std::vector<SraPart>& parts) {
+    std::string s;
+    for (const SraPart& p : parts) {
+        if (!s.empty()) s += ", ";
+        s += "+" + std::to_string(p.off) + " " + clsName(p.cls) + std::to_string(p.size);
+    }
+    return s;
+}
+
+// `p` joined into `into`, a part at the same offset: one width, classes that join (joinSraCls).
+static bool joinSraPart(SraPart& into, const SraPart& p) {
+    if (into.size != p.size) return false;
+    SraCls joined;
+    if (!joinSraCls(into.cls, into.movesBits, p.cls, p.movesBits, p.size, joined)) return false;
+    into.movesBits = into.movesBits && p.movesBits;
+    into.cls = joined;
+    return true;
+}
+
 // The exact partitions of the local range R, in offset order -- when every access but `except`
-// that may touch R is an exact load or store of one class lying inside it (one shape per
-// offset, none overlapping another), a MEM_ZERO, or a call that cannot reach it -- else false.
+// that may touch R is an exact load or store lying inside it (one width per offset, its classes
+// joining by joinSraCls, none overlapping another), a MEM_ZERO, or a call that cannot reach it
+// -- else false.
 // `gapped`: bytes of R no access names lie between or after them (a struct's padding: a bool
 // field's seven), so the partitions cover R only with gaps. The slot-level declines of the
 // candidate loop (escaped, sret, suspend-observed, a destructor's object) apply too: a range
@@ -362,6 +452,13 @@ static bool exactPartitions(const CFG& cfg, const MemoryLocation& R, const Memor
                     if (alias(e.src, R, &esc) != AliasResult::NoAlias) copiedOn = true;
                     continue;
                 }
+                // Which end, resolved to what: an end that failed to resolve to its object
+                // (a selected address, a slot kind alias() cannot separate) reads as this.
+                SRA_TRACE("  %s partitions: copy ends %s <- %s (dst %s, src %s)\n",
+                          describeMemoryLocation(R).c_str(), describeMemoryLocation(e.dst).c_str(),
+                          describeMemoryLocation(e.src).c_str(),
+                          alias(e.dst, R, &esc) == AliasResult::NoAlias ? "apart" : "may touch",
+                          alias(e.src, R, &esc) == AliasResult::NoAlias ? "apart" : "may touch");
             }
             // Another copy touching R: not this round.
             return refuse(a, "another copy or wildcard access touches it");
@@ -374,9 +471,9 @@ static bool exactPartitions(const CFG& cfg, const MemoryLocation& R, const Memor
         if (!classifyExact(in, k, c)) return refuse(a, "not an exact load or store");
         const int64_t off = comparisonOffset(a->loc) - r0;
         if (off < 0 || off + a->loc.size > static_cast<int64_t>(R.size)) return refuse(a, "an access past it");
-        auto [it, fresh] = byOff.try_emplace(off, SraPart{off, a->loc.size, c});
-        if (!fresh && (it->second.size != a->loc.size || it->second.cls != c))
-            return refuse(a, "two shapes at one offset");
+        const SraPart part{off, a->loc.size, c, c != SraCls::GPR || sraAccessMovesBits(k, in, a->loc.size)};
+        auto [it, fresh] = byOff.try_emplace(off, part);
+        if (!fresh && !joinSraPart(it->second, part)) return refuse(a, "two shapes at one offset");
     }
     parts.clear();
     gapped = false;
@@ -501,24 +598,25 @@ static void narrowLoadExtends(Instruction& ld) {
     if (ld.op == Op::MOV_RM && (ld.size == 1 || ld.size == 2)) ld.op = Op::MOVX_RM;
 }
 
-// Two ends' parts as one list in offset order: a part both name must be one shape, and no two
-// may overlap (else false).
-static bool mergeSraParts(const std::vector<SraPart>& a, const std::vector<SraPart>& b,
-                          std::vector<SraPart>& out) {
+// Two ends' parts as one list in offset order: a part both name is one width with classes that
+// join (joinSraPart: a double one end stores and the other loads as a qword moves as a double),
+// and no two may overlap. Null, or why not.
+static const char* mergeSraParts(const std::vector<SraPart>& a, const std::vector<SraPart>& b,
+                                 std::vector<SraPart>& out) {
     std::map<int64_t, SraPart> byOff;
     for (const SraPart& p : a) byOff.emplace(p.off, p);
     for (const SraPart& p : b) {
         auto [it, fresh] = byOff.emplace(p.off, p);
-        if (!fresh && !(it->second == p)) return false;
+        if (!fresh && !joinSraPart(it->second, p)) return "a part both ends name differs in width or class";
     }
     out.clear();
     int64_t at = 0;
     for (const auto& [off, p] : byOff) {
-        if (off < at) return false;
+        if (off < at) return "the two ends' parts overlap";
         out.push_back(p);
         at = off + p.size;
     }
-    return true;
+    return nullptr;
 }
 
 // The bytes of [0, size) no part covers, as GPR parts: at each, the widest of 8 / 4 / 2 / 1
@@ -530,7 +628,7 @@ static void fillSraGaps(std::vector<SraPart>& parts, uint32_t size) {
         while (at < end) {
             uint32_t w = 8;
             while (w > 1 && (at % w != 0 || at + w > end)) w /= 2;
-            out.push_back(SraPart{at, w, SraCls::GPR});
+            out.push_back(SraPart{at, w, SraCls::GPR, w >= 4});
             at += w;
         }
     };
@@ -585,14 +683,13 @@ static size_t splitLocalCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
         // byte the copy did: exact whatever later reads them. The next round those moves are
         // accesses like any other, and the range tiles.
         std::vector<SraPart> parts;
-        const bool merged = (dstParts || srcParts) &&
-                            mergeSraParts(dstParts ? dp : sp, srcParts ? sp : dp, parts);
-        if (!merged) {
+        const char* unmerged = !dstParts && !srcParts
+                                   ? "neither end partitions into exact accesses"
+                                   : mergeSraParts(dstParts ? dp : sp, srcParts ? sp : dp, parts);
+        if (unmerged) {
             SRA_TRACE("no split %s <- %s: %s, %s[%d]: %s\n",
                       describeMemoryLocation(ends.dst).c_str(), describeMemoryLocation(ends.src).c_str(),
-                      dstParts && srcParts ? "the two ends' parts overlap differently"
-                                           : "neither end partitions into exact accesses",
-                      blockId(a->block).c_str(), a->instrIndex, renderInstr(in).c_str());
+                      unmerged, blockId(a->block).c_str(), a->instrIndex, renderInstr(in).c_str());
             continue;
         }
         uint32_t namedBytes = 0;
@@ -613,9 +710,9 @@ static size_t splitLocalCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
         }
         const size_t named = parts.size();
         if (!deadGaps) fillSraGaps(parts, static_cast<uint32_t>(in.imm));
-        SRA_TRACE("split %s <- %s: %zu partition(s), %zu of them gap moves, %u unread byte(s) dropped (%s), %s[%d]: %s\n",
+        SRA_TRACE("split %s <- %s: %zu partition(s) [%s], %zu of them gap moves, %u unread byte(s) dropped (%s), %s[%d]: %s\n",
                   describeMemoryLocation(ends.dst).c_str(), describeMemoryLocation(ends.src).c_str(),
-                  parts.size(), parts.size() - named, deadGaps ? unnamed : 0u,
+                  parts.size(), describeSraParts(parts).c_str(), parts.size() - named, deadGaps ? unnamed : 0u,
                   dstParts && srcParts ? "both ends" : srcParts ? "the source" : "the destination",
                   blockId(a->block).c_str(), a->instrIndex, renderInstr(in).c_str());
         splits.push_back({a->block, a->instrIndex, in.rs1, in.rs2, std::move(parts)});
@@ -647,6 +744,9 @@ static size_t splitLocalCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
                     moves.push_back(Instr::movss_rm(t, s.src, d));
                     moves.push_back(Instr::movss_mr(s.dst, d, t));
                     break;
+                case SraCls::VF32:
+                case SraCls::VF64:   // exactPartitions takes scalar accesses only (classifyExact)
+                    throw std::logic_error("SRA: a vector partition in a copy split");
             }
         }
         auto& list = s.block->irBlock->instructions;
@@ -840,6 +940,17 @@ struct SraZeroDef {
     SraCls cls = SraCls::GPR;
 };
 
+// Instructions to insert at `pos` of `block` once every site is rewritten in place: a lane
+// read's extract before it (order 0), a MEM_ZERO's defs after it (order 1). Applied from the
+// highest position down per block, so each recorded position is still the one it names; at
+// one position the zero defs go in last and so land first, ahead of a lane read they define.
+struct SraInsert {
+    CFGBlock* block;
+    int pos;
+    int order;
+    InstrVec run;
+};
+
 // Every Def / Use memory access of the reachable blocks, in block then instruction order.
 std::vector<const MemoryAccess*> collectSraAccesses(CFG& cfg, const MemorySSAResult& mssa) {
     std::vector<const MemoryAccess*> accs;
@@ -855,7 +966,7 @@ std::vector<const MemoryAccess*> collectSraAccesses(CFG& cfg, const MemorySSARes
     return accs;
 }
 
-// Every undecided candidate: a precise exact access to a frame local, one per
+// Every undecided candidate: a precise exact or whole-vector access to a frame local, one per
 // (byte, size) partition, in first-access order.
 std::vector<MemoryLocation> collectSraCandidates(const std::vector<const MemoryAccess*>& accs,
                                                  const std::set<std::pair<int64_t, uint32_t>>& decided) {
@@ -866,7 +977,8 @@ std::vector<MemoryLocation> collectSraCandidates(const std::vector<const MemoryA
         if (!isExactLocalRange(L)) continue;
         SraSiteKind k;
         SraCls c;
-        if (!classifyExact(a->block->irBlock->instructions[a->instrIndex], k, c)) continue;
+        const Instruction& in = a->block->irBlock->instructions[a->instrIndex];
+        if (!classifyExact(in, k, c) && !classifyVector(in, k, c)) continue;
         const std::pair<int64_t, uint32_t> key{comparisonOffset(L), L.size};
         if (decided.count(key) || !seen.insert(key).second) continue;
         cands.push_back(L);
@@ -884,26 +996,23 @@ void traceSraRound(const std::vector<const MemoryAccess*>& accs, size_t numCands
     }
     SRA_TRACE("round: %zu candidate(s) against %zu access(es): %zu wildcard, %zu slotted, "
               "%zu unslotted\n", numCands, accs.size(), wild, slotted, unslotted);
+    for (const MemoryAccess* a : accs)   // what no candidate can claim: its address names no slot
+        if (!a->loc.wildcard && a->loc.frameSlot < 0 && a->block && a->block->irBlock && a->instrIndex >= 0)
+            SRA_TRACE("  unslotted %s[%d]: %s\n", a->block->irBlock->label.c_str(), a->instrIndex,
+                      renderInstr(a->block->irBlock->instructions[static_cast<size_t>(a->instrIndex)]).c_str());
 }
 
-// Whether a partition of `size` bytes with FP accesses of class `fp` can take every GPR access
-// among `sites` and the new one (`k`, `c`, `in`): each a load or a store of the FP value's full
-// width, its bits movable to and from the FP scalar by movd / movq. A MEM_ZERO site has no class
-// of its own (its zero def takes the promotion's).
-bool sraSitesMoveBits(const std::vector<SraSite>& sites, SraSiteKind k, SraCls c, const Instruction& in, SraCls fp,
-                      uint32_t size) {
-    const uint8_t w = fp == SraCls::FLT ? 4 : 8;
-    if (size != w) return false;
-    auto moves = [&](SraSiteKind kind, const Instruction& i) {
-        return ((kind == SraSiteKind::Load && i.op == Op::MOV_RM) || (kind == SraSiteKind::Store && i.op == Op::MOV_MR)) &&
-               i.operandBytes() == w;
-    };
-    if (c == SraCls::GPR && !moves(k, in)) return false;
-    for (const SraSite& s : sites) {
-        if (s.kind == SraSiteKind::Zero || s.cls != SraCls::GPR) continue;
-        if (!moves(s.kind, s.block->irBlock->instructions[static_cast<size_t>(s.index)])) return false;
-    }
-    return true;
+// The lane of vector partition P that `in`, an exact float or double load at L, reads: an
+// element wholly inside P on its element boundary. -1 when P is no vector's width or `in` is no
+// such load (a lane store would be an insert, which is not taken).
+static int vectorLaneOf(const MemoryLocation& P, const MemoryLocation& L, const Instruction& in) {
+    if (P.size != 16 && P.size != 32 && P.size != 64) return -1;
+    if (in.op != Op::MOVSS_RM && in.op != Op::MOVSD_RM) return -1;
+    const int64_t e = in.op == Op::MOVSS_RM ? 4 : 8;
+    if (!isExactLocalRange(L) || L.size != e) return -1;
+    const int64_t off = comparisonOffset(L) - comparisonOffset(P);
+    if (off < 0 || off + e > static_cast<int64_t>(P.size) || off % e != 0) return -1;
+    return static_cast<int>(off / e);
 }
 
 // Decide one candidate against this round's MemorySSA: a survivor is appended to `pending`,
@@ -926,6 +1035,7 @@ void decideSraCandidate(CFG& cfg, const MemoryLocation& P, const std::vector<con
     std::vector<SraSite> sites;
     SraCls cls = SraCls::GPR;
     bool clsSet = false;
+    bool gprBits = true;   // every GPR site so far is a plain move of P's width (sraAccessMovesBits)
     const char* why = nullptr;
     const MemoryAccess* blocker = nullptr;
     for (const MemoryAccess* a : accs) {
@@ -956,25 +1066,46 @@ void decideSraCandidate(CFG& cfg, const MemoryLocation& P, const std::vector<con
             sites.push_back({a->block, a->instrIndex, SraSiteKind::Zero, SraCls::GPR});
             continue;
         }
-        if (ar == AliasResult::MayAlias) { why = "a may-aliasing access"; blocker = a; break; }
+        if (ar == AliasResult::MayAlias) {
+            if (const int lane = vectorLaneOf(P, a->loc, in); lane >= 0) {
+                sites.push_back({a->block, a->instrIndex, SraSiteKind::Load,
+                                 in.op == Op::MOVSD_RM ? SraCls::DBL : SraCls::FLT, lane});
+                continue;
+            }
+            why = "a may-aliasing access";
+            blocker = a;
+            break;
+        }
         SraSiteKind k;
         SraCls c;
-        if (!classifyExact(in, k, c)) { why = "an unsupported exact access"; blocker = a; break; }
+        if (!classifyExact(in, k, c) && !classifyVector(in, k, c)) {
+            why = "an unsupported exact access";
+            blocker = a;
+            break;
+        }
+        if (clsSet && c != cls && (isVectorCls(c) || isVectorCls(cls))) {
+            why = "mixed vector / scalar accesses";
+            blocker = a;
+            break;
+        }
         // GPR and FP accesses of one partition: the FP class, where every GPR access is a load
         // or a store of the FP value's full width -- the same bits, moved across the register
-        // files (a copy split before the fields were named moves them as GPR gaps). A float and a
-        // double, a store of an immediate or an extending load still decline.
+        // files (a copy split before the fields were named moves them as GPR gaps; a by-value
+        // argument staged as qwords reads a double struct's fields so). A float and a double, a
+        // store of an immediate or an extending load still decline (joinSraCls).
+        const bool bits = c != SraCls::GPR || sraAccessMovesBits(k, in, P.size);
         if (clsSet && c != cls) {
-            const SraCls fp = c != SraCls::GPR ? c : cls;
-            if ((c != SraCls::GPR && cls != SraCls::GPR) || !sraSitesMoveBits(sites, k, c, in, fp, P.size)) {
+            SraCls joined;
+            if (!joinSraCls(cls, gprBits, c, bits, P.size, joined)) {
                 why = "mixed GPR / FP accesses";
                 blocker = a;
                 break;
             }
-            cls = fp;
+            cls = joined;
         }
         if (!clsSet) cls = c;
         clsSet = true;
+        gprBits = gprBits && bits;
         sites.push_back({a->block, a->instrIndex, k, c});
     }
     if (why) {
@@ -983,6 +1114,17 @@ void decideSraCandidate(CFG& cfg, const MemoryLocation& P, const std::vector<con
                   blocker->instrIndex,
                   renderInstr(blocker->block->irBlock->instructions[blocker->instrIndex]).c_str());
         return;
+    }
+    // A lane read is a lane of the vector the partition becomes: its element type, the vector
+    // known from a whole-vector access.
+    for (const SraSite& s : sites) {
+        if (s.lane < 0) continue;
+        const SraCls vec = s.cls == SraCls::FLT ? SraCls::VF32 : SraCls::VF64;
+        if (!clsSet || cls != vec) {
+            SRA_TRACE("decline %s: a %s lane read at %s[%d] of a %s partition\n", pName.c_str(), clsName(s.cls),
+                      blockId(s.block).c_str(), s.index, clsSet ? clsName(cls) : "scalar");
+            return;
+        }
     }
     size_t loads = 0;
     for (const SraSite& s : sites)
@@ -1009,7 +1151,7 @@ static void decideSraCandidateIndexed(CFG& cfg, const MemoryLocation& P, const S
         if (a.size() != b.size()) return false;
         for (size_t i = 0; i < a.size(); ++i)
             if (a[i].block != b[i].block || a[i].index != b[i].index || a[i].kind != b[i].kind ||
-                a[i].cls != b[i].cls) return false;
+                a[i].cls != b[i].cls || a[i].lane != b[i].lane) return false;
         return true;
     };
     const bool indexedTook = pending.size() != before;
@@ -1051,8 +1193,10 @@ std::vector<SraPromotion> promoteDefinedSra(CFG& cfg, std::vector<SraPending>& p
 }
 
 // In-place replacements of every promoted site (no index shifts); the MEM_ZERO sites are
-// returned for insertSraZeroDefs.
-std::vector<SraZeroDef> rewriteSraSites(const std::vector<SraPromotion>& promos) {
+// returned for insertSraZeroDefs, and the extracts lane reads need ahead of them go into
+// `inserts`.
+std::vector<SraZeroDef> rewriteSraSites(const std::vector<SraPromotion>& promos, VRegMinter& minter,
+                                        std::vector<SraInsert>& inserts) {
     std::vector<SraZeroDef> zeroDefs;
     for (const SraPromotion& pr : promos) {
         const bool isFP = pr.cls != SraCls::GPR;
@@ -1060,6 +1204,16 @@ std::vector<SraZeroDef> rewriteSraSites(const std::vector<SraPromotion>& promos)
             Instruction& in = site.block->irBlock->instructions[site.index];
             SRA_TRACE("  rewrite %s[%d]: %s\n", blockId(site.block).c_str(), site.index,
                       renderInstr(in).c_str());
+            // A lane read: the lane to the bottom of an XMM value, then the scalar move the
+            // load becomes.
+            if (site.lane >= 0) {
+                const bool f64 = pr.cls == SraCls::VF64;
+                InstrVec pre;
+                const VReg low = emitExtractLane(pr.s, site.lane, f64, static_cast<uint8_t>(pr.s.bytes()), minter, pre);
+                in = f64 ? Instr::movsd_rr(in.rd, low) : Instr::movss_rr(in.rd, low);
+                if (!pre.empty()) inserts.push_back({site.block, site.index, 0, std::move(pre)});
+                continue;
+            }
             // A dword load zero-extends: its copy is `mov r32, r32` (MOVX_RR from 4), so bits a
             // store's register held above 31 do not reach the loaded value.
             const bool dword = !isFP && in.op == Op::MOV_RM && in.operandBytes() == 4;
@@ -1099,9 +1253,9 @@ std::vector<SraZeroDef> rewriteSraSites(const std::vector<SraPromotion>& promos)
     return zeroDefs;
 }
 
-// MEM_ZERO defs, inserted after their MEM_ZERO from the highest index down per
-// block, so every recorded index is still the pre-insertion one when it is used.
-void insertSraZeroDefs(std::vector<SraZeroDef>& zeroDefs, VRegMinter& minter) {
+// MEM_ZERO defs after their MEM_ZERO, with `inserts` (the lane reads' extracts), every run
+// applied as SraInsert says.
+void insertSraZeroDefs(std::vector<SraZeroDef>& zeroDefs, VRegMinter& minter, std::vector<SraInsert>& inserts) {
     std::sort(zeroDefs.begin(), zeroDefs.end(), [](const SraZeroDef& a, const SraZeroDef& b) {
         return a.site.block != b.site.block ? a.site.block->id < b.site.block->id
                                             : a.site.index > b.site.index;
@@ -1110,7 +1264,8 @@ void insertSraZeroDefs(std::vector<SraZeroDef>& zeroDefs, VRegMinter& minter) {
     // A GPR scalar gets its own `mov s, 0`. The FP scalars of one class share ONE zero, as
     // IRGen spells an FP constant (emitFpConstBits: the bits in a GPR, moved across), each
     // a copy of it: nothing merges FP constants later (CSE skips the MOV_RI under them), and
-    // sixteen separate zeros live into a loop's exit filled every XMM register.
+    // sixteen separate zeros live into a loop's exit filled every XMM register. A vector is
+    // its own zeroing idiom (VXORPS_ZERO_RR clears the whole register).
     for (size_t g = 0; g < zeroDefs.size(); ) {
         const SraSite at = zeroDefs[g].site;
         InstrVec run;
@@ -1120,6 +1275,10 @@ void insertSraZeroDefs(std::vector<SraZeroDef>& zeroDefs, VRegMinter& minter) {
             const SraZeroDef& z = zeroDefs[g];
             if (z.cls == SraCls::GPR) {
                 run.push_back(Instr::mov_ri(z.s, 0));
+                continue;
+            }
+            if (isVectorCls(z.cls)) {   // a pure def of z.s (vxorps_zero would read it too)
+                run.push_back(Instr::fp_zero(z.s, true));
                 continue;
             }
             const bool flt = z.cls == SraCls::FLT;
@@ -1132,8 +1291,15 @@ void insertSraZeroDefs(std::vector<SraZeroDef>& zeroDefs, VRegMinter& minter) {
             }
             run.push_back(Instr::copy(z.s, zero));
         }
-        auto& list = at.block->irBlock->instructions;
-        list.insert(list.begin() + at.index + 1, run.begin(), run.end());
+        inserts.push_back({at.block, at.index + 1, 1, std::move(run)});
+    }
+    std::sort(inserts.begin(), inserts.end(), [](const SraInsert& a, const SraInsert& b) {
+        if (a.block != b.block) return a.block->id < b.block->id;
+        return a.pos != b.pos ? a.pos > b.pos : a.order < b.order;
+    });
+    for (const SraInsert& s : inserts) {
+        auto& list = s.block->irBlock->instructions;
+        list.insert(list.begin() + s.pos, s.run.begin(), s.run.end());
     }
 }
 
@@ -1262,9 +1428,10 @@ bool ScalarReplacement::run(CFG& cfg, AnalysisManager& am) {
 
         CFG_PASS_TIME("Sra::Rewrite");
         // Rewrite every promotion. In-place replacements first (no index shifts), then the
-        // MEM_ZERO defs.
-        std::vector<SraZeroDef> zeroDefs = rewriteSraSites(promos);
-        insertSraZeroDefs(zeroDefs, minter);
+        // MEM_ZERO defs and the lane reads' extracts.
+        std::vector<SraInsert> inserts;
+        std::vector<SraZeroDef> zeroDefs = rewriteSraSites(promos, minter, inserts);
+        insertSraZeroDefs(zeroDefs, minter, inserts);
         renameSraScalars(cfg, promos, minter);
 
         changed = true;

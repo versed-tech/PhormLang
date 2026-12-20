@@ -298,6 +298,9 @@
     <ClCompile Include="cfg\transforms\load_cse.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
+    <ClCompile Include="cfg\transforms\lea_base_fold.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
     <ClCompile Include="cfg\transforms\sra.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
@@ -347,6 +350,12 @@
       <Filter>cfg\transforms</Filter>
     </ClCompile>
     <ClCompile Include="cfg\transforms\integrated_alloc.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\arg_slot_form.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\invariant_arg_slots.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
     <ClCompile Include="cfg\transforms\coalesce.cpp">
@@ -975,6 +984,9 @@
     <ClInclude Include="cfg\transforms\cc_lowering.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
+    <ClInclude Include="cfg\transforms\stack_staged_args.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
     <ClInclude Include="cfg\transforms\drop_elaboration.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
@@ -1033,6 +1045,9 @@
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\load_cse.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\lea_base_fold.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\sra.h">
@@ -1098,6 +1113,12 @@
     <ClInclude Include="cfg\transforms\integrated_alloc.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
+    <ClInclude Include="cfg\transforms\arg_slot_form.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\invariant_arg_slots.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
     <ClInclude Include="cfg\transforms\coalesce.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
@@ -1108,6 +1129,9 @@
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\ssa_pipeline.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\reg_budget.h">
       <Filter>cfg\transforms</Filter>
     </ClInclude>
     <ClInclude Include="cfg\transforms\reg_rewrite.h">

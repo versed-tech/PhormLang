@@ -156,14 +156,12 @@ function case_whole(Result<string, Counted> r) -> Counted {
         case Result<string, Counted>::ok(x): return x;
         case Result<string, Counted>::error(e): return -1;
     }
-    return -2;
 }
 function case_field(Result<string, Pair> r) -> Counted {
     switch (r) {
         case Result<string, Pair>::ok(p): return p.c;
         case Result<string, Pair>::error(e): return -1;
     }
-    return -2;
 }
 
 // An 8-byte struct holding the counter: a field move through the register return.
@@ -208,7 +206,6 @@ function case_move_named(int v) -> int {
             return *out.p + (r.ok.p ==@ null ? 0 : 1000);
         case Result<string, Moved>::error(e): return -1;
     }
-    return -2;
 }
 
 // A payload-less variant of a payload enum labels a case as a value: `Box::empty()`.
@@ -217,7 +214,6 @@ function box_label(Box b) -> int {
         case Box::empty(): return 0;
         case Box::full(c): return *c.p;
     }
-    return -1;
 }
 function bang_temp_moved() -> Result<string, int> {
     Moved m = make_moved(70)!;

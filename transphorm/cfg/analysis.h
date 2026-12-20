@@ -17,7 +17,6 @@
 #include <vector>
 #include <unordered_map>
 #include <any>
-#include <functional>
 #include <cstdint>
 #include <type_traits>
 
@@ -252,8 +251,10 @@ private:
 // Dependency Declaration Helper
 // ============================================================================
 
-// Helper type for declaring dependencies
-using DependencyRunner = std::function<void(AnalysisManager&, CFG&)>;
+// Helper type for declaring dependencies. A plain function pointer: every dependency is a
+// captureless lambda (CFG2_ANALYSIS_DEP), and a std::function copied out of the braced
+// list trips gcc 16's -O3 -Wmaybe-uninitialized inside its clone manager.
+using DependencyRunner = void (*)(AnalysisManager&, CFG&);
 
 // Macro to declare dependencies in an analysis class
 #define CFG2_ANALYSIS_DEP(AnalysisType) \

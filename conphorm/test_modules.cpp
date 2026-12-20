@@ -385,6 +385,97 @@ TEST_CASE("a generic two imports away re-stales the module that compiled it", "[
     std::filesystem::remove_all(dir);
 }
 
+// A module that #grafts what another module's function generates is stale once that function's
+// BODY changes, though its interface does not: the generated code is in the grafting module's own
+// image. The interface-hash rule alone (a body-only edit re-stales no dependent) kept the old
+// generated code -- an AVX-512 gemm kernel edited in blas_sup_gen ran as the old one, 2026-12-18.
+// Each function the graft reaches is #noinline, so its body is not part of an interface.
+TEST_CASE("a module grafting a generator is stale when the generator's body changes", "[modules][comptime]") {
+    auto dir = testTempDir() / "phorm_graft_generator_body_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto writeGen = [&](int value) {
+        std::ofstream m(dir / "ggg.phorm");
+        m << "import array;\n"
+          << "import macro;\n"
+          << "export #noinline function ggg_decls() -> Syntax {\n"
+          << "    char*[] srcs;\n"
+          << "    srcs.push(\"export function ggu_k() -> int { return " << value << "; }\\n\");\n"
+          << "    return quote { #@srcs; };\n"
+          << "}\n";
+    };
+    {
+        std::ofstream m(dir / "ggu.phorm");
+        m << "import ggg;\n"
+          << "#graft ggg_decls();\n";
+    }
+    const std::string src = "import ggu;\nfunction main() -> int { return ggu_k(); }\n";
+    auto run = [&]() {
+        ModuleLoader::clear();
+        Runtime rt;
+        searchModuleDir(rt, dir);
+        return rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
+    };
+    writeGen(5);
+    auto first = run();
+    REQUIRE(first.has_value());
+    REQUIRE(*first == 5);
+    writeGen(7);
+    auto second = run();
+    REQUIRE(second.has_value());
+    REQUIRE(*second == 7);
+    ModuleLoader::clear();
+    std::filesystem::remove_all(dir);
+}
+
+// The same through a module the grafting module does not import: the generator calls ggh_v, in
+// ggh, whose body decides the generated code. A change there re-stales the grafting module, as
+// every module whose code its comptime ran is recorded with its source hash.
+TEST_CASE("a module grafting a generator is stale when code the generator calls changes", "[modules][comptime]") {
+    auto dir = testTempDir() / "phorm_graft_callee_body_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto writeHelper = [&](int value) {
+        std::ofstream m(dir / "ggh.phorm");
+        m << "export #noinline function ggh_v() -> int { return " << value << "; }\n";
+    };
+    {
+        std::ofstream m(dir / "ggf.phorm");
+        m << "import array;\n"
+          << "import macro;\n"
+          << "import string;\n"
+          << "import ggh;\n"
+          << "export #noinline function ggf_decls() -> Syntax {\n"
+          << "    string s = `export function ggv_k() -> int {{ return {ggh_v()}; }}\\n`;\n"
+          << "    char*[] srcs;\n"
+          << "    srcs.push(s.data());\n"
+          << "    return quote { #@srcs; };\n"
+          << "}\n";
+    }
+    {
+        std::ofstream m(dir / "ggv.phorm");
+        m << "import ggf;\n"
+          << "#graft ggf_decls();\n";
+    }
+    const std::string src = "import ggv;\nfunction main() -> int { return ggv_k(); }\n";
+    auto run = [&]() {
+        ModuleLoader::clear();
+        Runtime rt;
+        searchModuleDir(rt, dir);
+        return rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
+    };
+    writeHelper(5);
+    auto first = run();
+    REQUIRE(first.has_value());
+    REQUIRE(*first == 5);
+    writeHelper(7);
+    auto second = run();
+    REQUIRE(second.has_value());
+    REQUIRE(*second == 7);
+    ModuleLoader::clear();
+    std::filesystem::remove_all(dir);
+}
+
 // A module's backtick literal evaluates in a comptime sandbox whose __phorm_init runs the
 // module's prefix globals -- here `SER = ser()`, a private function the sandbox skips the body
 // of. Asking the store for it fails, as the module (mid-compile) has not published it:
@@ -1983,8 +2074,8 @@ TEST_CASE("Module Serialization - Dependencies", "[modules]") {
     {
         ModuleWriter writer;
         writer.setModuleName(ISYM("app_module"));
-        writer.addDependency(ISYM("math"), 111111, 0, 0);
-        writer.addDependency(ISYM("io"), 222222, 0, 0);
+        writer.addDependency(ISYM("math"), 111111, 0, 0, false);
+        writer.addDependency(ISYM("io"), 222222, 0, 0, false);
         requireWrite(writer, path);
     }
 

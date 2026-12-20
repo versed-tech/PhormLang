@@ -1,0 +1,287 @@
+// solver_shapes.phorm -- the SPD family at a physics solver's shapes, ours against OpenBLAS
+// in one process. The shapes are the robots engine's Newton step (2026-12-18): an nd x nd
+// Hessian, nd 12 .. 30, stored row-major in a MAX_DOF = 80 stride, lower triangle, built as
+// M + J' D J from k gathered contact rows (syrk, or the full gemm it replaces), factored and
+// solved once per iteration (posv, nrhs 1), with gemv / symv for the mass-matrix products.
+//
+// Every call is timed alone (the factorizations overwrite their input, restored outside the
+// timed region); a cell prints the least of ROUNDS rounds' mean, as
+// `SHAPE <op> n=<n> k=<k> ours=<us> openblas=<us> ratio=<ours/openblas>`.
+// LAPACKE's row-major entry transposes into a copy, so its calls are column-major Upper: the
+// same memory as row-major Lower, and the form the solver's own call reduces to.
+//
+// Run pinned, OpenBLAS single-threaded (a kernel here runs on its caller's thread):
+//   OPENBLAS_NUM_THREADS=1 PHORM_MODULES_PATH="scripts/modules;bench/blas" \
+//     taskset -c 9 phorm -O2 bench/blas/solver_shapes.phorm
+import blas;
+import lu;
+import openblas;
+import rng;
+import string;
+
+const i64 LD = 80;
+const i64 KMAX = 48;
+const i64 REPS = 20000;
+const i64 ROUNDS = 5;
+const i64 LWORK = 8192;
+
+// The timings of one cell: each engine's least round mean, us per call.
+struct Cell {
+    double ours;
+    double ref;
+}
+function report(const char* op, i64 n, i64 k, const Cell* c) -> void {
+    print(`SHAPE {op} n={n} k={k} ours={c.ours} openblas={c.ref} ratio={c.ours / c.ref}`);
+}
+function least(double a, double b) -> double { return a < b ? a : b; }
+
+// A diagonally dominant SPD lower triangle in p (row-major, stride LD), the class of M + J'DJ:
+// off-diagonals U(-1/2, 1/2), so the diagonal n outweighs any full row of the symmetric matrix.
+function fill_spd(Rng* r, i64 n, double* p) -> void {
+    for 0..n : i {
+        for 0..i : j { p[i * LD + j] = next_double(r) - 0.5; }
+        p[i * LD + i] = n;
+    }
+}
+function restore(i64 n, const double* p, double* a) -> void {
+    for 0..n : i { for 0..i + 1 : j { a[i * LD + j] = p[i * LD + j]; } }
+}
+
+// posv (nrhs 1) and potrf: A restored and b reset before every call.
+function factor_cells(Rng* r, i64 n) -> int {
+    double<LD * LD> p;
+    double<LD * LD> a;
+    double<LD> b0;
+    double<LD> b;
+    double<LWORK> work;
+    fill_spd(r, n, &p[0]);
+    for 0..n : i { b0[i] = next_double(r); }
+    Cell posv;
+    Cell potrf;
+    posv.ours = 1.0e9;
+    posv.ref = 1.0e9;
+    potrf.ours = 1.0e9;
+    potrf.ref = 1.0e9;
+    for 0..ROUNDS : round {
+        double t1 = 0.0;
+        double t2 = 0.0;
+        double t3 = 0.0;
+        double t4 = 0.0;
+        for 0..REPS : c {
+            restore(n, &p[0], &a[0]);
+            for 0..n : i { b[i] = b0[i]; }
+            u64 t = timer_start();
+            const BlasResult ro = vposv(Layout::RowMajor, Uplo::Lower, n, 1, &a[0], LD, &b[0], 1, &work[0], LWORK);
+            t1 += timer_elapsed_us(t);
+            restore(n, &p[0], &a[0]);
+            for 0..n : i { b[i] = b0[i]; }
+            t = timer_start();
+            const int io = LAPACKE_dposv(LAPACK_COL_MAJOR, 'U', int(n), 1, &a[0], int(LD), &b[0], int(LD));
+            t2 += timer_elapsed_us(t);
+            restore(n, &p[0], &a[0]);
+            t = timer_start();
+            const BlasResult fo = vpotrf(Layout::RowMajor, Uplo::Lower, n, &a[0], LD);
+            t3 += timer_elapsed_us(t);
+            restore(n, &p[0], &a[0]);
+            t = timer_start();
+            const int fi = LAPACKE_dpotrf(LAPACK_COL_MAJOR, 'U', int(n), &a[0], int(LD));
+            t4 += timer_elapsed_us(t);
+            if (ro.tag != BlasResult::ok || fo.tag != BlasResult::ok || io != 0 || fi != 0) {
+                print(`SHAPE FAIL factor n={n}`);
+                return 1;
+            }
+        }
+        posv.ours = least(posv.ours, t1 / double(REPS));
+        posv.ref = least(posv.ref, t2 / double(REPS));
+        potrf.ours = least(potrf.ours, t3 / double(REPS));
+        potrf.ref = least(potrf.ref, t4 / double(REPS));
+    }
+    report("posv", n, 1, &posv);
+    report("potrf", n, 0, &potrf);
+    return 0;
+}
+
+// trsv both ways on a factored A, x reset before every call; symv and gemv on the SPD matrix
+// mirrored full (the solver's mass matrix is stored full).
+function vector_cells(Rng* r, i64 n) -> int {
+    double<LD * LD> a;
+    double<LD> x0;
+    double<LD> x;
+    double<LD> y;
+    fill_spd(r, n, &a[0]);
+    for 0..n : i { for 0..i : j { a[j * LD + i] = a[i * LD + j]; } }
+    for 0..n : i { x0[i] = next_double(r); }
+    double<LD * LD> f;
+    for 0..LD * LD : i { f[i] = a[i]; }
+    if (vpotrf(Layout::RowMajor, Uplo::Lower, n, &f[0], LD).tag != BlasResult::ok) {
+        print(`SHAPE FAIL vector n={n}: the factorization`);
+        return 1;
+    }
+    Cell<4> cells;
+    for 0..4 : q {
+        cells[q].ours = 1.0e9;
+        cells[q].ref = 1.0e9;
+    }
+    for 0..ROUNDS : round {
+        double<8> t;
+        for 0..8 : q { t[q] = 0.0; }
+        for 0..REPS : c {
+            for 0..2 : tr {
+                const Transpose tt = tr == 0 ? Transpose::NoTrans : Transpose::Trans;
+                const int ct = tr == 0 ? CBLAS_NO_TRANS : CBLAS_TRANS;
+                for 0..n : i { x[i] = x0[i]; }
+                u64 s = timer_start();
+                const BlasResult rs = dtrsv(Layout::RowMajor, Uplo::Lower, tt, UnitDiag::NonUnit, n, &f[0], LD,
+                                            &x[0], 1);
+                t[tr * 2] += timer_elapsed_us(s);
+                for 0..n : i { x[i] = x0[i]; }
+                s = timer_start();
+                cblas_dtrsv(CBLAS_ROW_MAJOR, CBLAS_LOWER, ct, CBLAS_NON_UNIT, int(n), &f[0], int(LD), &x[0], 1);
+                t[tr * 2 + 1] += timer_elapsed_us(s);
+                if (rs.tag != BlasResult::ok) { return 1; }
+            }
+            u64 s = timer_start();
+            const BlasResult ry = dsymv(Layout::RowMajor, Uplo::Lower, n, 1.0, &a[0], LD, &x0[0], 1, 0.0, &y[0], 1);
+            t[4] += timer_elapsed_us(s);
+            s = timer_start();
+            cblas_dsymv(CBLAS_ROW_MAJOR, CBLAS_LOWER, int(n), 1.0, &a[0], int(LD), &x0[0], 1, 0.0, &y[0], 1);
+            t[5] += timer_elapsed_us(s);
+            s = timer_start();
+            const BlasResult rg = dgemv(Layout::RowMajor, Transpose::NoTrans, n, n, 1.0, &a[0], LD, &x0[0], 1, 0.0,
+                                        &y[0], 1);
+            t[6] += timer_elapsed_us(s);
+            s = timer_start();
+            cblas_dgemv(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, int(n), int(n), 1.0, &a[0], int(LD), &x0[0], 1, 0.0, &y[0], 1);
+            t[7] += timer_elapsed_us(s);
+            if (ry.tag != BlasResult::ok || rg.tag != BlasResult::ok) { return 1; }
+        }
+        for 0..4 : q {
+            cells[q].ours = least(cells[q].ours, t[2 * q] / double(REPS));
+            cells[q].ref = least(cells[q].ref, t[2 * q + 1] / double(REPS));
+        }
+    }
+    report("trsv_N", n, 0, &cells[0]);
+    report("trsv_T", n, 0, &cells[1]);
+    report("symv", n, 0, &cells[2]);
+    report("gemv", n, 0, &cells[3]);
+    return 0;
+}
+
+// H += alpha jact' jact over k gathered rows: syrk on the lower triangle and the full gemm,
+// each engine. alpha alternates sign so the accumulation stays bounded.
+function hessian_cells(Rng* r, i64 n, i64 k) -> int {
+    double<KMAX * LD> jact;
+    double<LD * LD> h;
+    double<LWORK> work;
+    for 0..k * LD : i { jact[i] = next_double(r) - 0.5; }
+    for 0..LD * LD : i { h[i] = 0.0; }
+    Cell syrk;
+    Cell gemm;
+    syrk.ours = 1.0e9;
+    syrk.ref = 1.0e9;
+    gemm.ours = 1.0e9;
+    gemm.ref = 1.0e9;
+    for 0..ROUNDS : round {
+        double<4> t;
+        for 0..4 : q { t[q] = 0.0; }
+        for 0..REPS : c {
+            const double alpha = (c & 1) == 0 ? 1.0 : -1.0;
+            u64 s = timer_start();
+            const BlasResult ry = dsyrk(Layout::RowMajor, Uplo::Lower, Transpose::Trans, n, k, alpha, &jact[0], LD,
+                                        1.0, &h[0], LD);
+            t[0] += timer_elapsed_us(s);
+            s = timer_start();
+            cblas_dsyrk(CBLAS_ROW_MAJOR, CBLAS_LOWER, CBLAS_TRANS, int(n), int(k), alpha, &jact[0], int(LD), 1.0,
+                        &h[0], int(LD));
+            t[1] += timer_elapsed_us(s);
+            s = timer_start();
+            const BlasResult rg = dgemm(Layout::RowMajor, Transpose::Trans, Transpose::NoTrans, n, n, k, alpha,
+                                        &jact[0], LD, &jact[0], LD, 1.0, &h[0], LD, &work[0], LWORK);
+            t[2] += timer_elapsed_us(s);
+            s = timer_start();
+            cblas_dgemm(CBLAS_ROW_MAJOR, CBLAS_TRANS, CBLAS_NO_TRANS, int(n), int(n), int(k), alpha, &jact[0],
+                        int(LD), &jact[0], int(LD), 1.0, &h[0], int(LD));
+            t[3] += timer_elapsed_us(s);
+            if (ry.tag != BlasResult::ok || rg.tag != BlasResult::ok) {
+                print(`SHAPE FAIL hessian n={n} k={k}`);
+                return 1;
+            }
+        }
+        syrk.ours = least(syrk.ours, t[0] / double(REPS));
+        syrk.ref = least(syrk.ref, t[1] / double(REPS));
+        gemm.ours = least(gemm.ours, t[2] / double(REPS));
+        gemm.ref = least(gemm.ref, t[3] / double(REPS));
+    }
+    report("syrk", n, k, &syrk);
+    report("gemm", n, k, &gemm);
+    return 0;
+}
+
+// posv with many right-hand sides, B row-major n x nrhs (the engine's M^-1 [rhs, J^T] solve):
+// ours against LAPACKE_dpotrf + two cblas_dtrsm (CBLAS takes row-major without a copy).
+function multi_rhs_cells(Rng* r, i64 n, i64 nrhs) -> int {
+    double<LD * LD> p;
+    double<LD * LD> a;
+    double<LD * 66> b0;
+    double<LD * 66> b;
+    double<LWORK> work;
+    fill_spd(r, n, &p[0]);
+    for 0..n * nrhs : i { b0[i] = next_double(r); }
+    const i64 need = posv_work_size(0.0, Layout::RowMajor, n, nrhs);
+    if (need > LWORK) {
+        print(`SHAPE FAIL posv_multi n={n} nrhs={nrhs}: work need {need}`);
+        return 1;
+    }
+    Cell cell;
+    cell.ours = 1.0e9;
+    cell.ref = 1.0e9;
+    for 0..ROUNDS : round {
+        double t1 = 0.0;
+        double t2 = 0.0;
+        for 0..REPS / 4 : c {
+            restore(n, &p[0], &a[0]);
+            for 0..n * nrhs : i { b[i] = b0[i]; }
+            u64 t = timer_start();
+            const BlasResult ro = vposv(Layout::RowMajor, Uplo::Lower, n, nrhs, &a[0], LD, &b[0], nrhs, &work[0],
+                                        LWORK);
+            t1 += timer_elapsed_us(t);
+            restore(n, &p[0], &a[0]);
+            for 0..n * nrhs : i { b[i] = b0[i]; }
+            t = timer_start();
+            const int io = LAPACKE_dpotrf(LAPACK_COL_MAJOR, 'U', int(n), &a[0], int(LD));
+            cblas_dtrsm(CBLAS_ROW_MAJOR, CBLAS_LEFT, CBLAS_LOWER, CBLAS_NO_TRANS, CBLAS_NON_UNIT, int(n), int(nrhs),
+                        1.0, &a[0], int(LD), &b[0], int(nrhs));
+            cblas_dtrsm(CBLAS_ROW_MAJOR, CBLAS_LEFT, CBLAS_LOWER, CBLAS_TRANS, CBLAS_NON_UNIT, int(n), int(nrhs),
+                        1.0, &a[0], int(LD), &b[0], int(nrhs));
+            t2 += timer_elapsed_us(t);
+            if (ro.tag != BlasResult::ok || io != 0) {
+                print(`SHAPE FAIL posv_multi n={n} nrhs={nrhs}`);
+                return 1;
+            }
+        }
+        cell.ours = least(cell.ours, t1 / double(REPS / 4));
+        cell.ref = least(cell.ref, t2 / double(REPS / 4));
+    }
+    report("posv_multi", n, nrhs, &cell);
+    return 0;
+}
+
+function main() -> int {
+    openblas_set_num_threads(1);
+    Rng r;
+    seed(&r, 20261218);
+    i64[] ns = [12, 18, 24, 30];
+    i64[] ks = [12, 24, 48];
+    for ns : n {
+        if (factor_cells(&r, n) != 0) { return 1; }
+        if (vector_cells(&r, n) != 0) { return 1; }
+        i64[] nrhss = [17, 33, 65];
+        for nrhss : q {
+            if (multi_rhs_cells(&r, n, q) != 0) { return 1; }
+        }
+        for ks : k {
+            if (hessian_cells(&r, n, k) != 0) { return 1; }
+        }
+    }
+    return 0;
+}

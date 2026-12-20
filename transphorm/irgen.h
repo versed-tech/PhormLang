@@ -87,6 +87,7 @@ inline bool g_expand_macros = false;
 struct ModuleInterface;   // module_reader.h (only used by-pointer in ImportContext)
 struct AsmPendingOutStore;   // irgen_stmts.cpp: an `#asm` out() written through memory
 struct ParamSetupState;   // irgen.cpp: setupParams' accumulated state
+namespace x64 { struct AbiArgPlacement; }   // inphorm/abi_arg.h -- by reference
 struct IfExprRun;   // irgen_exprs.cpp: the state genIfExpr's phases share
 struct Runtime;     // phorm_runtime.h: the compile that owns this generator (owner())
 
@@ -439,6 +440,11 @@ public:
     // store instead would race the unit's own backend, still to come or mid-flight.
     ISymbol comptimeUnit_;
     std::unordered_map<const CallableInfo*, const Node*> comptimePrefixDecls_;
+    // The modules whose function bodies the comptime sandbox pulled in to run (another unit's,
+    // materializeImportedFunction): the unit's comptime output depends on their code, not only on
+    // their interfaces, so the unit's pmod records their source hashes (comptimeRanModules).
+    std::unordered_set<ISymbol> comptimeRanModules_;
+    const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
     // Whether `fn`, built by this IRGen, goes to the spec store: not when this is the comptime sandbox
     // and `fn` is its unit's own (see the definition).
     bool publishesBuilt(const Function* fn) const;
@@ -1289,11 +1295,9 @@ public:
     bool lvalueIsInEnumPayload(const Node& lv);
     int untypedAccessDepth_ = 0;   // > 0: emitting a store into an enum payload, left untagged
     // Copy `bytes` between two addresses, tier-selected via classifyCopyTier -- the
-    // entry point every "copy these bytes" caller wants. emitMemcpyCall is the raw
-    // call, reserved for the ladder's largest tier; see their definitions for why
+    // entry point every "copy these bytes" caller wants; see its definition for why
     // the tiering lives behind this name.
     void emitMemcpy(VReg destReg, VReg srcReg, size_t bytes);
-    void emitMemcpyCall(VReg destReg, VReg srcReg, size_t bytes);
     // A private copy of the `type` value at `srcAddr` in a fresh frame slot; frees
     // `srcAddr` and returns the copy's address.
     VReg emitPrivateCopy(VReg srcAddr, TypeInfo::ConstPointer type);
@@ -2830,6 +2834,9 @@ public:
                                 size_t loopDepth) const;
     bool canExpandInlineImpl(const CallableInfo* callable, const InlineSiteArgs& site,
                              size_t loopDepth) const;
+    // Whether the function being generated matches `--flag inline-trace-fn`: its inline
+    // decisions then print their reasons as PHORM_INLINE_DEBUG would, for it alone.
+    bool inlineTracedHere() const;
     // The self-call in `return expr` that tail recursion elimination will turn into a loop,
     // which self-inlining therefore leaves as a call; nullptr when there is none to leave.
     const Node* treTailSelfCall(const Node& expr) const;
@@ -2918,8 +2925,8 @@ public:
                                     const char* bodyPrefix, int selfCost);
     void genActorFunctionDecl(const Node& decl);
     void setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params);
-    bool setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool onStack,
-                            ParamSetupState& st);   // split / XMM / stack-by-value param; true = handled
+    bool setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type,
+                            const x64::AbiArgPlacement& loc, ParamSetupState& st);   // split / XMM / stack-by-value param; true = handled
     void setupParamValue(ISymbol name, TypeInfo::ConstPointer type, ParamSetupState& st);   // ordinary param
     void setupParamHomes(ParamSetupState& st);   // bind the MEMORY / Vector2 / aggregate homes
 

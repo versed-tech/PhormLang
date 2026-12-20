@@ -2,13 +2,14 @@
 
 #include <transphorm/ir_access.h>                 // InstrAccess::getDef
 #include <transphorm/ir_instruction.h>         // Instr::*, FLAG_SIGNED
-#include <transphorm/op_registry.h>            // OpRegistry::PHI, GLOBAL_ADDR
-#include <transphorm/phorm_flags.h>            // kScevRematGlobalAddr
+#include <transphorm/op_registry.h>            // OpRegistry::PHI
+#include <transphorm/phorm_flags.h>            // kScevRematRoots
 
 #include <transphorm/cfg/analyses/dominance.h>                    // DominanceAnalysis::dominates
 #include <transphorm/cfg/analyses/loops.h>                        // LoopInfo
 #include <transphorm/cfg/cfg_debug.h>                 // CFG_DEBUG_PRINT
 #include <transphorm/cfg/transforms/loop_invariance.h> // loopEntryPred
+#include <transphorm/cfg/transforms/remat.h>          // isRematRootInstr
 
 #include <cstdint>
 #include <string>
@@ -29,7 +30,7 @@ ScevExpander::ScevExpander(CFG& cfg, ScalarEvolution& sev, AnalysisManager& am)
             VReg d = InstrAccess::getDef(I);
             if (d == NO_REG) continue;
             defBlk_[d] = blk.get();
-            if (I.op == OpRegistry::GLOBAL_ADDR) globalAddrs_.emplace(d, I);
+            if (isRematRootInstr(I)) rematRoots_.emplace(d, I);
             const Scev* s = sev_.getSCEV(d);
             // Unknown is the vreg itself (handled directly); no reuse entry needed.
             // Nor a typed (1-4 byte) Add/Mul: its def is the sized op itself, whose
@@ -320,9 +321,9 @@ VReg ScevExpander::expandNode(const Scev* s, CFGBlock* at) {
             if (it == defBlk_.end()) return v;                 // param / entry: dominates all
             if (it->second && (it->second == at || DominanceAnalysis::dominates(it->second, at)))
                 return v;
-            static const bool remat = kScevRematGlobalAddr.asBool();
-            auto g = globalAddrs_.find(v);
-            if (!remat || g == globalAddrs_.end()) return NO_REG;
+            static const bool remat = kScevRematRoots.asBool();
+            auto g = rematRoots_.find(v);
+            if (!remat || g == rematRoots_.end()) return NO_REG;
             VReg r = mint();
             Instruction copy = g->second;
             copy.rd = r;

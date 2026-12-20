@@ -1,0 +1,56 @@
+// An inlined by-value call must isolate address-carried POD, including
+// when the expression denotes storage inside the caller's array.
+import std;
+import testkit;
+
+struct TrioValue { i64<3> v; }
+TrioValue global_trio;
+
+#inline function order_pair(TrioValue t) -> TrioValue {
+    if (t.v[0] > t.v[1]) { swap(&t.v[0],&t.v[1]); }
+    return t;
+}
+
+#inline function change_small(u8<4> b) -> int {
+    b[0] = 17;
+    return b[0];
+}
+
+#inline function read_after_write(TrioValue t, TrioValue* other) -> int {
+    other.v[0] = 77;
+    return int(t.v[0]);
+}
+
+function main() -> int {
+    int fails = 0;
+    TrioValue x;
+    x.v[0] = 18;
+    x.v[1] = 4;
+    TrioValue[] bank = [x,x,x,x];
+    const TrioValue a = order_pair(bank[0]);
+    fails += eq_i("sorted copy",int(a.v[0]),4);
+    fails += eq_i("index",int(bank[0].v[0]),18);
+    TrioValue* p = &bank[1];
+    const TrioValue b = order_pair(*p);
+    fails += eq_i("dereferenced copy",int(b.v[0]),4);
+    fails += eq_i("dereferenced source",int(p.v[0]),18);
+    for bank : t,i {
+        if (i == 2) {
+            const TrioValue c = order_pair(*t);
+            fails += eq_i("loop copy",int(c.v[0]),4);
+            fails += eq_i("loop source",int(t.v[0]),18);
+        }
+    }
+    global_trio = x;
+    const TrioValue g = order_pair(global_trio);
+    fails += eq_i("global copy",int(g.v[0]),4);
+    fails += eq_i("global source",int(global_trio.v[0]),18);
+    fails += eq_i("snapshot",read_after_write(bank[3],&bank[3]),18);
+    fails += eq_i("write through pointer",int(bank[3].v[0]),77);
+    u8<4> small;
+    small[0] = 9;
+    u8<4>* q = &small;
+    fails += eq_i("buffer copy",change_small(*q),17);
+    fails += eq_i("buffer source",small[0],9);
+    return fails;
+}

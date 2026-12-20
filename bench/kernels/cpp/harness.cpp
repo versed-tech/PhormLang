@@ -102,6 +102,17 @@ int ptsv_solve(double*, double*, double*, int);
 int gbtrf_factor(double*, long long*, int, int, int);
 int gbsv_solve(double*, long long*, double*, int, int, int);
 int ptsv_batch_solve(double*, double*, double*, long long*, int, int);
+struct V3 { double x; double y; double z; };                              // vec3_args
+struct M9 { double m[9]; };
+struct Obj { M9 mat; V3 pos; double size[3]; };
+long long vec3_forward(const V3*, int, int);
+long long vec3_inline(const V3*, int, int);
+long long vec3_support(const Obj*, const V3*, int, int);
+extern const double gjkStP[3072];                                         // gjk_simplex
+extern const long long gjkStN[256];
+long long gjk_s1d(const double*, const long long*, int);
+long long gjk_s2d(const double*, const long long*, int);
+long long gjk_s3d(const double*, const long long*, int);
 long long exp_f64(const double*, double*, int, int);    // math_fn (the C library's exp)
 long long exp_f32(const float*, float*, int, int);
 long long log_f64(const double*, double*, int, int);    // math_fn (the C library's log)
@@ -1007,6 +1018,36 @@ static void run_band() {
     }
 }
 
+// vec3_args: harness.phorm's vec3_args_setup, the same inputs bit for bit.
+static void run_vec3_args() {
+    const int n = 1024, nobj = 256, iters = 100;
+    V3* p = (V3*)malloc(size_t(n) * sizeof(V3));
+    Obj* objs = (Obj*)malloc(size_t(nobj) * sizeof(Obj));
+    V3* dirs = (V3*)malloc(size_t(nobj) * sizeof(V3));
+    int x = 314159265;
+    for (int i = 0; i < n; ++i) {
+        p[i].x = band_value(&x); p[i].y = band_value(&x); p[i].z = band_value(&x);
+    }
+    for (int i = 0; i < nobj; ++i) {
+        for (int k = 0; k < 9; ++k) objs[i].mat.m[k] = band_value(&x);
+        objs[i].pos.x = band_value(&x); objs[i].pos.y = band_value(&x); objs[i].pos.z = band_value(&x);
+        for (int k = 0; k < 3; ++k) objs[i].size[k] = 1.0 + 0.5 * band_value(&x);
+        dirs[i].x = band_value(&x); dirs[i].y = band_value(&x); dirs[i].z = band_value(&x);
+    }
+    if (want("vec3_forward")) bench_scalar("vec3_forward", [&]{ return vec3_forward(p, n, iters); });
+    if (want("vec3_inline"))  bench_scalar("vec3_inline",  [&]{ return vec3_inline(p, n, iters); });
+    if (want("vec3_support")) bench_scalar("vec3_support", [&]{ return vec3_support(objs, dirs, nobj, iters * 4); });
+    free(p); free(objs); free(dirs);
+}
+
+// gjk_simplex: the 256 captured states live in the kernel file, the same bits on both sides.
+static void run_gjk_simplex() {
+    const int iters = 40;
+    if (want("gjk_s1d")) bench_scalar("gjk_s1d", [&]{ return gjk_s1d(gjkStP, gjkStN, iters); });
+    if (want("gjk_s2d")) bench_scalar("gjk_s2d", [&]{ return gjk_s2d(gjkStP, gjkStN, iters); });
+    if (want("gjk_s3d")) bench_scalar("gjk_s3d", [&]{ return gjk_s3d(gjkStP, gjkStN, iters); });
+}
+
 // math_fn: harness.phorm's math_fn_setup, the same inputs bit for bit.
 static void run_math_fn() {
     const int n = 4096, iters = 16;
@@ -1297,6 +1338,8 @@ int main(int argc, char** argv) {
     run_mem_loops();
     run_spmv();
     run_band();
+    run_vec3_args();
+    run_gjk_simplex();
     run_math_fn();
     run_call_shapes();
     run_int_idioms();

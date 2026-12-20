@@ -92,6 +92,7 @@ function main() -> int {
     fails += eq_i("struct struct-array field copy", a3.inner.data[0] + b3.inner.data[0] + a3.tag, 142);
 
     // --- struct with container fields ---
+    // Expected warning, these three: `+` on the two pointers `get` returns adds their values.
     NA4 c4;  set(c4.settings, "width", 800);  set(c4.settings, "height", 600);
     fails += eq_i("struct umap field", get(c4.settings, "width") + get(c4.settings, "height"), 1400);
     NA5 a5;  set(a5.settings, "x", 10);  NA5 b5 = a5;  set(b5.settings, "x", 99);
@@ -170,6 +171,7 @@ function main() -> int {
 
     // --- umap with string keys ---
     umap<string, int> m30;  set(m30, "a", 10);  set(m30, "b", 20);
+    // Expected warning: `+` on the two pointers `get` returns adds their values.
     fails += eq_i("umap with string keys", get(m30, "a") + get(m30, "b"), 30);
 
     // --- overwrite with cleanup ---

@@ -23,7 +23,8 @@ import process;
 import umap;
 import oset;
 import algorithm;
-import math;           // sqrt -- sample_sd
+import math;           // sqrt
+import stats;          // mean, sample_sd, cov_pct, trimmed_mean
 import phorm_build;    // _win, phorm_exe_of, compiler_tree: a PhormLang tree's compiler per platform
 
 // ============================================================================
@@ -782,21 +783,6 @@ export function harvest_checksums(string text) -> string[] {
 // Two-level statistics
 // ============================================================================
 
-// Trimmed mean : sort, drop one low + one high when n >= 3, average the rest.
-// Robust to single-round outliers without throwing away signal at small N.
-export function trimmed_mean(double[] vals) -> double {
-    int n = int(len(vals));
-    if (n == 0) { return 0.0; }
-    double[] sorted;
-    for vals : v { push(sorted, v); }
-    sort(sorted);
-    int lo = (n >= 3) ? 1 : 0;
-    int hi = (n >= 3) ? n - 1 : n;
-    double sum = 0.0; int cnt = 0;
-    for lo..hi : i { sum = sum + sorted[i]; ++cnt; }
-    return (cnt > 0) ? sum / double(cnt) : 0.0;
-}
-
 // The FASTEST round. `trimmed_mean` drops exactly ONE low and ONE high, so a
 // variant with several disturbed rounds still reports a contaminated mean, and
 // a high CoV then says "do not trust the mean" without saying what to trust
@@ -809,30 +795,6 @@ export function best(double[] vals) -> double {
     double m = vals[0];
     for vals : v { if (v < m) { m = v; } }
     return m;
-}
-
-export function mean_of(double[] vals) -> double {
-    if (empty(vals)) { return 0.0; }
-    double sum = 0.0;
-    for vals : v { sum += v; }
-    return sum / double(len(vals));
-}
-
-// Sample standard deviation (n - 1); 0 for fewer than two values.
-export function sample_sd(double[] vals) -> double {
-    int n = int(len(vals));
-    if (n < 2) { return 0.0; }
-    double mean = mean_of(vals);
-    double ss = 0.0;
-    for vals : v { double d = v - mean; ss += d * d; }
-    return sqrt(ss / double(n - 1));
-}
-
-// CoV % = stddev / mean * 100.
-export function cov_pct(double[] vals) -> double {
-    double mean = mean_of(vals);
-    if (mean == 0.0) { return 0.0; }
-    return sample_sd(vals) / mean * 100.0;
 }
 
 // ============================================================================
@@ -975,10 +937,10 @@ function _salted_verdict(double[] base_ms, double[] cfg_ms) -> string {
         if (base_ms[s] == 0.0) { return "n/a"; }
         push(d, (cfg_ms[s] / base_ms[s] - 1.0) * 100.0);
     }
-    double md = mean_of(d);
+    double md = mean(d);
     string pct = (md < 0.0 ? string("") : string("+")) + _pct2(md) + "%";
     if (k < 2) { return pct + " n/a(1 salt)"; }
-    double half = _t95(k - 1) * sample_sd(d) / sqrt(double(k));
+    double half = _t95(k - 1) * sample_sd(d) / sqrt(k);
     double mag = md < 0.0 ? -md : md;
     string verdict;
     if (mag <= half) { verdict = "noise"; }
@@ -1066,7 +1028,7 @@ export function render_table_vs(umap<string, double[]>* data,
             string key = tag + string("#") + c;
             if (salts > 0) {
                 double[] ms = _salt_means(data, tag, c, salts);
-                tm = mean_of(ms);
+                tm = mean(ms);
                 cv = cov_pct(ms);
             } else if (contains(data, key)) {
                 double[]* vals = get(data, key);

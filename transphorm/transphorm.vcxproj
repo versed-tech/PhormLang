@@ -398,6 +398,7 @@
     <ClCompile Include="cfg\transforms\select_setcc.cpp" />
     <ClCompile Include="cfg\transforms\switch_table.cpp" />
     <ClCompile Include="cfg\transforms\load_cse.cpp" />
+    <ClCompile Include="cfg\transforms\lea_base_fold.cpp" />
     <ClCompile Include="cfg\transforms\sra.cpp" />
     <ClCompile Include="cfg\transforms\store_to_load.cpp" />
     <ClCompile Include="cfg\transforms\narrow_iv_recurrence.cpp" />
@@ -417,6 +418,8 @@
     <ClCompile Include="cfg\transforms\fp_const_fold.cpp" />
     <ClCompile Include="cfg\transforms\fp_contract.cpp" />
     <ClCompile Include="cfg\transforms\integrated_alloc.cpp" />
+    <ClCompile Include="cfg\transforms\arg_slot_form.cpp" />
+    <ClCompile Include="cfg\transforms\invariant_arg_slots.cpp" />
     <ClCompile Include="cfg\transforms\coalesce.cpp" />
     <ClCompile Include="cfg\transforms\prune_dead_phis.cpp" />
     <ClCompile Include="cfg\transforms\phi_destruct.cpp" />
@@ -530,6 +533,7 @@
     <ClInclude Include="cfg\drop_callees.h" />
     <ClInclude Include="cfg\pipeline.h" />
     <ClInclude Include="cfg\transforms\cc_lowering.h" />
+    <ClInclude Include="cfg\transforms\stack_staged_args.h" />
     <ClInclude Include="cfg\transforms\drop_elaboration.h" />
     <ClInclude Include="cfg\transforms\ssa_construct.h" />
     <ClInclude Include="cfg\transforms\ssa_rename.h" />
@@ -551,6 +555,7 @@
     <ClInclude Include="cfg\transforms\libcall_simplify.h" />
     <ClInclude Include="cfg\transforms\loop_rotation.h" />
     <ClInclude Include="cfg\transforms\load_cse.h" />
+    <ClInclude Include="cfg\transforms\lea_base_fold.h" />
     <ClInclude Include="cfg\transforms\sra.h" />
     <ClInclude Include="cfg\transforms\store_to_load.h" />
     <ClInclude Include="cfg\transforms\narrow_iv_recurrence.h" />
@@ -574,11 +579,14 @@
     <ClInclude Include="cfg\transforms\fp_contract.h" />
     <ClInclude Include="cfg\transforms\forbid_reason.h" />
     <ClInclude Include="cfg\transforms\integrated_alloc.h" />
+    <ClInclude Include="cfg\transforms\arg_slot_form.h" />
+    <ClInclude Include="cfg\transforms\invariant_arg_slots.h" />
     <ClInclude Include="cfg\transforms\coalesce.h" />
     <ClInclude Include="cfg\transforms\prune_dead_phis.h" />
     <ClInclude Include="cfg\transforms\phi_destruct.h" />
     <ClInclude Include="cfg\transforms\ssa_pipeline.h" />
     <ClInclude Include="cfg\transforms\reduction_checks.h" />
+    <ClInclude Include="cfg\transforms\reg_budget.h" />
     <ClInclude Include="cfg\transforms\kill_unwind.h" />
     <ClInclude Include="cfg\transforms\reg_rewrite.h" />
     <ClInclude Include="cfg\transforms\spill_lower.h" />

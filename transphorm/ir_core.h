@@ -26,6 +26,7 @@
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 // Forward declarations
 struct CallableInfo;
@@ -912,6 +913,14 @@ public:
     // allocation has already sized the prologue, leaving the home below RSP,
     // where the next call clobbers it.
     std::vector<FrameSlotId> aggParamHomes;
+
+    // A SysV aggregate parameter that arrives by value on the stack is the callee's own copy
+    // (IRGen::setupParamHomes), reached through the parameter vreg holding its address; cc_lowering
+    // gives that vreg `LEA slot(StackParam, n)` only after the pipeline. Here, for the analyses:
+    // each such vreg and its slot, so an address rooted at it resolves to a frame object that no
+    // call reaches unless it escapes. Types with something to drop are not listed. Set by IRGen
+    // and neither serialized nor cloned: a body without it resolves those addresses as opaque roots.
+    std::vector<std::pair<VReg, FrameSlotId>> stackAggParams;
 
     // The ABI-visible parameter list, when it differs from `params`.
     //

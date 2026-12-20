@@ -1141,9 +1141,10 @@ export function ssteqr(Layout layout, CompZ compz, i64 n, float* d, float* e, fl
 // trailing block), and T's eigensystem by ?steqr on Q; the values scaled back.
 // What differs, and why:
 //   * The reduction runs on a full symmetric copy in the workspace, column-major: the core has
-//     no ?symv or ?syr2, so DSYTD2's x = tau A v is a ?gemv and its rank-2 update
-//     A -= v w^T + w v^T two ?ger. The copy is also what lets either layout and either `uplo`
-//     share one path: A's stored triangle is read into it, the other triangle never.
+//     no ?syr2, so DSYTD2's rank-2 update A -= v w^T + w v^T is two ?ger, which write both
+//     triangles; on the full copy x = tau A v is then a ?gemv. The copy is also what lets
+//     either layout and either `uplo` share one path: A's stored triangle is read into it, the
+//     other triangle never.
 //   * Unblocked throughout: DSYTRD's blocked panel (DLATRD) starts at n = 32 in LAPACK; a
 //     consumer that needs large n measures against it first.
 export enum Jobz { None, Vectors };

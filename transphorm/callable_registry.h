@@ -279,6 +279,11 @@ struct CallableInfo {
     // syntactic check proves always reaches one. Nothing infers it from a name.
     bool noReturn = false;
 
+    // Declared `#nodiscard`: a call whose value nothing uses is warned. An interface fact
+    // (FN_NO_DISCARD): an importer has no declaration for most of what it calls, so the
+    // mark cannot be read off one.
+    bool noDiscard = false;
+
     // The callee OWNS what it is handed: each owning argument is moved in, so a named
     // one is marked moved at the call and a temporary is retired there, not dropped.
     // Set on a coroutine function's wrapper (its environment outlives the call). An

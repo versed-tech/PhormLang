@@ -1,6 +1,7 @@
 #include <transphorm/cfg/analyses/register_pressure.h>
 
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg.h>       // widerThanXmm
 #include <inphorm/x64_regs.h>   // x64::NUM_GPRS
 
 #include <transphorm/cfg_pass_timer.h>     // CFG_PASS_TIME
@@ -139,14 +140,18 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
         std::vector<VReg> gprLive, xmmLive;   // collected only when policy.onPoint is set
         for (size_t i = 0; i <= n; ++i) {
             if (over && policy.earlyExitOverBudget) break;
-            uint32_t g = 0, x = 0, m = 0, gCallee = 0, gI = 0, gL = 0, xI = 0, xL = 0;
+            uint32_t g = 0, x = 0, m = 0, gCallee = 0, xCallee = 0, mCallee = 0;
+            uint32_t gI = 0, gL = 0, xI = 0, xL = 0;
             if (policy.onPoint) { gprLive.clear(); xmmLive.clear(); }
             seats.nextPoint();
             auto count = [&](VReg vr) {
                 if (!x64::isVirtualReg(vr) && !policy.countPhysical) return;
                 if (policy.include && !policy.include(vr)) return;
                 if (InstrAccess::isMaskVirtual(vr, fn)) {
-                    if (seats.firstOfValue(vr)) ++m;
+                    if (seats.firstOfValue(vr)) {
+                        ++m;
+                        if (policy.calleeMask && policy.calleeMask->count(vr)) ++mCallee;
+                    }
                     return;
                 }
                 const bool isX = InstrAccess::isXmmVirtual(vr, fn);
@@ -155,6 +160,7 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
                 if (x64::isVirtualReg(vr) && !seats.firstOfValue(vr)) return;
                 if (isX) {
                     ++x;
+                    if (policy.calleeXmm && policy.calleeXmm->count(vr)) ++xCallee;
                     if (split) { if (policy.defsInRegion->count(vr)) ++xL; else ++xI; }
                 } else {
                     ++g;
@@ -179,7 +185,8 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
                 if (i < n && x64::isVirtualReg(d) && rows.has()) {
                     const uint32_t gBefore = g, xBefore = x, mBefore = m;
                     const std::vector<VReg> gprBefore = gprLive, xmmBefore = xmmLive;
-                    const uint32_t gc = gCallee, gi = gI, gl = gL, xi = xI, xl = xL;
+                    const uint32_t gc = gCallee, xc = xCallee, mc = mCallee;
+                    const uint32_t gi = gI, gl = gL, xi = xI, xl = xL;
                     g = x = m = 0;
                     if (policy.onPoint) { gprLive.clear(); xmmLive.clear(); }
                     seats.nextPoint();
@@ -192,7 +199,8 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
                     if (gBefore > g) { g = gBefore; if (policy.onPoint) gprLive = gprBefore; }
                     if (xBefore > x) { x = xBefore; if (policy.onPoint) xmmLive = xmmBefore; }
                     if (mBefore > m) m = mBefore;
-                    gCallee = gc; gI = gi; gL = gl; xI = xi; xL = xl;
+                    gCallee = gc; xCallee = xc; mCallee = mc;
+                    gI = gi; gL = gl; xI = xi; xL = xl;
                 }
             // Pressure just AFTER defining at i: a def that is not already live
             // adds one register of its class (belady's refinement; the unroll walk
@@ -201,8 +209,10 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
                 (!policy.include || policy.include(d)) && seats.firstOfValue(d)) {
                 if (InstrAccess::isMaskVirtual(d, fn)) {
                     ++m;
+                    if (policy.calleeMask && policy.calleeMask->count(d)) ++mCallee;
                 } else if (InstrAccess::isXmmVirtual(d, fn)) {
                     ++x;
+                    if (policy.calleeXmm && policy.calleeXmm->count(d)) ++xCallee;
                     if (split) { if (policy.defsInRegion->count(d)) ++xL; else ++xI; }
                 } else {
                     ++g;
@@ -215,10 +225,13 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
             if (x > R.peakXmm) { R.peakXmm = x; R.invXmmAtPeak = xI; R.locXmmAtPeak = xL; }
             if (m > R.peakMask) R.peakMask = m;
             if (gCallee > R.peakGprCallee) R.peakGprCallee = gCallee;
+            if (xCallee > R.peakXmmCallee) R.peakXmmCallee = xCallee;
+            if (mCallee > R.peakMaskCallee) R.peakMaskCallee = mCallee;
 
             if (policy.onPoint) policy.onPoint(PressurePoint{B, i, g, x, gCallee, gL, xL, gprLive, xmmLive});
 
-            if (g > budget.gpr || x > budget.xmm || gCallee > budget.calleeGpr || m > budget.mask)
+            if (g > budget.gpr || x > budget.xmm || m > budget.mask || gCallee > budget.calleeGpr ||
+                xCallee > budget.calleeXmm || mCallee > budget.calleeMask)
                 over = true;
         }
     }
@@ -334,36 +347,64 @@ size_t maxColourMatching(const std::vector<ColorSet>& allowedOf, uint32_t k) {
     return seated;
 }
 
-// Does this `#asm` block pin (in | out | clobber) every allocatable caller-saved GPR? Only then
-// is a value live across it confined to callee-saved seats the way a call's is. With any
-// volatile register left free it may take that one, and BeladySpill's per-site rule (the
-// values resident across the block fit in k - |pins|) is the exact constraint.
-static bool asmPinsAllCallerSaved(const Function* fn, const Instruction& I) {
+// Does this `#asm` block pin (in | out | clobber) every allocatable caller-saved register of
+// `file`? Only then is a value live across it confined to callee-saved seats the way a call's
+// is. With any volatile register left free it may take that one, and BeladySpill's per-site
+// rule (the values resident across the block fit in k - |pins|) is the exact constraint.
+static bool asmPinsAllCallerSaved(const Function* fn, const Instruction& I, RegCls file, uint32_t k) {
     const AsmBlockPayload* plp = fn ? fn->asmPayloadOf(I) : nullptr;
     if (!plp) return true;   // no payload to read: keep the conservative (call-like) treatment
-    const AsmBlockPayload& pl = *plp;
-    const PhysRegSet pinned = pl.pinned();
-    for (int r = 0; r < 16; ++r) {
-        if (r == x64::RSP || x64::isCalleeSaved(static_cast<int8_t>(r))) continue;
-        if (!pinned.contains(physGpr(r))) return false;
+    const PhysRegSet pinned = plp->pinned();
+    switch (file) {
+        case RegCls::Gpr:
+            for (int r = 0; r < 16; ++r) {
+                if (r == x64::RSP || x64::isCalleeSaved(static_cast<int8_t>(r))) continue;
+                if (!pinned.contains(physGpr(r))) return false;
+            }
+            return true;
+        case RegCls::Vec:
+            return ((x64::vecCallerSavedColors() & ColorSet::below(k)) - x64::vecColorsOf(pinned)).empty();
+        case RegCls::Mask:
+            return (x64::kCallerSavedRegs.onlyFile(RegCls::Mask) - pinned).empty();
+        case RegCls::Invalid:
+            break;
     }
-    return true;
+    throw std::logic_error("asmPinsAllCallerSaved: a register file out of range");
 }
 
-bool isCalleeConfiningSite(const Function* fn, const Instruction& I) {
+bool isCalleeConfiningSite(const Function* fn, const Instruction& I, RegCls file, uint32_t k) {
     static const bool partialPinsFree = kAsmPartialPinsNotCallee.asBool();
     // An ASM_BLOCK constrains a value spanning it exactly the way a call does -- the pins
     // are registers it may not use -- but only one that leaves NO volatile register free
     // confines a crosser to callee-saved seats; see asmPinsAllCallerSaved. Counting every
     // asm crosser over-fills the sub-budget: stable_array's `lzcnt` (in rcx, out rax) puts 13
     // values against 8 callee seats, and the spiller evicts a shelf-table base while rdx and
-    // r8-r11 sit idle.
-    return InstrAccess::isFullClobberCall(I.op) ||
-           (I.op == Op::ASM_BLOCK && (!partialPinsFree || asmPinsAllCallerSaved(fn, I)));
+    // r8-r11 sit idle. (asm-partial-pins-not-callee off restores that for the GPRs.)
+    if (I.op == Op::ASM_BLOCK)
+        return (file == RegCls::Gpr && !partialPinsFree) || asmPinsAllCallerSaved(fn, I, file, k);
+    switch (file) {
+        case RegCls::Gpr:  return InstrAccess::isFullClobberCall(I.op);
+        case RegCls::Vec:  return InstrAccess::clobbersCallerSavedVectors(I);
+        case RegCls::Mask: return InstrAccess::clobbersMaskFile(I.op);
+        case RegCls::Invalid: break;
+    }
+    throw std::logic_error("isCalleeConfiningSite: a register file out of range");
 }
 
-void collectAcrossConstraintGprs(CFG& cfg, const Function* fn, const SsaLivenessResult* live,
-                                 const RegionalLivenessResult* regional, VRegSet& out) {
+// Whether virtual register `vr` is a value of register file `file`.
+static bool vregInFile(VReg vr, const Function* fn, RegCls file) {
+    switch (file) {
+        case RegCls::Gpr:  return InstrAccess::isGprVirtual(vr, fn);
+        case RegCls::Vec:  return InstrAccess::isXmmVirtual(vr, fn);
+        case RegCls::Mask: return InstrAccess::isMaskVirtual(vr, fn);
+        case RegCls::Invalid: break;
+    }
+    throw std::logic_error("vregInFile: a register file out of range");
+}
+
+void collectCalleeConfined(CFG& cfg, const Function* fn, const SsaLivenessResult* live,
+                           const RegionalLivenessResult* regional, RegCls file, uint32_t k,
+                           const std::function<uint32_t(const Instruction&)>& seatsAt, VRegSet& out) {
     for (auto& blk0 : cfg.blocks) {
         if (!blk0->reachable) continue;
         const auto& in0 = blk0->irBlock->instructions;
@@ -373,10 +414,11 @@ void collectAcrossConstraintGprs(CFG& cfg, const Function* fn, const SsaLiveness
             // many of them stay resident, and the colourer would find every seat it is
             // allowed already taken (nine such values live, nine seats, a tenth with nowhere
             // to go).
-            if (!isCalleeConfiningSite(fn, in0[j])) continue;
+            if (!isCalleeConfiningSite(fn, in0[j], file, k) || seatsAt(in0[j]) == 0) continue;
+            const bool abiCall = file == RegCls::Vec && InstrAccess::clobbersCallerSavedVectors(in0[j]);
             auto record = [&](VReg vr) {
-                if (!x64::isVirtualReg(vr)) return;
-                if (!InstrAccess::isGprVirtual(vr, fn)) return;  // GPR only
+                if (!x64::isVirtualReg(vr) || !vregInFile(vr, fn, file)) return;
+                if (abiCall && fn && widerThanXmm(fn->typeOf(vr).bytes)) return;
                 // Membership is UNCONDITIONAL even under per-callee clobber masks: the
                 // refinement widens the budget, it does not exempt values. See the
                 // comment at BeladySpill's ipaClobber for why exempting them regressed

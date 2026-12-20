@@ -6,6 +6,7 @@
 #include <transphorm/sysv_abi.h>   // SysV aggregate classification (no-op on Windows)
 
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgAfterAllocLocals
+#include <transphorm/cfg/transforms/stack_staged_args.h>
 
 
 bool CCLowering::run(CFG& cfg, AnalysisManager& am) {
@@ -578,6 +579,33 @@ size_t classifyCallArgs(const Instruction& call, TypeRegistry& types,
     }
     x64::abiClassifyArgs(argCls, nClassify, /*hasSret=*/false, argLoc);
     return nClassify;
+}
+
+bool callHasStackArg(const Instruction& call, TypeRegistry& types) {
+    if (!isCallOp(call.op) || call.callArgs.size() > 64 || call.callArgTypes.size() > 64) return false;
+    x64::AbiArgClass cls[64]{};
+    x64::AbiArgPlacement loc[64]{};
+    const size_t n = classifyCallArgs(call, types, cls, loc);
+    for (size_t i = 0; i < n; ++i)
+        if (loc[i].reg < 0) return true;
+    return false;
+}
+
+uint64_t stackStagedArgMask(const Instruction& call, TypeRegistry& types) {
+#ifdef _WIN32
+    (void)call; (void)types;
+    return 0;   // Win64 passes an aggregate by address: the callee reads through the pointer
+#else
+    if (!isCallOp(call.op) || call.hasFlag(FLAG_CALL_OVERFLOW_LOWERED)) return 0;
+    if (call.callArgs.empty() || call.callArgs.size() > 64 || call.callArgTypes.size() > 64) return 0;
+    x64::AbiArgClass cls[64]{};
+    x64::AbiArgPlacement loc[64]{};
+    if (classifyCallArgs(call, types, cls, loc) != call.callArgs.size()) return 0;
+    uint64_t mask = 0;
+    for (size_t i = 0; i < call.callArgs.size(); ++i)
+        if (loc[i].stackSlots > 0 && x64::isVirtualReg(call.callArgs[i])) mask |= uint64_t(1) << i;
+    return mask;
+#endif
 }
 
 // Flags the COPYs emitted since `first` as one parallel-copy group (every member, and the

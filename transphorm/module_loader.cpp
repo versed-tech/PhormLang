@@ -15,6 +15,7 @@
 #include <transphorm/compile_timing.h>       // comptime serve-bucket attribution (beRun/help/consume)
 #include <transphorm/compile_trace.h>        // compileTrace (shared PHORM_COMPILE_TRACE emitter, per-thread)
 #include <transphorm/comptime_cond.h>        // ComptimeCondEval — shared #if condition evaluator (import-gate eval)
+#include <transphorm/executable_path.h>      // executablePath: the binary a compiler-hash miss names
 #include <transphorm/ir_access.h>        // InstrAccess::firstVirtualReg (served-body post-regalloc guard)
 #include <transphorm/ir_core.h>          // actorChargeTrace: what a published body charges
 #include <transphorm/lexer.h>                // Lexer/Token for source-based import scanning
@@ -1658,6 +1659,22 @@ bool ModuleLoader::recordedDepsCurrent(const std::vector<ModuleDepHash>& recorde
             return false;
         }
     }
+    // CODE THE IMAGE'S COMPTIME RAN: its output follows those bodies, which no interface hash
+    // covers, so their SOURCE gates it -- an import's, or a module reached only through one (every
+    // such module is in the import closure, so published by now).
+    for (const ModuleDepHash& dh : recorded) {
+        if (!dh.ranAtComptime) continue;
+        uint64_t curSrc = 0, curIface = 0, curFacts = 0;
+        if (!getPublishedDepHashes(dh.name, curSrc, curIface, curFacts)) {
+            if (why) *why = std::string("module '") + dh.name.c_str() + "' (its code ran at comptime) not published";
+            return false;
+        }
+        if (curSrc != dh.hash) {
+            if (why) *why = std::string("module '") + dh.name.c_str() + "' ran at comptime and its source "
+                + std::to_string(curSrc) + " != recorded " + std::to_string(dh.hash);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1720,8 +1737,8 @@ bool ModuleLoader::isPmodFreshAgainst(const std::filesystem::path& pmodPath,
     uint64_t pmodCompilerHash = 0, recorded = 0;
     ModuleReader::readCompilerAndSourceHash(pmodPath, pmodCompilerHash, recorded);   // 0s: unreadable
     if (pmodCompilerHash != getCompilerHash())
-        return stale("compiler hash " + std::to_string(pmodCompilerHash) + " != "
-                     + std::to_string(getCompilerHash()));
+        return stale("compiler hash " + std::to_string(pmodCompilerHash) + " of " + pmodPath.string() + " != "
+                     + std::to_string(getCompilerHash()) + " of " + executablePath().string());
     // Source hash: the source has not changed since the pmod was written. Open in TEXT mode (no
     // std::ios::binary) to match compileModuleFrontEnd's read EXACTLY -- on Windows text mode strips \r,
     // so hashing binary bytes here would never match the stored (text-mode) hash and every pmod would

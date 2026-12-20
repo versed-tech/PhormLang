@@ -84,5 +84,4 @@ function main(int argc, char** argv) -> int {
         return 2;
     }
     panic("deliberate: main panics with work still running");
-    return 0;
 }

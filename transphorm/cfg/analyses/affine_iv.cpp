@@ -52,10 +52,12 @@ Op latchContinueJcc(const BasicBlock* latch, const BasicBlock* header) {
     return OpRegistry::NOP;
 }
 
-const Instruction* latchIvCompare(const BasicBlock* latch, VReg ivStepped) {
+const Instruction* latchIvCompare(LoopInfo* L, const BasicBlock* latch, VReg ivStepped) {
+    const VReg root = resolveCopy(L, ivStepped);
     const Instruction* found = nullptr;
     for (const Instruction& in : latch->instructions) {
-        if ((in.op != Op::CMP_RR && in.op != Op::CMP_RI) || in.rs1 != ivStepped) continue;
+        if (in.op != Op::CMP_RR && in.op != Op::CMP_RI) continue;
+        if (in.rs1 != ivStepped && resolveCopy(L, in.rs1) != root) continue;
         if (found) return nullptr;
         found = &in;
     }

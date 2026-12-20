@@ -202,10 +202,7 @@ EncDesc::EncKind enc_kind_for_fasm(InstrDesc::FasmKind fasm_kind) {
     case InstrDesc::FasmKind::AVX_GPR_FROM_XMM_RI:
     case InstrDesc::FasmKind::AVX_INSERT_RM_MEM_I:
     case InstrDesc::FasmKind::AVX_SHIFT_IMM_RRI:
-    case InstrDesc::FasmKind::EVEX_EXTRACT_256_RRI:
-    case InstrDesc::FasmKind::EVEX_INSERT_256_RRI:
-    case InstrDesc::FasmKind::EVEX_SHIFT_IMM_RRI:
-    case InstrDesc::FasmKind::EVEX_3OP_RR:
+    PHORM_CASES_EVEX_ONLY_FASM_KINDS:
     case InstrDesc::FasmKind::KMASK_FROM_GPR:
     case InstrDesc::FasmKind::GPR_FROM_KMASK:
     case InstrDesc::FasmKind::KMASK_RR:
@@ -214,11 +211,6 @@ EncDesc::EncKind enc_kind_for_fasm(InstrDesc::FasmKind fasm_kind) {
     case InstrDesc::FasmKind::KMASK_3OP:
     case InstrDesc::FasmKind::KMASK_RRI:
     case InstrDesc::FasmKind::KMASK_TEST_RR:
-    case InstrDesc::FasmKind::EVEX_CMP_K_RRI:
-    case InstrDesc::FasmKind::EVEX_CMP_K_RMI:
-    case InstrDesc::FasmKind::EVEX_GATHER:
-    case InstrDesc::FasmKind::EVEX_GATHER_HALF_INDEX:
-    case InstrDesc::FasmKind::EVEX_VEC_FROM_K:
         kind = EncDesc::EncKind::SINGLE;
         break;
     case InstrDesc::FasmKind::RR_BY_SIZE:

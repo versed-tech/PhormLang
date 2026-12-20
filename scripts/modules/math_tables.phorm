@@ -123,7 +123,6 @@ export function log_select_invc(double a0, bool single, i64 t) -> double {
         if (__fabs(to_double(v - h)) * tol <= rep_ulp(h, single)) { return a; }
     }
     panic(`log_select_invc: no invc within 2^-{t} ulp near {a0}`);
-    return a0;
 }
 
 // ---- log: x = 2^k z, z in [OFF, 2 OFF); log x = k ln 2 - log(invc) + log1p(z invc - 1) ----

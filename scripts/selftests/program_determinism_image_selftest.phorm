@@ -51,7 +51,7 @@ function same_cold_warm_image(string what, string src, string dir) -> int {
     #if (PLATFORM == "Windows")
     const string obj = ".obj";
     #else
-    const string obj = string(".o");
+    const string obj = ".o";
     #endif
     fails += ok(`{what}: the objects are the same bytes`,
                 same_bytes(join(dir, string("cold") + obj), join(dir, string("warm") + obj)));
@@ -85,7 +85,7 @@ function same_library_image(string what) -> int {
     #if (PLATFORM == "Windows")
     const string archive = join(dir, "pdlib.lib");
     #else
-    const string archive = join(dir, string("libpdlib.a"));
+    const string archive = join(dir, "libpdlib.a");
     #endif
     PhormRun built = run_phorm([string("-O2"), string("--aot-static"), lib, string("-o"), archive]);
     fails += ok(`{what}: the library builds`, built.ran && built.exitCode == 0);
