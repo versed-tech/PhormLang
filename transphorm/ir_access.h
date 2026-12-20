@@ -644,6 +644,21 @@ struct InstrAccess {
             b   = r.base;
             idx = r.index;
         }
+        return traceAddrOriginFrom(a, b, idx, findDef);
+    }
+
+    // The same origin for an address a register holds: a block op's (MEM_ZERO / MEM_FILL /
+    // MEM_COPY), which names its memory by rs1 (and MEM_COPY's source by rs2), not by a memory
+    // operand. `size` is 0: a block's extent does not fit the field, and its caller has it.
+    template <class FindDef>
+    static AddrOrigin traceRegAddrOrigin(VReg reg, FindDef&& findDef) {
+        return traceAddrOriginFrom(AddrOrigin{}, reg, NO_REG, findDef);
+    }
+
+    // traceAddrOrigin's walk from the decoded operand: `a` holds the operand's own scale, offset
+    // (and slot, for a slot-form operand), `b` and `idx` its base and index registers.
+    template <class FindDef>
+    static AddrOrigin traceAddrOriginFrom(AddrOrigin a, VReg b, VReg idx, FindDef&& findDef) {
         // The BASE through addrStep. A constant off it belongs in the byte offset (two
         // inlined `len`s each compute `p - 8`); a base that IS a stack object's address
         // names that object (two `lea v, [slot]` of one struct, left apart by CSE); a

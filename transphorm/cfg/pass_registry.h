@@ -128,6 +128,8 @@ enum class PassLevel : uint8_t {
     X(SsaFoldAddrModes,     "Ssa::FoldAddrModes",    SsaOpt,      false, Instrs, O1)               \
     X(SsaFpZeroIdiom,       "Ssa::FpZeroIdiom",      SsaOpt,      false, Instrs, O1)               \
     X(SsaFpPoolLoads,       "Ssa::FpPoolLoads",      SsaOpt,      false, Instrs, O1)               \
+    /* The branches on two constants (unrolled loops' guards), so late SRA sees no dead path. */   \
+    X(SsaPreSraConstProp,   "Ssa::PreSraConstProp",  SsaOpt,      true , Instrs, ByConfig)         \
     /* SRA again once full unrolling has made a local buffer's indices constants.     */          \
     X(SsaLateSra,           "Ssa::LateSra",          SsaOpt,      true , Instrs, ByConfig)         \
     X(SsaHoistIndexAddend,  "Ssa::HoistIndexAddend", SsaOpt,      false, Instrs, O2)               \
@@ -140,6 +142,8 @@ enum class PassLevel : uint8_t {
     X(SsaLoopGuardElim,     "Ssa::LoopGuardElim",    SsaOpt,      false, Cfg   , O2)               \
     X(SsaJumpThread,        "Ssa::JumpThread",       SsaOpt,      false, Cfg   , O2)               \
     X(SsaLowerVecMulQ,      "Ssa::LowerVecMulQ",     SsaOpt,      false, Instrs, ByConfig)         \
+    /* DSE once full unrolling has written a zeroed buffer's every lane, before SLP.  */          \
+    X(SsaPreSlpDSE,         "Ssa::PreSlpDSE",        SsaOpt,      true , Instrs, ByConfig)         \
     X(SsaSlpVectorize,      "Ssa::SlpVectorize",     SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaPostSlpUnroll,     "Ssa::PostSlpUnroll",    SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaLoopStrengthReduce,"Ssa::LoopStrengthReduce",SsaOpt,     false, Instrs, O2)               \

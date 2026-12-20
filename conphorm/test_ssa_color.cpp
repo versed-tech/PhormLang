@@ -26,6 +26,7 @@
 #include <transphorm/cfg/transforms/integrated_alloc.h>
 
 #include <conphorm/catch.hpp>
+#include <conphorm/fp_sum_sources.h>
 #include <conphorm/tools.h>
 
 // The virtual register a graph node bit names.
@@ -364,4 +365,23 @@ TEST_CASE("Colour: a value wider than an xmm takes no callee-saved seat across a
     )", g_testOptLevel);
     REQUIRE(result.has_value());
     CHECK(result.value() == 0);
+}
+
+// A low-bank exchange's chain may reach a value held below 16 that cannot take the other colour;
+// it steps out to a third seat free over its range instead of refusing the exchange. At v4/512
+// onest's loop-invariant broadcasts fill 0..13 and 16..31 but xmm17, the accumulator's; where a
+// held reload of buf needs a low seat each broadcast's c / c17 chain reaches a two-instruction
+// held reload in the preheader, barred from c17 while c1 stands free along it. Without the step
+// the colouring failed twice and took a spill round. The shape is the v4/512 leg's: at v4/256
+// and v3 onest colours first time either way. Compiled only; the program is the in-order FP
+// sum tests', whose bits those tests check.
+TEST_CASE("Colour: a low-bank exchange seats a chain member barred from the other colour in a third",
+          "[cfg][regalloc][loopvec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the vector loop and buf's promotion are -O2's
+    Runtime rt;
+    IR* ir = generateTestIR(rt, kVecOrderedSrc);
+    runTestPipeline(rt, ir);
+    const Function* fn = findFunctionByName(ir, "onest");
+    REQUIRE(fn != nullptr);
+    CHECK(fn->colourRetries == 0);
 }

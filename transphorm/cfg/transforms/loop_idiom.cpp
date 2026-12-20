@@ -108,7 +108,11 @@ const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpan
                 storeBlock = b;
                 continue;
             }
-            if (InstrAccess::hasSideEffects(in.op)) return "an instruction with a side effect";
+            if (InstrAccess::hasSideEffects(in.op)) {
+                CFG_DEBUG_PRINT("LoopIdiom", "  fill: `%s` has an effect (a fill stores through MOV_MR / MOV_MI)\n",
+                                renderInstr(in).c_str());
+                return "an instruction with a side effect";
+            }
             if (accessesMemory(in.op) || isAggregateMemOp(in.op))
                 return "another memory access";
         }

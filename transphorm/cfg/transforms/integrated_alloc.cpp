@@ -1658,7 +1658,8 @@ int DomWalkColorRun::relaxedCrosserFallback() {
 // u must be free over n's whole live range (colours are a value's for its whole life), or every
 // value holding u that n meets must be able to take c over ITS whole range and not be live here
 // (they share u, so they never meet one another): then n and they exchange, a two-colour Kempe
-// interchange. The colour c, or -1 when no exchange exists. Which values reach a region
+// interchange, from which a member barred from the other colour may step out to a third seat
+// free over its range. The colour c, or -1 when no exchange exists. Which values reach a region
 // needing the low bank is not known where they are coloured: onest at v4 met its loop's held
 // def with sixteen loop-invariant broadcasts in 0..15 and xmm18 free -- left by a preheader
 // zero that took it first-free (it was live beside fourteen held scalars) and died at the loop
@@ -1709,6 +1710,11 @@ int DomWalkColorRun::exchangeForLowBank(const Instruction& instr) {
         const int cw = cs.colorOf(w);
         if (cw >= 0 && static_cast<uint32_t>(cw) < k) byColour[static_cast<size_t>(cw)].push_back(w);
     }
+    // Plain interchanges first, over every n and u; step-outs only when none exists. A step-out
+    // takes a third seat a later def may need: options at v4/256 (2026-12-20), tried pair by
+    // pair, moved two held reloads into c15 for v4879, where a plain interchange further along
+    // the list existed, and v4902 then found its only exchange blocked by them in c15.
+    for (const bool stepOut : {false, true})
     for (VReg n : live) {
         const int c = cs.colorOf(n);
         if (c < 0 || upper.contains(c) || forbidden.contains(c)) continue;
@@ -1725,17 +1731,78 @@ int DomWalkColorRun::exchangeForLowBank(const Instruction& instr) {
             // A copy of a member's own value sharing its colour where they overlap moves with it:
             // the spiller counted the two as one seat there (takeLiveValueColour), and left
             // behind it would hold a second register.
+            // A member barred from the other colour may instead leave the chain for a third seat
+            // free over its whole range, with the copies of its value sharing its seat; it then
+            // meets no member, so the interchange stays a colouring. onest at v4 (2026-12-20):
+            // each broadcast's chain reached a held reload in c0, two instructions long, barred
+            // from c17 while most of 0..15 stood empty along it. LLVM's evicted interval likewise
+            // takes any free register of its class (RAGreedy tryEvict, tryLastChanceRecoloring).
             VRegList chain{n};
+            std::vector<std::pair<VReg, int>> escaped;
             VReg blocker{};
             const char* refused = nullptr;
             auto inChain = [&](VReg w) { return std::find(chain.begin(), chain.end(), w) != chain.end(); };
+            auto escapedTo = [&](VReg w) {
+                for (const auto& e : escaped)
+                    if (e.first == w) return e.second;
+                return -1;
+            };
+            // The seat a and its seat-sharing copies may all take, or -1.
+            auto escapeSeat = [&](VReg a, int from, VRegList& group) -> int {
+                group = {a};
+                for (VReg w : byColour[static_cast<size_t>(from)])
+                    if (w != a && values.sameValue(a, w) && interference->interferes(a, w)) {
+                        if (inChain(w)) return -1;
+                        group.push_back(w);
+                    }
+                for (VReg g : group)
+                    if (cs.mustBeCallee(g) || fixedSeat.count(g)) return -1;
+                auto fits = [&](int t) {
+                    if (t == c || t == uc || !palette.contains(t)) return false;
+                    for (VReg g : group) {
+                        if (cs.forbidOf(g).contains(t)) return false;
+                        for (VReg w : byColour[static_cast<size_t>(t)])
+                            if (!inChain(w) && interference->interferes(g, w)) return false;
+                        for (const auto& e : escaped)
+                            if (e.second == t && interference->interferes(g, e.first)) return false;
+                        bool partnerHolds = false;
+                        interference->forEachForcedPartner(g, [&](VReg w) {
+                            if (cs.colorOf(w) == t || escapedTo(w) == t) partnerHolds = true;
+                        });
+                        if (partnerHolds) return false;
+                    }
+                    return true;
+                };
+                const int pref = cs.preferredColorOf(a);
+                if (pref >= 0 && static_cast<uint32_t>(pref) < k && fits(pref)) return pref;
+                for (uint32_t t = 0; t < k; ++t)
+                    if (fits(static_cast<int>(t))) return static_cast<int>(t);
+                return -1;
+            };
             for (size_t q = 0; q < chain.size() && !refused; ++q) {
                 const VReg a = chain[q];
+                if (escapedTo(a) >= 0) continue;
                 const int from = cs.colorOf(a);
                 const int to = from == c ? uc : c;
                 blocker = a;
                 if (isConstrained(a) && from == uc) refused = "a member holding u is live here";
-                else if (cs.forbidOf(a).contains(to)) refused = "a chain member may not take the other colour";
+                else if (cs.forbidOf(a).contains(to) && !stepOut) refused = "a chain member may not take the other colour";
+                else if (cs.forbidOf(a).contains(to)) {
+                    VRegList group;
+                    const int t = escapeSeat(a, from, group);
+                    if (t < 0) {
+                        refused = "a chain member may not take the other colour, nor a seat free over its range";
+                        break;
+                    }
+                    CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d may not take c%d, takes c%d "
+                                    "(free over its range, %zu value(s))\n",
+                                    static_cast<int>(def.num()), static_cast<int>(a.num()), from, to, t, group.size());
+                    for (VReg g : group) {
+                        escaped.emplace_back(g, t);
+                        if (!inChain(g)) chain.push_back(g);
+                    }
+                    continue;
+                }
                 else if (cs.mustBeCallee(a)) refused = "a chain member must be callee-saved";
                 else if (fixedSeat.count(a)) refused = "a chain member may not be re-seated (a parameter)";
                 if (refused) break;
@@ -1759,14 +1826,21 @@ int DomWalkColorRun::exchangeForLowBank(const Instruction& instr) {
                         break;
                     }
             if (refused) {
-                CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d -> c%d refused: %s (v%d)\n",
-                                static_cast<int>(def.num()), static_cast<int>(n.num()), c, uc, refused,
-                                static_cast<int>(blocker.num()));
+                CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d%s: v%d c%d -> c%d refused: %s (v%d)\n",
+                                static_cast<int>(def.num()), stepOut ? " (step-outs)" : "",
+                                static_cast<int>(n.num()), c, uc, refused, static_cast<int>(blocker.num()));
                 continue;
             }
             CFG_DEBUG_PRINT("IntegratedAlloc", "  low-bank exchange for v%d: v%d c%d -> c%d, a chain of %zu exchanging c%d and c%d\n",
                             static_cast<int>(def.num()), static_cast<int>(n.num()), c, uc, chain.size(), c, uc);
-            for (VReg a : chain) cs.colors[a.num()] = cs.colorOf(a) == c ? uc : c;
+            for (VReg a : chain) {
+                const int t = escapedTo(a);
+                cs.colors[a.num()] = t >= 0 ? t : cs.colorOf(a) == c ? uc : c;
+                if (t >= 0) {
+                    takenColors.add(t);
+                    if (static_cast<uint32_t>(t) + 1 > cs.numColors) cs.numColors = static_cast<uint32_t>(t) + 1;
+                }
+            }
             takenColors.add(uc);
             if (static_cast<uint32_t>(uc) + 1 > cs.numColors) cs.numColors = static_cast<uint32_t>(uc) + 1;
             return c;

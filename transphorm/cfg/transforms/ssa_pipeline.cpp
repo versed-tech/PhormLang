@@ -10883,7 +10883,17 @@ void SsaPipeline::foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool didF
     // indexed access at SSA entry, and only the fold above gives each copy its constant
     // offset. Before load-op fusion, which would make those loads memory operands SRA
     // declines. SLP then finds the buffer's lanes as plain values (vector accumulators).
+    // The branches on two constants first: a fully unrolled loop's entry guard (`cmp 0, 16`)
+    // still has its zero-trip edge here, which the guard fold after the loop passes would
+    // remove, and SRA's must-defined analysis takes that edge as a path that skips the loop.
+    // A `= noinit` buffer the loop fills then reads as possibly uninitialised and stays in
+    // memory (a zeroed one does not: its MEM_ZERO defines every path). Nothing between here
+    // and that fold reads a loop's guard.
     static const bool sraLate = kSraLate.asBool();
+    static const bool foldConstGuards = kFoldConstGuards.asBool();
+    if (sraLate && didFullUnroll && runLoadCSE_ && foldConstGuards)
+        runSsaPass(PassId::SsaPreSraConstProp, cfg, am,
+                   [&]() -> bool { return constPropAndFoldBranches(cfg, am); });
     if (sraLate && didFullUnroll && runLoadCSE_)
         runSsaPass(PassId::SsaLateSra, cfg, am, [&]() -> bool {
             return am.runTransform<ScalarReplacement>(cfg);
@@ -11308,6 +11318,13 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
             ifConvertToFixpoint(cfg, am, IfConvSlot::Late, true, changed);
             return changed;
         });
+    // Dead stores out of SLP's way, as LLVM runs DSEPass after its full unroll and SROA and
+    // before SLPVectorizerPass. Every local starts zeroed, so a buffer whose lanes the unrolled
+    // code then writes carries a MEM_ZERO those writes made dead; SLP may not move a load
+    // across it, and the late DSE that removes it runs after SLP.
+    if (slp && runDSE_ && didFullUnroll)
+        runSsaPass(PassId::SsaPreSlpDSE, cfg, am,
+                   [&]() -> bool { return am.runTransform<DeadStoreElimination>(cfg); });
     std::unordered_set<const BasicBlock*> slpLoops;
     if (slp)
         runSsaPass(PassId::SsaSlpVectorize, cfg, am, [&]() -> bool { return runSlpVectorizer(cfg, am, slpLoops) != 0; });

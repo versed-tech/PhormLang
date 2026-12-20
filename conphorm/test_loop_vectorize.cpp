@@ -25,6 +25,7 @@
 #include <transphorm/cfg/verify.h>   // phorm_verify::begin / results
 
 #include <conphorm/catch.hpp>
+#include <conphorm/fp_sum_sources.h>
 #include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
@@ -5265,106 +5266,7 @@ TEST_CASE("LoopVec: descending loops widen at 512 bits", "[vec][loopvec][zmm]") 
     }
 }
 
-// FP sums without fp-reassociate widen IN ORDER (gcc's fold-left): the lanes compute each
-// iteration's addends, and the vector loop applies them to one scalar lane by lane. Inputs
-// of mixed magnitude make the order observable, so each total must equal, bit for bit, the
-// scalar loop's -- the reference calls a function per step and stays scalar. A sum, a chain
-// of steps (`s + a - b`), the sum on the right, a descending loop (lane 0 its window's last
-// iteration), f32, a sum written back every iteration, and nested_fp's loop: no stream, its
-// lanes `double(k)`, made innermost by full unrolling (the late vectorizer).
-static const char* kVecOrderedSrc = R"(
-    import std;
-    #noinline function osum(double* a, int n) -> double {
-        double s = 0.25;
-        for 0..n : i { s = s + a[i]; }
-        return s;
-    }
-    #noinline function ochain(double* a, double* b, int n) -> double {
-        double s = 0.0;
-        for 0..n : i { s = s + a[i] - b[i]; }
-        return s;
-    }
-    #noinline function orev(double* a, int n) -> double {
-        double s = 1.0;
-        for 0..n : i { s = a[i] + s; }
-        return s;
-    }
-    #noinline function odown(double* a, int n) -> double {
-        double s = 0.0;
-        int k = n;
-        while (k > 0) { s = s + a[k - 1]; --k; }
-        return s;
-    }
-    #noinline function ofsum(float* a, int n) -> float {
-        float s = float(0.5);
-        for 0..n : i { s = s + a[i]; }
-        return s;
-    }
-    #noinline function owb(double* a, double* out, int n) -> void {
-        out[0] = 0.0;
-        for 0..n : i { out[0] = out[0] + a[i]; }
-    }
-    #noinline function onest(int iters) -> double {
-        double<64> buf = noinit;
-        for 0..64 : t { buf[int(t)] = double(int(t)) * 1.5e15 + double(iters & 1); }
-        double acc = 0.0;
-        int k = 0;
-        while (k < iters) {
-            double s = 0.0;
-            for 0..8 : i { for 0..8 : j { s = s + buf[int(i) * 8 + int(j)] + double(k); } }
-            acc += s;
-            ++k;
-        }
-        return acc;
-    }
-    #noinline function add(double x, double y) -> double { return x + y; }
-    #noinline function sub(double x, double y) -> double { return x - y; }
-    #noinline function addf(float x, float y) -> float { return x + y; }
-    function main() -> int {
-        double* a = alloc(8 * 64); double* b = alloc(8 * 64); double* o = alloc(8 * 4);
-        float* f = alloc(4 * 64);
-        for 0..64 : i {
-            int v = (int(i) * 7919) % 401 - 200;
-            a[i] = double(v) * (i % 5 == 0 ? 1.0e15 : 0.3);
-            b[i] = double(v) * (i % 3 == 0 ? 0.7 : 1.0e14);
-            f[i] = float(v) * (i % 4 == 0 ? float(1.0e7) : float(0.3));
-        }
-        int bad = 0;
-        for 0..41 : n {
-            double e = 0.25;
-            for 0..n : i { e = add(e, a[i]); }
-            if (osum(a, int(n)) != e) { bad += 1; }
-            e = 0.0;
-            for 0..n : i { e = sub(add(e, a[i]), b[i]); }
-            if (ochain(a, b, int(n)) != e) { bad += 1; }
-            e = 1.0;
-            for 0..n : i { e = add(a[i], e); }
-            if (orev(a, int(n)) != e) { bad += 1; }
-            e = 0.0;
-            for 0..n : i { e = add(e, a[n - 1 - i]); }
-            if (odown(a, int(n)) != e) { bad += 1; }
-            float g = float(0.5);
-            for 0..n : i { g = addf(g, f[i]); }
-            if (ofsum(f, int(n)) != g) { bad += 1; }
-            e = 0.0;
-            for 0..n : i { e = add(e, a[i]); }
-            owb(a, o, int(n));
-            if (o[0] != e) { bad += 1; }
-            double acc = 0.0;
-            for 0..n : k {
-                double s = 0.0;
-                for 0..64 : t {
-                    s = add(add(s, double(int(t)) * 1.5e15 + double(int(n) & 1)), double(int(k)));
-                }
-                acc = add(acc, s);
-            }
-            if (onest(int(n)) != acc) { bad += 1; }
-        }
-        free(a); free(b); free(o); free(f);
-        return bad;
-    }
-)";
-
+// The program (kVecOrderedSrc) is in fp_sum_sources.h.
 TEST_CASE("LoopVec: FP sums widen in order and keep every bit", "[vec][loopvec]") {
     checkLoopVecVerdicts(kVecOrderedSrc, {"osum@", "ochain@", "orev@", "odown@", "ofsum@", "owb@", "onest@"}, {});
 }
@@ -6931,9 +6833,9 @@ static const std::string kSlpFns = blockMm4Fn("mm", "", "i64(4)") + R"(
 // trees it kept. `flatMap` "0" keeps the loop vectorizer's flat maps (which take whole-struct
 // loops first) out of the way, so what is counted is SLP's; slp-unroll stays off, which would
 // count each tree once a copy.
-static int slpVectorStores(const char* fn, const char* flatMap) {
+static int slpVectorStoresIn(const std::string& src, const char* fn, const char* flatMap) {
     Runtime rt;
-    auto cfg = buildCFGForFunction(rt, kSlpFns.c_str(), fn);
+    auto cfg = buildCFGForFunction(rt, src.c_str(), fn);
     if (!cfg || !cfg->function) return -1;
     {
         const FlagOverride map("loop-vectorize-flat-map", flatMap);
@@ -6946,6 +6848,8 @@ static int slpVectorStores(const char* fn, const char* flatMap) {
             if (in.op == Op::VMOVUPD_MR || in.op == Op::VMOVUPS_MR || in.op == Op::VMOVDQU_MR) ++n;
     return n;
 }
+
+static int slpVectorStores(const char* fn, const char* flatMap) { return slpVectorStoresIn(kSlpFns, fn, flatMap); }
 
 TEST_CASE("SLP: a block's lane-alike stores become one vector computation", "[vec][loopvec][slp]") {
     if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
@@ -7217,6 +7121,268 @@ TEST_CASE("SLP: a struct copy after a vector tree", "[vec][loopvec][slp]") {
     auto r = rt.run(Strng(src), g_testOptLevel);
     REQUIRE(r.has_value());
     CHECK(*r == 0);
+}
+
+// Local buffers declared without an initializer start zeroed. Once full unrolling writes every
+// lane, the zeroing is dead, and it must be gone before SLP: SLP may not move a load across it
+// (`rr`'s fill sits between the loads of `ra`, `rb` and the stores to `r`). mulz16's buffers are
+// 128 bytes, past DSE's 64-byte cover bitmap; mulpart writes three lanes, so its fourth must
+// still read zero.
+static const std::string kSlpZeroFns = R"(
+    #noinline function mulz4(const double* a, const double* b, double* r) {
+        double<4> ra;
+        double<4> rb;
+        for 0..4 : k { ra[k] = a[k]; }
+        for 0..4 : k { rb[k] = b[k]; }
+        double<4> rr;
+        for 0..4 : k { rr[k] = ra[k] * rb[k]; }
+        for 0..4 : k { r[k] = rr[k]; }
+    }
+    #noinline function mulz16(const double* a, const double* b, double* r) {
+        double<16> ra;
+        double<16> rb;
+        for 0..16 : k { ra[k] = a[k]; }
+        for 0..16 : k { rb[k] = b[k]; }
+        double<16> rr;
+        for 0..16 : k { rr[k] = ra[k] * rb[k]; }
+        for 0..16 : k { r[k] = rr[k]; }
+    }
+    #noinline function mulpart(const double* a, const double* b, double* r) {
+        double<4> rr;
+        for 0..3 : k { rr[k] = a[k] * b[k]; }
+        for 0..4 : k { r[k] = rr[k]; }
+    }
+)";
+
+TEST_CASE("SLP: a zeroed local buffer whose lanes are all written does not stop a tree", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256) {   // double<4> is one ymm
+        CHECK(slpVectorStoresIn(kSlpZeroFns, "mulz4", "0") >= 1);
+        CHECK(slpVectorStoresIn(kSlpZeroFns, "mulz16", "0") == 16 / (targetIsa().vectorBits / 64));
+    }
+    const std::string src = std::string("import std;\n") + kSlpZeroFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            mulz4(a, b, r);
+            for 0..4 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            mulz16(a, b, r);
+            for 0..16 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            for 0..16 : k { r[k] = -1.0; }
+            mulpart(a, b, r);
+            for 0..3 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            if (r[3] != 0.0) { bad += 1; }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+// A `= noinit` buffer a fully unrolled loop fills is promoted like a zeroed one. The loop's
+// entry guard (`cmp 0, 16`) kept its zero-trip edge until after late SRA, whose must-defined
+// analysis took it as a path skipping the fill, so ra stayed in memory: a copies into a stack
+// buffer and back. Only the stores to r may be left.
+static const std::string kSraNoinitFns = R"(
+    #noinline function mul16n(const double* a, const double* b, double* r) {
+        double<16> ra = noinit;
+        double<16> rb = noinit;
+        for 0..16 : k { ra[k] = a[k]; }
+        for 0..16 : k { rb[k] = b[k]; }
+        double<16> rr = noinit;
+        for 0..16 : k { rr[k] = ra[k] * rb[k]; }
+        for 0..16 : k { r[k] = rr[k]; }
+    }
+)";
+
+TEST_CASE("SRA: a noinit buffer a fully unrolled loop fills is promoted", "[vec][slp][sra]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256)
+        CHECK(slpVectorStoresIn(kSraNoinitFns, "mul16n", "0") == 16 / (targetIsa().vectorBits / 64));
+    const std::string src = std::string("import std;\n") + kSraNoinitFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            mul16n(a, b, r);
+            for 0..16 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+// A straight-line tree's loads run where their lanes were, not at its store. mul8p loads every
+// lane before storing any: the second tree's loads would otherwise cross the first tree's store
+// to another base and wait for a check straight-line code never takes. addin's own stores sit
+// between the loads of p's lanes (they go, so the vector load reads p as the scalars did);
+// aliasmid stores through r between a's lanes, called with r == a, so its tree must not widen
+// a's loads past that store.
+static const std::string kSlpInPlaceFns = R"(
+    #noinline function mul8p(const double* a, const double* b, double* r) {
+        const double a0 = a[0]; const double a1 = a[1]; const double a2 = a[2]; const double a3 = a[3];
+        const double a4 = a[4]; const double a5 = a[5]; const double a6 = a[6]; const double a7 = a[7];
+        const double b0 = b[0]; const double b1 = b[1]; const double b2 = b[2]; const double b3 = b[3];
+        const double b4 = b[4]; const double b5 = b[5]; const double b6 = b[6]; const double b7 = b[7];
+        r[0] = a0 * b0; r[1] = a1 * b1; r[2] = a2 * b2; r[3] = a3 * b3;
+        r[4] = a4 * b4; r[5] = a5 * b5; r[6] = a6 * b6; r[7] = a7 * b7;
+    }
+    #noinline function addin(double* p, const double* q) {
+        for 0..4 : k { p[k] = p[k] + q[k]; }
+    }
+    #noinline function aliasmid(const double* a, double* r) {
+        const double x0 = a[0];
+        const double x1 = a[1];
+        r[0] = 5.0;
+        const double x2 = a[2];
+        const double x3 = a[3];
+        r[4] = x0 * 2.0;
+        r[5] = x1 * 2.0;
+        r[6] = x2 * 2.0;
+        r[7] = x3 * 2.0;
+    }
+)";
+
+TEST_CASE("SLP: a tree's loads run where their lanes were", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256)
+        CHECK(slpVectorStoresIn(kSlpInPlaceFns, "mul8p", "0") == 8 / (targetIsa().vectorBits / 64));
+    const std::string src = std::string("import std;\n") + kSlpInPlaceFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            mul8p(a, b, r);
+            for 0..8 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            if (r[8] != -1.0) { bad += 1; }
+            addin(r, a);
+            for 0..4 : k { if (r[k] != a[k] * b[k] + a[k]) { bad += 1; } }
+            aliasmid(a, a);
+            if (a[0] != 5.0 || a[1] != 2.0 || a[2] != 3.0 || a[3] != 4.0) { bad += 1; }
+            if (a[4] != 2.0 || a[5] != 4.0 || a[6] != 6.0 || a[7] != 8.0) { bad += 1; }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+// A block op (MEM_ZERO / MEM_COPY / MEM_FILL) between an access a tree moves and where the tree
+// runs. Each local stays in memory by a read at a runtime index, so neither SRA nor DSE removes
+// it. Apart, the tree widens across the op: mullive's zeroing of `z`, a slot no pointer reaches.
+// Meeting, the order stays: recopy copies into the struct whose lanes the tree loads, copysrc
+// copies to a pointer the tree's loads may share, copyout copies out of the struct whose lanes it
+// stores, and twice loads one stream on both sides of a copy into it (SLP's vector-load CSE must
+// not merge them). fillok and fillmid fill a buffer between a tree's lanes; the fill idiom's
+// MEM_FILL lands in the loop's preheader, a block apart from both trees, so they check results.
+static const std::string kSlpBlockOpFns = R"(
+    struct SQd { double<4> v; }
+    #noinline function mullive(const double* a, const double* b, double* r, i64 i) -> double {
+        double<4> ra = noinit;
+        double<4> rb = noinit;
+        for 0..4 : k { ra[k] = a[k]; }
+        for 0..4 : k { rb[k] = b[k]; }
+        double<8> z;
+        z[1] = ra[1];
+        for 0..4 : k { r[k] = ra[k] * rb[k]; }
+        return z[i];
+    }
+    #noinline function fillok(const i64* a, i64* r, i64 i) -> i64 {
+        i64<128> buf = noinit;
+        r[0] = a[0] + 5;
+        r[1] = a[1] + 5;
+        for 0..100 : k { buf[k] = 7; }
+        r[2] = a[2] + 5;
+        r[3] = a[3] + 5;
+        return buf[i];
+    }
+    #noinline function recopy(const SQd* p, const SQd* s, i64 i) -> double {
+        SQd q = *p;
+        SQd o = noinit;
+        o.v[0] = q.v[0] * 2.0;
+        o.v[1] = q.v[1] * 2.0;
+        q = *s;
+        o.v[2] = q.v[2] * 2.0;
+        o.v[3] = q.v[3] * 2.0;
+        return o.v[i] + q.v[i];
+    }
+    #noinline function copysrc(const double* a, SQd* d, i64 i) -> double {
+        SQd t;
+        t.v[0] = a[0] * 2.0;
+        t.v[1] = a[1] * 2.0;
+        d = t;
+        t.v[2] = a[2] * 2.0;
+        t.v[3] = a[3] * 2.0;
+        return t.v[i];
+    }
+    #noinline function copyout(const double* a, i64 i) -> double {
+        SQd t;
+        SQd dd = noinit;
+        t.v[0] = a[0] * 2.0;
+        t.v[1] = a[1] * 2.0;
+        dd = t;
+        t.v[2] = a[2] * 2.0;
+        t.v[3] = a[3] * 2.0;
+        return t.v[i] + dd.v[i];
+    }
+    #noinline function fillmid(const i64* a, i64 i) -> i64 {
+        i64<128> buf = noinit;
+        buf[0] = a[0] + 5;
+        buf[1] = a[1] + 5;
+        for 0..100 : k { buf[k] = 7; }
+        buf[2] = a[2] + 5;
+        buf[3] = a[3] + 5;
+        return buf[i];
+    }
+    #noinline function twice(SQd* x, const SQd* y, double* r1, double* r2) {
+        double<4> t1 = noinit;
+        for 0..4 : k { t1[k] = x.v[k] * 2.0; }
+        x = *y;
+        double<4> t2 = noinit;
+        for 0..4 : k { t2[k] = x.v[k] * 2.0; }
+        for 0..4 : k { r1[k] = t1[k]; }
+        for 0..4 : k { r2[k] = t2[k]; }
+    }
+)";
+
+TEST_CASE("SLP: a block op between a tree's accesses", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256) CHECK(slpVectorStoresIn(kSlpBlockOpFns, "mullive", "0") >= 1);
+    const std::string src = std::string("import std;\n") + kSlpBlockOpFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            if (mullive(a, b, r, i64(1)) != a[1] || mullive(a, b, r, i64(6)) != 0.0) { bad += 1; }
+            for 0..4 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            i64* ia = alloc(8 * 16); i64* ir = alloc(8 * 16);
+            for 0..16 : k { ia[k] = i64(k) * 3; ir[k] = -1; }
+            if (fillok(ia, ir, i64(99)) != 7) { bad += 1; }
+            for 0..4 : k { if (ir[k] != ia[k] + 5) { bad += 1; } }
+            if (fillmid(ia, i64(0)) != 7 || fillmid(ia, i64(1)) != 7) { bad += 1; }
+            if (fillmid(ia, i64(2)) != 11 || fillmid(ia, i64(3)) != 14 || fillmid(ia, i64(4)) != 7) { bad += 1; }
+            free(ia); free(ir);
+            SQd p; SQd s; SQd d;
+            for 0..4 : k { p.v[k] = double(int(k) + 1); s.v[k] = double(10 * (int(k) + 1)); d.v[k] = -1.0; }
+            if (recopy(&p, &s, i64(0)) != 12.0 || recopy(&p, &s, i64(1)) != 24.0) { bad += 1; }
+            if (recopy(&p, &s, i64(2)) != 90.0 || recopy(&p, &s, i64(3)) != 120.0) { bad += 1; }
+            if (copysrc(a, &d, i64(2)) != 6.0) { bad += 1; }
+            if (d.v[0] != 2.0 || d.v[1] != 4.0 || d.v[2] != 0.0 || d.v[3] != 0.0) { bad += 1; }
+            if (copyout(a, i64(0)) != 4.0 || copyout(a, i64(1)) != 8.0) { bad += 1; }
+            if (copyout(a, i64(2)) != 6.0 || copyout(a, i64(3)) != 8.0) { bad += 1; }
+            SQd x; SQd y;
+            for 0..4 : k { x.v[k] = double(int(k) + 1); y.v[k] = double(10 * (int(k) + 1)); }
+            twice(&x, &y, r, &r[4]);
+            for 0..4 : k {
+                if (r[k] != 2.0 * double(int(k) + 1) || r[k + 4] != 20.0 * double(int(k) + 1)) { bad += 1; }
+            }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
 }
 
 // Loop-carried accumulators, each lane its own sum: the order is written in the source, so packing the lanes is exact. No tail

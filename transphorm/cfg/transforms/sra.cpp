@@ -211,6 +211,22 @@ static std::vector<const SraSite*> firstUndefinedLoads(
             const bool defBefore = d != firstDef.end() && d->second < s.index;
             if (!defBefore && !bit(in[s.block->id], c)) { first[c] = &s; break; }
         }
+        // The path that leaves it undefined: back from the load through a predecessor whose
+        // exit lacks the def, to the entry (or a block already on the path, a loop).
+        if (kSraTrace && first[c]) {
+            std::string path = blockId(first[c]->block);
+            std::unordered_set<const CFGBlock*> onPath{first[c]->block};
+            for (const CFGBlock* B = first[c]->block; B != cfg.entry;) {
+                const CFGBlock* next = nullptr;
+                for (CFGBlock* P : B->predecessors)
+                    if (P->reachable && !bit(out[P->id], c)) { next = P; break; }
+                if (!next) break;
+                path += " <- " + blockId(next);
+                if (!onPath.insert(next).second) break;
+                B = next;
+            }
+            SRA_TRACE("  undefined along %s\n", path.c_str());
+        }
     }
     return first;
 }
@@ -924,6 +940,10 @@ void traceSraRound(const std::vector<const MemoryAccess*>& accs, size_t numCands
     }
     SRA_TRACE("round: %zu candidate(s) against %zu access(es): %zu wildcard, %zu slotted, "
               "%zu unslotted\n", numCands, accs.size(), wild, slotted, unslotted);
+    for (const MemoryAccess* a : accs)   // what no candidate can claim: its address names no slot
+        if (!a->loc.wildcard && a->loc.frameSlot < 0 && a->block && a->block->irBlock && a->instrIndex >= 0)
+            SRA_TRACE("  unslotted %s[%d]: %s\n", a->block->irBlock->label.c_str(), a->instrIndex,
+                      renderInstr(a->block->irBlock->instructions[static_cast<size_t>(a->instrIndex)]).c_str());
 }
 
 // Whether a partition of `size` bytes with FP accesses of class `fp` can take every GPR access
