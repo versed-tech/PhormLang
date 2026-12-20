@@ -58,6 +58,9 @@ extern Flag kInlineCostEarlyStop;      // phorm_flags.cpp; read only here
 extern Flag kInlineCostSweep;          // phorm_flags.cpp; read only here
 extern Flag kInlineTransportReachable; // phorm_flags.cpp; read only here
 
+// How many names deep inlineScopeConstants follows a constant made of constants (a cycle stops here).
+static constexpr int kScopeConstantDepth = 16;
+
 static Flag kWarnPointerIndex{"warn-pointer-index", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
     "warn where p[i], p a pointer to a struct with an operator [], indexes what p points to rather than stepping p"};
 static Flag kWarnPointerOps{"warn-pointer-ops", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
@@ -16602,13 +16605,43 @@ void TypeChecker::bindScopeBufferLens(Node& e) {
     e.forEachChildSlot([this](std::unique_ptr<Node>& c) { if (c) bindScopeBufferLens(*c); });
 }
 
+void TypeChecker::inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
+                                       const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    if (!e) return;
+    if (e->kind == NodeKind::IDENTIFIER && e->identifier.explicitTypeArgs.empty() && depth > 0) {
+        // A generic's value parameter, or a local, of the same name is the one meant.
+        if (bindings.count(e->identifier.name)) return;
+        for (size_t s = 1; s < scopes.size(); ++s) {
+            if (scopes[s].symbols.count(e->identifier.name)) return;
+        }
+        const auto init = constGlobalInits_.find(e->identifier.name);
+        if (init == constGlobalInits_.end() || !init->second) return;
+        const TypeInfo::ConstPointer t = lookup(e->identifier.name, e.get(), e->getLocation());
+        if (!t || !types.isIntegral(t->unwrap())) return;
+        e = init->second->clone();
+        inlineScopeConstants(e, depth - 1, bindings);
+        return;
+    }
+    // `len(NAME)`'s operand is a buffer, never a constant to inline.
+    if (e->kind == NodeKind::CALL) {
+        const bool isLen = e->call.callee && e->call.callee->kind == NodeKind::IDENTIFIER && e->call.callee->identifier.name == ISYM("len");
+        if (!isLen) {
+            for (auto& a : e->call.args) inlineScopeConstants(a, depth, bindings);
+        }
+        return;
+    }
+    e->forEachChildSlot([this, depth, &bindings](std::unique_ptr<Node>& c) { inlineScopeConstants(c, depth, bindings); });
+}
+
 std::pair<bool, int64_t> TypeChecker::foldComptimeConstant(
     const Node& expr,
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     int64_t val = 0;
-    // The parser typed every buffer it could name (bindNamedConstants); an `auto` global's
-    // length (`int<len(TABLE)>`) needs the type the checker deduced, so a copy carries it.
+    // The parser typed every buffer it could name and folded every constant (bindNamedConstants);
+    // an `auto` global's length (`int<len(TABLE)>`), and a constant made of one, need the type the
+    // checker deduced, so a copy carries it.
     std::unique_ptr<Node> scoped = expr.clone();
+    inlineScopeConstants(scoped, kScopeConstantDepth, bindings);
     bindScopeBufferLens(*scoped);
     if (!ComptimeCondEval::foldConstant(callables, diag, visibleFn(), *scoped, bindings, val)) return {false, 0};
     return {true, val};
@@ -16909,6 +16942,17 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
         if (!allValueInferred) {
             rejected("a value parameter is not deduced");
             continue;
+        }
+        // And by NAME, as explicit value arguments are (the `$vp:i` substitution matches and the
+        // user's own): an expression over N in the body (`int<N + 1>`) folds against these as
+        // the body is substituted, so no constant of N's name is taken for it there.
+        const auto& valueParamNames = candidate->genericAst->functionDecl.valueParams;
+        for (size_t vi = 0; vi < valueParamNames.size(); ++vi) {
+            const auto vit = valueParamBindings_.find(vi);
+            if (vit == valueParamBindings_.end()) continue;
+            const auto bound = callables.types().registerValueConst(static_cast<size_t>(vit->second));
+            candidateBindings[callables.types().registerValueParam(vi)->name] = bound;
+            candidateBindings[valueParamNames[vi]] = bound;
         }
 
         // Score this candidate: substitute bindings into the generic sig

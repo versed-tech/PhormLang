@@ -1338,6 +1338,68 @@ TEST_CASE("Const - a signature sized by len() of a table", "[const][exec]") {
     REQUIRE(*result == 0);
 }
 
+// A named constant made of a table's length (`const size_t COUNT = len(TABLE)`, the table an auto
+// global of this unit) sizes a global and a struct: the parser folds named constants before the
+// checker types the table, so COUNT folded nowhere ("not a compile-time constant").
+TEST_CASE("Const - a constant of len() of an auto table sizes a buffer", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Leg : u8 { out, back, routed }
+        const auto LEGS = [Leg::out, Leg::back, Leg::routed];
+        const size_t COUNT = len(LEGS);
+        const size_t TWICE = COUNT * 2;
+        i64<COUNT> g_n;
+        struct Hist { i64<TWICE> by; }
+        function main() -> int {
+            Hist h;
+            g_n[2] = 5;
+            return int(len(g_n)) - 3 + int(len(h.by)) - 6 + int(g_n[2]) - 5;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// The global's initializer stands in for its name only where the name is the global's: a generic's
+// value parameter of that name, and a local, are their own.
+TEST_CASE("Const - a constant of len() of an auto table yields to a parameter or local of its name", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Leg : u8 { out, back, routed }
+        const auto LEGS = [Leg::out, Leg::back, Leg::routed];
+        const size_t N = len(LEGS);
+        function<size_t N> width(const int<N> xs) -> size_t { int<N + 1> more; return len(more); }
+        function main() -> int {
+            const int<5> five = [1, 2, 3, 4, 5];
+            return int(width(five)) - 6;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+
+    // A typed constant of that name too: the parser folded it in for the value parameter, so
+    // `int<N + 1>` was 4 here, not 6.
+    auto typed = Runtime().run(R"(
+        const size_t N = 3;
+        function<size_t N> width(const int<N> xs) -> size_t { int<N + 1> more; return len(more); }
+        function main() -> int {
+            const int<5> five = [1, 2, 3, 4, 5];
+            return int(width(five)) - 6;
+        }
+    )", g_testOptLevel);
+    REQUIRE(typed.has_value());
+    REQUIRE(*typed == 0);
+
+    // A local constant sizes no buffer, and the global of its name does not stand in for it.
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        enum Leg : u8 { out, back, routed }
+        const auto LEGS = [Leg::out, Leg::back, Leg::routed];
+        const size_t N = len(LEGS);
+        function main() -> int { const size_t N = 2; int<N> local; return int(len(local)); }
+    )");
+    REQUIRE(rt.diag.hasErrors());
+    REQUIRE(rt.diag.hasError("is not a compile-time constant"));
+}
+
 // And of variants with literal payloads.
 TEST_CASE("Const - a struct field sized by len() of a const auto table of payload variants", "[const][exec]") {
     auto result = Runtime().run(R"(
