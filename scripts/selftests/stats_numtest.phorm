@@ -12,6 +12,17 @@ import matrix;
 import stats;
 import testkit;
 
+// A buffer's view named `span<double>` before any `span<const double>` exists in the unit,
+// then handed to a reader: the conversion found the `span<double>` sibling of its constructor,
+// registered first under the same parameters-only name, and the call was refused. Placed
+// first, so that its body is checked before main's conversions register the right sibling.
+function named_view_median() -> int {
+    double<5> b = [4.0, 1.0, 3.0, 2.0, 5.0];
+    const span<double> whole = span(&b[0], size_t(5));
+    const size_t m = len(whole) - 1;
+    return ok("median through a view named span<double>", median(span(&b[0], m)) == 2.5);
+}
+
 function main() -> int {
     int fails = 0;
 
@@ -53,6 +64,7 @@ function main() -> int {
     fails += ok("a constant column refused", correlation(matrix_base<double>(2, 2, [1.0, 5.0, 2.0, 5.0])).tag == Result<string, matrix>::error);
 
     fails += sample();
+    fails += named_view_median();
     if (fails == 0) { print("[OK] stats"); }
     return fails;
 }

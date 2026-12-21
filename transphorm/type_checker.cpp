@@ -7104,6 +7104,15 @@ void TypeChecker::finalizeComptimeEvals() {
     comptimeGen_.reset();
 }
 
+// Is a specialization's parameters-only name held by a SIBLING, one returning another type? The
+// parameters alone do not tell apart two specializations whose return types differ:
+// `function<T> span(span<remove_const<T>> src) -> span<T>` gives T = double and T = const double
+// each a `span(span<double>)`. Whichever registers second takes the type-args name, whichever of
+// the two paths registers it: the eager constructor drain (processPendingCtorDtorSpecializations)
+// or the on-demand one (specializationMangledName).
+static bool siblingHoldsName(const CallableInfo* holder, const TypeInfo::Signature& sig) {
+    return holder && !holder->signature.empty() && !sig.empty() && holder->signature[0] != sig[0];
+}
 
 void TypeChecker::processPendingCtorDtorSpecializations() {
     compile_timing::TcScope _tc(compile_timing::TcPhase::CtorDtor);
@@ -7203,14 +7212,12 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // register was handed the first ("already exists"), so `span<int> s = xs` found only
         // the one returning `span<const int>`. As the on-demand path does (specializationMangledName),
         // the parameters-only name stays canonical wherever it still distinguishes.
-        bool siblingHoldsName = false;
-        if (sig[0] && !sig[0]->genericTypeArgs.empty()) {
-            const CallableInfo* clash = callables.get(CallableRegistry::mangleName(ast->functionDecl.name, sig),
-                                                      spec.module);
-            siblingHoldsName = clash && !clash->signature.empty() && clash->signature[0] != sig[0];
-        }
+        const bool nameTaken =
+            sig[0] && !sig[0]->genericTypeArgs.empty() &&
+            siblingHoldsName(callables.get(CallableRegistry::mangleName(ast->functionDecl.name, sig), spec.module),
+                             sig);
         CallableInfo* callable = nullptr;
-        if ((CallableRegistry::paramsNameBareModuleType(sig) || siblingHoldsName) && sig[0] &&
+        if ((CallableRegistry::paramsNameBareModuleType(sig) || nameTaken) && sig[0] &&
             !sig[0]->genericTypeArgs.empty()) {
             ISymbol mangled = CallableRegistry::mangleName(ast->functionDecl.name,
                                                            sig[0]->genericTypeArgs, sig);
@@ -17510,6 +17517,11 @@ ISymbol TypeChecker::specializationMangledName(
             // bodyless import stub does not. Reusing it would queue the template's body onto
             // the overload -- `append<string>` taking over `append(string*, string)`.
             if (!clashIsOwnSpec && clash->declAst) needsTypeArgsPrefix = true;
+            // A SIBLING THE EAGER CONSTRUCTOR DRAIN REGISTERED, which this generic's
+            // `specializations` never records: `span<double>` named in a unit drains its
+            // constructors, `span(span<double>) -> span<double>` among them, and the later
+            // conversion to `span<const double>` was handed that one, returning `span<double>`.
+            if (siblingHoldsName(clash, concreteSig)) needsTypeArgsPrefix = true;
         }
     }
 
