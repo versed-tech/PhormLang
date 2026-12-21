@@ -2753,32 +2753,16 @@ void ModuleLoader::applyInterfaceRegistrations(ModuleInterface& iface,
 
     for (const auto& alias : iface.genericTypeAliases) {
         if (alias.typeParams.empty()) {
-            // 0-param alias `using X = Target[<args>];`. Reconstruct the
-            // (possibly specialized) target from the base name + concrete
-            // args and register a DIRECT alias so it resolves bare at the
-            // use site (no `<>`). Resolving only the bare template name would
-            // ignore targetArgs (e.g. `using Thread = Result<string,i64>`).
-            //
-            // THE TARGET ITSELF FIRST, rebuilt by structure from the module's type table: a
-            // target with no registered name -- a function pointer such as
-            // `function_ptr() -> string` -- cannot be found by name.
-            TypeInfo::ConstPointer target = alias.concreteTarget;
-            if (!target && alias.targetArgs.empty()) {
-                target = callables.types().get(alias.targetName, alias.targetModule);
-            } else if (!target) {
-                std::vector<TypeInfo::ConstPointer> args;
-                args.reserve(alias.targetArgs.size());
-                for (const auto& a : alias.targetArgs) args.push_back(a.concrete);
-                target = callables.types().specializeGenericType(
-                    alias.targetName, alias.targetModule, args);
-            }
-            if (!target) {
+            // 0-param alias `using X = Type;`: registered as a DIRECT alias so it resolves bare
+            // at the use site (no `<>`). The target was rebuilt by structure from the module's
+            // type table, which a target with no registered name (a function pointer such as
+            // `function_ptr() -> string`) needs.
+            if (!alias.target) {
                 throw std::runtime_error(std::string("module '") + qualifier.c_str()
                                          + "': type alias '" + alias.name.c_str()
-                                         + "' names '" + alias.targetName.c_str()
-                                         + "', which could not be rebuilt on import");
+                                         + "' names a type that could not be rebuilt on import");
             }
-            callables.types().registerTypeAlias(alias.name, qualifier, target);
+            callables.types().registerTypeAlias(alias.name, qualifier, alias.target);
         } else {
             callables.types().registerGenericTypeAlias(alias, qualifier);
         }

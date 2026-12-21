@@ -1050,6 +1050,39 @@ Generic type aliases are resolved at parse time: \texttt{OdbcResult<int>} become
 parameters, return types, and constructor call expressions. They are serialized to
 \texttt{.pmod} module files, so aliases defined in one module are available to importers.
 
+\subsubsection{Alias Specialization}
+
+An alias can be specialized for arguments of a given shape, as C++ specializes an alias
+through a class template. A specialization names the alias with a \emph{pattern} in place
+of its parameter list and declares its own parameters, which the pattern and the type are
+built from. It follows the alias in the same file:
+
+\begin{lstlisting}
+using<T> remove_const = T;                 // in general: the argument itself
+using<T> remove_const<const T> = T;        // for a const argument: what it is const of
+
+remove_const<const int> n = 4;             // an int
+n += 1;
+\end{lstlisting}
+
+An application uses the most specific specialization whose pattern its arguments match:
+the one whose pattern has the most structure, \texttt{T**} before \texttt{T*}. Two
+matching specializations equally specific are an error. With no match, the alias's own
+type answers.
+
+Applied to an argument that is still a type parameter, as in \texttt{remove\_const<T>}
+in a generic signature or body, the choice waits until the argument is known. A
+parameter spelled through an alias is deduced through the alias's own type:
+
+\begin{lstlisting}
+function<T> span(Array<remove_const<T>> a) -> span<T>;
+
+span<const double> v = xs;   // T = const double, from the target; xs is a double[]
+auto w = span(xs);           // T = double, read off the argument
+\end{lstlisting}
+
+\texttt{remove\_const} itself is in the \texttt{type\_traits} module.
+
 \subsection{Scoped Type Aliases in Structs}
 
 The \texttt{using} directive can also appear inside generic struct bodies to define

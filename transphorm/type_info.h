@@ -69,7 +69,12 @@ public:
         // `Box<$0, VALUE_PARAM(0)>` against `Box<int, VALUE_CONST(4)>` walks the
         // same `genericTypeArgs` loop every other generic uses. The value-param
         // index lives in `valueParamIndex`, shared with value-param buffers.
-        VALUE_PARAM
+        VALUE_PARAM,
+        // Deferred: a specialized generic alias applied to arguments that still hold type
+        // parameters (`remove_const<$0>`), whose answer depends on which specialization the
+        // arguments will match. `genericBase` names the alias, `module` its module and
+        // `genericTypeArgs` the arguments; substitution expands it once they are concrete.
+        ALIAS_APPLY
     };
 
     static const uint64_t NONE = 0;

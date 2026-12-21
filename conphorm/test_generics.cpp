@@ -53,16 +53,44 @@ function main() -> int {
     REQUIRE_FALSE(result.has_value());
 }
 
+// The alias's type is parsed at its declaration, so an unknown one is reported there, once,
+// naming it: not as a misleading "Expected type" at every use, and not followed by the rest
+// of the declaration (`<T>;`) read as an expression.
 TEST_CASE("Generic type alias to unknown target names the target", "[generic][alias][diagnostic]") {
     Runtime rt;
     auto ast = parseProgram(rt, R"(
 using<T> MyAlias = NoSuchType<T>;
-function g() -> MyAlias<int> { return 0; }
 function main() -> int { return 0; }
 )", "<input>", ISymbol{});
-    REQUIRE(rt.diag.hasErrors());
-    REQUIRE(rt.diag.hasError("expands to unknown type"));
-    REQUIRE(rt.diag.hasError("NoSuchType"));
+    REQUIRE(rt.diag.hasError("Unknown type 'NoSuchType'"));
+    REQUIRE(rt.diag.numErrors() == 1);
+}
+
+// Two specializations that both match, neither more specific than the other, are an error
+// naming the application, as C++'s ambiguous partial specializations are.
+TEST_CASE("Generic alias - two equally specific matching specializations are an error",
+          "[generic][alias][diagnostic]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+using<A, B> p = u8<1>;
+using<A, B> p<A*, B> = u8<2>;
+using<A, B> p<A, B*> = u8<3>;
+function main() -> int { return int(sizeof<p<int*, int*>>()); }
+)", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(rt.diag.hasError("neither more specific"));
+}
+
+// A specialization belongs to an alias declared before it in the same file.
+TEST_CASE("Generic alias - a specialization with no alias declared before it is an error",
+          "[generic][alias][diagnostic]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+using<T> nope<T*> = T;
+function main() -> int { return 0; }
+)", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(rt.diag.hasError("needs its generic alias declared before it"));
 }
 
 // The alias names V<float>, which binds T before the literals are typed: they are floats, as

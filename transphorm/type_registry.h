@@ -23,25 +23,31 @@ struct Node;
 struct CompileContext;
 struct AstDeserializeContext;
 
-// Generic type alias: using<T> Name = GenericType<ConcreteArg, T>;
-// Each target arg is either a type or a type param name from the alias. The type may be built
-// from the alias's params (`V[]`), holding their positional placeholders ($0, $1, ...).
-struct GenericTypeAliasArg {
-    TypeInfo::ConstPointer concrete = nullptr;  // non-null: a type (e.g., string, or $1[])
-    ISymbol paramName;                          // non-empty: references alias type param (e.g., "T")
+// Generic type alias: `using<T> Name = Type;`, the type built from the alias's parameters
+// (`Result<string, T>`, `omap<K, V[]>`, `T*`), which hold their positional placeholders.
+//
+// One specialization of a generic alias, C++'s partial specialization of an alias template:
+// `using<T> remove_const<const T> = T;`. Its own parameters are the placeholders $0, $1, ...
+// of `pattern` and `target`; `pattern` holds one type per parameter of the alias, which the
+// alias's arguments must match for this target to apply.
+struct GenericTypeAliasSpecialization {
+    size_t paramCount = 0;
+    std::vector<TypeInfo::ConstPointer> pattern;
+    TypeInfo::ConstPointer target = nullptr;
 };
 
 struct GenericTypeAlias {
     ISymbol name;                               // e.g., "OdbcResult"
     std::vector<ISymbol> typeParams;            // e.g., ["T"]
-    ISymbol targetName;                         // e.g., "Result" (the generic to specialize)
-    ISymbol targetModule;                       // module where target generic lives
-    std::vector<GenericTypeAliasArg> targetArgs; // partially applied type args
+    // The aliased type, built from the alias's parameters as the placeholders $0, $1, ...
+    // (`Result<string, $0>`, `$0*`, `$0`); a non-generic alias's is concrete. A type rather
+    // than a name and arguments, so any type is a target and it round-trips by structure (a
+    // function pointer has no registered name for an importer to look up).
+    TypeInfo::ConstPointer target = nullptr;
+    // The most specific one whose pattern the arguments match is expanded instead of `target`.
+    std::vector<GenericTypeAliasSpecialization> specializations;
     ISymbol module;                             // the DECLARING module (set on registration,
                                                 // not serialized: an importer knows it)
-    // A non-generic alias's whole target, carried as a type so it round-trips by structure: a
-    // function pointer has no registered name for an importer to look up.
-    TypeInfo::ConstPointer concreteTarget = nullptr;
 };
 
 // Template storage for generic struct/enum declarations (e.g., struct<T> Box { T value; })
@@ -540,8 +546,13 @@ public:
     // Type alias: `alias`, declared in `module`, names `target`. Visible where that module is.
     void registerTypeAlias(ISymbol alias, ISymbol module, TypeInfo::ConstPointer target);
 
-    // Generic type alias: using<T> Name = GenericType<..., T, ...>; declared in `module`.
+    // Generic type alias: using<T> Name = Type; declared in `module`.
     void registerGenericTypeAlias(GenericTypeAlias alias, ISymbol module);
+    // `using<U> Name<pattern> = Type;`: a specialization of `module`'s alias `name`. False when
+    // `module` declares no generic alias of that name, or one of another arity.
+    bool addGenericAliasSpecialization(ISymbol name, ISymbol module, GenericTypeAliasSpecialization spec);
+    // `module`'s own generic alias `name`, or null: what a deferred application names.
+    const GenericTypeAlias* genericTypeAliasOf(ISymbol name, ISymbol module) const;
     // One visible template alias of that name; null for none, or for several with the
     // modules in `ambiguousModules`.
     const GenericTypeAlias* findGenericTypeAliasIn(ISymbol name, const VisibleSet& visible,
@@ -581,11 +592,27 @@ public:
 
     TypeInfo::ConstPointer specializeGenericType(ISymbol name, ISymbol module,
         const std::vector<TypeInfo::ConstPointer>& concreteTypes);
-    // `Alias<args>` for `using<T...> Alias = Target<...>`: the alias's parameters replaced by
-    // `args` (one per parameter; throws otherwise) in its target arguments, then the target
-    // specialized. Null when the target is unknown here.
+    // A specialization whose arguments are all type parameters (`HMap<K, V>`) is, spelled in
+    // the canonical $0, $1, ..., the template's parameterized type, which traits and the
+    // iterator type propagate from: recorded once, whether the specialization is new or one
+    // already registered (a script-local struct registers its own `Run<$0>` as it is parsed).
+    void recordTemplateTypeInfo(GenericTypeTemplate* tmpl, ISymbol name, ISymbol module,
+        const std::vector<TypeInfo::ConstPointer>& concreteTypes, TypeInfo::ConstPointer result);
+    // `Alias<args>`: the target of the most specific specialization whose pattern `args` match,
+    // or the alias's own, with its parameters replaced (one argument per parameter; throws
+    // otherwise, and on two equally specific matches). An alias with specializations applied to
+    // arguments that still hold type parameters is deferred (an ALIAS_APPLY), since the match
+    // waits for them.
     TypeInfo::ConstPointer specializeGenericAlias(const GenericTypeAlias& alias,
         const std::vector<TypeInfo::ConstPointer>& args);
+    // The deferred `Alias<args>` of `module`'s alias, interned by its spelling.
+    TypeInfo::ConstPointer registerAliasApply(ISymbol aliasName, ISymbol module,
+        const std::vector<TypeInfo::ConstPointer>& args);
+    // Whether `concrete` has `pattern`'s shape, its placeholders bound in `bindings` (each to one
+    // type throughout; a value parameter to its constant). Strict, unlike unifyTemplateBindings: a const, a pointer, a generic's
+    // template or a leaf that differs is a mismatch.
+    static bool matchTypePattern(TypeInfo::ConstPointer pattern, TypeInfo::ConstPointer concrete,
+                                 std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // Push specialized ctor/dtor templates to pendingCtorDtors_ for type checker processing.
     // Called both when creating a new specialization and when reusing an existing one.
@@ -783,6 +810,11 @@ public:
     // substitutes the template iteratorType.  No-op if already set or no
     // iterable template is found.
     void deriveSpecializationIteratorType(TypeInfo::ConstPointer specType);
+    // What a specialization takes from its iterable template, by either path above: the
+    // iterator type substituted under its bindings, and the template's traits (ITERABLE
+    // among them), without which the iterator type alone leaves it read as not iterable.
+    void adoptTemplateIteration(TypeInfo::ConstPointer specType, TypeInfo::ConstPointer templateType,
+                                TypeInfo::ConstPointer iterType);
 
     // Cached bit values for built-in traits — populated once in constructor.
     // Eliminates unordered_map lookup on every flag check (hot path optimization).

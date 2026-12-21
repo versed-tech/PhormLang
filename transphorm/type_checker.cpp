@@ -1952,6 +1952,7 @@ const char* TypeChecker::typeKindName(TypeInfo::Kind kind) {
         case TypeInfo::Kind::SCOPED_TYPE_ALIAS: return "SCOPED_TYPE_ALIAS";
         case TypeInfo::Kind::VALUE_CONST:       return "VALUE_CONST";
         case TypeInfo::Kind::VALUE_PARAM:       return "VALUE_PARAM";
+        case TypeInfo::Kind::ALIAS_APPLY:       return "ALIAS_APPLY";
         default: throw std::runtime_error("typeKindName: unhandled TypeInfo::Kind");
     }
 }
@@ -7170,8 +7171,20 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // names a module's own type bare (`Array(Row* ptr, size_t n)`) takes the type-args prefix,
         // spelled qualified: the specialization lives under the template's home, where two
         // modules' `Row` would otherwise share one name and one body.
+        // AND A SIBLING'S NAME. The parameters alone do not tell apart two constructors whose
+        // return types differ: `function<T> span(Array<remove_const<T>> a) -> span<T>` gives
+        // `span<int>` and `span<const int>` each a `span(Array<int>)`, and the second to
+        // register was handed the first ("already exists"), so `span<int> s = xs` found only
+        // the one returning `span<const int>`. As the on-demand path does (specializationMangledName),
+        // the parameters-only name stays canonical wherever it still distinguishes.
+        bool siblingHoldsName = false;
+        if (sig[0] && !sig[0]->genericTypeArgs.empty()) {
+            const CallableInfo* clash = callables.get(CallableRegistry::mangleName(ast->functionDecl.name, sig),
+                                                      spec.module);
+            siblingHoldsName = clash && !clash->signature.empty() && clash->signature[0] != sig[0];
+        }
         CallableInfo* callable = nullptr;
-        if (CallableRegistry::paramsNameBareModuleType(sig) && sig[0] &&
+        if ((CallableRegistry::paramsNameBareModuleType(sig) || siblingHoldsName) && sig[0] &&
             !sig[0]->genericTypeArgs.empty()) {
             ISymbol mangled = CallableRegistry::mangleName(ast->functionDecl.name,
                                                            sig[0]->genericTypeArgs, sig);
@@ -15898,6 +15911,31 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
         return true;
     }
 
+    // Alias<args> deferred for its specialization (`remove_const<$0>`). With every parameter
+    // its arguments name already bound (by the expected return type, an earlier argument),
+    // it expands and is compared. Otherwise the argument is read through the alias's own
+    // target, the primary, whose placeholders bind in a map of their own (they share the
+    // spelling $0, $1 with the function's): `double` against `remove_const<$0>` binds the
+    // alias's $0 to `double`, and its argument `$0` is inferred from that. A specialization
+    // is not deduced through, as in C++.
+    if (expected->kind == TypeInfo::Kind::ALIAS_APPLY) {
+        const auto expanded = types.substituteType(expected, bindings, expected->module, nullptr);
+        if (expanded && !expanded->hasUnresolvedParams()) {
+            if (expanded == actual) return true;
+            return callables.types().compatibility(actual, expanded) >= 0;
+        }
+        const GenericTypeAlias* alias = types.genericTypeAliasOf(expected->genericBase, expected->module);
+        if (!alias || !alias->target) return true;   // verified during substitution
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer> aliasBindings;
+        if (!TypeRegistry::matchTypePattern(alias->target, actual, aliasBindings)) return true;
+        for (size_t i = 0; i < expected->genericTypeArgs.size(); ++i) {
+            auto it = aliasBindings.find(types.getTypeParam(i)->name);
+            if (it != aliasBindings.end() && !inferSingleParam(expected->genericTypeArgs[i], it->second, bindings))
+                return false;
+        }
+        return true;
+    }
+
     // Same generic template (Array<T> vs Array<int>, Box<T> vs Box<int>, any
     // user generic): recurse on the stored type arguments, so nested generics
     // (Array<Array<int>>) infer correctly.
@@ -16638,7 +16676,13 @@ CallableInfo* TypeChecker::findConvertingCtor(TypeInfo::ConstPointer targetType,
         if (auto* specialized = callables.findConstructor(targetType, {argType})) {
             ctor = specialized;
         } else if (m && m.info && !m.info->signature.empty()
-                   && m.info->signature[0] == targetType) {
+                   && m.info->signature[0] == targetType
+                   && !(m.info->signature.size() == 2 && m.info->signature[1] &&
+                        m.info->signature[1]->unwrap()->isPointer() && argType && !argType->unwrap()->isPointer())) {
+            // Not through auto-ref: an implicit conversion hands the constructor its VALUE
+            // (IRGen's findConvertingConstructor matches the argument as it is), so a
+            // `T(const U* src)` reached only by taking a value's address converts nothing.
+            // Accepted here, it failed at IRGen ("No converting constructor").
             ctor = m.info;
         }
         if (kLifecycleDebug)

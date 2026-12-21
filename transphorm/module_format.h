@@ -421,6 +421,10 @@ enum TypeEntryKind : uint8_t {
     // A lambda type: laid out like TEK_FUNCTION_PTR, but a distinct TypeInfo kind, so it
     // must not come back as a function_ptr.
     TEK_LAMBDA       = 17,
+    // A specialized generic alias applied to arguments that still hold parameters
+    // (`remove_const<$0>`): the alias in `genericBaseStringId`, its module in
+    // `sourceModuleStringId`, the arguments as the entry's generic arguments.
+    TEK_ALIAS_APPLY  = 18,
 };
 
 struct TypeEntry {

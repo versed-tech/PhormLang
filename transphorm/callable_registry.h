@@ -1728,6 +1728,10 @@ private:
     // The iterator a protocol function's parameter receives: the iterator itself or a
     // pointer to it, const or not -- the receiver forms for-each resolves.
     TypeInfo::ConstPointer iteratorParam(TypeInfo::ConstPointer param) const;
+    // The container a begin() / end() parameter receives: the container itself, or the
+    // pointee of a pointer receiver (`begin(span<T>* sp)`, which spares a small value type
+    // the copy), its const kept -- a `const C` receiver's own container, as by value.
+    TypeInfo::ConstPointer containerReceiver(TypeInfo::ConstPointer param) const;
     // checkIterableProtocol for every container whose begin() returns iterType.
     void recheckContainersIteratingWith(TypeInfo::ConstPointer iterType);
     // `trait` set on every iterable container whose begin() returns iterType.

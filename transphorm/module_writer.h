@@ -435,14 +435,13 @@ private:
     struct StoredGenericTypeAlias {
         uint32_t nameId;
         std::vector<uint32_t> typeParamIds;
-        uint32_t targetNameId;
-        uint32_t targetModuleId;
-        uint32_t targetTypeId;    // a non-generic alias's whole target; TYPE_NULLPTR when none
-        struct ArgEntry {
-            uint32_t concreteTypeId;  // non-zero if concrete type
-            uint32_t paramNameId;     // non-zero if type param reference
+        uint32_t targetTypeId;    // TYPE_NULLPTR when none
+        struct Specialization {
+            uint16_t paramCount;
+            std::vector<uint32_t> patternTypeIds;
+            uint32_t targetTypeId;
         };
-        std::vector<ArgEntry> targetArgs;
+        std::vector<Specialization> specializations;
     };
     std::vector<StoredGenericTypeAlias> storedGenericTypeAliases_;
 

@@ -758,6 +758,7 @@ Declare a type alias, optionally generic.
 \begin{lstlisting}
 using name = type;
 using<T> name = type_mentioning_T;
+using<T> name<pattern_mentioning_T> = type_mentioning_T;   // a specialization
 \end{lstlisting}
 
 \textbf{Example:}

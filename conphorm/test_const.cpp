@@ -315,6 +315,32 @@ TEST_CASE("Const - a const container's for-each element is read-only", "[const][
     REQUIRE(rt.diag.hasError("Cannot assign to const value"));
 }
 
+// A container whose begin/end take it by POINTER (a small view, spared the copy by value,
+// as `span`'s are) iterates with a for-each, mutable and const, the element of a view of
+// const elements read through `const T*`. The iterable protocol matched only a by-value
+// receiver, so such a container fell to the begin()/end() fallback, which refuses it.
+TEST_CASE("Const - a container with pointer-receiver begin/end iterates with a for-each", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        struct<T> Run { T* ptr; size_t length; }
+        function<T> begin(Run<T>* r) -> T* { return r.ptr; }
+        function<T> end(Run<T>* r) -> T* { return r.ptr +@ r.length; }
+        function<T> begin(const Run<T>* r) -> const T* { return r.ptr; }
+        function<T> end(const Run<T>* r) -> const T* { return r.ptr +@ r.length; }
+        function bump(Run<int> r) -> void { for r : x { x += 1; } }
+        function sum(const Run<int> r) -> int { int s = 0; for r : x { s += x; } return s; }
+        function sum_ro(const Run<const int> r) -> int { int s = 0; for r : x, i { s += x * int(i + 1); } return s; }
+        function main() -> int {
+            int<3> b = [1, 2, 3];
+            Run<int> r; r.ptr =@ &b[0]; r.length = 3;
+            bump(r);
+            Run<const int> c; c.ptr =@ &b[0]; c.length = 3;
+            return sum(r) * 100 + sum_ro(c);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 920);
+}
+
 // A POINTER to a const container iterates it too, as a pointer to a mutable one does. The
 // pointer is turned into its pointee only when the pointee is iterable, and a test reading
 // the const wrapper, which has no iterator type, would send `for p : x` over a

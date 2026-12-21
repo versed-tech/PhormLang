@@ -222,11 +222,17 @@ global-var-decl ::= ['threadlocal'] var-decl
 
 \begin{verbatim}
 using-decl ::= 'using' identifier '=' type ';'
-             | 'using' template-params identifier '=' type-name ';'
+             | 'using' template-params identifier '=' type ';'
+             | 'using' template-params identifier '<' type {',' type} '>' '=' type ';'
              | 'using' ('struct' | 'enum') identifier '=' '#graft' expression ';'
--- A generic alias's type arguments may be built from its parameters:
+-- A generic alias's type may be built from its parameters, or be one of them:
 --   using<K, V> Cache = omap<K, Array<V>>;
 --   using<T> Ptrs = Array<T*>;
+--   using<T> Same = T;
+-- The third form specializes an alias declared before it in the same file, for
+-- arguments of the pattern's shape; the parameters are its own:
+--   using<T> remove_const = T;
+--   using<T> remove_const<const T> = T;
 -- The `#graft` form takes a handler that returns a struct (or enum) body.
 \end{verbatim}
 

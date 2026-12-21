@@ -596,10 +596,14 @@ private:
     struct StoredExternFn      { ExternFunctionEntry entry; std::vector<uint32_t> paramTypeIds; };
     struct StoredExternDll     { ExternDllEntry entry; std::vector<StoredExternFn> functions; };
     struct StoredGenericAlias {
-        uint32_t nameId = 0, targetNameId = 0, targetModuleId = 0, targetTypeId = 0;
+        uint32_t nameId = 0, targetTypeId = 0;
         std::vector<uint32_t> typeParamIds;
-        // per target arg: (concreteTypeId, paramNameId) -- either may be 0
-        std::vector<std::pair<uint32_t, uint32_t>> targetArgs;
+        struct Specialization {
+            uint16_t paramCount = 0;
+            uint32_t targetTypeId = 0;
+            std::vector<uint32_t> patternTypeIds;   // one per parameter of the alias
+        };
+        std::vector<Specialization> specializations;
     };
     struct ModuleShape {
         std::vector<StoredTypeEntry> typeEntries;

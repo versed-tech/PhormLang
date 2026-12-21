@@ -1,8 +1,10 @@
 // stats -- descriptive statistics (numerics library).
 //
-// Of a sample, read through a `const span<double>` (a `double[]`, a buffer or a span passes
-// as one): its mean, sample standard deviation and coefficient of variation, trimmed mean,
-// median, quartiles and percentiles. A statistic of no values is undefined, so an empty
+// Of a sample, read through a `const span<const double>` (a `double[]`, a span or read-only
+// values -- a `const double[]`, a `const double*` with its length -- pass as one; a buffer
+// as `span(buf)`):
+// its mean, sample standard deviation and coefficient of variation, trimmed mean, median,
+// quartiles and percentiles. A statistic of no values is undefined, so an empty
 // sample panics, naming the function; a caller with a sentinel for "no data" checks the
 // length first. The order statistics sort a copy and leave the caller's values in place.
 //
@@ -22,12 +24,12 @@ import matrix;
 
 // ---- a sample ----------------------------------------------------------------------------
 
-function _need_values(const span<double> xs, char* what) -> void {
+function _need_values(const span<const double> xs, char* what) -> void {
     if (len(xs) == 0) { panic(`stats.{what}: no values`); }
 }
 
 // The values sorted, in an array of their own.
-function _sorted(const span<double> xs) -> double[] {
+function _sorted(const span<const double> xs) -> double[] {
     double[] s;
     reserve(s, len(xs));
     for 0..len(xs) : i { push(s, xs[i]); }
@@ -35,7 +37,7 @@ function _sorted(const span<double> xs) -> double[] {
     return s;
 }
 
-export function mean(const span<double> xs) -> double {
+export function mean(const span<const double> xs) -> double {
     _need_values(xs, "mean");
     double sum = 0.0;
     for 0..len(xs) : i { sum += xs[i]; }
@@ -43,7 +45,7 @@ export function mean(const span<double> xs) -> double {
 }
 
 // The sample standard deviation (divided by n - 1). One value shows no spread: 0.
-export function sample_sd(const span<double> xs) -> double {
+export function sample_sd(const span<const double> xs) -> double {
     _need_values(xs, "sample_sd");
     const size_t n = len(xs);
     if (n == 1) { return 0.0; }
@@ -58,7 +60,7 @@ export function sample_sd(const span<double> xs) -> double {
 
 // The coefficient of variation in percent: the sample standard deviation over the mean. A
 // mean of 0 has none, reported as 0.
-export function cov_pct(const span<double> xs) -> double {
+export function cov_pct(const span<const double> xs) -> double {
     const double m = mean(xs);
     if (m == 0.0) { return 0.0; }
     return sample_sd(xs) / m * 100.0;
@@ -66,7 +68,7 @@ export function cov_pct(const span<double> xs) -> double {
 
 // The mean with the lowest and the highest value dropped, once there are three or more;
 // fewer are averaged whole. Robust to one outlying round without discarding signal at small n.
-export function trimmed_mean(const span<double> xs) -> double {
+export function trimmed_mean(const span<const double> xs) -> double {
     _need_values(xs, "trimmed_mean");
     double[] s = _sorted(xs);
     const size_t n = len(s);
@@ -82,7 +84,7 @@ function _median_of_sorted(const double[] s) -> double {
 }
 
 // The middle value, or the mean of the two middle ones for an even count.
-export function median(const span<double> xs) -> double {
+export function median(const span<const double> xs) -> double {
     _need_values(xs, "median");
     return _median_of_sorted(_sorted(xs));
 }
@@ -95,7 +97,7 @@ export struct Quartiles {
 
 // The quartiles by nearest rank: Q1 the sorted value at (n - 1) / 4, Q3 the one at
 // 3 (n - 1) / 4 (both rounded down), and the median as `median` gives it.
-export function quartiles(const span<double> xs) -> Quartiles {
+export function quartiles(const span<const double> xs) -> Quartiles {
     _need_values(xs, "quartiles");
     double[] s = _sorted(xs);
     const size_t n = len(s);
@@ -103,7 +105,7 @@ export function quartiles(const span<double> xs) -> Quartiles {
 }
 
 // The p-th quantile (p in [0, 1]) by nearest rank: the sorted value at (n - 1) p, rounded.
-export function percentile(const span<double> xs, double p) -> double {
+export function percentile(const span<const double> xs, double p) -> double {
     _need_values(xs, "percentile");
     if (p < 0.0 || p > 1.0) { panic(`stats.percentile: p = {p} is outside [0, 1]`); }
     double[] s = _sorted(xs);

@@ -2642,12 +2642,12 @@ void CallableRegistry::updateTypeTraits(const CallableInfo* info) {
 
     // --- Iterator protocol: begin(Container) -> Iter ---
     if (!info->isOperator() && info->name == sym::ID_BEGIN && sig.size() == 2 && sig[1]) {
-        checkIterableProtocol(sig[1], returnType);
+        checkIterableProtocol(containerReceiver(sig[1]), returnType);
     }
 
     // --- Iterator protocol: end(Container) -> Iter ---
     if (!info->isOperator() && info->name == sym::ID_END && sig.size() == 2 && sig[1]) {
-        checkIterableProtocol(sig[1], returnType);
+        checkIterableProtocol(containerReceiver(sig[1]), returnType);
     }
 
     // --- Iterator protocol: advance(Iter*) -> void, operator !=(Iter, Iter) -> bool ---
@@ -2681,11 +2681,16 @@ TypeInfo::ConstPointer CallableRegistry::iteratorParam(TypeInfo::ConstPointer pa
     return param->unwrap();
 }
 
+TypeInfo::ConstPointer CallableRegistry::containerReceiver(TypeInfo::ConstPointer param) const {
+    if (param && param->isPointer() && param->base) return param->base;
+    return param;
+}
+
 void CallableRegistry::recheckContainersIteratingWith(TypeInfo::ConstPointer iterType) {
     if (!iterType) return;
     for (auto* b : getOverloads(sym::ID_BEGIN)) {
         if (b->returnType() == iterType && b->arity() == 1 && b->signature[1]) {
-            checkIterableProtocol(b->signature[1], iterType);
+            checkIterableProtocol(containerReceiver(b->signature[1]), iterType);
         }
     }
 }
@@ -2698,13 +2703,13 @@ void CallableRegistry::checkIterableProtocol(
     const auto& beginOverloads = getOverloads(sym::ID_BEGIN);
     for (auto* b : beginOverloads) {
         CALLABLES_LOG("  checkIterableProtocol: begin overload sig[1]='" << (b->signature.size() > 1 && b->signature[1] ? b->signature[1]->name.c_str() : "null")
-                      << "' container='" << containerType->name.c_str() << "' match=" << (b->arity() == 1 && b->signature[1] == containerType && b->returnType() == iterType));
-        if (b->arity() == 1 && b->signature[1] == containerType && b->returnType() == iterType) {
+                      << "' container='" << containerType->name.c_str() << "' match=" << (b->arity() == 1 && containerReceiver(b->signature[1]) == containerType && b->returnType() == iterType));
+        if (b->arity() == 1 && containerReceiver(b->signature[1]) == containerType && b->returnType() == iterType) {
             hasBegin = true; break;
         }
     }
     for (auto* e : getOverloads(sym::ID_END)) {
-        if (e->arity() == 1 && e->signature[1] == containerType && e->returnType() == iterType) {
+        if (e->arity() == 1 && containerReceiver(e->signature[1]) == containerType && e->returnType() == iterType) {
             hasEnd = true; break;
         }
     }

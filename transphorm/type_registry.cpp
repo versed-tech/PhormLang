@@ -593,6 +593,7 @@ bool TypeRegistry::copyMayDropConst(TypeInfo::ConstPointer type,
         case TypeInfo::Kind::TYPE_PARAM:    // unresolved: the specialization answers
         case TypeInfo::Kind::SCOPED_TYPE_ALIAS:
         case TypeInfo::Kind::VALUE_PARAM:
+        case TypeInfo::Kind::ALIAS_APPLY:
             return false;
         case TypeInfo::Kind::CONST_:        // unwrap() stripped both
         case TypeInfo::Kind::RVALUEREF:
@@ -2209,6 +2210,25 @@ void TypeRegistry::registerGenericTypeAlias(GenericTypeAlias alias, ISymbol modu
     genericAliasMap_[name].insert_or_assign(module, std::move(alias));
 }
 
+bool TypeRegistry::addGenericAliasSpecialization(ISymbol name, ISymbol module,
+                                                 GenericTypeAliasSpecialization spec) {
+    auto byName = genericAliasMap_.find(name);
+    if (byName == genericAliasMap_.end()) return false;
+    auto inModule = byName->second.find(module);
+    if (inModule == byName->second.end()) return false;
+    GenericTypeAlias& alias = inModule->second;
+    if (alias.typeParams.empty() || spec.pattern.size() != alias.typeParams.size()) return false;
+    alias.specializations.push_back(std::move(spec));
+    return true;
+}
+
+const GenericTypeAlias* TypeRegistry::genericTypeAliasOf(ISymbol name, ISymbol module) const {
+    auto byName = genericAliasMap_.find(name);
+    if (byName == genericAliasMap_.end()) return nullptr;
+    auto inModule = byName->second.find(module);
+    return inModule == byName->second.end() ? nullptr : &inModule->second;
+}
+
 const GenericTypeAlias* TypeRegistry::findGenericTypeAliasIn(ISymbol name,
                                                              const VisibleSet& visible,
                                                              std::vector<ISymbol>* ambiguousModules) const {
@@ -2443,13 +2463,21 @@ void TypeRegistry::propagateTemplateFlagsToSpecializations(
 void TypeRegistry::propagateTemplateIteratorTypeToSpecializations(
     TypeInfo::ConstPointer templateType, TypeInfo::ConstPointer templateIterType) {
     if (!templateType || !templateIterType) return;
+    TYPES_LOG("propagateIter: template '" << templateType->name.c_str() << "' ptr=" << templateType
+              << " iter '" << templateIterType->name.c_str() << "'");
 
     for (auto& [name, moduleMap] : genericTemplates_) {
         for (auto& [mod, tmpl] : moduleMap) {
             if (tmpl.templateTypeInfo != templateType) continue;
+            TYPES_LOG("propagateIter:   owner '" << name.c_str() << "' with " << tmpl.specializations.size()
+                      << " specialization(s)");
             for (auto& [typeArgs, specType] : tmpl.specializations) {
                 if (!specType || specType == templateType) continue;
-                if (specType->iteratorType) continue;  // already substituted
+                if (specType->iteratorType) {   // already substituted
+                    TYPES_LOG("propagateIter:   '" << specType->name.c_str() << "' already has iterator '"
+                              << specType->iteratorType->name.c_str() << "'");
+                    continue;
+                }
                 if (typeArgs.size() != tmpl.typeParams.size()) continue;
 
                 // Rebuild bindings exactly as specializeGenericType does:
@@ -2459,11 +2487,15 @@ void TypeRegistry::propagateTemplateIteratorTypeToSpecializations(
                     bindings[getTypeParam(i)->name] = typeArgs[i];
                     bindings[tmpl.typeParams[i]] = typeArgs[i];
                 }
-                auto* mut = const_cast<TypeInfo*>(specType);
-                mut->iteratorType = substituteType(templateIterType, bindings, tmpl.module, nullptr);
+                // The traits too, as deriveSpecializationIteratorType gives them: given only
+                // the iterator type, a `Run<int>` specialized before `begin`/`end` were
+                // registered read as not iterable, and since its iterator type was already
+                // set the derivation never ran to supply them.
+                adoptTemplateIteration(specType, templateType,
+                                       substituteType(templateIterType, bindings, tmpl.module, nullptr));
                 TYPES_LOG("propagateIter: '" << specType->name.c_str()
                           << "' iteratorType -> '"
-                          << (mut->iteratorType ? mut->iteratorType->name.c_str() : "null")
+                          << (specType->iteratorType ? specType->iteratorType->name.c_str() : "null")
                           << "'");
             }
         }
@@ -2537,13 +2569,17 @@ void TypeRegistry::deriveSpecializationIteratorType(TypeInfo::ConstPointer specT
     std::unordered_set<const TypeInfo*> seen;
     if (!derived || typeHasTypeParam(derived, seen)) return;
 
-    auto* mut = const_cast<TypeInfo*>(specType);
-    mut->iteratorType = derived;
-    uint64_t inherited = ti->flags & ~bits_.BUILTIN;
-    if (inherited) addTypeFlags(specType, inherited);
+    adoptTemplateIteration(specType, ti, derived);
     TYPES_LOG("deriveSpecIter: '" << specType->name.c_str()
               << "' iteratorType -> '" << derived->name.c_str()
               << "' (template '" << ti->name.c_str() << "')");
+}
+
+void TypeRegistry::adoptTemplateIteration(TypeInfo::ConstPointer specType, TypeInfo::ConstPointer templateType,
+                                          TypeInfo::ConstPointer iterType) {
+    const_cast<TypeInfo*>(specType)->iteratorType = iterType;
+    const uint64_t inherited = templateType->flags & ~bits_.BUILTIN;
+    if (inherited) addTypeFlags(specType, inherited);
 }
 
 // Static type predicate: can this type potentially require cleanup?
@@ -2849,6 +2885,25 @@ TypeInfo::ConstPointer TypeRegistry::substituteType(
         return registerScopedTypeAlias(resolved, type->scopedAliasName);
     }
 
+    // Alias<args> deferred for its specialization -- expanded with the arguments substituted,
+    // or deferred again while they still hold parameters.
+    if (type->kind == TypeInfo::Kind::ALIAS_APPLY) {
+        std::vector<TypeInfo::ConstPointer> args;
+        bool changed = false;
+        for (TypeInfo::ConstPointer a : type->genericTypeArgs) {
+            args.push_back(sub(a));
+            changed = changed || args.back() != a;
+        }
+        if (!changed) return type;
+        const GenericTypeAlias* alias = genericTypeAliasOf(type->genericBase, type->module);
+        if (!alias) {
+            throw std::runtime_error("type alias '" + std::string(type->genericBase.c_str()) + "' of module '" +
+                                     type->module.c_str() + "' is not registered where '" + type->name.c_str() +
+                                     "' is expanded");
+        }
+        return specializeGenericAlias(*alias, args);
+    }
+
     // Callable types: substitute param types and return type
     if (type->kind == TypeInfo::Kind::CLOSURE || type->kind == TypeInfo::Kind::LAMBDA ||
         type->kind == TypeInfo::Kind::FUNCTION_PTR) {
@@ -3007,6 +3062,25 @@ void TypeRegistry::pushCtorDtorTemplates(
         // `function<T> Array(…) -> Array<T>` has name `Array`). Don't
         // overwrite it.
         auto oldFuncType = cloned->functionDecl.type;
+        // THE CONSTRUCTOR'S PARAMETERS ARE ITS OWN, bound by what it returns, not by position
+        // from the type's: `function<T> span(const Array<T> a) -> span<const T>` builds
+        // `span<const int>` with T = int, and cannot build `span<int>` at all. Bound by
+        // position, `span<const int>` gave it T = const int and formed `Array<const int>`,
+        // whose copy and destructor cannot compile, at every mention of the type.
+        if (specialized && !oldFuncType->fields.types.empty()) {
+            const TypeInfo::ConstPointer ret = oldFuncType->fields.types[0];
+            const TypeInfo::ConstPointer built = specialized->unwrap();
+            if (ret && !ret->genericTypeArgs.empty() &&
+                ret->genericTypeArgs.size() == built->genericTypeArgs.size()) {
+                std::unordered_map<ISymbol, TypeInfo::ConstPointer> byReturn;
+                if (!matchTypePattern(ret, built, byReturn)) {
+                    CTORDTOR_LOG("SKIP ctor template returning '" << ret->name.c_str()
+                                 << "', which is not '" << built->name.c_str() << "'");
+                    continue;
+                }
+                for (const auto& [param, type] : byReturn) ctorBindings[param] = type;
+            }
+        }
         TypeInfo::Signature newSig;
         bool ownTypeParam = false;
         for (auto t : oldFuncType->fields.types) {
@@ -3103,48 +3177,151 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericAlias(
         throw std::runtime_error("specializeGenericAlias: '" + std::string(alias.name.c_str()) + "' takes "
             + std::to_string(alias.typeParams.size()) + " type arguments, given " + std::to_string(args.size()));
     }
-    // An argument built from the alias's parameters (`V[]` in `using<K, V> Index = omap<K, V[]>;`)
-    // holds the alias's positional placeholders: substituted here, as a generic's signature is.
+    // Which specialization applies is settled by the arguments' shapes, so it waits for them.
+    if (!alias.specializations.empty()) {
+        for (TypeInfo::ConstPointer a : args)
+            if (a && a->hasUnresolvedParams()) return registerAliasApply(alias.name, alias.module, args);
+    }
+    // The most specific matching specialization: the one whose pattern has the most structure
+    // (nodes that are not placeholders), as C++ orders partial specializations for the common
+    // case of one more specific than another.
+    auto structure = [](TypeInfo::ConstPointer t) {
+        int n = 0;
+        std::vector<TypeInfo::ConstPointer> work{t};
+        while (!work.empty()) {
+            TypeInfo::ConstPointer x = work.back();
+            work.pop_back();
+            if (!x || x->kind == TypeInfo::Kind::TYPE_PARAM) continue;
+            ++n;
+            if (x->base) work.push_back(x->base);
+            for (TypeInfo::ConstPointer g : x->genericTypeArgs) work.push_back(g);
+            if (x->kind == TypeInfo::Kind::FUNCTION_PTR || x->kind == TypeInfo::Kind::CLOSURE ||
+                x->kind == TypeInfo::Kind::LAMBDA)
+                for (TypeInfo::ConstPointer f : x->fields.types) work.push_back(f);
+        }
+        return n;
+    };
+    const GenericTypeAliasSpecialization* best = nullptr;
+    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bestBindings;
+    int bestScore = -1;
+    bool tie = false;
+    for (const GenericTypeAliasSpecialization& spec : alias.specializations) {
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer> b;
+        bool matches = true;
+        for (size_t i = 0; i < args.size() && matches; ++i) matches = matchTypePattern(spec.pattern[i], args[i], b);
+        if (!matches) continue;
+        int score = 0;
+        for (TypeInfo::ConstPointer p : spec.pattern) score += structure(p);
+        if (score > bestScore) {
+            best = &spec;
+            bestBindings = std::move(b);
+            bestScore = score;
+            tie = false;
+        } else if (score == bestScore) {
+            tie = true;
+        }
+    }
+    if (best && tie) {
+        std::string spelled;
+        for (size_t i = 0; i < args.size(); ++i) spelled += (i ? ", " : "") + moduleQualifiedSpelling(args[i]);
+        throw std::runtime_error("type alias '" + std::string(alias.name.c_str()) + "<" + spelled +
+                                 ">' matches two of its specializations, neither more specific");
+    }
+    // A specialization whose target names its own alias (`using<T> X<T*> = X<T**>;`) would
+    // expand without end.
+    thread_local int depth = 0;
+    struct Depth {
+        int& d;
+        explicit Depth(int& x) : d(x) { ++d; }
+        ~Depth() { --d; }
+    } nested(depth);
+    if (depth > 64) {
+        throw std::runtime_error("type alias '" + std::string(alias.name.c_str()) +
+                                 "' expands through itself without end");
+    }
+    if (best) return substituteType(best->target, bestBindings, alias.module, nullptr);
+    // The alias's own target. A target that is itself a generic alias (`using<T> SqliteResult =
+    // SqlResult<T>;`) was expanded when it was parsed, or deferred, and substitution expands it.
     std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
     for (size_t i = 0; i < args.size(); ++i) bindings[getTypeParam(i)->name] = args[i];
-    std::vector<TypeInfo::ConstPointer> targetArgs;
-    for (const auto& arg : alias.targetArgs) {
-        if (arg.concrete) {
-            targetArgs.push_back(substituteType(arg.concrete, bindings, alias.module, nullptr));
-            continue;
-        }
-        auto it = std::find(alias.typeParams.begin(), alias.typeParams.end(), arg.paramName);
-        if (it == alias.typeParams.end()) {
-            throw std::runtime_error("specializeGenericAlias: '" + std::string(alias.name.c_str())
-                + "' target names '" + arg.paramName.c_str() + "', which is not one of its parameters");
-        }
-        targetArgs.push_back(args[static_cast<size_t>(it - alias.typeParams.begin())]);
+    return substituteType(alias.target, bindings, alias.module, nullptr);
+}
+
+TypeInfo::ConstPointer TypeRegistry::registerAliasApply(ISymbol aliasName, ISymbol module,
+                                                        const std::vector<TypeInfo::ConstPointer>& args) {
+    TypeInfo app = TypeInfo::create(TypeInfo::Kind::ALIAS_APPLY);
+    const std::string spelled = specializationSpelling(aliasName, args);
+    app.name = ISymbol::intern(spelled.c_str(), spelled.size());
+    app.module = module;
+    app.genericBase = aliasName;
+    app.genericTypeArgs = args;
+    app.size = 0;
+    const ISymbol key = app.name;
+    return internNew(key, module, std::move(app)).first;
+}
+
+bool TypeRegistry::matchTypePattern(TypeInfo::ConstPointer pattern, TypeInfo::ConstPointer concrete,
+                                    std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    if (!pattern || !concrete) return pattern == concrete;
+    // A value parameter (`$vp:0` in `pool<$0, $vp:0>`) binds its constant as a type
+    // parameter binds its type.
+    if (pattern->kind == TypeInfo::Kind::TYPE_PARAM ||
+        (pattern->kind == TypeInfo::Kind::VALUE_PARAM && concrete->kind == TypeInfo::Kind::VALUE_CONST)) {
+        auto [it, inserted] = bindings.emplace(pattern->name, concrete);
+        return inserted || it->second == concrete;
     }
-    // A target that is itself a generic alias (`using<T> SqliteResult = SqlResult<T>;`) is
-    // expanded with the arguments just substituted. A chain this deep is a cycle.
-    if (!findGenericTemplate(alias.targetName, alias.targetModule)) {
-        auto byName = genericAliasMap_.find(alias.targetName);
-        if (byName != genericAliasMap_.end()) {
-            auto inModule = byName->second.find(alias.targetModule);
-            if (inModule != byName->second.end()) {
-                thread_local int depth = 0;
-                if (depth > 64)
-                    throw std::runtime_error("specializeGenericAlias: '" + std::string(alias.name.c_str())
-                        + "' names generic aliases in a cycle");
-                ++depth;
-                TypeInfo::ConstPointer expanded = nullptr;
-                try {
-                    expanded = specializeGenericAlias(inModule->second, targetArgs);
-                } catch (...) {
-                    --depth;
-                    throw;
-                }
-                --depth;
-                return expanded;
-            }
-        }
+    if (pattern == concrete) return true;
+    if (pattern->kind != concrete->kind) return false;
+    switch (pattern->kind) {
+        case TypeInfo::Kind::CONST_:
+        case TypeInfo::Kind::POINTER:
+        case TypeInfo::Kind::RVALUEREF:
+            return matchTypePattern(pattern->base, concrete->base, bindings);
+        case TypeInfo::Kind::BUFFER:
+            return pattern->size / std::max<size_t>(pattern->base ? pattern->base->size : 1, 1) ==
+                       concrete->size / std::max<size_t>(concrete->base ? concrete->base->size : 1, 1) &&
+                   matchTypePattern(pattern->base, concrete->base, bindings);
+        case TypeInfo::Kind::FUNCTION_PTR:
+        case TypeInfo::Kind::CLOSURE:
+        case TypeInfo::Kind::LAMBDA:
+            if (pattern->fields.types.size() != concrete->fields.types.size()) return false;
+            for (size_t i = 0; i < pattern->fields.types.size(); ++i)
+                if (!matchTypePattern(pattern->fields.types[i], concrete->fields.types[i], bindings)) return false;
+            return true;
+        default:
+            // A generic's specialization: the same template, its arguments matched pairwise.
+            // Any other type matches only itself, which `pattern == concrete` answered.
+            if (pattern->genericBase.empty() || pattern->genericBase != concrete->genericBase ||
+                pattern->module != concrete->module ||
+                pattern->genericTypeArgs.size() != concrete->genericTypeArgs.size())
+                return false;
+            for (size_t i = 0; i < pattern->genericTypeArgs.size(); ++i)
+                if (!matchTypePattern(pattern->genericTypeArgs[i], concrete->genericTypeArgs[i], bindings))
+                    return false;
+            return true;
     }
-    return specializeGenericType(alias.targetName, alias.targetModule, targetArgs);
+}
+
+void TypeRegistry::recordTemplateTypeInfo(GenericTypeTemplate* tmpl, ISymbol name, ISymbol module,
+                                          const std::vector<TypeInfo::ConstPointer>& concreteTypes,
+                                          TypeInfo::ConstPointer result) {
+    if (tmpl->templateTypeInfo) return;
+    for (auto t : concreteTypes)
+        if (!t || t->kind != TypeInfo::Kind::TYPE_PARAM) return;
+    // Normalized to the canonical params ($0, $1, ...), so that Array<$1> from an outer
+    // HMap<K,V> context becomes Array<$0>, Array's own first param.
+    bool canonical = true;
+    for (size_t i = 0; i < concreteTypes.size(); ++i) {
+        if (concreteTypes[i] != getTypeParam(i)) { canonical = false; break; }
+    }
+    if (canonical) {
+        tmpl->templateTypeInfo = result;
+        return;
+    }
+    std::vector<TypeInfo::ConstPointer> canonicalParams;
+    for (size_t i = 0; i < concreteTypes.size(); ++i) canonicalParams.push_back(getTypeParam(i));
+    if (auto canonicalResult = specializeGenericType(name, module, canonicalParams))
+        tmpl->templateTypeInfo = canonicalResult;
 }
 
 TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
@@ -3197,6 +3374,8 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
             // Re-push templates so the type checker registers this specialization's
             // ctor/dtor callables if they are not registered yet.
             pushCtorDtorTemplates(tmpl, bindings, result);
+
+            recordTemplateTypeInfo(tmpl, name, module, concreteTypes, result);
 
             // A reused specialization (e.g. one deserialized from a .pmod via
             // registerStruct) never went through the new-specialization path
@@ -3304,34 +3483,7 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
         tmpl->specializations[concreteTypes] = result;
     }
 
-    // If this specialization used all TYPE_PARAM arguments (e.g., HMap<K,V>),
-    // record it as the template's parameterized type for flag propagation.
-    // Normalize to canonical params ($0, $1, ...) so that Array<$1> from an
-    // outer HMap<K,V> context becomes Array<$0> — Array's own first param.
-    bool allTypeParams = true;
-    for (auto t : concreteTypes) {
-        if (!t || t->kind != TypeInfo::Kind::TYPE_PARAM) { allTypeParams = false; break; }
-    }
-    if (allTypeParams && !tmpl->templateTypeInfo) {
-        // Check if params are already canonical ($0, $1, ...)
-        bool canonical = true;
-        for (size_t i = 0; i < concreteTypes.size(); ++i) {
-            if (concreteTypes[i] != getTypeParam(i)) { canonical = false; break; }
-        }
-        if (canonical) {
-            tmpl->templateTypeInfo = result;
-        } else {
-            // Re-specialize with canonical params
-            std::vector<TypeInfo::ConstPointer> canonicalParams;
-            for (size_t i = 0; i < concreteTypes.size(); ++i) {
-                canonicalParams.push_back(getTypeParam(i));
-            }
-            auto canonicalResult = specializeGenericType(name, module, canonicalParams);
-            if (canonicalResult) {
-                tmpl->templateTypeInfo = canonicalResult;
-            }
-        }
-    }
+    recordTemplateTypeInfo(tmpl, name, module, concreteTypes, result);
 
     // Copy all flags from the parameterized type to this concrete specialization.
     // e.g., umap<K,V> has ITERABLE|KEY_VALUE → copy to umap<int,int>

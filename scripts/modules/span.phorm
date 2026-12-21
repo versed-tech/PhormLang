@@ -16,12 +16,21 @@
 // span is for passing DOWN, not for storing in a struct or returning from a
 // function that owns the storage.
 //
-// ONE TYPE, NOT TWO. C++ needs `span<const T>` because `const std::span<T>`
-// only stops you reassigning the span and its `data()` still permits writes.
-// Here `const span<T>` IS the read-only view because of the API, not the type:
-// const is shallow, as in C++, but every reader taking a const span hands back a
-// `const T*` or a copy, and the writable `data` / `[]` take a mutable span, which
-// a const one cannot bind.
+// TWO CONSTS, AS IN C++. The ELEMENTS' const is in the type: `span<const T>` is the
+// read-only view, and it is what a reader takes. It accepts read-only data (a
+// `const T*` and its length, a `const T[]`), and any `span<T>` converts to it
+// implicitly, as a `T*` passes where a `const T*` is wanted. A `const span<T>` would
+// not do: it can still hand out nothing writable (every accessor a const span
+// reaches returns a `const T*` or a copy), but it cannot be built over data the
+// caller holds read-only, so a reader taking one forces its callers to drop const.
+//
+// The SPAN's own const is the parameter rule every read-only parameter follows: the
+// function does not rebind or narrow its view. A span is passed by value, so it
+// never reaches the caller. So:
+//
+//     function total(const span<const double> xs) -> double   // reads
+//     function parse(span<const char> rest) -> Token           // reads, consumes its view
+//     function fill(span<double> out, double v) -> void        // writes through it
 //
 // ITS OWN MODULE, not part of `array`, and the reason is the point of the type.
 // A span views ANY contiguous run of `T` -- a `T<N>` stack buffer, a raw
@@ -31,6 +40,7 @@
 // narrower than what it does. The dependency runs one way, span -> array, for
 // the converting constructor below; `array` does not import span.
 import array;
+import type_traits;
 
 export struct<T> span {
     using element_type = T;
@@ -53,6 +63,19 @@ export function<T> span(const span<T>* src) -> span<T> {
     return result;
 }
 
+// The read-only view of a span: `span<T>` to `span<const T>`, implicit wherever a
+// reader's `span<const T>` parameter meets a `span<T>`. The source's element is
+// `remove_const<T>`, so the signature is the rule: const may be added, and nothing else
+// converts (a `span<Point>` is no `span<int>`, which a free source element type U
+// accepted, leaving only the body to refuse it). The source comes by value, the form an
+// implicit conversion passes it in.
+export function<T> span(span<remove_const<T>> src) -> span<T> {
+    span<T> result;
+    result.ptr =@ src.ptr;
+    result.length = src.length;
+    return result;
+}
+
 // The explicit form. `n` is taken on trust -- this is the raw-pointer escape
 // hatch, and nothing here can check it.
 export function<T> span(T* p, size_t n) -> span<T> {
@@ -65,8 +88,24 @@ export function<T> span(T* p, size_t n) -> span<T> {
 // From an owning Array<T>. NOT implicit from a TEMPORARY: the view would
 // outlive the array and Phorm's auto-deref hides the dangle at the use site.
 // LLVM hit this hard enough to delete ArrayRef's rvalue-vector constructor.
-export function<T> span(Array<T> a) -> span<T> {
+//
+// THE ARRAY'S ELEMENT IS `remove_const<T>`: an array becomes a `span<T>` or a
+// `span<const T>`, and in both the array is an `Array<double>`. A target that names
+// the view (`span<const double> v = arr`, a reader's parameter) gives T = const double;
+// a bare `span(arr)` reads T = double off the array. Spelled `Array<T>`, the first
+// would form `Array<const double>` -- a type whose copy and destructor cannot
+// compile -- merely to rule the candidate out.
+//
+// A const array gives only the read-only view (its `a.ptr` is a `const T*`), so its
+// form returns one.
+export function<T> span(Array<remove_const<T>> a) -> span<T> {
     span<T> result;
+    result.ptr =@ a.ptr;
+    result.length = len(a);
+    return result;
+}
+export function<T> span(const Array<T> a) -> span<const T> {
+    span<const T> result;
     result.ptr =@ a.ptr;
     result.length = len(a);
     return result;
@@ -79,11 +118,13 @@ export function<T> span(Array<T> a) -> span<T> {
 // by-value buffer parameter would be the CALLEE's copy, so the returned span
 // would point into a frame that is gone the moment it returns -- the same dangle
 // as viewing a temporary, just harder to see. Auto-ref supplies the `&`, so call
-// sites still read `span<int>(buf)`.
+// sites still read `span<int>(buf)`. Being a pointer, it is an explicit call's
+// (`total(span(buf))`): an implicit conversion hands its constructor the value.
 //
 // `N` is a non-type (value) parameter inferred from the buffer, the same shape
-// as `Array<T>`'s converting constructor.
-export function<T, size_t N> span(T<N>* buf) -> span<T> {
+// as `Array<T>`'s converting constructor; the element is `remove_const<T>` as the
+// array's above.
+export function<T, size_t N> span(remove_const<T><N>* buf) -> span<T> {
     span<T> result;
     result.ptr =@ T*(buf);
     result.length = N;
@@ -126,19 +167,29 @@ export function<T> back(const span<T>* sp) -> T {
     return sp.ptr[sp.length - 1];
 }
 
-// `data` deliberately takes a NON-const span and returns a writable `T*`.
-// Handing a mutable pointer out of a `const span<T>` would launder the const
-// away, which is the one thing this design exists to prevent.
+// `data` comes as a pair, as `[]` does: a mutable span hands out a writable `T*`, a
+// const one only a `const T*`. Handing a mutable pointer out of a `const span<T>`
+// would launder the const away.
 export function<T> data(span<T>* sp) -> T* {
+    return sp.ptr;
+}
+export function<T> data(const span<T>* sp) -> const T* {
     return sp.ptr;
 }
 
 // The first element and one past the last, as an Array's: what a for-each and the `algorithm`
-// module's in-place routines (sort over a pointer run) walk. Non-const, as `data` is.
+// module's in-place routines (sort over a pointer run) walk. A pair, as `data` is: a reader's
+// `const span<const T>` walks its elements through the const half.
 export function<T> begin(span<T>* sp) -> T* {
     return sp.ptr;
 }
 export function<T> end(span<T>* sp) -> T* {
+    return sp.ptr +@ sp.length;
+}
+export function<T> begin(const span<T>* sp) -> const T* {
+    return sp.ptr;
+}
+export function<T> end(const span<T>* sp) -> const T* {
     return sp.ptr +@ sp.length;
 }
 
@@ -166,10 +217,10 @@ export operator<T> [] (const span<T>* sp, size_t i) -> const T* {
 // inside a const parameter `sp.ptr` is a `const T*`, and `out.ptr =@ sp.ptr` is
 // rejected as "no matching overload for '=@' with int* and const int*".
 //
-// So a const span can be READ (len / empty / at / front / back, all
-// value-returning) but cannot yield a pointer or a sub-view. "A sub-view of
-// read-only elements" would need an element-const view (`span<const T>`), which
-// this design does not have; this is the call site that would want it.
+// So a `const span<T>` can be READ but not sliced. A view of read-only elements
+// is the one that slices: a reader's `const span<const T>` passes here as a
+// `span<const T>` (its `ptr` is a `const T*` either way), and its sub-view is
+// read-only too.
 export function<T> subspan(span<T> sp, size_t start) -> span<T> {
     span<T> out;
     if (start >= sp.length) {

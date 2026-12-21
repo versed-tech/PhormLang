@@ -909,14 +909,11 @@ TypeInfo::ConstPointer Parser::resolveNamedType() {
 
         auto aliasExpansion = lexer.callables().types().specializeGenericAlias(*genericAlias, aliasArgs);
         if (!aliasExpansion) {
-            // The alias target (e.g. Result in `using<T> OdbcResult =
-            // Result<string, T>`) isn't a known type here — almost always a
-            // missing import of the module that defines it. Without this the
-            // null silently propagates and the caller reports a misleading
-            // "Expected return type" / "Expected type" at every use site.
+            // An alias with no target type: one an import could not rebuild. Without this the
+            // null silently propagates and the caller reports a misleading "Expected return
+            // type" / "Expected type" at every use site.
             reportError("Generic type alias '" + std::string(firstName.c_str())
-                + "' expands to unknown type '" + std::string(genericAlias->targetName.c_str())
-                + "' — is the module that defines it imported?");
+                + "' has no target type here");
             return nullptr;
         }
         return aliasExpansion;
@@ -4353,11 +4350,68 @@ std::unique_ptr<Node> Parser::parseUsingDecl() {
     ISymbol aliasName = current.lexeme;
     rejectBuiltinTypeName(aliasName, current, "type alias");
     advance();
+
+    // A generic alias's parameters are its own positional placeholders while its pattern and
+    // type parse, so both may be built from them (`using<K, V> Index = omap<K, V[]>;`,
+    // `using<T> remove_const<const T> = T;`): types holding placeholders, substituted when the
+    // alias is applied. The scope is the alias's alone and is emptied again on every exit, an
+    // error return included. (Declarations are top level, so there is no enclosing scope to
+    // see through.)
+    struct AliasParamScope {
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer>& scope;
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer> outer;
+        explicit AliasParamScope(std::unordered_map<ISymbol, TypeInfo::ConstPointer>& s)
+            : scope(s), outer(std::move(s)) { scope.clear(); }
+        ~AliasParamScope() { scope = std::move(outer); }
+    } aliasParamScope(typeParamScope_);
+    for (size_t i = 0; i < typeParams.size(); ++i)
+        typeParamScope_[typeParams[i]] = lexer.callables().types().getTypeParam(i);
+
+    // `Name<pattern>`: a specialization of the generic alias `Name`, applied to arguments of
+    // the pattern's shape (C++'s partial specialization of an alias template).
+    std::vector<TypeInfo::ConstPointer> pattern;
+    if (current.lexeme == sym::OP_LT) {
+        if (typeParams.empty()) {
+            reportError("A specialization of '" + std::string(aliasName.c_str())
+                + "' declares its own parameters: `using<T> " + aliasName.c_str() + "<pattern> = Type;`");
+            return makeErrorAt(usingStartTok);
+        }
+        lexer.enterTypeContext();
+        advance();  // consume '<'
+        do {
+            auto argType = parseTypeArgument();
+            if (!argType) {
+                lexer.leaveTypeContext();
+                reportError("Expected type in the pattern of a specialization of '"
+                    + std::string(aliasName.c_str()) + "'");
+                return makeErrorAt(usingStartTok);
+            }
+            pattern.push_back(argType);
+        } while (matchPunct(","));
+        if (!match(Token::Type::TYPE_GT)) {
+            lexer.leaveTypeContext();
+            reportError("Expected '>' after the pattern of a specialization of '"
+                + std::string(aliasName.c_str()) + "'");
+            return makeErrorAt(usingStartTok);
+        }
+        lexer.leaveTypeContext();
+    }
+
     if (current.lexeme != sym::OP_ASSIGN) {
         reportError("Expected '=' in using declaration");
         return makeErrorAt(usingStartTok);
     }
     advance();  // consume '='
+
+    // The aliased type failed to parse: its own error ("Unknown type 'X'") names the cause,
+    // so this one is added only when it reported none, and the rest of the declaration is
+    // skipped rather than read as the next one (`<T>;` as an expression).
+    const size_t errorsBeforeTarget = diag.numErrors();
+    auto targetFailed = [&]() {
+        if (diag.numErrors() == errorsBeforeTarget) reportError("Expected type in using declaration");
+        synchronize();
+        return makeErrorAt(usingStartTok);
+    };
 
     if (typeParams.empty()) {
         // Type-position `#graft` is recognized inside parseType (in
@@ -4377,10 +4431,7 @@ std::unique_ptr<Node> Parser::parseUsingDecl() {
                               && targetType->name == aliasName);
         pendingGraftAliasName_ = ISymbol();
         pendingGraftAliasKind_ = GraftAliasKind::None;
-        if (!targetType) {
-            reportError("Expected type in using declaration");
-            return makeErrorAt(usingStartTok);
-        }
+        if (!targetType) return targetFailed();
         // On a PLAIN alias the keyword is redundant -- the target's kind is
         // already known -- so it is allowed but treated as an assertion and
         // checked. Redundant-and-verified beats redundant-and-ignored: the
@@ -4414,110 +4465,35 @@ std::unique_ptr<Node> Parser::parseUsingDecl() {
         // On import, the loader routes empty-param aliases to registerTypeAlias.
         GenericTypeAlias ga;
         ga.name = aliasName;
-        ga.concreteTarget = targetType;
-        // targetType->name is the MANGLED specialization name (e.g.
-        // "Result<string,i64>") and the resolver rebuilds the type from the BASE
-        // template name plus targetArgs, so what is wanted is the template --
-        // which the type records. `genericBase` is empty for a non-specialization,
-        // where the name IS the answer.
-        ga.targetName = !targetType->genericBase.empty()
-            ? targetType->genericBase
-            : targetType->name;
-        ga.targetModule = targetType->module;
-        // The LHS has zero type params, so every RHS type arg is concrete; carry
-        // them so the alias round-trips through the pmod. Without them,
-        // `using Thread = Result<string,i64>` would export with no args and an
-        // importer would rebuild the bare template. Mirrors the generic branch, which
-        // already records concrete args via GenericTypeAliasArg::concrete.
-        for (auto argT : targetType->genericTypeArgs) {
-            GenericTypeAliasArg arg;
-            arg.concrete = argT;
-            ga.targetArgs.push_back(arg);
-        }
+        ga.target = targetType;
         lexer.callables().types().registerGenericTypeAlias(ga, lexer.context().compileUnit);
         return nullptr;
     }
 
-    // Generic alias: using<T> Name = GenericType<..., T, ...>;
-    if (current.type != Token::Type::IDENTIFIER) {
-        reportError("Expected generic type name in using declaration");
-        return makeErrorAt(usingStartTok);
-    }
-    ISymbol targetName = current.lexeme;
-    advance();
-
-    std::vector<ISymbol> ambiguousTemplates;
-    auto* targetTemplate =
-        lexer.callables().types().findGenericTemplateIn(targetName, visibleHere(), &ambiguousTemplates);
-    if (!ambiguousTemplates.empty()) {
-        reportAmbiguousGeneric(targetName, ambiguousTemplates);
-        return makeErrorAt(usingStartTok);
-    }
-    ISymbol targetModule = targetTemplate ? targetTemplate->module : sym::NO_MODULE;
-    // Or another generic alias (`using<T> SqliteResult = SqlResult<T>;`), which
-    // specializeGenericAlias expands in turn.
-    if (!targetTemplate) {
-        std::vector<ISymbol> ambiguousTargets;
-        const GenericTypeAlias* targetAlias =
-            lexer.callables().types().findGenericTypeAliasIn(targetName, visibleHere(), &ambiguousTargets);
-        if (!ambiguousTargets.empty()) {
-            reportAmbiguousGeneric(targetName, ambiguousTargets);
-            return makeErrorAt(usingStartTok);
-        }
-        if (targetAlias) targetModule = targetAlias->module;
-    }
-
-    if (current.lexeme != sym::OP_LT) {
-        reportError("Expected '<' after generic type name in using declaration");
-        return makeErrorAt(usingStartTok);
-    }
-    lexer.enterTypeContext();
-    advance();  // consume '<'
-
-    // The alias's parameters are its own positional placeholders while its arguments parse, so
-    // an argument may be built from them (`using<K, V> Index = omap<K, V[]>;`): such an argument
-    // is a type holding placeholders, substituted when the alias is specialized. The scope is
-    // the alias's alone and is emptied again on every exit, an error return included.
-    struct AliasParamScope {
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer>& scope;
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> outer;
-        explicit AliasParamScope(std::unordered_map<ISymbol, TypeInfo::ConstPointer>& s)
-            : scope(s), outer(std::move(s)) { scope.clear(); }
-        ~AliasParamScope() { scope = std::move(outer); }
-    } aliasParamScope(typeParamScope_);
-    for (size_t i = 0; i < typeParams.size(); ++i)
-        typeParamScope_[typeParams[i]] = lexer.callables().types().getTypeParam(i);
-
-    std::vector<GenericTypeAliasArg> targetArgs;
-    do {
-        auto argType = parseTypeArgument();
-        if (!argType) {
-            reportError("Expected type argument in using declaration");
-            lexer.leaveTypeContext();
-            return makeErrorAt(usingStartTok);
-        }
-        GenericTypeAliasArg arg;
-        for (size_t i = 0; i < typeParams.size() && arg.paramName.empty(); ++i) {
-            if (argType == lexer.callables().types().getTypeParam(i)) arg.paramName = typeParams[i];
-        }
-        if (arg.paramName.empty()) arg.concrete = argType;
-        targetArgs.push_back(arg);
-    } while (matchPunct(","));
-
-    if (!match(Token::Type::TYPE_GT)) {
-        lexer.leaveTypeContext();
-        reportError("Expected '>' in using declaration");
-        return makeErrorAt(usingStartTok);
-    }
-    lexer.leaveTypeContext();
+    // Generic alias `using<T> Name = Type;`, or a specialization of one.
+    const bool isSpecialization = !pattern.empty();
+    TypeInfo::ConstPointer target = parseType();
+    if (!target) return targetFailed();
     if (!expectPunct(";")) return makeErrorAt(usingStartTok);
+
+    if (isSpecialization) {
+        GenericTypeAliasSpecialization spec;
+        spec.paramCount = typeParams.size();
+        spec.pattern = std::move(pattern);
+        spec.target = target;
+        if (!lexer.callables().types().addGenericAliasSpecialization(aliasName, lexer.context().compileUnit,
+                                                                    std::move(spec))) {
+            reportErrorAt(usingStartTok, "Specialization of '" + std::string(aliasName.c_str())
+                + "' needs its generic alias declared before it in this file, with one type argument per parameter");
+            return makeErrorAt(usingStartTok);
+        }
+        return nullptr;
+    }
 
     GenericTypeAlias alias;
     alias.name = aliasName;
     alias.typeParams = std::move(typeParams);
-    alias.targetName = targetName;
-    alias.targetModule = targetModule;
-    alias.targetArgs = std::move(targetArgs);
+    alias.target = target;
     lexer.callables().types().registerGenericTypeAlias(std::move(alias), lexer.context().compileUnit);
     return nullptr;
 }

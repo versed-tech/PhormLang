@@ -1,0 +1,18 @@
+// =============================================================================
+// type_traits.phorm: types computed from types
+// =============================================================================
+//
+// Generic aliases that rewrite their argument, written with alias specialization: the
+// alias's own target answers in general, and a specialization answers for arguments of
+// its pattern's shape (C++'s <type_traits>).
+//
+//   remove_const<T>     // T without its top-level const: remove_const<const double> is
+//                       // double, remove_const<double> is double
+//
+// A parameter spelled through one keeps its argument deducible:
+// `function<T> span(const Array<remove_const<T>> a) -> span<T>` reads an `Array<double>`
+// with T = double when nothing else names T, and with T = const double when the target is
+// a `span<const double>`, never forming an `Array<const double>`.
+
+export using<T> remove_const = T;
+export using<T> remove_const<const T> = T;

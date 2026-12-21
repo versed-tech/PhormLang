@@ -1049,6 +1049,19 @@ bool ModuleReader::resolveTypeEntryRound(const std::vector<bool>* scope, std::ve
                 break;
             }
 
+            case TEK_ALIAS_APPLY: {
+                // The arguments are its identity (they spell its name), so all of them first.
+                const auto& stored = shape_.typeEntries[i].genericArgs;
+                bool ready = true;
+                for (const auto& g : stored) ready = ready && g.typeId != 0 && canResolveTypeId(g.typeId);
+                if (!ready) break; // defer
+                std::vector<TypeInfo::ConstPointer> args;
+                for (const auto& g : stored) args.push_back(resolveEntryTypeId(g.typeId));
+                type = types_.registerAliasApply(getString(entry.genericBaseStringId),
+                                                 getString(entry.sourceModuleStringId), args);
+                break;
+            }
+
             case TEK_VALUE_CONST: {
                 // A leaf: no base type to resolve, so it can never defer.
                 // The value round-trips in `size`, and re-interning by value
@@ -2068,18 +2081,21 @@ bool ModuleReader::decodeInterfaceBody() {
     shape_.genericAliases.resize(hdr.genericAliasCount);
     for (uint32_t i = 0; i < hdr.genericAliasCount; i++) {
         auto& ga = shape_.genericAliases[i];
-        uint16_t typeParamCount, targetArgCount;
-        if (!read(ga.nameId) || !read(ga.targetNameId) || !read(ga.targetModuleId) ||
-            !read(ga.targetTypeId) || !read(typeParamCount) || !read(targetArgCount)) return false;
+        uint16_t typeParamCount, specCount;
+        if (!read(ga.nameId) || !read(ga.targetTypeId) || !read(typeParamCount) || !read(specCount))
+            return false;
 
         ga.typeParamIds.resize(typeParamCount);
         for (uint16_t p = 0; p < typeParamCount; p++) {
             if (!read(ga.typeParamIds[p])) return false;
         }
 
-        ga.targetArgs.resize(targetArgCount);
-        for (uint16_t a = 0; a < targetArgCount; a++) {
-            if (!read(ga.targetArgs[a].first) || !read(ga.targetArgs[a].second)) return false;
+        ga.specializations.resize(specCount);
+        for (auto& spec : ga.specializations) {
+            if (!read(spec.paramCount) || !read(spec.targetTypeId)) return false;
+            spec.patternTypeIds.resize(typeParamCount);
+            for (uint32_t& p : spec.patternTypeIds)
+                if (!read(p)) return false;
         }
     }
 
@@ -2433,19 +2449,18 @@ bool ModuleReader::resolveInterfaceBody(ModuleInterface& iface) {
 
         GenericTypeAlias alias;
         alias.name = getString(ga.nameId);
-        alias.targetName = getString(ga.targetNameId);
-        alias.targetModule = ga.targetModuleId ? getString(ga.targetModuleId) : ISymbol();
-        alias.concreteTarget = resolveTypeId(ga.targetTypeId);   // TYPE_NULLPTR -> none
+        alias.target = resolveTypeId(ga.targetTypeId);   // TYPE_NULLPTR -> none
 
         for (uint32_t tpId : ga.typeParamIds) {
             alias.typeParams.push_back(getString(tpId));
         }
 
-        for (const auto& targetArg : ga.targetArgs) {
-            GenericTypeAliasArg arg;
-            if (targetArg.first)  arg.concrete = resolveTypeId(targetArg.first);
-            if (targetArg.second) arg.paramName = getString(targetArg.second);
-            alias.targetArgs.push_back(arg);
+        for (const auto& stored : ga.specializations) {
+            GenericTypeAliasSpecialization spec;
+            spec.paramCount = stored.paramCount;
+            spec.target = resolveTypeId(stored.targetTypeId);
+            for (uint32_t p : stored.patternTypeIds) spec.pattern.push_back(resolveTypeId(p));
+            alias.specializations.push_back(std::move(spec));
         }
 
         iface.genericTypeAliases.push_back(std::move(alias));

@@ -1619,6 +1619,47 @@ TEST_CASE("module_alias_module: scoped alias target across a module boundary",
     std::filesystem::remove_all(dir);
 }
 
+// A generic alias's specializations cross a module boundary with it, and so does a generic
+// signature spelled through one: `count_of(Array<strip<T>>)` holds the deferred application
+// `strip<$0>`, which the importer reads back, deduces through and expands. The first Runtime
+// compiles the module and writes its pmod; the second loads that pmod.
+TEST_CASE("Generic alias specializations and a signature through one cross a module boundary",
+          "[modules][generic][alias]") {
+    auto dir = testTempDir() / "phorm_aliasspec_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream a(dir / "asmod.phorm");
+        a << "import array;\n"
+             "export using<T> pick = u8<1>;\n"
+             "export using<T> pick<T*> = u8<2>;\n"
+             "export using<T> pick<T**> = u8<3>;\n"
+             "export using<T> strip = T;\n"
+             "export using<T> strip<const T> = T;\n"
+             "export function<T> count_of(Array<strip<T>> a) -> size_t { return len(a); }\n"
+             "export function<T> width(T x) -> size_t { return sizeof<pick<T>>(); }\n";
+    }
+    const char* program =
+        "import array;\n"
+        "import asmod;\n"
+        "function main() -> int {\n"
+        "    int[] xs = [1, 2, 3];\n"
+        "    int v = 0;\n"
+        "    strip<const int> s = 4;\n"
+        "    s += 1;\n"
+        "    return int(sizeof<pick<int>>() * 10000 + sizeof<pick<int**>>() * 1000\n"
+        "               + width(&v) * 100 + count_of(xs) * 10) + s;\n"
+        "}\n";
+    for (int pass = 0; pass < 2; ++pass) {
+        INFO("pass " << pass << (pass == 0 ? " (compiles the module)" : " (loads its pmod)"));
+        auto result = runWithModuleDir(dir, "", program);
+        REQUIRE(result.has_value());
+        REQUIRE(*result == 13235);   // 1, 3, 2, 3 and 5
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 // `module_has_sig(char*, char*)` / `module_has_sig_text` -- the same query with
 // the signature as TEXT rather than a type argument.
 //

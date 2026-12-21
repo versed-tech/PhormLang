@@ -407,6 +407,7 @@ std::string whyNotCType(const TypeRegistry& types, TypeInfo::ConstPointer t, boo
     case TypeInfo::Kind::SCOPED_TYPE_ALIAS:
     case TypeInfo::Kind::VALUE_CONST:
     case TypeInfo::Kind::VALUE_PARAM:
+    case TypeInfo::Kind::ALIAS_APPLY:
         return "is not a concrete type";
     }
     throw std::logic_error("aot: unhandled TypeInfo::Kind");
