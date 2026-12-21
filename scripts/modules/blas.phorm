@@ -783,14 +783,15 @@ export function bad_argument(int position, const string why) -> BlasResult {
 }
 
 // The workspace a routine runs in: the caller's `work`, or, when that is null, `size`
-// elements allocated here and freed when the Workspace goes out of scope.
+// elements allocated here and freed when the Workspace goes out of scope. A size of 0
+// allocates nothing (p is then the caller's work, possibly null, and never read).
 export struct<T> Workspace {
     T* p;
     bool own;
 }
 export function<T> Workspace(T* work, i64 size) -> Workspace<T> {
     Workspace<T> ws;
-    ws.own = work ==@ null;
+    ws.own = work ==@ null && size > 0;
     ws.p =@ ws.own ? T*(alloc(size * i64(sizeof<T>()))) : work;
     return ws;
 }

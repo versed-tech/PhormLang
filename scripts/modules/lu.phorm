@@ -431,7 +431,9 @@ export function sgesv(Layout layout, i64 n, i64 nrhs, float* a, i64 lda, i64* ip
 // ---- potrf, potrs, posv: symmetric positive definite (Cholesky) --------------------------
 
 // The work potrs needs: its two triangular solves' (the factorization needs none).
+// One right-hand side is two ?trsv (potrs_core), which need no work.
 export function<T> potrs_work_size(T z, Layout layout, i64 n, i64 nrhs) -> i64 {
+    if (nrhs == 1) { return 0; }
     return vtrsm_work(z, layout, Side::Left, n, nrhs);
 }
 export function dpotrs_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return potrs_work_size(0.0, layout, n, nrhs); }

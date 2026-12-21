@@ -573,10 +573,13 @@ function position_cases() -> int {
     fails += ok("potrs nrhs < 0 is argument 4", position_of(dpotrs(cm, Uplo::Lower, 2, -1, &m[0], 2, &m[0], 2, null, 0)) == 4);
     fails += ok("potrs lda < n is argument 6", position_of(dpotrs(cm, Uplo::Lower, 3, 2, &m[0], 2, &m[0], 2, null, 0)) == 6);
     fails += ok("potrs ldb < nrhs (row) is argument 8", position_of(dpotrs(rm, Uplo::Lower, 2, 3, &m[0], 2, &m[0], 2, null, 0)) == 8);
-    fails += ok("potrs lwork short is argument 10", position_of(dpotrs(cm, Uplo::Lower, 200, 1, &m[0], 200, &m[0], 200, &m[0], 1)) == 10);
+    // One right-hand side is two ?trsv and needs no work, so a short lwork is checked at two.
+    fails += ok("potrs nrhs = 1 needs no work", dpotrs_work_size(cm, 200, 1) == 0);
+    fails += ok("posv nrhs = 1 needs no work", dposv_work_size(cm, 200, 1) == 0);
+    fails += ok("potrs lwork short is argument 10", position_of(dpotrs(cm, Uplo::Lower, 200, 2, &m[0], 200, &m[0], 200, &m[0], 1)) == 10);
     fails += ok("posv n < 0 is argument 3", position_of(dposv(cm, Uplo::Lower, -1, 1, &m[0], 1, &m[0], 1, null, 0)) == 3);
     fails += ok("posv ldb < n is argument 8", position_of(dposv(cm, Uplo::Lower, 3, 1, &m[0], 3, &m[0], 2, null, 0)) == 8);
-    fails += ok("posv lwork short is argument 10", position_of(dposv(cm, Uplo::Lower, 200, 1, &m[0], 200, &m[0], 200, &m[0], 1)) == 10);
+    fails += ok("posv lwork short is argument 10", position_of(dposv(cm, Uplo::Lower, 200, 2, &m[0], 200, &m[0], 200, &m[0], 1)) == 10);
     return fails;
 }
 
