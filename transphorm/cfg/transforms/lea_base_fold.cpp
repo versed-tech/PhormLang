@@ -172,6 +172,7 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
             bool dead = false;
             bool waitsForLowering = false;   // a MEM_COPY / MEM_ZERO address reads P
             bool baseMoved = false;          // RSP written since the lea (the epilogue's add)
+            bool afterLoweredCall = false;   // a lowered call since the lea, which may have written P
             const char* stop = "block end with the address live";
             size_t stopAt = instrs.size();
             for (size_t k = i + 1; k < instrs.size(); ++k) {
@@ -180,6 +181,14 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
                 stopAt = k;
                 if (in.op == Op::ASM_BLOCK) { stop = "an ASM_BLOCK"; break; }   // reads not in its operands
                 RegAddr rebased;
+                // After a lowered call P holds the lea's address only if the call kept it, which
+                // nothing here records: a read of P is the call's value as far as this can tell
+                // (the pointer `operator []` returns in RAX, folded as [rsp + C], read the zeroed
+                // temporary there instead).
+                if (afterLoweredCall && (foldInto(in, P, *la, rebased) || readsGpr(in, P))) {
+                    stop = "a read after a lowered call, which may have written it";
+                    break;
+                }
                 if (foldInto(in, P, *la, rebased)) {
                     // [rsp + C] here would name another address than the lea did.
                     if (baseMoved) { stop = "a use after the base moved"; break; }
@@ -208,13 +217,22 @@ size_t foldLeaBaseIntoMem(Function& fn, LeaFoldStage stage, bool retInGprs) {
                     break;
                 }
                 if (isCallOp(in.op)) {
+                    CFG_DEBUG_PRINT("LeaBaseFold", "%s: lea %s,[%s%+d] meets a call at %zu: clobbers %d, defines %d (%s)\n",
+                        fn.name.c_str(), x64::gprName(static_cast<int8_t>(hwIndex(P))),
+                        x64::gprName(static_cast<int8_t>(hwIndex(B))), (int)la->disp, k,
+                        InstrAccess::callClobbersGprReg(in, P) ? 1 : 0, InstrAccess::getGprDef(in) == P ? 1 : 0,
+                        renderInstr(in).c_str());
                     if (InstrAccess::callClobbersGprReg(in, P)) { dead = true; break; }
                     continue;                                        // the callee preserves P
                 }
-                // A lowered call has lost the callee's clobber mask, so "clobbered" from the
-                // opcode table could be wrong for a register the allocator kept live across
-                // it. Walking on is safe either way: a later read of P is still seen.
-                if (in.op == Op::CALL_R) continue;
+                // A lowered call has lost the callee's clobber mask and its return register, so
+                // whether it wrote a caller-saved P is unknown: the allocator may have kept P
+                // live across it, or the call may have returned its value there. The walk goes
+                // on to find where P is set again, refusing any read of it before that.
+                if (in.op == Op::CALL_R) {
+                    if (x64::isCallerSaved(static_cast<int8_t>(hwIndex(P)))) afterLoweredCall = true;
+                    continue;
+                }
                 // getGprDef, NOT `getDef(in) == P && !in.isRdFP()`: an FP-returning
                 // call's getDef is the XMM callResult, and XMM<P> aliases GPR P
                 // post-RegRewrite -- the call case above has already answered for it.

@@ -701,6 +701,36 @@ TEST_CASE("RegAlloc: a two-register XMM return keeps its second half out of the 
     REQUIRE(result.value() == 0);
 }
 
+// The same hazard for a value BORN between the two moves. A SysV string_view return marshals
+// `mov rax, ptr` then `mov rdx, len`; with `fallback` held across touch()'s call in memory (the
+// memory-residency cost model), the spiller reloads len between the two moves, and that reload,
+// alive only after rax is written, was not forbidden rax: `mov rax, [len slot]; mov rdx, rax`,
+// the pointer lost (args.get_str_or, args_selftest on Linux). An explicit write's window runs to
+// its reader, the return for a return register. Win64 returns the struct through a hidden
+// pointer, so there the value alone is checked.
+TEST_CASE("RegAlloc: a value born between a pair return's two moves keeps out of the first's register",
+          "[regalloc][regression][exec]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        import string;
+        #noinline function touch(int k) -> int { return k * 3 + 1; }
+        #noinline function choose(int k, string_view fallback) -> string_view {
+            if (touch(k) == 7) { return string_view("hit"); }
+            return fallback;
+        }
+        function main() -> int {
+            string_view s = choose(1, string_view("abcdef"));
+            if (len(s) != 6) { return 1; }
+            if (s[0] != 97 || s[5] != 102) { return 2; }
+            string_view t = choose(2, string_view("abcdef"));
+            if (len(t) != 3) { return 3; }
+            return 0;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 0);
+}
+
 // Euclid's `r = a % b; a = b; b = r`: the remainder lands in rdx and stays there, so the
 // rotation is two moves (`a <- b`, `b <- r`) with no cycle. A phi-alignment recolour hinting
 // the remainder onto b's phi colour, which b itself holds while the divide reads it -- a hint

@@ -14,6 +14,7 @@ import io;
 #if (PLATFORM == "Windows")
 import encoding;   // base64_decode: a trusted certificate's PEM body to the DER SChannel reports
 import wstring;    // PFXImportCertStore takes its password as UTF-16
+import foreign_handle;  // HCertStore
 #endif
 #if (PLATFORM == "Linux")
 import thread;     // SpinLock / SpinGuard: the shared client contexts' table
@@ -95,12 +96,18 @@ const int PFX_IMPORT_FLAGS = 544;
         void* expiry) -> int as _AcceptSecCtx;
 }
 
+// The certificate store PFXImportCertStore makes (HCERTSTORE): a handle the program only hands
+// back, never a pointer it reads through (foreign_handle), so a server holding it points into
+// none of the locals the store was made from.
+export struct CertStoreKind {};
+export using HCertStore = ForeignHandle<CertStoreKind>;
+
 #from "crypt32" {
-    extern function PFXImportCertStore(void* pfx, u16* password, int flags) -> void* as _PFXImportCertStore;
-    extern function CertFindCertificateInStore(void* store, int encoding, int findFlags, int findType,
+    extern function PFXImportCertStore(void* pfx, u16* password, int flags) -> HCertStore as _PFXImportCertStore;
+    extern function CertFindCertificateInStore(HCertStore store, int encoding, int findFlags, int findType,
         void* findPara, void* prevCtx) -> void* as _CertFindInStore;
     extern function CertFreeCertificateContext(void* certCtx) -> int as _CertFreeCertCtx;
-    extern function CertCloseStore(void* store, int flags) -> int as _CertCloseStore;
+    extern function CertCloseStore(HCertStore store, int flags) -> int as _CertCloseStore;
     extern function CryptAcquireCertificatePrivateKey(void* certCtx, int flags, void* params, u64* key,
         int* keySpec, int* callerFree) -> int as _CryptAcquireCertKey;
 }
@@ -229,7 +236,7 @@ function TlsCtx(TlsCtx&& s) -> TlsCtx {
 export struct TlsServer {
     u8* cred;      // CredHandle, 16 bytes
     void* cert;    // PCCERT_CONTEXT
-    void* store;   // HCERTSTORE the PFX was imported into
+    HCertStore store;   // the store the PFX was imported into
 };
 
 // The private key the import stored (PFX_IMPORT_FLAGS: a machine key container) is deleted with
@@ -247,17 +254,20 @@ destructor TlsServer {
         _CertFreeCertCtx(this.cert);
         this.cert =@ null;
     }
-    if (this.store !=@ null) { _CertCloseStore(this.store, 0); this.store =@ null; }
+    if (!is_null(this.store)) {
+        _CertCloseStore(this.store, 0);
+        this.store = HCertStore{0};
+    }
 }
 
 function TlsServer(TlsServer&& s) -> TlsServer {
     TlsServer result;
     result.cred =@ s.cred;
     result.cert =@ s.cert;
-    result.store =@ s.store;
+    result.store = s.store;
     s.cred =@ null;
     s.cert =@ null;
-    s.store =@ null;
+    s.store = HCertStore{0};
     return result;
 }
 
@@ -682,8 +692,8 @@ function _tls_server_load(const TlsServerFiles* files) -> TlsResult<TlsServer> {
     CryptDataBlob blob = CryptDataBlob{i32(len(bytes)), u8*(data(bytes))};
     wstring password = files.pfx_password;
     TlsServer s;
-    s.store =@ _PFXImportCertStore(&blob, data(&password), PFX_IMPORT_FLAGS);
-    if (s.store ==@ null) {
+    s.store = _PFXImportCertStore(&blob, data(&password), PFX_IMPORT_FLAGS);
+    if (is_null(s.store)) {
         return TlsResult<TlsServer>::error(`{files.pfx}: not imported (a wrong password, or not a PKCS#12 file)`);
     }
     s.cert =@ _CertFindInStore(s.store, CERT_ENCODING_X509_PKCS7, 0, CERT_FIND_ANY, null, null);

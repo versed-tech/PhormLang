@@ -117,7 +117,40 @@ bool collectRematChain(VReg v, const DefLookup& defOf, const InvariantArgSlots* 
     return false;
 }
 
+// The vector file's cheap register-only ops: scalar add, subtract and multiply, a copy, a
+// conversion from an integer or between widths, a move from a GPR. None writes EFLAGS.
+static bool isVectorRematFromLiveOp(Op op) {
+    switch (op) {
+        case Op::ADDSD_RR: case Op::SUBSD_RR: case Op::MULSD_RR:
+        case Op::ADDSS_RR: case Op::SUBSS_RR: case Op::MULSS_RR:
+        case Op::VADDSD_RRR: case Op::VSUBSD_RRR: case Op::VMULSD_RRR:
+        case Op::VADDSS_RRR: case Op::VSUBSS_RRR: case Op::VMULSS_RRR:
+        case Op::CVTSI2SD_RR: case Op::CVTSI2SS_RR: case Op::VCVTSI2SD_RR: case Op::VCVTSI2SS_RR:
+        case Op::CVTSI2SD_R32_RR: case Op::CVTSI2SS_R32_RR:
+        case Op::VCVTSI2SD_R32_RR: case Op::VCVTSI2SS_R32_RR:
+        case Op::CVTSS2SD_RR: case Op::CVTSD2SS_RR:
+        case Op::MOVQ_XR: case Op::MOVD_XR: case Op::VMOVQ_XR:
+        case Op::MOVAPD_RR: case Op::MOVAPS_RR: case Op::VMOVAPD_RR: case Op::MOVSD_RR:
+        case Op::COPY:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool isRematFromLiveCandidate(const Instruction& d, const Function* fn) {
+    if (d.hasFlag(FLAG_NO_HOIST)) return false;
+    const VReg def = InstrAccess::getDef(d);
+    VRegList uses;
+    InstrAccess::getUses(d, uses);
+    if (uses.empty() || uses.size() > 2) return false;
+    // A vector value: its inputs in either file (a conversion reads a GPR).
+    if (InstrAccess::isXmmVirtual(def, fn)) {
+        if (!isVectorRematFromLiveOp(d.op)) return false;
+        for (VReg u : uses)
+            if (u == def || !(InstrAccess::isXmmVirtual(u, fn) || InstrAccess::isGprVirtual(u, fn))) return false;
+        return true;
+    }
     switch (d.op) {
         case Op::LEA_R:
         case Op::ADD_RI: case Op::SUB_RI: case Op::AND_RI: case Op::OR_RI: case Op::XOR_RI:
@@ -129,24 +162,20 @@ bool isRematFromLiveCandidate(const Instruction& d, const Function* fn) {
         default:
             return false;   // memory, calls, division, flag readers, phis: GCC refuses them too
     }
-    if (d.hasFlag(FLAG_NO_HOIST)) return false;
-    const VReg def = InstrAccess::getDef(d);
     if (!InstrAccess::isGprVirtual(def, fn)) return false;
-    VRegList uses;
-    InstrAccess::getUses(d, uses);
-    if (uses.empty() || uses.size() > 2) return false;
     for (VReg u : uses)
         if (u == def || !InstrAccess::isGprVirtual(u, fn)) return false;
     return true;
 }
 
-bool rematFromLiveForm(VReg v, const std::unordered_map<VReg, const Instruction*>& defOf,
-                       const Function* fn, RematFromLive& out) {
-    auto it = defOf.find(v);
-    if (it == defOf.end() || !fn || !isRematFromLiveCandidate(*it->second, fn)) return false;
-    out.def = *it->second;
-    out.names.clear();
-    InstrAccess::forEachUseSlot(out.def, [&](VReg x) {
+// One form: `def` recomputed into `v`, each input with its equivalent names.
+static RematFromLive rematFromLiveOf(VReg v, const Instruction& def,
+                                     const std::unordered_map<VReg, const Instruction*>& defOf,
+                                     const Function* fn) {
+    RematFromLive form;
+    form.def = def;
+    form.def.rd = v;
+    InstrAccess::forEachUseSlot(form.def, [&](VReg x) {
         std::vector<VReg> chain{x};
         for (int guard = 0; guard < 16; ++guard) {
             auto d = defOf.find(chain.back());
@@ -155,9 +184,27 @@ bool rematFromLiveForm(VReg v, const std::unordered_map<VReg, const Instruction*
             if (src == NO_REG) break;
             chain.push_back(src);
         }
-        out.names.push_back(std::move(chain));
+        form.names.push_back(std::move(chain));
     });
-    return true;
+    return form;
+}
+
+bool rematFromLiveForm(VReg v, const std::unordered_map<VReg, const Instruction*>& defOf,
+                       const Function* fn, std::vector<RematFromLive>& out) {
+    out.clear();
+    if (!fn) return false;
+    // v's def, then, while it is a value copy, the def of what it copies: each computes
+    // v's value, and the nearest whose inputs are resident is the one bound.
+    VReg cur = v;
+    for (int guard = 0; guard < 16; ++guard) {
+        auto it = defOf.find(cur);
+        if (it == defOf.end()) break;
+        const Instruction& def = *it->second;
+        if (isRematFromLiveCandidate(def, fn)) out.push_back(rematFromLiveOf(v, def, defOf, fn));
+        cur = InstrAccess::valueCopySource(*fn, def);
+        if (cur == NO_REG) break;
+    }
+    return !out.empty();
 }
 
 bool rematAsFlagFreeLea(Instruction& r) {

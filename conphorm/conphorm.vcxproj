@@ -45,6 +45,7 @@
     <ClCompile Include="test_slot_peephole.cpp" />
     <ClCompile Include="test_emit_prepare_unary.cpp" />
     <ClCompile Include="test_lowering_clobber_check.cpp" />
+    <ClCompile Include="test_lea_base_fold.cpp" />
     <ClCompile Include="test_clobber_sentinel.cpp" />
     <ClCompile Include="test_instr_register.cpp" />
     <ClCompile Include="test_mach_buffer.cpp" />

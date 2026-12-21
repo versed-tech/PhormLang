@@ -3204,10 +3204,12 @@ static void orphanRegionLoop(const RegionUnroll& r) {
 
 // Partial (or, with `complete`, full) unroll by CFG duplication: U clones of the body
 // region chained ahead of the untouched original loop, which stays as the rolled remainder.
-// For a body with one early exit or one that branches and rejoins.
+// For a body with one early exit or one that branches and rejoins. A partial one's new loop
+// (the copies, entered at copy 0) in `*mainHeader`, null for a complete one.
 static bool unrollOneRegionClone(CFG& cfg, const UnrollInfo& info, int U, bool complete,
                                  VRegMinter& minter, std::vector<PhiFixup>& fixups,
-                                 const MentionIndex& mentions) {
+                                 const MentionIndex& mentions, BasicBlock** mainHeader) {
+    *mainHeader = nullptr;
     static const bool recTrace = kUnrollRecognize.asBool();
     const char* fnName = cfg.function ? cfg.function->name.c_str() : "?";
     RegionUnroll r{};
@@ -3226,6 +3228,7 @@ static bool unrollOneRegionClone(CFG& cfg, const UnrollInfo& info, int U, bool c
     regionCountedExitPhis(cfg, r, c, ivWidth, minter, fixups);
     if (r.hasEe) mergeRegionEarlyExit(cfg, r, c, ivWidth, minter, fixups);
     if (complete) orphanRegionLoop(r);
+    else *mainHeader = c.entry[0];
     return true;
 }
 
@@ -4563,7 +4566,9 @@ static bool applyFullUnrollWithGate(CFG& cfg, const UnrollInfo& info,
     const UnrollEditMark mark = markUnrollEdit(cfg, info, fixups);
     bool done = false;
     if (info.tripIsUpperBound) {
-        done = unrollOneRegionClone(cfg, info, static_cast<int>(trip), true, minter, fixups, mentions);
+        BasicBlock* noLoopLeft = nullptr;   // complete: the loop is gone
+        done = unrollOneRegionClone(cfg, info, static_cast<int>(trip), true, minter, fixups, mentions,
+                                    &noLoopLeft);
     } else if (info.multiBlockBody) {
         CFG_PASS_TIME("Unroll::Full.MultiBlock");
         done = fullUnrollMultiBlock(cfg, info, trip, minter, fixups, mentions);
@@ -5232,6 +5237,13 @@ struct UnrollRun {
     // (countedExitInclusive): header and factor, done after this sweep has settled,
     // because each copy settles the CFG and re-runs loop analysis itself.
     std::vector<std::pair<BasicBlock*, int>> keepExits;
+    // The headers of the loops this run unrolled partially (the copies' loop, which a runtime
+    // bound made), never offered to the nested full-unroll rounds: a loop given a partial unroll
+    // because a full one was over budget would be fully unrolled there after all, with a
+    // constant bound, and the full unroll does not take a loop entered through the partial
+    // unroll's guard and left through its latch into the remainder (json_derive_selftest -O2:
+    // the latch kept no exit, an invalid free in __phorm_init).
+    std::unordered_set<const BasicBlock*> partialLoops;
 
     UnrollRun(CFG& cfg_, AnalysisManager& am_, int forcedU_, int kGpr_, int kXmm_,
               const std::unordered_set<const BasicBlock*>* onlyHeaders_,
@@ -5534,14 +5546,16 @@ void UnrollRun::partialSweep(const std::vector<int>& factorOf, VRegMinter& minte
                              "if-convertible arms (left to if-conversion)\n",
                              fnName, blockId(info.header).c_str());
             bool cloned = false;
+            BasicBlock* mainHeader = nullptr;
             if (enabled) {
                 const UnrollEditMark mark = markUnrollEdit(cfg, info, fixups);
-                cloned = unrollOneRegionClone(cfg, info, U, false, minter, fixups, mentions);
+                cloned = unrollOneRegionClone(cfg, info, U, false, minter, fixups, mentions, &mainHeader);
                 noteUnrollEdit(cfg, mark, fixups, mentions, cfgOf);
             }
             if (cloned) {
                 ++done;
                 info.header->irBlock->unrollRemainder = true;   // the original stays as the rolled loop
+                partialLoops.insert(mainHeader);
                 // Same staleness as the partial path below, and more of it: this
                 // one DUPLICATES CFG blocks, so it grows the instruction stream and
                 // changes the block set. Liveness is dropped here for the next
@@ -5562,6 +5576,7 @@ void UnrollRun::partialSweep(const std::vector<int>& factorOf, VRegMinter& minte
                                    return u; }();
         if (unrolled) {
             ++done;
+            partialLoops.insert(info.header->irBlock);   // the same header, now stepping by U
             // DROP LIVENESS. unrollOne splices copies into the header's OWN
             // instruction vector, so the blocks it touched are now longer than when
             // any cached liveness was built. The next loop in this same sweep runs
@@ -5727,6 +5742,12 @@ void UnrollRun::nestedRounds(VRegMinter& minter) {
                 // every loop of the function (the post-SLP slot ran them over the whole function).
                 const BasicBlock* hdr = Lp->header ? Lp->header->irBlock : nullptr;
                 if (onlyHeaders && !onlyHeaders->count(hdr) && !madeInnermost.count(hdr)) continue;
+                if (hdr && (partialLoops.count(hdr) || hdr->unrollRemainder)) {
+                    if (cfgDebugActive())
+                        CFG_DEBUG_PRINT("FullUnroll", "%s: round %d skips loop@%s: unrolled partially this run\n",
+                            fnName, round, hdr->label.c_str());
+                    continue;
+                }
                 UnrollInfo info;
                 if (!recognizeUnrollableLoop(cfg, Lp.get(), info, roundConstDefs, roundMentions)) continue;
                 if (cfgDebugActive())

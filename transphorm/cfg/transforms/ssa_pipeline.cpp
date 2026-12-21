@@ -616,6 +616,25 @@ static std::vector<int> firstReadsAfter(const InstrVec& instrs, size_t i, PhysRe
     return at;
 }
 
+// The last instruction of the window in which an explicit write of physical register `reg`
+// (file `file`) at instrs[i] -- an argument or return marshal, `MOV RAX, v` -- holds what it
+// wrote: the one before its first reader or next writer, or the block's last instruction when
+// neither comes and the block returns (a return register is read by the return). i when the
+// window is empty or runs into an #asm block or across an edge (no window this walk can name).
+static size_t physWriteWindowEnd(const CFGBlock* b, size_t i, VReg reg, RegCls file) {
+    const auto& instrs = b->irBlock->instructions;
+    auto same = [&](VReg r) { return r != NO_REG && x64::isPhysicalIndex(r) && r.cls == file &&
+                                     hwIndex(r) == hwIndex(reg); };
+    for (size_t k = i + 1; k < instrs.size(); ++k) {
+        if (instrs[k].op == Op::ASM_BLOCK) return i;
+        VRegList us;
+        InstrAccess::getUses(instrs[k], us);
+        for (VReg u : us) if (same(u)) return k - 1;
+        if (same(InstrAccess::getDef(instrs[k]))) return k - 1;
+    }
+    return b->successors.empty() ? instrs.size() - 1 : i;
+}
+
 // The vregs alive anywhere in the span (from, to] of the block: live before an instruction of
 // it, or BORN by one. "Live across an instruction" cannot express the second: a vreg defined at
 // j and dead at j + 1 is live across nothing, yet holds its register at j. What a physical
@@ -743,14 +762,13 @@ computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
     };
     // Each pin's register, to every GPR value alive in its window (forEachAsmPinWindowValue).
     if (fn) forEachAsmPinWindowValue(cfg, *live, regional, useRsp, forbidInWindow);
-#ifndef _WIN32
     // `colors` to every GPR value alive in (from, to] of `b`, one born inside included
-    // (forEachAliveInSpan): the SysV pair return's window below, as an #asm pin's.
+    // (forEachAliveInSpan): an explicit physical write's window and the SysV pair return's
+    // below, as an #asm pin's.
     auto applyGprForbidInSpan = [&](CFGBlock* b, size_t from, size_t to, ColorSet colors) {
         if (colors.empty() || !fn) return;
         forEachAliveInSpan(*live, regional, b, from, to, [&](VReg vr) { forbidInWindow(vr, colors); });
     };
-#endif
 
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
@@ -775,6 +793,18 @@ computeForbiddenGprColors(CFG& cfg, AnalysisManager& am,
             applyOp(I.rd,  C.rd.forbidden);
             applyOp(I.rs1, C.rs1.forbidden);
             applyOp(I.rs2, C.rs2.forbidden);
+
+            // An explicit write of a physical GPR -- a return or argument marshal, `MOV RAX, v`
+            // -- holds it until its reader (physWriteWindowEnd), and a value BORN in that window
+            // may not take it either; the live-across forbid (clobberColorsOf) sees only the
+            // values alive across the write. A string_view return marshals `rax, ptr` then
+            // `rdx, len`, and the spiller's reload of len, placed between the two, took rax and
+            // both halves came back len (args.get_str_or with mem-cost-model, on Linux).
+            if (const VReg d = InstrAccess::getDef(I);
+                d != NO_REG && x64::isPhysicalIndex(d) && d.cls == RegCls::Gpr) {
+                const size_t end = physWriteWindowEnd(blk.get(), i, d, RegCls::Gpr);
+                if (end > i) applyGprForbidInSpan(blk.get(), i, end, x64::gprColorsOf(PhysRegSet{physGpr(hwIndex(d))}, useRsp));
+            }
 
 #ifndef _WIN32
             // A SysV pair return is occupied from the CALL to the copy-out that reads it, as an
@@ -912,12 +942,22 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am, VRegToU32& reasonsOut) 
             // the GPR side (clobberColorsOf). A SysV pair return marshals `xmm0, hi` then
             // `xmm1, lo`; with lo coloured xmm0 the first move overwrote it, and both
             // halves came back hi (dd's w(s) = s*s/exp(s) in remez, on Linux).
+            // And, as on the GPR side, a value BORN in the write's window (physWriteWindowEnd):
+            // a reload placed between the two halves' moves.
             if (I.isRdFP()) {
                 const VReg d = InstrAccess::getDef(I);
                 if (x64::isPhysicalXmm(d) &&
                     x64::isXmmParamReg(static_cast<int8_t>(hwIndex(d)))) {
-                    applyXmmForbidLiveAcross(blk.get(), i, x64::vecColorsOf(PhysRegSet{physVec(hwIndex(d))}),
+                    const ColorSet colors = x64::vecColorsOf(PhysRegSet{physVec(hwIndex(d))});
+                    applyXmmForbidLiveAcross(blk.get(), i, colors,
                                              FORBID_ACROSS_CLOBBER, "forbid (across a parameter-register write)");
+                    const size_t end = physWriteWindowEnd(blk.get(), i, d, RegCls::Vec);
+                    if (end > i && !colors.empty() && fn)
+                        forEachAliveInSpan(*live, regional, blk.get(), i, end, [&](VReg vr) {
+                            if (x64::isVirtualReg(vr) && InstrAccess::isXmmVirtual(vr, fn))
+                                forbidAt(vr, colors, FORBID_ACROSS_CLOBBER,
+                                         "forbid (in a parameter-register write's window)", blk.get(), i);
+                        });
                 }
             }
 

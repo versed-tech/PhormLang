@@ -7,7 +7,7 @@
 #include <inphorm/vreg.h>
 #include <inphorm/x64_regs.h>
 
-#include <platphorm/flag_registry.h>   // containsAnyListed: spill-policy-fns
+#include <platphorm/flag_registry.h>   // containsAnyListed: spill-policy-fns; Flag
 
 #include <transphorm/cfg_pass_timer.h>  // sub-phase attribution
 #include <transphorm/frame_slot.h>
@@ -19,7 +19,7 @@
 #include <transphorm/cfg/analyses/block_frequency.h>   // real BFI for refWeight (kBfiLoopScale)
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/interference_query.h>   // phi-congruence slot classes
-#include <transphorm/cfg/analyses/interference_rules.h>   // ifrules::CopyValues (seats)
+#include <transphorm/cfg/analyses/interference_rules.h>   // ifrules::CopyValues (seats, callee demand)
 #include <transphorm/cfg/analyses/loops.h>
 #include <transphorm/cfg/analyses/next_use_distance.h>
 #include <transphorm/cfg/analyses/reachability.h>
@@ -59,6 +59,11 @@
 #include <unordered_set>
 #include <vector>
 
+// mem-cost-model's per-region half, the loop-header drops (costRegionDrops), apart from its
+// whole-function half: the regression measured with the model (matmul_tiled_unroll4 +18.6%) is
+// the per-region half's, so it stays off while the whole-function half is on.
+Flag kMemCostRegionDrops{"mem-cost-region-drops", FlagTier::Internal, CacheImpact::ModuleOutput, false,
+    "with mem-cost-model, also drop values at loop headers by the per-region costs"};
 
 namespace {
 
@@ -851,7 +856,7 @@ struct SpillDefs {
     std::unordered_map<VReg, const Instruction*> defOf;     // non-phi defs (remat roots)
     std::unordered_map<VReg, const CFGBlock*> defSite;      // where each value is defined
     std::unordered_map<VReg, InstrVec> rematChains;         // constant-rooted recomputes
-    std::unordered_map<VReg, RematFromLive> liveRemat;      // recomputes from live inputs
+    std::unordered_map<VReg, std::vector<RematFromLive>> liveRemat;   // recomputes from live inputs
 };
 
 // Rematerialization (LLVM InlineSpiller / Briggs PLDI'92): a value whose
@@ -917,11 +922,72 @@ static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromL
     }
     if (rematFromLive)
         for (auto& [v, in] : d.defOf) {
-            (void)in;
-            RematFromLive form;
-            if (!d.rematChains.count(v) && rematFromLiveForm(v, d.defOf, fn, form))
-                d.liveRemat.emplace(v, std::move(form));
+            std::vector<RematFromLive> forms;
+            const bool chained = d.rematChains.count(v) > 0;
+            const bool formed = !chained && rematFromLiveForm(v, d.defOf, fn, forms);
+            CFG_DEBUG_PRINT("BeladySpill", "  live-remat v%d: %s (%s)\n", static_cast<int>(v.num()),
+                            chained ? "constant chain" : formed ? "forms" : "none", renderInstr(*in).c_str());
+            if (formed) d.liveRemat.emplace(v, std::move(forms));
         }
+}
+
+// CALLEE-SAVED DEMAND: how many callee-saved registers a class's confined values need is the
+// most of them live at any ONE point -- every point, not just the calls, since a value held
+// across a call needs its register over its whole range and SSA interference is chordal. So
+// taking values out of registers saves a register's save and restore only if that lowers the
+// peak: only if they are live at every point where the demand peaks (GCC's
+// `calculate_saved_nregs` and LLVM's "first time" question, approximated before colouring).
+// A register holds a VALUE, so copies of one value live together count once
+// (pressure-copy-values; `values` is the spiller's seatValues, identity when not built):
+// sending a copy to memory while its source keeps the register saves nothing.
+// `points` holds the confined values live at each point, consecutive equal sets collapsed.
+struct CalleeDemand {
+    std::vector<std::vector<VReg>> points;
+    const ifrules::CopyValues* values = nullptr;
+};
+
+template <class LiveAt>
+static CalleeDemand calleeDemandOf(const CFG& cfg, const VRegSet& confined, const ifrules::CopyValues& values,
+                                   LiveAt isLiveAt) {
+    CalleeDemand d;
+    d.values = &values;
+    for (const auto& b : cfg.blocks) {
+        if (!b->reachable || !b->irBlock) continue;
+        const size_t n = b->irBlock->instructions.size();
+        for (size_t pp = 0; pp <= n; ++pp) {
+            std::vector<VReg> live;
+            for (VReg v : confined)
+                if (isLiveAt(b.get(), pp, v)) live.push_back(v);
+            if (!live.empty() && (d.points.empty() || d.points.back() != live))
+                d.points.push_back(std::move(live));
+        }
+    }
+    return d;
+}
+
+// Whether taking `members` (a value, or a class that goes to memory as a unit) out of
+// registers lowers the demand, with the values in `gone` already out: the peak is positive and
+// every point at the peak holds one of them. `peak` gets the current peak, for the trace.
+static bool lowersCalleeDemand(const CalleeDemand& d, const std::vector<VReg>& members,
+                               const std::unordered_set<VReg>& gone, size_t& peak) {
+    // The distinct values among a point's live values still in registers, `members` too
+    // when `withMembers`.
+    auto seats = [&](const std::vector<VReg>& live, bool withMembers) {
+        std::vector<VReg> roots;
+        for (VReg x : live) {
+            if (gone.count(x)) continue;
+            if (!withMembers && std::find(members.begin(), members.end(), x) != members.end()) continue;
+            const VReg r = d.values->rootOf(x);
+            if (std::find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(r);
+        }
+        return roots.size();
+    };
+    peak = 0;
+    for (const auto& live : d.points) peak = std::max(peak, seats(live, true));
+    if (peak == 0) return false;
+    for (const auto& live : d.points)
+        if (seats(live, true) == peak && seats(live, false) == peak) return false;
+    return true;
 }
 
 // CALL-SPLIT APPROVAL -- GCC IRA's caller- vs callee-saved trade, by frequency. Holding a
@@ -935,12 +1001,15 @@ static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromL
 // A value is approved only if every crossing can take the recompute -- one crossing left
 // unsplit keeps the register and pays the recomputes for nothing. x86 LLVM never splits
 // for this at all (CSRCost 0); GCC does, which is the reference here.
+// One register class at a time: `confined` is its values confined to callee-saved seats
+// (CalleeSeats::confined), and a callee-saved vector register on Win64 costs its save and
+// restore at entry as a GPR does. SysV's vector values confine nothing (no callee-saved XMM).
 // `isLiveAt(B, pp, v)` is the spiller's liveness, `splittableAt(B, i, v)` whether v can be
 // recomputed right after the call at (B, i).
 template <class LiveAt, class Splittable>
 static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
-                                                  const VRegSet& acrossCallGpr,
-                                                  const std::unordered_map<VReg, RematFromLive>& liveRemat,
+                                                  const VRegSet& confined, const ifrules::CopyValues& values,
+                                                  const std::unordered_map<VReg, std::vector<RematFromLive>>& liveRemat,
                                                   LiveAt isLiveAt, Splittable splittableAt) {
     std::unordered_set<VReg> splitApproved;
     struct CallSite { CFGBlock* B; size_t i; double freq; std::vector<VReg> across; };
@@ -952,23 +1021,15 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
             entryFreq = static_cast<double>(BlockFrequencyAnalysis::freq(b.get()));
             break;
         }
-    // The across-call values live at each point, consecutive equal sets collapsed.
-    std::vector<std::vector<VReg>> demandPoints;
+    const CalleeDemand demand = calleeDemandOf(cfg, confined, values, isLiveAt);
     for (auto& b : cfg.blocks) {
         if (!b->reachable || !b->irBlock) continue;
         const auto& ins = b->irBlock->instructions;
-        for (size_t pp = 0; pp <= ins.size(); ++pp) {
-            std::vector<VReg> live;
-            for (VReg v : acrossCallGpr)
-                if (isLiveAt(b.get(), pp, v)) live.push_back(v);
-            if (!live.empty() && (demandPoints.empty() || demandPoints.back() != live))
-                demandPoints.push_back(std::move(live));
-        }
         for (size_t i = 0; i < ins.size(); ++i) {
             if (!InstrAccess::isFullClobberCall(ins[i].op)) continue;
             CallSite cs{b.get(), i, static_cast<double>(BlockFrequencyAnalysis::freq(b.get())), {}};
             const VReg callDef = InstrAccess::getDef(ins[i]);
-            for (VReg v : acrossCallGpr)
+            for (VReg v : confined)
                 if (v != callDef && isLiveAt(b.get(), i + 1, v)) cs.across.push_back(v);
             if (cfgDebugActive()) {
                 std::string s;
@@ -979,40 +1040,45 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
             callSites.push_back(std::move(cs));
         }
     }
-    // Candidates: every crossing splittable; cost = recomputes by frequency.
-    std::vector<std::pair<double, VReg>> cands;
-    for (auto& [v, form] : liveRemat) {
-        (void)form;
-        if (!acrossCallGpr.count(v)) continue;
+    // Candidates are VALUES: a register is freed only when every copy of the value held across
+    // the calls leaves it (an -O0 copy `movsd x139, x138` crosses beside its source), so the
+    // copies are split together or not at all, at the sum of their recomputes.
+    struct ValueCand { double cost = 0.0; bool ok = true; std::vector<VReg> members; };
+    std::unordered_map<VReg, ValueCand> byValue;
+    for (VReg v : confined) {
         double cost = 0.0;
-        bool ok = true, crosses = false;
+        bool ok = liveRemat.count(v) > 0, crosses = false;
         for (const CallSite& cs : callSites) {
             if (std::find(cs.across.begin(), cs.across.end(), v) == cs.across.end()) continue;
             crosses = true;
-            if (!splittableAt(cs.B, cs.i, v)) { ok = false; break; }
+            if (ok && !splittableAt(cs.B, cs.i, v)) ok = false;
             cost += cs.freq;
         }
-        if (ok && crosses && cost < 2.0 * entryFreq) cands.push_back({cost, v});
+        if (!crosses) continue;
+        CFG_DEBUG_PRINT("BeladySpill", "  split-candidate v%d: splittable=%d cost %.0f vs 2x entry %.0f\n",
+                        static_cast<int>(v.num()), ok ? 1 : 0, cost, 2.0 * entryFreq);
+        ValueCand& vc = byValue[values.rootOf(v)];
+        vc.cost += cost;
+        vc.ok = vc.ok && ok;
+        vc.members.push_back(v);
     }
+    std::vector<std::pair<double, VReg>> cands;   // (cost, value root)
+    for (auto& [root, vc] : byValue)
+        if (vc.ok && vc.cost < 2.0 * entryFreq) {
+            std::sort(vc.members.begin(), vc.members.end());
+            cands.push_back({vc.cost, root});
+        }
     std::sort(cands.begin(), cands.end());
     // Greedy, cheapest first: a value is approved while it is still marginal, i.e. live
     // at every point of the CURRENT peak once the already-approved values are gone.
-    for (auto& [cost, v] : cands) {
+    for (auto& [cost, root] : cands) {
+        const std::vector<VReg>& members = byValue.at(root).members;
         size_t peak = 0;
-        auto liveCount = [&](const std::vector<VReg>& live) {
-            size_t n = 0;
-            for (VReg x : live) if (!splitApproved.count(x)) ++n;
-            return n;
-        };
-        for (const auto& live : demandPoints) peak = std::max(peak, liveCount(live));
-        bool marginal = peak > 0;
-        for (const auto& live : demandPoints)
-            if (liveCount(live) == peak && std::find(live.begin(), live.end(), v) == live.end())
-                marginal = false;
-        CFG_DEBUG_PRINT("BeladySpill", "  split-approve v%d: cost %.0f vs 2x entry %.0f,"
-                        " marginal=%d (peak %zu)\n", static_cast<int>(v.num()), cost, 2.0 * entryFreq,
-                        marginal ? 1 : 0, peak);
-        if (marginal) splitApproved.insert(v);
+        const bool marginal = lowersCalleeDemand(demand, members, splitApproved, peak);
+        CFG_DEBUG_PRINT("BeladySpill", "  split-approve value v%d (%zu copies): cost %.0f vs 2x entry %.0f,"
+                        " marginal=%d (peak %zu)\n", static_cast<int>(root.num()), members.size(), cost,
+                        2.0 * entryFreq, marginal ? 1 : 0, peak);
+        if (marginal) splitApproved.insert(members.begin(), members.end());
     }
     return splitApproved;
 }
@@ -1214,6 +1280,17 @@ static std::unordered_map<VReg, VReg> backEdgePhiInputs(const CFG& cfg) {
         }
     }
     return phiInputToResult;
+}
+
+// Bisection: the memory-residency cost model only in functions whose name contains one of a
+// comma list (empty = every function), as spill-policy-fns is for the spill policies.
+Flag kMemCostModelFns{"mem-cost-model-fns", FlagTier::Debug, CacheImpact::ModuleOutput, "",
+    "bisection: apply mem-cost-model only in functions whose name contains one of these comma-separated strings"};
+
+static bool memCostModelApplies(const Function* fn) {
+    static const std::string fns = kMemCostModelFns.asStr();
+    if (fns.empty()) return true;
+    return containsAnyListed(fns, fn ? fn->name.c_str() : "");
 }
 
 // kSpillPolicyFns (bisection) confines the gated spill policies to the listed functions: does
@@ -1855,7 +1932,8 @@ static void tallyMemCosts(CFG& cfg, FreqOf freqOf, const std::unordered_map<VReg
 }
 
 // ------------------------------------------------------------------
-// MEMORY-RESIDENCY COST MODEL (PHORM_MEM_COST_MODEL, default OFF)
+// MEMORY-RESIDENCY COST MODEL (PHORM_MEM_COST_MODEL, default on; its per-region half,
+// PHORM_MEM_COST_REGION_DROPS, default off)
 // ------------------------------------------------------------------
 // gcc accumulates TWO costs per value --
 // register (`ALLOCNO_HARD_REG_COSTS`) and MEMORY (`ALLOCNO_MEMORY_COST`,
@@ -1931,7 +2009,8 @@ static void tallyMemCosts(CFG& cfg, FreqOf freqOf, const std::unordered_map<VReg
 template <class FreqOf, class LoopEntryFreq>
 static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf,
                                      LoopEntryFreq loopEntryFreq, const VRegSet& acrossCallGpr,
-                                     const VRegSet& unspillable,
+                                     const VRegSet& acrossCallXmm, const CalleeDemand& gprDemand,
+                                     const CalleeDemand& xmmDemand, const VRegSet& unspillable,
                                      const std::unordered_map<VReg, InstrVec>& rematChains,
                                      const VRegSet* forcedSpill,
                                      const std::unordered_map<VReg, std::string>& defRender,
@@ -1993,19 +2072,28 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
         // frequency, exit_cost from `[1]` at exit frequency.
         const double calleeSaveCost =
             kMemMoveCost * entryFreq + kMemMoveCost * exitFreq;
+        // Either file: a Win64 vector value across a call is confined to xmm6-15, whose save
+        // and restore cost what a GPR's do. SysV's confine nothing (no callee-saved XMM), so
+        // there a vector value is charged nothing and never goes to memory here. The files'
+        // values never share a number, so a class is in at most one of the two sets.
+        auto acrossCall = [&](VReg v) { return acrossCallGpr.count(v) > 0 || acrossCallXmm.count(v) > 0; };
         auto regCostOf = [&](VReg rep) -> double {
             auto it = classMembers.find(rep);
             if (it == classMembers.end())
-                return acrossCallGpr.count(rep) ? calleeSaveCost : 0.0;
+                return acrossCall(rep) ? calleeSaveCost : 0.0;
             for (VReg m : it->second)
-                if (acrossCallGpr.count(m)) return calleeSaveCost;
+                if (acrossCall(m)) return calleeSaveCost;
             return 0.0;
         };
 
         auto eligibleValue = [&](VReg v) -> bool {
             if (!x64::isVirtualReg(v)) return false;
             if (unspillable.count(v)) return false;
-            if (classifyVreg(v, fn) != RegClass::GPR) return false;
+            // A vector value wider than an xmm keeps no callee-saved register across a call
+            // (Win64 saves only the low 128 bits), so no seat is at stake for it.
+            const RegClass c = classifyVreg(v, fn);
+            if (c == RegClass::MASK) return false;
+            if (c == RegClass::XMM && widerThanXmm(fn->typeOf(v).bytes)) return false;
             // A rematerializable value is recomputed, never stored: memory
             // residency is strictly worse for it, whatever the costs say.
             if (rematChains.count(v)) return false;
@@ -2025,31 +2113,82 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
                 if (!eligibleValue(m)) return false;
             return true;
         };
-        // ONE comparison per class, gcc's: `if (min_full_cost > mem_cost)`.
-        // No ordering, no rounds, no interaction between the decisions --
-        // assign_hard_reg decides each allocno against its OWN two costs, and
-        // the only thing that couples the decisions there is register
-        // availability, which Belady handles below.
+        // ONE comparison per class, gcc's: `if (min_full_cost > mem_cost)`. The
+        // register side's charge is real only for a class whose leaving frees a
+        // callee-saved register (lowersCalleeDemand): one held across the calls
+        // beside another that keeps the register would pay its loads and save
+        // nothing (tre_fp's `n` on SysV, measured +3.7%). gcc asks the same
+        // (`calculate_saved_nregs`). So the decisions couple through the demand:
+        // cheapest memory cost first, each value taken while it still lowers it.
         size_t candidates = 0;
         std::vector<VReg> reps;
         for (const auto& [rep, ms] : classMembers) { (void)ms; reps.push_back(rep); }
         for (const auto& [v, c] : memCost)
             if (!classMembers.count(v)) { (void)c; reps.push_back(v); }
-        // Deterministic order: the decisions are independent, but the TRACE and
-        // any future tie-break must not depend on hash iteration order.
+        // Deterministic order: the TRACE and the tie-break must not depend on
+        // hash iteration order.
         std::sort(reps.begin(), reps.end());
-        for (VReg rep : reps) {
-            if (!eligible(rep)) continue;
-            ++candidates;
+        auto memCostOf = [&](VReg rep) {
             auto mc = memCost.find(rep);
-            const double mem = (mc == memCost.end() ? 0.0 : mc->second);
-            const double reg = regCostOf(rep);
-            if (!(reg > mem)) continue;
-            costResident.insert(rep);
-            auto memIt = classMembers.find(rep);
-            if (memIt != classMembers.end())
-                for (VReg m : memIt->second) costResident.insert(m);
-            if (cfgDebugActive()) {
+            return mc == memCost.end() ? 0.0 : mc->second;
+        };
+        auto membersOf = [&](VReg rep) {
+            std::vector<VReg> ms{rep};
+            auto it = classMembers.find(rep);
+            if (it != classMembers.end())
+                for (VReg m : it->second) if (m != rep) ms.push_back(m);
+            return ms;
+        };
+        // The unit is the VALUE a register holds: classes whose across-call members are copies
+        // of one value (an -O0 `movsd x139, x138` beside its source) free a register only
+        // together, so they go to memory together, at the sum of their memory costs, or not
+        // at all -- and not at all if one of them is ineligible.
+        struct ValueGroup { double mem = 0.0; bool ok = true; std::vector<VReg> reps; };
+        std::unordered_map<VReg, size_t> groupOfRoot;
+        std::vector<ValueGroup> groups;
+        for (VReg rep : reps) {
+            if (!(regCostOf(rep) > 0.0)) continue;   // not across a call: no register to free
+            const bool ok = eligible(rep);
+            if (ok) ++candidates;
+            size_t g = groups.size();
+            for (VReg m : membersOf(rep)) {
+                if (!acrossCall(m)) continue;
+                auto it = groupOfRoot.find(gprDemand.values->rootOf(m));
+                if (it != groupOfRoot.end()) { g = it->second; break; }
+            }
+            if (g == groups.size()) groups.push_back(ValueGroup{});
+            for (VReg m : membersOf(rep))
+                if (acrossCall(m)) groupOfRoot.emplace(gprDemand.values->rootOf(m), g);
+            groups[g].mem += memCostOf(rep);
+            groups[g].ok = groups[g].ok && ok;
+            groups[g].reps.push_back(rep);
+        }
+        std::vector<size_t> cheaper;   // groups whose memory beats the register's charge
+        for (size_t g = 0; g < groups.size(); ++g)
+            if (groups[g].ok && calleeSaveCost > groups[g].mem) cheaper.push_back(g);
+        std::stable_sort(cheaper.begin(), cheaper.end(),
+                         [&](size_t a, size_t b) { return groups[a].mem < groups[b].mem; });
+        std::unordered_set<VReg> gone;   // both files' values: they never share a number
+        for (size_t g : cheaper) {
+            std::vector<VReg> members;
+            for (VReg rep : groups[g].reps)
+                for (VReg m : membersOf(rep)) members.push_back(m);
+            const VReg lead = groups[g].reps.front();
+            const CalleeDemand& demand = classifyVreg(lead, fn) == RegClass::XMM ? xmmDemand : gprDemand;
+            size_t peak = 0;
+            if (!lowersCalleeDemand(demand, members, gone, peak)) {
+                CFG_DEBUG_PRINT("BeladySpill", "  cost-model value v%d (%zu classes) declined: memCost=%.3g < regCost=%.3g,"
+                                " but its register stays taken (callee-saved peak %zu)\n",
+                                static_cast<int>(lead.num()), groups[g].reps.size(), groups[g].mem,
+                                calleeSaveCost, peak);
+                continue;
+            }
+            for (VReg m : members) { gone.insert(m); costResident.insert(m); }
+            CFG_DEBUG_PRINT("BeladySpill", "  cost-model value v%d (%zu classes) -> MEMORY: memCost=%.3g < regCost=%.3g\n",
+                            static_cast<int>(lead.num()), groups[g].reps.size(), groups[g].mem, calleeSaveCost);
+            if (!cfgDebugActive()) continue;
+            for (VReg rep : groups[g].reps) {
+                auto memIt = classMembers.find(rep);
                 auto dr = defRender.find(rep);
                 CFG_DEBUG_PRINT("BeladySpill",
                     "  cost-model class v%d (%zu values) -> MEMORY "
@@ -2057,7 +2196,7 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
                     "width-blocked=%u across-call=1) rep def: %s\n",
                     static_cast<int>(rep.num()),
                     memIt == classMembers.end() ? size_t(1) : memIt->second.size(),
-                    reg, mem, (unsigned)sizeOf(rep),
+                    regCostOf(rep), memCostOf(rep), (unsigned)sizeOf(rep),
                     foldedUses.count(rep) ? foldedUses[rep] : 0u,
                     loadedUses.count(rep) ? loadedUses[rep] : 0u,
                     widthBlocked.count(rep) ? widthBlocked[rep] : 0u,
@@ -2167,13 +2306,16 @@ struct BeladyRun {
     std::vector<ColorSet> hallAllowed;  // setFits' scratch
     std::unordered_map<VReg, uint32_t> operandForbidSeats;
     uint32_t lowPeakGpr = 0, lowPeakXmm = 0;
+    // The low-pressure scan's verdict, for the fast path `run` takes once the cost model
+    // (in prescanLoops) has had its say.
+    bool lowPressureRun = false;
     bool ymmFn = false;
     SpillDefs spillDefs;
     const std::unordered_map<VReg, std::string>& defRender = spillDefs.render;
     const std::unordered_map<VReg, size_t>& debugUseCount = spillDefs.useCount;
     const std::unordered_map<VReg, const CFGBlock*>& defSiteBlock = spillDefs.defSite;
     std::unordered_map<VReg, InstrVec>& rematChains = spillDefs.rematChains;
-    const std::unordered_map<VReg, RematFromLive>& liveRematDef = spillDefs.liveRemat;
+    const std::unordered_map<VReg, std::vector<RematFromLive>>& liveRematDef = spillDefs.liveRemat;
     size_t numLiveRemats = 0;
     size_t numCallSplits = 0;
     std::unordered_map<size_t, std::unordered_set<VReg>> liveOutOf;   // inLiveOut's cache
@@ -2210,7 +2352,8 @@ struct BeladyRun {
     std::unordered_map<size_t, std::unordered_map<VReg, double>>& memCostInLoop = memCosts.memCostInLoop;
     std::unordered_map<size_t, double>& loopBorderCost = memCosts.loopBorderCost;   // by header id
     std::unordered_map<VReg, VReg>& costClassOf = memCosts.costClassOf;            // member -> rep
-    const bool costModelOn = kMemCostModel.asBool();
+    const bool costModelOn = kMemCostModel.asBool() && memCostModelApplies(fn);
+    const bool costRegionDropsOn = costModelOn && kMemCostRegionDrops.asBool();
     std::unordered_map<size_t, VRegSet> usedInLoopByHeader;
     std::unordered_map<size_t, VRegSet> definedInLoopByHeader;
     std::unordered_map<size_t, BeladyHeaderPhis> headerPhiInfo;
@@ -2388,6 +2531,7 @@ struct BeladyRun {
     void placeEdgeCode();
     void storeAtDrops();
     void reconstructAndCheck();
+    void dropDeadSplitOriginals();
 
     // ---- the run-wide helpers (see each definition) ----
     void ensureNud();
@@ -3267,6 +3411,9 @@ void BeladyRun::trimToK(RegClass c, VRegSet& W, CFGBlock* B) {
 bool BeladyRun::run() {
     if (const std::optional<bool> early = setUp()) return *early;
     prescanLoops();
+    // The low-pressure fast path setUp deferred for the cost model: nothing chose memory.
+    if (lowPressureRun && splitApproved.empty() && !ymmSplittable && costResident.empty())
+        return lowPressureNoOp();
 
     tempPhase.reset(); tempPhase.emplace("Belady::D.walk");   // TEMP-BELADY-PHASES
     std::vector<CFGBlock*> rpo = cfg.reversePostOrder();
@@ -3439,24 +3586,40 @@ std::optional<bool> BeladyRun::setUp() {
                                callee);
     }();
     const bool lowPressure = lowScan.low;
+    lowPressureRun = lowPressure;
     lowPeakGpr = lowScan.peakGpr;
     lowPeakXmm = lowScan.peakXmm;
     // A split around a call is a CHOICE, not a forced spill, so it is the one reason to
     // sweep a low-pressure function -- and only once the approval below has made it.
     // So is a 32-byte value across an ABI call (the constant-broadcast split in the
     // sweep): whatever the pressure, emitSpillAroundCall would bracket it. Decided
-    // precisely below, once the remat chains are known.
+    // precisely below, once the remat chains are known. And so is the memory-residency cost
+    // model's: a call-crossing value it sends to memory gives up a callee-saved seat however
+    // low the pressure. It runs in prescanLoops, on the block frequencies, so a function it
+    // may act on goes on to there, and `run` takes the fast path once it has declined.
     ymmFn = fn && fn->holdsWideVectors();
-    if (lowPressure && !(rematFromLive && !acrossCallGpr.empty()) && !ymmFn)
+    const VRegSet& acrossCallXmm = calleeOf(RegClass::XMM).confined;
+    const bool anyConfined = !acrossCallGpr.empty() || !acrossCallXmm.empty();
+    const bool costModelMayChoose = costModelOn && anyConfined;
+    CFG_DEBUG_PRINT("BeladySpill", "  call-split gate: low=%d remat-from-live=%d cost-model=%d confined gpr=%zu xmm=%zu\n",
+                    lowPressure ? 1 : 0, rematFromLive ? 1 : 0, costModelOn ? 1 : 0,
+                    acrossCallGpr.size(), acrossCallXmm.size());
+    if (lowPressure && !(rematFromLive && anyConfined) && !costModelMayChoose && !ymmFn)
         return lowPressureNoOp();
 
     { CFG_PASS_TIME("Belady::A8.spillDefs"); collectSpillDefs(cfg, fn, rematFromLive, argSlots_, spillDefs); }
     CFG_PASS_TIME("Belady::A9.callSplitsAndAfter");
-    if (rematFromLive && !liveRematDef.empty() && !acrossCallGpr.empty())
-        splitApproved = approveCallSplits(
-            cfg, am, acrossCallGpr, liveRematDef,
-            [this](const CFGBlock* b, size_t pp, VReg v) { return isLiveAt(b, pp, v); },
-            [this](CFGBlock* b, size_t i, VReg v) { return splittableAt(b, i, v); });
+    // Each class's callee-saved demand is its own, so each is approved on its own; the two
+    // files' values never share a number, so one set holds both.
+    if (rematFromLive && !liveRematDef.empty())
+        for (const VRegSet* confined : std::array<const VRegSet*, 2>{&acrossCallGpr, &acrossCallXmm}) {
+            if (confined->empty()) continue;
+            const std::unordered_set<VReg> approved = approveCallSplits(
+                cfg, am, *confined, seatValues, liveRematDef,
+                [this](const CFGBlock* b, size_t pp, VReg v) { return isLiveAt(b, pp, v); },
+                [this](CFGBlock* b, size_t i, VReg v) { return splittableAt(b, i, v); });
+            splitApproved.insert(approved.begin(), approved.end());
+        }
     if (ymmFn) ymmFromGpr = ymmBroadcastsOfGpr(fn, spillDefs);
     // The other choice worth sweeping a low-pressure function for: a 32-byte value
     // the sweep can recompute after each ABI call it would cross (a constant, or a
@@ -3465,7 +3628,8 @@ std::optional<bool> BeladyRun::setUp() {
     if (ymmFn && !ymmSplittable)
         for (const auto& [v, chain] : rematChains)
             if (widerThanXmm(fn->typeOf(v).bytes)) { ymmSplittable = true; break; }
-    if (lowPressure && splitApproved.empty() && !ymmSplittable) return lowPressureNoOp();
+    if (lowPressure && splitApproved.empty() && !ymmSplittable && !costModelMayChoose)
+        return lowPressureNoOp();
 
     // PHORM_VERIFY: snapshot the PRE-SPILL strict-SSA IR (before any SPILL/RELOAD
     // is placed) as the ground truth for the reconstruction-equivalence check.
@@ -3613,11 +3777,16 @@ void BeladyRun::prescanLoops() {
     // the memory-residency cost model below.
 
     // The memory-residency cost model: see runMemResidencyCostModel.
-    if (costModelOn)
+    if (costModelOn) {
+        const VRegSet& acrossCallXmm = calleeOf(RegClass::XMM).confined;
+        auto liveAt = [this](const CFGBlock* b, size_t pp, VReg v) { return isLiveAt(b, pp, v); };
         runMemResidencyCostModel(cfg, fn, [this](const CFGBlock* b) { return freqOf(b); },
                                  [this](const LoopInfo* L) { return loopEntryFreq(L); },
-                                 acrossCallGpr, unspillable, rematChains, forcedSpill_, defRender,
-                                 memCosts);
+                                 acrossCallGpr, acrossCallXmm,
+                                 calleeDemandOf(cfg, acrossCallGpr, seatValues, liveAt),
+                                 calleeDemandOf(cfg, acrossCallXmm, seatValues, liveAt), unspillable,
+                                 rematChains, forcedSpill_, defRender, memCosts);
+    }
 
     // usedInLoopByHeader[headerId] = values read inside the loop ∪ phi
     // results at the header.
@@ -3961,7 +4130,7 @@ void BeladyRun::headerTransitPressure(HeaderEntry& h, CFGBlock* B) {
 void BeladyRun::costRegionDrops(HeaderEntry& h, CFGBlock* B) {
             auto& [usedHere, definedHere, hpi, notHeldMemo, transitDropOK, peakG, peakGCallee,
                    peakX, xmmTransitDropOK, regionExcess, quantizedTransitDrop, costRegionDrop] = h;
-            if (costModelOn && transitDropOK && regionExcess > 0) {
+            if (costRegionDropsOn && transitDropOK && regionExcess > 0) {
                 const double border = loopBorderCost.count(B->id)
                     ? loopBorderCost[B->id] : 0.0;
                 std::vector<std::pair<double, VReg>> cands;
@@ -5123,6 +5292,7 @@ void BeladyRun::seatUses(BlockSweep& s, size_t i) {
             VRegList uses;
             InstrAccess::getUses(instr, uses);
             VRegSet usedThisInstr;
+            VRegList forcedHere;   // reloaded for this instruction alone (below)
             for (VReg u : uses) {
                 if (!x64::isVirtualReg(u)) continue;
                 usedThisInstr.insert(u);
@@ -5154,7 +5324,7 @@ void BeladyRun::seatUses(BlockSweep& s, size_t i) {
                         };
                         // Flags live: an add/sub-immediate or inc/dec still recomputes, as a lea.
                         const bool flagsOk =
-                            !InstrAccess::writesFlag(lr->second.def, *fn, rflag::ALL) ||
+                            !InstrAccess::writesFlag(liveRematInstr, *fn, rflag::ALL) ||
                             flagsDeadBefore(i) || (resident && rematAsFlagFreeLea(liveRematInstr));
                         liveRemat = resident && flagsOk;
                     }
@@ -5199,14 +5369,18 @@ void BeladyRun::seatUses(BlockSweep& s, size_t i) {
                 // reload: store must exist. remat: no-op. remat-from-live: this use
                 // needs no slot (an eviction or edge reload elsewhere still marks it).
                 if (!liveRemat) markSpilled(u, "reloaded at a use");
-                // A forced vreg is reloaded at this use and is
-                // dead immediately after — never carried in W, so every
-                // use re-reloads and it occupies a register only at its
-                // own use points (minimal footprint; out of the clique).
-                if (isForced(u)) s.pickWref(c).erase(u);
+                if (isForced(u)) forcedHere.push_back(u);
                 CFG_DEBUG_PRINT("BeladySpill", "  reload v%d (cls=%s) at pp=%zu\n",
                     static_cast<int>(u.num()), regClassName(c), i);
             }
+            // A forced vreg is reloaded at this use and is dead immediately after -- never
+            // carried in W, so every use re-reloads and it occupies a register only at its own
+            // use points (minimal footprint; out of the clique). Out of W only once the
+            // instruction's every use is seated: each holds its register AT the instruction, so
+            // dropped at its own reload it went uncounted while the next use made room, and an
+            // instruction reading two forced values went one over k (blas.sgemv framed: `add`
+            // of two cost-model reloads, 15 GPRs live of 14).
+            for (VReg u : forcedHere) s.pickWref(classifyVreg(u, fn)).erase(u);
 }
 
 // A site's seats, enforced at its program point (W here IS the register-resident set): of the
@@ -5304,7 +5478,9 @@ void BeladyRun::splitAroundCall(BlockSweep& s, size_t i) {
             // recompute is a second def of v, which SSA reconstruction renames like a remat.
             if (!splitApproved.empty() && InstrAccess::isFullClobberCall(instr.op)) {
                 std::vector<Instruction> recompute;
-                for (VReg v : Wg) {
+                // Either file's values; a vector value's inputs may be GPRs (a conversion).
+                for (const VRegSet* held : std::array<const VRegSet*, 2>{&Wg, &Wx})
+                for (VReg v : *held) {
                     // A value the call itself reads (push's `len + 1` is _grow's argument)
                     // qualifies too: it is needed in a register AT the call, not after it.
                     if (!splitApproved.count(v) || !isLiveAt(B, i + 1, v) ||
@@ -5314,7 +5490,7 @@ void BeladyRun::splitAroundCall(BlockSweep& s, size_t i) {
                     // approval bound -- so the flag-free rewrite is checked again here.
                     Instruction bound;
                     const bool resident = bindRematInputs(liveRematDef.at(v), [&](VReg x) {
-                        return Wg.count(x) > 0 && isLiveAt(B, i + 1, x);
+                        return (Wg.count(x) > 0 || Wx.count(x) > 0) && isLiveAt(B, i + 1, x);
                     }, bound);
                     const bool flagsOk = !InstrAccess::writesFlag(bound, *fn, rflag::ALL) ||
                                          writesAllFlags(instr) || rematAsFlagFreeLea(bound);
@@ -6972,6 +7148,40 @@ void BeladyRun::commitDropStores(const std::unordered_map<VReg, Plan>& plans,
 }
 
 // Step 5: SSA reconstruction over the spilled subset, and the slot-written check.
+// A split recomputes v right after a call, and reconstruction renames the uses the recompute
+// dominates. When none is left on the original name (v was read only after the call), its
+// def is dead: `cvtsi2sd x138, v128; call heavy; cvtsi2sd x150, v128` keeps the first
+// conversion for nothing. DCE's rule (a virtual def, no side effects, no uses), over the ops
+// a split recomputes, to a fixpoint: a dead copy can leave its source dead.
+void BeladyRun::dropDeadSplitOriginals() {
+    for (bool changed = true; changed;) {
+        changed = false;
+        std::unordered_map<VReg, size_t> uses;
+        for (auto& b : cfg.blocks) {
+            if (!b->reachable || !b->irBlock) continue;
+            for (const Instruction& in : b->irBlock->instructions) {
+                VRegList us;
+                InstrAccess::getUses(in, us);
+                for (VReg u : us) ++uses[u];
+            }
+        }
+        for (auto& b : cfg.blocks) {
+            if (!b->reachable || !b->irBlock) continue;
+            auto& ins = b->irBlock->instructions;
+            const size_t before = ins.size();
+            ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const Instruction& in) {
+                const VReg d = InstrAccess::getDef(in);
+                if (d == NO_REG || !x64::isVirtualReg(d) || uses.count(d) ||
+                    InstrAccess::hasSideEffects(in.op) || !isRematFromLiveCandidate(in, fn))
+                    return false;
+                CFG_DEBUG_PRINT("BeladySpill", "  split leaves %s dead\n", renderInstr(in).c_str());
+                return true;
+            }), ins.end());
+            changed |= ins.size() != before;
+        }
+    }
+}
+
 void BeladyRun::reconstructAndCheck() {
     // ---- step 5: SSA reconstruction over the spilled subset ------------
     //
@@ -7017,6 +7227,7 @@ void BeladyRun::reconstructAndCheck() {
     // PHORM_VERIFY: reconstruction-equivalence against the PRE-SPILL ground truth.
     if (verifyRecon)
         verifyReconstructionEquivalence(cfg, preSpillIr, freshToOrig, "post-recon");
+    if (numCallSplits > 0) dropDeadSplitOriginals();
 
     // ---- consistency check: every RELOAD's slot is written on every path to
     //      it. A store after the def meets that by dominating the reload; the

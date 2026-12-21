@@ -53,6 +53,9 @@
     <ClCompile Include="test_lowering_clobber_check.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="test_lea_base_fold.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="test_clobber_sentinel.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

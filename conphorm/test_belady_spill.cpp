@@ -21,7 +21,7 @@
 
 #include <inphorm/x64_regs.h>
 
-#include <platphorm/flag_registry.h>          // Flag: kIpaClobber read
+#include <platphorm/flag_registry.h>          // Flag: kIpaClobber read; FlagOverride
 
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_access.h>
@@ -35,6 +35,7 @@
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/cfg_access.h>
+#include <transphorm/cfg/verify.h>             // phorm_verify::begin / results: no colour retry
 #include <transphorm/cfg/transforms/belady_spill.h>
 #include <transphorm/cfg/transforms/prune_dead_phis.h>
 #include <transphorm/cfg/transforms/slot_color.h>
@@ -1484,6 +1485,84 @@ TEST_CASE("BeladySpill: doubles across a call whose callee writes no xmm stay in
     INFO("held:\n" << fn);
     REQUIRE(!fn.empty());
     CHECK(frameDoubleMoves(fn) == 0);
+}
+
+// The split around a call (spill-remat-from-live) covers the vector file as it does the GPRs:
+// a double recomputable from an input that crosses the call anyway is recomputed right after
+// it instead of holding a callee-saved register. Win64's xmm6 costs a save and a restore at
+// entry; `d` is `k` converted, and `k` stays in rbx for `k & 7`. Two defects met on the way:
+// the int conversion is CVTSI2SD_R32_RR, and the original conversion before the call, read
+// by nothing once the recompute takes its use, was left in place. SysV has no callee-saved
+// XMM, so there the value is only checked. So is it at -O0, where nothing coalesces the copy
+// `movsd x139, x138`: both cross the call holding one value, so splitting it costs two
+// recomputes, what the save and restore cost, and the approval rightly keeps xmm6.
+TEST_CASE("BeladySpill: a double across a call is recomputed after it, not held in xmm6",
+          "[belady][spill][regalloc][exec][regression]") {
+    const FlagOverride split("spill-remat-from-live", "1");
+    const std::string src = R"(
+        #noinline function heavy(int n) -> double {
+            if (n < 2) { return 1.0; }
+            return heavy(n - 1) + heavy(n - 2);
+        }
+        #noinline function scaled(int k) -> double {
+            const double d = k;
+            const double h = heavy(k);
+            return d * h + (k & 7);
+        }
+        function main() -> int { return scaled(10) == 892.0 ? 0 : 1; }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+#ifdef _WIN32
+    // The split is the SSA spiller's, and only -O2 coalesces the copy (above).
+    if (!testUsesSsaRegalloc() || g_testOptLevel != OptLevel::O2) return;
+    const std::string fn = functionAsm(dump, "scaled@");
+    INFO("scaled:\n" << fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "xmm6") == 0);
+    const size_t call = fn.find("call ");
+    REQUIRE(call != std::string::npos);
+    CHECK(countOf(fn.substr(0, call), "cvtsi2sd") == 0);
+    CHECK(countOf(fn.substr(call), "cvtsi2sd") == 2);
+#else
+    (void)dump;
+#endif
+}
+
+// A value the memory-residency cost model sends to memory is reloaded at each use and leaves W
+// right after; it holds its register AT the instruction all the same. Dropped at its own reload,
+// it went uncounted while the instruction's next use made room, so an instruction reading two
+// such values went one over k: blas.sgemv framed (k = 14 GPRs), an `add` of two cost-model
+// reloads with 15 live, and the colourer needed a retry (a verifier finding, which also stops a
+// process publishing pmods). blas is recompiled so its functions go through the allocator here.
+TEST_CASE("BeladySpill: an instruction's forced reloads are all counted while its uses are seated",
+          "[belady][spill][regalloc][exec][regression]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the model's choices in sgemv are -O2's
+    const FlagOverride framed("omit-fp", "0");
+    const FlagOverride recompile("force-recompile", "1");
+    const FlagOverride noStamp("recompile-since", "");
+    phorm_verify::begin();
+    Runtime rt;
+    auto r = rt.run(R"(
+        import blas;
+        float<5000> gm;
+        float<150> gx;
+        float<150> gy;
+        function main() -> int {
+            for 0..5000 : i { gm[i] = float(i % 7) * 0.5f; }
+            for 0..150 : i { gx[i] = float(i % 5) * 0.25f; }
+            BlasResult r1 = sgemv(Layout::RowMajor, Transpose::NoTrans, 50, 100, 1.0f, &gm[0], 100, &gx[0], 1, 0.0f, &gy[0], 1);
+            BlasResult r2 = sgemv(Layout::RowMajor, Transpose::Trans, 50, 100, 1.0f, &gm[0], 100, &gx[0], 1, 0.0f, &gy[50], 1);
+            return gy[3] > 0.0f ? 0 : 1;
+        }
+    )", g_testOptLevel);
+    std::string retries;
+    for (const auto& v : phorm_verify::results())
+        if (v.invariant == "colour-retry") retries += v.function + " ";
+    phorm_verify::end();
+    REQUIRE(r.has_value());
+    CHECK(r.value() == 0);
+    INFO("colour retries: " << retries);
+    CHECK(retries.empty());
 }
 
 // At v4 a double that legacy-SSE operations hold below 16 (D7) has sixteen seats, and a call

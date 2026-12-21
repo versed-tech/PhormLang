@@ -1313,8 +1313,10 @@ Flag kBiasFreqRank         {"bias-freq-rank",         FlagTier::Internal, CacheI
 // gcc's update_costs_from_copies. See pickBiasColor in integrated_alloc.cpp.
 Flag kCopyCostColor        {"copy-cost-color",        FlagTier::Internal, CacheImpact::ModuleOutput, true,  "colourer bias: choose the free colour with the highest SUMMED copy-edge frequency, not the first partner's free colour"};
 Flag kMemPinVars           {"mem-pin-vars",           FlagTier::Internal, CacheImpact::ModuleOutput, true, "keep an accumulating variable memory-only, updated in place (gcc's shape), instead of spilling it and keeping it resident. Candidate test and rationale: belady_spill.h"};
-// Measured a REGRESSION (matmul_tiled_unroll4 +18.6%), kept for the cost machinery.
-Flag kMemCostModel         {"mem-cost-model",         FlagTier::Internal, CacheImpact::ModuleOutput, false, "decide memory-vs-register residency from gcc-style accumulated costs, not the boolean loop-header tests"};
+// The whole-function half (a call-crossing class to memory when that beats the callee-saved
+// register it frees) is on; its per-region half, the measured regression (matmul_tiled_unroll4
+// +18.6%), is `mem-cost-region-drops`, off. allocator_quality.md, 2026-12-20.
+Flag kMemCostModel         {"mem-cost-model",         FlagTier::Internal, CacheImpact::ModuleOutput, true, "decide memory-vs-register residency from gcc-style accumulated costs, not the boolean loop-header tests"};
 // Pinning a value the allocator would have KEPT costs a materialization at the loop-carried merge
 // every iteration.
 //

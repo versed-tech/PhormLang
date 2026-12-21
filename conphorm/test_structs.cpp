@@ -23,6 +23,7 @@
 #include <conphorm/tools.h>
 #include <conphorm/vec3_args_sources.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -532,6 +533,10 @@ TEST_CASE("Structs - a by-value argument is copied once, parameter to outgoing a
 // frame either: the elision rebases those reads instead of refusing. (With one, the parameter
 // and outgoing-area addresses stay LEAs: LeaBaseFold folds RSP-based ones; those are not a
 // temporary's, which would be RBP-negative.)
+// Under Win64 det3 has seven doubles live against six volatile xmm registers, so its seventh
+// takes xmm6, which the ABI makes it save: a frame of the save alone, `sub rsp, 24` and a
+// `movaps` each way, exactly what clang emits for the same function under the Windows ABI. So
+// there the frame may hold callee-saved xmm saves and nothing else.
 TEST_CASE("Structs - a by-value argument's temporaries leave no frame behind", "[structs][codegen]") {
     const std::string dump = asmOfZeroExit(kVec3ArgsSrcForward);
     if (g_testOptLevel != OptLevel::O2) return;   // CopyForward runs at -O2
@@ -539,7 +544,30 @@ TEST_CASE("Structs - a by-value argument's temporaries leave no frame behind", "
     const std::string leaf = functionAsm(dump, "det3@");
     INFO(leaf);
     REQUIRE(!leaf.empty());
+#ifdef _WIN32
+    if (frameless) {
+        // Every rsp reference is the SUB/ADD of the save area or a save or restore of xmm6..15,
+        // and the area is the saves plus the pad that aligns them.
+        size_t saves = 0, restores = 0, others = 0, area = 0;
+        std::istringstream lines(leaf);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.find("rsp") == std::string::npos) continue;
+            size_t reg = 0;
+            unsigned n = 0;
+            if (std::sscanf(line.c_str(), " sub rsp, %u", &n) == 1) area = n;
+            else if (std::sscanf(line.c_str(), " add rsp, %u", &n) == 1 && n == area) {}
+            else if (std::sscanf(line.c_str(), " movaps [rsp + %*u], xmm%zu", &reg) == 1 && reg >= 6) ++saves;
+            else if (std::sscanf(line.c_str(), " movaps xmm%zu, [rsp + %*u]", &reg) == 1 && reg >= 6) ++restores;
+            else ++others;
+        }
+        CHECK(others == 0);
+        CHECK(saves == restores);
+        CHECK(area == (saves == 0 ? 0 : 16 * saves + 8));
+    }
+#else
     if (frameless) CHECK(countOf(leaf, "rsp, ") == 0);
+#endif
 #ifndef _WIN32
     const std::string body = functionAsm(dump, "fwd@");
     INFO(body);

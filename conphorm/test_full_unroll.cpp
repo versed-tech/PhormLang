@@ -210,3 +210,25 @@ TEST_CASE("full unroll: a lane loop whose terms are converted copies is still fl
     REQUIRE(!fn.empty());
     CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(64 / targetLanes(4)));
 }
+
+// A loop partially unrolled because its full unroll was over budget (here a 13-element string
+// array's constant conversion loop: 13 copies of the body, 260 over 256) is not fully unrolled
+// after all by the nested rounds, though its bound is a constant: the full unroll took the
+// copies' loop, entered through the partial unroll's guard and left through its latch into the
+// remainder, and the latch kept no exit (json_derive_selftest -O2, an invalid free in
+// __phorm_init). The 2-element array's loop, fully unrolled first, is what starts the rounds.
+TEST_CASE("full unroll: the nested rounds leave a partially unrolled loop alone", "[unroll][full-unroll][exec]") {
+    auto result = Runtime().run(R"(
+        import array;
+        import string;
+        const string[] PAIR = ["a", "s"];
+        const string[] KEYS = ["width", "scale", "on", "small", "big", "count", "mode", "cell", "cells", "maybe",
+                               "trio", "tally", "extra"];
+        function main() -> int {
+            if (len(PAIR) != 2 || len(KEYS) != 13) { return 1; }
+            return KEYS[0] == "width" && KEYS[6] == "mode" && KEYS[12] == "extra" && PAIR[1] == "s" ? 0 : 2;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+}
