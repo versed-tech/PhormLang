@@ -1798,6 +1798,103 @@ TEST_CASE("LoopVec: a constant-trip loop keeps no guard, trip test or scalar rem
     }
 }
 
+// The copy idiom: a loop whose only effect is copying elements becomes a memcpy call past
+// its threshold, versioned on the count and on the ranges being disjoint. A struct element's
+// threshold is the copy tiers' boundary (copyTierMemcpyMin, 257 bytes); a scalar element's,
+// whose loop the vectorizer widens, is copy-idiom-scalar-min-bytes (768): mid_i32 (400 bytes)
+// stays a loop where mid_v3 (480 bytes) calls memcpy. The loop stays for short and
+// overlapping runs: main's overlapping copy smears a[0] forward, as the loop does and a block
+// copy would not. A compile-time trip past the threshold needs no size test.
+static const char* const kCopyIdiomSrc = R"(
+    struct V3 { double x; double y; double z; }
+    #noinline function copy_i32(int* d, const int* s, int n) -> void {
+        int i = 0;
+        while (i < n) { d[i] = s[i]; ++i; }
+    }
+    #noinline function copy_v3(V3* d, const V3* s, i64 n) -> void { for 0..n : i { d[i] = s[i]; } }
+    #noinline function copy_big(int* d, const int* s) -> void { for (int i = 0; i < 1000; ++i) { d[i] = s[i]; } }
+    #noinline function copy_small(int* d, const int* s) -> void { for (int i = 0; i < 5; ++i) { d[i] = s[i]; } }
+    #noinline function mid_i32(int* d, const int* s) -> void { for (int i = 0; i < 100; ++i) { d[i] = s[i]; } }
+    #noinline function mid_v3(V3* d, const V3* s) -> void { for (int i = 0; i < 20; ++i) { d[i] = s[i]; } }
+    function main() -> int {
+        int* a = alloc(2000 * 4);
+        int* b = alloc(2000 * 4);
+        V3* u = alloc(100 * sizeof<V3>());
+        V3* w = alloc(100 * sizeof<V3>());
+        int bad = 0;
+        for (int i = 0; i < 2000; ++i) { a[i] = -1; b[i] = i * 3 + 1; }
+        copy_i32(a, b, 1500);
+        for (int i = 0; i < 2000; ++i) { if (a[i] != (i < 1500 ? i * 3 + 1 : -1)) { bad |= 1; } }
+        copy_i32(a +@ 1, a, 1000);
+        for (int i = 0; i <= 1000; ++i) { if (a[i] != 1) { bad |= 2; } }
+        for (int i = 0; i < 100; ++i) { w[i] = V3{double(i), 2.0, 3.0}; u[i] = V3{0.0, 0.0, 0.0}; }
+        copy_v3(u, w, 100);
+        for (int i = 0; i < 100; ++i) { if (u[i].x != double(i) || u[i].z != 3.0) { bad |= 4; } }
+        for (int i = 0; i < 2000; ++i) { a[i] = -1; }
+        copy_big(a, b);
+        copy_small(a +@ 1500, b);
+        for (int i = 0; i < 1505; ++i) {
+            const int want = i < 1000 ? i * 3 + 1 : (i < 1500 ? -1 : (i - 1500) * 3 + 1);
+            if (a[i] != want) { bad |= 8; }
+        }
+        mid_i32(a +@ 1600, b +@ 7);
+        for (int i = 0; i < 100; ++i) { if (a[1600 + i] != (i + 7) * 3 + 1) { bad |= 16; } }
+        for (int i = 0; i < 100; ++i) { u[i] = V3{0.0, 0.0, 0.0}; }
+        mid_v3(u +@ 50, w);
+        for (int i = 0; i < 20; ++i) { if (u[50 + i].x != double(i) || u[50 + i].y != 2.0) { bad |= 32; } }
+        if (u[49].x != 0.0 || u[70].x != 0.0) { bad |= 32; }
+        free(a);
+        free(b);
+        free(u);
+        free(w);
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopIdiom: a copy loop calls memcpy past its threshold and keeps the loop below it",
+          "[loopidiom][exec]") {
+    if (g_testOptLevel != OptLevel::O2) {
+        requireRunsCleanNoLeak(kCopyIdiomSrc, 0);
+        return;
+    }
+    // The size test compares the element count against the threshold in elements, rounded up.
+    const size_t scalarMin = static_cast<size_t>(kCopyIdiomScalarMinBytes.asInt());
+    auto countTest = [](size_t minBytes, size_t elem) {
+        return std::string(", ") + std::to_string((minBytes + elem - 1) / elem) + "\n";
+    };
+    const std::string dump = asmOfZeroExit(kCopyIdiomSrc);
+    for (const auto& [fn, test] : { std::pair<const char*, std::string>{ "copy_i32@", countTest(scalarMin, 4) },
+                                    { "copy_v3@", countTest(copyTierMemcpyMin(), 24) } }) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(body);
+        REQUIRE(!body.empty());
+        CHECK(countOf(body, "name=memcpy") == 1);
+        CHECK(countOf(body, test.c_str()) == 1);           // the size test
+        CHECK(countOf(body, "\ncopy.disjoint.") == 2);     // both overlap tests' blocks
+    }
+    const std::string big = functionAsm(dump, "copy_big@");
+    INFO(big);
+    CHECK(countOf(big, "name=memcpy") == 1);
+    CHECK(countOf(big, countTest(scalarMin, 4).c_str()) == 0);   // past it at compile time
+    for (const auto& [fn, calls] : { std::pair<const char*, size_t>{ "copy_small@", 0 }, { "mid_i32@", 0 },
+                                     { "mid_v3@", 1 } }) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(body);
+        REQUIRE(!body.empty());
+        CHECK(countOf(body, "name=memcpy") == calls);
+    }
+}
+
+// The copy idiom's threshold is the copy tiers' own boundary: the fewest bytes the ladder
+// sends to memcpy, and one byte fewer is an inline tier.
+TEST_CASE("LoopIdiom: copyTierMemcpyMin is the copy tiers' memcpy boundary", "[loopidiom]") {
+    const size_t min = copyTierMemcpyMin();
+    REQUIRE(min > 1);
+    CHECK(classifyCopyTier(min) == CopyTier::Memcpy);
+    CHECK(classifyCopyTier(min - 1) != CopyTier::Memcpy);
+    CHECK(classifyCopyTier(min * 4) == CopyTier::Memcpy);
+}
+
 // An `int` counter over a map the vectorizer splits in two parts and the unroller copies:
 // every part addresses off the one widened counter. Part k's index is part 0's plus k*VF at
 // 64 bits (the vector loop's range keeps `iv + k*VF` from wrapping); as the 4-byte

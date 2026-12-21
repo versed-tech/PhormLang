@@ -147,6 +147,12 @@ struct OpRegistry {
     // strided store of a loop-invariant value; the JIT lowering (lower_mem_fill) is
     // `rep stos{b,w,d,q}`, the interpreter stores the elements directly.
     static Op MEM_FILL;
+    // Copy `rs3` bytes from `rs2` to `rs1` (no def): MEM_COPY with a byte count known only
+    // at run time. Formed by the loop-idiom pass from a loop whose only effect is copying
+    // elements forward, and only where the two ranges do not overlap; it becomes a memcpy
+    // call after the optimizations (largeCopiesToCalls), as a large MEM_COPY does, so no
+    // alias proof sees its buffers as passed to a call.
+    static Op MEM_COPY_N;
     // A preemption slot (PhormPreemptSlot, the immediate) of this thread read into rd: one `mov`
     // from seg:[disp] in JIT code. A kill's unwind edges test PHORM_PREEMPT_FRAMES with it
     // (actor-kill-unwind).

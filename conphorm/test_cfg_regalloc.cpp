@@ -14,6 +14,7 @@
 #include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
+#include <algorithm>
 #include <string>
 
 //==============================================================================
@@ -940,6 +941,49 @@ TEST_CASE("Peephole: a copy into 16..31 held across a call survives",
     INFO(fn);
     REQUIRE(!fn.empty());
     CHECK(countOf(fn, "xmm16") + countOf(fn, "xmm17") + countOf(fn, "xmm18") > 0);
+}
+
+// A register copy the colourer gave one register on both sides emits nothing. Below 16 the
+// emitter skips a `movsd` / `movss` self-copy; a copy naming 16..31 is rewritten to an EVEX
+// `vmovaps` first, which the emitter does not skip, so an inlined `cos` kept one
+// `vmovaps xmm25, xmm25` (a function holding a 256- or 512-bit value already dropped them).
+TEST_CASE("YmmFinalize: a vector register copy onto itself emits nothing",
+          "[regalloc][evex][exec][regression]") {
+    const std::string src = R"(
+        import math;
+        #noinline function k_sincos(double h, double* s, double* c) -> void {
+            *s = sin(h);
+            *c = cos(h);
+        }
+        function main() -> int {
+            double s = 0.0;
+            double c = 0.0;
+            k_sincos(0.3, &s, &c);
+            return abs(s + c - (sin(0.3) + cos(0.3))) <= 1e-15 ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;
+    const std::string fn = functionAsm(all, "k_sincos@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    size_t selfCopies = 0;
+    for (const char* mnem : {"vmovaps xmm", "vmovapd xmm", "movaps xmm", "movapd xmm",
+                             "vmovsd xmm", "movsd xmm", "vmovss xmm", "movss xmm"}) {
+        const std::string m = mnem;
+        for (size_t at = fn.find(m); at != std::string::npos; at = fn.find(m, at + 1)) {
+            if (at > 0 && fn[at - 1] != ' ' && fn[at - 1] != '\t') continue;   // `movsd` inside `vmovsd`
+            const size_t rdAt = at + m.size() - 3;
+            const size_t comma = fn.find(", ", rdAt);
+            const size_t eol = fn.find('\n', rdAt);
+            if (comma == std::string::npos || comma > eol) continue;
+            const std::string rd = fn.substr(rdAt, comma - rdAt);
+            const size_t rsEnd = std::min(eol, fn.find_first_of(" \t\r;", comma + 2));
+            const std::string rs = fn.substr(comma + 2, rsEnd == std::string::npos ? std::string::npos : rsEnd - comma - 2);
+            if (rs == rd) ++selfCopies;
+        }
+    }
+    CHECK(selfCopies == 0);
 }
 
 // A call's result arrives in the return register. Bias repair priced only the copies the IR

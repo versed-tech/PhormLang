@@ -1,0 +1,218 @@
+// Self-test: the loop-idiom copy (loop_idiom.cpp, MEM_COPY_N -> memcpy).
+// Each shape is a loop whose only effect is copying elements along a stride, which the
+// pass turns into one copy above the copy tiers (256 bytes by default). Lengths straddle
+// that boundary, so both the copy and the loop it keeps for short runs execute, and every
+// run is checked element by element with a sentinel either side. Ranges that overlap keep
+// the loop, and the loop's forward order decides what they hold: each overlap case is
+// checked against that order.
+import array;
+import string;
+import testkit;
+
+struct V3 { double x; double y; double z; }
+
+function copy_i32(int* dst, const int* src, int n) -> void {
+    int i = 0;
+    while (i < n) { dst[i] = src[i]; ++i; }
+}
+
+// Counting down: the addresses walk down, so the copy starts at the last element.
+function copy_i32_down(int* dst, const int* src, int n) -> void {
+    int k = n;
+    while (k > 0) { dst[k - 1] = src[k - 1]; --k; }
+}
+
+function copy_u8(u8* dst, const u8* src, int n) -> void {
+    for (int i = 0; i < n; ++i) { dst[i] = src[i]; }
+}
+
+function copy_u16(u16* dst, const u16* src, int n) -> void {
+    for (int i = 0; i < n; ++i) { dst[i] = src[i]; }
+}
+
+function copy_f64(double* dst, const double* src, i64 n) -> void {
+    for 0..n : i { dst[i] = src[i]; }
+}
+
+function copy_v3(V3* dst, const V3* src, i64 n) -> void {
+    for 0..n : i { dst[i] = src[i]; }
+}
+
+// A constant trip past the boundary (4000 bytes) and one below it (20 bytes).
+function copy_const_big(int* dst, const int* src) -> void {
+    for (int i = 0; i < 1000; ++i) { dst[i] = src[i]; }
+}
+
+function copy_const_small(int* dst, const int* src) -> void {
+    for (int i = 0; i < 5; ++i) { dst[i] = src[i]; }
+}
+
+// A do-while: entered once even past its bound, so its count is not `n - i`.
+function copy_do_while(int* dst, const int* src, int n) -> void {
+    int i = 0;
+    do { dst[i] = src[i]; ++i; } while (i < n);
+}
+
+// The source's pattern: no two neighbours alike, so an off-by-one copy shows.
+function pattern(int i) -> int {
+    return i * 7 + 3;
+}
+
+// Every element of [0, total) is pattern(i - from + srcFrom) inside [from, from + count) and
+// `bg` elsewhere.
+function check_i32(string what, const int* a, int total, int from, int count, int srcFrom, int bg) -> int {
+    int bad = 0;
+    for (int i = 0; i < total; ++i) {
+        const int want = (i >= from && i < from + count) ? pattern(i - from + srcFrom) : bg;
+        if (a[i] != want) { ++bad; }
+    }
+    if (bad != 0) { print(`  [FAIL] {what}: {bad} element(s) wrong`); return 1; }
+    return 0;
+}
+
+function reset_i32(int* a, int cap, int bg) -> void {
+    for (int i = 0; i < cap; ++i) { a[i] = bg; }
+}
+
+function source_i32(int* s, int cap) -> void {
+    for (int i = 0; i < cap; ++i) { s[i] = pattern(i); }
+}
+
+// Overlap, in both directions: the loop's forward order decides the result.
+function check_overlap(int n) -> int {
+    int fails = 0;
+    const int cap = 1200;
+    int* a = alloc(size_t(cap) * 4);
+    // The destination one element above the source: a forward loop carries a[1]'s value
+    // along, so every element of [1, n + 1) ends as pattern(1).
+    source_i32(a, cap);
+    copy_i32(a +@ 2, a +@ 1, n);
+    int bad = 0;
+    for (int i = 0; i < cap; ++i) {
+        const int want = (i >= 2 && i < n + 2) ? pattern(1) : pattern(i);
+        if (a[i] != want) { ++bad; }
+    }
+    fails += eq_u64(`overlap dst above src n={n}`, i64(bad), 0);
+    // The destination one element below the source: each element reads its neighbour
+    // before it is overwritten, so [0, n) holds the source shifted down by one.
+    source_i32(a, cap);
+    copy_i32(a, a +@ 1, n);
+    bad = 0;
+    for (int i = 0; i < cap; ++i) {
+        const int want = i < n ? pattern(i + 1) : pattern(i);
+        if (a[i] != want) { ++bad; }
+    }
+    fails += eq_u64(`overlap dst below src n={n}`, i64(bad), 0);
+    // Exactly adjacent ranges do not overlap: the destination starts where the source ends.
+    source_i32(a, cap);
+    copy_i32(a +@ (n + 1), a +@ 1, n);
+    bad = 0;
+    for (int i = 0; i < cap; ++i) {
+        const int want = (i >= n + 1 && i < 2 * n + 1) ? pattern(i - n) : pattern(i);
+        if (a[i] != want) { ++bad; }
+    }
+    fails += eq_u64(`adjacent n={n}`, i64(bad), 0);
+    free(a);
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    const int cap = 2200;
+    int* a = alloc(size_t(cap) * 4);
+    int* s = alloc(size_t(cap) * 4);
+    u8* b = alloc(cap);
+    u8* bs = alloc(cap);
+    u16* h = alloc(size_t(cap) * 2);
+    u16* hs = alloc(size_t(cap) * 2);
+    double* d = alloc(size_t(cap) * 8);
+    double* ds = alloc(size_t(cap) * 8);
+    V3* v = alloc(cap * sizeof<V3>());
+    V3* vs = alloc(cap * sizeof<V3>());
+    source_i32(s, cap);
+    for (int i = 0; i < cap; ++i) {
+        bs[i] = u8(pattern(i) & 255);
+        hs[i] = u16(pattern(i) & 65535);
+        ds[i] = double(pattern(i)) * 0.5;
+        vs[i] = V3{double(i), double(pattern(i)), -double(i)};
+    }
+    int[] lens = [0, 1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 1000, 2047];
+    for 0..len(lens) : li {
+        const int n = lens[li];
+        reset_i32(a, cap, -1);
+        copy_i32(a +@ 1, s +@ 5, n);
+        fails += check_i32(`copy_i32 n={n}`, a, cap, 1, n, 5, -1);
+
+        reset_i32(a, cap, -1);
+        copy_i32_down(a +@ 2, s +@ 3, n);
+        fails += check_i32(`copy_i32_down n={n}`, a, cap, 2, n, 3, -1);
+
+        reset_i32(a, cap, -1);
+        copy_do_while(a, s, n);
+        fails += check_i32(`copy_do_while n={n}`, a, cap, 0, n > 0 ? n : 1, 0, -1);
+
+        for (int i = 0; i < cap; ++i) { b[i] = 1; }
+        copy_u8(b +@ 1, bs +@ 2, n);
+        int bb = 0;
+        for (int i = 0; i < cap; ++i) {
+            const u8 want = (i >= 1 && i < 1 + n) ? bs[i + 1] : u8(1);
+            if (b[i] != want) { ++bb; }
+        }
+        fails += eq_u64(`copy_u8 n={n}`, i64(bb), 0);
+
+        for (int i = 0; i < cap; ++i) { h[i] = 1; }
+        copy_u16(h +@ 1, hs, n);
+        int hb = 0;
+        for (int i = 0; i < cap; ++i) {
+            const u16 want = (i >= 1 && i < 1 + n) ? hs[i - 1] : u16(1);
+            if (h[i] != want) { ++hb; }
+        }
+        fails += eq_u64(`copy_u16 n={n}`, i64(hb), 0);
+
+        // An element count a 2047-element run of doubles or V3s still fits in `cap`.
+        for (int i = 0; i < cap; ++i) { d[i] = -1.0; }
+        copy_f64(d +@ 1, ds +@ 1, n);
+        int db = 0;
+        for (int i = 0; i < cap; ++i) {
+            const double want = (i >= 1 && i < 1 + n) ? ds[i] : -1.0;
+            if (d[i] != want) { ++db; }
+        }
+        fails += eq_u64(`copy_f64 n={n}`, i64(db), 0);
+
+        for (int i = 0; i < cap; ++i) { v[i] = V3{-1.0, -1.0, -1.0}; }
+        copy_v3(v +@ 1, vs +@ 4, n);
+        int vb = 0;
+        for (int i = 0; i < cap; ++i) {
+            const bool inside = i >= 1 && i < 1 + n;
+            const double wx = inside ? vs[i + 3].x : -1.0;
+            const double wy = inside ? vs[i + 3].y : -1.0;
+            const double wz = inside ? vs[i + 3].z : -1.0;
+            if (v[i].x != wx || v[i].y != wy || v[i].z != wz) { ++vb; }
+        }
+        fails += eq_u64(`copy_v3 n={n}`, i64(vb), 0);
+
+        if (n <= 1000) { fails += check_overlap(n); }
+    }
+    reset_i32(a, cap, -1);
+    copy_const_big(a +@ 1, s +@ 1);
+    fails += check_i32("copy_const_big", a, cap, 1, 1000, 1, -1);
+    reset_i32(a, cap, -1);
+    copy_const_small(a +@ 1, s);
+    fails += check_i32("copy_const_small", a, cap, 1, 5, 0, -1);
+    // A negative count reaches no store.
+    reset_i32(a, cap, -1);
+    copy_i32(a, s, -5);
+    copy_i32_down(a, s, -5);
+    fails += check_i32("negative counts", a, cap, 0, 0, 0, -1);
+    free(a);
+    free(s);
+    free(b);
+    free(bs);
+    free(h);
+    free(hs);
+    free(d);
+    free(ds);
+    free(v);
+    free(vs);
+    return fails;
+}

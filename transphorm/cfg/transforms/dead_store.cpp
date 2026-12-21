@@ -3,6 +3,7 @@
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
+#include <transphorm/mem_operand.h>   // isAggregateCopy, aggregateExtent
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>   // classifyZeroTier
 
@@ -265,10 +266,11 @@ bool DseRun::useReads(const MemoryAccess* use, const MemoryLocation& L) const {
 
 // A MEM_COPY reads its source and writes its destination; MemorySSA carries one
 // location per node, so it is a wildcard there and each operand is resolved here.
+// MEM_COPY_N's operands are imprecise on their roots (a runtime extent).
 MemoryLocation DseRun::copyOperand(const MemoryAccess* a, VReg base) const {
     const Instruction& in = dseInstrOf(a);
-    return rangeLoc(base, a->block, static_cast<size_t>(a->instrIndex), rd, in.imm,
-                    cfg.function);
+    return rangeLoc(base, a->block, static_cast<size_t>(a->instrIndex), rd,
+                    aggregateExtent(in), cfg.function);
 }
 
 // May this wildcard, NON-call Def READ L? MemorySSA gives a MEM_COPY one wildcard node
@@ -280,7 +282,7 @@ MemoryLocation DseRun::copyOperand(const MemoryAccess* a, VReg base) const {
 bool DseRun::wildcardReads(const MemoryAccess* a, const MemoryLocation& L) const {
     const Instruction& in = dseInstrOf(a);
     if (isAggregateFill(in.op)) return false;
-    if (in.op == OpRegistry::MEM_COPY)
+    if (isAggregateCopy(in.op))
         return alias(copyOperand(a, in.rs2), L, &esc) != AliasResult::NoAlias;
     return true;
 }
@@ -514,7 +516,7 @@ void DseRun::scanBlockStores(CFGBlock* blk, PendingStores& tracked) {
                 if (isAggregateFill(in.op)) { tracked.clear(); continue; }
                 tracked.dropIf([&](const Pending& p) {
                     return wildcardReads(acc, p.loc) ||
-                           (in.op == OpRegistry::MEM_COPY &&
+                           (isAggregateCopy(in.op) &&
                             alias(copyOperand(acc, in.rs1), p.loc, &esc) !=
                                 AliasResult::NoAlias);
                 });
@@ -636,7 +638,7 @@ void DseRun::killUnreadLocals() {
         if (!a->loc.wildcard) continue;              // a precise Def reads nothing else
         if (accessIsCall(a)) { calls.push_back(a); continue; }
         const Instruction& in = dseInstrOf(a);
-        if (in.op == OpRegistry::MEM_COPY) { reads.push_back(copyOperand(a, in.rs2)); continue; }
+        if (isAggregateCopy(in.op)) { reads.push_back(copyOperand(a, in.rs2)); continue; }
         if (isAggregateFill(in.op)) continue;
         readsAll = true;                            // #asm or anything opaque
         break;
@@ -649,7 +651,7 @@ void DseRun::killUnreadLocals() {
             continue;
         Instruction& in = a->block->irBlock->instructions[a->instrIndex];
         if (in.op == OpRegistry::NOP) continue;
-        const MemoryLocation W = in.op == OpRegistry::MEM_COPY ? copyOperand(a, in.rs1)
+        const MemoryLocation W = isAggregateCopy(in.op) ? copyOperand(a, in.rs1)
                                : a->loc.wildcard ? MemoryLocation{} : a->loc;
         if (!isExactLocalRange(W)) continue;
         if (mssa.escapedFrameSlots.count(W.frameSlot) || mssa.sretOnlySlots.count(W.frameSlot))

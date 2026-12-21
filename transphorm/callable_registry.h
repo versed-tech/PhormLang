@@ -184,6 +184,15 @@ struct InlineCostUnits {
     static int callsiteCost(size_t args) {
         return instr * (static_cast<int>(args) + 1) + callPenalty;
     }
+    // The same credit as the ABI emits the call (SysV): an aggregate argument passed in
+    // memory is LLVM's byval, a load and a store a word (at most 8 words); a MEMORY-class
+    // result adds its hidden pointer and the copy out of the result slot, priced the same
+    // way. On Win64 the count-only credit above (not yet measured there).
+    static int abiCallsiteCost(const TypeRegistry& types, const TypeInfo::Signature& sig);
+    // The credit for a call to a function of signature `sig` ([return, params...]), as
+    // inline-callsite-abi selects: abiCallsiteCost, or the count-only callsiteCost. Every
+    // site credit and the estimator's bounds take it from here, so they agree.
+    static int siteCredit(const TypeRegistry& types, const TypeInfo::Signature& sig);
     // visitCallBase on an INDIRECT call whose target is unknown: argument setup and the call,
     // and no call penalty (that is charged only in onLoweredCall, for a known callee).
     static int indirectCallCost(size_t args) {

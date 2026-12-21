@@ -40,6 +40,7 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
 // after the last optimization and before anything that places calls (CallSplits, CC
 // lowering). A zero fill is the same: above the inline tiers (classifyZeroTier's Memzero) a
 // MEM_ZERO becomes `memset(dst, 0, n)` here, never earlier (a zeroed 5 KB local whose address
-// went to memset read as escaped, so no call could return into it in place). Returns how
-// many calls it made.
+// went to memset read as escaped, so no call could return into it in place). A MEM_COPY_N
+// (a copy loop's runtime-length copy, loop_idiom.h) is always `memcpy(dst, src, n)` here.
+// Returns how many calls it made.
 size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables);

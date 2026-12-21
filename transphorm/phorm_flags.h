@@ -101,7 +101,7 @@ extern Flag kPeepholeCrossBlockCmp;
 extern Flag kSdivPow2SingleShift;
 extern Flag kSdivMagic;
 extern Flag kUdivMagic;
-extern Flag kLoopIdiomFill, kFillIdiomMinElems, kLoopIdiomMask, kLoopIdiomMaskOnly, kLoopIdiomMaskHoist,
+extern Flag kLoopIdiomFill, kFillIdiomMinElems, kLoopIdiomCopy, kCopyIdiomScalarMinBytes, kLoopIdiomMask, kLoopIdiomMaskOnly, kLoopIdiomMaskHoist,
             kLoopIdiomMaskHoistOnly;
 extern Flag kFoldSetccBranch, kFoldEqCompareOffset;
 extern Flag kFoldFpIdentity;   // x - (+0), x * 1, x / 1 as a move (A/B)
@@ -304,7 +304,7 @@ extern Flag kBbLayout, kBpLoop, kLoopAlign, kLoopAlignStrategy, kBbBackedgeFallt
 extern Flag kReassocOrder, kReassocInvHoist, kReassocInvHoistBase, kReassocLatency, kUnrollFoldCost;
 extern Flag kUnrollCalls, kDeadExtLeaRet, kNarrowArgCopy, kReassocParallel;
 extern Flag kReassocLeaLinks;
-extern Flag kInlineRecursiveAddrArg, kInlineRecursiveLeaveTail, kInlineSelfCallBySig, kInlineCostAddrBinding, kInlineCostThreading,
+extern Flag kInlineRecursiveAddrArg, kInlineRecursiveLeaveTail, kInlineSelfCallBySig, kInlineCostAddrBinding, kInlineCostTempAddr, kInlineCallsiteAbi, kInlineCostThreading,
     kInlineCostIndirectCall, kInlineCostFieldAddr, kMssaSlotModRef, kStlCrossBlock, kStlMemoryPhi;
 extern Flag kLoopAlignHot, kLoopAlignHotFrac, kLoopAlignRatio, kLoopAlignRatioMin;
 extern Flag kAlignJumpTargets, kAlignAllDepths, kAlignJumpTargetOnly, kAlignJumpTargetMax, kAlignJumpTargetBoundary;
@@ -595,6 +595,10 @@ extern Flag kCompileTrace;      // phorm_trace.h TraceCategory gate (the runtime
 // the tier from a single source of truth. Defined in phorm_flags.cpp.
 enum class CopyTier { Scalar, Vec128, Ymm, Rep, Memcpy };
 CopyTier classifyCopyTier(size_t bytes);
+// The fewest bytes classifyCopyTier gives CopyTier::Memcpy: the ladder is monotone, so every
+// size from here up is a memcpy call and every smaller one an inline tier. The boundary a
+// copy whose size only the run time knows (MEM_COPY_N, loop_idiom.h) is tested against.
+size_t copyTierMemcpyMin();
 // The scratch register an INLINE tier's MEM_COPY carries in rd: its width in bytes (0 =
 // none, the Rep tier's fixed registers) and whether it is XMM-class. Shared by every
 // producer of MEM_COPY so the tier -> scratch mapping has one definition. Throws for

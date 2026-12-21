@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -330,4 +331,23 @@ TEST_CASE("operand_shape: an FP factory's op fixes its register classes", "[oper
         if (in.rd != NO_REG) CHECK(in.isRdFP() == (in.rd == x));
         if (in.rs1 != NO_REG) CHECK(in.isRsFP() == (in.rs1 == x));
     }
+}
+
+// Between the allocator and the passes that rewrite them (vexHighRegisterOps,
+// evexRegisterCopies), the IR holds legacy SSE ops naming xmm16..31, which have no legacy
+// encoding. A listing of one (the PHORM_CFG_DEBUG dumps print every pass) threw "has no EVEX
+// form" and stopped the compile; it lists the form the rewrite will emit.
+TEST_CASE("renderInstr: a legacy SSE op on xmm16..31 lists as the form it will be emitted as",
+          "[instr_table][evex][regression]") {
+    const Instruction zero = Instr::xorps_rr(physVec(16), physVec(16));
+    const Instruction copy = Instr::movsd_rr(physVec(25), physVec(25));
+    std::string zeroText, copyText;
+    REQUIRE_NOTHROW(zeroText = renderInstr(zero));
+    REQUIRE_NOTHROW(copyText = renderInstr(copy));
+    INFO(zeroText);
+    INFO(copyText);
+    CHECK(zeroText.find("vxorps") != std::string::npos);
+    CHECK(zeroText.find("xmm16") != std::string::npos);
+    CHECK(copyText.find("vmovaps") != std::string::npos);
+    CHECK(copyText.find("xmm25") != std::string::npos);
 }

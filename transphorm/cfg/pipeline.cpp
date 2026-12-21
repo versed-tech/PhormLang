@@ -29,6 +29,7 @@
 #include <transphorm/symbols.h>        // sym::NO_MODULE (GLOBAL_ADDR owner verify)
 #include <transphorm/type_info.h>      // dropImpliedCallees: TypeInfo::destructor_
 #include <transphorm/type_registry.h>  // dropImpliedCallees: canonical, needsCleanup
+#include <transphorm/vex_twin.h>                      // toVexTwin, scalarMoveWidth
 #include <transphorm/work_stealing_pool.h>            // stealJobFor: drive a callee's backend job
 
 #include <transphorm/cfg/analyses/block_frequency.h>   // the MoveCost report's block frequencies
@@ -2932,26 +2933,6 @@ static bool isLegacyXmmOp(const Function& fn, const Instruction& in) {
     return isLegacyEncoding(in.core());
 }
 
-// A legacy op that writes lane 0 and keeps the destination's other lanes, as its
-// 3-operand VEX twin, which takes those lanes from VEX.vvvv (rs1) and its source in rs2. The
-// legacy form merges from the destination IMPLICITLY; the twin's rs1 is a real read, so it must
-// name a register that holds a value. Phorm's scalar model leaves the upper lanes don't-care:
-//  - an XMM-sourced op (sqrt, round, sd<->ss) merges from its own source, `vsqrtsd x1, x2, x2`:
-//    defined, and no dependency on the destination's previous value;
-//  - an int->fp convert's source is a GPR, so it merges from the destination, which
-//    zeroMergeDestinations then defines with the zero idiom just before it (also the dependency
-//    break). Left reading the destination, the twin read a register nothing had written
-//    (PHORM_VERIFY: invalid-reg-use in fmt_min.to_string_d at O0, where BreakConvertDeps, which
-//    used to supply the zero, does not run).
-static bool vexMerge(Instruction& in, Op twin) {
-    in.rs2 = in.rs1;
-    if (!isIntToFpConvert(twin)) in.rs1 = in.rs2;
-    else in.rs1 = in.rd;
-    opshape::requireXmmRdRs1(twin, "vexMerge");
-    in.op = twin;
-    return true;
-}
-
 // The zero idiom before every VEX int->fp convert merging from its own destination (vexMerge),
 // unless the instruction before it is that zero already. Every level: it defines the merge source.
 static bool zeroMergeDestinations(CFG& cfg) {
@@ -2972,68 +2953,6 @@ static bool zeroMergeDestinations(CFG& cfg) {
         instrs = std::move(out);
     }
     return changed;
-}
-
-// The width of a scalar load, store or GPR <-> xmm move, which its VEX twin carries; 0 for any
-// other op.
-static uint8_t scalarMoveWidth(Op op) {
-    switch (op) {
-        case Op::MOVQ_XR: case Op::MOVQ_RX: case Op::MOVSD_RM: case Op::MOVSD_MR: return 8;
-        case Op::MOVD_XR: case Op::MOVD_RX: case Op::MOVSS_RM: case Op::MOVSS_MR: return 4;
-        default: return 0;
-    }
-}
-
-// `in` as its VEX twin (vexTwinOf), rewritten in place with the operands the twin reads; false
-// when it has none. The operands and the address are the legacy op's except where the twin's
-// shape differs: the zero idiom, the merging ops, the sign masks.
-static bool toVexTwin(Instruction& in) {
-    const Op twin = vexTwinOf(in.op);
-    if (twin == in.op) return false;
-    if (const uint8_t w = scalarMoveWidth(in.op)) {
-        in.op = twin;
-        in.size = w;
-        return true;
-    }
-    switch (in.op) {
-        case Op::XORPS_RR:   // the zero idiom, xorps xd, xd
-            in.op = twin;
-            in.rs1 = in.rs2 = in.rd;
-            in.size = 16;
-            return true;
-        case Op::CVTSI2SD_RR: case Op::CVTSI2SS_RR: case Op::CVTSI2SD_R32_RR: case Op::CVTSI2SS_R32_RR:
-        case Op::CVTSD2SS_RR: case Op::CVTSS2SD_RR: case Op::SQRTSD_RR: case Op::SQRTSS_RR:
-        case Op::ROUNDSD_RRI: case Op::ROUNDSS_RRI:   // the imm8 stays
-            return vexMerge(in, twin);
-        // The sign-mask ops (negation, fabs, copysign) as their packed VEX twins at VEX.128:
-        // 3-address already, the scalar in the low lane whatever the rest holds.
-        case Op::ANDPD_RR: case Op::ORPD_RR: case Op::XORPD_RR:
-        case Op::ANDPS_RR: case Op::ORPS_RR:
-            in.op = twin;
-            if (in.rs2 == NO_REG) in.rs2 = in.rs1;   // no rs2 reads rs1 twice (the interpreter's rule)
-            in.size = 16;
-            return true;
-        // Scalar arithmetic and its pool-constant and memory forms are still 3-address here
-        // (emit_prepare ties rd to rs1 later), which is the VEX form's own shape: the upper lanes
-        // come from rs1 either way. Max / min are not commutative (rs2 wins a NaN or a tie), and
-        // the VEX form keeps the operand order: vmaxsd xd, xs1, xs2 is max(xs1, xs2) with xs2 the
-        // tie-winner. The converts to an integer and the compares change only their encoding.
-        case Op::ADDSD_RR: case Op::SUBSD_RR: case Op::MULSD_RR: case Op::DIVSD_RR:
-        case Op::ADDSS_RR: case Op::SUBSS_RR: case Op::MULSS_RR: case Op::DIVSS_RR:
-        case Op::MAXSD_RR: case Op::MINSD_RR: case Op::MAXSS_RR: case Op::MINSS_RR:
-        case Op::ADDSD_RM: case Op::SUBSD_RM: case Op::MULSD_RM: case Op::DIVSD_RM:
-        case Op::ADDSS_RM: case Op::SUBSS_RM: case Op::MULSS_RM: case Op::DIVSS_RM:
-        case Op::ADDSD_RM_MEM: case Op::SUBSD_RM_MEM: case Op::MULSD_RM_MEM: case Op::DIVSD_RM_MEM:
-        case Op::ADDSS_RM_MEM: case Op::SUBSS_RM_MEM: case Op::MULSS_RM_MEM: case Op::DIVSS_RM_MEM:
-        case Op::CVTTSD2SI_RR: case Op::CVTSD2SI_RR: case Op::CVTTSS2SI_RR: case Op::CVTSS2SI_RR:
-        case Op::CVTTSD2SI_R32_RR: case Op::CVTSD2SI_R32_RR:
-        case Op::CVTTSS2SI_R32_RR: case Op::CVTSS2SI_R32_RR:
-        case Op::UCOMISD_RR: case Op::UCOMISS_RR:
-            in.op = twin;
-            return true;
-        default:
-            throw std::logic_error(std::string("toVexTwin: no operand shape for ") + opToString(in.op));
-    }
 }
 
 // The VEX twin of a scalar FP op -- a convert, sqrt, arithmetic, a compare, the zero idiom -- so
@@ -3059,6 +2978,22 @@ static bool vexForm(Instruction& in) {
 // loop paid the AVX/SSE transition on it every row (4546 us against 41).
 static bool isXmmRegCopy(const Instruction& in) {
     return (in.op == Op::COPY && in.isRdFP()) || isFpRegMove(in.op);
+}
+
+// A copy the colourer gave one register on both sides is a no-op as SSE (movsd / movaps from
+// itself) or a 256-bit VEX copy. YmmFinalize rewrites copies to VMOVAPS, which the emitter's
+// self-move skip does not cover, so each rewrite drops these first. A VEX.128 self-copy is
+// kept: it clears the upper half, which the code may mean.
+static bool isDroppableSelfCopy(const Instruction& in) {
+    if (!isXmmRegCopy(in) || in.rd != in.rs1) return false;
+    return !isVexFpRegMove(in.op) || widerThanXmm(in.size);
+}
+
+// Drops every isDroppableSelfCopy of `list`; true when it dropped one.
+static bool dropSelfCopies(InstrVec& list) {
+    const size_t before = list.size();
+    list.erase(std::remove_if(list.begin(), list.end(), isDroppableSelfCopy), list.end());
+    return list.size() != before;
 }
 
 bool staysLegacyInYmmFunction(const Function& fn, const Instruction& in) {
@@ -3254,6 +3189,7 @@ static bool evexRegisterCopies(CFG& cfg) {
     bool changed = false;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
+        changed = dropSelfCopies(blk->irBlock->instructions) || changed;
         for (Instruction& in : blk->irBlock->instructions) {
             if (!isXmmRegCopy(in) || in.op == Op::VMOVAPS_RR || !(isHighVecReg(in.rd) || isHighVecReg(in.rs1))) continue;
             Instruction m{Op::VMOVAPS_RR};
@@ -3325,12 +3261,7 @@ static bool finalizeYmmFunction(CFG& cfg) {
         // clear the upper half, an effect the original never had, and EmitPrepare's self-move
         // drop no longer knows it. Its width step is the identity, so `w` is unchanged.
         auto& list = blk->irBlock->instructions;
-        const size_t before = list.size();
-        list.erase(std::remove_if(list.begin(), list.end(), [](const Instruction& in) {
-                       if (!isXmmRegCopy(in) || in.rd != in.rs1) return false;
-                       return !isVexFpRegMove(in.op) || widerThanXmm(in.size);   // a VEX.128 self-copy clears the upper half
-                   }), list.end());
-        changed = changed || list.size() != before;
+        changed = dropSelfCopies(list) || changed;
         for (Instruction& in : list) {
             if (isXmmRegCopy(in) && in.op != Op::VMOVAPS_RR) {
                 const int s = xmmIdx(in.rs1);

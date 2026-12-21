@@ -131,6 +131,13 @@ size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables) {
         if (!bp->irBlock) continue;
         InstrVec& ins = bp->irBlock->instructions;
         for (size_t i = 0; i < ins.size(); ++i) {
+            // A runtime-length copy is always the call: its count is already a register.
+            if (ins[i].op == OpRegistry::MEM_COPY_N) {
+                ins[i] = Instr::call(memcpyFn, {ins[i].rs1, ins[i].rs2, ins[i].rs3},
+                                     {cpySig[1], cpySig[2], cpySig[3]}, NO_REG, false, -1, nullptr);
+                ++made;
+                continue;
+            }
             const bool copy = ins[i].op == OpRegistry::MEM_COPY;
             if (!copy && ins[i].op != OpRegistry::MEM_ZERO) continue;
             const int64_t n = ins[i].imm;
@@ -159,7 +166,7 @@ size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables) {
         }
     }
     if (made && cfgDebugActive())
-        CFG_DEBUG_PRINT("LibcallSimplify", "%s: %zu large MEM_COPY / MEM_ZERO -> memcpy / memset\n",
+        CFG_DEBUG_PRINT("LibcallSimplify", "%s: %zu MEM_COPY_N / large MEM_COPY / MEM_ZERO -> memcpy / memset\n",
                         cfg.function ? cfg.function->name.c_str() : "?", made);
     return made;
 }

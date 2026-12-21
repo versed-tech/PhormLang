@@ -323,6 +323,7 @@
     <ClCompile Include="flow_warnings.cpp" />
     <ClCompile Include="type_registry.cpp" />
     <ClCompile Include="validation_registry.cpp" />
+    <ClCompile Include="vex_twin.cpp" />
     <ClCompile Include="module_writer.cpp" />
     <ClCompile Include="file_holders.cpp" />
     <ClCompile Include="pmod_file.cpp" />
@@ -681,6 +682,7 @@
     <ClInclude Include="type_info.h" />
     <ClInclude Include="type_registry.h" />
     <ClInclude Include="validation_registry.h" />
+    <ClInclude Include="vex_twin.h" />
     <ClInclude Include="visible_set.h" />
     <ClInclude Include="module_dep_hash.h" />
     <ClInclude Include="module_facts.h" />

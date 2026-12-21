@@ -2905,6 +2905,7 @@ struct InlineCostRun {
         return i < sroaParam.size() && sroaParam[i] ? static_cast<int>(i) : -1;
     }
     bool isLocalAddrKey(const std::string& k) { return k.size() > 1 && k[0] == '&' && k[1] == 'L'; }
+    bool isLocalKey(const std::string& k) { return k.size() > 1 && k[0] == 'L' && k[1] >= '0' && k[1] <= '9'; }
     bool isParamKey(const std::string& k) { return k.size() > 1 && k[0] == 'p' && k[1] >= '0' && k[1] <= '9'; }
     bool isGlobalKey(const std::string& k) { return k.rfind("g:", 0) == 0; }
     // The address of a named aggregate as a pointer value: a by-address parameter's key already
@@ -3576,8 +3577,15 @@ struct InlineCostRun {
                 const Access acc = access(*a);
                 const std::string k = acc.addr.key();
                 keys[i] = acc.addr.ssa || !isParamKey(k) ? "&" + k : k;
-            } else
+            } else {
                 keys[i] = converted(rv(*a), a, pt);
+                // An aggregate temporary (a call's result, "L<n>") passed by address is its
+                // storage's address, as a named local's is: its fields, just stored, are known,
+                // and a read of one through the parameter is no load (the result slot of
+                // `cross(u, v)` passed to `*` is SROA'd once both expand).
+                static const bool tempAddr = kInlineCostTempAddr.asBool();
+                if (tempAddr && addrBinding && byAddress && !isPtr(*a) && isLocalKey(keys[i])) keys[i] = "&" + keys[i];
+            }
         }
         if (expandInlinable && callee && callee->inlineAtLoop.cost >= 0 && !tc.inInlineCycle(callee) &&
             (callee->isInline || callee->inlineHotOnly)) {
@@ -3585,7 +3593,7 @@ struct InlineCostRun {
             // loop when the body is priced for such a site and no loop of the walk encloses
             // the call, else the loop rule -- each from the callee's price under that rule and
             // the SROA its arguments earn.
-            const int innerCallsite = InlineCostUnits::callsiteCost(args.size());
+            const int innerCallsite = InlineCostUnits::siteCredit(types, callee->signature);
             auto standaloneOf = [&](const InlinePrice& p, int& saved) {
                 saved = 0;
                 for (size_t i = 0; i < keys.size() && i < p.sroaCost.size(); ++i)
@@ -3644,8 +3652,8 @@ struct InlineCostRun {
                          : "cost unknown");
         }
         static const bool indirectPrice = kInlineCostIndirectCall.asBool();
-        const int site = !callee && indirectPrice
-            ? InlineCostUnits::indirectCallCost(args.size() + envArgs)
+        const int site = callee ? InlineCostUnits::siteCredit(types, callee->signature)
+            : indirectPrice ? InlineCostUnits::indirectCallCost(args.size() + envArgs)
             : InlineCostUnits::callsiteCost(args.size());
         e.cost += site;
         opTrace("call", callee ? callee->name.c_str() : "<indirect>", site, -1);
@@ -4973,9 +4981,14 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
         // leaves out. A body expanded regardless of price is charged its stored price where a
         // caller cannot walk it in place, so it is priced in full.
         static const bool earlyStop = kInlineCostEarlyStop.asBool();
+        if (!fd.type)
+            throw std::runtime_error(std::string("inline price of '") + fd.name.c_str() +
+                                     "': the function has no signature type");
+        // The credit a site calling this body gets (IRGen prices it the same way).
+        const int selfCredit = InlineCostUnits::siteCredit(types, fd.type->fields.types);
         const int stopAt = !earlyStop || decision || fd.isInline
             ? INT_MAX
-            : InlineCostUnits::threshold(true) + InlineCostUnits::callsiteCost(fd.paramNames.size()) +
+            : InlineCostUnits::threshold(true) + selfCredit +
                   (removable ? InlineCostUnits::lastCallToStaticBonus : 0);
         const double t0 = costTimings ? nowUs() : 0.0;
         InlineCostEstimate atLoop;
@@ -5005,7 +5018,7 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
             int sroa = 0;
             for (int s : atLoop.sroaByParam) sroa += s;
             const int lowest = atLoop.cost - atLoop.outsideLoopSavings - sroa -
-                               InlineCostUnits::callsiteCost(fd.paramNames.size());
+                               selfCredit;
             // The most any site can allow: a fast-path body at a site passing a constant.
             decided = !InlineCostUnits::outsideLoopAdmits(lowest, false, fastPathBody, true);
         }
@@ -5018,7 +5031,7 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
             // outside-loop walk expands a callee by the same rule: so this walk stops sooner.
             const int outsideStopAt = stopAt == INT_MAX ? INT_MAX
                 : InlineCostUnits::outsideLoopSmallGrowthLimit(fastPathBody, true) +
-                      InlineCostUnits::callsiteCost(fd.paramNames.size()) +
+                      selfCredit +
                       (removable ? InlineCostUnits::lastCallToStaticBonus : 0);
             const double t1 = costTimings ? nowUs() : 0.0;
             InlineCostEstimate outside;

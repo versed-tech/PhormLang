@@ -264,7 +264,7 @@ static void foldLocalEffect(const Instruction& in, PurityBodySummary& n, FindDef
             demote(n, Purity::NEITHER, in, "block memory write");
             return;
         }
-        if (op == OpRegistry::MEM_COPY && !pointsIntoOwnFrame(in.rs2, findDef, heldFrame))
+        if (isAggregateCopy(op) && !pointsIntoOwnFrame(in.rs2, findDef, heldFrame))
             demote(n, Purity::PURE, in, "block memory read");
         return;
     }

@@ -326,6 +326,7 @@ static const char* slotDecline(const CFG& cfg, const MemoryLocation& L, const Me
 
 // A MEM_COPY's two ends at its width: it writes `dst` and reads `src`. A wildcard in
 // MemorySSA only because one MemoryAccess carries one location; resolved with its own resolver.
+// A MEM_COPY_N's ends are imprecise on their roots: never a whole-range copy of a local.
 struct CopyEnds {
     MemoryLocation dst, src;
     bool mayTouch(const MemoryLocation& L, const EscapeInfo& esc) const {
@@ -334,8 +335,9 @@ struct CopyEnds {
 };
 static CopyEnds copyEnds(const MemoryAccess& a, const ReachingDefsResult& rd, const Function* fn) {
     const Instruction& in = a.block->irBlock->instructions[a.instrIndex];
-    return {rangeLoc(in.rs1, a.block, a.instrIndex, rd, in.imm, fn),
-            rangeLoc(in.rs2, a.block, a.instrIndex, rd, in.imm, fn)};
+    const int64_t extent = aggregateExtent(in);
+    return {rangeLoc(in.rs1, a.block, a.instrIndex, rd, extent, fn),
+            rangeLoc(in.rs2, a.block, a.instrIndex, rd, extent, fn)};
 }
 
 // Every MEM_COPY's two ends in one round, resolved once: the per-range scans (exactPartitions,
@@ -346,7 +348,7 @@ struct SraCopyEnds {
     std::unordered_map<const MemoryAccess*, CopyEnds> ends;
     SraCopyEnds(const std::vector<const MemoryAccess*>& accs, const ReachingDefsResult& rd, const Function* fn) {
         for (const MemoryAccess* a : accs)
-            if (a->loc.wildcard && a->block->irBlock->instructions[a->instrIndex].op == OpRegistry::MEM_COPY)
+            if (a->loc.wildcard && isAggregateCopy(a->block->irBlock->instructions[a->instrIndex].op))
                 ends.emplace(a, copyEnds(*a, rd, fn));
     }
     const CopyEnds& of(const MemoryAccess* a) const { return ends.at(a); }
@@ -441,7 +443,7 @@ static bool exactPartitions(const CFG& cfg, const MemoryLocation& R, const Memor
                 if (mssa.callCanReach(R, a)) return refuse(a, "a call may reach it");
                 continue;
             }
-            if (in.op == OpRegistry::MEM_COPY) {
+            if (isAggregateCopy(in.op)) {
                 const CopyEnds& e = copies.of(a);
                 if (!e.mayTouch(R, esc)) continue;
                 // Another copy of all of R, its other end apart from R: it is split in R's
@@ -1050,7 +1052,7 @@ void decideSraCandidate(CFG& cfg, const MemoryLocation& P, const std::vector<con
             // node: resolve both operands at the copy's width with MemorySSA's own
             // resolver and excuse the copy when neither can touch P. v1 does not
             // split a copy that does -- that still declines.
-            if (in.op == OpRegistry::MEM_COPY) {
+            if (isAggregateCopy(in.op)) {
                 if (!copies.of(a).mayTouch(P, esc)) continue;
                 why = "a MEM_COPY that may touch it";
                 blocker = a;

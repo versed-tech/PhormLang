@@ -5,6 +5,7 @@
 
 #include <transphorm/phorm_flags.h>
 
+#include <algorithm>   // std::max: copyTierMemcpyMin
 #include <stdexcept>
 #include <string>
 
@@ -61,6 +62,17 @@ CopyTier classifyCopyTier(size_t bytes) {
     if (bytes <= ymmMax)                  return CopyTier::Ymm;   // empty by default
     if (bytes <= repMax)                  return CopyTier::Rep;   // empty by default
     return CopyTier::Memcpy;
+}
+
+size_t copyTierMemcpyMin() {
+    // classifyCopyTier's inline tiers, each a bound below which it answers that tier: the
+    // largest of them, plus one.
+    static const size_t memcpyMin =
+        std::max({static_cast<size_t>(kInlineCopyScalarMax.asInt()), size_t(15),
+                  static_cast<size_t>(kInlineCopyVec128Max.asInt()), size_t(31),
+                  static_cast<size_t>(kInlineCopyYmmMax.asInt()),
+                  static_cast<size_t>(kInlineCopyRepMax.asInt())}) + 1;
+    return memcpyMin;
 }
 
 uint8_t copyTierScratchBytes(CopyTier tier, bool& isXmm) {
@@ -184,7 +196,9 @@ Flag kSdivPow2SingleShift {"sdiv-pow2-single-shift", FlagTier::Internal, CacheIm
 Flag kSdivMagic           {"sdiv-magic",             FlagTier::Internal, CacheImpact::ModuleOutput, true, "signed 32-bit x/d and x%d by a constant d that is not a power of two: multiply by d's magic reciprocal instead of idiv"};
 Flag kUdivMagic           {"udiv-magic",             FlagTier::Internal, CacheImpact::ModuleOutput, true, "unsigned 32-bit x/d and x%d by a constant d that is not a power of two: the high half of a multiply by d's magic reciprocal instead of div"};
 Flag kLoopIdiomFill       {"loop-idiom-fill",        FlagTier::Internal, CacheImpact::ModuleOutput, true, "turn a counted loop whose only effect is a strided store of one value into a rep-stos fill"};
+Flag kLoopIdiomCopy       {"loop-idiom-copy",        FlagTier::Internal, CacheImpact::ModuleOutput, true, "turn a counted loop whose only effect is copying elements into one memcpy past its size threshold"};
 Flag kFillIdiomMinElems   {"fill-idiom-min-elems",   FlagTier::Tuning,   CacheImpact::ModuleOutput, 80,   "smallest fill, in elements, loop-idiom-fill hands to rep stos; shorter runs keep the loop"};
+Flag kCopyIdiomScalarMinBytes {"copy-idiom-scalar-min-bytes", FlagTier::Tuning, CacheImpact::ModuleOutput, 768, "smallest copy, in bytes, loop-idiom-copy hands to memcpy from a loop of scalar elements (one the vectorizer widens); a struct element uses the copy tiers"};
 Flag kLoopIdiomMask       {"loop-idiom-mask",        FlagTier::Internal, CacheImpact::ModuleOutput, true, "turn a 16- or 32-trip loop building a bitmask of byte equalities into vector compares and a movemask"};
 Flag kLoopIdiomMaskHoist  {"loop-idiom-mask-hoist",  FlagTier::Internal, CacheImpact::ModuleOutput, true, "loop-idiom-mask places each broadcast out of every enclosing loop that runs the mask loop each iteration and keeps its byte invariant; off = the mask loop's preheader"};
 Flag kLoopIdiomMaskHoistOnly {"loop-idiom-mask-hoist-only", FlagTier::Debug, CacheImpact::ModuleOutput, "", "loop-idiom-mask-hoist applies only in functions whose name contains this text (bisection); empty = all"};
@@ -632,6 +646,8 @@ Flag kInlineRecursiveLeaveTail{"inline-recursive-leave-tail", FlagTier::Internal
 Flag kInlineCostThreading {"inline-cost-threading", FlagTier::Internal, CacheImpact::ModuleOutput, true, "inline cost estimate: model the callee's own JumpThreading/GVN -- decided conditions, guard-exit threading, constant pointer offsets, fresh-allocation noalias. Default ON; =0 restores the unthreaded walk."};
 Flag kInlineCostIndirectCall {"inline-cost-indirect-call", FlagTier::Internal, CacheImpact::ModuleOutput, true, "inline cost estimate: an indirect call to an unknown target costs its argument setup and the call, with no call penalty (LLVM visitCallBase). Default ON."};
 Flag kInlineCostAddrBinding {"inline-cost-addr-binding", FlagTier::Internal, CacheImpact::ModuleOutput, true, "inline cost estimate: a by-address parameter is bound to its argument's ADDRESS -- forwarded unchanged, accessed as memory, SROA-credited to its root parameter. Default ON; =0 restores the load-of-member binding."};
+Flag kInlineCostTempAddr {"inline-cost-temp-addr", FlagTier::Internal, CacheImpact::ModuleOutput, true, "inline cost estimate: an aggregate temporary passed to a by-address parameter is bound to its storage's address, so reads of its just-stored fields are no loads"};
+Flag kInlineCallsiteAbi {"inline-callsite-abi", FlagTier::Internal, CacheImpact::ModuleOutput, true, "inline price: credit a call site with its call protocol as the ABI emits it (a by-value aggregate in memory and a hidden-pointer result copied word by word, as LLVM prices byval)"};
 Flag kInlineCostFieldAddr {"inline-cost-field-addr", FlagTier::Internal, CacheImpact::ModuleOutput, true, "inline cost estimate: `&param.field` stays SROA-credited to the parameter until the address escapes (stored, combined, compared to non-null, passed)"};
 Flag kInlineSelfCallBySig  {"inline-self-call-by-sig", FlagTier::Internal, CacheImpact::ModuleOutput, true,  "auto-inline analysis: a same-name, same-arity call is a SELF-call only when its resolved callee has this function's parameter types. Default ON; =0 restores name + arity."};
 Flag kMssaSlotModRef       {"mssa-slot-modref",      FlagTier::Internal, CacheImpact::ModuleOutput, true,  "memory-ssa: a call cannot read or write a frame slot whose address never left the function. Default ON; =0 restores the wildcard call clobber."};

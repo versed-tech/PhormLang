@@ -262,7 +262,7 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
     // exempts always_inline. Every expansion's size counts toward the tally (genInlineBody).
     if (verdict && inlinePolicyOf(callable) == CallableInfo::InlinePolicy::HotOnly) {
         std::string why;
-        if (inlineGrowthExceeded(callable, InlineCostUnits::callsiteCost(site.addrOfLocal.size()), why)) {
+        if (inlineGrowthExceeded(callable, InlineCostUnits::siteCredit(types_, callable->signature), why)) {
             INLINE_DECISION_PRINT("[growth] in=%s callee=%s -> call (%s)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str(), why.c_str());
@@ -364,7 +364,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         // exported body stays for importers, so its expansion is pure growth.
         const bool shrink = inlineExpansionShrinks(callable);
         const int bonus = shrink ? InlineCostUnits::lastCallToStaticBonus : 0;
-        const int callsite = InlineCostUnits::callsiteCost(argAddrOfLocal.size());
+        const int callsite = InlineCostUnits::siteCredit(types_, callable->signature);
         const int cost = bodyCost - sroaSaved - callsite - bonus;
 
         const int threshold = InlineCostUnits::threshold(price.singleBlock);

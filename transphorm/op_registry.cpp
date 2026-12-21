@@ -1,6 +1,7 @@
 #include <transphorm/op_registry.h>
 
 #include <inphorm/avx_predicate.h>  // ucomisJccPredicate
+#include <inphorm/encode_dispatch.h>  // needsEvex / evexEncodable: a high register's listing
 #include <inphorm/instr_format.h>    // formatInstr for renderInstr helper
 #include <inphorm/instr_table.h>
 #include <inphorm/ir_ops.h>   // MAX_OPS
@@ -29,6 +30,7 @@
 #include <transphorm/registry_debug.h>               // drop_debug_enabled
 #include <transphorm/symbols.h>                      // sym::NO_MODULE (GLOBAL_ADDR owner render)
 #include <transphorm/type_registry.h>
+#include <transphorm/vex_twin.h>                     // toVexTwin: a high register's listing
 #include <transphorm/work_stealing_pool.h>           // g_inCompilePoolJob (TLS_ADDR assert)
 
 #include <transphorm/cfg/verify.h>                   // phorm_verify::enabled (dynamic clobber audit)
@@ -108,6 +110,7 @@ Op OpRegistry::TAIL_JMP           = Op::NUM_OPS;
 Op OpRegistry::MEM_COPY           = Op::NUM_OPS;
 Op OpRegistry::MEM_ZERO           = Op::NUM_OPS;
 Op OpRegistry::MEM_FILL           = Op::NUM_OPS;
+Op OpRegistry::MEM_COPY_N         = Op::NUM_OPS;
 
 // ============================================================================
 // Interpreter handler table
@@ -606,6 +609,17 @@ void handle_mem_fill(ExecutionContext& ctx, Instruction& instr, Interpreter& /*i
         if (freeze)
             phorm_freeze_note_store(reinterpret_cast<void*>(addr), reinterpret_cast<void*>(val));
     }
+}
+
+// MEM_COPY_N -- `rs3` bytes from `rs2` to `rs1`, the ranges disjoint (the loop idiom forms
+// it only behind an overlap check). Freeze-transparent as MEM_COPY: a byte relocation.
+void handle_mem_copy_n(ExecutionContext& ctx, Instruction& instr, Interpreter& /*interp*/) {
+    void* dst = reinterpret_cast<void*>(ctx.cpu.gpr[hwIndex(instr.rs1)].val);
+    const void* src = reinterpret_cast<const void*>(ctx.cpu.gpr[hwIndex(instr.rs2)].val);
+    const size_t n = static_cast<size_t>(ctx.cpu.gpr[hwIndex(instr.rs3)].val);
+    if (phorm_freeze_active())
+        phorm_freeze_note_copy(dst, src, n);
+    phorm_memcpy(dst, src, n);
 }
 
 // A DROP never reaches execution: expandDropsToCalls replaces every one with a null check
@@ -1268,6 +1282,12 @@ InstrDesc memFillDesc() {
     return makeRuntimeEmitDesc("MEM_FILL", /*side*/true, /*pure*/false, /*no_def*/true);
 }
 
+// MEM_COPY_N -- rs1 = dest addr, rs2 = src addr, rs3 = byte count (all USEs). It reads
+// and writes memory and defines nothing.
+InstrDesc memCopyNDesc() {
+    return makeRuntimeEmitDesc("MEM_COPY_N", /*side*/true, /*pure*/false, /*no_def*/true);
+}
+
 void registerOne(Op& slot, InstrDesc d, InterpreterHandler h) {
     slot = registerInstr(d);
     runtimeHandlers()[runtimeIndexOf(slot)] = h;
@@ -1352,6 +1372,7 @@ void initOpRegistry() {
     OpRegistry::MEM_COPY          = Op::NUM_OPS;
     OpRegistry::MEM_ZERO          = Op::NUM_OPS;
     OpRegistry::MEM_FILL          = Op::NUM_OPS;
+    OpRegistry::MEM_COPY_N        = Op::NUM_OPS;
     resetRuntimeInstrs();
     runtimeOpLowerings().fill(nullptr);
     runtimeOpRenderers().fill(nullptr);
@@ -1412,6 +1433,7 @@ void initOpRegistry() {
     registerOne(OpRegistry::MEM_FILL,      memFillDesc(),      handle_mem_fill);
     registerOne(OpRegistry::PREEMPT_CHECK, preemptCheckDesc(), handle_preempt_check);
     registerOne(OpRegistry::ACTOR_SLOT_LOAD, actorSlotLoadDesc(), handle_actor_slot_load);
+    registerOne(OpRegistry::MEM_COPY_N,    memCopyNDesc(),     handle_mem_copy_n);
 
     registerJitSelfEmitters();
 
@@ -1460,6 +1482,31 @@ static EncoderInstruction listingForm(const Instruction& in) {
     return e;
 }
 
+// A vector register copy naming a register 16..31 as it is emitted: the 16-byte VMOVAPS
+// evexRegisterCopies makes of it, whose EVEX form reaches them (the legacy movaps / movapd /
+// movsd cannot name one).
+static void asEvexRegisterCopy(EncoderInstruction& t) {
+    t.op = Op::VMOVAPS_RR;
+    t.size = 16;
+}
+
+// The listing of an instruction the backend rewrites before emitting it because it names a
+// register 16..31 its own op cannot encode: legitimate IR between the allocator and those
+// rewrites. A register copy lists as asEvexRegisterCopy, any other legacy SSE op as its VEX
+// twin (vexHighRegisterOps, EVEX-encoded there). Anything else lists as it is.
+static EncoderInstruction listingAsEmitted(const Instruction& in) {
+    EncoderInstruction t = listingForm(in);
+    if (!needsEvex(t) || evexEncodable(in.core())) return t;
+    if (isFpRegMove(in.op)) {
+        asEvexRegisterCopy(t);
+    } else if (vexTwinOf(in.op) != in.op) {
+        Instruction twin = in;
+        toVexTwin(twin);
+        t = listingForm(twin);
+    }
+    return t;
+}
+
 std::string renderInstr(const Instruction& instr) {
     const Op o = instr.op;
     std::string out;
@@ -1471,14 +1518,17 @@ std::string renderInstr(const Instruction& instr) {
     } else if (o == Op::COPY) {
         // COPY pseudo : alias to the concrete MOV per rd's class, as it is emitted: the
         // MOV_COALESCE path in jit_emitter_self, and a copy naming a vector register above 15
-        // the 16-byte VMOVAPS evexRegisterCopies makes of it (the legacy movapd cannot name one).
+        // as asEvexRegisterCopy.
         EncoderInstruction t = listingForm(instr);
         auto high = [](VReg r) { return x64::isPhysicalXmm(r) && hwIndex(r) >= x64::NUM_XMM_REGS; };
         const bool evexCopy = instr.isRdFP() && (high(instr.rd) || high(instr.rs1));
-        t.op = instr.rd.cls == RegCls::Mask ? Op::KMOVQ_KK
-             : evexCopy                     ? Op::VMOVAPS_RR
-             : instr.isRdFP()               ? Op::MOVAPD_RR : Op::MOV_RR;
-        t.size = evexCopy ? 16 : 8;
+        if (evexCopy) {
+            asEvexRegisterCopy(t);
+        } else {
+            t.op = instr.rd.cls == RegCls::Mask ? Op::KMOVQ_KK
+                 : instr.isRdFP()               ? Op::MOVAPD_RR : Op::MOV_RR;
+            t.size = 8;
+        }
         out = inphorm::formatInstr(t, inphorm::InstrView::Ir);
     } else if (desc(o).fasm_kind == InstrDesc::FasmKind::UNSUPPORTED) {
         // Any op with no formatInstr listing shape : pipeline markers
@@ -1540,7 +1590,7 @@ std::string renderInstr(const Instruction& instr) {
         // deliberately do not catch -- the throw pins the missing wiring
         // at the first dump-time call site instead of hiding it behind a
         // "; unsupported" marker in the output.
-        out = inphorm::formatInstr(listingForm(instr), inphorm::InstrView::Ir);
+        out = inphorm::formatInstr(listingAsEmitted(instr), inphorm::InstrView::Ir);
         if (!std::holds_alternative<OpndAddr>(instr.operand) &&
             !std::holds_alternative<OpndSlot>(instr.operand)) {
             out.append(" ; ");

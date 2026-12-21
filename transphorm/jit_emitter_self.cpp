@@ -2155,6 +2155,15 @@ void render_mem_fill_listing(const Instruction& in, std::string& out) {
     out.append(std::to_string(static_cast<int>(in.size)));
     out.append("-byte elements");
 }
+void render_mem_copy_n_listing(const Instruction& in, std::string& out) {
+    out.append("mem_copy_n [r");
+    out.append(std::to_string(static_cast<int>(in.rs1.num())));   // dest
+    out.append("] <- [r");
+    out.append(std::to_string(static_cast<int>(in.rs2.num())));   // src
+    out.append("], r");
+    out.append(std::to_string(static_cast<int>(in.rs3.num())));   // byte count
+    out.append(" bytes");
+}
 void render_coro_yield_listing(const Instruction& in, std::string& out) {
     (void)in;
     out.append("; coro_yield");

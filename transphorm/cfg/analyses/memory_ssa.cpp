@@ -6,6 +6,7 @@
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>          // isMemLoad / isMemStore
 #include <transphorm/ir_core.h>
+#include <transphorm/mem_operand.h>        // isAggregateCopy, aggregateExtent
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>                    // kMssaPureCallUse
 #include <transphorm/type_info.h>                      // collectBufferFields: a slot type's buffers
@@ -439,9 +440,9 @@ void SlotEscapeRun::classifyUses() {
                     // exactly as a load's base is, and neither escapes the slot. These
                     // ops answer false to every table-derived memory predicate above,
                     // so without this they fall through to the leak case.
-                    // rs2 is an address only for MEM_COPY: a fill's rs2 is a count.
+                    // rs2 is an address only for a copy: a fill's rs2 is a count.
                     if (isAggregateMemOp(in.op) &&
-                        (u == in.rs1 || (!isAggregateFill(in.op) && u == in.rs2)))
+                        (u == in.rs1 || (isAggregateCopy(in.op) && u == in.rs2)))
                         continue;
                     // ANY INSTRUCTION'S MEMORY BASE IS AN ADDRESS USE, not a leak, and
                     // the encoder table already says which operand that is. The two
@@ -827,9 +828,8 @@ void MssaBuild::collect() {
                     // The WIDTH is `in.imm`, not the opcode's size field: an
                     // aggregate fill/copy is wider than the opcode's field encodes.
                     // MEM_FILL is the same access with a RUNTIME extent (its count is
-                    // a register), so it passes no width and is always imprecise.
-                    acc->loc = accessLoc(in, b, idx, rd, cfg.function,
-                                         in.op == OpRegistry::MEM_ZERO ? in.imm : 0);
+                    // a register), so it has no width and is always imprecise.
+                    acc->loc = accessLoc(in, b, idx, rd, cfg.function, aggregateExtent(in));
                 } else {
                     // MEM_COPY STAYS WILDCARD. It writes `rs1` and READS `rs2`,
                     // and one access node carries one location, so naming only the
@@ -839,8 +839,9 @@ void MssaBuild::collect() {
                     // both reads and writes falls back to wildcard.
                     acc->loc.wildcard = true;
                     // What it WRITES is still exact, and that is the only question
-                    // the clobber walk asks of a Def (walkClobber).
-                    acc->writeLoc = accessLoc(in, b, idx, rd, cfg.function, in.imm);
+                    // the clobber walk asks of a Def (walkClobber). MEM_COPY_N's
+                    // extent is a register: its write is imprecise on the same root.
+                    acc->writeLoc = accessLoc(in, b, idx, rd, cfg.function, aggregateExtent(in));
                     acc->hasWriteLoc = true;
                 }
                 defBlocks.set(b->id);

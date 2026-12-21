@@ -929,6 +929,14 @@ void lower_mem_zero(LowerCtx& ctx) {
     ctx.replaceInstrWith(std::move(out));
 }
 
+// MEM_COPY_N is a memcpy CALL after the optimizations (largeCopiesToCalls), on both
+// allocator paths, so one reaching emission skipped that lowering.
+void lower_mem_copy_n(LowerCtx& ctx) {
+    throw std::runtime_error("lower_mem_copy_n : MEM_COPY_N reached emission in " +
+                             std::string(ctx.func.name.c_str()) +
+                             " -- largeCopiesToCalls should have made it a call");
+}
+
 // MEM_FILL : `rep stos{b,w,d,q}` -- [RDI] <- AL/AX/EAX/RAX, RCX times, forward. The
 // operands arrive in whatever registers the allocator chose, so they are parked in
 // RDI / RCX / RAX through the stack (pushes all read before any pop writes, so any
@@ -1243,6 +1251,7 @@ void render_tail_jmp_listing(const Instruction& in, std::string& out);
 void render_mem_copy_listing(const Instruction& in, std::string& out);
 void render_mem_zero_listing(const Instruction& in, std::string& out);
 void render_mem_fill_listing(const Instruction& in, std::string& out);
+void render_mem_copy_n_listing(const Instruction& in, std::string& out);
 void render_preempt_check_listing(const Instruction& in, std::string& out);
 void render_actor_slot_listing(const Instruction& in, std::string& out);
 
@@ -1269,6 +1278,8 @@ void registerJitSelfEmitters() {
     registerRuntimeOp(OpRegistry::MEM_ZERO,      lower_mem_zero,      render_mem_zero_listing);
     // Strided fill of one value (the loop-idiom pass's memset-pattern).
     registerRuntimeOp(OpRegistry::MEM_FILL,      lower_mem_fill,      render_mem_fill_listing);
+    // Runtime-length copy (the loop-idiom pass's memcpy): a call before emission.
+    registerRuntimeOp(OpRegistry::MEM_COPY_N,    lower_mem_copy_n,    render_mem_copy_n_listing);
     // An actor's preemption check.
     registerRuntimeOp(OpRegistry::PREEMPT_CHECK, lower_preempt_check, render_preempt_check_listing);
     // A preemption slot read (a kill's unwind edges).

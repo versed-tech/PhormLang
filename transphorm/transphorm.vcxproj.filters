@@ -112,6 +112,9 @@
     <ClCompile Include="validation_registry.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="vex_twin.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="interpreter.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -760,6 +763,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="validation_registry.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="vex_twin.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="interpreter.h">

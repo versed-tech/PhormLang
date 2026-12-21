@@ -91,8 +91,9 @@ void CopyForwardRun::collectReads() {
         if (!a->loc.wildcard) continue;              // a precise store reads nothing
         if (accessIsCall(a)) { calls.push_back(a); continue; }
         const Instruction& in = a->block->irBlock->instructions[static_cast<size_t>(a->instrIndex)];
-        if (in.op == OpRegistry::MEM_COPY) {
-            addRead(a, rangeLoc(in.rs2, a->block, static_cast<size_t>(a->instrIndex), rd, in.imm, cfg.function));
+        if (isAggregateCopy(in.op)) {
+            addRead(a, rangeLoc(in.rs2, a->block, static_cast<size_t>(a->instrIndex), rd,
+                                aggregateExtent(in), cfg.function));
             continue;
         }
         if (isAggregateFill(in.op)) continue;
@@ -215,8 +216,9 @@ const char* CopyForwardRun::writesOf(CFGBlock* blk, int copyIdx, const MemoryLoc
                 if (mssa.callCanReach(src, a)) return "a call between may write it";
                 continue;
             }
-            if (w.op != OpRegistry::MEM_COPY) return "an opaque write between";
-            const MemoryLocation into = rangeLoc(w.rs1, blk, static_cast<size_t>(j), rd, w.imm, cfg.function);
+            if (!isAggregateCopy(w.op)) return "an opaque write between";
+            const MemoryLocation into = rangeLoc(w.rs1, blk, static_cast<size_t>(j), rd, aggregateExtent(w),
+                                                 cfg.function);
             if (alias(into, src, &mssa.escInfo) != AliasResult::NoAlias) return "another copy writes it";
             continue;
         }

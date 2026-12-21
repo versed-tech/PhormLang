@@ -10609,6 +10609,7 @@ void SsaPipeline::shapeLoopsForUnroll(CFG& cfg, AnalysisManager& am) {
         runSsaPass(PassId::SsaLoopIdiom, cfg, am, [&]() -> bool {
             static const bool maskOn = kLoopIdiomMask.asBool();
             static const bool fillOn = kLoopIdiomFill.asBool();
+            static const bool copyOn = kLoopIdiomCopy.asBool();
             bool changed = false;
             if (maskOn || cfgDebugActive()) {
                 if (formMaskBuildIdioms(cfg, am, maskOn) != 0) {
@@ -10616,7 +10617,11 @@ void SsaPipeline::shapeLoopsForUnroll(CFG& cfg, AnalysisManager& am) {
                     changed = true;
                 }
             }
-            if (fillOn && formFillIdioms(cfg, am) != 0) changed = true;
+            if (fillOn && formFillIdioms(cfg, am) != 0) {
+                am.invalidate(ChangeKind::Cfg);
+                changed = true;
+            }
+            if (copyOn && formCopyIdioms(cfg, am) != 0) changed = true;
             return changed;
         });
 

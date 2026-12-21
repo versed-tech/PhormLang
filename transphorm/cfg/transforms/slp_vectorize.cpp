@@ -2202,10 +2202,10 @@ struct SlpBlock {
     // Never a base pair: loop versioning's ranges count only memory-operand accesses at their
     // own size, so a check it took would leave the block's extent out.
     bool blockOpMeets(const Instruction& x, const Instruction& y, std::string& why) const {
-        const int64_t extent = x.op == OpRegistry::MEM_FILL ? -1 : x.imm;   // MEM_FILL's count is a register
+        const int64_t extent = aggregateExtent(x);
         const char* part = "destination";
         bool meets = regionMeets(x.rs1, extent, y, why);
-        if (!meets && x.op == OpRegistry::MEM_COPY && writesMemory(y.op)) {
+        if (!meets && isAggregateCopy(x.op) && writesMemory(y.op)) {
             part = "source";
             meets = regionMeets(x.rs2, extent, y, why);
         }

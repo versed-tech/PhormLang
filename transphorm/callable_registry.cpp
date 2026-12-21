@@ -23,6 +23,7 @@
 #include <transphorm/phorm_flags.h>
 #include <transphorm/registry_debug.h>
 #include <transphorm/symbols.h>
+#include <transphorm/sysv_abi.h>   // argInMemory / returnsInRegisters: the ABI's call protocol, priced
 #include <transphorm/use_tally.h>      // import-use: record derived-type operator entries
 
 #include <algorithm>
@@ -182,6 +183,44 @@ ISymbol qualifiedCallName(const CallableInfo* ci) {
 int InlineCostUnits::threshold(bool singleBlock) {
     static const int base = kInlineThreshold.asInt();
     return base + (singleBlock ? base * singleBlockBonusPercent / 100 : 0);
+}
+
+#ifndef _WIN32
+// A copy of `t` as LLVM's getCallsiteCost prices a byval argument: a load and a store per
+// eightbyte, at most 8 (beyond that it becomes a memcpy).
+static int wordCopyCost(TypeInfo::ConstPointer t) {
+    const int words = static_cast<int>(std::min<uint32_t>(sysv::memoryArgSlots(t), 8u));
+    return 2 * words * InlineCostUnits::instr;
+}
+#endif
+
+// The runtime arguments a signature ([return, params...]) passes: none for the [return, void]
+// form.
+static size_t signatureArgCount(const TypeRegistry& types, const TypeInfo::Signature& sig) {
+    if (sig.empty())
+        throw std::runtime_error("inline site credit: a signature without its return type");
+    const size_t n = sig.size() - 1;
+    return n == 1 && sig[1] == types.builtins().t_void ? 0 : n;
+}
+
+int InlineCostUnits::abiCallsiteCost(const TypeRegistry& types, const TypeInfo::Signature& sig) {
+    const size_t n = signatureArgCount(types, sig);
+#ifdef _WIN32
+    return callsiteCost(n);
+#else
+    int cost = instr + callPenalty;                              // the call
+    for (size_t i = 1; i <= n; ++i)
+        cost += sysv::argInMemory(types, sig[i]) ? wordCopyCost(sig[i]) : instr;
+    const TypeInfo::ConstPointer ret = sig[0];
+    if (sysv::isAggregate(ret) && !sysv::returnsInRegisters(types, ret) && !types.needsCleanup(ret))
+        cost += instr + wordCopyCost(ret);                       // hidden pointer, copy out
+    return cost;
+#endif
+}
+
+int InlineCostUnits::siteCredit(const TypeRegistry& types, const TypeInfo::Signature& sig) {
+    static const bool abi = kInlineCallsiteAbi.asBool();
+    return abi ? abiCallsiteCost(types, sig) : callsiteCost(signatureArgCount(types, sig));
 }
 
 const char* CallableInfo::fastPathShapeName(FastPathShape s) {

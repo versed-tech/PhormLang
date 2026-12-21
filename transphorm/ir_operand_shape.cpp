@@ -145,6 +145,14 @@ static OperandShape computeOperandShape(Op op) {
         s.rs1 = use(G); s.rs2 = use(G); s.rs3 = use(G); s.size = true; s.flags = true;
         return s;
     }
+    // MEM_COPY_N: rs1 = dest addr, rs2 = src addr, rs3 = byte count. No def and no scratch:
+    // it becomes a memcpy call before register allocation (largeCopiesToCalls).
+    if (op == R::MEM_COPY_N) {
+        OperandShape s; s.hasBespoke = true;
+        s.bespoke = InstrEncoding::ENC_RS1_RS2_RS3_SIZED;
+        s.rs1 = use(G); s.rs2 = use(G); s.rs3 = use(G); s.size = true; s.flags = true;
+        return s;
+    }
     if (op == R::CORO_YIELD)          return bespoke(InstrEncoding::ENC_RS1);
     if (op == R::CALL)                 return bespoke(InstrEncoding::ENC_CALL);
     if (op == R::CALL_INDIRECT)        return bespoke(InstrEncoding::ENC_CALL_INDIRECT);

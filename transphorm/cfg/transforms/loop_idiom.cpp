@@ -24,6 +24,8 @@
 #include <transphorm/cfg/transforms/loop_invariance.h>              // DefBlockMap / DefInstrMap / vregInvariantInLoop
 
 #include <algorithm>
+#include <bit>        // std::countr_zero: an element's shift
+#include <cstdint>    // INT64_MAX: a copy's byte count
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -33,9 +35,9 @@
 
 // See loop_idiom.h for the contract.
 
-// One loop the pass will turn into a fill, everything the rewrite needs read off
-// the unmodified IR.
-struct FillSite {
+// What a strided idiom (a fill or a copy) reads off its loop: a counted unit-step IV, the
+// dedicated preheader, the one exit, the element and the address stride, and the trip.
+struct StridedLoop {
     LoopInfo* L = nullptr;
     CFGBlock* pre = nullptr;        // dedicated preheader: `jmp header`, nothing else
     CFGBlock* exit = nullptr;
@@ -43,14 +45,30 @@ struct FillSite {
     AffineIV iv;
     uint8_t cmpWidth = 8;           // the latch test's width: the IV's arithmetic width
     bool inclusive = false;         // `<=` / `>=` continue test
-    uint8_t elem = 0;               // store width, bytes
+    int64_t elem = 0;               // bytes written per iteration
     int64_t stride = 0;             // address advance per iteration: +elem or -elem
+    bool constTrip = false;
+    int64_t trip = 0;
+};
+
+// One loop the pass will turn into a fill, everything the rewrite needs read off
+// the unmodified IR.
+struct FillSite : StridedLoop {
     const Scev* start = nullptr;    // the address iteration 0 stores to
     VReg value = NO_REG;            // the stored value (MOV_MR)
     bool valueIsImm = false;        // ... or a constant (MOV_MI, or a MOV_RI-defined value)
     int64_t valueImm = 0;
-    bool constTrip = false;
-    int64_t trip = 0;
+};
+
+// One loop the pass will turn into a copy: what iteration 0 writes and reads.
+struct CopySite : StridedLoop {
+    const Scev* dstStart = nullptr;
+    const Scev* srcStart = nullptr;
+    // The fewest bytes handed to memcpy. A struct element's loop copies field by field and
+    // loses to the call from the copy tiers' boundary; a scalar element's loop is widened by
+    // the vectorizer and beats the call's ~3.4 ns floor to ~768 bytes (measured on Zen 5,
+    // scripts/repro/copyn/crossover.phorm).
+    int64_t minBytes = 0;
 };
 
 const char* fnNameOf(const CFG& cfg) {
@@ -61,12 +79,10 @@ bool isLoopControl(const Instruction& in) {
     return isJumpOp(in.op) || in.op == Op::CMP_RR || in.op == Op::CMP_RI;
 }
 
-// Is L a fill loop? Fills `s` and returns null when it is; otherwise the reason it
-// is not, for the decline trace.
-const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpander& exp,
-                          const ConstDefIndex& constDefs, const DefBlockMap& defBlk,
-                          const DefInstrMap& defIns, std::optional<MentionIndex>& mentions, int64_t minElems,
-                          FillSite& s) {
+// Is L a strided idiom's loop: innermost, a counted IV stepping by one, a dedicated
+// preheader, and one exit, from the latch? Fills `s`'s loop fields and returns null when it
+// is; otherwise the reason it is not, for the decline trace.
+const char* recognizeStridedLoop(CFG& cfg, LoopInfo* L, const ConstDefIndex& constDefs, StridedLoop& s) {
     s.L = L;
     if (!L->children.empty()) return "not innermost";
     if (!analyzeAffineIV(cfg, L, s.iv, constDefs)) return "no counted affine IV";
@@ -91,6 +107,62 @@ const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpan
         for (CFGBlock* succ : b->successors)
             if (!L->contains(succ) && (succ != s.exit || b != s.latch))
                 return "more than one exit edge";
+    return nullptr;
+}
+
+// Can the element count be computed ahead of the loop? Nothing the loop computes may be read
+// after it (the idiom's path never runs it), the latch must test the stepped IV toward its
+// bound, and the trip must be a constant or the loop provably entered. Sets the trip fields;
+// null, or the reason it is not.
+const char* recognizeStridedTrip(CFG& cfg, ScalarEvolution& sev, const DefInstrMap& defIns,
+                                 std::optional<MentionIndex>& mentions, StridedLoop& s) {
+    LoopInfo* L = s.L;
+    const AffineIV& iv = s.iv;
+    {
+        std::unordered_set<VReg> defs;
+        collectLoopDefs(L, defs);
+        if (!mentions) mentions.emplace(cfg);
+        if (anyDefUsedOutsideLoop(*mentions, L, defs)) return "a loop value is used after the loop";
+    }
+
+    const Instruction* latchCmp = latchIvCompare(L, s.latch->irBlock, iv.ivStepped);
+    if (!latchCmp) return "the latch does not compare the stepped IV exactly once";
+    s.cmpWidth = (latchCmp->size == 0) ? 8 : latchCmp->size;
+    const Op contOp = latchContinueJcc(s.latch->irBlock, L->header->irBlock);
+    if (contOp == OpRegistry::NOP) return "the latch has no invertible conditional";
+    const auto cmp = static_cast<OrderedCmp>(iv.cmpKind);
+    s.inclusive = (cmp == OrderedCmp::Le || cmp == OrderedCmp::Ge);
+    if ((iv.step > 0) != (cmp == OrderedCmp::Lt || cmp == OrderedCmp::Le))
+        return "the latch test does not run toward the bound";
+
+    const ScevTripCount tc = sev.getTripCount(L);
+    if (tc.kind == ScevTripCount::Exact) {
+        s.constTrip = true;
+        s.trip = tc.trip;
+        if (s.trip < 1) return "a constant trip count of zero";
+        return nullptr;
+    }
+
+    // The count formula assumes the loop is entered, and the preheader only says it
+    // is ENTERED, not that the continue test held there: a do-while runs once past its
+    // bound. Require the rotated loop's own entry guard (or a SCEV proof).
+    if (sev.isProvablyEntered(L)) return nullptr;
+    Instruction entry = iv.boundIsConst ? Instr::cmp_ri(iv.ivInit, iv.boundConst)
+                                        : Instr::cmp_rr(iv.ivInit, iv.boundReg);
+    entry.size = latchCmp->size;
+    bool taken = false;
+    if (!decidedByDominatingGuard(*cfg.function, L->header, entry, contOp, defIns, taken) || !taken)
+        return "entry is not proven (no dominating guard on the continue test)";
+    return nullptr;
+}
+
+// Is L a fill loop? Fills `s` and returns null when it is; otherwise the reason it
+// is not, for the decline trace.
+const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpander& exp,
+                          const ConstDefIndex& constDefs, const DefBlockMap& defBlk,
+                          const DefInstrMap& defIns, std::optional<MentionIndex>& mentions, int64_t minElems,
+                          FillSite& s) {
+    if (const char* why = recognizeStridedLoop(cfg, L, constDefs, s)) return why;
 
     // The body: exactly one store, and nothing else that touches memory or has an
     // effect (LLVM's mayLoopAccessLocation, answered conservatively: ANY other access
@@ -151,54 +223,130 @@ const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpan
     // the preheader (a frame-slot address materialized inside the body does not).
     if (!exp.canExpand(s.start, s.pre)) return "the start address cannot be computed ahead of the loop";
 
-    // Nothing the loop computes is read after it: the fill path never runs it.
-    {
-        std::unordered_set<VReg> defs;
-        collectLoopDefs(L, defs);
-        if (!mentions) mentions.emplace(cfg);
-        if (anyDefUsedOutsideLoop(*mentions, L, defs)) return "a loop value is used after the loop";
-    }
-
-    const Instruction* latchCmp = latchIvCompare(L, s.latch->irBlock, iv.ivStepped);
-    if (!latchCmp) return "the latch does not compare the stepped IV exactly once";
-    s.cmpWidth = (latchCmp->size == 0) ? 8 : latchCmp->size;
-    const Op contOp = latchContinueJcc(s.latch->irBlock, L->header->irBlock);
-    if (contOp == OpRegistry::NOP) return "the latch has no invertible conditional";
-    const auto cmp = static_cast<OrderedCmp>(iv.cmpKind);
-    s.inclusive = (cmp == OrderedCmp::Le || cmp == OrderedCmp::Ge);
-    if ((iv.step > 0) != (cmp == OrderedCmp::Lt || cmp == OrderedCmp::Le))
-        return "the latch test does not run toward the bound";
-
-    const ScevTripCount tc = sev.getTripCount(L);
-    if (tc.kind == ScevTripCount::Exact) {
-        s.constTrip = true;
-        s.trip = tc.trip;
-        if (s.trip < 1) return "a constant trip count of zero";
-        if (s.trip < minElems) return "a constant fill below the size threshold";
-        return nullptr;
-    }
-
-    // The count formula assumes the loop is entered, and the preheader only says it
-    // is ENTERED, not that the continue test held there: a do-while runs once past its
-    // bound. Require the rotated loop's own entry guard (or a SCEV proof).
-    if (sev.isProvablyEntered(L)) return nullptr;
-    Instruction entry = iv.boundIsConst ? Instr::cmp_ri(iv.ivInit, iv.boundConst)
-                                        : Instr::cmp_rr(iv.ivInit, iv.boundReg);
-    entry.size = latchCmp->size;
-    bool taken = false;
-    if (!decidedByDominatingGuard(*cfg.function, L->header, entry, contOp, defIns, taken) || !taken)
-        return "entry is not proven (no dominating guard on the continue test)";
+    if (const char* why = recognizeStridedTrip(cfg, sev, defIns, mentions, s)) return why;
+    if (s.constTrip && s.trip < minElems) return "a constant fill below the size threshold";
     return nullptr;
 }
 
-uint8_t log2Of(uint8_t elem) {
-    return elem == 1 ? 0 : elem == 2 ? 1 : elem == 4 ? 2 : 3;
+// A load and a store that move a value's bytes unchanged at one width: a GPR mov, or a scalar
+// SSE / VEX move. An extending load (MOVX_RM: an `int` element loaded as a sign-extended
+// value) counts too: its `size` is the memory width, and a store of that width writes back
+// exactly the bytes it read (the caller compares the two widths).
+bool isPlainCopyPair(Op ld, Op st) {
+    return ((ld == Op::MOV_RM || ld == Op::MOVX_RM) && st == Op::MOV_MR) ||
+           (ld == Op::MOVSD_RM && st == Op::MOVSD_MR) ||
+           (ld == Op::MOVSS_RM && st == Op::MOVSS_MR) || (ld == Op::VMOVSD_RM && st == Op::VMOVSD_MR) ||
+           (ld == Op::VMOVSS_RM && st == Op::VMOVSS_MR);
 }
 
-// Append to `out` the element count and the lowest address the loop writes, as
-// values available at the end of the preheader. `addr0` is the address of iteration 0.
-void emitCountAndBase(const FillSite& s, VReg addr0, ScevExpander& exp, InstrVec& out,
-                      VReg& count, VReg& base) {
+// Is L a copy loop: its body one MEM_COPY of an element, or a plain load whose value only a
+// store of the same width takes, both addresses advancing by the element the same way, and
+// nothing else touching memory or with an effect? Fills `s` and returns null when it is;
+// otherwise the reason it is not, for the decline trace. Overlap is the run time's question
+// (formCopyIdioms keeps the loop for ranges that meet); a compile-time trip below the memcpy
+// tier keeps the loop here.
+const char* recognizeCopy(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpander& exp,
+                          const ConstDefIndex& constDefs, const DefInstrMap& defIns,
+                          std::optional<MentionIndex>& mentions, CopySite& s) {
+    if (const char* why = recognizeStridedLoop(cfg, L, constDefs, s)) return why;
+
+    const Instruction* block = nullptr;
+    const Instruction* load = nullptr;
+    const Instruction* store = nullptr;
+    CFGBlock* writeBlock = nullptr;
+    for (CFGBlock* b : L->blocks) {
+        if (!b->irBlock) continue;
+        for (const Instruction& in : b->irBlock->instructions) {
+            if (in.op == OpRegistry::PHI || in.op == OpRegistry::NOP || isLoopControl(in))
+                continue;
+            if (in.op == OpRegistry::MEM_COPY) {
+                if (block || load || store) return "more than one memory access";
+                block = &in;
+                writeBlock = b;
+                continue;
+            }
+            if (isMemLoad(in.op)) {
+                if (load || block) return "more than one load";
+                load = &in;
+                continue;
+            }
+            if (isMemStore(in.op)) {
+                if (store || block) return "more than one store";
+                store = &in;
+                writeBlock = b;
+                continue;
+            }
+            if (InstrAccess::hasSideEffects(in.op)) {
+                CFG_DEBUG_PRINT("LoopIdiom", "  copy: `%s` has an effect\n", renderInstr(in).c_str());
+                return "an instruction with a side effect";
+            }
+            if (accessesMemory(in.op) || isAggregateMemOp(in.op))
+                return "another memory access";
+        }
+    }
+    if (!writeBlock) return "no store";
+    if (!DominanceAnalysis::dominates(writeBlock, s.latch))
+        return "the store does not run every iteration";
+
+    const Scev* dstAddr = nullptr;
+    const Scev* srcAddr = nullptr;
+    if (block) {
+        if (block->imm <= 0) return "an empty element copy";
+        if (!x64::isVirtualReg(block->rs1) || !x64::isVirtualReg(block->rs2))
+            return "a copy address is a machine register";
+        s.elem = block->imm;
+        s.minBytes = static_cast<int64_t>(copyTierMemcpyMin());
+        dstAddr = sev.getSCEV(block->rs1);
+        srcAddr = sev.getSCEV(block->rs2);
+    } else {
+        if (!load) return "a store of no load";
+        if (!isPlainCopyPair(load->op, store->op)) {
+            CFG_DEBUG_PRINT("LoopIdiom", "  copy: `%s` ; `%s`\n", renderInstr(*load).c_str(),
+                            renderInstr(*store).c_str());
+            return "the load and the store are not one plain move";
+        }
+        if (store->rs1 != load->rd) return "the store does not store the loaded value";
+        if (load->operandBytes() != store->operandBytes()) return "the load and the store differ in width";
+        // The loaded value goes to the store and nowhere else: the copy's path never loads it.
+        VRegList uses;
+        for (CFGBlock* b : L->blocks) {
+            if (!b->irBlock) continue;
+            for (const Instruction& in : b->irBlock->instructions) {
+                if (&in == store) continue;
+                uses.clear();
+                InstrAccess::getUses(in, uses);
+                if (std::find(uses.begin(), uses.end(), load->rd) != uses.end())
+                    return "the loaded value is used besides the store";
+            }
+        }
+        s.elem = load->operandBytes();
+        static const int64_t scalarMin = kCopyIdiomScalarMinBytes.asInt();
+        s.minBytes = scalarMin;
+        dstAddr = sev.getAccessAddr(*store);
+        srcAddr = sev.getAccessAddr(*load);
+    }
+
+    // Both addresses `start + stride*i`, one stride, |stride| the element: the iterations
+    // write one contiguous run and read another.
+    int64_t srcStride = 0;
+    if (!dstAddr || !sev.affineInLoop(dstAddr, L, s.stride, s.dstStart))
+        return "the destination is not affine in the loop";
+    if (!srcAddr || !sev.affineInLoop(srcAddr, L, srcStride, s.srcStart))
+        return "the source is not affine in the loop";
+    if (s.stride != s.elem && s.stride != -s.elem) return "the destination does not advance by the element";
+    if (srcStride != s.stride) return "the source does not advance as the destination does";
+    if (!exp.canExpand(s.dstStart, s.pre) || !exp.canExpand(s.srcStart, s.pre))
+        return "a start address cannot be computed ahead of the loop";
+
+    if (const char* why = recognizeStridedTrip(cfg, sev, defIns, mentions, s)) return why;
+    if (s.constTrip && s.trip > INT64_MAX / s.elem) return "a constant byte count that overflows";
+    if (s.constTrip && s.trip * s.elem < s.minBytes) return "a constant copy below its memcpy threshold";
+    return nullptr;
+}
+
+// Append to `out` the element count, as a value available at the end of the preheader.
+VReg emitCount(const StridedLoop& s, ScevExpander& exp, InstrVec& out) {
+    VReg count = NO_REG;
     if (s.constTrip) {
         count = exp.mint();
         out.push_back(Instr::mov_ri(count, s.trip));
@@ -232,19 +380,32 @@ void emitCountAndBase(const FillSite& s, VReg addr0, ScevExpander& exp, InstrVec
             out.back().size = 8;
         }
     }
-    base = addr0;
-    if (s.stride < 0) {
-        // A downward store sequence ends at addr0 - (count-1)*elem: that is where the
-        // forward fill starts.
-        const VReg m1 = exp.mint(), off = exp.mint();
-        base = exp.mint();
-        out.push_back(Instr::sub_ri(m1, count, 1));
-        out.back().size = 8;
-        out.push_back(Instr::shl_ri(off, m1, log2Of(s.elem)));
-        out.back().size = 8;
-        out.push_back(Instr::sub_rr(base, addr0, off));
-        out.back().size = 8;
-    }
+    return count;
+}
+
+// Append to `out` `n * elem` bytes: a shift for a power of two, else a multiply.
+VReg emitTimesElem(VReg n, int64_t elem, ScevExpander& exp, InstrVec& out) {
+    const VReg r = exp.mint();
+    if ((elem & (elem - 1)) == 0)
+        out.push_back(Instr::shl_ri(r, n, static_cast<uint8_t>(std::countr_zero(static_cast<uint64_t>(elem)))));
+    else
+        out.push_back(Instr::imul_ri(r, n, elem));
+    out.back().size = 8;
+    return r;
+}
+
+// Append to `out` the lowest address the loop touches through the address whose iteration-0
+// value is `addr0`: addr0 itself going up, addr0 - (count-1)*elem going down, which is where
+// the forward block operation starts.
+VReg emitLowAddress(const StridedLoop& s, VReg addr0, VReg count, ScevExpander& exp, InstrVec& out) {
+    if (s.stride > 0) return addr0;
+    const VReg m1 = exp.mint(), base = exp.mint();
+    out.push_back(Instr::sub_ri(m1, count, 1));
+    out.back().size = 8;
+    const VReg off = emitTimesElem(m1, s.elem, exp, out);
+    out.push_back(Instr::sub_rr(base, addr0, off));
+    out.back().size = 8;
+    return base;
 }
 
 // ---- The mask-build idiom (loop_idiom.h) ------------------------------------
@@ -637,6 +798,53 @@ void finishIdiomRewires(CFG& cfg, std::vector<PhiArgsByPred>& caps, const Rewire
     cfgTerminateCleared(cfg, reach);
 }
 
+// One strided idiom's rewiring: the preheader now ends in the branches to `work` (the block
+// holding the fill or the copy, which jumps to the exit) and, when `versioned`, to `loopPre`
+// (a new preheader entering the kept loop).
+struct StridedRewire {
+    CFGBlock* pre;
+    CFGBlock* header;
+    CFGBlock* latch;
+    CFGBlock* exit;
+    NewCfgBlock work;
+    NewCfgBlock loopPre;
+    bool versioned;
+};
+
+// Append `cmp ; jcc taken ; jmp otherwise` to `out`, the compare at 8 bytes. `hint` is
+// FLAG_BRANCH_UNLIKELY / FLAG_BRANCH_LIKELY for the jcc, or 0 to leave it to the heuristics.
+void appendBranch(InstrVec& out, Instruction cmp, Op jcc, BasicBlock* taken, BasicBlock* otherwise,
+                  InstrFlagBits hint) {
+    cmp.size = 8;
+    out.push_back(cmp);
+    Instruction j{jcc};
+    j.targetBlock = taken;
+    if (hint) j.setFlag(hint);
+    out.push_back(j);
+    out.push_back(Instr::jmp(otherwise));
+}
+
+// The CFG after the strided idioms' instructions are in place: each work block joins its
+// exit, a versioned loop is entered through its new preheader, and a statically replaced
+// loop falls away.
+void rewireStridedIdioms(CFG& cfg, const std::vector<StridedRewire>& rewires) {
+    std::vector<PhiArgsByPred> caps = cfgSnapshotPhis(cfg);
+    for (const StridedRewire& r : rewires)
+        for (PhiArgsByPred& c : caps) {
+            if (c.blk == r.exit) {
+                // The work path carries what the loop's exit edge did: no loop value is
+                // live out, so that is a value from before the loop.
+                auto it = c.in.find(r.latch);
+                c.in[r.work.cfgb] = (it != c.in.end()) ? it->second : NO_REG;
+            }
+            if (r.versioned && c.blk == r.header) {
+                auto it = c.in.find(r.pre);
+                c.in[r.loopPre.cfgb] = (it != c.in.end()) ? it->second : NO_REG;
+            }
+        }
+    finishIdiomRewires(cfg, caps, rewires);
+}
+
 size_t formFillIdioms(CFG& cfg, AnalysisManager& am) {
     static const int64_t minElems = kFillIdiomMinElems.asInt();
     if (!cfg.function) return 0;
@@ -662,33 +870,31 @@ size_t formFillIdioms(CFG& cfg, AnalysisManager& am) {
     // ---- Instructions first: every expansion lands in a preheader, before the CFG
     //      changes (the expander's window), and the preheader's `jmp header` is
     //      replaced by the version branch.
-    struct Rewire { CFGBlock* pre; CFGBlock* header; CFGBlock* latch; CFGBlock* exit;
-                    NewCfgBlock fill; NewCfgBlock loopPre; bool versioned; };
-    std::vector<Rewire> rewires;
+    std::vector<StridedRewire> rewires;
     for (const FillSite& s : sites) {
         const VReg addr0 = exp.expand(s.start, s.pre);
         if (addr0 == NO_REG)
             throw std::runtime_error(std::string("formFillIdioms (") + fn +
                                      "): the start address did not expand at the preheader");
         InstrVec pre;
-        VReg count = NO_REG, base = NO_REG;
-        emitCountAndBase(s, addr0, exp, pre, count, base);
+        const VReg count = emitCount(s, exp, pre);
+        const VReg base = emitLowAddress(s, addr0, count, exp, pre);
         VReg value = s.value;
         if (s.valueIsImm) {
             value = exp.mint();
             pre.push_back(Instr::mov_ri(value, s.valueImm));
         }
 
-        Rewire r{ s.pre, s.L->header, s.latch, s.exit,
-                  cfgMakeBlock(cfg, "fill.do"), NewCfgBlock{nullptr, nullptr}, !s.constTrip };
+        StridedRewire r{ s.pre, s.L->header, s.latch, s.exit,
+                         cfgMakeBlock(cfg, "fill.do"), NewCfgBlock{nullptr, nullptr}, !s.constTrip };
         Instruction fill;
         fill.op = OpRegistry::MEM_FILL;
         fill.rs1 = base;
         fill.rs2 = count;
         fill.rs3 = value;
-        fill.size = s.elem;
-        r.fill.ir->instructions.push_back(fill);
-        r.fill.ir->instructions.push_back(Instr::jmp(s.exit->irBlock));
+        fill.size = static_cast<uint8_t>(s.elem);   // 1, 2, 4 or 8 (recognizeFill)
+        r.work.ir->instructions.push_back(fill);
+        r.work.ir->instructions.push_back(Instr::jmp(s.exit->irBlock));
 
         auto& pins = s.pre->irBlock->instructions;
         pins.pop_back();                                   // the `jmp header`
@@ -699,15 +905,9 @@ size_t formFillIdioms(CFG& cfg, AnalysisManager& am) {
             // a store per element, only exceeds past ~80 elements of any width.
             r.loopPre = cfgMakeBlock(cfg, "fill.loop.preheader");
             r.loopPre.ir->instructions.push_back(Instr::jmp(s.L->header->irBlock));
-            Instruction c = Instr::cmp_ri(count, minElems);
-            c.size = 8;
-            pins.push_back(c);
-            Instruction jae{Op::X86_JAE};
-            jae.targetBlock = r.fill.ir;
-            pins.push_back(jae);
-            pins.push_back(Instr::jmp(r.loopPre.ir));
+            appendBranch(pins, Instr::cmp_ri(count, minElems), Op::X86_JAE, r.work.ir, r.loopPre.ir, 0);
         } else {
-            pins.push_back(Instr::jmp(r.fill.ir));
+            pins.push_back(Instr::jmp(r.work.ir));
         }
         CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s -> mem_fill %u-byte x %s%s, stride %lld\n",
                         fn, blockId(s.L->header).c_str(), (unsigned)s.elem,
@@ -717,23 +917,90 @@ size_t formFillIdioms(CFG& cfg, AnalysisManager& am) {
         rewires.push_back(r);
     }
 
-    // ---- Then the CFG: the fill block joins the exit, a versioned loop is entered
-    //      through its new preheader, and a statically replaced loop falls away.
-    std::vector<PhiArgsByPred> caps = cfgSnapshotPhis(cfg);
-    for (const Rewire& r : rewires)
-        for (PhiArgsByPred& c : caps) {
-            if (c.blk == r.exit) {
-                // The fill path carries what the loop's exit edge did: no loop value is
-                // live out, so that is a value from before the loop.
-                auto it = c.in.find(r.latch);
-                c.in[r.fill.cfgb] = (it != c.in.end()) ? it->second : NO_REG;
-            }
-            if (r.versioned && c.blk == r.header) {
-                auto it = c.in.find(r.pre);
-                c.in[r.loopPre.cfgb] = (it != c.in.end()) ? it->second : NO_REG;
-            }
+    rewireStridedIdioms(cfg, rewires);
+    return rewires.size();
+}
+
+size_t formCopyIdioms(CFG& cfg, AnalysisManager& am) {
+    if (!cfg.function) return 0;
+    auto sev = idiomAnalyses(cfg, am);
+    if (!sev) return 0;
+    IdiomScan scan(cfg, *sev, am);
+    auto& [fn, exp, constDefs, defBlk, defIns, liveOutIndex] = scan;
+
+    std::vector<CopySite> sites;
+    for (auto& Lp : cfg.loops) {
+        CopySite s;
+        if (const char* why = recognizeCopy(cfg, Lp.get(), *sev, exp, constDefs, defIns, liveOutIndex, s)) {
+            CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s not a copy -- %s\n", fn, blockId(Lp->header).c_str(), why);
+            continue;
         }
-    finishIdiomRewires(cfg, caps, rewires);
+        sites.push_back(s);
+    }
+    if (sites.empty()) return 0;
+    retireSiteLoops(exp, sites, [](const CopySite&) { return NO_REG; });
+
+    std::vector<StridedRewire> rewires;
+    for (const CopySite& s : sites) {
+        const VReg dst0 = exp.expand(s.dstStart, s.pre);
+        const VReg src0 = exp.expand(s.srcStart, s.pre);
+        if (dst0 == NO_REG || src0 == NO_REG)
+            throw std::runtime_error(std::string("formCopyIdioms (") + fn +
+                                     "): a start address did not expand at the preheader");
+        InstrVec pre;
+        const VReg count = emitCount(s, exp, pre);
+        // The byte count and the low addresses only the copy path needs: computed in the
+        // first overlap test's block, which every path to the copy passes, so a short run
+        // pays the size test alone, made on the count.
+        const NewCfgBlock below = cfgMakeBlock(cfg, "copy.disjoint.below");
+        const NewCfgBlock above = cfgMakeBlock(cfg, "copy.disjoint.above");
+        InstrVec& onCopy = below.ir->instructions;
+        const VReg bytes = emitTimesElem(count, s.elem, exp, onCopy);
+        const VReg dst = emitLowAddress(s, dst0, count, exp, onCopy);
+        const VReg src = emitLowAddress(s, src0, count, exp, onCopy);
+
+        // The loop is always kept: below the memcpy tier, where the copy tiers (and the
+        // unroller) beat the call's startup, and for ranges that meet, where a block copy
+        // reads bytes the loop has already written.
+        StridedRewire r{ s.pre, s.L->header, s.latch, s.exit, cfgMakeBlock(cfg, "copy.do"),
+                         cfgMakeBlock(cfg, "copy.loop.preheader"), true };
+        Instruction copy;
+        copy.op = OpRegistry::MEM_COPY_N;
+        copy.rs1 = dst;
+        copy.rs2 = src;
+        copy.rs3 = bytes;
+        copy.size = 8;
+        r.work.ir->instructions.push_back(copy);
+        r.work.ir->instructions.push_back(Instr::jmp(s.exit->irBlock));
+        r.loopPre.ir->instructions.push_back(Instr::jmp(s.L->header->irBlock));
+
+        // Disjoint: the destination ends at or below the source, or the source at or below
+        // the destination. Unsigned, as addresses are.
+        const VReg dstEnd = exp.mint(), srcEnd = exp.mint();
+        onCopy.push_back(Instr::add_rr(dstEnd, dst, bytes));
+        onCopy.back().size = 8;
+        appendBranch(onCopy, Instr::cmp_rr(dstEnd, src), Op::X86_JBE, r.work.ir, above.ir, 0);
+        above.ir->instructions.push_back(Instr::add_rr(srcEnd, src, bytes));
+        above.ir->instructions.back().size = 8;
+        appendBranch(above.ir->instructions, Instr::cmp_rr(srcEnd, dst), Op::X86_JBE, r.work.ir, r.loopPre.ir, 0);
+
+        auto& pins = s.pre->irBlock->instructions;
+        pins.pop_back();                                   // the `jmp header`
+        pins.insert(pins.end(), pre.begin(), pre.end());
+        if (s.constTrip)
+            pins.push_back(Instr::jmp(below.ir));        // above the threshold (recognizeCopy)
+        else   // count * elem >= minBytes exactly when count >= ceil(minBytes / elem)
+            // Marked unlikely so the short run's loop falls through: a taken branch is ~15% of
+            // a 4-element copy and nothing beside a memcpy past the threshold.
+            appendBranch(pins, Instr::cmp_ri(count, (s.minBytes + s.elem - 1) / s.elem), Op::X86_JAE,
+                         below.ir, r.loopPre.ir, FLAG_BRANCH_UNLIKELY);
+        CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s -> mem_copy_n %lld-byte x %s, stride %lld\n",
+                        fn, blockId(s.L->header).c_str(), (long long)s.elem,
+                        s.constTrip ? std::to_string(s.trip).c_str() : "runtime count",
+                        (long long)s.stride);
+        rewires.push_back(r);
+    }
+    rewireStridedIdioms(cfg, rewires);
     return rewires.size();
 }
 

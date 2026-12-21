@@ -3,6 +3,9 @@
 // two different stack buffers compared equal on the base alone. At -O2, `b[i] = a[i-1] +
 // src[i]` then read b's previous store as a[i-1]: 1476 instead of 1125, both engines.
 // stack_prefix is the same loop on ONE buffer, where the promotion is correct and must stay.
+// smear: the store writes back the loaded value itself (a copy inlined with the destination
+// one element above the source). The phi's back-edge argument was left naming the deleted
+// load, and the function did not compile ("uncolored virtual register").
 import testkit;
 
 function stack_prefix(int n) -> int {
@@ -32,9 +35,30 @@ function two_slots(int n) -> int {
     return b[n - 1];
 }
 
+function copy_up(int* dst, const int* src, int n) -> void {
+    int i = 0;
+    while (i < n) { dst[i] = src[i]; ++i; }
+}
+
+// Every element of [1, n + 1) ends as a[0].
+#noinline function smear(int* a, int n) -> void {
+    copy_up(a +@ 1, a, n);
+}
+
+function smear_sum() -> int {
+    int* a = alloc(64 * 4);
+    for (int k = 0; k < 64; ++k) { a[k] = 10 + k; }
+    smear(a, 63);
+    int s = 0;
+    for (int k = 0; k < 64; ++k) { s += a[k]; }
+    free(a);
+    return s;
+}
+
 function main() -> int {
     int fails = 0;
     fails += eq_i("one stack buffer: carried prefix (1 + sum 1..63)", stack_prefix(64), 2017);
     fails += eq_i("two stack buffers: a[62] + src[63], not b's own store", two_slots(64), 1125);
+    fails += eq_i("a store of the loaded value: every element a[0]", smear_sum(), 640);
     return fails;
 }
