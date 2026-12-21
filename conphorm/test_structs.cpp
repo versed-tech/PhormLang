@@ -657,7 +657,8 @@ TEST_CASE("Structs - a framed function reads its stack arguments off RBP with no
 // argument area to anywhere but the outgoing area ([rsp + 0..47], six words), each as its
 // line. A load is from the caller's area when it reads above the return address: off RBP
 // at +16 and up with a frame pointer, off RSP past the frame, the pushes and the return
-// address without one.
+// address without one. SysV only, as its one caller: Win64 passes such a struct by address.
+#ifndef _WIN32
 static std::string incomingWordSpills(const std::string& body) {
     const size_t pushes = countOf(body, "  push ");
     const size_t subAt = body.find("sub rsp, ");
@@ -689,10 +690,10 @@ static std::string incomingWordSpills(const std::string& body) {
         const std::string src = operands.substr(comma + 2);
         // A spill goes into the frame; a store through any other base is the program's own.
         if (mnem == "mov" && dst.rfind("qword [", 0) == 0) {
-            const bool frame = dst.find("[rsp ") == 6 || dst.find("[rbp ") == 6;
+            const bool inFrame = dst.find("[rsp ") == 6 || dst.find("[rbp ") == 6;
             const long out = dispAfter(dst, "qword [rsp + ");
             const bool outgoing = out >= 0 && out < 48 && dst.find("[rsp + ") == 6;
-            if (frame && !outgoing && heldIncoming[src]) found += line + "\n";
+            if (inFrame && !outgoing && heldIncoming[src]) found += line + "\n";
             continue;
         }
         if (dst.find('[') != std::string::npos) continue;
@@ -705,6 +706,7 @@ static std::string incomingWordSpills(const std::string& body) {
     }
     return found;
 }
+#endif
 
 // A word of a stack-passed by-value struct is never spilled: nothing in tri writes its
 // arguments and their addresses never leave it, so a word evicted across a call is

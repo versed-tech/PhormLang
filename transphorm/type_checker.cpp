@@ -58,6 +58,14 @@ extern Flag kInlineCostEarlyStop;      // phorm_flags.cpp; read only here
 extern Flag kInlineCostSweep;          // phorm_flags.cpp; read only here
 extern Flag kInlineTransportReachable; // phorm_flags.cpp; read only here
 
+// How many names deep inlineScopeConstants follows a constant made of constants (a cycle stops here).
+static constexpr int kScopeConstantDepth = 16;
+
+static Flag kWarnPointerIndex{"warn-pointer-index", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
+    "warn where p[i], p a pointer to a struct with an operator [], indexes what p points to rather than stepping p"};
+static Flag kWarnPointerOps{"warn-pointer-ops", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
+    "warn where a value operator with an @ form (+ - == != < <= > >=) between two pointers works on the values they point to"};
+
 // The pointer type to MATCH POINTER-ARITHMETIC overloads against.
 //
 // `++@`, `--@`, `+=@` and friends move the POINTER. The pointee's constness is
@@ -5036,7 +5044,9 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
 
 // Helper to register declarations from a statement (handles BLOCK nodes for 'from' blocks)
 // Whether `e` is made of literals alone -- numbers, characters, strings, null, and buffer and
-// struct literals of those -- so its type depends on no declaration.
+// struct literals, enum variants and casts (`i64(2000)`) of those -- so its type depends on no
+// declaration after it (a struct literal's struct, a variant's enum and a cast's type are declared
+// above it).
 static bool literalOnly(const Node& e) {
     switch (e.kind) {
         case NodeKind::LITERAL:
@@ -5045,7 +5055,9 @@ static bool literalOnly(const Node& e) {
         case NodeKind::NULL_LITERAL:
             return true;
         case NodeKind::BUFFER_LITERAL:
-        case NodeKind::STRUCT_LITERAL: {
+        case NodeKind::STRUCT_LITERAL:
+        case NodeKind::ENUM_VARIANT_EXPR:
+        case NodeKind::CAST_EXPR: {
             bool all = true;
             e.forEachChild([&all](const Node& c) { if (!literalOnly(c)) all = false; });
             return all;
@@ -5190,6 +5202,20 @@ void TypeChecker::registerDeclarations(Node& stmt) {
 // registerDeclarations: a FUNCTION_DECL -- duplicate check, then a generic template, an operator
 // or an ordinary function.
 void TypeChecker::registerFunctionDecl(Node& stmt) {
+    // A buffer length written as an expression in a non-generic signature (`const
+    // i64<len(TABLE)> x`) folds here, in declaration order as a struct field's does: left
+    // unfolded, the parameter matched no argument ("expected 'i64<expr:...>'"). A generic's
+    // folds when it is specialized.
+    if (stmt.functionDecl.typeParams.empty() && stmt.functionDecl.valueParams.empty() && stmt.functionDecl.type) {
+        TypeInfo::Signature folded;
+        bool changed = false;
+        for (const auto& t : stmt.functionDecl.type->fields.types) {
+            folded.push_back(foldSignatureBufferSizes(t));
+            changed = changed || folded.back() != t;
+        }
+        if (changed) stmt.functionDecl.type = types.registerFunctionPointer(std::move(folded));
+    }
+
     // Build signature in CallableInfo format: [returnType, param1, param2, ...]
     // For no-param functions: [returnType, void] (parser uses void as sentinel)
     TypeInfo::Signature sig;
@@ -7950,6 +7976,21 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
     // an auto global was declared nowhere ("Undefined variable" at its first use).
     if (deduced) {
         declare(decl.globalVarDecl.name, globalUseType(type, decl.globalVarDecl.isConst));
+    }
+
+    // A const integer global the parser could not fold, as its initializer reads the length of
+    // an auto table typed only here (`const size_t BUY_INS = len(BUY_IN_EDGES) + 1`), folds
+    // now, and is recorded as the parser records the others: the module's interface carries its
+    // value, so an importer's `double<BUY_INS>` folds too.
+    if (decl.globalVarDecl.isConst && decl.globalVarDecl.init && type && types.isIntegral(type->unwrap())) {
+        auto& named = ctx.namedConstants[ctx.compileUnit];
+        if (!named.count(decl.globalVarDecl.name)) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            const auto mark = diag.mark();
+            const auto [ok, value] = foldComptimeConstant(*decl.globalVarDecl.init, noBindings);
+            diag.rewind(mark);
+            if (ok) named[decl.globalVarDecl.name] = CompileContext::NamedConstant{value, type->unwrap()};
+        }
     }
 }
 
@@ -11184,7 +11225,8 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
         l_deref = dp.left;
         r_deref = dp.right;
         // Comparing two pointers by value is easy to write by accident --
-        // warn (unless the user showed intent with an explicit `*`).
+        // warn under warn-pointer-ops (opt-in), unless the user showed intent with an
+        // explicit `*`.
         //
         // ONLY for the operators that actually HAVE an @-suffix counterpart,
         // because that counterpart is the remedy the message offers. The
@@ -11206,7 +11248,7 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
             std::find(at_form_ops.begin(), at_form_ops.end(), expr.binary.lexeme)
                 != at_form_ops.end();
         if (hasAtForm && dp.derefLeft && dp.derefRight &&
-            l->isPointer() && r->isPointer() && !explicitDeref && !literalWarned) {
+            l->isPointer() && r->isPointer() && !explicitDeref && !literalWarned && kWarnPointerOps.asBool()) {
             // Types are named because a synthesized node carries no location, and
             // without either the warning identifies nothing.
             // Two char* are the common way to hit this unintentionally: `"a" + "b"`
@@ -13283,6 +13325,16 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
                 std::fprintf(stderr, "[OVERLOAD] [](%s) -> %s  picked %s [%s]\n", resolveBase->traceName().c_str(),
                              route, info ? info->mangledName.c_str() : "?", info ? info->module.c_str() : "?");
             if (!constReceiverOk(info)) { reportConstReceiver(); return nullptr; }
+            // `a[i]` on a pointer is `*(a +@ i)`, but on a pointer to a struct with an `operator []`
+            // it reads through the pointer instead, the same syntax meaning the other thing: said
+            // under warn-pointer-index (opt-in, as the natural code indexes through such pointers),
+            // unless the dereference is written.
+            if (baseIsPtrToUserType && kWarnPointerIndex.asBool()) {
+                warn(Strng("Indexing '") + baseType->name.c_str() + "' indexes the '" +
+                     baseUnwrapped->base->name.c_str() + "' it points to with its operator [], not the " +
+                     "pointer (as a pointer's '[]' would, '*(p +@ i)'). Write '(*p)[i]' to say so.",
+                     expr.getLocation(), "");
+            }
             expr.index.resolvedOp = ownedCallable(info);
             // An index is an argument of the operator ([ret, receiver, index...]), and a string
             // literal for it reads as its first character, as for a call's (`arr["i"]` is
@@ -16608,13 +16660,43 @@ void TypeChecker::bindScopeBufferLens(Node& e) {
     e.forEachChildSlot([this](std::unique_ptr<Node>& c) { if (c) bindScopeBufferLens(*c); });
 }
 
+void TypeChecker::inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
+                                       const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    if (!e) return;
+    if (e->kind == NodeKind::IDENTIFIER && e->identifier.explicitTypeArgs.empty() && depth > 0) {
+        // A generic's value parameter, or a local, of the same name is the one meant.
+        if (bindings.count(e->identifier.name)) return;
+        for (size_t s = 1; s < scopes.size(); ++s) {
+            if (scopes[s].symbols.count(e->identifier.name)) return;
+        }
+        const auto init = constGlobalInits_.find(e->identifier.name);
+        if (init == constGlobalInits_.end() || !init->second) return;
+        const TypeInfo::ConstPointer t = lookup(e->identifier.name, e.get(), e->getLocation());
+        if (!t || !types.isIntegral(t->unwrap())) return;
+        e = init->second->clone();
+        inlineScopeConstants(e, depth - 1, bindings);
+        return;
+    }
+    // `len(NAME)`'s operand is a buffer, never a constant to inline.
+    if (e->kind == NodeKind::CALL) {
+        const bool isLen = e->call.callee && e->call.callee->kind == NodeKind::IDENTIFIER && e->call.callee->identifier.name == ISYM("len");
+        if (!isLen) {
+            for (auto& a : e->call.args) inlineScopeConstants(a, depth, bindings);
+        }
+        return;
+    }
+    e->forEachChildSlot([this, depth, &bindings](std::unique_ptr<Node>& c) { inlineScopeConstants(c, depth, bindings); });
+}
+
 std::pair<bool, int64_t> TypeChecker::foldComptimeConstant(
     const Node& expr,
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     int64_t val = 0;
-    // The parser typed every buffer it could name (bindNamedConstants); an `auto` global's
-    // length (`int<len(TABLE)>`) needs the type the checker deduced, so a copy carries it.
+    // The parser typed every buffer it could name and folded every constant (bindNamedConstants);
+    // an `auto` global's length (`int<len(TABLE)>`), and a constant made of one, need the type the
+    // checker deduced, so a copy carries it.
     std::unique_ptr<Node> scoped = expr.clone();
+    inlineScopeConstants(scoped, kScopeConstantDepth, bindings);
     bindScopeBufferLens(*scoped);
     if (!ComptimeCondEval::foldConstant(callables, diag, visibleFn(), *scoped, bindings, val)) return {false, 0};
     return {true, val};
@@ -16643,6 +16725,26 @@ bool TypeChecker::resolveDeferredBufferSize(
                "parameter in scope or a const global of integer type, and len() of "
                "a const buffer global declared above it.", loc, "");
     return false;
+}
+
+TypeInfo::ConstPointer TypeChecker::foldSignatureBufferSizes(TypeInfo::ConstPointer type) {
+    if (!type) return type;
+    if (type->kind == TypeInfo::Kind::CONST_) {
+        const auto base = foldSignatureBufferSizes(type->base);
+        return base == type->base ? type : types.registerConst(base);
+    }
+    if (type->kind == TypeInfo::Kind::POINTER) {
+        const auto base = foldSignatureBufferSizes(type->base);
+        return base == type->base ? type : types.registerPointer(base);
+    }
+    if (type->kind == TypeInfo::Kind::RVALUEREF) {
+        const auto base = foldSignatureBufferSizes(type->base);
+        return base == type->base ? type : types.registerRvalueRef(base);
+    }
+    if (!type->isBuffer() || !type->bufferSizeExpr) return type;
+    const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+    const auto [ok, val] = foldComptimeConstant(*type->bufferSizeExpr, noBindings);
+    return ok ? types.registerBuffer(foldSignatureBufferSizes(type->base), static_cast<size_t>(val)) : type;
 }
 
 CallableInfo* TypeChecker::findConvertingCtor(TypeInfo::ConstPointer targetType,
@@ -16901,6 +17003,17 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
         if (!allValueInferred) {
             rejected("a value parameter is not deduced");
             continue;
+        }
+        // And by NAME, as explicit value arguments are (the `$vp:i` substitution matches and the
+        // user's own): an expression over N in the body (`int<N + 1>`) folds against these as
+        // the body is substituted, so no constant of N's name is taken for it there.
+        const auto& valueParamNames = candidate->genericAst->functionDecl.valueParams;
+        for (size_t vi = 0; vi < valueParamNames.size(); ++vi) {
+            const auto vit = valueParamBindings_.find(vi);
+            if (vit == valueParamBindings_.end()) continue;
+            const auto bound = callables.types().registerValueConst(static_cast<size_t>(vit->second));
+            candidateBindings[callables.types().registerValueParam(vi)->name] = bound;
+            candidateBindings[valueParamNames[vi]] = bound;
         }
 
         // Score this candidate: substitute bindings into the generic sig

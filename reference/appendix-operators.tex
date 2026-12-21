@@ -455,6 +455,13 @@ int* q = p +@ 1;        // Pointer arithmetic (no dereference)
     \item Pointer operators (with \texttt{@}) do NOT dereference
     \item Assignment auto-dereferences too: \texttt{p = value} stores through \texttt{p};
           \texttt{p =@ q} rebinds the pointer itself
+    \item Indexing a pointer, \texttt{p[i]}, is \texttt{*(p +@ i)}; on a pointer to a struct
+          with an \texttt{operator []} it indexes what \texttt{p} points to, as
+          \texttt{(*p)[i]}
+    \item Two opt-in warnings point these readings out: \texttt{--flag warn-pointer-ops=1}
+          where a value operator with an \texttt{@} form works on what two pointers point
+          to, and \texttt{--flag warn-pointer-index=1} where \texttt{p[i]} indexes what
+          \texttt{p} points to; an explicit \texttt{*} silences either
 \end{itemize}
 
 \section{Operator Overloading}

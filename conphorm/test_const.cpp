@@ -1323,3 +1323,138 @@ TEST_CASE("Const - a struct sized by a table declared below it is refused", "[co
     REQUIRE(rt.diag.hasErrors());
     REQUIRE(rt.diag.hasError("is not a compile-time constant"));
 }
+
+// A table of enum variants is made of literals too: deduced as it is registered, it sizes a
+// struct below it. It waited for the statement pass, after the struct was laid out, and the
+// field's length was "not a compile-time constant".
+TEST_CASE("Const - a struct field sized by len() of a const auto table of enum variants", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Goal : u8 { vpip, pfr, wtsd }
+        const auto GOALS = [Goal::vpip, Goal::pfr, Goal::wtsd];
+        struct Scored { bool<len(GOALS)> on; }
+        function main() -> int {
+            Scored s;
+            int at = 0;
+            for GOALS : g, k { if (*g == Goal::wtsd) { s.on[k] = true; at = int(k); } }
+            return int(sizeof<Scored>()) - 3 + int(len(s.on)) - 3 + at - 2 + (s.on[2] ? 0 : 1);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// A function's parameter and return types sized by len() of a table: never folded (only
+// declarations were), the parameter was `i64<expr:...>` and matched no argument.
+TEST_CASE("Const - a signature sized by len() of a table", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Goal : u8 { vpip, pfr, wtsd }
+        const auto GOALS = [Goal::vpip, Goal::pfr, Goal::wtsd];
+        const int<2> PAIR = [1, 2];
+        function sum(const i64<len(GOALS)> x) -> i64 { return x[0] + x[1] + x[2]; }
+        function bump(i64<len(GOALS)>* x) -> void { (*x)[2] += 10; }
+        function pair() -> i64<len(PAIR)> { i64<len(PAIR)> p = [3, 4]; return p; }
+        function main() -> int {
+            i64<len(GOALS)> v = [1, 2, 3];
+            bump(&v);
+            const i64<len(PAIR)> p = pair();
+            return int(sum(v)) - 16 + int(p[0] + p[1]) - 7;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// A named constant made of a table's length (`const size_t COUNT = len(TABLE)`, the table an auto
+// global of this unit) sizes a global and a struct: the parser folds named constants before the
+// checker types the table, so COUNT folded nowhere ("not a compile-time constant").
+TEST_CASE("Const - a constant of len() of an auto table sizes a buffer", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Leg : u8 { out, back, routed }
+        const auto LEGS = [Leg::out, Leg::back, Leg::routed];
+        const size_t COUNT = len(LEGS);
+        const size_t TWICE = COUNT * 2;
+        i64<COUNT> g_n;
+        struct Hist { i64<TWICE> by; }
+        function main() -> int {
+            Hist h;
+            g_n[2] = 5;
+            return int(len(g_n)) - 3 + int(len(h.by)) - 6 + int(g_n[2]) - 5;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// The global's initializer stands in for its name only where the name is the global's: a generic's
+// value parameter of that name, and a local, are their own.
+TEST_CASE("Const - a constant of len() of an auto table yields to a parameter or local of its name", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Leg : u8 { out, back, routed }
+        const auto LEGS = [Leg::out, Leg::back, Leg::routed];
+        const size_t N = len(LEGS);
+        function<size_t N> width(const int<N> xs) -> size_t { int<N + 1> more; return len(more); }
+        function main() -> int {
+            const int<5> five = [1, 2, 3, 4, 5];
+            return int(width(five)) - 6;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+
+    // A typed constant of that name too: the parser folded it in for the value parameter, so
+    // `int<N + 1>` was 4 here, not 6.
+    auto typed = Runtime().run(R"(
+        const size_t N = 3;
+        function<size_t N> width(const int<N> xs) -> size_t { int<N + 1> more; return len(more); }
+        function main() -> int {
+            const int<5> five = [1, 2, 3, 4, 5];
+            return int(width(five)) - 6;
+        }
+    )", g_testOptLevel);
+    REQUIRE(typed.has_value());
+    REQUIRE(*typed == 0);
+
+    // A local constant sizes no buffer, and the global of its name does not stand in for it.
+    Runtime rt;
+    typeCheckProgram(rt, R"(
+        enum Leg : u8 { out, back, routed }
+        const auto LEGS = [Leg::out, Leg::back, Leg::routed];
+        const size_t N = len(LEGS);
+        function main() -> int { const size_t N = 2; int<N> local; return int(len(local)); }
+    )");
+    REQUIRE(rt.diag.hasErrors());
+    REQUIRE(rt.diag.hasError("is not a compile-time constant"));
+}
+
+// And of casts of literals: a typed table of numbers (`i64(2000)`), which waited for the statement
+// pass as a cast was not a literal.
+TEST_CASE("Const - a struct field sized by len() of a const auto table of casts", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        const auto CLOCKS = [i64(2000), i64(10000), i64(30000)];
+        struct Counts { i64<len(CLOCKS)> n; }
+        i64<len(CLOCKS) * 2> g_hist;
+        function main() -> int {
+            Counts c;
+            const i64 last = CLOCKS[2];
+            return int(len(c.n)) - 3 + int(len(g_hist)) - 6 + int(last / 10000) - 3;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+// And of variants with literal payloads.
+TEST_CASE("Const - a struct field sized by len() of a const auto table of payload variants", "[const][exec]") {
+    auto result = Runtime().run(R"(
+        enum Shape : u8 { dot, square(int) }
+        const auto SHAPES = [Shape::dot(), Shape::square(3), Shape::square(5)];
+        struct Seen { int<len(SHAPES)> by; }
+        function main() -> int {
+            Seen s;
+            for SHAPES : x, k { ++s.by[k]; }
+            return int(len(s.by)) - 3 + s.by[0] + s.by[1] + s.by[2] - 3;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}

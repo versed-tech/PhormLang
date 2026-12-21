@@ -1257,6 +1257,11 @@ TypeInfo::ConstPointer Parser::parseType() {
                 reportError("Expected '>' to close buffer size");
                 return nullptr;
             }
+            // `T<N>` of a value parameter alone is a value-param buffer (below), told before
+            // bindNamedConstants renames the parameter.
+            const bool loneValueParam = sizeExprNode && sizeExprNode->kind == NodeKind::IDENTIFIER
+                                        && valueParamScope_.count(sizeExprNode->identifier.name);
+            const size_t loneValueParamIdx = loneValueParam ? valueParamScope_[sizeExprNode->identifier.name] : 0;
             // A named constant is its value where it is written: `double<SIDE>` is a concrete
             // buffer, and an expression over one crosses a pmod holding no name to resolve.
             bindNamedConstants(sizeExprNode);
@@ -1273,13 +1278,11 @@ TypeInfo::ConstPointer Parser::parseType() {
                 }
                 size_t count = std::stoull(sizeExprNode->literal.value.c_str(), nullptr, 0);
                 base = lexer.callables().types().registerBuffer(base, count);
-            } else if (sizeExprNode && sizeExprNode->kind == NodeKind::IDENTIFIER
-                       && valueParamScope_.count(sizeExprNode->identifier.name)) {
+            } else if (loneValueParam) {
                 // `T<N>` where N is a value (non-type) template parameter:
                 // a value-param buffer, carrying only the parameter's index --
                 // substitution folds it once N binds.
-                size_t vpIdx = valueParamScope_[sizeExprNode->identifier.name];
-                base = lexer.callables().types().registerValueParamBuffer(base, vpIdx);
+                base = lexer.callables().types().registerValueParamBuffer(base, loneValueParamIdx);
             } else {
                 // ON THE TYPE, and ONLY on the type. The expression is a property of
                 // the buffer, so every declaration form that can hold one gets it for
@@ -7669,6 +7672,9 @@ void Parser::bindNamedConstants(std::unique_ptr<Node>& expr) {
     if (!expr) return;
     if (expr->kind == NodeKind::IDENTIFIER) {
         if (!expr->identifier.explicitTypeArgs.empty()) return;
+        // A value parameter of the generic being parsed is its own, whatever constant shares its
+        // name: left to specialization, which binds it.
+        if (valueParamScope_.count(expr->identifier.name)) return;
         // A const buffer keeps its name and gains its type: what folds is its `len`.
         if (TypeInfo::ConstPointer buf = namedBufferHere(expr->identifier.module, expr->identifier.name)) {
             expr->identifier.inferredType = buf;

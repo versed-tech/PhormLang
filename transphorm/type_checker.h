@@ -1728,6 +1728,11 @@ public:
     // Each untyped `len(NAME)` operand in `e` given NAME's type in this scope, when that is a
     // concrete buffer: an `auto` global's type exists only once the checker has reached it.
     void bindScopeBufferLens(Node& e);
+    // Each name in `e` of a const integer global the parser could not fold, its initializer in
+    // its place (`LEG_COUNT` of `const size_t LEG_COUNT = len(LEGS)`, LEGS an auto global, typed
+    // only by the checker), to `depth` names deep; a name `bindings` binds is left to it.
+    void inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
+                              const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
     std::pair<bool, int64_t> foldComptimeConstant(
         const Node& expr,
         const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
@@ -1746,6 +1751,11 @@ public:
         bool lastChance,
         ISymbol declName,
         const SourceLocation& loc);
+
+    // `type` with every buffer length written as an expression (`i64<len(TABLE)>`) folded,
+    // through const, pointers and `&&`: a non-generic function's parameter and return
+    // types, which no declaration's check reaches. One that does not fold stays as it is.
+    TypeInfo::ConstPointer foldSignatureBufferSizes(TypeInfo::ConstPointer type);
 
     // NTTP value-param bindings channel: value-param index -> bound
     // integral value. Transient per generic candidate in
