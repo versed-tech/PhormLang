@@ -84,14 +84,18 @@ OperandConstraints operandConstraints(const InstrCore& instr) {
     // vector registers 0..15. A fact of the instruction on every target; the allocator counts
     // a forbid only among the registers the target has.
     if (!evexEncodable(instr)) {
-        static const PhysRegSet kEvexOnly = [] {
-            PhysRegSet s;
-            for (size_t hw = x64::NUM_XMM_REGS; hw < x64::NUM_VEC_REGS; ++hw) s.add(physVec(static_cast<int>(hw)));
-            return s;
-        }();
-        for (OperandConstraint* c : {&r.rd, &r.rs1, &r.rs2, &r.rs3}) c->forbidden |= kEvexOnly;
+        for (OperandConstraint* c : {&r.rd, &r.rs1, &r.rs2, &r.rs3}) c->forbidden |= evexOnlyVecRegs();
     }
     return r;
+}
+
+const PhysRegSet& evexOnlyVecRegs() {
+    static const PhysRegSet kEvexOnly = [] {
+        PhysRegSet s;
+        for (size_t hw = x64::NUM_XMM_REGS; hw < x64::NUM_VEC_REGS; ++hw) s.add(physVec(static_cast<int>(hw)));
+        return s;
+    }();
+    return kEvexOnly;
 }
 
 }  // namespace inphorm

@@ -4,6 +4,7 @@
 #include <inphorm/instr_format.h>    // formatInstr for renderInstr helper
 #include <inphorm/instr_table.h>
 #include <inphorm/ir_ops.h>   // MAX_OPS
+#include <inphorm/operand_constraints.h>  // evexOnlyVecRegs: MEM_COPY / MEM_ZERO's XMM scratch
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
 
@@ -1241,16 +1242,24 @@ InstrDesc callIndirectDesc() {
 // addr (both USES). The allocator picks a free reg for rd distinct from the
 // address operands -- exactly what virtual registers are for. side_effects=true
 // keeps DCE from removing it despite rd being otherwise-dead.
+// An XMM scratch is a vector register below 16: the Vec128 tier's 8- and 4-byte pieces are
+// vmovsd / vmovss, which have no EVEX form (a 24-byte copy's scratch in xmm16 was refused by
+// the encoder: the robots engine's boxBox under contraction).
 InstrDesc memCopyDesc() {
-    return makeRuntimeEmitDesc("MEM_COPY", /*side*/true, /*pure*/false, /*no_def*/false);
+    InstrDesc d = makeRuntimeEmitDesc("MEM_COPY", /*side*/true, /*pure*/false, /*no_def*/false);
+    d.rd_forbidden = inphorm::evexOnlyVecRegs();
+    return d;
 }
 
 // MEM_ZERO -- freeze-transparent aggregate zero-fill. Same VIRTUAL-scratch
 // rationale as MEM_COPY: rd = scratch temp (a DEF the allocator colors), rs1 =
 // dest addr (USE), imm = byte count, no rs2. side_effects=true keeps DCE from
-// removing it despite rd being otherwise-dead.
+// removing it despite rd being otherwise-dead. Its XMM scratch is below 16 as MEM_COPY's
+// (vxorps and the vmovsd / vmovss pieces are VEX only).
 InstrDesc memZeroDesc() {
-    return makeRuntimeEmitDesc("MEM_ZERO", /*side*/true, /*pure*/false, /*no_def*/false);
+    InstrDesc d = makeRuntimeEmitDesc("MEM_ZERO", /*side*/true, /*pure*/false, /*no_def*/false);
+    d.rd_forbidden = inphorm::evexOnlyVecRegs();
+    return d;
 }
 
 // MEM_FILL -- rs1 = dest addr, rs2 = element count, rs3 = value (all USEs), size =

@@ -636,9 +636,15 @@ JitSelfEmitResult JitSelfEmitter::emit(const Function& func,
         }
         if (r.relaxOn) r.resetRound();
         clobberAudit.beginRound();
-        for (size_t bi = 0; bi < func.blocks.size(); ++bi) {
-            if (r.reachable.find(func.blocks[bi].get()) == r.reachable.end()) continue;
-            if (!r.emitBlock(bi)) return std::move(*r.bailed);
+        // An encoder refusal names the instruction only; the function it is in is said here.
+        try {
+            for (size_t bi = 0; bi < func.blocks.size(); ++bi) {
+                if (r.reachable.find(func.blocks[bi].get()) == r.reachable.end()) continue;
+                if (!r.emitBlock(bi)) return std::move(*r.bailed);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[self-emit] ENCODE THREW in %s : %s\n", func.name.c_str(), e.what());
+            throw;
         }
         emit_pass_timer::stop("emit_encodeLoop", _emT_loop);
         r.emitFpConstPool();

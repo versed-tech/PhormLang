@@ -92,4 +92,8 @@ struct OperandConstraints {
 OperandConstraints operandConstraints(Op op);
 OperandConstraints operandConstraints(const InstrCore& instr);
 
+// The vector registers only an EVEX encoding names (16..31): forbidden to an operand whose
+// instruction, or whose pseudo's lowering, has a VEX or legacy form only.
+const PhysRegSet& evexOnlyVecRegs();
+
 }  // namespace inphorm
