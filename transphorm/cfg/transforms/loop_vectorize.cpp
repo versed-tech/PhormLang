@@ -78,6 +78,14 @@ Flag kLoopVecRangeInWindow{"loop-vectorize-range-in-window", FlagTier::Tuning, C
 // (raw 512 +18.8%), early_exit_scan -7.5% (raw -10.7%), memchr_scalar -37.6% (raw -40.0%).
 Flag kLoopVecMaskedFirstWindow{"loop-vectorize-masked-first-window", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                                "at 512 bits a counted, grouped find-first loop tests its first window at `init` itself, its loads masked to the lanes below the bound (fault-suppressed), then aligned windows from the next one up"};
+// Off: measured 2026-12-21 (beast, Zen 5, 8 alternating rounds, one binary). The sum's add chain
+// bounds the loop at either width, so lanes that only carry loaded values to an extract are
+// overhead: a vec3 array summed per field (a group of three put in element order, then twelve
+// extracts a vector) ran 3.89 / 11.14 / 459 ns widened against 2.85 / 6.32 / 361 scalar at
+// n = 8 / 24 / 1000; a plain `s += x[i]` 2.42 / 3.03 / 346.5 against 2.02 / 2.95 / 345.7. A
+// sum whose term the lanes compute (a dot product: 3.15 against 5.23 at n = 24) stays widened.
+Flag kLoopVecOrderedLoadSums{"loop-vectorize-ordered-load-sums", FlagTier::Tuning, CacheImpact::ModuleOutput, false,
+                             "widen a loop that only adds loaded floating-point values into sums kept in order (no lane arithmetic, no store); =0 leaves it the scalar loop"};
 Flag kLoopVecExitAtHit{"loop-vectorize-exit-at-hit", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                        "a find-first vector loop hands the scalar loop the iteration of the window's first hit; =0 hands it the window's first element, to walk up to the hit"};
 Flag kLoopVecWidePartIndex{"loop-vectorize-wide-part-index", FlagTier::Internal, CacheImpact::ModuleOutput, true,
@@ -1620,6 +1628,24 @@ static const Instruction* firstStoreOf(const VecPlan& p) {
     for (const Instruction* in : p.body)
         if (storesMemory(*in)) return in;
     return nullptr;
+}
+
+// Whether the loop's lanes would compute nothing: every carried value an FP sum kept in order,
+// no store, and every FP value the body makes a sum's step, a load or a copy. The lanes would
+// then only carry loaded values to the extracts that feed the scalar chain.
+static bool orderedSumsOfLoadsOnly(const Function& fn, const VecPlan& p) {
+    if (p.reductions.empty()) return false;
+    std::unordered_set<const Instruction*> steps;
+    for (const VecPlan::Reduction& r : p.reductions) {
+        if (!r.ordered) return false;
+        steps.insert(r.chain.begin(), r.chain.end());
+    }
+    for (const Instruction* in : p.body) {
+        if (storesMemory(*in)) return false;
+        if (steps.count(in) || in->rd == NO_REG || !fn.typeOf(in->rd).xmm) continue;
+        if (!isMemLoad(in->op) && !isFpRegMove(in->op) && in->op != Op::COPY) return false;
+    }
+    return true;
 }
 
 // An integer min / max kept in a register (see VecPlan::Reduction::minmax): `next` is a
@@ -5066,6 +5092,8 @@ void PlanRun::checkReductionTypes() {
         if (!same) declines.push_back("a sum of the other element type (" + renderInstr(*r.update) + ")");
         if (p.grouped) declines.push_back("a sum in a hand-unrolled body (a hand-unrolled body widens maps only)");
     }
+    if (!kLoopVecOrderedLoadSums && orderedSumsOfLoadsOnly(fn, p))
+        declines.push_back("in-order FP sums of values as loaded (the lanes compute nothing; the add chain bounds it)");
     if (!p.reductions.empty()) {
         const auto ordered = std::count_if(p.reductions.begin(), p.reductions.end(),
                                            [](const PlanReduction& r) { return r.ordered; });

@@ -1255,19 +1255,30 @@ static const char* kVecReduceSrc = R"(
 )";
 
 // The FP sums widen, in order without fp-reassociate and per lane with it, and every total is
-// kept; a prefix sum read in the loop declines either way. One check for both settings, each
-// in its own process (the default legs, and fp-reassociate-on).
-static void checkVecReduce() {
+// kept; a prefix sum read in the loop declines either way. In order, a sum of values as loaded
+// (`down`, `twice`) stays the scalar loop: its lanes would compute nothing and the add chain
+// bounds it. One check for both settings, each in its own process (the default legs, and
+// fp-reassociate-on).
+static void checkVecReduce(bool reassociate) {
     std::optional<int64_t> r;
     const std::vector<LoopVecReport> reports = tracedVecRun(kVecReduceSrc, r);
     CHECK(*r == 0);
     if (g_testOptLevel != OptLevel::O2) return;   // the SSA loop pipeline is -O2
     for (const char* fn : {"dot@", "dotf@", "down@", "twice@"}) {
-        bool widened = false;
-        for (const LoopVecReport& rep : reports)
-            if (rep.function.rfind(fn, 0) == 0 && rep.verdict != LoopVecVerdict::Decline) widened = true;
+        const bool loadsOnly = std::string(fn) == "down@" || std::string(fn) == "twice@";
+        bool widened = false, loadSumDeclined = false;
+        for (const LoopVecReport& rep : reports) {
+            if (rep.function.rfind(fn, 0) != 0) continue;
+            if (rep.verdict != LoopVecVerdict::Decline) widened = true;
+            else if (anyContains(rep.declines, "in-order FP sums of values as loaded")) loadSumDeclined = true;
+        }
         INFO("function " << fn);
-        CHECK(widened);
+        if (loadsOnly && !reassociate) {
+            CHECK(!widened);
+            CHECK(loadSumDeclined);
+        } else {
+            CHECK(widened);
+        }
     }
     bool prefixDeclined = false;
     for (const LoopVecReport& rep : reports) {
@@ -1280,13 +1291,13 @@ static void checkVecReduce() {
 }
 
 TEST_CASE("LoopVec D4: an FP sum widens in order and keeps every total", "[vec][loopvec]") {
-    checkVecReduce();
+    checkVecReduce(false);
 }
 
 TEST_CASE("LoopVec D4: fp-reassociate widens an FP sum and keeps every total (needs PHORM_FP_REASSOCIATE=1)",
           "[.fp-reassociate-on]") {
     requireLegFlag("fp-reassociate", 1, "fp-reassociate-on");
-    checkVecReduce();
+    checkVecReduce(true);
 }
 
 
@@ -5268,7 +5279,69 @@ TEST_CASE("LoopVec: descending loops widen at 512 bits", "[vec][loopvec][zmm]") 
 
 // The program (kVecOrderedSrc) is in fp_sum_sources.h.
 TEST_CASE("LoopVec: FP sums widen in order and keep every bit", "[vec][loopvec]") {
-    checkLoopVecVerdicts(kVecOrderedSrc, {"osum@", "ochain@", "orev@", "odown@", "ofsum@", "owb@", "onest@"}, {});
+    checkLoopVecVerdicts(kVecOrderedSrc, {"osum@", "ochain@", "orev@", "odown@", "ofsum@", "owb@", "onest@"},
+                         {{"oload@", "in-order FP sums of values as loaded"}});
+}
+
+// Kept in order, a sum's add chain bounds the loop at either width, so lanes that only carry
+// loaded values to the extracts are overhead: a struct array summed per field (a group of three
+// put in element order first) ran 1.3x to 1.8x the scalar loop's time widened. `fields` and
+// `plain` stay scalar; `weighted` computes its terms in the lanes and widens. Every total is
+// checked against a reference that adds through a call.
+static const char* const kVecOrderedLoadSumSrc = R"(
+    import std;
+    struct P3 { double x; double y; double z; }
+    #noinline function fields(P3* p, int n, P3* o) -> void {
+        double sx = 0.0; double sy = 0.0; double sz = 0.0;
+        for 0..n : i { sx = sx + p[i].x; sy = sy + p[i].y; sz = sz + p[i].z; }
+        o.x = sx; o.y = sy; o.z = sz;
+    }
+    #noinline function plain(double* a, int n) -> double {
+        double s = 0.0;
+        for 0..n : i { s = s + a[i]; }
+        return s;
+    }
+    #noinline function weighted(P3* p, double w, int n) -> double {
+        double s = 0.0;
+        for 0..n : i { s = s + (p[i].x * w + p[i].y * p[i].z); }
+        return s;
+    }
+    #noinline function add(double x, double y) -> double { return x + y; }
+    #noinline function wterm(double x, double y, double z) -> double { return x * 2.0 + y * z; }
+    function main() -> int {
+        P3* p = alloc(24 * 64);
+        P3* q = alloc(24 * 64);   // small integers: weighted's products and sums are exact
+        double* a = alloc(8 * 64);
+        for 0..64 : i {
+            int v = (int(i) * 7919) % 401 - 200;
+            p[i].x = double(v) * (i % 5 == 0 ? 1.0e15 : 0.3);
+            p[i].y = double(v) * (i % 3 == 0 ? 0.7 : 1.0e14);
+            p[i].z = double(v) * 0.11;
+            a[i] = p[i].y;
+            q[i].x = double(v); q[i].y = double(v + 1); q[i].z = 3.0;
+        }
+        int bad = 0;
+        for 0..41 : n {
+            double ex = 0.0; double ey = 0.0; double ez = 0.0; double ew = 0.0;
+            for 0..n : i {
+                ex = add(ex, p[i].x); ey = add(ey, p[i].y); ez = add(ez, p[i].z);
+                ew = add(ew, wterm(q[i].x, q[i].y, q[i].z));
+            }
+            P3 o;
+            fields(p, int(n), &o);
+            if (o.x != ex || o.y != ey || o.z != ez) { bad += 1; }
+            if (plain(a, int(n)) != ey) { bad += 1; }
+            if (weighted(q, 2.0, int(n)) != ew) { bad += 1; }
+        }
+        free(p); free(q); free(a);
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: in-order FP sums of values as loaded stay the scalar loop", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecOrderedLoadSumSrc, {"weighted@"},
+                         {{"fields@", "in-order FP sums of values as loaded"},
+                          {"plain@", "in-order FP sums of values as loaded"}});
 }
 
 // Gathers: `a[idx[i]]` over i32 lanes is one VPGATHERDD a vector (Ssa::LowerVecGather

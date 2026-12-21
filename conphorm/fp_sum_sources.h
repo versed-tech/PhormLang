@@ -10,31 +10,38 @@
 // of steps (`s + a - b`), the sum on the right, a descending loop (lane 0 its window's last
 // iteration), f32, a sum written back every iteration, and nested_fp's loop: no stream, its
 // lanes `double(k)`, made innermost by full unrolling (the late vectorizer).
+// Each stream term is scaled (by 2, an exact product, so a contracted and a plain step agree):
+// the lanes compute something. `oload` adds its values as loaded, which stays the scalar loop.
 inline constexpr const char* kVecOrderedSrc = R"(
     import std;
-    #noinline function osum(double* a, int n) -> double {
+    #noinline function osum(double* a, double c, int n) -> double {
         double s = 0.25;
-        for 0..n : i { s = s + a[i]; }
+        for 0..n : i { s = s + a[i] * c; }
         return s;
     }
-    #noinline function ochain(double* a, double* b, int n) -> double {
+    #noinline function ochain(double* a, double* b, double c, int n) -> double {
         double s = 0.0;
-        for 0..n : i { s = s + a[i] - b[i]; }
+        for 0..n : i { s = s + a[i] * c - b[i]; }
         return s;
     }
-    #noinline function orev(double* a, int n) -> double {
+    #noinline function orev(double* a, double c, int n) -> double {
         double s = 1.0;
-        for 0..n : i { s = a[i] + s; }
+        for 0..n : i { s = a[i] * c + s; }
         return s;
     }
-    #noinline function odown(double* a, int n) -> double {
+    #noinline function odown(double* a, double c, int n) -> double {
         double s = 0.0;
         int k = n;
-        while (k > 0) { s = s + a[k - 1]; --k; }
+        while (k > 0) { s = s + a[k - 1] * c; --k; }
         return s;
     }
-    #noinline function ofsum(float* a, int n) -> float {
+    #noinline function ofsum(float* a, float c, int n) -> float {
         float s = float(0.5);
+        for 0..n : i { s = s + a[i] * c; }
+        return s;
+    }
+    #noinline function oload(double* a, int n) -> double {
+        double s = 0.25;
         for 0..n : i { s = s + a[i]; }
         return s;
     }
@@ -71,19 +78,22 @@ inline constexpr const char* kVecOrderedSrc = R"(
         for 0..41 : n {
             double e = 0.25;
             for 0..n : i { e = add(e, a[i]); }
-            if (osum(a, int(n)) != e) { bad += 1; }
+            if (oload(a, int(n)) != e) { bad += 1; }
+            e = 0.25;
+            for 0..n : i { e = add(e, a[i] * 2.0); }
+            if (osum(a, 2.0, int(n)) != e) { bad += 1; }
             e = 0.0;
-            for 0..n : i { e = sub(add(e, a[i]), b[i]); }
-            if (ochain(a, b, int(n)) != e) { bad += 1; }
+            for 0..n : i { e = sub(add(e, a[i] * 2.0), b[i]); }
+            if (ochain(a, b, 2.0, int(n)) != e) { bad += 1; }
             e = 1.0;
-            for 0..n : i { e = add(a[i], e); }
-            if (orev(a, int(n)) != e) { bad += 1; }
+            for 0..n : i { e = add(a[i] * 2.0, e); }
+            if (orev(a, 2.0, int(n)) != e) { bad += 1; }
             e = 0.0;
-            for 0..n : i { e = add(e, a[n - 1 - i]); }
-            if (odown(a, int(n)) != e) { bad += 1; }
+            for 0..n : i { e = add(e, a[n - 1 - i] * 2.0); }
+            if (odown(a, 2.0, int(n)) != e) { bad += 1; }
             float g = float(0.5);
-            for 0..n : i { g = addf(g, f[i]); }
-            if (ofsum(f, int(n)) != g) { bad += 1; }
+            for 0..n : i { g = addf(g, f[i] * float(2.0)); }
+            if (ofsum(f, float(2.0), int(n)) != g) { bad += 1; }
             e = 0.0;
             for 0..n : i { e = add(e, a[i]); }
             owb(a, o, int(n));
