@@ -447,13 +447,10 @@ function relax_position_cases() -> int {
 
 // ---- actors at once, on their own buffers ---------------------------------------------
 
-// Returns once none of the n actors is alive.
+// Returns once none of the n actors is alive: blocked, not spinning, so the actors have every core
+// (a spin held one, and a team of 8 on 8 cores lost time slices to it).
 function<A> await_all(A* live, int n) -> void {
-    bool running = true;
-    while (running) {
-        running = false;
-        for 0..n : a { if (alive(live[a])) { running = true; } }
-    }
+    for 0..n : a { wait_for_actor(live[a], -1); }
 }
 
 const int ACTORS = 8;
