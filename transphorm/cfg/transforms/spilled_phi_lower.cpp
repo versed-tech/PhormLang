@@ -14,6 +14,7 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgEdgeInsertPoint, replaceVRegUse
 #include <transphorm/cfg/transforms/live_range_split.h>   // insertOnSplitEdges
 #include <transphorm/cfg/transforms/prune_dead_phis.h>
+#include <transphorm/cfg/transforms/remat.h>   // isRematRootInstr
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <algorithm>
@@ -148,7 +149,7 @@ struct PhiLowerRun {
                                                 int32_t S);
     void planSinks();
     void groupEdgeActions();
-    static size_t storesAheadOfTailReloads(const InstrVec& block, size_t at, const InstrVec& seq);
+    size_t storesAheadOfConnectCode(const InstrVec& block, size_t at, const InstrVec& seq);
     void applyEdgeActions();
     void applySinks();
     void patchKeptPhis();
@@ -178,8 +179,8 @@ bool SpilledPhiLower::run(CFG& cfg, AnalysisManager& am) {
     { CFG_PASS_TIME("PhiLower::Group"); r.groupEdgeActions(); }
     {
         CFG_PASS_TIME("PhiLower::Apply");
-        r.applyEdgeActions();
         r.applySinks();
+        r.applyEdgeActions();
         r.patchKeptPhis();
     }
     { CFG_PASS_TIME("PhiLower::Rewrite"); r.rewriteUses(); }
@@ -839,8 +840,10 @@ std::pair<BasicBlock*, size_t> PhiLowerRun::findSinkSite(CFGBlock* pred, CFGBloc
 
 // Per-pred sunk stores: (afterIdx, instr). Computed on the
 // pre-mutation IR; applied (4b) high->low so earlier indices stay
-// valid, and only AFTER 4a (which inserts at the edge branch >=
-// every def index, so def indices remain valid for 4b). The rest stay
+// valid, and BEFORE 4a: the edge sequences go ahead of the spiller's
+// connect code, which defines registers, so after them a def index
+// could have moved. 4a finds its own place on the IR it inserts into,
+// and splitting an edge moves no instruction of a block. The rest stay
 // edge actions.
 void PhiLowerRun::planSinks() {
     for (auto& a : actions) {
@@ -890,22 +893,32 @@ void PhiLowerRun::groupEdgeActions() {
 }
 
 // Where a STORE-ONLY edge sequence goes in `block`, given the edge's insertion point `at`:
-// ahead of the run of RELOADs that ends there (the spiller's connect code for the same
-// edge). A store ends its source's register range and a reload starts one, so placing the
-// stores after the reloads holds both sets live at once -- a loop preheader reloading five
-// live-ins under three slot-routed phi arguments peaked at 18 GPRs where the spiller had
-// budgeted 15, and colouring failed SATURATED. A reload is stepped over only when it reads
-// no slot the sequence writes and defines no register the sequence stores.
-size_t PhiLowerRun::storesAheadOfTailReloads(const InstrVec& block, size_t at, const InstrVec& seq) {
+// ahead of the run of the spiller's connect code for the same edge that ends there. A store
+// ends its source's register range and the connect code starts others, so placing the
+// stores after it holds both sets live at once -- a loop preheader reloading five live-ins
+// under three slot-routed phi arguments peaked at 18 GPRs where the spiller had budgeted 15,
+// and colouring failed SATURATED. The spiller budgets the edge as if every phi took its
+// input first. Its connect code is reloads, rematerialized constants and addresses
+// (isRematRootInstr: no register or changeable memory read) and register copies: a back
+// edge reloading five values and rematerializing a frame address copied into a register
+// phi, under eight slot-routed phi arguments, held 16 GPRs. An instruction is stepped over
+// only when it reads no slot the sequence writes and defines no register the sequence
+// stores.
+size_t PhiLowerRun::storesAheadOfConnectCode(const InstrVec& block, size_t at, const InstrVec& seq) {
     for (const auto& in : seq)
         if (in.op != OpRegistry::SPILL) return at;
+    std::vector<int32_t> rd;
     size_t p = at;
     while (p > 0) {
         const Instruction& r = block[p - 1];
-        if (r.op != OpRegistry::RELOAD) break;
+        const bool connect = r.op == OpRegistry::RELOAD || isRematRootInstr(r) ||
+                             InstrAccess::moveSource(r) != NO_REG;
+        if (!connect) break;
+        slotsRead(r, rd);
         bool independent = true;
         for (const auto& s : seq)
-            if (s.spillSlot() == r.spillSlot() || s.rs1 == r.rd) independent = false;
+            if (std::find(rd.begin(), rd.end(), s.spillSlot()) != rd.end() || s.rs1 == r.rd)
+                independent = false;
         if (!independent) break;
         --p;
     }
@@ -942,7 +955,7 @@ void PhiLowerRun::applyEdgeActions() {
                 splits.push_back(EdgeInsertion{ pred, succ, std::move(seq) });
             } else {
                 auto& pInstrs = pred->irBlock->instructions;
-                size_t at = storesAheadOfTailReloads(
+                size_t at = storesAheadOfConnectCode(
                     pInstrs, cfgEdgeInsertPoint(*pred->irBlock, succ->irBlock), seq);
                 pInstrs.insert(pInstrs.begin() + at,
                                seq.begin(), seq.end());
