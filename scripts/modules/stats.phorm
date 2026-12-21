@@ -10,9 +10,9 @@
 //
 // Of a data matrix: its column means, and its columns' sample covariance and correlation
 // matrices. A data matrix is a `matrix` with an observation a row and a variable a column,
-// as on a worksheet. The covariance is (X - mean)^T (X - mean) / (rows - 1), the product
-// through the core's gemm (matrix.multiply); its two triangles are made equal afterwards, so
-// a consumer reading either one (dsyev reads one) sees the same matrix.
+// as on a worksheet. The covariance is (X - mean)^T (X - mean) / (rows - 1), one triangle of
+// the product through the core's syrk (half a gemm's arithmetic) and the other copied from it,
+// so a consumer reading either one (dsyev reads one) sees the same matrix.
 import string;
 import array;
 import span;
@@ -137,18 +137,16 @@ export function centred(const matrix x) -> matrix {
 // The sample covariance of the columns, divided by rows - 1.
 export function covariance(const matrix x) -> Result<string, matrix> {
     if (rows(x) < 2) { return Result<string, matrix>::error("a covariance needs two observations"); }
+    const i64 n = cols(x);
+    matrix c = matrix_base<double>(n, n);
+    if (n == 0) { return Result<string, matrix>::ok(c); }
     matrix d = centred(x);
-    Result<SolveError, matrix> p = multiply(d, Transpose::Trans, d, Transpose::NoTrans);
-    if (p.tag == Result<SolveError, matrix>::error) { return Result<string, matrix>::error(to_string(p.error)); }
-    matrix c = p.ok;
-    const i64 n = cols(c);
-    const double scale = 1.0 / double(rows(x) - 1);
-    for 0..n : i {
-        for i..n : j {
-            const double v = *at(c, i, j) * scale;
-            *at(c, i, j) = v;
-            *at(c, j, i) = v;
-        }
+    const BlasResult r = dsyrk(Layout::RowMajor, Uplo::Upper, Transpose::Trans, n, rows(x), 1.0 / double(rows(x) - 1),
+                               data(d), ld(d), 0.0, data(c), n);
+    if (r.tag == BlasResult::error) { return Result<string, matrix>::error(to_string(r.error)); }
+    double* p = data(c);
+    for 1..n : i {
+        for 0..i : j { p[i * n + j] = p[j * n + i]; }
     }
     return Result<string, matrix>::ok(c);
 }
