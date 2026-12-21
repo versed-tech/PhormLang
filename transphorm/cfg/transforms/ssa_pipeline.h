@@ -35,6 +35,7 @@
 //   - Coalescing decisions (when the pass runs) are recorded but not
 //     applied to IR; see `coalesce.h` / `reg_rewrite.h`.
 
+#include <inphorm/color_set.h>
 #include <inphorm/phys_reg_set.h>
 
 #include <transphorm/ir_instruction.h>   // VRegToU32, VRegToColors, VRegSet
@@ -92,6 +93,15 @@ void computeLiveAcrossCall(CFG& cfg, AnalysisManager& am,
 void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
                                    std::unordered_map<VReg, PhysRegSet>& clobberOf,
                                    bool hardSitesOnly, VRegSet* crossesCall);
+
+// Does forbidding a call crosser the colours its crossed sites write (`lost`) leave it one it
+// may hold, among `all`, beside those it is already forbidden (`forbidden`)? A value it leaves
+// none is no better off relaxed than under the ABI set: it keeps the ABI treatment (steered to
+// callee-saved, saved around the calls), in the colourer (refineAcrossCallConstraints) and in
+// BeladySpill's crossing fit alike. capsuleBox at v4: values held below 16 (D7) crossing a call
+// writing XMM0-15 were relaxed into a forbid of all 32, reloaded at every use (2026-12-20).
+bool refinementLeavesSeat(ColorSet lost, ColorSet forbidden, ColorSet all);
+
 struct Function;
 // The registers of `file` one instruction clobbers, as computeAcrossCallClobberMasks reads each
 // site; empty for none. GPRs: a partial clobber's implicit defs. Vectors: none but a site

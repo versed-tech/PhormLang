@@ -548,7 +548,9 @@ static uint32_t calleeSeatsOf(CFG& cfg, AnalysisManager& am, const Function* fn,
 // the caller-saved set (computeAcrossCallClobberMasks with hardSitesOnly), as colours within
 // `all`, added to `crossLost`. A value crossing a whole-set site is only steered to
 // callee-saved (the colourer may still seat it in a volatile and spill around the call), so it
-// takes nothing here; one crossing only narrower sites is FORBIDDEN their registers.
+// takes nothing here; one crossing only narrower sites is FORBIDDEN their registers. Unless,
+// with the colours `crossLost` already holds for it, they leave it none: the colourer keeps
+// such a value must-callee as under the ABI set (refinementLeavesSeat), and so does this.
 static void addCrossingClobberColours(CFG& cfg, AnalysisManager& am, const Function* fn, RegCls file,
                                       ColorSet all, std::unordered_map<VReg, ColorSet>& crossLost) {
     std::unordered_map<VReg, PhysRegSet> hardClobber;
@@ -556,6 +558,13 @@ static void addCrossingClobberColours(CFG& cfg, AnalysisManager& am, const Funct
     const bool useRspColours = fn && fn->useRspAddressing;
     for (const auto& [vr, m] : hardClobber) {
         const ColorSet lost = (file == RegCls::Gpr ? x64::gprColorsOf(m, useRspColours) : x64::vecColorsOf(m)) & all;
+        const auto prior = crossLost.find(vr);
+        if (!refinementLeavesSeat(lost, prior == crossLost.end() ? ColorSet{} : prior->second, all)) {
+            CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit %s v%u kept must-callee: phys=0x%08x leaves no colour\n",
+                            fn ? fn->name.c_str() : "?", file == RegCls::Gpr ? "gpr" : "vec", vr.num(),
+                            m.fileMask(file));
+            continue;
+        }
         if (!lost.empty()) crossLost[vr] |= lost;
         CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit %s v%u loses phys=0x%08x colours=0x%08x\n",
                         fn ? fn->name.c_str() : "?", file == RegCls::Gpr ? "gpr" : "vec", vr.num(),
@@ -3409,10 +3418,10 @@ std::optional<bool> BeladyRun::setUp() {
         // And the registers a narrower call takes from a vector value crossing it, which the
         // colourer forbids it once the callee's mask relaxes it (refineAcrossCallConstraints):
         // the GPR crossing-fit rule for the vector file, under the same switch.
-        std::unordered_map<VReg, ColorSet> vecCrossing;
+        // Into crossLost itself, which holds each value's forbids above: they decide whether the
+        // crossed sites leave it a colour at all.
         if (kSpillCrossingFit.asBool())
-            addCrossingClobberColours(cfg, am, fn, RegCls::Vec, allXmmColours, vecCrossing);
-        for (const auto& [v, lost] : vecCrossing) crossLost[v] |= lost;
+            addCrossingClobberColours(cfg, am, fn, RegCls::Vec, allXmmColours, crossLost);
         for (const auto& [v, lost] : crossLost)
             if (InstrAccess::isXmmVirtual(v, fn))
                 xmmMinSeats = std::min(xmmMinSeats, static_cast<uint32_t>((allXmmColours - lost).count()));

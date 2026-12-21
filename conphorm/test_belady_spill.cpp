@@ -28,6 +28,7 @@
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>            // kIpaClobber
 #include <transphorm/phorm_runtime.h>
+#include <transphorm/target_isa.h>             // targetIsa().level: the 32-register vector file
 
 #include <transphorm/cfg/analyses/next_use_distance.h>
 #include <transphorm/cfg/analyses/ssa_liveness.h>
@@ -44,7 +45,9 @@
 #include <conphorm/tools.h>
 
 #include <algorithm>
+#include <regex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 
@@ -1481,6 +1484,67 @@ TEST_CASE("BeladySpill: doubles across a call whose callee writes no xmm stay in
     INFO("held:\n" << fn);
     REQUIRE(!fn.empty());
     CHECK(frameDoubleMoves(fn) == 0);
+}
+
+// At v4 a double that legacy-SSE operations hold below 16 (D7) has sixteen seats, and a call
+// writing XMM0-15 takes them all, though it leaves XMM16-31. The refinement once relaxed such a
+// value into a forbid of every colour it may hold: with no seat it went to memory at every def
+// and use, even between the calls (capsuleBox: 808 stack operands against 429 without
+// ipa-clobber, +0.27 us/step on s4_mj18). It keeps the ABI treatment instead, so a double is
+// reloaded from a slot only after a call has intervened since it was stored there.
+TEST_CASE("BeladySpill: a double the call leaves no colour it may hold is not relaxed",
+          "[belady][spill][regalloc][exec][regression]") {
+    const std::string src = R"(
+        #noinline function wipe(const int k) -> int {
+            int r = k * 3 + 1;
+            #asm clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15) {
+            }
+            return r;
+        }
+        #noinline function held(const double a, const double b, const double c, const int n) -> double {
+            const double x0 = a - b;
+            const double x1 = b - c;
+            const double x2 = c - a;
+            const double x3 = a * b - c;
+            double acc = 0.0;
+            for 0..n : k {
+                acc += x0 * k + x1;
+                acc += wipe(k);
+                acc += x2 * k - x3;
+            }
+            return acc;
+        }
+        function main() -> int {
+            int bad = 0;
+            if (held(1.0, 2.0, 4.0, 5) != 55.0) { bad += 1; }
+            if (held(0.5, -1.0, 2.0, 7) != 129.5) { bad += 1; }
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (!testUsesSsaRegalloc() || !kIpaClobber.asBool() || targetIsa().level < 4) return;
+
+    const std::string fn = functionAsm(dump, "held@");
+    INFO("held:\n" << fn);
+    REQUIRE(!fn.empty());
+    // A store's slot, `movsd [rsp + N], xmmK`, and a reload's, `movsd xmmK, [rsp + N]`.
+    const std::regex store(R"(v?movsd\s+(?:qword\s+)?\[rsp \+ (\d+)\], xmm\d+)");
+    const std::regex load(R"(v?movsd\s+xmm\d+, (?:qword\s+)?\[rsp \+ (\d+)\])");
+    std::set<std::string> storedSinceCall;
+    int early = 0;
+    std::istringstream lines(fn);
+    for (std::string line; std::getline(lines, line);) {
+        std::smatch m;
+        if (line.find("call ") != std::string::npos) {
+            storedSinceCall.clear();
+        } else if (std::regex_search(line, m, store)) {
+            storedSinceCall.insert(m[1].str());
+        } else if (std::regex_search(line, m, load) && storedSinceCall.count(m[1].str())) {
+            ++early;
+            UNSCOPED_INFO("reloaded with no call since its store: " << line);
+        }
+    }
+    CHECK(early == 0);
 }
 
 // No mask register survives a call in either ABI, so a mask held across one keeps no seat

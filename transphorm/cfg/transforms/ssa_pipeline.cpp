@@ -1180,6 +1180,10 @@ void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
     }
 }
 
+bool refinementLeavesSeat(ColorSet lost, ColorSet forbidden, ColorSet all) {
+    return !(all - (forbidden | lost)).empty();
+}
+
 // Colourer-side half: turn the per-vreg masks into a narrower constraint. A value whose
 // crossed calls clobber strictly less than the full caller-saved set is dropped from
 // `mustBeCalleeSaved` and given a forbid of only those colours, so it may sit in a volatile
@@ -1209,7 +1213,9 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls fi
                     static_cast<unsigned>(vr.num()), regSetText(clobbers).c_str(), what);
     };
 
-    size_t nRelaxed = 0, nFullMask = 0, nNotInLac = 0;
+    const ColorSet all = ColorSet::below(file == RegCls::Gpr ? allocatableGprCount(useRsp) : allocatableXmmCount());
+    size_t nRelaxed = 0, nFullMask = 0, nNotInLac = 0, nSeatless = 0;
+    VRegSet keptSeatless;
     for (const auto& [vr, clobbers] : clobberOf) {
         if ((clobbers & abi) == abi) {   // no better than baseline
             ++nFullMask;
@@ -1221,12 +1227,18 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls fi
             outcome(vr, clobbers, "not must-callee to begin with");
             continue;
         }
-        ++nRelaxed;
         // Registers -> colours, through x64::gprColorsOf / vecColorsOf, which the across-call
         // verifier shares so the side that BUILDS this forbid and the side that CHECKS it cannot
         // disagree about the units (they did: the verifier was indexing the physreg mask by
         // a colour, which names a different register).
         const ColorSet lost = file == RegCls::Gpr ? x64::gprColorsOf(clobbers, useRsp) : x64::vecColorsOf(clobbers);
+        if (!refinementLeavesSeat(lost, colorsOf(forbidden, vr), all)) {   // no better than baseline either
+            ++nSeatless;
+            keptSeatless.insert(vr);
+            outcome(vr, clobbers, "kept must-callee (with its other forbids, the crossed sites leave it no colour)");
+            continue;
+        }
+        ++nRelaxed;
         const ColorSet onlyHere = lost - colorsOf(forbidden, vr);
         addColorsGrowing(relaxedLost, vr, onlyHere);
         addColorsGrowing(forbidden, vr, lost);
@@ -1248,11 +1260,15 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls fi
                              !needsCall || crossesCall.count(vr) ? FORBID_ACROSS_CALL : FORBID_ACROSS_CLOBBER);
         lac.erase(vr);
     }
-    compileTrace("[refine] fn='%s' file=%s candidates=%zu relaxed=%zu fullmask=%zu notInLac=%zu lacSize=%zu",
-                 fn->name.c_str(), regFileName(file), clobberOf.size(), nRelaxed, nFullMask, nNotInLac, lac.size());
+    compileTrace("[refine] fn='%s' file=%s candidates=%zu relaxed=%zu fullmask=%zu seatless=%zu notInLac=%zu "
+                 "lacSize=%zu",
+                 fn->name.c_str(), regFileName(file), clobberOf.size(), nRelaxed, nFullMask, nSeatless, nNotInLac,
+                 lac.size());
     if (traceName)
-        fprintf(stderr, "[REFINE] %s file=%s candidates=%zu relaxed=%zu kept-must-callee=%zu not-must-callee=%zu\n",
-                traceName, regFileName(file), clobberOf.size(), nRelaxed, nFullMask, nNotInLac);
+        fprintf(stderr, "[REFINE] %s file=%s candidates=%zu relaxed=%zu kept-must-callee=%zu (seatless %zu) "
+                "not-must-callee=%zu\n",
+                traceName, regFileName(file), clobberOf.size(), nRelaxed, nFullMask + nSeatless, nSeatless,
+                nNotInLac);
 
     // Per-value record of WHICH registers each call-crossing value must avoid. Without this
     // nothing in the build identifies the across-call set once the refinement drops it from
@@ -1263,7 +1279,7 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls fi
         for (const auto& [vr, clobbers] : clobberOf) {
             fprintf(stderr, "[ACROSSCALL] %s file=%s v%d clobber=0x%08x relaxed=%d\n",
                     fn->name.c_str(), regFileName(file), (int)vr.num(), clobbers.fileMask(file),
-                    ((clobbers & abi) == abi) ? 0 : 1);
+                    keptSeatless.count(vr) || (clobbers & abi) == abi ? 0 : 1);
         }
     }
 }
