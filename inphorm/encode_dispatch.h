@@ -72,8 +72,14 @@ bool needsEvex(const EncoderInstruction& instr);
 // the width, never a default), and the row has that length (not Evex::kNo128 / kNo256). A
 // pseudo-op (EncKind::NONE) answers what its lowering can encode: false for the VEX-only ones
 // (pseudoLowersToVexOnly), true for the rest (a COPY lowers to an EVEX-capable move, a packed
-// FMA pseudo to a packed FMA). Reads the op, size and flags only.
+// FMA pseudo to a packed FMA). A fixed-128 cell (a scalar, a GPR <-> xmm move) has its one
+// length at any size up to 16. Reads the op, size and flags only.
 bool evexEncodable(const InstrCore& instr);
+
+// Whether `instr`'s vector operands may be registers 16..31: it is a register copy (isFpRegMove,
+// which transphorm's YmmFinalize makes a VMOVAPS / VMOVAPD there), it is evexEncodable, or its
+// VEX twin (vexTwinOf) is at the width the rewrite gives it (its own, else 16).
+bool reachesHighVecRegs(const InstrCore& instr);
 
 // The one-byte displacement `row` encodes for `instr`'s `disp`: the displacement itself,
 // or for an EVEX row disp / N (its disp8*N compression: Evex::kN128Mask / kNScales at the

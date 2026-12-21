@@ -1208,10 +1208,10 @@ TEST_CASE("Peephole: a compare that repeats an earlier one is dropped", "[cfg][p
 // one shared zero, a 16-byte xorps, which may live in 16..31 on AVX-512 and does once the
 // doubles fill 0..15; its copies into the scalars are register copies, which take any bank.
 // Copy propagation then renamed a scalar movsd's source through that copy to xmm16, and a
-// scalar SSE/VEX op has no EVEX form: "MOVSD_RR has no EVEX form" at -O2. A rename is now
-// kept only when the instruction still encodes. Without AVX-512 there is no upper bank, and
-// the test only runs.
-TEST_CASE("Peephole: XMM copy propagation never renames a scalar op into 16..31",
+// scalar SSE/VEX op then had no EVEX form: "MOVSD_RR has no EVEX form" at -O2. A rename is kept
+// only when the instruction still encodes, as it is or as YmmFinalize's VEX twin
+// (encodableWithItsRegisters). Without AVX-512 there is no upper bank, and the test only runs.
+TEST_CASE("Peephole: XMM copy propagation renames into 16..31 only an op that reaches them",
           "[cfg][peephole][evex][exec][regression]") {
     const char* src = R"phorm(
         import math;
@@ -1322,10 +1322,12 @@ TEST_CASE("Peephole: XMM copy propagation never renames a scalar op into 16..31"
 // robots' p6dCompareS2, reduced cut by cut. `band` merges the two double parameters through a
 // PHI, which is each parameter's only use. The low-bank forbid read a value's uses through
 // getXmmUses, which lists no PHI input, so on AVX-512 the parameter took xmm16, and the
-// to_precision calls it is live across were bracketed by an 8-byte spill: a VEX-only MOVSD,
-// "MOVSD_MR has no EVEX form" at -O2. #noinline keeps the parameters parameters (inlined into
-// main, they are constants). Without AVX-512 there is no upper bank, and the test only runs.
-TEST_CASE("Colouring: a scalar used only as a PHI input stays in xmm0..15",
+// to_precision calls it is live across were bracketed by an 8-byte spill: then a VEX-only MOVSD,
+// "MOVSD_MR has no EVEX form" at -O2. A scalar may take 16..31 since VMOVSD has its EVEX form
+// (avx512.md P8); the PHI inputs still answer to the low-bank rule, and the spill must encode.
+// #noinline keeps the parameters parameters (inlined into main, they are constants). Without
+// AVX-512 there is no upper bank, and the test only runs.
+TEST_CASE("Colouring: a scalar used only as a PHI input is spilled around calls in any bank",
           "[cfg][regalloc][evex][exec][regression]") {
     const char* src = R"phorm(
         import string;

@@ -94,11 +94,11 @@ static SpillReloadCount countSpillReloads(const CFG& cfg) {
     return c;
 }
 
-// A scalar double whose only use is a call argument holds a register
-// below 16, as the colourer and this spiller read it. At allocation a call's xmmArgMask is
-// still 0 (RegRewrite and CC lowering set it), so the argument is read by its own class. Under
-// SysV, where an argument is passed in its register with no marshal copy, string.to_precision's
-// double parameter took xmm16 and its spill around the calls was a MOVSD with no EVEX form.
+// A call's vector arguments are read by their own class before its xmmArgMask is set (RegRewrite
+// and CC lowering set it after colouring). A call is a pseudo: it names no vector register, so a
+// scalar argument may take 16..31 like any other scalar. Before the scalar moves had EVEX forms,
+// string.to_precision's double parameter took xmm16 under SysV and its spill around the calls was
+// a MOVSD with no EVEX form, so the argument was held below 16; it now spills as an EVEX VMOVSD.
 TEST_CASE("vecValuesBelow16: a call's scalar argument counts before its xmmArgMask is set",
           "[ssa][belady][evex]") {
     Runtime rt;
@@ -112,9 +112,49 @@ TEST_CASE("vecValuesBelow16: a call's scalar argument counts before its xmmArgMa
     call.xmmArgMask = 0;
     VRegList below16;
     InstrAccess::vecValuesBelow16(call, *fn, below16);
-    CHECK(std::find(below16.begin(), below16.end(), x) != below16.end());
+    CHECK(std::find(below16.begin(), below16.end(), x) == below16.end());      // a scalar reaches 16..31
     CHECK(std::find(below16.begin(), below16.end(), g) == below16.end());      // a GPR
     CHECK(std::find(below16.begin(), below16.end(), wide) == below16.end());   // a ymm may use 16..31
+}
+
+// A scalar is held below 16 only by an op that cannot name 16..31 as it is or as the VEX twin
+// YmmFinalize gives it (avx512.md P8): the scalar arithmetic, loads, stores and copies reach
+// them (fixed-128 EVEX cells; a copy becomes a VMOVAPS); VCMPSD (EVEX's writes a mask register)
+// and VROUNDSD (EVEX's op is VRNDSCALESD) do not. A fact on every target.
+TEST_CASE("vecOperandBelow16: a scalar reaches 16..31 except at an op with no EVEX form",
+          "[ssa][belady][evex]") {
+    Runtime rt;
+    auto fn = intFunction(rt, "scalar_ops", {});
+    const VReg a = fn->mintXmm(8);
+    const VReg b = fn->mintXmm(8);
+    const VReg d = fn->mintXmm(8);
+    auto below = [&](Op op) {
+        Instruction in{op};
+        in.rd = d;
+        in.rs1 = a;
+        in.rs2 = b;
+        in.size = 8;
+        return InstrAccess::vecOperandBelow16(in, a, *fn);
+    };
+    CHECK_FALSE(below(Op::ADDSD_RR));        // legacy: its twin VADDSD has the cell
+    CHECK_FALSE(below(Op::DIVSD_RR));
+    CHECK_FALSE(below(Op::VMULSD_RRR));
+    CHECK_FALSE(below(Op::SQRTSD_RR));
+    CHECK_FALSE(below(Op::CVTSD2SS_RR));
+    CHECK_FALSE(below(Op::UCOMISD_RR));
+    CHECK_FALSE(below(Op::MOVSD_RR));        // a copy
+    CHECK(below(Op::VCMPSD_RRRI));
+    CHECK(below(Op::ROUNDSD_RRI));
+    CHECK(below(Op::VROUNDSD_RRRI));
+
+    Instruction load{Op::MOVSD_RM};          // a reload, VMOVSD's EVEX form
+    load.rd = a;
+    load.size = 8;
+    CHECK_FALSE(InstrAccess::vecOperandBelow16(load, a, *fn));
+    Instruction store{Op::MOVSD_MR};         // a spill
+    store.rs1 = a;
+    store.size = 8;
+    CHECK_FALSE(InstrAccess::vecOperandBelow16(store, a, *fn));
 }
 
 // ============================================================================

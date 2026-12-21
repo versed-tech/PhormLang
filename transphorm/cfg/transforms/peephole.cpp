@@ -1593,10 +1593,12 @@ static void xmmCopyPropPass(PeepholeRun& pr, CFGBlock* block) {
             // The bound MUST come from the ABI tables: Win64's XMM0..XMM5
             // excludes XMM6 and XMM7, plain FP parameter registers on SysV,
             // and a move marshalling an argument into either would have no
-            // recorded use and be deleted as dead.
+            // recorded use and be deleted as dead. The caller-saved set
+            // includes 16..31: the allocator keeps a value there across a
+            // call whose callee's published mask leaves it alone, and the
+            // call's table clobbers below would otherwise delete its copy.
             if (isCallSite(self.op)) {
-                for (size_t k = 0; k < x64::NUM_XMM_CALLER_SAVED; ++k)
-                    xDefState[x64::XMM_CALLER_SAVED[k]].hasGenuineUse = true;
+                x64::kCallerSavedRegs.onlyFile(RegCls::Vec).forEach(xMarkRead);
                 for (size_t k = 0; k < x64::NUM_XMM_PARAM_REGS; ++k)
                     xDefState[x64::XMM_PARAM_REG[k]].hasGenuineUse = true;
             }

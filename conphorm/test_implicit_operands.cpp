@@ -313,12 +313,13 @@ TEST_CASE("operandConstraints: no EVEX form at the width holds operands below 16
     CHECK(!heldLow(core(Op::VADDPD_RR, 32)));
     CHECK(!heldLow(core(Op::VADDPD_RR, 64)));
     CHECK(heldLow(core(Op::VBLENDVPS_RR, 32)));        // VEX only (the mask in Is4)
-    CHECK(heldLow(core(Op::ADDSD_RR, 8)));             // legacy SSE
+    CHECK(!heldLow(core(Op::ADDSD_RR, 8)));            // legacy SSE: its VEX twin's EVEX form reaches 16..31
+    CHECK(heldLow(core(Op::ROUNDSD_RRI, 8)));          // legacy SSE whose VEX twin has no EVEX form
     CHECK(heldLow(core(Op::VBROADCASTSD_RR, 16)));     // no 128-bit form at all
     CHECK(!heldLow(core(Op::VBROADCASTSD_RR, 32)));
     CHECK(heldLow(core(Op::VPERMD_RR, 16)));           // EVEX vpermd has no 128-bit form either
     CHECK(!heldLow(core(Op::COPY, 16)));               // a pseudo: what it lowers to decides
-    CHECK(heldLow(core(Op::FMA_SD_RRR, 8)));           // lowers to the VEX-only scalar vfmadd
+    CHECK(!heldLow(core(Op::FMA_SD_RRR, 8)));          // lowers to the scalar vfmadd, EVEX-capable
     CHECK(!heldLow(core(Op::FMA_PD_RRR, 32)));         // lowers to a packed vfmadd, EVEX-capable
 }
 

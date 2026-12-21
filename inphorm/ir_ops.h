@@ -1494,10 +1494,10 @@ enum class Op {
     // multiply, RDX:RAX = RAX * rd ; F6/F7 /5 and /4 (UNARY_BY_SIZE).
     IMUL_R,
     MUL_R,
-    // The xmm (VEX.128) extending byte loads: four bytes into four i32 lanes, an f64 loop's
-    // `double(b)` of bytes before VCVTDQ2PD (the ymm forms above read eight).
-    VPMOVZXBD_X_RM,    // vpmovzxbd xmm, [rs1+disp] ; m32 -> 4 x i32, zero-extended
-    VPMOVSXBD_X_RM,    // vpmovsxbd xmm, [rs1+disp] ; m32 -> 4 x i32, sign-extended
+    // The half-width extending byte loads: an f64 loop's `double(b)` of bytes before VCVTDQ2PD,
+    // four bytes into an xmm's i32 lanes (eight into a ymm's at a 512-bit width).
+    VPMOVZXBD_X_RM,    // vpmovzxbd xmm/ymm, [rs1+disp] ; half-width: m32 -> 4 x i32 (m64 -> 8), zero-extended
+    VPMOVSXBD_X_RM,    // vpmovsxbd xmm/ymm, [rs1+disp] ; half-width: m32 -> 4 x i32 (m64 -> 8), sign-extended
 
     // Extending loads of bytes into qword lanes (AVX2, AVX_MEM_LOAD), beside VPMOVZXBD_RM's
     // family: a 64-bit sum of byte loads (string_view's traverse).
@@ -1647,11 +1647,16 @@ uint8_t gprToXmmLiftBytes(Op op);
 // RCM, which lower to these.
 bool readsVectorPoolConst(Op op);
 // A pseudo-op (no encoding of its own) whose lowering names its registers only in VEX or legacy
-// forms, so its vector operands stay in registers 0..15 at every target: the scalar fused
-// multiply-adds (FMA_ / FMS_ / FNMA_ SD / SS, which lower to the VEX-only
-// scalar VFMADD / VFMSUB / VFNMADD) and VPMULQ_RR (a sequence of VEX ops). The packed FMA
-// pseudos lower to packed FMAs that have EVEX forms, and are not here.
+// forms, so its vector operands stay in registers 0..15 at every target: VPMULQ_RR (a sequence
+// of VEX ops). The FMA pseudos, packed and scalar, lower to FMAs that have EVEX forms (the
+// scalar ones fixed-128), and are not here.
 bool pseudoLowersToVexOnly(Op op);
+
+// The VEX twin of a legacy-SSE scalar op (arithmetic, a convert, sqrt, round, a compare, the
+// zero idiom, a sign mask, a scalar load / store, a GPR <-> xmm move), or `op` itself when it
+// has none. The op only: the rewrite to it also reshapes some operands (the merging converts,
+// the zero idiom, the sign masks' 16-byte width).
+Op vexTwinOf(Op op);
 // What a fused multiply-add pseudo (FMA_ / FMS_ / FNMA_ SD / SS / PD / PS _RRR) becomes with a
 // load folded in after allocation (FLAG_FMA_LOAD_*): the load it absorbs, its 213 form (the load
 // the addend) and 231 form (the load a multiplicand), and whether it is packed. False for any

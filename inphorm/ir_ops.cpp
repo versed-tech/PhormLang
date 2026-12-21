@@ -256,13 +256,78 @@ bool fmaLoadForms(Op fma, FmaLoadForms& out) {
 
 bool pseudoLowersToVexOnly(Op op) {
     switch (op) {
-        case Op::FMA_SD_RRR: case Op::FMA_SS_RRR: case Op::FMS_SD_RRR: case Op::FMS_SS_RRR:
-        case Op::FNMA_SD_RRR: case Op::FNMA_SS_RRR:
-        case Op::FMA_SD_RCA: case Op::FMA_SS_RCA: case Op::FMA_SD_RCM: case Op::FMA_SS_RCM:
         case Op::VPMULQ_RR:
             return true;
         default:
             return false;
+    }
+}
+
+Op vexTwinOf(Op op) {
+    switch (op) {
+        case Op::XORPS_RR:         return Op::VXORPS_ZERO_RR;
+        case Op::CVTSI2SD_RR:      return Op::VCVTSI2SD_RR;
+        case Op::CVTSI2SS_RR:      return Op::VCVTSI2SS_RR;
+        case Op::CVTSI2SD_R32_RR:  return Op::VCVTSI2SD_R32_RR;
+        case Op::CVTSI2SS_R32_RR:  return Op::VCVTSI2SS_R32_RR;
+        case Op::CVTSD2SS_RR:      return Op::VCVTSD2SS_RR;
+        case Op::CVTSS2SD_RR:      return Op::VCVTSS2SD_RR;
+        case Op::SQRTSD_RR:        return Op::VSQRTSD_RR;
+        case Op::SQRTSS_RR:        return Op::VSQRTSS_RR;
+        case Op::ROUNDSD_RRI:      return Op::VROUNDSD_RRRI;
+        case Op::ROUNDSS_RRI:      return Op::VROUNDSS_RRRI;
+        case Op::ANDPD_RR:         return Op::VANDPD_RR;
+        case Op::ORPD_RR:          return Op::VORPD_RR;
+        case Op::XORPD_RR:         return Op::VXORPD_RR;
+        case Op::ANDPS_RR:         return Op::VANDPS_RR;
+        case Op::ORPS_RR:          return Op::VORPS_RR;
+        case Op::ADDSD_RR:         return Op::VADDSD_RRR;
+        case Op::SUBSD_RR:         return Op::VSUBSD_RRR;
+        case Op::MULSD_RR:         return Op::VMULSD_RRR;
+        case Op::DIVSD_RR:         return Op::VDIVSD_RRR;
+        case Op::ADDSS_RR:         return Op::VADDSS_RRR;
+        case Op::SUBSS_RR:         return Op::VSUBSS_RRR;
+        case Op::MULSS_RR:         return Op::VMULSS_RRR;
+        case Op::DIVSS_RR:         return Op::VDIVSS_RRR;
+        case Op::MAXSD_RR:         return Op::VMAXSD_RRR;
+        case Op::MINSD_RR:         return Op::VMINSD_RRR;
+        case Op::MAXSS_RR:         return Op::VMAXSS_RRR;
+        case Op::MINSS_RR:         return Op::VMINSS_RRR;
+        case Op::ADDSD_RM_MEM:     return Op::VADDSD_RM_MEM;
+        case Op::SUBSD_RM_MEM:     return Op::VSUBSD_RM_MEM;
+        case Op::MULSD_RM_MEM:     return Op::VMULSD_RM_MEM;
+        case Op::DIVSD_RM_MEM:     return Op::VDIVSD_RM_MEM;
+        case Op::ADDSS_RM_MEM:     return Op::VADDSS_RM_MEM;
+        case Op::SUBSS_RM_MEM:     return Op::VSUBSS_RM_MEM;
+        case Op::MULSS_RM_MEM:     return Op::VMULSS_RM_MEM;
+        case Op::DIVSS_RM_MEM:     return Op::VDIVSS_RM_MEM;
+        case Op::ADDSD_RM:         return Op::VADDSD_RC;
+        case Op::SUBSD_RM:         return Op::VSUBSD_RC;
+        case Op::MULSD_RM:         return Op::VMULSD_RC;
+        case Op::DIVSD_RM:         return Op::VDIVSD_RC;
+        case Op::ADDSS_RM:         return Op::VADDSS_RC;
+        case Op::SUBSS_RM:         return Op::VSUBSS_RC;
+        case Op::MULSS_RM:         return Op::VMULSS_RC;
+        case Op::DIVSS_RM:         return Op::VDIVSS_RC;
+        case Op::CVTTSD2SI_RR:     return Op::VCVTTSD2SI_RR;
+        case Op::CVTSD2SI_RR:      return Op::VCVTSD2SI_RR;
+        case Op::CVTTSS2SI_RR:     return Op::VCVTTSS2SI_RR;
+        case Op::CVTSS2SI_RR:      return Op::VCVTSS2SI_RR;
+        case Op::CVTTSD2SI_R32_RR: return Op::VCVTTSD2SI_R32_RR;
+        case Op::CVTSD2SI_R32_RR:  return Op::VCVTSD2SI_R32_RR;
+        case Op::CVTTSS2SI_R32_RR: return Op::VCVTTSS2SI_R32_RR;
+        case Op::CVTSS2SI_R32_RR:  return Op::VCVTSS2SI_R32_RR;
+        case Op::UCOMISD_RR:       return Op::VUCOMISD_RR;
+        case Op::UCOMISS_RR:       return Op::VUCOMISS_RR;
+        case Op::MOVQ_XR:          return Op::VMOVQ_XR;
+        case Op::MOVD_XR:          return Op::VMOVD_XR;
+        case Op::MOVQ_RX:          return Op::VMOVQ_RX;
+        case Op::MOVD_RX:          return Op::VMOVD_RX;
+        case Op::MOVSD_RM:         return Op::VMOVSD_RM;
+        case Op::MOVSD_MR:         return Op::VMOVSD_MR;
+        case Op::MOVSS_RM:         return Op::VMOVSS_RM;
+        case Op::MOVSS_MR:         return Op::VMOVSS_MR;
+        default:                   return op;
     }
 }
 

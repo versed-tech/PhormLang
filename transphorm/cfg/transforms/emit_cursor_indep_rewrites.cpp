@@ -261,24 +261,13 @@ bool runA1_SubAddToDecInc(CFG& cfg) {
 bool runA3_ScalarSseRmMemToVex(Function& func) {
     static const bool disabled = kNoVexScalar3op.asBool();
     if (disabled) return false;
-    auto vexOf = [](Op op) -> Op {
-        switch (op) {
-            case Op::ADDSD_RM_MEM: return Op::VADDSD_RM_MEM;
-            case Op::SUBSD_RM_MEM: return Op::VSUBSD_RM_MEM;
-            case Op::MULSD_RM_MEM: return Op::VMULSD_RM_MEM;
-            case Op::DIVSD_RM_MEM: return Op::VDIVSD_RM_MEM;
-            case Op::ADDSS_RM_MEM: return Op::VADDSS_RM_MEM;
-            case Op::SUBSS_RM_MEM: return Op::VSUBSS_RM_MEM;
-            case Op::MULSS_RM_MEM: return Op::VMULSS_RM_MEM;
-            case Op::DIVSS_RM_MEM: return Op::VDIVSS_RM_MEM;
-            default: return op;
-        }
-    };
     size_t rewritten = 0;
     for (auto& blk : func.blocks) {
         if (!blk) continue;
         for (auto& in : blk->instructions) {
-            Op vex = vexOf(in.op);
+            // The load-fused scalar arithmetic (the compares share the kind, and have no twin).
+            if (desc(in.op).self_emit_kind != SelfEmitKind::SSE_RM_MEM) continue;
+            const Op vex = vexTwinOf(in.op);
             if (vex == in.op) continue;
             // Only rewrite when rd != rs1 (the case where the 2-addr
             // convert would otherwise insert a MOVAPD prefix). When

@@ -1093,17 +1093,19 @@ struct InstrAccess {
     static bool isXmmVirtual(VReg reg, const Function* fn);
 
     // Whether `v`, an operand of `in`, is a vector virtual that must hold one of registers 0..15
-    // because `in` has no EVEX form at its width, or `v` is a scalar (under 16
-    // bytes, or of unknown width), whose copies, spills and reloads are legacy SSE or VEX scalar
-    // moves with no EVEX form. The colourer forbids it 16..31 and the spiller budgets it 16
-    // seats, from this one answer. A fact on every target; only a v4 one has the registers.
+    // because neither `in` nor the VEX twin YmmFinalize gives a legacy op has an EVEX form at its
+    // width (inphorm::reachesHighVecRegs), or `v` is of unknown width. A scalar's copies, spills
+    // and reloads reach 16..31 (an EVEX VMOVAPS, VMOVSD / VMOVSS), so a scalar is held only by
+    // the ops it meets. The colourer forbids it 16..31 and the spiller budgets it 16 seats, from
+    // this one answer. A fact on every target; only a v4 one has the registers.
     static bool vecOperandBelow16(const Instruction& in, VReg v, const Function& fn);
     // Every vector virtual `in` defines or reads (getXmmDef / getXmmUses, and a call's arguments
     // by their class, since its xmmArgMask is set only after allocation) that vecOperandBelow16 holds below 16,
     // appended to `out`. What both the colourer and the spiller walk.
     static void vecValuesBelow16(const Instruction& in, const Function& fn, VRegList& out);
-    // Whether `in` encodes with the physical registers it names now: a register 16..31 (or a
-    // 512-bit width, or a mask) needs an EVEX form at its width. The colourer keeps such a
+    // Whether `in` encodes with the physical registers it names now, or (a legacy op) as the VEX
+    // twin YmmFinalize gives it: a register 16..31 (or a 512-bit width, or a mask) needs an EVEX
+    // form at its width. The colourer keeps such a
     // register out of an op without one (vecOperandBelow16); a pass renaming registers after
     // the colours are chosen asks this before it renames.
     static bool encodableWithItsRegisters(const Instruction& in);

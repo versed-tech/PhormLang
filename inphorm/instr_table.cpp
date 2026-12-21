@@ -1534,9 +1534,10 @@ const InstrDesc kInstrTable[] = {
     // (i)mul r: RDX:RAX = RAX * r. Emit-time-only, the high multiply's piece.
     ROW_FW_FASM_IMPLICIT(IMUL_R, true, false, "imul", UNARY_BY_SIZE, kRaxRdxMask, kRaxMask),
     ROW_FW_FASM_IMPLICIT(MUL_R,  true, false, "mul",  UNARY_BY_SIZE, kRaxRdxMask, kRaxMask),
-    // The xmm extending byte loads (m32 -> 4 x i32): the scalar-load probe's xmm width.
-    ROW_FASM_LD(VPMOVZXBD_X_RM, false, false, "vpmovzxbd", AVX_SCALAR_MEM_LOAD),
-    ROW_FASM_LD(VPMOVSXBD_X_RM, false, false, "vpmovsxbd", AVX_SCALAR_MEM_LOAD),
+    // The half-width extending byte loads of a double-lane conversion (m32 -> 4 x i32 at 16 bytes,
+    // m64 -> 8 x i32 at 32 at a 512-bit width): packed loads, their length the size.
+    ROW_FASM_LD(VPMOVZXBD_X_RM, false, false, "vpmovzxbd", AVX_MEM_LOAD),
+    ROW_FASM_LD(VPMOVSXBD_X_RM, false, false, "vpmovsxbd", AVX_MEM_LOAD),
     ROW_FASM_LD(VPMOVZXBQ_RM, false, false, "vpmovzxbq", AVX_MEM_LOAD),
     ROW_FASM_LD(VPMOVSXBQ_RM, false, false, "vpmovsxbq", AVX_MEM_LOAD),
     ROW_FASM_LD(VPMOVZXWD_RM, false, false, "vpmovzxwd", AVX_MEM_LOAD),

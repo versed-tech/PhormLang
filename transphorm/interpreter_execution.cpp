@@ -2573,6 +2573,9 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         int64_t addr = effectiveAddr(ctx.cpu, instr);
         double c = *reinterpret_cast<double*>(addr);
         double a = ctx.cpu.vec[hwIndex(instr.rs1)].d[0];
+        // The upper lane comes from rs1, read before rd is written (a legacy form has rd == rs1).
+        const double u1 = ctx.cpu.vec[hwIndex(instr.rs1)].d[1];
+        ctx.cpu.vec[hwIndex(instr.rd)].d[1] = u1;
         double r;
         switch (instr.op) {
             case Op::ADDSD_RM_MEM: case Op::VADDSD_RM_MEM: r = a + c; break;
@@ -2598,6 +2601,13 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         int64_t addr = effectiveAddr(ctx.cpu, instr);
         float c = *reinterpret_cast<float*>(addr);
         float a = ctx.cpu.vec[hwIndex(instr.rs1)].f[0];
+        // The upper lanes come from rs1, read before rd is written (a legacy form has rd == rs1).
+        const float u1 = ctx.cpu.vec[hwIndex(instr.rs1)].f[1];
+        const float u2 = ctx.cpu.vec[hwIndex(instr.rs1)].f[2];
+        const float u3 = ctx.cpu.vec[hwIndex(instr.rs1)].f[3];
+        ctx.cpu.vec[hwIndex(instr.rd)].f[1] = u1;
+        ctx.cpu.vec[hwIndex(instr.rd)].f[2] = u2;
+        ctx.cpu.vec[hwIndex(instr.rd)].f[3] = u3;
         float r;
         switch (instr.op) {
             case Op::ADDSS_RM_MEM: case Op::VADDSS_RM_MEM: r = a + c; break;

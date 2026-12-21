@@ -1,6 +1,6 @@
 #include <transphorm/ir_access.h>
 
-#include <inphorm/encode_dispatch.h>   // evexEncodable, needsEvex: vecOperandBelow16, encodableWithItsRegisters
+#include <inphorm/encode_dispatch.h>   // reachesHighVecRegs, needsEvex: vecOperandBelow16, encodableWithItsRegisters
 #include <inphorm/encoder_instruction.h>   // kEvexZeroing: isMergeMasked
 #include <inphorm/instr_table.h>
 #include <inphorm/mem_access.h>   // isMemStore: isMergeMasked
@@ -538,11 +538,11 @@ bool InstrAccess::vecOperandBelow16(const Instruction& in, VReg v, const Functio
     if (!x64::isVirtualReg(v)) return false;
     const Function::VRegType t = fn.typeOf(v);
     if (!t.xmm) return false;
-    return !t.known || t.bytes < 16 || !evexEncodable(in.core());
+    return !t.known || !reachesHighVecRegs(in.core());
 }
 
 bool InstrAccess::encodableWithItsRegisters(const Instruction& in) {
-    return !needsEvex(opAndWidthOf(in.core())) || evexEncodable(in.core());
+    return !needsEvex(opAndWidthOf(in.core())) || reachesHighVecRegs(in.core());
 }
 
 void InstrAccess::vecValuesBelow16(const Instruction& in, const Function& fn, VRegList& out) {
@@ -555,8 +555,8 @@ void InstrAccess::vecValuesBelow16(const Instruction& in, const Function& fn, VR
     // use is a SysV call argument (passed in its register, no marshal copy) went unseen and
     // took xmm16. vecOperandBelow16 drops the GPR ones; a repeat is harmless.
     // A PHI's inputs (callArgs) are the value it merges, so they hold to the same rule: getXmmUses
-    // does not list them, and a scalar whose only use is a PHI input (a double parameter picked by
-    // `q == 0 ? b1 : b2`) took xmm16, to be spilled around a call with a VEX-only MOVSD.
+    // does not list them, and a value of unknown width whose only use is a PHI input must still
+    // be kept below 16.
     if (isCallOp(in.op) || in.op == OpRegistry::PHI)
         for (VReg a : in.callArgs) operands.push_back(a);
     for (VReg v : operands)

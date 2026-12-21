@@ -2910,9 +2910,12 @@ static bool writesYmmDef(const Instruction& in) {
 
 // The row by op and width alone (VEX or not is the op's, in every variant), so this reads
 // IR before allocation too, where an operand may still be a frame slot that has no
-// encoder form.
+// encoder form. Without its registers: a legacy op naming 16..31 is still legacy (its row
+// would be the EVEX cell it lacks), and vexHighRegisterOps gives it its twin.
 static bool isLegacyEncoding(const InstrCore& core) {
-    const EncRow* row = row_for_fixup(opAndWidthOf(core));
+    EncoderInstruction e = opAndWidthOf(core);
+    e.rd = e.rs1 = e.rs2 = e.rs3 = NO_REG;
+    const EncRow* row = row_for_fixup(e);
     return row && !rowIsVexOrEvex(*row);
 }
 
@@ -2971,108 +2974,84 @@ static bool zeroMergeDestinations(CFG& cfg) {
     return changed;
 }
 
-// The VEX twin of a scalar FP op -- a convert, sqrt, arithmetic, a compare, the zero idiom -- so a
-// vector loop's exits need no VZEROUPPER for the scalar code around it; false when `in`
-// has none or ymm-vex-scalar-ops is off.
-static bool vexScalarForm(Instruction& in) {
-    static const bool on = kYmmVexScalarOps.asBool();
-    if (!on) return false;
+// The width of a scalar load, store or GPR <-> xmm move, which its VEX twin carries; 0 for any
+// other op.
+static uint8_t scalarMoveWidth(Op op) {
+    switch (op) {
+        case Op::MOVQ_XR: case Op::MOVQ_RX: case Op::MOVSD_RM: case Op::MOVSD_MR: return 8;
+        case Op::MOVD_XR: case Op::MOVD_RX: case Op::MOVSS_RM: case Op::MOVSS_MR: return 4;
+        default: return 0;
+    }
+}
+
+// `in` as its VEX twin (vexTwinOf), rewritten in place with the operands the twin reads; false
+// when it has none. The operands and the address are the legacy op's except where the twin's
+// shape differs: the zero idiom, the merging ops, the sign masks.
+static bool toVexTwin(Instruction& in) {
+    const Op twin = vexTwinOf(in.op);
+    if (twin == in.op) return false;
+    if (const uint8_t w = scalarMoveWidth(in.op)) {
+        in.op = twin;
+        in.size = w;
+        return true;
+    }
     switch (in.op) {
-        case Op::XORPS_RR: {   // the zero idiom, xorps xd, xd
-            in.op = Op::VXORPS_ZERO_RR;
+        case Op::XORPS_RR:   // the zero idiom, xorps xd, xd
+            in.op = twin;
             in.rs1 = in.rs2 = in.rd;
             in.size = 16;
             return true;
-        }
-        case Op::CVTSI2SD_RR:     return vexMerge(in, Op::VCVTSI2SD_RR);
-        case Op::CVTSI2SS_RR:     return vexMerge(in, Op::VCVTSI2SS_RR);
-        case Op::CVTSI2SD_R32_RR: return vexMerge(in, Op::VCVTSI2SD_R32_RR);
-        case Op::CVTSI2SS_R32_RR: return vexMerge(in, Op::VCVTSI2SS_R32_RR);
-        case Op::CVTSD2SS_RR:     return vexMerge(in, Op::VCVTSD2SS_RR);
-        case Op::CVTSS2SD_RR:     return vexMerge(in, Op::VCVTSS2SD_RR);
-        case Op::SQRTSD_RR:       return vexMerge(in, Op::VSQRTSD_RR);
-        case Op::SQRTSS_RR:       return vexMerge(in, Op::VSQRTSS_RR);
-        case Op::ROUNDSD_RRI:     return vexMerge(in, Op::VROUNDSD_RRRI);   // the imm8 stays
-        case Op::ROUNDSS_RRI:     return vexMerge(in, Op::VROUNDSS_RRRI);
+        case Op::CVTSI2SD_RR: case Op::CVTSI2SS_RR: case Op::CVTSI2SD_R32_RR: case Op::CVTSI2SS_R32_RR:
+        case Op::CVTSD2SS_RR: case Op::CVTSS2SD_RR: case Op::SQRTSD_RR: case Op::SQRTSS_RR:
+        case Op::ROUNDSD_RRI: case Op::ROUNDSS_RRI:   // the imm8 stays
+            return vexMerge(in, twin);
         // The sign-mask ops (negation, fabs, copysign) as their packed VEX twins at VEX.128:
         // 3-address already, the scalar in the low lane whatever the rest holds.
         case Op::ANDPD_RR: case Op::ORPD_RR: case Op::XORPD_RR:
-        case Op::ANDPS_RR: case Op::ORPS_RR: {
-            switch (in.op) {
-                case Op::ANDPD_RR: in.op = Op::VANDPD_RR; break;
-                case Op::ORPD_RR:  in.op = Op::VORPD_RR;  break;
-                case Op::XORPD_RR: in.op = Op::VXORPD_RR; break;
-                case Op::ANDPS_RR: in.op = Op::VANDPS_RR; break;
-                case Op::ORPS_RR:  in.op = Op::VORPS_RR;  break;
-                default: throw std::logic_error("vexScalarForm: not a sign-mask op");
-            }
+        case Op::ANDPS_RR: case Op::ORPS_RR:
+            in.op = twin;
             if (in.rs2 == NO_REG) in.rs2 = in.rs1;   // no rs2 reads rs1 twice (the interpreter's rule)
             in.size = 16;
             return true;
-        }
-        // Scalar arithmetic is still 3-address here (emit_prepare ties rd to rs1 later),
-        // which is the VEX form's own shape: the upper lanes come from rs1 either way.
-        case Op::ADDSD_RR: in.op = Op::VADDSD_RRR; return true;
-        case Op::SUBSD_RR: in.op = Op::VSUBSD_RRR; return true;
-        case Op::MULSD_RR: in.op = Op::VMULSD_RRR; return true;
-        case Op::DIVSD_RR: in.op = Op::VDIVSD_RRR; return true;
-        case Op::ADDSS_RR: in.op = Op::VADDSS_RRR; return true;
-        case Op::SUBSS_RR: in.op = Op::VSUBSS_RRR; return true;
-        case Op::MULSS_RR: in.op = Op::VMULSS_RRR; return true;
-        case Op::DIVSS_RR: in.op = Op::VDIVSS_RRR; return true;
-        // Max / min are not commutative (rs2 wins a NaN or a tie), and the VEX form keeps
-        // the operand order: vmaxsd xd, xs1, xs2 is max(xs1, xs2) with xs2 the tie-winner.
-        case Op::MAXSD_RR: in.op = Op::VMAXSD_RRR; return true;
-        case Op::MINSD_RR: in.op = Op::VMINSD_RRR; return true;
-        case Op::MAXSS_RR: in.op = Op::VMAXSS_RRR; return true;
-        case Op::MINSS_RR: in.op = Op::VMINSS_RRR; return true;
-        case Op::ADDSD_RM_MEM: in.op = Op::VADDSD_RM_MEM; return true;
-        case Op::SUBSD_RM_MEM: in.op = Op::VSUBSD_RM_MEM; return true;
-        case Op::MULSD_RM_MEM: in.op = Op::VMULSD_RM_MEM; return true;
-        case Op::DIVSD_RM_MEM: in.op = Op::VDIVSD_RM_MEM; return true;
-        case Op::ADDSS_RM_MEM: in.op = Op::VADDSS_RM_MEM; return true;
-        case Op::SUBSS_RM_MEM: in.op = Op::VSUBSS_RM_MEM; return true;
-        case Op::MULSS_RM_MEM: in.op = Op::VMULSS_RM_MEM; return true;
-        case Op::DIVSS_RM_MEM: in.op = Op::VDIVSS_RM_MEM; return true;
-        // The pool-constant forms, as the RR ones: 3-address here, the VEX form's shape.
-        case Op::ADDSD_RM: in.op = Op::VADDSD_RC; return true;
-        case Op::SUBSD_RM: in.op = Op::VSUBSD_RC; return true;
-        case Op::MULSD_RM: in.op = Op::VMULSD_RC; return true;
-        case Op::DIVSD_RM: in.op = Op::VDIVSD_RC; return true;
-        case Op::ADDSS_RM: in.op = Op::VADDSS_RC; return true;
-        case Op::SUBSS_RM: in.op = Op::VSUBSS_RC; return true;
-        case Op::MULSS_RM: in.op = Op::VMULSS_RC; return true;
-        case Op::DIVSS_RM: in.op = Op::VDIVSS_RC; return true;
-        case Op::CVTTSD2SI_RR:     in.op = Op::VCVTTSD2SI_RR;     return true;
-        case Op::CVTSD2SI_RR:      in.op = Op::VCVTSD2SI_RR;      return true;
-        case Op::CVTTSS2SI_RR:     in.op = Op::VCVTTSS2SI_RR;     return true;
-        case Op::CVTSS2SI_RR:      in.op = Op::VCVTSS2SI_RR;      return true;
-        case Op::CVTTSD2SI_R32_RR: in.op = Op::VCVTTSD2SI_R32_RR; return true;
-        case Op::CVTSD2SI_R32_RR:  in.op = Op::VCVTSD2SI_R32_RR;  return true;
-        case Op::CVTTSS2SI_R32_RR: in.op = Op::VCVTTSS2SI_R32_RR; return true;
-        case Op::CVTSS2SI_R32_RR:  in.op = Op::VCVTSS2SI_R32_RR;  return true;
-        case Op::UCOMISD_RR:       in.op = Op::VUCOMISD_RR;       return true;
-        case Op::UCOMISS_RR:       in.op = Op::VUCOMISS_RR;       return true;
-        default: return false;
+        // Scalar arithmetic and its pool-constant and memory forms are still 3-address here
+        // (emit_prepare ties rd to rs1 later), which is the VEX form's own shape: the upper lanes
+        // come from rs1 either way. Max / min are not commutative (rs2 wins a NaN or a tie), and
+        // the VEX form keeps the operand order: vmaxsd xd, xs1, xs2 is max(xs1, xs2) with xs2 the
+        // tie-winner. The converts to an integer and the compares change only their encoding.
+        case Op::ADDSD_RR: case Op::SUBSD_RR: case Op::MULSD_RR: case Op::DIVSD_RR:
+        case Op::ADDSS_RR: case Op::SUBSS_RR: case Op::MULSS_RR: case Op::DIVSS_RR:
+        case Op::MAXSD_RR: case Op::MINSD_RR: case Op::MAXSS_RR: case Op::MINSS_RR:
+        case Op::ADDSD_RM: case Op::SUBSD_RM: case Op::MULSD_RM: case Op::DIVSD_RM:
+        case Op::ADDSS_RM: case Op::SUBSS_RM: case Op::MULSS_RM: case Op::DIVSS_RM:
+        case Op::ADDSD_RM_MEM: case Op::SUBSD_RM_MEM: case Op::MULSD_RM_MEM: case Op::DIVSD_RM_MEM:
+        case Op::ADDSS_RM_MEM: case Op::SUBSS_RM_MEM: case Op::MULSS_RM_MEM: case Op::DIVSS_RM_MEM:
+        case Op::CVTTSD2SI_RR: case Op::CVTSD2SI_RR: case Op::CVTTSS2SI_RR: case Op::CVTSS2SI_RR:
+        case Op::CVTTSD2SI_R32_RR: case Op::CVTSD2SI_R32_RR:
+        case Op::CVTTSS2SI_R32_RR: case Op::CVTSS2SI_R32_RR:
+        case Op::UCOMISD_RR: case Op::UCOMISS_RR:
+            in.op = twin;
+            return true;
+        default:
+            throw std::logic_error(std::string("toVexTwin: no operand shape for ") + opToString(in.op));
     }
+}
+
+// The VEX twin of a scalar FP op -- a convert, sqrt, arithmetic, a compare, the zero idiom -- so
+// a vector loop's exits need no VZEROUPPER for the scalar code around it; false when `in` has
+// none (the moves are vexForm's) or ymm-vex-scalar-ops is off.
+static bool vexScalarForm(Instruction& in) {
+    static const bool on = kYmmVexScalarOps.asBool();
+    if (!on || scalarMoveWidth(in.op)) return false;
+    return toVexTwin(in);
 }
 
 // The VEX twin of a legacy-SSE op the allocator and the rematerializer leave in a ymm
 // region -- a spill reload / write-back of an 8- or 4-byte XMM value, a GPR's bits
 // moved into an XMM, or a vexScalarForm op -- rewritten in place; false when `in` has
-// none. The operands and the address are the legacy op's: only the encoding changes.
+// none.
 static bool vexForm(Instruction& in) {
-    switch (in.op) {
-        case Op::MOVQ_XR:  in.op = Op::VMOVQ_XR;  in.size = 8; return true;
-        case Op::MOVD_XR:  in.op = Op::VMOVD_XR;  in.size = 4; return true;
-        case Op::MOVQ_RX:  in.op = Op::VMOVQ_RX;  in.size = 8; return true;
-        case Op::MOVD_RX:  in.op = Op::VMOVD_RX;  in.size = 4; return true;
-        case Op::MOVSD_RM: in.op = Op::VMOVSD_RM; in.size = 8; return true;
-        case Op::MOVSD_MR: in.op = Op::VMOVSD_MR; in.size = 8; return true;
-        case Op::MOVSS_RM: in.op = Op::VMOVSS_RM; in.size = 4; return true;
-        case Op::MOVSS_MR: in.op = Op::VMOVSS_MR; in.size = 4; return true;
-        default: return vexScalarForm(in);
-    }
+    if (scalarMoveWidth(in.op)) return toVexTwin(in);
+    return vexScalarForm(in);
 }
 
 // Every XMM register copy -- a `movsd xd, xs` copies the value as `movapd` does (the
@@ -3236,22 +3215,47 @@ static bool vexScalarEverywhere(CFG& cfg) {
     return rewritten != 0;
 }
 
+static bool isHighVecReg(VReg r) {
+    return x64::isPhysicalXmm(r) && hwIndex(r) >= x64::NUM_XMM_REGS;
+}
+
+// Every legacy-SSE op naming a vector register 16..31 as its VEX twin, whose EVEX form reaches
+// them (the colourer let the value there on that promise: InstrAccess::vecOperandBelow16, by
+// inphorm::reachesHighVecRegs). At every level and whatever vexScalarEverywhere's flags: the
+// legacy encoding cannot name the register at all. The register copies are evexRegisterCopies'
+// and finalizeYmmFunction's.
+static bool vexHighRegisterOps(CFG& cfg) {
+    const Function* fn = cfg.function;
+    if (!fn) return false;
+    size_t rewritten = 0;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (Instruction& in : blk->irBlock->instructions) {
+            if (isXmmRegCopy(in) || fn->asmPayloadOf(in)) continue;
+            if (!(isHighVecReg(in.rd) || isHighVecReg(in.rs1) || isHighVecReg(in.rs2) ||
+                  isHighVecReg(in.rs3)) || !isLegacyXmmOp(*fn, in)) continue;
+            if (!toVexTwin(in))
+                throw std::logic_error("vexHighRegisterOps: a legacy op with no VEX twin names a register "
+                                       "16..31 in '" + std::string(fn->name.c_str()) + "': " + renderInstr(in));
+            ++rewritten;
+        }
+    }
+    if (rewritten) CFG_DEBUG_PRINT("VexScalar", "%s: %zu op(s) naming 16..31 in their VEX form\n", fn->name.c_str(), rewritten);
+    return rewritten != 0;
+}
+
 // A function holding no ymm / zmm value (finalizeYmmFunction rewrites every copy of one that
 // does): each register copy naming a vector register 16..31 becomes a VMOVAPS of 16 bytes,
 // whose EVEX form reaches them -- the legacy movaps / movapd a copy is otherwise encoded as
-// cannot. Only packed 16-byte values are there (a scalar is held below 16: ssa_pipeline's
-// computeForbiddenXmmColors), so 16 bytes is the whole value.
+// cannot. A value there is a packed 16-byte one or a scalar, so 16 bytes holds the whole value.
 static bool evexRegisterCopies(CFG& cfg) {
     const Function* fn = cfg.function;
     if (!fn || fn->holdsWideVectors()) return false;
-    auto high = [](VReg r) {
-        return x64::isPhysicalXmm(r) && hwIndex(r) >= x64::NUM_XMM_REGS;
-    };
     bool changed = false;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& in : blk->irBlock->instructions) {
-            if (!isXmmRegCopy(in) || in.op == Op::VMOVAPS_RR || !(high(in.rd) || high(in.rs1))) continue;
+            if (!isXmmRegCopy(in) || in.op == Op::VMOVAPS_RR || !(isHighVecReg(in.rd) || isHighVecReg(in.rs1))) continue;
             Instruction m{Op::VMOVAPS_RR};
             m.rd = in.rd;
             m.rs1 = in.rs1;
@@ -4054,6 +4058,10 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
     // (TailCallLower's jump), before the block-cloning passes copy it.
     { CFG_PASS_TIME("YmmFinalize");
       if (passRunsAt(PassId::VexScalarEverywhere, cfg.optLevel) && vexScalarEverywhere(cfg)) {
+          am_.invalidate(ChangeKind::Instrs);
+          result.hadChanges = true;
+      }
+      if (vexHighRegisterOps(cfg)) {
           am_.invalidate(ChangeKind::Instrs);
           result.hadChanges = true;
       }

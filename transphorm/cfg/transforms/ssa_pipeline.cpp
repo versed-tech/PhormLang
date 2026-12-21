@@ -907,10 +907,9 @@ computeForbiddenXmmColors(CFG& cfg, AnalysisManager& am, VRegToU32& reasonsOut) 
             // Per-operand opcode-derived XMM-class forbids (inphorm::operandConstraints).
             // Mirrors the GPR applyOp pattern in `computeForbiddenGprColors`. Only the target's
             // colours: 16..31 mean nothing to a 16-register file. And D7's registers 0..15
-            // (InstrAccess::vecOperandBelow16: an op with no EVEX form at its width, or a
-            // scalar, whose copies and spills have none either -- a split's COPY pieces carry
-            // no op of their own to forbid it). Whether scalars should use 16..31 (EVEX scalar
-            // forms) is D7's colour-order question, measured later.
+            // (InstrAccess::vecOperandBelow16: an op with no EVEX form at its width, as it is or
+            // as the VEX twin YmmFinalize gives it -- a split's COPY pieces carry no op of their
+            // own to forbid it, and reach 16..31 as an EVEX VMOVAPS).
             const inphorm::OperandConstraints C = inphorm::operandConstraints(I.core());
             auto applyOp = [&](VReg v, PhysRegSet physForbid) {
                 if (!x64::isVirtualReg(v)) return;

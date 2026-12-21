@@ -147,13 +147,26 @@ bool needsEvex(const EncoderInstruction& instr) {
 bool evexEncodable(const InstrCore& instr) {
     const EncDesc& d = enc(instr.op);
     if (d.kind == EncDesc::EncKind::NONE) return !pseudoLowersToVexOnly(instr.op);
-    if (d.evex_variants_per_cell == 0 || !isVecWidth(instr.size) || d.kind != EncDesc::EncKind::SINGLE)
-        return false;
+    if (d.evex_variants_per_cell == 0 || d.kind != EncDesc::EncKind::SINGLE) return false;
     // Every row of a cell has the same lengths: they differ only by operand form.
     const uint16_t lengths = kEncodingPool[d.evex_pool_index].evex_info;
+    if (lengths & Evex::kFixed128) return instr.size <= 16;   // a scalar, or the 128-bit form
+    if (!isVecWidth(instr.size)) return false;
     if (instr.size == 16) return !(lengths & Evex::kNo128);
     if (instr.size == 32) return !(lengths & Evex::kNo256);
     return true;
+}
+
+bool reachesHighVecRegs(const InstrCore& instr) {
+    // A register copy naming 16..31 becomes a VMOVAPS / VMOVAPD at its width (YmmFinalize).
+    if (isFpRegMove(instr.op) || evexEncodable(instr)) return true;
+    const Op twin = vexTwinOf(instr.op);
+    if (twin == instr.op) return false;
+    InstrCore t = instr;
+    t.op = twin;
+    if (evexEncodable(t)) return true;
+    t.size = 16;   // the sign masks' and the zero idiom's packed twins run at 16
+    return evexEncodable(t);
 }
 
 // The (VEX or legacy, or EVEX) cell `instr` encodes from: its first row and its row count.

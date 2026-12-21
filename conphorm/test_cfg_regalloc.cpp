@@ -879,6 +879,69 @@ TEST_CASE("RegAlloc: a vectorized loop's constants are re-made in their phis' re
     CHECK(powBack == 0);
 }
 
+// Twenty-four scalars live at once (a sqrt each, not worth rematerializing; a0 meets a23 last)
+// fit the 32 registers of AVX-512 with no stack traffic: the scalar arithmetic, compares and
+// copies reach 16..31 through their VEX twins' fixed-128 EVEX forms (avx512.md P8). Before, every
+// scalar was held below 16 and eight of these were spilled (16 stack accesses). At v3 the program
+// only runs.
+TEST_CASE("RegAlloc: scalars under pressure use registers 16..31 at v4",
+          "[regalloc][evex][exec]") {
+    std::string body;
+    for (int i = 0; i < 24; ++i)
+        body += "            const double a" + std::to_string(i) + " = sqrt(x[" + std::to_string(i) + "]);\n";
+    body += "            double s = 0.0;\n";
+    for (int i = 0; i < 12; ++i)
+        body += "            s = s + a" + std::to_string(i) + " * a" + std::to_string(23 - i) + ";\n";
+    const std::string src = R"(
+        import math;
+        #noinline function wide24(const double* x) -> double {
+)" + body + R"(            return s;
+        }
+        function main() -> int {
+            double<24> x = noinit;
+            for 0..24 : i { x[i] = double(i + 1) * 0.75; }
+            double want = 0.0;
+            for 0..12 : i { want = want + sqrt(x[i]) * sqrt(x[23 - i]); }
+            const double got = wide24(&x[0]);
+            return abs(got - want) <= 1e-12 * want ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;
+    const std::string fn = functionAsm(all, "wide24@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "[rsp") == 0);
+    CHECK(countOf(fn, "xmm16") + countOf(fn, "xmm17") + countOf(fn, "xmm18") > 0);
+}
+
+// Twenty call results held across later calls to a leaf whose published clobber mask leaves most
+// vector registers alone: the allocator keeps some of them in 16..31 across a call. Peephole's
+// copy propagation marked only the ABI table's 0..15 as read at a call, then applied the call's
+// clobbers (all of 16..31), so the copy of a result into xmm17 was deleted as dead and the sum
+// read a stale register (the SLP loop-carried test's main, at v4).
+TEST_CASE("Peephole: a copy into 16..31 held across a call survives",
+          "[peephole][evex][exec][regression]") {
+    std::string held, sum;
+    for (int i = 0; i < 20; ++i) {
+        held += "            const double r" + std::to_string(i) + " = leaf(" + std::to_string(i) + ");\n";
+        sum += (i ? " + r" : "r") + std::to_string(i);
+    }
+    const std::string src = R"(
+        #noinline function leaf(int i) -> double { return double(i) * 0.5 + 1.0; }
+        function main() -> int {
+)" + held + "            const double s = " + sum + R"(;
+            return s == 115.0 ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;
+    const std::string fn = functionAsm(all, "main");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "xmm16") + countOf(fn, "xmm17") + countOf(fn, "xmm18") > 0);
+}
+
 // A call's result arrives in the return register. Bias repair priced only the copies the IR
 // names, and there is none from the return register, so moving the result off it looked free:
 // a rotation moved tre_fp's call results off xmm0 to join two phi copies, and each call pair

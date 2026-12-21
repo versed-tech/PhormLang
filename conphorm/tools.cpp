@@ -53,6 +53,8 @@
 #pragma comment(lib, "ws2_32.lib")
 #undef ERROR           // wingdi.h's, which DiagnosticSeverity::ERROR would expand
 #else
+#include <cerrno>      // ESRCH (testProcessAlive)
+#include <signal.h>    // kill (testProcessAlive)
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1234,6 +1236,35 @@ bool portIsFree(int port) { return bindPort(port, false); }
 static constexpr int kTestPortBase = 20000;
 static constexpr int kTestPortSpan = 12768;   // 20000..32767
 
+// Whether process `pid` still runs (a process we may not signal still runs).
+static bool testProcessAlive(int pid) {
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    const bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    return alive;
+#else
+    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno != ESRCH;
+#endif
+}
+
+// Removes the phorm_test_<pid> directories of processes that no longer run. A run that dies
+// (a crash, a signal, a killed gate leg) never reaches removeTestTempDir, and each leaves its
+// AOT images behind: a gate with crashing legs filled a 30 GB tmpfs, and later legs' links
+// failed with "No space left on device".
+static void sweepDeadTestTempDirs(const std::filesystem::path& sysTemp) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(sysTemp, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind("phorm_test_", 0) != 0) continue;
+        int pid = 0;
+        if (std::sscanf(name.c_str() + 11, "%d", &pid) != 1 || pid <= 0 || testProcessAlive(pid)) continue;
+        std::error_code rmEc;
+        std::filesystem::remove_all(it->path(), rmEc);   // best effort, as removeTestTempDir
+    }
+}
+
 // Resolved once, by the first caller. See the header for why a per-process
 // directory rather than a shared one.
 static std::filesystem::path computeTestTempDir() {
@@ -1249,6 +1280,7 @@ static std::filesystem::path computeTestTempDir() {
     char leaf[64];
     std::snprintf(leaf, sizeof(leaf), "phorm_test_%d", pid);
 
+    sweepDeadTestTempDirs(sysTemp);
     const std::filesystem::path mine = sysTemp / leaf;
     std::filesystem::create_directories(mine, ec);
     // Creation failing is not worth failing a run over: answer with the system temp

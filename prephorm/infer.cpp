@@ -3537,12 +3537,9 @@ std::string evex_reg_operands(const char* tmpl, const int regs[4], int64_t imm, 
     case FK::SSE_SS_MEM_LOAD: case FK::SSE_SS_MEM_STORE: case FK::SSE_PD_MEM_LOAD:                       \
     case FK::SSE_PD_MEM_STORE: case FK::SSE_NP_MEM_LOAD: case FK::SSE_NP_MEM_STORE:                      \
     case FK::MOV_RI_REG_IMM: case FK::MOV_RI_REG_IMM_WITH_IMM32SX: case FK::IMUL_RR_2OP:                 \
-    case FK::IMUL_RI_3OP: case FK::SHIFT_BY_SIZE_IMM: case FK::MOVX_RR_SIGNED: case FK::AVX_2OP_RR_XMM:  \
-    case FK::AVX_SCALAR_MEM_LOAD: case FK::AVX_SCALAR_MEM_STORE:                                         \
-    case FK::AVX_MASK_MEM_STORE: case FK::AVX_GATHER_RM_MEM: case FK::AVX_SCALAR_3OP_RR:                 \
-    case FK::AVX_SCALAR_3OP_RM_MEM: case FK::AVX_PMOVMSKB_YMM_R:                                         \
-    case FK::AVX_CVT_TO_FP: case FK::AVX_CVT_TO_FP_R32: case FK::AVX_CVT_FROM_FP:                        \
-    case FK::AVX_CVT_FROM_FP_R32: case FK::AVX_CVT_FROM_FP_MEM: case FK::AVX_SCALAR_3OP_RRI:             \
+    case FK::IMUL_RI_3OP: case FK::SHIFT_BY_SIZE_IMM: case FK::MOVX_RR_SIGNED:                           \
+    case FK::AVX_MASK_MEM_STORE: case FK::AVX_GATHER_RM_MEM: case FK::AVX_PMOVMSKB_YMM_R:                \
+    case FK::AVX_CVT_FROM_FP_MEM: case FK::AVX_SCALAR_3OP_RRI:                                           \
     case FK::AVX_GPR_FROM_XMM_RI: case FK::KMASK_FROM_GPR: case FK::GPR_FROM_KMASK: case FK::KMASK_RR: \
     case FK::KMASK_MEM_LOAD: case FK::KMASK_MEM_STORE: case FK::KMASK_3OP: case FK::KMASK_TEST_RR:     \
     case FK::KMASK_RRI
@@ -3563,6 +3560,11 @@ EvexForm evexFormOf(InstrDesc::FasmKind k) {
     };
     auto fixed128 = [&](std::initializer_list<const char*> t) {
         EvexForm f = reg(t);
+        f.fixed128 = true;
+        return f;
+    };
+    auto memFixed128 = [&](EvexMemShape s) {
+        EvexForm f = mem(s);
         f.fixed128 = true;
         return f;
     };
@@ -3607,6 +3609,18 @@ EvexForm evexFormOf(InstrDesc::FasmKind k) {
     // `vmovd` with an r64 as the W1 form).
     case FK::AVX_XMM_FROM_GPR:          return fixed128({"Xd, D1", "Xd, Q1"});
     case FK::AVX_GPR_FROM_XMM:          return fixed128({"Dd, X1", "Qd, X1"});
+    // The scalars (avx512.md P8): one length, 128 bits, whatever the instruction's size (EVEX.LIG),
+    // with the VEX probes' operand order. Their register forms as the GPR <-> xmm moves', their
+    // memory forms at xmm only (memFixed128).
+    case FK::AVX_SCALAR_3OP_RR:         return fixed128({"Xd, X1, X2"});
+    case FK::AVX_2OP_RR_XMM:            return fixed128({"Xd, X1"});
+    case FK::AVX_CVT_TO_FP:             return fixed128({"Xd, X1, Q2"});
+    case FK::AVX_CVT_TO_FP_R32:         return fixed128({"Xd, X1, D2"});
+    case FK::AVX_CVT_FROM_FP:           return fixed128({"Qd, X1"});
+    case FK::AVX_CVT_FROM_FP_R32:       return fixed128({"Dd, X1"});
+    case FK::AVX_SCALAR_MEM_LOAD:       return memFixed128(EvexMemShape::Load);
+    case FK::AVX_SCALAR_MEM_STORE:      return memFixed128(EvexMemShape::Store);
+    case FK::AVX_SCALAR_3OP_RM_MEM:     return memFixed128(EvexMemShape::ThreeOp);
     case FK::AVX_BROADCAST_RR:          return reg({"Zd, X1"});
     case FK::AVX_WIDEN_RR:              return reg({"Zd, Y1"});
     case FK::AVX_2OP_ASYM_XMM_YMM:      return reg({"Yd, Z1"});
@@ -3617,8 +3631,9 @@ EvexForm evexFormOf(InstrDesc::FasmKind k) {
     case FK::EVEX_CMP_K_RMI:            return mem(EvexMemShape::CmpK);   // EVEX only: no VEX twin
     case FK::EVEX_GATHER:               return mem(EvexMemShape::Gather);
     case FK::EVEX_GATHER_HALF_INDEX:    return mem(EvexMemShape::GatherHalf);
-    // Not probed: scalars (a question of register colour order), 128-bit inserts / extracts (different ops at
-    // zmm), and the VEX-only shapes (D7: blendv, movemask, masked moves, vector-mask gathers).
+    // Not probed: the scalar compare and round (EVEX writes a k register / is VRNDSCALE), 128-bit inserts /
+    // extracts (different ops at zmm), and the VEX-only shapes (D7: blendv, movemask, masked moves,
+    // vector-mask gathers).
     PREPHORM_CASES_NOT_A_PACKED_LENGTH_KIND:
     case FK::AVX_BLENDV_RR: case FK::AVX_EXTRACT_RRI: case FK::AVX_INSERT_RRI: case FK::AVX_INSERT_RM_MEM_I:
         return EvexForm{};
@@ -3664,8 +3679,11 @@ const char* vecLengthTemplateOf(InstrDesc::FasmKind k) {
     // A length that is not the size (scalars, the xmm-only form), GPR
     // operands, every length present (masked moves, gathers, the movemask), or no vector at all.
     PREPHORM_CASES_NOT_A_PACKED_LENGTH_KIND:
-    // A GPR <-> xmm move: 128 bits whatever its size (evexFormOf's fixed128).
+    // A GPR <-> xmm move and the scalars: 128 bits whatever the size (evexFormOf's fixed128).
     case FK::AVX_XMM_FROM_GPR: case FK::AVX_GPR_FROM_XMM:
+    case FK::AVX_SCALAR_3OP_RR: case FK::AVX_2OP_RR_XMM: case FK::AVX_CVT_TO_FP: case FK::AVX_CVT_TO_FP_R32:
+    case FK::AVX_CVT_FROM_FP: case FK::AVX_CVT_FROM_FP_R32: case FK::AVX_SCALAR_MEM_LOAD:
+    case FK::AVX_SCALAR_MEM_STORE: case FK::AVX_SCALAR_3OP_RM_MEM:
         return nullptr;
     default:
         throw std::logic_error("vecLengthTemplateOf: FasmKind " + std::to_string(static_cast<int>(k)) +
@@ -3863,24 +3881,28 @@ bool evex_n_at(const char* mnemonic, EvexMemShape shape, char width, int& n, std
     return true;
 }
 
-void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, InferResult& r) {
+void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, bool fixed128, InferResult& r) {
     // The tuple type: N at each length FASM has, scaling with the length (vector tuples) or
-    // constant (scalar and tuple forms). At least two lengths must say which.
+    // constant (scalar and tuple forms). At least two lengths must say which, but for a fixed-128
+    // form, whose one length (xmm) is its element's N.
     constexpr char kWidths[3] = {'x', 'y', 'z'};
-    int n[3];
+    int n[3] = {0, 0, 0};
     std::string err;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < (fixed128 ? 1 : 3); ++i)
         if (!evex_n_at(mnemonic, shape, kWidths[i], n[i], err)) {
             r = fail(err);
             return;
         }
-    if (n[2] == 0) {                                    // no zmm form: VEX-only (D7)
-        if (required) r = failf("`%s`: FASM has no zmm form of the named EVEX mnemonic", mnemonic);
+    // The length the rows are probed at, and N there.
+    const char rowWidth = fixed128 ? 'x' : 'z';
+    const int nRow = fixed128 ? n[0] : n[2];
+    if (nRow == 0) {                                    // no form at that length: VEX-only (D7)
+        if (required) r = failf("`%s`: FASM has no %cmm form of the named EVEX mnemonic", mnemonic, rowWidth);
         return;
     }
-    bool scales = true, constant = true;
-    int lengths = 0;
-    for (int i = 0; i < 3; ++i) {
+    bool scales = !fixed128, constant = true;
+    int lengths = fixed128 ? 2 : 0;
+    for (int i = 0; i < 3 && !fixed128; ++i) {
         if (n[i] == 0) continue;
         ++lengths;
         if (n[i] * (4 >> i) != n[2]) scales = false;    // x: n*4, y: n*2, z: n
@@ -3890,34 +3912,41 @@ void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, Inf
         r = failf("`%s` EVEX mem: N at xmm/ymm/zmm = %d/%d/%d gives no tuple rule", mnemonic, n[0], n[1], n[2]);
         return;
     }
-    const int n128 = scales ? n[2] / 4 : n[2];
+    const int n128 = scales ? n[2] / 4 : nRow;
     int log2n = 0;
     while ((1 << log2n) < n128) ++log2n;
     if ((1 << log2n) != n128 || log2n > 4) {
         r = failf("`%s` EVEX mem: N at 128 bits = %d, not a power of two up to 16", mnemonic, n128);
         return;
     }
-    const uint16_t tuple = static_cast<uint16_t>((log2n << Evex::kN128Shift) | (scales ? Evex::kNScales : 0));
+    const uint16_t fixedBit = fixed128 ? Evex::kFixed128 : 0;
+    const uint16_t tuple = static_cast<uint16_t>((log2n << Evex::kN128Shift) | (scales ? Evex::kNScales : 0) |
+                                                 fixedBit);
 
-    // The rows at zmm, one per displacement form: [base], [base + N] (disp8 1), [base + 0x10000].
-    // `modBits` is the ModR/M.mod FASM must write; `mod` the row's rule value for it.
+    // The rows at the probed length, one per displacement form: [base], [base + N] (disp8 1),
+    // [base + 0x10000]. `modBits` is the ModR/M.mod FASM must write; `mod` the row's rule value for it.
     struct Form { int64_t disp; ModRm::Mod mod; uint8_t modBits; uint8_t dispBytes; Predicate predicate; };
     const Form forms[3] = {
         {0, ModRm::Mod::MemNoDisp, 0b00, 0, Predicate::DISP_ZERO_BASE_OK},
-        {n[2], ModRm::Mod::MemDisp8, 0b01, 1, Predicate::DISP_FITS_I8},
+        {nRow, ModRm::Mod::MemDisp8, 0b01, 1, Predicate::DISP_FITS_I8},
         {0x10000, ModRm::Mod::MemDisp32, 0b10, 4, Predicate::ALWAYS},
     };
+    // Low registers and base rcx give the row; registers above 15 and base r9 a second probe. A
+    // fixed-128 form is VEX with low registers at its one length, so both of its probes are high.
+    struct Regs { int data, src, base; const char* baseName; };
+    constexpr Regs kRegsVec[2] = {{1, 3, 1, "rcx"}, {17, 25, 9, "r9"}};
+    constexpr Regs kRegsFixed[2] = {{17, 25, 1, "rcx"}, {30, 22, 9, "r9"}};
+    const Regs* kRegs = fixed128 ? kRegsFixed : kRegsVec;
+    const unsigned rowLL = fixed128 ? 0 : 2;
     SubInfer sub{};
-    sub.size = 64;
+    sub.size = fixed128 ? 16 : 64;
     for (uint8_t vi = 0; vi < 3; ++vi) {
         const Form& f = forms[vi];
-        // Low registers and base rcx give the row; registers above 15 and base r9 a second probe.
-        struct Regs { int data, src, base; const char* baseName; };
-        constexpr Regs kRegs[2] = {{1, 3, 1, "rcx"}, {17, 25, 9, "r9"}};
-        for (const Regs& g : kRegs) {
+        for (int gi = 0; gi < 2; ++gi) {
+            const Regs& g = kRegs[gi];
             const std::string addr = f.disp ? std::string(g.baseName) + " + " + std::to_string(f.disp) : g.baseName;
             std::vector<uint8_t> bytes;
-            if (!fasm_assemble(std::string(mnemonic) + " " + evex_mem_operands(shape, 'z', g.data, g.src, addr),
+            if (!fasm_assemble(std::string(mnemonic) + " " + evex_mem_operands(shape, rowWidth, g.data, g.src, addr),
                                bytes, err)) {
                 r = fail(err);
                 return;
@@ -3934,12 +3963,12 @@ void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, Inf
                                      : (ep.modrm & 7) == 1;
             const bool vvvvOk = gather ? (ep.vvvv & 0x0F) == 0
                               : !((shape == EvexMemShape::ThreeOp || shape == EvexMemShape::CmpK) && ep.vvvv != g.src);
-            if (ep.LL != 2 || ep.zba != (gather ? 1 : 0) || (ep.modrm >> 6) != f.modBits || !rmOk || !vvvvOk) {
+            if (ep.LL != rowLL || ep.zba != (gather ? 1 : 0) || (ep.modrm >> 6) != f.modBits || !rmOk || !vvvvOk) {
                 r = failf("`%s` EVEX mem: L'L=%u z/b/aaa=0x%X ModR/M=0x%02X vvvv=%u for %s", mnemonic, ep.LL,
                           ep.zba, ep.modrm, ep.vvvv, addr.c_str());
                 return;
             }
-            if (&g == &kRegs[0]) {
+            if (gi == 0) {
                 EncRow& row = add_row(sub, f.predicate);
                 row.opcode[0]  = ep.opcode_byte;
                 row.opcode_len = 1;
@@ -3983,13 +4012,15 @@ void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, Inf
     // it is a multiple of N whose quotient fits int8 (disp8Of's rule, which the dispatcher's
     // DISP_FITS_I8 reads). N*127 and -N*128 do; N*128, -N*129 and a non-multiple do not. Each
     // is checked against FASM's choice of form and kept as a probe of that row.
-    const int64_t N = n[2];
+    const int64_t N = nRow;
     for (const int64_t disp : {N * 127, N * 128, -N * 128, -N * 129, N * 3 + 1}) {
         const bool fits = disp % N == 0 && disp / N >= -128 && disp / N <= 127;
         const char* sign = disp < 0 ? " - " : " + ";
         const std::string addr = "rcx" + std::string(sign) + std::to_string(disp < 0 ? -disp : disp);
         std::vector<uint8_t> bytes;
-        if (!fasm_assemble(std::string(mnemonic) + " " + evex_mem_operands(shape, 'z', 1, 3, addr), bytes, err)) {
+        if (!fasm_assemble(std::string(mnemonic) + " " +
+                               evex_mem_operands(shape, rowWidth, kRegs[0].data, kRegs[0].src, addr),
+                           bytes, err)) {
             r = fail(err);
             return;
         }
