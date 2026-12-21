@@ -1371,10 +1371,9 @@ public:
                           std::source_location loc = std::source_location::current());
     void notePositiveFrameOffset(int32_t off, std::source_location loc);
 
-    // Emit a memset(dest, 0, size) call. Does NOT free destReg.
-    void emitMemset(VReg destReg, size_t bytes);
     // Fast zero-fill: the memset analog of emitInlineCopy. Inline sized stores
-    // of a zeroed GPR for small/medium regions (no call), memset for large.
+    // of a zeroed GPR for small/medium regions (no call), memset for large (a
+    // scratch-less MEM_ZERO until largeCopiesToCalls).
     void emitInlineZero(VReg destReg, size_t bytes);
     // The frame slot an IDENTIFIER names, or kNoStackSlot when the expression is
     // not a local with storage of its own.

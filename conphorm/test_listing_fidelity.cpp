@@ -98,10 +98,12 @@ import std;
 #noinline function urem8(u8 a, u8 b) -> u8 { return a % b; }
 #noinline function fpconst(double x) -> double { return x + 9.9; }
 #noinline function fpsub(double a, double b) -> double { return b - a; }
+// Indices known only at run time (k is 3): written and read at constants, the buffer is
+// optimized away and the frame has no page to probe.
 #noinline function bigframe(int k) -> int {
     u8<8192> buf;
-    buf[0] = u8(k);
-    buf[8191] = u8(k + 1);
+    buf[k - 3] = u8(k);
+    buf[8191 * (k - 2)] = u8(k + 1);
     return int(buf[0]) + int(buf[8191]);
 }
 #noinline function asmloop() -> i64 {

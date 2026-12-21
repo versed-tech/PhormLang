@@ -122,28 +122,44 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
 
 size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables) {
     const CallableInfo* memcpyFn = callables.builtins().mem_copy;
-    const TypeInfo::Signature& sig = memcpyFn->signature;
+    const CallableInfo* memsetFn = callables.builtins().mem_set;
+    const TypeInfo::Signature& cpySig = memcpyFn->signature;
+    const TypeInfo::Signature& setSig = memsetFn->signature;
     std::unique_ptr<VRegMinter> minter;
     size_t made = 0;
     for (auto& bp : cfg.blocks) {
         if (!bp->irBlock) continue;
         InstrVec& ins = bp->irBlock->instructions;
         for (size_t i = 0; i < ins.size(); ++i) {
-            if (ins[i].op != OpRegistry::MEM_COPY) continue;
+            const bool copy = ins[i].op == OpRegistry::MEM_COPY;
+            if (!copy && ins[i].op != OpRegistry::MEM_ZERO) continue;
             const int64_t n = ins[i].imm;
-            if (n <= 0 || classifyCopyTier(static_cast<size_t>(n)) != CopyTier::Memcpy) continue;
+            if (n <= 0) continue;
+            if (copy ? classifyCopyTier(static_cast<size_t>(n)) != CopyTier::Memcpy
+                     : classifyZeroTier(static_cast<size_t>(n)) != ZeroTier::Memzero)
+                continue;
             if (!minter) minter = std::make_unique<VRegMinter>(cfg);
             const VReg size = minter->mint(8, /*isSigned=*/false);
-            const Instruction call =
-                Instr::call(memcpyFn, {ins[i].rs1, ins[i].rs2, size}, {sig[1], sig[2], sig[3]}, NO_REG, false, -1, nullptr);
-            ins[i] = Instr::mov_ri(size, n);
-            ins.insert(ins.begin() + static_cast<std::ptrdiff_t>(i) + 1, call);
-            ++i;
+            InstrVec with;
+            if (copy) {
+                with.push_back(Instr::mov_ri(size, n));
+                with.push_back(Instr::call(memcpyFn, {ins[i].rs1, ins[i].rs2, size}, {cpySig[1], cpySig[2], cpySig[3]},
+                                           NO_REG, false, -1, nullptr));
+            } else {
+                const VReg zero = minter->mint(4, /*isSigned=*/true);   // memset's `int` fill byte
+                with.push_back(Instr::mov_ri(zero, 0));
+                with.push_back(Instr::mov_ri(size, n));
+                with.push_back(Instr::call(memsetFn, {ins[i].rs1, zero, size}, {setSig[1], setSig[2], setSig[3]},
+                                           NO_REG, false, -1, nullptr));
+            }
+            ins[i] = with[0];
+            ins.insert(ins.begin() + static_cast<std::ptrdiff_t>(i) + 1, with.begin() + 1, with.end());
+            i += with.size() - 1;
             ++made;
         }
     }
     if (made && cfgDebugActive())
-        CFG_DEBUG_PRINT("LibcallSimplify", "%s: %zu large MEM_COPY -> memcpy\n",
+        CFG_DEBUG_PRINT("LibcallSimplify", "%s: %zu large MEM_COPY / MEM_ZERO -> memcpy / memset\n",
                         cfg.function ? cfg.function->name.c_str() : "?", made);
     return made;
 }

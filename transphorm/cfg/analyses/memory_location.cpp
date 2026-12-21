@@ -56,6 +56,15 @@ bool isLocalSlot(const MemoryLocation& L) {
     return isLocalFrameSlot(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});
 }
 
+const TypeInfo* localObjectType(const MemoryLocation& L, const Function* fn) {
+    if (!fn || !isLocalSlot(L)) return nullptr;
+    // A Local slot id is `-offset` (see makeFrameSlot call sites): inverted, it is the key
+    // drop elaboration published.
+    const int32_t key = -static_cast<int32_t>(frameSlotIndex(FrameSlotId{static_cast<uint32_t>(L.frameSlot)}));
+    const auto it = fn->slotLayout.find(key);
+    return it == fn->slotLayout.end() ? nullptr : it->second;
+}
+
 bool isCalleeArgArea(const MemoryLocation& L) {
     if (L.frameSlot < 0) return false;
     const FrameSlotKind k = frameSlotKind(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});

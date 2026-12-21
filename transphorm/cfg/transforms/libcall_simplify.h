@@ -38,5 +38,8 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
 // an overlap check against the input). Only the emitted code wants the call: above the
 // inline tiers (classifyCopyTier's Memcpy) a MEM_COPY becomes `memcpy(dst, src, n)` here,
 // after the last optimization and before anything that places calls (CallSplits, CC
-// lowering). Returns how many it made.
+// lowering). A zero fill is the same: above the inline tiers (classifyZeroTier's Memzero) a
+// MEM_ZERO becomes `memset(dst, 0, n)` here, never earlier (a zeroed 5 KB local whose address
+// went to memset read as escaped, so no call could return into it in place). Returns how
+// many calls it made.
 size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables);

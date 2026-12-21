@@ -919,12 +919,12 @@ void lower_mem_zero(LowerCtx& ctx) {
         break;
     }
     case ZeroTier::Memzero:
-        // emitInlineZero emits a memset CALL for this tier, never a MEM_ZERO, so
-        // a Memzero-sized MEM_ZERO reaching here means the tier boundaries drifted
-        // between IRGen and now (mirrors lower_mem_copy's Memcpy guard).
+        // largeCopiesToCalls makes this tier's MEM_ZERO a memset CALL after the
+        // optimizations, so one reaching here means the tier boundaries drifted
+        // between then and now (mirrors lower_mem_copy's Memcpy guard).
         throw std::runtime_error(
             "lower_mem_zero : MEM_ZERO reached the Memzero tier (size="
-            + std::to_string(n) + ") -- emitInlineZero should have emitted a call");
+            + std::to_string(n) + ") -- largeCopiesToCalls should have made it a call");
     }
     ctx.replaceInstrWith(std::move(out));
 }

@@ -1241,19 +1241,14 @@ static void boundIndexedAccess(MemoryLocation& loc, const Function* fn) {
                         describeMemoryLocation(loc).c_str());
         return;
     }
-    // A Local slot id is `-offset` (see makeFrameSlot call sites), so invert it to
-    // recover the key drop elaboration published.
-    const int32_t key = -static_cast<int32_t>(frameSlotIndex(id));
-    auto it = fn->slotLayout.find(key);
-    if (it == fn->slotLayout.end() || !it->second) {
+    const TypeInfo* t = localObjectType(loc, fn);
+    if (!t) {
         CFG_DEBUG_PRINT("MSSA-extent",
-                        "  no bound for %s: no layout published for slot key %d"
+                        "  no bound for %s: no layout published for its slot"
                         " (%zu slots known)\n",
-                        describeMemoryLocation(loc).c_str(), key,
-                        fn->slotLayout.size());
+                        describeMemoryLocation(loc).c_str(), fn->slotLayout.size());
         return;
     }
-    const TypeInfo* t = it->second;
     if (loc.offset < 0 || static_cast<uint64_t>(loc.offset) >= t->size) {
         CFG_DEBUG_PRINT("MSSA-extent",
                         "  no bound for %s: offset outside %s (size %zu)\n",

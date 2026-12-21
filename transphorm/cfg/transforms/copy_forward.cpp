@@ -8,6 +8,7 @@
 #include <transphorm/ir_instruction.h>
 #include <transphorm/mem_operand.h>
 #include <transphorm/op_registry.h>
+#include <transphorm/type_info.h>   // TypeInfo (a returned local's size and alignment)
 
 #include <transphorm/cfg/analyses/memory_location.h>
 #include <transphorm/cfg/analyses/memory_ssa.h>
@@ -21,12 +22,13 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
 Flag kCopyForward{"copy-forward", FlagTier::Internal, CacheImpact::ModuleOutput, true,
-                  "repeat a local temporary's writes on the destination of its one whole copy, in place of the copy"};
+                  "replace a local temporary's one whole copy: repeat its writes on the destination, or return its call into it"};
 
 std::vector<DependencyRunner> CopyForward::dependencies() {
     // MemorySSA and ReachingDefs are fetched in run().
@@ -57,6 +59,7 @@ struct CopyForwardRun {
     std::vector<Read> otherReads{};
     void addRead(const MemoryAccess* acc, const MemoryLocation& loc);
     bool readsSource(const Read& r, const MemoryLocation& src, const MemoryAccess* copy) const;
+    bool readsReturnedLocal(const Read& r, const MemoryLocation& src, const MemoryAccess* copy) const;
     std::vector<const MemoryAccess*> calls{};
     bool readsAll{};
     // A write to repeat: the instruction's index in the copy's block and the bytes of the
@@ -68,7 +71,9 @@ struct CopyForwardRun {
 
     VRegMinter& mint() { if (!minter) minter.emplace(cfg); return *minter; }
     void collectReads();
-    bool readElsewhere(const MemoryLocation& src, const MemoryAccess* copy) const;
+    bool readElsewhere(const MemoryLocation& src, const MemoryAccess* copy, const MemoryAccess* writer) const;
+    const char* callSlot(CFGBlock* blk, int copyIdx, const MemoryLocation& src, const MemoryLocation& dst);
+    VReg addressAt(const InstrVec& ins, int before, int at, VReg v, InstrVec& out);
     const char* writesOf(CFGBlock* blk, int copyIdx, const MemoryLocation& src, std::vector<Write>& writes) const;
     int wholeCopyInto(CFGBlock* blk, int copyIdx, const MemoryLocation& src) const;
     const char* sourceUnwritten(CFGBlock* blk, int from, int to, const MemoryLocation& s) const;
@@ -112,31 +117,72 @@ bool CopyForwardRun::readsSource(const Read& r, const MemoryLocation& src, const
     return (!r.acc || r.acc != copy) && alias(r.loc, src, &mssa.escInfo) != AliasResult::NoAlias;
 }
 
-// Does anything but `copy` read a byte of `src` (an exact range of a local, forward's)?
-bool CopyForwardRun::readElsewhere(const MemoryLocation& src, const MemoryAccess* copy) const {
-    if (readsAll) return true;
+// For the call slot, whose source is a local only one call's hidden return pointer leaves the
+// function through: a load through a pointer the caller did not derive from that local cannot
+// read it. alias() answers MayAlias there (pointerReachWhy: the call writes the slot through
+// its pointer), but that call is the writer being moved, and no callee can retain the pointer
+// (MemorySSAResult::callCanReach), so the only other pointers to the local are the caller's
+// own derivations from its address. Loads through the world pointer in the robots narrowphase
+// kept every pair result's 5 KB copy.
+bool CopyForwardRun::readsReturnedLocal(const Read& r, const MemoryLocation& src, const MemoryAccess* copy) const {
+    if (!readsSource(r, src, copy)) return false;
+    if (r.loc.wildcard || r.loc.frameSlot >= 0 || r.loc.root == NO_REG) return true;
+    const auto it = mssa.escInfo.slotDerivedAddrs.find(r.loc.root);
+    return it != mssa.escInfo.slotDerivedAddrs.end() && it->second == src.frameSlot;
+}
+
+// Does anything but `copy` read a byte of `src` (an exact range of a local, forward's)? A call
+// that can reach it counts, except `writer` (null: none), the call returning into it.
+bool CopyForwardRun::readElsewhere(const MemoryLocation& src, const MemoryAccess* copy,
+                                   const MemoryAccess* writer) const {
+    if (readsAll) {
+        CFG_DEBUG_PRINT("CopyForward", "  %s: an opaque access reads every local\n", fnName);
+        return true;
+    }
     for (const MemoryAccess* c : calls)
-        if (mssa.callCanReach(src, c)) return true;
+        if (c != writer && mssa.callCanReach(src, c)) {
+            CFG_DEBUG_PRINT("CopyForward", "  %s: %s can reach %s\n", fnName,
+                            renderInstr(c->block->irBlock->instructions[static_cast<size_t>(c->instrIndex)]).c_str(),
+                            describeMemoryLocation(src).c_str());
+            return true;
+        }
+    // With a writer, the source is that call's returned local (readsReturnedLocal).
+    auto reads = [&](const Read& r) {
+        return writer ? readsReturnedLocal(r, src, copy) : readsSource(r, src, copy);
+    };
     bool found = false;
-    for (const Read& r : otherReads) found = found || readsSource(r, src, copy);
+    for (const Read& r : otherReads) found = found || reads(r);
     int64_t lo = 0;
     uint32_t n = 0;
     if (!boundedSpan(src, lo, n)) {
-        for (const SpanRead& s : spanReads) found = found || readsSource(s.r, src, copy);
+        for (const SpanRead& s : spanReads) found = found || reads(s.r);
     } else {
         // the spans starting before lo + n and ending after lo
         auto it = std::lower_bound(spanReads.begin(), spanReads.end(), lo - static_cast<int64_t>(maxSpan) + 1,
                                    [](const SpanRead& s, int64_t v) { return s.lo < v; });
         for (; !found && it != spanReads.end() && it->lo < lo + static_cast<int64_t>(n); ++it)
-            if (it->lo + static_cast<int64_t>(it->n) > lo) found = readsSource(it->r, src, copy);
+            if (it->lo + static_cast<int64_t>(it->n) > lo) found = reads(it->r);
     }
     if (phorm_verify::enabled()) {
         bool full = false;
-        for (const Read& r : otherReads) full = full || readsSource(r, src, copy);
-        for (const SpanRead& s : spanReads) full = full || readsSource(s.r, src, copy);
+        for (const Read& r : otherReads) full = full || reads(r);
+        for (const SpanRead& s : spanReads) full = full || reads(s.r);
         if (full != found)
             throw std::logic_error("CopyForward: the span index changed readElsewhere's answer for " +
                                    describeMemoryLocation(src) + " in " + fnName);
+    }
+    if (found && cfgDebugActive()) {
+        auto report = [&](const Read& r) {
+            if (!reads(r)) return false;
+            CFG_DEBUG_PRINT("CopyForward", "  %s: %s reads %s (%s)\n", fnName,
+                            r.acc ? renderInstr(r.acc->block->irBlock->instructions[static_cast<size_t>(r.acc->instrIndex)]).c_str()
+                                  : "a load",
+                            describeMemoryLocation(src).c_str(), describeMemoryLocation(r.loc).c_str());
+            return true;
+        };
+        bool shown = false;
+        for (const Read& r : otherReads) shown = shown || report(r);
+        for (const SpanRead& s : spanReads) shown = shown || report(s.r);
     }
     return found;
 }
@@ -245,6 +291,90 @@ const char* CopyForwardRun::sourceUnwritten(CFGBlock* blk, int from, int to, con
     return nullptr;
 }
 
+// The value `v` has at ins[at] (it is used there), computed at ins[before] instead: `v` itself
+// when no instruction in (before, at) defines it; else its LEA there, made again into `out` over
+// its inputs at `before` (SSA: the one def). NO_REG when some def there is not a LEA.
+VReg CopyForwardRun::addressAt(const InstrVec& ins, int before, int at, VReg v, InstrVec& out) {
+    for (int j = before + 1; j < at; ++j) {
+        const Instruction& d = ins[static_cast<size_t>(j)];
+        if (d.rd != v) continue;
+        if (d.op != Op::LEA_R) return NO_REG;
+        Instruction again = d;
+        for (VReg* in : { &again.rs1, &again.rs2 }) {
+            if (*in == NO_REG) continue;
+            *in = addressAt(ins, before, j, *in, out);
+            if (*in == NO_REG) return NO_REG;
+        }
+        again.rd = mint().mintLike(d.rd);
+        out.push_back(again);
+        return again.rd;
+    }
+    return v;
+}
+
+// THE CALL SLOT (LLVM MemCpyOpt's call-slot optimization): `t = f(...); d = t;`, where the
+// local t is written only by f, as its hidden return destination, and read only by this
+// copy. f returns into d instead and the copy goes. Sound when f can neither read nor write
+// d (MemorySSA's callCanReach for that call: d's address never leaves the function, and
+// is no other call's return destination it could be confused with), nothing between the
+// call and the copy touches t or d, and d is aligned as f's return type. Bytes f leaves
+// unwritten (a `noinit` result) keep d's old value instead of t's: undefined either way.
+// Null when the edits are recorded; otherwise why not.
+const char* CopyForwardRun::callSlot(CFGBlock* blk, int copyIdx, const MemoryLocation& src,
+                                     const MemoryLocation& dst) {
+    const auto& ins = blk->irBlock->instructions;
+    const Instruction& copy = ins[static_cast<size_t>(copyIdx)];
+    if (!isExactLocalRange(src) || src.offset != 0) return "its source is not the start of a local";
+    const TypeInfo* rt = localObjectType(src, cfg.function);
+    if (!rt || rt->size != static_cast<uint64_t>(copy.imm)) return "its source is not a whole local";
+    const auto writers = mssa.sretWriters.find(src.frameSlot);
+    if (!mssa.sretOnlySlots.count(src.frameSlot) || writers == mssa.sretWriters.end() || writers->second.size() != 1)
+        return "its source is not one call's return destination alone";
+    if (!isExactLocalRange(dst)) return "its destination is not an exact range of a local";
+    const TypeInfo* dt = localObjectType(dst, cfg.function);
+    if (!dt || rt->alignment == 0 || dt->alignment < rt->alignment || dst.offset % static_cast<int64_t>(rt->alignment) != 0)
+        return "its destination is not aligned as the returned value";
+
+    // The call: the newest access before the copy that touches the local. Nothing between
+    // may touch the destination either (a read there would see the new value).
+    int callIdx = -1;
+    for (int j = copyIdx - 1; j >= 0 && callIdx < 0; --j) {
+        const MemoryAccess* a = mssa.accessFor(blk, j);
+        if (!a || ins[static_cast<size_t>(j)].op == OpRegistry::NOP) continue;
+        if (accessIsCall(a)) {
+            if (writers->second.count(MemorySSAResult::key(blk, j))) {
+                callIdx = j;
+                continue;
+            }
+            if (mssa.callCanReach(dst, a)) return "a call between may touch the destination";
+            continue;   // the local: its one writer's alone
+        }
+        if (a->loc.wildcard) return "an opaque access between the call and the copy";
+        if (alias(a->loc, dst, &mssa.escInfo) != AliasResult::NoAlias ||
+            alias(a->loc, src, &mssa.escInfo) != AliasResult::NoAlias)
+            return "an access between the call and the copy touches the local or the destination";
+    }
+    if (callIdx < 0) return "the call returning into the local is not in the copy's block";
+    const MemoryAccess* callAcc = mssa.accessFor(blk, callIdx);
+    if (mssa.callCanReach(dst, callAcc)) return "the call may read or write the destination";
+    if (readElsewhere(src, mssa.accessFor(blk, copyIdx), callAcc)) return "the local is read elsewhere";
+    if (edited(blk, callIdx)) return "the call is already being rewritten";
+
+    // The destination's address at the call: defined before it, or by LEAs between the two
+    // (`o.s`: the slot's, then +8), made again ahead of the call over the same inputs.
+    InstrVec atCall;
+    const VReg dstAddr = addressAt(ins, callIdx, copyIdx, copy.rs1, atCall);
+    if (dstAddr == NO_REG) return "the destination's address is not LEAs over values from before the call";
+    Instruction call = ins[static_cast<size_t>(callIdx)];
+    call.callArgs[0] = dstAddr;
+    atCall.push_back(call);
+    CFG_DEBUG_PRINT("CopyForward", "  %s %s:%d %s: %s returns into its destination\n", fnName,
+                    blockId(blk).c_str(), copyIdx, renderInstr(copy).c_str(), renderInstr(call).c_str());
+    edits.push_back({blk, callIdx, std::move(atCall)});
+    edits.push_back({blk, copyIdx, {Instr::nop()}});
+    return nullptr;
+}
+
 bool CopyForwardRun::edited(CFGBlock* blk, int idx) const {
     for (const Edit& e : edits)
         if (e.blk == blk && e.idx == idx) return true;
@@ -254,19 +384,22 @@ bool CopyForwardRun::edited(CFGBlock* blk, int idx) const {
 void CopyForwardRun::forward(CFGBlock* blk, int copyIdx) {
     const auto& ins = blk->irBlock->instructions;
     const Instruction& copy = ins[static_cast<size_t>(copyIdx)];
-    auto decline = [&](const char* why) {
+    auto decline = [&](const std::string& why) {
         CFG_DEBUG_PRINT("CopyForward", "  %s %s:%d keeps %s -- %s\n", fnName, blockId(blk).c_str(), copyIdx,
-                        renderInstr(copy).c_str(), why);
+                        renderInstr(copy).c_str(), why.c_str());
     };
-    if (copy.imm <= 0 || copy.imm > 64) return decline("longer than 64 bytes");
+    if (copy.imm <= 0) return decline("no bytes");
     if (!x64::isVirtualReg(copy.rs1)) return decline("its destination is not a virtual register");
     const MemoryLocation src = rangeLoc(copy.rs2, blk, static_cast<size_t>(copyIdx), rd, copy.imm, cfg.function);
+    const MemoryLocation dst = rangeLoc(copy.rs1, blk, static_cast<size_t>(copyIdx), rd, copy.imm, cfg.function);
+    const char* noCallSlot = callSlot(blk, copyIdx, src, dst);
+    if (!noCallSlot) return;
+    if (copy.imm > 64) return decline(std::string("longer than 64 bytes; no call slot: ") + noCallSlot);
     if (!isExactLocalRange(src)) return decline("its source is not an exact range of a local");
     if (mssa.escapedFrameSlots.count(src.frameSlot) || mssa.sretOnlySlots.count(src.frameSlot))
-        return decline("the local's address leaves the function");
-    const MemoryLocation dst = rangeLoc(copy.rs1, blk, static_cast<size_t>(copyIdx), rd, copy.imm, cfg.function);
+        return decline(std::string("the local's address leaves the function; no call slot: ") + noCallSlot);
     if (alias(dst, src, &mssa.escInfo) != AliasResult::NoAlias) return decline("its destination may be the local");
-    if (readElsewhere(src, mssa.accessFor(blk, copyIdx))) return decline("the local is read elsewhere");
+    if (readElsewhere(src, mssa.accessFor(blk, copyIdx), nullptr)) return decline("the local is read elsewhere");
 
     // A COPY OF A COPY. When the local's bytes are all one earlier MEM_COPY's, from S, this
     // copy can read S itself, and the first copy, whose result nothing else reads, goes.

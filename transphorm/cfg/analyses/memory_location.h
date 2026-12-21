@@ -263,6 +263,11 @@ int64_t comparisonOffset(const MemoryLocation& L);
 // the same predicate the alias code uses, not a re-spelled frameSlotKind check.
 bool isLocalSlot(const MemoryLocation& L);
 
+// The type of the composite frame local whose slot is `L`'s (Function::slotLayout, published
+// by drop elaboration from the STACK_ALLOC markers), or null: not a Local, or no composite
+// local starts at that slot. `L.offset` counts from that object's start.
+const TypeInfo* localObjectType(const MemoryLocation& L, const Function* fn);
+
 // Is this location in the area a call's callee owns: the outgoing stack arguments (and
 // Win64's shadow space)? The callee reads its stack arguments there and may write them,
 // though no address of the area is ever passed to it, so every call reaches it.

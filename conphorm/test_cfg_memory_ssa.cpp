@@ -1438,6 +1438,139 @@ TEST_CASE("CopyForward: a copy out of a local temporary writes its destination d
     if (runsAtLevel(4)) copyForwardTemporaryAt(4);
 }
 
+// The call slot: `d = f(...)` with a large result returns into a temporary that is then
+// copied whole into d (the robots narrowphase copied 5 KB after every pair call). When f
+// cannot reach d, f returns into d and the copy goes. When it can (d passed to f by value or
+// by pointer), or d is read between the call and the copy, the copy stays: f writing its
+// result over d would change what it reads.
+TEST_CASE("CopyForward: a call returns its large result straight into the assigned local",
+          "[cfg][memssa][copyfwd][exec]") {
+    const char* src = R"(
+        struct Row { i64 a; double d; double<3> p; }
+        struct Set { i64 count; Row<64> rows; }
+        struct Outer { i64 tag; Set s; }
+
+        #noinline function make(i64 k) -> Set {
+            Set r;
+            r.count = k % 5;
+            for 0..r.count : i { r.rows[i].a = k + i; r.rows[i].d = i; r.rows[i].p[2] = 0.5; }
+            return r;
+        }
+        #noinline function other(i64 k) -> Set {
+            Set r;
+            r.count = 1;
+            r.rows[0].a = -k;
+            return r;
+        }
+        // The result's rows are the argument's shifted up by one: returned over the argument,
+        // each row would read one already shifted.
+        #noinline function shift(Set s, i64 k) -> Set {
+            Set r;
+            r.count = s.count + 1;
+            for 0..s.count : i { r.rows[i + 1] = s.rows[i]; }
+            r.rows[0].a = k;
+            return r;
+        }
+        #noinline function grow(const Set* s, i64 k) -> Set {
+            Set r;
+            r.count = s.count + 1;
+            for 0..s.count : i { r.rows[i + 1] = s.rows[i]; }
+            r.rows[0].a = k;
+            return r;
+        }
+        function weigh(const Set* s) -> i64 {
+            i64 w = 0;
+            for 0..s.count : i { w = w * 7 + s.rows[i].a + i64(s.rows[i].d) + i64(s.rows[i].p[2] * 2.0); }
+            return w * 100 + s.count;
+        }
+        function weighAll(i64 n) -> i64 {
+            i64 w = 0;
+            for 0..n : k { const Set m = make(k); const Set o = other(k); w += k % 2 == 0 ? weigh(&m) : weigh(&o); }
+            return w;
+        }
+
+        // Forwarded: two producers into one local, in a loop.
+        #noinline function assign_loop(i64 n) -> i64 {
+            Set ps;
+            i64 w = 0;
+            for 0..n : k {
+                if (k % 2 == 0) { ps = make(k); } else { ps = other(k); }
+                w += weigh(&ps);
+            }
+            return w;
+        }
+        // Forwarded past loads through a pointer parameter (the narrowphase's world pointer):
+        // the call's returned local is out of their reach.
+        #noinline function through_pointer(const Set* base, i64 n) -> i64 {
+            Set ps;
+            i64 w = 0;
+            for 0..n : k {
+                ps = make(k + base.count);
+                w += weigh(&ps) + base.rows[0].a;
+            }
+            return w;
+        }
+        // Forwarded into a field of a larger local.
+        #noinline function into_field(i64 k) -> i64 {
+            Outer o;
+            o.tag = 3;
+            o.s = make(k);
+            return weigh(&o.s) * 10 + o.tag;
+        }
+        // Declined: the destination is the call's argument, by value and by pointer.
+        #noinline function by_value(i64 n) -> i64 {
+            Set ps;
+            for 0..n : k { ps = shift(ps, k); }
+            return weigh(&ps);
+        }
+        #noinline function by_pointer(i64 n) -> i64 {
+            Set ps;
+            for 0..n : k { ps = grow(&ps, k); }
+            return weigh(&ps);
+        }
+        // Declined: the destination is read between the call and the copy.
+        #noinline function read_between(i64 k) -> i64 {
+            Set ps = other(k);
+            const Set t = make(k);
+            const i64 before = weigh(&ps);
+            ps = t;
+            return before * 1000 + weigh(&ps);
+        }
+
+        function main() -> int {
+            int bad = 0;
+            if (assign_loop(9) != weighAll(9)) { bad |= 1; }
+            const Set m = make(4);
+            if (into_field(4) != weigh(&m) * 10 + 3) { bad |= 2; }
+            const Set b = other(5);
+            i64 expect = 0;
+            for 0..6 : k { const Set e = make(k + 1); expect += weigh(&e) - 5; }
+            if (through_pointer(&b, 6) != expect) { bad |= 32; }
+            // Rows hold the step that put them there, newest first: 3, 2, 1, 0.
+            if (by_value(4) != ((3 * 7 + 2) * 7 + 1) * 7 * 100 + 4) { bad |= 4; }
+            if (by_pointer(4) != ((3 * 7 + 2) * 7 + 1) * 7 * 100 + 4) { bad |= 8; }
+            const Set o = other(6);
+            const Set m6 = make(6);
+            if (read_between(6) != weigh(&o) * 1000 + weigh(&m6)) { bad |= 16; }
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the memory passes are -O2's
+    for (const char* fn : { "assign_loop@", "into_field@", "through_pointer@" }) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(body);
+        REQUIRE(!body.empty());
+        CHECK(body.find("name=memcpy") == std::string::npos);
+    }
+    for (const char* fn : { "by_value@", "by_pointer@", "read_between@" }) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(body);
+        REQUIRE(!body.empty());
+        CHECK(body.find("name=memcpy") != std::string::npos);
+    }
+}
+
 // A small struct or enum that arrives in a register (a call's result, a by-value parameter) is
 // stored whole and read back a field at a time. Each of those loads lies inside the stored
 // register, so it is a shift and an extension of that register, and the slot then has no

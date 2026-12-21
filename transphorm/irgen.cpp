@@ -4519,20 +4519,6 @@ void IRGen::emitInlineCopyBytes(VReg destReg, VReg srcReg, size_t bytes) {
     }
 }
 
-void IRGen::emitMemset(VReg destReg, size_t bytes) {
-    // Declared `int` then `size_t` in argTypes below.
-    VReg zeroReg = allocGprFor(types_.builtins().t_int);
-    VReg sizeReg = allocGprFor(types_.builtins().t_size_t);
-    emit(Instr::mov_ri(zeroReg, 0));
-    emit(Instr::mov_ri(sizeReg, static_cast<int64_t>(bytes)));
-    std::vector<VReg> args = {destReg, zeroReg, sizeReg};
-    std::vector<TypeInfo::ConstPointer> argTypes = {
-        types_.builtins().t_byte_ptr, types_.builtins().t_int, types_.builtins().t_size_t};
-    emit(Instr::call(callables_.builtins().mem_set, args, std::move(argTypes), NO_REG, false, -1, nullptr));
-    freeGpr(zeroReg);
-    freeGpr(sizeReg);
-}
-
 void IRGen::discardEmptyScope(BasicBlock* beginBlock, size_t beginIdx) {
     if (!scopeIdStack_.empty()) scopeIdStack_.pop_back();
     if (!scopeBeginBlock_.empty()) scopeBeginBlock_.pop_back();
@@ -4556,7 +4542,11 @@ void IRGen::emitInlineZero(VReg destReg, size_t bytes) {
     // MEM_ZERO, whose scratch register in rd must match the tier (GPR for Scalar,
     // XMM/YMM for the vector tiers). The default LARGE path is the Memzero tier
     // -- a plain memset(dst,0,n) CALL, a leaf that owns the register file and
-    // beats a long inline store chain that would save/restore its scratch.
+    // beats a long inline store chain that would save/restore its scratch. It is
+    // a MEM_ZERO here, with no scratch, and becomes the call only after the
+    // optimizations (largeCopiesToCalls), as the large MEM_COPY does: as a call,
+    // the local's address would read as escaped, and no alias proof could see
+    // the object it zeroes (a 5 KB result a call returns into, the call slot).
     // Storing zero is freeze-safe (a null store, never a bad pointer), so --
     // unlike copies -- there is no pointer-classification hazard; MEM_ZERO exists
     // to (a) get an allocator-colored vector scratch and (b) share the copy
@@ -4565,16 +4555,12 @@ void IRGen::emitInlineZero(VReg destReg, size_t bytes) {
     // fill-byte broadcast.
     if (bytes == 0) return;
     ZeroTier tier = classifyZeroTier(bytes);
-    if (tier == ZeroTier::Memzero) {          // default large-fill path: a call
-        emitMemset(destReg, bytes);
-        return;
-    }
     VReg tmp = NO_REG;
     switch (tier) {
         case ZeroTier::Scalar:  tmp = allocGprWord();   break;   // 8-byte chunk temp
         case ZeroTier::Vec128:  tmp = allocXmmChunk(16); break;
         case ZeroTier::Ymm:     tmp = allocXmmChunk(32); break;
-        case ZeroTier::Memzero: break;                     // handled above
+        case ZeroTier::Memzero: break;                     // no scratch: a call later
     }
     Instruction mz;
     mz.op  = OpRegistry::MEM_ZERO;
@@ -4583,7 +4569,7 @@ void IRGen::emitInlineZero(VReg destReg, size_t bytes) {
     mz.imm = static_cast<int64_t>(bytes);      // byte count
     emit(mz);
     if (tier == ZeroTier::Scalar) freeGpr(tmp);
-    else                          freeXmm(tmp);
+    else if (tmp != NO_REG)       freeXmm(tmp);
 }
 
 // =========================================================================

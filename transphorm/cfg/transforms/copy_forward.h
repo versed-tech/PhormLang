@@ -16,6 +16,13 @@
 // temporary's writes and the copy can observe a difference, and no question arises of
 // what may alias the destination there.
 //
+// THE CALL SLOT. `d = f(...)` returns into a temporary that is then copied into d: when
+// the temporary is only f's hidden return destination and only the copy reads it, f returns
+// into d itself, provided f cannot reach d (its address never leaves the function), nothing
+// between the call and the copy touches either, and d is aligned as f's result. Any size:
+// the robots narrowphase copied a 5 KB result after every pair call (LLVM MemCpyOpt's
+// call-slot optimization).
+//
 // Declined, each traced:
 //   * the source is not an exact range of a frame local whose address stays in the
 //     function, or is longer than 64 bytes;
