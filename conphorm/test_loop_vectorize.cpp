@@ -3644,7 +3644,7 @@ static const char* kVecBoxMullerSrc = R"(
     #noinline function log_one(double v) -> double { return log(v); }
     function main() -> int {
         u64<512> a;
-        u64 s = u64(0x9E3779B97F4A7C15);
+        u64 s = 0x9E3779B97F4A7C15;
         for 0..512 : k { s = s * u64(6364136223846793005) + u64(1442695040888963407); a[k] = s; }
         double<512> y;
         double<512> z;
@@ -3750,7 +3750,7 @@ static const char* kVecLaneDrawSrc = R"(
         u64<200> b;
         u32<200> c;
         u32<200> d;
-        u64 s = u64(0x9E3779B97F4A7C15);
+        u64 s = 0x9E3779B97F4A7C15;
         for 0..200 : k { s = s * u64(6364136223846793005) + u64(1442695040888963407); a[k] = s; c[k] = u32(s >> u64(17)); }
         for 0..131 : n {
             rot64(&a[0], &b[0], i64(n));
@@ -3877,7 +3877,7 @@ static const char* kVecI64ConvertSrc = R"(
         i64* s = alloc(size_t(N) * 8);
         double* y = alloc(size_t(N) * 8);
         float* f = alloc(size_t(N) * 4);
-        u64 g = u64(0x9E3779B97F4A7C15);
+        u64 g = 0x9E3779B97F4A7C15;
         for 0..N : k {
             g = g * u64(6364136223846793005) + u64(1442695040888963407);
             a[k] = g;
@@ -3978,7 +3978,7 @@ static const char* kVecDwordToF32Src = R"(
         u32<1031> u;   // nf reads one past a chunk's end (its odd tail's partner)
         i32<1030> s;
         float<1030> y;
-        u64 g = u64(0x9E3779B97F4A7C15);
+        u64 g = 0x9E3779B97F4A7C15;
         for 0..N : k {
             g = g * u64(6364136223846793005) + u64(1442695040888963407);
             u[k] = u32(g >> u64(32));
@@ -8449,7 +8449,7 @@ TEST_CASE("LoopVec: math's IEEE ops widen, f64 and f32", "[vec][loopvec][math][v
                     if (k == 11) { v_div(x, y, z, n); }
                     if (k == 12) { f_div(xf, yf, zf, n); }
                     for 0..40 : i {
-                        h = h * 31 + i64(bit_cast<u64>(z[i]) >> 20) + i64(bit_cast<u32>(zf[i]));
+                        h = h * 31 + i64(bit_cast<u64>(z[i]) >> 20) + bit_cast<u32>(zf[i]);
                         h = h & 0x3FFFFFFFFFFF;
                     }
                 }
@@ -8719,6 +8719,104 @@ TEST_CASE("SLP: a 4-row panel's transposed reduction and gathered rows become ve
     CHECK(countOf(fn, "vmulsd") == 0);
 }
 
+// The same pairwise reduction of four rows' accumulators in gemv's shape (blas dot4): each sum
+// goes on as a scalar, into a tail loop's chain and a strided update of y, never into a lane-wise
+// op. Transposed, the four sums take 8 shuffles and 3 adds and then 4 extracts: as many
+// instructions as each vector's own fold (extract and add, twice) and a longer chain, +2.6%
+// cycles on a gemv at the robots solver's shapes. So no transpose: four folds. Every bit against
+// one row at a time.
+TEST_CASE("SLP: four rows' sums that go on as scalars are each vector's own fold, not a transpose",
+          "[vec][slp][exec]") {
+    const std::string src = R"(
+        import memory;   // bit_cast
+        #noinline function rows4(const double* a, i64 lda, const double* x, i64 n, double alpha, double* y,
+                                 i64 incy) -> void {
+            const double* r0 = a;
+            const double* r1 = a +@ lda;
+            const double* r2 = a +@ 2 * lda;
+            const double* r3 = a +@ 3 * lda;
+            double<4> s0;
+            double<4> s1;
+            double<4> s2;
+            double<4> s3;
+            for 0..4 : q { s0[q] = 0.0; s1[q] = 0.0; s2[q] = 0.0; s3[q] = 0.0; }
+            const i64 m = n - n % 4;
+            i64 j = 0;
+            while (j < m) {
+                for 0..i64(4) : q {
+                    s0[q] += r0[j + q] * x[j + q];
+                    s1[q] += r1[j + q] * x[j + q];
+                    s2[q] += r2[j + q] * x[j + q];
+                    s3[q] += r3[j + q] * x[j + q];
+                }
+                j += 4;
+            }
+            double d0 = (s0[0] + s0[2]) + (s0[1] + s0[3]);
+            double d1 = (s1[0] + s1[2]) + (s1[1] + s1[3]);
+            double d2 = (s2[0] + s2[2]) + (s2[1] + s2[3]);
+            double d3 = (s3[0] + s3[2]) + (s3[1] + s3[3]);
+            for m..n : t {
+                d0 += r0[t] * x[t];
+                d1 += r1[t] * x[t];
+                d2 += r2[t] * x[t];
+                d3 += r3[t] * x[t];
+            }
+            y[0] += alpha * d0;
+            y[incy] += alpha * d1;
+            y[2 * incy] += alpha * d2;
+            y[3 * incy] += alpha * d3;
+        }
+        // The same sums as sixteen chains of one array (fp-contract fuses a loop's products only
+        // with eight chains or more, so the reference keeps rows4's count), each row's reduced,
+        // finished and added one at a time.
+        #noinline function ref4(const double* a, i64 lda, const double* x, i64 n, double alpha, double* y,
+                                i64 incy) -> void {
+            double<16> s;
+            for 0..16 : q { s[q] = 0.0; }
+            const i64 m = n - n % 4;
+            i64 j = 0;
+            while (j < m) {
+                for 0..i64(16) : q { s[q] += a[(q / 4) * lda + j + q % 4] * x[j + q % 4]; }
+                j += 4;
+            }
+            for 0..i64(4) : r {
+                double d = (s[4 * r] + s[4 * r + 2]) + (s[4 * r + 1] + s[4 * r + 3]);
+                for m..n : t { d += a[r * lda + t] * x[t]; }
+                y[r * incy] += alpha * d;
+            }
+        }
+        function main() -> int {
+            const i64 lda = 40;
+            double* a = alloc(size_t(4 * lda) * 8);
+            double* x = alloc(size_t(lda) * 8);
+            double* y = alloc(size_t(12) * 8);
+            double* ry = alloc(size_t(12) * 8);
+            u64 g = 0x9E3779B97F4A7C15;
+            for 0..4 * lda : k {
+                g = g * u64(6364136223846793005) + u64(1442695040888963407);
+                a[k] = double(g >> 11) * (1.0 / 9007199254740992.0) - 0.5;
+            }
+            for 0..lda : k { x[k] = 0.25 + 0.01 * double(k % 7); }
+            int bad = 0;
+            for 21..lda : n {   // tails of 0 to 3
+                for 0..12 : k { y[k] = 0.5; ry[k] = 0.5; }
+                rows4(a, lda, x, n, 1.5, y, 3);
+                ref4(a, lda, x, n, 1.5, ry, 3);
+                for 0..12 : k { if (bit_cast<u64>(y[k]) != bit_cast<u64>(ry[k])) { bad += 1; } }
+            }
+            free(a); free(x); free(y); free(ry);
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the SSA pipeline's SLP runs at -O2
+    const std::string fn = functionAsm(all, "rows4@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "vperm2f128") == 0);
+    CHECK(countOf(fn, "vunpcklpd ymm") + countOf(fn, "vunpckhpd ymm") == 0);
+}
+
 // Eight systems of a batched tridiagonal solve down both sweeps in fixed lanes, d, b and the
 // first failing pivot carried from row to row (the source shape of a blocked batch). Every lane
 // is a loop-carried recurrence -- `dc[k]` is the next row's pivot, stored and read again -- and
@@ -8803,7 +8901,7 @@ TEST_CASE("SLP: a fixed-width body's carried lanes, divides and select become ve
             double* d = alloc(bytes); double* e = alloc(bytes); double* b = alloc(bytes);
             double* rd = alloc(bytes); double* re = alloc(bytes); double* rb = alloc(bytes);
             i64* info = alloc(size_t(m) * 8); i64* rinfo = alloc(size_t(m) * 8);
-            u64 g = u64(0x9E3779B97F4A7C15);
+            u64 g = 0x9E3779B97F4A7C15;
             for 0..n * m : j {
                 g = g * u64(6364136223846793005) + u64(1442695040888963407);
                 const double u = double(g >> 11) * (1.0 / 9007199254740992.0);
@@ -8886,7 +8984,7 @@ static std::string laneRepackSource() {
             i64 h = 7;
             for 0..101 : n {
                 h = (h * 31 + i64(bit_cast<u64>(dotd(n, &x[0], &y[0])) >> 13)) & 0x3FFFFFFFFFFF;
-                h = (h * 31 + i64(bit_cast<u32>(dotf(n, &xf[0], &yf[0])))) & 0x3FFFFFFFFFFF;
+                h = (h * 31 + bit_cast<u32>(dotf(n, &xf[0], &yf[0]))) & 0x3FFFFFFFFFFF;
                 h = (h * 31 + i64(bit_cast<u64>(maxd(n, &x[0])) >> 13)) & 0x3FFFFFFFFFFF;
             }
             return int(h & 0x3FFFFFFF);

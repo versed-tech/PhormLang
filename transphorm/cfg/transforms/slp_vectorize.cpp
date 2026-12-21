@@ -2680,13 +2680,19 @@ struct JoinEdges {
     std::vector<InstrVec> code;
 };
 
-// The positions in J of the phis `vals` are, in their order, when every one is a phi of J, a join
-// none of whose predecessors it dominates (a loop header's back edge is a carried bundle's); else
-// none.
-std::vector<size_t> joinPhisOf(const CFGBlock* J, const std::vector<VReg>& vals) {
-    if (!J->irBlock || J->predecessors.size() < 2) return {};
+// Whether J is a join none of whose predecessors it dominates: its phis merge paths (a loop
+// header's, over its back edge, carry a value around the loop instead).
+static bool isJoin(const CFGBlock* J) {
+    if (!J->irBlock || J->predecessors.size() < 2) return false;
     for (CFGBlock* P : J->predecessors)
-        if (DominanceAnalysis::dominates(J, P)) return {};
+        if (DominanceAnalysis::dominates(J, P)) return false;
+    return true;
+}
+
+// The positions in J of the phis `vals` are, in their order, when every one is a phi of J, a join
+// (isJoin; a loop header's back edge is a carried bundle's); else none.
+std::vector<size_t> joinPhisOf(const CFGBlock* J, const std::vector<VReg>& vals) {
+    if (!isJoin(J)) return {};
     const InstrVec& ins = J->irBlock->instructions;
     std::vector<size_t> at;
     for (VReg v : vals) {
@@ -3773,6 +3779,24 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
             }
         }
     }
+    // Every instruction of the function that reads `v` through FP register copies, none a copy
+    // itself, with its block.
+    auto readersOf = [&](VReg v) {
+        std::vector<std::pair<const CFGBlock*, const Instruction*>> out;
+        for (const auto& bp : cfg.blocks) {
+            if (!bp->reachable || !bp->irBlock) continue;
+            for (const Instruction& x : bp->irBlock->instructions) {
+                if (InstrAccess::fpCopySource(fn, x) != NO_REG) continue;
+                VRegList uses;
+                InstrAccess::getUses(x, uses);
+                if (std::any_of(uses.begin(), uses.end(), [&](VReg u) {
+                        return InstrAccess::traceSsaFpOrigin(fn, u, [&](VReg w) { return defInstrOf(defs.map, w); }) == v;
+                    }))
+                    out.push_back({bp.get(), &x});
+            }
+        }
+        return out;
+    };
     // Widest first: lane k of one vector with lane k of another is one whole-vector op, and its
     // halves' bundles, complete too, would split it into two.
     std::vector<Key> order;
@@ -3808,21 +3832,10 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         if (why.empty() && contract) {
             bool allFuse = true;
             for (const Instruction* mb : members) {
-                const std::unordered_set<VReg> one{mb->rd};
-                const Instruction* reader = nullptr;
-                const CFGBlock* readerBlk = nullptr;
-                int readers = 0;
-                for (const auto& bp : cfg.blocks) {
-                    if (!bp->reachable || !bp->irBlock) continue;
-                    for (const Instruction& x : bp->irBlock->instructions)
-                        if (InstrAccess::fpCopySource(fn, x) == NO_REG && readsOf(x, one)) {
-                            ++readers;
-                            reader = &x;
-                            readerBlk = bp.get();
-                        }
-                }
+                const auto rs = readersOf(mb->rd);
+                const Instruction* reader = rs.size() == 1 ? rs[0].second : nullptr;
                 FmaShape sh;
-                if (readers != 1 || readerBlk != B || !fmaShapeOf(reader->op, sh) || sh.packed || sh.mul != mb->op ||
+                if (!reader || rs[0].first != B || !fmaShapeOf(reader->op, sh) || sh.packed || sh.mul != mb->op ||
                     (reader->flags & FLAG_FP_UNFUSED)) {   // an add FpContract leaves unfused
                     allFuse = false;
                     break;
@@ -3921,6 +3934,97 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         }
         return false;
     };
+    // Whether the reduction of `vecs` (`levels` lanes of `e` each) that `idxs` start reaches a
+    // lane-wise op of another operand (`c[m] - d[m]`): its results, followed through the ops
+    // that combine only lanes of `vecs` and their sums (the reduction's later levels, in any
+    // block) and through join phis that stay vectors, meet an FP op with a packed form whose
+    // other operand is not
+    // the reduction's. Such an op is a lane-user bundle on the transposed vector (the Cholesky
+    // panel's downstream, scalar without it: 475M against 376M cycles). Without one, every
+    // result goes to scalar code (a loop's phi, a store): the vectors' own folds
+    // (ownLanes(true)) make those scalars with as many instructions and a shorter chain than
+    // the transpose's shuffles (a gemv row block's sums: 24 instructions either way, +2.6%
+    // cycles transposed).
+    auto feedsVectorOp = [&](const std::vector<size_t>& idxs, const std::vector<VReg>& vecs, SlpElem e, int levels) {
+        std::unordered_set<VReg> family;
+        std::vector<VReg> open;
+        for (size_t i : idxs) {
+            family.insert(ins[i].rd);
+            open.push_back(ins[i].rd);
+        }
+        // A lane of `vecs`, or an FP op of two such values (the other column group's sums), at
+        // most `levels` ops above the lanes: a reduction of a vector's lanes has fewer, even
+        // written one lane at a time.
+        std::unordered_set<VReg> outside;
+        std::function<bool(VReg, int)> ofReductionAt = [&](VReg u, int depth) {
+            // The lane first: a recorded extract is the copy after its shuffle, which tracing passes.
+            const SlpLaneOrigin* o = laneOriginOf(fn, u, origins, defs.map);
+            const VReg v = InstrAccess::traceSsaFpOrigin(fn, u, [&](VReg w) { return defInstrOf(defs.map, w); });
+            if (family.count(v)) return true;
+            if (outside.count(v)) return false;
+            if (o) {
+                const bool mine = std::find(vecs.begin(), vecs.end(), o->vec) != vecs.end();
+                if (trace && !mine)
+                    CFG_DEBUG_PRINT("Slp", "%s %s: v%d is lane %d of v%d, not of the transposed vectors\n",
+                                    fn.name.c_str(), blk->label.c_str(), static_cast<int>(v.num()), o->lane,
+                                    static_cast<int>(o->vec.num()));
+                return mine;
+            }
+            const Instruction* d = defInstrOf(defs.map, v);
+            if (!d || depth >= levels || d->op == OpRegistry::PHI || d->rs1 == NO_REG || d->rs2 == NO_REG ||
+                d->rs3 != NO_REG || packedOf(d->op) == OpRegistry::NOP) {
+                if (trace)
+                    CFG_DEBUG_PRINT("Slp", "%s %s: v%d is not the reduction's (%s)\n", fn.name.c_str(),
+                                    blk->label.c_str(), static_cast<int>(v.num()),
+                                    d ? renderInstr(*d).c_str() : "no def");
+                outside.insert(v);
+                return false;
+            }
+            if (!ofReductionAt(d->rs1, depth + 1) || !ofReductionAt(d->rs2, depth + 1)) {
+                outside.insert(v);
+                return false;
+            }
+            family.insert(v);
+            return true;
+        };
+        auto ofReduction = [&](VReg u) { return ofReductionAt(u, 0); };
+        while (!open.empty()) {
+            const VReg v = open.back();
+            open.pop_back();
+            for (const auto& [rb, x] : readersOf(v)) {
+                // A join's phi carries the vector on when its phi bundle can form: every edge's
+                // value a constant (the panel's zeros), a recorded lane or the reduction's own. A
+                // loop-vectorized tail's result on another edge (gemv's `d[k]` after its tail
+                // loop) leaves the merged values scalars.
+                if (x->op == OpRegistry::PHI && isJoin(rb)) {
+                    const bool carried = std::all_of(x->callArgs.begin(), x->callArgs.end(), [&](VReg a) {
+                        int64_t bits = 0;
+                        return laneOriginOf(fn, a, origins, defs.map) || constantBits(a, defs.map, e.bytes == 8, bits) ||
+                               ofReduction(a);
+                    });
+                    if (carried && family.insert(x->rd).second) open.push_back(x->rd);
+                    continue;
+                }
+                if (x->op == OpRegistry::PHI || x->rs1 == NO_REG || x->rs2 == NO_REG || x->rs3 != NO_REG ||
+                    !InstrAccess::isXmmVirtual(x->rd, &fn) || packedOf(x->op) == OpRegistry::NOP)
+                    continue;   // a scalar use: a phi, a store, a conversion, a call's argument
+                if (!ofReduction(x->rs1) || !ofReduction(x->rs2)) {
+                    if (trace) {
+                        auto def = [&](VReg u) {
+                            const Instruction* d = defInstrOf(defs.map, u);
+                            return d ? renderInstr(*d) : std::string("none");
+                        };
+                        CFG_DEBUG_PRINT("Slp", "%s %s: a transposed reduction reaches a vector op in %s (%s; %s; %s)\n",
+                                        fn.name.c_str(), blk->label.c_str(), rb->irBlock->label.c_str(),
+                                        renderInstr(*x).c_str(), def(x->rs1).c_str(), def(x->rs2).c_str());
+                    }
+                    return true;
+                }
+                if (family.insert(x->rd).second) open.push_back(x->rd);
+            }
+        }
+        return false;
+    };
     // TRANSPOSED: ops of one form each reading lane k of a different recorded vector -- each
     // vector's own lanes combined (`s_m[0] + s_m[2]` for m = 0..3, a reduction of four
     // accumulators written column by column) -- are one vector op on the columns (Transpose
@@ -3957,6 +4061,12 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
                 const std::string what = "lanes " + std::to_string(std::get<1>(key)) + "/" +
                                          std::to_string(std::get<2>(key)) + " of " + std::to_string(vf) +
                                          " vectors from v" + std::to_string(static_cast<int>(vecs.front().num()));
+                if (!feedsVectorOp(idxs, vecs, columnElem.at(key), std::get<3>(key))) {
+                    if (trace)
+                        CFG_DEBUG_PRINT("Slp", "%s %s: no transposed bundle over %s -- its results reach only scalar "
+                                        "code (the vectors' own folds)\n", fn.name.c_str(), blk->label.c_str(), what.c_str());
+                    continue;
+                }
                 if (attempt(idxs, columnElem.at(key), std::get<4>(key), what)) return true;
             }
         }
