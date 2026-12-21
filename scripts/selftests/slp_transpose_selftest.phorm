@@ -1,0 +1,237 @@
+// SLP over transposed lanes and gathered rows (vectorization item 26). R rows' dot products
+// with one pivot row (row 0), each row's W partial sums a vector, reduced pairwise -- lane q
+// with lane q + W/2, then halves again -- so each level reads lane k of R different vectors:
+// a transpose. The sums go to R consecutive outputs, or (panel4, the robots engine's Cholesky
+// panel) into a solve over the rows' own elements at one column, loaded before a branch and on
+// one arm, and stored back to the rows: lane-user trees over gathered loads. Doubles at 2, 4
+// and 8 lanes (xmm, ymm, zmm at 512 bits), floats at 4 and 8. Against a reference doing each
+// row's operations in the same order a row at a time, every bit. conphorm's "SLP: a 4-row
+// panel's transposed reduction and gathered rows become vector ops" checks panel4's code.
+//
+// Two defects this found: sums8's loop-body graph splatted each pivot element while its vector
+// Load leaf deleted the scalar loads the splats read (an undefined register at -O2), and the
+// interpreter's FP COPY moved only the low 8 bytes, so a vector phi's copy kept lanes 2 and 3
+// of whatever an earlier call left there (sums4 float wrong after sums8 at interp-O2).
+import testkit;
+
+// Rows 1..2 of `a` (row stride sn) dotted with row 0 over n elements, two lanes a row.
+#inline function<T> dots2(const T* a, size_t sn, size_t n) -> T<2> {
+    const T* r0 = a +@ sn;
+    const T* r1 = a +@ 2 * sn;
+    T<2> s0;
+    T<2> s1;
+    for 0..2 : q {
+        s0[q] = T(0);
+        s1[q] = T(0);
+    }
+    size_t k = 0;
+    while (k < n) {
+        for 0..2 : q {
+            s0[q] += r0[k + q] * a[k + q];
+            s1[q] += r1[k + q] * a[k + q];
+        }
+        k += 2;
+    }
+    T<2> d;
+    d[0] = s0[0] + s0[1];
+    d[1] = s1[0] + s1[1];
+    return d;
+}
+
+// Rows 1..4, four lanes a row.
+#inline function<T> dots4(const T* a, size_t sn, size_t n) -> T<4> {
+    const T* r0 = a +@ sn;
+    const T* r1 = a +@ 2 * sn;
+    const T* r2 = a +@ 3 * sn;
+    const T* r3 = a +@ 4 * sn;
+    T<4> s0;
+    T<4> s1;
+    T<4> s2;
+    T<4> s3;
+    for 0..4 : q {
+        s0[q] = T(0);
+        s1[q] = T(0);
+        s2[q] = T(0);
+        s3[q] = T(0);
+    }
+    size_t k = 0;
+    while (k < n) {
+        for 0..4 : q {
+            s0[q] += r0[k + q] * a[k + q];
+            s1[q] += r1[k + q] * a[k + q];
+            s2[q] += r2[k + q] * a[k + q];
+            s3[q] += r3[k + q] * a[k + q];
+        }
+        k += 4;
+    }
+    T<4> d;
+    d[0] = (s0[0] + s0[2]) + (s0[1] + s0[3]);
+    d[1] = (s1[0] + s1[2]) + (s1[1] + s1[3]);
+    d[2] = (s2[0] + s2[2]) + (s2[1] + s2[3]);
+    d[3] = (s3[0] + s3[2]) + (s3[1] + s3[3]);
+    return d;
+}
+
+// Rows 1..8, eight lanes a row.
+#inline function<T> dots8(const T* a, size_t sn, size_t n) -> T<8> {
+    T<8> s0;
+    T<8> s1;
+    T<8> s2;
+    T<8> s3;
+    T<8> s4;
+    T<8> s5;
+    T<8> s6;
+    T<8> s7;
+    for 0..8 : q {
+        s0[q] = T(0);
+        s1[q] = T(0);
+        s2[q] = T(0);
+        s3[q] = T(0);
+        s4[q] = T(0);
+        s5[q] = T(0);
+        s6[q] = T(0);
+        s7[q] = T(0);
+    }
+    size_t k = 0;
+    while (k < n) {
+        for 0..8 : q {
+            const T p = a[k + q];
+            s0[q] += a[sn + k + q] * p;
+            s1[q] += a[2 * sn + k + q] * p;
+            s2[q] += a[3 * sn + k + q] * p;
+            s3[q] += a[4 * sn + k + q] * p;
+            s4[q] += a[5 * sn + k + q] * p;
+            s5[q] += a[6 * sn + k + q] * p;
+            s6[q] += a[7 * sn + k + q] * p;
+            s7[q] += a[8 * sn + k + q] * p;
+        }
+        k += 8;
+    }
+    T<8> d;
+    d[0] = ((s0[0] + s0[4]) + (s0[2] + s0[6])) + ((s0[1] + s0[5]) + (s0[3] + s0[7]));
+    d[1] = ((s1[0] + s1[4]) + (s1[2] + s1[6])) + ((s1[1] + s1[5]) + (s1[3] + s1[7]));
+    d[2] = ((s2[0] + s2[4]) + (s2[2] + s2[6])) + ((s2[1] + s2[5]) + (s2[3] + s2[7]));
+    d[3] = ((s3[0] + s3[4]) + (s3[2] + s3[6])) + ((s3[1] + s3[5]) + (s3[3] + s3[7]));
+    d[4] = ((s4[0] + s4[4]) + (s4[2] + s4[6])) + ((s4[1] + s4[5]) + (s4[3] + s4[7]));
+    d[5] = ((s5[0] + s5[4]) + (s5[2] + s5[6])) + ((s5[1] + s5[5]) + (s5[3] + s5[7]));
+    d[6] = ((s6[0] + s6[4]) + (s6[2] + s6[6])) + ((s6[1] + s6[5]) + (s6[3] + s6[7]));
+    d[7] = ((s7[0] + s7[4]) + (s7[2] + s7[6])) + ((s7[1] + s7[5]) + (s7[3] + s7[7]));
+    return d;
+}
+
+#noinline function<T> sums2(const T* a, size_t sn, size_t n, T* out) -> void {
+    const T<2> d = dots2(a, sn, n);
+    for 0..2 : m { out[m] = d[m]; }
+}
+
+#noinline function<T> sums4(const T* a, size_t sn, size_t n, T* out) -> void {
+    const T<4> d = dots4(a, sn, n);
+    for 0..4 : m { out[m] = d[m]; }
+}
+
+#noinline function<T> sums8(const T* a, size_t sn, size_t n, T* out) -> void {
+    const T<8> d = dots8(a, sn, n);
+    for 0..8 : m { out[m] = d[m]; }
+}
+
+// Rows 1..4's element at column j solved in place against their sums over 0..j: with `extra`
+// the element at j + 1 enters too, loaded on that arm only.
+#noinline function panel4(double* mat, size_t sn, size_t j, double inv, double w, bool extra) -> void {
+    double* r0 = mat +@ sn;
+    double* r1 = mat +@ 2 * sn;
+    double* r2 = mat +@ 3 * sn;
+    double* r3 = mat +@ 4 * sn;
+    const double<4> d = dots4(mat, sn, j);
+    double<4> c;
+    c[0] = r0[j];
+    c[1] = r1[j];
+    c[2] = r2[j];
+    c[3] = r3[j];
+    double<4> l;
+    if (extra) {
+        double<4> x;
+        x[0] = r0[j + 1];
+        x[1] = r1[j + 1];
+        x[2] = r2[j + 1];
+        x[3] = r3[j + 1];
+        for 0..4 : m { l[m] = (c[m] - (d[m] + x[m] * w)) * inv; }
+    } else {
+        for 0..4 : m { l[m] = (c[m] - d[m]) * inv; }
+    }
+    r0[j] = l[0];
+    r1[j] = l[1];
+    r2[j] = l[2];
+    r3[j] = l[3];
+}
+
+// Row m + 1's sum, a lane at a time in the kernels' order: w partial sums, halved pairwise.
+function<T> reference(const T* a, size_t sn, size_t n, size_t w, size_t m) -> T {
+    T<8> s;
+    for 0..w : q { s[q] = T(0); }
+    size_t k = 0;
+    while (k < n) {
+        for 0..w : q { s[q] += a[(m + 1) * sn + k + q] * a[k + q]; }
+        k += w;
+    }
+    size_t h = w / 2;
+    while (h >= 1) {
+        for 0..h : q { s[q] = s[q] + s[q + h]; }
+        h /= 2;
+    }
+    return s[0];
+}
+
+function<T> fill(T* a, size_t count) -> void {
+    for 0..count : i { a[i] = T((i * 37) % 23) * T(0.125) - T(1.375); }
+}
+
+// The first `rows` outputs against the reference at w lanes.
+function<T> same_sums(const T* a, size_t sn, size_t n, size_t w, size_t rows, const T* out) -> bool {
+    bool same = true;
+    for 0..rows : m { same = same && out[m] == reference(a, sn, n, w, m); }
+    return same;
+}
+
+function main() -> int {
+    int fails = 0;
+    const size_t sn = 40;
+    double<400> a;
+    float<400> f;
+    double<8> out;
+    float<8> outf;
+    fill(&a[0], 400);
+    fill(&f[0], 400);
+    for 1..5 : blocks {
+        const size_t n = blocks * 8;
+        sums2(&a[0], sn, n, &out[0]);
+        fails += ok(`sums2 double n={n}`, same_sums(&a[0], sn, n, 2, 2, &out[0]));
+        sums4(&a[0], sn, n, &out[0]);
+        fails += ok(`sums4 double n={n}`, same_sums(&a[0], sn, n, 4, 4, &out[0]));
+        sums8(&a[0], sn, n, &out[0]);
+        fails += ok(`sums8 double n={n}`, same_sums(&a[0], sn, n, 8, 8, &out[0]));
+        sums4(&f[0], sn, n, &outf[0]);
+        fails += ok(`sums4 float n={n}`, same_sums(&f[0], sn, n, 4, 4, &outf[0]));
+        sums8(&f[0], sn, n, &outf[0]);
+        fails += ok(`sums8 float n={n}`, same_sums(&f[0], sn, n, 8, 8, &outf[0]));
+        for 0..2 : e {
+            const bool extra = e == 1;
+            double<400> b;
+            for 0..400 : i { b[i] = a[i]; }
+            panel4(&b[0], sn, n, 0.75, -1.5, extra);
+            bool same = true;
+            for 0..4 : m {
+                const size_t at = (m + 1) * sn + n;
+                const double d = reference(&a[0], sn, n, 4, m);
+                const double want = extra ? (a[at] - (d + a[at + 1] * -1.5)) * 0.75 : (a[at] - d) * 0.75;
+                same = same && b[at] == want;
+            }
+            for 0..400 : i {
+                const size_t row = i / sn;
+                if (row < 1 || row > 4 || i % sn != n) { same = same && b[i] == a[i]; }
+            }
+            fails += ok(`panel4 n={n} extra={extra}`, same);
+        }
+    }
+    if (fails == 0) { print("[OK] slp_transpose"); }
+    return fails;
+}

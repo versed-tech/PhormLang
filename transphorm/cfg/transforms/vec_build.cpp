@@ -158,6 +158,13 @@ VReg emitExtractLane(VReg v, int lane, bool f64, uint8_t width, VRegMinter& mint
     return e.rd;
 }
 
+int extractLaneOps(int lane, bool f64, uint8_t width) {
+    const int perHalf = f64 ? 2 : 4;
+    if (width != kXmmBytes && width != kYmmBytes && width != kZmmBytes)
+        throw std::logic_error("extractLaneOps: a vector of " + std::to_string(width) + " bytes (16, 32 or 64)");
+    return (lane / perHalf > 0 ? 1 : 0) + (lane % perHalf != 0 ? 1 : 0);
+}
+
 LaneFold emitLaneFold(VReg v, uint8_t width, bool isInt, bool fourByteLanes, VRegMinter& minter,
                       std::vector<Instruction>& out, const std::function<void(VReg, VReg, VReg, uint8_t)>& combine) {
     if (width != kXmmBytes && width != kYmmBytes && width != kZmmBytes)

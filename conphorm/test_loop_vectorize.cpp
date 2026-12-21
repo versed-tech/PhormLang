@@ -8691,6 +8691,34 @@ TEST_CASE("SLP: ops over a carried vector's lanes and loads become one vector op
     CHECK(countOf(dot, "vaddsd") == 4);
 }
 
+// The 4-row block of a Cholesky panel (the robots engine's cholPanel2x4, vectorization item 26),
+// as slp_transpose_selftest's panel4: four rows' dot products with a pivot row carried as four
+// `double<4>` accumulators, each reduced pairwise (`(s[0] + s[2]) + (s[1] + s[3])`, four rows at
+// a time: a 4x4 transpose), then a solve over the four rows' elements at one column, loaded
+// before a branch and inside one, the results stored back to the four rows. Each step reads
+// lane k of four different vectors or one element of four rows, so no seed started there and
+// the whole tail ran scalar: 32 extracts, 24 adds and the solve one lane at a time. Now the
+// reduction is unpck and vperm2f128 (4 + 4) and 32-byte adds, the rows' elements vmovsd +
+// vmovhpd + vinsertf128 where the tree runs, the solve 32-byte ops on both arms. The self-test
+// checks the values, every bit, in every configuration; this, the code.
+TEST_CASE("SLP: a 4-row panel's transposed reduction and gathered rows become vector ops", "[vec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the SSA pipeline's SLP runs at -O2
+    const std::string all = codeDumpOf(readRepoFile("scripts/selftests/slp_transpose_selftest.phorm"), "asm",
+                                       repoRoot() + "scripts/selftests");
+    const std::string fn = functionAsm(all, "panel4@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    // The transpose: a column each, its unpcks shared with the column two lanes on.
+    CHECK(countOf(fn, "vperm2f128") == 4);
+    CHECK(countOf(fn, "vunpcklpd ymm") + countOf(fn, "vunpckhpd ymm") == 4);
+    // The rows' elements: c before the branch and x on its arm, each gathered where its tree runs.
+    CHECK(countOf(fn, "vmovhpd") >= 4);
+    // No lane computed alone: the reduction's adds and the solve are all packed.
+    CHECK(countOf(fn, "vaddsd") == 0);
+    CHECK(countOf(fn, "vsubsd") == 0);
+    CHECK(countOf(fn, "vmulsd") == 0);
+}
+
 // Eight systems of a batched tridiagonal solve down both sweeps in fixed lanes, d, b and the
 // first failing pivot carried from row to row (the source shape of a blocked batch). Every lane
 // is a loop-carried recurrence -- `dc[k]` is the next row's pivot, stored and read again -- and

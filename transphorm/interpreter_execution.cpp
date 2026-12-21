@@ -67,6 +67,13 @@ static PHORM_NO_SANITIZE_ADDRESS void loadPacked(void* dst, int64_t addr, size_t
 static double fmaNeg(double v) { return std::isnan(v) ? v : -v; }
 static float fmaNeg(float v) { return std::isnan(v) ? v : -v; }
 
+// `movapd rd, rs1`: the low 128 bits, the upper ones kept (a legacy-SSE move). An FP COPY is
+// this too, as the JIT lowers it: a vector phi's copy carries every lane of its xmm.
+static void copyXmm(CPUState& cpu, VReg rd, VReg rs1) {
+    cpu.vec[hwIndex(rd)].i64[0] = cpu.vec[hwIndex(rs1)].i64[0];
+    cpu.vec[hwIndex(rd)].i64[1] = cpu.vec[hwIndex(rs1)].i64[1];
+}
+
 // x86's floating-point to integer conversion of `v`, already rounded or truncated to an integer
 // value by the caller: the integer in range, the integer indefinite (the type's most negative)
 // for a NaN or anything out of range -- what every cvt / cvtt returns, and what a C++ cast
@@ -1086,8 +1093,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         if (instr.rd.cls == RegCls::Mask) {
             ctx.cpu.k[hwIndex(instr.rd)] = ctx.cpu.k[hwIndex(instr.rs1)];   // an opmask copy
         } else if (instr.isRdFP()) {
-            // XMM/YMM register copy (for float/double values)
-            ctx.cpu.vec[hwIndex(instr.rd)].d[0] = ctx.cpu.vec[hwIndex(instr.rs1)].d[0];
+            copyXmm(ctx.cpu, instr.rd, instr.rs1);   // the JIT's movapd (SelfEmitRun's MOV_COALESCE)
         } else {
             // GPR copy (default)
             ctx.cpu.gpr[hwIndex(instr.rd)] = ctx.cpu.gpr[hwIndex(instr.rs1)];
@@ -2695,8 +2701,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // for the RM / MR memory-form variants.
     case Op::MOVAPD_RR:
     case Op::MOVAPS_RR: {
-        ctx.cpu.vec[hwIndex(instr.rd)].i64[0] = ctx.cpu.vec[hwIndex(instr.rs1)].i64[0];
-        ctx.cpu.vec[hwIndex(instr.rd)].i64[1] = ctx.cpu.vec[hwIndex(instr.rs1)].i64[1];
+        copyXmm(ctx.cpu, instr.rd, instr.rs1);
         break;
     }
     case Op::MOVAPD_RM:

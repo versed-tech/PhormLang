@@ -6,7 +6,11 @@
 #include <platphorm/runtime_helpers.h> // phorm_set_fatal_shutdown_hook (panic path)
 #include <platphorm/tls_runtime.h>  // phorm_tls_init_process / _set_block_size
 
+#include <inphorm/vreg.h>  // hwIndex (the trace's written register)
+#include <inphorm/x64_regs.h>  // isPhysicalXmm / isPhysicalReg (the trace's written register)
+
 #include <transphorm/crash_diagnostics.h>  // crash_diag::install / InterpCtxScope
+#include <transphorm/execution_context.h>  // VectorReg (the trace's written register)
 #include <transphorm/execution_stats.h>
 #include <transphorm/interpreter_runtime.h>
 #include <transphorm/ir_instruction.h>
@@ -1216,6 +1220,15 @@ void Interpreter::run(bool printInstructions) {
                         i.op == Op::X86_JG || i.op == Op::X86_JGE) {
                         std::cout << "  [ZF=" << mainCtx_.cpu.flags.ZF << " -> "
                                   << (mainCtx_.pc ? mainCtx_.pc->label.c_str() : "null") << "]" << std::flush;
+                    }
+                    // The value written: an xmm's low 128 bits as four floats and two doubles, a
+                    // GPR in hex (a stale lane shows here, as a copy's did once).
+                    if (x64::isPhysicalXmm(i.rd)) {
+                        const VectorReg& v = mainCtx_.cpu.vec[hwIndex(i.rd)];
+                        std::cout << "  {f " << v.f[0] << " " << v.f[1] << " " << v.f[2] << " " << v.f[3] << " | d "
+                                  << v.d[0] << " " << v.d[1] << "}";
+                    } else if (x64::isPhysicalReg(i.rd)) {
+                        std::cout << "  {0x" << std::hex << mainCtx_.cpu.gpr[hwIndex(i.rd)] << std::dec << "}";
                     }
                     std::cout << '\n' << std::flush;
                 }

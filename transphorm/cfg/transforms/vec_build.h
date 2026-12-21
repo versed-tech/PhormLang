@@ -80,6 +80,10 @@ VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, uint8_t width, 
 // move bits, so an integer lane takes the same ones.
 VReg emitExtractLane(VReg v, int lane, bool f64, uint8_t width, VRegMinter& minter, std::vector<Instruction>& out);
 
+// How many instructions emitExtractLane emits for that lane: none for lane 0, one for its
+// 128-bit part past the first, one for a lane past 0 within the part.
+int extractLaneOps(int lane, bool f64, uint8_t width);
+
 // The lanes of the `width`-byte vector `v` folded pairwise toward lane 0 of an xmm, as a
 // reduction leaves its accumulator: a zmm's high 256 bits onto its low 256 (VEXTRACTI64X4 /
 // VEXTRACTF64X4 by `isInt`), the high 128 onto the low (VEXTRACTF128), and with 4-byte lanes the
