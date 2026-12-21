@@ -276,6 +276,11 @@ public:
     // If set has 1 entry: can use unqualified. If >1: must qualify (ambiguous).
     using ModuleSet = std::unordered_set<ISymbol>;
     std::unordered_map<ISymbol, ModuleSet> importedFunctionModules_;
+    // Each imported global by name, unqualified and qualified: its module and its type as
+    // declared, in import order. The global scope holds one binding per name, this unit's own
+    // globals among them, so a body written in another module looks its globals up here
+    // (transportedGlobal).
+    std::unordered_map<ISymbol, std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>> importedGlobals_;
 
     // Exported symbols (for serialization)
     using SymbolSet = std::unordered_set<ISymbol>;
@@ -353,7 +358,17 @@ public:
     // scope walk); `useAt`: where the name is used, which a use-after-move error points at.
     TypeInfo::ConstPointer lookup(const StringType& name, const Node* node, SourceLocation useAt) const;
     // The scope whose binding of `name` the legacy walk finds (lookup's, barrier included), or null.
+    // Past a barrier the global scope is this unit's: a body written in another module binds
+    // there only where none of the imports it sees has the name; otherwise transportedGlobal
+    // answers for it.
     const Scope* bindingScope(const StringType& name) const;
+    // Whether the body being checked was written in another module (a transported inline or
+    // specialization checked as its own module).
+    bool checksImportedBody() const;
+    // The imported global `name` a body written in another module means: among the imports
+    // that module can see, the last declared, as the global scope's own walk would find; null
+    // when it sees none.
+    TypeInfo::ConstPointer transportedGlobal(const StringType& name) const;
     // Whether `name` here is bound to a FUNCTION declaration rather than a variable (a hygienic
     // binding is a variable).
     bool bindsFunction(const StringType& name, const Node* node) const;
@@ -456,7 +471,7 @@ public:
     // the module the body was WRITTEN in. A transported body (an
     // inline, a specialization) is checked as its owner (CheckedAsModule); a specialization
     // also sees its type arguments' modules (argument-dependent lookup).
-    const VisibleSet& visibleHere();
+    const VisibleSet& visibleHere() const;
     // One entry per transported body being checked, innermost last: the ADL-extended set of a
     // specialization, or null for a body that sees exactly its module's set. Heap-held so a
     // reference to an outer entry survives a nested push.

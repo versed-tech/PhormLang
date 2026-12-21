@@ -428,8 +428,14 @@ public:
     // one. Read ONLY by unqualified global resolution: a body written in another module names
     // that module's globals, and its private ones are not visible to the consumer at all.
     // Deliberately not `moduleName_`, which is overloaded (constant naming, comptime site ids,
-    // TLS-init keying).
-    ISymbol inlineOwnerModule_;
+    // TLS-init keying). Empty outside an expansion; inside one the callee's module, which is the
+    // empty symbol for the compile's own function (so an optional: its body inlined into another
+    // module's expansion resolves as the compile's, not as the module around it).
+    std::optional<ISymbol> inlineOwnerModule_;
+    // The module that wrote the body genFunction is generating (a specialization's is its
+    // template's), until it returns; empty outside one. Read only by unqualified global
+    // resolution, after inlineOwnerModule_, for the same reason.
+    ISymbol bodyModule_;
     int optLevel_ = 0;    // OptLevel for compile-time pipelining (#run/#assert)
     const IR* comptimeBaseIR_ = nullptr;  // see setComptimeBaseIR
     bool comptimeEval_ = false;           // throwaway prefix-eval; see setComptimeEval
@@ -2875,7 +2881,7 @@ public:
     // declared, so resolving the argument there would let `operator + (string a, string b)`
     // bind its `b` to its own `a` when the caller's variable was also named `a`. `asAddress`
     // selects genLValueAddr over genExpr.
-    VReg genInlineArgAsCaller(const Node& arg, size_t callerScopeCount, ISymbol callerModule,
+    VReg genInlineArgAsCaller(const Node& arg, size_t callerScopeCount, std::optional<ISymbol> callerModule,
                               bool asAddress);
     // genInlineBody's phases. A site is one parameter being bound: its declaration, index
     // and type, and the caller context its aliased argument resolves in.
@@ -2889,7 +2895,7 @@ public:
                              const std::unordered_set<ISymbol>& bodyByRef);
     // Close the body into its exit block, pop the inline context, settle the return slot.
     // Returns the inline result's owned slot when a return populated it, else INT32_MIN.
-    int32_t endInlineBody(const CallableInfo* callable, BasicBlock* exitBlock, ISymbol callerModule);
+    int32_t endInlineBody(const CallableInfo* callable, BasicBlock* exitBlock, std::optional<ISymbol> callerModule);
     void genCallerReturn(const Node& stmt);  // #return — returns from the real caller
     // A buffer returned in a register (no sret slot) RETURNS ITS CONTENTS, like an 8-byte
     // struct, but genExpr hands back its ADDRESS -- a slot in the returning frame, dead

@@ -774,7 +774,7 @@ VReg IRGen::genInlineExpansion(const CallableInfo* callable,
 }
 
 VReg IRGen::genInlineArgAsCaller(const Node& arg, size_t callerScopeCount,
-                                 ISymbol callerModule, bool asAddress) {
+                                 std::optional<ISymbol> callerModule, bool asAddress) {
     // An aliased argument is an identifier by construction (genInlineExpansion only aliases
     // one), so evaluating it opens no scope the bound below could wrongly hide.
     if (arg.kind != NodeKind::IDENTIFIER) {
@@ -785,7 +785,7 @@ VReg IRGen::genInlineArgAsCaller(const Node& arg, size_t callerScopeCount,
     struct Restore {
         IRGen& g;
         size_t scopes;
-        ISymbol module;
+        std::optional<ISymbol> module;
         ~Restore() { g.visibleScopeCount_ = scopes; g.inlineOwnerModule_ = module; }
     } restore{*this, visibleScopeCount_, inlineOwnerModule_};
     visibleScopeCount_ = callerScopeCount;
@@ -800,7 +800,7 @@ struct IRGen::InlineParamSite {
     // Null for the reg-arg entry, whose arguments are always EVALUATED.
     const std::vector<const Node*>* argNodes;
     size_t callerScopeCount;
-    ISymbol callerModule;
+    std::optional<ISymbol> callerModule;
 };
 
 // Body-gen half of inline expansion, shared by the Node-arg and reg-arg
@@ -844,10 +844,13 @@ VReg IRGen::genInlineBody(const CallableInfo* callable,
     // `inlineOwnerModule_` means exactly one thing and is read in exactly one place.
     //
     // Restored in the same place the rest of the inline context is popped.
-    ISymbol savedInlineModule = inlineOwnerModule_;
-    if (callable && !callable->module.empty()) {
+    //
+    // The compile's OWN function (the empty module) is an owner too: inlined inside another
+    // module's expansion, its body names the compile's globals, not that module's.
+    std::optional<ISymbol> savedInlineModule = inlineOwnerModule_;
+    if (callable) {
         inlineOwnerModule_ = callable->module;
-        importForeignGlobals(callable->module);
+        if (!callable->module.empty()) importForeignGlobals(callable->module);
     }
 
     // Push inline context (AFTER argument evaluation)
@@ -1300,7 +1303,7 @@ void IRGen::bindInlineEvaluated(const InlineParamSite& site, const InlinePreEval
 }
 
 int32_t IRGen::endInlineBody(const CallableInfo* callable, BasicBlock* exitBlock,
-                          ISymbol callerModule) {
+                          std::optional<ISymbol> callerModule) {
     // Implicit void: if current block not terminated, jump to exit
     if (currentBlock_ && !currentBlock_->instructions.empty()) {
         auto& lastInstr = currentBlock_->instructions.back();
@@ -3178,7 +3181,7 @@ VReg IRGen::genIdentifier(const Node& expr) {
             "' at " + std::to_string(expr.line) + ":" +
             std::to_string(expr.column) +
             " (unit module '" + moduleName_.c_str() + "', inline owner '" +
-            inlineOwnerModule_.c_str() + "', declared here in: " +
+            inlineOwnerModule_.value_or(ISymbol()).c_str() + "', declared here in: " +
             (declaredIn.empty() ? std::string("no module") : declaredIn) + "; generator: " +
             role_ + ", " + std::to_string(globals_.size()) + " global names)"
             " -- not a local, parameter, capture, or global. Inside a closure "

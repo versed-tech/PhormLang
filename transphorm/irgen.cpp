@@ -3858,7 +3858,7 @@ IRGen::VarLookup IRGen::lookupVarOrGlobal(ISymbol name) {
             //
             // THE INLINE OWNER IS ASKED FIRST, and that is the case this exists for: inside an
             // expanded body the name was written in ANOTHER module, and `moduleName_` is the
-            // consumer's. Outside one the field is empty and this reduces to "the module being
+            // consumer's. Outside one the field is unset and this reduces to "the module being
             // compiled wins", which is the same rule stated for the ordinary case -- a script
             // included: its globals are keyed by the empty module, and its own `INF` is not
             // ambiguous with an imported module's private one.
@@ -3867,22 +3867,39 @@ IRGen::VarLookup IRGen::lookupVarOrGlobal(ISymbol name) {
             // empty module), a module's as much as a script's, so outside an inline expansion
             // the empty key is the module being compiled too: without it a module importing
             // another whose private global shares a name found two candidates and failed.
-            const ISymbol owner = inlineOwnerModule_.empty() ? moduleName_ : inlineOwnerModule_;
+            // A SPECIALIZATION'S BODY IS ITS TEMPLATE MODULE'S SOURCE as much as an inline's is
+            // its owner's (bodyModule_), and resolves the same way.
+            const ISymbol owner = inlineOwnerModule_ ? *inlineOwnerModule_
+                                : !bodyModule_.empty() ? bodyModule_
+                                                       : moduleName_;
+            const bool foreignBody = !ownsGlobalsOf(owner);
             auto own = candidates->find(owner);
-            if (own == candidates->end() && inlineOwnerModule_.empty()) own = candidates->find(ISymbol());
+            if (own == candidates->end() && !foreignBody) own = candidates->find(ISymbol());
             if (own != candidates->end()) {
                 bindGlobal(result, own->second);
                 return result;
             }
-            if (candidates->size() == 1) {
-                bindGlobal(result, candidates->begin()->second);
-            } else if (candidates->size() > 1) {
+            // IN A BODY ANOTHER MODULE WROTE, ITS IMPORTS COME BEFORE THE COMPILE'S OWN GLOBALS:
+            // a program's `const i64 K` beside an import's `K` the body reads is no ambiguity.
+            // The compile's own are candidates only where no import has the name (`@json`'s
+            // generated key tables, read by the readers it generates beside them).
+            // TypeChecker::bindingScope, which checked the body, chose the same way.
+            std::vector<GlobalInfo*> seen;
+            std::vector<GlobalInfo*> compiles;
+            for (auto& [mod, info] : *candidates) {
+                if (foreignBody && ownsGlobalsOf(mod)) compiles.push_back(&info);
+                else seen.push_back(&info);
+            }
+            if (seen.empty()) seen = std::move(compiles);
+            if (seen.size() == 1) {
+                bindGlobal(result, *seen.front());
+            } else if (seen.size() > 1) {
                 std::string msg = "Ambiguous unqualified global '" + std::string(name.c_str()) + "', defined in modules: ";
                 bool first = true;
-                for (const auto& [mod, info] : *candidates) {
+                for (const GlobalInfo* info : seen) {
                     if (!first) msg += ", ";
                     first = false;
-                    msg += mod.empty() ? "(local)" : std::string(mod.c_str());
+                    msg += info->module.empty() ? "(local)" : std::string(info->module.c_str());
                 }
                 throw std::runtime_error(msg);
             }
@@ -7167,6 +7184,12 @@ void IRGen::genFunction(const Node& decl, ISymbol module) {
     PROFILE("IRGen::genFunction");
     assert(decl.kind == NodeKind::FUNCTION_DECL);
     GenNodeFrame frame(this, decl);   // the opener of the body's outermost scope
+    struct BodyModule {
+        ISymbol& slot;
+        ISymbol saved;
+        ~BodyModule() { slot = saved; }
+    } bodyModule{bodyModule_, bodyModule_};
+    bodyModule_ = module;
     // frontend-build-debug: the body this thread is generating, until genFunction returns.
     struct InProgress {
         bool pushed = false;

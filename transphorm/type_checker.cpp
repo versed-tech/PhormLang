@@ -982,8 +982,11 @@ void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol 
     // matching how functions are registered with unqualified names.
     for (const auto& global : iface.globals) {
         ISymbol qualifiedName = makeQualified(global.name);
-        declare(qualifiedName, globalUseType(global.type, global.isConst));
-        declare(global.name, globalUseType(global.type, global.isConst));
+        const TypeInfo::ConstPointer type = globalUseType(global.type, global.isConst);
+        declare(qualifiedName, type);
+        declare(global.name, type);
+        importedGlobals_[qualifiedName].push_back({prefix, type});
+        importedGlobals_[global.name].push_back({prefix, type});
     }
 
     // Register extern function declarations from the module
@@ -1579,7 +1582,7 @@ TypeInfo::ConstPointer TypeChecker::lookup(const StringType& name, const Node* n
     }
 
     const Scope* s = bindingScope(name);
-    if (!s) return nullptr;   // not found: the caller decides on the error
+    if (!s) return transportedGlobal(name);   // null: not found, the caller decides on the error
     const TypeInfo::ConstPointer found = s->symbols.at(name);
     // Check if this variable has been moved in the scope where it's declared.
     // Only check THIS scope's movedVariables, not all scopes — a parameter
@@ -1623,12 +1626,34 @@ const TypeChecker::Scope* TypeChecker::bindingScope(const StringType& name) cons
         // module-level constants live there (`STACK_CONTENT`, `ARRAY_MIN_CAP`),
         // and a template body referring to one of its own module's constants is
         // not reaching across anything.
+        //
+        // A BODY ANOTHER MODULE WROTE takes the global scope's binding only where none of the
+        // imports it sees has the name: the global scope holds one binding per name, and a
+        // program's own `K` there must not stand in for the import's `K` the body means
+        // (transportedGlobal answers for that). A name the unit alone has stays visible, as
+        // `@json`'s generated key tables are to the readers it generates beside them.
         if (it->barrier) {
             if (scopes.empty()) return nullptr;
             const Scope& globalScope = scopes.front();
-            return globalScope.symbols.find(name) != globalScope.symbols.end() ? &globalScope : nullptr;
+            if (globalScope.symbols.find(name) == globalScope.symbols.end()) return nullptr;
+            if (checksImportedBody() && transportedGlobal(name)) return nullptr;
+            return &globalScope;
         }
     }
+    return nullptr;
+}
+
+bool TypeChecker::checksImportedBody() const {
+    return !currentModuleName_.empty() && currentModuleName_ != unitModule_;
+}
+
+TypeInfo::ConstPointer TypeChecker::transportedGlobal(const StringType& name) const {
+    if (!checksImportedBody()) return nullptr;
+    const auto it = importedGlobals_.find(name);
+    if (it == importedGlobals_.end()) return nullptr;
+    const VisibleSet& seen = visibleHere();
+    for (auto g = it->second.rbegin(); g != it->second.rend(); ++g)
+        if (g->first == currentModuleName_ || seen.count(g->first)) return g->second;
     return nullptr;
 }
 
@@ -1640,7 +1665,7 @@ bool TypeChecker::bindsFunction(const StringType& name, const Node* node) const 
     return s && s->functions.count(name) != 0;
 }
 
-const VisibleSet& TypeChecker::visibleHere() {
+const VisibleSet& TypeChecker::visibleHere() const {
     if (!transportedVisible_.empty() && transportedVisible_.back()) return *transportedVisible_.back();
     return ctx.visibleModules(currentModuleName_);
 }

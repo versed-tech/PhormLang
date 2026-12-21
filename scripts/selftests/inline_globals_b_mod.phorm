@@ -1,0 +1,15 @@
+// Helper module for inline_globals_selftest: an inline body and a generic one reading a constant
+// they import, which the importing program checks and expands, or specializes, as this module.
+import inline_globals_a_mod;
+
+export function<T> ig_scaled(T x) -> int {
+    int sum = 0;
+    for 0..IG_COUNT : i { sum += ig_twice(i); }
+    return sum + int(x);
+}
+
+export #inline function ig_total() -> int {
+    int sum = 0;
+    for 0..IG_COUNT : i { sum += ig_twice(i); }
+    return sum;
+}

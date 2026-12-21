@@ -1,0 +1,6 @@
+// Helper module for inline_globals_selftest: a constant and a function another module's inline
+// body reads.
+
+export const int IG_COUNT = 7;
+
+export function ig_twice(int x) -> int { return x * 2; }

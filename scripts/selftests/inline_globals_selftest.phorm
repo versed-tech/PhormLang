@@ -1,0 +1,21 @@
+// Regression: an imported inline or generic body names the globals its own module sees, never the
+// program's. inline_globals_b_mod's ig_total and ig_scaled read IG_COUNT, inline_globals_a_mod's
+// int. This program declares its own IG_COUNT, an i64: checked here, a body took the program's
+// (ig_twice(i64): "no matching overload"); expanded here, IRGen found the name in two places
+// ("ambiguous unqualified global"); and with the checker fixed alone, ig_scaled's specialization
+// read the program's 3 instead of 7 at -O0, with no error. BotCrucible's poker_openpoker_study (its
+// own CLASSES beside poker_equity's) stopped compiling once poker_strategy's load_house_strategy
+// became small enough to inline (2026-12-21).
+import string;
+import testkit;
+import inline_globals_b_mod;
+
+const i64 IG_COUNT = 3;
+
+function main() -> int {
+    int rc = 0;
+    rc += eq_i("the inline body sums its own module's count (0..7, doubled)", ig_total(), 42);
+    rc += eq_i("the generic body, specialized here, does too (plus its argument)", ig_scaled(1), 43);
+    rc += eq_i64("the program's own constant of the same name is its own", IG_COUNT, 3);
+    return rc;
+}
