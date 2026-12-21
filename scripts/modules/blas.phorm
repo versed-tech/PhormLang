@@ -767,14 +767,15 @@ export function to_string(const SolveError e) -> string {
 export #inline function row_step(Layout layout, i64 ld) -> i64 { return layout == Layout::ColMajor ? 1 : ld; }
 export #inline function col_step(Layout layout, i64 ld) -> i64 { return layout == Layout::ColMajor ? ld : 1; }
 
-// Why ldb does not fit an n x nrhs right-hand side B in `layout`, or "" (LAPACKE's B: ldb >= n
-// column-major, ldb >= nrhs row-major).
-export function ldb_fault(Layout layout, i64 n, i64 nrhs, i64 ldb) -> string {
+// Why ldb does not fit an n x nrhs right-hand side B in `layout`, or null when it fits (LAPACKE's
+// B: ldb >= n column-major, ldb >= nrhs row-major). A literal, so that a call that passes its
+// checks builds no string.
+export function ldb_fault(Layout layout, i64 n, i64 nrhs, i64 ldb) -> const char* {
     const i64 need = layout == Layout::ColMajor ? n : nrhs;
     if (ldb < (need > 1 ? need : 1)) {
         return layout == Layout::ColMajor ? "ldb < max(1, n)" : "ldb < max(1, nrhs)";
     }
-    return "";
+    return null;
 }
 
 // An invalid argument, by its 1-based position (CBLAS / LAPACKE order, the layout first).
@@ -1212,12 +1213,12 @@ export function vsyrk(Layout l, Uplo u, Transpose t, i64 n, i64 k, float alpha, 
         }
     }
 }
-// ?trmv's and ?trsv's shared argument checks (the same positions), ok(0) when they pass.
-function tri_vec_args(i64 n, i64 lda, i64 incx) -> BlasResult {
-    if (n < 0) { return bad_argument(5, "n < 0"); }
-    if (lda < (n > 1 ? n : 1)) { return bad_argument(7, "lda < max(1, n)"); }
-    if (incx == 0) { return bad_argument(9, "incx == 0"); }
-    return BlasResult::ok(0);
+// ?trmv's and ?trsv's shared argument checks (the same positions). A failed check returns its
+// error from the CALLER (`#return`); a call that passes builds no Result.
+#inline function tri_vec_args(i64 n, i64 lda, i64 incx) -> void {
+    if (n < 0) { #return bad_argument(5, "n < 0"); }
+    if (lda < (n > 1 ? n : 1)) { #return bad_argument(7, "lda < max(1, n)"); }
+    if (incx == 0) { #return bad_argument(9, "incx == 0"); }
 }
 
 // A triangular operand's call in column-major terms: a row-major A is the column-major A^T, so
@@ -1238,7 +1239,7 @@ function tri_cm(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag) -> Tri
 
 #inline function<T> trmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const T* a, i64 lda, T* x,
                          i64 incx) -> BlasResult {
-    tri_vec_args(n, lda, incx)!;
+    tri_vec_args(n, lda, incx);
     if (n == 0) { return BlasResult::ok(0); }
     const TriCm c = tri_cm(layout, uplo, trans, diag);
     trmv_cm(c.upper, c.trans, c.unit, n, a, lda, x, incx);
@@ -1421,7 +1422,7 @@ const i64 TRSV_NB = 4;
 }
 #inline function<T, size_t L> trsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const T* a,
                                    i64 lda, T* x, i64 incx) -> BlasResult {
-    tri_vec_args(n, lda, incx)!;
+    tri_vec_args(n, lda, incx);
     if (n == 0) { return BlasResult::ok(0); }
     const TriCm c = tri_cm(layout, uplo, trans, diag);
     if (incx == 1) {
@@ -1921,20 +1922,20 @@ const i64 TRMM_BLOCK_BYTES = 256;   // one column of a trmm right-side block: 8 
         }
     }
 }
-// The argument checks trmm and trsm share, at CBLAS's positions (6 M, 7 N, 10 lda, 12 ldb).
-function triangle_args(Layout layout, Side side, i64 m, i64 n, i64 lda, i64 ldb) -> BlasResult {
+// The argument checks trmm and trsm share, at CBLAS's positions (6 M, 7 N, 10 lda, 12 ldb); a
+// failed one returns its error from the caller.
+#inline function triangle_args(Layout layout, Side side, i64 m, i64 n, i64 lda, i64 ldb) -> void {
     const bool row = layout == Layout::RowMajor;
     const i64 na = side == Side::Left ? m : n;
-    if (m < 0) { return bad_argument(6, "m < 0"); }
-    if (n < 0) { return bad_argument(7, "n < 0"); }
-    if (lda < (na > 1 ? na : 1)) { return bad_argument(10, "lda < max(1, the triangle's order)"); }
-    if (ldb < ((row ? n : m) > 1 ? (row ? n : m) : 1)) { return bad_argument(12, "ldb < max(1, a stored row or column of B)"); }
-    return BlasResult::ok(0);
+    if (m < 0) { #return bad_argument(6, "m < 0"); }
+    if (n < 0) { #return bad_argument(7, "n < 0"); }
+    if (lda < (na > 1 ? na : 1)) { #return bad_argument(10, "lda < max(1, the triangle's order)"); }
+    if (ldb < ((row ? n : m) > 1 ? (row ? n : m) : 1)) { #return bad_argument(12, "ldb < max(1, a stored row or column of B)"); }
 }
 #inline function<T> trmm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, T alpha,
                          const T* a, i64 lda, T* b, i64 ldb) -> BlasResult {
     const bool row = layout == Layout::RowMajor;
-    triangle_args(layout, side, m, n, lda, ldb)!;
+    triangle_args(layout, side, m, n, lda, ldb);
     if (m == 0 || n == 0) { return BlasResult::ok(0); }
     const bool left = (side == Side::Left) != row;
     const bool upper = (uplo == Uplo::Upper) != row;
@@ -2177,7 +2178,7 @@ export function strsm_work_size(Layout layout, Side side, i64 m, i64 n) -> i64 {
 // reading A, as reference BLAS.
 #inline function<T> trsm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, T alpha,
                          const T* a, i64 lda, T* b, i64 ldb, T* work, i64 lwork) -> BlasResult {
-    triangle_args(layout, side, m, n, lda, ldb)!;
+    triangle_args(layout, side, m, n, lda, ldb);
     const i64 need = trsm_work_size(alpha, layout, side, m, n);
     if (work !=@ null && lwork < need) { return bad_argument(14, "lwork below the work size"); }
     if (m == 0 || n == 0) { return BlasResult::ok(0); }

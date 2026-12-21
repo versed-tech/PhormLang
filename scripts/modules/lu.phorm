@@ -22,7 +22,7 @@
 // (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
 // license in lapack-netlib/LICENSE.
 import result;   // BlasResult
-import string;   // ldb_fault's reason
+import string;   // bad_argument's message
 import math;     // fabs
 import blas;
 
@@ -300,13 +300,12 @@ export function<T> getrf_work_size(T z, Layout layout, i64 m, i64 n) -> i64 {
 export function dgetrf_work_size(Layout layout, i64 m, i64 n) -> i64 { return getrf_work_size(0.0, layout, m, n); }
 export function sgetrf_work_size(Layout layout, i64 m, i64 n) -> i64 { return getrf_work_size(0.0f, layout, m, n); }
 
-// Why lda does not fit an m x n A in `layout`, at `position`, or ok.
-function lda_args(Layout layout, i64 m, i64 n, i64 lda, int position) -> BlasResult {
+// lda must fit an m x n A in `layout`: otherwise the caller returns the error, at `position`.
+#inline function lda_args(Layout layout, i64 m, i64 n, i64 lda, int position) -> void {
     const i64 need = layout == Layout::ColMajor ? m : n;
     if (lda < (need > 1 ? need : 1)) {
-        return bad_argument(position, layout == Layout::ColMajor ? "lda < max(1, m)" : "lda < max(1, n)");
+        #return bad_argument(position, layout == Layout::ColMajor ? "lda < max(1, m)" : "lda < max(1, n)");
     }
-    return BlasResult::ok(0);
 }
 
 // The outcome of a factorization's info.
@@ -320,7 +319,7 @@ function factored(int info) -> BlasResult {
 #inline function<T> getrf(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T* work, i64 lwork) -> BlasResult {
     if (m < 0) { return bad_argument(2, "m < 0"); }
     if (n < 0) { return bad_argument(3, "n < 0"); }
-    lda_args(layout, m, n, lda, 5)!;
+    lda_args(layout, m, n, lda, 5);
     const i64 need = getrf_work_size(T(0), layout, m, n);
     if (work !=@ null && lwork < need) { return bad_argument(8, "lwork below the work size"); }
     if (m == 0 || n == 0) { return BlasResult::ok(0); }
@@ -365,11 +364,10 @@ export function<T> getrs_work_size(T z, Layout layout, i64 n, i64 nrhs) -> i64 {
 export function dgetrs_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return getrs_work_size(0.0, layout, n, nrhs); }
 export function sgetrs_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return getrs_work_size(0.0f, layout, n, nrhs); }
 
-// Why ldb does not fit an n x nrhs B in `layout`, at `position`, or ok.
-function ldb_args(Layout layout, i64 n, i64 nrhs, i64 ldb, int position) -> BlasResult {
-    const string bad = ldb_fault(layout, n, nrhs, ldb);
-    if (len(bad) > 0) { return bad_argument(position, bad); }
-    return BlasResult::ok(0);
+// ldb must fit an n x nrhs B in `layout`: otherwise the caller returns the error, at `position`.
+#inline function ldb_args(Layout layout, i64 n, i64 nrhs, i64 ldb, int position) -> void {
+    const char* bad = ldb_fault(layout, n, nrhs, ldb);
+    if (bad !=@ null) { #return bad_argument(position, bad); }
 }
 
 // LAPACKE_dgetrs's positions (1 layout, 2 trans, 3 n, 4 nrhs, 5 a, 6 lda, 7 ipiv, 8 b, 9 ldb; then
@@ -378,8 +376,8 @@ function ldb_args(Layout layout, i64 n, i64 nrhs, i64 ldb, int position) -> Blas
                           i64 ldb, T* work, i64 lwork) -> BlasResult {
     if (n < 0) { return bad_argument(3, "n < 0"); }
     if (nrhs < 0) { return bad_argument(4, "nrhs < 0"); }
-    lda_args(layout, n, n, lda, 6)!;
-    ldb_args(layout, n, nrhs, ldb, 9)!;
+    lda_args(layout, n, n, lda, 6);
+    ldb_args(layout, n, nrhs, ldb, 9);
     const i64 need = getrs_work_size(T(0), layout, n, nrhs);
     if (work !=@ null && lwork < need) { return bad_argument(11, "lwork below the work size"); }
     if (n == 0 || nrhs == 0) { return BlasResult::ok(0); }
@@ -409,8 +407,8 @@ export function sgesv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return 
                          i64 lwork) -> BlasResult {
     if (n < 0) { return bad_argument(2, "n < 0"); }
     if (nrhs < 0) { return bad_argument(3, "nrhs < 0"); }
-    lda_args(layout, n, n, lda, 5)!;
-    ldb_args(layout, n, nrhs, ldb, 8)!;
+    lda_args(layout, n, n, lda, 5);
+    ldb_args(layout, n, nrhs, ldb, 8);
     const i64 need = gesv_work_size(T(0), layout, n, nrhs);
     if (work !=@ null && lwork < need) { return bad_argument(10, "lwork below the work size"); }
     if (n == 0) { return BlasResult::ok(0); }
@@ -456,7 +454,7 @@ export function sposv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return 
 // LAPACKE_dpotrf's positions: 1 layout, 2 uplo, 3 n, 4 a, 5 lda.
 #inline function<T> potrf(Layout layout, Uplo uplo, i64 n, T* a, i64 lda) -> BlasResult {
     if (n < 0) { return bad_argument(3, "n < 0"); }
-    lda_args(layout, n, n, lda, 5)!;
+    lda_args(layout, n, n, lda, 5);
     if (n == 0) { return BlasResult::ok(0); }
     const bool upper = (uplo == Uplo::Upper) != (layout == Layout::RowMajor);
     // Element (i, j) is a[i + j * lda]. Upper's factored part above row j is the columns'
@@ -519,8 +517,8 @@ function<T> potrs_core(Layout layout, Uplo uplo, i64 n, i64 nrhs, const T* a, i6
                           i64 lwork) -> BlasResult {
     if (n < 0) { return bad_argument(3, "n < 0"); }
     if (nrhs < 0) { return bad_argument(4, "nrhs < 0"); }
-    lda_args(layout, n, n, lda, 6)!;
-    ldb_args(layout, n, nrhs, ldb, 8)!;
+    lda_args(layout, n, n, lda, 6);
+    ldb_args(layout, n, nrhs, ldb, 8);
     const i64 need = potrs_work_size(T(0), layout, n, nrhs);
     if (work !=@ null && lwork < need) { return bad_argument(10, "lwork below the work size"); }
     if (n == 0 || nrhs == 0) { return BlasResult::ok(0); }
@@ -543,8 +541,8 @@ export function spotrs(Layout layout, Uplo uplo, i64 n, i64 nrhs, const float* a
                          i64 lwork) -> BlasResult {
     if (n < 0) { return bad_argument(3, "n < 0"); }
     if (nrhs < 0) { return bad_argument(4, "nrhs < 0"); }
-    lda_args(layout, n, n, lda, 6)!;
-    ldb_args(layout, n, nrhs, ldb, 8)!;
+    lda_args(layout, n, n, lda, 6);
+    ldb_args(layout, n, nrhs, ldb, 8);
     const i64 need = posv_work_size(T(0), layout, n, nrhs);
     if (work !=@ null && lwork < need) { return bad_argument(10, "lwork below the work size"); }
     if (n == 0) { return BlasResult::ok(0); }

@@ -42,8 +42,8 @@ import blas;
 function rhs_args(Layout layout, i64 n, i64 nrhs, i64 ldb, int n_at, int nrhs_at, int ldb_at) -> BlasResult {
     if (n < 0) { return bad_argument(n_at, "n < 0"); }
     if (nrhs < 0) { return bad_argument(nrhs_at, "nrhs < 0"); }
-    const string bad = ldb_fault(layout, n, nrhs, ldb);
-    if (len(bad) > 0) { return bad_argument(ldb_at, bad); }
+    const char* bad = ldb_fault(layout, n, nrhs, ldb);
+    if (bad !=@ null) { return bad_argument(ldb_at, bad); }
     return BlasResult::ok(0);
 }
 
@@ -527,8 +527,8 @@ function band_args(Layout layout, i64 n, i64 w1, i64 w2, i64 nrhs, i64 ldd, i64 
     if (at.w2 != 0 && w2 < 0) { return bad_argument(at.w2, "ku < 0"); }
     if (nrhs < 0) { return bad_argument(at.nrhs, "nrhs < 0"); }
     if (ldd < (n > 1 ? n : 1)) { return bad_argument(at.ldd, "ldd < max(1, n)"); }
-    const string bad = ldb_fault(layout, n, nrhs, ldb);
-    if (len(bad) > 0) { return bad_argument(at.ldb, bad); }
+    const char* bad = ldb_fault(layout, n, nrhs, ldb);
+    if (bad !=@ null) { return bad_argument(at.ldb, bad); }
     return BlasResult::ok(0);
 }
 
