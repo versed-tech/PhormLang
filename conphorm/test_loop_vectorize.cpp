@@ -7342,6 +7342,73 @@ TEST_CASE("SLP: a tree's loads run where their lanes were", "[vec][loopvec][slp]
     requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
 }
 
+// A Load leaf's lanes read by scalar code BEFORE the tree's place: a norm taken from the
+// components the tree then scales (`unit4`, a quaternion normalized in straight-line code).
+// There is no extract to hand such a reader, so the scalar loads stay for it and the tree loads
+// the vector beside them (declining instead would leave the four divisions scalar).
+// `both` reads a lane before and after the tree (the kept scalar serves both); `mixed` reads one
+// lane before and another only after (that one is extracted, the tree's scalars deleted, the
+// kept load not); `early_op` reads a COMPUTED lane before the tree's place, which still
+// declines; `inplace` is unit4 with the result over its input.
+static const std::string kSlpKeptLoadFns = R"(
+    #noinline function unit4(const double* a, double* o) {
+        const double w = a[0]; const double x = a[1]; const double y = a[2]; const double z = a[3];
+        const double n = __sqrt(w * w + x * x + y * y + z * z);
+        o[0] = w / n; o[1] = x / n; o[2] = y / n; o[3] = z / n;
+    }
+    #noinline function both(const double* a, double* o) -> double {
+        const double w = a[0]; const double x = a[1]; const double y = a[2]; const double z = a[3];
+        const double n = w + x + y + z;
+        o[0] = w / n; o[1] = x / n; o[2] = y / n; o[3] = z / n;
+        return x * 3.0;
+    }
+    #noinline function mixed(const double* a, double* o) -> double {
+        const double w = a[0]; const double x = a[1]; const double y = a[2]; const double z = a[3];
+        const double t = w * 4.0;
+        o[0] = w * t; o[1] = x * t; o[2] = y * t; o[3] = z * t;
+        return y + t;
+    }
+    #noinline function early_op(const double* a, double* o, double* e) {
+        const double p0 = a[0] * 2.0; const double p1 = a[1] * 2.0;
+        const double p2 = a[2] * 2.0; const double p3 = a[3] * 2.0;
+        e[0] = p0 + 1.0;
+        o[0] = p0; o[1] = p1; o[2] = p2; o[3] = p3;
+    }
+)";
+
+TEST_CASE("SLP: a tree keeps the scalar loads of lanes read before it", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256) {
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "unit4", "0") == 1);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "both", "0") == 1);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "mixed", "0") == 1);
+        const FlagOverride off("slp-keep-read-loads", "0");
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "unit4", "0") == 0);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "both", "0") == 0);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "mixed", "0") == 0);
+    }
+    const std::string src = std::string("import std;\n") + kSlpKeptLoadFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 4); double* o = alloc(8 * 4); double* e = alloc(8);
+            int bad = 0;
+            a[0] = 1.0; a[1] = 2.0; a[2] = 2.0; a[3] = 4.0;      // norm 5, sum 9
+            unit4(a, o);
+            if (o[0] != 1.0 / 5.0 || o[1] != 2.0 / 5.0 || o[2] != 2.0 / 5.0 || o[3] != 4.0 / 5.0) { bad += 1; }
+            if (both(a, o) != 6.0) { bad += 1; }
+            if (o[0] != 1.0 / 9.0 || o[1] != 2.0 / 9.0 || o[2] != 2.0 / 9.0 || o[3] != 4.0 / 9.0) { bad += 1; }
+            if (mixed(a, o) != 6.0) { bad += 1; }
+            if (o[0] != 4.0 || o[1] != 8.0 || o[2] != 8.0 || o[3] != 16.0) { bad += 1; }
+            early_op(a, o, e);
+            if (e[0] != 3.0 || o[0] != 2.0 || o[1] != 4.0 || o[2] != 4.0 || o[3] != 8.0) { bad += 1; }
+            unit4(a, a);                                           // in place
+            if (a[0] != 1.0 / 5.0 || a[1] != 2.0 / 5.0 || a[2] != 2.0 / 5.0 || a[3] != 4.0 / 5.0) { bad += 1; }
+            free(a); free(o); free(e);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
 // A block op (MEM_ZERO / MEM_COPY / MEM_FILL) between an access a tree moves and where the tree
 // runs. Each local stays in memory by a read at a runtime index, so neither SRA nor DSE removes
 // it. Apart, the tree widens across the op: mullive's zeroing of `z`, a slot no pointer reaches.

@@ -105,6 +105,12 @@ Flag kSlpCallArgStores{"slp-call-arg-stores", FlagTier::Tuning, CacheImpact::Mod
 Flag kSlpTranspose{"slp-transpose", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
     "SLP may bundle lane k of several recorded vectors (a transpose) and the scalar ops reading them"};
 
+// On: measured 2026-12-21 (beast, Zen 5, core 15, one binary, 8 alternating rounds). A quaternion
+// normalized in straight-line code (the norm read from the four components the tree then
+// divides) was four `vdivsd` and is one `vdivpd`: 4.594 -> 2.274 ns a call, bit-identical.
+Flag kSlpKeepReadLoads{"slp-keep-read-loads", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "a store tree whose Load leaf has lanes read by scalar code before the tree keeps those scalar loads for their readers and loads the vector beside them; =0 declines such a tree"};
+
 // Whether `base` (an address's origin) is a call's outgoing argument area. The callee reads that
 // area with its own widths, which this function cannot see: a by-value aggregate staged as qword
 // stores and widened to a 16-byte store is read back as qwords, and loses the same-width stack
@@ -1847,9 +1853,12 @@ struct SlpBlock {
         // fully unrolled block's seed streams (96 stores, every window tried) paid a walk of
         // the whole function per rejected window, 1.3 s of SLP in one test's `main`.
         if (!pays(t, static_cast<int>(seed.size()), 1, why)) return fail();
-        if (!liveLanes(t, std::unordered_set<const Instruction*>(seed.begin(), seed.end()), why)) return fail();
-        if (!t.live.empty() && !pays(t, static_cast<int>(seed.size()), 1 + 2 * static_cast<int>(t.live.size()), why)) {
-            why += ", its lanes read past it extracted";
+        int kept = 0;
+        if (!liveLanes(t, std::unordered_set<const Instruction*>(seed.begin(), seed.end()), kept, why)) return fail();
+        if ((!t.live.empty() || kept != 0) &&
+            !pays(t, static_cast<int>(seed.size()) - kept, 1 + 2 * static_cast<int>(t.live.size()), why)) {
+            if (!t.live.empty()) why += ", its lanes read past it extracted";
+            if (kept != 0) why += ", its loads read before it kept";
             return fail();
         }
         // Memory order: every load the tree moves runs right after its last lane (loadAt), every
@@ -2080,16 +2089,27 @@ struct SlpBlock {
     // A store tree's lanes read past it (t.live, GCC's live lanes): each lane a scalar outside the
     // tree and its seeds reads is read past the tree's place -- later in this block, or in a block
     // its def dominates -- directly or through register copies, which are the lane too (deleted
-    // with the tree, their names extracted). A read before the place has no extract to take, and
-    // declines (GCC keeps the scalar code computing it there instead).
-    bool liveLanes(SlpTree& t, std::unordered_set<const Instruction*> members, std::string& why) const {
+    // with the tree, their names extracted). A read before the place has no extract to take. A
+    // Load leaf's lane read there (a norm computed from the components the tree then scales)
+    // keeps its scalar load and that load's copies for every reader outside the tree, the
+    // vector load reading the same bytes again; `kept` counts those loads, which the tree does
+    // not replace. Any other lane read before the place declines (GCC keeps the scalar code
+    // computing it there instead).
+    bool liveLanes(SlpTree& t, std::unordered_set<const Instruction*> members, int& kept, std::string& why) const {
         std::unordered_map<VReg, std::pair<int, int>> laneOf;   // a scalar holding a lane: (node, lane)
+        std::unordered_map<VReg, const Instruction*> lanesLoad;   // such a scalar -> the leaf load it is, or a copy of
         for (size_t i = 0; i < t.nodes.size(); ++i) {
             for (const Instruction* d : replacedBy(t.nodes[i])) members.insert(d);
             if (const auto* v = valueLanes(t.nodes[i]))
-                for (size_t l = 0; l < v->size(); ++l) laneOf[(*v)[l]->rd] = {static_cast<int>(i), static_cast<int>(l)};
+                for (size_t l = 0; l < v->size(); ++l) {
+                    const Instruction* d = (*v)[l];
+                    laneOf[d->rd] = {static_cast<int>(i), static_cast<int>(l)};
+                    if (t.nodes[i].kind == SlpNodeKind::Load && isMemLoad(d->op) &&
+                        (isPlainFpMove(d->op) || d->op == Op::MOV_RM))
+                        lanesLoad[d->rd] = d;
+                }
         }
-        std::unordered_set<const Instruction*> copies;
+        std::unordered_map<const Instruction*, const Instruction*> copies;   // a lane's copy -> its leaf load, or null
         for (bool grew = true; grew;) {
             grew = false;
             for (const BasicBlock* b : allBlocks())
@@ -2098,11 +2118,14 @@ struct SlpBlock {
                     auto it = laneOf.find(in.rs1);
                     if (it == laneOf.end()) continue;
                     laneOf[in.rd] = it->second;
-                    copies.insert(&in);
+                    const auto ld = lanesLoad.find(in.rs1);
+                    copies[&in] = ld == lanesLoad.end() ? nullptr : ld->second;
+                    if (ld != lanesLoad.end()) lanesLoad[in.rd] = ld->second;
                     grew = true;
                 }
         }
         std::set<VReg> read;
+        std::unordered_set<const Instruction*> keptLoads;
         for (const BasicBlock* b : allBlocks())
             for (const Instruction& in : b->instructions) {
                 if (members.count(&in) || copies.count(&in)) continue;
@@ -2112,16 +2135,28 @@ struct SlpBlock {
                 for (VReg u : uses) {
                     if (!laneOf.count(u)) continue;
                     if (b == blk_ && pos_.at(&in) < t.emitAt) {
-                        why = "a lane value read before the tree's place (" + renderInstr(in) + ")";
-                        return false;
+                        const auto ld = lanesLoad.find(u);
+                        if (ld == lanesLoad.end() || !kSlpKeepReadLoads) {
+                            why = "a lane value read before the tree's place (" + renderInstr(in) + ")";
+                            return false;
+                        }
+                        keptLoads.insert(ld->second);
+                        continue;
                     }
                     read.insert(u);
                 }
             }
         t.live.clear();
-        for (VReg v : read) t.live.push_back({v, laneOf.at(v).first, laneOf.at(v).second});
+        for (VReg v : read) {
+            const auto ld = lanesLoad.find(v);
+            if (ld != lanesLoad.end() && keptLoads.count(ld->second)) continue;   // its scalar stays
+            t.live.push_back({v, laneOf.at(v).first, laneOf.at(v).second});
+        }
+        for (const Instruction* d : keptLoads) members.erase(d);
         t.dead = std::move(members);
-        t.dead.insert(copies.begin(), copies.end());
+        for (const auto& [copy, load] : copies)
+            if (!load || !keptLoads.count(load)) t.dead.insert(copy);
+        kept = static_cast<int>(keptLoads.size());
         return true;
     }
 
