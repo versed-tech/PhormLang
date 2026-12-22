@@ -171,22 +171,14 @@ function _response_end(const string buf, bool until_close) -> i64 {
     if (h == NPOS) { return -1; }
     const size_t hend = h + 4;
     string_view headers = subview(view(buf), 0, hend);
-    size_t te = find(headers, string_view("Transfer-Encoding:"));
-    if (te != NPOS) {
-        size_t te_end = find(headers, string_view("\r\n"), te);
-        if (te_end != NPOS && find(subview(headers, te, te_end - te), string_view("chunked")) != NPOS) {
-            size_t term = find(view(buf), string_view("\r\n0\r\n\r\n"), hend);
-            return term == NPOS ? -1 : i64(term + 7);
-        }
+    string_view value;
+    if (header_in_block(headers, "Transfer-Encoding", &value) && find(value, "chunked") != NPOS) {
+        size_t term = find(view(buf), string_view("\r\n0\r\n\r\n"), hend);
+        return term == NPOS ? -1 : i64(term + 7);
     }
-    size_t cl = find(headers, string_view("Content-Length:"));
-    if (cl == NPOS) { return until_close ? -1 : i64(hend); }
-    int cl_val = 0;
-    size_t cl_end = find(headers, string_view("\r\n"), cl);
-    if (cl_end != NPOS) {
-        cl_val = parse_content_length(to_string(subview(headers, cl + 15, cl_end - cl - 15)));
-        if (cl_val < 0) { cl_val = 0; }
-    }
+    if (!header_in_block(headers, "Content-Length", &value)) { return until_close ? -1 : i64(hend); }
+    int cl_val = parse_content_length(value);
+    if (cl_val < 0) { cl_val = 0; }
     const i64 total = i64(hend) + cl_val;
     return i64(len(buf)) >= total ? total : -1;
 }

@@ -85,12 +85,56 @@ export function set(HeaderVec* h, string_view k, string_view v) -> void {
     ++h.n;
 }
 
-// First content match (case-sensitive, like the umap); callers handle header-name
-// casing by trying canonical + lowercase forms.
+// First content match, case-sensitive: a query or route parameter's name has a case. A
+// header's has none: `try_header`.
 export function try_get(const HeaderVec* h, string_view k, string_view* out) -> bool {
     for 0..h.n : i {
         const HeaderKV* e = _hv_ref(h, i);
         if (e.key == k) { *out = e.value; return true; }
+    }
+    return false;
+}
+
+// Whether two header names are the same one: ASCII letters compare without case (RFC 9110
+// section 5.1). Every lookup of a header by name goes through this.
+export function same_header(string_view a, string_view b) -> bool {
+    if (len(a) != len(b)) { return false; }
+    for 0..len(a) : i {
+        const char x = charAt(a, i);
+        const char y = charAt(b, i);
+        if (x == y) { continue; }
+        const int lower = u8(x) | 32;
+        if (lower != (u8(y) | 32) || lower < int('a') || lower > int('z')) { return false; }
+    }
+    return true;
+}
+
+// The first header called `name`, in any case.
+export function try_header(const HeaderVec* h, string_view name, string_view* out) -> bool {
+    for 0..h.n : i {
+        const HeaderKV* e = _hv_ref(h, i);
+        if (same_header(e.key, name)) { *out = e.value; return true; }
+    }
+    return false;
+}
+
+// The value of the header `name` in a RAW header block, as sent (untrimmed); false when it is
+// not there. For the questions that come before anything is parsed: where a message ends. Lines
+// end where the parsers below end them, at a CR, and a name with a space before its colon is no
+// header to either, so both see the same ones.
+export function header_in_block(string_view block, string_view name, string_view* out) -> bool {
+    size_t pos = 0;
+    while (pos < len(block)) {
+        size_t eol = find(block, '\r', pos);
+        if (eol == NPOS) { eol = len(block); }
+        const string_view line = subview(block, pos, eol - pos);
+        const size_t colon = find(line, ':');
+        if (colon != NPOS && same_header(subview(line, 0, colon), name)) {
+            *out = subview(line, colon + 1, len(line) - colon - 1);
+            return true;
+        }
+        pos = eol + 1;
+        if (pos < len(block) && charAt(block, pos) == '\n') { ++pos; }
     }
     return false;
 }
@@ -107,7 +151,8 @@ export using HeaderView = HeaderVec;
 // "keep-alive"), so the common response allocates ZERO header storage. (The
 // synthesized Content-Length is written straight to the output stream in
 // build_response_into, not stored here.) Same last-write-wins `set` / linear
-// `try_get` / `contains` / `len` as a umap.
+// `try_get` / `contains` / `len` as a umap, except that a key is a header's name
+// and so has no case.
 export struct RespHeaderKV {
     string key;
     string value;
@@ -134,7 +179,7 @@ function _rhv_ref(const RespHeaderVec* h, int i) -> const RespHeaderKV* {
 export function set(RespHeaderVec* h, const string k, const string v) -> void {
     for 0..h.n : i {
         RespHeaderKV* e = _rhv_ref(h, i);
-        if (e.key == k) { e.value = v; return; }
+        if (same_header(e.key, k)) { e.value = v; return; }
     }
     add(h, k, v);
 }
@@ -155,11 +200,11 @@ export function add(RespHeaderVec* h, const string k, const string v) -> void {
     ++h.n;
 }
 
-// First content match (case-sensitive, like the umap).
+// The first header of that name.
 export function try_get(const RespHeaderVec* h, const string k, string* out) -> bool {
     for 0..h.n : i {
         const RespHeaderKV* e = _rhv_ref(h, i);
-        if (e.key == k) { *out = e.value; return true; }
+        if (same_header(e.key, k)) { *out = e.value; return true; }
     }
     return false;
 }
@@ -167,7 +212,7 @@ export function try_get(const RespHeaderVec* h, const string k, string* out) -> 
 export function contains(const RespHeaderVec* h, const string k) -> bool {
     for 0..h.n : i {
         const RespHeaderKV* e = _rhv_ref(h, i);
-        if (e.key == k) { return true; }
+        if (same_header(e.key, k)) { return true; }
     }
     return false;
 }
@@ -177,11 +222,10 @@ export function len(const RespHeaderVec* h) -> size_t { return h.n; }
 // Every value of a header, in order, its name compared without case (a field
 // name is case-insensitive, RFC 7230 section 3.2).
 export function values(const RespHeaderVec* h, const string k) -> string[] {
-    string want = to_lower(k);
     string[] out;
     for 0..h.n : i {
         const RespHeaderKV* e = _rhv_ref(h, i);
-        if (to_lower(e.key) == want) { push(out, e.value); }
+        if (same_header(e.key, k)) { push(out, e.value); }
     }
     return out;
 }
@@ -249,7 +293,7 @@ export function get_header(HttpResponse* resp, const string name) -> Optional<st
 // to_string(...) to keep it past the handler return.
 export function get_header(HttpRequestView* req, string_view name) -> string_view? {
     string_view val;
-    if (try_get(req.headers, name, &val)) {
+    if (try_header(&req.headers, name, &val)) {
         return Optional<string_view>::value(val);
     }
     string_view? none;
@@ -363,7 +407,7 @@ function _parse_headers(ParseState* ps, RespHeaderVec* headers) -> bool {
         string val_str = to_string(value);
 
         // Check for duplicate Content-Length with different values
-        if (name_str == "Content-Length") {
+        if (same_header(name_str, "Content-Length")) {
             string existing;
             if (try_get(headers, name_str, &existing)) {
                 if (existing != val_str) { return false; }
@@ -371,7 +415,7 @@ function _parse_headers(ParseState* ps, RespHeaderVec* headers) -> bool {
         }
 
         // Set-Cookie repeats rather than folds (RFC 6265 section 3): keep each line.
-        if (to_lower(name_str) == "set-cookie") {
+        if (same_header(name_str, "Set-Cookie")) {
             add(headers, name_str, val_str);
         } else {
             set(headers, name_str, val_str);
@@ -412,9 +456,9 @@ function _parse_headers_view(ParseState* ps, HeaderView* headers) -> bool {
 
         // Duplicate Content-Length with differing values is a request smuggling
         // vector -- reject. Compared on views (no key alloc).
-        if (name == "Content-Length") {
+        if (same_header(name, "Content-Length")) {
             string_view existing;
-            if (try_get(*headers, string_view("Content-Length"), &existing)) {
+            if (try_header(headers, "Content-Length", &existing)) {
                 if (existing != value) { return false; }
             }
         }
@@ -800,10 +844,10 @@ export function parse_request(string* raw) -> HttpResult<HttpRequestView> {
     ProfileZone _zhl = ProfileZone("http.parse.hdr_lookup");
 #endif
     string_view te_str;
-    bool has_te = try_get(req.headers, string_view("Transfer-Encoding"), &te_str);
+    bool has_te = try_header(&req.headers, "Transfer-Encoding", &te_str);
 
     string_view cl_str;
-    bool has_cl = try_get(req.headers, string_view("Content-Length"), &cl_str);
+    bool has_cl = try_header(&req.headers, "Content-Length", &cl_str);
 
     if (has_te) {
         // Validate: TE value must be exactly "chunked" (with optional whitespace)

@@ -844,17 +844,6 @@ function _build_ws_101(string client_key, string pmd_response) -> HttpResponse {
     return resp;
 }
 
-// Header-name lookup is case-insensitive per RFC 7230 §3.2; the
-// parsed-request map keys are whatever the client sent. Try the
-// canonical capitalization first, then the all-lowercase form that
-// some clients (curl `-H upgrade: websocket`) emit.
-function _ws_get_header(HttpRequestView* req, string_view canonical, string_view lower) -> string {
-    string_view v;
-    if (try_get(req.headers, canonical, &v)) { return to_string(v); }
-    if (try_get(req.headers, lower, &v))     { return to_string(v); }
-    return "";
-}
-
 // If the request looks like a WebSocket upgrade attempt and a matching
 // ws() route exists, build and return a 101 response. Returning a
 // non-empty string body wouldn't make sense for 101 — the caller
@@ -874,9 +863,9 @@ function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
     HttpResponse none;
     none.status = 0;
 
-    string upgrade = _ws_get_header(req, "Upgrade", "upgrade");
+    const string_view upgrade = get_header(req, "Upgrade") ?? string_view();
     if (compare(to_lower(upgrade), "websocket") != 0) { return none; }
-    string ws_key = _ws_get_header(req, "Sec-WebSocket-Key", "sec-websocket-key");
+    string ws_key = to_string(get_header(req, "Sec-WebSocket-Key") ?? string_view());
     if (empty(ws_key)) { return none; }
 
     string_view path = get_path(req);
@@ -897,8 +886,7 @@ function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
                 // the per-route pmd_enabled flag, and reflect the
                 // result both in the 101 response header and in the
                 // out-param so _connection can pass it to ws_handoff.
-                string client_exts = _ws_get_header(req,
-                    "Sec-WebSocket-Extensions", "sec-websocket-extensions");
+                string client_exts = to_string(get_header(req, "Sec-WebSocket-Extensions") ?? string_view());
                 string pmd_resp = ws_pmd_negotiate(client_exts,
                                                     r.handler.Ws.config.pmd_enabled);
                 *out_pmd_active = !empty(pmd_resp);
@@ -1010,36 +998,23 @@ function _find_request_end(const string raw, ServerConfig* cfg) -> size_t {
     bool is_chunked = false;
     int content_len = -1;
 
-    size_t te_pos = find(raw, "Transfer-Encoding:");
-    if (te_pos != NPOS && te_pos < hdr_end) {
-        size_t te_val_start = te_pos + 18;
-        size_t te_val_end = find(raw, "\r\n", te_val_start);
-        if (te_val_end == NPOS || te_val_end > hdr_end) { te_val_end = hdr_end; }
+    const string_view head = subview(raw_sv, 0, hdr_end);
+    string_view te_val;
+    if (header_in_block(head, "Transfer-Encoding", &te_val)) {
         // Smuggling defense: reject Transfer-Encoding values with a TAB
         // immediately after the colon (HTTP request smuggling class T-05).
         // Treating tab-prefixed TE as an unknown encoding falls through
         // to the no-framing path — request ends at end of headers.
-        if (te_val_start < te_val_end && charAt(raw, te_val_start) == '\t') {
-            is_chunked = false;
-        } else {
-            string te_val = trim(substr(raw, te_val_start, te_val_end - te_val_start));
-            if (te_val == "chunked") {
-                is_chunked = true;
-            }
-            // Unknown TE: treat as no-body; request is headers-only.
-        }
+        // Unknown TE: treat as no-body; request is headers-only.
+        is_chunked = !starts_with(te_val, "\t") && trim(te_val) == "chunked";
     }
 
     if (!is_chunked) {
-        size_t cl_pos = find(raw, "Content-Length: ");
-        if (cl_pos == NPOS || cl_pos >= hdr_end) {
+        string_view cl_val;
+        if (!header_in_block(head, "Content-Length", &cl_val)) {
             return body_start;  // no body — request ends at end of headers
         }
-        size_t cl_start = cl_pos + 16;
-        size_t cl_end = find(raw, "\r\n", cl_start);
-        if (cl_end == NPOS) { return body_start; }
-        string cl_str = substr(raw, cl_start, cl_end - cl_start);
-        content_len = parse_content_length(cl_str);
+        content_len = parse_content_length(cl_val);
         if (content_len < 0) { return len(raw); }  // malformed CL
         if (cfg.max_body_size > 0 && content_len > cfg.max_body_size) {
             return len(raw);  // too large — let caller reject
@@ -1113,19 +1088,10 @@ function _needs_100_continue(string raw) -> bool {
     size_t vpos = find(raw, "HTTP/1.1");
     if (vpos == NPOS || vpos > line_end) { return false; }
 
-    // Header name scan is case-insensitive; value scan is case-
-    // insensitive against the canonical "100-continue" token.
-    size_t ep = find(raw, "Expect:");
-    if (ep == NPOS || ep > hdr_end) {
-        ep = find(raw, "expect:");
-    }
-    if (ep == NPOS || ep > hdr_end) { return false; }
-
-    size_t val_start = ep + 7;
-    size_t val_end = find(raw, "\r\n", val_start);
-    if (val_end == NPOS || val_end > hdr_end) { val_end = hdr_end; }
-    string val = to_lower(trim(substr(raw, val_start, val_end - val_start)));
-    return val == "100-continue";
+    // The value is compared without case too, against the "100-continue" token.
+    string_view val;
+    if (!header_in_block(subview(raw_sv, 0, hdr_end), "Expect", &val)) { return false; }
+    return to_lower(trim(val)) == "100-continue";
 }
 
 // Reads one complete request from `client`. `pending` carries bytes
@@ -1282,7 +1248,7 @@ export function compression(HttpRequestView req, closure(HttpRequestView) -> Htt
 
     // Check if client accepts gzip
     string_view accept_enc;
-    if (!try_get(req.headers, "Accept-Encoding", &accept_enc)) { return resp; }
+    if (!try_header(&req.headers, "Accept-Encoding", &accept_enc)) { return resp; }
     if (!contains(accept_enc, "gzip")) { return resp; }
 
     // Check minimum size
@@ -1350,7 +1316,7 @@ export function basic_auth(HttpRequestView req,
                           -> HttpResponse {
     if (empty(_basic_auth_user)) { return _basic_auth_deny(); }
     string_view auth;
-    if (!try_get(req.headers, "Authorization", &auth)) { return _basic_auth_deny(); }
+    if (!try_header(&req.headers, "Authorization", &auth)) { return _basic_auth_deny(); }
     if (!starts_with(auth, "Basic ")) { return _basic_auth_deny(); }
     string encoded = substr(auth, 6, len(auth) - 6);
     EncodingResult<string> decoded = base64_decode(encoded);
@@ -1510,7 +1476,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
             // Check body size limit via Content-Length header
             string_view cl_hdr;
             bool too_large = false;
-            if (cfg.max_body_size > 0 && try_get(parsed.ok.headers, string_view("Content-Length"), &cl_hdr)) {
+            if (cfg.max_body_size > 0 && try_header(&parsed.ok.headers, "Content-Length", &cl_hdr)) {
                 int cl_val = parse_content_length(cl_hdr);
                 if (cl_val >= 0 && cl_val > cfg.max_body_size) { too_large = true; }
             }
@@ -1584,7 +1550,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
             // so ab reported Keep-Alive requests: 0.
             if (resp.status != 101) {
                 string_view conn_hdr;
-                if (try_get(parsed.ok.headers, "Connection", &conn_hdr)) {
+                if (try_header(&parsed.ok.headers, "Connection", &conn_hdr)) {
                     if (_has_connection_option(conn_hdr, "keep-alive")) {
                         keep_alive = true;
                     }

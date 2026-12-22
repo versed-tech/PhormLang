@@ -48,10 +48,14 @@ function _get_held(const string reply) -> string {
 }
 
 function main() -> int {
-    expect_checks(2);
+    expect_checks(4);
     int fails = 0;
     fails += eq_s("a Content-Length body, the connection held open", _get_held("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), "hello");
     fails += eq_s("a chunked body to its last chunk, the connection held open",
         _get_held("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), "abcde");
+    // A header's name has no case, and the space after its colon is optional.
+    fails += eq_s("the same length in lower case", _get_held("HTTP/1.1 200 OK\r\ncontent-length:5\r\n\r\nhello"), "hello");
+    fails += eq_s("the same chunked body in lower case",
+        _get_held("HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), "abcde");
     return fails;
 }
