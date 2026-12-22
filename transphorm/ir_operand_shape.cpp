@@ -169,7 +169,9 @@ static OperandShape computeOperandShape(Op op) {
     switch (op) {
         // A packed op on a vector pool entry (readsVectorPoolConst's): rd, rs1, the constant's bits
         // in imm, the width in size. Cases of this switch, not a test before it: the switch names
-        // every op (clang's -Wswitch, -Werror on Linux).
+        // every op (clang's -Wswitch, -Werror on Linux). VXORPS_SIGNS_RC the same, its imm the
+        // dwords whose sign the pool entry flips.
+        case Op::VXORPS_SIGNS_RC:
         PHORM_CASES_VECTOR_POOL_CONST: {
             OperandShape s; s.rd = def(X); s.rs1 = use(X); s.imm = true; s.size = true; s.flags = true; return s;
         }

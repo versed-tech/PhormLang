@@ -57,6 +57,7 @@ extern Flag kInlineCostTimings;        // phorm_flags.cpp; read only here
 extern Flag kInlineCostEarlyStop;      // phorm_flags.cpp; read only here
 extern Flag kInlineCostSweep;          // phorm_flags.cpp; read only here
 extern Flag kInlineTransportReachable; // phorm_flags.cpp; read only here
+extern Flag kInlineCostTempAddr;       // phorm_flags.cpp; read only here
 
 // How many names deep inlineScopeConstants follows a constant made of constants (a cycle stops here).
 static constexpr int kScopeConstantDepth = 16;

@@ -515,6 +515,11 @@ struct SelfEmitRun {
                        BumpAlloc<std::pair<const uint64_t, LabelId>>>
         vecConstLabels;
     std::vector<uint64_t, BumpAlloc<uint64_t>> vecConstOrder;
+    // VXORPS_SIGNS_RC's entries, keyed by its imm (a bit a dword) with the width in the high half.
+    std::unordered_map<uint64_t, LabelId, std::hash<uint64_t>, std::equal_to<uint64_t>,
+                       BumpAlloc<std::pair<const uint64_t, LabelId>>>
+        signConstLabels;
+    std::vector<uint64_t, BumpAlloc<uint64_t>> signConstOrder;
     // The optional FINAL assembly listing (captureListing; see the note at flushRecords).
     std::string* const L;
     size_t recordsRendered = 0;
@@ -573,6 +578,8 @@ SelfEmitRun::SelfEmitRun(const Function& f, const JitEmitContext& ctx, JitSelfEm
       fpConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
       vecConstLabels(0, emitScratchAlloc<std::pair<const uint64_t, LabelId>>(ctx.emitArena)),
       vecConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
+      signConstLabels(0, emitScratchAlloc<std::pair<const uint64_t, LabelId>>(ctx.emitArena)),
+      signConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
       L(ctx.captureListing ? &r.listing : nullptr),
       jccLong(0, emitScratchAlloc<const void*>(ctx.emitArena)),
       jccSites(emitScratchAlloc<JccSite>(ctx.emitArena)),
@@ -871,6 +878,8 @@ void SelfEmitRun::resetRound() {
         fpConstOrder.clear();
         vecConstLabels.clear();
         vecConstOrder.clear();
+        signConstLabels.clear();
+        signConstOrder.clear();
         result.fixups.clear();
         if (L) L->clear();
         result.listingMarks.clear();
@@ -1325,14 +1334,16 @@ bool SelfEmitRun::emitInstr(size_t bi, size_t ii) {
                 // rs1 when rd != rs1, so by this point rd holds the first source.
                 // A packed op's operand is a vector pool entry (readsVectorPoolConst).
                 uint64_t constBits = static_cast<uint64_t>(instr.imm);
+                const bool signs = op == Op::VXORPS_SIGNS_RC;
+                if (signs) constBits |= static_cast<uint64_t>(instr.size) << 32;
                 const bool vec = readsVectorPoolConst(op);
-                auto& labels = vec ? vecConstLabels : fpConstLabels;
+                auto& labels = signs ? signConstLabels : vec ? vecConstLabels : fpConstLabels;
                 auto it = labels.find(constBits);
                 LabelId constLabel;
                 if (it == labels.end()) {
                     constLabel = mb.label();
                     labels[constBits] = constLabel;
-                    (vec ? vecConstOrder : fpConstOrder).push_back(constBits);
+                    (signs ? signConstOrder : vec ? vecConstOrder : fpConstOrder).push_back(constBits);
                 } else {
                     constLabel = it->second;
                 }
@@ -1943,6 +1954,18 @@ void SelfEmitRun::emitFpConstPool() {
             for (int q = 0; q < 4; ++q) mb.emit_u64(bits);
             mb.record_data(entry);
         }
+    }
+    // The sign entries aligned to their own width: a dword of 0x80000000 where the key's bit is set.
+    for (uint64_t key : signConstOrder) {
+        const uint8_t bytes = static_cast<uint8_t>(key >> 32);
+        mb.align(bytes, static_cast<uint8_t>(bytes - 1));
+        mb.bind(signConstLabels[key]);
+        const size_t entry = mb.cursor();
+        for (int q = 0; q < bytes / 8; ++q) {
+            const uint64_t pair = key >> (2 * q);
+            mb.emit_u64((pair & 1) << 31 | (pair >> 1 & 1) << 63);
+        }
+        mb.record_data(entry);
     }
     flushRecords(nullptr, false);
     emit_pass_timer::stop("emit_fpConstPool", _emT_fp);

@@ -69,6 +69,17 @@
 constexpr uint8_t kLoopVecBytes = kYmmBytes;
 constexpr int kDwordBits = 32;
 
+Flag kLoopVecCheckTripCap{"loop-vectorize-check-trip-cap", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                          "an overlap check of a constant-trip loop asks only the distance the whole trip covers when that is less than the vector window"};
+Flag kLoopVecDirectionalChecks{"loop-vectorize-directional-checks", FlagTier::Tuning, CacheImpact::ModuleOutput, false,
+                               "an overlap check of two same-size unit-stride accesses in one block refuses only the distance at which the later access reaches ahead of the earlier one (LLVM's diff check); =0 refuses both directions"};
+// On: measured 2026-12-21 (beast, Zen 5, run-time trips): ten doubles added into a row the next
+// call reloads took 3.4 ns at 256 bits against 7.3 with the 512-bit masked tail; twelve with
+// nothing reloaded, 3.4 against 3.4.
+Flag kLoopVecShortTrip256{"loop-vectorize-short-trip-256", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                          "a loop whose constant trip is under four 512-bit vectors and not whole ones runs at 256 bits; =0 takes 512 whenever every op has the form"};
+Flag kLoopVecEpilogue{"loop-vectorize-epilogue", FlagTier::Tuning, CacheImpact::ModuleOutput, false,
+                      "the scalar loop a 512-bit loop with no masked tail resumes in is planned again at 256 bits, one part (LLVM's epilogue vectorization)"};
 // Off: measured 2026-12-04 (beast, 8 rounds, one binary) the range on every single window costs
 // more than the false hits it saves: memchr_short +42.6% and early_exit_scan +59.5% at 256 bits,
 // memchr_short +32.8% against the raw test's +17.3% at 512.
@@ -691,15 +702,29 @@ static bool interleaveMembers(const StridedAccess& s, const std::vector<const In
     return true;
 }
 
+// One pair of accesses' part of an overlap check, on D = d + off (off = oa - ob, d = baseA -
+// baseB): with K = VF * element bytes, two unit-stride streams D apart never meet inside one
+// vector iteration when |D| >= K, and across vector iterations the scalar order is kept. A
+// loop run in P parts reorders accesses up to P vector iterations apart: the window is `width`
+// (K, or an invariant point's bytes) plus (P - 1) * the check's sweep. `side` 0 refuses
+// |D| < window. A same-size unit-stride pair in one block refuses only one side (LLVM's diff
+// check, LoopAccessAnalysis tryToCreateDiffCheck): the vector body keeps each lane's accesses in
+// the scalar order, so the pair conflicts only when the LATER access reaches into the window
+// ahead of the earlier one -- side +1 (b earlier) refuses D in [0, window), side -1 (a earlier)
+// D in (-window, 0]. The side let through is a later access BEHIND the earlier one: a load
+// after a store reads a location the store wrote in an earlier lane, or a store after a load
+// overwrites one already read, in the scalar order as in the vector's (a robots mass matrix row
+// added into its parent's row, which lies before it). D == 0 stays refused, conservatively.
+struct OverlapTerm {
+    int64_t off;
+    int64_t width;
+    int side;
+};
+
 // The runtime overlap check for one pair of bases: the vector loop is entered only when
-// |baseA - baseB| >= bound. With K = VF * element bytes, two unit-stride streams whose
-// starts are d apart never meet inside one vector iteration when |d| >= K, and across
-// vector iterations the scalar order is kept (LLVM's RuntimeDiffChecks). Accesses at
-// constant offsets from the same two bases share the check: `bound` is K plus the widest
-// offset difference, since |d + (oa - ob)| >= |d| - |oa - ob|. d == 0 fails it too, which
-// is conservative (the same address in the same lane is safe) and keeps it one compare.
-// `sweep` is K alone (0 for a pair of invariant points): a loop run in P parts reorders
-// accesses up to P vector iterations apart, so choosePartCount adds (P - 1) * sweep.
+// d = baseA - baseB lies outside [dLo, dHi], the union of its terms' refused ranges (each a
+// range of d: one sub and one unsigned compare, (d - dLo) <u (dHi - dLo + 1)). settleChecks
+// fills dLo / dHi once the part count is known; capChecksByTrip may narrow them.
 //
 // HOISTED (planHoistedChecks): d = baseA - baseB decided outside the loops enclosing this
 // one, LLVM's diff checks and hoisted range checks (LoopAccessAnalysis tryToCreateDiffCheck,
@@ -712,12 +737,23 @@ static bool interleaveMembers(const StridedAccess& s, const std::vector<const In
 struct OverlapCheck {
     const Scev* baseA;
     const Scev* baseB;
-    int64_t bound;
+    std::vector<OverlapTerm> terms;
     int64_t sweep;
+    int64_t dLo = 0;
+    int64_t dHi = -1;
     LoopInfo* out = nullptr;
     int loops = 0;
     const Scev* lo = nullptr;
     const Scev* hi = nullptr;
+    // Two streams' bytes per iteration (the larger |step|) and their constant offsets' widest
+    // difference: with a constant trip T neither stream reaches past T * stepBytes from its
+    // start, so |d| >= T * stepBytes + spread keeps the whole trips apart whatever the window
+    // (capChecksByTrip). 0 for a pair of invariant points, which have no trip to cap by.
+    int64_t stepBytes = 0;
+    int64_t spread = 0;
+    // Its place among the plan's checks as settled, before the cap drops any and hoisting
+    // reorders them: a loop's epilogue, the same body, settles the same pairs in the same places.
+    size_t pair = 0;
 };
 
 // Everything the vectorizer decides about one innermost loop, before any edit.
@@ -732,12 +768,16 @@ struct VecPlan {
     // The first `hoistedChecks` of `checks` are decided outside the enclosing loops, ahead of
     // the rest; `flagOut`, the deepest of their `out` loops, is where their one flag is made.
     size_t hoistedChecks = 0;
+    // An epilogue whose checks the zmm loop's imply: that loop's failed-check block, which goes to
+    // the scalar loop past the epilogue (dropProvedChecks). Else null, and `checks` are its own.
+    BasicBlock* unproved = nullptr;
     LoopInfo* flagOut = nullptr;
     bool f64 = true;
     int vf = 4;
     // The vector the loop computes in (chooseVectorWidth): kLoopVecBytes, or a zmm at
     // vector-width 512 for a shape that has a 512-bit form. vf = vecBytes / the lane element.
     uint8_t vecBytes = kLoopVecBytes;
+    bool shortTrip = false;   // 256 bits at a 512-bit target for its trip (shortTripKeeps256)
     // Vectors per vector iteration (choosePartCount): each body instruction is emitted for
     // every part before the next, as LLVM's VPlanUnroll inserts a recipe's parts after it, so
     // a stream's stores are adjacent -- two of them fill one cache line, where a store per
@@ -3557,6 +3597,23 @@ static std::vector<VecReadSite> readsOutside(const MentionIndex& mentions, const
     return out;
 }
 
+// What a zmm loop leaves for the plan of the scalar loop it resumes in (loop-vectorize-epilogue).
+// `unproved`: the block its failed checks go through on the way to that loop's preheader; every
+// other way there passed them with iterations left. `checks`: the ranges those checks refused.
+// Null and empty where the loop keeps no such block (an outer nest).
+struct ZmmRemainder {
+    struct Refused {
+        size_t pair;                      // OverlapCheck::pair
+        int64_t stepBytes;
+        std::vector<OverlapTerm> terms;
+        int64_t dLo;
+        int64_t dHi;
+    };
+    BasicBlock* unproved = nullptr;
+    std::vector<Refused> checks;
+};
+using ZmmRemainders = std::unordered_map<const BasicBlock*, ZmmRemainder>;   // by the loop's header
+
 // The mutate phase's bookkeeping on top of the round's mention index (kept current: every
 // block an expansion or a widen writes into is noted, and a rename aliases its new name), so
 // a live-out's merge visits only the blocks naming it. `grown` / `renamed`: the blocks that
@@ -3565,6 +3622,10 @@ static std::vector<VecReadSite> readsOutside(const MentionIndex& mentions, const
 struct WidenUses {
     MentionIndex& mentions;
     std::unordered_set<CFGBlock*> grown, renamed;
+    // A zmm loop whose scalar loop runs what its vector loop leaves (no masked tail, no trip of
+    // whole vectors, a counted loop): the loop-vectorize-epilogue candidate.
+    bool zmmRemainder = false;
+    BasicBlock* unproved = nullptr;   // ZmmRemainder::unproved
 };
 
 // One planLoop's working state: the loop, the indexes it reads, the plan it builds and the
@@ -3592,6 +3653,9 @@ struct PlanRun {
     // An f32 loop's double pairs ahead of the f64 loop's half-width floats where both could take
     // the loop: the second plan, after the first (half-width) one declined.
     bool pairsFirst = false;
+    // The scalar loop a zmm loop resumes in, planned again (loop-vectorize-epilogue): 256 bits,
+    // one part.
+    const ZmmRemainder* epilogue = nullptr;
     // The function's MemorySSA, built on first request (planning edits nothing, so one stays
     // valid for every loop's plan).
     std::function<const MemorySSAResult&()> memorySsa;
@@ -3667,9 +3731,14 @@ struct PlanRun {
     void planBranches();
     void planMergeGroups();
     void chooseVectorWidth();
+    bool shortTripKeeps256(int zmmLanes);
     std::string refusalAt512();
     void checkDependences();
+    int pairSide(const VecAccess& onA, const VecAccess& onB);
     void choosePartCount();
+    void settleChecks();
+    void capChecksByTrip();
+    void dropProvedChecks();
     void planLoadReuse();
     void planHoistedChecks();
     void checkExpansions();
@@ -5080,7 +5149,7 @@ void PlanRun::planInvariantPoints() {
             const Scev* a = pts[i].addr;
             const Scev* b = pts[j].addr;
             if (a->id > b->id) std::swap(a, b);
-            p.checks.push_back({a, b, std::max(pts[i].bytes, pts[j].bytes), 0});
+            p.checks.push_back({a, b, {{0, std::max(pts[i].bytes, pts[j].bytes), 0}}, 0});
         }
 
 }
@@ -6220,6 +6289,21 @@ void PlanRun::planMergeGroups() {
     }
 }
 
+// OverlapTerm::side for a pair on two bases (`onA` the access on the check's baseA): -1 when
+// onA comes first in the scalar order, +1 when onB does, 0 (both sides refused) unless that
+// order is known and LLVM's one-sided rule holds -- the same access size, a unit ascending
+// stride, one straight-line body (bodyPos: p.body's execution order; an arm's accesses run in
+// another order under masks).
+int PlanRun::pairSide(const VecAccess& onA, const VecAccess& onB) {
+    static const bool on = kLoopVecDirectionalChecks.asBool();
+    if (!on || p.pred.any() || p.grouped || p.descending || onA.step <= 0 || onA.step != onB.step) return 0;
+    const int bytes = elemBytes(onA.elem, *onA.in);
+    if (bytes != elemBytes(onB.elem, *onB.in) || onA.step != bytes) return 0;
+    const auto pa = bodyPos.find(onA.in), pb = bodyPos.find(onB.in);
+    if (pa == bodyPos.end() || pb == bodyPos.end()) return 0;
+    return pa->second < pb->second ? -1 : 1;
+}
+
 void PlanRun::checkDependences() {
     // Dependence: every pair with a store.
     for (size_t i = 0; i < accesses.size(); ++i) {
@@ -6288,20 +6372,29 @@ void PlanRun::checkDependences() {
                 continue;
             }
             int64_t oa = ScalarEvolution::constOffsetOf(a.start), ob = ScalarEvolution::constOffsetOf(b.start);
-            if (ba->id > bb->id) { std::swap(ba, bb); std::swap(oa, ob); }
+            // The access on baseA after the swap below: a, or b when the bases swap.
+            const VecAccess* onA = &a;
+            const VecAccess* onB = &b;
+            if (ba->id > bb->id) {
+                std::swap(ba, bb);
+                std::swap(oa, ob);
+                std::swap(onA, onB);
+            }
             // The bytes the two streams sweep in one vector iteration: K at unit stride, more
             // for an interleave group (its stride times VF).
             const int64_t sweep = std::llabs(a.step) * p.vf / ivStep;
-            const int64_t need = sweep + std::llabs(oa - ob);
             auto it = std::find_if(p.checks.begin(), p.checks.end(), [&](const OverlapCheck& c) {
                 return c.baseA == ba && c.baseB == bb;
             });
             if (it == p.checks.end()) {
-                p.checks.push_back({ba, bb, need, sweep});
+                p.checks.push_back({ba, bb, {}, sweep});
+                it = p.checks.end() - 1;
             } else {
-                it->bound = std::max(it->bound, need);
                 it->sweep = std::max(it->sweep, sweep);
             }
+            it->terms.push_back({oa - ob, sweep, pairSide(*onA, *onB)});
+            it->stepBytes = std::max<int64_t>({it->stepBytes, std::llabs(a.step), std::llabs(b.step)});
+            it->spread = std::max<int64_t>(it->spread, std::llabs(oa - ob));
         }
     }
 }
@@ -6316,6 +6409,11 @@ void PlanRun::checkDependences() {
 // parts, the overlap checks).
 void PlanRun::chooseVectorWidth() {
     if (targetIsa().vectorBits < 512 || !declines.empty()) return;
+    if (epilogue) {
+        if (p.vecBytes == kMaxVecBytes) declines.push_back("a hand-unrolled body of 64 bytes, which the epilogue's 256 bits cannot hold");
+        else p.notes.push_back("256 bits: the epilogue of a zmm loop");
+        return;
+    }
     // A hand-unrolled body widens whole source groups: one of 64 bytes (planGroupedAndDescending
     // made it a zmm a group) is a zmm loop or none; one of 32 bytes at 512 bits is two groups a
     // zmm -- the groups are contiguous, so the vector of two consecutive iterations is one load,
@@ -6329,10 +6427,23 @@ void PlanRun::chooseVectorWidth() {
         return;
     }
     if (zmmGroup) return;
-    if (p.grouped) p.notes.push_back("512 bits: two groups of " + std::to_string(ivStep) + " a vector");
     const int elemBytes = p.intLanes ? p.intBytes : (p.f64 ? 8 : 4);
+    if (shortTripKeeps256(kMaxVecBytes / elemBytes)) return;
+    if (p.grouped) p.notes.push_back("512 bits: two groups of " + std::to_string(ivStep) + " a vector");
     p.vecBytes = static_cast<uint8_t>(kMaxVecBytes);
     p.vf = p.vecBytes / elemBytes;
+}
+
+// Whether a constant trip is too short for zmm vectors of `zmmLanes`: under one of them no vector
+// iteration would run, and under four a remainder costs more than the wider body saves (its
+// masked store stalls a reload of the same row). Whole zmm vectors leave no remainder.
+bool PlanRun::shortTripKeeps256(int zmmLanes) {
+    if (!kLoopVecShortTrip256.asBool() || p.grouped || p.early.cmp || p.early.sentinel) return false;
+    const int64_t trip = constantTrip(p.iv);
+    if (trip < p.vf || trip >= 4 * zmmLanes || trip % zmmLanes == 0) return false;
+    p.shortTrip = true;
+    p.notes.push_back("256 bits: a constant trip of " + std::to_string(trip));
+    return true;
 }
 
 // Why the plan keeps 256 bits at a 512-bit target, or empty when it takes 512.
@@ -6414,7 +6525,8 @@ void PlanRun::choosePartCount() {
     p.parts = 1;
     if (partsFlag == 1 || !declines.empty()) return;
     const char* why = nullptr;
-    if (p.carriedDistance) why = "a dependence at a distance safe only at VF";
+    if (epilogue) why = "the epilogue of a zmm loop (it runs fewer than a zmm part's lanes)";
+    else if (p.carriedDistance) why = "a dependence at a distance safe only at VF";
     else if (!p.reductions.empty() || !p.inductions.empty()) why = "a carried value";
     else if (p.pred.any()) why = "an arm";
     else if (p.early.cmp != nullptr || p.early.sentinel) why = "an early exit";
@@ -6427,8 +6539,87 @@ void PlanRun::choosePartCount() {
         return;
     }
     p.parts = partsFlag;
-    for (OverlapCheck& c : p.checks) c.bound += (p.parts - 1) * c.sweep;
+    // More parts than a constant trip has vectors would leave the vector body nothing to run, and a
+    // short trip of whole vectors must not leave one to a masked tail: its store does not forward
+    // to the next load of the row (8 doubles in two zmm parts ran as a tail under a full mask).
+    const int64_t trip = constantTrip(p.iv);
+    const bool wholeVectors = trip > 0 && trip % p.vf == 0 && trip < 4 * static_cast<int64_t>(p.parts) * p.vf;
+    auto tooMany = [&] {
+        const int64_t step = static_cast<int64_t>(p.parts) * p.vf;
+        return step > trip || (wholeVectors && trip % step != 0);
+    };
+    while (trip > 0 && p.parts > 1 && tooMany()) p.parts /= 2;
     p.notes.push_back(std::to_string(p.parts) + " parts");
+}
+
+// Each check's refused range of d: the union (hull) of its terms', each term's window its width
+// plus the parts' reach, (P - 1) * sweep (OverlapTerm).
+void PlanRun::settleChecks() {
+    for (OverlapCheck& c : p.checks) {
+        if (c.terms.empty()) throw std::logic_error("settleChecks: an overlap check with no term");
+        c.pair = static_cast<size_t>(&c - p.checks.data());
+        c.dLo = INT64_MAX;
+        c.dHi = INT64_MIN;
+        for (const OverlapTerm& t : c.terms) {
+            const int64_t w = t.width + (p.parts - 1) * c.sweep;
+            const int64_t lo = t.side > 0 ? 0 : -(w - 1);   // the refused range of D = d + off
+            const int64_t hi = t.side < 0 ? 0 : w - 1;
+            c.dLo = std::min(c.dLo, lo - t.off);
+            c.dHi = std::max(c.dHi, hi - t.off);
+        }
+    }
+}
+
+// A constant trip shorter than the window: the check's window (the parts' sweeps) asks for more
+// distance than the two streams ever cover. Over T iterations a stream reaches at most
+// T * stepBytes past its start, so two streams that far apart (plus their offsets' spread) never
+// meet in any order of their accesses, LLVM's whole-trip bounds (LoopAccessAnalysis's
+// RuntimePointerChecking over the pointers' start and end). The robots mass matrix's 10-double
+// rows 80 bytes apart failed the 128-byte window of a two-part VF 8 and ran scalar.
+void PlanRun::capChecksByTrip() {
+    static const bool tripCap = kLoopVecCheckTripCap.asBool();
+    if (!tripCap || !declines.empty() || p.checks.empty()) return;
+    const int64_t T = constantTrip(p.iv);
+    if (T <= 0) return;
+    for (OverlapCheck& c : p.checks) {
+        if (c.stepBytes <= 0) continue;
+        const int64_t reach = T * c.stepBytes + c.spread;
+        const int64_t lo = std::max(c.dLo, -(reach - 1)), hi = std::min(c.dHi, reach - 1);
+        if (lo == c.dLo && hi == c.dHi) continue;
+        p.notes.push_back("check [" + std::to_string(c.dLo) + ", " + std::to_string(c.dHi) + "] -> [" +
+                          std::to_string(lo) + ", " + std::to_string(hi) + "] (a constant trip of " +
+                          std::to_string(T) + ")");
+        c.dLo = lo;
+        c.dHi = hi;
+    }
+    // A range the cap emptied refuses nothing: the whole trips never meet.
+    p.checks.erase(std::remove_if(p.checks.begin(), p.checks.end(),
+                                  [](const OverlapCheck& c) { return c.dLo > c.dHi; }),
+                   p.checks.end());
+}
+
+// An epilogue runs the zmm loop's own body over the rest of its trip, so its checks compare the
+// same pairs over the same distances (each pair's bases advance together), with a shorter reach.
+// Where the zmm loop's refused ranges cover them they cannot fail once that loop's have passed:
+// LLVM's epilogue vectorization checks once, ahead of both loops, and a failure runs the scalar
+// loop. All of them or none: one the zmm loop's do not cover (its trip cap narrowed it) keeps
+// every check here.
+void PlanRun::dropProvedChecks() {
+    if (!epilogue || !epilogue->unproved || !declines.empty() || !p.iv.preheader) return;
+    const InstrVec& way = epilogue->unproved->instructions;
+    if (way.size() != 1 || way.front().targetBlock != p.iv.preheader->irBlock) return;
+    if (p.checks.size() != epilogue->checks.size()) return;
+    for (const OverlapCheck& c : p.checks) {
+        const auto z = std::find_if(epilogue->checks.begin(), epilogue->checks.end(),
+                                    [&](const ZmmRemainder::Refused& r) { return r.pair == c.pair; });
+        if (z == epilogue->checks.end() || z->stepBytes != c.stepBytes) return;
+        const bool same = std::equal(c.terms.begin(), c.terms.end(), z->terms.begin(), z->terms.end(),
+                                     [](const OverlapTerm& x, const OverlapTerm& y) { return x.off == y.off && x.side == y.side; });
+        if (!same || c.dLo < z->dLo || c.dHi > z->dHi) return;
+    }
+    if (!p.checks.empty()) p.notes.push_back(std::to_string(p.checks.size()) + " overlap check(s) the zmm loop passed");
+    p.checks.clear();
+    p.unproved = epilogue->unproved;
 }
 
 // VecPlan::reloads. Inside the vector loop a store to another base cannot write a load's
@@ -6495,9 +6686,9 @@ Instruction withSize(Instruction in, uint8_t size) {
 }
 
 // A hoisted check's decision at its preheader, a byte: 1 when the entries' own checks must
-// decide. One difference: the check itself, |d| < bound as (d + bound - 1) <u (2 bound - 1). A
-// range: not both ends at or above `bound`, nor both at or below `-bound` (d is affine over
-// the trip, so every value lies between them).
+// decide. One difference: the check itself, d in [dLo, dHi] as (d - dLo) <u (dHi - dLo + 1). A
+// range: not both ends above dHi, nor both below dLo (d is affine over the trip, so every value
+// lies between them).
 VReg hoistedConflict(ScevExpander& exp, const OverlapCheck& c, const char* fnName) {
     CFGBlock* ph = outsidePreheader(c.out);
     const VReg lo = exp.expand(c.lo, ph);
@@ -6511,8 +6702,8 @@ VReg hoistedConflict(ScevExpander& exp, const OverlapCheck& c, const char* fnNam
     const VReg bit = exp.mint();
     if (lo == hi) {
         const VReg t = exp.mint();
-        put(Instr::add_ri(t, lo, c.bound - 1));
-        put(Instr::cmp_ri(t, 2 * c.bound - 1));
+        put(Instr::add_ri(t, lo, -c.dLo));
+        put(Instr::cmp_ri(t, c.dHi - c.dLo + 1));
         put(Instr::setb_r(bit));
         return bit;
     }
@@ -6525,8 +6716,8 @@ VReg hoistedConflict(ScevExpander& exp, const OverlapCheck& c, const char* fnNam
         put(withSize(Instr::and_rr(both, x, y), 1));
         return both;
     };
-    const VReg up = side(c.bound, true);
-    const VReg down = side(-c.bound, false);
+    const VReg up = side(c.dHi + 1, true);
+    const VReg down = side(c.dLo - 1, false);
     const VReg clear = exp.mint();
     put(withSize(Instr::or_rr(clear, up, down), 1));
     put(withSize(Instr::xor_ri(bit, clear, 1), 1));
@@ -6626,12 +6817,13 @@ void PlanRun::checkExpansions() {
 VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
                  const DefBlockMap& defBlk, const DefInstrMap& defIns,
                  const ConstDefIndex& constDefs, const MentionIndex& mentions,
-                 const std::unordered_set<VReg>& usedAnywhere, bool pairsFirst,
+                 const std::unordered_set<VReg>& usedAnywhere, bool pairsFirst, const ZmmRemainder* epilogue,
                  const std::function<const MemorySSAResult&()>& memorySsa) {
     std::optional<PlanRun> built;
     { CFG_PASS_TIME("LoopVec::P.Construct"); built.emplace(cfg, sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere); }
     PlanRun& run = *built;
     run.pairsFirst = pairsFirst;
+    run.epilogue = epilogue;
     run.memorySsa = memorySsa;
     // Each step timed under its own name: planLoop took 66 ms a loop in blas.sgemv (2026-11-19)
     // and one row could not say which step.
@@ -6664,6 +6856,9 @@ VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
     { CFG_PASS_TIME("LoopVec::P.chooseVectorWidth"); run.chooseVectorWidth(); }
     { CFG_PASS_TIME("LoopVec::P.checkDependences"); run.checkDependences(); }
     { CFG_PASS_TIME("LoopVec::P.choosePartCount"); run.choosePartCount(); }
+    { CFG_PASS_TIME("LoopVec::P.settleChecks"); run.settleChecks(); }
+    { CFG_PASS_TIME("LoopVec::P.capChecksByTrip"); run.capChecksByTrip(); }
+    { CFG_PASS_TIME("LoopVec::P.dropProvedChecks"); run.dropProvedChecks(); }
     { CFG_PASS_TIME("LoopVec::P.planLoadReuse"); run.planLoadReuse(); }
     { CFG_PASS_TIME("LoopVec::P.planHoistedChecks"); run.planHoistedChecks(); }
     { CFG_PASS_TIME("LoopVec::P.checkExpansions"); run.checkExpansions(); }
@@ -6673,8 +6868,8 @@ VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
 static void reportPlan(const Function& fn, ScalarEvolution& sev, const VecPlan& p) {
     std::vector<std::string> checks;
     for (const OverlapCheck& c : p.checks)
-        checks.push_back(sev.str(c.baseA) + " vs " + sev.str(c.baseB) + " (|d| >= " +
-                         std::to_string(c.bound) + ")");
+        checks.push_back(sev.str(c.baseA) + " vs " + sev.str(c.baseB) + " (d not in [" +
+                         std::to_string(c.dLo) + ", " + std::to_string(c.dHi) + "])");
     for (const VecPlan::ByteGuard& g : p.byteGuards)
         checks.push_back("v" + std::to_string(static_cast<int>(g.reg.num())) + " in the byte's range at width " +
                          std::to_string(g.width));
@@ -6891,6 +7086,9 @@ struct WidenRun {
     BasicBlock* VT = nullptr;
     BasicBlock* VM = nullptr;
     BasicBlock* SP = nullptr;
+    BasicBlock* SF = nullptr;          // where a failed check goes: SP, or a zmm loop's own block before
+                                       // it (ZmmRemainder::unproved)
+    bool zeroTripAtVP = false;         // VP tests the zero vector trip, past the checks
     BasicBlock* VL = nullptr;
     BasicBlock* EXC = nullptr;
     BasicBlock* EX = nullptr;
@@ -7167,6 +7365,14 @@ struct WidenRun {
                std::none_of(p.reductions.begin(), p.reductions.end(),
                             [](const PlanReduction& r) { return r.fpMinMax; });
     }
+    // WidenUses::zmmRemainder: a counted zmm loop whose scalar loop runs the elements its vector
+    // loop leaves -- no masked tail took them, the trip is not whole vectors, and no early exit
+    // or whole group sends the scalar loop anything else.
+    BasicBlock* unproved() const { return SF == SP ? nullptr : SF; }
+    bool leavesZmmRemainder() const {
+        return W == kMaxVecBytes && !maskedTail && !constantWhole() && !groupedWhole() && !e4 && !sentinel &&
+               p.early.cmp == nullptr && !p.early.sentinel;
+    }
     VReg maskAnd(VReg a, VReg b);
     VReg maskAndNot(VReg a, VReg b);   // ~a & b
     VReg maskOr(VReg a, VReg b);
@@ -7276,8 +7482,9 @@ struct WidenRun {
     // The blocks entering the scalar loop at its start: the checks, and VP when a planned tail
     // was given up (its zero-trip test enters it then).
     std::vector<BasicBlock*> startEdges() const {
-        std::vector<BasicBlock*> s(vcs.begin(), vcs.end());
-        if (tailPlanned && !anyTail()) s.push_back(VP);
+        std::vector<BasicBlock*> s{SF};
+        if (SF == SP) s.assign(vcs.begin(), vcs.end());
+        if (zeroTripAtVP && !anyTail()) s.push_back(VP);
         return s;
     }
     // VB's body again for another vector at `base + k * VF` (the window groups' copies, a
@@ -7301,12 +7508,14 @@ struct WidenRun {
     void emitExitValues();
     void emitResumeValues();
     void emitScalarEntry();
+    VReg valueUnproved(VReg v) const;
 };
 
 void WidenRun::run() {
     // The phis of the header (its preheader edge moves to SP) and the exit (it gains VM),
     // snapshotted before any edge changes.
     recordPhiFixups({iv.header, iv.exit}, "loopvec-snapshot", fixups);
+    if (p.unproved) recordPhiFixups({iv.preheader}, "loopvec-epilogue-preheader", fixups);
     makeBlocks();
     emitEntryCheck();
     emitRangeChecks();
@@ -7373,7 +7582,8 @@ void WidenRun::makeBlocks() {
     if (headroom > 0) vcs.push_back(cfgMakeBlock(cfg, "vec.check.max").ir);
     // A sentinel loop has no bound to test, and a constant trip of at least one passes it: its
     // `init` and `bound` are constants and the loop runs (a trip of 0 may be a do-while, which runs).
-    if (!p.early.sentinel && constantTrip(iv) <= 0) {
+    // Neither has an epilogue whose every entry left the zmm loop with iterations to run.
+    if (!p.early.sentinel && constantTrip(iv) <= 0 && !p.unproved) {
         VCE = cfgMakeBlock(cfg, "vec.check.entry").ir;
         vcs.push_back(VCE);
     }
@@ -7434,6 +7644,11 @@ void WidenRun::makeBlocks() {
     const bool remainder = T <= 0 || constantVectorTrip(iv, T, p.vf * p.parts, p.grouped, p.flatGaps) != T;
     tailPlanned = remainder && tailEligible();
     if (!tailPlanned && remainder && fullTailEligible()) tailPlanned = fullTailPlanned = true;
+    static const bool epilogues = kLoopVecEpilogue.asBool();
+    const bool apart = epilogues && W == kMaxVecBytes && remainder && !groupedWhole() && !e4 && !sentinel &&
+                       (!tailPlanned || fullTailPlanned);
+    SF = apart ? cfgMakeBlock(cfg, "vec.scalar.unproved").ir : SP;
+    zeroTripAtVP = tailPlanned || apart;
 }
 
 // `v` elements as bytes (VPMOVMSKB's bits), or bytes as elements (`down`), into `out`.
@@ -7510,11 +7725,11 @@ void WidenRun::emitEntryCheck() {
         if (p.descending) {                       // the smallest bound the vector loop takes
             cm.push_back(Instr::mov_ri(mx, minv + headroom));
             cm.push_back(withSize(Instr::cmp_rr(bound, mx), iv.cmpWidth));
-            cm.push_back(iv.cmpSigned ? Instr::jl(SP) : Instr::jb(SP));
+            cm.push_back(iv.cmpSigned ? Instr::jl(SF) : Instr::jb(SF));
         } else {
             cm.push_back(Instr::mov_ri(mx, maxv - headroom));
             cm.push_back(withSize(Instr::cmp_rr(bound, mx), iv.cmpWidth));
-            cm.push_back(iv.cmpSigned ? Instr::jg(SP) : Instr::ja(SP));
+            cm.push_back(iv.cmpSigned ? Instr::jg(SF) : Instr::ja(SF));
         }
         cm.push_back(Instr::jmp(vcs[1]));   // the entry test, or VC0
     }
@@ -7527,10 +7742,10 @@ void WidenRun::emitEntryCheck() {
         InstrVec& ce = VCE->instructions;
         ce.push_back(withSize(Instr::cmp_rr(iv.ivInit, bound), iv.cmpWidth));
         switch (iv.cmpKind) {
-            case 0: ce.push_back(iv.cmpSigned ? Instr::jge(SP) : Instr::jae(SP)); break;   // <
-            case 1: ce.push_back(iv.cmpSigned ? Instr::jg(SP) : Instr::ja(SP)); break;     // <=
-            case 2: ce.push_back(iv.cmpSigned ? Instr::jle(SP) : Instr::jbe(SP)); break;   // >
-            case 3: ce.push_back(iv.cmpSigned ? Instr::jl(SP) : Instr::jb(SP)); break;     // >=
+            case 0: ce.push_back(iv.cmpSigned ? Instr::jge(SF) : Instr::jae(SF)); break;   // <
+            case 1: ce.push_back(iv.cmpSigned ? Instr::jg(SF) : Instr::ja(SF)); break;     // <=
+            case 2: ce.push_back(iv.cmpSigned ? Instr::jle(SF) : Instr::jbe(SF)); break;   // >
+            case 3: ce.push_back(iv.cmpSigned ? Instr::jl(SF) : Instr::jb(SF)); break;     // >=
             default: throw std::logic_error("widenLoop: a latch compare kind " + std::to_string(iv.cmpKind));
         }
         ce.push_back(Instr::jmp(VC0));
@@ -7580,17 +7795,17 @@ void WidenRun::emitEntryCheck() {
         c0.push_back(Instr::sub_rr(w0, iv.ivInit, off));
         if (acc != NO_REG) {
             c0.push_back(Instr::cmp_ri(acc, 0));
-            c0.push_back(Instr::jne(SP));
+            c0.push_back(Instr::jne(SF));
         }
     } else if (std::any_of(p.gathers.begin(), p.gathers.end(), [](const VecPlan::Gather& g) { return !g.perm; })) {
         // A gather's vector loop pays off from two vector iterations (measured, `a[idx[i]]`:
         // 13-21% faster from 16 elements, slower at 8 and 12); below, the scalar loop.
         // (Rows of 1 to 15 elements measured +36% vectorized.)
         c0.push_back(Instr::cmp_ri(vtrip, 2 * p.vf));
-        c0.push_back(Instr::jb(SP));
-    } else if (!tailPlanned && vtripConst <= 0) {   // with a tail, VP tests it: past the overlap
+        c0.push_back(Instr::jb(SF));
+    } else if (!zeroTripAtVP && vtripConst <= 0) {   // else VP tests it, past the overlap
         c0.push_back(Instr::cmp_ri(vtrip, 0));      // checks; a constant vector trip needs none
-        c0.push_back(Instr::je(SP));
+        c0.push_back(Instr::je(SF));
     }
     c0.push_back(Instr::jmp(checkAfter(firstOverlap)));
 }
@@ -7605,17 +7820,17 @@ void WidenRun::emitRangeChecks() {
         B->instructions.push_back(Instr::je(checkAfter(first + p.hoistedChecks)));
         B->instructions.push_back(Instr::jmp(checkAfter(first)));
     }
-    // VCk: |baseA - baseB| < bound, i.e. (d + bound - 1) <u (2 * bound - 1), enters the
+    // VCk: d = baseA - baseB in [dLo, dHi], i.e. (d - dLo) <u (dHi - dLo + 1), enters the
     // scalar loop.
     for (size_t k = 0; k < p.checks.size(); ++k) {
         BasicBlock* B = vcs[first + k];
-        const int64_t need = p.checks[k].bound;
+        const OverlapCheck& c = p.checks[k];
         const VReg d = exp.mint();
         const VReg t = exp.mint();
         B->instructions.push_back(Instr::sub_rr(d, expanded.bases[k].first, expanded.bases[k].second));
-        B->instructions.push_back(Instr::add_ri(t, d, need - 1));
-        B->instructions.push_back(Instr::cmp_ri(t, 2 * need - 1));
-        B->instructions.push_back(Instr::jb(SP));
+        B->instructions.push_back(Instr::add_ri(t, d, -c.dLo));
+        B->instructions.push_back(Instr::cmp_ri(t, c.dHi - c.dLo + 1));
+        B->instructions.push_back(Instr::jb(SF));
         B->instructions.push_back(Instr::jmp(checkAfter(first + k + 1)));
     }
     // VPk: an invariant address p inside a stream's bytes [start, start + trip*step) -- the
@@ -7637,7 +7852,7 @@ void WidenRun::emitRangeChecks() {
             B->instructions.push_back(Instr::add_rr(t, d, pm1));
         }
         B->instructions.push_back(Instr::cmp_rr(t, lim));
-        B->instructions.push_back(Instr::jb(SP));
+        B->instructions.push_back(Instr::jb(SF));
         B->instructions.push_back(Instr::jmp(checkAfter(firstPoint + k + 1)));
     }
     // VSk: a stride the plan speculated is 1 (VecPlan::unitStrides) -- any other value, at
@@ -7649,7 +7864,7 @@ void WidenRun::emitRangeChecks() {
         Instruction c = Instr::cmp_ri(s, 1);
         c.size = ty.known && ty.bytes ? ty.bytes : 8;
         B->instructions.push_back(c);
-        B->instructions.push_back(Instr::jne(SP));
+        B->instructions.push_back(Instr::jne(SF));
         B->instructions.push_back(Instr::jmp(checkAfter(firstStride + k + 1)));
     }
     // VNk: a narrow index (VecPlan::narrow) must not wrap over the iterations the vector
@@ -7677,7 +7892,7 @@ void WidenRun::emitRangeChecks() {
             B->instructions.push_back(Instr::sub_ri(d, e, lo));
             B->instructions.push_back(Instr::mov_ri(lim, span));
             B->instructions.push_back(Instr::cmp_rr(d, lim));
-            B->instructions.push_back(Instr::ja(SP));
+            B->instructions.push_back(Instr::ja(SF));
         };
         if (e4) {
             const VReg zero = exp.mint();
@@ -7711,7 +7926,7 @@ void WidenRun::emitRangeChecks() {
             v = t;
         }
         B->instructions.push_back(Instr::cmp_ri(v, 255));
-        B->instructions.push_back(Instr::ja(SP));
+        B->instructions.push_back(Instr::ja(SF));
         B->instructions.push_back(Instr::jmp(checkAfter(firstGuard + k + 1)));
     }
     // A sentinel IV that can wrap: the first window reaches up to VF - 1 elements below
@@ -7725,7 +7940,7 @@ void WidenRun::emitRangeChecks() {
         B->instructions.push_back(withSize(Instr::sub_rr(t, iv.ivInit, lo), w));
         B->instructions.push_back(Instr::mov_ri(span, (wrapHi - wrapLo) - 2 * (p.vf - 1)));
         B->instructions.push_back(withSize(Instr::cmp_rr(t, span), w));
-        B->instructions.push_back(Instr::ja(SP));
+        B->instructions.push_back(Instr::ja(SF));
         B->instructions.push_back(Instr::jmp(checkAfter(wrapCheck + 1)));
     }
     // A bounded find-first loop's `init`, the bound's mirror (makeBlocks): the first window
@@ -7735,7 +7950,7 @@ void WidenRun::emitRangeChecks() {
         const VReg lo = exp.mint();
         B->instructions.push_back(Instr::mov_ri(lo, findLo + (p.vf - 1)));
         B->instructions.push_back(withSize(Instr::cmp_rr(iv.ivInit, lo), guardWidth));
-        B->instructions.push_back(Instr::jl(SP));
+        B->instructions.push_back(Instr::jl(SF));
         B->instructions.push_back(Instr::jmp(checkAfter(findLowCheck + 1)));
     }
 }
@@ -7862,7 +8077,7 @@ void WidenRun::emitGatherScans() {
             e.push_back(Instr::add_rr(sum, len, span));
             e.push_back(Instr::sub_ri(lim, sum, 1));
             e.push_back(Instr::cmp_rr(t, lim));
-            e.push_back(Instr::jb(SP));
+            e.push_back(Instr::jb(SF));
         }
         const size_t next = firstScan + 3 * k + 3;
         e.push_back(Instr::jmp(checkAfter(next)));
@@ -11805,7 +12020,7 @@ void WidenRun::emitVectorPreheader() {
     // loop reads, VB's own argument). A hit, or too few windows left, hands VB the group's
     // position: it finds the window and drops the lanes outside [init, bound) as before.
     VGE = windowGroups ? cfgMakeBlock(cfg, "vec.group.entry").ir : nullptr;
-    if (tailPlanned) {
+    if (zeroTripAtVP) {
         // No whole vector iteration: straight to the tail, or (no tail after all) the scalar loop.
         if (anyTail()) ph.push_back(ivAfter(tend, iv, trip, tripConst, false, ivSize));
         if (vtripConst <= 0) {
@@ -12377,6 +12592,21 @@ void WidenRun::emitResumeValues() {
     }
 }
 
+// `v`, a value entering an epilogue, on the way past it from the zmm loop's failed checks: what the
+// preheader's phi of it takes there, or itself where it is made above the preheader.
+VReg WidenRun::valueUnproved(VReg v) const {
+    const std::vector<CFGBlock*>& preds = iv.preheader->predecessors;
+    const auto at = std::find_if(preds.begin(), preds.end(), [&](const CFGBlock* b) { return b->irBlock == p.unproved; });
+    if (at == preds.end()) throw std::logic_error("widenLoop: the zmm loop's failed checks are no predecessor of its epilogue");
+    for (const Instruction& in : P->instructions) {
+        if (in.rd != v) continue;
+        if (in.op != OpRegistry::PHI)
+            throw std::logic_error("widenLoop: a value entering an epilogue is made in its preheader: " + renderInstr(in));
+        return in.callArgs.at(static_cast<size_t>(at - preds.begin()));
+    }
+    return v;
+}
+
 void WidenRun::emitScalarEntry() {
     // SP: where the scalar loop's IV enters.
     const VReg resume = exp.mintLike(iv.ivPhiResult);
@@ -12387,6 +12617,7 @@ void WidenRun::emitScalarEntry() {
         SP->instructions.push_back(phi);
         std::vector<std::pair<BasicBlock*, VReg>> edges;
         for (BasicBlock* vc : startEdges()) edges.push_back({vc, iv.ivInit});
+        if (p.unproved) edges.push_back({p.unproved, valueUnproved(iv.ivInit)});
         if (e4) edges.push_back({EX, e4Resume});
         else if (!groupedWhole()) edges.push_back({VM, resumeIv});
         if (FX) edges.push_back({FX, firstResume});
@@ -12402,6 +12633,7 @@ void WidenRun::emitScalarEntry() {
         phi.callArgs.clear();
         SP->instructions.push_back(phi);
         for (BasicBlock* vc : startEdges()) edges.push_back({vc, start});
+        if (p.unproved) edges.push_back({p.unproved, valueUnproved(start)});
         addPhiFixup(fixups, SP, static_cast<int>(SP->instructions.size() - 1), what, std::move(edges));
         const int hidx = static_cast<int>(hphi - H->instructions.data());
         if (hidx < 0 || static_cast<size_t>(hidx) >= H->instructions.size() || &H->instructions[hidx] != hphi)
@@ -12425,6 +12657,9 @@ void WidenRun::emitScalarEntry() {
         resumeInto(ind.phi, ind.phi->rd, ind.init, std::move(edges), "loopvec-induction-resume");
     }
     SP->instructions.push_back(Instr::jmp(H));
+    if (SF != SP) SF->instructions.push_back(Instr::jmp(SP));
+    if (p.unproved && cfgRetargetEdges(*p.unproved, P, SP) == 0)
+        throw std::logic_error("widenLoop: the zmm loop's failed checks do not reach its epilogue's preheader");
     addPhiFixup(fixups, H, iv.ivPhiIdx, "loopvec-header", {{SP, resume}});
 }
 
@@ -12434,6 +12669,8 @@ void widenLoop(CFG& cfg, ScevExpander& exp, const VecPlan& p, const VecExpanded&
                WidenUses& wu) {
     WidenRun run(cfg, exp, p, expanded, defBlk, defIns, cleanUpper, fixups, bodies, wu);
     run.run();
+    wu.zmmRemainder = run.leavesZmmRemainder();
+    wu.unproved = wu.zmmRemainder ? run.unproved() : nullptr;
 }
 
 // ============================================================================
@@ -13648,6 +13885,32 @@ void widenOuterLoop(CFG& cfg, ScevExpander& exp, const OuterPlan& p,
     run.emitTail();
 }
 
+// Whether a frame access keeps a run-time index once full unrolling has flattened every
+// constant-trip loop around it: its address holds a value besides the frame's own and those
+// loops' IVs (`crb[parent * 10 + c]`: flattening the loop over c leaves the parent).
+static bool staysIndexed(ScalarEvolution& sev, const DefInstrMap& defIns, const Instruction& access) {
+    return scevExprContains(sev.getAccessAddr(access), [&](const Scev* s) {
+        if (s->kind == ScevKind::Load) return true;
+        if (s->kind == ScevKind::AddRec) return sev.getTripCount(s->loop).kind != ScevTripCount::Exact;
+        if (s->kind != ScevKind::Unknown) return false;
+        const Instruction* def = defInstrOf(defIns, s->unknownReg);
+        return !def || !slotAddress(*def);
+    });
+}
+
+// Whether two addresses are offsets from one pointer or buffer: the same value is a term of both
+// sums. SLP's run-time checks separate two bases, never two places in one.
+static bool shareBase(const Scev* a, const Scev* b) {
+    auto terms = [](const Scev* s) {
+        while (s->kind == ScevKind::AddRec) s = s->operands[0];
+        return s->kind == ScevKind::Add ? s->operands : std::vector<const Scev*>{s};
+    };
+    const std::vector<const Scev*> ofB = terms(b);
+    for (const Scev* t : terms(a))
+        if (t->kind == ScevKind::Unknown && std::find(ofB.begin(), ofB.end(), t) != ofB.end()) return true;
+    return false;
+}
+
 // One round: plan the innermost loops (all of them, or those headed by `only`), then
 // widen the accepted ones. A loop whose IV is read after it rewrites those reads -- code
 // outside its own blocks, possibly a later loop's -- and merges them in its exit: a plan
@@ -13659,9 +13922,11 @@ void widenOuterLoop(CFG& cfg, ScevExpander& exp, const OuterPlan& p,
 // Whether L reads or writes a frame local whose address never escapes: a buffer the late SRA
 // promotes once the loop is flattened -- unless an indexed access to it stays in a loop full
 // unrolling can never flatten (not `flattens`) or outside every loop, which keeps the object memory
-// (rng's lane fork, `L.s0[j]`, beside the draw over the lanes). `keptBy`: the access that keeps
-// the last object memory, when none is promoted.
+// (rng's lane fork, `L.s0[j]`, beside the draw over the lanes), or one in L or a flattened loop
+// keeps an index of its own (staysIndexed). `keptBy`: the access that keeps the last object
+// memory, when none is promoted.
 static bool touchesPromotableLocal(const CFG& cfg, const LoopInfo* L, const MemorySSAResult& mssa,
+                                   ScalarEvolution& sev, const DefInstrMap& defIns,
                                    const std::function<bool(const CFGBlock*)>& flattens, std::string& keptBy) {
     auto localAccess = [&](const CFGBlock* B, int i) -> const MemoryAccess* {
         const MemoryAccess* a = mssa.accessFor(B, i);
@@ -13685,11 +13950,13 @@ static bool touchesPromotableLocal(const CFG& cfg, const LoopInfo* L, const Memo
     std::vector<bool> kept(objects.size(), true);
     for (const auto& Bp : cfg.blocks) {
         const CFGBlock* B = Bp.get();
-        if (!B->irBlock || L->contains(B) || flattens(B)) continue;
+        if (!B->irBlock) continue;
+        const bool unrolled = L->contains(B) || flattens(B);
         const int n = static_cast<int>(B->irBlock->instructions.size());
         for (int i = 0; i < n; ++i) {
             const MemoryAccess* a = localAccess(B, i);
             if (!a || (!a->loc.imprecise && a->loc.index == NO_REG)) continue;
+            if (unrolled && !staysIndexed(sev, defIns, B->irBlock->instructions[i])) continue;
             int64_t lo = 0;
             uint32_t sz = 0;
             const bool bounded = boundedSpan(a->loc, lo, sz);
@@ -13716,13 +13983,14 @@ struct ScalarFirst {
     std::vector<BasicBlock*> pending;
 };
 
-// `outerRemainders`: the headers of the scalar nests zmm outer nests resume in, each planned
-// again (deferred) as a remainder (planOuterLoop).
+// `zmmRemainders`: the headers of the scalar loops and nests zmm loops and outer nests resume
+// in, each planned again (deferred) at 256 bits: an outer nest as a remainder (planOuterLoop),
+// an innermost loop as an epilogue (planLoop, loop-vectorize-epilogue).
 static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
                            const std::unordered_set<const BasicBlock*>* only,
                            std::unordered_set<const BasicBlock*>& deferred,
                            std::unordered_set<const BasicBlock*>& bodies, ScalarFirst& sf,
-                           std::unordered_set<const BasicBlock*>& outerRemainders) {
+                           ZmmRemainders& zmmRemainders) {
     am.getResult<LoopAnalysis>(cfg);
     // A function with no loop to plan (an innermost one, or one around a single innermost one)
     // needs none of the round's whole-function setup below.
@@ -13766,17 +14034,19 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
             if (!L->children.empty() || !L->header) continue;
             if (only && !only->count(L->header->irBlock)) continue;
             CFG_PASS_COUNT("LoopVec::Plan.Loops(1ms=1)", 1);
+            const auto left = zmmRemainders.find(L->header->irBlock);
+            const ZmmRemainder* epilogue = left == zmmRemainders.end() ? nullptr : &left->second;
             {
                 CFG_PASS_TIME("LoopVec::Plan.PlanLoop");
                 plans.push_back(planLoop(cfg, *sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere, false,
-                                         memorySsa));
+                                         epilogue, memorySsa));
             }
             // A loop of floats and doubles the f64 loop's half-width floats could not take: an f32
             // loop of double pairs, else the first plan with the second's reasons as notes.
             if (!plans.back().declines.empty() && plans.back().halfF32 && kLoopVecF64Pairs.asBool()) {
                 CFG_PASS_TIME("LoopVec::Plan.PlanLoopPairs");
                 VecPlan alt = planLoop(cfg, *sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere, true,
-                                       memorySsa);
+                                       epilogue, memorySsa);
                 if (alt.pairF64 && alt.declines.empty()) {
                     plans.back() = std::move(alt);
                 } else {
@@ -13794,6 +14064,17 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
                     plans.back().declines.push_back("a constant trip of " + std::to_string(trip) + ", under one vector iteration of " +
                                                     std::to_string(plans.back().vf));
             }
+            // Under one zmm vector, a row full unrolling flattens is SLP's, which packs its odd
+            // lanes too -- unless only a check inside one buffer separates its accesses.
+            if (!late && plans.back().declines.empty() && plans.back().shortTrip) {
+                const VecPlan& p = plans.back();
+                const int zmmLanes = p.vf * (kMaxVecBytes / kLoopVecBytes);
+                const bool ownCheck = std::any_of(p.checks.begin(), p.checks.end(),
+                                                  [](const OverlapCheck& c) { return shareBase(c.baseA, c.baseB); });
+                if (constantTrip(p.iv) < zmmLanes && !ownCheck && fullUnrollTakes(cfg, L, *sev, constDefs, mentions))
+                    plans.back().declines.push_back("a trip under one 512-bit vector, which full unrolling flattens "
+                                                    "(straight-line code is SLP's)");
+            }
             if (late) {
                 CFG_PASS_TIME("LoopVec::Plan.FullUnrollLate");
                 if (fullUnrollTakes(cfg, L, *sev, constDefs, mentions))
@@ -13808,7 +14089,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
                 [&] { CFG_PASS_TIME("LoopVec::Plan.FullUnrollEarly"); return fullUnrollTakes(cfg, L, *sev, constDefs, mentions); }()) {
                 CFG_PASS_TIME("LoopVec::Plan.PromotableLocal");
                 std::string keptBy;
-                if (touchesPromotableLocal(cfg, L, memorySsa(), flattens, keptBy))
+                if (touchesPromotableLocal(cfg, L, memorySsa(), *sev, defIns, flattens, keptBy))
                     plans.back().declines.push_back("a trip full unrolling flattens, over a local buffer it promotes");
                 else if (!keptBy.empty())
                     plans.back().notes.push_back("not left to full unrolling: the local stays memory for an indexed "
@@ -13841,7 +14122,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
             auto inner = innerWidens.find(L->children[0]);
             if (inner != innerWidens.end() && inner->second->unitStrides.empty()) continue;
             outers.push_back(planOuterLoop(cfg, *sev, exp, L, defBlk, constDefs, mentions,
-                                           outerRemainders.count(L->header->irBlock) != 0, memorySsa));
+                                           zmmRemainders.count(L->header->irBlock) != 0, memorySsa));
             OuterPlan& op = outers.back();
             if (inner != innerWidens.end() && op.declines.empty()) {
                 if (op.transposed)
@@ -13988,6 +14269,16 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
         wu.renamed.clear();
         widenLoop(cfg, exp, *chosen[i], expanded[i], defBlk, liveDefs, cleanUpper, fixups, bodies, wu);
         ++widened;
+        // A zmm loop leaves up to VF * parts - 1 iterations to the scalar loop, headed by L's own
+        // header still (its preheader SP): planned again, as their 256-bit epilogue.
+        static const bool epilogues = kLoopVecEpilogue.asBool();
+        if (epilogues && wu.zmmRemainder) {
+            BasicBlock* h = chosen[i]->L->header->irBlock;
+            deferred.insert(h);
+            ZmmRemainder& left = zmmRemainders[h];
+            left.unproved = wu.unproved;
+            for (const OverlapCheck& c : chosen[i]->checks) left.checks.push_back({c.pair, c.stepBytes, c.terms, c.dLo, c.dHi});
+        }
         for (size_t b = before; b < cfg.blocks.size(); ++b) mentions.noteBlock(cfg.blocks[b].get());
         for (CFGBlock* B : wu.grown) {
             mentions.noteBlock(B);
@@ -14012,7 +14303,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
         if (chosenOuter[i]->vecBytes == kMaxVecBytes) {
             BasicBlock* h = chosenOuter[i]->L->header->irBlock;
             deferred.insert(h);
-            outerRemainders.insert(h);
+            zmmRemainders.emplace(h, ZmmRemainder{});
         }
     }
     cfg.rebuildEdges();
@@ -14206,15 +14497,16 @@ static bool vectorizeLoops(CFG& cfg, AnalysisManager& am, bool late, const std::
     static const int scalarFirstTrips = kLoopVecScalarFirst.asInt();
     ScalarFirst sf;
     sf.trips = late ? 0 : scalarFirstTrips;
-    std::unordered_set<const BasicBlock*> deferred, outerRemainders;
+    std::unordered_set<const BasicBlock*> deferred;
+    ZmmRemainders zmmRemainders;
     const bool split = kLoopVectorize && splitLoopEntries(cfg, am);
-    bool changed = vectorizeRound(cfg, am, trace, late, only, deferred, bodies, sf, outerRemainders) || split;
+    bool changed = vectorizeRound(cfg, am, trace, late, only, deferred, bodies, sf, zmmRemainders) || split;
     changed = copyScalarFirstTrips(cfg, am, sf, deferred) || changed;
     while (!deferred.empty()) {
         am.invalidate();                         // the last round's edits
         const std::unordered_set<const BasicBlock*> again = std::move(deferred);
         deferred.clear();
-        changed = vectorizeRound(cfg, am, trace, late, &again, deferred, bodies, sf, outerRemainders) || changed;
+        changed = vectorizeRound(cfg, am, trace, late, &again, deferred, bodies, sf, zmmRemainders) || changed;
         changed = copyScalarFirstTrips(cfg, am, sf, deferred) || changed;
     }
     return changed;

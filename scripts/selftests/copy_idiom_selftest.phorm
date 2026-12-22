@@ -81,7 +81,7 @@ function source_i32(int* s, int cap) -> void {
 // Overlap, in both directions: the loop's forward order decides the result.
 function check_overlap(int n) -> int {
     int fails = 0;
-    const int cap = 1200;
+    const int cap = 2 * n + 64;     // the adjacent case writes up to element 2n
     int* a = alloc(size_t(cap) * 4);
     // The destination one element above the source: a forward loop carries a[1]'s value
     // along, so every element of [1, n + 1) ends as pattern(1).

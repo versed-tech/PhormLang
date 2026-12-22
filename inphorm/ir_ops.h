@@ -1526,6 +1526,9 @@ enum class Op {
     VINSERTF32X4_RRRI, // vinsertf32x4 zd, zs1, xs2, imm8 ; zs1 with 128-bit lane imm&3 replaced by xs2
     VSHUFF64X2_RRRI,   // vshuff64x2 zd, zs1, zs2, imm8 ; 128-bit lanes 0,1 from zs1 and 2,3 from zs2,
                        // each by its 2-bit field of imm8 (a zmm transpose's lane moves)
+    // Lanes negated: the sign bit of dword i flipped where imm bit i is set (a double's is its
+    // high dword's), the mask a pool entry of the width in size.
+    VXORPS_SIGNS_RC,   // vxorps ymm, ymm, [const]
 
     // =========================================================================
     // Sentinel

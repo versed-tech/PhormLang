@@ -304,7 +304,7 @@ extern Flag kBbLayout, kBpLoop, kLoopAlign, kLoopAlignStrategy, kBbBackedgeFallt
 extern Flag kReassocOrder, kReassocInvHoist, kReassocInvHoistBase, kReassocLatency, kUnrollFoldCost;
 extern Flag kUnrollCalls, kDeadExtLeaRet, kNarrowArgCopy, kReassocParallel;
 extern Flag kReassocLeaLinks;
-extern Flag kInlineRecursiveAddrArg, kInlineRecursiveLeaveTail, kInlineSelfCallBySig, kInlineCostAddrBinding, kInlineCostTempAddr, kInlineCallsiteAbi, kInlineCostThreading,
+extern Flag kInlineRecursiveAddrArg, kInlineRecursiveLeaveTail, kInlineSelfCallBySig, kInlineCostAddrBinding, kInlineCostThreading,
     kInlineCostIndirectCall, kInlineCostFieldAddr, kMssaSlotModRef, kStlCrossBlock, kStlMemoryPhi;
 extern Flag kLoopAlignHot, kLoopAlignHotFrac, kLoopAlignRatio, kLoopAlignRatioMin;
 extern Flag kAlignJumpTargets, kAlignAllDepths, kAlignJumpTargetOnly, kAlignJumpTargetMax, kAlignJumpTargetBoundary;

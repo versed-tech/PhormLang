@@ -41,21 +41,22 @@
 #include <utility>
 #include <vector>
 
-// The single report for function `prefix`'s innermost loop; fails the test unless
-// there is exactly one.
-static LoopVecReport reportFor(const std::vector<LoopVecReport>& reports, const char* prefix) {
-    std::vector<const LoopVecReport*> found;
-    for (const LoopVecReport& r : reports)
-        if (r.function.rfind(prefix, 0) == 0) found.push_back(&r);
-    INFO("function " << prefix);
-    REQUIRE(found.size() == 1);
-    return *found[0];
-}
-
 static bool anyContains(const std::vector<std::string>& lines, const char* needle) {
     for (const std::string& s : lines)
         if (s.find(needle) != std::string::npos) return true;
     return false;
+}
+
+// The single report for function `prefix`'s innermost loop; fails the test unless
+// there is exactly one. With loop-vectorize-epilogue on, a zmm loop's scalar loop is planned
+// again and reports again: that second report is not the loop's own.
+static LoopVecReport reportFor(const std::vector<LoopVecReport>& reports, const char* prefix) {
+    std::vector<const LoopVecReport*> found;
+    for (const LoopVecReport& r : reports)
+        if (r.function.rfind(prefix, 0) == 0 && !anyContains(r.notes, "the epilogue of a zmm loop")) found.push_back(&r);
+    INFO("function " << prefix);
+    REQUIRE(found.size() == 1);
+    return *found[0];
 }
 
 static std::string describe(const LoopVecReport& r) {
@@ -4148,8 +4149,9 @@ TEST_CASE("LoopVec: f64 pairs at 512 bits split and merge by two-table permutes"
         INFO(fn << "\n" << loop);
         REQUIRE(!loop.empty());
         CHECK(countOf(loop, "  vpermt2pd zmm") + countOf(loop, "  vpermi2pd zmm") >= 4);   // two splits, two merges
-        CHECK(countOf(loop, "  vunpck") == 0);
-        CHECK(countOf(loop, "  vpermpd ") == 0);
+        // Of the zmm loop: the remainder's pairs are SLP's, an xmm each, unpacked and shuffled.
+        CHECK(countOf(loop, "  vunpcklpd zmm") + countOf(loop, "  vunpckhpd zmm") == 0);
+        CHECK(countOf(loop, "  vpermpd zmm") == 0);
     }
 }
 
@@ -8074,9 +8076,9 @@ TEST_CASE("SLP: loop-carried accumulators become vector phis", "[vec][loopvec][s
     CHECK(mx.loopMaxPacked == 1);
     CHECK(mx.loopMaxScalar == 0);
     CHECK(mx.vectorStores == 0);
-    // The flag's other side, where the init loop widens: at 256 bits (its four doubles are less
-    // than one 512-bit vector, so at 512 it stays scalar).
-    if (runsAtVectorBits(256)) CHECK(carriedCountsWith("cmaxbuf", "loop-vec-defer-local", "0").loopMaxScalar > 0);
+    // With the flag off the init loop widens at 256 bits. Its four doubles are one whole vector, run as
+    // one with no tail (choosePartCount), so the buffer still leaves memory and the maxima pack.
+    if (runsAtVectorBits(256)) CHECK(carriedCountsWith("cmaxbuf", "loop-vec-defer-local", "0").loopMaxScalar == 0);
     // A coefficient every lane shares does not order them: the lanes' own loads do. One vector
     // accumulator, its update unrolled as f64's is (caxpybuf4).
     const CarriedCounts ax = slpCarriedCounts("caxpybuf8f", "1");
@@ -10398,10 +10400,148 @@ TEST_CASE("LoopVec parts: a two-array map loop in parts computes what the scalar
         INFO(describe(r));
         CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
         CHECK(anyContains(r.notes, "2 parts"));
-        // Two parts of the vector's bytes (targetLanes(1)): 64 at 256 bits.
-        const std::string bound = "(|d| >= " + std::to_string(2 * targetLanes(1)) + ")";
+        // Two parts of the vector's bytes (targetLanes(1)): 64 at 256 bits. Both arrays are read
+        // before and after a store to the other, so both sides of d are refused.
+        const int64_t w = 2 * targetLanes(1);
+        const std::string bound = "(d not in [" + std::to_string(-(w - 1)) + ", " + std::to_string(w - 1) + "])";
         CHECK(anyContains(r.checks, bound.c_str()));
     }
+}
+
+// A one-sided overlap check (loop-vectorize-directional-checks, LLVM's diff check): two
+// same-size unit-stride accesses in one straight-line body conflict only where the LATER one
+// reaches into the window ahead of the earlier one. `addrow` loads src before it stores dst (a
+// robots mass matrix row added into its parent's row, which lies before it); `setadd` stores x
+// before it loads y. Each is run with its second operand at every distance -20..20 elements
+// from the first -- the refused side, the side let through at every distance under the window,
+// and d == 0 -- and every length 0..40. Small integers: every result exact.
+static const std::string kDirectionalSrc = std::string(R"(
+    import std;
+    #noinline function addrow(double* dst, const double* src, i64 n) -> void {
+        for 0..n : i { dst[i] = dst[i] + src[i]; }
+    }
+    #noinline function setadd(double* x, double* y, i64 n) -> void {
+        for 0..n : i { x[i] = 7.0; y[i] = y[i] + 1.0; }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        i64 cap = 128;
+        double* x = alloc(8 * cap);
+        i64 h = 13;
+        for 0..41 : n {
+            for (i64 k = -20; k <= 20; ++k) {
+                fill(x, cap, 3);
+                addrow(x +@ 40, x +@ (40 + k), n);
+                h = mix(h, x, cap);
+                fill(x, cap, 5);
+                setadd(x +@ 40, x +@ (40 + k), n);
+                h = mix(h, x, cap);
+            }
+        }
+        free(x);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec directional checks: a one-sided overlap check computes what the scalar loop does",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kDirectionalSrc, 466774722);
+    const Flag* directional = FlagRegistry::instance().find("loop-vectorize-directional-checks");
+    REQUIRE(directional);
+    if (!vecVerdictsApply() || !directional->asBool()) return;
+    for (const char* fn : {"addrow@", "setadd@"}) {
+        const LoopVecReport r = reportFor(reports, fn);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+        // Two parts of the vector's bytes, one side of d: which side depends on which base the
+        // check names first.
+        const int64_t w = 2 * targetLanes(1);
+        const std::string up = "(d not in [0, " + std::to_string(w - 1) + "])";
+        const std::string down = "(d not in [" + std::to_string(-(w - 1)) + ", 0])";
+        CHECK((anyContains(r.checks, up.c_str()) || anyContains(r.checks, down.c_str())));
+    }
+}
+
+// Rows of a constant trip, added into another row of the same buffer: `add<T>` for every trip
+// from 3 to 33 doubles and `iadd<T>` for dwords, the second row at every distance -12..12 from
+// the first, so each side of the overlap check runs. `accum` is a robots mass matrix's
+// backward accumulation: a local buffer filled a row at a time, each row then added into its
+// parent's, which a run-time index names. Small integers: every result exact.
+static std::string shortTripSrc() {
+    std::string fns, calls;
+    for (int t = 3; t <= 33; ++t) {
+        const std::string n = std::to_string(t);
+        fns += "#noinline function add" + n + "(double* d, const double* s) -> void { for 0.." + n +
+               " : i { d[i] = d[i] + s[i]; } }\n";
+        fns += "#noinline function iadd" + n + "(int* d, const int* s) -> void { for 0.." + n +
+               " : i { d[i] = d[i] + s[i]; } }\n";
+        // A function a trip: all of them in main is one 190-loop function, a minute to compile.
+        fns += "#noinline function run" + n + "(double* x, int* q, i64 cap, i64 k, i64 h0) -> i64 {\n"
+               "i64 h = h0; fill(x, cap, 3); add" + n + "(x +@ 40, x +@ (40 + k)); h = mix(h, x, cap);\n"
+               "for 0..cap : i { q[i] = int(i % 11); } iadd" + n + "(q +@ 40, q +@ (40 + k));\n"
+               "for 0..cap : i { h = h * 31 + i64(q[i]); } return h; }\n";
+        calls += "h = run" + n + "(x, q, cap, k, h);\n";
+    }
+    return "import std;\n" + fns + R"(
+        #noinline function accum(const i64* parent, const double* src, i64 nl, double* out) -> void {
+            double<80> row = noinit;
+            for 0..nl : b {
+                for 0..10 : c { row[b * 10 + i64(c)] = src[b * 10 + i64(c)]; }
+            }
+            for (i64 b = nl - 1; b >= 1; b = b - 1) {
+                const i64 p = parent[b];
+                for 0..10 : c { row[p * 10 + i64(c)] = row[p * 10 + i64(c)] + row[b * 10 + i64(c)]; }
+            }
+            for 0..nl : b {
+                for 0..10 : c { out[b * 10 + i64(c)] = row[b * 10 + i64(c)]; }
+            }
+        }
+    )" + kFillMixFns + R"(
+        function main() -> int {
+            i64 cap = 96;
+            double* x = alloc(8 * cap);
+            double* y = alloc(8 * cap);
+            int* q = alloc(4 * cap);
+            i64 h = 13;
+            for (i64 k = -12; k <= 12; ++k) {
+    )" + calls + R"(
+            }
+            i64<8> parent = [-1, 0, 0, 2, 1, 4, 2, 6];
+            fill(x, cap, 5);
+            fill(y, cap, 1);
+            accum(&parent[0], x, 8, y);
+            h = mix(h, y, cap);
+            free(x); free(y); free(q);
+            return int(h & 0x3FFFFFFF);
+        }
+    )";
+}
+
+TEST_CASE("LoopVec: a short constant trip takes the vector width that fits it",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(shortTripSrc(), 891700905);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport ten = reportFor(reports, "add10@");
+    INFO(describe(ten));
+    CHECK(ten.verdict == LoopVecVerdict::WidenWithCheck);
+    CHECK(ten.vf == 4);                              // 512 bits: one vector and a two-lane tail
+    const LoopVecReport sixteen = reportFor(reports, "add16@");
+    INFO(describe(sixteen));
+    CHECK(sixteen.vf == targetLanes(8));             // whole vectors at either width
+    const LoopVecReport long33 = reportFor(reports, "add33@");
+    INFO(describe(long33));
+    CHECK(long33.vf == targetLanes(8));
+    // Whole vectors are run whole: a zmm vector iteration of two would leave one to a masked tail.
+    for (const char* fn : {"add8@", "add24@"}) {
+        const LoopVecReport whole = reportFor(reports, fn);
+        INFO(describe(whole));
+        CHECK(anyContains(whole.notes, targetLanes(8) == 8 ? "1 parts" : "2 parts"));
+    }
+    // The accumulation's rows stay memory whatever unrolls: it widens, not left to the unroller.
+    bool widened = false;
+    for (const LoopVecReport& r : reportsOf(reports, "accum@"))
+        if (r.verdict == LoopVecVerdict::WidenWithCheck && r.vf == 4) widened = true;
+    CHECK(widened);
 }
 
 // A second load of an address the vector iteration already loaded takes that load's vector
@@ -11190,4 +11330,195 @@ TEST_CASE("SLP: a loop SLP vectorized is unrolled after it", "[vec][slp][exec]")
     if (fn.empty()) return;
     INFO(fn);
     CHECK(countOf(innermostLoopLines(fn), "vmovupd [") >= 8);
+}
+
+// One function a load order and a sign pattern of `lanes` elements of `ty`: `o[l] = a[order[l]] *
+// b[l] + c[l]` for each order, `o[l] = c[l] +- a[l] * b[l]` for each pattern, and `m<k>`, both at
+// once with `o` one of its own inputs. main checks each lane against the operation done alone
+// (`#noinline`, so scalar), on small whole numbers, exact however a product fuses.
+static std::string slpShuffleSrc(const char* ty, int lanes, const std::vector<std::vector<int>>& orders,
+                                 const std::vector<uint32_t>& signs) {
+    const std::string T = ty;
+    std::string fns = "#noinline function one(" + T + " x, " + T + " y, " + T + " z, bool sub) -> " + T +
+                      " { return sub ? z - x * y : z + x * y; }\n";
+    std::string checks;
+    auto emit = [&](const std::string& name, const std::vector<int>& order, uint32_t sub, bool inPlace) {
+        const std::string ps = "const " + T + "* a, const " + T + "* b, const " + T + "* c, " + T + "* o";
+        fns += "#noinline function " + name + "(" + ps + ") -> void {\n";
+        std::string stores;
+        for (int l = 0; l < lanes; ++l) {
+            const std::string i = std::to_string(l);
+            fns += "    const " + T + " v" + i + " = c[" + i + "] " + (sub >> l & 1 ? "-" : "+") + " a[" +
+                   std::to_string(order[static_cast<size_t>(l)]) + "] * b[" + i + "];\n";
+            stores += "    o[" + i + "] = v" + i + ";\n";
+        }
+        fns += stores + "}\n";
+        checks += "    reset(&a[0], &b[0], &c[0], &o[0]);\n";
+        for (int l = 0; l < lanes; ++l)
+            checks += "    w[" + std::to_string(l) + "] = one(a[" + std::to_string(order[static_cast<size_t>(l)]) + "], b[" +
+                      std::to_string(l) + "], c[" + std::to_string(l) + "], " + (sub >> l & 1 ? "true" : "false") + ");\n";
+        const std::string out = inPlace ? "a" : "o";
+        checks += "    " + name + "(&a[0], &b[0], &c[0], &" + out + "[0]);\n    for 0.." + std::to_string(lanes) +
+                  " : i { if (" + out + "[i] != w[i]) { bad += 1; } }\n";
+    };
+    std::vector<int> same;
+    for (int l = 0; l < lanes; ++l) same.push_back(l);
+    for (size_t k = 0; k < orders.size(); ++k) emit("p" + std::to_string(k), orders[k], 0, false);
+    for (size_t k = 0; k < signs.size(); ++k) emit("s" + std::to_string(k), same, signs[k], false);
+    for (size_t k = 0; k < orders.size(); ++k)
+        emit("m" + std::to_string(k), orders[k], signs[k % signs.size()], true);
+    const std::string n = std::to_string(lanes), arr = T + "<" + n + "> ";
+    return fns + "#noinline function reset(" + T + "* a, " + T + "* b, " + T + "* c, " + T + "* o) -> void {\n" +
+           "    for 0.." + n + " : i { a[i] = " + T + "(int(i) * 3 + 2); b[i] = " + T + "(5 - int(i) * 2); c[i] = " + T +
+           "(int(i) * int(i) + 1); o[i] = " + T + "(0); }\n}\n" + "function main() -> int {\n    int bad = 0;\n    " +
+           arr + "a = noinit;\n    " + arr + "b = noinit;\n    " + arr + "c = noinit;\n    " + arr + "o = noinit;\n    " +
+           arr + "w = noinit;\n" + checks + "    return bad;\n}\n";
+}
+
+static std::vector<std::vector<int>> allOrders(int lanes) {
+    std::vector<int> o;
+    for (int l = 0; l < lanes; ++l) o.push_back(l);
+    std::vector<std::vector<int>> all;
+    do all.push_back(o);
+    while (std::next_permutation(o.begin(), o.end()));
+    return all;
+}
+
+// Loads out of address order are one vector load shuffled (slp-permute), and adds mixed with
+// subtracts one packed add with the subtracting lanes' product negated (slp-alternate): LLVM's
+// ReorderIndices and its alternate opcodes.
+TEST_CASE("SLP: every order of four loads and every mix of add and subtract keeps its lanes", "[vec][loopvec][slp][exec]") {
+    std::vector<uint32_t> signs;
+    for (uint32_t s = 0; s < 16; ++s) signs.push_back(s);
+    const std::vector<std::vector<int>> orders = allOrders(4);
+    for (const char* ty : {"double", "float"}) {
+        INFO(ty);
+        const std::string dump = asmOfZeroExit(slpShuffleSrc(ty, 4, orders, signs));
+        if (g_testOptLevel != OptLevel::O2) continue;
+        const bool d = std::string(ty) == "double";
+        const char* scalarMul = d ? "mulsd" : "mulss";
+        for (size_t k = 0; k < orders.size(); ++k)
+            for (const char* f : {"p", "m"}) {
+                const std::string fn = functionAsm(dump, (f + std::to_string(k) + "@").c_str());
+                INFO(fn);
+                CHECK(countOf(fn, scalarMul) + countOf(fn, d ? "13sd" : "13ss") + countOf(fn, d ? "31sd" : "31ss") == 0);
+            }
+        for (size_t k = 0; k < signs.size(); ++k) {
+            const std::string fn = functionAsm(dump, ("s" + std::to_string(k) + "@").c_str());
+            INFO(fn);
+            CHECK(countOf(fn, "vxorps") == (signs[k] == 0 || signs[k] == 15 ? 0 : 1));
+            CHECK(countOf(fn, scalarMul) == 0);
+        }
+    }
+}
+
+// Eight lanes: a zmm of doubles or a ymm of floats where the target has it, narrower trees where
+// no one shuffle makes the order.
+TEST_CASE("SLP: eight lanes in other orders and mixed signs keep their values", "[vec][loopvec][slp][exec]") {
+    const std::vector<std::vector<int>> orders = {
+        {1, 0, 3, 2, 5, 4, 7, 6}, {3, 2, 1, 0, 7, 6, 5, 4}, {2, 0, 3, 1, 6, 4, 7, 5}, {7, 6, 5, 4, 3, 2, 1, 0},
+        {4, 5, 6, 7, 0, 1, 2, 3}, {0, 1, 3, 2, 4, 5, 6, 7}, {5, 1, 7, 3, 0, 2, 6, 4}};
+    const std::vector<uint32_t> signs = {0x01, 0x80, 0xAA, 0x55, 0x0F, 0x96, 0x7F};
+    for (const char* ty : {"double", "float"}) {
+        INFO(ty);
+        (void)asmOfZeroExit(slpShuffleSrc(ty, 8, orders, signs));
+    }
+}
+
+// A quaternion product: four products a lane, three of them over b in another order, the signs of
+// each level different. All packed: b loaded once and shuffled three times.
+TEST_CASE("SLP: a quaternion product is packed throughout", "[vec][loopvec][slp][exec]") {
+    const std::string dump = asmOfZeroExit(R"(
+        #noinline function qmul(const double* a, const double* b, double* o) -> void {
+            const double w = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
+            const double x = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
+            const double y = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1];
+            const double z = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
+            o[0] = w; o[1] = x; o[2] = y; o[3] = z;
+        }
+        function main() -> int {
+            double<4> a = [1.0, 2.0, 3.0, 4.0];
+            double<4> b = [5.0, 6.0, 7.0, 8.0];
+            double<4> o = noinit;
+            qmul(&a[0], &b[0], &o[0]);
+            int bad = o[0] != -60.0 || o[1] != 12.0 || o[2] != 30.0 || o[3] != 24.0 ? 1 : 0;
+            qmul(&a[0], &b[0], &b[0]);
+            for 0..4 : i { if (b[i] != o[i]) { bad += 1; } }
+            return bad;
+        }
+    )");
+    if (g_testOptLevel != OptLevel::O2) return;
+    const std::string fn = functionAsm(dump, "qmul@");
+    INFO(fn);
+    CHECK(countOf(fn, "vmovupd [") == 1);
+    CHECK(countOf(fn, "mulsd") + countOf(fn, "addsd") + countOf(fn, "subsd") == 0);
+    CHECK(countOf(fn, "vpermpd") + countOf(fn, "vshufps") == 3);
+}
+
+// A balanced sum of four like operands or more is one vector op on them, folded in halves in the
+// pairing written (slp-sums): the sums below round differently in another order. `b` comes from
+// outside sums' loop in registers and is packed once, at its entry. Two operands stay scalar: a
+// 16-byte load of values often stored apart, to save one instruction. Products that fp-contract
+// fuses into the adds stay scalar too (packed, they would round twice), and pack without it.
+TEST_CASE("SLP: a balanced sum is packed in the order written", "[vec][loopvec][slp][exec]") {
+    const std::string dump = asmOfZeroExit(R"(
+        #noinline function sub(double x, double y) -> double { return x - y; }
+        #noinline function add(double x, double y) -> double { return x + y; }
+        #noinline function gap4(const double* a, const double* b) -> double {
+            return ((a[0] - b[0]) + (a[2] - b[2])) + ((a[1] - b[1]) + (a[3] - b[3]));
+        }
+        #noinline function gap8(const float* a, const float* b) -> float {
+            return (((a[0] - b[0]) + (a[4] - b[4])) + ((a[2] - b[2]) + (a[6] - b[6]))) +
+                   (((a[1] - b[1]) + (a[5] - b[5])) + ((a[3] - b[3]) + (a[7] - b[7])));
+        }
+        #noinline function gap2(const double* a, const double* b) -> double { return (a[0] - b[0]) + (a[1] - b[1]); }
+        #noinline function dot4(const double* a, const double* b) -> double {
+            return (a[0] * b[0] + a[2] * b[2]) + (a[1] * b[1] + a[3] * b[3]);
+        }
+        #noinline function sums(const double* a, double p, double q, double r, double s, double* o, i64 n) -> void {
+            for 0..n : i {
+                const double* v = &a[i * 5];
+                o[i] = ((v[0] - p) + (v[2] - r)) + ((v[1] - q) + (v[3] - s));
+            }
+        }
+        function main() -> int {
+            double<40> a = noinit;
+            double<4> b = [0.1, 0.7, 3.3, 9.9];
+            double<8> o = noinit;
+            float<8> x = noinit;
+            float<8> y = noinit;
+            for 0..40 : i { a[i] = 1.0 / double(int(i) + 3); }
+            for 0..8 : i { x[i] = float(int(i) + 1); y[i] = float(3 - int(i)); }
+            int bad = 0;
+            int moved = 0;
+            sums(&a[0], b[0], b[1], b[2], b[3], &o[0], 8);
+            for 0..8 : i {
+                const double* v = &a[i * 5];
+                const double w = add(add(sub(v[0], b[0]), sub(v[2], b[2])), add(sub(v[1], b[1]), sub(v[3], b[3])));
+                if (o[i] != w) { bad += 1; }
+                if (gap4(v, &b[0]) != w) { bad += 1; }
+                if (add(add(sub(v[0], b[0]), sub(v[1], b[1])), add(sub(v[2], b[2]), sub(v[3], b[3]))) != w) { moved += 1; }
+            }
+            if (moved == 0) { bad += 1; }   // the values must tell the orders apart
+            if (gap8(&x[0], &y[0]) != float(40)) { bad += 1; }
+            if (gap2(&a[0], &b[0]) != add(sub(a[0], b[0]), sub(a[1], b[1]))) { bad += 1; }
+            const double<4> c = [1.0, 2.0, 3.0, 4.0];
+            if (dot4(&c[0], &c[0]) != 30.0) { bad += 1; }
+            return bad;
+        }
+    )");
+    if (g_testOptLevel != OptLevel::O2) return;
+    for (const char* name : {"gap4@", "gap8@", "sums@"}) {
+        const std::string fn = functionAsm(dump, name);
+        INFO(fn);
+        CHECK(countOf(fn, "vsubp") >= 1);
+        CHECK(countOf(fn, "subsd") + countOf(fn, "subss") == 0);
+    }
+    const std::string loop = innermostLoopLines(functionAsm(dump, "sums@"));
+    INFO(loop);
+    CHECK(countOf(loop, "vinsertf128") + countOf(loop, "vunpcklpd") == 0);
+    CHECK(countOf(functionAsm(dump, "gap2@"), "vsubpd") == 0);
+    const Flag* contract = FlagRegistry::instance().find("fp-contract");
+    REQUIRE(contract);
+    CHECK(countOf(functionAsm(dump, "dot4@"), "vmulpd") == (contract->asBool() ? 0 : 1));
 }

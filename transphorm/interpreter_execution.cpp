@@ -3111,6 +3111,17 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         ctx.cpu.vec[hwIndex(instr.rd)] = packedBinaryLanes(instr, ctx.cpu.vec[hwIndex(instr.rs1)], c);
         break;
     }
+    // Dword i's sign bit flipped where imm bit i is set, over the width; zeroes above it.
+    case Op::VXORPS_SIGNS_RC: {
+        const VectorReg a = ctx.cpu.vec[hwIndex(instr.rs1)];
+        VectorReg r{};
+        for (size_t i = 0; i < encodedVecBytes(instr) / 4; ++i) {
+            const uint32_t sign = static_cast<uint32_t>(instr.imm >> i & 1) << 31;
+            r.i32[i] = static_cast<int32_t>(static_cast<uint32_t>(a.i32[i]) ^ sign);
+        }
+        ctx.cpu.vec[hwIndex(instr.rd)] = r;
+        break;
+    }
     case Op::VADDPD_RM_MEM: case Op::VSUBPD_RM_MEM: case Op::VMULPD_RM_MEM: case Op::VADDPS_RM_MEM:
     case Op::VSUBPS_RM_MEM: case Op::VMULPS_RM_MEM:
     case Op::VPAND_RM_MEM: case Op::VPXOR_RM_MEM: case Op::VPADDQ_RM_MEM: case Op::VPSUBQ_RM_MEM:

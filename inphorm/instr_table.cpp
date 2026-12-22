@@ -1557,6 +1557,8 @@ const InstrDesc kInstrTable[] = {
     ROW_X1_FASM(VEXTRACTF32X4_RRI, false, true, "vextractf32x4", EVEX_EXTRACT_128_RRI),
     ROW_X3_FASM(VINSERTF32X4_RRRI, false, true, "vinsertf32x4", EVEX_INSERT_128_RRI),
     ROW_X3_FASM(VSHUFF64X2_RRRI, false, true, "vshuff64x2", EVEX_3OP_RRI),
+    // Lanes negated by a pool entry of sign bits: VADDPS_RC's row.
+    ROW_X_FASM_RM_MEM(VXORPS_SIGNS_RC, false, true, "vxorps", AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
 
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc

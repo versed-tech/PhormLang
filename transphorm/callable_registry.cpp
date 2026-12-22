@@ -36,6 +36,7 @@
 #include <stdexcept>
 
 extern Flag kInlineHintPercent;
+extern Flag kInlineCallsiteAbi;   // phorm_flags.cpp; read only here
 
 // Extern / FFI calls marshal through the self-emitted stub
 // (JitCompiler::generateMarshalStub).
