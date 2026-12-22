@@ -475,6 +475,15 @@ ptr -@ n        // Pointer offset: ptr - (n * sizeof(T))
 
 Type: Same pointer type as \texttt{ptr}.
 
+\paragraph{Pointer range.} A pointer reaches only the object it was derived from: the
+variable, or the heap allocation, whose address it started as. Reading or writing
+outside that object through it is \emph{undefined behaviour}, as in C and C++, even
+where another variable is known to lie at that address, and the compiler assumes it
+does not happen. That is what lets the other locals be kept in registers while a pointer
+walks one buffer. A pointer may step past either end of its object as long as nothing
+is read or written through it there. For an index into a \texttt{T<N>} buffer the range
+is narrower, the buffer itself (Chapter~\ref{ch:types}, ``Index range'').
+
 Auto-dereferencing for value operations:
 \begin{lstlisting}
 int* p = &x;
