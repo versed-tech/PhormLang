@@ -9957,12 +9957,12 @@ bool SsaPipeline::run(CFG& cfg, AnalysisManager& am) {
     static const bool earlyFoldChainOn = kEarlyFoldChain.asBool();
     if (runLoadCSE_ && earlyFoldChainOn) earlyFoldChain(cfg, am);
     midlevelPasses(cfg, am);
-    closeLoopsEarly(cfg, am);
+    const bool brokeBackEdge = closeLoopsEarly(cfg, am);
     shapeLoopsForUnroll(cfg, am);
     SsaUnrollRecord unrolls{runLoopUnroll_, k_gpr_, k_xmm_};
     unrollAndVectorize(cfg, am, unrolls);
     cseAndExtensions(cfg, am);
-    foldAddressesAndLoads(cfg, am, unrolls.didFullUnroll);
+    foldAddressesAndLoads(cfg, am, unrolls.didFullUnroll || brokeBackEdge);
     scevLoopPasses(cfg, am);
     lateUnrollPasses(cfg, am, unrolls);
     lsrAndFpFolds(cfg, am, unrolls);
@@ -10345,7 +10345,9 @@ static bool closeComputableLoops(CFG& cfg, AnalysisManager& am) {
 }
 
 // Steps 2.05b-2.05d: rotation, then closed-form deletion and unswitching ahead of the unroller.
-void SsaPipeline::closeLoopsEarly(CFG& cfg, AnalysisManager& am) {
+// Returns whether a loop that runs once lost its back edge.
+bool SsaPipeline::closeLoopsEarly(CFG& cfg, AnalysisManager& am) {
+    bool brokeBackEdge = false;
     // 2.05a. Which FP adds stay unfused, decided on the loops as written, before the first
     // pass that copies or reshapes one: FpContract reads the marks the copies carry, so a
     // scalar and a vectorized build fuse the same source operations (fp_contract.h).
@@ -10420,6 +10422,12 @@ void SsaPipeline::closeLoopsEarly(CFG& cfg, AnalysisManager& am) {
         int round = 0;
         for (; round < kLoopCloseRounds; ++round) {
             bool changed = closeComputableLoops(cfg, am);
+            runSsaPass(PassId::SsaBreakBackEdge, cfg, am, [&]() -> bool {
+                const bool c = breakUntakenBackEdges(cfg, am) != 0;
+                changed = changed || c;
+                brokeBackEdge = brokeBackEdge || c;
+                return c;
+            });
             // Unswitching. In the loop-close rounds because that is exactly where it needs
             // to be: loops and phis both live, and LICM still runs afterwards to hoist the
             // load the unswitch unguards -- which is the whole point of the transform.
@@ -10499,6 +10507,7 @@ void SsaPipeline::closeLoopsEarly(CFG& cfg, AnalysisManager& am) {
             runDcePass(PassId::SsaPostUnrollDCE, cfg, am);
         }
     }
+    return brokeBackEdge;
 }
 
 // A narrow parameter arrives extended: a widen of it is a copy.
@@ -10929,7 +10938,7 @@ static void cseAndExtensions(CFG& cfg, AnalysisManager& am) {
 
 // Steps 2.2-2.35b': address-mode folding, byte permutations, load-op fusion, the overflow
 // call args, the remat-chain and invariant hoists, IV widening and the index-only re-fold.
-void SsaPipeline::foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool didFullUnroll) {
+void SsaPipeline::foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool flattenedLoop) {
     runSsaPass(PassId::SsaFoldAddrModes, cfg, am, [&]() -> bool {
         // SCEV is the source of truth for "is this index a compile-time constant"
         // (amMatchIndex's movx-chain fold) -- strict SSA here, so getSCEV is valid.
@@ -10954,10 +10963,10 @@ void SsaPipeline::foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool didF
     // and that fold reads a loop's guard.
     static const bool sraLate = kSraLate.asBool();
     static const bool foldConstGuards = kFoldConstGuards.asBool();
-    if (sraLate && didFullUnroll && runLoadCSE_ && foldConstGuards)
+    if (sraLate && flattenedLoop && runLoadCSE_ && foldConstGuards)
         runSsaPass(PassId::SsaPreSraConstProp, cfg, am,
                    [&]() -> bool { return constPropAndFoldBranches(cfg, am); });
-    if (sraLate && didFullUnroll && runLoadCSE_)
+    if (sraLate && flattenedLoop && runLoadCSE_)
         runSsaPass(PassId::SsaLateSra, cfg, am, [&]() -> bool {
             return am.runTransform<ScalarReplacement>(cfg);
         });

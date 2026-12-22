@@ -149,6 +149,8 @@ enum class PassLevel : uint8_t {
     X(SsaLoopStrengthReduce,"Ssa::LoopStrengthReduce",SsaOpt,     false, Instrs, O2)               \
     X(SsaLoopExitValues,    "Ssa::LoopExitValues",   SsaOpt,      false, Instrs, O2)               \
     X(SsaDeadLoopDelete,    "Ssa::DeadLoopDelete",   SsaOpt,      false, Cfg   , O1)               \
+    /* A loop whose latch leaves on the first iteration is straight-line code.         */          \
+    X(SsaBreakBackEdge,     "Ssa::BreakBackEdge",    SsaOpt,      false, Cfg   , O2)               \
     /* Branch straight on a compare whose result was materialized as a bool and       */          \
     /* re-tested; ahead of unswitching, whose invariance test reads the guard's def.   */          \
     X(SsaFoldSetccBranch,   "Ssa::FoldSetccBranch",  SsaOpt,      false, Instrs, O1)               \

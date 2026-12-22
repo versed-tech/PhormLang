@@ -1729,17 +1729,19 @@ function main() -> int {
 )";
 
 TEST_CASE("LoopVec: a constant trip under one vector iteration stays scalar", "[vec][loopvec]") {
-    checkLoopVecVerdicts(kVecShortTripSrc, {"many@"},
-                         {{"block@", "under one vector iteration"}, {"three@", "under one vector iteration"}});
-    // `inlined` has two loops: its trip-one inner loop is refused, and once full unrolling
-    // flattens it the outer loop is innermost and widens, as it should.
+    // `inlined` has two loops: its trip-one inner loop is straight-line code before the
+    // vectorizer looks, so the outer loop is innermost and widens, as it should.
+    checkLoopVecVerdicts(kVecShortTripSrc, {"many@", "inlined@"}, {{"three@", "under one vector iteration"}});
     if (g_testOptLevel != OptLevel::O2) return;
+    // A loop that runs once has lost its back edge by then: `block` has no loop to report on,
+    // and `inlined` none that is refused.
     std::optional<int64_t> r;
-    bool named = false;
-    for (const LoopVecReport& rep : tracedVecRun(kVecShortTripSrc, r))
-        if (rep.function.rfind("inlined@", 0) == 0 && anyContains(rep.declines, "under one vector iteration"))
-            named = true;
-    CHECK(named);
+    for (const LoopVecReport& rep : tracedVecRun(kVecShortTripSrc, r)) {
+        INFO(describe(rep));
+        CHECK(rep.function.rfind("block@", 0) != 0);
+        CHECK_FALSE((rep.function.rfind("inlined@", 0) == 0 &&
+                     anyContains(rep.declines, "under one vector iteration")));
+    }
 }
 
 // A loop with a constant trip: its entry guard compares two constants, and the fill idiom,

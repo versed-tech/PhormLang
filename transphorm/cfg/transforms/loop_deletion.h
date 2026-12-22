@@ -79,3 +79,10 @@ size_t rewriteCountedExitValues(CFG& cfg, AnalysisManager& am);
 size_t rewriteAccumulatorExitValuesOnEdge(CFG& cfg, AnalysisManager& am);
 
 size_t deleteDeadLoops(CFG& cfg, AnalysisManager& am);
+
+// Drop the back edge of a loop whose latch test, read on the FIRST iteration, leaves: the
+// loop runs its body once, so the body is straight-line code. The unroller reaches the
+// innermost loops of that kind only; this takes one with loops or other exits inside it too
+// (LLVM LoopDeletion's breakBackedgeIfNotTaken). Mutates CFG STRUCTURE; the caller invalidates
+// ChangeKind::Cfg on a nonzero return.
+size_t breakUntakenBackEdges(CFG& cfg, AnalysisManager& am);

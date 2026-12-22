@@ -381,6 +381,48 @@ TEST_CASE("SRA: a pointer walking one buffer leaves the other locals promoted", 
     CHECK(countOf(fn, "movupd [") == 0);   // no sum stored back
 }
 
+// The one-block case of code written for blocks of R rows: each loop over the block runs once.
+// The outer ones hold an inner loop or return early, so the unroller's innermost-first rounds
+// never took them, and the arrays they index stayed in memory.
+TEST_CASE("SRA: arrays indexed by a loop that runs once promote, whatever the loop holds", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA runs at -O2
+    const std::string src = R"(
+        #noinline function solveBlocks(const double* a, double* x, i64 n) -> bool {
+            for (i64 b = 0; b < n; b += 1) {
+                double<1> diag;
+                double<1> sum;
+                for 0..1 : r {
+                    const double d = a[b + i64(r)];
+                    if (d <= 0.0) { return false; }
+                    diag[r] = 1.0 / d;
+                    for (i64 k = 0; k < b; k += 1) { sum[r] += a[k] * x[k]; }
+                }
+                for 0..1 : r { x[b + i64(r)] = (x[b + i64(r)] - sum[r]) * diag[r]; }
+            }
+            return true;
+        }
+        function main() -> int {
+            double<4> a;
+            double<4> x;
+            a[0] = 1.0; a[1] = 2.0; a[2] = 4.0; a[3] = 8.0;
+            for 0..4 : i { x[i] = 8.0; }
+            // 8; (8 - 8) / 2 = 0; (8 - 8) / 4 = 0; (8 - 8) / 8 = 0
+            if (!solveBlocks(&a[0], &x[0], 4)) { return 1; }
+            if (x[0] != 8.0 || x[1] != 0.0 || x[2] != 0.0 || x[3] != 0.0) { return 2; }
+            a[2] = -1.0;
+            x[0] = 3.0; x[1] = 7.0; x[2] = 5.0;
+            // stops at the third block: 3, (7 - 3) / 2 = 2, 5 untouched
+            if (solveBlocks(&a[0], &x[0], 4)) { return 3; }
+            return x[0] == 3.0 && x[1] == 2.0 && x[2] == 5.0 ? 0 : 4;
+        }
+    )";
+    const std::string fn = functionAsm(asmOfZeroExit(src), "solveBlocks@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "[rsp") == countOf(fn, "lea rbp, [rsp"));   // a framed build's own frame setup
+    CHECK(countOf(fn, "[rbp") == 0);
+}
+
 // A buffer the loop vectorizer widened is written as whole vectors and read back one lane at a
 // time by the in-order sum after the loop. 128 lanes are past the early full unroll, so the k
 // loop reaches SRA as vector stores, not the scalars dot64f's does; an element load inside a

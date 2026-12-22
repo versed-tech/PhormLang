@@ -258,10 +258,10 @@ public:
     void constructSsa(CFG& cfg, AnalysisManager& am);
     void earlyScalarPasses(CFG& cfg, AnalysisManager& am);
     void midlevelPasses(CFG& cfg, AnalysisManager& am);
-    void closeLoopsEarly(CFG& cfg, AnalysisManager& am);
+    bool closeLoopsEarly(CFG& cfg, AnalysisManager& am);
     void shapeLoopsForUnroll(CFG& cfg, AnalysisManager& am);
     void unrollAndVectorize(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u);
-    void foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool didFullUnroll);
+    void foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool flattenedLoop);
     bool postUnrollSimplify(CFG& cfg, AnalysisManager& am);
     void lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u);
     void lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRecord& u);
