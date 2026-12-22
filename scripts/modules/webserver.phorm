@@ -1134,8 +1134,10 @@ function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* p
         if (req_end > 0) {
             if (req_end < len(raw)) {
                 *pending = substr(raw, req_end, len(raw) - req_end);
+                return substr(raw, 0, req_end);
             }
-            return substr(raw, 0, req_end);
+            // The request is all that was read: hand the buffer over, not a copy.
+            return move(raw);
         }
 
         // Headers complete but body still pending? Send the 100 Continue
@@ -1395,13 +1397,15 @@ function _wait_for_connections(int ms) -> bool {
 }
 
 // True when `option` appears as a comma-separated Connection token.
-// Comparison is case-insensitive (RFC 9110 connection-option).
+// Comparison is case-insensitive (RFC 9110 connection-option). The header is
+// read in place, token by token.
 function _has_connection_option(string_view hdr, char* option) -> bool {
-    string lc = to_lower(hdr);
-    string_view[] parts = split(lc, ',');
-    string_view want = option;
-    for parts : p {
-        if (trim(p) == want) { return true; }
+    size_t i = 0;
+    while (i <= len(hdr)) {
+        size_t j = i;
+        while (j < len(hdr) && hdr[j] != ',') { ++j; }
+        if (same_header(trim(subview(hdr, i, j - i)), option)) { return true; }
+        i = j + 1;
     }
     return false;
 }

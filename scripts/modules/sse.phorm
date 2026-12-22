@@ -142,15 +142,18 @@ export function sse_next(SseParser* p) -> SseOutcome {
         for at..end : k {
             if (charAt(p.fb.buf, k) == ':') { colon = k; break; }
         }
-        string field;
-        string value;
+        // A line is read as views into the buffer: fields are compared and
+        // values appended, not copied; only the two that outlive the line
+        // (name, lastId) are made owning.
+        string_view field;
+        string_view value;
         if (colon == NPOS) {
-            field = substr(p.fb.buf, at, lineLen);
+            field = subview(p.fb.buf, at, lineLen);
         } else {
-            field = substr(p.fb.buf, at, colon - at);
+            field = subview(p.fb.buf, at, colon - at);
             size_t vs = colon + 1;
             if (vs < end && charAt(p.fb.buf, vs) == ' ') { ++vs; }
-            value = substr(p.fb.buf, vs, end - vs);
+            value = subview(p.fb.buf, vs, end - vs);
         }
 
         if (field == "data") {
@@ -209,14 +212,19 @@ export function sse_read(SseParser* p, HttpStream* st) -> SseOutcome {
 export function sse_event(string name, string data) -> string {
     string out;
     if (len(name) > 0) { out << "event: " << name << "\n"; }
+    // Each data line is appended as a view into `data`, not a copy of it.
     size_t at = 0;
     while (true) {
         size_t nl = find(data, '\n', at);
         if (nl == NPOS) {
-            out << "data: " << substr(data, at, len(data) - at) << "\n";
+            out << "data: ";
+            out << subview(data, at, len(data) - at);
+            out << "\n";
             break;
         }
-        out << "data: " << substr(data, at, nl - at) << "\n";
+        out << "data: ";
+        out << subview(data, at, nl - at);
+        out << "\n";
         at = nl + 1;
     }
     out << "\n";     // the blank line IS the dispatch
