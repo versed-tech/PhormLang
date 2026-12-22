@@ -1144,6 +1144,81 @@ TypeInfo::ConstPointer Parser::parseTypeArgument() {
     return parseType();
 }
 
+Parser::BufferLength Parser::parseBufferLength() {
+    // `<N>`, N a compile-time integral expression: `T<256>` is the common form, but the slot
+    // also accepts `T<sizeof<U>()>` or `T<8 * 4>`.
+    //
+    // The slot's TYPE_LT/TYPE_GT bracketing is hand-managed: we
+    // step out of type context to parse the expression body (so
+    // `*` is multiplication, not POINTER_DECL; parens, etc. work
+    // the usual way) and accept either TYPE_GT (when the closer
+    // is lexed in type context) or an OP_GT operator token (when
+    // lexed in expression context after exiting). minPrecedence
+    // is set above RELATIONAL so the closing `>` isn't consumed
+    // as a comparison operator inside the expression.
+    BufferLength length;
+    advance();  // consume opening '<'
+    lexer.leaveTypeContext();
+    std::unique_ptr<Node> expr = parseExpression(Precedence::RELATIONAL + 1);
+    lexer.enterTypeContext();
+
+    if (current.type == Token::Type::TYPE_GT
+        || (current.type == Token::Type::OPERATOR && current.lexeme == sym::OP_GT)) {
+        advance();
+    } else {
+        reportError("Expected '>' to close buffer size");
+        return length;
+    }
+    if (!expr) return length;
+    // `T<N>` of a value parameter alone is a value-param buffer (bufferOfLength), told before
+    // bindNamedConstants renames the parameter.
+    if (expr->kind == NodeKind::IDENTIFIER) {
+        const auto vp = valueParamScope_.find(expr->identifier.name);
+        if (vp != valueParamScope_.end()) {
+            length.isValueParam = true;
+            length.valueParamIdx = vp->second;
+        }
+    }
+    // A named constant is its value where it is written: `double<SIDE>` is a concrete
+    // buffer, and an expression over one crosses a pmod holding no name to resolve.
+    bindNamedConstants(expr);
+    if (expr && expr->kind == NodeKind::LITERAL && expr->literal.value.c_str()[0] == '-') {
+        reportError(std::string("Buffer length is negative (") + expr->literal.value.c_str() + ")");
+        return length;
+    }
+    length.expr = std::move(expr);
+    return length;
+}
+
+TypeInfo::ConstPointer Parser::bufferOfLength(TypeInfo::ConstPointer elem, BufferLength length) {
+    TypeRegistry& types = lexer.callables().types();
+    // Eagerly resolve the literal shape so serialization / pmod
+    // caching paths see a concrete BUFFER TypeInfo. Anything more
+    // complex goes on the TYPE,
+    // which keeps a sentinel size of 0 until substitution folds the
+    // expression under whatever bindings are in scope.
+    if (length.expr->kind == NodeKind::LITERAL)
+        return types.registerBuffer(elem, std::stoull(length.expr->literal.value.c_str(), nullptr, 0));
+    // `T<N>` where N is a value (non-type) template parameter:
+    // a value-param buffer, carrying only the parameter's index --
+    // substitution folds it once N binds.
+    if (length.isValueParam) return types.registerValueParamBuffer(elem, length.valueParamIdx);
+    // ON THE TYPE, and ONLY on the type. The expression is a property of
+    // the buffer, so every declaration form that can hold one gets it for
+    // free -- a struct FIELD, a parameter, a local -- where a per-
+    // declaration carrier reaches only the forms someone remembered to
+    // add one to (e.g. a local like `memory.swap<T>`'s `u8<sizeof<T>()>`
+    // temp), and a shared slot would leak from one declaration into the
+    // next.
+    //
+    // The type also carries the mark `isIncompleteMemberType` looks for,
+    // so an aggregate holding such a field is DEFERRED until the length
+    // folds rather than finalized with a zero-length member. The registry
+    // owns the expression, which is what lets it cross a `.pmod` (it
+    // travels in the TypeEntry trailer; see module_format.h).
+    return types.registerBuffer(elem, std::move(length.expr));
+}
+
 TypeInfo::ConstPointer Parser::parseType() {
     PROFILE("Parser::parseType");
     if (matchKeyword("auto")) {
@@ -1223,84 +1298,25 @@ TypeInfo::ConstPointer Parser::parseType() {
             return nullptr;
         }
         else if (current.type == Token::Type::TYPE_LT) {
-            // Buffer type: T<N> where N is a compile-time integral
-            // expression. `T<256>` is the common form, but the slot also
-            // accepts arbitrary compile-time expressions like
-            // `T<sizeof<U>()>` or `T<8 * 4>`. The expression is parsed
-            // here and stored as `sizeExpr` on the buffer TypeInfo;
-            // TypeChecker::substituteType evaluates it once any type-
-            // params it depends on are bound (or immediately, with empty
-            // bindings, if it's already free of type-params).
-            //
-            // The slot's TYPE_LT/TYPE_GT bracketing is hand-managed: we
-            // step out of type context to parse the expression body (so
-            // `*` is multiplication, not POINTER_DECL; parens, etc. work
-            // the usual way) and accept either TYPE_GT (when the closer
-            // is lexed in type context) or an OP_GT operator token (when
-            // lexed in expression context after exiting). minPrecedence
-            // is set above RELATIONAL so the closing `>` isn't consumed
-            // as a comparison operator inside the expression.
-            advance();  // consume opening '<'
-            lexer.leaveTypeContext();
-            auto sizeExprNode = parseExpression(Precedence::RELATIONAL + 1);
-            lexer.enterTypeContext();
-
-            bool consumedGt = false;
-            if (current.type == Token::Type::TYPE_GT) {
-                advance();
-                consumedGt = true;
-            } else if (current.type == Token::Type::OPERATOR && current.lexeme == sym::OP_GT) {
-                advance();
-                consumedGt = true;
+            // A RUN of lengths is one shape, outermost first, as in C and as it is indexed:
+            // `double<3><5> m` is 3 rows of 5, `m[2][4]` its last element. So the lengths are
+            // read first and applied from the last. Anything between two of them (`*`, `[]`,
+            // `const`) ends the run. A `T<3>` whose T is itself a buffer needs no reversing:
+            // it is 3 of T.
+            std::vector<BufferLength> lengths;
+            while (current.type == Token::Type::TYPE_LT) {
+                BufferLength length = parseBufferLength();
+                if (!length.expr) return nullptr;
+                lengths.push_back(std::move(length));
             }
-            if (!consumedGt) {
-                reportError("Expected '>' to close buffer size");
-                return nullptr;
+            if (lengths.size() > 1)
+                TYPES_LOG(lengths.size() << " lengths, outermost first, end at " << previous.line << ":" << previous.column
+                          << ", element '" << base->name.c_str() << "'");
+            for (auto it = lengths.rbegin(); it != lengths.rend(); ++it) {
+                base = bufferOfLength(base, std::move(*it));
+                // The same buffer around the chain without the leading const.
+                plain = lexer.callables().types().rebuffer(base, plain);
             }
-            // `T<N>` of a value parameter alone is a value-param buffer (below), told before
-            // bindNamedConstants renames the parameter.
-            const bool loneValueParam = sizeExprNode && sizeExprNode->kind == NodeKind::IDENTIFIER
-                                        && valueParamScope_.count(sizeExprNode->identifier.name);
-            const size_t loneValueParamIdx = loneValueParam ? valueParamScope_[sizeExprNode->identifier.name] : 0;
-            // A named constant is its value where it is written: `double<SIDE>` is a concrete
-            // buffer, and an expression over one crosses a pmod holding no name to resolve.
-            bindNamedConstants(sizeExprNode);
-
-            // Eagerly resolve the literal shape so serialization / pmod
-            // caching paths see a concrete BUFFER TypeInfo. Anything more
-            // complex goes on the TYPE,
-            // which keeps a sentinel size of 0 until substitution folds the
-            // expression under whatever bindings are in scope.
-            if (sizeExprNode && sizeExprNode->kind == NodeKind::LITERAL) {
-                if (sizeExprNode->literal.value.c_str()[0] == '-') {
-                    reportError(std::string("Buffer length is negative (") + sizeExprNode->literal.value.c_str() + ")");
-                    return nullptr;
-                }
-                size_t count = std::stoull(sizeExprNode->literal.value.c_str(), nullptr, 0);
-                base = lexer.callables().types().registerBuffer(base, count);
-            } else if (loneValueParam) {
-                // `T<N>` where N is a value (non-type) template parameter:
-                // a value-param buffer, carrying only the parameter's index --
-                // substitution folds it once N binds.
-                base = lexer.callables().types().registerValueParamBuffer(base, loneValueParamIdx);
-            } else {
-                // ON THE TYPE, and ONLY on the type. The expression is a property of
-                // the buffer, so every declaration form that can hold one gets it for
-                // free -- a struct FIELD, a parameter, a local -- where a per-
-                // declaration carrier reaches only the forms someone remembered to
-                // add one to (e.g. a local like `memory.swap<T>`'s `u8<sizeof<T>()>`
-                // temp), and a shared slot would leak from one declaration into the
-                // next.
-                //
-                // The type also carries the mark `isIncompleteMemberType` looks for,
-                // so an aggregate holding such a field is DEFERRED until the length
-                // folds rather than finalized with a zero-length member. The registry
-                // owns the expression, which is what lets it cross a `.pmod` (it
-                // travels in the TypeEntry trailer; see module_format.h).
-                base = lexer.callables().types().registerBuffer(base, std::move(sizeExprNode));
-            }
-            // The same buffer around the chain without the leading const.
-            plain = lexer.callables().types().rebuffer(base, plain);
         }
         else if (matchKeyword("const")) {
             // Postfix const: applies to the type built so far

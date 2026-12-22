@@ -800,8 +800,8 @@ TEST_CASE("a struct field's buffer length that does not fold is an error", "[gen
 TEST_CASE("an enum payload's and a nested buffer's length that does not fold is an error", "[generics][comptime]") {
     const char* decls[] = {
         "enum Bad { none, some(double<n>) }",
-        "double<n><2> grid;",
-        "struct R { double<n><2> grid; }",
+        "double<2><n> grid;",
+        "struct R { double<2><n> grid; }",
     };
     for (const char* decl : decls) {
         CAPTURE(decl);
@@ -817,16 +817,16 @@ TEST_CASE("nested buffer lengths cross a module boundary", "[generics][comptime]
     REQUIRE(compileModuleFromSource(R"(
         export const int N = 4;
         const auto TABLE = [1.0, 2.0, 3.0];
-        export struct<T, size_t C> Grid { T<C><3> cell; T<C + 1><2> edge; T tail; }
-        export struct Fixed { double<N + 1><3> cell; double tail; }
-        export enum Held { none, some(double<len(TABLE)><2>) }
-        export function last(const double<N + 1><3>* a) -> double { return a[0][2][4]; }
+        export struct<T, size_t C> Grid { T<3><C> cell; T<2><C + 1> edge; T tail; }
+        export struct Fixed { double<3><N + 1> cell; double tail; }
+        export enum Held { none, some(double<2><len(TABLE)>) }
+        export function last(const double<3><N + 1>* a) -> double { return a[0][2][4]; }
     )", "nested_length_mod", modPath, g_testOptLevel));
     Runtime rt;
     rt.addModuleSearchPath(testTempDir());
     auto result = rt.run(R"(
         import nested_length_mod;
-        enum Same { none, some(double<3><2>) }
+        enum Same { none, some(double<2><3>) }
         function main() -> int {
             Grid<double, 5> g;
             g.tail = 7.0;

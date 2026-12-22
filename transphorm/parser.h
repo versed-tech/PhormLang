@@ -383,6 +383,16 @@ public:
     TypeInfo::ConstPointer parseClosureType();
     TypeInfo::ConstPointer parseFunctionPointerType();
     TypeInfo::ConstPointer parseType();
+    // One `<N>` of a buffer type: its length, and the value parameter it names when it is one
+    // alone. `expr` is null when an error was reported.
+    struct BufferLength {
+        std::unique_ptr<Node> expr;
+        bool isValueParam = false;
+        size_t valueParamIdx = 0;
+    };
+    BufferLength parseBufferLength();
+    // The buffer of `length` elements of type `elem`.
+    TypeInfo::ConstPointer bufferOfLength(TypeInfo::ConstPointer elem, BufferLength length);
 
     // One argument of a generic argument list: `int` in `pool<int, 4>`, and
     // also the `4`. An integer literal there is a non-type (value) argument and

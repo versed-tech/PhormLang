@@ -311,6 +311,8 @@ base-type ::= builtin-type
 type-suffix ::= '*'                              -- pointer
               | '<' expression '>'               -- buffer: T<N>, N a compile-time
                                                  -- expression
+                                                 -- T<A><B> is A of T<B>: lengths written
+                                                 -- side by side read outermost first
               | '&&'                             -- rvalue (move constructor's src)
               | registered-suffix                -- #typesuffix: [] ? ! $
 

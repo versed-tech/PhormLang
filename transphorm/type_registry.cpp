@@ -1130,6 +1130,16 @@ void TypeRegistry::installComptimeFolder(CompileContext& ctx, DiagnosticEngine& 
     };
 }
 
+// A buffer's name as it is written: outermost length first, so 3 of `double<5>` is
+// `double<3><5>`, the new length going before the element's own.
+static std::string bufferName(TypeInfo::ConstPointer elemType, const std::string& length) {
+    TypeInfo::ConstPointer root = elemType;
+    while (root->kind == TypeInfo::Kind::BUFFER) root = root->base;
+    std::string name = elemType->name.c_str();
+    name.insert(std::string_view(root->name.c_str()).size(), "<" + length + ">");
+    return name;
+}
+
 TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemType,
                                                    std::unique_ptr<Node> sizeExpr) {
     // THE REGISTRY TAKES OWNERSHIP. An interned TypeInfo outlives any particular
@@ -1148,8 +1158,7 @@ TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemT
     // arrives deserialized, so a hash that changed across the wire would defeat the
     // point. Same trust level it already carries for macro template bodies.
     const uint64_t exprKey = astHash(*sizeExpr);
-    std::string temp = std::string(elemType->name.c_str())
-                     + "<expr:" + std::to_string(exprKey) + ">";
+    std::string temp = bufferName(elemType, "expr:" + std::to_string(exprKey));
     ISymbol key = ISymbol::intern(temp.c_str(), temp.size());
     ISymbol mod = elemType->module;
 
@@ -1178,8 +1187,7 @@ TypeInfo::ConstPointer TypeRegistry::registerValueParamBuffer(
     // Value-param buffer: `T<N>`. Distinct interned entry per
     // (elemType, value-param index). The index lives in the dedicated
     // TypeInfo::valueParamIndex field; size 0 = unresolved.
-    std::string temp = std::string(elemType->name.c_str())
-                     + "<vp:" + std::to_string(vpIndex) + ">";
+    std::string temp = bufferName(elemType, "vp:" + std::to_string(vpIndex));
     ISymbol key = ISymbol::intern(temp.c_str(), temp.size());
     ISymbol mod = elemType->module;
 
@@ -1294,7 +1302,7 @@ TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemT
     // folded to a ZERO-LENGTH one once its element had a size.
     if (isUnsizedBuffer(elemType))
         return registerBuffer(elemType, Node::makeLiteral(ISymbol::intern(std::to_string(count).c_str()), builtins_.t_int));
-    std::string temp = std::string(elemType->name.c_str()) + "<" + std::to_string(count) + ">";
+    std::string temp = bufferName(elemType, std::to_string(count));
     ISymbol key = ISymbol::intern(temp.c_str(), temp.size());
     ISymbol mod = elemType->module;
 
