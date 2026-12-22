@@ -457,11 +457,13 @@ public:
     }
 
     /// This buffer as `p`, the buffer of the same count whose elements are this one's made
-    /// const (`T<N>` to `const T<N>`): adding const, the same bytes read-only.
+    /// const (`T<N>` to `const T<N>`), at whatever depth they lie
+    /// (`T<N><M>` to `const T<N><M>`): adding const, the same bytes read-only.
     [[nodiscard]] bool addsOnlyElementConst(ConstPointer p) const noexcept {
         if (!isBuffer() || !p || !p->isBuffer() || !base || !p->base) return false;
-        return !base->isConst() && p->base->isConst() && p->base->base == base &&
-               elementCount() == p->elementCount();
+        if (elementCount() != p->elementCount()) return false;
+        if (base->isBuffer()) return base->addsOnlyElementConst(p->base);
+        return !base->isConst() && p->base->isConst() && p->base->base == base;
     }
 
     /// Returns the element type for containers and pointers.

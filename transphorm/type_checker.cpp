@@ -5186,7 +5186,20 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         auto enumType = callables.types().get(ed.name, currentModuleName_);   // this unit's own decl
         if (!enumType || enumType->kind != TypeInfo::Kind::ENUM) {
             diag.error(Strng("Enum type not found (should have been registered during parsing): ") + ed.name.c_str(), stmt.getLocation(), "");
+            return;
         }
+        // A payload's length gets its last chance here, as a struct field's does in checkStructDecl.
+        std::vector<ISymbol> names;
+        std::vector<TypeInfo::ConstPointer> payloads;
+        bool late = false;
+        for (auto& v : ed.variants) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            late = late || (enumType->size == 0 && TypeRegistry::hasUnfoldedLength(v.payloadType));
+            resolveDeferredBufferSize(v.payloadType, noBindings, /*lastChance=*/true, v.name, stmt.getLocation());
+            names.push_back(v.name);
+            payloads.push_back(v.payloadType);
+        }
+        if (late) types.finalizeEnum(const_cast<TypeInfo*>(enumType), enumType->base, names, payloads);
     }
     else if (stmt.kind == NodeKind::BLOCK) {
         // Recursively scan block contents (for 'from' blocks containing extern declarations)
@@ -5248,8 +5261,9 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
     if (stmt.functionDecl.typeParams.empty() && stmt.functionDecl.valueParams.empty() && stmt.functionDecl.type) {
         TypeInfo::Signature folded;
         bool changed = false;
+        const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
         for (const auto& t : stmt.functionDecl.type->fields.types) {
-            folded.push_back(foldSignatureBufferSizes(t));
+            folded.push_back(foldBufferLengths(t, noBindings));
             changed = changed || folded.back() != t;
         }
         if (changed) stmt.functionDecl.type = types.registerFunctionPointer(std::move(folded));
@@ -16110,7 +16124,9 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
     }
 
     // Buffer<T,N> vs Buffer<int,N>
-    if (expected->isBuffer() && actual->isBuffer() && expected->elementCount() == actual->elementCount()) {
+    size_t stated = 0;
+    if (expected->isBuffer() && actual->isBuffer()
+        && TypeRegistry::statedLength(expected, stated) && stated == actual->elementCount()) {
         return inferSingleParam(expected->base, actual->base, bindings);
     }
 
@@ -16756,14 +16772,10 @@ bool TypeChecker::resolveDeferredBufferSize(
     const SourceLocation& loc) {
     // DRIVEN OFF THE TYPE, which is where the expression lives. Any declaration
     // form that can hold a buffer is therefore covered by one call.
-    if (!type || !type->isBuffer() || !type->bufferSizeExpr) return true;
-    auto [ok, val] = foldComptimeConstant(*type->bufferSizeExpr, bindings);
-    if (ok) {
-        // The expression stays in the registry's storage (other types may share the
-        // slot); only THIS declaration's type becomes concrete.
-        type = types.registerBuffer(type->base, static_cast<size_t>(val));
-        return true;
-    }
+    // The expression stays in the registry's storage (other types may share the slot); only
+    // THIS declaration's type becomes concrete.
+    type = foldBufferLengths(type, bindings);
+    if (!TypeRegistry::hasUnfoldedLength(type)) return true;
     if (!lastChance) return true;   // may still resolve once more bindings are known
     diag.error(Strng("Buffer size for '") + declName.c_str() +
                "' is not a compile-time constant. A buffer length must fold to a "
@@ -16773,24 +16785,14 @@ bool TypeChecker::resolveDeferredBufferSize(
     return false;
 }
 
-TypeInfo::ConstPointer TypeChecker::foldSignatureBufferSizes(TypeInfo::ConstPointer type) {
-    if (!type) return type;
-    if (type->kind == TypeInfo::Kind::CONST_) {
-        const auto base = foldSignatureBufferSizes(type->base);
-        return base == type->base ? type : types.registerConst(base);
-    }
-    if (type->kind == TypeInfo::Kind::POINTER) {
-        const auto base = foldSignatureBufferSizes(type->base);
-        return base == type->base ? type : types.registerPointer(base);
-    }
-    if (type->kind == TypeInfo::Kind::RVALUEREF) {
-        const auto base = foldSignatureBufferSizes(type->base);
-        return base == type->base ? type : types.registerRvalueRef(base);
-    }
-    if (!type->isBuffer() || !type->bufferSizeExpr) return type;
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
-    const auto [ok, val] = foldComptimeConstant(*type->bufferSizeExpr, noBindings);
-    return ok ? types.registerBuffer(foldSignatureBufferSizes(type->base), static_cast<size_t>(val)) : type;
+TypeInfo::ConstPointer TypeChecker::foldBufferLengths(
+    TypeInfo::ConstPointer type,
+    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    return types.foldBufferLengths(type, [&](const Node& e, int64_t& n) {
+        const auto [ok, val] = foldComptimeConstant(e, bindings);
+        n = val;
+        return ok;
+    });
 }
 
 CallableInfo* TypeChecker::findConvertingCtor(TypeInfo::ConstPointer targetType,

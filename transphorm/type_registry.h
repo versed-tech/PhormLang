@@ -385,6 +385,22 @@ public:
         TypeInfo::ConstPointer result,
         const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
 
+    // Whether `type` is a buffer whose length is not a number yet: an expression, or a value
+    // parameter. Its size is 0 and elementCount() reads 0.
+    static bool isUnsizedBuffer(TypeInfo::ConstPointer type);
+    // The length a buffer type states as a number, though its element may have no size yet
+    // (`T<N><3>` states 3). False when it states an expression or a value parameter.
+    static bool statedLength(TypeInfo::ConstPointer type, size_t& n);
+    // Whether any length in `type`, through its elements, const, pointers and `&&`, is an
+    // expression still to fold.
+    static bool hasUnfoldedLength(TypeInfo::ConstPointer type);
+    // `type` with each of those folded by `fold`; one it cannot evaluate stays as it is.
+    using LengthFolder = std::function<bool(const Node&, int64_t&)>;
+    TypeInfo::ConstPointer foldBufferLengths(TypeInfo::ConstPointer type, const LengthFolder& fold);
+    // The same for a member declared in module `writtenIn`, with nothing bound: a non-generic
+    // struct's field, an enum's payload.
+    TypeInfo::ConstPointer foldWrittenLengths(TypeInfo::ConstPointer type, ISymbol writtenIn);
+
     // Fold an expression-sized buffer to a concrete one under `bindings`, or null if
     // it cannot be evaluated yet. `elemType` overrides the element type (for
     // substitution, whose base may itself have changed); null keeps the original's.

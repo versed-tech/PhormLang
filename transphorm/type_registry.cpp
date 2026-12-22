@@ -288,9 +288,7 @@ int TypeRegistry::compatibilityBase(TypeInfo::ConstPointer actual, TypeInfo::Con
     // it there, as C does): a buffer of `const T` copies into one of `T`, elementwise, unless
     // T's copy constructor refuses a const source. Without it `u8<256> t = TABLE;` from a
     // `const` table, and Array<int<2>>'s `push` storing its `const T val`, would be refused.
-    if (actual->isBuffer() && expected->isBuffer() && actual->base && expected->base &&
-        actual->base->isConst() && !expected->base->isConst() &&
-        actual->base->base == expected->base && actual->elementCount() == expected->elementCount())
+    if (expected->addsOnlyElementConst(actual))
         return copyMayDropConst(expected->base) ? 1 : -1;
     if (expected->isConst() && !actual->isConst()) {
         // A pointer AUTO-DEREFFED into a const value passes its pointee, and a pointee that
@@ -428,8 +426,7 @@ int TypeRegistry::compatibilityBase(TypeInfo::ConstPointer actual, TypeInfo::Con
         // an array (`int (*)[4]` -> `const int (*)[4]`): the elements are inline, so
         // `const int<4>` and `int<4> const` are the same read-only bytes. Never removed:
         // `const int` elements reaching `int` ones fall through to the refusal below.
-        if (expected->base->isConst() && !actual->base->isConst() && expected->base->base == actual->base)
-            return 1;
+        if (actual->addsOnlyElementConst(expected)) return 1;
         // Only via a real converting constructor on the element type.
         if (hasConstructor(expected->base) && callables_
             && callables_->findConstructor(expected->base, {actual->base}))
@@ -1292,6 +1289,11 @@ TypeInfo::ConstPointer TypeRegistry::applyTypeSuffix(const TypeSuffixEntry& suff
 }
 
 TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemType, size_t count) {
+    // The count is read back as size / element size, so over an element of no size yet
+    // (`double<N + 1><3>`, `T<N><3>`) it is kept as a length to fold: dropped, the buffer
+    // folded to a ZERO-LENGTH one once its element had a size.
+    if (isUnsizedBuffer(elemType))
+        return registerBuffer(elemType, Node::makeLiteral(ISymbol::intern(std::to_string(count).c_str()), builtins_.t_int));
     std::string temp = std::string(elemType->name.c_str()) + "<" + std::to_string(count) + ">";
     ISymbol key = ISymbol::intern(temp.c_str(), temp.size());
     ISymbol mod = elemType->module;
@@ -1306,6 +1308,20 @@ TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemT
     }
     if (inserted && callables_) callables_->registerBufferIntrinsics(buf, elemType);
     return buf;
+}
+
+bool TypeRegistry::isUnsizedBuffer(TypeInfo::ConstPointer type) {
+    if (!type || !type->isBuffer()) return false;
+    const TypeInfo::ConstPointer t = type->unwrap();
+    return t->bufferSizeExpr || t->valueParamIndex >= 0;
+}
+
+bool TypeRegistry::statedLength(TypeInfo::ConstPointer type, size_t& n) {
+    if (!isUnsizedBuffer(type)) { n = type->elementCount(); return true; }
+    const Node* e = type->unwrap()->bufferSizeExpr;
+    if (!e || e->kind != NodeKind::LITERAL) return false;
+    n = std::stoull(e->literal.value.c_str(), nullptr, 0);
+    return true;
 }
 
 TypeInfo::ConstPointer TypeRegistry::rebuffer(TypeInfo::ConstPointer buf, TypeInfo::ConstPointer elem) {
@@ -1711,6 +1727,37 @@ TypeInfo::ConstPointer TypeRegistry::tryFoldBufferSize(
     return registerBuffer(elemType ? elemType : type->base, static_cast<size_t>(folded));
 }
 
+bool TypeRegistry::hasUnfoldedLength(TypeInfo::ConstPointer type) {
+    for (; type; type = type->base) {
+        if (type->kind == TypeInfo::Kind::BUFFER) {
+            if (type->bufferSizeExpr) return true;
+        } else if (type->kind != TypeInfo::Kind::CONST_ && type->kind != TypeInfo::Kind::POINTER
+                   && type->kind != TypeInfo::Kind::RVALUEREF) {
+            return false;
+        }
+    }
+    return false;
+}
+
+TypeInfo::ConstPointer TypeRegistry::foldBufferLengths(TypeInfo::ConstPointer type, const LengthFolder& fold) {
+    if (!hasUnfoldedLength(type)) return type;
+    const auto base = foldBufferLengths(type->base, fold);
+    if (type->kind == TypeInfo::Kind::CONST_) return registerConst(base);
+    if (type->kind == TypeInfo::Kind::POINTER) return registerPointer(base);
+    if (type->kind == TypeInfo::Kind::RVALUEREF) return registerRvalueRef(base);
+    int64_t n = 0;
+    if (type->bufferSizeExpr && fold(*type->bufferSizeExpr, n) && n >= 0)
+        return registerBuffer(base, static_cast<size_t>(n));
+    return rebuffer(type, base);
+}
+
+TypeInfo::ConstPointer TypeRegistry::foldWrittenLengths(TypeInfo::ConstPointer type, ISymbol writtenIn) {
+    const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+    return foldBufferLengths(type, [&](const Node& e, int64_t& n) {
+        return comptimeFolder_ && comptimeFolder_(e, noBindings, writtenIn, n);
+    });
+}
+
 void TypeRegistry::finalizeStruct(TypeInfo::ConstPointer type, TypeInfo::Fields fields) {
     auto* mut = const_cast<TypeInfo*>(type);
 
@@ -1721,13 +1768,7 @@ void TypeRegistry::finalizeStruct(TypeInfo::ConstPointer type, TypeInfo::Fields 
     // retries finalization without re-folding: deferred forever. Empty bindings are
     // the right ones here; an expression needing a type or value parameter belongs
     // to a template and folds during its specialization instead.
-    {
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
-        for (size_t i = 0; i < fields.types.size(); ++i) {
-            if (auto c = tryFoldBufferSize(fields.types[i], nullptr, noBindings, type->module))
-                fields.types[i] = c;
-        }
-    }
+    for (auto& t : fields.types) t = foldWrittenLengths(t, type->module);
 
     // Check for incomplete field types (forward-declared enums with size=0).
     // TYPE_PARAMs have size=0 but are placeholders, not incomplete types.
@@ -1866,7 +1907,11 @@ TypeInfo::ConstPointer TypeRegistry::registerEnum(
 
 void TypeRegistry::finalizeEnum(TypeInfo* mut, TypeInfo::ConstPointer tagType,
     const std::vector<ISymbol>& variantNames,
-    const std::vector<TypeInfo::ConstPointer>& payloadTypes) {
+    const std::vector<TypeInfo::ConstPointer>& writtenTypes) {
+
+    // As finalizeStruct folds its fields': a non-generic payload's length has no other chance.
+    std::vector<TypeInfo::ConstPointer> payloadTypes = writtenTypes;
+    for (auto& t : payloadTypes) t = foldWrittenLengths(t, mut->module);
 
     // Check for incomplete payload types
     bool hasIncompletePayload = false;
@@ -1902,6 +1947,9 @@ void TypeRegistry::finalizeEnum(TypeInfo* mut, TypeInfo::ConstPointer tagType,
         mut->fields.types.push_back(payloadTypes[i]);
         mut->fields.offsets.push_back(i);
     }
+
+    // These payloads supersede any still deferred, as finalizeStruct's fields do.
+    std::erase_if(deferredTypes_, [mut](const DeferredType& d) { return d.isEnum && d.type == mut; });
 
     if (hasIncompletePayload) {
         for (size_t pi = 0; pi < payloadTypes.size(); pi++) {

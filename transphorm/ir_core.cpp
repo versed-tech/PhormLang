@@ -945,9 +945,8 @@ std::optional<CompileContext::NamedConstant> CompileContext::resolveNamedConstan
 }
 
 TypeInfo::ConstPointer CompileContext::concreteBuffer(TypeInfo::ConstPointer type) {
-    if (!type || !type->isBuffer()) return nullptr;
-    const TypeInfo::ConstPointer t = type->unwrap();
-    return !t->bufferSizeExpr && t->valueParamIndex < 0 ? t : nullptr;
+    if (!type || !type->isBuffer() || TypeRegistry::isUnsizedBuffer(type)) return nullptr;
+    return type->unwrap();
 }
 
 TypeInfo::ConstPointer CompileContext::namedBufferIn(ISymbol module, ISymbol name) const {
