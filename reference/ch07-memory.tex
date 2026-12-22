@@ -1256,7 +1256,7 @@ pointer can be recognized as double-frees. When the underlying allocator
 recycles a pointer, a fresh allocation simply overwrites the stale entry.
 
 \paragraph{Reporting live allocations.}
-The tracker is queried from Phorm code via the \texttt{dump\_allocs}
+Phorm code prints the live allocations with the \texttt{dump\_allocs}
 intrinsic:
 
 \begin{lstlisting}
@@ -1269,8 +1269,8 @@ resolved to Phorm function names when possible.
 
 \begin{lstlisting}
 function main() -> int {
-    u8* p1 = alloc(size_t(100));
-    u8* p2 = alloc(size_t(200));
+    u8* p1 = alloc(100);
+    u8* p2 = alloc(200);
     dump_allocs();   // [ALLOC] live=2 allocations, 300 bytes ...
     free(p1);
     free(p2);
@@ -1278,6 +1278,52 @@ function main() -> int {
     return 0;
 }
 \end{lstlisting}
+
+\paragraph{Counting allocations.}
+Five intrinsics read the tracker's counters. They need no import, take no
+arguments and return a \texttt{u64}:
+
+\begin{lstlisting}
+u64 alloc_total_count();   // allocations made so far, freed or not
+u64 alloc_total_bytes();   // the bytes those allocations asked for
+u64 alloc_live_count();    // allocations not yet freed
+u64 alloc_live_bytes();    // the bytes they hold
+u64 alloc_peak_bytes();    // the most live bytes there have been at once
+\end{lstlisting}
+
+The two totals only grow, so their difference across a piece of code is what
+that code allocated, including what it freed again before the second reading.
+The difference in the live counters is what it kept:
+
+\begin{lstlisting}
+function build() -> void {
+    size_t[] a;
+    for 0..100 : i { push(&a, i); }
+}
+
+function main() -> int {
+    const u64 made = alloc_total_count();
+    const u64 bytes = alloc_total_bytes();
+    const u64 live = alloc_live_count();
+    build();
+    const u64 made_after = alloc_total_count();
+    const u64 bytes_after = alloc_total_bytes();
+    const u64 live_after = alloc_live_count();
+    print(`{made_after - made} allocations, {bytes_after - bytes} bytes`);
+    print(`{live_after - live} still live`);   // 0: the array was freed
+    return 0;
+}
+\end{lstlisting}
+
+A \texttt{realloc} counts as one allocation of its full new size, and the block
+it replaces as freed. The counters cover the whole process: allocations made by
+other actors and threads are included, and so are the ones that building a
+string for \texttt{print} makes, so take every reading before printing. Compare
+two readings rather than relying on one: the runtime counts blocks of its own,
+such as code pages and fiber stacks, so the live counters can be nonzero when
+\texttt{main} starts. All five return 0 when tracking is off
+(\texttt{-{}-flag track-allocs=0}). A program built ahead of time that calls any
+of them links the tracker.
 
 \paragraph{Reporting misuse.}
 Double-free and free-of-unallocated errors are reported by throwing a
