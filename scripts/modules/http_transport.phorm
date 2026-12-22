@@ -135,10 +135,14 @@ export function transport_rx(Transport* t, int timeout_ms) -> RxOutcome {
     // A cancel that arrived between reads, when there was nothing in flight to end.
     if (t.cancel !=@ null && io_cancel_requested(t.cancel)) { return RxOutcome::closed(); }
     if (t.use_tls) {
-        TlsRead r = tls_read_tmo(&t.tls_conn, timeout_ms);
-        if (r.tag == TlsRead::bytes) { return RxOutcome::bytes(r.bytes); }
-        if (r.tag == TlsRead::timeout) { return RxOutcome::timeout(); }
-        return RxOutcome::closed();
+        // Read into a buffer of its own, as the plain branch does. A TLS record holds up to
+        // 16 KB; data already decrypted and not taken stays in the session, so the next read
+        // returns it without waiting on the socket.
+        u8<4096> tbuf;
+        const SocketRW rw = tls_read_into(&t.tls_conn, begin(tbuf), 4096, timeout_ms);
+        if (rw.tag == SocketRW::timeout) { return RxOutcome::timeout(); }
+        if (rw.tag != SocketRW::bytes || rw.bytes <= 0) { return RxOutcome::closed(); }
+        return RxOutcome::bytes(string(begin(tbuf), size_t(rw.bytes)));
     }
     u8<4096> buf;
     SocketRW rw = timeout_ms > 0

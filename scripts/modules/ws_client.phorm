@@ -339,7 +339,7 @@ export function ws_client_connect(WsClient* c, const string host, int port, cons
     // Feed any trailing bytes (frames the server piggy-backed onto the
     // 101) into the parser so the first recv sees them.
     if (len(trailing) > 0) {
-        append(&c.parser.buf, trailing);
+        ws_parser_feed(&c.parser, data(trailing), len(trailing));
     }
 
     // Arm keepalive, on either transport (a TLS read takes a deadline too).
@@ -611,7 +611,7 @@ function _ws_client_recv(WsClient* c, int timeout_ms, bool* timed_out) -> WsEven
             return WsEvent::Disconnected();
         }
         ws_keepalive_on_rx(&c.ka);
-        append(&c.parser.buf, rx.bytes);
+        ws_parser_feed(&c.parser, data(rx.bytes), len(rx.bytes));
     }
 }
 

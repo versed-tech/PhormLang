@@ -676,8 +676,131 @@ function run_ws_server_scenarios() -> bool {
     return ok;
 }
 
+// Two masked text frames in one buffer: the first valid, the second a lone
+// continuation byte. The parser consumes by position, so the second frame's
+// payload is still validated at its own offset: Violation 1007. A partial
+// third header trails the pair: its spare bytes put the second frame's
+// validation window at exactly zero for a parser that measures availability
+// from the wrong offset, so the bad frame would be returned unvalidated.
+function run_batched_utf8_scenario() -> bool {
+    WsParser p = WsParser();
+    u8[] good;
+    push(good, u8('o'));
+    push(good, u8('k'));
+    u8[] bad;
+    push(bad, u8(0xC3));
+    push(bad, u8(0x28));
+    u8[] tail_src;
+    push(tail_src, u8('z'));
+    const u8[] f1 = ws_build_frame(0x1, good, 0x12345678);
+    const u8[] f2 = ws_build_frame(0x1, bad, 0x12345678);
+    const u8[] f3 = ws_build_frame(0x1, tail_src, 0x12345678);
+    append(p.buf, begin(f1), len(f1));
+    append(p.buf, begin(f2), len(f2));
+    append(p.buf, begin(f3), 6);
+    const ParseResult a = ws_try_parse_frame(&p);
+    if (a.tag != ParseResult::Frame) {
+        print("batched utf8: the first frame did not parse");
+        return false;
+    }
+    const ParseResult b = ws_try_parse_frame(&p);
+    if (b.tag != ParseResult::Violation || b.Violation.code != 1007) {
+        print("batched utf8: the bad second frame was not refused with 1007");
+        return false;
+    }
+    return true;
+}
+
+// The feed bound: 2000 masked frames (text and binary alternating, so a UTF-8
+// sequence straddles chunk boundaries) handed over in 64-byte chunks that never
+// end on a frame boundary. Everything available is parsed after each chunk;
+// every payload must come out right and in order, and the buffer must stay
+// within one chunk plus one frame. A feed that only appends lets the consumed
+// bytes pile up, so the bound fails.
+function run_feed_bound_scenario() -> bool {
+    WsParser p = WsParser();
+    string stream;
+    Array<size_t> ends;
+    for 0..2000 : i {
+        u8[] payload;
+        u8 opcode;
+        if ((i & 1) == 0) {
+            opcode = 0x1;
+            for 0..18 : j { push(payload, u8(0xC3)); push(payload, u8(0xA9)); }
+            push(payload, u8('z'));
+        } else {
+            opcode = 0x2;
+            for 0..41 : j { push(payload, u8((i + j) & 0xFF)); }
+        }
+        const u8[] f = ws_build_frame(opcode, payload, 0x12345678);
+        append(stream, begin(f), len(f));
+        push(ends, len(stream));
+    }
+    const size_t total = len(stream);
+    const size_t CHUNK = 64;
+    const size_t BOUND = CHUNK + 47;
+    size_t cursor = 0;
+    size_t k = 0;
+    while (cursor < total) {
+        size_t cut = cursor + CHUNK;
+        if (cut > total) { cut = total; }
+        if (cut < total) {
+            // Step off a frame boundary: a chunk ending exactly on one would
+            // hide the partial-frame case the bound is about.
+            for 0..len(ends) : bi { if (ends[bi] == cut) { cut -= 1; } }
+        }
+        ws_parser_feed(&p, u8*(data(stream)) +@ cursor, cut - cursor);
+        bool more = true;
+        while (more) {
+            const ParseResult r = ws_try_parse_frame(&p);
+            if (r.tag == ParseResult::Frame) {
+                if (!check_frame_payload(r.Frame.payload, r.Frame.opcode, k)) {
+                    print(`feed bound: frame {k} came out wrong at chunk ending {cut}`);
+                    return false;
+                }
+                ++k;
+            } else if (r.tag == ParseResult::Need) {
+                more = false;
+            } else {
+                print(`feed bound: the parser refused a good frame at chunk ending {cut}`);
+                return false;
+            }
+        }
+        if (len(p.buf) > BOUND) {
+            print(`feed bound: the buffer holds {len(p.buf)} B after the chunk ending {cut} (bound {BOUND})`);
+            return false;
+        }
+        cursor = cut;
+    }
+    if (k != 2000) {
+        print(`feed bound: only {k} of 2000 frames came out`);
+        return false;
+    }
+    if (len(p.buf) != 0) {
+        print(`feed bound: {len(p.buf)} B left after the last frame`);
+        return false;
+    }
+    return true;
+}
+
+// The expected payload of frame k, checked against what the parser produced.
+function check_frame_payload(const u8[] got, u8 opcode, size_t k) -> bool {
+    if ((k & 1) == 0) {
+        if (opcode != 0x1 || len(got) != 37) { return false; }
+        for 0..18 : j {
+            if (got[2 * j] != u8(0xC3) || got[2 * j + 1] != u8(0xA9)) { return false; }
+        }
+        return got[36] == u8('z');
+    }
+    if (opcode != 0x2 || len(got) != 41) { return false; }
+    for 0..41 : j { if (got[j] != u8((k + j) & 0xFF)) { return false; } }
+    return true;
+}
+
 function main() -> int {
     if (!run_accept_key_scenario())   { return 1; }
+    if (!run_batched_utf8_scenario()) { return 1; }
+    if (!run_feed_bound_scenario())   { return 1; }
     if (!run_ws_server_scenarios())   { return 1; }
 
     print("ws driver: all scenarios passed");
