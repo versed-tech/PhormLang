@@ -1454,6 +1454,126 @@ export function vtrsv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, 
     return strsv(layout, uplo, trans, diag, n, a, lda, x, incx);
 }
 
+// x -= c0 t0 + c1 t1 + c2 t2 + c3 t3, W entries. Everything is read before x is written, so no overlap
+// check guards the loop.
+#inline function<T, size_t W> llt_update(T* x, const T* c0, const T t0, const T* c1, const T t1, const T* c2,
+                                         const T t2, const T* c3, const T t3) -> void {
+    T<W> a = noinit;
+    T<W> p0 = noinit;
+    T<W> p1 = noinit;
+    T<W> p2 = noinit;
+    T<W> p3 = noinit;
+    for 0..W : c {
+        a[c] = x[c];
+        p0[c] = c0[c];
+        p1[c] = c1[c];
+        p2[c] = c2[c];
+        p3[c] = c3[c];
+    }
+    for 0..W : c { x[c] = a[c] - (((t0 * p0[c] + t1 * p1[c]) + t2 * p2[c]) + t3 * p3[c]); }
+}
+#inline function<T> llt_sum(const T<4> a) -> T { return (a[0] + a[2]) + (a[1] + a[3]); }
+
+// x = (L L^T)^-1 x, L's rows contiguous (a row-major Lower or a column-major Upper factor): ?potrs with
+// one right-hand side, both solves in one pass over four rows at a time. Each 4 x 4 diagonal block's
+// inverse is computed once and multiplies x in both directions, where substitution is a chain of
+// dependent multiplies and subtractions: at n = 24, 104 ns against 151 for two ?trsv, 142 for this
+// function with substitution, and 140 for mju_cholSolve (Zen 5, 2026-12-21). The inner lengths are
+// multiples of four, so they run in whole groups. False, x untouched, past LLT_SOLVE_MAX rows (the
+// inverses are on the stack).
+const i64 LLT_SOLVE_MAX = 128;
+export function<T> llt_solve(i64 n, const T* l, i64 lda, T* x) -> bool {
+    if (n > LLT_SOLVE_MAX) { return false; }
+    T<LLT_SOLVE_MAX> v = noinit;           // the diagonal's reciprocals
+    T<LLT_SOLVE_MAX / 4 * 6> w = noinit;   // the inverses below it, a block's as w10 w20 w21 w30 w31 w32
+    const i64 n4 = n & ~i64(3);
+    for (i64 i = 0; i < n4; i += 4) {
+        const T* r0 = l +@ i * lda;
+        const T* r1 = r0 +@ lda;
+        const T* r2 = r1 +@ lda;
+        const T* r3 = r2 +@ lda;
+        const T v0 = T(1) / r0[i];
+        const T v1 = T(1) / r1[i + 1];
+        const T v2 = T(1) / r2[i + 2];
+        const T v3 = T(1) / r3[i + 3];
+        const T w10 = -(v1 * (r1[i] * v0));
+        const T w21 = -(v2 * (r2[i + 1] * v1));
+        const T w32 = -(v3 * (r3[i + 2] * v2));
+        const T w20 = -(v2 * (r2[i] * v0 + r2[i + 1] * w10));
+        const T w31 = -(v3 * (r3[i + 1] * v1 + r3[i + 2] * w21));
+        const T w30 = -(v3 * ((r3[i] * v0 + r3[i + 1] * w10) + r3[i + 2] * w20));
+        v[i] = v0;
+        v[i + 1] = v1;
+        v[i + 2] = v2;
+        v[i + 3] = v3;
+        // Indexed, not through a pointer that walks w: a store through one keeps a0..a3 in memory.
+        const i64 b = i / 4 * 6;
+        w[b] = w10;
+        w[b + 1] = w20;
+        w[b + 2] = w21;
+        w[b + 3] = w30;
+        w[b + 4] = w31;
+        w[b + 5] = w32;
+        T<4> a0;
+        T<4> a1;
+        T<4> a2;
+        T<4> a3;
+        for (i64 k = 0; k < i; k += 4) {
+            for 0..i64(4) : c { a0[c] += r0[k + c] * x[k + c]; }
+            for 0..i64(4) : c { a1[c] += r1[k + c] * x[k + c]; }
+            for 0..i64(4) : c { a2[c] += r2[k + c] * x[k + c]; }
+            for 0..i64(4) : c { a3[c] += r3[k + c] * x[k + c]; }
+        }
+        const T s0 = x[i] - llt_sum<T>(a0);
+        const T s1 = x[i + 1] - llt_sum<T>(a1);
+        const T s2 = x[i + 2] - llt_sum<T>(a2);
+        const T s3 = x[i + 3] - llt_sum<T>(a3);
+        x[i] = s0 * v0;
+        x[i + 1] = s0 * w10 + s1 * v1;
+        x[i + 2] = (s0 * w20 + s1 * w21) + s2 * v2;
+        x[i + 3] = (s0 * w30 + s1 * w31) + (s2 * w32 + s3 * v3);
+    }
+    for n4..n : i {
+        const T* r = l +@ i * lda;
+        T t = x[i];
+        for 0..i : k { t -= r[k] * x[k]; }
+        v[i] = T(1) / r[i];
+        x[i] = t * v[i];
+    }
+    // Back: the rows past the last four first, so the blocks are the forward pass's.
+    for (i64 i = n - 1; i >= n4; --i) {
+        const T* r = l +@ i * lda;
+        const T t = x[i] * v[i];
+        x[i] = t;
+        for 0..i : k { x[k] -= t * r[k]; }
+    }
+    for (i64 i = n4 - 4; i >= 0; i -= 4) {
+        const T* r0 = l +@ i * lda;
+        const T* r1 = r0 +@ lda;
+        const T* r2 = r1 +@ lda;
+        const T* r3 = r2 +@ lda;
+        const i64 b = i / 4 * 6;
+        const T s0 = x[i];
+        const T s1 = x[i + 1];
+        const T s2 = x[i + 2];
+        const T s3 = x[i + 3];
+        const T x3 = s3 * v[i + 3];
+        const T x2 = s2 * v[i + 2] + s3 * w[b + 5];
+        const T x1 = (s1 * v[i + 1] + s2 * w[b + 2]) + s3 * w[b + 4];
+        const T x0 = (s0 * v[i] + s1 * w[b]) + (s2 * w[b + 1] + s3 * w[b + 3]);
+        x[i] = x0;
+        x[i + 1] = x1;
+        x[i + 2] = x2;
+        x[i + 3] = x3;
+        i64 k = 0;
+        for (; k + 8 <= i; k += 8) {
+            llt_update<T, 8>(x +@ k, r0 +@ k, x0, r1 +@ k, x1, r2 +@ k, x2, r3 +@ k, x3);
+        }
+        if (k < i) { llt_update<T, 4>(x +@ k, r0 +@ k, x0, r1 +@ k, x1, r2 +@ k, x2, r3 +@ k, x3); }
+    }
+    return true;
+}
+
 // ---- Level 3: gemm ------------------------------------------------------------------------
 //
 // C = alpha op(A) op(B) + beta C, CBLAS's arguments plus a workspace (`work`, `lwork`

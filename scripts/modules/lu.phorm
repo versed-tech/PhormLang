@@ -429,7 +429,7 @@ export function sgesv(Layout layout, i64 n, i64 nrhs, float* a, i64 lda, i64* ip
 // ---- potrf, potrs, posv: symmetric positive definite (Cholesky) --------------------------
 
 // The work potrs needs: its two triangular solves' (the factorization needs none).
-// One right-hand side is two ?trsv (potrs_core), which need no work.
+// One right-hand side is llt_solve or two ?trsv (potrs_core), which need no work.
 export function<T> potrs_work_size(T z, Layout layout, i64 n, i64 nrhs) -> i64 {
     if (nrhs == 1) { return 0; }
     return vtrsm_work(z, layout, Side::Left, n, nrhs);
@@ -493,13 +493,16 @@ export function spotrf(Layout layout, Uplo uplo, i64 n, float* a, i64 lda) -> Bl
 
 // A X = B with potrf's factor, B n x nrhs overwritten by X (LAPACK's DPOTRS): Lower solves
 // L Y = B then L^T X = Y; Upper solves U^T Y = B then U X = Y. The factor's diagonal is not
-// unit, so both solves are NonUnit. One right-hand side is two ?trsv: ?trsm's blocked form is
+// unit, so both solves are NonUnit. One right-hand side is llt_solve or two ?trsv: ?trsm's blocked form is
 // all overhead there (at n = 24 it was two thirds of the robots solver's posv).
 function<T> potrs_core(Layout layout, Uplo uplo, i64 n, i64 nrhs, const T* a, i64 lda, T* b, i64 ldb, T* work,
                        i64 lwork) -> BlasResult {
     const bool upper = uplo == Uplo::Upper;
     if (nrhs == 1) {
         const i64 inc = layout == Layout::RowMajor ? ldb : 1;   // B's one column
+        // the factor's rows contiguous
+        const bool rows = upper != (layout == Layout::RowMajor);
+        if (rows && inc == 1 && llt_solve<T>(n, a, lda, b)) { return BlasResult::ok(0); }
         vtrsv(layout, uplo, upper ? Transpose::Trans : Transpose::NoTrans, UnitDiag::NonUnit, n, a, lda, b, inc)!;
         vtrsv(layout, uplo, upper ? Transpose::NoTrans : Transpose::Trans, UnitDiag::NonUnit, n, a, lda, b, inc)!;
         return BlasResult::ok(0);

@@ -332,17 +332,18 @@ function<T> potrf_case(Layout layout, i64 n, Rng* g, T z) -> int {
 }
 
 // Solves with a random SPD A, both triangles: potrs by DGET02's residual ratio, and posv the
-// same bits as potrf then potrs.
-function<T> spd_solve_case(Layout layout, i64 n, i64 nrhs, Rng* g, T z) -> int {
+// same bits as potrf then potrs. B's leading dimension is its least plus bpad: a row-major B of one column is
+// contiguous, llt_solve's case, only at 0.
+function<T> spd_solve_case(Layout layout, i64 n, i64 nrhs, i64 bpad, Rng* g, T z) -> int {
     int fails = 0;
-    const string what = `spd {layout_name(layout)} n {n} nrhs {nrhs} {prec_name(z)}`;
+    const string what = `spd {layout_name(layout)} n {n} nrhs {nrhs} pad {bpad} {prec_name(z)}`;
     const double eps = eps_of(z);
     for 0..2 : ui {
         const bool upper = ui == 1;
         const Uplo uplo = upper ? Uplo::Upper : Uplo::Lower;
         const string tri = upper ? "upper" : "lower";
         RandMat<T> am = spd_mat(layout, n, g, z);
-        RandMat<T> bm = RandMat(layout, n, nrhs, 3, g, z);
+        RandMat<T> bm = RandMat(layout, n, nrhs, bpad, g, z);
         T* f = copy_mat(layout, n, n, am.x, am.ld, am.ld);
         fails += ok(`${what} {tri}: potrf reports ok`, vpotrf(layout, uplo, n, f, am.ld).tag == BlasResult::ok);
         T* x = copy_mat(layout, n, nrhs, bm.x, bm.ld, bm.ld);
@@ -612,12 +613,19 @@ function main() -> int {
         fails += potrf_case(layout, 70, &g, 0.0);
         fails += potrf_case(layout, 5, &g, 0.0f);
         fails += potrf_case(layout, 9, &g, 0.0f);
-        fails += spd_solve_case(layout, 1, 1, &g, 0.0);
-        fails += spd_solve_case(layout, 9, 3, &g, 0.0);
-        fails += spd_solve_case(layout, 24, 1, &g, 0.0);    // one right-hand side: the ?trsv path
-        fails += spd_solve_case(layout, 24, 1, &g, 0.0f);
-        fails += spd_solve_case(layout, 150, 100, &g, 0.0);
-        fails += spd_solve_case(layout, 150, 100, &g, 0.0f);
+        fails += spd_solve_case(layout, 1, 1, 3, &g, 0.0);
+        fails += spd_solve_case(layout, 9, 3, 3, &g, 0.0);
+        // one right-hand side: two ?trsv where it is strided (row-major, padded), else llt_solve, at every
+        // remainder of its groups of four and eight and on both sides of its limit
+        fails += spd_solve_case(layout, 24, 1, 3, &g, 0.0);
+        fails += spd_solve_case(layout, 24, 1, 3, &g, 0.0f);
+        for i64(1)..18 : n {
+            fails += spd_solve_case(layout, n, 1, 0, &g, 0.0);
+            fails += spd_solve_case(layout, n, 1, 0, &g, 0.0f);
+        }
+        for i64(127)..130 : n { fails += spd_solve_case(layout, n, 1, 0, &g, 0.0); }
+        fails += spd_solve_case(layout, 150, 100, 3, &g, 0.0);
+        fails += spd_solve_case(layout, 150, 100, 3, &g, 0.0f);
     }
     fails += singular_cases(&g);
     fails += laswp_cases(&g);
