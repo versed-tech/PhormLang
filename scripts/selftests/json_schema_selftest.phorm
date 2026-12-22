@@ -31,7 +31,7 @@ function has(string[] ps, string text) -> bool {
 function show(string[] ps) -> void { for ps : p { print(`    {p}`); } }
 
 function main() -> int {
-    expect_checks(17);
+    expect_checks(19);
     int fails = 0;
 
     SchemaResult bad = schema_parse("{\"$ref\":\"#/x\"}", "s.json");
@@ -67,6 +67,12 @@ function main() -> int {
 
     string[] missing = problems_of(s, "{}");
     fails += ok("a required top-level key", has(missing, "the file: \"providers\" is required"));
+
+    SchemaResult patted = schema_parse("{\"patternProperties\":{\"^n_\":{\"type\":\"integer\"}}}", "p.json");
+    if (patted.tag != SchemaResult::ok) { print(`  {patted.error}`); return fails + 1; }
+    string[] pn = problems_of(patted.ok, "{\"n_x\":\"str\",\"n_y\":2}");
+    fails += ok("a pattern-matched key descends into its schema", has(pn, "n_x: must be a whole number"));
+    fails += eq_z("and the matching key of the right type is clean", len(pn), 1);
 
     JsonValue provs = child_schema(s, "providers");
     fails += ok("a map is recognised", is_map(provs));
