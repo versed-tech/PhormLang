@@ -125,7 +125,20 @@ function tables() -> int {
     return fails;
 }
 
+// Links nested 300 deep (2 KB of text): each level is rendered inside the one around it, so what
+// a level holds must not grow with the length of its text.
+function deep_nesting() -> int {
+    string s;
+    for 0..300 : i { s << "[a"; }
+    for 0..300 : i { s << "](x)"; }
+    const string html = markdown_to_html(s);
+    const u64 peak = alloc_peak_bytes();
+    int fails = eq_z("300 nested links render", len(html), 5108);
+    fails += ok(`... in bounded memory ({peak / 1024} KB at most)`, peak < 1536 * 1024);
+    return fails;
+}
+
 function main() -> int {
-    return headings() + leaf_blocks() + containers() + code_spans_and_emphasis() + links_and_images() +
+    return deep_nesting() + headings() + leaf_blocks() + containers() + code_spans_and_emphasis() + links_and_images() +
            text() + tables();
 }
