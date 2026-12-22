@@ -562,7 +562,7 @@ AddrWalkRun::Exit AddrWalkRun::stepAddrLink(const Definition* def, const Instruc
     }
     if (st.kind == InstrAccess::AddrStep::Kind::Indexed) {
         // Continue on the BASE and record the index, so the location stays rooted
-        // in the OBJECT: that is what lets `boundIndexedAccess` bound it and the
+        // in the OBJECT: that is what lets `boundInObject` bound it and the
         // same-base range rule separate `it.indices[d]` from `it.node`. The offset
         // is unknown within the object, so `imprecise`.
         //

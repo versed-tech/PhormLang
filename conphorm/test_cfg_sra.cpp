@@ -333,6 +333,54 @@ TEST_CASE("SRA: a buffer whose address reaches a phi promotes", "[cfg][sra][exec
     CHECK(countOf(fn, "movss [") == 0);   // no lane stored back
 }
 
+// A pointer walking one local buffer stays inside that buffer, as an index into it does, so the
+// other locals still promote. Its address is a phi of the buffer's own (`q = phi(lea [w], q +
+// 48)`): known to be `w`, with no known offset and no index. Given no extent for want of an
+// index, its stores "may alias" every other local, and the four sums of each block stayed in
+// memory (robots' Cholesky solve kernel at n = 64: 756 ns against 366 with `w[j]`).
+TEST_CASE("SRA: a pointer walking one buffer leaves the other locals promoted", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA runs at -O2
+    const std::string src = R"(
+        #noinline function walked(const double* a, double* x, i64 n) -> double {
+            double<64> w = noinit;
+            double* q = &w[0];
+            for (i64 i = 0; i < n; i += 4) {
+                q[0] = a[i] * 2.0;
+                q[1] = a[i + 1] * 3.0;
+                q =@ q +@ 2;
+                double<4> s;
+                for (i64 k = 0; k < i; k += 4) {
+                    for 0..4 : c { s[c] += a[k + i64(c)] * x[k + i64(c)]; }
+                }
+                x[i] += (s[0] + s[2]) + (s[1] + s[3]);
+            }
+            double t = 0.0;
+            for (i64 i = n - 4; i >= 0; i -= 4) {
+                q =@ q -@ 2;
+                t = t * 0.5 + q[0] + q[1] * x[i];
+            }
+            return t;
+        }
+        function main() -> int {
+            double<16> a;
+            double<16> x;
+            for 0..16 : i { a[i] = double(i + 1); x[i] = 1.0; }
+            // x[4] = 1 + 1 + 2 + 3 + 4 = 11; x[8] = 1 + 1 + 2 + 3 + 4 + 5 * 11 + 6 + 7 + 8 = 87;
+            // x[12] = 87 + 9 * 87 + 10 + 11 + 12 = 903; then t over i = 12, 8, 4, 0
+            const double t = walked(&a[0], &x[0], 16);
+            if (x[4] != 11.0 || x[8] != 87.0 || x[12] != 903.0) { return 1; }
+            const double t12 = 26.0 + 42.0 * 903.0;
+            const double t8 = t12 * 0.5 + 18.0 + 30.0 * 87.0;
+            const double t4 = t8 * 0.5 + 10.0 + 18.0 * 11.0;
+            return t == t4 * 0.5 + 2.0 + 6.0 * 1.0 ? 0 : 2;
+        }
+    )";
+    const std::string fn = functionAsm(asmOfZeroExit(src), "walked@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "movupd [") == 0);   // no sum stored back
+}
+
 // A buffer the loop vectorizer widened is written as whole vectors and read back one lane at a
 // time by the in-order sum after the loop. 128 lanes are past the early full unroll, so the k
 // loop reaches SRA as vector stores, not the scalars dot64f's does; an element load inside a

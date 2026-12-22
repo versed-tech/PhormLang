@@ -218,7 +218,7 @@ MemorySSAAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     static std::atomic<uint32_t> s_runSeq{0};
     const uint32_t runId = ++s_runSeq;
 
-    // THE OBJECT LAYOUT, BEFORE ANYTHING ASKS FOR IT. `boundIndexedAccess` needs it
+    // THE OBJECT LAYOUT, BEFORE ANYTHING ASKS FOR IT. `boundInObject` needs it
     // to bound an indexed access to the sub-object it indexes, and it is consumed
     // HERE -- during the SSA pipeline -- before drop elaboration, which runs later
     // and publishes it too. Idempotent, so drop elaboration's own call
@@ -1190,7 +1190,7 @@ void verifyMemorySSAAgainstRebuild(CFG& cfg, AnalysisManager& am, const MemorySS
 // holds the MemoryPhis currently on the recursion stack so a loop back-edge
 // that walks back to a phi is recognised and treated as a no-new-clobber self
 // reference (the optimistic loop assumption).
-// BOUND AN INDEXED ACCESS FROM THE OBJECT'S PUBLISHED LAYOUT -- gcc's `max_size`.
+// BOUND AN ACCESS OF UNKNOWN OFFSET BY THE OBJECT'S PUBLISHED LAYOUT -- gcc's `max_size`.
 //
 // An indexed access carries no extent of its own, so `alias()` has to treat it as
 // able to touch any offset of its base and every fixed field of the same object
@@ -1220,16 +1220,11 @@ static void collectBufferFields(TypeInfo::ConstPointer t, int64_t base,
     }
 }
 
-static void boundIndexedAccess(MemoryLocation& loc, const Function* fn) {
+static void boundInObject(MemoryLocation& loc, const Function* fn) {
     // EVERY DECLINE IS TRACED. This runs on every access and answers silently
     // otherwise, so a bound that never fires is indistinguishable from one that
     // fires and does not help -- and those want opposite next moves.
     if (!fn || loc.maxSize != 0) return;          // already exact, or nothing to add
-    if (loc.index == NO_REG) {
-        CFG_DEBUG_PRINT("MSSA-extent", "  no bound for %s: not an indexed access\n",
-                        describeMemoryLocation(loc).c_str());
-        return;
-    }
     if (loc.wildcard || loc.frameSlot < 0) {
         CFG_DEBUG_PRINT("MSSA-extent", "  no bound for %s: %s\n",
                         describeMemoryLocation(loc).c_str(),
@@ -1248,6 +1243,16 @@ static void boundIndexedAccess(MemoryLocation& loc, const Function* fn) {
                         "  no bound for %s: no layout published for its slot"
                         " (%zu slots known)\n",
                         describeMemoryLocation(loc).c_str(), fn->slotLayout.size());
+        return;
+    }
+    // Imprecise with no index: the walk reached this object by a path whose offset it could not
+    // keep (a pointer stepping through the buffer, `q = phi(lea [w], q + 48)`; two indexes; a
+    // masked access). `offset` is then not the access's, but the object is still its object: an
+    // address derived from a local reaches no other local, so the whole object bounds it.
+    if (loc.index == NO_REG) {
+        loc.objectSize = static_cast<uint32_t>(t->size);
+        CFG_DEBUG_PRINT("MSSA-extent", "  object bound for %s: no index\n",
+                        describeMemoryLocation(loc).c_str());
         return;
     }
     if (loc.offset < 0 || static_cast<uint64_t>(loc.offset) >= t->size) {
@@ -1336,18 +1341,18 @@ static void finalizeLoc(MemoryLocation& loc, int64_t byteCount, const Function* 
     // location can carry `index` while `imprecise` is false. Deriving `maxSize` from `size` for those would assert the
     // access touches exactly `size` bytes at `offset` when the index moves it
     // elsewhere -- an UNSOUND extent handed to `alias()`, not merely a missing one.
-    // Only `boundIndexedAccess` may give an indexed location an extent, and only
+    // Only `boundInObject` may give an indexed location an extent, and only
     // from the sub-object it indexes.
     loc.maxSize = (loc.imprecise || loc.index != NO_REG) ? 0 : loc.size;
     // TRACE EVERY FINALISATION, not just the ones that reach a decline inside
-    // `boundIndexedAccess`. Its first guard returns SILENTLY, so without this there
+    // `boundInObject`. Its first guard returns SILENTLY, so without this there
     // is no way to distinguish "called and skipped" from "never called" -- and those
     // want opposite fixes. Counting calls here is what tells them apart.
     CFG_DEBUG_PRINT("MSSA-extent", "finalize %s: size=%u maxSize=%u imprecise=%d index=%s\n",
                     describeMemoryLocation(loc).c_str(), (unsigned)loc.size,
                     loc.maxSize, loc.imprecise ? 1 : 0,
                     loc.index == NO_REG ? "no" : "yes");
-    boundIndexedAccess(loc, fn);
+    boundInObject(loc, fn);
 }
 
 // Declared in memory_ssa.h -- see there for why resolving and bounding are one step.

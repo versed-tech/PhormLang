@@ -135,7 +135,7 @@ struct MemoryLocation {
     MemAccessClass accessClass = MemAccessClass::Unknown;
     // A load of memory nothing writes (readsConstMemory): it aliases no store.
     bool readOnly = false;
-    // THE BYTES OF ITS STACK OBJECT an indexed access with no `maxSize` can touch:
+    // THE BYTES OF ITS STACK OBJECT an access with no `maxSize` (indexed, or by a walking pointer) can touch:
     // `objectSize` bytes from `spanStart` bytes past its slot's start (where `offset` counts
     // from), under the in-bounds indexing gcc's `max_size` assumes. The whole object
     // (`spanStart` 0) separates the access from every other object; an access marked
