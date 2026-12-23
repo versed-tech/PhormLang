@@ -9134,14 +9134,15 @@ function _onepass_into_scratch(OnePassDfa* op, char* d0, size_t n0, size_t at, B
 }
 
 // The groups of the leftmost-first match [ms, me) into `out` (its first `num_groups`
-// groups), cheapest first: a one-pass table (`op`, when supported) -- kept only if it ends
-// at me, since one built without the edge anchors (Re._onepass_span) can stop early on a
-// lazy quantifier --, then the backtracker when the span fits its visited set, else the
-// Pike VM anchored at ms. Those two must end where the DFAs said; a disagreement is a bug,
-// and panics.
+// groups), cheapest first: none wanted, the span itself; then a one-pass table (`op`, when
+// supported) -- kept only if it ends at me, since one built without the edge anchors
+// (Re._onepass_span) can stop early on a lazy quantifier --, then the backtracker when the
+// span fits its visited set, else the Pike VM anchored at ms. Those two must end where the
+// DFAs said; a disagreement is a bug, and panics.
 function _captures_of_span(Nfa* nfa, OnePassDfa* op, char* d0, size_t n0, size_t ms, size_t me,
                            int num_groups, BtScratch* bt, PikeState* st, bool* st_ready,
                            CaptureSet* out) -> void {
+    if (num_groups == 0) { _cs_bounds(out, ms, me); return; }
     if (op.supported && _onepass_into_scratch(op, d0, n0, ms, bt) && bt.op_slots[1] == me) {
         _cs_slots_row(&bt.op_slots, num_groups, n0, out);
         return;
@@ -10164,50 +10165,33 @@ function _ascii_letter_upper_or_self(u8 b) -> u8 {
 // false positive rate drops to `p(first) * p(last)` -- for `http`
 // on prose : 5% * 1.5% (`p`) = 0.075%.
 //
-// Called from `_scan_prefilter` for needles of length 4..16.
-// A hit has the whole needle: `head` bytes before needle[0], `tail` after (memmem_whole_at).
-function _scan_for_literal_mula(u8* input, size_t n, size_t start,
-                                  u8* needle, size_t needle_len,
-                                  u8* first_ptr, u8* last_ptr,
-                                  size_t head, size_t tail) -> size_t {
-    if (start >= n) return n;
-    size_t avail = n - start;
-    if (avail < needle_len) return n;
-    if (needle_len < 2 || needle_len > 16) {
-        return n;
+// The scan steps 32 positions at a time, for needles of 2..16 bytes. A hit has the whole needle:
+// `head` bytes before needle[0], `tail` after (memmem_whole_at).
+function _scan_for_literal_mula(u8* input, size_t n, size_t start, u8* needle,
+                                size_t needle_len, size_t head, size_t tail) -> size_t {
+    if (start >= n) { return n; }
+    const size_t avail = n - start;
+    if (avail < needle_len) { return n; }
+    const size_t last_off = needle_len - 1;
+    if (avail < 32 + last_off) {   // no room for one step
+        const size_t off = memmem_sse(input +@ start, avail, needle, needle_len, head, tail);
+        return off < avail ? start + off : n;
     }
-    u8 first_byte = needle[0];
-    u8 last_byte  = needle[needle_len - 1];
-
-    size_t last_off = needle_len - 1;
+    const u8 first_byte = needle[0];
+    const u8 last_byte = needle[last_off];
+    const size_t last_step = n - last_off - 32;
     size_t i = start;
-    // Chunk kernel needs (i + 16 + last_off) <= n.
-    while (i + 16 + last_off <= n) {
-        // Bit k set iff the needle's first and last bytes both match at i + k. Both
-        // are read at every k, for the reason simd_scan's memmem_avx gives.
-        size_t mask = 0;
-        for 0..16 : k {
-            u8 a = input[i + k];
-            u8 b = input[i + k + last_off];
-            if (a == first_byte && b == last_byte) { mask |= size_t(1) << k; }
-        }
+    while (true) {
+        size_t mask = _batch_mask_first_last(input, i, needle_len, first_byte, last_byte);
         while (mask != 0) {
-            int bit = int(ctz(mask));
-            mask &= (mask - 1);
-            size_t cand = i + bit;
+            const size_t cand = i + ctz(mask);
             if (memmem_whole_at(input +@ cand, needle, needle_len, head, tail)) { return cand; }
+            mask &= mask - 1;
         }
-        i += 16;
+        if (i >= last_step) { return n; }
+        // The last step ends at the last position, over some the one before it found nothing at.
+        i = i + 32 < last_step ? i + 32 : last_step;
     }
-    // Scalar tail : remaining <= 16 + last_off bytes.
-    while (i + needle_len <= n) {
-        if (input[i] == first_byte && input[i + last_off] == last_byte &&
-            memmem_whole_at(input +@ i, needle, needle_len, head, tail)) {
-            return i;
-        }
-        ++i;
-    }
-    return n;
 }
 
 // Prefilter scan with the needle ALREADY derived. Hot per-candidate collectors
@@ -10230,7 +10214,7 @@ function _scan_prefilter_needle(char* needle, size_t needle_len, bool ci, u8 anc
     if (ci) {
         return _scan_for_literal_ci(data_, n, pos, needle, needle_len);
     }
-    // 4..16 bytes: the windowed SSE / AVX scan with the broadcasts; otherwise the kernel
+    // 4..16 bytes: the windowed scan with the broadcasts; otherwise the kernel
     // dispatcher -- both on the rare pair, which the Nfa computed once (not per call).
     bool windowed = needle_len >= 4 && needle_len <= 16;
     return _memmem_by_pair(data_, n, pos, needle, needle_len, rare1, rare2,
@@ -10241,44 +10225,23 @@ function _scan_prefilter_needle(char* needle, size_t needle_len, bool ci, u8 anc
 // position, or n. `first_bcast` / `last_bcast` broadcast needle[0] and needle[m - 1]. A hit
 // has the whole needle, `head` bytes before needle[0] and `tail` after (memmem_whole_at);
 // the caller leaves `tail` bytes past data[n) readable.
+//
+// A near hit is the plain loop's, which starts at once; past NEAR_BYTES the unrolled kernel
+// (memmem_avx), which saves registers and sets up its tiers first, is worth its start. With the
+// loop at 16 bytes a step and 512 here, matches 818 bytes apart (a word on every few lines of a
+// log) ran through the window each time for nothing.
+const size_t NEAR_BYTES = 2048;
 function _scan_mula_window(u8* data_, size_t n, size_t pos, u8* needle, size_t needle_len,
                            u8* first_bcast, u8* last_bcast, size_t head, size_t tail) -> size_t {
-    {
-        // Adaptive scan-distance dispatch. The 16-byte-SSE Muła has low
-        // per-call overhead but half the throughput ; the 32-byte-AVX2
-        // memmem has ~3x throughput but a heavy per-call setup
-        // (SSE<->AVX transition) that swamps SHORT scans. Dense-hit inputs
-        // (e.g. URLs in logs : ~150 B apart) call the prefilter thousands of
-        // times with short scans -> the SSE kernel wins ; sparse-hit inputs
-        // (e.g. URLs in prose : ~100 KB apart) call it a handful of times
-        // with long scans -> AVX2 wins. So scan a WINDOW with SSE first, and
-        // only escalate to AVX2 for the far remainder if the hit isn't near.
-        size_t avail = n - pos;
-        // WINDOW must exceed the dense-hit gap (URLs in logs are ~150 B
-        // apart) so dense scans stay on the low-per-call-overhead SSE path,
-        // but be SMALL so a sparse/no-hit scan wastes little slow-SSE work
-        // before escalating to AVX2 (a 4KB window made a 0-hit 50KB scan
-        // fixed-overhead-bound : 60 ns/KB vs 30 ns/KB at 1MB).
-        size_t WINDOW = 512;
-        size_t win_end = (avail <= WINDOW) ? n : (pos + WINDOW);
-        size_t hit = _scan_for_literal_mula(data_, win_end, pos,
-                                            needle, needle_len,
-                                            first_bcast, last_bcast, head, tail);
-        if (hit < win_end) { return hit; }
-        if (win_end >= n) { return n; }
-        // Not near : AVX2 memmem over the remainder. Overlap the escalation
-        // start by needle_len-1 so a match straddling the window boundary
-        // (which the SSE window couldn't complete) is still found.
-        size_t esc = win_end - (needle_len - 1);
-        size_t rem = n - esc;
-        // Call the leaf AVX kernel DIRECTLY with the nfa's prebuilt 32-byte
-        // broadcast vectors -- no per-call re-broadcast, no dispatcher stack
-        // build. This is the capsapi hot path (sparse-hit long remainder).
-        size_t off = memmem_avx(data_ +@ esc, rem, needle, needle_len,
-                                      first_bcast, last_bcast, head, tail);
-        if (off >= rem) { return n; }
-        return esc + off;
-    }
+    const size_t near_end = n - pos <= NEAR_BYTES ? n : pos + NEAR_BYTES;
+    const size_t hit = _scan_for_literal_mula(data_, near_end, pos, needle, needle_len, head, tail);
+    if (hit < near_end) { return hit; }
+    if (near_end >= n) { return n; }
+    // From needle_len - 1 before the window's end: a match across it is still to be found.
+    const size_t from = near_end - (needle_len - 1);
+    const size_t rest = n - from;
+    const size_t off = memmem_avx(data_ +@ from, rest, needle, needle_len, first_bcast, last_bcast, head, tail);
+    return off < rest ? from + off : n;
 }
 
 // Thin nfa-deriving wrapper. Keeps the 1-byte fast path inline so cold/one-shot
@@ -12107,7 +12070,7 @@ export function match_bytes(char* subject, size_t n, Re r) -> bool { return _mat
 export function find_all_bytes(char* subject, size_t n, Re r) -> CaptureSet { return _find_all(subject, n, r); }
 export function count_matches_bytes(char* subject, size_t n, Re r) -> int { return _count_matches(subject, n, r); }
 
-// find_at_bytes for a pattern that opens with a literal and has no groups: the literal's
+// _find_at for a pattern that opens with a literal, no groups wanted: the literal's
 // occurrences, each tried where it stands, as a count does. A pattern whose tries keep failing
 // is left to the DFAs' one pass (*decided false): each try may read to the end of the text.
 const int PREFIX_TRIES = 8;
@@ -12152,13 +12115,26 @@ export function required_text(const Re* r) -> string_view {
 // too. True if there is a match.
 export function find_at_bytes(char* subject, size_t n, size_t from, Re r, CaptureSet* out,
                               ReCache* cache) -> bool {
+    return _find_at(&r, subject, n, from, r._nfa.num_groups, out, cache);
+}
+
+// find_at_bytes for a caller that never reads the groups: the match's bounds only -- group 0,
+// stride 2 --, so a grouped pattern costs what it does without its groups.
+export function find_span_at_bytes(char* subject, size_t n, size_t from, Re r, CaptureSet* out,
+                                   ReCache* cache) -> bool {
+    return _find_at(&r, subject, n, from, 0, out, cache);
+}
+
+// `num_groups`: the groups wanted, all of the pattern's or none.
+function _find_at(Re* r, char* subject, size_t n, size_t from, int num_groups, CaptureSet* out,
+                  ReCache* cache) -> bool {
     out.base =@ subject;
-    out.stride = 2 * (r._nfa.num_groups + 1);
+    out.stride = 2 * (num_groups + 1);
     _cs_reset(out);
     if (from > n) { return false; }
-    if (r._nfa.prefilter_enabled && r._nfa.num_groups == 0 && !r._ac_enabled && !r._text_anchored) {
+    if (r._nfa.prefilter_enabled && num_groups == 0 && !r._ac_enabled && !r._text_anchored) {
         bool decided = false;
-        const bool hit = _find_at_prefix(&r, subject, n, from, out, cache, &decided);
+        const bool hit = _find_at_prefix(r, subject, n, from, out, cache, &decided);
         if (decided) { return hit; }
     }
     // A match from `from` lies in [from, n): the pattern-level rejects over that. Each stops
@@ -12185,7 +12161,7 @@ export function find_at_bytes(char* subject, size_t n, size_t from, Re r, Captur
         if (!_onepass_into_scratch(&r._onepass_span, subject, n, 0, &cache.bt)) { return false; }
         size_t end = cache.bt.op_slots[1];
         if (r._span_end_anchor == ANCHOR_NONE_KIND || _anchor_holds(r._span_end_anchor, subject, end, n)) {
-            _cs_slots_row(&cache.bt.op_slots, r._nfa.num_groups, n, out);
+            _cs_slots_row(&cache.bt.op_slots, num_groups, n, out);
             return true;
         }
     }
@@ -12195,10 +12171,10 @@ export function find_at_bytes(char* subject, size_t n, size_t from, Re r, Captur
         size_t ms = 0;
         size_t me = 0;
         bool quit = false;
-        bool hit = _lf_find(&r, subject, n, from, &ms, &me, &quit);
+        bool hit = _lf_find(r, subject, n, from, &ms, &me, &quit);
         if (!quit) {
             if (!hit) { return false; }
-            _captures_of_span(&r._nfa, _span_onepass(&r), subject, n, ms, me, r._nfa.num_groups, &cache.bt,
+            _captures_of_span(&r._nfa, _span_onepass(r), subject, n, ms, me, num_groups, &cache.bt,
                               &cache.pike, &st_ready, out);
             cache.pike_ready = st_ready;
             return true;
@@ -12208,7 +12184,7 @@ export function find_at_bytes(char* subject, size_t n, size_t from, Re r, Captur
     if (!st_ready) { _pike_init(&cache.pike, &r._nfa); }
     cache.pike_ready = true;
     if (!_pike_run(&r._nfa, subject, n, from, &cache.pike)) { return false; }
-    _build_captures_from_state(&cache.pike, &r._nfa, n, out);
+    _build_captures_inplace(&cache.pike, num_groups, n, out);
     return true;
 }
 

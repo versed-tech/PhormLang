@@ -158,6 +158,26 @@ function main() -> int {
         fails += eq_i("memmem on generated UTF-8 text agrees with the reference", bad, 0);
     }
 
+    // --- memmem_whole_at: every length, split at every head and tail, and each byte wrong in turn ---
+    {
+        int bad = 0;
+        for 1..41 : n {
+            const string whole = filler(n, 23);
+            for 0..n : wrong {
+                string other = whole;
+                other[wrong] = 'z';
+                for 0..n : head {
+                    const size_t m = (n - head + 1) / 2;
+                    const size_t tail = n - head - m;
+                    const u8* needle = bytes_of(whole) +@ head;
+                    if (!memmem_whole_at(needle, needle, m, head, tail)) { ++bad; }
+                    if (memmem_whole_at(bytes_of(other) +@ head, needle, m, head, tail)) { ++bad; }
+                }
+            }
+        }
+        fails += eq_i("memmem_whole_at at every length and wrong byte", bad, 0);
+    }
+
     // --- memmem_pair from a later start, with the pair memmem_rare_pair picks ---
     {
         const string needle = "xyzwv";
