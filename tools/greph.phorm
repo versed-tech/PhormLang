@@ -1,0 +1,1464 @@
+// greph -- search files for a regular expression, with Phorm's own engine (the `regex` module).
+//
+// Build:  phorm -O2 --aot tools/greph.phorm -o greph.exe
+// Usage:  greph [OPTIONS] PATTERN [PATH ...]      (greph --help lists the options)
+//
+// The options and the output are ripgrep's where both have them. A directory is searched
+// recursively, skipping hidden files, binary files and what .gitignore / .ignore exclude; a
+// file named on the command line is always searched. With no path it searches standard input
+// when that is a file or a pipe, else the current directory. Exit status: 0 a line matched,
+// 1 none did, 2 an error.
+//
+// HOW IT SEARCHES. The regex runs over the whole buffer, not line by line, so a line without a
+// match costs only the scan over it; the line is found around each match. The threads take jobs from
+// one pool: a directory to list, whose entries are more jobs, or a few files to search, so searching
+// starts while the tree is still being listed. A large file is read in parts, by the threads with
+// nothing else to do. Output is in path order whatever the thread count.
+import args;
+import array;
+import algorithm;
+import atomic;
+import fs;
+import memory;
+import optional;
+import regex;
+import result;
+import simd_scan;
+import stable_array;
+import string;
+import thread;
+
+// ============================================================================
+// The operating system: mapped and plain reads, standard output, terminals
+// ============================================================================
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function CreateFileA(const char* path, u32 access, u32 share, void* sa, u32 disposition,
+                                u32 flags, i64 tmpl) -> i64 as _win_open;
+    extern function GetFileSizeEx(i64 h, i64* size) -> int as _win_size;
+    extern function ReadFile(i64 h, void* buf, u32 n, u32* got, void* overlapped) -> int as _win_read;
+    extern function WriteFile(i64 h, const void* buf, u32 n, u32* put, void* overlapped) -> int as _win_write;
+    extern function CloseHandle(i64 h) -> int as _win_close;
+    extern function CreateFileMappingA(i64 h, void* sa, u32 protect, u32 hi, u32 lo,
+                                       const char* name) -> i64 as _win_mapping;
+    extern function MapViewOfFile(i64 m, u32 access, u32 hi, u32 lo, size_t n) -> u8* as _win_map;
+    extern function UnmapViewOfFile(void* p) -> int as _win_unmap;
+    extern function GetStdHandle(i32 which) -> i64 as _win_std;
+    extern function GetFileType(i64 h) -> u32 as _win_type;
+    extern function GetConsoleMode(i64 h, u32* mode) -> int as _win_console_mode;
+    extern function SetConsoleMode(i64 h, u32 mode) -> int as _win_set_console_mode;
+    extern function GetLastError() -> u32 as _win_error;
+}
+
+const i32 STD_IN = -10;
+const i32 STD_OUT = -11;
+
+// A file opened for a sequential read, or -1.
+function open_read(const string path, bool walked) -> i64 {
+    // GENERIC_READ; share read, write and delete; OPEN_EXISTING; SEQUENTIAL_SCAN
+    return _win_open(data(path), 0x80000000, 7, null, 3, 0x08000000, 0);
+}
+function handle_size(i64 h) -> i64 {
+    i64 n = 0;
+    return _win_size(h, &n) != 0 ? n : -1;
+}
+function handle_read(i64 h, u8* buf, size_t n) -> i64 {
+    u32 got = 0;
+    const u32 want = n > 0x40000000 ? u32(0x40000000) : u32(n);
+    if (_win_read(h, buf, want, &got, null) == 0) { return -1; }
+    return got;
+}
+// `n` bytes at offset `at`, fewer at the end of the file; -1 for an error.
+function handle_read_at(i64 h, u8* buf, size_t n, i64 at) -> i64 {
+    u32<8> overlapped;             // an OVERLAPPED: the offset is its fifth and sixth words
+    overlapped[4] = u32(at & 0xffffffff);
+    overlapped[5] = u32(at >> 32);
+    u32 got = 0;
+    if (_win_read(h, buf, u32(n), &got, begin(overlapped)) == 0) {
+        return _win_error() == 38 ? 0 : -1;      // ERROR_HANDLE_EOF
+    }
+    return got;
+}
+function handle_close(i64 h) -> void { _win_close(h); }
+
+function map_file(i64 h, size_t n) -> u8* {
+    const i64 m = _win_mapping(h, null, 2, 0, 0, null);   // PAGE_READONLY
+    if (m == 0) { return null; }
+    u8* p = _win_map(m, 4, 0, 0, n);                      // FILE_MAP_READ
+    _win_close(m);
+    return p;
+}
+function unmap_file(u8* p, size_t n) -> void { _win_unmap(p); }
+
+function write_out(const char* p, size_t n) -> bool {
+    const i64 h = _win_std(STD_OUT);
+    size_t at = 0;
+    while (at < n) {
+        u32 put = 0;
+        const size_t left = n - at;
+        const u32 want = left > 0x100000 ? u32(0x100000) : u32(left);
+        if (_win_write(h, p +@ at, want, &put, null) == 0) { return false; }
+        at += put;
+    }
+    return true;
+}
+function stdout_is_terminal() -> bool {
+    u32 mode = 0;
+    return _win_console_mode(_win_std(STD_OUT), &mode) != 0;
+}
+// Standard input is a file or a pipe, not a terminal or nothing.
+function stdin_has_data() -> bool {
+    const u32 kind = _win_type(_win_std(STD_IN));
+    return kind == 1 || kind == 3;
+}
+// A console reads colour codes only when asked to.
+function enable_colour() -> void {
+    const i64 h = _win_std(STD_OUT);
+    u32 mode = 0;
+    if (_win_console_mode(h, &mode) != 0) { _win_set_console_mode(h, mode | 4); }
+}
+#else
+#from "libc.so.6" {
+    extern function open(const char* path, int flags, u32 mode) -> int as _c_open;
+    extern function lseek(int fd, i64 at, int whence) -> i64 as _c_lseek;
+    extern function read(int fd, void* buf, size_t n) -> i64 as _c_read;
+    extern function write(int fd, const void* buf, size_t n) -> i64 as _c_write;
+    extern function pread(int fd, void* buf, size_t n, i64 at) -> i64 as _c_pread;
+    extern function close(int fd) -> int as _c_close;
+    extern function mmap(void* at, size_t n, int prot, int flags, int fd, i64 off) -> u8* as _c_mmap;
+    extern function munmap(void* p, size_t n) -> int as _c_munmap;
+    extern function isatty(int fd) -> int as _c_isatty;
+}
+
+// A file opened for reading, or -1. O_NONBLOCK: opening a FIFO must not wait for its writer.
+// O_NOFOLLOW for one the walk found: a symlink is not followed.
+function open_read(const string path, bool walked) -> i64 {
+    return _c_open(data(path), walked ? 0x800 | 0x20000 : 0x800, 0);
+}
+function handle_size(i64 h) -> i64 {
+    const i64 n = _c_lseek(int(h), 0, 2);
+    _c_lseek(int(h), 0, 0);
+    return n;
+}
+function handle_read(i64 h, u8* buf, size_t n) -> i64 { return _c_read(int(h), buf, n); }
+function handle_read_at(i64 h, u8* buf, size_t n, i64 at) -> i64 { return _c_pread(int(h), buf, n, at); }
+function handle_close(i64 h) -> void { _c_close(int(h)); }
+
+function map_file(i64 h, size_t n) -> u8* {
+    u8* p = _c_mmap(null, n, 1, 2, int(h), 0);   // PROT_READ, MAP_PRIVATE
+    if (bit_cast<i64>(p) == -1) { return null; }   // MAP_FAILED
+    return p;
+}
+function unmap_file(u8* p, size_t n) -> void { _c_munmap(p, n); }
+
+function write_out(const char* p, size_t n) -> bool {
+    size_t at = 0;
+    while (at < n) {
+        const i64 put = _c_write(1, p +@ at, n - at);
+        if (put <= 0) { return false; }
+        at += size_t(put);
+    }
+    return true;
+}
+function stdout_is_terminal() -> bool { return _c_isatty(1) != 0; }
+function stdin_has_data() -> bool { return _c_isatty(0) == 0; }
+function enable_colour() -> void { }
+#endif
+
+// ============================================================================
+// Options
+// ============================================================================
+
+enum Show : u8 { Lines, OnlyMatching, Count, FilesWith, FilesWithout, Quiet }
+
+// A line of an ignore file, or a -g.
+struct Rule {
+    string pattern;
+    bool negated;
+    bool dir_only;
+    bool anchored;     // matched against the path below the rule's directory, not the name
+    bool literal;      // no metacharacter
+    bool suffix;       // `*`, then none: most of what ignore files hold
+}
+
+struct Options {
+    Show show;
+    bool invert;
+    bool by_line;          // the pattern asks where the text starts or ends (\A, \z)
+    bool has_dollar;       // `$`: a buffer with CRLF line ends is then searched by line
+    bool line_numbers;
+    bool filenames;
+    bool heading;
+    bool colour;
+    bool text;             // binary files too
+    bool hidden;
+    bool no_ignore;
+    size_t max_count;      // matching lines per file
+    size_t before;
+    size_t after;
+    int threads;
+    bool list_only;        // --files
+    Rule[] globs;          // -g, relative to `here`
+    bool has_include;      // at least one glob is not a `!` one
+    string here;           // the current directory, '/'-separated, ending in '/'
+}
+
+// ============================================================================
+// Ignore rules: .gitignore, .ignore and -g
+// ============================================================================
+
+// One directory's rules, and the set of the directory above it (null: none).
+struct RuleSet {
+    size_t base_len;   // the length of the directory's absolute path, its '/' included
+    Rule[] rules;
+    const RuleSet* parent;
+}
+
+// `[...]` at pat[at]: does `c` belong? *next is the index past the `]`, or `at` when there is none.
+function class_matches(string_view pat, size_t at, char c, size_t* next) -> bool {
+    size_t i = at + 1;
+    const bool negated = i < len(pat) && (pat[i] == '!' || pat[i] == '^');
+    if (negated) { ++i; }
+    const size_t first = i;
+    bool hit = false;
+    while (i < len(pat) && (pat[i] != ']' || i == first)) {
+        if (pat[i] == '\\' && i + 1 < len(pat)) { ++i; }
+        const char lo = pat[i];
+        char hi = lo;
+        if (i + 2 < len(pat) && pat[i + 1] == '-' && pat[i + 2] != ']') {
+            hi = pat[i + 2];
+            i += 2;
+        }
+        if (c >= lo && c <= hi) { hit = true; }
+        ++i;
+    }
+    if (i >= len(pat)) { *next = at; return false; }
+    *next = i + 1;
+    return hit != negated;
+}
+
+// gitignore's globs: `*` and `?` stop at '/', `**/` is any number of directories (none
+// included), another `**` is anything.
+function glob_at(string_view pat, size_t p, string_view s, size_t i) -> bool {
+    while (p < len(pat)) {
+        const char c = pat[p];
+        if (c == '*') {
+            if (p + 1 < len(pat) && pat[p + 1] == '*') {
+                if (p + 2 < len(pat) && pat[p + 2] == '/') {
+                    if (glob_at(pat, p + 3, s, i)) { return true; }
+                    for i..len(s) : k {
+                        if (s[k] == '/' && glob_at(pat, p + 3, s, k + 1)) { return true; }
+                    }
+                    return false;
+                }
+                for i..len(s) + 1 : k {
+                    if (glob_at(pat, p + 2, s, k)) { return true; }
+                }
+                return false;
+            }
+            size_t k = i;
+            while (true) {
+                if (glob_at(pat, p + 1, s, k)) { return true; }
+                if (k >= len(s) || s[k] == '/') { return false; }
+                ++k;
+            }
+        }
+        if (i >= len(s)) { return false; }
+        if (c == '?') {
+            if (s[i] == '/') { return false; }
+            ++p;
+        } else if (c == '[') {
+            size_t next = p;
+            const bool hit = class_matches(pat, p, s[i], &next);
+            if (next == p) {            // no closing bracket: a plain `[`
+                if (s[i] != '[') { return false; }
+                ++p;
+            } else {
+                if (!hit || s[i] == '/') { return false; }
+                p = next;
+            }
+        } else {
+            if (c == '\\' && p + 1 < len(pat)) { ++p; }
+            if (pat[p] != s[i]) { return false; }
+            ++p;
+        }
+        ++i;
+    }
+    return i == len(s);
+}
+
+function has_meta(string_view p) -> bool {
+    for 0..len(p) : i {
+        if (p[i] == '*' || p[i] == '?' || p[i] == '[' || p[i] == '\\') { return true; }
+    }
+    return false;
+}
+
+// One line of an ignore file; false for a blank or a comment.
+function parse_rule(string_view line, Rule* out) -> bool {
+    size_t n = len(line);
+    while (n > 0 && (line[n - 1] == '\r' || (line[n - 1] == ' ' && !(n > 1 && line[n - 2] == '\\')))) { --n; }
+    string_view p = subview(line, 0, n);
+    if (empty(p) || p[0] == '#') { return false; }
+    out.negated = p[0] == '!';
+    if (out.negated) { p = subview(p, 1); }
+    out.dir_only = ends_with(p, "/");
+    if (out.dir_only) { p = subview(p, 0, len(p) - 1); }
+    out.anchored = find(p, '/') != NPOS;
+    if (starts_with(p, "/")) { p = subview(p, 1); }
+    if (starts_with(p, "**/") && find(subview(p, 3), '/') == NPOS) {   // `**/x` is `x`
+        p = subview(p, 3);
+        out.anchored = false;
+    }
+    if (empty(p)) { return false; }
+    out.literal = !has_meta(p);
+    out.suffix = !out.anchored && p[0] == '*' && !has_meta(subview(p, 1));
+    out.pattern = p;
+    return true;
+}
+
+function add_rules(const string path, Rule[]* rules) -> void {
+    FsResult<string> text = read_text(path);
+    if (text.tag != FsResult<string>::ok) { return; }
+    for split(text.ok, '\n') : line {
+        Rule r;
+        if (parse_rule(*line, &r)) { push(rules, move(r)); }
+    }
+}
+
+// The last rule matching decides: 1 excluded, 0 let back in by a `!` rule, -1 none matched.
+function judge(const Rule[] rules, string_view rel, string_view name, bool is_dir) -> int {
+    size_t i = len(rules);
+    while (i > 0) {
+        --i;
+        const Rule* r = &rules[i];
+        if (r.dir_only && !is_dir) { continue; }
+        const string_view subject = r.anchored ? rel : name;
+        const string_view pat = r.pattern;
+        const bool hit = r.literal ? pat == subject
+                       : r.suffix ? ends_with(subject, subview(pat, 1))
+                       : glob_at(pat, 0, subject, 0);
+        if (hit) { return r.negated ? 0 : 1; }
+    }
+    return -1;
+}
+
+// ============================================================================
+// Paths
+// ============================================================================
+
+struct Target {
+    string path;
+    bool walked;       // found by the walk: skipped quietly when binary or a link
+}
+
+// `path` absolute, '/'-separated, without `.` and `..`, ending in '/'.
+function absolute_dir(const string path) -> string {
+    const string full = is_absolute(path) ? path : join(cwd(), path);
+    string flat;
+    for 0..len(full) : i { flat << (full[i] == '\\' ? '/' : full[i]); }
+    string_view[] parts;
+    for split(flat, '/') : part {
+        if (*part == ".") { continue; }
+        if (*part == ".." && len(parts) > 1) { pop(parts); continue; }
+        if (empty(*part) && len(parts) > 0) { continue; }
+        push(parts, *part);
+    }
+    string out;
+    for parts : p { out << *p << '/'; }
+    return out;
+}
+
+// ============================================================================
+// Searching a buffer
+// ============================================================================
+
+// A line to print: [start, stop) without its '\n', and how many lines precede it.
+struct Line {
+    size_t start;
+    size_t stop;
+    size_t number;
+}
+
+// A thread's own engine: a search writes to the compiled pattern's DFA cache.
+struct Searcher {
+    regex.Re re;
+    regex.CaptureSet caps;
+    regex.ReCache cache;
+    u8* buf;           // the file being read, reused
+    size_t cap;
+    i64 file;          // a large file open for this thread, 0 for none
+}
+destructor Searcher {
+    free(this.buf);
+    if (this.file > 0) { handle_close(this.file); }
+}
+
+// The end of the line's text: before a '\r' that belongs to its line end.
+function text_end(const char* d, size_t start, size_t stop) -> size_t {
+    return stop > start && d[stop - 1] == '\r' ? stop - 1 : stop;
+}
+
+// The start of the line holding `at`, which is not before `low`.
+function line_start(const char* d, size_t at, size_t low) -> size_t {
+    while (at > low && d[at - 1] != '\n') { --at; }
+    return at;
+}
+
+function line_end(const char* d, size_t from, size_t n) -> size_t {
+    return from + memchr(d +@ from, n - from, '\n');
+}
+
+// The matching lines of d[0, n), which starts at the start of a line, at most `limit`.
+function matching_lines(Searcher* s, char* d, size_t n, bool by_line, size_t limit, Line[]* out) -> void {
+    const string_view needle = required_text(&s.re);
+    const MemmemFinder finder = MemmemFinder(data(&needle), len(needle));
+    size_t at = 0;
+    while (at < n && len(*out) < limit) {
+        Line l;
+        if (by_line || len(needle) > 0) {
+            // Only a line holding the text every match contains can match.
+            const size_t near = at + memmem_find(&finder, d +@ at, n - at);
+            if (near >= n) { return; }
+            l.start = line_start(d, near, at);
+            l.stop = line_end(d, near, n);
+            at = l.stop + 1;
+            const size_t stop = by_line ? text_end(d, l.start, l.stop) : l.stop;
+            if (match_bytes(d +@ l.start, stop - l.start, s.re)) { push(out, l); }
+            continue;
+        }
+        if (!find_at_bytes(d, n, at, s.re, &s.caps, &s.cache)) { return; }
+        const size_t from = s.caps.offsets[0];
+        const size_t to = s.caps.offsets[1];
+        if (from == n && d[n - 1] == '\n') { return; }   // empty, past the last line
+        l.start = line_start(d, from, at);
+        l.stop = line_end(d, from, n);
+        at = l.stop + 1;
+        // A match running over the line's end says nothing about the line alone. The lines
+        // before this one hold no match either way: this is the leftmost.
+        if (to <= l.stop || match_bytes(d +@ l.start, l.stop - l.start, s.re)) { push(out, l); }
+    }
+}
+
+// Every line of d[0, n) not in `hits`.
+function other_lines(char* d, size_t n, const Line[] hits, size_t limit) -> Line[] {
+    Line[] out;
+    size_t at = 0;
+    size_t h = 0;
+    while (at < n && len(out) < limit) {
+        Line l;
+        l.start = at;
+        l.stop = line_end(d, at, n);
+        at = l.stop + 1;
+        if (h < len(hits) && hits[h].start == l.start) { ++h; continue; }
+        push(out, l);
+    }
+    return out;
+}
+
+// A part of a file, cut at line ends, and what the thread that took it found.
+struct Part {
+    size_t from;
+    size_t to;
+    Line[] lines;
+    size_t newlines;
+    bool binary;       // it holds a NUL
+    string text;       // a streamed part's matching lines, which `lines` then index
+}
+
+// What a file's search found: its lines in a buffer of the file, or the parts it was streamed in.
+struct Found {
+    size_t count;
+    bool binary;
+    Line[] lines;
+    Part[] parts;
+}
+
+// One matching line is enough: the first settles the file.
+function wants_one(const Options* o) -> bool {
+    return o.show == Show::FilesWith || o.show == Show::FilesWithout || o.show == Show::Quiet;
+}
+
+function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool walked, Part* p) -> void {
+    char* at = d +@ p.from;
+    const size_t n = p.to - p.from;
+    p.binary = !o.text && memchr(at, n, 0) < n;
+    if (p.binary && walked) { return; }
+    const bool by_line = o.by_line || (o.has_dollar && memchr(at, n, '\r') < n);
+    const size_t limit = wants_one(o) ? 1 : o.max_count;
+    matching_lines(s, at, n, by_line, o.invert ? NPOS : limit, &p.lines);
+    if (o.invert) { p.lines = other_lines(at, n, p.lines, limit); }
+    size_t counted = 0;
+    for p.lines : l {
+        if (numbers) {
+            p.newlines += count_byte(at +@ counted, l.start - counted, '\n');
+            counted = l.start;
+            l.number = p.newlines;
+        }
+        l.start += p.from;
+        l.stop += p.from;
+    }
+    if (numbers) { p.newlines += count_byte(at +@ counted, n - counted, '\n'); }
+}
+
+const size_t PART_BYTES = 262144;     // a part: read once for NULs and again by the regex, so in cache
+const size_t BIG_BYTES = 1048576;     // a file searched in parts, not read whole
+
+// `work(searcher, part)` over the parts, by `threads` threads, `s` this thread's searcher.
+function each_part(const Options* o, Searcher* s, Part[]* parts, bool walked, int threads,
+                   closure(Searcher*, Part*) -> void work) -> void {
+    const size_t count = len(*parts);
+    if (count == 0) { return; }
+    Part* pp = &(*parts)[0];
+    atomic<i64> next;
+    atomic<i64>* nextp = &next;
+    const bool one = wants_one(o);
+    closure(Searcher*) -> void take = closure(Searcher* mine) -> void {
+        while (true) {
+            const i64 i = fetch_add(nextp, 1);
+            if (i >= i64(count)) { break; }
+            Part* p = pp +@ i;
+            work(mine, p);
+            // The search is settled: leave the rest.
+            if ((one && len(p.lines) > 0) || (walked && p.binary)) { store(nextp, i64(count)); }
+        }
+    };
+    const int workers = count / 4 + 1 < threads ? int(count / 4 + 1) : threads;
+    if (workers == 1) { take(s); return; }
+    parallel(workers, workers, closure(i64 w) -> void {
+        Searcher mine;
+        mine.re = s.re;
+        take(&mine);
+    });
+}
+
+// The parts' lines numbered as the file's, cut at -m. `streamed`: each part keeps its lines, which
+// index its own text; else they index the one buffer, and are joined for the context around them.
+function gather(const Options* o, Part[]&& parts, bool walked, bool streamed) -> Found {
+    Found found;
+    size_t total = 0;
+    for parts : p {
+        if (p.binary) { found.binary = true; }
+        total += len(p.lines);
+    }
+    if (found.binary && walked) { return found; }
+    found.count = total < o.max_count ? total : o.max_count;
+    if (!streamed) { reserve(found.lines, found.count); }
+    size_t newlines = 0;
+    size_t left = found.count;
+    for parts : p {
+        if (len(p.lines) > left) { resize(p.lines, left); }
+        left -= len(p.lines);
+        for p.lines : l {
+            l.number += newlines;
+            if (!streamed) { push(found.lines, *l); }
+        }
+        newlines += p.newlines;
+    }
+    if (streamed) { found.parts = move(parts); }
+    return found;
+}
+
+function shows_numbers(const Options* o) -> bool {
+    return o.line_numbers && (o.show == Show::Lines || o.show == Show::OnlyMatching);
+}
+
+// The lines to print of a buffer. A binary one the walk found holds none.
+function search_buffer(const Options* o, Searcher* s, char* d, size_t n, bool walked, int threads) -> Found {
+    const bool numbers = shows_numbers(o);
+    Part[] parts;
+    size_t from = 0;
+    while (from < n) {
+        Part p;
+        p.from = from;
+        p.to = n - from > PART_BYTES ? line_end(d, from + PART_BYTES, n) + 1 : n;
+        if (p.to > n) { p.to = n; }
+        from = p.to;
+        push(parts, move(p));
+    }
+    each_part(o, s, &parts, walked, threads, closure(Searcher* mine, Part* p) -> void {
+        search_part(o, mine, d, numbers, walked, p);
+    });
+    return gather(o, move(parts), walked, false);
+}
+
+// Reads [from, to) of the open file into the searcher's buffer from `have` on; the bytes it holds.
+function read_range(Searcher* s, i64 h, size_t from, size_t to, size_t have) -> size_t {
+    const size_t want = to - from;
+    if (s.cap < want) {
+        s.cap = 2 * want;
+        s.buf =@ realloc(s.buf, s.cap);
+    }
+    while (have < want) {
+        const i64 got = handle_read_at(h, s.buf +@ have, want - have, i64(from + have));
+        if (got <= 0) { break; }
+        have += size_t(got);
+    }
+    return have;
+}
+
+// One part of a file: the lines starting in the file's bytes [p.from, p.to), read into the
+// searcher's buffer. Its matching lines are kept in p.text, since the buffer is reused.
+function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool walked, Part* p) -> void {
+    const size_t SLACK = 4096;            // room for the last line's end
+    const size_t base = p.from > 0 ? p.from - 1 : 0;   // the byte before says whether a line starts
+    size_t to = p.to + SLACK < size ? p.to + SLACK : size;
+    size_t n = read_range(s, h, base, to, 0);
+    char* d = s.buf;
+    size_t first = 0;
+    if (p.from > 0) { first = line_end(d, 0, n) + 1; }
+    else if (n >= 3 && starts_with(string_view(d, 3), BYTE_ORDER_MARK)) { first = 3; }
+    const size_t owned = p.to - base;
+    if (first >= owned || first >= n) { p.from = 0; p.to = 0; return; }
+    size_t stop = line_end(d, owned - 1, n);
+    while (stop >= n && base + n < size) {             // a line longer than the slack
+        to = base + 2 * n < size ? base + 2 * n : size;
+        const size_t had = n;
+        n = read_range(s, h, base, to, had);
+        if (n == had) { break; }                       // the file is shorter than it was
+        d =@ s.buf;
+        stop = line_end(d, had, n);
+    }
+    p.from = first;
+    p.to = stop < n ? stop + 1 : n;
+    search_part(o, s, d, shows_numbers(o), walked, p);
+    if (o.show != Show::Lines && o.show != Show::OnlyMatching) { return; }
+    size_t bytes = 0;
+    for p.lines : l { bytes += l.stop - l.start; }
+    reserve(&p.text, bytes);
+    for p.lines : l {
+        const size_t at = len(p.text);
+        append(&p.text, d +@ l.start, l.stop - l.start);
+        l.start = at;
+        l.stop = len(p.text);
+    }
+}
+
+// The lines to print of a large file, read a part at a time: a thread's one buffer stays in its
+// cache, where a mapping would take a page fault for every 4 KB. A handle per thread, since reads
+// through one wait for each other.
+function search_stream(const Options* o, Searcher* s, const Target* t, size_t size, int threads) -> Found {
+    Part[] parts;
+    for (size_t from = 0; from < size; from += PART_BYTES) {
+        Part p;
+        p.from = from;
+        p.to = from + PART_BYTES < size ? from + PART_BYTES : size;
+        push(parts, move(p));
+    }
+    each_part(o, s, &parts, t.walked, threads, closure(Searcher* mine, Part* p) -> void {
+        if (mine.file == 0) { mine.file = open_read(t.path, t.walked); }
+        stream_part(o, mine, mine.file, size, t.walked, p);
+    });
+    if (s.file > 0) { handle_close(s.file); }
+    s.file = 0;
+    return gather(o, move(parts), t.walked, true);
+}
+
+// ============================================================================
+// Printing
+// ============================================================================
+
+// A UTF-8 file may open with one; it is not text.
+const char* BYTE_ORDER_MARK = "\xEF\xBB\xBF";
+
+const char* RESET = "\x1b[0m";
+const char* PATH_COLOUR = "\x1b[35m";
+const char* NUMBER_COLOUR = "\x1b[32m";
+const char* MATCH_COLOUR = "\x1b[1m\x1b[31m";
+
+function put_coloured(const Options* o, const char* colour, string_view text, string* out) -> void {
+    if (o.colour) { *out << colour << text << RESET; }
+    else { *out << text; }
+}
+
+// `path:12:`, or `path-12-` for a line of context, as far as the options show them.
+function put_prefix(const Options* o, const string path, size_t number, char sep, string* out) -> void {
+    if (o.filenames && !o.heading) {
+        put_coloured(o, PATH_COLOUR, path, out);
+        *out << sep;
+    }
+    if (o.line_numbers) {
+        put_coloured(o, NUMBER_COLOUR, to_string(number + 1), out);
+        *out << sep;
+    }
+}
+
+// The line's matches: each on a line of its own (-o), or the line with each coloured.
+function put_matches(const Options* o, Searcher* s, const string path, char* d, const Line* l,
+                     string* out) -> void {
+    char* text = d +@ l.start;
+    const size_t n = text_end(d, l.start, l.stop) - l.start;
+    const bool only = o.show == Show::OnlyMatching;
+    size_t at = 0;
+    size_t printed = 0;
+    while (at <= n && find_at_bytes(text, n, at, s.re, &s.caps, &s.cache)) {
+        const size_t from = s.caps.offsets[0];
+        const size_t to = s.caps.offsets[1];
+        at = to > from ? to : to + 1;
+        if (to == from) { continue; }
+        if (only) { put_prefix(o, path, l.number, ':', out); }
+        else { append(out, text +@ printed, from - printed); }
+        put_coloured(o, MATCH_COLOUR, string_view(text +@ from, to - from), out);
+        if (only) { *out << '\n'; }
+        printed = to;
+    }
+    if (!only) {
+        append(out, text +@ printed, l.stop - l.start - printed);
+        *out << '\n';
+    }
+}
+
+function put_context(const Options* o, const string path, char* d, const Line* l, string* out) -> void {
+    put_prefix(o, path, l.number, '-', out);
+    append(out, d +@ l.start, l.stop - l.start);
+    *out << '\n';
+}
+
+// The lines with `before` and `after` lines around each, `--` between groups that do not touch.
+function put_lines(const Options* o, Searcher* s, const string path, char* d, size_t n,
+                   const Line[] lines, string* out) -> void {
+    const bool context = o.before > 0 || o.after > 0;
+    const bool in_line = o.show == Show::OnlyMatching || (o.colour && !o.invert);
+    size_t next = 0;           // the first byte not printed yet
+    bool any = false;
+    for lines : const l, i {
+        if (context) {
+            Line[] lead;       // the nearest first
+            size_t start = l.start;
+            while (len(lead) < o.before && start > next) {
+                Line c;
+                c.stop = start - 1;
+                c.start = c.stop;
+                while (c.start > next && d[c.start - 1] != '\n') { --c.start; }
+                c.number = l.number - len(lead) - 1;
+                start = c.start;
+                push(lead, c);
+            }
+            if (any && start > next) { *out << "--\n"; }
+            size_t k = len(lead);
+            while (k > 0) { --k; put_context(o, path, d, &lead[k], out); }
+        }
+        if (in_line) {
+            if (o.show != Show::OnlyMatching) { put_prefix(o, path, l.number, ':', out); }
+            put_matches(o, s, path, d, l, out);
+        } else {
+            put_prefix(o, path, l.number, ':', out);
+            append(out, d +@ l.start, l.stop - l.start);
+            *out << '\n';
+        }
+        any = true;
+        next = l.stop + 1;
+        if (o.after > 0) {
+            const size_t bound = i + 1 < len(lines) ? lines[i + 1].start : n;
+            for 0..o.after : k {
+                if (next >= bound) { break; }
+                Line c;
+                c.start = next;
+                c.stop = line_end(d, next, n);
+                c.number = l.number + k + 1;
+                put_context(o, path, d, &c, out);
+                next = c.stop + 1;
+            }
+        }
+    }
+}
+
+// Searches a buffer and prints what it found; true when it counts as a match.
+function report(const Options* o, Searcher* s, const string path, char* d, size_t n, bool walked,
+                int threads, string* out) -> bool {
+    if (n >= 3 && starts_with(string_view(d, 3), BYTE_ORDER_MARK)) {
+        d +=@ 3;
+        n -= 3;
+    }
+    Found found = search_buffer(o, s, d, n, walked, threads);
+    return print_found(o, s, path, d, n, &found, walked, out);
+}
+
+// What a file's search prints, found.lines in d[0, n); true when it counts as a match.
+function print_found(const Options* o, Searcher* s, const string path, char* d, size_t n,
+                     Found* found, bool walked, string* out) -> bool {
+    if (found.binary && walked) { return false; }
+    const bool hit = found.count > 0;
+    switch (o.show) {
+        case Show::Quiet: return hit;
+        case Show::FilesWith:
+            if (hit) { put_coloured(o, PATH_COLOUR, path, out); *out << '\n'; }
+            return hit;
+        case Show::FilesWithout:
+            if (!hit) { put_coloured(o, PATH_COLOUR, path, out); *out << '\n'; }
+            return !hit;
+        case Show::Count:
+            if (hit) {
+                if (o.filenames) { put_coloured(o, PATH_COLOUR, path, out); *out << ':'; }
+                *out << found.count << '\n';
+            }
+            return hit;
+        case Show::Lines, Show::OnlyMatching:
+            if (!hit) { return false; }
+            if (found.binary) {
+                if (o.filenames) { *out << path << ": "; }
+                *out << "binary file matches\n";
+                return true;
+            }
+            if (o.heading && o.filenames) { put_coloured(o, PATH_COLOUR, path, out); *out << '\n'; }
+            size_t bytes = found.count * (len(path) + 16);
+            for found.lines : l { bytes += l.stop - l.start; }
+            for found.parts : p { bytes += len(p.text); }
+            reserve(out, len(*out) + bytes);
+            if (len(found.parts) == 0) { put_lines(o, s, path, d, n, found.lines, out); }
+            for found.parts : p { put_lines(o, s, path, data(p.text), len(p.text), p.lines, out); }
+            return true;
+    }
+}
+
+// ============================================================================
+// The threads: listing directories and searching files, both jobs of one pool
+// ============================================================================
+
+struct Dir {
+    string path;           // as printed; empty for the current directory
+    string abs;            // absolute, '/'-separated, ending in '/'
+    const RuleSet* set;    // its parent directory's rules; null: none
+    bool in_repo;          // below a directory holding .git: .gitignore applies
+}
+
+// A directory to list, or a few files to search.
+struct Job {
+    Dir dir;
+    Target[] files;        // empty: the job is `dir`
+    size_t slot;           // where its output goes
+}
+
+// A place in the output. A directory's is followed by those of what it holds, put in when it is
+// listed, so the output is in path order however the jobs finish.
+struct Slot {
+    string text;
+    bool done;
+    size_t next;           // NPOS: the last
+}
+
+struct Crew {
+    const Options* o;
+    const regex.Re* re;
+    Mutex lock;            // the jobs, the threads and the rule sets
+    CondVar changed;
+    Job[] jobs;            // the last is taken first
+    i64 open;              // jobs waiting or being done
+    int idle;
+    int started;           // threads, this one included
+    i64[] threads;       // the handles of the others
+    stable_array<RuleSet, 8> sets;
+    bool stop;             // -q found a match, or the reader went away
+    Mutex printing;        // the slots and what follows
+    Slot[] slots;
+    size_t at;             // the first slot not printed
+    string pending;
+    bool any;              // something was written: a heading is preceded by a blank line
+    atomic<i64> hits;
+    atomic<i64> errors;
+}
+
+// `text`, a file's lines, onto `out`; `after`: another file's lines came before.
+function add_group(const Options* o, bool after, const string text, string* out) -> void {
+    if (after && (o.show == Show::Lines || o.show == Show::OnlyMatching)) {
+        if (o.heading && o.filenames) { *out << '\n'; }
+        else if (o.before > 0 || o.after > 0) { *out << "--\n"; }
+    }
+    append(out, text);
+}
+
+function flush(Crew* c) -> void {
+    if (len(c.pending) == 0) { return; }
+    if (!write_out(data(c.pending), len(c.pending))) { stop(c); }
+    clear(&c.pending);
+}
+
+function stop(Crew* c) -> void {
+    LockGuard g = &c.lock;
+    c.stop = true;
+    notify_all(&c.changed);
+}
+
+// The job's output; prints as far as every slot is done.
+function finish(Crew* c, size_t slot, string&& text) -> void {
+    LockGuard g = &c.printing;
+    c.slots[slot].text = move(text);
+    c.slots[slot].done = true;
+    while (c.at != NPOS && c.slots[c.at].done) {
+        const string t = move(c.slots[c.at].text);
+        if (len(t) > 0) {
+            if (len(t) >= 65536) {            // large: written from where it is
+                add_group(c.o, c.any, "", &c.pending);
+                flush(c);
+                if (!write_out(data(t), len(t))) { stop(c); }
+            } else {
+                add_group(c.o, c.any, t, &c.pending);
+            }
+            c.any = true;
+        }
+        c.at = c.slots[c.at].next;
+        if (len(c.pending) >= 65536) { flush(c); }
+    }
+    if (c.o.colour) { flush(c); }        // a terminal: show it now
+}
+
+// Adds jobs, their output in this order after `slot` (NPOS: they are the first), and starts
+// threads for them while there are fewer than allowed.
+function add_jobs(Crew* c, Job[]&& jobs, size_t slot) -> void {
+    if (len(jobs) == 0) { return; }
+    {
+        LockGuard g = &c.printing;
+        size_t last = slot;
+        for jobs : j {
+            Slot s;
+            s.next = last == NPOS ? NPOS : c.slots[last].next;
+            j.slot = len(c.slots);
+            push(c.slots, move(s));
+            if (last != NPOS) { c.slots[last].next = j.slot; }
+            last = j.slot;
+        }
+    }
+    int more = 0;
+    {
+        LockGuard g = &c.lock;
+        c.open += i64(len(jobs));
+        more = int(len(jobs)) - c.idle;
+        if (more > c.o.threads - c.started) { more = c.o.threads - c.started; }
+        if (more < 0 || c.stop) { more = 0; }
+        c.started += more;
+        size_t i = len(jobs);
+        while (i > 0) { --i; push(c.jobs, move(jobs[i])); }      // the first is taken first
+        notify_all(&c.changed);
+    }
+    for 0..more : k {
+        Thread t = spawn_thread(closure() -> void { work(c); });
+        LockGuard g = &c.lock;
+        if (t.tag == Thread::ok) { push(c.threads, t.ok); } else { --c.started; }
+        notify_all(&c.changed);
+    }
+}
+
+// Does jobs until none is left and none being done can add one.
+function work(Crew* c) -> void {
+    Searcher s;
+    bool compiled = false;
+    while (true) {
+        Job job;
+        {
+            LockGuard g = &c.lock;
+            while (len(c.jobs) == 0 && c.open > 0 && !c.stop) {
+                ++c.idle;
+                wait(&c.changed, &c.lock);
+                --c.idle;
+            }
+            if (c.stop || len(c.jobs) == 0) { return; }
+            job = pop(c.jobs);
+        }
+        if (len(job.files) == 0) { walk_dir(c, &job); }
+        else {
+            if (!compiled && !c.o.list_only) { s.re = *c.re; compiled = true; }
+            search_files(c, &s, &job);
+        }
+        LockGuard g = &c.lock;
+        --c.open;
+        if (c.open == 0) { notify_all(&c.changed); }
+    }
+}
+
+// The threads a large file may use: this one, and its share of those with nothing to do.
+function helpers(Crew* c) -> int {
+    LockGuard g = &c.lock;
+    const int busy = c.started - c.idle;
+    return 1 + (c.o.threads - busy) / busy;
+}
+
+function search_files(Crew* c, Searcher* s, Job* job) -> void {
+    const Options* o = c.o;
+    string all;
+    for job.files : const t {
+        if (o.list_only) {
+            all << t.path << '\n';
+            fetch_add(&c.hits, 1);
+            continue;
+        }
+        if (c.stop) { break; }
+        string text;
+        bool hit = false;
+        if (!search_file(c, s, t, &text, &hit)) {
+            eprint(`greph: {t.path}: cannot be read`);
+            fetch_add(&c.errors, 1);
+        }
+        if (hit) {
+            fetch_add(&c.hits, 1);
+            if (o.show == Show::Quiet) { stop(c); }
+        }
+        if (len(all) == 0) { all = move(text); }
+        else if (len(text) > 0) { add_group(o, true, text, &all); }
+    }
+    finish(c, job.slot, move(all));
+}
+
+// ============================================================================
+// Files
+// ============================================================================
+
+// Reads the open file into the searcher's buffer; the byte count, or -1.
+function read_whole(Searcher* s, i64 h, size_t expect) -> i64 {
+    size_t n = 0;
+    while (true) {
+        if (s.cap < n + 1 || s.cap < expect + 1) {   // +1: the read that finds the end needs room
+            s.cap = 2 * (n > expect ? n : expect) + 65536;
+            s.buf =@ realloc(s.buf, s.cap);
+        }
+        const i64 got = handle_read(h, s.buf +@ n, s.cap - n);
+        if (got < 0) { return -1; }
+        if (got == 0) { return i64(n); }
+        n += size_t(got);
+    }
+}
+
+// Searches one file; false when it could not be read.
+function search_file(Crew* c, Searcher* s, const Target* t, string* out, bool* hit) -> bool {
+    const Options* o = c.o;
+    const i64 h = open_read(t.path, t.walked);
+    if (h == -1) { return is_unfollowed(t); }
+    const i64 size = handle_size(h);
+    const bool context = o.before > 0 || o.after > 0;
+    if (size >= i64(BIG_BYTES) && !context) {
+        s.file = h;                    // search_stream closes it
+        Found found = search_stream(o, s, t, size, helpers(c));
+        *hit = print_found(o, s, t.path, null, 0, &found, t.walked, out);
+        return true;
+    }
+    if (size >= i64(BIG_BYTES)) {      // context needs the text around a line: the whole file
+        const size_t n = size;
+        u8* p = map_file(h, n);
+        if (p !=@ null) {
+            *hit = report(o, s, t.path, p, n, t.walked, helpers(c), out);
+            unmap_file(p, n);
+            handle_close(h);
+            return true;
+        }
+    }
+    const i64 n = read_whole(s, h, size > 0 ? size_t(size) : 0);
+    handle_close(h);
+    if (n < 0) { return false; }
+    *hit = report(o, s, t.path, s.buf, n, t.walked, 1, out);
+    return true;
+}
+
+// A symlink the walk found and open_read refused, as opposed to a file that cannot be read.
+function is_unfollowed(const Target* t) -> bool {
+#if (PLATFORM == "Windows")
+    return false;
+#else
+    if (!t.walked) { return false; }
+    const i64 h = open_read(t.path, false);
+    if (h == -1) { return !exists(t.path); }   // a link to nothing
+    handle_close(h);
+    return true;
+#endif
+}
+
+// ============================================================================
+// The walk
+// ============================================================================
+
+// A directory's entries. The names lie end to end, a directory's with a '/' after it: sorted so,
+// the files below it fall where their whole paths would.
+struct Entry {
+    size_t at;
+    size_t length;
+    bool is_dir;
+    bool is_link;          // a junction or a directory symlink: following one can loop
+}
+struct Names {
+    string text;
+    Entry[] entries;
+}
+
+function read_names(const string path, Names* out) -> bool {
+    return each_entry(empty(path) ? "." : path, closure(string_view name, int attributes) -> void {
+        Entry e;
+        e.at = len(out.text);
+        e.is_dir = (attributes & 0x10) != 0;       // FILE_ATTRIBUTE_DIRECTORY
+        e.is_link = (attributes & 0x400) != 0;     // FILE_ATTRIBUTE_REPARSE_POINT
+        out.text << name;
+        if (e.is_dir) { out.text << '/'; }
+        e.length = len(out.text) - e.at;
+        push(out.entries, e);
+    });
+}
+
+function name_of(const Names* names, const Entry* e) -> string_view {
+    return subview(names.text, e.at, e.length);
+}
+
+function has_name(const Names* names, string_view name) -> bool {
+    for names.entries : const e { if (name_of(names, e) == name) { return true; } }
+    return false;
+}
+
+// Is this entry left out? A hidden one is, unless a `!` rule or a -g names it.
+function excluded(const Options* o, const RuleSet* set, const string abs, string_view name, bool is_dir) -> bool {
+    const bool unseen = !o.hidden && name[0] == '.';
+    if (len(o.globs) > 0) {
+        const string_view rel = starts_with(abs, o.here) ? subview(abs, len(o.here)) : string_view(abs);
+        const int v = judge(o.globs, rel, name, is_dir);
+        // -g includes, `!` excludes: an ignore file's sense turned over.
+        if (v == 0) { return true; }
+        if (v == 1) { return false; }
+        if (o.has_include && !is_dir) { return true; }
+    }
+    if (o.no_ignore) { return unseen; }
+    int v = -1;
+    const RuleSet* s = set;
+    while (v < 0 && s !=@ null) {
+        v = judge(s.rules, subview(abs, s.base_len), name, is_dir);
+        s =@ s.parent;
+    }
+    return v == 1 || (v < 0 && unseen);
+}
+
+// Rules for what is in `d`, read before those `d` has.
+function add_set(Crew* c, Rule[]&& rules, size_t base_len, Dir* d) -> void {
+    if (len(rules) == 0) { return; }
+    LockGuard g = &c.lock;
+    RuleSet* s = push_empty(&c.sets);
+    s.base_len = base_len;
+    s.rules = move(rules);
+    s.parent =@ d.set;
+    d.set =@ s;
+}
+
+// The rules of the directory's own ignore files.
+function enter(Crew* c, const Names* names, Dir* d) -> void {
+    const bool top = has_name(names, ".git/") || has_name(names, ".git");
+    if (top) {                         // a repository of its own: the rules above do not reach in
+        d.set =@ null;
+        d.in_repo = true;
+    }
+    if (c.o.no_ignore) { return; }
+    Rule[] rules;
+    if (top) { add_rules(join(d.path, ".git/info/exclude"), &rules); }
+    if (d.in_repo && has_name(names, ".gitignore")) { add_rules(join(d.path, ".gitignore"), &rules); }
+    if (has_name(names, ".ignore")) { add_rules(join(d.path, ".ignore"), &rules); }
+    add_set(c, move(rules), len(d.abs), d);
+}
+
+// The rules of the directories above `d`, up to its repository's root.
+function rules_above(Crew* c, Dir* d) -> void {
+    string[] above;    // the nearest first
+    string at = d.abs;
+    bool found = exists(at + ".git");
+    if (found) { return; }
+    while (!found) {
+        const size_t cut = rfind(subview(at, 0, len(at) - 1), '/');
+        if (cut == NPOS) { return; }          // not in a repository
+        at = substr(at, 0, cut + 1);
+        push(above, at);
+        found = exists(at + ".git");
+    }
+    d.in_repo = true;
+    size_t i = len(above);
+    while (i > 0) {
+        --i;
+        Rule[] rules;
+        if (i + 1 == len(above)) { add_rules(above[i] + ".git/info/exclude", &rules); }
+        add_rules(above[i] + ".gitignore", &rules);
+        add_rules(above[i] + ".ignore", &rules);
+        add_set(c, move(rules), len(above[i]), d);
+    }
+}
+
+// Lists a directory: a job for each directory in it, and for every few of its files.
+function walk_dir(Crew* c, Job* job) -> void {
+    const size_t FILES_PER_JOB = 8;
+    Dir* d = &job.dir;
+    Names names;
+    if (!read_names(d.path, &names)) {
+        eprint(`greph: cannot list directory: {d.path}`);
+        fetch_add(&c.errors, 1);
+        finish(c, job.slot, "");
+        return;
+    }
+    enter(c, &names, d);
+    Entry[] kept;
+    string abs = d.abs;
+    for names.entries : const e {
+        if (e.is_dir && e.is_link) { continue; }
+        resize(&abs, len(d.abs), ' ');       // one buffer, its tail rewritten for each entry
+        const string_view name = subview(names.text, e.at, e.is_dir ? e.length - 1 : e.length);
+        abs << name;
+        if (!excluded(c.o, d.set, abs, name, e.is_dir)) { push(kept, *e); }
+    }
+    const Names* np = &names;
+    sort(kept, closure(const Entry* a, const Entry* b) -> bool { return name_of(np, a) < name_of(np, b); });
+
+    Job[] jobs;
+    for kept : const e {
+        if (e.is_dir) {
+            const string name = subview(names.text, e.at, e.length - 1);
+            Job j;
+            j.dir.path = join(d.path, name);
+            j.dir.abs = d.abs;
+            j.dir.abs << name << '/';
+            j.dir.set =@ d.set;
+            j.dir.in_repo = d.in_repo;
+            push(jobs, move(j));
+            continue;
+        }
+        // Not to a full job, nor to the directory before it, which has no files.
+        if (len(jobs) == 0 || len(jobs[len(jobs) - 1].files) % FILES_PER_JOB == 0) {
+            Job j;
+            push(jobs, move(j));
+        }
+        Target t;
+        t.path = join(d.path, name_of(&names, e));
+        t.walked = true;
+        push(jobs[len(jobs) - 1].files, move(t));
+    }
+    add_jobs(c, move(jobs), job.slot);
+    finish(c, job.slot, "");
+}
+
+// Searches or lists what is at `paths`; the exit status.
+function run(const Options* o, const regex.Re* re, const string[] paths, bool default_path) -> int {
+    Crew crew;
+    Crew* c = &crew;
+    c.o =@ o;
+    c.re =@ re;
+    c.started = 1;
+    Job[] jobs;
+    for paths : const p {
+        Job j;
+        if (is_dir(*p)) {
+            j.dir.path = default_path ? "" : *p;          // `src/a.c`, not `./src/a.c`
+            j.dir.abs = absolute_dir(*p);
+            if (!o.no_ignore) { rules_above(c, &j.dir); }
+        } else if (exists(*p)) {
+            Target t;
+            t.path = *p;
+            push(j.files, move(t));
+        } else {
+            eprint(`greph: {*p}: no such file or directory`);
+            fetch_add(&c.errors, 1);
+            continue;
+        }
+        push(jobs, move(j));
+    }
+    c.at = len(jobs) > 0 ? 0 : NPOS;
+    add_jobs(c, move(jobs), NPOS);
+    work(c);
+
+    // A stop can leave a thread still being started: wait until all are known.
+    lock(&c.lock);
+    while (int(len(c.threads)) + 1 < c.started) { wait(&c.changed, &c.lock); }
+    unlock(&c.lock);
+    for c.threads : t { join(*t); }
+    flush(c);
+    if (o.show == Show::Quiet && load(&c.hits) > 0) { return 0; }
+    if (load(&c.errors) > 0) { return 2; }
+    return load(&c.hits) > 0 ? 0 : 1;
+}
+
+function search_stdin(const Options* o, regex.Re* re) -> int {
+    set_stdio_binary();
+    Searcher s;
+    s.re = *re;
+    size_t n = 0;
+    while (true) {
+        if (s.cap - n < 65536) {
+            s.cap = 2 * s.cap + 65536;
+            s.buf =@ realloc(s.buf, s.cap);
+        }
+        const int got = stdin_read(s.buf +@ n, s.cap - n);
+        if (got <= 0) { break; }
+        n += got;
+    }
+    string text;
+    const bool hit = report(o, &s, "<stdin>", s.buf, n, false, o.threads, &text);
+    write_out(data(text), len(text));
+    return hit ? 0 : 1;
+}
+
+// ============================================================================
+// The command line
+// ============================================================================
+
+function option_specs() -> ArgSpec[] {
+    ArgSpec[] specs;
+    push(specs, repeatable(with_metavar(str_opt("regexp", 'e', "a pattern to search for; repeat it for several"), "PATTERN")));
+    push(specs, flag("fixed-strings", 'F', "the pattern is text, not a regular expression"));
+    push(specs, flag("ignore-case", 'i', "match letters of either case"));
+    push(specs, flag("smart-case", 'S', "ignore case unless the pattern has a capital letter"));
+    push(specs, flag("word-regexp", 'w', "match whole words only"));
+    push(specs, flag("line-regexp", 'x', "match whole lines only"));
+    push(specs, flag("invert-match", 'v', "print the lines that do not match"));
+    push(specs, flag("count", 'c', "print each file's number of matching lines"));
+    push(specs, flag("files-with-matches", 'l', "print only the paths of files that match"));
+    push(specs, flag("files-without-match", 0, "print only the paths of files that do not"));
+    push(specs, flag("only-matching", 'o', "print only the matched text, a match to a line"));
+    push(specs, flag("quiet", 'q', "print nothing; the exit status answers"));
+    push(specs, with_metavar(int_opt("max-count", 'm', "stop after NUM matching lines in a file"), "NUM"));
+    push(specs, with_metavar(int_opt("after-context", 'A', "print NUM lines after each match"), "NUM"));
+    push(specs, with_metavar(int_opt("before-context", 'B', "print NUM lines before each match"), "NUM"));
+    push(specs, with_metavar(int_opt("context", 'C', "print NUM lines before and after"), "NUM"));
+    push(specs, flag("line-number", 'n', "print line numbers (the default on a terminal)"));
+    push(specs, flag("no-line-number", 'N', "do not"));
+    push(specs, flag("with-filename", 'H', "print the path (the default for several files)"));
+    push(specs, flag("no-filename", 'I', "do not"));
+    push(specs, negatable(flag("heading", 0, "print the path once, above its lines (on a terminal)")));
+    push(specs, with_choices(with_metavar(str_opt("color", 0, "auto, always or never"), "WHEN"), ["auto", "always", "never"]));
+    push(specs, repeatable(with_metavar(str_opt("glob", 'g', "search only paths matching GLOB; !GLOB leaves them out"), "GLOB")));
+    push(specs, flag("hidden", 0, "search hidden files too"));
+    push(specs, flag("no-ignore", 0, "do not read .gitignore and .ignore"));
+    push(specs, flag("text", 'a', "search binary files as if they were text"));
+    push(specs, flag("files", 0, "print the files that would be searched"));
+    push(specs, with_metavar(int_opt("threads", 'j', "the number of threads"), "NUM"));
+    push(specs, flag("version", 'V', "print the version"));
+    push(specs, flag("help", 'h', "print this"));
+    return specs;
+}
+
+function usage_error(string_view what) -> int {
+    eprint(`greph: {what}`);
+    return 2;
+}
+
+// Does the pattern hold `\c`, or a plain `c`? Read as text: a wrong yes only costs speed.
+function has_escape(const string p, char c) -> bool {
+    for 1..len(p) : i { if (p[i - 1] == '\\' && p[i] == c) { return true; } }
+    return false;
+}
+
+function has_capital(const string p) -> bool {
+    for 0..len(p) : i {
+        // `\W`, `\S`: a class's name is not a letter to match.
+        if (p[i] >= 'A' && p[i] <= 'Z' && !(i > 0 && p[i - 1] == '\\')) { return true; }
+    }
+    return false;
+}
+
+function error_text(const regex.RegexError* e) -> string {
+    switch (*e) {
+        case regex.RegexError::Syntax(s): return s.message;
+        case regex.RegexError::UnsupportedFeature(m): return m;
+        case regex.RegexError::ClassRange(m): return m;
+        case regex.RegexError::RepetitionTooLarge(): return "a repetition count over the limit";
+        case regex.RegexError::NestingTooDeep(): return "groups nested too deep";
+        case regex.RegexError::TooLarge(): return "the pattern compiles to more than the size limit";
+    }
+}
+
+// The one pattern to compile, from every -e.
+function build_pattern(const string_view[] patterns, const ArgResult* a) -> string {
+    const bool fixed = get_flag(a, "fixed-strings");
+    const bool words = get_flag(a, "word-regexp");
+    const bool whole = get_flag(a, "line-regexp");
+    string p;
+    for patterns : const one, i {
+        if (i > 0) { p << '|'; }
+        const string text = fixed ? regex_quote(*one) : string(*one);
+        if (len(patterns) > 1) { p << "(?:" << text << ')'; }
+        else { p << text; }
+    }
+    if (whole) { return "^(?:" + p + ")$"; }
+    if (words) { return "\\b(?:" + p + ")\\b"; }
+    return p;
+}
+
+function positive(const ArgResult* a, string_view name, size_t def) -> size_t {
+    const int v = get_int_or(a, name, -1);
+    return v < 0 ? def : size_t(v);
+}
+
+function choose_show(const ArgResult* a) -> Show {
+    if (get_flag(a, "quiet")) { return Show::Quiet; }
+    if (get_flag(a, "files-with-matches")) { return Show::FilesWith; }
+    if (get_flag(a, "files-without-match")) { return Show::FilesWithout; }
+    if (get_flag(a, "count")) { return Show::Count; }
+    if (get_flag(a, "only-matching")) { return Show::OnlyMatching; }
+    return Show::Lines;
+}
+
+function main(int argc, char** argv) -> int {
+    const ArgSpec[] specs = option_specs();
+    ArgsResult<ArgResult> parsed = parse_args_strict_with_positional(args_view(argc, argv), specs);
+    if (parsed.tag != ArgsResult<ArgResult>::ok) { return usage_error(parsed.error); }
+    const ArgResult* a = &parsed.ok;
+    if (get_flag(a, "help")) {
+        print("Usage: greph [OPTIONS] PATTERN [PATH ...]\n       greph [OPTIONS] -e PATTERN ... [PATH ...]\n       greph --files [PATH ...]");
+        const string help = format_help("greph", specs);
+        print(substr(help, find(help, '\n')));
+        return 0;
+    }
+    if (get_flag(a, "version")) { print("greph 0.1.0"); return 0; }
+
+    const bool list_only = get_flag(a, "files");
+    string_view[] patterns = get_all(a, "regexp");
+    size_t first_path = 0;
+    if (len(patterns) == 0 && !list_only) {
+        if (len(a.positional) == 0) { return usage_error("no pattern given (greph --help lists the options)"); }
+        push(patterns, a.positional[0]);
+        first_path = 1;
+    }
+
+    const bool terminal = stdout_is_terminal();
+    const string_view colour = get_str_or(a, "color", "auto");
+    Options o;
+    o.show = choose_show(a);
+    o.list_only = list_only;
+    o.invert = get_flag(a, "invert-match");
+    o.text = get_flag(a, "text");
+    o.hidden = get_flag(a, "hidden");
+    o.no_ignore = get_flag(a, "no-ignore");
+    o.max_count = positive(a, "max-count", NPOS);
+    const size_t around = positive(a, "context", 0);
+    o.before = positive(a, "before-context", around);
+    o.after = positive(a, "after-context", around);
+    o.threads = int(positive(a, "threads", 0));
+    if (o.threads == 0) { o.threads = thread_count(); }
+    o.colour = colour == "always" || (colour == "auto" && terminal);
+    o.line_numbers = (terminal || get_flag(a, "line-number")) && !get_flag(a, "no-line-number");
+    o.heading = contains(a.values, string_view("heading")) ? get_flag(a, "heading") : terminal;
+    o.here = absolute_dir(".");
+    for get_all(a, "glob") : g {
+        Rule r;
+        if (!parse_rule(*g, &r)) { continue; }
+        if (!r.negated) { o.has_include = true; }
+        push(o.globs, move(r));
+    }
+    if (o.show == Show::OnlyMatching) { o.before = 0; o.after = 0; }
+    if (o.colour) { enable_colour(); }
+
+    // Where to look.
+    string[] paths;
+    for first_path..len(a.positional) : i { push(paths, string(a.positional[i])); }
+    const bool from_stdin = !list_only && (len(paths) == 0 ? stdin_has_data() : len(paths) == 1 && paths[0] == "-");
+    const bool default_path = len(paths) == 0;
+    if (default_path) { push(paths, "."); }
+
+    regex.Re re;
+    if (!list_only) {
+        string pattern = build_pattern(patterns, a);
+        string flags = "m";
+        const bool smart = get_flag(a, "smart-case") && !has_capital(pattern);
+        if (get_flag(a, "ignore-case") || smart) { flags << 'i'; }
+        Result<regex.RegexError, regex.Re> c = re_compile(pattern, flags);
+        if (c.tag != Result<regex.RegexError, regex.Re>::ok) {
+            return usage_error(`bad pattern: {error_text(&c.error)}`);
+        }
+        re = move(c.ok);
+        o.by_line = has_escape(pattern, 'A') || has_escape(pattern, 'z') || has_escape(pattern, 'Z');
+        o.has_dollar = find(pattern, '$') != NPOS;
+    }
+
+    o.filenames = get_flag(a, "with-filename");
+    if (from_stdin) { return search_stdin(&o, &re); }
+
+    const bool several = len(paths) > 1 || is_dir(paths[0]);
+    o.filenames = (several || o.filenames) && !get_flag(a, "no-filename");
+    return run(&o, &re, paths, default_path);
+}

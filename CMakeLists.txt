@@ -373,6 +373,11 @@ function(phorm_split_debug_info target)
     VERBATIM)
 endfunction()
 add_executable(phorm phorm/main.cpp ${JIT_HOST_SRC})
+# UTF-8 as the process's code page, as the MSVC projects embed it.
+if(WIN32)
+  enable_language(RC)
+  target_sources(phorm PRIVATE phorm/utf8.rc)
+endif()
 target_link_libraries(phorm PRIVATE
     -Wl,--start-group transphorm platphorm inphorm -Wl,--end-group)
 phorm_export_symbols(phorm)
@@ -400,6 +405,7 @@ target_compile_definitions(conphorm PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
 # And its Windows structured-exception handling, for the same reason (the vcxproj sets it too).
 if(WIN32)
   target_compile_definitions(conphorm PRIVATE CATCH_CONFIG_NO_WINDOWS_SEH)
+  target_sources(conphorm PRIVATE phorm/utf8.rc)
 endif()
 target_link_libraries(conphorm PRIVATE
     -Wl,--start-group transphorm platphorm inphorm -Wl,--end-group)

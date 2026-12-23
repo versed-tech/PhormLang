@@ -2823,6 +2823,59 @@ void linkMingwRuntime(const std::vector<std::string>& archives,
 }
 #endif
 
+#ifdef _WIN32
+// The image's application manifest: UTF-8 as the process's code page. A Phorm string is UTF-8, and
+// so are then argv, the environment and every path or text an `...A` Windows function takes. The
+// resource is part of the object, so any linker carries it and none needs a resource compiler.
+// phorm.exe declares the same (phorm/utf8.manifest), so a program sees the same text either way.
+void addUtf8Manifest(ObjectFile& object) {
+    static const std::string kManifest =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+        "  <application>\n"
+        "    <windowsSettings>\n"
+        "      <activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>\n"
+        "    </windowsSettings>\n"
+        "  </application>\n"
+        "</assembly>\n";
+    constexpr uint32_t kRtManifest = 24;
+    constexpr uint32_t kProcessManifestId = 1;    // CREATEPROCESS_MANIFEST_RESOURCE_ID
+    // US English: GNU ld drops a language-neutral manifest as a default one.
+    constexpr uint32_t kLanguage = 0x0409;
+    constexpr uint32_t kSubdirectory = 0x80000000;
+
+    // Three nested directories of one entry each -- type, name, language -- then the data entry.
+    const size_t section = object.addSection(SectionKind::Resources);
+    std::vector<uint8_t> bytes;
+    const auto put = [&bytes](uint32_t v) {
+        for (int shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<uint8_t>(v >> shift));
+    };
+    const auto directory = [&put](uint32_t id, uint32_t target) {
+        put(0);            // characteristics
+        put(0);            // timestamp
+        put(0);            // version
+        put(1u << 16);     // no named entries, one by id
+        put(id);
+        put(target);
+    };
+    constexpr uint32_t kDirectorySize = 24;
+    constexpr uint32_t kDataEntry = 3 * kDirectorySize;
+    constexpr uint32_t kData = kDataEntry + 16;
+    directory(kRtManifest, kSubdirectory | kDirectorySize);
+    directory(kProcessManifestId, kSubdirectory | (2 * kDirectorySize));
+    directory(kLanguage, kDataEntry);
+    put(0);                // the data's RVA: the relocation below
+    put(static_cast<uint32_t>(kManifest.size()));
+    put(0);                // code page
+    put(0);
+    bytes.insert(bytes.end(), kManifest.begin(), kManifest.end());
+    while (bytes.size() % 4 != 0) bytes.push_back(0);
+    object.sectionBytes(section) = std::move(bytes);
+    const uint32_t data = object.defineSymbol("phorm_manifest", section, kData, false, false);
+    object.addReloc(section, kDataEntry, data, RelocKind::ImageRel32);
+}
+#endif
+
 }  // namespace
 
 #if !PHORM_AOT_MSVC_TOOLCHAIN
@@ -2835,7 +2888,10 @@ std::vector<std::string> aotDriverCommand() {
 #endif
 
 void writeAotImage(IR& ir, const std::filesystem::path& exe, AotSubsystem subsystem) {
-    const AotObject object = buildAotObject(ir, ISymbol{});
+    AotObject object = buildAotObject(ir, ISymbol{});
+#ifdef _WIN32
+    addUtf8Manifest(object.object);
+#endif
     linkAotObject(object.object, object.linksCompiler, object.archives, object.exports, exe,
                   AotOutputKind::Executable, subsystem, object.runtime);
 }

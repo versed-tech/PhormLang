@@ -55,7 +55,7 @@ const int INVALID_HANDLE = -1;
 #if (PLATFORM == "Windows")
 #from "kernel32" {
     // Every path is an LPCSTR: read-only, so a `const string`'s data reaches it.
-    extern function FindFirstFileA(const char* pattern, void* findData) -> i64 as _FindFirstFile;
+    extern function FindFirstFileExA(const char* pattern, int level, void* findData, int op, void* filter, u32 flags) -> i64 as _FindFirstFileEx;
     extern function FindNextFileA(i64 handle, void* findData) -> int as _FindNextFile;
     extern function FindClose(i64 handle) -> int as _FindClose;
     extern function CreateDirectoryA(const char* path, void* secAttr) -> int as _CreateDirectory;
@@ -92,6 +92,11 @@ const int INVALID_HANDLE = -1;
     // thread closing a watch is routinely not the one that armed it. See
     // watch_close.
     extern function CancelIoEx(i64 h, u8* overlapped) -> int as _CancelIoEx;
+}
+
+// Without the 8.3 short names (FindExInfoBasic), which nothing here reads: half the time.
+function _FindFirstFile(const char* pattern, void* findData) -> i64 {
+    return _FindFirstFileEx(pattern, 1, findData, 0, null, 0);
 }
 #else
 // POSIX (libc). The Win32 FFI names are re-implemented as thin wrappers so every
@@ -339,9 +344,15 @@ export function join(char*[] parts) -> string {
     return result_;
 }
 
-// Two-arg convenience
+// Two segments: join([a, b]) without the array and its copies, for the callers that name every
+// file of a directory.
 export function join(const string a, const string b) -> string {
-    return join([a, b]);
+    string out;
+    reserve(&out, len(a) + len(b) + 1);
+    out << a;
+    if (len(a) > 0 && len(b) > 0 && a[len(a) - 1] != '/' && a[len(a) - 1] != '\\') { out << '/'; }
+    out << b;
+    return out;
 }
 
 // Get the parent directory
@@ -684,77 +695,56 @@ export function stat(const string path) -> FsResult<FileInfo> {
 // Directory listing
 // ============================================================================
 
-export function list_dir(const string path) -> FsResult<Array<DirEntry>> {
-    string pattern = join(path, "*");
+// `visit(name, attributes)` for each entry of a directory but . and .., in the system's order; false
+// when the directory cannot be opened. The attributes are Windows' (FILE_ATTRIBUTE_*); on POSIX only
+// the directory bit is ever set. `name` lasts as long as the call. No allocation per entry.
+export function each_entry(const string path, closure(string_view, int) -> void visit) -> bool {
+    const string pattern = join(path, "*");
     u8<320> findData;
-    memset(begin(findData), 0, 320);
-    i64 handle = _FindFirstFile(data(pattern), begin(findData));
-    if (handle == i64(INVALID_HANDLE)) {
+    const i64 handle = _FindFirstFile(data(pattern), begin(findData));
+    if (handle == INVALID_HANDLE) { return false; }
+    while (true) {
+        const char* name = begin(findData) +@ WIN32_FIND_FILENAME_OFFSET;
+        const string_view view = name;
+        if (view != "." && view != "..") { visit(view, *int*(begin(findData))); }
+        if (_FindNextFile(handle, begin(findData)) == 0) { break; }
+    }
+    _FindClose(handle);
+    return true;
+}
+
+export function list_dir(const string path) -> FsResult<Array<DirEntry>> {
+    Array<DirEntry> entries;
+    Array<DirEntry>* out = &entries;
+    const string* dir = &path;
+    const bool opened = each_entry(path, closure(string_view name, int attributes) -> void {
+        DirEntry entry;
+        entry.name = name;
+        entry.path = join(*dir, entry.name);
+        entry.is_dir = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        entry.is_file = !entry.is_dir;
+        push(out, move(entry));
+    });
+    if (!opened) {
         string m; m << "cannot list directory: " << path;
         return FsResult<Array<DirEntry>>::error(m);
     }
-
-    Array<DirEntry> entries;
-    bool more = true;
-    while (more) {
-        int attr = *int*(begin(findData));
-        char* namePtr = begin(findData) +@ WIN32_FIND_FILENAME_OFFSET;
-        string name = namePtr;
-
-        // Skip . and ..
-        if (name != "." && name != "..") {
-            DirEntry entry;
-            entry.name = name;
-            entry.path = join(path, name);
-            entry.is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            entry.is_file = !entry.is_dir;
-            push(entries, entry);
-        }
-
-        memset(begin(findData), 0, 320);
-        int rc = _FindNextFile(handle, begin(findData));
-        if (rc == 0) { more = false; }
-    }
-    _FindClose(handle);
-
-    return FsResult<Array<DirEntry>>::ok(entries);
+    return FsResult<Array<DirEntry>>::ok(move(entries));
 }
 
 // ============================================================================
 // Recursive walk
 // ============================================================================
 
+// A directory that cannot be opened is left out.
 function _walk_recursive(const string path, Array<DirEntry>* results) -> void {
-    string pattern = join(path, "*");
-    u8<320> findData;
-    memset(begin(findData), 0, 320);
-    i64 handle = _FindFirstFile(data(pattern), begin(findData));
-    if (handle == i64(INVALID_HANDLE)) { return; }
-
-    bool more = true;
-    while (more) {
-        int attr = *int*(begin(findData));
-        char* namePtr = begin(findData) +@ WIN32_FIND_FILENAME_OFFSET;
-        string name = namePtr;
-
-        if (name != "." && name != "..") {
-            DirEntry entry;
-            entry.name = name;
-            entry.path = join(path, name);
-            entry.is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            entry.is_file = !entry.is_dir;
-            push(*results, entry);
-
-            if (entry.is_dir) {
-                _walk_recursive(entry.path, results);
-            }
-        }
-
-        memset(begin(findData), 0, 320);
-        int rc = _FindNextFile(handle, begin(findData));
-        if (rc == 0) { more = false; }
+    FsResult<Array<DirEntry>> listed = list_dir(path);
+    if (listed.tag == FsResult<Array<DirEntry>>::error) { return; }
+    for listed.ok : e {
+        const string below = e.is_dir ? e.path : string();
+        push(*results, move(*e));
+        if (len(below) > 0) { _walk_recursive(below, results); }
     }
-    _FindClose(handle);
 }
 
 export function walk(const string path) -> FsResult<Array<DirEntry>> {

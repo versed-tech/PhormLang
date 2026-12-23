@@ -54,6 +54,8 @@ ElfSection elfSection(SectionKind kind) {
         case SectionKind::UnwindInfo:
             throw std::runtime_error("serializeElf: a Win64 unwind section has no ELF form "
                                      "(SysV unwind is .eh_frame data)");
+        case SectionKind::Resources:
+            throw std::runtime_error("serializeElf: a Windows resource section has no ELF form");
         case SectionKind::DebugSymbols:
             throw std::runtime_error("serializeElf: CodeView symbols have no ELF form (an ELF "
                                      "image's .symtab already names its functions)");

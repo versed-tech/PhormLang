@@ -365,6 +365,8 @@ function _parse_escape(ParseState* ps, u8* out_byte, CharClass* out_cls, u8* out
     if (e == u8('a')) { *out_byte = 7;    return 0; }
     if (e == u8('e')) { *out_byte = 27;   return 0; }
     // Anchor escapes.
+    if (e == u8('A')) { *out_anchor = ANCHOR_START_OF_STRING; return 2; }
+    if (e == u8('z')) { *out_anchor = ANCHOR_END_OF_STRING; return 2; }
     if (e == u8('b')) { *out_anchor = ANCHOR_WORD_BOUNDARY; return 2; }
     if (e == u8('B')) { *out_anchor = ANCHOR_NON_WORD_BOUNDARY; return 2; }
     // Builtin classes.
@@ -612,6 +614,8 @@ function _parse_escape_u(ParseState* ps, u32* out_cp, CodepointSet* out_set, u8*
         *out_anchor = e == u8('b') ? ANCHOR_WORD_SEGMENT : ANCHOR_NON_WORD_SEGMENT;
         return 2;
     }
+    if (e == u8('A')) { *out_anchor = ANCHOR_START_OF_STRING; return 2; }   // whatever `m` says
+    if (e == u8('z')) { *out_anchor = ANCHOR_END_OF_STRING; return 2; }
     if (e == u8('b')) { *out_anchor = ANCHOR_WORD_BOUNDARY_UNICODE; return 2; }
     if (e == u8('B')) { *out_anchor = ANCHOR_NON_WORD_BOUNDARY_UNICODE; return 2; }
     // UTS #18 RL1.2a: \d is Nd, \w alphabetic + marks + Nd + Pc + Join_Control, \s
@@ -10303,9 +10307,9 @@ function _scan_prefilter_body(Nfa* nfa, char* data_, size_t n, size_t pos) -> si
 // Line-anchored candidate generator (shared by match / find /
 // find_all). Returns the next position >= `cur` that is at a line
 // start (pos 0 or preceded by '\n') AND, when a post-anchor literal
-// is set, has that literal at the position. `n` means "no candidate
-// remains". Caller advances `cur` past a rejected candidate via
-// `candidate + 1`.
+// is set, has that literal at the position. `n` is a candidate too: an empty
+// match can lie at the end of the text. `n + 1` means none remains. Caller
+// advances `cur` past a rejected candidate via `candidate + 1`.
 function _next_line_anchor_candidate(u8* d, size_t n, size_t cur,
                                        u8* post_lit_ptr, size_t post_lit_len) -> size_t {
     size_t pos = cur;
@@ -10313,19 +10317,19 @@ function _next_line_anchor_candidate(u8* d, size_t n, size_t cur,
         // Advance to a line-start position.
         if (pos > 0 && d[pos - 1] != u8('\n')) {
             size_t avail = n - pos;
-            if (avail == 0) { return n; }
+            if (avail == 0) { return n + 1; }
             size_t off = memchr(d +@ pos, avail, '\n');
-            if (off >= avail) { return n; }
+            if (off >= avail) { return n + 1; }
             pos += off + 1;
-            if (pos > n) { return n; }
+            if (pos > n) { return n + 1; }
         }
         // At a line start. Gate on the post-anchor literal.
         if (post_lit_ptr ==@ null) { return pos; }
-        if (pos + post_lit_len > n) { return n; }
+        if (pos + post_lit_len > n) { return n + 1; }
         if (memcmp(d +@ pos, post_lit_ptr, post_lit_len) == 0) { return pos; }
         ++pos;
     }
-    return n;
+    return n + 1;
 }
 
 // =============================================================================
@@ -10503,7 +10507,7 @@ function _match(char* d0, size_t n0, Re r) -> bool {
             size_t cur = 0;
             while (true) {
                 size_t candidate = _next_line_anchor_candidate(d0, n0, cur, post_lit_ptr, post_lit_len);
-                if (candidate >= n0) { return false; }
+                if (candidate > n0) { return false; }
                 if (_pike_run_at(&r._nfa, d0, n0, candidate, &st)) { return true; }
                 cur = candidate + 1;
             }
@@ -10647,7 +10651,7 @@ function _find(char* d0, size_t n0, Re r) -> CaptureSet {
             size_t cur = 0;
             while (true) {
                 size_t candidate = _next_line_anchor_candidate(d0, n0, cur, post_lit_ptr, post_lit_len);
-                if (candidate >= n0) { break; }
+                if (candidate > n0) { break; }
                 if (_pike_run_at(&r._nfa, d0, n0, candidate, &st)) {
                     _build_captures_from_state(&st, &r._nfa, n0, &out);
                     return out;
@@ -11251,7 +11255,7 @@ function _find_all_line_anchored(Re* r, char* d0, size_t n0, CaptureSet* out) ->
     size_t cur = 0;
     while (true) {
         size_t candidate = _next_line_anchor_candidate(d, n, cur, post_lit_ptr, post_lit_len);
-        if (candidate >= n) { break; }
+        if (candidate > n) { break; }
         if (!st_ready) { _pike_init(&st, &r._nfa); st_ready = true; }
         if (_pike_run_at(&r._nfa, d0, n0, candidate, &st)) {
             size_t end = st.match_saves[1];
@@ -12103,6 +12107,43 @@ export function match_bytes(char* subject, size_t n, Re r) -> bool { return _mat
 export function find_all_bytes(char* subject, size_t n, Re r) -> CaptureSet { return _find_all(subject, n, r); }
 export function count_matches_bytes(char* subject, size_t n, Re r) -> int { return _count_matches(subject, n, r); }
 
+// find_at_bytes for a pattern that opens with a literal and has no groups: the literal's
+// occurrences, each tried where it stands, as a count does. A pattern whose tries keep failing
+// is left to the DFAs' one pass (*decided false): each try may read to the end of the text.
+const int PREFIX_TRIES = 8;
+function _find_at_prefix(Re* r, char* d, size_t n, size_t from, CaptureSet* out, ReCache* cache,
+                         bool* decided) -> bool {
+    *decided = true;
+    const bool pure = _select_engine(r, false) == EngineKind::PureLiteral;
+    if (!pure && !_cache_pike_fits(cache, &r._nfa)) { _pike_init(&cache.pike, &r._nfa); cache.pike_ready = true; }
+    size_t pos = from;
+    for 0..PREFIX_TRIES : k {
+        if (pos >= n) { return false; }
+        pos = _scan_prefilter(&r._nfa, d, n, pos);
+        if (pos >= n) { return false; }
+        if (pure) {
+            const size_t end = pos + len(r._nfa.pure_literal_bytes);
+            if (end > n) { return false; }
+            _cs_bounds(out, pos, end);
+            return true;
+        }
+        if (_engine_run_at(&r._nfa, &r._dfa, d, n, pos, &cache.pike, false)) {
+            _cs_bounds(out, pos, cache.pike.match_saves[1]);
+            return true;
+        }
+        ++pos;
+    }
+    *decided = false;
+    return false;
+}
+
+// Text every match contains, "" when none is known: a caller after the lines that match can look
+// for it and try only those.
+export function required_text(const Re* r) -> string_view {
+    if (!r._nfa.required_literal_enabled) { return ""; }
+    return r._nfa.required_literal;
+}
+
 // The leftmost-first match at or after `from` in the `n` bytes at `subject`, with its
 // groups, into `out` -- emptied first and reused, so a caller stepping through matches
 // one at a time (`from` = the last match's end) allocates once, where find_all keeps
@@ -12115,6 +12156,11 @@ export function find_at_bytes(char* subject, size_t n, size_t from, Re r, Captur
     out.stride = 2 * (r._nfa.num_groups + 1);
     _cs_reset(out);
     if (from > n) { return false; }
+    if (r._nfa.prefilter_enabled && r._nfa.num_groups == 0 && !r._ac_enabled && !r._text_anchored) {
+        bool decided = false;
+        const bool hit = _find_at_prefix(&r, subject, n, from, out, cache, &decided);
+        if (decided) { return hit; }
+    }
     // A match from `from` lies in [from, n): the pattern-level rejects over that. Each stops
     // at its first hit, which lies within the next match, so a match-by-match loop stays linear.
     if (_nfa_literal_rejects(&r._nfa, subject +@ from, n - from)) { return false; }

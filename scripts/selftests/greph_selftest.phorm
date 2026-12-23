@@ -1,0 +1,238 @@
+// greph_selftest.phorm -- tools/greph.phorm, the command-line search tool, built ahead of time as
+// it ships and run on a small tree: what each option prints, what the ignore files leave out, and
+// a file large enough to be cut into a part per thread printing what one thread prints.
+//
+// ONE CONFIG: it runs the built executable, whose level is its own.
+// selftest-configs: jit-O2
+import string;
+import array;
+import fs;
+import process;
+import testkit;
+import test_env;
+
+struct Tool {
+    string exe;
+    string dir;
+}
+
+struct Ran {
+    int code;
+    string out;
+    string err;
+}
+
+// greph run in the fixture's directory on `args`, with `input` on standard input.
+function greph(const Tool* t, string[] args, const string input) -> Ran {
+    string[] argv = [t.exe];
+    for args : a { push(argv, *a); }
+    RunOpts o = RunOpts();
+    o.cwd = t.dir;
+    o.timeout_ms = 30000;
+    if (len(input) > 0) {
+        for 0..len(input) : i { push(o.stdin_input, input[i]); }
+    }
+    Ran r;
+    r.code = -1;
+    ProcResult<ProcessResult> p = process.run(&argv, o);
+    if (p.tag != ProcResult<ProcessResult>::ok) { r.err = p.error; return r; }
+    r.code = p.ok.exit_code;
+    r.out = bytes_to_string(p.ok.stdout);
+    r.err = bytes_to_string(p.ok.stderr);
+    return r;
+}
+
+// Its output on `args`, the exit status in front: "0|...".
+function said(const Tool* t, string[] args) -> string {
+    Ran r = greph(t, args, "");
+    string s;
+    s << r.code << '|' << r.out;
+    if (len(r.err) > 0) { s << "!" << r.err; }
+    return s;
+}
+
+function put(const Tool* t, const string name, const string text) -> void {
+    const string path = join(t.dir, name);
+    must(mkdir(parent(path)));
+    must(write_text(path, text));
+}
+
+function t_lines(const Tool* t) -> int {
+    int f = 0;
+    put(t, "a.txt", "one fish\ntwo fish\n\nred Fish\nblue\nlast fish");
+    f += eq_s("matching lines", said(t, ["fish", "a.txt"]), "0|one fish\ntwo fish\nlast fish\n");
+    f += eq_s("no match exits 1", said(t, ["shark", "a.txt"]), "1|");
+    f += eq_s("-n", said(t, ["-n", "fish", "a.txt"]), "0|1:one fish\n2:two fish\n6:last fish\n");
+    f += eq_s("-i", said(t, ["-ni", "red fish", "a.txt"]), "0|4:red Fish\n");
+    f += eq_s("-S with a capital", said(t, ["-nS", "Fish", "a.txt"]), "0|4:red Fish\n");
+    f += eq_s("-c", said(t, ["-c", "fish", "a.txt"]), "0|3\n");
+    f += eq_s("-v", said(t, ["-nv", "fish", "a.txt"]), "0|3:\n4:red Fish\n5:blue\n");
+    f += eq_s("-vc", said(t, ["-vc", "fish", "a.txt"]), "0|3\n");
+    f += eq_s("-o", said(t, ["-no", "[a-z]+ f", "a.txt"]), "0|1:one f\n2:two f\n6:last f\n");
+    f += eq_s("-m", said(t, ["-m", "2", "fish", "a.txt"]), "0|one fish\ntwo fish\n");
+    f += eq_s("-w", said(t, ["-w", "f|blue", "a.txt"]), "0|blue\n");
+    f += eq_s("-x", said(t, ["-x", "blue|red", "a.txt"]), "0|blue\n");
+    f += eq_s("-e twice", said(t, ["-e", "blue", "-e", "red", "a.txt"]), "0|red Fish\nblue\n");
+    f += eq_s("-H", said(t, ["-H", "blue", "a.txt"]), "0|a.txt:blue\n");
+    f += eq_s("-q", said(t, ["-q", "blue", "a.txt"]), "0|");
+    f += eq_s("context, its groups touching and not", said(t, ["-n", "-C1", "one|blue", "a.txt"]),
+              "0|1:one fish\n2-two fish\n--\n4-red Fish\n5:blue\n6-last fish\n");
+    f += eq_s("colour", said(t, ["--color", "always", "ish$", "a.txt", "-m1"]),
+              "0|one f\x1b[1m\x1b[31mish\x1b[0m\n");
+    return f;
+}
+
+function t_line_ends(const Tool* t) -> int {
+    int f = 0;
+    // A match over a line's end is no match of the line; the line itself still may match.
+    f += eq_s("a class taking newlines", said(t, ["-n", "fish\\s+red", "a.txt"]), "1|");
+    f += eq_s("a match cut at the line's end", said(t, ["-n", "blue\\s*", "a.txt"]), "0|5:blue\n");
+    f += eq_s("the empty line", said(t, ["-n", "^$", "a.txt"]), "0|3:\n");
+    f += eq_s("\\A and \\z are each line's", said(t, ["-n", "\\Ablue\\z", "a.txt"]), "0|5:blue\n");
+    put(t, "crlf.txt", "alpha\r\n\r\nbeta\r\n");
+    f += eq_s("$ before a CRLF", said(t, ["-n", "a$", "crlf.txt"]), "0|1:alpha\r\n3:beta\r\n");
+    f += eq_s("an empty CRLF line", said(t, ["-c", "^$", "crlf.txt"]), "0|1\n");
+    put(t, "bom.txt", "\xEF\xBB\xBFfirst\nsecond\n");
+    f += eq_s("^ after a byte order mark", said(t, ["^first", "bom.txt"]), "0|first\n");
+    put(t, "dots.txt", "a.b\naxb\n");
+    f += eq_s("-F", said(t, ["-F", "a.b", "dots.txt"]), "0|a.b\n");
+    Ran in = greph(t, ["-n", "b", "-"], "abc\nxyz\nb\n");
+    f += eq_s("standard input", in.out, "1:abc\n3:b\n");
+    return f;
+}
+
+function t_tree(const Tool* t) -> int {
+    int f = 0;
+    put(t, "repo/.git/HEAD", "needle\n");
+    put(t, "repo/.gitignore", "# built\n*.log\n!keep.log\n/out/\ndocs/**/draft.md\nx[0-9].c\n");
+    put(t, "repo/keep.log", "needle\n");
+    put(t, "repo/drop.log", "needle\n");
+    put(t, "repo/out/a.c", "needle\n");
+    put(t, "repo/src/out/a.c", "needle\n");
+    put(t, "repo/src/x1.c", "needle\n");
+    put(t, "repo/src/xy.c", "needle\n");
+    put(t, "repo/src/.hidden", "needle\n");
+    put(t, "repo/src/.gitignore", "!x1.c\nlocal\n!.keep\n");
+    put(t, "repo/src/.keep", "nothing\n");
+    put(t, "repo/src/local/b.c", "needle\n");
+    put(t, "repo/docs/draft.md", "needle\n");
+    put(t, "repo/docs/a/b/draft.md", "needle\n");
+    put(t, "repo/docs/final.md", "nothing\n");
+    must(write_text(join(t.dir, "repo/bin.dat"), "needle"));
+    u8[] zero = [110, 101, 101, 100, 108, 101, 0, 10];
+    must(write_bytes(join(t.dir, "repo/bin.dat"), &zero));
+    f += eq_s("the walk obeys the ignore files", said(t, ["-l", "needle", "repo"]),
+              "0|repo/keep.log\nrepo/src/out/a.c\nrepo/src/x1.c\nrepo/src/xy.c\n");
+    f += eq_s("and those above where it starts", said(t, ["-l", "needle", "repo/docs"]), "1|");
+    f += eq_s("a named file is searched whatever they say", said(t, ["needle", "repo/drop.log"]), "0|needle\n");
+    f += eq_s("--no-ignore", said(t, ["-c", "--no-ignore", "needle", "repo/docs"]),
+              "0|repo/docs/a/b/draft.md:1\nrepo/docs/draft.md:1\n");
+    f += eq_s("--files -g", said(t, ["--files", "-g", "*.c", "repo"]),
+              "0|repo/src/out/a.c\nrepo/src/x1.c\nrepo/src/xy.c\n");
+    f += eq_s("-g !, and a hidden file a ! rule lets in", said(t, ["--files", "-g", "!*.c", "repo/src"]), "0|repo/src/.keep\n");
+    f += eq_s("--hidden", said(t, ["-l", "--hidden", "needle", "repo/src/", "-g", "!out", "-g", "!*.c"]),
+              "0|repo/src/.hidden\n");
+    f += eq_s("--files-without-match", said(t, ["--files-without-match", "needle", "repo/docs"]),
+              "0|repo/docs/final.md\n");
+    f += eq_s("a binary file named", said(t, ["needle", "repo/bin.dat"]), "0|binary file matches\n");
+    return f;
+}
+
+function t_errors(const Tool* t) -> int {
+    int f = 0;
+    Ran bad = greph(t, ["(", "a.txt"], "");
+    f += eq_i("a bad pattern exits 2", bad.code, 2);
+    f += has_s("and says so", bad.err, "bad pattern");
+    Ran gone = greph(t, ["fish", "a.txt", "nowhere"], "");
+    f += eq_i("a missing file exits 2", gone.code, 2);
+    f += eq_s("the others are searched", gone.out, "a.txt:one fish\na.txt:two fish\na.txt:last fish\n");
+    return f;
+}
+
+// 9 MB: mapped, and cut into a part per thread. Its lines differ, so a wrong number or a line
+// lost or found twice at a cut shows.
+function t_large(const Tool* t) -> int {
+    int f = 0;
+    string big;
+    for 0..300000 : i {
+        big << "line " << i;
+        if (i % 7 == 0) { big << " seven"; }
+        big << " and some more text\n";
+    }
+    put(t, "big.txt", big);
+    Ran one = greph(t, ["-n", "-j1", "seven", "big.txt"], "");
+    Ran eight = greph(t, ["-n", "-j8", "seven", "big.txt"], "");
+    f += eq_s("its first line", substr(one.out, 0, find(one.out, '\n')), "1:line 0 seven and some more text");
+    f += ok("eight threads print what one does", one.out == eight.out);
+    f += eq_s("the count", said(t, ["-c", "-j8", "seven", "big.txt"]), "0|42858\n");
+    f += eq_s("the count of the others", said(t, ["-vc", "-j8", "seven", "big.txt"]), "0|257142\n");
+    f += eq_s("-m across the parts", said(t, ["-n", "-j8", "-m2", "seven", "big.txt"]),
+              "0|1:line 0 seven and some more text\n8:line 7 seven and some more text\n");
+    return f;
+}
+
+// Text and names outside ASCII, in an argument, a file name and a pattern.
+function t_unicode(const Tool* t) -> int {
+    int f = 0;
+    put(t, "uni/.git/HEAD", "");           // a repository of its own: not under this one's .gitignore
+    put(t, "uni/caf\xC3\xA9.txt", "un caf\xC3\xA9\nna\xC3\xAFve\n");
+    put(t, "uni/\xD0\xB4\xD0\xB0.txt", "\xD0\xB4\xD0\xB0, \xD0\x94\xD0\xB0\n");
+    f += eq_s("a pattern", said(t, ["caf\xC3\xA9", "uni"]), "0|uni/caf\xC3\xA9.txt:un caf\xC3\xA9\n");
+    f += eq_s("a file name", said(t, ["-c", "na.ve", "uni/caf\xC3\xA9.txt"]), "0|1\n");
+    f += eq_s("either case", said(t, ["-oi", "\xD0\xB4\xD0\xB0", "uni/\xD0\xB4\xD0\xB0.txt"]), "0|\xD0\xB4\xD0\xB0\n\xD0\x94\xD0\xB0\n");
+    f += eq_s("the walk", said(t, ["--files", "uni"]), "0|uni/caf\xC3\xA9.txt\nuni/\xD0\xB4\xD0\xB0.txt\n");
+    return f;
+}
+
+// Many directories: the output is in the order of the whole paths, whatever the thread count.
+function t_order(const Tool* t) -> int {
+    int f = 0;
+    put(t, "deep/.git/HEAD", "");
+    put(t, "wide/.git/HEAD", "");
+    put(t, "deep/a/x.txt", "hit\n");
+    put(t, "deep/a-b.txt", "hit\n");
+    put(t, "deep/a.txt", "hit\n");
+    put(t, "deep/a0.txt", "hit\n");
+    f += eq_s("a directory among files that share its name's start", said(t, ["-l", "hit", "deep"]),
+              "0|deep/a-b.txt\ndeep/a.txt\ndeep/a/x.txt\ndeep/a0.txt\n");
+    for 0..40 : i {
+        for 0..20 : k { put(t, `wide/d{i % 7}/e{i}/f{k}.txt`, k % 3 == 0 ? "hit\nmiss\n" : "miss\n"); }
+        put(t, `wide/d{i % 7}/e{i}/.ignore`, "f1*.txt\n");
+    }
+    const string one = said(t, ["-n", "-j1", "hit", "wide"]);
+    const string many = said(t, ["-n", "-j8", "hit", "wide"]);
+    f += ok("one thread and eight print the same", one == many);
+    // f0, f3, f6 and f9 of each: .ignore leaves out f12, f15 and f18.
+    f += eq_z("their number", count_of(one, '\n'), 160);
+    f += eq_s("two roots, in the order given", said(t, ["-l", "hit", "deep/a0.txt", "deep/a"]), "0|deep/a0.txt\ndeep/a/x.txt\n");
+    return f;
+}
+
+function count_of(const string s, char c) -> size_t {
+    size_t n = 0;
+    for 0..len(s) : i { if (s[i] == c) { ++n; } }
+    return n;
+}
+
+function main() -> int {
+    expect_checks(53);
+    Tool t;
+    t.dir = scratch_dir("greph");
+#if (PLATFORM == "Windows")
+    t.exe = join(t.dir, "greph.exe");
+#else
+    t.exe = join(t.dir, "greph");
+#endif
+    PhormRun built = run_phorm(["-O2", "--aot", join([repo_root(), "tools", "greph.phorm"]), "-o", t.exe]);
+    int fails = ok("greph builds", built.ran && built.exitCode == 0);
+    if (fails > 0) { print(built.err); return fails; }
+    fails += t_lines(&t);
+    fails += t_line_ends(&t);
+    fails += t_tree(&t);
+    fails += t_errors(&t);
+    fails += t_large(&t);
+    fails += t_unicode(&t);
+    fails += t_order(&t);
+    must(remove_all(t.dir));
+    return fails;
+}
