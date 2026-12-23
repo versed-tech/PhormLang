@@ -1529,8 +1529,9 @@ static bool gatherOf(const Instruction& ld, LoopInfo* L, const DefBlockMap& defB
     // in i32 lanes reads them as lane data, as before.
     g.idxLoad = id->op == Op::MOVX_RM ? id : defInstrOf(defIns, resolveCopy(L, id->rs1));
     if (elem == VecElem::Int && ld.size == 4) return true;
-    std::vector<const Instruction*> idx{g.idxLoad};
+    std::vector<const Instruction*> idx;
     if (id != g.idxLoad) idx.push_back(id);
+    idx.push_back(g.idxLoad);
     std::unordered_set<VReg> idxVals;
     for (const Instruction* in : idx) idxVals.insert(in->rd);
     auto isIdx = [&](const Instruction* in) { return std::find(idx.begin(), idx.end(), in) != idx.end(); };
