@@ -1674,9 +1674,9 @@ export struct Nfa {
     // of them for a grouped pattern.
     ByteClasses byte_classes;
 
-    // The Mula memmem scanners' broadcast buffers for the prefilter literal's RARE PAIR
-    // (memmem_rare_pair: offsets prefilter_rare1 < prefilter_rare2), which the scan filters on
-    // as the first and last bytes of the sub-needle between them (_memmem_by_pair).
+    // The prefilter literal's RARE PAIR (memmem_rare_pair: offsets prefilter_rare1 <
+    // prefilter_rare2), which its scan filters on (_scan_prefilter_literal), and the pair broadcast
+    // for the unrolled kernel (memmem_avx).
     // Populated once at hir_to_nfa time so the scan hot path just reads pointers
     // (rebuilding per-call added ~26us / iter on dense-hit corpora).
     u8<32> prefilter_first_bcast;
@@ -3895,9 +3895,8 @@ export function hir_to_nfa(Hir* h) -> Nfa {
         }
         u8 first_b = lit[nfa.prefilter_rare1];
         u8 last_b  = lit[nfa.prefilter_rare2];
-        // 32-wide : the AVX2 memmem kernel `vmovdqu`s the full 32-byte
-        // broadcast ; the SSE Mula kernel reads only the low 16 (both
-        // point at the same buffer). Built ONCE here so no scan re-broadcasts.
+        // 32-wide : the kernel (memmem_avx) loads the full 32 bytes. Built ONCE here so no
+        // scan re-broadcasts.
         for 0..32 : bi {
             nfa.prefilter_first_bcast[bi] = first_b;
             nfa.prefilter_last_bcast[bi]  = last_b;
@@ -9694,25 +9693,6 @@ export function _revinner_start_probe(Re* r, char* input, size_t n, size_t lit_p
 // Search API
 // =============================================================================
 
-// The first occurrence of `needle` (m bytes) at or after `pos` in data[0..n), or n, by its
-// rare pair needle[o1], needle[o2] (memmem_rare_pair): the windowed SSE / AVX prefilter scan
-// with the caller's broadcasts of needle[o1] and needle[o2] when `b1` is given, else
-// simd_scan's memmem_pair.
-function _memmem_by_pair(u8* data, size_t n, size_t pos, u8* needle, size_t m, size_t o1,
-                         size_t o2, u8* b1, u8* b2) -> size_t {
-    if (b1 ==@ null) { return memmem_pair(data, n, pos, needle, m, o1, o2); }
-    if (n < m || pos > n - m) { return n; }
-    size_t tail = m - 1 - o2;
-    size_t m2 = o2 - o1 + 1;
-    u8* sub = data +@ o1;
-    size_t n2 = n - o1 - tail;   // a sub-needle starting at p <= n2 - m2 leaves room for all
-    if (pos + m2 > n2) { return n; }
-    // The kernel verifies the whole needle (the o1 bytes before the sub-needle, the tail
-    // after it), so its first hit is the answer.
-    size_t s = _scan_mula_window(sub, n2, pos, needle +@ o1, m2, b1, b2, o1, tail);
-    return s < n2 ? s : n;
-}
-
 // =============================================================================
 // The batch scanners' shared SIMD region
 //
@@ -10146,125 +10126,78 @@ function _ascii_letter_upper_or_self(u8 b) -> u8 {
     return b;
 }
 
-// Unified prefilter scan : dispatches to the case-fold aware scanner
-// when the pattern's leading literal was extracted from case-fold
-// Class nodes. Called from every prefilter-loop site so
-// the 5 identical `_scan_for_literal(data_, n, pos, data(lit), len(lit))`
-// invocations stay in sync ; adding a new prefilter path only requires
-// touching this one function.
-// memmem's runtime intrinsic uses a first-byte SIMD
-// scan + tail verify. When the needle's first byte is COMMON in the
-// corpus (e.g. `h` in `http` on English prose : ~5% density), the
-// false-first-byte verify cost dominates. Sherlock 1MB `http` takes
-// ~436us with the raw intrinsic, vs ~54us baseline for a rare-first
-// byte needle like `xxxx`.
-//
-// Muła-style two-byte anchor : PCMPEQB the FIRST byte of the needle
-// AND the LAST byte at offset `needle_len - 1`, PAND the masks, and
-// only verify the middle bytes at positions where BOTH match. The
-// false positive rate drops to `p(first) * p(last)` -- for `http`
-// on prose : 5% * 1.5% (`p`) = 0.075%.
-//
-// The scan steps 32 positions at a time, for needles of 2..16 bytes. A hit has the whole needle:
-// `head` bytes before needle[0], `tail` after (memmem_whole_at).
-function _scan_for_literal_mula(u8* input, size_t n, size_t start, u8* needle,
-                                size_t needle_len, size_t head, size_t tail) -> size_t {
-    if (start >= n) { return n; }
-    const size_t avail = n - start;
-    if (avail < needle_len) { return n; }
-    const size_t last_off = needle_len - 1;
-    if (avail < 32 + last_off) {   // no room for one step
-        const size_t off = memmem_sse(input +@ start, avail, needle, needle_len, head, tail);
-        return off < avail ? start + off : n;
-    }
-    const u8 first_byte = needle[0];
-    const u8 last_byte = needle[last_off];
-    const size_t last_step = n - last_off - 32;
-    size_t i = start;
-    while (true) {
-        size_t mask = _batch_mask_first_last(input, i, needle_len, first_byte, last_byte);
-        while (mask != 0) {
-            const size_t cand = i + ctz(mask);
-            if (memmem_whole_at(input +@ cand, needle, needle_len, head, tail)) { return cand; }
-            mask &= mask - 1;
-        }
-        if (i >= last_step) { return n; }
-        // The last step ends at the last position, over some the one before it found nothing at.
-        i = i + 32 < last_step ? i + 32 : last_step;
-    }
-}
-
-// Prefilter scan with the needle ALREADY derived. Hot per-candidate collectors
-// (litclass, capsapi's prefilter+OnePass) hoist data()/len() + the broadcast
-// pointers ONCE before their scan loop and call this directly, so the ~4-call
-// per-candidate layering (_scan_prefilter -> data()/len() -> _scan_for_literal*)
-// collapses to one call. `_scan_prefilter` below is the thin nfa-deriving wrapper
-// for the cold / one-shot callers.
-//
-// `first_bcast` / `last_bcast` broadcast the needle's rare pair at offsets rare1 < rare2
-// (Nfa.prefilter_rare1/2); the 4..16-byte scan filters on that pair (_memmem_by_pair).
-function _scan_prefilter_needle(char* needle, size_t needle_len, bool ci, u8 anchor,
-                                u8* first_bcast, u8* last_bcast, size_t rare1, size_t rare2,
-                                char* data_, size_t n, size_t pos) -> size_t {
-    if (needle_len == 1 && !ci) {
-        size_t avail = n - pos;
-        size_t off = memchr(u8*(data_) +@ pos, avail, anchor);
-        return (off >= avail) ? n : (pos + off);
-    }
-    if (ci) {
-        return _scan_for_literal_ci(data_, n, pos, needle, needle_len);
-    }
-    // 4..16 bytes: the windowed scan with the broadcasts; otherwise the kernel
-    // dispatcher -- both on the rare pair, which the Nfa computed once (not per call).
-    bool windowed = needle_len >= 4 && needle_len <= 16;
-    return _memmem_by_pair(data_, n, pos, needle, needle_len, rare1, rare2,
-                           windowed ? first_bcast : null, windowed ? last_bcast : null);
-}
-
-// The windowed first/last scan of needle (m bytes, 2..16) from `pos` in data[0..n): its
-// position, or n. `first_bcast` / `last_bcast` broadcast needle[0] and needle[m - 1]. A hit
-// has the whole needle, `head` bytes before needle[0] and `tail` after (memmem_whole_at);
-// the caller leaves `tail` bytes past data[n) readable.
-//
-// A near hit is the plain loop's, which starts at once; past NEAR_BYTES the unrolled kernel
-// (memmem_avx), which saves registers and sets up its tiers first, is worth its start. With the
-// loop at 16 bytes a step and 512 here, matches 818 bytes apart (a word on every few lines of a
-// log) ran through the window each time for nothing.
-const size_t NEAR_BYTES = 2048;
-function _scan_mula_window(u8* data_, size_t n, size_t pos, u8* needle, size_t needle_len,
-                           u8* first_bcast, u8* last_bcast, size_t head, size_t tail) -> size_t {
-    const size_t near_end = n - pos <= NEAR_BYTES ? n : pos + NEAR_BYTES;
-    const size_t hit = _scan_for_literal_mula(data_, near_end, pos, needle, needle_len, head, tail);
-    if (hit < near_end) { return hit; }
-    if (near_end >= n) { return n; }
-    // From needle_len - 1 before the window's end: a match across it is still to be found.
-    const size_t from = near_end - (needle_len - 1);
-    const size_t rest = n - from;
-    const size_t off = memmem_avx(data_ +@ from, rest, needle, needle_len, first_bcast, last_bcast, head, tail);
-    return off < rest ? from + off : n;
-}
-
-// Thin nfa-deriving wrapper. Keeps the 1-byte fast path inline so cold/one-shot
-// callers still skip data() for single-byte prefilters ; delegates the multi-byte
-// paths to _scan_prefilter_needle. Hot per-candidate loops should hoist the needle
-// derivation themselves and call _scan_prefilter_needle directly.
+// The pattern's prefilter literal from `pos` in data_[0..n): where it stands, or n. Every
+// prefilter loop searches through here, so a new way to look for the literal is added once.
 function _scan_prefilter(Nfa* nfa, char* data_, size_t n, size_t pos) -> size_t {
     u64 t0 = _prof_t0();
-    size_t hit = _scan_prefilter_body(nfa, data_, n, pos);
+    size_t hit = _scan_prefilter_literal(nfa, data_, n, pos);
     _prof_add(PROF_PREFILTER, t0, (hit < n ? hit : n) - (pos < n ? pos : n));
     return hit;
 }
-function _scan_prefilter_body(Nfa* nfa, char* data_, size_t n, size_t pos) -> size_t {
-    size_t needle_len = len(nfa.prefilter_literal);
-    if (needle_len == 1 && !nfa.prefilter_case_insensitive) {
-        size_t avail = n - pos;
-        size_t off = memchr(u8*(data_) +@ pos, avail, nfa.prefilter_anchor);
-        return (off >= avail) ? n : (pos + off);
+
+// How far _scan_prefilter_literal looks with its own loop, which starts at once, before the
+// unrolled kernel (memmem_avx), which saves registers and sets up its tiers first, is worth its
+// start.
+const size_t NEAR_BYTES = 2048;
+
+// One function from the Nfa to the loop: a pattern with many matches comes through once for
+// each, and between matches the calls and their arguments cost as much as a short scan.
+//
+// A literal of 4 to 16 bytes is filtered on its RARE PAIR (memmem_rare_pair), 32 positions at a
+// time, and compared whole where both bytes stand: the first byte alone is often a common one
+// (`h` of `http`, 5% of English prose).
+function _scan_prefilter_literal(Nfa* nfa, u8* data_, size_t n, size_t pos) -> size_t {
+    u8* needle = data(nfa.prefilter_literal);
+    const size_t m = len(nfa.prefilter_literal);
+    if (nfa.prefilter_case_insensitive) { return _scan_for_literal_ci(data_, n, pos, needle, m); }
+    if (m == 1) {
+        const size_t avail = n - pos;
+        const size_t off = memchr(data_ +@ pos, avail, nfa.prefilter_anchor);
+        return off < avail ? pos + off : n;
     }
-    return _scan_prefilter_needle(data(nfa.prefilter_literal), needle_len,
-                                  nfa.prefilter_case_insensitive, nfa.prefilter_anchor,
-                                  &nfa.prefilter_first_bcast[0], &nfa.prefilter_last_bcast[0],
-                                  nfa.prefilter_rare1, nfa.prefilter_rare2, data_, n, pos);
+    if (n < m || pos > n - m) { return n; }
+    const size_t o1 = nfa.prefilter_rare1;
+    const size_t o2 = nfa.prefilter_rare2;
+    const size_t last = n - m;   // the last position the literal fits at
+    if (m < 4 || m > 16 || last - pos < 31) { return memmem_pair(data_, n, pos, needle, m, o1, o2); }
+
+    const size_t span = o2 - o1 + 1;
+    const u8 rare1 = needle[o1];
+    const u8 rare2 = needle[o2];
+    const bool near = last - pos <= NEAR_BYTES;
+    const size_t last_step = (near ? last : pos + NEAR_BYTES) - 31;
+    size_t i = pos;
+    while (true) {
+        size_t mask = _batch_mask_first_last(data_ +@ o1, i, span, rare1, rare2);
+        // Nearly every step finds nothing: those in a loop of their own, two at a time, for in the
+        // outer loop each would jump around the comparison below. A hit in either leaves both
+        // steps' masks, from i.
+        while (mask == 0 && i + 64 <= last_step) {
+            mask = _batch_mask_first_last(data_ +@ o1, i + 32, span, rare1, rare2)
+                 | (_batch_mask_first_last(data_ +@ o1, i + 64, span, rare1, rare2) << 32);
+            i += mask == 0 ? 64 : 32;
+        }
+        while (mask != 0) {
+            const size_t cand = i + ctz(mask);
+            if (memmem_whole_at(data_ +@ cand, needle, m, 0, 0)) { return cand; }
+            mask &= mask - 1;
+        }
+        i += 32;
+        if (i > last_step) {
+            if (i >= last_step + 32) { break; }
+            i = last_step;   // the last step, over some positions the one before it found nothing at
+        }
+    }
+    if (near) { return n; }
+
+    // The kernel looks for needle[o1..o2] and verifies the bytes around it.
+    // It starts up to 31 positions early, on a 32-byte boundary: off one, half of its loads cross
+    // a cache line, 13 to 16% slower over a long text.
+    const size_t from = last_step + 32 - (bit_cast<u64>(data_ +@ (last_step + o1)) & 31);
+    const size_t rest = last - from + span;
+    const size_t off = memmem_avx(data_ +@ (from + o1), rest, needle +@ o1, span, &nfa.prefilter_first_bcast[0],
+                                  &nfa.prefilter_last_bcast[0], o1, m - 1 - o2);
+    return off < rest ? from + off : n;
 }
 
 // Line-anchored candidate generator (shared by match / find /
@@ -10947,17 +10880,9 @@ function _find_all_litclass(Re* r, char* d0, size_t n0, CaptureSet* out) -> void
     char* d_ = d0;
     size_t n = n0;
     u8 exit_b = r._nfa.litclass_exit;
-    // Hoist the prefilter needle derivation out of the per-candidate loop.
-    char* needle = data(r._nfa.prefilter_literal);
-    size_t needle_len = len(r._nfa.prefilter_literal);
-    bool ci = r._nfa.prefilter_case_insensitive;
-    u8 anchor = r._nfa.prefilter_anchor;
-    u8* fbc = &r._nfa.prefilter_first_bcast[0];
-    u8* lbc = &r._nfa.prefilter_last_bcast[0];
     size_t pos = 0;
     while (pos < n) {
-        pos = _scan_prefilter_needle(needle, needle_len, ci, anchor, fbc, lbc,
-                                     r._nfa.prefilter_rare1, r._nfa.prefilter_rare2, d_, n, pos);
+        pos = _scan_prefilter(&r._nfa, d_, n, pos);
         if (pos >= n) { break; }
         size_t cstart = 0;
         bool ok = false;
@@ -11449,44 +11374,15 @@ function _find_all_onepass_re(Re* r, char* d0, size_t n0, CaptureSet* out) -> vo
 // verify dominates. Short/common prefilters (capserr's 1-byte `"`) stay on
 // the Pike path -- there candidates >> matches and OnePass-per-candidate loses
 // (the A/B in _find_all's router comment).
-function _find_all_prefilter_onepass(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
-    int num_groups = r._nfa.num_groups;
-    size_t[] slots;
-    size_t[] work;
-    resize(&slots, size_t(r._onepass.num_slots));
-    resize(&work, size_t(r._onepass.num_slots));
-    // Hoist the prefilter needle derivation out of the per-candidate loop (rust's
-    // `pre.find` is one inlined memchr, not a re-derive-per-call) : data()/len() +
-    // the broadcast pointers computed ONCE, then _scan_prefilter_needle per hit.
-    char* needle = data(r._nfa.prefilter_literal);
-    size_t needle_len = len(r._nfa.prefilter_literal);
-    bool ci = r._nfa.prefilter_case_insensitive;
-    u8 anchor = r._nfa.prefilter_anchor;
-    u8* fbc = &r._nfa.prefilter_first_bcast[0];
-    u8* lbc = &r._nfa.prefilter_last_bcast[0];
-    size_t pos = 0;
-    while (pos < n0) {
-        pos = _scan_prefilter_needle(needle, needle_len, ci, anchor, fbc, lbc,
-                                     r._nfa.prefilter_rare1, r._nfa.prefilter_rare2, d0, n0, pos);
-        if (pos >= n0) { break; }
-        if (_onepass_run_at(&r._onepass, d0, n0, pos, &slots, &work)) {
-            _cs_slots_row(&slots, num_groups, n0, out);
-            pos = _resume_after(&r._nfa, d0, n0, pos, slots[1]);
-        } else {
-            ++pos;
-        }
-    }
-}
-
-// capserr shape : a short/common leading prefilter (`"`) but a one-pass pattern
-// with a long RARE required literal elsewhere. memchr the prefilter to each
-// candidate, cheap anchored-DFA reject (bounds only, no capture machinery), and
-// run OnePass ONLY on the survivor for captures -- replacing the grouped engine's
-// Pike capture. The DFA reject keeps the ~12K non-matching quote candidates cheap
-// (OnePass at every quote was measured ~4x worse -- the A/B in _find_all) ; OnePass
-// beats Pike on the ~343 real captures. Not the full rust single-scan (native's
-// merged-start DFA can't prefilter-skip), but removes the Pike-per-match cost.
-function _find_all_prefilter_dfa_onepass(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
+//
+// `dfa_reject` is for the capserr shape : a short/common leading prefilter (`"`) but a
+// one-pass pattern with a long RARE required literal elsewhere. An anchored DFA run (bounds
+// only, no capture machinery) turns down the ~12K non-matching quote candidates cheaply
+// (OnePass at every quote was measured ~4x worse -- the A/B in _find_all), and OnePass runs
+// ONLY on the survivors, where it beats Pike on the ~343 real captures. Not the full rust
+// single-scan (native's merged-start DFA can't prefilter-skip), but removes the
+// Pike-per-match cost.
+function _find_all_prefilter_onepass(Re* r, char* d0, size_t n0, bool dfa_reject, CaptureSet* out) -> void {
     int num_groups = r._nfa.num_groups;
     size_t[] slots;
     size_t[] work;
@@ -11496,16 +11392,17 @@ function _find_all_prefilter_dfa_onepass(Re* r, char* d0, size_t n0, CaptureSet*
     while (pos < n0) {
         pos = _scan_prefilter(&r._nfa, d0, n0, pos);
         if (pos >= n0) { break; }
-        size_t end = _dfa_run_at(&r._dfa, &r._nfa, d0, n0, pos);
-        if (r._dfa.quit) { panic("_find_all_prefilter_dfa_onepass: a quit DFA (one-pass takes no anchors)"); }
-        if (end != size_t(0xffffffffffffffff)) {
-            if (_onepass_run_at(&r._onepass, d0, n0, pos, &slots, &work)) {
-                _cs_slots_row(&slots, num_groups, n0, out);
-                size_t mend = slots[1];
-                pos = (mend > pos) ? mend : (pos + 1);
-            } else {
+        if (dfa_reject) {
+            const size_t end = _dfa_run_at(&r._dfa, &r._nfa, d0, n0, pos);
+            if (r._dfa.quit) { panic("_find_all_prefilter_onepass: a quit DFA (one-pass takes no anchors)"); }
+            if (end == NPOS) {
                 ++pos;
+                continue;
             }
+        }
+        if (_onepass_run_at(&r._onepass, d0, n0, pos, &slots, &work)) {
+            _cs_slots_row(&slots, num_groups, n0, out);
+            pos = _resume_after(&r._nfa, d0, n0, pos, slots[1]);
         } else {
             ++pos;
         }
@@ -11596,10 +11493,10 @@ function _ss_scan_to_match(Re* r, u8* du, size_t n, u8* class_ptr, size_t start_
 
 function _find_all_prefilter_singlescan(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
     LazyDfa* dfa = &r._udfa;
-    if (!dfa.supported) { _find_all_prefilter_dfa_onepass(r, d0, n0, out); return; }
+    if (!dfa.supported) { _find_all_prefilter_onepass(r, d0, n0, true, out); return; }
     _dfa_require_untagged(dfa, "_find_all_prefilter_singlescan");
     u32 start = dfa.start_state_id;
-    if (_dfa_id_matches(start)) { _find_all_prefilter_dfa_onepass(r, d0, n0, out); return; }
+    if (_dfa_id_matches(start)) { _find_all_prefilter_onepass(r, d0, n0, true, out); return; }
     size_t start_row = _dfa_row(start);
     u8* class_ptr = &dfa.classes.byte_to_class[0];
     u8 anchor = r._nfa.prefilter_anchor;
@@ -11620,7 +11517,7 @@ function _find_all_prefilter_singlescan(Re* r, char* d0, size_t n0, CaptureSet* 
         size_t cand = _ss_scan_to_match(r, du, n0, class_ptr, start_row, anchor, pos, &quit);
         if (quit) {
             _cs_reset(out);
-            _find_all_prefilter_dfa_onepass(r, d0, n0, out);
+            _find_all_prefilter_onepass(r, d0, n0, true, out);
             return;
         }
         if (cand == NPOS) { break; }
@@ -11925,7 +11822,7 @@ function _find_all(char* d0, size_t n0, Re r) -> CaptureSet {
         case FindAllKind::LineAnchored:        { _find_all_line_anchored(&r, d0, n0, &out); }
         case FindAllKind::CacGrouped:          { _find_all_cac_grouped(&r, d0, n0, &out); }
         case FindAllKind::ReverseInner:        { _find_all_reverse_inner(&r, d0, n0, &out); }
-        case FindAllKind::PrefilterOnePass:    { _find_all_prefilter_onepass(&r, d0, n0, &out); }
+        case FindAllKind::PrefilterOnePass:    { _find_all_prefilter_onepass(&r, d0, n0, false, &out); }
         case FindAllKind::PrefilterSingleScan: { _find_all_prefilter_singlescan(&r, d0, n0, &out); }
         case FindAllKind::Core:                { _find_all_core(&r, d0, n0, &out); }
         case FindAllKind::OnePass:             { _find_all_onepass_re(&r, d0, n0, &out); }

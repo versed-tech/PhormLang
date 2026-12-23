@@ -463,14 +463,14 @@ function _ac_vs_engines(string pattern, string input) -> int {
     return bad;
 }
 
-// A literal at each distance where its scan changes shape (the 32-byte step, the plain loop's
+// A literal at each distance where its scan changes shape (a step of 32 or 64 bytes, the loop's
 // NEAR_BYTES), with 0..40 bytes of text after it, and near misses in front: found where it stands,
 // and not at all once its last byte is cut off. Returns the number of wrong answers.
 function _literal_distances() -> int {
     string[] words = ["PATCH", "WXYZ", "FIREFOX", "MOZILLA/", "WINDOWS N", "GECKO/201001", "APPLEWEBKIT/537."];
     const string[] tails = ["", "x", "0123456789012345678901234567890", "0123456789012345678901234567890123456789"];
     size_t[] distances;
-    for 0..70 : d { push(&distances, d); }
+    for 0..200 : d { push(&distances, d); }
     for 2000..2100 : d { push(&distances, d); }
     int bad = 0;
     for words : w {
