@@ -438,6 +438,7 @@ void CopyForwardRun::forward(CFGBlock* blk, int copyIdx) {
             }
         } else {
             setMemOperand(again, RegAddr{copy.rs1, NO_REG, 0, static_cast<int32_t>(w->lo), 0});
+            again.fieldTag = 0;   // the destination may be another type's storage
         }
         with.push_back(again);
     }

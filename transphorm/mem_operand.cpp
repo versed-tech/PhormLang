@@ -100,6 +100,7 @@ void adoptLoadOperand(Instruction& to, const Instruction& load) {
     setMemOperand(to, memOperand(load));
     constexpr InstrFlagBits kTbaa = FLAG_TBAA_INT | FLAG_TBAA_FP;
     to.flags = (to.flags & ~kTbaa) | (load.flags & kTbaa);
+    to.fieldTag = load.fieldTag;
 }
 
 void dropMemOperand(Instruction& in) {

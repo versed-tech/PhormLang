@@ -110,6 +110,7 @@ IRGen::LoopContext* IRGen::targetLoop(ISymbol label) {
 void IRGen::genStmt(const Node& stmt) {
     PROFILE("IRGen::genStmt");
     GenNodeFrame frame(this, stmt);
+    fieldAddrs_.clear();
     // Watermark: whatever is already pending belongs to an ENCLOSING expression
     // and is not this statement's to destroy. Statements NEST inside
     // expressions -- a backtick interpolation is a block expression -- so
@@ -225,6 +226,7 @@ void IRGen::genStmt(const Node& stmt) {
     // (temporaries consumed by variable storage are already removed)
     if (extendsTemps) scopeTemporaries(tempWatermark);
     else dropTemporaries(tempWatermark, stmt);
+    fieldAddrs_.clear();
 
     if (tempBeginBlock) {
         const int64_t id = stmtTempScopes_.back().id;
@@ -392,8 +394,7 @@ IRGen::Home IRGen::genFloatVarDecl(const VarDeclData& varDecl, TypeInfo::ConstPo
     // at the &-site, and a read on a path bypassing that site would read the slot
     // uninitialised (`double a = 7.0; if (go) bump(&a); return a;` with go false).
     if (varsNeedingStack_.count(varDecl.name)) {
-        const Home slot = Home::ofSlot(allocStack(static_cast<int32_t>(type->size),
-                                                  static_cast<int32_t>(type->alignment)),
+        const Home slot = Home::ofSlot(allocSlotFor(type),
                                        type, false);
         if (varDecl.init || !varDecl.noInit) {
             writeValue(VarInfo(slot, Drop::AtScopeEnd, Own::Owned, type), home->reg);
@@ -1037,8 +1038,7 @@ IRGen::Home IRGen::genScalarVarDecl(const VarDeclData& varDecl, TypeInfo::ConstP
                       || needsHandleStackHome
                       || varsNeedingStack_.count(name);
         if (stackHome) {
-            home = Home::ofSlot(allocStack(static_cast<int32_t>(type->size),
-                                           static_cast<int32_t>(type->alignment)),
+            home = Home::ofSlot(allocSlotFor(type),
                                 type, false);
         } else {
             // Register home for a declared variable: its own type's width.
@@ -1777,8 +1777,7 @@ void IRGen::declareLoopIndex(ISymbol name) {
                                  Own::Owned, sizeT));
         return;
     }
-    int32_t slot = allocStack(static_cast<int32_t>(sizeT->size),
-                              static_cast<int32_t>(sizeT->alignment));
+    int32_t slot = allocSlotFor(sizeT);
     declareVar(name, VarInfo(Home::ofSlot(slot, sizeT, false), Drop::AtScopeEnd, Own::Owned,
                              sizeT));
     writeValue(*lookupVar(name), zeroReg);
@@ -2353,8 +2352,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
         if (types_.needsCleanup(yieldType)) {
             elemOffset = allocOwnedSlot(yieldType);   // the element variable's home
         } else {
-            elemOffset = allocStack(static_cast<int32_t>(yieldType->size),
-                                    static_cast<int32_t>(yieldType->alignment));
+            elemOffset = allocSlotFor(yieldType);
             emitSlotLayoutMarker(elemOffset, yieldType);
         }
         VReg payloadAddr = allocGprWord();

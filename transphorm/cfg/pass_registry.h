@@ -120,6 +120,7 @@ enum class PassLevel : uint8_t {
     X(SsaParallelAcc,       "Ssa::ParallelAcc",      SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaInductionRebase,   "Ssa::InductionRebase",  SsaOpt,      false, Instrs, ByConfig)         \
     X(SsaLateLoopVectorize, "Ssa::LateLoopVectorize", SsaOpt,     false, Cfg   , ByConfig)         \
+    X(SsaVectorLoopExits,   "Ssa::VectorLoopExits",  SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaLateUnroll,        "Ssa::LateUnroll",       SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaLoopReverse,       "Ssa::LoopReverse",      SsaOpt,      false, Instrs, O2)               \
     X(SsaCseNullaryImmDefs, "Ssa::CseNullaryImmDefs",SsaOpt,      false, Instrs, O1)               \
@@ -170,6 +171,8 @@ enum class PassLevel : uint8_t {
     X(SsaPostUnrollDCE,     "Ssa::PostUnrollDCE",    SsaOpt,      true , Instrs, O1)               \
     X(SsaPostUnrollSimplify,"Ssa::PostUnrollSimplify",SsaOpt,     true , Cfg   , ByConfig)         \
     X(SsaLowerVecGather,    "Ssa::LowerVecGather",   SsaOpt,      false, Instrs, ByConfig)         \
+    X(SsaWideBlockMoves,    "Ssa::WideBlockMoves",   SsaOpt,      false, Instrs, O1)               \
+    X(SsaAlignLocals,       "Ssa::AlignLocals",      SsaOpt,      false, Instrs, O1)               \
     X(SsaConstraintSplits,  "Ssa::ConstraintSplits", SsaOpt,      false, Instrs, O0)               \
     X(SsaSelectSink,        "Ssa::SelectSink",       SsaOpt,      false, Instrs, O2)               \
     X(SsaIfConvertSsa,      "Ssa::IfConvertSsa",     SsaOpt,      false, Cfg   , O2)               \

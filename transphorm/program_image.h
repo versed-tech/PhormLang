@@ -6,6 +6,7 @@
 #include <platphorm/image_run.h>   // runShutdownStep, for the interpreter's own shutdown
 
 #include <transphorm/code_image.h>
+#include <transphorm/global_block.h>
 #include <transphorm/ISymbol.h>
 
 #include <cstddef>
@@ -66,7 +67,7 @@ ImageEntryFunctions imageEntryFunctions(const IR& ir);
 // (CompileContext::importBase), then the program's own at importedTotalSize, each holding its
 // initial bytes, and zeros elsewhere (.bss). A function-pointer global keeps its initial bytes:
 // its value is a funcId, which only the run's dispatch table gives a meaning.
-std::vector<char> initialGlobalBlock(const IR& ir);
+GlobalBlock initialGlobalBlock(const IR& ir);
 
 // One module's per-thread teardown: its `__tls_dtor` funcId and its slice's base in the
 // per-thread block. tlsDestructors lists them in registration order, dependencies first.
@@ -80,7 +81,7 @@ std::vector<TlsDestructor> tlsDestructors(IR& ir);
 // resolved against this program's registry: a dependency's block carries its own Runtime's
 // funcIds, which mean nothing here. `onTarget` sees each target before it is stamped. A static
 // library is skipped: its block is its archive's, stamped there.
-void stampFunctionPointerGlobals(IR& ir, std::vector<char>& block,
+void stampFunctionPointerGlobals(IR& ir, GlobalBlock& block,
                                  const std::function<void(const CallableInfo&)>& onTarget);
 
 struct ProgramImage;
@@ -112,7 +113,7 @@ struct ImageEntries {
 // the read-only data, at the addresses the native code was emitted against. The Interpreter
 // builds them from the IR and reads them in place.
 struct ImageData {
-    std::vector<char> globals;       // .data/.bss
+    GlobalBlock globals;             // .data/.bss
     int64_t globalsBase = 0;
     size_t ownGlobalsBase = 0;       // where the program's own block starts in `globals`
     std::vector<char> rodata;        // .rodata

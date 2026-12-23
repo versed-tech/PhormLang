@@ -24,7 +24,7 @@ import ws_server;
 import encoding;
 import optional; // ?? on a request header that may be absent
 import result;   // get_multipart's Result
-import atomic;   // atomic_store_at for ServerConfig.bound_port
+import atomic;   // ServerConfig.bound_port, the shutdown flag
 import thread;   // SpinLock / SpinGuard for the live connections' count
 import server_sockets;   // the client-socket table, shared with ws_server
 import tls;      // HTTPS: ServerConfig.tls, the server credential and each connection's session
@@ -637,34 +637,29 @@ int _cache_max_bytes = 0;
 int _cache_bytes = 0;
 umap<string, HttpResponse> _cache;
 
-// The shutdown flag itself, and the pointer the acceptor and connection actors
-// are handed. Both are module globals so user handlers can reach the flag via
-// request_shutdown() without threading it through HttpRequestView.
+// The shutdown flag: 1 once the server was asked to stop. A module global so user handlers can
+// reach it via request_shutdown() without threading it through HttpRequestView. serve(), the
+// acceptor and every connection wait on it while a handler or a signal sets it, so it is read and
+// written with the atomics only: a plain read may be hoisted out of the loop that waits.
 //
 // The flag is a global rather than a local in serve()'s frame. A pointer to a
 // local would dangle the moment serve() returned, while the INT/TERM handlers
 // installed inside it stay registered -- so a Ctrl-C after the server stopped
 // would write into a dead frame, and request_shutdown() would be unsafe to call
-// defensively at all: the null check and the store would straddle serve()'s
-// return. As a global there is no window and no
+// defensively at all. As a global there is no window and no
 // lifetime to reason about, and request_shutdown() after shutdown is simply a
 // flag nobody is reading. serve() clears it on entry so a second serve() in the
 // same process does not inherit the first one's stop.
-bool _shutdown_flag = false;
-bool* _shutdown_ptr = null;
+int _shutdown_flag = 0;
 
 // Called by handlers that want to tell the server to stop taking new
-// connections and drain in-flight work. Harmless no-op before serve() runs.
-export function request_shutdown() -> void {
-    if (_shutdown_ptr !=@ null) {
-        *_shutdown_ptr = true;
-    }
-}
+// connections and drain in-flight work. Harmless before serve() runs, which clears it.
+export function request_shutdown() -> void { atomic_store_at(&_shutdown_flag, 1); }
 
 // Whether the server is stopping (request_shutdown() was called, or a signal asked) and has not
 // served again since. A connection's end seen while it is true is the server's doing, not the
 // peer's: an application that keeps state per connection (a seat at a table) can tell the two.
-export function shutting_down() -> bool { return _shutdown_flag; }
+export function shutting_down() -> bool { return atomic_load_at(&_shutdown_flag) != 0; }
 
 // A program that leaves main by PANICKING with serve() still running on a thread: the fatal
 // teardown runs the exit hooks before its bounded wait for threads (fatal-stop-ms), so asking
@@ -1109,7 +1104,7 @@ function _needs_100_continue(string raw) -> bool {
 //      received yet, it bounds how long the connection sits idle
 //      between keep-alive requests before the server closes it. The
 //      timer resets on every call, so the idle budget is per-request.
-function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* pending) -> string {
+function _read_request(_Peer* peer, ServerConfig* cfg, string* pending) -> string {
     string raw;
     if (!empty(*pending)) {
         raw = *pending;
@@ -1154,7 +1149,7 @@ function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* p
         // the caller closes the connection. A partial request is never handed on to be parsed:
         // parse_request accepts some truncated ones (no blank line after the headers, a body
         // shorter than its Content-Length), which would then be answered.
-        if (*shutdown) { return string(); }
+        if (shutting_down()) { return string(); }
         // Each read waits at most for what is left of the budget: a client that sends nothing,
         // or stops partway, would otherwise hold the read (and its connection) forever.
         int wait_ms = 0;
@@ -1415,7 +1410,7 @@ function _has_connection_option(string_view hdr, char* option) -> bool {
 // =============================================================================
 
 // `tls`: the server's credential when it serves HTTPS, else null.
-actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shutdown, TlsServer* tls) {
+actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, TlsServer* tls) {
     _ConnectionLife life;
     Socket client = Socket::handle(clientSock);
     // A full table (MAX_CLIENT_SOCKETS open): refused, closed at once.
@@ -1448,9 +1443,9 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
     string resp_buf;
 
     while (true) {
-        if (*shutdown) { break; }
+        if (shutting_down()) { break; }
 
-        string raw = _read_request(&peer, cfg, shutdown, &pending);
+        string raw = _read_request(&peer, cfg, &pending);
         if (empty(raw)) { break; }
         // Busy until the response is written; closed by shutdown meanwhile, it stops.
         if (!mark_client_socket(slot, true)) { break; }
@@ -1571,7 +1566,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
         }
 
         // Shutdown: finish this response, then close
-        if (*shutdown) {
+        if (shutting_down()) {
             keep_alive = false;
         }
 
@@ -1649,10 +1644,10 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
 // outlives every actor that borrows it, and a pointer is all we
 // need. Avoids the shallow-copy aliasing trap from passing a
 // handle type by value and then transferring ownership downstream.
-actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdown, TlsServer* tls) {
-    while (!*shutdown) {
+actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, TlsServer* tls) {
+    while (!shutting_down()) {
         Socket client = accept(Socket::handle(listenSock));
-        if (*shutdown) { break; }
+        if (shutting_down()) { break; }
         if (client.tag == Socket::handle) {
             // A connection actor runs the full request pipeline on its fiber
             // stack: parse -> the user's middleware chain (each layer holds a
@@ -1662,7 +1657,7 @@ actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdo
             // middleware overflows the 16 KB default fiber. Size the stack for
             // a realistic pipeline depth; the server knows its own workload.
             _connection_spawning();
-            spawn<128>(_connection, client.handle, routes, cfg, shutdown, tls);
+            spawn<128>(_connection, client.handle, routes, cfg, tls);
         }
     }
 }
@@ -1702,15 +1697,14 @@ export function serve(ServerConfig config, Route[] routes) -> void {
     int port = local_port(listen_sock);
     print(`Listening on {use_tls ? string("https") : string("http")}://127.0.0.1:{port}/`);
 
-    _shutdown_flag = false;
-    _shutdown_ptr =@ &_shutdown_flag;
+    atomic_store_at(&_shutdown_flag, 0);
 
     on_signal(Signal::INT, closure() -> void { request_shutdown(); });
     on_signal(Signal::TERM, closure() -> void { request_shutdown(); });
 
     TlsServer* tls_ptr = null;
     if (use_tls) { tls_ptr =@ &tls_server_; }
-    actor<_acceptor>* acc = spawn(_acceptor, listen_sock.handle, &routes, &config, _shutdown_ptr, tls_ptr);
+    actor<_acceptor>* acc = spawn(_acceptor, listen_sock.handle, &routes, &config, tls_ptr);
     if (config.bound_port !=@ null) { atomic_store_at(config.bound_port, port); }
 
     // Wait until shutdown signal, or PHORM_AUTO_SHUTDOWN_SEC elapses (for
@@ -1724,11 +1718,11 @@ export function serve(ServerConfig config, Route[] routes) -> void {
         }
     }
     int ticks = 0;
-    while (!_shutdown_flag) {
+    while (!shutting_down()) {
         sleep_ms(10);
         ++ticks;
         if (auto_shutdown_ticks > 0 && ticks >= auto_shutdown_ticks) {
-            _shutdown_flag = true;
+            request_shutdown();
         }
     }
 
@@ -1743,7 +1737,7 @@ export function serve(ServerConfig config, Route[] routes) -> void {
     ws_close_all(1001, "server shutting down", 2000);
 
     // Close the idle client sockets to cancel their pending io_read(). A connection
-    // handling a request finishes its response, sees *shutdown and closes itself.
+    // handling a request finishes its response, sees shutting_down() and closes itself.
     close_client_sockets(false);
 
     // Wait for the acceptor actor to finish draining in-flight connections

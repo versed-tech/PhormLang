@@ -1278,6 +1278,16 @@ public:
     void noteBufferElement(VReg addr, TypeInfo::ConstPointer container, size_t elemSize);
     void markInBuffer(Instruction& in);
     std::unordered_map<VReg, uint32_t> bufferElemBytes_;   // buffer element address -> its size
+    // The struct field an address points into, and how many bytes of it lie from there on. An
+    // access within them takes the field's tag (Instruction::fieldTag, from emit); an element
+    // of an array field keeps the field. Held for one statement and until the register is
+    // written again: a pointer variable may take over the register and move on.
+    struct FieldAddr { uint32_t tag; uint32_t bytes; };
+    std::unordered_map<VReg, FieldAddr> fieldAddrs_;
+    void noteFieldAddr(VReg addr, TypeInfo::ConstPointer structType, size_t field);
+    void noteFieldElement(VReg addr, VReg array, TypeInfo::ConstPointer container, size_t elemSize);
+    void tagFieldAccess(Instruction& in);
+    void tagLastFieldAccess(TypeInfo::ConstPointer structType, size_t field);
     static bool isScalarAccessOp(Op op);
     // The statements and expressions being generated, innermost last: kept for `trace-tbaa`
     // (where an access came from) and the borrow frame audit (which node made a temporary,
@@ -1615,6 +1625,13 @@ public:
 
     // Allocate stack space (returns offset from FP)
     int32_t allocStack(int32_t size, int32_t align);
+    // A slot for a value of `type`. One that wants a cache line (startsOnCacheLine) gets an offset
+    // that is a multiple of 64 and spare bytes below it, for alignLocals to move it onto one.
+    int32_t allocSlotFor(TypeInfo::ConstPointer type);
+    // The same, `align` in place of the type's own alignment for one that wants no line.
+    int32_t allocSlotAligned(TypeInfo::ConstPointer type, int32_t align);
+    void requireLineSlot(int32_t slot, TypeInfo::ConstPointer type) const;
+    std::unordered_set<int32_t> lineSlots_;   // the slots allocSlotFor gave spare bytes
     // Allocate stack space and return register holding address (common pattern)
     VReg allocStackSlot(int32_t size, int32_t align);
 
@@ -1804,6 +1821,7 @@ public:
         std::vector<StmtTempScope> stmtTempScopes;
         int32_t stackOffset;
         std::unordered_set<int32_t> stackInlineOffsets;
+        std::unordered_set<int32_t> lineSlots;
         size_t maxOutgoingArgs;
         std::vector<PendingTemporary> pendingTemporaries;
         std::vector<LoopContext> loopStack;

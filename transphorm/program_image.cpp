@@ -120,11 +120,11 @@ ImageEntryFunctions imageEntryFunctions(const IR& ir) {
     return f;
 }
 
-std::vector<char> initialGlobalBlock(const IR& ir) {
+GlobalBlock initialGlobalBlock(const IR& ir) {
     const CompileContext& ctx = ir.ctx;
     const size_t ownBase = ctx.importedTotalSize;
     const size_t total = ownBase + ir.globals.totalSize;
-    std::vector<char> block(total, 0);
+    GlobalBlock block(total, 0);
     for (const auto& [mod, seg] : ctx.importedGlobals) {
         auto bit = ctx.importBase.find(mod);
         if (bit == ctx.importBase.end() || seg.initialData.empty()) continue;
@@ -170,7 +170,7 @@ std::vector<TlsDestructor> tlsDestructors(IR& ir) {
     return out;
 }
 
-void stampFunctionPointerGlobals(IR& ir, std::vector<char>& block,
+void stampFunctionPointerGlobals(IR& ir, GlobalBlock& block,
                                  const std::function<void(const CallableInfo&)>& onTarget) {
     // An own global sits at importedTotalSize + offset, an imported
     // one at importBase[mod] + offset.

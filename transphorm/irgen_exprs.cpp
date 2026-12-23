@@ -1497,7 +1497,7 @@ bool IRGen::returnsThroughPointer(const Node& value, TypeInfo::ConstPointer retT
 
 VReg IRGen::cloneRegisterValue(VReg valueReg, TypeInfo::ConstPointer type) {
     if (!serveCopyCtor(type)) return valueReg;
-    int32_t tmpOffset = allocStack(static_cast<int32_t>(type->size), 8);
+    int32_t tmpOffset = allocSlotAligned(type, 8);
     emitSlotLayoutMarker(tmpOffset, type);
     VReg destAddr = allocGprWord();
     emitFrameAddr(destAddr, tmpOffset);
@@ -1530,7 +1530,7 @@ VReg IRGen::moveRegisterValueOutOf(VReg valueReg, VReg srcAddr, TypeInfo::ConstP
         emitInlineZero(srcAddr, type->size);   // the register already holds the bytes
         return valueReg;
     }
-    int32_t tmpOffset = allocStack(static_cast<int32_t>(type->size), 8);
+    int32_t tmpOffset = allocSlotAligned(type, 8);
     emitSlotLayoutMarker(tmpOffset, type);
     VReg destAddr = allocGprWord();
     emitFrameAddr(destAddr, tmpOffset);
@@ -1765,7 +1765,7 @@ void IRGen::genOverNrvoLocal(const ReturnStmtData& retStmt, VReg slot, TypeInfo:
     // owned one: the move below takes its bytes, and nothing else may drop them.
     std::vector<int32_t>& temps = nrvoReturnTemps_[type];
     if (temps.size() <= nrvoReturnDepth_)
-        temps.push_back(allocStack(static_cast<int32_t>(type->size), static_cast<int32_t>(type->alignment)));
+        temps.push_back(allocSlotFor(type));
     const int32_t temp = temps[nrvoReturnDepth_];
     VReg tempAddr = allocGprWord();
     emitFrameAddr(tempAddr, temp);
@@ -4681,8 +4681,7 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
                 // which building in place zeroed first). The old value is moved aside whether or
                 // not the type can be copied (a non-copyable Handle's `h = 2` leaked it when only
                 // a copyable one was saved) and destroyed after the new one is built.
-                const int32_t newSlot = allocStack(static_cast<int32_t>(targetType->size),
-                                                   static_cast<int32_t>(targetType->alignment));
+                const int32_t newSlot = allocSlotFor(targetType);
                 VReg newAddr = allocGprWord();
                 emitFrameAddr(newAddr, newSlot);
                 emitInlineZero(newAddr, targetType->size);
@@ -7015,6 +7014,7 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
 
             const VReg addr = emitElementAddress(arrayReg, indexReg, elemSize);
             noteBufferElement(addr, containerType, elemSize);
+            noteFieldElement(addr, arrayReg, containerType, elemSize);
             return addr;
         }
 
@@ -7149,11 +7149,13 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
             // Find field by name
             const auto& fields = structType->fields;
             size_t fieldOffset = 0;
+            size_t fieldAt = 0;
             bool found = false;
 
             for (size_t i = 0; i < fields.names.size(); ++i) {
                 if (fields.names[i] == fieldName) {
                     fieldOffset = fields.offsets[i];
+                    fieldAt = i;
                     found = true;
                     break;
                 }
@@ -7179,6 +7181,7 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
                              baseAddrReg,
                              static_cast<int32_t>(fieldOffset)));
             freeGpr(baseAddrReg);
+            noteFieldAddr(fieldAddrReg, structType, fieldAt);
             return fieldAddrReg;
         }
 
@@ -7701,7 +7704,7 @@ VReg IRGen::copyArgumentToTempSlot(const Node& arg, TypeInfo::ConstPointer param
         emitStore(physGpr(x64::RBP), tempOffset, valueReg, static_cast<uint8_t>(valueSize));
         freeGpr(valueReg);
     } else {
-        tempOffset = allocStack(static_cast<int32_t>(valueSize), static_cast<int32_t>(valueAlign));
+        tempOffset = allocSlotAligned(paramType, static_cast<int32_t>(valueAlign));
         emitSlotLayoutMarker(tempOffset, paramType);
         // Large value (e.g., string 16 bytes): valueReg contains address of source
         // Copy data from source to temp slot
@@ -7917,6 +7920,7 @@ VReg IRGen::genIndex(const Node& expr, int32_t& owned) {
     // Calculate element address: thin_ptr + (index * elemSize)
     VReg addrReg = emitElementAddress(arrayReg, indexReg, elemSize);
     noteBufferElement(addrReg, getExprType(*indexData.array), elemSize);
+    noteFieldElement(addrReg, arrayReg, getExprType(*indexData.array), elemSize);
 
     // Load element from address (or return address for large types)
     VReg resultReg;
@@ -8056,11 +8060,13 @@ VReg IRGen::genMember(const Node& expr) {
     const auto& fields = structType->fields;
     TypeInfo::ConstPointer fieldType = nullptr;
     size_t fieldOffset = 0;
+    size_t fieldAt = 0;
 
     for (size_t i = 0; i < fields.names.size(); ++i) {
         if (fields.names[i] == fieldName) {
             fieldType = fields.types[i];
             fieldOffset = fields.offsets[i];
+            fieldAt = i;
             break;
         }
     }
@@ -8144,17 +8150,20 @@ VReg IRGen::genMember(const Node& expr) {
             emit(Instr::movss_rm(resultReg, baseAddrReg, static_cast<int32_t>(fieldOffset)));
         }
         tagLastAccess(fieldType);
+        tagLastFieldAccess(structType, fieldAt);
     } else if (fieldType->isAddressCarried()) {
         // Buffer or large field - return address (LEA)
         resultReg = allocGprWord();
         emit(Instr::lea_r(resultReg,
                          baseAddrReg,
                          static_cast<int32_t>(fieldOffset)));
+        noteFieldAddr(resultReg, structType, fieldAt);
     } else {
         // Load field value directly with displacement
         resultReg = allocGprFor(fieldType);
         emitLoad(resultReg, baseAddrReg, static_cast<int32_t>(fieldOffset), static_cast<uint8_t>(fieldSize), types_.isSigned(fieldType));
         tagLastAccess(fieldType);
+        if (isScalarAccessOp(currentBlock_->instructions.back().op)) tagLastFieldAccess(structType, fieldAt);
     }
 
     freeGpr(baseAddrReg);
@@ -8797,7 +8806,7 @@ VReg IRGen::genBufferLiteral(const Node& expr, int32_t& owned) {
     const bool elemNeedsCleanup = elemType && types_.needsCleanup(elemType);
     const int32_t offset = elemNeedsCleanup
         ? allocOwnedSlot(bufType)
-        : allocStack(static_cast<int32_t>(bufType->size), static_cast<int32_t>(bufType->alignment));
+        : allocSlotFor(bufType);
     if (elemNeedsCleanup) owned = offset;
     VReg bufAddrReg = allocGprWord();
     emitFrameAddr(bufAddrReg, offset);
@@ -9789,6 +9798,11 @@ void IRGen::emit(Instruction instr) {
     // decided once for all of them.
     if (!bufferElemBytes_.empty() && (isScalarAccessOp(instr.op) || instr.op == Op::MOV_MI))
         markInBuffer(instr);
+    if (!fieldAddrs_.empty()) {
+        if (isScalarAccessOp(instr.op) || instr.op == Op::MOV_MI) tagFieldAccess(instr);
+        const VReg written = InstrAccess::getDef(instr);
+        if (written != NO_REG) fieldAddrs_.erase(written);
+    }
 
     currentBlock_->instructions.push_back(std::move(instr));
 }

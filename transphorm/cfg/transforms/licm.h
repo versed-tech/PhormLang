@@ -91,6 +91,12 @@ enum class HoistSafety : uint8_t {
 const char* hoistSafetyName(HoistSafety s);
 bool hoistSafetyAllows(HoistSafety s);
 
+// A vector kept in a register across its loop is written back at the loop's exits, which only the
+// loop may enter (doPromote); a loop and its versioned or scalar copy leave into one block. Gives
+// each loop of `headers` that stores a plain vector a block of its own on every such exit edge.
+// Whether it changed the graph. Nothing under `licm-vector-memory=0`.
+bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const std::unordered_set<const BasicBlock*>& headers);
+
 class LoopInvariantCodeMotion : public TransformBase {
 public:
     const char* name() const override { return "LICM"; }
@@ -118,6 +124,8 @@ public:
     // Whether isSafeToHoist may speculate a vector op this run: only where no op of the
     // function stays legacy-SSE (ymm_legacy.h), set per run.
     bool speculateVectorOps_ = false;
+    // Vector loads and stores move as scalar ones do (licm-vector-memory), on the same condition.
+    bool vectorMemory_ = false;
 
     bool processLoop(CFG& cfg, LoopInfo* loop, AnalysisManager& am, LicmDefs& defs);
     // `selfWidenOnly` holds the vregs whose ONLY definitions inside the loop are

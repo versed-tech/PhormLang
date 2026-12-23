@@ -205,6 +205,12 @@
     <ClCompile Include="ir_instruction.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="field_tag.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="line_align.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="mem_operand.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -628,6 +634,9 @@
     <ClCompile Include="cfg\transforms\store_imm.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
+    <ClCompile Include="cfg\transforms\align_locals.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
     <ClCompile Include="cfg\transforms\copy_forward.cpp">
       <Filter>cfg\transforms</Filter>
     </ClCompile>
@@ -871,6 +880,15 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ir_instruction.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="field_tag.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="line_align.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="global_block.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="mem_operand.h">

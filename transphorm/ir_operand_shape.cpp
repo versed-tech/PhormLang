@@ -108,7 +108,8 @@ static OperandShape computeOperandShape(Op op) {
     if (op == R::FUNC_ADDR)            return bespoke(InstrEncoding::ENC_FUNC_NAME_RD);
     if (op == R::DROP)                 return bespoke(InstrEncoding::ENC_RD_IMM_DISP);
     // MEM_COPY : rd = scratch temp (DEF, allocator-colored), rs1 = dest addr
-    // (use), rs2 = src addr (use), imm = byte count. Bespoke ENC_RD_RS1_RS2_IMM
+    // (use), rs2 = src addr (use), imm = byte count, size = the vector scratch's width where
+    // widenBlockMoves chose one. Bespoke ENC_RD_RS1_RS2_IMM_SIZED
     // so both allocators identify + color all three operands AND the size (imm)
     // survives pmod serialization (ENC_RD_RS1_RS2 without the imm drops it to
     // 0, silently no-op'ing every copy-ctor MEM_COPY loaded from a module). rd
@@ -126,13 +127,13 @@ static OperandShape computeOperandShape(Op op) {
     // which every consumer skips).
     if (op == R::MEM_COPY) {
         OperandShape s; s.hasBespoke = true;
-        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM;
+        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM_SIZED;
         s.rd = def(D); s.rs1 = use(G); s.rs2 = use(G); s.imm = true;
         return s;
     }
     if (op == R::MEM_ZERO) {
         OperandShape s; s.hasBespoke = true;
-        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM;
+        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM_SIZED;
         s.rd = def(D); s.rs1 = use(G); s.imm = true;
         return s;
     }

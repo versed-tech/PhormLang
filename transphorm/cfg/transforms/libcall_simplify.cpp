@@ -2,6 +2,8 @@
 
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
+#include <platphorm/flag_registry.h>   // Flag
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>           // RodataSegment
@@ -13,11 +15,15 @@
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/vreg_minter.h>
+#include <transphorm/cfg/ymm_legacy.h>          // firstStayingLegacyInYmm
 
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
+
+Flag kWideBlockMoves{"wide-block-moves", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                     "inline copies and zero fills at the vector width of a function that holds wide vectors; =0 keeps 16 bytes"};
 
 size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const RodataSegment* rodata) {
     static const bool on = kLibcallSimplify.asBool();
@@ -118,6 +124,32 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
         }
     }
     return folded;
+}
+
+size_t widenBlockMoves(CFG& cfg) {
+    static const bool on = kWideBlockMoves.asBool();
+    if (!on || !cfg.function || !cfg.function->holdsWideVectors()) return 0;
+    std::unique_ptr<VRegMinter> minter;
+    size_t widened = 0;
+    for (auto& bp : cfg.blocks) {
+        if (!bp->reachable || !bp->irBlock) continue;
+        for (Instruction& in : bp->irBlock->instructions) {
+            const bool copy = in.op == OpRegistry::MEM_COPY;
+            if ((!copy && in.op != OpRegistry::MEM_ZERO) || in.imm < 32) continue;
+            const size_t n = static_cast<size_t>(in.imm);
+            if (copy ? classifyCopyTier(n) != CopyTier::Vec128 : classifyZeroTier(n) != ZeroTier::Vec128) continue;
+            if (widened == 0 && firstStayingLegacyInYmm(cfg)) return 0;   // it would run against dirty upper halves
+            const uint8_t W = n >= 64 && cfg.function->vectorBytes >= 64 ? 64 : 32;
+            if (!minter) minter = std::make_unique<VRegMinter>(cfg);
+            in.rd = minter->mintVector(W);
+            in.size = W;
+            ++widened;
+        }
+    }
+    if (widened && cfgDebugActive())
+        CFG_DEBUG_PRINT("LibcallSimplify", "%s: %zu inline copies / zero fills at the function's vector width\n",
+                        cfg.function->name.c_str(), widened);
+    return widened;
 }
 
 size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables) {

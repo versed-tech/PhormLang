@@ -527,7 +527,7 @@ struct SraAccessIndex {
         // and exactPartitions and decideSraCandidate refuse on any such answer that is not
         // NoAlias whichever access gave it: one stands for its key. Every one asked made a function's pointer accesses
         // x the ranges asked (12.1 million asked in open_with, 2026-11-19).
-        using PtrKey = std::tuple<int64_t, int, bool, int64_t, int64_t, int64_t>;
+        using PtrKey = std::tuple<int64_t, int, bool, int64_t, int64_t, int64_t, uint32_t>;
         std::set<PtrKey> ptrSeen;
         auto addLocal = [&](const MemoryLocation& L, size_t i) {
             const int64_t lo = comparisonOffset(L);
@@ -548,7 +548,7 @@ struct SraAccessIndex {
                 if (!L.wildcard && L.frameSlot < 0 && L.root != NO_REG &&
                     !ptrSeen.insert(PtrKey{static_cast<int64_t>(L.root.num()), static_cast<int>(L.accessClass), L.readOnly,
                                            static_cast<int64_t>(L.allocSite), static_cast<int64_t>(L.loadedFromRoot.num()),
-                                           static_cast<int64_t>(L.loadedFromOffset)}).second)
+                                           static_cast<int64_t>(L.loadedFromOffset), L.fieldTag}).second)
                     continue;
                 CFG_PASS_COUNT(L.wildcard ? (accessIsCall(accs[i]) ? "Sra::Unbounded.Call(1ms=1)" : "Sra::Unbounded.Wildcard(1ms=1)")
                                : L.frameSlot >= 0 ? "Sra::Unbounded.SlotInexact(1ms=1)"

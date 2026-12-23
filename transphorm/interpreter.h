@@ -6,6 +6,7 @@
 
 #include <transphorm/execution_context.h>
 #include <transphorm/execution_stats.h>
+#include <transphorm/global_block.h>
 #include <transphorm/jit_compiler.h>
 
 #include <vector>
@@ -178,13 +179,13 @@ public:
     void stopAfterPanic();
 
     /// Get initialized global memory (after runInit, for module loading)
-    const std::vector<char>& getGlobalMemory() const { return globalMemory; }
+    const GlobalBlock& getGlobalMemory() const { return globalMemory; }
     const std::vector<char>& getRodataMemory() const { return rodataMemory; }
 
     // Mutable accessors. Used by op_registry's handlers (GLOBAL_ADDR /
     // RODATA_ADDR) to compute the address of an element. Production code that
     // shouldn't mutate the buffers still uses the const overloads above.
-    std::vector<char>& getGlobalMemoryMutable() { return globalMemory; }
+    GlobalBlock& getGlobalMemoryMutable() { return globalMemory; }
     std::vector<char>& getRodataMemoryMutable() { return rodataMemory; }
 
     /// Get return value from main function
@@ -337,7 +338,7 @@ private:
 
     // The image's data segments, under the names the interpreter has always used.
     // Global data segment (equivalent to .data/.bss section)
-    std::vector<char>& globalMemory;
+    GlobalBlock& globalMemory;
     int64_t& globalBaseAddress;
     size_t& ownGlobalBase_;   // own block base (= depSize at buffer build)
 

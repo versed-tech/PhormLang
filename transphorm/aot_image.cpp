@@ -944,7 +944,7 @@ bool libraryNeedsNoRuntime(IR& ir, const ImageEntryFunctions& entries, bool stat
         }
     // A function-pointer global holds a dispatch id, which only the dispatch table resolves.
     bool pointers = false;
-    std::vector<char> scratch = initialGlobalBlock(ir);
+    GlobalBlock scratch = initialGlobalBlock(ir);
     stampFunctionPointerGlobals(ir, scratch, [&](const CallableInfo&) { pointers = true; });
     return !pointers;
 }
@@ -1440,7 +1440,7 @@ void AotImageBuild::emitAndPlace() {
                 roots.push_back(f);
         std::vector<uint32_t> rootIds;
         for (const TlsDestructor& d : tlsDestructors(ir)) rootIds.push_back(d.funcId);
-        std::vector<char> scratch = initialGlobalBlock(ir);
+        GlobalBlock scratch = initialGlobalBlock(ir);
         stampFunctionPointerGlobals(ir, scratch, [&](const CallableInfo& target) {
             if (target.funcId != UINT32_MAX) rootIds.push_back(target.funcId);
         });
@@ -1510,7 +1510,7 @@ void AotImageBuild::layoutData() {
     obj.sectionBytes(rodata).assign(ir.rodata.data.begin(), ir.rodata.data.end());
     rodataSym = obj.defineSymbol("phorm_rodata", rodata, 0, false, false);
     const size_t data = obj.addSection(SectionKind::Data);
-    std::vector<char> globals = initialGlobalBlock(ir);
+    GlobalBlock globals = initialGlobalBlock(ir);
     stampFunctionPointerGlobals(ir, globals, [&](const CallableInfo& target) {
         if (target.funcId != UINT32_MAX) pointedAt.push_back(target.funcId);
     });

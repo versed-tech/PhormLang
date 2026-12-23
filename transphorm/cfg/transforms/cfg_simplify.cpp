@@ -343,8 +343,8 @@ static bool tailMergeBlocks(CFG& cfg) {
     // so mergeSafeOp alone refused every block holding one -- memchr_scalar's seven
     // identical early exits stayed seven once SSA CSE renamed instead of copying.
     auto realInstrs = [&](BasicBlock* b) {
-        std::vector<const Instruction*> r;
-        for (const Instruction& in : b->instructions)
+        std::vector<Instruction*> r;
+        for (Instruction& in : b->instructions)
             if (in.op != OpRegistry::NOP) r.push_back(&in);
         return r;
     };
@@ -394,8 +394,14 @@ static bool tailMergeBlocks(CFG& cfg) {
         for (size_t i = 0; i < group.size(); ++i) {
             if (remap.count(group[i])) continue;          // already a victim
             for (size_t j = i + 1; j < group.size(); ++j)
-                if (!remap.count(group[j]) && blockEq(group[i], group[j]))
+                if (!remap.count(group[j]) && blockEq(group[i], group[j])) {
                     remap[group[j]] = group[i];
+                    // One access now stands for both: it names a field only if both did. (The
+                    // registers may hold another field's address on the victim's paths.)
+                    const auto kept = realInstrs(group[i]), gone = realInstrs(group[j]);
+                    for (size_t k = 0; k < kept.size(); ++k)
+                        if (kept[k]->fieldTag != gone[k]->fieldTag) kept[k]->fieldTag = 0;
+                }
         }
     }
     if (remap.empty()) return false;

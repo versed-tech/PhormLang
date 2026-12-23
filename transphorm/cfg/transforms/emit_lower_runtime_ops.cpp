@@ -738,7 +738,8 @@ void emitAlignedYmmCopy(LowerCtx& ctx, VReg dst, VReg src, VReg ymm, size_t n) {
               std::make_move_iterator(epi.end()));
 }
 
-// The VEX.128 tier's pieces of an n-byte copy or fill, in order: 16-byte chunks, then
+// The VEX.128 tier's pieces of an n-byte copy or fill, in order: `widest`-byte chunks where
+// widenBlockMoves gave the op a wider scratch (else 16), halving down to 16-byte ones, then
 // an 8 and a 4 as needed (classifyCopyTier / classifyZeroTier give this tier only
 // n % 4 == 0). No byte is written twice. An overlapping final 16-byte chunk (n - 16)
 // did: a 24-byte struct went out as [0,16) and [8,24), and a 16-byte load of [0,16)
@@ -747,13 +748,14 @@ void emitAlignedYmmCopy(LowerCtx& ctx, VReg dst, VReg src, VReg ymm, size_t n) {
 // callee paid that (bench/kernels/vec3_args.phorm vec3_forward ~1100 us against ~505
 // with 8-byte chunks, 2026-12-19). gcc copies 24 bytes as 16 + 8 for the same reason.
 struct Vec128Piece { int32_t off; uint8_t width; Op load; Op store; };
-static std::vector<Vec128Piece> vec128Pieces(size_t n) {
+static std::vector<Vec128Piece> vec128Pieces(size_t n, uint8_t widest) {
     std::vector<Vec128Piece> pieces;
     size_t off = 0;
-    while (n - off >= 16) {
-        pieces.push_back({static_cast<int32_t>(off), 16, Op::VMOVDQU_RM, Op::VMOVDQU_MR});
-        off += 16;
-    }
+    for (uint8_t w = std::max<uint8_t>(widest, 16); w >= 16; w /= 2)
+        while (n - off >= w) {
+            pieces.push_back({static_cast<int32_t>(off), w, Op::VMOVDQU_RM, Op::VMOVDQU_MR});
+            off += w;
+        }
     static const bool noOverlap = kVec128NoOverlap.asBool();
     if (!noOverlap && off < n) {   // the overlapping final chunk, for the A/B (vec128-no-overlap=0)
         pieces.push_back({static_cast<int32_t>(n - 16), 16, Op::VMOVDQU_RM, Op::VMOVDQU_MR});
@@ -821,7 +823,7 @@ void lower_mem_copy(LowerCtx& ctx) {
     }
     case CopyTier::Vec128: {
         VReg vtmp = ctx.instr.rd;                 // XMM temp
-        for (const Vec128Piece& p : vec128Pieces(n)) {
+        for (const Vec128Piece& p : vec128Pieces(n, ctx.instr.size)) {
             out.push_back(vec_load (p.load, vtmp, src, p.off, p.width));
             out.push_back(vec_store(p.store, dst, p.off, vtmp, p.width));
         }
@@ -896,7 +898,7 @@ void lower_mem_zero(LowerCtx& ctx) {
     case ZeroTier::Vec128: {
         VReg vtmp = ctx.instr.rd;                 // XMM temp
         out.push_back(Instr::vxorps_zero(vtmp));   // zero once; VEX, as the stores are
-        for (const Vec128Piece& p : vec128Pieces(n))
+        for (const Vec128Piece& p : vec128Pieces(n, ctx.instr.size))
             out.push_back(vec_store(p.store, dst, p.off, vtmp, p.width));
         break;
     }

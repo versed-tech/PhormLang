@@ -74,7 +74,7 @@ public:
         Bucket& b = buckets_[memoryBaseClass(loc)];
         b.maxSize = std::max<uint32_t>(b.maxSize, loc.size);
         const GroupKey key{memoryBaseKey(loc), static_cast<uint8_t>(loc.accessClass), loc.allocSite,
-                           loc.loadedFromRoot, loc.loadedFromOffset};
+                           loc.loadedFromRoot, loc.loadedFromOffset, loc.fieldTag};
         auto [git, fresh] = groupIds_.emplace(key, groups_.size());
         if (fresh) groups_.push_back(Group{memoryBaseClass(loc), {}});
         Group& g = groups_[git->second];
@@ -156,7 +156,7 @@ public:
 private:
     struct Bucket { std::multimap<int64_t, size_t> byOffset; uint32_t maxSize = 0; };
     struct Group { MemoryBaseClass cls; std::multimap<int64_t, size_t> byOffset; };
-    using GroupKey = std::tuple<uint64_t, uint8_t, uint64_t, VReg, int64_t>;
+    using GroupKey = std::tuple<uint64_t, uint8_t, uint64_t, VReg, int64_t, uint32_t>;
     struct Place {
         std::multimap<int64_t, size_t>::iterator inBucket;
         size_t group;

@@ -44,3 +44,12 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
 // (a copy loop's runtime-length copy, loop_idiom.h) is always `memcpy(dst, src, n)` here.
 // Returns how many calls it made.
 size_t largeCopiesToCalls(CFG& cfg, const CallableRegistry& callables);
+
+// The inline tiers move 16 bytes at a time, whatever the target: a 32- or 64-byte move dirties the
+// upper halves, and a vzeroupper for one copy costs more than it saves (inline_copy_tiers.md). A
+// function that holds wide vectors pays that already, and reads what was copied or zeroed with wide
+// loads, which cannot be forwarded from narrower stores still in the store buffer. There a MEM_COPY
+// or MEM_ZERO of the 16-byte tier takes a scratch as wide as the function's vectors (`size`, 32 or
+// 64), and the lowering moves that much at a time. After the vectorizers. Returns how many it
+// widened; none under `wide-block-moves=0`.
+size_t widenBlockMoves(CFG& cfg);

@@ -1735,6 +1735,100 @@ TEST_CASE("BeladySpill: a mask held across a lane call is spilled and comes back
     CHECK(maskAcrossCall);
 }
 
+// The constant hoist frees seats for a loop's constants by dropping values the loop only carries
+// past it. Each dropped value's store, at the preheader's tail, goes BEFORE the hoisted constants:
+// after them, both were live at once, one value over k (regex._build_byte_classes, found when an
+// aligned local's base took the last spare seat). A colouring that has to retry is the finding.
+TEST_CASE("BeladySpill: a value dropped for a hoisted constant is stored before it", "[belady][spill][regalloc]") {
+    const std::string src = R"(
+    import array;
+    import string;
+    struct Ins { u8 op; u8 byte; int x; int y; }
+    struct Range { u8 lo; u8 hi; int next; }
+    struct Bits { u8<32> bitmap; }
+    struct Classes { u8<256> of; int n; }
+    struct Prog { Ins[] instrs; Bits[] classes; Range[] sparse; }
+    #noinline function classesOf(Prog* p) -> Classes {
+        bool<256> boundary;
+        for 0..256 : b { boundary[b] = false; }
+        u64<4> edges;
+        for 0..4 : w { edges[w] = 0; }
+        bool[] seen;
+        resize(&seen, len(p.classes));
+        for p.instrs : ins {
+            if (ins.op == 1) {
+                int b = ins.byte;
+                if (b > 0) { boundary[b - 1] = true; }
+                boundary[b] = true;
+            } else if (ins.op == 2) {
+                if (seen[ins.x]) { continue; }
+                seen[ins.x] = true;
+                u64* m = u64*(&p.classes[ins.x].bitmap[0]);
+                for 0..4 : w {
+                    u64 above = w < 3 ? m[w + 1] << 63 : u64(0);
+                    edges[w] |= m[w] ^ ((m[w] >> 1) | above);
+                }
+            } else if (ins.op == 3) {
+                for ins.x..ins.x + ins.y : k {
+                    Range* r = &p.sparse[k];
+                    if (r.lo > 0) { boundary[int(r.lo) - 1] = true; }
+                    boundary[int(r.hi)] = true;
+                }
+            } else if (ins.op == 4) {
+                for 1..256 : b { if (context(u8(b)) != context(u8(b - 1))) { boundary[b - 1] = true; } }
+                u8 k = u8(ins.x);
+                if (k == 7 || k == 9) { boundary[0x7f] = true; }
+            }
+        }
+        for 0..256 : b { if (((edges[b >> 6] >> u64(b & 63)) & 1) != 0) { boundary[b] = true; } }
+        Classes c;
+        int id = 0;
+        for 0..256 : b {
+            c.of[b] = u8(id);
+            if (boundary[b] && b < 255) { ++id; }
+        }
+        c.n = id + 1;
+        return c;
+    }
+    function context(u8 b) -> int {
+        if (b == u8('\n')) { return 1; }
+        if ((b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) ||
+            (b >= u8('0') && b <= u8('9')) || b == u8('_')) { return 2; }
+        return 3;
+    }
+    function main() -> int {
+        Prog p;
+        Bits set;
+        set.bitmap[5] = 0x3c;
+        set.bitmap[20] = 0x81;
+        push(&p.classes, set);
+        Range r;
+        r.lo = 200; r.hi = 220;
+        push(&p.sparse, r);
+        Ins i;
+        i.op = 1; i.byte = 65; push(&p.instrs, i);
+        i.op = 2; i.x = 0; push(&p.instrs, i);
+        i.op = 3; i.y = 1; push(&p.instrs, i);
+        i.op = 4; i.x = 7; push(&p.instrs, i);
+        Classes c = classesOf(&p);
+        int h = c.n;
+        for 0..256 : b { h = (h * 31 + c.of[b]) % 1000003; }
+        print(`{h}`);
+        return h;
+    }
+    )";
+    phorm_verify::begin();
+    Runtime rt;
+    const auto result = rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
+    std::string retries;
+    for (const auto& v : phorm_verify::results())
+        if (v.invariant == "colour-retry") retries += v.function + "\n";
+    phorm_verify::end();
+    REQUIRE(result.has_value());
+    CHECK(*result == 793723);
+    CHECK(retries == "");
+}
+
 // The constant hoist runs after the phi pass, and may displace a value resident across a
 // loop to seat the constant. Here the inlined diff's sample count is precomputed ahead of
 // its unswitched loop and carried to the merge after it, where a phi takes it from the

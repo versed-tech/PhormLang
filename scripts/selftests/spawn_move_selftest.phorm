@@ -5,6 +5,7 @@
 // constructor run. The runner's allocation ledger (0 live) is half of every check: the
 // actor drops what it was given, once.
 import array;
+import atomic;
 import string;
 import testkit;
 
@@ -38,11 +39,11 @@ actor len_tracked(Tracked t) { g_tracked_len = int(len(t.data)); }
 // a parameter out (here, sending it on). The ledger is the check for all three.
 int g_started;
 int g_relayed_len;
-actor never_runs(string s, int[] a) { g_started = -1; }
+actor never_runs(string s, int[] a) { atomic_store_at(&g_started, -1); }
 actor parks(string s, int[] a) receives int {
-    g_started = int(len(s)) + int(len(a));
+    atomic_store_at(&g_started, int(len(s)) + int(len(a)));
     int m = receive();
-    g_started = m;
+    atomic_store_at(&g_started, m);
 }
 actor sink() receives string { string s = receive(); g_relayed_len = int(len(s)); }
 actor relay(string s, actor<sink>* to) { send(to, move(s)); }
@@ -78,19 +79,19 @@ function main() -> int {
 
     // Killed while parked in receive(): its arguments are dropped with its frame.
     actor<parks>* a5 = spawn(parks, string("an argument long enough to live on the heap"), mkA(3, 4));
-    while (g_started <= 0) { sleep_ms(1); }
+    while (atomic_load_at(&g_started) <= 0) { sleep_ms(1); }
     kill(a5);
     wait_for_actor(a5, 5000);
-    fails += eq_i("an actor killed in receive() had started", g_started, 43 + 2);
+    fails += eq_i("an actor killed in receive() had started", atomic_load_at(&g_started), 43 + 2);
 
     // Killed AS it parks: the kill lands while the body is between Running and
     // Suspended, so trying each live status in turn misses both and loses the kill.
     // Repeated because the window is a few instructions wide.
     int survived = 0;
     for 0..2000 : i {
-        g_started = 0;
+        atomic_store_at(&g_started, 0);
         actor<parks>* p = spawn(parks, string("an argument long enough to live on the heap"), mkA(3, 4));
-        while (g_started <= 0) { sleep_ms(0); }
+        while (atomic_load_at(&g_started) <= 0) { sleep_ms(0); }
         kill(p);
         if (!wait_for_actor(p, 5000)) { survived += 1; }
     }

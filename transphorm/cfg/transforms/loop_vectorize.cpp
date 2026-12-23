@@ -7,6 +7,7 @@
 #include <inphorm/mem_access.h>   // isMemLoad / isMemStore
 #include <inphorm/vreg.h>         // kXmmBytes, kYmmBytes
 
+#include <transphorm/field_tag.h>   // fieldTagOfWidth: a widened access keeps its field
 #include <transphorm/callable_registry.h>   // CallableInfo::purity: a lane call's callee writes nothing
 #include <transphorm/cfg_pass_timer.h>   // LoopVec::* phase attribution under PHORM_TIMINGS_DETAIL
 #include <transphorm/global_at.h>        // an arm's gather inside its global
@@ -72,6 +73,8 @@ constexpr int kDwordBits = 32;
 
 Flag kLoopVecCheckTripCap{"loop-vectorize-check-trip-cap", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                           "an overlap check of a constant-trip loop asks only the distance the whole trip covers when that is less than the vector window"};
+Flag kLoopVecSplitChecks{"loop-vectorize-split-checks", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                         "an overlap check whose pairs of accesses conflict at far-apart distances refuses each range by itself; =0 refuses everything from the lowest to the highest"};
 Flag kLoopVecDirectionalChecks{"loop-vectorize-directional-checks", FlagTier::Tuning, CacheImpact::ModuleOutput, false,
                                "an overlap check of two same-size unit-stride accesses in one block refuses only the distance at which the later access reaches ahead of the earlier one (LLVM's diff check); =0 refuses both directions"};
 // On: measured 2026-12-21 (beast, Zen 5, run-time trips): ten doubles added into a row the next
@@ -737,7 +740,8 @@ struct OverlapTerm {
 // The runtime overlap check for one pair of bases: the vector loop is entered only when
 // d = baseA - baseB lies outside [dLo, dHi], the union of its terms' refused ranges (each a
 // range of d: one sub and one unsigned compare, (d - dLo) <u (dHi - dLo + 1)). settleChecks
-// fills dLo / dHi once the part count is known; capChecksByTrip may narrow them.
+// fills dLo / dHi once the part count is known, and gives a pair whose terms' ranges lie far
+// apart one check a range; capChecksByTrip may narrow them.
 //
 // HOISTED (planHoistedChecks): d = baseA - baseB decided outside the loops enclosing this
 // one, LLVM's diff checks and hoisted range checks (LoopAccessAnalysis tryToCreateDiffCheck,
@@ -3812,6 +3816,7 @@ struct PlanRun {
     void checkDependences();
     int pairSide(const VecAccess& onA, const VecAccess& onB);
     void choosePartCount();
+    std::pair<int64_t, int64_t> refusedRange(const OverlapCheck& c, const OverlapTerm& t) const;
     void settleChecks();
     void capChecksByTrip();
     void dropProvedChecks();
@@ -6874,22 +6879,46 @@ void PlanRun::choosePartCount() {
     p.notes.push_back(std::to_string(p.parts) + " parts");
 }
 
-// Each check's refused range of d: the union (hull) of its terms', each term's window its width
-// plus the parts' reach, (P - 1) * sweep (OverlapTerm).
+// The range of d = baseA - baseB one term of check `c` refuses: its window its width plus the
+// parts' reach, (P - 1) * sweep (OverlapTerm).
+std::pair<int64_t, int64_t> PlanRun::refusedRange(const OverlapCheck& c, const OverlapTerm& t) const {
+    const int64_t w = t.width + (p.parts - 1) * c.sweep;
+    const int64_t lo = t.side > 0 ? 0 : -(w - 1);   // the refused range of D = d + off
+    const int64_t hi = t.side < 0 ? 0 : w - 1;
+    return {lo - t.off, hi - t.off};
+}
+
+// Each pair of bases' refused ranges of d, one check a range: the terms' own ranges, merged
+// where they touch or lie closer than a vector iteration's sweep (no two streams of whole
+// vectors fit between them, and one compare is cheaper than two). A single hull over them all
+// refused the distances between far-apart terms as well: two rows of one table, each read there
+// and written in a second table 2 KB on, conflict at 0 and at 2 KB either way, and the hull
+// refused every pair of rows there is, so the loop never left its scalar copy.
 void PlanRun::settleChecks() {
+    static const bool split = kLoopVecSplitChecks.asBool();
+    std::vector<OverlapCheck> settled;
     for (OverlapCheck& c : p.checks) {
         if (c.terms.empty()) throw std::logic_error("settleChecks: an overlap check with no term");
-        c.pair = static_cast<size_t>(&c - p.checks.data());
-        c.dLo = INT64_MAX;
-        c.dHi = INT64_MIN;
+        std::stable_sort(c.terms.begin(), c.terms.end(), [&](const OverlapTerm& a, const OverlapTerm& b) {
+            return refusedRange(c, a).first < refusedRange(c, b).first;
+        });
+        const size_t first = settled.size();
         for (const OverlapTerm& t : c.terms) {
-            const int64_t w = t.width + (p.parts - 1) * c.sweep;
-            const int64_t lo = t.side > 0 ? 0 : -(w - 1);   // the refused range of D = d + off
-            const int64_t hi = t.side < 0 ? 0 : w - 1;
-            c.dLo = std::min(c.dLo, lo - t.off);
-            c.dHi = std::max(c.dHi, hi - t.off);
+            const auto [lo, hi] = refusedRange(c, t);
+            if (settled.size() > first && (!split || lo - settled.back().dHi <= c.sweep)) {
+                settled.back().terms.push_back(t);
+                settled.back().dHi = std::max(settled.back().dHi, hi);
+                continue;
+            }
+            OverlapCheck one = c;
+            one.terms = {t};
+            one.dLo = lo;
+            one.dHi = hi;
+            one.pair = settled.size();
+            settled.push_back(std::move(one));
         }
     }
+    p.checks = std::move(settled);
 }
 
 // A constant trip shorter than the window: the check's window (the parts' sweeps) asks for more
@@ -10194,6 +10223,7 @@ bool WidenRun::emitBitMove(const Instruction* inp, int chunk) {
     if (p.intMemLanes.count(inp)) {   // the loop's integer data at its width: moved as they are
         Instruction c = cfgCloneRemap(in, M);
         c.size = W;
+        c.fieldTag = fieldTagOfWidth(c.fieldTag, W);
         const bool q = laneBytes == 8;
         if (isMemLoad(in.op)) {
             c.op = Op::VMOVDQU_RM;
@@ -11210,6 +11240,9 @@ bool WidenRun::emitIntLane(const Instruction* inp, int chunk) {
              : p.extLoads.count(inp) ? extendingLoadOf(in.size, p.intBytes, in.hasFlag(FLAG_SIGNED))
                                      : Op::VMOVDQU_RM;
         c.size = W;
+        // As the FP moves': one access's elements stay in its field (an extending load reads
+        // fewer bytes than W, and says nothing).
+        c.fieldTag = p.flatLoads.count(inp) || p.extLoads.count(inp) ? 0 : fieldTagOfWidth(c.fieldTag, W);
         flatChunk(inp, c, chunk, in.size);
         if (laneStore) {
             c.rs1 = in.op == Op::MOV_MI ? vectorOfImm(in.imm) : vectorOf(in.rs1);
@@ -11579,6 +11612,8 @@ void WidenRun::emitPlain(const Instruction* inp, int chunk) {
         c.op = packedMoveOf(in.op);
         c.rd = exp.mintVector(width);
         c.size = width;
+        // One access's elements stay in its field; a flat group's vector spans its members'.
+        if (!p.flatLoads.count(inp)) c.fieldTag = fieldTagOfWidth(c.fieldTag, width);
         flatChunk(inp, c, chunk, in.op == Op::MOVSD_RM ? 8 : 4);
         maskLoadIfInArm(inp, c, p.f64 ? Op::VMASKMOVPD_RM : Op::VMASKMOVPS_RM);
         M[in.rd] = c.rd;
@@ -11592,6 +11627,7 @@ void WidenRun::emitPlain(const Instruction* inp, int chunk) {
         c.op = packedMoveOf(in.op);
         c.rs1 = vectorOfFor(in.rs1, half);
         c.size = width;
+        c.fieldTag = fieldTagOfWidth(c.fieldTag, width);   // as the load's
         maskIfInArm(inp, c, p.f64 ? Op::VMASKMOVPD_MR : Op::VMASKMOVPS_MR);
         VB->instructions.push_back(c);
         return;
@@ -14076,6 +14112,7 @@ void OuterWidenRun::cloneOne(const Instruction& in, BasicBlock* nb, InstrVec& ou
             Instruction c = moved(cfgCloneRemap(in, M), k);
             c.op = packedMoveOf(in.op);
             c.size = W;
+            c.fieldTag = fieldTagOfWidth(c.fieldTag, W);   // one access, W bytes of its iterations
             if (st) {
                 c.rs1 = vectorOf(in.rs1, k, nb, out);
             } else {

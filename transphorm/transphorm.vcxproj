@@ -270,6 +270,8 @@
     <ClCompile Include="purity_analysis.cpp" />
     <ClCompile Include="ir_core.cpp" />
     <ClCompile Include="ir_instruction.cpp" />
+    <ClCompile Include="field_tag.cpp" />
+    <ClCompile Include="line_align.cpp" />
     <ClCompile Include="mem_operand.cpp" />
     <ClCompile Include="diagnostic.cpp" />
     <ClCompile Include="environment_builder.cpp" />
@@ -397,6 +399,7 @@
     <ClCompile Include="cfg\transforms\tail_recursion.cpp" />
     <ClCompile Include="cfg\transforms\direct_call.cpp" />
     <ClCompile Include="cfg\transforms\store_imm.cpp" />
+    <ClCompile Include="cfg\transforms\align_locals.cpp" />
     <ClCompile Include="cfg\transforms\copy_forward.cpp" />
     <ClCompile Include="cfg\transforms\select_setcc.cpp" />
     <ClCompile Include="cfg\transforms\switch_table.cpp" />
@@ -621,6 +624,9 @@
     <ClInclude Include="compile_context.h" />
     <ClInclude Include="global_at.h" />
     <ClInclude Include="ir_instruction.h" />
+    <ClInclude Include="field_tag.h" />
+    <ClInclude Include="line_align.h" />
+    <ClInclude Include="global_block.h" />
     <ClInclude Include="mem_operand.h" />
     <ClInclude Include="frame_slot.h" />
     <ClInclude Include="ir_serialization.h" />

@@ -13,6 +13,7 @@
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_operand_shape.h>  // opshape::operandShape -- a vector destination
+#include <transphorm/mem_operand.h>       // setMemOperand: a promoted vector's preload and write-back
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
 
@@ -111,6 +112,29 @@ struct InPlaceChain {
     const char* no;              // why it is not a chain; null when it is
 };
 
+Flag kLicmVectorMemory{"licm-vector-memory", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                       "hoist a loop-invariant vector load, and keep a vector a loop loads and stores at one address in a register, as scalar ones are"};
+
+Flag kLicmPromoteAlone{"licm-promote-alone", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+                       "try store promotion in a loop LICM found nothing to hoist from; =0 only after a hoist candidate"};
+
+// The load of the same bytes as the unmasked full-width vector store `store`; NOP for any other op.
+static Op vectorLoadOf(Op store) {
+    if (store == Op::VMOVUPD_MR) return Op::VMOVUPD_RM;
+    if (store == Op::VMOVUPS_MR) return Op::VMOVUPS_RM;
+    if (store == Op::VMOVDQU_MR) return Op::VMOVDQU_RM;
+    return OpRegistry::NOP;
+}
+
+static bool isPlainVectorStore(const Instruction& in) {
+    return in.mask == NO_REG && vectorLoadOf(in.op) != OpRegistry::NOP;
+}
+
+static bool isPlainVectorLoad(const Instruction& in) {
+    return in.mask == NO_REG &&
+           (in.op == Op::VMOVUPD_RM || in.op == Op::VMOVUPS_RM || in.op == Op::VMOVDQU_RM);
+}
+
 static std::vector<InPlaceChain> findInPlaceChains(LoopInfo* loop, const VRegSet& loopDefs,
                                                    const VRegSet& multiDefs,
                                                    const std::unordered_set<VReg>& invariantDefSet) {
@@ -203,6 +227,50 @@ static void censusInPlaceChains(CFG& cfg, LoopInfo* loop, const VRegSet& loopDef
 // scale, size and value flags all equal, and both pure, register-defining, flag-free.
 // exprKey refuses copies (no compute to save), but a chain STARTS with one, so a copy
 // is compared here directly: same source, width and flags.
+bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const std::unordered_set<const BasicBlock*>& headers) {
+    static const bool on = kLicmVectorMemory.asBool();
+    if (!on) return false;
+    auto storesVector = [](const LoopInfo& L) {
+        for (const CFGBlock* b : L.blocks)
+            if (b->irBlock)
+                for (const Instruction& in : b->irBlock->instructions)
+                    if (isPlainVectorStore(in)) return true;
+        return false;
+    };
+    struct Edge { CFGBlock* from; CFGBlock* exit; };
+    std::vector<Edge> edges;
+    std::vector<CFGBlock*> exits;   // each once: its phis are recorded before any edge moves
+    am.getResult<LoopAnalysis>(cfg);
+    for (const LoopInfo* L : LoopAnalysis::loopsInnermostFirst(cfg)) {
+        if (!L->header || !headers.count(L->header->irBlock) || !storesVector(*L)) continue;
+        for (CFGBlock* X : L->exitBlocks) {
+            bool shared = false;
+            for (const CFGBlock* p : X->predecessors) shared |= !L->contains(p);
+            if (!shared || !X->irBlock) continue;
+            for (CFGBlock* p : X->predecessors)
+                if (L->contains(p)) edges.push_back({p, X});
+            if (std::find(exits.begin(), exits.end(), X) == exits.end()) exits.push_back(X);
+        }
+    }
+    if (edges.empty()) return false;
+    std::vector<PhiFixup> fixups;
+    recordPhiFixups(exits, "vector-loop-exit", fixups);
+    for (const Edge& e : edges) {
+        BasicBlock* own = cfgMakeBlock(cfg, "vec.loop.exit").ir;
+        own->instructions.push_back(Instr::jmp(e.exit->irBlock));
+        if (cfgRetargetEdges(*e.from->irBlock, e.exit->irBlock, own) == 0)
+            throw std::logic_error("dedicateVectorLoopExits: " + blockId(e.from) + " reaches " + blockId(e.exit) +
+                                   " through no branch");
+        for (PhiFixup& f : fixups)
+            if (f.block == e.exit->irBlock)
+                for (auto& edge : f.edges)
+                    if (edge.first == e.from->irBlock) edge.first = own;
+    }
+    cfg.rebuildEdges();
+    applyPhiFixups(fixups);
+    return true;
+}
+
 static bool sameComputation(const Instruction& a, const Instruction& b, const Function& fn) {
     if (a.op == Op::MOV_RR || b.op == Op::MOV_RR)
         return a.op == b.op && a.rs1 == b.rs1 && a.rs2 == NO_REG && b.rs2 == NO_REG &&
@@ -392,6 +460,8 @@ bool LoopInvariantCodeMotion::run(CFG& cfg, AnalysisManager& am) {
     hoistedCount_ = 0;
     gateLive_ = LicmGateLiveness{};
     speculateVectorOps_ = !firstStayingLegacyInYmm(cfg);
+    static const bool vectorMemory = kLicmVectorMemory.asBool();
+    vectorMemory_ = vectorMemory && speculateVectorOps_;
     std::optional<VRegMinter> runMinter;
     { CFG_PASS_TIME("LICM::Minter"); runMinter.emplace(cfg); }
     minter_ = &*runMinter;
@@ -522,7 +592,10 @@ bool LoopInvariantCodeMotion::processLoop(CFG& cfg, LoopInfo* loop, AnalysisMana
     static const bool chainCensus = kLicmChainCensus.asBool();
     if (chainCensus)
         censusInPlaceChains(cfg, loop, r.loopDefs, r.multiDefs, r.invariantDefSet);
-    if (r.invariantInstrs.empty()) return false;
+    if (r.invariantInstrs.empty()) {   // nothing to hoist, but the loop may still accumulate in memory
+        static const bool promoteAlone = kLicmPromoteAlone.asBool();
+        return promoteAlone && r.promote();
+    }
 
     r.prepareHoist();
     CFG_PASS_TIME("LICM::Hoist");
@@ -2326,10 +2399,12 @@ static bool loopAccessesExclusive(const MemoryLocation& p, LoopInfo* loop,
             if (ar == AliasResult::MustAlias) {
                 ++accesses;
                 if (b->kind == MemoryAccessKind::Def) ++stores;
-                Op o = b->block->irBlock->instructions[b->instrIndex].op;
+                const Instruction& at = b->block->irBlock->instructions[b->instrIndex];
+                const Op o = at.op;
                 if (o == Op::MOV_RM || o == Op::MOVX_RM || o == Op::MOV_MR) ++gprVotes;
                 else if (o == Op::MOVSD_RM || o == Op::MOVSD_MR ||
-                         o == Op::MOVSS_RM || o == Op::MOVSS_MR) ++fpVotes;
+                         o == Op::MOVSS_RM || o == Op::MOVSS_MR ||
+                         isPlainVectorLoad(at) || isPlainVectorStore(at)) ++fpVotes;
             }
         }
         if (!ok) {
@@ -2495,11 +2570,12 @@ static CFGBlock* promotionPreloadBlock(CFG& cfg, LoopInfo* loop, const MemoryLoc
 }
 
 // A promoted location's access family: one per location.
-enum class PromoteCls { GPR, DBL, FLT };
+enum class PromoteCls { GPR, DBL, FLT, VEC };
 
 // Collect the MustAlias load/store sites + classify the access op family.
 // Handles GPR (MOV_RM/MOV_MR) and scalar FP (MOVSD_RM/MOVSD_MR for double,
-// MOVSS_RM/MOVSS_MR for float). A location has one type, so all sites must
+// MOVSS_RM/MOVSS_MR for float), and with `vectors` the unmasked vector moves, whose register
+// holds the same bytes whichever of them reads it. A location has one type, so all sites must
 // share a family; bail on anything else (a fused / indexed / converting form).
 //
 // THE ACCESS, not a (block, index) pair. A site is chosen solely by
@@ -2508,7 +2584,7 @@ enum class PromoteCls { GPR, DBL, FLT };
 // to keep in step with this one.
 static bool promotionSites(CFG& cfg, const MemoryLocation& p,
                            const std::vector<const MemoryAccess*>& accs,
-                           const MemorySSAResult& mssa,
+                           const MemorySSAResult& mssa, bool vectors,
                            std::vector<const MemoryAccess*>& loadSites,
                            std::vector<const MemoryAccess*>& storeSites,
                            PromoteCls& cls, bool& promotedSigned) {
@@ -2528,6 +2604,7 @@ static bool promotionSites(CFG& cfg, const MemoryLocation& p,
                      in.op == Op::MOVX_RM)  c = Cls::GPR;
             else if (in.op == Op::MOVSD_RM) c = Cls::DBL;
             else if (in.op == Op::MOVSS_RM) c = Cls::FLT;
+            else if (vectors && isPlainVectorLoad(in)) c = Cls::VEC;
             else return false;
             if (!noteCls(c)) return false;
             loadSites.push_back(b);
@@ -2536,6 +2613,7 @@ static bool promotionSites(CFG& cfg, const MemoryLocation& p,
             if      (in.op == Op::MOV_MR)   c = Cls::GPR;
             else if (in.op == Op::MOVSD_MR) c = Cls::DBL;
             else if (in.op == Op::MOVSS_MR) c = Cls::FLT;
+            else if (vectors && isPlainVectorStore(in)) c = Cls::VEC;
             else return false;
             if (!noteCls(c)) return false;
             storeSites.push_back(b);
@@ -2594,7 +2672,7 @@ bool LoopInvariantCodeMotion::doPromote(CFG& cfg, LoopInfo* loop,
     std::vector<const MemoryAccess*> loadSites, storeSites;
     Cls cls = Cls::GPR;
     bool promotedSigned = false;
-    if (!promotionSites(cfg, p, accs, mssa, loadSites, storeSites, cls, promotedSigned))
+    if (!promotionSites(cfg, p, accs, mssa, vectorMemory_, loadSites, storeSites, cls, promotedSigned))
         return false;
     const bool isFP = (cls != Cls::GPR);
 
@@ -2602,7 +2680,7 @@ bool LoopInvariantCodeMotion::doPromote(CFG& cfg, LoopInfo* loop,
     const int32_t off = static_cast<int32_t>(p.offset);
     // A promoted location is one register's load or store; a wider one here would have
     // its width truncated into the promoted scalar.
-    if (p.size > 32)
+    if (p.size > 64)
         throw std::runtime_error("LICM promote: a " + std::to_string(p.size) + "-byte location is no register's width");
     const uint8_t sz = static_cast<uint8_t>(p.size);
 
@@ -2615,7 +2693,18 @@ bool LoopInvariantCodeMotion::doPromote(CFG& cfg, LoopInfo* loop,
     // a float, MOVSD / MOVSS), and the SSA-reconstruction rename below carries both to
     // s's phis.
     VRegMinter& minter = *minter_;
-    const VReg s = isFP ? minter.mintXmm(sz) : minter.mint(sz, promotedSigned);
+    const VReg s = cls == Cls::VEC ? minter.mintVector(sz)
+                 : isFP            ? minter.mintXmm(sz)
+                                   : minter.mint(sz, promotedSigned);
+    // A vector's write-back is one of the loop's own stores at the invariant address, and its
+    // preload that store's load: they keep the store's alias tags.
+    std::optional<Instruction> vecStore;
+    if (cls == Cls::VEC) {
+        vecStore = storeSites.front()->block->irBlock->instructions[storeSites.front()->instrIndex];
+        if (root == NO_REG) setMemOperand(*vecStore, SlotAddr{FrameSlotId{static_cast<uint32_t>(p.frameSlot)}, off});
+        else setMemOperand(*vecStore, RegAddr{root, NO_REG, 0, off, 0});
+        vecStore->rs1 = s;
+    }
 
     // Rewrite in place (no index shift): load `t = <mov> [p]` -> `t = COPY s`;
     // store `<mov> [p], val` -> `s = COPY val` (the *_MR value is rs1). isFP
@@ -2661,7 +2750,14 @@ bool LoopInvariantCodeMotion::doPromote(CFG& cfg, LoopInfo* loop,
         // is what makes a frame-slot field promotable at all -- synthesising a base
         // with `lea` here is the hazard the decline above documents, because the
         // allocator may colour that base into a register this access is about to read.
-        if      (p.root == NO_REG && isFP)
+        if (vecStore) {
+            ld = *vecStore;
+            ld.op = vectorLoadOf(vecStore->op);
+            ld.rs1 = NO_REG;
+            ld.rd = s;
+            setMemOperand(ld, memOperand(*vecStore));
+        }
+        else if (p.root == NO_REG && isFP)
             ld = Instr::fp_rm_slot_at(s, FrameSlotId{static_cast<uint32_t>(p.frameSlot)}, sz, off);
         else if (p.root == NO_REG)
             ld = Instr::load_rm_slot_at(s, FrameSlotId{static_cast<uint32_t>(p.frameSlot)},
@@ -2698,7 +2794,8 @@ bool LoopInvariantCodeMotion::doPromote(CFG& cfg, LoopInfo* loop,
         if (!X->irBlock) continue;
         Instruction st;
         // Slot-form writeback, paired with the slot-form preload above.
-        if      (p.root == NO_REG && isFP)
+        if      (vecStore) st = *vecStore;
+        else if (p.root == NO_REG && isFP)
             st = Instr::fp_mr_slot_at(FrameSlotId{static_cast<uint32_t>(p.frameSlot)}, s, sz, off);
         else if (p.root == NO_REG)
             st = Instr::mov_mr_slot_at(FrameSlotId{static_cast<uint32_t>(p.frameSlot)},
@@ -2780,7 +2877,7 @@ bool LoopInvariantCodeMotion::doPromote(CFG& cfg, LoopInfo* loop,
     PROMO_TRACE("PROMOTED %s: s=%d root=%d off=%d cls=%s loadBlock=%s loads=%zu stores=%zu exits=%zu\n",
                 cfg.function ? cfg.function->name.c_str() : "?",
                 (int)s.num(), (int)root.num(), off,
-                cls == Cls::DBL ? "DBL" : (cls == Cls::FLT ? "FLT" : "GPR"),
+                cls == Cls::DBL ? "DBL" : cls == Cls::FLT ? "FLT" : cls == Cls::VEC ? "VEC" : "GPR",
                 blockId(loadBlock).c_str(),
                 loadSites.size(), storeSites.size(), loop->exitBlocks.size());
     // The LOCATION, not just `root`/`off`: a slot-form location has no base register,
@@ -2935,7 +3032,8 @@ bool LoopInvariantCodeMotion::isLoopInvariant(
     // stores, would otherwise be reloaded every iteration.
     static const bool fpLoads = kLicmFpLoads.asBool();
     const bool isHoistableLoad = InstrAccess::isGprMemLoad(instr.op) ||
-        (fpLoads && (instr.op == Op::MOVSD_RM || instr.op == Op::MOVSS_RM));
+        (fpLoads && (instr.op == Op::MOVSD_RM || instr.op == Op::MOVSS_RM)) ||
+        (vectorMemory_ && isPlainVectorLoad(instr));
 
     // A loop-invariant PURE CALL is hoistable on the same terms as a load.
     // The opcode table has to call every CALL impure because an opcode

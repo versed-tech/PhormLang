@@ -39,7 +39,7 @@ CoffSection coffSection(SectionKind kind) {
     switch (kind) {
         case SectionKind::Code:         return {".text",  kCntCode | kAlign64 | kMemExecute | kMemRead};
         case SectionKind::ReadOnlyData: return {".rdata", kCntInitData | kAlign8 | kMemRead};
-        case SectionKind::Data:         return {".data",  kCntInitData | kAlign16 | kMemRead | kMemWrite};
+        case SectionKind::Data:         return {".data",  kCntInitData | kAlign64 | kMemRead | kMemWrite};
         // The exception directory's RUNTIME_FUNCTION entries: three 4-byte RVAs each.
         case SectionKind::UnwindTable:  return {".pdata", kCntInitData | kAlign4 | kMemRead};
         case SectionKind::UnwindInfo:   return {".xdata", kCntInitData | kAlign8 | kMemRead};

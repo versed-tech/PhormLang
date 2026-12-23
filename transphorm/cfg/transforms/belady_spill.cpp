@@ -2551,6 +2551,9 @@ struct BeladyRun {
     CFGBlock* currentEdge(CFGBlock* P, CFGBlock* S);
     VRegSet memoryPhisAtDef();
     static void eraseAll(std::vector<Site>& sites);
+    // The constants the const hoist moved to a preheader's tail.
+    VRegSet hoistedConstants;
+    size_t dropStorePos(CFGBlock* P, VReg v);
     void collectDropStores();
     void dropUnheldStores();
     void indexSlotEvents();
@@ -6238,6 +6241,7 @@ void BeladyRun::hoistFreeConstants() {
             size_t at = tailInsertPos(ph->irBlock);
             for (const Instruction& I : lifted) phIns.insert(phIns.begin() + (at++), I);
             for (const Move& m : moves) {
+                hoistedConstants.insert(m.v);
                 Wexit[ph->id].gpr.insert(m.v);
                 for (CFGBlock* LB : L->blocks) {
                     if (!LB->reachable) continue;
@@ -6344,6 +6348,19 @@ void BeladyRun::storeAfterDefs() {
     }
 }
 
+// Where `v`, dropped on the edge out of P, is stored: at P's tail, but ahead of the constants the
+// const hoist put there. It dropped `v` to seat one of them, so after them both would be live.
+size_t BeladyRun::dropStorePos(CFGBlock* P, VReg v) {
+    const auto& ins = P->irBlock->instructions;
+    size_t at = tailInsertPos(P->irBlock);
+    while (at > 0) {
+        const VReg d = InstrAccess::getDef(ins[at - 1]);
+        if (d == NO_REG || d == v || !hoistedConstants.count(d)) break;
+        --at;
+    }
+    return at;
+}
+
 // Steps 3b and 4: the edges a deferred value is dropped on, and connect -- every CFG edge
 // reconciled -- with its coupling code placed.
 void BeladyRun::connectEdges() {
@@ -6371,8 +6388,7 @@ void BeladyRun::connectEdges() {
                         dropEdgesOf[v].push_back({P, S});
                         if (P->successors.size() != 1) continue;
                         auto& ins = P->irBlock->instructions;
-                        ins.insert(ins.begin() + static_cast<ptrdiff_t>(tailInsertPos(P->irBlock)),
-                                   slotStoreOf(v));
+                        ins.insert(ins.begin() + static_cast<ptrdiff_t>(dropStorePos(P, v)), slotStoreOf(v));
                         CFG_DEBUG_PRINT("BeladySpill", "  store-at-drop v%d at %s's tail (edge to %s)\n",
                                         static_cast<int>(v.num()), blockId(P).c_str(), blockId(S).c_str());
                     }

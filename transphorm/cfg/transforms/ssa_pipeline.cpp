@@ -107,6 +107,7 @@
 #include <transphorm/cfg/transforms/spill_in_place.h>
 #include <transphorm/cfg/transforms/spilled_phi_lower.h>
 #include <transphorm/cfg/transforms/sra.h>
+#include <transphorm/cfg/transforms/align_locals.h>
 #include <transphorm/cfg/transforms/store_imm.h>         // foldStoreImmediates, foldStoreCrossFileMoves
 #include <transphorm/cfg/transforms/store_to_load.h>
 #include <transphorm/cfg/transforms/strength_reduce.h>   // relocated mid-level block (PHORM_MIDLEVEL_SSA)
@@ -2522,6 +2523,7 @@ static LocalsReach localsReach(const CFG& cfg) {
                     if (e.hasFlag(FLAG_FRAME_SLOT) && e.disp < 0) reach(-static_cast<int64_t>(e.disp));
         }
     }
+    if (fn->alignedLocalsReach > 0) reach(fn->alignedLocalsReach);
     for (const auto& sp : fn->suspendPoints)
         for (const auto& ls : sp.liveSlots)
             if (ls.stackOffset < 0) reach(-static_cast<int64_t>(ls.stackOffset));
@@ -10015,6 +10017,7 @@ struct SsaUnrollRecord {
     bool didFullUnroll = false;
     bool didEarlyExitUnroll = false;
     std::unordered_set<const BasicBlock*> madeInnermost{};
+    bool vectorized = false;   // the loop vectorizer's main slot changed the function
 };
 
 // The colouring's state, from the colourer to the rewrite: the values it left to be saved
@@ -10813,7 +10816,7 @@ static void licmAfterVectorize(CFG& cfg, AnalysisManager& am) {
 // what follows it on the copies, and loop reversal.
 void SsaPipeline::unrollAndVectorize(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u) {
     auto& [runLoopUnroll, kGpr, kXmm, didEqExitUnroll, didUnroll, didFullUnroll,
-           didEarlyExitUnroll, madeInnermost] = u;
+           didEarlyExitUnroll, madeInnermost, vectorizedMain] = u;
     // 2.097. An equality-exit loop (`iv' == c`, power-of-two step) unrolls gcc's way
     // (eq_exit_unroll.h): the unroller below only takes ordered counted loops.
     if (runLoopUnroll_)
@@ -10856,6 +10859,7 @@ void SsaPipeline::unrollAndVectorize(CFG& cfg, AnalysisManager& am, SsaUnrollRec
         runSsaPass(PassId::SsaLoopVectorize, cfg, am, [&]() -> bool {
             vectorized = runLoopVectorizer(cfg, am);
             return vectorized; });
+    vectorizedMain = vectorized;
     if (vectorized) licmAfterVectorize(cfg, am);
     // What the vectorizer replaced is left dead (a grouped body's members' scalar address
     // chains: 44 of the 70 instructions in tiled_unroll4's 512 vector loop), and the unroller
@@ -11425,7 +11429,7 @@ static bool reassocLate() { return reassocOrder() == "late" || reassocOrder() ==
 // made innermost, the second ParallelAcc / induction-rebase runs, and SLP.
 void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u) {
     auto& [runLoopUnroll, kGpr, kXmm, didEqExitUnroll, didUnroll, didFullUnroll,
-           didEarlyExitUnroll, madeInnermost] = u;
+           didEarlyExitUnroll, madeInnermost, vectorizedMain] = u;
     auto simplify = [&]() -> bool { return postUnrollSimplify(cfg, am); };
     if (didFullUnroll && reassocEarly())
         runSsaPass(PassId::SsaPostUnrollSimplify, cfg, am, simplify);
@@ -11457,7 +11461,16 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
                 only.insert(bodies.begin(), bodies.end());
                 return lateVectorized;
             });
-        if (lateVectorized) licmAfterVectorize(cfg, am);
+        // Full unrolling turned an inner vector loop into one vector operation: what the loop
+        // around it reads or accumulates at one address moves out of it now, before the
+        // unroller copies the body.
+        bool splitExits = false;
+        if (runVectorize_)
+            runSsaPass(PassId::SsaVectorLoopExits, cfg, am, [&]() -> bool {
+                splitExits = dedicateVectorLoopExits(cfg, am, only);
+                return splitExits;
+            });
+        if (lateVectorized || vectorizedMain) licmAfterVectorize(cfg, am);
         std::unordered_set<const BasicBlock*> lateInnermost;
         if (unrollSlot(cfg, am, u, PassId::SsaLateUnroll, &only, lateInnermost))
             runSsaPass(PassId::SsaPostUnrollSimplify, cfg, am, simplify);
@@ -11531,7 +11544,7 @@ static bool fpLoadFoldOn(bool optDefault) {
 // vectorizer's gathers.
 void SsaPipeline::lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRecord& u) {
     const auto& [runLoopUnroll, kGpr, kXmm, didEqExitUnroll, didUnroll, didFullUnroll,
-                 didEarlyExitUnroll, madeInnermost] = u;
+                 didEarlyExitUnroll, madeInnermost, vectorizedMain] = u;
     bool didOSR = false;   // set by LSR's operator-strength-reduction step (B.1)
     // With IVOPTS run ahead of the unroller, the vector loops keep what it chose: re-pricing an
     // unrolled body charges every copy's indexed access (addrCost x U) against one pointer
@@ -12078,6 +12091,13 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     runSsaPass(PassId::SsaLargeCopyCalls, cfg, am, [&]() -> bool {
         return largeCopiesToCalls(cfg, am.getCallableRegistry()) != 0;
     });
+
+    if (runVectorize_)
+        runSsaPass(PassId::SsaWideBlockMoves, cfg, am, [&]() -> bool { return widenBlockMoves(cfg) != 0; });
+
+    // Past every pass that knows a local by its slot.
+    if (runVectorize_)
+        runSsaPass(PassId::SsaAlignLocals, cfg, am, [&]() -> bool { return alignLocals(cfg) != 0; });
 
     // Last of the optimizations: see narrowWideLoads for why nothing may follow it
     // that adds a use. CallSplits' copies come after, and only forward the value.

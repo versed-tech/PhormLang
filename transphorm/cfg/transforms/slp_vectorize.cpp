@@ -6,6 +6,7 @@
 #include <inphorm/vreg.h>            // kXmmBytes, kYmmBytes, kZmmBytes: SLP's tree widths
 #include <inphorm/x64_regs.h>        // isVirtualReg
 
+#include <transphorm/field_tag.h>   // fieldTagOfWidth: a widened access keeps its field
 #include <transphorm/cfg_pass_timer.h>   // the driver's phases under PHORM_COMPILE_TIMINGS
 #include <transphorm/frame_slot.h>        // frameSlotKind: a call's outgoing argument area
 #include <transphorm/ir_access.h>
@@ -2550,6 +2551,14 @@ struct SlpBlock {
     mutable std::optional<std::unordered_map<VReg, std::vector<Reader>>> readers_;
 };
 
+// The field tag of one access made of these: their common field at the vector's width, or 0.
+static uint32_t commonFieldTag(const std::vector<const Instruction*>& lanes, uint8_t width) {
+    const uint32_t tag = lanes.front()->fieldTag;
+    for (const Instruction* in : lanes)
+        if (in->fieldTag != tag) return 0;
+    return fieldTagOfWidth(tag, width);
+}
+
 // The tree as vector code at its last store's place; the scalar stores go, and the scalar
 // code that fed them is left to DCE.
 // A load of `size` bytes as `op` from `lane`'s address: a load, or a fused op whose memory
@@ -2754,6 +2763,7 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
                 out.push_back(slpLoadFrom(*n.lanes.front(),
                                           e.fp ? (e.bytes == 8 ? Op::VMOVUPD_RM : Op::VMOVUPS_RM) : Op::VMOVDQU_RM,
                                           rd, W));
+                out.back().fieldTag = commonFieldTag(n.lanes, W);
                 break;
             case SlpNodeKind::SplatLoad: {   // broadcast, or the element into lane 0, then everywhere
                 if (isPlainFpMove(n.lanes.front()->op) && (W >= kYmmBytes || e.bytes == 4)) {
@@ -2885,6 +2895,7 @@ void emitTree(CFG& cfg, BasicBlock* blk, const CFGBlock* where, const SlpTree& t
     st.op = e.fp ? packedMoveOf(st.op) : Op::VMOVDQU_MR;
     st.rs1 = vec[static_cast<size_t>(t.root)];
     st.size = W;
+    st.fieldTag = commonFieldTag(t.stores, W);
     out.push_back(st);
     std::unordered_map<VReg, VReg> rename;
     for (const SlpTree::Live& lv : t.live) {
@@ -3115,6 +3126,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
         st.op = r.elem.fp ? packedMoveOf(st.op) : Op::VMOVDQU_MR;
         st.rs1 = vec[static_cast<size_t>(r.root)];
         st.size = W;
+        st.fieldTag = commonFieldTag(r.stores, W);
         body.push_back(st);
     }
     // A bundle's initial values: one gather node, or a splat when they are one constant, emitted as

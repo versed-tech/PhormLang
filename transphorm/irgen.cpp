@@ -3,6 +3,9 @@
 // ============================================================================
 
 #include <transphorm/irgen.h>
+#include <transphorm/field_tag.h>
+#include <transphorm/line_align.h>
+#include <transphorm/cfg/transforms/align_locals.h>   // kLineSlack
 
 #include <platphorm/comptime_debug.h>  // COMPTIME_LOG (freeze/thaw tracing)
 #include <platphorm/flag_registry.h>   // Flag: inline-growth-suspendable
@@ -3180,6 +3183,7 @@ IRGen::IRGen2Context IRGen::saveContext() {
     ctx.homeSource = homeSource_;
     ctx.bufferElemBytes = std::move(bufferElemBytes_);
     bufferElemBytes_.clear();
+    fieldAddrs_.clear();   // held for one statement: nothing to give back
     ctx.scopes = std::move(scopes_);
     ctx.nextScopeId = nextScopeId_;
     ctx.scopeIdStack = std::move(scopeIdStack_);
@@ -3190,6 +3194,7 @@ IRGen::IRGen2Context IRGen::saveContext() {
     stmtTempScopes_.clear();
     ctx.stackOffset = stackOffset_;
     ctx.stackInlineOffsets = std::move(stackInlineOffsets_);
+    ctx.lineSlots = std::move(lineSlots_);
     ctx.maxOutgoingArgs = maxOutgoingArgs_;
     ctx.pendingTemporaries = std::move(pendingTemporaries_);
     ctx.loopStack = std::move(loopStack_);
@@ -3219,6 +3224,7 @@ void IRGen::restoreContext(IRGen2Context&& ctx) {
     currentFnModule_ = ctx.currentFnModule;
     homeSource_ = ctx.homeSource;
     bufferElemBytes_ = std::move(ctx.bufferElemBytes);
+    fieldAddrs_.clear();
     scopes_ = std::move(ctx.scopes);
     nextScopeId_ = ctx.nextScopeId;
     scopeIdStack_ = std::move(ctx.scopeIdStack);
@@ -3228,6 +3234,7 @@ void IRGen::restoreContext(IRGen2Context&& ctx) {
     stmtTempScopes_ = std::move(ctx.stmtTempScopes);
     stackOffset_ = ctx.stackOffset;
     stackInlineOffsets_ = std::move(ctx.stackInlineOffsets);
+    lineSlots_ = std::move(ctx.lineSlots);
     maxOutgoingArgs_ = ctx.maxOutgoingArgs;
     pendingTemporaries_ = std::move(ctx.pendingTemporaries);
     loopStack_ = std::move(ctx.loopStack);
@@ -3257,6 +3264,7 @@ void IRGen::resetFunctionState(Function* func) {
     gprInUse_.fill(false);
     xmmInUse_.fill(false);
     bufferElemBytes_.clear();   // keyed by vreg, and vregs restart in every function
+    fieldAddrs_.clear();
     frameAudit_ = {};
     // Registers are numbered per Function from kFirstVirtualReg, by the Function's own mint;
     // a body is generated into a Function holding none yet.
@@ -3266,6 +3274,7 @@ void IRGen::resetFunctionState(Function* func) {
                                + std::to_string(func->vregWatermark()));
     stackOffset_ = 0;
     stackInlineOffsets_.clear();
+    lineSlots_.clear();
     nrvoReturnTemps_.clear();   // frame slots: this function's own
     nrvoReturnDepth_ = 0;
     maxOutgoingArgs_ = 0;
@@ -3375,8 +3384,7 @@ void IRGen::initFunctionEntry(Function* func) {
         // Getting this wrong is silent rather than fatal: every `string` would
         // come back empty, its buffer freed on the way out, while integer
         // returns keep passing.
-        int32_t retSlot = allocStack(static_cast<int32_t>(func->returnType->size),
-                                     static_cast<int32_t>(func->returnType->alignment));
+        int32_t retSlot = allocSlotFor(func->returnType);
         func->aggRetSlotVReg = allocGprWord();     // frame address of the slot
         emitFrameAddr(func->aggRetSlotVReg, retSlot);
     } else if (func->returnType && func->returnType->returnByAddress()) {
@@ -4206,6 +4214,40 @@ void IRGen::markInBuffer(Instruction& in) {
         in.setFlag(FLAG_IN_BUFFER);
 }
 
+void IRGen::noteFieldAddr(VReg addr, TypeInfo::ConstPointer structType, size_t field) {
+    const TypeInfo* s = structType->unwrap();
+    const uint32_t tag = makeFieldTag(s->name.c_str(), field);
+    if (tag != 0) fieldAddrs_[addr] = {tag, static_cast<uint32_t>(s->fields.types[field]->size)};
+}
+
+// `addr`, an element of the fixed buffer at `array`: in the field the buffer is in.
+void IRGen::noteFieldElement(VReg addr, VReg array, TypeInfo::ConstPointer container, size_t elemSize) {
+    if (!container || !container->unwrap()->isBuffer()) return;
+    auto it = fieldAddrs_.find(array);
+    if (it == fieldAddrs_.end()) return;
+    const uint32_t tag = it->second.tag;
+    fieldAddrs_[addr] = {tag, static_cast<uint32_t>(elemSize)};
+}
+
+void IRGen::tagFieldAccess(Instruction& in) {
+    if (!hasMemOperand(in.op)) return;
+    const MemOperand m = memOperand(in);
+    const RegAddr* r = std::get_if<RegAddr>(&m);
+    if (!r || r->index != NO_REG) return;
+    auto it = fieldAddrs_.find(r->base);
+    if (it == fieldAddrs_.end()) return;
+    if (r->disp >= 0 && static_cast<uint64_t>(r->disp) + in.operandBytes() <= it->second.bytes)
+        in.fieldTag = fieldTagOfWidth(it->second.tag, in.operandBytes());
+}
+
+// The access just emitted reads the whole of a scalar field.
+void IRGen::tagLastFieldAccess(TypeInfo::ConstPointer structType, size_t field) {
+    Instruction& in = currentBlock_->instructions.back();
+    if (!isScalarAccessOp(in.op))
+        throw std::logic_error("tagLastFieldAccess: not a scalar access: " + renderInstr(in));
+    in.fieldTag = fieldTagOfWidth(makeFieldTag(structType->unwrap()->name.c_str(), field), in.operandBytes());
+}
+
 // Tags the access just emitted with `valueType`'s alias class (FLAG_TBAA_*). Opt-in:
 // an untagged access aliases everything, so a value with no single class, or one
 // moved in more than one access (an odd-sized struct), stays untagged.
@@ -4488,8 +4530,7 @@ void IRGen::emitMemcpy(VReg destReg, VReg srcReg, size_t bytes) {
 }
 
 VReg IRGen::emitPrivateCopy(VReg srcAddr, TypeInfo::ConstPointer type) {
-    int32_t copyOffset = allocStack(static_cast<int32_t>(type->size),
-                                    static_cast<int32_t>(type->alignment));
+    int32_t copyOffset = allocSlotFor(type);
     VReg destAddr = allocGprWord();
     emitFrameAddr(destAddr, copyOffset);
     emitMemcpy(destAddr, srcAddr, type->size);
@@ -5155,8 +5196,7 @@ int32_t IRGen::emitSaveOldValue(VReg addrReg, TypeInfo::ConstPointer type) {
 }
 
 int32_t IRGen::emitMoveAside(VReg addrReg, TypeInfo::ConstPointer type) {
-    int32_t oldSlot = allocStack(static_cast<int32_t>(type->size),
-                                 static_cast<int32_t>(type->alignment));
+    int32_t oldSlot = allocSlotFor(type);
     // WIDTH-TEST: both arms copy `size` bytes from the address; this picks the copy.
     if (type->size > 8) {
         VReg oldSlotAddr = allocGprWord();
@@ -6136,6 +6176,27 @@ int32_t IRGen::allocStack(int32_t size, int32_t align) {
     return stackOffset_;
 }
 
+int32_t IRGen::allocSlotFor(TypeInfo::ConstPointer type) {
+    return allocSlotAligned(type, static_cast<int32_t>(type->alignment));
+}
+
+int32_t IRGen::allocSlotAligned(TypeInfo::ConstPointer type, int32_t align) {
+    const int32_t size = static_cast<int32_t>(type->size);
+    if (!startsOnCacheLine(type)) return allocStack(size, align);
+    const int32_t slot = allocStack(size, static_cast<int32_t>(kCacheLineBytes));
+    allocStack(kLineSlack, 8);
+    lineSlots_.insert(slot);
+    return slot;
+}
+
+// alignLocals moves every local it finds recorded with such a type, so a slot recorded without
+// the spare bytes would be moved onto its neighbour.
+void IRGen::requireLineSlot(int32_t slot, TypeInfo::ConstPointer type) const {
+    if (startsOnCacheLine(type) && !lineSlots_.count(slot))
+        throw std::logic_error("IRGen: the slot at " + std::to_string(slot) + " of type '" + type->name.c_str() +
+                               "' was not allocated by allocSlotFor");
+}
+
 VReg IRGen::allocStackSlot(int32_t size, int32_t align) {
     // Allocate stack space and return a register holding the address
     int32_t offset = allocStack(size, align);
@@ -6207,8 +6268,7 @@ IRGen::Home IRGen::aliasNrvoOrAllocStack(ISymbol name, TypeInfo::ConstPointer ty
         traceDestSlot(name.c_str(), "aliases (block-expression NRVO)", blockNrvoDest_.addr);
         return Home::ofRegister(blockNrvoDest_.addr, type, true);
     }
-    const int32_t slot = allocStack(static_cast<int32_t>(type->size),
-                                    static_cast<int32_t>(type->alignment));
+    const int32_t slot = allocSlotFor(type);
     // THE one place a var-decl's own slot is claimed, so the layout marker belongs
     // here rather than in each per-type branch of genVarDecl: this covers structs,
     // enums and any future kind in a single call. NRVO needs no separate check --
@@ -6233,6 +6293,7 @@ VReg IRGen::slotAddrReg(const Home& home) {
 // PHORM_VERIFY the expression making it is recorded for the borrow frame audit.
 int64_t IRGen::markOwnedTemp(int32_t offset, TypeInfo::ConstPointer type) {
     const int64_t scopeId = tempScopeId();
+    requireLineSlot(offset, type);
     emit(Instr::stack_alloc(offset, scopeId, type));
     scopesWithOwnedSlots_.insert(scopeId);
     // Recorded even with no expression (null maker, not compared): a caller that knows the
@@ -6248,8 +6309,7 @@ int32_t IRGen::allocOwnedSlot(TypeInfo::ConstPointer type) {
     // (ownedSlotOf) so the consumer can emit a CONSUME_SLOT when it takes ownership
     // (e.g. genVarDecl binding the value to a variable). Centralised so
     // individual emit sites don't have to remember the marker invariant.
-    int32_t offset = allocStack(static_cast<int32_t>(type->size),
-                                static_cast<int32_t>(type->alignment));
+    int32_t offset = allocSlotFor(type);
     if (types_.needsCleanup(type)) {
         // THE SLOT IS TAGGED WITH tempScopeId(): the enclosing statement's
         // temporary scope when made directly at statement level, else the
@@ -6402,6 +6462,7 @@ void IRGen::emitSlotLayoutMarker(int32_t stackOffset, TypeInfo::ConstPointer typ
     // to `structMarkerOffsets_`, and get no suspend checkpoint. Deliberately no
     // zero-init and no `scopesWithOwnedSlots_` bookkeeping either -- there is
     // nothing here to reclaim.
+    requireLineSlot(stackOffset, type);
     emit(Instr::stack_alloc(stackOffset, currentScopeId(), type));
 }
 

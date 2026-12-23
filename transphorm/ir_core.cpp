@@ -13,6 +13,7 @@
 #include <transphorm/compile_context.h>
 #include <transphorm/compile_timing.h>               // Probe: per-block cost of Function::clone
 #include <transphorm/global_at.h>
+#include <transphorm/line_align.h>
 #include <transphorm/module_reader.h>  // ModuleInterface full def: CompileContext's import-interface cache dtor
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>  // kLazyIrDebug (rodata-entry provenance trace)
@@ -1014,16 +1015,17 @@ void CompileContext::addImportedGlobals(ISymbol module, GlobalDataSegment seg) {
     // Place a dep's OWN 0-based block into this consumer's buffer layout.
     // Whole-segment copy -- the dep's offsets stay module-local (a served body's disp matches them); only
     // the BASE is a consumer decision. Idempotent: a repeat import (transitive re-encounter) is a no-op so
-    // the block is stored ONCE. 8-align the base so the segment's internal alignment survives placement.
+    // the block is stored ONCE. The base is on a cache line, so the segment's internal alignment (up
+    // to a line: startsOnCacheLine) survives placement.
     //
     // THE TOTAL IS KEPT ALIGNED TOO, because it is not just a size: every reader takes it as the OWN
     // block's base (interpreter, JIT, TLS). Left at the raw end of the last segment, a dependency whose
     // globals end on an odd byte puts the program's own `i64` globals on an odd address, and the
     // interpreter's atomic emulation refuses `LOCK XADD` on them.
     if (importedGlobals.count(module)) return;
-    size_t base = (importedTotalSize + 7) & ~size_t(7);
+    size_t base = roundUpToLine(importedTotalSize);
     importBase[module] = base;
-    importedTotalSize = (base + seg.totalSize + 7) & ~size_t(7);
+    importedTotalSize = roundUpToLine(base + seg.totalSize);
     importedGlobals.emplace(module, std::move(seg));
 }
 
@@ -1045,6 +1047,7 @@ size_t GlobalDataSegment::addVariable(GlobalVariable gv) {
     size_t align = (gv.type && gv.type->alignment > 0)
         ? gv.type->alignment
         : std::min(gv.size, static_cast<size_t>(8));
+    if (startsOnCacheLine(gv.type)) align = kCacheLineBytes;
     if (align > 0) {
         totalSize = (totalSize + align - 1) & ~(align - 1);
     }

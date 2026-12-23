@@ -615,6 +615,10 @@ public:
     // as it was.
     std::unordered_map<int32_t, const TypeInfo*> slotLayout;
 
+    // How far below the frame's top alignLocals may move a local, or 0: bytes no slot address
+    // names, which the trim of an unused locals area must keep.
+    int32_t alignedLocalsReach = 0;
+
     // Byte offset from this function's frameBottom RSP to the ReturnPoint* / return
     // address the caller's CALL pushed. THE single source of truth for the prologue
     // stack geometry: the interp Phorm-call-stack walker (crash_diagnostics) and the

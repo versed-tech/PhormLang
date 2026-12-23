@@ -592,6 +592,9 @@ struct Instruction : protected InstrCore {
     // the per-value cases. Empty for every non-SWITCH_BR instruction.
     std::vector<SwitchCaseEntry> switchCases;
     uint32_t numStackArgs = 0;      // 8-byte stack-argument slots CC lowering placed (a by-value object takes several)
+    // On a load or store: which struct field its bytes lie in (field_tag.h), 0 unknown.
+    // It sits in what was padding after numStackArgs.
+    uint32_t fieldTag = 0;
     const TypeInfo* callReturnType = nullptr;  // Return type of CALL (for DropElaboration)
     int64_t allocScopeId = -1;      // Scope ID for allocation CALLs (for DropElaboration)
     ReturnPoint* returnPoint = nullptr;  // Pointer to return point in ExecutionContext::returnPoints (for CALL)
@@ -667,7 +670,7 @@ struct Instruction : protected InstrCore {
 static_assert(sizeof(Instruction) == 192,
               "Instruction's layout changed: update its size AND its detect_mismatch string below");
 #if defined(_MSC_VER)
-#pragma detect_mismatch("phorm_layout_Instruction", "192 r1")
+#pragma detect_mismatch("phorm_layout_Instruction", "192 r2")
 #endif
 
 // Instruction storage for a block (BasicBlock::instructions) and any code that

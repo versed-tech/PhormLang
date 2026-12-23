@@ -19,6 +19,7 @@
 #include <transphorm/ir_access.h>        // InstrAccess::firstVirtualReg (served-body post-regalloc guard)
 #include <transphorm/ir_core.h>          // actorChargeTrace: what a published body charges
 #include <transphorm/lexer.h>                // Lexer/Token for source-based import scanning
+#include <transphorm/line_align.h>           // roundUpToLine
 #include <transphorm/macro_debug.h>
 #include <transphorm/module_debug.h>
 #include <transphorm/module_facts.h>         // ModuleFacts (the store's per-module facts)
@@ -3064,7 +3065,7 @@ void ModuleLoader::appendDepGlobals(ISymbol depQualifier, CompileContext& consum
         // genuinely has none. A consumer's comptime path then reads zeros.
         fprintf(stderr, "[gdep] '%s' 0-based block: %zu vars, size=%zu srcInitial=%zu copied=%zu -> base=%zu\n",
                 depQualifier.c_str(), seg.variables.size(), seg.totalSize,
-                gd->initialData.size(), copied, (consumer.importedTotalSize + 7) & ~size_t(7));
+                gd->initialData.size(), copied, roundUpToLine(consumer.importedTotalSize));
 
     consumer.addImportedGlobals(depQualifier, std::move(seg));
 }

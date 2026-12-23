@@ -49,7 +49,7 @@ ElfSection elfSection(SectionKind kind) {
     switch (kind) {
         case SectionKind::Code:         return {".text",   kShfAlloc | kShfExecinstr, kCodeSectionAlign};
         case SectionKind::ReadOnlyData: return {".rodata", kShfAlloc, 8};
-        case SectionKind::Data:         return {".data",   kShfAlloc | kShfWrite, 16};
+        case SectionKind::Data:         return {".data",   kShfAlloc | kShfWrite, 64};
         case SectionKind::UnwindTable:
         case SectionKind::UnwindInfo:
             throw std::runtime_error("serializeElf: a Win64 unwind section has no ELF form "

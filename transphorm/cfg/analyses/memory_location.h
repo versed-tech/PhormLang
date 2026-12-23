@@ -10,6 +10,7 @@
 // decision.
 
 #include <transphorm/ir_access.h>      // MemOperand
+#include <transphorm/ISymbol.h>
 
 #include <transphorm/cfg/analyses/escape.h>
 #include <transphorm/cfg/analyses/reaching_defs.h>
@@ -147,6 +148,13 @@ struct MemoryLocation {
     uint32_t spanStart = 0;
     // The access lies inside one element of a fixed buffer `T<N>` (FLAG_IN_BUFFER).
     bool inBuffer = false;
+    // The struct field the access lies in (fieldTagOf), 0 unknown: two of one struct type's
+    // different fields never meet, whichever objects they are of.
+    uint32_t fieldTag = 0;
+    // When `root` is a GLOBAL_ADDR: the module owning the variable and its start in that module's
+    // block, which name the variable. `globalStart` -1 is any other root.
+    ISymbol globalModule = ISymbol();
+    int32_t globalStart = -1;
 };
 
 // Does this location name a definite base -- a vreg root or a frame slot?
@@ -421,12 +429,23 @@ MemAccessClass accessClassOf(const Instruction& in);
 // pairs) asks it directly.
 bool separatedByType(MemAccessClass a, MemAccessClass b);
 
+// The struct field an access lies in (Instruction::fieldTag), 0 when unknown: untagged, or a
+// width other than the tagged one, an access some pass combined out of several.
+uint32_t fieldTagOf(const Instruction& in);
+
+// The FIELD RULE alone: accesses of two different fields of one struct type never touch the
+// same bytes, whichever objects of the type they are in, because an index outside a fixed
+// buffer is undefined (reference ch03, "Index range"). Nothing is said of fields of two
+// different types, which a union may lay over each other. False when `field-aliasing` is off.
+bool separatedByField(uint32_t a, uint32_t b);
+
 // A load IRGen marked as reading a const global whose bytes are fixed at compile time
 // (FLAG_READS_CONST), which nothing writes. False when `const-globals-unwritten` is off.
 bool readsConstMemory(const Instruction& in);
 
 // Two accesses that never touch the same bytes by what they ARE, not where they point: of
-// different type classes (separatedByType), or exactly one of them a load of memory nothing
+// different type classes (separatedByType), in different fields of one struct type
+// (separatedByField), or exactly one of them a load of memory nothing
 // writes (the other then may be a store; two such loads may read the same bytes).
-// The vectorizers' dependence pairs ask this; alias() applies the same two rules.
+// The vectorizers' dependence pairs ask this; alias() applies the same rules.
 bool accessesSeparated(const Instruction& a, const Instruction& b);

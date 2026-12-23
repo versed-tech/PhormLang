@@ -16,6 +16,7 @@
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_context.h>
 #include <transphorm/compile_trace.h>                // compileTraceWhere (not-linked errors)
+#include <transphorm/field_tag.h>                    // describeFieldTag
 #include <transphorm/frame_slot.h>                   // frameSlotKind/Index/KindName (slot-form render)
 #include <transphorm/interp_flags.h>                 // setCmpFlags / setLogicFlags / evalCond for the fused ops
 #include <transphorm/interp_memory.h>                // storeSized (MEM_FILL)
@@ -1613,6 +1614,10 @@ std::string renderInstr(const Instruction& instr) {
     if (instr.hasFlag(FLAG_TBAA_FP)) out.append(" ; tbaa=fp");
     // Inside one element of a fixed buffer: alias analysis bounds it to the object's buffers.
     if (instr.hasFlag(FLAG_IN_BUFFER)) out.append(" ; in-buffer");
+    if (instr.fieldTag != 0) {
+        out.append(" ; field=");
+        out.append(describeFieldTag(instr.fieldTag));
+    }
     // A GLOBAL_ADDR's owning module is compiler-side state formatInstr cannot
     // see -- append it so a dump shows the base[gmod]+disp resolution, not a bare disp.
     if (const OpndGlobal* g = std::get_if<OpndGlobal>(&instr.operand)) {
