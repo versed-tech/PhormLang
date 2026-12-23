@@ -9,6 +9,7 @@
 #include <inphorm/ir_ops.h>
 #include <inphorm/x64_regs.h>              // the factory test's registers
 
+#include <transphorm/field_tag.h>          // makeFieldTag
 #include <transphorm/frame_slot.h>         // makeFrameSlot
 #include <transphorm/ir_core.h>             // Function::mintGpr / mintXmm
 #include <transphorm/ir_instruction.h>     // Instr:: factories
@@ -249,6 +250,36 @@ TEST_CASE("operand_shape: the widths the vectorizers stamp survive the .pmod rou
         std::vector<uint8_t> buf;
         REQUIRE_NOTHROW(buf = serializeAlone(in));
         CHECK(deserializeAlone(buf).size == size);
+    }
+}
+
+// A number in this process's table, so the module holds the path: the tag read back is the same
+// one, and the vectorizers' and alias analysis' question is answered as before.
+TEST_CASE("serialization: an access keeps the path of struct fields it lies in",
+          "[instr_table][serialization]") {
+    const uint32_t kin = makeFieldTag(0, "m", "Batch", 2);
+    const uint32_t own = makeFieldTag(0, "m", "Batch", 5);
+    const uint32_t mass = makeFieldTag(kin, "m", "Kin", 0);
+    const uint32_t twist = makeFieldTag(0, "m", "Kin", 1);     // through a pointer to a Kin
+    CHECK(differentFieldsOfOneStruct(mass, own, false));
+    CHECK(!differentFieldsOfOneStruct(mass, own, true));
+    CHECK(differentFieldsOfOneStruct(mass, twist, false));
+    CHECK(differentFieldsOfOneStruct(mass, twist, true));
+    CHECK(!differentFieldsOfOneStruct(mass, kin, false));      // one inside the other
+    CHECK(!differentFieldsOfOneStruct(twist, own, false));     // no struct in common
+    CHECK(!differentFieldsOfOneStruct(mass, mass, false));
+    // Nothing contains itself: a second step of one type drops the path up to the first.
+    CHECK(makeFieldTag(mass, "m", "Batch", 5) == makeFieldTag(makeFieldTag(0, "m", "Kin", 0), "m", "Batch", 5));
+
+    uint32_t deep = 0;
+    for (const char* name : {"A", "B", "C", "D", "E", "F", "G", "H"}) deep = makeFieldTag(deep, "m", name, 3);
+    for (uint32_t tag : {uint32_t(0), kin, mass, deep}) {
+        for (size_t bytes : {1, 8, 64}) {
+            Instruction in = Instr::mov_rm(physGpr(1), physGpr(2), 16);
+            in.fieldTag = fieldTagOfWidth(tag, bytes);
+            const Instruction out = deserializeAlone(serializeAlone(in));
+            CHECK(out.fieldTag == in.fieldTag);
+        }
     }
 }
 

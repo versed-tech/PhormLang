@@ -3,6 +3,7 @@
 #include <inphorm/phys_reg_set.h>
 
 #include <transphorm/callable_registry.h>
+#include <transphorm/field_tag.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_operand_shape.h>
 #include <transphorm/module_debug.h>
@@ -405,7 +406,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             // NO_REG / 0 for the common base+disp form.
             writeVReg(buffer, instr.rs2);
             writeVal(buffer, operandScale(instr));
-            writeVal(buffer, instr.fieldTag);
+            writeFieldTag(buffer, instr.fieldTag);
             break;
 
         case InstrEncoding::ENC_ARITH_RM:
@@ -421,7 +422,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             writeVal(buffer, operandScale(instr));
             writeVal(buffer, operandWord(instr));
             if (enc == InstrEncoding::ENC_ARITH_RM_IMM) writeVal(buffer, instr.imm);
-            writeVal(buffer, instr.fieldTag);
+            writeFieldTag(buffer, instr.fieldTag);
             break;
 
         case InstrEncoding::ENC_RS1_RS2_RS3_SIZED:
@@ -720,7 +721,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
                 instr.rs2 = readVReg(data, offset, dataSize);
                 instr.operand = operandFromWire(instr, word, readVal<int8_t>(data, offset, dataSize), ISymbol());
             }
-            instr.fieldTag = readVal<uint32_t>(data, offset, dataSize);
+            instr.fieldTag = readFieldTag(data, offset, dataSize);
             break;
 
         case InstrEncoding::ENC_ARITH_RM:
@@ -736,7 +737,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
                 instr.operand = operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), scale, ISymbol());
             }
             if (enc == InstrEncoding::ENC_ARITH_RM_IMM) instr.imm = readVal<int64_t>(data, offset, dataSize);
-            instr.fieldTag = readVal<uint32_t>(data, offset, dataSize);
+            instr.fieldTag = readFieldTag(data, offset, dataSize);
             break;
 
         case InstrEncoding::ENC_RS1_RS2_RS3_SIZED:

@@ -4214,9 +4214,18 @@ void IRGen::markInBuffer(Instruction& in) {
         in.setFlag(FLAG_IN_BUFFER);
 }
 
-void IRGen::noteFieldAddr(VReg addr, TypeInfo::ConstPointer structType, size_t field) {
+// The tag of a field of the struct at `base`, below the fields that struct lies in itself. A base
+// that is a pointer's value is NO_REG: what it points at is no part of the pointer's place.
+uint32_t IRGen::fieldTagAt(VReg base, const TypeInfo& structType, size_t field) const {
+    const auto it = fieldAddrs_.find(base);
+    const bool within = it != fieldAddrs_.end() && structType.size <= it->second.bytes;
+    const char* module = structType.module.empty() ? "" : structType.module.c_str();
+    return makeFieldTag(within ? it->second.tag : 0, module, structType.name.c_str(), field);
+}
+
+void IRGen::noteFieldAddr(VReg addr, VReg base, TypeInfo::ConstPointer structType, size_t field) {
     const TypeInfo* s = structType->unwrap();
-    const uint32_t tag = makeFieldTag(s->name.c_str(), field);
+    const uint32_t tag = fieldTagAt(base, *s, field);
     if (tag != 0) fieldAddrs_[addr] = {tag, static_cast<uint32_t>(s->fields.types[field]->size)};
 }
 
@@ -4241,11 +4250,11 @@ void IRGen::tagFieldAccess(Instruction& in) {
 }
 
 // The access just emitted reads the whole of a scalar field.
-void IRGen::tagLastFieldAccess(TypeInfo::ConstPointer structType, size_t field) {
+void IRGen::tagLastFieldAccess(VReg base, TypeInfo::ConstPointer structType, size_t field) {
     Instruction& in = currentBlock_->instructions.back();
     if (!isScalarAccessOp(in.op))
         throw std::logic_error("tagLastFieldAccess: not a scalar access: " + renderInstr(in));
-    in.fieldTag = fieldTagOfWidth(makeFieldTag(structType->unwrap()->name.c_str(), field), in.operandBytes());
+    in.fieldTag = fieldTagOfWidth(fieldTagAt(base, *structType->unwrap(), field), in.operandBytes());
 }
 
 // Tags the access just emitted with `valueType`'s alias class (FLAG_TBAA_*). Opt-in:

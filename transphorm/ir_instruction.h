@@ -592,7 +592,7 @@ struct Instruction : protected InstrCore {
     // the per-value cases. Empty for every non-SWITCH_BR instruction.
     std::vector<SwitchCaseEntry> switchCases;
     uint32_t numStackArgs = 0;      // 8-byte stack-argument slots CC lowering placed (a by-value object takes several)
-    // On a load or store: which struct field its bytes lie in (field_tag.h), 0 unknown.
+    // On a load or store: which struct fields its bytes lie in (field_tag.h), 0 unknown.
     // It sits in what was padding after numStackArgs.
     uint32_t fieldTag = 0;
     const TypeInfo* callReturnType = nullptr;  // Return type of CALL (for DropElaboration)

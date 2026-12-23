@@ -7181,7 +7181,7 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
                              baseAddrReg,
                              static_cast<int32_t>(fieldOffset)));
             freeGpr(baseAddrReg);
-            noteFieldAddr(fieldAddrReg, structType, fieldAt);
+            noteFieldAddr(fieldAddrReg, isPointerToStruct ? NO_REG : baseAddrReg, structType, fieldAt);
             return fieldAddrReg;
         }
 
@@ -8139,6 +8139,7 @@ VReg IRGen::genMember(const Node& expr) {
 
     // Compute field address and load value
     size_t fieldSize = fieldType->size;
+    const VReg placeReg = isPointerToStruct ? NO_REG : baseAddrReg;   // for the field tag (fieldTagAt)
     VReg resultReg;
 
     if (types_.isFloatingPoint(fieldType)) {
@@ -8150,20 +8151,20 @@ VReg IRGen::genMember(const Node& expr) {
             emit(Instr::movss_rm(resultReg, baseAddrReg, static_cast<int32_t>(fieldOffset)));
         }
         tagLastAccess(fieldType);
-        tagLastFieldAccess(structType, fieldAt);
+        tagLastFieldAccess(placeReg, structType, fieldAt);
     } else if (fieldType->isAddressCarried()) {
         // Buffer or large field - return address (LEA)
         resultReg = allocGprWord();
         emit(Instr::lea_r(resultReg,
                          baseAddrReg,
                          static_cast<int32_t>(fieldOffset)));
-        noteFieldAddr(resultReg, structType, fieldAt);
+        noteFieldAddr(resultReg, placeReg, structType, fieldAt);
     } else {
         // Load field value directly with displacement
         resultReg = allocGprFor(fieldType);
         emitLoad(resultReg, baseAddrReg, static_cast<int32_t>(fieldOffset), static_cast<uint8_t>(fieldSize), types_.isSigned(fieldType));
         tagLastAccess(fieldType);
-        if (isScalarAccessOp(currentBlock_->instructions.back().op)) tagLastFieldAccess(structType, fieldAt);
+        if (isScalarAccessOp(currentBlock_->instructions.back().op)) tagLastFieldAccess(placeReg, structType, fieldAt);
     }
 
     freeGpr(baseAddrReg);

@@ -10845,6 +10845,91 @@ TEST_CASE("LoopVec: the fields of one struct never meet, whatever their arrays a
     }
 }
 
+// Structs inside a struct. Free of a check: an array of the outer struct against one of an inner,
+// the same array of two inner ones, and an inner struct's array through a pointer to it against
+// another of its arrays. Checked: one array twice, two elements of an array of structs (the
+// indices may be equal), the outer struct's array against a pointer to an inner struct (which
+// may point anywhere the types allow), and the two arms of a union that is a field.
+static const std::string kNestedFieldsSrc = std::string(R"(
+    import std;
+    struct Inner { double<64> a; double<64> b; }
+    struct Near { double<8> pad; double<32> x; }
+    struct Far { double<32> y; double<8> tail; }
+    union Either { near(Near), far(Far) };
+    struct Outer {
+        Inner one;
+        Inner two;
+        double<64> own;
+        Inner<3> rows;
+        Either either;
+    }
+    #noinline function outer_inner(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.own[k + i] = o.one.a[m + i] + 1.0; }
+    }
+    #noinline function twins(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.two.a[k + i] = o.one.a[m + i] + 1.0; }
+    }
+    #noinline function row_field(Outer* o, i64 r, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.own[k + i] = o.rows[r].b[m + i] + 1.0; }
+    }
+    #noinline function pointed(Outer* o, const Inner* p, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.one.b[k + i] = p.a[m + i] + 1.0; }
+    }
+    #noinline function once(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.one.a[k + i] = o.one.a[m + i] + 1.0; }
+    }
+    #noinline function two_rows(Outer* o, i64 r, i64 q, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.rows[r].a[k + i] = o.rows[q].a[m + i] + 1.0; }
+    }
+    #noinline function own_pointed(Outer* o, const Inner* p, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.own[k + i] = p.a[m + i] + 1.0; }
+    }
+    #noinline function arms(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.either.near.x[k + i] = o.either.far.y[m + i] + 1.0; }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        Outer* o = alloc(sizeof<Outer>());
+        const i64 cap = i64(sizeof<Outer>() / 8);
+        double* all = double*(o);
+        i64 h = 13;
+        for 0..i64(12) : k {
+            for 0..i64(12) : m {
+                fill(all, cap, 3 + k);
+                outer_inner(o, k, m);
+                twins(o, k, m);
+                row_field(o, m % 3, k, m);
+                pointed(o, &o.one, k, m);
+                pointed(o, &o.rows[k % 3], k, m);
+                once(o, k, m);
+                two_rows(o, k % 3, m % 3, k, m);
+                own_pointed(o, &o.two, k, m);
+                arms(o, k, m);
+                h = mix(h, all, cap);
+            }
+        }
+        free(o);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: a field of a struct inside a struct never meets the outer struct's other fields",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kNestedFieldsSrc, 222779600);
+    if (!vecVerdictsApply()) return;
+    for (const char* free : {"outer_inner@", "twins@", "row_field@", "pointed@"}) {
+        const LoopVecReport r = reportFor(reports, free);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::Widen);
+        CHECK(r.checks.empty());
+    }
+    for (const char* checked : {"once@", "two_rows@", "own_pointed@", "arms@"}) {
+        const LoopVecReport r = reportFor(reports, checked);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    }
+}
+
 // Two structs behind two pointers, three arrays read in one and three written in the other: their
 // accesses conflict at five distances, which are asked as one range first (merge-checks). The
 // calls lie apart (outside that range), overlap (a refused distance, the scalar loop), and lie

@@ -1284,10 +1284,11 @@ public:
     // written again: a pointer variable may take over the register and move on.
     struct FieldAddr { uint32_t tag; uint32_t bytes; };
     std::unordered_map<VReg, FieldAddr> fieldAddrs_;
-    void noteFieldAddr(VReg addr, TypeInfo::ConstPointer structType, size_t field);
+    uint32_t fieldTagAt(VReg base, const TypeInfo& structType, size_t field) const;
+    void noteFieldAddr(VReg addr, VReg base, TypeInfo::ConstPointer structType, size_t field);
     void noteFieldElement(VReg addr, VReg array, TypeInfo::ConstPointer container, size_t elemSize);
     void tagFieldAccess(Instruction& in);
-    void tagLastFieldAccess(TypeInfo::ConstPointer structType, size_t field);
+    void tagLastFieldAccess(VReg base, TypeInfo::ConstPointer structType, size_t field);
     static bool isScalarAccessOp(Op op);
     // The statements and expressions being generated, innermost last: kept for `trace-tbaa`
     // (where an access came from) and the borrow frame audit (which node made a temporary,

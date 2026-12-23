@@ -435,8 +435,9 @@ uint32_t fieldTagOf(const Instruction& in);
 
 // The FIELD RULE alone: accesses of two different fields of one struct type never touch the
 // same bytes, whichever objects of the type they are in, because an index outside a fixed
-// buffer is undefined (reference ch03, "Index range"). Nothing is said of fields of two
-// different types, which a union may lay over each other. False when `field-aliasing` is off.
+// buffer is undefined (reference ch03, "Index range"). Any struct type both accesses lie in
+// decides, the innermost or one around it. Nothing is said of fields of two different types,
+// which a union may lay over each other. False when `field-aliasing` is off.
 bool separatedByField(uint32_t a, uint32_t b);
 
 // A load IRGen marked as reading a const global whose bytes are fixed at compile time

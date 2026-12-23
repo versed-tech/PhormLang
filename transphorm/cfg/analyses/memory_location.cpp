@@ -171,6 +171,9 @@ bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b) {
 Flag kFieldAliasing{"field-aliasing", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                     "accesses of two different fields of one struct type never meet: an array field's index stays inside it; =0 lets any two of an object's fields meet"};
 
+Flag kFieldAliasingNested{"field-aliasing-nested", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                          "field-aliasing looks at every struct an access lies in, not only the innermost: s.kin.M[i] and s.md[j] never meet"};
+
 Flag kAliasDistinctGlobals{"alias-distinct-globals", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                            "two different global variables of one module never overlap; =0 decides as for any two pointers"};
 
@@ -735,7 +738,8 @@ uint32_t fieldTagOf(const Instruction& in) {
 
 bool separatedByField(uint32_t a, uint32_t b) {
     static const bool on = kFieldAliasing.asBool();
-    return on && differentFieldsOfOneStruct(a, b);
+    static const bool nested = kFieldAliasingNested.asBool();
+    return on && differentFieldsOfOneStruct(a, b, !nested);
 }
 
 bool readsConstMemory(const Instruction& in) {
