@@ -178,6 +178,10 @@ struct RegisterNamesRun {
     // `in`'s effect on `st`, reading the locations it copies from `from`: the state before the
     // whole parallel-copy run it belongs to, or `st` itself, which is read before it is written.
     void apply(const Instruction& in, const RegisterNamesState& from, RegisterNamesState& st) const {
+        // Only the prologue's `sub rsp` gets a stack probe, and the parameters, the only names
+        // entry() knows, are moved to their registers after it: the probe overwrites none of them.
+        if (InstrAccess::getsStackProbe(in)) return;
+
         // 1. What it writes, read from `from` before anything changes.
         const bool spill = in.op == OpRegistry::SPILL;
         const VReg d = spill ? NO_REG : InstrAccess::getDef(in);

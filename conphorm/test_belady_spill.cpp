@@ -1829,6 +1829,45 @@ TEST_CASE("BeladySpill: a value dropped for a hoisted constant is stored before 
     CHECK(retries == "");
 }
 
+// A frame over a page has a stack probe ahead of its `sub rsp`, which writes RAX and R11. The
+// parameters are moved to their registers after it, so one coloured RAX is intact: the
+// register-names check took it for overwritten once a copy of it shared the register (blas.dgemv,
+// when its frame passed a page). `n` is on the stack in both ABIs, and `buf` makes the frame.
+TEST_CASE("Register names: a stack probe overwrites no parameter", "[belady][spill][regalloc]") {
+    const std::string src = R"(
+    struct Out { i64 a; i64 b; i64 c; }
+    #noinline function shape(int layout, int trans, i64 m, i64 p, i64 q, i64 r, i64 n) -> Out {
+        Out o;
+        o.a = 0; o.b = 0; o.c = 0;
+        if (m < 0) { o.a = 1; return o; }
+        if (n < 0) { o.a = 2; return o; }
+        bool flip = trans != 0;
+        i64 rows = m;
+        i64 cols = n;
+        if (layout == 1) { flip = !flip; rows = n; cols = m; }
+        const i64 lenx = trans != 0 ? m : n;
+        u8<8192> buf;
+        for 0..rows : i { buf[i * 3] = u8(i + cols); }
+        for 0..lenx : i { o.a += buf[i * 3]; }
+        o.b = rows * 3 + cols + (flip ? 1000 : 0);
+        o.c = lenx;
+        return o;
+    }
+    function main() -> int {
+        Out o = shape(1, 0, 5, 1, 2, 3, 7);
+        return int(o.a + o.b + o.c * 100);
+    }
+    )";
+    phorm_verify::begin();
+    Runtime rt;
+    const auto result = rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
+    const std::string report = phorm_verify::results().empty() ? "" : phorm_verify::formatReport();
+    phorm_verify::end();
+    REQUIRE(result.has_value());
+    CHECK(*result == 1782);
+    CHECK(report == "");
+}
+
 // The constant hoist runs after the phi pass, and may displace a value resident across a
 // loop to seat the constant. Here the inlined diff's sample count is precomputed ahead of
 // its unswitched loop and carried to the merge after it, where a phi takes it from the
