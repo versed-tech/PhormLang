@@ -64,8 +64,43 @@ function t_literals() -> int {
     return f;
 }
 
+// How many matches each entry point sees, "match find find_all count": they must tell one story.
+function _seen(string text, regex.Re r) -> string {
+    regex.CaptureSet one = find(&text, r);
+    regex.CaptureSet all = find_all(&text, r);
+    return `{match(&text, r) ? 1 : 0} {count(&one)} {count(&all)} {count_matches(&text, r)}`;
+}
+
+function t_anchors() -> int {
+    int f = 0;
+    // An empty match at the end of the text, where the line-anchored search once stopped short.
+    f += eq_s("^$ with m on the empty text", _seen("", /^$/m), "1 1 1 1");
+    f += eq_s("^$ with m after the last newline", _seen("a\n", /^$/m), "1 1 1 1");
+    f += eq_s("^ with m at both line starts", _seen("a\n", /^/m), "1 1 2 2");
+    f += eq_s("^$ with m between lines", _seen("a\n\nb", /^$/m), "1 1 1 1");
+    // \A and \z are the text's ends whatever `m` says.
+    f += eq_s("\\A", _seen("ab\nab", /\Aab/m), "1 1 1 1");
+    f += eq_s("\\z", _seen("ab\nab", /ab\z/m), "1 1 1 1");
+    f += eq_s("\\A in byte mode", _seen("ab\nab", /(?-u)\Aab/m), "1 1 1 1");
+    f += eq_s("\\A and \\z match no letter", _seen("Az", /\A\z/), "0 0 0 0");
+    f += eq_s("both ends", _seen("ab", /\Aab\z/), "1 1 1 1");
+    return f;
+}
+
+// The text a caller may look for instead of the pattern: every match must hold it.
+function t_required() -> int {
+    int f = 0;
+    f += eq_s("after a class", string(required_text(/[0-9]+ - carol/)), " - carol");
+    f += eq_s("in both arms, so in neither", string(required_text(/[0-9]+(?:abc|xyz)/)), "");
+    f += eq_s("optional", string(required_text(/[0-9]+(?:abc)?/)), "");
+    f += eq_s("either case", string(required_text(/[0-9]+abc/i)), "");
+    return f;
+}
+
 function main() -> int {
     int fails = 0;
+    fails += t_anchors();
+    fails += t_required();
     fails += t_split();
     fails += t_replace();
     fails += t_literals();

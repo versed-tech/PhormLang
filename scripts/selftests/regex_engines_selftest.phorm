@@ -528,6 +528,14 @@ function main() -> int {
     bad += _walk("(\\w+|x)y", "", lf, true);
     bad += _walk("ab|a[a-z]+|[a-z]+-[a-z]+", "", lf, true);
     bad += _walk("(?:fo|foo)(?:bar|obar)", "", lf, true);
+    // A leading literal: find_at_bytes tries its occurrences one by one, and past the eighth that
+    // fails leaves the rest to the one-pass search.
+    string lead = "ab1 ab1 ab1 ab1 ab1 ab1 ab7 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab8 ab\nab9";
+    bad += _walk("ab[2-9]", "", lead, true);
+    bad += _walk("ab\\d$", "m", lead, true);
+    bad += _walk("ab\\b", "", lead, true);
+    bad += _walk("ab1(?: ab1)*", "", lead, true);
+    bad += _walk("ab[2-9]", "", "ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1", true);
     // A match strictly inside another ends first ("bc" in "abcd"): the earliest end is not
     // the leftmost match's (Glushkov's spans; _pnfa_hides_leftmost).
     bad += _walk("abcd|bc|b", "", "abcx abcd bc", true);

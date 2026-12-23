@@ -22,7 +22,6 @@ constexpr uint32_t kCntInitData    = 0x00000040;
 constexpr uint32_t kAlign1         = 0x00100000;
 constexpr uint32_t kAlign4         = 0x00300000;
 constexpr uint32_t kAlign8         = 0x00400000;
-constexpr uint32_t kAlign16        = 0x00500000;
 constexpr uint32_t kAlign64        = 0x00700000;
 static_assert(kCodeSectionAlign == 64, ".text below spells IMAGE_SCN_ALIGN_64BYTES");
 constexpr uint32_t kMemDiscardable = 0x02000000;
@@ -45,6 +44,7 @@ CoffSection coffSection(SectionKind kind) {
         case SectionKind::UnwindInfo:   return {".xdata", kCntInitData | kAlign8 | kMemRead};
         // As MSVC flags it: the linker reads it into the PDB and leaves it out of the image.
         case SectionKind::DebugSymbols: return {".debug$S", kCntInitData | kAlign1 | kMemDiscardable | kMemRead};
+        case SectionKind::Resources:    return {".rsrc",  kCntInitData | kAlign4 | kMemRead};
         default: throw std::runtime_error("serializeCoff: unknown section kind");
     }
 }

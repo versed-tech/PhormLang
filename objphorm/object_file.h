@@ -23,6 +23,7 @@ enum class SectionKind : uint8_t {
     UnwindTable,    // .pdata: Win64 RUNTIME_FUNCTION entries (COFF only)
     UnwindInfo,     // .xdata: Win64 UNWIND_INFO (COFF only)
     DebugSymbols,   // .debug$S: CodeView symbol records, which link /DEBUG puts in the PDB (COFF only)
+    Resources,      // .rsrc: the resource directory, its data RVAs ImageRel32 (COFF only)
 };
 
 // The alignment both writers declare for a Code section. The compiler aligns loops
@@ -34,7 +35,7 @@ constexpr size_t kCodeSectionAlign = 64;
 enum class RelocKind : uint8_t {
     Abs64,        // the target's 64-bit address
     PcRel32,      // 32-bit displacement from the byte after the field
-    ImageRel32,   // 32-bit address relative to the image base (COFF only: .pdata / .xdata)
+    ImageRel32,   // 32-bit address relative to the image base (COFF only: .pdata / .xdata / .rsrc)
     // The target's value in 32 bits, for an absolute symbol (a link-time constant). COFF
     // ADDR32, which link.exe accepts in a relocatable image against an absolute symbol. GNU ld
     // refuses its ELF form (R_X86_64_32) in any PIE link, whatever the symbol: an ELF image
