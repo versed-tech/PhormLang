@@ -75,6 +75,10 @@ Flag kLoopVecCheckTripCap{"loop-vectorize-check-trip-cap", FlagTier::Tuning, Cac
                           "an overlap check of a constant-trip loop asks only the distance the whole trip covers when that is less than the vector window"};
 Flag kLoopVecSplitChecks{"loop-vectorize-split-checks", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
                          "an overlap check whose pairs of accesses conflict at far-apart distances refuses each range by itself; =0 refuses everything from the lowest to the highest"};
+Flag kLoopVecMergeChecks{"loop-vectorize-merge-checks", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                         "the distances an overlap check refuses for two pointers into different objects are asked as one range first, each by itself only inside it; =0 asks each on every entry"};
+Flag kLoopVecGlobalNames{"loop-vectorize-global-names", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                         "a global's address is one value wherever it is made: its rows' constant distances need no overlap check, and an outer nest over it widens; =0 takes each address instruction for a pointer of its own"};
 Flag kLoopVecDirectionalChecks{"loop-vectorize-directional-checks", FlagTier::Tuning, CacheImpact::ModuleOutput, false,
                                "an overlap check of two same-size unit-stride accesses in one block refuses only the distance at which the later access reaches ahead of the earlier one (LLVM's diff check); =0 refuses both directions"};
 // On: measured 2026-12-21 (beast, Zen 5, run-time trips): ten doubles added into a row the next
@@ -785,6 +789,15 @@ struct VecPlan {
     // The first `hoistedChecks` of `checks` are decided outside the enclosing loops, ahead of
     // the rest; `flagOut`, the deepest of their `out` loops, is where their one flag is made.
     size_t hoistedChecks = 0;
+    // Neighbours in `checks` on one pair of bases, asked as one range before any of them: outside
+    // [dLo, dHi], which covers all of theirs, every one passes; inside, each decides (mergeChecks).
+    struct MergedCheck {
+        size_t first;
+        size_t count;
+        int64_t dLo;
+        int64_t dHi;
+    };
+    std::vector<MergedCheck> merged;
     // An epilogue whose checks the zmm loop's imply: that loop's failed-check block, which goes to
     // the scalar loop past the epilogue (dropProvedChecks). Else null, and `checks` are its own.
     BasicBlock* unproved = nullptr;
@@ -3704,6 +3717,8 @@ struct WidenUses {
     BasicBlock* unproved = nullptr;   // ZmmRemainder::unproved
 };
 
+static bool shareBase(const Scev* a, const Scev* b);
+
 // One planLoop's working state: the loop, the indexes it reads, the plan it builds and the
 // values its phases hand one another. planLoop calls the phases in order.
 struct PlanRun {
@@ -3761,11 +3776,19 @@ struct PlanRun {
     std::vector<std::string> mapDeclines{};
     std::unordered_set<const Instruction*> fromLanes{};
     std::unordered_set<VReg> ivLaneNoted{};   // values whose ivLane verdict the trace already has
+    // The register each global the loop addresses goes by (oneNamePerGlobal).
+    struct GlobalName {
+        ISymbol module;
+        int32_t offset;
+        VReg reg;
+    };
+    std::vector<GlobalName> globalNames{};
     // One value for every lane: the loop does not change it (a broadcast).
     const std::function<bool(VReg)> uniform = [this](VReg r) { return regInvariant(r, L, defBlk, defIns, fn); };
 
     bool isDead(const Instruction& in);
     bool separated(const Instruction& a, const Instruction& b);
+    const Scev* oneNamePerGlobal(const Scev* addr);
     void collectBody(const std::vector<CFGBlock*>& order);
     void noteMaskFeeds(const Instruction* c);
     const VecAccess* accessOf(const Instruction* in);
@@ -3822,6 +3845,7 @@ struct PlanRun {
     void dropProvedChecks();
     void planLoadReuse();
     void planHoistedChecks();
+    void mergeChecks();
     void checkExpansions();
 };
 
@@ -3874,6 +3898,37 @@ static bool accessesDisjoint(const Instruction& a, const Instruction& b, const L
 
 bool PlanRun::separated(const Instruction& a, const Instruction& b) {
     return accessesDisjoint(a, b, L, memorySsa);
+}
+
+// `addr` with each global it starts from under one register: several GLOBAL_ADDRs of one variable
+// (never merged across blocks nor moved out of a loop body) are one address, and as different
+// registers they made different bases: the rows of one array compared at run time, and
+// `g[i] += x` refused on every entry, its load and its store the same address in two registers.
+// Any of the registers names the global at the preheader: the expander makes the address there.
+const Scev* PlanRun::oneNamePerGlobal(const Scev* addr) {
+    static const bool on = kLoopVecGlobalNames.asBool();
+    if (!on || !addr) return addr;
+    std::vector<VReg> regs;
+    scevExprContains(addr, [&](const Scev* n) {
+        if (n->kind == ScevKind::Unknown && std::find(regs.begin(), regs.end(), n->unknownReg) == regs.end())
+            regs.push_back(n->unknownReg);
+        return false;
+    });
+    for (const VReg v : regs) {
+        const Instruction* def = defInstrOf(defIns, v);
+        if (!def || def->op != OpRegistry::GLOBAL_ADDR) continue;
+        const GlobalAddr g = std::get<GlobalAddr>(memOperand(*def));
+        const auto known = std::find_if(globalNames.begin(), globalNames.end(), [&](const GlobalName& n) {
+            return n.module == g.module && n.offset == g.offset;
+        });
+        if (known == globalNames.end()) {
+            globalNames.push_back({g.module, g.offset, v});
+            continue;
+        }
+        if (known->reg == v) continue;
+        if (const Scev* named = sev.substituteUnknown(addr, v, sev.getSCEV(known->reg))) addr = named;
+    }
+    return addr;
 }
 
 void PlanRun::collectBody(const std::vector<CFGBlock*>& order) {
@@ -4587,7 +4642,7 @@ void PlanRun::scanAccesses() {
                 p.gathers.push_back(g);
                 continue;
             }
-            VecAccess a{&in, st, elemOf(in.op), sev.getAccessAddr(in), false, 0, nullptr};
+            VecAccess a{&in, st, elemOf(in.op), oneNamePerGlobal(sev.getAccessAddr(in)), false, 0, nullptr};
             if (a.addr) a.affine = sev.affineInLoop(a.addr, L, a.step, a.start);
             // A symbolic stride: under `s == 1` (checked at entry, VecPlan::unitStrides) the
             // address is a unit-stride stream, and every later question -- its overlaps, its
@@ -7137,6 +7192,34 @@ void PlanRun::planHoistedChecks() {
                     " decided out of " + std::to_string(fewest) + (fewest == 1 ? " loop" : " loops"));
 }
 
+// VecPlan::merged. Two pointers into different objects lie further apart than any of the distances
+// their accesses conflict at: one range over all of those passes on every entry, where a pair of
+// structs asked once for each pair of fields (a robots tree pass, 31 checks an entry of an
+// eight-lane loop). Two places in one object do lie between those distances -- two rows of a table
+// read there and written in another -- so their ranges stay as they are.
+void PlanRun::mergeChecks() {
+    static const bool on = kLoopVecMergeChecks.asBool();
+    if (!on || !declines.empty()) return;
+    size_t ranges = 0;
+    for (size_t k = 0; k < p.checks.size();) {
+        const OverlapCheck& c = p.checks[k];
+        VecPlan::MergedCheck m{k, 1, c.dLo, c.dHi};
+        // The hoisted checks are skipped as a whole: a run ends with them.
+        const size_t end = k < p.hoistedChecks ? p.hoistedChecks : p.checks.size();
+        while (k + m.count < end && p.checks[k + m.count].baseA == c.baseA && p.checks[k + m.count].baseB == c.baseB) {
+            m.dLo = std::min(m.dLo, p.checks[k + m.count].dLo);
+            m.dHi = std::max(m.dHi, p.checks[k + m.count].dHi);
+            ++m.count;
+        }
+        k += m.count;
+        if (m.count < 2 || shareBase(c.baseA, c.baseB) || !fitsSigned(-m.dLo, 4) || !fitsSigned(m.dHi - m.dLo + 1, 4)) continue;
+        ranges += m.count;
+        p.merged.push_back(m);
+    }
+    if (!p.merged.empty())
+        notes.push_back(std::to_string(ranges) + " overlap checks asked as " + std::to_string(p.merged.size()) + " first");
+}
+
 void PlanRun::checkExpansions() {
     if (shapeOk)
         for (const OverlapCheck& c : p.checks)
@@ -7220,6 +7303,7 @@ VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
     { CFG_PASS_TIME("LoopVec::P.dropProvedChecks"); run.dropProvedChecks(); }
     { CFG_PASS_TIME("LoopVec::P.planLoadReuse"); run.planLoadReuse(); }
     { CFG_PASS_TIME("LoopVec::P.planHoistedChecks"); run.planHoistedChecks(); }
+    { CFG_PASS_TIME("LoopVec::P.mergeChecks"); run.mergeChecks(); }
     { CFG_PASS_TIME("LoopVec::P.checkExpansions"); run.checkExpansions(); }
     return std::move(run.p);
 }
@@ -7435,6 +7519,9 @@ struct WidenRun {
     int64_t headroom = 0;
     std::vector<BasicBlock*> vcs;
     BasicBlock* VCE = nullptr;   // the continue test on `init` (emitEntryCheck)
+    // Per overlap check, its block in `vcs` and the block the chain enters it by (a merged range's
+    // ahead of the first it covers); overlapEntry ends with the block past them all.
+    std::vector<size_t> overlapAt, overlapEntry;
     size_t firstOverlap = 0, firstPoint = 0, firstStride = 0, firstNarrow = 0, firstGuard = 0, wrapCheck = 0,
            firstScan = 0;
     BasicBlock* VC0 = nullptr;
@@ -7971,8 +8058,17 @@ void WidenRun::makeBlocks() {
     vcs.push_back(VC0);
     firstOverlap = vcs.size();
     if (p.hoistedChecks > 0) vcs.push_back(cfgMakeBlock(cfg, "vec.overlap.hoisted").ir);
-    for (size_t k = 0; k < p.checks.size(); ++k) vcs.push_back(cfgMakeBlock(cfg, "vec.overlap").ir);
+    for (size_t k = 0, m = 0; k < p.checks.size(); ++k) {
+        overlapEntry.push_back(vcs.size());
+        if (m < p.merged.size() && p.merged[m].first == k) {
+            vcs.push_back(cfgMakeBlock(cfg, "vec.overlap.all").ir);
+            ++m;
+        }
+        overlapAt.push_back(vcs.size());
+        vcs.push_back(cfgMakeBlock(cfg, "vec.overlap").ir);
+    }
     firstPoint = vcs.size();
+    overlapEntry.push_back(firstPoint);
     for (size_t k = 0; k < p.pointChecks.size(); ++k) vcs.push_back(cfgMakeBlock(cfg, "vec.point").ir);
     firstStride = vcs.size();
     for (size_t k = 0; k < p.unitStrides.size(); ++k) vcs.push_back(cfgMakeBlock(cfg, "vec.stride").ir);
@@ -8193,26 +8289,29 @@ void WidenRun::emitEntryCheck() {
 void WidenRun::emitRangeChecks() {
     // The hoisted checks' flag: clear, every one of them passes, and the entry skips them;
     // set, each decides here as the rest do.
-    const size_t first = firstOverlap + (p.hoistedChecks > 0 ? 1 : 0);
     if (p.hoistedChecks > 0) {
         BasicBlock* B = vcs[firstOverlap];
         B->instructions.push_back(withSize(Instr::cmp_ri(expanded.hoistFlag, 0), 1));
-        B->instructions.push_back(Instr::je(checkAfter(first + p.hoistedChecks)));
-        B->instructions.push_back(Instr::jmp(checkAfter(first)));
+        B->instructions.push_back(Instr::je(checkAfter(overlapEntry[p.hoistedChecks])));
+        B->instructions.push_back(Instr::jmp(checkAfter(overlapEntry[0])));
     }
-    // VCk: d = baseA - baseB in [dLo, dHi], i.e. (d - dLo) <u (dHi - dLo + 1), enters the
-    // scalar loop.
-    for (size_t k = 0; k < p.checks.size(); ++k) {
-        BasicBlock* B = vcs[first + k];
-        const OverlapCheck& c = p.checks[k];
+    // d = baseA - baseB of check k in [dLo, dHi], i.e. (d - dLo) <u (dHi - dLo + 1), enters `inside`.
+    auto askRange = [&](BasicBlock* B, size_t k, int64_t dLo, int64_t dHi, BasicBlock* inside, BasicBlock* outside) {
         const VReg d = exp.mint();
         const VReg t = exp.mint();
         B->instructions.push_back(Instr::sub_rr(d, expanded.bases[k].first, expanded.bases[k].second));
-        B->instructions.push_back(Instr::add_ri(t, d, -c.dLo));
-        B->instructions.push_back(Instr::cmp_ri(t, c.dHi - c.dLo + 1));
-        B->instructions.push_back(Instr::jb(SF));
-        B->instructions.push_back(Instr::jmp(checkAfter(first + k + 1)));
-    }
+        B->instructions.push_back(Instr::add_ri(t, d, -dLo));
+        B->instructions.push_back(Instr::cmp_ri(t, dHi - dLo + 1));
+        B->instructions.push_back(Instr::jb(inside));
+        B->instructions.push_back(Instr::jmp(outside));
+    };
+    // A merged range: outside it, past every check it covers.
+    for (const VecPlan::MergedCheck& m : p.merged)
+        askRange(vcs[overlapEntry[m.first]], m.first, m.dLo, m.dHi, vcs[overlapAt[m.first]],
+                 checkAfter(overlapEntry[m.first + m.count]));
+    // VCk: a refused distance enters the scalar loop.
+    for (size_t k = 0; k < p.checks.size(); ++k)
+        askRange(vcs[overlapAt[k]], k, p.checks[k].dLo, p.checks[k].dHi, SF, checkAfter(overlapEntry[k + 1]));
     // VPk: an invariant address p inside a stream's bytes [start, start + trip*step) -- the
     // whole trip, the scalar remainder's iterations too -- enters the scalar loop.
     for (size_t k = 0; k < p.pointChecks.size(); ++k) {
@@ -13416,24 +13515,27 @@ static const Scev* lastIteration(ScalarEvolution& sev, const AffineIV& iv) {
 }
 
 // An address's opaque leaves, all defined outside L: what strideInLoop proves about its
-// recurrences then covers every way the address can move with L.
-static bool leavesOutside(const Scev* s, LoopInfo* L, const DefBlockMap& defBlk, int depth) {
+// recurrences then covers every way the address can move with L. A global's address is the same
+// value wherever it is made (it stays in the loop that uses it, cheaper to make than to keep).
+static bool leavesOutside(const Scev* s, LoopInfo* L, const DefBlockMap& defBlk, const DefInstrMap& defIns, int depth) {
     if (!s || depth > 64) return false;
     if (s->kind == ScevKind::Unknown) {
         auto d = defBlk.find(s->unknownReg);
-        return d == defBlk.end() || !L->contains(d->second);
+        if (d == defBlk.end() || !L->contains(d->second)) return true;
+        const Instruction* def = kLoopVecGlobalNames.asBool() ? defInstrOf(defIns, s->unknownReg) : nullptr;
+        return def && def->op == OpRegistry::GLOBAL_ADDR;
     }
-    if (s->kind == ScevKind::AddRec && !leavesOutside(s->step, L, defBlk, depth + 1)) return false;
+    if (s->kind == ScevKind::AddRec && !leavesOutside(s->step, L, defBlk, defIns, depth + 1)) return false;
     for (const Scev* o : s->operands)
-        if (!leavesOutside(o, L, defBlk, depth + 1)) return false;
+        if (!leavesOutside(o, L, defBlk, defIns, depth + 1)) return false;
     return true;
 }
 
 // `remainder`: L is the scalar nest a zmm nest leaves its last iterations to (fewer than VF * IC
 // of them), widened at 256 bits, one vector an iteration: up to 7 floats or 3 doubles stay scalar.
 static OuterPlan planOuterLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
-                               const DefBlockMap& defBlk, const ConstDefIndex& constDefs, const MentionIndex& mentions,
-                               bool remainder, const std::function<const MemorySSAResult&()>& memorySsa) {
+                               const DefBlockMap& defBlk, const DefInstrMap& defIns, const ConstDefIndex& constDefs,
+                               const MentionIndex& mentions, bool remainder, const std::function<const MemorySSAResult&()>& memorySsa) {
     const Function& fn = *cfg.function;
     OuterPlan p;
     p.L = L;
@@ -13628,7 +13730,7 @@ static OuterPlan planOuterLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp
                         continue;
                     }
                     int64_t stride = 0;
-                    if (!leavesOutside(a.addr, L, defBlk, 0)) {
+                    if (!leavesOutside(a.addr, L, defBlk, defIns, 0)) {
                         declines.push_back("a per-lane address with a leaf the outer loop computes (" +
                                            renderInstr(in) + ")");
                         continue;
@@ -14778,7 +14880,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
             if (only && !only->count(L->header->irBlock)) continue;
             auto inner = innerWidens.find(L->children[0]);
             if (inner != innerWidens.end() && inner->second->unitStrides.empty()) continue;
-            outers.push_back(planOuterLoop(cfg, *sev, exp, L, defBlk, constDefs, mentions,
+            outers.push_back(planOuterLoop(cfg, *sev, exp, L, defBlk, defIns, constDefs, mentions,
                                            zmmRemainders.count(L->header->irBlock) != 0, memorySsa));
             OuterPlan& op = outers.back();
             if (inner != innerWidens.end() && op.declines.empty()) {

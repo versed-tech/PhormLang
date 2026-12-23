@@ -10845,6 +10845,206 @@ TEST_CASE("LoopVec: the fields of one struct never meet, whatever their arrays a
     }
 }
 
+// Two structs behind two pointers, three arrays read in one and three written in the other: their
+// accesses conflict at five distances, which are asked as one range first (merge-checks). The
+// calls lie apart (outside that range), overlap (a refused distance, the scalar loop), and lie
+// inside the range between two refused distances, where each check decides by itself.
+static const std::string kMergedChecksSrc = std::string(R"(
+    import std;
+    struct In { double<128> a; double<128> b; double<128> c; }
+    struct Out { double<128> x; double<128> y; double<128> z; }
+    #noinline function fields(Out* o, const In* p, i64 k, i64 m) -> void {
+        for 0..i64(8) : w {
+            const double a = p.a[k * 8 + w];
+            const double b = p.b[k * 8 + w];
+            const double c = p.c[k * 8 + w];
+            o.x[m * 8 + w] = a + b;
+            o.y[m * 8 + w] = b - c;
+            o.z[m * 8 + w] = c * 2.0 - a;
+        }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        const i64 cap = 1024;
+        double* x = alloc(8 * cap);
+        i64 h = 13;
+        for 0..i64(16) : k {
+            for 0..i64(16) : m {
+                fill(x, cap, 3 + k);
+                fields(Out*(x +@ 512), In*(x), k, m);
+                fields(Out*(x), In*(x +@ 512), k, m);
+                h = mix(h, x, cap);
+                fill(x, cap, 5 + m);
+                fields(Out*(x +@ (8 * m)), In*(x +@ (k - 8 + 16)), k, m);
+                h = mix(h, x, cap);
+                fill(x, cap, 7);
+                fields(Out*(x +@ 192), In*(x), k, m);
+                fields(Out*(x +@ 128), In*(x +@ 1), k, m);
+                h = mix(h, x, cap);
+            }
+        }
+        free(x);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: the distances refused for two objects are asked as one range first",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kMergedChecksSrc, 730264665);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport r = reportFor(reports, "fields@");
+    INFO(describe(r));
+    CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    CHECK(r.checks.size() == 5);
+    CHECK(anyContains(r.notes, "5 overlap checks asked as 1 first"));
+    // Two rows of one table lie between its refused distances, so their checks stay apart.
+    const LoopVecReport rows = reportFor(requireScalarResult(kCheckGapsSrc, 338996049), "pivot@");
+    INFO(describe(rows));
+    CHECK(rows.checks.size() > 1);
+    CHECK(!anyContains(rows.notes, "asked as"));
+}
+
+// A global named by several address instructions is one base (global-names): rows a constant
+// distance apart need no check, and `g[i] += x`, whose load and store are one address, ran its
+// scalar loop on every entry behind a check of that address against itself. `shifted` moves rows
+// of the global a run-time distance and keeps its check.
+static const std::string kGlobalRowsSrc = std::string(R"(
+    import std;
+    double<512> g_rows;
+    #noinline function rows(const double* p, i64 n) -> void {
+        for 0..n : b {
+            const i64 ib = 3 * b;
+            for 0..i64(8) : w {
+                g_rows[(ib + 0) * 8 + w] = p[w] + double(b);
+                g_rows[(ib + 1) * 8 + w] = p[8 + w] - p[w];
+                g_rows[(ib + 2) * 8 + w] = p[w] * 2.0;
+            }
+        }
+    }
+    #noinline function added(const i64* parent, i64 n) -> void {
+        for (i64 b = n - 1; b >= 1; b -= 1) {
+            const i64 ip = 6 * parent[b];
+            const i64 ib = 6 * b;
+            for 0..i64(6) : c {
+                for 0..i64(8) : w { g_rows[(ip + c) * 8 + w] += g_rows[(ib + c) * 8 + w]; }
+            }
+        }
+    }
+    #noinline function shifted(i64 k, i64 m) -> void {
+        for 0..i64(16) : w { g_rows[k + w] = g_rows[m + w] + 1.0; }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        const i64 cap = 128;
+        double* x = alloc(8 * cap);
+        i64<8> parent;
+        for 0..8 : i { parent[i] = i64(i == 0 ? 0 : (i - 1) / 2); }
+        i64 h = 13;
+        for 0..i64(12) : k {
+            fill(x, cap, 3 + k);
+            rows(x, 20);
+            rows(&g_rows[k], 4);
+            h = mix(h, &g_rows[0], 512);
+            fill(&g_rows[0], 512, k);
+            added(&parent[0], 8);
+            h = mix(h, &g_rows[0], 512);
+            parent[5] = 5;
+            fill(&g_rows[0], 512, k);
+            added(&parent[0], 8);
+            parent[5] = 2;
+            shifted(k, 6);
+            shifted(200, k);
+            h = mix(h, &g_rows[0], 512);
+        }
+        free(x);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: a global's rows are one object, whichever instruction made its address",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kGlobalRowsSrc, 645384192);
+    if (!vecVerdictsApply()) return;
+    int seen = 0;
+    for (const LoopVecReport& r : reports) {
+        if (r.verdict == LoopVecVerdict::Decline) continue;
+        INFO(describe(r));
+        if (r.function.rfind("rows@", 0) == 0) {
+            ++seen;
+            CHECK(r.checks.size() == 1);   // the pointer against the global
+        } else if (r.function.rfind("added@", 0) == 0) {
+            ++seen;
+            CHECK(r.checks.size() == 1);   // the parent's row against the child's
+        } else if (r.function.rfind("shifted@", 0) == 0) {
+            ++seen;
+            CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+        }
+    }
+    CHECK(seen >= 3);
+}
+
+// The matrices of an outer-widened nest in a global: its address, made in the loop that uses it,
+// is no value the outer loop computes. `within` writes the product into the matrix it reads, at
+// run-time offsets: apart, on top of each other, and partly so (the range check's scalar nest).
+static const std::string kGlobalNestSrc = std::string(R"(
+    import std;
+    double<4096> g_m;
+    double<4096> g_o;
+    #noinline function product(i64 n) -> void {
+        for 0..n : i {
+            for 0..n : j {
+                double s = 0.0;
+                for 0..n : k { s += g_m[i * n + k] * g_m[k * n + j]; }
+                g_o[i * n + j] = s;
+            }
+        }
+    }
+    #noinline function within(i64 a, i64 b, i64 n) -> void {
+        for 0..n : i {
+            for 0..n : j {
+                double s = 0.0;
+                for 0..n : k { s += g_m[a + i * n + k] * g_m[a + k * n + j]; }
+                g_m[b + i * n + j] = s;
+            }
+        }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        i64 h = 13;
+        const i64<6> sizes = [1, 3, 8, 17, 33, 40];
+        for 0..6 : t {
+            const i64 n = sizes[t];
+            fill(&g_m[0], 4096, n);
+            product(n);
+            h = mix(h, &g_o[0], n * n);
+            fill(&g_m[0], 4096, n);
+            within(0, 2048, n);
+            h = mix(h, &g_m[0], 4096);
+            fill(&g_m[0], 4096, n % 2);
+            within(7, 7 + n, n / 6);
+            within(5, 5, n / 6);
+            h = mix(h, &g_m[0], 200);
+        }
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: an outer nest over a global's rows widens", "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kGlobalNestSrc, 158142050);
+    if (!vecVerdictsApply()) return;
+    for (const char* fn : {"product@", "within@"}) {
+        std::string given;
+        bool outer = false;
+        for (const LoopVecReport& r : reports) {
+            if (r.function.rfind(fn, 0) != 0) continue;
+            given += "\n" + describe(r);
+            outer = outer || (r.verdict != LoopVecVerdict::Decline && anyContains(r.notes, "outer loop over"));
+        }
+        INFO(given);
+        CHECK(outer);
+    }
+}
+
 // The loop around a lane loop: once the lanes are one vector, what the rows read and accumulate
 // at one address stays in registers (licm-vector-memory). `rows` is the shape that should; the
 // others are where a vector kept across the loop would be wrong, compared against the scalar run:
