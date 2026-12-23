@@ -7125,6 +7125,7 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
                 size_t payloadOffset = enumType->payloadOffset();
                 VReg resultReg = allocGprWord();   // address of the payload
                 emit(Instr::lea_r(resultReg, enumAddrReg, static_cast<int32_t>(payloadOffset)));
+                if (enumType->isUnion()) noteUnionArm(resultReg, isPointerToEnum ? NO_REG : enumAddrReg, enumType);
                 freeGpr(enumAddrReg);
                 return resultReg;
             }
@@ -8275,6 +8276,9 @@ VReg IRGen::genEnumMemberAccess(const Node& expr, TypeInfo::ConstPointer enumTyp
     size_t payloadOffset = enumType->payloadOffset();
 
     VReg resultReg = emitEnumPayloadLoad(enumReg, payloadOffset, payloadType);
+    // Only an arm that came back as its address: a loaded one's value is no place in the union.
+    if (enumType->isUnion() && enumPayloadIsAddress(payloadType))
+        noteUnionArm(resultReg, isPointer ? NO_REG : enumReg, enumType);
 
     freeGpr(enumReg);
 

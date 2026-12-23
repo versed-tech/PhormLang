@@ -1282,10 +1282,14 @@ public:
     // access within them takes the field's tag (Instruction::fieldTag, from emit); an element
     // of an array field keeps the field. Held for one statement and until the register is
     // written again: a pointer variable may take over the register and move on.
-    struct FieldAddr { uint32_t tag; uint32_t bytes; };
+    // Inside a union's arm (`arm`) the tag stays the one of the union itself, 0 for none: the arms
+    // share their bytes, so a field of one may meet any field of another.
+    struct FieldAddr { uint32_t tag; uint32_t bytes; bool arm; };
     std::unordered_map<VReg, FieldAddr> fieldAddrs_;
+    const FieldAddr* fieldAround(VReg base, const TypeInfo& object) const;
     uint32_t fieldTagAt(VReg base, const TypeInfo& structType, size_t field) const;
     void noteFieldAddr(VReg addr, VReg base, TypeInfo::ConstPointer structType, size_t field);
+    void noteUnionArm(VReg addr, VReg base, TypeInfo::ConstPointer unionType);
     void noteFieldElement(VReg addr, VReg array, TypeInfo::ConstPointer container, size_t elemSize);
     void tagFieldAccess(Instruction& in);
     void tagLastFieldAccess(VReg base, TypeInfo::ConstPointer structType, size_t field);

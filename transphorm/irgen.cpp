@@ -4214,19 +4214,35 @@ void IRGen::markInBuffer(Instruction& in) {
         in.setFlag(FLAG_IN_BUFFER);
 }
 
+// What is known of the place of the `object` at `base`; null when nothing is.
+const IRGen::FieldAddr* IRGen::fieldAround(VReg base, const TypeInfo& object) const {
+    const auto it = fieldAddrs_.find(base);
+    return it != fieldAddrs_.end() && object.size <= it->second.bytes ? &it->second : nullptr;
+}
+
 // The tag of a field of the struct at `base`, below the fields that struct lies in itself. A base
 // that is a pointer's value is NO_REG: what it points at is no part of the pointer's place.
 uint32_t IRGen::fieldTagAt(VReg base, const TypeInfo& structType, size_t field) const {
-    const auto it = fieldAddrs_.find(base);
-    const bool within = it != fieldAddrs_.end() && structType.size <= it->second.bytes;
+    const FieldAddr* around = fieldAround(base, structType);
+    if (around && around->arm) return around->tag;
     const char* module = structType.module.empty() ? "" : structType.module.c_str();
-    return makeFieldTag(within ? it->second.tag : 0, module, structType.name.c_str(), field);
+    return makeFieldTag(around ? around->tag : 0, module, structType.name.c_str(), field);
 }
 
 void IRGen::noteFieldAddr(VReg addr, VReg base, TypeInfo::ConstPointer structType, size_t field) {
     const TypeInfo* s = structType->unwrap();
     const uint32_t tag = fieldTagAt(base, *s, field);
-    if (tag != 0) fieldAddrs_[addr] = {tag, static_cast<uint32_t>(s->fields.types[field]->size)};
+    const FieldAddr* around = fieldAround(base, *s);
+    const bool arm = around && around->arm;
+    if (tag != 0 || arm) fieldAddrs_[addr] = {tag, static_cast<uint32_t>(s->fields.types[field]->size), arm};
+}
+
+// `addr`, an arm of the union at `base` (NO_REG for one behind a pointer).
+void IRGen::noteUnionArm(VReg addr, VReg base, TypeInfo::ConstPointer unionType) {
+    const TypeInfo* u = unionType->unwrap();
+    const FieldAddr* around = fieldAround(base, *u);
+    const uint32_t tag = around ? around->tag : 0;
+    fieldAddrs_[addr] = {tag, static_cast<uint32_t>(u->size), true};
 }
 
 // `addr`, an element of the fixed buffer at `array`: in the field the buffer is in.
@@ -4234,8 +4250,8 @@ void IRGen::noteFieldElement(VReg addr, VReg array, TypeInfo::ConstPointer conta
     if (!container || !container->unwrap()->isBuffer()) return;
     auto it = fieldAddrs_.find(array);
     if (it == fieldAddrs_.end()) return;
-    const uint32_t tag = it->second.tag;
-    fieldAddrs_[addr] = {tag, static_cast<uint32_t>(elemSize)};
+    const FieldAddr array_ = it->second;
+    fieldAddrs_[addr] = {array_.tag, static_cast<uint32_t>(elemSize), array_.arm};
 }
 
 void IRGen::tagFieldAccess(Instruction& in) {

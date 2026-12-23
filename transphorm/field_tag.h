@@ -11,7 +11,7 @@
 // A PATH, not one field: `s.kin.M[i]` lies in the field `kin` of s's type and in the field `M`
 // of kin's. Beside a store to `s.md[j]` only the outer step tells them apart, beside `kin.S[j]`
 // through a pointer to the inner struct only the inner one. A path starts at the pointer or
-// variable the access went through, and starts again below a union, whose arms share bytes.
+// variable the access went through, and ends at a union, whose arms share bytes.
 //
 // The word: the path's number in a table of the process, and the log2 of the access's width (the
 // low 3 bits). A number means nothing in another process, so a module stores the path itself

@@ -10930,6 +10930,66 @@ TEST_CASE("LoopVec: a field of a struct inside a struct never meets the outer st
     }
 }
 
+// Two arms of a union hold one struct type at different offsets, so near.c.x and far.c.y are the
+// same bytes: a field of an arm says nothing beside another arm's. The union is an object of its
+// own and a field of a struct, whose other fields still need no check.
+static const std::string kUnionArmsSrc = std::string(R"(
+    import std;
+    struct C { double<32> x; double<32> y; }
+    struct Near { double<32> pad; C c; }
+    struct Far { C c; double<32> tail; }
+    union Either { near(Near), far(Far) };
+    struct Holder { double<64> own; Either either; }
+    #noinline function arms(Either* u, i64 k, i64 m, i64 n) -> void {
+        for 0..n : i { u.near.c.x[k + i] = u.far.c.y[m + i] + 1.0; }
+    }
+    #noinline function held_arms(Holder* h, i64 k, i64 m, i64 n) -> void {
+        for 0..n : i { h.either.near.c.x[k + i] = h.either.far.c.y[m + i] + 1.0; }
+    }
+    #noinline function beside(Holder* h, i64 k, i64 m, i64 n) -> void {
+        for 0..n : i { h.own[k + i] = h.either.far.c.y[m + i] + 1.0; }
+    }
+    #noinline function reread(Either* u) -> double {
+        u.near.c.x[0] = 1.0;
+        const double before = u.far.c.y[0];
+        u.near.c.x[0] = 2.0;
+        return before * 10.0 + u.far.c.y[0];
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        Holder* o = alloc(sizeof<Holder>());
+        const i64 cap = i64(sizeof<Holder>() / 8);
+        double* all = double*(o);
+        i64 h = 13;
+        for 0..i64(12) : k {
+            for 0..i64(12) : m {
+                fill(all, cap, 3 + k);
+                arms(&o.either, k, m, 20);
+                held_arms(o, m, k, 20);
+                beside(o, k, m, 20);
+                h = mix(h, all, cap);
+                if (reread(&o.either) != 12.0) { return -1; }
+            }
+        }
+        free(o);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: a field of one union arm may meet any field of another",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kUnionArmsSrc, 785824127);
+    if (!vecVerdictsApply()) return;
+    for (const char* checked : {"arms@", "held_arms@"}) {
+        const LoopVecReport r = reportFor(reports, checked);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    }
+    const LoopVecReport r = reportFor(reports, "beside@");
+    INFO(describe(r));
+    CHECK(r.verdict == LoopVecVerdict::Widen);
+}
+
 // Two structs behind two pointers, three arrays read in one and three written in the other: their
 // accesses conflict at five distances, which are asked as one range first (merge-checks). The
 // calls lie apart (outside that range), overlap (a refused distance, the scalar loop), and lie
