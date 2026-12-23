@@ -180,6 +180,9 @@ export function launch(Browser* b, const CdpOptions o) -> CdpResult<bool> {
     // moves reached the page after the test had read it. The extension switches alone cured it,
     // so a built-in extension's background page is the likely cause; others in the set cured it
     // too, so the whole set is kept (measured 2026-12-03, Chromium on Arch Linux).
+    // RenderDocument, not in that set, is off because a reload under it can give the new document
+    // an old copy of localStorage, empty, that never catches up: on a loaded machine 9 of 210
+    // reloads, against none of 312 without it (2026-12-23, Chromium 158).
     string[] argv = [exe, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                      "--mute-audio", "--hide-scrollbars", "--remote-debugging-port=0",
                      "--disable-field-trial-config", "--disable-background-networking",
@@ -191,7 +194,7 @@ export function launch(Browser* b, const CdpOptions o) -> CdpResult<bool> {
                      "--disable-prompt-on-repost", "--disable-sync", "--disable-dev-shm-usage",
                      "--force-color-profile=srgb", "--metrics-recording-only", "--password-store=basic",
                      "--use-mock-keychain", "--no-service-autorun",
-                     "--disable-features=PaintHolding,AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,MediaRouter,OptimizationHints",
+                     "--disable-features=PaintHolding,AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,MediaRouter,OptimizationHints,RenderDocument",
                      "--enable-features=CDPScreenshotNewSurface"];
     argv.push("--user-data-dir=" + b.profile);
     argv.push(`--window-size={o.width},{o.height}`);

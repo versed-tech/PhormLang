@@ -200,11 +200,10 @@ function run(Browser* b, const string page_path) -> int {
     fails += ok("a confirm is accepted", str_has(page_log(b), "confirm:true"));
     fails += ok("... and recorded", len(b.dialogs) == 1 && b.dialogs[0] == "confirm: sure?");
 
-    // A reload keeps localStorage. A page's writes reach the browser asynchronously, and the new
-    // document can read the storage before the old one's last write lands, so a read-add-write
-    // across a reload (the page's own visit count) can lose a visit: Chrome does not promise it
-    // (it came back 1, not 2, in beast gates 2026-12-12, -14 and -17). What it does promise is
-    // that the write arrives: a key only the test writes shows up in the new document.
+    // A reload keeps localStorage: a key only the test writes shows up in the new document. The
+    // wait allows for a write still on its way to the browser. (Beast gates of 2026-12 failed
+    // here now and then: the new document held an old, empty copy of the storage, which launch
+    // now prevents by turning RenderDocument off.)
     fails += eq_i("first visit", ev_int(b, "Number(localStorage.getItem('visits'))"), 1);
     fails += eq_i("a key is stored", ev_int(b, "(localStorage.setItem('kept', 'yes'), 1)"), 1);
     fails += eq_i("the page is marked", ev_int(b, "(window.__cdpMark = 1)"), 1);
