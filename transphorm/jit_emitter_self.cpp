@@ -5,6 +5,7 @@
 #include <inphorm/encode_primitives.h> // plan_auto_sib / modrm_byte (shared ModR/M+SIB packing)
 #include <inphorm/instr_format.h>   // inphorm::formatInstr (captureListing)
 #include <inphorm/instr_table.h>
+#include <inphorm/mem_access.h>     // readsConstantPool
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>           // hwIndex (the clobber audit's register names)
 #include <inphorm/x64_regs.h>
@@ -20,6 +21,7 @@
 #include <transphorm/jit_emit_context.h>          // for JitEmitContext
 #include <transphorm/op_registry.h>               // runtime-emitter dispatch
 #include <transphorm/phorm_flags.h>               // kTraceBlocks / kTraceInstrSize / kSelfEmit*
+#include <transphorm/pool_table.h>                // LEA_TABLE_RC's pool entries
 #include <transphorm/type_registry.h>             // for TypeRegistry::getById in DROP
 
 #include <transphorm/cfg/transforms/emit_passes.h> // normalize_commutative_rr (asm payload)
@@ -520,6 +522,11 @@ struct SelfEmitRun {
                        BumpAlloc<std::pair<const uint64_t, LabelId>>>
         signConstLabels;
     std::vector<uint64_t, BumpAlloc<uint64_t>> signConstOrder;
+    // LEA_TABLE_RC's entries, keyed by its imm (pool_table.h).
+    std::unordered_map<uint64_t, LabelId, std::hash<uint64_t>, std::equal_to<uint64_t>,
+                       BumpAlloc<std::pair<const uint64_t, LabelId>>>
+        tableLabels;
+    std::vector<uint64_t, BumpAlloc<uint64_t>> tableOrder;
     // The optional FINAL assembly listing (captureListing; see the note at flushRecords).
     std::string* const L;
     size_t recordsRendered = 0;
@@ -580,6 +587,8 @@ SelfEmitRun::SelfEmitRun(const Function& f, const JitEmitContext& ctx, JitSelfEm
       vecConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
       signConstLabels(0, emitScratchAlloc<std::pair<const uint64_t, LabelId>>(ctx.emitArena)),
       signConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
+      tableLabels(0, emitScratchAlloc<std::pair<const uint64_t, LabelId>>(ctx.emitArena)),
+      tableOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
       L(ctx.captureListing ? &r.listing : nullptr),
       jccLong(0, emitScratchAlloc<const void*>(ctx.emitArena)),
       jccSites(emitScratchAlloc<JccSite>(ctx.emitArena)),
@@ -786,8 +795,7 @@ void SelfEmitRun::flushRecords(const Instruction* ir, bool inAsm) {
             // branches do.
             const Fixup* fx = fixupAt(r.offset);
             if (r.instr.ripRelative) {
-                const bool fpConst =
-                    desc(r.instr.op).self_emit_kind == SelfEmitKind::SSE_RM_FP_CONST;
+                const bool fpConst = readsConstantPool(r.instr.op);
                 const size_t at = text.find("[rip + 0]");
                 if (at == std::string::npos) {
                     throw std::runtime_error("listing: a RIP-relative record rendered without "
@@ -880,6 +888,8 @@ void SelfEmitRun::resetRound() {
         vecConstOrder.clear();
         signConstLabels.clear();
         signConstOrder.clear();
+        tableLabels.clear();
+        tableOrder.clear();
         result.fixups.clear();
         if (L) L->clear();
         result.listingMarks.clear();
@@ -1337,13 +1347,14 @@ bool SelfEmitRun::emitInstr(size_t bi, size_t ii) {
                 const bool signs = op == Op::VXORPS_SIGNS_RC;
                 if (signs) constBits |= static_cast<uint64_t>(instr.size) << 32;
                 const bool vec = readsVectorPoolConst(op);
-                auto& labels = signs ? signConstLabels : vec ? vecConstLabels : fpConstLabels;
+                const bool table = op == Op::LEA_TABLE_RC;
+                auto& labels = table ? tableLabels : signs ? signConstLabels : vec ? vecConstLabels : fpConstLabels;
                 auto it = labels.find(constBits);
                 LabelId constLabel;
                 if (it == labels.end()) {
                     constLabel = mb.label();
                     labels[constBits] = constLabel;
-                    (signs ? signConstOrder : vec ? vecConstOrder : fpConstOrder).push_back(constBits);
+                    (table ? tableOrder : signs ? signConstOrder : vec ? vecConstOrder : fpConstOrder).push_back(constBits);
                 } else {
                     constLabel = it->second;
                 }
@@ -1964,6 +1975,19 @@ void SelfEmitRun::emitFpConstPool() {
         for (int q = 0; q < bytes / 8; ++q) {
             const uint64_t pair = key >> (2 * q);
             mb.emit_u64((pair & 1) << 31 | (pair >> 1 & 1) << 63);
+        }
+        mb.record_data(entry);
+    }
+    // The tables, whole qwords each.
+    for (uint64_t key : tableOrder) {
+        const std::vector<uint8_t>& bytes = poolTableBytes(static_cast<int64_t>(key));
+        mb.align(kPoolTableAlign, kPoolTableAlign - 1);
+        mb.bind(tableLabels[key]);
+        const size_t entry = mb.cursor();
+        for (size_t i = 0; i < bytes.size(); i += 8) {
+            uint64_t q;
+            std::memcpy(&q, &bytes[i], sizeof q);
+            mb.emit_u64(q);
         }
         mb.record_data(entry);
     }

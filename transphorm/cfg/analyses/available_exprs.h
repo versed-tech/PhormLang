@@ -27,6 +27,10 @@
 #include <unordered_map>
 
 
+// One integer instruction that costs no more than a register move: recomputing its value
+// is as good as keeping it.
+bool isCheapAsAMove(const Instruction& in);
+
 // Represents an expression that can be available. Keyed on EVERYTHING that
 // affects the computed value: op + up to two register operands + immediate +
 // displacement + operand size + the value-affecting flags. Every field is
@@ -164,10 +168,12 @@ public:
         return it == exprsByOperand_.end() ? kNone : it->second;
     }
 
-    // The ids of every expression a CALL kills: the frame-slot LEAs. Their value
-    // survives a call, but one `lea` after it is cheaper than holding the address in a
-    // callee-saved register across it (a push and a pop, and a register taken). The same
-    // index role as exprsUsingOperand: killsExpr renders the verdict, this says whom to ask.
+    // The ids of every expression a CALL kills: the frame-slot LEAs, and the cheap
+    // computations (isCheapAsAMove) of at most one register. Their value survives a call,
+    // but one instruction after it is cheaper than holding the result in a callee-saved
+    // register across it (a push and a pop, and a register taken). Two registers would have
+    // to be held for the recompute where the result is one. The same index role as
+    // exprsUsingOperand: killsExpr renders the verdict, this says whom to ask.
     const std::vector<uint32_t>& exprsKilledByCall() const { return callKilled_; }
 
 private:

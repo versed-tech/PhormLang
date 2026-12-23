@@ -17,6 +17,7 @@
 #include <transphorm/compile_timing.h>  // per-function irgen timing
 #include <transphorm/compile_trace.h>        // compileTrace: the spec-store serve's trace lines
 #include <transphorm/const_fold.h>      // foldConstInt, foldConstFp, evalIntLiteral, evalFpLiteral
+#include <transphorm/const_row_builder.h>    // ConstRowBuilder: a constructor that throws destroys IRGen's members
 #include <transphorm/environment_builder.h>
 #include <transphorm/execution_context.h>
 #include <transphorm/inline_debug.h>         // INLINE_DEBUG_PRINT: drop-template decisions
@@ -205,7 +206,9 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
                 // hidden return pointer.
                 gen.emitInlineZero(globalAddr, type->size);
                 TypeInfo::ConstPointer argType = nullptr;
-                VReg initReg = gen.genConvertSource(*initNode, initType, convertCtor, &argType);
+                bool fromData = false;
+                VReg initReg = gen.genConvertSource(*initNode, initType, convertCtor, &argType, &fromData);
+                ir.globals.variables[idx].initFromData = fromData;
                 gen.emitCtorToAddr(globalAddr, convertCtor, {initReg}, {argType}, type);
                 gen.freeGpr(initReg);
             } else {
@@ -1582,7 +1585,7 @@ Function* IRGen::materializeImportedFunction(CallableInfo* ci) {
     if (!needsBody(ci)) return linkedFunction(ci);
     ISymbol mod = ci->module;
     if (mod.empty()) return nullptr;
-    if (comptimeEval_ && mod != comptimeUnit_) comptimeRanModules_.insert(mod);
+    if (comptimeEval_ && mod != comptimeUnit_) ir_->comptimeRanModules.insert(mod);
     BodyNeededNow needNow(*this);   // a materialization is for code about to run
     // A function of the comptime sandbox's own unit, reached from its prefix: built from its
     // declaration, never asked of the store, where the unit -- the module mid-compile -- may

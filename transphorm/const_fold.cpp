@@ -306,8 +306,3 @@ bool constBufferLiteralImage(const TypeRegistry& types, const Node& literal, std
     }
     return true;
 }
-
-bool constBufferConversionInit(const TypeRegistry& types, TypeInfo::ConstPointer type, const Node* init) {
-    if (!type || !init || type->unwrap()->isBuffer()) return false;
-    return constBufferLiteralImage(types, *init, nullptr, nullptr);
-}

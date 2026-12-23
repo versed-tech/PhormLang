@@ -8606,7 +8606,8 @@ const size_t REV_INNER_MIN_SPAN = 32;
 // (DFA_STEP_MISS, at input[pos - 1]). `last_match` is the lowest position whose step
 // carried the match bit (the caller adds look-around's delay) -- a reverse run wants the
 // earliest start, so it records matches and goes on. Four steps a block while four bytes
-// remain, each recording a match bit and masking it off for the row; a block breaks only
+// remain, each recording a match bit and masking it off on that arm (an id without it is its
+// row, and the mask would sit on the row -> add -> load -> row chain); a block breaks only
 // at an id carrying DFA_ID_ACCEL -- an acceleration entry to consult, or a sentinel (which
 // carries it too) -- for one careful step. Breaking at match states as well would cost the
 // patterns whose reverse runs pass one on nearly every byte (date, the lexer): each such
@@ -8628,18 +8629,18 @@ const size_t REV_INNER_MIN_SPAN = 32;
         while (pos >= lower + 4) {
             u32 a = trans[row + class_ptr[input[pos - 1]]];
             if ((a & DFA_ID_ACCEL) != 0) { break; }
-            if ((a & DFA_ID_MATCH) != 0) { last_match = pos - 1; }
-            u32 b = trans[size_t(a & DFA_ID_ROW) + size_t(class_ptr[input[pos - 2]])];
-            if ((b & DFA_ID_ACCEL) != 0) { state = a; row = size_t(a & DFA_ID_ROW); pos -= 1; break; }
-            if ((b & DFA_ID_MATCH) != 0) { last_match = pos - 2; }
-            u32 c = trans[size_t(b & DFA_ID_ROW) + size_t(class_ptr[input[pos - 3]])];
-            if ((c & DFA_ID_ACCEL) != 0) { state = b; row = size_t(b & DFA_ID_ROW); pos -= 2; break; }
-            if ((c & DFA_ID_MATCH) != 0) { last_match = pos - 3; }
-            u32 d = trans[size_t(c & DFA_ID_ROW) + size_t(class_ptr[input[pos - 4]])];
-            if ((d & DFA_ID_ACCEL) != 0) { state = c; row = size_t(c & DFA_ID_ROW); pos -= 3; break; }
-            if ((d & DFA_ID_MATCH) != 0) { last_match = pos - 4; }
+            if ((a & DFA_ID_MATCH) != 0) { last_match = pos - 1; a &= DFA_ID_ROW; }
+            u32 b = trans[size_t(a) + size_t(class_ptr[input[pos - 2]])];
+            if ((b & DFA_ID_ACCEL) != 0) { state = a; row = a; pos -= 1; break; }
+            if ((b & DFA_ID_MATCH) != 0) { last_match = pos - 2; b &= DFA_ID_ROW; }
+            u32 c = trans[size_t(b) + size_t(class_ptr[input[pos - 3]])];
+            if ((c & DFA_ID_ACCEL) != 0) { state = b; row = b; pos -= 2; break; }
+            if ((c & DFA_ID_MATCH) != 0) { last_match = pos - 3; c &= DFA_ID_ROW; }
+            u32 d = trans[size_t(c) + size_t(class_ptr[input[pos - 4]])];
+            if ((d & DFA_ID_ACCEL) != 0) { state = c; row = c; pos -= 3; break; }
+            if ((d & DFA_ID_MATCH) != 0) { last_match = pos - 4; d &= DFA_ID_ROW; }
             state = d;
-            row = size_t(d & DFA_ID_ROW);
+            row = d;
             pos -= 4;
         }
         if (pos <= lower) { break; }

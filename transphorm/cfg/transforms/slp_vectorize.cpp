@@ -2270,42 +2270,52 @@ struct SlpBlock {
                 }
         }
         std::unordered_map<const Instruction*, const Instruction*> copies;   // a lane's copy -> its leaf load, or null
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (const BasicBlock* b : allBlocks())
-                for (const Instruction& in : b->instructions) {
-                    if (members.count(&in) || copies.count(&in) || !isRegToRegMove(in.op) || in.rd == NO_REG) continue;
-                    auto it = laneOf.find(in.rs1);
-                    if (it == laneOf.end()) continue;
-                    laneOf[in.rd] = it->second;
-                    const auto ld = lanesLoad.find(in.rs1);
-                    copies[&in] = ld == lanesLoad.end() ? nullptr : ld->second;
-                    if (ld != lanesLoad.end()) lanesLoad[in.rd] = ld->second;
-                    grew = true;
-                }
+        std::vector<VReg> lanes;   // laneOf's scalars, its copies' as they are found
+        for (const auto& [v, at] : laneOf) lanes.push_back(v);
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const VReg v = lanes[i];
+            for (const Reader& r : readersOf(v)) {
+                const Instruction& in = *r.in;
+                if (members.count(&in) || copies.count(&in) || !isRegToRegMove(in.op) || in.rd == NO_REG || in.rs1 != v)
+                    continue;
+                laneOf[in.rd] = laneOf.at(v);
+                const auto ld = lanesLoad.find(v);
+                copies[&in] = ld == lanesLoad.end() ? nullptr : ld->second;
+                if (ld != lanesLoad.end()) lanesLoad[in.rd] = ld->second;
+                lanes.push_back(in.rd);
+            }
         }
         std::set<VReg> read;
         std::unordered_set<const Instruction*> keptLoads;
-        for (const BasicBlock* b : allBlocks())
-            for (const Instruction& in : b->instructions) {
+        for (VReg u : lanes)
+            for (const Reader& r : readersOf(u)) {
+                const Instruction& in = *r.in;
                 if (members.count(&in) || copies.count(&in)) continue;
-                VRegList uses;
-                InstrAccess::getUses(in, uses);
-                if (in.op == OpRegistry::PHI) uses.insert(uses.end(), in.callArgs.begin(), in.callArgs.end());
-                for (VReg u : uses) {
-                    if (!laneOf.count(u)) continue;
-                    if (b == blk_ && pos_.at(&in) < t.emitAt) {
-                        const auto ld = lanesLoad.find(u);
-                        if (ld == lanesLoad.end() || !kSlpKeepReadLoads) {
-                            why = "a lane value read before the tree's place (" + renderInstr(in) + ")";
-                            return false;
-                        }
-                        keptLoads.insert(ld->second);
-                        continue;
+                if (r.block == blk_ && pos_.at(&in) < t.emitAt) {
+                    const auto ld = lanesLoad.find(u);
+                    if (ld == lanesLoad.end() || !kSlpKeepReadLoads) {
+                        why = "a lane value read before the tree's place (" + renderInstr(in) + ")";
+                        return false;
                     }
-                    read.insert(u);
+                    keptLoads.insert(ld->second);
+                    continue;
                 }
+                read.insert(u);
             }
+        // With a lane read past it the tree deletes its scalars, and its own splats and gathers
+        // read scalars too: a Load leaf's lane one packs keeps its load, as an early reader's
+        // does; a computed lane declines (the loop graph's rule, its own reads as shared ones).
+        if (!read.empty())
+            for (const SlpNode& n : t.nodes)
+                for (VReg u : scalarReads(n)) {
+                    if (!laneOf.count(u)) continue;
+                    const auto ld = lanesLoad.find(u);
+                    if (ld == lanesLoad.end()) {
+                        why = "a lane the tree's own splat or gather reads (v" + std::to_string(static_cast<int>(u.num())) + ")";
+                        return false;
+                    }
+                    keptLoads.insert(ld->second);
+                }
         t.live.clear();
         for (VReg v : read) {
             const auto ld = lanesLoad.find(v);
@@ -2504,18 +2514,40 @@ struct SlpBlock {
             const VReg x = work.back();
             work.pop_back();
             if (!seen.insert(x).second) continue;
-            for (const BasicBlock* b : allBlocks())
-                for (const Instruction& in : b->instructions) {
-                    if (members.count(&in)) continue;
-                    VRegList uses;
-                    InstrAccess::getUses(in, uses);
-                    if (std::find(uses.begin(), uses.end(), x) == uses.end()) continue;
-                    if (!isRegToRegMove(in.op) || in.rd == NO_REG) return true;
-                    work.push_back(in.rd);
-                }
+            for (const Reader& r : readersOf(x)) {
+                if (members.count(r.in)) continue;
+                if (!isRegToRegMove(r.in->op) || r.in->rd == NO_REG) return true;
+                work.push_back(r.in->rd);
+            }
         }
         return false;
     }
+
+    // An instruction reading a value, a phi's operands included, and its block.
+    struct Reader {
+        const BasicBlock* block;
+        const Instruction* in;
+    };
+
+    // The function's readers of `v`. Indexed when first asked: the function does not change under
+    // an SlpBlock (slpBlock makes a new one after each tree), and a scan of it for each candidate
+    // tree was 25 of the 38 s of a 1,974-row table's initializer.
+    const std::vector<Reader>& readersOf(VReg v) const {
+        if (!readers_) {
+            readers_.emplace();
+            for (const BasicBlock* b : allBlocks())
+                for (const Instruction& in : b->instructions) {
+                    VRegList uses;
+                    InstrAccess::getUses(in, uses);
+                    for (VReg u : uses) (*readers_)[u].push_back({b, &in});
+                }
+        }
+        static const std::vector<Reader> none;
+        const auto it = readers_->find(v);
+        return it == readers_->end() ? none : it->second;
+    }
+
+    mutable std::optional<std::unordered_map<VReg, std::vector<Reader>>> readers_;
 };
 
 // The tree as vector code at its last store's place; the scalar stores go, and the scalar

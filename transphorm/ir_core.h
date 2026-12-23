@@ -1256,6 +1256,12 @@ struct GlobalVariable {
     // an interface-only publish).
     bool runtimeInit;
 
+    // Its converting constructor reads a constant literal's bytes from rodata (genConvertSource).
+    // It still runs in its own module's __phorm_init, and the module writers carry no init AST
+    // for it: nothing an importer would do with one applies, and a 100,000-element literal was
+    // 3.5 MB of a pmod around 400 KB of data, re-type-checked on every import.
+    bool initFromData = false;
+
     GlobalVariable();
     ~GlobalVariable();
     GlobalVariable(GlobalVariable&&) noexcept;
@@ -1397,6 +1403,11 @@ struct IR {
     // skips any global belonging to one of these (its own module's init handles it),
     // decided by owning module, never by segment offset.
     std::unordered_set<ISymbol> depInitModules;
+
+    // The other modules whose code ran at compile time to build this IR (a #run's callees, a
+    // constant table's constructor): what it stored depends on their bodies, not only on their
+    // interfaces, so the module's pmod records their source hashes. Not serialized as such.
+    std::unordered_set<ISymbol> comptimeRanModules;
 
     // #on_entry / #on_exit hooks declared by THIS module, in declaration order.
     // Compile-time scratch: a pre-pass (before Pass 2) collects each annotated

@@ -14,6 +14,7 @@
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/reachability.h>
 #include <transphorm/cfg/cfg_access.h>
+#include <transphorm/cfg/cfg_debug.h>   // the MssaWalk trace
 #include <transphorm/cfg/transforms/stack_staged_args.h>   // a call argument its callee never receives
 
 #include <algorithm>
@@ -906,8 +907,8 @@ void MssaBuild::rename() {
                     if (acc->kind == MemoryAccessKind::Use) {
                         acc->definingAccess = MemorySSAResult::refineUse(cur, acc->loc, &esc);
                     } else if (acc->kind == MemoryAccessKind::Def) {
-                        acc->definingAccess = cur;
-                        cur = acc;                 // this def is now the live state
+                        acc->linkDef(cur);
+                        cur = acc;                // this def is now the live state
                     }
                 }
                 ++idx;
@@ -928,14 +929,86 @@ void MssaBuild::rename() {
     }  // end MSSA::Rename
 }
 
+static std::string mssaAccessStr(const MemoryAccess* a);
+
 MemoryAccess* MemorySSAResult::refineUse(MemoryAccess* cur, const MemoryLocation& useLoc,
                                          const EscapeInfo* esc) {
-    int guard = 0;
-    while (cur && cur->kind == MemoryAccessKind::Def && ++guard < 100000) {
-        if (alias(useLoc, cur->loc, esc) != AliasResult::NoAlias) break;
-        cur = cur->definingAccess;  // this def can't be the source; skip up
+    const StackSpan span = stackSpanOf(useLoc);
+    auto walk = [&](MemoryAccess* at, bool skips) {
+        int steps = 0;
+        while (at && at->kind == MemoryAccessKind::Def) {
+            ++steps;
+            if (skips && at->skipWrites.misses(span)) { at = at->skip; continue; }
+            if (alias(useLoc, at->loc, esc) != AliasResult::NoAlias) break;
+            at = at->definingAccess;  // this def can't be the source; skip up
+        }
+        if (skips && steps > 1000)
+            CFG_DEBUG_PRINT("MssaWalk", "a read of %s took %d steps\n", describeMemoryLocation(useLoc).c_str(), steps);
+        return at;
+    };
+    MemoryAccess* const def = walk(cur, true);
+    static const bool verify = kVerify.asBool();
+    if (verify && walk(cur, false) != def)
+        throw std::logic_error("MemorySSA: the skip walk for " + describeMemoryLocation(useLoc) +
+                               " stopped at " + mssaAccessStr(def) + ", not the nearest clobber");
+    return def;
+}
+
+StackSpan stackSpanOf(const MemoryLocation& L) {
+    StackSpan s;
+    uint32_t n = 0;
+    if (L.frameSlot < 0 || !boundedSpan(L, s.lo, n)) return s;
+    s.known = true;
+    s.base = memoryBaseClass(L);
+    s.hi = s.lo + n;
+    return s;
+}
+
+void StackWrites::add(const StackSpan& s) {
+    if (opaque) return;
+    if (!s.known) { opaque = true; return; }
+    // Into the nearest part of its object when it touches one or none is free, else its own.
+    StackSpan* near = nullptr;
+    int64_t gap = INT64_MAX;
+    for (int i = 0; i < n; ++i) {
+        if (!(parts[i].base == s.base)) continue;
+        const int64_t g = std::max({int64_t{0}, s.lo - parts[i].hi, parts[i].lo - s.hi});
+        if (g < gap) { gap = g; near = &parts[i]; }
     }
-    return cur;
+    if (near && (gap == 0 || n == kParts)) {
+        near->lo = std::min(near->lo, s.lo);
+        near->hi = std::max(near->hi, s.hi);
+    } else if (n < kParts) {
+        parts[n++] = s;
+    } else {
+        opaque = true;
+    }
+}
+
+void StackWrites::add(const StackWrites& o) {
+    if (o.opaque) opaque = true;
+    for (int i = 0; i < o.n && !opaque; ++i) add(o.parts[i]);
+}
+
+bool StackWrites::misses(const StackSpan& s) const {
+    if (opaque || n == 0 || !s.known) return false;
+    for (int i = 0; i < n; ++i)
+        if (parts[i].base == s.base && parts[i].lo < s.hi && s.lo < parts[i].hi) return false;
+    return true;
+}
+
+void MemoryAccess::linkDef(MemoryAccess* defining) {
+    definingAccess = defining;
+    skipWrites.add(stackSpanOf(loc));
+    skip = defining;
+    chainDepth = defining->chainDepth + 1;   // a phi or the entry state, where a chain starts, is at 0
+    if (defining->kind != MemoryAccessKind::Def) return;
+    const MemoryAccess* mid = defining->skip;
+    if (mid->kind != MemoryAccessKind::Def) return;
+    if (defining->chainDepth - mid->chainDepth != mid->chainDepth - mid->skip->chainDepth) return;
+    skip = mid->skip;
+    skipWrites.add(defining->skipWrites);
+    skipWrites.add(mid->skipWrites);
 }
 
 bool MemorySSAResult::applyHoist(const HoistEdit& e) {
@@ -1446,7 +1519,9 @@ static MemoryAccess* walkClobber(MemoryAccess* start, const MemoryLocation& loc,
     MemoryAccess* cur = start;
     // Skip Defs that provably don't alias `loc`; stop at the first that may.
     static const bool copyDestination = kMssaCopyDestination.asBool();
+    const StackSpan span = stackSpanOf(loc);
     for (int guard = 0; cur && cur->kind == MemoryAccessKind::Def && guard < 1000000; ++guard) {
+        if (cur->skipWrites.misses(span)) { cur = cur->skip; continue; }
         // A COPY CLOBBERS ONLY ITS DESTINATION. Its `loc` is wildcard because it also reads
         // its source, but reading changes nothing a later load sees. Without this a struct
         // copy between two locals -- an inlined callee's struct argument or result --

@@ -36,6 +36,29 @@
 
 enum class MemoryAccessKind { LiveOnEntry, Def, Use, Phi };
 
+// The bytes of one stack object a location can touch, in the coordinate alias() compares
+// them by; `known` false when it is no stack object or its extent is unbounded.
+struct StackSpan {
+    bool known = false;
+    MemoryBaseClass base{};
+    int64_t lo = 0, hi = 0;
+};
+StackSpan stackSpanOf(const MemoryLocation& L);
+
+// The stack bytes a run of Defs writes, as at most kParts ranges that cover them, or
+// `opaque`: a Def among them writes something else.
+struct StackWrites {
+    static constexpr int kParts = 3;
+    StackSpan parts[kParts];
+    int n = 0;
+    bool opaque = false;
+    void add(const StackSpan& s);
+    void add(const StackWrites& o);
+    // Every write of the run is NoAlias with `s` by alias()'s stack rules: another object, or
+    // disjoint bytes of the same one.
+    bool misses(const StackSpan& s) const;
+};
+
 // A node in the memory-SSA graph. Dense `id` for verifier/printing; `block` is
 // always set; `instrIndex` is the defining/using instruction (-1 for Phi and
 // LiveOnEntry). `loc` is the resolved touched location for Def(store)/Use; a
@@ -59,6 +82,16 @@ struct MemoryAccess {
     // destination provably misses the location queried.
     MemoryLocation writeLoc;
     bool hasWriteLoc = false;
+
+    // Def only: a Def further up the chain, and what the Defs from this one down to it (not
+    // included) write, so a walk for a stack read passes the whole run at once. The distances
+    // are Myers' skew-binary ones ("An applicative random-access stack"): a walk of n Defs
+    // that all miss takes O(log n) steps. A walk without it is linear per read, and a table
+    // built on the stack is read back row by row past every later row's stores.
+    MemoryAccess* skip = nullptr;
+    uint32_t chainDepth = 0;
+    StackWrites skipWrites;
+    void linkDef(MemoryAccess* defining);
 
     // Phi only: one incoming access per predecessor, in `block->predecessors`
     // order (each entry is the reaching MemoryAccess on that edge).

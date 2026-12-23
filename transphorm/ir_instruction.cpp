@@ -1,7 +1,7 @@
 #include <transphorm/ir_instruction.h>
 
 #include <inphorm/avx_predicate.h>
-#include <inphorm/instr_table.h>   // desc: which ops address the FP constant pool
+#include <inphorm/mem_access.h>    // readsConstantPool
 #include <inphorm/x64_regs.h>
 
 #include <transphorm/callable_registry.h>
@@ -177,7 +177,7 @@ EncoderInstruction toEncoder(const Instruction& in) {
             // An FP-constant op (`addsd xd, [const]`) addresses its function's constant
             // pool, `[rip + rel32]`: marked here so its encoding AND its predicted size are
             // the RIP form's, not the absolute form a missing base means otherwise.
-            e.ripRelative = desc(in.op).self_emit_kind == SelfEmitKind::SSE_RM_FP_CONST;
+            e.ripRelative = readsConstantPool(in.op);
         }
         // An address fixup: a JIT MOV_RI's immediate, or an image's `lea rd, [rip + disp32]`
         // (makeAddr) -- the field the zero placeholder; the operand says what it addresses

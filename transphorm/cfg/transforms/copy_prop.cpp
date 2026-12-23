@@ -25,6 +25,9 @@
 #include <vector>
 
 
+Flag kCopyPropRetire{"copyprop-retire", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "copy propagation retires a value's copies when each can be rewritten everywhere it is read in its block. Default ON; =0 declines them"};
+
 std::vector<DependencyRunner> CopyPropagation::dependencies() {
     // LoopAnalysis for the loop-boundary guard in run(): `block->loop` must be
     // current to tell an in-loop copy from an out-of-loop use. LivenessAnalysis for
@@ -260,6 +263,92 @@ struct CopyPropCopyInfo {
     uint32_t flags = 0;
 };
 
+// Whether rewriteUse rewrites the use slot `u` of `in`.
+static bool copyPropRewrites(const Instruction& in, const VReg& u, bool liveSource) {
+    if (in.op == OpRegistry::PHI) return false;
+    if (&u == &in.rs1) return in.rs1 != in.rd;
+    if (&u == &in.rs2) return true;
+    if (!liveSource || !isCallOp(in.op) || in.callArgs.empty()) return false;
+    return std::any_of(in.callArgs.begin(), in.callArgs.end(), [&](const VReg& a) { return &a == &u; });
+}
+
+// The copies this pass can retire outright: every use in the copy's own block, after it, in a
+// slot the pass rewrites, and one definition each of the copy and its source. The source then
+// takes the copy's place over the copy's whole range, one name for one, so no point holds
+// more values than before and neither the call rule nor the use-block rule (isRedefinedBetween)
+// has anything to protect. Taken where one value has two or more of them, which become one
+// name: a table's rows each copy the constants they share, and held apart the live set at the
+// table's allocation was the row count.
+static std::unordered_set<VReg> copyPropRetired(const CFG& cfg, const ReachingDefsResult& rda, bool liveSource) {
+    struct Copy {
+        VReg source;
+        const CFGBlock* block;
+        size_t at;
+        const char* kept;   // why it cannot be retired
+        VReg root;
+    };
+    std::unordered_map<VReg, Copy> copies;
+    std::vector<VReg> order;
+    // The one real definition of v, null for none (a parameter); false for more than one.
+    auto onlyDef = [&](VReg v, const Definition*& def) {
+        def = nullptr;
+        auto it = rda.varToDefs.find(v);
+        if (it == rda.varToDefs.end()) return true;
+        for (size_t id : it->second) {
+            if (rda.allDefs[id].isEntryDef()) continue;
+            if (def) return false;
+            def = &rda.allDefs[id];
+        }
+        return true;
+    };
+    for (const auto& b : cfg.blocks) {
+        if (!b->reachable || !b->irBlock) continue;
+        const auto& ins = b->irBlock->instructions;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            const VReg src = InstrAccess::valueCopySource(*cfg.function, ins[i]);
+            const Definition* copyDef = nullptr;
+            const Definition* srcDef = nullptr;
+            if (src == NO_REG || !onlyDef(ins[i].rd, copyDef) || !onlyDef(src, srcDef)) continue;
+            if (srcDef && srcDef->block == b.get() && srcDef->instrIndex > i) continue;
+            copies.emplace(ins[i].rd, Copy{src, b.get(), i, nullptr, NO_REG});
+            order.push_back(ins[i].rd);
+        }
+    }
+    std::unordered_set<VReg> retired;
+    if (copies.size() < 2) return retired;
+    for (const auto& b : cfg.blocks) {
+        if (!b->reachable || !b->irBlock) continue;
+        const auto& ins = b->irBlock->instructions;
+        for (size_t i = 0; i < ins.size(); ++i)
+            InstrAccess::forEachUseSlot(ins[i], [&](const VReg& u) {
+                auto it = copies.find(u);
+                if (it == copies.end() || it->second.kept) return;
+                Copy& c = it->second;
+                if (c.block != b.get()) c.kept = "read in another block";
+                else if (i <= c.at) c.kept = "read before it";
+                else if (!copyPropRewrites(ins[i], u, liveSource)) c.kept = "a use is not rewritable";
+            });
+    }
+    // A copy of a retired copy is a copy of what that one names; it comes later in its block.
+    std::unordered_map<VReg, size_t> names;
+    for (VReg v : order) {
+        Copy& c = copies.at(v);
+        if (c.kept) continue;
+        auto from = copies.find(c.source);
+        c.root = from != copies.end() && from->second.root != NO_REG ? from->second.root : c.source;
+        ++names[c.root];
+    }
+    for (VReg v : order) {
+        const Copy& c = copies.at(v);
+        const bool taken = !c.kept && names[c.root] >= 2;
+        if (taken) retired.insert(v);
+        CFG_DEBUG_PRINT("CopyProp", "  copy v%u of v%u: %s\n", v.num(), c.source.num(),
+                        taken ? "retired" : c.kept ? c.kept : "its source's only one");
+    }
+    CFG_PASS_COUNT("CopyProp::Retired(1ms=1)", retired.size());
+    return retired;
+}
+
 // The state one run() shares across its per-block and per-use phases.
 struct CopyPropRun {
     CFG& cfg;
@@ -276,6 +365,7 @@ struct CopyPropRun {
     bool modified = false;
     size_t propagations = 0;
     CopyPropLiveIndex live{};
+    std::unordered_set<VReg> retired{};   // copyPropRetired
 };
 
 bool CopyPropagation::run(CFG& cfg, AnalysisManager& am) {
@@ -322,6 +412,11 @@ bool CopyPropagation::run(CFG& cfg, AnalysisManager& am) {
 
     CopyPropRun r{cfg, rda, defToCopySource, {}, liveSource, limitThisFn, skipThisFn,
                   copyPropLimit, copyPropSkip, seen, done, modified, 0};
+    static const bool retire = kCopyPropRetire.asBool();
+    if (retire) {
+        CFG_PASS_TIME("CopyProp::Retire");
+        r.retired = copyPropRetired(cfg, rda, liveSource);
+    }
 
     // Process each reachable block
     for (auto& block : cfg.blocks) {
@@ -426,6 +521,12 @@ VReg CopyPropagation::findReplacement(CopyPropRun& r, CFGBlock* block, size_t in
                 info.op = dins.op;
                 info.size = dins.size;
                 info.flags = dins.flags;
+                // The walk may have renamed the copy's source since: it still has to be
+                // unchanged here.
+                if (r.retired.count(use)) {
+                    const Definition* last = r.rda.lastDefBefore(block, instrIdx, sourceVar);
+                    if (!last || last->instrIndex < defs[0]->instrIndex) return sourceVar;
+                }
                 // NEVER OUT OF THE LOOP THE COPY LIVES IN. A copy inside a
                 // loop whose destination is read AFTER it is the loop's
                 // accumulator update, and its source is the value BEFORE
@@ -587,19 +688,9 @@ bool CopyPropagation::isRedefinedBetween(const ReachingDefsResult& rda,
     if (def->block == useBlock && def->instrIndex + 1 < useInstrIdx) {
         const Definition* last = rda.lastDefBefore(useBlock, useInstrIdx, varId);
         if (last && last->instrIndex > def->instrIndex) return true;
-        {
-            // A FULL-CLOBBER CALL counts as redefining everything. A copy taken
-            // before a call and read after it is the standard carry-across-the-call
-            // shape -- the copy is WHY the value survives -- so rewriting the later
-            // use back to the pre-call name is precisely what Ssa::CallSplits and
-            // computeLiveAcrossCall exist to arrange, undone.
-            //
-            // E.g.:
-            //   [1]  mov v107, v128         (keep the expected CRC across the call)
-            //   [8]  call png.crc32(...)
-            //   [10] cmp v107, v129   ->    cmp v128, v129
-            if (calls.inRange(useBlock, def->instrIndex + 1, useInstrIdx)) return true;
-        }
+        // A call in between redefines nothing: this is a restriction on live ranges. A
+        // retired copy does not come here (findReplacement).
+        if (calls.inRange(useBlock, def->instrIndex + 1, useInstrIdx)) return true;
     }
 
     // ALL cases: the def of `varId` reaching the USE must be the SAME def that

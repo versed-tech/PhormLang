@@ -268,7 +268,7 @@ public:
     std::unique_ptr<IRGen> comptimeGen_;
     std::unique_ptr<IR>    comptimeIR_;
     void finalizeComptimeEvals();
-    // The other modules whose code this unit's comptime evals ran (IRGen::comptimeRanModules),
+    // The other modules whose code this unit's comptime evals ran (IR::comptimeRanModules),
     // gathered as the sandbox is torn down: the unit's pmod records their source hashes.
     std::unordered_set<ISymbol> comptimeRanModules_;
 

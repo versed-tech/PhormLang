@@ -2037,21 +2037,7 @@ void IRGen::genRunResultReturn(const Node& stmt) {
         // Buffers: valueReg is always a pointer to stack data, use memcpy
         emitMemcpy(destReg, valueReg, runResultType_->size);
     } else if (!runResultType_->isAddressCarried()) {
-        // Explicit constructor calls (Type(args...)) return a LEA of
-        // the stack slot, not the constructed value. Load the value
-        // before storing to the global, as enum variant payload
-        // storage does (see EV payload path below). Without
-        // it, __run_result_N gets the caller's stack address instead
-        // of the struct's bytes -- and any downstream use (destructor,
-        // emitCapturedValue) reads garbage.
-        if (retStmt.value->kind == NodeKind::CALL &&
-            retStmt.value->call.isConstructorCall &&
-            runResultType_->kind == TypeInfo::Kind::STRUCT) {
-            VReg val = allocGprFor(runResultType_);
-            emitLoad(val, valueReg, 0, static_cast<uint8_t>(runResultType_->size), false);
-            freeGpr(valueReg);
-            valueReg = val;
-        }
+        // The value itself, a constructor call's included (genConstructorCall loads it).
         emitStore(destReg, 0, valueReg, static_cast<uint8_t>(runResultType_->size));
     } else {
         // Large value types (structs, enums, buffers > 8 bytes)
@@ -4676,8 +4662,9 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
                     ctor->signature.size() > 1 ? ctor->signature[1] : nullptr;
                 const bool srcByPtr = ctorParamType && ctorParamType->isRvalueRef();
                 TypeInfo::ConstPointer srcArgType = ctorParamType;
+                bool srcFromData = false;
                 VReg srcReg = srcByPtr ? genArgumentAddress(*binary.right, ctorParamType)
-                                       : genConvertSource(*binary.right, rhsExprType, ctor, &srcArgType);
+                                       : genConvertSource(*binary.right, rhsExprType, ctor, &srcArgType, &srcFromData);
 
                 // Save the old value, construct the new one in place, then
                 // destroy the saved old. Gate on needsCleanup (NOT just
@@ -8824,17 +8811,21 @@ VReg IRGen::genBufferLiteral(const Node& expr, int32_t& owned) {
 }
 
 VReg IRGen::genConvertSource(const Node& init, TypeInfo::ConstPointer initType, const CallableInfo* ctor,
-                              TypeInfo::ConstPointer* argType) {
+                              TypeInfo::ConstPointer* argType, bool* fromData) {
     *argType = initType;
     static const bool trace = kTraceConvertSource.asBool();
     TypeInfo::ConstPointer param = ctor && ctor->signature.size() > 1 ? ctor->signature[1] : nullptr;
     std::vector<char> image;
     const char* why = nullptr;
+    std::string rowsWhy;   // `why`'s text, from constRowsImage
     // Read-only: a buffer of const elements, which is also what a const buffer is (as in C).
     if (!param) why = "the constructor has no source parameter";
     else if (!param->isBuffer()) why = "the source parameter is not a buffer";
     else if (!param->base || !param->base->isConst()) why = "the source parameter's elements are writable";
-    else constBufferLiteralImage(types_, init, &image, &why);
+    else if (param->base->unwrap()->isStruct()) {
+        if (!constRowsImage(init, &image, &rowsWhy)) why = rowsWhy.c_str();
+    } else constBufferLiteralImage(types_, init, &image, &why);
+    *fromData = !why;
     if (trace)
         std::fprintf(stderr, "[convert-source] %s line %d: %s -> %s%s%s\n",
                      currentFunc_ ? currentFunc_->name.c_str() : "<none>", init.line,

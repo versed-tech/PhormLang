@@ -153,6 +153,80 @@ static const char* const kDfaTables = R"(
             u8* in = alloc(64);
             for 0..64 : k { in[k] = u8(k % 3); })";
 
+// A signed byte loaded, used unsigned and stored: neither the load's sign nor the sum's extension
+// is read, so the load zero-extends and nothing follows it. Returned at 64 bits, the sum keeps its
+// extension. scripts/selftests/unread_ext_selftest.phorm runs every byte value.
+TEST_CASE("CFG: an extension nothing reads past its source's bytes is dropped", "[cfg][codegen]") {
+    const std::string dump = asmOfZeroExit(R"(
+        #noinline function stored(i8* p, u8 lo, u8 delta) -> void {
+            const u8 c = u8(*p);
+            const u8 add = c - lo < 26 ? delta : 0;
+            *p = i8(c + add);
+        }
+        #noinline function returned(i8* p, u8 delta) -> i64 {
+            const i8 s = i8(u8(*p) + delta);
+            *p = s;
+            return s;
+        }
+        function main() -> int {
+            i8 b = 70;
+            stored(&b, 65, 100);                      // 170 is -86
+            const int bad = b == -86 ? 0 : 1;
+            return returned(&b, 10) == -76 ? bad : 2;
+        }
+    )");
+    if (g_testOptLevel != OptLevel::O2) return;
+    const std::string stored = functionAsm(dump, "stored@");
+    INFO(stored);
+    CHECK(stored.find("movsx") == std::string::npos);
+    const std::string returned = functionAsm(dump, "returned@");
+    INFO(returned);
+    CHECK(returned.find("movsx") != std::string::npos);
+}
+
+// A u32 loaded, its flag stripped on the arm that saw it, then an index: zero-extended on both
+// arms and around the loop, so nothing widens it again (`mov r8d, r8d`). The arm that takes a
+// 64-bit value's low half keeps its widen. scripts/selftests/joined_ext_selftest.phorm runs the
+// values.
+TEST_CASE("CFG: a widen after a join is dropped when every arm zero-extended", "[cfg][codegen]") {
+    const std::string dump = asmOfZeroExit(R"(
+        #noinline function steps(const u32* t, i64 n) -> i64 {
+            i64 last = 0;
+            i64 pos = n;
+            u32 b = 0;
+            while (pos > 0) {
+                u32 a = t[i64(b) + (pos & 3)];
+                if ((a & 0x40000000) != 0) { last = pos; a = a & 7; }
+                b = t[i64(a) + (pos & 3)];
+                if ((b & 0x40000000) != 0) { last = pos; b = b & 7; }
+                --pos;
+            }
+            return last * 8 + b;
+        }
+        #noinline function low_half(const u32* p, i64 wide, bool pick) -> i64 {
+            u32 v = *p;
+            if (pick) { v = u32(wide); }
+            return i64(v) + 1;
+        }
+        function main() -> int {
+            u32<12> t;
+            for u32(0)..u32(12) : i { t[i] = (i * 5 + 3) % 8; }
+            t[6] = 0x40000002;
+            if (low_half(t.begin(), 0x500000007, true) != 8) { return 1; }
+            return steps(t.begin(), 9) >= 0 ? 0 : 2;
+        }
+    )");
+    if (g_testOptLevel != OptLevel::O2) return;
+    // `mov r, r` at 32 bits: the zero-extension of a register in place.
+    static const std::regex selfMove(R"(mov (e[a-z]+|r\d+d), \1\b)");
+    const std::string steps = functionAsm(dump, "steps@");
+    INFO(steps);
+    CHECK_FALSE(std::regex_search(steps, selfMove));
+    const std::string lowHalf = functionAsm(dump, "low_half@");
+    INFO(lowHalf);
+    CHECK(std::regex_search(lowHalf, std::regex(R"(mov (e[a-z]+|r\d+d), (e[a-z]+|r\d+d)\b)")));
+}
+
 TEST_CASE("CFG: a sign extension past a sign-bit test is a zero extension", "[cfg][loops][codegen]") {
     const std::string src = R"(
         import std;

@@ -91,6 +91,8 @@ bool accessesMemory(Op op) {
     return memBasePos(op) != MemBasePos::None && !desc(op).is_pure;
 }
 
+bool readsConstantPool(Op op) { return desc(op).self_emit_kind == SelfEmitKind::SSE_RM_FP_CONST; }
+
 bool isMemLoad(Op op) {
     // A memory read holds its base in rs1 and is impure (the loaded bytes
     // can change between executions). LEA_R also holds its base in rs1 but

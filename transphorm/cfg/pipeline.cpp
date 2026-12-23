@@ -3026,9 +3026,19 @@ static bool isYmmBoundary(const Instruction& in) {
 }
 
 // Where the upper halves become clean: a VZEROUPPER, or a boundary (the callee returns
-// clean, as LLVM assumes).
-static bool cleansYmm(const Instruction& in) {
+// clean, as LLVM assumes), or an #asm block that leaves them so.
+static bool cleansYmm(const Function& fn, const Instruction& in) {
+    if (const AsmBlockPayload* pl = fn.asmPayloadOf(in))
+        return InstrAccess::asmUpperHalves(*pl) == InstrAccess::UpperHalves::Cleaned;
     return in.op == Op::VZEROUPPER || isYmmBoundary(in);
+}
+
+// Whether `in` leaves a ymm register's upper half dirty: a write wider than an xmm, or an
+// #asm block that makes one and does not clean up after it.
+static bool dirtiesYmm(const Function& fn, const Instruction& in) {
+    if (const AsmBlockPayload* pl = fn.asmPayloadOf(in))
+        return InstrAccess::asmUpperHalves(*pl) == InstrAccess::UpperHalves::Dirtied;
+    return InstrAccess::getXmmDef(in) != NO_REG && writesYmmDef(in);
 }
 
 // Whether the ymm upper halves may be dirty entering each block. A block's exit state is
@@ -3038,13 +3048,14 @@ template <class Dirties, class Cleans>
 static std::unordered_map<const CFGBlock*, bool> ymmEntryDirty(const CFG& cfg, Dirties dirties,
                                                                Cleans cleans) {
     enum class Effect : uint8_t { None, Dirty, Clean };
+    const Function& fn = *cfg.function;
     std::unordered_map<const CFGBlock*, Effect> last;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         Effect e = Effect::None;
         for (const Instruction& in : blk->irBlock->instructions) {
-            if (cleansYmm(in) || cleans(in)) e = Effect::Clean;
-            if (!cleansYmm(in) && dirties(in)) e = Effect::Dirty;
+            if (cleansYmm(fn, in) || cleans(in)) e = Effect::Clean;
+            if (!cleansYmm(fn, in) && dirties(in)) e = Effect::Dirty;
         }
         last[blk.get()] = e;
     }
@@ -3072,8 +3083,9 @@ static std::unordered_map<const CFGBlock*, bool> ymmEntryDirty(const CFG& cfg, D
 // or any read or write of a 32-byte value -- one live across a call is reloaded at its
 // next use, a 256-bit write again.
 static bool touchesYmmValue(const Function& fn, const Instruction& in) {
+    if (dirtiesYmm(fn, in)) return true;
     const VReg d = InstrAccess::getXmmDef(in);
-    if (d != NO_REG && (writesYmmDef(in) || widerThanXmm(fn.typeOf(d).bytes))) return true;
+    if (d != NO_REG && widerThanXmm(fn.typeOf(d).bytes)) return true;
     VRegList xu;
     InstrAccess::getXmmUses(in, xu);
     for (VReg u : xu)
@@ -3104,7 +3116,7 @@ size_t cleanBeforeLegacyInYmm(CFG& cfg) {
                                 blockId(blk.get()).c_str(), renderInstr(in).c_str());
             }
             out.push_back(in);
-            if (cleansYmm(in)) dirty = false;
+            if (cleansYmm(*fn, in)) dirty = false;
             else if (dirties(in)) dirty = true;
         }
         ins.swap(out);
@@ -3127,7 +3139,9 @@ size_t cleanBeforeLegacyInYmm(CFG& cfg) {
 //    clean, as LLVM assumes). Nothing 32-byte is live at an insertion point in a
 //    register: spill-around-call moved every such value into memory, and
 //    vzeroupper leaves the low 128 bits -- the argument registers -- intact.
-// Functions without a 32-byte value are untouched.
+// Functions without a 32-byte value are untouched, but for the second in one whose #asm
+// leaves the upper halves dirty. The copies are finalizeYmmFunction's, the boundaries
+// cleanYmmAtBoundaries'.
 //
 // Every function's scalar FP arithmetic, converts, sqrt / round, sign masks and zero idiom
 // take their VEX forms first (vex-scalar-everywhere), dirty upper halves or not. They are
@@ -3276,9 +3290,22 @@ static bool finalizeYmmFunction(CFG& cfg) {
             step(in, w);
         }
     }
-    auto dirties = [](const Instruction& in) {      // writes a ymm register
-        return InstrAccess::getXmmDef(in) != NO_REG && writesYmmDef(in);
-    };
+    return changed;
+}
+
+// The second half of the ymm finalize (above): `vzeroupper` before every boundary the upper
+// halves may reach dirty. Also in a function whose only 256-bit code is an #asm block that
+// does not clean up after itself: it holds no 32-byte value, so it has no copies to widen.
+static bool cleanYmmAtBoundaries(CFG& cfg) {
+    const Function* fn = cfg.function;
+    if (!fn) return false;
+    if (!fn->holdsWideVectors() &&
+        std::none_of(fn->asmBlockPayloads.begin(), fn->asmBlockPayloads.end(), [](const AsmBlockPayload& pl) {
+            return InstrAccess::asmUpperHalves(pl) == InstrAccess::UpperHalves::Dirtied;
+        }))
+        return false;
+    bool changed = false;
+    auto dirties = [fn](const Instruction& in) { return dirtiesYmm(*fn, in); };
     std::unordered_map<const CFGBlock*, bool> entryDirty =
         ymmEntryDirty(cfg, dirties, [](const Instruction&) { return false; });
     for (auto& blk : cfg.blocks) {
@@ -3310,7 +3337,7 @@ static bool finalizeYmmFunction(CFG& cfg) {
                 }
             }
             out.push_back(in);
-            if (cleansYmm(in)) dirty = false;
+            if (cleansYmm(*fn, in)) dirty = false;
             else if (dirties(in)) {
                 dirty = true;
                 if (cfgDebugActive()) dirtiedBy = renderInstr(in);
@@ -4000,7 +4027,11 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
           am_.invalidate(ChangeKind::Instrs);
           result.hadChanges = true;
       }
-      // The VEX int->fp converts both made merge from their destination: define it.
+      if (cleanYmmAtBoundaries(cfg)) {
+          am_.invalidate(ChangeKind::Instrs);
+          result.hadChanges = true;
+      }
+      // The VEX int->fp converts these made merge from their destination: define it.
       if (zeroMergeDestinations(cfg)) {
           am_.invalidate(ChangeKind::Instrs);
           result.hadChanges = true;

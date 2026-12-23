@@ -527,6 +527,7 @@ public:
     // predicate `v == c` -- a symbolic stride the loop vectorizer speculates is 1 and checks
     // (LLVM LoopAccessAnalysis's SymbolicStrides). Null for a shape it cannot rebuild.
     const Scev* substituteUnknown(const Scev* s, VReg v, int64_t c);
+    const Scev* substituteUnknown(const Scev* s, VReg v, const Scev* with);   // by an expression
 
     // `s` rebuilt bottom-up, each node `touched` admits first offered to `leaf`: nullopt
     // for the rebuild of its kind (operands through `self`), else its replacement, null

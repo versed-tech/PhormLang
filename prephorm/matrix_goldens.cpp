@@ -1307,6 +1307,7 @@ const char* kind_name(InstrDesc::FasmKind k) {
         case FK::EVEX_GATHER: return "EVEX_GATHER";
         case FK::EVEX_GATHER_HALF_INDEX: return "EVEX_GATHER_HALF_INDEX";
         case FK::EVEX_VEC_FROM_K: return "EVEX_VEC_FROM_K";
+        case FK::EVEX_COMPRESS_RR: return "EVEX_COMPRESS_RR";
         case FK::AVX_INSERT_RRI: return "AVX_INSERT_RRI";
         case FK::AVX_GPR_FROM_XMM_RI: return "AVX_GPR_FROM_XMM_RI";
         case FK::AVX_INSERT_RM_MEM_I: return "AVX_INSERT_RM_MEM_I";

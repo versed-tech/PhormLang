@@ -146,6 +146,13 @@ public:
     // analog of the value handles LLVM's expander keeps on what it inserted.
     void forget(const std::unordered_set<VReg>& dead);
 
+    // From here on, reuse no existing def of a loop `at` is outside of. For a consumer whose
+    // rewrite can bypass any of the function's loops (the loop vectorizer): a constant in the
+    // body of a loop it widens dominates the code after it only until the vector loop skips
+    // that body. A value `s` names itself (an Unknown) stays available, a live-out the consumer
+    // answers for.
+    void reuseNothingFromPassedLoops();
+
     // The loop's single back-edge source, or nullptr (rotated form only).
     CFGBlock* latchOf(LoopInfo* L) const;
 
@@ -168,6 +175,9 @@ private:
     // differently (reuseIn), and expandRecurrenceFresh reads only the first: a
     // recurrence it builds is recorded in madeRec_. Never on the node alone: a term
     // built in one loop's preheader need not dominate another loop's uses.
+    bool passedLoops_ = false;                               // reuseNothingFromPassedLoops
+    std::unordered_map<const CFGBlock*, const LoopInfo*> innermost_;   // ... each block's loop
+    bool inPassedLoop(const CFGBlock* def, CFGBlock* at) const;
     struct DefLoc { VReg v; CFGBlock* blk; };
     std::unordered_map<const Scev*, std::vector<DefLoc>> existing_;
     std::unordered_map<const Scev*, std::vector<DefLoc>> inserted_;

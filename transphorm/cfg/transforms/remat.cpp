@@ -25,7 +25,7 @@ static bool isRematRoot(Op op) {
            op == OpRegistry::RODATA_ADDR ||
            op == OpRegistry::FUNC_ADDR ||
            op == Op::VBROADCASTSD_RC || op == Op::VBROADCASTSS_RC ||
-           op == Op::VMOVSD_RC || op == Op::VMOVSS_RC;
+           op == Op::VMOVSD_RC || op == Op::VMOVSS_RC || op == Op::LEA_TABLE_RC;
 }
 
 // Instruction-level root test. An opcode root (above) OR a constant-address

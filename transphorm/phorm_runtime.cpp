@@ -17,7 +17,6 @@
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/compile_timing.h>
 #include <transphorm/comptime_arena.h>   // TemplateStore (per-compile quote-template reset)
-#include <transphorm/const_fold.h>       // constBufferConversionInit: an exported global with no init AST
 #include <transphorm/crash_diagnostics.h> // crash_diag::install (process-wide SEH/minidump/watchdog)
 #include <transphorm/emit_pass_timer.h>
 #include <transphorm/executable_path.h>
@@ -1959,18 +1958,20 @@ void Runtime::exportActorsToWriter(ModuleWriter& writer, TypeChecker& checker,
 }
 
 // Interface phase: the module's dependency records (imported modules and their hashes).
-void Runtime::exportDependenciesToWriter(ModuleWriter& writer, TypeChecker& checker) {
+void Runtime::exportDependenciesToWriter(ModuleWriter& writer, const IR& ir, TypeChecker& checker) {
     // Record module dependencies (imported modules) with compilation-time offsets. By MODULE
     // name, once each: the import map is keyed by the name a module was imported AS, so an
     // alias (`import math as m`) is a key the store does not know, and a module imported
     // under an alias and its own name has two keys. In name order: the import map is hashed,
     // and addDependency interns each name into the interface partition.
-    // Plus every module whose code the comptime evals ran (TypeChecker::comptimeRanModules), imported
+    // Plus every module whose code ran at compile time, in the check's evals
+    // (TypeChecker::comptimeRanModules) or in this IR's build (IR::comptimeRanModules), imported
     // or reached only through an import's code: their source hashes gate this image as well.
     std::unordered_set<ISymbol> depModules;
     for (const auto& [importedAs, modInfo] : checker.getImportedModules())
         depModules.insert(modInfo.originalName);
-    const std::unordered_set<ISymbol>& ran = checker.comptimeRanModules();
+    std::unordered_set<ISymbol> ran = checker.comptimeRanModules();
+    ran.insert(ir.comptimeRanModules.begin(), ir.comptimeRanModules.end());
     depModules.insert(ran.begin(), ran.end());
     for (ISymbol modKey : sortedByName(depModules)) {
         // Dependency-record hashes. A dep is published/consumed/recorded on DIFFERENT worker
@@ -1997,12 +1998,11 @@ void Runtime::exportGlobalsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& c
     // The runtime initializer comes from the module's OWN copy (empty module), not a
     // dependency's same-named one. It is front-end product (IRGen clones the decl's
     // init), so the interface-only publish serializes the same blob as the pmod.
-    // None for a global converted from a constant buffer literal (const_fold says why).
+    // None for a global converted from a constant literal's bytes (GlobalVariable::initFromData).
     auto ownInitNode = [&](ISymbol globalName) -> const Node* {
         for (const auto& v : ir.globals.variables)
             if (v.name == globalName && v.module.empty())
-                return constBufferConversionInit(ir.types, v.type, v.initNode.get())
-                           ? nullptr : v.initNode.get();
+                return v.initFromData ? nullptr : v.initNode.get();
         return nullptr;
     };
     for (const auto& globalName : sortedByName(exports.globals)) {
@@ -2089,7 +2089,7 @@ void Runtime::populateModuleWriter(ModuleWriter& writer, IR& ir, TypeChecker& ch
     exportConcreteInlinesToWriter(writer, checker, moduleNameSym);
     exportRegistrationsToWriter(writer);
     exportActorsToWriter(writer, checker, moduleNameSym);
-    exportDependenciesToWriter(writer, checker);
+    exportDependenciesToWriter(writer, ir, checker);
     exportGlobalsToWriter(writer, ir, checker);
     exportExternsToWriter(writer, ir, checker);
 

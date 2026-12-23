@@ -2419,6 +2419,71 @@ TEST_CASE("LoopVec bytes: byte arithmetic, selects and re-extensions on byte lan
                           {"shl_u8@", "byte lane data read by an op with no byte lane form"}});
 }
 
+// The same shape's instructions at 256 bits: `c ? delta : 0` is an AND, `c ? 0 : delta` an ANDN and
+// neither a blend (loop-vectorize-zero-select); the sign flip `v - lo < C` needs goes into lo, or
+// into the constant, ahead of the loop (loop-vectorize-flip-fold), so the one VPXOR left of a
+// function is lo's. Bytes and dwords, a kept sum (`both`: read by the compare and stored), and k - v.
+TEST_CASE("LoopVec: a select against zero is an AND, an unsigned range test flips outside the loop",
+          "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        #noinline function low8(u8* p, i64 n, u8 lo, u8 delta) -> void {
+            for 0..n : i { const u8 c = p[i]; p[i] = u8(c + (u8(c - lo) < 26 ? delta : 0)); }
+        }
+        #noinline function out8(u8* p, i64 n, u8 lo, u8 delta) -> void {
+            for 0..n : i { const u8 c = p[i]; p[i] = u8(c + (u8(c - lo) < 26 ? 0 : delta)); }
+        }
+        #noinline function low32(u32* p, i64 n, u32 lo, u32 delta) -> void {
+            for 0..n : i { const u32 c = p[i]; p[i] = c + (c - lo < 26 ? delta : 0); }
+        }
+        #noinline function both32(u32* p, i64 n, u32 lo, u32 delta) -> void {
+            for 0..n : i { const u32 d = p[i] - lo; p[i] = d ^ (d < 26 ? delta : 0); }
+        }
+        #noinline function from32(u32* p, i64 n, u32 hi, u32 delta) -> void {
+            for 0..n : i { const u32 c = p[i]; p[i] = c + (hi - c < 26 ? delta : 0); }
+        }
+        #noinline function shift8(u8 c, u8 lo, u8 yes, u8 no) -> u8 { return u8(c + (u8(c - lo) < 26 ? yes : no)); }
+        function main() -> int {
+            u8<300> b; u8<300> was; u32<300> w; u32<300> old;
+            int bad = 0;
+            u8<4> los = [65, 0, 200, 250];
+            u32<4> starts = [65, 0, 0x7FFFFFF8, 0xFFFFFFF0];
+            for 0..4 : t {
+                for 0..i64(300) : n {
+                    const u8 lo = los[t];
+                    const u32 s = starts[t];
+                    for 0..i64(300) : i { was[i] = u8(i * 7 + n); b[i] = was[i]; }
+                    low8(b.begin(), n, lo, 32);
+                    for 0..i64(300) : i { if (b[i] != (i < n ? shift8(was[i], lo, 32, 0) : was[i])) { ++bad; } b[i] = was[i]; }
+                    out8(b.begin(), n, lo, 32);
+                    for 0..i64(300) : i { if (b[i] != (i < n ? shift8(was[i], lo, 0, 32) : was[i])) { ++bad; } }
+                    for 0..i64(300) : i { old[i] = s + u32(i) - 100; w[i] = old[i]; }
+                    low32(w.begin(), n, s, 1000);
+                    for 0..i64(300) : i { if (w[i] != old[i] + (i < n && i >= 100 && i < 126 ? 1000 : 0)) { ++bad; } w[i] = old[i]; }
+                    both32(w.begin(), n, s, 1000);
+                    for 0..i64(300) : i {
+                        const u32 d = u32(i) - 100;
+                        if (w[i] != (i < n ? d ^ (i >= 100 && i < 126 ? 1000 : 0) : old[i])) { ++bad; }
+                        w[i] = old[i];
+                    }
+                    from32(w.begin(), n, s, 1000);
+                    for 0..i64(300) : i { if (w[i] != old[i] + (i < n && i > 74 && i <= 100 ? 1000 : 0)) { ++bad; } }
+                }
+            }
+            return bad == 0 ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || targetLanes(4) != 8) return;   // 256-bit vectors, -O2
+    for (const char* fn : {"low8@", "out8@", "low32@", "both32@", "from32@"}) {
+        const std::string f = functionAsm(all, fn);
+        INFO(f);
+        CHECK(countOf(f, "vpcmpgt") >= 1);
+        CHECK(countOf(f, "vpblendvb") + countOf(f, "vblendvps") == 0);
+        // both32's own `d ^ ...` is one more a copy of the body.
+        if (std::string(fn) != "both32@") CHECK(countOf(f, "vpxor") <= 1);
+    }
+}
+
 // Sentinel loops: no count, the exit is the data's (strlen). The windows run from `init`
 // aligned down until one has a hit after `init`, and the scalar loop finds it. An index and
 // a pointer IV, an int array, a sign-extended byte stopping at the first negative; every
@@ -3540,6 +3605,10 @@ TEST_CASE("LoopVec: a full-vector tail runs the whole vectors the vector loop le
         INFO(f);
         CHECK(f.find("vec.tail.check") != std::string::npos);
         CHECK(f.find("vec.tail.b") != std::string::npos);
+        // ... and half a vector of what is left after them (loop-vectorize-half-tail).
+        const Flag* half = FlagRegistry::instance().find("loop-vectorize-half-tail");
+        REQUIRE(half);
+        CHECK((f.find("vec.half.b") != std::string::npos) == half->asBool());
     }
 }
 
@@ -5308,6 +5377,129 @@ TEST_CASE("LoopVec: the IV as lane data widens at 512 bits", "[vec][loopvec][zmm
         REQUIRE(!loop.empty());
         CHECK(countOf(loop, "zmm") > 0);
     }
+}
+
+// `double(v)` and `float(v)` of a value the loop moves, through its low dwords: exact where v fits
+// an i32, which a check before the loop decides for a 64-bit or u32 v (the scalar loop takes the
+// rest). Each loop against a one-element oracle, over trips 0..70, at starts whose values stay
+// inside the i32 range, cross each end of it (2^31, -2^31, 2^32) and lie past it, where the low
+// dwords would answer another number; float(v) past 2^24, where the conversion rounds; an f64
+// loop's half-width floats (mixed) and an f32 loop's double pairs (paired).
+static const char* kVecIvConvertSrc = R"(
+    import memory;
+    #noinline function d_i64(double* y, i64 n) -> void { for 0..n : i { y[i] = double(i) * 0.5; } }
+    #noinline function d_size(double* y, size_t n) -> void { for 0..n : i { y[i] = double(i) * 0.5; } }
+    #noinline function d_from(double* y, i64 a, i64 n) -> void { for 0..n : i { y[i] = double(a + 3 * i); } }
+    #noinline function d_down(double* y, i64 a, i64 n) -> void { for 0..n : i { y[i] = double(a - i); } }
+    #noinline function d_u32(double* y, u32 a, u32 n) -> void { for 0..n : i { y[i] = double(a + i); } }
+    #noinline function f_i32(float* y, int a, int n) -> void { for 0..n : i { y[i] = float(a + i); } }
+    #noinline function f_from(float* y, i64 a, i64 n) -> void { for 0..n : i { y[i] = float(a + 3 * i); } }
+    #noinline function f_u32(float* y, u32 a, u32 n) -> void { for 0..n : i { y[i] = float(a + i); } }
+    #noinline function back(double* y, i64 a, i64 n) -> void {
+        i64 k = n - 1;
+        while (k >= 0) { y[k] = double(a + k); --k; }
+    }
+    #noinline function mixed(const float* x, float* y, i64 a, i64 n) -> void {
+        for 0..n : i { y[i] = float(double(x[i]) * double(a + i)) + float(a + i); }
+    }
+    #noinline function paired(const float* x, i64 a, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i {
+            const float v = float(double(x[i]) * double(a + i));
+            m = v > m ? v : m;
+        }
+        return m;
+    }
+    #noinline function od(i64 v) -> double { return double(v); }
+    #noinline function of(i64 v) -> float { return float(v); }
+    function main() -> int {
+        const i64 N = 70;
+        double* y = alloc(8 * 80); float* f = alloc(4 * 80); float* x = alloc(4 * 80);
+        for 0..80 : k { x[k] = float((int(k) * 37) % 11) * 0.25f - 1.0f; }
+        i64<11> starts;
+        starts[0] = 0; starts[1] = -40; starts[2] = 2147483600; starts[3] = -2147483700;
+        starts[4] = 2147483648; starts[5] = 4294967290; starts[6] = -4294967300; starts[7] = 5000000000;
+        starts[8] = 9223372036854775000; starts[9] = 16777200; starts[10] = -2147483600;
+        int bad = 0;
+        for 0..11 : s {
+            const i64 a = starts[s];
+            for (i64 n = 0; n <= N; ++n) {
+                d_i64(y, n);
+                for 0..n : k { if (y[k] != od(k) * 0.5) { bad |= 1; } }
+                d_size(y, size_t(n));
+                for 0..n : k { if (y[k] != od(k) * 0.5) { bad |= 1; } }
+                d_from(y, a, n);
+                for 0..n : k { if (y[k] != od(a + 3 * k)) { bad |= 2; } }
+                d_down(y, a, n);
+                for 0..n : k { if (y[k] != od(a - k)) { bad |= 4; } }
+                d_u32(y, u32(a), u32(n));
+                for 0..n : k { if (y[k] != od(i64(u32(a + k)))) { bad |= 8; } }
+                f_i32(f, int(a), int(n));
+                for 0..n : k { if (f[k] != of(i64(int(a + k)))) { bad |= 16; } }
+                f_from(f, a, n);
+                for 0..n : k { if (f[k] != of(a + 3 * k)) { bad |= 32; } }
+                f_u32(f, u32(a), u32(n));
+                for 0..n : k { if (f[k] != of(i64(u32(a + k)))) { bad |= 64; } }
+                back(y, a, n);
+                for 0..n : k { if (y[k] != od(a + k)) { bad |= 128; } }
+                mixed(x, f, a, n);
+                float m = 0.0f;
+                for 0..n : k {
+                    const float p = float(double(x[k]) * od(a + k));
+                    if (f[k] != p + of(a + k)) { bad |= 256; }
+                    m = p > m ? p : m;
+                }
+                if (paired(x, a, n) != m) { bad |= 512; }
+            }
+        }
+        free(y); free(f); free(x);
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a moved value converts to double and float through its low dwords", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecIvConvertSrc,
+                         {"d_i64@", "d_size@", "d_from@", "d_down@", "d_u32@", "f_i32@", "f_from@", "f_u32@", "back@",
+                          "mixed@"},
+                         {});
+}
+
+TEST_CASE("LoopVec: a moved value converts to double and float at 512 bits", "[vec][loopvec][zmm]") {
+    if (!runsAtVectorBits(512) || g_testOptLevel != OptLevel::O2) return;
+    const std::string dump = asmOfZeroExit(kVecIvConvertSrc);
+    for (const char* fn : { "d_i64@", "d_from@", "f_i32@", "f_from@" }) {
+        const std::string loop = innermostLoopLines(functionAsm(dump, fn));
+        INFO(fn << "\n" << loop);
+        REQUIRE(!loop.empty());
+        CHECK(countOf(loop, "zmm") > 0);
+    }
+}
+
+// Two loops in a row that count from the same constants: the second's lanes start at 1000 and
+// -50, which the first loop's body holds in registers its vector loop goes around. Each start is
+// made anew before its own loop. Derived values two to a loop, stepping up and down.
+TEST_CASE("LoopVec: derived index lanes start from values their own loop's entry makes", "[vec][loopvec]") {
+    checkLoopVecVerdicts(R"(
+        import memory;
+        #noinline function two(int* a, int* b, int* c, int n) -> void {
+            for 0..n : i { a[i] = 7 * i - 50; b[i] = 1000 - 3 * i; }
+            for 0..n : i { c[i] = (1000 - 3 * i) ^ (7 * i - 50); }
+        }
+        #noinline function at(int k, int step, int from) -> int { return k * step + from; }
+        function main() -> int {
+            int* a = alloc(4 * 80); int* b = alloc(4 * 80); int* c = alloc(4 * 80);
+            int bad = 0;
+            for (int n = 0; n < 70; ++n) {
+                two(a, b, c, n);
+                for (int k = 0; k < n; ++k) {
+                    if (a[k] != at(k, 7, -50) || b[k] != at(k, -3, 1000)) { bad += 1; }
+                    if (c[k] != (at(k, -3, 1000) ^ at(k, 7, -50))) { bad += 1; }
+                }
+            }
+            free(a); free(b); free(c);
+            return bad;
+        }
+    )", {"two@"}, {});
 }
 
 // Descending loops (IV step -1 under `>` / `>=`): a vector iteration is the window k ..
@@ -7510,6 +7702,32 @@ TEST_CASE("SLP: a tree keeps the scalar loads of lanes read before it", "[vec][l
     requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
 }
 
+TEST_CASE("SLP: a tree keeps a scalar its own gather reads when a lane is read past it", "[vec][loopvec][slp]") {
+    // A cross product added to a vector: x and y pair, each lane's products crossing the other's
+    // operands, so the tree gathers scalars that are its own lanes; z, after them, reads lanes too,
+    // so the tree deletes the scalars it replaces. It deleted the gathered one: "uncolored virtual
+    // register". No straight-line tree had the check the loop-body graph has.
+    const std::string src = R"(
+        #noinline function wrench(double* o, const double* c, const double* m, const double* f) {
+            const double fx = f[0]; const double fy = f[1]; const double fz = f[2];
+            const double rx = c[0] - c[3]; const double ry = c[1] - c[4]; const double rz = c[2] - c[5];
+            const double m0 = m[0]; const double m1 = m[1]; const double m2 = m[2];
+            o[0] = m0 + (ry * fz - rz * fy);
+            o[1] = m1 + (rz * fx - rx * fz);
+            o[2] = m2 + (rx * fy - ry * fx);
+        }
+        function main() -> int {
+            double<6> c = [5.0, 7.0, 9.0, 4.0, 5.0, 6.0];     // r = 1 2 3, r x f = -1 5 -3
+            double<3> m = [1.0, 1.0, 1.0];
+            double<3> f = [4.0, 5.0, 7.0];
+            double<3> o;
+            wrench(o.begin(), c.begin(), m.begin(), f.begin());
+            return o[0] == 0.0 && o[1] == 6.0 && o[2] == -2.0 ? 0 : 1;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
 // A block op (MEM_ZERO / MEM_COPY / MEM_FILL) between an access a tree moves and where the tree
 // runs. Each local stays in memory by a read at a runtime index, so neither SRA nor DSE removes
 // it. Apart, the tree widens across the op: mullive's zeroing of `z`, a slot no pointer reaches.
@@ -9647,8 +9865,8 @@ TEST_CASE("LoopVec: an f64 loop's float compare masks its lanes widened to qword
 // condition a branch: its lanes are a | b | c, two VPORs -- not a | (~a & b) | (~a & ~b & c),
 // the ANDN chain the edges give (loop-vectorize-or-chain). The unsigned
 // `x - lo >= span` against constants is one compare `x - lo > span - 1`, its complement never made
-// (loop-vectorize-strict-const): three VPXORs, two of them the unsigned compares' sign flips and
-// one the float compare's complement. Against the scalar function bit for bit, the rare lanes
+// (loop-vectorize-strict-const), its sign flip in `lo` (loop-vectorize-flip-fold): one VPXOR, the
+// float compare's complement. Against the scalar function bit for bit, the rare lanes
 // included.
 // An 8-entry table read at a bucket made from a value -- `int(r < 7 ? r : 7)` of r = 8 |x| / |y|,
 // a table atan2's -- is in [0, 7]: x86's min returns its second source when either is a NaN, and
@@ -9896,7 +10114,7 @@ void vecRareOrChainAt(int level) {
     }
     CHECK(countOpAt(level, fn, "vpandn ymm", "vpandnq ymm") == 0);   // no complement chain
     CHECK(countOpAt(level, fn, "vpor ymm", "vporq ymm") == 2);       // a | b | c
-    CHECK(countOpAt(level, fn, "vpxor ymm", "vpxorq ymm") == 3);     // no complement of the >= compares
+    CHECK(countOpAt(level, fn, "vpxor ymm", "vpxorq ymm") == 1);     // the `!` alone, as at 512
 }
 
 TEST_CASE("LoopVec: a rare path behind a || b || c takes the OR of three compares", "[vec][loopvec][exec]") {
@@ -10777,6 +10995,62 @@ TEST_CASE("LoopVec: a body whose branches form a DAG, not a nest, widens", "[vec
     INFO(describe(d));
     CHECK(d.verdict != LoopVecVerdict::Decline);
     CHECK(d.vf == targetLanes(4));
+}
+
+// Filters: a count stepped in one arm and read only to address stores there (VecPlan::Reduction::
+// filter). `kept` packs its lanes; the rest decline: `reads` adds the count up in the loop, `twos`
+// steps it by two, and `always` stores at it on every iteration, where the next store overwrites
+// an element not kept. scripts/selftests/filter_loop_selftest.phorm runs every trip and element.
+static const char* kVecFilterSrc = R"(
+    #noinline function kept(int* o, const int* a, i64 n, int t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] > t) { o[k] = a[i]; ++k; } }
+        return k;
+    }
+    #noinline function reads(int* o, const int* a, i64 n, int t, i64* sum) -> i64 {
+        i64 k = 0;
+        i64 s = 0;
+        for 0..n : i { if (a[i] > t) { o[k] = a[i]; s += k; ++k; } }
+        *sum = s;
+        return k;
+    }
+    #noinline function twos(int* o, const int* a, i64 n, int t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] > t) { o[k] = a[i]; k += 2; } }
+        return k;
+    }
+    #noinline function always(int* o, const int* a, i64 n, int t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { o[k] = a[i]; if (a[i] > t) { ++k; } }
+        return k;
+    }
+    function main() -> int {
+        int<40> a;
+        int<80> o;
+        for 0..40 : i { a[i] = int(i * 7 % 40); }          // 0..39, each once: 20 of them above 19
+        int bad = 0;
+        if (kept(o.begin(), a.begin(), 40, 19) != 20 || o[0] != 21 || o[19] != 33) { bad += 1; }
+        i64 sum = 0;
+        if (reads(o.begin(), a.begin(), 40, 19, &sum) != 20 || sum != 190) { bad += 2; }
+        if (twos(o.begin(), a.begin(), 40, 19) != 40 || o[2] != 28 || o[38] != 33) { bad += 4; }
+        if (always(o.begin(), a.begin(), 40, 19) != 20 || o[0] != 21 || o[19] != 33) { bad += 8; }
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a loop that keeps some elements packs each vector's kept lanes", "[vec][loopvec][vec-differential]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the SSA loop pipeline is -O2
+    const std::vector<LoopVecReport> reports = requireScalarResult(kVecFilterSrc, 0);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport kept = reportFor(reports, "kept@");
+    INFO(describe(kept));
+    CHECK(kept.verdict == LoopVecVerdict::WidenWithCheck);   // `o` apart from `a`
+    CHECK(kept.vf == targetLanes(4));
+    for (const char* fn : {"reads@", "twos@", "always@"}) {
+        const LoopVecReport d = reportFor(reports, fn);
+        INFO(describe(d));
+        CHECK(d.verdict == LoopVecVerdict::Decline);
+    }
 }
 
 // An 8-byte struct passed BY VALUE to an inline function, and on from it to another: the inliner

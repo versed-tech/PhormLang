@@ -1,0 +1,81 @@
+// Extensions whose upper bytes nothing reads, which the compiler drops (ssa_pipeline's
+// dropUnreadExtensions): a byte or 16-bit value loaded signed and used unsigned, and a narrow sum
+// extended only to be stored. Beside them the shapes where the upper bytes ARE read, so the
+// extension must stay: the value returned at 64 bits, used as an index, or compared as an int.
+// Every byte value, and every 16-bit value in steps of 37, against arithmetic done in i64.
+import testkit;
+
+// In range: the add; else unchanged. Loaded signed, compared and added unsigned, stored.
+#noinline function shift_byte(i8* p, u8 lo, u8 delta) -> void {
+    const u8 c = u8(*p);
+    const u8 add = c - lo < 26 ? delta : 0;
+    *p = i8(c + add);
+}
+#noinline function shift_half(i16* p, u16 lo, u16 delta) -> void {
+    const u16 c = u16(*p);
+    const u16 add = c - lo < 2600 ? delta : 0;
+    *p = i16(c + add);
+}
+
+// Stored as a byte and read at 64 bits.
+#noinline function store_and_return(i8* p, u8 delta) -> i64 {
+    const i8 s = i8(u8(*p) + delta);
+    *p = s;
+    return s;
+}
+// One load, read both signed and unsigned.
+#noinline function both_signs(const i8* p) -> i64 {
+    const i8 s = *p;
+    const u8 u = u8(s);
+    return i64(s) * 1000 + u;
+}
+// The zero-extended byte is an index.
+#noinline function look_up(const i64* table, const i8* p) -> i64 {
+    const u8 u = u8(*p);
+    return table[u];
+}
+// The signed byte against an int.
+#noinline function below(const i8* p, int limit) -> bool { return *p < limit; }
+
+// v's low `bits` bits as a signed value.
+function wrapped(i64 v, i64 bits) -> i64 {
+    const i64 span = i64(1) << bits;
+    const i64 low = v & (span - 1);
+    return low >= span / 2 ? low - span : low;
+}
+
+function main() -> int {
+    int shifted = 0;
+    int returned = 0;
+    int signs = 0;
+    int indexed = 0;
+    int compared = 0;
+    i64<256> table;
+    for i64(0)..i64(256) : v { table[v] = v * 3 + 1; }
+    for i64(0)..i64(256) : v {
+        const i8 start = i8(v);
+        i8 b = start;
+        shift_byte(&b, 65, 200);
+        if (b != wrapped(v >= 65 && v < 91 ? v + 200 : v, 8)) { ++shifted; }
+        b = start;
+        const i64 r = store_and_return(&b, 100);
+        if (r != wrapped(v + 100, 8) || b != r) { ++returned; }
+        if (both_signs(&start) != wrapped(v, 8) * 1000 + v) { ++signs; }
+        if (look_up(table.begin(), &start) != v * 3 + 1) { ++indexed; }
+        if (below(&start, -5) != (wrapped(v, 8) < -5)) { ++compared; }
+    }
+    int halves = 0;
+    for (i64 v = 0; v < 65536; v += 37) {
+        i16 h = i16(v);
+        shift_half(&h, 40000, 30000);
+        if (h != wrapped(v >= 40000 && v < 42600 ? v + 30000 : v, 16)) { ++halves; }
+    }
+    int fails = eq_i("a byte shifted in place", shifted, 0);
+    fails += eq_i("a byte stored and returned at 64 bits", returned, 0);
+    fails += eq_i("a byte read signed and unsigned", signs, 0);
+    fails += eq_i("a byte as an index", indexed, 0);
+    fails += eq_i("a signed byte against an int", compared, 0);
+    fails += eq_i("a 16-bit value shifted in place", halves, 0);
+    if (fails == 0) { print("[OK] unread_ext"); }
+    return fails;
+}

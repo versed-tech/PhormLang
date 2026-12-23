@@ -1560,6 +1560,15 @@ const InstrDesc kInstrTable[] = {
     // Lanes negated by a pool entry of sign bits: VADDPS_RC's row.
     ROW_X_FASM_RM_MEM(VXORPS_SIGNS_RC, false, true, "vxorps", AVX_PACKED_3OP_RM_MEM, SSE_RM_FP_CONST),
 
+    // A lane mask's bits: VPMOVMSKB_YMM_RR's row a lane at a time.
+    ROW_X1_FASM(VMOVMSKPS_YMM_RR, false, true, "vmovmskps", AVX_PMOVMSKB_YMM_R),
+    ROW_X1_FASM(VMOVMSKPD_YMM_RR, false, true, "vmovmskpd", AVX_PMOVMSKB_YMM_R),
+    // A pool table's address: LEA_R's row on the constant pool.
+    ROW_FASM_LD_SE(LEA_TABLE_RC, false, true, "lea", MEM_LOAD_BY_SIZE_NO_BYTE, SSE_RM_FP_CONST),
+    // A mask's lanes moved to the bottom.
+    ROW_X1_FASM(VPCOMPRESSD_RR, false, true, "vpcompressd", EVEX_COMPRESS_RR),
+    ROW_X1_FASM(VPCOMPRESSQ_RR, false, true, "vpcompressq", EVEX_COMPRESS_RR),
+
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc
     // rows live in the runtime extension table, not here.
@@ -1819,7 +1828,7 @@ uint8_t maskLaneBytes(Op op) {
         case Op::VPADDQ_RR: case Op::VPSUBQ_RR:
         case Op::VPMAXSQ_RR: case Op::VPMINSQ_RR: case Op::VPMAXUQ_RR: case Op::VPMINUQ_RR:
         case Op::FMA_PD_RRR: case Op::VFMADD213PD_RR: case Op::VFMADD231PD_RR:
-        case Op::VBLENDMPD_RR: case Op::VPBLENDMQ_RR:
+        case Op::VBLENDMPD_RR: case Op::VPBLENDMQ_RR: case Op::VPCOMPRESSQ_RR:
             return 8;
         // Floats and dwords (EVEX.W0).
         case Op::VMOVUPS_RM: case Op::VMOVUPS_MR:
@@ -1828,7 +1837,7 @@ uint8_t maskLaneBytes(Op op) {
         case Op::VPADDD_RR: case Op::VPSUBD_RR: case Op::VPMULLD_RR:
         case Op::VPMAXSD_RR: case Op::VPMINSD_RR: case Op::VPMAXUD_RR: case Op::VPMINUD_RR:
         case Op::FMA_PS_RRR: case Op::VFMADD213PS_RR: case Op::VFMADD231PS_RR:
-        case Op::VBLENDMPS_RR: case Op::VPBLENDMD_RR:
+        case Op::VBLENDMPS_RR: case Op::VPBLENDMD_RR: case Op::VPCOMPRESSD_RR:
             return 4;
         // Bytes (AVX-512BW).
         case Op::VMOVDQU8_RM: case Op::VMOVDQU8_MR: case Op::VPBLENDMB_RR:

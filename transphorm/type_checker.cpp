@@ -7075,10 +7075,8 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
 // IR, and (2) the artifact re-materialises anything it genuinely needs. Then free the
 // comptime IR + gen. Idempotent; no-op when no graft ran.
 void TypeChecker::finalizeComptimeEvals() {
-    if (comptimeGen_)
-        comptimeRanModules_.insert(comptimeGen_->comptimeRanModules().begin(),
-                                   comptimeGen_->comptimeRanModules().end());
     if (!comptimeIR_) { comptimeGen_.reset(); return; }
+    comptimeRanModules_.insert(comptimeIR_->comptimeRanModules.begin(), comptimeIR_->comptimeRanModules.end());
     // Tear down the persistent comptime interpreter (runFini) FIRST, while
     // comptimeIR_ and the ci->function links its destructors dispatch through are still
     // live -- nulling them first would leave runFini with unlinked destructors.

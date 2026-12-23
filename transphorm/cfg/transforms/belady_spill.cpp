@@ -729,7 +729,7 @@ static SiteSeats seatsAtSite(const Function* fn, const CFGBlock* B, const Instru
         if (s.seats[ci] < k[ci]) s.binds = true;
     }
     s.wideKeepsNone = fn && fn->holdsWideVectors() &&
-                      (InstrAccess::clobbersCallerSavedVectors(I) || InstrAccess::clobbersYmmUpperHalves(I));
+                      (InstrAccess::clobbersCallerSavedVectors(I) || InstrAccess::clobbersYmmUpperHalves(fn, I));
     if (s.wideKeepsNone) s.binds = true;
     return s;
 }
@@ -940,55 +940,172 @@ static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromL
 // A register holds a VALUE, so copies of one value live together count once
 // (pressure-copy-values; `values` is the spiller's seatValues, identity when not built):
 // sending a copy to memory while its source keeps the register saves nothing.
-// `points` holds the confined values live at each point, consecutive equal sets collapsed.
-struct CalleeDemand {
-    std::vector<std::vector<VReg>> points;
-    const ifrules::CopyValues* values = nullptr;
+// The points are numbered through the function, a block's one more than its instructions. Each
+// confined value keeps the ranges of points it is live over, and a tree keeps the seats taken
+// at every point, so a question costs its values' ranges and not every live value at every
+// point: a table's constructor holds a value per row across its allocation.
+using PointRange = std::pair<size_t, size_t>;   // [first, second)
+
+// The union of `rs`, ascending, touching ranges joined.
+static std::vector<PointRange> joinedRanges(std::vector<PointRange> rs) {
+    std::sort(rs.begin(), rs.end());
+    std::vector<PointRange> out;
+    for (const PointRange& r : rs) {
+        if (!out.empty() && r.first <= out.back().second) out.back().second = std::max(out.back().second, r.second);
+        else out.push_back(r);
+    }
+    return out;
+}
+
+// A count per point: add over a range, read the largest (a segment tree, each node's `add_`
+// held for the whole of its range).
+class PointCounts {
+public:
+    explicit PointCounts(size_t points) {
+        while (n_ < points) n_ *= 2;
+        max_.assign(2 * n_, 0);
+        add_.assign(2 * n_, 0);
+    }
+    void add(PointRange r, int d) { addAt(1, 0, n_, r, d); }
+    int largest() const { return max_[1]; }
+
+private:
+    void addAt(size_t node, size_t lo, size_t hi, PointRange r, int d) {
+        if (r.first >= hi || r.second <= lo) return;
+        if (r.first <= lo && hi <= r.second) {
+            max_[node] += d;
+            add_[node] += d;
+            return;
+        }
+        const size_t mid = (lo + hi) / 2;
+        addAt(2 * node, lo, mid, r, d);
+        addAt(2 * node + 1, mid, hi, r, d);
+        max_[node] = std::max(max_[2 * node], max_[2 * node + 1]) + add_[node];
+    }
+    size_t n_ = 1;
+    std::vector<int> max_, add_;
 };
 
-template <class LiveAt>
-static CalleeDemand calleeDemandOf(const CFG& cfg, const VRegSet& confined, const ifrules::CopyValues& values,
-                                   LiveAt isLiveAt) {
-    CalleeDemand d;
-    d.values = &values;
-    for (const auto& b : cfg.blocks) {
-        if (!b->reachable || !b->irBlock) continue;
-        const size_t n = b->irBlock->instructions.size();
-        for (size_t pp = 0; pp <= n; ++pp) {
-            std::vector<VReg> live;
-            for (VReg v : confined)
-                if (isLiveAt(b.get(), pp, v)) live.push_back(v);
-            if (!live.empty() && (d.points.empty() || d.points.back() != live))
-                d.points.push_back(std::move(live));
+class CalleeDemand {
+public:
+    // `isLiveAt(B, pp, v)` is the spiller's liveness.
+    template <class LiveAt>
+    CalleeDemand(const CFG& cfg, const VRegSet& confined, const ifrules::CopyValues& values, LiveAt isLiveAt)
+        : values_(&values), seats_(confined.empty() ? 0 : pointsOf(cfg)) {
+        if (confined.empty()) return;
+        size_t base = 0;
+        for (const auto& b : cfg.blocks) {
+            if (!b->reachable || !b->irBlock) continue;
+            const InstrVec& ins = b->irBlock->instructions;
+            std::unordered_map<VReg, size_t> since;   // a live value -> the point it became live at
+            auto look = [&](VReg v, size_t pp) {
+                const auto it = since.find(v);
+                const bool live = isLiveAt(b.get(), pp, v);
+                if (live && it == since.end()) since.emplace(v, base + pp);
+                if (!live && it != since.end()) {
+                    live_[v].push_back({it->second, base + pp});
+                    since.erase(it);
+                }
+            };
+            for (VReg v : confined) look(v, 0);
+            // Only an instruction's own registers change liveness over it, but for the values the
+            // edge rule holds live past a block's first terminator.
+            const size_t edgeFrom =
+                edgeSplitTailJmp(ins) == SIZE_MAX ? SIZE_MAX : InstrAccess::firstTerminatorPos(ins);
+            for (size_t pp = 1; pp <= ins.size(); ++pp) {
+                if (edgeFrom != SIZE_MAX && pp > edgeFrom) {
+                    for (VReg v : confined) look(v, pp);
+                    continue;
+                }
+                VRegList touched;
+                InstrAccess::getUses(ins[pp - 1], touched);
+                const VReg def = InstrAccess::getDef(ins[pp - 1]);
+                if (def != NO_REG) touched.push_back(def);
+                for (VReg v : touched)
+                    if (confined.count(v)) look(v, pp);
+            }
+            for (const auto& [v, from] : since) live_[v].push_back({from, base + ins.size() + 1});
+            if (phorm_verify::enabled()) checkBlock(*b, base, confined, isLiveAt);
+            base += ins.size() + 1;
+        }
+        for (const auto& [v, ranges] : live_) held_[values.rootOf(v)].push_back(v);
+        for (const auto& [root, copies] : held_)
+            for (const PointRange& r : rangesOf(copies, {})) seats_.add(r, 1);
+    }
+
+    VReg rootOf(VReg v) const { return values_->rootOf(v); }
+
+    // Takes `members` (a value, or a class that goes to memory as a unit) out of registers if
+    // that lowers the demand: the peak is positive and every point at the peak holds one of
+    // them. Else they stay, and it answers false. `peak` gets the peak before.
+    bool takeOut(const std::vector<VReg>& members, size_t& peak) {
+        peak = static_cast<size_t>(seats_.largest());
+        if (peak == 0) return false;
+        const std::unordered_set<VReg> out(members.begin(), members.end());
+        std::unordered_set<VReg> roots;
+        for (VReg m : members)
+            if (live_.count(m)) roots.insert(rootOf(m));
+        // A seat is freed where none of the value's other copies is live. Their ranges lie
+        // inside the value's.
+        std::vector<PointRange> freed;
+        for (VReg root : roots) {
+            const std::vector<PointRange> stay = rangesOf(held_.at(root), out);
+            size_t s = 0;
+            for (PointRange r : rangesOf(held_.at(root), {})) {
+                for (; s < stay.size() && stay[s].second <= r.second; ++s) {
+                    if (r.first < stay[s].first) freed.push_back({r.first, stay[s].first});
+                    r.first = stay[s].second;
+                }
+                if (r.first < r.second) freed.push_back(r);
+            }
+        }
+        for (const PointRange& r : freed) seats_.add(r, -1);
+        if (static_cast<size_t>(seats_.largest()) == peak) {
+            for (const PointRange& r : freed) seats_.add(r, 1);
+            return false;
+        }
+        for (VReg root : roots) std::erase_if(held_.at(root), [&](VReg v) { return out.count(v) > 0; });
+        return true;
+    }
+
+private:
+    static size_t pointsOf(const CFG& cfg) {
+        size_t n = 0;
+        for (const auto& b : cfg.blocks)
+            if (b->reachable && b->irBlock) n += b->irBlock->instructions.size() + 1;
+        return n;
+    }
+
+    // Where a copy in `copies` and not in `without` is live.
+    std::vector<PointRange> rangesOf(const std::vector<VReg>& copies, const std::unordered_set<VReg>& without) const {
+        std::vector<PointRange> rs;
+        for (VReg v : copies)
+            if (!without.count(v)) rs.insert(rs.end(), live_.at(v).begin(), live_.at(v).end());
+        return joinedRanges(std::move(rs));
+    }
+
+    // The block's ranges against its liveness asked at every point.
+    template <class LiveAt>
+    void checkBlock(const CFGBlock& b, size_t base, const VRegSet& confined, LiveAt isLiveAt) const {
+        for (VReg v : confined) {
+            const auto it = live_.find(v);
+            for (size_t pp = 0; pp <= b.irBlock->instructions.size(); ++pp) {
+                bool in = false;
+                if (it != live_.end())
+                    for (const PointRange& r : it->second) in = in || (r.first <= base + pp && base + pp < r.second);
+                if (in != isLiveAt(&b, pp, v))
+                    throw std::logic_error("CalleeDemand: v" + std::to_string(v.num()) + " is " +
+                                           (in ? "in" : "not in") + " its ranges at " + blockId(&b) + " point " +
+                                           std::to_string(pp) + ", which liveness denies");
+            }
         }
     }
-    return d;
-}
 
-// Whether taking `members` (a value, or a class that goes to memory as a unit) out of
-// registers lowers the demand, with the values in `gone` already out: the peak is positive and
-// every point at the peak holds one of them. `peak` gets the current peak, for the trace.
-static bool lowersCalleeDemand(const CalleeDemand& d, const std::vector<VReg>& members,
-                               const std::unordered_set<VReg>& gone, size_t& peak) {
-    // The distinct values among a point's live values still in registers, `members` too
-    // when `withMembers`.
-    auto seats = [&](const std::vector<VReg>& live, bool withMembers) {
-        std::vector<VReg> roots;
-        for (VReg x : live) {
-            if (gone.count(x)) continue;
-            if (!withMembers && std::find(members.begin(), members.end(), x) != members.end()) continue;
-            const VReg r = d.values->rootOf(x);
-            if (std::find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(r);
-        }
-        return roots.size();
-    };
-    peak = 0;
-    for (const auto& live : d.points) peak = std::max(peak, seats(live, true));
-    if (peak == 0) return false;
-    for (const auto& live : d.points)
-        if (seats(live, true) == peak && seats(live, false) == peak) return false;
-    return true;
-}
+    const ifrules::CopyValues* values_;
+    std::unordered_map<VReg, std::vector<PointRange>> live_;   // each confined value's points
+    std::unordered_map<VReg, std::vector<VReg>> held_;         // a value -> its copies in registers
+    PointCounts seats_;
+};
 
 // CALL-SPLIT APPROVAL -- GCC IRA's caller- vs callee-saved trade, by frequency. Holding a
 // value in a callee-saved register costs a save + restore per function ENTRY; splitting
@@ -1021,7 +1138,7 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
             entryFreq = static_cast<double>(BlockFrequencyAnalysis::freq(b.get()));
             break;
         }
-    const CalleeDemand demand = calleeDemandOf(cfg, confined, values, isLiveAt);
+    CalleeDemand demand(cfg, confined, values, isLiveAt);
     for (auto& b : cfg.blocks) {
         if (!b->reachable || !b->irBlock) continue;
         const auto& ins = b->irBlock->instructions;
@@ -1045,16 +1162,18 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
     // copies are split together or not at all, at the sum of their recomputes.
     struct ValueCand { double cost = 0.0; bool ok = true; std::vector<VReg> members; };
     std::unordered_map<VReg, ValueCand> byValue;
-    for (VReg v : confined) {
-        double cost = 0.0;
-        bool ok = liveRemat.count(v) > 0, crosses = false;
-        for (const CallSite& cs : callSites) {
-            if (std::find(cs.across.begin(), cs.across.end(), v) == cs.across.end()) continue;
-            crosses = true;
-            if (ok && !splittableAt(cs.B, cs.i, v)) ok = false;
-            cost += cs.freq;
+    struct Crossing { double cost = 0.0; bool ok = true; };
+    std::unordered_map<VReg, Crossing> crossings;
+    for (const CallSite& cs : callSites)
+        for (VReg v : cs.across) {
+            Crossing& c = crossings.try_emplace(v, Crossing{0.0, liveRemat.count(v) > 0}).first->second;
+            if (c.ok && !splittableAt(cs.B, cs.i, v)) c.ok = false;
+            c.cost += cs.freq;
         }
-        if (!crosses) continue;
+    for (VReg v : confined) {
+        const auto crossing = crossings.find(v);
+        if (crossing == crossings.end()) continue;
+        const auto [cost, ok] = crossing->second;
         CFG_DEBUG_PRINT("BeladySpill", "  split-candidate v%d: splittable=%d cost %.0f vs 2x entry %.0f\n",
                         static_cast<int>(v.num()), ok ? 1 : 0, cost, 2.0 * entryFreq);
         ValueCand& vc = byValue[values.rootOf(v)];
@@ -1074,7 +1193,7 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
     for (auto& [cost, root] : cands) {
         const std::vector<VReg>& members = byValue.at(root).members;
         size_t peak = 0;
-        const bool marginal = lowersCalleeDemand(demand, members, splitApproved, peak);
+        const bool marginal = demand.takeOut(members, peak);
         CFG_DEBUG_PRINT("BeladySpill", "  split-approve value v%d (%zu copies): cost %.0f vs 2x entry %.0f,"
                         " marginal=%d (peak %zu)\n", static_cast<int>(root.num()), members.size(), cost,
                         2.0 * entryFreq, marginal ? 1 : 0, peak);
@@ -2009,8 +2128,8 @@ static void tallyMemCosts(CFG& cfg, FreqOf freqOf, const std::unordered_map<VReg
 template <class FreqOf, class LoopEntryFreq>
 static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf,
                                      LoopEntryFreq loopEntryFreq, const VRegSet& acrossCallGpr,
-                                     const VRegSet& acrossCallXmm, const CalleeDemand& gprDemand,
-                                     const CalleeDemand& xmmDemand, const VRegSet& unspillable,
+                                     const VRegSet& acrossCallXmm, CalleeDemand gprDemand,
+                                     CalleeDemand xmmDemand, const VRegSet& unspillable,
                                      const std::unordered_map<VReg, InstrVec>& rematChains,
                                      const VRegSet* forcedSpill,
                                      const std::unordered_map<VReg, std::string>& defRender,
@@ -2153,12 +2272,12 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
             size_t g = groups.size();
             for (VReg m : membersOf(rep)) {
                 if (!acrossCall(m)) continue;
-                auto it = groupOfRoot.find(gprDemand.values->rootOf(m));
+                auto it = groupOfRoot.find(gprDemand.rootOf(m));
                 if (it != groupOfRoot.end()) { g = it->second; break; }
             }
             if (g == groups.size()) groups.push_back(ValueGroup{});
             for (VReg m : membersOf(rep))
-                if (acrossCall(m)) groupOfRoot.emplace(gprDemand.values->rootOf(m), g);
+                if (acrossCall(m)) groupOfRoot.emplace(gprDemand.rootOf(m), g);
             groups[g].mem += memCostOf(rep);
             groups[g].ok = groups[g].ok && ok;
             groups[g].reps.push_back(rep);
@@ -2168,22 +2287,21 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
             if (groups[g].ok && calleeSaveCost > groups[g].mem) cheaper.push_back(g);
         std::stable_sort(cheaper.begin(), cheaper.end(),
                          [&](size_t a, size_t b) { return groups[a].mem < groups[b].mem; });
-        std::unordered_set<VReg> gone;   // both files' values: they never share a number
         for (size_t g : cheaper) {
             std::vector<VReg> members;
             for (VReg rep : groups[g].reps)
                 for (VReg m : membersOf(rep)) members.push_back(m);
             const VReg lead = groups[g].reps.front();
-            const CalleeDemand& demand = classifyVreg(lead, fn) == RegClass::XMM ? xmmDemand : gprDemand;
+            CalleeDemand& demand = classifyVreg(lead, fn) == RegClass::XMM ? xmmDemand : gprDemand;
             size_t peak = 0;
-            if (!lowersCalleeDemand(demand, members, gone, peak)) {
+            if (!demand.takeOut(members, peak)) {
                 CFG_DEBUG_PRINT("BeladySpill", "  cost-model value v%d (%zu classes) declined: memCost=%.3g < regCost=%.3g,"
                                 " but its register stays taken (callee-saved peak %zu)\n",
                                 static_cast<int>(lead.num()), groups[g].reps.size(), groups[g].mem,
                                 calleeSaveCost, peak);
                 continue;
             }
-            for (VReg m : members) { gone.insert(m); costResident.insert(m); }
+            for (VReg m : members) costResident.insert(m);
             CFG_DEBUG_PRINT("BeladySpill", "  cost-model value v%d (%zu classes) -> MEMORY: memCost=%.3g < regCost=%.3g\n",
                             static_cast<int>(lead.num()), groups[g].reps.size(), groups[g].mem, calleeSaveCost);
             if (!cfgDebugActive()) continue;
@@ -2552,6 +2670,16 @@ struct BeladyRun {
     std::vector<BlockShape> blockShape;
     const BlockShape& shapeOf(const CFGBlock* blk);
     bool writesAllFlags(const Instruction& in);
+    // What splittableAt's last call is followed by, kept for the next value asked about there.
+    // Recomputed, as BlockShape is, when the block's instruction vector is replaced or resized.
+    struct AfterCall {
+        const Instruction* data = nullptr;
+        size_t n = 0;
+        size_t call = 0;
+        bool callFollows = false;   // another call follows in the block
+        VRegSet reads;              // read up to it, its own operands included, or to the block's end
+    };
+    AfterCall afterCall;
     bool splittableAt(CFGBlock* B, size_t i, VReg v);
     VReg slotClassFind(VReg v) { return phiSlots.find(v); }
     int32_t slotForVreg(VReg v0);
@@ -2732,13 +2860,17 @@ bool BeladyRun::splittableAt(CFGBlock* B, size_t i, VReg v) {
     if (InstrAccess::writesFlag(bound, *fn, rflag::ALL) && !writesAllFlags(ins[i]) &&
         !rematAsFlagFreeLea(bound))
         return false;
-    for (size_t j = i + 1; j < ins.size(); ++j) {
-        VRegList us;
-        InstrAccess::getUses(ins[j], us);
-        if (std::find(us.begin(), us.end(), v) != us.end()) return true;
-        if (InstrAccess::isFullClobberCall(ins[j].op)) return false;
+    if (afterCall.data != ins.data() || afterCall.n != ins.size() || afterCall.call != i) {
+        afterCall = {ins.data(), ins.size(), i, false, {}};
+        for (size_t j = i + 1; j < ins.size() && !afterCall.callFollows; ++j) {
+            VRegList us;
+            InstrAccess::getUses(ins[j], us);
+            afterCall.reads.insert(us.begin(), us.end());
+            afterCall.callFollows = InstrAccess::isFullClobberCall(ins[j].op);
+        }
     }
-    return true;   // block end: live out, read on some later path
+    // Without a next call the recompute lasts to the block's end: live out, read on some later path.
+    return afterCall.reads.count(v) > 0 || !afterCall.callFollows;
 }
 
 // One abstract spill slot per CONGRUENCE CLASS (SpillLower sizes them). Keyed on the class
@@ -3783,8 +3915,8 @@ void BeladyRun::prescanLoops() {
         runMemResidencyCostModel(cfg, fn, [this](const CFGBlock* b) { return freqOf(b); },
                                  [this](const LoopInfo* L) { return loopEntryFreq(L); },
                                  acrossCallGpr, acrossCallXmm,
-                                 calleeDemandOf(cfg, acrossCallGpr, seatValues, liveAt),
-                                 calleeDemandOf(cfg, acrossCallXmm, seatValues, liveAt), unspillable,
+                                 CalleeDemand(cfg, acrossCallGpr, seatValues, liveAt),
+                                 CalleeDemand(cfg, acrossCallXmm, seatValues, liveAt), unspillable,
                                  rematChains, forcedSpill_, defRender, memCosts);
     }
 
@@ -5201,6 +5333,9 @@ void BeladyRun::recordPressure(BlockSweep& s, size_t pp) {
             const uint32_t seatsG = seatsOf(Wg, B), seatsX = seatsOf(Wx, B);
             if (seatsG > maxPressureGpr_) maxPressureGpr_ = seatsG;
             if (seatsX > maxPressureXmm_) maxPressureXmm_ = seatsX;
+            // Held against seats: far apart, the sweep carries many copies of few values.
+            CFG_PASS_COUNT("Belady::SweepHeld(1ms=1)", Wg.size() + Wx.size() + Wm.size());
+            CFG_PASS_COUNT("Belady::SweepSeats(1ms=1)", seatsG + seatsX + Wm.size());
             // PHORM_PRESSURE_TRACE : print the live-set whenever GPR pressure
             // crosses 7 (Win64 caller-saved budget) -- every such point forces
             // a callee-saved color allocation, which costs one push/pop pair.
@@ -5457,7 +5592,7 @@ void BeladyRun::enforceSiteSeats(BlockSweep& s, size_t i) {
 const InstrVec* BeladyRun::ymmRecomputeAfter(const BlockSweep& s, size_t i, VReg v) {
             const CFGBlock* B = s.B;
             const Instruction& instr = B->irBlock->instructions[i];
-            if (!ymmSplittable || !InstrAccess::clobbersYmmUpperHalves(instr)) return nullptr;
+            if (!ymmSplittable || !InstrAccess::clobbersYmmUpperHalves(fn, instr)) return nullptr;
             if (!widerThanXmm(fn->typeOf(v).bytes) || !isLiveAt(B, i + 1, v)) return nullptr;
             if (auto c = rematChains.find(v); c != rematChains.end()) return &c->second;
             if (auto g = ymmFromGpr.find(v); g != ymmFromGpr.end()) {
@@ -5514,7 +5649,7 @@ void BeladyRun::splitAroundCall(BlockSweep& s, size_t i) {
             // two or three register ops for a store and a load (a loop whose broadcast is
             // hoisted above a per-iteration call would otherwise pay the store every
             // iteration). Into v's own name, as the remat at a use does.
-            if (ymmSplittable && InstrAccess::clobbersYmmUpperHalves(instr)) {
+            if (ymmSplittable && InstrAccess::clobbersYmmUpperHalves(fn, instr)) {
                 std::vector<const InstrVec*> again;
                 VRegList targets;
                 for (VReg v : Wx) {

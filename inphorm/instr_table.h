@@ -760,6 +760,9 @@ struct InstrDesc {
         EVEX_3OP_RRI,
                         // `<mn> zd, zs1, zs2, imm8` with no VEX form -- VSHUFF64X2
                         // (EVEX.512.66.0F3A.W1 23): EVEX_3OP_RR's routing plus an imm8.
+        EVEX_COMPRESS_RR,
+                        // `<mn> zd, zs1` -- VPCOMPRESSD / Q (EVEX.66.0F38 8B): EVEX_EXTRACT_256_RRI's
+                        // map (the source in reg, the destination in rm), no imm8. EVEX only.
     };
     const char* fasm_mnemonic = nullptr;
     FasmKind    fasm_kind = FasmKind::UNSUPPORTED;
@@ -856,7 +859,8 @@ struct InstrDesc {
     case InstrDesc::FasmKind::EVEX_CMP_K_RMI:                    \
     case InstrDesc::FasmKind::EVEX_GATHER:                       \
     case InstrDesc::FasmKind::EVEX_GATHER_HALF_INDEX:            \
-    case InstrDesc::FasmKind::EVEX_VEC_FROM_K
+    case InstrDesc::FasmKind::EVEX_VEC_FROM_K:                   \
+    case InstrDesc::FasmKind::EVEX_COMPRESS_RR
 
 // Lookup the SelfEmitKind for `op`. Built around an explicit switch
 // so MSVC's C4061 warns when a new Op is added without a case.

@@ -138,6 +138,7 @@ const char* fasm_kind_name(InstrDesc::FasmKind k) {
         case InstrDesc::FasmKind::EVEX_GATHER:       return "EVEX_GATHER";
         case InstrDesc::FasmKind::EVEX_GATHER_HALF_INDEX: return "EVEX_GATHER_HALF_INDEX";
         case InstrDesc::FasmKind::EVEX_VEC_FROM_K:   return "EVEX_VEC_FROM_K";
+        case InstrDesc::FasmKind::EVEX_COMPRESS_RR:  return "EVEX_COMPRESS_RR";
         case InstrDesc::FasmKind::AVX_SCALAR_3OP_RRI: return "AVX_SCALAR_3OP_RRI";
         case InstrDesc::FasmKind::AVX_EXTRACT_RRI:   return "AVX_EXTRACT_RRI";
         case InstrDesc::FasmKind::AVX_INSERT_RRI:    return "AVX_INSERT_RRI";

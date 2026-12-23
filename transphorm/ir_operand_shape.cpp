@@ -249,7 +249,10 @@ static OperandShape computeOperandShape(Op op) {
         // via the FasmKind's captured VEX bytes.
         // SIZED: at size 16 it is `vpmovmskb r32, xmm` (size picks VEX.L), the
         // mask-build idiom's 16-byte movemask, so a module's IR must carry it.
+        case Op::VMOVMSKPS_YMM_RR: case Op::VMOVMSKPD_YMM_RR:
         case Op::VPMOVMSKB_YMM_RR: { auto s = rdRs1(G, X, true); s.size = true; return s; }
+        // A pool table's address: rd alone, the table in imm.
+        case Op::LEA_TABLE_RC: { OperandShape s; s.rd = def(G); s.imm = true; s.size = true; s.flags = true; return s; }
         // PSHUFD : XMM rd-def, XMM rs1-use, imm8. Non-RMW. The first
         // imm-using op in the asm-body surface ; opshape captures the
         // imm slot via `s.imm = true`. PSHUFLW / PSHUFHW share the same
@@ -735,6 +738,10 @@ static OperandShape computeOperandShape(Op op) {
         // A mask as a vector of all-ones lanes.
         case Op::VPMOVM2Q_RK: case Op::VPMOVM2D_RK: {
             auto s = rdRs1(X, K, true); s.size = true; return s;
+        }
+        // A mask's lanes moved to the bottom (the mask slot is InstrCore::mask).
+        case Op::VPCOMPRESSD_RR: case Op::VPCOMPRESSQ_RR: {
+            auto s = rdRs1(X, X, true); s.size = true; return s;
         }
         // VSHUFPS: 3-op plus imm8, sized.
         case Op::VSHUFPS_RRRI: case Op::VPBLENDD_RRRI:

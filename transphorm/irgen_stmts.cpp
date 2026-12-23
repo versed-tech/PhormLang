@@ -554,7 +554,8 @@ void IRGen::genStructCtorInit(const VarDeclData& varDecl, const Home& home,
                         initReg = genArgumentAddress(*varDecl.init, initType);
                         consumeTemporary(initReg);
                     } else {
-                        initReg = genConvertSource(*varDecl.init, initType, convertCtor, &argType);
+                        bool fromData = false;
+                        initReg = genConvertSource(*varDecl.init, initType, convertCtor, &argType, &fromData);
                     }
                     userArgs.push_back(initReg);
                     userArgTypes.push_back(argType);

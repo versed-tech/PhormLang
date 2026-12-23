@@ -1,6 +1,7 @@
 #include <transphorm/purity_analysis.h>
 
 #include <inphorm/instr_table.h>
+#include <inphorm/mem_access.h>
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
 
@@ -166,6 +167,21 @@ static void demote(PurityBodySummary& n, Purity to, const Instruction& in, const
     }
 }
 
+// What the reader of a body knows of its caller. A purity inference knows nothing (the
+// default-constructed value); a compile-time call (whyNotConfined) knows the memory it hands
+// the body and that its inputs are fixed.
+struct BodyCaller {
+    // The registers that hold, at entry, the address of memory the caller hands over for this
+    // call alone: an access through one is the body's own traffic, as its frame's is.
+    PhysRegSet handedOver;
+    // Nothing writes the arguments while the call runs, those on the stack included.
+    bool argumentsFixed = false;
+    // Every callee is pipelined, so a call destroys what its clobber mask says and the body
+    // keeps values in the registers it leaves alone. A summary, which can be made before its
+    // callees are final, takes the ABI's answer.
+    bool calleesFinal = false;
+};
+
 template <class FindDef, class HeldFrame>
 static void foldLocalEffect(const Instruction& in, PurityBodySummary& n, FindDef&& findDef, HeldFrame&& heldFrame) {
     const Op op = in.op;
@@ -174,6 +190,9 @@ static void foldLocalEffect(const Instruction& in, PurityBodySummary& n, FindDef
     // it is observable to a caller. Without this every function above a leaf is
     // NEITHER on its prologue alone.
     if (InstrAccess::isFrameManagement(in)) return;
+
+    // A constant from the pool is a memory operand to the encoder and an immediate here.
+    if (readsConstantPool(op)) return;
 
     // MEMORY, asked through the SHARED base accessor. `memBaseReg` knows all
     // three base positions -- rs1 for loads, rd for stores, and rs2 for the
@@ -371,7 +390,7 @@ static void noteUnknownCallee(PurityBodySummary& n) {
 // disagree about what an instruction does -- the whole soundness argument for
 // using a local answer inside the pipeline is that it is the SAME analysis with
 // a different treatment of the call graph.
-static void foldBody(const Function& fn, PurityBodySummary& n) {
+static void foldBody(const Function& fn, const BodyCaller& caller, PurityBodySummary& n) {
     // A STRUCT TAKEN BY VALUE ON THE STACK IS THE CALLER'S MEMORY. SysV passes an aggregate
     // over 16 bytes (or a register pair whose registers ran out) in the caller's outgoing
     // argument area, and the callee reads it at [rsp + frame + d] -- an RSP-based address, so
@@ -393,6 +412,7 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
         if (!sysv::isAggregate(t)) continue;
         const TypeInfo::ConstPointer base = (t->isConst() && t->base) ? t->base : t;
         if (base->kind == TypeInfo::Kind::BUFFER || base->size <= 8) continue;
+        if (caller.argumentsFixed) break;
         if (meet(n.ownEffect, Purity::PURE) != n.ownEffect) {
             n.ownEffect = Purity::PURE;
             n.demotedBy = std::string("a struct parameter read from the caller's stack: ") + p.first.c_str();
@@ -446,8 +466,9 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
         w.reserve(bb->instructions.size());
         for (const Instruction& in : bb->instructions) {
             if (in.op == OpRegistry::SWITCH_BR) anySwitch = true;
-            w.push_back({InstrAccess::writtenPhysRegs(in, fn).onlyFile(RegCls::Gpr),
-                         InstrAccess::getDef(in)});
+            const PhysRegSet written = caller.calleesFinal ? InstrAccess::siteWrittenPhysRegs(in, fn)
+                                                           : InstrAccess::writtenPhysRegs(in, fn);
+            w.push_back({written.onlyFile(RegCls::Gpr), InstrAccess::getDef(in)});
         }
     }
     auto findDef = [&](VReg v) -> const Instruction* {
@@ -515,6 +536,7 @@ static void foldBody(const Function& fn, PurityBodySummary& n) {
                 if (in.targetBlock && isBlockTerminator(in.op)) add(in.targetBlock);
         }
         reached[0] = true;   // the entry: nothing defined yet, every register unknown
+        entryFrame[0] = caller.handedOver;
         auto transfer = [&](RegDefs d, size_t b) {
             const auto& instrs = order[b]->instructions;
             for (size_t i = 0; i < instrs.size(); ++i) {
@@ -638,8 +660,23 @@ static PurityBodySummary summarizeBody(const Function& fn) {
     { PROFILE("purity::mayLoop");
       s.ownTerminates = !mayLoop(fn, s.loopReason); }
     PROFILE("purity::foldBody");
-    foldBody(fn, s);
+    foldBody(fn, BodyCaller{}, s);
     return s;
+}
+
+std::string whyNotConfined(const Function& fn, PhysRegSet handedOver, const CallableInfo* mayCall) {
+    PurityBodySummary s;
+    if (mayLoop(fn, s.loopReason)) return "it may loop: " + s.loopReason;
+    foldBody(fn, BodyCaller{handedOver, true, true}, s);
+    if (s.ownEffect != Purity::CONSTANT) return s.demotedBy;
+    for (const CallableInfo* callee : s.callees)
+        if (callee != mayCall) return std::string("it calls ") + callee->mangledName.c_str();
+    for (const auto& bb : fn.blocks) {
+        if (!bb) continue;
+        for (const Instruction& in : bb->instructions)
+            if (desc(in.op).may_trap) return "it can fault: " + renderInstr(in);
+    }
+    return std::string();
 }
 
 // How many summaries an inference read from its Functions, made and kept, and made for a body
@@ -716,7 +753,7 @@ CallableInfo::Purity localBodyPurity(const Function& fn, const CallableInfo* sel
 
     // A body in the pipeline: read as it stands, kept nowhere.
     PurityBodySummary own;
-    foldBody(fn, own);
+    foldBody(fn, BodyCaller{}, own);
     PurityNode n;
     n.localEffect = own.ownEffect;
     n.demotedBy   = own.demotedBy;

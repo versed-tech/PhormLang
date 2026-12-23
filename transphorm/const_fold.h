@@ -80,9 +80,3 @@ std::optional<double> foldConstFp(const Node& expr, const TypeRegistry& types, c
 // When false, `why` (when not null) names the first condition the literal failed.
 bool constBufferLiteralImage(const TypeRegistry& types, const Node& literal, std::vector<char>* image,
                              const char** why);
-
-// A global initialized from such a literal by a converting constructor (`T[] g = [...]`): its
-// init runs in its own module's __phorm_init, so the module writers carry no init AST for it --
-// nothing an importer would do with one applies, and a 100,000-element literal was 3.5 MB of
-// a pmod around 400 KB of data, re-type-checked on every import.
-bool constBufferConversionInit(const TypeRegistry& types, TypeInfo::ConstPointer type, const Node* init);

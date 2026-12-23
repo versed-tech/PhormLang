@@ -7,6 +7,7 @@
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>   // OpRegistry::GLOBAL_ADDR / RODATA_ADDR / FUNC_ADDR
+#include <transphorm/phorm_flags.h>
 
 #include <transphorm/cfg/analyses/gen_kill.h>   // solveForwardGenKill
 #include <transphorm/cfg/analyses/reachability.h>
@@ -18,6 +19,21 @@
 #include <stdexcept>
 #include <string>
 
+
+Flag kCseCheapEndsAtCall{"cse-cheap-ends-at-call", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "CSE recomputes a cheap value of one register after a call instead of holding it across. Default ON"};
+
+bool isCheapAsAMove(const Instruction& in) {
+    switch (in.op) {
+        case Op::ADD_RR: case Op::SUB_RR: case Op::AND_RR: case Op::OR_RR: case Op::XOR_RR:
+        case Op::ADD_RI: case Op::SUB_RI: case Op::AND_RI: case Op::OR_RI: case Op::XOR_RI:
+        case Op::SHL_RI: case Op::SHR_RI: case Op::SAR_RI:
+        case Op::LEA_R: case Op::MOVX_RR:
+            return !in.isRdFP() && !in.isRsFP();
+        default:
+            return false;
+    }
+}
 
 std::vector<DependencyRunner> AvailableExprsAnalysis::dependencies() {
     return { CFG2_ANALYSIS_DEP(ReachabilityAnalysis) };
@@ -232,8 +248,11 @@ void AvailableExprsAnalysis::collectExpressions(CFG& cfg) {
                 if (it == exprToId_.end()) {
                     const bool frameSlotLea =
                         instr.op == Op::LEA_R && std::get_if<OpndSlot>(&instr.operand) != nullptr;
-                    if (frameSlotLea) callKilled_.push_back(static_cast<uint32_t>(allExprs_.size()));
-                    isCallKilled_.push_back(frameSlotLea);
+                    static const bool cheapEnds = kCseCheapEndsAtCall.asBool();
+                    const bool callEnds =
+                        frameSlotLea || (cheapEnds && right == NO_REG && isCheapAsAMove(instr));
+                    if (callEnds) callKilled_.push_back(static_cast<uint32_t>(allExprs_.size()));
+                    isCallKilled_.push_back(callEnds);
                     exprToId_[expr] = allExprs_.size();
                     allExprs_.push_back(expr);
                 }

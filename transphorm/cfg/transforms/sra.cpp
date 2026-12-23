@@ -511,7 +511,12 @@ struct SraAccessIndex {
     const SraCopyEnds copies;                         // the round's copies' ends
     std::vector<size_t> unbounded;                    // positions in accs
     std::vector<size_t> calls;                        // positions in accs (anyCallMayReach)
-    std::vector<std::pair<int64_t, size_t>> locals;   // (byte, position) of precise local accesses
+    // A precise local access's bytes, or one end of a copy between two precise local ranges.
+    struct LocalBytes {
+        int64_t lo, hi;
+        size_t pos;   // in accs
+    };
+    std::vector<LocalBytes> locals;   // by lo
     int64_t maxLocalSize = 0;
 
     SraAccessIndex(const std::vector<const MemoryAccess*>& all, const ReachingDefsResult& rd, const Function* fn)
@@ -524,8 +529,21 @@ struct SraAccessIndex {
         // x the ranges asked (12.1 million asked in open_with, 2026-11-19).
         using PtrKey = std::tuple<int64_t, int, bool, int64_t, int64_t, int64_t>;
         std::set<PtrKey> ptrSeen;
+        auto addLocal = [&](const MemoryLocation& L, size_t i) {
+            const int64_t lo = comparisonOffset(L);
+            locals.push_back({lo, lo + static_cast<int64_t>(L.size), i});
+            maxLocalSize = std::max<int64_t>(maxLocalSize, L.size);
+        };
         for (size_t i = 0; i < accs.size(); ++i) {
             const MemoryLocation& L = accs[i]->loc;
+            // A copy between two local ranges touches those bytes and no others: every range's
+            // scan met every such copy, and a table built on the stack has one per row.
+            const auto copy = copies.ends.find(accs[i]);
+            if (copy != copies.ends.end() && isExactLocalRange(copy->second.dst) && isExactLocalRange(copy->second.src)) {
+                addLocal(copy->second.dst, i);
+                addLocal(copy->second.src, i);
+                continue;
+            }
             if (!isExactLocalRange(L)) {
                 if (!L.wildcard && L.frameSlot < 0 && L.root != NO_REG &&
                     !ptrSeen.insert(PtrKey{static_cast<int64_t>(L.root.num()), static_cast<int>(L.accessClass), L.readOnly,
@@ -539,10 +557,9 @@ struct SraAccessIndex {
                 (L.wildcard && accessIsCall(accs[i]) ? calls : unbounded).push_back(i);
                 continue;
             }
-            locals.push_back({comparisonOffset(L), i});
-            maxLocalSize = std::max<int64_t>(maxLocalSize, L.size);
+            addLocal(L, i);
         }
-        std::sort(locals.begin(), locals.end());
+        std::sort(locals.begin(), locals.end(), [](const LocalBytes& a, const LocalBytes& b) { return a.lo < b.lo; });
     }
 
     // The accesses that may touch R, the calls only where one may reach it (anyCallMayReach:
@@ -553,11 +570,12 @@ struct SraAccessIndex {
         const int64_t rEnd = r0 + static_cast<int64_t>(R.size);
         std::vector<size_t> at = unbounded;
         if (anyCallMayReach(mssa, R)) at.insert(at.end(), calls.begin(), calls.end());
-        auto it = std::lower_bound(locals.begin(), locals.end(),
-                                   std::pair<int64_t, size_t>{r0 - maxLocalSize + 1, 0});
-        for (; it != locals.end() && it->first < rEnd; ++it)
-            if (it->first + static_cast<int64_t>(accs[it->second]->loc.size) > r0) at.push_back(it->second);
+        auto it = std::lower_bound(locals.begin(), locals.end(), r0 - maxLocalSize + 1,
+                                   [](const LocalBytes& a, int64_t lo) { return a.lo < lo; });
+        for (; it != locals.end() && it->lo < rEnd; ++it)
+            if (it->hi > r0) at.push_back(it->pos);
         std::sort(at.begin(), at.end());
+        at.erase(std::unique(at.begin(), at.end()), at.end());   // a copy whose two ends both meet R
         std::vector<const MemoryAccess*> out;
         out.reserve(at.size());
         for (size_t i : at) out.push_back(accs[i]);

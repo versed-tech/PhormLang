@@ -7,7 +7,6 @@
 #include <transphorm/borrow_infer.h>               // borrowCheckEnabled: no facts to export when off
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_timing.h>             // Probe: where one image build's time and heap go
-#include <transphorm/const_fold.h>                 // constBufferConversionInit: a global with no init AST
 #include <transphorm/file_holders.h>               // describeFileHolders: who refused a publish
 #include <transphorm/ir_core.h>                    // actorChargeTrace, Function::ActorFact: the inert export
 #include <transphorm/ir_serialization.h>
@@ -1728,11 +1727,7 @@ void ModuleWriter::writeInternalMeta(std::vector<uint8_t>& buffer) {
                     break;
                 }
             }
-            // Not for a global converted from a constant buffer literal (const_fold says why).
-            if (gv && gv->initNode &&
-                !constBufferConversionInit(ir_->types, gv->type, gv->initNode.get())) {
-                gv->initNode->serialize(astBlob, astCtx_);
-            }
+            if (gv && gv->initNode && !gv->initFromData) gv->initNode->serialize(astBlob, astCtx_);
         }
 
         GlobalEntry entry = {};

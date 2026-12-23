@@ -39,6 +39,7 @@
 #include <transphorm/execution_context.h>   // StackConfig (check-pun's stack range)
 #include <transphorm/ir_operand_shape.h>    // operandShape / fixedRdClass: writesVexVectorDest
 #include <transphorm/mem_operand.h>         // slotAddress / writesMemory (check-pun)
+#include <transphorm/pool_table.h>          // LEA_TABLE_RC
 #include <transphorm/pun_check.h>
 
 #include <platphorm/phorm_asan.h>  // PHORM_NO_SANITIZE_ADDRESS: loadPacked
@@ -1015,6 +1016,18 @@ void Interpreter::executeMasked(ExecutionContext& ctx, Instruction& instr) {
         VectorReg r{};
         for (uint32_t i = 0; i < lanes; ++i)
             if (on(i)) std::memcpy(bytesOf(r) + i * lane, p + i * lane, lane);
+        ctx.cpu.vec[hwIndex(instr.rd)] = r;
+        return;
+    }
+    // A compress moves the selected lanes to the bottom, in order; those above are zeroed or, as
+    // the hardware merges, keep rd's.
+    if (instr.op == Op::VPCOMPRESSD_RR || instr.op == Op::VPCOMPRESSQ_RR) {
+        VectorReg v = ctx.cpu.vec[hwIndex(instr.rs1)];
+        VectorReg r{};
+        if (!zeroing) std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rd)], encodedVecBytes(instr));
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < lanes; ++i)
+            if (on(i)) std::memcpy(bytesOf(r) + n++ * lane, bytesOf(v) + i * lane, lane);
         ctx.cpu.vec[hwIndex(instr.rd)] = r;
         return;
     }
@@ -2483,6 +2496,20 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         ctx.cpu.gpr[hwIndex(instr.rd)] = static_cast<int64_t>(mask);
         break;
     }
+    // VMOVMSKPS / PD: each lane's sign, a bit a lane.
+    case Op::VMOVMSKPS_YMM_RR: case Op::VMOVMSKPD_YMM_RR: {
+        const VectorReg& v = ctx.cpu.vec[hwIndex(instr.rs1)];
+        const bool pd = instr.op == Op::VMOVMSKPD_YMM_RR;
+        const int lanes = static_cast<int>(encodedVecBytes(instr)) / (pd ? 8 : 4);
+        uint32_t mask = 0;
+        for (int i = 0; i < lanes; ++i) mask |= (pd ? v.i64[i] < 0 : v.i32[i] < 0) ? uint32_t{1} << i : 0u;
+        ctx.cpu.gpr[hwIndex(instr.rd)] = static_cast<int64_t>(mask);
+        break;
+    }
+    // A pool table's address: the compiler's own copy of its bytes.
+    case Op::LEA_TABLE_RC:
+        ctx.cpu.gpr[hwIndex(instr.rd)] = reinterpret_cast<int64_t>(poolTableBytes(instr.imm).data());
+        break;
     // VPBROADCASTB / VPBROADCASTD: the low byte / dword of xs1 into every lane of the width.
     case Op::VPBROADCASTB_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i8[0]); break;
     case Op::VPBROADCASTD_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i32[0]); break;
@@ -3746,6 +3773,13 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::VPBLENDMB_RR: {
         VectorReg r{};
         std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rs2)], encodedVecBytes(instr));
+        ctx.cpu.vec[hwIndex(instr.rd)] = r;
+        break;
+    }
+    // With no mask every lane is selected: a move (executeMasked compresses).
+    case Op::VPCOMPRESSD_RR: case Op::VPCOMPRESSQ_RR: {
+        VectorReg r{};
+        std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rs1)], encodedVecBytes(instr));
         ctx.cpu.vec[hwIndex(instr.rd)] = r;
         break;
     }

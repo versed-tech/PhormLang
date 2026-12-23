@@ -3603,6 +3603,8 @@ EvexForm evexFormOf(InstrDesc::FasmKind k) {
         return evexOnly("Kd, Z1, Z2, #", rdReg, Vex::kVvvvFromRs1, 1);
     case FK::EVEX_VEC_FROM_K:           // rd in reg, the k in rm, no vvvv
         return evexOnly("Zd, K1", rdReg, 0, 0);
+    case FK::EVEX_COMPRESS_RR:          // EVEX_EXTRACT_256_RRI's routing, one width, no imm8
+        return evexOnly("Zd, Z1", ModRm::make_swapped(ModRm::Mod::RegReg), 0, 0);
     case FK::AVX_3OP_RRI:               return reg({"Zd, Z1, Z2, #"});
     // A GPR <-> xmm move (VMOVD / VMOVQ): 128 bits only, the GPR's width by the mnemonic, so
     // the 32-bit spelling is tried first (FASM refuses `vmovq xmm, r32`, and would take
@@ -3676,6 +3678,7 @@ const char* vecLengthTemplateOf(InstrDesc::FasmKind k) {
     case FK::EVEX_GATHER: case FK::EVEX_GATHER_HALF_INDEX:
         return nullptr;
     case FK::EVEX_VEC_FROM_K:           return "Zd, K1";
+    case FK::EVEX_COMPRESS_RR:          return "Zd, Z1";
     // A length that is not the size (scalars, the xmm-only form), GPR
     // operands, every length present (masked moves, gathers, the movemask), or no vector at all.
     PREPHORM_CASES_NOT_A_PACKED_LENGTH_KIND:

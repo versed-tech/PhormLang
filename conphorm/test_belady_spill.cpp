@@ -951,6 +951,33 @@ TEST_CASE("SlotColor: a never-reloaded spill does not share a live slot",
     CHECK(ins[0].spillSlot() == ins[2].spillSlot());
 }
 
+// A table of rows that calls return holds every row in a slot until its allocation. The
+// interference is built from what each instruction adds: every pair at every instruction is
+// 5e10 steps here, and the case does not finish.
+TEST_CASE("SlotColor: thousands of slots live at once each keep their own",
+          "[regalloc][slotcolor]") {
+    const int32_t slots = 3000;
+    Runtime rt;
+    auto cfg = buildCFGForMain(rt, "function main() -> int { return 0; }");
+    REQUIRE(cfg);
+    auto& ins = cfg->entry->irBlock->instructions;
+    ins.clear();
+    // Two registers in turn: adjacent stores of one register share a slot by content.
+    for (int32_t s = 0; s < slots; ++s)
+        ins.push_back(Instr::spill(physGpr(s % 2 ? x64::RBX : x64::RDX), s));
+    for (int32_t s = 0; s < slots; ++s) ins.push_back(Instr::reload(physGpr(x64::RBX), s));
+    ins.push_back(Instr::ret());
+    cfg->rebuildEdges();
+    AnalysisManager am(rt.callables);
+    CHECK(colorSpillSlots(*cfg, am) == static_cast<uint32_t>(slots));
+    size_t moved = 0;
+    for (int32_t s = 0; s < slots; ++s)
+        if (ins[static_cast<size_t>(s)].spillSlot() !=
+            ins[static_cast<size_t>(slots + s)].spillSlot())
+            ++moved;
+    CHECK(moved == 0);
+}
+
 // The O0 pipeline over `source`'s function `fn` raises no PHORM_VERIFY violation; the
 // report is the failure's INFO.
 static void requireVerifiesAtO0(const char* source, const char* fn) {

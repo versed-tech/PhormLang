@@ -471,7 +471,7 @@ struct Runtime {
                                        ISymbol moduleNameSym);
     void exportRegistrationsToWriter(ModuleWriter& writer);
     void exportActorsToWriter(ModuleWriter& writer, TypeChecker& checker, ISymbol moduleNameSym);
-    void exportDependenciesToWriter(ModuleWriter& writer, TypeChecker& checker);
+    void exportDependenciesToWriter(ModuleWriter& writer, const IR& ir, TypeChecker& checker);
     void exportGlobalsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& checker);
     void exportExternsToWriter(ModuleWriter& writer, IR& ir, TypeChecker& checker);
 

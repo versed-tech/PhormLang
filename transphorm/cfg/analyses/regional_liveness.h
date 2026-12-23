@@ -106,8 +106,20 @@ struct RegionalLivenessResult {
     // WORSE. Narrow universes keep dense rows and their O(1) bit test; only regions
     // whose universe is wide enough to lose go sparse.
     //
-    // Sparse layout: rowStart[rows + 1] indexes into localIds, and each row's slice
-    // is SORTED ASCENDING so a point query binary-searches it.
+    // Sparse layout: kChunkRows rows of a block share one CHUNK, a list of the values live
+    // at any of them with the rows each is live at, SORTED ASCENDING by local id so a point
+    // query binary-searches it. A list per row is the live set times the points, and the
+    // live set does grow with the function where one holds a value per row of a table across
+    // a call: 230 MB of ids for a 2,000-row table, most of the compile in page faults.
+    static constexpr size_t kChunkRows = 32;
+    struct LiveRows {
+        uint32_t lid;
+        uint32_t rows;   // bit r: live at the chunk's row r
+    };
+    struct RowChunk {
+        uint32_t start;   // in liveRows
+        uint32_t count;
+    };
     struct RegionStorage {
         size_t    localNumVars  = 0;
         size_t    wordsPerRow   = 0;
@@ -116,9 +128,8 @@ struct RegionalLivenessResult {
         VReg*     vregOfLocalId = nullptr;   // localNumVars, SORTED ASCENDING
 
         bool      sparse        = false;
-        uint32_t* rowStart      = nullptr;   // rows + 1 ; arena-owned
-        uint32_t* localIds      = nullptr;   // rowStart[rows] ; sorted within a row
-        size_t    localIdsLen   = 0;
+        RowChunk* chunks        = nullptr;   // a block's from chunkBaseByBlock ; arena-owned
+        LiveRows* liveRows      = nullptr;   // the chunks' lists ; arena-owned
 
         // Helper : returns SIZE_MAX if v isn't in this region's universe.
         // Binary search on the sorted vregOfLocalId array.
@@ -147,6 +158,8 @@ struct RegionalLivenessResult {
     // rowBase[nblocks] table would be numRegions x nblocks of mostly-SIZE_MAX
     // padding (3 008 regions x 3 215 blocks = 77 MB on _read_node).
     std::vector<size_t>          rowBaseByBlock;
+    // Per block of a sparse region, its first chunk; SIZE_MAX for a block with no rows.
+    std::vector<size_t>          chunkBaseByBlock;
 
     // Rows allocated for each block AT BUILD TIME (see rowsForBlock). Kept so a
     // point query can tell a legitimate `ppIdx == numInstrs` (liveOut, the last
@@ -217,17 +230,15 @@ struct RegionalLivenessResult {
         if (startRow == SIZE_MAX) return;
         requireCurrentRow("RegionalLiveness::forEachLiveVRegAt", bid, ppIdx);
         if (rs.sparse) {
-            // The row IS the live set, so this costs the live set rather than the
-            // universe, and why it is faster than a dense walk on a wide region
-            // (no zero words to step over).
-            const uint32_t b = rs.rowStart[startRow + ppIdx];
-            const uint32_t e = rs.rowStart[startRow + ppIdx + 1];
-            for (uint32_t k = b; k < e; ++k) {
-                size_t lid = rs.localIds[k];
-                if (lid < rs.localNumVars) {
-                    VReg v = rs.vregOfLocalId[lid];
-                    if (v != NO_REG) f(v);
-                }
+            // The chunk is the live set and what starts or ends within it, so this costs
+            // the live set rather than the universe (no zero words to step over).
+            if (chunkBaseByBlock[bid] == SIZE_MAX) return;
+            const RowChunk& c = rs.chunks[chunkBaseByBlock[bid] + ppIdx / kChunkRows];
+            const uint32_t row = static_cast<uint32_t>(ppIdx % kChunkRows);
+            for (const LiveRows* p = rs.liveRows + c.start; p != rs.liveRows + c.start + c.count; ++p) {
+                if (!((p->rows >> row) & 1u)) continue;
+                VReg v = rs.vregOfLocalId[p->lid];
+                if (v != NO_REG) f(v);
             }
             return;
         }
@@ -280,11 +291,13 @@ struct RegionalLivenessResult {
         size_t lid = rs.lookupLocalId(v);
         if (lid == SIZE_MAX) return false;
         if (rs.sparse) {
-            const uint32_t* b = rs.localIds + rs.rowStart[startRow + ppIdx];
-            const uint32_t* e = rs.localIds + rs.rowStart[startRow + ppIdx + 1];
-            const uint32_t  key = static_cast<uint32_t>(lid);
-            const uint32_t* it = std::lower_bound(b, e, key);
-            return it != e && *it == key;
+            if (chunkBaseByBlock[bid] == SIZE_MAX) return false;
+            const RowChunk& c = rs.chunks[chunkBaseByBlock[bid] + ppIdx / kChunkRows];
+            const LiveRows* b = rs.liveRows + c.start;
+            const LiveRows* e = b + c.count;
+            const LiveRows* it = std::lower_bound(b, e, static_cast<uint32_t>(lid),
+                                                  [](const LiveRows& r, uint32_t key) { return r.lid < key; });
+            return it != e && it->lid == lid && ((it->rows >> (ppIdx % kChunkRows)) & 1u);
         }
         const uint64_t* row = rs.liveWords
                             + (startRow + ppIdx) * rs.wordsPerRow;

@@ -51,6 +51,8 @@
 #include <cstring>
 #include <unordered_set>
 #include <memory>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 
@@ -87,22 +89,33 @@ inline void markGprsLiveLocal(BV& bv, PhysRegSet regs, const VReg* sortedVregs, 
 // from the allocation into the walk, and Regional::Materialise stays superlinear.
 //
 // So the bitmap is kept for O(1) membership -- which is what lets set/clear know
-// whether the id list actually changes -- and the sorted id list is what a row is
+// whether the id list actually changes -- and the sorted id list is what a chunk is
 // written from. `track` is false for dense regions, where the list would be pure
 // overhead and the row is a memcpy of the words anyway: narrow-universe regions
 // (ast's ~3,000 regions at ~100 wide) must not start paying ~30-element memmoves
 // per set to serve a representation they do not use.
+//
+// A tracked set also keeps the rows each id is live at in the chunk being built
+// (RegionalLivenessResult::LiveRows). The walk stores a block's rows from the last up, each
+// the set as it stands, and only what enters or leaves the set does any work between chunks.
 struct LiveSet {
+    using Result = RegionalLivenessResult;
     BitVector             bits;
     std::vector<uint32_t> ids;     // SORTED ASCENDING; maintained only if track
     bool                  track;
+    int64_t               stored = 0;   // the lowest row stored so far; rows go down
+    std::vector<int64_t>  top;          // by id in the set: the highest row of this chunk it is live at
+    std::vector<uint32_t> rows;         // by id: the chunk's rows noted so far; all 0 between chunks
+    std::vector<uint32_t> left;         // ids that left the set with rows noted
 
-    LiveSet(size_t n, bool trackIds) : bits(n), track(trackIds) {}
+    LiveSet(size_t n, bool trackIds)
+        : bits(n), track(trackIds), top(trackIds ? n : 0), rows(trackIds ? n : 0) {}
 
     void set(size_t lid) {
         if (!track) { bits.set(lid); return; }
         if (bits.test(lid)) return;
         bits.set(lid);
+        top[lid] = stored - 1;
         const uint32_t k = static_cast<uint32_t>(lid);
         ids.insert(std::lower_bound(ids.begin(), ids.end(), k), k);
     }
@@ -111,15 +124,54 @@ struct LiveSet {
         if (!bits.test(lid)) return;
         bits.clear(lid);
         const uint32_t k = static_cast<uint32_t>(lid);
+        if (noteRows(k)) left.push_back(k);
         auto it = std::lower_bound(ids.begin(), ids.end(), k);
         if (it != ids.end() && *it == k) ids.erase(it);
     }
-    // A tracked set clears just the ids it holds; an untracked one (a small universe,
-    // by the layout's choice) its few words.
-    void clearAll() {
+    // Emptied for a walk from `lastRow` down. A tracked set clears just the ids it holds; an
+    // untracked one (a small universe, by the layout's choice) its few words.
+    void restart(size_t lastRow) {
         if (!track) { bits.clearAll(); return; }
         for (uint32_t id : ids) bits.clear(id);
         ids.clear();
+        stored = static_cast<int64_t>(lastRow) + 1;
+    }
+    // The set as row `row`'s, the one below the last stored. At a chunk's first row its list
+    // is appended to `out` and described in `chunk`.
+    void storeRow(size_t row, std::vector<Result::LiveRows>& out, Result::RowChunk* chunks) {
+        if (static_cast<int64_t>(row) != stored - 1)
+            throw std::logic_error("regional liveness: rows stored out of order");
+        stored = static_cast<int64_t>(row);
+        if (row % Result::kChunkRows != 0) return;
+        std::sort(left.begin(), left.end());
+        const size_t start = out.size();
+        auto emit = [&](uint32_t id) {
+            if (!rows[id]) return;   // in both lists (it left and came back), emitted already
+            out.push_back({id, rows[id]});
+            rows[id] = 0;
+        };
+        size_t l = 0;
+        for (uint32_t id : ids) {
+            noteRows(id);
+            top[id] = stored - 1;
+            while (l < left.size() && left[l] < id) emit(left[l++]);
+            emit(id);
+        }
+        while (l < left.size()) emit(left[l++]);
+        left.clear();
+        chunks[row / Result::kChunkRows] = {static_cast<uint32_t>(start), static_cast<uint32_t>(out.size() - start)};
+    }
+
+private:
+    // Notes the rows `id` has been live at since it entered the set or the chunk began;
+    // whether it has any.
+    bool noteRows(uint32_t id) {
+        if (top[id] >= stored) {
+            const uint32_t lo = static_cast<uint32_t>(stored % static_cast<int64_t>(Result::kChunkRows));
+            const uint32_t n = static_cast<uint32_t>(top[id] - stored);   // rows after the first
+            rows[id] |= ((2u << n) - 1u) << lo;
+        }
+        return rows[id] != 0;
     }
 };
 
@@ -239,9 +291,9 @@ void deriveRegionUniversesAndAllocateStorage(
             rs.vregOfLocalId[i] = vregs[i];
         }
         // REPRESENTATION CHOICE, per region. A dense row costs wordsPerRow*8
-        // bytes; a sparse row costs 4 bytes per LIVE value, and the live set is
-        // bounded by register pressure (~25-30 measured), so the two break even
-        // around wordsPerRow = 15. Above that dense is paying for a universe it
+        // bytes; the crossover was set for a sparse row of 4 bytes per LIVE value,
+        // where a live set of ~25-30 breaks even around wordsPerRow = 15 (chunks
+        // are smaller still). Above that dense is paying for a universe it
         // does not use -- on the 4,310-line single-region function, 402 words per
         // row against ~30 live values, 44 MB of which ~0.1% is set.
         //
@@ -251,11 +303,7 @@ void deriveRegionUniversesAndAllocateStorage(
         // and not a global flag.
         rs.sparse = rs.wordsPerRow > kSparseMinWordsPerRow;
         if (rs.sparse) {
-            // localIds are appended by Materialise (rows are produced there);
-            // rowStart is zeroed so a region whose blocks are all unreachable
-            // still reads as a run of empty rows rather than garbage.
-            rs.rowStart = arena.allocate_n<uint32_t>(regionRows[rid] + 1);
-            std::memset(rs.rowStart, 0, (regionRows[rid] + 1) * sizeof(uint32_t));
+            // The chunks are made by Materialise (rows are produced there).
             rs.liveWords    = nullptr;
             rs.liveWordsLen = 0;
             continue;
@@ -309,10 +357,13 @@ struct RegionalLivenessBuild {
     void fillLiveOutBuf();
     void probePropagation();
     void materialise();
+    // A sparse region's chunks and their lists as its blocks make them.
+    struct SparseRows {
+        std::vector<RegionalLivenessResult::RowChunk> chunks;
+        std::vector<RegionalLivenessResult::LiveRows> liveRows;
+    };
     void materialiseBlock(CFGBlock* B, std::vector<std::unique_ptr<LiveSet>>& working,
-                          std::vector<std::vector<uint32_t>>& sparseIds,
-                          std::vector<uint32_t>& rowFlat, std::vector<uint32_t>& rowOff,
-                          std::vector<uint32_t>& rowLen);
+                          std::vector<SparseRows>& sparse);
     void verify();
 };
 
@@ -657,16 +708,8 @@ void RegionalLivenessBuild::probePropagation() {
     // ------------------------------------------------------------------
 void RegionalLivenessBuild::materialise() {
     cfg_pass_timer::Scope _mat("Regional::Materialise");
-    // Per-region live-id accumulators for the SPARSE regions. Rows are appended in
-    // ROW ORDER, which works because setupRegionLayout hands out rowBaseByBlock by
-    // walking cfg.blocks in this same order, so a region's blocks occupy ascending
-    // contiguous row ranges. Within a block the walk emits rows DESCENDING (the
-    // liveOut row first, then n-1..0), so each block is buffered below and flushed
-    // ascending -- appending as produced would interleave the rows backwards.
-    std::vector<std::vector<uint32_t>> sparseIds(r.numRegions);
-    // Reused across blocks so the buffering costs no per-block allocation.
-    std::vector<uint32_t> rowFlat;
-    std::vector<uint32_t> rowOff, rowLen;
+    std::vector<SparseRows> sparse(r.numRegions);
+    r.chunkBaseByBlock.assign(cfg.blocks.size(), SIZE_MAX);
     // One working set per region, reused across its blocks: constructing one per block
     // would allocate and zero a universe-wide bitmap every time (blocks x universe). A
     // sparse set is reset by clearing just the ids it holds; a dense one (a small
@@ -674,31 +717,30 @@ void RegionalLivenessBuild::materialise() {
     std::vector<std::unique_ptr<LiveSet>> working(r.numRegions);
     for (auto& blkPtr : cfg.blocks) {
         if (!blkPtr->reachable || !blkPtr->irBlock) continue;
-        materialiseBlock(blkPtr.get(), working, sparseIds, rowFlat, rowOff, rowLen);
+        materialiseBlock(blkPtr.get(), working, sparse);
     }
 
-    // Copy each sparse region's ids into the arena, which is what the accessors
+    // Copy each sparse region's chunks into the arena, which is what the accessors
     // read. Done after the block walk because a region's rows come from several
     // blocks and the total is not known until all of them are materialised.
+    auto toArena = [&](const auto& from, auto*& to) {
+        using T = std::remove_reference_t<decltype(*to)>;
+        to = r.arena_->allocate_n<T>(from.size() ? from.size() : 1);
+        std::copy(from.begin(), from.end(), to);
+        r.totalLiveWordsBytes += from.size() * sizeof(T);
+    };
     for (size_t rid = 0; rid < r.numRegions; ++rid) {
         RegionalLivenessResult::RegionStorage& rs = r.regions[rid];
         if (!rs.sparse) continue;
-        const std::vector<uint32_t>& ids = sparseIds[rid];
-        rs.localIdsLen = ids.size();
-        rs.localIds    = r.arena_->allocate_n<uint32_t>(ids.size() ? ids.size() : 1);
-        if (!ids.empty())
-            std::memcpy(rs.localIds, ids.data(), ids.size() * sizeof(uint32_t));
-        r.totalLiveWordsBytes += ids.size() * sizeof(uint32_t);
+        toArena(sparse[rid].chunks, rs.chunks);
+        toArena(sparse[rid].liveRows, rs.liveRows);
     }
 }
 
 // One block's per-PP rows, walked backward from its live-out set.
 void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
                                              std::vector<std::unique_ptr<LiveSet>>& working,
-                                             std::vector<std::vector<uint32_t>>& sparseIds,
-                                             std::vector<uint32_t>& rowFlat,
-                                             std::vector<uint32_t>& rowOff,
-                                             std::vector<uint32_t>& rowLen) {
+                                             std::vector<SparseRows>& sparse) {
     {
         size_t rid = r.blockRegion[B->id];
         if (rid == SIZE_MAX) return;
@@ -710,9 +752,11 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
 
         // liveOut(B) in the local universe: each vreg live out of B (liveOutOfBlock)
         // that the region's universe holds.
+        const auto& instrs = B->irBlock->instructions;
+        size_t n = instrs.size();
         std::unique_ptr<LiveSet>& slot = working[rid];
         if (!slot) slot = std::make_unique<LiveSet>(localN, rs.sparse);
-        else slot->clearAll();
+        slot->restart(n);
         LiveSet& cur = *slot;
         for (uint32_t vi : liveOutOfBlock[B->id]) {
             if (vi >= numVars) continue;
@@ -720,26 +764,18 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
             if (lid != SIZE_MAX) cur.set(lid);
         }
 
-        const auto& instrs = B->irBlock->instructions;
-        size_t n = instrs.size();
-
+        SparseRows& made = sparse[rid];
+        const size_t chunkBase = made.chunks.size();
         if (rs.sparse) {
-            rowFlat.clear();
-            rowOff.assign(n + 1, 0);
-            rowLen.assign(n + 1, 0);
+            r.chunkBaseByBlock[B->id] = chunkBase;
+            made.chunks.resize(chunkBase + n / RegionalLivenessResult::kChunkRows + 1);
         }
         // ONE storeRow for both representations, so the walk below -- which carries
         // the parallel-copy-run and PHI handling that mirrors flat liveness -- is
-        // untouched by the representation change.
-        auto storeRow = [&](size_t pp, const LiveSet& ls) {
+        // untouched by the representation change. Every row once, from the last up.
+        auto storeRow = [&](size_t pp, LiveSet& ls) {
             if (rs.sparse) {
-                // O(LIVE), not O(universe/64): the ids are already maintained and
-                // already sorted ascending, which is the order isVRegLiveAt's
-                // binary search requires. That is what LiveSet is for --
-                // scanning the bitmap here would keep Materialise superlinear.
-                rowOff[pp] = static_cast<uint32_t>(rowFlat.size());
-                rowFlat.insert(rowFlat.end(), ls.ids.begin(), ls.ids.end());
-                rowLen[pp] = static_cast<uint32_t>(ls.ids.size());
+                ls.storeRow(pp, made.liveRows, made.chunks.data() + chunkBase);
                 return;
             }
             std::memcpy(rs.liveWords + (startRow + pp) * rs.wordsPerRow,
@@ -771,7 +807,7 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
         };
         // After the trailing jmp, and before it (it reads nothing): its target's needs.
         if (tailJmp != SIZE_MAX) {
-            cur.clearAll();
+            cur.restart(n);
             addEdgeNeeds(instrs[tailJmp].targetBlock);
         }
         storeRow(n, cur);                  // the point after the last instruction
@@ -806,9 +842,7 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
                         if (lid != SIZE_MAX) cur.set(lid);
                     }
                 }
-                for (size_t j = s; j <= i; ++j) {
-                    storeRow(j, cur);
-                }
+                for (size_t j = i + 1; j-- > s;) storeRow(j, cur);
                 i = s;
                 continue;
             }
@@ -837,21 +871,6 @@ void RegionalLivenessBuild::materialiseBlock(CFGBlock* B,
             markGprsLiveLocal(cur, inphorm::implicitUses(I.core()), locId, locN, true);
             if (tailJmp != SIZE_MAX && isCondJumpOp(I.op)) addEdgeNeeds(I.targetBlock);
             storeRow(i, cur);
-        }
-
-        // Flush this block's buffered rows in ASCENDING row order, which is what
-        // makes the region's id list a valid CSR: rowStart[row] must be
-        // non-decreasing, and the walk above produced the rows backwards.
-        if (rs.sparse) {
-            std::vector<uint32_t>& ids = sparseIds[rid];
-            rs.rowStart[startRow] = static_cast<uint32_t>(ids.size());
-            for (size_t pp = 0; pp <= n; ++pp) {
-                const uint32_t off = rowOff[pp];
-                const uint32_t len = rowLen[pp];
-                ids.insert(ids.end(), rowFlat.begin() + off,
-                                      rowFlat.begin() + off + len);
-                rs.rowStart[startRow + pp + 1] = static_cast<uint32_t>(ids.size());
-            }
         }
     }
 }

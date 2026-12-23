@@ -2342,8 +2342,8 @@ SpillAroundCallResult emitSpillAroundCall(
             const PhysRegSet maskClobbers =
                 holdsMasks && InstrAccess::clobbersMaskFile(instrs[i].op)
                     ? x64::kCallerSavedRegs.onlyFile(RegCls::Mask) : C.defs.onlyFile(RegCls::Mask);
-            // A VZEROUPPER clobbers no register, only every ymm upper half.
-            const bool ymmUpper = hasYmm && InstrAccess::clobbersYmmUpperHalves(instrs[i]);
+            // A VZEROUPPER clobbers no register, only every ymm upper half (an #asm block's too).
+            const bool ymmUpper = hasYmm && InstrAccess::clobbersYmmUpperHalves(cfg.function, instrs[i]);
             if (gprClobbers.empty() && xmmClobbers.empty() && maskClobbers.empty() && !ymmUpper)
                 continue;
             // `implicitOperands` answers per OPCODE, so a CALL reads as
@@ -4501,6 +4501,95 @@ static bool isNarrowRewirableOp(Op op) {
     }
 }
 
+// Every instruction reading each vreg, a user once a read.
+static std::unordered_map<VReg, std::vector<const Instruction*>> readersOf(const CFG& cfg) {
+    std::unordered_map<VReg, std::vector<const Instruction*>> readers;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (const Instruction& in : blk->irBlock->instructions) {
+            VRegList uses;
+            InstrAccess::getUses(in, uses);
+            for (VReg u : uses) if (u != NO_REG) readers[u].push_back(&in);
+        }
+    }
+    return readers;
+}
+
+// Whether `u` reads at most the low `w` bytes of `v`: a register-only ALU op or an extension
+// of that size, a store's value, or the register operand of a load-fused ALU op or compare.
+// False for an address term, and for an op not listed (narrowWideLoads says why each reads so).
+static bool readsOnlyLowBytes(const Instruction& u, VReg v, uint8_t w) {
+    if (u.size < 1 || u.size > w) return false;
+    if (isNarrowRewirableOp(u.op) || u.op == Op::MOVX_RR) return true;
+    switch (u.op) {
+        case Op::ADD_RM: case Op::SUB_RM: case Op::IMUL_RM:
+        case Op::AND_RM: case Op::OR_RM:  case Op::XOR_RM:
+        case Op::CMP_RM: case Op::TEST_RM:
+            return u.rs1 == v && u.rs2 != v && u.rs3 != v;
+        default:
+            return u.op == Op::MOV_MR && u.rs1 == v && u.rd != v && u.rs2 != v;
+    }
+}
+
+Flag kUnreadExtensions{"unread-extensions", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+                       "SSA: an extension whose every use reads only the bytes it extends is a copy of its source, and a 1- or 2-byte load zero-extends where a zero extension of it follows; =0 keeps both extensions"};
+
+// The extensions nothing reads. `mov [p], char(c + add)` sign-extends the byte sum and stores one
+// byte of it; `u8 c = p[i]` of a char* loads with a sign extension and zero-extends the result.
+// - A register extension from w bytes whose every use reads at most w is a copy: those bytes are
+//   its source's.
+// - A sign-extending load of w (1 or 2) bytes, every use reading at most w, may zero-extend
+//   instead; done where one of them is the zero extension from w bytes, which is then a copy.
+// Runs beside narrowWideLoads, and for its reason: no later pass may add a wider use.
+static size_t dropUnreadExtensions(CFG& cfg) {
+    static const bool on = kUnreadExtensions.asBool();
+    if (!on) return 0;
+    size_t n = 0;
+    auto toCopy = [&](Instruction& in) {
+        CFG_DEBUG_PRINT("UnreadExt", "  copy: %s\n", renderInstr(in).c_str());
+        in.op = Op::COPY;
+        in.size = 8;
+        in.clearFlag(FLAG_SIGNED);
+        ++n;
+    };
+    const auto readers = readersOf(cfg);
+    auto allReadLow = [&](VReg v, uint8_t w) {
+        const auto it = readers.find(v);
+        return it != readers.end() && std::all_of(it->second.begin(), it->second.end(), [&](const Instruction* u) {
+                   return readsOnlyLowBytes(*u, v, w);
+               });
+    };
+    // Loads first: an extension made a copy below no longer reads by its size.
+    std::unordered_map<VReg, uint8_t> zeroedFrom;   // a load made zero-extending -> its bytes
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (Instruction& ld : blk->irBlock->instructions) {
+            if (ld.op != Op::MOVX_RM || (ld.size != 1 && ld.size != 2) || !ld.hasFlag(FLAG_SIGNED)) continue;
+            if (ld.isRdFP() || !x64::isVirtualReg(ld.rd) || !allReadLow(ld.rd, ld.size)) continue;
+            const auto& us = readers.at(ld.rd);
+            if (std::none_of(us.begin(), us.end(), [&](const Instruction* u) {
+                    return u->op == Op::MOVX_RR && u->size == ld.size && !u->hasFlag(FLAG_SIGNED);
+                }))
+                continue;
+            CFG_DEBUG_PRINT("UnreadExt", "  zero-extend: %s\n", renderInstr(ld).c_str());
+            ld.clearFlag(FLAG_SIGNED);
+            zeroedFrom.emplace(ld.rd, ld.size);
+            ++n;
+        }
+    }
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (Instruction& in : blk->irBlock->instructions) {
+            if (in.op != Op::MOVX_RR || in.isRdFP() || in.isRsFP()) continue;
+            if (!x64::isVirtualReg(in.rd) || !x64::isVirtualReg(in.rs1)) continue;
+            const uint8_t w = in.size ? in.size : 8;
+            const auto z = zeroedFrom.find(in.rs1);
+            if ((z != zeroedFrom.end() && z->second == w && !in.hasFlag(FLAG_SIGNED)) || (w < 8 && allReadLow(in.rd, w))) toCopy(in);
+        }
+    }
+    return n;
+}
+
 // A sign-extending 4-byte load (`movsxd r64, dword [m]`) whose every use reads at most
 // its low 4 bytes needs no extension: those uses see the same bits from a plain
 // `mov r32, [m]`, which zero-extends instead. IRGen loads every int this way, so a
@@ -4520,27 +4609,7 @@ static bool isNarrowRewirableOp(Op op) {
 // when it runs: a later pass adding a 64-bit use would read a zero-extended value as if
 // it were sign-extended. producesFullWidthValue already refuses a 4-byte MOV_RM.
 static size_t narrowWideLoads(CFG& cfg) {
-    std::unordered_map<VReg, std::vector<const Instruction*>> userOf;
-    for (auto& blk : cfg.blocks) {
-        if (!blk->reachable || !blk->irBlock) continue;
-        for (const Instruction& in : blk->irBlock->instructions) {
-            VRegList uses;
-            InstrAccess::getUses(in, uses);
-            for (VReg u : uses) if (u != NO_REG) userOf[u].push_back(&in);
-        }
-    }
-    auto readsAtMost4 = [](const Instruction& u, VReg v) {
-        if (u.size < 1 || u.size > 4) return false;
-        if (isNarrowRewirableOp(u.op)) return true;
-        switch (u.op) {
-            case Op::ADD_RM: case Op::SUB_RM: case Op::IMUL_RM:
-            case Op::AND_RM: case Op::OR_RM:  case Op::XOR_RM:
-            case Op::CMP_RM: case Op::TEST_RM:
-                return u.rs1 == v && u.rs2 != v && u.rs3 != v;
-            default:
-                return u.op == Op::MOV_MR && u.rs1 == v && u.rd != v && u.rs2 != v;
-        }
-    };
+    const auto userOf = readersOf(cfg);
     size_t narrowed = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -4551,7 +4620,7 @@ static size_t narrowWideLoads(CFG& cfg) {
             if (it == userOf.end()) continue;
             const Instruction* wide = nullptr;
             for (const Instruction* u : it->second)
-                if (!readsAtMost4(*u, ld.rd)) { wide = u; break; }
+                if (!readsOnlyLowBytes(*u, ld.rd, 4)) { wide = u; break; }
             if (wide) {
                 CFG_DEBUG_PRINT("NarrowWideLoads", "  keep %s: %s may read the upper half\n",
                                 renderInstr(ld).c_str(), renderInstr(*wide).c_str());
@@ -9779,8 +9848,32 @@ static size_t elideValueRedundantCopies(CFG& cfg, AnalysisManager& am,
         for (auto& blk : cfg.blocks) {
             if (!blk->reachable || !blk->irBlock) continue;
             auto& ins = blk->irBlock->instructions;
+            // What each register (its file and colour) holds as the block is walked: the live
+            // values there, more than one only where they are copies of one value. A scan of
+            // every live value for each copy was the live set x the copies.
+            std::map<std::pair<int, int>, std::vector<VReg>> held;
+            VRegSet present;
+            auto look = [&](VReg v, size_t at) {
+                if (!x64::isVirtualReg(v)) return;
+                const bool isLive = isLiveVReg(*live, regional, blk.get(), at, v);
+                if (isLive == (present.count(v) > 0)) return;
+                std::vector<VReg>& in = held[{fileOf(v), colorOf(v)}];
+                if (isLive) {
+                    present.insert(v);
+                    in.push_back(v);
+                } else {
+                    present.erase(v);
+                    std::erase(in, v);
+                }
+            };
+            forEachLiveVReg(*live, regional, blk.get(), 0, [&](VReg v) { look(v, 0); });
+            VRegList touched;   // by the instruction before: what liveness can change over
             for (size_t i = 0; i < ins.size(); ++i) {
                 Instruction& in = ins[i];
+                for (VReg v : touched) look(v, i);
+                touched.clear();
+                InstrAccess::getUses(in, touched);
+                if (const VReg def = InstrAccess::getDef(in); def != NO_REG) touched.push_back(def);
                 const VReg src = InstrAccess::valueCopySource(*fn, in);
                 if (src == NO_REG) continue;
                 const int c = colorOf(in.rd);
@@ -9788,11 +9881,19 @@ static size_t elideValueRedundantCopies(CFG& cfg, AnalysisManager& am,
                 const int file = fileOf(in.rd);
                 VReg holder = NO_REG;
                 auto consider = [&](VReg w) {
-                    if (holder != NO_REG || w == in.rd || !x64::isVirtualReg(w)) return;
-                    if (fileOf(w) != file || colorOf(w) != c) return;
-                    if (values.sameValue(w, in.rd)) holder = w;
+                    if (w == in.rd || !x64::isVirtualReg(w) || fileOf(w) != file || colorOf(w) != c) return;
+                    if (!values.sameValue(w, in.rd)) return;
+                    if (holder == NO_REG || w.num() < holder.num()) holder = w;
                 };
-                forEachLiveVReg(*live, regional, blk.get(), i, consider);
+                for (VReg w : held[{file, c}]) consider(w);
+                if (phorm_verify::enabled()) {
+                    const VReg found = holder;
+                    holder = NO_REG;
+                    forEachLiveVReg(*live, regional, blk.get(), i, consider);
+                    if (holder != found)
+                        throw std::logic_error("ValueCopies: the registers' tracked values missed v" +
+                                               std::to_string(holder.num()) + " at " + renderInstr(in));
+                }
                 if (holder == NO_REG) continue;
                 CFG_DEBUG_PRINT("ValueCopies", "  %s: %s reads v%d, which already holds it\n",
                                 blockId(blk.get()).c_str(), renderInstr(in).c_str(), (int)holder.num());
@@ -9814,16 +9915,22 @@ static size_t elideValueRedundantCopies(CFG& cfg, AnalysisManager& am,
         for (auto& blk : cfg.blocks) {
             if (!blk->reachable || !blk->irBlock) continue;
             auto& ins = blk->irBlock->instructions;
-            for (size_t i = 0; i < ins.size(); ) {
+            // Closed up in one pass: an erase apiece moved the rest of the block each time.
+            size_t kept = 0;
+            for (size_t i = 0; i < ins.size(); ++i) {
                 const VReg src = InstrAccess::valueCopySource(*fn, ins[i]);
-                if (src == NO_REG || uses[ins[i].rd] != 0) { ++i; continue; }
+                if (src == NO_REG || uses[ins[i].rd] != 0) {
+                    if (kept != i) ins[kept] = std::move(ins[i]);
+                    ++kept;
+                    continue;
+                }
                 CFG_DEBUG_PRINT("ValueCopies", "  %s: delete unread %s\n",
                                 blockId(blk.get()).c_str(), renderInstr(ins[i]).c_str());
                 --uses[src];
-                ins.erase(ins.begin() + static_cast<std::ptrdiff_t>(i));
                 ++changed;
                 removed = true;
             }
+            ins.erase(ins.begin() + static_cast<std::ptrdiff_t>(kept), ins.end());
         }
     }
     if (changed) am.invalidate(ChangeKind::Instrs);
@@ -11977,11 +12084,12 @@ void SsaPipeline::finalSsaPasses(CFG& cfg, AnalysisManager& am) {
     static const bool narrowWideLoadsOn = kNarrowWideLoads.asBool();
     if (narrowWideLoadsOn) {
         runSsaPass(PassId::SsaNarrowWideLoads, cfg, am, [&]() -> bool {
+            const size_t dropped = dropUnreadExtensions(cfg);
             const size_t n = narrowWideLoads(cfg);
-            if (n && cfgDebugActive())
-                CFG_DEBUG_PRINT("NarrowWideLoads", "%s: narrowed %zu load(s)\n",
-                                cfg.function ? cfg.function->name.c_str() : "?", n);
-            return n != 0;
+            if ((n || dropped) && cfgDebugActive())
+                CFG_DEBUG_PRINT("NarrowWideLoads", "%s: narrowed %zu load(s), %zu extension(s) dropped\n",
+                                cfg.function ? cfg.function->name.c_str() : "?", n, dropped);
+            return n != 0 || dropped != 0;
         });
     }
 

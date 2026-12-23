@@ -394,19 +394,33 @@ bool InstrAccess::isMergeMasked(const Instruction& instr) {
     const bool select = instr.op == Op::VBLENDMPD_RR || instr.op == Op::VBLENDMPS_RR ||
                         instr.op == Op::VPBLENDMQ_RR || instr.op == Op::VPBLENDMD_RR ||
                         instr.op == Op::VPBLENDMB_RR;
+    // Nor a compress: its lanes move, so rs1 is no pass-through (the compiler zeroes the rest).
+    if (instr.op == Op::VPCOMPRESSD_RR || instr.op == Op::VPCOMPRESSQ_RR) return false;
     // Nor a gather: its mask is its own operand (the lanes it loads), and a lane it leaves keeps
     // whatever rd held, as an AVX2 gather's does (no rs1 to pass through).
     return instr.mask != NO_REG && !(instr.evexBits & kEvexZeroing) && !isMemStore(instr.op) && !select &&
            !isVecGatherK(instr.op);
 }
 
-bool InstrAccess::clobbersYmmUpperHalves(const Instruction& instr) {
+bool InstrAccess::clobbersYmmUpperHalves(const Function* fn, const Instruction& instr) {
     const Op op = instr.op;
     if (isFullClobberCall(op) || op == Op::VZEROUPPER) return true;
+    if (const AsmBlockPayload* pl = fn ? fn->asmPayloadOf(instr) : nullptr)
+        return std::any_of(pl->instructions.begin(), pl->instructions.end(),
+                           [](const EncoderInstruction& e) { return e.op == Op::VZEROUPPER; });
     const size_t bytes = static_cast<size_t>(instr.imm);
     if (op == OpRegistry::MEM_COPY) return classifyCopyTier(bytes) == CopyTier::Ymm;
     if (op == OpRegistry::MEM_ZERO) return classifyZeroTier(bytes) == ZeroTier::Ymm;
     return false;
+}
+
+InstrAccess::UpperHalves InstrAccess::asmUpperHalves(const AsmBlockPayload& pl) {
+    UpperHalves state = UpperHalves::Untouched;
+    for (const EncoderInstruction& e : pl.instructions) {
+        if (e.op == Op::VZEROUPPER) state = UpperHalves::Cleaned;
+        else if (opshape::rdIsXmm(e) && widerThanXmm(e.size)) state = UpperHalves::Dirtied;
+    }
+    return state;
 }
 
 bool InstrAccess::clobbersCallerSavedVectors(const Instruction& in) {

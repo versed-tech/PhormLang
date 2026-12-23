@@ -293,6 +293,7 @@
     <ClCompile Include="irgen_stmts.cpp" />
     <ClCompile Include="irgen_exprs.cpp" />
     <ClCompile Include="irgen_closures.cpp" />
+    <ClCompile Include="irgen_const_rows.cpp" />
     <ClCompile Include="irgen_runtime.cpp" />
     <ClCompile Include="jit_compiler.cpp" />
     <ClCompile Include="program_image.cpp" />
@@ -302,6 +303,7 @@
     <ClCompile Include="aot_library_manifest.cpp" />
     <ClCompile Include="actor_charging.cpp" />
     <ClCompile Include="phorm_flags.cpp" />
+    <ClCompile Include="pool_table.cpp" />
     <ClCompile Include="pun_check.cpp" />
     <ClCompile Include="executable_path.cpp" />
     <ClCompile Include="read_file.cpp" />
@@ -613,6 +615,7 @@
     <ClInclude Include="irgen.h" />
     <ClInclude Include="actor_stack_analysis.h" />
     <ClInclude Include="purity_analysis.h" />
+    <ClInclude Include="const_row_builder.h" />
     <ClInclude Include="basic_block.h" />
     <ClInclude Include="ir_core.h" />
     <ClInclude Include="compile_context.h" />
@@ -658,6 +661,7 @@
     <ClInclude Include="actor_charging.h" />
     <ClInclude Include="section_bytes.h" />
     <ClInclude Include="phorm_flags.h" />
+    <ClInclude Include="pool_table.h" />
     <ClInclude Include="pun_check.h" />
     <ClInclude Include="executable_path.h" />
     <ClInclude Include="read_file.h" />

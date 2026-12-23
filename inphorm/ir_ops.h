@@ -1530,6 +1530,18 @@ enum class Op {
     // high dword's), the mask a pool entry of the width in size.
     VXORPS_SIGNS_RC,   // vxorps ymm, ymm, [const]
 
+    // A lane mask as bits, one a lane (VPMOVMSKB_YMM_RR gives one a byte).
+    VMOVMSKPS_YMM_RR,  // vmovmskps r32, ymm ; bit i = dword i's sign
+    VMOVMSKPD_YMM_RR,  // vmovmskpd r32, ymm ; bit i = qword i's sign
+    // The address of one of the compiler's constant tables, a pool entry of its own: imm names it
+    // (PoolTable). Pure: the pool is never written.
+    LEA_TABLE_RC,      // lea r64, [const]
+    // The lanes a k mask selects, moved to the bottom in order (always masked: the mask slot is
+    // InstrCore::mask). The lanes above them are zeroed; merging would keep rd's own, not rs1's,
+    // and the compiler builds none (InstrAccess::isMergeMasked answers false).
+    VPCOMPRESSD_RR,    // vpcompressd zd{k}{z}, zs1
+    VPCOMPRESSQ_RR,    // vpcompressq zd{k}{z}, zs1
+
     // =========================================================================
     // Sentinel
     // =========================================================================

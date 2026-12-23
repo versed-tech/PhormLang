@@ -81,6 +81,11 @@ void setMemIndexReg(InstrCore& in, VReg reg);
 // accessing anything.
 bool accessesMemory(Op op);
 
+// Is the memory operand a floating-point constant, its bits in `imm` and its place the constant
+// pool (VMOVSD_RC, VADDSD_RC)? The pool is never written, so the value is as fixed as an
+// immediate: such an op reads nothing a program can change.
+bool readsConstantPool(Op op);
+
 // Reads memory : base in rs1 AND impure. Covers MOV_RM, MOVX_RM,
 // MOVSD/MOVSS_RM, the packed/AVX `*_RM` loads, gathers, broadcasts.
 // Excludes LEA_R (also rs1-base, but pure address arithmetic -- no

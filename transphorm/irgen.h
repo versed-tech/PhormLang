@@ -44,6 +44,7 @@ class CallableRegistry;
 class DiagnosticEngine;   // diagnostic.h -- by reference
 class Interpreter;
 struct ProgramImage;
+struct ConstRowBuilder;    // const_row_builder.h
 struct EnvironmentLayout;
 enum class SpecSite;   // module_loader.h
 
@@ -446,11 +447,6 @@ public:
     // store instead would race the unit's own backend, still to come or mid-flight.
     ISymbol comptimeUnit_;
     std::unordered_map<const CallableInfo*, const Node*> comptimePrefixDecls_;
-    // The modules whose function bodies the comptime sandbox pulled in to run (another unit's,
-    // materializeImportedFunction): the unit's comptime output depends on their code, not only on
-    // their interfaces, so the unit's pmod records their source hashes (comptimeRanModules).
-    std::unordered_set<ISymbol> comptimeRanModules_;
-    const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
     // Whether `fn`, built by this IRGen, goes to the spec store: not when this is the comptime sandbox
     // and `fn` is its unit's own (see the definition).
     bool publishesBuilt(const Function* fn) const;
@@ -2079,6 +2075,11 @@ public:
     // Returns what the evaluation reaches: the wrappers, the init / fini functions and their closure.
     std::unordered_set<Function*> demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
                                                           Function* freezeDropWrapper);
+    // `info`'s body for a compile-time run: linked already, served from the spec store, or
+    // generated from its declaration. Null when none of these has it (an import, which
+    // materializeImportedFunction serves; not a function).
+    Function* demandBody(const CallableInfo* info);
+    void recordComptimeRan(Function* root);
     void dumpRunWrapperIr(const Function* wrapper);
     struct RunFreezeCapture {
         bool ran = false;
@@ -2296,9 +2297,25 @@ public:
     // callee cannot write it, so no stack temporary and no store per element. Anything else is
     // the constructor's argument, as a call passes it (genParamArgument). `*argType` is the
     // type the result has: the parameter's, or `initType` for the rodata form.
+    // A literal of constant rows (constRowsImage) is data the same way. `*fromData` says which.
     // --flag trace-convert-source prints each verdict and what refused the data.
     VReg genConvertSource(const Node& init, TypeInfo::ConstPointer initType, const CallableInfo* ctor,
-                          TypeInfo::ConstPointer* argType);
+                          TypeInfo::ConstPointer* argType, bool* fromData);
+    // A buffer literal whose elements are plain-data structs, each a call on constants of a
+    // constructor or any function returning the struct (`[Rect(1, 2), Rect(3, 4)]`), as the
+    // bytes of its T<N>. Each such function, `ctor` below, is compiled once and run at compile
+    // time per row, so the rows themselves are never code: a table's compile time is its parse
+    // and check, not a function as long as the table. Only one that can do nothing but fill its
+    // result (whyNotConfined), so running it now or at startup cannot be told apart. When
+    // false, `*why` names what refused it.
+    bool constRowsImage(const Node& literal, std::vector<char>* image, std::string* why);
+    // One value of a row at `out`, `type->size` bytes: a constant scalar or enum tag, or a
+    // call on such values.
+    bool constRowValue(const Node& value, TypeInfo::ConstPointer type, uint8_t* out, std::string* why);
+    bool constRowScalar(const Node& value, TypeInfo::ConstPointer type, uint8_t* out);
+    // `ctor` compiled for constRowValue, once per constructor.
+    ConstRowBuilder& constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPointer type);
+    std::unordered_map<const CallableInfo*, std::unique_ptr<ConstRowBuilder>> constRowBuilders_;
     // `x += 1.0` (or `-=`) in place, at `type`'s width (float or double): the step a float
     // ++/-- takes, prefix or suffix.
     void emitFpStepOne(VReg x, TypeInfo::ConstPointer type, bool increment);

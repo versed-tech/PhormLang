@@ -771,6 +771,25 @@ TEST_CASE("purity: a store to a local does not make a body NEITHER", "[purity]")
     CHECK(localBodyPurity(*cfg->function, nullptr) != CallableInfo::Purity::NEITHER);
 }
 
+// `x * 0.3` multiplies by an operand in the constant pool, which nothing writes: the body
+// depends on its argument alone.
+TEST_CASE("purity: a constant-pool operand is not a memory read", "[purity]") {
+    Runtime rt;
+    IR* ir = generateTestIR(rt, R"(
+        #noinline function f(double x) -> double { return x * 0.3; }
+        function main() -> int { return f(1.0) > 0.0 ? 0 : 1; }
+    )");
+    runTestPipeline(rt, ir);
+    Function* f = findFunctionByName(ir, "f");
+    REQUIRE(f);
+    size_t pooled = 0;
+    for (const auto& blk : f->blocks)
+        for (const auto& in : blk->instructions)
+            if (readsConstantPool(in.op) && accessesMemory(in.op)) ++pooled;
+    if (g_testOptLevel != OptLevel::O0) REQUIRE(pooled >= 1);   // the arithmetic form
+    CHECK(localBodyPurity(*f, nullptr) == CallableInfo::Purity::CONSTANT);
+}
+
 // ASM_BLOCK is a static op: without its own case the per-op path would take an `#asm`
 // load for register arithmetic and report the body CONST.
 TEST_CASE("purity: an #asm block that reads memory makes a body NEITHER", "[purity][asm]") {

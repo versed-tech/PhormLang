@@ -984,8 +984,14 @@ struct InstrAccess {
     // boundary (no register keeps a ymm upper half across one) or a VZEROUPPER, which
     // zeroes them while leaving every low 128 bits -- and so every scalar and 16-byte
     // value -- intact; so does a MEM_COPY or MEM_ZERO of a size its ymm tier lowers, which
-    // ends in one. A 32-byte value live across one must be kept in memory.
-    static bool clobbersYmmUpperHalves(const Instruction& instr);
+    // ends in one, and an #asm block of `fn` holding one, whatever its pins name. A 32-byte
+    // value live across one must be kept in memory.
+    static bool clobbersYmmUpperHalves(const Function* fn, const Instruction& instr);
+
+    // What an #asm block leaves of the ymm upper halves: its last instruction that writes
+    // a register wider than an xmm dirties them, a VZEROUPPER after that cleans them.
+    enum class UpperHalves : uint8_t { Untouched, Dirtied, Cleaned };
+    static UpperHalves asmUpperHalves(const AsmBlockPayload& pl);
 
     // Do this instruction's implicit defs include every caller-saved vector register --
     // an ABI call's clobber set, which no vector value survives?

@@ -101,6 +101,12 @@ LaneFold emitLaneFold(VReg v, uint8_t width, bool isInt, bool fourByteLanes, VRe
 // forms are VPANDD / VPANDQ). What keeps a loop, a nest or an SLP tree at 256 bits.
 bool hasZmmForm(Op packed);
 
+// Whether `op` computes each lane from that lane of its operands alone and takes its width from
+// `size`: its low half at half the size is what the whole would leave there, so a body of such ops
+// runs at a narrower width as it is. No shuffle, no conversion that changes the lane size, no
+// immediate that names lanes; false for an op not listed.
+bool packedRunsAtHalfWidth(Op op);
+
 // A packed bitwise op (and / or / xor): the same bits whatever the lanes hold, so it widens
 // in an f64 or an f32 loop alike -- the scalar forms serve both widths (a float's sign mask
 // is 32 bits, broadcast at the loop's element width).

@@ -580,3 +580,30 @@ TEST_CASE("CSE: a global's address is materialized again after a call, not held 
     REQUIRE(result.has_value());
     REQUIRE(result.value() == 0);
 }
+
+// array.push's shape: `len + 1` for the call that grows the array and again for the new
+// length. The two are one expression with no copies to look through.
+TEST_CASE("CSE: a cheap value is recomputed after a call, not held across it", "[cfg][cse]") {
+    if (g_testOptLevel != OptLevel::O2) return;
+    const std::string src = R"(
+        #noinline function touch(i64* p, i64 n) -> void { *p = *p + n; }
+        #noinline function use(i64* p, i64 k) -> i64 {
+            touch(p, k + 12345);
+            *p = *p + k;
+            return k + 12345;
+        }
+        function main() -> int {
+            i64 total = 0;
+            const i64 r = use(&total, 2);
+            return r == 12347 && total == 12349 ? 0 : 1;
+        }
+    )";
+    const std::string body = functionAsm(codeDumpOf(src, "asm"), "use@");
+    INFO(body);
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "12345") == 2);
+    Runtime rt;
+    auto result = rt.run(src.c_str(), g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 0);
+}

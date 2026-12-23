@@ -45,7 +45,7 @@
 //   do it pre-spill on strict-SSA IR with exact def-use; extend those instead.
 //
 //   Pass 5  Drop redundant zero-extend MOVX_RR rd,rd  (med-high risk)
-//          Per-block forward flow tracking upper-32-zero per physreg.
+//          Forward flow over the function tracking upper-32-zero per physreg.
 //          Cross-class XMM/GPR index aliasing hazard, handled.
 //          Drops the `mov eRd, eRd` idiom emitInstrCallReturnExtension
 //          emits after every u32 return when the producer already
@@ -101,12 +101,17 @@
 #include <transphorm/cfg/transforms/erase_nops.h>
 #include <transphorm/cfg/verify.h>           // phorm_verify::enabled / record (false-dead check)
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+Flag kPeepholeUpperBitsAcross{"peephole-upper-bits-across", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                                     "peephole: a self zero- or sign-extension is dropped on what every predecessor of its block left in the register, not only on what its own block did"};
 
 
 std::vector<DependencyRunner> PeepholeOptimizer::dependencies() {
@@ -317,12 +322,21 @@ struct PeepholeRun {
     std::vector<PhysRegSet> gprLiveOut;
 };
 
+// What a block knows of each GPR's upper 32 bits: `zero`, they are zero; `sign`, the register
+// is the sign extension of its own low 32.
+struct UpperBits {
+    std::array<bool, x64::NUM_GPRS> zero{};
+    std::array<bool, x64::NUM_GPRS> sign{};
+    bool operator==(const UpperBits&) const = default;
+};
+
 static std::vector<PhysRegSet> xmmLiveOuts(CFG& cfg);
 static void cmpTestPass(PeepholeRun& pr, CFGBlock* block);
 static void copyIntoAluPass(PeepholeRun& pr, CFGBlock* block);
 static void blsrPass(PeepholeRun& pr, CFGBlock* block);
 static void frameAbsorbPass(PeepholeRun& pr, CFGBlock* block);
-static void selfExtendPass(PeepholeRun& pr, CFGBlock* block);
+static std::vector<UpperBits> upperBitsAtEntry(CFG& cfg);
+static void selfExtendPass(PeepholeRun& pr, CFGBlock* block, UpperBits known);
 static void gprCopyPropPass(PeepholeRun& pr, CFGBlock* block);
 static void xmmCopyPropPass(PeepholeRun& pr, CFGBlock* block);
 static void argCoalescePass(PeepholeRun& pr);
@@ -340,6 +354,7 @@ bool PeepholeOptimizer::run(CFG& cfg, AnalysisManager& /*am*/) {
     }
     r.xmmLiveOut = xmmLiveOuts(cfg);
     r.gprLiveOut = gprLiveOuts(cfg);
+    const std::vector<UpperBits> upperBits = upperBitsAtEntry(cfg);
 
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
@@ -347,7 +362,7 @@ bool PeepholeOptimizer::run(CFG& cfg, AnalysisManager& /*am*/) {
         copyIntoAluPass(r, block.get());
         blsrPass(r, block.get());
         frameAbsorbPass(r, block.get());
-        selfExtendPass(r, block.get());
+        selfExtendPass(r, block.get(), upperBits[block->id]);
         gprCopyPropPass(r, block.get());
         xmmCopyPropPass(r, block.get());
         // Remove NOPs created by any optimization
@@ -823,8 +838,8 @@ static void frameAbsorbPass(PeepholeRun& pr, CFGBlock* block) {
         }
 }
 
-        // Pass 5: Drop redundant 32-bit zero-extend self-ops via a per-
-        // block upper-32-zero flow analysis.
+        // Pass 5: Drop redundant 32-bit zero-extend self-ops via a forward
+        // upper-32-zero flow analysis over the whole function.
         //
         // x86-64 guarantees that any instruction with a 32-bit register
         // destination zero-extends the result into the full 64-bit reg.
@@ -833,31 +848,23 @@ static void frameAbsorbPass(PeepholeRun& pr, CFGBlock* block) {
         // to enforce u32-narrowing, but in practice the producer often
         // already zero-extended rd, making the explicit narrow a no-op.
         //
-        // We track a `upperZero[reg]` bit per physical GPR (0..15),
-        // forward through the block:
-        //   - 32-bit-destination ALU/MOV op writing rd    → upperZero[rd] = true
-        //   - MOV_RM size ∈ {1,2,4} + !FLAG_SIGNED         → upperZero[rd] = true
-        //     (zero-extending sized load: movzx / 32-bit mov)
-        //   - MOVZX_RR_B/W/D                                → upperZero[rd] = true
-        //   - 64-bit MOV_RR/COPY rd, rs1                    → upperZero[rd] = upperZero[rs1]
-        //   - CALL / CALL_INDIRECT                          → clear all caller-saved
-        //   - sign-extending ops (MOV_RM signed, MOVSXD…)   → upperZero[rd] = false
-        //   - any other op writing rd                       → upperZero[rd] = false
+        // stepUpperBits is the rule per instruction and upperBitsAtEntry the
+        // meet over a block's predecessors: a u32 masked on one arm of a branch
+        // and left alone on the other (a DFA step stripping its match bit) is
+        // zero-extended on both, so the widen after the join is a no-op.
         //
-        // At each `MOVX_RR rd, rd` (size=4, !FLAG_SIGNED), drop if `upperZero[rd]` is already
-        // true. Beyond the immediately preceding op, the flow form catches
-        // the `rol r8d, cl; mov rcx, r8; mov ecx, ecx` pattern in SHA-1's
+        // At each `MOVX_RR rd, rd` (size=4, !FLAG_SIGNED), drop if rd's upper
+        // half is already zero. Beyond the immediately preceding op, the flow form
+        // catches the `rol r8d, cl; mov rcx, r8; mov ecx, ecx` pattern in SHA-1's
         // round body where the upper-zero status flows through a 64-bit
         // MOV_RR.
         // Pass 5b: parallel tracker for sign-extension canonicality. A
-        // `MOVX_RR rd, rd` size=4 +FLAG_SIGNED (movsxd eRd→rd) makes rd the
+        // `MOVX_RR rd, rd` size=4 +FLAG_SIGNED (movsxd eRd->rd) makes rd the
         // sign-extension of its own low 32 bits; a SECOND identical self
         // sign-extend is then a no-op (the low 32 are unchanged). At a signed-
         // narrow return emitCallReturnExtension fires from BOTH the value-
         // producing path AND genFrameExit, emitting the pair back-to-back
-        // (`movsxd rax,eax; movsxd rax,eax`); the second is droppable. Mirrors
-        // upperZero: set on a kept self sign-extend, inherited through 64-bit
-        // MOV_RR/COPY, cleared on any other write / clobber.
+        // (`movsxd rax,eax; movsxd rax,eax`); the second is droppable.
 
         // Per-register state propagation (Pass 5 upper-zero, Pass 6 equiv
         // and dead-MOV) all need to invalidate registers the JIT emitter
@@ -961,15 +968,115 @@ static bool deadSelfExtend(const InstrVec& instrs, size_t i) {
             return false;  // reached block end : rd may be live-out (wide)
 }
 
-// Passes 5 and 5b (above): the redundant self zero- and sign-extensions dropped.
-static void selfExtendPass(PeepholeRun& pr, CFGBlock* block) {
+// `state` past `in`.
+static void stepUpperBits(const Instruction& in, const Function& fn, UpperBits& state) {
+    if (in.op == OpRegistry::NOP) return;
+    auto unknown = [&](VReg r) {
+        if (!x64::isPhysicalIndex(r)) return;
+        state.zero[hwIndex(r)] = false;
+        state.sign[hwIndex(r)] = false;
+    };
+    // The implicit clobbers (a call's caller-saved, a shift's rcx, a divide's rdx), and an
+    // #asm block's outputs and clobbers, which hold arbitrary bits.
+    (inphorm::implicitDefs(in.core()) | InstrAccess::asmWrittenRegs(in, fn))
+        .onlyFile(RegCls::Gpr).forEach(unknown);
+    // A register written beside rd: an xchg's or an xadd's source.
+    const opshape::OperandShape shape = opshape::operandShape(in.op);
+    const std::pair<const opshape::Slot&, VReg> beside[] = {
+        {shape.rs1, in.rs1}, {shape.rs2, in.rs2}, {shape.rs3, in.rs3}};
+    for (const auto& [slot, reg] : beside)
+        if (slot.isDef() && slot.cls != opshape::Cls::Xmm) unknown(reg);
+
+    // getGprDef: an XMM or mask def shares a GPR's index and leaves its upper bits alone.
+    const VReg def = InstrAccess::getGprDef(in);
+    if (def == NO_REG || !x64::isPhysicalIndex(def)) return;
+    if (isCallSite(in.op)) { unknown(def); return; }
+
+    bool zero = false;
+    bool sign = false;
+    const bool isSigned = in.hasFlag(FLAG_SIGNED);
+    if (in.op == Op::MOVX_RR) {
+        zero = !isSigned;
+        sign = isSigned && in.extendSourceBytes() == 4;
+    } else if (in.op == Op::MOVX_RM) {
+        zero = !isSigned;
+        sign = isSigned && in.operandBytes() == 4;
+    } else if (in.op == Op::MOV_RM) {
+        // Below a dword a plain load is an #asm partial-register write.
+        zero = in.operandBytes() == 4;
+    } else if (in.op == Op::MOV_RI && (in.size == 0 || in.size >= 4)) {
+        const int64_t v = in.size == 4 ? static_cast<int64_t>(static_cast<uint32_t>(in.imm)) : in.imm;
+        zero = v == static_cast<int64_t>(static_cast<uint32_t>(v));
+        sign = v == static_cast<int64_t>(static_cast<int32_t>(v));
+    } else if (in.op == Op::AND_RI && (in.size == 0 || in.size >= 4) && in.imm >= 0 && in.imm <= INT32_MAX) {
+        zero = sign = true;   // at most the mask, a non-negative int
+    } else if (in.size == 4 && (isGprIntAluOp(in.op) || in.op == Op::MOV_RR || in.op == Op::LEA_R)) {
+        zero = true;
+    } else if (in.size == 0 || in.size == 8) {
+        // A whole-register copy hands on what its source has.
+        if (const VReg s = InstrAccess::copySource(in); x64::isPhysicalIndex(s)) {
+            zero = state.zero[hwIndex(s)];
+            sign = state.sign[hwIndex(s)];
+        }
+    }
+    state.zero[hwIndex(def)] = zero;
+    state.sign[hwIndex(def)] = sign;
+}
+
+// Each block's UpperBits on entry, by block id: what every predecessor's exit agrees on. The
+// function's entry knows nothing (an ABI leaves a narrow argument's upper bits undefined). The
+// greatest fixpoint, so a loop keeps what its back edge preserves: a block not reached yet
+// does not vote.
+static std::vector<UpperBits> upperBitsAtEntry(CFG& cfg) {
+    const size_t nb = cfg.blocks.size();
+    std::vector<UpperBits> entry(nb), exit(nb);
+    const auto droppable = [](const Instruction& in) {
+        return in.op == Op::MOVX_RR && in.rd == in.rs1 && in.size == 4;
+    };
+    const bool any = std::any_of(cfg.blocks.begin(), cfg.blocks.end(), [&](const auto& b) {
+        return b->reachable && b->irBlock &&
+               std::any_of(b->irBlock->instructions.begin(), b->irBlock->instructions.end(), droppable);
+    });
+    if (!any || !kPeepholeUpperBitsAcross) return entry;
+    std::vector<char> solved(nb, 0);
+    const std::vector<CFGBlock*> order = cfg.reversePostOrder();
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const CFGBlock* b : order) {
+            if (!b->reachable || !b->irBlock) continue;
+            UpperBits in;
+            if (b != cfg.entry) {
+                bool voted = false;
+                for (const CFGBlock* p : b->predecessors) {
+                    if (!p->reachable || !solved[p->id]) continue;
+                    const UpperBits& out = exit[p->id];
+                    if (!voted) in = out;
+                    voted = true;
+                    for (size_t r = 0; r < x64::NUM_GPRS; ++r) {
+                        in.zero[r] = in.zero[r] && out.zero[r];
+                        in.sign[r] = in.sign[r] && out.sign[r];
+                    }
+                }
+            }
+            entry[b->id] = in;
+            for (const Instruction& instr : b->irBlock->instructions)
+                stepUpperBits(instr, *cfg.function, in);
+            if (solved[b->id] && in == exit[b->id]) continue;
+            exit[b->id] = in;
+            solved[b->id] = 1;
+            changed = true;
+        }
+    }
+    return entry;
+}
+
+// Passes 5 and 5b (above): the redundant self zero- and sign-extensions dropped. `known` is
+// the block's entry state (upperBitsAtEntry).
+static void selfExtendPass(PeepholeRun& pr, CFGBlock* block, UpperBits known) {
         auto& [cfg, modified, cmpToTest, redundantCmp, andTestFolded, calleeSavedAbsorbed,
                shadowAbsorbed, anyNops, xmmLiveOut, gprLiveOut] = pr;
         auto& instrs = block->irBlock->instructions;
-        std::array<bool, x64::NUM_GPRS> upperZero;
-        upperZero.fill(false);
-        std::array<bool, x64::NUM_GPRS> canonicalSign;
-        canonicalSign.fill(false);
         for (size_t i = 0; i < instrs.size(); ++i) {
             Instruction& self = instrs[i];
             if (self.op == OpRegistry::NOP) continue;
@@ -985,14 +1092,14 @@ static void selfExtendPass(PeepholeRun& pr, CFGBlock* block) {
                 x64::isPhysicalIndex(self.rd) &&
                 !self.hasFlag(FLAG_SIGNED) &&
                 self.size == 4 &&
-                upperZero[hwIndex(self.rd)]) {
+                known.zero[hwIndex(self.rd)]) {
                 CFG_DEBUG_PRINT("Peephole",
                     "Drop redundant MOVX_RR (zx) r%u (upper 32 known zero)\n",
                     (unsigned)hwIndex(self.rd));
                 self = Instr::nop();
                 anyNops = true;
                 modified = true;
-                continue;  // upperZero[rd] stays true (no-op preserves state)
+                continue;  // known.zero[rd] stays true (no-op preserves state)
             }
 
             // Drop a redundant SELF sign-extend (`MOVX_RR rd, rd` size=4
@@ -1003,14 +1110,14 @@ static void selfExtendPass(PeepholeRun& pr, CFGBlock* block) {
                 x64::isPhysicalIndex(self.rd) &&
                 self.hasFlag(FLAG_SIGNED) &&
                 self.size == 4 &&
-                canonicalSign[hwIndex(self.rd)]) {
+                known.sign[hwIndex(self.rd)]) {
                 CFG_DEBUG_PRINT("Peephole",
                     "Drop redundant MOVX_RR (sx) r%u (already sign-canonical)\n",
                     (unsigned)hwIndex(self.rd));
                 self = Instr::nop();
                 anyNops = true;
                 modified = true;
-                continue;  // canonicalSign[rd] stays true (no-op preserves state)
+                continue;  // known.sign[rd] stays true (no-op preserves state)
             }
 
             // Drop a DEAD self-extension (`MOVX_RR rd, rd`, any sign) whose
@@ -1040,109 +1147,7 @@ static void selfExtendPass(PeepholeRun& pr, CFGBlock* block) {
                 continue;  // rd value unchanged (low bits); leave tracker state
             }
 
-            // Apply implicit clobbers — caller-saved on CALL/DROP/CORO_YIELD,
-            // RCX on shifts whose count isn't already in RCX, RDX on
-            // IDIV/UDIV. Without this, upperZero[r] would falsely persist
-            // across instructions that the JIT silently overwrites r with.
-            //
-            // And an ASM_BLOCK writes its out()/clobber() GPRs with arbitrary bits
-            // that implicitDefs / getDef never surface (asmWrittenRegs's
-            // rationale). Its output may have non-zero upper 32 / a non-
-            // canonical sign, so clear both trackers for every written GPR --
-            // otherwise a stale upperZero[r]/canonicalSign[r] would let the
-            // MOVX_RR self-narrow that cleans the asm's result be dropped.
-            (inphorm::implicitDefs(self.core()) | InstrAccess::asmWrittenRegs(self, *cfg.function))
-                .onlyFile(RegCls::Gpr).forEach([&](VReg r) {
-                    upperZero.at(static_cast<size_t>(hwIndex(r))) = false;
-                    canonicalSign.at(static_cast<size_t>(hwIndex(r))) = false;
-                });
-            // CALL/CALL_INDIRECT/DROP/CORO_YIELD: nothing useful to track on
-            // the def either (callResult's contents are unknown). Skip the
-            // def-based zx update entirely.
-            if (isCallSite(self.op)) continue;
-
-            // upperZero tracks GPR upper-bit-zero only. GPR (RAX..R15), XMM and k registers share
-            // the low physreg indices, so an FP def (e.g. `COPY xmm5, xmm3` or `MOVSD_RR`) or a
-            // mask def (`kmovq k5, rcx`) must NOT touch the GPR entry at the same index --
-            // otherwise its inherited `true` (line below) would let a later GPR `MOVX_RR R13`
-            // wrongly drop a needed zero-extension (R13 and xmm5 are both index 5). getGprDef
-            // answers NO_REG for both, leaving the GPR entry untouched: the write didn't alter
-            // that GPR's upper bits. (copy_elim_ssa's parallel-move resolver guards the same
-            // hazard.)
-            VReg def = InstrAccess::getGprDef(self);
-            if (def == NO_REG) continue;
-            if (!x64::isPhysicalIndex(def)) continue;  // virtual reg slips through?
-
-            bool nowZero = false;
-
-            // Inherent-zx ops:
-            //   MOV_RM with size ∈ {1,2,4} and !FLAG_SIGNED → emits
-            //     movzx (or `mov r32, dword[..]` for size=4), all of
-            //     which fully zero-extend rd's upper bits.
-            //   MOVX_RR with !FLAG_SIGNED → register zero-extend (movzx
-            //     for sub-dword sizes, `mov r32, r32` for size=4).
-            // Sign-extending forms set rd to a sign-extended value;
-            // upper bits are NOT zero unless the source's MSB is 0,
-            // which we don't track. So MOVX_RR + FLAG_SIGNED clears
-            // upperZero (handled by the default-false at the top).
-            if (self.op == Op::MOVX_RR && !self.hasFlag(FLAG_SIGNED)) {
-                nowZero = true;
-            }
-            // MOVX_RM without FLAG_SIGNED is movzx -> fully zero-extends rd.
-            if (!nowZero && self.op == Op::MOVX_RM && !self.hasFlag(FLAG_SIGNED)) {
-                nowZero = true;
-            }
-            // Plain MOV_RM size=4 is `mov r32` -> zero-extends the upper half.
-            // (Sub-quad plain MOV_RM is an #asm partial-register write, does
-            // NOT zero-extend ; size=8 is a full load whose upper bits are the
-            // loaded value's, not zero.)
-            if (!nowZero && self.op == Op::MOV_RM && self.operandBytes() == 4) {
-                nowZero = true;
-            }
-
-            // 32-bit-destination ALU/MOV ops auto-zero-extend. MOV_RM is
-            // intentionally NOT in this list — its zx-ness depends on
-            // FLAG_SIGNED (size=4 + FLAG_SIGNED is movsxd, which
-            // sign-extends, not zero-extends), so it's handled by the
-            // explicit inherent-zx switch above.
-            if (!nowZero && self.size == 4 &&
-                (isGprIntAluOp(self.op) || self.op == Op::MOV_RR ||
-                 self.op == Op::MOV_RI || self.op == Op::LEA_R)) {
-                nowZero = true;
-            }
-
-            // Inheritance through 64-bit MOV_RR / COPY: rd inherits rs1's
-            // upper-zero status. (Sized MOV_RR with size==4 is already
-            // handled by the 32-bit auto-zx case above.)
-            if (!nowZero && self.size != 4) {
-                if (VReg s = InstrAccess::copySource(self); x64::isPhysicalIndex(s)) {
-                    nowZero = upperZero[hwIndex(s)];
-                }
-            }
-
-            // Sign-extending ops explicitly destroy upper-zero status.
-            // (Default false from `nowZero` already covers this; listed
-            // for documentation.)
-            //   MOVX_RR with FLAG_SIGNED (any size)
-
-            // Sign-canonical (parallel to nowZero): a kept self sign-extend
-            // makes def sign-canonical; a 64-bit MOV_RR/COPY inherits it (the
-            // full register is copied, so def == sign-extension of its own low
-            // 32 iff the source was); every other write clears it.
-            bool nowSign = false;
-            if (self.op == Op::MOVX_RR && self.hasFlag(FLAG_SIGNED) &&
-                self.extendSourceBytes() == 4) {
-                nowSign = true;   // any movsxd r32→r64 leaves def sign-canonical
-            } else if (self.op == Op::MOVX_RM && self.hasFlag(FLAG_SIGNED) &&
-                       self.operandBytes() == 4) {
-                nowSign = true;   // movsxd r64, dword[mem]
-            } else if (self.size != 4 &&
-                       x64::isPhysicalIndex(InstrAccess::copySource(self))) {
-                nowSign = canonicalSign[hwIndex(self.rs1)];  // 64-bit copy inherits
-            }
-
-            upperZero[hwIndex(def)] = nowZero;
-            canonicalSign[hwIndex(def)] = nowSign;
+            stepUpperBits(self, *cfg.function, known);
         }
 }
 
@@ -1846,6 +1851,17 @@ static void argCoalescePass(PeepholeRun& pr) {
                     CFG_DEBUG_PRINT("Peephole", "coal-rej: prod reads pd r%u (%s)\n",
                                     (unsigned)hwIndex(pd), opToString(prod.op));
                     continue;
+                }
+                // A 4-byte copy zeroes pd's upper half, and Pass 5 may have dropped an
+                // extension on the strength of it: the producer must zero it too.
+                if (mov.size == 4) {
+                    UpperBits left;
+                    stepUpperBits(prod, *cfg.function, left);
+                    if (!left.zero[hwIndex(vs)]) {
+                        CFG_DEBUG_PRINT("Peephole", "coal-rej: the 4-byte copy zeroes r%u, %s does not\n",
+                                        (unsigned)hwIndex(pd), opToString(prod.op));
+                        continue;
+                    }
                 }
                 if (usesReg(prod, vs)) {               // read-modify of vs (not a pure def)
                     CFG_DEBUG_PRINT("Peephole", "coal-rej: prod reads vs r%u\n", (unsigned)hwIndex(vs));
