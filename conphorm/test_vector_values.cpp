@@ -773,6 +773,84 @@ TEST_CASE("Vector values: a memmem scan tests eight windows with one branch (v4)
     if (runsAtLevel(4)) memmemScanAt(4);
 }
 
+void clampedScanAt(int level) {
+    // A scan loop ScanLoopSplit declines: the last window moves back to end with the text, so
+    // the latch is no single block (regex's literal scan had this shape). Its window still
+    // finds nothing nearly every time, so a hit is the jump and a miss falls through
+    // (scan-hit-rare); with --flag scan-hit-rare=0 the candidates' walk is laid out between the
+    // test and the latch, and every miss jumps over it.
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        import std;
+        #noinline function clamped_scan(const u8* src, size_t n, const u8* needle, size_t m) -> size_t {
+            const size_t last = n - m;
+            const size_t last_step = last - 31;
+            const u8 first = needle[0];
+            const u8 lastb = needle[m - 1];
+            size_t i = 0;
+            while (true) {
+                size_t mask = 0;
+                for 0..32 : k {
+                    const u8 a = src[i + k];   // both read whatever the first is: a window can be a vector
+                    const u8 b = src[i + k + m - 1];
+                    if (a == first && b == lastb) { mask |= size_t(1) << k; }
+                }
+                while (mask != 0) {
+                    const size_t pos = i + ctz(mask);
+                    bool ok = true;
+                    for 1..m - 1 : j { if (src[pos + j] != needle[j]) { ok = false; break; } }
+                    if (ok) { return pos; }
+                    mask &= mask - 1;
+                }
+                i += 32;
+                if (i > last_step) {
+                    if (i >= last_step + 32) { break; }
+                    i = last_step;
+                }
+            }
+            return n;
+        }
+        function main() -> int {
+            u8[] text;
+            resize(&text, 1000);
+            for 0..1000 : j { text[j] = u8(97 + (j & 3)); }
+            const u8[] needle = [104, 116, 116, 112];
+            text[500] = 104;
+            text[503] = 112;                                  // a decoy: h..p
+            if (clamped_scan(&text[0], 1000, &needle[0], 4) != 1000) { return 1; }
+            for 0..4 : j { text[996 + j] = needle[j]; }       // only the clamped window reaches it
+            return clamped_scan(&text[0], 1000, &needle[0], 4) == 996 ? 0 : 2;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the pass is -O2's
+    const std::string body = functionAsm(dump, "clamped_scan@");
+    REQUIRE(!body.empty());
+    UNSCOPED_INFO(body);
+    size_t windows = 0;
+    for (const ListingBlock& b : listingBlocks(body)) {
+        const size_t at = b.text.find("vpmovmskb");
+        if (at == std::string::npos) continue;
+        ++windows;
+        const std::string test = b.text.substr(at);
+        INFO("the window's test (level " << level << "):\n" << test);
+        CHECK(countOf(test, "  jne ") == 1);
+        CHECK(countOf(test, "  je ") == 0);
+        CHECK(countOf(test, "  jmp ") == 0);
+    }
+    CHECK(windows == 1);
+}
+
+TEST_CASE("Vector values: a scan whose last window is clamped falls through on a miss",
+          "[vector][codegen][jit]") {
+    if (runsAtLevel(3)) clampedScanAt(3);
+}
+
+TEST_CASE("Vector values: a scan whose last window is clamped falls through on a miss (v4)",
+          "[vector][codegen][jit][evex]") {
+    if (runsAtLevel(4)) clampedScanAt(4);
+}
+
 // The `main` the pair-scan tests share: 64 bytes of (j * 7) & 3, `subject(p, 5, f, l)` against
 // `reference` (an expression in p, f and l) for every pair of bytes f, l in 0..4, and the
 // subject finding something for (0, 0), so a scan that finds nothing cannot pass.

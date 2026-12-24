@@ -25,6 +25,9 @@
 
 static const char* const kTag = "ScanLoopSplit";
 
+static Flag kScanHitRare{"scan-hit-rare", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "in a scan loop the split leaves whole, mark the edge a non-zero vector compare mask takes as rarely taken"};
+
 // nullptr when `b` calls nothing and has no effect but its jumps and compares, else why.
 static const char* scanBlockImpurity(const CFGBlock* b) {
     for (const Instruction& in : b->irBlock->instructions) {
@@ -297,22 +300,53 @@ static void applySplit(CFG& cfg, const ScanSplitPlan& p, VRegMinter& minter) {
     }
 }
 
+// A scan loop the split leaves whole (its latch clamps the last window, say) still finds
+// nothing in nearly every window. The heuristics rate its `m != 0` edge likely, for it enters
+// the loop that walks the candidates, and that puts the walk on the scan's fall-through path.
+// Only a vector compare's mask counts: a guard before a counted loop has the same shape and
+// nearly always passes. Returns whether it marked the test.
+static bool markHitRare(LoopInfo* L, const DefInstrMap& defIns) {
+    CFGBlock* T = nullptr;
+    std::vector<CFGBlock*> path;
+    if (scanPathOf(L, T, path)) return false;
+    EqualityBranch eb;
+    if (!findEqualityBranch(T, eb) || eb.rhsReg != NO_REG || eb.rhsConst != 0) return false;
+    // An edge out of the loop is rated cold already, and a zero mask that leaves is no scan.
+    if (!L->contains(eb.equalTarget) || !L->contains(eb.notEqualTarget)) return false;
+    const Instruction* mask = defThroughCopies(eb.lhs, defIns, true);
+    if (!mask || mask->op != Op::VPMOVMSKB_YMM_RR) return false;
+    for (Instruction& in : T->irBlock->instructions) {
+        if (in.op != Op::X86_JE && in.op != Op::X86_JNE) continue;
+        if (in.hasFlag(FLAG_BRANCH_LIKELY) || in.hasFlag(FLAG_BRANCH_UNLIKELY)) return false;
+        in.setFlag(in.op == Op::X86_JE ? FLAG_BRANCH_LIKELY : FLAG_BRANCH_UNLIKELY);
+        return true;
+    }
+    throw std::logic_error(std::string("scan-hit-rare: no equality jump in ") + blockId(T));
+}
+
 size_t splitScanLoops(CFG& cfg, AnalysisManager& am) {
     static const bool on = kScanLoopSplit.asBool();
+    static const bool markOn = kScanHitRare.asBool();
     if (!cfg.function) return 0;
     // Recognition also runs with the flag off under PHORM_CFG_DEBUG, so a decline can be
     // read before the split is ever enabled.
-    if (!on && !cfgDebugActive()) return 0;
+    if (!on && !markOn && !cfgDebugActive()) return 0;
     const char* fname = cfg.function->name.c_str();
     am.getResult<LoopAnalysis>(cfg);
     static const int U = static_cast<int>(kWideScanWindows.asInt());
     const DefInstrMap defIns = buildDefInstrMap(cfg);
     std::optional<MentionIndex> latchMentions;   // planScanSplit's, built at its first question
     std::vector<ScanSplitPlan> plans;
+    size_t marked = 0;
     for (auto& Lp : cfg.loops) {
         ScanSplitPlan p;
         if (const char* why = planScanSplit(cfg, Lp.get(), defIns, U, latchMentions, p)) {
             CFG_DEBUG_PRINT(kTag, "%s: loop %s declined -- %s\n", fname, blockId(Lp->header).c_str(), why);
+            if (markOn && markHitRare(Lp.get(), defIns)) {
+                ++marked;
+                CFG_DEBUG_PRINT(kTag, "%s: loop %s: its window's hit marked rare\n", fname,
+                                blockId(Lp->header).c_str());
+            }
             continue;
         }
         CFG_DEBUG_PRINT(kTag, "%s: loop %s: scan %s..%s%s%s, latch %s, exit %s, %zu candidate return(s)%s\n",
@@ -323,7 +357,10 @@ size_t splitScanLoops(CFG& cfg, AnalysisManager& am) {
                         on ? "" : " -- flag off, not applied");
         plans.push_back(p);
     }
-    if (!on || plans.empty()) return 0;
+    if (!on || plans.empty()) {
+        if (marked) am.invalidate(ChangeKind::Cfg);   // the branch probabilities changed
+        return marked;
+    }
     // A split edits its loop's preheader, header, latch, exit and candidate returns; two
     // plans of one nest can share one of those (an inner loop's preheader inside the outer
     // loop's scan path), and the later plan was read before the earlier edit. Only plans
@@ -350,5 +387,5 @@ size_t splitScanLoops(CFG& cfg, AnalysisManager& am) {
                         fname, blockId(p.header).c_str(), blockId(p.header).c_str());
     }
     am.invalidate(ChangeKind::Cfg);
-    return done;
+    return done + marked;
 }

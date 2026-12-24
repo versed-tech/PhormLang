@@ -29,6 +29,10 @@
 // merges the two (regex's `_batch_region`). The step block is part of the scan cycle; once
 // the candidate path has its own latch it is the scan latch's only predecessor, and the
 // split folds it into the latch, giving the same shape.
+//
+// A scan loop the split declines keeps its shape, but when its test is a vector compare's
+// mask, the `m != 0` edge is marked rarely taken (scan-hit-rare), so block layout keeps the
+// candidate path out of the scan's.
 
 #include <cstddef>
 #include <vector>
@@ -38,6 +42,7 @@ struct CFGBlock;
 struct LoopInfo;
 class AnalysisManager;
 
+// Returns the number of loops split or marked.
 size_t splitScanLoops(CFG& cfg, AnalysisManager& am);
 
 // The scan path of `L`: its header, then single-successor blocks entered only from the
