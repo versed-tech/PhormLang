@@ -30,6 +30,15 @@
 // the candidate path has its own latch it is the scan latch's only predecessor, and the
 // split folds it into the latch, giving the same shape.
 //
+// A scan may end by moving its last window back to end with the text, in place of a scalar
+// tail (scan-clamp-outer):
+//
+//   loop { m = pure(i); while (m) { .. } i += S; if (i > last) { if (i >= last + S) break; i = last; } }
+//
+// Its latch then only merges the stepped position with the set one. The set one goes around a
+// loop of its own first; the scan's latch is then the step and its test, and the split takes
+// it, its exit the clamp.
+//
 // A scan loop the split declines keeps its shape, but when its test is a vector compare's
 // mask, the `m != 0` edge is marked rarely taken (scan-hit-rare), so block layout keeps the
 // candidate path out of the scan's.
@@ -42,7 +51,7 @@ struct CFGBlock;
 struct LoopInfo;
 class AnalysisManager;
 
-// Returns the number of loops split or marked.
+// Returns the number of loops changed or marked.
 size_t splitScanLoops(CFG& cfg, AnalysisManager& am);
 
 // The scan path of `L`: its header, then single-successor blocks entered only from the

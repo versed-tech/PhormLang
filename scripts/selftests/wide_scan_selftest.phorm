@@ -165,6 +165,166 @@ function naive_count(u8* src, size_t n, u8* needle, size_t m) -> size_t {
     return c;
 }
 
+// The window at `i` as a mask: bit k where the byte there is `first`.
+function byte_window(const u8* src, size_t i, u8 first) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k { if (src[i + k] == first) { mask |= size_t(1) << k; } }
+    return mask;
+}
+
+// Bit k where the byte is `first` and the one `m - 1` on is `lastb`.
+function pair_window(const u8* src, size_t i, size_t m, u8 first, u8 lastb) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        const u8 a = src[i + k];
+        const u8 b = src[i + k + m - 1];
+        if (a == first && b == lastb) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// The scan ending on what is LEFT, `n - i >= 32` (regex's `_cac_next_anchor`): the latch
+// compares a difference, not a position, and the wide scan declines it.
+// One byte is tested, so a candidate may not fit.
+#noinline function find_left(u8* src, size_t n, u8* needle, size_t m, size_t from) -> size_t {
+    const u8 first = needle[0];
+    size_t i = from;
+    while (n - i >= 32) {
+        size_t mask = byte_window(src, i, first);
+        while (mask != 0) {
+            const size_t pos = i + ctz(mask);
+            if (pos + m <= n && verify(src, pos, needle, m)) { return pos; }
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    for i..n : pos { if (src[pos] == first && pos + m <= n && verify(src, pos, needle, m)) { return pos; } }
+    return n;
+}
+
+// The same, the candidate path storing each hit.
+#noinline function collect_left(u8* src, size_t n, u8* needle, size_t m, size_t* out) -> size_t {
+    const u8 first = needle[0];
+    size_t got = 0;
+    size_t i = 0;
+    while (n - i >= 32) {
+        size_t mask = byte_window(src, i, first);
+        while (mask != 0) {
+            const size_t pos = i + ctz(mask);
+            if (pos + m <= n && verify(src, pos, needle, m)) {
+                out[got] = pos;
+                ++got;
+            }
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    for i..n : pos {
+        if (src[pos] == first && pos + m <= n && verify(src, pos, needle, m)) {
+            out[got] = pos;
+            ++got;
+        }
+    }
+    return got;
+}
+
+// The last window moved back to end with the text, in place of a scalar tail: the scan's
+// position is stepped by 32 or set, and the two meet ahead of the header. n - m >= 31.
+#noinline function find_clamped(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    const size_t last_step = n - m - 31;
+    const u8 first = needle[0];
+    const u8 lastb = needle[m - 1];
+    size_t i = 0;
+    while (true) {
+        size_t mask = pair_window(src, i, m, first, lastb);
+        while (mask != 0) {
+            const size_t pos = i + ctz(mask);
+            if (verify(src, pos, needle, m)) { return pos; }
+            mask &= mask - 1;
+        }
+        i += 32;
+        if (i > last_step) {
+            if (i >= last_step + 32) { break; }
+            i = last_step;
+        }
+    }
+    return n;
+}
+
+// The same, counting: `done`, set where the position is, keeps the last window from counting
+// again what the window before it did.
+#noinline function count_clamped(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    const size_t last_step = n - m - 31;
+    const u8 first = needle[0];
+    const u8 lastb = needle[m - 1];
+    size_t hits = 0;
+    size_t done = 0;
+    size_t i = 0;
+    while (true) {
+        size_t mask = pair_window(src, i, m, first, lastb);
+        while (mask != 0) {
+            const size_t pos = i + ctz(mask);
+            if (pos >= done && verify(src, pos, needle, m)) { ++hits; }
+            mask &= mask - 1;
+        }
+        i += 32;
+        if (i > last_step) {
+            if (i >= last_step + 32) { break; }
+            done = i;
+            i = last_step;
+        }
+    }
+    return hits;
+}
+
+// How many of the searches above disagree with the naive ones on this text.
+function shapes_wrong(u8* src, size_t n, u8* needle, size_t m, size_t* out, size_t* expected) -> int {
+    int bad = 0;
+    const size_t at = naive_find(src, n, needle, m);
+    const size_t hits = naive_count(src, n, needle, m);
+    if (find(src, n, needle, m) != at) { ++bad; }
+    if (count(src, n, needle, m) != hits) { ++bad; }
+    if (find_left(src, n, needle, m, 0) != at) { ++bad; }
+    if (at < n && find_left(src, n, needle, m, at) != at) { ++bad; }
+    if (collect_left(src, n, needle, m, out) != hits) { ++bad; }
+    if (hits > 0 && out[0] != at) { ++bad; }
+    if (n >= m + 31) {
+        if (find_clamped(src, n, needle, m) != at) { ++bad; }
+        if (count_clamped(src, n, needle, m) != hits) { ++bad; }
+    }
+    return bad + collect_differs(src, n, needle, m, out, expected, 4096);
+}
+
+// Lengths that end in every part of a 256-byte group and past two of them, after a clean lead:
+// none, one long enough that the plain loop has handed off to the wide one (it runs 32 windows
+// first, and each candidate starts it over), and one past a page. Decoys and one needle or none
+// follow the lead, then hits in every window.
+#noinline function sweep_shapes(u8* src, u8* needle, size_t* out, size_t* expected) -> int {
+    int bad = 0;
+    const size_t[] lens = [1, 2, 4, 9];
+    const size_t[] leads = [0, 1100, 5000];
+    for lens : m {
+        put_needle(needle, m);
+        for leads : lead {
+            for (size_t tail = 0; tail < 700; tail += 7) {
+                const size_t n = lead + tail;
+                for 0..n : j { src[j] = u8(97 + ((j * 7) & 3)); }
+                for (size_t d = lead + 3; m >= 3 && d + m <= n; d += 41) { src[d] = 120; src[d + m - 1] = 120; }
+                const size_t at = lead + (tail * 5) % (tail + 1);
+                if (tail % 3 != 0 && at + m <= n) { put_needle(src +@ at, m); }
+                bad += shapes_wrong(src, n, needle, m, out, expected);
+                if (n >= m) { put_needle(src +@ (n - m), m); }      // the last place it fits
+                bad += shapes_wrong(src, n, needle, m, out, expected);
+            }
+            const size_t end = lead + 2048;
+            for 0..end : j { src[j] = 97; }
+            for (size_t h = lead + 5; h + m <= end; h += 29) { put_needle(src +@ h, m); }
+            bad += shapes_wrong(src, end, needle, m, out, expected);
+        }
+    }
+    return bad;
+}
+
 // The needle is "xyz..." of length m, closed by its first byte; the background is
 // 'a'..'d', so the needle never occurs by chance.
 function put_needle(u8* p, size_t m) -> void {
@@ -196,7 +356,7 @@ function put_needle(u8* p, size_t m) -> void {
 
 function main() -> int {
     int fails = 0;
-    size_t cap = 3000;
+    size_t cap = 8000;
     u8* src = alloc(cap);
     u8* needle = alloc(16);
     size_t* hitsA = alloc(4096 * 8);
@@ -246,6 +406,7 @@ function main() -> int {
     }
     fails += eq_z("collect, dense hits", collect_differs(src, 2500, needle, 3, hitsA, hitsB, 4096), 0);
     fails += eq_z("collect, dense hits, capped", collect_differs(src, 2500, needle, 3, hitsA, hitsB, 37), 0);
+    fails += eq_z("the length sweep disagrees with the naive searches", sweep_shapes(src, needle, hitsA, hitsB), 0);
     free(hitsA);
     free(hitsB);
     // A lone hit in the scalar tail: last = 1000, and the last whole window starts at 960.
