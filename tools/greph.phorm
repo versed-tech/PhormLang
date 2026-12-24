@@ -565,10 +565,13 @@ function wants_one(const Options* o) -> bool {
     return o.show == Show::FilesWith || o.show == Show::FilesWithout || o.show == Show::Quiet;
 }
 
+function prints_lines(const Options* o) -> bool { return o.show == Show::Lines || o.show == Show::OnlyMatching; }
+
 function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool walked, Part* p) -> void {
     char* at = d +@ p.from;
     const size_t n = p.to - p.from;
-    p.binary = !o.text && memchr(at, n, 0) < n;
+    // A file named is searched whatever it holds: a NUL only keeps its lines from being printed.
+    p.binary = !o.text && (walked || prints_lines(o)) && memchr(at, n, 0) < n;
     if (p.binary && walked) { return; }
     const bool by_line = o.by_line || (o.has_dollar && memchr(at, n, '\r') < n);
     const bool holding = tries_lines(s, at, n);
@@ -656,7 +659,7 @@ function gather(const Options* o, Part[]&& parts, bool walked, bool streamed) ->
 }
 
 function shows_numbers(const Options* o) -> bool {
-    return o.line_numbers && (o.show == Show::Lines || o.show == Show::OnlyMatching);
+    return o.line_numbers && prints_lines(o);
 }
 
 // The lines to print of a buffer. A binary one the walk found holds none.
@@ -718,7 +721,7 @@ function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool wal
     p.from = first;
     p.to = stop < n ? stop + 1 : n;
     search_part(o, s, d, shows_numbers(o), walked, p);
-    if (o.show != Show::Lines && o.show != Show::OnlyMatching) { return; }
+    if (!prints_lines(o)) { return; }
     size_t bytes = 0;
     for p.lines : l { bytes += l.stop - l.start; }
     reserve(&p.text, bytes);

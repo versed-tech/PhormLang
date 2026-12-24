@@ -137,6 +137,9 @@ function t_tree(const Tool* t) -> int {
     f += eq_s("--files-without-match", said(t, ["--files-without-match", "needle", "repo/docs"]),
               "0|repo/docs/final.md\n");
     f += eq_s("a binary file named", said(t, ["needle", "repo/bin.dat"]), "0|binary file matches\n");
+    f += eq_s("its lines counted", said(t, ["-c", "needle", "repo/bin.dat"]), "0|1\n");
+    f += eq_s("its name", said(t, ["-l", "needle", "repo/bin.dat"]), "0|repo/bin.dat\n");
+    f += eq_s("and not one the walk finds", said(t, ["-c", "--no-ignore", "needle", "-g", "bin.dat", "repo"]), "1|");
     return f;
 }
 

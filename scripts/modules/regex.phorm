@@ -3520,32 +3520,51 @@ function _hir_is_prefilter_only(Hir* h, int node_idx, bool case_fold) -> bool {
     return false;
 }
 
-// Detect Alt[lit1, lit2, ...] shape. Returns true (and
-// populates `out`) when HIR root is exactly an alternation of
-// pure-literal arms, each ≥ 2 bytes. Up to 8 arms.
+// The literals `ni` can be, in the order a match prefers them, each appended to every one of `out`:
+// a literal's one, an alternation's arms, a concatenation's products -- `(Chrome|Firefox)/1` is
+// `Chrome/1` and `Firefox/1`. False when it is not made of literals or has more than `limit`.
+function _expand_literals(const Hir* h, int ni, size_t limit, string[]* out) -> bool {
+    const HirNode* n = &h.nodes[ni];
+    switch (n.body.tag) {
+    case HirBody::Literal:
+        for *out : s { push_back(s, char(n.body.Literal.byte)); }
+        return true;
+    case HirBody::Group: return _expand_literals(h, n.body.Group.child, limit, out);
+    case HirBody::Concat:
+        for n.body.Concat.kids : k {
+            if (!_expand_literals(h, *k, limit, out)) { return false; }
+        }
+        return true;
+    case HirBody::Alt: {
+        string[] all;
+        for *out : s {
+            for n.body.Alt.kids : k {
+                string[] arm = [*s];
+                if (!_expand_literals(h, *k, limit, &arm)) { return false; }
+                for arm : a { push(all, *a); }
+                if (len(all) > limit) { return false; }
+            }
+        }
+        *out = move(all);
+        return true;
+    }
+    default: return false;
+    }
+}
+
+// Whether the whole pattern is 2 to 8 literals, the longest of 2 bytes or more: into `out`, in the
+// order a match prefers them.
 function _extract_alt_literals(Hir* h, string[]* out) -> bool {
     if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return false; }
-    HirNode root = h.nodes[h.root];
-    int alt_node = h.root;
-    if (root.body.tag == HirBody::Group) {
-        alt_node = root.body.Group.child;
-        if (alt_node < 0 || alt_node >= len(h.nodes)) { return false; }
-        root = h.nodes[alt_node];
+    string[] all = [""];
+    if (!_expand_literals(h, h.root, 8, &all) || len(all) < 2) { return false; }
+    size_t longest = 0;
+    for all : s {
+        if (empty(*s)) { return false; }
+        if (len(*s) > longest) { longest = len(*s); }
     }
-    if (root.body.tag != HirBody::Alt) { return false; }
-    HirChildren cc = root.body.Alt;
-    int nk = int(len(cc.kids));
-    if (nk < 2 || nk > 8) { return false; }
-    size_t maxlen = 0;
-    for 0..nk : i {
-        string lit;
-        if (!_hir_to_pure_literal(h, cc.kids[i], &lit)) { return false; }
-        if (empty(lit)) { return false; }
-        if (len(lit) > maxlen) { maxlen = len(lit); }
-        push(out, lit);
-    }
-    if (maxlen < 2) { return false; }
-    return true;
+    *out = move(all);
+    return longest >= 2;
 }
 
 // True iff `a` is a PROPER prefix of `b` (len(a) < len(b) and b starts
@@ -8172,6 +8191,36 @@ function _fp_tune(Nfa* nfa, char* input, size_t input_len, size_t pos) -> void {
     _fp_set_offsets(nfa, _four_rarest_offsets(&weight));
 }
 
+// The length of the literal standing at candidate `p`, or 0.
+function _alt_lit_at(Nfa* nfa, char* input, size_t n, size_t p) -> size_t {
+    const u8 c = _teddy_buckets(&nfa.alt_lo0[0], &nfa.alt_offs[0], input, p);
+    for nfa.alt_literals : lit, i {
+        if ((c & (u8(1) << u8(i))) == 0) { continue; }
+        const size_t m = len(*lit);
+        if (p + m <= n && memcmp(input +@ p, data(*lit), m) == 0) { return m; }
+    }
+    return 0;
+}
+
+// How many lines of d[0..n) hold one of the literals, none of which has a '\n': on from the next
+// line after each, where no match's start need be found.
+function _alt_lit_count_lines(Nfa* nfa, char* d, size_t n) -> size_t {
+    if (!nfa.alt_tuned && n >= FP_TUNE_BYTES) { _alt_lit_tune(nfa, d, 0); }
+    size_t count = 0;
+    TeddyScan sc = _teddy_scan_at(0);
+    while (true) {
+        const size_t p = _teddy_next(&nfa.alt_lo0[0], &nfa.alt_offs[0], d, n, &sc);
+        if (p >= n) { return count; }
+        const size_t m = _alt_lit_at(nfa, d, n, p);
+        if (m == 0) { continue; }
+        ++count;
+        const size_t end = p + m;
+        const size_t stop = end + memchr(d +@ end, n - end, '\n');
+        if (stop >= n) { return count; }
+        sc = _teddy_scan_at(stop + 1);
+    }
+}
+
 // AltLit's scan: the first position at or after `at` where one of the alternate literals
 // (each in its own bucket) occurs, and that literal's length.
 function _alt_lit_verify_scan(Nfa* nfa, char* input, size_t input_len,
@@ -8179,19 +8228,14 @@ function _alt_lit_verify_scan(Nfa* nfa, char* input, size_t input_len,
     if (!nfa.alt_tuned && input_len - at >= FP_TUNE_BYTES) { _alt_lit_tune(nfa, input, at); }
     u8* tbl = &nfa.alt_lo0[0];          // 8 x 16B tables, contiguous
     TeddyScan sc = _teddy_scan_at(at);
-    int nlits = int(len(nfa.alt_literals));
     while (true) {
         size_t p = _teddy_next(tbl, &nfa.alt_offs[0], input, input_len, &sc);
         if (p >= input_len) { break; }
-        u8 c = _teddy_buckets(tbl, &nfa.alt_offs[0], input, p);
-        for 0..nlits : li {
-            if ((c & (u8(1) << u8(li))) == 0) { continue; }
-            size_t llen = len(nfa.alt_literals[li]);
-            if (p + llen <= input_len && memcmp(u8*(input) +@ p, data(nfa.alt_literals[li]), llen) == 0) {
-                *out_pos = p;
-                *out_lit_len = llen;
-                return true;
-            }
+        const size_t m = _alt_lit_at(nfa, input, input_len, p);
+        if (m != 0) {
+            *out_pos = p;
+            *out_lit_len = m;
+            return true;
         }
     }
     *out_pos = input_len;
@@ -12176,6 +12220,11 @@ export function count_lines_bytes(char* subject, size_t n, Re r, CaptureSet* out
     if (len(whole) > 0 && memchr(data(&whole), len(whole), '\n') == len(whole)) {
         return count_lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1,
                                    r._nfa.prefilter_rare2, r._nfa.prefilter_case_insensitive);
+    }
+    if (_select_engine(&r, false) == EngineKind::AltLit) {
+        bool within = true;   // no literal runs over a line's end
+        for r._nfa.alt_literals : lit { within = within && memchr(data(*lit), len(*lit), '\n') == len(*lit); }
+        if (within) { return _alt_lit_count_lines(&r._nfa, subject, n); }
     }
     size_t count = 0;
     size_t line = 0;   // no line before the one starting here holds a match not counted

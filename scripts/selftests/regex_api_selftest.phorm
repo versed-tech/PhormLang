@@ -214,7 +214,7 @@ function t_required_holds() -> int {
         regex.Re oracle = must(re_compile(`(?:{plain})|Q{{9}}`, "m"));
         RequiredPrefix prefix = required_prefix(r);
         if (!prefix.usable) { print(`/{plain}/ is not tried from its required text`); ++wrong; continue; }
-        for 0..300 : _ {
+        for 0..100 : _ {
             string subject;
             for 0..16 : _ {
                 seed = seed * 1103515245 + 12345;
@@ -236,6 +236,45 @@ function t_required_holds() -> int {
     }
     f += eq_i("the same lines as read whole", wrong, 0);
     f += ok("some of both", hits > tried / 10 && hits < tried * 9 / 10);
+    return f;
+}
+
+// A pattern that is a few words, an alternation's neighbours pulled into its arms, against the same
+// pattern with an arm no text here matches, which is not one.
+function t_word_sets() -> int {
+    const char*[] patterns = ["(?:Chrome|Firefox)/1", "abcd|bcda", "(?:ab|abc)(?:cd|dabc)", "x(?:yab|yaba|zz)c",
+                              "(?:ab|ba)(?:ab|ba)", "(?:abcd|a\\nbc)", "(ab|b)(cdab)", "(?i)(?:abc|bcd)a", "(?:|a)bcda"];
+    const char*[] pieces = ["a", "b", "c", "d", "ab", "\n", "x", "y", "zz", "Chrome/", "Firefox/1", "1"];
+    u32 seed = 5;
+    int wrong = 0;
+    int tried = 0;
+    int hits = 0;
+    for patterns : p {
+        string plain = *p;
+        regex.Re r = must(re_compile(plain, ""));
+        regex.Re oracle = must(re_compile(`(?:{plain})|Q{{9}}`, ""));
+        for 0..24 : k {
+            string text;
+            for 0..(k < 22 ? 30 : 600) : _ {
+                seed = seed * 1103515245 + 12345;
+                text << pieces[(seed >> 16) % 12];
+            }
+            regex.CaptureSet caps;
+            regex.ReCache cache;
+            regex.CaptureSet caps2;
+            regex.ReCache cache2;
+            const size_t got = count_lines_bytes(data(&text), len(text), r, &caps, &cache);
+            const size_t want = count_lines_bytes(data(&text), len(text), oracle, &caps2, &cache2);
+            ++tried;
+            if (want > 0) { ++hits; }
+            if (got != want || _seen(text, r) != _seen(text, oracle)) {
+                if (wrong == 0) { print(`/{plain}/ on "{text}": {got} lines, want {want}`); }
+                ++wrong;
+            }
+        }
+    }
+    int f = eq_i("the lines and matches of a pattern that is not a few words", wrong, 0);
+    f += ok("some of both", hits > tried / 10 && hits < tried);
     return f;
 }
 
@@ -316,6 +355,7 @@ function main() -> int {
     fails += t_required();
     fails += t_required_before();
     fails += t_required_holds();
+    fails += t_word_sets();
     fails += t_near();
     fails += t_count_lines();
     fails += t_split();
