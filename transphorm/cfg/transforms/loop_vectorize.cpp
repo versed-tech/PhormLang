@@ -3807,7 +3807,7 @@ struct PlanRun {
     bool separated(const Instruction& a, const Instruction& b);
     const Scev* oneNamePerGlobal(const Scev* addr);
     void collectBody(const std::vector<CFGBlock*>& order);
-    void noteMaskFeeds(const Instruction* c);
+    void noteMaskFeeds();
     const VecAccess* accessOf(const Instruction* in);
     bool flatLoadOf(const StridedAccess& s);
     bool ivLane(VReg r);
@@ -3962,15 +3962,26 @@ void PlanRun::collectBody(const std::vector<CFGBlock*>& order) {
         }
 }
 
-// A mask branch's compare and move belong to the branch, but only while nothing else
-// reads them: then the scalar values need not exist at all.
-void PlanRun::noteMaskFeeds(const Instruction* c) {
+// A mask branch's move belongs to the branches while only their tests read it, and its compare
+// while only that move does: then the scalar values need not exist at all. A compare selects read
+// too (`live` of `const bool live = w != 0.0`, branched on and selected by) stays an op of the
+// body, a lane mask, and each branch compares its operands again.
+void PlanRun::noteMaskFeeds() {
+    std::unordered_set<const Instruction*> tests;
+    if (p.early.cmp) tests.insert(p.early.cmp);
+    for (const VecPlan::Branch& b : p.pred.branches)
+        if (b.cmp) tests.insert(b.cmp);
+    std::unordered_map<const Instruction*, size_t> testsOfMove;
     const Instruction* mv = nullptr;
-    const Instruction* vcmp = c ? maskBranchCompare(*c, defIns, mv) : nullptr;
-    if (!vcmp || readsOf(vcmp->rd, mentions) != 1 || readsOf(mv->rd, mentions) != 1) return;
-    p.maskFeeds.insert(vcmp);
-    p.maskFeeds.insert(mv);
-    p.maskCmpOf[c] = vcmp;
+    for (const Instruction* c : tests)
+        if (maskBranchCompare(*c, defIns, mv)) ++testsOfMove[mv];
+    for (const Instruction* c : tests) {
+        const Instruction* vcmp = maskBranchCompare(*c, defIns, mv);
+        if (!vcmp || readsOf(mv->rd, mentions) != testsOfMove.at(mv)) continue;
+        if (readsOf(vcmp->rd, mentions) == 1) p.maskFeeds.insert(vcmp);
+        p.maskFeeds.insert(mv);
+        p.maskCmpOf[c] = vcmp;
+    }
 }
 
 const VecAccess* PlanRun::accessOf(const Instruction* in) {
@@ -4561,8 +4572,7 @@ void PlanRun::scanAccesses() {
         for (const Instruction* in : p.body)
             if (VecPlan::Gather g; isMemLoad(in->op) && gatherOf(*in, L, defBlk, defIns, fn, p.body, g))
                 for (const Instruction* o : g.idxOps) p.gatherIdx.insert(o);
-    noteMaskFeeds(p.early.cmp);
-    for (const VecPlan::Branch& b : p.pred.branches) noteMaskFeeds(b.cmp);
+    noteMaskFeeds();
     for (CFGBlock* B : L->blocks) {
         for (const Instruction& in : B->irBlock->instructions) {
             if (p.filterOps.count(&in)) continue;   // checkFilter, planFilterChecks

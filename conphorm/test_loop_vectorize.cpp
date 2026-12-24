@@ -10042,6 +10042,75 @@ TEST_CASE("LoopVec: a float compare with a double literal keeps the loop in sing
     CHECK(countOf(fn, "vcvtps2pd") + countOf(fn, "vcvtss2sd") == 0);
 }
 
+// One bool of a float `!=` or `==` that a branch tests and selects read: at 512 bits the branch's
+// move of the mask into a GPR kept the whole loop at 256 ("reads an FP compare's mask as a value").
+// Its lanes run at the target's own width, against the scalar function bit for bit, a NaN, -0.0
+// and both outcomes among the lanes; floats and doubles.
+TEST_CASE("LoopVec: a bool that a branch and selects both read keeps the full width", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import memory;
+        #noinline function<T> one(T w, T a, T b, T* q) -> T {
+            const bool live = w != T(0);
+            const T x = live ? a : T(0);
+            const T y = live ? b : T(0);
+            *q = live ? x * y : T(1);
+            return x + w * y;
+        }
+        #noinline function picks(const float* w, const float* a, const float* b, float* o, float* q) -> void {
+            for 0..16 : i {
+                const bool live = w[i] != 0.0;
+                const float x = live ? a[i] : 0.0;
+                const float y = live ? b[i] : 0.0;
+                o[i] = x + w[i] * y;
+                q[i] = live ? x * y : 1.0;
+            }
+        }
+        #noinline function pickd(const double* w, const double* a, const double* b, double* o, double* q) -> void {
+            for 0..16 : i {
+                const bool dead = w[i] == 0.0;
+                const double x = dead ? 0.0 : a[i];
+                const double y = dead ? 0.0 : b[i];
+                o[i] = x + w[i] * y;
+                q[i] = dead ? 1.0 : x * y;
+            }
+        }
+        function main() -> int {
+            float<16> w; float<16> a; float<16> b; float<16> o; float<16> q;
+            double<16> wd; double<16> ad; double<16> bd; double<16> od; double<16> qd;
+            for 0..16 : i {
+                w[i] = i % 3 == 0 ? 0.0f : float(int(i)) - 7.0f;
+                a[i] = float(int(i)) + 1.0f;
+                b[i] = float(int(i)) * 2.0f - 5.0f;
+            }
+            w[4] = bit_cast<float>(u32(0x7FC00000));
+            w[5] = bit_cast<float>(u32(0x80000000));
+            for 0..16 : i { wd[i] = w[i]; ad[i] = a[i]; bd[i] = b[i]; }
+            picks(&w[0], &a[0], &b[0], &o[0], &q[0]);
+            pickd(&wd[0], &ad[0], &bd[0], &od[0], &qd[0]);
+            int bad = 0;
+            for 0..16 : i {
+                float qs; double qt;
+                const float os = one(w[i], a[i], b[i], &qs);
+                const double ot = one(wd[i], ad[i], bd[i], &qt);
+                if (bit_cast<u32>(os) != bit_cast<u32>(o[i]) || bit_cast<u32>(qs) != bit_cast<u32>(q[i])) { ++bad; }
+                if (bit_cast<u64>(ot) != bit_cast<u64>(od[i]) || bit_cast<u64>(qt) != bit_cast<u64>(qd[i])) { ++bad; }
+            }
+            return bad;
+        }
+    )";
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (g_testOptLevel != OptLevel::O2) return;   // the vectorizer is -O2's
+    const LoopVecReport s = reportFor(reports, "picks@");
+    const LoopVecReport d = reportFor(reports, "pickd@");
+    INFO(describe(s) << describe(d));
+    CHECK(s.verdict != LoopVecVerdict::Decline);
+    CHECK(d.verdict != LoopVecVerdict::Decline);
+    CHECK(s.vf == targetLanes(4));
+    CHECK(d.vf == targetLanes(8));
+}
+
 // A rare path behind `a || b || c` (powf: the special inputs tested after the main path), each
 // condition a branch: its lanes are a | b | c, two VPORs -- not a | (~a & b) | (~a & ~b & c),
 // the ANDN chain the edges give (loop-vectorize-or-chain). The unsigned
