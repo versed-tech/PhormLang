@@ -1109,9 +1109,12 @@ struct VecPlan {
         bool minmaxUnsigned = false;
         // An FP min / max (planFpMinMax): VMAXPD / VMINPD lanes, exact but for which of
         // -0.0 and +0.0 survives a tie, so VM sends the scalar loop back to the start when the
-        // result is a zero. That rerun is why the plan admits one only in a loop that stores
-        // nothing and carries no other reduction.
+        // result is a zero (`zeroReruns`). That rerun is why the plan admits one only in a loop
+        // that stores nothing and carries no other reduction.
+        // None where x is taken only when strictly better and `init` is a constant zero: a zero
+        // result is then `init` itself, which every lane started at and none replaced.
         bool fpMinMax = false;
+        bool zeroReruns = false;
         std::vector<VReg> reads;
         const Instruction* load = nullptr;
         const Instruction* store = nullptr;
@@ -1830,6 +1833,7 @@ static bool planFpMinMax(const Function& fn, LoopInfo* L, const DefBlockMap& def
     auto root = [&](VReg v) { return sumRoot(fn, defIns, L, v); };
     VReg x = NO_REG;
     bool isMax = false, f64 = true;
+    bool strict = true;          // an x equal to acc is not taken (maxsd keeps its second)
     const Instruction* mask = nullptr;
     switch (u->op) {
         case Op::MAXSD_RR: case Op::MINSD_RR: case Op::MAXSS_RR: case Op::MINSS_RR:
@@ -1875,6 +1879,8 @@ static bool planFpMinMax(const Function& fn, LoopInfo* L, const DefBlockMap& def
             }
             const bool aLess = xOnMask ? lessOrdered : notLess;   // x taken when a < b (or <=)
             isMax = (a == x) != aLess;
+            strict = xOnMask ? pred == AvxPred::LT_OS || pred == AvxPred::GT_OS
+                             : pred == AvxPred::NLT_US || pred == AvxPred::NGT_US;
             f64 = u->op == Op::VBLENDVPD_RR;
             break;
         }
@@ -1884,6 +1890,10 @@ static bool planFpMinMax(const Function& fn, LoopInfo* L, const DefBlockMap& def
     }
     r.minmax = true;
     r.fpMinMax = true;
+    int64_t start = 0;
+    const bool zeroStart = constantBits(r.init, defIns, f64, start) &&
+                           (static_cast<uint64_t>(start) << (f64 ? 1 : 33)) == 0;   // of either sign
+    r.zeroReruns = !(strict && zeroStart);
     r.isMax = isMax;
     r.update = u;
     r.next = next;
@@ -4314,7 +4324,7 @@ void PlanRun::checkFilter() {
         if (elementBytes(*st) != lane || fp == p.intLanes || (!fp && (st->op != Op::MOV_MR || !laneOperand(st->rs1))))
             declines.push_back("a filter stores a value that is no lane of the loop's (" + renderInstr(*st) + ")");
     }
-    if (std::any_of(p.reductions.begin(), p.reductions.end(), [](const PlanReduction& r) { return r.fpMinMax; }))
+    if (std::any_of(p.reductions.begin(), p.reductions.end(), [](const PlanReduction& r) { return r.zeroReruns; }))
         declines.push_back("a filter beside an FP min / max, whose zero result runs the loop again");
     // No region holding its block is branched over: the packing runs after the body, on values
     // and a mask made in it.
@@ -6049,12 +6059,14 @@ void PlanRun::planGathers() {
     // trip.
     // An FP min / max's zero fallback reruns the scalar loop from the start, through VM's
     // edge to it: nothing else may carry state through the rerun, and the edge must exist.
-    if (std::any_of(p.reductions.begin(), p.reductions.end(), [](const PlanReduction& r) { return r.fpMinMax; })) {
+    if (std::any_of(p.reductions.begin(), p.reductions.end(), [](const PlanReduction& r) { return r.zeroReruns; })) {
         if (std::any_of(p.reductions.begin(), p.reductions.end(), [](const PlanReduction& r) { return !r.fpMinMax; }))
             declines.push_back("an FP min / max beside another reduction (its zero fallback reruns the loop)");
         if (const Instruction* st = firstStoreOf(p))
             declines.push_back("an FP min / max in a loop that stores (its zero fallback reruns the loop): " +
                                renderInstr(*st));
+    }
+    if (std::any_of(p.reductions.begin(), p.reductions.end(), [](const PlanReduction& r) { return r.fpMinMax; })) {
         if (p.early.cmp) declines.push_back("an FP min / max in a find-first loop");
         if (p.grouped) declines.push_back("an FP min / max in a hand-unrolled body");
     }
@@ -7857,7 +7869,7 @@ struct WidenRun {
     bool constantWhole() const {
         return tripConst > 0 && vtripConst == tripConst && !p.grouped &&
                std::none_of(p.reductions.begin(), p.reductions.end(),
-                            [](const PlanReduction& r) { return r.fpMinMax; });
+                            [](const PlanReduction& r) { return r.zeroReruns; });
     }
     // WidenUses::zmmRemainder: a counted zmm loop whose scalar loop runs the elements its vector
     // loop leaves -- no masked tail took them, the trip is not whole vectors, and no early exit
@@ -13362,7 +13374,7 @@ void WidenRun::emitResumeValues() {
         VReg anyZero = NO_REG, zero = NO_REG;
         for (size_t ri = 0; ri < p.reductions.size(); ++ri) {
             const PlanReduction& r = p.reductions[ri];
-            if (!r.fpMinMax) continue;
+            if (!r.zeroReruns) continue;
             if (e4 || groupedWhole())
                 throw std::logic_error("widenLoop: an FP min / max with no scalar resume edge");
             if (zero == NO_REG) {

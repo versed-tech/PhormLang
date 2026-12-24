@@ -3363,6 +3363,81 @@ TEST_CASE("LoopVec: FP min / max reductions agree with the scalar loop bit for b
                           {"maxsum@", "an FP min / max beside another reduction"}});
 }
 
+// A max or min that takes only a strictly better value and starts at a constant zero never
+// reruns the scalar loop on a zero result: the result is the start, of the start's sign. So it
+// widens in a loop that stores and beside another reduction too. `>=` takes an equal zero, of
+// either sign: it still reruns, and still declines beside a store. Bit for bit against a
+// copy whose compare is a call, every length 0..40: all zeros, zeros of both signs, all below zero, one value above, a NaN.
+static const char* kVecFpMaxZeroSrc = R"(
+    import std;
+    #noinline function over(double x, double m) -> bool { return x > m; }
+    #noinline function any32(const float* a, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i { if (a[i] > m) { m = a[i]; } }
+        return m;
+    }
+    #noinline function low64(const double* a, i64 n) -> double {
+        double m = -0.0;
+        for 0..n : i { m = a[i] < m ? a[i] : m; }
+        return m;
+    }
+    #noinline function maxstore(const float* a, float* out, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i { const float v = a[i] * 2.0f; out[i] = v; if (v > m) { m = v; } }
+        return m;
+    }
+    #noinline function any16(const float* a) -> bool {
+        float m = 0.0f;
+        for 0..i64(16) : i { if (a[i] > m) { m = a[i]; } }
+        return m > 0.0f;
+    }
+    #noinline function maxge(const float* a, float* out, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i { const float v = a[i]; out[i] = v; if (v >= m) { m = v; } }
+        return m;
+    }
+    function bits(float x) -> u32 { return bit_cast<u32>(x); }
+    function main() -> int {
+        float<48> a; double<48> d; float<48> out;
+        const double nan = 0.0 / 0.0;
+        int bad = 0;
+        for 0..6 : pat {
+            for 0..41 : len {
+                const i64 n = i64(len);
+                for 0..48 : i {
+                    double v = 0.0;
+                    if (pat == 1) { v = i % 2 == 0 ? -0.0 : 0.0; }
+                    if (pat == 2) { v = -1.0 - double(i); }
+                    if (pat == 3) { v = i == 7 ? 3.0 : -0.0; }
+                    if (pat == 4) { v = i % 3 == 0 ? nan : -0.0; }
+                    if (pat == 5) { v = double((i * 37) % 23) - 11.0; }
+                    a[i] = float(v); d[i] = v; out[i] = 99.0f;
+                }
+                float m = 0.0f; float m2 = 0.0f; double lo = -0.0; bool some = false;
+                for 0..n : i {
+                    if (over(a[i], m)) { m = a[i]; }
+                    if (over(a[i] * 2.0f, m2)) { m2 = a[i] * 2.0f; }
+                    if (over(lo, d[i])) { lo = d[i]; }
+                }
+                for 0..16 : i { if (over(a[i], 0.0)) { some = true; } }
+                if (bits(any32(&a[0], n)) != bits(m)) { bad += 1; }
+                if (bit_cast<u64>(low64(&d[0], n)) != bit_cast<u64>(lo)) { bad += 1; }
+                if (bits(maxstore(&a[0], &out[0], n)) != bits(m2)) { bad += 1; }
+                for 0..n : i { if (bits(out[i]) != bits(a[i] * 2.0f)) { bad += 1; } }
+                if (out[n] != 99.0f) { bad += 1; }
+                if (any16(&a[0]) != some) { bad += 1; }
+                if (maxge(&a[0], &out[0], n) != m) { bad += 1; }
+            }
+        }
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a strict FP max from zero has no scalar rerun", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecFpMaxZeroSrc, {"any32@", "low64@", "maxstore@", "any16@"},
+                         {{"maxge@", "an FP min / max in a loop that stores"}});
+}
+
 // A reduction's lanes fold to one at the loop's end: at 512 bits the zmm's upper 256 onto its
 // lower first (vextracti64x4 / vextractf64x4, then the ymm fold), at 256 the ymm fold alone. An
 // integer sum, an FP max, an i64 max and an i64 element-wise min, each right at every length
