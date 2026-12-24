@@ -149,6 +149,17 @@ function main() -> int {
     push_back(&bad, char(0xFF));
     fails += ok("a pattern that is not UTF-8 is refused in Unicode mode",
         contains(_error_of(bad, "u"), "not valid UTF-8"));
+    // An escape that means something elsewhere is refused, not read as its letter or digit.
+    int esc = 0;
+    string[] modes = ["", "(?-u)"];
+    for modes : m {
+        esc += eq_b(`{*m}: \\1 is a backreference`, contains(_error_of(*m + "(a)\\1", ""), "backreferences"), true);
+        string[] unknown = ["\\X", "\\y", "\\Z", "\\G", "\\Q", "[a\\R]"];
+        for unknown : p { esc += eq_b(`{*m}{*p} is refused`, contains(_error_of(*m + *p, ""), "unknown escape"), true); }
+        string[] known = ["\\.\\*\\-\\/\\_\\#", "[\\]\\^\\-\\\\]", "\\0\\n\\x41"];
+        for known : p { esc += eq_b(`{*m}{*p} compiles`, empty(_error_of(*m + *p, "")), true); }
+    }
+    fails += esc;
 
     // Unicode semantics for the existing syntax are the default (no flag).
     string mixed = "Привет, мир! Ωμέγα 123 ٣٤٥ x_y";

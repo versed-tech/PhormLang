@@ -398,9 +398,24 @@ function _parse_escape(ParseState* ps, u8* out_byte, CharClass* out_cls, u8* out
         *out_byte = u8(v1 * 16 + v2);
         return 0;
     }
-    // Any other character is a literal escape : \. \\ \( \) \[ \] etc.
+    if (!_escapes_itself(ps, e)) { return -1; }
     *out_byte = e;
     return 0;
+}
+
+// Whether `\e`, which no escape above took, stands for `e`: \. \\ \( \[ and other punctuation.
+// A letter or digit is refused (Rust's rule), so another engine's `\1` or `\X` is an error here
+// and not a match for "1" or "X".
+function _escapes_itself(ParseState* ps, u8 e) -> bool {
+    if (e >= u8('1') && e <= u8('9')) {
+        _ps_fail(ps, "backreferences are not supported");
+        return false;
+    }
+    if ((e | 0x20) >= u8('a') && (e | 0x20) <= u8('z')) {
+        _ps_fail(ps, "unknown escape: a backslash before a letter that names nothing here");
+        return false;
+    }
+    return true;
 }
 
 function _hex_digit(u8 b) -> int {
@@ -639,7 +654,8 @@ function _parse_escape_u(ParseState* ps, u32* out_cp, CodepointSet* out_set, u8*
         if (!_ps_property(ps, &negated, &prop)) { return -1; }
         return _escape_set(ps, move(prop), negated, out_set);
     }
-    *out_cp = e;   // any other escaped ASCII character is itself: \. \\ \( \[ ...
+    if (!_escapes_itself(ps, e)) { return -1; }
+    *out_cp = e;
     return 0;
 }
 
@@ -5511,55 +5527,6 @@ function _glushkov_find_end_from_body(Pnfa* p, char* input, size_t input_len,
         alive = next;
     }
     return false;
-}
-
-// Anchored greedy forward scan. Given a known match-
-// start, extend forward as long as the NFA stays alive ; return
-// the LAST byte-position where alive intersected Last (the greedy
-// match-end). Pure anchored step (no merged-start) so we track a
-// single specific match. Mirrors what _dfa_run_at does for greedy
-// matching.
-//
-// Returns the match-end position. If no valid match starts at
-// `start` (shouldn't happen if `start` came from a backward scan
-// of a real forward-found end), returns `start` for nullable
-// patterns or NPOS otherwise.
-export function _glushkov_anchored_greedy_end(Pnfa* p, char* input, size_t input_len,
-                                                size_t start) -> size_t {
-    u64 t0 = _prof_t0();
-    size_t e = _glushkov_anchored_greedy_end_body(p, input, input_len, start);
-    _prof_add(PROF_GLUSHKOV, t0, e == size_t(0xffffffffffffffff) ? 0 : e - start);
-    return e;
-}
-function _glushkov_anchored_greedy_end_body(Pnfa* p, char* input, size_t input_len,
-                                            size_t start) -> size_t {
-    u64 first_mask = p.first;
-    u64 last_mask = p.last;
-    size_t NPOS = 0xffffffffffffffff;
-    size_t last_end = NPOS;
-    if (p.nullable && (first_mask & last_mask) != 0) {
-        last_end = start;
-    }
-    if (start >= input_len) { return last_end; }
-
-    // First byte : the anchored Glushkov initial step is
-    // alive = First & byte_accept[input[start]] (NOT follow_union --
-    // there's no prior state to advance from).
-    u64* bacc = p.byte_accept.ptr;
-    u64 alive = first_mask & bacc[u8(input[start])];
-    size_t pos = start + 1;
-    if ((alive & last_mask) != 0) { last_end = pos; }
-    if (alive == 0) { return last_end; }
-
-    u64* fol = p.follow.ptr;
-    while (pos < input_len) {
-        u64 next = _follow_union(alive, fol, 0) & bacc[u8(input[pos])];
-        ++pos;
-        if ((next & last_mask) != 0) { last_end = pos; }
-        if (next == 0) { return last_end; }
-        alive = next;
-    }
-    return last_end;
 }
 
 // Backward scan to recover match-START given a known
@@ -10760,17 +10727,8 @@ function _find_match(char* d0, size_t n0, Re r) -> Optional<Match> {
         return none;
     }
     case EngineKind::Glushkov: {
-        // Forward (leftmost end) + backward (leftmost start) +
-        // anchored greedy (longest end) -- both bounds in single-pass scans.
-        size_t end_pos = 0;
-        if (!_glushkov_find_end_from(&r._pnfa, d0, n0, 0, &end_pos)) { Optional<Match> none; return none; }
-        size_t start_pos = _glushkov_find_start(&r._pnfa, d0, end_pos, 0);
-        if (start_pos == size_t(0xffffffffffffffff)) { Optional<Match> none; return none; }
-        size_t greedy_end = _glushkov_anchored_greedy_end(&r._pnfa, d0, n0, start_pos);
-        if (greedy_end == size_t(0xffffffffffffffff)) { greedy_end = end_pos; }
         Match m;
-        m.start = start_pos;
-        m.end = greedy_end;
+        if (!_glushkov_span_from(&r, d0, n0, 0, &m.start, &m.end)) { Optional<Match> none; return none; }
         return Optional<Match>::value(m);
     }
     case EngineKind::LineAnchoredPure, EngineKind::LineAnchored, EngineKind::Prefilter, EngineKind::Dfa, EngineKind::Pike: {
@@ -10986,35 +10944,39 @@ function _find_all_litclass(Re* r, char* d0, size_t n0, CaptureSet* out) -> void
     }
 }
 
-// Glushkov forward/backward/greedy span (num_groups==0, no prefilter).
-function _find_all_glushkov_span(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
-    char* d = d0;
-    size_t n_in = n0;
-    size_t pos = 0;
-    while (pos <= n_in) {
-        size_t end_pos = 0;
-        if (!_glushkov_find_end_from(&r._pnfa, d, n_in, pos, &end_pos)) { break; }
-        size_t start_pos = _glushkov_find_start(&r._pnfa, d, end_pos, pos);
-        if (start_pos == size_t(0xffffffffffffffff)) { break; }
-        // The match's end, from its start: the anchored DFA when it is on -- it skips a
-        // self-loop run with one memchr where Glushkov steps every byte (rebar's
-        // cloud-flare-redos `.*.*=.*`: one 10 kB match, 36 us of its 39) -- and the same
-        // end, since GlushkovSpan runs only on patterns without a leftmost-first hazard,
-        // where the leftmost-first end is the longest.
-        size_t greedy_end = 0xffffffffffffffff;
+// The first match at or after `from` for a pattern Glushkov takes: forward to the first end,
+// backward to its leftmost start, and from that start the end the pattern's priorities choose
+// -- the last one for a greedy quantifier, the first for a lazy -- which Glushkov's position
+// sets do not record. The anchored DFA has it, and skips a self-loop run with one memchr
+// (rebar's cloud-flare-redos `.*.*=.*`: one 10 kB match); the Pike VM where the DFA is off.
+function _glushkov_span_from(Re* r, char* d, size_t n, size_t from, size_t* start, size_t* end) -> bool {
+    size_t first_end = 0;
+    if (!_glushkov_find_end_from(&r._pnfa, d, n, from, &first_end)) { return false; }
+    *start = _glushkov_find_start(&r._pnfa, d, first_end, from);
+    if (*start == NPOS) { return false; }
+    if (r._dfa.supported) {
+        *end = _dfa_run_at(&r._dfa, &r._nfa, d, n, *start);
+        if (r._dfa.quit) { panic("_glushkov_span_from: a quit DFA (Glushkov takes no anchors)"); }
         if (r._dfa.supported) {
-            greedy_end = _dfa_run_at(&r._dfa, &r._nfa, d, n_in, start_pos);
-            if (r._dfa.quit) { panic("_find_all_glushkov_span: a quit DFA (Glushkov takes no anchors)"); }
-            if (r._dfa.supported && greedy_end == size_t(0xffffffffffffffff)) {
-                panic("_find_all_glushkov_span: the DFA found no match where Glushkov found one");
-            }
+            if (*end == NPOS) { panic("_glushkov_span_from: the DFA found no match where Glushkov found one"); }
+            return true;
         }
-        if (!r._dfa.supported) {
-            greedy_end = _glushkov_anchored_greedy_end(&r._pnfa, d, n_in, start_pos);
-        }
-        if (greedy_end == size_t(0xffffffffffffffff)) { greedy_end = end_pos; }
-        _cs_bounds(out, start_pos, greedy_end);
-        pos = _resume_after(&r._nfa, d0, n0, pos, greedy_end);
+    }
+    PikeState st;
+    _pike_init(&st, &r._nfa);
+    if (!_pike_run_at(&r._nfa, d, n, *start, &st)) {
+        panic("_glushkov_span_from: the Pike VM found no match where Glushkov found one");
+    }
+    *end = st.match_saves[1];
+    return true;
+}
+
+// Every match's bounds through Glushkov (num_groups==0, no prefilter).
+function _find_all_glushkov_span(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
+    size_t pos = 0, start = 0, end = 0;
+    while (pos <= n0 && _glushkov_span_from(r, d0, n0, pos, &start, &end)) {
+        _cs_bounds(out, start, end);
+        pos = _resume_after(&r._nfa, d0, n0, pos, end);
     }
 }
 
