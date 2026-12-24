@@ -3333,13 +3333,17 @@ void Parser::appendStatement(std::vector<std::unique_ptr<Node>>& list, std::uniq
     if (pendingSiblingDecls_.first != taken) {
         // The declaration was the whole body of an if/loop, which has no list to put its
         // siblings in: they would land in the enclosing block, past the body's scope.
-        reportErrorAt(pendingSiblingDecls_.at,
-                      "a declaration of several names must be a statement of a block, not the "
-                      "body of an if or a loop by itself: put it in braces");
-        pendingSiblingDecls_ = {};
+        refuseSiblings("a declaration of several names must be a statement of a block, not the "
+                       "body of an if or a loop by itself: put it in braces");
         return;
     }
     for (auto& d : pendingSiblingDecls_.decls) list.push_back(std::move(d));
+    pendingSiblingDecls_ = {};
+}
+
+void Parser::refuseSiblings(const char* message) {
+    if (pendingSiblingDecls_.decls.empty()) return;
+    reportErrorAt(pendingSiblingDecls_.at, message);
     pendingSiblingDecls_ = {};
 }
 
@@ -4595,8 +4599,17 @@ std::unique_ptr<Node> Parser::parseExportDecl() {
         return makeErrorAt(exportTok);
     }
 
+    // `export const int A = 1, B = 2;` exports every name: each is an EXPORT_DECL of its own.
+    const bool several = !pendingSiblingDecls_.decls.empty() && pendingSiblingDecls_.first == decl.get();
     auto node = Node::makeExportDecl(std::move(decl));
     setLoc(node, exportTok);
+    if (several) {
+        pendingSiblingDecls_.first = node.get();
+        for (auto& sibling : pendingSiblingDecls_.decls) {
+            sibling = Node::makeExportDecl(std::move(sibling));
+            setLoc(sibling, exportTok);
+        }
+    }
     return node;
 }
 
@@ -4665,14 +4678,22 @@ std::unique_ptr<Node> Parser::parseCStyleFor() {
     if (!expectPunct("(")) return makeErrorAt(startTok);
 
     std::unique_ptr<Node> init;
-    if (!matchPunct(";")) {
-        const Token initTok = current;
-        TypeInfo::ConstPointer initType = nullptr;
-        bool hasType = false;
-        if (currentStartsType()) {
-            initType = parseType();
-            hasType = true;
+    // `for (int i = 0, n = len(a); ...)`: a declaration of several names goes in a block around
+    // the loop, which is their scope; the loop then has no init of its own.
+    std::vector<std::unique_ptr<Node>> declared;
+    const Token initTok = current;
+    if (matchPunct(";")) {
+        // no init
+    }
+    else if (auto decl = tryParseDeclaration()) {   // through its `;`
+        if (decl->kind == NodeKind::ERROR_NODE) return decl;
+        appendStatement(declared, std::move(decl));
+        if (declared.size() == 1) {
+            init = std::move(declared.front());
+            declared.clear();
         }
+    }
+    else {
         if (current.type != Token::Type::IDENTIFIER) {
             reportError("Expected identifier in for loop init");
             return makeErrorAt(startTok);
@@ -4685,13 +4706,9 @@ std::unique_ptr<Node> Parser::parseCStyleFor() {
         }
         advance();
         auto val = parseExpression(0);  // never null
-        if (hasType)
-            init = Node::makeVarDecl(initType, std::move(var), false, std::move(val));
-        else {
-            auto assign = Node::makeBinary(ISYM("="), Node::makeIdentifier(var), std::move(val));
-            setLoc(assign, initTok);
-            init = Node::makeExprStmt(std::move(assign));
-        }
+        auto assign = Node::makeBinary(ISYM("="), Node::makeIdentifier(var), std::move(val));
+        setLoc(assign, initTok);
+        init = Node::makeExprStmt(std::move(assign));
         setLoc(init, initTok);
         if (!expectPunct(";")) return makeErrorAt(startTok);
     }
@@ -4718,7 +4735,11 @@ std::unique_ptr<Node> Parser::parseCStyleFor() {
     auto body = (current.type == Token::Type::LBRACE) ? parseBlock() : parseStatement();
     if (!body) body = makeErrorAt(current);
 
-    return Node::makeForStmt(std::move(init), std::move(cond), std::move(incr), std::move(body));
+    auto loop = Node::makeForStmt(std::move(init), std::move(cond), std::move(incr), std::move(body));
+    if (declared.empty()) return loop;
+    setLoc(loop, startTok);
+    declared.push_back(std::move(loop));
+    return Node::makeBlock(std::move(declared));
 }
 
 std::unique_ptr<Node> Parser::parseContainerFor() {
@@ -6123,7 +6144,7 @@ std::unique_ptr<Node> Parser::parseBlockExprBody() {
             synchronize();
             continue;
         }
-        blockExpr->blockExpr.statements.push_back(std::move(stmt));
+        appendStatement(blockExpr->blockExpr.statements, std::move(stmt));
     }
 
     return blockExpr;
@@ -6219,7 +6240,11 @@ std::unique_ptr<Node> Parser::parseStatementBody() {
         if (labeled) {
             rejectBuiltinTypeName(labelTok.lexeme, labelTok, "loop label");
             auto loop = parseStatementBody();
-            ISymbol* label = loop ? loop->loopLabel() : nullptr;
+            // A `for` whose first part declares several names is the last statement of their block.
+            Node* labelled = loop.get();
+            if (labelled && labelled->kind == NodeKind::BLOCK && !labelled->block.statements.empty())
+                labelled = labelled->block.statements.back().get();
+            ISymbol* label = labelled ? labelled->loopLabel() : nullptr;
             if (!label) {
                 reportErrorAt(labelTok, "a label names a loop: `name: for ...`, `while`, `do` or `until`");
                 return loop ? std::move(loop) : makeErrorAt(labelTok);
@@ -6503,10 +6528,14 @@ std::unique_ptr<Node> Parser::parseSpliceTypedVarDecl() {
     auto typeSplice = std::move(pendingTypeExpr_);
     if (!sentinelType) return makeErrorAt(spliceTok);
     auto vd = parseVarDeclAfterType(sentinelType);
-    if (vd && vd->kind == NodeKind::VAR_DECL && typeSplice) {
-        vd->varDecl.typeExpr = std::move(typeSplice);
-    }
+    if (vd) attachTypeSplice(*vd, std::move(typeSplice));
     return vd ? std::move(vd) : makeErrorAt(spliceTok);
+}
+
+void Parser::attachTypeSplice(Node& decl, std::unique_ptr<Node> typeSplice) {
+    if (!typeSplice || decl.kind != NodeKind::VAR_DECL) return;
+    for (auto& sibling : pendingSiblingDecls_.decls) sibling->varDecl.typeExpr = typeSplice->clone();
+    decl.varDecl.typeExpr = std::move(typeSplice);
 }
 
 // Bare `#x;` / `#@xs;` at statement position: ParseStmt mode, the fill (each element of a
@@ -6683,9 +6712,7 @@ std::unique_ptr<Node> Parser::tryParseDeclaration() {
 
         // Followed by identifier (or `$ident` in a quote body) → VarDecl
         if (auto vd = parseVarDeclAfterType(type)) {
-            if (typeExpr && vd->kind == NodeKind::VAR_DECL) {
-                vd->varDecl.typeExpr = std::move(typeExpr);
-            }
+            attachTypeSplice(*vd, std::move(typeExpr));
             return vd;
         }
 
@@ -7272,33 +7299,36 @@ std::unique_ptr<Node> Parser::parseStructBody(
             // real ISymbol into `name`. Only legal inside a quote body;
             // ordinary user-written structs take the IDENTIFIER branch
             // below and produce a plain `name`-stamped FIELD_DECL.
-            ISymbol fieldName;
-            Token fieldNameTok = current;
-            bool badSplice = false;
-            std::unique_ptr<Node> nameSplice =
-                parseNameSplice("struct-field-name position", badSplice);
-            if (badSplice) return makeErrorAt(structTok);
-            if (nameSplice) {
-                fieldName = sym::SPLICE_NAME;
-            } else if (current.type == Token::Type::IDENTIFIER) {
-                fieldName = current.lexeme;
-                rejectBuiltinTypeName(fieldName, current, "field");
-                advance();
-            } else {
-                reportError("Expected field name");
-                return makeErrorAt(structTok);
-            }
+            //
+            // `double x, y;`: each name is a field of its own, of the one type, in order.
+            do {
+                ISymbol fieldName;
+                Token fieldNameTok = current;
+                bool badSplice = false;
+                std::unique_ptr<Node> nameSplice =
+                    parseNameSplice("struct-field-name position", badSplice);
+                if (badSplice) return makeErrorAt(structTok);
+                if (nameSplice) {
+                    fieldName = sym::SPLICE_NAME;
+                } else if (current.type == Token::Type::IDENTIFIER) {
+                    fieldName = current.lexeme;
+                    rejectBuiltinTypeName(fieldName, current, "field");
+                    advance();
+                } else {
+                    reportError("Expected field name");
+                    return makeErrorAt(structTok);
+                }
 
+                fields.push_back(fieldName, fieldType, 0);
+
+                auto fieldDecl = Node::makeFieldDecl(fieldName, fieldType);
+                setLoc(fieldDecl, fieldNameTok);
+                if (nameSplice) fieldDecl->fieldDecl.nameExpr = std::move(nameSplice);
+                if (typeSplice) fieldDecl->fieldDecl.typeExpr = typeSplice->clone();
+                fieldDecl->fieldDecl.scopeSet = currentScopeSet();   // hygiene
+                fieldDecls.push_back(std::move(fieldDecl));
+            } while (matchPunct(","));
             if (!expectPunct(";")) return makeErrorAt(structTok);
-
-            fields.push_back(fieldName, fieldType, 0);
-
-            auto fieldDecl = Node::makeFieldDecl(fieldName, fieldType);
-            setLoc(fieldDecl, fieldNameTok);
-            if (nameSplice) fieldDecl->fieldDecl.nameExpr = std::move(nameSplice);
-            if (typeSplice) fieldDecl->fieldDecl.typeExpr = std::move(typeSplice);
-            fieldDecl->fieldDecl.scopeSet = currentScopeSet();   // hygiene
-            fieldDecls.push_back(std::move(fieldDecl));
         }
         return nullptr;
 }
@@ -7849,6 +7879,7 @@ std::unique_ptr<Program> Parser::parse() {
             } else {
                 decl = parseStatement();
             }
+            refuseSiblings("a decorator decorates one declaration: declare each name by itself");
             if (!decl) {
                 reportError("Expected declaration after decorator(s)");
                 continue;
@@ -7918,7 +7949,7 @@ std::unique_ptr<Program> Parser::parse() {
                     auto stmt = parseExportDecl();
                     if (stmt) {
                         if (stmt->line == 0) setLoc(stmt, topStartTok);
-                        program->statements.push_back(std::move(stmt));
+                        appendStatement(program->statements, std::move(stmt));
                     }
                     continue;
                 }
@@ -8498,6 +8529,13 @@ bool Parser::isAtStatementBoundary() const {
 }
 
 std::unique_ptr<Node> Parser::parseSplicedStatement() {
+    auto stmt = parseSplicedStatementBody();
+    refuseSiblings("a spliced text is one statement, and this declares several names: splice each "
+                   "separately, or a list with #@");
+    return stmt;
+}
+
+std::unique_ptr<Node> Parser::parseSplicedStatementBody() {
     if (current.isKeyword(sym::KW_EXPORT)) return parseExportDecl();
     if (current.type == Token::Type::DIRECTIVE &&
         (current.lexeme == ISYM("on_entry") || current.lexeme == ISYM("on_exit")))

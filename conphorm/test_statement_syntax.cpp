@@ -84,6 +84,44 @@ function main() -> int {
     REQUIRE(*result == 8);
 }
 
+TEST_CASE("Comma declarations: a for's names end with the loop", "[parser][declarations]") {
+    const std::string all = diagnosticsOf(R"(
+function main() -> int {
+    for (int i = 0, n = 3; i < n; ++i) { }
+    return n;
+}
+)");
+    CHECK(diagnosticsHave(all, "Undefined variable 'n'"));
+}
+
+TEST_CASE("Comma declarations: a field list takes no initializer and no repeated name", "[parser][declarations]") {
+    CHECK(diagnosticsHave(diagnosticsOf("struct P { int x, y = 2; }\nfunction main() -> int { return 0; }\n"),
+                          "Expected ';', got '='"));
+    CHECK(diagnosticsHave(diagnosticsOf("struct P { int x, x; }\nfunction main() -> int { return 0; }\n"),
+                          "struct 'P' already has a field 'x'"));
+    CHECK(diagnosticsHave(diagnosticsOf("struct<T> G { T y; int y; }\nfunction main() -> int { return 0; }\n"),
+                          "struct 'G' already has a field 'y'"));
+}
+
+// Each of these keeps one declaration, so the names after the first would be lost without a word.
+TEST_CASE("Comma declarations: refused where only one declaration can stand", "[parser][declarations]") {
+    CHECK(diagnosticsHave(diagnosticsOf("function main() -> int { if (true) int a = 1, b = 2; return 0; }\n"),
+                          "must be a statement of a block"));
+    CHECK(diagnosticsHave(diagnosticsOf(R"(
+import std;
+#graft parse_stmt("int a = 1, b = 2;");
+function main() -> int { return a; }
+)"),
+                          "this declares several names"));
+    CHECK(diagnosticsHave(diagnosticsOf(R"(
+import std;
+function keep(Syntax d) -> Syntax { return d; }
+@keep int a = 1, b = 2;
+function main() -> int { return a; }
+)"),
+                          "a decorator decorates one declaration"));
+}
+
 // print takes anything that has a to_string: a user type with its own, and the primitives the
 // string module renders. The second form ends with the given string instead of a newline.
 TEST_CASE("print: anything with a to_string", "[print]") {

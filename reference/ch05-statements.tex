@@ -69,9 +69,13 @@ int g1 = 1, g2, g3 = g1 + 2;
 const int K1 = 5, K2 = K1 * 2;
 \end{lstlisting}
 
-The initialization and step clauses of a C-style \texttt{for} take a single
-declaration or expression: \texttt{for (int i = 0, j = 10; ...)} and
-\texttt{i++, j--} do not parse.
+So do a struct's fields (\texttt{struct P \{ double x, y; \}}), which take no
+initializers, and the initialization of a C-style \texttt{for}
+(\texttt{for (int i = 0, j = 10; ...)}). The step of a \texttt{for} is a single
+expression: \texttt{i++, j--} does not parse.
+
+The type written is the whole type of every name: \texttt{int* p = \&v, q = \&v;}
+declares two pointers, where C would make \texttt{q} an \texttt{int}.
 
 \subsection{Global Variable Declarations}
 

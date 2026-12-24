@@ -1061,10 +1061,12 @@ struct Point {
 }
 
 struct Rectangle {
-    Point top_left;
-    Point bottom_right;
+    Point top_left, bottom_right;
 }
 \end{lstlisting}
+
+Several fields of one type can share a declaration, as \texttt{Rectangle}'s do. They
+are separate fields, in the order written.
 
 \subsection{Scoped Type Aliases}
 

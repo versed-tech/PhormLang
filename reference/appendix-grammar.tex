@@ -186,7 +186,7 @@ type-name       ::= TYPE-IDENT ['<' type-list '>']
 \begin{verbatim}
 struct-decl ::= 'struct' [template-params] identifier
                 '{' {field-decl | scoped-using} '}' [';']
-field-decl   ::= type identifier ';'
+field-decl   ::= type identifier {',' identifier} ';'
 scoped-using ::= 'using' identifier '=' type ';'
 
 union-decl ::= 'union' [template-params] identifier
@@ -360,8 +360,8 @@ loop-stmt ::= 'while' '(' expression ')' statement
 
 for-c-style ::= 'for' '(' [for-init] ';' [expression] ';' [expression] ')'
                 statement
-for-init    ::= [type] identifier '=' expression
--- One variable; a comma is not allowed in the init or the step.
+for-init    ::= var-decl (its ';' the one above) | identifier '=' expression
+-- A comma is not allowed in the step.
 
 for-range ::= 'for' expression ('..' | '..=') expression ':' identifier block
 for-each  ::= 'for' expression ':' ['const'] identifier [',' identifier] block

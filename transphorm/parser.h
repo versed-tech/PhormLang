@@ -186,6 +186,11 @@ public:
     // Push `stmt` onto a block's statement list, then the sibling declarations of a comma
     // declaration it began (reporting siblings left by a body that was no list's statement).
     void appendStatement(std::vector<std::unique_ptr<Node>>& list, std::unique_ptr<Node> stmt);
+    // Where only one declaration can stand: report the siblings waiting, if any, and drop them.
+    void refuseSiblings(const char* message);
+    // `$T a, b;` in a quote: the spliced type (null: none) on the declaration just parsed and on
+    // the siblings it left waiting.
+    void attachTypeSplice(Node& decl, std::unique_ptr<Node> typeSplice);
 
     // Generic type parameter scope: user name → TYPE_PARAM pointer (e.g., "B" → $0, "T" → $1)
     // Active only during parsing of a generic declaration's signature + body.
@@ -271,7 +276,9 @@ public:
     // A statement from a macro's text. The expansion of a decorator or a #graft lands
     // at a module's top level, so the top level's forms are accepted as well: `export`,
     // the `#on_entry` / `#on_exit` hooks, an `#inline` / `#noinline` declaration and `#assert`.
+    // One statement only: a declaration of several names is refused.
     std::unique_ptr<Node> parseSplicedStatement();
+    std::unique_ptr<Node> parseSplicedStatementBody();
     // `#inline` / `#noinline` / `#nodiscard` (one or more) and the `function` or `operator` they
     // mark, `current` on the first. Null when neither keyword follows (reported) or the
     // declaration did not parse.

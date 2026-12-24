@@ -1140,6 +1140,7 @@ public:
     // checkStructDecl runs once in registration and again as a statement, and a length that
     // does not fold is reported once.
     std::unordered_set<const Node*> structBufferLengthsChecked_;
+    std::unordered_set<const Node*> structFieldNamesChecked_;   // a repeated field is reported once
     // Auto globals with a literal-only initializer, deduced in registerDeclarations, so a
     // later declaration sees their type; the statement pass does not check them again.
     std::unordered_set<const Node*> globalsCheckedEarly_;

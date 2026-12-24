@@ -8056,7 +8056,21 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
     }
 }
 
+// A second field of one name could never be reached: `p.x` finds the first. A generic's fields
+// under a `#if` are not looked at, since two branches may each declare the name.
+static void reportRepeatedFields(const Node& sd, DiagnosticEngine& diag) {
+    std::unordered_set<ISymbol> seen;
+    for (const auto& fd : sd.structDecl.fieldDecls) {
+        if (!fd || fd->kind != NodeKind::FIELD_DECL) continue;
+        if (seen.insert(fd->fieldDecl.name).second) continue;
+        diag.error(Strng("struct '") + sd.structDecl.name.c_str() + "' already has a field '"
+                   + fd->fieldDecl.name.c_str() + "'", fd->getLocation(), "");
+    }
+}
+
 void TypeChecker::checkStructDecl(const Node& sd) {
+    if (structFieldNamesChecked_.insert(&sd).second) reportRepeatedFields(sd, diag);
+
     // Skip generic struct templates — specialized on use
     if (!sd.structDecl.typeParams.empty()) return;
 
