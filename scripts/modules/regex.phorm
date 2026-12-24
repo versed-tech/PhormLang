@@ -2547,6 +2547,7 @@ struct RequiredRun {
     string bytes;
     bool folded;        // it took a case-pair class
     CharClass before;   // every byte where a match may start with the run
+    size_t part;        // the first byte's index in RequiredWalk.parts
 }
 
 struct RequiredWalk {
@@ -2554,6 +2555,7 @@ struct RequiredWalk {
     RequiredRun run;
     RequiredRun best;
     CharClass last;     // the bytes that can stand right before the node walked next
+    int[] parts;        // the nodes walked, which a match goes through in turn
 }
 
 // Adds the bytes a match of node `idx` can end with to `out`; true when it can match nothing, so
@@ -2588,9 +2590,13 @@ function _last_bytes(Hir* h, int idx, CharClass* out) -> bool {
     }
 }
 
-// `byte` continues the run; `ends`, the bytes it can stand for.
-function _required_run_byte(RequiredWalk* w, u8 byte, const CharClass ends) -> void {
-    if (len(w.run.bytes) == 0) { w.run.before = w.last; }
+// `byte`, of node `idx`, continues the run; `ends`, the bytes it can stand for.
+function _required_run_byte(RequiredWalk* w, int idx, u8 byte, const CharClass ends) -> void {
+    if (len(w.run.bytes) == 0) {
+        w.run.before = w.last;
+        w.run.part = len(w.parts);
+    }
+    push(w.parts, idx);
     push_back(&w.run.bytes, char(byte));
     w.last = ends;
 }
@@ -2612,14 +2618,14 @@ function _extract_required_literal_helper(Hir* h, int node_idx, RequiredWalk* w)
         const u8 b = n.body.Literal.byte;
         CharClass ends;
         _class_set(&ends, b);
-        _required_run_byte(w, w.fold ? _ascii_lower(b) : b, ends);
+        _required_run_byte(w, node_idx, w.fold ? _ascii_lower(b) : b, ends);
         return;
     }
     if (w.fold && n.body.tag == HirBody::Class) {
         CharClass* pair = &h.classes[n.body.Class.class_idx];
         const u8 low = _class_is_case_fold_letter(pair);
         if (low != 0) {
-            _required_run_byte(w, low, *pair);
+            _required_run_byte(w, node_idx, low, *pair);
             w.run.folded = true;
             return;
         }
@@ -2639,19 +2645,24 @@ function _extract_required_literal_helper(Hir* h, int node_idx, RequiredWalk* w)
     // Any non-required structure (Star, Quest, Plus, Alt, Repeat,
     // Anchor, Empty, another class) -- flush the current literal run and start fresh.
     _required_run_flush(w);
+    push(w.parts, node_idx);
     CharClass ends;
     if (_last_bytes(h, node_idx, &ends)) { _class_add(&ends, &w.last); }
     w.last = ends;
 }
 
-// The longest required run, exact (`fold` false) or ASCII-case-folded.
-function _extract_required_literal(Hir* h, bool fold) -> RequiredRun {
+// The walk of `h` for its longest required run, `best`: exact (`fold` false) or ASCII-case-folded.
+function _required_walk(Hir* h, bool fold) -> RequiredWalk {
     RequiredWalk w;
     w.fold = fold;
     _class_set_range(&w.last, 0, 255);
     _extract_required_literal_helper(h, h.root, &w);
     _required_run_flush(&w);
-    return w.best;
+    return w;
+}
+
+function _extract_required_literal(Hir* h, bool fold) -> RequiredRun {
+    return _required_walk(h, fold).best;
 }
 
 // Find a rare INNER
@@ -2821,17 +2832,22 @@ function _hir_has_anchor(Hir* h) -> bool {
     return false;
 }
 
-// Build the reversed-prefix HIR : a Concat of rev(kid) for the top-level
-// concat's first `prefix_kids` children, in REVERSE order. Compiled by the
-// caller (hir_to_nfa) into an NFA that matches the prefix when fed input
-// backward. out.root = -1 if the prefix has a non-reversible node.
-export function _build_reverse_prefix(Hir* src, int prefix_kids) -> Hir {
+// A HIR with no nodes yet over `src`'s classes and names, for a reversed copy of it.
+function _hir_over(const Hir* src) -> Hir {
     Hir out;
     out.classes = src.classes;   // deep-copied shared class list
     out.uclasses = src.uclasses;
     out.names = src.names;
     out.flags = src.flags;
-    out.num_capture_groups = 0;
+    return out;
+}
+
+// Build the reversed-prefix HIR : a Concat of rev(kid) for the top-level
+// concat's first `prefix_kids` children, in REVERSE order. Compiled by the
+// caller (hir_to_nfa) into an NFA that matches the prefix when fed input
+// backward. out.root = -1 if the prefix has a non-reversible node.
+export function _build_reverse_prefix(Hir* src, int prefix_kids) -> Hir {
+    Hir out = _hir_over(src);
     out.root = -1;
     int root = src.root;
     while (root >= 0 && root < int(len(src.nodes)) &&
@@ -2863,12 +2879,7 @@ export function _build_reverse_prefix(Hir* src, int prefix_kids) -> Hir {
 // Its assertions are the reversed ones, which the reverse DFA's look-around resolves
 // against the bytes on either side as it reads backward.
 function _build_reverse_hir(Hir* src) -> Hir {
-    Hir out;
-    out.classes = src.classes;
-    out.uclasses = src.uclasses;
-    out.names = src.names;
-    out.flags = src.flags;
-    out.num_capture_groups = 0;
+    Hir out = _hir_over(src);
     out.root = _rev_node(src, src.root, &out);
     return out;
 }
@@ -3509,32 +3520,51 @@ function _hir_is_prefilter_only(Hir* h, int node_idx, bool case_fold) -> bool {
     return false;
 }
 
-// Detect Alt[lit1, lit2, ...] shape. Returns true (and
-// populates `out`) when HIR root is exactly an alternation of
-// pure-literal arms, each ≥ 2 bytes. Up to 8 arms.
+// The literals `ni` can be, in the order a match prefers them, each appended to every one of `out`:
+// a literal's one, an alternation's arms, a concatenation's products -- `(Chrome|Firefox)/1` is
+// `Chrome/1` and `Firefox/1`. False when it is not made of literals or has more than `limit`.
+function _expand_literals(const Hir* h, int ni, size_t limit, string[]* out) -> bool {
+    const HirNode* n = &h.nodes[ni];
+    switch (n.body.tag) {
+    case HirBody::Literal:
+        for *out : s { push_back(s, char(n.body.Literal.byte)); }
+        return true;
+    case HirBody::Group: return _expand_literals(h, n.body.Group.child, limit, out);
+    case HirBody::Concat:
+        for n.body.Concat.kids : k {
+            if (!_expand_literals(h, *k, limit, out)) { return false; }
+        }
+        return true;
+    case HirBody::Alt: {
+        string[] all;
+        for *out : s {
+            for n.body.Alt.kids : k {
+                string[] arm = [*s];
+                if (!_expand_literals(h, *k, limit, &arm)) { return false; }
+                for arm : a { push(all, *a); }
+                if (len(all) > limit) { return false; }
+            }
+        }
+        *out = move(all);
+        return true;
+    }
+    default: return false;
+    }
+}
+
+// Whether the whole pattern is 2 to 8 literals, the longest of 2 bytes or more: into `out`, in the
+// order a match prefers them.
 function _extract_alt_literals(Hir* h, string[]* out) -> bool {
     if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return false; }
-    HirNode root = h.nodes[h.root];
-    int alt_node = h.root;
-    if (root.body.tag == HirBody::Group) {
-        alt_node = root.body.Group.child;
-        if (alt_node < 0 || alt_node >= len(h.nodes)) { return false; }
-        root = h.nodes[alt_node];
+    string[] all = [""];
+    if (!_expand_literals(h, h.root, 8, &all) || len(all) < 2) { return false; }
+    size_t longest = 0;
+    for all : s {
+        if (empty(*s)) { return false; }
+        if (len(*s) > longest) { longest = len(*s); }
     }
-    if (root.body.tag != HirBody::Alt) { return false; }
-    HirChildren cc = root.body.Alt;
-    int nk = int(len(cc.kids));
-    if (nk < 2 || nk > 8) { return false; }
-    size_t maxlen = 0;
-    for 0..nk : i {
-        string lit;
-        if (!_hir_to_pure_literal(h, cc.kids[i], &lit)) { return false; }
-        if (empty(lit)) { return false; }
-        if (len(lit) > maxlen) { maxlen = len(lit); }
-        push(out, lit);
-    }
-    if (maxlen < 2) { return false; }
-    return true;
+    *out = move(all);
+    return longest >= 2;
 }
 
 // True iff `a` is a PROPER prefix of `b` (len(a) < len(b) and b starts
@@ -8161,6 +8191,36 @@ function _fp_tune(Nfa* nfa, char* input, size_t input_len, size_t pos) -> void {
     _fp_set_offsets(nfa, _four_rarest_offsets(&weight));
 }
 
+// The length of the literal standing at candidate `p`, or 0.
+function _alt_lit_at(Nfa* nfa, char* input, size_t n, size_t p) -> size_t {
+    const u8 c = _teddy_buckets(&nfa.alt_lo0[0], &nfa.alt_offs[0], input, p);
+    for nfa.alt_literals : lit, i {
+        if ((c & (u8(1) << u8(i))) == 0) { continue; }
+        const size_t m = len(*lit);
+        if (p + m <= n && memcmp(input +@ p, data(*lit), m) == 0) { return m; }
+    }
+    return 0;
+}
+
+// How many lines of d[0..n) hold one of the literals, none of which has a '\n': on from the next
+// line after each, where no match's start need be found.
+function _alt_lit_count_lines(Nfa* nfa, char* d, size_t n) -> size_t {
+    if (!nfa.alt_tuned && n >= FP_TUNE_BYTES) { _alt_lit_tune(nfa, d, 0); }
+    size_t count = 0;
+    TeddyScan sc = _teddy_scan_at(0);
+    while (true) {
+        const size_t p = _teddy_next(&nfa.alt_lo0[0], &nfa.alt_offs[0], d, n, &sc);
+        if (p >= n) { return count; }
+        const size_t m = _alt_lit_at(nfa, d, n, p);
+        if (m == 0) { continue; }
+        ++count;
+        const size_t end = p + m;
+        const size_t stop = end + memchr(d +@ end, n - end, '\n');
+        if (stop >= n) { return count; }
+        sc = _teddy_scan_at(stop + 1);
+    }
+}
+
 // AltLit's scan: the first position at or after `at` where one of the alternate literals
 // (each in its own bucket) occurs, and that literal's length.
 function _alt_lit_verify_scan(Nfa* nfa, char* input, size_t input_len,
@@ -8168,19 +8228,14 @@ function _alt_lit_verify_scan(Nfa* nfa, char* input, size_t input_len,
     if (!nfa.alt_tuned && input_len - at >= FP_TUNE_BYTES) { _alt_lit_tune(nfa, input, at); }
     u8* tbl = &nfa.alt_lo0[0];          // 8 x 16B tables, contiguous
     TeddyScan sc = _teddy_scan_at(at);
-    int nlits = int(len(nfa.alt_literals));
     while (true) {
         size_t p = _teddy_next(tbl, &nfa.alt_offs[0], input, input_len, &sc);
         if (p >= input_len) { break; }
-        u8 c = _teddy_buckets(tbl, &nfa.alt_offs[0], input, p);
-        for 0..nlits : li {
-            if ((c & (u8(1) << u8(li))) == 0) { continue; }
-            size_t llen = len(nfa.alt_literals[li]);
-            if (p + llen <= input_len && memcmp(u8*(input) +@ p, data(nfa.alt_literals[li]), llen) == 0) {
-                *out_pos = p;
-                *out_lit_len = llen;
-                return true;
-            }
+        const size_t m = _alt_lit_at(nfa, input, input_len, p);
+        if (m != 0) {
+            *out_pos = p;
+            *out_lit_len = m;
+            return true;
         }
     }
     *out_pos = input_len;
@@ -12057,6 +12112,74 @@ export function next_required(const Re* r, const MemmemFinder* finder, const cha
     }
 }
 
+// What a match has before required_text, to be matched backward from where the text stands: whether
+// a line holds a match then takes the bytes around the text, not the line from its start.
+// (Not for finding the leftmost match: a later one can be confirmed before an earlier.)
+export struct RequiredPrefix {
+    bool usable;      // false: try the whole line
+    bool last;        // a match ends with the text
+    bool crosses;     // what is before the text can take a '\n'
+    Nfa nfa;          // it, reversed
+    LazyDfa dfa;
+}
+
+// Whether a node of `h` can match a '\n'.
+function _hir_takes_newline(const Hir* h) -> bool {
+    for h.nodes : const n {
+        switch (n.body) {
+            case HirBody::Literal(l): if (l.byte == u8('\n')) { return true; }
+            case HirBody::Class(c): if (_class_test(&h.classes[c.class_idx], '\n')) { return true; }
+            case HirBody::UClass(u): if (contains(h.uclasses[u.uclass_idx], u32('\n'))) { return true; }
+            default:
+        }
+    }
+    return false;
+}
+
+export function required_prefix(Re* r) -> RequiredPrefix {
+    RequiredPrefix p;
+    if (!r._nfa.required_literal_enabled || !r._dfa.supported) { return p; }
+    // A line stands for the text here, so an assertion on the text's own ends is not the line's.
+    for r._hir.nodes : n {
+        if (n.body.tag != HirBody::Anchor) { continue; }
+        const u8 kind = n.body.Anchor.kind;
+        if (kind == ANCHOR_START_OF_STRING || kind == ANCHOR_END_OF_STRING) { return p; }
+    }
+    const RequiredWalk w = _required_walk(&r._hir, false);
+    if (w.best.part == 0 || find(w.best.bytes, '\n') != NPOS) { return p; }
+    Hir before = _hir_over(&r._hir);
+    HirChildren parts;
+    for (size_t i = w.best.part; i > 0; --i) { push(&parts.kids, _rev_node(&r._hir, w.parts[i - 1], &before)); }
+    before.root = _hir_push(&before, HirBody::Concat(parts));
+    p.nfa = hir_to_nfa(&before);
+    p.dfa = _dfa_build_scaffold(&p.nfa, false, true, false, true);
+    p.usable = p.dfa.supported;
+    p.last = w.best.part + len(w.best.bytes) == len(w.parts);
+    p.crosses = _hir_takes_newline(&before);
+    return p;
+}
+
+export enum Holds : u8 { No, Yes, Unsure }
+
+// Whether required_text at d[at] is part of a match within its line of d[0, n). No line that starts
+// before `low`, a line's start itself, is looked at. Unsure: a DFA gave up; match the line.
+export function required_holds(Re* r, RequiredPrefix* p, char* d, size_t n, size_t low, size_t at) -> Holds {
+    if (p.crosses) {
+        size_t start = at;
+        while (start > low && d[start - 1] != '\n') { --start; }
+        low = start;
+    }
+    const size_t from = _dfa_run_rev(&p.dfa, &p.nfa, d, n, at, low);
+    if (_dfa_stopped(&p.dfa)) { return Holds::Unsure; }
+    if (from == NPOS) { return Holds::No; }
+    if (p.last) { return Holds::Yes; }
+    // What follows the text does not depend on where the match started, so any start will do.
+    const size_t stop = at + memchr(d +@ at, n - at, '\n');
+    const size_t end = _dfa_run_at(&r._dfa, &r._nfa, d, stop, from);
+    if (_dfa_stopped(&r._dfa)) { return Holds::Unsure; }
+    return end == NPOS ? Holds::No : Holds::Yes;
+}
+
 // How many places in the `n` bytes at `subject` a search has to look closer at, counted up to
 // `limit`: the fingerprint's candidates, or `limit` where there is no fingerprint to skip by. A
 // caller weighs it against another way to the matches, such as the lines holding required_text.
@@ -12097,6 +12220,11 @@ export function count_lines_bytes(char* subject, size_t n, Re r, CaptureSet* out
     if (len(whole) > 0 && memchr(data(&whole), len(whole), '\n') == len(whole)) {
         return count_lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1,
                                    r._nfa.prefilter_rare2, r._nfa.prefilter_case_insensitive);
+    }
+    if (_select_engine(&r, false) == EngineKind::AltLit) {
+        bool within = true;   // no literal runs over a line's end
+        for r._nfa.alt_literals : lit { within = within && memchr(data(*lit), len(*lit), '\n') == len(*lit); }
+        if (within) { return _alt_lit_count_lines(&r._nfa, subject, n); }
     }
     size_t count = 0;
     size_t line = 0;   // no line before the one starting here holds a match not counted

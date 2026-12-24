@@ -172,6 +172,112 @@ function t_required_before() -> int {
     return f;
 }
 
+// Whether a line of `text` from `start` to `stop` holds a match, asked where the required text stands.
+function _line_holds(string* text, size_t start, size_t stop, regex.Re* r, RequiredPrefix* p) -> bool {
+    const string_view lit = required_text(r);
+    const MemmemFinder finder = MemmemFinder(data(&lit), len(lit));
+    char* d = data(text);
+    size_t at = next_required(r, &finder, d, stop, start);
+    while (at < stop) {
+        const Holds holds = required_holds(r, p, d, len(text), start, at);
+        if (holds == Holds::Unsure) { return match_bytes(d +@ start, stop - start, *r); }
+        if (holds == Holds::Yes) { return true; }
+        at = next_required(r, &finder, d, stop, at + 1);
+    }
+    return false;
+}
+
+// The lines that match, found from the required text, are those that match read whole.
+function t_required_holds() -> int {
+    int f = 0;
+    regex.Re opens = /xyz[ab]+/;
+    regex.Re text_start = /\A[ab]+xyz/m;
+    regex.Re closes = /[ab]+xyz/;
+    regex.Re line_end = /[ab]+xyz$/m;
+    f += ok("no text before the required text", !required_prefix(opens).usable);
+    f += ok("the text's own ends", !required_prefix(text_start).usable);
+    f += ok("the text at the end", required_prefix(closes).last);
+    f += ok("and not", !required_prefix(line_end).last);
+
+    const char*[] patterns = ["[ab]+xyz", "[^a]xyz", "(?:a|b?)xyz", "a?b*xyz[ab]", "[ab]{2}xyz", "(?:ab|xy)+xyz",
+                              "\\bxyz", "[a\\n]xyz", ".xyz", "(?s).xyz", "[ax]?\\Bxyz", "(a|)(b|x)xyz", "x*xyz",
+                              "[\\x{e9}a]xyz", "\\w(?:xyz)z*", "[ab]xyz.*bxyz", "^[ab]*xyz", "[ab]xyz\\s?$",
+                              "[^b]*xyz[^a]+b", "(?-u:\\b)[az]xyz\\b", "(?:^|a)xyz(?:b|$)", ".*xyz[ab]xyz"];
+    const char*[] pieces = ["a", "b", "x", "xyz", "xyz", "\n", "\xC3\xA9", "z"];
+    u32 seed = 11;
+    int wrong = 0;
+    int hits = 0;
+    int tried = 0;
+    for patterns : p {
+        string plain = *p;
+        regex.Re r = must(re_compile(plain, "m"));
+        regex.Re oracle = must(re_compile(`(?:{plain})|Q{{9}}`, "m"));
+        RequiredPrefix prefix = required_prefix(r);
+        if (!prefix.usable) { print(`/{plain}/ is not tried from its required text`); ++wrong; continue; }
+        for 0..100 : _ {
+            string subject;
+            for 0..16 : _ {
+                seed = seed * 1103515245 + 12345;
+                subject << pieces[(seed >> 16) % 8];
+            }
+            size_t start = 0;
+            while (start <= len(subject)) {
+                const size_t stop = start + memchr(data(subject) +@ start, len(subject) - start, '\n');
+                const bool want = match_bytes(data(subject) +@ start, stop - start, oracle);
+                ++tried;
+                if (want) { ++hits; }
+                if (_line_holds(subject, start, stop, &r, &prefix) != want) {
+                    if (wrong == 0) { print(`/{plain}/ on "{subject}", its line at {start}: {!want}, want {want}`); }
+                    ++wrong;
+                }
+                start = stop + 1;
+            }
+        }
+    }
+    f += eq_i("the same lines as read whole", wrong, 0);
+    f += ok("some of both", hits > tried / 10 && hits < tried * 9 / 10);
+    return f;
+}
+
+// A pattern that is a few words, an alternation's neighbours pulled into its arms, against the same
+// pattern with an arm no text here matches, which is not one.
+function t_word_sets() -> int {
+    const char*[] patterns = ["(?:Chrome|Firefox)/1", "abcd|bcda", "(?:ab|abc)(?:cd|dabc)", "x(?:yab|yaba|zz)c",
+                              "(?:ab|ba)(?:ab|ba)", "(?:abcd|a\\nbc)", "(ab|b)(cdab)", "(?i)(?:abc|bcd)a", "(?:|a)bcda"];
+    const char*[] pieces = ["a", "b", "c", "d", "ab", "\n", "x", "y", "zz", "Chrome/", "Firefox/1", "1"];
+    u32 seed = 5;
+    int wrong = 0;
+    int tried = 0;
+    int hits = 0;
+    for patterns : p {
+        string plain = *p;
+        regex.Re r = must(re_compile(plain, ""));
+        regex.Re oracle = must(re_compile(`(?:{plain})|Q{{9}}`, ""));
+        for 0..24 : k {
+            string text;
+            for 0..(k < 22 ? 30 : 600) : _ {
+                seed = seed * 1103515245 + 12345;
+                text << pieces[(seed >> 16) % 12];
+            }
+            regex.CaptureSet caps;
+            regex.ReCache cache;
+            regex.CaptureSet caps2;
+            regex.ReCache cache2;
+            const size_t got = count_lines_bytes(data(&text), len(text), r, &caps, &cache);
+            const size_t want = count_lines_bytes(data(&text), len(text), oracle, &caps2, &cache2);
+            ++tried;
+            if (want > 0) { ++hits; }
+            if (got != want || _seen(text, r) != _seen(text, oracle)) {
+                if (wrong == 0) { print(`/{plain}/ on "{text}": {got} lines, want {want}`); }
+                ++wrong;
+            }
+        }
+    }
+    int f = eq_i("the lines and matches of a pattern that is not a few words", wrong, 0);
+    f += ok("some of both", hits > tried / 10 && hits < tried);
+    return f;
+}
+
 // A search from near the last match does not look for the required text first: the matches are
 // the same with the next one near, far, and not there, the required text there or not.
 function t_near() -> int {
@@ -248,6 +354,8 @@ function main() -> int {
     fails += t_anchors();
     fails += t_required();
     fails += t_required_before();
+    fails += t_required_holds();
+    fails += t_word_sets();
     fails += t_near();
     fails += t_count_lines();
     fails += t_split();

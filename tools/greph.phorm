@@ -21,6 +21,7 @@ import atomic;
 import fs;
 import memory;
 import optional;
+import os;
 import regex;
 import result;
 import simd_scan;
@@ -396,6 +397,8 @@ struct Searcher {
     size_t sampled;    // of SAMPLE_BYTES
     size_t holding;    // lines of the sample holding the required text
     size_t stops;      // places in the sample a search has to look closer at
+    regex.RequiredPrefix prefix;
+    bool prefix_made;
 }
 destructor Searcher {
     free(this.buf);
@@ -440,6 +443,51 @@ function tries_lines(Searcher* s, char* d, size_t n) -> bool {
         s.sampled += take;
     }
     return s.holding <= s.stops;
+}
+
+// Misses of required_lines before it matches the whole line it is on: each may read the line, and a
+// long one can hold the text many times.
+const size_t MAX_MISSES = 32;
+
+// matching_lines from the text every match contains: each place it stands is tried backward and
+// forward from there, so a line that does not match costs a few bytes around it. The lines' count;
+// the lines themselves into `out`, unless null.
+function required_lines(Searcher* s, char* d, size_t n, size_t limit, Line[]* out) -> size_t {
+    const string_view needle = required_text(&s.re);
+    const MemmemFinder finder = MemmemFinder(data(&needle), len(needle));
+    size_t count = 0;
+    size_t low = 0;    // the start of the first line not yet settled
+    size_t at = 0;
+    size_t misses = 0;
+    while (count < limit) {
+        at = next_required(&s.re, &finder, d, n, at);
+        if (at >= n) { break; }
+        Holds holds = required_holds(&s.re, &s.prefix, d, n, low, at);
+        if (holds == Holds::No) {
+            ++misses;
+            if (misses < MAX_MISSES) { ++at; continue; }
+            holds = Holds::Unsure;
+        }
+        misses = 0;
+        Line l;
+        if (out !=@ null || holds == Holds::Unsure) { l.start = line_start(d, at, low); }
+        l.stop = line_end(d, at, n);
+        at = l.stop + 1;
+        low = at;
+        if (holds == Holds::Unsure && !match_bytes(d +@ l.start, l.stop - l.start, s.re)) { continue; }
+        ++count;
+        if (out !=@ null) { push(out, l); }
+    }
+    return count;
+}
+
+// Whether required_lines can take the pattern.
+function has_prefix(Searcher* s) -> bool {
+    if (!s.prefix_made) {
+        s.prefix = required_prefix(&s.re);
+        s.prefix_made = true;
+    }
+    return s.prefix.usable;
 }
 
 // The matching lines of d[0, n), which starts at the start of a line, at most `limit`. `holding`:
@@ -517,19 +565,26 @@ function wants_one(const Options* o) -> bool {
     return o.show == Show::FilesWith || o.show == Show::FilesWithout || o.show == Show::Quiet;
 }
 
+function prints_lines(const Options* o) -> bool { return o.show == Show::Lines || o.show == Show::OnlyMatching; }
+
 function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool walked, Part* p) -> void {
     char* at = d +@ p.from;
     const size_t n = p.to - p.from;
-    p.binary = !o.text && memchr(at, n, 0) < n;
+    // A file named is searched whatever it holds: a NUL only keeps its lines from being printed.
+    p.binary = !o.text && (walked || prints_lines(o)) && memchr(at, n, 0) < n;
     if (p.binary && walked) { return; }
     const bool by_line = o.by_line || (o.has_dollar && memchr(at, n, '\r') < n);
     const bool holding = tries_lines(s, at, n);
-    if (o.show == Show::Count && !o.invert && o.max_count == NPOS && !by_line && !holding) {
-        p.count = count_lines_bytes(at, n, s.re, &s.caps, &s.cache);
+    const bool from_text = holding && !by_line && has_prefix(s);
+    if (o.show == Show::Count && !o.invert && o.max_count == NPOS && !by_line && (from_text || !holding)) {
+        p.count = from_text ? required_lines(s, at, n, NPOS, null)
+                            : count_lines_bytes(at, n, s.re, &s.caps, &s.cache);
         return;
     }
     const size_t limit = wants_one(o) ? 1 : o.max_count;
-    matching_lines(s, at, n, by_line, holding, o.invert ? NPOS : limit, &p.lines);
+    const size_t most = o.invert ? NPOS : limit;
+    if (from_text) { required_lines(s, at, n, most, &p.lines); }
+    else { matching_lines(s, at, n, by_line, holding, most, &p.lines); }
     if (o.invert) { p.lines = other_lines(at, n, p.lines, limit); }
     p.count = len(p.lines);
     size_t counted = 0;
@@ -604,7 +659,7 @@ function gather(const Options* o, Part[]&& parts, bool walked, bool streamed) ->
 }
 
 function shows_numbers(const Options* o) -> bool {
-    return o.line_numbers && (o.show == Show::Lines || o.show == Show::OnlyMatching);
+    return o.line_numbers && prints_lines(o);
 }
 
 // The lines to print of a buffer. A binary one the walk found holds none.
@@ -666,7 +721,7 @@ function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool wal
     p.from = first;
     p.to = stop < n ? stop + 1 : n;
     search_part(o, s, d, shows_numbers(o), walked, p);
-    if (o.show != Show::Lines && o.show != Show::OnlyMatching) { return; }
+    if (!prints_lines(o)) { return; }
     size_t bytes = 0;
     for p.lines : l { bytes += l.stop - l.start; }
     reserve(&p.text, bytes);
@@ -1462,7 +1517,7 @@ function main(int argc, char** argv) -> int {
     o.before = positive(a, "before-context", around);
     o.after = positive(a, "after-context", around);
     o.threads = int(positive(a, "threads", 0));
-    if (o.threads == 0) { o.threads = thread_count(); }
+    if (o.threads == 0) { o.threads = allowed_cpus(); }
     o.colour = colour == "always" || (colour == "auto" && terminal);
     o.line_numbers = (terminal || get_flag(a, "line-number")) && !get_flag(a, "no-line-number");
     o.heading = contains(a.values, string_view("heading")) ? get_flag(a, "heading") : terminal;

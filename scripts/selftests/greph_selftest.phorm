@@ -137,6 +137,9 @@ function t_tree(const Tool* t) -> int {
     f += eq_s("--files-without-match", said(t, ["--files-without-match", "needle", "repo/docs"]),
               "0|repo/docs/final.md\n");
     f += eq_s("a binary file named", said(t, ["needle", "repo/bin.dat"]), "0|binary file matches\n");
+    f += eq_s("its lines counted", said(t, ["-c", "needle", "repo/bin.dat"]), "0|1\n");
+    f += eq_s("its name", said(t, ["-l", "needle", "repo/bin.dat"]), "0|repo/bin.dat\n");
+    f += eq_s("and not one the walk finds", said(t, ["-c", "--no-ignore", "needle", "-g", "bin.dat", "repo"]), "1|");
     return f;
 }
 
@@ -162,6 +165,10 @@ function t_large(const Tool* t) -> int {
         big << " and some more text\n";
     }
     put(t, "big.txt", big);
+    string many;
+    for 0..100 : _ { many << "a/users/12 "; }
+    many << "b/users/34x";
+    put(t, "long.txt", "a/users/x\n" + many + "\n/users/7x\nc/users/7x\nd/users/8x\n");
     Ran one = greph(t, ["-n", "-j1", "seven", "big.txt"], "");
     Ran eight = greph(t, ["-n", "-j8", "seven", "big.txt"], "");
     f += eq_s("its first line", substr(one.out, 0, find(one.out, '\n')), "1:line 0 seven and some more text");
@@ -177,6 +184,11 @@ function t_large(const Tool* t) -> int {
     Ran by_match = greph(t, ["-n", "(seven|eight) and [a-z]+ more", "big.txt"], "");
     f += ok("its matches' lines", by_match.out == one.out);
     f += eq_s("the others", said(t, ["-vc", "(seven|eight) and [a-z]+ more", "big.txt"]), "0|257142\n");
+    // The text every match contains, tried from where it stands: what comes before it, then what comes after.
+    Ran from_text = greph(t, ["-n", "[0-9]+ seven and", "big.txt"], "");
+    f += ok("the lines around its text", from_text.out == one.out);
+    f += eq_s("a line of many places and one match", said(t, ["-nm2", "[a-z]/users/[0-9]+x", "long.txt"]), "0|2:" + many + "\n4:c/users/7x\n");
+    f += eq_s("the others up to -m", said(t, ["-nvm2", "[a-z]/users/[0-9]+x", "long.txt"]), "0|1:a/users/x\n3:/users/7x\n");
     return f;
 }
 
