@@ -422,3 +422,54 @@ TEST_CASE("InlineGrowth: a large function stops expanding hot-only calls past it
     CHECK_FALSE(functionHasCall(smallFn, "early@int"));
     CHECK(functionHasCall(bigFn, "early@int"));
 }
+
+// The limit is spent in source order. `many` has spent it on straight-line expansions before its
+// loop, which calls leaves (`hot`: arithmetic only, and `wrap`, whose one call is to `hot`) and a
+// body that keeps a call (`far`). The call to a leaf is what can keep the loop scalar, so it
+// still expands (inline-growth-loop-leaf); the other does not.
+TEST_CASE("InlineGrowth: a leaf in a loop expands past the limit, a body with calls does not",
+          "[inline][growth]") {
+    if (!testAutoInlines()) return;   // -O0 and the [no-inline] gate config expand nothing
+    std::string src =
+        "function later(int x) -> int {\n"
+        "    if (x > 1000000) { return later(x - 1); }\n"
+        "    return x * 3;\n"
+        "}\n"
+        "function hot(int x) -> int {\n"
+        "    int a = x * 7 + 3;\n"
+        "    int b = a ^ (x << 2);\n"
+        "    int c = (a + b) * (a - b) + 11;\n"
+        "    int d = c ^ (a >> 1);\n"
+        "    int e = (d + a) * (c - b) ^ (d >> 3);\n"
+        "    int f = (e ^ c) * 13 + (b >> 2);\n"
+        "    int g = (f + d) * (e - a) ^ (f >> 5);\n"
+        "    return a + b + c + d + e + f + g;\n"
+        "}\n"
+        "function wrap(int x) -> int {\n"
+        "    int a = x * 11 + 5;\n"
+        "    int b = a ^ (x << 1);\n"
+        "    return hot(b) + a * b;\n"
+        "}\n"
+        "function far(int x) -> int {\n"
+        "    int a = x * 5 + 1;\n"
+        "    int b = a ^ (x << 3);\n"
+        "    return later(b) + a * b;\n"
+        "}\n"
+        "function mix(int x, int y) -> int { return ((x * 3 + y) ^ (x >> 2)) * 5 + (y ^ 9) - (x & 7); }\n"
+        "function many(int n) -> int {\n"
+        "    int s = n;\n";
+    for (int k = 0; k < 500; ++k) src += "    s = mix(s, " + std::to_string(k) + ");\n";
+    src +=
+        "    for (int i = 0; i < n; ++i) { s += hot(i) + wrap(i); s ^= far(i); }\n"
+        "    return s;\n"
+        "}\n"
+        "function main() -> int { return many(3) - many(3); }\n";
+    Runtime rt;
+    IR* ir = generateTestIR(rt, src.c_str());
+    REQUIRE(ir);
+    Function* fn = findFunctionByName(ir, "many");
+    REQUIRE(fn);
+    CHECK(functionHasCall(fn, "far@int"));
+    CHECK_FALSE(functionHasCall(fn, "hot@int"));
+    CHECK_FALSE(functionHasCall(fn, "wrap@int"));
+}

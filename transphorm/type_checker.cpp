@@ -4373,6 +4373,8 @@ void TypeChecker::analyzeForInline(const Node& node, InlineAnalysis& r) const {
         // counts as surviving -- unknown is not free.
         if (!node.call.resolvedCallable || !settledInline(node.call.resolvedCallable)) {
             r.survivingCallCount++;
+            const CallableInfo* ci = node.call.resolvedCallable;
+            if (!ci || !ci->inlineHotOnly || !ci->inlineLeaf) r.leafBody = false;
         }
         // Is this the function calling ITSELF? Counted separately so the
         // decision can admit a self-recursive body without admitting one that
@@ -4953,6 +4955,7 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
     facts.bodyStmts = result.stmtCount;
     facts.selfCalls = result.selfCallCount;
     facts.survivingCalls = result.survivingCallCount;
+    facts.leaf = result.leafBody;
     facts.fastPath = fastPathShapeOf(*fd.body, result);
     // An exported body cannot be deleted when its call sites expand -- importers still
     // need it -- so the called-once SHRINK does not apply to it. See
@@ -5636,6 +5639,7 @@ void TypeChecker::stampInlineFacts(CallableInfo& ci, const InlineSizeFacts& fact
     ci.inlineBodyStmts = facts.bodyStmts;
     ci.inlineSelfCalls = facts.selfCalls;
     ci.inlineSurvivingCalls = facts.survivingCalls;
+    ci.inlineLeaf = facts.leaf;
     ci.inlineAtLoop = facts.atLoop;
     ci.inlineOutsideLoop = facts.outsideLoop;
     ci.inlineBodyRemovable = facts.bodyRemovable;

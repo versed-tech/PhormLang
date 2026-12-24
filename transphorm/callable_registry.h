@@ -376,6 +376,10 @@ struct CallableInfo {
     // as unknown, never as "called once" -- reading it as one would expand every imported body
     // at every site on the strength of a field nobody filled in.
     int inlineSurvivingCalls = 0;
+    // Expanded at a site in a loop, does this body leave no call there? Every callee is inline
+    // or a hot-only leaf itself, as `*` of two quaternions is, whose one call builds the
+    // result. The growth limit gives such a body more room (IRGen::inlineGrowthExceeded).
+    bool inlineLeaf = false;
     // The fast-path shape (auto_inline_improvements.md 18.12): a guard and a short common path,
     // the rare path ONE call in return position (`append` over `_append_slow`), or a wrapper
     // returning a call to such a body (`append_cstr`). Labelled, not yet acted on.

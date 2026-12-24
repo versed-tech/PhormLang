@@ -220,7 +220,13 @@ bool IRGen::canExpandInline(const CallableInfo* callable, const InlineSiteArgs& 
 // the callee's size less the call statement's), so it is never refused here: in a function
 // forced past the limit by `#inline` bodies, `bit_cast` -- body 35, call 35 -- would stay a
 // CALL, and the call alone can keep a loop of math kernels from vectorizing.
-bool IRGen::inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, std::string& why) const {
+//
+// The limit is spent in source order, where gcc spends it on the best sites first, so a LEAF
+// (CallableInfo::inlineLeaf) at a site in a loop gets inline-growth-loop-leaf times as much of
+// it: that call may be all that keeps the loop scalar, as one of a vector or quaternion helper
+// does in a loop of geometry. A body with calls of its own leaves the loop scalar either way.
+bool IRGen::inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, size_t loopDepth,
+                                 std::string& why) const {
     if (inlineGrowthSelf_ < 0) return false;   // no own size: a lambda or synthesized body
     if (callable->selfCost < 0)
         throw std::runtime_error(std::string("inline growth limit: callee '") +
@@ -235,7 +241,9 @@ bool IRGen::inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost,
         if (ctx.callable) base = std::max(base, ctx.callable->selfCost);
     const int limit = static_cast<int>(static_cast<int64_t>(base) * (100 + growthPct) / 100);
     const int newSize = inlineGrowthSize_ + callable->selfCost;
-    if (newSize >= callable->selfCost && newSize > largeInsns && newSize > limit) {
+    static const int leafTimes = kInlineGrowthLoopLeaf.asInt();
+    const int64_t times = loopDepth > 0 && callable->inlineLeaf ? std::max(1, leafTimes) : 1;
+    if (newSize >= callable->selfCost && newSize > largeInsns * times && newSize > limit * times) {
         why = "size " + std::to_string(newSize) + " > limit " + std::to_string(limit) +
               " (base " + std::to_string(base) + ", own " + std::to_string(inlineGrowthSelf_) + ")";
         return true;
@@ -264,7 +272,7 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
     // exempts always_inline. Every expansion's size counts toward the tally (genInlineBody).
     if (verdict && inlinePolicyOf(callable) == CallableInfo::InlinePolicy::HotOnly) {
         std::string why;
-        if (inlineGrowthExceeded(callable, InlineCostUnits::siteCredit(types_, callable->signature), why)) {
+        if (inlineGrowthExceeded(callable, InlineCostUnits::siteCredit(types_, callable->signature), loopDepth, why)) {
             INLINE_DECISION_PRINT("[growth] in=%s callee=%s -> call (%s)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str(), why.c_str());

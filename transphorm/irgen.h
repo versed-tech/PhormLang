@@ -2791,7 +2791,8 @@ public:
     // Would expanding `callable` here take the function past gcc's large-function growth
     // limit? `why` names the numbers when it would. An expansion no bigger than the call it
     // replaces (`callsiteCost`, the price's unit) never would.
-    bool inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, std::string& why) const;
+    bool inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, size_t loopDepth,
+                              std::string& why) const;
     // An actor's or coroutine's body starts its growth tally from its own size (the
     // declaration's, set by the checker), as genFunction's does.
     void startSuspendableGrowthTally(ISymbol name, int selfCost);

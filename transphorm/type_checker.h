@@ -538,6 +538,8 @@ public:
         // Call boundaries that SURVIVE expanding this body -- a benefit input to the
         // per-callsite price, not a gate. See CallableInfo::inlineSurvivingCalls.
         int survivingCalls = 0;
+        // See CallableInfo::inlineLeaf.
+        bool leaf = false;
         // The prices at a loop site and outside any loop. See estimateInlineCost.
         InlinePrice atLoop;
         InlinePrice outsideLoop;
@@ -700,6 +702,7 @@ public:
         // `firstCall` being THE call, and a body with one inline call plus one surviving call
         // would make that pairing lie.
         int survivingCallCount = 0;
+        bool leafBody = true;   // no call but to an inline body or a hot-only leaf (CallableInfo::inlineLeaf)
         // A construct that disqualifies inlining WITHOUT being a call: a lambda / closure /
         // coroutine literal (a lifted nested function whose blocks belong to the enclosing
         // one) or a `spawn`. Those cases signal themselves by setting `hasCall`, which the

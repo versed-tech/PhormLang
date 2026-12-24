@@ -129,6 +129,7 @@ extern Flag kCallArgColorHint;        // SSA colouring: prefer a call argument's
 extern Flag kInlineLargeFunctionInsns;   // inliner: size past which a function is large (gcc large-function-insns)
 extern Flag kInlineLargeFunctionGrowth;  // inliner: % a large function may grow by inlining (gcc large-function-growth)
 extern Flag kInlineGrowthNoCost;   // inliner: an expansion no bigger than its call is not growth
+extern Flag kInlineGrowthLoopLeaf; // inliner: how many times the growth limit a leaf body in a loop may use
 extern Flag kSkipCse;
 extern Flag kSkipLicm;
 extern Flag kSkipLoadCse;
