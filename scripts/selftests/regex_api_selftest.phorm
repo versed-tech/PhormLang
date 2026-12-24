@@ -5,6 +5,8 @@ import array;
 import string;
 import testkit;
 import regex;
+import result;
+import simd_scan;
 import re;
 
 // regex's split, its views joined with `|`, so one string states the whole result.
@@ -110,6 +112,66 @@ function _stepped(string text, regex.Re r) -> size_t {
     return count;
 }
 
+// The places in `text` where a match of `r` can hold the text every match holds.
+function _holds_at(const string text, regex.Re r) -> string {
+    const string_view lit = required_text(&r);
+    const MemmemFinder finder = MemmemFinder(data(&lit), len(lit));
+    string out;
+    size_t at = next_required(&r, &finder, data(&text), len(text), 0);
+    while (at < len(text)) {
+        out << at << " ";
+        at = next_required(&r, &finder, data(&text), len(text), at + 1);
+    }
+    return out;
+}
+
+// What stands before the required text rules out places where it stands alone.
+function t_required_before() -> int {
+    int f = 0;
+    const string text = "/users/ 1/users/ a/users/ -/users/";   // at 0, 9, 18, 27
+    f += eq_s("a class", _holds_at(text, /[a-z]+\/users\//), "18 ");
+    f += eq_s("a negated class", _holds_at(text, /[^0-9]\/users\//), "18 27 ");
+    f += eq_s("a class that may be empty", _holds_at(text, /[a-z]*\/users\//), "0 9 18 27 ");
+    f += eq_s("one after a class", _holds_at(text, /[0-9][a-z]*\/users\//), "9 18 ");
+    f += eq_s("either arm's end", _holds_at(text, /(?:x1|[a-c]+|yy-?)\/users\//), "9 18 27 ");
+    f += eq_s("a repeat", _holds_at(text, /[0-9]{1,3}\/users\//), "9 ");
+    f += eq_s("a repeat of none", _holds_at(text, /[0-9]{0,3}\/users\//), "0 9 18 27 ");
+    f += eq_s("a boundary between", _holds_at(text, /[a-z]+\b\/users\//), "18 ");
+    f += eq_s("in groups", _holds_at(text, /((?:[a-z]))(\/us(?:ers)\/)/), "18 ");
+    f += eq_s("either case", _holds_at(text, /[A-C](?-i)\/users\//i), "18 ");
+
+    // Against the same pattern with an arm no text here matches, which has no required text.
+    const char*[] patterns = ["[ab]+xyz", "[^a]xyz", "(?:a|b?)xyz", "a?b*xyz[ab]", "[ab]{2}xyz", "(?:ab|xy)+xyz",
+                              "\\bxyz", "[a\\n]xyz", ".xyz", "(?s).xyz", "[ax]?\\Bxyz", "(a|)(b|x)xyz", "x*xyz",
+                              "[\\x{e9}a]xyz", "\\w(?:xyz)z*", "[ab]xyz.*bxyz", "^[ab]*xyz", "(?i)[ab]xyzx"];
+    const char*[] pieces = ["a", "b", "x", "xyz", "xyz", "\n", "\xC3\xA9", "z"];
+    u32 seed = 7;
+    int wrong = 0;
+    int hits = 0;
+    for patterns : p {
+        string plain = *p;
+        string armed = `(?:{plain})|Q{{9}}`;
+        regex.Re r = must(re_compile(plain, "m"));
+        regex.Re oracle = must(re_compile(armed, "m"));
+        for 0..400 : _ {
+            string subject;
+            for 0..12 : _ {
+                seed = seed * 1103515245 + 12345;
+                subject << pieces[(seed >> 16) % 8];
+            }
+            const string want = _seen(subject, oracle);
+            if (starts_with(want, "1")) { ++hits; }
+            if (_seen(subject, r) != want || _stepped(subject, r) != _stepped(subject, oracle)) {
+                if (wrong == 0) { print(`/{plain}/ on "{subject}": {_seen(subject, r)}, want {want}`); }
+                ++wrong;
+            }
+        }
+    }
+    f += eq_i("the same matches as without a required text", wrong, 0);
+    f += ok("some of both", hits > 1000 && hits < 7000);
+    return f;
+}
+
 // A search from near the last match does not look for the required text first: the matches are
 // the same with the next one near, far, and not there, the required text there or not.
 function t_near() -> int {
@@ -185,6 +247,7 @@ function main() -> int {
     int fails = 0;
     fails += t_anchors();
     fails += t_required();
+    fails += t_required_before();
     fails += t_near();
     fails += t_count_lines();
     fails += t_split();
