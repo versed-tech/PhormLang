@@ -417,7 +417,7 @@ expressions, an Intel Core Ultra X7 358H).
 | [Macros and syntax from libraries](docs/compile_time.md) | `quote`, splices and `#graft`; a decorator that reads a struct's fields; hygiene; interpolation, regex and map literals as library code; a new literal in twenty lines | The compiler knows no library type |
 | [Code quality](docs/codegen.md) | Phorm against clang, gcc and MSVC on 106 kernels, scalar against scalar, losses first | Ahead of clang on 49-64 kernels, behind on 5-13 |
 | [Actors](docs/actors.md) | Preemption, per-spawn stacks checked at compile time, enum messages; against tokio | Longest wait for a turn 11 us against tokio's 979 us; a tokio task is ten times smaller |
-| [Regular expressions](docs/regex.md) | A non-backtracking Unicode engine written in Phorm, in rebar against Rust's `regex` | Geometric mean 1.00 to Rust's 1.73 over 52 benchmarks on Linux (1.00 fastest) |
+| [Regular expressions](docs/regex.md) | A non-backtracking Unicode engine written in Phorm, in rebar against Rust's `regex` | Geometric mean 1.00 to Rust's 1.75 over 52 benchmarks on Linux (1.00 fastest) |
 | [Web servers and WebSockets](docs/web.md) | HTTP/1.1, WebSockets (Autobahn passed in full), HTTPS; against Rust, Node.js, Python and nginx | Level with hand-written Rust over HTTP; latency percentiles |
 | [Vectorization](docs/vectorization.md) | A loop before and after, AVX2 and AVX-512, `exp` and `log` that widen | `exp` on floats 5x faster at 256 bits, 9x at 512 (Linux) |
 | [Parallel compilation](docs/parallel_compilation.md) | Modules and functions compiled on one work-stealing pool, byte-identical at any thread count | A cold Linux build of `std` and `ast` at `-O2` took 4,084 ms on one thread and 725 ms on eight (5.6x) |
