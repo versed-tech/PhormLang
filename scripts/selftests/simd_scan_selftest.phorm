@@ -71,8 +71,25 @@ function lines_wrong(const string what, const string hay, const string needle, b
     size_t o1 = 0;
     size_t o2 = 0;
     if (len(needle) > 1) { memmem_rare_pair(bytes_of(needle), len(needle), &o1, &o2); }
-    const size_t got = count_lines_holding(bytes_of(hay), len(hay), bytes_of(needle), len(needle), o1, o2, folded);
+    const size_t got = lines_holding(bytes_of(hay), len(hay), bytes_of(needle), len(needle), o1, o2, folded, NPOS, null);
     return eq_z(what, got, ref_lines(folded ? to_lower(hay) : hay, needle));
+}
+
+// Where the lines are, and that the count asked for ends the scan.
+function t_found_lines() -> int {
+    int f = 0;
+    const string hay = "a zq and zq\nnone\n\nzq\nlast ZQ, zq";
+    const size_t[] at = [2, 18, 26], stop = [11, 20, 32];
+    HoldingLine<4> found;
+    for 1..5 : most {
+        const size_t want = most < 3 ? most : 3;
+        f += eq_z(`{most} lines`, lines_holding(bytes_of(hay), len(hay), bytes_of("zq"), 2, 0, 1, true, most, &found[0]), want);
+        for 0..want : k {
+            f += eq_z(`{most} lines: {k} starts`, found[k].at, at[k]);
+            f += eq_z(`{most} lines: {k} ends`, found[k].stop, stop[k]);
+        }
+    }
+    return f;
 }
 
 // The needle at every position of texts around the 32-byte step, in lines of 7 and 40 bytes, alone and
@@ -116,6 +133,7 @@ function main() -> int {
                             size_t(320), size_t(1000)];
 
     fails += t_count_lines();
+    fails += t_found_lines();
 
     // --- memchr: the byte at every position, and absent ---
     for sizes : sz {

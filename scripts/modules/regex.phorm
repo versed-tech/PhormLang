@@ -12167,15 +12167,25 @@ export function find_span_at_bytes(char* subject, size_t n, size_t from, Re r, C
     return _find_at(&r, subject, n, from, 0, out, cache);
 }
 
+// Whether the pattern is one text, in either case or not, with no '\n' in it: text_lines takes it.
+export function is_text(const Re* r) -> bool {
+    const string_view whole = r._nfa.pure_literal_bytes;
+    return len(whole) > 0 && memchr(data(&whole), len(whole), '\n') == len(whole);
+}
+
+// The first `most` lines of the `n` bytes at `subject`, which start at the start of a line, that hold
+// the pattern's text (is_text), into `found` unless null; how many.
+export function text_lines(const char* subject, size_t n, const Re* r, size_t most, HoldingLine* found) -> size_t {
+    const string_view whole = r._nfa.pure_literal_bytes;
+    return lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1, r._nfa.prefilter_rare2,
+                         r._nfa.prefilter_case_insensitive, most, found);
+}
+
 // How many lines of the `n` bytes at `subject`, which start at the start of a line, hold a match
 // within them. A pattern that is one literal is counted in one scan; any other steps through the
 // matches, on from the next line after each. `out` and `cache` are find_span_at_bytes', for scratch.
 export function count_lines_bytes(char* subject, size_t n, Re r, CaptureSet* out, ReCache* cache) -> size_t {
-    const string_view whole = r._nfa.pure_literal_bytes;
-    if (len(whole) > 0 && memchr(data(&whole), len(whole), '\n') == len(whole)) {
-        return count_lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1,
-                                   r._nfa.prefilter_rare2, r._nfa.prefilter_case_insensitive);
-    }
+    if (is_text(&r)) { return text_lines(subject, n, &r, NPOS, null); }
     if (_select_engine(&r, false) == EngineKind::AltLit) {
         bool within = true;   // no literal runs over a line's end
         for r._nfa.alt_literals : lit { within = within && memchr(data(*lit), len(*lit), '\n') == len(*lit); }

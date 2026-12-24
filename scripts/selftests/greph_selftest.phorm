@@ -197,7 +197,7 @@ function t_printed(const Tool* t) -> int {
     int f = 0;
     const char* TAIL = " and some padding to make the line longer\n";
     const int LINES = 60000;               // about 3.5 MB, some 14 parts
-    string big, plain, numbered, named, words, capped;
+    string big, plain, numbered, named, words, capped, one, one_capped;
     int hits = 0;
     for 0..LINES : i {
         string line;
@@ -212,7 +212,11 @@ function t_printed(const Tool* t) -> int {
         numbered << i + 1 << ':' << line;
         named << "p1.txt:" << line;
         if (hits <= 9000) { capped << line; }
-        if (i % 5 == 0) { words << "seven\n"; }
+        if (i % 5 == 0) {
+            words << "seven\n";
+            one << line;
+            if (i < 5 * 9000) { one_capped << line; }
+        }
         if (i % 9 == 0) { words << "eleven\n"; }
     }
     put(t, "p1.txt", big);
@@ -221,6 +225,9 @@ function t_printed(const Tool* t) -> int {
     const char*[] threads = ["-j1", "-j8"];
     for threads : j {
         f += ok(`{*j}: the lines`, greph(t, [*j, "seven|eleven", "p1.txt"], "").out == plain);
+        f += ok(`{*j}: one word`, greph(t, [*j, "seven", "p1.txt"], "").out == one);
+        f += ok(`{*j}: one word, up to -m`, greph(t, [*j, "-m9000", "seven", "p1.txt"], "").out == one_capped);
+        f += ok(`{*j}: every line`, greph(t, [*j, "padding", "p1.txt"], "").out == big);
         f += ok(`{*j}: numbered`, greph(t, [*j, "-n", "seven|eleven", "p1.txt"], "").out == numbered);
         f += ok(`{*j}: only the matches`, greph(t, [*j, "-o", "seven|eleven", "p1.txt"], "").out == words);
         f += ok(`{*j}: up to -m`, greph(t, [*j, "-m9000", "seven|eleven", "p1.txt"], "").out == capped);
