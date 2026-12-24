@@ -12233,30 +12233,28 @@ export function count_lines_bytes(char* subject, size_t n, Re r, CaptureSet* out
 // pattern requires to be there again rather than look for it.
 const size_t REQUIRED_NEAR = 16384;
 
-// `num_groups`: the groups wanted, all of the pattern's or none.
+// `num_groups`: the groups wanted, all of the pattern's or none. One function, rejects and
+// engines: a text searched a line or a match at a time comes through here for each, where a
+// second call with these arguments is 3 to 4% of the whole.
 function _find_at(Re* r, char* subject, size_t n, size_t from, int num_groups, CaptureSet* out,
                   ReCache* cache) -> bool {
+    out.base =@ subject;
+    out.stride = 2 * (num_groups + 1);
+    _cs_reset(out);
     // The look for the required text reads as far as the next match, which the search then reads
     // again: over matches close together it is a second pass of the text (10-15% of a count). A
     // miss ends the run, so the text after the last match is read once by the engine at most.
     const size_t last = cache.hit_from;
     const bool near = from > last && from - last <= REQUIRED_NEAR;
-    const bool hit = _find_at_from(r, subject, n, from, near, num_groups, out, cache);
-    cache.hit_from = hit ? from : NPOS;
-    return hit;
-}
-
-// _find_at's search. `near`: the text a match requires is taken to be there.
-function _find_at_from(Re* r, char* subject, size_t n, size_t from, bool near, int num_groups,
-                       CaptureSet* out, ReCache* cache) -> bool {
-    out.base =@ subject;
-    out.stride = 2 * (num_groups + 1);
-    _cs_reset(out);
+    cache.hit_from = NPOS;
     if (from > n) { return false; }
     if (r._nfa.prefilter_enabled && num_groups == 0 && !r._ac_enabled && !r._text_anchored) {
         bool decided = false;
         const bool hit = _find_at_prefix(r, subject, n, from, out, cache, &decided);
-        if (decided) { return hit; }
+        if (decided) {
+            if (hit) { cache.hit_from = from; }
+            return hit;
+        }
     }
     // A match from `from` lies in [from, n): the pattern-level rejects over that. Each stops
     // at its first hit, which lies within the next match, so a match-by-match loop stays linear.
@@ -12265,14 +12263,15 @@ function _find_at_from(Re* r, char* subject, size_t n, size_t from, bool near, i
     // And it starts at or after the first of offset 0's bytes, where the search begins: the
     // reject's scan found it, and starting at `from` would scan there again (rebar's
     // aws-keys: ~23 ns more for a line with a quote).
-    size_t c = _first_candidate(&r._nfa, subject, from, n);
-    if (_first_bytes_known(&r._nfa) && c >= n) { return false; }
-    from = c;
+    const size_t asked = from;
+    from = _first_candidate(&r._nfa, subject, from, n);
+    if (_first_bytes_known(&r._nfa) && from >= n) { return false; }
     if (r._ac_enabled) {
         size_t s = 0;
         size_t e = 0;
         if (!ac_find(&r._ac, subject, n, from, &s, &e)) { return false; }
         _cs_bounds(out, s, e);
+        cache.hit_from = asked;
         return true;
     }
     // A text-anchored pattern with a span one-pass: that table's match from 0 IS the match
@@ -12299,6 +12298,7 @@ function _find_at_from(Re* r, char* subject, size_t n, size_t from, bool near, i
             _captures_of_span(&r._nfa, _span_onepass(r), subject, n, ms, me, num_groups, &cache.bt,
                               &cache.pike, &st_ready, out);
             cache.pike_ready = st_ready;
+            cache.hit_from = asked;
             return true;
         }
         // A DFA quit: the Pike VM below.
@@ -12307,6 +12307,7 @@ function _find_at_from(Re* r, char* subject, size_t n, size_t from, bool near, i
     cache.pike_ready = true;
     if (!_pike_run(&r._nfa, subject, n, from, &cache.pike)) { return false; }
     _build_captures_inplace(&cache.pike, num_groups, n, out);
+    cache.hit_from = asked;
     return true;
 }
 
