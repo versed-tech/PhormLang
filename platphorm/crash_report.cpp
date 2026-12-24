@@ -29,9 +29,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
-#include <DbgHelp.h>
 #pragma comment(lib, "psapi.lib")
-#pragma comment(lib, "dbghelp.lib")
 #else
 #include <signal.h>      // sigaction, sigaltstack, siginfo_t, SA_SIGINFO
 #include <execinfo.h>    // backtrace, backtrace_symbols_fd

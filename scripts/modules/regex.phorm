@@ -4539,8 +4539,9 @@ export struct BtScratch { u64[] visited; BtFrame[] stack; size_t[] slots; size_t
 // match (find_at_bytes) keeps one, so the backtracker's arrays and the Pike VM's state are
 // allocated once rather than per call -- the Pike VM's construction and teardown per call
 // would be 7.8 of an empty search's 16 ns (rebar's aws-keys: 890,906 searches). Any Re
-// may use any ReCache; it holds no pattern state.
-export struct ReCache { BtScratch bt; PikeState pike; bool pike_ready; }
+// may use any ReCache; it holds no pattern state. `hit_from`: where the last search started,
+// if it found a match, else NPOS (_find_at).
+export struct ReCache { BtScratch bt; PikeState pike; bool pike_ready; size_t hit_from; }
 
 // Whether the cache's Pike VM state is initialised for an NFA of `nfa`'s shape -- all it
 // holds of the NFA; else the user initialises it (_pike_init) before a run.
@@ -11980,6 +11981,20 @@ export function required_text(const Re* r) -> string_view {
     return r._nfa.required_literal;
 }
 
+// How many places in the `n` bytes at `subject` a search has to look closer at, counted up to
+// `limit`: the fingerprint's candidates, or `limit` where there is no fingerprint to skip by. A
+// caller weighs it against another way to the matches, such as the lines holding required_text.
+export function search_stops(char* subject, size_t n, Re r, size_t limit) -> size_t {
+    if (!r._nfa.fp_enabled) { return limit; }
+    if (!r._nfa.fp_tuned && n >= FP_TUNE_BYTES) { _fp_tune(&r._nfa, subject, n, 0); }
+    TeddyScan sc = _teddy_scan_at(0);
+    size_t stops = 0;
+    while (stops < limit && _teddy_next(&r._nfa.fp_tbl[0], &r._nfa.fp_offs[0], subject, n, &sc) < n) {
+        ++stops;
+    }
+    return stops;
+}
+
 // The leftmost-first match at or after `from` in the `n` bytes at `subject`, with its
 // groups, into `out` -- emptied first and reused, so a caller stepping through matches
 // one at a time (`from` = the last match's end) allocates once, where find_all keeps
@@ -12026,9 +12041,26 @@ export function count_lines_bytes(char* subject, size_t n, Re r, CaptureSet* out
     return count;
 }
 
+// A search from this near the start of the one before it, which found a match, takes the text the
+// pattern requires to be there again rather than look for it.
+const size_t REQUIRED_NEAR = 16384;
+
 // `num_groups`: the groups wanted, all of the pattern's or none.
 function _find_at(Re* r, char* subject, size_t n, size_t from, int num_groups, CaptureSet* out,
                   ReCache* cache) -> bool {
+    // The look for the required text reads as far as the next match, which the search then reads
+    // again: over matches close together it is a second pass of the text (10-15% of a count). A
+    // miss ends the run, so the text after the last match is read once by the engine at most.
+    const size_t last = cache.hit_from;
+    const bool near = from > last && from - last <= REQUIRED_NEAR;
+    const bool hit = _find_at_from(r, subject, n, from, near, num_groups, out, cache);
+    cache.hit_from = hit ? from : NPOS;
+    return hit;
+}
+
+// _find_at's search. `near`: the text a match requires is taken to be there.
+function _find_at_from(Re* r, char* subject, size_t n, size_t from, bool near, int num_groups,
+                       CaptureSet* out, ReCache* cache) -> bool {
     out.base =@ subject;
     out.stride = 2 * (num_groups + 1);
     _cs_reset(out);
@@ -12040,7 +12072,8 @@ function _find_at(Re* r, char* subject, size_t n, size_t from, int num_groups, C
     }
     // A match from `from` lies in [from, n): the pattern-level rejects over that. Each stops
     // at its first hit, which lies within the next match, so a match-by-match loop stays linear.
-    if (_nfa_literal_rejects(&r._nfa, subject +@ from, n - from)) { return false; }
+    if (n - from < r._nfa.min_len) { return false; }
+    if (!near && _nfa_literal_rejects(&r._nfa, subject +@ from, n - from)) { return false; }
     // And it starts at or after the first of offset 0's bytes, where the search begins: the
     // reject's scan found it, and starting at `from` would scan there again (rebar's
     // aws-keys: ~23 ns more for a line with a quote).

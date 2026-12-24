@@ -381,6 +381,10 @@ struct Line {
     size_t number;
 }
 
+// How much of what a thread searches is sampled to choose between trying the lines that hold the
+// text every match contains and stepping through the matches (tries_lines).
+const size_t SAMPLE_BYTES = 65536;
+
 // A thread's own engine: a search writes to the compiled pattern's DFA cache.
 struct Searcher {
     regex.Re re;
@@ -389,6 +393,9 @@ struct Searcher {
     u8* buf;           // the file being read, reused
     size_t cap;
     i64 file;          // a large file open for this thread, 0 for none
+    size_t sampled;    // of SAMPLE_BYTES
+    size_t holding;    // lines of the sample holding the required text
+    size_t stops;      // places in the sample a search has to look closer at
 }
 destructor Searcher {
     free(this.buf);
@@ -410,14 +417,38 @@ function line_end(const char* d, size_t from, size_t n) -> size_t {
     return from + memchr(d +@ from, n - from, '\n');
 }
 
-// The matching lines of d[0, n), which starts at the start of a line, at most `limit`.
-function matching_lines(Searcher* s, char* d, size_t n, bool by_line, size_t limit, Line[]* out) -> void {
+// Whether to find d[0, n)'s matching lines by trying each line that holds the text every match
+// contains, rather than by stepping through the matches: whichever has fewer places to look at in
+// the sample. `(GET|POST) /api/v[0-9]+/users/` stops where `GET /api/v` or `POST /api/v` stands,
+// fewer than the lines holding `/api/v`; `[0-9]+ - carol` at every number.
+function tries_lines(Searcher* s, char* d, size_t n) -> bool {
     const string_view needle = required_text(&s.re);
+    if (len(needle) == 0) { return false; }
+    if (memchr(data(&needle), len(needle), '\n') < len(needle)) { return true; }   // in no line
+    if (s.sampled < SAMPLE_BYTES) {
+        const size_t left = SAMPLE_BYTES - s.sampled;
+        const size_t take = n < left ? n : left;
+        const MemmemFinder finder = MemmemFinder(data(&needle), len(needle));
+        s.holding += count_lines_holding(d, take, data(&needle), len(needle), finder.o1, finder.o2, false);
+        // One more than the lines settles it.
+        const size_t enough = s.holding + 1;
+        if (s.stops < enough) { s.stops += search_stops(d, take, s.re, enough - s.stops); }
+        s.sampled += take;
+    }
+    return s.holding <= s.stops;
+}
+
+// The matching lines of d[0, n), which starts at the start of a line, at most `limit`. `holding`:
+// only the lines holding the text every match contains are tried.
+function matching_lines(Searcher* s, char* d, size_t n, bool by_line, bool holding, size_t limit,
+                        Line[]* out) -> void {
+    string_view needle;
+    if (holding) { needle = required_text(&s.re); }
     const MemmemFinder finder = MemmemFinder(data(&needle), len(needle));
     size_t at = 0;
     while (at < n && len(*out) < limit) {
         Line l;
-        if (by_line || len(needle) > 0) {
+        if (by_line || holding) {
             // Only a line holding the text every match contains can match.
             const size_t near = at + memmem_find(&finder, d +@ at, n - at);
             if (near >= n) { return; }
@@ -488,14 +519,13 @@ function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool 
     p.binary = !o.text && memchr(at, n, 0) < n;
     if (p.binary && walked) { return; }
     const bool by_line = o.by_line || (o.has_dollar && memchr(at, n, '\r') < n);
-    // With a text every match contains, matching_lines tries only the lines holding it.
-    if (o.show == Show::Count && !o.invert && o.max_count == NPOS && !by_line
-        && len(required_text(&s.re)) == 0) {
+    const bool holding = tries_lines(s, at, n);
+    if (o.show == Show::Count && !o.invert && o.max_count == NPOS && !by_line && !holding) {
         p.count = count_lines_bytes(at, n, s.re, &s.caps, &s.cache);
         return;
     }
     const size_t limit = wants_one(o) ? 1 : o.max_count;
-    matching_lines(s, at, n, by_line, o.invert ? NPOS : limit, &p.lines);
+    matching_lines(s, at, n, by_line, holding, o.invert ? NPOS : limit, &p.lines);
     if (o.invert) { p.lines = other_lines(at, n, p.lines, limit); }
     p.count = len(p.lines);
     size_t counted = 0;

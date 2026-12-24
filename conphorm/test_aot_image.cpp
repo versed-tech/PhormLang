@@ -1548,11 +1548,22 @@ TEST_CASE("AOT image: an executable without fibers keeps its crash report and li
         CHECK(linked.count(object) == 0);
     }
     CHECK(linked.count("crash_report") == 1);
+#ifdef _WIN32
+    // DbgHelp is loaded by the report, not by every start of the image.
+    for (const std::string& library : librariesNeeded(exe)) {
+        INFO("the image imports " << library);
+        CHECK(_stricmp(library.c_str(), "dbghelp.dll") != 0);
+    }
+#endif
     std::string captured;
     const int rc = runProcess({exe.string()}, &captured, /*alsoStderr=*/true);
     INFO("output was [" << captured << "]");
     CHECK(rc != 0);
     CHECK(captured.find("[CRASH]") != std::string::npos);
+#ifdef _WIN32
+    // A name only DbgHelp gives: the report found it.
+    CHECK(captured.find("KiUserExceptionDispatcher+") != std::string::npos);
+#endif
 }
 
 TEST_CASE("AOT shared library: its C header compiles, and a C program calls it", "[aot][exec]") {

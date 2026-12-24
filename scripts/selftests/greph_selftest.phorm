@@ -170,6 +170,13 @@ function t_large(const Tool* t) -> int {
     f += eq_s("the count of the others", said(t, ["-vc", "-j8", "seven", "big.txt"]), "0|257142\n");
     f += eq_s("-m across the parts", said(t, ["-n", "-j8", "-m2", "seven", "big.txt"]),
               "0|1:line 0 seven and some more text\n8:line 7 seven and some more text\n");
+    // Fewer lines hold " seven" than "line " stands in: each is tried. Fewer places hold "seven and"
+    // than lines hold " and ": the matches are stepped through.
+    f += eq_s("the lines holding its text", said(t, ["-c", "(line|file) [0-9]+ seven", "big.txt"]), "0|42858\n");
+    f += eq_s("its matches", said(t, ["-c", "(seven|eight) and [a-z]+ more", "big.txt"]), "0|42858\n");
+    Ran by_match = greph(t, ["-n", "(seven|eight) and [a-z]+ more", "big.txt"], "");
+    f += ok("its matches' lines", by_match.out == one.out);
+    f += eq_s("the others", said(t, ["-vc", "(seven|eight) and [a-z]+ more", "big.txt"]), "0|257142\n");
     return f;
 }
 
@@ -217,7 +224,7 @@ function count_of(const string s, char c) -> size_t {
 }
 
 function main() -> int {
-    expect_checks(53);
+    expect_checks(57);
     Tool t;
     t.dir = scratch_dir("greph");
 #if (PLATFORM == "Windows")

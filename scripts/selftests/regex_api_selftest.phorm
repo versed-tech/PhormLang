@@ -97,6 +97,42 @@ function t_required() -> int {
     return f;
 }
 
+// How many matches find_span_at_bytes steps through, one cache for the run.
+function _stepped(string text, regex.Re r) -> size_t {
+    regex.CaptureSet at;
+    regex.ReCache cache;
+    size_t from = 0;
+    size_t count = 0;
+    while (find_span_at_bytes(data(&text), len(text), from, r, &at, &cache)) {
+        ++count;
+        from = at.offsets[1];
+    }
+    return count;
+}
+
+// A search from near the last match does not look for the required text first: the matches are
+// the same with the next one near, far, and not there, the required text there or not.
+function t_near() -> int {
+    int f = 0;
+    string gap;
+    for 0..2000 : _ { gap << "GET /other/7 "; }   // 26000 bytes of false starts
+    string near = "GET /api/v1/users/ POST /api/v22/users/ GET /api/v3/users/ ";
+    string text;
+    text << near << gap << near << near << gap;
+    regex.Re r = /(GET|POST) \/api\/v[0-9]+\/users\//;
+    f += eq_z("near and far", _stepped(text, r), 9);
+    text << "/api/v /users/";
+    f += eq_z("the required text after the last", _stepped(text, r), 9);
+    text << near;
+    f += eq_z("a last run", _stepped(text, r), 12);
+
+    const size_t any = 1000000;
+    f += eq_z("it stops where an alternative starts", search_stops(data(&near), len(near), r, any), 3);
+    f += eq_z("no further than asked", search_stops(data(&near), len(near), r, 2), 2);
+    f += eq_z("everywhere without a fingerprint", search_stops(data(&near), len(near), /[0-9]*x/, 5), 5);
+    return f;
+}
+
 // count_lines_bytes against each line matched on its own.
 function _lines_wrong(string text, string pattern, string flags) -> int {
     Result<regex.RegexError, regex.Re> compiled = re_compile(pattern, flags);
@@ -149,6 +185,7 @@ function main() -> int {
     int fails = 0;
     fails += t_anchors();
     fails += t_required();
+    fails += t_near();
     fails += t_count_lines();
     fails += t_split();
     fails += t_replace();
