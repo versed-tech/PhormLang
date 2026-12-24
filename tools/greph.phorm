@@ -608,6 +608,52 @@ function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool 
 const size_t PART_BYTES = 262144;     // a part: read once for NULs and again by the regex, so in cache
 const size_t BIG_BYTES = 1048576;     // a file searched in parts, not read whole
 
+// A large file printed as it is searched, so what is held is a few parts and not all it prints.
+// One thread prints at a time and none waits to: a thread that finds another printing leaves it its
+// part and searches on.
+struct Printer {
+    // The printing thread's own.
+    size_t newlines;   // of the parts printed
+    size_t left;       // of -m's lines
+    bool hit;
+    bool binary;       // a part printed holds a NUL: no line from there on is
+    atomic<int> over;  // 1: nothing more to print
+    // Under `lock`, which is held for moments only.
+    Mutex lock;
+    CondVar changed;
+    size_t at;         // the first part not printed
+    bool busy;         // a thread is printing
+    size_t kept;       // bytes of the parts searched and not printed
+    size_t typical;    // of a part, the last ones weighing most
+    bool taken;        // every part is, or none more is wanted
+    string[] spare;    // storage of printed parts
+}
+
+// Printing is one thread's work. Where most lines match, a few threads keep up with it, and more
+// only fill new memory: those of the lowest ranks search, always the same, so that their buffers
+// stay in the caches, as many as hold MOST_KEPT bytes between them. Where few match, all do.
+const size_t MOST_KEPT = 524288;
+
+// How many ranks search, for parts of so many bytes: at least the first.
+function ranks_for(size_t typical) -> size_t {
+    return typical * 2 > MOST_KEPT ? 1 : typical == 0 ? NPOS : MOST_KEPT / typical;
+}
+
+function may_search(const Printer* to, i64 rank) -> bool {
+    return to.taken || (to.kept <= MOST_KEPT && size_t(rank) < ranks_for(to.typical));
+}
+
+function wait_turn(Printer* to, i64 rank) -> void {
+    LockGuard g = &to.lock;
+    while (!may_search(to, rank)) { wait(&to.changed, &to.lock); }
+}
+
+function all_taken(Printer* to) -> void {
+    LockGuard g = &to.lock;
+    to.taken = true;
+    notify_all(&to.changed);
+}
+
 // The part settles the file: one line was enough, or a file the walk found is binary.
 function settles(const Options* o, const Part* p, bool walked) -> bool {
     return (wants_one(o) && len(p.lines) > 0) || (walked && p.binary);
@@ -615,25 +661,30 @@ function settles(const Options* o, const Part* p, bool walked) -> bool {
 
 // `work(searcher, part)` over the parts, by `threads` threads, `s` this thread's searcher. True
 // from it: the search is settled, the parts not taken yet are left.
-function each_part(Searcher* s, Part[]* parts, int threads, closure(Searcher*, Part*) -> bool work) -> void {
+// `to`: what prints the parts as they come, which holds the threads back; or null.
+function each_part(Searcher* s, Part[]* parts, int threads, Printer* to,
+                   closure(Searcher*, Part*) -> bool work) -> void {
     const size_t count = len(*parts);
     if (count == 0) { return; }
     Part* pp = &(*parts)[0];
     atomic<i64> next;
     atomic<i64>* nextp = &next;
-    closure(Searcher*) -> void take = closure(Searcher* mine) -> void {
+    closure(Searcher*, i64) -> void take = closure(Searcher* mine, i64 rank) -> void {
+        bool ready = mine ==@ s;                // the others copy the pattern once they have a part
         while (true) {
+            if (to !=@ null) { wait_turn(to, rank); }
             const i64 i = fetch_add(nextp, 1);
             if (i >= i64(count)) { break; }
+            if (!ready) { mine.re = s.re; ready = true; }
             if (work(mine, pp +@ i)) { store(nextp, i64(count)); }
         }
+        if (to !=@ null) { all_taken(to); }
     };
     const int workers = count / 4 + 1 < threads ? int(count / 4 + 1) : threads;
-    if (workers == 1) { take(s); return; }
+    if (workers == 1) { take(s, 0); return; }
     parallel(workers, workers, closure(i64 w) -> void {
         Searcher mine;
-        mine.re = s.re;
-        take(&mine);
+        take(&mine, w);
     });
 }
 
@@ -681,7 +732,7 @@ function search_buffer(const Options* o, Searcher* s, char* d, size_t n, bool wa
         from = p.to;
         push(parts, move(p));
     }
-    each_part(s, &parts, threads, closure(Searcher* mine, Part* p) -> bool {
+    each_part(s, &parts, threads, null, closure(Searcher* mine, Part* p) -> bool {
         search_part(o, mine, d, numbers, walked, p);
         return settles(o, p, walked);
     });
@@ -730,13 +781,17 @@ function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool wal
     search_part(o, s, d, shows_numbers(o), walked, p);
 }
 
+function line_bytes(const Part* p) -> size_t {
+    size_t bytes = 0;
+    for p.lines : const l { bytes += l.stop - l.start; }
+    return bytes;
+}
+
 // Keeps a part's matching lines in p.text, since the searcher's buffer is reused.
 function keep_lines(Searcher* s, Part* p) -> void {
     const char* d = s.buf;
-    size_t bytes = 0;
-    for p.lines : l { bytes += l.stop - l.start; }
     p.text = move(s.spare);
-    reserve(&p.text, bytes);
+    reserve(&p.text, line_bytes(p));
     for p.lines : l {
         const size_t at = len(p.text);
         append(&p.text, d +@ l.start, l.stop - l.start);
@@ -749,14 +804,14 @@ function keep_lines(Searcher* s, Part* p) -> void {
 // would take a page fault for every 4 KB. A handle per thread, since reads through one wait for
 // each other. `searched` is given each part, in the order they are done, as each_part's `work`.
 function stream_parts(const Options* o, Searcher* s, const Target* t, size_t size, int threads, Part[]* parts,
-                      closure(Searcher*, Part*) -> bool searched) -> void {
+                      Printer* to, closure(Searcher*, Part*) -> bool searched) -> void {
     for (size_t from = 0; from < size; from += PART_BYTES) {
         Part p;
         p.from = from;
         p.to = from + PART_BYTES < size ? from + PART_BYTES : size;
         push(parts, move(p));
     }
-    each_part(s, parts, threads, closure(Searcher* mine, Part* p) -> bool {
+    each_part(s, parts, threads, to, closure(Searcher* mine, Part* p) -> bool {
         if (mine.file == 0) { mine.file = open_read(t.path, t.walked); }
         stream_part(o, mine, mine.file, size, t.walked, p);
         return searched(mine, p);
@@ -768,7 +823,7 @@ function stream_parts(const Options* o, Searcher* s, const Target* t, size_t siz
 // The lines to print of a large file.
 function search_stream(const Options* o, Searcher* s, const Target* t, size_t size, int threads) -> Found {
     Part[] parts;
-    stream_parts(o, s, t, size, threads, &parts, closure(Searcher* mine, Part* p) -> bool {
+    stream_parts(o, s, t, size, threads, &parts, null, closure(Searcher* mine, Part* p) -> bool {
         if (prints_lines(o)) { keep_lines(mine, p); }
         return settles(o, p, t.walked);
     });
@@ -1143,22 +1198,11 @@ function read_whole(Searcher* s, i64 h, size_t expect) -> i64 {
     }
 }
 
-// A large file printed as it is searched, so what is held is a few parts and not all it prints.
-struct Printer {
-    size_t at;         // the first part not printed
-    size_t newlines;   // of those before it
-    size_t left;       // of -m's lines
-    bool hit;
-    bool binary;       // a part before `at` holds a NUL: no line from there on is printed
-    bool over;         // nothing more to print
-    string[] spare;    // storage of printed parts
-}
-
-// The next part, after those before it, its lines in `d`; under c.printing.
+// The next part, after those before it, its lines in `d`; by the thread that set to.busy.
 function print_part(Crew* c, Searcher* s, const string path, Part* p, char* d, Printer* to) -> void {
     const Options* o = c.o;
-    ++to.at;
-    if (to.over) { return; }
+    if (load(&to.over) != 0) { return; }
+    LockGuard g = &c.printing;
     if (p.binary) { to.binary = true; }
     if (len(p.lines) > 0 && !to.hit) {
         to.hit = true;
@@ -1167,7 +1211,7 @@ function print_part(Crew* c, Searcher* s, const string path, Part* p, char* d, P
         if (!to.binary) { put_heading(o, path, &c.pending); }
     }
     if (to.binary) {
-        if (to.hit) { put_binary(o, path, &c.pending); to.over = true; }
+        if (to.hit) { put_binary(o, path, &c.pending); store(&to.over, 1); }
         return;
     }
     if (len(p.lines) > to.left) { resize(p.lines, to.left); }
@@ -1176,7 +1220,7 @@ function print_part(Crew* c, Searcher* s, const string path, Part* p, char* d, P
     to.newlines += p.newlines;
     put_lines(o, s, path, d, 0, p.lines, &c.pending);      // 0: no context, so nothing after them is read
     if (len(c.pending) >= 65536 || o.colour) { flush(c); }
-    if (to.left == 0 || c.stop) { to.over = true; }      // stopped: the reader went away
+    if (to.left == 0 || c.stop) { store(&to.over, 1); }   // stopped: the reader went away
     Line[] none;
     p.lines = move(none);
 }
@@ -1185,29 +1229,54 @@ function print_part(Crew* c, Searcher* s, const string path, Part* p, char* d, P
 function print_stream(Crew* c, Searcher* s, const Target* t, size_t size) -> bool {
     Printer printer;
     printer.left = c.o.max_count;
+    printer.typical = MOST_KEPT / 4;       // a few threads until the parts say
     Printer* to = &printer;
     Part[] parts;
     Part[]* all = &parts;
-    stream_parts(c.o, s, t, size, helpers(c), all, closure(Searcher* mine, Part* p) -> bool {
-        {
-            LockGuard g = &c.printing;
-            p.done = &(*all)[to.at] ==@ p;
-            if (p.done) { print_part(c, mine, t.path, p, mine.buf, to); }   // its turn: from the buffer
-        }
-        const bool kept = !p.done;
-        if (kept) { keep_lines(mine, p); }
-        LockGuard g = &c.printing;
-        p.done = true;
-        while (to.at < len(*all) && (*all)[to.at].done) {
-            Part* next = &(*all)[to.at];
-            print_part(c, mine, t.path, next, data(next.text), to);
-            clear(&next.text);
-            push(to.spare, move(next.text));
-        }
-        if (kept && len(to.spare) > 0) { mine.spare = pop(to.spare); }
-        return to.over;
+    stream_parts(c.o, s, t, size, helpers(c), all, to, closure(Searcher* mine, Part* p) -> bool {
+        hand_over(c, mine, t.path, all, p, to);
+        return load(&to.over) != 0;
     });
     return printer.hit;
+}
+
+// Prints a searched part, and those after it that are done, if its turn has come and no thread is
+// printing; else keeps its lines for the thread that will.
+function hand_over(Crew* c, Searcher* s, const string path, Part[]* parts, Part* p, Printer* to) -> void {
+    const size_t bytes = line_bytes(p);
+    // A part whose turn it is stays the next until it is done, and prints from the buffer.
+    lock(&to.lock);
+    bool printing = &(*parts)[to.at] ==@ p;
+    if (printing) { to.busy = true; }
+    unlock(&to.lock);
+    if (printing) { print_part(c, s, path, p, s.buf, to); }
+    else { keep_lines(s, p); }
+
+    lock(&to.lock);
+    const size_t ranks = ranks_for(to.typical);
+    to.typical = (3 * to.typical + bytes) / 4;
+    if (ranks_for(to.typical) > ranks) { notify_all(&to.changed); }
+    if (printing) { ++to.at; }
+    else {
+        p.done = true;
+        to.kept += bytes;
+        if (len(to.spare) > 0) { s.spare = pop(to.spare); }
+        if (!to.busy) { printing = true; to.busy = true; }
+    }
+    while (printing) {
+        if (to.at == len(*parts) || !(*parts)[to.at].done) { to.busy = false; break; }
+        Part* next = &(*parts)[to.at];
+        unlock(&to.lock);
+        print_part(c, s, path, next, data(next.text), to);
+        lock(&to.lock);
+        ++to.at;
+        const bool full = to.kept > MOST_KEPT;
+        to.kept -= len(next.text);
+        if (full && to.kept <= MOST_KEPT) { notify_all(&to.changed); }
+        clear(&next.text);
+        push(to.spare, move(next.text));
+    }
+    unlock(&to.lock);
 }
 
 // Whether all output before the slot's is printed; it stays so until the slot is finished.
