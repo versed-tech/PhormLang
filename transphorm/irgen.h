@@ -2202,10 +2202,10 @@ public:
     VReg emitScalarConst(TypeInfo::ConstPointer type, int64_t raw);
     VReg emitFpConst(TypeInfo::ConstPointer type, double value);
     bool foldFpLiteral(const Node& e, double& out);
-    // An FP literal a float holds exactly, as float bits. A compare of a float against one
-    // runs in single precision: widening a float is exact and keeps the order, NaN
-    // included, so `f < 1.5` need not widen f.
-    bool floatExactLiteral(const Node& e, int64_t& bits);
+    // The float bits a float may be compared with in place of double literal `e`, the answer the
+    // same: widening a float is exact and keeps the order, NaN included, so `f < 1.5` need not
+    // widen f.
+    bool floatCompareLiteral(const Node& e, ISymbol op, bool literalLeft, int64_t& bits);
     VReg genStringLiteral(ISymbol value);
     // Construct destType from srcReg via converting constructor.
     // If destAddr == NO_REG, allocates a stack temp. Otherwise constructs in-place.

@@ -242,7 +242,7 @@ static bool isIntegerLiteralish(TypeRegistry& types, const Node& n) {
 // 6.0;` would be refused as a narrowing while `float b = a * 0.5;` (the literal given float by
 // the declaration) is not. Not under a comparison (`op`): `f < 0.1` answers the question about
 // the real number, which the literal rounded to a float would not -- IRGen compares in single
-// precision only where the literal is exact there (floatExactLiteral).
+// precision where a float literal gives the same answer (floatCompareLiteral).
 //
 // Integral: that operand's integral type, if it is at least int's width and holds the
 // value, with C's result (unsigned + int is unsigned). Without it `k + 3` on a u32 would tie

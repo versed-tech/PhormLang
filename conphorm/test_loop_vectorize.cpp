@@ -9873,10 +9873,10 @@ TEST_CASE("LoopVec: a select of floats in an f64 loop is made at the floats' wid
         const i64 N = 37;
         struct lanes { float<N> f; double<N> d; double<N> e; float<N> x; float<N> y; double<N> z; }
         lanes g_l;
-        #noinline function consts(lanes* m) -> void { for 0..N : i { m.x[i] = m.f[i] > 1.0e-8 ? 7.0 : 3.0; } }
+        #noinline function consts(lanes* m) -> void { for 0..N : i { m.x[i] = double(m.f[i]) > 1.0e-8 ? 7.0 : 3.0; } }
         #noinline function direct(lanes* m) -> void {
             for 0..N : i {
-                const float v = m.f[i]; const bool on = v > 1.0e-8;
+                const float v = m.f[i]; const bool on = double(v) > 1.0e-8;
                 m.x[i] = 1.0 / (on ? v : 1.0); m.y[i] = on ? 7.0 : v;
             }
         }
@@ -9884,7 +9884,7 @@ TEST_CASE("LoopVec: a select of floats in an f64 loop is made at the floats' wid
             for 0..N : i {
                 const float len = sqrt(m.f[i] * m.f[i]);
                 const float v = m.y[i] == 0.0 ? len : 0.0;
-                const bool on = v > 1.0e-8;
+                const bool on = double(v) > 1.0e-8;
                 m.x[i] = 1.0 / (on ? v : 1.0); m.y[i] = on ? 7.0 : v;
             }
         }
@@ -9904,7 +9904,7 @@ TEST_CASE("LoopVec: a select of floats in an f64 loop is made at the floats' wid
                 const float r = b <= a ? 1.0 : 0.0; const float s = b <= a ? 0.0 : 1.0;
                 const float p = a <= 0.25 ? 1.0 : 0.0; const float q = a <= 0.25 ? 0.0 : r; const float t = a <= 0.25 ? 0.0 : s;
                 const float w = a * p + b * q - t;
-                m.x[i] = w > 1.0e-8 ? w : a;
+                m.x[i] = double(w) > 1.0e-8 ? w : a;
             }
         }
         function fill() -> void {
@@ -9962,6 +9962,37 @@ TEST_CASE("LoopVec: a select of floats in an f64 loop is made at the floats' wid
         INFO(fn << " " << describe(r));
         CHECK(r.verdict != LoopVecVerdict::Decline);
     }
+}
+
+// `f > 1.0e-8` over float lanes, a literal no float holds: compared as a float with its neighbour
+// (IRGen::floatCompareLiteral), so the loop is an f32 one with no double in it.
+TEST_CASE("LoopVec: a float compare with a double literal keeps the loop in single precision", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import memory;
+        #noinline function pick(const float* a, const float* b, float* y, i64 n) -> void {
+            for 0..n : i { const float v = a[i]; y[i] = v > 1.0e-8 && 0.1 >= v ? v * 2.0 : b[i]; }
+        }
+        #noinline function one(float a, float b) -> float { const double v = a; return v > 1.0e-8 && 0.1 >= v ? a * 2.0f : b; }
+        function main() -> int {
+            float<39> a; float<39> b; float<39> y;
+            const u32<6> near = [0x322BCC76, 0x322BCC77, 0x322BCC78, 0x3DCCCCCC, 0x3DCCCCCD, 0x3DCCCCCE];
+            for 0..39 : i { a[i] = bit_cast<float>(near[i % 6]); b[i] = float(int(i)) + 3.0f; }
+            pick(&a[0], &b[0], &y[0], 39);
+            int bad = 0;
+            for 0..39 : i { if (y[i] != one(a[i], b[i])) { ++bad; } }
+            return bad;
+        }
+    )";
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (g_testOptLevel != OptLevel::O2) return;   // the vectorizer is -O2's
+    const LoopVecReport r = reportFor(reports, "pick@");
+    INFO(describe(r));
+    CHECK(r.verdict != LoopVecVerdict::Decline);
+    const std::string fn = functionAsm(asmOfZeroExit(src.c_str()), "pick@");
+    INFO(fn);
+    CHECK(countOf(fn, "vcvtps2pd") + countOf(fn, "vcvtss2sd") == 0);
 }
 
 // A rare path behind `a || b || c` (powf: the special inputs tested after the main path), each

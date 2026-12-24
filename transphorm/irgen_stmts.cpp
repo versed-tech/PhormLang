@@ -3091,15 +3091,15 @@ void IRGen::genPrimitiveCondBranch(const Node& cond, TypeInfo::ConstPointer lhsT
 
     if (types_.isFloatingPoint(comparisonType)) {
         // Floating-point comparison - generate both operands. `f < 1.5`, f a float, in
-        // single precision (floatExactLiteral).
+        // single precision (floatCompareLiteral).
         const TypeInfo::ConstPointer tFloat = types_.builtins().t_float;
         int64_t fbits;
         VReg lhs = NO_REG, rhs = NO_REG;
-        if (isFloatType(dp.left) && floatExactLiteral(*cond.binary.right, fbits)) {
+        if (isFloatType(dp.left) && floatCompareLiteral(*cond.binary.right, lexeme, false, fbits)) {
             comparisonType = tFloat;
             lhs = genExpr(*cond.binary.left, tFloat, NO_REG);
             rhs = emitFpConstBits(tFloat, fbits);
-        } else if (isFloatType(dp.right) && floatExactLiteral(*cond.binary.left, fbits)) {
+        } else if (isFloatType(dp.right) && floatCompareLiteral(*cond.binary.left, lexeme, true, fbits)) {
             comparisonType = tFloat;
             lhs = emitFpConstBits(tFloat, fbits);
             rhs = genExpr(*cond.binary.right, tFloat, NO_REG);

@@ -77,8 +77,11 @@ function main() -> int { return 0778; }
 // the same compare on double(f), NaN, infinities and signed zeros included. A literal a float
 // does not hold (0.1, 2^24 + 1, one past FLT_MAX) stays a double compare. Each literal is
 // tried on the right and on the left, as a branch and as a value.
-TEST_CASE("Float compare against a double literal - single precision only when exact", "[literals][fp]") {
-    const char* literals[] = {"1.5", "-2.75", "0.0", "-0.0", "0.1", "16777217.0",
+TEST_CASE("Float compare against a double literal - single precision, the same answer", "[literals][fp]") {
+    // A literal no float holds is compared as its float neighbour on the side the operator needs, so
+    // the values tested include those neighbours: 0.1's, 1e-8's, the least and the greatest float.
+    const char* literals[] = {"1.5", "-2.75", "0.0", "-0.0", "0.1", "-0.1", "1.0e-8", "-1.0e-8", "1.0e-300", "-1.0e-300",
+                              "3.4028235e38", "3.5e38", "-3.5e38", "16777217.0",
                               "1000000000000000000000000000000000000000000.0"};
     std::string src = "import std;\n";
     auto body = [&](const std::string& t, const std::string& lit, const std::string& fn) {
@@ -102,6 +105,8 @@ TEST_CASE("Float compare against a double literal - single precision only when e
            "    push(xs, float(1.5)); push(xs, float(-2.75)); push(xs, float(0.1)); push(xs, zero);\n"
            "    push(xs, -zero); push(xs, zero / zero); push(xs, float(1.0) / zero);\n"
            "    push(xs, float(-1.0) / zero); push(xs, float(16777216.0)); push(xs, float(1.4999999));\n"
+           "    const u32<10> near = [0x3DCCCCCC, 0x3DCCCCCD, 0x3DCCCCCE, 0x322BCC76, 0x322BCC77, 0x322BCC78, 1, 0x7F7FFFFF, 0x7F7FFFFE, 0x4B800001];\n"
+           "    for near : b { push(xs, bit_cast<float>(*b)); push(xs, -bit_cast<float>(*b)); }\n"
            "    int bad = 0;\n"
            "    for 0..len(xs) : i {\n"
            "        float x = xs[i];\n";

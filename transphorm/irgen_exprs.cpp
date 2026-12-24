@@ -37,6 +37,8 @@
 #include <transphorm/cfg/pipeline.h>
 #include <transphorm/cfg/verify.h>      // phorm_verify::record (inlined-param binding rule)
 //#include "cfg/transforms/reg_alloc.h"
+#include <cmath>       // std::nextafter
+#include <limits>
 #include <stdexcept>
 #include <algorithm>
 #include <cassert>
@@ -2959,10 +2961,24 @@ bool IRGen::foldFpLiteral(const Node& e, double& out) {
     return true;
 }
 
-bool IRGen::floatExactLiteral(const Node& e, int64_t& bits) {
+// The float whose compare with a float f by `op` answers as the double literal `e` does (`literalLeft`:
+// `e op f`), or false where there is none. An exact literal is its own float. Else no float lies
+// between c's two neighbours lo < c < hi, so `f < c` is `f < hi`, `f <= c` is `f <= lo`, `f > c` is
+// `f > lo` and `f >= c` is `f >= hi` (past float's range a neighbour is an infinity; a NaN f fails
+// both). `==` and `!=` with such a literal stay in double.
+bool IRGen::floatCompareLiteral(const Node& e, ISymbol op, bool literalLeft, int64_t& bits) {
     double c;
-    if (!foldFpLiteral(e, c) || static_cast<double>(static_cast<float>(c)) != c) return false;
-    const float f = static_cast<float>(c);
+    if (!foldFpLiteral(e, c) || c != c) return false;
+    float f = static_cast<float>(c);
+    if (static_cast<double>(f) != c) {
+        const bool strict = op == sym::OP_LT || op == sym::OP_GT;
+        if (!strict && op != sym::OP_LE && op != sym::OP_GE) return false;
+        const bool less = (op == sym::OP_LT || op == sym::OP_LE) != literalLeft;   // f below the literal, as `f < c`
+        const bool above = less == strict;                 // the neighbour over c: `f < c`, `f >= c`
+        const float inf = std::numeric_limits<float>::infinity();
+        if (static_cast<double>(f) < c && above) f = std::nextafter(f, inf);
+        else if (static_cast<double>(f) > c && !above) f = std::nextafter(f, -inf);
+    }
     uint32_t b;
     std::memcpy(&b, &f, sizeof(b));
     bits = b;
@@ -4099,14 +4115,14 @@ VReg IRGen::genBinaryNode(const Node& expr, VReg preLhs, bool hasPreLhs) {
             // would be compared as a 64-bit double.)
             TypeInfo::ConstPointer lhsFp = fpOperandType(lhsType);
             TypeInfo::ConstPointer rhsFp = fpOperandType(rhsType);
-            // `f < 1.5`, f a float: single precision (floatExactLiteral).
+            // `f < 1.5`, f a float: single precision (floatCompareLiteral).
             const TypeInfo::ConstPointer tFloat = types_.builtins().t_float;
             int64_t fbits;
-            if (isFloatType(lhsFp) && isDoubleType(rhsFp) && floatExactLiteral(*binary.right, fbits)) {
+            if (isFloatType(lhsFp) && isDoubleType(rhsFp) && floatCompareLiteral(*binary.right, lexeme, false, fbits)) {
                 VReg lhs = lhsFromPre(expr, lhsFp, preLhs, hasPreLhs);
                 return genFloatOp(expr, lhs, emitFpConstBits(tFloat, fbits), lhsFp, tFloat, resultType);
             }
-            if (!hasPreLhs && isDoubleType(lhsFp) && isFloatType(rhsFp) && floatExactLiteral(*binary.left, fbits)) {
+            if (!hasPreLhs && isDoubleType(lhsFp) && isFloatType(rhsFp) && floatCompareLiteral(*binary.left, lexeme, true, fbits)) {
                 VReg lhs = emitFpConstBits(tFloat, fbits);
                 return genFloatOp(expr, lhs, genExpr(*binary.right, rhsFp, NO_REG), tFloat, rhsFp, resultType);
             }
