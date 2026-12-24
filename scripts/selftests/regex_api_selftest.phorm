@@ -90,10 +90,58 @@ function t_anchors() -> int {
 // The text a caller may look for instead of the pattern: every match must hold it.
 function t_required() -> int {
     int f = 0;
-    f += eq_s("after a class", string(required_text(/[0-9]+ - carol/)), " - carol");
-    f += eq_s("in both arms, so in neither", string(required_text(/[0-9]+(?:abc|xyz)/)), "");
-    f += eq_s("optional", string(required_text(/[0-9]+(?:abc)?/)), "");
-    f += eq_s("either case", string(required_text(/[0-9]+abc/i)), "");
+    f += eq_s("after a class", required_text(/[0-9]+ - carol/), " - carol");
+    f += eq_s("in both arms, so in neither", required_text(/[0-9]+(?:abc|xyz)/), "");
+    f += eq_s("optional", required_text(/[0-9]+(?:abc)?/), "");
+    f += eq_s("either case", required_text(/[0-9]+abc/i), "");
+    return f;
+}
+
+// count_lines_bytes against each line matched on its own.
+function _lines_wrong(string text, string pattern, string flags) -> int {
+    Result<regex.RegexError, regex.Re> compiled = re_compile(pattern, flags);
+    if (compiled.tag == Result<regex.RegexError, regex.Re>::error) { return ok(`/{pattern}/ compiles`, false); }
+    size_t want = 0;
+    size_t at = 0;
+    while (at < len(text)) {
+        size_t stop = at;
+        while (stop < len(text) && text[stop] != '\n') { ++stop; }
+        if (match_bytes(data(&text) +@ at, stop - at, compiled.ok)) { ++want; }
+        at = stop + 1;
+    }
+    regex.CaptureSet scratch;
+    regex.ReCache cache;
+    const size_t got = count_lines_bytes(data(&text), len(text), compiled.ok, &scratch, &cache);
+    return eq_z(`the lines matching /{pattern}/{flags}`, got, want);
+}
+
+function t_count_lines() -> int {
+    int f = 0;
+    // Longer than a step of the scan, and both with and without a newline at its end.
+    string text;
+    for 0..40 : i {
+        text << "line " << i;
+        if (i % 3 == 0) { text << " Firefox firefox"; }
+        if (i % 5 == 0) { text << " FIREFOX/9.0 mask \xE2\x84\xAA\xC5\xBF"; }
+        if (i % 7 != 0) { text << "\n"; }
+        text << "\n";
+    }
+    string cut = substr(text, 0, len(text) - 1);
+    string[] patterns = ["firefox", "Firefox", "x", "nowhere", "firefox/9.0", "mask", "ks", "ks.*",
+                               "firefox|mask", "(firefox)", "fire[a-z]+", "[0-9]+", "^line 1", "^$", "x*",
+                               "firefox\\s+", "\\s+line", "\\bfirefox\\b", "[0-9]+ firefox"];
+    for patterns : p {
+        f += _lines_wrong(text, *p, "m");
+        f += _lines_wrong(text, *p, "mi");
+        f += _lines_wrong(cut, *p, "m");
+        f += _lines_wrong(cut, *p, "mi");
+    }
+    f += _lines_wrong(text, "firefox\nline", "m");   // no line holds a newline
+    f += _lines_wrong("", "a", "m");
+    f += _lines_wrong("", "a*", "m");
+    f += _lines_wrong("\n", "^", "m");
+    f += _lines_wrong("a", "a", "m");
+    f += _lines_wrong("ab", "abc", "mi");
     return f;
 }
 
@@ -101,6 +149,7 @@ function main() -> int {
     int fails = 0;
     fails += t_anchors();
     fails += t_required();
+    fails += t_count_lines();
     fails += t_split();
     fails += t_replace();
     fails += t_literals();

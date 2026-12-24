@@ -66,6 +66,8 @@ function t_lines(const Tool* t) -> int {
     f += eq_s("-i", said(t, ["-ni", "red fish", "a.txt"]), "0|4:red Fish\n");
     f += eq_s("-S with a capital", said(t, ["-nS", "Fish", "a.txt"]), "0|4:red Fish\n");
     f += eq_s("-c", said(t, ["-c", "fish", "a.txt"]), "0|3\n");
+    f += eq_s("-c in either case", said(t, ["-ci", "f", "a.txt"]), "0|4\n");
+    f += eq_s("-c up to -m", said(t, ["-c", "-m2", "fish", "a.txt"]), "0|2\n");
     f += eq_s("-v", said(t, ["-nv", "fish", "a.txt"]), "0|3:\n4:red Fish\n5:blue\n");
     f += eq_s("-vc", said(t, ["-vc", "fish", "a.txt"]), "0|3\n");
     f += eq_s("-o", said(t, ["-no", "[a-z]+ f", "a.txt"]), "0|1:one f\n2:two f\n6:last f\n");

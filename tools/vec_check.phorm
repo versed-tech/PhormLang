@@ -1,0 +1,235 @@
+// vec_check -- do greph's byte loops still become vector code? greph is compiled as it ships
+// (-O2 --aot) with every module recompiled, and the vectorizers' own logs are read.
+//
+//   phorm -O2 tools/vec_check.phorm [--list] [--log FILE]
+//
+// From the repository root, scripts/modules on PHORM_MODULES_PATH; about ten seconds. Two checks:
+//   1. No loop that builds a mask over a window of 16 or 32 bytes is refused, whatever function it
+//      is in, but for REFUSED below. A new scan is covered the day it is written.
+//   2. Every function in EXPECTED still has its vector loop. A loop whose shape drifts until the
+//      vectorizer no longer takes it for a window is refused by nothing, so check 1 cannot see it.
+// Exit code: 0 all as expected, 1 not, 2 greph did not compile. After a deliberate change, the lists
+// here are what to edit; --list prints every vector loop found.
+import args;
+import array;
+import fs;
+import phorm_build;
+import process;
+import result;
+import string;
+
+// The strongest thing found of a function's loops.
+enum Vec : u8 {
+    Widened,   // an element loop, widened by the loop vectorizer
+    Window,    // a window's byte compares made one vector compare
+    Scan       // such windows, several tested a turn
+}
+
+struct Loop {
+    string fn;     // module.function, no signature
+    string where;  // the loop's header block
+    Vec vec;
+}
+
+struct Expected {
+    const char* fn;
+    Vec vec;
+}
+
+function Expected(const char* fn, Vec vec) -> Expected {
+    Expected e;
+    e.fn =@ fn;
+    e.vec = vec;
+    return e;
+}
+
+function expected() -> Expected[] {
+    return [
+        Expected("simd_scan.memchr", Vec::Scan),
+        Expected("simd_scan.memmem_sse", Vec::Scan),
+        Expected("simd_scan.ascii_prefix", Vec::Scan),
+        Expected("simd_scan._next_pairs", Vec::Scan),
+        Expected("simd_scan._next_pairs_folded", Vec::Scan),
+        Expected("simd_scan.count_byte", Vec::Window),
+        Expected("simd_scan.pair_mask", Vec::Window),
+        Expected("simd_scan.pair_mask_folded", Vec::Window),
+        Expected("simd_scan._memmem_window", Vec::Window),
+        Expected("simd_scan._memmem_fl", Vec::Widened),
+        Expected("string.split", Vec::Scan),
+        Expected("string.to_lower", Vec::Widened),
+        Expected("string.to_upper", Vec::Widened),
+        Expected("unicode_utf8.utf8_feed_chunk", Vec::Scan),
+        Expected("regex._batch_region", Vec::Scan),
+        Expected("regex._first_byte_next_long", Vec::Scan),
+        Expected("regex._scan_for_literal_ci", Vec::Scan),
+        Expected("regex._scan_for_literal_folded", Vec::Scan),
+        Expected("regex._find_all_litclass", Vec::Scan),
+        Expected("regex._find_all_reverse_inner", Vec::Scan),
+        Expected("regex._next_line_anchor_candidate", Vec::Scan),
+        Expected("regex._ss_scan_to_match", Vec::Scan),
+        Expected("regex._chain_fastpath_match_at_lineseg", Vec::Scan),
+        Expected("regex._scan_prefilter_literal", Vec::Window),
+        Expected("regex._scan_for_letter_ci_asm", Vec::Window),
+        Expected("regex._batch_mask_byte", Vec::Window),
+        Expected("regex._first_byte_mask16", Vec::Window),
+        Expected("regex._first_byte_tail", Vec::Window),
+        Expected("regex._last_byte_prev", Vec::Window),
+        Expected("regex._cac_next_anchor", Vec::Window),
+    ];
+}
+
+// Loops of 16 or 32 turns that build no byte mask, though they carry a value as a mask is carried.
+const char*[] REFUSED = [
+    "float_decimal._f64_round_digits_stuck",   // writes 16 hex digits into a message
+];
+
+// Why a loop is no window of bytes at all, as loop_idiom.cpp words it. Any other reason is a
+// window refused.
+const char*[] NO_WINDOW = [
+    "not innermost",
+    "no counted affine IV",
+    "the IV is not {0,+,1}",
+    "the trip is not a constant 16 or 32",
+    "the latch does not test the stepped IV",
+    "no value carried besides the IV",
+];
+
+function vec_name(Vec v) -> const char* {
+    switch (v) {
+        case Vec::Widened: return "widened";
+        case Vec::Window: return "window";
+        case Vec::Scan: return "scan";
+    }
+}
+
+// Is `v` at least what `want` asks? A scan is made of windows; an element loop is neither.
+function reaches(Vec v, Vec want) -> bool {
+    return v == want || (want == Vec::Window && v == Vec::Scan);
+}
+
+function holds(const char*[] names, string_view name) -> bool {
+    for names : n { if (name == string_view(*n)) { return true; } }
+    return false;
+}
+
+// `s` up to the first `c` in it, or all of it.
+function before(string_view s, char c) -> string_view {
+    const size_t at = find(s, c);
+    return at == NPOS ? s : substr(s, 0, at);
+}
+
+// `module.function` of a log line's text after its tag: what stands before the signature.
+function fn_of(string_view text) -> string_view {
+    return before(before(before(text, '@'), ' '), ':');
+}
+
+// The block name after `mark`, up to `past`.
+function block_after(string_view text, const char* mark, char past) -> string {
+    const size_t at = find(text, mark);
+    if (at == NPOS) { return ""; }
+    return before(substr(text, at + len(mark)), past);
+}
+
+// The loops made vector code, and the lines of windows refused.
+function read_log(string_view log, Loop[]* loops, string[]* refused) -> void {
+    const string_view idiom = "[LoopIdiom] ";
+    const string_view wide = "[WideScan] ";
+    const string_view widen = "[LoopVec] ";
+    const string_view no_mask = " not a mask build -- ";
+    for split(log, '\n') : raw {
+        const string_view line = trim(raw);
+        Loop l;
+        if (starts_with(line, idiom)) {
+            const string_view text = substr(line, len(idiom));
+            const size_t why = find(text, no_mask);
+            l.fn = fn_of(text);
+            if (why != NPOS) {
+                if (!holds(NO_WINDOW, substr(text, why + len(no_mask))) && !holds(REFUSED, view(l.fn))) {
+                    push(refused, text);
+                }
+                continue;
+            }
+            if (!contains(text, " replaced: mask build")) { continue; }
+            l.where = block_after(text, "loop@", ' ');
+            l.vec = Vec::Window;
+        } else if (starts_with(line, wide) && contains(line, " widened: ")) {
+            const string_view text = substr(line, len(wide));
+            l.fn = fn_of(text);
+            l.where = block_after(text, ": loop ", ' ');
+            l.vec = Vec::Scan;
+        } else if (starts_with(line, widen) && contains(line, ": WIDEN")) {
+            const string_view text = substr(line, len(widen));
+            l.fn = fn_of(text);
+            l.where = substr(text, find(text, ": WIDEN") + 2);
+            l.vec = Vec::Widened;
+        } else {
+            continue;
+        }
+        push(loops, l);
+    }
+}
+
+// greph compiled, everything anew, the vectorizers logging: what they said, or why there is none.
+function compile_log() -> Result<string, string> {
+    string[] argv = [phorm_exe_of("."), "-O2", "--flag", "force-recompile=1", "--flag", "trace-loopvec=1",
+                     "--aot", "tools/greph.phorm", "-o", "trace/vec_check.exe"];
+    RunOpts opts = RunOpts();
+    opts.timeout_ms = 120000;
+    opts.env_keys = ["PHORM_CFG_DEBUG", "PHORM_CFG_DEBUG_TAG"];   // --flag would split the tags at the comma
+    opts.env_vals = ["1", "LoopIdiom,WideScan"];
+    const ProcResult<ProcessResult> r = run(&argv, opts);
+    if (r.tag == ProcResult<ProcessResult>::error) { return Result<string, string>::error(`cannot run {argv[0]}: {r.error}`); }
+    const string said = bytes_to_string(&r.ok.stderr);
+    if (r.ok.exit_code != 0) {
+        return Result<string, string>::error(`greph did not compile (exit {r.ok.exit_code}):\n` +
+                                             substr(said, len(said) > 2000 ? len(said) - 2000 : 0));
+    }
+    return Result<string, string>::ok(said);
+}
+
+function main(int argc, char** argv) -> int {
+    const ArgSpec[] specs = [
+        flag("list", 'l', "print every vector loop found"),
+        str_opt("log", 'o', "write the compiler's log here"),
+        flag("help", 'h', "this message"),
+    ];
+    const ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("vec_check", specs));
+        return 2;
+    }
+    if (get_flag(&parsed.ok, "help")) { print(format_help("vec_check", specs)); return 0; }
+
+    const Result<string, string> log = compile_log();
+    if (log.tag == Result<string, string>::error) { print(log.error); return 2; }
+    const string log_path = get_str_or(&parsed.ok, "log", "");
+    if (log_path != "") { must(write_text(log_path, log.ok)); }
+
+    Loop[] loops;
+    string[] refused;
+    read_log(view(log.ok), &loops, &refused);
+    if (get_flag(&parsed.ok, "list")) {
+        for loops : l { print(`{vec_name(l.vec)}\t{l.fn}\t{l.where}`); }
+    }
+
+    size_t bad = len(refused);
+    for refused : r { print(`REFUSED  {r}`); }
+    const Expected[] wanted = expected();
+    for wanted : e {
+        const string_view name = e.fn;
+        bool found = false;
+        string has;
+        for loops : l {
+            if (view(l.fn) != name) { continue; }
+            if (reaches(l.vec, e.vec)) { found = true; }
+            has << " " << vec_name(l.vec);
+        }
+        if (!found) {
+            ++bad;
+            print(`MISSING  {e.fn}: wanted {vec_name(e.vec)}, has{has == "" ? " no vector loop" : has}`);
+        }
+    }
+    print(`vec_check: {len(loops)} vector loops, {len(wanted)} functions expected, {bad} problems`);
+    return bad == 0 ? 0 : 1;
+}

@@ -56,6 +56,57 @@ function planted(const string base, const string needle, size_t pos) -> string {
     return s;
 }
 
+// count_lines_holding's reference: each line searched on its own.
+function ref_lines(const string hay, const string needle) -> size_t {
+    size_t count = 0;
+    for split(hay, '\n') : line {
+        const string one = *line;
+        if (ref_find(one, needle) < len(one)) { ++count; }
+    }
+    return count;
+}
+
+// The lines holding `needle`, in either case when `folded`: 1 if the count is wrong, saying where.
+function lines_wrong(const string what, const string hay, const string needle, bool folded) -> int {
+    size_t o1 = 0;
+    size_t o2 = 0;
+    if (len(needle) > 1) { memmem_rare_pair(bytes_of(needle), len(needle), &o1, &o2); }
+    const size_t got = count_lines_holding(bytes_of(hay), len(hay), bytes_of(needle), len(needle), o1, o2, folded);
+    return eq_z(what, got, ref_lines(folded ? to_lower(hay) : hay, needle));
+}
+
+// The needle at every position of texts around the 32-byte step, in lines of 7 and 40 bytes, alone and
+// with a second one after it: on the same line, which counts once, or on a later one.
+function t_count_lines() -> int {
+    int f = 0;
+    const string[] needles = ["z", "zq", "z-rq", "zebra-quartz"];
+    const size_t[] sizes = [1, 31, 32, 33, 64, 100];
+    const size_t[] widths = [7, 40];
+    for needles : needle {
+        for sizes : sz {
+            for widths : w {
+                string base = filler(*sz, 11);
+                for (size_t k = *w; k < *sz; k += *w + 1) { base[k] = '\n'; }
+                f += lines_wrong(`none n={*sz}`, base, *needle, false);
+                for (size_t at = 0; at + len(*needle) <= *sz; ++at) {
+                    const string one = planted(base, *needle, at);
+                    const string upper = planted(base, to_upper(*needle), at);
+                    f += lines_wrong(`"{*needle}" n={*sz} width={*w} at={at}`, one, *needle, false);
+                    f += lines_wrong(`"{*needle}" n={*sz} width={*w} at={at} upper`, upper, *needle, false);
+                    f += lines_wrong(`"{*needle}" n={*sz} width={*w} at={at} folded`, upper, *needle, true);
+                    const size_t second = at + len(*needle) + 20;
+                    if (second + len(*needle) > *sz) { continue; }
+                    f += lines_wrong(`"{*needle}" n={*sz} width={*w} at={at} and {second}`,
+                                     planted(upper, *needle, second), *needle, true);
+                }
+            }
+        }
+    }
+    // '\r' is '-' but for the bit that tells a letter's cases apart: only letters are folded.
+    f += lines_wrong("folding letters only", planted(filler(64, 3), "Z\rRQ", 5), "z-rq", true);
+    return f;
+}
+
 function main() -> int {
     int fails = 0;
     const size_t[] sizes = [size_t(0), size_t(1), size_t(2), size_t(3), size_t(4), size_t(15),
@@ -63,6 +114,8 @@ function main() -> int {
                             size_t(63), size_t(64), size_t(65), size_t(80), size_t(127),
                             size_t(128), size_t(255), size_t(256), size_t(257), size_t(319),
                             size_t(320), size_t(1000)];
+
+    fails += t_count_lines();
 
     // --- memchr: the byte at every position, and absent ---
     for sizes : sz {

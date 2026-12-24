@@ -467,6 +467,61 @@ TEST_CASE("Vector values: a folded scan keeps its u8-parameter broadcasts out of
     if (runsAtLevel(4)) foldedScanBroadcastsAt(4);
 }
 
+// The mask build alone in its function, folded, against bytes the loop only sees widened to the
+// compare's `int`: parameters, which have no def behind the widening, and bytes an OR made, where
+// the widening is the proof and the OR behind it is none.
+void foldedMaskOfParametersAt(int level) {
+    if (legacyAllocator()) { SUCCEED("vector values are the SSA allocator's (legacy refuses them)"); return; }
+    const std::string src = R"(
+        #noinline function folded_mask(const u8* s, size_t at, size_t span, u8 first, u8 last) -> size_t {
+            size_t mask = 0;
+            for 0..32 : k {
+                const u8 a = s[at + k];
+                const u8 b = s[at + k + span - 1];
+                if ((a | 0x20) == first && (b | 0x20) == last) { mask |= size_t(1) << k; }
+            }
+            return mask;
+        }
+        #noinline function folded_mask_of(const u8* s, size_t at, const u8* pair, bool folded) -> size_t {
+            const u8 bit = folded ? 0x20 : 0;
+            const u8 first = pair[0] | bit;
+            const u8 last = pair[1] | bit;
+            size_t mask = 0;
+            for 0..32 : k {
+                const u8 a = s[at + k];
+                const u8 b = s[at + k + 3];
+                if ((a | 0x20) == first && (b | 0x20) == last) { mask |= size_t(1) << k; }
+            }
+            return mask;
+        }
+        function main() -> int {
+            const char* text = "one Fish two fisH and three FISH, then text enough for a window";
+            const size_t want = 268443664;   // bits 4, 13 and 28
+            if (folded_mask(u8*(text), 0, 4, 102, 104) != want) { return 1; }
+            return folded_mask_of(u8*(text), 0, u8*("FH"), true) == want ? 0 : 2;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the idiom is -O2's
+    for (const char* fn : {"folded_mask@", "folded_mask_of@"}) {
+        const std::string body = functionAsm(dump, fn);
+        REQUIRE(!body.empty());
+        INFO(body);
+        CHECK(countOpAt(level, body, "vpor ymm", "vporq ymm") >= 1);
+        CHECK(countOf(body, "sete") == 0);   // no byte compared alone
+    }
+}
+
+TEST_CASE("Vector values: a folded mask of u8 parameters is one window's compare",
+          "[vector][codegen][jit]") {
+    if (runsAtLevel(3)) foldedMaskOfParametersAt(3);
+}
+
+TEST_CASE("Vector values: a folded mask of u8 parameters is one window's compare (v4)",
+          "[vector][codegen][jit][evex]") {
+    if (runsAtLevel(4)) foldedMaskOfParametersAt(4);
+}
+
 // regex.phorm's `_batch_region` and the helpers it inlines, as they are: one loop per mode
 // (rare, folded, exact), each mask build a 32-byte window, the candidate walk a shared
 // `batch_take`, the rare mode's verify a memcmp call. Copied rather than imported: the

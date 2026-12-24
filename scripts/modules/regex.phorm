@@ -9706,30 +9706,6 @@ const int BATCH_EXACT = 0;     // first+last filter, middle verified exactly
 const int BATCH_FOLDED = 1;    // the same, case-folded (needle already lowercase)
 const int BATCH_RARE = 2;      // the byte at rare_off filters, all m bytes verified
 
-// Bit k set iff candidate start cur + k has the needle's first and last bytes
-// (`first`, `lastb`: read once by _batch_region, before its loop). Both bytes are
-// read at every k, for the reason simd_scan's memmem_avx gives.
-function _batch_mask_first_last(u8* src, size_t cur, size_t m, u8 first, u8 lastb) -> size_t {
-    size_t mask = 0;
-    for 0..32 : k {
-        u8 a = src[cur + k];
-        u8 b = src[cur + k + m - 1];
-        if (a == first && b == lastb) { mask |= size_t(1) << k; }
-    }
-    return mask;
-}
-
-// The same, with each subject byte case-folded (| 0x20) first.
-function _batch_mask_first_last_folded(u8* src, size_t cur, size_t m, u8 first, u8 lastb) -> size_t {
-    size_t mask = 0;
-    for 0..32 : k {
-        u8 a = src[cur + k];
-        u8 b = src[cur + k + m - 1];
-        if ((a | 0x20) == first && (b | 0x20) == lastb) { mask |= size_t(1) << k; }
-    }
-    return mask;
-}
-
 // Bit k set iff src[at + k] is `b`.
 function _batch_mask_byte(u8* src, size_t at, u8 b) -> size_t {
     size_t mask = 0;
@@ -9789,7 +9765,7 @@ function _batch_region(u8* src, size_t simd_end, u8* needle, size_t m, size_t ra
         u8 first = needle[0];
         u8 lastb = needle[m - 1];
         while (cur <= simd_end) {
-            size_t mask = _batch_mask_first_last_folded(src, cur, m, first, lastb);
+            size_t mask = pair_mask_folded(src, cur, m, first, lastb);
             if (mask == 0) { cur += 32; continue; }
             cur = _batch_take(src, cur, mask, needle, m, BATCH_FOLDED, out_hits, count);
             if (*count >= cap) { return cur; }
@@ -9798,7 +9774,7 @@ function _batch_region(u8* src, size_t simd_end, u8* needle, size_t m, size_t ra
         u8 first = needle[0];
         u8 lastb = needle[m - 1];
         while (cur <= simd_end) {
-            size_t mask = _batch_mask_first_last(src, cur, m, first, lastb);
+            size_t mask = pair_mask(src, cur, m, first, lastb);
             if (mask == 0) { cur += 32; continue; }
             cur = _batch_take(src, cur, mask, needle, m, BATCH_EXACT, out_hits, count);
             if (*count >= cap) { return cur; }
@@ -10168,13 +10144,13 @@ function _scan_prefilter_literal(Nfa* nfa, u8* data_, size_t n, size_t pos) -> s
     const size_t last_step = (near ? last : pos + NEAR_BYTES) - 31;
     size_t i = pos;
     while (true) {
-        size_t mask = _batch_mask_first_last(data_ +@ o1, i, span, rare1, rare2);
+        size_t mask = pair_mask(data_ +@ o1, i, span, rare1, rare2);
         // Nearly every step finds nothing: those in a loop of their own, two at a time, for in the
         // outer loop each would jump around the comparison below. A hit in either leaves both
         // steps' masks, from i.
         while (mask == 0 && i + 64 <= last_step) {
-            mask = _batch_mask_first_last(data_ +@ o1, i + 32, span, rare1, rare2)
-                 | (_batch_mask_first_last(data_ +@ o1, i + 64, span, rare1, rare2) << 32);
+            mask = pair_mask(data_ +@ o1, i + 32, span, rare1, rare2)
+                 | (pair_mask(data_ +@ o1, i + 64, span, rare1, rare2) << 32);
             i += mask == 0 ? 64 : 32;
         }
         while (mask != 0) {
@@ -12020,6 +11996,34 @@ export function find_at_bytes(char* subject, size_t n, size_t from, Re r, Captur
 export function find_span_at_bytes(char* subject, size_t n, size_t from, Re r, CaptureSet* out,
                                    ReCache* cache) -> bool {
     return _find_at(&r, subject, n, from, 0, out, cache);
+}
+
+// How many lines of the `n` bytes at `subject`, which start at the start of a line, hold a match
+// within them. A pattern that is one literal is counted in one scan; any other steps through the
+// matches, on from the next line after each. `out` and `cache` are find_span_at_bytes', for scratch.
+export function count_lines_bytes(char* subject, size_t n, Re r, CaptureSet* out, ReCache* cache) -> size_t {
+    const string_view whole = r._nfa.pure_literal_bytes;
+    if (len(whole) > 0 && memchr(data(&whole), len(whole), '\n') == len(whole)) {
+        return count_lines_holding(subject, n, data(&whole), len(whole), r._nfa.prefilter_rare1,
+                                   r._nfa.prefilter_rare2, r._nfa.prefilter_case_insensitive);
+    }
+    size_t count = 0;
+    size_t line = 0;   // no line before the one starting here holds a match not counted
+    while (line < n && find_span_at_bytes(subject, n, line, r, out, cache)) {
+        const size_t from = out.offsets[0];
+        if (from == n && subject[n - 1] == '\n') { break; }   // empty, past the last line
+        const size_t stop = from + memchr(subject +@ from, n - from, '\n');
+        bool holds = out.offsets[1] <= stop;
+        if (!holds) {
+            // A match running over the line's end says nothing about the line alone.
+            size_t start = from;
+            while (start > line && subject[start - 1] != '\n') { --start; }
+            holds = match_bytes(subject +@ start, stop - start, r);
+        }
+        if (holds) { ++count; }
+        line = stop + 1;
+    }
+    return count;
 }
 
 // `num_groups`: the groups wanted, all of the pattern's or none.

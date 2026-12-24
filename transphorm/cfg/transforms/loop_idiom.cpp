@@ -677,13 +677,27 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
                     // A one-byte unsigned value, or one zero-extended from a byte: the
                     // implicit `u8 -> int` widening at the compare writes a fresh
                     // register (coerce-widen-value), whose class is the wide type but
-                    // whose value is the byte's.
-                    const Function::VRegType rt = cfg.function->typeOf(t.rhs);
-                    const Instruction* wd = throughCopies(t.rhs, defIns);
-                    const bool zextByte = wd && (wd->op == Op::MOVX_RR || wd->op == Op::MOVX_RM) &&
-                                          wd->size == 1 && !wd->hasFlag(FLAG_SIGNED);
-                    if (!zextByte && (!rt.known || rt.bytes != 1 || rt.isSigned))
+                    // whose value is the byte's. The widening is the first def behind the
+                    // copies (throughCopies steps past it, to whatever made the byte) or
+                    // stands behind a wider one. Of a `u8` parameter it is by now a move from
+                    // the byte's class to the wide one (elimRedundantExt), with no def behind
+                    // it: there the type at the moves' origin says what the value is.
+                    const VReg origin = InstrAccess::traceCopyOrigin(
+                        t.rhs, [&](VReg r) { return defInstrOf(defIns, r); });
+                    const Function::VRegType rt = cfg.function->typeOf(origin);
+                    const Instruction* nearest = defInstrOf(defIns, origin);
+                    auto fromByte = [](const Instruction* wd) {
+                        return wd && (wd->op == Op::MOVX_RR || wd->op == Op::MOVX_RM) &&
+                               wd->size == 1 && !wd->hasFlag(FLAG_SIGNED);
+                    };
+                    const bool byteType = rt.known && rt.bytes == 1 && !rt.isSigned;
+                    if (!byteType && !fromByte(nearest) && !fromByte(throughCopies(t.rhs, defIns))) {
+                        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: compared value v%d is `%s`, of %d bytes%s\n",
+                                        static_cast<int>(t.rhs.num()),
+                                        nearest ? renderInstr(*nearest).c_str() : "no def",
+                                        rt.known ? static_cast<int>(rt.bytes) : -1, rt.isSigned ? " signed" : "");
                         return "a compared value not proven to fit a byte";
+                    }
                 }
             }
         }
