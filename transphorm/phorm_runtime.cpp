@@ -4506,7 +4506,14 @@ std::optional<int64_t> Runtime::run(const Strng& source, OptLevel level) {
     std::unique_ptr<IR> ir = compileProgramIR(source, level, ast, result);
     if (!ir) return result;
 
-    if (compileBackendAndDump(*ir, level, dumpPlaced)) return 0;
+    if (compileBackendAndDump(*ir, level, dumpPlaced)) {
+        // The IRGen before the IR it generated, as releaseCompileState does for a run: a
+        // ConstRowBuilder's interpreter clears pointers in the IR's functions as it dies.
+        session.reset();
+        programGen_.reset();
+        programIR_ = nullptr;
+        return 0;
+    }
 
     session.reset();
     memPhase("session-closed", nullptr);
