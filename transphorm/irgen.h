@@ -3185,6 +3185,11 @@ public:
                            int64_t scopeId,
                            bool& resultIsFP, const Dest& dest, int32_t& owned);
 
+    // One eightbyte of the `type` object at `base`, in a fresh vreg of its class. Only the bytes the
+    // object has are read: 8 at the end of a 12-byte struct read past it, and missed store forwarding
+    // from the 4-byte store that wrote its last field.
+    VReg loadEightbyte(TypeInfo::ConstPointer type, VReg base, int32_t offset, bool isSse);
+
     // Replace each SysV register-passed aggregate argument with its one or two
     // EIGHTBYTES, loaded into fresh vregs and retyped as scalars.
     //

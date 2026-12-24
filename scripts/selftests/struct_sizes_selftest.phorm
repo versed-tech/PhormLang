@@ -1,0 +1,71 @@
+// Self-test: structs of 9 to 16 bytes by value, whose System V form is two registers, the second
+// holding what is left past the first 8 bytes. Every size is passed and returned; the return is
+// written beside guard bytes, which it must leave alone: 3, 5, 6 and 7 bytes are no store width, and
+// a store rounded up wrote over whatever followed the struct. The two widths in the listing are
+// pinned in conphorm (test_structs.cpp).
+import string;
+import testkit;
+
+struct B9 { u8<9> b; }
+struct B10 { u8<10> b; }
+struct B11 { u8<11> b; }
+struct B12 { u8<12> b; }
+struct B13 { u8<13> b; }
+struct B14 { u8<14> b; }
+struct B15 { u8<15> b; }
+struct B16 { u8<16> b; }
+struct F3 { float x; float y; float z; }
+struct D1F1 { double d; float f; }
+
+struct<T> Guarded { T v; u8<8> guard; }
+
+#noinline function<T> total(const T t) -> i64 {
+    i64 s = 0;
+    for 0..i64(sizeof<T>()) : i { s = s * 7 + i64(t.b[i]); }
+    return s;
+}
+
+#noinline function<T> make(const int seed) -> T {
+    T t;
+    for 0..i64(sizeof<T>()) : i { t.b[i] = u8(seed + int(i) * 3); }
+    return t;
+}
+
+function<T> check_size() -> int {
+    const i64 n = i64(sizeof<T>());
+    Guarded<T> g;
+    for 0..8 : i { g.guard[i] = u8(0xA5); }
+    g.v = make<T>(11);
+    i64 kept = 0;
+    for 0..8 : i { if (g.guard[i] == u8(0xA5)) { ++kept; } }
+    int fails = eq_i64(`{n} bytes returned: the bytes after them are kept`, kept, 8);
+    i64 want = 0;
+    for 0..n : i { want = want * 7 + 11 + i * 3; }
+    fails += eq_i64(`{n} bytes returned and passed: every byte arrives`, total<T>(g.v), want);
+    return fails;
+}
+
+#noinline function sum3(const F3 v, const float s) -> float { return (v.x + v.y * 10.0 + v.z * 100.0) * s; }
+#noinline function scaled(const F3 v, const float s) -> F3 { return F3{v.x * s, v.y * s, v.z * s}; }
+#noinline function mixed(const D1F1 v) -> double { return v.d + v.f; }
+#noinline function mixed_of(const double d, const float f) -> D1F1 { return D1F1{d, f}; }
+
+function main() -> int {
+    int fails = 0;
+    fails += check_size<B9>();
+    fails += check_size<B10>();
+    fails += check_size<B11>();
+    fails += check_size<B12>();
+    fails += check_size<B13>();
+    fails += check_size<B14>();
+    fails += check_size<B15>();
+    fails += check_size<B16>();
+
+    F3<3> row;
+    for 0..3 : i { row[i] = F3{1.0, 2.0, 3.0}; }
+    row[1] = scaled(row[1], 2.0);
+    fails += ok("three floats returned into the middle of a row", sum3(row[1], 1.0) == 642.0);
+    fails += ok("its neighbours are kept", sum3(row[0], 1.0) == 321.0 && sum3(row[2], 1.0) == 321.0);
+    fails += ok("a double and a float", mixed(mixed_of(1.5, 0.25)) == 1.75);
+    return fails;
+}

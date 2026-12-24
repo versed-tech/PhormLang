@@ -3416,9 +3416,7 @@ void IRGen::splitAggregateArgs([[maybe_unused]] const CallableInfo* callee,   //
         const VReg base = args[i];
         for (int e = 0; e < a.count; ++e) {
             const bool isSse = a.eightbyte[e] == sysv::Cls::SSE;
-            const VReg part = isSse ? allocXmmChunk(8) : allocGprWord();
-            if (isSse) emit(Instr::movsd_rm(part, base, e * 8));
-            else       emitLoad(part, base, e * 8, 8, false);
+            const VReg part = loadEightbyte(at, base, e * 8, isSse);
             outArgs.push_back(part);
             outTypes.push_back(isSse ? types_.builtins().t_double
                                      : types_.builtins().t_i64);
@@ -3573,6 +3571,18 @@ int IRGen::emitAggregateReturnCopyOut(TypeInfo::ConstPointer type, VReg* staged)
 }
 
 // See the declaration.
+VReg IRGen::loadEightbyte(TypeInfo::ConstPointer type, VReg base, int32_t offset, bool isSse) {
+    const VReg part = isSse ? allocXmmChunk(8) : allocGprWord();
+    const size_t remaining = type->size - static_cast<size_t>(offset);
+    const uint8_t w = remaining >= 8 ? 8 : static_cast<uint8_t>(remaining);
+    // An all-float eightbyte holds one float or two, so its partial form is 4 bytes.
+    if (!isSse)      emitLoad(part, base, offset, w, /*isSigned=*/false);
+    else if (w >= 8) emit(Instr::movsd_rm(part, base, offset));
+    else             emit(Instr::movss_rm(part, base, offset));
+    return part;
+}
+
+// See the declaration.
 void IRGen::emitAggregateReturnStoreTo(VReg dest, TypeInfo::ConstPointer type,
                                        const VReg* staged) {
     sysv::RetSlot slots[2];
@@ -3596,7 +3606,8 @@ void IRGen::emitAggregateReturnStoreTo(VReg dest, TypeInfo::ConstPointer type,
             emit(w >= 8 ? Instr::movsd_mr(dest, slots[i].offset, staged[i])
                         : Instr::movss_mr(dest, slots[i].offset, staged[i]));
         } else {
-            emit(Instr::mov_mr(dest, slots[i].offset, staged[i], w));
+            // emitStore: 3, 5, 6 and 7 bytes are no store width, and take more than one.
+            emitStore(dest, slots[i].offset, staged[i], w);
         }
     }
 }

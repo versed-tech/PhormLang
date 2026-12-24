@@ -3478,9 +3478,9 @@ void IRGen::genFrameExit(VReg retValue, bool isXmm) {
     //
     // The eightbyte's class picks the register FILE, and its index within that
     // file is how many eightbytes of the same class preceded it, NOT its own
-    // index: a {SSE,INTEGER} pair is XMM0 + RAX, not XMM1 + RAX. Each load is a
-    // full qword because the psABI defines the whole eightbyte, so a trailing
-    // partial one (a 12-byte Vector3) still occupies its entire register.
+    // index: a {SSE,INTEGER} pair is XMM0 + RAX, not XMM1 + RAX. A trailing
+    // partial one (a 12-byte Vector3) occupies its entire register, with the bytes
+    // past the object undefined; the load reads only the object's (loadEightbyte).
     if (retValue != NO_REG && currentFunc_ &&
         currentFunc_->aggRetSlotVReg != NO_REG &&
         sysv::returnsInRegisterPair(types_, currentFunc_->returnType)) {
@@ -3498,17 +3498,11 @@ void IRGen::genFrameExit(VReg retValue, bool isXmm) {
         // ordinary, as the scalar return below does.
         VReg staged[2];
         for (int i = 0; i < n; ++i) {
-            staged[i] = slots[i].isSse ? allocXmmChunk(8) : allocGprWord();
             // FP LOAD OPCODE for an SSE eightbyte, not load_rm plus a flag --
             // the twin of the store in emitAggregateReturnStoreTo. Register
             // class comes from the opshape, so an integer load carrying an XMM
             // virtual in rd has that virtual allocated as a GPR.
-            if (slots[i].isSse) {
-                emit(Instr::movsd_rm(staged[i], retValue, slots[i].offset));
-            } else {
-                emit(Instr::load_rm(staged[i], retValue, slots[i].offset,
-                                    /*size=*/8, /*isSigned=*/false));
-            }
+            staged[i] = loadEightbyte(currentFunc_->returnType, retValue, slots[i].offset, slots[i].isSse);
         }
         for (int i = 0; i < n; ++i)
             emit(Instr::copy(slots[i].isSse ? physVec(slots[i].reg) : physGpr(slots[i].reg),

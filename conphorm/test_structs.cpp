@@ -315,6 +315,43 @@ TEST_CASE("Structs - no zero fill before every field is assigned", "[structs][in
     CHECK(fills("owned@") >= 1);          // assigning `s` drops the old string
 }
 
+#ifndef _WIN32
+// A 12-byte struct crosses a call as an eightbyte of 8 bytes and one of 4. The second is loaded and
+// stored as 4: a load of 8 read past the object, and waited for the 4-byte store of its last field.
+// The bytes each size computes are struct_sizes_selftest's; this pins the widths.
+TEST_CASE("Structs - a partial last eightbyte is loaded at its own width", "[structs][abi]") {
+    const std::string src = R"(
+        struct F3 { float x; float y; float z; }
+        struct I3 { int a; int b; int c; }
+        #noinline function sumF(const F3 v) -> float { return v.x + v.y + v.z; }
+        #noinline function sumI(const I3 v) -> int { return v.a + v.b + v.c; }
+        #noinline function passF(const F3* p) -> float { return sumF(*p); }
+        #noinline function passI(const I3* p) -> int { return sumI(*p); }
+        #noinline function giveF(const F3* p) -> F3 { return *p; }
+        #noinline function giveI(const I3* p) -> I3 { return *p; }
+        function main() -> int {
+            F3 f = F3{1.0, 2.0, 3.0}; I3 i = I3{1, 2, 3};
+            return int(passF(&f)) + passI(&i) + int(giveF(&f).z) + giveI(&i).c - 18;
+        }
+    )";
+    const std::string code = codeDumpOf(src, "asm");
+    for (const char* fn : {"passF@", "passI@", "giveF@", "giveI@"}) {
+        const std::string body = functionAsm(code, fn);
+        REQUIRE(!body.empty());
+        INFO(body);
+        size_t wide = 0, seen = 0;
+        std::istringstream lines(body);
+        for (std::string line; std::getline(lines, line);) {
+            if (line.find(" + 8]") == std::string::npos) continue;
+            ++seen;
+            if (line.find("qword") != std::string::npos || line.find("movsd") != std::string::npos) ++wide;
+        }
+        CHECK(seen > 0);
+        CHECK(wide == 0);
+    }
+}
+#endif
+
 // A const aggregate has its base's layout, so the System V classifier gives it the same class:
 // a `const string_view` argument of a `string(string_view)` call is a register pair, as the
 // callee's parameter is. Classified as no aggregate, the caller passed the view's address in the
