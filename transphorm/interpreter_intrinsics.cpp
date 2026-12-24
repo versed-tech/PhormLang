@@ -108,9 +108,9 @@ int64_t Interpreter::callArgValue(ExecutionContext& ctx, Instruction& instr, siz
     return callArg(ctx, i);
 }
 
-// The bit reinterprets (__f64_bits, ...) and the IEEE math ops (__sqrt, __fma, ...) never
-// execute as calls: IRGen::genIntrinsic lowers each to its instruction. Reaching this means
-// a call survived that lowering, which is a compiler bug, not a value to guess.
+// The IEEE math ops (__sqrt, __fma, ...) never execute as calls: IRGen::genIntrinsic lowers
+// each to its instruction. Reaching this means a call survived that lowering, which is a
+// compiler bug, not a value to guess.
 void Interpreter::intrinsic_lowered_inline(ExecutionContext&, Instruction& instr) {
     throw std::logic_error("an inline-lowered intrinsic reached as a CALL (" + renderInstr(instr) +
                            "); IRGen::genIntrinsic must lower it to its instruction");

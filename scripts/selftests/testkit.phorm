@@ -34,7 +34,6 @@
 import string;
 import array;
 import os;
-import memory;          // bit_cast
 import atomic;
 
 // ---- self-report state (per process; set by the #on_entry hook) ------------

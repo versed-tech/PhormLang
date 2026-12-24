@@ -3064,8 +3064,7 @@ public:
     // genIntrinsic's families. A tryGen* returns whether it lowered the call, with the
     // result in `out` (NO_REG for a void intrinsic).
     using IntrinsicArgs = std::vector<std::unique_ptr<Node>>;
-    bool tryGenInlineOpIntrinsic(ISymbol name, TypeInfo::ConstPointer returnType,
-                                 const IntrinsicArgs& args, VReg& out);
+    VReg genBitCast(const Node& expr);
     bool tryGenBufferIntrinsic(ISymbol name, const IntrinsicArgs& args, VReg& out);
     VReg genBufferFind(const IntrinsicArgs& args, TypeInfo::ConstPointer bufType, bool isFind);
     bool tryGenCoroutineIntrinsic(ISymbol name, const IntrinsicArgs& args, VReg& out);

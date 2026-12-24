@@ -16,7 +16,6 @@
 
 import bits;        // ilog2 (fmod's normalizations)
 import dd;          // powf's correctly rounded rare path
-import memory;      // bit_cast
 import math_data;   // the tables and fits (generated: tools/gen_math_data.phorm)
 
 // The operations IEEE 754 defines exactly, one instruction each: compiler intrinsics,

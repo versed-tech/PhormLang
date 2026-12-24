@@ -43,7 +43,7 @@ scale the \texttt{\#operator} directive takes (Section~\ref{sec:custom-operators
 20 & \texttt{*} & Binary & Left & Multiplication \\
    & \texttt{/} & Binary & Left & Division \\
    & \texttt{\%} & Binary & Left & Modulo \\
-   & \texttt{\%@} & Binary & Left & Address modulo, alignment (\texttt{memory}) \\
+   & \texttt{\%@} & Binary & Left & Address modulo, alignment \\
 \midrule
 
 13 & \texttt{+} & Binary & Left & Addition \\
@@ -274,7 +274,7 @@ pulled in by \texttt{import std;}).
 \texttt{-@} & Binary & Pointer subtraction: a pointer minus a count, or the element
 distance between two pointers \\
 \texttt{\%@} & Binary & A pointer's address modulo \texttt{n}: \texttt{p \%@ 16 == 0} is
-16-byte alignment (\texttt{memory}) \\
+16-byte alignment \\
 \texttt{=@} & Binary & Pointer rebind / slot store (no auto-deref) \\
 \texttt{+=@} & Binary & Pointer increment-assign \\
 \texttt{-=@} & Binary & Pointer decrement-assign \\

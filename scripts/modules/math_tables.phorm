@@ -4,7 +4,6 @@
 // them here and compares bit for bit. One function per quantity, so the two can never differ in
 // how a table is derived.
 
-import memory;   // bit_cast
 import array;
 import string;   // panic (log_select_invc)
 import dd;

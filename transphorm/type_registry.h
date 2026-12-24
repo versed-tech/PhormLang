@@ -1291,6 +1291,11 @@ public:
         return (type->flags & bits_.FLOATING_POINT) != 0;
     }
 
+    // Whether `bit_cast<to>(v)` of a `from` reads v's bits: a float or double and an integer of
+    // its size, either way, or a pointer as a 64-bit integer. Never an integer as a pointer: it
+    // carries no provenance.
+    [[nodiscard]] bool isBitCast(TypeInfo::ConstPointer from, TypeInfo::ConstPointer to) const;
+
     // A number, bool, char, enum without payloads (zero: its first variant) or pointer: a type
     // whose zero is one register's worth, so `T()` at it is that zero (a constructor call with
     // no constructor, IRGen::genZeroValue).

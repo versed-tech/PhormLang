@@ -1274,6 +1274,11 @@ public:
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprQuote(Node& expr, TypeInfo::ConstPointer expectedType);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprGraftDirective(Node& expr, TypeInfo::ConstPointer expectedType);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprCast(Node& expr, TypeInfo::ConstPointer expectedType);
+    // The type a conversion reads `operand` (of `type`) as: a container-for binding's element, which
+    // it records on the node; any other operand's own type.
+    TypeInfo::ConstPointer readBindingElement(Node& operand, TypeInfo::ConstPointer type);
+    PHORM_NOINLINE TypeInfo::ConstPointer checkBitCast(Node& expr,
+                                                       const std::vector<TypeInfo::ConstPointer>& argTypes);
     ScalarAliasClass scalarAliasClass(TypeInfo::ConstPointer t);
     TypeInfo::ConstPointer pointerValueOf(TypeInfo::ConstPointer t);
     TypeInfo::ConstPointer keepPointeeConst(TypeInfo::ConstPointer from, TypeInfo::ConstPointer to);

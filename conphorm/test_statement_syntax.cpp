@@ -365,10 +365,35 @@ function main() -> int {
 
 TEST_CASE("Pointer casts: bit_cast has no reverse", "[casts][pointer]") {
     const std::string all = diagnosticsOf(R"(
-import memory;
 function main() -> int { int* q = bit_cast<int*>(u64(5)); return 0; }
 )");
     CHECK(diagnosticsHave(all, "does not become a pointer"));
+}
+
+// The pairs bit_cast takes are a float and an integer of its size, and a pointer to a 64-bit
+// integer. Each other pair is refused at the call, by name.
+TEST_CASE("bit_cast refuses a pair of another size or kind", "[casts][pointer]") {
+    const char* const refused[][2] = {
+        {"bit_cast<u32>(1.5)", "'double' has no bits to read as 'u32'"},
+        {"bit_cast<u64>(1.5f)", "'float' has no bits to read as 'u64'"},
+        {"bit_cast<double>(u32(5))", "'u32' has no bits to read as 'double'"},
+        {"bit_cast<float>(u64(5))", "'u64' has no bits to read as 'float'"},
+        {"bit_cast<double>(1.5f)", "'float' has no bits to read as 'double'"},
+        {"bit_cast<i64>(u64(5))", "'u64' has no bits to read as 'i64'"},
+        {"bit_cast<u32>(&x)", "'int*' has no bits to read as 'u32'"},
+        {"bit_cast<double>(&x)", "'int*' has no bits to read as 'double'"},
+        {"bit_cast<u8*>(&x)", "does not become a pointer"},
+        {"bit_cast(1.5)", "bit_cast<T>(v)"},
+        {"bit_cast<u64>(1.5, 2.5)", "bit_cast<T>(v)"},
+        {"5 %@ 2", "'%@'"},
+    };
+    for (const auto& [call, message] : refused) {
+        const std::string source =
+            std::string("function main() -> int { int x = 1; auto y = ") + call + "; return 0; }\n";
+        const std::string all = diagnosticsOf(source.c_str());
+        INFO(call << "\n" << all);
+        CHECK(diagnosticsHave(all, message));
+    }
 }
 
 // An `#assert` in the branch of a body `#if` a specialization does not take is not evaluated.

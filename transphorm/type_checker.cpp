@@ -3852,6 +3852,9 @@ struct InlineCostRun {
             return converted(rv(*n.castExpr.operand), n.castExpr.operand.get(), n.castExpr.targetType);
         case NodeKind::CALL: {
             if (callables.comptimeIntrinsicFor(n)) return fresh();   // folds to a constant
+            if (CallableRegistry::isBitCastCall(n))                  // one register move
+                return pureOp(std::string("bits:") + n.call.callee->identifier.explicitTypeArgs[0]->name.c_str() +
+                              "(" + opnd(rv(*n.call.args[0])) + ")");
             std::vector<const Node*> args;
             for (const auto& a : n.call.args) args.push_back(a.get());
             size_t envArgs = 0;
@@ -10071,6 +10074,44 @@ TypeInfo::ConstPointer TypeChecker::keepPointeeConst(TypeInfo::ConstPointer from
     return kept == to->base ? to : types.registerPointer(kept);
 }
 
+// A container-for's BINDING (`for r : v`) is a cursor that reads as its element wherever a
+// value is wanted (`row += v`), so converting it converts the ELEMENT: `i64(v)` widens the
+// int, `bit_cast<u64>(v)` reads the double's bits. Left at the cursor's type, a conversion takes
+// it for POINTER -> INTEGER and reads the element's ADDRESS as the number. A real pointer
+// variable is untouched.
+TypeInfo::ConstPointer TypeChecker::readBindingElement(Node& operand, TypeInfo::ConstPointer type) {
+    if (operand.kind != NodeKind::IDENTIFIER || !type->isPointer() || !type->pointee() ||
+        !isForEachBinding(operand.identifier.name)) return type;
+    setInferredType(operand, type->pointee());
+    return type->pointee();
+}
+
+// The built-in `bit_cast<T>(v)`: v's bits as a T (TypeRegistry::isBitCast has the pairs).
+TypeInfo::ConstPointer TypeChecker::checkBitCast(Node& expr,
+                                                 const std::vector<TypeInfo::ConstPointer>& argTypes) {
+    if (!CallableRegistry::isBitCastCall(expr)) {
+        diag.error("bit_cast takes the type to read the bits as and one value: bit_cast<T>(v)",
+                   expr.getLocation(), "");
+        return nullptr;
+    }
+    const TypeInfo::ConstPointer to = expr.call.callee->identifier.explicitTypeArgs[0]->unwrap();
+    if (!argTypes[0]) return nullptr;
+    const TypeInfo::ConstPointer from = readBindingElement(*expr.call.args[0], argTypes[0]);
+    if (!types.isBitCast(from, to)) {
+        diag.error(Strng("bit_cast: '") + from->name.c_str() + "' " +
+                       (to->isPointer()
+                            ? Strng("does not become a pointer")
+                            : Strng("has no bits to read as '") + to->name.c_str() + "'") +
+                       ". It converts a double and a 64-bit integer, or a float and a 32-bit one, "
+                       "either way, and a pointer to a 64-bit integer, never back (an integer has "
+                       "no provenance)",
+                   expr.getLocation(), "");
+        return nullptr;
+    }
+    setInferredType(expr, to);
+    return to;
+}
+
 TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
                            [[maybe_unused]] TypeInfo::ConstPointer expectedType) {
     auto& cast = expr.castExpr;
@@ -10097,17 +10138,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
     if (!operandType) {
         return nullptr;
     }
-    // A container-for's BINDING (`for r : v`) is a cursor that reads as its element wherever a
-    // value is wanted (`row += v`), so converting it converts the ELEMENT: `i64(v)` widens the
-    // int. Left at the cursor's type, the cast below took it for POINTER -> INTEGER and read the
-    // element's ADDRESS as the number (and refused `i32(v)` as an address truncation). A real
-    // pointer variable is untouched: `size_t(p)` is still its address.
-    if (cast.operand->kind == NodeKind::IDENTIFIER && operandType->isPointer() &&
-        operandType->pointee() && !cast.targetType->isPointer() &&
-        !cast.targetType->isFunctionPtr() && isForEachBinding(cast.operand->identifier.name)) {
-        operandType = operandType->pointee();
-        setInferredType(*cast.operand, operandType);
-    }
+    if (!cast.targetType->isPointer() && !cast.targetType->isFunctionPtr())
+        operandType = readBindingElement(*cast.operand, operandType);
     warnIdentityConversion(expr, operandType);
 
     // Allow casts between numeric types
@@ -10135,7 +10167,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
             diag.error(Strng("Cast from '") + operandType->name.c_str() + "' to '" +
                        cast.targetType->name.c_str() +
                        "' reinterprets a float as an integer (or the reverse) through memory, "
-                       "which is undefined; use bit_cast<T>(v) from the memory module",
+                       "which is undefined; use bit_cast<T>(v)",
                        expr.getLocation(), "");
             return nullptr;
         }
@@ -10178,7 +10210,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
     // of a value, and of a pointer it silently gave the ADDRESS: `size_t(key(it))` summed
     // addresses into a checksum where the key was meant. What an address is needed for has
     // its own spelling: `p %@ n` for alignment, `q -@ p` for the distance between two
-    // pointers, and `bit_cast<size_t>(p)` (memory) where the number itself is the point --
+    // pointers, and `bit_cast<size_t>(p)` where the number itself is the point --
     // handing a pointer to C as an integer, hashing by identity, tagging.
     //
     // The REVERSE is refused too, and stays so: int -> pointer fabricates a pointer with no
@@ -10191,7 +10223,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
                        "write '" + cast.targetType->name.c_str() + "(*p)'; for its alignment "
                        "'p %@ n'; for the distance between two pointers 'q -@ p'; for its "
                        "address as a number 'bit_cast<" + cast.targetType->name.c_str() +
-                       ">(p)' (import memory)",
+                       ">(p)'",
                    expr.getLocation(), "");
         return nullptr;
     }
@@ -11272,7 +11304,8 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
     // A pointer operator reads a const pointer value as the pointer it holds, so
     // `b.p +@ 1` through a const struct is a pointer to what `p` points to.
     if (sym::isPointerComparisonOp(expr.binary.lexeme) ||
-        expr.binary.lexeme == sym::OP_PLUS_AT || expr.binary.lexeme == sym::OP_MINUS_AT) {
+        expr.binary.lexeme == sym::OP_PLUS_AT || expr.binary.lexeme == sym::OP_MINUS_AT ||
+        expr.binary.lexeme == sym::OP_PERCENT_AT) {
         l = pointerValueOf(l);
         r = pointerValueOf(r);
     }
@@ -12166,6 +12199,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
             return b.t_void;
         }
     }
+
+    if (name == sym::ID_BIT_CAST) return checkBitCast(expr, argTypes);
 
     // Handle explicit type args in call: name<Type>(args)
     if (!expr.call.callee->identifier.explicitTypeArgs.empty()) {

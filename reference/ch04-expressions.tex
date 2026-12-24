@@ -102,17 +102,14 @@ give the address. Each use of an address has its own spelling instead:
 
 \begin{itemize}
     \item the value it points to: \texttt{T(*p)};
-    \item its alignment: \texttt{p \%@ n}, the address modulo \texttt{n}
-    (\texttt{memory});
+    \item its alignment: \texttt{p \%@ n}, the address modulo \texttt{n};
     \item the distance between two pointers: \texttt{q -@ p}, in elements;
     \item the address itself, where the number is the point (handing a pointer to a C
-    API as an integer, hashing by identity, tagging): \texttt{bit\_cast<size\_t>(p)}
-    (\texttt{memory}), to a pointer-width integer only.
+    API as an integer, hashing by identity, tagging): \texttt{bit\_cast<size\_t>(p)},
+    to a pointer-width integer only.
 \end{itemize}
 
 \begin{lstlisting}
-import memory;
-
 bool aligned = p %@ 16 == 0;
 i64 n = end -@ begin;
 SetWindowLongPtrW(hwnd, GWLP_USERDATA, bit_cast<size_t>(state));

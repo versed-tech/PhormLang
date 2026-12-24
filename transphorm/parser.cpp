@@ -259,6 +259,7 @@ Parser::Parser(std::string_view source, CompileContext& ctx,
     for (const auto& [name, info] : lexer.callables().getComptimeIntrinsics()) {
         genericFuncNames_.insert(name);
     }
+    genericFuncNames_.insert(sym::ID_BIT_CAST);
     advance();  // load first token
 }
 

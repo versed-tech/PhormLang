@@ -530,6 +530,13 @@ const ComptimeIntrinsicInfo* CallableRegistry::comptimeIntrinsicFor(const Node& 
     return info;
 }
 
+bool CallableRegistry::isBitCastCall(const Node& call) {
+    if (call.kind != NodeKind::CALL || !call.call.callee ||
+        call.call.callee->kind != NodeKind::IDENTIFIER) return false;
+    const auto& id = call.call.callee->identifier;
+    return id.name == sym::ID_BIT_CAST && id.explicitTypeArgs.size() == 1 && call.call.args.size() == 1;
+}
+
 // Canonical mangle: "name[$T1$T2…]@Param1@Param2…" or "@void" for no params.
 // Two specializations sharing a param signature but differing by bound type
 // args (zero-param ctors of `Array<T>`, the per-actor `receive() -> M`
@@ -663,6 +670,7 @@ void CallableRegistry::initOperatorTable() {
     // Pointer arithmetic
     operatorTable_[sym::OP_PLUS_AT] = {-1, ADDITIVE, -1, Assoc::LEFT};
     operatorTable_[sym::OP_MINUS_AT] = {-1, ADDITIVE, -1, Assoc::LEFT};
+    operatorTable_[sym::OP_PERCENT_AT] = {-1, MULTIPLICATIVE, -1, Assoc::LEFT};
 
     // Increment/decrement (prefix AND postfix)
     operatorTable_[sym::OP_PLUSPLUS] = {UNARY, -1, POSTFIX, Assoc::LEFT};
@@ -2530,6 +2538,9 @@ void CallableRegistry::registerPointerOperators(TypeInfo::ConstPointer ptrType) 
     // Pointer difference: ptr -@ ptr = an element count, i64 like the offset.
     op(sym::OP_MINUS_AT, Fixity::INFIX, {b.t_i64, ptrType, ptrType});
 
+    // The address modulo n: `p %@ 16 == 0` is p's 16-byte alignment. In bytes, unsigned.
+    op(sym::OP_PERCENT_AT, Fixity::INFIX, {b.t_size_t, ptrType, b.t_size_t});
+
     // Pointer comparison
     op(sym::OP_EQ_AT, Fixity::INFIX, {b.t_bool, ptrType, ptrType});
     op(sym::OP_NE_AT, Fixity::INFIX, {b.t_bool, ptrType, ptrType});
@@ -3003,21 +3014,10 @@ void CallableRegistry::registerMemoryIntrinsics() {
                                       &Interpreter::intrinsic_memmove_charging);
     reg(ISYM("memcmp"),  {b.t_int, cbp, cbp, b.t_size_t}, &Interpreter::intrinsic_memcmp);
 
-    // The bit reinterprets behind memory's bit_cast<T>(v): a float's bits as the
-    // same-size integer and back. IRGen lowers each to one register move (MOVQ /
-    // MOVD) the optimizer can fold and the vectorizer can widen; an #asm body is
-    // opaque to both. Reserved names: bit_cast is the spelling user code writes.
-    reg(ISYM("__f64_bits"), {b.t_u64, b.t_double}, &Interpreter::intrinsic_lowered_inline);
-    reg(ISYM("__f64_from_bits"), {b.t_double, b.t_u64}, &Interpreter::intrinsic_lowered_inline);
-    reg(ISYM("__f32_bits"), {b.t_u32, b.t_float}, &Interpreter::intrinsic_lowered_inline);
-    reg(ISYM("__f32_from_bits"), {b.t_float, b.t_u32}, &Interpreter::intrinsic_lowered_inline);
-    // A pointer's bits as an integer: bit_cast<u64>(p), the one way to an address (a numeric
-    // cast of a pointer is refused). There is no reverse: an integer carries no provenance.
-    reg(ISYM("__ptr_bits"), {b.t_u64, b.t_const_byte_ptr}, &Interpreter::intrinsic_lowered_inline);
     // The IEEE-exact math ops `math` wraps, in double and
     // float: IRGen lowers each to its one instruction (IRGen::genFpMathIntrinsic), so a
-    // constant folds and a loop widens -- a CRT call does neither. Reserved names, as the
-    // bit reinterprets' are: a single underscore is user space (ttf had its own `_floor`).
+    // constant folds and a loop widens -- a CRT call does neither. Reserved names: a single
+    // underscore is user space (ttf had its own `_floor`).
     for (TypeInfo::ConstPointer t : {b.t_double, b.t_float}) {
         for (const char* unary : {"__sqrt", "__floor", "__ceil", "__trunc", "__roundeven", "__fabs"})
             reg(ISymbol::intern(unary), {t, t}, &Interpreter::intrinsic_lowered_inline);

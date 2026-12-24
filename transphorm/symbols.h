@@ -128,6 +128,7 @@ inline const ISymbol OP_PERCENT     = ISYM("%");
 // Pointer arithmetic
 inline const ISymbol OP_PLUS_AT     = ISYM("+@");
 inline const ISymbol OP_MINUS_AT    = ISYM("-@");
+inline const ISymbol OP_PERCENT_AT  = ISYM("%@");   // the address modulo n
 
 // Increment/Decrement
 inline const ISymbol OP_PLUSPLUS    = ISYM("++");
@@ -298,6 +299,7 @@ inline const ISymbol ID_ADD         = ISYM("add");
 inline const ISymbol ID_PUSH        = ISYM("push");
 inline const ISymbol ID_TRY_GET     = ISYM("try_get");
 inline const ISymbol ID_EXECUTABLE_RESULT = ISYM("ExecutableResult");
+inline const ISymbol ID_BIT_CAST    = ISYM("bit_cast");
 
 // Iterator protocol identifiers
 inline const ISymbol ID_BEGIN       = ISYM("begin");

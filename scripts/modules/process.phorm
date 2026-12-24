@@ -52,7 +52,6 @@ import result;
 import optional;
 import io;
 import umap;
-import memory;   // bit_cast: a pointer written into a C struct as an integer
 // For `getenv_or`, read once by `fdtrace_on`. `os` imports only string and array, so
 // this adds no cycle.
 import os;

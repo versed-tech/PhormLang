@@ -3893,7 +3893,7 @@ IRGen::BinaryPath IRGen::classifyBinary(const Node& expr) const {
     ISymbol lexeme = binary.lexeme;
 
     // User-defined operator (resolved by the type checker), first: a library may define an
-    // `@` operator of its own (memory's `%@`), which the built-in pointer path below does not
+    // `@` operator of its own, which the built-in pointer path below does not
     // know. isCallOperator rather than a null check: a built-in IR_OP carries a non-null
     // resolvedOp too, and treating that as a call has a recorded cost (see its comment).
     if (isCallOperator(binary.resolvedOp)) {
@@ -5793,6 +5793,11 @@ bool IRGen::tryGenIdentifierCall(const Node& expr, VReg& out, const Dest& dest, 
         VReg rd = allocGprWord();
         emit(Instr::mov_ri(rd, val.i));
         out = rd;
+        return true;
+    }
+
+    if (CallableRegistry::isBitCastCall(expr)) {
+        out = genBitCast(expr);
         return true;
     }
 
@@ -7818,6 +7823,11 @@ VReg IRGen::genPointerOp(const Node& expr) {
             // ptr - int: scale offset by element size, then subtract.
             emitScaledPointerArith(rd, lhs, rhs, rhsType, elemSize, false);
         }
+    } else if (lexeme == sym::OP_PERCENT_AT) {
+        // The address modulo n, in bytes: no scale.
+        const VReg n = widenSignedIndex(rhs, getExprType(*binary.right));
+        emit(Instr::umod_rr(rd, lhs, n));
+        if (n != rhs) freeGpr(n);
     } else if (lexeme == sym::OP_EQ_AT || lexeme == sym::OP_NE_AT ||
                lexeme == sym::OP_LT_AT || lexeme == sym::OP_LE_AT ||
                lexeme == sym::OP_GT_AT || lexeme == sym::OP_GE_AT) {
@@ -9204,46 +9214,29 @@ VReg IRGen::genFpMathIntrinsic(ISymbol name, TypeInfo::ConstPointer type,
     return rd;
 }
 
-// Check if an intrinsic mutates the array (may reallocate, requiring address passing)
-// Intrinsics that lower to one operation instead of a CALL.
-bool IRGen::tryGenInlineOpIntrinsic(ISymbol name, TypeInfo::ConstPointer returnType,
-                                    const IntrinsicArgs& args, VReg& out) {
-    if (VReg r = genFpMathIntrinsic(name, returnType, args); r != NO_REG) {
-        out = r;
-        return true;
+// The built-in bit_cast<T>(v): one register move, so a reinterpret of a constant folds and a
+// vector loop can widen one. MOVD is the 32-bit move and zero-extends, matching a u32 / float
+// held in a 64-bit register.
+VReg IRGen::genBitCast(const Node& expr) {
+    const Node& arg = *expr.call.args[0];
+    const TypeInfo::ConstPointer from = getExprType(arg)->unwrap();
+    const TypeInfo::ConstPointer to = expr.call.inferredType;
+    const VReg src = genExpr(arg, from, NO_REG);
+    if (types_.isFloatingPoint(to)) {
+        const VReg result = allocXmmFor(to);
+        emit(Instr::lift_xr(result, src, static_cast<uint8_t>(to->size)));
+        freeGpr(src);
+        return result;
     }
-
-    // The bit reinterprets behind memory's bit_cast: one register move each, so a
-    // reinterpret of a constant folds and a vector loop can widen one. MOVD is the
-    // 32-bit move and zero-extends, matching a u32 / float held in a 64-bit register.
-    if (args.size() == 1 && (name == ISYM("__f64_bits") || name == ISYM("__f64_from_bits") ||
-                             name == ISYM("__f32_bits") || name == ISYM("__f32_from_bits"))) {
-        VReg srcReg = genExpr(*args[0], nullptr, NO_REG);
-        if (name == ISYM("__f64_bits") || name == ISYM("__f32_bits")) {
-            const bool wide = name == ISYM("__f64_bits");
-            VReg resultReg = allocGprFor(returnType);
-            emit(wide ? Instr::movq_rx(resultReg, srcReg) : Instr::movd_rx(resultReg, srcReg));
-            freeXmm(srcReg);
-            out = resultReg;
-            return true;
-        }
-        const bool wide = name == ISYM("__f64_from_bits");
-        VReg resultReg = allocXmmFor(returnType);
-        emit(Instr::lift_xr(resultReg, srcReg, wide ? 8 : 4));
-        freeGpr(srcReg);
-        out = resultReg;
-        return true;
+    const VReg result = allocGprFor(to);
+    if (from->isPointer()) {   // the same register, read as an integer
+        emit(Instr::mov_rr(result, src));
+        freeGpr(src);
+        return result;
     }
-    // A pointer's bits: the same register, read as a u64.
-    if (args.size() == 1 && name == ISYM("__ptr_bits")) {
-        VReg srcReg = genExpr(*args[0], nullptr, NO_REG);
-        VReg resultReg = allocGprFor(returnType);
-        emit(Instr::mov_rr(resultReg, srcReg));
-        freeGpr(srcReg);
-        out = resultReg;
-        return true;
-    }
-    return false;
+    emit(from->size == 8 ? Instr::movq_rx(result, src) : Instr::movd_rx(result, src));
+    freeXmm(src);
+    return result;
 }
 
 // =========================================================================
@@ -9746,7 +9739,7 @@ VReg IRGen::genIntrinsic(const CallableInfo* resolved, const std::vector<std::un
     TypeInfo::ConstPointer returnType = resolved->returnType();
 
     VReg out = NO_REG;
-    if (tryGenInlineOpIntrinsic(name, returnType, args, out)) return out;
+    if (const VReg r = genFpMathIntrinsic(name, returnType, args); r != NO_REG) return r;
     if (tryGenBufferIntrinsic(name, args, out)) return out;
     if (tryGenActorIntrinsic(resolved, name, args, out)) return out;
     if (tryGenCoroutineIntrinsic(name, args, out)) return out;

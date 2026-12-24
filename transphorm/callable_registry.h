@@ -1583,6 +1583,8 @@ public:
     // The comptime intrinsic a CALL node folds to (`sizeof<T>()`, `hasTrait<T>(...)`): a
     // named callee with explicit type arguments, as many as the intrinsic takes. Null if not.
     const ComptimeIntrinsicInfo* comptimeIntrinsicFor(const Node& call) const;
+    // Whether a CALL node is the built-in `bit_cast<T>(v)`: the name, one type argument, one value.
+    static bool isBitCastCall(const Node& call);
     const std::unordered_map<ISymbol, ComptimeIntrinsicInfo>& getComptimeIntrinsics() const { return comptimeIntrinsics_; }
 
     // Cache of compile-time `#run` evaluations, shared across IRGen passes.

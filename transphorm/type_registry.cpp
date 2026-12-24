@@ -191,6 +191,15 @@ bool TypeRegistry::hasScalarZero(TypeInfo::ConstPointer type) const {
         || type->isPointer() || (type->isEnum() && !type->hasPayload());
 }
 
+bool TypeRegistry::isBitCast(TypeInfo::ConstPointer from, TypeInfo::ConstPointer to) const {
+    if (!from || !to) return false;
+    from = from->unwrap();
+    to = to->unwrap();
+    if (from->isPointer()) return isIntegral(to) && to->size == 8;
+    if (from->size != to->size || (from->size != 4 && from->size != 8)) return false;
+    return (isFloatingPoint(from) && isIntegral(to)) || (isIntegral(from) && isFloatingPoint(to));
+}
+
 bool TypeRegistry::isPlainData(TypeInfo::ConstPointer type) const {
     if (!type) return false;
     if (type->isConst()) return isPlainData(type->base);

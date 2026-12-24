@@ -1,9 +1,9 @@
 // simd_scan.phorm -- byte-buffer scans, as a LEAF module.
 //
-// Imports only `bits` and `memory` (leaves themselves), so `string` can import it: string's
-// `find` and regex's prefilters share one memchr / memmem instead of a C++ intrinsic for one
-// and a private copy for the other. Its sibling `simd_lane` (a vector-lane API) is to come;
-// these scans are the byte-level users of what that will name. docs/plans/simd_modules.md.
+// Imports only `bits` (a leaf itself), so `string` can import it: string's `find` and regex's
+// prefilters share one memchr / memmem instead of a C++ intrinsic for one and a private copy
+// for the other. Its sibling `simd_lane` (a vector-lane API) is to come; these scans are the
+// byte-level users of what that will name. docs/plans/simd_modules.md.
 //
 // Every scan returns `n` (the haystack length) for not found, as the C library's would return
 // a null pointer.
@@ -13,7 +13,6 @@
 // vectorization.md E0). Only memmem_avx, the large-buffer kernel, is written in `#asm`.
 
 import bits;     // ctz, clz: the index of a match mask's lowest and highest set bit
-import memory;   // %@: an address's alignment
 
 // Byte rareness rank. Higher = MORE rare (better reject signal). Each entry is
 // `255 - BYTE_FREQUENCIES[b]`, rust-regex's table (aho-corasick

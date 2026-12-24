@@ -40,7 +40,6 @@
 // (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
 // license in lapack-netlib/LICENSE.
 import math;     // sqrt, fabs
-import memory;   // bit_cast
 import result;   // BlasResult
 import string;   // bad_argument's message
 import blas;
