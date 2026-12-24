@@ -78,6 +78,31 @@ function w_scan_runs(string s) -> size_t {
     return runs;
 }
 
+// ---- a counter read only by an early exit -----------------------------------
+// Nothing in the body reads the counter, so it is a candidate for counting DOWN from the
+// limit, and the value after the loop is then the turns left. Two early exits keep the
+// early-exit unroller off the loop; the calls keep the counter the loop's only state.
+#noinline function under(size_t* calls, size_t most) -> bool {
+    *calls += 1;
+    return *calls <= most;
+}
+
+#noinline function not_nine(const size_t* calls) -> bool { return *calls != 9; }
+
+#noinline function turns_z(size_t most, size_t limit) -> size_t {
+    size_t calls = 0;
+    size_t n = 0;
+    while (n < limit && under(&calls, most) && not_nine(&calls)) { ++n; }
+    return n;
+}
+
+#noinline function turns_i(size_t most, int limit) -> int {
+    size_t calls = 0;
+    int n = 0;
+    while (n < limit && under(&calls, most) && not_nine(&calls)) { ++n; }
+    return n;
+}
+
 function main() -> int {
     int fails = 0;
 
@@ -124,6 +149,15 @@ function main() -> int {
     // arm of the select the rotated copy duplicates.
     fails += eq_z("string runs: heap-backed",
                   w_scan_runs("aaaaaaaaaabbbbbbbbbbccccccccccdddddddddd"), 4);
+
+    fails += eq_z("turns: the first exit",   turns_z(3, 1000000), 3);
+    fails += eq_z("turns: the second exit",  turns_z(20, 1000000), 8);
+    fails += eq_z("turns: the limit",        turns_z(20, 2), 2);
+    fails += eq_z("turns: none",             turns_z(0, 5), 0);
+    fails += eq_z("turns: a limit of 0",     turns_z(3, 0), 0);
+    fails += eq_i("turns (int): the first exit", turns_i(3, 1000000), 3);
+    fails += eq_i("turns (int): the limit",      turns_i(20, 2), 2);
+    fails += eq_i("turns (int): below 0",        turns_i(3, -1), 0);
 
     return fails;
 }

@@ -466,11 +466,47 @@ static bool runA4_SetccIntoZero(Function& func) {
     return rewritten > 0;
 }
 
+// ============================================================================
+// Subpass A.5 : an ADD / SUB whose flags are read, rd != rs1  ->  MOV rd, rs1 ; op rd, rd, src.
+//
+// The two-address pass after this one folds such an op into a LEA, which sets no flags: right
+// for the value, wrong for a `sub n, 1 ; je`. The fold leaves an op already in place alone, so
+// the ones whose flags are read are put in place here, where there is a CFG to follow the flags
+// across a block's end. (An ADD_RR with rd == rs2 commutes there and stays an ADD.)
+// ============================================================================
+static void runA5_KeepFlagSetters(CFG& cfg) {
+    const Function& fn = *cfg.function;
+    size_t kept = 0;
+    for (auto& cfgBlk : cfg.blocks) {
+        if (!cfgBlk || !cfgBlk->irBlock) continue;
+        auto& ins = cfgBlk->irBlock->instructions;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            const Op op = ins[i].op;
+            if (op != Op::ADD_RI && op != Op::SUB_RI && op != Op::ADD_RR) continue;
+            const VReg rd = ins[i].rd, rs1 = ins[i].rs1;
+            if (rs1 == NO_REG || rs1 == rd || (op == Op::ADD_RR && ins[i].rs2 == rd)) continue;
+            if (flagsDeadAfter(*cfgBlk, i, fn)) continue;
+            CFG_DEBUG_PRINT("EmitCursorIndepRewrites", "  A.5 %s:%zu `%s`: its flags are read, no lea\n",
+                            cfgBlk->irBlock->label.c_str(), i, renderInstr(ins[i]).c_str());
+            ins[i].rs1 = rd;
+            Instruction copy = Instr::mov_rr(rd, rs1);
+            copy.size = 8;   // the whole register, whatever the op's width
+            ins.insert(ins.begin() + static_cast<std::ptrdiff_t>(i), copy);
+            ++i;   // the op moved down one
+            ++kept;
+        }
+    }
+    if (kept && cirEmitRewriteTrace()) {
+        std::fprintf(stderr, "[CursorIndepRewrites] %s : A.5 kept %zu add/sub whose flags are read\n",
+                     fn.name.c_str(), kept);
+    }
+}
+
 void emitCursorIndependentRewrites(Function& func) {
     CFG_DEBUG_FUNC("EmitCursorIndepRewrites", func.name.c_str());
-    // A.0 and A.1 need CFG successors for their cross-block flag lookahead. A fresh CFG:
-    // analyses aren't used (only successors are walked), and every rewrite here is in
-    // place, so it stays the function's shape throughout.
+    // A.0, A.1 and A.5 need CFG successors for their cross-block flag lookahead. A fresh CFG:
+    // analyses aren't used (only successors are walked), and no rewrite here touches a
+    // block or an edge, so it stays the function's shape throughout.
     auto cfg = CFG::build(func);
     runA0_MovImm0ToXor(*cfg);
     runA2_MovImmDropRexW(func);
@@ -478,7 +514,9 @@ void emitCursorIndependentRewrites(Function& func) {
     // MOVAPD prefix from ever being inserted (normalize_sse_arith_rm's
     // default arm treats VEX 3-op forms as pass-through).
     runA3_ScalarSseRmMemToVex(func);
+    // Ahead of A.1, which takes the ops it puts in place.
+    runA5_KeepFlagSetters(*cfg);
     runA1_SubAddToDecInc(*cfg);
-    // Last: it inserts, and A.0 / A.1 hold nothing across it.
+    // A.4 and A.5 insert; nothing here holds an instruction index across another subpass.
     runA4_SetccIntoZero(func);
 }

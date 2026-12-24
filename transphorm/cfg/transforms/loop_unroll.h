@@ -250,10 +250,10 @@ size_t foldConstantBranches(CFG& cfg);
 // Returns #blocks merged.
 size_t mergeStraightLineBlocks(CFG& cfg);
 
-// Loop reversal : rewrite `for 0..N : i` (with `i` dead in body) from the
+// Loop reversal : rewrite `for 0..N : i` (with `i` read by nothing else) from the
 // count-up `add iter,1 ; cmp iter,N ; jl body` shape to the count-down
 // `sub iter,1 ; jne body` shape, saving one CMP per iteration. Reuses
-// recognizeUnrollableLoop's structural check ; adds (a) IV-dead-in-body,
+// recognizeUnrollableLoop's structural check ; adds (a) IV unread in the body and after,
 // (b) advance->latch flag-preservation. Returns #loops reversed. Off the
 // hot path under PHORM_NO_LOOP_REVERSE for diagnostic A/B.
 size_t reverseLoops(CFG& cfg);
