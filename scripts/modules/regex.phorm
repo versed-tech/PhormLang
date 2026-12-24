@@ -7711,8 +7711,18 @@ function _teddy_next(u8* tbl, u8* offs, char* input, size_t n, TeddyScan* sc) ->
             if (_teddy_buckets(tbl, offs, in, p) != 0) { return p; }
             continue;
         }
+        const size_t room = span + 32;   // and the chunk before
+#else
+        const size_t room = span;
 #endif
-        if (sc.pos + span <= n) {
+        // Too few bytes left for a chunk: the last one that fits, its positions before `pos` done.
+        size_t from = sc.pos;
+        u32 fresh = 0xFFFFFFFF;
+        if (from + span > n && n >= room && from + offs[3] < n) {
+            from = n - span;
+            fresh = fresh << u32(sc.pos - from);
+        }
+        if (from + span <= n) {
 #if (#defined(TEDDY_ONE_LOAD))
             // ONE load a chunk: the 32 bytes at p + offs[3] for candidates p .. p + 31,
             // classified by the last offset's tables; the bytes at offs[2], offs[1], offs[0]
@@ -7722,7 +7732,7 @@ function _teddy_next(u8* tbl, u8* offs, char* input, size_t n, TeddyScan* sc) ->
             // loads across a chunk's cache lines but the one unaligned load.
             u64 mask = 0;
             size_t stop = 0;
-            u8* start = in +@ (sc.pos + size_t(offs[3]));   // the first chunk's last-offset byte
+            u8* start = in +@ (from + size_t(offs[3]));      // the first chunk's last-offset byte
             u8* limit_ptr = in +@ (n - 32);                  // the last chunk that fits
             #asm out(rax, mask),
                  out(r11, stop),
@@ -7815,7 +7825,7 @@ function _teddy_next(u8* tbl, u8* offs, char* input, size_t n, TeddyScan* sc) ->
             u64 mask = 0;
             size_t stop = 0;
             size_t o0 = offs[0];
-            u8* start = in +@ (sc.pos + o0);         // the first chunk's offset-0 byte
+            u8* start = in +@ (from + o0);           // the first chunk's offset-0 byte
             u8* limit_ptr = in +@ (n - span + o0);   // the last such byte whose loads fit
             #asm out(rax, mask),
                  out(r11, stop),
@@ -7903,17 +7913,16 @@ function _teddy_next(u8* tbl, u8* offs, char* input, size_t n, TeddyScan* sc) ->
 #endif
             size_t delta = stop - bit_cast<size_t>(start);   // stop: an address, from the asm
             if (mask == 0) {
-                sc.pos += delta;                 // past the last full chunk: the tail
+                sc.pos = from + delta;           // past the last full chunk: the tail
             } else {
-                sc.base = sc.pos + delta;
-                sc.mask = u32(mask);
+                sc.base = from + delta;
+                sc.mask = u32(mask) & fresh;
                 sc.pos = sc.base + 32;
             }
             continue;
         }
-        // The tail: too few bytes left for a chunk -- all of a short line. The first
-        // classifier first: most positions fail it, and then cost two loads, not eight
-        // (a search per line, rebar's ruff-noqa / aws-keys, spends its prefilter here).
+        // An input shorter than a chunk's reach: a short line. The first classifier first:
+        // most positions fail it, and then cost two loads, not eight.
         size_t o0 = offs[0];
         while (sc.pos + offs[3] < n) {
             size_t p = sc.pos;
@@ -12217,6 +12226,14 @@ function _find_at(Re* r, char* subject, size_t n, size_t from, int num_groups, C
             if (hit) { cache.hit_from = from; }
             return hit;
         }
+    }
+    // A few words: their scan is the whole search.
+    if (r._nfa.alt_lit_enabled && num_groups == 0 && _engine_on(EngineKind::AltLit)) {
+        size_t at = 0, length = 0;
+        if (!_alt_lit_scan(&r._nfa, subject, n, from, &at, &length)) { return false; }
+        _cs_bounds(out, at, at + length);
+        cache.hit_from = from;
+        return true;
     }
     // A match from `from` lies in [from, n): the pattern-level rejects over that. Each stops
     // at its first hit, which lies within the next match, so a match-by-match loop stays linear.

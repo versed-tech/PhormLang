@@ -12,7 +12,7 @@
 // under a byte predicate becomes a broadcast, PCMPEQB and PMOVMSKB (Ssa::LoopIdiom, -O2;
 // vectorization.md E0). Only memmem_avx, the large-buffer kernel, is written in `#asm`.
 
-import bits;   // ctz: the index of a match mask's lowest set bit
+import bits;   // ctz, clz: the index of a match mask's lowest and highest set bit
 
 // Byte rareness rank. Higher = MORE rare (better reject signal). Each entry is
 // `255 - BYTE_FREQUENCIES[b]`, rust-regex's table (aho-corasick
@@ -58,6 +58,25 @@ export function memchr(const u8* src, size_t n, u8 target) -> size_t {
     while (i < n) {
         if (src[i] == target) { return i; }
         ++i;
+    }
+    return n;
+}
+
+// Last index of `target` in src[0..n), or n: memchr from the end.
+export function memrchr(const u8* src, size_t n, u8 target) -> size_t {
+    size_t i = n;
+    while (i >= 32) {
+        const size_t at = i - 32;
+        size_t mask = 0;
+        for 0..32 : k {
+            if (src[at + k] == target) { mask |= size_t(1) << k; }
+        }
+        if (mask != 0) { return at + 63 - clz(mask); }
+        i = at;
+    }
+    while (i > 0) {
+        --i;
+        if (src[i] == target) { return i; }
     }
     return n;
 }

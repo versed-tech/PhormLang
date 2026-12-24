@@ -380,6 +380,7 @@ struct Line {
     size_t start;
     size_t stop;
     size_t number;
+    size_t skip;       // no match starts in the line's first `skip` bytes
 }
 
 // How much of what a thread searches is sampled to choose between trying the lines that hold the
@@ -399,6 +400,7 @@ struct Searcher {
     size_t stops;      // places in the sample a search has to look closer at
     regex.RequiredPrefix prefix;
     bool prefix_made;
+    string spare;      // a printed part's text, its storage for the next part's
 }
 destructor Searcher {
     free(this.buf);
@@ -412,8 +414,9 @@ function text_end(const char* d, size_t start, size_t stop) -> size_t {
 
 // The start of the line holding `at`, which is not before `low`.
 function line_start(const char* d, size_t at, size_t low) -> size_t {
-    while (at > low && d[at - 1] != '\n') { --at; }
-    return at;
+    const size_t n = at - low;
+    const size_t before = memrchr(d +@ low, n, '\n');
+    return before == n ? low : low + before + 1;
 }
 
 function line_end(const char* d, size_t from, size_t n) -> size_t {
@@ -518,6 +521,7 @@ function matching_lines(Searcher* s, char* d, size_t n, bool by_line, bool holdi
         l.stop = line_end(d, from, n);
         const bool within = to <= l.stop;
         l.start = line_start(d, from, at);
+        if (within) { l.skip = from - l.start; }
         at = l.stop + 1;
         // A match running over the line's end says nothing about the line alone. The lines
         // before this one hold no match either way: this is the leftmost.
@@ -550,6 +554,7 @@ struct Part {
     size_t newlines;
     bool binary;       // it holds a NUL
     string text;       // a streamed part's matching lines, which `lines` then index
+    bool done;         // searched: it can be printed once those before it are
 }
 
 // What a file's search found: its lines in a buffer of the file, or the parts it was streamed in.
@@ -603,23 +608,24 @@ function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool 
 const size_t PART_BYTES = 262144;     // a part: read once for NULs and again by the regex, so in cache
 const size_t BIG_BYTES = 1048576;     // a file searched in parts, not read whole
 
-// `work(searcher, part)` over the parts, by `threads` threads, `s` this thread's searcher.
-function each_part(const Options* o, Searcher* s, Part[]* parts, bool walked, int threads,
-                   closure(Searcher*, Part*) -> void work) -> void {
+// The part settles the file: one line was enough, or a file the walk found is binary.
+function settles(const Options* o, const Part* p, bool walked) -> bool {
+    return (wants_one(o) && len(p.lines) > 0) || (walked && p.binary);
+}
+
+// `work(searcher, part)` over the parts, by `threads` threads, `s` this thread's searcher. True
+// from it: the search is settled, the parts not taken yet are left.
+function each_part(Searcher* s, Part[]* parts, int threads, closure(Searcher*, Part*) -> bool work) -> void {
     const size_t count = len(*parts);
     if (count == 0) { return; }
     Part* pp = &(*parts)[0];
     atomic<i64> next;
     atomic<i64>* nextp = &next;
-    const bool one = wants_one(o);
     closure(Searcher*) -> void take = closure(Searcher* mine) -> void {
         while (true) {
             const i64 i = fetch_add(nextp, 1);
             if (i >= i64(count)) { break; }
-            Part* p = pp +@ i;
-            work(mine, p);
-            // The search is settled: leave the rest.
-            if ((one && len(p.lines) > 0) || (walked && p.binary)) { store(nextp, i64(count)); }
+            if (work(mine, pp +@ i)) { store(nextp, i64(count)); }
         }
     };
     const int workers = count / 4 + 1 < threads ? int(count / 4 + 1) : threads;
@@ -675,8 +681,9 @@ function search_buffer(const Options* o, Searcher* s, char* d, size_t n, bool wa
         from = p.to;
         push(parts, move(p));
     }
-    each_part(o, s, &parts, walked, threads, closure(Searcher* mine, Part* p) -> void {
+    each_part(s, &parts, threads, closure(Searcher* mine, Part* p) -> bool {
         search_part(o, mine, d, numbers, walked, p);
+        return settles(o, p, walked);
     });
     return gather(o, move(parts), walked, false);
 }
@@ -697,7 +704,7 @@ function read_range(Searcher* s, i64 h, size_t from, size_t to, size_t have) -> 
 }
 
 // One part of a file: the lines starting in the file's bytes [p.from, p.to), read into the
-// searcher's buffer. Its matching lines are kept in p.text, since the buffer is reused.
+// searcher's buffer, which p.from, p.to and p.lines then index.
 function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool walked, Part* p) -> void {
     const size_t SLACK = 4096;            // room for the last line's end
     const size_t base = p.from > 0 ? p.from - 1 : 0;   // the byte before says whether a line starts
@@ -721,9 +728,14 @@ function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool wal
     p.from = first;
     p.to = stop < n ? stop + 1 : n;
     search_part(o, s, d, shows_numbers(o), walked, p);
-    if (!prints_lines(o)) { return; }
+}
+
+// Keeps a part's matching lines in p.text, since the searcher's buffer is reused.
+function keep_lines(Searcher* s, Part* p) -> void {
+    const char* d = s.buf;
     size_t bytes = 0;
     for p.lines : l { bytes += l.stop - l.start; }
+    p.text = move(s.spare);
     reserve(&p.text, bytes);
     for p.lines : l {
         const size_t at = len(p.text);
@@ -733,23 +745,33 @@ function stream_part(const Options* o, Searcher* s, i64 h, size_t size, bool wal
     }
 }
 
-// The lines to print of a large file, read a part at a time: a thread's one buffer stays in its
-// cache, where a mapping would take a page fault for every 4 KB. A handle per thread, since reads
-// through one wait for each other.
-function search_stream(const Options* o, Searcher* s, const Target* t, size_t size, int threads) -> Found {
-    Part[] parts;
+// Searches a large file a part at a time: a thread's one buffer stays in its cache, where a mapping
+// would take a page fault for every 4 KB. A handle per thread, since reads through one wait for
+// each other. `searched` is given each part, in the order they are done, as each_part's `work`.
+function stream_parts(const Options* o, Searcher* s, const Target* t, size_t size, int threads, Part[]* parts,
+                      closure(Searcher*, Part*) -> bool searched) -> void {
     for (size_t from = 0; from < size; from += PART_BYTES) {
         Part p;
         p.from = from;
         p.to = from + PART_BYTES < size ? from + PART_BYTES : size;
         push(parts, move(p));
     }
-    each_part(o, s, &parts, t.walked, threads, closure(Searcher* mine, Part* p) -> void {
+    each_part(s, parts, threads, closure(Searcher* mine, Part* p) -> bool {
         if (mine.file == 0) { mine.file = open_read(t.path, t.walked); }
         stream_part(o, mine, mine.file, size, t.walked, p);
+        return searched(mine, p);
     });
     if (s.file > 0) { handle_close(s.file); }
     s.file = 0;
+}
+
+// The lines to print of a large file.
+function search_stream(const Options* o, Searcher* s, const Target* t, size_t size, int threads) -> Found {
+    Part[] parts;
+    stream_parts(o, s, t, size, threads, &parts, closure(Searcher* mine, Part* p) -> bool {
+        if (prints_lines(o)) { keep_lines(mine, p); }
+        return settles(o, p, t.walked);
+    });
     return gather(o, move(parts), t.walked, true);
 }
 
@@ -788,7 +810,7 @@ function put_matches(const Options* o, Searcher* s, const string path, char* d, 
     char* text = d +@ l.start;
     const size_t n = text_end(d, l.start, l.stop) - l.start;
     const bool only = o.show == Show::OnlyMatching;
-    size_t at = 0;
+    size_t at = l.skip;
     size_t printed = 0;
     while (at <= n && find_span_at_bytes(text, n, at, s.re, &s.caps, &s.cache)) {
         const size_t from = s.caps.offsets[0];
@@ -873,6 +895,15 @@ function report(const Options* o, Searcher* s, const string path, char* d, size_
     return print_found(o, s, path, d, n, &found, walked, out);
 }
 
+function put_heading(const Options* o, const string path, string* out) -> void {
+    if (o.heading && o.filenames) { put_coloured(o, PATH_COLOUR, path, out); *out << '\n'; }
+}
+
+function put_binary(const Options* o, const string path, string* out) -> void {
+    if (o.filenames) { *out << path << ": "; }
+    *out << "binary file matches\n";
+}
+
 // What a file's search prints, found.lines in d[0, n); true when it counts as a match.
 function print_found(const Options* o, Searcher* s, const string path, char* d, size_t n,
                      Found* found, bool walked, string* out) -> bool {
@@ -894,12 +925,8 @@ function print_found(const Options* o, Searcher* s, const string path, char* d, 
             return hit;
         case Show::Lines, Show::OnlyMatching:
             if (!hit) { return false; }
-            if (found.binary) {
-                if (o.filenames) { *out << path << ": "; }
-                *out << "binary file matches\n";
-                return true;
-            }
-            if (o.heading && o.filenames) { put_coloured(o, PATH_COLOUR, path, out); *out << '\n'; }
+            if (found.binary) { put_binary(o, path, out); return true; }
+            put_heading(o, path, out);
             size_t bytes = found.count * (len(path) + 16);
             for found.lines : l { bytes += l.stop - l.start; }
             for found.parts : p { bytes += len(p.text); }
@@ -1083,7 +1110,7 @@ function search_files(Crew* c, Searcher* s, Job* job) -> void {
         if (c.stop) { break; }
         string text;
         bool hit = false;
-        if (!search_file(c, s, t, &text, &hit)) {
+        if (!search_file(c, s, t, job.slot, &text, &hit)) {
             eprint(`greph: {t.path}: cannot be read`);
             fetch_add(&c.errors, 1);
         }
@@ -1116,15 +1143,94 @@ function read_whole(Searcher* s, i64 h, size_t expect) -> i64 {
     }
 }
 
-// Searches one file; false when it could not be read.
-function search_file(Crew* c, Searcher* s, const Target* t, string* out, bool* hit) -> bool {
+// A large file printed as it is searched, so what is held is a few parts and not all it prints.
+struct Printer {
+    size_t at;         // the first part not printed
+    size_t newlines;   // of those before it
+    size_t left;       // of -m's lines
+    bool hit;
+    bool binary;       // a part before `at` holds a NUL: no line from there on is printed
+    bool over;         // nothing more to print
+    string[] spare;    // storage of printed parts
+}
+
+// The next part, after those before it, its lines in `d`; under c.printing.
+function print_part(Crew* c, Searcher* s, const string path, Part* p, char* d, Printer* to) -> void {
+    const Options* o = c.o;
+    ++to.at;
+    if (to.over) { return; }
+    if (p.binary) { to.binary = true; }
+    if (len(p.lines) > 0 && !to.hit) {
+        to.hit = true;
+        add_group(o, c.any, "", &c.pending);
+        c.any = true;
+        if (!to.binary) { put_heading(o, path, &c.pending); }
+    }
+    if (to.binary) {
+        if (to.hit) { put_binary(o, path, &c.pending); to.over = true; }
+        return;
+    }
+    if (len(p.lines) > to.left) { resize(p.lines, to.left); }
+    to.left -= len(p.lines);
+    for p.lines : l { l.number += to.newlines; }
+    to.newlines += p.newlines;
+    put_lines(o, s, path, d, 0, p.lines, &c.pending);      // 0: no context, so nothing after them is read
+    if (len(c.pending) >= 65536 || o.colour) { flush(c); }
+    if (to.left == 0 || c.stop) { to.over = true; }      // stopped: the reader went away
+    Line[] none;
+    p.lines = move(none);
+}
+
+// Searches a large file and prints it, its place in the output being the next; true on a match.
+function print_stream(Crew* c, Searcher* s, const Target* t, size_t size) -> bool {
+    Printer printer;
+    printer.left = c.o.max_count;
+    Printer* to = &printer;
+    Part[] parts;
+    Part[]* all = &parts;
+    stream_parts(c.o, s, t, size, helpers(c), all, closure(Searcher* mine, Part* p) -> bool {
+        {
+            LockGuard g = &c.printing;
+            p.done = &(*all)[to.at] ==@ p;
+            if (p.done) { print_part(c, mine, t.path, p, mine.buf, to); }   // its turn: from the buffer
+        }
+        const bool kept = !p.done;
+        if (kept) { keep_lines(mine, p); }
+        LockGuard g = &c.printing;
+        p.done = true;
+        while (to.at < len(*all) && (*all)[to.at].done) {
+            Part* next = &(*all)[to.at];
+            print_part(c, mine, t.path, next, data(next.text), to);
+            clear(&next.text);
+            push(to.spare, move(next.text));
+        }
+        if (kept && len(to.spare) > 0) { mine.spare = pop(to.spare); }
+        return to.over;
+    });
+    return printer.hit;
+}
+
+// Whether all output before the slot's is printed; it stays so until the slot is finished.
+function is_next(Crew* c, size_t slot) -> bool {
+    LockGuard g = &c.printing;
+    return c.at == slot;
+}
+
+// Searches one file, whose output goes to `out`, or straight on where `slot` is only this file's
+// and is the next to print; false when it could not be read.
+function search_file(Crew* c, Searcher* s, const Target* t, size_t slot, string* out, bool* hit) -> bool {
     const Options* o = c.o;
     const i64 h = open_read(t.path, t.walked);
     if (h == -1) { return is_unfollowed(t); }
     const i64 size = handle_size(h);
     const bool context = o.before > 0 || o.after > 0;
     if (size >= i64(BIG_BYTES) && !context) {
-        s.file = h;                    // search_stream closes it
+        s.file = h;                    // stream_parts closes it
+        // A file the walk found prints nothing if a NUL turns up: it is searched whole first.
+        if (prints_lines(o) && !t.walked && is_next(c, slot)) {
+            *hit = print_stream(c, s, t, size);
+            return true;
+        }
         Found found = search_stream(o, s, t, size, helpers(c));
         *hit = print_found(o, s, t.path, null, 0, &found, t.walked, out);
         return true;

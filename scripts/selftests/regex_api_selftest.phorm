@@ -349,8 +349,60 @@ function t_count_lines() -> int {
     return f;
 }
 
+// The first of `words` at the first place from `from` where one stands whole in text[0, n), as
+// `start,end`; "none" without one.
+function _first_word(string_view text, size_t n, size_t from, const string[] words) -> string {
+    for from..n : p {
+        for words : const w {
+            if (p + len(w) <= n && substr(text, p, len(w)) == string_view(w)) { return `{p},{p + len(w)}`; }
+        }
+    }
+    return "none";
+}
+
+// A few words stepped through a match at a time: every length near a step of the scan, from every
+// place, with more words past the end.
+function t_word_steps() -> int {
+    int f = 0;
+    const string[] words = ["fox/", "foxes", "wolf", "a bear"];
+    regex.Re r = must(re_compile("fox/|foxes|wolf|a bear", ""));
+    const char*[] pieces = ["fox/", "foxes", "wolf", "a bear", "fox", "wol", "a be", ".", "------------", "\n"];
+    u32 seed = 11;
+    int wrong = 0, hits = 0, misses = 0;
+    for 0..12 : _ {
+        string text;
+        while (len(text) < 160) {
+            seed = seed * 1103515245 + 12345;
+            // Mostly filler, so that some searches run to the end.
+            const u32 k = (seed >> 16) % 30;
+            text << pieces[k < 10 ? k : 8];
+        }
+        const string_view whole = text;
+        for 0..130 : n {
+            regex.CaptureSet at;
+            regex.ReCache cache;
+            for 0..=n : from {
+                string got = "none";
+                if (find_span_at_bytes(data(&text), n, from, r, &at, &cache)) {
+                    got = `{at.offsets[0]},{at.offsets[1]}`;
+                }
+                const string want = _first_word(whole, n, from, words);
+                if (want == "none") { ++misses; } else { ++hits; }
+                if (got != want) {
+                    if (wrong == 0) { print(`n={n} from={from}: {got}, want {want}`); }
+                    ++wrong;
+                }
+            }
+        }
+    }
+    f += eq_i("words a step at a time", wrong, 0);
+    f += ok("some of both", hits > 1000 && misses > 1000);
+    return f;
+}
+
 function main() -> int {
     int fails = 0;
+    fails += t_word_steps();
     fails += t_anchors();
     fails += t_required();
     fails += t_required_before();

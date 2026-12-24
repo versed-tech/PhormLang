@@ -47,6 +47,7 @@ function Expected(const char* fn, Vec vec) -> Expected {
 function expected() -> Expected[] {
     return [
         Expected("simd_scan.memchr", Vec::Scan),
+        Expected("simd_scan.memrchr", Vec::Window),   // backward: not widened further
         Expected("simd_scan.memmem_sse", Vec::Scan),
         Expected("simd_scan.ascii_prefix", Vec::Scan),
         Expected("simd_scan._next_pairs", Vec::Scan),

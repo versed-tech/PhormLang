@@ -192,6 +192,58 @@ function t_large(const Tool* t) -> int {
     return f;
 }
 
+// A large file named is printed as it is searched: everything it prints, against the same built here.
+function t_printed(const Tool* t) -> int {
+    int f = 0;
+    const char* TAIL = " and some padding to make the line longer\n";
+    const int LINES = 60000;               // about 3.5 MB, some 14 parts
+    string big, plain, numbered, named, words, capped;
+    int hits = 0;
+    for 0..LINES : i {
+        string line;
+        line << "row " << i;
+        if (i % 5 == 0) { line << " seven"; }
+        if (i % 9 == 0) { line << " eleven"; }
+        line << TAIL;
+        big << line;
+        if (i % 5 != 0 && i % 9 != 0) { continue; }
+        ++hits;
+        plain << line;
+        numbered << i + 1 << ':' << line;
+        named << "p1.txt:" << line;
+        if (hits <= 9000) { capped << line; }
+        if (i % 5 == 0) { words << "seven\n"; }
+        if (i % 9 == 0) { words << "eleven\n"; }
+    }
+    put(t, "p1.txt", big);
+    put(t, "p2.txt", "row seven\n");
+    const string p2 = "p2.txt:row seven\n";
+    const char*[] threads = ["-j1", "-j8"];
+    for threads : j {
+        f += ok(`{*j}: the lines`, greph(t, [*j, "seven|eleven", "p1.txt"], "").out == plain);
+        f += ok(`{*j}: numbered`, greph(t, [*j, "-n", "seven|eleven", "p1.txt"], "").out == numbered);
+        f += ok(`{*j}: only the matches`, greph(t, [*j, "-o", "seven|eleven", "p1.txt"], "").out == words);
+        f += ok(`{*j}: up to -m`, greph(t, [*j, "-m9000", "seven|eleven", "p1.txt"], "").out == capped);
+        f += ok(`{*j}: between other files`,
+                greph(t, [*j, "seven|eleven", "p2.txt", "p1.txt", "p2.txt", "p1.txt"], "").out == p2 + named + p2 + named);
+        f += ok(`{*j}: under its name`, greph(t, [*j, "--heading", "-H", "seven|eleven", "p2.txt", "p1.txt"], "").out
+                == "p2.txt\nrow seven\n\np1.txt\n" + plain);
+        f += eq_s(`{*j}: no match`, said(t, [*j, "twelve|thirteen", "p1.txt"]), "1|");
+    }
+
+    // A NUL near the end keeps the lines after it from being printed, not those long before.
+    string late = "needle one\n";
+    late << big << "x";
+    push_back(&late, char(0));
+    late << "\nneedle two\n";
+    put(t, "bin/late.dat", late);
+    f += eq_s("a NUL after a match", said(t, ["needle", "bin/late.dat"]), "0|needle one\nbinary file matches\n");
+    f += eq_s("before the only match", said(t, ["needle two", "bin/late.dat"]), "0|binary file matches\n");
+    f += eq_s("and no match", said(t, ["needle three", "bin/late.dat"]), "1|");
+    f += eq_s("in a file the walk finds", said(t, ["needle", "bin"]), "1|");
+    return f;
+}
+
 // Text and names outside ASCII, in an argument, a file name and a pattern.
 function t_unicode(const Tool* t) -> int {
     int f = 0;
@@ -252,6 +304,7 @@ function main() -> int {
     fails += t_tree(&t);
     fails += t_errors(&t);
     fails += t_large(&t);
+    fails += t_printed(&t);
     fails += t_unicode(&t);
     fails += t_order(&t);
     must(remove_all(t.dir));

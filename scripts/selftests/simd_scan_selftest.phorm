@@ -124,7 +124,13 @@ function main() -> int {
         for 0..*sz : pos {
             const string s = planted(base, "z", pos);
             fails += eq_z(`memchr n={*sz} pos={pos}`, memchr(bytes_of(s), *sz, 'z'), pos);
+            // The last of two, and none past the end counted.
+            if (*sz > 128) { continue; }
+            const string two = planted(s, "z", pos / 2);
+            fails += eq_z(`memrchr n={*sz} pos={pos}`, memrchr(bytes_of(two), *sz, 'z'), pos);
+            fails += eq_z(`memrchr before {pos}`, memrchr(bytes_of(s), pos, 'z'), pos);
         }
+        fails += eq_z(`memrchr absent n={*sz}`, memrchr(bytes_of(base), *sz, 'z'), *sz);
     }
 
     // --- memmem: needles of every length 0..9 at every position, against the reference ---
