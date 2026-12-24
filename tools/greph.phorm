@@ -410,8 +410,10 @@ function line_end(const char* d, size_t from, size_t n) -> size_t {
     return from + memchr(d +@ from, n - from, '\n');
 }
 
-// The matching lines of d[0, n), which starts at the start of a line, at most `limit`.
-function matching_lines(Searcher* s, char* d, size_t n, bool by_line, size_t limit, Line[]* out) -> void {
+// The matching lines of d[0, n), which starts at the start of a line, at most `limit`. Without
+// `starts` a line's start may be anywhere in it: to count lines is not to walk back over each.
+function matching_lines(Searcher* s, char* d, size_t n, bool by_line, bool starts, size_t limit,
+                        Line[]* out) -> void {
     const string_view needle = required_text(&s.re);
     const MemmemFinder finder = MemmemFinder(data(&needle), len(needle));
     size_t at = 0;
@@ -428,16 +430,17 @@ function matching_lines(Searcher* s, char* d, size_t n, bool by_line, size_t lim
             if (match_bytes(d +@ l.start, stop - l.start, s.re)) { push(out, l); }
             continue;
         }
-        if (!find_at_bytes(d, n, at, s.re, &s.caps, &s.cache)) { return; }
+        if (!find_span_at_bytes(d, n, at, s.re, &s.caps, &s.cache)) { return; }
         const size_t from = s.caps.offsets[0];
         const size_t to = s.caps.offsets[1];
         if (from == n && d[n - 1] == '\n') { return; }   // empty, past the last line
-        l.start = line_start(d, from, at);
         l.stop = line_end(d, from, n);
+        const bool within = to <= l.stop;
+        l.start = starts || !within ? line_start(d, from, at) : from;
         at = l.stop + 1;
         // A match running over the line's end says nothing about the line alone. The lines
         // before this one hold no match either way: this is the leftmost.
-        if (to <= l.stop || match_bytes(d +@ l.start, l.stop - l.start, s.re)) { push(out, l); }
+        if (within || match_bytes(d +@ l.start, l.stop - l.start, s.re)) { push(out, l); }
     }
 }
 
@@ -487,7 +490,8 @@ function search_part(const Options* o, Searcher* s, char* d, bool numbers, bool 
     if (p.binary && walked) { return; }
     const bool by_line = o.by_line || (o.has_dollar && memchr(at, n, '\r') < n);
     const size_t limit = wants_one(o) ? 1 : o.max_count;
-    matching_lines(s, at, n, by_line, o.invert ? NPOS : limit, &p.lines);
+    const bool starts = o.invert || o.show == Show::Lines || o.show == Show::OnlyMatching;
+    matching_lines(s, at, n, by_line, starts, o.invert ? NPOS : limit, &p.lines);
     if (o.invert) { p.lines = other_lines(at, n, p.lines, limit); }
     size_t counted = 0;
     for p.lines : l {
@@ -692,7 +696,7 @@ function put_matches(const Options* o, Searcher* s, const string path, char* d, 
     const bool only = o.show == Show::OnlyMatching;
     size_t at = 0;
     size_t printed = 0;
-    while (at <= n && find_at_bytes(text, n, at, s.re, &s.caps, &s.cache)) {
+    while (at <= n && find_span_at_bytes(text, n, at, s.re, &s.caps, &s.cache)) {
         const size_t from = s.caps.offsets[0];
         const size_t to = s.caps.offsets[1];
         at = to > from ? to : to + 1;
