@@ -52,10 +52,18 @@ function _byte_mask32(const u8* at, u8 target) -> size_t {
     return mask;
 }
 
-// memchr past its first chunk, n >= 32: aligned chunks (a load across two cache lines costs
-// two: a third of a long scan's time), then one that ends at n.
+// memchr past its first chunk, n >= 32: the chunks after it, then from MEMCHR_NEAR on aligned
+// ones (a load across two cache lines costs two: a third of a long scan's time; nearer, going
+// back to a boundary costs a line's search more), then one that ends at n.
+const size_t MEMCHR_NEAR = 128;
 #noinline function _memchr_rest(const u8* src, size_t n, u8 target) -> size_t {
-    size_t i = 32 - src %@ 32;
+    size_t i = 32;
+    while (i < MEMCHR_NEAR && i + 32 <= n) {
+        const size_t mask = _byte_mask32(src +@ i, target);
+        if (mask != 0) { return i + ctz(mask); }
+        i += 32;
+    }
+    if (i == MEMCHR_NEAR) { i -= src %@ 32; }
     while (i + 32 <= n) {
         const size_t mask = _byte_mask32(src +@ i, target);
         if (mask != 0) { return i + ctz(mask); }

@@ -9152,7 +9152,9 @@ function _dfa_begin_search(LazyDfa* dfa) -> void {
 
 // Whether a match starts at `pos` itself, and its end: no match at or after `pos` is further
 // left, so it is the search's answer, for one anchored run. False also where the DFA stops.
-function _match_at_start(Re* r, char* d, size_t n, size_t pos, size_t* end) -> bool {
+// #noinline: a DFA run spliced into _lf_find slows every search that never makes this try
+// (rebar's date and all-english, 4%).
+#noinline function _match_at_start(Re* r, char* d, size_t n, size_t pos, size_t* end) -> bool {
     if (!r._dfa.supported) { return false; }
     *end = _dfa_run_at(&r._dfa, &r._nfa, d, n, pos);
     return !_dfa_stopped(&r._dfa) && *end != NPOS;
