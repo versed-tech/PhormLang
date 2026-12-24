@@ -152,6 +152,10 @@ static std::optional<int64_t> runWithModuleDir(const std::filesystem::path& dir,
     return rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
 }
 
+// Defined with the cold-and-warm tests below.
+static void runColdThenWarm(const std::string& dir, const char* program, int64_t expected,
+                            const std::function<void()>& afterCold);
+
 // The imports a `#graft`-ed comptime probe needs.
 static const char* const kMacroStringImports = "import macro;\nimport string;\n";
 
@@ -1038,6 +1042,41 @@ TEST_CASE("same-named types in two modules get separate specializations", "[modu
     REQUIRE(result.has_value());
     REQUIRE(*result == 32);
 
+    std::filesystem::remove_all(dir);
+}
+
+// Two modules each have a generic function of the same name and parameters, and a program makes the
+// same instance of both. The two instances share a mangled name, so the compiler's queue of
+// instances to build must be asked by name AND module: asked by name alone, it answered with the
+// first module's, already built, and the second one's body was never generated ("unlinked call
+// target 'join@const double@const double'", or a call through a null address). Private and exported
+// templates alike, and with the instance named from a generic struct of the same name as well.
+TEST_CASE("same-named generic functions in two modules each get their body", "[modules][generics]") {
+    const bool exported = GENERATE(false, true);
+    const bool throughStruct = GENERATE(false, true);
+    INFO("exported " << exported << ", through a generic struct " << throughStruct);
+    auto dir = testTempDir() / "phorm_samename_generic_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string mark = exported ? "export " : "";
+    auto write = [&](const char* file, const char* caller, const char* op) {
+        std::ofstream f(dir / file);
+        if (throughStruct)
+            f << mark << "struct<T> Two { T x; T y; };\n"
+              << mark << "#noinline function<T> join(const Two<T>* p) -> T { return p.x " << op << " p.y; }\n"
+              << "export #noinline function<T> " << caller
+              << "(const T a) -> T { Two<T> p; p.x = a; p.y = a; return join(&p); }\n";
+        else
+            f << mark << "#noinline function<T> join(const T a, const T b) -> T { return a " << op << " b; }\n"
+              << "export #noinline function<T> " << caller << "(const T a) -> T { return join(a, a); }\n";
+    };
+    write("sga.phorm", "adds", "+");
+    write("sgb.phorm", "multiplies", "*");
+    runColdThenWarm(dir.string(),
+                    "import sga;\n"
+                    "import sgb;\n"
+                    "function main() -> int { return int(adds(3.0)) * 10 + int(multiplies(3.0)); }\n",
+                    69, [] {});
     std::filesystem::remove_all(dir);
 }
 

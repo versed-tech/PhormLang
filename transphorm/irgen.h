@@ -931,7 +931,10 @@ public:
     // `mangledName` now has a body (false if no pending AST exists, e.g. it is drop glue -> see below).
     bool buildSpecLocally(ISymbol mangledName, ISymbol templateModule);
 
-    const Node* pendingSpecAst(ISymbol mangledName, ISymbol& module);
+    // The type-checked pending AST of the specialization (mangledName, module); null when none is
+    // queued here. Both halves name it: two modules may each have a template of the same name and
+    // parameters, and their instances then share a mangled name.
+    const Node* pendingSpecAst(ISymbol mangledName, ISymbol module);
     // The name the next genFunction gives its function in place of the declaration's own: a
     // charging version generated from it (chargingVersion). Consumed by that genFunction.
     ISymbol mangledNameOverride_;

@@ -825,16 +825,11 @@ bool IRGen::helpUntilBackendTail(ISymbol module) {
     return true;
 }
 
-// The type-checked pending specialization AST named `mangledName`, and its module; null when none
-// is queued here.
-const Node* IRGen::pendingSpecAst(ISymbol mangledName, ISymbol& module) {
-    for (const auto& spec : callables_.getPendingSpecializations()) {
-        if (spec.ast && spec.ast->kind == NodeKind::FUNCTION_DECL
-            && spec.ast->functionDecl.mangledName == mangledName && !spec.ast->functionDecl.isInline) {
-            module = spec.module;
+const Node* IRGen::pendingSpecAst(ISymbol mangledName, ISymbol module) {
+    for (const auto& spec : callables_.getPendingSpecializations())
+        if (spec.module == module && spec.ast && spec.ast->kind == NodeKind::FUNCTION_DECL
+            && spec.ast->functionDecl.mangledName == mangledName && !spec.ast->functionDecl.isInline)
             return spec.ast.get();
-        }
-    }
     return nullptr;
 }
 
@@ -883,12 +878,11 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
     deferGlueBuild_ = true;
     for (size_t i = 0; i < deferredSpecs_.size(); ++i) {
         const auto [mangled, home] = deferredSpecs_[i];
-        ISymbol specMod;
-        const Node* specAst = pendingSpecAst(mangled, specMod);
+        const Node* specAst = pendingSpecAst(mangled, home);
         if (!specAst)
             throw std::runtime_error(std::string("settleDeferredSpecs: '") + mangled.c_str() +
                                      "' was recorded with no pending declaration");
-        const CallableInfo* ci = callables_.get(mangled, specMod);
+        const CallableInfo* ci = callables_.get(mangled, home);
         // Built since it was recorded: by a Pass 4 #run that needed it.
         if (!needsBody(ci)) continue;
         const char* outcome = "built-here";
@@ -899,9 +893,9 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
             outcome = "consumed";
         } else {
             // Nobody has built it or claimed it: this compile does, in its flood.
-            importForeignGlobals(specMod);
+            importForeignGlobals(home);
             auto savedCtx = saveContext();
-            genFunction(*specAst, specMod);
+            genFunction(*specAst, home);
             restoreContext(std::move(savedCtx));
             if (needsBody(ci))
                 throw std::runtime_error(std::string("settleDeferredSpecs: generating '") + mangled.c_str() +
@@ -968,14 +962,7 @@ const Node* IRGen::chargingDeclaration(const CallableInfo* plain) {
     // A specialization's declaration is its pending type-substituted AST (declAst is not kept for one
     // this compile consumed); this compile's own function's is its declAst.
     const Node* decl = plain->declAst;
-    if (plain->instantiation) {
-        ISymbol specMod;
-        decl = pendingSpecAst(plain->mangledName, specMod);
-        if (decl && specMod != plain->module)
-            throw std::runtime_error(std::string("actor charging: the pending AST of '") +
-                                     qualifiedCallName(plain).c_str() + "' is homed at '" +
-                                     specMod.c_str() + "', not its callable's module");
-    }
+    if (plain->instantiation) decl = pendingSpecAst(plain->mangledName, plain->module);
     if (decl && decl->kind == NodeKind::FUNCTION_DECL) return decl;
     // A coroutine declaration this compile generated (genCoroutineFunctionDecl).
     auto it = coroutineDecls_.find(plain);
@@ -983,11 +970,10 @@ const Node* IRGen::chargingDeclaration(const CallableInfo* plain) {
 }
 
 bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
-    // Locate the already-type-checked pending specialization AST for this name. (No fresh typecheck:
+    // Locate the already-type-checked pending specialization AST for this function. (No fresh typecheck:
     // the AST was type-checked when some module instantiated the type; it is queued for IRGen exactly
     // as genSpecializations consumes it.)
-    ISymbol specMod;
-    const Node* specAst = pendingSpecAst(mangledName, specMod);
+    const Node* specAst = pendingSpecAst(mangledName, templateModule);
     if (!specAst) return false;   // no pending AST -> glue / plain function, not our case
     // "Is there anything for me to build?" -- false when a body already exists,
     // AND false when the ci is not a FUNCTION at all. A GENERIC template's ci
@@ -995,7 +981,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // "already built" for a template for the wrong reason, and asking
     // linkedFunction() instead says "no body -> build it", which would build
     // `Array@void` locally into the module and break its pmod.
-    const CallableInfo* specCi = callables_.get(mangledName, specMod);
+    const CallableInfo* specCi = callables_.get(mangledName, templateModule);
     if (!needsBody(specCi)) return true;
     // Its body is being generated further up this stack (it needs itself): served, once.
     if (specsBuilding_.count(specCi)) return true;
@@ -1022,7 +1008,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // The body is the template module's source, so it reads that module's globals: otherwise
     // `_grow_uninit` reading array's ARRAY_MIN_CAP, built in json's generator while json is still
     // being type checked, finds a generator with no global names at all.
-    importForeignGlobals(specMod);
+    importForeignGlobals(templateModule);
     auto savedCtx = saveContext();
     if (kLazyIrDebug) fprintf(stderr, "[buildspec] >>> genFunction '%s' BEGIN\n", mangledName.c_str());
     struct Building {
@@ -1031,7 +1017,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
         ~Building() { set.erase(ci); }
     } building{specsBuilding_, specCi};
     specsBuilding_.insert(specCi);
-    genFunction(*specAst, specMod);
+    genFunction(*specAst, templateModule);
     if (kLazyIrDebug) fprintf(stderr, "[buildspec] <<< genFunction '%s' END\n", mangledName.c_str());
 
     synthesizeLifecycle(*ir_);   // in case genFunction newly needed a type's glue
@@ -1041,8 +1027,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // the whole module backend inline per serve and, via drop-elab needing more dtors, re-trigger
     // serveDestructor in a re-entrant serve cascade.
     pipelineAndPublishFrom(nFnsBefore, SpecSite::OnDemandBuild);
-    bool served = specServed(callables_.get(mangledName, templateModule)) ||
-                  specServed(callables_.get(mangledName, specMod));
+    const bool served = specServed(callables_.get(mangledName, templateModule));
     if (kLazyIrDebug)
         fprintf(stderr, "[buildspec] '%s' -> %s\n", mangledName.c_str(),
                 served ? "BUILT" : "STILL-NULL");
