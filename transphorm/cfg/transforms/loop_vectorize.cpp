@@ -326,6 +326,16 @@ static bool isFpMaskLogic(Op op) {
            op == Op::ANDPS_RR || op == Op::ANDNPS_RR || op == Op::ORPS_RR || op == Op::XORPS_RR;
 }
 
+// Whether FP value `s` is a select's mask: a scalar FP compare's, or the FP logic of two such, read
+// off its defs through copies. In the loop or out of it (a compare that does not vary, hoisted).
+static bool isFpMaskValue(VReg s, const DefInstrMap& defIns, int depth) {
+    const Instruction* d = s == NO_REG || depth > 8 ? nullptr : defInstrOf(defIns, s);
+    if (!d) return false;
+    if (d->op == Op::VCMPSD_RRRI || d->op == Op::VCMPSS_RRRI) return true;
+    if (d->op == Op::COPY || isFpRegMove(d->op)) return isFpMaskValue(d->rs1, defIns, depth + 1);
+    return isFpMaskLogic(d->op) && isFpMaskValue(d->rs1, defIns, depth + 1) && isFpMaskValue(d->rs2, defIns, depth + 1);
+}
+
 static Op kLogicOf(Op op) {
     switch (op) {
         case Op::ANDPD_RR: case Op::ANDPS_RR:   return Op::KANDQ_KKK;
@@ -581,7 +591,13 @@ int fpValueBytes(VReg s, const DefInstrMap& defIns, const Function& fn,
     if (isFpRegMove(d->op) || d->op == Op::COPY) return fpValueBytes(d->rs1, defIns, fn, known, depth + 1);
     // A select's element is its values', whatever its mask's width (a float picked on a double
     // compare's mask is a scalar `vblendvpd` of floats).
-    if (d->op == Op::VBLENDVPS_RR || d->op == Op::VBLENDVPD_RR) return fpValueBytes(d->rs1, defIns, fn, known, depth + 1);
+    if (isFpBlendV(d->op)) {
+        const int unset = fpValueBytes(d->rs1, defIns, fn, known, depth + 1);
+        return unset != 0 ? unset : fpValueBytes(d->rs2, defIns, fn, known, depth + 1);
+    }
+    // A value or zero, by the logic of a mask and the value, either way round: the value's.
+    if (isFpMaskLogic(d->op) && isFpMaskValue(d->rs1, defIns, 0) && !isFpMaskValue(d->rs2, defIns, 0))
+        return fpValueBytes(d->rs2, defIns, fn, known, depth + 1);
     const Op packed = packedOf(d->op);
     if (packed == OpRegistry::NOP) return 0;
     if (packedIsLaneNeutral(packed)) return fpValueBytes(d->rs1, defIns, fn, known, depth + 1);   // a sign mask's and / xor
@@ -6850,23 +6866,25 @@ std::string PlanRun::refusalAt512() {
     // a vector: so only where every read of it is a blend's mask (VBLENDMPD), more mask logic, or a
     // mask branch's feed -- never a value, a phi or a read past the loop.
     std::unordered_set<VReg> kVals;
+    // A mask from outside the body (a compare that does not vary) becomes a k too (maskOf).
+    auto isMask = [&](VReg v) { return kVals.count(v) != 0 || isFpMaskValue(v, defIns, 0); };
     if (!why) {
         for (const Instruction* in : p.body)
             if (in->op == Op::VCMPSD_RRRI || in->op == Op::VCMPSS_RRRI) kVals.insert(in->rd);
         for (bool grew = true; grew;) {
             grew = false;
             for (const Instruction* in : p.body)
-                if (isFpMaskLogic(in->op) && kVals.count(in->rs1) && kVals.count(in->rs2) && kVals.insert(in->rd).second)
+                if (isFpMaskLogic(in->op) && isMask(in->rs1) && isMask(in->rs2) && kVals.insert(in->rd).second)
                     grew = true;
         }
         for (const VReg v : kVals) {
             size_t reads = 0;
             for (const Instruction* in : p.body) {
-                const bool blendMask = isFpBlendV(in->op) && !kVals.count(in->rs1) && !kVals.count(in->rs2);
+                const bool blendMask = isFpBlendV(in->op) && !isMask(in->rs1) && !isMask(in->rs2);
                 const bool logic = isFpMaskLogic(in->op) && kVals.count(in->rd);
                 // A value ANDed with the mask (its lanes where the compare holds, zero elsewhere), or
                 // ANDNed by it: a select against zero (kMaskedZeroSide).
-                const bool zeroSelect = kMaskedZeroSide(in->op, kVals.count(in->rs1) != 0, kVals.count(in->rs2) != 0) >= 0;
+                const bool zeroSelect = kMaskedZeroSide(in->op, isMask(in->rs1), isMask(in->rs2)) >= 0;
                 for (const VReg* slot : {&in->rs1, &in->rs2, &in->rs3}) {
                     if (*slot != v) continue;
                     ++reads;
@@ -6882,7 +6900,8 @@ std::string PlanRun::refusalAt512() {
     if (!why) {
         for (const Instruction* in : p.body) {
             // A k mask and the blends on it (above): their 512-bit forms are VCMPPD k and VBLENDMPD.
-            if (kVals.count(InstrAccess::getDef(*in)) || (isFpBlendV(in->op) && kVals.count(in->rs3))) continue;
+            if (kVals.count(InstrAccess::getDef(*in)) || (isFpBlendV(in->op) && isMask(in->rs3))) continue;
+            if (isFpBlendV(in->op)) return renderInstr(*in) + " selects on a value that is no compare's mask";
             // Compares and selects are k-mask ones at 512 (laneMask, kBlend). A qword arithmetic
             // shift by a count is VPSRAQ (sraQwords); by a register, built on VPCMPGTQ into a vector.
             const bool qwordSar = p.intLanes && p.intBytes == 8 && in->op == Op::SAR_RR;
@@ -7725,7 +7744,8 @@ struct WidenRun {
     };
     std::vector<RegionFrame> regionStack;
     std::vector<bool> blendDone = std::vector<bool>(p.pred.blends.size(), false);
-    VReg zeroHalf = NO_REG;   // four float zeros, a half-width join's value around its region
+    VReg zeroHalf = NO_REG;   // four float zeros, a half-width join's value around its region (halfZero)
+    std::unordered_map<VReg, VReg> uniformMasks;   // a mask from outside the loop -> its lanes (maskOf)
     VReg zeroMask = NO_REG;   // a k register of no lane (maskZero), made in VP
     VReg laneOnesMask = NO_REG;   // a k register of every lane (laneOnes), made in VP
     // Each merge group's blended leaves (made at its representative's first instruction), and the
@@ -7798,6 +7818,7 @@ struct WidenRun {
     // halfF32: whether scalar `s` is a float (its def's element, through copies), and its
     // vector at that width -- four floats in an xmm where a double's is four in a ymm.
     bool isFloatValue(VReg s, int depth);
+    bool mergesFloats(const VecPlan::Blend& bl);
     VReg vectorOfFor(VReg s, bool half);
     VReg vectorOfHalf(VReg s);
     // pairF64: whether scalar `s` is a double, its pair's half `h` (lanes 0-3 or 4-7; a constant or
@@ -7881,6 +7902,9 @@ struct WidenRun {
     VReg groupLeafOf(VReg s);
     VReg blendLanes(VReg unset, VReg set, VReg mask, bool half);
     Instruction kBlend(VReg unset, VReg set, VReg k);
+    VReg maskOf(VReg s);
+    void maskedOrZero(const Instruction& in, VReg value, VReg mask, bool keep);
+    VReg halfZero();
     Instruction kBlendAt(Op op, uint8_t width, VReg unset, VReg set, VReg k);
     VReg halfMaskOf(VReg mask);
     void emitScheduled(const Instruction* inp, int chunk);
@@ -8939,6 +8963,15 @@ bool WidenRun::isFloatValue(VReg s, int depth) {
     return fpValueBytes(s, defIns, fn, made, depth) == 4;
 }
 
+// Whether merge `bl` of an f64 loop is of floats, half a vector: read off its values, any of them
+// (a merge of two constants has none made yet, and its values are what tell its width).
+bool WidenRun::mergesFloats(const VecPlan::Blend& bl) {
+    const auto& args = bl.phi->callArgs;
+    for (size_t a = 0; a < args.size(); ++a)
+        if (bl.edgeOf[a] >= 0 && isFloatValue(args[a], 0)) return true;
+    return false;
+}
+
 bool WidenRun::isPairValue(VReg s) {
     if (!p.pairF64) return false;
     auto made = [&](VReg v) { return pairVec.count(v) ? 8 : vec.count(v) ? 4 : 0; };
@@ -9869,12 +9902,13 @@ void WidenRun::enterRegion(size_t ri) {
     for (size_t bi = 0; bi < p.pred.blends.size(); ++bi) {
         size_t mine = 0;
         if (blendDone[bi] || !completesIn(ri, bi, mine)) continue;
-        const VReg other = p.pred.blends[bi].phi->callArgs[1 - mine];
-        if (isPairValue(other) || isPairValue(p.pred.blends[bi].phi->callArgs[mine])) {
+        const VecPlan::Blend& bl = p.pred.blends[bi];
+        const VReg other = bl.phi->callArgs[1 - mine];
+        if (isPairValue(other) || isPairValue(bl.phi->callArgs[mine])) {
             completes.push_back({bi, pairOf(other, 0), pairOf(other, 1), false, true, mine});
             continue;
         }
-        const bool half = halfVec.count(other) != 0 || isFloatValue(other, 0);
+        const bool half = mergesFloats(bl);
         completes.push_back({bi, vectorOfFor(other, half), NO_REG, half, false, mine});
     }
     // The join's zero around the region, made here before the branch. Not cached: the region's
@@ -9961,9 +9995,7 @@ void WidenRun::leaveRegion() {
         if (static_cast<size_t>(bl.block) != X || blendDone[bi]) continue;
         if (std::any_of(done.begin(), done.end(), [&](const Done& d) { return d.blend == bi; })) continue;
         const Instruction& phi = *bl.phi;
-        bool half = false;
-        for (size_t a = 0; a < phi.callArgs.size(); ++a)
-            half = half || (bl.edgeOf[a] >= 0 && halfVec.count(phi.callArgs[a]) != 0);
+        const bool half = mergesFloats(bl);
         for (size_t a = 0; a < phi.callArgs.size(); ++a) {
             if (bl.edgeOf[a] < 0 || !inRegion(p.pred.blocks[X].in[static_cast<size_t>(bl.edgeOf[a])].src)) continue;
             const VReg v = phi.callArgs[a];
@@ -9995,19 +10027,10 @@ void WidenRun::leaveRegion() {
     if (f.aroundZero != NO_REG && !constSplat.count(0)) constSplat.emplace(0, f.aroundZero);
     BasicBlock* J = f.join;
     auto joinZero = [&](VReg mine, bool half) {
-        if (half && zeroHalf == NO_REG) {   // four float zeros: a zero splat's low half, all in VP
-            const VReg bits = exp.mint();
-            ph.push_back(Instr::mov_ri(bits, 0));
-            const VReg zero = splatOf(exp, ph, laneBytes, true, bits, W);
-            Instruction z = vop(Op::VEXTRACTF128_RRI, exp.mintVector(HW), zero, NO_REG, W);
-            z.imm = 0;
-            ph.push_back(z);
-            zeroHalf = z.rd;
-        }
         Instruction phi = Instr::phi(exp.mintVector(half ? HW : W), {});
         phi.size = half ? HW : W;
         addPhiFixup(fixups, J, static_cast<int>(J->instructions.size()), "loopvec-region-join",
-                    {{end, mine}, {f.from, half ? zeroHalf : f.aroundZero != NO_REG ? f.aroundZero : vectorOfImm(0)}});
+                    {{end, mine}, {f.from, half ? halfZero() : f.aroundZero != NO_REG ? f.aroundZero : vectorOfImm(0)}});
         J->instructions.push_back(phi);
         return phi.rd;
     };
@@ -10141,7 +10164,7 @@ void WidenRun::emitBlends(size_t k) {
             if (s0 >= 0 && s1 >= 0 && s0 != s1) {
                 // The Jcc side's value where its lanes are set, the other's elsewhere: the
                 // compare's own lanes either way, no complement made for the fall side.
-                bool half = halfVec.count(phi.callArgs[0]) != 0 || halfVec.count(phi.callArgs[1]) != 0;
+                const bool half = mergesFloats(bl);
                 const size_t jt = s0 == 1 ? 0 : 1;
                 if (isPairValue(phi.callArgs[0]) || isPairValue(phi.callArgs[1])) {
                     VReg h[2];
@@ -10158,11 +10181,10 @@ void WidenRun::emitBlends(size_t k) {
                 continue;
             }
         }
-        bool half = false, pair = false;
-        for (size_t a = 0; a < phi.callArgs.size(); ++a) {
-            half = half || (bl.edgeOf[a] >= 0 && halfVec.count(phi.callArgs[a]) != 0);
+        const bool half = mergesFloats(bl);
+        bool pair = false;
+        for (size_t a = 0; a < phi.callArgs.size(); ++a)
             pair = pair || (bl.edgeOf[a] >= 0 && isPairValue(phi.callArgs[a]));
-        }
         if (pair) {
             VReg h[2] = {NO_REG, NO_REG};
             for (size_t a = 0; a < phi.callArgs.size(); ++a) {
@@ -10212,6 +10234,78 @@ void WidenRun::emitBlends(size_t k) {
         vec.insert(phi.rd);
         if (half) halfVec.insert(phi.rd);
     }
+}
+
+// The mask scalar mask `s` (isFpMaskValue) names. One made outside the loop is the same for every
+// lane, and its low dword is all ones or all zeros whichever width was compared: at 512 bits those
+// ones as a k of the loop's lanes, else that dword in every lane. Made in VP, once.
+VReg WidenRun::maskOf(VReg s) {
+    for (int hops = 0; hops < 8 && !vec.count(s); ++hops) {
+        const Instruction* d = defInstrOf(defIns, s);
+        if (!d || !(d->op == Op::COPY || isFpRegMove(d->op))) break;
+        s = d->rs1;
+    }
+    if (vec.count(s)) return M.at(s);
+    const VReg u = M.count(s) ? M.at(s) : s;
+    if (auto it = uniformMasks.find(u); it != uniformMasks.end()) return it->second;
+    VReg m = NO_REG;
+    if (kMasks()) {
+        const VReg lanes = laneOnes();
+        const VReg bits = exp.mint();
+        ph.push_back(Instr::movq_rx(bits, u));
+        const Instruction k = Instr::kmovq_kr(exp.mintMask(), bits);
+        ph.push_back(k);
+        const Instruction v = Instr::k_rrr(Op::KANDQ_KKK, exp.mintMask(), k.rd, lanes);
+        ph.push_back(v);
+        m = v.rd;
+    } else {
+        Instruction b = broadcastInto(exp.mintVector(W), u, false);
+        b.size = W;
+        ph.push_back(b);
+        m = b.rd;
+    }
+    uniformMasks.emplace(u, m);
+    return m;
+}
+
+// `in`, a select of `value` against zero: its lanes where the mask holds (`keep`) or where it does
+// not, zero elsewhere.
+void WidenRun::maskedOrZero(const Instruction& in, VReg value, VReg mask, bool keep) {
+    if (p.pairF64 && isPairValue(in.rd)) {   // a double pair: each half on its eight bits of k
+        const VReg zero = splatOfImm(0);
+        VReg h[2];
+        for (int k = 0; k < 2; ++k) {
+            const VReg v = pairOf(value, k);
+            h[k] = keep ? blendPairHalf(zero, v, mask, k) : blendPairHalf(v, zero, mask, k);
+        }
+        setPair(in.rd, h[0], h[1]);
+        return;
+    }
+    const bool half = isFloatValue(value, 0);
+    const VReg v = vectorOfFor(value, half);
+    if (kMasks()) {
+        const VReg zero = half ? halfZero() : splatOfImm(0);
+        M[in.rd] = keep ? blendLanes(zero, v, mask, half) : blendLanes(v, zero, mask, half);
+    } else {
+        const Instruction b = vop(keep ? Op::VPAND_RR : Op::VPANDN_RR, exp.mintVector(half ? HW : W),
+                                  half ? halfMaskOf(mask) : mask, v, half ? HW : W);
+        VB->instructions.push_back(b);
+        M[in.rd] = b.rd;
+    }
+    CFG_DEBUG_PRINT("LoopVec", "  %s: %s is a select against zero on mask v%u, the value where it %s\n",
+                    fn.name.c_str(), renderInstr(in).c_str(), static_cast<unsigned>(mask.num()),
+                    keep ? "holds" : "does not");
+    vec.insert(in.rd);
+    if (half) halfVec.insert(in.rd);
+}
+
+// Half a vector of float zeros, in VP: made at that width (VEXTRACTF128 has no form that reads a zmm).
+VReg WidenRun::halfZero() {
+    if (zeroHalf != NO_REG) return zeroHalf;
+    const VReg bits = exp.mint();
+    ph.push_back(Instr::mov_ri(bits, 0));
+    zeroHalf = splatOf(exp, ph, 4, true, bits, HW);
+    return zeroHalf;
 }
 
 // `set`'s lanes where `mask` holds, `unset`'s elsewhere, in VB. A float merge of an f64
@@ -11575,88 +11669,51 @@ void WidenRun::emitPlain(const Instruction* inp, int chunk) {
         VB->instructions.push_back(c);
         return;
     }
-    // At 512 a scalar FP compare's mask is a k register (chooseVectorWidth admitted only blends'
-    // and mask logic's reads of it): VCMPPD / PS into k, KANDQ ... of two, VBLENDM on one.
-    if (kMasks()) {
-        // A double pair's compare (an f32 loop's doubles): each half into a k, joined (the f32
-        // loop's sixteen lanes).
-        if (p.pairF64 && in.op == Op::VCMPSD_RRRI) {
-            VReg h[2];
-            for (int k = 0; k < 2; ++k) {
-                const Instruction c = vcmpk(Op::VCMPPD_KRRI, exp.mintMask(), pairOf(in.rs1, k), pairOf(in.rs2, k), W, in.imm);
-                VB->instructions.push_back(c);
-                h[k] = c.rd;
-            }
-            M[in.rd] = joinPairMasks(h[0], h[1]);
-            vec.insert(in.rd);
-            return;
-        }
+    // A scalar FP compare's mask, and the selects on it. At 512 it is a k register (chooseVectorWidth
+    // admitted only blends' and mask logic's reads of it); in an f64 loop with half-width floats
+    // (halfF32) it is qword lanes whatever was compared. Either way a bit or a lane for each of the
+    // loop's lanes, and a select works at its VALUES' width: a float's in half a vector.
+    if (kMasks() || p.halfF32) {
         if (in.op == Op::VCMPSD_RRRI || in.op == Op::VCMPSS_RRRI) {
-            const Instruction c = vcmpk(in.op == Op::VCMPSD_RRRI ? Op::VCMPPD_KRRI : Op::VCMPPS_KRRI, exp.mintMask(),
-                                        vectorOf(in.rs1), vectorOf(in.rs2), W, in.imm);
-            VB->instructions.push_back(c);
-            M[in.rd] = c.rd;
+            M[in.rd] = fpCompareMask(in, static_cast<AvxPred>(in.imm));
             vec.insert(in.rd);
             return;
         }
-        // FP bit logic is mask logic where it combines two k masks (else a value's: an abs, a
-        // negation, the generic path below).
-        auto isK = [&](VReg s) { return vec.count(s) && M.at(s).cls == RegCls::Mask; };
-        if (const int keep = kMaskedZeroSide(in.op, isK(in.rs1), isK(in.rs2)); keep >= 0) {
-            const bool kFirst = isK(in.rs1);
-            const VReg k = M.at(kFirst ? in.rs1 : in.rs2);
-            const VReg zero = splatOfImm(0);
-            if (p.pairF64 && isPairValue(in.rd)) {   // a double pair: each half on its eight bits of k
-                VReg h[2];
-                for (int hk = 0; hk < 2; ++hk) {
-                    const VReg v = pairOf(kFirst ? in.rs2 : in.rs1, hk);
-                    const VReg m = pairMaskOf(k, hk);
-                    const Instruction b = keep ? kBlendAt(Op::VBLENDMPD_RR, W, zero, v, m)
-                                               : kBlendAt(Op::VBLENDMPD_RR, W, v, zero, m);
-                    VB->instructions.push_back(b);
-                    h[hk] = b.rd;
-                }
-                setPair(in.rd, h[0], h[1]);
+        // `set` where the mask holds, `unset` elsewhere, as `in`'s lanes.
+        auto select = [&](VReg unset, VReg set, VReg mask) {
+            if (p.pairF64 && isPairValue(in.rd)) {   // doubles: each half on its eight bits of the lanes' k
+                const VReg lo = blendPairHalf(pairOf(unset, 0), pairOf(set, 0), mask, 0);
+                setPair(in.rd, lo, blendPairHalf(pairOf(unset, 1), pairOf(set, 1), mask, 1));
                 return;
             }
-            const VReg v = vectorOf(kFirst ? in.rs2 : in.rs1);
-            const Instruction b = keep ? kBlend(zero, v, k) : kBlend(v, zero, k);
-            VB->instructions.push_back(b);
-            CFG_DEBUG_PRINT("LoopVec", "  %s: %s is a select against zero on k v%u, the value where it %s\n",
-                            fn.name.c_str(), renderInstr(in).c_str(), static_cast<unsigned>(k.num()),
-                            keep ? "holds" : "does not");
-            M[in.rd] = b.rd;
+            const bool half = isFloatValue(in.rd, 0);
+            M[in.rd] = blendLanes(vectorOfFor(unset, half), vectorOfFor(set, half), mask, half);
             vec.insert(in.rd);
+            if (half) halfVec.insert(in.rd);
+        };
+        if (isFpBlendV(in.op)) {
+            select(in.rs1, in.rs2, maskOf(in.rs3));   // rs2 where the mask holds
             return;
         }
-        if (isFpMaskLogic(in.op) && (isK(in.rs1) || isK(in.rs2))) {
-            if (!isK(in.rs1) || !isK(in.rs2))
-                throw std::logic_error("widenLoop: FP mask logic at 512 bits of a k mask and a value: " + renderInstr(in));
-            const Instruction k = Instr::k_rrr(kLogicOf(in.op), exp.mintMask(), M.at(in.rs1), M.at(in.rs2));
+        // FP bit logic is mask logic where it combines two masks (else a value's: an abs, a
+        // negation, the generic path below), and a select against zero where one operand is a mask.
+        const bool m1 = isFpMaskLogic(in.op) && isFpMaskValue(in.rs1, defIns, 0);
+        const bool m2 = isFpMaskLogic(in.op) && isFpMaskValue(in.rs2, defIns, 0);
+        if (m1 && m2) {
+            const VReg a = maskOf(in.rs1), b = maskOf(in.rs2);
+            const Instruction k = kMasks() ? Instr::k_rrr(kLogicOf(in.op), exp.mintMask(), a, b)
+                                           : vop(packedOf(in.op), exp.mintVector(W), a, b, W);
             VB->instructions.push_back(k);
             M[in.rd] = k.rd;
             vec.insert(in.rd);
             return;
         }
-        if (isFpBlendV(in.op)) {
-            const VReg k = M.at(in.rs3);
-            if (k.cls != RegCls::Mask)
-                throw std::logic_error("widenLoop: a blend at 512 bits on a mask that is no k register: " + renderInstr(in));
-            if (p.pairF64 && isPairValue(in.rd)) {   // doubles: each half on its eight bits of the lanes' k
-                VReg h[2];
-                for (int hk = 0; hk < 2; ++hk) {
-                    const Instruction b = kBlendAt(Op::VBLENDMPD_RR, W, pairOf(in.rs1, hk), pairOf(in.rs2, hk),
-                                                   pairMaskOf(k, hk));
-                    VB->instructions.push_back(b);
-                    h[hk] = b.rd;
-                }
-                setPair(in.rd, h[0], h[1]);
-                return;
-            }
-            const Instruction b = kBlend(vectorOf(in.rs1), vectorOf(in.rs2), k);   // rs2 where the mask holds
-            VB->instructions.push_back(b);
-            M[in.rd] = b.rd;
-            vec.insert(in.rd);
+        if (m1 || m2) {
+            const int keep = kMaskedZeroSide(in.op, m1, m2);
+            if (keep < 0)
+                throw std::logic_error("widenLoop: FP mask logic of a mask and a value: " + renderInstr(in));
+            const VReg mask = maskOf(m1 ? in.rs1 : in.rs2), value = m1 ? in.rs2 : in.rs1;
+            maskedOrZero(in, value, mask, keep != 0);
             return;
         }
     }
@@ -11744,7 +11801,9 @@ void WidenRun::emitPlain(const Instruction* inp, int chunk) {
                          : s == in.rs1 ? mapOperand(inp, VecPlan::MapSlot::Rs1, chunk)
                          : s == in.rs2 ? mapOperand(inp, VecPlan::MapSlot::Rs2, chunk)
                                        : NO_REG;
-        return mixed != NO_REG ? mixed : vectorOfFor(s, half);
+        if (mixed != NO_REG) return mixed;
+        const bool mask = isFpBlendV(in.op) ? s == in.rs3 : isFpMaskLogic(in.op) && isFpMaskValue(s, defIns, 0);
+        return mask ? maskOf(s) : vectorOfFor(s, half);
     });
     v.size = width;
     M[in.rd] = v.rd;

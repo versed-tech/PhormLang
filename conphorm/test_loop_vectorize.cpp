@@ -9861,6 +9861,109 @@ TEST_CASE("LoopVec: an f64 loop's float compare masks its lanes widened to qword
     }
 }
 
+// Selects in a loop of floats and doubles, straight-line and merged: each at its VALUES' width, its
+// mask a lane (a bit at 512) for each of the loop's lanes whichever width was compared. In an f64
+// loop of half-width floats these came out a double each two floats -- every odd lane wrong -- where
+// the compare was against a double constant, an arm was zero, or a merge met two float constants;
+// a compare that does not vary, hoisted, had no k mask at 512 at all. Against a reference made one
+// element at a time in the driver.
+TEST_CASE("LoopVec: a select of floats in an f64 loop is made at the floats' width", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import math;
+        const i64 N = 37;
+        struct lanes { float<N> f; double<N> d; double<N> e; float<N> x; float<N> y; double<N> z; }
+        lanes g_l;
+        #noinline function consts(lanes* m) -> void { for 0..N : i { m.x[i] = m.f[i] > 1.0e-8 ? 7.0 : 3.0; } }
+        #noinline function direct(lanes* m) -> void {
+            for 0..N : i {
+                const float v = m.f[i]; const bool on = v > 1.0e-8;
+                m.x[i] = 1.0 / (on ? v : 1.0); m.y[i] = on ? 7.0 : v;
+            }
+        }
+        #noinline function onroot(lanes* m) -> void {
+            for 0..N : i {
+                const float len = sqrt(m.f[i] * m.f[i]);
+                const float v = m.y[i] == 0.0 ? len : 0.0;
+                const bool on = v > 1.0e-8;
+                m.x[i] = 1.0 / (on ? v : 1.0); m.y[i] = on ? 7.0 : v;
+            }
+        }
+        #noinline function zero(lanes* m) -> void { for 0..N : i { const float a = float(m.d[i]); m.x[i] = m.e[i] > 0.5 ? a : 0.0; } }
+        #noinline function unless0(lanes* m) -> void { for 0..N : i { const float a = float(m.d[i]); m.x[i] = m.e[i] > 0.5 ? 0.0 : a; } }
+        #noinline function dbl(lanes* m) -> void { for 0..N : i { const float h = 0.75; const double a = m.d[i]; m.z[i] = m.f[i] > h ? a : 0.0; } }
+        #noinline function fixedf(lanes* m, float t) -> void {
+            for 0..N : i { const float a = float(m.d[i]); const float b = float(m.e[i]); m.x[i] = t > 0.5f ? a : b; }
+        }
+        #noinline function fixedd(lanes* m, double t) -> void {
+            for 0..N : i { const float a = float(m.d[i]); const float b = float(m.e[i]); m.x[i] = t > 0.5 ? a : b; }
+        }
+        // A merge of two float constants, behind a branch, beside a double compare.
+        #noinline function merged(lanes* m) -> void {
+            for 0..N : i {
+                const float a = m.f[i]; const float b = m.y[i];
+                const float r = b <= a ? 1.0 : 0.0; const float s = b <= a ? 0.0 : 1.0;
+                const float p = a <= 0.25 ? 1.0 : 0.0; const float q = a <= 0.25 ? 0.0 : r; const float t = a <= 0.25 ? 0.0 : s;
+                const float w = a * p + b * q - t;
+                m.x[i] = w > 1.0e-8 ? w : a;
+            }
+        }
+        function fill() -> void {
+            for 0..N : i {
+                g_l.f[i] = float((i * 5) % 7) * 0.25; g_l.d[i] = double(i) + 1.0; g_l.e[i] = double((i * 3) % 5) * 0.25;
+                g_l.x[i] = -1.0; g_l.y[i] = i % 3 == 0 ? 1.0 : 0.0; g_l.z[i] = -1.0;
+            }
+        }
+        #noinline function off(double got, double want) -> int { return got == want ? 0 : 1; }
+        function main() -> int {
+            lanes* m = &g_l;
+            int bad = 0;
+            fill(); consts(m);
+            for 0..N : i { if (off(m.x[i], m.f[i] > 0.0f ? 7.0 : 3.0) != 0) { bad |= 1; } }
+            fill(); direct(m);
+            for 0..N : i {
+                const float v = m.f[i];
+                if (off(m.x[i], v > 0.0f ? 1.0f / v : 1.0f) + off(m.y[i], v > 0.0f ? 7.0f : 0.0f) != 0) { bad |= 2; }
+            }
+            fill(); onroot(m);
+            for 0..N : i {
+                const float v = i % 3 == 0 ? 0.0f : m.f[i];
+                if (off(m.x[i], v > 0.0f ? 1.0f / v : 1.0f) + off(m.y[i], v > 0.0f ? 7.0f : 0.0f) != 0) { bad |= 4; }
+            }
+            fill(); zero(m);
+            for 0..N : i { if (off(m.x[i], (i * 3) % 5 > 2 ? double(i) + 1.0 : 0.0) != 0) { bad |= 8; } }
+            fill(); unless0(m);
+            for 0..N : i { if (off(m.x[i], (i * 3) % 5 > 2 ? 0.0 : double(i) + 1.0) != 0) { bad |= 16; } }
+            fill(); dbl(m);
+            for 0..N : i { if (off(m.z[i], (i * 5) % 7 > 3 ? double(i) + 1.0 : 0.0) != 0) { bad |= 32; } }
+            fixedf(m, 1.0f);
+            for 0..N : i { if (off(m.x[i], m.d[i]) != 0) { bad |= 64; } }
+            fixedf(m, 0.0f);
+            for 0..N : i { if (off(m.x[i], m.e[i]) != 0) { bad |= 64; } }
+            fixedd(m, 1.0);
+            for 0..N : i { if (off(m.x[i], m.d[i]) != 0) { bad |= 128; } }
+            fixedd(m, 0.0);
+            for 0..N : i { if (off(m.x[i], m.e[i]) != 0) { bad |= 128; } }
+            fill(); merged(m);
+            for 0..N : i {
+                const float a = m.f[i]; const float b = m.y[i];
+                float w = 0.0f;
+                if (a <= 0.25f) { w = a; } else if (b <= a) { w = b; } else { w = -1.0f; }
+                if (off(m.x[i], w > 0.0f ? w : a) != 0) { bad |= 256; }
+            }
+            return bad;
+        }
+    )";
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (g_testOptLevel != OptLevel::O2) return;   // the vectorizer is -O2's
+    for (const char* fn : {"consts@", "direct@", "onroot@", "zero@", "unless0@", "dbl@", "fixedf@", "fixedd@", "merged@"}) {
+        const LoopVecReport r = reportFor(reports, fn);
+        INFO(fn << " " << describe(r));
+        CHECK(r.verdict != LoopVecVerdict::Decline);
+    }
+}
+
 // A rare path behind `a || b || c` (powf: the special inputs tested after the main path), each
 // condition a branch: its lanes are a | b | c, two VPORs -- not a | (~a & b) | (~a & ~b & c),
 // the ANDN chain the edges give (loop-vectorize-or-chain). The unsigned
