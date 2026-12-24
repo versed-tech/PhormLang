@@ -154,7 +154,7 @@ function _compile(Bench* b, string[]* pats, regex.Re* out) -> string {
         if (c.error.tag == regex.RegexError::RepetitionTooLarge) { return "compile: a repetition count over the limit"; }
         return "compile: refused";
     }
-    *out = c.ok;
+    *out = move(c.ok);
     return "";
 }
 

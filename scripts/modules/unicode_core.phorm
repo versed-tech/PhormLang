@@ -79,6 +79,7 @@ export function append_ascending(CodepointSet* s, u32 lo, u32 hi) {
 
 export operator | (const CodepointSet a, const CodepointSet b) -> CodepointSet {
     CodepointSet out;
+    reserve(out.ranges, len(a.ranges) + len(b.ranges));
     size_t i = 0;
     size_t j = 0;
     size_t na = range_count(a);
@@ -109,6 +110,14 @@ export operator & (const CodepointSet a, const CodepointSet b) -> CodepointSet {
         if (ahi < bhi) { ++i; } else { ++j; }
     }
     return out;
+}
+
+// Add [lo, hi] to `s`: in place when it starts no earlier than the last range does, so a
+// set given in order costs its length, not its square.
+export function add_range(CodepointSet* s, u32 lo, u32 hi) {
+    const size_t n = len(s.ranges);
+    if (n == 0 || lo >= s.ranges[n - 2]) { append_ascending(s, lo, hi); }
+    else { *s = *s | CodepointSet(lo, hi); }
 }
 
 // Every codepoint 0..U+10FFFF not in `a` (surrogates are codepoints too; a UTF-8
@@ -153,14 +162,39 @@ export function known(Result<string, CodepointSet> r) -> CodepointSet {
 // then a leading "is" dropped: the key two loosely-equal names share.
 export function loose_name_key(string_view name) -> string {
     string k;
-    for 0..len(name) : i {
-        char c = name[i];
-        if (c == ' ' || c == '_' || c == '-') { continue; }
-        if (c >= 'A' && c <= 'Z') { c = char(c + 32); }
+    size_t at = _loose_start(name);
+    while (true) {
+        const char c = _loose_next(name, &at);
+        if (c == '\0') { return k; }
         k << c;
     }
-    if (len(k) > 2 && starts_with(k, "is")) { return substr(k, 2, len(k) - 2); }
-    return k;
+}
+
+// The next character of `name`'s key from *at on, moving *at past it; 0 at the end.
+function _loose_next(string_view name, size_t* at) -> char {
+    while (*at < len(name)) {
+        const char c = name[*at];
+        ++*at;
+        if (c == ' ' || c == '_' || c == '-') { continue; }
+        return c >= 'A' && c <= 'Z' ? char(c + 32) : c;
+    }
+    return '\0';
+}
+
+// Where `name`'s key starts: past a leading "is" that something follows.
+function _loose_start(string_view name) -> size_t {
+    size_t at = 0;
+    if (_loose_next(name, &at) != 'i' || _loose_next(name, &at) != 's') { return 0; }
+    const size_t after = at;
+    return _loose_next(name, &at) != '\0' ? after : 0;
+}
+
+// Whether `name`'s key is `key`. A lookup asks this of a whole table's names, so no key is
+// built for them.
+function _has_loose_key(string_view name, string_view key) -> bool {
+    size_t at = _loose_start(name);
+    for 0..len(key) : i { if (_loose_next(name, &at) != key[i]) { return false; } }
+    return _loose_next(name, &at) == '\0';
 }
 
 // The row of `values` (each a value's names) that loosely matches `name`, or none.
@@ -168,7 +202,7 @@ export function match_value(const NameTable* values, string_view name) -> size_t
     string key = loose_name_key(name);
     for 0..len(values) : v {
         for 0..name_count(values, v) : k {
-            if (loose_name_key(name_at(values, v, k)) == key) { return Optional<size_t>::value(v); }
+            if (_has_loose_key(name_at(values, v, k), key)) { return Optional<size_t>::value(v); }
         }
     }
     return Optional<size_t>::none();
@@ -250,6 +284,7 @@ export function value_of(const NameTable* values, string_view what, string_view 
 // Value v's codepoints in a RangeTable, as a set.
 export function value_set(const RangeTable* t, size_t v) -> CodepointSet {
     CodepointSet s;
+    reserve(s.ranges, 2 * (t.starts[v + 1] - t.starts[v]));
     for t.starts[v]..t.starts[v + 1] : r {
         push(s.ranges, t.pairs[2 * r]);
         push(s.ranges, t.pairs[2 * r + 1]);
@@ -276,7 +311,7 @@ export function gc_set_in(const GcTables* gc, string_view name) -> Result<string
         for 0..name_count(members, g.value) : k {
             s = s | value_set(&gc.ranges, gc_value_in(gc, name_at(members, g.value, k))!);
         }
-        return Result<string, CodepointSet>::ok(s);
+        return Result<string, CodepointSet>::ok(move(s));
     }
     NearestName n = name;
     consider_all(&n, &gc.values);

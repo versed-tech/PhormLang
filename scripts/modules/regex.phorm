@@ -306,7 +306,7 @@ function _ps_alloc_node(ParseState* ps, HirBody body, size_t offset) -> int {
     n.body = body;
     n.offset = offset;
     int idx = int(len(ps.hir.nodes));
-    push(&ps.hir.nodes, n);
+    push(&ps.hir.nodes, move(n));
     return idx;
 }
 
@@ -451,7 +451,7 @@ function _ps_take_scalar(ParseState* ps, u32* out) -> bool {
 function _emit_scalar(ParseState* ps, u32 cp, size_t off) -> int {
     if ((ps.flags & FLAG_CASE_INSENSITIVE) != 0 && _ps_unicode(ps)) {
         CodepointSet folded = case_fold_simple(CodepointSet(cp, cp));
-        if (codepoint_count(folded) > 1) { return _set_node(ps, folded, off); }
+        if (codepoint_count(folded) > 1) { return _set_node(ps, move(folded), off); }
     }
     if (cp < 0x80) { return _emit_literal(ps, u8(cp), off); }
     u8<4> buf;
@@ -467,7 +467,7 @@ function _emit_scalar(ParseState* ps, u32 cp, size_t off) -> int {
 
 // A set of scalars as a node: a byte Class when every member is ASCII -- the engines then
 // see exactly what they saw before -- else a UClass.
-function _set_node(ParseState* ps, CodepointSet s, size_t off) -> int {
+function _set_node(ParseState* ps, CodepointSet&& s, size_t off) -> int {
     size_t n = len(s.ranges);
     if (n == 0 || s.ranges[n - 1] < 0x80) {
         CharClass cls;
@@ -480,7 +480,7 @@ function _set_node(ParseState* ps, CodepointSet s, size_t off) -> int {
     HirUClassRef ref;
     ref.uclass_idx = int(len(ps.hir.uclasses));
     ref.reversed = false;
-    push(&ps.hir.uclasses, s);
+    push(&ps.hir.uclasses, move(s));
     return _ps_alloc_node(ps, HirBody::UClass(ref), off);
 }
 
@@ -573,7 +573,7 @@ function _ps_property(ParseState* ps, bool* negated, CodepointSet* out) -> bool 
         _ps_fail(ps, r.error);
         return false;
     }
-    *out = r.ok;
+    *out = move(r.ok);
     *negated = neg;
     return true;
 }
@@ -581,9 +581,9 @@ function _ps_property(ParseState* ps, bool* negated, CodepointSet* out) -> bool 
 // An escape's set (\d \w \s, their capitals, \p, \P): the Unicode set, closed under simple
 // case folding under `i` BEFORE it is complemented, as regex-syntax does -- (?i)\P{Lu} is
 // everything that is not upper case or the case partner of an upper case letter.
-function _escape_set(ParseState* ps, CodepointSet s, bool negated, CodepointSet* out) -> int {
+function _escape_set(ParseState* ps, CodepointSet&& s, bool negated, CodepointSet* out) -> int {
     if ((ps.flags & FLAG_CASE_INSENSITIVE) != 0) { s = case_fold_simple(s); }
-    *out = negated ? negate(s) : s;
+    if (negated) { *out = negate(s); } else { *out = move(s); }
     return 1;
 }
 
@@ -637,7 +637,7 @@ function _parse_escape_u(ParseState* ps, u32* out_cp, CodepointSet* out_set, u8*
         bool negated = e == u8('P');
         CodepointSet prop;
         if (!_ps_property(ps, &negated, &prop)) { return -1; }
-        return _escape_set(ps, prop, negated, out_set);
+        return _escape_set(ps, move(prop), negated, out_set);
     }
     *out_cp = e;   // any other escaped ASCII character is itself: \. \\ \( \[ ...
     return 0;
@@ -736,12 +736,11 @@ function _parse_uclass_set(ParseState* ps, CodepointSet* out) -> bool {
                 return false;
             }
         }
-        cur = cur | CodepointSet(lo, hi);
+        add_range(&cur, lo, hi);
     }
     _ps_advance(ps);   // ']'
-    CodepointSet result = op == 0 ? cur : _set_op(acc, cur, op);
-    if ((ps.flags & FLAG_CASE_INSENSITIVE) != 0) { result = case_fold_simple(result); }
-    *out = negated ? negate(result) : result;
+    if (op != 0) { cur = _set_op(acc, cur, op); }
+    _escape_set(ps, move(cur), negated, out);
     return true;
 }
 
@@ -1017,14 +1016,14 @@ function _parse_atom(ParseState* ps) -> int {
         _ps_advance(ps);
         CodepointSet any = CodepointSet(0, MAX_SCALAR);
         if ((ps.flags & FLAG_DOTALL) == 0) { any = any - CodepointSet(10, 10); }
-        return _set_node(ps, any, off);
+        return _set_node(ps, move(any), off);
     }
 
     if (b == u8('[') && _ps_unicode(ps)) {
         _ps_advance(ps);
         CodepointSet s;
         if (!_parse_uclass_set(ps, &s)) { return -1; }
-        return _set_node(ps, s, off);
+        return _set_node(ps, move(s), off);
     }
 
     if (b == u8('\\') && _ps_unicode(ps)) {
@@ -1035,7 +1034,7 @@ function _parse_atom(ParseState* ps) -> int {
         int kind = _parse_escape_u(ps, &cp, &s, &anchor);
         if (kind == -1) { return -1; }
         if (kind == 0) { return _emit_scalar(ps, cp, off); }
-        if (kind == 1) { return _set_node(ps, s, off); }
+        if (kind == 1) { return _set_node(ps, move(s), off); }
         HirAnchor a;
         a.kind = anchor;
         return _ps_alloc_node(ps, HirBody::Anchor(a), off);
@@ -1437,7 +1436,7 @@ export function re_parse(string pattern, string flags) -> Result<RegexError, Hir
     ps.hir.root = root;
     ps.hir.num_capture_groups = ps.next_group_idx - 1;
     ps.hir.flags = ps.flags;
-    return Result<RegexError, Hir>::ok(ps.hir);
+    return Result<RegexError, Hir>::ok(move(ps.hir));
 }
 
 // =============================================================================
@@ -2029,150 +2028,153 @@ function _nfa_cur(NfaBuilder* b) -> int {
 // root (which is frozen last) and every final transition goes past the block.
 //
 // Reversed (the reverse HIR's UClass), the sequences are no longer in lexicographic order,
-// so they are a plain alternation of the reversed byte sequences: correct, not minimal.
+// so they are an alternation over the sequences' last bytes: correct, not minimal. The
+// states after it are shared as the forward ones are: many sequences start alike, so end
+// alike read backward.
 
 const int _U8_TARGET = -2;   // "the class matched": jump past the block
 
-struct _U8Trans {
-    u8 lo;
-    u8 hi;
-    int next;    // a state's pc, or _U8_TARGET
-}
-
+// A state being built: its transitions, and the last one's bytes until its target is known.
 struct _U8Node {
-    _U8Trans[] trans;
+    SparseRange[] trans;
     bool has_last;
     u8 last_lo;
     u8 last_hi;
 }
 
 struct _U8State {
-    _U8Node[] uncompiled;
-    umap<string, int> compiled;   // a state's transitions, as text -> its pc
-    umap<int, int> range_class;   // lo * 256 + hi -> the NFA class for that byte range
-    int[] to_end;                 // JMPs to patch to the end of the block (reversed)
-    int[] to_end_ranges;          // OP_SPARSE ranges (Nfa.sparse indices) to patch likewise
+    _U8Node<4> open;         // the states of the sequence being added, root first
+    size_t depth;            // how many of them are in use
+    umap<u64, int> compiled; // _u8_key of a state's transitions -> its pc
+    int[] to_end;            // ranges (Nfa.sparse indices) to patch to the block's end
 }
 
-function _u8_class(NfaBuilder* b, _U8State* st, u8 lo, u8 hi) -> int {
-    int key = int(lo) * 256 + hi;
-    int idx = 0;
-    if (try_get(st.range_class, key, &idx)) { return idx; }
-    CharClass cls;
-    _class_set_range(&cls, lo, hi);
-    idx = int(len(b.classes));
-    push(&b.classes, cls);
-    set(st.range_class, key, idx);
-    return idx;
-}
-
-function _u8_jmp(NfaBuilder* b, _U8State* st, int next) {
-    int j = _nfa_emit_jmp(b);
-    if (next == _U8_TARGET) { push(&st.to_end, j); } else { b.instrs[j].x = next; }
-}
-
-// Emit one state -- an OP_SPARSE over its transitions, which are disjoint byte ranges --
-// and return its pc, or the pc of an equal state already emitted.
-function _u8_compile(NfaBuilder* b, _U8State* st, _U8Trans[] trans) -> int {
-    string key;
-    for trans : t { key << to_string(int(t.lo)) << "," << to_string(int(t.hi)) << ">" << to_string(t.next) << ";"; }
-    int pc = 0;
-    if (try_get(st.compiled, key, &pc)) { return pc; }
-    SparseRange[] ranges;
-    int first = int(len(b.sparse));
-    for 0..len(trans) : i {
-        SparseRange r;
-        r.lo = trans[i].lo;
-        r.hi = trans[i].hi;
-        r.next = trans[i].next;   // _U8_TARGET: patched to the block's end
-        push(&ranges, r);
-        if (trans[i].next == _U8_TARGET) { push(&st.to_end_ranges, first + int(i)); }
+function _u8_key(const SparseRange[]* trans) -> u64 {
+    u64 h = 0xCBF29CE484222325;
+    for trans : t {
+        h ^= t.lo | (u64(t.hi) << 8) | (u64(u32(t.next)) << 16);
+        h *= 0x100000001B3;
     }
-    pc = _nfa_emit_sparse(b, &ranges);
+    return h;
+}
+
+// Emit one state: an OP_SPARSE over its transitions, which are disjoint byte ranges.
+function _u8_emit(NfaBuilder* b, _U8State* st, SparseRange[]* trans) -> int {
+    for trans : t, i { if (t.next == _U8_TARGET) { push(&st.to_end, int(len(b.sparse) + i)); } }
+    return _nfa_emit_sparse(b, trans);
+}
+
+// The pc of a state with these transitions: an equal one already emitted, or a new one.
+function _u8_compile(NfaBuilder* b, _U8State* st, SparseRange[]* trans) -> int {
+    u64 key = _u8_key(trans);
+    int pc = 0;
+    while (try_get(st.compiled, key, &pc)) {
+        if (_u8_same_state(b, pc, trans)) { return pc; }
+        ++key;
+    }
+    pc = _u8_emit(b, st, trans);
     set(st.compiled, key, pc);
     return pc;
 }
 
+function _u8_same_state(NfaBuilder* b, int pc, const SparseRange[]* trans) -> bool {
+    const NfaInstr* ins = &b.instrs[pc];
+    if (ins.y != len(*trans)) { return false; }
+    for trans : t, i {
+        const SparseRange* r = &b.sparse[ins.x + i];
+        if (r.lo != t.lo || r.hi != t.hi || r.next != t.next) { return false; }
+    }
+    return true;
+}
+
+function _u8_range(u8 lo, u8 hi, int next) -> SparseRange {
+    SparseRange r;
+    r.lo = lo;
+    r.hi = hi;
+    r.next = next;
+    return r;
+}
+
 function _u8_set_last(_U8Node* node, int next) {
     if (!node.has_last) { return; }
-    _U8Trans t;
-    t.lo = node.last_lo;
-    t.hi = node.last_hi;
-    t.next = next;
-    push(&node.trans, t);
+    push(&node.trans, _u8_range(node.last_lo, node.last_hi, next));
     node.has_last = false;
 }
 
 function _u8_compile_from(NfaBuilder* b, _U8State* st, size_t from) {
     int next = _U8_TARGET;
-    while (from + 1 < len(st.uncompiled)) {
-        size_t last = len(st.uncompiled) - 1;
-        _u8_set_last(&st.uncompiled[last], next);
-        _U8Trans[] trans = st.uncompiled[last].trans;
-        resize(&st.uncompiled, last);
-        next = _u8_compile(b, st, trans);
+    while (from + 1 < st.depth) {
+        --st.depth;
+        _U8Node* node = &st.open[st.depth];
+        _u8_set_last(node, next);
+        next = _u8_compile(b, st, &node.trans);
+        clear(&node.trans);
     }
-    _u8_set_last(&st.uncompiled[len(st.uncompiled) - 1], next);
+    _u8_set_last(&st.open[st.depth - 1], next);
 }
 
-function _u8_add(NfaBuilder* b, _U8State* st, Utf8Sequence* seq) {
+function _u8_add(NfaBuilder* b, _U8State* st, const Utf8Sequence* seq) {
     size_t n = seq.len;
     size_t prefix = 0;
-    while (prefix < n && prefix < len(st.uncompiled)) {
-        _U8Node* node = &st.uncompiled[prefix];
+    while (prefix < n && prefix < st.depth) {
+        const _U8Node* node = &st.open[prefix];
         if (!node.has_last || node.last_lo != seq.lo[prefix] || node.last_hi != seq.hi[prefix]) { break; }
         ++prefix;
     }
     if (prefix >= n) { panic("regex: a UTF-8 sequence repeats a previous one"); }
     _u8_compile_from(b, st, prefix);
-    size_t last = len(st.uncompiled) - 1;
-    st.uncompiled[last].has_last = true;
-    st.uncompiled[last].last_lo = seq.lo[prefix];
-    st.uncompiled[last].last_hi = seq.hi[prefix];
-    for prefix + 1..n : i {
-        _U8Node node;
+    for prefix..n : i {
+        _U8Node* node = &st.open[i];
         node.has_last = true;
         node.last_lo = seq.lo[i];
         node.last_hi = seq.hi[i];
-        push(&st.uncompiled, node);
     }
+    st.depth = n;
+}
+
+function _u8_patch_end(NfaBuilder* b, const _U8State* st) {
+    const int end_pc = _nfa_cur(b);
+    for st.to_end : k { b.sparse[*k].next = end_pc; }
 }
 
 function _compile_utf8_forward(NfaBuilder* b, Utf8Sequence[]* seqs) {
     _U8State st;
+    st.depth = 1;
     int entry = _nfa_emit_jmp(b);
-    _U8Node root;
-    push(&st.uncompiled, root);
     for seqs : s { _u8_add(b, &st, s); }
     _u8_compile_from(b, &st, 0);
-    _U8Trans[] trans = st.uncompiled[0].trans;
-    b.instrs[entry].x = _u8_compile(b, &st, trans);
-    int end_pc = _nfa_cur(b);
-    for st.to_end : j { b.instrs[*j].x = end_pc; }
-    for st.to_end_ranges : k { b.sparse[*k].next = end_pc; }
+    b.instrs[entry].x = _u8_compile(b, &st, &st.open[0].trans);
+    _u8_patch_end(b, &st);
 }
 
 function _compile_utf8_reversed(NfaBuilder* b, Utf8Sequence[]* seqs) {
     _U8State st;
-    size_t n = len(*seqs);
-    for 0..n : i {
-        int split = -1;
-        if (i + 1 < n) {
-            split = _nfa_emit_split(b);
-            b.instrs[split].x = _nfa_cur(b);
+    int entry = _nfa_emit_jmp(b);
+    SparseRange[] one;
+    SparseRange[] heads;   // each sequence's last byte, and the state for the ones before it
+    for seqs : s {
+        int next = _U8_TARGET;
+        const size_t last = s.len - 1;
+        for 0..last : k {
+            clear(&one);
+            push(&one, _u8_range(s.lo[k], s.hi[k], next));
+            next = _u8_compile(b, &st, &one);
         }
-        Utf8Sequence* s = &(*seqs)[i];
-        for 0..size_t(s.len) : k {
-            size_t at_ = size_t(s.len) - 1 - k;
-            _nfa_emit_class(b, _u8_class(b, &st, s.lo[at_], s.hi[at_]));
-        }
-        if (i + 1 < n) {
-            _u8_jmp(b, &st, _U8_TARGET);
+        push(&heads, _u8_range(s.lo[last], s.hi[last], next));
+    }
+    b.instrs[entry].x = _nfa_cur(b);
+    for heads : h, i {
+        const bool more = i + 1 < len(heads);
+        const int split = more ? _nfa_emit_split(b) : -1;
+        clear(&one);
+        push(&one, *h);
+        const int pc = _u8_emit(b, &st, &one);
+        if (more) {
+            b.instrs[split].x = pc;
             b.instrs[split].y = _nfa_cur(b);
         }
     }
-    int end_pc = _nfa_cur(b);
-    for st.to_end : j { b.instrs[*j].x = end_pc; }
+    _u8_patch_end(b, &st);
 }
 
 // Emit block `bi` again at the current pc: its instructions and ranges, every target moved
@@ -2220,7 +2222,7 @@ function _compile_hir(NfaBuilder* b, Hir* h, int hir_idx) -> void {
     // here, so the build stops within one node of the limit, not after unrolling it all.
     if (b.too_large) { return; }
     if (b.max_instrs > 0 && len(b.instrs) > b.max_instrs) { b.too_large = true; return; }
-    HirNode n = h.nodes[hir_idx];
+    HirNode* n = &h.nodes[hir_idx];
 
     if (n.body.tag == HirBody::Empty) {
         return;
@@ -2266,7 +2268,7 @@ function _compile_hir(NfaBuilder* b, Hir* h, int hir_idx) -> void {
     }
 
     if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         for 0..int(len(cc.kids)) : i {
             _compile_hir(b, h, cc.kids[i]);
         }
@@ -2274,7 +2276,7 @@ function _compile_hir(NfaBuilder* b, Hir* h, int hir_idx) -> void {
     }
 
     if (n.body.tag == HirBody::Alt) {
-        HirChildren cc = n.body.Alt;
+        HirChildren* cc = &n.body.Alt;
         int n_alts = int(len(cc.kids));
         if (n_alts == 0) { return; }
         if (n_alts == 1) { _compile_hir(b, h, cc.kids[0]); return; }
@@ -2474,7 +2476,7 @@ function _compile_hir(NfaBuilder* b, Hir* h, int hir_idx) -> void {
 function _extract_leading_literal(Hir* h, int hir_idx, string* out,
                                     bool* any_case_fold) -> void {
     if (hir_idx < 0 || hir_idx >= len(h.nodes)) { return; }
-    HirNode n = h.nodes[hir_idx];
+    HirNode* n = &h.nodes[hir_idx];
 
     if (n.body.tag == HirBody::Literal) {
         HirLiteral lit = n.body.Literal;
@@ -2495,10 +2497,10 @@ function _extract_leading_literal(Hir* h, int hir_idx, string* out,
         return;
     }
     if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         for 0..int(len(cc.kids)) : i {
             int child_idx = cc.kids[i];
-            HirNode cn = h.nodes[child_idx];
+            HirNode* cn = &h.nodes[child_idx];
             if (cn.body.tag == HirBody::Literal) {
                 push_back(out, char(cn.body.Literal.byte));
             } else if (cn.body.tag == HirBody::Class) {
@@ -2562,7 +2564,7 @@ struct RequiredWalk {
 // that what stands before it can too.
 function _last_bytes(Hir* h, int idx, CharClass* out) -> bool {
     if (idx < 0 || idx >= len(h.nodes)) { _class_set_range(out, 0, 255); return true; }
-    HirBody body = h.nodes[idx].body;
+    HirBody* body = &h.nodes[idx].body;
     switch (body) {
         case HirBody::Empty(): return true;
         case HirBody::Anchor(a): return true;
@@ -2612,7 +2614,7 @@ function _required_run_flush(RequiredWalk* w) -> void {
 // The run is `folded` when it took such a class (Nfa.required_ci).
 function _extract_required_literal_helper(Hir* h, int node_idx, RequiredWalk* w) -> void {
     if (node_idx < 0 || node_idx >= len(h.nodes)) { return; }
-    HirNode n = h.nodes[node_idx];
+    HirNode* n = &h.nodes[node_idx];
 
     if (n.body.tag == HirBody::Literal) {
         const u8 b = n.body.Literal.byte;
@@ -2632,7 +2634,7 @@ function _extract_required_literal_helper(Hir* h, int node_idx, RequiredWalk* w)
     }
 
     if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         for cc.kids : kid { _extract_required_literal_helper(h, *kid, w); }
         return;
     }
@@ -2659,6 +2661,12 @@ function _required_walk(Hir* h, bool fold) -> RequiredWalk {
     _extract_required_literal_helper(h, h.root, &w);
     _required_run_flush(&w);
     return w;
+}
+
+// Whether `h` has an ASCII case-pair class ([Nn]), which a folded walk continues a run with.
+function _hir_has_case_pair(Hir* h) -> bool {
+    for h.classes : cls { if (_class_is_case_fold_letter(cls) != 0) { return true; } }
+    return false;
 }
 
 function _extract_required_literal(Hir* h, bool fold) -> RequiredRun {
@@ -2692,7 +2700,7 @@ export function _extract_inner_literal(Hir* h) -> InnerLit {
     }
     if (root < 0 || root >= int(len(h.nodes))) { return r; }
     if (h.nodes[root].body.tag != HirBody::Concat) { return r; }
-    HirChildren cc = h.nodes[root].body.Concat;
+    HirChildren* cc = &h.nodes[root].body.Concat;
     int nk = int(len(cc.kids));
 
     int best_len = 0;
@@ -2733,7 +2741,7 @@ function _hir_push(Hir* out, HirBody b) -> int {
     n.body = b;
     n.offset = 0;
     int idx = int(len(out.nodes));
-    push(&out.nodes, n);
+    push(&out.nodes, move(n));
     return idx;
 }
 
@@ -2744,7 +2752,7 @@ function _hir_push(Hir* out, HirBody b) -> int {
 // copy of src.classes).
 function _rev_node(Hir* src, int idx, Hir* out) -> int {
     if (idx < 0 || idx >= int(len(src.nodes))) { return -1; }
-    HirBody b = src.nodes[idx].body;
+    HirBody* b = &src.nodes[idx].body;
     if (b.tag == HirBody::Literal) { return _hir_push(out, HirBody::Literal(b.Literal)); }
     if (b.tag == HirBody::Class)   { return _hir_push(out, HirBody::Class(b.Class)); }
     if (b.tag == HirBody::UClass) {
@@ -2780,7 +2788,7 @@ function _rev_node(Hir* src, int idx, Hir* out) -> int {
         return _hir_push(out, HirBody::Repeat(rr));
     }
     if (b.tag == HirBody::Concat) {
-        HirChildren cc = b.Concat;
+        HirChildren* cc = &b.Concat;
         HirChildren rcc;
         int k = int(len(cc.kids)) - 1;
         while (k >= 0) {
@@ -2792,7 +2800,7 @@ function _rev_node(Hir* src, int idx, Hir* out) -> int {
         return _hir_push(out, HirBody::Concat(rcc));
     }
     if (b.tag == HirBody::Alt) {
-        HirChildren cc = b.Alt;
+        HirChildren* cc = &b.Alt;
         HirChildren rcc;
         int k = 0;
         while (k < int(len(cc.kids))) {
@@ -2855,7 +2863,7 @@ export function _build_reverse_prefix(Hir* src, int prefix_kids) -> Hir {
         root = src.nodes[root].body.Group.child;
     }
     if (root < 0 || src.nodes[root].body.tag != HirBody::Concat) { return out; }
-    HirChildren src_cc = src.nodes[root].body.Concat;
+    HirChildren* src_cc = &src.nodes[root].body.Concat;
     HirChildren rcc;
     int k = prefix_kids - 1;
     while (k >= 0) {
@@ -2952,7 +2960,7 @@ function _extract_required_chain_helper(Hir* h, int node_idx,
                                           string* current_run,
                                           string[]* chain) -> void {
     if (node_idx < 0 || node_idx >= len(h.nodes)) { return; }
-    HirNode n = h.nodes[node_idx];
+    HirNode* n = &h.nodes[node_idx];
 
     if (n.body.tag == HirBody::Literal) {
         push_back(current_run, char(n.body.Literal.byte));
@@ -2960,7 +2968,7 @@ function _extract_required_chain_helper(Hir* h, int node_idx,
     }
 
     if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         for 0..int(len(cc.kids)) : i {
             _extract_required_chain_helper(h, cc.kids[i], current_run, chain);
         }
@@ -2991,13 +2999,13 @@ function _extract_required_chain(Hir* h, string[]* out) -> void {
 // (ancestors only Concat/Group/Plus). Then return the rarest.
 function _collect_required_bytes_helper(Hir* h, int node_idx, u8[]* out) -> void {
     if (node_idx < 0 || node_idx >= len(h.nodes)) { return; }
-    HirNode n = h.nodes[node_idx];
+    HirNode* n = &h.nodes[node_idx];
     if (n.body.tag == HirBody::Literal) {
         push(out, n.body.Literal.byte);
         return;
     }
     if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         for 0..int(len(cc.kids)) : i {
             _collect_required_bytes_helper(h, cc.kids[i], out);
         }
@@ -3027,7 +3035,7 @@ function _detect_leading_start_of_line(Hir* h) -> bool {
     if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return false; }
     int idx = h.root;
     while (true) {
-        HirNode n = h.nodes[idx];
+        HirNode* n = &h.nodes[idx];
         if (n.body.tag == HirBody::Group) {
             idx = n.body.Group.child;
             if (idx < 0 || idx >= len(h.nodes)) { return false; }
@@ -3037,7 +3045,7 @@ function _detect_leading_start_of_line(Hir* h) -> bool {
             return n.body.Anchor.kind == ANCHOR_START_OF_LINE;
         }
         if (n.body.tag == HirBody::Concat) {
-            HirChildren cc = n.body.Concat;
+            HirChildren* cc = &n.body.Concat;
             if (empty(cc.kids)) { return false; }
             idx = cc.kids[0];
             if (idx < 0 || idx >= len(h.nodes)) { return false; }
@@ -3058,45 +3066,40 @@ function _detect_leading_start_of_line(Hir* h) -> bool {
 // the leading anchor child of the root Concat. Empty `out` means no
 // literal prefix -- the caller skips the memcmp gate.
 function _extract_post_anchor_literal(Hir* h, string* out) -> void {
-    if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return; }
-    int idx = h.root;
-    while (true) {
-        HirNode n = h.nodes[idx];
-        if (n.body.tag == HirBody::Group) {
-            idx = n.body.Group.child;
-            if (idx < 0 || idx >= len(h.nodes)) { return; }
+    const HirChildren* cc = _anchored_concat(h);
+    if (cc ==@ null) { return; }
+    // Walk kids[1..] collecting consecutive literals (same shape as
+    // _extract_leading_literal's Concat case).
+    for 1..len(cc.kids) : i {
+        const int kid = cc.kids[i];
+        if (kid < 0 || kid >= len(h.nodes)) { return; }
+        const HirNode* kn = &h.nodes[kid];
+        if (kn.body.tag == HirBody::Literal) {
+            push_back(out, char(kn.body.Literal.byte));
             continue;
         }
-        if (n.body.tag != HirBody::Concat) { return; }
-        HirChildren cc = n.body.Concat;
-        if (len(cc.kids) < 2) { return; }
-        // First kid must be the leading anchor (already verified by
-        // _detect_leading_start_of_line caller, but check defensively).
-        int first = cc.kids[0];
-        if (first < 0 || first >= len(h.nodes)) { return; }
-        if (h.nodes[first].body.tag != HirBody::Anchor) { return; }
-        // Walk kids[1..] collecting consecutive literals (same shape as
-        // _extract_leading_literal's Concat case).
-        for 1..len(cc.kids) : i {
-            int kid = cc.kids[i];
-            if (kid < 0 || kid >= len(h.nodes)) { return; }
-            HirNode kn = h.nodes[kid];
-            if (kn.body.tag == HirBody::Literal) {
-                push_back(out, char(kn.body.Literal.byte));
-            } else if (kn.body.tag == HirBody::Group) {
-                bool _cf_ignored = false;
-                _extract_leading_literal(h, kn.body.Group.child, out, &_cf_ignored);
-                return;
-            } else if (kn.body.tag == HirBody::Concat) {
-                bool _cf_ignored = false;
-                _extract_leading_literal(h, kid, out, &_cf_ignored);
-                return;
-            } else {
-                return;
-            }
+        bool _cf_ignored = false;
+        if (kn.body.tag == HirBody::Group) {
+            _extract_leading_literal(h, kn.body.Group.child, out, &_cf_ignored);
+        } else if (kn.body.tag == HirBody::Concat) {
+            _extract_leading_literal(h, kid, out, &_cf_ignored);
         }
         return;
     }
+}
+
+// The root Concat (through Group wrappers) of a pattern that starts with `^` under the `m`
+// flag and has more after it; null for any other pattern.
+function _anchored_concat(Hir* h) -> HirChildren* {
+    const int idx = _hir_unwrap_groups(h, h.root);
+    if (idx < 0 || idx >= len(h.nodes)) { return null; }
+    HirNode* n = &h.nodes[idx];
+    if (n.body.tag != HirBody::Concat || len(n.body.Concat.kids) < 2) { return null; }
+    const int first = n.body.Concat.kids[0];
+    if (first < 0 || first >= len(h.nodes)) { return null; }
+    const HirNode* a = &h.nodes[first];
+    if (a.body.tag != HirBody::Anchor || a.body.Anchor.kind != ANCHOR_START_OF_LINE) { return null; }
+    return &n.body.Concat;
 }
 
 // Is the ENTIRE pattern `^` + a plain literal and nothing else ?
@@ -3107,29 +3110,14 @@ function _extract_post_anchor_literal(Hir* h, string* out) -> void {
 // `\n`+literal scan hit IS a complete, verified match, so find_all can emit
 // its Captures from scan geometry and never touch the Pike VM.
 function _post_anchor_is_pure_literal(Hir* h) -> bool {
-    if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return false; }
-    int idx = h.root;
-    while (true) {
-        HirNode n = h.nodes[idx];
-        if (n.body.tag == HirBody::Group) {
-            idx = n.body.Group.child;
-            if (idx < 0 || idx >= len(h.nodes)) { return false; }
-            continue;
-        }
-        if (n.body.tag != HirBody::Concat) { return false; }
-        HirChildren cc = n.body.Concat;
-        if (len(cc.kids) < 2) { return false; }
-        int first = cc.kids[0];
-        if (first < 0 || first >= len(h.nodes)) { return false; }
-        if (h.nodes[first].body.tag != HirBody::Anchor) { return false; }
-        if (h.nodes[first].body.Anchor.kind != ANCHOR_START_OF_LINE) { return false; }
-        for 1..len(cc.kids) : i {
-            int kid = cc.kids[i];
-            if (kid < 0 || kid >= len(h.nodes)) { return false; }
-            if (h.nodes[kid].body.tag != HirBody::Literal) { return false; }
-        }
-        return true;
+    const HirChildren* cc = _anchored_concat(h);
+    if (cc ==@ null) { return false; }
+    for 1..len(cc.kids) : i {
+        const int kid = cc.kids[i];
+        if (kid < 0 || kid >= len(h.nodes)) { return false; }
+        if (h.nodes[kid].body.tag != HirBody::Literal) { return false; }
     }
+    return true;
 }
 
 // Chain-anchored fast path detector.
@@ -3142,53 +3130,22 @@ function _post_anchor_is_pure_literal(Hir* h) -> bool {
 // the leading-literal prefilter / required_literal). Patterns with
 // nested groups, alternation, or non-`.*` repeats fall through.
 //
-// "Any-byte `.*`" check : the Star's child must be a Class whose bitmap
-// is all-0xFF (= the dotall `.` ; the non-dotall variant clears bit 10
-// for '\n' and needs a per-line scan : `_is_dotstar_nonewline_node`).
-function _is_dotstar_any_node(Hir* h, int idx) -> bool {
+// A `.*` node: a Star over a Class of every byte (`newline`, the dotall `.`), or of every
+// byte but '\n' (the default `.`, whose chain is valid only within a single line).
+function _is_dotstar_node(Hir* h, int idx, bool newline) -> bool {
     if (idx < 0 || idx >= len(h.nodes)) { return false; }
-    HirNode n = h.nodes[idx];
+    const HirNode* n = &h.nodes[idx];
     if (n.body.tag != HirBody::Star) { return false; }
-    HirQuant q = n.body.Star;
-    if (q.child < 0 || size_t(q.child) >= len(h.nodes)) { return false; }
-    HirNode cn = h.nodes[q.child];
+    const int child = n.body.Star.child;
+    if (child < 0 || child >= len(h.nodes)) { return false; }
+    const HirNode* cn = &h.nodes[child];
     if (cn.body.tag != HirBody::Class) { return false; }
-    HirClassRef ref = cn.body.Class;
-    if (ref.class_idx < 0 ||
-        size_t(ref.class_idx) >= len(h.classes)) { return false; }
-    CharClass cls = h.classes[ref.class_idx];
-    int i = 0;
-    while (i < 32) {
-        if (cls.bitmap[i] != u8(0xff)) { return false; }
-        ++i;
-    }
-    return true;
-}
-
-// Non-dotall variant of `_is_dotstar_any_node` : the class is all
-// bytes EXCEPT '\n' (bit 10 cleared). Emitted by the parser for `.`
-// under the DEFAULT flag set (no `s`). When every `.*` in a chain
-// pattern matches this shape, the chain is valid but only WITHIN a
-// single line.
-function _is_dotstar_nonewline_node(Hir* h, int idx) -> bool {
-    if (idx < 0 || idx >= len(h.nodes)) { return false; }
-    HirNode n = h.nodes[idx];
-    if (n.body.tag != HirBody::Star) { return false; }
-    HirQuant q = n.body.Star;
-    if (q.child < 0 || size_t(q.child) >= len(h.nodes)) { return false; }
-    HirNode cn = h.nodes[q.child];
-    if (cn.body.tag != HirBody::Class) { return false; }
-    HirClassRef ref = cn.body.Class;
-    if (ref.class_idx < 0 ||
-        size_t(ref.class_idx) >= len(h.classes)) { return false; }
-    CharClass cls = h.classes[ref.class_idx];
-    // Byte 0x0A = '\n' lives in bitmap[1] bit 2 (0x04). Every other
-    // byte in bitmaps 0..31 must be set.
-    int i = 0;
-    while (i < 32) {
-        u8 want = (i == 1) ? u8(0xFB) : u8(0xFF);   // bit 2 cleared in byte 1
+    const int class_idx = cn.body.Class.class_idx;
+    if (class_idx < 0 || class_idx >= len(h.classes)) { return false; }
+    const CharClass* cls = &h.classes[class_idx];
+    for 0..32 : i {
+        const u8 want = i == 1 && !newline ? 0xFB : 0xFF;   // '\n' is bit 2 of byte 1
         if (cls.bitmap[i] != want) { return false; }
-        ++i;
     }
     return true;
 }
@@ -3202,17 +3159,11 @@ function _detect_dotstar_literal_chain(Hir* h, string[]* literals) -> int {
     // path doesn't synthesize per-group spans. `num_capture_groups` == 0
     // for plain unanchored patterns ; > 0 means the user wrote (...).
     if (h.num_capture_groups > 0) { return 0; }
-    if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return 0; }
-    int idx = h.root;
-    while (true) {
-        HirNode n = h.nodes[idx];
-        if (n.body.tag != HirBody::Group) { break; }
-        idx = n.body.Group.child;
-        if (idx < 0 || idx >= len(h.nodes)) { return 0; }
-    }
-    HirNode root = h.nodes[idx];
+    const int idx = _hir_unwrap_groups(h, h.root);
+    if (idx < 0 || idx >= len(h.nodes)) { return 0; }
+    HirNode* root = &h.nodes[idx];
     if (root.body.tag != HirBody::Concat) { return 0; }
-    HirChildren cc = root.body.Concat;
+    HirChildren* cc = &root.body.Concat;
     size_t nkids = len(cc.kids);
     if (nkids < 2) { return 0; }
 
@@ -3221,9 +3172,9 @@ function _detect_dotstar_literal_chain(Hir* h, string[]* literals) -> int {
     // pattern more efficiently. The first `.*` node's shape decides the
     // chain mode ; every subsequent `.*` must match that shape.
     int mode = 0;
-    if (_is_dotstar_any_node(h, cc.kids[0]))            { mode = 1; }
-    else if (_is_dotstar_nonewline_node(h, cc.kids[0])) { mode = 2; }
-    else                                                { return 0; }
+    if (_is_dotstar_node(h, cc.kids[0], true))       { mode = 1; }
+    else if (_is_dotstar_node(h, cc.kids[0], false)) { mode = 2; }
+    else                                             { return 0; }
 
     // Walk children, alternating between `.*` and literal runs. Each
     // run of consecutive Literal nodes coalesces into one string ; any
@@ -3234,9 +3185,8 @@ function _detect_dotstar_literal_chain(Hir* h, string[]* literals) -> int {
     for 0..nkids : i {
         int kid = cc.kids[i];
         if (kid < 0 || kid >= len(h.nodes)) { return 0; }
-        HirNode kn = h.nodes[kid];
-        bool is_star = (mode == 1) ? _is_dotstar_any_node(h, kid)
-                                   : _is_dotstar_nonewline_node(h, kid);
+        HirNode* kn = &h.nodes[kid];
+        bool is_star = _is_dotstar_node(h, kid, mode == 1);
         if (is_star) {
             if (!empty(current_run)) {
                 push(literals, current_run);
@@ -3287,9 +3237,9 @@ function _detect_class_anchor_class(Hir* h, u8* anchor, CharClass* cls_out) -> b
     if (h.root < 0 || size_t(h.root) >= len(h.nodes)) return false;
     int idx = _hir_unwrap_groups(h, h.root);
     if (idx < 0 || idx >= len(h.nodes)) return false;
-    HirNode root = h.nodes[idx];
+    HirNode* root = &h.nodes[idx];
     if (root.body.tag != HirBody::Concat) return false;
-    HirChildren cc = root.body.Concat;
+    HirChildren* cc = &root.body.Concat;
     if (len(cc.kids) != 3) return false;
     int i0 = _hir_unwrap_groups(h, cc.kids[0]);
     int i1 = _hir_unwrap_groups(h, cc.kids[1]);
@@ -3297,9 +3247,9 @@ function _detect_class_anchor_class(Hir* h, u8* anchor, CharClass* cls_out) -> b
     if (i0 < 0 || i0 >= len(h.nodes)) return false;
     if (i1 < 0 || i1 >= len(h.nodes)) return false;
     if (i2 < 0 || i2 >= len(h.nodes)) return false;
-    HirNode k0 = h.nodes[i0];
-    HirNode k1 = h.nodes[i1];
-    HirNode k2 = h.nodes[i2];
+    HirNode* k0 = &h.nodes[i0];
+    HirNode* k1 = &h.nodes[i1];
+    HirNode* k2 = &h.nodes[i2];
     if (k0.body.tag != HirBody::Plus) return false;
     if (k1.body.tag != HirBody::Literal) return false;
     if (k2.body.tag != HirBody::Plus) return false;
@@ -3307,8 +3257,8 @@ function _detect_class_anchor_class(Hir* h, u8* anchor, CharClass* cls_out) -> b
     HirQuant q2 = k2.body.Plus;
     if (q0.child < 0 || size_t(q0.child) >= len(h.nodes)) return false;
     if (q2.child < 0 || size_t(q2.child) >= len(h.nodes)) return false;
-    HirNode c0 = h.nodes[q0.child];
-    HirNode c2 = h.nodes[q2.child];
+    HirNode* c0 = &h.nodes[q0.child];
+    HirNode* c2 = &h.nodes[q2.child];
     if (c0.body.tag != HirBody::Class) return false;
     if (c2.body.tag != HirBody::Class) return false;
     int ci0 = c0.body.Class.class_idx;
@@ -3356,9 +3306,9 @@ function _detect_cac_direct_groups(Hir* h) -> bool {
         ridx = h.nodes[ridx].body.Group.child;
     }
     if (ridx < 0 || ridx >= len(h.nodes)) { return false; }
-    HirNode root = h.nodes[ridx];
+    HirNode* root = &h.nodes[ridx];
     if (root.body.tag != HirBody::Concat) { return false; }
-    HirChildren cc = root.body.Concat;
+    HirChildren* cc = &root.body.Concat;
     if (len(cc.kids) != 3) { return false; }
     int k0 = cc.kids[0];
     int k1 = cc.kids[1];
@@ -3366,9 +3316,9 @@ function _detect_cac_direct_groups(Hir* h) -> bool {
     if (k0 < 0 || k0 >= len(h.nodes)) { return false; }
     if (k1 < 0 || k1 >= len(h.nodes)) { return false; }
     if (k2 < 0 || k2 >= len(h.nodes)) { return false; }
-    HirNode n0 = h.nodes[k0];
-    HirNode n1 = h.nodes[k1];
-    HirNode n2 = h.nodes[k2];
+    HirNode* n0 = &h.nodes[k0];
+    HirNode* n1 = &h.nodes[k1];
+    HirNode* n2 = &h.nodes[k2];
     if (n0.body.tag != HirBody::Group) { return false; }
     if (n1.body.tag != HirBody::Literal) { return false; }
     if (n2.body.tag != HirBody::Group) { return false; }
@@ -3501,14 +3451,14 @@ function _alternation_literals(Hir* h, string[]* out) -> bool {
 // case-fold ones is not prefilter-only.
 function _hir_is_prefilter_only(Hir* h, int node_idx, bool case_fold) -> bool {
     if (node_idx < 0 || node_idx >= len(h.nodes)) { return false; }
-    HirNode n = h.nodes[node_idx];
+    HirNode* n = &h.nodes[node_idx];
     if (n.body.tag == HirBody::Literal) { return !case_fold || !_is_ascii_letter(n.body.Literal.byte); }
     if (n.body.tag == HirBody::Class) {
         HirClassRef cr = n.body.Class;
         return _class_is_case_fold_letter(&h.classes[cr.class_idx]) != 0;
     }
     if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         for 0..int(len(cc.kids)) : i {
             if (!_hir_is_prefilter_only(h, cc.kids[i], case_fold)) { return false; }
         }
@@ -3598,9 +3548,9 @@ function _is_proper_prefix(string a, string b) -> bool {
 // are NOT flagged, so the fast paths are retained where they're valid.
 function _has_lf_hazard(Hir* h) -> bool {
     for 0..int(len(h.nodes)) : ni {
-        HirNode n = h.nodes[ni];
+        HirNode* n = &h.nodes[ni];
         if (n.body.tag != HirBody::Alt) { continue; }
-        HirChildren cc = n.body.Alt;
+        HirChildren* cc = &n.body.Alt;
         int nk = int(len(cc.kids));
         string[] arms;
         bool all_lit = true;
@@ -3814,24 +3764,24 @@ function _detect_litclass(Hir* h, string[]* forms_out, u8* exit_out) -> bool {
     if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return false; }
     int idx = h.root;
     while (true) {
-        HirNode gn = h.nodes[idx];
+        HirNode* gn = &h.nodes[idx];
         if (gn.body.tag != HirBody::Group) { break; }
         idx = gn.body.Group.child;
         if (idx < 0 || size_t(idx) >= len(h.nodes)) { return false; }
     }
-    HirNode root = h.nodes[idx];
+    HirNode* root = &h.nodes[idx];
     if (root.body.tag != HirBody::Concat) { return false; }
-    HirChildren cc = root.body.Concat;
+    HirChildren* cc = &root.body.Concat;
     int nk = int(len(cc.kids));
     if (nk < 2) { return false; }
     // Trailing element : Plus over a single-exit Class.
     int last = cc.kids[nk - 1];
     if (last < 0 || size_t(last) >= len(h.nodes)) { return false; }
-    HirNode ln = h.nodes[last];
+    HirNode* ln = &h.nodes[last];
     if (ln.body.tag != HirBody::Plus) { return false; }
     int cchild = ln.body.Plus.child;
     if (cchild < 0 || size_t(cchild) >= len(h.nodes)) { return false; }
-    HirNode cn = h.nodes[cchild];
+    HirNode* cn = &h.nodes[cchild];
     if (cn.body.tag != HirBody::Class) { return false; }
     HirClassRef cref = cn.body.Class;
     if (cref.class_idx < 0 || size_t(cref.class_idx) >= len(h.classes)) { return false; }
@@ -3844,14 +3794,14 @@ function _detect_litclass(Hir* h, string[]* forms_out, u8* exit_out) -> bool {
     for 0..(nk - 1) : ki {
         int kid = cc.kids[ki];
         if (kid < 0 || size_t(kid) >= len(h.nodes)) { return false; }
-        HirNode kn = h.nodes[kid];
+        HirNode* kn = &h.nodes[kid];
         if (kn.body.tag == HirBody::Literal) {
             char ch = char(kn.body.Literal.byte);
             for forms : f { push_back(f, ch); }
         } else if (kn.body.tag == HirBody::Quest) {
             int qc = kn.body.Quest.child;
             if (qc < 0 || size_t(qc) >= len(h.nodes)) { return false; }
-            HirNode qcn = h.nodes[qc];
+            HirNode* qcn = &h.nodes[qc];
             if (qcn.body.tag != HirBody::Literal) { return false; }
             char ch = char(qcn.body.Literal.byte);
             int cur = int(len(forms));
@@ -3929,9 +3879,9 @@ export function hir_to_nfa(Hir* h) -> Nfa {
     Nfa nfa;
     nfa.too_large = b.too_large;
     if (b.too_large) { return nfa; }
-    nfa.instrs = b.instrs;
-    nfa.classes = b.classes;
-    nfa.sparse = b.sparse;
+    nfa.instrs = move(b.instrs);
+    nfa.classes = move(b.classes);
+    nfa.sparse = move(b.sparse);
     nfa.num_groups = h.num_capture_groups;
     nfa.start_pc = 0;
     nfa.utf8_empty = (h.flags & FLAG_UNICODE) != 0;
@@ -4001,10 +3951,12 @@ export function hir_to_nfa(Hir* h) -> Nfa {
     nfa.required_before = req.before;
     nfa.required_before_known = false;
     for 0..32 : i { if (req.before.bitmap[i] != 255) { nfa.required_before_known = true; } }
-    const RequiredRun req_ci = _extract_required_literal(h, true);
-    nfa.required_ci_enabled = !nfa.prefilter_enabled && req_ci.folded && len(req_ci.bytes) >= 3 &&
-                              len(req_ci.bytes) > len(req.bytes);
-    nfa.required_ci = req_ci.bytes;
+    if (!nfa.prefilter_enabled && _hir_has_case_pair(h)) {   // else no run is folded
+        const RequiredRun req_ci = _extract_required_literal(h, true);
+        nfa.required_ci_enabled = req_ci.folded && len(req_ci.bytes) >= 3 &&
+                                  len(req_ci.bytes) > len(req.bytes);
+        nfa.required_ci = req_ci.bytes;
+    }
 
     // ALL ordered required literal runs ≥ 3 bytes.
     // When the chain has ≥ 2 elements, it strictly dominates the
@@ -4014,7 +3966,7 @@ export function hir_to_nfa(Hir* h) -> Nfa {
     string[] chain;
     _extract_required_chain(h, &chain);
     nfa.required_chain_enabled = !nfa.prefilter_enabled && len(chain) >= 2;
-    nfa.required_chain = chain;
+    nfa.required_chain = move(chain);
 
     // Rare-byte anchor. Pick the rarest REQUIRED
     // single-byte literal in the pattern (must be rare enough that
@@ -4050,7 +4002,7 @@ export function hir_to_nfa(Hir* h) -> Nfa {
     int chain_mode = _detect_dotstar_literal_chain(h, &chain_lits);
     nfa.chain_fastpath_enabled = chain_mode != 0;
     nfa.chain_fastpath_line_seg = chain_mode == 2;
-    nfa.chain_fastpath_literals = chain_lits;
+    nfa.chain_fastpath_literals = move(chain_lits);
 
     // Class-anchor-class fastpath for
     // `[cls]+X[cls]+`. Only enabled when neither the leading prefilter
@@ -5050,7 +5002,7 @@ function _pnfa_walk(Hir* h, int node_idx, PnfaBuilder* b) -> PnfaSubResult {
     if (!b.ok) { return r; }
     if (node_idx < 0 || node_idx >= len(h.nodes)) { return r; }
 
-    HirNode n = h.nodes[node_idx];
+    HirNode* n = &h.nodes[node_idx];
 
     if (n.body.tag == HirBody::Empty) {
         r.nullable = true;
@@ -5081,7 +5033,7 @@ function _pnfa_walk(Hir* h, int node_idx, PnfaBuilder* b) -> PnfaSubResult {
     }
 
     if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         int nk = int(len(cc.kids));
         if (nk == 0) {
             r.nullable = true;
@@ -5115,7 +5067,7 @@ function _pnfa_walk(Hir* h, int node_idx, PnfaBuilder* b) -> PnfaSubResult {
     }
 
     if (n.body.tag == HirBody::Alt) {
-        HirChildren cc = n.body.Alt;
+        HirChildren* cc = &n.body.Alt;
         int nk = int(len(cc.kids));
         if (nk == 0) {
             r.nullable = true;
@@ -5325,15 +5277,12 @@ export function _build_pnfa(Hir* h) -> Pnfa {
     if (!b.ok) { return p; }
     if (b.next_pos == 0) { return p; } // empty -- skip
 
-    // Move builder state into the Pnfa. (Phorm Array<T> assignment
-    // copies ; the builder goes out of scope after this so the cost
-    // is one-time at re_compile.)
-    p.positions = b.positions;
-    p.follow = b.follow;
-    p.classes = b.classes;
+    p.positions = move(b.positions);
+    p.follow = move(b.follow);
+    p.classes = move(b.classes);
     p.num_positions = b.next_pos;
-    p.first = root.first;
-    p.last = root.last;
+    p.first = move(root.first);
+    p.last = move(root.last);
     p.nullable = root.nullable;
 
     // Build byte_accept[256] : for each byte b, the bitmask of
@@ -6598,23 +6547,19 @@ export function _find_all_onepass(OnePassDfa* dfa, Nfa* nfa, char* d0, size_t n0
 // distinct classes (rebar's capitals, `{10,100}`: hundreds), and testing each one's 256
 // bytes would be most of that pattern's compile. Deterministic: depends on the NFA alone.
 function _build_byte_classes(Nfa* nfa) -> ByteClasses {
-    bool<256> boundary;   // boundary[b]: a class ends after byte b
-    for 0..256 : b { boundary[b] = false; }
-    // The CLASS instructions' boundaries: bit b of word b >> 6 where a class's membership
-    // changes between bytes b and b + 1 -- its bitmap read as four words (bit b of byte
-    // b >> 3 is bit b of word b >> 6), XORed with itself shifted down a bit.
-    u64<4> edges;
+    u64<4> edges;   // the boundaries: bit b of word b >> 6 where a class ends after byte b
     for 0..4 : w { edges[w] = 0; }
     bool[] seen_class;
     resize(&seen_class, len(nfa.classes));
     for nfa.instrs : ins {
         if (ins.op == OP_CHAR) {
-            int b = ins.byte;
-            if (b > 0) { boundary[b - 1] = true; }
-            boundary[b] = true;
+            _mark_run_edges(&edges, ins.byte, ins.byte);
         } else if (ins.op == OP_CLASS) {
             if (seen_class[ins.x]) { continue; }
             seen_class[ins.x] = true;
+            // Where membership changes between bytes b and b + 1: the bitmap read as four
+            // words (bit b of byte b >> 3 is bit b of word b >> 6), XORed with itself
+            // shifted down a bit.
             u64* m = u64*(&nfa.classes[ins.x].bitmap[0]);
             for 0..4 : w {
                 u64 above = w < 3 ? m[w + 1] << 63 : u64(0);
@@ -6624,34 +6569,46 @@ function _build_byte_classes(Nfa* nfa) -> ByteClasses {
             // Each range's edges: every byte of a class then takes the same range.
             for ins.x..ins.x + ins.y : k {
                 SparseRange* r = &nfa.sparse[k];
-                if (r.lo > 0) { boundary[int(r.lo) - 1] = true; }
-                boundary[int(r.hi)] = true;
+                _mark_run_edges(&edges, r.lo, r.hi);
             }
         } else if (ins.op == OP_ANCHOR) {
             // The look-around DFA resolves an assertion from a class's representative
             // byte, so every byte of a class must leave the same DFA_CTX_*.
             for 1..256 : b {
-                if (_byte_ctx(u8(b)) != _byte_ctx(u8(b - 1))) { boundary[b - 1] = true; }
+                if (_byte_ctx(u8(b)) != _byte_ctx(u8(b - 1))) { _mark_edge(&edges, b - 1); }
             }
             // A Unicode \b \B makes the non-ASCII bytes a DFA's quit bytes (LazyDfa
             // quit_non_ascii): none may share a class with an ASCII one.
             u8 k = u8(ins.x);
             if (k == ANCHOR_WORD_BOUNDARY_UNICODE || k == ANCHOR_NON_WORD_BOUNDARY_UNICODE) {
-                boundary[0x7f] = true;
+                _mark_edge(&edges, 0x7f);
             }
         }
     }
-    for 0..256 : b {
-        if (((edges[b >> 6] >> u64(b & 63)) & 1) != 0) { boundary[b] = true; }
-    }
+    _mark_edge(&edges, 255);   // the last run's end
     ByteClasses bc;
-    int cls_id = 0;
-    for 0..256 : b {
-        bc.byte_to_class[b] = u8(cls_id);
-        if (boundary[b] && b < 255) { ++cls_id; }
+    size_t from = 0;
+    for 0..4 : w {
+        u64 left = edges[w];
+        while (left != 0) {
+            const size_t end = w * 64 + ctz(left) + 1;
+            left &= left - 1;
+            for from..end : b { bc.byte_to_class[b] = u8(bc.num_classes); }
+            ++bc.num_classes;
+            from = end;
+        }
     }
-    bc.num_classes = cls_id + 1;
     return bc;
+}
+
+function _mark_edge(u64<4>* edges, size_t b) -> void {
+    (*edges)[b >> 6] |= u64(1) << (b & 63);
+}
+
+// The edges of the byte run lo..hi: before its first byte and after its last.
+function _mark_run_edges(u64<4>* edges, size_t lo, size_t hi) -> void {
+    if (lo > 0) { _mark_edge(edges, lo - 1); }
+    _mark_edge(edges, hi);
 }
 
 // The DFA_CTX_* a byte leaves for the position after it (and is, for the one before it).
@@ -8035,6 +7992,32 @@ function _build_fingerprint(Nfa* nfa) -> bool {
     return true;
 }
 
+// Adds buckets `m` to in_set[b] for every byte b of `cls`; false when it has none.
+function _fp_mark_class(const CharClass* cls, u8* in_set, u8 m) -> bool {
+    const u64* words = u64*(&cls.bitmap[0]);
+    bool any = false;
+    for 0..4 : w {
+        u64 left = words[w];
+        while (left != 0) {
+            in_set[w * 64 + ctz(left)] |= m;
+            left &= left - 1;
+            any = true;
+        }
+    }
+    return any;
+}
+
+// Queues pc `nx` for _fp_walk's next depth, or adds buckets `m` to it where it is queued.
+function _fp_queue(int[]* next, u8[]* next_mask, int[]* queued, int nx, u8 m) -> void {
+    if (queued[nx] != 0) {
+        next_mask[queued[nx] - 1] |= m;
+        return;
+    }
+    push(next, nx);
+    push(next_mask, m);
+    queued[nx] = int(len(next));
+}
+
 // The byte sets at the first `max_depth` depths into Nfa.fp_sets / fp_depths (fewer where
 // a match can end before), and offset 0's bytes into fp_first. -1 -- no fingerprint --
 // when a match can end within 4 bytes or offset 0 admits every byte.
@@ -8103,39 +8086,40 @@ function _fp_walk(Nfa* nfa, int max_depth) -> int {
         if (depth == 0) {
             for 0..len(consumers) : i { seen[consumers[i]] = u8(1) << u8(i % 8); }
         }
-        u8<256> in_set;
-        for 0..256 : b { in_set[b] = 0; }
-        int count = 0;
+        u8* in_set = &sets[size_t(depth) * 256];
         int[] next;
         u8[] next_mask;
         int[] queued;   // per pc: its index in `next` + 1, 0 for not queued
         resize(&queued, size_t(n));
         for consumers : pc {
-            u8 m = seen[*pc];
-            for 0..256 : b {
-                int nx = _nfa_step(nfa, *pc, u8(b));   // per byte: an OP_SPARSE's targets differ
-                if (nx < 0) { continue; }
-                if (in_set[b] == 0) { ++count; }
-                in_set[b] |= m;
-                if (queued[nx] == 0) {
-                    push(&next, nx);
-                    push(&next_mask, m);
-                    queued[nx] = int(len(next));
-                } else {
-                    next_mask[queued[nx] - 1] |= m;
+            const u8 m = seen[*pc];
+            const NfaInstr* ins = &nfa.instrs[*pc];
+            if (ins.op == OP_SPARSE) {
+                for ins.x..ins.x + ins.y : k {
+                    const SparseRange* r = &nfa.sparse[k];
+                    for int(r.lo)..int(r.hi) + 1 : b { in_set[b] |= m; }
+                    _fp_queue(&next, &next_mask, &queued, r.next, m);
                 }
+                continue;
             }
+            if (ins.op == OP_CHAR) {
+                in_set[ins.byte] |= m;
+            } else if (!_fp_mark_class(&nfa.classes[ins.x], in_set, m)) {
+                continue;   // an empty class: no byte leaves it
+            }
+            _fp_queue(&next, &next_mask, &queued, *pc + 1, m);
         }
-        if (depth == 0 && count == 256) { return -1; }
         if (depth == 0) {
-            nfa.fp_first_n = count <= 3 ? count : 0;
-            int k = 0;
+            int count = 0;
             for 0..256 : b {
-                if (in_set[b] != 0 && k < 3) { nfa.fp_first[k] = u8(b); ++k; }
+                if (in_set[b] == 0) { continue; }
+                if (count < 3) { nfa.fp_first[count] = u8(b); }
+                ++count;
             }
-            while (k > 0 && k < 3) { nfa.fp_first[k] = nfa.fp_first[0]; ++k; }
+            if (count == 256) { return -1; }
+            nfa.fp_first_n = count <= 3 ? count : 0;
+            for (int k = count; k > 0 && k < 3; ++k) { nfa.fp_first[k] = nfa.fp_first[0]; }
         }
-        for 0..256 : b { sets[size_t(depth) * 256 + b] = in_set[b]; }
         depths = depth + 1;
         cur = next;
         cur_mask = next_mask;
@@ -9693,7 +9677,7 @@ export function re_compile(string pattern, string flags) -> Result<RegexError, R
         return Result<RegexError, Re>::error(parsed.error);
     }
     Re r;
-    r._hir = parsed.ok;
+    r._hir = move(parsed.ok);
     r.pattern = pattern;
     r.flags = flags;
     string[] literals;
@@ -9703,7 +9687,7 @@ export function re_compile(string pattern, string flags) -> Result<RegexError, R
         string ac_what;
         ac_what << "aho-corasick (" << len(literals) << " literals)";
         _phase(&t, ac_what);
-        return Result<RegexError, Re>::ok(r);
+        return Result<RegexError, Re>::ok(move(r));
     }
     r._nfa = hir_to_nfa(&r._hir);
     string nfa_what;
@@ -9763,7 +9747,7 @@ export function re_compile(string pattern, string flags) -> Result<RegexError, R
         }
     }
     _phase(&t, "reverse nfa + dfa");
-    return Result<RegexError, Re>::ok(r);
+    return Result<RegexError, Re>::ok(move(r));
 }
 
 export function re_compile_global(string pattern, string flags) -> Result<RegexError, ReGlobal> {
@@ -9792,7 +9776,7 @@ export function re_compile_global(string pattern, string flags) -> Result<RegexE
     r._ac_enabled = c._ac_enabled;
     r.pattern = pattern;
     r.flags = flags;
-    return Result<RegexError, ReGlobal>::ok(r);
+    return Result<RegexError, ReGlobal>::ok(move(r));
 }
 
 // ReverseInner test probe : extract the inner literal, build + compile the
@@ -12690,7 +12674,7 @@ function _hir_dump_node(string* out, Hir* h, int idx) -> void {
         append(out, "<bad-idx>");
         return;
     }
-    HirNode n = h.nodes[idx];
+    HirNode* n = &h.nodes[idx];
     if (n.body.tag == HirBody::Empty) {
         append(out, "(empty)");
     } else if (n.body.tag == HirBody::Literal) {
@@ -12709,7 +12693,7 @@ function _hir_dump_node(string* out, Hir* h, int idx) -> void {
         }
         append(out, ")");
     } else if (n.body.tag == HirBody::Concat) {
-        HirChildren cc = n.body.Concat;
+        HirChildren* cc = &n.body.Concat;
         append(out, "(concat");
         for 0..int(len(cc.kids)) : i {
             append(out, " ");
@@ -12717,7 +12701,7 @@ function _hir_dump_node(string* out, Hir* h, int idx) -> void {
         }
         append(out, ")");
     } else if (n.body.tag == HirBody::Alt) {
-        HirChildren cc = n.body.Alt;
+        HirChildren* cc = &n.body.Alt;
         append(out, "(alt");
         for 0..int(len(cc.kids)) : i {
             append(out, " ");
