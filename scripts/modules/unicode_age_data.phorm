@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; age_tables() assembles the AgeTables that unicode_age holds.
+// constant buffers; age_tables() returns the AgeTables viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const char*<58> AGE_VALUES_NAMES = [
@@ -2862,10 +2862,11 @@ const u8<47104> AGE_LOOKUP_STAGE2 = [
 
 export function age_tables() -> AgeTables {
     AgeTables t;
-    t.values = names_from(&AGE_VALUES_NAMES[0], &AGE_VALUES_START[0], 29);
-    t.ranges.pairs = AGE_RANGES_PAIRS;
-    t.ranges.starts = AGE_RANGES_STARTS;
-    t.lookup.stage1 = AGE_LOOKUP_STAGE1;
-    t.lookup.stage2 = AGE_LOOKUP_STAGE2;
+    t.values.names = span<char* const>(&AGE_VALUES_NAMES[0], 58);
+    t.values.start = span<const u32>(&AGE_VALUES_START[0], 30);
+    t.ranges.pairs = span<const u32>(&AGE_RANGES_PAIRS[0], 5060);
+    t.ranges.starts = span<const u32>(&AGE_RANGES_STARTS[0], 30);
+    t.lookup.stage1 = span<const u16>(&AGE_LOOKUP_STAGE1[0], 4352);
+    t.lookup.stage2 = span<const u8>(&AGE_LOOKUP_STAGE2[0], 47104);
     return t;
 }

@@ -10,6 +10,7 @@
 
 import std;
 import unicode_ucd;
+import ucd_tables;
 
 // Simple folding is idempotent -- a fold target folds to itself -- so a class is its
 // target plus every codepoint that folds to it.
@@ -28,23 +29,30 @@ function _orbits(SimpleCaseMap* fold) -> FoldOrbits {
         }
         push(lists[c], from);
     }
-    FoldOrbits o;
-    push(o.start, 0);
+    u32[] start = [0];
+    u32[] members;
     u64[] keyed;   // (codepoint << 32) | class, sorted into codepoint order
     for lists : l, c {
         for l : cp {
-            push(o.members, cp);
+            push(members, cp);
             u64 key = cp;
             key = (key << 32) | c;
             push(keyed, key);
         }
-        push(o.start, u32(len(o.members)));
+        push(start, u32(len(members)));
     }
     sort(keyed);
+    u32[] cps;
+    u32[] class_of;
     for keyed : key {
-        push(o.cps, u32(key >> 32));
-        push(o.class_of, u32(key & 0xFFFFFFFF));
+        push(cps, u32(key >> 32));
+        push(class_of, u32(key & 0xFFFFFFFF));
     }
+    FoldOrbits o;
+    o.cps = keep(move(cps));
+    o.class_of = keep(move(class_of));
+    o.start = keep(move(start));
+    o.members = keep(move(members));
     return o;
 }
 
@@ -55,36 +63,72 @@ function _sequence(string_view s) -> u32[] {
     return out;
 }
 
-function _add_simple(SimpleCaseMap* m, u32 from, string_view to) {
+// A SimpleCaseMap and a FullCaseMap while they grow.
+struct _SimpleRows {
+    u32[] from;
+    u32[] to;
+}
+
+struct _FullRows {
+    u32[] from;
+    u32[] start;
+    u32[] data;
+}
+
+function _add_simple(_SimpleRows* m, u32 from, string_view to) {
     if (empty(to)) { return; }
     push(m.from, from);
     push(m.to, parse_codepoint(to));
 }
 
-function _add_full(FullCaseMap* m, u32 from, u32[] to) {
+function _add_full(_FullRows* m, u32 from, u32[] to) {
     if (len(m.start) == 0) { push(m.start, 0); }
     push(m.from, from);
     for to : cp { push(m.data, cp); }
     push(m.start, u32(len(m.data)));
 }
 
+function _finish(_SimpleRows* m) -> SimpleCaseMap {
+    SimpleCaseMap t;
+    t.from = keep(move(m.from));
+    t.to = keep(move(m.to));
+    return t;
+}
+
+function _finish(_FullRows* m) -> FullCaseMap {
+    FullCaseMap t;
+    t.from = keep(move(m.from));
+    t.start = keep(move(m.start));
+    t.data = keep(move(m.data));
+    return t;
+}
+
 export function build_case() -> CaseTables {
     CaseTables t;
+    _SimpleRows upper;
+    _SimpleRows lower;
+    _SimpleRows title;
+    _SimpleRows fold;
+    _FullRows full_upper;
+    _FullRows full_lower;
+    _FullRows full_title;
+    _FullRows full_fold;
     // UnicodeData.txt columns after the codepoint: ... [11] uppercase, [12] lowercase,
     // [13] titlecase -- which, when empty, is the uppercase mapping.
     for unicode_data_rows() : row {
         if (row.lo != row.hi) { continue; }   // a First/Last block: no mappings
-        _add_simple(&t.upper, row.lo, row.fields[11]);
-        _add_simple(&t.lower, row.lo, row.fields[12]);
-        _add_simple(&t.title, row.lo, empty(row.fields[13]) ? row.fields[11] : row.fields[13]);
+        _add_simple(&upper, row.lo, row.fields[11]);
+        _add_simple(&lower, row.lo, row.fields[12]);
+        _add_simple(&title, row.lo, empty(row.fields[13]) ? row.fields[11] : row.fields[13]);
     }
     // CaseFolding.txt: code; status; mapping. C is both simple and full, S simple only,
     // F full only, T Turkic (not here). The file is in codepoint order.
     for ucd_rows("CaseFolding.txt") : row {
         string_view status = row.fields[0];
-        if (status == "C" || status == "S") { _add_simple(&t.fold, row.lo, row.fields[1]); }
-        if (status == "F") { _add_full(&t.full_fold, row.lo, _sequence(row.fields[1])); }
+        if (status == "C" || status == "S") { _add_simple(&fold, row.lo, row.fields[1]); }
+        if (status == "F") { _add_full(&full_fold, row.lo, _sequence(row.fields[1])); }
     }
+    t.fold = _finish(&fold);
     t.orbits = _orbits(&t.fold);
     // SpecialCasing.txt: code; lower; title; upper; (conditions;) -- unconditional when
     // the fourth column is empty. Not in codepoint order, so sorted first.
@@ -101,9 +145,16 @@ export function build_case() -> CaseTables {
     sort(order);
     for order : key {
         UcdRow* row = &special[size_t(key & 0xFFFFFFFF)];
-        _add_full(&t.full_lower, row.lo, _sequence(row.fields[0]));
-        _add_full(&t.full_title, row.lo, _sequence(row.fields[1]));
-        _add_full(&t.full_upper, row.lo, _sequence(row.fields[2]));
+        _add_full(&full_lower, row.lo, _sequence(row.fields[0]));
+        _add_full(&full_title, row.lo, _sequence(row.fields[1]));
+        _add_full(&full_upper, row.lo, _sequence(row.fields[2]));
     }
+    t.upper = _finish(&upper);
+    t.lower = _finish(&lower);
+    t.title = _finish(&title);
+    t.full_upper = _finish(&full_upper);
+    t.full_lower = _finish(&full_lower);
+    t.full_title = _finish(&full_title);
+    t.full_fold = _finish(&full_fold);
     return t;
 }

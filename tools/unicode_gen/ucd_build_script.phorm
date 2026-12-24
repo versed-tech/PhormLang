@@ -3,6 +3,7 @@
 
 import std;
 import unicode_ucd;
+import ucd_tables;
 
 export function build_script() -> ScriptTables {
     ScriptTables t;

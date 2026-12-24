@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; derived_sets() assembles the DerivedSets that unicode_derived holds.
+// constant buffers; derived_sets() returns the DerivedSets viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 import unicode_core;
 
@@ -312,10 +312,10 @@ export function lb_values() -> LbValues {
 
 export function derived_sets() -> DerivedSets {
     DerivedSets t;
-    t.word.ranges = DERIVED_WORD;
-    t.space.ranges = DERIVED_SPACE;
-    t.cased.ranges = DERIVED_CASED;
-    t.case_ignorable.ranges = DERIVED_CASE_IGNORABLE;
-    t.emoji.ranges = DERIVED_EMOJI;
+    t.word = span<const u32>(&DERIVED_WORD[0], 1604);
+    t.space = span<const u32>(&DERIVED_SPACE[0], 20);
+    t.cased = span<const u32>(&DERIVED_CASED[0], 316);
+    t.case_ignorable = span<const u32>(&DERIVED_CASE_IGNORABLE[0], 928);
+    t.emoji = span<const u32>(&DERIVED_EMOJI[0], 302);
     return t;
 }

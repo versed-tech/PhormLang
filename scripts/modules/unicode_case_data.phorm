@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; case_tables() assembles the CaseTables that unicode_case holds.
+// constant buffers; case_tables() returns the CaseTables viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const u32<1488> CASE_LOWER_FROM = [
@@ -1277,29 +1277,29 @@ const u32<2994> CASE_ORBITS_MEMBERS = [
 
 export function case_tables() -> CaseTables {
     CaseTables t;
-    t.lower.from = CASE_LOWER_FROM;
-    t.lower.to = CASE_LOWER_TO;
-    t.upper.from = CASE_UPPER_FROM;
-    t.upper.to = CASE_UPPER_TO;
-    t.title.from = CASE_TITLE_FROM;
-    t.title.to = CASE_TITLE_TO;
-    t.fold.from = CASE_FOLD_FROM;
-    t.fold.to = CASE_FOLD_TO;
-    t.full_lower.from = CASE_FULL_LOWER_FROM;
-    t.full_lower.start = CASE_FULL_LOWER_START;
-    t.full_lower.data = CASE_FULL_LOWER_DATA;
-    t.full_upper.from = CASE_FULL_UPPER_FROM;
-    t.full_upper.start = CASE_FULL_UPPER_START;
-    t.full_upper.data = CASE_FULL_UPPER_DATA;
-    t.full_title.from = CASE_FULL_TITLE_FROM;
-    t.full_title.start = CASE_FULL_TITLE_START;
-    t.full_title.data = CASE_FULL_TITLE_DATA;
-    t.full_fold.from = CASE_FULL_FOLD_FROM;
-    t.full_fold.start = CASE_FULL_FOLD_START;
-    t.full_fold.data = CASE_FULL_FOLD_DATA;
-    t.orbits.cps = CASE_ORBITS_CPS;
-    t.orbits.class_of = CASE_ORBITS_CLASS_OF;
-    t.orbits.start = CASE_ORBITS_START;
-    t.orbits.members = CASE_ORBITS_MEMBERS;
+    t.lower.from = span<const u32>(&CASE_LOWER_FROM[0], 1488);
+    t.lower.to = span<const u32>(&CASE_LOWER_TO[0], 1488);
+    t.upper.from = span<const u32>(&CASE_UPPER_FROM[0], 1505);
+    t.upper.to = span<const u32>(&CASE_UPPER_TO[0], 1505);
+    t.title.from = span<const u32>(&CASE_TITLE_FROM[0], 1509);
+    t.title.to = span<const u32>(&CASE_TITLE_TO[0], 1509);
+    t.fold.from = span<const u32>(&CASE_FOLD_FROM[0], 1512);
+    t.fold.to = span<const u32>(&CASE_FOLD_TO[0], 1512);
+    t.full_lower.from = span<const u32>(&CASE_FULL_LOWER_FROM[0], 103);
+    t.full_lower.start = span<const u32>(&CASE_FULL_LOWER_START[0], 104);
+    t.full_lower.data = span<const u32>(&CASE_FULL_LOWER_DATA[0], 104);
+    t.full_upper.from = span<const u32>(&CASE_FULL_UPPER_FROM[0], 103);
+    t.full_upper.start = span<const u32>(&CASE_FULL_UPPER_START[0], 104);
+    t.full_upper.data = span<const u32>(&CASE_FULL_UPPER_DATA[0], 221);
+    t.full_title.from = span<const u32>(&CASE_FULL_TITLE_FROM[0], 103);
+    t.full_title.start = span<const u32>(&CASE_FULL_TITLE_START[0], 104);
+    t.full_title.data = span<const u32>(&CASE_FULL_TITLE_DATA[0], 167);
+    t.full_fold.from = span<const u32>(&CASE_FULL_FOLD_FROM[0], 104);
+    t.full_fold.start = span<const u32>(&CASE_FULL_FOLD_START[0], 105);
+    t.full_fold.data = span<const u32>(&CASE_FULL_FOLD_DATA[0], 224);
+    t.orbits.cps = span<const u32>(&CASE_ORBITS_CPS[0], 2994);
+    t.orbits.class_of = span<const u32>(&CASE_ORBITS_CLASS_OF[0], 2994);
+    t.orbits.start = span<const u32>(&CASE_ORBITS_START[0], 1483);
+    t.orbits.members = span<const u32>(&CASE_ORBITS_MEMBERS[0], 2994);
     return t;
 }

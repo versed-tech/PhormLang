@@ -10,6 +10,7 @@
 // derived value and a query of it cannot disagree. Imports no table module.
 
 import std;
+import span;
 import unicode_utf8;
 import unicode_ucd;
 
@@ -42,16 +43,26 @@ export function codepoint_count(const CodepointSet s) -> u64 {
     return n;
 }
 
-export function contains(const CodepointSet s, u32 cp) -> bool {
+// Whether `cp` is in one of `ranges`, laid out as a CodepointSet's.
+export function in_ranges(const span<const u32> ranges, u32 cp) -> bool {
     size_t lo = 0;
-    size_t hi = range_count(s);
+    size_t hi = len(ranges) / 2;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
-        if (cp < s.ranges[2 * mid]) { hi = mid; }
-        else if (cp > s.ranges[2 * mid + 1]) { lo = mid + 1; }
+        if (cp < ranges[2 * mid]) { hi = mid; }
+        else if (cp > ranges[2 * mid + 1]) { lo = mid + 1; }
         else { return true; }
     }
     return false;
+}
+
+export function contains(const CodepointSet s, u32 cp) -> bool { return in_ranges(s.ranges, cp); }
+
+// A set of its own holding `ranges`, laid out as a CodepointSet's.
+export function set_of_ranges(const span<const u32> ranges) -> CodepointSet {
+    CodepointSet s;
+    for ranges : r { push(s.ranges, r); }
+    return s;
 }
 
 // Append [lo, hi] to a set being built in ascending order, merging with the last
@@ -152,12 +163,13 @@ export function loose_name_key(string_view name) -> string {
     return k;
 }
 
-// Index of the name list in `values` (each a value's names) that loosely matches
-// `name`, or none.
-export function match_value(const string[][]* values, string_view name) -> size_t? {
+// The row of `values` (each a value's names) that loosely matches `name`, or none.
+export function match_value(const NameTable* values, string_view name) -> size_t? {
     string key = loose_name_key(name);
-    for values : names, v {
-        for names : n { if (loose_name_key(n) == key) { return Optional<size_t>::value(v); } }
+    for 0..len(values) : v {
+        for 0..name_count(values, v) : k {
+            if (loose_name_key(name_at(values, v, k)) == key) { return Optional<size_t>::value(v); }
+        }
     }
     return Optional<size_t>::none();
 }
@@ -204,8 +216,10 @@ export function consider(NearestName* n, string_view candidate) {
     }
 }
 
-export function consider_all(NearestName* n, const string[][]* values) {
-    for values : names { for names : c { consider(n, c); } }
+export function consider_all(NearestName* n, const NameTable* values) {
+    for 0..len(values) : v {
+        for 0..name_count(values, v) : k { consider(n, name_at(values, v, k)); }
+    }
 }
 
 // The error every lookup reports: "unknown <what> '<name>'", and the nearest name when
@@ -219,7 +233,7 @@ export function unknown_name(string_view what, string_view name, NearestName* n)
 }
 
 // match_value, or the lookup error naming the nearest value.
-export function value_of(const string[][]* values, string_view what, string_view name) -> Result<string, size_t> {
+export function value_of(const NameTable* values, string_view what, string_view name) -> Result<string, size_t> {
     size_t? v = match_value(values, name);
     if (v.tag == Optional<size_t>::none) {
         NearestName n = name;
@@ -255,18 +269,18 @@ export function gc_set_in(const GcTables* gc, string_view name) -> Result<string
     if (v.tag == Optional<size_t>::value) {
         return Result<string, CodepointSet>::ok(value_set(&gc.ranges, v.value));
     }
-    string key = loose_name_key(name);
-    for gc.groups : g {
-        bool named = false;
-        for g.names : n { if (loose_name_key(n) == key) { named = true; } }
-        if (!named) { continue; }
+    size_t? g = match_value(&gc.groups.names, name);
+    if (g.tag == Optional<size_t>::value) {
+        const NameTable* members = &gc.groups.members;
         CodepointSet s;
-        for g.members : m { s = s | value_set(&gc.ranges, gc_value_in(gc, m)!); }
+        for 0..name_count(members, g.value) : k {
+            s = s | value_set(&gc.ranges, gc_value_in(gc, name_at(members, g.value, k))!);
+        }
         return Result<string, CodepointSet>::ok(s);
     }
     NearestName n = name;
     consider_all(&n, &gc.values);
-    for gc.groups : g { for g.names : gn { consider(&n, gn); } }
+    consider_all(&n, &gc.groups.names);
     return Result<string, CodepointSet>::error(unknown_name("General_Category value or grouping", name, &n));
 }
 
@@ -280,10 +294,11 @@ export function binary_set_in(const BinaryTables* props, string_view name) -> Re
 // The derived sets: what tools/unicode_gen computes and unicode_derived_data holds
 // ----------------------------------------------------------------------------
 
+// Each set's ranges, laid out as a CodepointSet's (in_ranges, set_of_ranges).
 export struct DerivedSets {
-    CodepointSet word;             // \w per UTS #18 Annex C
-    CodepointSet space;            // \s: White_Space
-    CodepointSet cased;            // Cased (final sigma, D135)
-    CodepointSet case_ignorable;   // Case_Ignorable (final sigma, D136)
-    CodepointSet emoji;            // Emoji (titlecase's emoji presentation check)
+    span<const u32> word;             // \w per UTS #18 Annex C
+    span<const u32> space;            // \s: White_Space
+    span<const u32> cased;            // Cased (final sigma, D135)
+    span<const u32> case_ignorable;   // Case_Ignorable (final sigma, D136)
+    span<const u32> emoji;            // Emoji (titlecase's emoji presentation check)
 }
