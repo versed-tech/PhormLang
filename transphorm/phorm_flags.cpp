@@ -102,6 +102,16 @@ Flag kInlineZeroVec128Max{"inline-zero-vec128-max", FlagTier::Internal, CacheImp
 Flag kInlineZeroYmmMax   {"inline-zero-ymm-max",    FlagTier::Internal, CacheImpact::ModuleOutput,
                           1024, "opt-in: > vec128-max enables the straight-line VEX.256 zero band up to here"};
 
+uint8_t zeroTierScratchBytes(ZeroTier tier, bool& isXmm) {
+    switch (tier) {
+        case ZeroTier::Scalar:  isXmm = false; return 8;    // 8-byte chunk temp
+        case ZeroTier::Vec128:  isXmm = true;  return 16;
+        case ZeroTier::Ymm:     isXmm = true;  return 32;
+        case ZeroTier::Memzero: isXmm = false; return 0;    // no scratch: a call later
+    }
+    throw std::runtime_error("zeroTierScratchBytes: unknown zero tier");
+}
+
 // Classify an N-byte zero-fill into its lowering tier. Single source of truth
 // for emitInlineZero (scratch reg class in rd) and lower_mem_zero (expansion).
 // The `< 16` / `< 32` floors keep a vector tier from being chosen below its chunk

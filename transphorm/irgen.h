@@ -2482,6 +2482,10 @@ public:
     // fields are read out of the register (fieldOfRegisterValue); naming it as storage
     // would spill it first.
     VReg registerValueRoot(const Node& object, size_t& offset);
+    // Tell drop elaboration the value at `addr`, `source` (or what a `move()` of it names),
+    // was moved into a receiver that owns it now, and return the register to pass on. A part
+    // of a variable gets no mark: its owner still drops, and the receiver leaves it empty.
+    VReg markMovedFrom(const Node& source, VReg addr);
     // Address of the OBJECT an lvalue denotes. For a `T&&` the value already IS the
     // referent's address; genLValueAddr would give the reference's own slot, and a
     // move would then empty the slot instead of the object.

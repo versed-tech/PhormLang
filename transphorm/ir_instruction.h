@@ -1135,6 +1135,9 @@ namespace Instr {
     // A compile-time-sized byte copy, `bytes` from [src] to [dst], lowered inline by tier.
     // `scratch` is the tier's temp (copyTierScratchBytes; NO_REG for none), GPR or XMM.
     Instruction mem_copy(VReg scratch, VReg dst, VReg src, size_t bytes);
+    // A compile-time-sized zero fill of `bytes` at [dst]; `scratch` as mem_copy's
+    // (zeroTierScratchBytes).
+    Instruction mem_zero(VReg scratch, VReg dst, size_t bytes);
     Instruction nop();
 
 

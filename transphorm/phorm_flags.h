@@ -617,4 +617,7 @@ uint8_t copyTierScratchBytes(CopyTier tier, bool& isXmm);
 // phorm_flags.cpp.
 enum class ZeroTier { Scalar, Vec128, Ymm, Memzero };
 ZeroTier classifyZeroTier(size_t bytes);
+// The scratch register a tier's MEM_ZERO carries in rd, as copyTierScratchBytes: 0 = none,
+// the Memzero tier, which becomes a call after the optimizations (largeCopiesToCalls).
+uint8_t zeroTierScratchBytes(ZeroTier tier, bool& isXmm);
 extern Flag kInlineZeroScalarMax, kInlineZeroVec128Max, kInlineZeroYmmMax;

@@ -2863,11 +2863,9 @@ VReg IRGen::genMoveExpr(const Node& expr, int32_t& owned) {
         emitInlineZero(destAddr, srcValueType->size);
         emitCtorToAddr(destAddr, moveCtor, {srcAddr},
                        {moveCtor->signature[1]}, srcValueType);
-        // Still emitted: drop elaboration reads it to retire the
-        // source's own drop, which the ctor has just made a no-op.
-        VReg movedMark = allocGprLike(srcAddr);
-        emit(Instr::move_ownership(movedMark, srcAddr));
-        freeGpr(movedMark);
+        // Drop elaboration reads it to retire the source's own drop, which the
+        // ctor has just made a no-op.
+        markMovedFrom(*moveData.value, srcAddr);
         freeGpr(srcAddr);
         // Our slot is the moved value's owner.
         owned = slot;
@@ -4189,6 +4187,18 @@ VReg IRGen::genBinaryNode(const Node& expr, VReg preLhs, bool hasPreLhs) {
 // =========================================================================
 // genBinary helper: User-defined operator call emission
 // =========================================================================
+
+VReg IRGen::markMovedFrom(const Node& source, VReg addr) {
+    const Node& place = source.kind == NodeKind::MOVE_EXPR && source.moveExpr.value
+                            ? *source.moveExpr.value : source;
+    // A field, an element or a pointee: what it is part of still owns the rest. Drop
+    // elaboration knows a variable by its address, which its first field shares, so a mark
+    // here would retire the whole variable's drop and leak the other fields.
+    if (place.isLValue() && place.kind != NodeKind::IDENTIFIER) return addr;
+    VReg moved = allocGprLike(addr);
+    emit(Instr::move_ownership(moved, addr));
+    return moved;
+}
 
 VReg IRGen::genReferentAddr(const Node& lvalue) {
     auto type = getExprType(lvalue);
@@ -7373,9 +7383,7 @@ VReg IRGen::genConsumedArgumentAddress(const Node& arg, TypeInfo::ConstPointer t
     int32_t argOwnedSlot = INT32_MIN;
     VReg srcReg = genArgumentAddressOwned(arg, type, argOwnedSlot);
 
-    VReg movedReg = allocGprLike(srcReg);
-    emit(Instr::move_ownership(movedReg, srcReg));
-    freeGpr(movedReg);
+    markMovedFrom(arg, srcReg);
     if (identStackOff != INT32_MIN) emit(Instr::consume_slot(identStackOff));
     if (argOwnedSlot != INT32_MIN && argOwnedSlot != identStackOff) {
         emit(Instr::consume_slot(argOwnedSlot));
@@ -7529,12 +7537,7 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
                 // the object. (Reachable because `move()` of a `T&&` collapses to
                 // `T&&` in registerRvalueRef.)
                 VReg addr = genReferentAddr(*arg.moveExpr.value);
-                if (paramType && paramType->isRvalueRef()) {
-                    VReg moved = allocGprLike(addr);
-                    emit(Instr::move_ownership(moved, addr));
-                    freeGpr(addr);
-                    return moved;
-                }
+                if (paramType && paramType->isRvalueRef()) return markMovedFrom(*arg.moveExpr.value, addr);
                 // Borrowed parameter: caller retains ownership and its drop.
                 return addr;
             }
@@ -8809,9 +8812,7 @@ bool IRGen::tryMoveConstructEnumPayload(const Node& payload, TypeInfo::ConstPoin
             // signature is [T, T&&], so user-arg type is sig[1].
             emitCtorToAddr(destAddr, moveCtor, {srcAddr},
                             {moveCtor->signature[1]}, payloadType);
-            VReg moveReg = allocGprLike(srcAddr);
-            emit(Instr::move_ownership(moveReg, srcAddr));
-            freeGpr(moveReg);
+            markMovedFrom(*moveSource, srcAddr);
             freeGpr(srcAddr);
             freeGpr(destAddr);
             return true;
