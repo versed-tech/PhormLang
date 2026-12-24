@@ -1,0 +1,73 @@
+// Modified Gram-Schmidt with a second pass, in input order.
+// A is m x n. On entry rank is the number of leading orthonormal columns
+// to keep (zero for a new basis). Put new candidates immediately after them.
+// On return the first rank columns hold Q. Remaining columns are scratch.
+// A candidate is accepted when its residual norm exceeds rtol times its
+// original norm and there is room in R^m. Use a positive tolerance for
+// numerical dependence. This is an ordered basis, not a pivoted rank test.
+//
+// Optional nonoverlapping R is min(m,n) x n, in the same layout. Its first
+// rank rows give the coefficients in Q of all input columns, including
+// rejected ones. The preserved prefix has identity coefficients. For a
+// streaming basis use a null R and feed back rank after each call.
+// Inputs and their norms must be finite and representable in the precision.
+import blas;
+import math;
+import result;
+
+function<T> mgs(Layout layout, i64 m, i64 n, T* a, i64 lda, T* r, i64 ldr,
+                double rtol, i64* rank) -> BlasResult {
+    if (m < 0) { return bad_argument(2, "negative row count"); }
+    if (n < 0) { return bad_argument(3, "negative column count"); }
+    const i64 limit = m < n ? m : n;
+    if (limit > 0 && a ==@ null) { return bad_argument(4, "missing columns"); }
+    const i64 need = layout == Layout::RowMajor ? n : m;
+    if (lda < 1 || lda < need) { return bad_argument(5, "short leading dimension for A"); }
+    if (r !=@ null && (ldr < 1 || ldr < (layout == Layout::RowMajor ? n : limit))) {
+        return bad_argument(7, "short leading dimension for R");
+    }
+    if (!(rtol >= 0 && rtol < 1)) { return bad_argument(8, "relative tolerance outside [0,1)"); }
+    if (rank ==@ null || *rank < 0 || *rank > limit) { return bad_argument(9, "invalid initial rank"); }
+    if (limit == 0) { return BlasResult::ok(0); }
+    const i64 inc = row_step(layout, lda), stride = col_step(layout, lda);
+    const i64 ri = row_step(layout, ldr), rj = col_step(layout, ldr);
+    i64 kept = *rank;
+    if (r !=@ null) {
+        for 0..n : j {
+            for 0..limit : k { r[k*ri+j*rj] = k == j && j < kept ? T(1) : T(0); }
+        }
+    }
+    for kept..n : j {
+        T* x = a +@ (j*stride);
+        const T original = vnrm2(m, x, inc);
+        if (!isfinite(double(original))) { return bad_argument(4, "nonfinite column norm"); }
+        if (original == T(0)) { continue; }
+        for 0..2 : pass {
+            for 0..kept : k {
+                const T* q = a +@ (k*stride);
+                const T c = vdot(m, q, inc, x, inc);
+                if (r !=@ null) { r[k*ri+j*rj] += c; }
+                vaxpy(m, -c, q, inc, x, inc);
+            }
+        }
+        const T residual = vnrm2(m, x, inc);
+        if (!isfinite(double(residual))) { return bad_argument(4, "nonfinite residual norm"); }
+        if (kept == limit || double(residual) <= rtol*double(original)) { continue; }
+        if (r !=@ null) { r[kept*ri+j*rj] = residual; }
+        // Divide directly so even a tiny nonzero norm needs no reciprocal.
+        for 0..m : i { a[kept*stride+i*inc] = x[i*inc]/residual; }
+        ++kept;
+    }
+    *rank = kept;
+    return BlasResult::ok(0);
+}
+
+export function dmgs(Layout layout, i64 m, i64 n, double* a, i64 lda, double* r, i64 ldr,
+                     double rtol, i64* rank) -> BlasResult {
+    return mgs<double>(layout, m, n, a, lda, r, ldr, rtol, rank);
+}
+
+export function smgs(Layout layout, i64 m, i64 n, float* a, i64 lda, float* r, i64 ldr,
+                     double rtol, i64* rank) -> BlasResult {
+    return mgs<float>(layout, m, n, a, lda, r, ldr, rtol, rank);
+}

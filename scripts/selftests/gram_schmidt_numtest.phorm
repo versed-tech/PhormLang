@@ -1,0 +1,81 @@
+// selftest-configs: jit-O0 jit-O2
+import blas;
+import blas_testkit;
+import gram_schmidt;
+import math;
+import result;
+import testkit;
+
+function factor(Layout layout, i64 m, i64 n, double* a, double* r, i64* rank) -> BlasResult {
+    return dmgs(layout, m, n, a, 8, r, 8, 1e-12, rank);
+}
+function factor(Layout layout, i64 m, i64 n, float* a, float* r, i64* rank) -> BlasResult {
+    return smgs(layout, m, n, a, 8, r, 8, 1e-5, rank);
+}
+
+function<T> check_basis(Layout layout, double eps) -> int {
+    int fails = 0;
+    const i64 di = row_step(layout, 8), dj = col_step(layout, 8);
+    T<48> a, original, r;
+    // Zero, independent, duplicate, near parallel, independent, then
+    // one more column after the basis fills the whole space.
+    for 0..i64(3) : i {
+        a[i*di+dj] = T(i+1);
+        a[i*di+2*dj] = T(2*(i+1));
+        a[i*di+3*dj] = T(i+1);
+        a[i*di+4*dj] = T(i == 0 ? 1 : 0);
+        a[i*di+5*dj] = T(4-i);
+    }
+    a[di+3*dj] += T(0.001);
+    for 0..48 : j { original[j] = a[j]; }
+    i64 rank = 0;
+    const BlasResult status = factor(layout, 3, 6, &a[0], &r[0], &rank);
+    fails += ok("three independent directions", status.tag == BlasResult::ok && rank == 3);
+    if (rank != 3) { return fails; }
+    for 0..rank : j {
+        for 0..rank : k {
+            double dot = 0;
+            for 0..i64(3) : i { dot += double(a[di*i+dj*j])*double(a[di*i+dj*k]); }
+            fails += ok("orthogonal unit columns", fabs(dot-(j == k ? 1.0 : 0.0)) < eps);
+        }
+    }
+    for 0..i64(6) : j {
+        for 0..i64(3) : i {
+            double value = 0;
+            for 0..rank : k { value += double(a[di*i+dj*k])*double(r[di*k+dj*j]); }
+            fails += ok("Q R reconstructs original column", fabs(value-double(original[di*i+dj*j])) < 10*eps);
+        }
+    }
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    for 0..2 : i {
+        const Layout layout = i == 0 ? Layout::ColMajor : Layout::RowMajor;
+        fails += check_basis<double>(layout, 1e-12);
+        fails += check_basis<float>(layout, 1e-6);
+    }
+    const Layout col = Layout::ColMajor;
+    double<9> a;
+    i64 rank = 0;
+    a[0] = 1e200;
+    fails += ok("large norm", dmgs(col, 3, 1, &a[0], 3, null, 0, 1e-10, &rank).tag == BlasResult::ok && rank == 1 && a[0] == 1);
+    a[3] = 1;
+    a[4] = 1e-11;
+    fails += ok("reject near dependence", dmgs(col, 3, 2, &a[0], 3, null, 0, 1e-10, &rank).tag == BlasResult::ok && rank == 1);
+    a[3] = 1;
+    a[4] = 1e-11;
+    fails += ok("retain with tighter tolerance", dmgs(col, 3, 2, &a[0], 3, null, 0, 1e-13, &rank).tag == BlasResult::ok && rank == 2 && a[4] == 1);
+    a[8] = 1e-200;
+    fails += ok("small norm", dmgs(col, 3, 3, &a[0], 3, null, 0, 1e-10, &rank).tag == BlasResult::ok && rank == 3 && a[8] == 1);
+    fails += ok("bad rank", position_of(dmgs(col, 3, 2, &a[0], 3, null, 0, 0, &rank)) == 9);
+    rank = 0;
+    fails += ok("empty", dmgs(col, 0, 3, null, 1, null, 0, 0, &rank).tag == BlasResult::ok && rank == 0);
+    fails += ok("bad tolerance", position_of(dmgs(col, 3, 1, &a[0], 3, null, 0, -1, &rank)) == 8);
+    fails += ok("short A", position_of(dmgs(col, 3, 1, &a[0], 2, null, 0, 0, &rank)) == 5);
+    fails += ok("short R", position_of(dmgs(col, 3, 2, &a[0], 3, &a[6], 1, 0, &rank)) == 7);
+    expect_checks(121);
+    if (fails == 0) { print("[OK] gram_schmidt"); }
+    return fails;
+}
