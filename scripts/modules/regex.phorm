@@ -101,7 +101,7 @@ export struct CharClass {
 // `bit_test(bmp, idx)` — true iff bit `idx` of the bit string based at `bmp`
 // is set: bit idx&7 of byte idx>>3. (regex_native does it with one BT, which
 // does that addressing internally.)
-export function bit_test(u8* bmp, u32 idx) -> bool {
+export function bit_test(const u8* bmp, u32 idx) -> bool {
     return ((bmp[idx >> 3] >> (idx & 7)) & 1) != 0;
 }
 
@@ -110,7 +110,7 @@ export function bit_test(u8* bmp, u32 idx) -> bool {
 // than the folded byte-load+shift+AND across all class densities (measured
 // interleaved, one process, logs_1m), because BT does the byte+bit addressing
 // in one instruction with no separate index math to fold.
-export function _class_test(CharClass* cls, u8 b) -> bool {
+export function _class_test(const CharClass* cls, u8 b) -> bool {
     return bit_test(&cls.bitmap[0], b);
 }
 
@@ -129,6 +129,11 @@ export function _class_set_range(CharClass* cls, u8 lo, u8 hi) -> void {
         _class_set(cls, u8(b));
         ++b;
     }
+}
+
+// `_class_add(cls, more)` — every byte of `more` too.
+function _class_add(CharClass* cls, const CharClass* more) -> void {
+    for 0..32 : i { cls.bitmap[i] |= more.bitmap[i]; }
 }
 
 // `_class_invert(cls)` — flip every bit (the `[^...]` operation).
@@ -1766,6 +1771,11 @@ export struct Nfa {
     // inner literal -- e.g. `.*foo.*bar`).
     bool required_literal_enabled;
     string required_literal;
+    // The bytes that can stand right before required_literal in a match, when not all of them:
+    // `[a-z]+/users/` never matches at the `/users/` of `/v1/users/`. Checked at each place
+    // the literal is found, it rejects texts and lines that hold the literal alone.
+    bool required_before_known;
+    CharClass required_before;
     // The same, with ASCII case-pair classes in the run (lowercase), where that run is
     // longer: ruff-noqa's `# [Nn][Oo][Qq][Aa]` is `# noqa` folded, where the exact run is
     // `# ` and only the rare byte `#` rejected (a comment line passed it). Reject only:
@@ -2531,71 +2541,117 @@ function _extract_leading_literal(Hir* h, int hir_idx, string* out,
 // Caveat : Plus(R) ALSO requires R to appear at least once, but we
 // can't bank on a specific byte sequence -- only that R matches.
 // Simple impl skips into Plus (treats it like Star).
-//
+
+// One run of literal bytes, and the bytes that can stand right before it in a match.
+struct RequiredRun {
+    string bytes;
+    bool folded;        // it took a case-pair class
+    CharClass before;   // every byte where a match may start with the run
+}
+
+struct RequiredWalk {
+    bool fold;
+    RequiredRun run;
+    RequiredRun best;
+    CharClass last;     // the bytes that can stand right before the node walked next
+}
+
+// Adds the bytes a match of node `idx` can end with to `out`; true when it can match nothing, so
+// that what stands before it can too.
+function _last_bytes(Hir* h, int idx, CharClass* out) -> bool {
+    if (idx < 0 || idx >= len(h.nodes)) { _class_set_range(out, 0, 255); return true; }
+    HirBody body = h.nodes[idx].body;
+    switch (body) {
+        case HirBody::Empty(): return true;
+        case HirBody::Anchor(a): return true;
+        case HirBody::Literal(l): _class_set(out, l.byte); return false;
+        case HirBody::Class(c): _class_add(out, &h.classes[c.class_idx]); return false;
+        case HirBody::UClass(u):
+            for 0..128 : b { if (contains(h.uclasses[u.uclass_idx], u32(b))) { _class_set(out, u8(b)); } }
+            _class_set_range(out, 128, 255);
+            return false;
+        case HirBody::Concat(all):
+            for (int i = int(len(all.kids)) - 1; i >= 0; --i) {
+                if (!_last_bytes(h, all.kids[i], out)) { return false; }
+            }
+            return true;
+        case HirBody::Alt(arms): {
+            bool nothing = false;
+            for arms.kids : arm { if (_last_bytes(h, *arm, out)) { nothing = true; } }
+            return nothing;
+        }
+        case HirBody::Star(q): _last_bytes(h, q.child, out); return true;
+        case HirBody::Quest(q): _last_bytes(h, q.child, out); return true;
+        case HirBody::Plus(q): return _last_bytes(h, q.child, out);
+        case HirBody::Repeat(r): return _last_bytes(h, r.child, out) || r.min == 0;
+        case HirBody::Group(g): return _last_bytes(h, g.child, out);
+    }
+}
+
+// `byte` continues the run; `ends`, the bytes it can stand for.
+function _required_run_byte(RequiredWalk* w, u8 byte, const CharClass ends) -> void {
+    if (len(w.run.bytes) == 0) { w.run.before = w.last; }
+    push_back(&w.run.bytes, char(byte));
+    w.last = ends;
+}
+
+function _required_run_flush(RequiredWalk* w) -> void {
+    if (len(w.run.bytes) > len(w.best.bytes)) { w.best = w.run; }
+    clear(&w.run.bytes);
+    w.run.folded = false;
+}
+
 // `fold`: an ASCII case-pair class ([Nn]) continues the run too, and the run is kept in
 // lowercase -- a literal letter folded with it only loosens the reject, which stays sound.
-// `*folded` is set when the best run took such a class (Nfa.required_ci).
-function _extract_required_literal_helper(Hir* h, int node_idx, bool fold,
-                                            string* current_run, bool* current_folded,
-                                            string* best_run, bool* best_folded) -> void {
+// The run is `folded` when it took such a class (Nfa.required_ci).
+function _extract_required_literal_helper(Hir* h, int node_idx, RequiredWalk* w) -> void {
     if (node_idx < 0 || node_idx >= len(h.nodes)) { return; }
     HirNode n = h.nodes[node_idx];
 
     if (n.body.tag == HirBody::Literal) {
-        u8 b = n.body.Literal.byte;
-        push_back(current_run, char(fold ? _ascii_lower(b) : b));
+        const u8 b = n.body.Literal.byte;
+        CharClass ends;
+        _class_set(&ends, b);
+        _required_run_byte(w, w.fold ? _ascii_lower(b) : b, ends);
         return;
     }
-    if (fold && n.body.tag == HirBody::Class) {
-        u8 low = _class_is_case_fold_letter(&h.classes[n.body.Class.class_idx]);
+    if (w.fold && n.body.tag == HirBody::Class) {
+        CharClass* pair = &h.classes[n.body.Class.class_idx];
+        const u8 low = _class_is_case_fold_letter(pair);
         if (low != 0) {
-            push_back(current_run, char(low));
-            *current_folded = true;
+            _required_run_byte(w, low, *pair);
+            w.run.folded = true;
             return;
         }
     }
 
     if (n.body.tag == HirBody::Concat) {
         HirChildren cc = n.body.Concat;
-        for 0..int(len(cc.kids)) : i {
-            _extract_required_literal_helper(h, cc.kids[i], fold, current_run, current_folded,
-                                             best_run, best_folded);
-        }
+        for cc.kids : kid { _extract_required_literal_helper(h, *kid, w); }
         return;
     }
 
     if (n.body.tag == HirBody::Group) {
-        _extract_required_literal_helper(h, n.body.Group.child, fold, current_run, current_folded,
-                                         best_run, best_folded);
+        _extract_required_literal_helper(h, n.body.Group.child, w);
         return;
     }
 
     // Any non-required structure (Star, Quest, Plus, Alt, Repeat,
     // Anchor, Empty, another class) -- flush the current literal run and start fresh.
-    _required_run_flush(current_run, current_folded, best_run, best_folded);
+    _required_run_flush(w);
+    CharClass ends;
+    if (_last_bytes(h, node_idx, &ends)) { _class_add(&ends, &w.last); }
+    w.last = ends;
 }
 
-function _required_run_flush(string* current_run, bool* current_folded, string* best_run,
-                             bool* best_folded) -> void {
-    if (len(*current_run) > len(*best_run)) {
-        *best_run = *current_run;
-        *best_folded = *current_folded;
-    }
-    clear(current_run);
-    *current_folded = false;
-}
-
-// The longest required run, exact (`fold` false) or ASCII-case-folded; `*folded` as above.
-function _extract_required_literal(Hir* h, bool fold, string* out, bool* folded) -> void {
-    string current_run;
-    bool current_folded = false;
-    string best_run;
-    bool best_folded = false;
-    _extract_required_literal_helper(h, h.root, fold, &current_run, &current_folded, &best_run,
-                                     &best_folded);
-    _required_run_flush(&current_run, &current_folded, &best_run, &best_folded);
-    *out = best_run;
-    *folded = best_folded;
+// The longest required run, exact (`fold` false) or ASCII-case-folded.
+function _extract_required_literal(Hir* h, bool fold) -> RequiredRun {
+    RequiredWalk w;
+    w.fold = fold;
+    _class_set_range(&w.last, 0, 255);
+    _extract_required_literal_helper(h, h.root, &w);
+    _required_run_flush(&w);
+    return w.best;
 }
 
 // Find a rare INNER
@@ -3909,17 +3965,16 @@ export function hir_to_nfa(Hir* h) -> Nfa {
     // required literal is at least 3 bytes (shorter literals are too
     // common to be useful as a reject signal -- e.g. "-" would hit
     // almost any input).
-    string req;
-    bool req_folded = false;
-    _extract_required_literal(h, false, &req, &req_folded);
-    nfa.required_literal_enabled = !nfa.prefilter_enabled && len(req) >= 3;
-    nfa.required_literal = req;
-    string req_ci;
-    bool ci_folded = false;
-    _extract_required_literal(h, true, &req_ci, &ci_folded);
-    nfa.required_ci_enabled = !nfa.prefilter_enabled && ci_folded && len(req_ci) >= 3 &&
-                              len(req_ci) > len(req);
-    nfa.required_ci = req_ci;
+    const RequiredRun req = _extract_required_literal(h, false);
+    nfa.required_literal_enabled = !nfa.prefilter_enabled && len(req.bytes) >= 3;
+    nfa.required_literal = req.bytes;
+    nfa.required_before = req.before;
+    nfa.required_before_known = false;
+    for 0..32 : i { if (req.before.bitmap[i] != 255) { nfa.required_before_known = true; } }
+    const RequiredRun req_ci = _extract_required_literal(h, true);
+    nfa.required_ci_enabled = !nfa.prefilter_enabled && req_ci.folded && len(req_ci.bytes) >= 3 &&
+                              len(req_ci.bytes) > len(req.bytes);
+    nfa.required_ci = req_ci.bytes;
 
     // ALL ordered required literal runs ≥ 3 bytes.
     // When the chain has ≥ 2 elements, it strictly dominates the
@@ -7233,6 +7288,11 @@ function _dfa_clear_cache(LazyDfa* dfa, Nfa* nfa, int keep_idx) -> int {
                                                           keep.prev_ctx));
 }
 
+// Can a match hold the required text where it stands at d[at]: may the byte before it be there?
+function _required_fits(const Nfa* nfa, const char* d, size_t at) -> bool {
+    return !nfa.required_before_known || (at > 0 && _class_test(&nfa.required_before, d[at - 1]));
+}
+
 // Quick-reject helper : returns true if the required
 // substring (if any) does NOT appear in input. Single memmem
 // call. Used by match/find/find_match/find_all/count_matches
@@ -7254,9 +7314,14 @@ function _required_literal_rejects_body(Nfa* nfa, char* input, size_t input_len)
     }
     size_t lit_len = len(nfa.required_literal);
     if (input_len < lit_len) { return true; }
-    size_t off = memmem(input, input_len,
-                              data(nfa.required_literal), lit_len);
-    return off >= input_len;
+    const char* lit = data(nfa.required_literal);
+    size_t at = 0;
+    while (true) {
+        at += memmem(input +@ at, input_len - at, lit, lit_len);
+        if (at >= input_len) { return true; }
+        if (_required_fits(nfa, input, at)) { return false; }
+        ++at;
+    }
 }
 
 // Reject input that doesn't contain ALL required
@@ -11979,6 +12044,17 @@ function _find_at_prefix(Re* r, char* d, size_t n, size_t from, CaptureSet* out,
 export function required_text(const Re* r) -> string_view {
     if (!r._nfa.required_literal_enabled) { return ""; }
     return r._nfa.required_literal;
+}
+
+// The first place at or after `at` where a match can hold required_text, which `finder` looks for;
+// `n` when there is none. Not every place the text stands: `[a-z]+/users/` has none in `/v1/users/`.
+export function next_required(const Re* r, const MemmemFinder* finder, const char* d, size_t n, size_t at) -> size_t {
+    while (true) {
+        at += memmem_find(finder, d +@ at, n - at);
+        if (at >= n) { return n; }
+        if (_required_fits(&r._nfa, d, at)) { return at; }
+        ++at;
+    }
 }
 
 // How many places in the `n` bytes at `subject` a search has to look closer at, counted up to
