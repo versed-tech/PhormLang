@@ -232,6 +232,10 @@ struct SlpElem {
     bool operator==(const SlpElem& o) const { return fp == o.fp && bytes == o.bytes; }
 };
 
+// Bytes and words: a tree of them is loads, splats, constants and ops, its lanes read by its
+// stores alone. The shuffles, inserts, masks and extracts here move dwords and qwords.
+static bool narrowLanes(SlpElem e) { return e.bytes < 4; }
+
 // Where a scalar the pass extracted from a vector came from: lane `lane` of `vec`, a
 // `width`-byte vector holding `count` meaningful lanes of `e`, defined in `where`. EVERY extract
 // the pass makes is recorded: the lane-user seed reads these --
@@ -394,8 +398,10 @@ bool replacesScalars(SlpNodeKind k) {
 
 // The one shuffle that puts lane order[l] of a `W`-byte vector in lane l, for elements `e`: a
 // pattern every 128-bit lane repeats within itself (vshufps, vpshufd for integers: one cycle),
-// or a doubles pattern each 256-bit half repeats (vpermpd). False for any other order.
+// or a doubles pattern each 256-bit half repeats (vpermpd). False for any other order, and for
+// lanes under a dword, which neither moves.
 bool permuteStep(const std::vector<int>& order, SlpElem e, uint8_t W, Op& op, int64_t& imm) {
+    if (narrowLanes(e)) return false;
     auto repeats = [&](size_t block) {   // each `block` lanes name lanes of their own block, alike
         for (size_t l = 0; l < order.size(); ++l) {
             const int from = static_cast<int>(l / block * block);
@@ -532,20 +538,23 @@ struct CarriedTree {
     std::unordered_set<const Instruction*> dead;
 };
 
-// A seed: a plain FP store, or an integer store of a register, 4 or 8 bytes.
+// A seed: a plain FP store, or an integer store of a register, 1 to 8 bytes.
 bool seedStore(const Instruction& in, SlpElem& e) {
     if (in.op == Op::MOVSD_MR) { e = {true, 8}; return true; }
     if (in.op == Op::MOVSS_MR) { e = {true, 4}; return true; }
-    if (in.op == Op::MOV_MR && (in.size == 4 || in.size == 8)) { e = {false, in.size}; return true; }
+    if (in.op == Op::MOV_MR && (in.size == 1 || in.size == 2 || in.size == 4 || in.size == 8)) {
+        e = {false, in.size};
+        return true;
+    }
     return false;
 }
 
-// Whether `d` loads one element of `e`: an int is loaded by `movsxd`, its upper half unread
-// by the 4-byte lane code above it.
+// Whether `d` loads one element of `e`: a lane under 8 bytes is loaded by a widening `movzx` /
+// `movsx` / `movsxd` too, the bytes above it unread by the lane code.
 bool laneLoad(const Instruction& d, SlpElem e) {
     if (e.fp) return d.op == (e.bytes == 8 ? Op::MOVSD_RM : Op::MOVSS_RM);
     if (d.op == Op::MOV_RM) return d.size == e.bytes;
-    return e.bytes == 4 && d.op == Op::MOVX_RM && d.size == 4;
+    return e.bytes < 8 && d.op == Op::MOVX_RM && d.size == e.bytes;
 }
 
 // The scalar FP ops a tree widens, lane for lane (packedOf's arithmetic; compares and
@@ -565,17 +574,23 @@ bool slpFpOp(Op op, SlpElem e) {
     }
 }
 
-// An integer lane op as the tree reads it: its packed form at the lane width (an i64 multiply
-// has none here), and the register-register op the fused (_RM) and immediate (_RI) forms are.
+// An integer lane op as the tree reads it: its packed form at the lane width (a multiply of
+// bytes or of i64s has none here), and the register-register op the fused (_RM) and immediate
+// (_RI) forms are.
 Op slpIntPacked(Op rr, uint8_t bytes) {
-    const bool q = bytes == 8;
+    // By lane width: 1, 2, 4, 8 bytes.
+    static const Op add[4] = {Op::VPADDB_RR, Op::VPADDW_RR, Op::VPADDD_RR, Op::VPADDQ_RR};
+    static const Op sub[4] = {Op::VPSUBB_RR, Op::VPSUBW_RR, Op::VPSUBD_RR, Op::VPSUBQ_RR};
+    static const Op mul[4] = {OpRegistry::NOP, Op::VPMULLW_RR, Op::VPMULLD_RR, OpRegistry::NOP};
+    const int w = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : bytes == 8 ? 3 : -1;
+    if (w < 0) throw std::logic_error("slpIntPacked: a lane of " + std::to_string(bytes) + " bytes");
     switch (rr) {
-        case Op::ADD_RR: return q ? Op::VPADDQ_RR : Op::VPADDD_RR;
-        case Op::SUB_RR: return q ? Op::VPSUBQ_RR : Op::VPSUBD_RR;
+        case Op::ADD_RR: return add[w];
+        case Op::SUB_RR: return sub[w];
         case Op::AND_RR: return Op::VPAND_RR;
         case Op::OR_RR:  return Op::VPOR_RR;
         case Op::XOR_RR: return Op::VPXOR_RR;
-        case Op::IMUL_RR: return q ? OpRegistry::NOP : Op::VPMULLD_RR;
+        case Op::IMUL_RR: return mul[w];
         default: return OpRegistry::NOP;
     }
 }
@@ -1521,7 +1536,8 @@ struct SlpBlock {
         if (e.fp && e.bytes == 8 &&
             std::all_of(defs.begin(), defs.end(), [](const Instruction* d) { return d->op == Op::CVTSS2SD_RR; }))
             return widen(t, lanes, defs, why);
-        if (!e.fp && isCmovccRR(defs[0]->op)) return select(t, defs, why, depth, e);
+        // (A mask of lanes under a dword: select builds none.)
+        if (!e.fp && !narrowLanes(e) && isCmovccRR(defs[0]->op)) return select(t, defs, why, depth, e);
         std::vector<SlpOperand> as(vf), bs(vf);
         Op packed = OpRegistry::NOP;
         uint32_t subtracts = 0;   // the lanes that do, where the bundle mixes them with adds
@@ -1842,9 +1858,10 @@ struct SlpBlock {
     // The lanes' values packed into one vector (SlpNodeKind::Gather), where no other node makes
     // one of them: each a register of the lanes' class -- a fused op's memory operand has no
     // value to pack, and is `reason` as a decline. The defs stay; the cost counts the packing.
+    // Lanes under a dword are not packed: an insert each would cost more than any tree saves.
     int gather(SlpTree& t, const std::vector<SlpOperand>& lanes, SlpElem e, const std::string& reason, std::string& why) {
         static const bool on = kSlpGather.asBool();
-        if (!on) {
+        if (!on || narrowLanes(e)) {
             why = reason;
             return -1;
         }
@@ -2011,6 +2028,10 @@ struct SlpBlock {
         if (!pays(t, static_cast<int>(seed.size()), 1, why)) return fail();
         int kept = 0;
         if (!liveLanes(t, std::unordered_set<const Instruction*>(seed.begin(), seed.end()), kept, why)) return fail();
+        if (narrowLanes(t.elem) && !t.live.empty()) {
+            why = "a byte or word lane read past the tree (no extract of one)";
+            return fail();
+        }
         if ((!t.live.empty() || kept != 0) &&
             !pays(t, static_cast<int>(seed.size()) - kept, 1 + 2 * static_cast<int>(t.live.size()), why)) {
             if (!t.live.empty()) why += ", its lanes read past it extracted";
@@ -2030,6 +2051,30 @@ struct SlpBlock {
             }
         const std::unordered_set<const Instruction*> seeds(seed.begin(), seed.end());
         if (!loadsMayMove(t, seeds, why) || !storesMayMove(t, seeds, "tree", why)) return fail();
+        if (narrowLanes(t.elem) && !loadsForward(t, seeds, why)) return fail();
+        return true;
+    }
+
+    // Whether no Load node reads bytes the block has just stored in smaller pieces: no one store
+    // forwards to such a load, which waits for them all to reach the cache. Sixteen bytes stored
+    // singly to a local and copied back took 38.5 cycles as a vector load and store, 16.5 as
+    // bytes (P-core, 2026-12-23). Once a tree has packed those stores, one of them covers the
+    // load. Asked of narrow lanes: a local of a few wider ones is registers by now.
+    bool loadsForward(const SlpTree& t, const std::unordered_set<const Instruction*>& seeds, std::string& why) const {
+        for (size_t n = 0; n < t.nodes.size(); ++n) {
+            if (t.nodes[n].kind != SlpNodeKind::Load) continue;
+            const SlpAddr load = slpAddr(*t.nodes[n].lanes.front(), defIns_);
+            for (size_t i = t.loadAt[n]; i-- > 0; ) {
+                const Instruction& x = blk_->instructions[i];
+                if (!isMemStore(x.op) || seeds.count(&x)) continue;
+                const SlpAddr st = slpAddr(x, defIns_);
+                const uint8_t bytes = x.size ? x.size : 8;
+                if (!sameStream(st, load) || !bytesOverlap(st.disp, bytes, load.disp, t.width)) continue;
+                if (st.disp <= load.disp && st.disp + bytes >= load.disp + t.width) break;   // it forwards
+                why = "a load of bytes just stored in smaller pieces (" + renderInstr(x) + ")";
+                return false;
+            }
+        }
         return true;
     }
 
@@ -2584,14 +2629,18 @@ Instruction slpLoadFrom(const Instruction& lane, Op op, VReg rd, uint8_t size) {
 void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<VReg>& vec,
                std::vector<InstrVec>* placed) {
     const uint8_t W = t.width;
-    // An element in an XMM's lane 0 into every lane: vbroadcastss for 4 bytes (any width),
-    // vbroadcastsd for 8 at 32, `vunpcklpd x, x` for 8 at 16 (vbroadcastsd has no xmm form).
+    // An element in an XMM's lane 0 into every lane: vpbroadcastb / vpbroadcastw / vbroadcastss
+    // for 1, 2 and 4 bytes (any width), vbroadcastsd for 8 at 32, `vunpcklpd x, x` for 8 at 16
+    // (vbroadcastsd has no xmm form).
     auto splatXmm = [&](SlpElem e, VReg x, VReg rd) {
         if (e.bytes == 8 && W == kXmmBytes) {
             out.push_back(vop(Op::VUNPCKLPD_RR, rd, x, x, kXmmBytes));
             return;
         }
-        Instruction b{e.bytes == 4 ? Op::VBROADCASTSS_RR : Op::VBROADCASTSD_RR};
+        Instruction b{e.bytes == 1   ? Op::VPBROADCASTB_RR
+                      : e.bytes == 2 ? Op::VPBROADCASTW_RR
+                      : e.bytes == 4 ? Op::VBROADCASTSS_RR
+                                     : Op::VBROADCASTSD_RR};
         b.rd = rd;
         b.rs1 = x;
         b.size = W;
@@ -2601,7 +2650,7 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
         Instruction mv{e.bytes == 8 ? Op::VMOVQ_XR : Op::VMOVD_XR};
         mv.rd = minter.mintVector(kXmmBytes);
         mv.rs1 = g;
-        mv.size = e.bytes;
+        mv.size = e.bytes == 8 ? 8 : 4;   // a lane under a dword rides in the dword's low bytes
         out.push_back(mv);
         return mv.rd;
     };
@@ -2768,6 +2817,12 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
             case SlpNodeKind::SplatLoad: {   // broadcast, or the element into lane 0, then everywhere
                 if (isPlainFpMove(n.lanes.front()->op) && (W >= kYmmBytes || e.bytes == 4)) {
                     out.push_back(slpLoadFrom(*n.lanes.front(), broadcastLoadOf(n.lanes.front()->op), rd, W));
+                    break;
+                }
+                if (narrowLanes(e)) {   // no scalar XMM load of a byte or a word: through a GPR
+                    const VReg g = minter.mint(8, false);
+                    out.push_back(slpLoadFrom(*n.lanes.front(), Op::MOVX_RM, g, e.bytes));
+                    splatXmm(e, gprToXmm(e, g), rd);
                     break;
                 }
                 const VReg x = minter.mintVector(kXmmBytes);

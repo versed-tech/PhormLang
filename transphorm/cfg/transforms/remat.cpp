@@ -58,9 +58,7 @@ static bool isRematChainLink(const Instruction& d) {
     if (InstrAccess::moveSource(d) != NO_REG) return true;
     if (d.rs1 == NO_REG || d.rs2 != NO_REG) return false;
     return d.op == Op::MOVQ_XR || d.op == Op::MOVD_RX || d.op == Op::LEA_R ||
-           d.op == Op::MOVD_XR || d.op == Op::VMOVD_XR || d.op == Op::VMOVQ_XR ||
-           d.op == Op::VPBROADCASTB_RR || d.op == Op::VPBROADCASTD_RR ||
-           d.op == Op::VBROADCASTSS_RR || d.op == Op::VBROADCASTSD_RR;
+           d.op == Op::MOVD_XR || d.op == Op::VMOVD_XR || d.op == Op::VMOVQ_XR || isRegisterBroadcast(d.op);
 }
 
 DefLookup defLookupOf(const std::unordered_map<VReg, const Instruction*>& defOf) {

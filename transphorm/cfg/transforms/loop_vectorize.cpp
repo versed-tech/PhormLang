@@ -14884,12 +14884,14 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
                                                     std::to_string(plans.back().vf));
             }
             // Under one zmm vector, a row full unrolling flattens is SLP's, which packs its odd
-            // lanes too -- unless only a check inside one buffer separates its accesses.
+            // lanes too -- unless a check SLP does not make separates its accesses: one inside one
+            // buffer, or any at all with no loop around the row, the loop SLP would version.
             if (!late && plans.back().declines.empty() && plans.back().shortTrip) {
                 const VecPlan& p = plans.back();
                 const int zmmLanes = p.vf * (kMaxVecBytes / kLoopVecBytes);
-                const bool ownCheck = std::any_of(p.checks.begin(), p.checks.end(),
-                                                  [](const OverlapCheck& c) { return shareBase(c.baseA, c.baseB); });
+                const bool ownCheck = std::any_of(p.checks.begin(), p.checks.end(), [&](const OverlapCheck& c) {
+                    return !L->parent || shareBase(c.baseA, c.baseB);
+                });
                 if (constantTrip(p.iv) < zmmLanes && !ownCheck && fullUnrollTakes(cfg, L, *sev, constDefs, mentions))
                     plans.back().declines.push_back("a trip under one 512-bit vector, which full unrolling flattens "
                                                     "(straight-line code is SLP's)");

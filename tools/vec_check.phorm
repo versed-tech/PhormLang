@@ -20,6 +20,7 @@ import string;
 
 // The strongest thing found of a function's loops.
 enum Vec : u8 {
+    Packed,    // a run of stores made one vector store: a short loop, flattened first
     Widened,   // an element loop, widened by the loop vectorizer
     Window,    // a window's byte compares made one vector compare
     Scan       // such windows, several tested a turn
@@ -54,7 +55,7 @@ function expected() -> Expected[] {
         Expected("simd_scan.pair_mask", Vec::Window),
         Expected("simd_scan.pair_mask_folded", Vec::Window),
         Expected("simd_scan._memmem_window", Vec::Window),
-        Expected("simd_scan._memmem_fl", Vec::Widened),
+        Expected("simd_scan._memmem_fl", Vec::Packed),
         Expected("string.split", Vec::Scan),
         Expected("string.to_lower", Vec::Widened),
         Expected("string.to_upper", Vec::Widened),
@@ -81,6 +82,7 @@ function expected() -> Expected[] {
 // Loops of 16 or 32 turns that build no byte mask, though they carry a value as a mask is carried.
 const char*[] REFUSED = [
     "float_decimal._f64_round_digits_stuck",   // writes 16 hex digits into a message
+    "os.allowed_cpus",                         // adds up the bits of 16 words (Linux)
 ];
 
 // Why a loop is no window of bytes at all, as loop_idiom.cpp words it. Any other reason is a
@@ -96,15 +98,22 @@ const char*[] NO_WINDOW = [
 
 function vec_name(Vec v) -> const char* {
     switch (v) {
+        case Vec::Packed: return "packed";
         case Vec::Widened: return "widened";
         case Vec::Window: return "window";
         case Vec::Scan: return "scan";
     }
 }
 
-// Is `v` at least what `want` asks? A scan is made of windows; an element loop is neither.
+// Is `v` at least what `want` asks? A scan is made of windows. A loop of 32 bytes is widened at 256
+// bits, and flattened then packed at 512. An element loop is no window.
 function reaches(Vec v, Vec want) -> bool {
-    return v == want || (want == Vec::Window && v == Vec::Scan);
+    switch (want) {
+        case Vec::Packed: return v == Vec::Packed || v == Vec::Widened;
+        case Vec::Window: return v == Vec::Window || v == Vec::Scan;
+        case Vec::Widened: return v == Vec::Widened;
+        case Vec::Scan: return v == Vec::Scan;
+    }
 }
 
 function holds(const char*[] names, string_view name) -> bool {
@@ -135,6 +144,7 @@ function read_log(string_view log, Loop[]* loops, string[]* refused) -> void {
     const string_view idiom = "[LoopIdiom] ";
     const string_view wide = "[WideScan] ";
     const string_view widen = "[LoopVec] ";
+    const string_view pack = "[Slp] ";
     const string_view no_mask = " not a mask build -- ";
     for split(log, '\n') : raw {
         const string_view line = trim(raw);
@@ -162,6 +172,11 @@ function read_log(string_view log, Loop[]* loops, string[]* refused) -> void {
             l.fn = fn_of(text);
             l.where = substr(text, find(text, ": WIDEN") + 2);
             l.vec = Vec::Widened;
+        } else if (starts_with(line, pack) && contains(line, ": a tree of ")) {
+            const string_view text = substr(line, len(pack));
+            l.fn = fn_of(text);
+            l.where = block_after(text, " ", ':');
+            l.vec = Vec::Packed;
         } else {
             continue;
         }
@@ -176,7 +191,7 @@ function compile_log() -> Result<string, string> {
     RunOpts opts = RunOpts();
     opts.timeout_ms = 120000;
     opts.env_keys = ["PHORM_CFG_DEBUG", "PHORM_CFG_DEBUG_TAG"];   // --flag would split the tags at the comma
-    opts.env_vals = ["1", "LoopIdiom,WideScan"];
+    opts.env_vals = ["1", "LoopIdiom,WideScan,Slp"];
     const ProcResult<ProcessResult> r = run(&argv, opts);
     if (r.tag == ProcResult<ProcessResult>::error) { return Result<string, string>::error(`cannot run {argv[0]}: {r.error}`); }
     const string said = bytes_to_string(&r.ok.stderr);
@@ -230,6 +245,6 @@ function main(int argc, char** argv) -> int {
             print(`MISSING  {e.fn}: wanted {vec_name(e.vec)}, has{has == "" ? " no vector loop" : has}`);
         }
     }
-    print(`vec_check: {len(loops)} vector loops, {len(wanted)} functions expected, {bad} problems`);
+    print(`vec_check: {len(loops)} vector loops and packed runs, {len(wanted)} functions expected, {bad} problems`);
     return bad == 0 ? 0 : 1;
 }

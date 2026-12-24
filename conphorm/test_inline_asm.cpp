@@ -3337,6 +3337,46 @@ TEST_CASE("#asm: VPMULLD multiplies eight i32 lanes, wrapping", "[asm][vec]") {
     REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
 }
 
+// VPBROADCASTW puts word 0 in every word of an xmm and of a ymm; VPMULLW keeps the low 16 bits
+// of each word's product.
+TEST_CASE("#asm: VPBROADCASTW fills the words, VPMULLW multiplies them, wrapping", "[asm][vec]") {
+    Strng src = R"(
+        import std;
+        function main() -> int {
+            u16* a = alloc(32);
+            u16* c = alloc(32);
+            u16* x = alloc(32);
+            for 0..16 : i {
+                a[i] = u16(i * 4099 + 7);
+                c[i] = 0;
+                x[i] = 0;
+            }
+            #asm in(rcx, a), in(r8, c), in(r10, x), clobber(r9, ymm0, ymm1, ymm2, ymm3) {
+                MOV r9d, 2018902793;
+                VMOVD xmm0, r9d;
+                VPBROADCASTW ymm1, xmm0;
+                VPBROADCASTW xmm3, xmm0;
+                VMOVDQU [r10], xmm3;
+                VMOVDQU ymm2, [rcx];
+                VPMULLW ymm2, ymm2, ymm1;
+                VMOVDQU [r8], ymm2;
+                VZEROUPPER;
+            }
+            // 2018902793 is 0x78560309: word 0 is 0x0309.
+            int bad = 0;
+            for 0..16 : i {
+                if (c[i] != ((i * 4099 + 7) * 0x0309) % 65536) { bad += 1; }
+                if (x[i] != (i < 8 ? 0x0309 : 0)) { bad += 1; }
+            }
+            free(a);
+            free(c);
+            free(x);
+            return bad;
+        }
+    )";
+    REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
+}
+
 // The masked stores write exactly the lanes whose mask lane has its sign bit set and leave
 // the rest of memory as it was: alternate lanes of an all-ones / zero mask, against a
 // buffer of -1s, at both element widths.

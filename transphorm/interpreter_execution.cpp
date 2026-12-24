@@ -2275,6 +2275,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::VPSUBW_RR: vecLanes2<uint16_t>(ctx.cpu, instr, [](uint16_t x, uint16_t y) { return uint16_t(x - y); }); break;
     case Op::VPSUBD_RR: vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return x - y; }); break;
     case Op::VPSUBQ_RR: vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return x - y; }); break;
+    case Op::VPMULLW_RR: vecLanes2<uint16_t>(ctx.cpu, instr, [](uint16_t x, uint16_t y) { return uint16_t(uint32_t(x) * y); }); break;
     case Op::VPMULLD_RR: vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return x * y; }); break;
     case Op::VPAND_RR:  vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return x & y; }); break;
     case Op::VPANDN_RR: vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return ~x & y; }); break;
@@ -2510,8 +2511,9 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::LEA_TABLE_RC:
         ctx.cpu.gpr[hwIndex(instr.rd)] = reinterpret_cast<int64_t>(poolTableBytes(instr.imm).data());
         break;
-    // VPBROADCASTB / VPBROADCASTD: the low byte / dword of xs1 into every lane of the width.
+    // VPBROADCASTB / W / D: the low byte / word / dword of xs1 into every lane of the width.
     case Op::VPBROADCASTB_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i8[0]); break;
+    case Op::VPBROADCASTW_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i16[0]); break;
     case Op::VPBROADCASTD_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i32[0]); break;
     // VPSHUFD: in each 128-bit lane, dword i of the result is dword imm[2i+1:2i] of that lane.
     case Op::VPSHUFD_RI: {

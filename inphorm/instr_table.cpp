@@ -1568,6 +1568,9 @@ const InstrDesc kInstrTable[] = {
     // A mask's lanes moved to the bottom.
     ROW_X1_FASM(VPCOMPRESSD_RR, false, true, "vpcompressd", EVEX_COMPRESS_RR),
     ROW_X1_FASM(VPCOMPRESSQ_RR, false, true, "vpcompressq", EVEX_COMPRESS_RR),
+    // Word lanes: VPBROADCASTD_RR's row and VPMULLD_RR's.
+    ROW_X1_FASM(VPBROADCASTW_RR, false, true, "vpbroadcastw", AVX_BROADCAST_RR),
+    ROW_X3_FASM(VPMULLW_RR, false, true, "vpmullw", AVX_3OP_RR),
 
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc

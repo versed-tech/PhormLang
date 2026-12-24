@@ -7546,6 +7546,53 @@ TEST_CASE("SLP: a zeroed local buffer whose lanes are all written does not stop 
     requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
 }
 
+// Bytes and words, the store runs a flattened fixed-count loop leaves: packed at the widest
+// vector that fits, a splat, a constant or a fused load beside an op of the lane's own width.
+// A lane read past its store has no extract and stays scalar, as do shuffled lanes and a vector
+// load of bytes just stored one at a time (swap16's copy back). A local filled by a vector store
+// (through16) is copied by vectors too.
+static const std::string kSlpNarrowFns = R"(
+    #noinline function fill16(u8* p, u8 a) { for 0..16 : k { p[k] = a; } }
+    #noinline function fill48(u8* p, u8 a) { for 0..48 : k { p[k] = a; } }
+    #noinline function clear16(u8* p) { for 0..16 : k { p[k] = 0; } }
+    #noinline function add16(u8* p, u8 a) { for 0..16 : k { p[k] += a; } }
+    #noinline function and16(u8* p) { for 0..16 : k { p[k] = p[k] & 15; } }
+    #noinline function fill8w(u16* p, u16 a) { for 0..8 : k { p[k] = a; } }
+    #noinline function mul8w(u16* p, u16 a) { for 0..8 : k { p[k] = p[k] * a; } }
+    #noinline function shr8w(u16* p) { for 0..8 : k { p[k] = p[k] >> 5; } }
+    #noinline function last16(u8* p, u8 a) -> int {
+        int last = 0;
+        for 0..16 : k { const u8 v = p[k] + a; p[k] = v; last = v; }
+        return last;
+    }
+    #noinline function through16(u8* p, u8 a) {
+        u8<16> t;
+        for 0..16 : k { t[k] = p[k] + a; }
+        for 0..16 : k { p[k] = t[k]; }
+    }
+    #noinline function swap16(u8* p) {
+        u8<16> t;
+        for 0..16 : k { t[k] = p[15 - k]; }
+        for 0..16 : k { p[k] = t[k]; }
+    }
+)";
+
+TEST_CASE("SLP: runs of byte and word stores are packed", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    const FlagOverride loopvec("loop-vectorize", "0");   // the flattened loops, not widened ones
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "fill16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "fill48", "0") == 2);   // 32 bytes, then 16
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "clear16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "add16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "and16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "fill8w", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "mul8w", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "shr8w", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "last16", "0") == 0);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "swap16", "0") == 0);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "through16", "0") >= 1);
+}
+
 // A `= noinit` buffer a fully unrolled loop fills is promoted like a zeroed one. The loop's
 // entry guard (`cmp 0, 16`) kept its zero-trip edge until after late SRA, whose must-defined
 // analysis took it as a path skipping the fill, so ra stayed in memory: a copies into a stack

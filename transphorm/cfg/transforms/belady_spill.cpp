@@ -1209,7 +1209,7 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
 static std::unordered_map<VReg, InstrVec> ymmBroadcastsOfGpr(const Function* fn, const SpillDefs& d) {
     std::unordered_map<VReg, InstrVec> ymmFromGpr;
     for (auto& [v, in] : d.defOf) {
-        if (in->op != Op::VPBROADCASTB_RR || !widerThanXmm(fn->typeOf(v).bytes) || d.rematChains.count(v))
+        if ((in->op != Op::VPBROADCASTB_RR && in->op != Op::VPBROADCASTW_RR) || !widerThanXmm(fn->typeOf(v).bytes) || d.rematChains.count(v))
             continue;
         auto lift = d.defOf.find(in->rs1);
         if (lift == d.defOf.end()) continue;

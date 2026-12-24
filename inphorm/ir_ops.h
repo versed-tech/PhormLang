@@ -1541,6 +1541,9 @@ enum class Op {
     // and the compiler builds none (InstrAccess::isMergeMasked answers false).
     VPCOMPRESSD_RR,    // vpcompressd zd{k}{z}, zs1
     VPCOMPRESSQ_RR,    // vpcompressq zd{k}{z}, zs1
+    // The word forms of VPBROADCASTB / VPBROADCASTD_RR and of VPMULLD_RR.
+    VPBROADCASTW_RR,   // vpbroadcastw yd, xs1    ; word 0 of xs1 into every word
+    VPMULLW_RR,        // vpmullw yd, ys1, ys2    ; the low 16 bits of each word's product
 
     // =========================================================================
     // Sentinel
@@ -1657,6 +1660,9 @@ bool isVexFpRegMove(Op op);
 // A GPR's low bytes into an XMM (MOVQ_XR / MOVD_XR and their VEX forms): how many, 8 or 4;
 // 0 for any other op. An FP constant is a MOV_RI lifted by one.
 uint8_t gprToXmmLiftBytes(Op op);
+// A broadcast from a register: the lowest element of an XMM into every lane, the one packed op
+// that takes a scalar (VBROADCASTSS / SD, VPBROADCASTB / W / D).
+bool isRegisterBroadcast(Op op);
 // A packed op whose memory operand is a vector pool entry: 32 bytes, the 64 bits in imm in
 // every qword (VADDPD_RC .. VPSUBQ_RC, VFMADD213 / 231PD_RC). Not the pseudos FMA_PD_RCA /
 // RCM, which lower to these.

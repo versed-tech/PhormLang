@@ -8979,7 +8979,9 @@ void IRGen::storeBufferLiteralElements(const Node& literal, TypeInfo::ConstPoint
 
 void IRGen::applySizedTrunc(Instruction& instr, TypeInfo::ConstPointer type) {
     if (!type || type->size >= 8) return;
-    instr.size = static_cast<uint8_t>(type->size);
+    // x86 has no `imul r8, r8`. A dword one has the same low byte, all a byte's readers take.
+    const bool byteMul = instr.op == Op::IMUL_RR && type->size == 1;
+    instr.size = byteMul ? 4 : static_cast<uint8_t>(type->size);
     if (isSignedType(type)) {
         instr.setFlag(FLAG_SIGNED);
     }

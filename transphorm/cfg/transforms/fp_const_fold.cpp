@@ -406,12 +406,10 @@ uint32_t fpZeroIdioms(CFG& cfg) {
                 std::vector<VReg> from;   // the inputs a rewrite drops
                 if (const uint8_t lift = gprToXmmLiftBytes(in.op)) {
                     if (zero(in.rd, lift == 8)) from = {in.rs1};
+                } else if (isRegisterBroadcast(in.op)) {
+                    if (zero(in.rs1, in.op == Op::VBROADCASTSD_RR)) from = {in.rs1};
                 } else {
                     switch (in.op) {
-                        case Op::VBROADCASTSD_RR: case Op::VBROADCASTSS_RR:
-                        case Op::VPBROADCASTB_RR: case Op::VPBROADCASTD_RR:
-                            if (zero(in.rs1, in.op == Op::VBROADCASTSD_RR)) from = {in.rs1};
-                            break;
                         case Op::VUNPCKLPD_RR: case Op::VUNPCKLPS_RR: case Op::VINSERTF128_RRRI:
                             if (zero(in.rs1, in.op != Op::VUNPCKLPS_RR) && zero(in.rs2, in.op != Op::VUNPCKLPS_RR))
                                 from = {in.rs1, in.rs2};
@@ -442,9 +440,7 @@ uint32_t fpPoolLoads(CFG& cfg) {
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions)
-            if (in.op == Op::VBROADCASTSD_RR || in.op == Op::VBROADCASTSS_RR ||
-                in.op == Op::VPBROADCASTB_RR || in.op == Op::VPBROADCASTD_RR)
-                broadcastRead.insert(in.rs1);
+            if (isRegisterBroadcast(in.op)) broadcastRead.insert(in.rs1);
     }
     std::unordered_map<VReg, int> lost;
     uint32_t made = 0;

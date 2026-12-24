@@ -227,6 +227,16 @@ uint8_t gprToXmmLiftBytes(Op op) {
     }
 }
 
+bool isRegisterBroadcast(Op op) {
+    switch (op) {
+        case Op::VBROADCASTSS_RR: case Op::VBROADCASTSD_RR:
+        case Op::VPBROADCASTB_RR: case Op::VPBROADCASTW_RR: case Op::VPBROADCASTD_RR:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool readsVectorPoolConst(Op op) {
     switch (op) {
         PHORM_CASES_VECTOR_POOL_CONST:

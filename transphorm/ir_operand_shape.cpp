@@ -698,7 +698,7 @@ static OperandShape computeOperandShape(Op op) {
         // ymm-src by the mnemonic width the row's FasmKind probes with.
         // SIZED: compiler-built ones (the mask-build idiom) choose VEX.128 /
         // VEX.256 by `size`, which a module's IR must carry.
-        case Op::VPBROADCASTB_RR: case Op::VPBROADCASTD_RR: {
+        case Op::VPBROADCASTB_RR: case Op::VPBROADCASTW_RR: case Op::VPBROADCASTD_RR: {
             auto s = rdRs1(X, X, true); s.size = true; return s;
         }
         // AVX2 packed integer 3-op family -- same 3-addr
@@ -708,7 +708,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VPADDD_RR: case Op::VPADDQ_RR:
         case Op::VPSUBB_RR: case Op::VPSUBW_RR:
         case Op::VPSUBD_RR: case Op::VPSUBQ_RR:
-        case Op::VPMULLD_RR:
+        case Op::VPMULLW_RR: case Op::VPMULLD_RR:
         case Op::VPSHUFB_RR:
         case Op::VPAND_RR:  case Op::VPANDN_RR:
         case Op::VPOR_RR:   case Op::VPXOR_RR:

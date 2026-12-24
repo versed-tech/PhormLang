@@ -323,7 +323,7 @@ bool packedRunsAtHalfWidth(Op op) {
         case Op::FMA_PS_RRR: case Op::FMS_PS_RRR: case Op::FNMA_PS_RRR:
         case Op::VPADDB_RR: case Op::VPADDW_RR: case Op::VPADDD_RR: case Op::VPADDQ_RR:
         case Op::VPSUBB_RR: case Op::VPSUBW_RR: case Op::VPSUBD_RR: case Op::VPSUBQ_RR:
-        case Op::VPMULLD_RR: case Op::VPABSD_RR:
+        case Op::VPMULLW_RR: case Op::VPMULLD_RR: case Op::VPABSD_RR:
         case Op::VPAND_RR: case Op::VPANDN_RR: case Op::VPOR_RR: case Op::VPXOR_RR:
         case Op::VPCMPEQB_RR: case Op::VPCMPEQW_RR: case Op::VPCMPEQD_RR: case Op::VPCMPEQQ_RR:
         case Op::VPCMPGTB_RR: case Op::VPCMPGTW_RR: case Op::VPCMPGTD_RR: case Op::VPCMPGTQ_RR:

@@ -1643,9 +1643,7 @@ void phorm_verify::checkStrictSsa(CFG& cfg, AnalysisManager& am, const char* sta
                 // broadcast takes a scalar to every lane (the loop vectorizer once took an
                 // invariant's preheader scalar as a bit move's lanes, lanes 1-3 garbage).
                 const Function::VRegType rt = x64::isVirtualReg(in.rd) ? fn.typeOf(in.rd) : Function::VRegType{};
-                const bool broadcast = in.op == Op::VBROADCASTSD_RR || in.op == Op::VBROADCASTSS_RR ||
-                                       in.op == Op::VPBROADCASTB_RR || in.op == Op::VPBROADCASTD_RR;
-                if (rt.xmm && rt.known && widerThanXmm(rt.bytes) && !broadcast)
+                if (rt.xmm && rt.known && widerThanXmm(rt.bytes) && !isRegisterBroadcast(in.op))
                     for (size_t s = 1; s < 4; ++s) {
                         const VReg v = slots[s].second;
                         if (!slots[s].first->isUse() || !x64::isVirtualReg(v)) continue;
