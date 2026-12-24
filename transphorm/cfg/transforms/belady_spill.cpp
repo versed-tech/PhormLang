@@ -674,12 +674,15 @@ static std::unordered_map<VReg, uint32_t> operandForbidSeatsOf(const CFG& cfg, c
 
 // A register class's callee-saved constraint: the values confined to callee-saved registers
 // (collectCalleeConfined), and how many such registers the class has for them (calleeSeatsOf).
-// No confined value: nothing to enforce. With some, zero seats is a real budget.
-struct CalleeSeats { VRegSet confined; uint32_t seats = 0; };
+// `bound` is what the seats are counted against: the confined values that cross a call that
+// binds them. One crossing cold calls alone is saved around those (emitSpillAroundCall) and may
+// sit in any register. `confined`, all of them, is the candidate set of the cold/transit rules.
+// No bound value: nothing to enforce. With some, zero seats is a real budget.
+struct CalleeSeats { VRegSet confined; VRegSet bound; uint32_t seats = 0; };
 
-// The budget the pressure model checks a class's confined values against.
+// The budget the pressure model checks a class's bound values against.
 static uint32_t pressureBudgetOf(const CalleeSeats& cs) {
-    return cs.confined.empty() ? kNoPressureBudget : cs.seats;
+    return cs.bound.empty() ? kNoPressureBudget : cs.seats;
 }
 
 // What a site leaves the values crossing it in registers: per class its seats (siteSeats), and
@@ -698,17 +701,16 @@ struct SiteSeats {
 // a drop at the loop's header beats that. Evicted, a value would come back on the hot path: a
 // reload there, or a constant recomputed in a new name that the join reconciles on the hot edge
 // (sin_f64: sixteen broadcast constants in all 32 zmm permuted every iteration). An #asm block
-// has no bracket, so it binds wherever it runs. The iterations are the back edges' frequency,
-// not the header's, which also counts the entries: a loop not rotated (-O0) tests at its header
-// and calls in its body, which runs one exit less often than the header, so a header comparison
-// bracketed a call made on every iteration and saved and restored each invariant around it.
+// has no bracket, so it binds wherever it runs. The iterations are loopIterations, not the
+// header's frequency: at -O0 a header comparison bracketed a call made on every iteration and
+// saved and restored each invariant around it. Whether the call also holds its crossers to
+// callee-saved registers elsewhere is bindsItsCrossers' question, with a colder threshold.
 // Reads BlockFrequencyAnalysis, run by the caller.
 static bool bracketedColdCall(const Function* fn, const CFGBlock* B, const Instruction& I) {
     if (fn && fn->asmPayloadOf(I)) return false;
     const LoopInfo* L = B ? B->loop : nullptr;
     if (!L || !L->header) return false;
-    uint64_t iterations = 0;
-    for (const CFGBlock* src : L->backEdgeSources) iterations += BlockFrequencyAnalysis::edgeFreq(src, L->header);
+    const uint64_t iterations = loopIterations(L);
     const bool cold = BlockFrequencyAnalysis::runsMoreOften(iterations, L->backEdgeSources.size(),
                                                             BlockFrequencyAnalysis::freq(B), 1);
     CFG_DEBUG_PRINT("SiteSeats", "  %s: call in #%zu at %llu, loop #%zu iterates %llu: %s\n",
@@ -813,7 +815,7 @@ static LowPressureScan scanLowPressure(CFG& cfg, const Function* fn, AnalysisMan
     static const bool ptrace = kPressureTrace.asBool();
     // The per-point peak-pressure walk is the shared model
     // (analyses/register_pressure.h) -- belady is its authoritative client.
-    // Policy = whole function, each class's callee-saved sub-budget over its confined values,
+    // Policy = whole function, each class's callee-saved sub-budget over its bound values,
     // def-at-point on, early-exit on the provably-no-spill fast path.
     const CalleeSeats& cg = callee[classIndex(RegClass::GPR)];
     const CalleeSeats& cx = callee[classIndex(RegClass::XMM)];
@@ -821,9 +823,9 @@ static LowPressureScan scanLowPressure(CFG& cfg, const Function* fn, AnalysisMan
     PressureBudget bud{ k[classIndex(RegClass::GPR)], kScanXmm, pressureBudgetOf(cg),
                         k[classIndex(RegClass::MASK)], pressureBudgetOf(cx), pressureBudgetOf(cm) };
     PressurePolicy pol;
-    pol.calleeGpr = &cg.confined;
-    pol.calleeXmm = &cx.confined;
-    pol.calleeMask = &cm.confined;
+    pol.calleeGpr = &cg.bound;
+    pol.calleeXmm = &cx.bound;
+    pol.calleeMask = &cm.bound;
     pol.addDefAtPoint = true;
     // Early exit is a SPEED optimization for the "is this function provably spill-free"
     // question: the walk stops the instant either class exceeds k, because the answer is
@@ -1638,7 +1640,7 @@ static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand
     uint32_t budget = demand >= k ? 0 : (k - demand);
     if (seatless) {
         budget = 0;
-    } else if (!callee.confined.empty()) {
+    } else if (!callee.bound.empty()) {
         uint32_t acrossDemand = 0;
         for (CFGBlock* LB : L->blocks) {
             if (!LB || !LB->reachable || !LB->irBlock) continue;
@@ -1647,7 +1649,7 @@ static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand
                 uint32_t n = 0;
                 auto cnt = [&](VReg vv) {
                     if (!x64::isVirtualReg(vv) || cand.count(vv)) return;
-                    if (callee.confined.count(vv)) ++n;
+                    if (callee.bound.count(vv)) ++n;
                 };
                 forEachLiveVReg(liveness, regional, LB, i, cnt);
                 acrossDemand = std::max(acrossDemand, n);
@@ -3430,7 +3432,7 @@ void BeladyRun::trimToK(RegClass c, VRegSet& W, CFGBlock* B) {
     // fails (see the comment at the setup's collection).
     const CalleeSeats& cs = calleeOf(c);
     uint32_t gCallee = 0;
-    for (VReg x : W) if (cs.confined.count(x)) ++gCallee;
+    for (VReg x : W) if (cs.bound.count(x)) ++gCallee;
     const bool overCallee = gCallee > cs.seats;
     if (seatsOf(W, B) <= k && !overCallee && setFits(c, W, NO_REG)) return;
     ensureNud();  // about to sort spill candidates by next-use distance
@@ -3488,10 +3490,10 @@ void BeladyRun::trimToK(RegClass c, VRegSet& W, CFGBlock* B) {
         if (seatsWith(keep, v[j], B) <= k) keep.insert(v[j]);
     {
         uint32_t keepCallee = 0;
-        for (VReg x : keep) if (cs.confined.count(x)) ++keepCallee;
+        for (VReg x : keep) if (cs.bound.count(x)) ++keepCallee;
         if (keepCallee > cs.seats) {
             VRegList calleeInKeep;
-            for (VReg x : keep) if (cs.confined.count(x)) calleeInKeep.push_back(x);
+            for (VReg x : keep) if (cs.bound.count(x)) calleeInKeep.push_back(x);
             // Cold-block-only victims first (kColdVictim), then Belady-MIN
             // farthest-next-use within each coldness tier.
             std::sort(calleeInKeep.begin(), calleeInKeep.end(),
@@ -3666,7 +3668,10 @@ std::optional<bool> BeladyRun::setUp() {
             cs.seats = calleeSeatsOf(cfg, am, fn, c, k);
             collectCalleeConfined(cfg, fn, liveness.get(), regional, fileOf(c), k,
                                   [&](const Instruction& I) { return siteSeats(fn, I, c, k, am); },
-                                  cs.confined);
+                                  cs.confined, cs.bound);
+            CFG_DEBUG_PRINT("CalleeConfined", "%s: class %zu: %zu confined value(s), %zu bound, %u seats of %u\n",
+                            fn ? fn->name.c_str() : "?", classIndex(c), cs.confined.size(), cs.bound.size(),
+                            cs.seats, k);
         }
         loopSeatless = seatlessLoops(cfg, fn, {k_gpr_, k_xmm_, k_mask_}, am);
     }
@@ -4157,7 +4162,7 @@ void BeladyRun::headerTransitPressure(HeaderEntry& h, CFGBlock* B) {
                             if (vc == RegClass::XMM) { ++x; return; }
                             if (vc == RegClass::MASK) return;   // no transit drop for a mask
                             ++g;
-                            if (acrossCallGpr.count(vv)) ++gCallee;
+                            if (calleeOf(RegClass::GPR).bound.count(vv)) ++gCallee;
                         };
                         forEachLiveVReg(*liveness, regional, LB, i, countLive);
                         if (g > peakG) peakG = g;
@@ -4946,8 +4951,8 @@ void BeladyRun::settleEntrySet(BlockSweep& s) {
         // under k while being over it -- which is exactly how a colour failure
         // arrives with W looking healthy. Reporting only the total hides that.
         uint32_t wgCallee = 0, wxCallee = 0;
-        for (VReg v : Wg) if (acrossCallGpr.count(v)) ++wgCallee;
-        for (VReg v : Wx) if (calleeOf(RegClass::XMM).confined.count(v)) ++wxCallee;
+        for (VReg v : Wg) if (calleeOf(RegClass::GPR).bound.count(v)) ++wgCallee;
+        for (VReg v : Wx) if (calleeOf(RegClass::XMM).bound.count(v)) ++wxCallee;
         const uint32_t gSeats = calleeOf(RegClass::GPR).seats, xSeats = calleeOf(RegClass::XMM).seats;
         CFG_DEBUG_PRINT("BeladySpill",
             "Block %s%s: Wentry gpr=%zu/k=%u (acrossCall %u/budget %u)%s xmm=%zu/k=%u "
@@ -5026,7 +5031,7 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
             const CalleeSeats& cs = calleeOf(cls);
             auto calleeInW = [&]() -> uint32_t {
                 uint32_t n = 0;
-                for (VReg v : W) if (cs.confined.count(v)) ++n;
+                for (VReg v : W) if (cs.bound.count(v)) ++n;
                 return n;
             };
             // `incoming` is seated among the k - f registers its operands allow, so
@@ -5065,7 +5070,7 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
                 // count == budget would idle a callee-saved seat (the idle-CS
                 // anomaly). The two tests differ because the questions differ.
                 const uint32_t incomingSeat =
-                    (incoming != NO_REG && cs.confined.count(incoming)) ? 1u : 0u;
+                    (incoming != NO_REG && cs.bound.count(incoming)) ? 1u : 0u;
                 return calleeInW() + incomingSeat > cs.seats;
             };
             // Near the low bank's limit (D7: a value held below 16 has sixteen seats on a
@@ -5140,7 +5145,7 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
                     // would not terminate, so this is a preference tier above
                     // coldness rather than a filter.
                     const bool pinned = loopPinnedHas(B, cls, v);
-                    if (subBudgetDriving && !cs.confined.count(v)) continue;
+                    if (subBudgetDriving && !cs.bound.count(v)) continue;
                     if (crossDriving && lostOf(v).empty()) continue;
                     uint32_t d = nud.nextUse(B, pp, v);
                     bool cold = subBudgetDriving && kColdVictim &&
@@ -5209,7 +5214,7 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
                         pp, W.size(), k, driverName);
                 }
                 if (cfgDebugActive())
-                    traceEvictScan(B, W, pp, k, driverName, excluded, cs.confined, subBudgetDriving,
+                    traceEvictScan(B, W, pp, k, driverName, excluded, cs.bound, subBudgetDriving,
                                    crossDriving, victim);
                 if (victim == NO_REG) break;
                 size_t bn = B->irBlock->instructions.size();

@@ -1426,19 +1426,107 @@ TEST_CASE("BeladySpill: doubles live across a pair-return call are budgeted four
     CHECK(result.value() == 7);
 }
 
-// The lines of a listing that move a double between a register and the frame: a spill's
-// store, a reload, or a save around a call.
-static size_t frameDoubleMoves(const std::string& text) {
+// The lines of a listing that name the frame and contain `mnemonic` (empty: any instruction).
+static size_t frameLines(const std::string& text, const char* mnemonic) {
     size_t n = 0;
     for (size_t at = 0; at < text.size();) {
         const size_t eol = text.find('\n', at);
         const std::string line = text.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
         at = eol == std::string::npos ? text.size() : eol + 1;
-        if (line.find("movsd") != std::string::npos &&
+        if (line.find(mnemonic) != std::string::npos &&
             (line.find("[rsp") != std::string::npos || line.find("[rbp") != std::string::npos))
             ++n;
     }
     return n;
+}
+
+// The lines that move a double between a register and the frame: a spill's store, a reload, or
+// a save around a call.
+static size_t frameDoubleMoves(const std::string& text) { return frameLines(text, "movsd"); }
+
+// A call on a rare arm does not limit what a loop keeps in registers. The spiller once held every
+// value crossing ANY call to the callee-saved registers over its whole range (SysV has six), so
+// a copy loop's never-taken memcpy had regex's one-pass loop reload its tables' addresses for
+// every byte. In rare_copy the loop's values are saved in the arm that calls and nowhere else;
+// its remainders multiply through RAX:RDX, which a value kept in a volatile register because of
+// the rare call must stay off, or it is saved around every multiply instead. In hot_and_rare the
+// values that cross only the rare call leave the callee-saved registers to those that cross the
+// call every iteration makes: a value read each time from the frame is one read, not a store and
+// a reload around the hot call.
+TEST_CASE("BeladySpill: a call on a rare arm does not spill a loop's values",
+          "[belady][spill][regalloc][exec][regression]") {
+    const std::string src = R"(
+        import memory;
+        #noinline function rare_copy(const i64* a, const i64* b, i64* out, const u8* from, u8* to, const int n,
+                                     const int size) -> i64 {
+            i64 s0 = 1;
+            i64 s1 = 2;
+            i64 s2 = 3;
+            i64 s3 = 4;
+            for 0..n : k {
+                s0 += a[k] * s1;
+                s1 ^= b[k] + s2;
+                s2 += s3 ^ a[k];
+                s3 += s0 ^ b[k];
+                if (s3 % 1021 == 7) {
+                    if (s2 % 1021 == 9) { memcpy(to, from, size + k); }
+                }
+            }
+            out[0] = s0;
+            out[1] = s1;
+            out[2] = s2;
+            return s3;
+        }
+        #noinline function hot_and_rare(const i64* a, const u8* from, u8* to, const int n, const int size) -> i64 {
+            i64 s0 = 1;
+            i64 s1 = 2;
+            for 0..n : k {
+                const i64 t0 = a[k] * 3;
+                const i64 t1 = a[k] ^ 5;
+                const i64 t2 = a[k] + s0;
+                const i64 t3 = t0 - s1;
+                if (t2 % 1021 == 7) {
+                    if (t3 % 1021 == 9) { memcpy(to, from, size + 1); }
+                }
+                s0 += t0 ^ t1;
+                s1 += t2 ^ t3;
+                s0 ^= t2 - t1;
+                memcpy(to, from, size);
+            }
+            return s0 ^ s1;
+        }
+        function main() -> int {
+            i64<64> a;
+            i64<64> b;
+            i64<4> out;
+            u8<256> from;
+            u8<256> to;
+            for 0..64 : i { a[i] = i64(i) * 7 - 11; b[i] = i64(i) ^ 21; }
+            for 0..256 : i { from[i] = u8(i); to[i] = 0; }
+            int bad = 0;
+            if (rare_copy(&a[0], &b[0], &out[0], &from[0], &to[0], 64, 32) != -4474253662266303468) { bad += 1; }
+            if (hot_and_rare(&a[0], &from[0], &to[0], 64, 32) != -381632) { bad += 1; }
+            return bad;
+        }
+    )";
+    const std::string dump = asmOfZeroExit(src);
+    if (!testUsesSsaRegalloc() || g_testOptLevel < OptLevel::O2) return;
+
+    // The frame accesses of the blocks every iteration runs: the loop's body and its latch.
+    auto everyIteration = [&](const std::string& listing) {
+        size_t n = 0;
+        for (const ListingBlock& b : listingBlocks(listing))
+            if (isLoopLabel(b.label) || b.label.find("latch") != std::string::npos) n += frameLines(b.text, "");
+        return n;
+    };
+    const std::string rare = functionAsm(dump, "rare_copy@");
+    INFO("rare_copy:\n" << rare);
+    REQUIRE(!rare.empty());
+    CHECK(everyIteration(rare) == 0);
+    const std::string both = functionAsm(dump, "hot_and_rare@");
+    INFO("hot_and_rare:\n" << both);
+    REQUIRE(!both.empty());
+    CHECK(everyIteration(both) <= 3);
 }
 
 // A call takes a class's registers from the values held across it, and the spiller counts

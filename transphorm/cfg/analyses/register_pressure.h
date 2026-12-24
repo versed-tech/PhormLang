@@ -190,9 +190,24 @@ bool isCalleeConfiningSite(const Function* fn, const Instruction& I, RegCls file
 // sub-budget set, and for the GPRs the candidate set its cold/transit rules consider. A site
 // leaving no seat confines nothing: BeladySpill sends what crosses it to memory there. Nor does
 // an ABI call confine a vector wider than an xmm, which keeps no register across it.
+// `bound` takes the part of `out` that crosses a site bindsItsCrossers holds to: what a budget
+// counts. The rest crosses cold calls alone, and may sit in any register, saved around them.
 void collectCalleeConfined(CFG& cfg, const Function* fn, const SsaLivenessResult* live,
                            const RegionalLivenessResult* regional, RegCls file, uint32_t k,
-                           const std::function<uint32_t(const Instruction&)>& seatsAt, VRegSet& out);
+                           const std::function<uint32_t(const Instruction&)>& seatsAt, VRegSet& out,
+                           VRegSet& bound);
+
+// How often loop `L` iterates: its back edges' frequency. Not its header's, which also counts
+// the entries: in a loop not rotated (-O0) the body runs one exit less often than the header.
+// Reads BlockFrequencyAnalysis, run by the caller.
+uint64_t loopIterations(const LoopInfo* L);
+
+// Whether the values crossing site `I` in `B` must hold a callee-saved register wherever they
+// are live. A call that runs on fewer than cold-freq-pct of its innermost loop's iterations does
+// not bind them: saving each around it costs a store and a load there, less than the reload an
+// iteration that evicting it costs. An #asm block has no such bracket and always binds.
+// Reads BlockFrequencyAnalysis, run by the caller.
+bool bindsItsCrossers(const Function* fn, const CFGBlock* B, const Instruction& I);
 
 // The ONE definition of a "hot" block of a loop, and of a value "hot in an enclosing loop".
 // `cold-by-freq` (default): a block whose frequency is at least `cold-freq-pct` of its loop

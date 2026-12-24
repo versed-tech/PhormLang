@@ -24,9 +24,8 @@
 #include <stdexcept>
 #include <vector>
 
-namespace {
-
-} // namespace
+Flag kColdCallsUnbound{"cold-calls-unbound", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "a call run on fewer than cold-freq-pct of its loop's iterations does not hold the values crossing it to callee-saved registers over their whole range. Default ON"};
 
 void collectRegionDefsUses(const std::vector<CFGBlock*>& region,
                            std::unordered_set<VReg>& defs,
@@ -402,9 +401,32 @@ static bool vregInFile(VReg vr, const Function* fn, RegCls file) {
     throw std::logic_error("vregInFile: a register file out of range");
 }
 
+uint64_t loopIterations(const LoopInfo* L) {
+    uint64_t iterations = 0;
+    for (const CFGBlock* src : L->backEdgeSources) iterations += BlockFrequencyAnalysis::edgeFreq(src, L->header);
+    return iterations;
+}
+
+bool bindsItsCrossers(const Function* fn, const CFGBlock* B, const Instruction& I) {
+    static const bool coldCallsFree = kColdCallsUnbound.asBool();
+    static const uint64_t coldPct = static_cast<uint64_t>(kColdFreqPct.asInt());
+    if (!coldCallsFree || (fn && fn->asmPayloadOf(I))) return true;
+    const LoopInfo* L = B ? B->loop : nullptr;
+    if (!L || !L->header) return true;
+    const uint64_t iterations = loopIterations(L);
+    const bool binds = BlockFrequencyAnalysis::freq(B) * 100ull >= iterations * coldPct;
+    CFG_DEBUG_PRINT("CalleeConfined", "  %s: call in %s at %llu, loop %s iterates %llu: %s\n",
+                    fn ? fn->name.c_str() : "?", blockId(B).c_str(),
+                    static_cast<unsigned long long>(BlockFrequencyAnalysis::freq(B)), blockId(L->header).c_str(),
+                    static_cast<unsigned long long>(iterations),
+                    binds ? "binds its crossers' whole ranges" : "cold, its crossers are saved around it");
+    return binds;
+}
+
 void collectCalleeConfined(CFG& cfg, const Function* fn, const SsaLivenessResult* live,
                            const RegionalLivenessResult* regional, RegCls file, uint32_t k,
-                           const std::function<uint32_t(const Instruction&)>& seatsAt, VRegSet& out) {
+                           const std::function<uint32_t(const Instruction&)>& seatsAt, VRegSet& out,
+                           VRegSet& bound) {
     for (auto& blk0 : cfg.blocks) {
         if (!blk0->reachable) continue;
         const auto& in0 = blk0->irBlock->instructions;
@@ -416,6 +438,7 @@ void collectCalleeConfined(CFG& cfg, const Function* fn, const SsaLivenessResult
             // to go).
             if (!isCalleeConfiningSite(fn, in0[j], file, k) || seatsAt(in0[j]) == 0) continue;
             const bool abiCall = file == RegCls::Vec && InstrAccess::clobbersCallerSavedVectors(in0[j]);
+            const bool binds = bindsItsCrossers(fn, blk0.get(), in0[j]);
             auto record = [&](VReg vr) {
                 if (!x64::isVirtualReg(vr) || !vregInFile(vr, fn, file)) return;
                 if (abiCall && fn && widerThanXmm(fn->typeOf(vr).bytes)) return;
@@ -424,6 +447,7 @@ void collectCalleeConfined(CFG& cfg, const Function* fn, const SsaLivenessResult
                 // comment at BeladySpill's ipaClobber for why exempting them regressed
                 // pressure.
                 out.insert(vr);
+                if (binds) bound.insert(vr);
             };
             forEachLiveVReg(*live, regional, blk0.get(), j, [&](VReg vr) {
                 if (isLiveVReg(*live, regional, blk0.get(), j + 1, vr)) record(vr);
