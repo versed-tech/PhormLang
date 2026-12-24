@@ -1,17 +1,18 @@
 // The text of a generated table module (unicode_<area>_data.phorm): each array of a
-// table struct as a constant buffer, and one exported function that assembles the struct
-// from them. Constant buffers are static data -- no code runs per element, at compile time
-// or at program start -- so the table modules load them in their init. Used by
+// table struct as a constant buffer, and one exported function that returns the struct
+// viewing them. Constant buffers are static data and the struct holds only pointers and
+// lengths, so nothing is copied or built when a program starts. Used by
 // gen_unicode_tables.phorm to write the modules and by check_unicode_tables.phorm to
 // compare the tables a program loads against freshly built ones, through one rendering.
 
 import std;
+import span;
 import unicode_ucd;
 import unicode_core;
 import ucd_build_derived;
 
 // One generated module while it is rendered: the buffer declarations, and the statements
-// that fill the table `t` from them. `imports` is any import beyond std and unicode_ucd.
+// that point the table `t` at them. `imports` is any import beyond span and unicode_ucd.
 export struct TableFile {
     string imports;
     string data;
@@ -20,24 +21,24 @@ export struct TableFile {
 
 // The declaration of the constant buffer `sym` holding `v` (element type `elem`; `v` not
 // empty: a zero-length buffer is not a type). `prefix` is "" or "export ".
-export function<T> buffer_decl(string_view prefix, string_view elem, string_view sym, const T[]* v) -> string {
+export function<T> buffer_decl(string_view prefix, string_view elem, string_view sym, const span<const T> v) -> string {
     string out;
     out << prefix << "const " << elem << "<" << to_string(len(v)) << "> " << sym << " = [";
     for 0..len(v) : i {
         if (i % 20 == 0) { out << "\n   "; }
-        out << " " << to_string(size_t((*v)[i]));
+        out << " " << to_string(size_t(v[i]));
         if (i + 1 < len(v)) { out << ","; }
     }
     out << "\n];\n";
     return out;
 }
 
-// `v` as the buffer `sym` (element type `elem`), assigned to `path`. An empty array is
-// left out: it is the struct field's default.
-function<T> _emit_array(TableFile* f, string_view elem, string_view sym, string_view path, const T[]* v) {
+// `v` as the buffer `sym` (element type `elem`), viewed by `path`. An empty span is left
+// out: it is the struct field's default.
+function<T> _emit_array(TableFile* f, string_view elem, string_view sym, string_view path, const span<const T> v) {
     if (len(v) == 0) { return; }
     f.data << buffer_decl("", elem, sym, v);
-    f.body << "    " << path << " = " << sym << ";\n";
+    f.body << "    " << path << " = span<const " << elem << ">(&" << sym << "[0], " << len(v) << ");\n";
 }
 
 // A string literal for `s`. The UCD's names are ASCII identifiers, digits and `.`; anything
@@ -55,80 +56,51 @@ function _literal(string_view s) -> string {
 }
 
 // A names table as the buffers `<sym>_NAMES` (every name, row after row) and `<sym>_START`
-// (where each row begins), and the expression that rebuilds it (unicode_ucd.names_from).
-function _names_expr(TableFile* f, string_view sym, const string[][]* rows) -> string {
-    string[] flat;
-    u32[] start;
-    push(start, 0);
-    for rows : row {
-        for row : n { push(flat, *n); }
-        push(start, u32(len(flat)));
-    }
-    string names = string(sym) + "_NAMES";
-    string starts = string(sym) + "_START";
-    f.data << "const char*<" << to_string(len(flat)) << "> " << names << " = [";
-    for flat : n, i {
+// (where each row begins), viewed by `path`.
+function _emit_names(TableFile* f, string_view sym, string_view path, const NameTable* t) {
+    const size_t count = len(t.names);
+    const string names = string(sym) + "_NAMES";
+    f.data << "const char*<" << count << "> " << names << " = [";
+    for 0..count : i {
         if (i % 8 == 0) { f.data << "\n   "; }
-        f.data << " " << _literal(*n);
-        if (i + 1 < len(flat)) { f.data << ","; }
+        f.data << " " << _literal(t.names[i]);
+        if (i + 1 < count) { f.data << ","; }
     }
     f.data << "\n];\n";
-    f.data << "const u32<" << to_string(len(start)) << "> " << starts << " = [";
-    for start : s, i {
-        if (i % 20 == 0) { f.data << "\n   "; }
-        f.data << " " << to_string(size_t(*s));
-        if (i + 1 < len(start)) { f.data << ","; }
-    }
-    f.data << "\n];\n";
-    string e;
-    e << "names_from(&" << names << "[0], &" << starts << "[0], " << to_string(len(rows)) << ")";
-    return e;
+    f.body << "    " << path << ".names = span<char* const>(&" << names << "[0], " << count << ");\n";
+    _emit_array(f, "u32", string(sym) + "_START", string(path) + ".start", t.start);
 }
 
-function _emit_names(TableFile* f, string_view sym, string_view path, const string[][]* rows) {
-    if (len(rows) == 0) { return; }
-    string e = _names_expr(f, sym, rows);
-    f.body << "    " << path << " = " << e << ";\n";
-}
-
-function _emit_groupings(TableFile* f, string_view sym, string_view path, const PropertyGrouping[]* gs) {
-    if (len(gs) == 0) { return; }
-    string[][] names;
-    string[][] members;
-    for gs : g {
-        push(names, g.names);
-        push(members, g.members);
-    }
-    string n = _names_expr(f, string(sym) + "_NAMES", &names);
-    string m = _names_expr(f, string(sym) + "_MEMBERS", &members);
-    f.body << "    " << path << " = groupings_from(" << n << ", " << m << ");\n";
+function _emit_groups(TableFile* f, string_view sym, string_view path, const GroupTable* t) {
+    _emit_names(f, string(sym) + "_NAMES", string(path) + ".names", &t.names);
+    _emit_names(f, string(sym) + "_MEMBERS", string(path) + ".members", &t.members);
 }
 
 function _emit_range(TableFile* f, string_view sym, string_view path, const RangeTable* t) {
-    _emit_array(f, "u32", string(sym) + "_PAIRS", string(path) + ".pairs", &t.pairs);
-    _emit_array(f, "u32", string(sym) + "_STARTS", string(path) + ".starts", &t.starts);
+    _emit_array(f, "u32", string(sym) + "_PAIRS", string(path) + ".pairs", t.pairs);
+    _emit_array(f, "u32", string(sym) + "_STARTS", string(path) + ".starts", t.starts);
 }
 
 function _emit_stage(TableFile* f, string_view sym, string_view path, const StageTable* t) {
-    _emit_array(f, "u16", string(sym) + "_STAGE1", string(path) + ".stage1", &t.stage1);
-    _emit_array(f, "u8", string(sym) + "_STAGE2", string(path) + ".stage2", &t.stage2);
+    _emit_array(f, "u16", string(sym) + "_STAGE1", string(path) + ".stage1", t.stage1);
+    _emit_array(f, "u8", string(sym) + "_STAGE2", string(path) + ".stage2", t.stage2);
 }
 
 function _emit_simple(TableFile* f, string_view sym, string_view path, const SimpleCaseMap* m) {
-    _emit_array(f, "u32", string(sym) + "_FROM", string(path) + ".from", &m.from);
-    _emit_array(f, "u32", string(sym) + "_TO", string(path) + ".to", &m.to);
+    _emit_array(f, "u32", string(sym) + "_FROM", string(path) + ".from", m.from);
+    _emit_array(f, "u32", string(sym) + "_TO", string(path) + ".to", m.to);
 }
 
 function _emit_full(TableFile* f, string_view sym, string_view path, const FullCaseMap* m) {
-    _emit_array(f, "u32", string(sym) + "_FROM", string(path) + ".from", &m.from);
-    _emit_array(f, "u32", string(sym) + "_START", string(path) + ".start", &m.start);
-    _emit_array(f, "u32", string(sym) + "_DATA", string(path) + ".data", &m.data);
+    _emit_array(f, "u32", string(sym) + "_FROM", string(path) + ".from", m.from);
+    _emit_array(f, "u32", string(sym) + "_START", string(path) + ".start", m.start);
+    _emit_array(f, "u32", string(sym) + "_DATA", string(path) + ".data", m.data);
 }
 
 function _emit_sequence(TableFile* f, string_view sym, string_view path, const SequenceMap* m) {
-    _emit_array(f, "u32", string(sym) + "_FROM", string(path) + ".from", &m.from);
-    _emit_array(f, "u32", string(sym) + "_START", string(path) + ".start", &m.start);
-    _emit_array(f, "u32", string(sym) + "_DATA", string(path) + ".data", &m.data);
+    _emit_array(f, "u32", string(sym) + "_FROM", string(path) + ".from", m.from);
+    _emit_array(f, "u32", string(sym) + "_START", string(path) + ".start", m.start);
+    _emit_array(f, "u32", string(sym) + "_DATA", string(path) + ".data", m.data);
 }
 
 function _emit_segment(TableFile* f, string_view sym, string_view path, const SegmentProperty* p) {
@@ -146,9 +118,9 @@ function _module(string_view area, string_view type, string_view fn, TableFile* 
         << "// ============================================================================\n"
         << "//\n"
         << "// Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are\n"
-        << "// constant buffers; " << fn << "() assembles the " << type << " that unicode_" << area << " holds.\n"
+        << "// constant buffers; " << fn << "() returns the " << type << " viewing them.\n"
         << "\n"
-        << "import std;\n"
+        << "import span;\n"
         << "import unicode_ucd;\n"
         << f.imports
         << "\n"
@@ -165,7 +137,7 @@ function _module(string_view area, string_view type, string_view fn, TableFile* 
 export function render_gc(const GcTables* t) -> string {
     TableFile f;
     _emit_names(&f, "GC_VALUES", "t.values", &t.values);
-    _emit_groupings(&f, "GC_GROUPS", "t.groups", &t.groups);
+    _emit_groups(&f, "GC_GROUPS", "t.groups", &t.groups);
     _emit_range(&f, "GC_RANGES", "t.ranges", &t.ranges);
     _emit_stage(&f, "GC_LOOKUP", "t.lookup", &t.lookup);
     return _module("gc", "GcTables", "gc_tables", &f);
@@ -205,10 +177,10 @@ export function render_case(const CaseTables* t) -> string {
     _emit_full(&f, "CASE_FULL_UPPER", "t.full_upper", &t.full_upper);
     _emit_full(&f, "CASE_FULL_TITLE", "t.full_title", &t.full_title);
     _emit_full(&f, "CASE_FULL_FOLD", "t.full_fold", &t.full_fold);
-    _emit_array(&f, "u32", "CASE_ORBITS_CPS", "t.orbits.cps", &t.orbits.cps);
-    _emit_array(&f, "u32", "CASE_ORBITS_CLASS_OF", "t.orbits.class_of", &t.orbits.class_of);
-    _emit_array(&f, "u32", "CASE_ORBITS_START", "t.orbits.start", &t.orbits.start);
-    _emit_array(&f, "u32", "CASE_ORBITS_MEMBERS", "t.orbits.members", &t.orbits.members);
+    _emit_array(&f, "u32", "CASE_ORBITS_CPS", "t.orbits.cps", t.orbits.cps);
+    _emit_array(&f, "u32", "CASE_ORBITS_CLASS_OF", "t.orbits.class_of", t.orbits.class_of);
+    _emit_array(&f, "u32", "CASE_ORBITS_START", "t.orbits.start", t.orbits.start);
+    _emit_array(&f, "u32", "CASE_ORBITS_MEMBERS", "t.orbits.members", t.orbits.members);
     return _module("case", "CaseTables", "case_tables", &f);
 }
 
@@ -217,8 +189,8 @@ export function render_norm(const NormTables* t) -> string {
     _emit_stage(&f, "NORM_CCC", "t.ccc", &t.ccc);
     _emit_sequence(&f, "NORM_CANONICAL", "t.canonical", &t.canonical);
     _emit_sequence(&f, "NORM_COMPAT", "t.compat", &t.compat);
-    _emit_array(&f, "u64", "NORM_PAIR", "t.pair", &t.pair);
-    _emit_array(&f, "u32", "NORM_COMPOSITE", "t.composite", &t.composite);
+    _emit_array(&f, "u64", "NORM_PAIR", "t.pair", t.pair);
+    _emit_array(&f, "u32", "NORM_COMPOSITE", "t.composite", t.composite);
     _emit_stage(&f, "NORM_NFC_QC", "t.nfc_qc", &t.nfc_qc);
     return _module("norm", "NormTables", "norm_tables", &f);
 }
@@ -247,14 +219,14 @@ export function render_width(const StageTable* t) -> string {
     return _module("width", "StageTable", "width_table", &f);
 }
 
-// The derived SETS alone, as derived_sets() assembles them: what check_unicode_tables
+// The derived SETS alone, as derived_sets() returns them: what check_unicode_tables
 // compares, since the rest of the derived module is literals the compiler reads directly.
 function _derived_sets(TableFile* f, const DerivedSets* s) {
-    _emit_array(f, "u32", "DERIVED_WORD", "t.word.ranges", &s.word.ranges);
-    _emit_array(f, "u32", "DERIVED_SPACE", "t.space.ranges", &s.space.ranges);
-    _emit_array(f, "u32", "DERIVED_CASED", "t.cased.ranges", &s.cased.ranges);
-    _emit_array(f, "u32", "DERIVED_CASE_IGNORABLE", "t.case_ignorable.ranges", &s.case_ignorable.ranges);
-    _emit_array(f, "u32", "DERIVED_EMOJI", "t.emoji.ranges", &s.emoji.ranges);
+    _emit_array(f, "u32", "DERIVED_WORD", "t.word", s.word);
+    _emit_array(f, "u32", "DERIVED_SPACE", "t.space", s.space);
+    _emit_array(f, "u32", "DERIVED_CASED", "t.cased", s.cased);
+    _emit_array(f, "u32", "DERIVED_CASE_IGNORABLE", "t.case_ignorable", s.case_ignorable);
+    _emit_array(f, "u32", "DERIVED_EMOJI", "t.emoji", s.emoji);
 }
 
 export function render_derived_sets(const DerivedSets* s) -> string {
@@ -278,7 +250,7 @@ export function render_derived(const DerivedTables* t) -> string {
     TableFile f;
     f.imports << "import unicode_core;\n";
     _derived_sets(&f, &t.sets);
-    f.data << buffer_decl("export ", "u64", "WORD_LOW", &t.word_low);
+    f.data << buffer_decl("export ", "u64", "WORD_LOW", t.word_low);
     f.data << "export const u8 GC_ND = " << to_string(size_t(t.gc_nd)) << ";\n";
     for t.indices : v { _value_indices(&f, v); }
     return _module("derived", "DerivedSets", "derived_sets", &f);

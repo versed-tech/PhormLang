@@ -4,6 +4,7 @@
 
 import std;
 import unicode_ucd;
+import ucd_tables;
 
 // A property's names as PropertyAliases.txt lists them, short first.
 function _aliases(UcdLine[]* aliases, string_view prop) -> string[] {
@@ -19,19 +20,21 @@ export function build_props() -> BinaryTables {
     BinaryTables t;
     UcdLine[] aliases = ucd_lines("PropertyAliases.txt");
     char*[] files = ["PropList.txt", "DerivedCoreProperties.txt", "emoji/emoji-data.txt"];
+    string[][] names;
     u32[][] lists;
     for files : file {
         for ucd_rows(file) : row {
             if (len(row.fields) != 1) { continue; }   // InCB; Consonant -- an enumerated property
-            size_t v = len(t.names);
-            for t.names : names, i { if (names[1] == row.fields[0]) { v = i; } }
-            if (v == len(t.names)) {
-                push(t.names, _aliases(&aliases, row.fields[0]));
-                resize(lists, len(t.names));
+            size_t v = len(names);
+            for 0..len(names) : i { if (names[i][1] == row.fields[0]) { v = i; } }
+            if (v == len(names)) {
+                push(names, _aliases(&aliases, row.fields[0]));
+                resize(lists, len(names));
             }
             append_range(&lists[v], row.lo, row.hi);
         }
     }
+    t.names = keep(move(names));
     t.ranges = pack_ranges(lists);
     for files : file { verify_totals(file, &t.ranges, &t.names, 1); }
     return t;

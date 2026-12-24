@@ -1,0 +1,96 @@
+// Self-test: moving PART of a variable (a field, an element) leaves the variable the owner
+// of the rest. Its first field shares its address, and the move once retired the whole
+// variable's drop there: the other fields leaked at -O1 and -O2. And a `T&&` parameter the
+// callee drops leaves its source empty, as a move constructor does: without that a moved
+// field whose destructor does not clear was dropped twice, at every level. The runner's
+// allocation ledger (0 live) is half of every check.
+import array;
+import memory;
+import testkit;
+
+struct Pair {
+    int[] first;
+    int[] second;
+}
+
+function filled(int n) -> Pair {
+    Pair p;
+    push(&p.first, n);
+    push(&p.second, n + 1);
+    return p;
+}
+
+#noinline function first_field(int n) -> int[] {
+    Pair p = filled(n);
+    int[] out;
+    out = move(p.first);
+    return out;
+}
+
+#noinline function first_field_or_early(int n) -> int[] {
+    Pair p = filled(n);
+    int[] out;
+    if (n < 0) { return out; }
+    out = move(p.first);
+    return out;
+}
+
+#noinline function first_element(int n) -> int {
+    int[]<2> pair;
+    push(&pair[0], n);
+    push(&pair[1], n + 1);
+    const int[] got = move(pair[0]);
+    return got[0] + pair[1][0] + int(len(pair[0]));
+}
+
+#noinline function dropped_by_callee(int[]&& xs) -> int { return xs[0]; }
+
+#noinline function first_to_callee(int n) -> int {
+    Pair p = filled(n);
+    return dropped_by_callee(move(p.first)) + p.second[0];
+}
+
+// Counts its drops, and leaves its pointer set.
+int g_drops;
+struct Handle { u8* p; }
+destructor Handle {
+    if (this.p !=@ null) {
+        ++g_drops;
+        free(this.p);
+    }
+}
+
+struct Handles {
+    Handle first;
+    Handle second;
+}
+
+// Never reads `h`, so its register is in no instruction: drop elaboration's register table,
+// sized by the instructions, was written past its end (the compiler crashed).
+#noinline function drops_it(Handle&& h) -> void { }
+
+#noinline function handles_to_callee(bool first) -> void {
+    Handles h;
+    h.first.p =@ alloc(8);
+    h.second.p =@ alloc(8);
+    if (first) { drops_it(move(h.first)); } else { drops_it(move(h.second)); }
+}
+
+function drops_of(bool first) -> int {
+    g_drops = 0;
+    handles_to_callee(first);
+    return g_drops;
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    fails += eq_i("the first field moved out", first_field(3)[0], 3);
+    fails += eq_i("moved on one path: taken", first_field_or_early(4)[0], 4);
+    fails += eq_i("moved on one path: not taken", int(len(first_field_or_early(-1))), 0);
+    fails += eq_i("the first element moved out", first_element(3), 7);
+    fails += eq_i("the first field into a callee that drops it", first_to_callee(3), 7);
+    fails += eq_i("each handle dropped once, the first moved", drops_of(true), 2);
+    fails += eq_i("each handle dropped once, the second moved", drops_of(false), 2);
+    return fails;
+}

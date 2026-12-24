@@ -4625,22 +4625,14 @@ void IRGen::emitInlineZero(VReg destReg, size_t bytes) {
     // the scratch is zeroed with a dependency-breaking xor/vpxor idiom, never a
     // fill-byte broadcast.
     if (bytes == 0) return;
-    ZeroTier tier = classifyZeroTier(bytes);
+    bool isXmm = false;
+    const uint8_t scratchBytes = zeroTierScratchBytes(classifyZeroTier(bytes), isXmm);
     VReg tmp = NO_REG;
-    switch (tier) {
-        case ZeroTier::Scalar:  tmp = allocGprWord();   break;   // 8-byte chunk temp
-        case ZeroTier::Vec128:  tmp = allocXmmChunk(16); break;
-        case ZeroTier::Ymm:     tmp = allocXmmChunk(32); break;
-        case ZeroTier::Memzero: break;                     // no scratch: a call later
+    if (scratchBytes != 0) tmp = isXmm ? allocXmmChunk(scratchBytes) : allocGprWord();
+    emit(Instr::mem_zero(tmp, destReg, bytes));
+    if (tmp != NO_REG) {
+        if (isXmm) freeXmm(tmp); else freeGpr(tmp);
     }
-    Instruction mz;
-    mz.op  = OpRegistry::MEM_ZERO;
-    mz.rd  = tmp;                              // scratch temp (DEF) -- GPR / XMM
-    mz.rs1 = destReg;                          // dest address (USE) ; rs2 = none
-    mz.imm = static_cast<int64_t>(bytes);      // byte count
-    emit(mz);
-    if (tier == ZeroTier::Scalar) freeGpr(tmp);
-    else if (tmp != NO_REG)       freeXmm(tmp);
 }
 
 // =========================================================================

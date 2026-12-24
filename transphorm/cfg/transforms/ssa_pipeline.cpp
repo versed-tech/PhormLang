@@ -31,6 +31,7 @@
 #include <transphorm/type_registry.h>
 
 #include <transphorm/cfg/analyses/affine_iv.h>   // collectAffineIVs / LoopIV -- IndVars widening (IR structure)
+#include <transphorm/cfg/analyses/block_frequency.h>   // yieldSeatsToBound: bindsItsCrossers reads it
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/interference_graph.h>
 #include <transphorm/cfg/analyses/interference_query.h>   // phi-align skips an interfering member
@@ -1300,6 +1301,22 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls fi
                              !needsCall || crossesCall.count(vr) ? FORBID_ACROSS_CALL : FORBID_ACROSS_CLOBBER);
         lac.erase(vr);
     }
+    // A value kept must-callee by a site that takes the whole set may cross narrower ones too, and
+    // with no callee-saved register left it takes a caller-saved one: not one those write while
+    // another is free (relaxedLost), or it is saved around them as well. A loop's `mulhi` writes
+    // RAX:RDX every iteration, where the call that kept the value ran on a rare arm.
+    if (nFullMask + nSeatless > 0) {
+        std::unordered_map<VReg, PhysRegSet> narrower;
+        computeAcrossCallClobberMasks(cfg, am, file, narrower, true, nullptr);
+        for (const auto& [vr, clobbers] : narrower) {
+            if (!lac.count(vr)) continue;
+            const ColorSet lost = file == RegCls::Gpr ? x64::gprColorsOf(clobbers, useRsp) : x64::vecColorsOf(clobbers);
+            addColorsGrowing(relaxedLost, vr, lost - colorsOf(forbidden, vr));
+            addColorsGrowing(forbidden, vr, lost);
+            if (reasonsOut) vrU32::orGrowing(*reasonsOut, vr, FORBID_ACROSS_CLOBBER);
+            outcome(vr, clobbers, "must-callee, and off these while it has another seat");
+        }
+    }
     compileTrace("[refine] fn='%s' file=%s candidates=%zu relaxed=%zu fullmask=%zu seatless=%zu notInLac=%zu "
                  "lacSize=%zu",
                  fn->name.c_str(), regFileName(file), clobberOf.size(), nRelaxed, nFullMask, nSeatless, nNotInLac,
@@ -1345,7 +1362,63 @@ struct AcrossCallConstraintState {
     VRegToU32    reasonGpr;      // parallel ForbidReason bits for forbidGpr
     VRegToU32    reasonXmm;      // and for forbidXmm
     VRegToColors relaxedGpr, relaxedXmm;   // the refinement's own part of each (relaxedLost)
+    VRegSet      yieldingGpr, yieldingXmm;   // no longer in lacGpr / lacXmm (yieldSeatsToBound)
 };
+
+// The spiller counts against the callee-saved registers only the values bound to them
+// (bindsItsCrossers): one that crosses cold calls alone it may leave in a register beside a full
+// set of bound ones. Where the two together need more callee-saved registers than there are, the
+// unbound one gives way: it leaves `lac` for `yielding`, takes any register its forbids leave it
+// and is saved around its cold calls, so a bound value is never the one saved around a call its
+// loop makes on every iteration. A relaxed value (refineAcrossCallConstraints) that gives way
+// loses its preference for a callee-saved register instead.
+static void yieldSeatsToBound(CFG& cfg, AnalysisManager& am, RegCls file, uint32_t seats, VRegSet& lac,
+                              VRegToU32& reasons, VRegSet& yielding) {
+    const Function* fn = cfg.function;
+    if (!fn || lac.empty()) return;
+    const auto live = am.getResult<SsaLivenessAnalysis>(cfg);
+    if (!live) return;
+    am.getResult<BlockFrequencyAnalysis>(cfg);   // bindsItsCrossers reads freq()
+    const RegionalLivenessResult* regional = live->regionalIfEnabled(cfg, am);
+    VRegSet bound, coldOnly;
+    for (const bool binding : {true, false})
+        for (auto& blk : cfg.blocks) {
+            if (!blk->reachable) continue;
+            const auto& ins = blk->irBlock->instructions;
+            for (size_t i = 0; i < ins.size(); ++i) {
+                // A shift's or a divide's writes are a forbid of those registers, no claim to a
+                // callee-saved one (refineAcrossCallConstraints).
+                if (!isClobberSite(ins[i], file) || !InstrAccess::isFullClobberCall(ins[i].op)) continue;
+                if (bindsItsCrossers(fn, blk.get(), ins[i]) != binding) continue;
+                forEachLiveAcross(*live, regional, blk.get(), i, [&](VReg v) {
+                    const bool relaxed = v.num() < reasons.size() && (reasons[v.num()] & FORBID_ACROSS_CALL) != 0;
+                    if (!lac.count(v) && !relaxed) return;
+                    if (binding) bound.insert(v);
+                    else if (!bound.count(v)) coldOnly.insert(v);
+                });
+            }
+        }
+    if (bound.empty() || coldOnly.empty()) return;
+    VRegSet giveWay;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable) continue;
+        for (size_t i = 0; i <= blk->irBlock->instructions.size(); ++i) {
+            uint32_t nBound = 0;
+            VRegList cold;
+            forEachLiveVReg(*live, regional, blk.get(), i, [&](VReg v) {
+                if (coldOnly.count(v)) cold.push_back(v);
+                else if (lac.count(v) && bound.count(v)) ++nBound;
+            });
+            if (nBound > 0 && nBound + cold.size() > seats) giveWay.insert(cold.begin(), cold.end());
+        }
+    }
+    for (VReg v : giveWay) {
+        if (lac.erase(v)) yielding.insert(v);
+        else reasons[v.num()] = (reasons[v.num()] & ~FORBID_ACROSS_CALL) | FORBID_ACROSS_CLOBBER;
+        CFG_DEBUG_PRINT("CalleeConfined", "  %s: v%u crosses cold calls alone and yields its callee-saved seat\n",
+                        fn->name.c_str(), static_cast<unsigned>(v.num()));
+    }
+}
 
 //
 // `wantGpr` / `wantXmm` name the classes whose forbids are built: a class's half depends on
@@ -1373,11 +1446,19 @@ static AcrossCallConstraintState buildAcrossCallConstraints(
                                                  &st.reasonGpr);
         refineAcrossCallConstraints(cfg, am, RegCls::Gpr, useRsp, st.lacGpr, st.forbidGpr, &st.reasonGpr,
                                     st.relaxedGpr);
+        const ColorSet kept = ColorSet::below(allocatableGprCount(useRsp)) - x64::gprCallerSavedColors(useRsp);
+        yieldSeatsToBound(cfg, am, RegCls::Gpr, static_cast<uint32_t>(kept.count()), st.lacGpr, st.reasonGpr,
+                          st.yieldingGpr);
     }
     if (wantXmm) {
         st.forbidXmm = computeForbiddenXmmColors(cfg, am, st.reasonXmm);
         refineAcrossCallConstraints(cfg, am, RegCls::Vec, useRsp, st.lacXmm, st.forbidXmm, &st.reasonXmm,
                                     st.relaxedXmm);
+        const ColorSet kept = ColorSet::below(allocatableXmmCount()) - x64::vecCallerSavedColors();
+        // A file with no callee-saved register has no seat to yield.
+        if (!kept.empty())
+            yieldSeatsToBound(cfg, am, RegCls::Vec, static_cast<uint32_t>(kept.count()), st.lacXmm, st.reasonXmm,
+                              st.yieldingXmm);
     }
     return st;
 }
@@ -1397,12 +1478,14 @@ makeConstraintRecompute(bool useRsp, bool hardForbidShiftRcx) {
                 out.forbidReason = std::move(st.reasonGpr);
                 out.mustCalleeSaved = std::move(st.lacGpr);
                 out.relaxedLost = std::move(st.relaxedGpr);
+                out.savedAroundCalls = std::move(st.yieldingGpr);
                 break;
             case RegFile::XMM:
                 out.forbid = std::move(st.forbidXmm);
                 out.forbidReason = std::move(st.reasonXmm);
                 out.mustCalleeSaved = std::move(st.lacXmm);
                 out.relaxedLost = std::move(st.relaxedXmm);
+                out.savedAroundCalls = std::move(st.yieldingXmm);
                 break;
             case RegFile::MASK:   // no forbid: a crosser takes the spill-around-call path
                 out.mustCalleeSaved = std::move(st.lacMask);
@@ -1413,7 +1496,7 @@ makeConstraintRecompute(bool useRsp, bool hardForbidShiftRcx) {
 }
 
 // Apply the full colour-constraint surface to an IntegratedSpillColor. The main colourer
-// AND both recolour sites (phi-alignment, in-place-spill) must set the SAME eight
+// AND both recolour sites (phi-alignment, in-place-spill) must set the SAME
 // constraints. A recolour that dropped `setForbiddenColorsXmm` would let a value live
 // across an `#asm` XMM clobber be seated onto the clobbered register on the second
 // pass -> wrong FP result. Centralising the setter sequence makes it
@@ -1425,7 +1508,10 @@ static void applyColorConstraints(
         VRegToColors forbiddenGpr, VRegToColors forbiddenXmm,
         VRegToInt preferredGpr, VRegToInt preferredXmm,
         VRegToU32 forbidReasonGpr, VRegToU32 forbidReasonXmm,
-        VRegToColors relaxedLostGpr, VRegToColors relaxedLostXmm) {
+        VRegToColors relaxedLostGpr, VRegToColors relaxedLostXmm,
+        VRegSet savedAroundCallsGpr, VRegSet savedAroundCallsXmm) {
+    color.setSavedAroundCallsGpr(std::move(savedAroundCallsGpr));
+    color.setSavedAroundCallsXmm(std::move(savedAroundCallsXmm));
     color.setMustBeCalleeSavedGpr(std::move(mustCalleeSavedGpr));
     color.setMustBeCalleeSavedXmm(std::move(mustCalleeSavedXmm));
     color.setMustBeCalleeSavedMask(std::move(mustCalleeSavedMask));
@@ -12207,7 +12293,8 @@ void SsaPipeline::stageColorer(CFG& cfg, AnalysisManager& am,
         std::move(acc.forbidGpr), std::move(acc.forbidXmm),
         std::move(preferred.gpr), std::move(preferred.xmm),
         std::move(acc.reasonGpr), std::move(acc.reasonXmm),
-        std::move(acc.relaxedGpr), std::move(acc.relaxedXmm));
+        std::move(acc.relaxedGpr), std::move(acc.relaxedXmm),
+        std::move(acc.yieldingGpr), std::move(acc.yieldingXmm));
 }
 
 // `c`'s colouring as the pipeline's: its colour counts, its colour maps, and the values it

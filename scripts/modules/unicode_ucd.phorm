@@ -7,11 +7,17 @@
 // program compiles: tools/unicode_gen/gen_unicode_tables.phorm runs the builders once
 // and writes each area's tables as constant buffers into unicode_<area>_data.phorm,
 // which the table module loads. This module holds what both sides share: the table
-// types, the loaders the generated files call, and the UCD reader the builders (and the
-// self-tests that read UCD test files) use. The data directory is found through
-// `resolve_module`, i.e. the module search path. A missing or malformed file panics.
+// types and the UCD reader the builders (and the self-tests that read UCD test files)
+// use. The data directory is found through `resolve_module`, i.e. the module search path.
+// A missing or malformed file panics.
+//
+// THE TABLES ARE VIEWS. A field is a span of a constant buffer in the program's own data,
+// so a program that imports `unicode` (every one that imports `regex`) starts without
+// copying or building any of them. A builder's tables view arrays its process keeps
+// (tools/unicode_gen/ucd_tables.phorm).
 
 import std;
+import span;
 
 export const char* UCD_VERSION = "17.0.0";
 
@@ -36,37 +42,49 @@ export struct UcdRow {
 // and range r is [pairs[2r], pairs[2r+1]]. Each value's ranges are sorted and
 // disjoint, and adjacent ranges are merged.
 export struct RangeTable {
-    u32[] pairs;
-    u32[] starts;
+    span<const u32> pairs;
+    span<const u32> starts;
 }
 
 // A per-codepoint value in two stages: value(cp) = stage2[stage1[cp >> 8] * 256 + (cp & 255)].
 // Identical 256-codepoint blocks are stored once.
 export struct StageTable {
-    u16[] stage1;
-    u8[] stage2;
+    span<const u16> stage1;
+    span<const u8> stage2;
 }
 
-// One grouping value of an enumerated property (gc's L, LC, M, ...): its names, short
-// first, and the short names of its members, as PropertyValueAliases.txt lists them.
-export struct PropertyGrouping {
-    string[] names;
-    string[] members;
+// Rows of names: row v is names[start[v]] .. names[start[v + 1] - 1].
+export struct NameTable {
+    span<char* const> names;
+    span<const u32> start;   // one more than there are rows
+}
+
+// The number of rows, of names in row v, and row v's k-th name.
+export function len(const NameTable* t) -> size_t { return len(t.start) - 1; }
+export function name_count(const NameTable* t, size_t v) -> size_t { return t.start[v + 1] - t.start[v]; }
+export function name_at(const NameTable* t, size_t v, size_t k) -> string_view { return t.names[t.start[v] + k]; }
+
+// The grouping values of an enumerated property (gc's L, LC, M, ...), a row for each: its
+// names, short first, and the short names of its members, as PropertyValueAliases.txt
+// lists them.
+export struct GroupTable {
+    NameTable names;
+    NameTable members;
 }
 
 // ---- The tables, one struct per table module ----
 
 // General_Category (unicode_gc).
 export struct GcTables {
-    string[][] values;            // per value: names, short first ("Lu", "Uppercase_Letter")
-    PropertyGrouping[] groups;    // L, LC, M, N, P, S, Z, C and their member values
+    NameTable values;             // per value: names, short first ("Lu", "Uppercase_Letter")
+    GroupTable groups;            // L, LC, M, N, P, S, Z, C and their member values
     RangeTable ranges;            // codepoints of each value
     StageTable lookup;            // codepoint -> value index
 }
 
 // Age (unicode_age).
 export struct AgeTables {
-    string[][] values;  // per version, oldest first, then NA (unassigned): names, short
+    NameTable values;   // per version, oldest first, then NA (unassigned): names, short
                         // first ("6.0", "V6_0")
     RangeTable ranges;  // the codepoints each version assigned
     StageTable lookup;  // codepoint -> version
@@ -74,13 +92,13 @@ export struct AgeTables {
 
 // The binary properties (unicode_props).
 export struct BinaryTables {
-    string[][] names;   // per property: short name first ("WSpace", "White_Space", "space")
+    NameTable names;    // per property: short name first ("WSpace", "White_Space", "space")
     RangeTable ranges;  // the codepoints that have each property
 }
 
 // Script and Script_Extensions (unicode_script).
 export struct ScriptTables {
-    string[][] values;        // per script: names, short first ("Latn", "Latin")
+    NameTable values;         // per script: names, short first ("Latn", "Latin")
     RangeTable ranges;        // Script: the codepoints of each script
     StageTable lookup;        // codepoint -> Script
     RangeTable extensions;    // Script_Extensions: the codepoints whose extensions name each script
@@ -89,26 +107,26 @@ export struct ScriptTables {
 // Case mapping and folding (unicode_case).
 // One codepoint to one, sorted by `from`; a codepoint absent maps to itself.
 export struct SimpleCaseMap {
-    u32[] from;
-    u32[] to;
+    span<const u32> from;
+    span<const u32> to;
 }
 
 // One codepoint to several, sorted by `from`: from[i] maps to data[start[i] ..
 // start[i + 1]). A codepoint absent maps as its simple mapping does.
 export struct FullCaseMap {
-    u32[] from;
-    u32[] start;
-    u32[] data;
+    span<const u32> from;
+    span<const u32> start;
+    span<const u32> data;
 }
 
 // The simple-folding equivalence classes with more than one member ({K, k, U+212A}): the
 // codepoints a case-insensitive match treats as one. `cps` is sorted and cps[i] belongs to
 // class class_of[i]; class c's members are members[start[c] .. start[c + 1]).
 export struct FoldOrbits {
-    u32[] cps;
-    u32[] class_of;
-    u32[] start;
-    u32[] members;
+    span<const u32> cps;
+    span<const u32> class_of;
+    span<const u32> start;
+    span<const u32> members;
 }
 
 export struct CaseTables {
@@ -126,17 +144,17 @@ export struct CaseTables {
 // Normalization (unicode_norm).
 // A codepoint -> codepoint-sequence map: from[i] maps to data[start[i] .. start[i + 1]).
 export struct SequenceMap {
-    u32[] from;
-    u32[] start;
-    u32[] data;
+    span<const u32> from;
+    span<const u32> start;
+    span<const u32> data;
 }
 
 export struct NormTables {
     StageTable ccc;          // Canonical_Combining_Class
     SequenceMap canonical;   // full canonical decomposition (NFD)
     SequenceMap compat;      // full compatibility decomposition (NFKD), canonical included
-    u64[] pair;              // primary composites: (first << 21) | second, sorted ...
-    u32[] composite;         // ... and what each pair composes to
+    span<const u64> pair;       // primary composites: (first << 21) | second, sorted ...
+    span<const u32> composite;  // ... and what each pair composes to
     StageTable nfc_qc;       // NFC_Quick_Check: 0 Yes, 1 No, 2 Maybe
 }
 
@@ -144,7 +162,7 @@ export struct NormTables {
 // One enumerated property: its values (names, short first) and codepoint -> value index,
 // and each value's codepoint ranges (for \p{gcb=Extend} and the like).
 export struct SegmentProperty {
-    string[][] values;
+    NameTable values;
     StageTable lookup;
     RangeTable ranges;
 }
@@ -172,35 +190,9 @@ export const u8 LB_PF = 4;                  // General_Category Pf (a final quot
 export const u8 LB_EXTPICT_UNASSIGNED = 8;  // Extended_Pictographic and unassigned (gc Cn)
 
 export struct LineBreakTables {
-    string[][] values;   // the Line_Break values, names short first (PropertyValueAliases order)
+    NameTable values;    // the Line_Break values, names short first (PropertyValueAliases order)
     StageTable cls;      // codepoint -> resolved Line_Break value
     StageTable flags;    // codepoint -> LB_* bits
-}
-
-// ---- Loaders for the generated files ----
-
-// A names table from its generated form: row r is names[start[r] .. start[r + 1]), for
-// `rows` rows (start has rows + 1 entries).
-export function names_from(char* const* names, const u32* start, size_t rows) -> string[][] {
-    string[][] out;
-    for 0..rows : r {
-        string[] row;
-        for start[r]..start[r + 1] : k { push(row, string(names[k])); }
-        push(out, move(row));
-    }
-    return out;
-}
-
-// Groupings from their two generated names tables, one row per grouping in each.
-export function groupings_from(string[][] names, string[][] members) -> PropertyGrouping[] {
-    PropertyGrouping[] out;
-    for names : n, i {
-        PropertyGrouping g;
-        g.names = *n;
-        g.members = members[i];
-        push(out, move(g));
-    }
-    return out;
 }
 
 // ---- The UCD reader ----
@@ -342,142 +334,4 @@ export function unicode_data_rows() -> UcdRow[] {
         push(out, move(*row));
     }
     return out;
-}
-
-// Append [lo, hi] to one value's range list, built in ascending order, merging it with
-// the last range when they touch. Ranges arriving out of order or overlapping mean the
-// file is not the shape this reader assumes, so that panics.
-export function append_range(u32[]* l, u32 lo, u32 hi) {
-    size_t n = len(l);
-    if (n > 0) {
-        u32 last = (*l)[n - 1];
-        if (lo <= last) {
-            string m;
-            m << "unicode_ucd: range " << to_string(lo) << ".." << to_string(hi)
-              << " overlaps or precedes one ending at " << to_string(last);
-            panic(m);
-        }
-        if (lo == last + 1) {
-            (*l)[n - 1] = hi;
-            return;
-        }
-    }
-    push(l, lo);
-    push(l, hi);
-}
-
-// One RangeTable from each value's list of ranges (as append_range builds them).
-export function pack_ranges(u32[][] lists) -> RangeTable {
-    RangeTable t;
-    push(t.starts, 0);
-    for lists : l {
-        for l : x { push(t.pairs, x); }
-        push(t.starts, u32(len(t.pairs) / 2));
-    }
-    return t;
-}
-
-// Per-value ranges of a codepoint -> value-index array (CODEPOINT_LIMIT entries).
-export function ranges_by_value(u16[] vals, size_t nvalues) -> RangeTable {
-    u32[][] lists;
-    resize(lists, nvalues);
-    u32 run_lo = 0;
-    for 1..=CODEPOINT_LIMIT : cp {
-        if (cp < CODEPOINT_LIMIT && vals[cp] == vals[run_lo]) { continue; }
-        append_range(&lists[vals[run_lo]], run_lo, cp - 1);
-        run_lo = cp;
-    }
-    return pack_ranges(lists);
-}
-
-// Number of codepoints value `v` has in a RangeTable.
-export function value_codepoints(RangeTable* t, size_t v) -> u64 {
-    u64 n = 0;
-    for t.starts[v]..t.starts[v + 1] : r { n += t.pairs[2 * r + 1] - t.pairs[2 * r] + 1; }
-    return n;
-}
-
-// Check a table against the totals its source file states, for the totals whose value
-// has `columns` columns (a file can total another property's values too, as
-// DerivedCoreProperties totals Indic_Conjunct_Break's). A value the names do not know,
-// or a count that differs, panics: the file was read wrong, and the generator says so.
-export function verify_totals(string_view rel, RangeTable* t, string[][]* names, size_t columns) {
-    for ucd_totals(rel) : total {
-        if (len(total.fields) != columns) { continue; }
-        u16 v = value_index(names, total.fields[columns - 1]);
-        u64 have = value_codepoints(t, v);
-        if (have != total.count) {
-            string m;
-            m << "unicode_ucd: " << rel << " says " << total.fields[columns - 1] << " has "
-              << to_string(total.count) << " codepoints, the table has " << to_string(have);
-            panic(m);
-        }
-    }
-}
-
-// Two-stage lookup of a codepoint -> value-index array; every value must fit a u8.
-export function two_stage(u16[] vals) -> StageTable {
-    StageTable t;
-    umap<u64, u16> seen;   // block hash -> first stored block with it
-    for 0..(CODEPOINT_LIMIT >> 8) : block {
-        size_t base = block * 256;
-        u64 h = 14695981039346656037;   // FNV-1a over the block's values
-        for 0..256 : k {
-            u16 v = vals[base + k];
-            if (v > 255) { panic("unicode_ucd: two_stage value over 255"); }
-            h = (h ^ v) * 1099511628211;
-        }
-        u16 idx = 0;
-        if (try_get(seen, h, &idx)) {
-            size_t stored = idx;
-            stored *= 256;
-            for 0..256 : k {
-                if (t.stage2[stored + k] != vals[base + k]) { panic("unicode_ucd: two_stage hash collision"); }
-            }
-        } else {
-            idx = u16(len(t.stage2) / 256);
-            set(seen, h, idx);
-            for 0..256 : k { push(t.stage2, u8(vals[base + k])); }
-        }
-        push(t.stage1, idx);
-    }
-    return t;
-}
-
-// The values of an enumerated property in PropertyValueAliases.txt order, each as its
-// names (short name first, then the long name and any further aliases). Lines whose
-// comment lists members (`# Ll | Lm | Lo | Lt | Lu`) are groupings, not values, and are
-// returned by property_groupings instead.
-export function property_values(string_view prop) -> string[][] {
-    string[][] out;
-    for ucd_lines("PropertyValueAliases.txt") : line {
-        if (line.fields[0] != prop || find(line.comment, '|') != NPOS) { continue; }
-        string[] names;
-        for 1..len(line.fields) : i { push(names, line.fields[i]); }
-        push(out, move(names));
-    }
-    return out;
-}
-
-export function property_groupings(string_view prop) -> PropertyGrouping[] {
-    PropertyGrouping[] out;
-    for ucd_lines("PropertyValueAliases.txt") : line {
-        if (line.fields[0] != prop || find(line.comment, '|') == NPOS) { continue; }
-        PropertyGrouping g;
-        for 1..len(line.fields) : i { push(g.names, line.fields[i]); }
-        for split(line.comment, '|') : m { push(g.members, string(trim(m))); }
-        push(out, move(g));
-    }
-    return out;
-}
-
-// Index of `name` among the values' names; panics when absent (the UCD names a value
-// its own alias file does not list).
-export function value_index(string[][]* values, string_view name) -> u16 {
-    for values : names, v {
-        for names : n { if (n == name) { return u16(v); } }
-    }
-    string m;
-    m << "unicode_ucd: unknown property value '" << name << "'";
-    panic(m);
 }

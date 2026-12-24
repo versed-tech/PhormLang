@@ -10,6 +10,7 @@
 
 import std;
 import unicode_ucd;
+import ucd_tables;
 
 // One codepoint's mapping, as UnicodeData.txt's decomposition field states it.
 struct _Mapping {
@@ -29,16 +30,21 @@ function _expand(umap<u32, _Mapping>* raw, u32 cp, bool compat, u32[]* out) {
 }
 
 function _sequence_map(umap<u32, _Mapping>* raw, u32[] cps, bool compat) -> SequenceMap {
-    SequenceMap t;
-    push(t.start, 0);
+    u32[] from;
+    u32[] start = [0];
+    u32[] data;
     for cps : cp {
         u32[] full;
         _expand(raw, *cp, compat, &full);
         if (len(full) == 1 && full[0] == *cp) { continue; }   // no mapping of this kind
-        push(t.from, *cp);
-        for full : c { push(t.data, *c); }
-        push(t.start, u32(len(t.data)));
+        push(from, *cp);
+        for full : c { push(data, *c); }
+        push(start, u32(len(data)));
     }
+    SequenceMap t;
+    t.from = keep(move(from));
+    t.start = keep(move(start));
+    t.data = keep(move(data));
     return t;
 }
 
@@ -114,10 +120,14 @@ export function build_norm() -> NormTables {
         push(order, packed);
     }
     sort(order);
+    u64[] pair;
+    u32[] composite;
     for order : o {
         u64 i = *o & 0x3FFFFF;
-        push(t.pair, keyed[i]);
-        push(t.composite, sources[i]);
+        push(pair, keyed[i]);
+        push(composite, sources[i]);
     }
+    t.pair = keep(move(pair));
+    t.composite = keep(move(composite));
     return t;
 }

@@ -4150,6 +4150,8 @@ void expandPendingToDense(CFG& cfg, AnalysisManager& am, ClassState& cs)
         if (v.num() < nv) cs.mustBeCalleeSaved.set(v.num());
     }
     cs.pendingMustBeCalleeSaved.clear();
+    cs.setSavedAroundCalls(cs.pendingSavedAroundCalls);
+    cs.pendingSavedAroundCalls.clear();
     // VRegToColors / VRegToU32 / VRegToInt are dense vectors indexed by VReg ; the
     // pending* form is the same shape produced by the compute helpers.
     // Truncate/pad to nv (the BeladySpiller may mint fresh vregs above
@@ -4419,6 +4421,7 @@ void ClassColorRun::reseedAcrossCallConstraints()
         cs.forbidReason.resize(cs.numVars, 0u);
     cs.relaxedLost = std::move(rc.relaxedLost);
     if (cs.relaxedLost.size() < cs.numVars) cs.relaxedLost.resize(cs.numVars);
+    cs.setSavedAroundCalls(rc.savedAroundCalls);
     // Both callers reseed between colouring attempts, colours already reset: in a class with no
     // callee-saved colour the crossers are the values saved around calls, so mark the set just
     // rebuilt. Marked from the old set, a value crossing a call only after a spill round's renames

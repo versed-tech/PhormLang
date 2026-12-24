@@ -129,11 +129,15 @@ struct ClassState {
     VRegToColors relaxedLost;
     VRegToInt preferredColors;    // size numVars; -1 = no preferred
     BitVector spillAroundCall;    // size numVars; bit set = needs SPILL/RELOAD around CALLs
+    // The values that cross a call under no callee-saved requirement (yieldSeatsToBound): they
+    // colour as any other value, and are saved around a call that writes the colour they took.
+    BitVector savedAroundCalls;   // size numVars
 
     // Staging area : populated by the setters before colorClassIntegrated
     // runs (numVars unknown at that point). Entry expands these into the
     // dense forms above and clears them.
     VRegSet   pendingMustBeCalleeSaved;
+    VRegSet   pendingSavedAroundCalls;
     VRegToColors pendingForbiddenColors;
     VRegToU32 pendingForbidReason;   // parallel provenance for the above
     VRegToColors pendingRelaxedLost;
@@ -163,10 +167,17 @@ struct ClassState {
     bool     mustBeCallee(VReg v) const {
         return hasCalleeSaved() && v.num() < mustBeCalleeSaved.size() && mustBeCalleeSaved.test(v.num());
     }
-    // spillAroundCall cleared for a colouring attempt: empty, or in a class with no callee-saved
-    // colour every value crossing a call, since no colour it can take survives one.
+    // savedAroundCalls from the set staged or recomputed for the current numVars.
+    void     setSavedAroundCalls(const VRegSet& s) {
+        savedAroundCalls = BitVector(numVars);
+        for (VReg v : s)
+            if (v.num() < numVars) savedAroundCalls.set(v.num());
+    }
+    // spillAroundCall cleared for a colouring attempt: savedAroundCalls, and in a class with no
+    // callee-saved colour every value crossing a call, since no colour it can take survives one.
     void     resetSpillAroundCall() {
-        spillAroundCall = BitVector(numVars);
+        spillAroundCall = BitVector(numVars);   // a spill round may have grown numVars
+        spillAroundCall |= savedAroundCalls;
         if (!callerSaved.empty() && !hasCalleeSaved()) spillAroundCall |= mustBeCalleeSaved;
     }
 };
@@ -181,6 +192,7 @@ struct AcrossCallConstraints {
     VRegToU32 forbidReason;      // parallel ForbidReason bits; empty = unrecorded
     VRegSet   mustCalleeSaved;   // values still under the blanket rule
     VRegToColors relaxedLost;    // per-value colours only the across-call refinement forbids
+    VRegSet   savedAroundCalls;  // values taken off the blanket rule with no forbid in its place
 };
 
 // Remove every RELOAD whose result nothing reads (phi arguments count as reads),
@@ -262,6 +274,8 @@ public:
     void setForbidReasonGpr(VRegToU32 m) { gpr_.pendingForbidReason = std::move(m); }
     void setForbidReasonXmm(VRegToU32 m) { xmm_.pendingForbidReason = std::move(m); }
     void setForbiddenColorsXmm(VRegToColors m) { xmm_.pendingForbiddenColors = std::move(m); }
+    void setSavedAroundCallsGpr(VRegSet s) { gpr_.pendingSavedAroundCalls = std::move(s); }
+    void setSavedAroundCallsXmm(VRegSet s) { xmm_.pendingSavedAroundCalls = std::move(s); }
     void setRelaxedLostGpr(VRegToColors m) { gpr_.pendingRelaxedLost = std::move(m); }
     void setRelaxedLostXmm(VRegToColors m) { xmm_.pendingRelaxedLost = std::move(m); }
     void setPreferredColorsGpr(VRegToInt m) { gpr_.pendingPreferredColors = std::move(m); }

@@ -59,83 +59,44 @@ function _max_scalar_of_width(u32 nbytes) -> u32 {
 
 // The scalar values of `s` as disjoint UTF-8 byte-range sequences, in ascending
 // codepoint order; surrogates are never included (UTF-8 cannot encode them).
-// Port of regex-syntax's Utf8Sequences (RE2's, after Plan 9 grep).
+// The splits regex-syntax's Utf8Sequences makes (RE2's, after Plan 9 grep).
 export function utf8_sequences(const CodepointSet s) -> Utf8Sequence[] {
     Utf8Sequence[] out;
-    u32[] stack;   // pending ranges, as (lo, hi) pairs; popped from the back
+    reserve(out, 2 * range_count(s));
     for 0..range_count(s) : i {
-        size_t r = range_count(s) - 1 - i;   // push in reverse so the lowest pops first
-        push(stack, s.ranges[2 * r]);
-        push(stack, s.ranges[2 * r + 1]);
-    }
-    while (len(stack) > 0) {
-        u32 end = stack[len(stack) - 1];
-        u32 start = stack[len(stack) - 2];
-        resize(stack, len(stack) - 2);
-        bool emitted = false;
-        while (!emitted) {
-            if (start < 0xE000 && end > 0xD7FF) {   // straddles the surrogates: split around them
-                push(stack, 0xE000);
-                push(stack, end);
-                end = 0xD7FF;
+        u32 start = s.ranges[2 * i];
+        const u32 end = s.ranges[2 * i + 1];
+        while (start <= end) {
+            if (start >= 0xD800 && start < 0xE000) {
+                start = 0xE000;
                 continue;
             }
-            if (start > end) { break; }
-            bool split = false;
-            for u32(1)..u32(4) : w {
-                u32 max = _max_scalar_of_width(w);
-                if (start <= max && max < end) {   // spans two encoding widths
-                    push(stack, max + 1);
-                    push(stack, end);
-                    end = max;
-                    split = true;
-                    break;
-                }
-            }
-            if (split) { continue; }
-            if (end <= 0x7F) {
-                Utf8Sequence one;
-                one.len = 1;
-                one.lo[0] = u8(start);
-                one.hi[0] = u8(end);
-                push(out, one);
-                emitted = true;
-                continue;
-            }
-            for u32(1)..u32(4) : w {
-                u32 m = (u32(1) << (6 * w)) - 1;
-                if ((start & ~m) != (end & ~m)) {
-                    if ((start & m) != 0) {   // align the start up to a continuation-byte boundary
-                        push(stack, (start | m) + 1);
-                        push(stack, end);
-                        end = start | m;
-                        split = true;
-                        break;
-                    }
-                    if ((end & m) != m) {     // align the end down
-                        push(stack, end & ~m);
-                        push(stack, end);
-                        end = (end & ~m) - 1;
-                        split = true;
-                        break;
-                    }
-                }
-            }
-            if (split) { continue; }
+            const u32 last = _sequence_end(start, end);
             Utf8Sequence seq;
-            u8<4> a;
-            u8<4> b;
-            seq.len = utf8_encode(start, &a[0]);
-            utf8_encode(end, &b[0]);
-            for 0..seq.len : k {
-                seq.lo[k] = a[k];
-                seq.hi[k] = b[k];
-            }
+            seq.len = utf8_encode(start, &seq.lo[0]);
+            utf8_encode(last, &seq.hi[0]);
             push(out, seq);
-            emitted = true;
+            start = last + 1;
         }
     }
     return out;
+}
+
+// The last codepoint of the longest run from `start`, up to `end`, that one sequence of
+// byte ranges covers: one encoded width, no surrogate, and below the first byte that varies
+// every byte takes its whole range.
+function _sequence_end(u32 start, u32 end) -> u32 {
+    u32 last = _max_scalar_of_width(utf8_width(start));
+    if (start < 0xD800 && last > 0xD7FF) { last = 0xD7FF; }
+    if (end < last) { last = end; }
+    if (last <= 0x7F) { return last; }
+    for u32(1)..u32(4) : w {
+        const u32 m = (u32(1) << (6 * w)) - 1;
+        if ((start & ~m) == (last & ~m)) { break; }
+        if ((start & m) != 0) { return start | m; }        // up to where these bytes wrap
+        if ((last & m) != m) { last = (last & ~m) - 1; }   // or back to where they last did
+    }
+    return last;
 }
 
 // ----------------------------------------------------------------------------
@@ -163,12 +124,12 @@ export function general_category(u32 cp) -> u8 {
 
 // The short name of a General_Category value ("Lu").
 export function general_category_name(u8 gc) -> string_view {
-    return GC.values[gc][0];
+    return name_at(&GC.values, gc, 0);
 }
 
 // The long name of a General_Category value ("Uppercase_Letter").
 export function general_category_long_name(u8 gc) -> string_view {
-    return GC.values[gc][1];
+    return name_at(&GC.values, gc, 1);
 }
 
 // The value index of a General_Category value name, matched loosely.
@@ -198,12 +159,12 @@ export function script(u32 cp) -> u8 {
 
 // The short name of a Script value ("Latn").
 export function script_name(u8 sc) -> string_view {
-    return SCRIPTS.values[sc][0];
+    return name_at(&SCRIPTS.values, sc, 0);
 }
 
 // The long name of a Script value ("Latin").
 export function script_long_name(u8 sc) -> string_view {
-    return SCRIPTS.values[sc][1];
+    return name_at(&SCRIPTS.values, sc, 1);
 }
 
 // The value index of a Script name ("Latn", "Latin"), matched loosely.
@@ -245,10 +206,10 @@ export function binary_property_set(string_view name) -> Result<string, Codepoin
 // does).
 
 // The \w set, and whether `cp` is in it.
-export function word_set() -> CodepointSet { return DERIVED.word; }
+export function word_set() -> CodepointSet { return set_of_ranges(DERIVED.word); }
 export function is_word(u32 cp) -> bool {
     if (cp < 2048) { return ((WORD_LOW[size_t(cp >> 6)] >> u64(cp & 63)) & u64(1)) != 0; }
-    return contains(DERIVED.word, cp);
+    return in_ranges(DERIVED.word, cp);
 }
 
 // The \d set (Decimal_Number), and whether `cp` is in it.
@@ -256,8 +217,8 @@ export function digit_set() -> CodepointSet { return known(general_category_set(
 export function is_digit(u32 cp) -> bool { return general_category(cp) == GC_ND; }
 
 // The \s set (White_Space), and whether `cp` is in it.
-export function space_set() -> CodepointSet { return DERIVED.space; }
-export function is_space(u32 cp) -> bool { return contains(DERIVED.space, cp); }
+export function space_set() -> CodepointSet { return set_of_ranges(DERIVED.space); }
+export function is_space(u32 cp) -> bool { return in_ranges(DERIVED.space, cp); }
 
 // ----------------------------------------------------------------------------
 // Property lookup: what \p{...} matches
@@ -291,7 +252,7 @@ export function property_set(string_view name) -> Result<string, CodepointSet> {
         }
     }
     Result<string, CodepointSet> gc = _gc_query(name);
-    if (gc.tag == Result<string, CodepointSet>::ok) { return gc; }
+    if (gc.tag == Result<string, CodepointSet>::ok) { return move(gc); }
     size_t? sc = match_value(&SCRIPTS.values, name);
     if (sc.tag == Optional<size_t>::value) {
         return Result<string, CodepointSet>::ok(value_set(&SCRIPTS.extensions, sc.value));
@@ -299,7 +260,7 @@ export function property_set(string_view name) -> Result<string, CodepointSet> {
     NearestName n = name;
     consider_all(&n, &BINARY.names);
     consider_all(&n, &GC.values);
-    for GC.groups : g { for g.names : gn { consider(&n, gn); } }
+    consider_all(&n, &GC.groups.names);
     for _SPECIALS : s { consider(&n, *s); }
     consider_all(&n, &SCRIPTS.values);
     return Result<string, CodepointSet>::error(unknown_name("property", name, &n));
@@ -332,7 +293,7 @@ export function property_set(string_view name, string_view value) -> Result<stri
     if (b.tag == Optional<size_t>::value) {
         CodepointSet has = value_set(&BINARY.ranges, b.value);
         string v = loose_name_key(value);
-        if (v == "yes" || v == "y" || v == "true" || v == "t") { return Result<string, CodepointSet>::ok(has); }
+        if (v == "yes" || v == "y" || v == "true" || v == "t") { return Result<string, CodepointSet>::ok(move(has)); }
         if (v == "no" || v == "n" || v == "false" || v == "f") { return Result<string, CodepointSet>::ok(negate(has)); }
         string m;
         m << "a binary property's value is Yes or No (Y, True, T / N, False, F), not '" << value << "'";
@@ -362,14 +323,14 @@ export function age(u32 cp) -> u8 {
 
 // The name of an Age value ("6.0", or "NA").
 export function age_name(u8 a) -> string_view {
-    return AGE.values[a][0];
+    return name_at(&AGE.values, a, 0);
 }
 
 // The codepoints assigned by version `name` -- in it or any earlier version, as UTS #18
 // defines \p{Age=6.0}. "NA" is the unassigned codepoints.
 export function age_set(string_view name) -> Result<string, CodepointSet> {
     size_t v = value_of(&AGE.values, "Age", name)!;
-    if (AGE.values[v][0] == "NA") {
+    if (name_at(&AGE.values, v, 0) == "NA") {
         return Result<string, CodepointSet>::ok(value_set(&AGE.ranges, v));
     }
     CodepointSet s;
@@ -468,8 +429,8 @@ function _final_sigma(const string s, size_t pos, size_t after) -> bool {
     while (p > 0) {
         DecodedChar c = decode_before(s, p);
         p -= c.len;
-        if (c.valid && contains(DERIVED.case_ignorable, c.cp)) { continue; }
-        cased_before = c.valid && contains(DERIVED.cased, c.cp);
+        if (c.valid && in_ranges(DERIVED.case_ignorable, c.cp)) { continue; }
+        cased_before = c.valid && in_ranges(DERIVED.cased, c.cp);
         break;
     }
     if (!cased_before) { return false; }
@@ -477,8 +438,8 @@ function _final_sigma(const string s, size_t pos, size_t after) -> bool {
     while (q < len(s)) {
         DecodedChar c = decode_at(s, q);
         q += c.len;
-        if (c.valid && contains(DERIVED.case_ignorable, c.cp)) { continue; }
-        return !(c.valid && contains(DERIVED.cased, c.cp));
+        if (c.valid && in_ranges(DERIVED.case_ignorable, c.cp)) { continue; }
+        return !(c.valid && in_ranges(DERIVED.cased, c.cp));
     }
     return true;
 }
@@ -855,7 +816,7 @@ export function titlecase(const string s) -> string {
             DecodedChar c = decode_at(s, pos);
             if (seen) {
                 pos = _map_one(&out, s, pos, &CASE.full_lower, &CASE.lower, true);
-            } else if (c.valid && contains(DERIVED.cased, c.cp)) {
+            } else if (c.valid && in_ranges(DERIVED.cased, c.cp)) {
                 seen = true;
                 pos = _map_one(&out, s, pos, &CASE.full_title, &CASE.title, false);
             } else {
@@ -1104,7 +1065,7 @@ function _cluster_width(const string s, size_t start, size_t end, AmbiguousWidth
         }
         p += c.len;
     }
-    if (first.valid && contains(DERIVED.emoji, first.cp)) {
+    if (first.valid && in_ranges(DERIVED.emoji, first.cp)) {
         if (vs16) { return 2; }
         if (vs15) { return 1; }
     }

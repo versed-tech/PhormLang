@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; width_table() assembles the StageTable that unicode_width holds.
+// constant buffers; width_table() returns the StageTable viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const u16<4352> WIDTH_STAGE1 = [
@@ -1693,7 +1693,7 @@ const u8<29184> WIDTH_STAGE2 = [
 
 export function width_table() -> StageTable {
     StageTable t;
-    t.stage1 = WIDTH_STAGE1;
-    t.stage2 = WIDTH_STAGE2;
+    t.stage1 = span<const u16>(&WIDTH_STAGE1[0], 4352);
+    t.stage2 = span<const u8>(&WIDTH_STAGE2[0], 29184);
     return t;
 }

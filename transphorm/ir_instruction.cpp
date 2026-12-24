@@ -1272,6 +1272,15 @@ Instruction Instr::mem_copy(VReg scratch, VReg dst, VReg src, size_t bytes) {
     return mc;
 }
 
+Instruction Instr::mem_zero(VReg scratch, VReg dst, size_t bytes) {
+    Instruction mz;
+    mz.op  = OpRegistry::MEM_ZERO;
+    mz.rd  = scratch;                          // scratch temp (DEF) -- GPR / XMM / none
+    mz.rs1 = dst;                              // dest address (USE) ; rs2 = none
+    mz.imm = static_cast<int64_t>(bytes);      // byte count
+    return mz;
+}
+
 Instruction Instr::nop() {
     return Instruction{OpRegistry::NOP};
 }
