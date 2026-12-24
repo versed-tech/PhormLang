@@ -1685,6 +1685,9 @@ export struct Nfa {
     // nothing, assertions taken as holding. Set at compile (_nfa_never_empty); false --
     // the zero value -- claims nothing.
     bool never_empty;
+    // The pattern opens with a run over nearly anything (`.*`, `[^,]+`): a match most often
+    // starts right where a search does, so a search tries there first (_match_at_start).
+    bool opens_with_any;
     // The fewest bytes any match consumes (_nfa_min_len; 0 claims nothing): an input
     // shorter is rejected before any engine, as regex-automata's is_impossible does --
     // rebar's aws-keys needs ~64 bytes, and most of its lines are shorter.
@@ -3041,34 +3044,55 @@ function _collect_required_bytes_helper(Hir* h, int node_idx, u8[]* out) -> void
     // unconditionally required ; skip.
 }
 
+// The node a pattern opens with, inside its groups and at the head of its concatenations; -1
+// for none.
+function _hir_opening(Hir* h) -> int {
+    int idx = h.root;
+    while (true) {
+        idx = _hir_unwrap_groups(h, idx);
+        if (idx < 0 || idx >= len(h.nodes)) { return -1; }
+        HirNode* n = &h.nodes[idx];
+        if (n.body.tag != HirBody::Concat) { return idx; }
+        if (empty(n.body.Concat.kids)) { return -1; }
+        idx = n.body.Concat.kids[0];
+    }
+}
+
 // Does the HIR root start with ANCHOR_START_OF_LINE ?
-// (`^...` under the `m` flag). Walks through Group wrappers and
-// the head of a Concat. STRING-anchored `^` would also benefit,
+// (`^...` under the `m` flag). STRING-anchored `^` would also benefit,
 // but the search loop becomes a pos-0-only probe which is even
 // simpler -- handled separately by the existing engine paths
 // (anchored DFA fails fast after position 0).
 function _detect_leading_start_of_line(Hir* h) -> bool {
-    if (h.root < 0 || size_t(h.root) >= len(h.nodes)) { return false; }
-    int idx = h.root;
-    while (true) {
-        HirNode* n = &h.nodes[idx];
-        if (n.body.tag == HirBody::Group) {
-            idx = n.body.Group.child;
-            if (idx < 0 || idx >= len(h.nodes)) { return false; }
-            continue;
-        }
-        if (n.body.tag == HirBody::Anchor) {
-            return n.body.Anchor.kind == ANCHOR_START_OF_LINE;
-        }
-        if (n.body.tag == HirBody::Concat) {
-            HirChildren* cc = &n.body.Concat;
-            if (empty(cc.kids)) { return false; }
-            idx = cc.kids[0];
-            if (idx < 0 || idx >= len(h.nodes)) { return false; }
-            continue;
-        }
-        return false;
+    const int idx = _hir_opening(h);
+    return idx >= 0 && h.nodes[idx].body.tag == HirBody::Anchor &&
+           h.nodes[idx].body.Anchor.kind == ANCHOR_START_OF_LINE;
+}
+
+// Nfa.opens_with_any: a `*` or `+` over a class that leaves out at most FEW_LEFT_OUT bytes,
+// or in Unicode mode scalar values (the surrogates, which no text holds, aside).
+const u64 FEW_LEFT_OUT = 4, SURROGATES = 0x800;
+function _hir_opens_with_any(Hir* h) -> bool {
+    const int idx = _hir_opening(h);
+    if (idx < 0) { return false; }
+    HirNode* n = &h.nodes[idx];
+    int run = -1;
+    if (n.body.tag == HirBody::Star) { run = n.body.Star.child; }
+    if (n.body.tag == HirBody::Plus) { run = n.body.Plus.child; }
+    run = _hir_unwrap_groups(h, run);
+    if (run < 0) { return false; }
+    n =@ &h.nodes[run];
+    if (n.body.tag == HirBody::UClass) {
+        const u64 taken = codepoint_count(h.uclasses[n.body.UClass.uclass_idx]);
+        return taken + SURROGATES + FEW_LEFT_OUT > MAX_SCALAR;
     }
+    if (n.body.tag != HirBody::Class) { return false; }
+    const CharClass* cls = &h.classes[n.body.Class.class_idx];
+    u64 left_out = 0;
+    for 0..256 : b {
+        if (!_class_test(cls, u8(b))) { ++left_out; }
+    }
+    return left_out <= FEW_LEFT_OUT;
 }
 
 // Post-anchor literal : after `_detect_leading_start_of_line`
@@ -3999,6 +4023,7 @@ export function hir_to_nfa(Hir* h) -> Nfa {
         nfa.rare_byte_enabled = false;
     }
 
+    nfa.opens_with_any = _hir_opens_with_any(h);
     // Line-anchored start fast path.
     nfa.line_anchored_start = _detect_leading_start_of_line(h);
     if (nfa.line_anchored_start) {
@@ -8602,19 +8627,18 @@ function _dfa_accel_acts(u32 entry, size_t left) -> bool {
 // slow paths inline, the allocator spills the input and table pointers on every byte).
 // From `state` at `pos` to the first DFA_STEP_* event.
 // `last_match` is the position after the last byte whose target state carried the match
-// bit, or NPOS (the caller subtracts look-around's delay). `fresh`: consult `state`'s
-// acceleration entry before stepping. #noinline: inlined back into its caller, its live
+// bit, or NPOS (the caller subtracts look-around's delay). `state`'s own acceleration
+// entry is the caller's to consult. #noinline: inlined back into its caller, its live
 // set merges with the caller's slow paths again, which is what it exists to avoid.
 // The locals are the loop's registers: `why` is not the struct's field (a field is a
 // store and a reload every byte), and the indexes are size_t over a u8* (a char / int
 // index costs a sign-extend pair and a movsxd per step).
 #noinline function _dfa_inner(u32* trans, u8* class_ptr, u8* input, size_t pos, size_t end,
-                              u32 state, size_t nc, bool earliest, bool fresh) -> DfaStep {
+                              u32 state, size_t nc, bool earliest) -> DfaStep {
     size_t last_match = 0xffffffffffffffff;
     int why = DFA_STEP_END;
     // `row` is `state`'s row, carried beside it: an untagged id is its own row (_dfa_id).
     size_t row = size_t(state & DFA_ID_ROW);
-    if (fresh && _dfa_accel_acts(trans[row + nc], end - pos)) { why = DFA_STEP_ACCEL; }
     while (why == DFA_STEP_END && pos < end) {
         // Plain steps, four at a time while four bytes remain (regex-automata's unrolled
         // find_fwd): per byte the class load, the add and the table load, and one compare
@@ -8829,19 +8853,23 @@ function _dfa_run_body(LazyDfa* dfa, Nfa* nfa, char* input, size_t input_len, si
     // The hot loop is _dfa_inner, call-free and carrying only what it steps; everything
     // it returns for -- a transition to build, a dead state, an acceleration entry to
     // compute or act on, the first match in `earliest` mode -- is handled here.
-    // `fresh`: the start state's acceleration entry has not been consulted yet.
+    // `fresh`: `state` was entered here, so its acceleration entry has not been consulted.
     bool fresh = true;
     while (pos < input_len) {
-        DfaStep st = _dfa_inner(dfa.transitions.ptr, class_ptr, input, pos, input_len, state,
-                                nc, earliest, fresh);
+        int why = DFA_STEP_ACCEL;
+        if (!fresh || !_dfa_accel_acts(dfa.transitions[_dfa_row(state) + nc], input_len - pos)) {
+            DfaStep st = _dfa_inner(dfa.transitions.ptr, class_ptr, input, pos, input_len, state,
+                                    nc, earliest);
+            _prof_note(PROF_INNER_EXIT + st.why, u64(st.pos - pos));
+            why = st.why;
+            pos = st.pos;
+            state = st.state;
+            if (st.last_match != NPOS) { last_match_end = st.last_match - delay; }
+        }
         fresh = false;
-        _prof_note(PROF_INNER_EXIT + st.why, u64(st.pos - pos));
-        pos = st.pos;
-        state = st.state;
-        if (st.last_match != NPOS) { last_match_end = st.last_match - delay; }
-        if (st.why == DFA_STEP_END) { break; }
-        if (st.why == DFA_STEP_MATCH) { break; }   // earliest
-        if (st.why == DFA_STEP_MISS) {
+        if (why == DFA_STEP_END) { break; }
+        if (why == DFA_STEP_MATCH) { break; }   // earliest
+        if (why == DFA_STEP_MISS) {
             // DFA_UNKNOWN or DFA_DEAD at pos -- slow path.
             int cls = class_ptr[int(u8(input[pos]))];
             u32 next = dfa.transitions[_dfa_row(state) + cls];
@@ -9122,11 +9150,24 @@ function _dfa_begin_search(LazyDfa* dfa) -> void {
     }
 }
 
+// Whether a match starts at `pos` itself, and its end: no match at or after `pos` is further
+// left, so it is the search's answer, for one anchored run. False also where the DFA stops.
+function _match_at_start(Re* r, char* d, size_t n, size_t pos, size_t* end) -> bool {
+    if (!r._dfa.supported) { return false; }
+    *end = _dfa_run_at(&r._dfa, &r._nfa, d, n, pos);
+    return !_dfa_stopped(&r._dfa) && *end != NPOS;
+}
+
 // The leftmost-first match at or after `pos` (Rust's forward-then-reverse search): the
 // forward DFA's unanchored pass finds its END, the reverse DFA its start, reading back
 // from that end no further than `pos`. True with [*s, *e), or false: no match, or
 // *quit -- a DFA quit at its state cap, and the caller searches from `pos` its other way.
 function _lf_find(Re* r, char* d, size_t n, size_t pos, size_t* s, size_t* e, bool* quit) -> bool {
+    if (r._nfa.opens_with_any && _match_at_start(r, d, n, pos, e)) {
+        *s = pos;
+        *quit = false;
+        return true;
+    }
     if (!_lf_find_end(r, d, n, pos, s, e, quit)) { return false; }
     if (*s != size_t(0xffffffffffffffff)) { return true; }
     return _lf_find_start(r, d, n, pos, *e, s, e, quit);
@@ -10737,7 +10778,8 @@ function _find_match(char* d0, size_t n0, Re r) -> Optional<Match> {
     }
     case EngineKind::Glushkov: {
         Match m;
-        if (!_glushkov_span_from(&r, d0, n0, 0, &m.start, &m.end)) { Optional<Match> none; return none; }
+        bool at_start = r._nfa.opens_with_any;
+        if (!_glushkov_span_from(&r, d0, n0, 0, &at_start, &m.start, &m.end)) { Optional<Match> none; return none; }
         return Optional<Match>::value(m);
     }
     case EngineKind::LineAnchoredPure, EngineKind::LineAnchored, EngineKind::Prefilter, EngineKind::Dfa, EngineKind::Pike: {
@@ -10958,7 +11000,15 @@ function _find_all_litclass(Re* r, char* d0, size_t n0, CaptureSet* out) -> void
 // -- the last one for a greedy quantifier, the first for a lazy -- which Glushkov's position
 // sets do not record. The anchored DFA has it, and skips a self-loop run with one memchr
 // (rebar's cloud-flare-redos `.*.*=.*`: one 10 kB match); the Pike VM where the DFA is off.
-function _glushkov_span_from(Re* r, char* d, size_t n, size_t from, size_t* start, size_t* end) -> bool {
+//
+// While `at_start` holds, a match at `from` itself is tried first. A miss clears it: that run
+// may have read on to the end of the text, which a search made again and again must not.
+function _glushkov_span_from(Re* r, char* d, size_t n, size_t from, bool* at_start, size_t* start,
+                             size_t* end) -> bool {
+    if (*at_start) {
+        if (_match_at_start(r, d, n, from, end)) { *start = from; return true; }
+        *at_start = false;
+    }
     size_t first_end = 0;
     if (!_glushkov_find_end_from(&r._pnfa, d, n, from, &first_end)) { return false; }
     *start = _glushkov_find_start(&r._pnfa, d, first_end, from);
@@ -10983,7 +11033,9 @@ function _glushkov_span_from(Re* r, char* d, size_t n, size_t from, size_t* star
 // Every match's bounds through Glushkov (num_groups==0, no prefilter).
 function _find_all_glushkov_span(Re* r, char* d0, size_t n0, CaptureSet* out) -> void {
     size_t pos = 0, start = 0, end = 0;
-    while (pos <= n0 && _glushkov_span_from(r, d0, n0, pos, &start, &end)) {
+    bool at_start = r._nfa.opens_with_any;
+    while (_search_may_start(&r._nfa, pos, n0) &&
+           _glushkov_span_from(r, d0, n0, pos, &at_start, &start, &end)) {
         _cs_bounds(out, start, end);
         pos = _resume_after(&r._nfa, d0, n0, pos, end);
     }
@@ -11956,10 +12008,10 @@ function _count_matches(char* d0, size_t n0, Re r) -> int {
             return 0;
         }
         PikeState st;
-        _pike_init(&st, &r._nfa);
         int count = 0;
         size_t n = n0;
         if (r._nfa.prefilter_enabled) {
+            _pike_init(&st, &r._nfa);
             size_t pos = 0;
             while (pos < n) {
                 pos = _scan_prefilter(&r._nfa, d0, n, pos);
@@ -11994,6 +12046,7 @@ function _count_matches(char* d0, size_t n0, Re r) -> int {
                 pos = ends_only ? me : _resume_after(&r._nfa, d0, n0, ms, me);
             }
         }
+        _pike_init(&st, &r._nfa);
         while (pos <= n) {
             if (!_pike_run(&r._nfa, d0, n0, pos, &st)) { break; }
             ++count;

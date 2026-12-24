@@ -405,6 +405,33 @@ function _accel_runs_vs_pcre2() -> int {
     return bad;
 }
 
+// A pattern that opens with a run over nearly everything (Nfa.opens_with_any) is tried where
+// the search stands before the text is searched: where that try matches and where it fails, on
+// the first line and on a later one, greedy and lazy, and where a match may be empty.
+function _opening_run_vs_pcre2() -> int {
+    const auto OPENS = ["(?-u).*.*=.*", "(?-u).*?=", "(?-u).+=", "(?-u)[^,\n]*,", "(?-u)(.*)=(.*)", "(?-u)(?s).*=",
+                        ".*=.*", ".+?=.", "[^=]*=", "(?-u).*", "(?-u)[^z]*=[^z]*;"];
+    const auto OTHERS = ["(?-u)[a-z]*=", "(?-u)a.*=", "(?-u)(?:.*=)?x", "\\w*="];
+    const auto TEXTS = ["x=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "", "=", "no equals here", "\n\n=\n",
+                        "first\nsecond=2,\nthird\n\nlast=x", "a,b,,c=1,\n,d", "мир=ω,\nωμέγα\nx=мир", "a=b;z=c;\nq=zz=;"];
+    int bad = 0;
+    for OPENS : pattern {
+        for TEXTS : text { bad += _walk(*pattern, "", *text, true); }
+        if (!re_compile(*pattern, "").ok._nfa.opens_with_any) {
+            print(`  /{*pattern}/ is not seen to open with a run over anything`);
+            ++bad;
+        }
+    }
+    for OTHERS : pattern {
+        for TEXTS : text { bad += _walk(*pattern, "", *text, true); }
+        if (re_compile(*pattern, "").ok._nfa.opens_with_any) {
+            print(`  /{*pattern}/ is taken to open with a run over anything`);
+            ++bad;
+        }
+    }
+    return bad;
+}
+
 // On well-formed text a Unicode \b \B pattern runs on the lazy DFAs with scalar context
 // (LazyDfa.scalar_ctx) and neither quits on any search -- a quit falls back to the Pike
 // VM, which gives the same answer, so only this can tell a scalar context gone wrong (a
@@ -556,6 +583,7 @@ function main() -> int {
     fails += eq_i("the case-folded required literal agrees with PCRE2", _folded_required_vs_pcre2(), 0);
     fails += eq_i("the reverse DFA's blocks agree with PCRE2", _reverse_blocks_vs_pcre2(), 0);
     fails += eq_i("accelerated runs agree with PCRE2", _accel_runs_vs_pcre2(), 0);
+    fails += eq_i("a pattern opening with a run over anything agrees with PCRE2", _opening_run_vs_pcre2(), 0);
     // The shortest match, in bytes (Nfa.min_len: an input shorter is rejected up front).
     string[] mlp = ["abc", "a|bcd", "x{3,}y", "(?:ab)?c", "\\b\\w{2}\\b", "a*", "(?:мир|x)y"];
     int[] mlw = [3, 1, 4, 1, 2, 0, 2];

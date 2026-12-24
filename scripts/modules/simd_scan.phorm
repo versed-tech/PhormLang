@@ -1,9 +1,9 @@
 // simd_scan.phorm -- byte-buffer scans, as a LEAF module.
 //
-// Imports only `bits` (itself a leaf), so `string` can import it: string's `find` and regex's
-// prefilters share one memchr / memmem instead of a C++ intrinsic for one and a private copy
-// for the other. Its sibling `simd_lane` (a vector-lane API) is to come; these scans are the
-// byte-level users of what that will name. docs/plans/simd_modules.md.
+// Imports only `bits` and `memory` (leaves themselves), so `string` can import it: string's
+// `find` and regex's prefilters share one memchr / memmem instead of a C++ intrinsic for one
+// and a private copy for the other. Its sibling `simd_lane` (a vector-lane API) is to come;
+// these scans are the byte-level users of what that will name. docs/plans/simd_modules.md.
 //
 // Every scan returns `n` (the haystack length) for not found, as the C library's would return
 // a null pointer.
@@ -12,7 +12,8 @@
 // under a byte predicate becomes a broadcast, PCMPEQB and PMOVMSKB (Ssa::LoopIdiom, -O2;
 // vectorization.md E0). Only memmem_avx, the large-buffer kernel, is written in `#asm`.
 
-import bits;   // ctz, clz: the index of a match mask's lowest and highest set bit
+import bits;     // ctz, clz: the index of a match mask's lowest and highest set bit
+import memory;   // %@: an address's alignment
 
 // Byte rareness rank. Higher = MORE rare (better reject signal). Each entry is
 // `255 - BYTE_FREQUENCIES[b]`, rust-regex's table (aho-corasick
@@ -42,19 +43,38 @@ export const u8<256> RARE_BYTE_RANK = [
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
 ];
 
-// First index of `target` in src[0..n), or n. A 32-byte match mask per chunk,
-// then a scalar tail.
-export function memchr(const u8* src, size_t n, u8 target) -> size_t {
-    size_t i = 0;
+// Bit k set iff at[k], k < 32, is `target`.
+function _byte_mask32(const u8* at, u8 target) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        if (at[k] == target) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// memchr past its first chunk, n >= 32: aligned chunks (a load across two cache lines costs
+// two: a third of a long scan's time), then one that ends at n.
+#noinline function _memchr_rest(const u8* src, size_t n, u8 target) -> size_t {
+    size_t i = 32 - src %@ 32;
     while (i + 32 <= n) {
-        // Bit k set iff src[i + k] is the target byte.
-        size_t mask = 0;
-        for 0..32 : k {
-            if (src[i + k] == target) { mask |= size_t(1) << k; }
-        }
+        const size_t mask = _byte_mask32(src +@ i, target);
         if (mask != 0) { return i + ctz(mask); }
         i += 32;
     }
+    if (i >= n) { return n; }
+    const size_t last = _byte_mask32(src +@ (n - 32), target);
+    return last != 0 ? n - 32 + ctz(last) : n;
+}
+
+// First index of `target` in src[0..n), or n. A 32-byte match mask per chunk; the first is here,
+// small enough to be inlined where hits are close together. A text shorter than a chunk goes a
+// byte at a time.
+export function memchr(const u8* src, size_t n, u8 target) -> size_t {
+    if (n >= 32) {
+        const size_t first = _byte_mask32(src, target);
+        return first != 0 ? ctz(first) : _memchr_rest(src, n, target);
+    }
+    size_t i = 0;
     while (i < n) {
         if (src[i] == target) { return i; }
         ++i;

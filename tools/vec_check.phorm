@@ -46,7 +46,8 @@ function Expected(const char* fn, Vec vec) -> Expected {
 
 function expected() -> Expected[] {
     return [
-        Expected("simd_scan.memchr", Vec::Scan),
+        Expected("simd_scan.memchr", Vec::Window),   // the first chunk; the rest is _memchr_rest's
+        Expected("simd_scan._memchr_rest", Vec::Scan),
         Expected("simd_scan.memrchr", Vec::Window),   // backward: not widened further
         Expected("simd_scan.memmem_sse", Vec::Scan),
         Expected("simd_scan.ascii_prefix", Vec::Scan),
@@ -57,19 +58,18 @@ function expected() -> Expected[] {
         Expected("simd_scan.pair_mask_folded", Vec::Window),
         Expected("simd_scan._memmem_window", Vec::Window),
         Expected("simd_scan._memmem_fl", Vec::Packed),
-        Expected("string.split", Vec::Scan),
+        Expected("string.split", Vec::Window),   // memchr's first chunk, inlined, as in five of regex's
         Expected("string.to_lower", Vec::Widened),
         Expected("string.to_upper", Vec::Widened),
         Expected("unicode_utf8.utf8_feed_chunk", Vec::Scan),
         Expected("regex._batch_region", Vec::Scan),
         Expected("regex._first_byte_next_long", Vec::Scan),
         Expected("regex._scan_for_literal_ci", Vec::Scan),
-        Expected("regex._scan_for_literal_folded", Vec::Scan),
-        Expected("regex._find_all_litclass", Vec::Scan),
-        Expected("regex._find_all_reverse_inner", Vec::Scan),
-        Expected("regex._next_line_anchor_candidate", Vec::Scan),
-        Expected("regex._ss_scan_to_match", Vec::Scan),
-        Expected("regex._chain_fastpath_match_at_lineseg", Vec::Scan),
+        Expected("regex._scan_for_literal_folded", Vec::Window),
+        Expected("regex._find_all_litclass", Vec::Window),
+        Expected("regex._next_line_anchor_candidate", Vec::Window),
+        Expected("regex._ss_scan_to_match", Vec::Window),
+        Expected("regex._chain_fastpath_match_at_lineseg", Vec::Window),
         Expected("regex._scan_prefilter_literal", Vec::Window),
         Expected("regex._scan_for_letter_ci_asm", Vec::Window),
         Expected("regex._batch_mask_byte", Vec::Window),
@@ -197,8 +197,12 @@ function compile_log() -> Result<string, string> {
     if (r.tag == ProcResult<ProcessResult>::error) { return Result<string, string>::error(`cannot run {argv[0]}: {r.error}`); }
     const string said = bytes_to_string(&r.ok.stderr);
     if (r.ok.exit_code != 0) {
-        return Result<string, string>::error(`greph did not compile (exit {r.ok.exit_code}):\n` +
-                                             substr(said, len(said) > 2000 ? len(said) - 2000 : 0));
+        // The compiler's own messages, out of the vectorizers' logs around them ("[Slp] ...").
+        string why = `greph did not compile (exit {r.ok.exit_code}):\n`;
+        for split(said, '\n') : line {
+            if (!starts_with(line, "[")) { why << line << "\n"; }
+        }
+        return Result<string, string>::error(why);
     }
     return Result<string, string>::ok(said);
 }
