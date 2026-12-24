@@ -272,10 +272,11 @@ are not available on buffers.
 
 The \texttt{math} module (part of \texttt{std}) is written in Phorm: no C runtime library is
 involved, and its functions are inline, so the loop vectorizer can widen a loop that calls them.
-Nearly every function has a \texttt{double} and a \texttt{float} overload. \texttt{fmin},
-\texttt{fmax}, \texttt{isfinite}, \texttt{normal\_pdf} and \texttt{normal\_cdf} are
-\texttt{double} only (a \texttt{float} argument widens), and \texttt{erf\_exact} is
-\texttt{float} only.
+Nearly every function has a \texttt{double} and a \texttt{float} overload.
+\texttt{isfinite}, \texttt{normal\_pdf} and \texttt{normal\_cdf} are \texttt{double} only (a
+\texttt{float} argument widens), and \texttt{erf\_exact} is \texttt{float} only. A function of two
+arguments, one \texttt{float} and one \texttt{double} (a literal such as \texttt{2.0} included),
+takes its \texttt{double} overload.
 
 \begin{lstlisting}
 import std;

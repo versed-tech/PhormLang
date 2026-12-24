@@ -581,6 +581,10 @@ function classification() -> int {
     return fails;
 }
 
+// Which overload a call took, read from its result's type.
+function is_float(double x) -> bool { return false; }
+function is_float(float x) -> bool { return true; }
+
 function main() -> int {
     int fails = 0;
     fails += classification();
@@ -739,6 +743,18 @@ function main() -> int {
     fails += ok("fmax with a NaN is the other", fmax(nan, 1.0) == 1.0 && fmax(1.0, nan) == 1.0);
     fails += ok("fmin with a NaN is the other", fmin(nan, -1.0) == -1.0 && fmin(-1.0, nan) == -1.0);
     fails += ok("fmax of -inf and 0 is 0", fmax(-inf, 0.0) == 0.0);
+    // Two floats give a float; a float beside a double, or beside a double literal, gives a double.
+    const float three = 3.0f;
+    const float nanf = float(nan);
+    fails += ok("fmax of two floats is a float", is_float(fmax(2.0f, three)));
+    fails += ok("fmin of two floats is a float", is_float(fmin(2.0f, three)));
+    fails += ok("fmax 2f 3f is 3", fmax(2.0f, three) == 3.0f && fmax(three, 2.0f) == 3.0f);
+    fails += ok("fmin 2f 3f is 2", fmin(2.0f, three) == 2.0f && fmin(three, 2.0f) == 2.0f);
+    fails += ok("fmax of floats with a NaN is the other", fmax(nanf, three) == 3.0f && fmax(three, nanf) == 3.0f);
+    fails += ok("fmin of floats with a NaN is the other", fmin(nanf, three) == 3.0f && fmin(three, nanf) == 3.0f);
+    fails += ok("fmax of a float and a double is a double", !is_float(fmax(three, 4.0)));
+    fails += ok("fmax of a float and a double keeps the double", fmax(three, 3.0000000001) == 3.0000000001);
+    fails += ok("fmin of a double and a float keeps the double", fmin(2.9999999999, three) == 2.9999999999);
     fails += ok("isfinite of numbers", isfinite(0.0) && isfinite(-1e308) && isfinite(5e-324));
     fails += ok("isfinite of inf and NaN is false", !isfinite(inf) && !isfinite(-inf) && !isfinite(nan));
     return fails;

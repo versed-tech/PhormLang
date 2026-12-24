@@ -66,7 +66,17 @@ export #inline function fmax(double a, double b) -> double {
     if (b != b) { return a; }
     return a > b ? a : b;
 }
+export #inline function fmax(float a, float b) -> float {
+    if (a != a) { return b; }
+    if (b != b) { return a; }
+    return a > b ? a : b;
+}
 export #inline function fmin(double a, double b) -> double {
+    if (a != a) { return b; }
+    if (b != b) { return a; }
+    return a < b ? a : b;
+}
+export #inline function fmin(float a, float b) -> float {
     if (a != a) { return b; }
     if (b != b) { return a; }
     return a < b ? a : b;
