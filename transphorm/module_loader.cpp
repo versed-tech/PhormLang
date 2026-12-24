@@ -279,6 +279,9 @@ static std::atomic<uint64_t> g_specConsumeDistinct{0};// distinct specs consumed
 void ModuleLoader::noteSpecConsumed(const SpecEntry* e) {
     useTallyMarkUsed(UseTally::STORE_IR, e);   // every spec-store consumption passes here
     if (!compile_timing::enabled()) return;
+    // A cached module's spec is a reference into its image: nothing was serialized for it, so it
+    // is in none of the probe's counts.
+    if (e && e->payload.image) return;
     g_specConsumeTotal.fetch_add(1, std::memory_order_relaxed);
     if (e && !e->consumedOnce.exchange(true, std::memory_order_relaxed))
         g_specConsumeDistinct.fetch_add(1, std::memory_order_relaxed);
