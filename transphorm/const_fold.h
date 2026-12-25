@@ -46,8 +46,9 @@ using ConstLeafFn = std::function<ConstLeaf(const Node&)>;
 int64_t evalIntLiteral(const Node& literal, const TypeRegistry& types);
 
 // The value of a floating-point LITERAL node, rounded to its type's width (a float literal's
-// double is exact), parsed the way code generation parses it. A subnormal literal is its
-// correctly rounded value; one too large for its type throws, naming its location.
+// double is exact) and to float where it is written with an `f`, whatever its type; parsed the
+// way code generation parses it. A subnormal literal is its correctly rounded value; one too
+// large for its type throws, naming its location.
 double evalFpLiteral(const Node& literal);
 
 // `v` as a value of integral type `t`: truncated to its width and sign- or
