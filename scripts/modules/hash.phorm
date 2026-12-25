@@ -42,29 +42,11 @@ export function mix64(u64 a, u64 b) -> u64 {
 
 // --- What makes a type a key ---
 //
-// HASHABLE: the type has both a `hash` and an `==`. Whichever of the two is seen second
-// finds the other's trait and adds it.
-//
-// `_type_has_trait` is the intrinsic behind `macro`'s `has_trait`: `macro` imports `string`,
-// which imports this module.
-#trait "EQUATABLE";
-#trait "HASHES";
-#trait "HASHABLE";
-
-function _mark_hashes(Syntax type) -> void {
-    #addTrait type "HASHES";
-    if (_type_has_trait(type, "EQUATABLE")) { #addTrait type "HASHABLE"; }
-}
-
-#on_register<T> operator ==(T, T) -> bool {
-    #addTrait T "EQUATABLE";
-    if (_type_has_trait(T, "HASHES")) { #addTrait T "HASHABLE"; }
-}
-
-// A hash may return any 64-bit integer.
-#on_register<T> hash(T) -> size_t { _mark_hashes(T); }
-#on_register<T> hash(T) -> u64 { _mark_hashes(T); }
-#on_register<T> hash(T) -> i64 { _mark_hashes(T); }
+// A hash may return any 64-bit integer: meeting one of the declarations is enough.
+#trait<T> "HASHABLE" requires operator ==(T, T) -> bool, hash(T) -> size_t;
+#trait<T> "HASHABLE" requires operator ==(T, T) -> bool, hash(T) -> u64;
+#trait<T> "HASHABLE" requires operator ==(T, T) -> bool, hash(T) -> i64;
+#trait<T> "EQUATABLE" requires operator ==(T, T) -> bool;
 
 // One overload per integer type, all forwarding to the same mix.
 //

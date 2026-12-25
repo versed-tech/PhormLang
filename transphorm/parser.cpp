@@ -17,6 +17,7 @@
 #include <transphorm/registry_debug.h>      // OVERLOAD_LOG: a rejected template argument list
 #include <transphorm/registry_hooks.h>      // RegistryHook (#on_register)
 #include <transphorm/symbols.h>
+#include <transphorm/trait_requirements.h>  // TraitRequirements (#trait ... requires)
 #include <transphorm/type_registry.h>
 
 #include <stdexcept>
@@ -148,8 +149,18 @@ std::unique_ptr<Node> Parser::parseAssertDirective() {
     return node;
 }
 
-// Parse everything after the `#trait` directive keyword: `"NAME";` (the `;` optional).
+// Parse everything after the `#trait` directive keyword: `"NAME";` (the `;` optional), or
+// `<T> "NAME" requires ...`.
 std::string Parser::parseTraitDirective() {
+    if (current.lexeme == sym::OP_LT) {
+        // An enclosing generic's parameters stay in scope after the directive.
+        const auto enclosing = typeParamScope_;
+        const auto enclosingValues = valueParamScope_;
+        std::string err = parseTraitRequirements();
+        typeParamScope_ = enclosing;
+        valueParamScope_ = enclosingValues;
+        return err;
+    }
     if (current.type != Token::Type::STRING_LITERAL) {
         return "#trait: expected string literal for trait name";
     }
@@ -8370,6 +8381,72 @@ static bool mentionsType(TypeInfo::ConstPointer type, TypeInfo::ConstPointer sou
     return among(type->genericTypeArgs) || (!type->isStruct() && among(type->fields.types));
 }
 
+bool Parser::parseSignaturePattern(const std::string& directive, const std::vector<ISymbol>& typeParams,
+                                   SignaturePattern& pattern) {
+    if (matchKeyword("operator")) {
+        pattern.isOperator = true;
+        if (!parseOperatorSignature(pattern.name, false, nullptr, pattern.signature, pattern.fixity)) return false;
+    } else if (current.type == Token::Type::IDENTIFIER) {
+        pattern.name = current.lexeme;
+        advance();
+        pattern.signature = parseTypes(nullptr);
+        if (pattern.signature.empty()) return false;
+    } else {
+        reportError(directive + ": expected a function's name or `operator`");
+        return false;
+    }
+    for (size_t i = 0; i < typeParams.size(); ++i) {
+        const TypeInfo::ConstPointer param = lexer.callables().types().getTypeParam(i);
+        pattern.typeParams.push_back(param);
+        if (std::none_of(pattern.signature.begin(), pattern.signature.end(),
+                         [&](TypeInfo::ConstPointer t) { return mentionsType(t, param); })) {
+            reportError(directive + ": the signature does not use type parameter '" + typeParams[i].c_str() +
+                        "', so nothing would bind it");
+            return false;
+        }
+    }
+    return true;
+}
+
+// `<T> "NAME" requires operator ==(T, T) -> bool, hash(T) -> size_t;` (trait_requirements.h)
+std::string Parser::parseTraitRequirements() {
+    advance();  // consume '<'
+    std::vector<ISymbol> typeParams;
+    size_t valueParamCount = 0;
+    if (!parseCallableGenericParams("#trait", typeParams, valueParamCount)) return "";   // reported
+    if (typeParams.size() != 1 || valueParamCount != 0)
+        return "#trait: a trait is about one type, `#trait<T> \"NAME\" requires ...`";
+    if (current.type != Token::Type::STRING_LITERAL) return "#trait: expected string literal for trait name";
+
+    TraitRequirements declared;
+    declared.trait = current.lexeme;
+    advance();
+    if (current.lexeme != ISYM("requires"))
+        return "#trait: expected `requires` and the functions the trait needs after `#trait<T> \"NAME\"`";
+    advance();
+    do {
+        SignaturePattern pattern;
+        if (!parseSignaturePattern("#trait", typeParams, pattern)) return "";   // reported
+        declared.functions.push_back(std::move(pattern));
+    } while (matchPunct(","));
+    matchPunct(";");  // optional semicolon
+
+    const auto& types = lexer.callables().types();
+    const uint64_t known = types.traitBit(declared.trait);
+    if (known != 0 && !types.isTraitDerived(known))
+        return "#trait: trait '" + std::string(declared.trait.c_str()) + "' exists and is not one declared "
+               "with `requires`";
+    declared.sourceModule = moduleName_;
+    declared.declSequenceIndex = traitRequirementsCounter_++;
+    declared.ownUnit = true;
+    try {
+        lexer.callables().registerTraitRequirements(std::move(declared));
+    } catch (const std::runtime_error& e) {
+        return e.what();
+    }
+    return "";
+}
+
 // #on_register<T, ...> operator ==(T, T) -> bool { ... }
 // #on_register<T, ...> hash(T) -> size_t { ... }
 //
@@ -8391,33 +8468,11 @@ void Parser::parseOnRegisterDirective(Program* program) {
 
     RegistryHook hook;
     bool parsed = false;
-    if (valueParamCount != 0) {
-        reportError("#on_register binds types, not values");
-    } else if (matchKeyword("operator")) {
-        hook.isOperator = true;
-        parsed = parseOperatorSignature(hook.name, false, nullptr, hook.signature, hook.fixity);
-    } else if (current.type == Token::Type::IDENTIFIER) {
-        hook.name = current.lexeme;
-        advance();
-        hook.signature = parseTypes(nullptr);
-        parsed = !hook.signature.empty();
-    } else {
-        reportError("#on_register: expected a function's name or `operator`");
-    }
+    if (valueParamCount != 0) reportError("#on_register binds types, not values");
+    else parsed = parseSignaturePattern("#on_register", typeParams, hook.pattern);
     typeParamScope_.clear();
     valueParamScope_.clear();
     if (!parsed) return;
-
-    for (size_t i = 0; i < typeParams.size(); ++i) {
-        const TypeInfo::ConstPointer param = types.getTypeParam(i);
-        hook.typeParams.push_back(param);
-        if (std::none_of(hook.signature.begin(), hook.signature.end(),
-                         [&](TypeInfo::ConstPointer t) { return mentionsType(t, param); })) {
-            reportError(std::string("#on_register: the signature does not use type parameter '") +
-                        typeParams[i].c_str() + "', so nothing would bind it");
-            return;
-        }
-    }
 
     onRegisterParams_ = typeParams;
     auto body = parseBlock();

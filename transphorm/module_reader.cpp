@@ -2068,10 +2068,16 @@ bool ModuleReader::decodeInterfaceBody() {
     // #on_register hooks
     shape_.registryHooks.resize(hdr.registryHookCount);
     for (auto& hook : shape_.registryHooks) {
-        if (!read(hook.entry)) return false;
-        hook.signatureTypeIds.resize(hook.entry.signatureCount);
-        for (uint32_t& typeId : hook.signatureTypeIds)
-            if (!read(typeId)) return false;
+        if (!read(hook.entry) || !readSignaturePattern(hook.pattern)) return false;
+    }
+
+    // `#trait ... requires` declarations
+    shape_.traitRequirements.resize(hdr.traitRequirementsCount);
+    for (auto& declared : shape_.traitRequirements) {
+        if (!read(declared.entry)) return false;
+        declared.functions.resize(declared.entry.functionCount);
+        for (auto& f : declared.functions)
+            if (!readSignaturePattern(f)) return false;
     }
 
     // Trait registrations (#trait directives)
@@ -2142,6 +2148,24 @@ bool ModuleReader::decodeInterfaceBody() {
     if (!readStackFacts()) return false;
 
     return true;
+}
+
+bool ModuleReader::readSignaturePattern(ModuleShape::StoredSignaturePattern& stored) {
+    if (!read(stored.entry)) return false;
+    stored.signatureTypeIds.resize(stored.entry.signatureCount);
+    for (uint32_t& typeId : stored.signatureTypeIds)
+        if (!read(typeId)) return false;
+    return true;
+}
+
+SignaturePattern ModuleReader::signaturePatternOf(const ModuleShape::StoredSignaturePattern& stored) {
+    SignaturePattern pattern;
+    pattern.name = getString(stored.entry.nameStringId);
+    pattern.isOperator = stored.entry.isOperator != 0;
+    pattern.fixity = static_cast<Fixity>(stored.entry.fixity);
+    for (size_t p = 0; p < stored.entry.typeParamCount; ++p) pattern.typeParams.push_back(types_.getTypeParam(p));
+    for (uint32_t typeId : stored.signatureTypeIds) pattern.signature.push_back(resolveTypeId(typeId));
+    return pattern;
 }
 
 // SECTION_STACK_FACTS into shape_.stackFacts. An absent section is no summaries, not an error.
@@ -2436,18 +2460,29 @@ bool ModuleReader::resolveInterfaceBody(ModuleInterface& iface) {
     for (const auto& stored : shape_.registryHooks) {
         const RegistryHookEntry& entry = stored.entry;
         RegistryHook hook;
-        hook.name = getString(entry.nameStringId);
+        hook.pattern = signaturePatternOf(stored.pattern);
         hook.handlerName = getString(entry.handlerNameStringId);
         hook.sourceModule = (entry.sourceModuleStringId == 0)
             ? ISymbol() : getString(entry.sourceModuleStringId);
         hook.declSequenceIndex = entry.declSequenceIndex;
-        hook.isOperator = entry.isOperator != 0;
-        hook.fixity = static_cast<Fixity>(entry.fixity);
-        for (size_t p = 0; p < entry.typeParamCount; ++p) hook.typeParams.push_back(types_.getTypeParam(p));
-        for (uint32_t typeId : stored.signatureTypeIds) hook.signature.push_back(resolveTypeId(typeId));
-        PMOD_LOG("  RegistryHook: '" << hook.name.c_str() << "' src='" << hook.sourceModule.c_str()
+        PMOD_LOG("  RegistryHook: '" << hook.pattern.name.c_str() << "' src='" << hook.sourceModule.c_str()
                  << "' idx=" << hook.declSequenceIndex);
         iface.registryHooks.push_back(std::move(hook));
+    }
+
+    // `#trait ... requires` declarations
+    iface.traitRequirements.reserve(shape_.traitRequirements.size());
+    for (const auto& stored : shape_.traitRequirements) {
+        const TraitRequirementsEntry& entry = stored.entry;
+        TraitRequirements declared;
+        declared.trait = getString(entry.traitNameStringId);
+        declared.sourceModule = (entry.sourceModuleStringId == 0)
+            ? ISymbol() : getString(entry.sourceModuleStringId);
+        declared.declSequenceIndex = entry.declSequenceIndex;
+        for (const auto& f : stored.functions) declared.functions.push_back(signaturePatternOf(f));
+        PMOD_LOG("  TraitRequirements: '" << declared.trait.c_str() << "' src='" << declared.sourceModule.c_str()
+                 << "' idx=" << declared.declSequenceIndex << " functions=" << declared.functions.size());
+        iface.traitRequirements.push_back(std::move(declared));
     }
 
     // Trait registrations (#trait directives)
@@ -2912,11 +2947,19 @@ bool ModuleReader::skipInterfaceAfterGlobals(const InterfaceHeader& ifaceHeader)
         if (!read(entry)) return false;
     }
 
-    // Skip #on_register hooks, each entry followed by its signature's type ids
+    // Skip #on_register hooks, each entry followed by its signature
+    ModuleShape::StoredSignaturePattern skipped;
     for (uint32_t i = 0; i < ifaceHeader.registryHookCount; i++) {
         RegistryHookEntry entry;
+        if (!read(entry) || !readSignaturePattern(skipped)) return false;
+    }
+
+    // Skip `#trait ... requires` declarations, each entry followed by its signatures
+    for (uint32_t i = 0; i < ifaceHeader.traitRequirementsCount; i++) {
+        TraitRequirementsEntry entry;
         if (!read(entry)) return false;
-        readPos_ += entry.signatureCount * sizeof(uint32_t);
+        for (uint32_t f = 0; f < entry.functionCount; f++)
+            if (!readSignaturePattern(skipped)) return false;
     }
 
     // Skip trait entries

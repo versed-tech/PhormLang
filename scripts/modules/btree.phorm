@@ -32,11 +32,8 @@
 
 // What the search below asks of a key: `<` to order it and `==` to recognize it. The
 // containers assert both where the user names the key type.
-#trait "ORDERED";
-#trait "EQUATABLE";
-
-#on_register<T> operator <(T, T) -> bool { #addTrait T "ORDERED"; }
-#on_register<T> operator ==(T, T) -> bool { #addTrait T "EQUATABLE"; }
+#trait<T> "ORDERED" requires operator <(T, T) -> bool;
+#trait<T> "EQUATABLE" requires operator ==(T, T) -> bool;
 
 export const size_t _BT_ORDER = 10;
 export const size_t _BT_MAX_KEYS = 9;

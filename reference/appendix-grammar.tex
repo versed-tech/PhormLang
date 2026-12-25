@@ -288,6 +288,10 @@ typesuffix-directive ::= '#typesuffix' identifier suffix-tokens '=' type ';'
 -- registers T[], T? (Optional), T! (Result<string, T>) and T$ this way.
 
 trait-directive     ::= '#trait' string-literal ';'
+                      | '#trait' template-params string-literal
+                        'requires' hook-pattern {',' hook-pattern} ';'
+-- The second form takes one type parameter, which each pattern must use. `requires`
+-- is a word only here.
 add-trait-directive ::= '#addTrait' [template-params] type string-literal ';'
 
 on-register-directive ::= '#on_register' template-params hook-pattern block

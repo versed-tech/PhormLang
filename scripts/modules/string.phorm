@@ -1683,7 +1683,17 @@ function _decimal_into(char* buf, size_t end, u64 val) -> size_t {
     }
 }
 
+// PRINTABLE: a value of the type has a text of its own. `print`, `<<` and interpolation take
+// more than that: whatever converts to such a type prints as it, a pointer as its address.
+#trait<T> "PRINTABLE" requires to_string(T) -> string;
+
 export function to_string(int val) -> string { return to_string(i64(val)); }
+
+// A narrower integer would widen to `int` by itself, but PRINTABLE asks for the type's own.
+export function to_string(i8 val) -> string { return to_string(i64(val)); }
+export function to_string(i16 val) -> string { return to_string(i64(val)); }
+export function to_string(u8 val) -> string { return _to_string_unsigned(val); }
+export function to_string(u16 val) -> string { return _to_string_unsigned(val); }
 
 // Every unsigned width prints through here. Each needs its own overload: without one, u64
 // would bind the SIGNED i64 overload below and u32 the int one, so both would print negative
@@ -1701,8 +1711,8 @@ export function to_string(u32 val) -> string { return _to_string_unsigned(val); 
 
 // Signed 64-bit. Without this overload `i64` would bind the UNSIGNED size_t one
 // above, so every negative i64 would print as its two's-complement bit pattern:
-// `i64 y = i64(-5); print(`{y}`)` gives 18446744073709551611. Narrower signed
-// types widen to `int` and take the %d overload.
+// `i64 y = i64(-5); print(`{y}`)` gives 18446744073709551611. The narrower signed
+// types forward to it.
 export function to_string(i64 val) -> string {
     if (val >= 0) { return _to_string_unsigned(val); }
     // The magnitude in u64: -INT64_MIN does not fit an i64. `noinit` as in _to_string_unsigned:

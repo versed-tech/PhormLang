@@ -1076,9 +1076,97 @@ TEST_CASE("Macro - a generic over an array of a decorated payload keeps its dest
     CHECK(*result == 13);
 }
 
+// Each source, with a `main` added, fails to compile and says the text beside it.
+static void checkRefused(const std::vector<std::pair<const char*, const char*>>& cases) {
+    for (const auto& [source, expected] : cases) {
+        INFO(source);
+        Runtime rt;
+        const auto result = rt.run(Strng(source) + "\nfunction main() -> int { return 0; }\n", g_testOptLevel);
+        const std::string said = allDiagnostics(rt);
+        INFO(said);
+        CHECK_FALSE(result.has_value());
+        CHECK(said.find(expected) != std::string::npos);
+    }
+}
+
+TEST_CASE("trait requires - what the directive refuses", "[macro][trait_requires][error]") {
+    checkRefused({
+        {R"(#trait<T> "TR_A";)", "expected `requires`"},
+        {R"(#trait<T> "TR_A" requires;)", "expected a function's name or `operator`"},
+        {R"(#trait<T> "TR_A" requires f(int) -> int;)", "does not use type parameter 'T'"},
+        {R"(#trait<T> "TR_A" requires f(T) -> int, g(int) -> int;)", "does not use type parameter 'T'"},
+        {R"(#trait<T, U> "TR_A" requires f(T, U) -> int;)", "a trait is about one type"},
+        {R"(#trait<size_t N> "TR_A" requires f(int) -> int;)", "a trait is about one type"},
+        {R"(#trait "TR_A"; #trait<T> "TR_A" requires f(T) -> int;)", "is not one declared with `requires`"},
+        // It follows from the functions, so neither way of setting a trait may give it.
+        {R"(#trait<T> "TR_A" requires f(T) -> int;
+            #addTrait int "TR_A";)", "cannot be set by hand"},
+        {R"(#trait<T> "TR_A" requires f(T) -> int;
+            #on_register<T> g(T) -> int { #addTrait T "TR_A"; })", "cannot be set by hand"},
+        {R"(bool b = hasTrait<int>("PRINTABLE");)", "Unknown trait name 'PRINTABLE'"},
+    });
+}
+
+TEST_CASE("trait requires - a failed #assert names the missing function", "[macro][trait_requires][error]") {
+    checkRefused({
+        {R"(import umap;
+            struct Point { int x; };
+            operator ==(const Point a, const Point b) -> bool { return a.x == b.x; }
+            umap<Point, int> m;)",
+         "umap key type must be hashable. 'Point' is not HASHABLE: it has no `hash(Point) -> size_t`"},
+        {R"(import uset;
+            struct Point { int x; };
+            uset<Point> s;)",
+         "it has no `operator ==(Point, Point) -> bool` and no `hash(Point) -> size_t`"},
+        {R"(struct Token { int x; };
+            #trait<T> "TR_T" requires f(Token, T) -> T;
+            function<T> need(T x) -> void { #assert(hasTrait<T>("TR_T")); }
+            function use() -> void { need(1); })",
+         "it has no `f(Token, int) -> int`"},
+        {R"(#trait<T> "TR_B" requires f(T*) -> T*;
+            function<T> need(T x) -> void { #assert(hasTrait<T>("TR_B")); }
+            function use() -> void { need(1); })",
+         "#assert failed. 'int' is not TR_B: it has no `f(int*) -> int*`"},
+    });
+}
+
+// The second Runtime reads the first one's .pmod files: the declaration comes from there, and
+// through a module in between that saw only one of the two functions.
+TEST_CASE("trait requires - a declaration survives the pmod round trip", "[macro][trait_requires][modules]") {
+    const std::string tempDir = testTempDir().string();
+    std::ofstream(tempDir + "/test_traitreq_decl.phorm") << R"(
+        #trait<T> "TR_WEIGHED" requires tr_weigh(T) -> int, operator +(T, T) -> T;
+    )";
+    std::ofstream(tempDir + "/test_traitreq_between.phorm") << R"(
+        import test_traitreq_decl;
+        export struct Stone { int kg; };
+        export function tr_weigh(const Stone s) -> int { return s.kg; }
+        export function stone_weighed() -> bool { return hasTrait<Stone>("TR_WEIGHED"); }
+        export function int_weighed() -> bool { return hasTrait<int>("TR_WEIGHED"); }
+        export function tr_weigh(int n) -> int { return n; }
+    )";
+    for (int pass = 0; pass < 2; ++pass) {
+        INFO("pass " << pass);
+        Runtime rt;
+        searchModuleDir(rt, tempDir);
+        const auto result = rt.run(R"(
+            import test_traitreq_between;
+            operator +(const Stone a, const Stone b) -> Stone { return a; }
+            struct Air { int x; };
+            operator +(const Air a, const Air b) -> Air { return a; }
+            function main() -> int {
+                return (hasTrait<Stone>("TR_WEIGHED") ? 1 : 0) + (int_weighed() ? 10 : 0) +
+                       (stone_weighed() ? 100 : 0) + (hasTrait<Air>("TR_WEIGHED") ? 1000 : 0);
+            }
+        )", g_testOptLevel);
+        INFO(allDiagnostics(rt));
+        REQUIRE(result.has_value());
+        CHECK(*result == 11);
+    }
+}
+
 TEST_CASE("on_register - what the directive and its body refuse", "[macro][on_register][error]") {
-    // {source, a part of the message expected}
-    const std::pair<const char*, const char*> cases[] = {
+    checkRefused({
         {R"(#on_register f(int) -> int { })", "expected the type parameters it binds"},
         {R"(#on_register<T> f(int) -> int { })", "does not use type parameter 'T'"},
         {R"(#on_register<T, size_t N> f(T) -> int { })", "binds types, not values"},
@@ -1102,16 +1190,7 @@ TEST_CASE("on_register - what the directive and its body refuse", "[macro][on_re
             #endif)",
          "cannot run while the file is still being read"},
         {R"(bool b = hasTrait<int>("OR_NONE");)", "Unknown trait name 'OR_NONE'"},
-    };
-    for (const auto& [source, expected] : cases) {
-        INFO(source);
-        Runtime rt;
-        const auto result = rt.run(Strng(source) + "\nfunction main() -> int { return 0; }\n", g_testOptLevel);
-        const std::string said = allDiagnostics(rt);
-        INFO(said);
-        CHECK_FALSE(result.has_value());
-        CHECK(said.find(expected) != std::string::npos);
-    }
+    });
 }
 
 // The second Runtime reads the first one's .pmod files: the hook, its handler and the handler's

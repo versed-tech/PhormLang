@@ -1752,6 +1752,33 @@ void Runtime::exportGenericsToWriter(ModuleWriter& writer, TypeChecker& checker,
 }
 
 // Interface phase: the source AST of the module's concrete inlinable functions.
+// `hasTrait<T>("NAME")` asks about the functions in view, so a body has to carry its own module's
+// answer: asked again where an importer expands it, it would count that program's functions, and
+// say something else than the same function called out of line.
+static const ComptimeIntrinsicInfo* traitQuestion(const Node& n, const CallableRegistry& callables) {
+    const ComptimeIntrinsicInfo* info = callables.comptimeIntrinsicFor(n);
+    return info && n.call.callee->identifier.name == ISYM("hasTrait") ? info : nullptr;
+}
+
+static bool asksForTrait(const Node& n, const CallableRegistry& callables) {
+    if (traitQuestion(n, callables)) return true;
+    bool found = false;
+    n.forEachChild([&](const Node& c) { found = found || asksForTrait(c, callables); });
+    return found;
+}
+
+static void answerTraitQuestions(std::unique_ptr<Node>& n, CallableRegistry& callables) {
+    if (!n) return;
+    if (const ComptimeIntrinsicInfo* info = traitQuestion(*n, callables)) {
+        const bool has = info->eval(n->call.callee->identifier.explicitTypeArgs, n->call.args).i != 0;
+        auto answer = Node::makeLiteral(has ? sym::KW_TRUE : sym::KW_FALSE, callables.types().builtins().t_bool);
+        answer->locateUnlocated(n->getLocation());
+        n = std::move(answer);
+        return;
+    }
+    n->forEachChildSlot([&](std::unique_ptr<Node>& c) { answerTraitQuestions(c, callables); });
+}
+
 void Runtime::exportConcreteInlinesToWriter(ModuleWriter& writer, TypeChecker& checker,
                                             ISymbol moduleNameSym) {
 
@@ -1823,7 +1850,12 @@ void Runtime::exportConcreteInlinesToWriter(ModuleWriter& writer, TypeChecker& c
                   return symbolNameLess(a->mangledName, b->mangledName);
               });
     for (CallableInfo* ci : concreteInlines) {
-        writer.addGenericFunction(ci->name, *ci->declAst, ISymbol(), GFN_FUNCTION,
+        std::unique_ptr<Node> answered;
+        if (asksForTrait(*ci->declAst, callables)) {
+            answered = ci->declAst->clone();
+            answerTraitQuestions(answered, callables);
+        }
+        writer.addGenericFunction(ci->name, answered ? *answered : *ci->declAst, ISymbol(), GFN_FUNCTION,
                                   (ci->inlineHotOnly ? GFN_FLAG_HOT_ONLY : 0) |
                                   (exportedCallableName(checker, ci->name) ? GFN_FLAG_EXPORTED : 0));
     }
@@ -1870,13 +1902,19 @@ void Runtime::exportRegistrationsToWriter(ModuleWriter& writer) {
                                sigil.sourceModule, sigil.declSequenceIndex);
     }
 
-    // Export #on_register hooks, those of the imports included, in the same order.
-    std::vector<const RegistryHook*> hooks;
-    for (const auto& hook : callables.registryHooks()) hooks.push_back(hook.get());
-    std::sort(hooks.begin(), hooks.end(), [&](const RegistryHook* a, const RegistryHook* b) {
-        return byOrigin(a->sourceModule, a->declSequenceIndex, b->sourceModule, b->declSequenceIndex) < 0;
-    });
-    for (const RegistryHook* hook : hooks) writer.addRegistryHook(*hook);
+    // Export #on_register hooks and the traits' requirements, those of the imports included, in
+    // the same order.
+    const auto inOrder = [&](const auto& directives) {
+        std::vector<decltype(directives[0].get())> sorted;
+        for (const auto& directive : directives) sorted.push_back(directive.get());
+        std::sort(sorted.begin(), sorted.end(), [&](const auto* a, const auto* b) {
+            return byOrigin(a->sourceModule, a->declSequenceIndex, b->sourceModule, b->declSequenceIndex) < 0;
+        });
+        return sorted;
+    };
+    for (const RegistryHook* hook : inOrder(callables.registryHooks())) writer.addRegistryHook(*hook);
+    for (const TraitRequirements* declared : inOrder(callables.traitRequirements()))
+        writer.addTraitRequirements(*declared);
 
     // Export #typesuffix registrations so importers
     // can parse the postfix type pattern at parse time.
@@ -1911,8 +1949,8 @@ void Runtime::exportRegistrationsToWriter(ModuleWriter& writer) {
         // association carries the information; this would just be dead bytes
         // and a misleading line in the load trace.
         if (type->hasUnresolvedTypeParams()) return;
-        // Not what an #on_register gave it: an importer derives that again, when it asks.
-        for (const auto& traitName : types.getUserTraitNamesForFlags(type->flags & ~types.hookTraitsOf(type))) {
+        // Not what it has by the functions registered: an importer derives that again, when it asks.
+        for (const auto& traitName : types.getUserTraitNamesForFlags(type->flags & ~types.derivedTraitsOf(type))) {
             traitAssocs.push_back({name, module, traitName, false});
         }
     });

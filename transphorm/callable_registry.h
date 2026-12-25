@@ -10,6 +10,7 @@
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
 #include <transphorm/Strng.h>
 #include <transphorm/symbols.h>
+#include <transphorm/trait_requirements.h>   // TraitRequirements, SignaturePattern
 #include <transphorm/type_info.h>
 #include <transphorm/validation_registry.h>
 #include <transphorm/visible_set.h>
@@ -1441,9 +1442,17 @@ public:
     // or under an `#on_register`), and its own hooks being able to run.
     void noteTraitGivenHere(ISymbol trait) { traitsGivenHere_.insert(trait); }
     void setOwnHooksReady() { ownHooksReady_ = true; }
-    // Whether `type` has `trait`, what the hooks give it included: the one answer behind
+    // Whether `type` has `trait`, by the functions registered for it too: the one answer behind
     // hasTrait<T> and has_trait. Throws std::runtime_error for a name that is no trait.
     bool typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait);
+
+    // `#trait<T> "NAME" requires ...` (trait_requirements.h; the bodies are in
+    // trait_requirements.cpp). Identity as a hook's.
+    void registerTraitRequirements(TraitRequirements requirements);
+    const std::vector<std::unique_ptr<TraitRequirements>>& traitRequirements() const { return traitRequirements_; }
+    // Why `type` lacks a trait declared so: "'Point' is not HASHABLE: it has no `hash(Point) ->
+    // size_t`". Empty for a type that has it and for any other trait.
+    std::string missingForTrait(TypeInfo::ConstPointer type, ISymbol trait) const;
     // The end of `unit`'s check: the hooks over the functions `unit` declares, asked about or not.
     void runHooksForUnit(ISymbol unit);
 
@@ -1703,6 +1712,24 @@ private:
     void runOutstandingHooks();
     bool ownHooksReady_ = true;                       // false from an own hook's registration on
     std::unordered_set<ISymbol> traitsGivenHere_;
+
+    std::vector<std::unique_ptr<TraitRequirements>> traitRequirements_;
+    bool hasFunctionFor(const SignaturePattern& pattern, TypeInfo::ConstPointer type) const;
+    bool meetsTraitRequirements(TypeInfo::ConstPointer type, ISymbol trait) const;
+
+    // Adds a directive with an identity (sourceModule, declSequenceIndex), unless it is a
+    // re-import of one that is known. A script has no name to tell it from the one before it in
+    // the same registry, so an own directive replaces what holds its place.
+    template <typename Directive>
+    static void placeDirective(std::vector<std::unique_ptr<Directive>>& known, Directive declared) {
+        for (auto& at : known) {
+            if (at->sourceModule != declared.sourceModule || at->declSequenceIndex != declared.declSequenceIndex)
+                continue;
+            if (declared.ownUnit) *at = std::move(declared);
+            return;
+        }
+        known.push_back(std::make_unique<Directive>(std::move(declared)));
+    }
 
     // All registered callables (owns the memory)
     std::vector<std::unique_ptr<CallableInfo>> allCallables_;

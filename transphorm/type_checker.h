@@ -1750,15 +1750,9 @@ public:
     bool resolveComptimeAssert(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
                                const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
 
-    // Recursive compile-time expression evaluator.
-    // Returns {true, value} on success, {false, 0} if not evaluable at compile time.
-    std::pair<bool, int64_t> evalComptimeExpr(
-        const Node& expr,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
-
-    // The STRICT sibling of evalComptimeExpr, for a context that needs a real
+    // The STRICT sibling of ComptimeCondEval::evalExpr, for a context that needs a real
     // constant rather than a condition. An identifier naming nothing makes this
-    // FAIL, where evalComptimeExpr deliberately folds it to 0 -- an undefined name
+    // FAIL, where evalExpr deliberately folds it to 0 -- an undefined name
     // in an `#if` must be falsey, C-preprocessor style, and that is load-bearing.
     // A buffer length cannot live with the same rule: 0 is a legal length, so an
     // unresolved name silently produced a zero-element buffer. Same evaluator

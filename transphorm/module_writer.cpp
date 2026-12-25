@@ -777,16 +777,37 @@ void ModuleWriter::addLiteralSigil(ISymbol prefix, char open, char close, ISymbo
 
 void ModuleWriter::addRegistryHook(const RegistryHook& hook) {
     StoredRegistryHook stored;
-    stored.entry.nameStringId = getStringId(hook.name);
     stored.entry.handlerNameStringId = getStringId(hook.handlerName);
     stored.entry.sourceModuleStringId = hook.sourceModule.empty() ? 0 : getStringId(hook.sourceModule);
     stored.entry.declSequenceIndex = hook.declSequenceIndex;
-    stored.entry.isOperator = hook.isOperator ? 1 : 0;
-    stored.entry.fixity = static_cast<uint8_t>(hook.fixity);
-    stored.entry.typeParamCount = static_cast<uint16_t>(hook.typeParams.size());
-    stored.entry.signatureCount = static_cast<uint32_t>(hook.signature.size());
-    for (TypeInfo::ConstPointer t : hook.signature) stored.signatureTypeIds.push_back(getTypeId(t));
+    stored.pattern = storeSignaturePattern(hook.pattern);
     storedRegistryHooks_.push_back(std::move(stored));
+}
+
+void ModuleWriter::addTraitRequirements(const TraitRequirements& declared) {
+    StoredTraitRequirements stored;
+    stored.entry.traitNameStringId = getStringId(declared.trait);
+    stored.entry.sourceModuleStringId = declared.sourceModule.empty() ? 0 : getStringId(declared.sourceModule);
+    stored.entry.declSequenceIndex = declared.declSequenceIndex;
+    stored.entry.functionCount = static_cast<uint32_t>(declared.functions.size());
+    for (const SignaturePattern& f : declared.functions) stored.functions.push_back(storeSignaturePattern(f));
+    storedTraitRequirements_.push_back(std::move(stored));
+}
+
+ModuleWriter::StoredSignaturePattern ModuleWriter::storeSignaturePattern(const SignaturePattern& pattern) {
+    StoredSignaturePattern stored;
+    stored.entry.nameStringId = getStringId(pattern.name);
+    stored.entry.isOperator = pattern.isOperator ? 1 : 0;
+    stored.entry.fixity = static_cast<uint8_t>(pattern.fixity);
+    stored.entry.typeParamCount = static_cast<uint16_t>(pattern.typeParams.size());
+    stored.entry.signatureCount = static_cast<uint32_t>(pattern.signature.size());
+    for (TypeInfo::ConstPointer t : pattern.signature) stored.signatureTypeIds.push_back(getTypeId(t));
+    return stored;
+}
+
+void ModuleWriter::appendSignaturePattern(std::vector<uint8_t>& buffer, const StoredSignaturePattern& stored) {
+    append(buffer, stored.entry);
+    for (uint32_t typeId : stored.signatureTypeIds) append(buffer, typeId);
 }
 
 void ModuleWriter::addTypeSuffix(ISymbol binder, ISymbol suffixToken,
@@ -1524,6 +1545,7 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
     header.literalSigilCount = static_cast<uint32_t>(storedLiteralSigils_.size());
     header.typeSuffixCount = static_cast<uint32_t>(storedTypeSuffixes_.size());
     header.registryHookCount = static_cast<uint32_t>(storedRegistryHooks_.size());
+    header.traitRequirementsCount = static_cast<uint32_t>(storedTraitRequirements_.size());
     append(buffer, header);
 
     // Partition sanity: an INTERFACE entry must reference only interface ids
@@ -1672,10 +1694,16 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
         append(buffer, entry);
     }
 
-    // Write #on_register hooks, each entry followed by its signature's type ids
+    // Write #on_register hooks, each entry followed by its signature
     for (const auto& hook : storedRegistryHooks_) {
         append(buffer, hook.entry);
-        for (uint32_t typeId : hook.signatureTypeIds) append(buffer, typeId);
+        appendSignaturePattern(buffer, hook.pattern);
+    }
+
+    // Write `#trait ... requires` declarations, each entry followed by its signatures
+    for (const auto& declared : storedTraitRequirements_) {
+        append(buffer, declared.entry);
+        for (const auto& f : declared.functions) appendSignaturePattern(buffer, f);
     }
 
     // Write trait registrations (#trait directives)

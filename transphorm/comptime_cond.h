@@ -66,6 +66,10 @@ public:
 
     bool sawUndefined() const { return sawUndefined_; }
 
+    // What the types asked about lack for a `hasTrait` that answered no
+    // (CallableRegistry::missingForTrait), for the message of an `#assert` that failed.
+    const std::string& missingForTraits() const { return missingForTraits_; }
+
     // Fold an expression to a constant STRICTLY: an identifier that resolved to
     // nothing makes this fail, where evalExpr deliberately yields {true, 0} so an
     // undefined name is falsey in an `#if` (C-preprocessor behaviour, load-bearing).
@@ -100,4 +104,5 @@ private:
     DiagnosticEngine& diag_;
     VisibleModulesFn visible_;
     bool sawUndefined_ = false;   // an undefined comptime-define was referenced this eval
+    std::string missingForTraits_;
 };

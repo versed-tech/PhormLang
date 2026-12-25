@@ -681,7 +681,7 @@ TypeInfo::ConstPointer TypeRegistry::createType(TypeInfo::Kind kind, const std::
 // Built-in trait names, in order matching TypeInfo::Flags bit positions 0..N
 static const ISymbol BUILTIN_TRAIT_NAMES[] = {
     ISYM("BUILTIN"), ISYM("SIGNED"), ISYM("NUMERIC"), ISYM("INTEGRAL"),
-    ISYM("FLOATING_POINT"), ISYM("HANDLE"), ISYM("PRINTABLE"), ISYM("CONTAINER"),
+    ISYM("FLOATING_POINT"), ISYM("HANDLE"), ISYM("CONTAINER"),
     ISYM("CALLABLE"), ISYM("ITERABLE"), ISYM("KEY_VALUE"), ISYM("SET_LIKE"),
     ISYM("MATCH"), ISYM("HAS_CONSTRUCTOR"), ISYM("HAS_DESTRUCTOR"),
     // Structural properties. These have a NAME here so `hasTrait<T>("...")` and the
@@ -825,7 +825,6 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     bits_.INTEGRAL           = traitBit(ISYM("INTEGRAL"));
     bits_.FLOATING_POINT     = traitBit(ISYM("FLOATING_POINT"));
     bits_.HANDLE             = traitBit(ISYM("HANDLE"));
-    bits_.PRINTABLE          = traitBit(ISYM("PRINTABLE"));
     bits_.CONTAINER          = traitBit(ISYM("CONTAINER"));
     bits_.CALLABLE           = traitBit(ISYM("CALLABLE"));
     bits_.ITERABLE           = traitBit(ISYM("ITERABLE"));
@@ -857,16 +856,17 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     using K = TypeInfo::Kind;
     // BuiltinTypeId constants from module_format.h
 
-    // Common flag combinations (using cached bits). What a primitive can be compared or hashed
-    // with is not here: it earns HASHABLE, ORDERED and EQUATABLE as a struct does, from the
-    // functions and operators registered for it (the `hash` and `btree` modules' #on_register).
-    const uint64_t SIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.SIGNED | bits_.PRINTABLE;
-    const uint64_t UNSIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.PRINTABLE;
-    const uint64_t FLOAT_TYPE = bits_.BUILTIN | bits_.NUMERIC | bits_.FLOATING_POINT | bits_.PRINTABLE;
+    // Common flag combinations (using cached bits). What a primitive can be compared, hashed or
+    // printed with is not here: it earns HASHABLE, ORDERED, EQUATABLE and PRINTABLE as a struct
+    // does, from the functions and operators registered for it (the `#trait ... requires` of the
+    // `hash`, `btree` and `string` modules).
+    const uint64_t SIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.SIGNED;
+    const uint64_t UNSIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL;
+    const uint64_t FLOAT_TYPE = bits_.BUILTIN | bits_.NUMERIC | bits_.FLOATING_POINT;
 
     // Special types
     createType(K::PRIMITIVE, "size_t", sizeof(size_t), alignof(size_t), UNSIGNED_INT, TYPE_SIZE_T);
-    createType(K::PRIMITIVE, "bool", sizeof(bool), alignof(bool), bits_.BUILTIN | bits_.PRINTABLE, TYPE_BOOL);
+    createType(K::PRIMITIVE, "bool", sizeof(bool), alignof(bool), bits_.BUILTIN, TYPE_BOOL);
     createType(K::PRIMITIVE, "void", 0, 1, bits_.BUILTIN, TYPE_VOID);
 
     // Fixed-size signed integer types
@@ -2480,7 +2480,7 @@ void TypeRegistry::addTypeFlags(TypeInfo::ConstPointer type, uint64_t flags) {
     // We own the types in typeMap_, so const_cast is safe here
     auto* mutableType = const_cast<TypeInfo*>(type);
     mutableType->flags |= flags;
-    if (auto hooked = hookTraits_.find(type); hooked != hookTraits_.end()) hooked->second &= ~flags;
+    if (auto derived = derivedTraits_.find(type); derived != derivedTraits_.end()) derived->second &= ~flags;
 
     propagateTemplateFlagsToSpecializations(type, flags);
 }
@@ -2495,6 +2495,9 @@ std::string TypeRegistry::settableTraitBits(ISymbol traitName, uint64_t& bits) c
     if (bits == bits_.NONCOPYABLE)
         return "'NONCOPYABLE' is derived from the type's constructors and "
                "cannot be set by hand; delete the copy constructor instead";
+    if (isTraitDerived(bits))
+        return "'" + std::string(traitName.c_str()) + "' is declared with `requires` and cannot be "
+               "set by hand; define the functions it requires";
     // PINNED implies NONCOPYABLE and NONMOVABLE. An object whose address has been
     // observed can be neither duplicated nor relocated, and a move IS a relocation
     // (memcpy the bytes to the destination, zero the source). So `#addTrait T
@@ -2504,19 +2507,19 @@ std::string TypeRegistry::settableTraitBits(ISymbol traitName, uint64_t& bits) c
     return {};
 }
 
-void TypeRegistry::addHookTraits(TypeInfo::ConstPointer type, uint64_t bits) {
+void TypeRegistry::addDerivedTraits(TypeInfo::ConstPointer type, uint64_t bits) {
     const uint64_t fresh = bits & ~type->flags;
-    const uint64_t before = hookTraitsOf(type);
+    const uint64_t before = derivedTraitsOf(type);
     addTypeFlags(type, bits);
-    if (before | fresh) hookTraits_[type] = before | fresh;
+    if (before | fresh) derivedTraits_[type] = before | fresh;
 }
 
-uint64_t TypeRegistry::hookTraitsOf(TypeInfo::ConstPointer type) const {
-    const auto own = hookTraits_.find(type);
-    uint64_t bits = own == hookTraits_.end() ? 0 : own->second;
+uint64_t TypeRegistry::derivedTraitsOf(TypeInfo::ConstPointer type) const {
+    const auto own = derivedTraits_.find(type);
+    uint64_t bits = own == derivedTraits_.end() ? 0 : own->second;
     if (!type->genericBase.empty())
         if (const auto* tmpl = findGenericTemplate(type->genericBase, type->module))
-            if (const auto shared = hookTraits_.find(tmpl->templateTypeInfo); shared != hookTraits_.end())
+            if (const auto shared = derivedTraits_.find(tmpl->templateTypeInfo); shared != derivedTraits_.end())
                 bits |= shared->second;
     return bits;
 }

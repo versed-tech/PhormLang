@@ -528,7 +528,8 @@ struct InterfaceHeader {
     uint32_t genericAliasCount;     // Generic type aliases (using<T> Name = ...)
     uint32_t literalSigilCount;     // #literal directive registrations (prefix, open, close, handler)
     uint32_t typeSuffixCount;       // #typesuffix directive registrations (binder, suffix token, rhs type)
-    uint32_t registryHookCount;     // #on_register directives (name, signature, handler)
+    uint32_t registryHookCount;     // #on_register directives (handler, signature)
+    uint32_t traitRequirementsCount; // `#trait ... requires` directives (trait name, signatures)
 };
 
 // SECTION_INTERNAL_META header. The non-exported globals/functions that
@@ -575,18 +576,31 @@ struct LiteralSigilEntry {
     uint32_t declSequenceIndex;    // Position among that module's #literal decls
 };
 
-// Registry-hook entry -- serializes #on_register directives so importers run them over what
-// they register. Followed by `signatureCount` u32 type-table ids: the return, then the
-// parameters, the directive's type parameters as TYPE_PARAM[i]. Identity as LiteralSigilEntry.
-struct RegistryHookEntry {
+// A signature over type parameters (signature_pattern.h). Followed by `signatureCount` u32
+// type-table ids: the return, then the parameters, the type parameters as TYPE_PARAM[i].
+struct SignaturePatternEntry {
     uint32_t nameStringId;         // Function name, or operator lexeme
-    uint32_t handlerNameStringId;  // Short (unmangled) name of the synthesized handler
-    uint32_t sourceModuleStringId; // Module that originally declared the directive (0 = script)
-    uint32_t declSequenceIndex;    // Position among that module's #on_register decls
     uint8_t  isOperator;
     uint8_t  fixity;               // An operator's
     uint16_t typeParamCount;
     uint32_t signatureCount;
+};
+
+// Registry-hook entry -- serializes #on_register directives so importers run them over what
+// they register. Followed by its SignaturePatternEntry. Identity as LiteralSigilEntry.
+struct RegistryHookEntry {
+    uint32_t handlerNameStringId;  // Short (unmangled) name of the synthesized handler
+    uint32_t sourceModuleStringId; // Module that originally declared the directive (0 = script)
+    uint32_t declSequenceIndex;    // Position among that module's #on_register decls
+};
+
+// Trait-requirements entry -- serializes `#trait<T> "NAME" requires ...`, so importers decide
+// the trait for their own types. Followed by `functionCount` SignaturePatternEntry.
+struct TraitRequirementsEntry {
+    uint32_t traitNameStringId;
+    uint32_t sourceModuleStringId; // Module that originally declared the directive (0 = script)
+    uint32_t declSequenceIndex;    // Position among that module's `#trait ... requires` decls
+    uint32_t functionCount;
 };
 
 // Type-suffix entry -- serializes #typesuffix directives so importers can

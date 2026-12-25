@@ -1646,7 +1646,6 @@ which a library sets with \texttt{\#addTrait}:
 \texttt{INTEGRAL} & Integer types (\texttt{int}, \texttt{size\_t}, \texttt{u8}, etc.) \\
 \texttt{SIGNED} & Signed integer types (\texttt{int}, \texttt{i8}, etc.; not the floating-point types) \\
 \texttt{FLOATING\_POINT} & Floating-point types (\texttt{float}, \texttt{double}) \\
-\texttt{PRINTABLE} & The type is a built-in primitive that prints; \texttt{to\_string()} on a type of your own does not set it \\
 \texttt{ITERABLE} & Types with \texttt{begin}/\texttt{end} iteration, and buffers \\
 \texttt{INDEXABLE} & Fixed-size buffers (\texttt{T<N>}) \\
 \texttt{KEY\_VALUE} & Key-value collection types (maps) \\
@@ -1683,8 +1682,8 @@ computes the first two from the type's field graph on demand and
 \label{sec:library-traits}
 
 Traits about what a type's functions can do belong to the module that asks for them,
-which declares them with \texttt{\#trait} and sets them with \texttt{\#on\_register}
-(Section~\ref{sec:on-register}). They exist where that module is imported, directly or
+which declares them with the functions they require
+(Section~\ref{sec:trait-requires}). They exist where that module is imported, directly or
 through a container that uses it:
 
 \begin{table}[ht]
@@ -1693,14 +1692,18 @@ through a container that uses it:
 \toprule
 \textbf{Trait} & \textbf{Module} & \textbf{Set when} \\
 \midrule
-\texttt{HASHABLE} & \texttt{hash} & The type has \texttt{operator ==} and \texttt{hash()} \\
+\texttt{HASHABLE} & \texttt{hash} & The type has \texttt{operator ==} and a \texttt{hash()} returning a 64-bit integer \\
 \texttt{EQUATABLE} & \texttt{hash}, \texttt{btree} & The type has \texttt{operator ==} \\
 \texttt{ORDERED} & \texttt{btree} & The type has \texttt{operator <} \\
+\texttt{PRINTABLE} & \texttt{string} & The type has a \texttt{to\_string()} \\
 \bottomrule
 \end{tabular}
 \caption{Traits of the standard library}
 \label{tab:library-traits}
 \end{table}
+
+\texttt{print}, \texttt{<<} and interpolation accept more than \texttt{PRINTABLE} types:
+a value that converts to one prints as it, and a pointer prints as its address.
 
 \subsection{Declaring User-Defined Traits}
 
@@ -1732,23 +1735,64 @@ any valid type, including primitives and generic specializations. Like
 \texttt{\#trait}, this directive can appear at the top level or inside
 function blocks.
 
+\subsection{Traits That Require Functions}
+\label{sec:trait-requires}
+
+A trait about what a type can do is declared with the functions and operators it
+requires. A type has it when all of them exist for that type, built-in or written by the
+user; nothing marks the type:
+
+\begin{lstlisting}
+#trait<T> "ADDABLE" requires operator +(T, T) -> T;
+#trait<T> "MEASURED" requires length(T) -> double, operator <(T, T) -> bool;
+
+struct Road { double km; };
+function length(const Road r) -> double { return r.km; }
+operator <(const Road a, const Road b) -> bool { return a.km < b.km; }
+// Road is MEASURED
+\end{lstlisting}
+
+There is one type parameter, and each signature must use it. Every other type in a
+signature must be the same in the function, the result included; a \texttt{const} on a
+parameter does not matter. A generic function counts for every type its parameter covers:
+\texttt{length<T>(Box<T>)} makes \texttt{Box<int>} have a \texttt{length}. A deleted
+function does not count.
+
+The same trait may be declared more than once, in one module or several, and meeting any
+one of the declarations is enough. The \texttt{hash} module declares \texttt{HASHABLE} once
+for each integer type a \texttt{hash} may return.
+
+The functions are looked for when the trait is asked for, so they may come from different
+modules, before or after the declaration. A top-level \texttt{\#if} is decided while the
+file is still being read, and sees only the functions above it. \texttt{\#addTrait} cannot
+set such a trait.
+
+An \texttt{\#assert} in a function that fails on one names what is missing:
+
+\begin{lstlisting}
+umap key type must be hashable. 'Point' is not HASHABLE: it has no
+`hash(Point) -> size_t`
+\end{lstlisting}
+
 \subsection{Running Code When a Function Is Registered}
 \label{sec:on-register}
 
 \texttt{\#on\_register} runs code at compile time for every function or operator with a
 given name and signature, built-in or written by the user, whether it is declared before
-or after the directive. It is how a trait follows from what a type can do:
+or after the directive. For a trait that only needs functions to exist, declare what it
+requires instead (Section~\ref{sec:trait-requires}); a body is for what a list of
+signatures cannot say:
 
 \begin{lstlisting}
 import macro;
 
 #trait "ADDABLE";
-#trait "SCALABLE";
+#trait "SCALABLE_PAIR";
 
 #on_register<T> operator +(T, T) -> T { #addTrait T "ADDABLE"; }
 
 #on_register<V, S> scale(V, S) -> V {
-    if (has_trait(V, "ADDABLE")) { #addTrait V "SCALABLE"; }
+    if (field_count(V) == 2) { #addTrait V "SCALABLE_PAIR"; }
 }
 \end{lstlisting}
 
@@ -1764,9 +1808,7 @@ calls can do the same with a \texttt{Syntax} parameter. The type must be one the
 binds.
 
 The body runs at most once for each function, and before \texttt{hasTrait} answers for a
-type the function binds. The order between two bodies is not defined. When a trait needs two
-functions, as \texttt{HASHABLE} does, write a directive for each and have both look for
-the other's trait, so that whichever runs second adds it.
+type the function binds. The order between two bodies is not defined.
 
 The directive is part of a module's interface: importing the module brings it along.
 In the file that declares it, a trait it gives can be asked for inside a function but not

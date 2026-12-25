@@ -10,6 +10,7 @@
 #include <transphorm/payload_type_dict.h>
 #include <transphorm/registry_hooks.h>   // RegistryHook (held by value)
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
+#include <transphorm/trait_requirements.h>   // TraitRequirements (held by value)
 #include <transphorm/type_registry.h>
 
 #include <cstdint>
@@ -124,6 +125,9 @@ struct ModuleInterface {
 
     // #on_register hooks, this module's and its imports'
     std::vector<RegistryHook> registryHooks;
+
+    // `#trait ... requires` declarations, this module's and its imports'
+    std::vector<TraitRequirements> traitRequirements;
 
     // User-defined trait registrations (#trait directives)
     std::vector<ISymbol> traits;
@@ -623,11 +627,20 @@ private:
         std::vector<OperatorSyntaxEntry> operatorSyntax;
         std::vector<LiteralSigilEntry>   literalSigils;
         std::vector<TypeSuffixEntry>     typeSuffixes;
-        struct StoredRegistryHook {
-            RegistryHookEntry entry;
+        struct StoredSignaturePattern {
+            SignaturePatternEntry entry;
             std::vector<uint32_t> signatureTypeIds;
         };
+        struct StoredRegistryHook {
+            RegistryHookEntry entry;
+            StoredSignaturePattern pattern;
+        };
         std::vector<StoredRegistryHook>  registryHooks;
+        struct StoredTraitRequirements {
+            TraitRequirementsEntry entry;
+            std::vector<StoredSignaturePattern> functions;
+        };
+        std::vector<StoredTraitRequirements> traitRequirements;
         std::vector<TraitEntry>          traits;
         std::vector<TraitAssocEntry>     traitAssocs;
         std::vector<StoredGenericAlias>  genericAliases;
@@ -637,6 +650,9 @@ private:
         std::unordered_map<uint32_t, StackSummary> stackFacts;
     };
     ModuleShape shape_;
+    // One stored signature over type parameters: its bytes, then as this consumer's types.
+    bool readSignaturePattern(ModuleShape::StoredSignaturePattern& stored);
+    SignaturePattern signaturePatternOf(const ModuleShape::StoredSignaturePattern& stored);
 
     // Range appended by the most recent decodeTypeSection, consumed by resolveTypeSection's Pass 1b
     // struct forward-register. (Pass 2's multi-round resolution is whole-array and needs neither.)

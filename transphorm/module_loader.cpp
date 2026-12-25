@@ -2779,6 +2779,7 @@ void ModuleLoader::applyInterfaceRegistrations(ModuleInterface& iface,
     for (const auto& traitName : iface.traits) {
         callables.types().registerTrait(traitName);
     }
+    for (const TraitRequirements& declared : iface.traitRequirements) callables.registerTraitRequirements(declared);
 
     for (const auto& assoc : iface.traitAssocs) {
         uint64_t bit = callables.types().traitBit(assoc.traitName);

@@ -5,6 +5,7 @@
 #include <transphorm/diagnostic.h>
 #include <transphorm/ISymbol.h>
 #include <transphorm/lexer.h>
+#include <transphorm/signature_pattern.h>
 #include <transphorm/type_info.h>
 
 class TypeRegistry;
@@ -116,6 +117,7 @@ public:
     uint32_t literalDirectiveCounter_ = 0;   // Per-#literal-directive index — same conflict-as-error identity model
 
     uint32_t registryHookCounter_ = 0;       // Per-#on_register-directive index, likewise
+    uint32_t traitRequirementsCounter_ = 0;  // Per-`#trait ... requires` index, likewise
     std::vector<ISymbol> onRegisterParams_;  // The type parameters of the #on_register whose body is being parsed
 
     // Compile-time #if directive support
@@ -324,6 +326,12 @@ public:
     // Everything after `#trait`: `"NAME";` registers a user-defined trait. Same two sites,
     // same contract.
     std::string parseTraitDirective();
+    // ... and `<T> "NAME" requires SIGNATURE, ...;`, one that follows from T's functions.
+    std::string parseTraitRequirements();
+    // `operator ==(T, T) -> bool` or `hash(T) -> size_t`, over type parameters in scope, each of
+    // which it must use. False once reported, naming `directive`.
+    bool parseSignaturePattern(const std::string& directive, const std::vector<ISymbol>& typeParams,
+                               SignaturePattern& pattern);
 
     bool isInPrefixPosition() const;
     // A module-qualified operator starting at `current`: `mod.OP` (current is the module

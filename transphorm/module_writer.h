@@ -12,6 +12,7 @@
 #include <transphorm/payload_type_dict.h>
 #include <transphorm/registry_hooks.h>
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
+#include <transphorm/trait_requirements.h>
 
 #include <vector>
 #include <unordered_map>
@@ -126,6 +127,9 @@ public:
 
     // Add an #on_register hook, so importers run it over what they register.
     void addRegistryHook(const RegistryHook& hook);
+
+    // Add a `#trait ... requires`, so importers decide the trait for their own types.
+    void addTraitRequirements(const TraitRequirements& declared);
 
     // Add #typesuffix registration (so importers can parse the postfix type
     // pattern). Single-token suffix form. rhsType carries the binder as
@@ -426,12 +430,26 @@ private:
     };
     std::vector<StoredLiteralSigil> storedLiteralSigils_;
 
+    struct StoredSignaturePattern {
+        SignaturePatternEntry entry;
+        std::vector<uint32_t> signatureTypeIds;
+    };
+    StoredSignaturePattern storeSignaturePattern(const SignaturePattern& pattern);
+    void appendSignaturePattern(std::vector<uint8_t>& buffer, const StoredSignaturePattern& stored);
+
     // #on_register hooks
     struct StoredRegistryHook {
         RegistryHookEntry entry;
-        std::vector<uint32_t> signatureTypeIds;
+        StoredSignaturePattern pattern;
     };
     std::vector<StoredRegistryHook> storedRegistryHooks_;
+
+    // `#trait ... requires` declarations
+    struct StoredTraitRequirements {
+        TraitRequirementsEntry entry;
+        std::vector<StoredSignaturePattern> functions;
+    };
+    std::vector<StoredTraitRequirements> storedTraitRequirements_;
 
     // #typesuffix registrations
     struct StoredTypeSuffix {

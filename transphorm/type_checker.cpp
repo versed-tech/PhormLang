@@ -16814,15 +16814,15 @@ bool TypeChecker::resolveComptimeAssert(
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     Node* stmt = stmts[i].get();
     if (stmt->kind != NodeKind::ASSERT_DIRECTIVE || !stmt->assertDirective.condition) return false;
-    auto result = evalComptimeExpr(*stmt->assertDirective.condition, bindings);
+    ComptimeCondEval evaluator(callables, diag, visibleFn());
+    const auto result = evaluator.evalExpr(*stmt->assertDirective.condition, bindings);
     if (!result.first) return false;
     if (result.second == 0) {
         // Assertion failed -- emit compile error
-        if (!stmt->assertDirective.message.empty()) {
-            diag.error(Strng(stmt->assertDirective.message.c_str()), stmt->getLocation(), "");
-        } else {
-            diag.error(Strng("#assert failed"), stmt->getLocation(), "");
-        }
+        const ISymbol message = stmt->assertDirective.message;
+        std::string error = message.empty() ? "#assert failed" : message.c_str();
+        if (!evaluator.missingForTraits().empty()) error += ". " + evaluator.missingForTraits();
+        diag.error(Strng(error.c_str()), stmt->getLocation(), "");
     }
     stmts.erase(stmts.begin() + i);
     return true;
@@ -16832,12 +16832,6 @@ int TypeChecker::tryEvalComptimeCondition(
     const Node& cond,
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     return ComptimeCondEval(callables, diag, visibleFn()).evalCondition(cond, bindings);
-}
-
-std::pair<bool, int64_t> TypeChecker::evalComptimeExpr(
-    const Node& expr,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
-    return ComptimeCondEval(callables, diag, visibleFn()).evalExpr(expr, bindings);
 }
 
 void TypeChecker::bindScopeBufferLens(Node& e) {

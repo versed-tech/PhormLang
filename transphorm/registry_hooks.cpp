@@ -1,4 +1,4 @@
-// Registry hooks (`#on_register`): matching, when they run, and running one (registry_hooks.h).
+// Registry hooks (`#on_register`): when they run, and running one (registry_hooks.h).
 #include <transphorm/registry_hooks.h>
 
 #include <transphorm/ast.h>
@@ -35,43 +35,21 @@ private:
     const std::vector<TypeInfo::ConstPointer>* outer_;
 };
 
-bool matchRegistryHook(const RegistryHook& hook, const CallableInfo& callable,
-                       std::vector<TypeInfo::ConstPointer>& types) {
-    types.clear();
-    if (callable.name != hook.name || callable.isOperator() != hook.isOperator) return false;
-    if (hook.isOperator && callable.fixity != hook.fixity) return false;
-    const TypeInfo::Signature& sig = callable.signature;
-    if (sig.size() != hook.signature.size() || sig.empty() || !sig[0]) return false;
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
-    if (!TypeRegistry::matchTypePattern(hook.signature[0], sig[0], bindings)) return false;
-    for (size_t i = 1; i < sig.size(); ++i)
-        if (!sig[i] || !TypeRegistry::matchTypePattern(hook.signature[i]->unwrap(), sig[i]->unwrap(), bindings))
-            return false;
-    for (TypeInfo::ConstPointer param : hook.typeParams) {
-        const auto bound = bindings.find(param->name);
-        // Bound to a type parameter: a template over every type, about none in particular.
-        // Its specializations are registered in turn.
-        if (bound == bindings.end() || bound->second->isTypeParam()) return false;
-        types.push_back(bound->second);
-    }
-    return true;
-}
-
 // ---------------------------------------------------------------------------
 // The registry's side: which hooks there are, and which have run over what
 // ---------------------------------------------------------------------------
 
 void CallableRegistry::registerHook(RegistryHook hook) {
     if (hook.ownUnit) ownHooksReady_ = false;
-    for (auto& known : registryHooks_) {
-        if (known->sourceModule != hook.sourceModule || known->declSequenceIndex != hook.declSequenceIndex) continue;
-        // A re-import. A script has no name to tell it from the one before it in the same
-        // registry, so an own hook replaces what holds its place.
-        if (!hook.ownUnit) return;
-        *known = std::move(hook);
-        return;
-    }
-    registryHooks_.push_back(std::make_unique<RegistryHook>(std::move(hook)));
+    placeDirective(registryHooks_, std::move(hook));
+}
+
+// Not a template over every type, which is about none in particular: its specializations are
+// registered in turn.
+static bool matchHook(const RegistryHook& hook, const CallableInfo& callable,
+                      std::vector<TypeInfo::ConstPointer>& types) {
+    return matchSignaturePattern(hook.pattern, callable, types) &&
+        std::none_of(types.begin(), types.end(), [](TypeInfo::ConstPointer t) { return t->isTypeParam(); });
 }
 
 // All of them, whatever type was asked about: a batch costs an evaluator, a handler's run little.
@@ -80,10 +58,10 @@ void CallableRegistry::runOutstandingHooks() {
     std::vector<TypeInfo::ConstPointer> bound;
     for (const auto& hook : registryHooks_) {
         if (hook->ownUnit && !ownHooksReady_) continue;
-        const std::vector<CallableInfo*>& overloads = getOverloads(hook->name);
+        const std::vector<CallableInfo*>& overloads = getOverloads(hook->pattern.name);
         for (; hook->scanned < overloads.size(); ++hook->scanned) {
             const CallableInfo* ci = overloads[hook->scanned];
-            if (matchRegistryHook(*hook, *ci, bound)) runs.push_back({hook.get(), ci, bound});
+            if (matchHook(*hook, *ci, bound)) runs.push_back({hook.get(), ci, bound});
         }
     }
     if (runs.empty()) return;
@@ -94,9 +72,9 @@ void CallableRegistry::runOutstandingHooks() {
 void CallableRegistry::runHooksForUnit(ISymbol unit) {
     std::vector<TypeInfo::ConstPointer> bound;
     for (const auto& hook : registryHooks_) {
-        const std::vector<CallableInfo*>& overloads = getOverloads(hook->name);
+        const std::vector<CallableInfo*>& overloads = getOverloads(hook->pattern.name);
         for (size_t i = hook->scanned; i < overloads.size(); ++i)
-            if (overloads[i]->module == unit && matchRegistryHook(*hook, *overloads[i], bound))
+            if (overloads[i]->module == unit && matchHook(*hook, *overloads[i], bound))
                 return runOutstandingHooks();
     }
 }
@@ -110,6 +88,12 @@ bool CallableRegistry::typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait) 
     if (bit & types_.builtinTraitMask()) return false;
 
     ensureDerivedOps(type->unwrap());
+    if (types_.isTraitDerived(bit)) {
+        // No hook can give it, so none has to run.
+        if (!meetsTraitRequirements(type->unwrap(), trait)) return false;
+        types_.addDerivedTraits(type->unwrap(), bit);
+        return true;
+    }
     runOutstandingHooks();
     if ((type->flags | type->unwrap()->flags) & bit) return true;
     // Whether or not one matched: this file's functions are not all registered yet either.

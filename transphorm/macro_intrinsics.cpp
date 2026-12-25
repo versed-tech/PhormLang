@@ -635,7 +635,7 @@ extern "C" void phorm_type_add_trait(int64_t rawHandle, const char* traitName) {
         macroError(Strng("#addTrait: ") + refused.c_str(), {});
         return;
     }
-    types.addHookTraits(t, bits);
+    types.addDerivedTraits(t, bits);
 }
 
 extern "C" int64_t phorm_syntax_is_valid(int64_t rawHandle) {

@@ -327,6 +327,8 @@
     <ClCompile Include="flow_warnings.cpp" />
     <ClCompile Include="type_registry.cpp" />
     <ClCompile Include="registry_hooks.cpp" />
+    <ClCompile Include="signature_pattern.cpp" />
+    <ClCompile Include="trait_requirements.cpp" />
     <ClCompile Include="validation_registry.cpp" />
     <ClCompile Include="vex_twin.cpp" />
     <ClCompile Include="module_writer.cpp" />
@@ -693,6 +695,8 @@
     <ClInclude Include="type_info.h" />
     <ClInclude Include="type_registry.h" />
     <ClInclude Include="registry_hooks.h" />
+    <ClInclude Include="signature_pattern.h" />
+    <ClInclude Include="trait_requirements.h" />
     <ClInclude Include="validation_registry.h" />
     <ClInclude Include="vex_twin.h" />
     <ClInclude Include="visible_set.h" />

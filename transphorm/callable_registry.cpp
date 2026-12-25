@@ -2621,9 +2621,9 @@ void CallableRegistry::registerFunctionPtrCallback(TypeInfo::ConstPointer fnPtrT
 void CallableRegistry::updateTypeTraits(const CallableInfo* info) {
     if (!info) return;
 
-    // The traits a library can give (ORDERED, EQUATABLE, HASHABLE) are its own, given by the
-    // library's `#on_register` (registry_hooks.h). ITERABLE stays: the for-each lowering reads
-    // the iterator type recorded with it.
+    // The traits a library asks for (ORDERED, EQUATABLE, HASHABLE, PRINTABLE) are its own,
+    // declared with what they require (trait_requirements.h). ITERABLE stays: the for-each
+    // lowering reads the iterator type recorded with it.
     const auto& sig = info->signature;
     if (sig.size() < 2) return;
     auto returnType = sig[0];

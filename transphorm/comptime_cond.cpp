@@ -213,6 +213,11 @@ ConstLeaf ComptimeCondEval::evalLeaf(const Node& expr, const ComptimeBindings& b
                 // than coercing a pointer to a truth value, which would make
                 // `#if (signature_text<T>())` silently always-true.
                 if (v.isStr) return {true, std::nullopt};
+                if (v.i == 0 && expr.call.callee->identifier.name == ISYM("hasTrait")) {
+                    const std::string missing = callables_.missingForTrait(
+                        resolvedTypeArgs[0], expr.call.args[0]->stringLiteral.value);
+                    if (!missing.empty()) missingForTraits_ += (missingForTraits_.empty() ? "" : "; ") + missing;
+                }
                 return {true, v.i};
             } catch (const std::runtime_error& e) {
                 diag_.error(Strng(e.what()), expr.getLocation(), "");
