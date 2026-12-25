@@ -1526,7 +1526,10 @@ TEST_CASE("BeladySpill: a call on a rare arm does not spill a loop's values",
     const std::string both = functionAsm(dump, "hot_and_rare@");
     INFO("hot_and_rare:\n" << both);
     REQUIRE(!both.empty());
-    CHECK(everyIteration(both) <= 3);
+    // A framed function gives RBP to its frame: one callee-saved register fewer, so one more of the
+    // values crossing the hot call is read from the frame.
+    const size_t mostAccesses = framelessAtOptLevel(static_cast<int>(g_testOptLevel)) ? 3 : 4;
+    CHECK(everyIteration(both) <= mostAccesses);
 }
 
 // A call takes a class's registers from the values held across it, and the spiller counts
