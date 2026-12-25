@@ -1169,6 +1169,13 @@ public:
         if (!needsCleanup(t))   return true;
         return (t->flags & bits_.USER_DESTRUCTOR) == 0;
     }
+    /// Whether giving a value of this type up is the same as copying it: `move(x)` leaves the
+    /// source as it was, and any value binds a `T&&`. A type with nothing to clean up, unless
+    /// its copy is forbidden: a move of that one leaves its source empty, as an owner's does,
+    /// or it would make the second value its author ruled out.
+    [[nodiscard]] bool movesByCopy(TypeInfo::ConstPointer type) const noexcept {
+        return !needsCleanup(type) && isCopyable(type);
+    }
     /// The first member of a composite that is not copyable (isCopyable) -- a struct's
     /// field, a buffer's element, an enum's payload -- else nullptr. What makes the whole
     /// non-copyable, and what its diagnostic names.

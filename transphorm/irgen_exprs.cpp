@@ -2771,6 +2771,27 @@ VReg IRGen::genEnumVariantExpr(const Node& expr, const Dest& dest, int32_t& owne
     return genEnumVariant(expr, dest, owned);
 }
 
+VReg IRGen::genMovePlainAddr(const Node& source) {
+    const TypeInfo::ConstPointer type = getExprType(source)->unwrap();
+    const int32_t slot = allocOwnedSlot(type);
+    const VReg srcAddr = genReferentAddr(source);
+    const VReg destAddr = allocGprWord();
+    emitFrameAddr(destAddr, slot);
+    emitMoveValue(destAddr, srcAddr, type);
+    freeGpr(srcAddr);
+    return destAddr;
+}
+
+VReg IRGen::genMovePlain(const Node& source) {
+    const TypeInfo::ConstPointer type = getExprType(source)->unwrap();
+    const VReg destAddr = genMovePlainAddr(source);
+    if (type->isAddressCarried()) return destAddr;
+    const VReg value = allocGprFor(type);
+    emitLoad(value, destAddr, 0, static_cast<uint8_t>(type->size), false);
+    freeGpr(destAddr);
+    return value;
+}
+
 // MOVE_EXPR: move(var) -- transfer ownership, emit MOVE_OWNERSHIP so DE consumes source.
 VReg IRGen::genMoveExpr(const Node& expr, int32_t& owned) {
     owned = INT32_MIN;
@@ -2778,8 +2799,10 @@ VReg IRGen::genMoveExpr(const Node& expr, int32_t& owned) {
     auto srcType = getExprType(*moveData.value);
 
     // move() of a POD is a plain copy: its value, the source
-    // neither emptied nor consumed.
-    if (srcType && !types_.needsCleanup(srcType)) return genExpr(*moveData.value, nullptr, NO_REG);
+    // neither emptied nor consumed. One whose copy is forbidden is emptied (movesByCopy), but no
+    // drop waits for its bytes, so drop elaboration is told nothing.
+    if (srcType && types_.movesByCopy(srcType)) return genExpr(*moveData.value, nullptr, NO_REG);
+    if (srcType && !types_.needsCleanup(srcType)) return genMovePlain(*moveData.value);
 
     // A needsCleanup SOURCE MUST BE EMPTIED, and the only thing that
     // empties it is the move constructor.
@@ -6875,7 +6898,7 @@ void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPoin
     // global destinations already apply. Copyable or not: otherwise `p.c =
     // Counted(v)` would copy the temporary and then destroy it, for nothing.
     auto tryMoveOwnedTempInto = [&](VReg addrReg) -> bool {
-        if (!valueConstructed || !type || !types_.needsCleanup(type)) return false;
+        if (!valueConstructed || !type || types_.movesByCopy(type)) return false;
         emitAssignOwning(addrReg, valueReg, type, valueConstructed, rhsMayAlias);
         storeThroughPtr(addrReg, valueReg, type);
         consumePending();
@@ -7508,9 +7531,15 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
     switch (arg.kind) {
         case NodeKind::MOVE_EXPR: {
             // move() of a POD is a plain copy: passed as its
-            // value is, so a callee writing its parameter leaves the source as it was.
-            if (arg.moveExpr.value && !types_.needsCleanup(getExprType(*arg.moveExpr.value)))
+            // value is, so a callee writing its parameter leaves the source as it was. One whose
+            // copy is forbidden is moved into a temporary, and its source is empty.
+            if (arg.moveExpr.value && types_.movesByCopy(getExprType(*arg.moveExpr.value)))
                 return genArgumentAddressOwned(*arg.moveExpr.value, paramType, owned);
+            if (arg.moveExpr.value && !types_.needsCleanup(getExprType(*arg.moveExpr.value))) {
+                if (paramType && paramType->unwrap() != getExprType(arg)->unwrap())
+                    return genTemporaryArgumentAddress(arg, paramType, isBorrowed, owned);   // converts
+                return genMovePlainAddr(*arg.moveExpr.value);
+            }
             // move(x) — pass the address of the source slot.
             //
             // Ownership transfers only when the callee actually TAKES it: an
@@ -7584,6 +7613,10 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
 
 VReg IRGen::genTemporaryArgumentAddress(const Node& arg, TypeInfo::ConstPointer paramType,
                                         bool isBorrowed, int32_t& owned) {
+    // A plain value bound to its `T&&` is passed as a temporary of its own: a T, with T's size
+    // and constructors, not the reference's.
+    if (paramType && paramType->isRvalueRef() && !isBorrowed) paramType = paramType->base;
+
     // UNARY dereference (*ptr) of a borrowed type: the pointer value IS the
     // address of the pointee, so evaluate the operand for borrow semantics.
     // For an address-carried pointee that is exactly what genExpr(*ptr)

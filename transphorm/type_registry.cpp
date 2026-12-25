@@ -407,12 +407,12 @@ int TypeRegistry::compatibilityBase(TypeInfo::ConstPointer actual, TypeInfo::Con
         return baseCost >= 0 ? 3 + baseCost : -1;
     }
     // Value to rvalue ref: T → T&& is incompatible (must use move()), except for a POD: nothing
-    // is given up by passing one, so any POD value binds its T&&.
+    // is given up by passing one, so any POD value binds its T&& (movesByCopy).
     // Asked here, at the use, because a type's cleanup is only known once declarations are
     // complete. One more than binding T, so a by-value overload beside a T&& one (`push`'s
     // pair) still wins for a POD rather than tying.
     if (!actual->isRvalueRef() && expected->isRvalueRef()) {
-        if (expected->base && !expected->base->containsTypeParam() && !needsCleanup(expected->base)) {
+        if (expected->base && !expected->base->containsTypeParam() && movesByCopy(expected->base)) {
             const int c = compatibility(actual, expected->base);
             return c >= 0 ? 1 + c : -1;
         }

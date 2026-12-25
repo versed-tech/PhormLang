@@ -942,7 +942,10 @@ overload resolution to pick move-aware constructors and functions.
           nothing to clean up) is not given up: \texttt{move(x)} of one is a plain copy, the
           source is neither zeroed nor marked moved, and any POD value binds a \texttt{T\&\&}
           parameter as a copy. So one generic \texttt{function<T> f(T\&\& v)} serves an
-          \texttt{int} and a \texttt{string}
+          \texttt{int} and a \texttt{string}. A type whose copy constructor is deleted, or
+          that holds one, is given up like any owner, though it has nothing to clean up:
+          \texttt{move(x)} leaves the source zeroed, and only a moved or temporary value
+          binds its \texttt{T\&\&}
     \item Using a moved variable is a compile-time error: \texttt{"Use of moved variable 'a'"}.
           The check follows the paths of an \texttt{if}: a move in a branch that
           leaves the function (a \texttt{return}, or a call that cannot return) does

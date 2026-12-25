@@ -127,11 +127,12 @@ void IRGen::emitMoveValue(VReg destAddr, VReg srcAddr, TypeInfo::ConstPointer ty
         return;
     }
     // Otherwise an implicit move: memcpy, and an owning source is zeroed so the drop
-    // that still reaches it frees nothing. Sound for a type with a copy ctor (its
+    // that still reaches it frees nothing, as is one that may not be there twice
+    // (movesByCopy). Sound for a type with a copy ctor (its
     // author accepts bit-copies) and for one with no destructor; a destructor-only
     // type never gets here (the checker's consumeArgument rejects it).
     emitMemcpy(destAddr, srcAddr, type->size);
-    if (types_.needsCleanup(type)) emitInlineZero(srcAddr, type->size);
+    if (!types_.movesByCopy(type)) emitInlineZero(srcAddr, type->size);
 }
 
 VReg IRGen::genSpawnExpr(const Node& expr) {

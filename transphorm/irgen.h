@@ -2210,6 +2210,10 @@ public:
     VReg genEnumVariantExpr(const Node& expr, const Dest& dest, int32_t& owned);
     // MOVE_EXPR: move(var), transferring ownership.
     VReg genMoveExpr(const Node& expr, int32_t& owned);
+    // The value of the place `source`, moved to a temporary and the place left empty: a type with
+    // nothing to clean up whose copy is forbidden. As a value, and as the temporary's address.
+    VReg genMovePlain(const Node& source);
+    VReg genMovePlainAddr(const Node& source);
 
     // Specific expression handlers
     VReg genLiteral(const Node& expr, TypeInfo::ConstPointer expectedType);

@@ -1359,14 +1359,14 @@ bool TypeChecker::returnedLocalMoves(ISymbol name, TypeInfo::ConstPointer payloa
     if (!type || type != payloadType || type->isConst() || type->isPointer() || type->isRvalueRef())
         return false;
     if ((type->unwrap()->flags & callables.types().bits().NONMOVABLE) != 0) return false;
-    return callables.types().needsCleanup(type) && !isVariableMoved(name);
+    return !callables.types().movesByCopy(type) && !isVariableMoved(name);
 }
 
 TypeInfo::ConstPointer TypeChecker::resolutionArgType(const Node& arg, TypeInfo::ConstPointer type,
                                                       ISymbol name, std::optional<Fixity> fixity,
                                                       size_t slot, const VisibleSet& scope) {
     if (!type || type->isPointer() || type->isRvalueRef() || type->isConst()) return type;
-    if (!effectivelyOwnedExpr(arg) || !callables.types().needsCleanup(type)) return type;
+    if (!effectivelyOwnedExpr(arg) || callables.types().movesByCopy(type)) return type;
     if (!rvalueRefParamAt(name, fixity, slot, scope)) return type;
     return callables.types().registerRvalueRef(type);
 }
@@ -1392,7 +1392,7 @@ bool TypeChecker::returnedFieldMoves(const Node& path) const {
     if (path.kind != NodeKind::MEMBER_ACCESS) return false;
     const TypeRegistry& reg = callables.types();
     const TypeInfo::ConstPointer type = exprInferredType(path, reg);
-    if (!type || type->isConst() || type->isPointer() || !reg.needsCleanup(type)) return false;
+    if (!type || type->isConst() || type->isPointer() || reg.movesByCopy(type)) return false;
     if ((type->unwrap()->flags & reg.bits().NONMOVABLE) != 0) return false;
     const Node* n = &path;
     while (n->kind == NodeKind::MEMBER_ACCESS) {
@@ -7684,7 +7684,7 @@ bool TypeChecker::rejectNonCopyableCapture(TypeInfo::ConstPointer type, ISymbol 
 
 void TypeChecker::consumeArgument(const Node& arg, TypeInfo::ConstPointer type,
                                   const char* into) {
-    if (!type || !types.needsCleanup(type)) return;
+    if (!type || types.movesByCopy(type)) return;
     // An owning argument is taken only as an rvalue: a
     // temporary, which nothing else owns, or `move(x)`, the author giving `x` up (move()
     // marks it). A place someone keeps -- a variable, an element, a field, `*p`, a for-each
@@ -7704,8 +7704,9 @@ void TypeChecker::consumeArgument(const Node& arg, TypeInfo::ConstPointer type,
     const bool readThrough = bare->isPointer() && bare->base && bare->base->unwrap() == type->unwrap();
     if (bare != type->unwrap() && !readThrough) return;
     const Strng named = arg.kind == NodeKind::IDENTIFIER ? Strng(arg.identifier.name.c_str()) : Strng("...");
+    const Strng orCopy = types.isCopyable(type) ? Strng(", or clone(") + named + ") to pass a copy" : Strng("");
     diag.error(Strng(into) + " takes its '" + type->name.c_str() + "' argument: write move(" + named +
-                   ") to give it up, or clone(" + named + ") to pass a copy",
+                   ") to give it up" + orCopy,
                arg.getLocation(), "");
 }
 
@@ -14568,7 +14569,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMove(Node& expr,
 
     // A POD's move is a plain copy: nothing is given up, so the
     // source is neither marked moved nor emptied, and the result is the value itself, which
-    // binds a T&& as any POD value does.
+    // binds a T&& as any POD value does. Not one whose copy is forbidden (movesByCopy).
     //
     // A generic specialization answers needsCleanup correctly even before its destructor has
     // been instantiated: ownership is DECLARED from the template when the specialization is
@@ -14576,7 +14577,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMove(Node& expr,
     // generic function would be taken for a POD's -- the pending ctor/dtor queue is drained at
     // statement boundaries, so the mid-body specialization has no HAS_DESTRUCTOR yet, and for
     // a container of raw pointers and sizes that flag is the only evidence of ownership.
-    if (!callables.types().needsCleanup(argType)) {
+    if (callables.types().movesByCopy(argType)) {
         setInferredType(expr, argType);
         return argType;
     }
@@ -16250,7 +16251,7 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
     // `T`: it binds a T&& as a copy, and scores one more than
     // a by-value overload, so the pair never ties.
     if (expected->isRvalueRef() && !actual->isRvalueRef()) {
-        if (expected->base && !callables.types().needsCleanup(actual))
+        if (expected->base && callables.types().movesByCopy(actual))
             return inferSingleParam(expected->base, actual, bindings);
         return false;
     }
