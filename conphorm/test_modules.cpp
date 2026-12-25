@@ -3292,6 +3292,40 @@ TEST_CASE("Module Import - cross-module function with globals", "[modules][e2e]"
     REQUIRE(*result == 142);  // 42 + 100
 }
 
+// A buffer whose element is laid out after it, on both sides of a stored module: the producer
+// registers `Inner<2>` while Inner waits for NAMES' length, and the consumer may read the
+// buffer's entry before Inner's.
+TEST_CASE("Module Import - a struct holding a buffer of a struct sized by a table", "[modules][e2e][buffer]") {
+    ModuleLoader::clear();
+    std::string tempDir = testTempDir().string();
+
+    TempModule mod(R"(
+        const auto NAMES = [10, 20, 30];
+        struct Inner;
+        export struct Outer { Inner<2> in; i64 after; }
+        export struct Inner { i64 load; i64<len(NAMES)> v; }
+        export function rows(const Inner<2>* p) -> i64 { return (*p)[0].v[2] + (*p)[1].v[2]; }
+        export function last(const Outer* o) -> i64 { return o.after; }
+    )", "test_unsized_elem");
+
+    Runtime rt;
+    searchModuleDir(rt, tempDir);
+    auto result = rt.run(R"(
+        import test_unsized_elem;
+        function main() -> int {
+            Outer o;
+            o.after = 7;
+            o.in[0].v[2] = 100;
+            o.in[1].v[2] = 200;
+            Inner<2> two = o.in;
+            const int sizes = int(sizeof<Outer>()) - 72 + int(sizeof<Inner<2>>()) - 64;
+            return int(last(&o) + rows(&two) + rows(&o.in)) + 1000 * sizes;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 607);
+}
+
 TEST_CASE("Module Import - cross-module buffer global and function", "[modules][e2e][buffer]") {
     ModuleLoader::clear();
     std::string tempDir = testTempDir().string();

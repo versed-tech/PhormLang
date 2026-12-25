@@ -495,11 +495,13 @@ public:
     TypeInfo::ConstPointer registerConst(TypeInfo::ConstPointer base);
     // The name registerConst interns `base`'s const wrapper under (a pointer's const postfix).
     static ISymbol constNameOf(TypeInfo::ConstPointer base);
-    // `base`'s layout is final: its const wrapper, if one was registered before (an interface
-    // naming `const T` ahead of a recursive T's sizing), takes it. registerConst copies the size
-    // it sees, and a buffer of the wrapper is sized from it, so a stale 0 made `const T<N>` 0
-    // bytes and no `T<N>` converted to it.
-    void refreshConstLayout(TypeInfo::ConstPointer base);
+    // `base`'s layout is final: the types registered over it before take theirs from it, and the
+    // types over those. Its const wrapper (an interface naming `const T` ahead of a recursive T's
+    // sizing): registerConst copies the size it sees, and a buffer of the wrapper is sized from
+    // it, so a stale 0 made `const T<N>` 0 bytes and no `T<N>` converted to it. Its buffers
+    // (`T<2>` written while T waited for the length of a table): left at 0 bytes, a struct
+    // holding one laid the next field over it.
+    void refreshDerivedLayouts(TypeInfo::ConstPointer base);
     TypeInfo::ConstPointer registerScopedTypeAlias(TypeInfo::ConstPointer typeParam, ISymbol aliasName);
     TypeInfo::ConstPointer registerFunctionPointer(TypeInfo::Signature fields);
     // `sig` is [returnType, params...]; a NULLARY one gets the void sentinel, so every
@@ -1401,6 +1403,15 @@ private:
         bool isEnum = false;
     };
     std::vector<DeferredType> deferredTypes_;
+
+    // The buffers of a stated length whose element had no layout when they were registered:
+    // sized by refreshDerivedLayouts. elementCount() is size / element size, so the length is
+    // kept here until then.
+    struct UnsizedBuffer {
+        TypeInfo* type;
+        size_t count;
+    };
+    std::vector<UnsizedBuffer> unsizedBuffers_;
 
     // Process deferred types — called after any type finalization completes
     void finalizeDeferredTypes();

@@ -1288,6 +1288,8 @@ TypeInfo::ConstPointer TypeRegistry::applyTypeSuffix(const TypeSuffixEntry& suff
     return substituteType(suffix.rhsType, b, suffix.module, nullptr);
 }
 
+static bool isIncompleteMemberType(TypeInfo::ConstPointer t);
+
 TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemType, size_t count) {
     // The count is read back as size / element size, so over an element of no size yet
     // (`double<N + 1><3>`, `T<N><3>`) it is kept as a length to fold: dropped, the buffer
@@ -1303,6 +1305,7 @@ TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemT
 
     auto [buf, inserted] = internBuffer(bufferOf(key, elemType, count * elemType->size));
     if (inserted) {
+        if (isIncompleteMemberType(elemType)) unsizedBuffers_.push_back({ buf, count });
         TYPES_LOG("registerBuffer: '" << key.c_str() << "' module='"
                   << (mod.empty() ? "(none)" : mod.c_str()) << "'");
     }
@@ -1363,12 +1366,26 @@ ISymbol TypeRegistry::constNameOf(TypeInfo::ConstPointer base) {
     return ISymbol::intern(temp.c_str(), temp.size());
 }
 
-void TypeRegistry::refreshConstLayout(TypeInfo::ConstPointer base) {
+void TypeRegistry::refreshDerivedLayouts(TypeInfo::ConstPointer base) {
     TypeInfo::ConstPointer c = get(constNameOf(base), base->module);
-    if (!c || !c->isConst() || c->base != base) return;
-    TypeInfo* mut = const_cast<TypeInfo*>(c);
-    mut->size = base->size;
-    mut->alignment = base->alignment;
+    if (c && c->isConst() && c->base == base) {
+        TypeInfo* mut = const_cast<TypeInfo*>(c);
+        mut->size = base->size;
+        mut->alignment = base->alignment;
+        refreshDerivedLayouts(c);
+    }
+    // Taken out first: a buffer's own derived types are refreshed in turn.
+    std::vector<UnsizedBuffer> sized;
+    std::erase_if(unsizedBuffers_, [&](const UnsizedBuffer& b) {
+        if (b.type->base != base) return false;
+        sized.push_back(b);
+        return true;
+    });
+    for (const UnsizedBuffer& b : sized) {
+        b.type->size = b.count * base->size;
+        b.type->alignment = base->alignment;
+        refreshDerivedLayouts(b.type);
+    }
 }
 
 TypeInfo::ConstPointer TypeRegistry::registerConst(TypeInfo::ConstPointer base) {
@@ -1611,12 +1628,21 @@ TypeInfo::ConstPointer TypeRegistry::registerClosure(TypeInfo::Signature fields,
 // Shared by finalizeStruct and finalizeEnum because getting it wrong defers the
 // aggregate FOREVER: it never receives a size, and it sits in `deferredTypes_`
 // past the end of the compile as a raw TypeInfo* the next registry reset frees.
+//
+// A buffer of a stated length (`T<2>`) is as unfinished as its element: it takes its size
+// when the element gets one (refreshDerivedLayouts). A struct or an enum that has been laid
+// out has an alignment, though it may take no bytes (`struct Empty {}`).
 static bool isIncompleteMemberType(TypeInfo::ConstPointer t) {
     if (!t || t->size != 0) return false;
-    if (t->kind == TypeInfo::Kind::TYPE_PARAM) return false;
-    if (t->kind == TypeInfo::Kind::BUFFER && t->valueParamIndex < 0
-        && !t->bufferSizeExpr) return false;
-    return true;
+    t = t->unwrap();
+    switch (t->kind) {
+        case TypeInfo::Kind::TYPE_PARAM: return false;
+        case TypeInfo::Kind::BUFFER:
+            return t->valueParamIndex >= 0 || t->bufferSizeExpr || isIncompleteMemberType(t->base);
+        case TypeInfo::Kind::STRUCT:
+        case TypeInfo::Kind::ENUM: return t->alignment == 0;
+        default: return true;
+    }
 }
 
 TypeInfo::ConstPointer TypeRegistry::registerStruct(std::string_view name, ISymbol module,
@@ -1821,7 +1847,7 @@ void TypeRegistry::finalizeStruct(TypeInfo::ConstPointer type, TypeInfo::Fields 
     }
     mut->alignment = maxAlignment;
     mut->size = (offset + maxAlignment - 1) & ~(maxAlignment - 1);
-    refreshConstLayout(mut);
+    refreshDerivedLayouts(mut);
 
     TYPES_LOG("finalizeStruct: '" << mut->name.c_str() << "' module='"
               << (mut->module.empty() ? "-" : mut->module.c_str()) << "' size=" << mut->size
@@ -2030,7 +2056,7 @@ void TypeRegistry::finalizeEnum(TypeInfo* mut, TypeInfo::ConstPointer tagType,
         }
         mut->alignment = maxPayloadAlign;
     }
-    refreshConstLayout(mut);
+    refreshDerivedLayouts(mut);
 
     if (callables_) callables_->registerEnumIntrinsics(mut);
 

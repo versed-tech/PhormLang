@@ -991,8 +991,13 @@ TypeInfo::ConstPointer ModuleReader::resolveBufferEntry(uint32_t i) {
         return types_.registerValueParamBuffer(
             elem, static_cast<size_t>(entry.valueParamIndex));
     }
-    size_t count = (elem && elem->size > 0) ? entry.size / elem->size : 0;
-    return types_.registerBuffer(elem, count);
+    // The element may exist without its layout (its own entry comes later): its stored size
+    // then gives the count. Read as 0, `T<2>` came back as `T<0>`.
+    size_t elemSize = elem ? elem->size : 0;
+    if (elemSize == 0 && entry.baseTypeId >= FIRST_CUSTOM_TYPE
+        && entry.baseTypeId - FIRST_CUSTOM_TYPE < shape_.typeEntries.size())
+        elemSize = shape_.typeEntries[entry.baseTypeId - FIRST_CUSTOM_TYPE].entry.size;
+    return types_.registerBuffer(elem, elemSize > 0 ? entry.size / elemSize : 0);
 }
 
 bool ModuleReader::resolveTypeEntryRound(const std::vector<bool>* scope, std::vector<bool>& finalized,
