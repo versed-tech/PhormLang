@@ -524,6 +524,9 @@ export enum ChunkResult {
 // is ever framed. Bounded separately for that reason.
 const size_t _CHUNK_MAX_LINE = 8192;
 
+// The largest chunk accepted, unless a decoder is told otherwise.
+export const size_t MAX_CHUNK_BYTES = 64 * 1024 * 1024;
+
 export struct ChunkDecoder {
     // STORAGE AND COMPACTION ARE `feedbuf`'s. The decoder still indexes `fb.buf`
     // directly, because chunked HTTP wants CRLF exactly and a shared buffer must not
@@ -541,13 +544,32 @@ export function ChunkDecoder() -> ChunkDecoder {
     result.phase = ChunkPhase::Size;
     // Caps follow WsParser's precedent and exist for the same reason: an
     // unbounded incremental decoder hands a hostile peer an allocator.
-    result.max_chunk_bytes = 64 * 1024 * 1024;
+    result.max_chunk_bytes = MAX_CHUNK_BYTES;
     result.max_total_bytes = 256 * 1024 * 1024;
     return result;
 }
 
 export function chunk_feed(ChunkDecoder* d, const string bytes) -> void {
     feed(&d.fb, bytes);
+}
+
+// The size a chunk-size line ("<hex>[;ext]", without its CRLF) gives, at most `max`. Chunk
+// extensions are legal and nothing here consumes them: the size ends at the first ';'.
+export function chunk_size(string_view line, size_t max) -> HttpResult<size_t> {
+    const size_t semi = find(line, ';');
+    const size_t stop = semi == NPOS ? len(line) : semi;
+    if (stop == 0) { return HttpResult<size_t>::error("empty chunk size"); }
+    size_t val = 0;
+    for 0..stop : i {
+        const int hv = hex_val(charAt(line, i));
+        if (hv < 0) { return HttpResult<size_t>::error("invalid hex in chunk size"); }
+        // Checked BEFORE the shift, so the overflow never happens rather than
+        // being detected after it has already wrapped.
+        if (val > max / 16) { return HttpResult<size_t>::error("chunk size exceeds cap"); }
+        val = val * 16 + hv;
+    }
+    if (val > max) { return HttpResult<size_t>::error("chunk size exceeds cap"); }
+    return HttpResult<size_t>::ok(val);
 }
 
 // "<hex>[;ext]CRLF". Returns Need until the WHOLE line is present: a size line
@@ -561,33 +583,9 @@ function _chunk_read_size(ChunkDecoder* d) -> ChunkResult {
         return ChunkResult::Need();
     }
 
-    // Chunk extensions are legal and nothing here consumes them, so the size
-    // ends at the first ';' when there is one before the line end.
-    size_t stop = eol;
-    size_t semi = find(d.fb.buf, ';', d.fb.pos);
-    if (semi != NPOS && semi < eol) { stop = semi; }
-
-    size_t val = 0;
-    bool found = false;
-    for d.fb.pos..stop : i {
-        int hv = hex_val(charAt(d.fb.buf, i));
-        if (hv < 0) {
-            return ChunkResult::Violation("invalid hex in chunk size");
-        }
-        // Checked BEFORE the shift, so the overflow never happens rather than
-        // being detected after it has already wrapped.
-        if (val > d.max_chunk_bytes / 16) {
-            return ChunkResult::Violation("chunk size exceeds cap");
-        }
-        val = val * 16 + hv;
-        found = true;
-    }
-    if (!found) {
-        return ChunkResult::Violation("empty chunk size");
-    }
-    if (val > d.max_chunk_bytes) {
-        return ChunkResult::Violation("chunk size exceeds cap");
-    }
+    const HttpResult<size_t> size = chunk_size(subview(view(d.fb.buf), d.fb.pos, eol - d.fb.pos), d.max_chunk_bytes);
+    if (size.tag == HttpResult<size_t>::error) { return ChunkResult::Violation(size.error); }
+    const size_t val = size.ok;
 
     d.fb.pos = eol + 2;
     if (val == 0) {
