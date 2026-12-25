@@ -10,6 +10,7 @@
 // says which arm is live.
 
 import std;
+import foreign_handle;   // ForeignOut
 import macro;
 
 #from "kernel32" {
@@ -477,7 +478,7 @@ export function xl_or_error(Result<int, XLOPER12*> r) -> XLOPER12* {
 
 // ---- Calling Excel ----
 
-using MdCallBack12 = function_ptr(int, int, XLOPER12**, XLOPER12*) -> int;
+using MdCallBack12 = function_ptr(int, int, XLOPER12**, ForeignOut<XLOPER12>*) -> int;
 MdCallBack12 _mdCallBack12 = null;
 bool _mdBound = false;
 
@@ -490,10 +491,10 @@ export function excel12(int xlfn, XLOPER12*[] args) -> Result<int, XLOPER12> {
         _mdCallBack12 = MdCallBack12(addr);
         _mdBound = true;
     }
-    XLOPER12 result;
+    ForeignOut<XLOPER12> result;   // its pointers are to Excel's memory, never to `result`
     int rc = _mdCallBack12(xlfn, int(len(args)), args.ptr, &result);
     if (rc != xlretSuccess) { return Result<int, XLOPER12>::error(rc); }
-    return Result<int, XLOPER12>::ok(result);
+    return Result<int, XLOPER12>::ok(value(result));
 }
 
 // Hands a value Excel allocated (a result of excel12) back to Excel; the xlret code when Excel

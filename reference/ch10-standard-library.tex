@@ -936,7 +936,16 @@ bool sorted = is_sorted(a);         // false
 int[] a = [5, 2, 8, 1, 9, 3];
 int lo = min_element(a);            // 1
 int hi = max_element(a);            // 9
+int first = min(a[0], a[1]);        // 2: the smaller of two values
+int second = max(a[0], a[1]);       // 5
+int inside = clamp(12, lo, hi);     // 9: limited to [lo, hi]
 \end{lstlisting}
+
+\texttt{min}, \texttt{max} and \texttt{clamp} take any type with \texttt{<}, and return the
+first argument when neither is less. Two integers of different types are converted to one
+first, as an argument is, so a negative \texttt{int} beside a \texttt{size\_t} becomes a large
+number. For floating-point values that may be NaN, use \texttt{fmin} and \texttt{fmax} from
+\texttt{math}.
 
 \subsection{Unique}
 

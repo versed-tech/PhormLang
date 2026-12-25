@@ -541,6 +541,7 @@ std::unique_ptr<Node> Node::cloneImpl() const {
     case NodeKind::IDENTIFIER: {
         auto cloned = makeIdentifier(identifier.name);
         cloned->identifier.module = identifier.module;
+        cloned->identifier.localScoped = identifier.localScoped;
         cloned->identifier.inferredType = identifier.inferredType;
         cloned->identifier.isFunctionRef = identifier.isFunctionRef;
         cloned->identifier.resolvedFunction = identifier.resolvedFunction;   // borrowed

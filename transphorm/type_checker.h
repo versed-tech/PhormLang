@@ -1361,7 +1361,7 @@ public:
     PHORM_NOINLINE void adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::ConstPointer constructed,
                                                 std::vector<TypeInfo::ConstPointer>& argTypes);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprCallExplicitTypeArgs(
-        Node& expr, ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes);
+        Node& expr, ISymbol name, ISymbol callQualifier, const std::vector<TypeInfo::ConstPointer>& argTypes);
     // Whether an argument binds to its parameter (compatibility or a converting ctor); reports why
     // not. The one rule every call path holds its arguments to.
     bool checkArgumentBinds(TypeInfo::ConstPointer argType, TypeInfo::ConstPointer paramType,
@@ -1602,8 +1602,15 @@ public:
     // Explicit instantiation `f<T1, T2>(args)`. Resolves the (single) generic
     // overload of `name`, builds bindings from explicitTypes, and forwards to
     // the shared finalizer.
-    OverloadMatch specializeGenericExplicit(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes);
-    bool explicitArgsChooseByArguments(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes);
+    OverloadMatch specializeGenericExplicit(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+                                            const VisibleSet& scope);
+    bool explicitArgsChooseByArguments(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+                                       const VisibleSet& scope);
+    // The modules a written name is looked up in: visibleHere(), or the one its qualifier names
+    // (`mod.name`: a call's recorded qualifier, or the identifier's own; `.name`: the script's).
+    VisibleSet scopeOfName(const IdentifierData& id, ISymbol callQualifier) const;
+    // The error for a call with explicit type arguments that several modules' generics answer.
+    void reportAmbiguousGeneric(ISymbol name, const std::vector<CallableInfo*>& generics);
     // trySpecializeGeneric's choice among `name`'s generics in `scope` for these arguments (and the
     // return-type hint): the best candidate, its bindings (synthetic and user names) and its type
     // arguments in declaration order, with valueParamBindings_ left as its. generic null: none deduces.
@@ -1614,6 +1621,9 @@ public:
         // valueParamBindings_ as the choice left it, for a specialization made later
         // (realizeCandidate) after other choices have replaced it.
         std::unordered_map<size_t, int64_t> valueBindings;
+        // Other modules' generics that fit exactly as well: with one, an unqualified use is
+        // ambiguous. Each has no ties of its own.
+        std::vector<ChosenGeneric> ties;
     };
     // The specialization `chosen` names if one was already made, else null.
     CallableInfo* mintedSpecialization(const ChosenGeneric& chosen);
@@ -1622,8 +1632,9 @@ public:
     // As realizeCandidate, null when a pending generic specializes to nothing.
     CallableInfo* realizeCandidateIfAble(OverloadCandidate& c);
     // The generic among `name`'s that fits `argTypes` in `scope` (an operator's on `operatorSide`),
-    // added to `candidates` as a pending candidate unless already there or outside the call's
-    // qualifier (`mod.name(...)`, `.name(...)`).
+    // added to `candidates` as a pending candidate unless already there, and with it every other
+    // module's that fits as well. A call's qualifier (`mod.name(...)`, `.name(...)`) narrows the
+    // choice to that module's generics.
     void addGenericCandidate(ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes,
                              const VisibleSet& scope, std::optional<Fixity> operatorSide,
                              ISymbol callQualifier, bool callLocalOnly,

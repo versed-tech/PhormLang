@@ -1,0 +1,84 @@
+// Self-test: ForeignOut<T> (foreign_handle), room for a T that foreign code writes. The T read
+// back is the bytes written, and returning it does not warn, where a plain `T*` handed to the
+// same call does.
+import array;
+import string;
+import fs;
+import foreign_handle;
+import testkit;
+import test_env;
+
+struct Answer { i64 count; char* text; int kind; };
+struct Small { int a; int b; int c; };
+
+using Ask = function_ptr(int, ForeignOut<Answer>*) -> int;
+using AskSmall = function_ptr(ForeignOut<Small>*) -> int;
+Ask ask = null;
+AskSmall ask_small = null;
+
+// What foreign code does: it writes a T there.
+function answered(int kind, ForeignOut<Answer>* out) -> int {
+    Answer a;
+    a.count = -7;
+    a.text =@ "theirs";
+    a.kind = kind;
+    memcpy(out, &a, sizeof<Answer>());
+    return 0;
+}
+
+function answered_small(ForeignOut<Small>* out) -> int {
+    Small s;
+    s.a = 1;
+    s.b = -2;
+    s.c = 3;
+    memcpy(out, &s, sizeof<Small>());
+    return 0;
+}
+
+#noinline function answer(int kind) -> Answer {
+    ForeignOut<Answer> out;
+    ask(kind, &out);
+    return value(out);
+}
+
+#noinline function small() -> Small {
+    ForeignOut<Small> out;
+    ask_small(&out);
+    return value(out);
+}
+
+// Whether compiling a call that writes a local `room`, returned as `read`, warns of a pointer
+// into the local. The other argument could hold the local's address, as Excel12v's can.
+function warns(const string dir, const string name, const string room, const string read) -> bool {
+    const string path = join(dir, name);
+    string text = "import foreign_handle;\nstruct Answer { char* text; };\n";
+    text << "using Ask = function_ptr(Answer**, " << room << "*) -> int;\nAsk ask = null;\n";
+    text << "#noinline function answer(Answer** given) -> Answer { " << room << " out; ask(given, &out); return " << read << "; }\n";
+    text << "function main() -> int { if (ask != null) { Answer a = answer(null); } return 0; }\n";
+    must(write_text(path, text));
+    const PhormRun r = run_phorm(["-O2", path]);
+    if (!r.ran || r.exitCode != 0) { panic(`{name}: exit {r.exitCode}: {r.error}{r.err}`); }
+    return contains(r.err, "a pointer into");
+}
+
+function main() -> int {
+    expect_checks(9);
+    int fails = 0;
+    ask = answered;
+    ask_small = answered_small;
+    const Answer a = answer(5);
+    fails += ok("a 64-bit field", a.count == -7);
+    fails += eq_s("a pointer field", a.text, "theirs");
+    fails += eq_i("the field after it", a.kind, 5);
+    fails += eq_z("the room is the type's size", sizeof<ForeignOut<Answer>>(), sizeof<Answer>());
+    const Small s = small();
+    fails += ok("a size that is no multiple of eight", s.a == 1 && s.b == -2 && s.c == 3);
+    fails += eq_z("its room is rounded up", sizeof<ForeignOut<Small>>(), 16);
+    ForeignOut<Answer> fresh;
+    fails += ok("untouched room is zero", value(fresh).count == 0 && value(fresh).text ==@ null);
+    const string dir = scratch_dir("foreign_out");
+    fails += ok("a plain T written by the call warns", warns(dir, "fo_plain.phorm", "Answer", "out"));
+    fails += ok("ForeignOut does not", !warns(dir, "fo_room.phorm", "ForeignOut<Answer>", "value(out)"));
+    must(remove_all(dir));
+    return fails;
+}

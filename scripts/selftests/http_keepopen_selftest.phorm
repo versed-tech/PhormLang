@@ -48,7 +48,7 @@ function _get_held(const string reply) -> string {
 }
 
 function main() -> int {
-    expect_checks(4);
+    expect_checks(7);
     int fails = 0;
     fails += eq_s("a Content-Length body, the connection held open", _get_held("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), "hello");
     fails += eq_s("a chunked body to its last chunk, the connection held open",
@@ -57,5 +57,12 @@ function main() -> int {
     fails += eq_s("the same length in lower case", _get_held("HTTP/1.1 200 OK\r\ncontent-length:5\r\n\r\nhello"), "hello");
     fails += eq_s("the same chunked body in lower case",
         _get_held("HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), "abcde");
+    // A chunk's data can hold the bytes that end a chunked body; its size says where it ends.
+    fails += eq_s("a chunk whose data holds the end's own bytes",
+        _get_held("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\na\r\n0\r\n\r\nb\r\n1\r\nc\r\n0\r\n\r\n"), "a\r\n0\r\n\r\nbc");
+    fails += eq_s("a last chunk with trailers after it",
+        _get_held("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=y\r\nab\r\n0\r\nSum: 1\r\n\r\n"), "ab");
+    fails += eq_s("a size line that is not one ends the response",
+        _get_held("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n"), "error: invalid hex in chunk size");
     return fails;
 }

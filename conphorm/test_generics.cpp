@@ -993,6 +993,111 @@ TEST_CASE("explicit type arguments do not choose between two modules' generics",
     CHECK_FALSE(result.has_value());
 }
 
+// A bare call that two modules' generics fit equally well is ambiguous, as two modules' plain
+// functions are, and so is one the unit's own generic and an import's fit. A qualified call is
+// answered by the generic it names. A better fit in one module is no tie.
+TEST_CASE("a bare call to two modules' generics is ambiguous", "[generics][module]") {
+    const std::string pathA = (testTempDir() / "generic_tie_a.pmod").string();
+    const std::string pathB = (testTempDir() / "generic_tie_b.pmod").string();
+    REQUIRE(compileModuleFromSource(R"(
+        export function<T> scaled(const T x) -> T { return x * 3; }
+        export function<T> depth(const T x) -> int { return 1; }
+        export function<T, U> widen(const U x) -> T { return T(x) + T(1); }
+        export struct TieBox { int v; }
+        export operator<T> + (const TieBox b, const T x) -> int { return b.v; }
+    )", "generic_tie_a", pathA, g_testOptLevel));
+    REQUIRE(compileModuleFromSource(R"(
+        export function<T> scaled(const T x) -> T { return x * 4; }
+        export function<T> depth(T* x) -> int { return 2; }
+        export function<T, U> widen(const U x) -> T { return T(x) + T(2); }
+    )", "generic_tie_b", pathB, g_testOptLevel));
+    auto runWith = [](const std::string& program, std::string& err) {
+        Runtime rt;
+        rt.addModuleSearchPath(testTempDir());
+        OutputCapture capture(OutputCapture::Err, OutputCapture::Layer::Stream);
+        auto result = rt.run(program.c_str(), g_testOptLevel);
+        err = capture.err();
+        return result;
+    };
+    const std::string both = "import generic_tie_a;\nimport generic_tie_b;\n";
+    const std::string own = "import generic_tie_a;\nfunction<T> scaled(const T x) -> T { return x * 5; }\n";
+    std::string err;
+    SECTION("two imports") {
+        auto result = runWith(both + "function main() -> int { return scaled(2); }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous call to 'scaled'") != std::string::npos);
+        CHECK(err.find("[generic_tie_a]") != std::string::npos);
+        CHECK(err.find("[generic_tie_b]") != std::string::npos);
+        CHECK(err.find("Ambiguous") == err.rfind("Ambiguous"));   // reported once
+    }
+    SECTION("the unit's own and an import") {
+        auto result = runWith(own + "function main() -> int { return scaled(2); }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous call to 'scaled'") != std::string::npos);
+    }
+    SECTION("leading type arguments given, the rest deduced") {
+        auto result = runWith(both + "function main() -> int { return int(widen<i64>(2)); }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous generic function 'widen'") != std::string::npos);
+    }
+    SECTION("an operator") {
+        auto result = runWith("import generic_tie_a;\n"
+                              "operator<T> + (const TieBox b, const T x) -> int { return b.v + 1; }\n"
+                              "function main() -> int { TieBox b; return b + 3; }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous") != std::string::npos);
+    }
+    SECTION("each named by its module") {
+        auto result = runWith(both + "function main() -> int { return generic_tie_a.scaled(2) * 100 + "
+                                     "generic_tie_b.scaled(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 608);
+    }
+    SECTION("the unit's own by a leading dot, the import's by its module") {
+        auto result = runWith(own + "function main() -> int { return .scaled(2) * 100 + "
+                                    "generic_tie_a.scaled(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 1006);
+    }
+    SECTION("explicit type arguments on a named one") {
+        auto result = runWith(both + "function main() -> int { return int(generic_tie_a.widen<i64>(2)) * 100 + "
+                                     "int(generic_tie_b.widen<i64>(2)) * 10 + generic_tie_b.scaled<int>(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 348);
+    }
+    SECTION("explicit type arguments through an alias and a leading dot, and a comparison left alone") {
+        auto result = runWith("import generic_tie_a as ta;\nfunction<T> scaled(const T x) -> T { return x * 5; }\n"
+                              "struct Pair { int widen; }\n"
+                              "function main() -> int { Pair p; p.widen = 1; int n = p.widen < 2 ? 1000 : 0; "
+                              "return n + .scaled<int>(2) * 10 + ta.scaled<int>(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 1106);
+    }
+    SECTION("the qualifier holds inside a backtick string") {
+        auto result = runWith("import string;\n" + own +
+                              "function main() -> int { string s = `{.scaled(2)} {generic_tie_a.scaled(2)}`; "
+                              "return s == \"10 6\" ? 1 : 0; }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 1);
+    }
+    SECTION("the more specialized of two modules' is chosen") {
+        auto result = runWith(both + "function main() -> int { int v = 1; int* p = &v; return depth(p) * 10 + "
+                                     "generic_tie_a.depth(p); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 21);
+    }
+}
+
 // A specialized ctor whose body holds a backtick string drains the pending ctor/dtor queue from
 // inside the drain (the `#literal` handler's operand is checked first), and that inner drain
 // must not meet the entries the outer one has already taken out of the queue: Box's ctor queued
