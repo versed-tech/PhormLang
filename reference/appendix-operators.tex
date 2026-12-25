@@ -885,7 +885,9 @@ Section~\ref{sec:overload-resolution}).
 
 \subsection{Type Traits from Operators}
 
-Defining certain operators on a struct type automatically sets type trait flags:
+The standard library gives a type these traits when certain operators are defined on it
+(Section~\ref{sec:library-traits}). A module can do the same for traits of its own with
+\texttt{\#on\_register} (Section~\ref{sec:on-register}):
 
 \begin{table}[ht]
 \centering

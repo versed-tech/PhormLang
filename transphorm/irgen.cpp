@@ -98,7 +98,7 @@ void IRGen::setOptLevel(int level) {
 
 
 void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
-    const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel) {
+    const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel, size_t firstVariable) {
     PMOD_LOG("generateInitFunction: " << ir.globals.variables.size()
              << " globals, existingGlobals has " << existingGlobals.size() << " names");
     if (kLazyIrDebug) {
@@ -109,7 +109,8 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
     // Check if any globals need runtime init
     bool needsInit = false;
     auto& types = callables.types();
-    for (const auto& gv : ir.globals.variables) {
+    for (size_t i = firstVariable; i < ir.globals.variables.size(); ++i) {
+        const auto& gv = ir.globals.variables[i];
         // Imported globals are initialized by their own module's compiled
         // __phorm_init (run via ir.depInitFunctions), NOT re-derived here from
         // their (foreign-typed) init AST. This init handles OWN globals only.
@@ -162,7 +163,7 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
     // genExpr may add new globals, which triggers vector reallocation and
     // invalidates references.
     std::vector<size_t> initIndices;
-    for (size_t i = 0; i < ir.globals.variables.size(); i++) {
+    for (size_t i = firstVariable; i < ir.globals.variables.size(); i++) {
         const auto& gv = ir.globals.variables[i];
         if (kLazyIrDebug && gv.initNode)
             fprintf(stderr, "[initfn] gv='%s' module='%s' off=%zu inDepMods=%d skip=%d\n",
@@ -2462,6 +2463,34 @@ void IRGen::genOwnGlobalVars(const Program& program) {
     }
 }
 
+void IRGen::indexComptimePrefixDecls(const Program& program) {
+    for (const auto& stmt : program.statements) {
+        const Node* d = stmt.get();
+        if (d->kind == NodeKind::EXPORT_DECL && d->exportDecl.declaration) d = d->exportDecl.declaration.get();
+        if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl.typeParams.empty()) continue;
+        if (const CallableInfo* ci = callables_.callableForDecl(*d, comptimeUnit_)) comptimePrefixDecls_[ci] = d;
+    }
+}
+
+void IRGen::extendComptimePrefix(const Program& more, IR& ir) {
+    ir_ = &ir;
+    const size_t firstAdded = ir.globals.variables.size();
+    genOwnGlobalVars(more);
+    indexComptimePrefixDecls(more);
+
+    // The sandbox's own __phorm_init has run, or will: the added globals get a second one.
+    Function* const seededInit = ir.initFunction;
+    ir.initFunction = nullptr;
+    generateInitFunction(ir, callables_, globals_, moduleName_, optLevel_, firstAdded);
+    if (ir.initFunction) comptimePrefixInits_.push_back(ir.initFunction);
+    ir.initFunction = seededInit;
+
+    // The teardown runs once, at the end: rebuilt over every global, in place of the one that
+    // knew only the first.
+    generateFiniFunction(ir, callables_, moduleName_);
+    ir_ = nullptr;
+}
+
 void IRGen::collectEntryExitHooks(const Program& program) {
     for (const auto& stmt : program.statements) {
         const Node* target = stmt.get();
@@ -2765,7 +2794,7 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
              << " ir.globals.totalSize=" << ir_->globals.totalSize
              << " ir.globals.initialData.size()=" << ir_->globals.initialData.size());
     { PROFILE("IRGen::generateInitFunction");
-      generateInitFunction(*ir_, callables_, globals_, moduleName_, optLevel_); }
+      generateInitFunction(*ir_, callables_, globals_, moduleName_, optLevel_, 0); }
     // __phorm_thaw is synthesized at END-of-pass (after Pass 3), NOT here: a LOCAL
     // #run registers its freezeImages entry during function codegen (Pass 3, below),
     // AFTER this point. Emitting thaw now would see only global images (registered by
@@ -2803,12 +2832,7 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
     if (comptimeEval_) {
         // The bodies are skipped, but a prefix global's initializer may call one: index the
         // prefix's plain functions for buildComptimePrefixFunction.
-        for (const auto& stmt : program.statements) {
-            const Node* d = stmt.get();
-            if (d->kind == NodeKind::EXPORT_DECL && d->exportDecl.declaration) d = d->exportDecl.declaration.get();
-            if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl.typeParams.empty()) continue;
-            if (const CallableInfo* ci = callables_.callableForDecl(*d, comptimeUnit_)) comptimePrefixDecls_[ci] = d;
-        }
+        indexComptimePrefixDecls(program);
         // comptimeEval skips Pass 3 (no function bodies -> no local #run), so its only
         // freezeImages are the global ones from generateInitFunction above; emit thaw here
         // before the early return so a global #run image in a throwaway eval IR is relocated.

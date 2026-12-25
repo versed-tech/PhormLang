@@ -115,6 +115,9 @@ public:
     uint32_t operatorDirectiveCounter_ = 0;  // Per-#operator-directive index in this module (identity for dedup)
     uint32_t literalDirectiveCounter_ = 0;   // Per-#literal-directive index — same conflict-as-error identity model
 
+    uint32_t registryHookCounter_ = 0;       // Per-#on_register-directive index, likewise
+    std::vector<ISymbol> onRegisterParams_;  // The type parameters of the #on_register whose body is being parsed
+
     // Compile-time #if directive support
     int ifDirectiveDepth_ = 0;
 
@@ -316,6 +319,8 @@ public:
     // (`#addTrait<T> Array<T> "X";`) form. Shared by the top-level and
     // block-statement directive sites. Returns the diagnostic, empty on success.
     std::string parseAddTraitDirective();
+    std::string parseAddTraitTo();
+    std::unique_ptr<Node> parseAddTraitToValue();
     // Everything after `#trait`: `"NAME";` registers a user-defined trait. Same two sites,
     // same contract.
     std::string parseTraitDirective();
@@ -561,6 +566,8 @@ public:
     std::unique_ptr<Node> parseDestructorDecl();
     // std::unique_ptr<Node> parseCloneDecl();  // Reserved: clone = byte-copy + constructor for now
     std::unique_ptr<Node> parseOperatorDecl();
+    bool parseOperatorSignature(ISymbol& lexeme, bool lexemeParsed, std::vector<ISymbol>* names,
+                                TypeInfo::Signature& params, Fixity& fixity);
     std::unique_ptr<Node> parseCoroutineFunctionDecl();
     std::unique_ptr<Node> parseActorFunctionDecl();
     std::unique_ptr<Node> parseExternDecl(ISymbol libraryPath);
@@ -587,8 +594,9 @@ public:
     // A directive in a statement list (a block's, a switch case's, a block expression's) into
     // `out`; false, nothing consumed, when the current token is not one.
     bool parseStatementDirective(std::vector<std::unique_ptr<Node>>& out);
-    // `#assert`, `#trait` or `#addTrait`, which a statement list and the top level take alike.
-    bool parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out);
+    // `#assert`, `#trait` or `#addTrait`, which a statement list and the top level take alike,
+    // but that only one `inBody` may mark the type a variable holds.
+    bool parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out, bool inBody);
     std::unique_ptr<Node> parseBlockExpr();
     std::unique_ptr<Node> parseBlockExprBody();  // '{' already consumed
     std::unique_ptr<Node> parseBraceExpr();      // '{' already consumed; always a block expr
@@ -702,6 +710,7 @@ public:
     bool parseTopLevelDirective(Program* program);
     void parseOperatorDirective();
     void parseLiteralDirective(Program* program);
+    void parseOnRegisterDirective(Program* program);
     void parseTypeSuffixDirective(Program* program);
     bool atGlobalVarDecl();
 };

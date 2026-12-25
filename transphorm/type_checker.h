@@ -267,10 +267,21 @@ public:
     // specialization would dangle into the freed comptime IR).
     std::unique_ptr<IRGen> comptimeGen_;
     std::unique_ptr<IR>    comptimeIR_;
+    // The top-level statements [0, comptimeSeededEnd_) whose globals that context holds. An eval
+    // further down that can read this unit's globals adds the ones declared since.
+    size_t comptimeSeededEnd_ = 0;
     void finalizeComptimeEvals();
     // The other modules whose code this unit's comptime evals ran (IR::comptimeRanModules),
     // gathered as the sandbox is torn down: the unit's pmod records their source hashes.
     std::unordered_set<ISymbol> comptimeRanModules_;
+    // `buildsQueuedLifecycle`: the evaluator builds the destructors and copies the registry has
+    // queued, for want of a module IR that holds them; else only what its code calls or drops.
+    void startComptimeContext(Program& prefix, bool buildsQueuedLifecycle);
+
+    // This unit's `#on_register` handlers and what they reach, checked and copied for the
+    // evaluators that run them; null until checkOwnHookHandlers has, and if they hold an error.
+    std::unique_ptr<Program> ownHookCode_;
+    void checkOwnHookHandlers(Program& program);
 
     // Track unqualified function names -> set of modules that define them
     // If set has 1 entry: can use unqualified. If >1: must qualify (ambiguous).
@@ -500,6 +511,10 @@ public:
     // Get imported module interfaces (for IRGen to add globals)
     // The other modules whose code this unit's comptime evals ran; complete once the check is done.
     const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
+    ISymbol unitModule() const { return unitModule_; }
+    // Runtime::runRegistryHooks' side: the unit's own handlers, and an evaluator running `runs`.
+    const Program* ownHookCode() const { return ownHookCode_.get(); }
+    void runRegistryHandlers(const std::vector<HookRun>& runs, const Program* ownCode);
     const std::unordered_map<ISymbol, ImportedModule>& getImportedModules() const {
         return importedModules_;
     }

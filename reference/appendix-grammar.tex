@@ -101,6 +101,7 @@ declaration ::= function-decl | marked-decl | hook-decl | decorated-decl
               | global-var-decl | using-decl
               | operator-decl | operator-directive | literal-directive
               | typesuffix-directive | trait-directive | add-trait-directive
+              | on-register-directive
               | from-block | run-directive | assert-directive
               | if-directive | graft-directive ';'
               | export-decl
@@ -288,6 +289,13 @@ typesuffix-directive ::= '#typesuffix' identifier suffix-tokens '=' type ';'
 
 trait-directive     ::= '#trait' string-literal ';'
 add-trait-directive ::= '#addTrait' [template-params] type string-literal ';'
+
+on-register-directive ::= '#on_register' template-params hook-pattern block
+hook-pattern ::= identifier '(' [parameter-list] ')' ['->' type]
+               | 'operator' ['prefix' | 'postfix'] operator-lexeme
+                 '(' parameter-list ')' '->' type
+-- The block runs at compile time for each function or operator of that name and
+-- signature. Type parameters only, and the pattern must use each of them.
 \end{verbatim}
 
 \subsection{Types}

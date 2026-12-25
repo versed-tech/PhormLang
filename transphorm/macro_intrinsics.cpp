@@ -599,12 +599,43 @@ extern "C" int64_t phorm_type_has_trait(int64_t rawHandle, const char* traitName
         macroError("_type_has_trait: no comptime CallableRegistry", {});
         return 0;
     }
-    uint64_t bit = g_comptimeCtx->types.traitBit(ISymbol::intern(traitName));
-    if (bit == 0) {
-        macroError(Strng("_type_has_trait: unknown trait '") + traitName + "'", {});
+    try {
+        return g_comptimeCtx->callables.typeHasTrait(t, ISymbol::intern(traitName)) ? 1 : 0;
+    } catch (const std::runtime_error& e) {
+        macroError(Strng("_type_has_trait: ") + e.what(), {});
         return 0;
     }
-    return (t->flags & bit) ? 1 : 0;
+}
+
+extern "C" int64_t phorm_on_register_type(int64_t index) {
+    if (!g_onRegisterTypes || index < 0 || static_cast<size_t>(index) >= g_onRegisterTypes->size()) {
+        macroError("_on_register_type: only an #on_register body has registered types", {});
+        return -1;
+    }
+    return static_cast<int64_t>(comptimeArenaOrThrow().registerNode(
+        Node::makeTypeRef((*g_onRegisterTypes)[static_cast<size_t>(index)])));
+}
+
+// Only a type the registration binds: a trait of any other could be asked for before the
+// registration that would give it is looked at (CallableRegistry::typeHasTrait).
+extern "C" void phorm_type_add_trait(int64_t rawHandle, const char* traitName) {
+    auto t = reflectTypeFromHandle(rawHandle, "#addTrait");
+    if (!t || !traitName) return;
+    const bool bound = g_onRegisterTypes &&
+        std::find(g_onRegisterTypes->begin(), g_onRegisterTypes->end(), t) != g_onRegisterTypes->end();
+    if (!bound) {
+        macroError(Strng("#addTrait: '") + t->name.c_str() +
+                   "' is not one of the types an #on_register is running for", {});
+        return;
+    }
+    TypeRegistry& types = g_comptimeCtx->types;
+    uint64_t bits = 0;
+    const std::string refused = types.settableTraitBits(ISymbol::intern(traitName), bits);
+    if (!refused.empty()) {
+        macroError(Strng("#addTrait: ") + refused.c_str(), {});
+        return;
+    }
+    types.addHookTraits(t, bits);
 }
 
 extern "C" int64_t phorm_syntax_is_valid(int64_t rawHandle) {

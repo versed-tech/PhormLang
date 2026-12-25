@@ -681,8 +681,7 @@ TypeInfo::ConstPointer TypeRegistry::createType(TypeInfo::Kind kind, const std::
 // Built-in trait names, in order matching TypeInfo::Flags bit positions 0..N
 static const ISymbol BUILTIN_TRAIT_NAMES[] = {
     ISYM("BUILTIN"), ISYM("SIGNED"), ISYM("NUMERIC"), ISYM("INTEGRAL"),
-    ISYM("FLOATING_POINT"), ISYM("HASHABLE"), ISYM("HANDLE"), ISYM("PRINTABLE"),
-    ISYM("ORDERED"), ISYM("EQUATABLE"), ISYM("CONTAINER"),
+    ISYM("FLOATING_POINT"), ISYM("HANDLE"), ISYM("PRINTABLE"), ISYM("CONTAINER"),
     ISYM("CALLABLE"), ISYM("ITERABLE"), ISYM("KEY_VALUE"), ISYM("SET_LIKE"),
     ISYM("MATCH"), ISYM("HAS_CONSTRUCTOR"), ISYM("HAS_DESTRUCTOR"),
     // Structural properties. These have a NAME here so `hasTrait<T>("...")` and the
@@ -692,15 +691,15 @@ static const ISymbol BUILTIN_TRAIT_NAMES[] = {
     // ctor or dtor. Ask the predicate, not the flag.
     ISYM("NEEDS_CLEANUP"), ISYM("NEEDS_CONSTRUCTION"), ISYM("INLINE_COMPOSITE"),
     ISYM("INDEXABLE"), ISYM("CONTAINS_TYPE_PARAM"),
-    // Bits 25-27: constructor flags
+    // Constructor flags
     ISYM("HAS_COPY_CTOR"),
     ISYM("HAS_DEFAULT_CTOR"),
     ISYM("HAS_MOVE_CTOR"),
-    // Bit 28: opt-out of zero-init for bare declarations
+    // Opt-out of zero-init for bare declarations
     //   `T x;` is rejected when T (or any field, recursively) is NEEDS_INIT;
     //   the user must write `T x = T(args);` instead.
     ISYM("NEEDS_INIT"),
-    // Bit 29: macro kernel.
+    // Macro kernel.
     //   `Syntax` carries this; the type-checker rejects storing a Syntax
     //   in a variable / global / struct field whose lifetime escapes the
     //   comptime context. Allowed inside comptime-context functions
@@ -825,11 +824,8 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     bits_.NUMERIC            = traitBit(ISYM("NUMERIC"));
     bits_.INTEGRAL           = traitBit(ISYM("INTEGRAL"));
     bits_.FLOATING_POINT     = traitBit(ISYM("FLOATING_POINT"));
-    bits_.HASHABLE           = traitBit(ISYM("HASHABLE"));
     bits_.HANDLE             = traitBit(ISYM("HANDLE"));
     bits_.PRINTABLE          = traitBit(ISYM("PRINTABLE"));
-    bits_.ORDERED            = traitBit(ISYM("ORDERED"));
-    bits_.EQUATABLE          = traitBit(ISYM("EQUATABLE"));
     bits_.CONTAINER          = traitBit(ISYM("CONTAINER"));
     bits_.CALLABLE           = traitBit(ISYM("CALLABLE"));
     bits_.ITERABLE           = traitBit(ISYM("ITERABLE"));
@@ -861,29 +857,16 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     using K = TypeInfo::Kind;
     // BuiltinTypeId constants from module_format.h
 
-    // Common flag combinations (using cached bits)
-    // NO HASHABLE HERE, for any primitive. The trait means "a hash(T) exists",
-    // so it is DERIVED from the registration of one (registerCallable) rather
-    // than asserted here; with hash() living in the `hash` module, primitives
-    // earn the trait exactly the way a struct does.
-    //
-    // Asserted without a hash(T), e.g. for double, `umap<double,V>` would pass
-    // umap's `#assert(hasTrait<K>("HASHABLE"))` and then fail INSIDE umap with
-    // "Undefined variable 'h'" -- a diagnostic naming a line in a module the
-    // user never opened. Deriving the trait makes that unrepresentable and
-    // self-maintaining: add a hash(double) that settles -0.0 and NaN, and
-    // double becomes hashable with no edit here.
-    //
-    // EQUATABLE, by contrast, IS asserted: primitives compare with built-in
-    // operators, so no `operator ==` is ever registered for them and the
-    // derivation has nothing to observe.
-    const uint64_t SIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.SIGNED | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED;
-    const uint64_t UNSIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED;
-    const uint64_t FLOAT_TYPE = bits_.BUILTIN | bits_.NUMERIC | bits_.FLOATING_POINT | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED;
+    // Common flag combinations (using cached bits). What a primitive can be compared or hashed
+    // with is not here: it earns HASHABLE, ORDERED and EQUATABLE as a struct does, from the
+    // functions and operators registered for it (the `hash` and `btree` modules' #on_register).
+    const uint64_t SIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.SIGNED | bits_.PRINTABLE;
+    const uint64_t UNSIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.PRINTABLE;
+    const uint64_t FLOAT_TYPE = bits_.BUILTIN | bits_.NUMERIC | bits_.FLOATING_POINT | bits_.PRINTABLE;
 
     // Special types
     createType(K::PRIMITIVE, "size_t", sizeof(size_t), alignof(size_t), UNSIGNED_INT, TYPE_SIZE_T);
-    createType(K::PRIMITIVE, "bool", sizeof(bool), alignof(bool), bits_.BUILTIN | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED, TYPE_BOOL);
+    createType(K::PRIMITIVE, "bool", sizeof(bool), alignof(bool), bits_.BUILTIN | bits_.PRINTABLE, TYPE_BOOL);
     createType(K::PRIMITIVE, "void", 0, 1, bits_.BUILTIN, TYPE_VOID);
 
     // Fixed-size signed integer types
@@ -926,7 +909,7 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     // handle leak into runtime storage. Representation matches int64_t so the
     // interpreter's int-slot machinery hands it around without a separate path.
     createType(K::PRIMITIVE, "Syntax", sizeof(int64_t), alignof(int64_t),
-               bits_.BUILTIN | bits_.HANDLE | bits_.EQUATABLE | bits_.COMPTIME_ONLY,
+               bits_.BUILTIN | bits_.HANDLE | bits_.COMPTIME_ONLY,
                TYPE_SYNTAX);
 
     // Regex/Match types — defined in the re module, set via setBuiltinRegex()/setBuiltinMatch() after it loads
@@ -2497,8 +2480,45 @@ void TypeRegistry::addTypeFlags(TypeInfo::ConstPointer type, uint64_t flags) {
     // We own the types in typeMap_, so const_cast is safe here
     auto* mutableType = const_cast<TypeInfo*>(type);
     mutableType->flags |= flags;
+    if (auto hooked = hookTraits_.find(type); hooked != hookTraits_.end()) hooked->second &= ~flags;
 
     propagateTemplateFlagsToSpecializations(type, flags);
+}
+
+std::string TypeRegistry::settableTraitBits(ISymbol traitName, uint64_t& bits) const {
+    bits = traitBit(traitName);
+    if (bits == 0) return "unknown trait '" + std::string(traitName.c_str()) + "'";
+    // NONCOPYABLE is DERIVED from a deleted copy constructor, never marked by hand.
+    // Allowing the mark would reintroduce the contradiction the derivation exists to
+    // rule out -- a type both marked non-copyable and carrying a copy ctor, reachable
+    // in either declaration order.
+    if (bits == bits_.NONCOPYABLE)
+        return "'NONCOPYABLE' is derived from the type's constructors and "
+               "cannot be set by hand; delete the copy constructor instead";
+    // PINNED implies NONCOPYABLE and NONMOVABLE. An object whose address has been
+    // observed can be neither duplicated nor relocated, and a move IS a relocation
+    // (memcpy the bytes to the destination, zero the source). So `#addTrait T
+    // "PINNED"` is the single mark an address-sensitive type carries. Both are
+    // derived here rather than hand-set, so the guard above still holds.
+    if (bits == bits_.PINNED) bits |= bits_.NONCOPYABLE | bits_.NONMOVABLE;
+    return {};
+}
+
+void TypeRegistry::addHookTraits(TypeInfo::ConstPointer type, uint64_t bits) {
+    const uint64_t fresh = bits & ~type->flags;
+    const uint64_t before = hookTraitsOf(type);
+    addTypeFlags(type, bits);
+    if (before | fresh) hookTraits_[type] = before | fresh;
+}
+
+uint64_t TypeRegistry::hookTraitsOf(TypeInfo::ConstPointer type) const {
+    const auto own = hookTraits_.find(type);
+    uint64_t bits = own == hookTraits_.end() ? 0 : own->second;
+    if (!type->genericBase.empty())
+        if (const auto* tmpl = findGenericTemplate(type->genericBase, type->module))
+            if (const auto shared = hookTraits_.find(tmpl->templateTypeInfo); shared != hookTraits_.end())
+                bits |= shared->second;
+    return bits;
 }
 
 void TypeRegistry::propagateTemplateFlagsToSpecializations(

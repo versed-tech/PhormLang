@@ -23,6 +23,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <utility>
 #include <vector>
 
 
@@ -1073,4 +1074,120 @@ TEST_CASE("Macro - a generic over an array of a decorated payload keeps its dest
     )", g_testOptLevel);
     REQUIRE(result.has_value());
     CHECK(*result == 13);
+}
+
+TEST_CASE("on_register - what the directive and its body refuse", "[macro][on_register][error]") {
+    // {source, a part of the message expected}
+    const std::pair<const char*, const char*> cases[] = {
+        {R"(#on_register f(int) -> int { })", "expected the type parameters it binds"},
+        {R"(#on_register<T> f(int) -> int { })", "does not use type parameter 'T'"},
+        {R"(#on_register<T, size_t N> f(T) -> int { })", "binds types, not values"},
+        {R"(#on_register<T> 5(T) -> int { })", "expected a function's name or `operator`"},
+        {R"(#on_register<T> f(T) -> int { #addTrait T "OR_NONE"; })", "unknown trait 'OR_NONE'"},
+        {R"(#on_register<T> f(T) -> int { #addTrait T "NONCOPYABLE"; })", "cannot be set by hand"},
+        // Only a type the match binds may be marked.
+        {R"(import macro;
+            #trait "OR_X";
+            struct S { int x; };
+            struct Q { S s; };
+            #on_register<T> f(T) -> int { Syntax inner = field_type(T, 0); #addTrait inner "OR_X"; }
+            function f(Q q) -> int { return 1; })",
+         "'S' is not one of the types an #on_register is running for"},
+        // Asked while the file that gives it is still being read.
+        {R"(#trait "OR_Y";
+            struct S { int x; };
+            function f(S s) -> int { return 1; }
+            #on_register<T> f(T) -> int { #addTrait T "OR_Y"; }
+            #if (hasTrait<S>("OR_Y"))
+            #endif)",
+         "cannot run while the file is still being read"},
+        {R"(bool b = hasTrait<int>("OR_NONE");)", "Unknown trait name 'OR_NONE'"},
+    };
+    for (const auto& [source, expected] : cases) {
+        INFO(source);
+        Runtime rt;
+        const auto result = rt.run(Strng(source) + "\nfunction main() -> int { return 0; }\n", g_testOptLevel);
+        const std::string said = allDiagnostics(rt);
+        INFO(said);
+        CHECK_FALSE(result.has_value());
+        CHECK(said.find(expected) != std::string::npos);
+    }
+}
+
+// The second Runtime reads the first one's .pmod files: the hook, its handler and the handler's
+// private helper come from there, and so does what a module in between passes on.
+TEST_CASE("on_register - a hook survives the pmod round trip", "[macro][on_register][modules]") {
+    const std::string tempDir = testTempDir().string();
+    std::ofstream(tempDir + "/test_onreg_hooks.phorm") << R"(
+        #trait "OR_WEIGHED";
+        function mark(Syntax type) -> void { #addTrait type "OR_WEIGHED"; }
+        #on_register<T> or_weigh(T) -> int { mark(T); }
+    )";
+    std::ofstream(tempDir + "/test_onreg_between.phorm") << R"(
+        import test_onreg_hooks;
+        export struct Stone { int kg; };
+        export function or_weigh(const Stone s) -> int { return s.kg; }
+        export function stone_weighed() -> bool { return hasTrait<Stone>("OR_WEIGHED"); }
+    )";
+    for (int pass = 0; pass < 2; ++pass) {
+        INFO("pass " << pass);
+        Runtime rt;
+        searchModuleDir(rt, tempDir);
+        const auto result = rt.run(R"(
+            import test_onreg_between;
+            struct Leaf { int g; };
+            struct Air { int x; };
+            function or_weigh(const Leaf l) -> int { return l.g; }
+            function main() -> int {
+                return (hasTrait<Stone>("OR_WEIGHED") ? 1 : 0) + (hasTrait<Leaf>("OR_WEIGHED") ? 10 : 0) +
+                       (stone_weighed() ? 100 : 0) + (hasTrait<Air>("OR_WEIGHED") ? 1000 : 0);
+            }
+        )", g_testOptLevel);
+        INFO(allDiagnostics(rt));
+        REQUIRE(result.has_value());
+        CHECK(*result == 111);
+    }
+}
+
+// The evaluator is made at a unit's first expansion, over the declarations above it. A global
+// declared after that was never initialized in it, and read as zero.
+TEST_CASE("Macro - a handler reads a global declared after the first expansion", "[macro][exec]") {
+    const auto result = Runtime().run(R"(
+        import macro;
+        int g_calls = 0;
+        function count(int want) -> Syntax {
+            g_calls += 1;
+            return g_calls == want ? parse_stmt("#assert(true);") : compile_error("the count was lost");
+        }
+        #graft count(1);
+        const int LATE = 7;
+        int g_run = LATE * 2;
+        const char* g_chars = "late chars";
+        function made() -> Syntax {
+            return LATE == 7 && g_run == 14 && g_chars[5] == 'c'
+                ? parse_stmt("function first() -> int { return 1; }") : compile_error("a late global was not set");
+        }
+        #graft made();
+        #graft count(2);
+        function main() -> int { return first(); }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 1);
+}
+
+// A function a handler reaches only through a global's value is compiled for the evaluator too:
+// calling it stopped with "function body not linked".
+TEST_CASE("Macro - a handler calls through a global function pointer", "[macro][exec]") {
+    const auto result = Runtime().run(R"(
+        import macro;
+        function five() -> int { return 5; }
+        function_ptr() -> int g_five = five;
+        function made() -> Syntax {
+            return g_five() == 5 ? parse_stmt("function first() -> int { return 1; }") : compile_error("wrong");
+        }
+        #graft made();
+        function main() -> int { return first(); }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 1);
 }

@@ -1299,6 +1299,20 @@ void Interpreter::intrinsic_type_has_trait(ExecutionContext& ctx, Instruction& i
         reinterpret_cast<const char*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val));
 }
 
+// `_type_add_trait(Syntax, char*)` -- substrate: what `#addTrait T "NAME"` is where `T` holds a
+// type, one an `#on_register` body is running for.
+void Interpreter::intrinsic_type_add_trait(ExecutionContext& ctx, Instruction& instr) {
+    phorm_type_add_trait(
+        ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val,
+        reinterpret_cast<const char*>(ctx.cpu.gpr[hwIndex(instr.callArgs[1])].val));
+}
+
+// `_on_register_type(i64) -> Syntax` -- substrate: the parser opens an `#on_register` body with
+// one per type parameter.
+void Interpreter::intrinsic_on_register_type(ExecutionContext& ctx, Instruction& instr) {
+    ctx.cpu.gpr[x64::RAX] = phorm_on_register_type(ctx.cpu.gpr[hwIndex(instr.callArgs[0])].val);
+}
+
 // `module_has_sig(char* signature, char* "mod.fn") -> int` -- the
 // generator-facing form of the `module_has<Sig>` fold. See macro_intrinsics.h.
 void Interpreter::intrinsic_module_has_sig(ExecutionContext& ctx, Instruction& instr) {

@@ -1,0 +1,37 @@
+// Fixture for on_register_selftest: a module whose hooks give traits to the types of whoever
+// imports it. It calls nothing itself, so every trait below comes from an importer's functions.
+import macro;
+
+#trait "ORM_JOINS";
+#trait "ORM_LABELED";
+#trait "ORM_BOTH";
+#trait "ORM_SCALED";
+#trait "ORM_SCALES";
+#trait "ORM_SMALL";
+
+// Reached from a handler only: an importer runs it through the handler.
+function mark_labeled(Syntax type) -> void {
+    #addTrait type "ORM_LABELED";
+    if (has_trait(type, "ORM_JOINS")) { #addTrait type "ORM_BOTH"; }
+}
+
+#on_register<T> operator +(T, T) -> T {
+    #addTrait T "ORM_JOINS";
+    if (has_trait(T, "ORM_LABELED")) { #addTrait T "ORM_BOTH"; }
+}
+#on_register<T> orm_label(T) -> int { mark_labeled(T); }
+
+// Joined in on_register_joins_mod, labeled in on_register_labels_mod.
+export struct Apart { int x; };
+
+// Two types, each with a trait of its own.
+#on_register<V, S> orm_scale(V, S) -> V {
+    #addTrait V "ORM_SCALED";
+    #addTrait S "ORM_SCALES";
+}
+
+// A body can look at the type, and leave early.
+#on_register<T> orm_label(T) -> int {
+    if (field_count(T) > 1) { return; }
+    #addTrait T "ORM_SMALL";
+}

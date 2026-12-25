@@ -80,8 +80,9 @@ std::vector<TlsDestructor> tlsDestructors(IR& ir);
 // Writes each function-pointer global's funcId into `block` (initialGlobalBlock's layout),
 // resolved against this program's registry: a dependency's block carries its own Runtime's
 // funcIds, which mean nothing here. `onTarget` sees each target before it is stamped. A static
-// library is skipped: its block is its archive's, stamped there.
-void stampFunctionPointerGlobals(IR& ir, GlobalBlock& block,
+// library is skipped: its block is its archive's, stamped there. Only globals at `from` in the
+// block or past it are stamped: 0 for a new block, its old size for one that has just grown.
+void stampFunctionPointerGlobals(IR& ir, GlobalBlock& block, size_t from,
                                  const std::function<void(const CallableInfo&)>& onTarget);
 
 struct ProgramImage;

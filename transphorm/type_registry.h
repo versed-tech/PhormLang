@@ -798,8 +798,18 @@ public:
     }
     const std::unordered_map<ISymbol, uint64_t>& traitTable() const { return traitTable_; }
 
-    // Add flags to a type (for setting ORDERED, HASHABLE after operator/hash registration)
+    // Add flags to a type, and to every specialization of a template's own type.
     void addTypeFlags(TypeInfo::ConstPointer type, uint64_t flags);
+
+    // The bits source code may set for `traitName` (`#addTrait`, an `#on_register` body's
+    // `_type_add_trait`), into `bits`; returns why it may not, or empty.
+    std::string settableTraitBits(ISymbol traitName, uint64_t& bits) const;
+
+    // Traits an `#on_register` body gave a type. They follow from what is registered, so every
+    // compile derives them again and a module's interface leaves them out (hookTraitsOf); a bit
+    // the type also has from `#addTrait` is not one of them.
+    void addHookTraits(TypeInfo::ConstPointer type, uint64_t bits);
+    uint64_t hookTraitsOf(TypeInfo::ConstPointer type) const;
 
     // Propagate flags from a template's templateTypeInfo to all existing concrete
     // specializations.  Specializations created before a flag was set on the
@@ -840,11 +850,8 @@ public:
         uint64_t NUMERIC = 0;
         uint64_t INTEGRAL = 0;
         uint64_t FLOATING_POINT = 0;
-        uint64_t HASHABLE = 0;
         uint64_t HANDLE = 0;
         uint64_t PRINTABLE = 0;
-        uint64_t ORDERED = 0;
-        uint64_t EQUATABLE = 0;
         uint64_t CONTAINER = 0;
         uint64_t CALLABLE = 0;
         uint64_t ITERABLE = 0;
@@ -1327,27 +1334,12 @@ public:
     [[nodiscard]] TypeInfo::ConstPointer promoteArithmetic(
             TypeInfo::ConstPointer l, TypeInfo::ConstPointer r) const noexcept;
 
-    [[nodiscard]] bool isHashable(TypeInfo::ConstPointer type) const noexcept {
-        if (type->isConst() && type->base) return isHashable(type->base);
-        if (type->isPointer()) return true;  // All pointers are hashable
-        return (type->flags & bits_.HASHABLE) != 0;
-    }
-
     [[nodiscard]] bool isPrintable(TypeInfo::ConstPointer type) const noexcept {
         if (type->isConst() && type->base) return isPrintable(type->base);
         if (type->isPointer()) return true;  // Pointers print as hex addresses
         return (type->flags & bits_.PRINTABLE) != 0;
     }
 
-    [[nodiscard]] bool isOrdered(TypeInfo::ConstPointer type) const noexcept {
-        if (type->isConst() && type->base) return isOrdered(type->base);
-        return (type->flags & bits_.ORDERED) != 0;
-    }
-
-    [[nodiscard]] bool isEquatable(TypeInfo::ConstPointer type) const noexcept {
-        if (type->isConst() && type->base) return isEquatable(type->base);
-        return (type->flags & bits_.EQUATABLE) != 0;
-    }
     /// Indexable container: supports operator[] with integer index.
     [[nodiscard]] bool isIndexable(TypeInfo::ConstPointer type) const noexcept { return (type->unwrap()->flags & bits_.INDEXABLE) != 0; }
 
@@ -1371,6 +1363,9 @@ private:
     using PointerMap = std::unordered_map<ISymbol, TypeModuleMap>;
     PointerMap typeMap_;
     Builtins builtins_;
+
+    // addHookTraits' record: the bits each type has only from an `#on_register` body.
+    std::unordered_map<TypeInfo::ConstPointer, uint64_t> hookTraits_;
 
     // Callback for intrinsic registration (set by CallableRegistry)
     CallableRegistry* callables_ = nullptr;

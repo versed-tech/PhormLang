@@ -8,6 +8,7 @@
 #include <transphorm/module_dep_hash.h>   // ModuleDepHash (returned by value)
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
+#include <transphorm/registry_hooks.h>   // RegistryHook (held by value)
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
 #include <transphorm/type_registry.h>
 
@@ -120,6 +121,9 @@ struct ModuleInterface {
         ISymbol sourceModule;
     };
     std::vector<TypeSuffixDef> typeSuffixes;
+
+    // #on_register hooks, this module's and its imports'
+    std::vector<RegistryHook> registryHooks;
 
     // User-defined trait registrations (#trait directives)
     std::vector<ISymbol> traits;
@@ -619,6 +623,11 @@ private:
         std::vector<OperatorSyntaxEntry> operatorSyntax;
         std::vector<LiteralSigilEntry>   literalSigils;
         std::vector<TypeSuffixEntry>     typeSuffixes;
+        struct StoredRegistryHook {
+            RegistryHookEntry entry;
+            std::vector<uint32_t> signatureTypeIds;
+        };
+        std::vector<StoredRegistryHook>  registryHooks;
         std::vector<TraitEntry>          traits;
         std::vector<TraitAssocEntry>     traitAssocs;
         std::vector<StoredGenericAlias>  genericAliases;

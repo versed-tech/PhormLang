@@ -40,10 +40,36 @@ export function mix64(u64 a, u64 b) -> u64 {
     return r;
 }
 
+// --- What makes a type a key ---
+//
+// HASHABLE: the type has both a `hash` and an `==`. Whichever of the two is seen second
+// finds the other's trait and adds it.
+//
+// `_type_has_trait` is the intrinsic behind `macro`'s `has_trait`: `macro` imports `string`,
+// which imports this module.
+#trait "EQUATABLE";
+#trait "HASHES";
+#trait "HASHABLE";
+
+function _mark_hashes(Syntax type) -> void {
+    #addTrait type "HASHES";
+    if (_type_has_trait(type, "EQUATABLE")) { #addTrait type "HASHABLE"; }
+}
+
+#on_register<T> operator ==(T, T) -> bool {
+    #addTrait T "EQUATABLE";
+    if (_type_has_trait(T, "HASHES")) { #addTrait T "HASHABLE"; }
+}
+
+// A hash may return any 64-bit integer.
+#on_register<T> hash(T) -> size_t { _mark_hashes(T); }
+#on_register<T> hash(T) -> u64 { _mark_hashes(T); }
+#on_register<T> hash(T) -> i64 { _mark_hashes(T); }
+
 // One overload per integer type, all forwarding to the same mix.
 //
 // These are not redundant with a single `hash(u64)` plus implicit widening.
-// HASHABLE is DERIVED from the registration of a `hash` whose parameter is that
+// HASHABLE comes from the registration of a `hash` whose parameter is that
 // exact type; widening happens at the CALL site and registers nothing, so with
 // only `hash(u64)` declared, `int` and `size_t` and `char` never earn the trait
 // and `umap<int,V>` fails its own `#assert(hasTrait<K>("HASHABLE"))`.

@@ -1750,12 +1750,14 @@ Compile-time queries ask about a type, each resolved to a constant with no runti
           constructor or destructor
     \item \texttt{needs\_construction<T>()}, \texttt{needs\_cleanup<T>()}: whether the type, or
           anything it holds, has a constructor or a destructor
-    \item \texttt{hasTrait<T>("NAME")}: whether a named trait is set (\texttt{HASHABLE},
-          \texttt{ORDERED}, \texttt{EQUATABLE}, \texttt{ITERABLE}, or a user-defined one)
+    \item \texttt{hasTrait<T>("NAME")}: whether a named trait is set: a built-in one
+          (\texttt{INTEGRAL}, \texttt{ITERABLE}), a user-defined one, or an imported
+          module's (\texttt{HASHABLE} comes with \texttt{hash}, \texttt{ORDERED} with \texttt{btree};
+          Section~\ref{sec:library-traits})
 \end{itemize}
 
 \begin{lstlisting}
-print(`{sizeof<int>()} {needs_cleanup<string>()} {hasTrait<int>("ORDERED")}`);  // 4 true true
+print(`{sizeof<int>()} {needs_cleanup<string>()} {hasTrait<int>("INTEGRAL")}`);  // 4 true true
 \end{lstlisting}
 
 \section{Generic Containers}

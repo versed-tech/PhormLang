@@ -10,6 +10,7 @@
 #include <transphorm/module_facts.h>
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
+#include <transphorm/registry_hooks.h>
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
 
 #include <vector>
@@ -122,6 +123,9 @@ public:
     // Add sigil literal registration (#literal directive — so importers can lex the sigil)
     void addLiteralSigil(ISymbol prefix, char open, char close, ISymbol handlerName,
                          ISymbol sourceModule, uint32_t declSequenceIndex);
+
+    // Add an #on_register hook, so importers run it over what they register.
+    void addRegistryHook(const RegistryHook& hook);
 
     // Add #typesuffix registration (so importers can parse the postfix type
     // pattern). Single-token suffix form. rhsType carries the binder as
@@ -421,6 +425,13 @@ private:
         uint32_t declSequenceIndex;
     };
     std::vector<StoredLiteralSigil> storedLiteralSigils_;
+
+    // #on_register hooks
+    struct StoredRegistryHook {
+        RegistryHookEntry entry;
+        std::vector<uint32_t> signatureTypeIds;
+    };
+    std::vector<StoredRegistryHook> storedRegistryHooks_;
 
     // #typesuffix registrations
     struct StoredTypeSuffix {

@@ -14,6 +14,7 @@
 #include <transphorm/module_dep_hash.h>    // ModuleCompileState::writtenDeps (by value)
 #include <transphorm/module_facts.h>       // ModuleCompileState::writtenFacts (by value)
 #include <transphorm/opt_level.h>
+#include <transphorm/registry_hooks.h>     // HookRun
 #include <transphorm/type_registry.h>
 
 #include <filesystem>
@@ -21,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <atomic>
 #include <mutex>
@@ -193,6 +195,13 @@ struct Runtime {
     // This Runtime compiles a module's charging build (compileChargingVersions), not the module:
     // its IR is labeled so (IR::buildUnit) from the front end on.
     bool chargingBuild = false;
+
+    // The registry's hook runner (CallableRegistry::setHookRunner). In registry_hooks.cpp.
+    void runRegistryHooks(const std::vector<HookRun>& runs);
+    // The checker of the unit being compiled, while it checks.
+    TypeChecker* activeChecker_ = nullptr;
+    // The other modules whose handlers this compile ran: the unit's pmod depends on their source.
+    std::unordered_set<ISymbol> hookRanModules_;
 
     static void printTimings();
     // The default module search paths on the calling thread, once per thread. See the definition.

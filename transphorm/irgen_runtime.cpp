@@ -1690,6 +1690,7 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     }
 
     Function* wrapper = buildRunWrapper(body, returnType, isSimple, resultOffset);
+    lastRunWrapper_ = wrapper;
     { uint64_t _d = compile_timing::now_ns() - _tp; compile_timing::g_runBlockPhases.wrapperNs += _d;
       compile_timing::addComptimePhaseNs(compile_timing::RbPhase::Wrapper, _d); }
     _tp = compile_timing::now_ns();
@@ -1848,6 +1849,11 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     // as zero -- an empty table.
     // Once per interpreter, with its init.
     if (!usePersistentComptimeInterp_ || firstPersistent) interp->runDepThaws();
+    if (!comptimePrefixInits_.empty()) {
+        for (Function* init : comptimePrefixInits_) interp->callFunctionSync(init, {});
+        comptimePrefixInits_.clear();
+        interp->collectRodataRelocSlots();   // the added globals can hold rodata pointers too
+    }
     _tp = compile_timing::now_ns();
     if (kLazyIrDebug) fprintf(stderr, "[lazy-ir] evalRunBlock: callFunctionSync...\n");
     MACRO_LOG("evalRunBlock PRE-call: g_arena=%p size=%zu interp=%p ir=%p mod='%s'",
@@ -2161,6 +2167,8 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
     if (ir_->initFunction && seen.insert(ir_->initFunction).second) {
         worklist.push_back(ir_->initFunction);
     }
+    for (Function* init : comptimePrefixInits_)
+        if (seen.insert(init).second) worklist.push_back(init);
     // And __phorm_fini, which the interpreter's runFini executes the same way: its DROPs
     // of the prefix globals call their destructors. A script global with a user destructor
     // would otherwise reach teardown with its destructor never compiled here.
@@ -2172,11 +2180,24 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
         if (Function* linked = demandBody(info); linked && seen.insert(linked).second)
             worklist.push_back(linked);
     };
+    // The unit's function-pointer globals, by offset, and the function each starts out holding
+    // (stampFunctionPointerGlobals): reading one is a call to come, as a function's address is.
+    std::unordered_map<size_t, const CallableInfo*> pointerGlobals;
+    for (const GlobalVariable& gv : ir_->globals.variables)
+        if (!gv.externInitName.empty() && gv.type && types_.isCallable(gv.type))
+            if (const CallableInfo* target = callables_.resolveCallName(gv.externInitName))
+                pointerGlobals.emplace(gv.offset, target);
     while (!worklist.empty()) {
         Function* fn = worklist.back();
         worklist.pop_back();
         for (auto& blk : fn->blocks) {
             for (const auto& instr : blk->instructions) {
+                const OpndGlobal* global = std::get_if<OpndGlobal>(&instr.operand);
+                if (global && (global->module.empty() || global->module == moduleName_ ||
+                               global->module == comptimeUnit_)) {
+                    auto held = pointerGlobals.find(static_cast<size_t>(global->offset));
+                    if (held != pointerGlobals.end()) demand(held->second);
+                }
                 if ((instr.op == OpRegistry::CALL || instr.op == OpRegistry::FUNC_ADDR) && instr.callTarget) {
                     // A function's address is a call to come: `apply(f, x)` reaches f through it.
                     demand(instr.callTarget);
@@ -2364,6 +2385,12 @@ std::optional<int64_t> IRGen::evaluateSyntaxSource(Node& sourceExpr,
               (long long)handle, (void*)&ir, moduleName_.empty() ? "?" : moduleName_.c_str());
 
     return handle;
+}
+
+void IRGen::rerunEvaluation(Function* evaluation) {
+    if (!comptimeInterp_ || !evaluation)
+        throw std::logic_error("IRGen::rerunEvaluation: nothing has been evaluated here");
+    comptimeInterp_->callFunctionSync(evaluation, {});
 }
 
 // Destroy a comptime child interpreter, running its __phorm_fini FIRST.

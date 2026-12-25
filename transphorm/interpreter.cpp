@@ -241,14 +241,17 @@ Interpreter::Interpreter(IR& prog, ProgramImage& image)
                  << " variables=" << program.globals.variables.size()
                  << " initFunction=" << (program.initFunction ? "yes" : "null"));
 
-        // Function-pointer globals hold funcIds of THIS program's registry; the interpreter also
-        // binds an extern target's library here, for its own indirect calls.
-        stampFunctionPointerGlobals(program, globalMemory, [&](const CallableInfo& target) {
-            if (target.kind != CallableInfo::ImplKind::EXTERN) return;
-            auto* externInfo = program.callables.getExternFunc(target.name);
-            if (externInfo && !externInfo->funcPtr) program.callables.resolveExtern(externInfo);
-        });
+        // Function-pointer globals hold funcIds of THIS program's registry.
+        stampFunctionPointersFrom(0);
     }
+}
+
+void Interpreter::stampFunctionPointersFrom(size_t from) {
+    stampFunctionPointerGlobals(program, globalMemory, from, [&](const CallableInfo& target) {
+        if (target.kind != CallableInfo::ImplKind::EXTERN) return;
+        auto* externInfo = program.callables.getExternFunc(target.name);
+        if (externInfo && !externInfo->funcPtr) program.callables.resolveExtern(externInfo);
+    });
 }
 
 Interpreter::~Interpreter() {
@@ -332,6 +335,7 @@ void Interpreter::resyncGlobals() {
         std::memcpy(globalMemory.data() + depSize + oldOwn,
                     init.data() + oldOwn, initEnd - oldOwn);
     }
+    stampFunctionPointersFrom(have);
     // The resize may have moved the buffer; GLOBAL_ADDR resolves against this.
     globalBaseAddress = reinterpret_cast<int64_t>(globalMemory.data());
 }

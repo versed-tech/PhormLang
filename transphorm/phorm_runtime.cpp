@@ -1157,6 +1157,8 @@ Runtime::Runtime() {
     ModuleLoader::clearLoadedModules();
 
     ensureDefaultSearchPaths();
+
+    callables.setHookRunner([this](const std::vector<HookRun>& runs) { runRegistryHooks(runs); });
 }
 
 // The module search path, on THIS thread, once: PHORM_MODULES_PATH (modules-path) when it is
@@ -1868,6 +1870,14 @@ void Runtime::exportRegistrationsToWriter(ModuleWriter& writer) {
                                sigil.sourceModule, sigil.declSequenceIndex);
     }
 
+    // Export #on_register hooks, those of the imports included, in the same order.
+    std::vector<const RegistryHook*> hooks;
+    for (const auto& hook : callables.registryHooks()) hooks.push_back(hook.get());
+    std::sort(hooks.begin(), hooks.end(), [&](const RegistryHook* a, const RegistryHook* b) {
+        return byOrigin(a->sourceModule, a->declSequenceIndex, b->sourceModule, b->declSequenceIndex) < 0;
+    });
+    for (const RegistryHook* hook : hooks) writer.addRegistryHook(*hook);
+
     // Export #typesuffix registrations so importers
     // can parse the postfix type pattern at parse time.
     auto suffixes = callables.types().getRegisteredTypeSuffixes();
@@ -1901,7 +1911,8 @@ void Runtime::exportRegistrationsToWriter(ModuleWriter& writer) {
         // association carries the information; this would just be dead bytes
         // and a misleading line in the load trace.
         if (type->hasUnresolvedTypeParams()) return;
-        for (const auto& traitName : types.getUserTraitNames(type)) {
+        // Not what an #on_register gave it: an importer derives that again, when it asks.
+        for (const auto& traitName : types.getUserTraitNamesForFlags(type->flags & ~types.hookTraitsOf(type))) {
             traitAssocs.push_back({name, module, traitName, false});
         }
     });
@@ -1965,13 +1976,15 @@ void Runtime::exportDependenciesToWriter(ModuleWriter& writer, const IR& ir, Typ
     // under an alias and its own name has two keys. In name order: the import map is hashed,
     // and addDependency interns each name into the interface partition.
     // Plus every module whose code ran at compile time, in the check's evals
-    // (TypeChecker::comptimeRanModules) or in this IR's build (IR::comptimeRanModules), imported
-    // or reached only through an import's code: their source hashes gate this image as well.
+    // (TypeChecker::comptimeRanModules), in this IR's build (IR::comptimeRanModules) or as an
+    // #on_register handler (hookRanModules_), imported or reached only through an import's code:
+    // their source hashes gate this image as well.
     std::unordered_set<ISymbol> depModules;
     for (const auto& [importedAs, modInfo] : checker.getImportedModules())
         depModules.insert(modInfo.originalName);
     std::unordered_set<ISymbol> ran = checker.comptimeRanModules();
     ran.insert(ir.comptimeRanModules.begin(), ir.comptimeRanModules.end());
+    ran.insert(hookRanModules_.begin(), hookRanModules_.end());
     depModules.insert(ran.begin(), ran.end());
     for (ISymbol modKey : sortedByName(depModules)) {
         // Dependency-record hashes. A dep is published/consumed/recorded on DIFFERENT worker

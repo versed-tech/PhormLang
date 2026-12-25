@@ -6,6 +6,7 @@
 #include <transphorm/freeze_reloc.h>   // FreezeReloc — shared freeze-image relocation struct
 #include <transphorm/ISymbol.h>
 #include <transphorm/operator_fixity.h>   // Assoc, Fixity
+#include <transphorm/registry_hooks.h>   // RegistryHook, HookRun
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
 #include <transphorm/Strng.h>
 #include <transphorm/symbols.h>
@@ -1429,6 +1430,23 @@ public:
     // module export to write the .pmod's literalSigils section.
     const std::vector<LiteralReg>& getRegisteredLiterals() const { return literals_; }
 
+    // `#on_register` hooks (registry_hooks.h; the bodies are in registry_hooks.cpp). The same
+    // directive met again through another import is the hook already here.
+    void registerHook(RegistryHook hook);
+    const std::vector<std::unique_ptr<RegistryHook>>& registryHooks() const { return registryHooks_; }
+    // Runs the matches' handlers: the owning Runtime's.
+    using HookRunner = std::function<void(const std::vector<HookRun>&)>;
+    void setHookRunner(HookRunner runner) { hookRunner_ = std::move(runner); }
+    // The file being compiled: a trait its code gives a type in a variable (an `#addTrait` in
+    // or under an `#on_register`), and its own hooks being able to run.
+    void noteTraitGivenHere(ISymbol trait) { traitsGivenHere_.insert(trait); }
+    void setOwnHooksReady() { ownHooksReady_ = true; }
+    // Whether `type` has `trait`, what the hooks give it included: the one answer behind
+    // hasTrait<T> and has_trait. Throws std::runtime_error for a name that is no trait.
+    bool typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait);
+    // The end of `unit`'s check: the hooks over the functions `unit` declares, asked about or not.
+    void runHooksForUnit(ISymbol unit);
+
     // Register pointer-specific operators for a pointer type
     void registerPointerOperators(TypeInfo::ConstPointer ptrType);
 
@@ -1678,6 +1696,13 @@ private:
     // import dedup; lexer consults via findLiteral, module exports the
     // current process's set.
     std::vector<LiteralReg> literals_;
+
+    std::vector<std::unique_ptr<RegistryHook>> registryHooks_;
+    HookRunner hookRunner_;
+    // Runs every match that has not run, each once in a compile.
+    void runOutstandingHooks();
+    bool ownHooksReady_ = true;                       // false from an own hook's registration on
+    std::unordered_set<ISymbol> traitsGivenHere_;
 
     // All registered callables (owns the memory)
     std::vector<std::unique_ptr<CallableInfo>> allCallables_;

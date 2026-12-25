@@ -25,6 +25,7 @@
 #include <transphorm/module_debug.h>
 #include <transphorm/module_loader.h>      // ModuleLoader, ModuleInterface (imports)
 #include <transphorm/phorm_flags.h>       // kGraftTimings (per-graft comptime-cost probe)
+#include <transphorm/phorm_runtime.h>     // Runtime::activeChecker_
 #include <transphorm/registry_debug.h>
 #include <transphorm/target_isa.h>        // targetIsa().level: #asm's AVX-512 registers need v4
 #include <transphorm/type_registry.h>
@@ -6022,6 +6023,8 @@ void TypeChecker::preExpandImportedDecorators(Program& program) {
         // On success pre_i stays put -- spliced output re-walked
         // next iteration but skipped (not DECORATOR_DECL anymore).
     }
+    // Nothing above the last decorator is checked yet: an evaluation before pass 2 has no prefix.
+    currentTopLevelIndex_ = 0;
 }
 
 void TypeChecker::checkTopLevelStatements(Program& program) {
@@ -6085,6 +6088,12 @@ void TypeChecker::checkWithExpansion(Program& program) {
     // during pass-1 registration / ctor-dtor specialization, before pass 2
     // runs — currentProgram_ must be live for that case too.
     currentProgram_ = &program;
+    // The registry's hook runs find this unit's own handlers through its checker.
+    struct ActiveChecker {
+        Runtime& owner;
+        TypeChecker* outer;
+        ~ActiveChecker() { owner.activeChecker_ = outer; }
+    } active{owner_, std::exchange(owner_.activeChecker_, this)};
 
     // Pass 0: auto-instrument when `PHORM_AUTO_PROFILE=1`. Synthesizes
     // a `@profile`-style DECORATOR_DECL wrapper around every bare
@@ -6127,6 +6136,7 @@ void TypeChecker::checkWithExpansion(Program& program) {
     // Every template's ctors are declared: specializations register their whole lifecycle from
     // here on. BEFORE pass 1.5, whose decorator handlers run comptime evaluations that publish.
     callables.types().markDeclarationsRegistered();
+    checkOwnHookHandlers(program);
 
     // Pass 1.5: pre-expand top-level DECORATOR_DECLs whose handler is
     // imported from another module BEFORE the parser-queued pending
@@ -6208,6 +6218,9 @@ void TypeChecker::checkWithExpansion(Program& program) {
             parkedLifecycle.push_back(ci.get());
     }
     for (CallableInfo* ci : parkedLifecycle) recheckConcreteInline(ci);
+
+    // Every function of the unit is registered: the #on_register hooks no trait query has run.
+    if (!diag.hasErrors()) callables.runHooksForUnit(unitModule_);
 
     // Tear down the persistent comptime context now that every
     // graft in this module has run -- BEFORE the artifact generate() (Pass 3.5) so no
@@ -6897,6 +6910,89 @@ void TypeChecker::warn(const Strng& msg, const SourceLocation& loc, const Strng&
     }
 }
 
+// The top-level statements [from, to) of `program`, moved into `part` for a generator that takes a
+// Program, and moved back when this goes, a throw included.
+struct LentStatements {
+    Program part;
+    LentStatements(Program& program, size_t from, size_t to) : owner(program), first(from) {
+        part.statements.reserve(to - from);
+        for (size_t k = from; k < to; ++k) part.statements.push_back(std::move(owner.statements[k]));
+    }
+    ~LentStatements() {
+        for (size_t k = 0; k < part.statements.size(); ++k)
+            owner.statements[first + k] = std::move(part.statements[k]);
+    }
+    LentStatements(const LentStatements&) = delete;
+    LentStatements& operator=(const LentStatements&) = delete;
+
+private:
+    Program& owner;
+    size_t first;
+};
+
+// Whether evaluating `source` at compile time can read a global of `unit`, the unit being
+// compiled. Another module's handler, given literals (a sigil's text) or the decorated
+// declaration, cannot name one.
+static bool canReadUnitGlobals(const Node& source, ISymbol unit) {
+    switch (source.kind) {
+        case NodeKind::LITERAL:
+        case NodeKind::CHAR_LITERAL:
+        case NodeKind::STRING_LITERAL:
+        case NodeKind::NULL_LITERAL:
+            return false;
+        case NodeKind::CALL: {
+            const CallableInfo* callee = source.call.resolvedCallable;
+            if (!callee || callee->module == unit) return true;
+            return std::any_of(source.call.args.begin(), source.call.args.end(),
+                               [&](const auto& arg) { return arg && canReadUnitGlobals(*arg, unit); });
+        }
+        default:
+            return true;
+    }
+}
+
+// The persistent comptime context (comptimeGen_, comptimeIR_), seeded with `prefix`'s
+// declarations.
+void TypeChecker::startComptimeContext(Program& prefix, bool buildsQueuedLifecycle) {
+    comptimeGen_ = std::make_unique<IRGen>(&owner_, ctx);
+    comptimeGen_->role_ = "the persistent comptime evaluator";
+    // Run comptime at the BUILD opt level, not a special-cased -O0. A module spec instantiated/pipelined
+    // during a comptime eval (e.g. len@Array<u8> reached from __phorm_init) is the SAME body the module
+    // backend serializes; building it at -O0 here (framed) while the backend is -O2 (frameless) ships a
+    // body whose frame mode disagrees with the module -- and WHICH specs a comptime touches varies with
+    // parallel build timing, so the pmod's frameless bit would differ between builds. A small body is
+    // cheap at any level, and a large one runs FASTER on the comptime interpreter when optimized. ModuleLoader::optLevel_ is the process-global build level.
+    comptimeGen_->setOptLevel(ModuleLoader::getOptLevel());
+    comptimeGen_->setComptimeEval(true);
+    comptimeGen_->setComptimeUnit(currentModuleName_);
+    comptimeGen_->setComptimeBaseIR(comptimeBaseIR_);
+    comptimeGen_->setBaseHasLifecycle(!buildsQueuedLifecycle);
+    // Reuse one comptime Interpreter across this module's grafts.
+    comptimeGen_->setUsePersistentComptimeInterp(true);
+    comptimeIR_ = comptimeGen_->generate(prefix, false);
+}
+
+ComptimeEvalScope::ComptimeEvalScope(SyntaxArena& arena, CompileContext& ctx, DiagnosticEngine& diag,
+                                     TypeInfo::ConstPointer expectedType, const SourceLocation& useSite,
+                                     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeScope)
+    : arena_(std::exchange(g_comptimeSyntaxArena, &arena)),
+      ctx_(std::exchange(g_comptimeCtx, &ctx)),
+      diag_(std::exchange(g_comptimeDiag, &diag)),
+      expected_(std::exchange(g_comptimeExpectedType, expectedType)),
+      useSite_(std::exchange(g_comptimeUseSite, useSite)),
+      cursor_(std::exchange(g_comptimeUseSiteCursor, 0)),
+      typeScope_(std::exchange(g_comptimeTypeScope, typeScope)) {}
+
+ComptimeEvalScope::~ComptimeEvalScope() {
+    g_comptimeSyntaxArena = arena_;
+    g_comptimeCtx = ctx_;
+    g_comptimeDiag = diag_;
+    g_comptimeExpectedType = expected_;
+    g_comptimeUseSite = useSite_;
+    g_comptimeUseSiteCursor = cursor_;
+    g_comptimeTypeScope = typeScope_;
+}
+
 std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
                                                        Program& program,
                                                        size_t& prefixEnd,
@@ -6993,31 +7089,17 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
         // generate() lowers its globals' initializers, which an unchecked one cannot be (an
         // array global's literal has no type). An imported handler needs none of it -- its
         // module is checked, and no comptime code reads this unit's globals.
-        const size_t seeded = preExpanding_ ? 0 : prefixEnd;
-        Program tempProg;
-        tempProg.statements.reserve(seeded);
-        for (size_t k = 0; k < seeded; ++k)
-            tempProg.statements.push_back(std::move(program.statements[k]));
-
-        comptimeGen_ = std::make_unique<IRGen>(&owner_, ctx);
-        comptimeGen_->role_ = "the persistent comptime evaluator";
-        // Run comptime at the BUILD opt level, not a special-cased -O0. A module spec instantiated/pipelined
-        // during a comptime eval (e.g. len@Array<u8> reached from __phorm_init) is the SAME body the module
-        // backend serializes; building it at -O0 here (framed) while the backend is -O2 (frameless) ships a
-        // body whose frame mode disagrees with the module -- and WHICH specs a comptime touches varies with
-        // parallel build timing, so the pmod's frameless bit would differ between builds. A small body is
-        // cheap at any level, and a large one runs FASTER on the comptime interpreter when optimized. ModuleLoader::optLevel_ is the process-global build level.
-        comptimeGen_->setOptLevel(ModuleLoader::getOptLevel());
-        comptimeGen_->setComptimeEval(true);
-        comptimeGen_->setComptimeUnit(currentModuleName_);
-        comptimeGen_->setComptimeBaseIR(comptimeBaseIR_);
-        comptimeGen_->setBaseHasLifecycle(lifecycleGen_ != nullptr);
-        // Reuse one comptime Interpreter across this module's grafts.
-        comptimeGen_->setUsePersistentComptimeInterp(true);
-        comptimeIR_ = comptimeGen_->generate(tempProg, false);
-
-        for (size_t k = 0; k < seeded; ++k)
-            program.statements[k] = std::move(tempProg.statements[k]);
+        comptimeSeededEnd_ = preExpanding_ ? 0 : prefixEnd;
+        LentStatements prefix(program, 0, comptimeSeededEnd_);
+        startComptimeContext(prefix.part, lifecycleGen_ == nullptr);
+        gr.prefixCompileNs += compile_timing::now_ns() - tCompile;
+    } else if (comptimeIR_ && !preExpanding_ && prefixEnd > comptimeSeededEnd_ &&
+               canReadUnitGlobals(sourceExpr, unitModule_)) {
+        // Seeded further up the file: the globals declared since, which this handler can name.
+        uint64_t tCompile = compile_timing::now_ns();
+        LentStatements since(program, comptimeSeededEnd_, prefixEnd);
+        comptimeGen_->extendComptimePrefix(since.part, *comptimeIR_);
+        comptimeSeededEnd_ = prefixEnd;
         gr.prefixCompileNs += compile_timing::now_ns() - tCompile;
     }
     (void)tGraft;
@@ -7025,20 +7107,8 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
     size_t _arenaSzBefore = syntaxArena_.size();
     std::optional<int64_t> handleOpt;
     if (comptimeIR_) {
-        SyntaxArena* savedArena = g_comptimeSyntaxArena;
-        CompileContext* savedCtx = g_comptimeCtx;
-        DiagnosticEngine* savedDiag = g_comptimeDiag;
-        TypeInfo::ConstPointer savedExpected = g_comptimeExpectedType;
-        SourceLocation savedUseSite = g_comptimeUseSite;
-        const size_t savedCursor = g_comptimeUseSiteCursor;
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* savedTypeScope = g_comptimeTypeScope;
-        g_comptimeSyntaxArena = &syntaxArena_;
-        g_comptimeCtx = &ctx;
-        g_comptimeDiag = &diag;
-        g_comptimeExpectedType = expectedType;
-        g_comptimeUseSite = useSite;
-        g_comptimeUseSiteCursor = 0;
-        g_comptimeTypeScope = transportedTypeScope_.empty() ? nullptr : &transportedTypeScope_.back();
+        ComptimeEvalScope scope(syntaxArena_, ctx, diag, expectedType, useSite,
+                                transportedTypeScope_.empty() ? nullptr : &transportedTypeScope_.back());
         compile_timing::RunBlockPhases rbBefore = compile_timing::g_runBlockPhases;
         uint64_t tEval = compile_timing::now_ns();
         handleOpt = comptimeGen_->evaluateSyntaxSource(sourceExpr, *comptimeIR_, diag);
@@ -7051,13 +7121,6 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
         gr.seRunInitNs   += rbA.runInitNs   - rbBefore.runInitNs;
         gr.seBuildRpNs   += rbA.buildRpNs   - rbBefore.buildRpNs;
         gr.seCallNs      += rbA.callNs      - rbBefore.callNs;
-        g_comptimeSyntaxArena = savedArena;
-        g_comptimeCtx = savedCtx;
-        g_comptimeDiag = savedDiag;
-        g_comptimeExpectedType = savedExpected;
-        g_comptimeUseSite = savedUseSite;
-        g_comptimeUseSiteCursor = savedCursor;
-        g_comptimeTypeScope = savedTypeScope;
     }
 
     if (kGraft) compile_timing::recordGraft(gr);
@@ -7160,6 +7223,7 @@ void TypeChecker::finalizeComptimeEvals() {
     callables.requeuePendingLifecycle(requeue);
     comptimeIR_.reset();
     comptimeGen_.reset();
+    comptimeSeededEnd_ = 0;
 }
 
 // Is a specialization's parameters-only name held by a SIBLING, one returning another type? The
@@ -12187,6 +12251,18 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
         if (expr.call.args.size() == comptime->runtimeArgs()) {
             auto returnType = comptime->signature[0];
             setInferredType(expr, returnType);
+            // Folded after the check is over, when the traits this unit's functions give a type
+            // must be there already: asked for now.
+            if (name == ISYM("hasTrait") && expr.call.args[0]->kind == NodeKind::STRING_LITERAL) {
+                TypeInfo::ConstPointer asked = expr.call.callee->identifier.explicitTypeArgs[0];
+                if (asked && !asked->hasUnresolvedTypeParams()) {
+                    try {
+                        callables.typeHasTrait(asked, expr.call.args[0]->stringLiteral.value);
+                    } catch (const std::runtime_error& e) {
+                        diag.error(e.what(), expr.getLocation(), "");
+                    }
+                }
+            }
             return returnType;
         }
     }

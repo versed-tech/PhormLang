@@ -775,6 +775,20 @@ void ModuleWriter::addLiteralSigil(ISymbol prefix, char open, char close, ISymbo
     storedLiteralSigils_.push_back(sls);
 }
 
+void ModuleWriter::addRegistryHook(const RegistryHook& hook) {
+    StoredRegistryHook stored;
+    stored.entry.nameStringId = getStringId(hook.name);
+    stored.entry.handlerNameStringId = getStringId(hook.handlerName);
+    stored.entry.sourceModuleStringId = hook.sourceModule.empty() ? 0 : getStringId(hook.sourceModule);
+    stored.entry.declSequenceIndex = hook.declSequenceIndex;
+    stored.entry.isOperator = hook.isOperator ? 1 : 0;
+    stored.entry.fixity = static_cast<uint8_t>(hook.fixity);
+    stored.entry.typeParamCount = static_cast<uint16_t>(hook.typeParams.size());
+    stored.entry.signatureCount = static_cast<uint32_t>(hook.signature.size());
+    for (TypeInfo::ConstPointer t : hook.signature) stored.signatureTypeIds.push_back(getTypeId(t));
+    storedRegistryHooks_.push_back(std::move(stored));
+}
+
 void ModuleWriter::addTypeSuffix(ISymbol binder, ISymbol suffixToken,
                                  TypeInfo::ConstPointer rhsType, ISymbol sourceModule) {
     StoredTypeSuffix sts;
@@ -1509,6 +1523,7 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
     header.genericAliasCount = static_cast<uint32_t>(storedGenericTypeAliases_.size());
     header.literalSigilCount = static_cast<uint32_t>(storedLiteralSigils_.size());
     header.typeSuffixCount = static_cast<uint32_t>(storedTypeSuffixes_.size());
+    header.registryHookCount = static_cast<uint32_t>(storedRegistryHooks_.size());
     append(buffer, header);
 
     // Partition sanity: an INTERFACE entry must reference only interface ids
@@ -1655,6 +1670,12 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
         entry.rhsTypeId = sts.rhsTypeId;
         entry.sourceModuleStringId = sts.sourceModuleId;
         append(buffer, entry);
+    }
+
+    // Write #on_register hooks, each entry followed by its signature's type ids
+    for (const auto& hook : storedRegistryHooks_) {
+        append(buffer, hook.entry);
+        for (uint32_t typeId : hook.signatureTypeIds) append(buffer, typeId);
     }
 
     // Write trait registrations (#trait directives)

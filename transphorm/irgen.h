@@ -203,6 +203,13 @@ public:
     // the evalGen still synthesizes its own.
     void setBaseHasLifecycle(bool v) { baseHasLifecycle_ = v; }
 
+    // Add `more`, the unit's next top-level statements, to the comptime sandbox `ir` that
+    // generate() seeded: their globals laid out behind the ones it has, and initialized before
+    // the next evaluation runs. What earlier evaluations left in its globals stays.
+    void extendComptimePrefix(const Program& more, IR& ir);
+    // Index `program`'s plain functions in comptimePrefixDecls_.
+    void indexComptimePrefixDecls(const Program& program);
+
     // Main entry point.
     // isModuleCompilation: when true, don't collect init vars from imported modules
     // (the .pmod should only contain the module's own globals).
@@ -251,6 +258,10 @@ public:
     std::optional<int64_t> evaluateSyntaxSource(Node& sourceExpr,
                                                 IR& ir,
                                                 DiagnosticEngine& diag);
+    // The compiled code of the last evaluation, and running it again on the persistent
+    // interpreter: for one whose effect depends on state outside the code.
+    Function* lastEvaluation() const { return lastRunWrapper_; }
+    void rerunEvaluation(Function* evaluation);
 
     // Global variable lookup entry (public for module_loader to build maps)
     struct GlobalInfo {
@@ -302,8 +313,10 @@ public:
     // optLevel: the build level, for the temp IRGen. An initializer's #run pipelines everything it
     // reaches, so a temp left at the default -O0 would build the whole call graph at -O0 inside an
     // -O2 build.
+    // firstVariable: the first of ir.globals.variables it initializes, 0 for all of them
+    // (extendComptimePrefix initializes only what it added).
     static void generateInitFunction(IR& ir, CallableRegistry& callables,
-        const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel);
+        const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel, size_t firstVariable);
 
     // Generate __phorm_fini function: drops needsCleanup globals in reverse
     // declaration order. Symmetric to generateInitFunction; called from the
@@ -487,7 +500,10 @@ public:
     // it outlives the interpreter that fills it.
     std::unique_ptr<ProgramImage> comptimeImage_;
     std::unique_ptr<Interpreter> comptimeInterp_;
+    Function* lastRunWrapper_ = nullptr;   // evaluateRunBlock's last, owned by the IR it ran in
     bool usePersistentComptimeInterp_ = false;
+    // The initializers extendComptimePrefix built, which the next evaluation runs first.
+    std::vector<Function*> comptimePrefixInits_;
 
     // Current compilation state
     IR* ir_ = nullptr;

@@ -503,11 +503,7 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
         [this](const auto& typeArgs, const auto& callArgs) -> int64_t {
             if (callArgs.size() != 1 || callArgs[0]->kind != NodeKind::STRING_LITERAL)
                 throw std::runtime_error("hasTrait<T>(\"NAME\") requires a string literal argument");
-            ISymbol traitName = callArgs[0]->stringLiteral.value;
-            uint64_t bit = types_.traitBit(traitName);
-            if (bit == 0)
-                throw std::runtime_error(std::string("Unknown trait name '") + traitName.c_str() + "'");
-            return (typeArgs[0]->flags & bit) ? 1 : 0;
+            return typeHasTrait(typeArgs[0], callArgs[0]->stringLiteral.value) ? 1 : 0;
         }};
 }
 
@@ -2625,71 +2621,12 @@ void CallableRegistry::registerFunctionPtrCallback(TypeInfo::ConstPointer fnPtrT
 void CallableRegistry::updateTypeTraits(const CallableInfo* info) {
     if (!info) return;
 
-    // Every registered operator derives its type's traits, built-in or user-defined
-    // alike: a plain enum's inline-lowered comparisons make it ORDERED and EQUATABLE
-    // exactly as a struct's `operator <` / `operator ==` do. (The primitives' traits are
-    // also asserted in TypeRegistry, so re-deriving them here changes nothing.)
-
+    // The traits a library can give (ORDERED, EQUATABLE, HASHABLE) are its own, given by the
+    // library's `#on_register` (registry_hooks.h). ITERABLE stays: the for-each lowering reads
+    // the iterator type recorded with it.
     const auto& sig = info->signature;
     if (sig.size() < 2) return;
-
     auto returnType = sig[0];
-    auto boolType = types_.builtins().t_bool;
-    // A by-value parameter's own `const` is not part of the type the trait is about: `==` on
-    // `const string` makes `string` equatable. Read exactly, `hash(const string)` would leave
-    // `string` un-HASHABLE and `umap<string, V>` refuse its key.
-    auto operand = [](TypeInfo::ConstPointer t) { return t ? t->unwrap() : nullptr; };
-
-    // Check for operator < (ordering)
-    // signature: [bool, T, T]
-    if (info->isOperator() && info->name == sym::OP_LT && info->fixity == Fixity::INFIX) {
-        if (returnType == boolType && sig.size() == 3 && sig[1] && sig[2] &&
-            operand(sig[1]) == operand(sig[2])) {
-            auto operandType = operand(sig[1]);
-            // No kind gate, for the reason the == arm gives: a registered `operator <`
-            // makes ANY type ordered.
-            types_.addTypeFlags(operandType, types_.traitBit(ISYM("ORDERED")));
-        }
-    }
-
-    // Check for operator == (equality)
-    // signature: [bool, T, T] where T is a struct type
-    if (info->isOperator() && info->name == sym::OP_EQ && info->fixity == Fixity::INFIX) {
-        if (returnType == boolType && sig.size() == 3 && sig[1] && sig[2] &&
-            operand(sig[1]) == operand(sig[2])) {
-            auto operandType = operand(sig[1]);
-            // No kind gate: a registered `operator ==` makes ANY type equatable.
-            {
-                types_.addTypeFlags(operandType, types_.traitBit(ISYM("EQUATABLE")));
-                // If hash is also defined, mark as HASHABLE
-                const auto& hashOverloads = getOverloads(sym::ID_HASH);
-                for (auto* h : hashOverloads) {
-                    // hash must return 8-byte integral and take single arg of this type
-                    if (h->arity() == 1 && operand(h->signature[1]) == operandType &&
-                        h->signature[0] && types_.isIntegral(h->signature[0]) && h->signature[0]->size == 8) {
-                        types_.addTypeFlags(operandType, types_.traitBit(ISYM("HASHABLE")));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Check for hash function
-    // signature: [size_t (8-byte integral), T] where T is a struct type
-    if (!info->isOperator() && info->name == sym::ID_HASH) {
-        if (returnType && types_.isIntegral(returnType) && returnType->size == 8 &&
-            sig.size() == 2 && sig[1]) {
-            auto argType = operand(sig[1]);
-            // No kind gate: HASHABLE means "a hash(T) exists", which is as true
-            // of u64 as of a struct. Primitives reach here: hash() is an ordinary
-            // function in the `hash` module.
-            // If == is also defined, mark as HASHABLE
-            if (types_.isEquatable(argType)) {
-                types_.addTypeFlags(argType, types_.traitBit(ISYM("HASHABLE")));
-            }
-        }
-    }
 
     // --- Iterator protocol: begin(Container) -> Iter ---
     if (!info->isOperator() && info->name == sym::ID_BEGIN && sig.size() == 2 && sig[1]) {
@@ -3481,6 +3418,8 @@ void CallableRegistry::registerMacroIntrinsics() {
     reg(ISYM("_type_field_name"),  {b.t_char_ptr, b.t_syntax, b.t_size_t}, &Interpreter::intrinsic_type_field_name);
     reg(ISYM("_type_field_type"),  {b.t_syntax, b.t_syntax, b.t_size_t}, &Interpreter::intrinsic_type_field_type);
     reg(ISYM("_type_has_trait"),   {b.t_bool, b.t_syntax, b.t_char_ptr}, &Interpreter::intrinsic_type_has_trait);
+    reg(ISYM("_type_add_trait"),   {b.t_void, b.t_syntax, b.t_char_ptr}, &Interpreter::intrinsic_type_add_trait);
+    reg(ISYM("_on_register_type"), {b.t_syntax, b.t_i64}, &Interpreter::intrinsic_on_register_type);
     // The text-taking siblings of the module_has<Sig> folds -- the form a
     // GENERATOR can call, since it builds its signature as comptime text and a
     // fold needs a literal type argument.

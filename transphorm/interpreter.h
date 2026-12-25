@@ -277,6 +277,9 @@ public:
     // the persistent interpreter reads past the end of a buffer sized before
     // that global existed -- "GLOBAL_ADDR out of bounds: offset == globalMemory.size()".
     void resyncGlobals();
+    // stampFunctionPointerGlobals over this interpreter's block, from `from` on. An extern
+    // target's library is bound here too, for the interpreter's own indirect calls.
+    void stampFunctionPointersFrom(size_t from);
     // A static initializer written into an own global's slot AFTER this interpreter copied
     // the slot (resyncGlobals copies only growth): a `#run` of plain data, whose slot exists,
     // zeroed, while its own #run runs here. Writes `n` bytes at own offset `offset`.
@@ -723,6 +726,8 @@ private:
     // a runtime-resolved type (e.g. expected_type()) can check trait
     // flags. Returns false on negative handle or non-TYPE_REF.
     void intrinsic_type_has_trait(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_type_add_trait(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_on_register_type(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_module_has_sig(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_module_has_sig_text(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_module_dir_path(ExecutionContext& ctx, Instruction& instr);

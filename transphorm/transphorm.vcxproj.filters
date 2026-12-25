@@ -112,6 +112,9 @@
     <ClCompile Include="const_fold.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="registry_hooks.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="validation_registry.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -778,6 +781,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="const_fold.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="registry_hooks.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="validation_registry.h">

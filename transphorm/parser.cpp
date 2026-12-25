@@ -15,6 +15,7 @@
 #include <transphorm/module_loader.h>
 #include <transphorm/punctuation_registry.h>
 #include <transphorm/registry_debug.h>      // OVERLOAD_LOG: a rejected template argument list
+#include <transphorm/registry_hooks.h>      // RegistryHook (#on_register)
 #include <transphorm/symbols.h>
 #include <transphorm/type_registry.h>
 
@@ -38,32 +39,15 @@ static int getPrecedence(const CallableRegistry& callables, const Token& token, 
 // diagnostic. Split out from application so the concrete form (mark one type)
 // and the generic form (mark a template, `#addTrait<T> Array<T> "NAME"`) cannot
 // drift on WHICH traits may be set by hand.
-static std::string addTraitBits(TypeRegistry& types, ISymbol traitName, uint64_t* outBits) {
-    uint64_t bit = types.traitBit(traitName);
-    if (bit == 0)
-        return "#addTrait: unknown trait '" + std::string(traitName.c_str()) + "'";
-    // NONCOPYABLE is DERIVED from a deleted copy constructor, never marked by hand.
-    // Allowing the mark would reintroduce the contradiction the derivation exists to
-    // rule out -- a type both marked non-copyable and carrying a copy ctor, reachable
-    // in either declaration order.
-    if (bit == types.bits().NONCOPYABLE)
-        return "#addTrait: 'NONCOPYABLE' is derived from the type's constructors and "
-               "cannot be set by hand; delete the copy constructor instead";
-    // PINNED implies NONCOPYABLE and NONMOVABLE. An object whose address has been
-    // observed can be neither duplicated nor relocated, and a move IS a relocation
-    // (memcpy the bytes to the destination, zero the source). So `#addTrait T
-    // "PINNED"` is the single mark an address-sensitive type carries. Both are
-    // derived here rather than hand-set, so the guard above still holds.
-    if (bit == types.bits().PINNED)
-        bit |= types.bits().NONCOPYABLE | types.bits().NONMOVABLE;
-    *outBits = bit;
-    return {};
+static std::string addTraitBits(const TypeRegistry& types, ISymbol traitName, uint64_t& bits) {
+    const std::string refused = types.settableTraitBits(traitName, bits);
+    return refused.empty() ? refused : "#addTrait: " + refused;
 }
 
 static std::string applyAddTrait(TypeRegistry& types, TypeInfo::ConstPointer type,
                                  ISymbol traitName) {
     uint64_t bits = 0;
-    std::string err = addTraitBits(types, traitName, &bits);
+    std::string err = addTraitBits(types, traitName, bits);
     if (!err.empty()) return err;
     types.addTypeFlags(type, bits);
     return {};
@@ -129,7 +113,7 @@ static std::string applyAddTraitGeneric(TypeRegistry& types, TypeInfo::ConstPoin
     }
 
     uint64_t bits = 0;
-    std::string err = addTraitBits(types, traitName, &bits);
+    std::string err = addTraitBits(types, traitName, bits);
     if (!err.empty()) return err;
     types.addGenericTemplateTraits(baseName, type->module, bits);
     return {};
@@ -187,6 +171,47 @@ std::string Parser::parseTraitDirective() {
 // statements), which parse the same directive and must not disagree about the
 // syntax they accept. Returns the diagnostic to report, or empty on success.
 std::string Parser::parseAddTraitDirective() {
+    // An enclosing generic's type parameters stay in scope after the directive.
+    const auto enclosing = typeParamScope_;
+    std::string err = parseAddTraitTo();
+    typeParamScope_ = enclosing;
+    return err;
+}
+
+// `#addTrait NAME "TRAIT";` in a function's body, for a NAME that holds a type (an
+// `#on_register`'s parameter, a Syntax variable): a call, run with the code around it. Null with
+// nothing consumed for a NAME that is a type.
+std::unique_ptr<Node> Parser::parseAddTraitToValue() {
+    const bool holdsType = current.type == Token::Type::IDENTIFIER &&
+        (std::find(onRegisterParams_.begin(), onRegisterParams_.end(), current.lexeme) != onRegisterParams_.end() ||
+         !currentStartsType());
+    if (!holdsType) return nullptr;
+    const Token tok = current;
+    std::vector<std::unique_ptr<Node>> args;
+    args.push_back(Node::makeIdentifier(current.lexeme));
+    setLoc(args.back(), tok);
+    advance();
+    if (current.type != Token::Type::STRING_LITERAL) {
+        reportError("#addTrait: expected string literal for trait name");
+        return makeErrorAt(tok);
+    }
+    uint64_t bits = 0;
+    const std::string err = addTraitBits(lexer.callables().types(), current.lexeme, bits);
+    if (!err.empty()) reportError(err);
+    lexer.callables().noteTraitGivenHere(current.lexeme);
+    args.push_back(Node::makeStringLiteral(current.lexeme));
+    setLoc(args.back(), current);
+    advance();
+    matchPunct(";");
+    auto call = Node::makeCall(Node::makeIdentifier(ISYM("_type_add_trait")), std::move(args));
+    setLoc(call->call.callee, tok);
+    setLoc(call, tok);
+    auto statement = Node::makeExprStmt(std::move(call));
+    setLoc(statement, tok);
+    return statement;
+}
+
+std::string Parser::parseAddTraitTo() {
     auto& types = lexer.callables().types();
 
     // Optional `<T, ...>`, present iff this marks a template. Mirrors the
@@ -199,7 +224,6 @@ std::string Parser::parseAddTraitDirective() {
         do {
             if (current.type != Token::Type::IDENTIFIER) {
                 lexer.leaveTypeContext();
-                typeParamScope_.clear();
                 return "#addTrait: expected a type parameter name in `#addTrait<...>`";
             }
             ISymbol paramName = current.lexeme;
@@ -209,27 +233,19 @@ std::string Parser::parseAddTraitDirective() {
         } while (matchPunct(","));
         if (!match(Token::Type::TYPE_GT)) {
             lexer.leaveTypeContext();
-            typeParamScope_.clear();
             return "#addTrait: expected '>' after the type parameters in `#addTrait<...>`";
         }
         lexer.leaveTypeContext();
     }
 
     auto type = parseType();
-    if (!type) {
-        typeParamScope_.clear();
-        return "#addTrait: expected type name";
-    }
-    if (current.type != Token::Type::STRING_LITERAL) {
-        typeParamScope_.clear();
-        return "#addTrait: expected string literal for trait name";
-    }
+    if (!type) return "#addTrait: expected type name";
+    if (current.type != Token::Type::STRING_LITERAL) return "#addTrait: expected string literal for trait name";
     ISymbol traitName = current.lexeme;
     advance();
     matchPunct(";");
 
     bool genericForm = !typeParams.empty();
-    typeParamScope_.clear();
     return genericForm ? applyAddTraitGeneric(types, type, typeParams, traitName)
                        : applyAddTrait(types, type, traitName);
 }
@@ -3881,6 +3897,128 @@ std::unique_ptr<Node> Parser::parseDestructorDecl() {
     return node;
 }
 
+// An operator's `[prefix|postfix] LEXEME (params) -> R`, after `operator` and any `<T>`; the
+// lexeme is already in `lexeme` when `lexemeParsed`. `names` as parseTypes takes it. False once
+// it has reported why not.
+bool Parser::parseOperatorSignature(ISymbol& lexeme, bool lexemeParsed, std::vector<ISymbol>* names,
+                                    TypeInfo::Signature& params, Fixity& fixity) {
+    // AN EXPLICIT SIDE, for the operators that are valid on both.
+    //
+    // `!` is the one that needs it: prefix is logical NOT and postfix is error
+    // propagation, and a declaration taking one operand could mean either. The
+    // tiebreak below picks PREFIX because `!` is valid there, which is wrong for
+    // every propagation operator.
+    //
+    // Contextual, not a keyword: an identifier in this position is currently an
+    // error ("Expected operator lexeme"), so consuming one here claims the word
+    // `postfix` nowhere else in the language.
+    bool fixityStated = false;
+    Fixity statedFixity = Fixity::PREFIX;
+    if (!lexemeParsed && current.type == Token::Type::IDENTIFIER
+        && (current.lexeme == ISYM("postfix") || current.lexeme == ISYM("prefix"))) {
+        fixityStated = true;
+        statedFixity = (current.lexeme == ISYM("postfix")) ? Fixity::POSTFIX : Fixity::PREFIX;
+        advance();
+    }
+
+    // Parse operator lexeme -- handle special cases for [] and ()
+    if (lexemeParsed) {
+        // lexeme was already set (e.g., operator < parsed above)
+    } else if (match(Token::Type::ARRAY_BRACKETS)) {
+        // operator [] -- subscript (lexer tokenizes [] as single ARRAY_BRACKETS token)
+        lexeme = sym::OP_SUBSCRIPT;
+    } else if (matchPunct("[")) {
+        // operator [ ] with space -- subscript
+        if (!expectPunct("]")) return false;
+        lexeme = sym::OP_SUBSCRIPT;
+    } else if (matchPunct("(")) {
+        // operator () -- call
+        if (!expectPunct(")")) return false;
+        lexeme = sym::OP_CALL_OP;
+    } else if (current.type == Token::Type::OPERATOR) {
+        lexeme = current.lexeme;
+        advance();
+        // Validate the operator lexeme exists in the registry
+        if (!lexer.callables().isOperatorLexeme(lexeme)) {
+            reportError("Unknown operator lexeme: " + std::string(lexeme.c_str()));
+            return false;
+        }
+    } else {
+        reportError("Expected operator lexeme after 'operator' keyword");
+        return false;
+    }
+
+    params = parseTypes(names);
+    if (params.empty()) return false;
+
+    // Determine fixity from arity and lexeme
+    // params[0] = return type, params[1...] = parameters
+    int arity = static_cast<int>(params.size()) - 1;
+    if (params.size() >= 2 && params[1]->name == sym::TYPE_VOID) {
+        arity = 0;  // void sentinel means no params
+    }
+
+    if (lexeme == sym::OP_SUBSCRIPT) {
+        // operator []: receiver + 1 or more indices (arity >= 2)
+        if (arity < 2) {
+            reportError("operator [] requires at least 2 parameters (receiver + index)");
+            return false;
+        }
+        fixity = Fixity::INDEX;
+    } else if (lexeme == sym::OP_CALL_OP) {
+        // operator (): receiver alone is valid (arity >= 1), extra args optional
+        if (arity < 1) {
+            reportError("operator () requires at least 1 parameter (receiver)");
+            return false;
+        }
+        fixity = Fixity::INDEX;
+    } else if (arity == 1) {
+        // A stated side wins. Only a unary operator has a side to choose, and only
+        // the caller knows which one was meant when the lexeme allows both.
+        if (fixityStated) {
+            if (!lexer.callables().isValidFixity(lexeme, statedFixity)) {
+                reportError("Operator " + std::string(lexeme.c_str()) +
+                            " is not valid as " +
+                            (statedFixity == Fixity::POSTFIX ? "postfix" : "prefix"));
+                return false;
+            }
+            fixity = statedFixity;
+        } else if (lexer.callables().isValidFixity(lexeme, Fixity::PREFIX)) {
+            // UNSTATED MEANS PREFIX, which is what every unary declaration but
+            // the propagation ones intends.
+            fixity = Fixity::PREFIX;
+        } else if (lexer.callables().isValidFixity(lexeme, Fixity::POSTFIX)) {
+            fixity = Fixity::POSTFIX;
+        } else {
+            reportError("Operator " + std::string(lexeme.c_str()) +
+                                     " is not valid as unary operator");
+            return false;
+        }
+    } else if (arity == 2) {
+        // A SIDE ON A BINARY OPERATOR IS A MISUNDERSTANDING, not a harmless extra
+        // word: it means the writer expected something the declaration cannot do,
+        // and accepting it silently would leave them believing it.
+        if (fixityStated) {
+            reportError("prefix/postfix applies to a unary operator; " +
+                        std::string(lexeme.c_str()) + " here takes two operands");
+            return false;
+        }
+        if (!lexer.callables().isValidFixity(lexeme, Fixity::INFIX)) {
+            reportError("Operator " + std::string(lexeme.c_str()) +
+                                     " is not valid as infix operator");
+            return false;
+        }
+        fixity = Fixity::INFIX;
+    } else if (arity == 0) {
+        reportError("Operator declaration must have at least one parameter");
+        return false;
+    } else {
+        reportError("Operator declaration must have 1 (unary) or 2 (binary) parameters");
+        return false;
+    }
+    return true;
+}
+
 // There is no clone declaration: clone is handled by byte-copy + constructor call. The
 // constructor inspects the copied state (e.g., non-null heap pointer) and re-allocates as
 // needed, acting as both fresh-init and copy-fixup.
@@ -3914,7 +4052,7 @@ std::unique_ptr<Node> Parser::parseOperatorDecl() {
                 auto t = lexer.callables().types().resolveIn(current.lexeme, visibleHere(), nullptr);
                 return !t || t->isTypeParam();
             }())) {
-            // Looks like a type parameter (e.g., operator<T> ...) — not a known type name
+            // Looks like a type parameter (e.g., operator<T> ...), not a known type name
             valueParamScope_.clear();
             if (!parseCallableGenericParams("operator", typeParams, opValueParamCount)) {
                 return makeErrorAt(startTok);
@@ -3926,122 +4064,11 @@ std::unique_ptr<Node> Parser::parseOperatorDecl() {
         }
     }
 
-    // AN EXPLICIT SIDE, for the operators that are valid on both.
-    //
-    // `!` is the one that needs it: prefix is logical NOT and postfix is error
-    // propagation, and a declaration taking one operand could mean either. The
-    // tiebreak below picks PREFIX because `!` is valid there, which is wrong for
-    // every propagation operator.
-    //
-    // Contextual, not a keyword: an identifier in this position is currently an
-    // error ("Expected operator lexeme"), so consuming one here claims the word
-    // `postfix` nowhere else in the language.
-    bool fixityStated = false;
-    Fixity statedFixity = Fixity::PREFIX;
-    if (!lexemeAlreadyParsed && current.type == Token::Type::IDENTIFIER
-        && (current.lexeme == ISYM("postfix") || current.lexeme == ISYM("prefix"))) {
-        fixityStated = true;
-        statedFixity = (current.lexeme == ISYM("postfix")) ? Fixity::POSTFIX : Fixity::PREFIX;
-        advance();
-    }
-
-    // Parse operator lexeme — handle special cases for [] and ()
-    if (lexemeAlreadyParsed) {
-        // lexeme was already set (e.g., operator < parsed above)
-    } else if (match(Token::Type::ARRAY_BRACKETS)) {
-        // operator [] — subscript (lexer tokenizes [] as single ARRAY_BRACKETS token)
-        lexeme = sym::OP_SUBSCRIPT;
-    } else if (matchPunct("[")) {
-        // operator [ ] with space — subscript
-        if (!expectPunct("]")) return makeErrorAt(startTok);
-        lexeme = sym::OP_SUBSCRIPT;
-    } else if (matchPunct("(")) {
-        // operator () — call
-        if (!expectPunct(")")) return makeErrorAt(startTok);
-        lexeme = sym::OP_CALL_OP;
-    } else if (current.type == Token::Type::OPERATOR) {
-        lexeme = current.lexeme;
-        advance();
-        // Validate the operator lexeme exists in the registry
-        if (!lexer.callables().isOperatorLexeme(lexeme)) {
-            reportError("Unknown operator lexeme: " + std::string(lexeme.c_str()));
-            return makeErrorAt(startTok);
-        }
-    } else {
-        reportError("Expected operator lexeme after 'operator' keyword");
-        return makeErrorAt(startTok);
-    }
-
     std::vector<ISymbol> paramNames;
-    TypeInfo::Signature params = parseTypes(&paramNames);
-    if (params.empty()) return makeErrorAt(startTok);
-
-    // Determine fixity from arity and lexeme
-    // params[0] = return type, params[1...] = parameters
-    int arity = static_cast<int>(params.size()) - 1;
-    if (params.size() >= 2 && params[1]->name == sym::TYPE_VOID) {
-        arity = 0;  // void sentinel means no params
-    }
-
+    TypeInfo::Signature params;
     Fixity fixity;
-    if (lexeme == sym::OP_SUBSCRIPT) {
-        // operator []: receiver + 1 or more indices (arity >= 2)
-        if (arity < 2) {
-            reportError("operator [] requires at least 2 parameters (receiver + index)");
-            return makeErrorAt(startTok);
-        }
-        fixity = Fixity::INDEX;
-    } else if (lexeme == sym::OP_CALL_OP) {
-        // operator (): receiver alone is valid (arity >= 1), extra args optional
-        if (arity < 1) {
-            reportError("operator () requires at least 1 parameter (receiver)");
-            return makeErrorAt(startTok);
-        }
-        fixity = Fixity::INDEX;
-    } else if (arity == 1) {
-        // A stated side wins. Only a unary operator has a side to choose, and only
-        // the caller knows which one was meant when the lexeme allows both.
-        if (fixityStated) {
-            if (!lexer.callables().isValidFixity(lexeme, statedFixity)) {
-                reportError("Operator " + std::string(lexeme.c_str()) +
-                            " is not valid as " +
-                            (statedFixity == Fixity::POSTFIX ? "postfix" : "prefix"));
-                return makeErrorAt(startTok);
-            }
-            fixity = statedFixity;
-        } else if (lexer.callables().isValidFixity(lexeme, Fixity::PREFIX)) {
-            // UNSTATED MEANS PREFIX, which is what every unary declaration but
-            // the propagation ones intends.
-            fixity = Fixity::PREFIX;
-        } else if (lexer.callables().isValidFixity(lexeme, Fixity::POSTFIX)) {
-            fixity = Fixity::POSTFIX;
-        } else {
-            reportError("Operator " + std::string(lexeme.c_str()) +
-                                     " is not valid as unary operator");
-            return makeErrorAt(startTok);
-        }
-    } else if (arity == 2) {
-        // A SIDE ON A BINARY OPERATOR IS A MISUNDERSTANDING, not a harmless extra
-        // word: it means the writer expected something the declaration cannot do,
-        // and accepting it silently would leave them believing it.
-        if (fixityStated) {
-            reportError("prefix/postfix applies to a unary operator; " +
-                        std::string(lexeme.c_str()) + " here takes two operands");
-            return makeErrorAt(startTok);
-        }
-        if (!lexer.callables().isValidFixity(lexeme, Fixity::INFIX)) {
-            reportError("Operator " + std::string(lexeme.c_str()) +
-                                     " is not valid as infix operator");
-            return makeErrorAt(startTok);
-        }
-        fixity = Fixity::INFIX;
-    } else if (arity == 0) {
-        reportError("Operator declaration must have at least one parameter");
+    if (!parseOperatorSignature(lexeme, lexemeAlreadyParsed, &paramNames, params, fixity))
         return makeErrorAt(startTok);
-    } else {
-        reportError("Operator declaration must have 1 (unary) or 2 (binary) parameters");
-        return makeErrorAt(startTok);
-    }
 
     auto function_type = lexer.callables().types().registerFunctionPointer(params);
     if (!function_type) {
@@ -6006,7 +6033,7 @@ bool Parser::parseAsmMemOperand(AsmOperand& op, uint8_t memWidthPrefix, uint8_t 
 // (a user-defined trait) or `#addTrait Type "NAME"` / `#addTrait<T> Type<T> "NAME"` (a type
 // marked): the directives a statement list and the top level take alike. False, with nothing
 // consumed, for any other token.
-bool Parser::parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out) {
+bool Parser::parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out, bool inBody) {
     if (current.type != Token::Type::DIRECTIVE) return false;
     if (current.lexeme == ISYM("assert")) {
         auto node = parseAssertDirective();
@@ -6021,6 +6048,10 @@ bool Parser::parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out
     }
     if (current.lexeme == ISYM("addTrait")) {
         advance();  // consume "addTrait"
+        if (auto call = inBody ? parseAddTraitToValue() : nullptr) {
+            out.push_back(std::move(call));
+            return true;
+        }
         std::string addTraitErr = parseAddTraitDirective();
         if (!addTraitErr.empty()) reportError(addTraitErr);
         return true;
@@ -6054,7 +6085,7 @@ bool Parser::parseStatementDirective(std::vector<std::unique_ptr<Node>>& out) {
         if (switchNode) out.push_back(std::move(switchNode));
         return true;
     }
-    if (parseAssertOrTraitDirective(out)) return true;
+    if (parseAssertOrTraitDirective(out, true)) return true;
     // Catch unknown directives in block context to avoid infinite loops. Not in a quote's
     // body, where `#name` is a splice and the statement parser takes it, as it does at the
     // quote's own level.
@@ -8018,7 +8049,7 @@ std::unique_ptr<Program> Parser::parse() {
 bool Parser::parseTopLevelDirective(Program* program) {
                 // #if conditional compilation
                 if (handleConditionalDirective()) return true;
-                if (parseAssertOrTraitDirective(program->statements)) return true;
+                if (parseAssertOrTraitDirective(program->statements, false)) return true;
                 if (current.lexeme == ISYM("run")) {
                     // Top-level #run statement (side effects only)
                     Token tok = current;
@@ -8038,6 +8069,10 @@ bool Parser::parseTopLevelDirective(Program* program) {
                 }
                 if (current.lexeme == ISYM("literal")) {
                     parseLiteralDirective(program);
+                    return true;
+                }
+                if (current.lexeme == ISYM("on_register")) {
+                    parseOnRegisterDirective(program);
                     return true;
                 }
                 if (isDeclMarker(current)) {
@@ -8323,6 +8358,115 @@ void Parser::parseLiteralDirective(Program* program) {
                         // Already reported by parseLiteralDeclHead -- defensive fallthrough.
                         break;
                     }
+}
+
+static bool mentionsType(TypeInfo::ConstPointer type, TypeInfo::ConstPointer sought) {
+    if (!type) return false;
+    if (type == sought || mentionsType(type->base, sought)) return true;
+    const auto among = [&](const auto& types) {
+        return std::any_of(types.begin(), types.end(),
+                           [&](TypeInfo::ConstPointer t) { return mentionsType(t, sought); });
+    };
+    return among(type->genericTypeArgs) || (!type->isStruct() && among(type->fields.types));
+}
+
+// #on_register<T, ...> operator ==(T, T) -> bool { ... }
+// #on_register<T, ...> hash(T) -> size_t { ... }
+//
+// The body becomes an exported function `__on_register__N() -> Syntax` holding each type
+// parameter as a Syntax local of its name; registry_hooks.h says when it runs.
+void Parser::parseOnRegisterDirective(Program* program) {
+    const Token tok = current;
+    auto& types = lexer.callables().types();
+    advance();  // consume "on_register"
+    if (current.lexeme != sym::OP_LT) {
+        reportError("#on_register: expected the type parameters it binds, e.g. "
+                    "`#on_register<T> operator ==(T, T) -> bool { ... }`");
+        return;
+    }
+    advance();  // consume '<'
+    std::vector<ISymbol> typeParams;
+    size_t valueParamCount = 0;
+    if (!parseCallableGenericParams("#on_register", typeParams, valueParamCount)) return;
+
+    RegistryHook hook;
+    bool parsed = false;
+    if (valueParamCount != 0) {
+        reportError("#on_register binds types, not values");
+    } else if (matchKeyword("operator")) {
+        hook.isOperator = true;
+        parsed = parseOperatorSignature(hook.name, false, nullptr, hook.signature, hook.fixity);
+    } else if (current.type == Token::Type::IDENTIFIER) {
+        hook.name = current.lexeme;
+        advance();
+        hook.signature = parseTypes(nullptr);
+        parsed = !hook.signature.empty();
+    } else {
+        reportError("#on_register: expected a function's name or `operator`");
+    }
+    typeParamScope_.clear();
+    valueParamScope_.clear();
+    if (!parsed) return;
+
+    for (size_t i = 0; i < typeParams.size(); ++i) {
+        const TypeInfo::ConstPointer param = types.getTypeParam(i);
+        hook.typeParams.push_back(param);
+        if (std::none_of(hook.signature.begin(), hook.signature.end(),
+                         [&](TypeInfo::ConstPointer t) { return mentionsType(t, param); })) {
+            reportError(std::string("#on_register: the signature does not use type parameter '") +
+                        typeParams[i].c_str() + "', so nothing would bind it");
+            return;
+        }
+    }
+
+    onRegisterParams_ = typeParams;
+    auto body = parseBlock();
+    onRegisterParams_.clear();
+    if (!body || body->kind != NodeKind::BLOCK) return;
+
+    // `{ Syntax T = _on_register_type(0); ... return T; }`; a bare `return;` leaves early.
+    const std::function<void(std::unique_ptr<Node>&)> fillReturns = [&](std::unique_ptr<Node>& n) {
+        if (!n || n->kind == NodeKind::LAMBDA) return;
+        if (n->kind == NodeKind::RETURN_STMT && !n->returnStmt.value) {
+            n->returnStmt.value = Node::makeIdentifier(typeParams[0]);
+            setLoc(n->returnStmt.value, tok);
+            return;
+        }
+        n->forEachChildSlot(fillReturns);
+    };
+    fillReturns(body);
+    std::vector<std::unique_ptr<Node>> statements;
+    for (size_t i = 0; i < typeParams.size(); ++i) {
+        std::vector<std::unique_ptr<Node>> index;
+        index.push_back(Node::makeLiteral(ISymbol::intern(std::to_string(i).c_str()), types.builtins().t_i64));
+        setLoc(index.back(), tok);
+        auto bound = Node::makeCall(Node::makeIdentifier(ISYM("_on_register_type")), std::move(index));
+        setLoc(bound->call.callee, tok);
+        setLoc(bound, tok);
+        statements.push_back(Node::makeVarDecl(types.builtins().t_syntax, typeParams[i], false, std::move(bound)));
+        setLoc(statements.back(), tok);
+    }
+    statements.push_back(std::move(body));
+    auto result = Node::makeIdentifier(typeParams[0]);
+    setLoc(result, tok);
+    statements.push_back(Node::makeReturnStmt(std::move(result)));
+    setLoc(statements.back(), tok);
+    auto whole = Node::makeBlock(std::move(statements));
+    setLoc(whole, tok);
+
+    hook.sourceModule = moduleName_;
+    hook.declSequenceIndex = registryHookCounter_++;
+    hook.ownUnit = true;
+    hook.handlerName = ISymbol::intern(("__on_register__" + std::to_string(hook.declSequenceIndex)).c_str());
+    TypeInfo::Signature handlerSignature{types.builtins().t_syntax, types.builtins().t_void};
+    auto handler = Node::makeFunctionDecl(hook.handlerName, types.registerFunctionPointer(handlerSignature),
+                                          {}, std::move(whole));
+    setLoc(handler, tok);
+    // Exported, as a #literal's handler is: an importer runs it.
+    auto exported = Node::makeExportDecl(std::move(handler));
+    setLoc(exported, tok);
+    program->statements.push_back(std::move(exported));
+    lexer.callables().registerHook(std::move(hook));
 }
 
 // #typesuffix T <suffix-token> = <rhs-type>;

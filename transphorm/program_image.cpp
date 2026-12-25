@@ -170,13 +170,14 @@ std::vector<TlsDestructor> tlsDestructors(IR& ir) {
     return out;
 }
 
-void stampFunctionPointerGlobals(IR& ir, GlobalBlock& block,
+void stampFunctionPointerGlobals(IR& ir, GlobalBlock& block, size_t from,
                                  const std::function<void(const CallableInfo&)>& onTarget) {
     // An own global sits at importedTotalSize + offset, an imported
     // one at importBase[mod] + offset.
     auto stamp = [&](const std::vector<GlobalVariable>& vars, size_t base) {
         for (const auto& gv : vars) {
             if (gv.externInitName.empty() || !gv.type || !ir.types.isCallable(gv.type)) continue;
+            if (base + gv.offset < from) continue;
             const CallableInfo* target = ir.callables.resolveCallName(gv.externInitName);
             if (!target)
                 throw std::runtime_error(std::string("function-pointer global '") + gv.name.c_str() +

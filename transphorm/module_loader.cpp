@@ -2741,6 +2741,8 @@ void ModuleLoader::applyInterfaceRegistrations(ModuleInterface& iface,
             sigil.prefix, sigil.open, sigil.close, sigil.handlerName,
             sigil.sourceModule, sigil.declSequenceIndex);
     }
+
+    for (const RegistryHook& hook : iface.registryHooks) callables.registerHook(hook);
     g_lmOpsNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - _opsT0).count();   // TEMP
 
     // Register imported #typesuffix patterns at

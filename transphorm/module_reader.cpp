@@ -2065,6 +2065,15 @@ bool ModuleReader::decodeInterfaceBody() {
         if (!read(shape_.typeSuffixes[i])) return false;
     }
 
+    // #on_register hooks
+    shape_.registryHooks.resize(hdr.registryHookCount);
+    for (auto& hook : shape_.registryHooks) {
+        if (!read(hook.entry)) return false;
+        hook.signatureTypeIds.resize(hook.entry.signatureCount);
+        for (uint32_t& typeId : hook.signatureTypeIds)
+            if (!read(typeId)) return false;
+    }
+
     // Trait registrations (#trait directives)
     shape_.traits.resize(hdr.traitCount);
     for (uint32_t i = 0; i < hdr.traitCount; i++) {
@@ -2420,6 +2429,25 @@ bool ModuleReader::resolveInterfaceBody(ModuleInterface& iface) {
         def.sourceModule = (entry.sourceModuleStringId == 0)
             ? ISymbol() : getString(entry.sourceModuleStringId);
         iface.typeSuffixes.push_back(std::move(def));
+    }
+
+    // #on_register hooks
+    iface.registryHooks.reserve(shape_.registryHooks.size());
+    for (const auto& stored : shape_.registryHooks) {
+        const RegistryHookEntry& entry = stored.entry;
+        RegistryHook hook;
+        hook.name = getString(entry.nameStringId);
+        hook.handlerName = getString(entry.handlerNameStringId);
+        hook.sourceModule = (entry.sourceModuleStringId == 0)
+            ? ISymbol() : getString(entry.sourceModuleStringId);
+        hook.declSequenceIndex = entry.declSequenceIndex;
+        hook.isOperator = entry.isOperator != 0;
+        hook.fixity = static_cast<Fixity>(entry.fixity);
+        for (size_t p = 0; p < entry.typeParamCount; ++p) hook.typeParams.push_back(types_.getTypeParam(p));
+        for (uint32_t typeId : stored.signatureTypeIds) hook.signature.push_back(resolveTypeId(typeId));
+        PMOD_LOG("  RegistryHook: '" << hook.name.c_str() << "' src='" << hook.sourceModule.c_str()
+                 << "' idx=" << hook.declSequenceIndex);
+        iface.registryHooks.push_back(std::move(hook));
     }
 
     // Trait registrations (#trait directives)
@@ -2882,6 +2910,13 @@ bool ModuleReader::skipInterfaceAfterGlobals(const InterfaceHeader& ifaceHeader)
     for (uint32_t i = 0; i < ifaceHeader.typeSuffixCount; i++) {
         TypeSuffixEntry entry;
         if (!read(entry)) return false;
+    }
+
+    // Skip #on_register hooks, each entry followed by its signature's type ids
+    for (uint32_t i = 0; i < ifaceHeader.registryHookCount; i++) {
+        RegistryHookEntry entry;
+        if (!read(entry)) return false;
+        readPos_ += entry.signatureCount * sizeof(uint32_t);
     }
 
     // Skip trait entries

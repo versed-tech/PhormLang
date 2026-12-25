@@ -1,0 +1,104 @@
+// Self-test: `#on_register`, code a module runs for each function or operator of a given
+// signature -- its own, an importer's, declared before the directive or after, generic or not.
+import array;
+import on_register_joins_mod;
+import on_register_labels_mod;
+import on_register_mod;
+import testkit;
+
+// --- An imported module's hooks over this file's types ---
+
+struct Joined { int x; };
+operator +(const Joined a, const Joined b) -> Joined { return a; }
+
+struct Both { int x; };
+function orm_label(const Both b) -> int { return b.x; }
+operator +(const Both a, const Both b) -> Both { return a; }
+
+struct BothReversed { int x, y; };
+operator +(const BothReversed a, const BothReversed b) -> BothReversed { return a; }
+function orm_label(const BothReversed b) -> int { return b.x; }
+
+struct Plain { int x; };
+// The name alone does not match: the result, the count and the kind of argument do.
+function orm_label(const Plain p) -> bool { return true; }
+function orm_label(const Plain p, int n) -> int { return n; }
+
+struct Vector { int x; };
+struct Factor { int x; };
+function orm_scale(const Vector v, const Factor f) -> Vector { return v; }
+
+// --- This file's own hooks, with a function on each side of the directive ---
+
+#trait "ORT_NAMED";
+#trait "ORT_LISTED";
+
+struct Before { int x; };
+function ort_name(const Before b) -> int { return b.x; }
+
+function mark_named(Syntax type) -> void { #addTrait type "ORT_NAMED"; }
+#on_register<T> ort_name(T) -> int { mark_named(T); }
+
+struct After { int x; };
+function ort_name(const After a) -> int { return a.x; }
+
+// A pattern around the type parameter binds what is inside it.
+#on_register<T> ort_list(T[]) -> int { #addTrait T "ORT_LISTED"; }
+struct Item { int x; };
+function ort_list(const Item[] items) -> int { return 0; }
+
+// --- A generic type, through the template's own function ---
+
+struct<T> Box { T value; };
+function<T> ort_name(const Box<T> b) -> int { return 1; }
+
+function<T> describe(const T x) -> int {
+    #if (hasTrait<T>("ORT_NAMED"))
+        return 1;
+    #else
+        return 0;
+    #endif
+}
+
+// `#addTrait` of a named type in a generic body leaves the body's own `T` a type.
+#trait "ORT_BY_HAND";
+function<T> marks_by_hand(const T x) -> T {
+    #addTrait Plain "ORT_BY_HAND";
+    T copy = x;
+    return copy;
+}
+
+function main() -> int {
+    expect_checks(19);
+    int fails = 0;
+
+    fails += ok("an operator matches", hasTrait<Joined>("ORM_JOINS"));
+    fails += ok("one of two is not both", !hasTrait<Joined>("ORM_BOTH"));
+    fails += ok("a built-in operator matches", hasTrait<int>("ORM_JOINS"));
+    fails += ok("function, then operator", hasTrait<Both>("ORM_BOTH"));
+    fails += ok("operator, then function", hasTrait<BothReversed>("ORM_BOTH"));
+    fails += ok("another signature does not match", !hasTrait<Plain>("ORM_LABELED"));
+    // Neither module saw both functions: a hook that ran where one was compiled runs again here.
+    fails += ok("each function from a module of its own", hasTrait<Apart>("ORM_BOTH"));
+
+    fails += ok("the first of two types", hasTrait<Vector>("ORM_SCALED") && !hasTrait<Vector>("ORM_SCALES"));
+    fails += ok("the second of two types", hasTrait<Factor>("ORM_SCALES") && !hasTrait<Factor>("ORM_SCALED"));
+
+    fails += ok("a body reads the type", hasTrait<Both>("ORM_SMALL"));
+    fails += ok("a body returns early", !hasTrait<BothReversed>("ORM_SMALL"));
+
+    fails += ok("a function before the directive", hasTrait<Before>("ORT_NAMED"));
+    fails += ok("a function after the directive", hasTrait<After>("ORT_NAMED"));
+    fails += ok("a type inside the pattern", hasTrait<Item>("ORT_LISTED") && !hasTrait<Item[]>("ORT_LISTED"));
+
+    fails += ok("a template's function", hasTrait<Box<int>>("ORT_NAMED"));
+    Before before;
+    Plain plain;
+    fails += eq_i("a generic body's #if, with the trait", describe(before), 1);
+    fails += eq_i("a generic body's #if, without it", describe(plain), 0);
+
+    fails += ok("a named type, in a generic body", hasTrait<Plain>("ORT_BY_HAND"));
+    fails += eq_i("the generic's own type after it", marks_by_hand(7), 7);
+
+    return fails;
+}

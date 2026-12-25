@@ -1,0 +1,4 @@
+// Fixture for on_register_selftest: one of the two functions ORM_BOTH needs of Apart.
+import on_register_mod;
+
+export operator +(const Apart a, const Apart b) -> Apart { return a; }
