@@ -1,13 +1,19 @@
 // =============================================================================
 // gate_bench.phorm -- the gate's benchmark stage: a performance regression fails the gate.
 //
-// Five benchmarks of the actor and thread I/O paths, all on loopback, under a minute in all:
+// Five benchmarks of the actor and thread I/O paths, all on loopback, and the compiler's own
+// speed, under a minute in all:
 //   echo_actors / echo_poll / echo_threads   bench/http/loopback_ceiling.phorm, modes 0 / 2 / 1
 //   http_actors / http_threads               bench/http/phorm_min_server.phorm, modes 0 / 1,
 //                                            loaded by bench/http/actor_io_stats_load.phorm
-// Each is built once as an AOT image (no compile in a timed process), then the five run
-// interleaved for --rounds rounds, so a drift of the machine during the stage lands on all of
-// them alike. A round's number is microseconds per request (1e6 / req/s).
+//   O0_cold_1t ... O2_warm_8t               compiling `import std; import ast;` at -O0 / -O2, each
+//                                            with its default allocator (linear scan / SSA), every
+//                                            module recompiled (cold) or read from its pmod (warm),
+//                                            on 1 / 8 threads, as std_ast_compile_timing.sh does
+// The images are built once (no compile in a timed request), then the five run interleaved for
+// --rounds rounds, so a drift of the machine during the stage lands on all of them alike; the
+// compiles follow, interleaved for kCompileRounds. A round's number is microseconds: per request
+// (1e6 / req/s), or the compile's reported wall time.
 //
 // Recorded every time into bench/results.db (results_db: tool "gate_bench", the machine, the
 // commit, the per-round values), and compared with the median of this machine's last
@@ -53,6 +59,7 @@ const int kBaselineRuns = 5;
 const int kMinBaselineRuns = 3;
 const int kEchoRequests = 64000;
 const int kHttpRequests = 20000;
+const int kCompileRounds = 3;   // a cold -O2 compile on one thread takes 6 s
 
 string ROOT;
 
@@ -130,6 +137,40 @@ function run_round(const Bench* b, const string dir, int workers, u64 server_mas
     const double[] rps = req_per_s(bytes_to_string(&lr.ok.stdout));
     if (len(rps) != 3) { return 0.0; }
     return 1e6 * 3.0 / (rps[0] + rps[1] + rps[2]);
+}
+
+struct Compile {
+    string name;
+    string level;
+    int threads;
+    bool cold;
+}
+
+// One compile of `probe`: the wall time its timing report gives, in microseconds, or 0 when it
+// failed. Unmasked: all the CPUs the stage may use.
+function compile_round(const Compile* c, const string phorm, const string probe) -> double {
+    string[] argv = [phorm, c.level, "--norun", probe];
+    RunOpts o = RunOpts();
+    o.env_keys = ["PHORM_MODULES_PATH", "PHORM_COMPILE_TIMINGS", "PHORM_PARALLEL_THREADS"];
+    o.env_vals = [ROOT + "/scripts/modules", "1", to_string(c.threads)];
+    if (c.cold) {
+        o.env_keys.push("PHORM_FORCE_RECOMPILE");
+        o.env_vals.push("1");
+    }
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok || r.ok.exit_code != 0) { return 0.0; }
+    // "    Wall               1,071.3 ms"
+    const string report = bytes_to_string(&r.ok.stderr);
+    size_t at = find(report, " Wall ");
+    if (at == NPOS) { return 0.0; }
+    at += 6;
+    while (at < len(report) && report[at] == ' ') { ++at; }
+    string ms;
+    while (at < len(report) && (in_number(report[at]) || report[at] == ',')) {
+        if (report[at] != ',') { ms << report[at]; }
+        ++at;
+    }
+    return 1000.0 * parse_double_or_zero(ms);
 }
 
 // A benchmark's baseline: the median of the baseline runs' medians, how far those runs spread
@@ -222,13 +263,33 @@ function main(int argc, char** argv) -> int {
 
     Bench[] benches = [Bench{"echo_actors", false, 0}, Bench{"echo_poll", false, 2}, Bench{"echo_threads", false, 1},
                        Bench{"http_actors", true, 0}, Bench{"http_threads", true, 1}];
-    umap<string, double[]> data;   // "<bench>#gate" -> its rounds (us per request)
+    // Cold first: it writes the pmods the warm ones read.
+    Compile[] compiles = [Compile{"O0_cold_1t", "-O0", 1, true}, Compile{"O0_cold_8t", "-O0", 8, true},
+                          Compile{"O0_warm_1t", "-O0", 1, false}, Compile{"O0_warm_8t", "-O0", 8, false},
+                          Compile{"O2_cold_1t", "-O2", 1, true}, Compile{"O2_cold_8t", "-O2", 8, true},
+                          Compile{"O2_warm_1t", "-O2", 1, false}, Compile{"O2_warm_8t", "-O2", 8, false}];
+    const string probe = dir + "/std_ast_probe.phorm";
+    must(write_text(probe, "import std;\nimport ast;\nfunction main() -> int { return 0; }\n"));
+    string[] names;
+    for benches : b { names.push(b.name); }
+    for compiles : c { names.push(c.name); }
+
+    umap<string, double[]> data;   // "<bench>#gate" -> its rounds (us)
     int failed_rounds = 0;
     for 0..rounds : round {
         for benches : b {
             const double us = run_round(b, dir, workers, server_mask, client_mask, 9640 + round * 2 + b.mode);
             if (us <= 0.0) { ++failed_rounds; continue; }
             data[b.name + "#gate"].push(us);
+        }
+    }
+    // After the requests, not among them: compiles in between spread the request rounds two to
+    // four times as wide.
+    for 0..kCompileRounds : _ {
+        for compiles : c {
+            const double us = compile_round(c, phorm, probe);
+            if (us <= 0.0) { ++failed_rounds; continue; }
+            data[c.name + "#gate"].push(us);
         }
     }
     if (failed_rounds > 0) {
@@ -254,18 +315,18 @@ function main(int argc, char** argv) -> int {
     umap<string, Base> base = must(baseline_of(&db, m.machine, config));
     int regressions = 0;
     print(`[gate_bench] {m.machine}, {config}, unpinned, baseline of up to {kBaselineRuns} runs`);
-    print("  benchmark       now us/req  baseline    change    allowed   (rounds' spread, runs' spread, runs)");
-    for benches : b {
-        double[] vals = data[b.name + "#gate"];
+    print("  benchmark       now us      baseline    change    allowed   (rounds' spread, runs' spread, runs)");
+    for names : name {
+        double[] vals = data[name + "#gate"];
         const double now = median(vals);
         const double cov = cov_pct(vals);
         string row;
-        row << "  " << b.name << repeat(" ", 16 - len(b.name)) << now;
-        if (base.contains(b.name) && base[b.name].runs >= kMinBaselineRuns) {
-            const Base was = base[b.name];
+        row << "  " << name << repeat(" ", 16 - len(name)) << now;
+        if (base.contains(name) && base[name].runs >= kMinBaselineRuns) {
+            const Base was = base[name];
             // The floor, widened by what this benchmark's own noise says a difference of this size
             // could be: three standard errors of this run's median, three SDs of the baseline's runs.
-            const double within = 3.0 * cov / 100.0 / sqrt(rounds);
+            const double within = 3.0 * cov / 100.0 / sqrt(len(vals));
             const double between = 3.0 * was.run_spread;
             double allowed = floor;
             if (within > allowed) { allowed = within; }
@@ -276,7 +337,7 @@ function main(int argc, char** argv) -> int {
             row << "  " << was.us << "  " << change * 100.0 << "%  " << allowed * 100.0 << "%  (" << cov << "%, "
                 << was.run_spread * 100.0 << "%, " << was.runs << ")" << (regress ? "  REGRESSION" : "");
         } else {
-            const int have = base.contains(b.name) ? base[b.name].runs : 0;
+            const int have = base.contains(name) ? base[name].runs : 0;
             row << "  (baseline forming: " << have << " of " << kMinBaselineRuns << " runs)  rounds' spread " << cov
                 << "%";
         }
@@ -287,6 +348,6 @@ function main(int argc, char** argv) -> int {
     const int run_id = must(record_run(&db, &m));
     must(record_tagged(&db, run_id, &data));
     close(&db);
-    print(`GATE-RESULT: bench verdict={verdict == "ACCEPT" ? string("PASS") : verdict} attempted={len(benches)} failed={regressions}`);
+    print(`GATE-RESULT: bench verdict={verdict == "ACCEPT" ? string("PASS") : verdict} attempted={len(names)} failed={regressions}`);
     return regressions > 0 ? 1 : 0;
 }
