@@ -1763,7 +1763,11 @@ one of the declarations is enough. The \texttt{hash} module declares \texttt{HAS
 for each integer type a \texttt{hash} may return.
 
 The functions are looked for when the trait is asked for, so they may come from different
-modules, before or after the declaration. A top-level \texttt{\#if} is decided while the
+modules, before or after the declaration. Only those the asking code can call count: its
+own module's and its imports'. A generic function's body also sees the exports of its type
+arguments' modules, but not the rest of the program that calls it, so a type's functions
+belong in the type's module: a \texttt{hash} the program defines for an imported type does
+not make that type a \texttt{umap} key. A top-level \texttt{\#if} is decided while the
 file is still being read, and sees only the functions above it. \texttt{\#addTrait} cannot
 set such a trait.
 

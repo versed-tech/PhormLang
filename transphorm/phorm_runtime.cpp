@@ -1770,7 +1770,8 @@ static bool asksForTrait(const Node& n, const CallableRegistry& callables) {
 static void answerTraitQuestions(std::unique_ptr<Node>& n, CallableRegistry& callables) {
     if (!n) return;
     if (const ComptimeIntrinsicInfo* info = traitQuestion(*n, callables)) {
-        const bool has = info->eval(n->call.callee->identifier.explicitTypeArgs, n->call.args).i != 0;
+        const bool has =
+            info->eval(n->call.callee->identifier.explicitTypeArgs, n->call.args, n->call.askedFrom).i != 0;
         auto answer = Node::makeLiteral(has ? sym::KW_TRUE : sym::KW_FALSE, callables.types().builtins().t_bool);
         answer->locateUnlocated(n->getLocation());
         n = std::move(answer);

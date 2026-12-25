@@ -386,35 +386,35 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
     // Seed compile-time intrinsic table
     auto& b = types_.builtins();
     comptimeIntrinsics_[ISYM("sizeof")] = {1, {b.t_size_t, b.t_void},
-        [](const auto& typeArgs, const auto&) -> int64_t {
+        [](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return static_cast<int64_t>(typeArgs[0]->size);
         }};
     comptimeIntrinsics_[ISYM("has_constructor")] = {1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.hasConstructor(typeArgs[0]) ? 1 : 0;
         } };
     comptimeIntrinsics_[ISYM("has_default_constructor")] = {1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.hasDefaultConstructor(typeArgs[0]) ? 1 : 0;
         } };
     comptimeIntrinsics_[ISYM("has_copy_constructor")] = {1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.hasCopyConstructor(typeArgs[0]) ? 1 : 0;
         } };
     comptimeIntrinsics_[ISYM("has_move_constructor")] = { 1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.hasMoveConstructor(typeArgs[0]) ? 1 : 0;
         } };
     comptimeIntrinsics_[ISYM("has_destructor")] = { 1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.hasDestructor(typeArgs[0]) ? 1 : 0;
         } };
     comptimeIntrinsics_[ISYM("needs_cleanup")] = { 1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.needsCleanup(typeArgs[0]) ? 1 : 0;
         } };
     comptimeIntrinsics_[ISYM("needs_construction")] = { 1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.needsConstruction(typeArgs[0]) ? 1 : 0;
         }};
     // needs_init<T>() — true iff T is marked NEEDS_INIT. Thin alias over
@@ -422,7 +422,7 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
     // declarations; the user must write `T x = T(args);`.
     // Used by generic code that wants to distinguish init-required types.
     comptimeIntrinsics_[ISYM("needs_init")] = { 1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return (typeArgs[0]->flags & types_.bits().NEEDS_INIT) ? 1 : 0;
         }};
     // is_relocatable<T>() — false iff T is PINNED, or transitively contains a
@@ -431,7 +431,7 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
     // recursive counterpart of `hasTrait<T>("PINNED")`, which only sees the mark
     // on T itself and would miss `struct Holder { atomic<i64> a; }`.
     comptimeIntrinsics_[ISYM("is_relocatable")] = { 1, {b.t_bool, b.t_void},
-        [this](const auto& typeArgs, const auto&) -> int64_t {
+        [this](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return types_.isRelocatable(typeArgs[0]) ? 1 : 0;
         }};
     // is_pointer<T>() — true iff T is any pointer type (T*, T**, etc.).
@@ -439,14 +439,14 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
     // semantics, auto-deref) and `=@` (pointer-rebind) based on whether
     // their type parameter is a pointer.
     comptimeIntrinsics_[ISYM("is_pointer")] = { 1, {b.t_bool, b.t_void},
-        [](const auto& typeArgs, const auto&) -> int64_t {
+        [](const auto& typeArgs, const auto&, const VisibleSet*) -> int64_t {
             return typeArgs[0] && typeArgs[0]->isPointer() ? 1 : 0;
         }};
     // signature_text<Sig>() -- the rendering of Sig, as a compile-time string.
     // The "needs" half of a contract diagnostic, produced by the same formatter
     // as the "found" half below.
     comptimeIntrinsics_[ISYM("signature_text")] = {1, {b.t_char_ptr, b.t_void},
-        [](const auto& typeArgs, const auto&) -> ComptimeValue {
+        [](const auto& typeArgs, const auto&, const VisibleSet*) -> ComptimeValue {
             auto sig = typeArgs[0];
             if (!sig || sig->kind != TypeInfo::Kind::FUNCTION_PTR)
                 throw std::runtime_error(
@@ -461,7 +461,7 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
     // Composing the message here is what makes both halves come from renderSig,
     // which is the property that matters -- see the note there.
     comptimeIntrinsics_[ISYM("module_has_text")] = {1, {b.t_char_ptr, b.t_char_ptr},
-        [this](const auto& typeArgs, const auto& callArgs) -> ComptimeValue {
+        [this](const auto& typeArgs, const auto& callArgs, const VisibleSet*) -> ComptimeValue {
             if (callArgs.size() != 1 || callArgs[0]->kind != NodeKind::STRING_LITERAL)
                 throw std::runtime_error(
                     "module_has_text<Sig>(\"module.function\") requires a string literal argument");
@@ -486,7 +486,7 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
     // that would name these lives in a module the registry is built before.
     // macro.phorm spells the codes.
     comptimeIntrinsics_[ISYM("module_has")] = {1, {b.t_int, b.t_char_ptr},
-        [this](const auto& typeArgs, const auto& callArgs) -> int64_t {
+        [this](const auto& typeArgs, const auto& callArgs, const VisibleSet*) -> int64_t {
             if (callArgs.size() != 1 || callArgs[0]->kind != NodeKind::STRING_LITERAL)
                 throw std::runtime_error(
                     "module_has<Sig>(\"module.function\") requires a string literal argument");
@@ -500,10 +500,11 @@ CallableRegistry::CallableRegistry(TypeRegistry& types)
             return code;
         }};
     comptimeIntrinsics_[ISYM("hasTrait")] = {1, {b.t_bool, b.t_char_ptr},
-        [this](const auto& typeArgs, const auto& callArgs) -> int64_t {
+        [this](const auto& typeArgs, const auto& callArgs, const VisibleSet* from) -> int64_t {
             if (callArgs.size() != 1 || callArgs[0]->kind != NodeKind::STRING_LITERAL)
                 throw std::runtime_error("hasTrait<T>(\"NAME\") requires a string literal argument");
-            return typeHasTrait(typeArgs[0], callArgs[0]->stringLiteral.value) ? 1 : 0;
+            if (!from) throw std::logic_error("hasTrait: a call the checker did not record the scope of");
+            return typeHasTrait(typeArgs[0], callArgs[0]->stringLiteral.value, *from) ? 1 : 0;
         }};
 }
 
@@ -871,7 +872,7 @@ CallableInfo* CallableRegistry::callableForDecl(const Node& decl, ISymbol module
 // privates the set opens (VisibleSet::openPrivates). An extern's
 // module is its library path, so it goes by its modules instead: the unit declared it, or
 // a visible module exports it (`export #from`).
-static bool visibleFrom(const CallableInfo* ci, const VisibleSet& visible) {
+bool CallableRegistry::visibleFrom(const CallableInfo* ci, const VisibleSet& visible) {
     if (ci->kind != CallableInfo::ImplKind::EXTERN)
         return visible.count(ci->module)
             && (!ci->privateToModule || ci->module == visible.unit

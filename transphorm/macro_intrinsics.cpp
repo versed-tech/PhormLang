@@ -600,7 +600,8 @@ extern "C" int64_t phorm_type_has_trait(int64_t rawHandle, const char* traitName
         return 0;
     }
     try {
-        return g_comptimeCtx->callables.typeHasTrait(t, ISymbol::intern(traitName)) ? 1 : 0;
+        return g_comptimeCtx->callables.typeHasTrait(
+                   t, ISymbol::intern(traitName), g_comptimeCtx->visibleModules(g_comptimeCtx->compileUnit)) ? 1 : 0;
     } catch (const std::runtime_error& e) {
         macroError(Strng("_type_has_trait: ") + e.what(), {});
         return 0;

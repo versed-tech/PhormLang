@@ -805,13 +805,13 @@ public:
     // `_type_add_trait`), into `bits`; returns why it may not, or empty.
     std::string settableTraitBits(ISymbol traitName, uint64_t& bits) const;
 
-    // Traits a type has by what is registered: from an `#on_register` body, or by meeting a
-    // `#trait ... requires`. Every compile derives them again and a module's interface leaves
-    // them out (derivedTraitsOf); a bit the type also has from `#addTrait` is not one of them.
+    // Traits an `#on_register` body gave a type. Every compile derives them again and a module's
+    // interface leaves them out (derivedTraitsOf); a bit the type also has from a written
+    // `#addTrait` is not one of them.
     void addDerivedTraits(TypeInfo::ConstPointer type, uint64_t bits);
     uint64_t derivedTraitsOf(TypeInfo::ConstPointer type) const;
 
-    // The traits declared with `requires` (trait_requirements.h), which nothing sets by hand.
+    // The traits declared with `requires` (trait_requirements.h). No type's flags hold one.
     void setTraitDerived(uint64_t bit) { requiresBits_ |= bit; }
     bool isTraitDerived(uint64_t bit) const { return (requiresBits_ & bit) != 0; }
 

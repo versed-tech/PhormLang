@@ -138,6 +138,9 @@ struct CompileContext {
     bool compileUnitSet = false;
     std::vector<ISymbol> compileUnitImports;
     std::unordered_map<ISymbol, ModuleSet> visibleModuleSets;
+    // The wider sets of specializations that ask for a trait (CallData::askedFrom), as long-lived
+    // as the ASTs holding them.
+    std::vector<std::shared_ptr<const VisibleSet>> askingScopes;
 
     // The compile is over: free what only it reads -- the per-import
     // interfaces and every AST the registries own. Types, callables and the global segments stay.

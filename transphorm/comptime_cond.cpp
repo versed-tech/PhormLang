@@ -207,15 +207,17 @@ ConstLeaf ComptimeCondEval::evalLeaf(const Node& expr, const ComptimeBindings& b
             }
 
             try {
-                ComptimeValue v = comptime->eval(resolvedTypeArgs, expr.call.args);
+                const bool asksTrait = expr.call.callee->identifier.name == ISYM("hasTrait");
+                const VisibleSet* from = asksTrait ? &visible_() : nullptr;
+                ComptimeValue v = comptime->eval(resolvedTypeArgs, expr.call.args, from);
                 // A string-valued intrinsic (signature_text, module_has_text)
                 // has no meaning as a condition -- report not-evaluable rather
                 // than coercing a pointer to a truth value, which would make
                 // `#if (signature_text<T>())` silently always-true.
                 if (v.isStr) return {true, std::nullopt};
-                if (v.i == 0 && expr.call.callee->identifier.name == ISYM("hasTrait")) {
+                if (v.i == 0 && asksTrait) {
                     const std::string missing = callables_.missingForTrait(
-                        resolvedTypeArgs[0], expr.call.args[0]->stringLiteral.value);
+                        resolvedTypeArgs[0], expr.call.args[0]->stringLiteral.value, *from);
                     if (!missing.empty()) missingForTraits_ += (missingForTraits_.empty() ? "" : "; ") + missing;
                 }
                 return {true, v.i};

@@ -5723,7 +5723,7 @@ std::optional<ComptimeValue> IRGen::evalComptimeIntrinsic(const Node& call) {
         call.call.callee->kind != NodeKind::IDENTIFIER) return std::nullopt;
     const auto* comptime = callables_.comptimeIntrinsicFor(call);
     if (!comptime) return std::nullopt;
-    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args);
+    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args, call.call.askedFrom);
 }
 
 const IRGen::GlobalInfo* IRGen::globalBoundBy(const Node& id) {

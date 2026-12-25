@@ -485,8 +485,11 @@ public:
     const VisibleSet& visibleHere() const;
     // One entry per transported body being checked, innermost last: the ADL-extended set of a
     // specialization, or null for a body that sees exactly its module's set. Heap-held so a
-    // reference to an outer entry survives a nested push.
-    std::vector<std::unique_ptr<VisibleSet>> transportedVisible_;
+    // reference to an outer entry survives a nested push, and shared with a `hasTrait` call
+    // that outlives the check (askingScope).
+    std::vector<std::shared_ptr<const VisibleSet>> transportedVisible_;
+    // visibleHere, good for as long as the CompileContext is: CallData::askedFrom.
+    const VisibleSet* askingScope();
     // Beside it, each transported body's type parameters by the names its source uses (empty
     // for an inline): what a macro's text inside that body may name (g_comptimeTypeScope).
     std::vector<std::unordered_map<ISymbol, TypeInfo::ConstPointer>> transportedTypeScope_;

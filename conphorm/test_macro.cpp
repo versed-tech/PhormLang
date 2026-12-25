@@ -1144,24 +1144,66 @@ TEST_CASE("trait requires - a declaration survives the pmod round trip", "[macro
         export function stone_weighed() -> bool { return hasTrait<Stone>("TR_WEIGHED"); }
         export function int_weighed() -> bool { return hasTrait<int>("TR_WEIGHED"); }
         export function tr_weigh(int n) -> int { return n; }
+        export function<T> weighs(const T x) -> bool { return hasTrait<T>("TR_WEIGHED"); }
+        export function stone_weighs() -> bool { Stone s; return weighs(s); }
     )";
     for (int pass = 0; pass < 2; ++pass) {
         INFO("pass " << pass);
         Runtime rt;
         searchModuleDir(rt, tempDir);
+        // Stone's `+` is the program's: its own question counts it. The module's functions, the
+        // generic one included, could not call it, wherever they are compiled.
         const auto result = rt.run(R"(
             import test_traitreq_between;
             operator +(const Stone a, const Stone b) -> Stone { return a; }
             struct Air { int x; };
             operator +(const Air a, const Air b) -> Air { return a; }
+            struct Lead { int kg; };
+            operator +(const Lead a, const Lead b) -> Lead { return a; }
+            function tr_weigh(const Lead a) -> int { return a.kg; }
             function main() -> int {
+                Stone stone;
+                Lead lead;
                 return (hasTrait<Stone>("TR_WEIGHED") ? 1 : 0) + (int_weighed() ? 10 : 0) +
-                       (stone_weighed() ? 100 : 0) + (hasTrait<Air>("TR_WEIGHED") ? 1000 : 0);
+                       (stone_weighed() ? 100 : 0) + (hasTrait<Air>("TR_WEIGHED") ? 1000 : 0) +
+                       (weighs(stone) ? 10000 : 0) + (stone_weighs() ? 100000 : 0) + (weighs(lead) ? 1000000 : 0);
             }
         )", g_testOptLevel);
         INFO(allDiagnostics(rt));
         REQUIRE(result.has_value());
-        CHECK(*result == 11);
+        CHECK(*result == 1000011);
+    }
+}
+
+// A type of one module with its functions in the program: a generic body of a third module sees
+// the type's module and its own, not the program.
+TEST_CASE("generic bodies - a function the body cannot see", "[macro][trait_requires][modules][error]") {
+    const std::string tempDir = testTempDir().string();
+    std::ofstream(tempDir + "/test_unseen_type.phorm") << "export struct Stone { int kg; };\n";
+    std::ofstream(tempDir + "/test_unseen_generic.phorm")
+        << "export function<T> key_of(const T x) -> int { return unseen_key(x); }\n";
+    // {source, a part of the message expected}
+    const std::pair<const char*, const char*> cases[] = {
+        {R"(import test_unseen_type; import umap;
+            operator ==(const Stone a, const Stone b) -> bool { return a.kg == b.kg; }
+            function hash(const Stone s) -> size_t { return hash(s.kg); }
+            umap<Stone, int> m;)",
+         "Defined in the program, out of sight of module 'umap': it must be in the type's module "
+         "('test_unseen_type') and exported"},
+        {R"(import test_unseen_type; import test_unseen_generic;
+            function unseen_key(const Stone s) -> int { return s.kg; }
+            function use() -> int { Stone s; return key_of(s); })",
+         "Function 'unseen_key' is not visible in module 'test_unseen_generic'"},
+    };
+    for (const auto& [source, expected] : cases) {
+        INFO(source);
+        Runtime rt;
+        searchModuleDir(rt, tempDir);
+        const auto result = rt.run(Strng(source) + "\nfunction main() -> int { return 0; }\n", g_testOptLevel);
+        const std::string said = allDiagnostics(rt);
+        INFO(said);
+        CHECK_FALSE(result.has_value());
+        CHECK(said.find(expected) != std::string::npos);
     }
 }
 

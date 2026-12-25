@@ -64,9 +64,11 @@ struct ComptimeValue {
 struct ComptimeIntrinsicInfo {
     size_t numTypeArgs;                 // Number of explicit type args (e.g., 1 for sizeof<T>)
     TypeInfo::Signature signature;      // [returnType, argType1, ...] or [returnType, void]
-    // Evaluator: given resolved type args and call arg AST nodes, returns the compile-time constant
+    // Evaluator: given resolved type args, call arg AST nodes and what the call's code can name
+    // (CallData::askedFrom; only hasTrait reads it), returns the compile-time constant
     using EvalFn = std::function<ComptimeValue(const std::vector<TypeInfo::ConstPointer>& typeArgs,
-                                               const std::vector<std::unique_ptr<Node>>& callArgs)>;
+                                               const std::vector<std::unique_ptr<Node>>& callArgs,
+                                               const VisibleSet* from)>;
     EvalFn eval;
     // How many runtime (non-type) arguments a call passes: 0 for the `[returnType, void]` form.
     size_t runtimeArgs() const;
@@ -1057,6 +1059,8 @@ public:
     // The callable a canonical name (qualifiedCallName) names: `mod.mangled` -> (mangled,
     // mod), a bare name -> (name, NO_MODULE). Null when no such callable is registered.
     CallableInfo* resolveCallName(ISymbol name) const;
+    // Whether code whose visible modules are `visible` can name `ci`.
+    static bool visibleFrom(const CallableInfo* ci, const VisibleSet& visible);
     // getOverloads restricted to callables whose module is in `visible`.
     std::vector<CallableInfo*> overloadsIn(ISymbol name, const VisibleSet& visible) const;
     // getOperatorOverloads restricted the same way.
@@ -1442,17 +1446,20 @@ public:
     // or under an `#on_register`), and its own hooks being able to run.
     void noteTraitGivenHere(ISymbol trait) { traitsGivenHere_.insert(trait); }
     void setOwnHooksReady() { ownHooksReady_ = true; }
-    // Whether `type` has `trait`, by the functions registered for it too: the one answer behind
-    // hasTrait<T> and has_trait. Throws std::runtime_error for a name that is no trait.
-    bool typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait);
+    // Whether `type` has `trait`, asked by code that can name `from`: the one answer behind
+    // hasTrait<T> and has_trait. A trait declared with `requires` counts the functions that code
+    // could call, so a generic body gets the same answer in every program that specializes it.
+    // Throws std::runtime_error for a name that is no trait.
+    bool typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait, const VisibleSet& from);
 
     // `#trait<T> "NAME" requires ...` (trait_requirements.h; the bodies are in
     // trait_requirements.cpp). Identity as a hook's.
     void registerTraitRequirements(TraitRequirements requirements);
     const std::vector<std::unique_ptr<TraitRequirements>>& traitRequirements() const { return traitRequirements_; }
     // Why `type` lacks a trait declared so: "'Point' is not HASHABLE: it has no `hash(Point) ->
-    // size_t`". Empty for a type that has it and for any other trait.
-    std::string missingForTrait(TypeInfo::ConstPointer type, ISymbol trait) const;
+    // size_t`", or that the function is one `from` cannot call. Empty for a type that has it and
+    // for any other trait.
+    std::string missingForTrait(TypeInfo::ConstPointer type, ISymbol trait, const VisibleSet& from) const;
     // The end of `unit`'s check: the hooks over the functions `unit` declares, asked about or not.
     void runHooksForUnit(ISymbol unit);
 
@@ -1714,8 +1721,10 @@ private:
     std::unordered_set<ISymbol> traitsGivenHere_;
 
     std::vector<std::unique_ptr<TraitRequirements>> traitRequirements_;
-    bool hasFunctionFor(const SignaturePattern& pattern, TypeInfo::ConstPointer type) const;
-    bool meetsTraitRequirements(TypeInfo::ConstPointer type, ISymbol trait) const;
+    // A function `pattern` asks for on `type`, among those `from` can call (null: any at all).
+    const CallableInfo* functionFor(const SignaturePattern& pattern, TypeInfo::ConstPointer type,
+                                    const VisibleSet* from) const;
+    bool meetsTraitRequirements(TypeInfo::ConstPointer type, ISymbol trait, const VisibleSet& from) const;
 
     // Adds a directive with an identity (sourceModule, declSequenceIndex), unless it is a
     // re-import of one that is known. A script has no name to tell it from the one before it in

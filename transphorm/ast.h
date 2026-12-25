@@ -44,6 +44,7 @@ using ScopeSet = std::vector<int>;
 struct Node;
 class TypeRegistry;
 struct CallableInfo;   // callable_registry.h -- resolution results, held by pointer
+struct VisibleSet;
 
 // Helper functions for cloning vectors
 std::vector<std::unique_ptr<Node>> clone_node_vec(const std::vector<std::unique_ptr<Node>>& vec);
@@ -443,6 +444,9 @@ struct CallData {
     // nothing left to tell `Module.func` from an unqualified `func`, and a name exported by
     // several modules reads as ambiguous. Empty = the call was not module-qualified.
     ISymbol moduleQualifier;
+    // A checked `hasTrait<T>("NAME")`: what the code asking can name, since code generation, which
+    // answers it, no longer knows whose body it is in. The CompileContext owns it.
+    const VisibleSet* askedFrom = nullptr;
 
     CallData(std::unique_ptr<Node> c, std::vector<std::unique_ptr<Node>> a)
         : callee(std::move(c)), args(std::move(a)) {}

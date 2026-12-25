@@ -1672,6 +1672,13 @@ const VisibleSet& TypeChecker::visibleHere() const {
     return ctx.visibleModules(currentModuleName_);
 }
 
+const VisibleSet* TypeChecker::askingScope() {
+    if (transportedVisible_.empty() || !transportedVisible_.back()) return &ctx.visibleModules(currentModuleName_);
+    if (ctx.askingScopes.empty() || ctx.askingScopes.back() != transportedVisible_.back())
+        ctx.askingScopes.push_back(transportedVisible_.back());
+    return transportedVisible_.back().get();
+}
+
 VisibleModulesFn TypeChecker::visibleFn() {
     return [this]() -> const VisibleSet& { return visibleHere(); };
 }
@@ -10408,6 +10415,18 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
 
     auto type = lookup(lookupName, nullptr, expr.getLocation());
 
+    // The global scope a transported body keeps holds the UNIT's functions too, which the body's
+    // module does not see: such a name is undefined there.
+    const CallableInfo* hiddenFunction = nullptr;
+    if (type && checksImportedBody() && bindsFunction(lookupName, nullptr) &&
+        callables.overloadsIn(expr.identifier.name, visibleHere()).empty()) {
+        const auto& all = callables.getOverloads(expr.identifier.name);
+        if (!all.empty()) {
+            hiddenFunction = all.front();
+            type = nullptr;
+        }
+    }
+
     if (type && type->isFunctionPtr()) {
         // Variable in scope with function_ptr type — check if it's a function
         // declaration (needs FUNC_ADDR at runtime, not memory load)
@@ -10526,7 +10545,13 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
             recordFunctionRefDemand(funcInfo);  // address-take needs a body
         } else if (funcOverloads.empty() && !funcInfo) {
             // Not a variable and not a function — undefined
-            if (expr.identifier.fromUfcs) {
+            if (hiddenFunction) {
+                diag.error(Strng("Function '") + lookupName.c_str() + "' is not visible in module '" +
+                               currentModuleName_.c_str() + "'",
+                    expr.getLocation(),
+                    "a generic body sees its own module's imports and the exports of its type arguments' "
+                    "modules: define the function in the type's module");
+            } else if (expr.identifier.fromUfcs) {
                 // The user wrote `obj.name(...)`, which the UFCS rewrite turned
                 // into `name(obj, ...)`. Reporting that as an undefined VARIABLE
                 // names neither the source text nor the failure: there is no
@@ -12255,9 +12280,10 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
             // must be there already: asked for now.
             if (name == ISYM("hasTrait") && expr.call.args[0]->kind == NodeKind::STRING_LITERAL) {
                 TypeInfo::ConstPointer asked = expr.call.callee->identifier.explicitTypeArgs[0];
+                expr.call.askedFrom = askingScope();
                 if (asked && !asked->hasUnresolvedTypeParams()) {
                     try {
-                        callables.typeHasTrait(asked, expr.call.args[0]->stringLiteral.value);
+                        callables.typeHasTrait(asked, expr.call.args[0]->stringLiteral.value, *expr.call.askedFrom);
                     } catch (const std::runtime_error& e) {
                         diag.error(e.what(), expr.getLocation(), "");
                     }
@@ -16406,6 +16432,13 @@ void TypeChecker::substituteTypesInStatements(
         // branches, and a nested block there resolved its `#assert`s -- the dead branch's
         // included, so `#if (is_pointer<T>()) #assert(false, ...)` fired for every T. Only the
         // directive's own condition is substituted ahead: it may name `T::element_type`.
+        //
+        // It asks as the template's module, like the body it stands in: substitution runs before
+        // the body's check enters that module, with the instantiating site's still current.
+        std::optional<CheckedAsModule> asTemplateModule;
+        if (stmt->kind == NodeKind::COMPTIME_IF || stmt->kind == NodeKind::COMPTIME_SWITCH ||
+            stmt->kind == NodeKind::ASSERT_DIRECTIVE)
+            asTemplateModule.emplace(*this, module, &bindings, nullptr);
         if (stmt->kind == NodeKind::COMPTIME_IF && stmt->comptimeIf.condition)
             substituteTypesInNode(*stmt->comptimeIf.condition, bindings, module);
         else if (stmt->kind == NodeKind::COMPTIME_SWITCH && stmt->comptimeSwitch.expr)

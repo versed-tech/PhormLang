@@ -28,23 +28,31 @@ static bool servesType(TypeInfo::ConstPointer bound, TypeInfo::ConstPointer type
     return bound->hasUnresolvedTypeParams() && TypeRegistry::matchTypePattern(bound, type, bindings);
 }
 
-bool CallableRegistry::hasFunctionFor(const SignaturePattern& pattern, TypeInfo::ConstPointer type) const {
+const CallableInfo* CallableRegistry::functionFor(const SignaturePattern& pattern, TypeInfo::ConstPointer type,
+                                                  const VisibleSet* from) const {
     std::vector<TypeInfo::ConstPointer> bound;
-    const std::vector<CallableInfo*>& overloads = getOverloads(pattern.name);
-    return std::any_of(overloads.begin(), overloads.end(), [&](const CallableInfo* ci) {
-        return !ci->deleted && matchSignaturePattern(pattern, *ci, bound) && servesType(bound[0], type);
-    });
+    for (const CallableInfo* ci : getOverloads(pattern.name))
+        if (!ci->deleted && (!from || visibleFrom(ci, *from)) && matchSignaturePattern(pattern, *ci, bound) &&
+            servesType(bound[0], type))
+            return ci;
+    return nullptr;
 }
 
-bool CallableRegistry::meetsTraitRequirements(TypeInfo::ConstPointer type, ISymbol trait) const {
+bool CallableRegistry::meetsTraitRequirements(TypeInfo::ConstPointer type, ISymbol trait,
+                                              const VisibleSet& from) const {
     return std::any_of(traitRequirements_.begin(), traitRequirements_.end(), [&](const auto& declared) {
         return declared->trait == trait &&
             std::all_of(declared->functions.begin(), declared->functions.end(),
-                        [&](const SignaturePattern& f) { return hasFunctionFor(f, type); });
+                        [&](const SignaturePattern& f) { return functionFor(f, type, &from) != nullptr; });
     });
 }
 
-std::string CallableRegistry::missingForTrait(TypeInfo::ConstPointer type, ISymbol trait) const {
+static std::string describeModule(ISymbol module) {
+    return module.empty() ? std::string("the program") : std::string("module '") + module.c_str() + "'";
+}
+
+std::string CallableRegistry::missingForTrait(TypeInfo::ConstPointer type, ISymbol trait,
+                                              const VisibleSet& from) const {
     type = type->unwrap();
     // Of several declarations, the one nearest to being met.
     std::vector<const SignaturePattern*> fewest;
@@ -52,7 +60,7 @@ std::string CallableRegistry::missingForTrait(TypeInfo::ConstPointer type, ISymb
         if (declared->trait != trait) continue;
         std::vector<const SignaturePattern*> missing;
         for (const SignaturePattern& f : declared->functions)
-            if (!hasFunctionFor(f, type)) missing.push_back(&f);
+            if (!functionFor(f, type, &from)) missing.push_back(&f);
         if (missing.empty()) return {};
         if (fewest.empty() || missing.size() < fewest.size()) fewest = std::move(missing);
     }
@@ -62,5 +70,17 @@ std::string CallableRegistry::missingForTrait(TypeInfo::ConstPointer type, ISymb
         if (i > 0) out += " and no ";
         out += "`" + describeSignaturePattern(*fewest[i], type) + "`";
     }
+    // Those that are written, only out of the asking code's sight: by whom, and where they belong.
+    std::string definers;
+    for (const SignaturePattern* f : fewest)
+        if (const CallableInfo* hidden = functionFor(*f, type, nullptr)) {
+            const std::string definer = describeModule(hidden->module);
+            if (definers.find(definer) == std::string::npos) definers += (definers.empty() ? "" : " and ") + definer;
+        }
+    if (definers.empty()) return out;
+    out += ". Defined in " + definers + ", out of sight of " + describeModule(from.unit) + ": it must be in ";
+    if (type->module == sym::BUILTIN) out += "a module imported there";
+    else if (type->module.empty()) out += "the program, with the type";
+    else out += "the type's module ('" + std::string(type->module.c_str()) + "') and exported";
     return out;
 }

@@ -7,9 +7,10 @@
 // so more than once, by one module or several: any one declaration that is met is enough.
 //
 // The registered callables are looked at when the trait is asked for
-// (CallableRegistry::typeHasTrait). A yes is kept, since nothing unregisters a function; a no is
-// not, since the missing one may still come: from the rest of the file, or in a module that
-// imports both the type's and the function's.
+// (CallableRegistry::typeHasTrait), and only those the asking code could call count: a generic
+// body sees its own module's world and its type arguments' modules, so what the program that
+// specializes it defines elsewhere is no answer to its question. Nothing is kept: the next asker
+// may see other functions, and a missing one may still come from the rest of the file.
 #include <transphorm/ISymbol.h>
 #include <transphorm/signature_pattern.h>
 

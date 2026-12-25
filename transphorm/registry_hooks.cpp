@@ -79,7 +79,7 @@ void CallableRegistry::runHooksForUnit(ISymbol unit) {
     }
 }
 
-bool CallableRegistry::typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait) {
+bool CallableRegistry::typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait, const VisibleSet& from) {
     const uint64_t bit = types_.traitBit(trait);
     if (bit == 0)
         throw std::runtime_error(std::string("Unknown trait name '") + trait.c_str() +
@@ -88,12 +88,9 @@ bool CallableRegistry::typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait) 
     if (bit & types_.builtinTraitMask()) return false;
 
     ensureDerivedOps(type->unwrap());
-    if (types_.isTraitDerived(bit)) {
-        // No hook can give it, so none has to run.
-        if (!meetsTraitRequirements(type->unwrap(), trait)) return false;
-        types_.addDerivedTraits(type->unwrap(), bit);
-        return true;
-    }
+    // No hook can give it, so none has to run. The answer is not kept on the type: code that sees
+    // other functions gets another.
+    if (types_.isTraitDerived(bit)) return meetsTraitRequirements(type->unwrap(), trait, from);
     runOutstandingHooks();
     if ((type->flags | type->unwrap()->flags) & bit) return true;
     // Whether or not one matched: this file's functions are not all registered yet either.
