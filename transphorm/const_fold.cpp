@@ -38,14 +38,28 @@ int64_t evalIntLiteral(const Node& node, const TypeRegistry& types) {
     return static_cast<int64_t>(std::stoull(text, nullptr, 0));
 }
 
+// The value of a floating-point literal's text, `end` after its last character. Rounded to float
+// where `single`, and where it is written with an `f`, as in C: 0.1f is the float nearest 0.1 even
+// where a double is expected. A hex literal's `f` is a digit.
+static double fpLiteralValue(const char* text, bool single, const char** end) {
+    char* stop = nullptr;
+    double v = std::strtod(text, &stop);
+    const bool hex = text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    const bool suffixed = !hex && stop != text && (*stop == 'f' || *stop == 'F');
+    // From the text again, not from `v`: rounding twice can miss the nearest float.
+    if (single || suffixed) v = static_cast<double>(std::strtof(text, &stop));
+    *end = stop + (suffixed ? 1 : 0);
+    return v;
+}
+
 double evalFpLiteral(const Node& node) {
     const char* text = node.literal.value.c_str();
     const bool single = node.literal.type && node.literal.type->size == 4;
     // strtod / strtof, not std::stod: glibc flags an underflow to a subnormal with ERANGE,
     // which std::stod throws on, though the rounded result is the literal's value.
     errno = 0;
-    char* end = nullptr;
-    const double v = single ? static_cast<double>(std::strtof(text, &end)) : std::strtod(text, &end);
+    const char* end = nullptr;
+    const double v = fpLiteralValue(text, single, &end);
     const std::string at = " at line " + std::to_string(node.line) + ":" + std::to_string(node.column);
     if (end == text) throw std::runtime_error("malformed floating-point literal '" + std::string(text) + "'" + at);
     if (errno == ERANGE && std::isinf(v))
@@ -252,8 +266,8 @@ std::optional<double> foldConstFp(const Node& expr, const TypeRegistry& types, c
 }
 
 // The value of a constant FLOATING element of an array literal: a number literal, or one
-// negated. Nullopt for anything else.
-static std::optional<double> constFloatElement(const Node& e) {
+// negated, rounded to float where the elements are (`single`). Nullopt for anything else.
+static std::optional<double> constFloatElement(const Node& e, bool single) {
     const Node* lit = &e;
     bool neg = false;
     if (e.kind == NodeKind::UNARY && e.unary.lexeme == sym::OP_MINUS && !e.unary.postfix) {
@@ -262,9 +276,10 @@ static std::optional<double> constFloatElement(const Node& e) {
     }
     if (!lit || lit->kind != NodeKind::LITERAL) return std::nullopt;
     const char* s = lit->literal.value.c_str();
-    char* end = nullptr;
-    double v = std::strtod(s, &end);
-    if (end == s || *end != '\0') return std::nullopt;
+    const char* end = nullptr;
+    // An infinity is a literal too large for its type, which evalFpLiteral reports.
+    const double v = fpLiteralValue(s, single, &end);
+    if (end == s || *end != '\0' || std::isinf(v)) return std::nullopt;
     return neg ? -v : v;
 }
 
@@ -294,7 +309,7 @@ bool constBufferLiteralImage(const TypeRegistry& types, const Node& literal, std
         if (!elems[i]) return refuse("an element is missing");
         char* dst = out.data() + i * esz;
         if (isFloat) {
-            std::optional<double> v = constFloatElement(*elems[i]);
+            std::optional<double> v = constFloatElement(*elems[i], esz == 4);
             if (!v) return refuse("an element is not a floating-point constant");
             if (esz == 4) { float f = static_cast<float>(*v); std::memcpy(dst, &f, 4); }
             else std::memcpy(dst, &*v, 8);

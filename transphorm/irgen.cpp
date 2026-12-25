@@ -5891,10 +5891,20 @@ bool IRGen::tryStaticInit(const Node* init, TypeInfo::ConstPointer type, size_t 
         const auto& elements = init->bufferLiteral.elements;
         size_t bufferCount = type->elementCount();
 
+        // A literal's bytes are its own type's, so in a floating buffer that must be the element's.
+        auto requireElementType = [&](const Node& lit) {
+            if (!types_.isFloatingPoint(elemType)) return;
+            if (lit.literal.type && types_.isFloatingPoint(lit.literal.type) && lit.literal.type->size == elemSize) return;
+            throw std::runtime_error("global buffer of '" + std::string(elemType->name.c_str()) + "': the literal '" +
+                                     lit.literal.value.c_str() + "' at line " + std::to_string(lit.line) + ":" +
+                                     std::to_string(lit.column) + " was not given the element type");
+        };
+
         bool allStatic = true;
         for (size_t i = 0; i < elements.size() && i < bufferCount; ++i) {
             const Node& elem = *elements[i];
             if (elem.kind == NodeKind::LITERAL) {
+                requireElementType(elem);
                 int64_t value = evalPrimitiveLiteral(elem);
                 std::memcpy(ir_->globals.initialData.data() + globalOffset + i * elemSize,
                            &value, elemSize);
@@ -5902,6 +5912,7 @@ bool IRGen::tryStaticInit(const Node* init, TypeInfo::ConstPointer type, size_t 
                        elem.unary.lexeme == sym::OP_MINUS &&
                        elem.unary.operand &&
                        elem.unary.operand->kind == NodeKind::LITERAL) {
+                requireElementType(*elem.unary.operand);
                 int64_t raw = evalPrimitiveLiteral(*elem.unary.operand);
                 int64_t value = negatePrimitiveLiteralValue(*elem.unary.operand, raw);
                 std::memcpy(ir_->globals.initialData.data() + globalOffset + i * elemSize,

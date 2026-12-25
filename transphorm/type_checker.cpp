@@ -13919,7 +13919,10 @@ TypeInfo::ConstPointer TypeChecker::checkExprBufferLiteral(Node& expr, TypeInfo:
         elemType = checkExpr(*elems[0], nullptr);
         if (elemType) elemType = copiedType(elemType);
         for (size_t i = 1; i < elems.size(); ++i) {
-            auto t = checkExpr(*elems[i], nullptr);
+            // Expected to be of that type, as under a declared buffer: a literal takes it. Left at
+            // its own, the `0.1f` or the `1` of `[0.25, 0.1f, 1]` was a float and an int in a
+            // buffer of doubles, and a global's bytes were stored as those.
+            auto t = checkExpr(*elems[i], elemType);
             // A first element that did not type-check gives no type to compare with:
             // the rest are still checked for their own diagnostics, and the literal is
             // reported below.
