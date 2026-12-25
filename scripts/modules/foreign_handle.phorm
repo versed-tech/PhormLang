@@ -23,3 +23,18 @@ export operator<K> == (ForeignHandle<K> a, ForeignHandle<K> b) -> bool {
 export operator<K> != (ForeignHandle<K> a, ForeignHandle<K> b) -> bool {
     return a.v != b.v;
 }
+
+// Room for a T that foreign code writes, when T holds pointers the program does read through.
+// Passed as a `T*` beside an argument that can hold one (Excel's array of argument pointers),
+// the call is assumed to leave the T pointing into itself, and returning the T warns. This is
+// the same bytes with no pointer in them: `value` reads the T once the call is back.
+//
+// ONLY WHEN THE POINTERS ARE INTO THE LIBRARY'S OWN MEMORY: a call that keeps an argument in
+// what it writes takes the T itself, so the borrow checker still ties the two.
+export struct<T> ForeignOut { u64<(sizeof<T>() + 7) / 8> words; };
+
+export function<T> value(const ForeignOut<T>* out) -> T {
+    T result = noinit;
+    memcpy(&result, out, sizeof<T>());
+    return result;
+}
