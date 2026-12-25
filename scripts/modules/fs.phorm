@@ -770,7 +770,8 @@ export function mkdir(const string path) -> FsResult<bool> {
         if (pr.tag == FsResult<bool>::error) { return pr; }
     }
     int rc = _CreateDirectory(data(path), null);
-    if (rc == 0) {
+    // There already after all is made: "a/b/" is its own parent "a/b" and a slash, and another process may be first.
+    if (rc == 0 && !is_dir(path)) {
         string m; m << "failed to create directory: " << path;
         return FsResult<bool>::error(m);
     }
