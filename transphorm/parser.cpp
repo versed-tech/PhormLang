@@ -2013,7 +2013,8 @@ std::unique_ptr<Node> Parser::parsePrimary() {
         if (current.type == Token::Type::IDENTIFIER) {
             ISymbol nm = current.lexeme;
             advance();
-            auto id = Node::makeIdentifier(nm);
+            auto id = tryParseGenericFnCall(dotTok, nm);   // `.name<T>`
+            if (!id) id = Node::makeIdentifier(nm);
             // Inside a MODULE, `.name` is that module's own `name`, so stamp the
             // module and let the ordinary qualified-resolution path handle it --
             // the TypeChecker has no notion of "the unit being compiled" to
@@ -2172,6 +2173,7 @@ std::unique_ptr<Node> Parser::parsePrimaryIdentifier() {
         MACRO_LOG("qualdbg: primary ident='%s' nextIsDot=%d hasQualifier=%d",
                   identName.c_str(), current.lexeme == sym::DOT ? 1 : 0,
                   ModuleLoader::hasQualifier(identName) ? 1 : 0);
+        if (auto generic = tryParseQualifiedGenericFn(tok, identName)) return parsePostfix(std::move(generic));
         if (current.lexeme == sym::DOT && ModuleLoader::hasQualifier(identName)) {
             const ParserCheckpoint saved = checkpoint();
             advance(); // consume '.'
@@ -2392,6 +2394,29 @@ std::unique_ptr<Node> Parser::parseVariantOfType(TypeInfo::ConstPointer type, co
     expr->enumVariantExpr.emptyConstruct = vt.emptyConstruct;
     setLoc(expr, tok);
     return expr;
+}
+
+std::unique_ptr<Node> Parser::tryParseQualifiedGenericFn(const Token& tok, ISymbol qualifier) {
+    if (current.lexeme != sym::DOT) return nullptr;
+    auto alias = importAliases_.find(qualifier);
+    const ISymbol module = alias != importAliases_.end() ? alias->second : qualifier;
+    if (!ModuleLoader::hasQualifier(module)) return nullptr;
+    const ParserCheckpoint saved = checkpoint();
+    advance();   // consume '.'
+    if (current.type == Token::Type::IDENTIFIER) {
+        const ISymbol name = current.lexeme;
+        const auto generics = lexer.callables().genericsIn(name, visibleHere());
+        advance();
+        if (std::any_of(generics.begin(), generics.end(),
+                        [&](const CallableInfo* g) { return g->module == module; })) {
+            if (auto generic = tryParseGenericFnCall(tok, name)) {
+                generic->identifier.module = module;
+                return generic;
+            }
+        }
+    }
+    rewind(saved);
+    return nullptr;
 }
 
 std::unique_ptr<Node> Parser::tryParseGenericFnCall(const Token& tok, ISymbol identName) {
@@ -4355,6 +4380,7 @@ std::unique_ptr<Node> Parser::parseImportDecl() {
     }
 
     if (!expectPunct(";")) return makeErrorAt(importTok);
+    if (!alias.empty()) importAliases_[alias] = moduleName;
 
     auto node = Node::makeImportDecl(moduleName, alias);
     setLoc(node, importTok);

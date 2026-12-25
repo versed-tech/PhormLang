@@ -113,6 +113,7 @@ public:
     std::filesystem::path sourcePath_;  // Path of source file being parsed
     ISymbol moduleName_;  // Module name when compiling via phorm -c (empty for scripts)
     std::unordered_set<ISymbol> genericFuncNames_;  // Names declared as function<T>
+    std::unordered_map<ISymbol, ISymbol> importAliases_;  // `import M as A;`: A to M
     uint32_t operatorDirectiveCounter_ = 0;  // Per-#operator-directive index in this module (identity for dedup)
     uint32_t literalDirectiveCounter_ = 0;   // Per-#literal-directive index — same conflict-as-error identity model
 
@@ -473,6 +474,9 @@ public:
     // `(` or `{`. The latter returns false when `expr` holds an error to return as it is.
     std::unique_ptr<Node> parsePrimaryIdentifier();
     std::unique_ptr<Node> tryParseGenericFnCall(const Token& tok, ISymbol identName);
+    // `mod.name<T>` after `mod` (a module or an import's alias), for a generic function of that
+    // module: `name<T>` carrying the module. Null with nothing consumed when it is not one.
+    std::unique_ptr<Node> tryParseQualifiedGenericFn(const Token& tok, ISymbol qualifier);
     bool parseParametricTypeExpr(const Token& tok, ISymbol identName,
                                  std::unique_ptr<Node>& expr);
     // After `Type::` for a type already resolved: its variant, or a scoped-alias cast.

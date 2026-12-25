@@ -475,6 +475,11 @@ export function<T> max_element(const T arr) -> T::element_type {
     return best;
 }
 
+// The smaller and the larger of two, by `<` alone and the first when neither is less, as C++'s
+// std::min and std::max are. For a NaN that gives the other number: math's fmin and fmax.
+export function<T> min(const T a, const T b) -> T { return b < a ? b : a; }
+export function<T> max(const T a, const T b) -> T { return a < b ? b : a; }
+
 // `v` limited to [lo, hi] (lo <= hi), by `<` alone as C++'s std::clamp is.
 export function<T> clamp(const T v, const T lo, const T hi) -> T {
     if (v < lo) { return lo; }

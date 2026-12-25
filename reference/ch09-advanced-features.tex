@@ -2906,6 +2906,13 @@ produces a compile-time error listing which modules define it. This includes a m
 own function colliding with an import's: inside the module, write \texttt{.name(...)} for
 its own.
 
+The arguments are considered first: functions of one name in two modules are ambiguous only
+where they fit a call equally well. Generic functions follow the same rule: two modules'
+\texttt{function<T> scaled(const T x)} are ambiguous in \texttt{scaled(2)}, while a
+\texttt{T*} parameter is chosen over a \texttt{const T} one for an \texttt{int*}, whichever
+module each is in. A qualifier also applies to a call with explicit type arguments,
+\texttt{m1.convert<double>(x)}.
+
 Only what a module \emph{exports} is visible to an importer. A function, generic function
 or operator declared without \texttt{export} (and not a constructor or destructor of an
 exported type, which go out with the type) cannot be named by an importer, bare or

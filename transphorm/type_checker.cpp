@@ -10354,7 +10354,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
 
     // Handle explicit type args: name<Type1, Type2> as value expression
     if (!expr.identifier.explicitTypeArgs.empty()) {
-        auto match = specializeGenericExplicit(expr.identifier.name, expr.identifier.explicitTypeArgs);
+        auto match = specializeGenericExplicit(expr.identifier.name, expr.identifier.explicitTypeArgs,
+                                               scopeOfName(expr.identifier, ISymbol()));
         if (match) {
             auto funcPtrType = callables.types().registerFunctionPointer(match.info->signature);
             expr.identifier.inferredType = funcPtrType;
@@ -12306,7 +12307,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
 
     // Handle explicit type args in call: name<Type>(args)
     if (!expr.call.callee->identifier.explicitTypeArgs.empty()) {
-        return checkExprCallExplicitTypeArgs(expr, name, argTypes);
+        return checkExprCallExplicitTypeArgs(expr, name, callQualifier, argTypes);
     }
 
     // --- Resolve unresolved function-name arguments ---
@@ -12822,11 +12823,12 @@ void TypeChecker::adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::Co
 
 // checkExprCallIdentifier phase: a call written with explicit type arguments, name<Type>(args).
 TypeInfo::ConstPointer TypeChecker::checkExprCallExplicitTypeArgs(
-    Node& expr, ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes) {
+    Node& expr, ISymbol name, ISymbol callQualifier, const std::vector<TypeInfo::ConstPointer>& argTypes) {
     const auto& explicitArgs = expr.call.callee->identifier.explicitTypeArgs;
-    auto match = explicitArgsChooseByArguments(name, explicitArgs)
-        ? trySpecializeGeneric(name, argTypes, nullptr, visibleHere(), std::nullopt, explicitArgs)
-        : specializeGenericExplicit(name, explicitArgs);
+    const VisibleSet scope = scopeOfName(expr.call.callee->identifier, callQualifier);
+    auto match = explicitArgsChooseByArguments(name, explicitArgs, scope)
+        ? trySpecializeGeneric(name, argTypes, nullptr, scope, std::nullopt, explicitArgs)
+        : specializeGenericExplicit(name, explicitArgs, scope);
     if (match) {
         // A SPECIALIZATION, NOT THE TEMPLATE. If the mangle cannot separate
         // the two, `callables.get` hands back the GENERIC and every check
@@ -12901,6 +12903,20 @@ void TypeChecker::logOverloadCandidates(ISymbol name, const std::vector<TypeInfo
 static bool admittedByQualifier(const CallableInfo* info, ISymbol callQualifier, bool callLocalOnly) {
     return (callQualifier.empty() || belongsToModule(info, callQualifier))
         && (!callLocalOnly || info->module.empty());
+}
+
+// `scope` narrowed to the one module `mod.name` names, or to the script's own for `.name`.
+static VisibleSet qualifiedScope(const VisibleSet& scope, ISymbol qualifier, bool localOnly) {
+    VisibleSet narrowed{scope.unit, {}, scope.openPrivates};
+    const ISymbol module = localOnly ? ISymbol() : qualifier;
+    if (scope.count(module)) narrowed.modules.insert(module);
+    return narrowed;
+}
+
+VisibleSet TypeChecker::scopeOfName(const IdentifierData& id, ISymbol callQualifier) const {
+    const ISymbol qualifier = callQualifier.empty() ? id.module : callQualifier;
+    if (qualifier.empty() && !id.localScoped) return visibleHere();
+    return qualifiedScope(visibleHere(), qualifier, id.localScoped);
 }
 
 void TypeChecker::collectOverloadCandidates(
@@ -12993,28 +13009,37 @@ void TypeChecker::addGenericCandidate(ISymbol name, const std::vector<TypeInfo::
                                       ISymbol callQualifier, bool callLocalOnly,
                                       std::vector<OverloadCandidate>& candidates) {
     // The generic that fits, NOT YET SPECIALIZED: specializing checks its body, and it may lose
-    // to a concrete overload. An existing specialization is reused as is.
-    ChosenGeneric chosen = chooseGeneric(name, argTypes, nullptr, scope, operatorSide, {});
-    chosen.valueBindings = valueParamBindings_;
+    // to a concrete overload. An existing specialization is reused as is. A qualified call chooses
+    // among the module it names only: chosen among all and then held to the qualifier, another
+    // module's generic would hide the named one's.
+    std::optional<VisibleSet> named;
+    if (!callQualifier.empty() || callLocalOnly)
+        named = qualifiedScope(scope, callQualifier, callLocalOnly);
+    ChosenGeneric chosen = chooseGeneric(name, argTypes, nullptr, named ? *named : scope, operatorSide, {});
     if (!chosen.generic) return;
-    CallableInfo* minted = mintedSpecialization(chosen);
-    CallableInfo* info = minted ? minted : chosen.generic;
-    for (const auto& c : candidates) {
-        if (c.info == info) return;
-    }
-    if (!admittedByQualifier(info, callQualifier, callLocalOnly)) return;
-    TypeInfo::Signature sig = minted ? minted->signature
-                                     : specializedSignature(chosen.generic, chosen.bindings);
-    // Scored like every other candidate. A flat 0 would let a specialization that needs the
-    // same auto-ref as a concrete overload beat it.
-    const int genericCost = callables.types().compatibility(argTypes, sig);
-    if (genericCost < 0)
-        throw std::runtime_error(std::string("overload resolution: '") + name.c_str() +
-                                 "' specializes to a signature its own arguments are not compatible with");
-    PMOD_LOG("  candidate[generic]: '" << name.c_str() << "' cost=" << genericCost << " module='"
-             << (info->module.empty() ? "(none)" : info->module.c_str()) << "'");
-    candidates.push_back({info, genericCost, info->module, true, std::move(sig),
-                          minted ? ChosenGeneric{} : std::move(chosen)});
+    std::vector<ChosenGeneric> ties = std::move(chosen.ties);
+    auto add = [&](ChosenGeneric one) {
+        CallableInfo* minted = mintedSpecialization(one);
+        CallableInfo* info = minted ? minted : one.generic;
+        for (const auto& c : candidates) {
+            if (c.info == info) return;
+        }
+        valueParamBindings_ = one.valueBindings;   // specializedSignature reads them
+        TypeInfo::Signature sig = minted ? minted->signature
+                                         : specializedSignature(one.generic, one.bindings);
+        // Scored like every other candidate. A flat 0 would let a specialization that needs the
+        // same auto-ref as a concrete overload beat it.
+        const int genericCost = callables.types().compatibility(argTypes, sig);
+        if (genericCost < 0)
+            throw std::runtime_error(std::string("overload resolution: '") + name.c_str() +
+                                     "' specializes to a signature its own arguments are not compatible with");
+        PMOD_LOG("  candidate[generic]: '" << name.c_str() << "' cost=" << genericCost << " module='"
+                 << (info->module.empty() ? "(none)" : info->module.c_str()) << "'");
+        candidates.push_back({info, genericCost, info->module, true, std::move(sig),
+                              minted ? ChosenGeneric{} : std::move(one)});
+    };
+    add(std::move(chosen));
+    for (auto& tie : ties) add(std::move(tie));
 }
 
 // The specialization `chosen` names if one was already made, else null.
@@ -17100,7 +17125,24 @@ TypeChecker::OverloadMatch TypeChecker::trySpecializeGeneric(
     const std::vector<TypeInfo::ConstPointer>& leadingTypeArgs) {
     const ChosenGeneric chosen = chooseGeneric(name, argTypes, expectedReturnType, scope, operatorSide, leadingTypeArgs);
     if (!chosen.generic) return {};
+    // A call that gives leading type arguments has no candidate list to show a tie in.
+    if (!leadingTypeArgs.empty() && !chosen.ties.empty()) {
+        std::vector<CallableInfo*> tied{chosen.generic};
+        for (const auto& tie : chosen.ties) tied.push_back(tie.generic);
+        reportAmbiguousGeneric(name, tied);
+        return {};
+    }
     return finalizeSpecialization(chosen.generic, chosen.concreteTypes, chosen.bindings);
+}
+
+void TypeChecker::reportAmbiguousGeneric(ISymbol name, const std::vector<CallableInfo*>& generics) {
+    std::string msg = "Ambiguous generic function '" + std::string(name.c_str()) + "' defined in modules: ";
+    for (size_t i = 0; i < generics.size(); i++) {
+        if (i > 0) msg += ", ";
+        msg += generics[i]->module.empty() ? "(local)" : generics[i]->module.c_str();
+    }
+    msg += ". Use qualified name to disambiguate.";
+    diag.error(Strng(msg.c_str()), {}, "");
 }
 
 TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
@@ -17117,14 +17159,10 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
     // matches better than the by-value `T` overload: the scorer prefers
     // exact-rvalue-ref matches over the T&& -> T decay that by-value also
     // accepts.
-    CallableInfo* generic = nullptr;
-    ISymbol genericModule;
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
-    // NTTP: valueParamBindings_ is rebuilt per candidate, so capture the
-    // winning candidate's value bindings alongside `bindings` (without
-    // this, finalizeSpecialization would see the LAST candidate's values
+    // NTTP: valueParamBindings_ is rebuilt per candidate, so each choice keeps its own
+    // (without this, finalizeSpecialization would see the LAST candidate's values
     // for multi-overload generics).
-    std::unordered_map<size_t, int64_t> bestValueBindings;
+    ChosenGeneric best;
     int bestScore = INT_MAX;
     int bestSpecificity = -1;   // tie-break: more-specialized template wins (import-order-independent)
 
@@ -17243,10 +17281,14 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
         // substitute to the same concrete signature -> identical score), the
         // more-specialized template wins, so resolution is independent of
         // findAllGenerics iteration (registration/import) order. Specificity is
-        // measured on the ORIGINAL generic signature (T* vs Array<T>*).
+        // measured on the ORIGINAL generic signature (T* vs Array<T>*). As specialized
+        // too: one module's first stands, and another module's is a tie the caller
+        // reports, since only the import order would tell them apart.
         int spec = genericSpecificity(candidate->signature, argTypes);
         if (score > bestScore) continue;
-        if (score == bestScore && spec <= bestSpecificity) continue;
+        if (score == bestScore && spec < bestSpecificity) continue;
+        const bool tie = score == bestScore && spec == bestSpecificity;
+        if (tie && candidate->module == best.generic->module) continue;
 
         // Add user-name entries alongside synthetic entries (for tryEvalComptimeCondition)
         for (size_t pi = 0; pi < typeParamNames.size(); pi++) {
@@ -17256,14 +17298,22 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
                 candidateBindings[typeParamNames[pi]] = it->second;
         }
 
-        generic = candidate;
-        genericModule = candidate->module;
-        bindings = std::move(candidateBindings);
-        bestValueBindings = valueParamBindings_;
+        // Its type arguments, in declaration order: every one is inferred by here.
+        ChosenGeneric fits;
+        fits.generic = candidate;
+        for (auto paramName : typeParamNames) fits.concreteTypes.push_back(candidateBindings.at(paramName));
+        fits.bindings = std::move(candidateBindings);
+        fits.valueBindings = valueParamBindings_;
+        if (tie) {
+            best.ties.push_back(std::move(fits));
+            continue;
+        }
+        best = std::move(fits);
         bestScore = score;
         bestSpecificity = spec;
     }
 
+    const CallableInfo* generic = best.generic;
     if (!generic) return {};
     if (kLifecycleDebug) {
         std::string params;
@@ -17277,22 +17327,8 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
                      params.c_str(), args.c_str(), bestScore, bestSpecificity);
     }
 
-    // Get AST template
-    auto* astTemplate = generic->genericAst;
-    if (!astTemplate) return {};
-
-    // Build concrete type vector (ordered by typeParams declaration order)
-    ChosenGeneric chosen;
-    for (auto paramName : astTemplate->functionDecl.typeParams) {
-        auto it = bindings.find(paramName);
-        if (it == bindings.end()) return {};  // Could not infer all type params
-        chosen.concreteTypes.push_back(it->second);
-    }
-
-    valueParamBindings_ = std::move(bestValueBindings);
-    chosen.generic = generic;
-    chosen.bindings = std::move(bindings);
-    return chosen;
+    valueParamBindings_ = best.valueBindings;
+    return best;
 }
 
 const Node* TypeChecker::specializedAstFor(CallableInfo* served) {
@@ -17377,10 +17413,11 @@ const Node* TypeChecker::specializedAstFor(CallableInfo* served) {
 //     Generics from DIFFERENT modules stay ambiguous:
 //     specializeGenericExplicit asks for the qualified name.
 bool TypeChecker::explicitArgsChooseByArguments(ISymbol name,
-                                                const std::vector<TypeInfo::ConstPointer>& explicitTypes) {
+                                                const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+                                                const VisibleSet& scope) {
     for (auto arg : explicitTypes)
         if (arg && arg->isValueConst()) return false;
-    auto generics = callables.genericsIn(name, visibleHere());
+    auto generics = callables.genericsIn(name, scope);
     std::erase_if(generics, [](auto* ci) { return ci->kind != CallableInfo::ImplKind::GENERIC; });
     if (generics.empty()) return false;
     bool partial = true;
@@ -17396,20 +17433,14 @@ bool TypeChecker::explicitArgsChooseByArguments(ISymbol name,
 }
 
 TypeChecker::OverloadMatch TypeChecker::specializeGenericExplicit(
-    ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes) {
+    ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes, const VisibleSet& scope) {
 
-    auto allGenerics = callables.genericsIn(name, visibleHere());
+    auto allGenerics = callables.genericsIn(name, scope);
     // Filter to only GENERIC kind
     std::erase_if(allGenerics, [](auto* ci) { return ci->kind != CallableInfo::ImplKind::GENERIC; });
     if (allGenerics.empty()) return {};
     if (allGenerics.size() > 1) {
-        std::string msg = "Ambiguous generic function '" + std::string(name.c_str()) + "' defined in modules: ";
-        for (size_t i = 0; i < allGenerics.size(); i++) {
-            if (i > 0) msg += ", ";
-            msg += allGenerics[i]->module.empty() ? "(local)" : allGenerics[i]->module.c_str();
-        }
-        msg += ". Use qualified name to disambiguate.";
-        diag.error(Strng(msg.c_str()), {}, "");
+        reportAmbiguousGeneric(name, allGenerics);
         return {};
     }
     CallableInfo* generic = allGenerics[0];

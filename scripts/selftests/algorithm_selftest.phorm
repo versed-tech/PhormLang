@@ -1,4 +1,4 @@
-// Self-test: algorithm module — reverse / sort / is_sorted / min_element /
+// Self-test: algorithm module — min / max, reverse / sort / is_sorted / min_element /
 // max_element / binary_search / index_of / unique, and the rearranging ones on POD
 // arguments (a fixed buffer, a span).
 import algorithm;
@@ -135,6 +135,16 @@ function main() -> int {
 
     fails += eq_i("min_element", min_element(a), 1);
     fails += eq_i("max_element", max_element(a), 9);
+
+    fails += eq_i("min", min(4, -2), -2);
+    fails += eq_i("max", max(4, -2), 4);
+    const size_t count = 7;
+    fails += eq_z("min of a size and a literal", min(count, 5), 5);
+    fails += ok("min and max of doubles", min(1.5, 2.5) == 1.5 && max(1.5, 2.5) == 2.5);
+    const string b = "b", c = "c";
+    fails += ok("min and max of strings", min(c, b) == "b" && max(b, c) == "c");
+    // Equal by `<`: the first is returned, as C++'s std::min and std::max do.
+    fails += ok("min and max of equals", 1.0 / min(0.0, -0.0) > 0.0 && 1.0 / max(-0.0, 0.0) < 0.0);
 
     fails += eq_i("clamp below", clamp(-3, 0, 10), 0);
     fails += eq_i("clamp above", clamp(12, 0, 10), 10);
