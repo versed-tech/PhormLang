@@ -1185,8 +1185,8 @@ public:
     // Fold a reference to a `const` integral global to its compile-time
     // value (folds a runtime-init const's initializer, else reads the
     // statically-baked value from initialData, sign/zero-extended by the
-    // type). nullopt unless the identifier `id` reads a compile-time-known const int
-    // global of this unit (unitGlobalBoundBy).
+    // type). Another module's is the value its segment holds (GlobalInfo::constValue).
+    // nullopt unless the identifier `id` reads a compile-time-known const int global.
     std::optional<int64_t> foldConstGlobalInt(const Node& id);
     // The same for a `const` float or double global (its value as a double), and the
     // floating-point fold of an expression with such globals as its leaves (foldConstFp).

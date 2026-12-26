@@ -53,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <unordered_map>
 #include <variant>
@@ -5743,6 +5744,11 @@ const GlobalVariable* IRGen::unitGlobalBoundBy(const Node& id) {
 // Fold a `const` integral global reference to its compile-time value.
 std::optional<int64_t> IRGen::foldConstGlobalInt(const Node& id) {
     const GlobalVariable* gv = unitGlobalBoundBy(id);
+    if (!gv) {
+        // Another module's: named here, or by a body of that module expanded inline here.
+        const GlobalInfo* g = globalBoundBy(id);
+        if (g && g->hasConstValue && types_.isIntegral(g->type)) return g->constValue;
+    }
     if (!gv || !gv->isConst || !gv->type || !types_.isIntegral(gv->type))
         return std::nullopt;
     if (gv->initNode) {
@@ -5779,7 +5785,14 @@ std::optional<double> IRGen::tryFoldConstantFp(const Node& expr) {
 
 std::optional<double> IRGen::foldConstGlobalFp(const Node& id) {
     const GlobalVariable* gv = unitGlobalBoundBy(id);
-    if (!gv || !gv->isConst || !gv->type || !types_.isFloatingPoint(gv->type)) return std::nullopt;
+    if (!gv) {
+        // Another module's, as in foldConstGlobalInt; constValue holds the bits at the type's width.
+        const GlobalInfo* g = globalBoundBy(id);
+        if (!g || !g->hasConstValue || !types_.isFloatingPoint(g->type)) return std::nullopt;
+        if (g->type->size == 4) return static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(g->constValue)));
+        return std::bit_cast<double>(g->constValue);
+    }
+    if (!gv->isConst || !gv->type || !types_.isFloatingPoint(gv->type)) return std::nullopt;
     if (gv->initNode) return tryFoldConstantFp(*gv->initNode);
     if ((gv->size != 4 && gv->size != 8) || gv->offset + gv->size > ir_->globals.initialData.size()) return std::nullopt;
     if (gv->size == 4) {

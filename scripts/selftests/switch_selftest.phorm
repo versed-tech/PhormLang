@@ -12,9 +12,10 @@
 // multi-value case, with default, tag-based), and the fallthrough-accumulator
 // register-allocation regression.
 import string;
+import switch_labels_mod;
 import testkit;
 
-enum Color     { Red, Green, Blue };
+enum Color    { Red, Green, Blue };
 enum Direction { North, South, East, West };
 enum Status    { Ok, Error, Pending };
 enum Op        { Add(int), Sub(int), Mul(int) };
@@ -35,6 +36,14 @@ function get_value(int x) -> int {
         case 1: return 100;
         case 2: return 200;
         default: return 999;
+    }
+}
+#noinline function by_imported_label(int x) -> int {
+    switch (x) {
+        case LABEL_BELOW: return 10;
+        case LABEL_HIGH: return 20;
+        case LABEL_BELOW + 5: return 30;
+        default: return 0;
     }
 }
 function compute() -> int { return 3; }
@@ -405,6 +414,17 @@ function main() -> int {
         Holder h;
         h.v = Value::number(17);
         fails += eq_i("switch on a field through a const pointer", describe_held(&h), 17);
+    }
+
+    // --- another module's constants as case labels ---
+    {
+        fails += eq_i("an imported label, negative", by_imported_label(-3), 10);
+        fails += eq_i("an imported label, u8 above 127", by_imported_label(200), 20);
+        fails += eq_i("an expression of an imported label", by_imported_label(2), 30);
+        fails += eq_i("no imported label", by_imported_label(1), 0);
+        fails += ok("an imported function's own labels", string_view(label_name(1)) == "one");
+        fails += ok("an imported function's private label", string_view(label_name(7)) == "private");
+        fails += ok("an imported function's default", string_view(label_name(2)) == "other");
     }
 
     return fails;
