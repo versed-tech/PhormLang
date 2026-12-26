@@ -180,7 +180,9 @@ struct InstrDesc {
     // assembler when probing. Different from `mnemonic` above (which is
     // the IR op name like "ADD_RR"). nullptr for ops prephorm doesn't
     // probe (pseudo-ops, super-instructions); should equal nullptr iff
-    // `fasm_kind == UNSUPPORTED`.
+    // `fasm_kind == UNSUPPORTED`. One written `{vex} <mn>` is an op
+    // whose EVEX form is all FASM writes (kVexSpelling); `#asm` source
+    // names it `<mn>` (asmMnemonic).
     //
     // `fasm_kind`: which inference path prephorm runs for this Op.
     enum class FasmKind : uint8_t {
@@ -962,6 +964,14 @@ inline const InstrDesc& desc(Op op) {
     if (rt < g_runtimeInstrCount) return g_runtimeInstrs[rt];
     descOutOfRange(op);
 }
+
+// The assemblers' spelling for the VEX encoding of an instruction they write in EVEX by default
+// (GNU as, LLVM). FASM has no such spelling: prephorm's fasm_assemble gives it one.
+inline constexpr char kVexSpelling[] = "{vex} ";
+
+// The mnemonic `#asm` source names the row by: its fasm_mnemonic less kVexSpelling (the encoder
+// picks VEX or EVEX from the registers and the width). nullptr where the row has none.
+const char* asmMnemonic(const InstrDesc& row);
 
 // Whether `imm` sets only bits `op` defines (InstrDesc::imm_defined_bits): what the encoder and the
 // interpreter both require of an instruction.

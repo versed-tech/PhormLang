@@ -145,15 +145,30 @@ void vecLanes2(CPUState& cpu, const Instruction& instr, F f) {
     for (int i = 0; i < n; ++i) r.setLane<T>(i, f(a.lane<T>(i), b.lane<T>(i)));
     cpu.vec[hwIndex(instr.rd)] = r;
 }
-// rd = f(rd, rs1, rs2): the read-modify-write forms (the FMA3 213 / 231 encodings).
+// rd = f(rd, rs1, b): the read-modify-write forms, `b` the third operand's lanes (a register's,
+// or read from memory).
 template <typename T, typename F>
-void vecLanesRmw(CPUState& cpu, const Instruction& instr, F f) {
-    const VectorReg d = cpu.vec[hwIndex(instr.rd)];
-    const VectorReg a = cpu.vec[hwIndex(instr.rs1)], b = cpu.vec[hwIndex(instr.rs2)];
+void vecLanesRmwWith(CPUState& cpu, const Instruction& instr, const VectorReg& b, F f) {
+    const VectorReg d = cpu.vec[hwIndex(instr.rd)], a = cpu.vec[hwIndex(instr.rs1)];
     VectorReg r{};
     const int n = static_cast<int>(encodedVecBytes(instr) / sizeof(T));
     for (int i = 0; i < n; ++i) r.setLane<T>(i, f(d.lane<T>(i), a.lane<T>(i), b.lane<T>(i)));
     cpu.vec[hwIndex(instr.rd)] = r;
+}
+// rd = f(rd, rs1, rs2): the register forms (the FMA3 213 / 231 encodings).
+template <typename T, typename F>
+void vecLanesRmw(CPUState& cpu, const Instruction& instr, F f) {
+    const VectorReg b = cpu.vec[hwIndex(instr.rs2)];   // a copy: rd may be rs2
+    vecLanesRmwWith<T>(cpu, instr, b, f);
+}
+
+// One dword of VPDPBUSD: `acc` plus the four products of `u`'s bytes, unsigned, by `s`'s,
+// signed, wrapping (each product fits 16 bits signed, and their sum an int).
+static uint32_t dotBytesU8I8(uint32_t acc, uint32_t u, uint32_t s) {
+    int32_t sum = 0;
+    for (int k = 0; k < 32; k += 8)
+        sum += static_cast<int32_t>(static_cast<uint8_t>(u >> k)) * static_cast<int8_t>(static_cast<uint8_t>(s >> k));
+    return acc + static_cast<uint32_t>(sum);
 }
 
 // The AVX compare predicate (VCMPSD / VCMPSS imm8, Intel SDM table 3-1). Bit 4 only
@@ -3105,6 +3120,15 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::VFMADD213PD_RR: vecLanesRmw<double>(ctx.cpu, instr, [](double d, double a, double b) { return std::fma(d, a, b); }); break;
     case Op::VFMADD231PS_RR: vecLanesRmw<float>(ctx.cpu, instr, [](float d, float a, float b) { return std::fmaf(a, b, d); }); break;
     case Op::VFMADD231PD_RR: vecLanesRmw<double>(ctx.cpu, instr, [](double d, double a, double b) { return std::fma(a, b, d); }); break;
+
+    // The byte dot product, added to rd's dwords.
+    case Op::VPDPBUSD_RR: vecLanesRmw<uint32_t>(ctx.cpu, instr, dotBytesU8I8); break;
+    case Op::VPDPBUSD_RM_MEM: {
+        VectorReg m{};
+        loadPacked(&m, effectiveAddr(ctx.cpu, instr), encodedVecBytes(instr));
+        vecLanesRmwWith<uint32_t>(ctx.cpu, instr, m, dotBytesU8I8);
+        break;
+    }
 
     // Packed FMSUB and the packed pseudos (rd = rs2 * rs3 +/- rs1 per lane), over the
     // instruction's width, the bytes above it zero.

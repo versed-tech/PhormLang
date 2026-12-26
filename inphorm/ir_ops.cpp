@@ -99,6 +99,8 @@ bool isReadModifyWrite(Op op) {
         // The two-table permutes: rd is the first table (T2) or the index (I2), and the result.
         case Op::VPERMT2PD_RR: case Op::VPERMT2PS_RR:
         case Op::VPERMI2PD_RR: case Op::VPERMI2PS_RR:
+        // The byte dot product: rd is the accumulator.
+        case Op::VPDPBUSD_RR: case Op::VPDPBUSD_RM_MEM:
         // Scalar FMA + scalar FMSUB :
         // same RMW contract as the packed FMA -- rd is the destination
         // AND one of the FMA/FMSUB sources depending on the digit

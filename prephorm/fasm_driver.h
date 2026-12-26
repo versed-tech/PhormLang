@@ -75,7 +75,8 @@ int64_t fasm_compile(const char* source, std::string& error);
 const void* fasm_buffer();
 
 // Assemble one `snippet` as a 64-bit flat binary into `bytes`; false with the FASM error,
-// naming the snippet, in `error`.
+// naming the snippet, in `error`. `{vex} <instruction>` (kVexSpelling) gives the VEX encoding of
+// an instruction FASM writes only in EVEX: FASM's bytes, re-encoded by vex_of_evex.
 bool fasm_assemble(const std::string& snippet, std::vector<uint8_t>& bytes, std::string& error);
 
 // `b` as hex, each byte followed by a space ("66 0F 70 ").

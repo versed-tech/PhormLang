@@ -3,6 +3,7 @@
 #include <inphorm/ir_ops.h>   // MAX_OPS
 #include <inphorm/x64_regs.h>
 
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -1571,6 +1572,10 @@ const InstrDesc kInstrTable[] = {
     // Word lanes: VPBROADCASTD_RR's row and VPMULLD_RR's.
     ROW_X1_FASM(VPBROADCASTW_RR, false, true, "vpbroadcastw", AVX_BROADCAST_RR),
     ROW_X3_FASM(VPMULLW_RR, false, true, "vpmullw", AVX_3OP_RR),
+    // The byte dot product: VFMADD231PS's rows. FASM writes only its EVEX form, so the VEX one
+    // is asked for by name (kVexSpelling).
+    ROW_X3_FASM_EVEX(VPDPBUSD_RR, true, false, "{vex} vpdpbusd", "vpdpbusd", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM_EVEX(VPDPBUSD_RM_MEM, true, false, "{vex} vpdpbusd", "vpdpbusd", AVX_PACKED_3OP_RM_MEM),
 
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc
@@ -1793,6 +1798,12 @@ uint8_t latencyOf(Op op) {
 bool immWithinDefinedBits(Op op, int64_t imm) {
     const uint8_t bits = desc(op).imm_defined_bits;
     return bits == 0 || (static_cast<uint64_t>(imm) >> bits) == 0;
+}
+
+const char* asmMnemonic(const InstrDesc& row) {
+    const char* m = row.fasm_mnemonic;
+    constexpr size_t n = sizeof(kVexSpelling) - 1;
+    return m && std::strncmp(m, kVexSpelling, n) == 0 ? m + n : m;
 }
 
 // desc()'s fast path, inline in the header, tests against MAX_BUILTIN_OPS.

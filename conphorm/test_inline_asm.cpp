@@ -11,6 +11,7 @@
 //   [asm][ops] : broader op coverage
 // ============================================================================
 
+#include <platphorm/cpu_features.h>    // hostCpu: whether VPDPBUSD can run
 #include <platphorm/flag_registry.h>   // Flag: kJit read
 #include <platphorm/runtime_flags.h>   // kJit: the divide-error test is interpreter-only
 
@@ -3375,6 +3376,65 @@ TEST_CASE("#asm: VPBROADCASTW fills the words, VPMULLW multiplies them, wrapping
         }
     )";
     REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
+}
+
+// VPDPBUSD at `bytes` of vector, on registers `v`0..2 and from memory at a displacement: each
+// dword gains four u8 * i8 products, against the same sums in Phorm. The accumulators start at
+// i32's largest value, so a positive sum passes it (VPDPBUSDS would clamp there), and the bytes
+// reach 255 and -128, so a signed / unsigned mix-up in either operand shows.
+static Strng dotBytesProgram(const std::string& v, int bytes) {
+    const std::string n = std::to_string(bytes);
+    const std::string src = R"(
+        function main() -> int {
+            u8<)" + n + R"(> a;
+            i8<)" + n + R"(> b;
+            u32<)" + n + R"(> acc;
+            for 0..)" + n + R"( : i {
+                a[i] = u8((i * 37 + 255) % 256);
+                b[i] = i8((i * 91) % 256 - 128);
+                acc[i] = 2147483647;
+            }
+            #asm in(rcx, &a[0]), in(rdx, &b[0]), in(r8, &acc[0]), clobber(r9, )" + v + "0, " + v + "1, " + v + R"(2) {
+                VMOVDQU )" + v + R"(0, [r8];
+                VMOVDQU )" + v + R"(1, [rcx];
+                VMOVDQU )" + v + R"(2, [rdx];
+                VPDPBUSD )" + v + "0, " + v + "1, " + v + R"(2;
+                VMOVDQU [r8], )" + v + R"(0;
+                LEA r9, [rdx - 40];
+                VPDPBUSD )" + v + "0, " + v + R"(1, [r9 + 40];
+                VMOVDQU [r8 + )" + n + "], " + v + R"(0;
+                VZEROUPPER;
+            }
+            int bad = 0;
+            for 0..)" + n + R"( / 4 : lane {
+                i64 sum = 0;
+                for 0..4 : k { sum += i64(a[4 * lane + k]) * i64(b[4 * lane + k]); }
+                const i64 once = i64(2147483647) + sum;
+                if (i64(acc[lane]) != once) { bad += 1; }
+                if (i64(acc[lane + )" + n + R"( / 4]) != once + sum) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    return Strng(src.c_str(), src.size());
+}
+
+TEST_CASE("#asm: VPDPBUSD adds four u8 * i8 products to each dword", "[asm][vec][vnni]") {
+    if (kJit && !hostCpu().has(CpuFeature::AvxVnni)) {   // the interpreter needs no CPU support
+        WARN("this CPU has no AVX-VNNI: the VEX forms are not run");
+        return;
+    }
+    REQUIRE(Runtime().run(dotBytesProgram("xmm", 16), g_testOptLevel) == 0);
+    REQUIRE(Runtime().run(dotBytesProgram("ymm", 32), g_testOptLevel) == 0);
+}
+
+TEST_CASE("#asm: VPDPBUSD at 512 bits", "[asm][vec][vnni][evex]") {
+    if (!runsAtLevel(4)) return;
+    if (kJit && !hostCpu().has(CpuFeature::Avx512vnni)) {
+        WARN("this CPU has no AVX512-VNNI: the EVEX form is not run");
+        return;
+    }
+    REQUIRE(Runtime().run(dotBytesProgram("zmm", 64), g_testOptLevel) == 0);
 }
 
 // The masked stores write exactly the lanes whose mask lane has its sign bit set and leave

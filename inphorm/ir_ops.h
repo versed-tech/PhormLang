@@ -1544,6 +1544,10 @@ enum class Op {
     // The word forms of VPBROADCASTB / VPBROADCASTD_RR and of VPMULLD_RR.
     VPBROADCASTW_RR,   // vpbroadcastw yd, xs1    ; word 0 of xs1 into every word
     VPMULLW_RR,        // vpmullw yd, ys1, ys2    ; the low 16 bits of each word's product
+    // Four u8 * i8 products a dword, added to rd's dword, wrapping. RMW, as VFMADD231PS. In no
+    // psABI level: VEX (128 / 256 bits) needs AVX-VNNI, EVEX needs AVX512-VNNI.
+    VPDPBUSD_RR,       // vpdpbusd yd, ys1, ys2   ; rs1's bytes unsigned, rs2's signed
+    VPDPBUSD_RM_MEM,   // vpdpbusd yd, ys1, [mem] ; the signed bytes from memory
 
     // =========================================================================
     // Sentinel

@@ -5,8 +5,8 @@
 // ============================================================================
 //
 // The levels are the x86-64 psABI's (v1..v4), each a
-// fixed feature list read whole: AVX2 alone does not imply FMA or BMI. The AVX-512
-// extensions above v4 are EXTRAS, read one by one. A level counts only when the OS
+// fixed feature list read whole: AVX2 alone does not imply FMA or BMI. The extensions
+// in no level (AVX-VNNI, the later AVX-512 ones) are EXTRAS, read one by one. A level counts only when the OS
 // also saves its register state (XCR0), read with XGETBV(0) after OSXSAVE is
 // checked; XGETBV(1) is never used (it faults before Skylake).
 //
@@ -44,8 +44,9 @@ enum class CpuFeature : uint8_t {
     Avx, Avx2, Bmi1, Bmi2, F16c, Fma, Lzcnt, Movbe, Osxsave, OsYmmState,
     // v4
     Avx512f, Avx512bw, Avx512cd, Avx512dq, Avx512vl, OsZmmState,
-    // extras: AVX-512 extensions above v4, each read on its own
+    // extras: extensions in no level, each read on its own
     Avx512vbmi, Avx512vbmi2, Avx512vnni, Avx512bitalg, Avx512vpopcntdq, Avx512ifma,
+    AvxVnni,    // VPDPBUSD in VEX: Alder Lake and later, Zen 5 and later
     Count
 };
 constexpr int kCpuFeatureCount = static_cast<int>(CpuFeature::Count);
@@ -62,7 +63,7 @@ struct CpuInfo {
     uint32_t    stepping = 0;
     uint64_t    present  = 0;    // bit f: CpuFeature f is present (an OS-state row: the OS saves it)
     int         level    = 0;    // the highest psABI level whose whole list is present, 0..4
-    uint64_t    extras   = 0;    // the extras present, as `present` bits; only at level 4
+    uint64_t    extras   = 0;    // the extras present that `level` allows, as `present` bits
     uint64_t    xcr0     = 0;
 
     bool has(CpuFeature f) const { return (present >> static_cast<int>(f)) & 1u; }
@@ -72,6 +73,11 @@ struct CpuInfo {
 const char* cpuFeatureName(CpuFeature f);
 // The level whose list holds `f` (1..4), or 0 for an extra.
 int cpuFeatureLevel(CpuFeature f);
+// The extras code for level `level` may use, as CpuInfo::present bits: each is encoded in the
+// registers and prefixes of some level (the AVX-512 ones of v4, AVX-VNNI of v3).
+uint64_t cpuExtrasAtLevel(int level);
+// The names of a set of extras (CpuInfo::present bits), space-separated; "none" for an empty one.
+std::string cpuExtrasNames(uint64_t extras);
 
 // This CPU's words. The one function that executes CPUID / XGETBV.
 CpuidWords readCpuid();

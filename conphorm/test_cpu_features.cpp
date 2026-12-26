@@ -39,6 +39,20 @@ TEST_CASE("CPU features: an Alder Lake decodes to v3 with no extras", "[cpu_feat
     CHECK(c.extras == 0);
 }
 
+TEST_CASE("CPU features: AVX-VNNI is an extra from v3, the AVX-512 ones from v4", "[cpu_features]") {
+    const uint64_t avxVnni = 1ull << static_cast<int>(CpuFeature::AvxVnni);
+    const uint64_t avx512Vnni = 1ull << static_cast<int>(CpuFeature::Avx512vnni);
+    CpuidWords w = cpuTestV3Words("GenuineIntel", cpuTestLeaf1Eax(0, 0x9, 0x6, 0xA, 3));
+    w.l71Eax |= cpuTestBit(4);
+    w.l7Ecx |= cpuTestBit(11);                           // AVX512_VNNI, without AVX-512
+    CHECK(decodeCpu(w).extras == avxVnni);
+    w.xcr0 = 0x3;                                        // the OS saves no YMM state: below v3
+    CHECK(decodeCpu(w).extras == 0);
+    CHECK((cpuExtrasAtLevel(3) & (avxVnni | avx512Vnni)) == avxVnni);
+    CHECK((cpuExtrasAtLevel(4) & (avxVnni | avx512Vnni)) == (avxVnni | avx512Vnni));
+    CHECK(cpuExtrasAtLevel(2) == 0);
+}
+
 TEST_CASE("CPU features: a level counts only when the OS saves its registers", "[cpu_features]") {
     const uint32_t eax = cpuTestLeaf1Eax(0, 0x9, 0x6, 0xA, 3);
     SECTION("AVX present, the OS saving no YMM state") {

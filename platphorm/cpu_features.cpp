@@ -11,7 +11,7 @@
 #endif
 
 // Which CpuidWords field a feature's bits are in.
-enum class CpuidWord : uint8_t { L1Ecx, L1Edx, L7Ebx, L7Ecx, E1Ecx, E1Edx, Xcr0 };
+enum class CpuidWord : uint8_t { L1Ecx, L1Edx, L7Ebx, L7Ecx, L71Eax, E1Ecx, E1Edx, Xcr0 };
 
 struct CpuFeatureRow {
     CpuFeature  feature;
@@ -19,9 +19,10 @@ struct CpuFeatureRow {
     CpuidWord   word;
     uint64_t    mask;    // every bit set in the word means present
     int         level;   // 1..4, or 0 for an extra
+    int         extraFrom = 0;   // an extra's lowest level (cpuExtrasAtLevel); 0 for a level's own
 };
 
-// The psABI's lists (x86-64 psABI 1.0, section 3.1.1) and the AVX-512 extras, with the
+// The psABI's lists (x86-64 psABI 1.0, section 3.1.1) and the extras, with the
 // bits from the Intel SDM vol. 2A's CPUID table and the AMD APM vol. 3 (CPUID Fn8000_0001).
 // The OS-state rows read XCR0: bits 1 and 2 (SSE and YMM state) for v3, 5..7 (opmask,
 // ZMM_Hi256, Hi16_ZMM) for v4.
@@ -57,12 +58,13 @@ constexpr CpuFeatureRow kCpuFeatureTable[] = {
     {CpuFeature::Avx512dq,        "AVX512DQ",        CpuidWord::L7Ebx, 1ull << 17, 4},
     {CpuFeature::Avx512vl,        "AVX512VL",        CpuidWord::L7Ebx, 1ull << 31, 4},
     {CpuFeature::OsZmmState,      "OS_ZMM_STATE",    CpuidWord::Xcr0,  0xE0,       4},
-    {CpuFeature::Avx512vbmi,      "AVX512VBMI",      CpuidWord::L7Ecx, 1ull << 1,  0},
-    {CpuFeature::Avx512vbmi2,     "AVX512VBMI2",     CpuidWord::L7Ecx, 1ull << 6,  0},
-    {CpuFeature::Avx512vnni,      "AVX512VNNI",      CpuidWord::L7Ecx, 1ull << 11, 0},
-    {CpuFeature::Avx512bitalg,    "AVX512BITALG",    CpuidWord::L7Ecx, 1ull << 12, 0},
-    {CpuFeature::Avx512vpopcntdq, "AVX512VPOPCNTDQ", CpuidWord::L7Ecx, 1ull << 14, 0},
-    {CpuFeature::Avx512ifma,      "AVX512IFMA",      CpuidWord::L7Ebx, 1ull << 21, 0},
+    {CpuFeature::Avx512vbmi,      "AVX512VBMI",      CpuidWord::L7Ecx, 1ull << 1,  0, 4},
+    {CpuFeature::Avx512vbmi2,     "AVX512VBMI2",     CpuidWord::L7Ecx, 1ull << 6,  0, 4},
+    {CpuFeature::Avx512vnni,      "AVX512VNNI",      CpuidWord::L7Ecx, 1ull << 11, 0, 4},
+    {CpuFeature::Avx512bitalg,    "AVX512BITALG",    CpuidWord::L7Ecx, 1ull << 12, 0, 4},
+    {CpuFeature::Avx512vpopcntdq, "AVX512VPOPCNTDQ", CpuidWord::L7Ecx, 1ull << 14, 0, 4},
+    {CpuFeature::Avx512ifma,      "AVX512IFMA",      CpuidWord::L7Ebx, 1ull << 21, 0, 4},
+    {CpuFeature::AvxVnni,         "AVXVNNI",         CpuidWord::L71Eax, 1ull << 4, 0, 3},
 };
 static_assert(sizeof(kCpuFeatureTable) / sizeof(kCpuFeatureTable[0]) == kCpuFeatureCount,
               "one kCpuFeatureTable row per CpuFeature");
@@ -84,12 +86,20 @@ const CpuFeatureRow& cpuFeatureRow(CpuFeature f) {
 const char* cpuFeatureName(CpuFeature f) { return cpuFeatureRow(f).name; }
 int cpuFeatureLevel(CpuFeature f) { return cpuFeatureRow(f).level; }
 
+uint64_t cpuExtrasAtLevel(int level) {
+    uint64_t bits = 0;
+    for (const CpuFeatureRow& row : kCpuFeatureTable)
+        if (row.level == 0 && row.extraFrom <= level) bits |= 1ull << static_cast<int>(row.feature);
+    return bits;
+}
+
 uint64_t cpuidWordValue(const CpuidWords& w, CpuidWord word) {
     switch (word) {
     case CpuidWord::L1Ecx: return w.l1Ecx;
     case CpuidWord::L1Edx: return w.l1Edx;
     case CpuidWord::L7Ebx: return w.l7Ebx;
     case CpuidWord::L7Ecx: return w.l7Ecx;
+    case CpuidWord::L71Eax: return w.l71Eax;
     case CpuidWord::E1Ecx: return w.e1Ecx;
     case CpuidWord::E1Edx: return w.e1Edx;
     case CpuidWord::Xcr0:  return w.xcr0;
@@ -170,9 +180,7 @@ CpuInfo decodeCpu(const CpuidWords& w) {
         if ((cpuidWordValue(w, row.word) & row.mask) == row.mask)
             c.present |= 1ull << static_cast<int>(row.feature);
     for (int lvl = 1; lvl <= kMaxX86Level && cpuMissingForLevel(c, lvl).empty(); ++lvl) c.level = lvl;
-    if (c.level >= 4)
-        for (const CpuFeatureRow& row : kCpuFeatureTable)
-            if (row.level == 0 && c.has(row.feature)) c.extras |= 1ull << static_cast<int>(row.feature);
+    c.extras = c.present & cpuExtrasAtLevel(c.level);
     return c;
 }
 
@@ -193,6 +201,16 @@ std::string cpuMissingForLevel(const CpuInfo& cpu, int level) {
     return missing;
 }
 
+std::string cpuExtrasNames(uint64_t extras) {
+    std::string names;
+    for (const CpuFeatureRow& row : kCpuFeatureTable) {
+        if (row.level != 0 || !((extras >> static_cast<int>(row.feature)) & 1u)) continue;
+        if (!names.empty()) names += ' ';
+        names += row.name;
+    }
+    return names.empty() ? "none" : names;
+}
+
 std::string describeCpu(const CpuInfo& cpu) {
     char line[160];
     std::string out;
@@ -205,13 +223,7 @@ std::string describeCpu(const CpuInfo& cpu) {
         const std::string missing = cpuMissingForLevel(cpu, lvl);
         out += "v" + std::to_string(lvl) + ": " + (missing.empty() ? "yes" : "no, missing " + missing) + "\n";
     }
-    std::string extras;
-    for (const CpuFeatureRow& row : kCpuFeatureTable)
-        if (row.level == 0 && ((cpu.extras >> static_cast<int>(row.feature)) & 1u)) {
-            if (!extras.empty()) extras += ' ';
-            extras += row.name;
-        }
-    out += "extras: " + (extras.empty() ? std::string("none") : extras) + "\n";
+    out += "extras: " + cpuExtrasNames(cpu.extras) + "\n";
     std::snprintf(line, sizeof(line), "xcr0: 0x%llX\n", static_cast<unsigned long long>(cpu.xcr0));
     out += line;
     return out;

@@ -417,6 +417,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VFNMADD213SS_RM_MEM: case Op::VFNMADD213SD_RM_MEM:
         case Op::VFNMADD231SS_RM_MEM: case Op::VFNMADD231SD_RM_MEM:
         case Op::VFNMADD213PD_RM_MEM: case Op::VFNMADD213PS_RM_MEM:
+        case Op::VPDPBUSD_RM_MEM:
         // VEX 3-op scalar SSE with memory source. Same slot shape as
         // the legacy 2-op ADDSD_RM_MEM.. family (rd XMM def, rs1 XMM
         // src, rs2/rs3 GPR base+index) but NOT RMW -- `xd = xs1 <op>
@@ -989,6 +990,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VFMSUB231PS_RR: case Op::VFMSUB231PD_RR:
         case Op::VFNMADD231PS_RR: case Op::VFNMADD231PD_RR:
         case Op::VFNMADD213PS_RR: case Op::VFNMADD213PD_RR:
+        case Op::VPDPBUSD_RR:   // the byte dot product, rd its accumulator
         // The two-table permutes: the same RMW topology (rd the first table, or the index).
         case Op::VPERMT2PD_RR: case Op::VPERMT2PS_RR:
         case Op::VPERMI2PD_RR: case Op::VPERMI2PS_RR: {

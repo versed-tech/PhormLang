@@ -1,8 +1,14 @@
 #include <prephorm/fasm_driver.h>
 
+#include <inphorm/instr_table.h>   // kVexSpelling
+
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -196,7 +202,55 @@ const void* fasm_buffer() {
     return (const void*)(uintptr_t)state->output_data;
 }
 
+// The three-byte-VEX encoding of the unmasked 128- or 256-bit full-vector instruction `b` holds
+// in EVEX, its registers all below 16; "" when it was re-encoded in place, else why it was not.
+// The prefixes carry the same fields (Intel SDM vol. 2A, 2.3.5 and 2.7.1) and the opcode, ModR/M
+// and SIB are shared. A displacement differs: EVEX counts its disp8 in vectors, VEX in bytes, so
+// it is written again in the shorter form that holds it.
+static std::string vex_of_evex(std::vector<uint8_t>& b) {
+    if (b.size() < 6 || b[0] != 0x62) return "not an EVEX encoding";
+    const uint8_t p0 = b[1], p1 = b[2], p2 = b[3], modrm = b[5];
+    const uint8_t map = p0 & 0x07, length = (p2 >> 5) & 0x03;
+    if (map != 2 && map != 3) return "an opcode map other than 0F38 and 0F3A";
+    if ((p2 & 0x97) != 0) return "a mask, zeroing, broadcast or rounding";
+    if (length > 1) return "a 512-bit form";
+    const uint8_t mod = modrm >> 6, rm = modrm & 7;
+    // R', V' and, for a register r/m, X are the registers' fifth bits, stored inverted.
+    if (!(p0 & 0x10) || !(p2 & 0x08) || (mod == 3 && !(p0 & 0x40))) return "a register above 15";
+
+    std::vector<uint8_t> out = {0xC4, static_cast<uint8_t>((p0 & 0xE0) | map),
+                                static_cast<uint8_t>((p1 & 0xF8) | (length << 2) | (p1 & 0x03)), b[4], modrm};
+    size_t at = 6;
+    if (mod != 3 && rm == 4) out.push_back(b.at(at++));   // SIB
+    if (mod == 1 || mod == 2) {
+        int32_t disp = 0;
+        if (mod == 1) {
+            disp = static_cast<int8_t>(b.at(at)) * (16 << length);
+            at += 1;
+        } else {
+            if (b.size() < at + 4) return "a displacement cut short";
+            std::memcpy(&disp, b.data() + at, 4);
+            at += 4;
+        }
+        const bool disp8 = disp >= INT8_MIN && disp <= INT8_MAX;
+        out[4] = static_cast<uint8_t>((modrm & 0x3F) | (disp8 ? 0x40 : 0x80));
+        const uint8_t* d = reinterpret_cast<const uint8_t*>(&disp);
+        out.insert(out.end(), d, d + (disp8 ? 1 : 4));
+    }
+    out.insert(out.end(), b.begin() + static_cast<std::ptrdiff_t>(at), b.end());   // the rest: disp32 of a bare address, imm8
+    b = std::move(out);
+    return "";
+}
+
 bool fasm_assemble(const std::string& snippet, std::vector<uint8_t>& bytes, std::string& error) {
+    constexpr size_t kSpellingLen = sizeof(kVexSpelling) - 1;
+    if (snippet.compare(0, kSpellingLen, kVexSpelling) == 0) {
+        if (!fasm_assemble(snippet.substr(kSpellingLen), bytes, error)) return false;
+        const std::string why = vex_of_evex(bytes);
+        if (why.empty()) return true;
+        error = "`" + snippet + "` has no VEX encoding: " + why;
+        return false;
+    }
     const std::string src = "format binary\nuse64\n" + snippet + "\n";
     std::string why;
     int64_t sz = fasm_compile(src.c_str(), why);

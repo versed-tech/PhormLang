@@ -15041,7 +15041,7 @@ int resolveAsmMnemonic(ISymbol mnemonic, const std::vector<AsmOperand>& ops) {
         if (!row.fasm_mnemonic) continue;
         // The self-emitter's own rows, bar the few #asm can spell.
         if (isEmitTimeOnly(static_cast<Op>(i)) && !isAsmSurfaced(static_cast<Op>(i))) continue;
-        if (std::strcmp(row.fasm_mnemonic, rowMatchMnemonic) != 0) continue;
+        if (std::strcmp(asmMnemonic(row), rowMatchMnemonic) != 0) continue;
         if (firstMnemonicMatch < 0) firstMnemonicMatch = (int)i;
         // Disambiguate load-form (RM, memory-base in rs1 / rs2) from
         // store-form (MR, memory-base in rd) using the row's MemBasePos tag.
@@ -15466,7 +15466,7 @@ int TypeChecker::resolveAsmRowOrReport(const Node& stmt, const AsmInstr& instr) 
                 for (size_t i = 0; i < kInstrTableSize; ++i) {
                     const InstrDesc& row = kInstrTable[i];
                     if (!row.fasm_mnemonic) continue;
-                    if (asmNameIs(instr.opMnemonic.c_str(), row.fasm_mnemonic)) {
+                    if (asmNameIs(instr.opMnemonic.c_str(), asmMnemonic(row))) {
                         rowIdx = (int)i;
                         break;
                     }

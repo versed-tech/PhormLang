@@ -62,6 +62,16 @@ TEST_CASE("Target ISA: v4 forced", "[target_isa]") {
     }
 }
 
+TEST_CASE("Target ISA: a target keeps the host's extras its level allows", "[target_isa]") {
+    const uint64_t avxVnni = 1ull << static_cast<int>(CpuFeature::AvxVnni);
+    CpuidWords w = cpuTestV4Words("AuthenticAMD", cpuTestLeaf1Eax(0xB, 0x4, 0xF, 0x4, 0));
+    w.l7Ecx |= cpuTestBit(11);                           // AVX512_VNNI
+    w.l71Eax |= cpuTestBit(4);                           // AVX-VNNI
+    const CpuInfo host = decodeCpu(w);
+    CHECK(resolveTargetIsa("v4", "auto", host).extras == host.extras);
+    CHECK(resolveTargetIsa("v3", "auto", host).extras == avxVnni);
+}
+
 TEST_CASE("Target ISA: the auto width by core", "[target_isa]") {
     CHECK(autoVectorBits(targetIsaTestZen5Host()) == 512);
     CHECK(autoVectorBits(targetIsaTestV3Host()) == 256);

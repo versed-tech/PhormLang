@@ -53,9 +53,9 @@ TargetIsa resolveTargetIsa(const std::string& isa, const std::string& vectorWidt
     else throw std::runtime_error("vector-width=" + vectorWidth + ": the widths are 256, 512 and auto");
     if (t.vectorBits == 512 && t.level < 4)
         throw std::runtime_error("vector-width=512 needs isa=v4 (v3 has no 512-bit vectors)");
-    // The extras key the pmod name and the defines, so a forced v4 and a detected one with
-    // the same extras build the same thing (D4). A host without v4 has none to give.
-    if (t.level >= 4 && host.level >= 4) t.extras = host.extras;
+    // The host's, less those above the target's level: a forced level and a detected one
+    // build the same thing.
+    t.extras = host.extras & cpuExtrasAtLevel(t.level);
     return t;
 }
 

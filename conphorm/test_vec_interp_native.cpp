@@ -7,6 +7,9 @@
 // refuses must be refused by the interpreter too. It needs AVX-512 (the stub moves whole zmms): on
 // a CPU without it the case passes with a warning; run it under Intel SDE there:
 //   sde -spr -- conphorm.exe "[vec_interp_native]"
+// SDE 10.13.1 disagrees with real CPUs on one op: a VEX VPDPBUSD at 128 bits after a 512-bit load
+// of its destination keeps bits 128..255 there. A Zen 5 running those bytes clears them, as the
+// interpreter does, so under SDE its two forms (_RR and _RM_MEM) are reported and nothing is wrong.
 
 #include <inphorm/enc_table.h>
 #include <inphorm/encode_dispatch.h>

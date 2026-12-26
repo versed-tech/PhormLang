@@ -20,11 +20,11 @@ struct CpuInfo;
 struct TargetIsa {
     int      level      = 3;     // the psABI level: 3 or 4
     int      vectorBits = 256;   // the widest vector the vectorizers build: 256 or 512 (512 only at v4)
-    uint64_t extras     = 0;     // the AVX-512 extras the code may use, as CpuInfo::present bits (v4 only)
+    uint64_t extras     = 0;     // the extras the code may use, as CpuInfo::present bits (cpuExtrasAtLevel)
 };
 
 // The flags' strings resolved against `host`: the level, the width (`auto` from
-// autoVectorBits at v4, 256 at v3) and the extras (the host's, when it has the level).
+// autoVectorBits at v4, 256 at v3) and the extras (the host's that the target's level allows).
 // Throws on a value neither flag accepts and on 512 below v4.
 TargetIsa resolveTargetIsa(const std::string& isa, const std::string& vectorWidth, const CpuInfo& host);
 
