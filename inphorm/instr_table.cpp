@@ -1576,6 +1576,15 @@ const InstrDesc kInstrTable[] = {
     // is asked for by name (kVexSpelling).
     ROW_X3_FASM_EVEX(VPDPBUSD_RR, true, false, "{vex} vpdpbusd", "vpdpbusd", AVX_3OP_RR),
     ROW_X3_FASM_RM_MEM_EVEX(VPDPBUSD_RM_MEM, true, false, "{vex} vpdpbusd", "vpdpbusd", AVX_PACKED_3OP_RM_MEM),
+    // The neighbours' dot products: VPMULLD_RR's row, and VMULPS_RM_MEM's.
+    ROW_X3_FASM(VPMADDUBSW_RR, false, true, "vpmaddubsw", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM(VPMADDUBSW_RM_MEM, false, false, "vpmaddubsw", AVX_PACKED_3OP_RM_MEM),
+    ROW_X3_FASM(VPMADDWD_RR, false, true, "vpmaddwd", AVX_3OP_RR),
+    ROW_X3_FASM_RM_MEM(VPMADDWD_RM_MEM, false, false, "vpmaddwd", AVX_PACKED_3OP_RM_MEM),
+    // Half floats widened: VCVTPS2PD_RR's row and VPMOVZXWD_RM's.
+    ROW_X1_FASM(VCVTPH2PS_RR, false, true, "vcvtph2ps", AVX_WIDEN_RR),
+    ROW_FASM_LD(VCVTPH2PS_RM, false, false, "vcvtph2ps", AVX_MEM_LOAD),
+    ROW_FENCE(PAUSE, "pause"),
 
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc

@@ -475,6 +475,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VSUBPS_RM_MEM: case Op::VMULPS_RM_MEM:
         case Op::VPAND_RM_MEM: case Op::VPXOR_RM_MEM: case Op::VPADDQ_RM_MEM: case Op::VPSUBQ_RM_MEM:
         case Op::VPCMPGTQ_RM_MEM:
+        case Op::VPMADDUBSW_RM_MEM: case Op::VPMADDWD_RM_MEM:
         case Op::VMOVHPD_RM_MEM: case Op::VPERMD_RM_MEM:
         case Op::VMASKMOVPD_RM: case Op::VMASKMOVPS_RM:
         case Op::VPMASKMOVD_RM: case Op::VPMASKMOVQ_RM: {
@@ -548,7 +549,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VPMOVZXBD_RM: case Op::VPMOVSXBD_RM: case Op::VPMOVZXDQ_RM: case Op::VPMOVSXDQ_RM:
         case Op::VPMOVZXBQ_RM: case Op::VPMOVSXBQ_RM:
         case Op::VPMOVZXWD_RM: case Op::VPMOVSXWD_RM: case Op::VPMOVZXWQ_RM: case Op::VPMOVSXWQ_RM:
-        case Op::VPMOVZXBD_X_RM: case Op::VPMOVSXBD_X_RM:
+        case Op::VPMOVZXBD_X_RM: case Op::VPMOVSXBD_X_RM: case Op::VCVTPH2PS_RM:
         case Op::VCVTDQ2PD_RM: {
             OperandShape s;
             s.rd = def(X); s.rs1 = use(G); s.rs2 = use(G); s.rs3 = use(G);
@@ -655,7 +656,7 @@ static OperandShape computeOperandShape(Op op) {
         // Fences : no operands at all. The effect is on memory ordering, which
         // the register model cannot represent -- has_side_effects in the
         // InstrDesc row is what keeps them alive through DCE.
-        case Op::MFENCE: case Op::LFENCE: case Op::SFENCE: {
+        case Op::MFENCE: case Op::LFENCE: case Op::SFENCE: case Op::PAUSE: {
             OperandShape s; return s;
         }
 
@@ -710,6 +711,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VPSUBB_RR: case Op::VPSUBW_RR:
         case Op::VPSUBD_RR: case Op::VPSUBQ_RR:
         case Op::VPMULLW_RR: case Op::VPMULLD_RR:
+        case Op::VPMADDUBSW_RR: case Op::VPMADDWD_RR:
         case Op::VPSHUFB_RR:
         case Op::VPAND_RR:  case Op::VPANDN_RR:
         case Op::VPOR_RR:   case Op::VPXOR_RR:
@@ -778,7 +780,7 @@ static OperandShape computeOperandShape(Op op) {
         // Asymmetric-width packed float/double conversions. Both XMM at the
         // IR level ; the mnemonic + operand-slot Cls carries the width for
         // the encoder.
-        case Op::VCVTPS2PD_RR: {   // its 32-byte def's width in size, which a .pmod must keep
+        case Op::VCVTPS2PD_RR: case Op::VCVTPH2PS_RR: {   // its 32-byte def's width in size, which a .pmod must keep
             auto s = rdRs1(X, X, true);
             s.size = true;
             return s;

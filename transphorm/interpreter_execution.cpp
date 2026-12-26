@@ -137,13 +137,18 @@ void vecLanes1(CPUState& cpu, const Instruction& instr, F f) {
     for (int i = 0; i < n; ++i) r.setLane<T>(i, f(a.lane<T>(i)));
     cpu.vec[hwIndex(instr.rd)] = r;
 }
+// rd = f(rs1, b), `b` the second operand's lanes (a register's, or read from memory).
 template <typename T, typename F>
-void vecLanes2(CPUState& cpu, const Instruction& instr, F f) {
-    const VectorReg a = cpu.vec[hwIndex(instr.rs1)], b = cpu.vec[hwIndex(instr.rs2)];
+void vecLanes2With(CPUState& cpu, const Instruction& instr, const VectorReg& b, F f) {
+    const VectorReg a = cpu.vec[hwIndex(instr.rs1)];
     VectorReg r{};
     const int n = static_cast<int>(encodedVecBytes(instr) / sizeof(T));
     for (int i = 0; i < n; ++i) r.setLane<T>(i, f(a.lane<T>(i), b.lane<T>(i)));
     cpu.vec[hwIndex(instr.rd)] = r;
+}
+template <typename T, typename F>
+void vecLanes2(CPUState& cpu, const Instruction& instr, F f) {
+    vecLanes2With<T>(cpu, instr, cpu.vec[hwIndex(instr.rs2)], f);
 }
 // rd = f(rd, rs1, b): the read-modify-write forms, `b` the third operand's lanes (a register's,
 // or read from memory).
@@ -169,6 +174,35 @@ static uint32_t dotBytesU8I8(uint32_t acc, uint32_t u, uint32_t s) {
     for (int k = 0; k < 32; k += 8)
         sum += static_cast<int32_t>(static_cast<uint8_t>(u >> k)) * static_cast<int8_t>(static_cast<uint8_t>(s >> k));
     return acc + static_cast<uint32_t>(sum);
+}
+
+// One word of VPMADDUBSW: `u`'s two bytes, unsigned, by `s`'s, signed, their sum saturated.
+static uint16_t dotPairU8I8(uint16_t u, uint16_t s) {
+    const int32_t sum = static_cast<int32_t>(u & 0xFF) * static_cast<int8_t>(s & 0xFF) +
+                        static_cast<int32_t>(u >> 8) * static_cast<int8_t>(s >> 8);
+    return static_cast<uint16_t>(sum > INT16_MAX ? INT16_MAX : sum < INT16_MIN ? INT16_MIN : sum);
+}
+
+// One dword of VPMADDWD: the two products of signed words, summed. Only four words of -32768 pass
+// an int, and wrap.
+static uint32_t dotPairI16(uint32_t x, uint32_t y) {
+    const int32_t low = static_cast<int32_t>(static_cast<int16_t>(x & 0xFFFF)) * static_cast<int16_t>(y & 0xFFFF);
+    const int32_t high = static_cast<int32_t>(static_cast<int16_t>(x >> 16)) * static_cast<int16_t>(y >> 16);
+    return static_cast<uint32_t>(low) + static_cast<uint32_t>(high);
+}
+
+// A half float as the f32 of the same value, exact; a NaN keeps its payload and comes out quiet.
+static float halfToFloat(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000) << 16, exponent = (h >> 10) & 31, fraction = h & 0x3FF;
+    if (exponent == 0) {
+        const float magnitude = std::ldexp(static_cast<float>(fraction), -24);
+        return sign ? -magnitude : magnitude;
+    }
+    uint32_t bits = sign | (exponent + 112) << 23 | fraction << 13;
+    if (exponent == 31) bits = sign | 0x7F800000u | fraction << 13 | (fraction ? 0x00400000u : 0u);
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
 }
 
 // The AVX compare predicate (VCMPSD / VCMPSS imm8, Intel SDM table 3-1). Bit 4 only
@@ -788,19 +822,24 @@ static inline int64_t effectiveAddr(const CPUState& cpu, const Instruction& inst
     return addr;
 }
 
-// A widening op (VPMOVZX / VPMOVSX, VCVTDQ2PD, VCVTPS2PD): the destination's width in D lanes,
-// lane i the conversion of source element i, an S. The elements are the low bytes of rs1, or
+// A widening op (VPMOVZX / VPMOVSX, VCVTDQ2PD, VCVTPS2PD, VCVTPH2PS): the destination's width in D
+// lanes, lane i the conversion by f of source element i, an S. The elements are the low bytes of rs1, or
 // consecutive ones at the memory operand (the _RM forms, whose rs1 is the base register) --
-// exactly as many as the lanes, so nothing past them is read. The extension is S's signedness.
-template <typename D, typename S>
-void widenLanes(ExecutionContext& ctx, const Instruction& instr) {
+// exactly as many as the lanes, so nothing past them is read.
+template <typename D, typename S, typename F>
+void widenLanesBy(ExecutionContext& ctx, const Instruction& instr, F f) {
     const int n = static_cast<int>(encodedVecBytes(instr) / sizeof(D));
     VectorReg src{};
     if (opshape::rs1IsXmm(instr.core())) src = ctx.cpu.vec[hwIndex(instr.rs1)];
     else std::memcpy(&src, reinterpret_cast<const void*>(effectiveAddr(ctx.cpu, instr)), n * sizeof(S));
     VectorReg r{};
-    for (int i = 0; i < n; ++i) r.setLane<D>(i, static_cast<D>(src.lane<S>(i)));
+    for (int i = 0; i < n; ++i) r.setLane<D>(i, f(src.lane<S>(i)));
     ctx.cpu.vec[hwIndex(instr.rd)] = r;
+}
+// By C++'s conversion: an integer's extension is S's signedness.
+template <typename D, typename S>
+void widenLanes(ExecutionContext& ctx, const Instruction& instr) {
+    widenLanesBy<D, S>(ctx, instr, [](S x) { return static_cast<D>(x); });
 }
 
 // A same-width or narrowing conversion (VCVTPS2DQ, VCVTDQ2PS; VCVTPD2PS, VCVTTPD2DQ), whose
@@ -1331,6 +1370,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::SFENCE:
         std::atomic_thread_fence(std::memory_order_release);
         break;
+    case Op::PAUSE: break;   // a hint to the CPU's pipeline: nothing to interpret
 
     // Sized memory store: [rd + disp] = rs1, truncated to `size` bytes.
     // size 0 is treated as 8 (qword).
@@ -3062,6 +3102,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // VCVTPS2PD's size is the encoder's VEX.L, the destination's, as on the hardware: 16
     // widens two floats into an xmm.
     case Op::VCVTPS2PD_RR: widenLanes<double, float>(ctx, instr); break;
+    case Op::VCVTPH2PS_RR: case Op::VCVTPH2PS_RM: widenLanesBy<float, uint16_t>(ctx, instr, halfToFloat); break;
     // Dword min / max (signed / unsigned) and abs, lane by lane.
     case Op::VPMAXSD_RR: vecLanes2<int32_t>(ctx.cpu, instr, [](int32_t x, int32_t y) { return x > y ? x : y; }); break;
     case Op::VPMINSD_RR: vecLanes2<int32_t>(ctx.cpu, instr, [](int32_t x, int32_t y) { return x < y ? x : y; }); break;
@@ -3127,6 +3168,16 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         VectorReg m{};
         loadPacked(&m, effectiveAddr(ctx.cpu, instr), encodedVecBytes(instr));
         vecLanesRmwWith<uint32_t>(ctx.cpu, instr, m, dotBytesU8I8);
+        break;
+    }
+    // The neighbours' dot products.
+    case Op::VPMADDUBSW_RR: vecLanes2<uint16_t>(ctx.cpu, instr, dotPairU8I8); break;
+    case Op::VPMADDWD_RR: vecLanes2<uint32_t>(ctx.cpu, instr, dotPairI16); break;
+    case Op::VPMADDUBSW_RM_MEM: case Op::VPMADDWD_RM_MEM: {
+        VectorReg m{};
+        loadPacked(&m, effectiveAddr(ctx.cpu, instr), encodedVecBytes(instr));
+        if (instr.op == Op::VPMADDUBSW_RM_MEM) vecLanes2With<uint16_t>(ctx.cpu, instr, m, dotPairU8I8);
+        else vecLanes2With<uint32_t>(ctx.cpu, instr, m, dotPairI16);
         break;
     }
 

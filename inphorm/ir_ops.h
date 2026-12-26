@@ -1548,6 +1548,16 @@ enum class Op {
     // psABI level: VEX (128 / 256 bits) needs AVX-VNNI, EVEX needs AVX512-VNNI.
     VPDPBUSD_RR,       // vpdpbusd yd, ys1, ys2   ; rs1's bytes unsigned, rs2's signed
     VPDPBUSD_RM_MEM,   // vpdpbusd yd, ys1, [mem] ; the signed bytes from memory
+    // The multiply-and-add-neighbours of bytes (rs1's unsigned, rs2's signed; the word sums
+    // saturate) and of signed words (the dword sums wrap).
+    VPMADDUBSW_RR,     // vpmaddubsw yd, ys1, ys2
+    VPMADDUBSW_RM_MEM, // vpmaddubsw yd, ys1, [mem]
+    VPMADDWD_RR,       // vpmaddwd yd, ys1, ys2
+    VPMADDWD_RM_MEM,   // vpmaddwd yd, ys1, [mem]
+    // Half floats to f32, one for each lane of rd; a signaling NaN comes out quiet. F16C, so v3.
+    VCVTPH2PS_RR,      // vcvtph2ps ymm, xmm
+    VCVTPH2PS_RM,      // vcvtph2ps ymm, [rs1+disp] ; m128 -> 8 x f32
+    PAUSE,             // pause ; F3 90, a hint that a loop waits for another thread
 
     // =========================================================================
     // Sentinel

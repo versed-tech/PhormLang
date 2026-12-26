@@ -3437,6 +3437,99 @@ TEST_CASE("#asm: VPDPBUSD at 512 bits", "[asm][vec][vnni][evex]") {
     REQUIRE(Runtime().run(dotBytesProgram("zmm", 64), g_testOptLevel) == 0);
 }
 
+// Every half float, eight at a time, from a register and from memory, by bits against the value
+// worked out in whole numbers. A NaN keeps its payload and comes out quiet.
+TEST_CASE("#asm: VCVTPH2PS widens every half float", "[asm][vec][halves]") {
+    Strng src = R"(
+        import memory;
+        function want(u32 h) -> u32 {
+            const u32 sign = (h & 0x8000) << 16, e = (h >> 10) & 31;
+            u32 f = h & 0x3FF;
+            if (e == 31) { return sign | 0x7F800000 | (f << 13) | (f != 0 ? 0x400000 : 0); }
+            if (e != 0) { return sign | ((e + 112) << 23) | (f << 13); }
+            if (f == 0) { return sign; }
+            u32 up = 113;
+            while ((f & 0x400) == 0) { f = f << 1; up -= 1; }
+            return sign | (up << 23) | ((f & 0x3FF) << 13);
+        }
+        function main() -> int {
+            u16<8> h;
+            u32<8> from_reg, from_mem;
+            int bad = 0;
+            for (int first = 0; first < 65536; first += 8) {
+                for 0..8 : i { h[i] = u16(first + i); }
+                #asm in(rcx, &h[0]), in(rdx, &from_reg[0]), in(r8, &from_mem[0]), clobber(r9, xmm0, xmm1, xmm2) {
+                    VMOVDQU xmm0, [rcx];
+                    VCVTPH2PS ymm1, xmm0;
+                    VMOVDQU [rdx], ymm1;
+                    LEA r9, [rcx - 40];
+                    VCVTPH2PS ymm2, [r9 + 40];
+                    VMOVDQU [r8], ymm2;
+                    VZEROUPPER;
+                }
+                for 0..8 : i {
+                    const u32 value = want(h[i]);
+                    if (from_reg[i] != value || from_mem[i] != value) { bad += 1; }
+                }
+            }
+            return bad;
+        }
+    )";
+    REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
+}
+
+// The neighbours' dot products from registers and from memory. The bytes include 255 * 127 twice and
+// 255 * -128 twice, whose sums saturate; the words include four of -32768, whose sum wraps.
+TEST_CASE("#asm: VPMADDUBSW saturates and VPMADDWD wraps", "[asm][vec][madd]") {
+    Strng src = R"(
+        function main() -> int {
+            u8<32> a;
+            i8<32> b;
+            i16<16> x, y, words;
+            i32<16> dwords;
+            i16<16> words_mem;
+            for 0..32 : i {
+                a[i] = u8(i < 4 ? 255 : (i * 37) % 256);
+                b[i] = i8(i < 2 ? 127 : i < 4 ? -128 : (i * 91) % 256 - 128);
+            }
+            for 0..16 : i {
+                x[i] = i16(i < 2 ? -32768 : int(i) * 4001 - 30000);
+                y[i] = i16(i < 2 ? -32768 : 29000 - int(i) * 3907);
+            }
+            #asm in(rcx, &a[0]), in(rdx, &b[0]), in(r8, &x[0]), in(r9, &y[0]), in(r10, &words[0]),
+                 in(r11, &dwords[0]), in(rax, &words_mem[0]), clobber(xmm0, xmm1, xmm2, xmm3) {
+                VMOVDQU ymm0, [rcx];
+                VMOVDQU ymm1, [rdx];
+                VPMADDUBSW ymm2, ymm0, ymm1;
+                VMOVDQU [r10], ymm2;
+                VPMADDUBSW ymm2, ymm0, [rdx];
+                VMOVDQU [rax], ymm2;
+                VMOVDQU ymm0, [r8];
+                VMOVDQU ymm1, [r9];
+                VPMADDWD ymm3, ymm0, ymm1;
+                VMOVDQU [r11], ymm3;
+                VPMADDWD ymm3, ymm0, [r9];
+                VMOVDQU [r11 + 32], ymm3;
+                PAUSE;
+                VZEROUPPER;
+            }
+            int bad = 0;
+            for 0..16 : i {
+                int s = int(a[2 * i]) * int(b[2 * i]) + int(a[2 * i + 1]) * int(b[2 * i + 1]);
+                s = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
+                if (int(words[i]) != s || int(words_mem[i]) != s) { bad += 1; }
+            }
+            for 0..8 : i {
+                const i64 s = i64(x[2 * i]) * i64(y[2 * i]) + i64(x[2 * i + 1]) * i64(y[2 * i + 1]);
+                const i32 wrapped = i32(s & 0xFFFFFFFF);
+                if (dwords[i] != wrapped || dwords[i + 8] != wrapped) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
+}
+
 // The masked stores write exactly the lanes whose mask lane has its sign bit set and leave
 // the rest of memory as it was: alternate lanes of an all-ones / zero mask, against a
 // buffer of -1s, at both element widths.

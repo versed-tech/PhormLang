@@ -845,13 +845,14 @@ TEST_CASE("emit_instr: atomic RMW opcodes", "[encode_dispatch][atomics]") {
     }
 }
 
-TEST_CASE("emit_instr: fences are fixed 3-byte no-operand forms",
+TEST_CASE("emit_instr: fences and PAUSE are fixed no-operand forms",
           "[encode_dispatch][atomics]") {
     struct Case { Op op; std::initializer_list<uint8_t> bytes; };
     const Case cases[] = {
         { Op::MFENCE, { 0x0F, 0xAE, 0xF0 } },
         { Op::LFENCE, { 0x0F, 0xAE, 0xE8 } },
         { Op::SFENCE, { 0x0F, 0xAE, 0xF8 } },
+        { Op::PAUSE,  { 0xF3, 0x90 } },
     };
     for (const auto& c : cases) {
         EncoderInstruction i = make_instr(c.op);
