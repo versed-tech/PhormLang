@@ -160,11 +160,13 @@ function run(Browser* b, const string page_path) -> int {
     // Keys and text: a field filled, Enter submits its form; a key reaches the document.
     fails += done("fill(b, '#name', 'Ada')", fill(b, "#name", "Ada"));
     fails += done("press_key(b, 'Enter')", press_key(b, "Enter"));
+    fails += done("press_key(b, 'F2')", press_key(b, "F2"));
     fails += done("press_key(b, 'ArrowLeft')", press_key(b, "ArrowLeft"));
     pause(b, 50);
     const string log1 = page_log(b);
     fails += ok("fill then Enter submits the form", str_has(log1, "submit:Ada"));
     fails += ok("a key's keydown", str_has(log1, "key:ArrowLeft"));
+    fails += ok("a function key's keydown", str_has(log1, "key:F2"));
     fails += ok("an unknown key name is an error", press_key(b, "NoSuchKey").tag == CdpResult<bool>::error);
 
     // A select.
