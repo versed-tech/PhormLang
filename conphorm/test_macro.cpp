@@ -53,6 +53,73 @@ TEST_CASE("Macro - #graft operand must produce Syntax",
     REQUIRE(rt.diag.hasError("#graft: operand must produce 'Syntax'"));
 }
 
+TEST_CASE("Macro - a #graft operand that failed to check is one error, at its cause",
+          "[macro][diagnostic]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function lift(int n) -> Syntax { return quote { $n }; }
+        function main() -> int {
+            int a = #graft lift(missing_name);
+            int b = #graft lift(3);
+            return a + b;
+        }
+    )", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(rt.diag.hasError("Undefined variable 'missing_name'"));
+    CHECK(rt.diag.numErrors() == 1);
+}
+
+TEST_CASE("Macro - a decorator that fails takes nothing after it along",
+          "[macro][decorator][diagnostic]") {
+    // An evaluation is skipped once there is an error, so no later decorator runs. The
+    // declarations they stand on are there all the same, and only the cause is reported.
+    Runtime rt;
+    auto result = rt.run(R"(
+        function mark(Syntax target, int n) -> Syntax { return target; }
+        @mark(missing_name)
+        function first() -> int { return 1; }
+        @mark(2)
+        function second() -> int { return 2; }
+        @mark(3) @mark(4)
+        export function third() -> int { return 3; }
+        function main() -> int { return first() + second() + third(); }
+    )", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(rt.diag.hasError("Undefined variable 'missing_name'"));
+    CHECK(rt.diag.numErrors() == 1);
+}
+
+TEST_CASE("Macro - an imported decorator that fails is reported once",
+          "[macro][decorator][diagnostic]") {
+    // It is expanded ahead of the walk that expands the rest, which then met it again.
+    Runtime rt;
+    auto result = rt.run(R"(
+        import derive;
+        @derive(missing_name)
+        struct Point { int x; int y; }
+        function main() -> int { return 0; }
+    )", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(rt.diag.hasError("Undefined variable 'missing_name'"));
+    CHECK(rt.diag.numErrors() == 1);
+}
+
+TEST_CASE("Macro - a decorator that returns no Syntax is named, where it is written",
+          "[macro][decorator][diagnostic]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function five(Syntax target) -> int { return 5; }
+        @five
+        function f() -> int { return 1; }
+        function main() -> int { return f(); }
+    )", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    CHECK(rt.diag.hasError("Decorator @five must return 'Syntax' (got int)"));
+    REQUIRE(rt.diag.numErrors() == 1);
+    for (const auto& d : rt.diag.all())
+        if (d.severity == DiagnosticSeverity::ERROR) CHECK(d.location.startLine == 3);
+}
+
 TEST_CASE("Macro - $ outside a quote body is a parse error",
           "[macro][quote]") {
     Runtime rt;
