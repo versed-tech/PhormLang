@@ -1,6 +1,6 @@
 // Self-test: the web server's request side -- reading and setting cookies, decoded form data,
-// multipart/form-data uploads, the read timeout against a client that sends nothing -- and
-// os_random_hex for the tokens a session cookie carries. Over a loopback server.
+// multipart/form-data uploads, where one request ends and the next begins, the read timeout
+// against a client that sends nothing -- and os_random_hex for the tokens a session cookie carries. Over a loopback server.
 import array;
 import io;
 import loopback_server;
@@ -115,6 +115,64 @@ function silent_client(int port) -> int {
     return fails;
 }
 
+function _echo(HttpRequestView req) -> HttpResponse {
+    string out = "[";
+    out << req.body << "]";
+    return ok(out);
+}
+
+// Everything the server answers to `raw`, sent on a connection of its own, until it closes.
+function _exchange(int port, const string raw) -> string {
+    string got;
+    Socket s = connect("127.0.0.1", port);
+    if (s.tag == Socket::error) { return got; }
+    io_write_all(s, data(raw), len(raw));
+    u8<4096> buf;
+    while (true) {
+        const SocketRW rd = io_read_tmo(s, begin(buf), 4096, 3000);
+        if (rd.tag != SocketRW::bytes || rd.bytes <= 0) { break; }
+        got << string(begin(buf), size_t(rd.bytes));
+    }
+    close_socket(s);
+    return got;
+}
+
+// A request ends where its own headers say, however they are spelled: names have no case and the
+// space after the colon is optional (RFC 9112 section 5). A length the server missed left the
+// body to be read as the start of the next request on the connection.
+function framing(int port) -> int {
+    int fails = 0;
+    const string next = "GET /cookie HTTP/1.1\r\nHost: x\r\ncookie: session=second\r\nconnection: close\r\n\r\n";
+    const string[] lengths = ["Content-Length: 5", "content-length: 5", "CONTENT-LENGTH:5", "Content-Length:\t5"];
+    for lengths : line {
+        string raw = "POST /echo HTTP/1.1\r\nHost: x\r\n";
+        raw << line << "\r\n\r\nhello" << next;
+        const string got = _exchange(port, raw);
+        string what = "the body of ";
+        what << line;
+        fails += ok(what, find(got, "[hello]") != NPOS);
+        what << ", then the next request";
+        fails += ok(what, find(got, "session=second") != NPOS);
+    }
+
+    string chunked = "POST /echo HTTP/1.1\r\nHost: x\r\ntransfer-encoding:chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    chunked << next;
+    const string sent = _exchange(port, chunked);
+    fails += ok("a chunked body, its header in lower case", find(sent, "[hello]") != NPOS);
+    fails += ok("then the next request", find(sent, "session=second") != NPOS);
+
+    string other = "GET /cookie HTTP/1.1\r\nHost: x\r\nX-Content-Length: 5\r\nCookie: session=first\r\n\r\n";
+    other << next;
+    const string both = _exchange(port, other);
+    fails += ok("another header's name that ends in Content-Length gives no body",
+                find(both, "session=first") != NPOS && find(both, "session=second") != NPOS);
+
+    const string twice = _exchange(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n"
+                                         "content-length: 7\r\n\r\nhello");
+    fails += ok("two lengths that differ are refused, whatever their case", starts_with(twice, "HTTP/1.1 400"));
+    return fails;
+}
+
 function tokens() -> int {
     int fails = 0;
     const Result<string, string> a = os_random_hex(16);
@@ -133,6 +191,7 @@ function main() -> int {
     push(routes, get("/set", _set));
     push(routes, post("/form", _form));
     push(routes, post("/upload", _upload));
+    push(routes, post("/echo", _echo));
     ServerConfig cfg = ServerConfig();
     cfg.read_timeout_ms = 500;
     int port = 0;
@@ -140,7 +199,7 @@ function main() -> int {
     if (srv.tag != Thread::ok || port == 0) { return ok("the loopback server starts", false); }
     string base = "http://127.0.0.1:";
     base << port;
-    const int fails = cookies(base) + forms(base) + uploads(base) + silent_client(port) + tokens();
+    const int fails = cookies(base) + forms(base) + uploads(base) + framing(port) + silent_client(port) + tokens();
     request_shutdown();
     join(srv.ok);
     return fails;

@@ -323,12 +323,14 @@ void LoopCarriedLoadRun::promote(LoopInfo* Lp, LoopIV& iv, CFGBlock* H, CFGBlock
     // deleted.
     //
     // callArgs is included because that is where a PHI keeps its inputs
-    // and a CALL its arguments.
+    // and a CALL its arguments. The new phi is rewritten too: when the store
+    // writes back the loaded value itself (`a[i+2] = a[i+1]`, an overlapping
+    // copy), its back-edge argument is the load's result, and what the next
+    // iteration reads is then the phi's own value.
     for (CFGBlock* b2 : mentions().blocksOf(result)) {
         if (!b2->reachable || !b2->irBlock) continue;
         mentions().add(b2, carried);
         for (Instruction& in2 : b2->irBlock->instructions) {
-            if (&in2 == &ins[phiEnd]) continue;      // the new phi itself
             if (in2.rs1 == result) in2.rs1 = carried;
             if (in2.rs2 == result) in2.rs2 = carried;
             if (in2.rs3 == result) in2.rs3 = carried;

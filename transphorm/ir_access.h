@@ -644,6 +644,21 @@ struct InstrAccess {
             b   = r.base;
             idx = r.index;
         }
+        return traceAddrOriginFrom(a, b, idx, findDef);
+    }
+
+    // The same origin for an address a register holds: a block op's (MEM_ZERO / MEM_FILL /
+    // MEM_COPY), which names its memory by rs1 (and MEM_COPY's source by rs2), not by a memory
+    // operand. `size` is 0: a block's extent does not fit the field, and its caller has it.
+    template <class FindDef>
+    static AddrOrigin traceRegAddrOrigin(VReg reg, FindDef&& findDef) {
+        return traceAddrOriginFrom(AddrOrigin{}, reg, NO_REG, findDef);
+    }
+
+    // traceAddrOrigin's walk from the decoded operand: `a` holds the operand's own scale, offset
+    // (and slot, for a slot-form operand), `b` and `idx` its base and index registers.
+    template <class FindDef>
+    static AddrOrigin traceAddrOriginFrom(AddrOrigin a, VReg b, VReg idx, FindDef&& findDef) {
         // The BASE through addrStep. A constant off it belongs in the byte offset (two
         // inlined `len`s each compute `p - 8`); a base that IS a stack object's address
         // names that object (two `lea v, [slot]` of one struct, left apart by CSE); a
@@ -969,8 +984,14 @@ struct InstrAccess {
     // boundary (no register keeps a ymm upper half across one) or a VZEROUPPER, which
     // zeroes them while leaving every low 128 bits -- and so every scalar and 16-byte
     // value -- intact; so does a MEM_COPY or MEM_ZERO of a size its ymm tier lowers, which
-    // ends in one. A 32-byte value live across one must be kept in memory.
-    static bool clobbersYmmUpperHalves(const Instruction& instr);
+    // ends in one, and an #asm block of `fn` holding one, whatever its pins name. A 32-byte
+    // value live across one must be kept in memory.
+    static bool clobbersYmmUpperHalves(const Function* fn, const Instruction& instr);
+
+    // What an #asm block leaves of the ymm upper halves: its last instruction that writes
+    // a register wider than an xmm dirties them, a VZEROUPPER after that cleans them.
+    enum class UpperHalves : uint8_t { Untouched, Dirtied, Cleaned };
+    static UpperHalves asmUpperHalves(const AsmBlockPayload& pl);
 
     // Do this instruction's implicit defs include every caller-saved vector register --
     // an ABI call's clobber set, which no vector value survives?
@@ -1078,17 +1099,19 @@ struct InstrAccess {
     static bool isXmmVirtual(VReg reg, const Function* fn);
 
     // Whether `v`, an operand of `in`, is a vector virtual that must hold one of registers 0..15
-    // because `in` has no EVEX form at its width, or `v` is a scalar (under 16
-    // bytes, or of unknown width), whose copies, spills and reloads are legacy SSE or VEX scalar
-    // moves with no EVEX form. The colourer forbids it 16..31 and the spiller budgets it 16
-    // seats, from this one answer. A fact on every target; only a v4 one has the registers.
+    // because neither `in` nor the VEX twin YmmFinalize gives a legacy op has an EVEX form at its
+    // width (inphorm::reachesHighVecRegs), or `v` is of unknown width. A scalar's copies, spills
+    // and reloads reach 16..31 (an EVEX VMOVAPS, VMOVSD / VMOVSS), so a scalar is held only by
+    // the ops it meets. The colourer forbids it 16..31 and the spiller budgets it 16 seats, from
+    // this one answer. A fact on every target; only a v4 one has the registers.
     static bool vecOperandBelow16(const Instruction& in, VReg v, const Function& fn);
     // Every vector virtual `in` defines or reads (getXmmDef / getXmmUses, and a call's arguments
     // by their class, since its xmmArgMask is set only after allocation) that vecOperandBelow16 holds below 16,
     // appended to `out`. What both the colourer and the spiller walk.
     static void vecValuesBelow16(const Instruction& in, const Function& fn, VRegList& out);
-    // Whether `in` encodes with the physical registers it names now: a register 16..31 (or a
-    // 512-bit width, or a mask) needs an EVEX form at its width. The colourer keeps such a
+    // Whether `in` encodes with the physical registers it names now, or (a legacy op) as the VEX
+    // twin YmmFinalize gives it: a register 16..31 (or a 512-bit width, or a mask) needs an EVEX
+    // form at its width. The colourer keeps such a
     // register out of an op without one (vecOperandBelow16); a pass renaming registers after
     // the colours are chosen asks this before it renames.
     static bool encodableWithItsRegisters(const Instruction& in);

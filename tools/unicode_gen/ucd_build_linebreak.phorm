@@ -6,6 +6,7 @@
 
 import std;
 import unicode_ucd;
+import ucd_tables;
 
 export function build_linebreak() -> LineBreakTables {
     LineBreakTables t;

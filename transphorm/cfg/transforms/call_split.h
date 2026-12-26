@@ -12,7 +12,7 @@
 // for the few instructions spanning the call.
 //
 // On `cp_run` (bench/kernels/callpress.phorm): 20 values live across the call
-// against `calleeBudget=8`, and the inner loop pays 30 frame touches per
+// against 8 callee-saved seats, and the inner loop pays 30 frame touches per
 // iteration against gcc's 12. clang, facing the identical 20-against-8, emits a
 // register PERMUTATION around the call instead -- reg-reg `movl`s, which are
 // eliminated at rename and cost neither a port nor a memory access -- and with

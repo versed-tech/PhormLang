@@ -25,7 +25,8 @@ import http_proto;
 import webserver;
 import string;
 import array;
-import pipeline;   // trimmed_mean, cov_pct, powercfg_pin/restore, parse_* (bench/)
+import pipeline;   // powercfg_pin/restore, parse_* (bench/)
+import stats;      // trimmed_mean, cov_pct
 
 #if (PLATFORM == "Windows")
 #from "kernel32" {

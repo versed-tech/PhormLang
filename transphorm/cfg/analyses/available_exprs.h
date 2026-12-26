@@ -27,6 +27,10 @@
 #include <unordered_map>
 
 
+// One integer instruction that costs no more than a register move: recomputing its value
+// is as good as keeping it.
+bool isCheapAsAMove(const Instruction& in);
+
 // Represents an expression that can be available. Keyed on EVERYTHING that
 // affects the computed value: op + up to two register operands + immediate +
 // displacement + operand size + the value-affecting flags. Every field is
@@ -164,6 +168,14 @@ public:
         return it == exprsByOperand_.end() ? kNone : it->second;
     }
 
+    // The ids of every expression a CALL kills: the frame-slot LEAs, and the cheap
+    // computations (isCheapAsAMove) of at most one register. Their value survives a call,
+    // but one instruction after it is cheaper than holding the result in a callee-saved
+    // register across it (a push and a pop, and a register taken). Two registers would have
+    // to be held for the recompute where the result is one. The same index role as
+    // exprsUsingOperand: killsExpr renders the verdict, this says whom to ask.
+    const std::vector<uint32_t>& exprsKilledByCall() const { return callKilled_; }
+
 private:
     // The function the current expression table belongs to. Needed because an ASM_BLOCK's set of
     // written registers lives in its payload on the Function, while `InstrAccess::getDef` -- what
@@ -186,6 +198,10 @@ private:
     // is still asked about each candidate -- the index only narrows WHO it is asked
     // about -- so CSE and these block sets never disagree about a kill.
     std::unordered_map<VReg, std::vector<uint32_t>> exprsByOperand_;
+
+    // exprsKilledByCall's list, and the same fact per expression id for killsExpr.
+    std::vector<uint32_t> callKilled_;
+    std::vector<bool> isCallKilled_;
 
     void collectExpressions(CFG& cfg);
     void buildOperandIndex();

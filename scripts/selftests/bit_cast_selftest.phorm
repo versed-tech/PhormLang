@@ -1,0 +1,87 @@
+// Self-test: the built-ins `bit_cast<T>(v)` (a value's bits as another type) and `p %@ n` (a
+// pointer's address modulo n). Neither needs an import.
+import array;
+import string;
+import testkit;
+
+// Values the compiler cannot fold.
+#noinline function opaque_d(double v) -> double { return v; }
+#noinline function opaque_f(float v) -> float { return v; }
+#noinline function opaque_u(u64 v) -> u64 { return v; }
+#noinline function opaque_i(int v) -> int { return v; }
+
+// Through a type parameter: the pair is checked at each instantiation.
+#noinline function<T, S> bits_of(S v) -> T { return bit_cast<T>(v); }
+#noinline function<T> aligned(const T* p) -> bool { return p %@ sizeof<T>() == 0; }
+
+struct Holder { double* p; }
+#noinline function of_const_holder(const Holder h) -> size_t { return h.p %@ 16; }
+
+// Vectorized, the lanes moved between the integer and float view and back.
+#noinline function clear_signs(double* a, i64 n) -> void {
+    for 0..n : i { a[i] = bit_cast<double>(bit_cast<u64>(a[i]) & 0x7FFFFFFFFFFFFFFF); }
+}
+
+function _bits() -> int {
+    int fails = 0;
+    fails += eq_u64("a double constant", bit_cast<u64>(1.5), 0x3FF8000000000000);
+    fails += eq_u64("double to u64", bit_cast<u64>(opaque_d(-2.0)), 0xC000000000000000);
+    fails += ok("double to i64 is signed", bit_cast<i64>(opaque_d(-2.0)) < 0);
+    fails += ok("u64 to double", bit_cast<double>(opaque_u(0x3FF8000000000000)) == 1.5);
+    fails += ok("i64 to double", bit_cast<double>(i64(opaque_u(0xC000000000000000))) == -2.0);
+    fails += eq_u64("a float constant", bit_cast<u32>(2.5f), 0x40200000);
+    fails += eq_i("float to int", bit_cast<int>(opaque_f(2.5f)), 0x40200000);
+    // The upper half of the register is clear: the u32 widens as 0xC0000000, not as -2^30.
+    fails += eq_u64("float to u32, widened", bit_cast<u32>(opaque_f(-2.0f)), 0xC0000000);
+    fails += ok("float to i32, widened", i64(bit_cast<i32>(opaque_f(-2.0f))) == -0x40000000);
+    fails += ok("u32 to float", bit_cast<float>(u32(opaque_i(0x40200000))) == 2.5f);
+    fails += ok("int to float", bit_cast<float>(opaque_i(0x40200000)) == 2.5f);
+    fails += eq_u64("in a generic, double", bits_of<u64>(1.5), 0x3FF8000000000000);
+    fails += eq_u64("in a generic, float", bits_of<u32>(2.5f), 0x40200000);
+
+    // A NaN's payload and -0.0 survive: a move, never a conversion.
+    fails += eq_u64("a NaN payload", bit_cast<u64>(bit_cast<double>(opaque_u(0x7FF8000000001234))),
+                    0x7FF8000000001234);
+    fails += eq_u64("minus zero", bit_cast<u64>(opaque_d(-0.0)), 0x8000000000000000);
+
+    double<9> a;
+    for 0..9 : i { a[i] = i % 2 == 0 ? -double(i) : double(i); }
+    clear_signs(&a[0], 9);
+    int wrong = 0;
+    for 0..9 : i { if (bit_cast<u64>(a[i]) != bit_cast<u64>(double(i))) { ++wrong; } }
+    fails += eq_i("a loop of them", wrong, 0);
+    return fails;
+}
+
+// A loop's binding reads as its element, as in every other conversion, not as its address.
+function _loop_binding() -> int {
+    double[] xs = [1.5, -2.0];
+    u64 sum = 0, by_const = 0;
+    for xs : v { sum += bit_cast<u64>(v); }
+    for xs : const v { by_const += bit_cast<u64>(v); }
+    const u64 want = bit_cast<u64>(1.5) + bit_cast<u64>(-2.0);
+    return eq_u64("a loop's binding", sum, want) + eq_u64("a loop's const binding", by_const, want);
+}
+
+function _addresses() -> int {
+    int fails = 0;
+    double<4> d;
+    double* p = &d[0];
+    const u8* bytes = p;
+    const size_t at = bit_cast<size_t>(p);
+    fails += ok("a pointer's address", at != 0 && bit_cast<u64>(p) == at && bit_cast<i64>(p) == i64(at));
+    fails += eq_z("one element on", bit_cast<size_t>(p +@ 1) - at, 8);
+    fails += ok("%@ is the address modulo n", p %@ 16 == at % 16 && p %@ 48 == at % 48);
+    fails += eq_z("%@ counts bytes", (bytes +@ 3) %@ 8, 3);
+    const int n = opaque_i(32);
+    fails += eq_z("%@ by an int variable", p %@ n, at % 32);
+    fails += eq_z("%@ by a variable that is no power of two", p %@ opaque_u(7), at % 7);
+    fails += ok("%@ binds as % does", 1 + bytes %@ 8 * 2 == 1 + (at % 8) * 2);
+    fails += ok("%@ in a generic", aligned(p));
+    Holder h;
+    h.p =@ p;
+    fails += eq_z("%@ of a const struct's pointer", of_const_holder(h), at % 16);
+    return fails;
+}
+
+function main() -> int { return _bits() + _loop_binding() + _addresses(); }

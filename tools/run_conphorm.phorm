@@ -193,12 +193,12 @@ function add_v4_leg(int bits) -> void {
     for first..len(g_name) : i { g_host_level[i] = 4; }
 }
 
-// A warm twin for every v4 leg, appended after every other leg: the same cases under the same
+// A warm twin for every full v4 leg, appended after every other leg: the same cases under the same
 // config, loading the pmods its cold twin compiled. Selected with it (the twin's name and aliases).
 function add_warm_twins() -> void {
     const size_t n = len(g_name);
     for 0..n : i {
-        if (g_host_level[i] < 4) { continue; }
+        if (g_host_level[i] < 4 || g_kind[i] != LegKind::Full) { continue; }
         add_leg(LegKind::Full, g_name[i] + string("-warm"), g_name[i] + string(",") + g_alias[i],
                 g_slug[i] + string("_warm"), g_config[i], g_opt[i], g_tag[i], "", "", WARM_SHARED);
         const size_t last = len(g_name) - 1;
@@ -296,6 +296,15 @@ function build_legs() -> void {
     // scalar, each against the result the case records.
     add_leg(LegKind::Targeted, "loop-vectorize-off", "loopvecoff", "loop_vectorize_off", "", "-O2",
             "[loop-vectorize-off],[vec-differential]", "PHORM_LOOP_VECTORIZE", "0", WARM_SHARED);
+    // Two vectorizer options off by default, each case against its recorded result: overlap checks
+    // that refuse one direction, and with them a 512-bit loop's remainder vectorized again at 256.
+    add_leg(LegKind::Targeted, "loop-vectorize-directional", "", "loop_vectorize_directional", "", "-O2",
+            "[vec-differential]", "PHORM_LOOP_VECTORIZE_DIRECTIONAL_CHECKS", "1", WARM_SHARED);
+    add_leg(LegKind::Targeted, "loop-vectorize-epilogue", "", "loop_vectorize_epilogue",
+            "configs/v4-512-jit-o2.conf", "-O2", "[vec-differential]",
+            "PHORM_LOOP_VECTORIZE_EPILOGUE,PHORM_LOOP_VECTORIZE_MASKED_TAIL,PHORM_LOOP_VECTORIZE_DIRECTIONAL_CHECKS",
+            "1,0,1", WARM_SHARED);
+    g_host_level[len(g_host_level) - 1] = 4;
     // FP sums reassociated per lane (opt-in): the sums it widens, interleave groups read flat,
     // the gathers that feed a sum.
     targeted("fp-reassociate-on",           "", "-O2", "PHORM_FP_REASSOCIATE", "1");

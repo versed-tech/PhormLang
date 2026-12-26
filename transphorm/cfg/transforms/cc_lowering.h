@@ -47,6 +47,12 @@ struct ParamMarshal;  // cc_lowering.cpp -- by reference
 size_t classifyCallArgs(const Instruction& call, TypeRegistry& types,
                         x64::AbiArgClass* argCls, x64::AbiArgPlacement* argLoc);
 
+// Does classifyCallArgs place any argument of `call` in the outgoing area? An ordinary
+// overflow argument, or an object passed by value on the stack (SysV MEMORY class, or a
+// register pair whose registers ran out). Every placed position counts, not only those
+// with an operand: the frame reserves their slots either way.
+bool callHasStackArg(const Instruction& call, TypeRegistry& types);
+
 // Width in bytes at which a narrow integral -- or a payload-free enum, as its tag -- is
 // canonical (1, 2 or 4), or 0 for anything else: a wider integral, a non-integral, or an
 // unknown type. BOTH sides of the call boundary have to agree about which types are narrow:

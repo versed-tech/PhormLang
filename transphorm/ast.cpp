@@ -358,6 +358,7 @@ std::unique_ptr<Node> Node::clone() const {
         result->endLine = endLine;
         result->endColumn = endColumn;
         result->sourceId = sourceId;
+        result->endsComptimeBranch = endsComptimeBranch;
         if (ISymbol* label = result->loopLabel()) *label = loopLabelOf();   // a loop's `name:`
     }
     return result;
@@ -376,6 +377,7 @@ static void stripTypeInfoRec(Node& n) {
         n.call.resolvedCallable = nullptr;
         n.call.constructedType = nullptr;
         n.call.isConstructorCall = false;
+        n.call.askedFrom = nullptr;
         if (n.call.callee) stripTypeInfoRec(*n.call.callee);
         for (auto& a : n.call.args) if (a) stripTypeInfoRec(*a);
         break;
@@ -539,6 +541,7 @@ std::unique_ptr<Node> Node::cloneImpl() const {
     case NodeKind::IDENTIFIER: {
         auto cloned = makeIdentifier(identifier.name);
         cloned->identifier.module = identifier.module;
+        cloned->identifier.localScoped = identifier.localScoped;
         cloned->identifier.inferredType = identifier.inferredType;
         cloned->identifier.isFunctionRef = identifier.isFunctionRef;
         cloned->identifier.resolvedFunction = identifier.resolvedFunction;   // borrowed
@@ -587,6 +590,7 @@ std::unique_ptr<Node> Node::cloneImpl() const {
         // calleeType — most visibly when a global initializer like
         // `string G = string("hi");` reaches generateInitFunction.
         cloned->call.resolvedCallable = call.resolvedCallable;
+        cloned->call.askedFrom = call.askedFrom;
         return cloned;
     }
     case NodeKind::INDEX: {

@@ -115,7 +115,7 @@ function main() -> int {
     double au = 4.0;
     fails += eq_i("module function via unqualified UFCS", int(au.sqrt()), 2);
     int[] arrm = [1, 2, 3, 4];
-    fails += eq_i("module function + UFCS in same program", int(math.sqrt(double(int(arrm.len())))), 2);
+    fails += eq_i("module function + UFCS in same program", int(math.sqrt(int(arrm.len()))), 2);
 
     // --- field access unaffected + mixed syntax ---
     Point p = Point{10, 20};

@@ -10,7 +10,9 @@
 #include <transphorm/module_facts.h>
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
+#include <transphorm/registry_hooks.h>
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
+#include <transphorm/trait_requirements.h>
 
 #include <vector>
 #include <unordered_map>
@@ -122,6 +124,12 @@ public:
     // Add sigil literal registration (#literal directive — so importers can lex the sigil)
     void addLiteralSigil(ISymbol prefix, char open, char close, ISymbol handlerName,
                          ISymbol sourceModule, uint32_t declSequenceIndex);
+
+    // Add an #on_register hook, so importers run it over what they register.
+    void addRegistryHook(const RegistryHook& hook);
+
+    // Add a `#trait ... requires`, so importers decide the trait for their own types.
+    void addTraitRequirements(const TraitRequirements& declared);
 
     // Add #typesuffix registration (so importers can parse the postfix type
     // pattern). Single-token suffix form. rhsType carries the binder as
@@ -422,6 +430,27 @@ private:
     };
     std::vector<StoredLiteralSigil> storedLiteralSigils_;
 
+    struct StoredSignaturePattern {
+        SignaturePatternEntry entry;
+        std::vector<uint32_t> signatureTypeIds;
+    };
+    StoredSignaturePattern storeSignaturePattern(const SignaturePattern& pattern);
+    void appendSignaturePattern(std::vector<uint8_t>& buffer, const StoredSignaturePattern& stored);
+
+    // #on_register hooks
+    struct StoredRegistryHook {
+        RegistryHookEntry entry;
+        StoredSignaturePattern pattern;
+    };
+    std::vector<StoredRegistryHook> storedRegistryHooks_;
+
+    // `#trait ... requires` declarations
+    struct StoredTraitRequirements {
+        TraitRequirementsEntry entry;
+        std::vector<StoredSignaturePattern> functions;
+    };
+    std::vector<StoredTraitRequirements> storedTraitRequirements_;
+
     // #typesuffix registrations
     struct StoredTypeSuffix {
         uint32_t binderId;
@@ -435,14 +464,13 @@ private:
     struct StoredGenericTypeAlias {
         uint32_t nameId;
         std::vector<uint32_t> typeParamIds;
-        uint32_t targetNameId;
-        uint32_t targetModuleId;
-        uint32_t targetTypeId;    // a non-generic alias's whole target; TYPE_NULLPTR when none
-        struct ArgEntry {
-            uint32_t concreteTypeId;  // non-zero if concrete type
-            uint32_t paramNameId;     // non-zero if type param reference
+        uint32_t targetTypeId;    // TYPE_NULLPTR when none
+        struct Specialization {
+            uint16_t paramCount;
+            std::vector<uint32_t> patternTypeIds;
+            uint32_t targetTypeId;
         };
-        std::vector<ArgEntry> targetArgs;
+        std::vector<Specialization> specializations;
     };
     std::vector<StoredGenericTypeAlias> storedGenericTypeAliases_;
 

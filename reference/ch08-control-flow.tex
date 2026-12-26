@@ -434,11 +434,11 @@ for (int i = 0; i < 10; i++) {
 }
 \end{lstlisting}
 
-The initialization declares one variable, and the increment is one expression.
-A second variable is declared before the loop:
+The initialization is a variable declaration, of one name or several of a type, or an
+assignment to an existing variable. Its names are visible in the loop only. The
+increment is one expression, so a second variable changes in the body:
 \begin{lstlisting}
-int j = 10;
-for (int i = 0; i < j; i++) {
+for (int i = 0, j = 10; i < j; i++) {
     print(`{i} {j}`);
     j--;
 }

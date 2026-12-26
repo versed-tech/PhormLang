@@ -246,6 +246,11 @@ export enum WsEvent {
 // as-is (RFC 6455 §5.1).
 export struct WsParser {
     string buf;
+    // Bytes consumed from buf since the last feed: a parsed frame advances pos
+    // instead of copying the rest of the buffer. ws_parser_feed drops the consumed
+    // bytes in place before appending, so the buffer holds about one partial frame
+    // plus the newest read, not everything the connection ever received.
+    size_t pos;
     bool   in_message;
     u8     message_opcode;
     u8[]   message_payload;
@@ -301,6 +306,7 @@ function WsParser() -> WsParser {
     // case waits for an echo before noticing the close.
     result.max_frame_bytes   = 32 * 1024 * 1024;
     result.max_message_bytes = 32 * 1024 * 1024;
+    result.pos = 0;
     return result;
 }
 
@@ -324,17 +330,7 @@ function _ws_u64be(string buf, size_t i) -> u64 {
     return v;
 }
 
-// Drop the first `n` bytes from buf in place. Used after a frame has
-// been consumed so the parser can keep looking for the next one.
-function _ws_drain(string* buf, size_t n) -> void {
-    if (n >= len(*buf)) {
-        *buf = "";
-        return;
-    }
-    *buf = substr(*buf, n, len(*buf) - n);
-}
-
-// XOR a 4-byte mask over the payload in place. `mask` is the 4 bytes
+// XOR a 4-byte mask over the payload bytes from `at` on, in place. `mask` is the 4 bytes
 // packed big-endian into a u32 (high byte = mask byte 0). RFC 6455 §5.3
 // defines the unmask as `transformed[i] = original[i] ^ mask[i mod 4]`.
 // Also used to APPLY the mask on the encode path (XOR is its own inverse).
@@ -342,14 +338,14 @@ function _ws_drain(string* buf, size_t n) -> void {
 // Eight bytes at a time: the mask repeated into a u64 in memory order (a step of 8 keeps the
 // key's phase), the rest byte by byte. WS frame masking is mandatory on every client->server
 // frame, so this is on the hot path.
-function _ws_unmask(u8[]* payload, u32 mask) -> void {
+function _ws_unmask_at(u8[]* payload, size_t at, u32 mask) -> void {
     u8<4> m;
     m[0] = u8(mask >> 24);
     m[1] = u8(mask >> 16);
     m[2] = u8(mask >> 8);
     m[3] = u8(mask);
-    u8* p = begin(*payload);
-    const size_t n = len(*payload);
+    u8* p = begin(*payload) +@ at;
+    const size_t n = len(*payload) - at;
     const u64 m0 = m[0];
     const u64 m1 = m[1];
     const u64 m2 = m[2];
@@ -395,7 +391,7 @@ function _ws_reserved_opcode(u8 opcode) -> bool {
     return true;
 }
 
-// Try to consume one frame from p.buf. See ParseResult above.
+// Try to consume one frame from p.buf past p.pos. See ParseResult above.
 // Implements the protocol checks a single frame can express:
 // RSV/opcode/control-size/control-FIN/MASK-required → 1002, and
 // frame-size cap → 1009. The cross-frame conditions (Continuation
@@ -415,10 +411,10 @@ export function ws_try_parse_frame(WsParser* p) -> ParseResult {
     // Phase 1: parse header if we haven't yet.
     // -------------------------------------------------------------------
     if (!p.cur_active) {
-        if (len(p.buf) < 2) { return ParseResult::Need(); }
+        if (len(p.buf) - p.pos < 2) { return ParseResult::Need(); }
 
-        u8 b0 = _ws_u8(p.buf, 0);
-        u8 b1 = _ws_u8(p.buf, 1);
+        u8 b0 = _ws_u8(p.buf, p.pos);
+        u8 b1 = _ws_u8(p.buf, p.pos + 1);
 
         bool fin    = (b0 & 0x80) != 0;
         bool rsv1   = (b0 & 0x40) != 0;
@@ -454,14 +450,14 @@ export function ws_try_parse_frame(WsParser* p) -> ParseResult {
         if (base < 126) {
             payload_len = base;
         } else if (base == 126) {
-            if (len(p.buf) < header_size + 2) { return ParseResult::Need(); }
-            payload_len = _ws_u16be(p.buf, header_size);
+            if (len(p.buf) - p.pos < header_size + 2) { return ParseResult::Need(); }
+            payload_len = _ws_u16be(p.buf, p.pos + header_size);
             header_size += 2;
         } else {
             // base == 127 — 8-byte length follows. Most-significant bit must
             // be 0 per RFC 6455 §5.2.
-            if (len(p.buf) < header_size + 8) { return ParseResult::Need(); }
-            u64 plen64 = _ws_u64be(p.buf, header_size);
+            if (len(p.buf) - p.pos < header_size + 8) { return ParseResult::Need(); }
+            u64 plen64 = _ws_u64be(p.buf, p.pos + header_size);
             // u64(1), NOT 1: this cast CHANGES MEANING and is not noise. A bare
             // literal is an int, so `1 << 63` is a 32-bit shift by 63 -- the
             // compiler rejects it outright, which is the good case; silently
@@ -481,11 +477,11 @@ export function ws_try_parse_frame(WsParser* p) -> ParseResult {
         // frames above, so masked==false here).
         u32 mask = 0;
         if (masked) {
-            if (len(p.buf) < header_size + 4) { return ParseResult::Need(); }
-            mask = u32(_ws_u8(p.buf, header_size)) << 24;
-            mask |= (u32(_ws_u8(p.buf, header_size + 1)) << 16);
-            mask |= (u32(_ws_u8(p.buf, header_size + 2)) << 8);
-            mask |=  u32(_ws_u8(p.buf, header_size + 3));
+            if (len(p.buf) - p.pos < header_size + 4) { return ParseResult::Need(); }
+            mask = u32(_ws_u8(p.buf, p.pos + header_size)) << 24;
+            mask |= (u32(_ws_u8(p.buf, p.pos + header_size + 1)) << 16);
+            mask |= (u32(_ws_u8(p.buf, p.pos + header_size + 2)) << 8);
+            mask |=  u32(_ws_u8(p.buf, p.pos + header_size + 3));
             header_size += 4;
         }
 
@@ -529,10 +525,9 @@ export function ws_try_parse_frame(WsParser* p) -> ParseResult {
     // step on the decoded text.
     if (is_text_payload && p.cur_message_compressed) { is_text_payload = false; }
     if (is_text_payload) {
-        size_t bytes_in_buf      = len(p.buf);
-        size_t payload_start     = p.cur_header_size;
-        size_t payload_avail_buf = bytes_in_buf > payload_start
-            ? bytes_in_buf - payload_start
+        size_t payload_start     = p.pos + p.cur_header_size;
+        size_t payload_avail_buf = len(p.buf) > payload_start
+            ? len(p.buf) - payload_start
             : 0;
         size_t payload_avail = payload_avail_buf < p.cur_payload_len
             ? payload_avail_buf
@@ -563,28 +558,48 @@ export function ws_try_parse_frame(WsParser* p) -> ParseResult {
     // Phase 2b: have we received the whole payload yet?
     // -------------------------------------------------------------------
     size_t total = p.cur_header_size + p.cur_payload_len;
-    if (len(p.buf) < total) { return ParseResult::Need(); }
+    if (len(p.buf) - p.pos < total) { return ParseResult::Need(); }
 
     // -------------------------------------------------------------------
     // Phase 3: extract the complete frame, reset in-flight state.
     // -------------------------------------------------------------------
     // Copy the payload bytes straight out of the (string) socket buffer
     // into a u8[], with no intermediate substr-string. One copy.
-    u8[] payload = Array<u8>(data(p.buf) +@ p.cur_header_size, p.cur_payload_len);
+    u8[] payload = Array<u8>(data(p.buf) +@ (p.pos + p.cur_header_size), p.cur_payload_len);
     if (p.cur_mask != 0) {
-        _ws_unmask(&payload, p.cur_mask);
+        _ws_unmask_at(&payload, 0, p.cur_mask);
     }
-    _ws_drain(&p.buf, total);
+    p.pos += total;
+    if (p.pos == len(p.buf)) {
+        p.buf = "";
+        p.pos = 0;
+    }
 
     WsFrame f;
     f.fin     = p.cur_fin;
     f.opcode  = p.cur_opcode;
     f.masked  = (p.cur_mask != 0);
     f.mask    = p.cur_mask;
-    f.payload = payload;
+    f.payload = move(payload);
 
     p.cur_active = false;
-    return ParseResult::Frame(f);
+    return ParseResult::Frame(move(f));
+}
+
+// Add the bytes a read brought in. Consumed bytes are dropped in place first
+// (the remainder memmoved down, the length shrunk, no new allocation), so a
+// connection whose reads keep ending inside a frame does not pile the parsed
+// bytes up for its whole life.
+export function ws_parser_feed(WsParser* p, const u8* bytes, size_t n) -> void {
+    if (p.pos > 0) {
+        const size_t keep = len(p.buf) - p.pos;
+        if (keep > 0) {
+            memmove(data(p.buf), data(p.buf) +@ p.pos, keep);
+        }
+        resize(&p.buf, keep, '\0');
+        p.pos = 0;
+    }
+    append(p.buf, u8*(bytes), n);
 }
 
 // =============================================================================
@@ -603,63 +618,74 @@ export function ws_build_frame(u8 opcode, u8[] payload, u32 mask) -> u8[] {
     return ws_build_frame_ex(opcode, payload, false, mask);
 }
 
+// The size of a frame header: two base bytes, the extended length when there
+// is one, the 4-byte key when masked.
+function _ws_hdr_size(size_t plen, u32 mask) -> size_t {
+    size_t hdr = 2;
+    if (plen >= 126) { hdr += (plen <= 0xFFFF) ? 2 : 8; }
+    if (mask != 0) { hdr += 4; }
+    return hdr;
+}
+
+// Push the header onto `out`, which the caller reserved for the whole frame;
+// return the header's size. The one header writer for both payload kinds.
+function _ws_push_header(u8[]* out, u8 opcode, bool rsv1, size_t plen, u32 mask) -> size_t {
+    // ONE cast, at the point where narrowing actually happens: `0x80 |
+    // (opcode & 0x0F)` is an int no matter how the literals are spelled.
+    u8 b0 = u8(0x80 | (opcode & 0x0F));
+    if (rsv1) { b0 |= 0x40; }
+    push(out, b0);
+
+    const u8 mask_bit = (mask != 0) ? 0x80 : 0;
+    if (plen < 126) {
+        push(out, mask_bit | u8(plen));
+    } else if (plen <= 0xFFFF) {
+        // u8(...) IS REQUIRED: `mask_bit | 126` is an int expression, and whether
+        // it resolves against `push(Array<u8>, u8)` depends on that specialization
+        // having ALREADY been instantiated; the push of b0 above does it.
+        push(out, u8(mask_bit | 126));
+        push(out, u8(plen >> 8));
+        push(out, u8(plen));
+    } else {
+        push(out, u8(mask_bit | 127));
+        for 0..8 : k { push(out, u8(plen >> ((7 - k) * 8))); }
+    }
+
+    if (mask != 0) {
+        push(out, u8(mask >> 24));
+        push(out, u8(mask >> 16));
+        push(out, u8(mask >> 8));
+        push(out, u8(mask));
+    }
+    return _ws_hdr_size(plen, mask);
+}
+
 // Same as ws_build_frame but lets the caller set the RSV1 bit. Used
 // by the permessage-deflate send paths to mark a frame as carrying a
 // deflate-compressed payload. RSV1 is only valid on the *first* frame
 // of a data message — we don't fragment on send, so every frame is
 // also the last.
 export function ws_build_frame_ex(u8 opcode, u8[] payload, bool rsv1, u32 mask) -> u8[] {
+    // One reserve for the whole frame: the header and the payload go in without a
+    // further allocation. A masked frame copies the payload into the frame and
+    // masks it there, so the caller's payload stays as it was.
+    const size_t plen = len(payload);
     u8[] out;
-    // ONE cast, at the point where narrowing actually happens. A binary op
-    // promotes to int even when both sides are u8, so the result of
-    // `0x80 | (opcode & 0x0F)` is an int no matter how the literals are
-    // spelled -- casting them individually would move the cast away from the
-    // conversion it is really for.
-    u8 b0 = u8(0x80 | (opcode & 0x0F));
-    if (rsv1) { b0 |= 0x40; }
-    push(out, b0);
+    reserve(out, _ws_hdr_size(plen, mask) + plen);
+    const size_t hdr = _ws_push_header(&out, opcode, rsv1, plen, mask);
+    append(out, begin(payload), plen);
+    if (mask != 0) { _ws_unmask_at(&out, hdr, mask); }
+    return out;
+}
 
-    bool use_mask = (mask != 0);
-    size_t plen = len(payload);
-    u8 mask_bit = use_mask ? 0x80 : 0;
-    if (plen < 126) {
-        push(out, mask_bit | u8(plen));
-    } else if (plen <= 0xFFFF) {
-        // u8(...) IS REQUIRED, and not for the usual "narrowing is explicit"
-        // reason alone: `mask_bit | 126` is an int expression, and whether it
-        // resolves against `push(Array<u8>, u8)` depends on that specialization
-        // having ALREADY been instantiated earlier in the module. It is here
-        // (the `push(out, b0)` above does it), so the bare form compiles -- but
-        // it is compiling by accident, and anything that perturbs instantiation
-        // order breaks it.
-        push(out, u8(mask_bit | 126));
-        push(out, u8(plen >> 8));
-        push(out, u8(plen));
-    } else {
-        push(out, u8(mask_bit | 127));
-        size_t k = 0;
-        while (k < 8) {
-            size_t shift = (7 - k) * 8;
-            push(out, u8(plen >> shift));
-            ++k;
-        }
-    }
-
-    if (use_mask) {
-        // Emit the 4-byte mask key, then the masked payload.
-        push(out, u8(mask >> 24));
-        push(out, u8(mask >> 16));
-        push(out, u8(mask >> 8));
-        push(out, u8(mask));
-        // Mask into a temp and append (the input is by-value — mutating
-        // it would corrupt the caller's buffer; for u8[] by-value is a
-        // shared thin pointer, so the deep copy here is required).
-        u8[] masked = payload;
-        _ws_unmask(&masked, mask);
-        append(out, begin(masked), len(masked));
-    } else {
-        append(out, begin(payload), len(payload));
-    }
+// A text frame straight from a string: header and bytes in the one reserve, no
+// u8[] wrap. Unmasked, as the server-to-client direction takes it.
+export function ws_build_text_frame(string text) -> u8[] {
+    const size_t plen = len(text);
+    u8[] out;
+    reserve(out, _ws_hdr_size(plen, 0) + plen);
+    _ws_push_header(&out, WS_OP_TEXT, false, plen, 0);
+    append(out, data(text), plen);
     return out;
 }
 

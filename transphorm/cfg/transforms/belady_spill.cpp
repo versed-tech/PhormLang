@@ -7,7 +7,7 @@
 #include <inphorm/vreg.h>
 #include <inphorm/x64_regs.h>
 
-#include <platphorm/flag_registry.h>   // containsAnyListed: spill-policy-fns
+#include <platphorm/flag_registry.h>   // containsAnyListed: spill-policy-fns; Flag
 
 #include <transphorm/cfg_pass_timer.h>  // sub-phase attribution
 #include <transphorm/frame_slot.h>
@@ -19,7 +19,7 @@
 #include <transphorm/cfg/analyses/block_frequency.h>   // real BFI for refWeight (kBfiLoopScale)
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/interference_query.h>   // phi-congruence slot classes
-#include <transphorm/cfg/analyses/interference_rules.h>   // ifrules::CopyValues (seats)
+#include <transphorm/cfg/analyses/interference_rules.h>   // ifrules::CopyValues (seats, callee demand)
 #include <transphorm/cfg/analyses/loops.h>
 #include <transphorm/cfg/analyses/next_use_distance.h>
 #include <transphorm/cfg/analyses/reachability.h>
@@ -31,6 +31,7 @@
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/pipeline.h>    // memDestAluFor: the folder's own table, not a copy
+#include <transphorm/cfg/transforms/arg_slot_form.h>   // argRematTraceOn
 #include <transphorm/cfg/transforms/cfg_edit.h>   // cfgAfterPhis
 #include <transphorm/cfg/transforms/forbid_reason.h>   // FORBID_LOW_BANK: which values are held below 16
 #include <transphorm/cfg/transforms/live_range_split.h>  // insertOnEdge (critical-edge coupling code)
@@ -42,6 +43,7 @@
 #include <transphorm/cfg/verify.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +59,11 @@
 #include <unordered_set>
 #include <vector>
 
+// mem-cost-model's per-region half, the loop-header drops (costRegionDrops), apart from its
+// whole-function half: the regression measured with the model (matmul_tiled_unroll4 +18.6%) is
+// the per-region half's, so it stays off while the whole-function half is on.
+Flag kMemCostRegionDrops{"mem-cost-region-drops", FlagTier::Internal, CacheImpact::ModuleOutput, false,
+    "with mem-cost-model, also drop values at loop headers by the per-region costs"};
 
 namespace {
 
@@ -97,6 +104,19 @@ inline const char* regClassName(RegClass c) {
     }
     throw std::logic_error("regClassName: a register class out of range");
 }
+
+// The register file a class's values live in.
+inline RegCls fileOf(RegClass c) {
+    switch (c) {
+        case RegClass::GPR:  return RegCls::Gpr;
+        case RegClass::XMM:  return RegCls::Vec;
+        case RegClass::MASK: return RegCls::Mask;
+    }
+    throw std::logic_error("fileOf: a register class out of range");
+}
+
+constexpr size_t kNumSpillClasses = 3;
+inline size_t classIndex(RegClass c) { return static_cast<size_t>(c); }
 
 // Phi/COPY congruence classes: one accumulating variable is one class however
 // many SSA names it wears. `repOf` maps every member to its class
@@ -199,43 +219,10 @@ static void computeInLoopUpdateClasses(
 // at index 0. CC-lowering later inserts the `MOV paramVreg, paramReg`
 // loads ahead of any non-prologue instruction, so the parameter vreg is
 // materialized before this store reads it.
-// The GPRs an `#asm` block takes from the values live across it: its pins and clobbers.
-static uint32_t asmReservedGprs(const AsmBlockPayload& pl) {
-    return static_cast<uint32_t>(pl.pinned().onlyFile(RegCls::Gpr).count());
-}
-
-// The same for the XMM file: a gemm kernel clobbers all sixteen.
-static uint32_t asmReservedXmms(const AsmBlockPayload& pl) {
-    return static_cast<uint32_t>(pl.pinned().onlyFile(RegCls::Vec).count());
-}
-
-// Would the sweep's per-block `#asm` sub-budget evict anything? A block reserving
-// r registers of a file leaves k - r for what crosses it, whatever the total pressure, so
-// the fast path's "nothing exceeds k, so nothing is evicted" holds only when every block's
-// crossers fit, in BOTH files: otherwise a parameter crossing a block that reserves all k
-// GPRs, or a double crossing one that clobbers all sixteen XMMs, reaches the colourer
-// with no register at all.
-static bool asmCrossersOverBudget(const CFG& cfg, const Function* fn, const SsaLivenessResult& live,
-                                  const RegionalLivenessResult* regional, uint32_t kGpr, uint32_t kXmm) {
-    bool over = false;
-    forEachAsmBlock(cfg, [&](CFGBlock& blk, size_t i, const AsmBlockPayload& pl) {
-        const uint32_t resG = asmReservedGprs(pl);
-        const uint32_t resX = asmReservedXmms(pl);
-        if (over || (resG == 0 && resX == 0)) return;
-        const uint32_t budgetG = kGpr > resG ? kGpr - resG : 0u;
-        const uint32_t budgetX = kXmm > resX ? kXmm - resX : 0u;
-        uint32_t crossG = 0, crossX = 0;
-        forEachLiveAcross(live, regional, &blk, i, [&](VReg v) {
-            if (!x64::isVirtualReg(v)) return;
-            switch (classifyVreg(v, fn)) {   // an #asm block reserves no mask register
-                case RegClass::XMM: ++crossX; break;
-                case RegClass::GPR: ++crossG; break;
-                case RegClass::MASK: break;
-            }
-        });
-        if (crossG > budgetG || crossX > budgetX) over = true;
-    });
-    return over;
+// The registers of `file` an `#asm` block takes from the values live across it: its pins and
+// clobbers (a gemm kernel clobbers all sixteen XMMs).
+static uint32_t asmReserved(const AsmBlockPayload& pl, RegCls file) {
+    return static_cast<uint32_t>(pl.pinned().onlyFile(file).count());
 }
 
 size_t afterEntryPrologue(BasicBlock* bb) {
@@ -450,10 +437,16 @@ static std::unordered_map<const LoopInfo*, int64_t> provenLoopTrips(CFG& cfg, An
     return provenTrips;
 }
 
-// The GPR seats a value live across a call or an asm block loses: what sizes the
-// callee-saved sub-budget.
+// The seats a class keeps for its values confined to callee-saved registers: what sizes its
+// callee-saved sub-budget. k less every register a site that leaves the class a seat takes.
 //
-// Per-callee clobber masks (PHORM_IPA_CLOBBER). These change the SIZE of the
+// A site leaving NO seat (a SysV call for the vector values, which has no callee-saved XMM;
+// any call for the opmasks; an `#asm` block reserving every allocatable register) confines
+// nothing: the sweep sends everything crossing it to memory there (sweepInstr's per-site
+// rule), so it takes no seat from the values held across the others. Counted, it would zero the
+// budget and send every value crossing any site to memory for its whole range.
+//
+// Per-callee clobber masks (PHORM_IPA_CLOBBER), GPRs only. These change the SIZE of the
 // callee-saved sub-budget, NOT membership of acrossCallGpr.
 //
 // The distinction is load-bearing and getting it wrong is a pressure REGRESSION.
@@ -483,29 +476,105 @@ static std::unordered_map<const LoopInfo*, int64_t> provenLoopTrips(CFG& cfg, An
 // Counted over the whole function, because a pin is occupied from its marshal to its
 // block and this budget is a whole-function scalar. The same adjustment the
 // loop-rotation gate makes for the same reason (irgen_stmts.cpp asmPinPressure).
-//
-// EXCEPT a block reserving every allocatable register: nothing crosses it in a register,
-// the sweep's per-block sub-budget sends every crosser to memory at the block, so
-// it leaves no seat to share. Counted, it would zero the budget -- and a zero budget is
-// the sub-budget switched OFF, for the whole function, so phis that need no callee-saved
-// seat can take all of them from one that does.
 // The frame registers, never allocatable here.
 constexpr PhysRegSet kFrameGprs{physGpr(x64::RBP), physGpr(x64::RSP)};
 
-static uint32_t calleeSeatsLost(CFG& cfg, AnalysisManager& am, const Function* fn, uint32_t kGpr) {
-    std::unordered_map<VReg, PhysRegSet> ipaClobber;
-    computeAcrossCallClobberMasks(cfg, am, ipaClobber, false, nullptr);
-    PhysRegSet lost;
-    if (ipaClobber.empty()) {
-        lost = x64::kCallerSavedGprs;
-    } else {
-        for (const auto& [vr, m] : ipaClobber) { (void)vr; lost |= m; }
+// How many of class `c`'s k allocatable registers `regs` holds: the GPRs less the frame
+// registers, the vector registers below k, the opmasks k1..k7 (colour n is k(n+1)).
+static uint32_t allocatableIn(const PhysRegSet& regs, RegClass c, uint32_t k) {
+    switch (c) {
+        case RegClass::GPR:
+            return static_cast<uint32_t>((regs.onlyFile(RegCls::Gpr) - kFrameGprs).count());
+        case RegClass::XMM:
+            return static_cast<uint32_t>((x64::vecColorsOf(regs) & ColorSet::below(k)).count());
+        case RegClass::MASK: {
+            uint32_t n = 0;
+            for (uint32_t col = 0; col < k; ++col)
+                if (regs.contains(physMask(static_cast<int>(col + 1)))) ++n;
+            return n;
+        }
     }
+    throw std::logic_error("allocatableIn: a register class out of range");
+}
+
+// The registers of class `c` a value crossing a site that takes `lost` may still hold: k less
+// those of them it loses.
+static uint32_t crossingSeats(PhysRegSet lost, RegClass c, uint32_t k) {
+    const uint32_t n = allocatableIn(lost, c, k);
+    return k > n ? k - n : 0u;
+}
+
+// The registers of class `c` a value live across `I` may still hold: k less those `I` takes
+// from it. An `#asm` block takes its pins and clobbers of the file; a confining site
+// (isCalleeConfiningSite) the registers of the file it destroys, at a call those its callee
+// really writes (siteClobbers, the colourer's own answer); any other instruction none here.
+static uint32_t siteSeats(const Function* fn, const Instruction& I, RegClass c, uint32_t k,
+                          AnalysisManager& am) {
+    if (const AsmBlockPayload* pl = fn ? fn->asmPayloadOf(I) : nullptr) {
+        const uint32_t reserved = asmReserved(*pl, fileOf(c));
+        return k > reserved ? k - reserved : 0u;
+    }
+    if (!isCalleeConfiningSite(fn, I, fileOf(c), k)) return k;
+    const PhysRegSet lost = siteClobbers(fn, I, am, fileOf(c));
+    const uint32_t seats = crossingSeats(lost, c, k);
+    CFG_DEBUG_PRINT("SiteSeats", "  %s: %s `%s` leaves %u of %u seats\n", fn ? fn->name.c_str() : "?",
+                    c == RegClass::GPR ? "gpr" : c == RegClass::XMM ? "vec" : "mask",
+                    renderInstr(I).c_str(), seats, k);
+    return seats;
+}
+
+// The seats of class `c` the function's calls leave its confined values: k less every register
+// some site's crossers lose (computeAcrossCallClobberMasks, per value), or the whole
+// caller-saved set when no value crosses a site the masks can name.
+static uint32_t calleeSeatsOf(CFG& cfg, AnalysisManager& am, const Function* fn, RegClass c, uint32_t k) {
+    PhysRegSet calls;
+    std::unordered_map<VReg, PhysRegSet> ipaClobber;
+    computeAcrossCallClobberMasks(cfg, am, fileOf(c), ipaClobber, false, nullptr);
+    if (ipaClobber.empty()) {
+        calls = x64::kCallerSavedRegs.onlyFile(fileOf(c));
+    } else {
+        for (const auto& [vr, m] : ipaClobber) { (void)vr; calls |= m; }
+    }
+    PhysRegSet lost;
+    if (allocatableIn(calls, c, k) < k) lost |= calls;
     if (fn)
         for (const auto& pl : fn->asmBlockPayloads)
-            if (asmReservedGprs(pl) < kGpr) lost |= pl.pinned().onlyFile(RegCls::Gpr);
-    lost -= kFrameGprs;   // never allocatable here
-    return static_cast<uint32_t>(lost.count());
+            if (asmReserved(pl, fileOf(c)) < k) lost |= pl.pinned().onlyFile(fileOf(c));
+    const uint32_t seats = crossingSeats(lost, c, k);
+    CFG_DEBUG_PRINT("SiteSeats", "%s: %s callee seats %u of %u (%s; %zu crossing value(s))\n",
+                    fn ? fn->name.c_str() : "?", c == RegClass::GPR ? "gpr" : c == RegClass::XMM ? "vec" : "mask",
+                    seats, k, ipaClobber.empty() ? "no value crosses a refinable site: the ABI set"
+                                                 : "the union of the crossed sites' clobbers",
+                    ipaClobber.size());
+    return seats;
+}
+
+// The hard forbids of the values of `file` live across sites whose clobbers are narrower than
+// the caller-saved set (computeAcrossCallClobberMasks with hardSitesOnly), as colours within
+// `all`, added to `crossLost`. A value crossing a whole-set site is only steered to
+// callee-saved (the colourer may still seat it in a volatile and spill around the call), so it
+// takes nothing here; one crossing only narrower sites is FORBIDDEN their registers. Unless,
+// with the colours `crossLost` already holds for it, they leave it none: the colourer keeps
+// such a value must-callee as under the ABI set (refinementLeavesSeat), and so does this.
+static void addCrossingClobberColours(CFG& cfg, AnalysisManager& am, const Function* fn, RegCls file,
+                                      ColorSet all, std::unordered_map<VReg, ColorSet>& crossLost) {
+    std::unordered_map<VReg, PhysRegSet> hardClobber;
+    computeAcrossCallClobberMasks(cfg, am, file, hardClobber, true, nullptr);
+    const bool useRspColours = fn && fn->useRspAddressing;
+    for (const auto& [vr, m] : hardClobber) {
+        const ColorSet lost = (file == RegCls::Gpr ? x64::gprColorsOf(m, useRspColours) : x64::vecColorsOf(m)) & all;
+        const auto prior = crossLost.find(vr);
+        if (!refinementLeavesSeat(lost, prior == crossLost.end() ? ColorSet{} : prior->second, all)) {
+            CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit %s v%u kept must-callee: phys=0x%08x leaves no colour\n",
+                            fn ? fn->name.c_str() : "?", file == RegCls::Gpr ? "gpr" : "vec", vr.num(),
+                            m.fileMask(file));
+            continue;
+        }
+        if (!lost.empty()) crossLost[vr] |= lost;
+        CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit %s v%u loses phys=0x%08x colours=0x%08x\n",
+                        fn ? fn->name.c_str() : "?", file == RegCls::Gpr ? "gpr" : "vec", vr.num(),
+                        m.fileMask(file), lost.bits);
+    }
 }
 
 // The colours each GPR value may NOT hold (nonzero entries only): what every site it crosses
@@ -530,22 +599,15 @@ static std::unordered_map<VReg, ColorSet> crossingLostColours(CFG& cfg, Analysis
     static const bool crossingFit = kSpillCrossingFit.asBool();
     std::unordered_map<VReg, ColorSet> crossLost;
     if (!crossingFit) return crossLost;
-    std::unordered_map<VReg, PhysRegSet> hardClobber;
-    computeAcrossCallClobberMasks(cfg, am, hardClobber, true, nullptr);
+    addCrossingClobberColours(cfg, am, fn, RegCls::Gpr, allGprColours, crossLost);
     const bool useRspColours = fn && fn->useRspAddressing;
-    for (const auto& [vr, m] : hardClobber) {
-        const ColorSet lost = x64::gprColorsOf(m, useRspColours) & allGprColours;
-        if (!lost.empty()) crossLost[vr] = lost;
-        CFG_DEBUG_PRINT("BeladySpill", "%s: crossing-fit v%u loses phys=0x%04x colours=0x%04x\n",
-                        fn ? fn->name.c_str() : "?", vr.num(), m.fileMask(RegCls::Gpr), lost.bits);
-    }
     // An #asm block's pins: the colourer forbids them to every value crossing the block
     // (computeForbiddenGprColors), and implicitDefs cannot see a payload, so without this the
     // fit would leave one value more resident than the registers its crossers may use ("15 of
-    // 15 unavailable"). Not a block reserving every allocatable register: the per-block
-    // sub-budget already sends its crossers to memory there (calleeSeatsLost's rule).
+    // 15 unavailable"). Not a block reserving every allocatable register: the per-site rule
+    // already sends its crossers to memory there (calleeSeatsOf's rule).
     forEachAsmBlock(cfg, [&](CFGBlock& blk, size_t i, const AsmBlockPayload& pl) {
-        if (asmReservedGprs(pl) >= kGpr) return;
+        if (asmReserved(pl, RegCls::Gpr) >= kGpr) return;
         const ColorSet pins = x64::gprColorsOf(pl.pinned(), useRspColours) & allGprColours;
         if (pins.empty()) return;
         forEachLiveAcross(live, regional, &blk, i, [&](VReg v) {
@@ -603,48 +665,167 @@ static std::unordered_map<VReg, uint32_t> operandForbidSeatsOf(const CFG& cfg, c
         }
     }
     for (const auto& [v, m] : physForbid) {
-        // The frame registers are never allocatable here (as calleeSeatsLost).
+        // The frame registers are never allocatable here (as allocatableIn).
         const uint32_t n = static_cast<uint32_t>((m - kFrameGprs).count());
         if (n) operandForbidSeats[v] = n;
     }
     return operandForbidSeats;
 }
 
+// A register class's callee-saved constraint: the values confined to callee-saved registers
+// (collectCalleeConfined), and how many such registers the class has for them (calleeSeatsOf).
+// `bound` is what the seats are counted against: the confined values that cross a call that
+// binds them. One crossing cold calls alone is saved around those (emitSpillAroundCall) and may
+// sit in any register. `confined`, all of them, is the candidate set of the cold/transit rules.
+// No bound value: nothing to enforce. With some, zero seats is a real budget.
+struct CalleeSeats { VRegSet confined; VRegSet bound; uint32_t seats = 0; };
+
+// The budget the pressure model checks a class's bound values against.
+static uint32_t pressureBudgetOf(const CalleeSeats& cs) {
+    return cs.bound.empty() ? kNoPressureBudget : cs.seats;
+}
+
+// What a site leaves the values crossing it in registers: per class its seats (siteSeats), and
+// whether a vector wider than an xmm keeps none -- no register keeps an upper half across an ABI
+// call (Win64 saves only xmm6-15's low 128 bits), nor across a VZEROUPPER. `binds`: it leaves
+// some class fewer than its k, or a wide value nothing.
+struct SiteSeats {
+    std::array<uint32_t, kNumSpillClasses> seats{};
+    bool wideKeepsNone = false;
+    bool binds = false;
+};
+
+// A call that runs less often than its innermost loop iterates (a rarely taken arm, such as a
+// vector loop's far-argument lane call) binds nothing: the fallback brackets whatever crosses it,
+// a save and a restore on that arm alone (emitSpillAroundCall), and neither an eviction there nor
+// a drop at the loop's header beats that. Evicted, a value would come back on the hot path: a
+// reload there, or a constant recomputed in a new name that the join reconciles on the hot edge
+// (sin_f64: sixteen broadcast constants in all 32 zmm permuted every iteration). An #asm block
+// has no bracket, so it binds wherever it runs. The iterations are loopIterations, not the
+// header's frequency: at -O0 a header comparison bracketed a call made on every iteration and
+// saved and restored each invariant around it. Whether the call also holds its crossers to
+// callee-saved registers elsewhere is bindsItsCrossers' question, with a colder threshold.
+// Reads BlockFrequencyAnalysis, run by the caller.
+static bool bracketedColdCall(const Function* fn, const CFGBlock* B, const Instruction& I) {
+    if (fn && fn->asmPayloadOf(I)) return false;
+    const LoopInfo* L = B ? B->loop : nullptr;
+    if (!L || !L->header) return false;
+    const uint64_t iterations = loopIterations(L);
+    const bool cold = BlockFrequencyAnalysis::runsMoreOften(iterations, L->backEdgeSources.size(),
+                                                            BlockFrequencyAnalysis::freq(B), 1);
+    CFG_DEBUG_PRINT("SiteSeats", "  %s: call in #%zu at %llu, loop #%zu iterates %llu: %s\n",
+                    fn ? fn->name.c_str() : "?", B->id,
+                    static_cast<unsigned long long>(BlockFrequencyAnalysis::freq(B)), L->header->id,
+                    static_cast<unsigned long long>(iterations), cold ? "bracketed" : "binds");
+    return cold;
+}
+
+static SiteSeats seatsAtSite(const Function* fn, const CFGBlock* B, const Instruction& I,
+                             const std::array<uint32_t, kNumSpillClasses>& k, AnalysisManager& am) {
+    SiteSeats s;
+    for (size_t c = 0; c < kNumSpillClasses; ++c) s.seats[c] = k[c];
+    if (bracketedColdCall(fn, B, I)) return s;
+    for (RegClass c : {RegClass::GPR, RegClass::XMM, RegClass::MASK}) {
+        const size_t ci = classIndex(c);
+        s.seats[ci] = siteSeats(fn, I, c, k[ci], am);
+        if (s.seats[ci] < k[ci]) s.binds = true;
+    }
+    s.wideKeepsNone = fn && fn->holdsWideVectors() &&
+                      (InstrAccess::clobbersCallerSavedVectors(I) || InstrAccess::clobbersYmmUpperHalves(fn, I));
+    if (s.wideKeepsNone) s.binds = true;
+    return s;
+}
+
+// Per loop: per class, whether a site inside leaves the class no seat, and whether one leaves a
+// vector wider than an xmm none (seatsAtSite). A value held through such a loop keeps no register
+// across it: the sweep's per-site rule sends it to memory there.
+struct LoopSeatless {
+    std::array<bool, kNumSpillClasses> cls{};
+    bool wide = false;
+};
+using LoopSeatlessMap = std::unordered_map<const LoopInfo*, LoopSeatless>;
+
+static LoopSeatlessMap seatlessLoops(CFG& cfg, const Function* fn,
+                                     const std::array<uint32_t, kNumSpillClasses>& k, AnalysisManager& am) {
+    LoopSeatlessMap m;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->loop) continue;
+        for (const Instruction& I : blk->irBlock->instructions) {
+            const SiteSeats ss = seatsAtSite(fn, blk.get(), I, k, am);
+            if (!ss.binds) continue;
+            for (const LoopInfo* L = blk->loop; L; L = L->parent) {
+                LoopSeatless& ls = m[L];
+                for (size_t c = 0; c < kNumSpillClasses; ++c)
+                    if (ss.seats[c] == 0) ls.cls[c] = true;
+                if (ss.wideKeepsNone) ls.wide = true;
+            }
+        }
+    }
+    return m;
+}
+
+// Whether loop `L` holds a site leaving class `c` no seat.
+static bool seatlessIn(const LoopSeatlessMap& m, const LoopInfo* L, RegClass c) {
+    const auto it = L ? m.find(L) : m.end();
+    return it != m.end() && it->second.cls[classIndex(c)];
+}
+
+// Would the sweep's per-site rule evict anything? A site leaving a class s seats holds at most s
+// of the values crossing it in registers, whatever the total pressure, so the fast path's
+// "nothing exceeds k, so nothing is evicted" holds only where every site's crossers fit:
+// otherwise a double crossing a SysV call, or a parameter crossing a block that reserves every
+// GPR, reaches the colourer with no register to keep it.
+static bool siteCrossersOverBudget(CFG& cfg, const Function* fn, AnalysisManager& am,
+                                   const SsaLivenessResult& live, const RegionalLivenessResult* regional,
+                                   const std::array<uint32_t, kNumSpillClasses>& k) {
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable) continue;
+        const auto& ins = blk->irBlock->instructions;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            const SiteSeats ss = seatsAtSite(fn, blk.get(), ins[i], k, am);
+            if (!ss.binds) continue;
+            std::array<uint32_t, kNumSpillClasses> cross{};
+            bool wide = false;
+            forEachLiveAcross(live, regional, blk.get(), i, [&](VReg v) {
+                if (!x64::isVirtualReg(v)) return;
+                const RegClass c = classifyVreg(v, fn);
+                if (c == RegClass::XMM && ss.wideKeepsNone && widerThanXmm(fn->typeOf(v).bytes)) {
+                    wide = true;
+                    return;
+                }
+                ++cross[classIndex(c)];
+            });
+            if (wide) return true;
+            for (size_t c = 0; c < kNumSpillClasses; ++c)
+                if (cross[c] > ss.seats[c]) return true;
+        }
+    }
+    return false;
+}
+
 // The low-pressure fast path's scan: peak register demand per class, and whether it can
-// exceed the budget anywhere. Fills `acrossCallGpr` on the way.
+// exceed a budget anywhere: k, a class's callee-saved sub-budget, or a site's seats. `k` is
+// each class's register count; the vector demand is judged against `kScanXmm`.
 struct LowPressureScan { bool low; uint32_t peakGpr, peakXmm; };
-static LowPressureScan scanLowPressure(CFG& cfg, const Function* fn, const SsaLivenessResult* liveness,
-                                       const RegionalLivenessResult* regional, uint32_t kGpr,
-                                       uint32_t kXmm, uint32_t kMask, uint32_t calleeBudget,
-                                       VRegSet& acrossCallGpr) {
+static LowPressureScan scanLowPressure(CFG& cfg, const Function* fn, AnalysisManager& am,
+                                       const SsaLivenessResult* liveness,
+                                       const RegionalLivenessResult* regional,
+                                       const std::array<uint32_t, kNumSpillClasses>& k, uint32_t kScanXmm,
+                                       const std::array<CalleeSeats, kNumSpillClasses>& callee) {
     static const bool ptrace = kPressureTrace.asBool();
-    // Pre-pass : collect the set of GPR vregs whose live range crosses a
-    // full-clobber call (CALL / CALL_INDIRECT / DROP / CORO_YIELD).
-    // These vregs are ALL callee-saved-required : their coloring picks
-    // from the callee-saved sub-budget (NUM_CALLER_SAVED regs are off-
-    // limits), so effective k for them is k_gpr_ - NUM_CALLER_SAVED
-    // (=14-7=7 on Win64, =14-9=5 on SysV -- SysV has 2 fewer callee-saved
-    // GPRs because RSI/RDI are caller-saved there).
-    // Same criterion computeLiveAcrossCall uses ; replicated here so
-    // Belady can consult it before deciding "no spill needed".
-    //
-    // WHY : Belady's total-pressure-vs-k check misses this constraint.
-    // Total k is 14 (Win64 GPR); the sub-budget for callee-saved-
-    // required vregs is 7. A function with 8+ concurrent callee-saved-
-    // required live vregs looks fine to the total check (peak 10-11
-    // <= 14) but the colourer fails at coloring time because 8 vregs
-    // can't share the 7-reg callee-saved slots. So Belady spills some
-    // callee-saved-required vregs to memory until the sub-budget is
-    // met. Shared (register_pressure.h) so a pre-regalloc gate can ask
-    // which transit values this pass will keep resident.
-    collectAcrossConstraintGprs(cfg, fn, liveness, regional, acrossCallGpr);
     // The per-point peak-pressure walk is the shared model
     // (analyses/register_pressure.h) -- belady is its authoritative client.
-    // Policy = whole function, callee-saved sub-budget from acrossCallGpr,
+    // Policy = whole function, each class's callee-saved sub-budget over its bound values,
     // def-at-point on, early-exit on the provably-no-spill fast path.
-    PressureBudget bud{ kGpr, kXmm, calleeBudget, kMask };
+    const CalleeSeats& cg = callee[classIndex(RegClass::GPR)];
+    const CalleeSeats& cx = callee[classIndex(RegClass::XMM)];
+    const CalleeSeats& cm = callee[classIndex(RegClass::MASK)];
+    PressureBudget bud{ k[classIndex(RegClass::GPR)], kScanXmm, pressureBudgetOf(cg),
+                        k[classIndex(RegClass::MASK)], pressureBudgetOf(cx), pressureBudgetOf(cm) };
     PressurePolicy pol;
-    pol.calleeGpr = &acrossCallGpr;
+    pol.calleeGpr = &cg.bound;
+    pol.calleeXmm = &cx.bound;
+    pol.calleeMask = &cm.bound;
     pol.addDefAtPoint = true;
     // Early exit is a SPEED optimization for the "is this function provably spill-free"
     // question: the walk stops the instant either class exceeds k, because the answer is
@@ -666,7 +847,7 @@ static LowPressureScan scanLowPressure(CFG& cfg, const Function* fn, const SsaLi
     // nothing here, made testable by running the sweep anyway.
     static const bool fullSweep = kBeladyFullSweep.asBool();
     const bool low = !pr.overBudget && !fullSweep &&
-                     !asmCrossersOverBudget(cfg, fn, *liveness, regional, kGpr, kXmm);
+                     !siteCrossersOverBudget(cfg, fn, am, *liveness, regional, k);
     return LowPressureScan{ low, pr.peakGpr, pr.peakXmm };
 }
 
@@ -677,7 +858,7 @@ struct SpillDefs {
     std::unordered_map<VReg, const Instruction*> defOf;     // non-phi defs (remat roots)
     std::unordered_map<VReg, const CFGBlock*> defSite;      // where each value is defined
     std::unordered_map<VReg, InstrVec> rematChains;         // constant-rooted recomputes
-    std::unordered_map<VReg, RematFromLive> liveRemat;      // recomputes from live inputs
+    std::unordered_map<VReg, std::vector<RematFromLive>> liveRemat;   // recomputes from live inputs
 };
 
 // Rematerialization (LLVM InlineSpiller / Briggs PLDI'92): a value whose
@@ -705,7 +886,11 @@ struct SpillDefs {
 //
 // `liveRemat`: values recomputable FROM LIVE INPUTS at a reload point (GCC lra-remat): their
 // def is one cheap register-only op. Copies, for the same staleness reason as above.
-static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromLive, SpillDefs& d) {
+//
+// `argSlots`: with it, a load of an invariant parameter byte roots a chain too; its
+// recompute is that load, a reload with no store.
+static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromLive,
+                             const InvariantArgSlots* argSlots, SpillDefs& d) {
     const bool renderDefs = cfgDebugActive();
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
@@ -726,20 +911,203 @@ static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromL
         }
     }
     const DefLookup defLookup = defLookupOf(d.defOf);
+    const bool argTrace = argSlots && argRematTraceOn();
     for (auto& [v, in] : d.defOf) {
         (void)in;
         InstrVec chain;
-        if (collectRematChain(v, defLookup, chain))
+        if (collectRematChain(v, defLookup, argSlots, chain)) {
+            if (argTrace && rematChainLoads(chain))
+                std::fprintf(stderr, "[ArgRemat] %s: belady: v%u recomputes from %s\n",
+                             fn ? fn->name.c_str() : "?", v.num(), renderInstr(chain.front()).c_str());
             d.rematChains.emplace(v, std::move(chain));
+        }
     }
     if (rematFromLive)
         for (auto& [v, in] : d.defOf) {
-            (void)in;
-            RematFromLive form;
-            if (!d.rematChains.count(v) && rematFromLiveForm(v, d.defOf, fn, form))
-                d.liveRemat.emplace(v, std::move(form));
+            std::vector<RematFromLive> forms;
+            const bool chained = d.rematChains.count(v) > 0;
+            const bool formed = !chained && rematFromLiveForm(v, d.defOf, fn, forms);
+            CFG_DEBUG_PRINT("BeladySpill", "  live-remat v%d: %s (%s)\n", static_cast<int>(v.num()),
+                            chained ? "constant chain" : formed ? "forms" : "none", renderInstr(*in).c_str());
+            if (formed) d.liveRemat.emplace(v, std::move(forms));
         }
 }
+
+// CALLEE-SAVED DEMAND: how many callee-saved registers a class's confined values need is the
+// most of them live at any ONE point -- every point, not just the calls, since a value held
+// across a call needs its register over its whole range and SSA interference is chordal. So
+// taking values out of registers saves a register's save and restore only if that lowers the
+// peak: only if they are live at every point where the demand peaks (GCC's
+// `calculate_saved_nregs` and LLVM's "first time" question, approximated before colouring).
+// A register holds a VALUE, so copies of one value live together count once
+// (pressure-copy-values; `values` is the spiller's seatValues, identity when not built):
+// sending a copy to memory while its source keeps the register saves nothing.
+// The points are numbered through the function, a block's one more than its instructions. Each
+// confined value keeps the ranges of points it is live over, and a tree keeps the seats taken
+// at every point, so a question costs its values' ranges and not every live value at every
+// point: a table's constructor holds a value per row across its allocation.
+using PointRange = std::pair<size_t, size_t>;   // [first, second)
+
+// The union of `rs`, ascending, touching ranges joined.
+static std::vector<PointRange> joinedRanges(std::vector<PointRange> rs) {
+    std::sort(rs.begin(), rs.end());
+    std::vector<PointRange> out;
+    for (const PointRange& r : rs) {
+        if (!out.empty() && r.first <= out.back().second) out.back().second = std::max(out.back().second, r.second);
+        else out.push_back(r);
+    }
+    return out;
+}
+
+// A count per point: add over a range, read the largest (a segment tree, each node's `add_`
+// held for the whole of its range).
+class PointCounts {
+public:
+    explicit PointCounts(size_t points) {
+        while (n_ < points) n_ *= 2;
+        max_.assign(2 * n_, 0);
+        add_.assign(2 * n_, 0);
+    }
+    void add(PointRange r, int d) { addAt(1, 0, n_, r, d); }
+    int largest() const { return max_[1]; }
+
+private:
+    void addAt(size_t node, size_t lo, size_t hi, PointRange r, int d) {
+        if (r.first >= hi || r.second <= lo) return;
+        if (r.first <= lo && hi <= r.second) {
+            max_[node] += d;
+            add_[node] += d;
+            return;
+        }
+        const size_t mid = (lo + hi) / 2;
+        addAt(2 * node, lo, mid, r, d);
+        addAt(2 * node + 1, mid, hi, r, d);
+        max_[node] = std::max(max_[2 * node], max_[2 * node + 1]) + add_[node];
+    }
+    size_t n_ = 1;
+    std::vector<int> max_, add_;
+};
+
+class CalleeDemand {
+public:
+    // `isLiveAt(B, pp, v)` is the spiller's liveness.
+    template <class LiveAt>
+    CalleeDemand(const CFG& cfg, const VRegSet& confined, const ifrules::CopyValues& values, LiveAt isLiveAt)
+        : values_(&values), seats_(confined.empty() ? 0 : pointsOf(cfg)) {
+        if (confined.empty()) return;
+        size_t base = 0;
+        for (const auto& b : cfg.blocks) {
+            if (!b->reachable || !b->irBlock) continue;
+            const InstrVec& ins = b->irBlock->instructions;
+            std::unordered_map<VReg, size_t> since;   // a live value -> the point it became live at
+            auto look = [&](VReg v, size_t pp) {
+                const auto it = since.find(v);
+                const bool live = isLiveAt(b.get(), pp, v);
+                if (live && it == since.end()) since.emplace(v, base + pp);
+                if (!live && it != since.end()) {
+                    live_[v].push_back({it->second, base + pp});
+                    since.erase(it);
+                }
+            };
+            for (VReg v : confined) look(v, 0);
+            // Only an instruction's own registers change liveness over it, but for the values the
+            // edge rule holds live past a block's first terminator.
+            const size_t edgeFrom =
+                edgeSplitTailJmp(ins) == SIZE_MAX ? SIZE_MAX : InstrAccess::firstTerminatorPos(ins);
+            for (size_t pp = 1; pp <= ins.size(); ++pp) {
+                if (edgeFrom != SIZE_MAX && pp > edgeFrom) {
+                    for (VReg v : confined) look(v, pp);
+                    continue;
+                }
+                VRegList touched;
+                InstrAccess::getUses(ins[pp - 1], touched);
+                const VReg def = InstrAccess::getDef(ins[pp - 1]);
+                if (def != NO_REG) touched.push_back(def);
+                for (VReg v : touched)
+                    if (confined.count(v)) look(v, pp);
+            }
+            for (const auto& [v, from] : since) live_[v].push_back({from, base + ins.size() + 1});
+            if (phorm_verify::enabled()) checkBlock(*b, base, confined, isLiveAt);
+            base += ins.size() + 1;
+        }
+        for (const auto& [v, ranges] : live_) held_[values.rootOf(v)].push_back(v);
+        for (const auto& [root, copies] : held_)
+            for (const PointRange& r : rangesOf(copies, {})) seats_.add(r, 1);
+    }
+
+    VReg rootOf(VReg v) const { return values_->rootOf(v); }
+
+    // Takes `members` (a value, or a class that goes to memory as a unit) out of registers if
+    // that lowers the demand: the peak is positive and every point at the peak holds one of
+    // them. Else they stay, and it answers false. `peak` gets the peak before.
+    bool takeOut(const std::vector<VReg>& members, size_t& peak) {
+        peak = static_cast<size_t>(seats_.largest());
+        if (peak == 0) return false;
+        const std::unordered_set<VReg> out(members.begin(), members.end());
+        std::unordered_set<VReg> roots;
+        for (VReg m : members)
+            if (live_.count(m)) roots.insert(rootOf(m));
+        // A seat is freed where none of the value's other copies is live. Their ranges lie
+        // inside the value's.
+        std::vector<PointRange> freed;
+        for (VReg root : roots) {
+            const std::vector<PointRange> stay = rangesOf(held_.at(root), out);
+            size_t s = 0;
+            for (PointRange r : rangesOf(held_.at(root), {})) {
+                for (; s < stay.size() && stay[s].second <= r.second; ++s) {
+                    if (r.first < stay[s].first) freed.push_back({r.first, stay[s].first});
+                    r.first = stay[s].second;
+                }
+                if (r.first < r.second) freed.push_back(r);
+            }
+        }
+        for (const PointRange& r : freed) seats_.add(r, -1);
+        if (static_cast<size_t>(seats_.largest()) == peak) {
+            for (const PointRange& r : freed) seats_.add(r, 1);
+            return false;
+        }
+        for (VReg root : roots) std::erase_if(held_.at(root), [&](VReg v) { return out.count(v) > 0; });
+        return true;
+    }
+
+private:
+    static size_t pointsOf(const CFG& cfg) {
+        size_t n = 0;
+        for (const auto& b : cfg.blocks)
+            if (b->reachable && b->irBlock) n += b->irBlock->instructions.size() + 1;
+        return n;
+    }
+
+    // Where a copy in `copies` and not in `without` is live.
+    std::vector<PointRange> rangesOf(const std::vector<VReg>& copies, const std::unordered_set<VReg>& without) const {
+        std::vector<PointRange> rs;
+        for (VReg v : copies)
+            if (!without.count(v)) rs.insert(rs.end(), live_.at(v).begin(), live_.at(v).end());
+        return joinedRanges(std::move(rs));
+    }
+
+    // The block's ranges against its liveness asked at every point.
+    template <class LiveAt>
+    void checkBlock(const CFGBlock& b, size_t base, const VRegSet& confined, LiveAt isLiveAt) const {
+        for (VReg v : confined) {
+            const auto it = live_.find(v);
+            for (size_t pp = 0; pp <= b.irBlock->instructions.size(); ++pp) {
+                bool in = false;
+                if (it != live_.end())
+                    for (const PointRange& r : it->second) in = in || (r.first <= base + pp && base + pp < r.second);
+                if (in != isLiveAt(&b, pp, v))
+                    throw std::logic_error("CalleeDemand: v" + std::to_string(v.num()) + " is " +
+                                           (in ? "in" : "not in") + " its ranges at " + blockId(&b) + " point " +
+                                           std::to_string(pp) + ", which liveness denies");
+            }
+        }
+    }
+
+    const ifrules::CopyValues* values_;
+    std::unordered_map<VReg, std::vector<PointRange>> live_;   // each confined value's points
+    std::unordered_map<VReg, std::vector<VReg>> held_;         // a value -> its copies in registers
+    PointCounts seats_;
+};
 
 // CALL-SPLIT APPROVAL -- GCC IRA's caller- vs callee-saved trade, by frequency. Holding a
 // value in a callee-saved register costs a save + restore per function ENTRY; splitting
@@ -752,12 +1120,15 @@ static void collectSpillDefs(const CFG& cfg, const Function* fn, bool rematFromL
 // A value is approved only if every crossing can take the recompute -- one crossing left
 // unsplit keeps the register and pays the recomputes for nothing. x86 LLVM never splits
 // for this at all (CSRCost 0); GCC does, which is the reference here.
+// One register class at a time: `confined` is its values confined to callee-saved seats
+// (CalleeSeats::confined), and a callee-saved vector register on Win64 costs its save and
+// restore at entry as a GPR does. SysV's vector values confine nothing (no callee-saved XMM).
 // `isLiveAt(B, pp, v)` is the spiller's liveness, `splittableAt(B, i, v)` whether v can be
 // recomputed right after the call at (B, i).
 template <class LiveAt, class Splittable>
 static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
-                                                  const VRegSet& acrossCallGpr,
-                                                  const std::unordered_map<VReg, RematFromLive>& liveRemat,
+                                                  const VRegSet& confined, const ifrules::CopyValues& values,
+                                                  const std::unordered_map<VReg, std::vector<RematFromLive>>& liveRemat,
                                                   LiveAt isLiveAt, Splittable splittableAt) {
     std::unordered_set<VReg> splitApproved;
     struct CallSite { CFGBlock* B; size_t i; double freq; std::vector<VReg> across; };
@@ -769,23 +1140,15 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
             entryFreq = static_cast<double>(BlockFrequencyAnalysis::freq(b.get()));
             break;
         }
-    // The across-call values live at each point, consecutive equal sets collapsed.
-    std::vector<std::vector<VReg>> demandPoints;
+    CalleeDemand demand(cfg, confined, values, isLiveAt);
     for (auto& b : cfg.blocks) {
         if (!b->reachable || !b->irBlock) continue;
         const auto& ins = b->irBlock->instructions;
-        for (size_t pp = 0; pp <= ins.size(); ++pp) {
-            std::vector<VReg> live;
-            for (VReg v : acrossCallGpr)
-                if (isLiveAt(b.get(), pp, v)) live.push_back(v);
-            if (!live.empty() && (demandPoints.empty() || demandPoints.back() != live))
-                demandPoints.push_back(std::move(live));
-        }
         for (size_t i = 0; i < ins.size(); ++i) {
             if (!InstrAccess::isFullClobberCall(ins[i].op)) continue;
             CallSite cs{b.get(), i, static_cast<double>(BlockFrequencyAnalysis::freq(b.get())), {}};
             const VReg callDef = InstrAccess::getDef(ins[i]);
-            for (VReg v : acrossCallGpr)
+            for (VReg v : confined)
                 if (v != callDef && isLiveAt(b.get(), i + 1, v)) cs.across.push_back(v);
             if (cfgDebugActive()) {
                 std::string s;
@@ -796,40 +1159,47 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
             callSites.push_back(std::move(cs));
         }
     }
-    // Candidates: every crossing splittable; cost = recomputes by frequency.
-    std::vector<std::pair<double, VReg>> cands;
-    for (auto& [v, form] : liveRemat) {
-        (void)form;
-        if (!acrossCallGpr.count(v)) continue;
-        double cost = 0.0;
-        bool ok = true, crosses = false;
-        for (const CallSite& cs : callSites) {
-            if (std::find(cs.across.begin(), cs.across.end(), v) == cs.across.end()) continue;
-            crosses = true;
-            if (!splittableAt(cs.B, cs.i, v)) { ok = false; break; }
-            cost += cs.freq;
+    // Candidates are VALUES: a register is freed only when every copy of the value held across
+    // the calls leaves it (an -O0 copy `movsd x139, x138` crosses beside its source), so the
+    // copies are split together or not at all, at the sum of their recomputes.
+    struct ValueCand { double cost = 0.0; bool ok = true; std::vector<VReg> members; };
+    std::unordered_map<VReg, ValueCand> byValue;
+    struct Crossing { double cost = 0.0; bool ok = true; };
+    std::unordered_map<VReg, Crossing> crossings;
+    for (const CallSite& cs : callSites)
+        for (VReg v : cs.across) {
+            Crossing& c = crossings.try_emplace(v, Crossing{0.0, liveRemat.count(v) > 0}).first->second;
+            if (c.ok && !splittableAt(cs.B, cs.i, v)) c.ok = false;
+            c.cost += cs.freq;
         }
-        if (ok && crosses && cost < 2.0 * entryFreq) cands.push_back({cost, v});
+    for (VReg v : confined) {
+        const auto crossing = crossings.find(v);
+        if (crossing == crossings.end()) continue;
+        const auto [cost, ok] = crossing->second;
+        CFG_DEBUG_PRINT("BeladySpill", "  split-candidate v%d: splittable=%d cost %.0f vs 2x entry %.0f\n",
+                        static_cast<int>(v.num()), ok ? 1 : 0, cost, 2.0 * entryFreq);
+        ValueCand& vc = byValue[values.rootOf(v)];
+        vc.cost += cost;
+        vc.ok = vc.ok && ok;
+        vc.members.push_back(v);
     }
+    std::vector<std::pair<double, VReg>> cands;   // (cost, value root)
+    for (auto& [root, vc] : byValue)
+        if (vc.ok && vc.cost < 2.0 * entryFreq) {
+            std::sort(vc.members.begin(), vc.members.end());
+            cands.push_back({vc.cost, root});
+        }
     std::sort(cands.begin(), cands.end());
     // Greedy, cheapest first: a value is approved while it is still marginal, i.e. live
     // at every point of the CURRENT peak once the already-approved values are gone.
-    for (auto& [cost, v] : cands) {
+    for (auto& [cost, root] : cands) {
+        const std::vector<VReg>& members = byValue.at(root).members;
         size_t peak = 0;
-        auto liveCount = [&](const std::vector<VReg>& live) {
-            size_t n = 0;
-            for (VReg x : live) if (!splitApproved.count(x)) ++n;
-            return n;
-        };
-        for (const auto& live : demandPoints) peak = std::max(peak, liveCount(live));
-        bool marginal = peak > 0;
-        for (const auto& live : demandPoints)
-            if (liveCount(live) == peak && std::find(live.begin(), live.end(), v) == live.end())
-                marginal = false;
-        CFG_DEBUG_PRINT("BeladySpill", "  split-approve v%d: cost %.0f vs 2x entry %.0f,"
-                        " marginal=%d (peak %zu)\n", static_cast<int>(v.num()), cost, 2.0 * entryFreq,
-                        marginal ? 1 : 0, peak);
-        if (marginal) splitApproved.insert(v);
+        const bool marginal = demand.takeOut(members, peak);
+        CFG_DEBUG_PRINT("BeladySpill", "  split-approve value v%d (%zu copies): cost %.0f vs 2x entry %.0f,"
+                        " marginal=%d (peak %zu)\n", static_cast<int>(root.num()), members.size(), cost,
+                        2.0 * entryFreq, marginal ? 1 : 0, peak);
+        if (marginal) splitApproved.insert(members.begin(), members.end());
     }
     return splitApproved;
 }
@@ -841,7 +1211,7 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
 static std::unordered_map<VReg, InstrVec> ymmBroadcastsOfGpr(const Function* fn, const SpillDefs& d) {
     std::unordered_map<VReg, InstrVec> ymmFromGpr;
     for (auto& [v, in] : d.defOf) {
-        if (in->op != Op::VPBROADCASTB_RR || !widerThanXmm(fn->typeOf(v).bytes) || d.rematChains.count(v))
+        if ((in->op != Op::VPBROADCASTB_RR && in->op != Op::VPBROADCASTW_RR) || !widerThanXmm(fn->typeOf(v).bytes) || d.rematChains.count(v))
             continue;
         auto lift = d.defOf.find(in->rs1);
         if (lift == d.defOf.end()) continue;
@@ -1033,6 +1403,17 @@ static std::unordered_map<VReg, VReg> backEdgePhiInputs(const CFG& cfg) {
     return phiInputToResult;
 }
 
+// Bisection: the memory-residency cost model only in functions whose name contains one of a
+// comma list (empty = every function), as spill-policy-fns is for the spill policies.
+Flag kMemCostModelFns{"mem-cost-model-fns", FlagTier::Debug, CacheImpact::ModuleOutput, "",
+    "bisection: apply mem-cost-model only in functions whose name contains one of these comma-separated strings"};
+
+static bool memCostModelApplies(const Function* fn) {
+    static const std::string fns = kMemCostModelFns.asStr();
+    if (fns.empty()) return true;
+    return containsAnyListed(fns, fn ? fn->name.c_str() : "");
+}
+
 // kSpillPolicyFns (bisection) confines the gated spill policies to the listed functions: does
 // it admit `fn`? Empty = every function.
 static bool spillPolicyApplies(const Function* fn) {
@@ -1169,8 +1550,8 @@ struct LoopRegionCosts { double spillInside, spillOutside, moveBetween, memLoad;
 static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand, uint32_t k,
                                   const Function* fn, PhiSlotClasses& phiSlots, const VRegSet& cand,
                                   const std::unordered_map<VReg, double>& readWeight,
-                                  const LoopRegionCosts& border, uint32_t calleeBudget,
-                                  const VRegSet& acrossCallGpr, const SsaLivenessResult& liveness,
+                                  const LoopRegionCosts& border, const CalleeSeats& callee,
+                                  bool seatless, const SsaLivenessResult& liveness,
                                   const RegionalLivenessResult* regional,
                                   std::unordered_map<const LoopInfo*, std::unordered_set<VReg>>& loopPinnedClass) {
     // Grouped by phi CONGRUENCE CLASS, not by SSA name.
@@ -1242,20 +1623,24 @@ static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand
     // loop containing a call and is why `k - demand` alone
     // over-commits. A value kept resident for the whole region is by
     // construction live ACROSS every call in that region, so it needs
-    // a callee-saved seat -- exactly the constraint `calleeBudget`
-    // (k_gpr - seatsLost) already expresses, and which the
+    // a callee-saved seat -- exactly the constraint the class's seats
+    // (CalleeSeats) already express, and which the
     // colourer will enforce whatever this decision says: exceed it
     // and colouring fails outright. So the number keepable is
-    // calleeBudget minus the across-call values the body itself needs.
+    // the seats less the confined values the body itself needs.
     // (Measured: it keeps the same classes gcc keeps for callpress's loop,
-    // with no per-kernel slack constant.)
+    // with no per-kernel slack constant.) A loop holding a site that leaves
+    // the class no seat (`seatless`: a SysV call for the vector values) keeps
+    // none: the sweep's per-site rule sends whatever crosses it to memory.
     //
     // gcc needs no such term because its temporaries are allocnos too
     // -- they conflict with the carried values in the interference
     // graph, so the colouring reserves the room. Phorm decides
     // residency before colouring, so the bound must be stated.
     uint32_t budget = demand >= k ? 0 : (k - demand);
-    if (c == RegClass::GPR && calleeBudget > 0) {
+    if (seatless) {
+        budget = 0;
+    } else if (!callee.bound.empty()) {
         uint32_t acrossDemand = 0;
         for (CFGBlock* LB : L->blocks) {
             if (!LB || !LB->reachable || !LB->irBlock) continue;
@@ -1264,14 +1649,14 @@ static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand
                 uint32_t n = 0;
                 auto cnt = [&](VReg vv) {
                     if (!x64::isVirtualReg(vv) || cand.count(vv)) return;
-                    if (acrossCallGpr.count(vv)) ++n;
+                    if (callee.bound.count(vv)) ++n;
                 };
                 forEachLiveVReg(liveness, regional, LB, i, cnt);
                 acrossDemand = std::max(acrossDemand, n);
             }
         }
         const uint32_t seats =
-            acrossDemand >= calleeBudget ? 0u : (calleeBudget - acrossDemand);
+            acrossDemand >= callee.seats ? 0u : (callee.seats - acrossDemand);
         budget = std::min(budget, seats);
     }
     // The RANKING itself: when kept counts and pin-violation signals are
@@ -1331,7 +1716,8 @@ static void decideLoopStableResidency(
         CFG& cfg, const Function* fn, const SsaLivenessResult& liveness,
         const RegionalLivenessResult* regional, bool useBfi, PhiSlotClasses& phiSlots,
         const std::unordered_map<size_t, BeladyHeaderPhis>& headerPhiInfo, uint32_t kGpr,
-        uint32_t kXmm, uint32_t calleeBudget, const VRegSet& acrossCallGpr, const VRegSet& xmmBelow16,
+        uint32_t kXmm, const std::array<CalleeSeats, kNumSpillClasses>& callee,
+        const LoopSeatlessMap& loopSeatless, const VRegSet& xmmBelow16,
         std::unordered_map<const LoopInfo*, BeladyWSet>& loopPinned,
         std::unordered_map<const LoopInfo*, std::unordered_set<VReg>>& loopPinnedClass) {
     // Per-class READ weight: the references that would cost an actual LOAD
@@ -1482,11 +1868,13 @@ static void decideLoopStableResidency(
                                       kRegMove * (entryFreq + exitFreq), kMemLoad };
         BeladyWSet w;
         w.gpr = chooseLoopResident(L, RegClass::GPR, demandG, kGpr, fn, phiSlots, cand, readWeight,
-                                   border, calleeBudget, acrossCallGpr, liveness, regional,
+                                   border, callee[classIndex(RegClass::GPR)],
+                                   seatlessIn(loopSeatless, L, RegClass::GPR), liveness, regional,
                                    loopPinnedClass);
         const uint32_t kXmmLoop = loopBelow16 ? std::min<uint32_t>(kXmm, x64::NUM_XMM_REGS) : kXmm;
         w.xmm = chooseLoopResident(L, RegClass::XMM, demandX, kXmmLoop, fn, phiSlots, cand, readWeight,
-                                   border, calleeBudget, acrossCallGpr, liveness, regional,
+                                   border, callee[classIndex(RegClass::XMM)],
+                                   seatlessIn(loopSeatless, L, RegClass::XMM), liveness, regional,
                                    loopPinnedClass);
         loopPinned[L] = std::move(w);
 
@@ -1665,7 +2053,8 @@ static void tallyMemCosts(CFG& cfg, FreqOf freqOf, const std::unordered_map<VReg
 }
 
 // ------------------------------------------------------------------
-// MEMORY-RESIDENCY COST MODEL (PHORM_MEM_COST_MODEL, default OFF)
+// MEMORY-RESIDENCY COST MODEL (PHORM_MEM_COST_MODEL, default on; its per-region half,
+// PHORM_MEM_COST_REGION_DROPS, default off)
 // ------------------------------------------------------------------
 // gcc accumulates TWO costs per value --
 // register (`ALLOCNO_HARD_REG_COSTS`) and MEMORY (`ALLOCNO_MEMORY_COST`,
@@ -1741,7 +2130,8 @@ static void tallyMemCosts(CFG& cfg, FreqOf freqOf, const std::unordered_map<VReg
 template <class FreqOf, class LoopEntryFreq>
 static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf,
                                      LoopEntryFreq loopEntryFreq, const VRegSet& acrossCallGpr,
-                                     const VRegSet& unspillable,
+                                     const VRegSet& acrossCallXmm, CalleeDemand gprDemand,
+                                     CalleeDemand xmmDemand, const VRegSet& unspillable,
                                      const std::unordered_map<VReg, InstrVec>& rematChains,
                                      const VRegSet* forcedSpill,
                                      const std::unordered_map<VReg, std::string>& defRender,
@@ -1803,19 +2193,28 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
         // frequency, exit_cost from `[1]` at exit frequency.
         const double calleeSaveCost =
             kMemMoveCost * entryFreq + kMemMoveCost * exitFreq;
+        // Either file: a Win64 vector value across a call is confined to xmm6-15, whose save
+        // and restore cost what a GPR's do. SysV's confine nothing (no callee-saved XMM), so
+        // there a vector value is charged nothing and never goes to memory here. The files'
+        // values never share a number, so a class is in at most one of the two sets.
+        auto acrossCall = [&](VReg v) { return acrossCallGpr.count(v) > 0 || acrossCallXmm.count(v) > 0; };
         auto regCostOf = [&](VReg rep) -> double {
             auto it = classMembers.find(rep);
             if (it == classMembers.end())
-                return acrossCallGpr.count(rep) ? calleeSaveCost : 0.0;
+                return acrossCall(rep) ? calleeSaveCost : 0.0;
             for (VReg m : it->second)
-                if (acrossCallGpr.count(m)) return calleeSaveCost;
+                if (acrossCall(m)) return calleeSaveCost;
             return 0.0;
         };
 
         auto eligibleValue = [&](VReg v) -> bool {
             if (!x64::isVirtualReg(v)) return false;
             if (unspillable.count(v)) return false;
-            if (classifyVreg(v, fn) != RegClass::GPR) return false;
+            // A vector value wider than an xmm keeps no callee-saved register across a call
+            // (Win64 saves only the low 128 bits), so no seat is at stake for it.
+            const RegClass c = classifyVreg(v, fn);
+            if (c == RegClass::MASK) return false;
+            if (c == RegClass::XMM && widerThanXmm(fn->typeOf(v).bytes)) return false;
             // A rematerializable value is recomputed, never stored: memory
             // residency is strictly worse for it, whatever the costs say.
             if (rematChains.count(v)) return false;
@@ -1835,31 +2234,81 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
                 if (!eligibleValue(m)) return false;
             return true;
         };
-        // ONE comparison per class, gcc's: `if (min_full_cost > mem_cost)`.
-        // No ordering, no rounds, no interaction between the decisions --
-        // assign_hard_reg decides each allocno against its OWN two costs, and
-        // the only thing that couples the decisions there is register
-        // availability, which Belady handles below.
+        // ONE comparison per class, gcc's: `if (min_full_cost > mem_cost)`. The
+        // register side's charge is real only for a class whose leaving frees a
+        // callee-saved register (lowersCalleeDemand): one held across the calls
+        // beside another that keeps the register would pay its loads and save
+        // nothing (tre_fp's `n` on SysV, measured +3.7%). gcc asks the same
+        // (`calculate_saved_nregs`). So the decisions couple through the demand:
+        // cheapest memory cost first, each value taken while it still lowers it.
         size_t candidates = 0;
         std::vector<VReg> reps;
         for (const auto& [rep, ms] : classMembers) { (void)ms; reps.push_back(rep); }
         for (const auto& [v, c] : memCost)
             if (!classMembers.count(v)) { (void)c; reps.push_back(v); }
-        // Deterministic order: the decisions are independent, but the TRACE and
-        // any future tie-break must not depend on hash iteration order.
+        // Deterministic order: the TRACE and the tie-break must not depend on
+        // hash iteration order.
         std::sort(reps.begin(), reps.end());
-        for (VReg rep : reps) {
-            if (!eligible(rep)) continue;
-            ++candidates;
+        auto memCostOf = [&](VReg rep) {
             auto mc = memCost.find(rep);
-            const double mem = (mc == memCost.end() ? 0.0 : mc->second);
-            const double reg = regCostOf(rep);
-            if (!(reg > mem)) continue;
-            costResident.insert(rep);
-            auto memIt = classMembers.find(rep);
-            if (memIt != classMembers.end())
-                for (VReg m : memIt->second) costResident.insert(m);
-            if (cfgDebugActive()) {
+            return mc == memCost.end() ? 0.0 : mc->second;
+        };
+        auto membersOf = [&](VReg rep) {
+            std::vector<VReg> ms{rep};
+            auto it = classMembers.find(rep);
+            if (it != classMembers.end())
+                for (VReg m : it->second) if (m != rep) ms.push_back(m);
+            return ms;
+        };
+        // The unit is the VALUE a register holds: classes whose across-call members are copies
+        // of one value (an -O0 `movsd x139, x138` beside its source) free a register only
+        // together, so they go to memory together, at the sum of their memory costs, or not
+        // at all -- and not at all if one of them is ineligible.
+        struct ValueGroup { double mem = 0.0; bool ok = true; std::vector<VReg> reps; };
+        std::unordered_map<VReg, size_t> groupOfRoot;
+        std::vector<ValueGroup> groups;
+        for (VReg rep : reps) {
+            if (!(regCostOf(rep) > 0.0)) continue;   // not across a call: no register to free
+            const bool ok = eligible(rep);
+            if (ok) ++candidates;
+            size_t g = groups.size();
+            for (VReg m : membersOf(rep)) {
+                if (!acrossCall(m)) continue;
+                auto it = groupOfRoot.find(gprDemand.rootOf(m));
+                if (it != groupOfRoot.end()) { g = it->second; break; }
+            }
+            if (g == groups.size()) groups.push_back(ValueGroup{});
+            for (VReg m : membersOf(rep))
+                if (acrossCall(m)) groupOfRoot.emplace(gprDemand.rootOf(m), g);
+            groups[g].mem += memCostOf(rep);
+            groups[g].ok = groups[g].ok && ok;
+            groups[g].reps.push_back(rep);
+        }
+        std::vector<size_t> cheaper;   // groups whose memory beats the register's charge
+        for (size_t g = 0; g < groups.size(); ++g)
+            if (groups[g].ok && calleeSaveCost > groups[g].mem) cheaper.push_back(g);
+        std::stable_sort(cheaper.begin(), cheaper.end(),
+                         [&](size_t a, size_t b) { return groups[a].mem < groups[b].mem; });
+        for (size_t g : cheaper) {
+            std::vector<VReg> members;
+            for (VReg rep : groups[g].reps)
+                for (VReg m : membersOf(rep)) members.push_back(m);
+            const VReg lead = groups[g].reps.front();
+            CalleeDemand& demand = classifyVreg(lead, fn) == RegClass::XMM ? xmmDemand : gprDemand;
+            size_t peak = 0;
+            if (!demand.takeOut(members, peak)) {
+                CFG_DEBUG_PRINT("BeladySpill", "  cost-model value v%d (%zu classes) declined: memCost=%.3g < regCost=%.3g,"
+                                " but its register stays taken (callee-saved peak %zu)\n",
+                                static_cast<int>(lead.num()), groups[g].reps.size(), groups[g].mem,
+                                calleeSaveCost, peak);
+                continue;
+            }
+            for (VReg m : members) costResident.insert(m);
+            CFG_DEBUG_PRINT("BeladySpill", "  cost-model value v%d (%zu classes) -> MEMORY: memCost=%.3g < regCost=%.3g\n",
+                            static_cast<int>(lead.num()), groups[g].reps.size(), groups[g].mem, calleeSaveCost);
+            if (!cfgDebugActive()) continue;
+            for (VReg rep : groups[g].reps) {
+                auto memIt = classMembers.find(rep);
                 auto dr = defRender.find(rep);
                 CFG_DEBUG_PRINT("BeladySpill",
                     "  cost-model class v%d (%zu values) -> MEMORY "
@@ -1867,7 +2316,7 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
                     "width-blocked=%u across-call=1) rep def: %s\n",
                     static_cast<int>(rep.num()),
                     memIt == classMembers.end() ? size_t(1) : memIt->second.size(),
-                    reg, mem, (unsigned)sizeOf(rep),
+                    regCostOf(rep), memCostOf(rep), (unsigned)sizeOf(rep),
                     foldedUses.count(rep) ? foldedUses[rep] : 0u,
                     loadedUses.count(rep) ? loadedUses[rep] : 0u,
                     widthBlocked.count(rep) ? widthBlocked[rep] : 0u,
@@ -1930,6 +2379,7 @@ struct BeladyRun {
     uint32_t& maxPressureXmm_;
     uint32_t& numRemats_;
     const VRegSet*& forcedSpill_;
+    const InvariantArgSlots*& argSlots_;
     const MemPinCandidates*& memPinCandidates_;
     VRegSet& dynamicPinned_;
     VRegToVReg& freshToOrig_;
@@ -1942,7 +2392,7 @@ struct BeladyRun {
           numSpillsMask_(s.numSpillsMask_), numReloadsMask_(s.numReloadsMask_),
           maxSlot_(s.maxSlot_), maxPressureGpr_(s.maxPressureGpr_),
           maxPressureXmm_(s.maxPressureXmm_), numRemats_(s.numRemats_),
-          forcedSpill_(s.forcedSpill_), memPinCandidates_(s.memPinCandidates_),
+          forcedSpill_(s.forcedSpill_), argSlots_(s.argSlots_), memPinCandidates_(s.memPinCandidates_),
           dynamicPinned_(s.dynamicPinned_), freshToOrig_(s.freshToOrig_),
           entryLiveInSpillSlots_(s.entryLiveInSpillSlots_) {}
 
@@ -1956,11 +2406,14 @@ struct BeladyRun {
     const RegionalLivenessResult* regional = nullptr;
     NextUseDistanceAnalysis nud;        // built lazily, by ensureNud
     bool nudBuilt = false;
-    VRegSet acrossCallGpr;
+    // Each class's callee-saved constraint, indexed by classIndex (CalleeSeats).
+    std::array<CalleeSeats, kNumSpillClasses> callee{};
+    // The GPR class's confined values, which its cold/transit rules also take as their candidates.
+    VRegSet& acrossCallGpr = callee[classIndex(RegClass::GPR)].confined;
+    const CalleeSeats& calleeOf(RegClass c) const { return callee[classIndex(c)]; }
+    LoopSeatlessMap loopSeatless;
     // GCC lra-remat's recompute-from-live-inputs, and the split around a call built on it.
     const bool rematFromLive = kSpillRematFromLive.asBool();
-    uint32_t seatsLost = 0;
-    uint32_t calleeBudget = 0;
     ColorSet allGprColours{};
     ColorSet allXmmColours{};
     // The colours each constrained value may not hold: a GPR's crossing clobbers
@@ -1973,13 +2426,16 @@ struct BeladyRun {
     std::vector<ColorSet> hallAllowed;  // setFits' scratch
     std::unordered_map<VReg, uint32_t> operandForbidSeats;
     uint32_t lowPeakGpr = 0, lowPeakXmm = 0;
+    // The low-pressure scan's verdict, for the fast path `run` takes once the cost model
+    // (in prescanLoops) has had its say.
+    bool lowPressureRun = false;
     bool ymmFn = false;
     SpillDefs spillDefs;
     const std::unordered_map<VReg, std::string>& defRender = spillDefs.render;
     const std::unordered_map<VReg, size_t>& debugUseCount = spillDefs.useCount;
     const std::unordered_map<VReg, const CFGBlock*>& defSiteBlock = spillDefs.defSite;
     std::unordered_map<VReg, InstrVec>& rematChains = spillDefs.rematChains;
-    const std::unordered_map<VReg, RematFromLive>& liveRematDef = spillDefs.liveRemat;
+    const std::unordered_map<VReg, std::vector<RematFromLive>>& liveRematDef = spillDefs.liveRemat;
     size_t numLiveRemats = 0;
     size_t numCallSplits = 0;
     std::unordered_map<size_t, std::unordered_set<VReg>> liveOutOf;   // inLiveOut's cache
@@ -2016,7 +2472,8 @@ struct BeladyRun {
     std::unordered_map<size_t, std::unordered_map<VReg, double>>& memCostInLoop = memCosts.memCostInLoop;
     std::unordered_map<size_t, double>& loopBorderCost = memCosts.loopBorderCost;   // by header id
     std::unordered_map<VReg, VReg>& costClassOf = memCosts.costClassOf;            // member -> rep
-    const bool costModelOn = kMemCostModel.asBool();
+    const bool costModelOn = kMemCostModel.asBool() && memCostModelApplies(fn);
+    const bool costRegionDropsOn = costModelOn && kMemCostRegionDrops.asBool();
     std::unordered_map<size_t, VRegSet> usedInLoopByHeader;
     std::unordered_map<size_t, VRegSet> definedInLoopByHeader;
     std::unordered_map<size_t, BeladyHeaderPhis> headerPhiInfo;
@@ -2096,6 +2553,9 @@ struct BeladyRun {
     CFGBlock* currentEdge(CFGBlock* P, CFGBlock* S);
     VRegSet memoryPhisAtDef();
     static void eraseAll(std::vector<Site>& sites);
+    // The constants the const hoist moved to a preheader's tail.
+    VRegSet hoistedConstants;
+    size_t dropStorePos(CFGBlock* P, VReg v);
     void collectDropStores();
     void dropUnheldStores();
     void indexSlotEvents();
@@ -2160,13 +2620,24 @@ struct BeladyRun {
     void dropDead(BlockSweep& s, size_t pp);
     void ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSet& excluded, VReg incoming);
     void traceEvictScan(CFGBlock* B, const VRegSet& W, size_t pp, uint32_t k, const char* driverName,
-                        const VRegSet& excluded, bool subBudgetDriving, bool crossDriving,
-                        VReg victim);
+                        const VRegSet& excluded, const VRegSet& confined, bool subBudgetDriving,
+                        bool crossDriving, VReg victim);
     void storeEvicted(BlockSweep& s, size_t at, size_t pp);
     void recordPressure(BlockSweep& s, size_t pp);
     void sweepInstr(BlockSweep& s, size_t i);
     void seatUses(BlockSweep& s, size_t i);
     void splitAroundCall(BlockSweep& s, size_t i);
+    const InstrVec* ymmRecomputeAfter(const BlockSweep& s, size_t i, VReg v);
+    // Whether a value of v's class and width held through loop L meets a site there that
+    // leaves it no register (loopSeatless).
+    bool seatlessThrough(const LoopInfo* L, VReg v) const {
+        const RegClass c = classifyVreg(v, fn);
+        if (seatlessIn(loopSeatless, L, c)) return true;
+        if (c != RegClass::XMM || !L) return false;
+        const auto it = loopSeatless.find(L);
+        return it != loopSeatless.end() && it->second.wide && widerThanXmm(fn->typeOf(v).bytes);
+    }
+    void enforceSiteSeats(BlockSweep& s, size_t i);
     void seatDef(BlockSweep& s, size_t i, size_t instrAt);
     void finishBlock(BlockSweep& s);
 
@@ -2183,6 +2654,7 @@ struct BeladyRun {
     void placeEdgeCode();
     void storeAtDrops();
     void reconstructAndCheck();
+    void dropDeadSplitOriginals();
 
     // ---- the run-wide helpers (see each definition) ----
     void ensureNud();
@@ -2203,6 +2675,16 @@ struct BeladyRun {
     std::vector<BlockShape> blockShape;
     const BlockShape& shapeOf(const CFGBlock* blk);
     bool writesAllFlags(const Instruction& in);
+    // What splittableAt's last call is followed by, kept for the next value asked about there.
+    // Recomputed, as BlockShape is, when the block's instruction vector is replaced or resized.
+    struct AfterCall {
+        const Instruction* data = nullptr;
+        size_t n = 0;
+        size_t call = 0;
+        bool callFollows = false;   // another call follows in the block
+        VRegSet reads;              // read up to it, its own operands included, or to the block's end
+    };
+    AfterCall afterCall;
     bool splittableAt(CFGBlock* B, size_t i, VReg v);
     VReg slotClassFind(VReg v) { return phiSlots.find(v); }
     int32_t slotForVreg(VReg v0);
@@ -2261,6 +2743,10 @@ struct BeladyRun {
     uint32_t seatsWith(const VRegSet& W, VReg incoming, const CFGBlock* B) const;
     bool sharesSeat(const VRegSet& W, VReg v, const CFGBlock* B) const;
 };
+
+void BeladySpiller::setInvariantArgSlots(const InvariantArgSlots* s) {
+    argSlots_ = s;
+}
 
 bool BeladySpiller::run(CFG& cfg, AnalysisManager& am) {
     BeladyRun r(*this, cfg, am);
@@ -2379,13 +2865,17 @@ bool BeladyRun::splittableAt(CFGBlock* B, size_t i, VReg v) {
     if (InstrAccess::writesFlag(bound, *fn, rflag::ALL) && !writesAllFlags(ins[i]) &&
         !rematAsFlagFreeLea(bound))
         return false;
-    for (size_t j = i + 1; j < ins.size(); ++j) {
-        VRegList us;
-        InstrAccess::getUses(ins[j], us);
-        if (std::find(us.begin(), us.end(), v) != us.end()) return true;
-        if (InstrAccess::isFullClobberCall(ins[j].op)) return false;
+    if (afterCall.data != ins.data() || afterCall.n != ins.size() || afterCall.call != i) {
+        afterCall = {ins.data(), ins.size(), i, false, {}};
+        for (size_t j = i + 1; j < ins.size() && !afterCall.callFollows; ++j) {
+            VRegList us;
+            InstrAccess::getUses(ins[j], us);
+            afterCall.reads.insert(us.begin(), us.end());
+            afterCall.callFollows = InstrAccess::isFullClobberCall(ins[j].op);
+        }
     }
-    return true;   // block end: live out, read on some later path
+    // Without a next call the recompute lasts to the block's end: live out, read on some later path.
+    return afterCall.reads.count(v) > 0 || !afterCall.callFollows;
 }
 
 // One abstract spill slot per CONGRUENCE CLASS (SpillLower sizes them). Keyed on the class
@@ -2937,18 +3427,13 @@ bool BeladyRun::sharesSeat(const VRegSet& W, VReg v, const CFGBlock* B) const {
 
 void BeladyRun::trimToK(RegClass c, VRegSet& W, CFGBlock* B) {
     uint32_t k = pickK(c);
-    // Callee-saved sub-budget : count of currently-live vregs whose
-    // range crosses a full-clobber call. These MUST end up in a
-    // callee-saved GPR at colouring time ; if more than calleeBudget
-    // of them are simultaneously live, colouring fails (see block
-    // comment on acrossCallGpr construction). GPR class only --
-    // XMM has 10 callee-saved on Win64, plenty of headroom.
+    // Callee-saved sub-budget: the resident values the class confines to callee-saved
+    // registers (CalleeSeats). If more of them than its seats are live together, colouring
+    // fails (see the comment at the setup's collection).
+    const CalleeSeats& cs = calleeOf(c);
     uint32_t gCallee = 0;
-    if (c == RegClass::GPR && !acrossCallGpr.empty()) {
-        for (VReg x : W) if (acrossCallGpr.count(x)) ++gCallee;
-    }
-    const bool overCallee =
-        (c == RegClass::GPR && calleeBudget > 0 && gCallee > calleeBudget);
+    for (VReg x : W) if (cs.bound.count(x)) ++gCallee;
+    const bool overCallee = gCallee > cs.seats;
     if (seatsOf(W, B) <= k && !overCallee && setFits(c, W, NO_REG)) return;
     ensureNud();  // about to sort spill candidates by next-use distance
     VRegList v;
@@ -2997,20 +3482,18 @@ void BeladyRun::trimToK(RegClass c, VRegSet& W, CFGBlock* B) {
     });
     // First pass : keep up to k spillable values (Belady-MIN vanilla).
     // Second pass : if the callee-saved sub-budget is exceeded, evict
-    // the FARTHEST-use members of `keep n acrossCallGpr` until we're
+    // the FARTHEST-use members of `keep n confined` until we're
     // under it. Farthest-use eviction is Belady-MIN preserved for the
-    // sub-budget too. Rare : only fires when callee_live > 7 (Win64) at
-    // this block's entry, which itself needs an atypical call-heavy
-    // function like remez.
+    // sub-budget too.
     // A value whose copy is already kept takes no seat: the loop runs on past a full set for those.
     for (size_t j = 0; j < v.size(); ++j)
         if (seatsWith(keep, v[j], B) <= k) keep.insert(v[j]);
-    if (c == RegClass::GPR && calleeBudget > 0 && !acrossCallGpr.empty()) {
+    {
         uint32_t keepCallee = 0;
-        for (VReg x : keep) if (acrossCallGpr.count(x)) ++keepCallee;
-        if (keepCallee > calleeBudget) {
+        for (VReg x : keep) if (cs.bound.count(x)) ++keepCallee;
+        if (keepCallee > cs.seats) {
             VRegList calleeInKeep;
-            for (VReg x : keep) if (acrossCallGpr.count(x)) calleeInKeep.push_back(x);
+            for (VReg x : keep) if (cs.bound.count(x)) calleeInKeep.push_back(x);
             // Cold-block-only victims first (kColdVictim), then Belady-MIN
             // farthest-next-use within each coldness tier.
             std::sort(calleeInKeep.begin(), calleeInKeep.end(),
@@ -3030,7 +3513,7 @@ void BeladyRun::trimToK(RegClass c, VRegSet& W, CFGBlock* B) {
                           if (ca != cb) return ca;
                           return nud.nextUseIn(B, a) > nud.nextUseIn(B, b);
                       });
-            for (size_t j = 0; j < calleeInKeep.size() && keepCallee > calleeBudget; ++j) {
+            for (size_t j = 0; j < calleeInKeep.size() && keepCallee > cs.seats; ++j) {
                 keep.erase(calleeInKeep[j]);
                 --keepCallee;
             }
@@ -3065,6 +3548,9 @@ void BeladyRun::trimToK(RegClass c, VRegSet& W, CFGBlock* B) {
 bool BeladyRun::run() {
     if (const std::optional<bool> early = setUp()) return *early;
     prescanLoops();
+    // The low-pressure fast path setUp deferred for the cost model: nothing chose memory.
+    if (lowPressureRun && splitApproved.empty() && !ymmSplittable && costResident.empty())
+        return lowPressureNoOp();
 
     tempPhase.reset(); tempPhase.emplace("Belady::D.walk");   // TEMP-BELADY-PHASES
     std::vector<CFGBlock*> rpo = cfg.reversePostOrder();
@@ -3164,14 +3650,31 @@ std::optional<bool> BeladyRun::setUp() {
     // function over k only through such copies skips a sweep that would have evicted one;
     // the colourer shares the register, and a copy it cannot seat with its source (a
     // forbidden colour) still reaches spillRoundLiveVictim.
-    // Callee-saved sub-budget tracking. Same computeLiveAcrossCall criterion,
-    // but hoisted OUT of the fast-path scope so the MIN sweep's trimToK can
-    // consult it too (fast-path detection alone isn't enough -- Belady's
-    // main-loop eviction uses k_gpr_=14 as the budget, so it stops well
-    // before the callee-saved 7-slot sub-budget is met). See scanLowPressure.
-
-    { CFG_PASS_TIME("Belady::A4.calleeSeats"); seatsLost = calleeSeatsLost(cfg, am, fn, k_gpr_); }
-    calleeBudget = (k_gpr_ > seatsLost) ? (k_gpr_ - seatsLost) : 0u;
+    // Each class's callee-saved constraint (CalleeSeats), before the fast-path scan so the
+    // scan, the MIN sweep's trimToK and ensureSpace all read it.
+    //
+    // WHY: the total-pressure-vs-k check misses it. Win64's GPR k is 14 and its callee-saved
+    // seats 7; eight confined values live together look fine to the total check, but the
+    // colourer cannot seat eight values in seven registers. So the sweep keeps at most a
+    // class's seats of its confined values resident and sends the rest to memory. Collected
+    // in register_pressure.h so a pre-regalloc gate can ask which transit values this pass
+    // keeps resident.
+    {
+        CFG_PASS_TIME("Belady::A4.calleeSeats");
+        am.getResult<BlockFrequencyAnalysis>(cfg);   // seatsAtSite's cold-call test reads freq()
+        for (RegClass c : {RegClass::GPR, RegClass::XMM, RegClass::MASK}) {
+            CalleeSeats& cs = callee[classIndex(c)];
+            const uint32_t k = pickK(c);
+            cs.seats = calleeSeatsOf(cfg, am, fn, c, k);
+            collectCalleeConfined(cfg, fn, liveness.get(), regional, fileOf(c), k,
+                                  [&](const Instruction& I) { return siteSeats(fn, I, c, k, am); },
+                                  cs.confined, cs.bound);
+            CFG_DEBUG_PRINT("CalleeConfined", "%s: class %zu: %zu confined value(s), %zu bound, %u seats of %u\n",
+                            fn ? fn->name.c_str() : "?", classIndex(c), cs.confined.size(), cs.bound.size(),
+                            cs.seats, k);
+        }
+        loopSeatless = seatlessLoops(cfg, fn, {k_gpr_, k_xmm_, k_mask_}, am);
+    }
     allGprColours = ColorSet::below(k_gpr_);
     {
         CFG_PASS_TIME("Belady::A5.crossLost");
@@ -3194,12 +3697,21 @@ std::optional<bool> BeladyRun::setUp() {
             if (lost.empty()) continue;
             const VReg v = fn->regOf(VRegId{static_cast<uint32_t>(n)});
             crossLost[v] |= lost;
-            xmmMinSeats = std::min(xmmMinSeats, static_cast<uint32_t>((allXmmColours - lost).count()));
             if (n < why.size() && (why[n] & FORBID_LOW_BANK)) {
                 xmmBelow16 = true;
                 xmmBelow16Values.insert(v);
             }
         }
+        // And the registers a narrower call takes from a vector value crossing it, which the
+        // colourer forbids it once the callee's mask relaxes it (refineAcrossCallConstraints):
+        // the GPR crossing-fit rule for the vector file, under the same switch.
+        // Into crossLost itself, which holds each value's forbids above: they decide whether the
+        // crossed sites leave it a colour at all.
+        if (kSpillCrossingFit.asBool())
+            addCrossingClobberColours(cfg, am, fn, RegCls::Vec, allXmmColours, crossLost);
+        for (const auto& [v, lost] : crossLost)
+            if (InstrAccess::isXmmVirtual(v, fn))
+                xmmMinSeats = std::min(xmmMinSeats, static_cast<uint32_t>((allXmmColours - lost).count()));
     }
     { CFG_PASS_TIME("Belady::A6.operandForbid"); operandForbidSeats = operandForbidSeatsOf(cfg, fn, k_xmm_); }
 
@@ -3210,28 +3722,44 @@ std::optional<bool> BeladyRun::setUp() {
         // own count, any set of residents has a colouring (each may take at least that many).
         // Values held below 16 alone make it the 16 they share.
         const uint32_t kScanXmm = xmmMinSeats;
-        return scanLowPressure(cfg, fn, liveness.get(), regional, k_gpr_, kScanXmm, k_mask_,
-                               calleeBudget, acrossCallGpr);
+        return scanLowPressure(cfg, fn, am, liveness.get(), regional, {k_gpr_, k_xmm_, k_mask_}, kScanXmm,
+                               callee);
     }();
     const bool lowPressure = lowScan.low;
+    lowPressureRun = lowPressure;
     lowPeakGpr = lowScan.peakGpr;
     lowPeakXmm = lowScan.peakXmm;
     // A split around a call is a CHOICE, not a forced spill, so it is the one reason to
     // sweep a low-pressure function -- and only once the approval below has made it.
     // So is a 32-byte value across an ABI call (the constant-broadcast split in the
     // sweep): whatever the pressure, emitSpillAroundCall would bracket it. Decided
-    // precisely below, once the remat chains are known.
+    // precisely below, once the remat chains are known. And so is the memory-residency cost
+    // model's: a call-crossing value it sends to memory gives up a callee-saved seat however
+    // low the pressure. It runs in prescanLoops, on the block frequencies, so a function it
+    // may act on goes on to there, and `run` takes the fast path once it has declined.
     ymmFn = fn && fn->holdsWideVectors();
-    if (lowPressure && !(rematFromLive && !acrossCallGpr.empty()) && !ymmFn)
+    const VRegSet& acrossCallXmm = calleeOf(RegClass::XMM).confined;
+    const bool anyConfined = !acrossCallGpr.empty() || !acrossCallXmm.empty();
+    const bool costModelMayChoose = costModelOn && anyConfined;
+    CFG_DEBUG_PRINT("BeladySpill", "  call-split gate: low=%d remat-from-live=%d cost-model=%d confined gpr=%zu xmm=%zu\n",
+                    lowPressure ? 1 : 0, rematFromLive ? 1 : 0, costModelOn ? 1 : 0,
+                    acrossCallGpr.size(), acrossCallXmm.size());
+    if (lowPressure && !(rematFromLive && anyConfined) && !costModelMayChoose && !ymmFn)
         return lowPressureNoOp();
 
-    { CFG_PASS_TIME("Belady::A8.spillDefs"); collectSpillDefs(cfg, fn, rematFromLive, spillDefs); }
+    { CFG_PASS_TIME("Belady::A8.spillDefs"); collectSpillDefs(cfg, fn, rematFromLive, argSlots_, spillDefs); }
     CFG_PASS_TIME("Belady::A9.callSplitsAndAfter");
-    if (rematFromLive && !liveRematDef.empty() && !acrossCallGpr.empty())
-        splitApproved = approveCallSplits(
-            cfg, am, acrossCallGpr, liveRematDef,
-            [this](const CFGBlock* b, size_t pp, VReg v) { return isLiveAt(b, pp, v); },
-            [this](CFGBlock* b, size_t i, VReg v) { return splittableAt(b, i, v); });
+    // Each class's callee-saved demand is its own, so each is approved on its own; the two
+    // files' values never share a number, so one set holds both.
+    if (rematFromLive && !liveRematDef.empty())
+        for (const VRegSet* confined : std::array<const VRegSet*, 2>{&acrossCallGpr, &acrossCallXmm}) {
+            if (confined->empty()) continue;
+            const std::unordered_set<VReg> approved = approveCallSplits(
+                cfg, am, *confined, seatValues, liveRematDef,
+                [this](const CFGBlock* b, size_t pp, VReg v) { return isLiveAt(b, pp, v); },
+                [this](CFGBlock* b, size_t i, VReg v) { return splittableAt(b, i, v); });
+            splitApproved.insert(approved.begin(), approved.end());
+        }
     if (ymmFn) ymmFromGpr = ymmBroadcastsOfGpr(fn, spillDefs);
     // The other choice worth sweeping a low-pressure function for: a 32-byte value
     // the sweep can recompute after each ABI call it would cross (a constant, or a
@@ -3240,7 +3768,8 @@ std::optional<bool> BeladyRun::setUp() {
     if (ymmFn && !ymmSplittable)
         for (const auto& [v, chain] : rematChains)
             if (widerThanXmm(fn->typeOf(v).bytes)) { ymmSplittable = true; break; }
-    if (lowPressure && splitApproved.empty() && !ymmSplittable) return lowPressureNoOp();
+    if (lowPressure && splitApproved.empty() && !ymmSplittable && !costModelMayChoose)
+        return lowPressureNoOp();
 
     // PHORM_VERIFY: snapshot the PRE-SPILL strict-SSA IR (before any SPILL/RELOAD
     // is placed) as the ground truth for the reconstruction-equivalence check.
@@ -3388,11 +3917,16 @@ void BeladyRun::prescanLoops() {
     // the memory-residency cost model below.
 
     // The memory-residency cost model: see runMemResidencyCostModel.
-    if (costModelOn)
+    if (costModelOn) {
+        const VRegSet& acrossCallXmm = calleeOf(RegClass::XMM).confined;
+        auto liveAt = [this](const CFGBlock* b, size_t pp, VReg v) { return isLiveAt(b, pp, v); };
         runMemResidencyCostModel(cfg, fn, [this](const CFGBlock* b) { return freqOf(b); },
                                  [this](const LoopInfo* L) { return loopEntryFreq(L); },
-                                 acrossCallGpr, unspillable, rematChains, forcedSpill_, defRender,
-                                 memCosts);
+                                 acrossCallGpr, acrossCallXmm,
+                                 CalleeDemand(cfg, acrossCallGpr, seatValues, liveAt),
+                                 CalleeDemand(cfg, acrossCallXmm, seatValues, liveAt), unspillable,
+                                 rematChains, forcedSpill_, defRender, memCosts);
+    }
 
     // usedInLoopByHeader[headerId] = values read inside the loop ∪ phi
     // results at the header.
@@ -3412,7 +3946,7 @@ void BeladyRun::prescanLoops() {
     // decideLoopStableResidency: the values each loop keeps resident for its whole body.
     if (kLoopStableResidency)
         decideLoopStableResidency(cfg, fn, *liveness, regional, useBfi, phiSlots, headerPhiInfo,
-                                  k_gpr_, k_xmm_, calleeBudget, acrossCallGpr, xmmBelow16Values,
+                                  k_gpr_, k_xmm_, callee, loopSeatless, xmmBelow16Values,
                                   loopPinned, loopPinnedClass);
 
     // Callee-saved sub-budget victim coldness. When the sub-budget forces evicting an across-call GPR, raw
@@ -3628,7 +4162,7 @@ void BeladyRun::headerTransitPressure(HeaderEntry& h, CFGBlock* B) {
                             if (vc == RegClass::XMM) { ++x; return; }
                             if (vc == RegClass::MASK) return;   // no transit drop for a mask
                             ++g;
-                            if (acrossCallGpr.count(vv)) ++gCallee;
+                            if (calleeOf(RegClass::GPR).bound.count(vv)) ++gCallee;
                         };
                         forEachLiveVReg(*liveness, regional, LB, i, countLive);
                         if (g > peakG) peakG = g;
@@ -3666,14 +4200,14 @@ void BeladyRun::headerTransitPressure(HeaderEntry& h, CFGBlock* B) {
                                          : "not-dedicated (needs exit-block insertion)");
                     }
                 }
+                const int gSeats = static_cast<int>(calleeOf(RegClass::GPR).seats);
                 transitDropOK = (peakG > static_cast<int>(k_gpr_))
-                             || (kWidenTransitCallee && calleeBudget > 0 &&
-                                 peakGCallee > static_cast<int>(calleeBudget));
+                             || (kWidenTransitCallee && peakGCallee > gSeats);
                 CFG_DEBUG_PRINT("BeladySpill",
-                    "  transit-pressure %s: peakG=%d peakGCallee=%d k_gpr=%u calleeBudget=%u "
+                    "  transit-pressure %s: peakG=%d peakGCallee=%d k_gpr=%u calleeSeats=%d "
                     "peakX=%d k_xmm=%u transitDropOK=%d\n",
                     blockId(B).c_str(), peakG, peakGCallee,
-                    k_gpr_, calleeBudget, peakX, k_xmm_, transitDropOK ? 1 : 0);
+                    k_gpr_, gSeats, peakX, k_xmm_, transitDropOK ? 1 : 0);
             }
             static const bool xmmByXmm = kXmmTransitByXmmPressure.asBool();
             xmmTransitDropOK = xmmByXmm ? peakX > static_cast<int>(k_xmm_)
@@ -3685,8 +4219,8 @@ void BeladyRun::headerTransitPressure(HeaderEntry& h, CFGBlock* B) {
             // that it only reaches memory when no register was left.
             if (peakG > static_cast<int>(k_gpr_))
                 regionExcess = peakG - static_cast<int>(k_gpr_);
-            else if (calleeBudget > 0 && peakGCallee > static_cast<int>(calleeBudget))
-                regionExcess = peakGCallee - static_cast<int>(calleeBudget);
+            else if (peakGCallee > static_cast<int>(calleeOf(RegClass::GPR).seats))
+                regionExcess = peakGCallee - static_cast<int>(calleeOf(RegClass::GPR).seats);
 }
 
             // COST-RANKED REGION VICTIMS.
@@ -3736,7 +4270,7 @@ void BeladyRun::headerTransitPressure(HeaderEntry& h, CFGBlock* B) {
 void BeladyRun::costRegionDrops(HeaderEntry& h, CFGBlock* B) {
             auto& [usedHere, definedHere, hpi, notHeldMemo, transitDropOK, peakG, peakGCallee,
                    peakX, xmmTransitDropOK, regionExcess, quantizedTransitDrop, costRegionDrop] = h;
-            if (costModelOn && transitDropOK && regionExcess > 0) {
+            if (costRegionDropsOn && transitDropOK && regionExcess > 0) {
                 const double border = loopBorderCost.count(B->id)
                     ? loopBorderCost[B->id] : 0.0;
                 std::vector<std::pair<double, VReg>> cands;
@@ -3948,9 +4482,9 @@ void BeladyRun::quantizedTransitDrops(HeaderEntry& h, CFGBlock* B) {
                 int excess = 0;
                 if (peakG > static_cast<int>(k_gpr_))
                     excess = peakG - static_cast<int>(k_gpr_);
-                else if (kWidenTransitCallee && calleeBudget > 0 &&
-                         peakGCallee > static_cast<int>(calleeBudget))
-                    excess = peakGCallee - static_cast<int>(calleeBudget);
+                else if (kWidenTransitCallee &&
+                         peakGCallee > static_cast<int>(calleeOf(RegClass::GPR).seats))
+                    excess = peakGCallee - static_cast<int>(calleeOf(RegClass::GPR).seats);
                 const size_t nDrop = std::min(cands.size(),
                     static_cast<size_t>(excess > 0 ? excess : 0));
                 for (size_t i = 0; i < nDrop; ++i)
@@ -3983,6 +4517,22 @@ void BeladyRun::headerHandle(BlockSweep& s, HeaderEntry& h, VReg vr) {
                         "  header %s: v%d not resident -- a pure phi input here\n",
                         blockId(B).c_str(), static_cast<int>(vr.num()));
                     return;
+                } else if (!usedHere.count(vr) && seatlessThrough(B->loop, vr)) {
+                    // Live THROUGH a loop that never reads it, across a site in it that leaves
+                    // it no register (a SysV call for a double, any ABI call for a vector wider
+                    // than an xmm, any call for a mask): no register keeps it here whatever the
+                    // pressure. Held into the loop, it would be evicted at the site and reloaded
+                    // on every back edge, a store and a load per iteration; dropped here, it is
+                    // stored once after its def and reloaded at its use past the loop -- what
+                    // gcc does for convexGjk's invariants. A constant is not held, as below.
+                    CFG_DEBUG_PRINT("BeladySpill",
+                        "  header %s: v%d not resident -- through a loop with a site that leaves it "
+                        "no register\n", blockId(B).c_str(), static_cast<int>(vr.num()));
+                    if (rematChains.count(vr)) return;
+                    markSpilled(vr, "live through a loop with a site that leaves it no register");
+                    if (cfgDebugActive()) droppedAt[vr] = B;
+                    regionDropped[B->id].insert(vr);
+                    return;
                 } else if (!usedHere.count(vr) && rematChains.count(vr) &&
                            // A constant is dropped here only under its file's pressure,
                            // as a transit value is (transitDropOK / xmmTransitDropOK):
@@ -4009,7 +4559,7 @@ void BeladyRun::headerHandle(BlockSweep& s, HeaderEntry& h, VReg vr) {
                     // body). Drop it here; its post-loop use recomputes it.
                     // No markSpilled — remat values get no slot/store.
                     return;
-                } else if (!usedHere.count(vr) && transitDropOK &&
+                } else if (!usedHere.count(vr) &&
                            !(keepInvariantTransit && !definedHere.count(vr)) &&
                            // spare-encl-hot-transit: only spare an ACROSS-CALL
                            // invariant -- the point is "keep the across-call value in
@@ -4028,13 +4578,16 @@ void BeladyRun::headerHandle(BlockSweep& s, HeaderEntry& h, VReg vr) {
                            // Narrower than KEEP_INVARIANT_TRANSIT, which spares ALL
                            // invariants including those with no enclosing use.
                            !beladySparesTransit(vr, B->loop, acrossCallGpr, *hotness) &&
-                           // Quantized: GPR transit only if selected above. XMM by
-                           // its own class's pressure (xmmTransitDropOK).
+                           // Each class by its own pressure: XMM by xmmTransitDropOK alone
+                           // (once also behind the GPR gate, so a loop over its vector budget
+                           // with few GPRs live dropped nothing); GPR transit only if selected
+                           // above.
                            (classifyVreg(vr, fn) == RegClass::XMM
                                 ? xmmTransitDropOK
                                 : classifyVreg(vr, fn) == RegClass::MASK
                                 ? false
-                                : (!kQuantizedTransitDrop || quantizedTransitDrop.count(vr)))) {
+                                : transitDropOK &&
+                                  (!kQuantizedTransitDrop || quantizedTransitDrop.count(vr)))) {
                     // A NON-remat value live THROUGH this loop but never
                     // READ in it (a TRANSIT value, e.g. a loop-invariant param
                     // used only at a deeper level). Drop from W + markSpilled so
@@ -4397,15 +4950,16 @@ void BeladyRun::settleEntrySet(BlockSweep& s) {
         // colourability for across-call values, and a block can sit comfortably
         // under k while being over it -- which is exactly how a colour failure
         // arrives with W looking healthy. Reporting only the total hides that.
-        uint32_t wgCallee = 0;
-        if (!acrossCallGpr.empty())
-            for (VReg v : Wg) if (acrossCallGpr.count(v)) ++wgCallee;
+        uint32_t wgCallee = 0, wxCallee = 0;
+        for (VReg v : Wg) if (calleeOf(RegClass::GPR).bound.count(v)) ++wgCallee;
+        for (VReg v : Wx) if (calleeOf(RegClass::XMM).bound.count(v)) ++wxCallee;
+        const uint32_t gSeats = calleeOf(RegClass::GPR).seats, xSeats = calleeOf(RegClass::XMM).seats;
         CFG_DEBUG_PRINT("BeladySpill",
-            "Block %s%s: Wentry gpr=%zu/k=%u (acrossCall %u/budget %u)%s xmm=%zu/k=%u\n",
+            "Block %s%s: Wentry gpr=%zu/k=%u (acrossCall %u/budget %u)%s xmm=%zu/k=%u "
+            "(acrossCall %u/budget %u)%s\n",
             blockId(B).c_str(), isHeader ? " [loop-header]" : "",
-            Wg.size(), k_gpr_, wgCallee, calleeBudget,
-            (calleeBudget && wgCallee > calleeBudget) ? "  OVER SUB-BUDGET" : "",
-            Wx.size(), k_xmm_);
+            Wg.size(), k_gpr_, wgCallee, gSeats, wgCallee > gSeats ? "  OVER SUB-BUDGET" : "",
+            Wx.size(), k_xmm_, wxCallee, xSeats, wxCallee > xSeats ? "  OVER SUB-BUDGET" : "");
 
         // ---- MIN sweep over the block's instructions ----
         out.reserve(B->irBlock->instructions.size() + 8);
@@ -4471,14 +5025,13 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
             auto& [B, Wg, Wx, Wm, out, evictedLive, regionRestoreInstrs, regionRestoreAt] = s;
             auto& W = s.pickWref(cls);
             uint32_t k = pickK(cls);
-            // Also enforce the callee-saved sub-budget for GPR. See trimToK
+            // Also enforce the class's callee-saved sub-budget. See trimToK
             // for full rationale ; without this the total-k invariant lets
-            // W settle with 8+ acrossCallGpr members and the colourer aborts.
+            // W settle with 8+ confined GPRs and the colourer aborts.
+            const CalleeSeats& cs = calleeOf(cls);
             auto calleeInW = [&]() -> uint32_t {
-                if (cls != RegClass::GPR || calleeBudget == 0
-                    || acrossCallGpr.empty()) return 0;
                 uint32_t n = 0;
-                for (VReg v : W) if (acrossCallGpr.count(v)) ++n;
+                for (VReg v : W) if (cs.bound.count(v)) ++n;
                 return n;
             };
             // `incoming` is seated among the k - f registers its operands allow, so
@@ -4501,25 +5054,24 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
                 if (totalOver()) return true;
                 if (forbidOver()) return true;
                 if (crossOver()) return true;
-                // Sub-budget: keep at most `calleeBudget` across-call GPRs resident,
-                // each needing a callee-saved seat.
+                // Sub-budget: keep at most the class's seats of its confined values
+                // resident, each needing a callee-saved seat.
                 //
                 // RESERVE THE SEAT FOR `incoming`, as the total-k test above does
                 // ("make room for one more", `>=`). Asking only whether the CURRENT
                 // set is over would, with the budget exactly full, evict nothing and
                 // let the insert that follows take the set to budget+1. The colourer
                 // then cannot colour it: an across-call value is barred from the
-                // callee's clobbers, so it has only (k - clobbers) == calleeBudget
-                // colours available, and a (budget+1)-clique has no assignment.
+                // callee's clobbers, so it has only (k - clobbers) == cs.seats
+                // colours available, and a (seats+1)-clique has no assignment.
                 //
                 // trimToK uses `>`, and keeps it: that
                 // one trims a set with no pending insert, where evicting at
                 // count == budget would idle a callee-saved seat (the idle-CS
                 // anomaly). The two tests differ because the questions differ.
-                if (cls != RegClass::GPR || calleeBudget == 0) return false;
                 const uint32_t incomingSeat =
-                    (incoming != NO_REG && acrossCallGpr.count(incoming)) ? 1u : 0u;
-                return calleeInW() + incomingSeat > calleeBudget;
+                    (incoming != NO_REG && cs.bound.count(incoming)) ? 1u : 0u;
+                return calleeInW() + incomingSeat > cs.seats;
             };
             // Near the low bank's limit (D7: a value held below 16 has sixteen seats on a
             // 32-register file): what the set-fit saw, where a colour failure there is read.
@@ -4593,7 +5145,7 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
                     // would not terminate, so this is a preference tier above
                     // coldness rather than a filter.
                     const bool pinned = loopPinnedHas(B, cls, v);
-                    if (subBudgetDriving && !acrossCallGpr.count(v)) continue;
+                    if (subBudgetDriving && !cs.bound.count(v)) continue;
                     if (crossDriving && lostOf(v).empty()) continue;
                     uint32_t d = nud.nextUse(B, pp, v);
                     bool cold = subBudgetDriving && kColdVictim &&
@@ -4662,7 +5214,7 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
                         pp, W.size(), k, driverName);
                 }
                 if (cfgDebugActive())
-                    traceEvictScan(B, W, pp, k, driverName, excluded, subBudgetDriving,
+                    traceEvictScan(B, W, pp, k, driverName, excluded, cs.bound, subBudgetDriving,
                                    crossDriving, victim);
                 if (victim == NO_REG) break;
                 size_t bn = B->irBlock->instructions.size();
@@ -4700,7 +5252,8 @@ void BeladyRun::ensureSpace(BlockSweep& s, RegClass cls, size_t pp, const VRegSe
 // [in-loop] / [out-of-loop] reads the uses of B's loop (see the note above the scan).
 void BeladyRun::traceEvictScan(CFGBlock* B, const VRegSet& W, size_t pp, uint32_t k,
                                const char* driverName, const VRegSet& excluded,
-                               bool subBudgetDriving, bool crossDriving, VReg victim) {
+                               const VRegSet& confined, bool subBudgetDriving, bool crossDriving,
+                               VReg victim) {
     const VRegSet* loopUses = nullptr;
     if (B->loop && B->loop->header) {
         auto luIt = usedInLoopByHeader.find(B->loop->header->id);
@@ -4715,7 +5268,7 @@ void BeladyRun::traceEvictScan(CFGBlock* B, const VRegSet& W, size_t pp, uint32_
         const char* skip = nullptr;
         if (excluded.count(v))         skip = "operand-of-this-instr";
         else if (unspillable.count(v)) skip = "unspillable";
-        else if (subBudgetDriving && !acrossCallGpr.count(v))
+        else if (subBudgetDriving && !confined.count(v))
                                        skip = "not-across-call";
         else if (crossDriving && lostOf(v).empty())
                                        skip = "unconstrained";
@@ -4788,6 +5341,9 @@ void BeladyRun::recordPressure(BlockSweep& s, size_t pp) {
             const uint32_t seatsG = seatsOf(Wg, B), seatsX = seatsOf(Wx, B);
             if (seatsG > maxPressureGpr_) maxPressureGpr_ = seatsG;
             if (seatsX > maxPressureXmm_) maxPressureXmm_ = seatsX;
+            // Held against seats: far apart, the sweep carries many copies of few values.
+            CFG_PASS_COUNT("Belady::SweepHeld(1ms=1)", Wg.size() + Wx.size() + Wm.size());
+            CFG_PASS_COUNT("Belady::SweepSeats(1ms=1)", seatsG + seatsX + Wm.size());
             // PHORM_PRESSURE_TRACE : print the live-set whenever GPR pressure
             // crosses 7 (Win64 caller-saved budget) -- every such point forces
             // a callee-saved color allocation, which costs one push/pop pair.
@@ -4828,62 +5384,6 @@ void BeladyRun::sweepInstr(BlockSweep& s, size_t i) {
             dropDead(s, i);
             recordPressure(s, i);
 
-            // ASM_BLOCK reserved-register sub-budget, enforced PRECISELY
-            // at the block's program point (W here IS the register-resident set).
-            // The block pins/clobbers `reserved` GPRs (in|out|clobber) that stay
-            // occupied across it, so a vreg live ACROSS the block must colour to
-            // one of the (k - reserved) non-reserved regs. If more than that many
-            // transit vregs are resident, the colourer is constraint-infeasible
-            // even below peak-k -- a block pinning 7 GPRs leaves only 7 of 14
-            // free and >7 transit values can't share them, yet total pressure can
-            // stay under 14 and the total-k check misses it. Evict the
-            // farthest-next-use transit vregs (Belady-MIN,
-            // same as ensureSpace) -- spilled before the block, reloaded at next
-            // use after -- so survivors + pins fit. Marshal SOURCES die at their
-            // `COPY pin, src` (not live at i+1) and are excluded. Exact, not a
-            // block-granular approximation: frameless -O2 (k=15 -> budget 8)
-            // almost always already fits and evicts nothing.
-            if (const AsmBlockPayload* plp = fn ? fn->asmPayloadOf(instr) : nullptr) {
-                // A block reserving EVERY allocatable register leaves a budget of zero:
-                // everything live across it is spilled. (Guarding on `k > reserved` would
-                // skip exactly that case, handing the colourer a value -- e.g. a parameter,
-                // no def to spill after -- with no register at all.) Both files: a gemm
-                // kernel clobbers all sixteen XMMs.
-                auto enforce = [&](VRegSet& W, uint32_t k, uint32_t reserved, const char* file) -> uint32_t {
-                    const uint32_t budget = k > reserved ? k - reserved : 0u;
-                    auto transitCount = [&]() -> uint32_t {
-                        uint32_t n = 0;
-                        for (VReg v : W) if (isLiveAt(B, i + 1, v)) ++n;
-                        return n;
-                    };
-                    while (transitCount() > budget) {
-                        ensureNud();
-                        VReg victim = NO_REG; uint32_t bestDist = 0;
-                        for (VReg v : W) {
-                            if (!isLiveAt(B, i + 1, v)) continue;   // transit only
-                            if (unspillable.count(v)) continue;
-                            uint32_t d = nud.nextUse(B, i, v);
-                            if (d > bestDist) { bestDist = d; victim = v; }
-                        }
-                        if (victim == NO_REG) break;
-                        markSpilled(victim, "evicted for an #asm block's register budget");
-                        if (storeAtDrop && spilled.count(victim)) {
-                            evictedLive.push_back(victim);
-                            storeEvicted(s, out.size(), i);
-                        }
-                        W.erase(victim);
-                        CFG_DEBUG_PRINT("BeladySpill",
-                            "  asm-evict %s v%d in %s pp=%zu next use %u (budget=%u reserved=%u)\n",
-                            file, static_cast<int>(victim.num()), blockId(B).c_str(), i, bestDist, budget, reserved);
-                    }
-                    return transitCount();
-                };
-                const uint32_t resG = asmReservedGprs(*plp);
-                if (resG > 0) noteMaxG(B, enforce(Wg, k_gpr_, resG, "gpr") + resG);
-                const uint32_t resX = asmReservedXmms(*plp);
-                if (resX > 0) enforce(Wx, k_xmm_, resX, "xmm");
-            }
-
             if (instr.op == OpRegistry::PHI) {
                 VReg def = InstrAccess::getDef(instr);
                 if (x64::isVirtualReg(def)) {
@@ -4914,6 +5414,7 @@ void BeladyRun::sweepInstr(BlockSweep& s, size_t i) {
             }
 
             seatUses(s, i);
+            enforceSiteSeats(s, i);
             // Where the instruction lands: a value evicted to seat its RESULT is stored in
             // front of it, since storing after would hold it across the def at k+1.
             const size_t instrAt = out.size();
@@ -4934,6 +5435,7 @@ void BeladyRun::seatUses(BlockSweep& s, size_t i) {
             VRegList uses;
             InstrAccess::getUses(instr, uses);
             VRegSet usedThisInstr;
+            VRegList forcedHere;   // reloaded for this instruction alone (below)
             for (VReg u : uses) {
                 if (!x64::isVirtualReg(u)) continue;
                 usedThisInstr.insert(u);
@@ -4965,7 +5467,7 @@ void BeladyRun::seatUses(BlockSweep& s, size_t i) {
                         };
                         // Flags live: an add/sub-immediate or inc/dec still recomputes, as a lea.
                         const bool flagsOk =
-                            !InstrAccess::writesFlag(lr->second.def, *fn, rflag::ALL) ||
+                            !InstrAccess::writesFlag(liveRematInstr, *fn, rflag::ALL) ||
                             flagsDeadBefore(i) || (resident && rematAsFlagFreeLea(liveRematInstr));
                         liveRemat = resident && flagsOk;
                     }
@@ -5010,14 +5512,102 @@ void BeladyRun::seatUses(BlockSweep& s, size_t i) {
                 // reload: store must exist. remat: no-op. remat-from-live: this use
                 // needs no slot (an eviction or edge reload elsewhere still marks it).
                 if (!liveRemat) markSpilled(u, "reloaded at a use");
-                // A forced vreg is reloaded at this use and is
-                // dead immediately after — never carried in W, so every
-                // use re-reloads and it occupies a register only at its
-                // own use points (minimal footprint; out of the clique).
-                if (isForced(u)) s.pickWref(c).erase(u);
+                if (isForced(u)) forcedHere.push_back(u);
                 CFG_DEBUG_PRINT("BeladySpill", "  reload v%d (cls=%s) at pp=%zu\n",
                     static_cast<int>(u.num()), regClassName(c), i);
             }
+            // A forced vreg is reloaded at this use and is dead immediately after -- never
+            // carried in W, so every use re-reloads and it occupies a register only at its own
+            // use points (minimal footprint; out of the clique). Out of W only once the
+            // instruction's every use is seated: each holds its register AT the instruction, so
+            // dropped at its own reload it went uncounted while the next use made room, and an
+            // instruction reading two forced values went one over k (blas.sgemv framed: `add`
+            // of two cost-model reloads, 15 GPRs live of 14).
+            for (VReg u : forcedHere) s.pickWref(classifyVreg(u, fn)).erase(u);
+}
+
+// A site's seats, enforced at its program point (W here IS the register-resident set): of the
+// values resident across it, at most its seats per class stay (seatsAtSite); the farthest-next-use
+// rest are spilled here and reloaded at their next use after (Belady-MIN, as ensureSpace), so
+// survivors and pins fit. A vector wider than an xmm keeps no register across an ABI call or a
+// VZEROUPPER, unless it is recomputed right after (ymmRecomputeAfter). Run with the site's
+// operands seated: a value it reads keeps its register for the read, and is ranked by its next
+// use after the site.
+//
+// An `#asm` block pinning `reserved` registers of a file leaves k - reserved to what crosses
+// it: a block pinning 7 GPRs leaves 7 of 14, and with more than 7 values crossing the colourer
+// is infeasible though total pressure stays under 14. Marshal SOURCES die at their
+// `COPY pin, src` (not live at i+1) and are excluded. A block reserving EVERY allocatable
+// register leaves zero, and everything live across it is spilled (a parameter included, which
+// has no def to spill after). A SysV call leaves the vector values none: without this rule each
+// double held across one was saved before and restored after it by emitSpillAroundCall, at
+// every call, where one store and a reload at its next use do. Exact, not block-granular:
+// frameless -O2 (k=15, an asm budget of 8) almost always fits already and evicts nothing. GPRs
+// at a call rarely: the whole-range sub-budget already keeps the class's crossers within the
+// seats every call leaves.
+void BeladyRun::enforceSiteSeats(BlockSweep& s, size_t i) {
+            auto& [B, Wg, Wx, Wm, out, evictedLive, regionRestoreInstrs, regionRestoreAt] = s;
+            const Instruction& instr = B->irBlock->instructions[i];
+            const SiteSeats ss = seatsAtSite(fn, B, instr, {k_gpr_, k_xmm_, k_mask_}, am);
+            if (!ss.binds) return;
+            const AsmBlockPayload* plp = fn ? fn->asmPayloadOf(instr) : nullptr;
+            const char* why = plp ? "evicted for an #asm block's register budget"
+                                  : "evicted at a call that leaves it no register";
+            auto enforce = [&](VRegSet& W, uint32_t budget, const std::function<bool(VReg)>& held,
+                               const char* file) -> uint32_t {
+                auto crossing = [&](VReg v) { return held(v) && isLiveAt(B, i + 1, v); };
+                auto count = [&]() -> uint32_t {
+                    uint32_t n = 0;
+                    for (VReg v : W) if (crossing(v)) ++n;
+                    return n;
+                };
+                while (count() > budget) {
+                    ensureNud();
+                    VReg victim = NO_REG; uint32_t bestDist = 0;
+                    for (VReg v : W) {
+                        if (!crossing(v) || unspillable.count(v)) continue;
+                        const uint32_t d = nud.nextUse(B, i + 1, v);
+                        if (victim == NO_REG || d > bestDist) { bestDist = d; victim = v; }
+                    }
+                    if (victim == NO_REG) break;
+                    markSpilled(victim, why);
+                    if (storeAtDrop && spilled.count(victim)) {
+                        evictedLive.push_back(victim);
+                        storeEvicted(s, out.size(), i);
+                    }
+                    W.erase(victim);
+                    CFG_DEBUG_PRINT("BeladySpill", "  site-evict %s v%d in %s pp=%zu next use %u (seats=%u) %s\n",
+                                    file, static_cast<int>(victim.num()), blockId(B).c_str(), i, bestDist,
+                                    budget, renderInstr(instr).c_str());
+                }
+                return count();
+            };
+            auto wide = [&](VReg v) { return ss.wideKeepsNone && widerThanXmm(fn->typeOf(v).bytes); };
+            if (ss.wideKeepsNone)
+                enforce(Wx, 0, [&](VReg v) { return wide(v) && !ymmRecomputeAfter(s, i, v); }, "wide");
+            for (RegClass c : {RegClass::GPR, RegClass::XMM, RegClass::MASK}) {
+                const uint32_t seats = ss.seats[classIndex(c)];
+                if (seats >= pickK(c)) continue;
+                const uint32_t kept = enforce(s.pickWref(c), seats, [&](VReg v) { return !wide(v); },
+                                              regClassName(c));
+                if (c == RegClass::GPR && plp) noteMaxG(B, kept + asmReserved(*plp, RegCls::Gpr));
+            }
+}
+
+// The chain the sweep recomputes the 32-byte value `v` with right after the call at `i`, in
+// place of holding it across: its constant chain, or a broadcast of a GPR still resident after
+// the call. Null when it is held.
+const InstrVec* BeladyRun::ymmRecomputeAfter(const BlockSweep& s, size_t i, VReg v) {
+            const CFGBlock* B = s.B;
+            const Instruction& instr = B->irBlock->instructions[i];
+            if (!ymmSplittable || !InstrAccess::clobbersYmmUpperHalves(fn, instr)) return nullptr;
+            if (!widerThanXmm(fn->typeOf(v).bytes) || !isLiveAt(B, i + 1, v)) return nullptr;
+            if (auto c = rematChains.find(v); c != rematChains.end()) return &c->second;
+            if (auto g = ymmFromGpr.find(v); g != ymmFromGpr.end()) {
+                const VReg src = g->second.front().rs1;
+                if (s.Wg.count(src) && isLiveAt(B, i + 1, src)) return &g->second;
+            }
+            return nullptr;
 }
 
 // The recomputes after a call, for values that would otherwise be held across it.
@@ -5031,7 +5621,9 @@ void BeladyRun::splitAroundCall(BlockSweep& s, size_t i) {
             // recompute is a second def of v, which SSA reconstruction renames like a remat.
             if (!splitApproved.empty() && InstrAccess::isFullClobberCall(instr.op)) {
                 std::vector<Instruction> recompute;
-                for (VReg v : Wg) {
+                // Either file's values; a vector value's inputs may be GPRs (a conversion).
+                for (const VRegSet* held : std::array<const VRegSet*, 2>{&Wg, &Wx})
+                for (VReg v : *held) {
                     // A value the call itself reads (push's `len + 1` is _grow's argument)
                     // qualifies too: it is needed in a register AT the call, not after it.
                     if (!splitApproved.count(v) || !isLiveAt(B, i + 1, v) ||
@@ -5041,7 +5633,7 @@ void BeladyRun::splitAroundCall(BlockSweep& s, size_t i) {
                     // approval bound -- so the flag-free rewrite is checked again here.
                     Instruction bound;
                     const bool resident = bindRematInputs(liveRematDef.at(v), [&](VReg x) {
-                        return Wg.count(x) > 0 && isLiveAt(B, i + 1, x);
+                        return (Wg.count(x) > 0 || Wx.count(x) > 0) && isLiveAt(B, i + 1, x);
                     }, bound);
                     const bool flagsOk = !InstrAccess::writesFlag(bound, *fn, rflag::ALL) ||
                                          writesAllFlags(instr) || rematAsFlagFreeLea(bound);
@@ -5065,20 +5657,13 @@ void BeladyRun::splitAroundCall(BlockSweep& s, size_t i) {
             // two or three register ops for a store and a load (a loop whose broadcast is
             // hoisted above a per-iteration call would otherwise pay the store every
             // iteration). Into v's own name, as the remat at a use does.
-            if (ymmSplittable && InstrAccess::clobbersYmmUpperHalves(instr)) {
+            if (ymmSplittable && InstrAccess::clobbersYmmUpperHalves(fn, instr)) {
                 std::vector<const InstrVec*> again;
                 VRegList targets;
                 for (VReg v : Wx) {
-                    if (!widerThanXmm(fn->typeOf(v).bytes) || !isLiveAt(B, i + 1, v)) continue;
-                    if (auto c = rematChains.find(v); c != rematChains.end()) {
-                        again.push_back(&c->second);
+                    if (const InstrVec* chain = ymmRecomputeAfter(s, i, v)) {
+                        again.push_back(chain);
                         targets.push_back(v);
-                    } else if (auto g = ymmFromGpr.find(v); g != ymmFromGpr.end()) {
-                        const VReg src = g->second.front().rs1;
-                        if (Wg.count(src) && isLiveAt(B, i + 1, src)) {
-                            again.push_back(&g->second);
-                            targets.push_back(v);
-                        }
                     }
                 }
                 for (size_t t = 0; t < targets.size(); ++t) {
@@ -5517,7 +6102,7 @@ void BeladyRun::hoistFreeConstants() {
                 if (!LB->reachable || !LB->irBlock) continue;
                 peak = std::max(peak, blockMaxWg[LB->id]);
                 for (const Instruction& I : LB->irBlock->instructions)
-                    if (isCalleeConfiningSite(fn, I)) { hasCall = true; break; }
+                    if (isCalleeConfiningSite(fn, I, RegCls::Gpr, k_gpr_)) { hasCall = true; break; }
             }
             if (hasCall) {
                 CFG_DEBUG_PRINT("BeladySpill", "  const-hoist skip %s: callee-confining site in the loop\n",
@@ -5661,6 +6246,7 @@ void BeladyRun::hoistFreeConstants() {
             size_t at = tailInsertPos(ph->irBlock);
             for (const Instruction& I : lifted) phIns.insert(phIns.begin() + (at++), I);
             for (const Move& m : moves) {
+                hoistedConstants.insert(m.v);
                 Wexit[ph->id].gpr.insert(m.v);
                 for (CFGBlock* LB : L->blocks) {
                     if (!LB->reachable) continue;
@@ -5767,6 +6353,19 @@ void BeladyRun::storeAfterDefs() {
     }
 }
 
+// Where `v`, dropped on the edge out of P, is stored: at P's tail, but ahead of the constants the
+// const hoist put there. It dropped `v` to seat one of them, so after them both would be live.
+size_t BeladyRun::dropStorePos(CFGBlock* P, VReg v) {
+    const auto& ins = P->irBlock->instructions;
+    size_t at = tailInsertPos(P->irBlock);
+    while (at > 0) {
+        const VReg d = InstrAccess::getDef(ins[at - 1]);
+        if (d == NO_REG || d == v || !hoistedConstants.count(d)) break;
+        --at;
+    }
+    return at;
+}
+
 // Steps 3b and 4: the edges a deferred value is dropped on, and connect -- every CFG edge
 // reconciled -- with its coupling code placed.
 void BeladyRun::connectEdges() {
@@ -5794,8 +6393,7 @@ void BeladyRun::connectEdges() {
                         dropEdgesOf[v].push_back({P, S});
                         if (P->successors.size() != 1) continue;
                         auto& ins = P->irBlock->instructions;
-                        ins.insert(ins.begin() + static_cast<ptrdiff_t>(tailInsertPos(P->irBlock)),
-                                   slotStoreOf(v));
+                        ins.insert(ins.begin() + static_cast<ptrdiff_t>(dropStorePos(P, v)), slotStoreOf(v));
                         CFG_DEBUG_PRINT("BeladySpill", "  store-at-drop v%d at %s's tail (edge to %s)\n",
                                         static_cast<int>(v.num()), blockId(P).c_str(), blockId(S).c_str());
                     }
@@ -6706,6 +7304,40 @@ void BeladyRun::commitDropStores(const std::unordered_map<VReg, Plan>& plans,
 }
 
 // Step 5: SSA reconstruction over the spilled subset, and the slot-written check.
+// A split recomputes v right after a call, and reconstruction renames the uses the recompute
+// dominates. When none is left on the original name (v was read only after the call), its
+// def is dead: `cvtsi2sd x138, v128; call heavy; cvtsi2sd x150, v128` keeps the first
+// conversion for nothing. DCE's rule (a virtual def, no side effects, no uses), over the ops
+// a split recomputes, to a fixpoint: a dead copy can leave its source dead.
+void BeladyRun::dropDeadSplitOriginals() {
+    for (bool changed = true; changed;) {
+        changed = false;
+        std::unordered_map<VReg, size_t> uses;
+        for (auto& b : cfg.blocks) {
+            if (!b->reachable || !b->irBlock) continue;
+            for (const Instruction& in : b->irBlock->instructions) {
+                VRegList us;
+                InstrAccess::getUses(in, us);
+                for (VReg u : us) ++uses[u];
+            }
+        }
+        for (auto& b : cfg.blocks) {
+            if (!b->reachable || !b->irBlock) continue;
+            auto& ins = b->irBlock->instructions;
+            const size_t before = ins.size();
+            ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const Instruction& in) {
+                const VReg d = InstrAccess::getDef(in);
+                if (d == NO_REG || !x64::isVirtualReg(d) || uses.count(d) ||
+                    InstrAccess::hasSideEffects(in.op) || !isRematFromLiveCandidate(in, fn))
+                    return false;
+                CFG_DEBUG_PRINT("BeladySpill", "  split leaves %s dead\n", renderInstr(in).c_str());
+                return true;
+            }), ins.end());
+            changed |= ins.size() != before;
+        }
+    }
+}
+
 void BeladyRun::reconstructAndCheck() {
     // ---- step 5: SSA reconstruction over the spilled subset ------------
     //
@@ -6751,6 +7383,7 @@ void BeladyRun::reconstructAndCheck() {
     // PHORM_VERIFY: reconstruction-equivalence against the PRE-SPILL ground truth.
     if (verifyRecon)
         verifyReconstructionEquivalence(cfg, preSpillIr, freshToOrig, "post-recon");
+    if (numCallSplits > 0) dropDeadSplitOriginals();
 
     // ---- consistency check: every RELOAD's slot is written on every path to
     //      it. A store after the def meets that by dominating the reload; the

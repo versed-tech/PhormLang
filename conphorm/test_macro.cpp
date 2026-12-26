@@ -23,6 +23,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <utility>
 #include <vector>
 
 
@@ -1073,4 +1074,241 @@ TEST_CASE("Macro - a generic over an array of a decorated payload keeps its dest
     )", g_testOptLevel);
     REQUIRE(result.has_value());
     CHECK(*result == 13);
+}
+
+// Each source, with a `main` added, fails to compile and says the text beside it.
+static void checkRefused(const std::vector<std::pair<const char*, const char*>>& cases) {
+    for (const auto& [source, expected] : cases) {
+        INFO(source);
+        Runtime rt;
+        const auto result = rt.run(Strng(source) + "\nfunction main() -> int { return 0; }\n", g_testOptLevel);
+        const std::string said = allDiagnostics(rt);
+        INFO(said);
+        CHECK_FALSE(result.has_value());
+        CHECK(said.find(expected) != std::string::npos);
+    }
+}
+
+TEST_CASE("trait requires - what the directive refuses", "[macro][trait_requires][error]") {
+    checkRefused({
+        {R"(#trait<T> "TR_A";)", "expected `requires`"},
+        {R"(#trait<T> "TR_A" requires;)", "expected a function's name or `operator`"},
+        {R"(#trait<T> "TR_A" requires f(int) -> int;)", "does not use type parameter 'T'"},
+        {R"(#trait<T> "TR_A" requires f(T) -> int, g(int) -> int;)", "does not use type parameter 'T'"},
+        {R"(#trait<T, U> "TR_A" requires f(T, U) -> int;)", "a trait is about one type"},
+        {R"(#trait<size_t N> "TR_A" requires f(int) -> int;)", "a trait is about one type"},
+        {R"(#trait "TR_A"; #trait<T> "TR_A" requires f(T) -> int;)", "is not one declared with `requires`"},
+        // It follows from the functions, so neither way of setting a trait may give it.
+        {R"(#trait<T> "TR_A" requires f(T) -> int;
+            #addTrait int "TR_A";)", "cannot be set by hand"},
+        {R"(#trait<T> "TR_A" requires f(T) -> int;
+            #on_register<T> g(T) -> int { #addTrait T "TR_A"; })", "cannot be set by hand"},
+        {R"(bool b = hasTrait<int>("PRINTABLE");)", "Unknown trait name 'PRINTABLE'"},
+    });
+}
+
+TEST_CASE("trait requires - a failed #assert names the missing function", "[macro][trait_requires][error]") {
+    checkRefused({
+        {R"(import umap;
+            struct Point { int x; };
+            operator ==(const Point a, const Point b) -> bool { return a.x == b.x; }
+            umap<Point, int> m;)",
+         "umap key type must be hashable. 'Point' is not HASHABLE: it has no `hash(Point) -> size_t`"},
+        {R"(import uset;
+            struct Point { int x; };
+            uset<Point> s;)",
+         "it has no `operator ==(Point, Point) -> bool` and no `hash(Point) -> size_t`"},
+        {R"(struct Token { int x; };
+            #trait<T> "TR_T" requires f(Token, T) -> T;
+            function<T> need(T x) -> void { #assert(hasTrait<T>("TR_T")); }
+            function use() -> void { need(1); })",
+         "it has no `f(Token, int) -> int`"},
+        {R"(#trait<T> "TR_B" requires f(T*) -> T*;
+            function<T> need(T x) -> void { #assert(hasTrait<T>("TR_B")); }
+            function use() -> void { need(1); })",
+         "#assert failed. 'int' is not TR_B: it has no `f(int*) -> int*`"},
+    });
+}
+
+// The second Runtime reads the first one's .pmod files: the declaration comes from there, and
+// through a module in between that saw only one of the two functions.
+TEST_CASE("trait requires - a declaration survives the pmod round trip", "[macro][trait_requires][modules]") {
+    const std::string tempDir = testTempDir().string();
+    std::ofstream(tempDir + "/test_traitreq_decl.phorm") << R"(
+        #trait<T> "TR_WEIGHED" requires tr_weigh(T) -> int, operator +(T, T) -> T;
+    )";
+    std::ofstream(tempDir + "/test_traitreq_between.phorm") << R"(
+        import test_traitreq_decl;
+        export struct Stone { int kg; };
+        export function tr_weigh(const Stone s) -> int { return s.kg; }
+        export function stone_weighed() -> bool { return hasTrait<Stone>("TR_WEIGHED"); }
+        export function int_weighed() -> bool { return hasTrait<int>("TR_WEIGHED"); }
+        export function tr_weigh(int n) -> int { return n; }
+        export function<T> weighs(const T x) -> bool { return hasTrait<T>("TR_WEIGHED"); }
+        export function stone_weighs() -> bool { Stone s; return weighs(s); }
+    )";
+    for (int pass = 0; pass < 2; ++pass) {
+        INFO("pass " << pass);
+        Runtime rt;
+        searchModuleDir(rt, tempDir);
+        // Stone's `+` is the program's: its own question counts it. The module's functions, the
+        // generic one included, could not call it, wherever they are compiled.
+        const auto result = rt.run(R"(
+            import test_traitreq_between;
+            operator +(const Stone a, const Stone b) -> Stone { return a; }
+            struct Air { int x; };
+            operator +(const Air a, const Air b) -> Air { return a; }
+            struct Lead { int kg; };
+            operator +(const Lead a, const Lead b) -> Lead { return a; }
+            function tr_weigh(const Lead a) -> int { return a.kg; }
+            function main() -> int {
+                Stone stone;
+                Lead lead;
+                return (hasTrait<Stone>("TR_WEIGHED") ? 1 : 0) + (int_weighed() ? 10 : 0) +
+                       (stone_weighed() ? 100 : 0) + (hasTrait<Air>("TR_WEIGHED") ? 1000 : 0) +
+                       (weighs(stone) ? 10000 : 0) + (stone_weighs() ? 100000 : 0) + (weighs(lead) ? 1000000 : 0);
+            }
+        )", g_testOptLevel);
+        INFO(allDiagnostics(rt));
+        REQUIRE(result.has_value());
+        CHECK(*result == 1000011);
+    }
+}
+
+// A type of one module with its functions in the program: a generic body of a third module sees
+// the type's module and its own, not the program.
+TEST_CASE("generic bodies - a function the body cannot see", "[macro][trait_requires][modules][error]") {
+    const std::string tempDir = testTempDir().string();
+    std::ofstream(tempDir + "/test_unseen_type.phorm") << "export struct Stone { int kg; };\n";
+    std::ofstream(tempDir + "/test_unseen_generic.phorm")
+        << "export function<T> key_of(const T x) -> int { return unseen_key(x); }\n";
+    // {source, a part of the message expected}
+    const std::pair<const char*, const char*> cases[] = {
+        {R"(import test_unseen_type; import umap;
+            operator ==(const Stone a, const Stone b) -> bool { return a.kg == b.kg; }
+            function hash(const Stone s) -> size_t { return hash(s.kg); }
+            umap<Stone, int> m;)",
+         "Defined in the program, out of sight of module 'umap': it must be in the type's module "
+         "('test_unseen_type') and exported"},
+        {R"(import test_unseen_type; import test_unseen_generic;
+            function unseen_key(const Stone s) -> int { return s.kg; }
+            function use() -> int { Stone s; return key_of(s); })",
+         "Function 'unseen_key' is not visible in module 'test_unseen_generic'"},
+    };
+    for (const auto& [source, expected] : cases) {
+        INFO(source);
+        Runtime rt;
+        searchModuleDir(rt, tempDir);
+        const auto result = rt.run(Strng(source) + "\nfunction main() -> int { return 0; }\n", g_testOptLevel);
+        const std::string said = allDiagnostics(rt);
+        INFO(said);
+        CHECK_FALSE(result.has_value());
+        CHECK(said.find(expected) != std::string::npos);
+    }
+}
+
+TEST_CASE("on_register - what the directive and its body refuse", "[macro][on_register][error]") {
+    checkRefused({
+        {R"(#on_register f(int) -> int { })", "expected the type parameters it binds"},
+        {R"(#on_register<T> f(int) -> int { })", "does not use type parameter 'T'"},
+        {R"(#on_register<T, size_t N> f(T) -> int { })", "binds types, not values"},
+        {R"(#on_register<T> 5(T) -> int { })", "expected a function's name or `operator`"},
+        {R"(#on_register<T> f(T) -> int { #addTrait T "OR_NONE"; })", "unknown trait 'OR_NONE'"},
+        {R"(#on_register<T> f(T) -> int { #addTrait T "NONCOPYABLE"; })", "cannot be set by hand"},
+        // Only a type the match binds may be marked.
+        {R"(import macro;
+            #trait "OR_X";
+            struct S { int x; };
+            struct Q { S s; };
+            #on_register<T> f(T) -> int { Syntax inner = field_type(T, 0); #addTrait inner "OR_X"; }
+            function f(Q q) -> int { return 1; })",
+         "'S' is not one of the types an #on_register is running for"},
+        // Asked while the file that gives it is still being read.
+        {R"(#trait "OR_Y";
+            struct S { int x; };
+            function f(S s) -> int { return 1; }
+            #on_register<T> f(T) -> int { #addTrait T "OR_Y"; }
+            #if (hasTrait<S>("OR_Y"))
+            #endif)",
+         "cannot run while the file is still being read"},
+        {R"(bool b = hasTrait<int>("OR_NONE");)", "Unknown trait name 'OR_NONE'"},
+    });
+}
+
+// The second Runtime reads the first one's .pmod files: the hook, its handler and the handler's
+// private helper come from there, and so does what a module in between passes on.
+TEST_CASE("on_register - a hook survives the pmod round trip", "[macro][on_register][modules]") {
+    const std::string tempDir = testTempDir().string();
+    std::ofstream(tempDir + "/test_onreg_hooks.phorm") << R"(
+        #trait "OR_WEIGHED";
+        function mark(Syntax type) -> void { #addTrait type "OR_WEIGHED"; }
+        #on_register<T> or_weigh(T) -> int { mark(T); }
+    )";
+    std::ofstream(tempDir + "/test_onreg_between.phorm") << R"(
+        import test_onreg_hooks;
+        export struct Stone { int kg; };
+        export function or_weigh(const Stone s) -> int { return s.kg; }
+        export function stone_weighed() -> bool { return hasTrait<Stone>("OR_WEIGHED"); }
+    )";
+    for (int pass = 0; pass < 2; ++pass) {
+        INFO("pass " << pass);
+        Runtime rt;
+        searchModuleDir(rt, tempDir);
+        const auto result = rt.run(R"(
+            import test_onreg_between;
+            struct Leaf { int g; };
+            struct Air { int x; };
+            function or_weigh(const Leaf l) -> int { return l.g; }
+            function main() -> int {
+                return (hasTrait<Stone>("OR_WEIGHED") ? 1 : 0) + (hasTrait<Leaf>("OR_WEIGHED") ? 10 : 0) +
+                       (stone_weighed() ? 100 : 0) + (hasTrait<Air>("OR_WEIGHED") ? 1000 : 0);
+            }
+        )", g_testOptLevel);
+        INFO(allDiagnostics(rt));
+        REQUIRE(result.has_value());
+        CHECK(*result == 111);
+    }
+}
+
+// The evaluator is made at a unit's first expansion, over the declarations above it. A global
+// declared after that was never initialized in it, and read as zero.
+TEST_CASE("Macro - a handler reads a global declared after the first expansion", "[macro][exec]") {
+    const auto result = Runtime().run(R"(
+        import macro;
+        int g_calls = 0;
+        function count(int want) -> Syntax {
+            g_calls += 1;
+            return g_calls == want ? parse_stmt("#assert(true);") : compile_error("the count was lost");
+        }
+        #graft count(1);
+        const int LATE = 7;
+        int g_run = LATE * 2;
+        const char* g_chars = "late chars";
+        function made() -> Syntax {
+            return LATE == 7 && g_run == 14 && g_chars[5] == 'c'
+                ? parse_stmt("function first() -> int { return 1; }") : compile_error("a late global was not set");
+        }
+        #graft made();
+        #graft count(2);
+        function main() -> int { return first(); }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 1);
+}
+
+// A function a handler reaches only through a global's value is compiled for the evaluator too:
+// calling it stopped with "function body not linked".
+TEST_CASE("Macro - a handler calls through a global function pointer", "[macro][exec]") {
+    const auto result = Runtime().run(R"(
+        import macro;
+        function five() -> int { return 5; }
+        function_ptr() -> int g_five = five;
+        function made() -> Syntax {
+            return g_five() == 5 ? parse_stmt("function first() -> int { return 1; }") : compile_error("wrong");
+        }
+        #graft made();
+        function main() -> int { return first(); }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 1);
 }

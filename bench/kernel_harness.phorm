@@ -62,6 +62,8 @@ import iv_shapes;      // bench/kernels/iv_shapes.phorm -- geometric / count-dow
 import mem_loops;      // bench/kernels/mem_loops.phorm -- copy / fill loops
 import spmv;           // bench/kernels/spmv.phorm -- CSR sparse matrix-vector product
 import band_solve;     // bench/kernels/band_solve.phorm -- banded's tridiagonal and band solvers
+import vec3_args;      // bench/kernels/vec3_args.phorm -- 3-vector structs across calls
+import gjk_simplex;    // bench/kernels/gjk_simplex.phorm -- the robots engine's GJK simplex solvers
 import math_fn;        // bench/kernels/math_fn.phorm -- math's exp / log over buffers
 import call_shapes;    // bench/kernels/call_shapes.phorm -- mutual recursion / leaves / tree
 import int_idioms;     // bench/kernels/int_idioms.phorm -- mul-high / divide by constant
@@ -86,7 +88,7 @@ function matmul_setup() -> MatmulState {
     // registered Flag system, and a raw getenv of one comes back null.
     s.Bsize = 32;
     char* bsEnv = getenv("BENCH_BSIZE");
-    if (bsEnv !=@ null) { parse_int(bsEnv, &s.Bsize); }
+    if (bsEnv !=@ null && !parse_int(bsEnv, &s.Bsize)) { panic(`BENCH_BSIZE is not an integer: {bsEnv}`); }
     size_t bytes = size_t(s.n * s.n) * 8;
     s.A =@ alloc(bytes); s.B =@ alloc(bytes); s.C =@ alloc(bytes);
     for 0..(s.n * s.n) : i {
@@ -376,7 +378,7 @@ function sort_prep(SortState* s) -> void {
 }
 function sort_checksum(SortState* s) -> i64 {
     i64 sum = 0;
-    for 0..s.n : i { sum = sum + i64(s.a[i]); }
+    for 0..s.n : i { sum = sum + s.a[i]; }
     return sum;
 }
 @kernel("qsort_int", "sort_setup", "sort_prep", "sort_checksum")
@@ -775,8 +777,8 @@ function mem_setup() -> MemState {
     s.liters = 40;
     s.src =@ alloc(size_t(s.n) * 4);
     s.dst =@ alloc(size_t(s.n) * 4);
-    s.p  =@ alloc(size_t(s.n) * sizeof<Vec3>());
-    s.q  =@ alloc(size_t(s.n) * sizeof<Vec3>());
+    s.p  =@ alloc(s.n * sizeof<Vec3>());
+    s.q  =@ alloc(s.n * sizeof<Vec3>());
     s.px =@ alloc(size_t(s.n) * 4);
     s.py =@ alloc(size_t(s.n) * 4);
     s.pz =@ alloc(size_t(s.n) * 4);
@@ -795,7 +797,7 @@ function mem_setup() -> MemState {
     }
     // Scrambled singly-linked chain over the node array, built by walking a
     // stride coprime with ln so every node is visited exactly once.
-    s.nodes =@ alloc(size_t(s.ln) * sizeof<Node>());
+    s.nodes =@ alloc(s.ln * sizeof<Node>());
     for 0..s.ln : i { s.nodes[i].val = i % 9; s.nodes[i].pad = 0; }
     int stride = 397;                 // coprime with 1024
     int cur = 0;
@@ -1429,7 +1431,7 @@ function ptsv_prep(TriState* s) -> void {
     band_copy(s.e, s.e0, s.n);
     band_copy(s.b, s.b0, s.n);
 }
-function tri_checksum(TriState* s) -> i64 { return band_fixed_sum(s.b, s.n) + i64(s.status); }
+function tri_checksum(TriState* s) -> i64 { return band_fixed_sum(s.b, s.n) + s.status; }
 @kernel("band_gtsv", "tri_setup", "gtsv_prep", "tri_checksum")
 function run_band_gtsv(TriState* s) -> void { s.status = gtsv_solve(s.dl, s.d, s.du, s.b, int(s.n)); }
 @kernel("band_ptsv", "tri_setup", "ptsv_prep", "tri_checksum")
@@ -1469,9 +1471,9 @@ function gb_prep(GbState* s) -> void {
 function gbtrf_checksum(GbState* s) -> i64 {
     i64 p = 0;
     for 0..s.n : i { p += s.ipiv[i]; }
-    return band_fixed_sum(s.ab +@ (s.kl + s.ku) * s.n, s.n) + p + i64(s.status);
+    return band_fixed_sum(s.ab +@ (s.kl + s.ku) * s.n, s.n) + p + s.status;
 }
-function gbsv_checksum(GbState* s) -> i64 { return band_fixed_sum(s.b, s.n) + i64(s.status); }
+function gbsv_checksum(GbState* s) -> i64 { return band_fixed_sum(s.b, s.n) + s.status; }
 @kernel("band_gbtrf", "gb_setup", "gb_prep", "gbtrf_checksum")
 function run_band_gbtrf(GbState* s) -> void { s.status = gbtrf_factor(s.ab, s.ipiv, int(s.n), int(s.kl), int(s.ku)); }
 @kernel("band_gbsv", "gb_setup", "gb_prep", "gbsv_checksum")
@@ -1505,11 +1507,62 @@ function batch_prep(BatchState* s) -> void {
     band_copy(s.e, s.e0, s.n * s.m);
     band_copy(s.b, s.b0, s.n * s.m);
 }
-function batch_checksum(BatchState* s) -> i64 { return band_fixed_sum(s.b, s.n * s.m) + i64(s.status); }
+function batch_checksum(BatchState* s) -> i64 { return band_fixed_sum(s.b, s.n * s.m) + s.status; }
 @kernel("band_ptsv_batch", "batch_setup", "batch_prep", "batch_checksum")
 function run_band_ptsv_batch(BatchState* s) -> void {
     s.status = ptsv_batch_solve(s.d, s.e, s.b, s.info, int(s.n), int(s.m));
 }
+
+// vec3_args: 1024 points and 256 ellipsoids with their directions, every number band_value's
+// dyadic draw so both harnesses hold the same bits; the sizes in [0.5, 1.5). The kernels
+// return their own fixed-point sums.
+struct Vec3ArgsState { V3* p; Obj* objs; V3* dirs; int n; int nobj; int iters; i64 acc; }
+destructor Vec3ArgsState { free(this.p); free(this.objs); free(this.dirs); }
+function vec3_args_setup() -> Vec3ArgsState {
+    Vec3ArgsState s;
+    s.n = 1024;
+    s.nobj = 256;
+    s.iters = 100;
+    s.acc = 0;
+    s.p =@ alloc(s.n * sizeof<V3>());
+    s.objs =@ alloc(s.nobj * sizeof<Obj>());
+    s.dirs =@ alloc(s.nobj * sizeof<V3>());
+    int x = 314159265;
+    for 0..s.n : i { s.p[i] = v3(band_value(&x), band_value(&x), band_value(&x)); }
+    for 0..s.nobj : i {
+        for 0..9 : k { s.objs[i].mat[k] = band_value(&x); }
+        s.objs[i].pos = v3(band_value(&x), band_value(&x), band_value(&x));
+        for 0..3 : k { s.objs[i].size[k] = 1.0 + 0.5 * band_value(&x); }
+        s.dirs[i] = v3(band_value(&x), band_value(&x), band_value(&x));
+    }
+    return s;
+}
+function vec3_args_checksum(Vec3ArgsState* s) -> i64 { return s.acc; }
+@kernel("vec3_forward", "vec3_args_setup", "", "vec3_args_checksum")
+function run_vec3_forward(Vec3ArgsState* s) -> void { s.acc = vec3_forward(s.p, s.n, s.iters); }
+@kernel("vec3_inline", "vec3_args_setup", "", "vec3_args_checksum")
+function run_vec3_inline(Vec3ArgsState* s) -> void { s.acc = vec3_inline(s.p, s.n, s.iters); }
+@kernel("vec3_support", "vec3_args_setup", "", "vec3_args_checksum")
+function run_vec3_support(Vec3ArgsState* s) -> void {
+    s.acc = vec3_support(s.objs, s.dirs, s.nobj, s.iters * 4);
+}
+
+// gjk_simplex: the 256 captured states live in the kernel module, the same bits as the C++
+// twin's; 40 passes a call. The kernels return their own fixed-point sums.
+struct GjkState { int iters; i64 acc; }
+function gjk_setup() -> GjkState {
+    GjkState s;
+    s.iters = 40;
+    s.acc = 0;
+    return s;
+}
+function gjk_checksum(GjkState* s) -> i64 { return s.acc; }
+@kernel("gjk_s1d", "gjk_setup", "", "gjk_checksum")
+function run_gjk_s1d(GjkState* s) -> void { s.acc = gjk_s1d(&gjkStP[0], &gjkStN[0], s.iters); }
+@kernel("gjk_s2d", "gjk_setup", "", "gjk_checksum")
+function run_gjk_s2d(GjkState* s) -> void { s.acc = gjk_s2d(&gjkStP[0], &gjkStN[0], s.iters); }
+@kernel("gjk_s3d", "gjk_setup", "", "gjk_checksum")
+function run_gjk_s3d(GjkState* s) -> void { s.acc = gjk_s3d(&gjkStP[0], &gjkStN[0], s.iters); }
 
 // math_fn: exp and log over 4096 elements, 16 passes a call. Inputs by exact arithmetic, so
 // both harnesses hold the same bits: exp's in [-10, 10), log's in [0.001, 1515).
@@ -1533,7 +1586,7 @@ function math_fn_setup() -> MathFnState {
     // in order, a branch in the function under test always predicts and the row measures
     // nothing a caller's data would see. harness.cpp's run_math_fn draws the same swaps.
     u64 lcg = 0x9E3779B97F4A7C15;
-    i64 i = i64(s.n) - 1;
+    i64 i = s.n - 1;
     while (i > 0) {
         lcg = lcg * u64(6364136223846793005) + u64(1442695040888963407);
         const i64 j = i64((lcg >> 33) % u64(i + 1));
@@ -2006,6 +2059,12 @@ export function harness_main(int argc, char** argv) -> int {
     if (_want(filt, "band_gbtrf"))    { report_ck("band_gbtrf",    _band_gbtrf_bench(reps)); }
     if (_want(filt, "band_gbsv"))     { report_ck("band_gbsv",     _band_gbsv_bench(reps)); }
     if (_want(filt, "band_ptsv_batch")) { report_ck("band_ptsv_batch", _band_ptsv_batch_bench(reps)); }
+    if (_want(filt, "vec3_forward"))  { report_ck("vec3_forward",  _vec3_forward_bench(reps)); }
+    if (_want(filt, "vec3_inline"))   { report_ck("vec3_inline",   _vec3_inline_bench(reps)); }
+    if (_want(filt, "vec3_support"))  { report_ck("vec3_support",  _vec3_support_bench(reps)); }
+    if (_want(filt, "gjk_s1d"))       { report_ck("gjk_s1d",       _gjk_s1d_bench(reps)); }
+    if (_want(filt, "gjk_s2d"))       { report_ck("gjk_s2d",       _gjk_s2d_bench(reps)); }
+    if (_want(filt, "gjk_s3d"))       { report_ck("gjk_s3d",       _gjk_s3d_bench(reps)); }
     if (_want(filt, "exp_f64"))       { report_ck("exp_f64",       _exp_f64_bench(reps)); }
     if (_want(filt, "exp_f64_asm"))   { report_ck("exp_f64_asm",   _exp_f64_asm_bench(reps)); }
     if (_want(filt, "exp_f32"))       { report_ck("exp_f32",       _exp_f32_bench(reps)); }
@@ -2179,6 +2238,12 @@ export function harness_main(int argc, char** argv) -> int {
     if (_want(filt, "band_gbtrf"))    { report_min(zs, "band_gbtrf"); }
     if (_want(filt, "band_gbsv"))     { report_min(zs, "band_gbsv"); }
     if (_want(filt, "band_ptsv_batch")) { report_min(zs, "band_ptsv_batch"); }
+    if (_want(filt, "vec3_forward"))  { report_min(zs, "vec3_forward"); }
+    if (_want(filt, "vec3_inline"))   { report_min(zs, "vec3_inline"); }
+    if (_want(filt, "vec3_support"))  { report_min(zs, "vec3_support"); }
+    if (_want(filt, "gjk_s1d"))       { report_min(zs, "gjk_s1d"); }
+    if (_want(filt, "gjk_s2d"))       { report_min(zs, "gjk_s2d"); }
+    if (_want(filt, "gjk_s3d"))       { report_min(zs, "gjk_s3d"); }
     if (_want(filt, "exp_f64"))       { report_min(zs, "exp_f64"); }
     if (_want(filt, "exp_f64_asm"))   { report_min(zs, "exp_f64_asm"); }
     if (_want(filt, "exp_f32"))       { report_min(zs, "exp_f32"); }

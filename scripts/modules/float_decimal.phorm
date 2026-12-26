@@ -3,7 +3,6 @@
 // compute_float_64, which this follows line for line). What neither decides -- more than 19
 // significant digits, an exponent past the power table, a result past the double range -- is
 // the caller's slow path (strtod).
-import memory;               // bit_cast
 import bits;                 // clz, mul_wide, bit_width
 import bignat;               // the digits' exact fallback
 import float_decimal_data;   // F64_POW5_128 and its range

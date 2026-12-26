@@ -321,7 +321,8 @@ struct LoweringWalk {
             const VReg r = trackedReg(i);
             if (!declared.contains(r) && st.regs[i] != SymVal::entry(i)) changed.add(r);
         }
-        if (st.ymmUppersLost && !InstrAccess::clobbersYmmUpperHalves(op)) ymmLost = true;
+        // No function: the op checked is a runtime op's lowering, never an #asm block.
+        if (st.ymmUppersLost && !InstrAccess::clobbersYmmUpperHalves(nullptr, op)) ymmLost = true;
         if (!st.stackLost.empty()) {
             if (stackLost.empty()) stackLost = st.stackLost;
         } else if (!st.stack.empty() && stackLost.empty()) {

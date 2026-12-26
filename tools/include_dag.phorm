@@ -28,17 +28,24 @@ import json;
 import process;
 import git;
 
-// '\' -> '/', lower-cased (the filesystem is case-insensitive, and two spellings of
-// one header must be one node), with `.` and `..` resolved.
+// '\' -> '/', with `.` and `..` resolved; on Windows lower-cased too (the filesystem is
+// case-insensitive there, and two spellings of one header must be one node). A leading `/`
+// stays: on Linux it is the root, and the result is opened as a path.
 function norm_path(string p) -> string {
     string[] st;
-    for split(to_lower(replace_all(p, "\\", "/")), '/') : part {
+    string slashed = replace_all(p, "\\", "/");
+#if (PLATFORM == "Windows")
+    slashed = to_lower(slashed);
+#endif
+    const bool rooted = starts_with(slashed, "/");
+    for split(slashed, '/') : part {
         string seg = part;
         if (empty(seg) || seg == ".") { continue; }
         if (seg == ".." && !empty(st) && back(st) != "..") { pop(st); continue; }
         push(st, seg);
     }
     string out;
+    if (rooted) { out << "/"; }
     for st : seg, i {
         if (i > 0) { out << "/"; }
         out << seg;

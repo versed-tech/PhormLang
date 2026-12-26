@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; script_tables() assembles the ScriptTables that unicode_script holds.
+// constant buffers; script_tables() returns the ScriptTables viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const char*<354> SCRIPT_VALUES_NAMES = [
@@ -2810,12 +2810,13 @@ const u32<177> SCRIPT_EXTENSIONS_STARTS = [
 
 export function script_tables() -> ScriptTables {
     ScriptTables t;
-    t.values = names_from(&SCRIPT_VALUES_NAMES[0], &SCRIPT_VALUES_START[0], 176);
-    t.ranges.pairs = SCRIPT_RANGES_PAIRS;
-    t.ranges.starts = SCRIPT_RANGES_STARTS;
-    t.lookup.stage1 = SCRIPT_LOOKUP_STAGE1;
-    t.lookup.stage2 = SCRIPT_LOOKUP_STAGE2;
-    t.extensions.pairs = SCRIPT_EXTENSIONS_PAIRS;
-    t.extensions.starts = SCRIPT_EXTENSIONS_STARTS;
+    t.values.names = span<char* const>(&SCRIPT_VALUES_NAMES[0], 354);
+    t.values.start = span<const u32>(&SCRIPT_VALUES_START[0], 177);
+    t.ranges.pairs = span<const u32>(&SCRIPT_RANGES_PAIRS[0], 3434);
+    t.ranges.starts = span<const u32>(&SCRIPT_RANGES_STARTS[0], 177);
+    t.lookup.stage1 = span<const u16>(&SCRIPT_LOOKUP_STAGE1[0], 4352);
+    t.lookup.stage2 = span<const u8>(&SCRIPT_LOOKUP_STAGE2[0], 42240);
+    t.extensions.pairs = span<const u32>(&SCRIPT_EXTENSIONS_PAIRS[0], 4174);
+    t.extensions.starts = span<const u32>(&SCRIPT_EXTENSIONS_STARTS[0], 177);
     return t;
 }

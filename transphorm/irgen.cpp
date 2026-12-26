@@ -3,6 +3,9 @@
 // ============================================================================
 
 #include <transphorm/irgen.h>
+#include <transphorm/field_tag.h>
+#include <transphorm/line_align.h>
+#include <transphorm/cfg/transforms/align_locals.h>   // kLineSlack
 
 #include <platphorm/comptime_debug.h>  // COMPTIME_LOG (freeze/thaw tracing)
 #include <platphorm/flag_registry.h>   // Flag: inline-growth-suspendable
@@ -17,6 +20,7 @@
 #include <transphorm/compile_timing.h>  // per-function irgen timing
 #include <transphorm/compile_trace.h>        // compileTrace: the spec-store serve's trace lines
 #include <transphorm/const_fold.h>      // foldConstInt, foldConstFp, evalIntLiteral, evalFpLiteral
+#include <transphorm/const_row_builder.h>    // ConstRowBuilder: a constructor that throws destroys IRGen's members
 #include <transphorm/environment_builder.h>
 #include <transphorm/execution_context.h>
 #include <transphorm/inline_debug.h>         // INLINE_DEBUG_PRINT: drop-template decisions
@@ -94,7 +98,7 @@ void IRGen::setOptLevel(int level) {
 
 
 void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
-    const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel) {
+    const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel, size_t firstVariable) {
     PMOD_LOG("generateInitFunction: " << ir.globals.variables.size()
              << " globals, existingGlobals has " << existingGlobals.size() << " names");
     if (kLazyIrDebug) {
@@ -105,7 +109,8 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
     // Check if any globals need runtime init
     bool needsInit = false;
     auto& types = callables.types();
-    for (const auto& gv : ir.globals.variables) {
+    for (size_t i = firstVariable; i < ir.globals.variables.size(); ++i) {
+        const auto& gv = ir.globals.variables[i];
         // Imported globals are initialized by their own module's compiled
         // __phorm_init (run via ir.depInitFunctions), NOT re-derived here from
         // their (foreign-typed) init AST. This init handles OWN globals only.
@@ -158,7 +163,7 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
     // genExpr may add new globals, which triggers vector reallocation and
     // invalidates references.
     std::vector<size_t> initIndices;
-    for (size_t i = 0; i < ir.globals.variables.size(); i++) {
+    for (size_t i = firstVariable; i < ir.globals.variables.size(); i++) {
         const auto& gv = ir.globals.variables[i];
         if (kLazyIrDebug && gv.initNode)
             fprintf(stderr, "[initfn] gv='%s' module='%s' off=%zu inDepMods=%d skip=%d\n",
@@ -205,7 +210,9 @@ void IRGen::generateInitFunction(IR& ir, CallableRegistry& callables,
                 // hidden return pointer.
                 gen.emitInlineZero(globalAddr, type->size);
                 TypeInfo::ConstPointer argType = nullptr;
-                VReg initReg = gen.genConvertSource(*initNode, initType, convertCtor, &argType);
+                bool fromData = false;
+                VReg initReg = gen.genConvertSource(*initNode, initType, convertCtor, &argType, &fromData);
+                ir.globals.variables[idx].initFromData = fromData;
                 gen.emitCtorToAddr(globalAddr, convertCtor, {initReg}, {argType}, type);
                 gen.freeGpr(initReg);
             } else {
@@ -819,16 +826,11 @@ bool IRGen::helpUntilBackendTail(ISymbol module) {
     return true;
 }
 
-// The type-checked pending specialization AST named `mangledName`, and its module; null when none
-// is queued here.
-const Node* IRGen::pendingSpecAst(ISymbol mangledName, ISymbol& module) {
-    for (const auto& spec : callables_.getPendingSpecializations()) {
-        if (spec.ast && spec.ast->kind == NodeKind::FUNCTION_DECL
-            && spec.ast->functionDecl.mangledName == mangledName && !spec.ast->functionDecl.isInline) {
-            module = spec.module;
+const Node* IRGen::pendingSpecAst(ISymbol mangledName, ISymbol module) {
+    for (const auto& spec : callables_.getPendingSpecializations())
+        if (spec.module == module && spec.ast && spec.ast->kind == NodeKind::FUNCTION_DECL
+            && spec.ast->functionDecl.mangledName == mangledName && !spec.ast->functionDecl.isInline)
             return spec.ast.get();
-        }
-    }
     return nullptr;
 }
 
@@ -877,12 +879,11 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
     deferGlueBuild_ = true;
     for (size_t i = 0; i < deferredSpecs_.size(); ++i) {
         const auto [mangled, home] = deferredSpecs_[i];
-        ISymbol specMod;
-        const Node* specAst = pendingSpecAst(mangled, specMod);
+        const Node* specAst = pendingSpecAst(mangled, home);
         if (!specAst)
             throw std::runtime_error(std::string("settleDeferredSpecs: '") + mangled.c_str() +
                                      "' was recorded with no pending declaration");
-        const CallableInfo* ci = callables_.get(mangled, specMod);
+        const CallableInfo* ci = callables_.get(mangled, home);
         // Built since it was recorded: by a Pass 4 #run that needed it.
         if (!needsBody(ci)) continue;
         const char* outcome = "built-here";
@@ -893,9 +894,9 @@ void IRGen::settleDeferredSpecs(IR& forIR) {
             outcome = "consumed";
         } else {
             // Nobody has built it or claimed it: this compile does, in its flood.
-            importForeignGlobals(specMod);
+            importForeignGlobals(home);
             auto savedCtx = saveContext();
-            genFunction(*specAst, specMod);
+            genFunction(*specAst, home);
             restoreContext(std::move(savedCtx));
             if (needsBody(ci))
                 throw std::runtime_error(std::string("settleDeferredSpecs: generating '") + mangled.c_str() +
@@ -962,14 +963,7 @@ const Node* IRGen::chargingDeclaration(const CallableInfo* plain) {
     // A specialization's declaration is its pending type-substituted AST (declAst is not kept for one
     // this compile consumed); this compile's own function's is its declAst.
     const Node* decl = plain->declAst;
-    if (plain->instantiation) {
-        ISymbol specMod;
-        decl = pendingSpecAst(plain->mangledName, specMod);
-        if (decl && specMod != plain->module)
-            throw std::runtime_error(std::string("actor charging: the pending AST of '") +
-                                     qualifiedCallName(plain).c_str() + "' is homed at '" +
-                                     specMod.c_str() + "', not its callable's module");
-    }
+    if (plain->instantiation) decl = pendingSpecAst(plain->mangledName, plain->module);
     if (decl && decl->kind == NodeKind::FUNCTION_DECL) return decl;
     // A coroutine declaration this compile generated (genCoroutineFunctionDecl).
     auto it = coroutineDecls_.find(plain);
@@ -977,11 +971,10 @@ const Node* IRGen::chargingDeclaration(const CallableInfo* plain) {
 }
 
 bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
-    // Locate the already-type-checked pending specialization AST for this name. (No fresh typecheck:
+    // Locate the already-type-checked pending specialization AST for this function. (No fresh typecheck:
     // the AST was type-checked when some module instantiated the type; it is queued for IRGen exactly
     // as genSpecializations consumes it.)
-    ISymbol specMod;
-    const Node* specAst = pendingSpecAst(mangledName, specMod);
+    const Node* specAst = pendingSpecAst(mangledName, templateModule);
     if (!specAst) return false;   // no pending AST -> glue / plain function, not our case
     // "Is there anything for me to build?" -- false when a body already exists,
     // AND false when the ci is not a FUNCTION at all. A GENERIC template's ci
@@ -989,7 +982,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // "already built" for a template for the wrong reason, and asking
     // linkedFunction() instead says "no body -> build it", which would build
     // `Array@void` locally into the module and break its pmod.
-    const CallableInfo* specCi = callables_.get(mangledName, specMod);
+    const CallableInfo* specCi = callables_.get(mangledName, templateModule);
     if (!needsBody(specCi)) return true;
     // Its body is being generated further up this stack (it needs itself): served, once.
     if (specsBuilding_.count(specCi)) return true;
@@ -1016,7 +1009,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // The body is the template module's source, so it reads that module's globals: otherwise
     // `_grow_uninit` reading array's ARRAY_MIN_CAP, built in json's generator while json is still
     // being type checked, finds a generator with no global names at all.
-    importForeignGlobals(specMod);
+    importForeignGlobals(templateModule);
     auto savedCtx = saveContext();
     if (kLazyIrDebug) fprintf(stderr, "[buildspec] >>> genFunction '%s' BEGIN\n", mangledName.c_str());
     struct Building {
@@ -1025,7 +1018,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
         ~Building() { set.erase(ci); }
     } building{specsBuilding_, specCi};
     specsBuilding_.insert(specCi);
-    genFunction(*specAst, specMod);
+    genFunction(*specAst, templateModule);
     if (kLazyIrDebug) fprintf(stderr, "[buildspec] <<< genFunction '%s' END\n", mangledName.c_str());
 
     synthesizeLifecycle(*ir_);   // in case genFunction newly needed a type's glue
@@ -1035,8 +1028,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     // the whole module backend inline per serve and, via drop-elab needing more dtors, re-trigger
     // serveDestructor in a re-entrant serve cascade.
     pipelineAndPublishFrom(nFnsBefore, SpecSite::OnDemandBuild);
-    bool served = specServed(callables_.get(mangledName, templateModule)) ||
-                  specServed(callables_.get(mangledName, specMod));
+    const bool served = specServed(callables_.get(mangledName, templateModule));
     if (kLazyIrDebug)
         fprintf(stderr, "[buildspec] '%s' -> %s\n", mangledName.c_str(),
                 served ? "BUILT" : "STILL-NULL");
@@ -1582,7 +1574,7 @@ Function* IRGen::materializeImportedFunction(CallableInfo* ci) {
     if (!needsBody(ci)) return linkedFunction(ci);
     ISymbol mod = ci->module;
     if (mod.empty()) return nullptr;
-    if (comptimeEval_ && mod != comptimeUnit_) comptimeRanModules_.insert(mod);
+    if (comptimeEval_ && mod != comptimeUnit_) ir_->comptimeRanModules.insert(mod);
     BodyNeededNow needNow(*this);   // a materialization is for code about to run
     // A function of the comptime sandbox's own unit, reached from its prefix: built from its
     // declaration, never asked of the store, where the unit -- the module mid-compile -- may
@@ -2471,6 +2463,34 @@ void IRGen::genOwnGlobalVars(const Program& program) {
     }
 }
 
+void IRGen::indexComptimePrefixDecls(const Program& program) {
+    for (const auto& stmt : program.statements) {
+        const Node* d = stmt.get();
+        if (d->kind == NodeKind::EXPORT_DECL && d->exportDecl.declaration) d = d->exportDecl.declaration.get();
+        if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl.typeParams.empty()) continue;
+        if (const CallableInfo* ci = callables_.callableForDecl(*d, comptimeUnit_)) comptimePrefixDecls_[ci] = d;
+    }
+}
+
+void IRGen::extendComptimePrefix(const Program& more, IR& ir) {
+    ir_ = &ir;
+    const size_t firstAdded = ir.globals.variables.size();
+    genOwnGlobalVars(more);
+    indexComptimePrefixDecls(more);
+
+    // The sandbox's own __phorm_init has run, or will: the added globals get a second one.
+    Function* const seededInit = ir.initFunction;
+    ir.initFunction = nullptr;
+    generateInitFunction(ir, callables_, globals_, moduleName_, optLevel_, firstAdded);
+    if (ir.initFunction) comptimePrefixInits_.push_back(ir.initFunction);
+    ir.initFunction = seededInit;
+
+    // The teardown runs once, at the end: rebuilt over every global, in place of the one that
+    // knew only the first.
+    generateFiniFunction(ir, callables_, moduleName_);
+    ir_ = nullptr;
+}
+
 void IRGen::collectEntryExitHooks(const Program& program) {
     for (const auto& stmt : program.statements) {
         const Node* target = stmt.get();
@@ -2774,7 +2794,7 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
              << " ir.globals.totalSize=" << ir_->globals.totalSize
              << " ir.globals.initialData.size()=" << ir_->globals.initialData.size());
     { PROFILE("IRGen::generateInitFunction");
-      generateInitFunction(*ir_, callables_, globals_, moduleName_, optLevel_); }
+      generateInitFunction(*ir_, callables_, globals_, moduleName_, optLevel_, 0); }
     // __phorm_thaw is synthesized at END-of-pass (after Pass 3), NOT here: a LOCAL
     // #run registers its freezeImages entry during function codegen (Pass 3, below),
     // AFTER this point. Emitting thaw now would see only global images (registered by
@@ -2812,12 +2832,7 @@ std::unique_ptr<IR> IRGen::generate(const Program& program, bool isModuleCompila
     if (comptimeEval_) {
         // The bodies are skipped, but a prefix global's initializer may call one: index the
         // prefix's plain functions for buildComptimePrefixFunction.
-        for (const auto& stmt : program.statements) {
-            const Node* d = stmt.get();
-            if (d->kind == NodeKind::EXPORT_DECL && d->exportDecl.declaration) d = d->exportDecl.declaration.get();
-            if (d->kind != NodeKind::FUNCTION_DECL || !d->functionDecl.typeParams.empty()) continue;
-            if (const CallableInfo* ci = callables_.callableForDecl(*d, comptimeUnit_)) comptimePrefixDecls_[ci] = d;
-        }
+        indexComptimePrefixDecls(program);
         // comptimeEval skips Pass 3 (no function bodies -> no local #run), so its only
         // freezeImages are the global ones from generateInitFunction above; emit thaw here
         // before the early return so a global #run image in a throwaway eval IR is relocated.
@@ -3177,6 +3192,7 @@ IRGen::IRGen2Context IRGen::saveContext() {
     ctx.homeSource = homeSource_;
     ctx.bufferElemBytes = std::move(bufferElemBytes_);
     bufferElemBytes_.clear();
+    fieldAddrs_.clear();   // held for one statement: nothing to give back
     ctx.scopes = std::move(scopes_);
     ctx.nextScopeId = nextScopeId_;
     ctx.scopeIdStack = std::move(scopeIdStack_);
@@ -3187,6 +3203,7 @@ IRGen::IRGen2Context IRGen::saveContext() {
     stmtTempScopes_.clear();
     ctx.stackOffset = stackOffset_;
     ctx.stackInlineOffsets = std::move(stackInlineOffsets_);
+    ctx.lineSlots = std::move(lineSlots_);
     ctx.maxOutgoingArgs = maxOutgoingArgs_;
     ctx.pendingTemporaries = std::move(pendingTemporaries_);
     ctx.loopStack = std::move(loopStack_);
@@ -3216,6 +3233,7 @@ void IRGen::restoreContext(IRGen2Context&& ctx) {
     currentFnModule_ = ctx.currentFnModule;
     homeSource_ = ctx.homeSource;
     bufferElemBytes_ = std::move(ctx.bufferElemBytes);
+    fieldAddrs_.clear();
     scopes_ = std::move(ctx.scopes);
     nextScopeId_ = ctx.nextScopeId;
     scopeIdStack_ = std::move(ctx.scopeIdStack);
@@ -3225,6 +3243,7 @@ void IRGen::restoreContext(IRGen2Context&& ctx) {
     stmtTempScopes_ = std::move(ctx.stmtTempScopes);
     stackOffset_ = ctx.stackOffset;
     stackInlineOffsets_ = std::move(ctx.stackInlineOffsets);
+    lineSlots_ = std::move(ctx.lineSlots);
     maxOutgoingArgs_ = ctx.maxOutgoingArgs;
     pendingTemporaries_ = std::move(ctx.pendingTemporaries);
     loopStack_ = std::move(ctx.loopStack);
@@ -3254,6 +3273,7 @@ void IRGen::resetFunctionState(Function* func) {
     gprInUse_.fill(false);
     xmmInUse_.fill(false);
     bufferElemBytes_.clear();   // keyed by vreg, and vregs restart in every function
+    fieldAddrs_.clear();
     frameAudit_ = {};
     // Registers are numbered per Function from kFirstVirtualReg, by the Function's own mint;
     // a body is generated into a Function holding none yet.
@@ -3263,6 +3283,7 @@ void IRGen::resetFunctionState(Function* func) {
                                + std::to_string(func->vregWatermark()));
     stackOffset_ = 0;
     stackInlineOffsets_.clear();
+    lineSlots_.clear();
     nrvoReturnTemps_.clear();   // frame slots: this function's own
     nrvoReturnDepth_ = 0;
     maxOutgoingArgs_ = 0;
@@ -3372,8 +3393,7 @@ void IRGen::initFunctionEntry(Function* func) {
         // Getting this wrong is silent rather than fatal: every `string` would
         // come back empty, its buffer freed on the way out, while integer
         // returns keep passing.
-        int32_t retSlot = allocStack(static_cast<int32_t>(func->returnType->size),
-                                     static_cast<int32_t>(func->returnType->alignment));
+        int32_t retSlot = allocSlotFor(func->returnType);
         func->aggRetSlotVReg = allocGprWord();     // frame address of the slot
         emitFrameAddr(func->aggRetSlotVReg, retSlot);
     } else if (func->returnType && func->returnType->returnByAddress()) {
@@ -3858,7 +3878,7 @@ IRGen::VarLookup IRGen::lookupVarOrGlobal(ISymbol name) {
             //
             // THE INLINE OWNER IS ASKED FIRST, and that is the case this exists for: inside an
             // expanded body the name was written in ANOTHER module, and `moduleName_` is the
-            // consumer's. Outside one the field is empty and this reduces to "the module being
+            // consumer's. Outside one the field is unset and this reduces to "the module being
             // compiled wins", which is the same rule stated for the ordinary case -- a script
             // included: its globals are keyed by the empty module, and its own `INF` is not
             // ambiguous with an imported module's private one.
@@ -3867,22 +3887,39 @@ IRGen::VarLookup IRGen::lookupVarOrGlobal(ISymbol name) {
             // empty module), a module's as much as a script's, so outside an inline expansion
             // the empty key is the module being compiled too: without it a module importing
             // another whose private global shares a name found two candidates and failed.
-            const ISymbol owner = inlineOwnerModule_.empty() ? moduleName_ : inlineOwnerModule_;
+            // A SPECIALIZATION'S BODY IS ITS TEMPLATE MODULE'S SOURCE as much as an inline's is
+            // its owner's (bodyModule_), and resolves the same way.
+            const ISymbol owner = inlineOwnerModule_ ? *inlineOwnerModule_
+                                : !bodyModule_.empty() ? bodyModule_
+                                                       : moduleName_;
+            const bool foreignBody = !ownsGlobalsOf(owner);
             auto own = candidates->find(owner);
-            if (own == candidates->end() && inlineOwnerModule_.empty()) own = candidates->find(ISymbol());
+            if (own == candidates->end() && !foreignBody) own = candidates->find(ISymbol());
             if (own != candidates->end()) {
                 bindGlobal(result, own->second);
                 return result;
             }
-            if (candidates->size() == 1) {
-                bindGlobal(result, candidates->begin()->second);
-            } else if (candidates->size() > 1) {
+            // IN A BODY ANOTHER MODULE WROTE, ITS IMPORTS COME BEFORE THE COMPILE'S OWN GLOBALS:
+            // a program's `const i64 K` beside an import's `K` the body reads is no ambiguity.
+            // The compile's own are candidates only where no import has the name (`@json`'s
+            // generated key tables, read by the readers it generates beside them).
+            // TypeChecker::bindingScope, which checked the body, chose the same way.
+            std::vector<GlobalInfo*> seen;
+            std::vector<GlobalInfo*> compiles;
+            for (auto& [mod, info] : *candidates) {
+                if (foreignBody && ownsGlobalsOf(mod)) compiles.push_back(&info);
+                else seen.push_back(&info);
+            }
+            if (seen.empty()) seen = std::move(compiles);
+            if (seen.size() == 1) {
+                bindGlobal(result, *seen.front());
+            } else if (seen.size() > 1) {
                 std::string msg = "Ambiguous unqualified global '" + std::string(name.c_str()) + "', defined in modules: ";
                 bool first = true;
-                for (const auto& [mod, info] : *candidates) {
+                for (const GlobalInfo* info : seen) {
                     if (!first) msg += ", ";
                     first = false;
-                    msg += mod.empty() ? "(local)" : std::string(mod.c_str());
+                    msg += info->module.empty() ? "(local)" : std::string(info->module.c_str());
                 }
                 throw std::runtime_error(msg);
             }
@@ -4186,6 +4223,65 @@ void IRGen::markInBuffer(Instruction& in) {
         in.setFlag(FLAG_IN_BUFFER);
 }
 
+// What is known of the place of the `object` at `base`; null when nothing is.
+const IRGen::FieldAddr* IRGen::fieldAround(VReg base, const TypeInfo& object) const {
+    const auto it = fieldAddrs_.find(base);
+    return it != fieldAddrs_.end() && object.size <= it->second.bytes ? &it->second : nullptr;
+}
+
+// The tag of a field of the struct at `base`, below the fields that struct lies in itself. A base
+// that is a pointer's value is NO_REG: what it points at is no part of the pointer's place.
+uint32_t IRGen::fieldTagAt(VReg base, const TypeInfo& structType, size_t field) const {
+    const FieldAddr* around = fieldAround(base, structType);
+    if (around && around->arm) return around->tag;
+    const char* module = structType.module.empty() ? "" : structType.module.c_str();
+    return makeFieldTag(around ? around->tag : 0, module, structType.name.c_str(), field);
+}
+
+void IRGen::noteFieldAddr(VReg addr, VReg base, TypeInfo::ConstPointer structType, size_t field) {
+    const TypeInfo* s = structType->unwrap();
+    const uint32_t tag = fieldTagAt(base, *s, field);
+    const FieldAddr* around = fieldAround(base, *s);
+    const bool arm = around && around->arm;
+    if (tag != 0 || arm) fieldAddrs_[addr] = {tag, static_cast<uint32_t>(s->fields.types[field]->size), arm};
+}
+
+// `addr`, an arm of the union at `base` (NO_REG for one behind a pointer).
+void IRGen::noteUnionArm(VReg addr, VReg base, TypeInfo::ConstPointer unionType) {
+    const TypeInfo* u = unionType->unwrap();
+    const FieldAddr* around = fieldAround(base, *u);
+    const uint32_t tag = around ? around->tag : 0;
+    fieldAddrs_[addr] = {tag, static_cast<uint32_t>(u->size), true};
+}
+
+// `addr`, an element of the fixed buffer at `array`: in the field the buffer is in.
+void IRGen::noteFieldElement(VReg addr, VReg array, TypeInfo::ConstPointer container, size_t elemSize) {
+    if (!container || !container->unwrap()->isBuffer()) return;
+    auto it = fieldAddrs_.find(array);
+    if (it == fieldAddrs_.end()) return;
+    const FieldAddr array_ = it->second;
+    fieldAddrs_[addr] = {array_.tag, static_cast<uint32_t>(elemSize), array_.arm};
+}
+
+void IRGen::tagFieldAccess(Instruction& in) {
+    if (!hasMemOperand(in.op)) return;
+    const MemOperand m = memOperand(in);
+    const RegAddr* r = std::get_if<RegAddr>(&m);
+    if (!r || r->index != NO_REG) return;
+    auto it = fieldAddrs_.find(r->base);
+    if (it == fieldAddrs_.end()) return;
+    if (r->disp >= 0 && static_cast<uint64_t>(r->disp) + in.operandBytes() <= it->second.bytes)
+        in.fieldTag = fieldTagOfWidth(it->second.tag, in.operandBytes());
+}
+
+// The access just emitted reads the whole of a scalar field.
+void IRGen::tagLastFieldAccess(VReg base, TypeInfo::ConstPointer structType, size_t field) {
+    Instruction& in = currentBlock_->instructions.back();
+    if (!isScalarAccessOp(in.op))
+        throw std::logic_error("tagLastFieldAccess: not a scalar access: " + renderInstr(in));
+    in.fieldTag = fieldTagOfWidth(fieldTagAt(base, *structType->unwrap(), field), in.operandBytes());
+}
+
 // Tags the access just emitted with `valueType`'s alias class (FLAG_TBAA_*). Opt-in:
 // an untagged access aliases everything, so a value with no single class, or one
 // moved in more than one access (an odd-sized struct), stays untagged.
@@ -4468,8 +4564,7 @@ void IRGen::emitMemcpy(VReg destReg, VReg srcReg, size_t bytes) {
 }
 
 VReg IRGen::emitPrivateCopy(VReg srcAddr, TypeInfo::ConstPointer type) {
-    int32_t copyOffset = allocStack(static_cast<int32_t>(type->size),
-                                    static_cast<int32_t>(type->alignment));
+    int32_t copyOffset = allocSlotFor(type);
     VReg destAddr = allocGprWord();
     emitFrameAddr(destAddr, copyOffset);
     emitMemcpy(destAddr, srcAddr, type->size);
@@ -4519,20 +4614,6 @@ void IRGen::emitInlineCopyBytes(VReg destReg, VReg srcReg, size_t bytes) {
     }
 }
 
-void IRGen::emitMemset(VReg destReg, size_t bytes) {
-    // Declared `int` then `size_t` in argTypes below.
-    VReg zeroReg = allocGprFor(types_.builtins().t_int);
-    VReg sizeReg = allocGprFor(types_.builtins().t_size_t);
-    emit(Instr::mov_ri(zeroReg, 0));
-    emit(Instr::mov_ri(sizeReg, static_cast<int64_t>(bytes)));
-    std::vector<VReg> args = {destReg, zeroReg, sizeReg};
-    std::vector<TypeInfo::ConstPointer> argTypes = {
-        types_.builtins().t_byte_ptr, types_.builtins().t_int, types_.builtins().t_size_t};
-    emit(Instr::call(callables_.builtins().mem_set, args, std::move(argTypes), NO_REG, false, -1, nullptr));
-    freeGpr(zeroReg);
-    freeGpr(sizeReg);
-}
-
 void IRGen::discardEmptyScope(BasicBlock* beginBlock, size_t beginIdx) {
     if (!scopeIdStack_.empty()) scopeIdStack_.pop_back();
     if (!scopeBeginBlock_.empty()) scopeBeginBlock_.pop_back();
@@ -4556,7 +4637,11 @@ void IRGen::emitInlineZero(VReg destReg, size_t bytes) {
     // MEM_ZERO, whose scratch register in rd must match the tier (GPR for Scalar,
     // XMM/YMM for the vector tiers). The default LARGE path is the Memzero tier
     // -- a plain memset(dst,0,n) CALL, a leaf that owns the register file and
-    // beats a long inline store chain that would save/restore its scratch.
+    // beats a long inline store chain that would save/restore its scratch. It is
+    // a MEM_ZERO here, with no scratch, and becomes the call only after the
+    // optimizations (largeCopiesToCalls), as the large MEM_COPY does: as a call,
+    // the local's address would read as escaped, and no alias proof could see
+    // the object it zeroes (a 5 KB result a call returns into, the call slot).
     // Storing zero is freeze-safe (a null store, never a bad pointer), so --
     // unlike copies -- there is no pointer-classification hazard; MEM_ZERO exists
     // to (a) get an allocator-colored vector scratch and (b) share the copy
@@ -4564,26 +4649,14 @@ void IRGen::emitInlineZero(VReg destReg, size_t bytes) {
     // the scratch is zeroed with a dependency-breaking xor/vpxor idiom, never a
     // fill-byte broadcast.
     if (bytes == 0) return;
-    ZeroTier tier = classifyZeroTier(bytes);
-    if (tier == ZeroTier::Memzero) {          // default large-fill path: a call
-        emitMemset(destReg, bytes);
-        return;
-    }
+    bool isXmm = false;
+    const uint8_t scratchBytes = zeroTierScratchBytes(classifyZeroTier(bytes), isXmm);
     VReg tmp = NO_REG;
-    switch (tier) {
-        case ZeroTier::Scalar:  tmp = allocGprWord();   break;   // 8-byte chunk temp
-        case ZeroTier::Vec128:  tmp = allocXmmChunk(16); break;
-        case ZeroTier::Ymm:     tmp = allocXmmChunk(32); break;
-        case ZeroTier::Memzero: break;                     // handled above
+    if (scratchBytes != 0) tmp = isXmm ? allocXmmChunk(scratchBytes) : allocGprWord();
+    emit(Instr::mem_zero(tmp, destReg, bytes));
+    if (tmp != NO_REG) {
+        if (isXmm) freeXmm(tmp); else freeGpr(tmp);
     }
-    Instruction mz;
-    mz.op  = OpRegistry::MEM_ZERO;
-    mz.rd  = tmp;                              // scratch temp (DEF) -- GPR / XMM
-    mz.rs1 = destReg;                          // dest address (USE) ; rs2 = none
-    mz.imm = static_cast<int64_t>(bytes);      // byte count
-    emit(mz);
-    if (tier == ZeroTier::Scalar) freeGpr(tmp);
-    else                          freeXmm(tmp);
 }
 
 // =========================================================================
@@ -5149,8 +5222,7 @@ int32_t IRGen::emitSaveOldValue(VReg addrReg, TypeInfo::ConstPointer type) {
 }
 
 int32_t IRGen::emitMoveAside(VReg addrReg, TypeInfo::ConstPointer type) {
-    int32_t oldSlot = allocStack(static_cast<int32_t>(type->size),
-                                 static_cast<int32_t>(type->alignment));
+    int32_t oldSlot = allocSlotFor(type);
     // WIDTH-TEST: both arms copy `size` bytes from the address; this picks the copy.
     if (type->size > 8) {
         VReg oldSlotAddr = allocGprWord();
@@ -5651,7 +5723,7 @@ std::optional<ComptimeValue> IRGen::evalComptimeIntrinsic(const Node& call) {
         call.call.callee->kind != NodeKind::IDENTIFIER) return std::nullopt;
     const auto* comptime = callables_.comptimeIntrinsicFor(call);
     if (!comptime) return std::nullopt;
-    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args);
+    return comptime->eval(call.call.callee->identifier.explicitTypeArgs, call.call.args, call.call.askedFrom);
 }
 
 const IRGen::GlobalInfo* IRGen::globalBoundBy(const Node& id) {
@@ -5843,10 +5915,20 @@ bool IRGen::tryStaticInit(const Node* init, TypeInfo::ConstPointer type, size_t 
         const auto& elements = init->bufferLiteral.elements;
         size_t bufferCount = type->elementCount();
 
+        // A literal's bytes are its own type's, so in a floating buffer that must be the element's.
+        auto requireElementType = [&](const Node& lit) {
+            if (!types_.isFloatingPoint(elemType)) return;
+            if (lit.literal.type && types_.isFloatingPoint(lit.literal.type) && lit.literal.type->size == elemSize) return;
+            throw std::runtime_error("global buffer of '" + std::string(elemType->name.c_str()) + "': the literal '" +
+                                     lit.literal.value.c_str() + "' at line " + std::to_string(lit.line) + ":" +
+                                     std::to_string(lit.column) + " was not given the element type");
+        };
+
         bool allStatic = true;
         for (size_t i = 0; i < elements.size() && i < bufferCount; ++i) {
             const Node& elem = *elements[i];
             if (elem.kind == NodeKind::LITERAL) {
+                requireElementType(elem);
                 int64_t value = evalPrimitiveLiteral(elem);
                 std::memcpy(ir_->globals.initialData.data() + globalOffset + i * elemSize,
                            &value, elemSize);
@@ -5854,6 +5936,7 @@ bool IRGen::tryStaticInit(const Node* init, TypeInfo::ConstPointer type, size_t 
                        elem.unary.lexeme == sym::OP_MINUS &&
                        elem.unary.operand &&
                        elem.unary.operand->kind == NodeKind::LITERAL) {
+                requireElementType(*elem.unary.operand);
                 int64_t raw = evalPrimitiveLiteral(*elem.unary.operand);
                 int64_t value = negatePrimitiveLiteralValue(*elem.unary.operand, raw);
                 std::memcpy(ir_->globals.initialData.data() + globalOffset + i * elemSize,
@@ -6130,6 +6213,27 @@ int32_t IRGen::allocStack(int32_t size, int32_t align) {
     return stackOffset_;
 }
 
+int32_t IRGen::allocSlotFor(TypeInfo::ConstPointer type) {
+    return allocSlotAligned(type, static_cast<int32_t>(type->alignment));
+}
+
+int32_t IRGen::allocSlotAligned(TypeInfo::ConstPointer type, int32_t align) {
+    const int32_t size = static_cast<int32_t>(type->size);
+    if (!startsOnCacheLine(type)) return allocStack(size, align);
+    const int32_t slot = allocStack(size, static_cast<int32_t>(kCacheLineBytes));
+    allocStack(kLineSlack, 8);
+    lineSlots_.insert(slot);
+    return slot;
+}
+
+// alignLocals moves every local it finds recorded with such a type, so a slot recorded without
+// the spare bytes would be moved onto its neighbour.
+void IRGen::requireLineSlot(int32_t slot, TypeInfo::ConstPointer type) const {
+    if (startsOnCacheLine(type) && !lineSlots_.count(slot))
+        throw std::logic_error("IRGen: the slot at " + std::to_string(slot) + " of type '" + type->name.c_str() +
+                               "' was not allocated by allocSlotFor");
+}
+
 VReg IRGen::allocStackSlot(int32_t size, int32_t align) {
     // Allocate stack space and return a register holding the address
     int32_t offset = allocStack(size, align);
@@ -6201,8 +6305,7 @@ IRGen::Home IRGen::aliasNrvoOrAllocStack(ISymbol name, TypeInfo::ConstPointer ty
         traceDestSlot(name.c_str(), "aliases (block-expression NRVO)", blockNrvoDest_.addr);
         return Home::ofRegister(blockNrvoDest_.addr, type, true);
     }
-    const int32_t slot = allocStack(static_cast<int32_t>(type->size),
-                                    static_cast<int32_t>(type->alignment));
+    const int32_t slot = allocSlotFor(type);
     // THE one place a var-decl's own slot is claimed, so the layout marker belongs
     // here rather than in each per-type branch of genVarDecl: this covers structs,
     // enums and any future kind in a single call. NRVO needs no separate check --
@@ -6227,6 +6330,7 @@ VReg IRGen::slotAddrReg(const Home& home) {
 // PHORM_VERIFY the expression making it is recorded for the borrow frame audit.
 int64_t IRGen::markOwnedTemp(int32_t offset, TypeInfo::ConstPointer type) {
     const int64_t scopeId = tempScopeId();
+    requireLineSlot(offset, type);
     emit(Instr::stack_alloc(offset, scopeId, type));
     scopesWithOwnedSlots_.insert(scopeId);
     // Recorded even with no expression (null maker, not compared): a caller that knows the
@@ -6242,8 +6346,7 @@ int32_t IRGen::allocOwnedSlot(TypeInfo::ConstPointer type) {
     // (ownedSlotOf) so the consumer can emit a CONSUME_SLOT when it takes ownership
     // (e.g. genVarDecl binding the value to a variable). Centralised so
     // individual emit sites don't have to remember the marker invariant.
-    int32_t offset = allocStack(static_cast<int32_t>(type->size),
-                                static_cast<int32_t>(type->alignment));
+    int32_t offset = allocSlotFor(type);
     if (types_.needsCleanup(type)) {
         // THE SLOT IS TAGGED WITH tempScopeId(): the enclosing statement's
         // temporary scope when made directly at statement level, else the
@@ -6396,6 +6499,7 @@ void IRGen::emitSlotLayoutMarker(int32_t stackOffset, TypeInfo::ConstPointer typ
     // to `structMarkerOffsets_`, and get no suspend checkpoint. Deliberately no
     // zero-init and no `scopesWithOwnedSlots_` bookkeeping either -- there is
     // nothing here to reclaim.
+    requireLineSlot(stackOffset, type);
     emit(Instr::stack_alloc(stackOffset, currentScopeId(), type));
 }
 
@@ -7181,6 +7285,12 @@ void IRGen::genFunction(const Node& decl, ISymbol module) {
     PROFILE("IRGen::genFunction");
     assert(decl.kind == NodeKind::FUNCTION_DECL);
     GenNodeFrame frame(this, decl);   // the opener of the body's outermost scope
+    struct BodyModule {
+        ISymbol& slot;
+        ISymbol saved;
+        ~BodyModule() { slot = saved; }
+    } bodyModule{bodyModule_, bodyModule_};
+    bodyModule_ = module;
     // frontend-build-debug: the body this thread is generating, until genFunction returns.
     struct InProgress {
         bool pushed = false;
@@ -7774,8 +7884,8 @@ struct ParamSetupState {
 
 // Phase of setupParams: a parameter that arrives split, in an XMM register, or on the
 // stack by value. Returns true when the parameter is fully handled here.
-bool IRGen::setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool onStack,
-                               ParamSetupState& st) {
+bool IRGen::setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type,
+                               const x64::AbiArgPlacement& loc, ParamSetupState& st) {
     // Vector2-shaped: arrives in an XMM register, but the body wants the
     // raw 8 bytes as a value in a GPR (Phorm's form for a <=8-byte
     // aggregate). One ABI parameter, one bitcast -- the mirror of what the
@@ -7793,11 +7903,17 @@ bool IRGen::setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool o
     // carrying its ADDRESS -- cc_lowering LEAs the incoming slot into this
     // vreg -- and the variable is bound after the loop to a copy in a home of
     // our own.
-    if (onStack) {
+    if (loc.stackSlots > 0) {
         const VReg vIn = allocGprWord();   // address of the incoming slot
         st.abiParams.push_back({name, type});
         st.abiVRegs.push_back(vIn);
         st.memParamHomes.push_back({name, type, vIn});
+        // The object is the callee's own copy (setupParamHomes), so the analyses may treat
+        // it as a frame object; one with something to drop is left out, because its
+        // destructor reads it through this address only after the SSA pipeline.
+        if (!types_.needsCleanup(type))
+            currentFunc_->stackAggParams.push_back(
+                {vIn, currentFunc_->frameBuilder.stackParamSlot(loc.stackOrd)});
         return true;
     }
 
@@ -8016,7 +8132,7 @@ void IRGen::setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPoin
     for (size_t i = 0; i < params.size(); ++i) {
         const auto& [name, type] = params[i];
 
-        if (setupParamAbiSplit(name, type, paramLoc[i].stackSlots > 0, st)) continue;
+        if (setupParamAbiSplit(name, type, paramLoc[i], st)) continue;
 
         setupParamValue(name, type, st);
     }

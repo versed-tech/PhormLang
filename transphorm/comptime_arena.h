@@ -234,3 +234,26 @@ extern thread_local size_t g_comptimeUseSiteCursor;
 // inside a generic body (`{one<T>(x)}` in a backtick literal) names them as the body does,
 // so the sub-parser starts with them in scope.
 extern thread_local const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* g_comptimeTypeScope;
+// The types an `#on_register` body is running for, in the order of its type parameters: what
+// `_on_register_type(i)` hands out and `_type_add_trait` may mark. Null outside one.
+extern thread_local const std::vector<TypeInfo::ConstPointer>* g_onRegisterTypes;
+
+// One comptime evaluation's thread-locals above, installed for the scope and then put back: an
+// evaluation can start inside another (a handler asks for a trait an `#on_register` gives).
+class ComptimeEvalScope {
+public:
+    ComptimeEvalScope(SyntaxArena& arena, CompileContext& ctx, DiagnosticEngine& diag,
+                      TypeInfo::ConstPointer expectedType, const SourceLocation& useSite,
+                      const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeScope);
+    ~ComptimeEvalScope();
+    ComptimeEvalScope(const ComptimeEvalScope&) = delete;
+    ComptimeEvalScope& operator=(const ComptimeEvalScope&) = delete;
+private:
+    SyntaxArena* arena_;
+    CompileContext* ctx_;
+    DiagnosticEngine* diag_;
+    TypeInfo::ConstPointer expected_;
+    SourceLocation useSite_;
+    size_t cursor_;
+    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeScope_;
+};

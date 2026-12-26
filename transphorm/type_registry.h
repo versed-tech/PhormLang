@@ -23,25 +23,31 @@ struct Node;
 struct CompileContext;
 struct AstDeserializeContext;
 
-// Generic type alias: using<T> Name = GenericType<ConcreteArg, T>;
-// Each target arg is either a type or a type param name from the alias. The type may be built
-// from the alias's params (`V[]`), holding their positional placeholders ($0, $1, ...).
-struct GenericTypeAliasArg {
-    TypeInfo::ConstPointer concrete = nullptr;  // non-null: a type (e.g., string, or $1[])
-    ISymbol paramName;                          // non-empty: references alias type param (e.g., "T")
+// Generic type alias: `using<T> Name = Type;`, the type built from the alias's parameters
+// (`Result<string, T>`, `omap<K, V[]>`, `T*`), which hold their positional placeholders.
+//
+// One specialization of a generic alias, C++'s partial specialization of an alias template:
+// `using<T> remove_const<const T> = T;`. Its own parameters are the placeholders $0, $1, ...
+// of `pattern` and `target`; `pattern` holds one type per parameter of the alias, which the
+// alias's arguments must match for this target to apply.
+struct GenericTypeAliasSpecialization {
+    size_t paramCount = 0;
+    std::vector<TypeInfo::ConstPointer> pattern;
+    TypeInfo::ConstPointer target = nullptr;
 };
 
 struct GenericTypeAlias {
     ISymbol name;                               // e.g., "OdbcResult"
     std::vector<ISymbol> typeParams;            // e.g., ["T"]
-    ISymbol targetName;                         // e.g., "Result" (the generic to specialize)
-    ISymbol targetModule;                       // module where target generic lives
-    std::vector<GenericTypeAliasArg> targetArgs; // partially applied type args
+    // The aliased type, built from the alias's parameters as the placeholders $0, $1, ...
+    // (`Result<string, $0>`, `$0*`, `$0`); a non-generic alias's is concrete. A type rather
+    // than a name and arguments, so any type is a target and it round-trips by structure (a
+    // function pointer has no registered name for an importer to look up).
+    TypeInfo::ConstPointer target = nullptr;
+    // The most specific one whose pattern the arguments match is expanded instead of `target`.
+    std::vector<GenericTypeAliasSpecialization> specializations;
     ISymbol module;                             // the DECLARING module (set on registration,
                                                 // not serialized: an importer knows it)
-    // A non-generic alias's whole target, carried as a type so it round-trips by structure: a
-    // function pointer has no registered name for an importer to look up.
-    TypeInfo::ConstPointer concreteTarget = nullptr;
 };
 
 // Template storage for generic struct/enum declarations (e.g., struct<T> Box { T value; })
@@ -379,6 +385,22 @@ public:
         TypeInfo::ConstPointer result,
         const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
 
+    // Whether `type` is a buffer whose length is not a number yet: an expression, or a value
+    // parameter. Its size is 0 and elementCount() reads 0.
+    static bool isUnsizedBuffer(TypeInfo::ConstPointer type);
+    // The length a buffer type states as a number, though its element may have no size yet
+    // (`T<N><3>` states 3). False when it states an expression or a value parameter.
+    static bool statedLength(TypeInfo::ConstPointer type, size_t& n);
+    // Whether any length in `type`, through its elements, const, pointers and `&&`, is an
+    // expression still to fold.
+    static bool hasUnfoldedLength(TypeInfo::ConstPointer type);
+    // `type` with each of those folded by `fold`; one it cannot evaluate stays as it is.
+    using LengthFolder = std::function<bool(const Node&, int64_t&)>;
+    TypeInfo::ConstPointer foldBufferLengths(TypeInfo::ConstPointer type, const LengthFolder& fold);
+    // The same for a member declared in module `writtenIn`, with nothing bound: a non-generic
+    // struct's field, an enum's payload.
+    TypeInfo::ConstPointer foldWrittenLengths(TypeInfo::ConstPointer type, ISymbol writtenIn);
+
     // Fold an expression-sized buffer to a concrete one under `bindings`, or null if
     // it cannot be evaluated yet. `elemType` overrides the element type (for
     // substitution, whose base may itself have changed); null keeps the original's.
@@ -473,11 +495,13 @@ public:
     TypeInfo::ConstPointer registerConst(TypeInfo::ConstPointer base);
     // The name registerConst interns `base`'s const wrapper under (a pointer's const postfix).
     static ISymbol constNameOf(TypeInfo::ConstPointer base);
-    // `base`'s layout is final: its const wrapper, if one was registered before (an interface
-    // naming `const T` ahead of a recursive T's sizing), takes it. registerConst copies the size
-    // it sees, and a buffer of the wrapper is sized from it, so a stale 0 made `const T<N>` 0
-    // bytes and no `T<N>` converted to it.
-    void refreshConstLayout(TypeInfo::ConstPointer base);
+    // `base`'s layout is final: the types registered over it before take theirs from it, and the
+    // types over those. Its const wrapper (an interface naming `const T` ahead of a recursive T's
+    // sizing): registerConst copies the size it sees, and a buffer of the wrapper is sized from
+    // it, so a stale 0 made `const T<N>` 0 bytes and no `T<N>` converted to it. Its buffers
+    // (`T<2>` written while T waited for the length of a table): left at 0 bytes, a struct
+    // holding one laid the next field over it.
+    void refreshDerivedLayouts(TypeInfo::ConstPointer base);
     TypeInfo::ConstPointer registerScopedTypeAlias(TypeInfo::ConstPointer typeParam, ISymbol aliasName);
     TypeInfo::ConstPointer registerFunctionPointer(TypeInfo::Signature fields);
     // `sig` is [returnType, params...]; a NULLARY one gets the void sentinel, so every
@@ -540,8 +564,13 @@ public:
     // Type alias: `alias`, declared in `module`, names `target`. Visible where that module is.
     void registerTypeAlias(ISymbol alias, ISymbol module, TypeInfo::ConstPointer target);
 
-    // Generic type alias: using<T> Name = GenericType<..., T, ...>; declared in `module`.
+    // Generic type alias: using<T> Name = Type; declared in `module`.
     void registerGenericTypeAlias(GenericTypeAlias alias, ISymbol module);
+    // `using<U> Name<pattern> = Type;`: a specialization of `module`'s alias `name`. False when
+    // `module` declares no generic alias of that name, or one of another arity.
+    bool addGenericAliasSpecialization(ISymbol name, ISymbol module, GenericTypeAliasSpecialization spec);
+    // `module`'s own generic alias `name`, or null: what a deferred application names.
+    const GenericTypeAlias* genericTypeAliasOf(ISymbol name, ISymbol module) const;
     // One visible template alias of that name; null for none, or for several with the
     // modules in `ambiguousModules`.
     const GenericTypeAlias* findGenericTypeAliasIn(ISymbol name, const VisibleSet& visible,
@@ -581,11 +610,27 @@ public:
 
     TypeInfo::ConstPointer specializeGenericType(ISymbol name, ISymbol module,
         const std::vector<TypeInfo::ConstPointer>& concreteTypes);
-    // `Alias<args>` for `using<T...> Alias = Target<...>`: the alias's parameters replaced by
-    // `args` (one per parameter; throws otherwise) in its target arguments, then the target
-    // specialized. Null when the target is unknown here.
+    // A specialization whose arguments are all type parameters (`HMap<K, V>`) is, spelled in
+    // the canonical $0, $1, ..., the template's parameterized type, which traits and the
+    // iterator type propagate from: recorded once, whether the specialization is new or one
+    // already registered (a script-local struct registers its own `Run<$0>` as it is parsed).
+    void recordTemplateTypeInfo(GenericTypeTemplate* tmpl, ISymbol name, ISymbol module,
+        const std::vector<TypeInfo::ConstPointer>& concreteTypes, TypeInfo::ConstPointer result);
+    // `Alias<args>`: the target of the most specific specialization whose pattern `args` match,
+    // or the alias's own, with its parameters replaced (one argument per parameter; throws
+    // otherwise, and on two equally specific matches). An alias with specializations applied to
+    // arguments that still hold type parameters is deferred (an ALIAS_APPLY), since the match
+    // waits for them.
     TypeInfo::ConstPointer specializeGenericAlias(const GenericTypeAlias& alias,
         const std::vector<TypeInfo::ConstPointer>& args);
+    // The deferred `Alias<args>` of `module`'s alias, interned by its spelling.
+    TypeInfo::ConstPointer registerAliasApply(ISymbol aliasName, ISymbol module,
+        const std::vector<TypeInfo::ConstPointer>& args);
+    // Whether `concrete` has `pattern`'s shape, its placeholders bound in `bindings` (each to one
+    // type throughout; a value parameter to its constant). Strict, unlike unifyTemplateBindings: a const, a pointer, a generic's
+    // template or a leaf that differs is a mismatch.
+    static bool matchTypePattern(TypeInfo::ConstPointer pattern, TypeInfo::ConstPointer concrete,
+                                 std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // Push specialized ctor/dtor templates to pendingCtorDtors_ for type checker processing.
     // Called both when creating a new specialization and when reusing an existing one.
@@ -755,8 +800,22 @@ public:
     }
     const std::unordered_map<ISymbol, uint64_t>& traitTable() const { return traitTable_; }
 
-    // Add flags to a type (for setting ORDERED, HASHABLE after operator/hash registration)
+    // Add flags to a type, and to every specialization of a template's own type.
     void addTypeFlags(TypeInfo::ConstPointer type, uint64_t flags);
+
+    // The bits source code may set for `traitName` (`#addTrait`, an `#on_register` body's
+    // `_type_add_trait`), into `bits`; returns why it may not, or empty.
+    std::string settableTraitBits(ISymbol traitName, uint64_t& bits) const;
+
+    // Traits an `#on_register` body gave a type. Every compile derives them again and a module's
+    // interface leaves them out (derivedTraitsOf); a bit the type also has from a written
+    // `#addTrait` is not one of them.
+    void addDerivedTraits(TypeInfo::ConstPointer type, uint64_t bits);
+    uint64_t derivedTraitsOf(TypeInfo::ConstPointer type) const;
+
+    // The traits declared with `requires` (trait_requirements.h). No type's flags hold one.
+    void setTraitDerived(uint64_t bit) { requiresBits_ |= bit; }
+    bool isTraitDerived(uint64_t bit) const { return (requiresBits_ & bit) != 0; }
 
     // Propagate flags from a template's templateTypeInfo to all existing concrete
     // specializations.  Specializations created before a flag was set on the
@@ -783,6 +842,11 @@ public:
     // substitutes the template iteratorType.  No-op if already set or no
     // iterable template is found.
     void deriveSpecializationIteratorType(TypeInfo::ConstPointer specType);
+    // What a specialization takes from its iterable template, by either path above: the
+    // iterator type substituted under its bindings, and the template's traits (ITERABLE
+    // among them), without which the iterator type alone leaves it read as not iterable.
+    void adoptTemplateIteration(TypeInfo::ConstPointer specType, TypeInfo::ConstPointer templateType,
+                                TypeInfo::ConstPointer iterType);
 
     // Cached bit values for built-in traits — populated once in constructor.
     // Eliminates unordered_map lookup on every flag check (hot path optimization).
@@ -792,11 +856,7 @@ public:
         uint64_t NUMERIC = 0;
         uint64_t INTEGRAL = 0;
         uint64_t FLOATING_POINT = 0;
-        uint64_t HASHABLE = 0;
         uint64_t HANDLE = 0;
-        uint64_t PRINTABLE = 0;
-        uint64_t ORDERED = 0;
-        uint64_t EQUATABLE = 0;
         uint64_t CONTAINER = 0;
         uint64_t CALLABLE = 0;
         uint64_t ITERABLE = 0;
@@ -1109,6 +1169,13 @@ public:
         if (!needsCleanup(t))   return true;
         return (t->flags & bits_.USER_DESTRUCTOR) == 0;
     }
+    /// Whether giving a value of this type up is the same as copying it: `move(x)` leaves the
+    /// source as it was, and any value binds a `T&&`. A type with nothing to clean up, unless
+    /// its copy is forbidden: a move of that one leaves its source empty, as an owner's does,
+    /// or it would make the second value its author ruled out.
+    [[nodiscard]] bool movesByCopy(TypeInfo::ConstPointer type) const noexcept {
+        return !needsCleanup(type) && isCopyable(type);
+    }
     /// The first member of a composite that is not copyable (isCopyable) -- a struct's
     /// field, a buffer's element, an enum's payload -- else nullptr. What makes the whole
     /// non-copyable, and what its diagnostic names.
@@ -1243,6 +1310,11 @@ public:
         return (type->flags & bits_.FLOATING_POINT) != 0;
     }
 
+    // Whether `bit_cast<to>(v)` of a `from` reads v's bits: a float or double and an integer of
+    // its size, either way, or a pointer as a 64-bit integer. Never an integer as a pointer: it
+    // carries no provenance.
+    [[nodiscard]] bool isBitCast(TypeInfo::ConstPointer from, TypeInfo::ConstPointer to) const;
+
     // A number, bool, char, enum without payloads (zero: its first variant) or pointer: a type
     // whose zero is one register's worth, so `T()` at it is that zero (a constructor call with
     // no constructor, IRGen::genZeroValue).
@@ -1274,27 +1346,6 @@ public:
     [[nodiscard]] TypeInfo::ConstPointer promoteArithmetic(
             TypeInfo::ConstPointer l, TypeInfo::ConstPointer r) const noexcept;
 
-    [[nodiscard]] bool isHashable(TypeInfo::ConstPointer type) const noexcept {
-        if (type->isConst() && type->base) return isHashable(type->base);
-        if (type->isPointer()) return true;  // All pointers are hashable
-        return (type->flags & bits_.HASHABLE) != 0;
-    }
-
-    [[nodiscard]] bool isPrintable(TypeInfo::ConstPointer type) const noexcept {
-        if (type->isConst() && type->base) return isPrintable(type->base);
-        if (type->isPointer()) return true;  // Pointers print as hex addresses
-        return (type->flags & bits_.PRINTABLE) != 0;
-    }
-
-    [[nodiscard]] bool isOrdered(TypeInfo::ConstPointer type) const noexcept {
-        if (type->isConst() && type->base) return isOrdered(type->base);
-        return (type->flags & bits_.ORDERED) != 0;
-    }
-
-    [[nodiscard]] bool isEquatable(TypeInfo::ConstPointer type) const noexcept {
-        if (type->isConst() && type->base) return isEquatable(type->base);
-        return (type->flags & bits_.EQUATABLE) != 0;
-    }
     /// Indexable container: supports operator[] with integer index.
     [[nodiscard]] bool isIndexable(TypeInfo::ConstPointer type) const noexcept { return (type->unwrap()->flags & bits_.INDEXABLE) != 0; }
 
@@ -1318,6 +1369,10 @@ private:
     using PointerMap = std::unordered_map<ISymbol, TypeModuleMap>;
     PointerMap typeMap_;
     Builtins builtins_;
+
+    // addDerivedTraits' record: the bits each type has only by what is registered.
+    std::unordered_map<TypeInfo::ConstPointer, uint64_t> derivedTraits_;
+    uint64_t requiresBits_ = 0;   // setTraitDerived's
 
     // Callback for intrinsic registration (set by CallableRegistry)
     CallableRegistry* callables_ = nullptr;
@@ -1355,6 +1410,15 @@ private:
         bool isEnum = false;
     };
     std::vector<DeferredType> deferredTypes_;
+
+    // The buffers of a stated length whose element had no layout when they were registered:
+    // sized by refreshDerivedLayouts. elementCount() is size / element size, so the length is
+    // kept here until then.
+    struct UnsizedBuffer {
+        TypeInfo* type;
+        size_t count;
+    };
+    std::vector<UnsizedBuffer> unsizedBuffers_;
 
     // Process deferred types — called after any type finalization completes
     void finalizeDeferredTypes();

@@ -67,7 +67,6 @@
 // ldaxr/stlxr behind a PLATFORM guard and nothing above them changes.
 
 import string;
-import memory;   // %@: an address's alignment
 
 export enum MemoryOrder : u8 { relaxed, acquire, release, acq_rel, seq_cst }
 

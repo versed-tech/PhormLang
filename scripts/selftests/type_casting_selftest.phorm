@@ -5,6 +5,9 @@
 import testkit;
 import string;   // a runtime value the sign-branch check below cannot fold
 
+// Expected warnings: the same-type casts and the `int(...)` around each narrowing are casts the
+// language would make by itself, written out because the casts are what this test checks.
+
 function addI(int a, int b) -> int { return a + b; }
 
 function main() -> int {

@@ -117,7 +117,8 @@ ObjectFile buildAotLibraryObject(IR& ir, ISymbol module, bool charging, AotLibra
 AotLibraryManifest writeAotLibrary(IR& ir, IR* chargingIr, ISymbol module,
                                    const std::filesystem::path& archive);
 
-// Builds the object and links it into `exe` (linkAotObject).
+// Builds the object and links it into `exe` (linkAotObject). A Windows image declares UTF-8 as its
+// code page.
 void writeAotImage(IR& ir, const std::filesystem::path& exe, AotSubsystem subsystem);
 
 // Builds `module`'s shared library object and links it into `library` (a `.dll`, with its

@@ -133,11 +133,20 @@ bool isMaskedStore(Op op);
 //
 // A consumer that means "touches memory" therefore has to ask this as well.
 //
-// Operand roles: rs1 = destination address (USE) in all three. MEM_COPY / MEM_ZERO:
+// Operand roles: rs1 = destination address (USE) in all four. MEM_COPY / MEM_ZERO:
 // rd = scratch temp (DEF), rs2 = source address (USE, MEM_COPY only -- MEM_ZERO
 // leaves it NO_REG), imm = byte count. MEM_FILL: no def, rs2 = element COUNT and
-// rs3 = the value (neither an address), size = element width.
+// rs3 = the value (neither an address), size = element width. MEM_COPY_N: no def,
+// rs2 = source address (USE), rs3 = the byte COUNT (not an address).
 bool isAggregateMemOp(Op op);
+
+// The aggregate ops that READ memory: MEM_COPY and MEM_COPY_N, from the range at rs2.
+bool isAggregateCopy(Op op);
+
+// The bytes an aggregate op writes at rs1 (and a copy reads at rs2), or -1 when only the
+// run time knows: MEM_FILL's count and MEM_COPY_N's are registers. The imm of those two is
+// not an extent. Every consumer reads the extent here rather than from imm.
+int64_t aggregateExtent(const Instruction& in);
 
 // The aggregate ops that WRITE their destination and READ NO memory: MEM_ZERO and
 // MEM_FILL. One memory-SSA location (rooted at rs1) describes either completely, and a

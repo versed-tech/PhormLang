@@ -1,0 +1,181 @@
+// Filter loops (`if (p) { out[k] = x; ++k; }`), which the loop vectorizer packs a vector at a time:
+// every result against a loop it leaves scalar, over every trip 0..40 and a spread of kept shares
+// (none, a few, half, most, all), for i32, i64, f32 and f64 elements and 32- and 64-bit counts;
+// nothing past the last kept element written; two arrays under one count; a count that does not
+// start at 0; the output over the input (in place, and shifted into it); a value computed from the
+// element, and from the index; a sum beside the count.
+import array;
+import string;
+import testkit;
+
+const i64 N = 40;
+const i64 ROOM = N + 12;   // the outputs' length: what follows the last kept element is checked too
+
+// The elements: every value of 0..100 at most once in the first 101, in no order.
+function element(i64 i) -> int { return int((i * 7919 + 13) % 101); }
+
+// The reference: the call in its loop keeps it scalar.
+#noinline function<T> above(const T x, const T t) -> bool { return x > t; }
+#noinline function<T> reference(T* o, const T* a, i64 n, T t, i64 k) -> i64 {
+    for 0..n : i {
+        if (above(a[i], t)) { o[k] = a[i]; ++k; }
+    }
+    return k;
+}
+
+#noinline function filter_i32(int* o, const int* a, i64 n, int t, i64 k) -> i64 {
+    for 0..n : i {
+        if (a[i] > t) { o[k] = a[i]; ++k; }
+    }
+    return k;
+}
+#noinline function filter_i64(i64* o, const i64* a, i64 n, i64 t, i64 k) -> i64 {
+    for 0..n : i {
+        if (a[i] > t) { o[k] = a[i]; ++k; }
+    }
+    return k;
+}
+#noinline function filter_f32(float* o, const float* a, i64 n, float t, i64 k) -> i64 {
+    for 0..n : i {
+        if (a[i] > t) { o[k] = a[i]; ++k; }
+    }
+    return k;
+}
+#noinline function filter_f64(double* o, const double* a, i64 n, double t, i64 k) -> i64 {
+    for 0..n : i {
+        if (a[i] > t) { o[k] = a[i]; ++k; }
+    }
+    return k;
+}
+
+// A 32-bit count and index.
+#noinline function filter_narrow(int* o, const int* a, int n, int t) -> int {
+    int k = 0;
+    for 0..n : i {
+        if (a[i] > t) { o[k] = a[i]; ++k; }
+    }
+    return k;
+}
+// Two arrays under one count, one of a computed value.
+#noinline function filter_two(double* o, double* q, const double* a, const double* b, i64 n, double t) -> i64 {
+    i64 k = 0;
+    for 0..n : i {
+        if (a[i] > t) { o[k] = a[i] * 2.0; q[k] = b[i]; ++k; }
+    }
+    return k;
+}
+// The kept elements' places.
+#noinline function filter_places(int* o, const int* a, int n, int t) -> int {
+    int k = 0;
+    for 0..n : i {
+        if (a[i] > t) { o[k] = i; ++k; }
+    }
+    return k;
+}
+// A sum of every element beside the count.
+#noinline function filter_sum(int* o, const int* a, int n, int t, int* sum) -> int {
+    int k = 0;
+    int s = 0;
+    for 0..n : i {
+        s += a[i];
+        if (a[i] > t) { o[k] = a[i] + 1; ++k; }
+    }
+    *sum = s;
+    return k;
+}
+
+// One element type: each trip and threshold, from a count of 0 and of 3, the whole output compared.
+function<T> sweep(const string label, function_ptr(T*, const T*, i64, T, i64) -> i64 filter) -> int {
+    T<N> a;
+    for 0..N : i { a[i] = T(element(i)); }
+    int bad = 0;
+    for [-1, 9, 50, 91, 101] : t {
+        for 0..=N : n {
+            for [0, 3] : k0 {
+                T<ROOM> want;
+                T<ROOM> got;
+                for 0..ROOM : i { want[i] = T(-7); got[i] = T(-7); }
+                if (reference(want.begin(), a.begin(), n, T(*t), *k0) != filter(got.begin(), a.begin(), n, T(*t), *k0)) { ++bad; }
+                for want : w, i {
+                    if (w != got[i]) { ++bad; }
+                }
+            }
+        }
+    }
+    return eq_i(label, bad, 0);
+}
+
+// The other shapes, over every trip, at half kept.
+function shapes() -> int {
+    int<N> a;
+    double<N> d;
+    double<N> e;
+    for 0..N : i { a[i] = element(i); d[i] = double(a[i]); e[i] = double(i) + 0.5; }
+    int narrow = 0;
+    int two = 0;
+    int places = 0;
+    int sums = 0;
+    for 0..=N : n {
+        int<ROOM> want;
+        int<ROOM> got;
+        int<ROOM> at;
+        int<ROOM> plus;
+        double<ROOM> o;
+        double<ROOM> q;
+        for 0..ROOM : i { want[i] = -7; got[i] = -7; at[i] = -7; plus[i] = -7; o[i] = -7.0; q[i] = -7.0; }
+        int total = 0;
+        for 0..n : i { total += a[i]; }
+        const i64 kept = reference(want.begin(), a.begin(), n, 50, 0);
+        int sum = 0;
+        if (filter_narrow(got.begin(), a.begin(), int(n), 50) != kept) { ++narrow; }
+        if (filter_two(o.begin(), q.begin(), d.begin(), e.begin(), n, 50.0) != kept) { ++two; }
+        if (filter_places(at.begin(), a.begin(), int(n), 50) != kept) { ++places; }
+        if (filter_sum(plus.begin(), a.begin(), int(n), 50, &sum) != kept || sum != total) { ++sums; }
+        for 0..kept : i {
+            if (got[i] != want[i]) { ++narrow; }
+            if (a[at[i]] != want[i]) { ++places; }
+            if (plus[i] != want[i] + 1) { ++sums; }
+            if (o[i] != double(want[i]) * 2.0 || q[i] != double(at[i]) + 0.5) { ++two; }
+        }
+        for kept..ROOM : i {   // untouched
+            if (got[i] != -7) { ++narrow; }
+            if (at[i] != -7) { ++places; }
+            if (plus[i] != -7) { ++sums; }
+            if (o[i] != -7.0 || q[i] != -7.0) { ++two; }
+        }
+    }
+    int fails = eq_i("a 32-bit count", narrow, 0);
+    fails += eq_i("two arrays under one count", two, 0);
+    fails += eq_i("the kept elements' places", places, 0);
+    fails += eq_i("a sum beside the count", sums, 0);
+    return fails;
+}
+
+// The output over the input, `off` elements into it: a store there changes what a later
+// iteration reads (in place, at 0, it never does).
+function overlapping() -> int {
+    int bad = 0;
+    for [0, 1, 5, 9] : off {
+        int<ROOM> x;
+        int<ROOM> y;
+        for 0..ROOM : i { x[i] = element(i); y[i] = x[i]; }
+        const i64 want = reference(x.begin() +@ *off, x.begin(), N, 50, 0);
+        if (filter_i32(y.begin() +@ *off, y.begin(), N, 50, 0) != want) { ++bad; }
+        for x : v, i {
+            if (v != y[i]) { ++bad; }
+        }
+    }
+    return eq_i("the output over the input", bad, 0);
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += sweep("i32", filter_i32);
+    fails += sweep("i64", filter_i64);
+    fails += sweep("f32", filter_f32);
+    fails += sweep("f64", filter_f64);
+    fails += shapes();
+    fails += overlapping();
+    if (fails == 0) { print("[OK] filter_loop"); }
+    return fails;
+}

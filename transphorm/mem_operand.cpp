@@ -100,6 +100,7 @@ void adoptLoadOperand(Instruction& to, const Instruction& load) {
     setMemOperand(to, memOperand(load));
     constexpr InstrFlagBits kTbaa = FLAG_TBAA_INT | FLAG_TBAA_FP;
     to.flags = (to.flags & ~kTbaa) | (load.flags & kTbaa);
+    to.fieldTag = load.fieldTag;
 }
 
 void dropMemOperand(Instruction& in) {
@@ -194,7 +195,17 @@ bool isMaskedStore(Op op) {
 bool isAggregateMemOp(Op op) {
     // Named rather than table-derived, for the reason the header gives: these
     // descriptors carry MemBasePos::None, so no table query can reach them.
-    return op == OpRegistry::MEM_COPY || isAggregateFill(op);
+    return isAggregateCopy(op) || isAggregateFill(op);
+}
+
+bool isAggregateCopy(Op op) {
+    return op == OpRegistry::MEM_COPY || op == OpRegistry::MEM_COPY_N;
+}
+
+int64_t aggregateExtent(const Instruction& in) {
+    if (in.op == OpRegistry::MEM_COPY || in.op == OpRegistry::MEM_ZERO) return in.imm;
+    if (in.op == OpRegistry::MEM_FILL || in.op == OpRegistry::MEM_COPY_N) return -1;
+    throw std::logic_error("aggregateExtent: not an aggregate op: " + renderInstr(in));
 }
 
 bool isAggregateFill(Op op) {

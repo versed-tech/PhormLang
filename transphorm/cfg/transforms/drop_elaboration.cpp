@@ -189,9 +189,9 @@ bool DropElaboration::run(CFG& cfg, AnalysisManager& am) {
 
     // Phase 2: Build register->allocId mapping and track ownership transfers.
     // VRegToInt is a std::vector<int> (dense, indexed by VReg, -1 = unset).
-    // Size to the max VReg the IR will reference -- pre-CC-lowering, that's
-    // `computeMaxVReg(cfg) + 1` ; cheap, runs once.
-    VRegToInt regToAllocId(computeMaxVReg(cfg) + 1, -1);
+    // Sized by the minter, not by the registers the instructions name: a `T&&` parameter the
+    // body never reads is tracked (Function::ownedParams) and is in no instruction.
+    VRegToInt regToAllocId(minter_->peek(), -1);
     ConsumedMap consumed;
 
     // Phase 3: Scan instructions to track copies and consumption
@@ -293,6 +293,7 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
                 alloc.storage = StorageKind::STACK_VALUE;
                 alloc.hasStackStorage = false;
                 alloc.isStructMarker = false;
+                alloc.isOwnedParam = true;
                 allocsByScope[bodyScopeId].push_back(alloc);
                 CFG_DEBUG_PRINT("DropElaboration",
                     "  OWNED PARAM alloc_id=%d type=%s reg=r%d scope=%lld\n",
@@ -2198,6 +2199,16 @@ std::vector<std::unique_ptr<BasicBlock>> DropElaboration::createDropBlocks(
 
     // Non-inline types (STACK_VALUE, REGISTER): expandDrop with loaded value in dropReg.
     current = expandDrop(current, blocks, dropReg, alloc.type, 0);
+    if (alloc.isOwnedParam) {
+        // Leave the source empty, as a move constructor does: moved out of a field, an
+        // element or a pointee, it is dropped again with what it is part of.
+        bool isXmm = false;
+        const uint8_t scratchBytes = zeroTierScratchBytes(classifyZeroTier(alloc.type->size), isXmm);
+        VReg scratch = NO_REG;
+        if (scratchBytes != 0)
+            scratch = isXmm ? minter_->mintXmmChunk(scratchBytes) : minter_->mint(scratchBytes, /*isSigned=*/false);
+        current->instructions.push_back(Instr::mem_zero(scratch, dropReg, alloc.type->size));
+    }
 
     CFG_DEBUG_PRINT("DropElaboration", "  created %zu DROP blocks for alloc_id=%d, r%d, typeId=%d (%s), storage=%s\n",
                    blocks.size(), alloc.allocId, static_cast<int>(dropReg.num()), alloc.type->typeId, alloc.type->name.c_str(),

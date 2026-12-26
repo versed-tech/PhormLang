@@ -154,6 +154,7 @@ function main() -> int {
     string[] sks = keys(so);
     fails += eq_z("string key keys() len", len(sks), 3);
     omap<string, int> slit = {"alice": 100, "bob": 200};
+    // Expected warning: `+` on the two pointers `get` returns adds their values.
     fails += eq_i("string key map literal", get(slit, "alice") + get(slit, "bob"), 300);
     omap<string, int> six;
     six["x"] = 10; six["y"] = 20;

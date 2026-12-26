@@ -43,7 +43,7 @@ scale the \texttt{\#operator} directive takes (Section~\ref{sec:custom-operators
 20 & \texttt{*} & Binary & Left & Multiplication \\
    & \texttt{/} & Binary & Left & Division \\
    & \texttt{\%} & Binary & Left & Modulo \\
-   & \texttt{\%@} & Binary & Left & Address modulo, alignment (\texttt{memory}) \\
+   & \texttt{\%@} & Binary & Left & Address modulo, alignment \\
 \midrule
 
 13 & \texttt{+} & Binary & Left & Addition \\
@@ -274,7 +274,7 @@ pulled in by \texttt{import std;}).
 \texttt{-@} & Binary & Pointer subtraction: a pointer minus a count, or the element
 distance between two pointers \\
 \texttt{\%@} & Binary & A pointer's address modulo \texttt{n}: \texttt{p \%@ 16 == 0} is
-16-byte alignment (\texttt{memory}) \\
+16-byte alignment \\
 \texttt{=@} & Binary & Pointer rebind / slot store (no auto-deref) \\
 \texttt{+=@} & Binary & Pointer increment-assign \\
 \texttt{-=@} & Binary & Pointer decrement-assign \\
@@ -455,6 +455,13 @@ int* q = p +@ 1;        // Pointer arithmetic (no dereference)
     \item Pointer operators (with \texttt{@}) do NOT dereference
     \item Assignment auto-dereferences too: \texttt{p = value} stores through \texttt{p};
           \texttt{p =@ q} rebinds the pointer itself
+    \item Indexing a pointer, \texttt{p[i]}, is \texttt{*(p +@ i)}; on a pointer to a struct
+          with an \texttt{operator []} it indexes what \texttt{p} points to, as
+          \texttt{(*p)[i]}
+    \item Two opt-in warnings point these readings out: \texttt{--flag warn-pointer-ops=1}
+          where a value operator with an \texttt{@} form works on what two pointers point
+          to, and \texttt{--flag warn-pointer-index=1} where \texttt{p[i]} indexes what
+          \texttt{p} points to; an explicit \texttt{*} silences either
 \end{itemize}
 
 \section{Operator Overloading}
@@ -878,7 +885,9 @@ Section~\ref{sec:overload-resolution}).
 
 \subsection{Type Traits from Operators}
 
-Defining certain operators on a struct type automatically sets type trait flags:
+The standard library gives a type these traits when certain operators are defined on it
+(Section~\ref{sec:library-traits}). A module can declare traits of its own the same way
+(Section~\ref{sec:trait-requires}):
 
 \begin{table}[ht]
 \centering

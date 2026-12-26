@@ -9,6 +9,7 @@
 #include <inphorm/ir_ops.h>
 #include <inphorm/x64_regs.h>              // the factory test's registers
 
+#include <transphorm/field_tag.h>          // makeFieldTag
 #include <transphorm/frame_slot.h>         // makeFrameSlot
 #include <transphorm/ir_core.h>             // Function::mintGpr / mintXmm
 #include <transphorm/ir_instruction.h>     // Instr:: factories
@@ -22,6 +23,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -251,6 +253,36 @@ TEST_CASE("operand_shape: the widths the vectorizers stamp survive the .pmod rou
     }
 }
 
+// A number in this process's table, so the module holds the path: the tag read back is the same
+// one, and the vectorizers' and alias analysis' question is answered as before.
+TEST_CASE("serialization: an access keeps the path of struct fields it lies in",
+          "[instr_table][serialization]") {
+    const uint32_t kin = makeFieldTag(0, "m", "Batch", 2);
+    const uint32_t own = makeFieldTag(0, "m", "Batch", 5);
+    const uint32_t mass = makeFieldTag(kin, "m", "Kin", 0);
+    const uint32_t twist = makeFieldTag(0, "m", "Kin", 1);     // through a pointer to a Kin
+    CHECK(differentFieldsOfOneStruct(mass, own, false));
+    CHECK(!differentFieldsOfOneStruct(mass, own, true));
+    CHECK(differentFieldsOfOneStruct(mass, twist, false));
+    CHECK(differentFieldsOfOneStruct(mass, twist, true));
+    CHECK(!differentFieldsOfOneStruct(mass, kin, false));      // one inside the other
+    CHECK(!differentFieldsOfOneStruct(twist, own, false));     // no struct in common
+    CHECK(!differentFieldsOfOneStruct(mass, mass, false));
+    // Nothing contains itself: a second step of one type drops the path up to the first.
+    CHECK(makeFieldTag(mass, "m", "Batch", 5) == makeFieldTag(makeFieldTag(0, "m", "Kin", 0), "m", "Batch", 5));
+
+    uint32_t deep = 0;
+    for (const char* name : {"A", "B", "C", "D", "E", "F", "G", "H"}) deep = makeFieldTag(deep, "m", name, 3);
+    for (uint32_t tag : {uint32_t(0), kin, mass, deep}) {
+        for (size_t bytes : {1, 8, 64}) {
+            Instruction in = Instr::mov_rm(physGpr(1), physGpr(2), 16);
+            in.fieldTag = fieldTagOfWidth(tag, bytes);
+            const Instruction out = deserializeAlone(serializeAlone(in));
+            CHECK(out.fieldTag == in.fieldTag);
+        }
+    }
+}
+
 // After CC lowering a CALL's `callArgs` hold only the register arguments, while
 // `callArgTypes` still types every argument; the stack arguments' types must survive.
 TEST_CASE("serialization: a call keeps the types of its stack arguments",
@@ -330,4 +362,23 @@ TEST_CASE("operand_shape: an FP factory's op fixes its register classes", "[oper
         if (in.rd != NO_REG) CHECK(in.isRdFP() == (in.rd == x));
         if (in.rs1 != NO_REG) CHECK(in.isRsFP() == (in.rs1 == x));
     }
+}
+
+// Between the allocator and the passes that rewrite them (vexHighRegisterOps,
+// evexRegisterCopies), the IR holds legacy SSE ops naming xmm16..31, which have no legacy
+// encoding. A listing of one (the PHORM_CFG_DEBUG dumps print every pass) threw "has no EVEX
+// form" and stopped the compile; it lists the form the rewrite will emit.
+TEST_CASE("renderInstr: a legacy SSE op on xmm16..31 lists as the form it will be emitted as",
+          "[instr_table][evex][regression]") {
+    const Instruction zero = Instr::xorps_rr(physVec(16), physVec(16));
+    const Instruction copy = Instr::movsd_rr(physVec(25), physVec(25));
+    std::string zeroText, copyText;
+    REQUIRE_NOTHROW(zeroText = renderInstr(zero));
+    REQUIRE_NOTHROW(copyText = renderInstr(copy));
+    INFO(zeroText);
+    INFO(copyText);
+    CHECK(zeroText.find("vxorps") != std::string::npos);
+    CHECK(zeroText.find("xmm16") != std::string::npos);
+    CHECK(copyText.find("vmovaps") != std::string::npos);
+    CHECK(copyText.find("xmm25") != std::string::npos);
 }

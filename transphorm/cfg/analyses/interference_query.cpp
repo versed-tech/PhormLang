@@ -305,7 +305,16 @@ InterferenceQuery InterferenceQuery::build(CFG& cfg, AnalysisManager& am,
             // a shared 0 would collapse them to a "same point" that
             // bypasses the standard later-def branch and misses the
             // interference between concurrently-active phi results.
-            uint32_t afterIdx = static_cast<uint32_t>(i + 1);
+            // A member of a FLAG_PARALLEL_COPY run is placed after the whole run
+            // (ifrules::defInterferePoint, the dom-walk's own point): inside it,
+            // liveness keeps the pre-run set. At i + 1 two destinations neither of
+            // which ends the run read as apart though both are live after it (a
+            // low-bank exchange's chain could then give them one colour), and a
+            // source dying in the run read as meeting the destinations before it.
+            const uint32_t afterIdx = static_cast<uint32_t>(ifrules::defInterferePoint(instrs, i));
+            if (afterIdx != i + 1)
+                CFG_DEBUG_PRINT("InterferenceQuery", "%s: v%u, a parallel copy at %s:%zu, placed after its run at %u\n",
+                                fn ? fn->name.c_str() : "?", d.num(), blockId(B).c_str(), i, afterIdx);
             q.defSites_[di].push_back(DefSite{B, afterIdx});
             if (I.op == OpRegistry::PHI) blockPhis.push_back(d);
             // Mirror InterferenceGraph::build's dead-def node rule

@@ -25,6 +25,7 @@
 #include <transphorm/module_debug.h>
 #include <transphorm/module_loader.h>      // ModuleLoader, ModuleInterface (imports)
 #include <transphorm/phorm_flags.h>       // kGraftTimings (per-graft comptime-cost probe)
+#include <transphorm/phorm_runtime.h>     // Runtime::activeChecker_
 #include <transphorm/registry_debug.h>
 #include <transphorm/target_isa.h>        // targetIsa().level: #asm's AVX-512 registers need v4
 #include <transphorm/type_registry.h>
@@ -57,6 +58,15 @@ extern Flag kInlineCostTimings;        // phorm_flags.cpp; read only here
 extern Flag kInlineCostEarlyStop;      // phorm_flags.cpp; read only here
 extern Flag kInlineCostSweep;          // phorm_flags.cpp; read only here
 extern Flag kInlineTransportReachable; // phorm_flags.cpp; read only here
+extern Flag kInlineCostTempAddr;       // phorm_flags.cpp; read only here
+
+// How many names deep inlineScopeConstants follows a constant made of constants (a cycle stops here).
+static constexpr int kScopeConstantDepth = 16;
+
+static Flag kWarnPointerIndex{"warn-pointer-index", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
+    "warn where p[i], p a pointer to a struct with an operator [], indexes what p points to rather than stepping p"};
+static Flag kWarnPointerOps{"warn-pointer-ops", FlagTier::Stable, CacheImpact::RuntimeOnly, false,
+    "warn where a value operator with an @ form (+ - == != < <= > >=) between two pointers works on the values they point to"};
 
 // The pointer type to MATCH POINTER-ARITHMETIC overloads against.
 //
@@ -233,7 +243,7 @@ static bool isIntegerLiteralish(TypeRegistry& types, const Node& n) {
 // 6.0;` would be refused as a narrowing while `float b = a * 0.5;` (the literal given float by
 // the declaration) is not. Not under a comparison (`op`): `f < 0.1` answers the question about
 // the real number, which the literal rounded to a float would not -- IRGen compares in single
-// precision only where the literal is exact there (floatExactLiteral).
+// precision where a float literal gives the same answer (floatCompareLiteral).
 //
 // Integral: that operand's integral type, if it is at least int's width and holds the
 // value, with C's result (unsigned + int is unsigned). Without it `k + 3` on a u32 would tie
@@ -974,8 +984,11 @@ void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol 
     // matching how functions are registered with unqualified names.
     for (const auto& global : iface.globals) {
         ISymbol qualifiedName = makeQualified(global.name);
-        declare(qualifiedName, globalUseType(global.type, global.isConst));
-        declare(global.name, globalUseType(global.type, global.isConst));
+        const TypeInfo::ConstPointer type = globalUseType(global.type, global.isConst);
+        declare(qualifiedName, type);
+        declare(global.name, type);
+        importedGlobals_[qualifiedName].push_back({prefix, type});
+        importedGlobals_[global.name].push_back({prefix, type});
     }
 
     // Register extern function declarations from the module
@@ -1346,14 +1359,14 @@ bool TypeChecker::returnedLocalMoves(ISymbol name, TypeInfo::ConstPointer payloa
     if (!type || type != payloadType || type->isConst() || type->isPointer() || type->isRvalueRef())
         return false;
     if ((type->unwrap()->flags & callables.types().bits().NONMOVABLE) != 0) return false;
-    return callables.types().needsCleanup(type) && !isVariableMoved(name);
+    return !callables.types().movesByCopy(type) && !isVariableMoved(name);
 }
 
 TypeInfo::ConstPointer TypeChecker::resolutionArgType(const Node& arg, TypeInfo::ConstPointer type,
                                                       ISymbol name, std::optional<Fixity> fixity,
                                                       size_t slot, const VisibleSet& scope) {
     if (!type || type->isPointer() || type->isRvalueRef() || type->isConst()) return type;
-    if (!effectivelyOwnedExpr(arg) || !callables.types().needsCleanup(type)) return type;
+    if (!effectivelyOwnedExpr(arg) || callables.types().movesByCopy(type)) return type;
     if (!rvalueRefParamAt(name, fixity, slot, scope)) return type;
     return callables.types().registerRvalueRef(type);
 }
@@ -1379,7 +1392,7 @@ bool TypeChecker::returnedFieldMoves(const Node& path) const {
     if (path.kind != NodeKind::MEMBER_ACCESS) return false;
     const TypeRegistry& reg = callables.types();
     const TypeInfo::ConstPointer type = exprInferredType(path, reg);
-    if (!type || type->isConst() || type->isPointer() || !reg.needsCleanup(type)) return false;
+    if (!type || type->isConst() || type->isPointer() || reg.movesByCopy(type)) return false;
     if ((type->unwrap()->flags & reg.bits().NONMOVABLE) != 0) return false;
     const Node* n = &path;
     while (n->kind == NodeKind::MEMBER_ACCESS) {
@@ -1571,7 +1584,7 @@ TypeInfo::ConstPointer TypeChecker::lookup(const StringType& name, const Node* n
     }
 
     const Scope* s = bindingScope(name);
-    if (!s) return nullptr;   // not found: the caller decides on the error
+    if (!s) return transportedGlobal(name);   // null: not found, the caller decides on the error
     const TypeInfo::ConstPointer found = s->symbols.at(name);
     // Check if this variable has been moved in the scope where it's declared.
     // Only check THIS scope's movedVariables, not all scopes — a parameter
@@ -1615,12 +1628,34 @@ const TypeChecker::Scope* TypeChecker::bindingScope(const StringType& name) cons
         // module-level constants live there (`STACK_CONTENT`, `ARRAY_MIN_CAP`),
         // and a template body referring to one of its own module's constants is
         // not reaching across anything.
+        //
+        // A BODY ANOTHER MODULE WROTE takes the global scope's binding only where none of the
+        // imports it sees has the name: the global scope holds one binding per name, and a
+        // program's own `K` there must not stand in for the import's `K` the body means
+        // (transportedGlobal answers for that). A name the unit alone has stays visible, as
+        // `@json`'s generated key tables are to the readers it generates beside them.
         if (it->barrier) {
             if (scopes.empty()) return nullptr;
             const Scope& globalScope = scopes.front();
-            return globalScope.symbols.find(name) != globalScope.symbols.end() ? &globalScope : nullptr;
+            if (globalScope.symbols.find(name) == globalScope.symbols.end()) return nullptr;
+            if (checksImportedBody() && transportedGlobal(name)) return nullptr;
+            return &globalScope;
         }
     }
+    return nullptr;
+}
+
+bool TypeChecker::checksImportedBody() const {
+    return !currentModuleName_.empty() && currentModuleName_ != unitModule_;
+}
+
+TypeInfo::ConstPointer TypeChecker::transportedGlobal(const StringType& name) const {
+    if (!checksImportedBody()) return nullptr;
+    const auto it = importedGlobals_.find(name);
+    if (it == importedGlobals_.end()) return nullptr;
+    const VisibleSet& seen = visibleHere();
+    for (auto g = it->second.rbegin(); g != it->second.rend(); ++g)
+        if (g->first == currentModuleName_ || seen.count(g->first)) return g->second;
     return nullptr;
 }
 
@@ -1632,9 +1667,16 @@ bool TypeChecker::bindsFunction(const StringType& name, const Node* node) const 
     return s && s->functions.count(name) != 0;
 }
 
-const VisibleSet& TypeChecker::visibleHere() {
+const VisibleSet& TypeChecker::visibleHere() const {
     if (!transportedVisible_.empty() && transportedVisible_.back()) return *transportedVisible_.back();
     return ctx.visibleModules(currentModuleName_);
+}
+
+const VisibleSet* TypeChecker::askingScope() {
+    if (transportedVisible_.empty() || !transportedVisible_.back()) return &ctx.visibleModules(currentModuleName_);
+    if (ctx.askingScopes.empty() || ctx.askingScopes.back() != transportedVisible_.back())
+        ctx.askingScopes.push_back(transportedVisible_.back());
+    return transportedVisible_.back().get();
 }
 
 VisibleModulesFn TypeChecker::visibleFn() {
@@ -1952,6 +1994,7 @@ const char* TypeChecker::typeKindName(TypeInfo::Kind kind) {
         case TypeInfo::Kind::SCOPED_TYPE_ALIAS: return "SCOPED_TYPE_ALIAS";
         case TypeInfo::Kind::VALUE_CONST:       return "VALUE_CONST";
         case TypeInfo::Kind::VALUE_PARAM:       return "VALUE_PARAM";
+        case TypeInfo::Kind::ALIAS_APPLY:       return "ALIAS_APPLY";
         default: throw std::runtime_error("typeKindName: unhandled TypeInfo::Kind");
     }
 }
@@ -2871,6 +2914,7 @@ struct InlineCostRun {
         return i < sroaParam.size() && sroaParam[i] ? static_cast<int>(i) : -1;
     }
     bool isLocalAddrKey(const std::string& k) { return k.size() > 1 && k[0] == '&' && k[1] == 'L'; }
+    bool isLocalKey(const std::string& k) { return k.size() > 1 && k[0] == 'L' && k[1] >= '0' && k[1] <= '9'; }
     bool isParamKey(const std::string& k) { return k.size() > 1 && k[0] == 'p' && k[1] >= '0' && k[1] <= '9'; }
     bool isGlobalKey(const std::string& k) { return k.rfind("g:", 0) == 0; }
     // The address of a named aggregate as a pointer value: a by-address parameter's key already
@@ -3542,8 +3586,15 @@ struct InlineCostRun {
                 const Access acc = access(*a);
                 const std::string k = acc.addr.key();
                 keys[i] = acc.addr.ssa || !isParamKey(k) ? "&" + k : k;
-            } else
+            } else {
                 keys[i] = converted(rv(*a), a, pt);
+                // An aggregate temporary (a call's result, "L<n>") passed by address is its
+                // storage's address, as a named local's is: its fields, just stored, are known,
+                // and a read of one through the parameter is no load (the result slot of
+                // `cross(u, v)` passed to `*` is SROA'd once both expand).
+                static const bool tempAddr = kInlineCostTempAddr.asBool();
+                if (tempAddr && addrBinding && byAddress && !isPtr(*a) && isLocalKey(keys[i])) keys[i] = "&" + keys[i];
+            }
         }
         if (expandInlinable && callee && callee->inlineAtLoop.cost >= 0 && !tc.inInlineCycle(callee) &&
             (callee->isInline || callee->inlineHotOnly)) {
@@ -3551,7 +3602,7 @@ struct InlineCostRun {
             // loop when the body is priced for such a site and no loop of the walk encloses
             // the call, else the loop rule -- each from the callee's price under that rule and
             // the SROA its arguments earn.
-            const int innerCallsite = InlineCostUnits::callsiteCost(args.size());
+            const int innerCallsite = InlineCostUnits::siteCredit(types, callee->signature);
             auto standaloneOf = [&](const InlinePrice& p, int& saved) {
                 saved = 0;
                 for (size_t i = 0; i < keys.size() && i < p.sroaCost.size(); ++i)
@@ -3610,8 +3661,8 @@ struct InlineCostRun {
                          : "cost unknown");
         }
         static const bool indirectPrice = kInlineCostIndirectCall.asBool();
-        const int site = !callee && indirectPrice
-            ? InlineCostUnits::indirectCallCost(args.size() + envArgs)
+        const int site = callee ? InlineCostUnits::siteCredit(types, callee->signature)
+            : indirectPrice ? InlineCostUnits::indirectCallCost(args.size() + envArgs)
             : InlineCostUnits::callsiteCost(args.size());
         e.cost += site;
         opTrace("call", callee ? callee->name.c_str() : "<indirect>", site, -1);
@@ -3809,6 +3860,9 @@ struct InlineCostRun {
             return converted(rv(*n.castExpr.operand), n.castExpr.operand.get(), n.castExpr.targetType);
         case NodeKind::CALL: {
             if (callables.comptimeIntrinsicFor(n)) return fresh();   // folds to a constant
+            if (CallableRegistry::isBitCastCall(n))                  // one register move
+                return pureOp(std::string("bits:") + n.call.callee->identifier.explicitTypeArgs[0]->name.c_str() +
+                              "(" + opnd(rv(*n.call.args[0])) + ")");
             std::vector<const Node*> args;
             for (const auto& a : n.call.args) args.push_back(a.get());
             size_t envArgs = 0;
@@ -4330,6 +4384,8 @@ void TypeChecker::analyzeForInline(const Node& node, InlineAnalysis& r) const {
         // counts as surviving -- unknown is not free.
         if (!node.call.resolvedCallable || !settledInline(node.call.resolvedCallable)) {
             r.survivingCallCount++;
+            const CallableInfo* ci = node.call.resolvedCallable;
+            if (!ci || !ci->inlineHotOnly || !ci->inlineLeaf) r.leafBody = false;
         }
         // Is this the function calling ITSELF? Counted separately so the
         // decision can admit a self-recursive body without admitting one that
@@ -4910,6 +4966,7 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
     facts.bodyStmts = result.stmtCount;
     facts.selfCalls = result.selfCallCount;
     facts.survivingCalls = result.survivingCallCount;
+    facts.leaf = result.leafBody;
     facts.fastPath = fastPathShapeOf(*fd.body, result);
     // An exported body cannot be deleted when its call sites expand -- importers still
     // need it -- so the called-once SHRINK does not apply to it. See
@@ -4939,9 +4996,14 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
         // leaves out. A body expanded regardless of price is charged its stored price where a
         // caller cannot walk it in place, so it is priced in full.
         static const bool earlyStop = kInlineCostEarlyStop.asBool();
+        if (!fd.type)
+            throw std::runtime_error(std::string("inline price of '") + fd.name.c_str() +
+                                     "': the function has no signature type");
+        // The credit a site calling this body gets (IRGen prices it the same way).
+        const int selfCredit = InlineCostUnits::siteCredit(types, fd.type->fields.types);
         const int stopAt = !earlyStop || decision || fd.isInline
             ? INT_MAX
-            : InlineCostUnits::threshold(true) + InlineCostUnits::callsiteCost(fd.paramNames.size()) +
+            : InlineCostUnits::threshold(true) + selfCredit +
                   (removable ? InlineCostUnits::lastCallToStaticBonus : 0);
         const double t0 = costTimings ? nowUs() : 0.0;
         InlineCostEstimate atLoop;
@@ -4971,7 +5033,7 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
             int sroa = 0;
             for (int s : atLoop.sroaByParam) sroa += s;
             const int lowest = atLoop.cost - atLoop.outsideLoopSavings - sroa -
-                               InlineCostUnits::callsiteCost(fd.paramNames.size());
+                               selfCredit;
             // The most any site can allow: a fast-path body at a site passing a constant.
             decided = !InlineCostUnits::outsideLoopAdmits(lowest, false, fastPathBody, true);
         }
@@ -4984,7 +5046,7 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
             // outside-loop walk expands a callee by the same rule: so this walk stops sooner.
             const int outsideStopAt = stopAt == INT_MAX ? INT_MAX
                 : InlineCostUnits::outsideLoopSmallGrowthLimit(fastPathBody, true) +
-                      InlineCostUnits::callsiteCost(fd.paramNames.size()) +
+                      selfCredit +
                       (removable ? InlineCostUnits::lastCallToStaticBonus : 0);
             const double t1 = costTimings ? nowUs() : 0.0;
             InlineCostEstimate outside;
@@ -5035,7 +5097,9 @@ void TypeChecker::fillInlineSizeFacts(const FunctionDeclData& fd, const InlineAn
 
 // Helper to register declarations from a statement (handles BLOCK nodes for 'from' blocks)
 // Whether `e` is made of literals alone -- numbers, characters, strings, null, and buffer and
-// struct literals of those -- so its type depends on no declaration.
+// struct literals, enum variants and casts (`i64(2000)`) of those -- so its type depends on no
+// declaration after it (a struct literal's struct, a variant's enum and a cast's type are declared
+// above it).
 static bool literalOnly(const Node& e) {
     switch (e.kind) {
         case NodeKind::LITERAL:
@@ -5044,7 +5108,9 @@ static bool literalOnly(const Node& e) {
         case NodeKind::NULL_LITERAL:
             return true;
         case NodeKind::BUFFER_LITERAL:
-        case NodeKind::STRUCT_LITERAL: {
+        case NodeKind::STRUCT_LITERAL:
+        case NodeKind::ENUM_VARIANT_EXPR:
+        case NodeKind::CAST_EXPR: {
             bool all = true;
             e.forEachChild([&all](const Node& c) { if (!literalOnly(c)) all = false; });
             return all;
@@ -5134,7 +5200,20 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         auto enumType = callables.types().get(ed.name, currentModuleName_);   // this unit's own decl
         if (!enumType || enumType->kind != TypeInfo::Kind::ENUM) {
             diag.error(Strng("Enum type not found (should have been registered during parsing): ") + ed.name.c_str(), stmt.getLocation(), "");
+            return;
         }
+        // A payload's length gets its last chance here, as a struct field's does in checkStructDecl.
+        std::vector<ISymbol> names;
+        std::vector<TypeInfo::ConstPointer> payloads;
+        bool late = false;
+        for (auto& v : ed.variants) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            late = late || (enumType->size == 0 && TypeRegistry::hasUnfoldedLength(v.payloadType));
+            resolveDeferredBufferSize(v.payloadType, noBindings, /*lastChance=*/true, v.name, stmt.getLocation());
+            names.push_back(v.name);
+            payloads.push_back(v.payloadType);
+        }
+        if (late) types.finalizeEnum(const_cast<TypeInfo*>(enumType), enumType->base, names, payloads);
     }
     else if (stmt.kind == NodeKind::BLOCK) {
         // Recursively scan block contents (for 'from' blocks containing extern declarations)
@@ -5147,6 +5226,18 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // For now, just declare with the specified type
         auto& gv = stmt.globalVarDecl;
         if (gv.isConst && gv.init) constGlobalInits_[gv.name] = gv.init.get();
+        // A buffer length the parser could not read as a literal (`double<256 * 12>`) is a
+        // deferred type of length ZERO until folded. Fold it HERE, before the global is
+        // declared: every function body is checked against the declared type and IRGen lays
+        // out the global's storage from it, so an unfolded one gave a zero-length global
+        // that writes ran past into its neighbours. Locals fold in checkVarDecl. A name in
+        // the length resolves when declared above, which is this pass's order too.
+        if (gv.typeInfo) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            if (!resolveDeferredBufferSize(gv.typeInfo, noBindings, /*lastChance=*/true,
+                                           gv.name, stmt.getLocation()))
+                return;
+        }
         if (gv.typeInfo) {
             declare(gv.name, globalUseType(gv.typeInfo, gv.isConst));
         } else if (gv.init && literalOnly(*gv.init)) {
@@ -5177,6 +5268,21 @@ void TypeChecker::registerDeclarations(Node& stmt) {
 // registerDeclarations: a FUNCTION_DECL -- duplicate check, then a generic template, an operator
 // or an ordinary function.
 void TypeChecker::registerFunctionDecl(Node& stmt) {
+    // A buffer length written as an expression in a non-generic signature (`const
+    // i64<len(TABLE)> x`) folds here, in declaration order as a struct field's does: left
+    // unfolded, the parameter matched no argument ("expected 'i64<expr:...>'"). A generic's
+    // folds when it is specialized.
+    if (stmt.functionDecl.typeParams.empty() && stmt.functionDecl.valueParams.empty() && stmt.functionDecl.type) {
+        TypeInfo::Signature folded;
+        bool changed = false;
+        const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+        for (const auto& t : stmt.functionDecl.type->fields.types) {
+            folded.push_back(foldBufferLengths(t, noBindings));
+            changed = changed || folded.back() != t;
+        }
+        if (changed) stmt.functionDecl.type = types.registerFunctionPointer(std::move(folded));
+    }
+
     // Build signature in CallableInfo format: [returnType, param1, param2, ...]
     // For no-param functions: [returnType, void] (parser uses void as sentinel)
     TypeInfo::Signature sig;
@@ -5270,6 +5376,7 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
         if (callable) {
             stmt.functionDecl.mangledName = callable->mangledName;
             callable->declAst = &stmt;
+            callable->noDiscard = stmt.functionDecl.noDiscard;
         }
         if (callable && stmt.functionDecl.isInline) {
             callable->isInline = true;
@@ -5315,6 +5422,7 @@ void TypeChecker::registerPlainFunctionDecl(Node& stmt, TypeInfo::Signature& sig
     if (callable) {
         stmt.functionDecl.mangledName = callable->mangledName;
         callable->declAst = &stmt;
+        callable->noDiscard = stmt.functionDecl.noDiscard;
     }
 
     // Validate main() signature: must be main() -> int or
@@ -5542,6 +5650,7 @@ void TypeChecker::stampInlineFacts(CallableInfo& ci, const InlineSizeFacts& fact
     ci.inlineBodyStmts = facts.bodyStmts;
     ci.inlineSelfCalls = facts.selfCalls;
     ci.inlineSurvivingCalls = facts.survivingCalls;
+    ci.inlineLeaf = facts.leaf;
     ci.inlineAtLoop = facts.atLoop;
     ci.inlineOutsideLoop = facts.outsideLoop;
     ci.inlineBodyRemovable = facts.bodyRemovable;
@@ -5811,6 +5920,7 @@ void TypeChecker::recheckConcreteInline(CallableInfo* ci) {
     bodyContext.reset();
 
     ci->declAst = cloned.get();
+    ci->noDiscard = cloned->functionDecl.noDiscard;
     ci->pendingInlineAst = nullptr;         // rechecked; declAst now authoritative
     noteBorrowBody(ci, cloned.get());
     callables.ownAst(std::move(cloned));
@@ -5920,6 +6030,8 @@ void TypeChecker::preExpandImportedDecorators(Program& program) {
         // On success pre_i stays put -- spliced output re-walked
         // next iteration but skipped (not DECORATOR_DECL anymore).
     }
+    // Nothing above the last decorator is checked yet: an evaluation before pass 2 has no prefix.
+    currentTopLevelIndex_ = 0;
 }
 
 void TypeChecker::checkTopLevelStatements(Program& program) {
@@ -5983,6 +6095,12 @@ void TypeChecker::checkWithExpansion(Program& program) {
     // during pass-1 registration / ctor-dtor specialization, before pass 2
     // runs — currentProgram_ must be live for that case too.
     currentProgram_ = &program;
+    // The registry's hook runs find this unit's own handlers through its checker.
+    struct ActiveChecker {
+        Runtime& owner;
+        TypeChecker* outer;
+        ~ActiveChecker() { owner.activeChecker_ = outer; }
+    } active{owner_, std::exchange(owner_.activeChecker_, this)};
 
     // Pass 0: auto-instrument when `PHORM_AUTO_PROFILE=1`. Synthesizes
     // a `@profile`-style DECORATOR_DECL wrapper around every bare
@@ -6025,6 +6143,7 @@ void TypeChecker::checkWithExpansion(Program& program) {
     // Every template's ctors are declared: specializations register their whole lifecycle from
     // here on. BEFORE pass 1.5, whose decorator handlers run comptime evaluations that publish.
     callables.types().markDeclarationsRegistered();
+    checkOwnHookHandlers(program);
 
     // Pass 1.5: pre-expand top-level DECORATOR_DECLs whose handler is
     // imported from another module BEFORE the parser-queued pending
@@ -6106,6 +6225,9 @@ void TypeChecker::checkWithExpansion(Program& program) {
             parkedLifecycle.push_back(ci.get());
     }
     for (CallableInfo* ci : parkedLifecycle) recheckConcreteInline(ci);
+
+    // Every function of the unit is registered: the #on_register hooks no trait query has run.
+    if (!diag.hasErrors()) callables.runHooksForUnit(unitModule_);
 
     // Tear down the persistent comptime context now that every
     // graft in this module has run -- BEFORE the artifact generate() (Pass 3.5) so no
@@ -6795,6 +6917,89 @@ void TypeChecker::warn(const Strng& msg, const SourceLocation& loc, const Strng&
     }
 }
 
+// The top-level statements [from, to) of `program`, moved into `part` for a generator that takes a
+// Program, and moved back when this goes, a throw included.
+struct LentStatements {
+    Program part;
+    LentStatements(Program& program, size_t from, size_t to) : owner(program), first(from) {
+        part.statements.reserve(to - from);
+        for (size_t k = from; k < to; ++k) part.statements.push_back(std::move(owner.statements[k]));
+    }
+    ~LentStatements() {
+        for (size_t k = 0; k < part.statements.size(); ++k)
+            owner.statements[first + k] = std::move(part.statements[k]);
+    }
+    LentStatements(const LentStatements&) = delete;
+    LentStatements& operator=(const LentStatements&) = delete;
+
+private:
+    Program& owner;
+    size_t first;
+};
+
+// Whether evaluating `source` at compile time can read a global of `unit`, the unit being
+// compiled. Another module's handler, given literals (a sigil's text) or the decorated
+// declaration, cannot name one.
+static bool canReadUnitGlobals(const Node& source, ISymbol unit) {
+    switch (source.kind) {
+        case NodeKind::LITERAL:
+        case NodeKind::CHAR_LITERAL:
+        case NodeKind::STRING_LITERAL:
+        case NodeKind::NULL_LITERAL:
+            return false;
+        case NodeKind::CALL: {
+            const CallableInfo* callee = source.call.resolvedCallable;
+            if (!callee || callee->module == unit) return true;
+            return std::any_of(source.call.args.begin(), source.call.args.end(),
+                               [&](const auto& arg) { return arg && canReadUnitGlobals(*arg, unit); });
+        }
+        default:
+            return true;
+    }
+}
+
+// The persistent comptime context (comptimeGen_, comptimeIR_), seeded with `prefix`'s
+// declarations.
+void TypeChecker::startComptimeContext(Program& prefix, bool buildsQueuedLifecycle) {
+    comptimeGen_ = std::make_unique<IRGen>(&owner_, ctx);
+    comptimeGen_->role_ = "the persistent comptime evaluator";
+    // Run comptime at the BUILD opt level, not a special-cased -O0. A module spec instantiated/pipelined
+    // during a comptime eval (e.g. len@Array<u8> reached from __phorm_init) is the SAME body the module
+    // backend serializes; building it at -O0 here (framed) while the backend is -O2 (frameless) ships a
+    // body whose frame mode disagrees with the module -- and WHICH specs a comptime touches varies with
+    // parallel build timing, so the pmod's frameless bit would differ between builds. A small body is
+    // cheap at any level, and a large one runs FASTER on the comptime interpreter when optimized. ModuleLoader::optLevel_ is the process-global build level.
+    comptimeGen_->setOptLevel(ModuleLoader::getOptLevel());
+    comptimeGen_->setComptimeEval(true);
+    comptimeGen_->setComptimeUnit(currentModuleName_);
+    comptimeGen_->setComptimeBaseIR(comptimeBaseIR_);
+    comptimeGen_->setBaseHasLifecycle(!buildsQueuedLifecycle);
+    // Reuse one comptime Interpreter across this module's grafts.
+    comptimeGen_->setUsePersistentComptimeInterp(true);
+    comptimeIR_ = comptimeGen_->generate(prefix, false);
+}
+
+ComptimeEvalScope::ComptimeEvalScope(SyntaxArena& arena, CompileContext& ctx, DiagnosticEngine& diag,
+                                     TypeInfo::ConstPointer expectedType, const SourceLocation& useSite,
+                                     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeScope)
+    : arena_(std::exchange(g_comptimeSyntaxArena, &arena)),
+      ctx_(std::exchange(g_comptimeCtx, &ctx)),
+      diag_(std::exchange(g_comptimeDiag, &diag)),
+      expected_(std::exchange(g_comptimeExpectedType, expectedType)),
+      useSite_(std::exchange(g_comptimeUseSite, useSite)),
+      cursor_(std::exchange(g_comptimeUseSiteCursor, 0)),
+      typeScope_(std::exchange(g_comptimeTypeScope, typeScope)) {}
+
+ComptimeEvalScope::~ComptimeEvalScope() {
+    g_comptimeSyntaxArena = arena_;
+    g_comptimeCtx = ctx_;
+    g_comptimeDiag = diag_;
+    g_comptimeExpectedType = expected_;
+    g_comptimeUseSite = useSite_;
+    g_comptimeUseSiteCursor = cursor_;
+    g_comptimeTypeScope = typeScope_;
+}
+
 std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
                                                        Program& program,
                                                        size_t& prefixEnd,
@@ -6891,31 +7096,17 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
         // generate() lowers its globals' initializers, which an unchecked one cannot be (an
         // array global's literal has no type). An imported handler needs none of it -- its
         // module is checked, and no comptime code reads this unit's globals.
-        const size_t seeded = preExpanding_ ? 0 : prefixEnd;
-        Program tempProg;
-        tempProg.statements.reserve(seeded);
-        for (size_t k = 0; k < seeded; ++k)
-            tempProg.statements.push_back(std::move(program.statements[k]));
-
-        comptimeGen_ = std::make_unique<IRGen>(&owner_, ctx);
-        comptimeGen_->role_ = "the persistent comptime evaluator";
-        // Run comptime at the BUILD opt level, not a special-cased -O0. A module spec instantiated/pipelined
-        // during a comptime eval (e.g. len@Array<u8> reached from __phorm_init) is the SAME body the module
-        // backend serializes; building it at -O0 here (framed) while the backend is -O2 (frameless) ships a
-        // body whose frame mode disagrees with the module -- and WHICH specs a comptime touches varies with
-        // parallel build timing, so the pmod's frameless bit would differ between builds. A small body is
-        // cheap at any level, and a large one runs FASTER on the comptime interpreter when optimized. ModuleLoader::optLevel_ is the process-global build level.
-        comptimeGen_->setOptLevel(ModuleLoader::getOptLevel());
-        comptimeGen_->setComptimeEval(true);
-        comptimeGen_->setComptimeUnit(currentModuleName_);
-        comptimeGen_->setComptimeBaseIR(comptimeBaseIR_);
-        comptimeGen_->setBaseHasLifecycle(lifecycleGen_ != nullptr);
-        // Reuse one comptime Interpreter across this module's grafts.
-        comptimeGen_->setUsePersistentComptimeInterp(true);
-        comptimeIR_ = comptimeGen_->generate(tempProg, false);
-
-        for (size_t k = 0; k < seeded; ++k)
-            program.statements[k] = std::move(tempProg.statements[k]);
+        comptimeSeededEnd_ = preExpanding_ ? 0 : prefixEnd;
+        LentStatements prefix(program, 0, comptimeSeededEnd_);
+        startComptimeContext(prefix.part, lifecycleGen_ == nullptr);
+        gr.prefixCompileNs += compile_timing::now_ns() - tCompile;
+    } else if (comptimeIR_ && !preExpanding_ && prefixEnd > comptimeSeededEnd_ &&
+               canReadUnitGlobals(sourceExpr, unitModule_)) {
+        // Seeded further up the file: the globals declared since, which this handler can name.
+        uint64_t tCompile = compile_timing::now_ns();
+        LentStatements since(program, comptimeSeededEnd_, prefixEnd);
+        comptimeGen_->extendComptimePrefix(since.part, *comptimeIR_);
+        comptimeSeededEnd_ = prefixEnd;
         gr.prefixCompileNs += compile_timing::now_ns() - tCompile;
     }
     (void)tGraft;
@@ -6923,20 +7114,8 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
     size_t _arenaSzBefore = syntaxArena_.size();
     std::optional<int64_t> handleOpt;
     if (comptimeIR_) {
-        SyntaxArena* savedArena = g_comptimeSyntaxArena;
-        CompileContext* savedCtx = g_comptimeCtx;
-        DiagnosticEngine* savedDiag = g_comptimeDiag;
-        TypeInfo::ConstPointer savedExpected = g_comptimeExpectedType;
-        SourceLocation savedUseSite = g_comptimeUseSite;
-        const size_t savedCursor = g_comptimeUseSiteCursor;
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* savedTypeScope = g_comptimeTypeScope;
-        g_comptimeSyntaxArena = &syntaxArena_;
-        g_comptimeCtx = &ctx;
-        g_comptimeDiag = &diag;
-        g_comptimeExpectedType = expectedType;
-        g_comptimeUseSite = useSite;
-        g_comptimeUseSiteCursor = 0;
-        g_comptimeTypeScope = transportedTypeScope_.empty() ? nullptr : &transportedTypeScope_.back();
+        ComptimeEvalScope scope(syntaxArena_, ctx, diag, expectedType, useSite,
+                                transportedTypeScope_.empty() ? nullptr : &transportedTypeScope_.back());
         compile_timing::RunBlockPhases rbBefore = compile_timing::g_runBlockPhases;
         uint64_t tEval = compile_timing::now_ns();
         handleOpt = comptimeGen_->evaluateSyntaxSource(sourceExpr, *comptimeIR_, diag);
@@ -6949,13 +7128,6 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
         gr.seRunInitNs   += rbA.runInitNs   - rbBefore.runInitNs;
         gr.seBuildRpNs   += rbA.buildRpNs   - rbBefore.buildRpNs;
         gr.seCallNs      += rbA.callNs      - rbBefore.callNs;
-        g_comptimeSyntaxArena = savedArena;
-        g_comptimeCtx = savedCtx;
-        g_comptimeDiag = savedDiag;
-        g_comptimeExpectedType = savedExpected;
-        g_comptimeUseSite = savedUseSite;
-        g_comptimeUseSiteCursor = savedCursor;
-        g_comptimeTypeScope = savedTypeScope;
     }
 
     if (kGraft) compile_timing::recordGraft(gr);
@@ -6980,10 +7152,8 @@ std::optional<int> TypeChecker::evaluateSyntaxOperand(Node& sourceExpr,
 // IR, and (2) the artifact re-materialises anything it genuinely needs. Then free the
 // comptime IR + gen. Idempotent; no-op when no graft ran.
 void TypeChecker::finalizeComptimeEvals() {
-    if (comptimeGen_)
-        comptimeRanModules_.insert(comptimeGen_->comptimeRanModules().begin(),
-                                   comptimeGen_->comptimeRanModules().end());
     if (!comptimeIR_) { comptimeGen_.reset(); return; }
+    comptimeRanModules_.insert(comptimeIR_->comptimeRanModules.begin(), comptimeIR_->comptimeRanModules.end());
     // Tear down the persistent comptime interpreter (runFini) FIRST, while
     // comptimeIR_ and the ci->function links its destructors dispatch through are still
     // live -- nulling them first would leave runFini with unlinked destructors.
@@ -7060,8 +7230,18 @@ void TypeChecker::finalizeComptimeEvals() {
     callables.requeuePendingLifecycle(requeue);
     comptimeIR_.reset();
     comptimeGen_.reset();
+    comptimeSeededEnd_ = 0;
 }
 
+// Is a specialization's parameters-only name held by a SIBLING, one returning another type? The
+// parameters alone do not tell apart two specializations whose return types differ:
+// `function<T> span(span<remove_const<T>> src) -> span<T>` gives T = double and T = const double
+// each a `span(span<double>)`. Whichever registers second takes the type-args name, whichever of
+// the two paths registers it: the eager constructor drain (processPendingCtorDtorSpecializations)
+// or the on-demand one (specializationMangledName).
+static bool siblingHoldsName(const CallableInfo* holder, const TypeInfo::Signature& sig) {
+    return holder && !holder->signature.empty() && !sig.empty() && holder->signature[0] != sig[0];
+}
 
 void TypeChecker::processPendingCtorDtorSpecializations() {
     compile_timing::TcScope _tc(compile_timing::TcPhase::CtorDtor);
@@ -7155,8 +7335,18 @@ void TypeChecker::processPendingCtorDtorSpecializations() {
         // names a module's own type bare (`Array(Row* ptr, size_t n)`) takes the type-args prefix,
         // spelled qualified: the specialization lives under the template's home, where two
         // modules' `Row` would otherwise share one name and one body.
+        // AND A SIBLING'S NAME. The parameters alone do not tell apart two constructors whose
+        // return types differ: `function<T> span(Array<remove_const<T>> a) -> span<T>` gives
+        // `span<int>` and `span<const int>` each a `span(Array<int>)`, and the second to
+        // register was handed the first ("already exists"), so `span<int> s = xs` found only
+        // the one returning `span<const int>`. As the on-demand path does (specializationMangledName),
+        // the parameters-only name stays canonical wherever it still distinguishes.
+        const bool nameTaken =
+            sig[0] && !sig[0]->genericTypeArgs.empty() &&
+            siblingHoldsName(callables.get(CallableRegistry::mangleName(ast->functionDecl.name, sig), spec.module),
+                             sig);
         CallableInfo* callable = nullptr;
-        if (CallableRegistry::paramsNameBareModuleType(sig) && sig[0] &&
+        if ((CallableRegistry::paramsNameBareModuleType(sig) || nameTaken) && sig[0] &&
             !sig[0]->genericTypeArgs.empty()) {
             ISymbol mangled = CallableRegistry::mangleName(ast->functionDecl.name,
                                                            sig[0]->genericTypeArgs, sig);
@@ -7494,7 +7684,7 @@ bool TypeChecker::rejectNonCopyableCapture(TypeInfo::ConstPointer type, ISymbol 
 
 void TypeChecker::consumeArgument(const Node& arg, TypeInfo::ConstPointer type,
                                   const char* into) {
-    if (!type || !types.needsCleanup(type)) return;
+    if (!type || types.movesByCopy(type)) return;
     // An owning argument is taken only as an rvalue: a
     // temporary, which nothing else owns, or `move(x)`, the author giving `x` up (move()
     // marks it). A place someone keeps -- a variable, an element, a field, `*p`, a for-each
@@ -7514,8 +7704,9 @@ void TypeChecker::consumeArgument(const Node& arg, TypeInfo::ConstPointer type,
     const bool readThrough = bare->isPointer() && bare->base && bare->base->unwrap() == type->unwrap();
     if (bare != type->unwrap() && !readThrough) return;
     const Strng named = arg.kind == NodeKind::IDENTIFIER ? Strng(arg.identifier.name.c_str()) : Strng("...");
+    const Strng orCopy = types.isCopyable(type) ? Strng(", or clone(") + named + ") to pass a copy" : Strng("");
     diag.error(Strng(into) + " takes its '" + type->name.c_str() + "' argument: write move(" + named +
-                   ") to give it up, or clone(" + named + ") to pass a copy",
+                   ") to give it up" + orCopy,
                arg.getLocation(), "");
 }
 
@@ -7923,9 +8114,38 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
     if (deduced) {
         declare(decl.globalVarDecl.name, globalUseType(type, decl.globalVarDecl.isConst));
     }
+
+    // A const integer global the parser could not fold, as its initializer reads the length of
+    // an auto table typed only here (`const size_t BUY_INS = len(BUY_IN_EDGES) + 1`), folds
+    // now, and is recorded as the parser records the others: the module's interface carries its
+    // value, so an importer's `double<BUY_INS>` folds too.
+    if (decl.globalVarDecl.isConst && decl.globalVarDecl.init && type && types.isIntegral(type->unwrap())) {
+        auto& named = ctx.namedConstants[ctx.compileUnit];
+        if (!named.count(decl.globalVarDecl.name)) {
+            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            const auto mark = diag.mark();
+            const auto [ok, value] = foldComptimeConstant(*decl.globalVarDecl.init, noBindings);
+            diag.rewind(mark);
+            if (ok) named[decl.globalVarDecl.name] = CompileContext::NamedConstant{value, type->unwrap()};
+        }
+    }
+}
+
+// A second field of one name could never be reached: `p.x` finds the first. A generic's fields
+// under a `#if` are not looked at, since two branches may each declare the name.
+static void reportRepeatedFields(const Node& sd, DiagnosticEngine& diag) {
+    std::unordered_set<ISymbol> seen;
+    for (const auto& fd : sd.structDecl.fieldDecls) {
+        if (!fd || fd->kind != NodeKind::FIELD_DECL) continue;
+        if (seen.insert(fd->fieldDecl.name).second) continue;
+        diag.error(Strng("struct '") + sd.structDecl.name.c_str() + "' already has a field '"
+                   + fd->fieldDecl.name.c_str() + "'", fd->getLocation(), "");
+    }
 }
 
 void TypeChecker::checkStructDecl(const Node& sd) {
+    if (structFieldNamesChecked_.insert(&sd).second) reportRepeatedFields(sd, diag);
+
     // Skip generic struct templates — specialized on use
     if (!sd.structDecl.typeParams.empty()) return;
 
@@ -8444,14 +8664,15 @@ void TypeChecker::warnDiscardedResult(const Node& expr, TypeInfo::ConstPointer t
         }
     } else if (expr.kind == NodeKind::BINARY || expr.kind == NodeKind::UNARY) {
         // An operator is a call written another way, but only a DECLARED one: a built-in (the
-        // `=` of `r = attempt();`) has no declaration, and its value is the assignment's own.
+        // `=` of `r = attempt();`) is lowered in place, and its value is the assignment's own.
+        // Not `declAst`: an imported operator has none unless its body was transported.
         fn = expr.kind == NodeKind::BINARY ? expr.binary.resolvedOp : expr.unary.resolvedOp;
-        if (!fn || !fn->declAst) return;
+        if (!isCallOperator(fn)) return;
         name = Strng("operator ") + (expr.kind == NodeKind::BINARY ? expr.binary.lexeme : expr.unary.lexeme).c_str();
     } else {
         return;
     }
-    const bool marked = fn && fn->declAst && fn->declAst->kind == NodeKind::FUNCTION_DECL && fn->declAst->functionDecl.noDiscard;
+    const bool marked = fn && fn->noDiscard;
     const bool mustUse = (type->unwrap()->flags & callables.types().bits().MUST_USE) != 0;
     if (!marked && !mustUse) return;
     // The type's own name without its arguments (`Result`, not `Result<string,bool>` again).
@@ -9925,6 +10146,44 @@ TypeInfo::ConstPointer TypeChecker::keepPointeeConst(TypeInfo::ConstPointer from
     return kept == to->base ? to : types.registerPointer(kept);
 }
 
+// A container-for's BINDING (`for r : v`) is a cursor that reads as its element wherever a
+// value is wanted (`row += v`), so converting it converts the ELEMENT: `i64(v)` widens the
+// int, `bit_cast<u64>(v)` reads the double's bits. Left at the cursor's type, a conversion takes
+// it for POINTER -> INTEGER and reads the element's ADDRESS as the number. A real pointer
+// variable is untouched.
+TypeInfo::ConstPointer TypeChecker::readBindingElement(Node& operand, TypeInfo::ConstPointer type) {
+    if (operand.kind != NodeKind::IDENTIFIER || !type->isPointer() || !type->pointee() ||
+        !isForEachBinding(operand.identifier.name)) return type;
+    setInferredType(operand, type->pointee());
+    return type->pointee();
+}
+
+// The built-in `bit_cast<T>(v)`: v's bits as a T (TypeRegistry::isBitCast has the pairs).
+TypeInfo::ConstPointer TypeChecker::checkBitCast(Node& expr,
+                                                 const std::vector<TypeInfo::ConstPointer>& argTypes) {
+    if (!CallableRegistry::isBitCastCall(expr)) {
+        diag.error("bit_cast takes the type to read the bits as and one value: bit_cast<T>(v)",
+                   expr.getLocation(), "");
+        return nullptr;
+    }
+    const TypeInfo::ConstPointer to = expr.call.callee->identifier.explicitTypeArgs[0]->unwrap();
+    if (!argTypes[0]) return nullptr;
+    const TypeInfo::ConstPointer from = readBindingElement(*expr.call.args[0], argTypes[0]);
+    if (!types.isBitCast(from, to)) {
+        diag.error(Strng("bit_cast: '") + from->name.c_str() + "' " +
+                       (to->isPointer()
+                            ? Strng("does not become a pointer")
+                            : Strng("has no bits to read as '") + to->name.c_str() + "'") +
+                       ". It converts a double and a 64-bit integer, or a float and a 32-bit one, "
+                       "either way, and a pointer to a 64-bit integer, never back (an integer has "
+                       "no provenance)",
+                   expr.getLocation(), "");
+        return nullptr;
+    }
+    setInferredType(expr, to);
+    return to;
+}
+
 TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
                            [[maybe_unused]] TypeInfo::ConstPointer expectedType) {
     auto& cast = expr.castExpr;
@@ -9951,17 +10210,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
     if (!operandType) {
         return nullptr;
     }
-    // A container-for's BINDING (`for r : v`) is a cursor that reads as its element wherever a
-    // value is wanted (`row += v`), so converting it converts the ELEMENT: `i64(v)` widens the
-    // int. Left at the cursor's type, the cast below took it for POINTER -> INTEGER and read the
-    // element's ADDRESS as the number (and refused `i32(v)` as an address truncation). A real
-    // pointer variable is untouched: `size_t(p)` is still its address.
-    if (cast.operand->kind == NodeKind::IDENTIFIER && operandType->isPointer() &&
-        operandType->pointee() && !cast.targetType->isPointer() &&
-        !cast.targetType->isFunctionPtr() && isForEachBinding(cast.operand->identifier.name)) {
-        operandType = operandType->pointee();
-        setInferredType(*cast.operand, operandType);
-    }
+    if (!cast.targetType->isPointer() && !cast.targetType->isFunctionPtr())
+        operandType = readBindingElement(*cast.operand, operandType);
     warnIdentityConversion(expr, operandType);
 
     // Allow casts between numeric types
@@ -9989,7 +10239,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
             diag.error(Strng("Cast from '") + operandType->name.c_str() + "' to '" +
                        cast.targetType->name.c_str() +
                        "' reinterprets a float as an integer (or the reverse) through memory, "
-                       "which is undefined; use bit_cast<T>(v) from the memory module",
+                       "which is undefined; use bit_cast<T>(v)",
                        expr.getLocation(), "");
             return nullptr;
         }
@@ -10032,7 +10282,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
     // of a value, and of a pointer it silently gave the ADDRESS: `size_t(key(it))` summed
     // addresses into a checksum where the key was meant. What an address is needed for has
     // its own spelling: `p %@ n` for alignment, `q -@ p` for the distance between two
-    // pointers, and `bit_cast<size_t>(p)` (memory) where the number itself is the point --
+    // pointers, and `bit_cast<size_t>(p)` where the number itself is the point --
     // handing a pointer to C as an integer, hashing by identity, tagging.
     //
     // The REVERSE is refused too, and stays so: int -> pointer fabricates a pointer with no
@@ -10045,7 +10295,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprCast(Node& expr,
                        "write '" + cast.targetType->name.c_str() + "(*p)'; for its alignment "
                        "'p %@ n'; for the distance between two pointers 'q -@ p'; for its "
                        "address as a number 'bit_cast<" + cast.targetType->name.c_str() +
-                       ">(p)' (import memory)",
+                       ">(p)'",
                    expr.getLocation(), "");
         return nullptr;
     }
@@ -10105,7 +10355,8 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
 
     // Handle explicit type args: name<Type1, Type2> as value expression
     if (!expr.identifier.explicitTypeArgs.empty()) {
-        auto match = specializeGenericExplicit(expr.identifier.name, expr.identifier.explicitTypeArgs);
+        auto match = specializeGenericExplicit(expr.identifier.name, expr.identifier.explicitTypeArgs,
+                                               scopeOfName(expr.identifier, ISymbol()));
         if (match) {
             auto funcPtrType = callables.types().registerFunctionPointer(match.info->signature);
             expr.identifier.inferredType = funcPtrType;
@@ -10165,6 +10416,18 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
     }
 
     auto type = lookup(lookupName, nullptr, expr.getLocation());
+
+    // The global scope a transported body keeps holds the UNIT's functions too, which the body's
+    // module does not see: such a name is undefined there.
+    const CallableInfo* hiddenFunction = nullptr;
+    if (type && checksImportedBody() && bindsFunction(lookupName, nullptr) &&
+        callables.overloadsIn(expr.identifier.name, visibleHere()).empty()) {
+        const auto& all = callables.getOverloads(expr.identifier.name);
+        if (!all.empty()) {
+            hiddenFunction = all.front();
+            type = nullptr;
+        }
+    }
 
     if (type && type->isFunctionPtr()) {
         // Variable in scope with function_ptr type — check if it's a function
@@ -10284,7 +10547,13 @@ TypeInfo::ConstPointer TypeChecker::checkExprIdentifier(Node& expr, TypeInfo::Co
             recordFunctionRefDemand(funcInfo);  // address-take needs a body
         } else if (funcOverloads.empty() && !funcInfo) {
             // Not a variable and not a function — undefined
-            if (expr.identifier.fromUfcs) {
+            if (hiddenFunction) {
+                diag.error(Strng("Function '") + lookupName.c_str() + "' is not visible in module '" +
+                               currentModuleName_.c_str() + "'",
+                    expr.getLocation(),
+                    "a generic body sees its own module's imports and the exports of its type arguments' "
+                    "modules: define the function in the type's module");
+            } else if (expr.identifier.fromUfcs) {
                 // The user wrote `obj.name(...)`, which the UFCS rewrite turned
                 // into `name(obj, ...)`. Reporting that as an undefined VARIABLE
                 // names neither the source text nor the failure: there is no
@@ -11126,7 +11395,8 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
     // A pointer operator reads a const pointer value as the pointer it holds, so
     // `b.p +@ 1` through a const struct is a pointer to what `p` points to.
     if (sym::isPointerComparisonOp(expr.binary.lexeme) ||
-        expr.binary.lexeme == sym::OP_PLUS_AT || expr.binary.lexeme == sym::OP_MINUS_AT) {
+        expr.binary.lexeme == sym::OP_PLUS_AT || expr.binary.lexeme == sym::OP_MINUS_AT ||
+        expr.binary.lexeme == sym::OP_PERCENT_AT) {
         l = pointerValueOf(l);
         r = pointerValueOf(r);
     }
@@ -11155,7 +11425,8 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
         l_deref = dp.left;
         r_deref = dp.right;
         // Comparing two pointers by value is easy to write by accident --
-        // warn (unless the user showed intent with an explicit `*`).
+        // warn under warn-pointer-ops (opt-in), unless the user showed intent with an
+        // explicit `*`.
         //
         // ONLY for the operators that actually HAVE an @-suffix counterpart,
         // because that counterpart is the remedy the message offers. The
@@ -11177,7 +11448,7 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
             std::find(at_form_ops.begin(), at_form_ops.end(), expr.binary.lexeme)
                 != at_form_ops.end();
         if (hasAtForm && dp.derefLeft && dp.derefRight &&
-            l->isPointer() && r->isPointer() && !explicitDeref && !literalWarned) {
+            l->isPointer() && r->isPointer() && !explicitDeref && !literalWarned && kWarnPointerOps.asBool()) {
             // Types are named because a synthesized node carries no location, and
             // without either the warning identifies nothing.
             // Two char* are the common way to hit this unintentionally: `"a" + "b"`
@@ -12007,6 +12278,19 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
         if (expr.call.args.size() == comptime->runtimeArgs()) {
             auto returnType = comptime->signature[0];
             setInferredType(expr, returnType);
+            // Folded after the check is over, when the traits this unit's functions give a type
+            // must be there already: asked for now.
+            if (name == ISYM("hasTrait") && expr.call.args[0]->kind == NodeKind::STRING_LITERAL) {
+                TypeInfo::ConstPointer asked = expr.call.callee->identifier.explicitTypeArgs[0];
+                expr.call.askedFrom = askingScope();
+                if (asked && !asked->hasUnresolvedTypeParams()) {
+                    try {
+                        callables.typeHasTrait(asked, expr.call.args[0]->stringLiteral.value, *expr.call.askedFrom);
+                    } catch (const std::runtime_error& e) {
+                        diag.error(e.what(), expr.getLocation(), "");
+                    }
+                }
+            }
             return returnType;
         }
     }
@@ -12020,9 +12304,11 @@ TypeInfo::ConstPointer TypeChecker::checkExprCallIdentifier(
         }
     }
 
+    if (name == sym::ID_BIT_CAST) return checkBitCast(expr, argTypes);
+
     // Handle explicit type args in call: name<Type>(args)
     if (!expr.call.callee->identifier.explicitTypeArgs.empty()) {
-        return checkExprCallExplicitTypeArgs(expr, name, argTypes);
+        return checkExprCallExplicitTypeArgs(expr, name, callQualifier, argTypes);
     }
 
     // --- Resolve unresolved function-name arguments ---
@@ -12538,11 +12824,12 @@ void TypeChecker::adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::Co
 
 // checkExprCallIdentifier phase: a call written with explicit type arguments, name<Type>(args).
 TypeInfo::ConstPointer TypeChecker::checkExprCallExplicitTypeArgs(
-    Node& expr, ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes) {
+    Node& expr, ISymbol name, ISymbol callQualifier, const std::vector<TypeInfo::ConstPointer>& argTypes) {
     const auto& explicitArgs = expr.call.callee->identifier.explicitTypeArgs;
-    auto match = explicitArgsChooseByArguments(name, explicitArgs)
-        ? trySpecializeGeneric(name, argTypes, nullptr, visibleHere(), std::nullopt, explicitArgs)
-        : specializeGenericExplicit(name, explicitArgs);
+    const VisibleSet scope = scopeOfName(expr.call.callee->identifier, callQualifier);
+    auto match = explicitArgsChooseByArguments(name, explicitArgs, scope)
+        ? trySpecializeGeneric(name, argTypes, nullptr, scope, std::nullopt, explicitArgs)
+        : specializeGenericExplicit(name, explicitArgs, scope);
     if (match) {
         // A SPECIALIZATION, NOT THE TEMPLATE. If the mangle cannot separate
         // the two, `callables.get` hands back the GENERIC and every check
@@ -12617,6 +12904,20 @@ void TypeChecker::logOverloadCandidates(ISymbol name, const std::vector<TypeInfo
 static bool admittedByQualifier(const CallableInfo* info, ISymbol callQualifier, bool callLocalOnly) {
     return (callQualifier.empty() || belongsToModule(info, callQualifier))
         && (!callLocalOnly || info->module.empty());
+}
+
+// `scope` narrowed to the one module `mod.name` names, or to the script's own for `.name`.
+static VisibleSet qualifiedScope(const VisibleSet& scope, ISymbol qualifier, bool localOnly) {
+    VisibleSet narrowed{scope.unit, {}, scope.openPrivates};
+    const ISymbol module = localOnly ? ISymbol() : qualifier;
+    if (scope.count(module)) narrowed.modules.insert(module);
+    return narrowed;
+}
+
+VisibleSet TypeChecker::scopeOfName(const IdentifierData& id, ISymbol callQualifier) const {
+    const ISymbol qualifier = callQualifier.empty() ? id.module : callQualifier;
+    if (qualifier.empty() && !id.localScoped) return visibleHere();
+    return qualifiedScope(visibleHere(), qualifier, id.localScoped);
 }
 
 void TypeChecker::collectOverloadCandidates(
@@ -12709,28 +13010,37 @@ void TypeChecker::addGenericCandidate(ISymbol name, const std::vector<TypeInfo::
                                       ISymbol callQualifier, bool callLocalOnly,
                                       std::vector<OverloadCandidate>& candidates) {
     // The generic that fits, NOT YET SPECIALIZED: specializing checks its body, and it may lose
-    // to a concrete overload. An existing specialization is reused as is.
-    ChosenGeneric chosen = chooseGeneric(name, argTypes, nullptr, scope, operatorSide, {});
-    chosen.valueBindings = valueParamBindings_;
+    // to a concrete overload. An existing specialization is reused as is. A qualified call chooses
+    // among the module it names only: chosen among all and then held to the qualifier, another
+    // module's generic would hide the named one's.
+    std::optional<VisibleSet> named;
+    if (!callQualifier.empty() || callLocalOnly)
+        named = qualifiedScope(scope, callQualifier, callLocalOnly);
+    ChosenGeneric chosen = chooseGeneric(name, argTypes, nullptr, named ? *named : scope, operatorSide, {});
     if (!chosen.generic) return;
-    CallableInfo* minted = mintedSpecialization(chosen);
-    CallableInfo* info = minted ? minted : chosen.generic;
-    for (const auto& c : candidates) {
-        if (c.info == info) return;
-    }
-    if (!admittedByQualifier(info, callQualifier, callLocalOnly)) return;
-    TypeInfo::Signature sig = minted ? minted->signature
-                                     : specializedSignature(chosen.generic, chosen.bindings);
-    // Scored like every other candidate. A flat 0 would let a specialization that needs the
-    // same auto-ref as a concrete overload beat it.
-    const int genericCost = callables.types().compatibility(argTypes, sig);
-    if (genericCost < 0)
-        throw std::runtime_error(std::string("overload resolution: '") + name.c_str() +
-                                 "' specializes to a signature its own arguments are not compatible with");
-    PMOD_LOG("  candidate[generic]: '" << name.c_str() << "' cost=" << genericCost << " module='"
-             << (info->module.empty() ? "(none)" : info->module.c_str()) << "'");
-    candidates.push_back({info, genericCost, info->module, true, std::move(sig),
-                          minted ? ChosenGeneric{} : std::move(chosen)});
+    std::vector<ChosenGeneric> ties = std::move(chosen.ties);
+    auto add = [&](ChosenGeneric one) {
+        CallableInfo* minted = mintedSpecialization(one);
+        CallableInfo* info = minted ? minted : one.generic;
+        for (const auto& c : candidates) {
+            if (c.info == info) return;
+        }
+        valueParamBindings_ = one.valueBindings;   // specializedSignature reads them
+        TypeInfo::Signature sig = minted ? minted->signature
+                                         : specializedSignature(one.generic, one.bindings);
+        // Scored like every other candidate. A flat 0 would let a specialization that needs the
+        // same auto-ref as a concrete overload beat it.
+        const int genericCost = callables.types().compatibility(argTypes, sig);
+        if (genericCost < 0)
+            throw std::runtime_error(std::string("overload resolution: '") + name.c_str() +
+                                     "' specializes to a signature its own arguments are not compatible with");
+        PMOD_LOG("  candidate[generic]: '" << name.c_str() << "' cost=" << genericCost << " module='"
+                 << (info->module.empty() ? "(none)" : info->module.c_str()) << "'");
+        candidates.push_back({info, genericCost, info->module, true, std::move(sig),
+                              minted ? ChosenGeneric{} : std::move(one)});
+    };
+    add(std::move(chosen));
+    for (auto& tie : ties) add(std::move(tie));
 }
 
 // The specialization `chosen` names if one was already made, else null.
@@ -13254,6 +13564,16 @@ TypeInfo::ConstPointer TypeChecker::checkExprIndex(Node& expr,
                 std::fprintf(stderr, "[OVERLOAD] [](%s) -> %s  picked %s [%s]\n", resolveBase->traceName().c_str(),
                              route, info ? info->mangledName.c_str() : "?", info ? info->module.c_str() : "?");
             if (!constReceiverOk(info)) { reportConstReceiver(); return nullptr; }
+            // `a[i]` on a pointer is `*(a +@ i)`, but on a pointer to a struct with an `operator []`
+            // it reads through the pointer instead, the same syntax meaning the other thing: said
+            // under warn-pointer-index (opt-in, as the natural code indexes through such pointers),
+            // unless the dereference is written.
+            if (baseIsPtrToUserType && kWarnPointerIndex.asBool()) {
+                warn(Strng("Indexing '") + baseType->name.c_str() + "' indexes the '" +
+                     baseUnwrapped->base->name.c_str() + "' it points to with its operator [], not the " +
+                     "pointer (as a pointer's '[]' would, '*(p +@ i)'). Write '(*p)[i]' to say so.",
+                     expr.getLocation(), "");
+            }
             expr.index.resolvedOp = ownedCallable(info);
             // An index is an argument of the operator ([ret, receiver, index...]), and a string
             // literal for it reads as its first character, as for a call's (`arr["i"]` is
@@ -13727,7 +14047,10 @@ TypeInfo::ConstPointer TypeChecker::checkExprBufferLiteral(Node& expr, TypeInfo:
         elemType = checkExpr(*elems[0], nullptr);
         if (elemType) elemType = copiedType(elemType);
         for (size_t i = 1; i < elems.size(); ++i) {
-            auto t = checkExpr(*elems[i], nullptr);
+            // Expected to be of that type, as under a declared buffer: a literal takes it. Left at
+            // its own, the `0.1f` or the `1` of `[0.25, 0.1f, 1]` was a float and an int in a
+            // buffer of doubles, and a global's bytes were stored as those.
+            auto t = checkExpr(*elems[i], elemType);
             // A first element that did not type-check gives no type to compare with:
             // the rest are still checked for their own diagnostics, and the literal is
             // reported below.
@@ -14271,7 +14594,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMove(Node& expr,
 
     // A POD's move is a plain copy: nothing is given up, so the
     // source is neither marked moved nor emptied, and the result is the value itself, which
-    // binds a T&& as any POD value does.
+    // binds a T&& as any POD value does. Not one whose copy is forbidden (movesByCopy).
     //
     // A generic specialization answers needsCleanup correctly even before its destructor has
     // been instantiated: ownership is DECLARED from the template when the specialization is
@@ -14279,7 +14602,7 @@ TypeInfo::ConstPointer TypeChecker::checkExprMove(Node& expr,
     // generic function would be taken for a POD's -- the pending ctor/dtor queue is drained at
     // statement boundaries, so the mid-body specialization has no HAS_DESTRUCTOR yet, and for
     // a container of raw pointers and sizes that flag is the only evidence of ownership.
-    if (!callables.types().needsCleanup(argType)) {
+    if (callables.types().movesByCopy(argType)) {
         setInferredType(expr, argType);
         return argType;
     }
@@ -15882,6 +16205,31 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
         return true;
     }
 
+    // Alias<args> deferred for its specialization (`remove_const<$0>`). With every parameter
+    // its arguments name already bound (by the expected return type, an earlier argument),
+    // it expands and is compared. Otherwise the argument is read through the alias's own
+    // target, the primary, whose placeholders bind in a map of their own (they share the
+    // spelling $0, $1 with the function's): `double` against `remove_const<$0>` binds the
+    // alias's $0 to `double`, and its argument `$0` is inferred from that. A specialization
+    // is not deduced through, as in C++.
+    if (expected->kind == TypeInfo::Kind::ALIAS_APPLY) {
+        const auto expanded = types.substituteType(expected, bindings, expected->module, nullptr);
+        if (expanded && !expanded->hasUnresolvedParams()) {
+            if (expanded == actual) return true;
+            return callables.types().compatibility(actual, expanded) >= 0;
+        }
+        const GenericTypeAlias* alias = types.genericTypeAliasOf(expected->genericBase, expected->module);
+        if (!alias || !alias->target) return true;   // verified during substitution
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer> aliasBindings;
+        if (!TypeRegistry::matchTypePattern(alias->target, actual, aliasBindings)) return true;
+        for (size_t i = 0; i < expected->genericTypeArgs.size(); ++i) {
+            auto it = aliasBindings.find(types.getTypeParam(i)->name);
+            if (it != aliasBindings.end() && !inferSingleParam(expected->genericTypeArgs[i], it->second, bindings))
+                return false;
+        }
+        return true;
+    }
+
     // Same generic template (Array<T> vs Array<int>, Box<T> vs Box<int>, any
     // user generic): recurse on the stored type arguments, so nested generics
     // (Array<Array<int>>) infer correctly.
@@ -15928,7 +16276,7 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
     // `T`: it binds a T&& as a copy, and scores one more than
     // a by-value overload, so the pair never ties.
     if (expected->isRvalueRef() && !actual->isRvalueRef()) {
-        if (expected->base && !callables.types().needsCleanup(actual))
+        if (expected->base && callables.types().movesByCopy(actual))
             return inferSingleParam(expected->base, actual, bindings);
         return false;
     }
@@ -15958,7 +16306,9 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
     }
 
     // Buffer<T,N> vs Buffer<int,N>
-    if (expected->isBuffer() && actual->isBuffer() && expected->elementCount() == actual->elementCount()) {
+    size_t stated = 0;
+    if (expected->isBuffer() && actual->isBuffer()
+        && TypeRegistry::statedLength(expected, stated) && stated == actual->elementCount()) {
         return inferSingleParam(expected->base, actual->base, bindings);
     }
 
@@ -16108,6 +16458,13 @@ void TypeChecker::substituteTypesInStatements(
         // branches, and a nested block there resolved its `#assert`s -- the dead branch's
         // included, so `#if (is_pointer<T>()) #assert(false, ...)` fired for every T. Only the
         // directive's own condition is substituted ahead: it may name `T::element_type`.
+        //
+        // It asks as the template's module, like the body it stands in: substitution runs before
+        // the body's check enters that module, with the instantiating site's still current.
+        std::optional<CheckedAsModule> asTemplateModule;
+        if (stmt->kind == NodeKind::COMPTIME_IF || stmt->kind == NodeKind::COMPTIME_SWITCH ||
+            stmt->kind == NodeKind::ASSERT_DIRECTIVE)
+            asTemplateModule.emplace(*this, module, &bindings, nullptr);
         if (stmt->kind == NodeKind::COMPTIME_IF && stmt->comptimeIf.condition)
             substituteTypesInNode(*stmt->comptimeIf.condition, bindings, module);
         else if (stmt->kind == NodeKind::COMPTIME_SWITCH && stmt->comptimeSwitch.expr)
@@ -16500,6 +16857,10 @@ bool TypeChecker::spliceResolvedComptimeIf(
     std::vector<std::unique_ptr<Node>> spliced;
     if (branch && branch->kind == NodeKind::BLOCK)
         spliced = std::move(branch->block.statements);
+    // A nested `#if` or `#assert` ending the branch is resolved in its turn and marks its own.
+    if (!spliced.empty() && spliced.back() && spliced.back()->kind != NodeKind::COMPTIME_IF &&
+        spliced.back()->kind != NodeKind::ASSERT_DIRECTIVE)
+        spliced.back()->endsComptimeBranch = true;
     stmts.erase(stmts.begin() + i);
     stmts.insert(stmts.begin() + i,
                  std::make_move_iterator(spliced.begin()),
@@ -16512,15 +16873,15 @@ bool TypeChecker::resolveComptimeAssert(
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     Node* stmt = stmts[i].get();
     if (stmt->kind != NodeKind::ASSERT_DIRECTIVE || !stmt->assertDirective.condition) return false;
-    auto result = evalComptimeExpr(*stmt->assertDirective.condition, bindings);
+    ComptimeCondEval evaluator(callables, diag, visibleFn());
+    const auto result = evaluator.evalExpr(*stmt->assertDirective.condition, bindings);
     if (!result.first) return false;
     if (result.second == 0) {
         // Assertion failed -- emit compile error
-        if (!stmt->assertDirective.message.empty()) {
-            diag.error(Strng(stmt->assertDirective.message.c_str()), stmt->getLocation(), "");
-        } else {
-            diag.error(Strng("#assert failed"), stmt->getLocation(), "");
-        }
+        const ISymbol message = stmt->assertDirective.message;
+        std::string error = message.empty() ? "#assert failed" : message.c_str();
+        if (!evaluator.missingForTraits().empty()) error += ". " + evaluator.missingForTraits();
+        diag.error(Strng(error.c_str()), stmt->getLocation(), "");
     }
     stmts.erase(stmts.begin() + i);
     return true;
@@ -16530,12 +16891,6 @@ int TypeChecker::tryEvalComptimeCondition(
     const Node& cond,
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     return ComptimeCondEval(callables, diag, visibleFn()).evalCondition(cond, bindings);
-}
-
-std::pair<bool, int64_t> TypeChecker::evalComptimeExpr(
-    const Node& expr,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
-    return ComptimeCondEval(callables, diag, visibleFn()).evalExpr(expr, bindings);
 }
 
 void TypeChecker::bindScopeBufferLens(Node& e) {
@@ -16550,13 +16905,43 @@ void TypeChecker::bindScopeBufferLens(Node& e) {
     e.forEachChildSlot([this](std::unique_ptr<Node>& c) { if (c) bindScopeBufferLens(*c); });
 }
 
+void TypeChecker::inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
+                                       const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    if (!e) return;
+    if (e->kind == NodeKind::IDENTIFIER && e->identifier.explicitTypeArgs.empty() && depth > 0) {
+        // A generic's value parameter, or a local, of the same name is the one meant.
+        if (bindings.count(e->identifier.name)) return;
+        for (size_t s = 1; s < scopes.size(); ++s) {
+            if (scopes[s].symbols.count(e->identifier.name)) return;
+        }
+        const auto init = constGlobalInits_.find(e->identifier.name);
+        if (init == constGlobalInits_.end() || !init->second) return;
+        const TypeInfo::ConstPointer t = lookup(e->identifier.name, e.get(), e->getLocation());
+        if (!t || !types.isIntegral(t->unwrap())) return;
+        e = init->second->clone();
+        inlineScopeConstants(e, depth - 1, bindings);
+        return;
+    }
+    // `len(NAME)`'s operand is a buffer, never a constant to inline.
+    if (e->kind == NodeKind::CALL) {
+        const bool isLen = e->call.callee && e->call.callee->kind == NodeKind::IDENTIFIER && e->call.callee->identifier.name == ISYM("len");
+        if (!isLen) {
+            for (auto& a : e->call.args) inlineScopeConstants(a, depth, bindings);
+        }
+        return;
+    }
+    e->forEachChildSlot([this, depth, &bindings](std::unique_ptr<Node>& c) { inlineScopeConstants(c, depth, bindings); });
+}
+
 std::pair<bool, int64_t> TypeChecker::foldComptimeConstant(
     const Node& expr,
     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
     int64_t val = 0;
-    // The parser typed every buffer it could name (bindNamedConstants); an `auto` global's
-    // length (`int<len(TABLE)>`) needs the type the checker deduced, so a copy carries it.
+    // The parser typed every buffer it could name and folded every constant (bindNamedConstants);
+    // an `auto` global's length (`int<len(TABLE)>`), and a constant made of one, need the type the
+    // checker deduced, so a copy carries it.
     std::unique_ptr<Node> scoped = expr.clone();
+    inlineScopeConstants(scoped, kScopeConstantDepth, bindings);
     bindScopeBufferLens(*scoped);
     if (!ComptimeCondEval::foldConstant(callables, diag, visibleFn(), *scoped, bindings, val)) return {false, 0};
     return {true, val};
@@ -16570,14 +16955,10 @@ bool TypeChecker::resolveDeferredBufferSize(
     const SourceLocation& loc) {
     // DRIVEN OFF THE TYPE, which is where the expression lives. Any declaration
     // form that can hold a buffer is therefore covered by one call.
-    if (!type || !type->isBuffer() || !type->bufferSizeExpr) return true;
-    auto [ok, val] = foldComptimeConstant(*type->bufferSizeExpr, bindings);
-    if (ok) {
-        // The expression stays in the registry's storage (other types may share the
-        // slot); only THIS declaration's type becomes concrete.
-        type = types.registerBuffer(type->base, static_cast<size_t>(val));
-        return true;
-    }
+    // The expression stays in the registry's storage (other types may share the slot); only
+    // THIS declaration's type becomes concrete.
+    type = foldBufferLengths(type, bindings);
+    if (!TypeRegistry::hasUnfoldedLength(type)) return true;
     if (!lastChance) return true;   // may still resolve once more bindings are known
     diag.error(Strng("Buffer size for '") + declName.c_str() +
                "' is not a compile-time constant. A buffer length must fold to a "
@@ -16585,6 +16966,16 @@ bool TypeChecker::resolveDeferredBufferSize(
                "parameter in scope or a const global of integer type, and len() of "
                "a const buffer global declared above it.", loc, "");
     return false;
+}
+
+TypeInfo::ConstPointer TypeChecker::foldBufferLengths(
+    TypeInfo::ConstPointer type,
+    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    return types.foldBufferLengths(type, [&](const Node& e, int64_t& n) {
+        const auto [ok, val] = foldComptimeConstant(e, bindings);
+        n = val;
+        return ok;
+    });
 }
 
 CallableInfo* TypeChecker::findConvertingCtor(TypeInfo::ConstPointer targetType,
@@ -16618,7 +17009,13 @@ CallableInfo* TypeChecker::findConvertingCtor(TypeInfo::ConstPointer targetType,
         if (auto* specialized = callables.findConstructor(targetType, {argType})) {
             ctor = specialized;
         } else if (m && m.info && !m.info->signature.empty()
-                   && m.info->signature[0] == targetType) {
+                   && m.info->signature[0] == targetType
+                   && !(m.info->signature.size() == 2 && m.info->signature[1] &&
+                        m.info->signature[1]->unwrap()->isPointer() && argType && !argType->unwrap()->isPointer())) {
+            // Not through auto-ref: an implicit conversion hands the constructor its VALUE
+            // (IRGen's findConvertingConstructor matches the argument as it is), so a
+            // `T(const U* src)` reached only by taking a value's address converts nothing.
+            // Accepted here, it failed at IRGen ("No converting constructor").
             ctor = m.info;
         }
         if (kLifecycleDebug)
@@ -16729,7 +17126,24 @@ TypeChecker::OverloadMatch TypeChecker::trySpecializeGeneric(
     const std::vector<TypeInfo::ConstPointer>& leadingTypeArgs) {
     const ChosenGeneric chosen = chooseGeneric(name, argTypes, expectedReturnType, scope, operatorSide, leadingTypeArgs);
     if (!chosen.generic) return {};
+    // A call that gives leading type arguments has no candidate list to show a tie in.
+    if (!leadingTypeArgs.empty() && !chosen.ties.empty()) {
+        std::vector<CallableInfo*> tied{chosen.generic};
+        for (const auto& tie : chosen.ties) tied.push_back(tie.generic);
+        reportAmbiguousGeneric(name, tied);
+        return {};
+    }
     return finalizeSpecialization(chosen.generic, chosen.concreteTypes, chosen.bindings);
+}
+
+void TypeChecker::reportAmbiguousGeneric(ISymbol name, const std::vector<CallableInfo*>& generics) {
+    std::string msg = "Ambiguous generic function '" + std::string(name.c_str()) + "' defined in modules: ";
+    for (size_t i = 0; i < generics.size(); i++) {
+        if (i > 0) msg += ", ";
+        msg += generics[i]->module.empty() ? "(local)" : generics[i]->module.c_str();
+    }
+    msg += ". Use qualified name to disambiguate.";
+    diag.error(Strng(msg.c_str()), {}, "");
 }
 
 TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
@@ -16746,14 +17160,10 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
     // matches better than the by-value `T` overload: the scorer prefers
     // exact-rvalue-ref matches over the T&& -> T decay that by-value also
     // accepts.
-    CallableInfo* generic = nullptr;
-    ISymbol genericModule;
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
-    // NTTP: valueParamBindings_ is rebuilt per candidate, so capture the
-    // winning candidate's value bindings alongside `bindings` (without
-    // this, finalizeSpecialization would see the LAST candidate's values
+    // NTTP: valueParamBindings_ is rebuilt per candidate, so each choice keeps its own
+    // (without this, finalizeSpecialization would see the LAST candidate's values
     // for multi-overload generics).
-    std::unordered_map<size_t, int64_t> bestValueBindings;
+    ChosenGeneric best;
     int bestScore = INT_MAX;
     int bestSpecificity = -1;   // tie-break: more-specialized template wins (import-order-independent)
 
@@ -16838,6 +17248,17 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
             rejected("a value parameter is not deduced");
             continue;
         }
+        // And by NAME, as explicit value arguments are (the `$vp:i` substitution matches and the
+        // user's own): an expression over N in the body (`int<N + 1>`) folds against these as
+        // the body is substituted, so no constant of N's name is taken for it there.
+        const auto& valueParamNames = candidate->genericAst->functionDecl.valueParams;
+        for (size_t vi = 0; vi < valueParamNames.size(); ++vi) {
+            const auto vit = valueParamBindings_.find(vi);
+            if (vit == valueParamBindings_.end()) continue;
+            const auto bound = callables.types().registerValueConst(static_cast<size_t>(vit->second));
+            candidateBindings[callables.types().registerValueParam(vi)->name] = bound;
+            candidateBindings[valueParamNames[vi]] = bound;
+        }
 
         // Score this candidate: substitute bindings into the generic sig
         // and compute total compatibility cost vs the call's argTypes.
@@ -16861,10 +17282,14 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
         // substitute to the same concrete signature -> identical score), the
         // more-specialized template wins, so resolution is independent of
         // findAllGenerics iteration (registration/import) order. Specificity is
-        // measured on the ORIGINAL generic signature (T* vs Array<T>*).
+        // measured on the ORIGINAL generic signature (T* vs Array<T>*). As specialized
+        // too: one module's first stands, and another module's is a tie the caller
+        // reports, since only the import order would tell them apart.
         int spec = genericSpecificity(candidate->signature, argTypes);
         if (score > bestScore) continue;
-        if (score == bestScore && spec <= bestSpecificity) continue;
+        if (score == bestScore && spec < bestSpecificity) continue;
+        const bool tie = score == bestScore && spec == bestSpecificity;
+        if (tie && candidate->module == best.generic->module) continue;
 
         // Add user-name entries alongside synthetic entries (for tryEvalComptimeCondition)
         for (size_t pi = 0; pi < typeParamNames.size(); pi++) {
@@ -16874,14 +17299,22 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
                 candidateBindings[typeParamNames[pi]] = it->second;
         }
 
-        generic = candidate;
-        genericModule = candidate->module;
-        bindings = std::move(candidateBindings);
-        bestValueBindings = valueParamBindings_;
+        // Its type arguments, in declaration order: every one is inferred by here.
+        ChosenGeneric fits;
+        fits.generic = candidate;
+        for (auto paramName : typeParamNames) fits.concreteTypes.push_back(candidateBindings.at(paramName));
+        fits.bindings = std::move(candidateBindings);
+        fits.valueBindings = valueParamBindings_;
+        if (tie) {
+            best.ties.push_back(std::move(fits));
+            continue;
+        }
+        best = std::move(fits);
         bestScore = score;
         bestSpecificity = spec;
     }
 
+    const CallableInfo* generic = best.generic;
     if (!generic) return {};
     if (kLifecycleDebug) {
         std::string params;
@@ -16895,22 +17328,8 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
                      params.c_str(), args.c_str(), bestScore, bestSpecificity);
     }
 
-    // Get AST template
-    auto* astTemplate = generic->genericAst;
-    if (!astTemplate) return {};
-
-    // Build concrete type vector (ordered by typeParams declaration order)
-    ChosenGeneric chosen;
-    for (auto paramName : astTemplate->functionDecl.typeParams) {
-        auto it = bindings.find(paramName);
-        if (it == bindings.end()) return {};  // Could not infer all type params
-        chosen.concreteTypes.push_back(it->second);
-    }
-
-    valueParamBindings_ = std::move(bestValueBindings);
-    chosen.generic = generic;
-    chosen.bindings = std::move(bindings);
-    return chosen;
+    valueParamBindings_ = best.valueBindings;
+    return best;
 }
 
 const Node* TypeChecker::specializedAstFor(CallableInfo* served) {
@@ -16995,10 +17414,11 @@ const Node* TypeChecker::specializedAstFor(CallableInfo* served) {
 //     Generics from DIFFERENT modules stay ambiguous:
 //     specializeGenericExplicit asks for the qualified name.
 bool TypeChecker::explicitArgsChooseByArguments(ISymbol name,
-                                                const std::vector<TypeInfo::ConstPointer>& explicitTypes) {
+                                                const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+                                                const VisibleSet& scope) {
     for (auto arg : explicitTypes)
         if (arg && arg->isValueConst()) return false;
-    auto generics = callables.genericsIn(name, visibleHere());
+    auto generics = callables.genericsIn(name, scope);
     std::erase_if(generics, [](auto* ci) { return ci->kind != CallableInfo::ImplKind::GENERIC; });
     if (generics.empty()) return false;
     bool partial = true;
@@ -17014,20 +17434,14 @@ bool TypeChecker::explicitArgsChooseByArguments(ISymbol name,
 }
 
 TypeChecker::OverloadMatch TypeChecker::specializeGenericExplicit(
-    ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes) {
+    ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes, const VisibleSet& scope) {
 
-    auto allGenerics = callables.genericsIn(name, visibleHere());
+    auto allGenerics = callables.genericsIn(name, scope);
     // Filter to only GENERIC kind
     std::erase_if(allGenerics, [](auto* ci) { return ci->kind != CallableInfo::ImplKind::GENERIC; });
     if (allGenerics.empty()) return {};
     if (allGenerics.size() > 1) {
-        std::string msg = "Ambiguous generic function '" + std::string(name.c_str()) + "' defined in modules: ";
-        for (size_t i = 0; i < allGenerics.size(); i++) {
-            if (i > 0) msg += ", ";
-            msg += allGenerics[i]->module.empty() ? "(local)" : allGenerics[i]->module.c_str();
-        }
-        msg += ". Use qualified name to disambiguate.";
-        diag.error(Strng(msg.c_str()), {}, "");
+        reportAmbiguousGeneric(name, allGenerics);
         return {};
     }
     CallableInfo* generic = allGenerics[0];
@@ -17333,6 +17747,11 @@ ISymbol TypeChecker::specializationMangledName(
             // bodyless import stub does not. Reusing it would queue the template's body onto
             // the overload -- `append<string>` taking over `append(string*, string)`.
             if (!clashIsOwnSpec && clash->declAst) needsTypeArgsPrefix = true;
+            // A SIBLING THE EAGER CONSTRUCTOR DRAIN REGISTERED, which this generic's
+            // `specializations` never records: `span<double>` named in a unit drains its
+            // constructors, `span(span<double>) -> span<double>` among them, and the later
+            // conversion to `span<const double>` was handed that one, returning `span<double>`.
+            if (siblingHoldsName(clash, concreteSig)) needsTypeArgsPrefix = true;
         }
     }
 
@@ -17387,6 +17806,7 @@ CallableInfo* TypeChecker::registerSpecialization(
     }
     specializedAst->functionDecl.mangledName = specializedCallable->mangledName;
     specializedCallable->instantiation = true;
+    specializedCallable->noDiscard = specializedAst->functionDecl.noDiscard;
     specializedCallable->specializationArgs = specKey;
     // A private template's instance is as private as the template.
     specializedCallable->privateToModule = generic->privateToModule;

@@ -39,6 +39,7 @@
 #include <transphorm/execution_context.h>   // StackConfig (check-pun's stack range)
 #include <transphorm/ir_operand_shape.h>    // operandShape / fixedRdClass: writesVexVectorDest
 #include <transphorm/mem_operand.h>         // slotAddress / writesMemory (check-pun)
+#include <transphorm/pool_table.h>          // LEA_TABLE_RC
 #include <transphorm/pun_check.h>
 
 #include <platphorm/phorm_asan.h>  // PHORM_NO_SANITIZE_ADDRESS: loadPacked
@@ -66,6 +67,13 @@ static PHORM_NO_SANITIZE_ADDRESS void loadPacked(void* dst, int64_t addr, size_t
 // here as +nan.
 static double fmaNeg(double v) { return std::isnan(v) ? v : -v; }
 static float fmaNeg(float v) { return std::isnan(v) ? v : -v; }
+
+// `movapd rd, rs1`: the low 128 bits, the upper ones kept (a legacy-SSE move). An FP COPY is
+// this too, as the JIT lowers it: a vector phi's copy carries every lane of its xmm.
+static void copyXmm(CPUState& cpu, VReg rd, VReg rs1) {
+    cpu.vec[hwIndex(rd)].i64[0] = cpu.vec[hwIndex(rs1)].i64[0];
+    cpu.vec[hwIndex(rd)].i64[1] = cpu.vec[hwIndex(rs1)].i64[1];
+}
 
 // x86's floating-point to integer conversion of `v`, already rounded or truncated to an integer
 // value by the caller: the integer in range, the integer indefinite (the type's most negative)
@@ -1011,6 +1019,18 @@ void Interpreter::executeMasked(ExecutionContext& ctx, Instruction& instr) {
         ctx.cpu.vec[hwIndex(instr.rd)] = r;
         return;
     }
+    // A compress moves the selected lanes to the bottom, in order; those above are zeroed or, as
+    // the hardware merges, keep rd's.
+    if (instr.op == Op::VPCOMPRESSD_RR || instr.op == Op::VPCOMPRESSQ_RR) {
+        VectorReg v = ctx.cpu.vec[hwIndex(instr.rs1)];
+        VectorReg r{};
+        if (!zeroing) std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rd)], encodedVecBytes(instr));
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < lanes; ++i)
+            if (on(i)) std::memcpy(bytesOf(r) + n++ * lane, bytesOf(v) + i * lane, lane);
+        ctx.cpu.vec[hwIndex(instr.rd)] = r;
+        return;
+    }
     // A register op runs whole, then its unselected lanes are zeroed or take the pass-through:
     // rs1, or rd itself for an op that reads it (a lowered FMA's 231 form, rd the addend).
     const bool readsRd = opshape::operandShape(instr.op).rd.role == opshape::Role::UseDef;
@@ -1086,8 +1106,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         if (instr.rd.cls == RegCls::Mask) {
             ctx.cpu.k[hwIndex(instr.rd)] = ctx.cpu.k[hwIndex(instr.rs1)];   // an opmask copy
         } else if (instr.isRdFP()) {
-            // XMM/YMM register copy (for float/double values)
-            ctx.cpu.vec[hwIndex(instr.rd)].d[0] = ctx.cpu.vec[hwIndex(instr.rs1)].d[0];
+            copyXmm(ctx.cpu, instr.rd, instr.rs1);   // the JIT's movapd (SelfEmitRun's MOV_COALESCE)
         } else {
             // GPR copy (default)
             ctx.cpu.gpr[hwIndex(instr.rd)] = ctx.cpu.gpr[hwIndex(instr.rs1)];
@@ -2256,6 +2275,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::VPSUBW_RR: vecLanes2<uint16_t>(ctx.cpu, instr, [](uint16_t x, uint16_t y) { return uint16_t(x - y); }); break;
     case Op::VPSUBD_RR: vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return x - y; }); break;
     case Op::VPSUBQ_RR: vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return x - y; }); break;
+    case Op::VPMULLW_RR: vecLanes2<uint16_t>(ctx.cpu, instr, [](uint16_t x, uint16_t y) { return uint16_t(uint32_t(x) * y); }); break;
     case Op::VPMULLD_RR: vecLanes2<uint32_t>(ctx.cpu, instr, [](uint32_t x, uint32_t y) { return x * y; }); break;
     case Op::VPAND_RR:  vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return x & y; }); break;
     case Op::VPANDN_RR: vecLanes2<uint64_t>(ctx.cpu, instr, [](uint64_t x, uint64_t y) { return ~x & y; }); break;
@@ -2477,8 +2497,23 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         ctx.cpu.gpr[hwIndex(instr.rd)] = static_cast<int64_t>(mask);
         break;
     }
-    // VPBROADCASTB / VPBROADCASTD: the low byte / dword of xs1 into every lane of the width.
+    // VMOVMSKPS / PD: each lane's sign, a bit a lane.
+    case Op::VMOVMSKPS_YMM_RR: case Op::VMOVMSKPD_YMM_RR: {
+        const VectorReg& v = ctx.cpu.vec[hwIndex(instr.rs1)];
+        const bool pd = instr.op == Op::VMOVMSKPD_YMM_RR;
+        const int lanes = static_cast<int>(encodedVecBytes(instr)) / (pd ? 8 : 4);
+        uint32_t mask = 0;
+        for (int i = 0; i < lanes; ++i) mask |= (pd ? v.i64[i] < 0 : v.i32[i] < 0) ? uint32_t{1} << i : 0u;
+        ctx.cpu.gpr[hwIndex(instr.rd)] = static_cast<int64_t>(mask);
+        break;
+    }
+    // A pool table's address: the compiler's own copy of its bytes.
+    case Op::LEA_TABLE_RC:
+        ctx.cpu.gpr[hwIndex(instr.rd)] = reinterpret_cast<int64_t>(poolTableBytes(instr.imm).data());
+        break;
+    // VPBROADCASTB / W / D: the low byte / word / dword of xs1 into every lane of the width.
     case Op::VPBROADCASTB_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i8[0]); break;
+    case Op::VPBROADCASTW_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i16[0]); break;
     case Op::VPBROADCASTD_RR: vecFill(ctx.cpu, instr, ctx.cpu.vec[hwIndex(instr.rs1)].i32[0]); break;
     // VPSHUFD: in each 128-bit lane, dword i of the result is dword imm[2i+1:2i] of that lane.
     case Op::VPSHUFD_RI: {
@@ -2567,6 +2602,9 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         int64_t addr = effectiveAddr(ctx.cpu, instr);
         double c = *reinterpret_cast<double*>(addr);
         double a = ctx.cpu.vec[hwIndex(instr.rs1)].d[0];
+        // The upper lane comes from rs1, read before rd is written (a legacy form has rd == rs1).
+        const double u1 = ctx.cpu.vec[hwIndex(instr.rs1)].d[1];
+        ctx.cpu.vec[hwIndex(instr.rd)].d[1] = u1;
         double r;
         switch (instr.op) {
             case Op::ADDSD_RM_MEM: case Op::VADDSD_RM_MEM: r = a + c; break;
@@ -2592,6 +2630,13 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         int64_t addr = effectiveAddr(ctx.cpu, instr);
         float c = *reinterpret_cast<float*>(addr);
         float a = ctx.cpu.vec[hwIndex(instr.rs1)].f[0];
+        // The upper lanes come from rs1, read before rd is written (a legacy form has rd == rs1).
+        const float u1 = ctx.cpu.vec[hwIndex(instr.rs1)].f[1];
+        const float u2 = ctx.cpu.vec[hwIndex(instr.rs1)].f[2];
+        const float u3 = ctx.cpu.vec[hwIndex(instr.rs1)].f[3];
+        ctx.cpu.vec[hwIndex(instr.rd)].f[1] = u1;
+        ctx.cpu.vec[hwIndex(instr.rd)].f[2] = u2;
+        ctx.cpu.vec[hwIndex(instr.rd)].f[3] = u3;
         float r;
         switch (instr.op) {
             case Op::ADDSS_RM_MEM: case Op::VADDSS_RM_MEM: r = a + c; break;
@@ -2695,8 +2740,7 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     // for the RM / MR memory-form variants.
     case Op::MOVAPD_RR:
     case Op::MOVAPS_RR: {
-        ctx.cpu.vec[hwIndex(instr.rd)].i64[0] = ctx.cpu.vec[hwIndex(instr.rs1)].i64[0];
-        ctx.cpu.vec[hwIndex(instr.rd)].i64[1] = ctx.cpu.vec[hwIndex(instr.rs1)].i64[1];
+        copyXmm(ctx.cpu, instr.rd, instr.rs1);
         break;
     }
     case Op::MOVAPD_RM:
@@ -3094,6 +3138,17 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
         VectorReg c{};
         for (int64_t& q : c.i64) q = instr.imm;
         ctx.cpu.vec[hwIndex(instr.rd)] = packedBinaryLanes(instr, ctx.cpu.vec[hwIndex(instr.rs1)], c);
+        break;
+    }
+    // Dword i's sign bit flipped where imm bit i is set, over the width; zeroes above it.
+    case Op::VXORPS_SIGNS_RC: {
+        const VectorReg a = ctx.cpu.vec[hwIndex(instr.rs1)];
+        VectorReg r{};
+        for (size_t i = 0; i < encodedVecBytes(instr) / 4; ++i) {
+            const uint32_t sign = static_cast<uint32_t>(instr.imm >> i & 1) << 31;
+            r.i32[i] = static_cast<int32_t>(static_cast<uint32_t>(a.i32[i]) ^ sign);
+        }
+        ctx.cpu.vec[hwIndex(instr.rd)] = r;
         break;
     }
     case Op::VADDPD_RM_MEM: case Op::VSUBPD_RM_MEM: case Op::VMULPD_RM_MEM: case Op::VADDPS_RM_MEM:
@@ -3720,6 +3775,13 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::VPBLENDMB_RR: {
         VectorReg r{};
         std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rs2)], encodedVecBytes(instr));
+        ctx.cpu.vec[hwIndex(instr.rd)] = r;
+        break;
+    }
+    // With no mask every lane is selected: a move (executeMasked compresses).
+    case Op::VPCOMPRESSD_RR: case Op::VPCOMPRESSQ_RR: {
+        VectorReg r{};
+        std::memcpy(&r, &ctx.cpu.vec[hwIndex(instr.rs1)], encodedVecBytes(instr));
         ctx.cpu.vec[hwIndex(instr.rd)] = r;
         break;
     }

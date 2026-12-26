@@ -30,6 +30,11 @@
 // Mirrored by bench/cpp_std/btree.hpp for the C++ twins: a cross-language row is only a row
 // while the two implementations match.
 
+// What the search below asks of a key: `<` to order it and `==` to recognize it. The
+// containers assert both where the user names the key type.
+#trait<T> "ORDERED" requires operator <(T, T) -> bool;
+#trait<T> "EQUATABLE" requires operator ==(T, T) -> bool;
+
 export const size_t _BT_ORDER = 10;
 export const size_t _BT_MAX_KEYS = 9;
 export const size_t _BT_MIN_KEYS = 4;

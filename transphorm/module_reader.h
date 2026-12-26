@@ -8,7 +8,9 @@
 #include <transphorm/module_dep_hash.h>   // ModuleDepHash (returned by value)
 #include <transphorm/module_format.h>
 #include <transphorm/payload_type_dict.h>
+#include <transphorm/registry_hooks.h>   // RegistryHook (held by value)
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
+#include <transphorm/trait_requirements.h>   // TraitRequirements (held by value)
 #include <transphorm/type_registry.h>
 
 #include <cstdint>
@@ -120,6 +122,12 @@ struct ModuleInterface {
         ISymbol sourceModule;
     };
     std::vector<TypeSuffixDef> typeSuffixes;
+
+    // #on_register hooks, this module's and its imports'
+    std::vector<RegistryHook> registryHooks;
+
+    // `#trait ... requires` declarations, this module's and its imports'
+    std::vector<TraitRequirements> traitRequirements;
 
     // User-defined trait registrations (#trait directives)
     std::vector<ISymbol> traits;
@@ -596,10 +604,14 @@ private:
     struct StoredExternFn      { ExternFunctionEntry entry; std::vector<uint32_t> paramTypeIds; };
     struct StoredExternDll     { ExternDllEntry entry; std::vector<StoredExternFn> functions; };
     struct StoredGenericAlias {
-        uint32_t nameId = 0, targetNameId = 0, targetModuleId = 0, targetTypeId = 0;
+        uint32_t nameId = 0, targetTypeId = 0;
         std::vector<uint32_t> typeParamIds;
-        // per target arg: (concreteTypeId, paramNameId) -- either may be 0
-        std::vector<std::pair<uint32_t, uint32_t>> targetArgs;
+        struct Specialization {
+            uint16_t paramCount = 0;
+            uint32_t targetTypeId = 0;
+            std::vector<uint32_t> patternTypeIds;   // one per parameter of the alias
+        };
+        std::vector<Specialization> specializations;
     };
     struct ModuleShape {
         std::vector<StoredTypeEntry> typeEntries;
@@ -615,6 +627,20 @@ private:
         std::vector<OperatorSyntaxEntry> operatorSyntax;
         std::vector<LiteralSigilEntry>   literalSigils;
         std::vector<TypeSuffixEntry>     typeSuffixes;
+        struct StoredSignaturePattern {
+            SignaturePatternEntry entry;
+            std::vector<uint32_t> signatureTypeIds;
+        };
+        struct StoredRegistryHook {
+            RegistryHookEntry entry;
+            StoredSignaturePattern pattern;
+        };
+        std::vector<StoredRegistryHook>  registryHooks;
+        struct StoredTraitRequirements {
+            TraitRequirementsEntry entry;
+            std::vector<StoredSignaturePattern> functions;
+        };
+        std::vector<StoredTraitRequirements> traitRequirements;
         std::vector<TraitEntry>          traits;
         std::vector<TraitAssocEntry>     traitAssocs;
         std::vector<StoredGenericAlias>  genericAliases;
@@ -624,6 +650,9 @@ private:
         std::unordered_map<uint32_t, StackSummary> stackFacts;
     };
     ModuleShape shape_;
+    // One stored signature over type parameters: its bytes, then as this consumer's types.
+    bool readSignaturePattern(ModuleShape::StoredSignaturePattern& stored);
+    SignaturePattern signaturePatternOf(const ModuleShape::StoredSignaturePattern& stored);
 
     // Range appended by the most recent decodeTypeSection, consumed by resolveTypeSection's Pass 1b
     // struct forward-register. (Pass 2's multi-round resolution is whole-array and needs neither.)

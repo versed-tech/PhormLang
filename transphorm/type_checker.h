@@ -267,15 +267,31 @@ public:
     // specialization would dangle into the freed comptime IR).
     std::unique_ptr<IRGen> comptimeGen_;
     std::unique_ptr<IR>    comptimeIR_;
+    // The top-level statements [0, comptimeSeededEnd_) whose globals that context holds. An eval
+    // further down that can read this unit's globals adds the ones declared since.
+    size_t comptimeSeededEnd_ = 0;
     void finalizeComptimeEvals();
-    // The other modules whose code this unit's comptime evals ran (IRGen::comptimeRanModules),
+    // The other modules whose code this unit's comptime evals ran (IR::comptimeRanModules),
     // gathered as the sandbox is torn down: the unit's pmod records their source hashes.
     std::unordered_set<ISymbol> comptimeRanModules_;
+    // `buildsQueuedLifecycle`: the evaluator builds the destructors and copies the registry has
+    // queued, for want of a module IR that holds them; else only what its code calls or drops.
+    void startComptimeContext(Program& prefix, bool buildsQueuedLifecycle);
+
+    // This unit's `#on_register` handlers and what they reach, checked and copied for the
+    // evaluators that run them; null until checkOwnHookHandlers has, and if they hold an error.
+    std::unique_ptr<Program> ownHookCode_;
+    void checkOwnHookHandlers(Program& program);
 
     // Track unqualified function names -> set of modules that define them
     // If set has 1 entry: can use unqualified. If >1: must qualify (ambiguous).
     using ModuleSet = std::unordered_set<ISymbol>;
     std::unordered_map<ISymbol, ModuleSet> importedFunctionModules_;
+    // Each imported global by name, unqualified and qualified: its module and its type as
+    // declared, in import order. The global scope holds one binding per name, this unit's own
+    // globals among them, so a body written in another module looks its globals up here
+    // (transportedGlobal).
+    std::unordered_map<ISymbol, std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>> importedGlobals_;
 
     // Exported symbols (for serialization)
     using SymbolSet = std::unordered_set<ISymbol>;
@@ -353,7 +369,17 @@ public:
     // scope walk); `useAt`: where the name is used, which a use-after-move error points at.
     TypeInfo::ConstPointer lookup(const StringType& name, const Node* node, SourceLocation useAt) const;
     // The scope whose binding of `name` the legacy walk finds (lookup's, barrier included), or null.
+    // Past a barrier the global scope is this unit's: a body written in another module binds
+    // there only where none of the imports it sees has the name; otherwise transportedGlobal
+    // answers for it.
     const Scope* bindingScope(const StringType& name) const;
+    // Whether the body being checked was written in another module (a transported inline or
+    // specialization checked as its own module).
+    bool checksImportedBody() const;
+    // The imported global `name` a body written in another module means: among the imports
+    // that module can see, the last declared, as the global scope's own walk would find; null
+    // when it sees none.
+    TypeInfo::ConstPointer transportedGlobal(const StringType& name) const;
     // Whether `name` here is bound to a FUNCTION declaration rather than a variable (a hygienic
     // binding is a variable).
     bool bindsFunction(const StringType& name, const Node* node) const;
@@ -456,11 +482,14 @@ public:
     // the module the body was WRITTEN in. A transported body (an
     // inline, a specialization) is checked as its owner (CheckedAsModule); a specialization
     // also sees its type arguments' modules (argument-dependent lookup).
-    const VisibleSet& visibleHere();
+    const VisibleSet& visibleHere() const;
     // One entry per transported body being checked, innermost last: the ADL-extended set of a
     // specialization, or null for a body that sees exactly its module's set. Heap-held so a
-    // reference to an outer entry survives a nested push.
-    std::vector<std::unique_ptr<VisibleSet>> transportedVisible_;
+    // reference to an outer entry survives a nested push, and shared with a `hasTrait` call
+    // that outlives the check (askingScope).
+    std::vector<std::shared_ptr<const VisibleSet>> transportedVisible_;
+    // visibleHere, good for as long as the CompileContext is: CallData::askedFrom.
+    const VisibleSet* askingScope();
     // Beside it, each transported body's type parameters by the names its source uses (empty
     // for an inline): what a macro's text inside that body may name (g_comptimeTypeScope).
     std::vector<std::unordered_map<ISymbol, TypeInfo::ConstPointer>> transportedTypeScope_;
@@ -485,6 +514,10 @@ public:
     // Get imported module interfaces (for IRGen to add globals)
     // The other modules whose code this unit's comptime evals ran; complete once the check is done.
     const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
+    ISymbol unitModule() const { return unitModule_; }
+    // Runtime::runRegistryHooks' side: the unit's own handlers, and an evaluator running `runs`.
+    const Program* ownHookCode() const { return ownHookCode_.get(); }
+    void runRegistryHandlers(const std::vector<HookRun>& runs, const Program* ownCode);
     const std::unordered_map<ISymbol, ImportedModule>& getImportedModules() const {
         return importedModules_;
     }
@@ -523,6 +556,8 @@ public:
         // Call boundaries that SURVIVE expanding this body -- a benefit input to the
         // per-callsite price, not a gate. See CallableInfo::inlineSurvivingCalls.
         int survivingCalls = 0;
+        // See CallableInfo::inlineLeaf.
+        bool leaf = false;
         // The prices at a loop site and outside any loop. See estimateInlineCost.
         InlinePrice atLoop;
         InlinePrice outsideLoop;
@@ -685,6 +720,7 @@ public:
         // `firstCall` being THE call, and a body with one inline call plus one surviving call
         // would make that pairing lie.
         int survivingCallCount = 0;
+        bool leafBody = true;   // no call but to an inline body or a hot-only leaf (CallableInfo::inlineLeaf)
         // A construct that disqualifies inlining WITHOUT being a call: a lambda / closure /
         // coroutine literal (a lifted nested function whose blocks belong to the enclosing
         // one) or a `spawn`. Those cases signal themselves by setting `hasCall`, which the
@@ -1122,6 +1158,7 @@ public:
     // checkStructDecl runs once in registration and again as a statement, and a length that
     // does not fold is reported once.
     std::unordered_set<const Node*> structBufferLengthsChecked_;
+    std::unordered_set<const Node*> structFieldNamesChecked_;   // a repeated field is reported once
     // Auto globals with a literal-only initializer, deduced in registerDeclarations, so a
     // later declaration sees their type; the statement pass does not check them again.
     std::unordered_set<const Node*> globalsCheckedEarly_;
@@ -1255,6 +1292,11 @@ public:
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprQuote(Node& expr, TypeInfo::ConstPointer expectedType);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprGraftDirective(Node& expr, TypeInfo::ConstPointer expectedType);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprCast(Node& expr, TypeInfo::ConstPointer expectedType);
+    // The type a conversion reads `operand` (of `type`) as: a container-for binding's element, which
+    // it records on the node; any other operand's own type.
+    TypeInfo::ConstPointer readBindingElement(Node& operand, TypeInfo::ConstPointer type);
+    PHORM_NOINLINE TypeInfo::ConstPointer checkBitCast(Node& expr,
+                                                       const std::vector<TypeInfo::ConstPointer>& argTypes);
     ScalarAliasClass scalarAliasClass(TypeInfo::ConstPointer t);
     TypeInfo::ConstPointer pointerValueOf(TypeInfo::ConstPointer t);
     TypeInfo::ConstPointer keepPointeeConst(TypeInfo::ConstPointer from, TypeInfo::ConstPointer to);
@@ -1319,7 +1361,7 @@ public:
     PHORM_NOINLINE void adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::ConstPointer constructed,
                                                 std::vector<TypeInfo::ConstPointer>& argTypes);
     PHORM_NOINLINE TypeInfo::ConstPointer checkExprCallExplicitTypeArgs(
-        Node& expr, ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes);
+        Node& expr, ISymbol name, ISymbol callQualifier, const std::vector<TypeInfo::ConstPointer>& argTypes);
     // Whether an argument binds to its parameter (compatibility or a converting ctor); reports why
     // not. The one rule every call path holds its arguments to.
     bool checkArgumentBinds(TypeInfo::ConstPointer argType, TypeInfo::ConstPointer paramType,
@@ -1560,8 +1602,15 @@ public:
     // Explicit instantiation `f<T1, T2>(args)`. Resolves the (single) generic
     // overload of `name`, builds bindings from explicitTypes, and forwards to
     // the shared finalizer.
-    OverloadMatch specializeGenericExplicit(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes);
-    bool explicitArgsChooseByArguments(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes);
+    OverloadMatch specializeGenericExplicit(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+                                            const VisibleSet& scope);
+    bool explicitArgsChooseByArguments(ISymbol name, const std::vector<TypeInfo::ConstPointer>& explicitTypes,
+                                       const VisibleSet& scope);
+    // The modules a written name is looked up in: visibleHere(), or the one its qualifier names
+    // (`mod.name`: a call's recorded qualifier, or the identifier's own; `.name`: the script's).
+    VisibleSet scopeOfName(const IdentifierData& id, ISymbol callQualifier) const;
+    // The error for a call with explicit type arguments that several modules' generics answer.
+    void reportAmbiguousGeneric(ISymbol name, const std::vector<CallableInfo*>& generics);
     // trySpecializeGeneric's choice among `name`'s generics in `scope` for these arguments (and the
     // return-type hint): the best candidate, its bindings (synthetic and user names) and its type
     // arguments in declaration order, with valueParamBindings_ left as its. generic null: none deduces.
@@ -1572,6 +1621,9 @@ public:
         // valueParamBindings_ as the choice left it, for a specialization made later
         // (realizeCandidate) after other choices have replaced it.
         std::unordered_map<size_t, int64_t> valueBindings;
+        // Other modules' generics that fit exactly as well: with one, an unqualified use is
+        // ambiguous. Each has no ties of its own.
+        std::vector<ChosenGeneric> ties;
     };
     // The specialization `chosen` names if one was already made, else null.
     CallableInfo* mintedSpecialization(const ChosenGeneric& chosen);
@@ -1580,8 +1632,9 @@ public:
     // As realizeCandidate, null when a pending generic specializes to nothing.
     CallableInfo* realizeCandidateIfAble(OverloadCandidate& c);
     // The generic among `name`'s that fits `argTypes` in `scope` (an operator's on `operatorSide`),
-    // added to `candidates` as a pending candidate unless already there or outside the call's
-    // qualifier (`mod.name(...)`, `.name(...)`).
+    // added to `candidates` as a pending candidate unless already there, and with it every other
+    // module's that fits as well. A call's qualifier (`mod.name(...)`, `.name(...)`) narrows the
+    // choice to that module's generics.
     void addGenericCandidate(ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes,
                              const VisibleSet& scope, std::optional<Fixity> operatorSide,
                              ISymbol callQualifier, bool callLocalOnly,
@@ -1711,15 +1764,9 @@ public:
     bool resolveComptimeAssert(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
                                const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
 
-    // Recursive compile-time expression evaluator.
-    // Returns {true, value} on success, {false, 0} if not evaluable at compile time.
-    std::pair<bool, int64_t> evalComptimeExpr(
-        const Node& expr,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
-
-    // The STRICT sibling of evalComptimeExpr, for a context that needs a real
+    // The STRICT sibling of ComptimeCondEval::evalExpr, for a context that needs a real
     // constant rather than a condition. An identifier naming nothing makes this
-    // FAIL, where evalComptimeExpr deliberately folds it to 0 -- an undefined name
+    // FAIL, where evalExpr deliberately folds it to 0 -- an undefined name
     // in an `#if` must be falsey, C-preprocessor style, and that is load-bearing.
     // A buffer length cannot live with the same rule: 0 is a legal length, so an
     // unresolved name silently produced a zero-element buffer. Same evaluator
@@ -1728,6 +1775,11 @@ public:
     // Each untyped `len(NAME)` operand in `e` given NAME's type in this scope, when that is a
     // concrete buffer: an `auto` global's type exists only once the checker has reached it.
     void bindScopeBufferLens(Node& e);
+    // Each name in `e` of a const integer global the parser could not fold, its initializer in
+    // its place (`LEG_COUNT` of `const size_t LEG_COUNT = len(LEGS)`, LEGS an auto global, typed
+    // only by the checker), to `depth` names deep; a name `bindings` binds is left to it.
+    void inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
+                              const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
     std::pair<bool, int64_t> foldComptimeConstant(
         const Node& expr,
         const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
@@ -1746,6 +1798,12 @@ public:
         bool lastChance,
         ISymbol declName,
         const SourceLocation& loc);
+
+    // `type` with every buffer length written as an expression (`i64<len(TABLE)>`) folded in
+    // this scope, its elements' included. One that does not fold stays as it is.
+    TypeInfo::ConstPointer foldBufferLengths(
+        TypeInfo::ConstPointer type,
+        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // NTTP value-param bindings channel: value-param index -> bound
     // integral value. Transient per generic candidate in

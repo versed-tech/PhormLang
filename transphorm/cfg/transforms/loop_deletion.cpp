@@ -6,6 +6,7 @@
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
 
+#include <transphorm/cfg/analyses/affine_iv.h>            // evalConstCmpJcc
 #include <transphorm/cfg/analyses/loops.h>
 #include <transphorm/cfg/analyses/mention_index.h>
 #include <transphorm/cfg/analyses/scev.h>
@@ -491,6 +492,32 @@ size_t rewriteAccumulatorExitValuesOnEdge(CFG& cfg, AnalysisManager& am) {
     return changed;
 }
 
+// The end of a loop edit whose jumps are already rewritten. `caps` holds every phi's inputs
+// from before the edges change, `collapse` the blocks whose phis the edit may have left trivial.
+static void settleLoopEdit(CFG& cfg, const std::vector<PhiArgsByPred>& caps,
+                           const std::vector<CFGBlock*>& collapse) {
+    // 3. Rebuild edges, recompute reachability, clear orphaned (loop) blocks.
+    const std::unordered_set<CFGBlock*> reach = cfgPruneUnreachable(cfg);
+
+    // 4. Rebuild each surviving phi's callArgs to the (possibly reordered / fewer)
+    //    predecessor list from the snapshot.
+    cfgRealignPhis(caps, [&](CFGBlock* b) { return reach.count(b) != 0; });
+
+    // 4.5 Collapse trivial phis the rewire produced -- an exit LCSSA phi now fed
+    //     only by `pre` reduces to that single value. cfg_edit.h carries why this
+    //     is required rather than tidy (it is VERIFY noise at coloring time).
+    {
+        std::vector<CFGBlock*> live;
+        for (CFGBlock* b : collapse)
+            if (reach.count(b)) live.push_back(b);
+        MentionIndex mentions(cfg);
+        collapseTrivialPhis(cfg, live, mentions);
+    }
+
+    // 5. Keep every cleared block well-formed for BlockLayout.
+    cfgTerminateCleared(cfg, reach);
+}
+
 size_t deleteDeadLoops(CFG& cfg, AnalysisManager& am) {
     static const bool loopDeleteOn = kLoopDelete.asBool();
     auto sev = loopScev(cfg, am, loopDeleteOn);
@@ -594,26 +621,10 @@ size_t deleteDeadLoops(CFG& cfg, AnalysisManager& am) {
                     (it != c.in.end()) ? it->second : NO_REG;
             }
 
-    // 3. Rebuild edges, recompute reachability, clear orphaned (loop) blocks.
-    const std::unordered_set<CFGBlock*> reach = cfgPruneUnreachable(cfg);
-
-    // 4. Rebuild each surviving phi's callArgs to the (possibly reordered / fewer)
-    //    predecessor list from the snapshot.
-    cfgRealignPhis(caps, [&](CFGBlock* b) { return reach.count(b) != 0; });
-
-    // 4.5 Collapse trivial phis the rewire produced -- an exit LCSSA phi now fed
-    //     only by `pre` reduces to that single value. cfg_edit.h carries why this
-    //     is required rather than tidy (it is VERIFY noise at coloring time).
-    {
-        std::vector<CFGBlock*> exits;
-        for (Del& d : dels)
-            if (reach.count(d.exit)) exits.push_back(d.exit);
-        MentionIndex mentions(cfg);
-        collapseTrivialPhis(cfg, exits, mentions);
-    }
-
-    // 5. Keep every cleared block well-formed for BlockLayout.
-    cfgTerminateCleared(cfg, reach);
+    // 3-5. The edges, the blocks the edit orphaned and the exits' phis.
+    std::vector<CFGBlock*> exits;
+    for (const Del& d : dels) exits.push_back(d.exit);
+    settleLoopEdit(cfg, caps, exits);
 
     if (cfgDebugActive()) {
         size_t stripped = 0;
@@ -626,4 +637,69 @@ size_t deleteDeadLoops(CFG& cfg, AnalysisManager& am) {
                         dels.size() - stripped, stripped);
     }
     return dels.size();
+}
+
+static Flag kBreakBackEdge{"break-back-edge", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "drop the back edge of a loop whose latch test leaves on the first iteration, whatever the loop holds. Default ON"};
+
+// Whether `latch`, ending `cmp ; jcc ; jmp` with one of the two going to L's header, leaves L
+// the first time it runs. `exit` is then where it goes. Iteration 0 is the only one to ask
+// about: the latch runs at most once an iteration, and a second needs the edge in question.
+static bool latchLeavesFirstTime(ScalarEvolution& sev, LoopInfo* L, const CFGBlock* latch, BasicBlock*& exit) {
+    if (!latch || !latch->irBlock) return false;
+    const auto& in = latch->irBlock->instructions;
+    const size_t n = in.size();
+    if (n < 3) return false;
+    const Instruction& cmp = in[n - 3];
+    const Instruction& jcc = in[n - 2];
+    const Instruction& jmp = in[n - 1];
+    if (jmp.op != Op::X86_JMP || !isCondJumpOp(jcc.op) || !jmp.targetBlock || !jcc.targetBlock) return false;
+    if (cmp.op != Op::CMP_RI && cmp.op != Op::CMP_RR) return false;
+    const BasicBlock* header = L->header->irBlock;
+    if ((jcc.targetBlock == header) == (jmp.targetBlock == header)) return false;
+    auto firstValue = [&](VReg v, int64_t& out) {
+        const Scev* s = sev.atIteration(sev.getSCEV(v), L, sev.constantExpr(0));
+        if (!ScalarEvolution::isConstant(s)) return false;
+        out = s->constVal;
+        return true;
+    };
+    int64_t a = 0, b = cmp.imm;
+    if (!firstValue(cmp.rs1, a)) return false;
+    if (cmp.op == Op::CMP_RR && !firstValue(cmp.rs2, b)) return false;
+    bool taken = false;
+    if (!evalConstCmpJcc(jcc.op, a, b, cmp.size, taken)) return false;
+    exit = taken ? jcc.targetBlock : jmp.targetBlock;
+    return exit != header;
+}
+
+size_t breakUntakenBackEdges(CFG& cfg, AnalysisManager& am) {
+    static const bool on = kBreakBackEdge.asBool();
+    auto sev = loopScev(cfg, am, on);
+    if (!sev) return 0;
+
+    // Every loop is decided before any is edited: the answers describe the CFG as it stands.
+    struct Break { CFGBlock* header; CFGBlock* latch; BasicBlock* exit; };
+    std::vector<Break> breaks;
+    for (auto& Lp : cfg.loops) {
+        LoopInfo* L = Lp.get();
+        if (!L->header || !L->header->irBlock || L->backEdgeSources.size() != 1) continue;
+        BasicBlock* exit = nullptr;
+        if (latchLeavesFirstTime(*sev, L, L->backEdgeSources[0], exit))
+            breaks.push_back({ L->header, L->backEdgeSources[0], exit });
+    }
+    if (breaks.empty()) return 0;
+
+    const std::vector<PhiArgsByPred> caps = cfgSnapshotPhis(cfg);
+    std::vector<CFGBlock*> headers;
+    for (const Break& b : breaks) {
+        auto& in = b.latch->irBlock->instructions;
+        in.resize(in.size() - 2);   // the compare is left for DCE
+        in.push_back(Instr::jmp(b.exit));
+        headers.push_back(b.header);
+        if (cfgDebugActive())
+            CFG_DEBUG_PRINT("BreakBackEdge", "%s: loop@%s runs once, back edge from %s dropped\n",
+                            cfg.function->name.c_str(), blockId(b.header).c_str(), blockId(b.latch).c_str());
+    }
+    settleLoopEdit(cfg, caps, headers);
+    return breaks.size();
 }

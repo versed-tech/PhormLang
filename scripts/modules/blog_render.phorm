@@ -139,24 +139,38 @@ function _post_list(string* out, const SiteLook look, const Post[] posts) -> voi
     out << "</ul>\n";
 }
 
+// What a page's fixed markup costs on top of its parts: the skeleton, the
+// closing tags and the subscribe form, with room for the escaped title, the
+// time and tag markup. A reserve that falls short falls back to doubling,
+// which stays correct.
+const size_t _PAGE_FIXED = 1600;
+
 // The subscription form for the page at `source_path`: a plain form that works without
 // JavaScript, which the <blog-subscribe> component enhances (its result shown in place). The
 // `website` field is a honeypot: hidden from people, and a submission that fills it is a bot's.
-export function subscribe_form(const SiteLook look, string_view source_path) -> string {
-    string out = "<blog-subscribe class=\"blog-subscribe\">\n<form method=\"post\" action=\"";
-    _esc(&out, look.base);
+// The page renderers write it into the page's one buffer; the exported form returns it on its
+// own for callers outside the module.
+function _subscribe_form_into(string* out, const SiteLook look, string_view source_path) -> void {
+    out << "<blog-subscribe class=\"blog-subscribe\">\n<form method=\"post\" action=\"";
+    _esc(out, look.base);
     out << "/subscribe\">\n<label>Get new posts by email <input type=\"email\" name=\"email\" required "
         << "autocomplete=\"email\" placeholder=\"you@example.com\"></label>\n"
         << "<input type=\"text\" name=\"website\" tabindex=\"-1\" autocomplete=\"off\" hidden aria-hidden=\"true\">\n"
         << "<input type=\"hidden\" name=\"source\" value=\"";
-    _esc(&out, source_path);
+    _esc(out, source_path);
     out << "\">\n<button type=\"submit\">Subscribe</button>\n"
         << "<p class=\"subscribe-note\">One email to confirm, then one for each new post. "
         << "Every email has a link to unsubscribe.</p>\n"
         << "<p class=\"subscribe-status\" role=\"status\"></p>\n</form>\n</blog-subscribe>\n"
         << "<script type=\"module\" src=\"";
-    _esc(&out, look.base);
+    _esc(out, look.base);
     out << "/static/blog-subscribe.js\"></script>\n";
+}
+
+export function subscribe_form(const SiteLook look, string_view source_path) -> string {
+    string out;
+    reserve(out, 700 + len(look.base) + len(source_path));
+    _subscribe_form_into(&out, look, source_path);
     return out;
 }
 
@@ -196,6 +210,10 @@ export const char* BLOG_SUBSCRIBE_JS =
 // The index: the published posts, newest first, the tags in use, and the subscription form.
 export function render_index(const SiteLook look, const Post[] posts, const TagCount[] tags) -> string {
     string out;
+    size_t parts = len(look.name) + len(look.description) + len(look.base);
+    for posts : p { parts += len(p.source.title) + len(p.source.summary); }
+    for tags : t { parts += len(t.tag); }
+    reserve(out, len(look.head) + len(look.header) + len(look.footer) + parts + _PAGE_FIXED);
     string path = look.base;
     path << "/";
     _open(&out, look, look.name, look.description, path);
@@ -217,7 +235,8 @@ export function render_index(const SiteLook look, const Post[] posts, const TagC
         }
         out << "</p>\n";
     }
-    out << subscribe_form(look, path) << "</section>\n";
+    _subscribe_form_into(&out, look, path);
+    out << "</section>\n";
     _close(&out, look);
     return out;
 }
@@ -227,6 +246,8 @@ export function render_index(const SiteLook look, const Post[] posts, const TagC
 // subscription form.
 export function render_post(const SiteLook look, const Post p, const Post[] series) -> string {
     string out;
+    reserve(out, len(look.head) + len(look.header) + len(look.footer) + len(p.html)
+                   + len(p.source.title) + len(p.source.summary) + _PAGE_FIXED);
     string path = look.base;
     path << "/" << p.source.slug;
     _open(&out, look, p.source.title, p.source.summary, path);
@@ -271,7 +292,8 @@ export function render_post(const SiteLook look, const Post p, const Post[] seri
         }
         out << ".</p>\n";
     }
-    out << "</article>\n" << subscribe_form(look, path);
+    out << "</article>\n";
+    _subscribe_form_into(&out, look, path);
     _close(&out, look);
     return out;
 }
@@ -279,6 +301,9 @@ export function render_post(const SiteLook look, const Post p, const Post[] seri
 // The published posts tagged `tag`.
 export function render_tag(const SiteLook look, const string tag, const Post[] posts) -> string {
     string out;
+    size_t parts = len(look.name) + len(look.base) + len(tag);
+    for posts : p { parts += len(p.source.title) + len(p.source.summary); }
+    reserve(out, len(look.head) + len(look.header) + len(look.footer) + parts + _PAGE_FIXED);
     string path = look.base;
     path << "/tag/" << tag;
     string title = "Posts about ";
@@ -296,6 +321,9 @@ export function render_tag(const SiteLook look, const string tag, const Post[] p
 // A series' published posts, in order.
 export function render_series(const SiteLook look, const string series, const Post[] posts) -> string {
     string out;
+    size_t parts = len(look.name) + len(look.base) + len(series);
+    for posts : p { parts += len(p.source.title) + len(p.source.summary); }
+    reserve(out, len(look.head) + len(look.header) + len(look.footer) + parts + _PAGE_FIXED);
     string path = look.base;
     path << "/series/" << slugify(series);
     _open(&out, look, series, "", path);
@@ -311,6 +339,8 @@ export function render_series(const SiteLook look, const string series, const Po
 // A short page: a title and a message (`text`, escaped), with a link back to the index.
 export function render_message(const SiteLook look, const string title, const string text) -> string {
     string out;
+    reserve(out, len(look.head) + len(look.header) + len(look.footer)
+                   + len(title) + len(text) + len(look.name) + len(look.base) + _PAGE_FIXED);
     string path = look.base;
     path << "/";
     _open(&out, look, title, "", path);

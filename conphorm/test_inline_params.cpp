@@ -332,6 +332,36 @@ TEST_CASE("InlinePrice: a keyword #inline constructor is measured",
     CHECK(mk[0]->inlineAtLoop.cost < InlineCostUnits::callsiteCost(1));
 }
 
+TEST_CASE("InlinePrice: the site credit charges the call protocol the ABI emits",
+          "[inline][price]") {
+    // A 24-byte struct goes in memory on SysV, copied a word at a time by the caller (LLVM's
+    // byval), and comes back through a hidden pointer and a copy out. The credit for removing
+    // such a call counts those copies; a call passing scalars gets one instruction an argument.
+    Runtime rt;
+    IR* ir = generateTestIR(rt, R"(
+        struct V3 { double x; double y; double z; }
+        function scale(V3 a, double s) -> V3 { return V3{a.x * s, a.y * s, a.z * s}; }
+        function add2(double a, double b) -> double { return a + b; }
+        function main() -> int { V3 v = scale(V3{1.0, 2.0, 3.0}, add2(1.0, 1.0)); return v.z == 6.0 ? 0 : 1; }
+    )");
+    REQUIRE(ir);
+    const auto& scale = rt.callables.getOverloads(ISymbol::intern("scale"));
+    const auto& add2 = rt.callables.getOverloads(ISymbol::intern("add2"));
+    REQUIRE(scale.size() == 1);
+    REQUIRE(add2.size() == 1);
+    using U = InlineCostUnits;
+    CHECK(U::abiCallsiteCost(rt.types, add2[0]->signature) == U::callsiteCost(2));
+#ifdef _WIN32
+    CHECK(U::abiCallsiteCost(rt.types, scale[0]->signature) == U::callsiteCost(2));
+#else
+    // The call, the V3 argument (3 words, a load and a store each), the double, and the result's
+    // hidden pointer plus its 3-word copy out.
+    const int words = 2 * 3 * U::instr;
+    CHECK(U::abiCallsiteCost(rt.types, scale[0]->signature) ==
+          U::instr + U::callPenalty + words + U::instr + U::instr + words);
+#endif
+}
+
 // The fast-path shape label (CallableInfo::inlineFastPath; auto_inline_improvements.md 18.12):
 // GUARDED is a guard and an early return, the rare path one call in return position; WRAPPER
 // returns a call to such a body. A call to a body that makes no call (`sum3`, hot-only for its

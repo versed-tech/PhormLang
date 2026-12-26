@@ -195,9 +195,13 @@ declaration or parameter of a floating type gives the literal that type
 signed literal (\texttt{-3.0}) is a literal all the same. Without context, they default to
 \texttt{double} (64-bit IEEE 754).
 
+A literal with the suffix \texttt{f} (\texttt{0.1f}) is a \texttt{float} without context, and
+its value is always the \texttt{float} nearest to what is written: \texttt{double x = 0.1f;}
+gives \texttt{x} the \texttt{float}'s value, not the \texttt{double} nearest to 0.1.
+
 \textbf{Grammar:}
 \begin{verbatim}
-float-literal ::= digit+ '.' digit+ (exponent)? | digit+ exponent
+float-literal ::= (digit+ '.' digit+ (exponent)? | digit+ exponent) ('f' | 'F')?
 exponent      ::= ('e' | 'E') ('+' | '-')? digit+
 \end{verbatim}
 

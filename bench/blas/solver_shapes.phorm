@@ -40,7 +40,7 @@ function least(double a, double b) -> double { return a < b ? a : b; }
 function fill_spd(Rng* r, i64 n, double* p) -> void {
     for 0..n : i {
         for 0..i : j { p[i * LD + j] = next_double(r) - 0.5; }
-        p[i * LD + i] = double(n);
+        p[i * LD + i] = n;
     }
 }
 function restore(i64 n, const double* p, double* a) -> void {

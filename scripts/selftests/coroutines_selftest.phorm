@@ -135,10 +135,10 @@ function main() -> int {
         x = recv(); total += x; yield total;
         x = recv(); total += x; yield total;
     };
-    int va; send(adder, 10); try_get(resume(adder).Value, &va);
-    send(adder, 20); try_get(resume(adder).Value, &va);
-    send(adder, 12); try_get(resume(adder).Value, &va);
-    fails += eq_i("send/recv multiple rounds", va, 42);
+    int va; send(adder, 10); resume(adder);
+    send(adder, 20); resume(adder);
+    send(adder, 12);
+    fails += eq_i("send/recv multiple rounds", try_get(resume(adder).Value, &va) ? va : -1, 42);
     int multiplier = 6;
     auto scv = coroutine() -> int receives int { int x = recv(); yield x * multiplier; };
     send(scv, 7);
@@ -158,11 +158,11 @@ function main() -> int {
         val = recv(); total += val; yield total;
     };
     i64 vi;
-    send(acc, 10); try_get(resume(acc).Value, &vi);
-    send(acc, 15); try_get(resume(acc).Value, &vi);
-    send(acc, 7);  try_get(resume(acc).Value, &vi);
-    send(acc, 10); try_get(resume(acc).Value, &vi);
-    fails += eq_i("typed send/recv i64 accumulator", int(vi), 42);
+    send(acc, 10); resume(acc);
+    send(acc, 15); resume(acc);
+    send(acc, 7);  resume(acc);
+    send(acc, 10);
+    fails += eq_i("typed send/recv i64 accumulator", try_get(resume(acc).Value, &vi) ? int(vi) : -1, 42);
 
     // --- strings ---
     auto ys = coroutine() -> string { yield "hello"; yield "world"; };
@@ -175,9 +175,10 @@ function main() -> int {
         string s1 = recv(); yield s1 + "!"; string s2 = recv(); yield s2 + "?"; string s3 = recv(); yield s3 + ".";
     };
     string vm;
-    send(mse, "one");   try_get(resume(mse).Value, &vm); string mr1 = vm;
-    send(mse, "two");   try_get(resume(mse).Value, &vm); string mr2 = vm;
-    send(mse, "three"); try_get(resume(mse).Value, &vm); string mr3 = vm;
+    string mr1; string mr2; string mr3;
+    send(mse, "one");   if (try_get(resume(mse).Value, &vm)) { mr1 = vm; }
+    send(mse, "two");   if (try_get(resume(mse).Value, &vm)) { mr2 = vm; }
+    send(mse, "three"); if (try_get(resume(mse).Value, &vm)) { mr3 = vm; }
     fails += eq_i("multiple string exchanges total len", int(len(mr1)) + int(len(mr2)) + int(len(mr3)), 14);
 
     // --- enums ---
@@ -194,9 +195,9 @@ function main() -> int {
         Op op2 = recv(); switch (op2.tag) { case Op::Add: value += op2.Add; case Op::Sub: value -= op2.Sub; case Op::Mul: value *= op2.Mul; } yield value;
     };
     int vep;
-    send(sep, Op::Add(20)); try_get(resume(sep).Value, &vep);
-    send(sep, Op::Add(22)); try_get(resume(sep).Value, &vep);
-    fails += eq_i("send/recv enum with payload", vep, 42);
+    send(sep, Op::Add(20)); resume(sep);
+    send(sep, Op::Add(22));
+    fails += eq_i("send/recv enum with payload", try_get(resume(sep).Value, &vep) ? vep : -1, 42);
     auto yep = coroutine() -> CResult { yield CResult::Ok(42); yield CResult::Err(1); };
     CResult yr1 = resume(yep).Value;
     int yepv = -1;

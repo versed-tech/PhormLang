@@ -87,10 +87,12 @@ export function<T> norm_sq(vec3_base<T> a) -> T { return dot(a, a); }
 export function<T> norm(vec3_base<T> a) -> T { return sqrt(norm_sq(a)); }
 
 // Unit vector along a. Zero-length input gives the zero vector (documented, not a panic).
+// One division: each component is multiplied by 1 / n (within 1 ulp of the three divisions).
 export function<T> normalize(vec3_base<T> a) -> vec3_base<T> {
     T n = norm(a);
     if (n <= T(0)) { return vec3_base<T>(); }
-    return vec3_base<T>(a.x / n, a.y / n, a.z / n);
+    T inv = T(1) / n;
+    return vec3_base<T>(a.x * inv, a.y * inv, a.z * inv);
 }
 
 // ---------------------------------------------------------------- quat
@@ -155,22 +157,24 @@ export function<T> quat_inverse(quat_base<T> q) -> quat_base<T> {
 export function<T> quat_normalize(quat_base<T> q) -> quat_base<T> {
     T n = sqrt(quat_norm_sq(q));
     if (n <= T(0)) { return quat_identity<T>(); }
-    return quat_base<T>(q.w / n, q.x / n, q.y / n, q.z / n);
+    T inv = T(1) / n;
+    return quat_base<T>(q.w * inv, q.x * inv, q.y * inv, q.z * inv);
 }
 
 // Quaternion for a rotation of `angle` about `axis` (normalized internally; a zero
 // axis gives the identity).
 export function<T> quat_from_axis_angle(vec3_base<T> axis, T angle) -> quat_base<T> {
-    // A zero axis must give the identity: normalize() returns the zero vector for
-    // it, and (cos(h), 0, 0, 0) is not a rotation unless angle == 0 -- multiplied
+    // A zero axis must give the identity: a normalized zero axis is the zero vector,
+    // and (cos(h), 0, 0, 0) is not a rotation unless angle == 0 -- multiplied
     // into an orientation it would scale every later rotated vector by cos(h/2).
-    if (norm_sq(axis) <= T(0)) {
+    T n2 = norm_sq(axis);
+    if (n2 <= T(0)) {
         return quat_identity<T>();
     }
-    vec3_base<T> a = normalize(axis);
     T h = angle / T(2);
-    T s = sin(h);
-    return quat_base<T>(cos(h), a.x * s, a.y * s, a.z * s);
+    // The norm once, and one division: the axis' scale folded into the sine.
+    T s = sin(h) / sqrt(n2);
+    return quat_base<T>(cos(h), axis.x * s, axis.y * s, axis.z * s);
 }
 
 // The rotation increment dq(omega, h) of the exponential map: the quaternion of

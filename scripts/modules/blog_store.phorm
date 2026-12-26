@@ -292,10 +292,17 @@ export function delete_post(BlogStore* st, i64 id) -> bool! {
     return bool!::ok(changes(&st.db) == 1);
 }
 
-const char* POST_COLUMNS =
-    "id, slug, title, summary, series, series_pos, hn_url, reddit_url, markdown, html, status, created, updated, published";
+// The posts columns and the indexes _post_from reads them at, in one place: both
+// are driven by the one with_markdown flag. Public pages render from html and
+// never read markdown, so their fetch leaves the column out; the admin's
+// single-post fetch (its edit form) asks for it.
+function _post_columns(string* out, bool with_markdown) -> void {
+    out << "id, slug, title, summary, series, series_pos, hn_url, reddit_url";
+    if (with_markdown) { out << ", markdown"; }
+    out << ", html, status, created, updated, published";
+}
 
-function _post_from(BlogStore* st, Stmt* q) -> Post! {
+function _post_from(BlogStore* st, Stmt* q, bool with_markdown) -> Post! {
     Post p;
     p.id = get_i64(q, 0);
     p.source.slug = get_text(q, 1);
@@ -305,12 +312,13 @@ function _post_from(BlogStore* st, Stmt* q) -> Post! {
     p.source.series_pos = get_int(q, 5);
     p.source.hn_url = get_text(q, 6);
     p.source.reddit_url = get_text(q, 7);
-    p.source.markdown = get_text(q, 8);
-    p.html = get_text(q, 9);
-    p.status = status_named(get_text(q, 10))!;
-    p.created = get_i64(q, 11);
-    p.updated = get_i64(q, 12);
-    p.published = get_i64(q, 13);
+    size_t k = 8;
+    if (with_markdown) { p.source.markdown = get_text(q, k); ++k; }
+    p.html = get_text(q, k); ++k;
+    p.status = status_named(get_text(q, k))!; ++k;
+    p.created = get_i64(q, k); ++k;
+    p.updated = get_i64(q, k); ++k;
+    p.published = get_i64(q, k);
     Stmt tags = prepare(&st.db, "SELECT tag FROM post_tags WHERE post_id = ? ORDER BY tag")!;
     bool more = execute(&tags, sqlp[p.id])!;
     while (more) {
@@ -321,14 +329,16 @@ function _post_from(BlogStore* st, Stmt* q) -> Post! {
 }
 
 // The posts a query over `posts` selects, `where` and `order` its clauses, `params` its values.
-function _posts(BlogStore* st, const string where, const string order, const Cell[] params) -> Post[]! {
+function _posts(BlogStore* st, const string where, const string order, const Cell[] params,
+                bool with_markdown) -> Post[]! {
     string sql = "SELECT ";
-    sql << POST_COLUMNS << " FROM posts " << where << " " << order;
+    _post_columns(&sql, with_markdown);
+    sql << " FROM posts " << where << " " << order;
     Stmt q = prepare(&st.db, sql)!;
     Post[] out;
     bool more = execute(&q, params)!;
     while (more) {
-        push(out, _post_from(st, &q)!);
+        push(out, _post_from(st, &q, with_markdown)!);
         more = next(&q)!;
     }
     return Post[]!::ok(out);
@@ -341,11 +351,13 @@ function _one(Post[]! found) -> Post?! {
 }
 
 export function post_by_id(BlogStore* st, i64 id) -> Post?! {
-    return _one(_posts(st, "WHERE id = ?", "", sqlp[id]));
+    return _one(_posts(st, "WHERE id = ?", "", sqlp[id], true));
 }
 
+// For showing the post: its `source.markdown` is left empty, so never save it back. post_by_id
+// carries the markdown. The lists of posts below leave it out too.
 export function post_by_slug(BlogStore* st, const string slug) -> Post?! {
-    return _one(_posts(st, "WHERE slug = ?", "", sqlp[slug]));
+    return _one(_posts(st, "WHERE slug = ?", "", sqlp[slug], false));
 }
 
 // The posts in `status`: the published by when they were published, the others by when they
@@ -353,18 +365,19 @@ export function post_by_slug(BlogStore* st, const string slug) -> Post?! {
 export function posts_in(BlogStore* st, PostStatus status) -> Post[]! {
     const string order = status == PostStatus::published ? string("ORDER BY published DESC, id DESC")
                                                          : string("ORDER BY updated DESC, id DESC");
-    return _posts(st, "WHERE status = ?", order, sqlp[status_name(status)]);
+    return _posts(st, "WHERE status = ?", order, sqlp[status_name(status)], false);
 }
 
 // The published posts tagged `tag`, newest first.
 export function posts_tagged(BlogStore* st, const string tag) -> Post[]! {
     return _posts(st, "WHERE status = 'published' AND id IN (SELECT post_id FROM post_tags WHERE tag = ?)",
-                  "ORDER BY published DESC, id DESC", sqlp[to_lower(tag)]);
+                  "ORDER BY published DESC, id DESC", sqlp[to_lower(tag)], false);
 }
 
 // The published posts of series `series`, in their order in it.
 export function posts_in_series(BlogStore* st, const string series) -> Post[]! {
-    return _posts(st, "WHERE status = 'published' AND series = ?", "ORDER BY series_pos, published", sqlp[series]);
+    return _posts(st, "WHERE status = 'published' AND series = ?", "ORDER BY series_pos, published", sqlp[series],
+                  false);
 }
 
 // A tag and how many published posts carry it.

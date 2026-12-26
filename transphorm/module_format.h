@@ -421,6 +421,10 @@ enum TypeEntryKind : uint8_t {
     // A lambda type: laid out like TEK_FUNCTION_PTR, but a distinct TypeInfo kind, so it
     // must not come back as a function_ptr.
     TEK_LAMBDA       = 17,
+    // A specialized generic alias applied to arguments that still hold parameters
+    // (`remove_const<$0>`): the alias in `genericBaseStringId`, its module in
+    // `sourceModuleStringId`, the arguments as the entry's generic arguments.
+    TEK_ALIAS_APPLY  = 18,
 };
 
 struct TypeEntry {
@@ -524,6 +528,8 @@ struct InterfaceHeader {
     uint32_t genericAliasCount;     // Generic type aliases (using<T> Name = ...)
     uint32_t literalSigilCount;     // #literal directive registrations (prefix, open, close, handler)
     uint32_t typeSuffixCount;       // #typesuffix directive registrations (binder, suffix token, rhs type)
+    uint32_t registryHookCount;     // #on_register directives (handler, signature)
+    uint32_t traitRequirementsCount; // `#trait ... requires` directives (trait name, signatures)
 };
 
 // SECTION_INTERNAL_META header. The non-exported globals/functions that
@@ -568,6 +574,33 @@ struct LiteralSigilEntry {
     uint32_t handlerNameStringId;  // Short (unmangled) name of the handler function
     uint32_t sourceModuleStringId; // Module that originally declared the #literal (0 = empty/script)
     uint32_t declSequenceIndex;    // Position among that module's #literal decls
+};
+
+// A signature over type parameters (signature_pattern.h). Followed by `signatureCount` u32
+// type-table ids: the return, then the parameters, the type parameters as TYPE_PARAM[i].
+struct SignaturePatternEntry {
+    uint32_t nameStringId;         // Function name, or operator lexeme
+    uint8_t  isOperator;
+    uint8_t  fixity;               // An operator's
+    uint16_t typeParamCount;
+    uint32_t signatureCount;
+};
+
+// Registry-hook entry -- serializes #on_register directives so importers run them over what
+// they register. Followed by its SignaturePatternEntry. Identity as LiteralSigilEntry.
+struct RegistryHookEntry {
+    uint32_t handlerNameStringId;  // Short (unmangled) name of the synthesized handler
+    uint32_t sourceModuleStringId; // Module that originally declared the directive (0 = script)
+    uint32_t declSequenceIndex;    // Position among that module's #on_register decls
+};
+
+// Trait-requirements entry -- serializes `#trait<T> "NAME" requires ...`, so importers decide
+// the trait for their own types. Followed by `functionCount` SignaturePatternEntry.
+struct TraitRequirementsEntry {
+    uint32_t traitNameStringId;
+    uint32_t sourceModuleStringId; // Module that originally declared the directive (0 = script)
+    uint32_t declSequenceIndex;    // Position among that module's `#trait ... requires` decls
+    uint32_t functionCount;
 };
 
 // Type-suffix entry -- serializes #typesuffix directives so importers can
@@ -700,6 +733,10 @@ enum FunctionFlags : uint16_t {
     // a served body from its entry must know it, or actor code's call to it is not given a charging
     // version (needsChargingSpecialization) and the plain body is charged in place instead.
     FN_INSTANTIATION = 1 << 14,
+    // CallableInfo::noDiscard: the consumer's checker warns a call whose value nothing uses.
+    // An interface fact; without it an imported `#nodiscard` warned only where the body was
+    // transported for inlining, so at -O2 and not at -O0.
+    FN_NO_DISCARD = 1 << 15,
 };
 constexpr uint16_t FN_FIXITY_MASK = FN_OP_PREFIX | FN_OP_POSTFIX | FN_OP_INDEX;
 constexpr uint16_t FN_PURITY_MASK = FN_PURE | FN_CONST;

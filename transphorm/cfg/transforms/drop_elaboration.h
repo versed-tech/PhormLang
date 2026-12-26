@@ -70,6 +70,7 @@ struct TrackedAllocation {
     int32_t stackOffset = 0;          // Offset from RBP if stored to stack
     bool hasStackStorage = false;     // True once we see MOV_MR to stack
     bool isStructMarker = false;      // True for STACK_ALLOC (struct-level, not field-level)
+    bool isOwnedParam = false;        // A `T&&` parameter: defReg is the caller's storage
 };
 
 class DropElaboration : public TransformBase {

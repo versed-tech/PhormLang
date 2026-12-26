@@ -20,6 +20,7 @@ import string;
 import io;
 import array;
 import result;
+import http_proto;
 import tls;
 import proxy;
 
@@ -134,10 +135,14 @@ export function transport_rx(Transport* t, int timeout_ms) -> RxOutcome {
     // A cancel that arrived between reads, when there was nothing in flight to end.
     if (t.cancel !=@ null && io_cancel_requested(t.cancel)) { return RxOutcome::closed(); }
     if (t.use_tls) {
-        TlsRead r = tls_read_tmo(&t.tls_conn, timeout_ms);
-        if (r.tag == TlsRead::bytes) { return RxOutcome::bytes(r.bytes); }
-        if (r.tag == TlsRead::timeout) { return RxOutcome::timeout(); }
-        return RxOutcome::closed();
+        // Read into a buffer of its own, as the plain branch does. A TLS record holds up to
+        // 16 KB; data already decrypted and not taken stays in the session, so the next read
+        // returns it without waiting on the socket.
+        u8<4096> tbuf;
+        const SocketRW rw = tls_read_into(&t.tls_conn, begin(tbuf), 4096, timeout_ms);
+        if (rw.tag == SocketRW::timeout) { return RxOutcome::timeout(); }
+        if (rw.tag != SocketRW::bytes || rw.bytes <= 0) { return RxOutcome::closed(); }
+        return RxOutcome::bytes(string(begin(tbuf), size_t(rw.bytes)));
     }
     u8<4096> buf;
     SocketRW rw = timeout_ms > 0
@@ -196,34 +201,10 @@ export function read_until_headers_end(Transport* t, size_t max_bytes) -> string
 
 // Look `name` up in a RAW header block (the bytes before the terminator, lines
 // separated by CRLF). Case-insensitive on the name; "" when absent; surrounding
-// whitespace stripped from the value.
-//
-// NOT a duplicate of `http_proto.get_header`, which reads a PARSED request or
-// response out of a umap. This answers the question you have before anything is
-// parsed, which is exactly the position a streaming client is in when it has
-// the status line and headers and has not decided what to do with the body yet.
+// whitespace stripped from the value. `http_proto.header_in_block` with an owned
+// answer, for a client that keeps it past the block.
 export function header_from_block(const string headers, const string name) -> string {
-    string lower_headers = to_lower(headers);
-    string lower_name = to_lower(name);
-    size_t pos = 0;
-    while (pos < len(lower_headers)) {
-        size_t eol = find(lower_headers, "\r\n", pos);
-        if (eol == NPOS) { eol = len(lower_headers); }
-        size_t colon = find(lower_headers, ":", pos);
-        if (colon != NPOS && colon < eol) {
-            string hname = substr(lower_headers, pos, colon - pos);
-            while (len(hname) > 0 && charAt(hname, len(hname) - 1) == ' ') {
-                hname = substr(hname, 0, len(hname) - 1);
-            }
-            if (hname == lower_name) {
-                size_t vstart = colon + 1;
-                while (vstart < eol && charAt(headers, vstart) == ' ') { ++vstart; }
-                size_t vend = eol;
-                while (vend > vstart && charAt(headers, vend - 1) == ' ') { --vend; }
-                return substr(headers, vstart, vend - vstart);
-            }
-        }
-        pos = eol + 2;
-    }
-    return "";
+    string_view value;
+    if (!header_in_block(headers, name, &value)) { return ""; }
+    return to_string(trim(value));
 }

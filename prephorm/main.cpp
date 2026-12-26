@@ -138,6 +138,7 @@ const char* fasm_kind_name(InstrDesc::FasmKind k) {
         case InstrDesc::FasmKind::EVEX_GATHER:       return "EVEX_GATHER";
         case InstrDesc::FasmKind::EVEX_GATHER_HALF_INDEX: return "EVEX_GATHER_HALF_INDEX";
         case InstrDesc::FasmKind::EVEX_VEC_FROM_K:   return "EVEX_VEC_FROM_K";
+        case InstrDesc::FasmKind::EVEX_COMPRESS_RR:  return "EVEX_COMPRESS_RR";
         case InstrDesc::FasmKind::AVX_SCALAR_3OP_RRI: return "AVX_SCALAR_3OP_RRI";
         case InstrDesc::FasmKind::AVX_EXTRACT_RRI:   return "AVX_EXTRACT_RRI";
         case InstrDesc::FasmKind::AVX_INSERT_RRI:    return "AVX_INSERT_RRI";
@@ -606,8 +607,14 @@ InferResult run_inference(const InstrDesc& d) {
         const bool required = d.evex_mnemonic != nullptr;
         if (f.kind == EvexForm::Kind::Reg) infer_evex_reg(mnemonic, required, f.templates,
                                                           f.evexOnly ? &f.routing : nullptr, f.fixed128, r);
-        else                               infer_evex_mem(mnemonic, required, f.memShape, r);
+        else                               infer_evex_mem(mnemonic, required, f.memShape, f.fixed128, r);
     }
+    // A fixed-128 kind (a scalar, a 128-bit-only form) has the one length: its VEX rows refuse a
+    // 256-bit width as the GPR <-> xmm moves' do (VEX.L=1 is #UD for VMOVHPD, ignored by a scalar).
+    if (r.ok && f.kind != EvexForm::Kind::None && f.fixed128)
+        for (SubInfer& sub : r.subs)
+            for (EncRow& row : sub.variants)
+                if (row.vex_info & Vex::kIsVex) row.vex_info = static_cast<uint16_t>(row.vex_info | Vex::kNo256);
     mark_missing_lengths(d, r);   // the lengths FASM refuses (a failure fails `r`)
     return r;
 }

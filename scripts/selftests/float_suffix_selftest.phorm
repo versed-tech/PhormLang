@@ -1,0 +1,56 @@
+// float_suffix_selftest.phorm -- a literal written with an `f` is the float nearest to it wherever it stands, as in C:
+// `double x = 0.1f;` took the `f` for nothing and gave x the double nearest 0.1. A literal without one still takes its
+// value from where it is used.
+import array;
+import string;
+import testkit;
+
+#noinline function same(const double x) -> double { return x; }
+#noinline function kind(const float x) -> const char* { return "float"; }
+#noinline function kind(const double x) -> const char* { return "double"; }
+
+struct Pair { double a; float b; };
+
+const double GLOBAL = 0.1f;
+// a counted buffer's elements take the first one's type: these were stored as a float's and an int's bytes
+const auto TABLE = [0.25, 0.1f, -0.1f, 3, -3];
+const auto SINGLES = [0.1f, 0.25, 3];
+const double<2> SIZED = [0.1f, 0.1];
+
+function main() -> int {
+    int fails = 0;
+    // the float nearest 0.1, made at run time
+    float ten = float(same(10.0)), one = float(same(1.0));
+    const double tenth = one / ten;
+    fails += ok("the two differ", tenth != same(0.1));
+
+    const double x = 0.1f, negative = -0.1f;
+    fails += ok("a double's initializer", x == tenth && negative == -tenth);
+    fails += ok("an argument", same(0.1f) == tenth);
+    fails += ok("a conversion", double(0.1f) == tenth);
+    fails += ok("a global", GLOBAL == tenth);
+    double big = same(1.0);
+    fails += ok("beside a double", big * 0.1f == tenth && 0.1f * big == tenth);
+    fails += ok("in a sum of literals", same(0.1f + 0.0) == tenth);
+    fails += ok("an arm of a choice", (big > 0.0 ? 0.1f : 0.0) == tenth);
+
+    const double[] list = [0.1f, 0.1];
+    fails += ok("in a list", list[0] == tenth && list[1] == same(0.1));
+    fails += ok("in a sized buffer", SIZED[0] == tenth && SIZED[1] == same(0.1));
+    fails += ok("in a counted buffer", TABLE[0] == 0.25 && TABLE[1] == tenth && TABLE[2] == -tenth);
+    fails += ok("... whole numbers too", TABLE[3] == 3.0 && TABLE[4] == -3.0);
+    fails += ok("... and in one of floats", SINGLES[0] == tenth && SINGLES[1] == 0.25 && SINGLES[2] == 3.0);
+    const auto local = [0.25, 0.1f, 3];
+    fails += ok("... and in a local one", local[1] == tenth && local[2] == 3.0);
+    const Pair p = Pair{0.1f, 0.1f};
+    fails += ok("in a struct", p.a == tenth && double(p.b) == tenth);
+
+    fails += ok("a capital, an exponent", same(0.1F) == tenth && same(1.0e-1f) == tenth && same(1e-1f) == tenth);
+    float f = 0.1, g = 0.1f;
+    fails += ok("a float's initializer, with it and without", double(f) == tenth && double(g) == tenth);
+    fails += eq_s("without context it is a float", kind(0.1f), "float");
+    fails += eq_s("... and without the f a double", kind(0.1), "double");
+    fails += eq_i("a hex literal's f is a digit", 0x1f, 31);
+    fails += ok("compared with a float", g == 0.1f && !(g < 0.1f) && !(g > 0.1f));
+    return fails;
+}

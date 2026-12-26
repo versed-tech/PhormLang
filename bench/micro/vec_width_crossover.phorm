@@ -56,7 +56,73 @@ import std;
     return c;
 }
 
+// `rows` (ab.phorm's `--kernels rows`): the robots engine's short rows. Each call adds a row
+// into the row before it, so the row a call stores is the source the next call loads (the mass
+// matrix's backward accumulation, the LDL factor's row updates): a vector load of a row just
+// written by a masked or narrower store does not forward. Rows sit at a stride of n doubles
+// (80 bytes at n 10: a zmm load crosses a line) and, in the `_a` rows, at n rounded up to 8
+// (every row line-aligned), which separates the line splits from the forwarding.
+#noinline function rowadd(double* dst, const double* src, i64 n) -> void {
+    for 0..n : i { dst[i] = dst[i] + src[i]; }
+}
+
+#noinline function rowfma4(double* r0, double* r1, double* r2, double* r3, const double* src,
+                           double f0, double f1, double f2, double f3, i64 n) -> void {
+    for 0..n : i {
+        r0[i] = r0[i] + src[i] * f0;
+        r1[i] = r1[i] + src[i] * f1;
+        r2[i] = r2[i] + src[i] * f2;
+        r3[i] = r3[i] + src[i] * f3;
+    }
+}
+
+// The rows walk down 16 rows and start again: call k stores row k and loads row k + 1, which
+// call k + 1 stored. Values grow without bound and reach infinity, which Zen 5 adds at full
+// speed (only subnormals take a slow path); the sink keeps every call. `only` > 0 runs that one
+// trip (`rows 10`), for a counter run of a single shape.
+function run_rows(i64 only) -> void {
+    const i64[] ns = only > 0 ? [only] : [4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 40, 48, 64];
+    double* y = alloc(size_t(24 * 64) * 8);
+    double sink = 0.0;
+    for 0..len(ns) : k {
+        const i64 n = ns[k];
+        const i64 reps = 4194304 / n;
+        for 0..2 : aligned {
+            const i64 stride = aligned == 1 ? (n + 7) / 8 * 8 : n;
+            const string tag = aligned == 1 ? string("_a") : string("");
+            for 0..(24 * 64) : e { y[e] = 1.0; }
+            i64 t = timer_start();
+            for (i64 r = 0; r < reps; ++r) {
+                const i64 row = 15 - (r & 15);
+                rowadd(&y[row * stride], &y[(row + 1) * stride], n);
+            }
+            sink += y[1];
+            print(`BENCHRESULT rowadd{tag}_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+            for 0..(24 * 64) : e { y[e] = 1.0; }
+            t = timer_start();
+            for (i64 r = 0; r < reps; ++r) {
+                const i64 row = 15 - (r & 15);
+                rowfma4(&y[row * stride], &y[(row + 1) * stride], &y[(row + 2) * stride],
+                        &y[(row + 3) * stride], &y[(row + 4) * stride], 0.5, 0.25, 0.125, 0.0625, n);
+            }
+            sink += y[1];
+            print(`BENCHRESULT rowfma4{tag}_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+        }
+    }
+    print(`sink {sink}`);
+    free(y);
+}
+
 function main(int argc, char** argv) -> int {
+    if (argc > 1 && string(argv[1]) == "rows") {
+        int only = 0;
+        if (argc > 2 && !parse_int(argv[2], &only)) {
+            print(`rows: '{argv[2]}' is not a trip count`);
+            return 1;
+        }
+        run_rows(only);
+        return 0;
+    }
     const bool rotate = argc > 1 && string(argv[1]) == "rotate";
     const int cap = 4096;
     // A call's buffer in `rotate`: the call number's low 4 bits, 256 elements apart.

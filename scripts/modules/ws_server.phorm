@@ -175,10 +175,16 @@ function _ws_emit(WsHandler* handler, WsConn* conn, WsEvent ev) -> void {
 // (mask=0 to ws_build_frame_ex) per RFC 6455 §5.3.
 
 export function ws_send_text(WsConn* conn, string msg) -> void {
-    // Text is a string at the API edge; on the wire it's its UTF-8
-    // bytes — wrap them as a u8[] for the (byte-typed) frame pipeline.
-    u8[] frame = ws_encode_data_frame(conn.pmd_active, 0x1,
-                                      Array<u8>(data(msg), len(msg)));
+    if (conn.pmd_active) {
+        // Deflate takes the bytes as a u8[]: wrap, compress, frame.
+        u8[] frame = ws_encode_data_frame(conn.pmd_active, 0x1,
+                                          Array<u8>(data(msg), len(msg)));
+        _ws_write(conn, begin(frame), len(frame));
+        return;
+    }
+    // Text is a string at the API edge; the frame is built from it straight,
+    // no u8[] wrap on the way.
+    u8[] frame = ws_build_text_frame(msg);
     _ws_write(conn, begin(frame), len(frame));
 }
 
@@ -593,7 +599,7 @@ export actor ws_connection(int clientSock, int slot, WsHandler handler,
         ws_keepalive_on_rx(&ka);
 
         if (conn.tls ==@ null) {
-            append(parser.buf, begin(buf), sr.Bytes);
+            ws_parser_feed(&parser, begin(buf), sr.Bytes);
         } else {
             // wss: io_select read ciphertext. What it completes goes to the parser; a record
             // not all here yet gives nothing, and the loop waits again. Nothing can be waiting
@@ -603,7 +609,7 @@ export actor ws_connection(int clientSock, int slot, WsHandler handler,
             TlsRead plain = tls_feed(conn.tls, begin(buf), sr.Bytes);
             if (plain.tag != TlsRead::bytes) { break; }
             if (len(plain.bytes) == 0) { continue; }
-            append(parser.buf, u8*(data(plain.bytes)), len(plain.bytes));
+            ws_parser_feed(&parser, u8*(data(plain.bytes)), len(plain.bytes));
         }
 
         bool inner = true;
@@ -702,6 +708,28 @@ export actor ws_connection(int clientSock, int slot, WsHandler handler,
                         u8[] out = ws_build_close(1002, "", 0);
                         _ws_write(&conn, begin(out), len(out));
                         finished = true;
+                    } else if (!is_continuation && pr.Frame.fin && !parser.cur_message_compressed) {
+                        // A whole message in one frame: dispatch it straight from the
+                        // frame's payload; no reassembly buffer.
+                        if (len(pr.Frame.payload) > parser.max_message_bytes) {
+                            u8[] out = ws_build_close(1009, "", 0);
+                            _ws_write(&conn, begin(out), len(out));
+                            _ws_emit(&handler, &conn, WsEvent::Error("message too big"));
+                            finished = true;
+                        } else if (pr.Frame.opcode == WS_OP_TEXT && parser.utf8.state != 0) {
+                            u8[] out = ws_build_close(1007, "", 0);
+                            _ws_write(&conn, begin(out), len(out));
+                            _ws_emit(&handler, &conn, WsEvent::Error("truncated utf8"));
+                            finished = true;
+                        } else if (pr.Frame.opcode == WS_OP_TEXT) {
+                            _ws_emit(&handler, &conn,
+                                     WsEvent::Text(string(begin(pr.Frame.payload),
+                                                          len(pr.Frame.payload))));
+                            parser.utf8.state = 0;
+                        } else {
+                            _ws_emit(&handler, &conn, WsEvent::Binary(move(pr.Frame.payload)));
+                        }
+                        parser.cur_message_compressed = false;
                     } else {
                         // First fragment? Capture the message opcode and
                         // start a fresh reassembly buffer. (parser.utf8.state

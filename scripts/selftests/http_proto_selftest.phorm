@@ -231,6 +231,36 @@ function main() -> int {
                     find(out, "Set-Cookie: a=1\r\n") != NPOS && find(out, "Set-Cookie: b=2\r\n") != NPOS);
     }
 
+    // --- a header's name has no case (RFC 9110 section 5.1) ---
+    {
+        const string raw = "HTTP/1.1 200 OK\r\ncontent-type:text/plain\r\ntransfer-encoding: chunked\r\n\r\n"
+                           "4\r\nWiki\r\n0\r\n\r\n";
+        HttpResult<HttpResponse> r = parse_response(raw);
+        fails += ok("a response with lower-case headers parses", r.tag == HttpResult<HttpResponse>::ok);
+        fails += eq_s("its chunked body is decoded", r.ok.body, "Wiki");
+        fails += eq_s("get_header finds a name in another case", get_header(&r.ok, "Content-Type") ?? string(), "text/plain");
+        set_header(&r.ok, "Content-Type", "text/html");
+        fails += eq_z("set_header replaces it rather than adding a second", len(r.ok.headers), 2);
+    }
+    {
+        HttpResponse resp;
+        resp.status = 200;
+        resp.body = "hello";
+        set_header(&resp, "content-length", "5");
+        string out;
+        build_response_into(&resp, &out);
+        fails += ok("a length the handler set in lower case is not sent twice", find(out, "Content-Length") == NPOS);
+    }
+    {
+        const string req = "GET /p?q=content-length:9 HTTP/1.1\r\nX-Content-Length: 7\r\nContent-Length : 8\r\ncontent-LENGTH:  5 \r\nA: b";
+        const string_view block = req;
+        string_view v;
+        fails += ok("header_in_block finds a whole name in any case, not one with a space before its colon", header_in_block(block, "Content-Length", &v));
+        fails += eq_s("and gives its value as sent", to_string(v), "  5 ");
+        fails += ok("the last line needs no line end", header_in_block(block, "a", &v) && trim(v) == "b");
+        fails += ok("an absent name is not found", !header_in_block(block, "Transfer-Encoding", &v));
+    }
+
     // --- the lookups read a const store ---
     // A query map from get_query is read-only to a handler that keeps it const, as a container's
     // readers are: try_get, len, contains and values take a const receiver.

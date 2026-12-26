@@ -15,6 +15,7 @@
 import array;
 import string;
 import result;
+import optional;
 import testkit;
 import regex;
 import re;
@@ -122,6 +123,20 @@ function _walk(string pattern, string flags, string input, bool pcre2_lists) -> 
         print(`  /{pattern}/{flags}: find_at_bytes stepped {stepped}, find_all {_all(&all)}`);
         ++bad;
     }
+    // The same walk for the bounds alone (find_span_at_bytes): find_all's spans, stride 2.
+    string bounds;
+    from = 0;
+    while (from <= len(input) && find_span_at_bytes(data(&input), len(input), from, r, &one, &cache)) {
+        bounds << _all(&one);
+        const size_t ms = one.offsets[0];
+        const size_t me = one.offsets[1];
+        const size_t next = utf8_next_boundary(u8*(data(&input)), len(input), me);
+        from = me > ms ? me : (next > me ? next : me + 1);
+    }
+    if (bounds != _all(&sp)) {
+        print(`  /{pattern}/{flags}: find_span_at_bytes stepped {bounds}, find_all_spans_bytes {_all(&sp)}`);
+        ++bad;
+    }
     // A DFA cache of 8 states clears on nearly every new state, and must change nothing --
     // the reverse DFA's too, whose runs then meet unknown transitions mid-match.
     regex.Re tiny = re_compile(pattern, flags).ok;
@@ -148,6 +163,24 @@ function _walk(string pattern, string flags, string input, bool pcre2_lists) -> 
             efirst = got;
         } else if (got != efirst) {
             print(`  /{pattern}/{flags}: engine {_EN[k]} found {got}, the first engine {efirst}`);
+            ++bad;
+        }
+        if (k == ENGINE_LAST) { break; }
+        emask |= u32(1) << k;
+    }
+    // And through `find_match`, the first match's bounds alone: find_all's first span.
+    const string want = all.count == 0 ? string("none") : `{all.offsets[0]},{all.offsets[1]}`;
+    emask = 0;
+    while (true) {
+        regex_disable_strategies(0, emask);
+        const u32 k = regex_search_engine(&r, false);
+        string got = "none";
+        switch (find_match(&input, r)) {
+            case Optional<regex.Match>::none: {}
+            case Optional<regex.Match>::value(m): got = `{m.start},{m.end}`;
+        }
+        if (got != want) {
+            print(`  /{pattern}/{flags}: engine {_EN[k]} find_match {got}, find_all's first {want}`);
             ++bad;
         }
         if (k == ENGINE_LAST) { break; }
@@ -372,6 +405,33 @@ function _accel_runs_vs_pcre2() -> int {
     return bad;
 }
 
+// A pattern that opens with a run over nearly everything (Nfa.opens_with_any) is tried where
+// the search stands before the text is searched: where that try matches and where it fails, on
+// the first line and on a later one, greedy and lazy, and where a match may be empty.
+function _opening_run_vs_pcre2() -> int {
+    const auto OPENS = ["(?-u).*.*=.*", "(?-u).*?=", "(?-u).+=", "(?-u)[^,\n]*,", "(?-u)(.*)=(.*)", "(?-u)(?s).*=",
+                        ".*=.*", ".+?=.", "[^=]*=", "(?-u).*", "(?-u)[^z]*=[^z]*;"];
+    const auto OTHERS = ["(?-u)[a-z]*=", "(?-u)a.*=", "(?-u)(?:.*=)?x", "\\w*="];
+    const auto TEXTS = ["x=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "", "=", "no equals here", "\n\n=\n",
+                        "first\nsecond=2,\nthird\n\nlast=x", "a,b,,c=1,\n,d", "мир=ω,\nωμέγα\nx=мир", "a=b;z=c;\nq=zz=;"];
+    int bad = 0;
+    for OPENS : pattern {
+        for TEXTS : text { bad += _walk(*pattern, "", *text, true); }
+        if (!re_compile(*pattern, "").ok._nfa.opens_with_any) {
+            print(`  /{*pattern}/ is not seen to open with a run over anything`);
+            ++bad;
+        }
+    }
+    for OTHERS : pattern {
+        for TEXTS : text { bad += _walk(*pattern, "", *text, true); }
+        if (re_compile(*pattern, "").ok._nfa.opens_with_any) {
+            print(`  /{*pattern}/ is taken to open with a run over anything`);
+            ++bad;
+        }
+    }
+    return bad;
+}
+
 // On well-formed text a Unicode \b \B pattern runs on the lazy DFAs with scalar context
 // (LazyDfa.scalar_ctx) and neither quits on any search -- a quit falls back to the Pike
 // VM, which gives the same answer, so only this can tell a scalar context gone wrong (a
@@ -449,6 +509,47 @@ function _ac_vs_engines(string pattern, string input) -> int {
     return bad;
 }
 
+// A literal at each distance where its scan changes shape (a step of 32 or 64 bytes, the loop's
+// NEAR_BYTES), with 0..40 bytes of text after it, and near misses in front: found where it stands,
+// and not at all once its last byte is cut off. Returns the number of wrong answers.
+function _literal_distances() -> int {
+    string[] words = ["PATCH", "WXYZ", "FIREFOX", "MOZILLA/", "WINDOWS N", "GECKO/201001", "APPLEWEBKIT/537."];
+    const string[] tails = ["", "x", "0123456789012345678901234567890", "0123456789012345678901234567890123456789"];
+    size_t[] distances;
+    for 0..200 : d { push(&distances, d); }
+    for 2000..2100 : d { push(&distances, d); }
+    int bad = 0;
+    for words : w {
+        regex.Re r = re_compile(*w, "").ok;
+        const size_t m = len(*w);
+        string miss = *w;             // the first and last bytes, not the middle
+        miss[m / 2] = '#';
+        for distances : const d {
+            string text;
+            while (len(text) + m <= *d) { text << (len(text) % 3 == 0 ? miss : string("abcd")); }
+            while (len(text) < *d) { text << 'q'; }
+            text << *w;
+            for tails : const tail {
+                string s = text + *tail;
+                regex.CaptureSet at;
+                regex.ReCache cache;
+                const bool hit = find_span_at_bytes(data(s), len(s), 0, r, &at, &cache);
+                if (!hit || at.offsets[0] != *d || at.offsets[1] != *d + m) {
+                    print(`  {*w} at {*d}, {len(s)} bytes: not found there`);
+                    ++bad;
+                }
+            }
+            regex.CaptureSet cut;
+            regex.ReCache cut_cache;
+            if (find_span_at_bytes(data(text), len(text) - 1, 0, r, &cut, &cut_cache)) {
+                print(`  {*w} at {*d}, its last byte past the end: found`);
+                ++bad;
+            }
+        }
+    }
+    return bad;
+}
+
 function main() -> int {
     int fails = 0;
     // Leftmost-first: the earlier arm wins at a start (a|ab), a later arm an earlier one
@@ -482,6 +583,7 @@ function main() -> int {
     fails += eq_i("the case-folded required literal agrees with PCRE2", _folded_required_vs_pcre2(), 0);
     fails += eq_i("the reverse DFA's blocks agree with PCRE2", _reverse_blocks_vs_pcre2(), 0);
     fails += eq_i("accelerated runs agree with PCRE2", _accel_runs_vs_pcre2(), 0);
+    fails += eq_i("a pattern opening with a run over anything agrees with PCRE2", _opening_run_vs_pcre2(), 0);
     // The shortest match, in bytes (Nfa.min_len: an input shorter is rejected up front).
     string[] mlp = ["abc", "a|bcd", "x{3,}y", "(?:ab)?c", "\\b\\w{2}\\b", "a*", "(?:мир|x)y"];
     int[] mlw = [3, 1, 4, 1, 2, 0, 2];
@@ -528,6 +630,15 @@ function main() -> int {
     bad += _walk("(\\w+|x)y", "", lf, true);
     bad += _walk("ab|a[a-z]+|[a-z]+-[a-z]+", "", lf, true);
     bad += _walk("(?:fo|foo)(?:bar|obar)", "", lf, true);
+    bad += _literal_distances();
+    // A leading literal: find_at_bytes tries its occurrences one by one, and past the eighth that
+    // fails leaves the rest to the one-pass search.
+    string lead = "ab1 ab1 ab1 ab1 ab1 ab1 ab7 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab8 ab\nab9";
+    bad += _walk("ab[2-9]", "", lead, true);
+    bad += _walk("ab\\d$", "m", lead, true);
+    bad += _walk("ab\\b", "", lead, true);
+    bad += _walk("ab1(?: ab1)*", "", lead, true);
+    bad += _walk("ab[2-9]", "", "ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1 ab1", true);
     // A match strictly inside another ends first ("bc" in "abcd"): the earliest end is not
     // the leftmost match's (Glushkov's spans; _pnfa_hides_leftmost).
     bad += _walk("abcd|bc|b", "", "abcx abcd bc", true);
@@ -585,7 +696,18 @@ function main() -> int {
     bad += _walk("(?-u)^(a+?)$", "", "aaa", true);          // ends early: the DFAs decide
     bad += _walk("(?-u)^(a+?)(a*)", "", "aaab", true);      // no end anchor: exact
     bad += _walk("(?-u)^([a-z]+)$", "", "12ab", true);      // no match at 0
+    // Lazy quantifiers without groups: the match ends at the first end its start allows, not
+    // the last (find_match's Glushkov path took the last).
+    string lz = "aaa baaa aabab <a><b> abcab xaybyc";
+    string[] lazies =["a+?", "a{1,3}?", "a{2,}?", "ba+?", "a+?b", "[ab]+?", "\\w+?", "<.+?>", "a.*?b", "[a-c]+?c",
+                             "[a-c]{2}?", "ab??", "ab?", "[a-z]+?[a-c]", "a[a-z]*?[bc]+", "a[a-z]*[bc]+?"];
+    for lazies : p { bad += _walk(*p, "", lz, true); }
+    // A match that starts first and ends last, beside one inside it that ends first.
+    bad += _walk("(?:a[a-z]{3})?b", "", "axbyb axbyc b", true);
+    bad += _walk("(?:[a-c][a-z]*;)?[xy]", "", "axby; axby;x y", true);
     // Empty matches (PCRE2's wrapper cannot list them; the strategies still must agree).
+    bad += _walk("a??", "", lz, false);
+    bad += _walk("a*?", "", lz, false);
     bad += _walk("x*", "", hay, false);
     bad += _walk("\\B", "", hay, false);
     fails += eq_i("strategies that disagree with each other or with PCRE2", bad, 0);

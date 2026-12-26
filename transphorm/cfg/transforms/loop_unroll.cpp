@@ -3204,10 +3204,12 @@ static void orphanRegionLoop(const RegionUnroll& r) {
 
 // Partial (or, with `complete`, full) unroll by CFG duplication: U clones of the body
 // region chained ahead of the untouched original loop, which stays as the rolled remainder.
-// For a body with one early exit or one that branches and rejoins.
+// For a body with one early exit or one that branches and rejoins. A partial one's new loop
+// (the copies, entered at copy 0) in `*mainHeader`, null for a complete one.
 static bool unrollOneRegionClone(CFG& cfg, const UnrollInfo& info, int U, bool complete,
                                  VRegMinter& minter, std::vector<PhiFixup>& fixups,
-                                 const MentionIndex& mentions) {
+                                 const MentionIndex& mentions, BasicBlock** mainHeader) {
+    *mainHeader = nullptr;
     static const bool recTrace = kUnrollRecognize.asBool();
     const char* fnName = cfg.function ? cfg.function->name.c_str() : "?";
     RegionUnroll r{};
@@ -3226,6 +3228,7 @@ static bool unrollOneRegionClone(CFG& cfg, const UnrollInfo& info, int U, bool c
     regionCountedExitPhis(cfg, r, c, ivWidth, minter, fixups);
     if (r.hasEe) mergeRegionEarlyExit(cfg, r, c, ivWidth, minter, fixups);
     if (complete) orphanRegionLoop(r);
+    else *mainHeader = c.entry[0];
     return true;
 }
 
@@ -4563,7 +4566,9 @@ static bool applyFullUnrollWithGate(CFG& cfg, const UnrollInfo& info,
     const UnrollEditMark mark = markUnrollEdit(cfg, info, fixups);
     bool done = false;
     if (info.tripIsUpperBound) {
-        done = unrollOneRegionClone(cfg, info, static_cast<int>(trip), true, minter, fixups, mentions);
+        BasicBlock* noLoopLeft = nullptr;   // complete: the loop is gone
+        done = unrollOneRegionClone(cfg, info, static_cast<int>(trip), true, minter, fixups, mentions,
+                                    &noLoopLeft);
     } else if (info.multiBlockBody) {
         CFG_PASS_TIME("Unroll::Full.MultiBlock");
         done = fullUnrollMultiBlock(cfg, info, trip, minter, fixups, mentions);
@@ -5232,6 +5237,13 @@ struct UnrollRun {
     // (countedExitInclusive): header and factor, done after this sweep has settled,
     // because each copy settles the CFG and re-runs loop analysis itself.
     std::vector<std::pair<BasicBlock*, int>> keepExits;
+    // The headers of the loops this run unrolled partially (the copies' loop, which a runtime
+    // bound made), never offered to the nested full-unroll rounds: a loop given a partial unroll
+    // because a full one was over budget would be fully unrolled there after all, with a
+    // constant bound, and the full unroll does not take a loop entered through the partial
+    // unroll's guard and left through its latch into the remainder (json_derive_selftest -O2:
+    // the latch kept no exit, an invalid free in __phorm_init).
+    std::unordered_set<const BasicBlock*> partialLoops;
 
     UnrollRun(CFG& cfg_, AnalysisManager& am_, int forcedU_, int kGpr_, int kXmm_,
               const std::unordered_set<const BasicBlock*>* onlyHeaders_,
@@ -5534,14 +5546,16 @@ void UnrollRun::partialSweep(const std::vector<int>& factorOf, VRegMinter& minte
                              "if-convertible arms (left to if-conversion)\n",
                              fnName, blockId(info.header).c_str());
             bool cloned = false;
+            BasicBlock* mainHeader = nullptr;
             if (enabled) {
                 const UnrollEditMark mark = markUnrollEdit(cfg, info, fixups);
-                cloned = unrollOneRegionClone(cfg, info, U, false, minter, fixups, mentions);
+                cloned = unrollOneRegionClone(cfg, info, U, false, minter, fixups, mentions, &mainHeader);
                 noteUnrollEdit(cfg, mark, fixups, mentions, cfgOf);
             }
             if (cloned) {
                 ++done;
                 info.header->irBlock->unrollRemainder = true;   // the original stays as the rolled loop
+                partialLoops.insert(mainHeader);
                 // Same staleness as the partial path below, and more of it: this
                 // one DUPLICATES CFG blocks, so it grows the instruction stream and
                 // changes the block set. Liveness is dropped here for the next
@@ -5562,6 +5576,7 @@ void UnrollRun::partialSweep(const std::vector<int>& factorOf, VRegMinter& minte
                                    return u; }();
         if (unrolled) {
             ++done;
+            partialLoops.insert(info.header->irBlock);   // the same header, now stepping by U
             // DROP LIVENESS. unrollOne splices copies into the header's OWN
             // instruction vector, so the blocks it touched are now longer than when
             // any cached liveness was built. The next loop in this same sweep runs
@@ -5727,6 +5742,12 @@ void UnrollRun::nestedRounds(VRegMinter& minter) {
                 // every loop of the function (the post-SLP slot ran them over the whole function).
                 const BasicBlock* hdr = Lp->header ? Lp->header->irBlock : nullptr;
                 if (onlyHeaders && !onlyHeaders->count(hdr) && !madeInnermost.count(hdr)) continue;
+                if (hdr && (partialLoops.count(hdr) || hdr->unrollRemainder)) {
+                    if (cfgDebugActive())
+                        CFG_DEBUG_PRINT("FullUnroll", "%s: round %d skips loop@%s: unrolled partially this run\n",
+                            fnName, round, hdr->label.c_str());
+                    continue;
+                }
                 UnrollInfo info;
                 if (!recognizeUnrollableLoop(cfg, Lp.get(), info, roundConstDefs, roundMentions)) continue;
                 if (cfgDebugActive())
@@ -6026,46 +6047,40 @@ size_t mergeStraightLineBlocks(CFG& cfg) {
 // Constraints (all conservative) :
 //   - step == +1, latch test is < (X86_JL / X86_JB)
 //   - IV initial value is the literal 0
-//   - IV (phi result + stepped value) is dead in the body (only the latch
-//     CMP and the advance ADD read them)
+//   - IV (phi result + stepped value) is read by nothing but the latch CMP and the
+//     advance ADD, in the loop or after it
 //   - advance has exactly ONE successor = latch, and the path from the ADD
 //     to the Jcc has no flag-clobbering instruction between them.
 
-// Walk every instruction in every loop block ; return false if any
-// instruction reads `ivPhi` or `ivStep` except :
+// Does anything read `ivPhi` or `ivStep`, in the loop or after it, except :
 //   - the IV phi itself (its phi-edge reads aren't real uses for our purpose)
 //   - the advance ADD that consumes `ivPhi` and defines `ivStep`
-//   - the latch CMP that consumes `ivStep`
-static bool ivDeadInBody(const UnrollInfo& info) {
-    const VReg ivPhi  = info.ivPhiResult;
-    const VReg ivStep = info.ivStepped;
+//   - the latch CMP (at latchCmpIdx) that consumes `ivStep`
+//   - an exit phi the recognizer proved dead
+// After the loop counts: a counted-down IV holds the turns LEFT. The recognizer lets an
+// early exit carry the IV out (`while (n < limit && f()) ++n; return n;`), as the unroller
+// gives each copy its own value there.
+static bool ivReadElsewhere(const UnrollInfo& info, int latchCmpIdx, const MentionIndex& mentions) {
+    const VReg iv[] = {info.ivPhiResult, info.ivStepped};
+    const auto& deadPhis = info.deadExitPhiVRegs;
     VRegList uses;
-    for (CFGBlock* B : info.loop->blocks) {
-        if (!B->irBlock) continue;
-        auto& ins = B->irBlock->instructions;
+    for (CFGBlock* B : mentions.blocksNaming(iv)) {
+        if (!B->reachable || !B->irBlock) continue;
+        const auto& ins = B->irBlock->instructions;
         for (size_t i = 0; i < ins.size(); ++i) {
-            // Skip the IV phi itself.
-            if (B == info.header && static_cast<int>(i) == info.ivPhiIdx) continue;
-            // Skip the advance ADD (its read of ivPhi is the step).
-            if (B == info.advance && static_cast<int>(i) == info.advanceIdx) continue;
-            // Skip the latch CMP that drives the exit test ; the latch may have
-            // other instructions (e.g. PHIs at the top in a non-canonical shape,
-            // though our recognizer rejects multi-block bodies that would land
-            // phis here). For safety we scan and accept ONLY the canonical CMP+Jcc
-            // pair as the IV consumer.
-            if (B == info.latch) {
-                Op op = ins[i].op;
-                if (op == Op::CMP_RR || op == Op::CMP_RI) continue;
-                if (isCondJumpOp(op)) continue;  // Jcc reads flags, not registers
-            }
+            const int at = static_cast<int>(i);
+            if (B == info.header && at == info.ivPhiIdx) continue;
+            if (B == info.advance && at == info.advanceIdx) continue;
+            if (B == info.latch && at == latchCmpIdx) continue;
+            if (ins[i].op == OpRegistry::PHI &&
+                std::find(deadPhis.begin(), deadPhis.end(), ins[i].rd) != deadPhis.end()) continue;
             uses.clear();
-            InstrAccess::getUses(ins[i], uses);
-            for (VReg u : uses) {
-                if (u == ivPhi || u == ivStep) return false;
-            }
+            InstrAccess::getAllUses(ins[i], uses);
+            for (VReg u : uses)
+                if (u == iv[0] || u == iv[1]) return true;
         }
     }
-    return true;
+    return false;
 }
 
 // True iff every instruction in `advance` after the step ADD, plus every
@@ -6088,7 +6103,7 @@ static bool flagsPreservedFromAdvanceToLatchCmp(const UnrollInfo& info,
     return true;
 }
 
-static bool reverseLoop(CFG& cfg, const UnrollInfo& info) {
+static bool reverseLoop(CFG& cfg, const UnrollInfo& info, const MentionIndex& mentions) {
     // Per-rejection diagnostics under PHORM_LOOP_REVERSE_TRACE -- mirrors
     // the unroller's PHORM_UNROLL_RECOGNIZE pattern. Each bail string names
     // the precondition that failed, so investigating "why didn't my loop
@@ -6141,8 +6156,7 @@ static bool reverseLoop(CFG& cfg, const UnrollInfo& info) {
         return bail("advance-not-canonical");
     }
 
-    // IV must be otherwise dead in the body.
-    if (!ivDeadInBody(info)) return bail("iv-used-in-body");
+    if (ivReadElsewhere(info, cmpIdx, mentions)) return bail("iv-read-in-body-or-after-the-loop");
 
     // Flag-preservation from advance ADD to latch JCC.
     if (!flagsPreservedFromAdvanceToLatchCmp(info, cmpIdx, *cfg.function)) return bail("flags-clobbered-advance-to-latch");
@@ -6204,7 +6218,7 @@ size_t reverseLoops(CFG& cfg) {
     for (auto& Lp : cfg.loops) {
         UnrollInfo info;
         if (!recognizeUnrollableLoop(cfg, Lp.get(), info, constDefs, mentions)) continue;
-        if (reverseLoop(cfg, info)) {
+        if (reverseLoop(cfg, info, mentions)) {
             for (CFGBlock* b : {info.latch, info.advance, info.preheader, info.header})
                 if (b) mentions.noteBlock(b);
             ++reversed;

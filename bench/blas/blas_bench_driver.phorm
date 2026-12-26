@@ -12,6 +12,7 @@
 //     phorm -O2 bench/blas/blas_bench_driver.phorm --rounds 8 [--affinity 4]
 import process;
 import pipeline;
+import stats;      // trimmed_mean, cov_pct
 import string;
 import array;
 import umap;
@@ -239,12 +240,12 @@ function _render(umap<string, double[]>* data, oset<string>* tags) -> void {
 
 function main(int argc, char** argv) -> int {
     ArgSpec[] specs;
-    push(specs, with_default(int_opt("rounds", char(0), "interleaved measured rounds"), "8"));
-    push(specs, with_default(str_opt("affinity", char(0), "CPU affinity mask, hex"), "4"));
-    push(specs, str_opt("root", char(0), "absolute worktree root (default: derived from argv[0])"));
-    push(specs, str_opt("db", char(0), "SQLite results database to append this run to (default <root>/bench/results.db)"));
-    push(specs, flag("no-db", char(0), "do not record this run"));
-    push(specs, str_opt("only", char(0), "one section of the bench: level1, level2, level3, batch, band or lu (default: all)"));
+    push(specs, with_default(int_opt("rounds", '\0', "interleaved measured rounds"), "8"));
+    push(specs, with_default(str_opt("affinity", '\0', "CPU affinity mask, hex"), "4"));
+    push(specs, str_opt("root", '\0', "absolute worktree root (default: derived from argv[0])"));
+    push(specs, str_opt("db", '\0', "SQLite results database to append this run to (default <root>/bench/results.db)"));
+    push(specs, flag("no-db", '\0', "do not record this run"));
+    push(specs, str_opt("only", '\0', "one section of the bench: level1, level2, level3, batch, band or lu (default: all)"));
     string_view[] cli = args_view(argc, argv);
     ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
     if (parsed.tag == ArgsResult<ArgResult>::error) {

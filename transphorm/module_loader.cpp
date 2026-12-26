@@ -19,6 +19,7 @@
 #include <transphorm/ir_access.h>        // InstrAccess::firstVirtualReg (served-body post-regalloc guard)
 #include <transphorm/ir_core.h>          // actorChargeTrace: what a published body charges
 #include <transphorm/lexer.h>                // Lexer/Token for source-based import scanning
+#include <transphorm/line_align.h>           // roundUpToLine
 #include <transphorm/macro_debug.h>
 #include <transphorm/module_debug.h>
 #include <transphorm/module_facts.h>         // ModuleFacts (the store's per-module facts)
@@ -278,6 +279,9 @@ static std::atomic<uint64_t> g_specConsumeDistinct{0};// distinct specs consumed
 void ModuleLoader::noteSpecConsumed(const SpecEntry* e) {
     useTallyMarkUsed(UseTally::STORE_IR, e);   // every spec-store consumption passes here
     if (!compile_timing::enabled()) return;
+    // A cached module's spec is a reference into its image: nothing was serialized for it, so it
+    // is in none of the probe's counts.
+    if (e && e->payload.image) return;
     g_specConsumeTotal.fetch_add(1, std::memory_order_relaxed);
     if (e && !e->consumedOnce.exchange(true, std::memory_order_relaxed))
         g_specConsumeDistinct.fetch_add(1, std::memory_order_relaxed);
@@ -2737,6 +2741,8 @@ void ModuleLoader::applyInterfaceRegistrations(ModuleInterface& iface,
             sigil.prefix, sigil.open, sigil.close, sigil.handlerName,
             sigil.sourceModule, sigil.declSequenceIndex);
     }
+
+    for (const RegistryHook& hook : iface.registryHooks) callables.registerHook(hook);
     g_lmOpsNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - _opsT0).count();   // TEMP
 
     // Register imported #typesuffix patterns at
@@ -2753,32 +2759,16 @@ void ModuleLoader::applyInterfaceRegistrations(ModuleInterface& iface,
 
     for (const auto& alias : iface.genericTypeAliases) {
         if (alias.typeParams.empty()) {
-            // 0-param alias `using X = Target[<args>];`. Reconstruct the
-            // (possibly specialized) target from the base name + concrete
-            // args and register a DIRECT alias so it resolves bare at the
-            // use site (no `<>`). Resolving only the bare template name would
-            // ignore targetArgs (e.g. `using Thread = Result<string,i64>`).
-            //
-            // THE TARGET ITSELF FIRST, rebuilt by structure from the module's type table: a
-            // target with no registered name -- a function pointer such as
-            // `function_ptr() -> string` -- cannot be found by name.
-            TypeInfo::ConstPointer target = alias.concreteTarget;
-            if (!target && alias.targetArgs.empty()) {
-                target = callables.types().get(alias.targetName, alias.targetModule);
-            } else if (!target) {
-                std::vector<TypeInfo::ConstPointer> args;
-                args.reserve(alias.targetArgs.size());
-                for (const auto& a : alias.targetArgs) args.push_back(a.concrete);
-                target = callables.types().specializeGenericType(
-                    alias.targetName, alias.targetModule, args);
-            }
-            if (!target) {
+            // 0-param alias `using X = Type;`: registered as a DIRECT alias so it resolves bare
+            // at the use site (no `<>`). The target was rebuilt by structure from the module's
+            // type table, which a target with no registered name (a function pointer such as
+            // `function_ptr() -> string`) needs.
+            if (!alias.target) {
                 throw std::runtime_error(std::string("module '") + qualifier.c_str()
                                          + "': type alias '" + alias.name.c_str()
-                                         + "' names '" + alias.targetName.c_str()
-                                         + "', which could not be rebuilt on import");
+                                         + "' names a type that could not be rebuilt on import");
             }
-            callables.types().registerTypeAlias(alias.name, qualifier, target);
+            callables.types().registerTypeAlias(alias.name, qualifier, alias.target);
         } else {
             callables.types().registerGenericTypeAlias(alias, qualifier);
         }
@@ -2789,6 +2779,7 @@ void ModuleLoader::applyInterfaceRegistrations(ModuleInterface& iface,
     for (const auto& traitName : iface.traits) {
         callables.types().registerTrait(traitName);
     }
+    for (const TraitRequirements& declared : iface.traitRequirements) callables.registerTraitRequirements(declared);
 
     for (const auto& assoc : iface.traitAssocs) {
         uint64_t bit = callables.types().traitBit(assoc.traitName);
@@ -3080,7 +3071,7 @@ void ModuleLoader::appendDepGlobals(ISymbol depQualifier, CompileContext& consum
         // genuinely has none. A consumer's comptime path then reads zeros.
         fprintf(stderr, "[gdep] '%s' 0-based block: %zu vars, size=%zu srcInitial=%zu copied=%zu -> base=%zu\n",
                 depQualifier.c_str(), seg.variables.size(), seg.totalSize,
-                gd->initialData.size(), copied, (consumer.importedTotalSize + 7) & ~size_t(7));
+                gd->initialData.size(), copied, roundUpToLine(consumer.importedTotalSize));
 
     consumer.addImportedGlobals(depQualifier, std::move(seg));
 }

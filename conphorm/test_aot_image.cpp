@@ -338,6 +338,31 @@ TEST_CASE("AOT image: a windowed executable", "[aot][exec]") {
 #endif
 }
 
+#ifdef _WIN32
+TEST_CASE("AOT image: a program's code page is UTF-8", "[aot][exec]") {
+    // The manifest resource addUtf8Manifest puts in the object: the loader reads it, so argv and the
+    // `...A` functions carry a Phorm string's bytes unchanged.
+    const std::filesystem::path exe = exePath("aot_utf8");
+    {
+        Runtime rt;
+        rt.aotOutput = exe;
+        rt.run(Strng(R"PH(
+            import string;
+            #from "kernel32" { extern function GetACP() -> u32; }
+            function main(int argc, char** argv) -> int {
+                print(`{GetACP()} {argv[1]}`);
+                return 0;
+            }
+        )PH"), g_testOptLevel);
+    }
+    const std::string text = "caf\xC3\xA9 \xD0\xBC\xD0\xB8\xD1\x80";
+    std::string captured;
+    const int rc = runProcess({exe.string(), text}, &captured, /*alsoStderr=*/false);
+    CHECK(rc == 0);
+    CHECK(captured == "65001 " + text + "\r\n");
+}
+#endif
+
 TEST_CASE("AOT static library: a module archived on its own, linked into an image", "[aot][exec]") {
     // A static library, Windows half: the module's code comes from its archive --
     // its init runs on its own global block, an id it takes is the image's (`phorm_fid$`), its
@@ -1523,11 +1548,22 @@ TEST_CASE("AOT image: an executable without fibers keeps its crash report and li
         CHECK(linked.count(object) == 0);
     }
     CHECK(linked.count("crash_report") == 1);
+#ifdef _WIN32
+    // DbgHelp is loaded by the report, not by every start of the image.
+    for (const std::string& library : librariesNeeded(exe)) {
+        INFO("the image imports " << library);
+        CHECK(_stricmp(library.c_str(), "dbghelp.dll") != 0);
+    }
+#endif
     std::string captured;
     const int rc = runProcess({exe.string()}, &captured, /*alsoStderr=*/true);
     INFO("output was [" << captured << "]");
     CHECK(rc != 0);
     CHECK(captured.find("[CRASH]") != std::string::npos);
+#ifdef _WIN32
+    // A name only DbgHelp gives: the report found it.
+    CHECK(captured.find("KiUserExceptionDispatcher+") != std::string::npos);
+#endif
 }
 
 TEST_CASE("AOT shared library: its C header compiles, and a C program calls it", "[aot][exec]") {

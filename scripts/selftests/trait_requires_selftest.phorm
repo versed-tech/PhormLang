@@ -1,0 +1,138 @@
+// Self-test: `#trait<T> "NAME" requires ...`, a trait a type has when the functions listed exist
+// for it -- the library's (HASHABLE, EQUATABLE, ORDERED, PRINTABLE) and this file's own.
+import array;
+import btree;
+import hash;
+import macro;
+import on_register_joins_mod;
+import on_register_labels_mod;
+import on_register_mod;
+import string;
+import testkit;
+
+// --- The library's traits ---
+
+struct Plain { int x; };
+
+struct Equal { int x; };
+operator ==(const Equal a, const Equal b) -> bool { return a.x == b.x; }
+
+struct Key { int x; };
+function hash(const Key k) -> size_t { return hash(k.x); }
+operator ==(const Key a, const Key b) -> bool { return a.x == b.x; }
+operator <(const Key a, const Key b) -> bool { return a.x < b.x; }
+function to_string(const Key k) -> string { return `key {k.x}`; }
+
+// Each of the three hash results is a declaration of HASHABLE.
+struct KeyU64 { int x; };
+operator ==(const KeyU64 a, const KeyU64 b) -> bool { return a.x == b.x; }
+function hash(const KeyU64 k) -> u64 { return hash(k.x); }
+
+struct KeyI64 { int x; };
+function hash(const KeyI64 k) -> i64 { return k.x; }
+operator ==(const KeyI64 a, const KeyI64 b) -> bool { return a.x == b.x; }
+
+// Not a 64-bit hash.
+struct KeyInt { int x; };
+function hash(const KeyInt k) -> int { return k.x; }
+operator ==(const KeyInt a, const KeyInt b) -> bool { return a.x == b.x; }
+
+// --- This file's own ---
+
+#trait<T> "RQ_NAMED" requires rq_name(T) -> int;
+
+struct Before { int x; };
+function rq_name(const Before b) -> int { return b.x; }
+struct After { int x; };   // its rq_name is at the end of the file
+
+// The name alone is not enough: the result and the count are part of it.
+function rq_name(const Plain p) -> bool { return true; }
+function rq_name(const Plain p, int n) -> int { return n; }
+
+// A generic type, through its template's function, whatever its arguments.
+struct<T> Box { T value; };
+function<T> rq_name(const Box<T> b) -> int { return 1; }
+
+// Generic over the type itself: every type has it, called for that type or not.
+#trait<T> "RQ_SHOWN" requires rq_show(T) -> int;
+function<T> rq_show(const T x) -> int { return 2; }
+
+// One of a template's specializations alone.
+struct<T> Crate { T value; };
+function rq_name(const Crate<int> c) -> int { return c.value; }
+
+// A pattern around the type asks about what is inside it.
+#trait<T> "RQ_LISTED" requires rq_list(T[]) -> int;
+struct Item { int x; };
+function rq_list(const Item[] items) -> int { return 0; }
+
+// `Apart`'s two functions are in two modules, neither of which has this trait.
+#trait<T> "RQ_APART" requires operator +(T, T) -> T, orm_label(T) -> int;
+
+function<T> describe(const T x) -> int {
+    #if (hasTrait<T>("RQ_NAMED"))
+        return 1;
+    #else
+        return 0;
+    #endif
+}
+
+// Asked from a compile-time function.
+function count_printable(Syntax decl) -> Syntax {
+    int n = 0;
+    for 0..field_count(decl) : i {
+        if (has_trait(field_type(decl, i), "PRINTABLE")) { ++n; }
+    }
+    return quote { $decl; function printable_fields() -> int { return $n; } };
+}
+@count_printable
+struct Mixed { Key key; Plain plain; int count; };
+
+function main() -> int {
+    expect_checks(27);
+    int fails = 0;
+
+    fails += ok("nothing", !hasTrait<Plain>("EQUATABLE") && !hasTrait<Plain>("HASHABLE") &&
+                !hasTrait<Plain>("ORDERED") && !hasTrait<Plain>("PRINTABLE"));
+    fails += ok("one of two is not enough", hasTrait<Equal>("EQUATABLE") && !hasTrait<Equal>("HASHABLE"));
+    fails += ok("HASHABLE", hasTrait<Key>("HASHABLE"));
+    fails += ok("ORDERED", hasTrait<Key>("ORDERED"));
+    fails += ok("PRINTABLE", hasTrait<Key>("PRINTABLE"));
+    fails += ok("const is no part of it", hasTrait<const Key>("HASHABLE"));
+    fails += ok("a u64 hash", hasTrait<KeyU64>("HASHABLE"));
+    fails += ok("an i64 hash", hasTrait<KeyI64>("HASHABLE"));
+    fails += ok("an int hash", !hasTrait<KeyInt>("HASHABLE"));
+
+    fails += ok("int", hasTrait<int>("HASHABLE") && hasTrait<int>("ORDERED") && hasTrait<int>("PRINTABLE"));
+    fails += ok("the narrow integers print", hasTrait<u8>("PRINTABLE") && hasTrait<i8>("PRINTABLE") &&
+                hasTrait<u16>("PRINTABLE") && hasTrait<i16>("PRINTABLE"));
+    fails += ok("bool prints", hasTrait<bool>("PRINTABLE"));
+    fails += ok("string", hasTrait<string>("HASHABLE") && hasTrait<string>("ORDERED") &&
+                hasTrait<string>("PRINTABLE"));
+    fails += ok("double is no key", hasTrait<double>("ORDERED") && !hasTrait<double>("HASHABLE"));
+    fails += ok("a generic container", hasTrait<int[]>("EQUATABLE") && !hasTrait<int[]>("HASHABLE"));
+
+    const u8 byte = 200;
+    const i8 low = -100;
+    fails += eq_s("a u8's text", to_string(byte), "200");
+    fails += eq_s("an i8's text", to_string(low), "-100");
+
+    fails += ok("a trait of this file", hasTrait<Before>("RQ_NAMED"));
+    fails += ok("a function after the question", hasTrait<After>("RQ_NAMED"));
+    fails += ok("another signature is not it", !hasTrait<Plain>("RQ_NAMED"));
+    fails += ok("a template's function", hasTrait<Box<int>>("RQ_NAMED") && hasTrait<Box<Plain>>("RQ_NAMED"));
+    fails += ok("a function over every type", rq_show(7) == 2 && hasTrait<int>("RQ_SHOWN") &&
+                hasTrait<Plain>("RQ_SHOWN"));
+    fails += ok("one specialization's", hasTrait<Crate<int>>("RQ_NAMED") && !hasTrait<Crate<char>>("RQ_NAMED"));
+    fails += ok("a type inside the pattern", hasTrait<Item>("RQ_LISTED") && !hasTrait<Item[]>("RQ_LISTED"));
+    fails += ok("a function from each of two modules", hasTrait<Apart>("RQ_APART"));
+
+    Before before;
+    Plain plain;
+    fails += ok("a generic body's #if", describe(before) == 1 && describe(plain) == 0);
+    fails += eq_i("has_trait", printable_fields(), 2);
+
+    return fails;
+}
+
+function rq_name(const After a) -> int { return a.x; }

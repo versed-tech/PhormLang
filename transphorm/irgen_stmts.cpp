@@ -110,6 +110,7 @@ IRGen::LoopContext* IRGen::targetLoop(ISymbol label) {
 void IRGen::genStmt(const Node& stmt) {
     PROFILE("IRGen::genStmt");
     GenNodeFrame frame(this, stmt);
+    fieldAddrs_.clear();
     // Watermark: whatever is already pending belongs to an ENCLOSING expression
     // and is not this statement's to destroy. Statements NEST inside
     // expressions -- a backtick interpolation is a block expression -- so
@@ -225,6 +226,7 @@ void IRGen::genStmt(const Node& stmt) {
     // (temporaries consumed by variable storage are already removed)
     if (extendsTemps) scopeTemporaries(tempWatermark);
     else dropTemporaries(tempWatermark, stmt);
+    fieldAddrs_.clear();
 
     if (tempBeginBlock) {
         const int64_t id = stmtTempScopes_.back().id;
@@ -392,8 +394,7 @@ IRGen::Home IRGen::genFloatVarDecl(const VarDeclData& varDecl, TypeInfo::ConstPo
     // at the &-site, and a read on a path bypassing that site would read the slot
     // uninitialised (`double a = 7.0; if (go) bump(&a); return a;` with go false).
     if (varsNeedingStack_.count(varDecl.name)) {
-        const Home slot = Home::ofSlot(allocStack(static_cast<int32_t>(type->size),
-                                                  static_cast<int32_t>(type->alignment)),
+        const Home slot = Home::ofSlot(allocSlotFor(type),
                                        type, false);
         if (varDecl.init || !varDecl.noInit) {
             writeValue(VarInfo(slot, Drop::AtScopeEnd, Own::Owned, type), home->reg);
@@ -554,7 +555,8 @@ void IRGen::genStructCtorInit(const VarDeclData& varDecl, const Home& home,
                         initReg = genArgumentAddress(*varDecl.init, initType);
                         consumeTemporary(initReg);
                     } else {
-                        initReg = genConvertSource(*varDecl.init, initType, convertCtor, &argType);
+                        bool fromData = false;
+                        initReg = genConvertSource(*varDecl.init, initType, convertCtor, &argType, &fromData);
                     }
                     userArgs.push_back(initReg);
                     userArgTypes.push_back(argType);
@@ -1036,8 +1038,7 @@ IRGen::Home IRGen::genScalarVarDecl(const VarDeclData& varDecl, TypeInfo::ConstP
                       || needsHandleStackHome
                       || varsNeedingStack_.count(name);
         if (stackHome) {
-            home = Home::ofSlot(allocStack(static_cast<int32_t>(type->size),
-                                           static_cast<int32_t>(type->alignment)),
+            home = Home::ofSlot(allocSlotFor(type),
                                 type, false);
         } else {
             // Register home for a declared variable: its own type's width.
@@ -1776,8 +1777,7 @@ void IRGen::declareLoopIndex(ISymbol name) {
                                  Own::Owned, sizeT));
         return;
     }
-    int32_t slot = allocStack(static_cast<int32_t>(sizeT->size),
-                              static_cast<int32_t>(sizeT->alignment));
+    int32_t slot = allocSlotFor(sizeT);
     declareVar(name, VarInfo(Home::ofSlot(slot, sizeT, false), Drop::AtScopeEnd, Own::Owned,
                              sizeT));
     writeValue(*lookupVar(name), zeroReg);
@@ -2352,8 +2352,7 @@ void IRGen::genCoroutineForEach(const Node& stmt) {
         if (types_.needsCleanup(yieldType)) {
             elemOffset = allocOwnedSlot(yieldType);   // the element variable's home
         } else {
-            elemOffset = allocStack(static_cast<int32_t>(yieldType->size),
-                                    static_cast<int32_t>(yieldType->alignment));
+            elemOffset = allocSlotFor(yieldType);
             emitSlotLayoutMarker(elemOffset, yieldType);
         }
         VReg payloadAddr = allocGprWord();
@@ -3092,15 +3091,15 @@ void IRGen::genPrimitiveCondBranch(const Node& cond, TypeInfo::ConstPointer lhsT
 
     if (types_.isFloatingPoint(comparisonType)) {
         // Floating-point comparison - generate both operands. `f < 1.5`, f a float, in
-        // single precision (floatExactLiteral).
+        // single precision (floatCompareLiteral).
         const TypeInfo::ConstPointer tFloat = types_.builtins().t_float;
         int64_t fbits;
         VReg lhs = NO_REG, rhs = NO_REG;
-        if (isFloatType(dp.left) && floatExactLiteral(*cond.binary.right, fbits)) {
+        if (isFloatType(dp.left) && floatCompareLiteral(*cond.binary.right, lexeme, false, fbits)) {
             comparisonType = tFloat;
             lhs = genExpr(*cond.binary.left, tFloat, NO_REG);
             rhs = emitFpConstBits(tFloat, fbits);
-        } else if (isFloatType(dp.right) && floatExactLiteral(*cond.binary.left, fbits)) {
+        } else if (isFloatType(dp.right) && floatCompareLiteral(*cond.binary.left, lexeme, true, fbits)) {
             comparisonType = tFloat;
             lhs = emitFpConstBits(tFloat, fbits);
             rhs = genExpr(*cond.binary.right, tFloat, NO_REG);
@@ -3479,9 +3478,9 @@ void IRGen::genFrameExit(VReg retValue, bool isXmm) {
     //
     // The eightbyte's class picks the register FILE, and its index within that
     // file is how many eightbytes of the same class preceded it, NOT its own
-    // index: a {SSE,INTEGER} pair is XMM0 + RAX, not XMM1 + RAX. Each load is a
-    // full qword because the psABI defines the whole eightbyte, so a trailing
-    // partial one (a 12-byte Vector3) still occupies its entire register.
+    // index: a {SSE,INTEGER} pair is XMM0 + RAX, not XMM1 + RAX. A trailing
+    // partial one (a 12-byte Vector3) occupies its entire register, with the bytes
+    // past the object undefined; the load reads only the object's (loadEightbyte).
     if (retValue != NO_REG && currentFunc_ &&
         currentFunc_->aggRetSlotVReg != NO_REG &&
         sysv::returnsInRegisterPair(types_, currentFunc_->returnType)) {
@@ -3499,17 +3498,11 @@ void IRGen::genFrameExit(VReg retValue, bool isXmm) {
         // ordinary, as the scalar return below does.
         VReg staged[2];
         for (int i = 0; i < n; ++i) {
-            staged[i] = slots[i].isSse ? allocXmmChunk(8) : allocGprWord();
             // FP LOAD OPCODE for an SSE eightbyte, not load_rm plus a flag --
             // the twin of the store in emitAggregateReturnStoreTo. Register
             // class comes from the opshape, so an integer load carrying an XMM
             // virtual in rd has that virtual allocated as a GPR.
-            if (slots[i].isSse) {
-                emit(Instr::movsd_rm(staged[i], retValue, slots[i].offset));
-            } else {
-                emit(Instr::load_rm(staged[i], retValue, slots[i].offset,
-                                    /*size=*/8, /*isSigned=*/false));
-            }
+            staged[i] = loadEightbyte(currentFunc_->returnType, retValue, slots[i].offset, slots[i].isSse);
         }
         for (int i = 0; i < n; ++i)
             emit(Instr::copy(slots[i].isSse ? physVec(slots[i].reg) : physGpr(slots[i].reg),

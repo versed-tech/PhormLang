@@ -28,8 +28,8 @@ function main() -> int {
     string archive = join(dir, "slmod.lib");
     string exe = join(dir, "slmain.exe");
 #else
-    string archive = join(dir, string("libslmod.a"));
-    string exe = join(dir, string("slmain"));
+    string archive = join(dir, "libslmod.a");
+    string exe = join(dir, "slmain");
 #endif
 
     string[] buildLib = ["--aot-static", lib, "-o", archive];

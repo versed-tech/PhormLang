@@ -7,6 +7,9 @@
 // register's bits 8 and up never set, where `u32 w = c` gave 0xFFFFFFC8.
 import testkit;
 
+// Expected warnings: each explicit conversion below would happen by itself. The explicit
+// spelling is the one that miscompiled, so it is what this test checks.
+
 struct Bytes { char a; char b; i8 s; }
 #noinline function u32_of_sum(Bytes* p) -> u32 { char c = p.a + p.b; return u32(c); }
 #noinline function u16_of_sum(Bytes* p) -> u16 { i8 c = p.s + p.s; return u16(c); }

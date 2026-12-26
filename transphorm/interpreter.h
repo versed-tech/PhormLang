@@ -6,6 +6,7 @@
 
 #include <transphorm/execution_context.h>
 #include <transphorm/execution_stats.h>
+#include <transphorm/global_block.h>
 #include <transphorm/jit_compiler.h>
 
 #include <vector>
@@ -178,13 +179,13 @@ public:
     void stopAfterPanic();
 
     /// Get initialized global memory (after runInit, for module loading)
-    const std::vector<char>& getGlobalMemory() const { return globalMemory; }
+    const GlobalBlock& getGlobalMemory() const { return globalMemory; }
     const std::vector<char>& getRodataMemory() const { return rodataMemory; }
 
     // Mutable accessors. Used by op_registry's handlers (GLOBAL_ADDR /
     // RODATA_ADDR) to compute the address of an element. Production code that
     // shouldn't mutate the buffers still uses the const overloads above.
-    std::vector<char>& getGlobalMemoryMutable() { return globalMemory; }
+    GlobalBlock& getGlobalMemoryMutable() { return globalMemory; }
     std::vector<char>& getRodataMemoryMutable() { return rodataMemory; }
 
     /// Get return value from main function
@@ -276,6 +277,9 @@ public:
     // the persistent interpreter reads past the end of a buffer sized before
     // that global existed -- "GLOBAL_ADDR out of bounds: offset == globalMemory.size()".
     void resyncGlobals();
+    // stampFunctionPointerGlobals over this interpreter's block, from `from` on. An extern
+    // target's library is bound here too, for the interpreter's own indirect calls.
+    void stampFunctionPointersFrom(size_t from);
     // A static initializer written into an own global's slot AFTER this interpreter copied
     // the slot (resyncGlobals copies only growth): a `#run` of plain data, whose slot exists,
     // zeroed, while its own #run runs here. Writes `n` bytes at own offset `offset`.
@@ -337,7 +341,7 @@ private:
 
     // The image's data segments, under the names the interpreter has always used.
     // Global data segment (equivalent to .data/.bss section)
-    std::vector<char>& globalMemory;
+    GlobalBlock& globalMemory;
     int64_t& globalBaseAddress;
     size_t& ownGlobalBase_;   // own block base (= depSize at buffer build)
 
@@ -722,6 +726,8 @@ private:
     // a runtime-resolved type (e.g. expected_type()) can check trait
     // flags. Returns false on negative handle or non-TYPE_REF.
     void intrinsic_type_has_trait(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_type_add_trait(ExecutionContext& ctx, Instruction& instr);
+    void intrinsic_on_register_type(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_module_has_sig(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_module_has_sig_text(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_module_dir_path(ExecutionContext& ctx, Instruction& instr);

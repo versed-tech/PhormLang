@@ -35,6 +35,30 @@
 size_t formFillIdioms(CFG& cfg, AnalysisManager& am);
 
 // ============================================================================
+// The COPY idiom: a counted loop whose only effect is copying elements becomes one
+// MEM_COPY_N (LLVM LoopIdiomRecognize's memcpy, processLoopStoreOfLoopLoad).
+// ============================================================================
+//
+// The shape is the fill's loop (innermost, unit-step IV, dedicated preheader, one exit from
+// the latch, nothing live out, entry proven) whose body is one element copy: a MEM_COPY (a
+// struct element), or a plain load whose value only a same-width store takes (a scalar),
+// with the destination and the source both advancing by the element, the same way, and
+// nothing else touching memory or with an effect.
+//
+// Versioned like the fill, on BYTES against a threshold by element kind. A struct element's
+// loop copies field by field, so its threshold is copyTierMemcpyMin(), the copy tiers' own
+// boundary. A scalar element's loop is widened by the vectorizer and beats the call further
+// up, so its threshold is copy-idiom-scalar-min-bytes (768). Below the threshold the loop
+// stays; a compile-time trip below it keeps the loop outright. Above it the ranges
+// are tested at run time, `dst + n <= src || src + n <= dst`: a block copy of ranges that
+// meet reads bytes the loop would already have overwritten, so those keep the loop too.
+// MEM_COPY_N is a memcpy call after the optimizations (largeCopiesToCalls), so until then
+// no alias proof sees its buffers as passed to a call.
+//
+// Returns the number of loops transformed; mutates CFG structure as the fill does.
+size_t formCopyIdioms(CFG& cfg, AnalysisManager& am);
+
+// ============================================================================
 // The MASK-BUILD idiom
 // ============================================================================
 //

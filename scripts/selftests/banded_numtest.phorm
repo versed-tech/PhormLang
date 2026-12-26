@@ -217,6 +217,7 @@ function gb_cases(Rng* g) -> int {
                 for 0..2 : piv {
                     if (piv == 1 && kl == 0) { continue; }
                     Band b = Band(g, n, kl, ku, piv == 0, piv == 1);
+                    // Expected warning: `+` on two for-each bindings adds the elements.
                     const Layout layout = layouts[(n + kl + ku) % 2];
                     const i64 nrhs = n % 3 + 1;
                     Rhs r = Rhs(g, layout, n, nrhs);

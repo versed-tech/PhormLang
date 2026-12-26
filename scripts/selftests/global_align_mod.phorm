@@ -4,6 +4,8 @@
 // at the raw end of the last one, a dependency ending on a lone `bool` puts every global
 // of the importing program one byte off.
 export i64 g_align_wide = 0;
+// An array worth a vector loop, which starts on a cache line in every program importing it.
+export double<16> g_align_lanes;
 export bool g_align_odd = false;
 
 export function global_align_touch() -> bool { return g_align_odd; }

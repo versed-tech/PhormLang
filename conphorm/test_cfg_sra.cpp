@@ -265,6 +265,58 @@ TEST_CASE("SRA: a by-value struct an inlined callee reads one field of leaves no
     CHECK(countOf(fn, "vmovdqu") == 0);
 }
 
+// A pointer selected among by-value parameters reaches those parameters, not the function's
+// other locals. `m` is one of three parameters' addresses (robots' convexProjectOriginPlane
+// picks the vertex nearest the origin this way); the inlined `dot(n, *m)` copies through it.
+// pointerMayReachSlot answered yes for ANY pointer derived from a slot, so that one copy
+// "may touch" every vec3 temporary, none partitioned, and the function kept them all in a
+// 1.1 KB frame (501 instructions where 195 do; the step 12.1 us against 10.6).
+TEST_CASE("SRA: a pointer selected among by-value parameters leaves the temporaries promoted", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA runs at -O2
+    const std::string src = R"(
+        struct V3 { double x; double y; double z; }
+        function sub(const V3 a, const V3 b) -> V3 { V3 r; r.x = a.x - b.x; r.y = a.y - b.y; r.z = a.z - b.z; return r; }
+        function cross(const V3 a, const V3 b) -> V3 {
+            V3 r;
+            r.x = a.y * b.z - a.z * b.y;
+            r.y = a.z * b.x - a.x * b.z;
+            r.z = a.x * b.y - a.y * b.x;
+            return r;
+        }
+        function dot(const V3 a, const V3 b) -> double { return a.x * b.x + a.y * b.y + a.z * b.z; }
+        #noinline function plane(V3* res, const V3 v1, const V3 v2, const V3 v3) -> i64 {
+            const V3 d21 = sub(v2, v1);
+            const V3 d32 = sub(v3, v2);
+            const double a = dot(v1, v1);
+            const double b = dot(v2, v2);
+            const double c = dot(v3, v3);
+            const V3* m = (a <= b && a <= c) ? &v1 : (b <= c ? &v2 : &v3);
+            const V3 n = cross(d32, d21);
+            const double nm = dot(n, *m);
+            const double nn = dot(n, n);
+            if (nn == 0.0) { return 1; }
+            res.x = n.x * (nm / nn);
+            res.y = n.y * (nm / nn);
+            res.z = n.z * (nm / nn);
+            return 0;
+        }
+        function mk(double x, double y, double z) -> V3 { V3 r; r.x = x; r.y = y; r.z = z; return r; }
+        function main() -> int {
+            V3 r;
+            // n = cross((-4, 2, 1.5), (3, -1, -2.5)) = (-3.5, -5.5, -2); m = v3 (|v3|^2 = 13 is
+            // the least), dot(n, m) = -20.5, dot(n, n) = 46.5
+            if (plane(&r, mk(1.0, 2.0, 3.0), mk(4.0, 1.0, 0.5), mk(0.0, 3.0, 2.0)) != 0) { return 1; }
+            const double k = -20.5 / 46.5;
+            if (r.x != -3.5 * k || r.y != -5.5 * k || r.z != -2.0 * k) { return 2; }
+            return 0;
+        }
+    )";
+    const std::string fn = functionAsm(asmOfZeroExit(src), "plane@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "qword [") == 0);   // no temporary moved through memory a qword at a time
+}
+
 // A buffer whose address reaches a phi still promotes. Summed in order after the loop, the
 // unrolled exit reads the 64 lanes through one address that two predecessors computed, `v149 =
 // phi(lea [s], lea [s])`; counting the phi as "address used as a value" would escape the
@@ -279,6 +331,96 @@ TEST_CASE("SRA: a buffer whose address reaches a phi promotes", "[cfg][sra][exec
     REQUIRE(!fn.empty());
     CHECK(vectorProductsIn(fn, "ps") >= static_cast<size_t>(64 / targetLanes(4)));
     CHECK(countOf(fn, "movss [") == 0);   // no lane stored back
+}
+
+// A pointer walking one local buffer stays inside that buffer, as an index into it does, so the
+// other locals still promote. Its address is a phi of the buffer's own (`q = phi(lea [w], q +
+// 48)`): known to be `w`, with no known offset and no index. Given no extent for want of an
+// index, its stores "may alias" every other local, and the four sums of each block stayed in
+// memory (robots' Cholesky solve kernel at n = 64: 756 ns against 366 with `w[j]`).
+TEST_CASE("SRA: a pointer walking one buffer leaves the other locals promoted", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA runs at -O2
+    const std::string src = R"(
+        #noinline function walked(const double* a, double* x, i64 n) -> double {
+            double<64> w = noinit;
+            double* q = &w[0];
+            for (i64 i = 0; i < n; i += 4) {
+                q[0] = a[i] * 2.0;
+                q[1] = a[i + 1] * 3.0;
+                q =@ q +@ 2;
+                double<4> s;
+                for (i64 k = 0; k < i; k += 4) {
+                    for 0..4 : c { s[c] += a[k + i64(c)] * x[k + i64(c)]; }
+                }
+                x[i] += (s[0] + s[2]) + (s[1] + s[3]);
+            }
+            double t = 0.0;
+            for (i64 i = n - 4; i >= 0; i -= 4) {
+                q =@ q -@ 2;
+                t = t * 0.5 + q[0] + q[1] * x[i];
+            }
+            return t;
+        }
+        function main() -> int {
+            double<16> a;
+            double<16> x;
+            for 0..16 : i { a[i] = double(i + 1); x[i] = 1.0; }
+            // x[4] = 1 + 1 + 2 + 3 + 4 = 11; x[8] = 1 + 1 + 2 + 3 + 4 + 5 * 11 + 6 + 7 + 8 = 87;
+            // x[12] = 87 + 9 * 87 + 10 + 11 + 12 = 903; then t over i = 12, 8, 4, 0
+            const double t = walked(&a[0], &x[0], 16);
+            if (x[4] != 11.0 || x[8] != 87.0 || x[12] != 903.0) { return 1; }
+            const double t12 = 26.0 + 42.0 * 903.0;
+            const double t8 = t12 * 0.5 + 18.0 + 30.0 * 87.0;
+            const double t4 = t8 * 0.5 + 10.0 + 18.0 * 11.0;
+            return t == t4 * 0.5 + 2.0 + 6.0 * 1.0 ? 0 : 2;
+        }
+    )";
+    const std::string fn = functionAsm(asmOfZeroExit(src), "walked@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "movupd [") == 0);   // no sum stored back
+}
+
+// The one-block case of code written for blocks of R rows: each loop over the block runs once.
+// The outer ones hold an inner loop or return early, so the unroller's innermost-first rounds
+// never took them, and the arrays they index stayed in memory.
+TEST_CASE("SRA: arrays indexed by a loop that runs once promote, whatever the loop holds", "[cfg][sra][exec]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // SRA runs at -O2
+    const std::string src = R"(
+        #noinline function solveBlocks(const double* a, double* x, i64 n) -> bool {
+            for (i64 b = 0; b < n; b += 1) {
+                double<1> diag;
+                double<1> sum;
+                for 0..1 : r {
+                    const double d = a[b + i64(r)];
+                    if (d <= 0.0) { return false; }
+                    diag[r] = 1.0 / d;
+                    for (i64 k = 0; k < b; k += 1) { sum[r] += a[k] * x[k]; }
+                }
+                for 0..1 : r { x[b + i64(r)] = (x[b + i64(r)] - sum[r]) * diag[r]; }
+            }
+            return true;
+        }
+        function main() -> int {
+            double<4> a;
+            double<4> x;
+            a[0] = 1.0; a[1] = 2.0; a[2] = 4.0; a[3] = 8.0;
+            for 0..4 : i { x[i] = 8.0; }
+            // 8; (8 - 8) / 2 = 0; (8 - 8) / 4 = 0; (8 - 8) / 8 = 0
+            if (!solveBlocks(&a[0], &x[0], 4)) { return 1; }
+            if (x[0] != 8.0 || x[1] != 0.0 || x[2] != 0.0 || x[3] != 0.0) { return 2; }
+            a[2] = -1.0;
+            x[0] = 3.0; x[1] = 7.0; x[2] = 5.0;
+            // stops at the third block: 3, (7 - 3) / 2 = 2, 5 untouched
+            if (solveBlocks(&a[0], &x[0], 4)) { return 3; }
+            return x[0] == 3.0 && x[1] == 2.0 && x[2] == 5.0 ? 0 : 4;
+        }
+    )";
+    const std::string fn = functionAsm(asmOfZeroExit(src), "solveBlocks@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "[rsp") == countOf(fn, "lea rbp, [rsp"));   // a framed build's own frame setup
+    CHECK(countOf(fn, "[rbp") == 0);
 }
 
 // A buffer the loop vectorizer widened is written as whole vectors and read back one lane at a

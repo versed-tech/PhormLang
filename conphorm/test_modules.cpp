@@ -152,6 +152,10 @@ static std::optional<int64_t> runWithModuleDir(const std::filesystem::path& dir,
     return rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
 }
 
+// Defined with the cold-and-warm tests below.
+static void runColdThenWarm(const std::string& dir, const char* program, int64_t expected,
+                            const std::function<void()>& afterCold);
+
 // The imports a `#graft`-ed comptime probe needs.
 static const char* const kMacroStringImports = "import macro;\nimport string;\n";
 
@@ -1041,6 +1045,41 @@ TEST_CASE("same-named types in two modules get separate specializations", "[modu
     std::filesystem::remove_all(dir);
 }
 
+// Two modules each have a generic function of the same name and parameters, and a program makes the
+// same instance of both. The two instances share a mangled name, so the compiler's queue of
+// instances to build must be asked by name AND module: asked by name alone, it answered with the
+// first module's, already built, and the second one's body was never generated ("unlinked call
+// target 'join@const double@const double'", or a call through a null address). Private and exported
+// templates alike, and with the instance named from a generic struct of the same name as well.
+TEST_CASE("same-named generic functions in two modules each get their body", "[modules][generics]") {
+    const bool exported = GENERATE(false, true);
+    const bool throughStruct = GENERATE(false, true);
+    INFO("exported " << exported << ", through a generic struct " << throughStruct);
+    auto dir = testTempDir() / "phorm_samename_generic_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string mark = exported ? "export " : "";
+    auto write = [&](const char* file, const char* caller, const char* op) {
+        std::ofstream f(dir / file);
+        if (throughStruct)
+            f << mark << "struct<T> Two { T x; T y; };\n"
+              << mark << "#noinline function<T> join(const Two<T>* p) -> T { return p.x " << op << " p.y; }\n"
+              << "export #noinline function<T> " << caller
+              << "(const T a) -> T { Two<T> p; p.x = a; p.y = a; return join(&p); }\n";
+        else
+            f << mark << "#noinline function<T> join(const T a, const T b) -> T { return a " << op << " b; }\n"
+              << "export #noinline function<T> " << caller << "(const T a) -> T { return join(a, a); }\n";
+    };
+    write("sga.phorm", "adds", "+");
+    write("sgb.phorm", "multiplies", "*");
+    runColdThenWarm(dir.string(),
+                    "import sga;\n"
+                    "import sgb;\n"
+                    "function main() -> int { return int(adds(3.0)) * 10 + int(multiplies(3.0)); }\n",
+                    69, [] {});
+    std::filesystem::remove_all(dir);
+}
+
 // Two visible modules defining the same operator signature are ambiguous, and a
 // visible GENERIC operator of the same lexeme must not hide it: specializing the
 // generic before the scored step that reports ties would let `x + y` compile and
@@ -1615,6 +1654,47 @@ TEST_CASE("module_alias_module: scoped alias target across a module boundary",
         "#graft probe();\n");
     REQUIRE(result.has_value());
     REQUIRE(*result == 111);
+
+    std::filesystem::remove_all(dir);
+}
+
+// A generic alias's specializations cross a module boundary with it, and so does a generic
+// signature spelled through one: `count_of(Array<strip<T>>)` holds the deferred application
+// `strip<$0>`, which the importer reads back, deduces through and expands. The first Runtime
+// compiles the module and writes its pmod; the second loads that pmod.
+TEST_CASE("Generic alias specializations and a signature through one cross a module boundary",
+          "[modules][generic][alias]") {
+    auto dir = testTempDir() / "phorm_aliasspec_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream a(dir / "asmod.phorm");
+        a << "import array;\n"
+             "export using<T> pick = u8<1>;\n"
+             "export using<T> pick<T*> = u8<2>;\n"
+             "export using<T> pick<T**> = u8<3>;\n"
+             "export using<T> strip = T;\n"
+             "export using<T> strip<const T> = T;\n"
+             "export function<T> count_of(Array<strip<T>> a) -> size_t { return len(a); }\n"
+             "export function<T> width(T x) -> size_t { return sizeof<pick<T>>(); }\n";
+    }
+    const char* program =
+        "import array;\n"
+        "import asmod;\n"
+        "function main() -> int {\n"
+        "    int[] xs = [1, 2, 3];\n"
+        "    int v = 0;\n"
+        "    strip<const int> s = 4;\n"
+        "    s += 1;\n"
+        "    return int(sizeof<pick<int>>() * 10000 + sizeof<pick<int**>>() * 1000\n"
+        "               + width(&v) * 100 + count_of(xs) * 10) + s;\n"
+        "}\n";
+    for (int pass = 0; pass < 2; ++pass) {
+        INFO("pass " << pass << (pass == 0 ? " (compiles the module)" : " (loads its pmod)"));
+        auto result = runWithModuleDir(dir, "", program);
+        REQUIRE(result.has_value());
+        REQUIRE(*result == 13235);   // 1, 3, 2, 3 and 5
+    }
 
     std::filesystem::remove_all(dir);
 }
@@ -3210,6 +3290,40 @@ TEST_CASE("Module Import - cross-module function with globals", "[modules][e2e]"
     )", g_testOptLevel);
     REQUIRE(result.has_value());
     REQUIRE(*result == 142);  // 42 + 100
+}
+
+// A buffer whose element is laid out after it, on both sides of a stored module: the producer
+// registers `Inner<2>` while Inner waits for NAMES' length, and the consumer may read the
+// buffer's entry before Inner's.
+TEST_CASE("Module Import - a struct holding a buffer of a struct sized by a table", "[modules][e2e][buffer]") {
+    ModuleLoader::clear();
+    std::string tempDir = testTempDir().string();
+
+    TempModule mod(R"(
+        const auto NAMES = [10, 20, 30];
+        struct Inner;
+        export struct Outer { Inner<2> in; i64 after; }
+        export struct Inner { i64 load; i64<len(NAMES)> v; }
+        export function rows(const Inner<2>* p) -> i64 { return (*p)[0].v[2] + (*p)[1].v[2]; }
+        export function last(const Outer* o) -> i64 { return o.after; }
+    )", "test_unsized_elem");
+
+    Runtime rt;
+    searchModuleDir(rt, tempDir);
+    auto result = rt.run(R"(
+        import test_unsized_elem;
+        function main() -> int {
+            Outer o;
+            o.after = 7;
+            o.in[0].v[2] = 100;
+            o.in[1].v[2] = 200;
+            Inner<2> two = o.in;
+            const int sizes = int(sizeof<Outer>()) - 72 + int(sizeof<Inner<2>>()) - 64;
+            return int(last(&o) + rows(&two) + rows(&o.in)) + 1000 * sizes;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 607);
 }
 
 TEST_CASE("Module Import - cross-module buffer global and function", "[modules][e2e][buffer]") {

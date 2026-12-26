@@ -14,20 +14,20 @@ function _rotl(u32 x, int n) -> u32 { return (x << n) | (x >> (32 - n)); }
 function _rotr(u32 x, int n) -> u32 { return (x >> n) | (x << (32 - n)); }
 
 // --- 1. width coverage: overflow + shift across u8/u16/u32/u64/i8..i64 ---
-function u8_overflow_shift() -> int { u8 a = u8(0xFF); u8 t = a + u8(1); return t >> 3; }
-function u8_add_carries() -> int { u8 a = u8(0xFF); u8 b = u8(0xFF); u8 t = a + b; return t; }
-function u8_self_double_wraps() -> int { u8 a = u8(0x80); u8 t = a + a; return t; }
-function u16_overflow_shift() -> int { u16 a = u16(0xFFFF); u16 t = a + u16(1); return t >> 11; }
-function u16_multiply_wraps() -> int { u16 a = u16(0xFFFF); u16 t = a * u16(2); return t; }
-function u32_overflow_shift() -> int { u32 a = u32(0xFFFFFFFF); u32 t = a + u32(1); u32 c = t; return c >> 27; }
-function u32_multiply_wrap() -> int { u32 a = u32(0xFFFFFFFF); u32 t = a * u32(0xFFFFFFFF); return t & u32(0xFFFFFFFF); }
-function u32_negation_twos_comp() -> int { u32 a = u32(0xFFFFFFFE); u32 t = -a; return t; }
-function u64_wrap_native() -> int { u64 a = u64(0xFFFFFFFFFFFFFFFF); u64 t = a + u64(1); return int(t); }
-function u64_lrshift_no_sign_drag() -> int { u64 a = u64(0xFFFFFFFFFFFFFFFF); u64 t = a >> 63; return int(t); }
-function i8_signed_overflow() -> int { i8 a = i8(127); i8 t = a + i8(1); return t; }
+function u8_overflow_shift() -> int { u8 a = 0xFF; u8 t = a + u8(1); return t >> 3; }
+function u8_add_carries() -> int { u8 a = 0xFF; u8 b = 0xFF; u8 t = a + b; return t; }
+function u8_self_double_wraps() -> int { u8 a = 0x80; u8 t = a + a; return t; }
+function u16_overflow_shift() -> int { u16 a = 0xFFFF; u16 t = a + u16(1); return t >> 11; }
+function u16_multiply_wraps() -> int { u16 a = 0xFFFF; u16 t = a * u16(2); return t; }
+function u32_overflow_shift() -> int { u32 a = 0xFFFFFFFF; u32 t = a + u32(1); u32 c = t; return c >> 27; }
+function u32_multiply_wrap() -> int { u32 a = 0xFFFFFFFF; u32 t = a * u32(0xFFFFFFFF); return t & u32(0xFFFFFFFF); }
+function u32_negation_twos_comp() -> int { u32 a = 0xFFFFFFFE; u32 t = -a; return t; }
+function u64_wrap_native() -> int { u64 a = 0xFFFFFFFFFFFFFFFF; u64 t = a + u64(1); return int(t); }
+function u64_lrshift_no_sign_drag() -> int { u64 a = 0xFFFFFFFFFFFFFFFF; u64 t = a >> 63; return int(t); }
+function i8_signed_overflow() -> int { i8 a = 127; i8 t = a + i8(1); return t; }
 function i8_negate_min() -> int { i8 a = i8(-128); i8 t = -a; return t; }
 function i8_sign_extends() -> int { i8 a = i8(-1); return a; }
-function i16_wraps() -> int { i16 a = i16(32767); i16 t = a + i16(1); return t; }
+function i16_wraps() -> int { i16 a = 32767; i16 t = a + i16(1); return t; }
 function i32_wraps() -> int { int a = 2147483647; int t = a + 1; return t; }
 function i32_arith_rshift() -> int { int a = -1; return a >> 1; }
 function u32_lrshift_of_negative() -> int { int a = -1; u32 b = u32(a); return b >> 1; }
@@ -35,17 +35,17 @@ function u32_lrshift_of_negative() -> int { int a = -1; u32 b = u32(a); return b
 // --- 2. arithmetic overflow / underflow ---
 function u32_sub_underflow_wraps() -> int { u32 t = u32(0) - u32(1); return (t == u32(0xFFFFFFFF)) ? 1 : 0; }
 function u32_sub_underflow_shift() -> int { u32 t = u32(0) - u32(1); return t >> 31; }
-function u32_sub_no_residue() -> int { u32 a = u32(0xCAFEBABE); u32 b = u32(0xDEADBEEF); u32 t = a - b; return (t == u32(0xEC50FBCF)) ? 0 : 1; }
-function u32_mul_wrap_shift() -> int { u32 a = u32(0x10000); u32 b = u32(0x10000); u32 t = a * b; return t >> 0; }
+function u32_sub_no_residue() -> int { u32 a = 0xCAFEBABE; u32 b = 0xDEADBEEF; u32 t = a - b; return (t == u32(0xEC50FBCF)) ? 0 : 1; }
+function u32_mul_wrap_shift() -> int { u32 a = 0x10000; u32 b = 0x10000; u32 t = a * b; return t >> 0; }
 function u32_add_saturate_masked() -> int { u32 t = u32(0xFFFFFFFF) + u32(0xFFFFFFFF); return (t == u32(0xFFFFFFFE)) ? 0 : 1; }
 function i32_neg1_plus1() -> int { int a = -1; return a + 1; }
 function i32_neg1_times2() -> int { int a = -1; return a * 2; }
-function u32_mixed_sign_compare() -> int { u32 a = u32(1); int b = -1; if (a > u32(b)) { return 1; } return 0; }
-function u8_zext_i8_sext() -> int { u8 a = u8(0xFF); i8 b = i8(-1); return a - b; }
+function u32_mixed_sign_compare() -> int { u32 a = 1; int b = -1; if (a > u32(b)) { return 1; } return 0; }
+function u8_zext_i8_sext() -> int { u8 a = 0xFF; i8 b = i8(-1); return a - b; }
 
 // --- 3. shift edge cases ---
 function u32_shift_by_0_identity() -> int {
-    u32 a = u32(0xDEADBEEF);
+    u32 a = 0xDEADBEEF;
     int score = 0;
     if ((a << 0) == a) { ++score; }
     if ((a >> 0) == a) { ++score; }
@@ -55,18 +55,18 @@ function i32_rshift_by_0() -> int { int a = -1; return (a >> 0) == a ? 1 : 0; }
 function u32_shift_after_add_overflow() -> int { u32 t = u32(0xFFFFFFFF) + u32(1); return t >> 27; }
 function u32_shift_after_sub_underflow() -> int { u32 t = u32(0) - u32(1); return t >> 31; }
 function u32_shift_after_mul_overflow() -> int { u32 t = u32(0xFFFFFFFF) * u32(2); return t >> 31; }
-function u32_lshift_then_rshift() -> int { u32 x = u32(0xFFFFFFFF); return (x << 4) >> 4; }
-function u32_rotr_composed() -> int { u32 r = _rotr(u32(0x80000001), 1); return r == u32(0xC0000000) ? 1 : 0; }
+function u32_lshift_then_rshift() -> int { u32 x = 0xFFFFFFFF; return (x << 4) >> 4; }
+function u32_rotr_composed() -> int { u32 r = _rotr(0x80000001, 1); return r == u32(0xC0000000) ? 1 : 0; }
 function u32_rotl_identity() -> int {
     u32<8> inputs;
-    inputs[0] = u32(0x67452301);
-    inputs[1] = u32(0xEFCDAB89);
-    inputs[2] = u32(0xA1390F08);
-    inputs[3] = u32(0x80000000);
-    inputs[4] = u32(0x00000001);
-    inputs[5] = u32(0xFFFFFFFF);
-    inputs[6] = u32(0x0116FC33);
-    inputs[7] = u32(0xC3D2E1F0);
+    inputs[0] = 0x67452301;
+    inputs[1] = 0xEFCDAB89;
+    inputs[2] = 0xA1390F08;
+    inputs[3] = 0x80000000;
+    inputs[4] = 0x00000001;
+    inputs[5] = 0xFFFFFFFF;
+    inputs[6] = 0x0116FC33;
+    inputs[7] = 0xC3D2E1F0;
     for 0..int(8): i {
         u32 x = inputs[i];
         if (_rotl(_rotl(x, 5), 27) != x) { return i + 1; }
@@ -76,16 +76,16 @@ function u32_rotl_identity() -> int {
     return 0;
 }
 function u32_rotl_after_overflow() -> int { u32 a = u32(0xFFFFFFFF) + u32(1); return _rotl(a, 5); }
-function u32_self_shift_loop() -> int { u32 x = u32(0xFFFFFFFF); for 0..32: i { x >>= 1; } return x; }
+function u32_self_shift_loop() -> int { u32 x = 0xFFFFFFFF; for 0..32: i { x >>= 1; } return x; }
 
 // --- 4. bitwise ops ---
-function u32_not_complement() -> int { u32 a = u32(0); u32 t = ~a; return t == u32(0xFFFFFFFF) ? 1 : 0; }
-function u32_not_shift_leak() -> int { u32 a = u32(0); u32 t = ~a; return t >> 31; }
-function u8_not_8bits() -> int { u8 a = u8(0); u8 t = ~a; return t; }
-function u16_not_16bits() -> int { u16 a = u16(0); u16 t = ~a; return t; }
-function u32_chained_xor_rotated() -> int { u32 a = _rotl(u32(0x80000000), 1); u32 b = u32(0) ^ u32(0) ^ u32(0) ^ a; return b; }
+function u32_not_complement() -> int { u32 a = 0; u32 t = ~a; return t == u32(0xFFFFFFFF) ? 1 : 0; }
+function u32_not_shift_leak() -> int { u32 a = 0; u32 t = ~a; return t >> 31; }
+function u8_not_8bits() -> int { u8 a = 0; u8 t = ~a; return t; }
+function u16_not_16bits() -> int { u16 a = 0; u16 t = ~a; return t; }
+function u32_chained_xor_rotated() -> int { u32 a = _rotl(0x80000000, 1); u32 b = u32(0) ^ u32(0) ^ u32(0) ^ a; return b; }
 function u32_de_morgan() -> int {
-    u32 a = u32(0x12345678); u32 b = u32(0xDEADBEEF);
+    u32 a = 0x12345678; u32 b = 0xDEADBEEF;
     u32 lhs = ~(a & b);
     u32 rhs = (~a) | (~b);
     if (lhs != rhs) { return 1; }
@@ -94,33 +94,35 @@ function u32_de_morgan() -> int {
     if (lhs != rhs) { return 2; }
     return 0;
 }
-function u32_self_xor() -> int { u32 a = u32(0xCAFEBABE); return a ^ a; }
-function u32_add1_xor_after_wrap() -> int { u32 t = u32(0xFFFFFFFF); u32 r = (t + u32(1)) ^ t; u32 diff = r - u32(0xFFFFFFFF); return diff; }
-function u32_double_not() -> int { u32 x = u32(0xCAFEBABE); return ~~x == x ? 1 : 0; }
+function u32_self_xor() -> int { u32 a = 0xCAFEBABE; return a ^ a; }
+function u32_add1_xor_after_wrap() -> int { u32 t = 0xFFFFFFFF; u32 r = (t + u32(1)) ^ t; u32 diff = r - u32(0xFFFFFFFF); return diff; }
+function u32_double_not() -> int { u32 x = 0xCAFEBABE; return ~~x == x ? 1 : 0; }
 
 // --- 5. comparisons after arithmetic ---
 function u32_wrap_eq_0() -> int { u32 t = u32(0xFFFFFFFF) + u32(1); return (t == u32(0)) ? 1 : 0; }
 function u32_wrap_lt_1() -> int { u32 t = u32(0xFFFFFFFF) + u32(1); return (t < u32(1)) ? 1 : 0; }
-function u32_two_wraps_eq() -> int { u32 a = u32(0xFFFFFFFF); u32 b = u32(0xFFFFFFFF); return ((a + u32(1)) == (b + u32(1))) ? 1 : 0; }
+function u32_two_wraps_eq() -> int { u32 a = 0xFFFFFFFF; u32 b = 0xFFFFFFFF; return ((a + u32(1)) == (b + u32(1))) ? 1 : 0; }
 function i32_overflow_neg_compare() -> int { int a = 2147483647; int b = a + 1; return (b < 0) ? 1 : 0; }
-function u8_sub_underflow_eq() -> int { u8 a = u8(0); u8 b = u8(0xFF); u8 t = a - b; return (t == u8(1)) ? 1 : 0; }
+function u8_sub_underflow_eq() -> int { u8 a = 0; u8 b = 0xFF; u8 t = a - b; return (t == u8(1)) ? 1 : 0; }
 
 // --- 6. conversion / casting ---
-function u32_narrow_u16() -> int { u32 a = u32(0x12345678); u16 b = u16(a); return b; }
-function u32_narrow_u8() -> int { u32 a = u32(0x12345678); u8 b = u8(a); return b; }
-function u8_to_u32_zext() -> int { u8 a = u8(0xFF); u32 b = u32(a); return b; }
+// Expected warnings: `u32(a)` here and in u32_lrshift_of_negative would convert by itself; the
+// explicit conversion is what these check.
+function u32_narrow_u16() -> int { u32 a = 0x12345678; u16 b = u16(a); return b; }
+function u32_narrow_u8() -> int { u32 a = 0x12345678; u8 b = u8(a); return b; }
+function u8_to_u32_zext() -> int { u8 a = 0xFF; u32 b = u32(a); return b; }
 function i32_u32_roundtrip() -> int { int a = -1; u32 b = u32(a); int c = int(b); return c; }
-function u8_to_i8_reinterpret() -> int { u8 a = u8(0xFF); i8 b = i8(a); return b; }
+function u8_to_i8_reinterpret() -> int { u8 a = 0xFF; i8 b = i8(a); return b; }
 
 // --- 7. real-world algorithm corners ---
 function sha1_round0_empty() -> int {
-    u32 a = u32(0x67452301);
-    u32 b = u32(0xEFCDAB89);
-    u32 c = u32(0x98BADCFE);
-    u32 d = u32(0x10325476);
-    u32 e = u32(0xC3D2E1F0);
-    u32 w0 = u32(0x80000000);
-    u32 k = u32(0x5A827999);
+    u32 a = 0x67452301;
+    u32 b = 0xEFCDAB89;
+    u32 c = 0x98BADCFE;
+    u32 d = 0x10325476;
+    u32 e = 0xC3D2E1F0;
+    u32 w0 = 0x80000000;
+    u32 k = 0x5A827999;
     u32 f = (b & c) ^ ((~b) & d);
     u32 t = _rotl(a, 5) + f + e + k + w0;
     if (t != u32(0x1FB498B3)) { return 1; }
@@ -132,34 +134,34 @@ function sha1_round0_empty() -> int {
     return 0;
 }
 function sha1_round0_abc() -> int {
-    u32 a = u32(0x67452301);
-    u32 b = u32(0xEFCDAB89);
-    u32 c = u32(0x98BADCFE);
-    u32 d = u32(0x10325476);
-    u32 e = u32(0xC3D2E1F0);
-    u32 w0 = u32(0x61626380);
-    u32 k = u32(0x5A827999);
+    u32 a = 0x67452301;
+    u32 b = 0xEFCDAB89;
+    u32 c = 0x98BADCFE;
+    u32 d = 0x10325476;
+    u32 e = 0xC3D2E1F0;
+    u32 w0 = 0x61626380;
+    u32 k = 0x5A827999;
     u32 f = (b & c) ^ ((~b) & d);
     u32 t = _rotl(a, 5) + f + e + k + w0;
     return t == u32(0x0116FC33) ? 0 : 1;
 }
 function lcg_advances() -> int {
-    u32 state = u32(1);
+    u32 state = 1;
     state = state * u32(1664525) + u32(1013904223);
     return state == u32(1015568748) ? 0 : 1;
 }
 function websocket_mask_xor() -> int {
     u8<4> mask;
-    mask[0] = u8(0x37); mask[1] = u8(0xFA);
-    mask[2] = u8(0x21); mask[3] = u8(0x3D);
+    mask[0] = 0x37; mask[1] = 0xFA;
+    mask[2] = 0x21; mask[3] = 0x3D;
     u8<5> payload;
-    payload[0] = u8(0x48); payload[1] = u8(0x65);
-    payload[2] = u8(0x6C); payload[3] = u8(0x6C);
-    payload[4] = u8(0x6F);
+    payload[0] = 0x48; payload[1] = 0x65;
+    payload[2] = 0x6C; payload[3] = 0x6C;
+    payload[4] = 0x6F;
     u8<5> expected;
-    expected[0] = u8(0x7F); expected[1] = u8(0x9F);
-    expected[2] = u8(0x4D); expected[3] = u8(0x51);
-    expected[4] = u8(0x58);
+    expected[0] = 0x7F; expected[1] = 0x9F;
+    expected[2] = 0x4D; expected[3] = 0x51;
+    expected[4] = 0x58;
     for 0..int(5): i {
         u8 got = payload[i] ^ mask[i & 3];
         if (got != expected[i]) { return i + 1; }
@@ -169,7 +171,7 @@ function websocket_mask_xor() -> int {
 
 // --- 8. Hacker's Delight idioms ---
 function hd_clear_lowest_wrapped() -> int { u32 x = u32(0xFFFFFFFF) + u32(1); return x & (x - u32(1)); }
-function hd_clear_lowest_known() -> int { u32 x = u32(44); return x & (x - u32(1)); }
+function hd_clear_lowest_known() -> int { u32 x = 44; return x & (x - u32(1)); }
 
 // --- 9. C-aligned literal magnitude typing + shift-width semantics ---
 // A decimal literal takes the first type from {int, i64, u64} that fits it

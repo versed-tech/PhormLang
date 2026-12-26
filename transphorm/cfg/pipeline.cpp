@@ -29,8 +29,10 @@
 #include <transphorm/symbols.h>        // sym::NO_MODULE (GLOBAL_ADDR owner verify)
 #include <transphorm/type_info.h>      // dropImpliedCallees: TypeInfo::destructor_
 #include <transphorm/type_registry.h>  // dropImpliedCallees: canonical, needsCleanup
+#include <transphorm/vex_twin.h>                      // toVexTwin, scalarMoveWidth
 #include <transphorm/work_stealing_pool.h>            // stealJobFor: drive a callee's backend job
 
+#include <transphorm/cfg/analyses/block_frequency.h>   // the MoveCost report's block frequencies
 #include <transphorm/cfg/analyses/liveness.h>     // block liveOut for the slot-RMW dead-reg test
 #include <transphorm/cfg/analyses/memory_location.h>   // droppedCallResultType
 #include <transphorm/cfg/cfg_access.h>   // entryDefinedVRegs (checkStrictSsa), buildSsaDefUse
@@ -42,6 +44,7 @@
 #include <transphorm/cfg/transforms/erase_nops.h>
 #include <transphorm/cfg/transforms/frame_finalize.h>
 #include <transphorm/cfg/transforms/fsm_thread.h>
+#include <transphorm/cfg/transforms/lea_base_fold.h>
 #include <transphorm/cfg/transforms/libcall_simplify.h>
 #include <transphorm/cfg/transforms/load_cse.h>
 #include <transphorm/cfg/transforms/loop_rotation.h>
@@ -1640,9 +1643,7 @@ void phorm_verify::checkStrictSsa(CFG& cfg, AnalysisManager& am, const char* sta
                 // broadcast takes a scalar to every lane (the loop vectorizer once took an
                 // invariant's preheader scalar as a bit move's lanes, lanes 1-3 garbage).
                 const Function::VRegType rt = x64::isVirtualReg(in.rd) ? fn.typeOf(in.rd) : Function::VRegType{};
-                const bool broadcast = in.op == Op::VBROADCASTSD_RR || in.op == Op::VBROADCASTSS_RR ||
-                                       in.op == Op::VPBROADCASTB_RR || in.op == Op::VPBROADCASTD_RR;
-                if (rt.xmm && rt.known && widerThanXmm(rt.bytes) && !broadcast)
+                if (rt.xmm && rt.known && widerThanXmm(rt.bytes) && !isRegisterBroadcast(in.op))
                     for (size_t s = 1; s < 4; ++s) {
                         const VReg v = slots[s].second;
                         if (!slots[s].first->isUse() || !x64::isVirtualReg(v)) continue;
@@ -2821,150 +2822,6 @@ static size_t foldCrossClassSlotMoves(CFG& cfg) {
 // ============================================================================
 
 // ============================================================================
-// Fold a base+disp LEA into an adjacent mem op that uses
-// its dest as the base —
-//   lea P,[B+C] ; M [P + idx*s + D]   ->   M [B + idx*s + (C+D)]   ; drop lea
-// A frame-array access (`&w[0]`) becomes a fresh `lea base,[rsp+C]` per access,
-// which clang folds straight into the load's SIB. Runs
-// POST-FrameFinalize: the frame-slot lea is only resolved to a concrete
-// [RSP+disp] there, so earlier passes (foldAddressModes pre-FrameFinalize,
-// Peephole) see only the symbolic slot form and can't fold it.
-// Post-RA / final IR (physical regs). Safety: the lea must immediately produce
-// the mem op's base, have no index of its own, and its value be dead after the
-// use — a load whose dst==P kills it in place; otherwise a forward scan proves
-// it dead before any read.
-static size_t foldLeaBaseIntoMem(CFG& cfg) {
-    // Frame-mode gate: only frameless functions (useRspAddressing). Their stack
-    // slots are RSP-relative, which the uninit-slot verifier does NOT track, so
-    // folding a slot-base lea is invisible to it. A FRAMED function addresses
-    // slots off RBP, whose validity the verifier infers from the lea's
-    // address-escape (AddrTaken); folding the lea away loses that signal and
-    // yields false "uninit slot read" positives (umap arrays). frameless is the
-    // -O2 default, so this still covers the hot path (incl. the sha1 target).
-    if (!cfg.function || !cfg.function->useRspAddressing) return 0;
-    size_t folded = 0;
-    for (auto& blk : cfg.blocks) {
-        if (!blk->reachable || !blk->irBlock) continue;
-        auto& instrs = blk->irBlock->instructions;
-        // P is a GPR (a lea dest is always an address in a GPR). Post-RA the VReg
-        // index space is SHARED between GPR and XMM, so the dead-check MUST be
-        // class-aware: a MOVSD/etc. operand with the same INDEX as P is a DIFFERENT
-        // (XMM) register, not a use/def of the GPR P. Classing it blindly (the
-        // raw getUses/getDef index) is the recurring class bug — it made this fold
-        // drop a still-live lea (FP-test miscompile). Use the per-operand
-        // opshape Cls, falling back to the register's own file only for Dynamic.
-        auto isUseRole = [](opshape::Role r) {
-            return r == opshape::Role::Use || r == opshape::Role::UseDef;
-        };
-        auto gprUse = [&](const Instruction& in, const opshape::Slot& s, VReg r,
-                          VReg P) -> bool {
-            if (r != P || !isUseRole(s.role)) return false;
-            return s.cls == opshape::Cls::Gpr ||
-                   (s.cls == opshape::Cls::Dynamic && !in.isRsFP());
-        };
-        auto deadAfter = [&](VReg P, size_t at) -> bool {
-            for (size_t k = at + 1; k < instrs.size(); ++k) {
-                const Instruction& in = instrs[k];
-                if (in.op == OpRegistry::NOP) continue;
-                const opshape::OperandShape sh = opshape::operandShape(in.op);
-                if (gprUse(in, sh.rs1, in.rs1, P) || gprUse(in, sh.rs2, in.rs2, P) ||
-                    gprUse(in, sh.rs3, in.rs3, P)) return false;      // GPR read -> live
-                if (InstrAccess::isRdUse(in.op) && in.rd == P && !in.isRdFP())
-                    return false;                                     // store base read
-                for (size_t a = 0; a < in.callArgs.size(); ++a)
-                    if (in.callArgs[a] == P && !((in.xmmArgMask >> a) & 1u))
-                        return false;                                 // GPR call arg
-                if (in.op == OpRegistry::RETURN && in.retValue == P &&
-                    !in.hasFlag(FLAG_RESULT_FP)) return false;
-                if (isCallOp(in.op) && InstrAccess::callClobbersGprReg(in, P))
-                    return true;                                      // call clobbers
-                // getGprDef, NOT `getDef(in) == P && !in.isRdFP()`: the CALL above
-                // only returns early when P is CALLER-saved, so an FP-returning
-                // call with a CALLEE-saved P falls through to here. Its getDef is
-                // the XMM callResult and rd is NO_REG (so isRdFP() is false), and
-                // XMM<P> aliases GPR P post-RegRewrite -- concluding "dead" for a
-                // callee-saved register the call actually preserved.
-                if (InstrAccess::getGprDef(in) == P && P != NO_REG)
-                    return true;                                      // GPR redefine -> dead
-            }
-            return false;                                            // block end: conservative
-        };
-        for (size_t i = 0; i + 1 < instrs.size(); ++i) {
-            Instruction& lea = instrs[i];
-            if (lea.op != Op::LEA_R) continue;
-            const MemOperand leaAddr = memOperand(lea);
-            const RegAddr* la = std::get_if<RegAddr>(&leaAddr);      // not an unresolved slot
-            if (!la || la->index != NO_REG) continue;                // base+disp only
-            const VReg P = lea.rd, B = la->base;
-            if (P == NO_REG || !x64::isPhysicalIndex(P)) continue;
-            if (B == NO_REG || B == P) continue;
-            // Frameless frame base = RSP (the function is useRspAddressing per the
-            // gate above). Fold only RSP-base leas — the function's stack slots.
-            if (B != physGpr(x64::RSP)) continue;
-            size_t j = i + 1;
-            while (j < instrs.size() && instrs[j].op == OpRegistry::NOP) ++j;
-            if (j >= instrs.size()) continue;
-            Instruction& m = instrs[j];
-            // The mem ops this folds into, and each one's register operand that is
-            // NOT part of the address (the address itself comes from memOperand):
-            //   load    MOV_RM/MOVSD_RM/MOVSS_RM    : dst=rd (a def)
-            //   store   MOV_MR/MOVSD_MR/MOVSS_MR    : val=rs1
-            //   ld-op   ADD_RM..XOR_RM / *SD_RM_MEM : other=rs1
-            VReg other = NO_REG;
-            switch (m.op) {
-                case Op::MOV_RM: case Op::MOVX_RM: case Op::MOVSD_RM: case Op::MOVSS_RM:
-                    break;
-                case Op::MOV_MR: case Op::MOVSD_MR: case Op::MOVSS_MR:
-                case Op::BT_MR:  // store-shaped : bit-index reg=rs1
-                    other = m.rs1; break;
-                case Op::ADD_RM: case Op::SUB_RM: case Op::AND_RM:
-                case Op::OR_RM:  case Op::XOR_RM:
-                case Op::CMP_RM: case Op::TEST_RM:
-                case Op::ADDSD_RM_MEM: case Op::SUBSD_RM_MEM:
-                case Op::MULSD_RM_MEM: case Op::DIVSD_RM_MEM:
-                case Op::ADDSS_RM_MEM: case Op::SUBSS_RM_MEM:
-                case Op::MULSS_RM_MEM: case Op::DIVSS_RM_MEM:
-                // VEX 3-op scalar SSE mem-source (same slot layout as the
-                // legacy _RM_MEM group above : rs2 = base, rs3 = index).
-                case Op::VADDSD_RM_MEM: case Op::VSUBSD_RM_MEM:
-                case Op::VMULSD_RM_MEM: case Op::VDIVSD_RM_MEM:
-                case Op::VADDSS_RM_MEM: case Op::VSUBSS_RM_MEM:
-                case Op::VMULSS_RM_MEM: case Op::VDIVSS_RM_MEM:
-                    other = m.rs1; break;
-                default: continue;
-            }
-            const MemOperand mAddr = memOperand(m);
-            const RegAddr* ma = std::get_if<RegAddr>(&mAddr);        // not an unresolved slot
-            if (!ma || ma->base != P || ma->index == P || other == P) continue;
-            const long long nd = static_cast<long long>(ma->disp) + la->disp;
-            if (nd < INT32_MIN || nd > INT32_MAX) continue;
-            // The lea's value in P must be dead after the mem op: either the mem
-            // op redefines P (a load whose dst==P reads its base then overwrites
-            // it), or a forward scan proves no later read before redefinition.
-            // The mem op kills P in place only if it GPR-redefines P (a GPR load
-            // whose dst==P reads its base then overwrites it). An XMM def with the
-            // same index is NOT a kill of the GPR P.
-            const bool safe = (InstrAccess::getGprDef(m) == P && P != NO_REG) ||
-                              deadAfter(P, j);
-            if (!safe) continue;
-            RegAddr rebased = *ma;
-            rebased.base = B;
-            rebased.disp = static_cast<int32_t>(nd);
-            setMemOperand(m, rebased);
-            lea = Instr::nop();
-            ++folded;
-            // `la` points into `leaAddr`, a copy, so it still names the lea's
-            // displacement now that the lea itself is a NOP.
-            CFG_DEBUG_PRINT("LeaBaseFold", "%s: dropped lea %s,[%s%+d] into mem op\n",
-                cfg.function ? cfg.function->name.c_str() : "?",
-                x64::gprName(static_cast<int8_t>(hwIndex(P))),
-                x64::gprName(static_cast<int8_t>(hwIndex(B))), (int)la->disp);
-        }
-    }
-    return folded;
-}
-
-// ============================================================================
 // OptimizationPipeline::run
 // ============================================================================
 
@@ -3052,9 +2909,12 @@ static bool writesYmmDef(const Instruction& in) {
 
 // The row by op and width alone (VEX or not is the op's, in every variant), so this reads
 // IR before allocation too, where an operand may still be a frame slot that has no
-// encoder form.
+// encoder form. Without its registers: a legacy op naming 16..31 is still legacy (its row
+// would be the EVEX cell it lacks), and vexHighRegisterOps gives it its twin.
 static bool isLegacyEncoding(const InstrCore& core) {
-    const EncRow* row = row_for_fixup(opAndWidthOf(core));
+    EncoderInstruction e = opAndWidthOf(core);
+    e.rd = e.rs1 = e.rs2 = e.rs3 = NO_REG;
+    const EncRow* row = row_for_fixup(e);
     return row && !rowIsVexOrEvex(*row);
 }
 
@@ -3069,26 +2929,6 @@ static bool isLegacyXmmOp(const Function& fn, const Instruction& in) {
     InstrAccess::getXmmUses(in, xu);
     if (InstrAccess::getXmmDef(in) == NO_REG && xu.empty()) return false;
     return isLegacyEncoding(in.core());
-}
-
-// A legacy op that writes lane 0 and keeps the destination's other lanes, as its
-// 3-operand VEX twin, which takes those lanes from VEX.vvvv (rs1) and its source in rs2. The
-// legacy form merges from the destination IMPLICITLY; the twin's rs1 is a real read, so it must
-// name a register that holds a value. Phorm's scalar model leaves the upper lanes don't-care:
-//  - an XMM-sourced op (sqrt, round, sd<->ss) merges from its own source, `vsqrtsd x1, x2, x2`:
-//    defined, and no dependency on the destination's previous value;
-//  - an int->fp convert's source is a GPR, so it merges from the destination, which
-//    zeroMergeDestinations then defines with the zero idiom just before it (also the dependency
-//    break). Left reading the destination, the twin read a register nothing had written
-//    (PHORM_VERIFY: invalid-reg-use in fmt_min.to_string_d at O0, where BreakConvertDeps, which
-//    used to supply the zero, does not run).
-static bool vexMerge(Instruction& in, Op twin) {
-    in.rs2 = in.rs1;
-    if (!isIntToFpConvert(twin)) in.rs1 = in.rs2;
-    else in.rs1 = in.rd;
-    opshape::requireXmmRdRs1(twin, "vexMerge");
-    in.op = twin;
-    return true;
 }
 
 // The zero idiom before every VEX int->fp convert merging from its own destination (vexMerge),
@@ -3113,108 +2953,22 @@ static bool zeroMergeDestinations(CFG& cfg) {
     return changed;
 }
 
-// The VEX twin of a scalar FP op -- a convert, sqrt, arithmetic, a compare, the zero idiom -- so a
-// vector loop's exits need no VZEROUPPER for the scalar code around it; false when `in`
-// has none or ymm-vex-scalar-ops is off.
+// The VEX twin of a scalar FP op -- a convert, sqrt, arithmetic, a compare, the zero idiom -- so
+// a vector loop's exits need no VZEROUPPER for the scalar code around it; false when `in` has
+// none (the moves are vexForm's) or ymm-vex-scalar-ops is off.
 static bool vexScalarForm(Instruction& in) {
     static const bool on = kYmmVexScalarOps.asBool();
-    if (!on) return false;
-    switch (in.op) {
-        case Op::XORPS_RR: {   // the zero idiom, xorps xd, xd
-            in.op = Op::VXORPS_ZERO_RR;
-            in.rs1 = in.rs2 = in.rd;
-            in.size = 16;
-            return true;
-        }
-        case Op::CVTSI2SD_RR:     return vexMerge(in, Op::VCVTSI2SD_RR);
-        case Op::CVTSI2SS_RR:     return vexMerge(in, Op::VCVTSI2SS_RR);
-        case Op::CVTSI2SD_R32_RR: return vexMerge(in, Op::VCVTSI2SD_R32_RR);
-        case Op::CVTSI2SS_R32_RR: return vexMerge(in, Op::VCVTSI2SS_R32_RR);
-        case Op::CVTSD2SS_RR:     return vexMerge(in, Op::VCVTSD2SS_RR);
-        case Op::CVTSS2SD_RR:     return vexMerge(in, Op::VCVTSS2SD_RR);
-        case Op::SQRTSD_RR:       return vexMerge(in, Op::VSQRTSD_RR);
-        case Op::SQRTSS_RR:       return vexMerge(in, Op::VSQRTSS_RR);
-        case Op::ROUNDSD_RRI:     return vexMerge(in, Op::VROUNDSD_RRRI);   // the imm8 stays
-        case Op::ROUNDSS_RRI:     return vexMerge(in, Op::VROUNDSS_RRRI);
-        // The sign-mask ops (negation, fabs, copysign) as their packed VEX twins at VEX.128:
-        // 3-address already, the scalar in the low lane whatever the rest holds.
-        case Op::ANDPD_RR: case Op::ORPD_RR: case Op::XORPD_RR:
-        case Op::ANDPS_RR: case Op::ORPS_RR: {
-            switch (in.op) {
-                case Op::ANDPD_RR: in.op = Op::VANDPD_RR; break;
-                case Op::ORPD_RR:  in.op = Op::VORPD_RR;  break;
-                case Op::XORPD_RR: in.op = Op::VXORPD_RR; break;
-                case Op::ANDPS_RR: in.op = Op::VANDPS_RR; break;
-                case Op::ORPS_RR:  in.op = Op::VORPS_RR;  break;
-                default: throw std::logic_error("vexScalarForm: not a sign-mask op");
-            }
-            if (in.rs2 == NO_REG) in.rs2 = in.rs1;   // no rs2 reads rs1 twice (the interpreter's rule)
-            in.size = 16;
-            return true;
-        }
-        // Scalar arithmetic is still 3-address here (emit_prepare ties rd to rs1 later),
-        // which is the VEX form's own shape: the upper lanes come from rs1 either way.
-        case Op::ADDSD_RR: in.op = Op::VADDSD_RRR; return true;
-        case Op::SUBSD_RR: in.op = Op::VSUBSD_RRR; return true;
-        case Op::MULSD_RR: in.op = Op::VMULSD_RRR; return true;
-        case Op::DIVSD_RR: in.op = Op::VDIVSD_RRR; return true;
-        case Op::ADDSS_RR: in.op = Op::VADDSS_RRR; return true;
-        case Op::SUBSS_RR: in.op = Op::VSUBSS_RRR; return true;
-        case Op::MULSS_RR: in.op = Op::VMULSS_RRR; return true;
-        case Op::DIVSS_RR: in.op = Op::VDIVSS_RRR; return true;
-        // Max / min are not commutative (rs2 wins a NaN or a tie), and the VEX form keeps
-        // the operand order: vmaxsd xd, xs1, xs2 is max(xs1, xs2) with xs2 the tie-winner.
-        case Op::MAXSD_RR: in.op = Op::VMAXSD_RRR; return true;
-        case Op::MINSD_RR: in.op = Op::VMINSD_RRR; return true;
-        case Op::MAXSS_RR: in.op = Op::VMAXSS_RRR; return true;
-        case Op::MINSS_RR: in.op = Op::VMINSS_RRR; return true;
-        case Op::ADDSD_RM_MEM: in.op = Op::VADDSD_RM_MEM; return true;
-        case Op::SUBSD_RM_MEM: in.op = Op::VSUBSD_RM_MEM; return true;
-        case Op::MULSD_RM_MEM: in.op = Op::VMULSD_RM_MEM; return true;
-        case Op::DIVSD_RM_MEM: in.op = Op::VDIVSD_RM_MEM; return true;
-        case Op::ADDSS_RM_MEM: in.op = Op::VADDSS_RM_MEM; return true;
-        case Op::SUBSS_RM_MEM: in.op = Op::VSUBSS_RM_MEM; return true;
-        case Op::MULSS_RM_MEM: in.op = Op::VMULSS_RM_MEM; return true;
-        case Op::DIVSS_RM_MEM: in.op = Op::VDIVSS_RM_MEM; return true;
-        // The pool-constant forms, as the RR ones: 3-address here, the VEX form's shape.
-        case Op::ADDSD_RM: in.op = Op::VADDSD_RC; return true;
-        case Op::SUBSD_RM: in.op = Op::VSUBSD_RC; return true;
-        case Op::MULSD_RM: in.op = Op::VMULSD_RC; return true;
-        case Op::DIVSD_RM: in.op = Op::VDIVSD_RC; return true;
-        case Op::ADDSS_RM: in.op = Op::VADDSS_RC; return true;
-        case Op::SUBSS_RM: in.op = Op::VSUBSS_RC; return true;
-        case Op::MULSS_RM: in.op = Op::VMULSS_RC; return true;
-        case Op::DIVSS_RM: in.op = Op::VDIVSS_RC; return true;
-        case Op::CVTTSD2SI_RR:     in.op = Op::VCVTTSD2SI_RR;     return true;
-        case Op::CVTSD2SI_RR:      in.op = Op::VCVTSD2SI_RR;      return true;
-        case Op::CVTTSS2SI_RR:     in.op = Op::VCVTTSS2SI_RR;     return true;
-        case Op::CVTSS2SI_RR:      in.op = Op::VCVTSS2SI_RR;      return true;
-        case Op::CVTTSD2SI_R32_RR: in.op = Op::VCVTTSD2SI_R32_RR; return true;
-        case Op::CVTSD2SI_R32_RR:  in.op = Op::VCVTSD2SI_R32_RR;  return true;
-        case Op::CVTTSS2SI_R32_RR: in.op = Op::VCVTTSS2SI_R32_RR; return true;
-        case Op::CVTSS2SI_R32_RR:  in.op = Op::VCVTSS2SI_R32_RR;  return true;
-        case Op::UCOMISD_RR:       in.op = Op::VUCOMISD_RR;       return true;
-        case Op::UCOMISS_RR:       in.op = Op::VUCOMISS_RR;       return true;
-        default: return false;
-    }
+    if (!on || scalarMoveWidth(in.op)) return false;
+    return toVexTwin(in);
 }
 
 // The VEX twin of a legacy-SSE op the allocator and the rematerializer leave in a ymm
 // region -- a spill reload / write-back of an 8- or 4-byte XMM value, a GPR's bits
 // moved into an XMM, or a vexScalarForm op -- rewritten in place; false when `in` has
-// none. The operands and the address are the legacy op's: only the encoding changes.
+// none.
 static bool vexForm(Instruction& in) {
-    switch (in.op) {
-        case Op::MOVQ_XR:  in.op = Op::VMOVQ_XR;  in.size = 8; return true;
-        case Op::MOVD_XR:  in.op = Op::VMOVD_XR;  in.size = 4; return true;
-        case Op::MOVQ_RX:  in.op = Op::VMOVQ_RX;  in.size = 8; return true;
-        case Op::MOVD_RX:  in.op = Op::VMOVD_RX;  in.size = 4; return true;
-        case Op::MOVSD_RM: in.op = Op::VMOVSD_RM; in.size = 8; return true;
-        case Op::MOVSD_MR: in.op = Op::VMOVSD_MR; in.size = 8; return true;
-        case Op::MOVSS_RM: in.op = Op::VMOVSS_RM; in.size = 4; return true;
-        case Op::MOVSS_MR: in.op = Op::VMOVSS_MR; in.size = 4; return true;
-        default: return vexScalarForm(in);
-    }
+    if (scalarMoveWidth(in.op)) return toVexTwin(in);
+    return vexScalarForm(in);
 }
 
 // Every XMM register copy -- a `movsd xd, xs` copies the value as `movapd` does (the
@@ -3222,6 +2976,22 @@ static bool vexForm(Instruction& in) {
 // loop paid the AVX/SSE transition on it every row (4546 us against 41).
 static bool isXmmRegCopy(const Instruction& in) {
     return (in.op == Op::COPY && in.isRdFP()) || isFpRegMove(in.op);
+}
+
+// A copy the colourer gave one register on both sides is a no-op as SSE (movsd / movaps from
+// itself) or a 256-bit VEX copy. YmmFinalize rewrites copies to VMOVAPS, which the emitter's
+// self-move skip does not cover, so each rewrite drops these first. A VEX.128 self-copy is
+// kept: it clears the upper half, which the code may mean.
+static bool isDroppableSelfCopy(const Instruction& in) {
+    if (!isXmmRegCopy(in) || in.rd != in.rs1) return false;
+    return !isVexFpRegMove(in.op) || widerThanXmm(in.size);
+}
+
+// Drops every isDroppableSelfCopy of `list`; true when it dropped one.
+static bool dropSelfCopies(InstrVec& list) {
+    const size_t before = list.size();
+    list.erase(std::remove_if(list.begin(), list.end(), isDroppableSelfCopy), list.end());
+    return list.size() != before;
 }
 
 bool staysLegacyInYmmFunction(const Function& fn, const Instruction& in) {
@@ -3254,9 +3024,19 @@ static bool isYmmBoundary(const Instruction& in) {
 }
 
 // Where the upper halves become clean: a VZEROUPPER, or a boundary (the callee returns
-// clean, as LLVM assumes).
-static bool cleansYmm(const Instruction& in) {
+// clean, as LLVM assumes), or an #asm block that leaves them so.
+static bool cleansYmm(const Function& fn, const Instruction& in) {
+    if (const AsmBlockPayload* pl = fn.asmPayloadOf(in))
+        return InstrAccess::asmUpperHalves(*pl) == InstrAccess::UpperHalves::Cleaned;
     return in.op == Op::VZEROUPPER || isYmmBoundary(in);
+}
+
+// Whether `in` leaves a ymm register's upper half dirty: a write wider than an xmm, or an
+// #asm block that makes one and does not clean up after it.
+static bool dirtiesYmm(const Function& fn, const Instruction& in) {
+    if (const AsmBlockPayload* pl = fn.asmPayloadOf(in))
+        return InstrAccess::asmUpperHalves(*pl) == InstrAccess::UpperHalves::Dirtied;
+    return InstrAccess::getXmmDef(in) != NO_REG && writesYmmDef(in);
 }
 
 // Whether the ymm upper halves may be dirty entering each block. A block's exit state is
@@ -3266,13 +3046,14 @@ template <class Dirties, class Cleans>
 static std::unordered_map<const CFGBlock*, bool> ymmEntryDirty(const CFG& cfg, Dirties dirties,
                                                                Cleans cleans) {
     enum class Effect : uint8_t { None, Dirty, Clean };
+    const Function& fn = *cfg.function;
     std::unordered_map<const CFGBlock*, Effect> last;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         Effect e = Effect::None;
         for (const Instruction& in : blk->irBlock->instructions) {
-            if (cleansYmm(in) || cleans(in)) e = Effect::Clean;
-            if (!cleansYmm(in) && dirties(in)) e = Effect::Dirty;
+            if (cleansYmm(fn, in) || cleans(in)) e = Effect::Clean;
+            if (!cleansYmm(fn, in) && dirties(in)) e = Effect::Dirty;
         }
         last[blk.get()] = e;
     }
@@ -3300,8 +3081,9 @@ static std::unordered_map<const CFGBlock*, bool> ymmEntryDirty(const CFG& cfg, D
 // or any read or write of a 32-byte value -- one live across a call is reloaded at its
 // next use, a 256-bit write again.
 static bool touchesYmmValue(const Function& fn, const Instruction& in) {
+    if (dirtiesYmm(fn, in)) return true;
     const VReg d = InstrAccess::getXmmDef(in);
-    if (d != NO_REG && (writesYmmDef(in) || widerThanXmm(fn.typeOf(d).bytes))) return true;
+    if (d != NO_REG && widerThanXmm(fn.typeOf(d).bytes)) return true;
     VRegList xu;
     InstrAccess::getXmmUses(in, xu);
     for (VReg u : xu)
@@ -3332,7 +3114,7 @@ size_t cleanBeforeLegacyInYmm(CFG& cfg) {
                                 blockId(blk.get()).c_str(), renderInstr(in).c_str());
             }
             out.push_back(in);
-            if (cleansYmm(in)) dirty = false;
+            if (cleansYmm(*fn, in)) dirty = false;
             else if (dirties(in)) dirty = true;
         }
         ins.swap(out);
@@ -3355,7 +3137,9 @@ size_t cleanBeforeLegacyInYmm(CFG& cfg) {
 //    clean, as LLVM assumes). Nothing 32-byte is live at an insertion point in a
 //    register: spill-around-call moved every such value into memory, and
 //    vzeroupper leaves the low 128 bits -- the argument registers -- intact.
-// Functions without a 32-byte value are untouched.
+// Functions without a 32-byte value are untouched, but for the second in one whose #asm
+// leaves the upper halves dirty. The copies are finalizeYmmFunction's, the boundaries
+// cleanYmmAtBoundaries'.
 //
 // Every function's scalar FP arithmetic, converts, sqrt / round, sign masks and zero idiom
 // take their VEX forms first (vex-scalar-everywhere), dirty upper halves or not. They are
@@ -3378,22 +3162,48 @@ static bool vexScalarEverywhere(CFG& cfg) {
     return rewritten != 0;
 }
 
-// A function holding no ymm / zmm value (finalizeYmmFunction rewrites every copy of one that
-// does): each register copy naming a vector register 16..31 becomes a VMOVAPS of 16 bytes,
-// whose EVEX form reaches them -- the legacy movaps / movapd a copy is otherwise encoded as
-// cannot. Only packed 16-byte values are there (a scalar is held below 16: ssa_pipeline's
-// computeForbiddenXmmColors), so 16 bytes is the whole value.
-static bool evexRegisterCopies(CFG& cfg) {
+static bool isHighVecReg(VReg r) {
+    return x64::isPhysicalXmm(r) && hwIndex(r) >= x64::NUM_XMM_REGS;
+}
+
+// Every legacy-SSE op naming a vector register 16..31 as its VEX twin, whose EVEX form reaches
+// them (the colourer let the value there on that promise: InstrAccess::vecOperandBelow16, by
+// inphorm::reachesHighVecRegs). At every level and whatever vexScalarEverywhere's flags: the
+// legacy encoding cannot name the register at all. The register copies are evexRegisterCopies'
+// and finalizeYmmFunction's.
+static bool vexHighRegisterOps(CFG& cfg) {
     const Function* fn = cfg.function;
-    if (!fn || fn->holdsWideVectors()) return false;
-    auto high = [](VReg r) {
-        return x64::isPhysicalXmm(r) && hwIndex(r) >= x64::NUM_XMM_REGS;
-    };
-    bool changed = false;
+    if (!fn) return false;
+    size_t rewritten = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& in : blk->irBlock->instructions) {
-            if (!isXmmRegCopy(in) || in.op == Op::VMOVAPS_RR || !(high(in.rd) || high(in.rs1))) continue;
+            if (isXmmRegCopy(in) || fn->asmPayloadOf(in)) continue;
+            if (!(isHighVecReg(in.rd) || isHighVecReg(in.rs1) || isHighVecReg(in.rs2) ||
+                  isHighVecReg(in.rs3)) || !isLegacyXmmOp(*fn, in)) continue;
+            if (!toVexTwin(in))
+                throw std::logic_error("vexHighRegisterOps: a legacy op with no VEX twin names a register "
+                                       "16..31 in '" + std::string(fn->name.c_str()) + "': " + renderInstr(in));
+            ++rewritten;
+        }
+    }
+    if (rewritten) CFG_DEBUG_PRINT("VexScalar", "%s: %zu op(s) naming 16..31 in their VEX form\n", fn->name.c_str(), rewritten);
+    return rewritten != 0;
+}
+
+// A function holding no ymm / zmm value (finalizeYmmFunction rewrites every copy of one that
+// does): each register copy naming a vector register 16..31 becomes a VMOVAPS of 16 bytes,
+// whose EVEX form reaches them -- the legacy movaps / movapd a copy is otherwise encoded as
+// cannot. A value there is a packed 16-byte one or a scalar, so 16 bytes holds the whole value.
+static bool evexRegisterCopies(CFG& cfg) {
+    const Function* fn = cfg.function;
+    if (!fn || fn->holdsWideVectors()) return false;
+    bool changed = false;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        changed = dropSelfCopies(blk->irBlock->instructions) || changed;
+        for (Instruction& in : blk->irBlock->instructions) {
+            if (!isXmmRegCopy(in) || in.op == Op::VMOVAPS_RR || !(isHighVecReg(in.rd) || isHighVecReg(in.rs1))) continue;
             Instruction m{Op::VMOVAPS_RR};
             m.rd = in.rd;
             m.rs1 = in.rs1;
@@ -3463,12 +3273,7 @@ static bool finalizeYmmFunction(CFG& cfg) {
         // clear the upper half, an effect the original never had, and EmitPrepare's self-move
         // drop no longer knows it. Its width step is the identity, so `w` is unchanged.
         auto& list = blk->irBlock->instructions;
-        const size_t before = list.size();
-        list.erase(std::remove_if(list.begin(), list.end(), [](const Instruction& in) {
-                       if (!isXmmRegCopy(in) || in.rd != in.rs1) return false;
-                       return !isVexFpRegMove(in.op) || widerThanXmm(in.size);   // a VEX.128 self-copy clears the upper half
-                   }), list.end());
-        changed = changed || list.size() != before;
+        changed = dropSelfCopies(list) || changed;
         for (Instruction& in : list) {
             if (isXmmRegCopy(in) && in.op != Op::VMOVAPS_RR) {
                 const int s = xmmIdx(in.rs1);
@@ -3483,9 +3288,22 @@ static bool finalizeYmmFunction(CFG& cfg) {
             step(in, w);
         }
     }
-    auto dirties = [](const Instruction& in) {      // writes a ymm register
-        return InstrAccess::getXmmDef(in) != NO_REG && writesYmmDef(in);
-    };
+    return changed;
+}
+
+// The second half of the ymm finalize (above): `vzeroupper` before every boundary the upper
+// halves may reach dirty. Also in a function whose only 256-bit code is an #asm block that
+// does not clean up after itself: it holds no 32-byte value, so it has no copies to widen.
+static bool cleanYmmAtBoundaries(CFG& cfg) {
+    const Function* fn = cfg.function;
+    if (!fn) return false;
+    if (!fn->holdsWideVectors() &&
+        std::none_of(fn->asmBlockPayloads.begin(), fn->asmBlockPayloads.end(), [](const AsmBlockPayload& pl) {
+            return InstrAccess::asmUpperHalves(pl) == InstrAccess::UpperHalves::Dirtied;
+        }))
+        return false;
+    bool changed = false;
+    auto dirties = [fn](const Instruction& in) { return dirtiesYmm(*fn, in); };
     std::unordered_map<const CFGBlock*, bool> entryDirty =
         ymmEntryDirty(cfg, dirties, [](const Instruction&) { return false; });
     for (auto& blk : cfg.blocks) {
@@ -3517,7 +3335,7 @@ static bool finalizeYmmFunction(CFG& cfg) {
                 }
             }
             out.push_back(in);
-            if (cleansYmm(in)) dirty = false;
+            if (cleansYmm(*fn, in)) dirty = false;
             else if (dirties(in)) {
                 dirty = true;
                 if (cfgDebugActive()) dirtiedBy = renderInstr(in);
@@ -4168,7 +3986,9 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
     // can't run earlier.) Local rewrite, no analysis → no invalidate needed.
     if (passRunsAt(PassId::LeaBaseFold, cfg.optLevel)) {
       { CFG_PASS_TIME("LeaBaseFold");
-        if (foldLeaBaseIntoMem(cfg)) result.hadChanges = true; }
+        if (cfg.function && foldLeaBaseIntoMem(*cfg.function, LeaFoldStage::Pipeline,
+                                               returnsInGprs(*cfg.function, am_.getTypeRegistry())))
+            result.hadChanges = true; }
       result.passesRun++;
       dumpPassIr(cfg, "Post::LeaBaseFold");
     }
@@ -4197,11 +4017,19 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
           am_.invalidate(ChangeKind::Instrs);
           result.hadChanges = true;
       }
+      if (vexHighRegisterOps(cfg)) {
+          am_.invalidate(ChangeKind::Instrs);
+          result.hadChanges = true;
+      }
       if (finalizeYmmFunction(cfg) || evexRegisterCopies(cfg)) {
           am_.invalidate(ChangeKind::Instrs);
           result.hadChanges = true;
       }
-      // The VEX int->fp converts both made merge from their destination: define it.
+      if (cleanYmmAtBoundaries(cfg)) {
+          am_.invalidate(ChangeKind::Instrs);
+          result.hadChanges = true;
+      }
+      // The VEX int->fp converts these made merge from their destination: define it.
       if (zeroMergeDestinations(cfg)) {
           am_.invalidate(ChangeKind::Instrs);
           result.hadChanges = true;
@@ -4263,6 +4091,40 @@ void OptimizationPipeline::machinePasses(CFG& cfg, PipelineResult& result) {
       result.passesRun++;
     }
     dumpPassIr(cfg, "Post::BlockLayout");
+}
+
+// The register-to-register moves the function ships (a self-move is elided by the emitter and not
+// counted), per block with its frequency, and their sum weighted by it: the cost the allocator's
+// copy weights stand for, read off the stream the emitter receives. A static count of the listing
+// cannot tell a move on a cold path from one on a loop's back edge. Under PHORM_CFG_DEBUG, tag
+// MoveCost.
+static void reportMoveCost(const CFG& cfg) {
+    if (!cfgDebugTagActive("MoveCost")) return;
+    // Each block also by its emission index, as the listing names it (`label.bN`).
+    std::map<const BasicBlock*, size_t> emitted;
+    if (cfg.function)
+        for (size_t bi = 0; bi < cfg.function->blocks.size(); ++bi) emitted[cfg.function->blocks[bi].get()] = bi;
+    size_t moves = 0;
+    uint64_t weighted = 0;
+    for (const auto& blk : cfg.blocks) {
+        if (!blk || !blk->reachable || !blk->irBlock) continue;
+        size_t here = 0;
+        for (const Instruction& in : blk->irBlock->instructions)
+            if (isRegToRegMove(in.op) && in.rd != in.rs1) ++here;
+        // Every block, moves or none: its frequency weights another build's listing of it too.
+        const uint64_t f = BlockFrequencyAnalysis::freq(blk.get());
+        moves += here;
+        weighted += f * here;
+        const auto at = emitted.find(blk->irBlock);
+        const std::string listed = at == emitted.end() ? std::string("unplaced")
+                                                         : std::string(blk->irBlock->label.c_str()) + ".b" + std::to_string(at->second);
+        CFG_DEBUG_PRINT("MoveCost", "  %s (%s): %zu at %llu\n", blockId(blk.get()).c_str(), listed.c_str(), here,
+                        static_cast<unsigned long long>(f));
+    }
+    CFG_DEBUG_PRINT("MoveCost", "%s: moves %zu weighted %llu (entry = %llu)\n",
+                    cfg.function ? cfg.function->name.c_str() : "?", moves,
+                    static_cast<unsigned long long>(weighted),
+                    static_cast<unsigned long long>(BlockFrequencyAnalysis::kEntryFreq));
 }
 
 void OptimizationPipeline::finishFinalIr(CFG& cfg, PipelineResult& result) {
@@ -4354,6 +4216,7 @@ void OptimizationPipeline::finishFinalIr(CFG& cfg, PipelineResult& result) {
       for (auto& blk : cfg.blocks)
           if (blk && blk->irBlock) eraseNops(blk->irBlock->instructions); }
     result.passesRun++;
+    reportMoveCost(cfg);
     // Final-IR soundness checks (shared with the module-loader's import-time
     // verification so cached .pmod code is covered too).
     { CFG_PASS_TIME("VerifyFinalIr");

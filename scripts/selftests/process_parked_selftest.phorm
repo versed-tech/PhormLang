@@ -66,9 +66,9 @@ function main() -> int {
         string a1 = "/c";
         string a2 = "echo parked-hello";
     #else
-        string prog = string("/bin/sh");
-        string a1 = string("-c");
-        string a2 = string("echo parked-hello");
+        string prog = "/bin/sh";
+        string a1 = "-c";
+        string a2 = "echo parked-hello";
     #endif
 
     // 32 KB, not the 16 KB default. This actor calls process.start, and

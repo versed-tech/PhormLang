@@ -1,0 +1,193 @@
+// What the builders (ucd_build_<area>.phorm) make their tables with. The table types
+// (unicode_ucd) are views, of constant buffers in a program that loads them; a builder's
+// view arrays this module keeps until the process ends (`keep`).
+
+import std;
+import span;
+import unicode_ucd;
+
+// The arrays the built tables view. An array's elements stay where they are when it moves.
+u8[][] _bytes;
+u16[][] _shorts;
+u32[][] _words;
+u64[][] _longs;
+string[][][] _names;
+char*[][] _name_pointers;
+
+export function keep(u8[]&& v) -> span<const u8> {
+    push(_bytes, move(v));
+    return _bytes[len(_bytes) - 1];
+}
+export function keep(u16[]&& v) -> span<const u16> {
+    push(_shorts, move(v));
+    return _shorts[len(_shorts) - 1];
+}
+export function keep(u32[]&& v) -> span<const u32> {
+    push(_words, move(v));
+    return _words[len(_words) - 1];
+}
+export function keep(u64[]&& v) -> span<const u64> {
+    push(_longs, move(v));
+    return _longs[len(_longs) - 1];
+}
+
+export function keep(char*[]&& v) -> span<char* const> {
+    push(_name_pointers, move(v));
+    return _name_pointers[len(_name_pointers) - 1];
+}
+
+// The rows as a NameTable.
+export function keep(string[][]&& rows) -> NameTable {
+    push(_names, move(rows));
+    char*[] pointers;
+    u32[] start = [0];
+    for _names[len(_names) - 1] : row {
+        for row : n { push(pointers, data(n)); }
+        push(start, u32(len(pointers)));
+    }
+    NameTable t;
+    t.names = keep(move(pointers));
+    t.start = keep(move(start));
+    return t;
+}
+
+// Append [lo, hi] to one value's range list, built in ascending order, merging it with
+// the last range when they touch. Ranges arriving out of order or overlapping mean the
+// file is not the shape the reader assumes, so that panics.
+export function append_range(u32[]* l, u32 lo, u32 hi) {
+    size_t n = len(l);
+    if (n > 0) {
+        u32 last = (*l)[n - 1];
+        if (lo <= last) { panic(`ucd_tables: range {lo}..{hi} overlaps or precedes one ending at {last}`); }
+        if (lo == last + 1) {
+            (*l)[n - 1] = hi;
+            return;
+        }
+    }
+    push(l, lo);
+    push(l, hi);
+}
+
+// One RangeTable from each value's list of ranges (as append_range builds them).
+export function pack_ranges(u32[][] lists) -> RangeTable {
+    u32[] pairs;
+    u32[] starts = [0];
+    for lists : l {
+        for l : x { push(pairs, x); }
+        push(starts, u32(len(pairs) / 2));
+    }
+    RangeTable t;
+    t.pairs = keep(move(pairs));
+    t.starts = keep(move(starts));
+    return t;
+}
+
+// Per-value ranges of a codepoint -> value-index array (CODEPOINT_LIMIT entries).
+export function ranges_by_value(u16[] vals, size_t nvalues) -> RangeTable {
+    u32[][] lists;
+    resize(lists, nvalues);
+    u32 run_lo = 0;
+    for 1..=CODEPOINT_LIMIT : cp {
+        if (cp < CODEPOINT_LIMIT && vals[cp] == vals[run_lo]) { continue; }
+        append_range(&lists[vals[run_lo]], run_lo, cp - 1);
+        run_lo = cp;
+    }
+    return pack_ranges(lists);
+}
+
+// Number of codepoints value `v` has in a RangeTable.
+function _value_codepoints(const RangeTable* t, size_t v) -> u64 {
+    u64 n = 0;
+    for t.starts[v]..t.starts[v + 1] : r { n += t.pairs[2 * r + 1] - t.pairs[2 * r] + 1; }
+    return n;
+}
+
+// Check a table against the totals its source file states, for the totals whose value
+// has `columns` columns (a file can total another property's values too, as
+// DerivedCoreProperties totals Indic_Conjunct_Break's). A value the names do not know,
+// or a count that differs, panics: the file was read wrong, and the generator says so.
+export function verify_totals(string_view rel, const RangeTable* t, const NameTable* names, size_t columns) {
+    for ucd_totals(rel) : total {
+        if (len(total.fields) != columns) { continue; }
+        u16 v = value_index(names, total.fields[columns - 1]);
+        u64 have = _value_codepoints(t, v);
+        if (have != total.count) {
+            panic(`ucd_tables: {rel} says {total.fields[columns - 1]} has {total.count} codepoints, the table has {have}`);
+        }
+    }
+}
+
+// Two-stage lookup of a codepoint -> value-index array; every value must fit a u8.
+export function two_stage(u16[] vals) -> StageTable {
+    u16[] stage1;
+    u8[] stage2;
+    umap<u64, u16> seen;   // block hash -> first stored block with it
+    for 0..(CODEPOINT_LIMIT >> 8) : block {
+        size_t base = block * 256;
+        u64 h = 14695981039346656037;   // FNV-1a over the block's values
+        for 0..256 : k {
+            u16 v = vals[base + k];
+            if (v > 255) { panic("ucd_tables: two_stage value over 255"); }
+            h = (h ^ v) * 1099511628211;
+        }
+        u16 idx = 0;
+        if (try_get(seen, h, &idx)) {
+            size_t stored = idx;
+            stored *= 256;
+            for 0..256 : k {
+                if (stage2[stored + k] != vals[base + k]) { panic("ucd_tables: two_stage hash collision"); }
+            }
+        } else {
+            idx = u16(len(stage2) / 256);
+            set(seen, h, idx);
+            for 0..256 : k { push(stage2, u8(vals[base + k])); }
+        }
+        push(stage1, idx);
+    }
+    StageTable t;
+    t.stage1 = keep(move(stage1));
+    t.stage2 = keep(move(stage2));
+    return t;
+}
+
+// The values of an enumerated property in PropertyValueAliases.txt order, each as its
+// names (short name first, then the long name and any further aliases). Lines whose
+// comment lists members (`# Ll | Lm | Lo | Lt | Lu`) are groupings, not values, and are
+// returned by property_groupings instead.
+export function property_values(string_view prop) -> NameTable {
+    string[][] out;
+    for ucd_lines("PropertyValueAliases.txt") : line {
+        if (line.fields[0] != prop || find(line.comment, '|') != NPOS) { continue; }
+        string[] names;
+        for 1..len(line.fields) : i { push(names, line.fields[i]); }
+        push(out, move(names));
+    }
+    return keep(move(out));
+}
+
+export function property_groupings(string_view prop) -> GroupTable {
+    string[][] names;
+    string[][] members;
+    for ucd_lines("PropertyValueAliases.txt") : line {
+        if (line.fields[0] != prop || find(line.comment, '|') == NPOS) { continue; }
+        string[] row;
+        for 1..len(line.fields) : i { push(row, line.fields[i]); }
+        push(names, move(row));
+        string[] of;
+        for split(line.comment, '|') : m { push(of, string(trim(m))); }
+        push(members, move(of));
+    }
+    GroupTable t;
+    t.names = keep(move(names));
+    t.members = keep(move(members));
+    return t;
+}
+
+// Index of `name` among the values' names; panics when absent (the UCD names a value
+// its own alias file does not list).
+export function value_index(const NameTable* values, string_view name) -> u16 {
+    for 0..len(values) : v {
+        for 0..name_count(values, v) : k { if (name_at(values, v, k) == name) { return u16(v); } }
+    }
+    panic(`ucd_tables: unknown property value '{name}'`);
+}

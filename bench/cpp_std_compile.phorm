@@ -32,12 +32,18 @@
 // not. Crediting phorm for the pool in a column next to two single-threaded compilers
 // compares different machines, so the pool is off unless --parallel says otherwise. It is
 // worth reporting, just labelled: parallel and serial differed by ~2x on this corpus.
-import std;
+import string;
+import array;
+import umap;
+import oset;
+import result;
+import os;          // parse_int
 import process;
 import args;
 import fs;
-import pipeline;    // powercfg_pin, run_pinned_ex, trimmed_mean, cov_pct, record_round,
-                    // render_table, phorm_exe, _win, split_csv
+import pipeline;    // powercfg_pin, run_pinned_ex, record_round, render_table, phorm_exe,
+                    // _win, split_csv
+import stats;       // trimmed_mean, cov_pct
 import ladder_fit;  // fit_exponent / shape_of_series -- shared with the other ladder drivers
 import phorm_build; // exe_path: a runner's executable name
 import results_db;  // tu_result: this run recorded for a like-for-like before/after

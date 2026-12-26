@@ -145,7 +145,7 @@ function divider(Cell* c) -> void { c.sink += divides(c.c, divide_rounds()); }
 
 // `n` rounds of eight dependent adds.
 #noinline function add_chain(int n) -> i64 {
-    i64 result = i64(1);
+    i64 result = 1;
     #asm out(rax, result), in(ecx, n) {
         MOV eax, 1;
     add_loop:
@@ -171,7 +171,7 @@ function main() -> int {
     c.d =@ alloc(bytes); c.e =@ alloc(bytes); c.b =@ alloc(bytes);
     c.info =@ alloc(size_t(M) * 8);
     c.c =@ alloc(64);
-    u64 lcg = u64(0x9E3779B97F4A7C15);
+    u64 lcg = 0x9E3779B97F4A7C15;
     for 0..N * M : k {
         lcg = lcg * u64(6364136223846793005) + u64(1442695040888963407);
         const double u = double(lcg >> 11) * (1.0 / 9007199254740992.0);
@@ -183,22 +183,22 @@ function main() -> int {
     c.c[4] = 1.0000001;
     c.sink = 0.0;
 
-    const string pin = powercfg_pin(u64(0));   // pinned by its launch command (start /affinity): no mask here
-    i64 isink = i64(0);
+    const string pin = powercfg_pin(0);   // pinned by its launch command (start /affinity): no mask here
+    i64 isink = 0;
     for 0..REPS : r {
         restore(&c);
         bench_clobber(u8*(&c));
-        { ProfileZone z = ProfileZone("kernel"); kernel(&c); }
+        { ProfileZone z = "kernel"; kernel(&c); }
         restore(&c);
         bench_clobber(u8*(&c));
-        { ProfileZone z = ProfileZone("memory"); memory(&c); }
+        { ProfileZone z = "memory"; memory(&c); }
         restore(&c);
         bench_clobber(u8*(&c));
-        { ProfileZone z = ProfileZone("three"); memory_three(&c); }
+        { ProfileZone z = "three"; memory_three(&c); }
         bench_clobber(u8*(&c));
-        { ProfileZone z = ProfileZone("divider"); divider(&c); }
+        { ProfileZone z = "divider"; divider(&c); }
         bench_clobber(u8*(&c));
-        { ProfileZone z = ProfileZone("clock"); isink += add_chain(ADD_ROUNDS); }
+        { ProfileZone z = "clock"; isink += add_chain(ADD_ROUNDS); }
     }
     powercfg_restore(pin);
 

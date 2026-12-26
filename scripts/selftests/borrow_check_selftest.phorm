@@ -720,6 +720,54 @@ function main() -> int {
                "function parse() -> Doc { Doc d; string t = make(); d.words = split(t, ','); return d; }\n"
                "function main() -> int { Doc d = parse(); return int(len(d.words)) - 3; }\n",
         "this returns a pointer into `t`");
+    // Only `return d;` builds the local in the result's own place. Moved into a variant's
+    // payload or a struct literal's field, `d` is relocated, and a short string's bytes
+    // live inline in it (SSO): the views into `d.text` are left pointing at the old copy.
+    fails += refuses_saying(dir, "bc_return_self_view_moved_into_variant",
+        "import result;\n"
+               "struct Doc { string text; string_view[] words; };\n"
+               "function parse() -> Result<string, Doc> {\n"
+               "    Doc d; d.text = make(); d.words = split(d.text, ',');\n"
+               "    return Result<string, Doc>::ok(move(d));\n"
+               "}\n"
+               "function main() -> int {\n"
+               "    Result<string, Doc> r = parse();\n"
+               "    return r.tag == Result<string, Doc>::ok ? int(len(r.ok.words)) - 3 : 1;\n"
+               "}\n",
+        "this returns a pointer into `d`");
+    fails += refuses_saying(dir, "bc_return_self_view_moved_into_literal",
+        "struct Doc { string text; string_view[] words; };\n"
+               "struct Pair { Doc doc; int n; };\n"
+               "function parse() -> Pair {\n"
+               "    Doc d; d.text = make(); d.words = split(d.text, ',');\n"
+               "    return Pair{ move(d), 3 };\n"
+               "}\n"
+               "function main() -> int { Pair p = parse(); return int(len(p.doc.words)) - p.n; }\n",
+        "this returns a pointer into `d`");
+    fails += refuses_saying(dir, "bc_return_self_view_copied_into_variant",
+        "import result;\n"
+               "struct Doc { string text; string_view[] words; };\n"
+               "function parse() -> Result<string, Doc> {\n"
+               "    Doc d; d.text = make(); d.words = split(d.text, ',');\n"
+               "    return Result<string, Doc>::ok(d);\n"
+               "}\n"
+               "function main() -> int {\n"
+               "    Result<string, Doc> r = parse();\n"
+               "    return r.tag == Result<string, Doc>::ok ? int(len(r.ok.words)) - 3 : 1;\n"
+               "}\n",
+        "this returns a pointer into `d`");
+    fails += refuses_saying(dir, "bc_return_other_view_in_variant",
+        "import result;\n"
+               "struct Doc { string text; string_view[] words; };\n"
+               "function parse() -> Result<string, Doc> {\n"
+               "    Doc d; string t = make(); d.words = split(t, ',');\n"
+               "    return Result<string, Doc>::ok(move(d));\n"
+               "}\n"
+               "function main() -> int {\n"
+               "    Result<string, Doc> r = parse();\n"
+               "    return r.tag == Result<string, Doc>::ok ? int(len(r.ok.words)) - 3 : 1;\n"
+               "}\n",
+        "this returns a pointer into `t`");
     // A string returned from a named place is a copy: it points into nothing of the
     // temporary it was copied out of (scripts/modules/bindgen_parse's peek_text).
     fails += accepts(dir, "bc_return_copy",

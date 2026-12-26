@@ -11,6 +11,14 @@ import testkit;
 i64 g_own_counter = 0;
 i64 g_own_other = 0;
 
+// Arrays worth a vector loop start on a cache line, whatever is declared around them.
+struct Lanes { double<8> x; double<8> y; }
+double<64> g_own_lanes;
+bool g_own_odd = false;
+Lanes g_own_struct;
+
+function past_line(const double* p) -> int { return int(bit_cast<i64>(p) & 63); }
+
 function main() -> int {
     int fails = 0;
     fails += ok("the dependency is loaded", !global_align_touch());
@@ -23,5 +31,8 @@ function main() -> int {
     fails += eq_i("an atomic add on an own global", int(g_own_counter), 50);
     for 0..7 : i { atomic_fetch_add_at(&g_own_other, i64(3)); }
     fails += eq_i("through the atomic module too", int(atomic_load_at(&g_own_other)), 21);
+    fails += eq_i("an own array starts on a cache line", past_line(&g_own_lanes[0]), 0);
+    fails += eq_i("a struct of arrays too", past_line(&g_own_struct.x[0]), 0);
+    fails += eq_i("an imported array too", past_line(&g_align_lanes[0]), 0);
     return fails;
 }

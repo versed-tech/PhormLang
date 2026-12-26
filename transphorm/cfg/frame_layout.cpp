@@ -8,10 +8,15 @@
 #include <transphorm/macro_debug.h>
 #include <transphorm/op_registry.h>
 
+#include <platphorm/flag_registry.h>   // frame-align-once
+
 #include <string>
 #include <stdexcept>
 #include <cstdlib>
 #include <cstdio>
+
+static Flag kFrameAlignOnce{"frame-align-once", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "size the frame with one rounding over the frame and the callee-saved pushes, not a 16-byte round then 8 more"};
 
 
 void FrameLayout::patchPrologue(Function& fn, int64_t subAmount, int32_t rbpDisp,
@@ -100,15 +105,22 @@ size_t FrameLayout::finalize(CFG& cfg, size_t localsAndSpillsBytes) {
     // 16-byte alignment: post-`push rbp` RSP must be 0 mod 16 ahead of
     // any outgoing call. caller_RSP %16 = 8 (call pushed return addr) →
     // push rbp → 0 → sub newSize → -newSize, which must be ≡ 0 (mod 16).
-    if (newSize % 16 != 0) newSize = (newSize + 15) & ~size_t(15);
     // K GPR callee-saves are PUSHed between `push rbp` and `sub`,
     // dropping RSP by 8*K. Post-prologue RSP is then `-(8*K + newSize)`, which
-    // must be ≡ 0 (mod 16). With newSize 16-aligned above, K odd leaves it
-    // ≡ 8 — add 8 to flip the alignment back. K even is already aligned.
+    // must be ≡ 0 (mod 16): the smallest such newSize, one rounding. Rounding
+    // newSize to 16 first and then adding 8 for an odd K wasted 16 bytes whenever
+    // the size was ≡ 8 (fwd's 72-byte outgoing area with one push: 96, not 80).
     // K counts only the CSRs BETWEEN the frame-pointer push and the SUB
     // (interCsrPushCount): when RBP is itself a pushed GP CSR (frameless GP
     // allocation) it plays the frame-pointer push, so it is excluded here.
-    if (fn->frameBuilder.interCsrPushCount() % 2 != 0) newSize += 8;
+    const size_t pushedBytes = 8 * static_cast<size_t>(fn->frameBuilder.interCsrPushCount());
+    static const bool oneRounding = kFrameAlignOnce.asBool();
+    if (oneRounding) {
+        newSize += (16 - (newSize + pushedBytes) % 16) % 16;
+    } else {
+        if (newSize % 16 != 0) newSize = (newSize + 15) & ~size_t(15);
+        if (pushedBytes % 16 != 0) newSize += 8;
+    }
     fn->stackSize = newSize;
 
     // Frame-pointer omission: the SUB reserves N_f = newSize + 8.

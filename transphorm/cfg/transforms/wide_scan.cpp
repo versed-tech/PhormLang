@@ -40,6 +40,21 @@
 
 static const char* const kTag = "WideScan";
 
+static Flag kWideScanRunningOr{"wide-scan-running-or", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "wide scan: OR each window's vector mask into one register as it is made and compute the masks again on a hit, "
+    "instead of holding every window's"};
+
+static Flag kWideScanPlainWindows{"wide-scan-plain-windows", FlagTier::Tuning, CacheImpact::ModuleOutput, 32,
+    "wide scan: windows the plain loop runs, from each entry, before it hands off to the wide loop; 0 enters the "
+    "wide loop at once where it handles its candidates too"};
+
+// The windows a plain loop runs before it hands off to a wide one of U: where it goes first
+// whatever the flag says (no candidate loop), an iteration's worth.
+static int plainWindowsFor(int U) {
+    static const int plain = static_cast<int>(kWideScanPlainWindows.asInt());
+    return plain > 0 ? plain : U;
+}
+
 // Pages: the granule a mapped byte vouches for (wide_scan.h, LOADS).
 static const int64_t kPage = 4096;
 
@@ -201,7 +216,7 @@ static const char* planCandLoop(CFG& cfg, WideScanPlan& p) {
     return nullptr;
 }
 
-const char* readScanLatch(const CFGBlock* H, const CFGBlock* Lt, VReg iv, VReg ivNext,
+const char* readScanLatch(const BasicBlock* again, const CFGBlock* Lt, VReg iv, VReg ivNext,
                           const std::unordered_map<VReg, const Instruction*>& defIns,
                           const std::unordered_map<VReg, VReg>& alongScan, int U, ScanLatch& out) {
     // The def a value has on the scan cycle: through copies, and through a latch phi to its
@@ -244,14 +259,15 @@ const char* readScanLatch(const CFGBlock* H, const CFGBlock* Lt, VReg iv, VReg i
     const Instruction& lcmp = lins[lins.size() - 3];
     if (ljmp.op != Op::X86_JMP || lcmp.op != Op::CMP_RR || lcmp.operandBytes() != 8)
         return "the latch is not a full-width `cmp; jcc; jmp`";
-    const bool contJbe = ljcc.op == Op::X86_JBE && ljcc.targetBlock == H->irBlock;
-    const bool exitJa  = ljcc.op == Op::X86_JA && ljmp.targetBlock == H->irBlock;
+    const bool contJbe = ljcc.op == Op::X86_JBE && ljcc.targetBlock == again;
+    const bool exitJa  = ljcc.op == Op::X86_JA && ljmp.targetBlock == again;
     if (!contJbe && !exitJa) return "the latch does not continue on `<=u`";
     if (!ivPlus(lcmp.rs1, out.latchOff)) return "the latch does not compare the IV plus a constant";
     out.bound = lcmp.rs2;
     // K and the entry guard as imm32 compares.
     const int64_t K = out.step * (U - 1) + out.latchOff - out.step;
-    if (K < 0 || K + out.step * U > 0x7fffffff) return "the window bound does not fit an imm32";
+    if (K < 0 || K + out.step * U > 0x7fffffff || out.step * plainWindowsFor(U) + out.latchOff > 0x7fffffff)
+        return "the window bound does not fit an imm32";
     return nullptr;
 }
 
@@ -293,7 +309,7 @@ static const char* planWideScan(CFG& cfg, LoopInfo* L, ScalarEvolution& sev,
     p.mask = eb.lhs;
 
     ScanLatch sl;
-    if (const char* why = readScanLatch(H, Lt, p.iv, p.ivNext, defIns, {}, U, sl)) return why;
+    if (const char* why = readScanLatch(H->irBlock, Lt, p.iv, p.ivNext, defIns, {}, U, sl)) return why;
     p.step = sl.step;
     p.latchOff = sl.latchOff;
     p.bound = sl.bound;
@@ -352,6 +368,20 @@ static const char* planWideScan(CFG& cfg, LoopInfo* L, ScalarEvolution& sev,
             p.loads.push_back(WideLoad{ bi, k, span });
         }
     }
+    // W leaves through a copy of the latch for its last window (WXL), which computes the
+    // latch's values again but none of the path's.
+    std::unordered_set<VReg> pathDefs;
+    for (CFGBlock* b : p.path)
+        for (const Instruction& in : b->irBlock->instructions)
+            if (const VReg d = InstrAccess::getDef(in); x64::isVirtualReg(d) && d != p.iv && b != Lt)
+                pathDefs.insert(d);
+    for (const Instruction& in : Lt->irBlock->instructions) {
+        VRegList us;
+        InstrAccess::getAllUses(in, us);
+        for (VReg u : us)
+            if (pathDefs.count(u)) return "the latch reads a value of the scan path";
+    }
+
     p.header = H;
     p.preheader = P;
     p.test = T;
@@ -437,12 +467,14 @@ struct WideScanBuild {
     NewCfgBlock WSE{}, WXL{}, LJ{};
     VReg w{}, x{}, xn{}, wnS{}, eNext{}, wlast{}, j{}, lim{};
     bool lFirst{};
+    int plainW{};                   // the windows L runs before it hands off
     bool entryBound{};
     NewCfgBlock LC{};
     VReg eIv{};
     VReg limE{};
     std::vector<VReg> masks{}, atSerial{};
     VReg anyMask{};
+    bool remask{};                  // W keeps no window's mask: W0 computes them again
     std::vector<PhiFixup> added{};
     std::vector<std::pair<BasicBlock*, VReg>> exits{};
     NewCfgBlock WKL{};
@@ -494,15 +526,16 @@ void WideScanBuild::setup() {
     j = minter.mintLike(p.iv);
     lim = minter.mint(8, false);
 
-    // WITHOUT THE CANDIDATE LOOP, L goes first and earns W. Every entry -- the first, and
-    // each return from the candidate path -- runs L, which hands its next window to W after
-    // U of them (LC, below).
-    // Re-entering W straight after a candidate would re-test windows the iteration that found
-    // it already passed, and where hits are dense that is the whole cost (regex's `the` over
-    // prose: 0.75x of the plain scan). So a dense scan stays in L, and a sparse one pays
-    // U single windows after each hit -- about one wide iteration.
-    lFirst = !p.candLoop;
-    // How L hands off after U windows: a counter on its latch (wide.count), or its latch
+    // L goes first and earns W. Every entry -- the first, and each return from L's candidate
+    // path -- runs L, which hands its next window to W after plainW of them (LC, below).
+    // Without the candidate loop, re-entering W straight after a candidate would re-test windows
+    // the iteration that found it already passed, and where hits are dense that is the whole
+    // cost (regex's `the` over prose: 0.75x of the plain scan). With it, a function that scans
+    // to its next match is entered once a match, and one that finds it in the first windows
+    // would pay for U of them, the bitmap and the walk. W, once reached, keeps its candidates.
+    lFirst = !p.candLoop || kWideScanPlainWindows.asInt() > 0;
+    plainW = plainWindowsFor(U);
+    // How L hands off after plainW windows: a counter on its latch (wide.count), or its latch
     // comparing with a bound set once per entry and a hand-off block on its exit edge.
     static const bool entryBoundFlag = kWideScanEntryBound.asBool();
     entryBound = entryBoundFlag;
@@ -644,11 +677,27 @@ void WideScanBuild::buildWideLoop() {
     // need keeps one live across the loop.
     WI.ir->instructions.push_back(Instr::phi(x, {}));
     atSerial.assign(U, NO_REG);
+    // Vector masks go into one running OR, each window's register free for the next: eight held
+    // for a tree, and for a hit to read, are more than the six vector registers a Win64 function
+    // may use without saving, and the function around W, entered once a match, saves them on
+    // every call. A hit computes them again (W0). Scalar masks keep the tree, whose
+    // general registers are not the scarce ones.
+    static const bool runningOr = kWideScanRunningOr.asBool();
+    remask = vec && runningOr;
     for (int k = 0; k < U; ++k) {
         VReg ivk = NO_REG;
-        masks.push_back(windowAt(x, k, WI.ir, ivk));
+        const VReg m = windowAt(x, k, WI.ir, ivk);
+        if (!remask) {
+            masks.push_back(m);
+        } else if (k == 0) {
+            anyMask = m;
+        } else {
+            const VReg acc = minter.mintVector(p.vecBytes);
+            WI.ir->instructions.push_back(vexOp(Op::VPOR_RR, acc, anyMask, m, p.vecBytes));
+            anyMask = acc;
+        }
     }
-    anyMask = orTree(masks, vec, p.vecBytes, minter, WI.ir->instructions);
+    if (!remask) anyMask = orTree(masks, vec, p.vecBytes, minter, WI.ir->instructions);
 
     exits = { { WG.ir, eIv }, { WPH.ir, eIv } };
     if (lFirst) exits.push_back({ pre, p.ivEntry });
@@ -672,7 +721,7 @@ void WideScanBuild::buildWideLoop() {
 
 // THE CANDIDATE LOOP: a BITMAP of the windows with a candidate, walked lowest
 // first, and one copy of the candidate path -- native's shape. W0 builds the bitmap
-// from the U masks still in registers. WT is the walk's one header: an empty
+// from the U masks. WT is the walk's one header: an empty
 // bitmap goes on to W's latch; else WP takes k = tzcnt, recomputes window k at
 // x + k*S (the scan path cloned at that position, its mask and anything else the
 // candidate path reads) and enters the copy. The copy's way back to the outer latch
@@ -709,10 +758,11 @@ void WideScanBuild::buildCandidateLoop() {
     // and each mask stored to its slot.
     VReg bm0 = NO_REG;
     for (int k = 0; k < U; ++k) {
-        VReg mk = masks[k];
+        VReg ivk = NO_REG;
+        VReg mk = remask ? windowAt(x, k, W0.ir, ivk) : masks[k];
         if (vec) {
             const VReg mm = minter.mint(8, false);
-            W0.ir->instructions.push_back(moveMask(mm, masks[k], p.vecBytes));
+            W0.ir->instructions.push_back(moveMask(mm, mk, p.vecBytes));
             mk = mm;
         }
         W0.ir->instructions.push_back(Instr::mov_mr_slot(maskSlot(k), mk, 8));
@@ -892,8 +942,8 @@ void WideScanBuild::buildEntry() {
     LJ.ir->instructions.push_back(Instr::phi(j, {}));
     if (lFirst && entryBound) {
         // L runs window j, and after window iv continues while iv + c <= Bd. Comparing
-        // with Bd' = min(Bd, j + K) instead, K = S(U-2) + c, it runs exactly windows j ..
-        // j + (U-1)S before leaving -- native's latch, one compare a window. LC, on the
+        // with Bd' = min(Bd, j + S(N-2) + c) instead, N = plainW, it runs exactly windows j ..
+        // j + (N-1)S before leaving -- native's latch, one compare a window. LC, on the
         // exit edge, compares with Bd once: still in bounds is the hand-off to W from L's
         // next window, else L's real exit. LJ dominates the latch, so Bd' needs no phi.
         auto& lins = p.latch->irBlock->instructions;
@@ -902,7 +952,7 @@ void WideScanBuild::buildEntry() {
             throw std::logic_error(std::string("wide-scan: ") + cfg.function->name.c_str() +
                                    ": the scan latch no longer compares with its bound at " + blockId(p.latch));
         const VReg reach = minter.mint(8, false), bdE = minter.mint(8, false);
-        LJ.ir->instructions.push_back(full(Instr::add_ri(reach, j, K)));
+        LJ.ir->instructions.push_back(full(Instr::add_ri(reach, j, S * (plainW - 2) + p.latchOff)));
         LJ.ir->instructions.push_back(full(Instr::cmp_rr(p.bound, reach)));
         Instruction mn{Op::CMOVA_RR};   // bdE = Bd > reach ? reach : Bd
         mn.rd = bdE;
@@ -931,7 +981,7 @@ void WideScanBuild::buildEntry() {
         }
     }
     // LC: L's latch, where its continue edge went -- one more window cleared since L was
-    // entered; after U of them, W from L's next window (eIv is L's stepped IV).
+    // entered; after plainW of them, W from L's next window (eIv is L's stepped IV).
     const VReg cnt = minter.mint(8, false), cntNext = minter.mint(8, false), cntZero = minter.mint(8, false);
     if (lFirst && !entryBound) {
         LJ.ir->instructions.push_back(full(Instr::mov_ri(cntZero, 0)));
@@ -942,7 +992,7 @@ void WideScanBuild::buildEntry() {
             throw std::logic_error(std::string("wide-scan: ") + cfg.function->name.c_str() +
                                    ": the scan latch has no edge to its header at " + blockId(p.latch));
         LC.ir->instructions.push_back(full(Instr::add_ri(cntNext, cnt, 1)));
-        LC.ir->instructions.push_back(full(Instr::cmp_ri(cntNext, U)));
+        LC.ir->instructions.push_back(full(Instr::cmp_ri(cntNext, plainW)));
         LC.ir->instructions.push_back(Instr::jb(hdr));
         LC.ir->instructions.push_back(Instr::jmp(WG.ir));
         hdr->instructions.insert(hdr->instructions.begin(), Instr::phi(cnt, {}));
@@ -1038,6 +1088,8 @@ size_t widenScanLoops(CFG& cfg, AnalysisManager& am) {
     if (!on && !cfgDebugActive()) return 0;
     if (U < 2 || U > 16)
         throw std::invalid_argument("wide-scan-windows must be 2..16, got " + std::to_string(U));
+    if (kWideScanPlainWindows.asInt() < 0 || kWideScanPlainWindows.asInt() > 256)
+        throw std::invalid_argument("wide-scan-plain-windows must be 0..256");
     const char* fname = cfg.function->name.c_str();
     am.getResult<LoopAnalysis>(cfg);
     am.getResult<DominanceAnalysis>(cfg);

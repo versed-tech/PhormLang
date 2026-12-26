@@ -6,6 +6,7 @@
 
 import std;
 import unicode_ucd;
+import ucd_tables;
 
 // Property `prop` (its PropertyValueAliases short name) from file `rel`, whose rows are
 // `codepoints ; [prefix ;] value`: `column` is the field holding the value, and a row

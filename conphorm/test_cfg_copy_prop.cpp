@@ -9,6 +9,9 @@
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
 
+#include <cstdint>
+#include <string>
+
 TEST_CASE("CopyProp: No copies", "[cfg][copy_prop]") {
     Runtime rt;
     auto cfg = buildCFGForMain(rt, kXPlusOneMain);
@@ -166,4 +169,58 @@ TEST_CASE("CopyProp Exec: Multiple returns with copies", "[cfg][copy_prop][exec]
     )", g_testOptLevel);
     REQUIRE(result.has_value());
     REQUIRE(result.value() == 20);  // 10 + 10
+}
+
+// An array literal of `rows` constructor calls whose rows share their constants, as a
+// generated data module is; main returns 0 when every row reads back. `attr` goes on the
+// constructor.
+static std::string tableProgram(int rows, const char* attr) {
+    std::string lits;
+    int64_t want = 0;
+    for (int i = 0; i < rows; ++i) {
+        lits += "        Tile(" + std::to_string(i % 7) + ".0, " + std::to_string(i % 5) +
+                ".0, 1.5, " + std::to_string(i) + "),\n";
+        want += i + (i % 7) * 1000 + i % 5;
+    }
+    return std::string(R"(
+        import array;
+        struct Tile { float a; float b; float c; int k; };
+        )") + attr + R"( function Tile(float a, float b, float c, int k) -> Tile {
+            Tile t;
+            t.a = a * 0.5;
+            t.b = b * 0.5;
+            t.c = c;
+            t.k = k;
+            return t;
+        }
+        #noinline function build() -> Tile[] {
+            Tile[] t = [
+)" + lits + R"(            ];
+            return t;
+        }
+        function main() -> int {
+            Tile[] t = build();
+            int s = 0;
+            for 0..int(len(t)) : i {
+                s += t[i].k + int(t[i].a * 2.0) * 1000 + int(t[i].b * 2.0);
+            }
+            return s == )" + std::to_string(want) + R"( ? 0 : 1;
+        }
+    )";
+}
+
+// Each row copies the constants it shares with the others. The copies are retired, so a row
+// is its four stores and little else; kept, they are all held across the literal's `alloc`
+// and a row is about seven instructions.
+TEST_CASE("CopyProp: a table's rows do not each hold their shared constants", "[cfg][copy_prop]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the constructor inlines at -O2
+    const int rows = 240;
+    const std::string body = functionAsm(asmOfZeroExit(tableProgram(rows, "")), "build@");
+    REQUIRE(!body.empty());
+    CHECK(countOf(body, "\n") < static_cast<size_t>(5 * rows));
+}
+
+// The rows are calls' results here, each in a stack slot of its own until the `alloc`.
+TEST_CASE("Regalloc Exec: a table of rows built by calls reads back", "[cfg][regalloc][exec]") {
+    requireRunsClean(tableProgram(240, "#noinline").c_str(), 0);
 }

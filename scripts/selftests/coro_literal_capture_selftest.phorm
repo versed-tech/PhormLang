@@ -41,15 +41,13 @@ function main() -> int {
     string s = "a captured string long enough to live on the heap";
     auto c2 = coroutine () -> int { yield int(len(s)); };
     int y2;
-    try_get(resume(c2).Value, &y2);
-    fails += eq_i("coroutine literal capturing a string", y2, 49);
+    fails += eq_i("coroutine literal capturing a string", try_get(resume(c2).Value, &y2) ? y2 : -1, 49);
 
     g_arr = mkA(1, 2);
     auto c3 = coroutine () -> int { yield int(len(g_arr)); };
     push(g_arr, 3);
     int y3;
-    try_get(resume(c3).Value, &y3);
-    fails += eq_i("coroutine literal reads a global's current value", y3, 3);
+    fails += eq_i("coroutine literal reads a global's current value", try_get(resume(c3).Value, &y3) ? y3 : -1, 3);
 
     int[] w = mkA(3, 4);
     fails += eq_i("coroutine literal capturing a pointer parameter", sum_via_literal(&w), 7);

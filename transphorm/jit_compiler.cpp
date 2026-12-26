@@ -38,6 +38,7 @@
 #include <transphorm/cfg/analyses/vreg_audit.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/transforms/emit_passes.h>
+#include <transphorm/cfg/transforms/lea_base_fold.h>
 
 #include <chrono>                        // compile-timing (PHORM_COMPILE_TIMINGS)
 #include <cstring>
@@ -892,6 +893,11 @@ JitSelfEmitResult emitFunction(Function& func, JitEmitContext& emitCtx) {
     // shrinks 4 per MOV-0, 2-addr can add a MOV per arith op).
     uint64_t _passT = ctStep ? pcNowNs() : 0;
     { EMIT_TIME("pass1_lowerRuntimeOps");    emitLowerRuntimeOps(func, emitCtx); }
+    // The frame addresses LeaBaseFold left for this point: lowering has just made their
+    // MEM_COPY / MEM_ZERO uses into moves it can rebase (FLAG_FOLD_AFTER_LOWERING). Those
+    // were proved dead at the return already, so the return answer is not asked: true, the
+    // conservative one.
+    { EMIT_TIME("pass1b_leaBaseFold");       foldLeaBaseIntoMem(func, LeaFoldStage::AfterLowering, true); }
     { EMIT_TIME("pass2_cursorIndepRewrite"); emitCursorIndependentRewrites(func); }
     { EMIT_TIME("pass2b_elideLeafFrame");    emitElideLeafFrame(func); }
     { EMIT_TIME("pass3_2addrConvert");       emit2AddrConvert(func); }

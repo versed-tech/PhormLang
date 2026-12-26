@@ -382,6 +382,8 @@ std::optional<std::string> FormatInstrRun::vecAlu() {
                    immStr(in.imm);
         case FK::EVEX_VEC_FROM_K:
             return two(xname(in.rd, vecBytes), kname(in.rs1));
+        case FK::EVEX_COMPRESS_RR:
+            return two(xname(in.rd, vecBytes), xname(in.rs1, vecBytes));
         case FK::KMASK_MEM_LOAD:
             return two(kname(in.rd), fmtMem(in, mbase, midx));
         case FK::KMASK_MEM_STORE:

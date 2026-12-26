@@ -5,6 +5,7 @@
 #include <transphorm/diagnostic.h>
 #include <transphorm/ISymbol.h>
 #include <transphorm/lexer.h>
+#include <transphorm/signature_pattern.h>
 #include <transphorm/type_info.h>
 
 class TypeRegistry;
@@ -112,8 +113,13 @@ public:
     std::filesystem::path sourcePath_;  // Path of source file being parsed
     ISymbol moduleName_;  // Module name when compiling via phorm -c (empty for scripts)
     std::unordered_set<ISymbol> genericFuncNames_;  // Names declared as function<T>
+    std::unordered_map<ISymbol, ISymbol> importAliases_;  // `import M as A;`: A to M
     uint32_t operatorDirectiveCounter_ = 0;  // Per-#operator-directive index in this module (identity for dedup)
     uint32_t literalDirectiveCounter_ = 0;   // Per-#literal-directive index — same conflict-as-error identity model
+
+    uint32_t registryHookCounter_ = 0;       // Per-#on_register-directive index, likewise
+    uint32_t traitRequirementsCounter_ = 0;  // Per-`#trait ... requires` index, likewise
+    std::vector<ISymbol> onRegisterParams_;  // The type parameters of the #on_register whose body is being parsed
 
     // Compile-time #if directive support
     int ifDirectiveDepth_ = 0;
@@ -186,6 +192,11 @@ public:
     // Push `stmt` onto a block's statement list, then the sibling declarations of a comma
     // declaration it began (reporting siblings left by a body that was no list's statement).
     void appendStatement(std::vector<std::unique_ptr<Node>>& list, std::unique_ptr<Node> stmt);
+    // Where only one declaration can stand: report the siblings waiting, if any, and drop them.
+    void refuseSiblings(const char* message);
+    // `$T a, b;` in a quote: the spliced type (null: none) on the declaration just parsed and on
+    // the siblings it left waiting.
+    void attachTypeSplice(Node& decl, std::unique_ptr<Node> typeSplice);
 
     // Generic type parameter scope: user name → TYPE_PARAM pointer (e.g., "B" → $0, "T" → $1)
     // Active only during parsing of a generic declaration's signature + body.
@@ -271,7 +282,9 @@ public:
     // A statement from a macro's text. The expansion of a decorator or a #graft lands
     // at a module's top level, so the top level's forms are accepted as well: `export`,
     // the `#on_entry` / `#on_exit` hooks, an `#inline` / `#noinline` declaration and `#assert`.
+    // One statement only: a declaration of several names is refused.
     std::unique_ptr<Node> parseSplicedStatement();
+    std::unique_ptr<Node> parseSplicedStatementBody();
     // `#inline` / `#noinline` / `#nodiscard` (one or more) and the `function` or `operator` they
     // mark, `current` on the first. Null when neither keyword follows (reported) or the
     // declaration did not parse.
@@ -309,9 +322,17 @@ public:
     // (`#addTrait<T> Array<T> "X";`) form. Shared by the top-level and
     // block-statement directive sites. Returns the diagnostic, empty on success.
     std::string parseAddTraitDirective();
+    std::string parseAddTraitTo();
+    std::unique_ptr<Node> parseAddTraitToValue();
     // Everything after `#trait`: `"NAME";` registers a user-defined trait. Same two sites,
     // same contract.
     std::string parseTraitDirective();
+    // ... and `<T> "NAME" requires SIGNATURE, ...;`, one that follows from T's functions.
+    std::string parseTraitRequirements();
+    // `operator ==(T, T) -> bool` or `hash(T) -> size_t`, over type parameters in scope, each of
+    // which it must use. False once reported, naming `directive`.
+    bool parseSignaturePattern(const std::string& directive, const std::vector<ISymbol>& typeParams,
+                               SignaturePattern& pattern);
 
     bool isInPrefixPosition() const;
     // A module-qualified operator starting at `current`: `mod.OP` (current is the module
@@ -383,6 +404,16 @@ public:
     TypeInfo::ConstPointer parseClosureType();
     TypeInfo::ConstPointer parseFunctionPointerType();
     TypeInfo::ConstPointer parseType();
+    // One `<N>` of a buffer type: its length, and the value parameter it names when it is one
+    // alone. `expr` is null when an error was reported.
+    struct BufferLength {
+        std::unique_ptr<Node> expr;
+        bool isValueParam = false;
+        size_t valueParamIdx = 0;
+    };
+    BufferLength parseBufferLength();
+    // The buffer of `length` elements of type `elem`.
+    TypeInfo::ConstPointer bufferOfLength(TypeInfo::ConstPointer elem, BufferLength length);
 
     // One argument of a generic argument list: `int` in `pool<int, 4>`, and
     // also the `4`. An integer literal there is a non-type (value) argument and
@@ -443,6 +474,9 @@ public:
     // `(` or `{`. The latter returns false when `expr` holds an error to return as it is.
     std::unique_ptr<Node> parsePrimaryIdentifier();
     std::unique_ptr<Node> tryParseGenericFnCall(const Token& tok, ISymbol identName);
+    // `mod.name<T>` after `mod` (a module or an import's alias), for a generic function of that
+    // module: `name<T>` carrying the module. Null with nothing consumed when it is not one.
+    std::unique_ptr<Node> tryParseQualifiedGenericFn(const Token& tok, ISymbol qualifier);
     bool parseParametricTypeExpr(const Token& tok, ISymbol identName,
                                  std::unique_ptr<Node>& expr);
     // After `Type::` for a type already resolved: its variant, or a scoped-alias cast.
@@ -544,6 +578,8 @@ public:
     std::unique_ptr<Node> parseDestructorDecl();
     // std::unique_ptr<Node> parseCloneDecl();  // Reserved: clone = byte-copy + constructor for now
     std::unique_ptr<Node> parseOperatorDecl();
+    bool parseOperatorSignature(ISymbol& lexeme, bool lexemeParsed, std::vector<ISymbol>* names,
+                                TypeInfo::Signature& params, Fixity& fixity);
     std::unique_ptr<Node> parseCoroutineFunctionDecl();
     std::unique_ptr<Node> parseActorFunctionDecl();
     std::unique_ptr<Node> parseExternDecl(ISymbol libraryPath);
@@ -570,8 +606,9 @@ public:
     // A directive in a statement list (a block's, a switch case's, a block expression's) into
     // `out`; false, nothing consumed, when the current token is not one.
     bool parseStatementDirective(std::vector<std::unique_ptr<Node>>& out);
-    // `#assert`, `#trait` or `#addTrait`, which a statement list and the top level take alike.
-    bool parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out);
+    // `#assert`, `#trait` or `#addTrait`, which a statement list and the top level take alike,
+    // but that only one `inBody` may mark the type a variable holds.
+    bool parseAssertOrTraitDirective(std::vector<std::unique_ptr<Node>>& out, bool inBody);
     std::unique_ptr<Node> parseBlockExpr();
     std::unique_ptr<Node> parseBlockExprBody();  // '{' already consumed
     std::unique_ptr<Node> parseBraceExpr();      // '{' already consumed; always a block expr
@@ -685,6 +722,7 @@ public:
     bool parseTopLevelDirective(Program* program);
     void parseOperatorDirective();
     void parseLiteralDirective(Program* program);
+    void parseOnRegisterDirective(Program* program);
     void parseTypeSuffixDirective(Program* program);
     bool atGlobalVarDecl();
 };

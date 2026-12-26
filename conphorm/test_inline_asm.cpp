@@ -3337,6 +3337,46 @@ TEST_CASE("#asm: VPMULLD multiplies eight i32 lanes, wrapping", "[asm][vec]") {
     REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
 }
 
+// VPBROADCASTW puts word 0 in every word of an xmm and of a ymm; VPMULLW keeps the low 16 bits
+// of each word's product.
+TEST_CASE("#asm: VPBROADCASTW fills the words, VPMULLW multiplies them, wrapping", "[asm][vec]") {
+    Strng src = R"(
+        import std;
+        function main() -> int {
+            u16* a = alloc(32);
+            u16* c = alloc(32);
+            u16* x = alloc(32);
+            for 0..16 : i {
+                a[i] = u16(i * 4099 + 7);
+                c[i] = 0;
+                x[i] = 0;
+            }
+            #asm in(rcx, a), in(r8, c), in(r10, x), clobber(r9, ymm0, ymm1, ymm2, ymm3) {
+                MOV r9d, 2018902793;
+                VMOVD xmm0, r9d;
+                VPBROADCASTW ymm1, xmm0;
+                VPBROADCASTW xmm3, xmm0;
+                VMOVDQU [r10], xmm3;
+                VMOVDQU ymm2, [rcx];
+                VPMULLW ymm2, ymm2, ymm1;
+                VMOVDQU [r8], ymm2;
+                VZEROUPPER;
+            }
+            // 2018902793 is 0x78560309: word 0 is 0x0309.
+            int bad = 0;
+            for 0..16 : i {
+                if (c[i] != ((i * 4099 + 7) * 0x0309) % 65536) { bad += 1; }
+                if (x[i] != (i < 8 ? 0x0309 : 0)) { bad += 1; }
+            }
+            free(a);
+            free(c);
+            free(x);
+            return bad;
+        }
+    )";
+    REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
+}
+
 // The masked stores write exactly the lanes whose mask lane has its sign bit set and leave
 // the rest of memory as it was: alternate lanes of an all-ones / zero mask, against a
 // buffer of -1s, at both element widths.
@@ -4179,6 +4219,95 @@ TEST_CASE("#asm: packed ops read a memory operand, and vptest sets ZF and CF", "
         }
     )";
     REQUIRE(Runtime().run(src, g_testOptLevel).value_or(-1) == 0);
+}
+
+TEST_CASE("#asm: a block that leaves the ymm upper halves dirty is cleaned up before a call and a return",
+          "[asm][vec][jit]") {
+    // The block is the functions' only 256-bit code, so none holds a 32-byte value and the
+    // finalize skipped them whole: the callee and the caller ran with dirty upper halves.
+    // `tidy` cleans up itself and gets no second one; `arm` is dirty on one path into its return.
+    const std::string src = R"(
+        #noinline function callee(i64 x) -> i64 { return x * 3; }
+        #noinline function calls(i64 x) -> i64 {
+            i64 y;
+            #asm out(rax, y), clobber(ymm0) { VPCMPEQB ymm0, ymm0, ymm0; VPMOVMSKB eax, ymm0; }
+            return callee(y + x) + 1;
+        }
+        #noinline function leaf(i64 x) -> i64 {
+            i64 y;
+            #asm out(rax, y), clobber(ymm0) { VPCMPEQB ymm0, ymm0, ymm0; VPMOVMSKB eax, ymm0; }
+            return y + x;
+        }
+        #noinline function tidy(i64 x) -> i64 {
+            i64 y;
+            #asm out(rax, y), clobber(ymm0) { VPCMPEQB ymm0, ymm0, ymm0; VPMOVMSKB eax, ymm0; VZEROUPPER; }
+            return y + x;
+        }
+        #noinline function arm(i64 x) -> i64 {
+            i64 y = 5;
+            if (x > 1) {
+                #asm out(rax, y), clobber(ymm0) { VPCMPEQB ymm0, ymm0, ymm0; VPMOVMSKB eax, ymm0; }
+            }
+            return y + x;
+        }
+        #noinline function narrow(i64 x) -> i64 {
+            i64 y;
+            #asm out(rax, y), clobber(xmm0) { VPCMPEQB xmm0, xmm0, xmm0; VPMOVMSKB eax, xmm0; }
+            return y + x;
+        }
+        function main() -> int {
+            const i64 m = 4294967295;
+            int bad = 0;
+            if (calls(1) != (m + 1) * 3 + 1) { ++bad; }
+            if (leaf(1) != m + 1) { ++bad; }
+            if (tidy(1) != m + 1) { ++bad; }
+            if (arm(1) != 6 || arm(2) != m + 2) { ++bad; }
+            if (narrow(1) != 65536) { ++bad; }
+            return bad;
+        }
+    )";
+    Runtime rt;
+    rt.codeDumpRequest.kind = "asm";
+    REQUIRE(rt.run(Strng(src.c_str(), src.size()), g_testOptLevel).value_or(-1) == 0);
+    auto cleans = [&](const char* fn) {
+        const std::string body = functionAsm(rt.codeDump(), fn);
+        REQUIRE(!body.empty());
+        UNSCOPED_INFO(body);
+        return countOf(body, "vzeroupper");
+    };
+    CHECK(cleans("calls@") == 1);
+    CHECK(cleans("leaf@") == 1);
+    CHECK(cleans("tidy@") == 1);
+    CHECK(cleans("arm@") >= 1);
+    CHECK(cleans("narrow@") == 0);
+}
+
+TEST_CASE("#asm: a 32-byte value live across a block holding a VZEROUPPER keeps its upper half",
+          "[asm][vec][regalloc][exec]") {
+    // The vector loop's splat of `c` is hoisted out of the outer loop, so it lives across the
+    // block. The block names ymm0 alone, but its VZEROUPPER zeroes the splat's upper half
+    // wherever it is held: from the second pass on, lanes 2 and 3 added 0. No legacy-SSE op in
+    // the block: one would have the compiler place a VZEROUPPER of its own and spill for that.
+    const std::string src = R"(
+        #noinline function passes(double* x, i64 n, double c, i64 times) -> i64 {
+            i64 sum = 0;
+            for 0..times : t {
+                i64 y;
+                #asm out(rax, y), clobber(ymm0) { VPCMPEQB ymm0, ymm0, ymm0; VPMOVMSKB eax, ymm0; VZEROUPPER; }
+                sum += y;
+                for 0..n : i { x[i] = x[i] + c; }
+            }
+            return sum;
+        }
+        function main() -> int {
+            double<64> x;
+            const i64 s = passes(x.begin(), 64, 1.0, 3);
+            int bad = s == 12884901885 ? 0 : 100;
+            for 0..64 : i { if (x[i] != 3.0) { ++bad; } }
+            return bad;
+        }
+    )";
+    REQUIRE(Runtime().run(Strng(src.c_str(), src.size()), g_testOptLevel).value_or(-1) == 0);
 }
 
 // VPERMD with its table in memory (math's t8 permutes): each dword lane the table's element its

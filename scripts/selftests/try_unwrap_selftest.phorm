@@ -50,7 +50,7 @@ function procIf(bool flag) -> R { if (flag) { int x = getValB(true)!; return R::
 // in loop
 int g_counter = 0;
 function getNext() -> R { ++g_counter; if (g_counter <= 3) { return R::ok(g_counter * 10); } return R::error("done"); }
-function sumUntilError() -> R { int total = 0; while (true) { int x = getNext()!; total += x; } return R::ok(total); }
+function sumUntilError() -> R { int total = 0; while (true) { int x = getNext()!; total += x; } }
 // chained pipeline
 function step1() -> R { return R::ok(10); }
 function step2(int x) -> R { return R::ok(x + 10); }

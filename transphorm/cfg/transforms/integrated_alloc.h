@@ -45,6 +45,8 @@
 #include <unordered_set>
 #include <vector>
 
+struct InvariantArgSlots;   // cfg/transforms/invariant_arg_slots.h
+
 
 // One copy/phi affinity edge: the partner vreg, and the block frequency of the
 // copy that relates the two. The frequency is gcc's `ira_allocno_copy::freq`
@@ -120,15 +122,25 @@ struct ClassState {
     BitVector mustBeCalleeSaved;  // size numVars; bit set = constrained
     VRegToColors forbiddenColors; // size numVars; empty = no forbid
     VRegToU32 forbidReason;       // parallel ForbidReason bits; empty = unrecorded
+    // The colours the across-call refinement alone forbids each value (refineAcrossCallConstraints):
+    // those of its crossed calls' writes no other rule refuses it. A value that finds no other
+    // seat may take one of them, saved around the calls that write it, as a must-callee value
+    // takes a caller-saved one (relaxedCrosserFallback). Empty = none.
+    VRegToColors relaxedLost;
     VRegToInt preferredColors;    // size numVars; -1 = no preferred
     BitVector spillAroundCall;    // size numVars; bit set = needs SPILL/RELOAD around CALLs
+    // The values that cross a call under no callee-saved requirement (yieldSeatsToBound): they
+    // colour as any other value, and are saved around a call that writes the colour they took.
+    BitVector savedAroundCalls;   // size numVars
 
     // Staging area : populated by the setters before colorClassIntegrated
     // runs (numVars unknown at that point). Entry expands these into the
     // dense forms above and clears them.
     VRegSet   pendingMustBeCalleeSaved;
+    VRegSet   pendingSavedAroundCalls;
     VRegToColors pendingForbiddenColors;
     VRegToU32 pendingForbidReason;   // parallel provenance for the above
+    VRegToColors pendingRelaxedLost;
     VRegToInt pendingPreferredColors;
 
     // Dense accessors. Out-of-range v returns the "absent" sentinel for
@@ -139,6 +151,7 @@ struct ClassState {
         return vi < colors.size() ? colors[vi] : -1;
     }
     ColorSet forbidOf(VReg v) const { return colorsOf(forbiddenColors, v); }
+    ColorSet relaxedLostOf(VReg v) const { return colorsOf(relaxedLost, v); }
     int      preferredColorOf(VReg v) const {
         size_t vi = v.num();
         return vi < preferredColors.size() ? preferredColors[vi] : -1;
@@ -154,10 +167,17 @@ struct ClassState {
     bool     mustBeCallee(VReg v) const {
         return hasCalleeSaved() && v.num() < mustBeCalleeSaved.size() && mustBeCalleeSaved.test(v.num());
     }
-    // spillAroundCall cleared for a colouring attempt: empty, or in a class with no callee-saved
-    // colour every value crossing a call, since no colour it can take survives one.
+    // savedAroundCalls from the set staged or recomputed for the current numVars.
+    void     setSavedAroundCalls(const VRegSet& s) {
+        savedAroundCalls = BitVector(numVars);
+        for (VReg v : s)
+            if (v.num() < numVars) savedAroundCalls.set(v.num());
+    }
+    // spillAroundCall cleared for a colouring attempt: savedAroundCalls, and in a class with no
+    // callee-saved colour every value crossing a call, since no colour it can take survives one.
     void     resetSpillAroundCall() {
-        spillAroundCall = BitVector(numVars);
+        spillAroundCall = BitVector(numVars);   // a spill round may have grown numVars
+        spillAroundCall |= savedAroundCalls;
         if (!callerSaved.empty() && !hasCalleeSaved()) spillAroundCall |= mustBeCalleeSaved;
     }
 };
@@ -171,6 +191,8 @@ struct AcrossCallConstraints {
     VRegToColors forbid;         // per-value forbidden colours
     VRegToU32 forbidReason;      // parallel ForbidReason bits; empty = unrecorded
     VRegSet   mustCalleeSaved;   // values still under the blanket rule
+    VRegToColors relaxedLost;    // per-value colours only the across-call refinement forbids
+    VRegSet   savedAroundCalls;  // values taken off the blanket rule with no forbid in its place
 };
 
 // Remove every RELOAD whose result nothing reads (phi arguments count as reads),
@@ -252,6 +274,10 @@ public:
     void setForbidReasonGpr(VRegToU32 m) { gpr_.pendingForbidReason = std::move(m); }
     void setForbidReasonXmm(VRegToU32 m) { xmm_.pendingForbidReason = std::move(m); }
     void setForbiddenColorsXmm(VRegToColors m) { xmm_.pendingForbiddenColors = std::move(m); }
+    void setSavedAroundCallsGpr(VRegSet s) { gpr_.pendingSavedAroundCalls = std::move(s); }
+    void setSavedAroundCallsXmm(VRegSet s) { xmm_.pendingSavedAroundCalls = std::move(s); }
+    void setRelaxedLostGpr(VRegToColors m) { gpr_.pendingRelaxedLost = std::move(m); }
+    void setRelaxedLostXmm(VRegToColors m) { xmm_.pendingRelaxedLost = std::move(m); }
     void setPreferredColorsGpr(VRegToInt m) { gpr_.pendingPreferredColors = std::move(m); }
     void setPreferredColorsXmm(VRegToInt m) { xmm_.pendingPreferredColors = std::move(m); }
 
@@ -273,6 +299,10 @@ public:
             std::function<AcrossCallConstraints(CFG&, AnalysisManager&, RegFile)> f) {
         constraintRecompute_ = std::move(f);
     }
+
+    // The invariant parameter bytes (Ssa::ArgSlotForm), for the spiller's and the victim
+    // picker's remat roots: one fact, computed before either runs. Owned by SsaPipeline.
+    void setInvariantArgSlots(const InvariantArgSlots* s);
 
     // Result accessors. gprColors()/xmmColors() return dense
     // std::vector<int> (indexed by VReg ; -1 = uncolored).
@@ -438,6 +468,14 @@ public:
     // the analysis manager: it requests block frequency itself.
     static BiasAdj buildBiasAdjacency(CFG& cfg, AnalysisManager& am);
 
+    // The weight of the copies each of two colourings of the same IR leaves broken (ends on
+    // different colours), over the copies whose ends both colourings coloured. A colouring is a
+    // GPR and an XMM map. The phi-alignment recolour is kept unless it leaves more.
+    static void brokenCopyWeights(CFG& cfg, AnalysisManager& am,
+                                  const VRegToInt& gprA, const VRegToInt& xmmA,
+                                  const VRegToInt& gprB, const VRegToInt& xmmB,
+                                  uint64_t& weightA, uint64_t& weightB);
+
     // Spill round: surgical dead-RELOAD removal scoped to
     // members of the just-reported failingClique_. Returns the number
     // of RELOADs removed (0 = no progress, caller falls through to
@@ -460,6 +498,7 @@ public:
 
     // Pipeline-supplied per-class constraint recompute (see setConstraintRecompute).
     std::function<AcrossCallConstraints(CFG&, AnalysisManager&, RegFile)> constraintRecompute_;
+    const InvariantArgSlots* argSlots_ = nullptr;   // see setInvariantArgSlots
     // Assert no colour landed on a forbidden register (recomputed from the final IR
     // via constraintRecompute_). Throws on violation; no-op if the callback is empty.
     void checkForbiddenColors(CFG& cfg, AnalysisManager& am) const;

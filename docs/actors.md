@@ -23,6 +23,11 @@ isolation: a global is shared by every actor and not synchronised. Two actors in
 global lose updates, with no diagnostic. State that more than one actor changes goes behind a
 mutex or uses atomics (`atomic`), as it would between threads.
 
+**Never wait on a plain global.** The compiler may read it once, before the loop, so
+`while (g_done == 0) { }` can spin forever after another actor has set `g_done`. A call in the loop
+may hide this, not fix it. Wait with `atomic_load_at(&g_done)` against an `atomic_store_at`, or
+better, with `wait_for_actor` or a message.
+
 ## What an actor can do
 
 - **Spawn, send, receive.** `spawn(f, args...)` starts an actor; `send(a, v)` puts a message in its

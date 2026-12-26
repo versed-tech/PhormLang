@@ -191,6 +191,15 @@ bool TypeRegistry::hasScalarZero(TypeInfo::ConstPointer type) const {
         || type->isPointer() || (type->isEnum() && !type->hasPayload());
 }
 
+bool TypeRegistry::isBitCast(TypeInfo::ConstPointer from, TypeInfo::ConstPointer to) const {
+    if (!from || !to) return false;
+    from = from->unwrap();
+    to = to->unwrap();
+    if (from->isPointer()) return isIntegral(to) && to->size == 8;
+    if (from->size != to->size || (from->size != 4 && from->size != 8)) return false;
+    return (isFloatingPoint(from) && isIntegral(to)) || (isIntegral(from) && isFloatingPoint(to));
+}
+
 bool TypeRegistry::isPlainData(TypeInfo::ConstPointer type) const {
     if (!type) return false;
     if (type->isConst()) return isPlainData(type->base);
@@ -288,9 +297,7 @@ int TypeRegistry::compatibilityBase(TypeInfo::ConstPointer actual, TypeInfo::Con
     // it there, as C does): a buffer of `const T` copies into one of `T`, elementwise, unless
     // T's copy constructor refuses a const source. Without it `u8<256> t = TABLE;` from a
     // `const` table, and Array<int<2>>'s `push` storing its `const T val`, would be refused.
-    if (actual->isBuffer() && expected->isBuffer() && actual->base && expected->base &&
-        actual->base->isConst() && !expected->base->isConst() &&
-        actual->base->base == expected->base && actual->elementCount() == expected->elementCount())
+    if (expected->addsOnlyElementConst(actual))
         return copyMayDropConst(expected->base) ? 1 : -1;
     if (expected->isConst() && !actual->isConst()) {
         // A pointer AUTO-DEREFFED into a const value passes its pointee, and a pointee that
@@ -400,12 +407,12 @@ int TypeRegistry::compatibilityBase(TypeInfo::ConstPointer actual, TypeInfo::Con
         return baseCost >= 0 ? 3 + baseCost : -1;
     }
     // Value to rvalue ref: T → T&& is incompatible (must use move()), except for a POD: nothing
-    // is given up by passing one, so any POD value binds its T&&.
+    // is given up by passing one, so any POD value binds its T&& (movesByCopy).
     // Asked here, at the use, because a type's cleanup is only known once declarations are
     // complete. One more than binding T, so a by-value overload beside a T&& one (`push`'s
     // pair) still wins for a POD rather than tying.
     if (!actual->isRvalueRef() && expected->isRvalueRef()) {
-        if (expected->base && !expected->base->containsTypeParam() && !needsCleanup(expected->base)) {
+        if (expected->base && !expected->base->containsTypeParam() && movesByCopy(expected->base)) {
             const int c = compatibility(actual, expected->base);
             return c >= 0 ? 1 + c : -1;
         }
@@ -428,8 +435,7 @@ int TypeRegistry::compatibilityBase(TypeInfo::ConstPointer actual, TypeInfo::Con
         // an array (`int (*)[4]` -> `const int (*)[4]`): the elements are inline, so
         // `const int<4>` and `int<4> const` are the same read-only bytes. Never removed:
         // `const int` elements reaching `int` ones fall through to the refusal below.
-        if (expected->base->isConst() && !actual->base->isConst() && expected->base->base == actual->base)
-            return 1;
+        if (actual->addsOnlyElementConst(expected)) return 1;
         // Only via a real converting constructor on the element type.
         if (hasConstructor(expected->base) && callables_
             && callables_->findConstructor(expected->base, {actual->base}))
@@ -593,6 +599,7 @@ bool TypeRegistry::copyMayDropConst(TypeInfo::ConstPointer type,
         case TypeInfo::Kind::TYPE_PARAM:    // unresolved: the specialization answers
         case TypeInfo::Kind::SCOPED_TYPE_ALIAS:
         case TypeInfo::Kind::VALUE_PARAM:
+        case TypeInfo::Kind::ALIAS_APPLY:
             return false;
         case TypeInfo::Kind::CONST_:        // unwrap() stripped both
         case TypeInfo::Kind::RVALUEREF:
@@ -674,8 +681,7 @@ TypeInfo::ConstPointer TypeRegistry::createType(TypeInfo::Kind kind, const std::
 // Built-in trait names, in order matching TypeInfo::Flags bit positions 0..N
 static const ISymbol BUILTIN_TRAIT_NAMES[] = {
     ISYM("BUILTIN"), ISYM("SIGNED"), ISYM("NUMERIC"), ISYM("INTEGRAL"),
-    ISYM("FLOATING_POINT"), ISYM("HASHABLE"), ISYM("HANDLE"), ISYM("PRINTABLE"),
-    ISYM("ORDERED"), ISYM("EQUATABLE"), ISYM("CONTAINER"),
+    ISYM("FLOATING_POINT"), ISYM("HANDLE"), ISYM("CONTAINER"),
     ISYM("CALLABLE"), ISYM("ITERABLE"), ISYM("KEY_VALUE"), ISYM("SET_LIKE"),
     ISYM("MATCH"), ISYM("HAS_CONSTRUCTOR"), ISYM("HAS_DESTRUCTOR"),
     // Structural properties. These have a NAME here so `hasTrait<T>("...")` and the
@@ -685,15 +691,15 @@ static const ISymbol BUILTIN_TRAIT_NAMES[] = {
     // ctor or dtor. Ask the predicate, not the flag.
     ISYM("NEEDS_CLEANUP"), ISYM("NEEDS_CONSTRUCTION"), ISYM("INLINE_COMPOSITE"),
     ISYM("INDEXABLE"), ISYM("CONTAINS_TYPE_PARAM"),
-    // Bits 25-27: constructor flags
+    // Constructor flags
     ISYM("HAS_COPY_CTOR"),
     ISYM("HAS_DEFAULT_CTOR"),
     ISYM("HAS_MOVE_CTOR"),
-    // Bit 28: opt-out of zero-init for bare declarations
+    // Opt-out of zero-init for bare declarations
     //   `T x;` is rejected when T (or any field, recursively) is NEEDS_INIT;
     //   the user must write `T x = T(args);` instead.
     ISYM("NEEDS_INIT"),
-    // Bit 29: macro kernel.
+    // Macro kernel.
     //   `Syntax` carries this; the type-checker rejects storing a Syntax
     //   in a variable / global / struct field whose lifetime escapes the
     //   comptime context. Allowed inside comptime-context functions
@@ -818,11 +824,7 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     bits_.NUMERIC            = traitBit(ISYM("NUMERIC"));
     bits_.INTEGRAL           = traitBit(ISYM("INTEGRAL"));
     bits_.FLOATING_POINT     = traitBit(ISYM("FLOATING_POINT"));
-    bits_.HASHABLE           = traitBit(ISYM("HASHABLE"));
     bits_.HANDLE             = traitBit(ISYM("HANDLE"));
-    bits_.PRINTABLE          = traitBit(ISYM("PRINTABLE"));
-    bits_.ORDERED            = traitBit(ISYM("ORDERED"));
-    bits_.EQUATABLE          = traitBit(ISYM("EQUATABLE"));
     bits_.CONTAINER          = traitBit(ISYM("CONTAINER"));
     bits_.CALLABLE           = traitBit(ISYM("CALLABLE"));
     bits_.ITERABLE           = traitBit(ISYM("ITERABLE"));
@@ -854,29 +856,17 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     using K = TypeInfo::Kind;
     // BuiltinTypeId constants from module_format.h
 
-    // Common flag combinations (using cached bits)
-    // NO HASHABLE HERE, for any primitive. The trait means "a hash(T) exists",
-    // so it is DERIVED from the registration of one (registerCallable) rather
-    // than asserted here; with hash() living in the `hash` module, primitives
-    // earn the trait exactly the way a struct does.
-    //
-    // Asserted without a hash(T), e.g. for double, `umap<double,V>` would pass
-    // umap's `#assert(hasTrait<K>("HASHABLE"))` and then fail INSIDE umap with
-    // "Undefined variable 'h'" -- a diagnostic naming a line in a module the
-    // user never opened. Deriving the trait makes that unrepresentable and
-    // self-maintaining: add a hash(double) that settles -0.0 and NaN, and
-    // double becomes hashable with no edit here.
-    //
-    // EQUATABLE, by contrast, IS asserted: primitives compare with built-in
-    // operators, so no `operator ==` is ever registered for them and the
-    // derivation has nothing to observe.
-    const uint64_t SIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.SIGNED | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED;
-    const uint64_t UNSIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED;
-    const uint64_t FLOAT_TYPE = bits_.BUILTIN | bits_.NUMERIC | bits_.FLOATING_POINT | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED;
+    // Common flag combinations (using cached bits). What a primitive can be compared, hashed or
+    // printed with is not here: it earns HASHABLE, ORDERED, EQUATABLE and PRINTABLE as a struct
+    // does, from the functions and operators registered for it (the `#trait ... requires` of the
+    // `hash`, `btree` and `string` modules).
+    const uint64_t SIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL | bits_.SIGNED;
+    const uint64_t UNSIGNED_INT = bits_.BUILTIN | bits_.NUMERIC | bits_.INTEGRAL;
+    const uint64_t FLOAT_TYPE = bits_.BUILTIN | bits_.NUMERIC | bits_.FLOATING_POINT;
 
     // Special types
     createType(K::PRIMITIVE, "size_t", sizeof(size_t), alignof(size_t), UNSIGNED_INT, TYPE_SIZE_T);
-    createType(K::PRIMITIVE, "bool", sizeof(bool), alignof(bool), bits_.BUILTIN | bits_.EQUATABLE | bits_.PRINTABLE | bits_.ORDERED, TYPE_BOOL);
+    createType(K::PRIMITIVE, "bool", sizeof(bool), alignof(bool), bits_.BUILTIN, TYPE_BOOL);
     createType(K::PRIMITIVE, "void", 0, 1, bits_.BUILTIN, TYPE_VOID);
 
     // Fixed-size signed integer types
@@ -919,7 +909,7 @@ TypeRegistry::TypeRegistry() : nextTypeId_(FIRST_CUSTOM_TYPE) {
     // handle leak into runtime storage. Representation matches int64_t so the
     // interpreter's int-slot machinery hands it around without a separate path.
     createType(K::PRIMITIVE, "Syntax", sizeof(int64_t), alignof(int64_t),
-               bits_.BUILTIN | bits_.HANDLE | bits_.EQUATABLE | bits_.COMPTIME_ONLY,
+               bits_.BUILTIN | bits_.HANDLE | bits_.COMPTIME_ONLY,
                TYPE_SYNTAX);
 
     // Regex/Match types — defined in the re module, set via setBuiltinRegex()/setBuiltinMatch() after it loads
@@ -1132,6 +1122,16 @@ void TypeRegistry::installComptimeFolder(CompileContext& ctx, DiagnosticEngine& 
     };
 }
 
+// A buffer's name as it is written: outermost length first, so 3 of `double<5>` is
+// `double<3><5>`, the new length going before the element's own.
+static std::string bufferName(TypeInfo::ConstPointer elemType, const std::string& length) {
+    TypeInfo::ConstPointer root = elemType;
+    while (root->kind == TypeInfo::Kind::BUFFER) root = root->base;
+    std::string name = elemType->name.c_str();
+    name.insert(std::string_view(root->name.c_str()).size(), "<" + length + ">");
+    return name;
+}
+
 TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemType,
                                                    std::unique_ptr<Node> sizeExpr) {
     // THE REGISTRY TAKES OWNERSHIP. An interned TypeInfo outlives any particular
@@ -1150,8 +1150,7 @@ TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemT
     // arrives deserialized, so a hash that changed across the wire would defeat the
     // point. Same trust level it already carries for macro template bodies.
     const uint64_t exprKey = astHash(*sizeExpr);
-    std::string temp = std::string(elemType->name.c_str())
-                     + "<expr:" + std::to_string(exprKey) + ">";
+    std::string temp = bufferName(elemType, "expr:" + std::to_string(exprKey));
     ISymbol key = ISymbol::intern(temp.c_str(), temp.size());
     ISymbol mod = elemType->module;
 
@@ -1180,8 +1179,7 @@ TypeInfo::ConstPointer TypeRegistry::registerValueParamBuffer(
     // Value-param buffer: `T<N>`. Distinct interned entry per
     // (elemType, value-param index). The index lives in the dedicated
     // TypeInfo::valueParamIndex field; size 0 = unresolved.
-    std::string temp = std::string(elemType->name.c_str())
-                     + "<vp:" + std::to_string(vpIndex) + ">";
+    std::string temp = bufferName(elemType, "vp:" + std::to_string(vpIndex));
     ISymbol key = ISymbol::intern(temp.c_str(), temp.size());
     ISymbol mod = elemType->module;
 
@@ -1290,8 +1288,15 @@ TypeInfo::ConstPointer TypeRegistry::applyTypeSuffix(const TypeSuffixEntry& suff
     return substituteType(suffix.rhsType, b, suffix.module, nullptr);
 }
 
+static bool isIncompleteMemberType(TypeInfo::ConstPointer t);
+
 TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemType, size_t count) {
-    std::string temp = std::string(elemType->name.c_str()) + "<" + std::to_string(count) + ">";
+    // The count is read back as size / element size, so over an element of no size yet
+    // (`double<N + 1><3>`, `T<N><3>`) it is kept as a length to fold: dropped, the buffer
+    // folded to a ZERO-LENGTH one once its element had a size.
+    if (isUnsizedBuffer(elemType))
+        return registerBuffer(elemType, Node::makeLiteral(ISymbol::intern(std::to_string(count).c_str()), builtins_.t_int));
+    std::string temp = bufferName(elemType, std::to_string(count));
     ISymbol key = ISymbol::intern(temp.c_str(), temp.size());
     ISymbol mod = elemType->module;
 
@@ -1300,11 +1305,26 @@ TypeInfo::ConstPointer TypeRegistry::registerBuffer(TypeInfo::ConstPointer elemT
 
     auto [buf, inserted] = internBuffer(bufferOf(key, elemType, count * elemType->size));
     if (inserted) {
+        if (isIncompleteMemberType(elemType)) unsizedBuffers_.push_back({ buf, count });
         TYPES_LOG("registerBuffer: '" << key.c_str() << "' module='"
                   << (mod.empty() ? "(none)" : mod.c_str()) << "'");
     }
     if (inserted && callables_) callables_->registerBufferIntrinsics(buf, elemType);
     return buf;
+}
+
+bool TypeRegistry::isUnsizedBuffer(TypeInfo::ConstPointer type) {
+    if (!type || !type->isBuffer()) return false;
+    const TypeInfo::ConstPointer t = type->unwrap();
+    return t->bufferSizeExpr || t->valueParamIndex >= 0;
+}
+
+bool TypeRegistry::statedLength(TypeInfo::ConstPointer type, size_t& n) {
+    if (!isUnsizedBuffer(type)) { n = type->elementCount(); return true; }
+    const Node* e = type->unwrap()->bufferSizeExpr;
+    if (!e || e->kind != NodeKind::LITERAL) return false;
+    n = std::stoull(e->literal.value.c_str(), nullptr, 0);
+    return true;
 }
 
 TypeInfo::ConstPointer TypeRegistry::rebuffer(TypeInfo::ConstPointer buf, TypeInfo::ConstPointer elem) {
@@ -1346,12 +1366,26 @@ ISymbol TypeRegistry::constNameOf(TypeInfo::ConstPointer base) {
     return ISymbol::intern(temp.c_str(), temp.size());
 }
 
-void TypeRegistry::refreshConstLayout(TypeInfo::ConstPointer base) {
+void TypeRegistry::refreshDerivedLayouts(TypeInfo::ConstPointer base) {
     TypeInfo::ConstPointer c = get(constNameOf(base), base->module);
-    if (!c || !c->isConst() || c->base != base) return;
-    TypeInfo* mut = const_cast<TypeInfo*>(c);
-    mut->size = base->size;
-    mut->alignment = base->alignment;
+    if (c && c->isConst() && c->base == base) {
+        TypeInfo* mut = const_cast<TypeInfo*>(c);
+        mut->size = base->size;
+        mut->alignment = base->alignment;
+        refreshDerivedLayouts(c);
+    }
+    // Taken out first: a buffer's own derived types are refreshed in turn.
+    std::vector<UnsizedBuffer> sized;
+    std::erase_if(unsizedBuffers_, [&](const UnsizedBuffer& b) {
+        if (b.type->base != base) return false;
+        sized.push_back(b);
+        return true;
+    });
+    for (const UnsizedBuffer& b : sized) {
+        b.type->size = b.count * base->size;
+        b.type->alignment = base->alignment;
+        refreshDerivedLayouts(b.type);
+    }
 }
 
 TypeInfo::ConstPointer TypeRegistry::registerConst(TypeInfo::ConstPointer base) {
@@ -1594,12 +1628,21 @@ TypeInfo::ConstPointer TypeRegistry::registerClosure(TypeInfo::Signature fields,
 // Shared by finalizeStruct and finalizeEnum because getting it wrong defers the
 // aggregate FOREVER: it never receives a size, and it sits in `deferredTypes_`
 // past the end of the compile as a raw TypeInfo* the next registry reset frees.
+//
+// A buffer of a stated length (`T<2>`) is as unfinished as its element: it takes its size
+// when the element gets one (refreshDerivedLayouts). A struct or an enum that has been laid
+// out has an alignment, though it may take no bytes (`struct Empty {}`).
 static bool isIncompleteMemberType(TypeInfo::ConstPointer t) {
     if (!t || t->size != 0) return false;
-    if (t->kind == TypeInfo::Kind::TYPE_PARAM) return false;
-    if (t->kind == TypeInfo::Kind::BUFFER && t->valueParamIndex < 0
-        && !t->bufferSizeExpr) return false;
-    return true;
+    t = t->unwrap();
+    switch (t->kind) {
+        case TypeInfo::Kind::TYPE_PARAM: return false;
+        case TypeInfo::Kind::BUFFER:
+            return t->valueParamIndex >= 0 || t->bufferSizeExpr || isIncompleteMemberType(t->base);
+        case TypeInfo::Kind::STRUCT:
+        case TypeInfo::Kind::ENUM: return t->alignment == 0;
+        default: return true;
+    }
 }
 
 TypeInfo::ConstPointer TypeRegistry::registerStruct(std::string_view name, ISymbol module,
@@ -1710,6 +1753,37 @@ TypeInfo::ConstPointer TypeRegistry::tryFoldBufferSize(
     return registerBuffer(elemType ? elemType : type->base, static_cast<size_t>(folded));
 }
 
+bool TypeRegistry::hasUnfoldedLength(TypeInfo::ConstPointer type) {
+    for (; type; type = type->base) {
+        if (type->kind == TypeInfo::Kind::BUFFER) {
+            if (type->bufferSizeExpr) return true;
+        } else if (type->kind != TypeInfo::Kind::CONST_ && type->kind != TypeInfo::Kind::POINTER
+                   && type->kind != TypeInfo::Kind::RVALUEREF) {
+            return false;
+        }
+    }
+    return false;
+}
+
+TypeInfo::ConstPointer TypeRegistry::foldBufferLengths(TypeInfo::ConstPointer type, const LengthFolder& fold) {
+    if (!hasUnfoldedLength(type)) return type;
+    const auto base = foldBufferLengths(type->base, fold);
+    if (type->kind == TypeInfo::Kind::CONST_) return registerConst(base);
+    if (type->kind == TypeInfo::Kind::POINTER) return registerPointer(base);
+    if (type->kind == TypeInfo::Kind::RVALUEREF) return registerRvalueRef(base);
+    int64_t n = 0;
+    if (type->bufferSizeExpr && fold(*type->bufferSizeExpr, n) && n >= 0)
+        return registerBuffer(base, static_cast<size_t>(n));
+    return rebuffer(type, base);
+}
+
+TypeInfo::ConstPointer TypeRegistry::foldWrittenLengths(TypeInfo::ConstPointer type, ISymbol writtenIn) {
+    const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+    return foldBufferLengths(type, [&](const Node& e, int64_t& n) {
+        return comptimeFolder_ && comptimeFolder_(e, noBindings, writtenIn, n);
+    });
+}
+
 void TypeRegistry::finalizeStruct(TypeInfo::ConstPointer type, TypeInfo::Fields fields) {
     auto* mut = const_cast<TypeInfo*>(type);
 
@@ -1720,13 +1794,7 @@ void TypeRegistry::finalizeStruct(TypeInfo::ConstPointer type, TypeInfo::Fields 
     // retries finalization without re-folding: deferred forever. Empty bindings are
     // the right ones here; an expression needing a type or value parameter belongs
     // to a template and folds during its specialization instead.
-    {
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
-        for (size_t i = 0; i < fields.types.size(); ++i) {
-            if (auto c = tryFoldBufferSize(fields.types[i], nullptr, noBindings, type->module))
-                fields.types[i] = c;
-        }
-    }
+    for (auto& t : fields.types) t = foldWrittenLengths(t, type->module);
 
     // Check for incomplete field types (forward-declared enums with size=0).
     // TYPE_PARAMs have size=0 but are placeholders, not incomplete types.
@@ -1779,7 +1847,7 @@ void TypeRegistry::finalizeStruct(TypeInfo::ConstPointer type, TypeInfo::Fields 
     }
     mut->alignment = maxAlignment;
     mut->size = (offset + maxAlignment - 1) & ~(maxAlignment - 1);
-    refreshConstLayout(mut);
+    refreshDerivedLayouts(mut);
 
     TYPES_LOG("finalizeStruct: '" << mut->name.c_str() << "' module='"
               << (mut->module.empty() ? "-" : mut->module.c_str()) << "' size=" << mut->size
@@ -1865,7 +1933,11 @@ TypeInfo::ConstPointer TypeRegistry::registerEnum(
 
 void TypeRegistry::finalizeEnum(TypeInfo* mut, TypeInfo::ConstPointer tagType,
     const std::vector<ISymbol>& variantNames,
-    const std::vector<TypeInfo::ConstPointer>& payloadTypes) {
+    const std::vector<TypeInfo::ConstPointer>& writtenTypes) {
+
+    // As finalizeStruct folds its fields': a non-generic payload's length has no other chance.
+    std::vector<TypeInfo::ConstPointer> payloadTypes = writtenTypes;
+    for (auto& t : payloadTypes) t = foldWrittenLengths(t, mut->module);
 
     // Check for incomplete payload types
     bool hasIncompletePayload = false;
@@ -1901,6 +1973,9 @@ void TypeRegistry::finalizeEnum(TypeInfo* mut, TypeInfo::ConstPointer tagType,
         mut->fields.types.push_back(payloadTypes[i]);
         mut->fields.offsets.push_back(i);
     }
+
+    // These payloads supersede any still deferred, as finalizeStruct's fields do.
+    std::erase_if(deferredTypes_, [mut](const DeferredType& d) { return d.isEnum && d.type == mut; });
 
     if (hasIncompletePayload) {
         for (size_t pi = 0; pi < payloadTypes.size(); pi++) {
@@ -1981,7 +2056,7 @@ void TypeRegistry::finalizeEnum(TypeInfo* mut, TypeInfo::ConstPointer tagType,
         }
         mut->alignment = maxPayloadAlign;
     }
-    refreshConstLayout(mut);
+    refreshDerivedLayouts(mut);
 
     if (callables_) callables_->registerEnumIntrinsics(mut);
 
@@ -2209,6 +2284,25 @@ void TypeRegistry::registerGenericTypeAlias(GenericTypeAlias alias, ISymbol modu
     genericAliasMap_[name].insert_or_assign(module, std::move(alias));
 }
 
+bool TypeRegistry::addGenericAliasSpecialization(ISymbol name, ISymbol module,
+                                                 GenericTypeAliasSpecialization spec) {
+    auto byName = genericAliasMap_.find(name);
+    if (byName == genericAliasMap_.end()) return false;
+    auto inModule = byName->second.find(module);
+    if (inModule == byName->second.end()) return false;
+    GenericTypeAlias& alias = inModule->second;
+    if (alias.typeParams.empty() || spec.pattern.size() != alias.typeParams.size()) return false;
+    alias.specializations.push_back(std::move(spec));
+    return true;
+}
+
+const GenericTypeAlias* TypeRegistry::genericTypeAliasOf(ISymbol name, ISymbol module) const {
+    auto byName = genericAliasMap_.find(name);
+    if (byName == genericAliasMap_.end()) return nullptr;
+    auto inModule = byName->second.find(module);
+    return inModule == byName->second.end() ? nullptr : &inModule->second;
+}
+
 const GenericTypeAlias* TypeRegistry::findGenericTypeAliasIn(ISymbol name,
                                                              const VisibleSet& visible,
                                                              std::vector<ISymbol>* ambiguousModules) const {
@@ -2412,8 +2506,48 @@ void TypeRegistry::addTypeFlags(TypeInfo::ConstPointer type, uint64_t flags) {
     // We own the types in typeMap_, so const_cast is safe here
     auto* mutableType = const_cast<TypeInfo*>(type);
     mutableType->flags |= flags;
+    if (auto derived = derivedTraits_.find(type); derived != derivedTraits_.end()) derived->second &= ~flags;
 
     propagateTemplateFlagsToSpecializations(type, flags);
+}
+
+std::string TypeRegistry::settableTraitBits(ISymbol traitName, uint64_t& bits) const {
+    bits = traitBit(traitName);
+    if (bits == 0) return "unknown trait '" + std::string(traitName.c_str()) + "'";
+    // NONCOPYABLE is DERIVED from a deleted copy constructor, never marked by hand.
+    // Allowing the mark would reintroduce the contradiction the derivation exists to
+    // rule out -- a type both marked non-copyable and carrying a copy ctor, reachable
+    // in either declaration order.
+    if (bits == bits_.NONCOPYABLE)
+        return "'NONCOPYABLE' is derived from the type's constructors and "
+               "cannot be set by hand; delete the copy constructor instead";
+    if (isTraitDerived(bits))
+        return "'" + std::string(traitName.c_str()) + "' is declared with `requires` and cannot be "
+               "set by hand; define the functions it requires";
+    // PINNED implies NONCOPYABLE and NONMOVABLE. An object whose address has been
+    // observed can be neither duplicated nor relocated, and a move IS a relocation
+    // (memcpy the bytes to the destination, zero the source). So `#addTrait T
+    // "PINNED"` is the single mark an address-sensitive type carries. Both are
+    // derived here rather than hand-set, so the guard above still holds.
+    if (bits == bits_.PINNED) bits |= bits_.NONCOPYABLE | bits_.NONMOVABLE;
+    return {};
+}
+
+void TypeRegistry::addDerivedTraits(TypeInfo::ConstPointer type, uint64_t bits) {
+    const uint64_t fresh = bits & ~type->flags;
+    const uint64_t before = derivedTraitsOf(type);
+    addTypeFlags(type, bits);
+    if (before | fresh) derivedTraits_[type] = before | fresh;
+}
+
+uint64_t TypeRegistry::derivedTraitsOf(TypeInfo::ConstPointer type) const {
+    const auto own = derivedTraits_.find(type);
+    uint64_t bits = own == derivedTraits_.end() ? 0 : own->second;
+    if (!type->genericBase.empty())
+        if (const auto* tmpl = findGenericTemplate(type->genericBase, type->module))
+            if (const auto shared = derivedTraits_.find(tmpl->templateTypeInfo); shared != derivedTraits_.end())
+                bits |= shared->second;
+    return bits;
 }
 
 void TypeRegistry::propagateTemplateFlagsToSpecializations(
@@ -2443,13 +2577,21 @@ void TypeRegistry::propagateTemplateFlagsToSpecializations(
 void TypeRegistry::propagateTemplateIteratorTypeToSpecializations(
     TypeInfo::ConstPointer templateType, TypeInfo::ConstPointer templateIterType) {
     if (!templateType || !templateIterType) return;
+    TYPES_LOG("propagateIter: template '" << templateType->name.c_str() << "' ptr=" << templateType
+              << " iter '" << templateIterType->name.c_str() << "'");
 
     for (auto& [name, moduleMap] : genericTemplates_) {
         for (auto& [mod, tmpl] : moduleMap) {
             if (tmpl.templateTypeInfo != templateType) continue;
+            TYPES_LOG("propagateIter:   owner '" << name.c_str() << "' with " << tmpl.specializations.size()
+                      << " specialization(s)");
             for (auto& [typeArgs, specType] : tmpl.specializations) {
                 if (!specType || specType == templateType) continue;
-                if (specType->iteratorType) continue;  // already substituted
+                if (specType->iteratorType) {   // already substituted
+                    TYPES_LOG("propagateIter:   '" << specType->name.c_str() << "' already has iterator '"
+                              << specType->iteratorType->name.c_str() << "'");
+                    continue;
+                }
                 if (typeArgs.size() != tmpl.typeParams.size()) continue;
 
                 // Rebuild bindings exactly as specializeGenericType does:
@@ -2459,11 +2601,15 @@ void TypeRegistry::propagateTemplateIteratorTypeToSpecializations(
                     bindings[getTypeParam(i)->name] = typeArgs[i];
                     bindings[tmpl.typeParams[i]] = typeArgs[i];
                 }
-                auto* mut = const_cast<TypeInfo*>(specType);
-                mut->iteratorType = substituteType(templateIterType, bindings, tmpl.module, nullptr);
+                // The traits too, as deriveSpecializationIteratorType gives them: given only
+                // the iterator type, a `Run<int>` specialized before `begin`/`end` were
+                // registered read as not iterable, and since its iterator type was already
+                // set the derivation never ran to supply them.
+                adoptTemplateIteration(specType, templateType,
+                                       substituteType(templateIterType, bindings, tmpl.module, nullptr));
                 TYPES_LOG("propagateIter: '" << specType->name.c_str()
                           << "' iteratorType -> '"
-                          << (mut->iteratorType ? mut->iteratorType->name.c_str() : "null")
+                          << (specType->iteratorType ? specType->iteratorType->name.c_str() : "null")
                           << "'");
             }
         }
@@ -2537,13 +2683,17 @@ void TypeRegistry::deriveSpecializationIteratorType(TypeInfo::ConstPointer specT
     std::unordered_set<const TypeInfo*> seen;
     if (!derived || typeHasTypeParam(derived, seen)) return;
 
-    auto* mut = const_cast<TypeInfo*>(specType);
-    mut->iteratorType = derived;
-    uint64_t inherited = ti->flags & ~bits_.BUILTIN;
-    if (inherited) addTypeFlags(specType, inherited);
+    adoptTemplateIteration(specType, ti, derived);
     TYPES_LOG("deriveSpecIter: '" << specType->name.c_str()
               << "' iteratorType -> '" << derived->name.c_str()
               << "' (template '" << ti->name.c_str() << "')");
+}
+
+void TypeRegistry::adoptTemplateIteration(TypeInfo::ConstPointer specType, TypeInfo::ConstPointer templateType,
+                                          TypeInfo::ConstPointer iterType) {
+    const_cast<TypeInfo*>(specType)->iteratorType = iterType;
+    const uint64_t inherited = templateType->flags & ~bits_.BUILTIN;
+    if (inherited) addTypeFlags(specType, inherited);
 }
 
 // Static type predicate: can this type potentially require cleanup?
@@ -2849,6 +2999,25 @@ TypeInfo::ConstPointer TypeRegistry::substituteType(
         return registerScopedTypeAlias(resolved, type->scopedAliasName);
     }
 
+    // Alias<args> deferred for its specialization -- expanded with the arguments substituted,
+    // or deferred again while they still hold parameters.
+    if (type->kind == TypeInfo::Kind::ALIAS_APPLY) {
+        std::vector<TypeInfo::ConstPointer> args;
+        bool changed = false;
+        for (TypeInfo::ConstPointer a : type->genericTypeArgs) {
+            args.push_back(sub(a));
+            changed = changed || args.back() != a;
+        }
+        if (!changed) return type;
+        const GenericTypeAlias* alias = genericTypeAliasOf(type->genericBase, type->module);
+        if (!alias) {
+            throw std::runtime_error("type alias '" + std::string(type->genericBase.c_str()) + "' of module '" +
+                                     type->module.c_str() + "' is not registered where '" + type->name.c_str() +
+                                     "' is expanded");
+        }
+        return specializeGenericAlias(*alias, args);
+    }
+
     // Callable types: substitute param types and return type
     if (type->kind == TypeInfo::Kind::CLOSURE || type->kind == TypeInfo::Kind::LAMBDA ||
         type->kind == TypeInfo::Kind::FUNCTION_PTR) {
@@ -3007,6 +3176,25 @@ void TypeRegistry::pushCtorDtorTemplates(
         // `function<T> Array(…) -> Array<T>` has name `Array`). Don't
         // overwrite it.
         auto oldFuncType = cloned->functionDecl.type;
+        // THE CONSTRUCTOR'S PARAMETERS ARE ITS OWN, bound by what it returns, not by position
+        // from the type's: `function<T> span(const Array<T> a) -> span<const T>` builds
+        // `span<const int>` with T = int, and cannot build `span<int>` at all. Bound by
+        // position, `span<const int>` gave it T = const int and formed `Array<const int>`,
+        // whose copy and destructor cannot compile, at every mention of the type.
+        if (specialized && !oldFuncType->fields.types.empty()) {
+            const TypeInfo::ConstPointer ret = oldFuncType->fields.types[0];
+            const TypeInfo::ConstPointer built = specialized->unwrap();
+            if (ret && !ret->genericTypeArgs.empty() &&
+                ret->genericTypeArgs.size() == built->genericTypeArgs.size()) {
+                std::unordered_map<ISymbol, TypeInfo::ConstPointer> byReturn;
+                if (!matchTypePattern(ret, built, byReturn)) {
+                    CTORDTOR_LOG("SKIP ctor template returning '" << ret->name.c_str()
+                                 << "', which is not '" << built->name.c_str() << "'");
+                    continue;
+                }
+                for (const auto& [param, type] : byReturn) ctorBindings[param] = type;
+            }
+        }
         TypeInfo::Signature newSig;
         bool ownTypeParam = false;
         for (auto t : oldFuncType->fields.types) {
@@ -3103,48 +3291,151 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericAlias(
         throw std::runtime_error("specializeGenericAlias: '" + std::string(alias.name.c_str()) + "' takes "
             + std::to_string(alias.typeParams.size()) + " type arguments, given " + std::to_string(args.size()));
     }
-    // An argument built from the alias's parameters (`V[]` in `using<K, V> Index = omap<K, V[]>;`)
-    // holds the alias's positional placeholders: substituted here, as a generic's signature is.
+    // Which specialization applies is settled by the arguments' shapes, so it waits for them.
+    if (!alias.specializations.empty()) {
+        for (TypeInfo::ConstPointer a : args)
+            if (a && a->hasUnresolvedParams()) return registerAliasApply(alias.name, alias.module, args);
+    }
+    // The most specific matching specialization: the one whose pattern has the most structure
+    // (nodes that are not placeholders), as C++ orders partial specializations for the common
+    // case of one more specific than another.
+    auto structure = [](TypeInfo::ConstPointer t) {
+        int n = 0;
+        std::vector<TypeInfo::ConstPointer> work{t};
+        while (!work.empty()) {
+            TypeInfo::ConstPointer x = work.back();
+            work.pop_back();
+            if (!x || x->kind == TypeInfo::Kind::TYPE_PARAM) continue;
+            ++n;
+            if (x->base) work.push_back(x->base);
+            for (TypeInfo::ConstPointer g : x->genericTypeArgs) work.push_back(g);
+            if (x->kind == TypeInfo::Kind::FUNCTION_PTR || x->kind == TypeInfo::Kind::CLOSURE ||
+                x->kind == TypeInfo::Kind::LAMBDA)
+                for (TypeInfo::ConstPointer f : x->fields.types) work.push_back(f);
+        }
+        return n;
+    };
+    const GenericTypeAliasSpecialization* best = nullptr;
+    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bestBindings;
+    int bestScore = -1;
+    bool tie = false;
+    for (const GenericTypeAliasSpecialization& spec : alias.specializations) {
+        std::unordered_map<ISymbol, TypeInfo::ConstPointer> b;
+        bool matches = true;
+        for (size_t i = 0; i < args.size() && matches; ++i) matches = matchTypePattern(spec.pattern[i], args[i], b);
+        if (!matches) continue;
+        int score = 0;
+        for (TypeInfo::ConstPointer p : spec.pattern) score += structure(p);
+        if (score > bestScore) {
+            best = &spec;
+            bestBindings = std::move(b);
+            bestScore = score;
+            tie = false;
+        } else if (score == bestScore) {
+            tie = true;
+        }
+    }
+    if (best && tie) {
+        std::string spelled;
+        for (size_t i = 0; i < args.size(); ++i) spelled += (i ? ", " : "") + moduleQualifiedSpelling(args[i]);
+        throw std::runtime_error("type alias '" + std::string(alias.name.c_str()) + "<" + spelled +
+                                 ">' matches two of its specializations, neither more specific");
+    }
+    // A specialization whose target names its own alias (`using<T> X<T*> = X<T**>;`) would
+    // expand without end.
+    thread_local int depth = 0;
+    struct Depth {
+        int& d;
+        explicit Depth(int& x) : d(x) { ++d; }
+        ~Depth() { --d; }
+    } nested(depth);
+    if (depth > 64) {
+        throw std::runtime_error("type alias '" + std::string(alias.name.c_str()) +
+                                 "' expands through itself without end");
+    }
+    if (best) return substituteType(best->target, bestBindings, alias.module, nullptr);
+    // The alias's own target. A target that is itself a generic alias (`using<T> SqliteResult =
+    // SqlResult<T>;`) was expanded when it was parsed, or deferred, and substitution expands it.
     std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
     for (size_t i = 0; i < args.size(); ++i) bindings[getTypeParam(i)->name] = args[i];
-    std::vector<TypeInfo::ConstPointer> targetArgs;
-    for (const auto& arg : alias.targetArgs) {
-        if (arg.concrete) {
-            targetArgs.push_back(substituteType(arg.concrete, bindings, alias.module, nullptr));
-            continue;
-        }
-        auto it = std::find(alias.typeParams.begin(), alias.typeParams.end(), arg.paramName);
-        if (it == alias.typeParams.end()) {
-            throw std::runtime_error("specializeGenericAlias: '" + std::string(alias.name.c_str())
-                + "' target names '" + arg.paramName.c_str() + "', which is not one of its parameters");
-        }
-        targetArgs.push_back(args[static_cast<size_t>(it - alias.typeParams.begin())]);
+    return substituteType(alias.target, bindings, alias.module, nullptr);
+}
+
+TypeInfo::ConstPointer TypeRegistry::registerAliasApply(ISymbol aliasName, ISymbol module,
+                                                        const std::vector<TypeInfo::ConstPointer>& args) {
+    TypeInfo app = TypeInfo::create(TypeInfo::Kind::ALIAS_APPLY);
+    const std::string spelled = specializationSpelling(aliasName, args);
+    app.name = ISymbol::intern(spelled.c_str(), spelled.size());
+    app.module = module;
+    app.genericBase = aliasName;
+    app.genericTypeArgs = args;
+    app.size = 0;
+    const ISymbol key = app.name;
+    return internNew(key, module, std::move(app)).first;
+}
+
+bool TypeRegistry::matchTypePattern(TypeInfo::ConstPointer pattern, TypeInfo::ConstPointer concrete,
+                                    std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    if (!pattern || !concrete) return pattern == concrete;
+    // A value parameter (`$vp:0` in `pool<$0, $vp:0>`) binds its constant as a type
+    // parameter binds its type.
+    if (pattern->kind == TypeInfo::Kind::TYPE_PARAM ||
+        (pattern->kind == TypeInfo::Kind::VALUE_PARAM && concrete->kind == TypeInfo::Kind::VALUE_CONST)) {
+        auto [it, inserted] = bindings.emplace(pattern->name, concrete);
+        return inserted || it->second == concrete;
     }
-    // A target that is itself a generic alias (`using<T> SqliteResult = SqlResult<T>;`) is
-    // expanded with the arguments just substituted. A chain this deep is a cycle.
-    if (!findGenericTemplate(alias.targetName, alias.targetModule)) {
-        auto byName = genericAliasMap_.find(alias.targetName);
-        if (byName != genericAliasMap_.end()) {
-            auto inModule = byName->second.find(alias.targetModule);
-            if (inModule != byName->second.end()) {
-                thread_local int depth = 0;
-                if (depth > 64)
-                    throw std::runtime_error("specializeGenericAlias: '" + std::string(alias.name.c_str())
-                        + "' names generic aliases in a cycle");
-                ++depth;
-                TypeInfo::ConstPointer expanded = nullptr;
-                try {
-                    expanded = specializeGenericAlias(inModule->second, targetArgs);
-                } catch (...) {
-                    --depth;
-                    throw;
-                }
-                --depth;
-                return expanded;
-            }
-        }
+    if (pattern == concrete) return true;
+    if (pattern->kind != concrete->kind) return false;
+    switch (pattern->kind) {
+        case TypeInfo::Kind::CONST_:
+        case TypeInfo::Kind::POINTER:
+        case TypeInfo::Kind::RVALUEREF:
+            return matchTypePattern(pattern->base, concrete->base, bindings);
+        case TypeInfo::Kind::BUFFER:
+            return pattern->size / std::max<size_t>(pattern->base ? pattern->base->size : 1, 1) ==
+                       concrete->size / std::max<size_t>(concrete->base ? concrete->base->size : 1, 1) &&
+                   matchTypePattern(pattern->base, concrete->base, bindings);
+        case TypeInfo::Kind::FUNCTION_PTR:
+        case TypeInfo::Kind::CLOSURE:
+        case TypeInfo::Kind::LAMBDA:
+            if (pattern->fields.types.size() != concrete->fields.types.size()) return false;
+            for (size_t i = 0; i < pattern->fields.types.size(); ++i)
+                if (!matchTypePattern(pattern->fields.types[i], concrete->fields.types[i], bindings)) return false;
+            return true;
+        default:
+            // A generic's specialization: the same template, its arguments matched pairwise.
+            // Any other type matches only itself, which `pattern == concrete` answered.
+            if (pattern->genericBase.empty() || pattern->genericBase != concrete->genericBase ||
+                pattern->module != concrete->module ||
+                pattern->genericTypeArgs.size() != concrete->genericTypeArgs.size())
+                return false;
+            for (size_t i = 0; i < pattern->genericTypeArgs.size(); ++i)
+                if (!matchTypePattern(pattern->genericTypeArgs[i], concrete->genericTypeArgs[i], bindings))
+                    return false;
+            return true;
     }
-    return specializeGenericType(alias.targetName, alias.targetModule, targetArgs);
+}
+
+void TypeRegistry::recordTemplateTypeInfo(GenericTypeTemplate* tmpl, ISymbol name, ISymbol module,
+                                          const std::vector<TypeInfo::ConstPointer>& concreteTypes,
+                                          TypeInfo::ConstPointer result) {
+    if (tmpl->templateTypeInfo) return;
+    for (auto t : concreteTypes)
+        if (!t || t->kind != TypeInfo::Kind::TYPE_PARAM) return;
+    // Normalized to the canonical params ($0, $1, ...), so that Array<$1> from an outer
+    // HMap<K,V> context becomes Array<$0>, Array's own first param.
+    bool canonical = true;
+    for (size_t i = 0; i < concreteTypes.size(); ++i) {
+        if (concreteTypes[i] != getTypeParam(i)) { canonical = false; break; }
+    }
+    if (canonical) {
+        tmpl->templateTypeInfo = result;
+        return;
+    }
+    std::vector<TypeInfo::ConstPointer> canonicalParams;
+    for (size_t i = 0; i < concreteTypes.size(); ++i) canonicalParams.push_back(getTypeParam(i));
+    if (auto canonicalResult = specializeGenericType(name, module, canonicalParams))
+        tmpl->templateTypeInfo = canonicalResult;
 }
 
 TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
@@ -3197,6 +3488,8 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
             // Re-push templates so the type checker registers this specialization's
             // ctor/dtor callables if they are not registered yet.
             pushCtorDtorTemplates(tmpl, bindings, result);
+
+            recordTemplateTypeInfo(tmpl, name, module, concreteTypes, result);
 
             // A reused specialization (e.g. one deserialized from a .pmod via
             // registerStruct) never went through the new-specialization path
@@ -3304,34 +3597,7 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
         tmpl->specializations[concreteTypes] = result;
     }
 
-    // If this specialization used all TYPE_PARAM arguments (e.g., HMap<K,V>),
-    // record it as the template's parameterized type for flag propagation.
-    // Normalize to canonical params ($0, $1, ...) so that Array<$1> from an
-    // outer HMap<K,V> context becomes Array<$0> — Array's own first param.
-    bool allTypeParams = true;
-    for (auto t : concreteTypes) {
-        if (!t || t->kind != TypeInfo::Kind::TYPE_PARAM) { allTypeParams = false; break; }
-    }
-    if (allTypeParams && !tmpl->templateTypeInfo) {
-        // Check if params are already canonical ($0, $1, ...)
-        bool canonical = true;
-        for (size_t i = 0; i < concreteTypes.size(); ++i) {
-            if (concreteTypes[i] != getTypeParam(i)) { canonical = false; break; }
-        }
-        if (canonical) {
-            tmpl->templateTypeInfo = result;
-        } else {
-            // Re-specialize with canonical params
-            std::vector<TypeInfo::ConstPointer> canonicalParams;
-            for (size_t i = 0; i < concreteTypes.size(); ++i) {
-                canonicalParams.push_back(getTypeParam(i));
-            }
-            auto canonicalResult = specializeGenericType(name, module, canonicalParams);
-            if (canonicalResult) {
-                tmpl->templateTypeInfo = canonicalResult;
-            }
-        }
-    }
+    recordTemplateTypeInfo(tmpl, name, module, concreteTypes, result);
 
     // Copy all flags from the parameterized type to this concrete specialization.
     // e.g., umap<K,V> has ITERABLE|KEY_VALUE → copy to umap<int,int>

@@ -38,6 +38,7 @@ import native_cc;   // cc_flags -- the ONE definition, shared with native.phorm
 import analyze;     // split_sections / find_section -- the ONE reader of our dump
 import textdiff;    // split_lines -- the ONE line splitter
 import pipeline;    // _win -- the shared path converter
+import parsing;     // is_ws / is_ident_continue -- the character classes
 
 const string OUTDIR = "trace/codegen_compare";
 
@@ -96,18 +97,30 @@ function wrap_for(string[] wraps, string key) -> string {
     return "";
 }
 
-// The whitespace-delimited value of a `key=value` tag in a dump comment, or ""
+// The value of a `key=value` tag in a dump comment, or ""
 // when the key is absent. Absence is MEANINGFUL and is why this returns a
 // sentinel rather than failing: a dump built before the listing carried callee
 // names is told apart from a call whose callee genuinely has no name (an
 // indirect `call r10`) by which tags are missing, and the two need different
 // messages.
-function tagged_value(string s, string key) -> string {
+//
+// A value runs to the whitespace before the next `word=` tag, or the line's end: a
+// signature has spaces in it (`sig=det3_n@const V3@const V3 ovl=1`), and cut at the
+// first one it read `det3_n@const`, which no --wrap matched.
+function tagged_value(const string s, const string key) -> string {
     size_t k = find(s, key);
     if (k == NPOS) { return ""; }
     size_t b = k + len(key);
     size_t e = b;
-    while (e < len(s) && charAt(s, e) != ' ' && charAt(s, e) != char(9)) { ++e; }
+    while (e < len(s)) {
+        if (!is_ws(charAt(s, e))) { ++e; continue; }
+        size_t t = e;
+        while (t < len(s) && is_ws(charAt(s, t))) { ++t; }
+        size_t w = t;
+        while (w < len(s) && is_ident_continue(charAt(s, w))) { ++w; }
+        if (t == len(s) || (w > t && w < len(s) && charAt(s, w) == '=')) { break; }
+        e = t;
+    }
     return substr(s, b, e - b);
 }
 
@@ -563,7 +576,7 @@ function att_line_to_asm(string_view raw, bool* ok, string[] wraps) -> string {
 //     body already uses them all.
 
 // The parameter types from a dump banner's mangled name.
-function param_types(string mangled) -> string[] {
+function param_types(const string mangled) -> string[] {
     string[] out;
     string_view[] f = split(mangled, '@');
     for 0..len(f) : i {
@@ -684,6 +697,87 @@ function type_width(const string t) -> int {
     return 4;
 }
 
+// What a parameter's type NAME does not say: an aggregate's size and whether it needs cleanup,
+// which together decide how it crosses the call. probe_aggregates fills it once, from the
+// compiler itself, before anything is transcribed.
+struct AggInfo {
+    string name;
+    int size;
+    bool cleanup;
+}
+AggInfo[] g_aggs;
+
+function agg_of(const string t) -> int {
+    const string b = type_unqualified(t);
+    for 0..len(g_aggs) : i { if (g_aggs[i].name == b) { return int(i); } }
+    return -1;
+}
+
+// SysV: a plain aggregate over 16 bytes is MEMORY class, copied by value into the caller's
+// stack argument area, where the body reads it at byte offsets inside its slots. (Win64 passes
+// it by address; one needing cleanup travels by address under both.)
+function agg_in_memory(const string t) -> bool {
+#if (PLATFORM == "Windows")
+    return false;
+#else
+    if (type_is_scalar(t)) { return false; }
+    const int a = agg_of(t);
+    return a >= 0 && !g_aggs[a].cleanup && g_aggs[a].size > 16;
+#endif
+}
+
+// The 8-byte stack slots argument type `t` occupies when it travels on the stack.
+function stack_slots_of(const string t) -> int {
+    return agg_in_memory(t) ? (g_aggs[agg_of(t)].size + 7) / 8 : 1;
+}
+
+// Ask the compiler for the size and cleanup of every aggregate parameter type, with the
+// kernel's module imported as the kernel's own compile sees it. "" on success, else why not.
+function probe_aggregates(string kernel, const Corpus corp, const string[] ptypes) -> string {
+    string[] names;
+    for ptypes : t {
+        if (type_is_scalar(*t)) { continue; }
+        const string b = type_unqualified(*t);
+        bool have = false;
+        for names : n { if (*n == b) { have = true; } }
+        if (!have) { push(names, b); }
+    }
+    if (empty(names)) { return ""; }
+    string src = "import std;\nimport " + kernel + ";\nfunction main() -> int {\n";
+    for names : n {
+        src += "    print(sizeof<" + *n + ">());\n";
+        src += "    print(needs_cleanup<" + *n + ">() ? 1 : 0);\n";
+    }
+    src += "    return 0;\n}\n";
+    const string path = OUTDIR + "/ladder_agg_probe.phorm";
+    if (write_text(path, src).tag != FsResult<bool>::ok) { return `cannot write {path}`; }
+    string[] argv;
+    push(argv, phorm_exe());
+    push(argv, string("-O2"));
+    push(argv, path);
+    RunOpts o = RunOpts();
+    push(o.env_keys, string("PHORM_MODULES_PATH"));
+    push(o.env_vals, corp.modpath);
+    ProcResult<ProcessResult> pr = run(argv, o);
+    if (pr.tag != ProcResult<ProcessResult>::ok || pr.ok.exit_code != 0) {
+        return `the aggregate probe {path} failed; run it by hand and read its error`;
+    }
+    const string printed = trim(string(begin(pr.ok.stdout), len(pr.ok.stdout)));
+    string_view[] lines = split(printed, '\n');
+    if (len(lines) != 2 * len(names)) { return `the aggregate probe {path} printed {len(lines)} line(s), not {2 * len(names)}`; }
+    for 0..len(names) : i {
+        AggInfo a;
+        a.name = names[i];
+        int cl = 0;
+        if (!parse_int(trim(lines[2 * i]), &a.size) || !parse_int(trim(lines[2 * i + 1]), &cl)) {
+            return `the aggregate probe {path} printed something other than numbers`;
+        }
+        a.cleanup = cl != 0;
+        push(g_aggs, a);
+    }
+    return "";
+}
+
 // What `in(reg, ...)` binds for parameter `i`: the parameter itself, or for an aggregate
 // the local holding its address (declared by agg_binding).
 function arg_binding(size_t i, string t) -> string {
@@ -698,9 +792,24 @@ function agg_binding(size_t i, string t) -> string {
     if (type_is_scalar(t)) { return ""; }
     string b = type_unqualified(t);
     string nl = "\n";
+    if (agg_in_memory(t)) {
+        // Its slots are re-homed onto its address (emit_rung's stack arguments).
+        string s = `    // p{i} is MEMORY class (SysV, over 16 bytes): its stack slots are read through its address.` + nl;
+        s += "    #assert(!needs_cleanup<" + b + ">() && sizeof<" + b + ">() > 16, \"p" + `{i}`
+           + " is not MEMORY class; regenerate the ladder\");" + nl;
+        s += `    auto ladder_a{i} = &p{i};` + nl;
+        return s;
+    }
+    // SysV classifies a plain aggregate of at most 16 bytes into registers by eightbyte, which
+    // this tool does not model; the assertion below refuses it rather than binding an address.
     string s = `    // p{i} is an aggregate: Phorm passes it by ADDRESS (passByPointer).` + nl;
+#if (PLATFORM == "Windows")
     s += "    #assert(needs_cleanup<" + b + ">() || sizeof<" + b + ">() > 8, \"p" + `{i}`
        + " travels by value in a register, not by address; bind it by value\");" + nl;
+#else
+    s += "    #assert(needs_cleanup<" + b + ">(), \"p" + `{i}`
+       + " travels by value in registers (SysV, at most 16 bytes), which this tool does not model\");" + nl;
+#endif
     s += `    auto ladder_a{i} = &p{i};` + nl;
     return s;
 }
@@ -755,23 +864,24 @@ function call_conv() -> CallConv {
 // Argument `idx`'s register under call_conv(), at its width ("" when it travels on the stack).
 function arg_reg(const string[] ptypes, size_t idx) -> string {
     const CallConv cc = call_conv();
+    if (agg_in_memory(ptypes[idx])) { return ""; }
     const bool fp = type_is_fp(ptypes[idx]);
     size_t slot = idx;
     if (!cc.positional) {
         slot = 0;
-        for 0..idx : k { if (type_is_fp(ptypes[k]) == fp) { ++slot; } }
+        for 0..idx : k { if (!agg_in_memory(ptypes[k]) && type_is_fp(ptypes[k]) == fp) { ++slot; } }
     }
     if (fp) { return slot < len(cc.fpRegs) ? cc.fpRegs[slot] : string(""); }
     if (slot >= len(cc.intRegs)) { return ""; }
     return sized_reg(cc.intRegs[slot], type_width(ptypes[idx]) == 8 ? 8 : 4);
 }
 
-// Argument `idx`'s 8-byte slot among the stack arguments (0 for the first), or -1 when it
-// travels in a register.
+// Argument `idx`'s first 8-byte slot among the stack arguments (0 for the first), or -1 when
+// it travels in a register. A MEMORY-class aggregate takes as many slots as its size needs.
 function stack_slot(const string[] ptypes, size_t idx) -> int {
     if (!empty(arg_reg(ptypes, idx))) { return -1; }
     int slot = 0;
-    for 0..idx : k { if (empty(arg_reg(ptypes, k))) { ++slot; } }
+    for 0..idx : k { if (empty(arg_reg(ptypes, k))) { slot += stack_slots_of(ptypes[k]); } }
     return slot;
 }
 
@@ -962,6 +1072,31 @@ function body_has_call(string[] lines) -> bool {
     return false;
 }
 
+// The parameter types of every callee a dump's direct calls name (`sig=det3_n@const V3@...`).
+function callee_param_types(const string[] rawLines) -> string[] {
+    string[] out;
+    for rawLines : l {
+        const string sig = tagged_value(*l, "sig=");
+        if (empty(sig)) { continue; }
+        for param_types(sig) : t { push(out, *t); }
+    }
+    return out;
+}
+
+// The first direct call in a dump that passes an argument on the stack, as its `sig=`, or "".
+// Its callee reads that argument at its own [rsp + 8] and up: bytes of the caller's frame,
+// which a rung moves into a buffer, so the callee would read whatever the enclosing frame
+// holds there. Needs probe_aggregates to have seen the callee's parameter types.
+function call_with_stack_args(const string[] rawLines) -> string {
+    for rawLines : l {
+        const string sig = tagged_value(*l, "sig=");
+        if (empty(sig)) { continue; }
+        const string[] ct = param_types(sig);
+        for 0..len(ct) : k { if (stack_slot(ct, k) >= 0) { return sig; } }
+    }
+    return "";
+}
+
 // The constant displacement of the `[rsp ...]` operand in `line`; `found` says
 // whether the line has one at all. `[rsp + 384]` -> 384, `[rsp + rdx*8 + 184]`
 // -> 184, `[rsp]` -> 0.
@@ -1069,8 +1204,14 @@ function pick_free_reg(string[] wrote, string[] taken, string[] ptypes,
 // and there is no `{{` escape.
 // A rung with the kernel's REAL signature, the frame removed, and the calling
 // convention's (call_conv) constraints derived from the parameter types.
+// `stackCall`: call_with_stack_args of the side's dump, which the transcribed lines no longer
+// carry the signatures to decide. `retType`: kernel_return_type, which says where the result
+// is (xmm0 for a floating-point one, rax otherwise).
 function emit_rung(string name, string note, string[] rawLines, string[] ptypes,
-                   bool frameless, int* unconverted, int* flagged) -> string {
+                   const string stackCall, const string retType, bool frameless, int* unconverted,
+                   int* flagged) -> string {
+    const bool fpResult = is_fp_return(retType);
+    const string resultReg = fpResult ? string("xmm0") : string("rax");
     string nl = "\n";
     int delta = 0;
     bool realigned = false;
@@ -1113,6 +1254,45 @@ function emit_rung(string name, string note, string[] rawLines, string[] ptypes,
             continue;
         }
         int off = stackBase + delta + 8 * sslot;
+        if (agg_in_memory(ptypes[i])) {
+            // Its bytes [off, off + size): the body reads them at any offset inside, so the
+            // aggregate's ADDRESS takes a register and each reference becomes base + offset.
+            const int size = g_aggs[agg_of(ptypes[i])].size;
+            bool aggUsed = false;
+            for lines : l {
+                bool h = false;
+                const int d = rsp_disp(*l, &h);
+                if (h && d >= off && d < off + size) { aggUsed = true; }
+            }
+            if (!aggUsed) { continue; }
+            string abase = pick_free_reg(wrote, bound, ptypes, hasCall, frameless);
+            if (empty(abase)) {
+                push(lines, `TODO(ladder): MEMORY-class p{i} at [rsp + {off}] -- no register is free `
+                          + "for its address; bind it by hand");
+                ++flagged;
+                continue;
+            }
+            push(bound, abase);
+            if (!empty(ins)) { ins += ", "; }
+            ins += `in({abase}, {arg_binding(i, ptypes[i])})`;
+            string[] rw;
+            for lines : l {
+                bool h = false;
+                const int d = rsp_disp(*l, &h);
+                if (h && d >= off && d < off + size) {
+                    if (rsp_indexed(*l)) {
+                        push(rw, `TODO(ladder): an INDEXED read of MEMORY-class p{i}: ` + *l);
+                        ++flagged;
+                    } else {
+                        push(rw, replace_rsp_operand(*l, d == off ? abase : `{abase} + {d - off}`));
+                    }
+                } else {
+                    push(rw, *l);
+                }
+            }
+            lines = rw;
+            continue;
+        }
         string slot = `[rsp + {off}]`;
         bool used = false;
         for lines : l { if (contains(l, slot)) { used = true; } }
@@ -1199,6 +1379,14 @@ function emit_rung(string name, string note, string[] rawLines, string[] ptypes,
     // move above), no two displacements are closer than a local's 8 bytes (they
     // could alias bytes in the original frame, and separate locals would not),
     // and no access is a 16-byte vector move (a local is an i64).
+    // A call passing arguments on the stack is the exception: they are in the frame being
+    // moved, and the callee reads them at its own [rsp + 8]. A block cannot reserve that area
+    // yet (docs/plans/inline_asm.md, "a stack-space clause for blocks that call").
+    if (needFrame && !empty(stackCall)) {
+        push(lines, `TODO(ladder): {stackCall} takes arguments on the stack, in the frame this `
+                  + "rung moves into a buffer; a block cannot reserve outgoing stack space yet");
+        ++flagged;
+    }
     string asmLocals;
     if (needFrame) {
         frameReg = pick_free_reg(wrote, bound, ptypes, hasCall, frameless);
@@ -1285,7 +1473,7 @@ function emit_rung(string name, string note, string[] rawLines, string[] ptypes,
     bool framedRbp = false;
     for clobCand : w {
         string lw = canon_reg(w);
-        if (lw == "rax") { continue; }                 // the declared `out`
+        if (lw == resultReg) { continue; }             // the declared `out`
         // RSP writes are the stripped frame; any left the compiler rejects by
         // name. RBP is an ordinary CSR frameless, and untranscribable framed.
         if (lw == "rsp") { continue; }
@@ -1335,7 +1523,7 @@ function emit_rung(string name, string note, string[] rawLines, string[] ptypes,
     }
     // A rung models a whole function, so it must be CALLED: inlined into the
     // timing loop it runs in another host's frame and measures that instead.
-    b += "#noinline function " + name + "(" + sig + ") -> i64 {" + nl;
+    b += "#noinline function " + name + "(" + sig + ") -> " + (fpResult ? retType : string("i64")) + " {" + nl;
     if (needFrame && !empty(frameReg)) {
         b += "    // The transcribed function's own frame, re-homed. `= noinit` is"
            + nl;
@@ -1349,8 +1537,8 @@ function emit_rung(string name, string note, string[] rawLines, string[] ptypes,
         b += `    u8* ladder_frame_base = begin(ladder_frame) +@ {rz};` + nl;
     }
     b += aggDecls;
-    b += "    i64 result = i64(0);" + nl;
-    b += "    #asm out(rax, result)";
+    b += fpResult ? `    {retType} result = 0.0;` + nl : "    i64 result = 0;" + nl;
+    b += `    #asm out({resultReg}, result)`;
     if (!empty(ins))  { b += ", " + ins; }
     if (!empty(clob)) { b += ", clobber(" + clob + ")"; }
     b += " {" + nl;
@@ -1450,25 +1638,33 @@ function kernel_decls(string src, string fn, string[]* imports) -> string {
     return out;
 }
 
-// Does `fn`, as declared in `kernelPath`, return nothing? Read from its declaration
-// (`function fn(...) -> void {`, or no `->` at all), since our dump's banner carries the
-// parameter types but not the return type. A declaration that is not found reads as
-// returning a value, the harness's other shape, which then fails to compile on a void
-// kernel rather than measuring a vacuous check.
-function kernel_returns_void(string kernelPath, string fn) -> bool {
+// The return type of `fn` as declared in `kernelPath` ("void" for `-> void` or no `->`),
+// read from its declaration, since our dump's banner carries the parameter types but not
+// the return type; a declaration over several lines is read to its `{`. A declaration that
+// is not found reads as "": an integer result, the harness's first shape, which then fails
+// to compile on a void kernel rather than measuring a vacuous check.
+function kernel_return_type(const string kernelPath, const string fn) -> string {
     FsResult<string> src = read_text(kernelPath);
-    if (src.tag != FsResult<string>::ok) { return false; }
+    if (src.tag != FsResult<string>::ok) { return ""; }
     const string decl = `function {fn}(`;
+    string head;
+    bool inDecl = false;
     for split_lines(src.ok) : l {
-        size_t at = find(l, decl);
-        if (at == NPOS) { continue; }
-        size_t brace = find(l, '{');
-        string head = (brace == NPOS) ? string(l) : string(substr(l, 0, brace));
-        size_t arrow = find(head, "->");
-        if (arrow == NPOS) { return true; }
-        return trim(substr(head, arrow + 2, len(head) - arrow - 2)) == "void";
+        if (!inDecl && find(l, decl) == NPOS) { continue; }
+        inDecl = true;
+        const size_t brace = find(l, '{');
+        head += (brace == NPOS) ? string(l) : string(substr(l, 0, brace));
+        if (brace == NPOS) { head += " "; continue; }
+        const size_t arrow = find(head, "->");
+        if (arrow == NPOS) { return "void"; }
+        return trim(substr(head, arrow + 2, len(head) - arrow - 2));
     }
-    return false;
+    return "";
+}
+
+// A floating-point result: returned in xmm0, and compared across arms by its bits.
+function is_fp_return(const string retType) -> bool {
+    return retType == "double" || retType == "float";
 }
 
 // The measurement harness: control, arm dispatch, checksum gate, the bench
@@ -1476,11 +1672,11 @@ function kernel_returns_void(string kernelPath, string fn) -> bool {
 // and rung attribution. Everything but the INPUTS, which only the kernel's own
 // main knows how to build -- and, for a kernel returning nothing, the checksum of
 // what it writes (ladder_checksum), which only the reader knows.
-function emit_harness(string fn, string kernelPath, string modpath, string ref,
+function emit_harness(string fn, string kernelPath, const string retType, string modpath, string ref,
                       string rungPrefix, string[] ptypes, string[] wraps,
                       string out, bool frameless) -> string {
     string nl = "\n";
-    const bool isVoid = kernel_returns_void(kernelPath, fn);
+    const bool isVoid = retType == "void";
     string S = param_list(ptypes);
     string A = arg_list(len(ptypes));
     string SA = empty(A) ? string("") : ", " + A;
@@ -1532,25 +1728,45 @@ function emit_harness(string fn, string kernelPath, string modpath, string ref,
         h += "function ladder_checksum(int which" + SS + ") -> double {" + nl;
         h += "    return LADDER_CHECKSUM_NOT_WRITTEN;" + nl;
         h += "}" + nl + nl;
-    } else {
+    } else if (is_fp_return(retType)) {
+        // Compared by BITS: a faithful transcription reproduces the result exactly, and
+        // truncated to an integer a wrong one would mostly pass.
+        const string bits = retType == "double" ? string("bit_cast<i64>") : string("bit_cast<i32>");
+        h += "// " + fn + " returns a " + retType + ": every arm is compared by its bits." + nl;
         h += "function ladder_run(int which" + SS + ") -> i64 {" + nl;
-        h += "    if (which == 0) { return i64(" + fn + "(" + A + ")); }" + nl;
+        h += "    if (which == 0) { return " + bits + "(" + fn + "(" + A + ")); }" + nl;
+        h += "    if (which == 1) { return " + bits + "(" + ours + "(" + A + ")); }" + nl;
+        h += "    return " + bits + "(" + theirs + "(" + A + "));" + nl;
+        h += "}" + nl + nl;
+    } else {
+        // The control as an i64, as the rungs' rax is: a narrower integer widens by itself, a
+        // Boolean is converted, and a 64-bit unsigned one is cast (the same bits).
+        string control = fn + "(" + A + ")";
+        if (retType == "bool") {
+            control += " ? 1 : 0";
+        } else if (retType == "u64" || retType == "size_t") {
+            control = "i64(" + control + ")";
+        }
+        h += "function ladder_run(int which" + SS + ") -> i64 {" + nl;
+        h += "    if (which == 0) { return " + control + "; }" + nl;
         h += "    if (which == 1) { return " + ours + "(" + A + "); }" + nl;
         h += "    return " + theirs + "(" + A + ");" + nl;
         h += "}" + nl + nl;
     }
     h += "function ladder_arm_name(int which) -> string {" + nl;
-    h += "    if (which == 0) { return string(\"control\"); }" + nl;
-    h += "    if (which == 1) { return string(\"" + ours + "\"); }" + nl;
-    h += "    if (which == LADDER_ARMS - 1) { return string(\"" + theirs + "_" + ref + "\"); }" + nl;
+    h += "    if (which == 0) { return \"control\"; }" + nl;
+    h += "    if (which == 1) { return \"" + ours + "\"; }" + nl;
+    h += "    if (which == LADDER_ARMS - 1) { return \"" + theirs + "_" + ref + "\"; }" + nl;
     h += "    return `rung{which - 1}`;" + nl;
     h += "}" + nl + nl;
     // The arguments live in a state the clobber escapes, as @kernel's `st` does,
     // so every rep re-reads them and no two calls can be merged.
     string stArgs;
+    // Unqualified: the harness assigns each field from its parameter, and a `const V3`
+    // field could not take the assignment.
     h += "struct LadderArgs {";
     for 0..len(ptypes) : i {
-        h += " " + ptypes[i] + " p" + to_string(i) + ";";
+        h += " " + type_unqualified(ptypes[i]) + " p" + to_string(i) + ";";
         if (i > 0) { stArgs += ", "; }
         stArgs += "st.p" + to_string(i);
     }
@@ -1565,14 +1781,14 @@ function emit_harness(string fn, string kernelPath, string modpath, string ref,
     h += "    string name = ladder_arm_name(which);" + nl;
     h += "    u64 w = timer_start();" + nl;
     h += "    while (true) {" + nl;
-    h += "        bench_clobber(u8*(st));" + nl;
+    h += "        bench_clobber(st);" + nl;
     h += "        ladder_run(which" + SST + ");" + nl;
     h += "        if (timer_elapsed_us(w) >= bench_warmup_us()) { break; }" + nl;
     h += "    }" + nl;
     h += "    for 0..bench_reps() : r {" + nl;
-    h += "        bench_clobber(u8*(st));" + nl;
-    h += "        i64 got = i64(0);" + nl;
-    h += "        { ProfileZone z = ProfileZone(name); got = ladder_run(which" + SST + "); }" + nl;
+    h += "        bench_clobber(st);" + nl;
+    h += "        i64 got = 0;" + nl;
+    h += "        { ProfileZone z = name; got = ladder_run(which" + SST + "); }" + nl;
     h += "        if (got != want) {" + nl;
     h += "            print(`VOID: {name} computes {got} on rep {r}, control {want}`);" + nl;
     h += "            bad = true;" + nl;
@@ -1670,8 +1886,10 @@ function emit_harness(string fn, string kernelPath, string modpath, string ref,
 // from it.
 function produce_dumps(string kernel, string fn, bool noClang, bool vectorize,
                        const CcVariant variant, string[] phormEnv) -> bool {
+    // The tree's own compiler (phorm_exe), as codegen_compare itself spawns for the dumps: one
+    // on PATH may be another tree's, or none.
     string[] cc;
-    push(cc, string("phorm"));
+    push(cc, phorm_exe());
     push(cc, string("-O2"));
     push(cc, string("bench/codegen_compare.phorm"));
     push(cc, string("--kernel")); push(cc, kernel);
@@ -1806,6 +2024,13 @@ function main(int argc, char** argv) -> int {
     string[] ourSrc = extract_function(ourRaw.ok, fn, false);
     if (empty(ourSrc)) { print(`[ladder] no section for '{fn}' in {ourPath}`); return 1; }
 
+    // The callees' parameter types too: whether a call passes arguments on the stack
+    // (call_with_stack_args) depends on their aggregates' classes.
+    string[] probed = ptypes;
+    for callee_param_types(ourSrc) : t { push(probed, *t); }
+    const string probeErr = probe_aggregates(kernel, corp, probed);
+    if (!empty(probeErr)) { print(`[ladder] {probeErr}`); return 1; }
+
     int unconverted = 0;
     string[] ourLines;
     for ourSrc : l {
@@ -1933,12 +2158,13 @@ function main(int argc, char** argv) -> int {
         b += decls + "\n";
     }
     int flagged = 0;
-    b += emit_rung(`{rungPrefix}_ours`, `our emitted instructions ({fn})`,
-                   ourLines, ptypes, frameless, &unconverted, &flagged);
+    const string retType = kernel_return_type(corp.phorm, fn);
+    b += emit_rung(`{rungPrefix}_ours`, `our emitted instructions ({fn})`, ourLines, ptypes,
+                   call_with_stack_args(ourSrc), retType, frameless, &unconverted, &flagged);
     if (!oursOnly) {
-        b += emit_rung(`{rungPrefix}_ref`, `{ref}'s emitted instructions ({fn})`,
-                       refLines, ptypes, frameless, &unconverted, &flagged);
-        b += emit_harness(fn, corp.phorm, corp.modpath, ref, rungPrefix, ptypes, wraps,
+        b += emit_rung(`{rungPrefix}_ref`, `{ref}'s emitted instructions ({fn})`, refLines, ptypes,
+                       call_with_stack_args(refSrc), retType, frameless, &unconverted, &flagged);
+        b += emit_harness(fn, corp.phorm, retType, corp.modpath, ref, rungPrefix, ptypes, wraps,
                           out, frameless);
     }
 

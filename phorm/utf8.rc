@@ -1,0 +1,2 @@
+// The manifest as a resource, for the MinGW build (the MSVC projects embed it themselves).
+1 24 "utf8.manifest"

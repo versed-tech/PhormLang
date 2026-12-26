@@ -3282,10 +3282,14 @@ const Scev* ScalarEvolution::atIteration(const Scev* s, LoopInfo* X, const Scev*
 }
 
 const Scev* ScalarEvolution::substituteUnknown(const Scev* s, VReg v, int64_t c) {
+    return substituteUnknown(s, v, getConstant(c));
+}
+
+const Scev* ScalarEvolution::substituteUnknown(const Scev* s, VReg v, const Scev* with) {
     auto isV = [v](const Scev* n) { return n->kind == ScevKind::Unknown && n->unknownReg == v; };
     return rebuild(s, [&](const Scev* e) { return scevExprContains(e, isV); },
                    [&](const Scev* e, const ScevSelf&) -> std::optional<const Scev*> {
-                       if (isV(e)) return getConstant(c);
+                       if (isV(e)) return with;
                        return std::nullopt;
                    });
 }

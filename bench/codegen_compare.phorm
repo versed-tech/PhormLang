@@ -1640,7 +1640,8 @@ function gcc_phase_table(string dir, string kernel, string fn,
     print(`\n{hdr}`);
     print(repeat("-", 34 + 9 * len(hs)));
 
-    GccStats prev;
+    // No previous pass yet: NPOS is "not stated", which _gcc_cell prints as the plain value.
+    GccStats prev = GccStats{false, NPOS, NPOS, NPOS, NPOS, NPOS};
     bool has_prev = false;
     size_t peak = 0;
     for 0..len(paths) : i {

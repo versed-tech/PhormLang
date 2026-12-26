@@ -1,0 +1,134 @@
+// moveonly_plain_selftest.phorm -- types that own nothing the compiler destroys but whose copy is deleted: a move gives
+// one up, as it does an owning value. It goes to the overload that takes it, it leaves its source empty, and an array of
+// them can be filled, taken from and walked.
+import array;
+import string;
+import testkit;
+
+struct Ticket { i64 id; }                     // carried in a register
+function Ticket(Ticket* src) -> Ticket = delete;
+
+struct Pair { Ticket<2> tickets; i64 n; }     // carried by address, not copyable for what it holds
+
+function ticket(i64 id) -> Ticket { return Ticket{id}; }
+
+function pair(i64 n) -> Pair {
+    Pair p;
+    p.tickets[0].id = n;
+    p.tickets[1].id = n + 1;
+    p.n = n;
+    return p;
+}
+
+function which(const Ticket t) -> string { return `kept {t.id}`; }
+function which(Ticket&& t) -> string { return `taken {t.id}`; }
+
+function which(const Pair p) -> string { return `kept {p.n}`; }
+function which(Pair&& p) -> string { return `taken {p.n}`; }
+
+function<T> relay(T&& v) -> string { return which(move(v)); }
+
+struct Desk { Ticket t; Pair p; }
+
+Ticket gTicket;
+Pair gPair;
+
+function overloads() -> int {
+    int f = 0;
+    Ticket t = ticket(3);
+    Pair p = pair(4);
+    f += eq_s("a small one is given up", which(move(t)), "taken 3");
+    f += eq_s("a large one is given up", which(move(p)), "taken 4");
+    f += eq_s("a small result is nobody else's", which(ticket(5)), "taken 5");
+    f += eq_s("a large result is nobody else's", which(pair(6)), "taken 6");
+    f += eq_s("a small one goes through a generic", relay(ticket(7)), "taken 7");
+    f += eq_s("a large one goes through a generic", relay(pair(8)), "taken 8");
+    return f;
+}
+
+function sources() -> int {
+    int f = 0;
+    Desk d;
+    d.t.id = 10;
+    d.p.n = 11;
+    d.p.tickets[1].id = 12;
+    const Ticket t = move(d.t);
+    const Pair p = move(d.p);
+    f += eq_i("a small field arrives", int(t.id), 10);
+    f += eq_i("and leaves nothing behind", int(d.t.id), 0);
+    f += eq_i("a large field arrives", int(p.n + p.tickets[1].id), 23);
+    f += eq_i("and leaves nothing behind", int(d.p.n + d.p.tickets[1].id), 0);
+
+    gTicket.id = 13;
+    gPair.n = 14;
+    Ticket small;
+    Pair large;
+    small = move(gTicket);
+    large = move(gPair);
+    f += eq_i("a small global is assigned", int(small.id), 13);
+    f += eq_i("and is empty", int(gTicket.id), 0);
+    f += eq_i("a large global is assigned", int(large.n), 14);
+    f += eq_i("and is empty", int(gPair.n), 0);
+
+    d.t = move(small);
+    d.p = move(large);
+    f += eq_i("back into its field", int(d.t.id + d.p.n), 27);
+    return f;
+}
+
+enum Found { ok(Pair), small(Ticket), none };
+
+function found(i64 n) -> Found {
+    if (n < 0) { return Found::none(); }
+    if (n < 100) {
+        Ticket t = ticket(n);
+        return Found::small(move(t));
+    }
+    Pair p = pair(n);
+    return Found::ok(p);           // a local on its way out is moved unasked
+}
+
+function change(Pair&& p) -> i64 { p.n += 1; return p.n; }
+
+function results() -> int {
+    int f = 0;
+    const Found a = found(5), b = found(500), c = found(-1);
+    f += eq_i("a small payload", a.tag == Found::small ? int(a.small.id) : -1, 5);
+    f += eq_i("a large payload", b.tag == Found::ok ? int(b.ok.tickets[1].id) : -1, 501);
+    f += ok("none", c.tag == Found::none);
+    Pair p = pair(20);
+    f += eq_i("a callee writes what it was given", int(change(move(p))), 21);
+    return f;
+}
+
+function arrays() -> int {
+    int f = 0;
+    Ticket[] ts;
+    Pair[] ps;
+    for 0..20 : i {
+        Ticket t = ticket(i);
+        push(ts, move(t));
+        push(ps, pair(i));
+    }
+    f += eq_z("twenty small ones", len(ts), 20);
+    f += eq_z("twenty large ones", len(ps), 20);
+    i64 sum = 0;
+    for ts : t { sum += t.id; }
+    for ps : p { sum += p.tickets[1].id; }
+    f += eq_i("each in its place", int(sum), 190 + 210);
+    const Pair taken = move(ps[3]);
+    f += eq_i("one is taken out", int(taken.tickets[1].id), 4);
+    f += eq_i("of a place now empty", int(ps[3].tickets[1].id), 0);
+    erase_range(ps, 3, 1);
+    f += eq_i("and closed", int(ps[3].n), 4);
+    return f;
+}
+
+function main() -> int {
+    int f = overloads();
+    f += sources();
+    f += results();
+    f += arrays();
+    expect_checks(25);
+    return f;
+}

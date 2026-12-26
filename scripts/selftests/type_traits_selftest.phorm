@@ -1,0 +1,68 @@
+// Self-test: type_traits module, and generic alias specialization behind it.
+//
+// A type is observed through what it allows: `sizeof` tells the buffers `u8<1>`, `u8<2>`
+// and `u8<3>` apart, and a write through a pointer compiles only where the type is not
+// const. The diagnostics (two specializations equally specific, a specialization with no
+// alias declared before it) are COMPILE errors and so live in conphorm's [generic][alias]
+// tests.
+import array;
+import type_traits;
+import testkit;
+
+// The most specific matching specialization wins; the alias's own target answers the rest.
+using<T> pick = u8<1>;
+using<T> pick<T*> = u8<2>;
+using<T> pick<T**> = u8<3>;
+using<T> pick<T[]> = u8<4>;
+
+// A specialization's target is built from its own parameters: the element of an array or
+// the pointee of a pointer, and the argument itself otherwise.
+using<T> elem = T;
+using<T> elem<T[]> = T;
+using<T> elem<T*> = T;
+
+// A parameter through `remove_const<T>` is deduced as T itself: an `int[]` gives T = int.
+function<T> count_of(Array<remove_const<T>> a) -> size_t { return len(a); }
+
+// In a generic body the application waits for T: `remove_const<T>` is a mutable local for
+// T = const int.
+function<T> bumped(T x) -> int {
+    remove_const<T> y = x;
+    y += 1;
+    return int(y);
+}
+
+// Seeded by the return type: the target `const int*` gives T = const int, and the
+// parameter is still an `int*`.
+function<T> as_read_only(remove_const<T>* p) -> T* { return p; }
+
+function main() -> int {
+    expect_checks(12);
+    int fails = 0;
+
+    fails += eq_z("pick<int> is the alias's own target", sizeof<pick<int>>(), 1);
+    fails += eq_z("pick<int*> matches T*", sizeof<pick<int*>>(), 2);
+    fails += eq_z("pick<int**> takes the more specific T**", sizeof<pick<int**>>(), 3);
+    fails += eq_z("pick<int[]> matches T[]", sizeof<pick<int[]>>(), 4);
+
+    fails += eq_z("elem<i16[]> is i16", sizeof<elem<i16[]>>(), 2);
+    fails += eq_z("elem<double*> is double", sizeof<elem<double*>>(), 8);
+    fails += eq_z("elem<u8> is u8", sizeof<elem<u8>>(), 1);
+
+    remove_const<const int> n = 4;
+    n += 1;
+    fails += eq_i("remove_const<const int> is a mutable int", n, 5);
+    remove_const<int> m = 7;
+    m *= 2;
+    fails += eq_i("remove_const<int> is int", m, 14);
+
+    int[] xs = [3, 1, 4, 1, 5];
+    fails += eq_z("deduced through remove_const", count_of(xs), 5);
+    fails += eq_i("remove_const<T> in a body, T = const int", bumped<const int>(41), 42);
+
+    int v = 9;
+    const int* ro = as_read_only(&v);
+    fails += eq_i("seeded by the return type", *ro, 9);
+
+    return fails;
+}

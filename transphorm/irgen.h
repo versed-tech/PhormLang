@@ -44,6 +44,7 @@ class CallableRegistry;
 class DiagnosticEngine;   // diagnostic.h -- by reference
 class Interpreter;
 struct ProgramImage;
+struct ConstRowBuilder;    // const_row_builder.h
 struct EnvironmentLayout;
 enum class SpecSite;   // module_loader.h
 
@@ -87,6 +88,7 @@ inline bool g_expand_macros = false;
 struct ModuleInterface;   // module_reader.h (only used by-pointer in ImportContext)
 struct AsmPendingOutStore;   // irgen_stmts.cpp: an `#asm` out() written through memory
 struct ParamSetupState;   // irgen.cpp: setupParams' accumulated state
+namespace x64 { struct AbiArgPlacement; }   // inphorm/abi_arg.h -- by reference
 struct IfExprRun;   // irgen_exprs.cpp: the state genIfExpr's phases share
 struct Runtime;     // phorm_runtime.h: the compile that owns this generator (owner())
 
@@ -201,6 +203,13 @@ public:
     // the evalGen still synthesizes its own.
     void setBaseHasLifecycle(bool v) { baseHasLifecycle_ = v; }
 
+    // Add `more`, the unit's next top-level statements, to the comptime sandbox `ir` that
+    // generate() seeded: their globals laid out behind the ones it has, and initialized before
+    // the next evaluation runs. What earlier evaluations left in its globals stays.
+    void extendComptimePrefix(const Program& more, IR& ir);
+    // Index `program`'s plain functions in comptimePrefixDecls_.
+    void indexComptimePrefixDecls(const Program& program);
+
     // Main entry point.
     // isModuleCompilation: when true, don't collect init vars from imported modules
     // (the .pmod should only contain the module's own globals).
@@ -249,6 +258,10 @@ public:
     std::optional<int64_t> evaluateSyntaxSource(Node& sourceExpr,
                                                 IR& ir,
                                                 DiagnosticEngine& diag);
+    // The compiled code of the last evaluation, and running it again on the persistent
+    // interpreter: for one whose effect depends on state outside the code.
+    Function* lastEvaluation() const { return lastRunWrapper_; }
+    void rerunEvaluation(Function* evaluation);
 
     // Global variable lookup entry (public for module_loader to build maps)
     struct GlobalInfo {
@@ -300,8 +313,10 @@ public:
     // optLevel: the build level, for the temp IRGen. An initializer's #run pipelines everything it
     // reaches, so a temp left at the default -O0 would build the whole call graph at -O0 inside an
     // -O2 build.
+    // firstVariable: the first of ir.globals.variables it initializes, 0 for all of them
+    // (extendComptimePrefix initializes only what it added).
     static void generateInitFunction(IR& ir, CallableRegistry& callables,
-        const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel);
+        const GlobalsMap& existingGlobals, ISymbol moduleName, int optLevel, size_t firstVariable);
 
     // Generate __phorm_fini function: drops needsCleanup globals in reverse
     // declaration order. Symmetric to generateInitFunction; called from the
@@ -427,8 +442,14 @@ public:
     // one. Read ONLY by unqualified global resolution: a body written in another module names
     // that module's globals, and its private ones are not visible to the consumer at all.
     // Deliberately not `moduleName_`, which is overloaded (constant naming, comptime site ids,
-    // TLS-init keying).
-    ISymbol inlineOwnerModule_;
+    // TLS-init keying). Empty outside an expansion; inside one the callee's module, which is the
+    // empty symbol for the compile's own function (so an optional: its body inlined into another
+    // module's expansion resolves as the compile's, not as the module around it).
+    std::optional<ISymbol> inlineOwnerModule_;
+    // The module that wrote the body genFunction is generating (a specialization's is its
+    // template's), until it returns; empty outside one. Read only by unqualified global
+    // resolution, after inlineOwnerModule_, for the same reason.
+    ISymbol bodyModule_;
     int optLevel_ = 0;    // OptLevel for compile-time pipelining (#run/#assert)
     const IR* comptimeBaseIR_ = nullptr;  // see setComptimeBaseIR
     bool comptimeEval_ = false;           // throwaway prefix-eval; see setComptimeEval
@@ -439,11 +460,6 @@ public:
     // store instead would race the unit's own backend, still to come or mid-flight.
     ISymbol comptimeUnit_;
     std::unordered_map<const CallableInfo*, const Node*> comptimePrefixDecls_;
-    // The modules whose function bodies the comptime sandbox pulled in to run (another unit's,
-    // materializeImportedFunction): the unit's comptime output depends on their code, not only on
-    // their interfaces, so the unit's pmod records their source hashes (comptimeRanModules).
-    std::unordered_set<ISymbol> comptimeRanModules_;
-    const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
     // Whether `fn`, built by this IRGen, goes to the spec store: not when this is the comptime sandbox
     // and `fn` is its unit's own (see the definition).
     bool publishesBuilt(const Function* fn) const;
@@ -484,7 +500,10 @@ public:
     // it outlives the interpreter that fills it.
     std::unique_ptr<ProgramImage> comptimeImage_;
     std::unique_ptr<Interpreter> comptimeInterp_;
+    Function* lastRunWrapper_ = nullptr;   // evaluateRunBlock's last, owned by the IR it ran in
     bool usePersistentComptimeInterp_ = false;
+    // The initializers extendComptimePrefix built, which the next evaluation runs first.
+    std::vector<Function*> comptimePrefixInits_;
 
     // Current compilation state
     IR* ir_ = nullptr;
@@ -928,7 +947,10 @@ public:
     // `mangledName` now has a body (false if no pending AST exists, e.g. it is drop glue -> see below).
     bool buildSpecLocally(ISymbol mangledName, ISymbol templateModule);
 
-    const Node* pendingSpecAst(ISymbol mangledName, ISymbol& module);
+    // The type-checked pending AST of the specialization (mangledName, module); null when none is
+    // queued here. Both halves name it: two modules may each have a template of the same name and
+    // parameters, and their instances then share a mangled name.
+    const Node* pendingSpecAst(ISymbol mangledName, ISymbol module);
     // The name the next genFunction gives its function in place of the declaration's own: a
     // charging version generated from it (chargingVersion). Consumed by that genFunction.
     ISymbol mangledNameOverride_;
@@ -1275,6 +1297,21 @@ public:
     void noteBufferElement(VReg addr, TypeInfo::ConstPointer container, size_t elemSize);
     void markInBuffer(Instruction& in);
     std::unordered_map<VReg, uint32_t> bufferElemBytes_;   // buffer element address -> its size
+    // The struct field an address points into, and how many bytes of it lie from there on. An
+    // access within them takes the field's tag (Instruction::fieldTag, from emit); an element
+    // of an array field keeps the field. Held for one statement and until the register is
+    // written again: a pointer variable may take over the register and move on.
+    // Inside a union's arm (`arm`) the tag stays the one of the union itself, 0 for none: the arms
+    // share their bytes, so a field of one may meet any field of another.
+    struct FieldAddr { uint32_t tag; uint32_t bytes; bool arm; };
+    std::unordered_map<VReg, FieldAddr> fieldAddrs_;
+    const FieldAddr* fieldAround(VReg base, const TypeInfo& object) const;
+    uint32_t fieldTagAt(VReg base, const TypeInfo& structType, size_t field) const;
+    void noteFieldAddr(VReg addr, VReg base, TypeInfo::ConstPointer structType, size_t field);
+    void noteUnionArm(VReg addr, VReg base, TypeInfo::ConstPointer unionType);
+    void noteFieldElement(VReg addr, VReg array, TypeInfo::ConstPointer container, size_t elemSize);
+    void tagFieldAccess(Instruction& in);
+    void tagLastFieldAccess(VReg base, TypeInfo::ConstPointer structType, size_t field);
     static bool isScalarAccessOp(Op op);
     // The statements and expressions being generated, innermost last: kept for `trace-tbaa`
     // (where an access came from) and the borrow frame audit (which node made a temporary,
@@ -1370,10 +1407,9 @@ public:
                           std::source_location loc = std::source_location::current());
     void notePositiveFrameOffset(int32_t off, std::source_location loc);
 
-    // Emit a memset(dest, 0, size) call. Does NOT free destReg.
-    void emitMemset(VReg destReg, size_t bytes);
     // Fast zero-fill: the memset analog of emitInlineCopy. Inline sized stores
-    // of a zeroed GPR for small/medium regions (no call), memset for large.
+    // of a zeroed GPR for small/medium regions (no call), memset for large (a
+    // scratch-less MEM_ZERO until largeCopiesToCalls).
     void emitInlineZero(VReg destReg, size_t bytes);
     // The frame slot an IDENTIFIER names, or kNoStackSlot when the expression is
     // not a local with storage of its own.
@@ -1613,6 +1649,13 @@ public:
 
     // Allocate stack space (returns offset from FP)
     int32_t allocStack(int32_t size, int32_t align);
+    // A slot for a value of `type`. One that wants a cache line (startsOnCacheLine) gets an offset
+    // that is a multiple of 64 and spare bytes below it, for alignLocals to move it onto one.
+    int32_t allocSlotFor(TypeInfo::ConstPointer type);
+    // The same, `align` in place of the type's own alignment for one that wants no line.
+    int32_t allocSlotAligned(TypeInfo::ConstPointer type, int32_t align);
+    void requireLineSlot(int32_t slot, TypeInfo::ConstPointer type) const;
+    std::unordered_set<int32_t> lineSlots_;   // the slots allocSlotFor gave spare bytes
     // Allocate stack space and return register holding address (common pattern)
     VReg allocStackSlot(int32_t size, int32_t align);
 
@@ -1802,6 +1845,7 @@ public:
         std::vector<StmtTempScope> stmtTempScopes;
         int32_t stackOffset;
         std::unordered_set<int32_t> stackInlineOffsets;
+        std::unordered_set<int32_t> lineSlots;
         size_t maxOutgoingArgs;
         std::vector<PendingTemporary> pendingTemporaries;
         std::vector<LoopContext> loopStack;
@@ -2073,6 +2117,11 @@ public:
     // Returns what the evaluation reaches: the wrappers, the init / fini functions and their closure.
     std::unordered_set<Function*> demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
                                                           Function* freezeDropWrapper);
+    // `info`'s body for a compile-time run: linked already, served from the spec store, or
+    // generated from its declaration. Null when none of these has it (an import, which
+    // materializeImportedFunction serves; not a function).
+    Function* demandBody(const CallableInfo* info);
+    void recordComptimeRan(Function* root);
     void dumpRunWrapperIr(const Function* wrapper);
     struct RunFreezeCapture {
         bool ran = false;
@@ -2161,6 +2210,10 @@ public:
     VReg genEnumVariantExpr(const Node& expr, const Dest& dest, int32_t& owned);
     // MOVE_EXPR: move(var), transferring ownership.
     VReg genMoveExpr(const Node& expr, int32_t& owned);
+    // The value of the place `source`, moved to a temporary and the place left empty: a type with
+    // nothing to clean up whose copy is forbidden. As a value, and as the temporary's address.
+    VReg genMovePlain(const Node& source);
+    VReg genMovePlainAddr(const Node& source);
 
     // Specific expression handlers
     VReg genLiteral(const Node& expr, TypeInfo::ConstPointer expectedType);
@@ -2172,10 +2225,10 @@ public:
     VReg emitScalarConst(TypeInfo::ConstPointer type, int64_t raw);
     VReg emitFpConst(TypeInfo::ConstPointer type, double value);
     bool foldFpLiteral(const Node& e, double& out);
-    // An FP literal a float holds exactly, as float bits. A compare of a float against one
-    // runs in single precision: widening a float is exact and keeps the order, NaN
-    // included, so `f < 1.5` need not widen f.
-    bool floatExactLiteral(const Node& e, int64_t& bits);
+    // The float bits a float may be compared with in place of double literal `e`, the answer the
+    // same: widening a float is exact and keeps the order, NaN included, so `f < 1.5` need not
+    // widen f.
+    bool floatCompareLiteral(const Node& e, ISymbol op, bool literalLeft, int64_t& bits);
     VReg genStringLiteral(ISymbol value);
     // Construct destType from srcReg via converting constructor.
     // If destAddr == NO_REG, allocates a stack temp. Otherwise constructs in-place.
@@ -2290,9 +2343,25 @@ public:
     // callee cannot write it, so no stack temporary and no store per element. Anything else is
     // the constructor's argument, as a call passes it (genParamArgument). `*argType` is the
     // type the result has: the parameter's, or `initType` for the rodata form.
+    // A literal of constant rows (constRowsImage) is data the same way. `*fromData` says which.
     // --flag trace-convert-source prints each verdict and what refused the data.
     VReg genConvertSource(const Node& init, TypeInfo::ConstPointer initType, const CallableInfo* ctor,
-                          TypeInfo::ConstPointer* argType);
+                          TypeInfo::ConstPointer* argType, bool* fromData);
+    // A buffer literal whose elements are plain-data structs, each a call on constants of a
+    // constructor or any function returning the struct (`[Rect(1, 2), Rect(3, 4)]`), as the
+    // bytes of its T<N>. Each such function, `ctor` below, is compiled once and run at compile
+    // time per row, so the rows themselves are never code: a table's compile time is its parse
+    // and check, not a function as long as the table. Only one that can do nothing but fill its
+    // result (whyNotConfined), so running it now or at startup cannot be told apart. When
+    // false, `*why` names what refused it.
+    bool constRowsImage(const Node& literal, std::vector<char>* image, std::string* why);
+    // One value of a row at `out`, `type->size` bytes: a constant scalar or enum tag, or a
+    // call on such values.
+    bool constRowValue(const Node& value, TypeInfo::ConstPointer type, uint8_t* out, std::string* why);
+    bool constRowScalar(const Node& value, TypeInfo::ConstPointer type, uint8_t* out);
+    // `ctor` compiled for constRowValue, once per constructor.
+    ConstRowBuilder& constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPointer type);
+    std::unordered_map<const CallableInfo*, std::unique_ptr<ConstRowBuilder>> constRowBuilders_;
     // `x += 1.0` (or `-=`) in place, at `type`'s width (float or double): the step a float
     // ++/-- takes, prefix or suffix.
     void emitFpStepOne(VReg x, TypeInfo::ConstPointer type, bool increment);
@@ -2433,6 +2502,10 @@ public:
     // fields are read out of the register (fieldOfRegisterValue); naming it as storage
     // would spill it first.
     VReg registerValueRoot(const Node& object, size_t& offset);
+    // Tell drop elaboration the value at `addr`, `source` (or what a `move()` of it names),
+    // was moved into a receiver that owns it now, and return the register to pass on. A part
+    // of a variable gets no mark: its owner still drops, and the receiver leaves it empty.
+    VReg markMovedFrom(const Node& source, VReg addr);
     // Address of the OBJECT an lvalue denotes. For a `T&&` the value already IS the
     // referent's address; genLValueAddr would give the reference's own slot, and a
     // move would then empty the slot instead of the object.
@@ -2742,7 +2815,8 @@ public:
     // Would expanding `callable` here take the function past gcc's large-function growth
     // limit? `why` names the numbers when it would. An expansion no bigger than the call it
     // replaces (`callsiteCost`, the price's unit) never would.
-    bool inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, std::string& why) const;
+    bool inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, size_t loopDepth,
+                              std::string& why) const;
     // An actor's or coroutine's body starts its growth tally from its own size (the
     // declaration's, set by the checker), as genFunction's does.
     void startSuspendableGrowthTally(ISymbol name, int selfCost);
@@ -2833,6 +2907,9 @@ public:
                                 size_t loopDepth) const;
     bool canExpandInlineImpl(const CallableInfo* callable, const InlineSiteArgs& site,
                              size_t loopDepth) const;
+    // Whether the function being generated matches `--flag inline-trace-fn`: its inline
+    // decisions then print their reasons as PHORM_INLINE_DEBUG would, for it alone.
+    bool inlineTracedHere() const;
     // The self-call in `return expr` that tail recursion elimination will turn into a loop,
     // which self-inlining therefore leaves as a call; nullptr when there is none to leave.
     const Node* treTailSelfCall(const Node& expr) const;
@@ -2872,7 +2949,7 @@ public:
     // declared, so resolving the argument there would let `operator + (string a, string b)`
     // bind its `b` to its own `a` when the caller's variable was also named `a`. `asAddress`
     // selects genLValueAddr over genExpr.
-    VReg genInlineArgAsCaller(const Node& arg, size_t callerScopeCount, ISymbol callerModule,
+    VReg genInlineArgAsCaller(const Node& arg, size_t callerScopeCount, std::optional<ISymbol> callerModule,
                               bool asAddress);
     // genInlineBody's phases. A site is one parameter being bound: its declaration, index
     // and type, and the caller context its aliased argument resolves in.
@@ -2886,7 +2963,7 @@ public:
                              const std::unordered_set<ISymbol>& bodyByRef);
     // Close the body into its exit block, pop the inline context, settle the return slot.
     // Returns the inline result's owned slot when a return populated it, else INT32_MIN.
-    int32_t endInlineBody(const CallableInfo* callable, BasicBlock* exitBlock, ISymbol callerModule);
+    int32_t endInlineBody(const CallableInfo* callable, BasicBlock* exitBlock, std::optional<ISymbol> callerModule);
     void genCallerReturn(const Node& stmt);  // #return — returns from the real caller
     // A buffer returned in a register (no sret slot) RETURNS ITS CONTENTS, like an 8-byte
     // struct, but genExpr hands back its ADDRESS -- a slot in the returning frame, dead
@@ -2921,8 +2998,8 @@ public:
                                     const char* bodyPrefix, int selfCost);
     void genActorFunctionDecl(const Node& decl);
     void setupParams(const std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& params);
-    bool setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type, bool onStack,
-                            ParamSetupState& st);   // split / XMM / stack-by-value param; true = handled
+    bool setupParamAbiSplit(ISymbol name, TypeInfo::ConstPointer type,
+                            const x64::AbiArgPlacement& loc, ParamSetupState& st);   // split / XMM / stack-by-value param; true = handled
     void setupParamValue(ISymbol name, TypeInfo::ConstPointer type, ParamSetupState& st);   // ordinary param
     void setupParamHomes(ParamSetupState& st);   // bind the MEMORY / Vector2 / aggregate homes
 
@@ -3007,8 +3084,7 @@ public:
     // genIntrinsic's families. A tryGen* returns whether it lowered the call, with the
     // result in `out` (NO_REG for a void intrinsic).
     using IntrinsicArgs = std::vector<std::unique_ptr<Node>>;
-    bool tryGenInlineOpIntrinsic(ISymbol name, TypeInfo::ConstPointer returnType,
-                                 const IntrinsicArgs& args, VReg& out);
+    VReg genBitCast(const Node& expr);
     bool tryGenBufferIntrinsic(ISymbol name, const IntrinsicArgs& args, VReg& out);
     VReg genBufferFind(const IntrinsicArgs& args, TypeInfo::ConstPointer bufType, bool isFind);
     bool tryGenCoroutineIntrinsic(ISymbol name, const IntrinsicArgs& args, VReg& out);
@@ -3132,6 +3208,11 @@ public:
                            TypeInfo::ConstPointer returnType,
                            int64_t scopeId,
                            bool& resultIsFP, const Dest& dest, int32_t& owned);
+
+    // One eightbyte of the `type` object at `base`, in a fresh vreg of its class. Only the bytes the
+    // object has are read: 8 at the end of a 12-byte struct read past it, and missed store forwarding
+    // from the 4-byte store that wrote its last field.
+    VReg loadEightbyte(TypeInfo::ConstPointer type, VReg base, int32_t offset, bool isSse);
 
     // Replace each SysV register-passed aggregate argument with its one or two
     // EIGHTBYTES, loaded into fresh vregs and retyped as scalars.

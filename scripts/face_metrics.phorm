@@ -21,7 +21,11 @@
 //   dir  defaults to the system font directory (C:/Windows/Fonts, /usr/share/fonts/truetype)
 //   px   defaults to 15, the size a measured 20px transcript pitch implies
 
-import std;
+import string;
+import array;
+import result;
+import algorithm;
+import os;     // parse_int
 import fs;
 import raster;
 import ttf;
@@ -92,7 +96,7 @@ function main(int argc, char** argv) -> int {
         #if (PLATFORM == "Windows")
         dir = "C:/Windows/Fonts";
         #else
-        dir = string("/usr/share/fonts/truetype");
+        dir = "/usr/share/fonts/truetype";
         #endif
     }
     i32 px = DEFAULT_PX;

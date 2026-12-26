@@ -84,6 +84,44 @@ function main() -> int {
     REQUIRE(*result == 8);
 }
 
+TEST_CASE("Comma declarations: a for's names end with the loop", "[parser][declarations]") {
+    const std::string all = diagnosticsOf(R"(
+function main() -> int {
+    for (int i = 0, n = 3; i < n; ++i) { }
+    return n;
+}
+)");
+    CHECK(diagnosticsHave(all, "Undefined variable 'n'"));
+}
+
+TEST_CASE("Comma declarations: a field list takes no initializer and no repeated name", "[parser][declarations]") {
+    CHECK(diagnosticsHave(diagnosticsOf("struct P { int x, y = 2; }\nfunction main() -> int { return 0; }\n"),
+                          "Expected ';', got '='"));
+    CHECK(diagnosticsHave(diagnosticsOf("struct P { int x, x; }\nfunction main() -> int { return 0; }\n"),
+                          "struct 'P' already has a field 'x'"));
+    CHECK(diagnosticsHave(diagnosticsOf("struct<T> G { T y; int y; }\nfunction main() -> int { return 0; }\n"),
+                          "struct 'G' already has a field 'y'"));
+}
+
+// Each of these keeps one declaration, so the names after the first would be lost without a word.
+TEST_CASE("Comma declarations: refused where only one declaration can stand", "[parser][declarations]") {
+    CHECK(diagnosticsHave(diagnosticsOf("function main() -> int { if (true) int a = 1, b = 2; return 0; }\n"),
+                          "must be a statement of a block"));
+    CHECK(diagnosticsHave(diagnosticsOf(R"(
+import std;
+#graft parse_stmt("int a = 1, b = 2;");
+function main() -> int { return a; }
+)"),
+                          "this declares several names"));
+    CHECK(diagnosticsHave(diagnosticsOf(R"(
+import std;
+function keep(Syntax d) -> Syntax { return d; }
+@keep int a = 1, b = 2;
+function main() -> int { return a; }
+)"),
+                          "a decorator decorates one declaration"));
+}
+
 // print takes anything that has a to_string: a user type with its own, and the primitives the
 // string module renders. The second form ends with the given string instead of a newline.
 TEST_CASE("print: anything with a to_string", "[print]") {
@@ -199,6 +237,33 @@ function main() -> int { return 0; }
     CHECK(count == 2);
 }
 
+// A resolved `#if` leaves only its taken branch, so `both<int>`'s `return 0;` follows a return.
+// It is reached by `both<double>` and is not unreachable; a statement after a return INSIDE the
+// branch is dead in every instantiation and still is.
+TEST_CASE("Flow warnings: the statement after a resolved #if is reached in another build", "[warnings][flow]") {
+    const std::string all = flowWarningsOf(R"(
+function<T> both(T v) -> int {
+    #if (T == int)
+        return 1;
+    #endif
+    return 0;
+}
+function<T> inner(T v) -> int {
+    #if (T == int)
+        return 1;
+        print("dead");
+    #endif
+    return 0;
+}
+function main() -> int { return both(1) + both(1.5) + inner(2); }
+)");
+    size_t count = 0;
+    for (size_t at = all.find("unreachable code"); at != std::string::npos; at = all.find("unreachable code", at + 1))
+        ++count;
+    // The `print` only; before the splice was marked, `both<int>`'s `return 0;` made it 2.
+    CHECK(count == 1);
+}
+
 // An assignment is an expression with its target's value after the store (reference ch04,
 // "Type of the left-hand side"). It made no value at all: `(z = 5) + 1` read a garbage register
 // under the JIT and stopped the interpreter.
@@ -300,10 +365,35 @@ function main() -> int {
 
 TEST_CASE("Pointer casts: bit_cast has no reverse", "[casts][pointer]") {
     const std::string all = diagnosticsOf(R"(
-import memory;
 function main() -> int { int* q = bit_cast<int*>(u64(5)); return 0; }
 )");
     CHECK(diagnosticsHave(all, "does not become a pointer"));
+}
+
+// The pairs bit_cast takes are a float and an integer of its size, and a pointer to a 64-bit
+// integer. Each other pair is refused at the call, by name.
+TEST_CASE("bit_cast refuses a pair of another size or kind", "[casts][pointer]") {
+    const char* const refused[][2] = {
+        {"bit_cast<u32>(1.5)", "'double' has no bits to read as 'u32'"},
+        {"bit_cast<u64>(1.5f)", "'float' has no bits to read as 'u64'"},
+        {"bit_cast<double>(u32(5))", "'u32' has no bits to read as 'double'"},
+        {"bit_cast<float>(u64(5))", "'u64' has no bits to read as 'float'"},
+        {"bit_cast<double>(1.5f)", "'float' has no bits to read as 'double'"},
+        {"bit_cast<i64>(u64(5))", "'u64' has no bits to read as 'i64'"},
+        {"bit_cast<u32>(&x)", "'int*' has no bits to read as 'u32'"},
+        {"bit_cast<double>(&x)", "'int*' has no bits to read as 'double'"},
+        {"bit_cast<u8*>(&x)", "does not become a pointer"},
+        {"bit_cast(1.5)", "bit_cast<T>(v)"},
+        {"bit_cast<u64>(1.5, 2.5)", "bit_cast<T>(v)"},
+        {"5 %@ 2", "'%@'"},
+    };
+    for (const auto& [call, message] : refused) {
+        const std::string source =
+            std::string("function main() -> int { int x = 1; auto y = ") + call + "; return 0; }\n";
+        const std::string all = diagnosticsOf(source.c_str());
+        INFO(call << "\n" << all);
+        CHECK(diagnosticsHave(all, message));
+    }
 }
 
 // An `#assert` in the branch of a body `#if` a specialization does not take is not evaluated.

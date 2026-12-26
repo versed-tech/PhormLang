@@ -486,6 +486,7 @@ static CarrierRule carrierRule(const TypeInfo* t) {
         case TypeInfo::Kind::SCOPED_TYPE_ALIAS:
         case TypeInfo::Kind::VALUE_CONST:
         case TypeInfo::Kind::VALUE_PARAM:
+        case TypeInfo::Kind::ALIAS_APPLY:
             throw std::logic_error(std::string("borrow inference: unsubstituted type '") +
                                    t->name.c_str() + "' in a checked body");
         default:

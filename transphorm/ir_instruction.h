@@ -324,7 +324,13 @@ enum InstrFlags : InstrFlagBits {
     // add, so a peeled, unrolled or vectorized copy rounds as the scalar one does.
     FLAG_FP_UNFUSED          = 1u << 0,
 
-    // Free: bit 1.
+    // On a frame-slot `lea P,[rsp+C]`: LeaBaseFold found every read of P to be a mem op's
+    // base or a MEM_COPY / MEM_ZERO address, which it cannot rebase until emitLowerRuntimeOps
+    // expands them into moves. The emitter folds the lea after that expansion, and only on
+    // this mark, so the fold keeps the opt level the pipeline ran it at.
+    FLAG_FOLD_AFTER_LOWERING = 1u << 1,
+
+    // Free: none.
 
     // FLAG_LOCK (bit 19) and FLAG_SETCC_BYTE (bit 20) are defined in
     // inphorm/encoder_instruction.h -- the encoder consumes them (encode_row emits the
@@ -349,7 +355,8 @@ constexpr bool flagBitsAreDistinct() {
         FLAG_PROMO_PRELOAD, FLAG_CALL_DIRECT_REL32, FLAG_LOCK, FLAG_SETCC_BYTE,
         FLAG_ACTOR_DISPATCH, FLAG_DROP_CALL, FLAG_BRANCH_UNLIKELY,
         FLAG_BRANCH_LIKELY, FLAG_STORE_AFTER_DEF, FLAG_TBAA_INT, FLAG_TBAA_FP,
-        FLAG_FMA_LOAD_ADDEND, FLAG_FMA_LOAD_MUL, FLAG_READS_CONST, FLAG_LOWERED, FLAG_FP_UNFUSED};
+        FLAG_FMA_LOAD_ADDEND, FLAG_FMA_LOAD_MUL, FLAG_READS_CONST, FLAG_LOWERED, FLAG_FP_UNFUSED,
+        FLAG_FOLD_AFTER_LOWERING};
     InstrFlagBits seen = 0;
     for (InstrFlagBits f : all) {
         if (f == 0 || (f & (f - 1)) != 0 || (seen & f) != 0) return false;
@@ -585,6 +592,9 @@ struct Instruction : protected InstrCore {
     // the per-value cases. Empty for every non-SWITCH_BR instruction.
     std::vector<SwitchCaseEntry> switchCases;
     uint32_t numStackArgs = 0;      // 8-byte stack-argument slots CC lowering placed (a by-value object takes several)
+    // On a load or store: which struct fields its bytes lie in (field_tag.h), 0 unknown.
+    // It sits in what was padding after numStackArgs.
+    uint32_t fieldTag = 0;
     const TypeInfo* callReturnType = nullptr;  // Return type of CALL (for DropElaboration)
     int64_t allocScopeId = -1;      // Scope ID for allocation CALLs (for DropElaboration)
     ReturnPoint* returnPoint = nullptr;  // Pointer to return point in ExecutionContext::returnPoints (for CALL)
@@ -660,7 +670,7 @@ struct Instruction : protected InstrCore {
 static_assert(sizeof(Instruction) == 192,
               "Instruction's layout changed: update its size AND its detect_mismatch string below");
 #if defined(_MSC_VER)
-#pragma detect_mismatch("phorm_layout_Instruction", "192 r1")
+#pragma detect_mismatch("phorm_layout_Instruction", "192 r2")
 #endif
 
 // Instruction storage for a block (BasicBlock::instructions) and any code that
@@ -1125,6 +1135,9 @@ namespace Instr {
     // A compile-time-sized byte copy, `bytes` from [src] to [dst], lowered inline by tier.
     // `scratch` is the tier's temp (copyTierScratchBytes; NO_REG for none), GPR or XMM.
     Instruction mem_copy(VReg scratch, VReg dst, VReg src, size_t bytes);
+    // A compile-time-sized zero fill of `bytes` at [dst]; `scratch` as mem_copy's
+    // (zeroTierScratchBytes).
+    Instruction mem_zero(VReg scratch, VReg dst, size_t bytes);
     Instruction nop();
 
 

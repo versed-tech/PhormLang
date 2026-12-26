@@ -108,7 +108,8 @@ static OperandShape computeOperandShape(Op op) {
     if (op == R::FUNC_ADDR)            return bespoke(InstrEncoding::ENC_FUNC_NAME_RD);
     if (op == R::DROP)                 return bespoke(InstrEncoding::ENC_RD_IMM_DISP);
     // MEM_COPY : rd = scratch temp (DEF, allocator-colored), rs1 = dest addr
-    // (use), rs2 = src addr (use), imm = byte count. Bespoke ENC_RD_RS1_RS2_IMM
+    // (use), rs2 = src addr (use), imm = byte count, size = the vector scratch's width where
+    // widenBlockMoves chose one. Bespoke ENC_RD_RS1_RS2_IMM_SIZED
     // so both allocators identify + color all three operands AND the size (imm)
     // survives pmod serialization (ENC_RD_RS1_RS2 without the imm drops it to
     // 0, silently no-op'ing every copy-ctor MEM_COPY loaded from a module). rd
@@ -126,13 +127,13 @@ static OperandShape computeOperandShape(Op op) {
     // which every consumer skips).
     if (op == R::MEM_COPY) {
         OperandShape s; s.hasBespoke = true;
-        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM;
+        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM_SIZED;
         s.rd = def(D); s.rs1 = use(G); s.rs2 = use(G); s.imm = true;
         return s;
     }
     if (op == R::MEM_ZERO) {
         OperandShape s; s.hasBespoke = true;
-        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM;
+        s.bespoke = InstrEncoding::ENC_RD_RS1_RS2_IMM_SIZED;
         s.rd = def(D); s.rs1 = use(G); s.imm = true;
         return s;
     }
@@ -140,6 +141,14 @@ static OperandShape computeOperandShape(Op op) {
     // element width. No def and no scratch: the lowering parks the three in RDI/RCX/RAX
     // itself, saving and restoring them around `rep stos`.
     if (op == R::MEM_FILL) {
+        OperandShape s; s.hasBespoke = true;
+        s.bespoke = InstrEncoding::ENC_RS1_RS2_RS3_SIZED;
+        s.rs1 = use(G); s.rs2 = use(G); s.rs3 = use(G); s.size = true; s.flags = true;
+        return s;
+    }
+    // MEM_COPY_N: rs1 = dest addr, rs2 = src addr, rs3 = byte count. No def and no scratch:
+    // it becomes a memcpy call before register allocation (largeCopiesToCalls).
+    if (op == R::MEM_COPY_N) {
         OperandShape s; s.hasBespoke = true;
         s.bespoke = InstrEncoding::ENC_RS1_RS2_RS3_SIZED;
         s.rs1 = use(G); s.rs2 = use(G); s.rs3 = use(G); s.size = true; s.flags = true;
@@ -161,7 +170,9 @@ static OperandShape computeOperandShape(Op op) {
     switch (op) {
         // A packed op on a vector pool entry (readsVectorPoolConst's): rd, rs1, the constant's bits
         // in imm, the width in size. Cases of this switch, not a test before it: the switch names
-        // every op (clang's -Wswitch, -Werror on Linux).
+        // every op (clang's -Wswitch, -Werror on Linux). VXORPS_SIGNS_RC the same, its imm the
+        // dwords whose sign the pool entry flips.
+        case Op::VXORPS_SIGNS_RC:
         PHORM_CASES_VECTOR_POOL_CONST: {
             OperandShape s; s.rd = def(X); s.rs1 = use(X); s.imm = true; s.size = true; s.flags = true; return s;
         }
@@ -239,7 +250,10 @@ static OperandShape computeOperandShape(Op op) {
         // via the FasmKind's captured VEX bytes.
         // SIZED: at size 16 it is `vpmovmskb r32, xmm` (size picks VEX.L), the
         // mask-build idiom's 16-byte movemask, so a module's IR must carry it.
+        case Op::VMOVMSKPS_YMM_RR: case Op::VMOVMSKPD_YMM_RR:
         case Op::VPMOVMSKB_YMM_RR: { auto s = rdRs1(G, X, true); s.size = true; return s; }
+        // A pool table's address: rd alone, the table in imm.
+        case Op::LEA_TABLE_RC: { OperandShape s; s.rd = def(G); s.imm = true; s.size = true; s.flags = true; return s; }
         // PSHUFD : XMM rd-def, XMM rs1-use, imm8. Non-RMW. The first
         // imm-using op in the asm-body surface ; opshape captures the
         // imm slot via `s.imm = true`. PSHUFLW / PSHUFHW share the same
@@ -684,7 +698,7 @@ static OperandShape computeOperandShape(Op op) {
         // ymm-src by the mnemonic width the row's FasmKind probes with.
         // SIZED: compiler-built ones (the mask-build idiom) choose VEX.128 /
         // VEX.256 by `size`, which a module's IR must carry.
-        case Op::VPBROADCASTB_RR: case Op::VPBROADCASTD_RR: {
+        case Op::VPBROADCASTB_RR: case Op::VPBROADCASTW_RR: case Op::VPBROADCASTD_RR: {
             auto s = rdRs1(X, X, true); s.size = true; return s;
         }
         // AVX2 packed integer 3-op family -- same 3-addr
@@ -694,7 +708,7 @@ static OperandShape computeOperandShape(Op op) {
         case Op::VPADDD_RR: case Op::VPADDQ_RR:
         case Op::VPSUBB_RR: case Op::VPSUBW_RR:
         case Op::VPSUBD_RR: case Op::VPSUBQ_RR:
-        case Op::VPMULLD_RR:
+        case Op::VPMULLW_RR: case Op::VPMULLD_RR:
         case Op::VPSHUFB_RR:
         case Op::VPAND_RR:  case Op::VPANDN_RR:
         case Op::VPOR_RR:   case Op::VPXOR_RR:
@@ -725,6 +739,10 @@ static OperandShape computeOperandShape(Op op) {
         // A mask as a vector of all-ones lanes.
         case Op::VPMOVM2Q_RK: case Op::VPMOVM2D_RK: {
             auto s = rdRs1(X, K, true); s.size = true; return s;
+        }
+        // A mask's lanes moved to the bottom (the mask slot is InstrCore::mask).
+        case Op::VPCOMPRESSD_RR: case Op::VPCOMPRESSQ_RR: {
+            auto s = rdRs1(X, X, true); s.size = true; return s;
         }
         // VSHUFPS: 3-op plus imm8, sized.
         case Op::VSHUFPS_RRRI: case Op::VPBLENDD_RRRI:

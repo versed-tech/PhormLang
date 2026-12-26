@@ -254,10 +254,11 @@ target_link_libraries(platphorm PUBLIC Threads::Threads)
 # libatomic backs the 128-bit atomics (16-byte std::atomic<TaggedPtr>) that the
 # lock-free JitStackPool uses; PUBLIC so every consumer/executable inherits it.
 target_link_libraries(platphorm PUBLIC atomic)
-# The Windows system libraries the runtime calls: Winsock (the IOCP backend), dbghelp
-# (symbols in crash reports) and psapi (module and memory queries). An AOT image links the same
-# list (transphorm's definitions below).
-set(PHORM_RUNTIME_WIN32_LIBS ws2_32 dbghelp psapi)
+# The Windows system libraries the runtime calls: Winsock (the IOCP backend) and psapi (module
+# and memory queries). dbghelp (symbols in crash reports) is loaded when a symbol is wanted
+# (platphorm/symbol_resolve.cpp). An AOT image links the same list (transphorm's definitions
+# below).
+set(PHORM_RUNTIME_WIN32_LIBS ws2_32 psapi)
 if(WIN32)
   target_link_libraries(platphorm PUBLIC ${PHORM_RUNTIME_WIN32_LIBS})
 endif()
@@ -282,8 +283,9 @@ target_link_libraries(transphorm PUBLIC platphorm inphorm objphorm)
 # libdl backs the extern-FFI loader (dlopen/dlsym in callable_registry.cpp).
 # ${CMAKE_DL_LIBS} is "dl" where a separate lib is needed, empty on glibc>=2.34.
 target_link_libraries(transphorm PUBLIC ${CMAKE_DL_LIBS})
-# Windows: the Restart Manager (which process holds a pmod open) and the registry.
-set(PHORM_COMPILER_WIN32_LIBS rstrtmgr advapi32)
+# Windows: the Restart Manager (which process holds a pmod open), the registry, and dbghelp
+# (minidumps and a hung thread's stack, crash_diagnostics.cpp).
+set(PHORM_COMPILER_WIN32_LIBS rstrtmgr advapi32 dbghelp)
 if(WIN32)
   target_link_libraries(transphorm PUBLIC ${PHORM_COMPILER_WIN32_LIBS})
 endif()
@@ -373,6 +375,11 @@ function(phorm_split_debug_info target)
     VERBATIM)
 endfunction()
 add_executable(phorm phorm/main.cpp ${JIT_HOST_SRC})
+# UTF-8 as the process's code page, as the MSVC projects embed it.
+if(WIN32)
+  enable_language(RC)
+  target_sources(phorm PRIVATE phorm/utf8.rc)
+endif()
 target_link_libraries(phorm PRIVATE
     -Wl,--start-group transphorm platphorm inphorm -Wl,--end-group)
 phorm_export_symbols(phorm)
@@ -400,6 +407,7 @@ target_compile_definitions(conphorm PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS)
 # And its Windows structured-exception handling, for the same reason (the vcxproj sets it too).
 if(WIN32)
   target_compile_definitions(conphorm PRIVATE CATCH_CONFIG_NO_WINDOWS_SEH)
+  target_sources(conphorm PRIVATE phorm/utf8.rc)
 endif()
 target_link_libraries(conphorm PRIVATE
     -Wl,--start-group transphorm platphorm inphorm -Wl,--end-group)

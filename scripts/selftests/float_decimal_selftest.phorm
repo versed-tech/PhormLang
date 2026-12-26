@@ -61,7 +61,7 @@ function exact_round(double v, i64 p, i64* e10) -> u64 {
     const u64 m = be == 0 ? frac : frac | (u64(1) << 52);
     const i64 e2 = be == 0 ? -1074 : be - 1075;
     // floor(log10 v), found by trying: the exact quotient for exponent e has p digits.
-    i64 e = i64((i64(bit_width(m)) - 1 + e2) * 78913) >> 18;
+    i64 e = ((i64(bit_width(m)) - 1 + e2) * 78913) >> 18;
     while (true) {
         const i64 k = p - 1 - e;
         BigNat num = bignat(m);
@@ -92,7 +92,6 @@ function exact_round(double v, i64 p, i64* e10) -> u64 {
         *e10 = e;
         return d;
     }
-    return 0;
 }
 
 // Whether `text` is the definition's: for p = 15, 16, 17, v's exact p-digit rounding, the first

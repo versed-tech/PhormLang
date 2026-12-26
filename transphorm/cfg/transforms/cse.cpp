@@ -95,19 +95,8 @@ static int cseLoopPressureGpr(CFG& cfg, LoopInfo* loop, AnalysisManager& am) {
 // when the def is outside the block or an immediate predecessor), and here, unlike there,
 // must not span a call: LLVM's allocator splits a cheap value around a call and recomputes
 // it, ours keeps it, so push_back's `n + 1` merged across `_grow` cost a callee-saved
-// push/pop where the recompute was one lea.
-static bool isCheapAsAMove(const Instruction& in) {
-    switch (in.op) {
-        case Op::ADD_RR: case Op::SUB_RR: case Op::AND_RR: case Op::OR_RR: case Op::XOR_RR:
-        case Op::ADD_RI: case Op::SUB_RI: case Op::AND_RI: case Op::OR_RI: case Op::XOR_RI:
-        case Op::SHL_RI: case Op::SHR_RI: case Op::SAR_RI:
-        case Op::LEA_R: case Op::MOVX_RR:
-            return !in.isRdFP() && !in.isRsFP();
-        default:
-            return false;
-    }
-}
-
+// push/pop where the recompute was one lea. A match that needs no copies looked through
+// ends at the call by exprsKilledByCall.
 static bool callInRange(const CFGBlock* b, size_t from, size_t to) {
     const InstrVec& ins = b->irBlock->instructions;
     for (size_t i = from; i < to && i < ins.size(); ++i)
@@ -337,6 +326,9 @@ struct CseRun {
     // def per vreg -- CSE also runs before SSA construction.
     std::vector<std::unordered_map<VReg, int>> lastDefInBlock =
         std::vector<std::unordered_map<VReg, int>>(cfg.numBlocks());
+    // Per block: the index of its last call (-1 for none), the only instruction there that can
+    // kill an expression in exprsKilledByCall.
+    std::vector<int> lastCallInBlock = std::vector<int>(cfg.numBlocks(), -1);
 
     void indexDefs() {
         for (auto& blk : cfg.blocks) {
@@ -346,6 +338,7 @@ struct CseRun {
             killedAnywhere |= blockKill[blk->id];
             int idx = 0;
             for (const Instruction& in : blk->irBlock->instructions) {
+                if (isCallOp(in.op)) lastCallInBlock[blk->id] = idx;
                 VReg d = InstrAccess::getDef(in);
                 if (d != NO_REG) {
                     lastDefInBlock[blk->id][d] = idx;
@@ -407,6 +400,10 @@ struct CseRun {
             auto it = lastDef.find(v);
             if (it != lastDef.end() && it->second > cand) cand = it->second;
         }
+        // A call kills the exprsKilledByCall set; the block's last call is the only one that can.
+        if (lastCallInBlock[blk->id] > cand && aea.killsExpr(
+                blk->irBlock->instructions[static_cast<size_t>(lastCallInBlock[blk->id])], exprId))
+            cand = lastCallInBlock[blk->id];
         if (cand <= fromIdx) return false;
         return aea.killsExpr(blk->irBlock->instructions[cand], exprId);
     }
@@ -934,6 +931,18 @@ struct CseRun {
             // before the use -- so it is defence in depth, not a second authority.
             if (instr.op == Op::ASM_BLOCK)
                 InstrAccess::asmWrittenRegs(instr, *cfg.function).forEach([&](VReg r) { killRecordsFor(r); });
+            // A call ends the reuse of a cheap value (exprsKilledByCall): recomputing one
+            // after the call is one instruction, holding it across costs a callee-saved
+            // register.
+            if (isCallOp(instr.op)) {
+                for (uint32_t exprId : aea.exprsKilledByCall()) {
+                    const bool wasLocal = localExprToReg.erase(exprId) != 0;
+                    if (wasLocal)
+                        CFG_DEBUG_PRINT("CSE", "  expr%u not reused past the call %s\n", exprId,
+                                        renderInstr(instr).c_str());
+                    if (killGlobal || wasLocal) exprToReg.erase(exprId);
+                }
+            }
         }
     }
 };

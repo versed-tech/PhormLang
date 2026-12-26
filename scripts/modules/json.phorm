@@ -1276,7 +1276,7 @@ export function stringify(const JsonValue v) -> string {
     #if (#defined(JSON_PROFILE))
         ProfileZone z = "json.stringify";
     #endif
-    JsonOut o = _out_new(64);
+    JsonOut o = _out_new(256);
     _write_value(&o, v);
     return _out_done(&o);
 }
@@ -1360,7 +1360,7 @@ export function pretty(const JsonValue v, int indent) -> string {
 }
 
 export function pretty(const JsonValue v, int indent, JsonKeyOrder order) -> string {
-    JsonOut o = _out_new(64);
+    JsonOut o = _out_new(256);
     _write_pretty(&o, v, indent, 0, order);
     return _out_done(&o);
 }

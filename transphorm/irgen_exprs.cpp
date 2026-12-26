@@ -37,9 +37,12 @@
 #include <transphorm/cfg/pipeline.h>
 #include <transphorm/cfg/verify.h>      // phorm_verify::record (inlined-param binding rule)
 //#include "cfg/transforms/reg_alloc.h"
+#include <cmath>       // std::nextafter
+#include <limits>
 #include <stdexcept>
 #include <algorithm>
 #include <cassert>
+#include <cstdio>    // std::fprintf: the arg-staging trace
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -187,6 +190,22 @@ IRGen::InlineSiteArgs IRGen::siteArgsOf(const CallableInfo* callable, const std:
 // function whose name contains it -- the callee's inline state and the verdict. Unlike
 // PHORM_INLINE_DEBUG it prints nothing elsewhere, so it does not reshape a parallel compile's
 // timing.
+bool IRGen::inlineTracedHere() const {
+    static const std::string traceFn = kInlineTraceFn.asStr();
+    return !traceFn.empty() && currentFunc_ &&
+           std::string(currentFunc_->name.c_str()).find(traceFn) != std::string::npos;
+}
+
+// A decision's reason, under PHORM_INLINE_DEBUG everywhere or under inline-trace-fn for the
+// function it names: the verdict line alone ("-> call") cannot say which rule refused.
+#define INLINE_DECISION_PRINT(fmt, ...) \
+    do { \
+        if (inlineDebugEnabled() || inlineTracedHere()) { \
+            std::fprintf(stderr, "[inline] " fmt, ##__VA_ARGS__); \
+            std::fflush(stderr); \
+        } \
+    } while (0)
+
 bool IRGen::canExpandInline(const CallableInfo* callable, const InlineSiteArgs& site) const {
     return canExpandInlineAtDepth(callable, site, loopStack_.size());
 }
@@ -201,7 +220,13 @@ bool IRGen::canExpandInline(const CallableInfo* callable, const InlineSiteArgs& 
 // the callee's size less the call statement's), so it is never refused here: in a function
 // forced past the limit by `#inline` bodies, `bit_cast` -- body 35, call 35 -- would stay a
 // CALL, and the call alone can keep a loop of math kernels from vectorizing.
-bool IRGen::inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, std::string& why) const {
+//
+// The limit is spent in source order, where gcc spends it on the best sites first, so a LEAF
+// (CallableInfo::inlineLeaf) at a site in a loop gets inline-growth-loop-leaf times as much of
+// it: that call may be all that keeps the loop scalar, as one of a vector or quaternion helper
+// does in a loop of geometry. A body with calls of its own leaves the loop scalar either way.
+bool IRGen::inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost, size_t loopDepth,
+                                 std::string& why) const {
     if (inlineGrowthSelf_ < 0) return false;   // no own size: a lambda or synthesized body
     if (callable->selfCost < 0)
         throw std::runtime_error(std::string("inline growth limit: callee '") +
@@ -216,7 +241,9 @@ bool IRGen::inlineGrowthExceeded(const CallableInfo* callable, int callsiteCost,
         if (ctx.callable) base = std::max(base, ctx.callable->selfCost);
     const int limit = static_cast<int>(static_cast<int64_t>(base) * (100 + growthPct) / 100);
     const int newSize = inlineGrowthSize_ + callable->selfCost;
-    if (newSize >= callable->selfCost && newSize > largeInsns && newSize > limit) {
+    static const int leafTimes = kInlineGrowthLoopLeaf.asInt();
+    const int64_t times = loopDepth > 0 && callable->inlineLeaf ? std::max(1, leafTimes) : 1;
+    if (newSize >= callable->selfCost && newSize > largeInsns * times && newSize > limit * times) {
         why = "size " + std::to_string(newSize) + " > limit " + std::to_string(limit) +
               " (base " + std::to_string(base) + ", own " + std::to_string(inlineGrowthSelf_) + ")";
         return true;
@@ -231,7 +258,7 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
     // a CALL to nothing, as for an auto-inline callee below (flywheel's `submit_prompt`, reached
     // again through `app_key` expanded into the served `app_run$WidgetTree`).
     if (callable && callable->bodyDroppedCalledOnce && callable->declAst) {
-        INLINE_DEBUG_PRINT("[called-once] in=%s callee=%s -> INLINE (its body was dropped)\n",
+        INLINE_DECISION_PRINT("[called-once] in=%s callee=%s -> INLINE (its body was dropped)\n",
                            currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                            callable->name.c_str());
         return true;
@@ -245,16 +272,14 @@ bool IRGen::canExpandInlineAtDepth(const CallableInfo* callable,
     // exempts always_inline. Every expansion's size counts toward the tally (genInlineBody).
     if (verdict && inlinePolicyOf(callable) == CallableInfo::InlinePolicy::HotOnly) {
         std::string why;
-        if (inlineGrowthExceeded(callable, InlineCostUnits::callsiteCost(site.addrOfLocal.size()), why)) {
-            INLINE_DEBUG_PRINT("[growth] in=%s callee=%s -> call (%s)\n",
+        if (inlineGrowthExceeded(callable, InlineCostUnits::siteCredit(types_, callable->signature), loopDepth, why)) {
+            INLINE_DECISION_PRINT("[growth] in=%s callee=%s -> call (%s)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str(), why.c_str());
             verdict = false;
         }
     }
-    static const std::string traceFn = kInlineTraceFn.asStr();
-    if (!traceFn.empty() && currentFunc_ && callable
-        && std::string(currentFunc_->name.c_str()).find(traceFn) != std::string::npos) {
+    if (callable && inlineTracedHere()) {
         std::fprintf(stderr, "[inline-trace] module='%s' in='%s' callee='%s' policy=%d declAst=%d "
                      "isInline=%d hotOnly=%d callSites=%d removable=%d loopDepth=%zu -> %s\n",
                      moduleName_.c_str(), currentFunc_->name.c_str(), callable->mangledName.c_str(),
@@ -273,7 +298,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
     if (policy == CallableInfo::InlinePolicy::Never) {
         // The one Never that is not a verdict: eligible, but no body here to splice.
         if (callable && callable->inlineHotOnly && !callable->declAst)
-            INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (hot-only, no body AST)\n",
+            INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (hot-only, no body AST)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str());
         return false;
@@ -330,7 +355,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         const InlinePrice& price = callable->inlinePrice(outsideLoop);
         const int bodyCost = price.cost;
         if (bodyCost < 0) {
-            INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (cost UNKNOWN)\n",
+            INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (cost UNKNOWN)\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str());
             return false;
@@ -349,7 +374,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         // exported body stays for importers, so its expansion is pure growth.
         const bool shrink = inlineExpansionShrinks(callable);
         const int bonus = shrink ? InlineCostUnits::lastCallToStaticBonus : 0;
-        const int callsite = InlineCostUnits::callsiteCost(argAddrOfLocal.size());
+        const int callsite = InlineCostUnits::siteCredit(types_, callable->signature);
         const int cost = bodyCost - sroaSaved - callsite - bonus;
 
         const int threshold = InlineCostUnits::threshold(price.singleBlock);
@@ -377,7 +402,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         // EVERY input and the verdict, at the one place the decision is made, so the price
         // can be checked. `in=` is the caller because the same callee is priced differently
         // at each of its sites.
-        INLINE_DEBUG_PRINT(
+        INLINE_DECISION_PRINT(
             "[price] in=%s callee=%s body=%d (%s price) sroa=%d callsite=%d sites=%d depth=%d cost=%d "
             "threshold=%d single=%d removable=%d shrink=%d fastpath=%s const=%d limit=%d -> %s (%s)\n",
             currentFunc_ ? currentFunc_->name.c_str() : "<none>",
@@ -395,7 +420,7 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
         if (!onlyFn.empty()) {
             const char* cn = currentFunc_ ? currentFunc_->name.c_str() : "";
             if (std::string(cn).find(onlyFn) == std::string::npos) {
-                INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (inline-hot-fn filter)\n",
+                INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (inline-hot-fn filter)\n",
                                    cn, callable->name.c_str());
                 return false;
             }
@@ -405,13 +430,13 @@ bool IRGen::canExpandInlineImpl(const CallableInfo* callable,
             const void* key = static_cast<const void*>(currentFunc_);
             if (key != hotExpandFn_) { hotExpandFn_ = key; hotExpandCount_ = 0; }
             if (hotExpandCount_ >= hotMax) {
-                INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> call (inline-hot-max %d reached)\n",
+                INLINE_DECISION_PRINT("[price] in=%s callee=%s -> call (inline-hot-max %d reached)\n",
                                    currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                    callable->name.c_str(), hotMax);
                 return false;
             }
             ++hotExpandCount_;
-            INLINE_DEBUG_PRINT("[price] in=%s callee=%s -> EXPAND #%d\n",
+            INLINE_DECISION_PRINT("[price] in=%s callee=%s -> EXPAND #%d\n",
                                currentFunc_ ? currentFunc_->name.c_str() : "<none>",
                                callable->name.c_str(), hotExpandCount_);
         }
@@ -759,7 +784,7 @@ VReg IRGen::genInlineExpansion(const CallableInfo* callable,
 }
 
 VReg IRGen::genInlineArgAsCaller(const Node& arg, size_t callerScopeCount,
-                                 ISymbol callerModule, bool asAddress) {
+                                 std::optional<ISymbol> callerModule, bool asAddress) {
     // An aliased argument is an identifier by construction (genInlineExpansion only aliases
     // one), so evaluating it opens no scope the bound below could wrongly hide.
     if (arg.kind != NodeKind::IDENTIFIER) {
@@ -770,7 +795,7 @@ VReg IRGen::genInlineArgAsCaller(const Node& arg, size_t callerScopeCount,
     struct Restore {
         IRGen& g;
         size_t scopes;
-        ISymbol module;
+        std::optional<ISymbol> module;
         ~Restore() { g.visibleScopeCount_ = scopes; g.inlineOwnerModule_ = module; }
     } restore{*this, visibleScopeCount_, inlineOwnerModule_};
     visibleScopeCount_ = callerScopeCount;
@@ -785,7 +810,7 @@ struct IRGen::InlineParamSite {
     // Null for the reg-arg entry, whose arguments are always EVALUATED.
     const std::vector<const Node*>* argNodes;
     size_t callerScopeCount;
-    ISymbol callerModule;
+    std::optional<ISymbol> callerModule;
 };
 
 // Body-gen half of inline expansion, shared by the Node-arg and reg-arg
@@ -829,10 +854,13 @@ VReg IRGen::genInlineBody(const CallableInfo* callable,
     // `inlineOwnerModule_` means exactly one thing and is read in exactly one place.
     //
     // Restored in the same place the rest of the inline context is popped.
-    ISymbol savedInlineModule = inlineOwnerModule_;
-    if (callable && !callable->module.empty()) {
+    //
+    // The compile's OWN function (the empty module) is an owner too: inlined inside another
+    // module's expansion, its body names the compile's globals, not that module's.
+    std::optional<ISymbol> savedInlineModule = inlineOwnerModule_;
+    if (callable) {
         inlineOwnerModule_ = callable->module;
-        importForeignGlobals(callable->module);
+        if (!callable->module.empty()) importForeignGlobals(callable->module);
     }
 
     // Push inline context (AFTER argument evaluation)
@@ -1285,7 +1313,7 @@ void IRGen::bindInlineEvaluated(const InlineParamSite& site, const InlinePreEval
 }
 
 int32_t IRGen::endInlineBody(const CallableInfo* callable, BasicBlock* exitBlock,
-                          ISymbol callerModule) {
+                          std::optional<ISymbol> callerModule) {
     // Implicit void: if current block not terminated, jump to exit
     if (currentBlock_ && !currentBlock_->instructions.empty()) {
         auto& lastInstr = currentBlock_->instructions.back();
@@ -1479,7 +1507,7 @@ bool IRGen::returnsThroughPointer(const Node& value, TypeInfo::ConstPointer retT
 
 VReg IRGen::cloneRegisterValue(VReg valueReg, TypeInfo::ConstPointer type) {
     if (!serveCopyCtor(type)) return valueReg;
-    int32_t tmpOffset = allocStack(static_cast<int32_t>(type->size), 8);
+    int32_t tmpOffset = allocSlotAligned(type, 8);
     emitSlotLayoutMarker(tmpOffset, type);
     VReg destAddr = allocGprWord();
     emitFrameAddr(destAddr, tmpOffset);
@@ -1512,7 +1540,7 @@ VReg IRGen::moveRegisterValueOutOf(VReg valueReg, VReg srcAddr, TypeInfo::ConstP
         emitInlineZero(srcAddr, type->size);   // the register already holds the bytes
         return valueReg;
     }
-    int32_t tmpOffset = allocStack(static_cast<int32_t>(type->size), 8);
+    int32_t tmpOffset = allocSlotAligned(type, 8);
     emitSlotLayoutMarker(tmpOffset, type);
     VReg destAddr = allocGprWord();
     emitFrameAddr(destAddr, tmpOffset);
@@ -1747,7 +1775,7 @@ void IRGen::genOverNrvoLocal(const ReturnStmtData& retStmt, VReg slot, TypeInfo:
     // owned one: the move below takes its bytes, and nothing else may drop them.
     std::vector<int32_t>& temps = nrvoReturnTemps_[type];
     if (temps.size() <= nrvoReturnDepth_)
-        temps.push_back(allocStack(static_cast<int32_t>(type->size), static_cast<int32_t>(type->alignment)));
+        temps.push_back(allocSlotFor(type));
     const int32_t temp = temps[nrvoReturnDepth_];
     VReg tempAddr = allocGprWord();
     emitFrameAddr(tempAddr, temp);
@@ -2019,21 +2047,7 @@ void IRGen::genRunResultReturn(const Node& stmt) {
         // Buffers: valueReg is always a pointer to stack data, use memcpy
         emitMemcpy(destReg, valueReg, runResultType_->size);
     } else if (!runResultType_->isAddressCarried()) {
-        // Explicit constructor calls (Type(args...)) return a LEA of
-        // the stack slot, not the constructed value. Load the value
-        // before storing to the global, as enum variant payload
-        // storage does (see EV payload path below). Without
-        // it, __run_result_N gets the caller's stack address instead
-        // of the struct's bytes -- and any downstream use (destructor,
-        // emitCapturedValue) reads garbage.
-        if (retStmt.value->kind == NodeKind::CALL &&
-            retStmt.value->call.isConstructorCall &&
-            runResultType_->kind == TypeInfo::Kind::STRUCT) {
-            VReg val = allocGprFor(runResultType_);
-            emitLoad(val, valueReg, 0, static_cast<uint8_t>(runResultType_->size), false);
-            freeGpr(valueReg);
-            valueReg = val;
-        }
+        // The value itself, a constructor call's included (genConstructorCall loads it).
         emitStore(destReg, 0, valueReg, static_cast<uint8_t>(runResultType_->size));
     } else {
         // Large value types (structs, enums, buffers > 8 bytes)
@@ -2757,6 +2771,27 @@ VReg IRGen::genEnumVariantExpr(const Node& expr, const Dest& dest, int32_t& owne
     return genEnumVariant(expr, dest, owned);
 }
 
+VReg IRGen::genMovePlainAddr(const Node& source) {
+    const TypeInfo::ConstPointer type = getExprType(source)->unwrap();
+    const int32_t slot = allocOwnedSlot(type);
+    const VReg srcAddr = genReferentAddr(source);
+    const VReg destAddr = allocGprWord();
+    emitFrameAddr(destAddr, slot);
+    emitMoveValue(destAddr, srcAddr, type);
+    freeGpr(srcAddr);
+    return destAddr;
+}
+
+VReg IRGen::genMovePlain(const Node& source) {
+    const TypeInfo::ConstPointer type = getExprType(source)->unwrap();
+    const VReg destAddr = genMovePlainAddr(source);
+    if (type->isAddressCarried()) return destAddr;
+    const VReg value = allocGprFor(type);
+    emitLoad(value, destAddr, 0, static_cast<uint8_t>(type->size), false);
+    freeGpr(destAddr);
+    return value;
+}
+
 // MOVE_EXPR: move(var) -- transfer ownership, emit MOVE_OWNERSHIP so DE consumes source.
 VReg IRGen::genMoveExpr(const Node& expr, int32_t& owned) {
     owned = INT32_MIN;
@@ -2764,8 +2799,10 @@ VReg IRGen::genMoveExpr(const Node& expr, int32_t& owned) {
     auto srcType = getExprType(*moveData.value);
 
     // move() of a POD is a plain copy: its value, the source
-    // neither emptied nor consumed.
-    if (srcType && !types_.needsCleanup(srcType)) return genExpr(*moveData.value, nullptr, NO_REG);
+    // neither emptied nor consumed. One whose copy is forbidden is emptied (movesByCopy), but no
+    // drop waits for its bytes, so drop elaboration is told nothing.
+    if (srcType && types_.movesByCopy(srcType)) return genExpr(*moveData.value, nullptr, NO_REG);
+    if (srcType && !types_.needsCleanup(srcType)) return genMovePlain(*moveData.value);
 
     // A needsCleanup SOURCE MUST BE EMPTIED, and the only thing that
     // empties it is the move constructor.
@@ -2849,11 +2886,9 @@ VReg IRGen::genMoveExpr(const Node& expr, int32_t& owned) {
         emitInlineZero(destAddr, srcValueType->size);
         emitCtorToAddr(destAddr, moveCtor, {srcAddr},
                        {moveCtor->signature[1]}, srcValueType);
-        // Still emitted: drop elaboration reads it to retire the
-        // source's own drop, which the ctor has just made a no-op.
-        VReg movedMark = allocGprLike(srcAddr);
-        emit(Instr::move_ownership(movedMark, srcAddr));
-        freeGpr(movedMark);
+        // Drop elaboration reads it to retire the source's own drop, which the
+        // ctor has just made a no-op.
+        markMovedFrom(*moveData.value, srcAddr);
         freeGpr(srcAddr);
         // Our slot is the moved value's owner.
         owned = slot;
@@ -2955,10 +2990,24 @@ bool IRGen::foldFpLiteral(const Node& e, double& out) {
     return true;
 }
 
-bool IRGen::floatExactLiteral(const Node& e, int64_t& bits) {
+// The float whose compare with a float f by `op` answers as the double literal `e` does (`literalLeft`:
+// `e op f`), or false where there is none. An exact literal is its own float. Else no float lies
+// between c's two neighbours lo < c < hi, so `f < c` is `f < hi`, `f <= c` is `f <= lo`, `f > c` is
+// `f > lo` and `f >= c` is `f >= hi` (past float's range a neighbour is an infinity; a NaN f fails
+// both). `==` and `!=` with such a literal stay in double.
+bool IRGen::floatCompareLiteral(const Node& e, ISymbol op, bool literalLeft, int64_t& bits) {
     double c;
-    if (!foldFpLiteral(e, c) || static_cast<double>(static_cast<float>(c)) != c) return false;
-    const float f = static_cast<float>(c);
+    if (!foldFpLiteral(e, c) || c != c) return false;
+    float f = static_cast<float>(c);
+    if (static_cast<double>(f) != c) {
+        const bool strict = op == sym::OP_LT || op == sym::OP_GT;
+        if (!strict && op != sym::OP_LE && op != sym::OP_GE) return false;
+        const bool less = (op == sym::OP_LT || op == sym::OP_LE) != literalLeft;   // f below the literal, as `f < c`
+        const bool above = less == strict;                 // the neighbour over c: `f < c`, `f >= c`
+        const float inf = std::numeric_limits<float>::infinity();
+        if (static_cast<double>(f) < c && above) f = std::nextafter(f, inf);
+        else if (static_cast<double>(f) > c && !above) f = std::nextafter(f, -inf);
+    }
     uint32_t b;
     std::memcpy(&b, &f, sizeof(b));
     bits = b;
@@ -3163,7 +3212,7 @@ VReg IRGen::genIdentifier(const Node& expr) {
             "' at " + std::to_string(expr.line) + ":" +
             std::to_string(expr.column) +
             " (unit module '" + moduleName_.c_str() + "', inline owner '" +
-            inlineOwnerModule_.c_str() + "', declared here in: " +
+            inlineOwnerModule_.value_or(ISymbol()).c_str() + "', declared here in: " +
             (declaredIn.empty() ? std::string("no module") : declaredIn) + "; generator: " +
             role_ + ", " + std::to_string(globals_.size()) + " global names)"
             " -- not a local, parameter, capture, or global. Inside a closure "
@@ -3396,9 +3445,7 @@ void IRGen::splitAggregateArgs([[maybe_unused]] const CallableInfo* callee,   //
         const VReg base = args[i];
         for (int e = 0; e < a.count; ++e) {
             const bool isSse = a.eightbyte[e] == sysv::Cls::SSE;
-            const VReg part = isSse ? allocXmmChunk(8) : allocGprWord();
-            if (isSse) emit(Instr::movsd_rm(part, base, e * 8));
-            else       emitLoad(part, base, e * 8, 8, false);
+            const VReg part = loadEightbyte(at, base, e * 8, isSse);
             outArgs.push_back(part);
             outTypes.push_back(isSse ? types_.builtins().t_double
                                      : types_.builtins().t_i64);
@@ -3410,6 +3457,11 @@ void IRGen::splitAggregateArgs([[maybe_unused]] const CallableInfo* callee,   //
     (void)args; (void)argTypes;
 #endif
 }
+
+static Flag kArgWordStaging{"arg-word-staging", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "stage a stack-passed all-double aggregate argument as qword moves, not a block copy"};
+static Flag kTraceArgStaging{"trace-arg-staging", FlagTier::Debug, CacheImpact::RuntimeOnly, false,
+    "IRGen: print how each stack-passed aggregate argument is staged, and why"};
 
 // See the declaration.
 void IRGen::stageMemoryArgs(const CallableInfo* callee,
@@ -3476,9 +3528,46 @@ void IRGen::stageMemoryArgs(const CallableInfo* callee,
         maxOutgoingArgs_ = std::max(maxOutgoingArgs_,
                                     static_cast<size_t>(loc[i].stackOrd) +
                                         static_cast<size_t>(loc[i].stackSlots));
+        // An object of doubles small enough that its copy would be word moves anyway
+        // (the Scalar tier) is staged as those words, each a load into a value and a
+        // store to its outgoing slot. As a MEM_COPY the words exist only after
+        // lowering, so a function passing the same by-value parameter to two calls
+        // read it from memory before each (fwd_n in bench/kernels/vec3_args.phorm);
+        // as values, the loads before the second call are the first call's, and a
+        // value the callee does not clobber stays in its register across it, as
+        // gcc's IPA-RA keeps them (vec3_forward 379 us; 503 with -fno-ipa-ra).
+        static const bool wordStaging = kArgWordStaging.asBool();
+        static const bool traceStaging = kTraceArgStaging.asBool();
+        const size_t bytes = argTypes[i]->size;
+        const bool scalarTier = classifyCopyTier(bytes) == CopyTier::Scalar;
+        const bool allSse = sysv::allEightbytesSse(types_, argTypes[i]);
+        const bool asWords = wordStaging && scalarTier && allSse;
+        if (traceStaging)
+            std::fprintf(stderr, "[arg-staging] %s: argument %zu (%s, %zu bytes) %s\n",
+                         currentFunc_->name.c_str(), i, argTypes[i]->name.c_str(), bytes,
+                         asWords ? "as qwords" :
+                         !wordStaging ? "copied: arg-word-staging is off" :
+                         !scalarTier ? "copied: past the scalar copy tier" :
+                         "copied: an eightbyte is not all floating point");
         VReg dst = allocGprWord();   // outgoing-arg slot address
         emit(Instr::lea_r_slot(
             dst, currentFunc_->frameBuilder.outgoingArgSlot(loc[i].stackOrd)));
+        if (asWords) {
+            // Scalar qwords: scalar replacement turns each 8-byte load of the argument's
+            // temporary into a value and drops the temporary. GPR moves, not XMM: the
+            // callee's own loads read them back at 8 bytes, and the XMM form (16 + 8, or
+            // scalar) measured 18% slower (allocator_quality.md, the 24-byte arguments).
+            // SLP takes no seed from these stores (slp-call-arg-stores).
+            for (size_t w = 0; w < bytes / 8; ++w) {
+                const VReg word = allocGprWord();
+                const int32_t off = static_cast<int32_t>(w * 8);
+                emit(Instr::mov_rm(word, args[i], off));
+                emit(Instr::mov_mr(dst, off, word));
+                freeGpr(word);
+            }
+            freeGpr(dst);
+            continue;
+        }
         // emitInlineCopy, not unrolled stores: MEM_COPY reports a byte-copy to
         // the #run freeze barrier rather than having each eightbyte classified
         // as a pointer -- the same reason the aggregate assignment path uses it.
@@ -3511,6 +3600,18 @@ int IRGen::emitAggregateReturnCopyOut(TypeInfo::ConstPointer type, VReg* staged)
 }
 
 // See the declaration.
+VReg IRGen::loadEightbyte(TypeInfo::ConstPointer type, VReg base, int32_t offset, bool isSse) {
+    const VReg part = isSse ? allocXmmChunk(8) : allocGprWord();
+    const size_t remaining = type->size - static_cast<size_t>(offset);
+    const uint8_t w = remaining >= 8 ? 8 : static_cast<uint8_t>(remaining);
+    // An all-float eightbyte holds one float or two, so its partial form is 4 bytes.
+    if (!isSse)      emitLoad(part, base, offset, w, /*isSigned=*/false);
+    else if (w >= 8) emit(Instr::movsd_rm(part, base, offset));
+    else             emit(Instr::movss_rm(part, base, offset));
+    return part;
+}
+
+// See the declaration.
 void IRGen::emitAggregateReturnStoreTo(VReg dest, TypeInfo::ConstPointer type,
                                        const VReg* staged) {
     sysv::RetSlot slots[2];
@@ -3534,7 +3635,8 @@ void IRGen::emitAggregateReturnStoreTo(VReg dest, TypeInfo::ConstPointer type,
             emit(w >= 8 ? Instr::movsd_mr(dest, slots[i].offset, staged[i])
                         : Instr::movss_mr(dest, slots[i].offset, staged[i]));
         } else {
-            emit(Instr::mov_mr(dest, slots[i].offset, staged[i], w));
+            // emitStore: 3, 5, 6 and 7 bytes are no store width, and take more than one.
+            emitStore(dest, slots[i].offset, staged[i], w);
         }
     }
 }
@@ -3814,7 +3916,7 @@ IRGen::BinaryPath IRGen::classifyBinary(const Node& expr) const {
     ISymbol lexeme = binary.lexeme;
 
     // User-defined operator (resolved by the type checker), first: a library may define an
-    // `@` operator of its own (memory's `%@`), which the built-in pointer path below does not
+    // `@` operator of its own, which the built-in pointer path below does not
     // know. isCallOperator rather than a null check: a built-in IR_OP carries a non-null
     // resolvedOp too, and treating that as a call has a recorded cost (see its comment).
     if (isCallOperator(binary.resolvedOp)) {
@@ -4053,14 +4155,14 @@ VReg IRGen::genBinaryNode(const Node& expr, VReg preLhs, bool hasPreLhs) {
             // would be compared as a 64-bit double.)
             TypeInfo::ConstPointer lhsFp = fpOperandType(lhsType);
             TypeInfo::ConstPointer rhsFp = fpOperandType(rhsType);
-            // `f < 1.5`, f a float: single precision (floatExactLiteral).
+            // `f < 1.5`, f a float: single precision (floatCompareLiteral).
             const TypeInfo::ConstPointer tFloat = types_.builtins().t_float;
             int64_t fbits;
-            if (isFloatType(lhsFp) && isDoubleType(rhsFp) && floatExactLiteral(*binary.right, fbits)) {
+            if (isFloatType(lhsFp) && isDoubleType(rhsFp) && floatCompareLiteral(*binary.right, lexeme, false, fbits)) {
                 VReg lhs = lhsFromPre(expr, lhsFp, preLhs, hasPreLhs);
                 return genFloatOp(expr, lhs, emitFpConstBits(tFloat, fbits), lhsFp, tFloat, resultType);
             }
-            if (!hasPreLhs && isDoubleType(lhsFp) && isFloatType(rhsFp) && floatExactLiteral(*binary.left, fbits)) {
+            if (!hasPreLhs && isDoubleType(lhsFp) && isFloatType(rhsFp) && floatCompareLiteral(*binary.left, lexeme, true, fbits)) {
                 VReg lhs = emitFpConstBits(tFloat, fbits);
                 return genFloatOp(expr, lhs, genExpr(*binary.right, rhsFp, NO_REG), tFloat, rhsFp, resultType);
             }
@@ -4108,6 +4210,18 @@ VReg IRGen::genBinaryNode(const Node& expr, VReg preLhs, bool hasPreLhs) {
 // =========================================================================
 // genBinary helper: User-defined operator call emission
 // =========================================================================
+
+VReg IRGen::markMovedFrom(const Node& source, VReg addr) {
+    const Node& place = source.kind == NodeKind::MOVE_EXPR && source.moveExpr.value
+                            ? *source.moveExpr.value : source;
+    // A field, an element or a pointee: what it is part of still owns the rest. Drop
+    // elaboration knows a variable by its address, which its first field shares, so a mark
+    // here would retire the whole variable's drop and leak the other fields.
+    if (place.isLValue() && place.kind != NodeKind::IDENTIFIER) return addr;
+    VReg moved = allocGprLike(addr);
+    emit(Instr::move_ownership(moved, addr));
+    return moved;
+}
 
 VReg IRGen::genReferentAddr(const Node& lvalue) {
     auto type = getExprType(lvalue);
@@ -4616,8 +4730,9 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
                     ctor->signature.size() > 1 ? ctor->signature[1] : nullptr;
                 const bool srcByPtr = ctorParamType && ctorParamType->isRvalueRef();
                 TypeInfo::ConstPointer srcArgType = ctorParamType;
+                bool srcFromData = false;
                 VReg srcReg = srcByPtr ? genArgumentAddress(*binary.right, ctorParamType)
-                                       : genConvertSource(*binary.right, rhsExprType, ctor, &srcArgType);
+                                       : genConvertSource(*binary.right, rhsExprType, ctor, &srcArgType, &srcFromData);
 
                 // Save the old value, construct the new one in place, then
                 // destroy the saved old. Gate on needsCleanup (NOT just
@@ -4634,8 +4749,7 @@ bool IRGen::genAssignConvertingCtor(const Node& expr, TypeInfo::ConstPointer tar
                 // which building in place zeroed first). The old value is moved aside whether or
                 // not the type can be copied (a non-copyable Handle's `h = 2` leaked it when only
                 // a copyable one was saved) and destroyed after the new one is built.
-                const int32_t newSlot = allocStack(static_cast<int32_t>(targetType->size),
-                                                   static_cast<int32_t>(targetType->alignment));
+                const int32_t newSlot = allocSlotFor(targetType);
                 VReg newAddr = allocGprWord();
                 emitFrameAddr(newAddr, newSlot);
                 emitInlineZero(newAddr, targetType->size);
@@ -5702,6 +5816,11 @@ bool IRGen::tryGenIdentifierCall(const Node& expr, VReg& out, const Dest& dest, 
         VReg rd = allocGprWord();
         emit(Instr::mov_ri(rd, val.i));
         out = rd;
+        return true;
+    }
+
+    if (CallableRegistry::isBitCastCall(expr)) {
+        out = genBitCast(expr);
         return true;
     }
 
@@ -6779,7 +6898,7 @@ void IRGen::storeToLValue(const Node& lvalue, VReg valueReg, TypeInfo::ConstPoin
     // global destinations already apply. Copyable or not: otherwise `p.c =
     // Counted(v)` would copy the temporary and then destroy it, for nothing.
     auto tryMoveOwnedTempInto = [&](VReg addrReg) -> bool {
-        if (!valueConstructed || !type || !types_.needsCleanup(type)) return false;
+        if (!valueConstructed || !type || types_.movesByCopy(type)) return false;
         emitAssignOwning(addrReg, valueReg, type, valueConstructed, rhsMayAlias);
         storeThroughPtr(addrReg, valueReg, type);
         consumePending();
@@ -6968,6 +7087,7 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
 
             const VReg addr = emitElementAddress(arrayReg, indexReg, elemSize);
             noteBufferElement(addr, containerType, elemSize);
+            noteFieldElement(addr, arrayReg, containerType, elemSize);
             return addr;
         }
 
@@ -7078,6 +7198,7 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
                 size_t payloadOffset = enumType->payloadOffset();
                 VReg resultReg = allocGprWord();   // address of the payload
                 emit(Instr::lea_r(resultReg, enumAddrReg, static_cast<int32_t>(payloadOffset)));
+                if (enumType->isUnion()) noteUnionArm(resultReg, isPointerToEnum ? NO_REG : enumAddrReg, enumType);
                 freeGpr(enumAddrReg);
                 return resultReg;
             }
@@ -7102,11 +7223,13 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
             // Find field by name
             const auto& fields = structType->fields;
             size_t fieldOffset = 0;
+            size_t fieldAt = 0;
             bool found = false;
 
             for (size_t i = 0; i < fields.names.size(); ++i) {
                 if (fields.names[i] == fieldName) {
                     fieldOffset = fields.offsets[i];
+                    fieldAt = i;
                     found = true;
                     break;
                 }
@@ -7132,6 +7255,7 @@ VReg IRGen::genLValueAddr(const Node& lvalue) {
                              baseAddrReg,
                              static_cast<int32_t>(fieldOffset)));
             freeGpr(baseAddrReg);
+            noteFieldAddr(fieldAddrReg, isPointerToStruct ? NO_REG : baseAddrReg, structType, fieldAt);
             return fieldAddrReg;
         }
 
@@ -7287,9 +7411,7 @@ VReg IRGen::genConsumedArgumentAddress(const Node& arg, TypeInfo::ConstPointer t
     int32_t argOwnedSlot = INT32_MIN;
     VReg srcReg = genArgumentAddressOwned(arg, type, argOwnedSlot);
 
-    VReg movedReg = allocGprLike(srcReg);
-    emit(Instr::move_ownership(movedReg, srcReg));
-    freeGpr(movedReg);
+    markMovedFrom(arg, srcReg);
     if (identStackOff != INT32_MIN) emit(Instr::consume_slot(identStackOff));
     if (argOwnedSlot != INT32_MIN && argOwnedSlot != identStackOff) {
         emit(Instr::consume_slot(argOwnedSlot));
@@ -7409,9 +7531,15 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
     switch (arg.kind) {
         case NodeKind::MOVE_EXPR: {
             // move() of a POD is a plain copy: passed as its
-            // value is, so a callee writing its parameter leaves the source as it was.
-            if (arg.moveExpr.value && !types_.needsCleanup(getExprType(*arg.moveExpr.value)))
+            // value is, so a callee writing its parameter leaves the source as it was. One whose
+            // copy is forbidden is moved into a temporary, and its source is empty.
+            if (arg.moveExpr.value && types_.movesByCopy(getExprType(*arg.moveExpr.value)))
                 return genArgumentAddressOwned(*arg.moveExpr.value, paramType, owned);
+            if (arg.moveExpr.value && !types_.needsCleanup(getExprType(*arg.moveExpr.value))) {
+                if (paramType && paramType->unwrap() != getExprType(arg)->unwrap())
+                    return genTemporaryArgumentAddress(arg, paramType, isBorrowed, owned);   // converts
+                return genMovePlainAddr(*arg.moveExpr.value);
+            }
             // move(x) — pass the address of the source slot.
             //
             // Ownership transfers only when the callee actually TAKES it: an
@@ -7443,12 +7571,7 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
                 // the object. (Reachable because `move()` of a `T&&` collapses to
                 // `T&&` in registerRvalueRef.)
                 VReg addr = genReferentAddr(*arg.moveExpr.value);
-                if (paramType && paramType->isRvalueRef()) {
-                    VReg moved = allocGprLike(addr);
-                    emit(Instr::move_ownership(moved, addr));
-                    freeGpr(addr);
-                    return moved;
-                }
+                if (paramType && paramType->isRvalueRef()) return markMovedFrom(*arg.moveExpr.value, addr);
                 // Borrowed parameter: caller retains ownership and its drop.
                 return addr;
             }
@@ -7459,11 +7582,10 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
         case NodeKind::MEMBER_ACCESS: {
             if (isBorrowed) {
                 auto argType = getExprType(arg);
-                // Auto-deref shortcut: if the arg's type is T* and paramType is T,
-                // the value already holds the address of a T — return it directly.
-                // Without this, genLValueAddr would spill the pointer to stack and take
-                // its address, producing T** instead of T*.
-                if (arg.kind == NodeKind::IDENTIFIER && argType && argType->pointsTo(paramType)) {
+                // Auto-deref: the argument is a T* and paramType a T, so its value is
+                // the address of a T. A variable, a field and an element alike:
+                // genLValueAddr would give the address the pointer is stored at, a T**.
+                if (argType && argType->pointsTo(paramType)) {
                     return genExpr(arg, nullptr, NO_REG);
                 }
                 // Converting construction needed: the lvalue's type differs from the
@@ -7490,6 +7612,10 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
 
 VReg IRGen::genTemporaryArgumentAddress(const Node& arg, TypeInfo::ConstPointer paramType,
                                         bool isBorrowed, int32_t& owned) {
+    // A plain value bound to its `T&&` is passed as a temporary of its own: a T, with T's size
+    // and constructors, not the reference's.
+    if (paramType && paramType->isRvalueRef() && !isBorrowed) paramType = paramType->base;
+
     // UNARY dereference (*ptr) of a borrowed type: the pointer value IS the
     // address of the pointee, so evaluate the operand for borrow semantics.
     // For an address-carried pointee that is exactly what genExpr(*ptr)
@@ -7654,7 +7780,7 @@ VReg IRGen::copyArgumentToTempSlot(const Node& arg, TypeInfo::ConstPointer param
         emitStore(physGpr(x64::RBP), tempOffset, valueReg, static_cast<uint8_t>(valueSize));
         freeGpr(valueReg);
     } else {
-        tempOffset = allocStack(static_cast<int32_t>(valueSize), static_cast<int32_t>(valueAlign));
+        tempOffset = allocSlotAligned(paramType, static_cast<int32_t>(valueAlign));
         emitSlotLayoutMarker(tempOffset, paramType);
         // Large value (e.g., string 16 bytes): valueReg contains address of source
         // Copy data from source to temp slot
@@ -7729,6 +7855,11 @@ VReg IRGen::genPointerOp(const Node& expr) {
             // ptr - int: scale offset by element size, then subtract.
             emitScaledPointerArith(rd, lhs, rhs, rhsType, elemSize, false);
         }
+    } else if (lexeme == sym::OP_PERCENT_AT) {
+        // The address modulo n, in bytes: no scale.
+        const VReg n = widenSignedIndex(rhs, getExprType(*binary.right));
+        emit(Instr::umod_rr(rd, lhs, n));
+        if (n != rhs) freeGpr(n);
     } else if (lexeme == sym::OP_EQ_AT || lexeme == sym::OP_NE_AT ||
                lexeme == sym::OP_LT_AT || lexeme == sym::OP_LE_AT ||
                lexeme == sym::OP_GT_AT || lexeme == sym::OP_GE_AT) {
@@ -7870,6 +8001,7 @@ VReg IRGen::genIndex(const Node& expr, int32_t& owned) {
     // Calculate element address: thin_ptr + (index * elemSize)
     VReg addrReg = emitElementAddress(arrayReg, indexReg, elemSize);
     noteBufferElement(addrReg, getExprType(*indexData.array), elemSize);
+    noteFieldElement(addrReg, arrayReg, getExprType(*indexData.array), elemSize);
 
     // Load element from address (or return address for large types)
     VReg resultReg;
@@ -8009,11 +8141,13 @@ VReg IRGen::genMember(const Node& expr) {
     const auto& fields = structType->fields;
     TypeInfo::ConstPointer fieldType = nullptr;
     size_t fieldOffset = 0;
+    size_t fieldAt = 0;
 
     for (size_t i = 0; i < fields.names.size(); ++i) {
         if (fields.names[i] == fieldName) {
             fieldType = fields.types[i];
             fieldOffset = fields.offsets[i];
+            fieldAt = i;
             break;
         }
     }
@@ -8086,6 +8220,7 @@ VReg IRGen::genMember(const Node& expr) {
 
     // Compute field address and load value
     size_t fieldSize = fieldType->size;
+    const VReg placeReg = isPointerToStruct ? NO_REG : baseAddrReg;   // for the field tag (fieldTagAt)
     VReg resultReg;
 
     if (types_.isFloatingPoint(fieldType)) {
@@ -8097,17 +8232,20 @@ VReg IRGen::genMember(const Node& expr) {
             emit(Instr::movss_rm(resultReg, baseAddrReg, static_cast<int32_t>(fieldOffset)));
         }
         tagLastAccess(fieldType);
+        tagLastFieldAccess(placeReg, structType, fieldAt);
     } else if (fieldType->isAddressCarried()) {
         // Buffer or large field - return address (LEA)
         resultReg = allocGprWord();
         emit(Instr::lea_r(resultReg,
                          baseAddrReg,
                          static_cast<int32_t>(fieldOffset)));
+        noteFieldAddr(resultReg, placeReg, structType, fieldAt);
     } else {
         // Load field value directly with displacement
         resultReg = allocGprFor(fieldType);
         emitLoad(resultReg, baseAddrReg, static_cast<int32_t>(fieldOffset), static_cast<uint8_t>(fieldSize), types_.isSigned(fieldType));
         tagLastAccess(fieldType);
+        if (isScalarAccessOp(currentBlock_->instructions.back().op)) tagLastFieldAccess(placeReg, structType, fieldAt);
     }
 
     freeGpr(baseAddrReg);
@@ -8218,6 +8356,9 @@ VReg IRGen::genEnumMemberAccess(const Node& expr, TypeInfo::ConstPointer enumTyp
     size_t payloadOffset = enumType->payloadOffset();
 
     VReg resultReg = emitEnumPayloadLoad(enumReg, payloadOffset, payloadType);
+    // Only an arm that came back as its address: a loaded one's value is no place in the union.
+    if (enumType->isUnion() && enumPayloadIsAddress(payloadType))
+        noteUnionArm(resultReg, isPointer ? NO_REG : enumReg, enumType);
 
     freeGpr(enumReg);
 
@@ -8713,9 +8854,7 @@ bool IRGen::tryMoveConstructEnumPayload(const Node& payload, TypeInfo::ConstPoin
             // signature is [T, T&&], so user-arg type is sig[1].
             emitCtorToAddr(destAddr, moveCtor, {srcAddr},
                             {moveCtor->signature[1]}, payloadType);
-            VReg moveReg = allocGprLike(srcAddr);
-            emit(Instr::move_ownership(moveReg, srcAddr));
-            freeGpr(moveReg);
+            markMovedFrom(*moveSource, srcAddr);
             freeGpr(srcAddr);
             freeGpr(destAddr);
             return true;
@@ -8750,7 +8889,7 @@ VReg IRGen::genBufferLiteral(const Node& expr, int32_t& owned) {
     const bool elemNeedsCleanup = elemType && types_.needsCleanup(elemType);
     const int32_t offset = elemNeedsCleanup
         ? allocOwnedSlot(bufType)
-        : allocStack(static_cast<int32_t>(bufType->size), static_cast<int32_t>(bufType->alignment));
+        : allocSlotFor(bufType);
     if (elemNeedsCleanup) owned = offset;
     VReg bufAddrReg = allocGprWord();
     emitFrameAddr(bufAddrReg, offset);
@@ -8764,17 +8903,21 @@ VReg IRGen::genBufferLiteral(const Node& expr, int32_t& owned) {
 }
 
 VReg IRGen::genConvertSource(const Node& init, TypeInfo::ConstPointer initType, const CallableInfo* ctor,
-                              TypeInfo::ConstPointer* argType) {
+                              TypeInfo::ConstPointer* argType, bool* fromData) {
     *argType = initType;
     static const bool trace = kTraceConvertSource.asBool();
     TypeInfo::ConstPointer param = ctor && ctor->signature.size() > 1 ? ctor->signature[1] : nullptr;
     std::vector<char> image;
     const char* why = nullptr;
+    std::string rowsWhy;   // `why`'s text, from constRowsImage
     // Read-only: a buffer of const elements, which is also what a const buffer is (as in C).
     if (!param) why = "the constructor has no source parameter";
     else if (!param->isBuffer()) why = "the source parameter is not a buffer";
     else if (!param->base || !param->base->isConst()) why = "the source parameter's elements are writable";
-    else constBufferLiteralImage(types_, init, &image, &why);
+    else if (param->base->unwrap()->isStruct()) {
+        if (!constRowsImage(init, &image, &rowsWhy)) why = rowsWhy.c_str();
+    } else constBufferLiteralImage(types_, init, &image, &why);
+    *fromData = !why;
     if (trace)
         std::fprintf(stderr, "[convert-source] %s line %d: %s -> %s%s%s\n",
                      currentFunc_ ? currentFunc_->name.c_str() : "<none>", init.line,
@@ -8898,7 +9041,9 @@ void IRGen::storeBufferLiteralElements(const Node& literal, TypeInfo::ConstPoint
 
 void IRGen::applySizedTrunc(Instruction& instr, TypeInfo::ConstPointer type) {
     if (!type || type->size >= 8) return;
-    instr.size = static_cast<uint8_t>(type->size);
+    // x86 has no `imul r8, r8`. A dword one has the same low byte, all a byte's readers take.
+    const bool byteMul = instr.op == Op::IMUL_RR && type->size == 1;
+    instr.size = byteMul ? 4 : static_cast<uint8_t>(type->size);
     if (isSignedType(type)) {
         instr.setFlag(FLAG_SIGNED);
     }
@@ -9101,46 +9246,29 @@ VReg IRGen::genFpMathIntrinsic(ISymbol name, TypeInfo::ConstPointer type,
     return rd;
 }
 
-// Check if an intrinsic mutates the array (may reallocate, requiring address passing)
-// Intrinsics that lower to one operation instead of a CALL.
-bool IRGen::tryGenInlineOpIntrinsic(ISymbol name, TypeInfo::ConstPointer returnType,
-                                    const IntrinsicArgs& args, VReg& out) {
-    if (VReg r = genFpMathIntrinsic(name, returnType, args); r != NO_REG) {
-        out = r;
-        return true;
+// The built-in bit_cast<T>(v): one register move, so a reinterpret of a constant folds and a
+// vector loop can widen one. MOVD is the 32-bit move and zero-extends, matching a u32 / float
+// held in a 64-bit register.
+VReg IRGen::genBitCast(const Node& expr) {
+    const Node& arg = *expr.call.args[0];
+    const TypeInfo::ConstPointer from = getExprType(arg)->unwrap();
+    const TypeInfo::ConstPointer to = expr.call.inferredType;
+    const VReg src = genExpr(arg, from, NO_REG);
+    if (types_.isFloatingPoint(to)) {
+        const VReg result = allocXmmFor(to);
+        emit(Instr::lift_xr(result, src, static_cast<uint8_t>(to->size)));
+        freeGpr(src);
+        return result;
     }
-
-    // The bit reinterprets behind memory's bit_cast: one register move each, so a
-    // reinterpret of a constant folds and a vector loop can widen one. MOVD is the
-    // 32-bit move and zero-extends, matching a u32 / float held in a 64-bit register.
-    if (args.size() == 1 && (name == ISYM("__f64_bits") || name == ISYM("__f64_from_bits") ||
-                             name == ISYM("__f32_bits") || name == ISYM("__f32_from_bits"))) {
-        VReg srcReg = genExpr(*args[0], nullptr, NO_REG);
-        if (name == ISYM("__f64_bits") || name == ISYM("__f32_bits")) {
-            const bool wide = name == ISYM("__f64_bits");
-            VReg resultReg = allocGprFor(returnType);
-            emit(wide ? Instr::movq_rx(resultReg, srcReg) : Instr::movd_rx(resultReg, srcReg));
-            freeXmm(srcReg);
-            out = resultReg;
-            return true;
-        }
-        const bool wide = name == ISYM("__f64_from_bits");
-        VReg resultReg = allocXmmFor(returnType);
-        emit(Instr::lift_xr(resultReg, srcReg, wide ? 8 : 4));
-        freeGpr(srcReg);
-        out = resultReg;
-        return true;
+    const VReg result = allocGprFor(to);
+    if (from->isPointer()) {   // the same register, read as an integer
+        emit(Instr::mov_rr(result, src));
+        freeGpr(src);
+        return result;
     }
-    // A pointer's bits: the same register, read as a u64.
-    if (args.size() == 1 && name == ISYM("__ptr_bits")) {
-        VReg srcReg = genExpr(*args[0], nullptr, NO_REG);
-        VReg resultReg = allocGprFor(returnType);
-        emit(Instr::mov_rr(resultReg, srcReg));
-        freeGpr(srcReg);
-        out = resultReg;
-        return true;
-    }
-    return false;
+    emit(from->size == 8 ? Instr::movq_rx(result, src) : Instr::movd_rx(result, src));
+    freeXmm(src);
+    return result;
 }
 
 // =========================================================================
@@ -9643,7 +9771,7 @@ VReg IRGen::genIntrinsic(const CallableInfo* resolved, const std::vector<std::un
     TypeInfo::ConstPointer returnType = resolved->returnType();
 
     VReg out = NO_REG;
-    if (tryGenInlineOpIntrinsic(name, returnType, args, out)) return out;
+    if (const VReg r = genFpMathIntrinsic(name, returnType, args); r != NO_REG) return r;
     if (tryGenBufferIntrinsic(name, args, out)) return out;
     if (tryGenActorIntrinsic(resolved, name, args, out)) return out;
     if (tryGenCoroutineIntrinsic(name, args, out)) return out;
@@ -9738,6 +9866,11 @@ void IRGen::emit(Instruction instr) {
     // decided once for all of them.
     if (!bufferElemBytes_.empty() && (isScalarAccessOp(instr.op) || instr.op == Op::MOV_MI))
         markInBuffer(instr);
+    if (!fieldAddrs_.empty()) {
+        if (isScalarAccessOp(instr.op) || instr.op == Op::MOV_MI) tagFieldAccess(instr);
+        const VReg written = InstrAccess::getDef(instr);
+        if (written != NO_REG) fieldAddrs_.erase(written);
+    }
 
     currentBlock_->instructions.push_back(std::move(instr));
 }

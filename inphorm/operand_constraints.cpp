@@ -1,6 +1,6 @@
 #include <inphorm/operand_constraints.h>
 
-#include <inphorm/encode_dispatch.h>   // evexEncodable: D7's registers 0..15
+#include <inphorm/encode_dispatch.h>   // reachesHighVecRegs: D7's registers 0..15
 #include <inphorm/mem_access.h>   // isVecGather
 
 #include <cstddef>
@@ -80,18 +80,23 @@ OperandConstraints operandConstraints(Op op) {
 OperandConstraints operandConstraints(const InstrCore& instr) {
     OperandConstraints r = operandConstraints(instr.op);
     r.implicit = implicitOperands(instr);
-    // An instruction with no EVEX encoding at its width names only
-    // vector registers 0..15. A fact of the instruction on every target; the allocator counts
-    // a forbid only among the registers the target has.
-    if (!evexEncodable(instr)) {
-        static const PhysRegSet kEvexOnly = [] {
-            PhysRegSet s;
-            for (size_t hw = x64::NUM_XMM_REGS; hw < x64::NUM_VEC_REGS; ++hw) s.add(physVec(static_cast<int>(hw)));
-            return s;
-        }();
-        for (OperandConstraint* c : {&r.rd, &r.rs1, &r.rs2, &r.rs3}) c->forbidden |= kEvexOnly;
+    // An instruction with no EVEX encoding at its width, as it is or as the VEX twin transphorm's
+    // YmmFinalize gives it (reachesHighVecRegs), names only vector registers 0..15. A fact of the
+    // instruction on every target; the allocator counts a forbid only among the registers the
+    // target has.
+    if (!reachesHighVecRegs(instr)) {
+        for (OperandConstraint* c : {&r.rd, &r.rs1, &r.rs2, &r.rs3}) c->forbidden |= evexOnlyVecRegs();
     }
     return r;
+}
+
+const PhysRegSet& evexOnlyVecRegs() {
+    static const PhysRegSet kEvexOnly = [] {
+        PhysRegSet s;
+        for (size_t hw = x64::NUM_XMM_REGS; hw < x64::NUM_VEC_REGS; ++hw) s.add(physVec(static_cast<int>(hw)));
+        return s;
+    }();
+    return kEvexOnly;
 }
 
 }  // namespace inphorm

@@ -194,8 +194,9 @@ std::string evex_mem_operands(EvexMemShape shape, char width, int reg, int src, 
 // The EVEX cell of a memory form, probed at zmm under `mnemonic`: its tuple type (disp8*N)
 // read off FASM's encodings at each length, then a row per displacement form ([base],
 // [base + N], [base + disp32]). Empty when FASM has no zmm form, unless `required` (as for
-// infer_evex_3op_rr).
-void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, InferResult& r);
+// infer_evex_3op_rr). A `fixed128` form (a scalar) is probed at xmm only, with its registers
+// above 15 so FASM encodes EVEX there; its N is the element's.
+void infer_evex_mem(const char* mnemonic, bool required, EvexMemShape shape, bool fixed128, InferResult& r);
 
 // Infer the EncRow for a register-register single-size op (64-bit
 // GPR RMW form). `mnemonic` is the FASM mnemonic (e.g. "xor").

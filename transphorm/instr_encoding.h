@@ -97,7 +97,7 @@ enum class InstrEncoding : uint8_t {
     ENC_ASM_BLOCK,
 
     // Three register sources and a width, no def (MEM_FILL: dest, count, value,
-    // element size).
+    // element size; MEM_COPY_N: dest, source, byte count).
     //   [op, flags:u8, size:u8, rs1:u16, rs2:u16, rs3:u16]
     ENC_RS1_RS2_RS3_SIZED,
 

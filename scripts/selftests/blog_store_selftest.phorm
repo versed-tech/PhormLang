@@ -52,6 +52,12 @@ function posts(BlogStore* st) -> int {
         fails += ok("still published", first.value.status == PostStatus::published);
         fails += ok("published when first published", first.value.published == 300);
         fails += eq_z("tags replaced", len(first.value.source.tags), 1);
+        fails += eq_s("the public fetch leaves the markdown out", first.value.source.markdown, "");
+    }
+    const Post? byid = must(post_by_id(st, a));
+    fails += ok("found by id", byid.tag == Optional<Post>::value);
+    if (byid.tag == Optional<Post>::value) {
+        fails += eq_s("the admin fetch carries the markdown", byid.value.source.markdown, "A2\n");
     }
 
     // The slug is a field: changed with the rest, and one another post has is refused.

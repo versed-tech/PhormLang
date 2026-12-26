@@ -6,6 +6,9 @@
 import string;
 import testkit;
 
+// Expected warnings: `Tag(...)` written out where the conversion would happen by itself, to
+// check the explicit constructor call beside the implicit one.
+
 struct Tag { size_t n; }
 function Tag(char* s) -> Tag {
     Tag t;

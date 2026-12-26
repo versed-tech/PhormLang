@@ -53,16 +53,44 @@ function main() -> int {
     REQUIRE_FALSE(result.has_value());
 }
 
+// The alias's type is parsed at its declaration, so an unknown one is reported there, once,
+// naming it: not as a misleading "Expected type" at every use, and not followed by the rest
+// of the declaration (`<T>;`) read as an expression.
 TEST_CASE("Generic type alias to unknown target names the target", "[generic][alias][diagnostic]") {
     Runtime rt;
     auto ast = parseProgram(rt, R"(
 using<T> MyAlias = NoSuchType<T>;
-function g() -> MyAlias<int> { return 0; }
 function main() -> int { return 0; }
 )", "<input>", ISymbol{});
-    REQUIRE(rt.diag.hasErrors());
-    REQUIRE(rt.diag.hasError("expands to unknown type"));
-    REQUIRE(rt.diag.hasError("NoSuchType"));
+    REQUIRE(rt.diag.hasError("Unknown type 'NoSuchType'"));
+    REQUIRE(rt.diag.numErrors() == 1);
+}
+
+// Two specializations that both match, neither more specific than the other, are an error
+// naming the application, as C++'s ambiguous partial specializations are.
+TEST_CASE("Generic alias - two equally specific matching specializations are an error",
+          "[generic][alias][diagnostic]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+using<A, B> p = u8<1>;
+using<A, B> p<A*, B> = u8<2>;
+using<A, B> p<A, B*> = u8<3>;
+function main() -> int { return int(sizeof<p<int*, int*>>()); }
+)", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(rt.diag.hasError("neither more specific"));
+}
+
+// A specialization belongs to an alias declared before it in the same file.
+TEST_CASE("Generic alias - a specialization with no alias declared before it is an error",
+          "[generic][alias][diagnostic]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+using<T> nope<T*> = T;
+function main() -> int { return 0; }
+)", g_testOptLevel);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(rt.diag.hasError("needs its generic alias declared before it"));
 }
 
 // The alias names V<float>, which binds T before the literals are typed: they are floats, as
@@ -767,6 +795,55 @@ TEST_CASE("a struct field's buffer length that does not fold is an error", "[gen
     CHECK_FALSE(result.has_value());
 }
 
+// The same for an enum's payload, and for the inner length of a nested buffer: neither was
+// folded or reported, and the declaration had no size.
+TEST_CASE("an enum payload's and a nested buffer's length that does not fold is an error", "[generics][comptime]") {
+    const char* decls[] = {
+        "enum Bad { none, some(double<n>) }",
+        "double<2><n> grid;",
+        "struct R { double<2><n> grid; }",
+    };
+    for (const char* decl : decls) {
+        CAPTURE(decl);
+        const std::string src = std::string("int n = 3;\n") + decl + "\nfunction main() -> int { return 0; }\n";
+        CHECK_FALSE(Runtime().run(src.c_str(), g_testOptLevel).has_value());
+    }
+}
+
+// Nested lengths across a module's interface: a generic's, folded in the importer; a constant's;
+// and an enum payload sized by an auto table, typed only in the checker's pass.
+TEST_CASE("nested buffer lengths cross a module boundary", "[generics][comptime][module]") {
+    const std::string modPath = (testTempDir() / "nested_length_mod.pmod").string();
+    REQUIRE(compileModuleFromSource(R"(
+        export const int N = 4;
+        const auto TABLE = [1.0, 2.0, 3.0];
+        export struct<T, size_t C> Grid { T<3><C> cell; T<2><C + 1> edge; T tail; }
+        export struct Fixed { double<3><N + 1> cell; double tail; }
+        export enum Held { none, some(double<2><len(TABLE)>) }
+        export function last(const double<3><N + 1>* a) -> double { return a[0][2][4]; }
+    )", "nested_length_mod", modPath, g_testOptLevel));
+    Runtime rt;
+    rt.addModuleSearchPath(testTempDir());
+    auto result = rt.run(R"(
+        import nested_length_mod;
+        enum Same { none, some(double<2><3>) }
+        function main() -> int {
+            Grid<double, 5> g;
+            g.tail = 7.0;
+            g.cell[2][4] = 1.0;
+            g.edge[1][5] = 2.0;
+            Fixed f;
+            f.tail = 7.0;
+            f.cell[2][4] = 3.0;
+            const bool kept = g.tail == 7.0 && f.tail == 7.0 && g.cell[2][4] == 1.0 && last(&f.cell) == 3.0;
+            return int(sizeof<Grid<double, 5>>()) - 224 + int(sizeof<Fixed>()) - 128
+                 + int(sizeof<Held>()) - int(sizeof<Same>()) + (kept ? 0 : 1000);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
+}
+
 // An imported constant, qualified and not, as a value argument and as a buffer length --
 // including one written inside the module's generic and folded in the importer. A constant
 // the module did not export reaches the module's own code (its generic, specialized here)
@@ -809,6 +886,30 @@ TEST_CASE("an imported named constant is a value template argument", "[generics]
         )", g_testOptLevel);
         CHECK_FALSE(result.has_value());
     }
+}
+
+// A constant made of the length of the module's auto table (`len(EDGES) + 1`): the parser cannot
+// fold it (the table is typed only by the checker), so its value reached no interface, and the
+// importer's `double<BUY_INS>` was "not a compile-time constant".
+TEST_CASE("an imported constant of an auto table's length sizes a buffer", "[generics][comptime][module]") {
+    const std::string modPath = (testTempDir() / "auto_len_const_mod.pmod").string();
+    REQUIRE(compileModuleFromSource(R"(
+        const auto EDGES = [30.0, 50.0, 90.0, 110.0];
+        export const size_t BUY_INS = len(EDGES) + 1;
+    )", "auto_len_const_mod", modPath, g_testOptLevel));
+    Runtime rt;
+    rt.addModuleSearchPath(testTempDir());
+    auto result = rt.run(R"(
+        import auto_len_const_mod;
+        struct Seating { double<BUY_INS> share; }
+        function main() -> int {
+            Seating s;
+            i64<BUY_INS * 2> both;
+            return int(len(s.share)) - 5 + int(len(both)) - 10;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
 }
 
 // A generic struct's CONVERTING constructor has a type parameter of its own: U comes from the
@@ -890,6 +991,111 @@ TEST_CASE("explicit type arguments do not choose between two modules' generics",
         function main() -> int { return int(pick<i64>(3)); }
     )", g_testOptLevel);
     CHECK_FALSE(result.has_value());
+}
+
+// A bare call that two modules' generics fit equally well is ambiguous, as two modules' plain
+// functions are, and so is one the unit's own generic and an import's fit. A qualified call is
+// answered by the generic it names. A better fit in one module is no tie.
+TEST_CASE("a bare call to two modules' generics is ambiguous", "[generics][module]") {
+    const std::string pathA = (testTempDir() / "generic_tie_a.pmod").string();
+    const std::string pathB = (testTempDir() / "generic_tie_b.pmod").string();
+    REQUIRE(compileModuleFromSource(R"(
+        export function<T> scaled(const T x) -> T { return x * 3; }
+        export function<T> depth(const T x) -> int { return 1; }
+        export function<T, U> widen(const U x) -> T { return T(x) + T(1); }
+        export struct TieBox { int v; }
+        export operator<T> + (const TieBox b, const T x) -> int { return b.v; }
+    )", "generic_tie_a", pathA, g_testOptLevel));
+    REQUIRE(compileModuleFromSource(R"(
+        export function<T> scaled(const T x) -> T { return x * 4; }
+        export function<T> depth(T* x) -> int { return 2; }
+        export function<T, U> widen(const U x) -> T { return T(x) + T(2); }
+    )", "generic_tie_b", pathB, g_testOptLevel));
+    auto runWith = [](const std::string& program, std::string& err) {
+        Runtime rt;
+        rt.addModuleSearchPath(testTempDir());
+        OutputCapture capture(OutputCapture::Err, OutputCapture::Layer::Stream);
+        auto result = rt.run(program.c_str(), g_testOptLevel);
+        err = capture.err();
+        return result;
+    };
+    const std::string both = "import generic_tie_a;\nimport generic_tie_b;\n";
+    const std::string own = "import generic_tie_a;\nfunction<T> scaled(const T x) -> T { return x * 5; }\n";
+    std::string err;
+    SECTION("two imports") {
+        auto result = runWith(both + "function main() -> int { return scaled(2); }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous call to 'scaled'") != std::string::npos);
+        CHECK(err.find("[generic_tie_a]") != std::string::npos);
+        CHECK(err.find("[generic_tie_b]") != std::string::npos);
+        CHECK(err.find("Ambiguous") == err.rfind("Ambiguous"));   // reported once
+    }
+    SECTION("the unit's own and an import") {
+        auto result = runWith(own + "function main() -> int { return scaled(2); }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous call to 'scaled'") != std::string::npos);
+    }
+    SECTION("leading type arguments given, the rest deduced") {
+        auto result = runWith(both + "function main() -> int { return int(widen<i64>(2)); }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous generic function 'widen'") != std::string::npos);
+    }
+    SECTION("an operator") {
+        auto result = runWith("import generic_tie_a;\n"
+                              "operator<T> + (const TieBox b, const T x) -> int { return b.v + 1; }\n"
+                              "function main() -> int { TieBox b; return b + 3; }", err);
+        INFO(err);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(err.find("Ambiguous") != std::string::npos);
+    }
+    SECTION("each named by its module") {
+        auto result = runWith(both + "function main() -> int { return generic_tie_a.scaled(2) * 100 + "
+                                     "generic_tie_b.scaled(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 608);
+    }
+    SECTION("the unit's own by a leading dot, the import's by its module") {
+        auto result = runWith(own + "function main() -> int { return .scaled(2) * 100 + "
+                                    "generic_tie_a.scaled(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 1006);
+    }
+    SECTION("explicit type arguments on a named one") {
+        auto result = runWith(both + "function main() -> int { return int(generic_tie_a.widen<i64>(2)) * 100 + "
+                                     "int(generic_tie_b.widen<i64>(2)) * 10 + generic_tie_b.scaled<int>(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 348);
+    }
+    SECTION("explicit type arguments through an alias and a leading dot, and a comparison left alone") {
+        auto result = runWith("import generic_tie_a as ta;\nfunction<T> scaled(const T x) -> T { return x * 5; }\n"
+                              "struct Pair { int widen; }\n"
+                              "function main() -> int { Pair p; p.widen = 1; int n = p.widen < 2 ? 1000 : 0; "
+                              "return n + .scaled<int>(2) * 10 + ta.scaled<int>(2); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 1106);
+    }
+    SECTION("the qualifier holds inside a backtick string") {
+        auto result = runWith("import string;\n" + own +
+                              "function main() -> int { string s = `{.scaled(2)} {generic_tie_a.scaled(2)}`; "
+                              "return s == \"10 6\" ? 1 : 0; }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 1);
+    }
+    SECTION("the more specialized of two modules' is chosen") {
+        auto result = runWith(both + "function main() -> int { int v = 1; int* p = &v; return depth(p) * 10 + "
+                                     "generic_tie_a.depth(p); }", err);
+        INFO(err);
+        REQUIRE(result.has_value());
+        CHECK(*result == 21);
+    }
 }
 
 // A specialized ctor whose body holds a backtick string drains the pending ctor/dtor queue from

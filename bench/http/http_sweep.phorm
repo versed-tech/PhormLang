@@ -50,6 +50,7 @@ import umap;
 import oset;
 import args;
 import pipeline;
+import stats;      // trimmed_mean
 
 string ROOT;
 string PHORM_EXE;
@@ -105,7 +106,7 @@ function append_startup_pairs(string[]* pairs, double wallMs) -> void {
             double loadMs = parse_double_or_zero((*pairs)[i + 1]);
             double startup = wallMs - loadMs;
             if (startup < 0.0) { startup = 0.0; }   // clock skew guard
-            push(add, subview(string_view(tag), 0, len(tag) - 7) + "_startup");
+            push(add, subview(tag, 0, len(tag) - 7) + "_startup");
             push(add, to_string(startup));
         }
         i += 2;
@@ -158,46 +159,45 @@ function main(int argc, char** argv) -> int {
     DEFAULT_MODS = ROOT + "/bench/kernels;" + ROOT + "/bench;" + ROOT + "/scripts/modules";
 
     ArgSpec[] specs;
-    push(specs, with_default(str_opt("workers", char(0),
+    push(specs, with_default(str_opt("workers", '\0',
         "comma-separated PHORM_WORKERS values to sweep"), "1,2,4,8"));
-    push(specs, with_default(int_opt("rounds", char(0),
+    push(specs, with_default(int_opt("rounds", '\0',
         "measured rounds per cell (interleaved)"), "3"));
-    push(specs, with_default(int_opt("requests", char(0),
+    push(specs, with_default(int_opt("requests", '\0',
         "requests per run"), "64000"));
-    push(specs, with_default(int_opt("concurrency", char(0),
+    push(specs, with_default(int_opt("concurrency", '\0',
         "client connections"), "8"));
-    push(specs, with_default(int_opt("msg-size", char(0),
+    push(specs, with_default(int_opt("msg-size", '\0',
         "echo payload bytes (ceiling bench only)"), "64"));
-    push(specs, with_default(int_opt("timeout-ms", char(0),
+    push(specs, with_default(int_opt("timeout-ms", '\0',
         "per-child timeout; a wedged scheduler fails the cell instead of hanging"), "120000"));
-    push(specs, with_default(str_opt("affinity", char(0),
+    push(specs, with_default(str_opt("affinity", '\0',
         "CPU affinity mask, hex. 0 = inherit (default). A mask narrower than --workers silently caps the sweep"), "0"));
-    push(specs, str_opt("exe", char(0),
+    push(specs, str_opt("exe", '\0',
         "phorm.exe to measure (default: this worktree's Release build)"));
-    push(specs, str_opt("exe-b", char(0),
+    push(specs, str_opt("exe-b", '\0',
         "second phorm.exe, run interleaved with --exe for a two-worktree A/B"));
 
     string_view[] cli = args_view(argc, argv);
     ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
     if (parsed.tag == ArgsResult<ArgResult>::error) {
         print(`bench/http/http_sweep: {parsed.error}`);
-        print(format_usage(string_view("bench/http/http_sweep.phorm"), specs));
+        print(format_usage("bench/http/http_sweep.phorm", specs));
         return 1;
     }
     ArgResult r = parsed.ok;
 
-    int rounds      = get_int_or(r, string_view("rounds"), 3);
-    int requests    = get_int_or(r, string_view("requests"), 64000);
-    int concurrency = get_int_or(r, string_view("concurrency"), 8);
-    int msg_size    = get_int_or(r, string_view("msg-size"), 64);
-    int timeout_ms  = get_int_or(r, string_view("timeout-ms"), 120000);
-    string mask_hex = string(get_str_or(r, string_view("affinity"), string_view("0")));
-    string exe_a    = string(get_str_or(r, string_view("exe"), string_view("")));
-    string exe_b    = string(get_str_or(r, string_view("exe-b"), string_view("")));
+    int rounds      = get_int_or(r, "rounds", 3);
+    int requests    = get_int_or(r, "requests", 64000);
+    int concurrency = get_int_or(r, "concurrency", 8);
+    int msg_size    = get_int_or(r, "msg-size", 64);
+    int timeout_ms  = get_int_or(r, "timeout-ms", 120000);
+    string mask_hex = get_str_or(r, "affinity", "0");
+    string exe_a    = get_str_or(r, "exe", "");
+    string exe_b    = get_str_or(r, "exe-b", "");
     if (empty(exe_a)) { exe_a = PHORM_EXE; }
 
-    string[] wlist = split_csv(string(get_str_or(r, string_view("workers"),
-                                                 string_view("1,2,4,8"))));
+    string[] wlist = split_csv(get_str_or(r, "workers", "1,2,4,8"));
     if (empty(wlist)) {
         print("[http_sweep] --workers is empty");
         return 1;

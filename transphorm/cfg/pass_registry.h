@@ -120,6 +120,7 @@ enum class PassLevel : uint8_t {
     X(SsaParallelAcc,       "Ssa::ParallelAcc",      SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaInductionRebase,   "Ssa::InductionRebase",  SsaOpt,      false, Instrs, ByConfig)         \
     X(SsaLateLoopVectorize, "Ssa::LateLoopVectorize", SsaOpt,     false, Cfg   , ByConfig)         \
+    X(SsaVectorLoopExits,   "Ssa::VectorLoopExits",  SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaLateUnroll,        "Ssa::LateUnroll",       SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaLoopReverse,       "Ssa::LoopReverse",      SsaOpt,      false, Instrs, O2)               \
     X(SsaCseNullaryImmDefs, "Ssa::CseNullaryImmDefs",SsaOpt,      false, Instrs, O1)               \
@@ -128,6 +129,8 @@ enum class PassLevel : uint8_t {
     X(SsaFoldAddrModes,     "Ssa::FoldAddrModes",    SsaOpt,      false, Instrs, O1)               \
     X(SsaFpZeroIdiom,       "Ssa::FpZeroIdiom",      SsaOpt,      false, Instrs, O1)               \
     X(SsaFpPoolLoads,       "Ssa::FpPoolLoads",      SsaOpt,      false, Instrs, O1)               \
+    /* The branches on two constants (unrolled loops' guards), so late SRA sees no dead path. */   \
+    X(SsaPreSraConstProp,   "Ssa::PreSraConstProp",  SsaOpt,      true , Instrs, ByConfig)         \
     /* SRA again once full unrolling has made a local buffer's indices constants.     */          \
     X(SsaLateSra,           "Ssa::LateSra",          SsaOpt,      true , Instrs, ByConfig)         \
     X(SsaHoistIndexAddend,  "Ssa::HoistIndexAddend", SsaOpt,      false, Instrs, O2)               \
@@ -140,11 +143,15 @@ enum class PassLevel : uint8_t {
     X(SsaLoopGuardElim,     "Ssa::LoopGuardElim",    SsaOpt,      false, Cfg   , O2)               \
     X(SsaJumpThread,        "Ssa::JumpThread",       SsaOpt,      false, Cfg   , O2)               \
     X(SsaLowerVecMulQ,      "Ssa::LowerVecMulQ",     SsaOpt,      false, Instrs, ByConfig)         \
+    /* DSE once full unrolling has written a zeroed buffer's every lane, before SLP.  */          \
+    X(SsaPreSlpDSE,         "Ssa::PreSlpDSE",        SsaOpt,      true , Instrs, ByConfig)         \
     X(SsaSlpVectorize,      "Ssa::SlpVectorize",     SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaPostSlpUnroll,     "Ssa::PostSlpUnroll",    SsaOpt,      false, Cfg   , ByConfig)         \
     X(SsaLoopStrengthReduce,"Ssa::LoopStrengthReduce",SsaOpt,     false, Instrs, O2)               \
     X(SsaLoopExitValues,    "Ssa::LoopExitValues",   SsaOpt,      false, Instrs, O2)               \
     X(SsaDeadLoopDelete,    "Ssa::DeadLoopDelete",   SsaOpt,      false, Cfg   , O1)               \
+    /* A loop whose latch leaves on the first iteration is straight-line code.         */          \
+    X(SsaBreakBackEdge,     "Ssa::BreakBackEdge",    SsaOpt,      false, Cfg   , O2)               \
     /* Branch straight on a compare whose result was materialized as a bool and       */          \
     /* re-tested; ahead of unswitching, whose invariance test reads the guard's def.   */          \
     X(SsaFoldSetccBranch,   "Ssa::FoldSetccBranch",  SsaOpt,      false, Instrs, O1)               \
@@ -164,6 +171,8 @@ enum class PassLevel : uint8_t {
     X(SsaPostUnrollDCE,     "Ssa::PostUnrollDCE",    SsaOpt,      true , Instrs, O1)               \
     X(SsaPostUnrollSimplify,"Ssa::PostUnrollSimplify",SsaOpt,     true , Cfg   , ByConfig)         \
     X(SsaLowerVecGather,    "Ssa::LowerVecGather",   SsaOpt,      false, Instrs, ByConfig)         \
+    X(SsaWideBlockMoves,    "Ssa::WideBlockMoves",   SsaOpt,      false, Instrs, O1)               \
+    X(SsaAlignLocals,       "Ssa::AlignLocals",      SsaOpt,      false, Instrs, O1)               \
     X(SsaConstraintSplits,  "Ssa::ConstraintSplits", SsaOpt,      false, Instrs, O0)               \
     X(SsaSelectSink,        "Ssa::SelectSink",       SsaOpt,      false, Instrs, O2)               \
     X(SsaIfConvertSsa,      "Ssa::IfConvertSsa",     SsaOpt,      false, Cfg   , O2)               \
@@ -196,6 +205,9 @@ enum class PassLevel : uint8_t {
     /* A constant whose only uses are stores, stored as an immediate: after every pass     */        \
     /* that matches a store by its value register or reads a constant from its MOV_RI.     */        \
     X(SsaFoldStoreImm,      "Ssa::FoldStoreImm",     SsaOpt,      false, Instrs, O1)               \
+    /* A movq / movd of an XMM value whose only uses are stores, stored from the XMM: the  */        \
+    /* same placement, the same driver (store_imm.h).                                     */        \
+    X(SsaFoldStoreBits,     "Ssa::FoldStoreBits",    SsaOpt,      false, Instrs, O1)               \
     /* A variable shift as shlx / shrx / sarx: after every pass that reads a shift by its */        \
     /* legacy opcode, before allocation would seat the count in rcx.                      */        \
     X(SsaFlaglessShifts,    "Ssa::FlaglessShifts",   SsaOpt,      false, Instrs, O1)               \
@@ -206,6 +218,9 @@ enum class PassLevel : uint8_t {
     X(SsaCallSplits,        "Ssa::CallSplits",       SsaRegalloc, false, Instrs, O0)               \
     X(SsaFmaLoadOperand,    "Ssa::FmaLoadOperand",   SsaRegalloc, false, Instrs, ByConfig)         \
     X(SsaTieGatherMasks,    "Ssa::TieGatherMasks",   SsaRegalloc, false, Instrs, ByConfig)         \
+    /* A stack-passed aggregate parameter addressed in slot form, and its unwritten bytes */      \
+    /* as remat roots: last before allocation, after every pass that reads an address.    */      \
+    X(SsaArgSlotForm,       "Ssa::ArgSlotForm",      SsaRegalloc, false, Instrs, O1)               \
     X(SsaLiveAcrossCall,    "Ssa::LiveAcrossCall",   SsaRegalloc, false, Instrs, O0)               \
     X(SsaSpillColor,        "Ssa::SpillColor",       SsaRegalloc, false, All   , O0)               \
     X(SsaPhiAlignColor,     "Ssa::PhiAlignColor",    SsaRegalloc, false, Instrs, O0)               \

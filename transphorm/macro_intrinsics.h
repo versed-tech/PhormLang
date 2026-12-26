@@ -97,6 +97,9 @@ int64_t phorm_syn_instantiate(int64_t templateHash, int64_t nFills,
 
 int64_t phorm_expected_type();
 int64_t phorm_type_has_trait(int64_t rawHandle, const char* traitName);
+// `#on_register`: the `index`th type the match binds, and giving one of them a trait.
+int64_t phorm_on_register_type(int64_t index);
+void phorm_type_add_trait(int64_t rawHandle, const char* traitName);
 // is_valid(Syntax) -> bool : true iff handle is non-negative. The
 // codebase-wide failure sentinel for Syntax-returning intrinsics is a
 // negative handle (-1) ; this lets handlers short-circuit before

@@ -1,0 +1,4 @@
+// Fixture for on_register_selftest: the other of the two functions ORM_BOTH needs of Apart.
+import on_register_mod;
+
+export function orm_label(const Apart a) -> int { return a.x; }

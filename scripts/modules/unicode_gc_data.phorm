@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; gc_tables() assembles the GcTables that unicode_gc holds.
+// constant buffers; gc_tables() returns the GcTables viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const char*<62> GC_VALUES_NAMES = [
@@ -2760,11 +2760,15 @@ const u8<41472> GC_LOOKUP_STAGE2 = [
 
 export function gc_tables() -> GcTables {
     GcTables t;
-    t.values = names_from(&GC_VALUES_NAMES[0], &GC_VALUES_START[0], 30);
-    t.groups = groupings_from(names_from(&GC_GROUPS_NAMES_NAMES[0], &GC_GROUPS_NAMES_START[0], 8), names_from(&GC_GROUPS_MEMBERS_NAMES[0], &GC_GROUPS_MEMBERS_START[0], 8));
-    t.ranges.pairs = GC_RANGES_PAIRS;
-    t.ranges.starts = GC_RANGES_STARTS;
-    t.lookup.stage1 = GC_LOOKUP_STAGE1;
-    t.lookup.stage2 = GC_LOOKUP_STAGE2;
+    t.values.names = span<char* const>(&GC_VALUES_NAMES[0], 62);
+    t.values.start = span<const u32>(&GC_VALUES_START[0], 31);
+    t.groups.names.names = span<char* const>(&GC_GROUPS_NAMES_NAMES[0], 18);
+    t.groups.names.start = span<const u32>(&GC_GROUPS_NAMES_START[0], 9);
+    t.groups.members.names = span<char* const>(&GC_GROUPS_MEMBERS_NAMES[0], 33);
+    t.groups.members.start = span<const u32>(&GC_GROUPS_MEMBERS_START[0], 9);
+    t.ranges.pairs = span<const u32>(&GC_RANGES_PAIRS[0], 8288);
+    t.ranges.starts = span<const u32>(&GC_RANGES_STARTS[0], 31);
+    t.lookup.stage1 = span<const u16>(&GC_LOOKUP_STAGE1[0], 4352);
+    t.lookup.stage2 = span<const u8>(&GC_LOOKUP_STAGE2[0], 41472);
     return t;
 }

@@ -10,6 +10,7 @@
 // decision.
 
 #include <transphorm/ir_access.h>      // MemOperand
+#include <transphorm/ISymbol.h>
 
 #include <transphorm/cfg/analyses/escape.h>
 #include <transphorm/cfg/analyses/reaching_defs.h>
@@ -135,7 +136,7 @@ struct MemoryLocation {
     MemAccessClass accessClass = MemAccessClass::Unknown;
     // A load of memory nothing writes (readsConstMemory): it aliases no store.
     bool readOnly = false;
-    // THE BYTES OF ITS STACK OBJECT an indexed access with no `maxSize` can touch:
+    // THE BYTES OF ITS STACK OBJECT an access with no `maxSize` (indexed, or by a walking pointer) can touch:
     // `objectSize` bytes from `spanStart` bytes past its slot's start (where `offset` counts
     // from), under the in-bounds indexing gcc's `max_size` assumes. The whole object
     // (`spanStart` 0) separates the access from every other object; an access marked
@@ -147,6 +148,13 @@ struct MemoryLocation {
     uint32_t spanStart = 0;
     // The access lies inside one element of a fixed buffer `T<N>` (FLAG_IN_BUFFER).
     bool inBuffer = false;
+    // The struct field the access lies in (fieldTagOf), 0 unknown: two of one struct type's
+    // different fields never meet, whichever objects they are of.
+    uint32_t fieldTag = 0;
+    // When `root` is a GLOBAL_ADDR: the module owning the variable and its start in that module's
+    // block, which name the variable. `globalStart` -1 is any other root.
+    ISymbol globalModule = ISymbol();
+    int32_t globalStart = -1;
 };
 
 // Does this location name a definite base -- a vreg root or a frame slot?
@@ -262,6 +270,16 @@ int64_t comparisonOffset(const MemoryLocation& L);
 // that asks "is this a stack object I can reason about by offset" must ask it with
 // the same predicate the alias code uses, not a re-spelled frameSlotKind check.
 bool isLocalSlot(const MemoryLocation& L);
+
+// The type of the composite frame local whose slot is `L`'s (Function::slotLayout, published
+// by drop elaboration from the STACK_ALLOC markers), or null: not a Local, or no composite
+// local starts at that slot. `L.offset` counts from that object's start.
+const TypeInfo* localObjectType(const MemoryLocation& L, const Function* fn);
+
+// Is this location in the area a call's callee owns: the outgoing stack arguments (and
+// Win64's shadow space)? The callee reads its stack arguments there and may write them,
+// though no address of the area is ever passed to it, so every call reaches it.
+bool isCalleeArgArea(const MemoryLocation& L);
 
 // A precise, sized access to a frame local: known bytes [comparisonOffset, + size) of one
 // local, which SRA and dead-store elimination can reason about by range.
@@ -411,12 +429,24 @@ MemAccessClass accessClassOf(const Instruction& in);
 // pairs) asks it directly.
 bool separatedByType(MemAccessClass a, MemAccessClass b);
 
+// The struct field an access lies in (Instruction::fieldTag), 0 when unknown: untagged, or a
+// width other than the tagged one, an access some pass combined out of several.
+uint32_t fieldTagOf(const Instruction& in);
+
+// The FIELD RULE alone: accesses of two different fields of one struct type never touch the
+// same bytes, whichever objects of the type they are in, because an index outside a fixed
+// buffer is undefined (reference ch03, "Index range"). Any struct type both accesses lie in
+// decides, the innermost or one around it. Nothing is said of fields of two different types,
+// which a union may lay over each other. False when `field-aliasing` is off.
+bool separatedByField(uint32_t a, uint32_t b);
+
 // A load IRGen marked as reading a const global whose bytes are fixed at compile time
 // (FLAG_READS_CONST), which nothing writes. False when `const-globals-unwritten` is off.
 bool readsConstMemory(const Instruction& in);
 
 // Two accesses that never touch the same bytes by what they ARE, not where they point: of
-// different type classes (separatedByType), or exactly one of them a load of memory nothing
+// different type classes (separatedByType), in different fields of one struct type
+// (separatedByField), or exactly one of them a load of memory nothing
 // writes (the other then may be a store; two such loads may read the same bytes).
-// The vectorizers' dependence pairs ask this; alias() applies the same two rules.
+// The vectorizers' dependence pairs ask this; alias() applies the same rules.
 bool accessesSeparated(const Instruction& a, const Instruction& b);

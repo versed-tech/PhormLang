@@ -599,6 +599,15 @@ function test_connection() -> void {
     expect_header("HTTP/1.0 + Keep-Alive (ab)",
         "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: Keep-Alive\r\n\r\n",
         200, "Connection: keep-alive");
+    // keep-alive in a non-first token position: the decision to keep comes
+    // from any token in the list, not the first.
+    expect_header("HTTP/1.0 + multi-token keep-alive",
+        "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: chunked, keep-alive\r\n\r\n",
+        200, "Connection: keep-alive");
+    // Spaces around a token: the token is trimmed before it is compared.
+    expect_header("HTTP/1.0 + padded keep-alive",
+        "GET / HTTP/1.0\r\nHost: localhost\r\nConnection:   keep-alive  \r\n\r\n",
+        200, "Connection: keep-alive");
     // Client sends Connection: close — server echoes it and closes.
     // Same as the "Connection: close header" test above; this one asserts the close-on-request
     // contract from the server side (identical wire behavior here).

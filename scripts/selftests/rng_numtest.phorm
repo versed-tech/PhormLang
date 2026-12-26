@@ -216,7 +216,7 @@ function fills() -> int {
     // A mean and sd: z sd + mean.
     fill_normal(&r, n, y, 3.0, 2.0);
     const Moments m = moments(n, y);
-    f += within("normal(3, 2) mean", m.mean, 3.0, 2.0 / sqrt(double(n)));
+    f += within("normal(3, 2) mean", m.mean, 3.0, 2.0 / sqrt(n));
     f += within("normal(3, 2) variance", m.var, 4.0, 4.0 * sqrt(2.0 / double(n)));
     free(y);
     free(yf);
@@ -358,7 +358,7 @@ function streams() -> int {
     const double rho = c / double(n) * 12.0;
     free(a);
     free(b);
-    return within("streams 0 and 1: correlation", rho, 0.0, 1.0 / sqrt(double(n)));
+    return within("streams 0 and 1: correlation", rho, 0.0, 1.0 / sqrt(n));
 }
 
 // Width-scaled init: every weight within its bound, the variance the scheme's (a^2 / 3 uniform,

@@ -46,8 +46,9 @@ using ConstLeafFn = std::function<ConstLeaf(const Node&)>;
 int64_t evalIntLiteral(const Node& literal, const TypeRegistry& types);
 
 // The value of a floating-point LITERAL node, rounded to its type's width (a float literal's
-// double is exact), parsed the way code generation parses it. A subnormal literal is its
-// correctly rounded value; one too large for its type throws, naming its location.
+// double is exact) and to float where it is written with an `f`, whatever its type; parsed the
+// way code generation parses it. A subnormal literal is its correctly rounded value; one too
+// large for its type throws, naming its location.
 double evalFpLiteral(const Node& literal);
 
 // `v` as a value of integral type `t`: truncated to its width and sign- or
@@ -80,9 +81,3 @@ std::optional<double> foldConstFp(const Node& expr, const TypeRegistry& types, c
 // When false, `why` (when not null) names the first condition the literal failed.
 bool constBufferLiteralImage(const TypeRegistry& types, const Node& literal, std::vector<char>* image,
                              const char** why);
-
-// A global initialized from such a literal by a converting constructor (`T[] g = [...]`): its
-// init runs in its own module's __phorm_init, so the module writers carry no init AST for it --
-// nothing an importer would do with one applies, and a 100,000-element literal was 3.5 MB of
-// a pmod around 400 KB of data, re-type-checked on every import.
-bool constBufferConversionInit(const TypeRegistry& types, TypeInfo::ConstPointer type, const Node* init);

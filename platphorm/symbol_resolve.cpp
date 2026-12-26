@@ -10,18 +10,42 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
-#pragma comment(lib, "dbghelp.lib")
 #else
 #include <dlfcn.h>      // dladdr
 #include <unwind.h>     // _Unwind_Backtrace
 #endif
 #ifdef _WIN32
 
-namespace {
-std::once_flag g_symInitOnce;
-bool g_symInitOk = false;
+static std::once_flag g_symInitOnce;
+static bool g_symInitOk = false;
 
-void ensureSymInit() {
+// DbgHelp's entry points, looked up when the first symbol is wanted. Not imported: the loader
+// would map DbgHelp into every AOT executable before main, about 2 ms of a run that names no
+// symbol (an empty C program: 5.3 ms, importing it 7.2).
+static decltype(&SymSetOptions) g_symSetOptions = nullptr;
+static decltype(&SymInitialize) g_symInitialize = nullptr;
+static decltype(&SymFromAddr) g_symFromAddr = nullptr;
+static decltype(&SymGetLineFromAddr64) g_symGetLineFromAddr64 = nullptr;
+
+#ifndef PHORM_ASAN_BUILD
+// Windows' own DbgHelp, never one beside the executable. False when it cannot be had: a crash
+// report then names addresses module+RVA (formatSymbol).
+static bool loadDbgHelp() {
+    const HMODULE lib = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return false;
+    g_symSetOptions = reinterpret_cast<decltype(g_symSetOptions)>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "SymSetOptions")));
+    g_symInitialize = reinterpret_cast<decltype(g_symInitialize)>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "SymInitialize")));
+    g_symFromAddr = reinterpret_cast<decltype(g_symFromAddr)>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "SymFromAddr")));
+    g_symGetLineFromAddr64 = reinterpret_cast<decltype(g_symGetLineFromAddr64)>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "SymGetLineFromAddr64")));
+    return g_symSetOptions && g_symInitialize && g_symFromAddr && g_symGetLineFromAddr64;
+}
+#endif
+
+static void ensureSymInit() {
     std::call_once(g_symInitOnce, []() {
 #ifdef PHORM_ASAN_BUILD
         // UNDER ASAN, DBGHELP IS ASAN'S. It initialises its own symbolizer LAZILY,
@@ -38,13 +62,13 @@ void ensureSymInit() {
         // right trade, since ASan's own symbolized report is the better artifact.
         g_symInitOk = false;
 #else
-        SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES |
-                      SYMOPT_UNDNAME | SYMOPT_NO_PROMPTS);
-        g_symInitOk = SymInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
+        if (!loadDbgHelp()) return;
+        g_symSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES |
+                        SYMOPT_UNDNAME | SYMOPT_NO_PROMPTS);
+        g_symInitOk = g_symInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
 #endif
     });
 }
-}  // namespace
 #endif
 
 #ifdef _WIN32
@@ -96,8 +120,8 @@ void formatSymbol(void* addr, char* out, size_t outLen) {
         sym->SizeOfStruct = sizeof(SYMBOL_INFO);
         sym->MaxNameLen = MAX_SYM_NAME;
         DWORD64 disp = 0;
-        if (SymFromAddr(GetCurrentProcess(),
-                        reinterpret_cast<DWORD64>(addr), &disp, sym)) {
+        if (g_symFromAddr(GetCurrentProcess(),
+                          reinterpret_cast<DWORD64>(addr), &disp, sym)) {
             if (disp <= kMaxTrustedSymbolDisp) {
                 std::snprintf(out, outLen, "%s+0x%llx",
                               sym->Name, (unsigned long long)disp);
@@ -135,8 +159,8 @@ bool getSourceLine(void* addr, char* fileOut, size_t fileLen, int* lineOut) {
     IMAGEHLP_LINE64 line{};
     line.SizeOfStruct = sizeof(IMAGEHLP_LINE64);
     DWORD disp = 0;
-    if (!SymGetLineFromAddr64(GetCurrentProcess(),
-                              reinterpret_cast<DWORD64>(addr), &disp, &line)) {
+    if (!g_symGetLineFromAddr64(GetCurrentProcess(),
+                                reinterpret_cast<DWORD64>(addr), &disp, &line)) {
         return false;
     }
     if (fileOut && fileLen > 0 && line.FileName) {

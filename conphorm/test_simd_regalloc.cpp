@@ -755,7 +755,7 @@ TEST_CASE("FpContract: a NaN through a negated multiply-add keeps its sign",
         }
         function main() -> int {
             const u64 pn = u64(0x7FF8000000000001);
-            const u64 nn = u64(0xFFF8000000000001);
+            const u64 nn = 0xFFF8000000000001;
             const u32 pf = u32(0x7FC00001);
             const u32 nf = u32(0xFFC00001);
             if (bit_cast<u64>(sm_d(bit_cast<double>(pn), 2.0, 1.0)) != pn) { return 1; }

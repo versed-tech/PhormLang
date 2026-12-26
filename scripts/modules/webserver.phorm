@@ -24,7 +24,7 @@ import ws_server;
 import encoding;
 import optional; // ?? on a request header that may be absent
 import result;   // get_multipart's Result
-import atomic;   // atomic_store_at for ServerConfig.bound_port
+import atomic;   // ServerConfig.bound_port, the shutdown flag
 import thread;   // SpinLock / SpinGuard for the live connections' count
 import server_sockets;   // the client-socket table, shared with ws_server
 import tls;      // HTTPS: ServerConfig.tls, the server credential and each connection's session
@@ -637,34 +637,29 @@ int _cache_max_bytes = 0;
 int _cache_bytes = 0;
 umap<string, HttpResponse> _cache;
 
-// The shutdown flag itself, and the pointer the acceptor and connection actors
-// are handed. Both are module globals so user handlers can reach the flag via
-// request_shutdown() without threading it through HttpRequestView.
+// The shutdown flag: 1 once the server was asked to stop. A module global so user handlers can
+// reach it via request_shutdown() without threading it through HttpRequestView. serve(), the
+// acceptor and every connection wait on it while a handler or a signal sets it, so it is read and
+// written with the atomics only: a plain read may be hoisted out of the loop that waits.
 //
 // The flag is a global rather than a local in serve()'s frame. A pointer to a
 // local would dangle the moment serve() returned, while the INT/TERM handlers
 // installed inside it stay registered -- so a Ctrl-C after the server stopped
 // would write into a dead frame, and request_shutdown() would be unsafe to call
-// defensively at all: the null check and the store would straddle serve()'s
-// return. As a global there is no window and no
+// defensively at all. As a global there is no window and no
 // lifetime to reason about, and request_shutdown() after shutdown is simply a
 // flag nobody is reading. serve() clears it on entry so a second serve() in the
 // same process does not inherit the first one's stop.
-bool _shutdown_flag = false;
-bool* _shutdown_ptr = null;
+int _shutdown_flag = 0;
 
 // Called by handlers that want to tell the server to stop taking new
-// connections and drain in-flight work. Harmless no-op before serve() runs.
-export function request_shutdown() -> void {
-    if (_shutdown_ptr !=@ null) {
-        *_shutdown_ptr = true;
-    }
-}
+// connections and drain in-flight work. Harmless before serve() runs, which clears it.
+export function request_shutdown() -> void { atomic_store_at(&_shutdown_flag, 1); }
 
 // Whether the server is stopping (request_shutdown() was called, or a signal asked) and has not
 // served again since. A connection's end seen while it is true is the server's doing, not the
 // peer's: an application that keeps state per connection (a seat at a table) can tell the two.
-export function shutting_down() -> bool { return _shutdown_flag; }
+export function shutting_down() -> bool { return atomic_load_at(&_shutdown_flag) != 0; }
 
 // A program that leaves main by PANICKING with serve() still running on a thread: the fatal
 // teardown runs the exit hooks before its bounded wait for threads (fatal-stop-ms), so asking
@@ -844,17 +839,6 @@ function _build_ws_101(string client_key, string pmd_response) -> HttpResponse {
     return resp;
 }
 
-// Header-name lookup is case-insensitive per RFC 7230 §3.2; the
-// parsed-request map keys are whatever the client sent. Try the
-// canonical capitalization first, then the all-lowercase form that
-// some clients (curl `-H upgrade: websocket`) emit.
-function _ws_get_header(HttpRequestView* req, string_view canonical, string_view lower) -> string {
-    string_view v;
-    if (try_get(req.headers, canonical, &v)) { return to_string(v); }
-    if (try_get(req.headers, lower, &v))     { return to_string(v); }
-    return "";
-}
-
 // If the request looks like a WebSocket upgrade attempt and a matching
 // ws() route exists, build and return a 101 response. Returning a
 // non-empty string body wouldn't make sense for 101 — the caller
@@ -874,9 +858,9 @@ function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
     HttpResponse none;
     none.status = 0;
 
-    string upgrade = _ws_get_header(req, "Upgrade", "upgrade");
+    const string_view upgrade = get_header(req, "Upgrade") ?? string_view();
     if (compare(to_lower(upgrade), "websocket") != 0) { return none; }
-    string ws_key = _ws_get_header(req, "Sec-WebSocket-Key", "sec-websocket-key");
+    string ws_key = to_string(get_header(req, "Sec-WebSocket-Key") ?? string_view());
     if (empty(ws_key)) { return none; }
 
     string_view path = get_path(req);
@@ -897,8 +881,7 @@ function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
                 // the per-route pmd_enabled flag, and reflect the
                 // result both in the 101 response header and in the
                 // out-param so _connection can pass it to ws_handoff.
-                string client_exts = _ws_get_header(req,
-                    "Sec-WebSocket-Extensions", "sec-websocket-extensions");
+                string client_exts = to_string(get_header(req, "Sec-WebSocket-Extensions") ?? string_view());
                 string pmd_resp = ws_pmd_negotiate(client_exts,
                                                     r.handler.Ws.config.pmd_enabled);
                 *out_pmd_active = !empty(pmd_resp);
@@ -1010,36 +993,23 @@ function _find_request_end(const string raw, ServerConfig* cfg) -> size_t {
     bool is_chunked = false;
     int content_len = -1;
 
-    size_t te_pos = find(raw, "Transfer-Encoding:");
-    if (te_pos != NPOS && te_pos < hdr_end) {
-        size_t te_val_start = te_pos + 18;
-        size_t te_val_end = find(raw, "\r\n", te_val_start);
-        if (te_val_end == NPOS || te_val_end > hdr_end) { te_val_end = hdr_end; }
+    const string_view head = subview(raw_sv, 0, hdr_end);
+    string_view te_val;
+    if (header_in_block(head, "Transfer-Encoding", &te_val)) {
         // Smuggling defense: reject Transfer-Encoding values with a TAB
         // immediately after the colon (HTTP request smuggling class T-05).
         // Treating tab-prefixed TE as an unknown encoding falls through
         // to the no-framing path — request ends at end of headers.
-        if (te_val_start < te_val_end && charAt(raw, te_val_start) == '\t') {
-            is_chunked = false;
-        } else {
-            string te_val = trim(substr(raw, te_val_start, te_val_end - te_val_start));
-            if (te_val == "chunked") {
-                is_chunked = true;
-            }
-            // Unknown TE: treat as no-body; request is headers-only.
-        }
+        // Unknown TE: treat as no-body; request is headers-only.
+        is_chunked = !starts_with(te_val, "\t") && trim(te_val) == "chunked";
     }
 
     if (!is_chunked) {
-        size_t cl_pos = find(raw, "Content-Length: ");
-        if (cl_pos == NPOS || cl_pos >= hdr_end) {
+        string_view cl_val;
+        if (!header_in_block(head, "Content-Length", &cl_val)) {
             return body_start;  // no body — request ends at end of headers
         }
-        size_t cl_start = cl_pos + 16;
-        size_t cl_end = find(raw, "\r\n", cl_start);
-        if (cl_end == NPOS) { return body_start; }
-        string cl_str = substr(raw, cl_start, cl_end - cl_start);
-        content_len = parse_content_length(cl_str);
+        content_len = parse_content_length(cl_val);
         if (content_len < 0) { return len(raw); }  // malformed CL
         if (cfg.max_body_size > 0 && content_len > cfg.max_body_size) {
             return len(raw);  // too large — let caller reject
@@ -1113,19 +1083,10 @@ function _needs_100_continue(string raw) -> bool {
     size_t vpos = find(raw, "HTTP/1.1");
     if (vpos == NPOS || vpos > line_end) { return false; }
 
-    // Header name scan is case-insensitive; value scan is case-
-    // insensitive against the canonical "100-continue" token.
-    size_t ep = find(raw, "Expect:");
-    if (ep == NPOS || ep > hdr_end) {
-        ep = find(raw, "expect:");
-    }
-    if (ep == NPOS || ep > hdr_end) { return false; }
-
-    size_t val_start = ep + 7;
-    size_t val_end = find(raw, "\r\n", val_start);
-    if (val_end == NPOS || val_end > hdr_end) { val_end = hdr_end; }
-    string val = to_lower(trim(substr(raw, val_start, val_end - val_start)));
-    return val == "100-continue";
+    // The value is compared without case too, against the "100-continue" token.
+    string_view val;
+    if (!header_in_block(subview(raw_sv, 0, hdr_end), "Expect", &val)) { return false; }
+    return to_lower(trim(val)) == "100-continue";
 }
 
 // Reads one complete request from `client`. `pending` carries bytes
@@ -1143,7 +1104,7 @@ function _needs_100_continue(string raw) -> bool {
 //      received yet, it bounds how long the connection sits idle
 //      between keep-alive requests before the server closes it. The
 //      timer resets on every call, so the idle budget is per-request.
-function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* pending) -> string {
+function _read_request(_Peer* peer, ServerConfig* cfg, string* pending) -> string {
     string raw;
     if (!empty(*pending)) {
         raw = *pending;
@@ -1168,8 +1129,10 @@ function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* p
         if (req_end > 0) {
             if (req_end < len(raw)) {
                 *pending = substr(raw, req_end, len(raw) - req_end);
+                return substr(raw, 0, req_end);
             }
-            return substr(raw, 0, req_end);
+            // The request is all that was read: hand the buffer over, not a copy.
+            return move(raw);
         }
 
         // Headers complete but body still pending? Send the 100 Continue
@@ -1186,7 +1149,7 @@ function _read_request(_Peer* peer, ServerConfig* cfg, bool* shutdown, string* p
         // the caller closes the connection. A partial request is never handed on to be parsed:
         // parse_request accepts some truncated ones (no blank line after the headers, a body
         // shorter than its Content-Length), which would then be answered.
-        if (*shutdown) { return string(); }
+        if (shutting_down()) { return string(); }
         // Each read waits at most for what is left of the budget: a client that sends nothing,
         // or stops partway, would otherwise hold the read (and its connection) forever.
         int wait_ms = 0;
@@ -1282,7 +1245,7 @@ export function compression(HttpRequestView req, closure(HttpRequestView) -> Htt
 
     // Check if client accepts gzip
     string_view accept_enc;
-    if (!try_get(req.headers, "Accept-Encoding", &accept_enc)) { return resp; }
+    if (!try_header(&req.headers, "Accept-Encoding", &accept_enc)) { return resp; }
     if (!contains(accept_enc, "gzip")) { return resp; }
 
     // Check minimum size
@@ -1350,7 +1313,7 @@ export function basic_auth(HttpRequestView req,
                           -> HttpResponse {
     if (empty(_basic_auth_user)) { return _basic_auth_deny(); }
     string_view auth;
-    if (!try_get(req.headers, "Authorization", &auth)) { return _basic_auth_deny(); }
+    if (!try_header(&req.headers, "Authorization", &auth)) { return _basic_auth_deny(); }
     if (!starts_with(auth, "Basic ")) { return _basic_auth_deny(); }
     string encoded = substr(auth, 6, len(auth) - 6);
     EncodingResult<string> decoded = base64_decode(encoded);
@@ -1429,13 +1392,15 @@ function _wait_for_connections(int ms) -> bool {
 }
 
 // True when `option` appears as a comma-separated Connection token.
-// Comparison is case-insensitive (RFC 9110 connection-option).
+// Comparison is case-insensitive (RFC 9110 connection-option). The header is
+// read in place, token by token.
 function _has_connection_option(string_view hdr, char* option) -> bool {
-    string lc = to_lower(hdr);
-    string_view[] parts = split(lc, ',');
-    string_view want = option;
-    for parts : p {
-        if (trim(p) == want) { return true; }
+    size_t i = 0;
+    while (i <= len(hdr)) {
+        size_t j = i;
+        while (j < len(hdr) && hdr[j] != ',') { ++j; }
+        if (same_header(trim(subview(hdr, i, j - i)), option)) { return true; }
+        i = j + 1;
     }
     return false;
 }
@@ -1445,7 +1410,7 @@ function _has_connection_option(string_view hdr, char* option) -> bool {
 // =============================================================================
 
 // `tls`: the server's credential when it serves HTTPS, else null.
-actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shutdown, TlsServer* tls) {
+actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, TlsServer* tls) {
     _ConnectionLife life;
     Socket client = Socket::handle(clientSock);
     // A full table (MAX_CLIENT_SOCKETS open): refused, closed at once.
@@ -1478,9 +1443,9 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
     string resp_buf;
 
     while (true) {
-        if (*shutdown) { break; }
+        if (shutting_down()) { break; }
 
-        string raw = _read_request(&peer, cfg, shutdown, &pending);
+        string raw = _read_request(&peer, cfg, &pending);
         if (empty(raw)) { break; }
         // Busy until the response is written; closed by shutdown meanwhile, it stops.
         if (!mark_client_socket(slot, true)) { break; }
@@ -1510,7 +1475,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
             // Check body size limit via Content-Length header
             string_view cl_hdr;
             bool too_large = false;
-            if (cfg.max_body_size > 0 && try_get(parsed.ok.headers, string_view("Content-Length"), &cl_hdr)) {
+            if (cfg.max_body_size > 0 && try_header(&parsed.ok.headers, "Content-Length", &cl_hdr)) {
                 int cl_val = parse_content_length(cl_hdr);
                 if (cl_val >= 0 && cl_val > cfg.max_body_size) { too_large = true; }
             }
@@ -1584,7 +1549,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
             // so ab reported Keep-Alive requests: 0.
             if (resp.status != 101) {
                 string_view conn_hdr;
-                if (try_get(parsed.ok.headers, "Connection", &conn_hdr)) {
+                if (try_header(&parsed.ok.headers, "Connection", &conn_hdr)) {
                     if (_has_connection_option(conn_hdr, "keep-alive")) {
                         keep_alive = true;
                     }
@@ -1601,7 +1566,7 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
         }
 
         // Shutdown: finish this response, then close
-        if (*shutdown) {
+        if (shutting_down()) {
             keep_alive = false;
         }
 
@@ -1679,10 +1644,10 @@ actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shut
 // outlives every actor that borrows it, and a pointer is all we
 // need. Avoids the shallow-copy aliasing trap from passing a
 // handle type by value and then transferring ownership downstream.
-actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdown, TlsServer* tls) {
-    while (!*shutdown) {
+actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, TlsServer* tls) {
+    while (!shutting_down()) {
         Socket client = accept(Socket::handle(listenSock));
-        if (*shutdown) { break; }
+        if (shutting_down()) { break; }
         if (client.tag == Socket::handle) {
             // A connection actor runs the full request pipeline on its fiber
             // stack: parse -> the user's middleware chain (each layer holds a
@@ -1692,7 +1657,7 @@ actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdo
             // middleware overflows the 16 KB default fiber. Size the stack for
             // a realistic pipeline depth; the server knows its own workload.
             _connection_spawning();
-            spawn<128>(_connection, client.handle, routes, cfg, shutdown, tls);
+            spawn<128>(_connection, client.handle, routes, cfg, tls);
         }
     }
 }
@@ -1732,15 +1697,14 @@ export function serve(ServerConfig config, Route[] routes) -> void {
     int port = local_port(listen_sock);
     print(`Listening on {use_tls ? string("https") : string("http")}://127.0.0.1:{port}/`);
 
-    _shutdown_flag = false;
-    _shutdown_ptr =@ &_shutdown_flag;
+    atomic_store_at(&_shutdown_flag, 0);
 
     on_signal(Signal::INT, closure() -> void { request_shutdown(); });
     on_signal(Signal::TERM, closure() -> void { request_shutdown(); });
 
     TlsServer* tls_ptr = null;
     if (use_tls) { tls_ptr =@ &tls_server_; }
-    actor<_acceptor>* acc = spawn(_acceptor, listen_sock.handle, &routes, &config, _shutdown_ptr, tls_ptr);
+    actor<_acceptor>* acc = spawn(_acceptor, listen_sock.handle, &routes, &config, tls_ptr);
     if (config.bound_port !=@ null) { atomic_store_at(config.bound_port, port); }
 
     // Wait until shutdown signal, or PHORM_AUTO_SHUTDOWN_SEC elapses (for
@@ -1754,11 +1718,11 @@ export function serve(ServerConfig config, Route[] routes) -> void {
         }
     }
     int ticks = 0;
-    while (!_shutdown_flag) {
+    while (!shutting_down()) {
         sleep_ms(10);
         ++ticks;
         if (auto_shutdown_ticks > 0 && ticks >= auto_shutdown_ticks) {
-            _shutdown_flag = true;
+            request_shutdown();
         }
     }
 
@@ -1773,7 +1737,7 @@ export function serve(ServerConfig config, Route[] routes) -> void {
     ws_close_all(1001, "server shutting down", 2000);
 
     // Close the idle client sockets to cancel their pending io_read(). A connection
-    // handling a request finishes its response, sees *shutdown and closes itself.
+    // handling a request finishes its response, sees shutting_down() and closes itself.
     close_client_sockets(false);
 
     // Wait for the acceptor actor to finish draining in-flight connections

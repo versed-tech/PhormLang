@@ -7,6 +7,7 @@
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>   // OpRegistry::GLOBAL_ADDR / RODATA_ADDR / FUNC_ADDR
+#include <transphorm/phorm_flags.h>
 
 #include <transphorm/cfg/analyses/gen_kill.h>   // solveForwardGenKill
 #include <transphorm/cfg/analyses/reachability.h>
@@ -18,6 +19,21 @@
 #include <stdexcept>
 #include <string>
 
+
+Flag kCseCheapEndsAtCall{"cse-cheap-ends-at-call", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "CSE recomputes a cheap value of one register after a call instead of holding it across. Default ON"};
+
+bool isCheapAsAMove(const Instruction& in) {
+    switch (in.op) {
+        case Op::ADD_RR: case Op::SUB_RR: case Op::AND_RR: case Op::OR_RR: case Op::XOR_RR:
+        case Op::ADD_RI: case Op::SUB_RI: case Op::AND_RI: case Op::OR_RI: case Op::XOR_RI:
+        case Op::SHL_RI: case Op::SHR_RI: case Op::SAR_RI:
+        case Op::LEA_R: case Op::MOVX_RR:
+            return !in.isRdFP() && !in.isRsFP();
+        default:
+            return false;
+    }
+}
 
 std::vector<DependencyRunner> AvailableExprsAnalysis::dependencies() {
     return { CFG2_ANALYSIS_DEP(ReachabilityAnalysis) };
@@ -211,6 +227,8 @@ bool AvailableExprsAnalysis::exprKey(const Instruction& instr, const Function& f
 void AvailableExprsAnalysis::collectExpressions(CFG& cfg) {
     allExprs_.clear();
     exprToId_.clear();
+    callKilled_.clear();
+    isCallKilled_.clear();
 
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
@@ -228,6 +246,13 @@ void AvailableExprsAnalysis::collectExpressions(CFG& cfg) {
                 };
                 auto it = exprToId_.find(expr);
                 if (it == exprToId_.end()) {
+                    const bool frameSlotLea =
+                        instr.op == Op::LEA_R && std::get_if<OpndSlot>(&instr.operand) != nullptr;
+                    static const bool cheapEnds = kCseCheapEndsAtCall.asBool();
+                    const bool callEnds =
+                        frameSlotLea || (cheapEnds && right == NO_REG && isCheapAsAMove(instr));
+                    if (callEnds) callKilled_.push_back(static_cast<uint32_t>(allExprs_.size()));
+                    isCallKilled_.push_back(callEnds);
                     exprToId_[expr] = allExprs_.size();
                     allExprs_.push_back(expr);
                 }
@@ -259,6 +284,7 @@ bool AvailableExprsAnalysis::killsExpr(const Instruction& instr, size_t exprId) 
             if (hit(e.leftOperand) || hit(e.rightOperand)) return true;
         }
     }
+    if (isCallOp(instr.op) && isCallKilled_[exprId]) return true;   // see exprsKilledByCall
     const VReg def = InstrAccess::getDef(instr);
     if (def == NO_REG) return false;
     return e.leftOperand == def || e.rightOperand == def;
@@ -302,8 +328,10 @@ void AvailableExprsAnalysis::computeGenKill(CFGBlock& block, BitVector& gen, Bit
     const auto& instrs = block.irBlock->instructions;
     std::unordered_map<VReg, int> lastDef;          // register -> last index writing it
     std::unordered_map<uint32_t, int> lastGen;      // expression -> last index computing it
+    int lastCall = -1;                              // the last call, which kills exprsKilledByCall
     for (int k = 0; k < static_cast<int>(instrs.size()); ++k) {
         const Instruction& instr = instrs[static_cast<size_t>(k)];
+        if (isCallOp(instr.op)) lastCall = k;
         const VReg def = InstrAccess::getDef(instr);
         if (def != NO_REG) lastDef[def] = k;
         if (instr.op == Op::ASM_BLOCK && fn_) {
@@ -335,6 +363,17 @@ void AvailableExprsAnalysis::computeGenKill(CFGBlock& block, BitVector& gen, Bit
             kill.set(i);
             auto [at, fresh] = lastKill.try_emplace(i, k);
             if (!fresh && k > at->second) at->second = k;
+        }
+    }
+    if (lastCall >= 0) {
+        const Instruction& call = instrs[static_cast<size_t>(lastCall)];
+        for (uint32_t i : callKilled_) {
+            if (!killsExpr(call, i))
+                throw std::logic_error("AvailableExprs: killsExpr spares call-killed expression " +
+                                       std::to_string(i));
+            kill.set(i);
+            auto [at, fresh] = lastKill.try_emplace(i, lastCall);
+            if (!fresh && lastCall > at->second) at->second = lastCall;
         }
     }
     for (const auto& [i, k] : lastGen) {

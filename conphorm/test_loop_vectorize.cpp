@@ -25,6 +25,8 @@
 #include <transphorm/cfg/verify.h>   // phorm_verify::begin / results
 
 #include <conphorm/catch.hpp>
+#include <conphorm/fp_sum_sources.h>
+#include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
 #include <algorithm>
@@ -39,21 +41,22 @@
 #include <utility>
 #include <vector>
 
-// The single report for function `prefix`'s innermost loop; fails the test unless
-// there is exactly one.
-static LoopVecReport reportFor(const std::vector<LoopVecReport>& reports, const char* prefix) {
-    std::vector<const LoopVecReport*> found;
-    for (const LoopVecReport& r : reports)
-        if (r.function.rfind(prefix, 0) == 0) found.push_back(&r);
-    INFO("function " << prefix);
-    REQUIRE(found.size() == 1);
-    return *found[0];
-}
-
 static bool anyContains(const std::vector<std::string>& lines, const char* needle) {
     for (const std::string& s : lines)
         if (s.find(needle) != std::string::npos) return true;
     return false;
+}
+
+// The single report for function `prefix`'s innermost loop; fails the test unless
+// there is exactly one. With loop-vectorize-epilogue on, a zmm loop's scalar loop is planned
+// again and reports again: that second report is not the loop's own.
+static LoopVecReport reportFor(const std::vector<LoopVecReport>& reports, const char* prefix) {
+    std::vector<const LoopVecReport*> found;
+    for (const LoopVecReport& r : reports)
+        if (r.function.rfind(prefix, 0) == 0 && !anyContains(r.notes, "the epilogue of a zmm loop")) found.push_back(&r);
+    INFO("function " << prefix);
+    REQUIRE(found.size() == 1);
+    return *found[0];
 }
 
 static std::string describe(const LoopVecReport& r) {
@@ -90,16 +93,8 @@ static void checkOuterNestWidths(const std::vector<LoopVecReport>& reports, cons
 // The label of the first loop block (a `.body` or `.header` label) in one function's listing
 // that executes a VZEROUPPER, or empty when none does.
 std::string vzeroupperLoopLabel(const std::string& body) {
-    std::string label;
-    size_t at = 0;
-    while (at < body.size()) {
-        const size_t eol = body.find('\n', at);
-        const std::string line = body.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
-        at = eol == std::string::npos ? body.size() : eol + 1;
-        if (!line.empty() && line[0] != ' ' && line.back() == ':') label = line;
-        const bool inLoop = label.find(".body") != std::string::npos || label.find(".header") != std::string::npos;
-        if (inLoop && line.find("vzeroupper") != std::string::npos) return label;
-    }
+    for (const ListingBlock& b : listingBlocks(body))
+        if (isLoopLabel(b.label) && b.text.find("vzeroupper") != std::string::npos) return b.label;
     return "";
 }
 
@@ -1261,19 +1256,30 @@ static const char* kVecReduceSrc = R"(
 )";
 
 // The FP sums widen, in order without fp-reassociate and per lane with it, and every total is
-// kept; a prefix sum read in the loop declines either way. One check for both settings, each
-// in its own process (the default legs, and fp-reassociate-on).
-static void checkVecReduce() {
+// kept; a prefix sum read in the loop declines either way. In order, a sum of values as loaded
+// (`down`, `twice`) stays the scalar loop: its lanes would compute nothing and the add chain
+// bounds it. One check for both settings, each in its own process (the default legs, and
+// fp-reassociate-on).
+static void checkVecReduce(bool reassociate) {
     std::optional<int64_t> r;
     const std::vector<LoopVecReport> reports = tracedVecRun(kVecReduceSrc, r);
     CHECK(*r == 0);
     if (g_testOptLevel != OptLevel::O2) return;   // the SSA loop pipeline is -O2
     for (const char* fn : {"dot@", "dotf@", "down@", "twice@"}) {
-        bool widened = false;
-        for (const LoopVecReport& rep : reports)
-            if (rep.function.rfind(fn, 0) == 0 && rep.verdict != LoopVecVerdict::Decline) widened = true;
+        const bool loadsOnly = std::string(fn) == "down@" || std::string(fn) == "twice@";
+        bool widened = false, loadSumDeclined = false;
+        for (const LoopVecReport& rep : reports) {
+            if (rep.function.rfind(fn, 0) != 0) continue;
+            if (rep.verdict != LoopVecVerdict::Decline) widened = true;
+            else if (anyContains(rep.declines, "in-order FP sums of values as loaded")) loadSumDeclined = true;
+        }
         INFO("function " << fn);
-        CHECK(widened);
+        if (loadsOnly && !reassociate) {
+            CHECK(!widened);
+            CHECK(loadSumDeclined);
+        } else {
+            CHECK(widened);
+        }
     }
     bool prefixDeclined = false;
     for (const LoopVecReport& rep : reports) {
@@ -1286,13 +1292,13 @@ static void checkVecReduce() {
 }
 
 TEST_CASE("LoopVec D4: an FP sum widens in order and keeps every total", "[vec][loopvec]") {
-    checkVecReduce();
+    checkVecReduce(false);
 }
 
 TEST_CASE("LoopVec D4: fp-reassociate widens an FP sum and keeps every total (needs PHORM_FP_REASSOCIATE=1)",
           "[.fp-reassociate-on]") {
     requireLegFlag("fp-reassociate", 1, "fp-reassociate-on");
-    checkVecReduce();
+    checkVecReduce(true);
 }
 
 
@@ -1723,17 +1729,19 @@ function main() -> int {
 )";
 
 TEST_CASE("LoopVec: a constant trip under one vector iteration stays scalar", "[vec][loopvec]") {
-    checkLoopVecVerdicts(kVecShortTripSrc, {"many@"},
-                         {{"block@", "under one vector iteration"}, {"three@", "under one vector iteration"}});
-    // `inlined` has two loops: its trip-one inner loop is refused, and once full unrolling
-    // flattens it the outer loop is innermost and widens, as it should.
+    // `inlined` has two loops: its trip-one inner loop is straight-line code before the
+    // vectorizer looks, so the outer loop is innermost and widens, as it should.
+    checkLoopVecVerdicts(kVecShortTripSrc, {"many@", "inlined@"}, {{"three@", "under one vector iteration"}});
     if (g_testOptLevel != OptLevel::O2) return;
+    // A loop that runs once has lost its back edge by then: `block` has no loop to report on,
+    // and `inlined` none that is refused.
     std::optional<int64_t> r;
-    bool named = false;
-    for (const LoopVecReport& rep : tracedVecRun(kVecShortTripSrc, r))
-        if (rep.function.rfind("inlined@", 0) == 0 && anyContains(rep.declines, "under one vector iteration"))
-            named = true;
-    CHECK(named);
+    for (const LoopVecReport& rep : tracedVecRun(kVecShortTripSrc, r)) {
+        INFO(describe(rep));
+        CHECK(rep.function.rfind("block@", 0) != 0);
+        CHECK_FALSE((rep.function.rfind("inlined@", 0) == 0 &&
+                     anyContains(rep.declines, "under one vector iteration")));
+    }
 }
 
 // A loop with a constant trip: its entry guard compares two constants, and the fill idiom,
@@ -1791,6 +1799,103 @@ TEST_CASE("LoopVec: a constant-trip loop keeps no guard, trip test or scalar rem
         CHECK(countOf(body, "  movzx ") == 0);      // no scalar byte loop
         CHECK(countOf(body, "  push ") == countOf(body, "  push rbp"));   // a frame's, no other
     }
+}
+
+// The copy idiom: a loop whose only effect is copying elements becomes a memcpy call past
+// its threshold, versioned on the count and on the ranges being disjoint. A struct element's
+// threshold is the copy tiers' boundary (copyTierMemcpyMin, 257 bytes); a scalar element's,
+// whose loop the vectorizer widens, is copy-idiom-scalar-min-bytes (768): mid_i32 (400 bytes)
+// stays a loop where mid_v3 (480 bytes) calls memcpy. The loop stays for short and
+// overlapping runs: main's overlapping copy smears a[0] forward, as the loop does and a block
+// copy would not. A compile-time trip past the threshold needs no size test.
+static const char* const kCopyIdiomSrc = R"(
+    struct V3 { double x; double y; double z; }
+    #noinline function copy_i32(int* d, const int* s, int n) -> void {
+        int i = 0;
+        while (i < n) { d[i] = s[i]; ++i; }
+    }
+    #noinline function copy_v3(V3* d, const V3* s, i64 n) -> void { for 0..n : i { d[i] = s[i]; } }
+    #noinline function copy_big(int* d, const int* s) -> void { for (int i = 0; i < 1000; ++i) { d[i] = s[i]; } }
+    #noinline function copy_small(int* d, const int* s) -> void { for (int i = 0; i < 5; ++i) { d[i] = s[i]; } }
+    #noinline function mid_i32(int* d, const int* s) -> void { for (int i = 0; i < 100; ++i) { d[i] = s[i]; } }
+    #noinline function mid_v3(V3* d, const V3* s) -> void { for (int i = 0; i < 20; ++i) { d[i] = s[i]; } }
+    function main() -> int {
+        int* a = alloc(2000 * 4);
+        int* b = alloc(2000 * 4);
+        V3* u = alloc(100 * sizeof<V3>());
+        V3* w = alloc(100 * sizeof<V3>());
+        int bad = 0;
+        for (int i = 0; i < 2000; ++i) { a[i] = -1; b[i] = i * 3 + 1; }
+        copy_i32(a, b, 1500);
+        for (int i = 0; i < 2000; ++i) { if (a[i] != (i < 1500 ? i * 3 + 1 : -1)) { bad |= 1; } }
+        copy_i32(a +@ 1, a, 1000);
+        for (int i = 0; i <= 1000; ++i) { if (a[i] != 1) { bad |= 2; } }
+        for (int i = 0; i < 100; ++i) { w[i] = V3{double(i), 2.0, 3.0}; u[i] = V3{0.0, 0.0, 0.0}; }
+        copy_v3(u, w, 100);
+        for (int i = 0; i < 100; ++i) { if (u[i].x != double(i) || u[i].z != 3.0) { bad |= 4; } }
+        for (int i = 0; i < 2000; ++i) { a[i] = -1; }
+        copy_big(a, b);
+        copy_small(a +@ 1500, b);
+        for (int i = 0; i < 1505; ++i) {
+            const int want = i < 1000 ? i * 3 + 1 : (i < 1500 ? -1 : (i - 1500) * 3 + 1);
+            if (a[i] != want) { bad |= 8; }
+        }
+        mid_i32(a +@ 1600, b +@ 7);
+        for (int i = 0; i < 100; ++i) { if (a[1600 + i] != (i + 7) * 3 + 1) { bad |= 16; } }
+        for (int i = 0; i < 100; ++i) { u[i] = V3{0.0, 0.0, 0.0}; }
+        mid_v3(u +@ 50, w);
+        for (int i = 0; i < 20; ++i) { if (u[50 + i].x != double(i) || u[50 + i].y != 2.0) { bad |= 32; } }
+        if (u[49].x != 0.0 || u[70].x != 0.0) { bad |= 32; }
+        free(a);
+        free(b);
+        free(u);
+        free(w);
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopIdiom: a copy loop calls memcpy past its threshold and keeps the loop below it",
+          "[loopidiom][exec]") {
+    if (g_testOptLevel != OptLevel::O2) {
+        requireRunsCleanNoLeak(kCopyIdiomSrc, 0);
+        return;
+    }
+    // The size test compares the element count against the threshold in elements, rounded up.
+    const size_t scalarMin = static_cast<size_t>(kCopyIdiomScalarMinBytes.asInt());
+    auto countTest = [](size_t minBytes, size_t elem) {
+        return std::string(", ") + std::to_string((minBytes + elem - 1) / elem) + "\n";
+    };
+    const std::string dump = asmOfZeroExit(kCopyIdiomSrc);
+    for (const auto& [fn, test] : { std::pair<const char*, std::string>{ "copy_i32@", countTest(scalarMin, 4) },
+                                    { "copy_v3@", countTest(copyTierMemcpyMin(), 24) } }) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(body);
+        REQUIRE(!body.empty());
+        CHECK(countOf(body, "name=memcpy") == 1);
+        CHECK(countOf(body, test.c_str()) == 1);           // the size test
+        CHECK(countOf(body, "\ncopy.disjoint.") == 2);     // both overlap tests' blocks
+    }
+    const std::string big = functionAsm(dump, "copy_big@");
+    INFO(big);
+    CHECK(countOf(big, "name=memcpy") == 1);
+    CHECK(countOf(big, countTest(scalarMin, 4).c_str()) == 0);   // past it at compile time
+    for (const auto& [fn, calls] : { std::pair<const char*, size_t>{ "copy_small@", 0 }, { "mid_i32@", 0 },
+                                     { "mid_v3@", 1 } }) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(body);
+        REQUIRE(!body.empty());
+        CHECK(countOf(body, "name=memcpy") == calls);
+    }
+}
+
+// The copy idiom's threshold is the copy tiers' own boundary: the fewest bytes the ladder
+// sends to memcpy, and one byte fewer is an inline tier.
+TEST_CASE("LoopIdiom: copyTierMemcpyMin is the copy tiers' memcpy boundary", "[loopidiom]") {
+    const size_t min = copyTierMemcpyMin();
+    REQUIRE(min > 1);
+    CHECK(classifyCopyTier(min) == CopyTier::Memcpy);
+    CHECK(classifyCopyTier(min - 1) != CopyTier::Memcpy);
+    CHECK(classifyCopyTier(min * 4) == CopyTier::Memcpy);
 }
 
 // An `int` counter over a map the vectorizer splits in two parts and the unroller copies:
@@ -2312,6 +2417,71 @@ TEST_CASE("LoopVec bytes: byte arithmetic, selects and re-extensions on byte lan
     checkLoopVecVerdicts(kVecByteArithSrc, {"case_shift@", "mix_u8@", "neg_u8@", "band@"},
                          {{"mul_u8@", "byte lane data read by an op with no byte lane form"},
                           {"shl_u8@", "byte lane data read by an op with no byte lane form"}});
+}
+
+// The same shape's instructions at 256 bits: `c ? delta : 0` is an AND, `c ? 0 : delta` an ANDN and
+// neither a blend (loop-vectorize-zero-select); the sign flip `v - lo < C` needs goes into lo, or
+// into the constant, ahead of the loop (loop-vectorize-flip-fold), so the one VPXOR left of a
+// function is lo's. Bytes and dwords, a kept sum (`both`: read by the compare and stored), and k - v.
+TEST_CASE("LoopVec: a select against zero is an AND, an unsigned range test flips outside the loop",
+          "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        #noinline function low8(u8* p, i64 n, u8 lo, u8 delta) -> void {
+            for 0..n : i { const u8 c = p[i]; p[i] = u8(c + (u8(c - lo) < 26 ? delta : 0)); }
+        }
+        #noinline function out8(u8* p, i64 n, u8 lo, u8 delta) -> void {
+            for 0..n : i { const u8 c = p[i]; p[i] = u8(c + (u8(c - lo) < 26 ? 0 : delta)); }
+        }
+        #noinline function low32(u32* p, i64 n, u32 lo, u32 delta) -> void {
+            for 0..n : i { const u32 c = p[i]; p[i] = c + (c - lo < 26 ? delta : 0); }
+        }
+        #noinline function both32(u32* p, i64 n, u32 lo, u32 delta) -> void {
+            for 0..n : i { const u32 d = p[i] - lo; p[i] = d ^ (d < 26 ? delta : 0); }
+        }
+        #noinline function from32(u32* p, i64 n, u32 hi, u32 delta) -> void {
+            for 0..n : i { const u32 c = p[i]; p[i] = c + (hi - c < 26 ? delta : 0); }
+        }
+        #noinline function shift8(u8 c, u8 lo, u8 yes, u8 no) -> u8 { return u8(c + (u8(c - lo) < 26 ? yes : no)); }
+        function main() -> int {
+            u8<300> b; u8<300> was; u32<300> w; u32<300> old;
+            int bad = 0;
+            u8<4> los = [65, 0, 200, 250];
+            u32<4> starts = [65, 0, 0x7FFFFFF8, 0xFFFFFFF0];
+            for 0..4 : t {
+                for 0..i64(300) : n {
+                    const u8 lo = los[t];
+                    const u32 s = starts[t];
+                    for 0..i64(300) : i { was[i] = u8(i * 7 + n); b[i] = was[i]; }
+                    low8(b.begin(), n, lo, 32);
+                    for 0..i64(300) : i { if (b[i] != (i < n ? shift8(was[i], lo, 32, 0) : was[i])) { ++bad; } b[i] = was[i]; }
+                    out8(b.begin(), n, lo, 32);
+                    for 0..i64(300) : i { if (b[i] != (i < n ? shift8(was[i], lo, 0, 32) : was[i])) { ++bad; } }
+                    for 0..i64(300) : i { old[i] = s + u32(i) - 100; w[i] = old[i]; }
+                    low32(w.begin(), n, s, 1000);
+                    for 0..i64(300) : i { if (w[i] != old[i] + (i < n && i >= 100 && i < 126 ? 1000 : 0)) { ++bad; } w[i] = old[i]; }
+                    both32(w.begin(), n, s, 1000);
+                    for 0..i64(300) : i {
+                        const u32 d = u32(i) - 100;
+                        if (w[i] != (i < n ? d ^ (i >= 100 && i < 126 ? 1000 : 0) : old[i])) { ++bad; }
+                        w[i] = old[i];
+                    }
+                    from32(w.begin(), n, s, 1000);
+                    for 0..i64(300) : i { if (w[i] != old[i] + (i < n && i > 74 && i <= 100 ? 1000 : 0)) { ++bad; } }
+                }
+            }
+            return bad == 0 ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || targetLanes(4) != 8) return;   // 256-bit vectors, -O2
+    for (const char* fn : {"low8@", "out8@", "low32@", "both32@", "from32@"}) {
+        const std::string f = functionAsm(all, fn);
+        INFO(f);
+        CHECK(countOf(f, "vpcmpgt") >= 1);
+        CHECK(countOf(f, "vpblendvb") + countOf(f, "vblendvps") == 0);
+        // both32's own `d ^ ...` is one more a copy of the body.
+        if (std::string(fn) != "both32@") CHECK(countOf(f, "vpxor") <= 1);
+    }
 }
 
 // Sentinel loops: no count, the exit is the data's (strlen). The windows run from `init`
@@ -3193,6 +3363,81 @@ TEST_CASE("LoopVec: FP min / max reductions agree with the scalar loop bit for b
                           {"maxsum@", "an FP min / max beside another reduction"}});
 }
 
+// A max or min that takes only a strictly better value and starts at a constant zero never
+// reruns the scalar loop on a zero result: the result is the start, of the start's sign. So it
+// widens in a loop that stores and beside another reduction too. `>=` takes an equal zero, of
+// either sign: it still reruns, and still declines beside a store. Bit for bit against a
+// copy whose compare is a call, every length 0..40: all zeros, zeros of both signs, all below zero, one value above, a NaN.
+static const char* kVecFpMaxZeroSrc = R"(
+    import std;
+    #noinline function over(double x, double m) -> bool { return x > m; }
+    #noinline function any32(const float* a, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i { if (a[i] > m) { m = a[i]; } }
+        return m;
+    }
+    #noinline function low64(const double* a, i64 n) -> double {
+        double m = -0.0;
+        for 0..n : i { m = a[i] < m ? a[i] : m; }
+        return m;
+    }
+    #noinline function maxstore(const float* a, float* out, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i { const float v = a[i] * 2.0f; out[i] = v; if (v > m) { m = v; } }
+        return m;
+    }
+    #noinline function any16(const float* a) -> bool {
+        float m = 0.0f;
+        for 0..i64(16) : i { if (a[i] > m) { m = a[i]; } }
+        return m > 0.0f;
+    }
+    #noinline function maxge(const float* a, float* out, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i { const float v = a[i]; out[i] = v; if (v >= m) { m = v; } }
+        return m;
+    }
+    function bits(float x) -> u32 { return bit_cast<u32>(x); }
+    function main() -> int {
+        float<48> a; double<48> d; float<48> out;
+        const double nan = 0.0 / 0.0;
+        int bad = 0;
+        for 0..6 : pat {
+            for 0..41 : len {
+                const i64 n = i64(len);
+                for 0..48 : i {
+                    double v = 0.0;
+                    if (pat == 1) { v = i % 2 == 0 ? -0.0 : 0.0; }
+                    if (pat == 2) { v = -1.0 - double(i); }
+                    if (pat == 3) { v = i == 7 ? 3.0 : -0.0; }
+                    if (pat == 4) { v = i % 3 == 0 ? nan : -0.0; }
+                    if (pat == 5) { v = double((i * 37) % 23) - 11.0; }
+                    a[i] = float(v); d[i] = v; out[i] = 99.0f;
+                }
+                float m = 0.0f; float m2 = 0.0f; double lo = -0.0; bool some = false;
+                for 0..n : i {
+                    if (over(a[i], m)) { m = a[i]; }
+                    if (over(a[i] * 2.0f, m2)) { m2 = a[i] * 2.0f; }
+                    if (over(lo, d[i])) { lo = d[i]; }
+                }
+                for 0..16 : i { if (over(a[i], 0.0)) { some = true; } }
+                if (bits(any32(&a[0], n)) != bits(m)) { bad += 1; }
+                if (bit_cast<u64>(low64(&d[0], n)) != bit_cast<u64>(lo)) { bad += 1; }
+                if (bits(maxstore(&a[0], &out[0], n)) != bits(m2)) { bad += 1; }
+                for 0..n : i { if (bits(out[i]) != bits(a[i] * 2.0f)) { bad += 1; } }
+                if (out[n] != 99.0f) { bad += 1; }
+                if (any16(&a[0]) != some) { bad += 1; }
+                if (maxge(&a[0], &out[0], n) != m) { bad += 1; }
+            }
+        }
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a strict FP max from zero has no scalar rerun", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecFpMaxZeroSrc, {"any32@", "low64@", "maxstore@", "any16@"},
+                         {{"maxge@", "an FP min / max in a loop that stores"}});
+}
+
 // A reduction's lanes fold to one at the loop's end: at 512 bits the zmm's upper 256 onto its
 // lower first (vextracti64x4 / vextractf64x4, then the ymm fold), at 256 the ymm fold alone. An
 // integer sum, an FP max, an i64 max and an i64 element-wise min, each right at every length
@@ -3435,6 +3680,10 @@ TEST_CASE("LoopVec: a full-vector tail runs the whole vectors the vector loop le
         INFO(f);
         CHECK(f.find("vec.tail.check") != std::string::npos);
         CHECK(f.find("vec.tail.b") != std::string::npos);
+        // ... and half a vector of what is left after them (loop-vectorize-half-tail).
+        const Flag* half = FlagRegistry::instance().find("loop-vectorize-half-tail");
+        REQUIRE(half);
+        CHECK((f.find("vec.half.b") != std::string::npos) == half->asBool());
     }
 }
 
@@ -3650,7 +3899,7 @@ static const char* kVecBoxMullerSrc = R"(
     #noinline function log_one(double v) -> double { return log(v); }
     function main() -> int {
         u64<512> a;
-        u64 s = u64(0x9E3779B97F4A7C15);
+        u64 s = 0x9E3779B97F4A7C15;
         for 0..512 : k { s = s * u64(6364136223846793005) + u64(1442695040888963407); a[k] = s; }
         double<512> y;
         double<512> z;
@@ -3756,7 +4005,7 @@ static const char* kVecLaneDrawSrc = R"(
         u64<200> b;
         u32<200> c;
         u32<200> d;
-        u64 s = u64(0x9E3779B97F4A7C15);
+        u64 s = 0x9E3779B97F4A7C15;
         for 0..200 : k { s = s * u64(6364136223846793005) + u64(1442695040888963407); a[k] = s; c[k] = u32(s >> u64(17)); }
         for 0..131 : n {
             rot64(&a[0], &b[0], i64(n));
@@ -3883,7 +4132,7 @@ static const char* kVecI64ConvertSrc = R"(
         i64* s = alloc(size_t(N) * 8);
         double* y = alloc(size_t(N) * 8);
         float* f = alloc(size_t(N) * 4);
-        u64 g = u64(0x9E3779B97F4A7C15);
+        u64 g = 0x9E3779B97F4A7C15;
         for 0..N : k {
             g = g * u64(6364136223846793005) + u64(1442695040888963407);
             a[k] = g;
@@ -3984,7 +4233,7 @@ static const char* kVecDwordToF32Src = R"(
         u32<1031> u;   // nf reads one past a chunk's end (its odd tail's partner)
         i32<1030> s;
         float<1030> y;
-        u64 g = u64(0x9E3779B97F4A7C15);
+        u64 g = 0x9E3779B97F4A7C15;
         for 0..N : k {
             g = g * u64(6364136223846793005) + u64(1442695040888963407);
             u[k] = u32(g >> u64(32));
@@ -4046,8 +4295,9 @@ TEST_CASE("LoopVec: f64 pairs at 512 bits split and merge by two-table permutes"
         INFO(fn << "\n" << loop);
         REQUIRE(!loop.empty());
         CHECK(countOf(loop, "  vpermt2pd zmm") + countOf(loop, "  vpermi2pd zmm") >= 4);   // two splits, two merges
-        CHECK(countOf(loop, "  vunpck") == 0);
-        CHECK(countOf(loop, "  vpermpd ") == 0);
+        // Of the zmm loop: the remainder's pairs are SLP's, an xmm each, unpacked and shuffled.
+        CHECK(countOf(loop, "  vunpcklpd zmm") + countOf(loop, "  vunpckhpd zmm") == 0);
+        CHECK(countOf(loop, "  vpermpd zmm") == 0);
     }
 }
 
@@ -5204,6 +5454,129 @@ TEST_CASE("LoopVec: the IV as lane data widens at 512 bits", "[vec][loopvec][zmm
     }
 }
 
+// `double(v)` and `float(v)` of a value the loop moves, through its low dwords: exact where v fits
+// an i32, which a check before the loop decides for a 64-bit or u32 v (the scalar loop takes the
+// rest). Each loop against a one-element oracle, over trips 0..70, at starts whose values stay
+// inside the i32 range, cross each end of it (2^31, -2^31, 2^32) and lie past it, where the low
+// dwords would answer another number; float(v) past 2^24, where the conversion rounds; an f64
+// loop's half-width floats (mixed) and an f32 loop's double pairs (paired).
+static const char* kVecIvConvertSrc = R"(
+    import memory;
+    #noinline function d_i64(double* y, i64 n) -> void { for 0..n : i { y[i] = double(i) * 0.5; } }
+    #noinline function d_size(double* y, size_t n) -> void { for 0..n : i { y[i] = double(i) * 0.5; } }
+    #noinline function d_from(double* y, i64 a, i64 n) -> void { for 0..n : i { y[i] = double(a + 3 * i); } }
+    #noinline function d_down(double* y, i64 a, i64 n) -> void { for 0..n : i { y[i] = double(a - i); } }
+    #noinline function d_u32(double* y, u32 a, u32 n) -> void { for 0..n : i { y[i] = double(a + i); } }
+    #noinline function f_i32(float* y, int a, int n) -> void { for 0..n : i { y[i] = float(a + i); } }
+    #noinline function f_from(float* y, i64 a, i64 n) -> void { for 0..n : i { y[i] = float(a + 3 * i); } }
+    #noinline function f_u32(float* y, u32 a, u32 n) -> void { for 0..n : i { y[i] = float(a + i); } }
+    #noinline function back(double* y, i64 a, i64 n) -> void {
+        i64 k = n - 1;
+        while (k >= 0) { y[k] = double(a + k); --k; }
+    }
+    #noinline function mixed(const float* x, float* y, i64 a, i64 n) -> void {
+        for 0..n : i { y[i] = float(double(x[i]) * double(a + i)) + float(a + i); }
+    }
+    #noinline function paired(const float* x, i64 a, i64 n) -> float {
+        float m = 0.0f;
+        for 0..n : i {
+            const float v = float(double(x[i]) * double(a + i));
+            m = v > m ? v : m;
+        }
+        return m;
+    }
+    #noinline function od(i64 v) -> double { return double(v); }
+    #noinline function of(i64 v) -> float { return float(v); }
+    function main() -> int {
+        const i64 N = 70;
+        double* y = alloc(8 * 80); float* f = alloc(4 * 80); float* x = alloc(4 * 80);
+        for 0..80 : k { x[k] = float((int(k) * 37) % 11) * 0.25f - 1.0f; }
+        i64<11> starts;
+        starts[0] = 0; starts[1] = -40; starts[2] = 2147483600; starts[3] = -2147483700;
+        starts[4] = 2147483648; starts[5] = 4294967290; starts[6] = -4294967300; starts[7] = 5000000000;
+        starts[8] = 9223372036854775000; starts[9] = 16777200; starts[10] = -2147483600;
+        int bad = 0;
+        for 0..11 : s {
+            const i64 a = starts[s];
+            for (i64 n = 0; n <= N; ++n) {
+                d_i64(y, n);
+                for 0..n : k { if (y[k] != od(k) * 0.5) { bad |= 1; } }
+                d_size(y, size_t(n));
+                for 0..n : k { if (y[k] != od(k) * 0.5) { bad |= 1; } }
+                d_from(y, a, n);
+                for 0..n : k { if (y[k] != od(a + 3 * k)) { bad |= 2; } }
+                d_down(y, a, n);
+                for 0..n : k { if (y[k] != od(a - k)) { bad |= 4; } }
+                d_u32(y, u32(a), u32(n));
+                for 0..n : k { if (y[k] != od(i64(u32(a + k)))) { bad |= 8; } }
+                f_i32(f, int(a), int(n));
+                for 0..n : k { if (f[k] != of(i64(int(a + k)))) { bad |= 16; } }
+                f_from(f, a, n);
+                for 0..n : k { if (f[k] != of(a + 3 * k)) { bad |= 32; } }
+                f_u32(f, u32(a), u32(n));
+                for 0..n : k { if (f[k] != of(i64(u32(a + k)))) { bad |= 64; } }
+                back(y, a, n);
+                for 0..n : k { if (y[k] != od(a + k)) { bad |= 128; } }
+                mixed(x, f, a, n);
+                float m = 0.0f;
+                for 0..n : k {
+                    const float p = float(double(x[k]) * od(a + k));
+                    if (f[k] != p + of(a + k)) { bad |= 256; }
+                    m = p > m ? p : m;
+                }
+                if (paired(x, a, n) != m) { bad |= 512; }
+            }
+        }
+        free(y); free(f); free(x);
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a moved value converts to double and float through its low dwords", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecIvConvertSrc,
+                         {"d_i64@", "d_size@", "d_from@", "d_down@", "d_u32@", "f_i32@", "f_from@", "f_u32@", "back@",
+                          "mixed@"},
+                         {});
+}
+
+TEST_CASE("LoopVec: a moved value converts to double and float at 512 bits", "[vec][loopvec][zmm]") {
+    if (!runsAtVectorBits(512) || g_testOptLevel != OptLevel::O2) return;
+    const std::string dump = asmOfZeroExit(kVecIvConvertSrc);
+    for (const char* fn : { "d_i64@", "d_from@", "f_i32@", "f_from@" }) {
+        const std::string loop = innermostLoopLines(functionAsm(dump, fn));
+        INFO(fn << "\n" << loop);
+        REQUIRE(!loop.empty());
+        CHECK(countOf(loop, "zmm") > 0);
+    }
+}
+
+// Two loops in a row that count from the same constants: the second's lanes start at 1000 and
+// -50, which the first loop's body holds in registers its vector loop goes around. Each start is
+// made anew before its own loop. Derived values two to a loop, stepping up and down.
+TEST_CASE("LoopVec: derived index lanes start from values their own loop's entry makes", "[vec][loopvec]") {
+    checkLoopVecVerdicts(R"(
+        import memory;
+        #noinline function two(int* a, int* b, int* c, int n) -> void {
+            for 0..n : i { a[i] = 7 * i - 50; b[i] = 1000 - 3 * i; }
+            for 0..n : i { c[i] = (1000 - 3 * i) ^ (7 * i - 50); }
+        }
+        #noinline function at(int k, int step, int from) -> int { return k * step + from; }
+        function main() -> int {
+            int* a = alloc(4 * 80); int* b = alloc(4 * 80); int* c = alloc(4 * 80);
+            int bad = 0;
+            for (int n = 0; n < 70; ++n) {
+                two(a, b, c, n);
+                for (int k = 0; k < n; ++k) {
+                    if (a[k] != at(k, 7, -50) || b[k] != at(k, -3, 1000)) { bad += 1; }
+                    if (c[k] != (at(k, -3, 1000) ^ at(k, 7, -50))) { bad += 1; }
+                }
+            }
+            free(a); free(b); free(c);
+            return bad;
+        }
+    )", {"two@"}, {});
+}
+
 // Descending loops (IV step -1 under `>` / `>=`): a vector iteration is the window k ..
 // k-VF+1, addressed from its low end, the phi its top. A sum that reads k too (countdown_iv:
 // the IV as lane data, its offsets negated), a map under `>=`, an unsigned count down to 0,
@@ -5272,108 +5645,71 @@ TEST_CASE("LoopVec: descending loops widen at 512 bits", "[vec][loopvec][zmm]") 
     }
 }
 
-// FP sums without fp-reassociate widen IN ORDER (gcc's fold-left): the lanes compute each
-// iteration's addends, and the vector loop applies them to one scalar lane by lane. Inputs
-// of mixed magnitude make the order observable, so each total must equal, bit for bit, the
-// scalar loop's -- the reference calls a function per step and stays scalar. A sum, a chain
-// of steps (`s + a - b`), the sum on the right, a descending loop (lane 0 its window's last
-// iteration), f32, a sum written back every iteration, and nested_fp's loop: no stream, its
-// lanes `double(k)`, made innermost by full unrolling (the late vectorizer).
-static const char* kVecOrderedSrc = R"(
+// The program (kVecOrderedSrc) is in fp_sum_sources.h.
+TEST_CASE("LoopVec: FP sums widen in order and keep every bit", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecOrderedSrc, {"osum@", "ochain@", "orev@", "odown@", "ofsum@", "owb@", "onest@"},
+                         {{"oload@", "in-order FP sums of values as loaded"}});
+}
+
+// Kept in order, a sum's add chain bounds the loop at either width, so lanes that only carry
+// loaded values to the extracts are overhead: a struct array summed per field (a group of three
+// put in element order first) ran 1.3x to 1.8x the scalar loop's time widened. `fields` and
+// `plain` stay scalar; `weighted` computes its terms in the lanes and widens. Every total is
+// checked against a reference that adds through a call.
+static const char* const kVecOrderedLoadSumSrc = R"(
     import std;
-    #noinline function osum(double* a, int n) -> double {
-        double s = 0.25;
+    struct P3 { double x; double y; double z; }
+    #noinline function fields(P3* p, int n, P3* o) -> void {
+        double sx = 0.0; double sy = 0.0; double sz = 0.0;
+        for 0..n : i { sx = sx + p[i].x; sy = sy + p[i].y; sz = sz + p[i].z; }
+        o.x = sx; o.y = sy; o.z = sz;
+    }
+    #noinline function plain(double* a, int n) -> double {
+        double s = 0.0;
         for 0..n : i { s = s + a[i]; }
         return s;
     }
-    #noinline function ochain(double* a, double* b, int n) -> double {
+    #noinline function weighted(P3* p, double w, int n) -> double {
         double s = 0.0;
-        for 0..n : i { s = s + a[i] - b[i]; }
+        for 0..n : i { s = s + (p[i].x * w + p[i].y * p[i].z); }
         return s;
-    }
-    #noinline function orev(double* a, int n) -> double {
-        double s = 1.0;
-        for 0..n : i { s = a[i] + s; }
-        return s;
-    }
-    #noinline function odown(double* a, int n) -> double {
-        double s = 0.0;
-        int k = n;
-        while (k > 0) { s = s + a[k - 1]; --k; }
-        return s;
-    }
-    #noinline function ofsum(float* a, int n) -> float {
-        float s = float(0.5);
-        for 0..n : i { s = s + a[i]; }
-        return s;
-    }
-    #noinline function owb(double* a, double* out, int n) -> void {
-        out[0] = 0.0;
-        for 0..n : i { out[0] = out[0] + a[i]; }
-    }
-    #noinline function onest(int iters) -> double {
-        double<64> buf = noinit;
-        for 0..64 : t { buf[int(t)] = double(int(t)) * 1.5e15 + double(iters & 1); }
-        double acc = 0.0;
-        int k = 0;
-        while (k < iters) {
-            double s = 0.0;
-            for 0..8 : i { for 0..8 : j { s = s + buf[int(i) * 8 + int(j)] + double(k); } }
-            acc += s;
-            ++k;
-        }
-        return acc;
     }
     #noinline function add(double x, double y) -> double { return x + y; }
-    #noinline function sub(double x, double y) -> double { return x - y; }
-    #noinline function addf(float x, float y) -> float { return x + y; }
+    #noinline function wterm(double x, double y, double z) -> double { return x * 2.0 + y * z; }
     function main() -> int {
-        double* a = alloc(8 * 64); double* b = alloc(8 * 64); double* o = alloc(8 * 4);
-        float* f = alloc(4 * 64);
+        P3* p = alloc(24 * 64);
+        P3* q = alloc(24 * 64);   // small integers: weighted's products and sums are exact
+        double* a = alloc(8 * 64);
         for 0..64 : i {
             int v = (int(i) * 7919) % 401 - 200;
-            a[i] = double(v) * (i % 5 == 0 ? 1.0e15 : 0.3);
-            b[i] = double(v) * (i % 3 == 0 ? 0.7 : 1.0e14);
-            f[i] = float(v) * (i % 4 == 0 ? float(1.0e7) : float(0.3));
+            p[i].x = double(v) * (i % 5 == 0 ? 1.0e15 : 0.3);
+            p[i].y = double(v) * (i % 3 == 0 ? 0.7 : 1.0e14);
+            p[i].z = double(v) * 0.11;
+            a[i] = p[i].y;
+            q[i].x = double(v); q[i].y = double(v + 1); q[i].z = 3.0;
         }
         int bad = 0;
         for 0..41 : n {
-            double e = 0.25;
-            for 0..n : i { e = add(e, a[i]); }
-            if (osum(a, int(n)) != e) { bad += 1; }
-            e = 0.0;
-            for 0..n : i { e = sub(add(e, a[i]), b[i]); }
-            if (ochain(a, b, int(n)) != e) { bad += 1; }
-            e = 1.0;
-            for 0..n : i { e = add(a[i], e); }
-            if (orev(a, int(n)) != e) { bad += 1; }
-            e = 0.0;
-            for 0..n : i { e = add(e, a[n - 1 - i]); }
-            if (odown(a, int(n)) != e) { bad += 1; }
-            float g = float(0.5);
-            for 0..n : i { g = addf(g, f[i]); }
-            if (ofsum(f, int(n)) != g) { bad += 1; }
-            e = 0.0;
-            for 0..n : i { e = add(e, a[i]); }
-            owb(a, o, int(n));
-            if (o[0] != e) { bad += 1; }
-            double acc = 0.0;
-            for 0..n : k {
-                double s = 0.0;
-                for 0..64 : t {
-                    s = add(add(s, double(int(t)) * 1.5e15 + double(int(n) & 1)), double(int(k)));
-                }
-                acc = add(acc, s);
+            double ex = 0.0; double ey = 0.0; double ez = 0.0; double ew = 0.0;
+            for 0..n : i {
+                ex = add(ex, p[i].x); ey = add(ey, p[i].y); ez = add(ez, p[i].z);
+                ew = add(ew, wterm(q[i].x, q[i].y, q[i].z));
             }
-            if (onest(int(n)) != acc) { bad += 1; }
+            P3 o;
+            fields(p, int(n), &o);
+            if (o.x != ex || o.y != ey || o.z != ez) { bad += 1; }
+            if (plain(a, int(n)) != ey) { bad += 1; }
+            if (weighted(q, 2.0, int(n)) != ew) { bad += 1; }
         }
-        free(a); free(b); free(o); free(f);
+        free(p); free(q); free(a);
         return bad;
     }
 )";
 
-TEST_CASE("LoopVec: FP sums widen in order and keep every bit", "[vec][loopvec]") {
-    checkLoopVecVerdicts(kVecOrderedSrc, {"osum@", "ochain@", "orev@", "odown@", "ofsum@", "owb@", "onest@"}, {});
+TEST_CASE("LoopVec: in-order FP sums of values as loaded stay the scalar loop", "[vec][loopvec]") {
+    checkLoopVecVerdicts(kVecOrderedLoadSumSrc, {"weighted@"},
+                         {{"fields@", "in-order FP sums of values as loaded"},
+                          {"plain@", "in-order FP sums of values as loaded"}});
 }
 
 // Gathers: `a[idx[i]]` over i32 lanes is one VPGATHERDD a vector (Ssa::LowerVecGather
@@ -6938,9 +7274,9 @@ static const std::string kSlpFns = blockMm4Fn("mm", "", "i64(4)") + R"(
 // trees it kept. `flatMap` "0" keeps the loop vectorizer's flat maps (which take whole-struct
 // loops first) out of the way, so what is counted is SLP's; slp-unroll stays off, which would
 // count each tree once a copy.
-static int slpVectorStores(const char* fn, const char* flatMap) {
+static int slpVectorStoresIn(const std::string& src, const char* fn, const char* flatMap) {
     Runtime rt;
-    auto cfg = buildCFGForFunction(rt, kSlpFns.c_str(), fn);
+    auto cfg = buildCFGForFunction(rt, src.c_str(), fn);
     if (!cfg || !cfg->function) return -1;
     {
         const FlagOverride map("loop-vectorize-flat-map", flatMap);
@@ -6953,6 +7289,8 @@ static int slpVectorStores(const char* fn, const char* flatMap) {
             if (in.op == Op::VMOVUPD_MR || in.op == Op::VMOVUPS_MR || in.op == Op::VMOVDQU_MR) ++n;
     return n;
 }
+
+static int slpVectorStores(const char* fn, const char* flatMap) { return slpVectorStoresIn(kSlpFns, fn, flatMap); }
 
 TEST_CASE("SLP: a block's lane-alike stores become one vector computation", "[vec][loopvec][slp]") {
     if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
@@ -7224,6 +7562,408 @@ TEST_CASE("SLP: a struct copy after a vector tree", "[vec][loopvec][slp]") {
     auto r = rt.run(Strng(src), g_testOptLevel);
     REQUIRE(r.has_value());
     CHECK(*r == 0);
+}
+
+// Local buffers declared without an initializer start zeroed. Once full unrolling writes every
+// lane, the zeroing is dead, and it must be gone before SLP: SLP may not move a load across it
+// (`rr`'s fill sits between the loads of `ra`, `rb` and the stores to `r`). mulz16's buffers are
+// 128 bytes, past DSE's 64-byte cover bitmap; mulpart writes three lanes, so its fourth must
+// still read zero.
+static const std::string kSlpZeroFns = R"(
+    #noinline function mulz4(const double* a, const double* b, double* r) {
+        double<4> ra;
+        double<4> rb;
+        for 0..4 : k { ra[k] = a[k]; }
+        for 0..4 : k { rb[k] = b[k]; }
+        double<4> rr;
+        for 0..4 : k { rr[k] = ra[k] * rb[k]; }
+        for 0..4 : k { r[k] = rr[k]; }
+    }
+    #noinline function mulz16(const double* a, const double* b, double* r) {
+        double<16> ra;
+        double<16> rb;
+        for 0..16 : k { ra[k] = a[k]; }
+        for 0..16 : k { rb[k] = b[k]; }
+        double<16> rr;
+        for 0..16 : k { rr[k] = ra[k] * rb[k]; }
+        for 0..16 : k { r[k] = rr[k]; }
+    }
+    #noinline function mulpart(const double* a, const double* b, double* r) {
+        double<4> rr;
+        for 0..3 : k { rr[k] = a[k] * b[k]; }
+        for 0..4 : k { r[k] = rr[k]; }
+    }
+)";
+
+TEST_CASE("SLP: a zeroed local buffer whose lanes are all written does not stop a tree", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256) {   // double<4> is one ymm
+        CHECK(slpVectorStoresIn(kSlpZeroFns, "mulz4", "0") >= 1);
+        CHECK(slpVectorStoresIn(kSlpZeroFns, "mulz16", "0") == 16 / (targetIsa().vectorBits / 64));
+    }
+    const std::string src = std::string("import std;\n") + kSlpZeroFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            mulz4(a, b, r);
+            for 0..4 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            mulz16(a, b, r);
+            for 0..16 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            for 0..16 : k { r[k] = -1.0; }
+            mulpart(a, b, r);
+            for 0..3 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            if (r[3] != 0.0) { bad += 1; }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+// Bytes and words, the store runs a flattened fixed-count loop leaves: packed at the widest
+// vector that fits, a splat, a constant or a fused load beside an op of the lane's own width.
+// A lane read past its store has no extract and stays scalar, as do shuffled lanes and a vector
+// load of bytes just stored one at a time (swap16's copy back). A local filled by a vector store
+// (through16) is copied by vectors too.
+static const std::string kSlpNarrowFns = R"(
+    #noinline function fill16(u8* p, u8 a) { for 0..16 : k { p[k] = a; } }
+    #noinline function fill48(u8* p, u8 a) { for 0..48 : k { p[k] = a; } }
+    #noinline function clear16(u8* p) { for 0..16 : k { p[k] = 0; } }
+    #noinline function add16(u8* p, u8 a) { for 0..16 : k { p[k] += a; } }
+    #noinline function and16(u8* p) { for 0..16 : k { p[k] = p[k] & 15; } }
+    #noinline function fill8w(u16* p, u16 a) { for 0..8 : k { p[k] = a; } }
+    #noinline function mul8w(u16* p, u16 a) { for 0..8 : k { p[k] = p[k] * a; } }
+    #noinline function shr8w(u16* p) { for 0..8 : k { p[k] = p[k] >> 5; } }
+    #noinline function last16(u8* p, u8 a) -> int {
+        int last = 0;
+        for 0..16 : k { const u8 v = p[k] + a; p[k] = v; last = v; }
+        return last;
+    }
+    #noinline function through16(u8* p, u8 a) {
+        u8<16> t;
+        for 0..16 : k { t[k] = p[k] + a; }
+        for 0..16 : k { p[k] = t[k]; }
+    }
+    #noinline function swap16(u8* p) {
+        u8<16> t;
+        for 0..16 : k { t[k] = p[15 - k]; }
+        for 0..16 : k { p[k] = t[k]; }
+    }
+)";
+
+TEST_CASE("SLP: runs of byte and word stores are packed", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    const FlagOverride loopvec("loop-vectorize", "0");   // the flattened loops, not widened ones
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "fill16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "fill48", "0") == 2);   // 32 bytes, then 16
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "clear16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "add16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "and16", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "fill8w", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "mul8w", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "shr8w", "0") == 1);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "last16", "0") == 0);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "swap16", "0") == 0);
+    CHECK(slpVectorStoresIn(kSlpNarrowFns, "through16", "0") >= 1);
+}
+
+// A `= noinit` buffer a fully unrolled loop fills is promoted like a zeroed one. The loop's
+// entry guard (`cmp 0, 16`) kept its zero-trip edge until after late SRA, whose must-defined
+// analysis took it as a path skipping the fill, so ra stayed in memory: a copies into a stack
+// buffer and back. Only the stores to r may be left.
+static const std::string kSraNoinitFns = R"(
+    #noinline function mul16n(const double* a, const double* b, double* r) {
+        double<16> ra = noinit;
+        double<16> rb = noinit;
+        for 0..16 : k { ra[k] = a[k]; }
+        for 0..16 : k { rb[k] = b[k]; }
+        double<16> rr = noinit;
+        for 0..16 : k { rr[k] = ra[k] * rb[k]; }
+        for 0..16 : k { r[k] = rr[k]; }
+    }
+)";
+
+TEST_CASE("SRA: a noinit buffer a fully unrolled loop fills is promoted", "[vec][slp][sra]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256)
+        CHECK(slpVectorStoresIn(kSraNoinitFns, "mul16n", "0") == 16 / (targetIsa().vectorBits / 64));
+    const std::string src = std::string("import std;\n") + kSraNoinitFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            mul16n(a, b, r);
+            for 0..16 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+// A straight-line tree's loads run where their lanes were, not at its store. mul8p loads every
+// lane before storing any: the second tree's loads would otherwise cross the first tree's store
+// to another base and wait for a check straight-line code never takes. addin's own stores sit
+// between the loads of p's lanes (they go, so the vector load reads p as the scalars did);
+// aliasmid stores through r between a's lanes, called with r == a, so its tree must not widen
+// a's loads past that store.
+static const std::string kSlpInPlaceFns = R"(
+    #noinline function mul8p(const double* a, const double* b, double* r) {
+        const double a0 = a[0]; const double a1 = a[1]; const double a2 = a[2]; const double a3 = a[3];
+        const double a4 = a[4]; const double a5 = a[5]; const double a6 = a[6]; const double a7 = a[7];
+        const double b0 = b[0]; const double b1 = b[1]; const double b2 = b[2]; const double b3 = b[3];
+        const double b4 = b[4]; const double b5 = b[5]; const double b6 = b[6]; const double b7 = b[7];
+        r[0] = a0 * b0; r[1] = a1 * b1; r[2] = a2 * b2; r[3] = a3 * b3;
+        r[4] = a4 * b4; r[5] = a5 * b5; r[6] = a6 * b6; r[7] = a7 * b7;
+    }
+    #noinline function addin(double* p, const double* q) {
+        for 0..4 : k { p[k] = p[k] + q[k]; }
+    }
+    #noinline function aliasmid(const double* a, double* r) {
+        const double x0 = a[0];
+        const double x1 = a[1];
+        r[0] = 5.0;
+        const double x2 = a[2];
+        const double x3 = a[3];
+        r[4] = x0 * 2.0;
+        r[5] = x1 * 2.0;
+        r[6] = x2 * 2.0;
+        r[7] = x3 * 2.0;
+    }
+)";
+
+TEST_CASE("SLP: a tree's loads run where their lanes were", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256)
+        CHECK(slpVectorStoresIn(kSlpInPlaceFns, "mul8p", "0") == 8 / (targetIsa().vectorBits / 64));
+    const std::string src = std::string("import std;\n") + kSlpInPlaceFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            mul8p(a, b, r);
+            for 0..8 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            if (r[8] != -1.0) { bad += 1; }
+            addin(r, a);
+            for 0..4 : k { if (r[k] != a[k] * b[k] + a[k]) { bad += 1; } }
+            aliasmid(a, a);
+            if (a[0] != 5.0 || a[1] != 2.0 || a[2] != 3.0 || a[3] != 4.0) { bad += 1; }
+            if (a[4] != 2.0 || a[5] != 4.0 || a[6] != 6.0 || a[7] != 8.0) { bad += 1; }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+// A Load leaf's lanes read by scalar code BEFORE the tree's place: a norm taken from the
+// components the tree then scales (`unit4`, a quaternion normalized in straight-line code).
+// There is no extract to hand such a reader, so the scalar loads stay for it and the tree loads
+// the vector beside them (declining instead would leave the four divisions scalar).
+// `both` reads a lane before and after the tree (the kept scalar serves both); `mixed` reads one
+// lane before and another only after (that one is extracted, the tree's scalars deleted, the
+// kept load not); `early_op` reads a COMPUTED lane before the tree's place, which still
+// declines; `inplace` is unit4 with the result over its input.
+static const std::string kSlpKeptLoadFns = R"(
+    #noinline function unit4(const double* a, double* o) {
+        const double w = a[0]; const double x = a[1]; const double y = a[2]; const double z = a[3];
+        const double n = __sqrt(w * w + x * x + y * y + z * z);
+        o[0] = w / n; o[1] = x / n; o[2] = y / n; o[3] = z / n;
+    }
+    #noinline function both(const double* a, double* o) -> double {
+        const double w = a[0]; const double x = a[1]; const double y = a[2]; const double z = a[3];
+        const double n = w + x + y + z;
+        o[0] = w / n; o[1] = x / n; o[2] = y / n; o[3] = z / n;
+        return x * 3.0;
+    }
+    #noinline function mixed(const double* a, double* o) -> double {
+        const double w = a[0]; const double x = a[1]; const double y = a[2]; const double z = a[3];
+        const double t = w * 4.0;
+        o[0] = w * t; o[1] = x * t; o[2] = y * t; o[3] = z * t;
+        return y + t;
+    }
+    #noinline function early_op(const double* a, double* o, double* e) {
+        const double p0 = a[0] * 2.0; const double p1 = a[1] * 2.0;
+        const double p2 = a[2] * 2.0; const double p3 = a[3] * 2.0;
+        e[0] = p0 + 1.0;
+        o[0] = p0; o[1] = p1; o[2] = p2; o[3] = p3;
+    }
+)";
+
+TEST_CASE("SLP: a tree keeps the scalar loads of lanes read before it", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256) {
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "unit4", "0") == 1);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "both", "0") == 1);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "mixed", "0") == 1);
+        const FlagOverride off("slp-keep-read-loads", "0");
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "unit4", "0") == 0);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "both", "0") == 0);
+        CHECK(slpVectorStoresIn(kSlpKeptLoadFns, "mixed", "0") == 0);
+    }
+    const std::string src = std::string("import std;\n") + kSlpKeptLoadFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 4); double* o = alloc(8 * 4); double* e = alloc(8);
+            int bad = 0;
+            a[0] = 1.0; a[1] = 2.0; a[2] = 2.0; a[3] = 4.0;      // norm 5, sum 9
+            unit4(a, o);
+            if (o[0] != 1.0 / 5.0 || o[1] != 2.0 / 5.0 || o[2] != 2.0 / 5.0 || o[3] != 4.0 / 5.0) { bad += 1; }
+            if (both(a, o) != 6.0) { bad += 1; }
+            if (o[0] != 1.0 / 9.0 || o[1] != 2.0 / 9.0 || o[2] != 2.0 / 9.0 || o[3] != 4.0 / 9.0) { bad += 1; }
+            if (mixed(a, o) != 6.0) { bad += 1; }
+            if (o[0] != 4.0 || o[1] != 8.0 || o[2] != 8.0 || o[3] != 16.0) { bad += 1; }
+            early_op(a, o, e);
+            if (e[0] != 3.0 || o[0] != 2.0 || o[1] != 4.0 || o[2] != 4.0 || o[3] != 8.0) { bad += 1; }
+            unit4(a, a);                                           // in place
+            if (a[0] != 1.0 / 5.0 || a[1] != 2.0 / 5.0 || a[2] != 2.0 / 5.0 || a[3] != 4.0 / 5.0) { bad += 1; }
+            free(a); free(o); free(e);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+TEST_CASE("SLP: a tree keeps a scalar its own gather reads when a lane is read past it", "[vec][loopvec][slp]") {
+    // A cross product added to a vector: x and y pair, each lane's products crossing the other's
+    // operands, so the tree gathers scalars that are its own lanes; z, after them, reads lanes too,
+    // so the tree deletes the scalars it replaces. It deleted the gathered one: "uncolored virtual
+    // register". No straight-line tree had the check the loop-body graph has.
+    const std::string src = R"(
+        #noinline function wrench(double* o, const double* c, const double* m, const double* f) {
+            const double fx = f[0]; const double fy = f[1]; const double fz = f[2];
+            const double rx = c[0] - c[3]; const double ry = c[1] - c[4]; const double rz = c[2] - c[5];
+            const double m0 = m[0]; const double m1 = m[1]; const double m2 = m[2];
+            o[0] = m0 + (ry * fz - rz * fy);
+            o[1] = m1 + (rz * fx - rx * fz);
+            o[2] = m2 + (rx * fy - ry * fx);
+        }
+        function main() -> int {
+            double<6> c = [5.0, 7.0, 9.0, 4.0, 5.0, 6.0];     // r = 1 2 3, r x f = -1 5 -3
+            double<3> m = [1.0, 1.0, 1.0];
+            double<3> f = [4.0, 5.0, 7.0];
+            double<3> o;
+            wrench(o.begin(), c.begin(), m.begin(), f.begin());
+            return o[0] == 0.0 && o[1] == 6.0 && o[2] == -2.0 ? 0 : 1;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
+}
+
+// A block op (MEM_ZERO / MEM_COPY / MEM_FILL) between an access a tree moves and where the tree
+// runs. Each local stays in memory by a read at a runtime index, so neither SRA nor DSE removes
+// it. Apart, the tree widens across the op: mullive's zeroing of `z`, a slot no pointer reaches.
+// Meeting, the order stays: recopy copies into the struct whose lanes the tree loads, copysrc
+// copies to a pointer the tree's loads may share, copyout copies out of the struct whose lanes it
+// stores, and twice loads one stream on both sides of a copy into it (SLP's vector-load CSE must
+// not merge them). fillok and fillmid fill a buffer between a tree's lanes; the fill idiom's
+// MEM_FILL lands in the loop's preheader, a block apart from both trees, so they check results.
+static const std::string kSlpBlockOpFns = R"(
+    struct SQd { double<4> v; }
+    #noinline function mullive(const double* a, const double* b, double* r, i64 i) -> double {
+        double<4> ra = noinit;
+        double<4> rb = noinit;
+        for 0..4 : k { ra[k] = a[k]; }
+        for 0..4 : k { rb[k] = b[k]; }
+        double<8> z;
+        z[1] = ra[1];
+        for 0..4 : k { r[k] = ra[k] * rb[k]; }
+        return z[i];
+    }
+    #noinline function fillok(const i64* a, i64* r, i64 i) -> i64 {
+        i64<128> buf = noinit;
+        r[0] = a[0] + 5;
+        r[1] = a[1] + 5;
+        for 0..100 : k { buf[k] = 7; }
+        r[2] = a[2] + 5;
+        r[3] = a[3] + 5;
+        return buf[i];
+    }
+    #noinline function recopy(const SQd* p, const SQd* s, i64 i) -> double {
+        SQd q = *p;
+        SQd o = noinit;
+        o.v[0] = q.v[0] * 2.0;
+        o.v[1] = q.v[1] * 2.0;
+        q = *s;
+        o.v[2] = q.v[2] * 2.0;
+        o.v[3] = q.v[3] * 2.0;
+        return o.v[i] + q.v[i];
+    }
+    #noinline function copysrc(const double* a, SQd* d, i64 i) -> double {
+        SQd t;
+        t.v[0] = a[0] * 2.0;
+        t.v[1] = a[1] * 2.0;
+        d = t;
+        t.v[2] = a[2] * 2.0;
+        t.v[3] = a[3] * 2.0;
+        return t.v[i];
+    }
+    #noinline function copyout(const double* a, i64 i) -> double {
+        SQd t;
+        SQd dd = noinit;
+        t.v[0] = a[0] * 2.0;
+        t.v[1] = a[1] * 2.0;
+        dd = t;
+        t.v[2] = a[2] * 2.0;
+        t.v[3] = a[3] * 2.0;
+        return t.v[i] + dd.v[i];
+    }
+    #noinline function fillmid(const i64* a, i64 i) -> i64 {
+        i64<128> buf = noinit;
+        buf[0] = a[0] + 5;
+        buf[1] = a[1] + 5;
+        for 0..100 : k { buf[k] = 7; }
+        buf[2] = a[2] + 5;
+        buf[3] = a[3] + 5;
+        return buf[i];
+    }
+    #noinline function twice(SQd* x, const SQd* y, double* r1, double* r2) {
+        double<4> t1 = noinit;
+        for 0..4 : k { t1[k] = x.v[k] * 2.0; }
+        x = *y;
+        double<4> t2 = noinit;
+        for 0..4 : k { t2[k] = x.v[k] * 2.0; }
+        for 0..4 : k { r1[k] = t1[k]; }
+        for 0..4 : k { r2[k] = t2[k]; }
+    }
+)";
+
+TEST_CASE("SLP: a block op between a tree's accesses", "[vec][loopvec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // one opt level a process
+    if (targetIsa().vectorBits >= 256) CHECK(slpVectorStoresIn(kSlpBlockOpFns, "mullive", "0") >= 1);
+    const std::string src = std::string("import std;\n") + kSlpBlockOpFns + R"(
+        function main() -> int {
+            double* a = alloc(8 * 16); double* b = alloc(8 * 16); double* r = alloc(8 * 16);
+            int bad = 0;
+            for 0..16 : k { a[k] = double(int(k) + 1); b[k] = double(int(k) - 3); r[k] = -1.0; }
+            if (mullive(a, b, r, i64(1)) != a[1] || mullive(a, b, r, i64(6)) != 0.0) { bad += 1; }
+            for 0..4 : k { if (r[k] != a[k] * b[k]) { bad += 1; } }
+            i64* ia = alloc(8 * 16); i64* ir = alloc(8 * 16);
+            for 0..16 : k { ia[k] = i64(k) * 3; ir[k] = -1; }
+            if (fillok(ia, ir, i64(99)) != 7) { bad += 1; }
+            for 0..4 : k { if (ir[k] != ia[k] + 5) { bad += 1; } }
+            if (fillmid(ia, i64(0)) != 7 || fillmid(ia, i64(1)) != 7) { bad += 1; }
+            if (fillmid(ia, i64(2)) != 11 || fillmid(ia, i64(3)) != 14 || fillmid(ia, i64(4)) != 7) { bad += 1; }
+            free(ia); free(ir);
+            SQd p; SQd s; SQd d;
+            for 0..4 : k { p.v[k] = double(int(k) + 1); s.v[k] = double(10 * (int(k) + 1)); d.v[k] = -1.0; }
+            if (recopy(&p, &s, i64(0)) != 12.0 || recopy(&p, &s, i64(1)) != 24.0) { bad += 1; }
+            if (recopy(&p, &s, i64(2)) != 90.0 || recopy(&p, &s, i64(3)) != 120.0) { bad += 1; }
+            if (copysrc(a, &d, i64(2)) != 6.0) { bad += 1; }
+            if (d.v[0] != 2.0 || d.v[1] != 4.0 || d.v[2] != 0.0 || d.v[3] != 0.0) { bad += 1; }
+            if (copyout(a, i64(0)) != 4.0 || copyout(a, i64(1)) != 8.0) { bad += 1; }
+            if (copyout(a, i64(2)) != 6.0 || copyout(a, i64(3)) != 8.0) { bad += 1; }
+            SQd x; SQd y;
+            for 0..4 : k { x.v[k] = double(int(k) + 1); y.v[k] = double(10 * (int(k) + 1)); }
+            twice(&x, &y, r, &r[4]);
+            for 0..4 : k {
+                if (r[k] != 2.0 * double(int(k) + 1) || r[k + 4] != 20.0 * double(int(k) + 1)) { bad += 1; }
+            }
+            free(a); free(b); free(r);
+            return bad;
+        }
+    )";
+    requireRunsCleanNoLeak(Strng(src.c_str(), src.size()), 0);
 }
 
 // Loop-carried accumulators, each lane its own sum: the order is written in the source, so packing the lanes is exact. No tail
@@ -7678,9 +8418,9 @@ TEST_CASE("SLP: loop-carried accumulators become vector phis", "[vec][loopvec][s
     CHECK(mx.loopMaxPacked == 1);
     CHECK(mx.loopMaxScalar == 0);
     CHECK(mx.vectorStores == 0);
-    // The flag's other side, where the init loop widens: at 256 bits (its four doubles are less
-    // than one 512-bit vector, so at 512 it stays scalar).
-    if (runsAtVectorBits(256)) CHECK(carriedCountsWith("cmaxbuf", "loop-vec-defer-local", "0").loopMaxScalar > 0);
+    // With the flag off the init loop widens at 256 bits. Its four doubles are one whole vector, run as
+    // one with no tail (choosePartCount), so the buffer still leaves memory and the maxima pack.
+    if (runsAtVectorBits(256)) CHECK(carriedCountsWith("cmaxbuf", "loop-vec-defer-local", "0").loopMaxScalar == 0);
     // A coefficient every lane shares does not order them: the lanes' own loads do. One vector
     // accumulator, its update unrolled as f64's is (caxpybuf4).
     const CarriedCounts ax = slpCarriedCounts("caxpybuf8f", "1");
@@ -8290,7 +9030,7 @@ TEST_CASE("LoopVec: math's IEEE ops widen, f64 and f32", "[vec][loopvec][math][v
                     if (k == 11) { v_div(x, y, z, n); }
                     if (k == 12) { f_div(xf, yf, zf, n); }
                     for 0..40 : i {
-                        h = h * 31 + i64(bit_cast<u64>(z[i]) >> 20) + i64(bit_cast<u32>(zf[i]));
+                        h = h * 31 + i64(bit_cast<u64>(z[i]) >> 20) + bit_cast<u32>(zf[i]);
                         h = h & 0x3FFFFFFFFFFF;
                     }
                 }
@@ -8532,6 +9272,132 @@ TEST_CASE("SLP: ops over a carried vector's lanes and loads become one vector op
     CHECK(countOf(dot, "vaddsd") == 4);
 }
 
+// The 4-row block of a Cholesky panel (the robots engine's cholPanel2x4, vectorization item 26),
+// as slp_transpose_selftest's panel4: four rows' dot products with a pivot row carried as four
+// `double<4>` accumulators, each reduced pairwise (`(s[0] + s[2]) + (s[1] + s[3])`, four rows at
+// a time: a 4x4 transpose), then a solve over the four rows' elements at one column, loaded
+// before a branch and inside one, the results stored back to the four rows. Each step reads
+// lane k of four different vectors or one element of four rows, so no seed started there and
+// the whole tail ran scalar: 32 extracts, 24 adds and the solve one lane at a time. Now the
+// reduction is unpck and vperm2f128 (4 + 4) and 32-byte adds, the rows' elements vmovsd +
+// vmovhpd + vinsertf128 where the tree runs, the solve 32-byte ops on both arms. The self-test
+// checks the values, every bit, in every configuration; this, the code.
+TEST_CASE("SLP: a 4-row panel's transposed reduction and gathered rows become vector ops", "[vec][slp]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the SSA pipeline's SLP runs at -O2
+    const std::string all = codeDumpOf(readRepoFile("scripts/selftests/slp_transpose_selftest.phorm"), "asm",
+                                       repoRoot() + "scripts/selftests");
+    const std::string fn = functionAsm(all, "panel4@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    // The transpose: a column each, its unpcks shared with the column two lanes on.
+    CHECK(countOf(fn, "vperm2f128") == 4);
+    CHECK(countOf(fn, "vunpcklpd ymm") + countOf(fn, "vunpckhpd ymm") == 4);
+    // The rows' elements: c before the branch and x on its arm, each gathered where its tree runs.
+    CHECK(countOf(fn, "vmovhpd") >= 4);
+    // No lane computed alone: the reduction's adds and the solve are all packed.
+    CHECK(countOf(fn, "vaddsd") == 0);
+    CHECK(countOf(fn, "vsubsd") == 0);
+    CHECK(countOf(fn, "vmulsd") == 0);
+}
+
+// The same pairwise reduction of four rows' accumulators in gemv's shape (blas dot4): each sum
+// goes on as a scalar, into a tail loop's chain and a strided update of y, never into a lane-wise
+// op. Transposed, the four sums take 8 shuffles and 3 adds and then 4 extracts: as many
+// instructions as each vector's own fold (extract and add, twice) and a longer chain, +2.6%
+// cycles on a gemv at the robots solver's shapes. So no transpose: four folds. Every bit against
+// one row at a time.
+TEST_CASE("SLP: four rows' sums that go on as scalars are each vector's own fold, not a transpose",
+          "[vec][slp][exec]") {
+    const std::string src = R"(
+        import memory;   // bit_cast
+        #noinline function rows4(const double* a, i64 lda, const double* x, i64 n, double alpha, double* y,
+                                 i64 incy) -> void {
+            const double* r0 = a;
+            const double* r1 = a +@ lda;
+            const double* r2 = a +@ 2 * lda;
+            const double* r3 = a +@ 3 * lda;
+            double<4> s0;
+            double<4> s1;
+            double<4> s2;
+            double<4> s3;
+            for 0..4 : q { s0[q] = 0.0; s1[q] = 0.0; s2[q] = 0.0; s3[q] = 0.0; }
+            const i64 m = n - n % 4;
+            i64 j = 0;
+            while (j < m) {
+                for 0..i64(4) : q {
+                    s0[q] += r0[j + q] * x[j + q];
+                    s1[q] += r1[j + q] * x[j + q];
+                    s2[q] += r2[j + q] * x[j + q];
+                    s3[q] += r3[j + q] * x[j + q];
+                }
+                j += 4;
+            }
+            double d0 = (s0[0] + s0[2]) + (s0[1] + s0[3]);
+            double d1 = (s1[0] + s1[2]) + (s1[1] + s1[3]);
+            double d2 = (s2[0] + s2[2]) + (s2[1] + s2[3]);
+            double d3 = (s3[0] + s3[2]) + (s3[1] + s3[3]);
+            for m..n : t {
+                d0 += r0[t] * x[t];
+                d1 += r1[t] * x[t];
+                d2 += r2[t] * x[t];
+                d3 += r3[t] * x[t];
+            }
+            y[0] += alpha * d0;
+            y[incy] += alpha * d1;
+            y[2 * incy] += alpha * d2;
+            y[3 * incy] += alpha * d3;
+        }
+        // The same sums as sixteen chains of one array (fp-contract fuses a loop's products only
+        // with eight chains or more, so the reference keeps rows4's count), each row's reduced,
+        // finished and added one at a time.
+        #noinline function ref4(const double* a, i64 lda, const double* x, i64 n, double alpha, double* y,
+                                i64 incy) -> void {
+            double<16> s;
+            for 0..16 : q { s[q] = 0.0; }
+            const i64 m = n - n % 4;
+            i64 j = 0;
+            while (j < m) {
+                for 0..i64(16) : q { s[q] += a[(q / 4) * lda + j + q % 4] * x[j + q % 4]; }
+                j += 4;
+            }
+            for 0..i64(4) : r {
+                double d = (s[4 * r] + s[4 * r + 2]) + (s[4 * r + 1] + s[4 * r + 3]);
+                for m..n : t { d += a[r * lda + t] * x[t]; }
+                y[r * incy] += alpha * d;
+            }
+        }
+        function main() -> int {
+            const i64 lda = 40;
+            double* a = alloc(size_t(4 * lda) * 8);
+            double* x = alloc(size_t(lda) * 8);
+            double* y = alloc(size_t(12) * 8);
+            double* ry = alloc(size_t(12) * 8);
+            u64 g = 0x9E3779B97F4A7C15;
+            for 0..4 * lda : k {
+                g = g * u64(6364136223846793005) + u64(1442695040888963407);
+                a[k] = double(g >> 11) * (1.0 / 9007199254740992.0) - 0.5;
+            }
+            for 0..lda : k { x[k] = 0.25 + 0.01 * double(k % 7); }
+            int bad = 0;
+            for 21..lda : n {   // tails of 0 to 3
+                for 0..12 : k { y[k] = 0.5; ry[k] = 0.5; }
+                rows4(a, lda, x, n, 1.5, y, 3);
+                ref4(a, lda, x, n, 1.5, ry, 3);
+                for 0..12 : k { if (bit_cast<u64>(y[k]) != bit_cast<u64>(ry[k])) { bad += 1; } }
+            }
+            free(a); free(x); free(y); free(ry);
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2) return;   // the SSA pipeline's SLP runs at -O2
+    const std::string fn = functionAsm(all, "rows4@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "vperm2f128") == 0);
+    CHECK(countOf(fn, "vunpcklpd ymm") + countOf(fn, "vunpckhpd ymm") == 0);
+}
+
 // Eight systems of a batched tridiagonal solve down both sweeps in fixed lanes, d, b and the
 // first failing pivot carried from row to row (the source shape of a blocked batch). Every lane
 // is a loop-carried recurrence -- `dc[k]` is the next row's pivot, stored and read again -- and
@@ -8616,7 +9482,7 @@ TEST_CASE("SLP: a fixed-width body's carried lanes, divides and select become ve
             double* d = alloc(bytes); double* e = alloc(bytes); double* b = alloc(bytes);
             double* rd = alloc(bytes); double* re = alloc(bytes); double* rb = alloc(bytes);
             i64* info = alloc(size_t(m) * 8); i64* rinfo = alloc(size_t(m) * 8);
-            u64 g = u64(0x9E3779B97F4A7C15);
+            u64 g = 0x9E3779B97F4A7C15;
             for 0..n * m : j {
                 g = g * u64(6364136223846793005) + u64(1442695040888963407);
                 const double u = double(g >> 11) * (1.0 / 9007199254740992.0);
@@ -8699,7 +9565,7 @@ static std::string laneRepackSource() {
             i64 h = 7;
             for 0..101 : n {
                 h = (h * 31 + i64(bit_cast<u64>(dotd(n, &x[0], &y[0])) >> 13)) & 0x3FFFFFFFFFFF;
-                h = (h * 31 + i64(bit_cast<u32>(dotf(n, &xf[0], &yf[0])))) & 0x3FFFFFFFFFFF;
+                h = (h * 31 + bit_cast<u32>(dotf(n, &xf[0], &yf[0]))) & 0x3FFFFFFFFFFF;
                 h = (h * 31 + i64(bit_cast<u64>(maxd(n, &x[0])) >> 13)) & 0x3FFFFFFFFFFF;
             }
             return int(h & 0x3FFFFFFF);
@@ -9117,12 +9983,215 @@ TEST_CASE("LoopVec: an f64 loop's float compare masks its lanes widened to qword
     }
 }
 
+// Selects in a loop of floats and doubles, straight-line and merged: each at its VALUES' width, its
+// mask a lane (a bit at 512) for each of the loop's lanes whichever width was compared. In an f64
+// loop of half-width floats these came out a double each two floats -- every odd lane wrong -- where
+// the compare was against a double constant, an arm was zero, or a merge met two float constants;
+// a compare that does not vary, hoisted, had no k mask at 512 at all. Against a reference made one
+// element at a time in the driver.
+TEST_CASE("LoopVec: a select of floats in an f64 loop is made at the floats' width", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import math;
+        const i64 N = 37;
+        struct lanes { float<N> f; double<N> d; double<N> e; float<N> x; float<N> y; double<N> z; }
+        lanes g_l;
+        #noinline function consts(lanes* m) -> void { for 0..N : i { m.x[i] = double(m.f[i]) > 1.0e-8 ? 7.0 : 3.0; } }
+        #noinline function direct(lanes* m) -> void {
+            for 0..N : i {
+                const float v = m.f[i]; const bool on = double(v) > 1.0e-8;
+                m.x[i] = 1.0 / (on ? v : 1.0); m.y[i] = on ? 7.0 : v;
+            }
+        }
+        #noinline function onroot(lanes* m) -> void {
+            for 0..N : i {
+                const float len = sqrt(m.f[i] * m.f[i]);
+                const float v = m.y[i] == 0.0 ? len : 0.0;
+                const bool on = double(v) > 1.0e-8;
+                m.x[i] = 1.0 / (on ? v : 1.0); m.y[i] = on ? 7.0 : v;
+            }
+        }
+        #noinline function zero(lanes* m) -> void { for 0..N : i { const float a = float(m.d[i]); m.x[i] = m.e[i] > 0.5 ? a : 0.0; } }
+        #noinline function unless0(lanes* m) -> void { for 0..N : i { const float a = float(m.d[i]); m.x[i] = m.e[i] > 0.5 ? 0.0 : a; } }
+        #noinline function dbl(lanes* m) -> void { for 0..N : i { const float h = 0.75; const double a = m.d[i]; m.z[i] = m.f[i] > h ? a : 0.0; } }
+        #noinline function fixedf(lanes* m, float t) -> void {
+            for 0..N : i { const float a = float(m.d[i]); const float b = float(m.e[i]); m.x[i] = t > 0.5f ? a : b; }
+        }
+        #noinline function fixedd(lanes* m, double t) -> void {
+            for 0..N : i { const float a = float(m.d[i]); const float b = float(m.e[i]); m.x[i] = t > 0.5 ? a : b; }
+        }
+        // A merge of two float constants, behind a branch, beside a double compare.
+        #noinline function merged(lanes* m) -> void {
+            for 0..N : i {
+                const float a = m.f[i]; const float b = m.y[i];
+                const float r = b <= a ? 1.0 : 0.0; const float s = b <= a ? 0.0 : 1.0;
+                const float p = a <= 0.25 ? 1.0 : 0.0; const float q = a <= 0.25 ? 0.0 : r; const float t = a <= 0.25 ? 0.0 : s;
+                const float w = a * p + b * q - t;
+                m.x[i] = double(w) > 1.0e-8 ? w : a;
+            }
+        }
+        function fill() -> void {
+            for 0..N : i {
+                g_l.f[i] = float((i * 5) % 7) * 0.25; g_l.d[i] = double(i) + 1.0; g_l.e[i] = double((i * 3) % 5) * 0.25;
+                g_l.x[i] = -1.0; g_l.y[i] = i % 3 == 0 ? 1.0 : 0.0; g_l.z[i] = -1.0;
+            }
+        }
+        #noinline function off(double got, double want) -> int { return got == want ? 0 : 1; }
+        function main() -> int {
+            lanes* m = &g_l;
+            int bad = 0;
+            fill(); consts(m);
+            for 0..N : i { if (off(m.x[i], m.f[i] > 0.0f ? 7.0 : 3.0) != 0) { bad |= 1; } }
+            fill(); direct(m);
+            for 0..N : i {
+                const float v = m.f[i];
+                if (off(m.x[i], v > 0.0f ? 1.0f / v : 1.0f) + off(m.y[i], v > 0.0f ? 7.0f : 0.0f) != 0) { bad |= 2; }
+            }
+            fill(); onroot(m);
+            for 0..N : i {
+                const float v = i % 3 == 0 ? 0.0f : m.f[i];
+                if (off(m.x[i], v > 0.0f ? 1.0f / v : 1.0f) + off(m.y[i], v > 0.0f ? 7.0f : 0.0f) != 0) { bad |= 4; }
+            }
+            fill(); zero(m);
+            for 0..N : i { if (off(m.x[i], (i * 3) % 5 > 2 ? double(i) + 1.0 : 0.0) != 0) { bad |= 8; } }
+            fill(); unless0(m);
+            for 0..N : i { if (off(m.x[i], (i * 3) % 5 > 2 ? 0.0 : double(i) + 1.0) != 0) { bad |= 16; } }
+            fill(); dbl(m);
+            for 0..N : i { if (off(m.z[i], (i * 5) % 7 > 3 ? double(i) + 1.0 : 0.0) != 0) { bad |= 32; } }
+            fixedf(m, 1.0f);
+            for 0..N : i { if (off(m.x[i], m.d[i]) != 0) { bad |= 64; } }
+            fixedf(m, 0.0f);
+            for 0..N : i { if (off(m.x[i], m.e[i]) != 0) { bad |= 64; } }
+            fixedd(m, 1.0);
+            for 0..N : i { if (off(m.x[i], m.d[i]) != 0) { bad |= 128; } }
+            fixedd(m, 0.0);
+            for 0..N : i { if (off(m.x[i], m.e[i]) != 0) { bad |= 128; } }
+            fill(); merged(m);
+            for 0..N : i {
+                const float a = m.f[i]; const float b = m.y[i];
+                float w = 0.0f;
+                if (a <= 0.25f) { w = a; } else if (b <= a) { w = b; } else { w = -1.0f; }
+                if (off(m.x[i], w > 0.0f ? w : a) != 0) { bad |= 256; }
+            }
+            return bad;
+        }
+    )";
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (g_testOptLevel != OptLevel::O2) return;   // the vectorizer is -O2's
+    for (const char* fn : {"consts@", "direct@", "onroot@", "zero@", "unless0@", "dbl@", "fixedf@", "fixedd@", "merged@"}) {
+        const LoopVecReport r = reportFor(reports, fn);
+        INFO(fn << " " << describe(r));
+        CHECK(r.verdict != LoopVecVerdict::Decline);
+    }
+}
+
+// `f > 1.0e-8` over float lanes, a literal no float holds: compared as a float with its neighbour
+// (IRGen::floatCompareLiteral), so the loop is an f32 one with no double in it.
+TEST_CASE("LoopVec: a float compare with a double literal keeps the loop in single precision", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import memory;
+        #noinline function pick(const float* a, const float* b, float* y, i64 n) -> void {
+            for 0..n : i { const float v = a[i]; y[i] = v > 1.0e-8 && 0.1 >= v ? v * 2.0 : b[i]; }
+        }
+        #noinline function one(float a, float b) -> float { const double v = a; return v > 1.0e-8 && 0.1 >= v ? a * 2.0f : b; }
+        function main() -> int {
+            float<39> a; float<39> b; float<39> y;
+            const u32<6> near = [0x322BCC76, 0x322BCC77, 0x322BCC78, 0x3DCCCCCC, 0x3DCCCCCD, 0x3DCCCCCE];
+            for 0..39 : i { a[i] = bit_cast<float>(near[i % 6]); b[i] = float(int(i)) + 3.0f; }
+            pick(&a[0], &b[0], &y[0], 39);
+            int bad = 0;
+            for 0..39 : i { if (y[i] != one(a[i], b[i])) { ++bad; } }
+            return bad;
+        }
+    )";
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (g_testOptLevel != OptLevel::O2) return;   // the vectorizer is -O2's
+    const LoopVecReport r = reportFor(reports, "pick@");
+    INFO(describe(r));
+    CHECK(r.verdict != LoopVecVerdict::Decline);
+    const std::string fn = functionAsm(asmOfZeroExit(src.c_str()), "pick@");
+    INFO(fn);
+    CHECK(countOf(fn, "vcvtps2pd") + countOf(fn, "vcvtss2sd") == 0);
+}
+
+// One bool of a float `!=` or `==` that a branch tests and selects read: at 512 bits the branch's
+// move of the mask into a GPR kept the whole loop at 256 ("reads an FP compare's mask as a value").
+// Its lanes run at the target's own width, against the scalar function bit for bit, a NaN, -0.0
+// and both outcomes among the lanes; floats and doubles.
+TEST_CASE("LoopVec: a bool that a branch and selects both read keeps the full width", "[vec][loopvec][exec]") {
+    const std::string src = R"(
+        import memory;
+        #noinline function<T> one(T w, T a, T b, T* q) -> T {
+            const bool live = w != T(0);
+            const T x = live ? a : T(0);
+            const T y = live ? b : T(0);
+            *q = live ? x * y : T(1);
+            return x + w * y;
+        }
+        #noinline function picks(const float* w, const float* a, const float* b, float* o, float* q) -> void {
+            for 0..16 : i {
+                const bool live = w[i] != 0.0;
+                const float x = live ? a[i] : 0.0;
+                const float y = live ? b[i] : 0.0;
+                o[i] = x + w[i] * y;
+                q[i] = live ? x * y : 1.0;
+            }
+        }
+        #noinline function pickd(const double* w, const double* a, const double* b, double* o, double* q) -> void {
+            for 0..16 : i {
+                const bool dead = w[i] == 0.0;
+                const double x = dead ? 0.0 : a[i];
+                const double y = dead ? 0.0 : b[i];
+                o[i] = x + w[i] * y;
+                q[i] = dead ? 1.0 : x * y;
+            }
+        }
+        function main() -> int {
+            float<16> w; float<16> a; float<16> b; float<16> o; float<16> q;
+            double<16> wd; double<16> ad; double<16> bd; double<16> od; double<16> qd;
+            for 0..16 : i {
+                w[i] = i % 3 == 0 ? 0.0f : float(int(i)) - 7.0f;
+                a[i] = float(int(i)) + 1.0f;
+                b[i] = float(int(i)) * 2.0f - 5.0f;
+            }
+            w[4] = bit_cast<float>(u32(0x7FC00000));
+            w[5] = bit_cast<float>(u32(0x80000000));
+            for 0..16 : i { wd[i] = w[i]; ad[i] = a[i]; bd[i] = b[i]; }
+            picks(&w[0], &a[0], &b[0], &o[0], &q[0]);
+            pickd(&wd[0], &ad[0], &bd[0], &od[0], &qd[0]);
+            int bad = 0;
+            for 0..16 : i {
+                float qs; double qt;
+                const float os = one(w[i], a[i], b[i], &qs);
+                const double ot = one(wd[i], ad[i], bd[i], &qt);
+                if (bit_cast<u32>(os) != bit_cast<u32>(o[i]) || bit_cast<u32>(qs) != bit_cast<u32>(q[i])) { ++bad; }
+                if (bit_cast<u64>(ot) != bit_cast<u64>(od[i]) || bit_cast<u64>(qt) != bit_cast<u64>(qd[i])) { ++bad; }
+            }
+            return bad;
+        }
+    )";
+    std::optional<int64_t> result;
+    const std::vector<LoopVecReport> reports = tracedVecRun(src, result);
+    REQUIRE(*result == 0);
+    if (g_testOptLevel != OptLevel::O2) return;   // the vectorizer is -O2's
+    const LoopVecReport s = reportFor(reports, "picks@");
+    const LoopVecReport d = reportFor(reports, "pickd@");
+    INFO(describe(s) << describe(d));
+    CHECK(s.verdict != LoopVecVerdict::Decline);
+    CHECK(d.verdict != LoopVecVerdict::Decline);
+    CHECK(s.vf == targetLanes(4));
+    CHECK(d.vf == targetLanes(8));
+}
+
 // A rare path behind `a || b || c` (powf: the special inputs tested after the main path), each
 // condition a branch: its lanes are a | b | c, two VPORs -- not a | (~a & b) | (~a & ~b & c),
 // the ANDN chain the edges give (loop-vectorize-or-chain). The unsigned
 // `x - lo >= span` against constants is one compare `x - lo > span - 1`, its complement never made
-// (loop-vectorize-strict-const): three VPXORs, two of them the unsigned compares' sign flips and
-// one the float compare's complement. Against the scalar function bit for bit, the rare lanes
+// (loop-vectorize-strict-const), its sign flip in `lo` (loop-vectorize-flip-fold): one VPXOR, the
+// float compare's complement. Against the scalar function bit for bit, the rare lanes
 // included.
 // An 8-entry table read at a bucket made from a value -- `int(r < 7 ? r : 7)` of r = 8 |x| / |y|,
 // a table atan2's -- is in [0, 7]: x86's min returns its second source when either is a NaN, and
@@ -9370,7 +10439,7 @@ void vecRareOrChainAt(int level) {
     }
     CHECK(countOpAt(level, fn, "vpandn ymm", "vpandnq ymm") == 0);   // no complement chain
     CHECK(countOpAt(level, fn, "vpor ymm", "vporq ymm") == 2);       // a | b | c
-    CHECK(countOpAt(level, fn, "vpxor ymm", "vpxorq ymm") == 3);     // no complement of the >= compares
+    CHECK(countOpAt(level, fn, "vpxor ymm", "vpxorq ymm") == 1);     // the `!` alone, as at 512
 }
 
 TEST_CASE("LoopVec: a rare path behind a || b || c takes the OR of three compares", "[vec][loopvec][exec]") {
@@ -9876,10 +10945,819 @@ TEST_CASE("LoopVec parts: a two-array map loop in parts computes what the scalar
         INFO(describe(r));
         CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
         CHECK(anyContains(r.notes, "2 parts"));
-        // Two parts of the vector's bytes (targetLanes(1)): 64 at 256 bits.
-        const std::string bound = "(|d| >= " + std::to_string(2 * targetLanes(1)) + ")";
+        // Two parts of the vector's bytes (targetLanes(1)): 64 at 256 bits. Both arrays are read
+        // before and after a store to the other, so both sides of d are refused.
+        const int64_t w = 2 * targetLanes(1);
+        const std::string bound = "(d not in [" + std::to_string(-(w - 1)) + ", " + std::to_string(w - 1) + "])";
         CHECK(anyContains(r.checks, bound.c_str()));
     }
+}
+
+// A one-sided overlap check (loop-vectorize-directional-checks, LLVM's diff check): two
+// same-size unit-stride accesses in one straight-line body conflict only where the LATER one
+// reaches into the window ahead of the earlier one. `addrow` loads src before it stores dst (a
+// robots mass matrix row added into its parent's row, which lies before it); `setadd` stores x
+// before it loads y. Each is run with its second operand at every distance -20..20 elements
+// from the first -- the refused side, the side let through at every distance under the window,
+// and d == 0 -- and every length 0..40. Small integers: every result exact.
+static const std::string kDirectionalSrc = std::string(R"(
+    import std;
+    #noinline function addrow(double* dst, const double* src, i64 n) -> void {
+        for 0..n : i { dst[i] = dst[i] + src[i]; }
+    }
+    #noinline function setadd(double* x, double* y, i64 n) -> void {
+        for 0..n : i { x[i] = 7.0; y[i] = y[i] + 1.0; }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        i64 cap = 128;
+        double* x = alloc(8 * cap);
+        i64 h = 13;
+        for 0..41 : n {
+            for (i64 k = -20; k <= 20; ++k) {
+                fill(x, cap, 3);
+                addrow(x +@ 40, x +@ (40 + k), n);
+                h = mix(h, x, cap);
+                fill(x, cap, 5);
+                setadd(x +@ 40, x +@ (40 + k), n);
+                h = mix(h, x, cap);
+            }
+        }
+        free(x);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec directional checks: a one-sided overlap check computes what the scalar loop does",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kDirectionalSrc, 466774722);
+    const Flag* directional = FlagRegistry::instance().find("loop-vectorize-directional-checks");
+    REQUIRE(directional);
+    if (!vecVerdictsApply() || !directional->asBool()) return;
+    for (const char* fn : {"addrow@", "setadd@"}) {
+        const LoopVecReport r = reportFor(reports, fn);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+        // Two parts of the vector's bytes, one side of d: which side depends on which base the
+        // check names first.
+        const int64_t w = 2 * targetLanes(1);
+        const std::string up = "(d not in [0, " + std::to_string(w - 1) + "])";
+        const std::string down = "(d not in [" + std::to_string(-(w - 1)) + ", 0])";
+        CHECK((anyContains(r.checks, up.c_str()) || anyContains(r.checks, down.c_str())));
+    }
+}
+
+// Whether some overlap check in `checks` refuses the difference `d` of its two bases: each prints
+// the range it refuses, "(d not in [lo, hi])".
+static bool checksRefuse(const std::vector<std::string>& checks, int64_t d) {
+    const std::string mark = "(d not in [";
+    for (const std::string& c : checks) {
+        const size_t at = c.find(mark);
+        if (at == std::string::npos) continue;
+        const size_t comma = c.find(", ", at);
+        REQUIRE(comma != std::string::npos);
+        const int64_t lo = std::stoll(c.substr(at + mark.size()));
+        const int64_t hi = std::stoll(c.substr(comma + 2));
+        if (d >= lo && d <= hi) return true;
+    }
+    return false;
+}
+
+// Two rows of eight, k and m, each read in one table and written in another 208 doubles on: the
+// pair of row addresses conflicts at three distances, 0 and the tables' distance either way, and
+// a check refusing everything between them refused every pair of rows there is (a robots L'DL
+// two-row pivot, reported as widened, always ran its scalar loop). Every pair of rows of a table
+// of 26, and rows whose reads lie in the other table: each conflict and each gap between.
+static const std::string kCheckGapsSrc = std::string(R"(
+    import std;
+    #noinline function pivot(double* p, i64 k, i64 m) -> void {
+        for 0..i64(8) : w {
+            const double a = p[k * 8 + w];
+            const double b = p[m * 8 + w];
+            p[208 + k * 8 + w] = a * 2.0;
+            p[208 + m * 8 + w] = b - a;
+        }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        i64 cap = 1024;
+        double* x = alloc(8 * cap);
+        i64 h = 13;
+        for 0..i64(54) : k {
+            for 0..i64(54) : m {
+                fill(x, cap, 3 + k);
+                pivot(x, k, m);
+                h = mix(h, x, cap);
+            }
+        }
+        free(x);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: an overlap check refuses each conflicting distance, not what lies between them",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kCheckGapsSrc, 338996049);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport r = reportFor(reports, "pivot@");
+    INFO(describe(r));
+    CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    CHECK(checksRefuse(r.checks, 0));
+    CHECK(checksRefuse(r.checks, 208 * 8));
+    CHECK(checksRefuse(r.checks, -208 * 8));
+    for (int64_t rows : {1, 12, 25}) {
+        INFO(rows << " rows apart");
+        CHECK(!checksRefuse(r.checks, rows * 64));
+        CHECK(!checksRefuse(r.checks, -rows * 64));
+    }
+}
+
+// Fields of one struct, reached through a pointer: a loop over two of its arrays needs no
+// check, a scalar field stays in a register across a store to an array field, and two pointers
+// to the type are no different. What keeps its check: two places of ONE field, a plain pointer
+// against a field, and fields of two types a union lays over each other. The robots contact
+// solver keeps its working arrays in one struct, and each lane loop checked them pairwise.
+static const std::string kFieldsSrc = std::string(R"(
+    import std;
+    struct Work {
+        i64<32> col;
+        double<208> M;
+        double<64> v;
+        double<64> out;
+        double<8> acc;
+        double scale;
+        i64 n;
+    }
+    struct Near { double<8> pad; double<32> x; }
+    struct Far { double<32> y; double<8> tail; }
+    union Either { near(Near), far(Far) };
+    #noinline function apart(Work* w, i64 k, i64 m) -> void {
+        for 0..i64(8) : i { w.out[k * 8 + i] = w.v[m * 8 + i] * 2.0 + w.M[m * 8 + i]; }
+    }
+    #noinline function scaled(Work* w) -> void {
+        for 0..w.n : i { w.out[i] = w.v[i] * w.scale; }
+    }
+    #noinline function two(Work* a, Work* b, i64 n) -> void {
+        for 0..n : i { a.out[i] = b.v[i] + 1.0; }
+    }
+    #noinline function same(Work* w, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { w.v[k + i] = w.v[m + i] + 1.0; }
+    }
+    #noinline function plain(Work* w, const double* p, i64 n) -> void {
+        for 0..n : i { w.out[i] = p[i] + 1.0; }
+    }
+    #noinline function laid(Either* u, i64 k, i64 n) -> void {
+        for 0..n : i { u.near.x[k + i] = u.far.y[i] + 1.0; }
+    }
+    #noinline function walk(Work* w, int turns) -> double {
+        double s = 0.0;
+        double* p = &w.v[0];
+        for 0..turns : t {
+            w.v[0] = double(t) + s;
+            w.out[0] = 3.0;
+            s = s + *p;
+            p =@ (t % 2 == 0) ? &w.out[0] : &w.v[0];
+        }
+        return s;
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        Work* w = alloc(2 * sizeof<Work>());
+        const i64 cap = i64(2 * sizeof<Work>() / 8);
+        double* all = double*(w);
+        Either* u = alloc(sizeof<Either>());
+        double* un = double*(u);
+        i64 h = 13;
+        for 0..i64(8) : k {
+            for 0..i64(8) : m {
+                fill(all, cap, 3 + k);
+                w.scale = 3.0;
+                w.n = 40 + m;
+                apart(w, k, m);
+                scaled(w);
+                two(w, w, 50);
+                two(w, w +@ 1, 50);
+                same(w, k, m);
+                plain(w, &w.out[m], 40);
+                plain(w, &w.v[k], 40);
+                w.n = 5;
+                h = mix(h, all, cap);
+                fill(un, 40, 2 + m);
+                laid(u, k, 20);
+                h = mix(h, un, 40);
+                h = h * 31 + i64(walk(w, int(k + m)));
+            }
+        }
+        free(w); free(u);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: the fields of one struct never meet, whatever their arrays are indexed by",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kFieldsSrc, 477104646);
+    if (!vecVerdictsApply()) return;
+    for (const char* free : {"apart@", "scaled@", "two@"}) {
+        const LoopVecReport r = reportFor(reports, free);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::Widen);
+        CHECK(r.checks.empty());
+    }
+    for (const char* checked : {"same@", "plain@", "laid@"}) {
+        const LoopVecReport r = reportFor(reports, checked);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    }
+}
+
+// Structs inside a struct. Free of a check: an array of the outer struct against one of an inner,
+// the same array of two inner ones, and an inner struct's array through a pointer to it against
+// another of its arrays. Checked: one array twice, two elements of an array of structs (the
+// indices may be equal), the outer struct's array against a pointer to an inner struct (which
+// may point anywhere the types allow), and the two arms of a union that is a field.
+static const std::string kNestedFieldsSrc = std::string(R"(
+    import std;
+    struct Inner { double<64> a; double<64> b; }
+    struct Near { double<8> pad; double<32> x; }
+    struct Far { double<32> y; double<8> tail; }
+    union Either { near(Near), far(Far) };
+    struct Outer {
+        Inner one;
+        Inner two;
+        double<64> own;
+        Inner<3> rows;
+        Either either;
+    }
+    #noinline function outer_inner(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.own[k + i] = o.one.a[m + i] + 1.0; }
+    }
+    #noinline function twins(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.two.a[k + i] = o.one.a[m + i] + 1.0; }
+    }
+    #noinline function row_field(Outer* o, i64 r, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.own[k + i] = o.rows[r].b[m + i] + 1.0; }
+    }
+    #noinline function pointed(Outer* o, const Inner* p, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.one.b[k + i] = p.a[m + i] + 1.0; }
+    }
+    #noinline function once(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.one.a[k + i] = o.one.a[m + i] + 1.0; }
+    }
+    #noinline function two_rows(Outer* o, i64 r, i64 q, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.rows[r].a[k + i] = o.rows[q].a[m + i] + 1.0; }
+    }
+    #noinline function own_pointed(Outer* o, const Inner* p, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.own[k + i] = p.a[m + i] + 1.0; }
+    }
+    #noinline function arms(Outer* o, i64 k, i64 m) -> void {
+        for 0..i64(16) : i { o.either.near.x[k + i] = o.either.far.y[m + i] + 1.0; }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        Outer* o = alloc(sizeof<Outer>());
+        const i64 cap = i64(sizeof<Outer>() / 8);
+        double* all = double*(o);
+        i64 h = 13;
+        for 0..i64(12) : k {
+            for 0..i64(12) : m {
+                fill(all, cap, 3 + k);
+                outer_inner(o, k, m);
+                twins(o, k, m);
+                row_field(o, m % 3, k, m);
+                pointed(o, &o.one, k, m);
+                pointed(o, &o.rows[k % 3], k, m);
+                once(o, k, m);
+                two_rows(o, k % 3, m % 3, k, m);
+                own_pointed(o, &o.two, k, m);
+                arms(o, k, m);
+                h = mix(h, all, cap);
+            }
+        }
+        free(o);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: a field of a struct inside a struct never meets the outer struct's other fields",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kNestedFieldsSrc, 222779600);
+    if (!vecVerdictsApply()) return;
+    for (const char* free : {"outer_inner@", "twins@", "row_field@", "pointed@"}) {
+        const LoopVecReport r = reportFor(reports, free);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::Widen);
+        CHECK(r.checks.empty());
+    }
+    for (const char* checked : {"once@", "two_rows@", "own_pointed@", "arms@"}) {
+        const LoopVecReport r = reportFor(reports, checked);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    }
+}
+
+// Two arms of a union hold one struct type at different offsets, so near.c.x and far.c.y are the
+// same bytes: a field of an arm says nothing beside another arm's. The union is an object of its
+// own and a field of a struct, whose other fields still need no check.
+static const std::string kUnionArmsSrc = std::string(R"(
+    import std;
+    struct C { double<32> x; double<32> y; }
+    struct Near { double<32> pad; C c; }
+    struct Far { C c; double<32> tail; }
+    union Either { near(Near), far(Far) };
+    struct Holder { double<64> own; Either either; }
+    #noinline function arms(Either* u, i64 k, i64 m, i64 n) -> void {
+        for 0..n : i { u.near.c.x[k + i] = u.far.c.y[m + i] + 1.0; }
+    }
+    #noinline function held_arms(Holder* h, i64 k, i64 m, i64 n) -> void {
+        for 0..n : i { h.either.near.c.x[k + i] = h.either.far.c.y[m + i] + 1.0; }
+    }
+    #noinline function beside(Holder* h, i64 k, i64 m, i64 n) -> void {
+        for 0..n : i { h.own[k + i] = h.either.far.c.y[m + i] + 1.0; }
+    }
+    #noinline function reread(Either* u) -> double {
+        u.near.c.x[0] = 1.0;
+        const double before = u.far.c.y[0];
+        u.near.c.x[0] = 2.0;
+        return before * 10.0 + u.far.c.y[0];
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        Holder* o = alloc(sizeof<Holder>());
+        const i64 cap = i64(sizeof<Holder>() / 8);
+        double* all = double*(o);
+        i64 h = 13;
+        for 0..i64(12) : k {
+            for 0..i64(12) : m {
+                fill(all, cap, 3 + k);
+                arms(&o.either, k, m, 20);
+                held_arms(o, m, k, 20);
+                beside(o, k, m, 20);
+                h = mix(h, all, cap);
+                if (reread(&o.either) != 12.0) { return -1; }
+            }
+        }
+        free(o);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: a field of one union arm may meet any field of another",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kUnionArmsSrc, 785824127);
+    if (!vecVerdictsApply()) return;
+    for (const char* checked : {"arms@", "held_arms@"}) {
+        const LoopVecReport r = reportFor(reports, checked);
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    }
+    const LoopVecReport r = reportFor(reports, "beside@");
+    INFO(describe(r));
+    CHECK(r.verdict == LoopVecVerdict::Widen);
+}
+
+// Two structs behind two pointers, three arrays read in one and three written in the other: their
+// accesses conflict at five distances, which are asked as one range first (merge-checks). The
+// calls lie apart (outside that range), overlap (a refused distance, the scalar loop), and lie
+// inside the range between two refused distances, where each check decides by itself.
+static const std::string kMergedChecksSrc = std::string(R"(
+    import std;
+    struct In { double<128> a; double<128> b; double<128> c; }
+    struct Out { double<128> x; double<128> y; double<128> z; }
+    #noinline function fields(Out* o, const In* p, i64 k, i64 m) -> void {
+        for 0..i64(8) : w {
+            const double a = p.a[k * 8 + w];
+            const double b = p.b[k * 8 + w];
+            const double c = p.c[k * 8 + w];
+            o.x[m * 8 + w] = a + b;
+            o.y[m * 8 + w] = b - c;
+            o.z[m * 8 + w] = c * 2.0 - a;
+        }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        const i64 cap = 1024;
+        double* x = alloc(8 * cap);
+        i64 h = 13;
+        for 0..i64(16) : k {
+            for 0..i64(16) : m {
+                fill(x, cap, 3 + k);
+                fields(Out*(x +@ 512), In*(x), k, m);
+                fields(Out*(x), In*(x +@ 512), k, m);
+                h = mix(h, x, cap);
+                fill(x, cap, 5 + m);
+                fields(Out*(x +@ (8 * m)), In*(x +@ (k - 8 + 16)), k, m);
+                h = mix(h, x, cap);
+                fill(x, cap, 7);
+                fields(Out*(x +@ 192), In*(x), k, m);
+                fields(Out*(x +@ 128), In*(x +@ 1), k, m);
+                h = mix(h, x, cap);
+            }
+        }
+        free(x);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: the distances refused for two objects are asked as one range first",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kMergedChecksSrc, 730264665);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport r = reportFor(reports, "fields@");
+    INFO(describe(r));
+    CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    CHECK(r.checks.size() == 5);
+    CHECK(anyContains(r.notes, "5 overlap checks asked as 1 first"));
+    // Two rows of one table lie between its refused distances, so their checks stay apart.
+    const LoopVecReport rows = reportFor(requireScalarResult(kCheckGapsSrc, 338996049), "pivot@");
+    INFO(describe(rows));
+    CHECK(rows.checks.size() > 1);
+    CHECK(!anyContains(rows.notes, "asked as"));
+}
+
+// A global named by several address instructions is one base (global-names): rows a constant
+// distance apart need no check, and `g[i] += x`, whose load and store are one address, ran its
+// scalar loop on every entry behind a check of that address against itself. `shifted` moves rows
+// of the global a run-time distance and keeps its check.
+static const std::string kGlobalRowsSrc = std::string(R"(
+    import std;
+    double<512> g_rows;
+    #noinline function rows(const double* p, i64 n) -> void {
+        for 0..n : b {
+            const i64 ib = 3 * b;
+            for 0..i64(8) : w {
+                g_rows[(ib + 0) * 8 + w] = p[w] + double(b);
+                g_rows[(ib + 1) * 8 + w] = p[8 + w] - p[w];
+                g_rows[(ib + 2) * 8 + w] = p[w] * 2.0;
+            }
+        }
+    }
+    #noinline function added(const i64* parent, i64 n) -> void {
+        for (i64 b = n - 1; b >= 1; b -= 1) {
+            const i64 ip = 6 * parent[b];
+            const i64 ib = 6 * b;
+            for 0..i64(6) : c {
+                for 0..i64(8) : w { g_rows[(ip + c) * 8 + w] += g_rows[(ib + c) * 8 + w]; }
+            }
+        }
+    }
+    #noinline function shifted(i64 k, i64 m) -> void {
+        for 0..i64(16) : w { g_rows[k + w] = g_rows[m + w] + 1.0; }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        const i64 cap = 128;
+        double* x = alloc(8 * cap);
+        i64<8> parent;
+        for 0..8 : i { parent[i] = i64(i == 0 ? 0 : (i - 1) / 2); }
+        i64 h = 13;
+        for 0..i64(12) : k {
+            fill(x, cap, 3 + k);
+            rows(x, 20);
+            rows(&g_rows[k], 4);
+            h = mix(h, &g_rows[0], 512);
+            fill(&g_rows[0], 512, k);
+            added(&parent[0], 8);
+            h = mix(h, &g_rows[0], 512);
+            parent[5] = 5;
+            fill(&g_rows[0], 512, k);
+            added(&parent[0], 8);
+            parent[5] = 2;
+            shifted(k, 6);
+            shifted(200, k);
+            h = mix(h, &g_rows[0], 512);
+        }
+        free(x);
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: a global's rows are one object, whichever instruction made its address",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kGlobalRowsSrc, 645384192);
+    if (!vecVerdictsApply()) return;
+    int seen = 0;
+    for (const LoopVecReport& r : reports) {
+        if (r.verdict == LoopVecVerdict::Decline) continue;
+        INFO(describe(r));
+        if (r.function.rfind("rows@", 0) == 0) {
+            ++seen;
+            CHECK(r.checks.size() == 1);   // the pointer against the global
+        } else if (r.function.rfind("added@", 0) == 0) {
+            ++seen;
+            CHECK(r.checks.size() == 1);   // the parent's row against the child's
+        } else if (r.function.rfind("shifted@", 0) == 0) {
+            ++seen;
+            CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+        }
+    }
+    CHECK(seen >= 3);
+}
+
+// The matrices of an outer-widened nest in a global: its address, made in the loop that uses it,
+// is no value the outer loop computes. `within` writes the product into the matrix it reads, at
+// run-time offsets: apart, on top of each other, and partly so (the range check's scalar nest).
+static const std::string kGlobalNestSrc = std::string(R"(
+    import std;
+    double<4096> g_m;
+    double<4096> g_o;
+    #noinline function product(i64 n) -> void {
+        for 0..n : i {
+            for 0..n : j {
+                double s = 0.0;
+                for 0..n : k { s += g_m[i * n + k] * g_m[k * n + j]; }
+                g_o[i * n + j] = s;
+            }
+        }
+    }
+    #noinline function within(i64 a, i64 b, i64 n) -> void {
+        for 0..n : i {
+            for 0..n : j {
+                double s = 0.0;
+                for 0..n : k { s += g_m[a + i * n + k] * g_m[a + k * n + j]; }
+                g_m[b + i * n + j] = s;
+            }
+        }
+    }
+)") + kFillMixFns + R"(
+    function main() -> int {
+        i64 h = 13;
+        const i64<6> sizes = [1, 3, 8, 17, 33, 40];
+        for 0..6 : t {
+            const i64 n = sizes[t];
+            fill(&g_m[0], 4096, n);
+            product(n);
+            h = mix(h, &g_o[0], n * n);
+            fill(&g_m[0], 4096, n);
+            within(0, 2048, n);
+            h = mix(h, &g_m[0], 4096);
+            fill(&g_m[0], 4096, n % 2);
+            within(7, 7 + n, n / 6);
+            within(5, 5, n / 6);
+            h = mix(h, &g_m[0], 200);
+        }
+        return int(h & 0x3FFFFFFF);
+    }
+)";
+
+TEST_CASE("LoopVec: an outer nest over a global's rows widens", "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kGlobalNestSrc, 158142050);
+    if (!vecVerdictsApply()) return;
+    for (const char* fn : {"product@", "within@"}) {
+        std::string given;
+        bool outer = false;
+        for (const LoopVecReport& r : reports) {
+            if (r.function.rfind(fn, 0) != 0) continue;
+            given += "\n" + describe(r);
+            outer = outer || (r.verdict != LoopVecVerdict::Decline && anyContains(r.notes, "outer loop over"));
+        }
+        INFO(given);
+        CHECK(outer);
+    }
+}
+
+// The loop around a lane loop: once the lanes are one vector, what the rows read and accumulate
+// at one address stays in registers (licm-vector-memory). `rows` is the shape that should; the
+// others are where a vector kept across the loop would be wrong, compared against the scalar run:
+// an accumulator inside the array the rows read, a loop left early, one that never runs.
+static const char* kLaneAccumulatorSrc = R"(
+    import string;
+    struct Lanes { double<8> acc; double<256> m; double<8> x; i64<8> n; i64<256> k; float<16> f; float<256> g; }
+    Lanes g_s;
+
+    #noinline function rows(Lanes* s, int n) -> void {
+        for 0..n : k { for 0..8 : w { s.acc[w] += s.m[k * 8 + w] * s.x[w]; } }
+    }
+    #noinline function inside(Lanes* s, int n, int at) -> void {
+        for 0..n : k { for 0..8 : w { s.m[at + w] += s.m[k * 8 + w] * s.x[w]; } }
+    }
+    #noinline function leave_past(Lanes* s, int n, double stop) -> int {
+        for 0..n : k {
+            for 0..8 : w { s.acc[w] += s.m[k * 8 + w]; }
+            if (s.acc[3] > stop) { return k; }
+        }
+        return -1;
+    }
+    #noinline function counts(Lanes* s, int n) -> void {
+        for 0..n : k { for 0..8 : w { s.n[w] += s.k[k * 8 + w]; } }
+    }
+    #noinline function floats(Lanes* s, int n) -> void {
+        for 0..n : k { for 0..16 : w { s.f[w] += s.g[k * 16 + w]; } }
+    }
+
+    function main() -> int {
+        Lanes* s = &g_s;
+        for 0..8 : w { s.acc[w] = 1.0; s.x[w] = 0.5 + w; s.n[w] = i64(w); }
+        for 0..16 : w { s.f[w] = 2.0f; }
+        for 0..256 : i { s.m[i] = (i * 7) % 11; s.k[i] = (i * 5) % 13; s.g[i] = float((i * 3) % 7); }
+        i64 h = 0;
+        const int<4> trips = [32, 0, 1, 7];
+        for 0..4 : t {
+            const int n = trips[t];
+            rows(s, n);
+            inside(s, n % 9, 24);
+            inside(s, n % 5, 3);
+            h = h * 31 + leave_past(s, n, 900.0);
+            counts(s, n);
+            floats(s, n / 2);
+        }
+        for 0..8 : w { h = h * 31 + i64(s.acc[w] * 4.0) + s.n[w] * 7; }
+        for 0..16 : w { h = h * 31 + i64(s.f[w]); }
+        for 0..64 : i { h = h * 31 + i64(s.m[i] * 4.0); }
+        return int(h % 1000000007);
+    }
+)";
+TEST_CASE("LoopVec: what the rows around a lane loop accumulate stays in a register", "[vec][loopvec][licm]") {
+    if (g_testOptLevel != OptLevel::O2) return;
+    requireScalarResult(kLaneAccumulatorSrc, 987956870);
+    if (!vecVerdictsApply()) return;
+    const std::string dump = codeDumpOf(kLaneAccumulatorSrc, "asm");
+    // One write-back an exit, none in the loop, whose rows then touch memory once each: every
+    // access of `rows` at a displacement without an index is outside the loop.
+    for (const char* fn : {"rows@", "counts@", "floats@"}) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(fn << ":\n" << body);
+        REQUIRE(!body.empty());
+        const size_t loop = body.find("rangefor.body.us");
+        REQUIRE(loop != std::string::npos);
+        const std::string inLoop = body.substr(loop, body.find("vec.loop.exit", loop) - loop);
+        for (const char* store : {"vmovupd [", "vmovups [", "vmovdqu [", "vmovdqu64 ["})
+            CHECK(countOf(inLoop, store) == 0);
+    }
+}
+
+// Two global arrays are two objects: no overlap check between them (alias-distinct-globals).
+// `within` moves one array onto itself at a run-time distance and keeps its check.
+static const char* kGlobalsSrc = R"(
+    import string;
+    double<256> g_a;
+    double<256> g_b;
+    double<256> g_c;
+    #noinline function apart(int n) -> void { for 0..n : i { g_a[i] = g_b[i] + 2.0 * g_c[i]; } }
+    #noinline function within(int n, int k) -> void { for 0..n : i { g_a[i] = g_a[i + k] + 1.0; } }
+    function main() -> int {
+        for 0..256 : i { g_b[i] = i; g_c[i] = 1.0; }
+        apart(256);
+        within(200, 0); within(200, 3); within(200, 40);
+        double h = 0.0;
+        for 0..256 : i { h = h + g_a[i] * double(i % 7 + 1); }
+        return int(h);
+    }
+)";
+TEST_CASE("LoopVec: two global arrays need no overlap check", "[vec][loopvec][alias]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(kGlobalsSrc, 167812);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport apart = reportFor(reports, "apart@");
+    INFO(describe(apart));
+    CHECK(apart.verdict == LoopVecVerdict::Widen);
+    CHECK(apart.checks.empty());
+    const std::vector<LoopVecReport> within = reportsOf(reports, "within@");   // a versioned loop: two
+    CHECK(!within.empty());
+    for (const LoopVecReport& r : within) {
+        INFO(describe(r));
+        CHECK(r.verdict == LoopVecVerdict::WidenWithCheck);
+    }
+}
+
+// A local zeroed or copied in a function of wide vectors, one element then written and the whole
+// read back: the fill and the copy move the function's width (wide-block-moves), whose stores the
+// wide loads can be forwarded from. `tail` ends in 32, 16, 8 and 4 bytes; `plain` holds no wide
+// vector and keeps 16.
+static const char* kWideMovesSrc = R"(
+    import string;
+    struct Row { double<32> v; }
+    struct Odd { double<14> v; double x; float y; }
+    struct Out { Row a; double<32> sum; double<64> v; double<64> in; Odd odd; }
+    Out g_o;
+    #noinline function zeroed(Out* o, size_t at) -> void {
+        double<64> t;
+        t[at] = 1.0;
+        for 0..64 : i { o.v[i] = o.v[i] + t[i] * o.in[i]; }
+    }
+    #noinline function copied(Out* o, size_t at) -> void {
+        Row t = o.a;
+        t.v[at] = 1.0;
+        for 0..32 : i { o.sum[i] = o.sum[i] + t.v[i]; }
+    }
+    #noinline function tail(Out* o, size_t at) -> double {
+        Odd t = o.odd;
+        t.v[at] = 3.0;
+        for 0..8 : i { o.sum[i] = o.sum[i] + t.v[i]; }
+        return t.x + double(t.y) + t.v[13];
+    }
+    #noinline function plain(Out* o, Out* from) -> void { o.odd = from.odd; }
+    function main() -> int {
+        Out* o = &g_o;
+        for 0..64 : i { o.in[i] = i; }
+        for 0..32 : i { o.a.v[i] = i * 2; }
+        for 0..14 : i { o.odd.v[i] = i + 1; }
+        o.odd.x = 5.0; o.odd.y = 7.0f;
+        double h = 0.0;
+        for 0..64 : k { zeroed(o, k); copied(o, k % 32); h += tail(o, k % 14); }
+        Out other;
+        plain(&other, o);
+        for 0..64 : i { h = h + o.v[i] * double(i % 5 + 1); }
+        for 0..32 : i { h = h + o.sum[i] * double(i % 3 + 1); }
+        return int(h + other.odd.x + double(other.odd.y) + other.odd.v[13]);
+    }
+)";
+TEST_CASE("LoopVec: a wide function zeroes and copies its locals at its own width", "[vec][loopvec][codegen]") {
+    if (g_testOptLevel != OptLevel::O2) return;
+    requireScalarResult(kWideMovesSrc, 133886);
+    if (!vecVerdictsApply()) return;
+    const std::string dump = codeDumpOf(kWideMovesSrc, "asm");
+    for (const char* fn : {"zeroed@", "copied@"}) {
+        const std::string body = functionAsm(dump, fn);
+        INFO(fn << ":\n" << body);
+        REQUIRE(!body.empty());
+        CHECK(countOf(body, "], xmm") <= 1);   // the one element written
+        CHECK(countOf(body, "vzeroupper") == 1);
+    }
+    const std::string plain = functionAsm(dump, "plain@");
+    INFO(plain);
+    REQUIRE(!plain.empty());
+    CHECK(countOf(plain, "ymm") + countOf(plain, "zmm") == 0);
+}
+
+// Rows of a constant trip, added into another row of the same buffer: `add<T>` for every trip
+// from 3 to 33 doubles and `iadd<T>` for dwords, the second row at every distance -12..12 from
+// the first, so each side of the overlap check runs. `accum` is a robots mass matrix's
+// backward accumulation: a local buffer filled a row at a time, each row then added into its
+// parent's, which a run-time index names. Small integers: every result exact.
+static std::string shortTripSrc() {
+    std::string fns, calls;
+    for (int t = 3; t <= 33; ++t) {
+        const std::string n = std::to_string(t);
+        fns += "#noinline function add" + n + "(double* d, const double* s) -> void { for 0.." + n +
+               " : i { d[i] = d[i] + s[i]; } }\n";
+        fns += "#noinline function iadd" + n + "(int* d, const int* s) -> void { for 0.." + n +
+               " : i { d[i] = d[i] + s[i]; } }\n";
+        // A function a trip: all of them in main is one 190-loop function, a minute to compile.
+        fns += "#noinline function run" + n + "(double* x, int* q, i64 cap, i64 k, i64 h0) -> i64 {\n"
+               "i64 h = h0; fill(x, cap, 3); add" + n + "(x +@ 40, x +@ (40 + k)); h = mix(h, x, cap);\n"
+               "for 0..cap : i { q[i] = int(i % 11); } iadd" + n + "(q +@ 40, q +@ (40 + k));\n"
+               "for 0..cap : i { h = h * 31 + i64(q[i]); } return h; }\n";
+        calls += "h = run" + n + "(x, q, cap, k, h);\n";
+    }
+    return "import std;\n" + fns + R"(
+        #noinline function accum(const i64* parent, const double* src, i64 nl, double* out) -> void {
+            double<80> row = noinit;
+            for 0..nl : b {
+                for 0..10 : c { row[b * 10 + i64(c)] = src[b * 10 + i64(c)]; }
+            }
+            for (i64 b = nl - 1; b >= 1; b = b - 1) {
+                const i64 p = parent[b];
+                for 0..10 : c { row[p * 10 + i64(c)] = row[p * 10 + i64(c)] + row[b * 10 + i64(c)]; }
+            }
+            for 0..nl : b {
+                for 0..10 : c { out[b * 10 + i64(c)] = row[b * 10 + i64(c)]; }
+            }
+        }
+    )" + kFillMixFns + R"(
+        function main() -> int {
+            i64 cap = 96;
+            double* x = alloc(8 * cap);
+            double* y = alloc(8 * cap);
+            int* q = alloc(4 * cap);
+            i64 h = 13;
+            for (i64 k = -12; k <= 12; ++k) {
+    )" + calls + R"(
+            }
+            i64<8> parent = [-1, 0, 0, 2, 1, 4, 2, 6];
+            fill(x, cap, 5);
+            fill(y, cap, 1);
+            accum(&parent[0], x, 8, y);
+            h = mix(h, y, cap);
+            free(x); free(y); free(q);
+            return int(h & 0x3FFFFFFF);
+        }
+    )";
+}
+
+TEST_CASE("LoopVec: a short constant trip takes the vector width that fits it",
+          "[vec][loopvec][vec-differential]") {
+    const std::vector<LoopVecReport> reports = requireScalarResult(shortTripSrc(), 891700905);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport ten = reportFor(reports, "add10@");
+    INFO(describe(ten));
+    CHECK(ten.verdict == LoopVecVerdict::WidenWithCheck);
+    CHECK(ten.vf == 4);                              // 512 bits: one vector and a two-lane tail
+    const LoopVecReport sixteen = reportFor(reports, "add16@");
+    INFO(describe(sixteen));
+    CHECK(sixteen.vf == targetLanes(8));             // whole vectors at either width
+    const LoopVecReport long33 = reportFor(reports, "add33@");
+    INFO(describe(long33));
+    CHECK(long33.vf == targetLanes(8));
+    // Whole vectors are run whole: a zmm vector iteration of two would leave one to a masked tail.
+    for (const char* fn : {"add8@", "add24@"}) {
+        const LoopVecReport whole = reportFor(reports, fn);
+        INFO(describe(whole));
+        CHECK(anyContains(whole.notes, targetLanes(8) == 8 ? "1 parts" : "2 parts"));
+    }
+    // The accumulation's rows stay memory whatever unrolls: it widens, not left to the unroller.
+    bool widened = false;
+    for (const LoopVecReport& r : reportsOf(reports, "accum@"))
+        if (r.verdict == LoopVecVerdict::WidenWithCheck && r.vf == 4) widened = true;
+    CHECK(widened);
 }
 
 // A second load of an address the vector iteration already loaded takes that load's vector
@@ -10113,6 +11991,62 @@ TEST_CASE("LoopVec: a body whose branches form a DAG, not a nest, widens", "[vec
     INFO(describe(d));
     CHECK(d.verdict != LoopVecVerdict::Decline);
     CHECK(d.vf == targetLanes(4));
+}
+
+// Filters: a count stepped in one arm and read only to address stores there (VecPlan::Reduction::
+// filter). `kept` packs its lanes; the rest decline: `reads` adds the count up in the loop, `twos`
+// steps it by two, and `always` stores at it on every iteration, where the next store overwrites
+// an element not kept. scripts/selftests/filter_loop_selftest.phorm runs every trip and element.
+static const char* kVecFilterSrc = R"(
+    #noinline function kept(int* o, const int* a, i64 n, int t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] > t) { o[k] = a[i]; ++k; } }
+        return k;
+    }
+    #noinline function reads(int* o, const int* a, i64 n, int t, i64* sum) -> i64 {
+        i64 k = 0;
+        i64 s = 0;
+        for 0..n : i { if (a[i] > t) { o[k] = a[i]; s += k; ++k; } }
+        *sum = s;
+        return k;
+    }
+    #noinline function twos(int* o, const int* a, i64 n, int t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { if (a[i] > t) { o[k] = a[i]; k += 2; } }
+        return k;
+    }
+    #noinline function always(int* o, const int* a, i64 n, int t) -> i64 {
+        i64 k = 0;
+        for 0..n : i { o[k] = a[i]; if (a[i] > t) { ++k; } }
+        return k;
+    }
+    function main() -> int {
+        int<40> a;
+        int<80> o;
+        for 0..40 : i { a[i] = int(i * 7 % 40); }          // 0..39, each once: 20 of them above 19
+        int bad = 0;
+        if (kept(o.begin(), a.begin(), 40, 19) != 20 || o[0] != 21 || o[19] != 33) { bad += 1; }
+        i64 sum = 0;
+        if (reads(o.begin(), a.begin(), 40, 19, &sum) != 20 || sum != 190) { bad += 2; }
+        if (twos(o.begin(), a.begin(), 40, 19) != 40 || o[2] != 28 || o[38] != 33) { bad += 4; }
+        if (always(o.begin(), a.begin(), 40, 19) != 20 || o[0] != 21 || o[19] != 33) { bad += 8; }
+        return bad;
+    }
+)";
+
+TEST_CASE("LoopVec: a loop that keeps some elements packs each vector's kept lanes", "[vec][loopvec][vec-differential]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the SSA loop pipeline is -O2
+    const std::vector<LoopVecReport> reports = requireScalarResult(kVecFilterSrc, 0);
+    if (!vecVerdictsApply()) return;
+    const LoopVecReport kept = reportFor(reports, "kept@");
+    INFO(describe(kept));
+    CHECK(kept.verdict == LoopVecVerdict::WidenWithCheck);   // `o` apart from `a`
+    CHECK(kept.vf == targetLanes(4));
+    for (const char* fn : {"reads@", "twos@", "always@"}) {
+        const LoopVecReport d = reportFor(reports, fn);
+        INFO(describe(d));
+        CHECK(d.verdict == LoopVecVerdict::Decline);
+    }
 }
 
 // An 8-byte struct passed BY VALUE to an inline function, and on from it to another: the inliner
@@ -10668,4 +12602,195 @@ TEST_CASE("SLP: a loop SLP vectorized is unrolled after it", "[vec][slp][exec]")
     if (fn.empty()) return;
     INFO(fn);
     CHECK(countOf(innermostLoopLines(fn), "vmovupd [") >= 8);
+}
+
+// One function a load order and a sign pattern of `lanes` elements of `ty`: `o[l] = a[order[l]] *
+// b[l] + c[l]` for each order, `o[l] = c[l] +- a[l] * b[l]` for each pattern, and `m<k>`, both at
+// once with `o` one of its own inputs. main checks each lane against the operation done alone
+// (`#noinline`, so scalar), on small whole numbers, exact however a product fuses.
+static std::string slpShuffleSrc(const char* ty, int lanes, const std::vector<std::vector<int>>& orders,
+                                 const std::vector<uint32_t>& signs) {
+    const std::string T = ty;
+    std::string fns = "#noinline function one(" + T + " x, " + T + " y, " + T + " z, bool sub) -> " + T +
+                      " { return sub ? z - x * y : z + x * y; }\n";
+    std::string checks;
+    auto emit = [&](const std::string& name, const std::vector<int>& order, uint32_t sub, bool inPlace) {
+        const std::string ps = "const " + T + "* a, const " + T + "* b, const " + T + "* c, " + T + "* o";
+        fns += "#noinline function " + name + "(" + ps + ") -> void {\n";
+        std::string stores;
+        for (int l = 0; l < lanes; ++l) {
+            const std::string i = std::to_string(l);
+            fns += "    const " + T + " v" + i + " = c[" + i + "] " + (sub >> l & 1 ? "-" : "+") + " a[" +
+                   std::to_string(order[static_cast<size_t>(l)]) + "] * b[" + i + "];\n";
+            stores += "    o[" + i + "] = v" + i + ";\n";
+        }
+        fns += stores + "}\n";
+        checks += "    reset(&a[0], &b[0], &c[0], &o[0]);\n";
+        for (int l = 0; l < lanes; ++l)
+            checks += "    w[" + std::to_string(l) + "] = one(a[" + std::to_string(order[static_cast<size_t>(l)]) + "], b[" +
+                      std::to_string(l) + "], c[" + std::to_string(l) + "], " + (sub >> l & 1 ? "true" : "false") + ");\n";
+        const std::string out = inPlace ? "a" : "o";
+        checks += "    " + name + "(&a[0], &b[0], &c[0], &" + out + "[0]);\n    for 0.." + std::to_string(lanes) +
+                  " : i { if (" + out + "[i] != w[i]) { bad += 1; } }\n";
+    };
+    std::vector<int> same;
+    for (int l = 0; l < lanes; ++l) same.push_back(l);
+    for (size_t k = 0; k < orders.size(); ++k) emit("p" + std::to_string(k), orders[k], 0, false);
+    for (size_t k = 0; k < signs.size(); ++k) emit("s" + std::to_string(k), same, signs[k], false);
+    for (size_t k = 0; k < orders.size(); ++k)
+        emit("m" + std::to_string(k), orders[k], signs[k % signs.size()], true);
+    const std::string n = std::to_string(lanes), arr = T + "<" + n + "> ";
+    return fns + "#noinline function reset(" + T + "* a, " + T + "* b, " + T + "* c, " + T + "* o) -> void {\n" +
+           "    for 0.." + n + " : i { a[i] = " + T + "(int(i) * 3 + 2); b[i] = " + T + "(5 - int(i) * 2); c[i] = " + T +
+           "(int(i) * int(i) + 1); o[i] = " + T + "(0); }\n}\n" + "function main() -> int {\n    int bad = 0;\n    " +
+           arr + "a = noinit;\n    " + arr + "b = noinit;\n    " + arr + "c = noinit;\n    " + arr + "o = noinit;\n    " +
+           arr + "w = noinit;\n" + checks + "    return bad;\n}\n";
+}
+
+static std::vector<std::vector<int>> allOrders(int lanes) {
+    std::vector<int> o;
+    for (int l = 0; l < lanes; ++l) o.push_back(l);
+    std::vector<std::vector<int>> all;
+    do all.push_back(o);
+    while (std::next_permutation(o.begin(), o.end()));
+    return all;
+}
+
+// Loads out of address order are one vector load shuffled (slp-permute), and adds mixed with
+// subtracts one packed add with the subtracting lanes' product negated (slp-alternate): LLVM's
+// ReorderIndices and its alternate opcodes.
+TEST_CASE("SLP: every order of four loads and every mix of add and subtract keeps its lanes", "[vec][loopvec][slp][exec]") {
+    std::vector<uint32_t> signs;
+    for (uint32_t s = 0; s < 16; ++s) signs.push_back(s);
+    const std::vector<std::vector<int>> orders = allOrders(4);
+    for (const char* ty : {"double", "float"}) {
+        INFO(ty);
+        const std::string dump = asmOfZeroExit(slpShuffleSrc(ty, 4, orders, signs));
+        if (g_testOptLevel != OptLevel::O2) continue;
+        const bool d = std::string(ty) == "double";
+        const char* scalarMul = d ? "mulsd" : "mulss";
+        for (size_t k = 0; k < orders.size(); ++k)
+            for (const char* f : {"p", "m"}) {
+                const std::string fn = functionAsm(dump, (f + std::to_string(k) + "@").c_str());
+                INFO(fn);
+                CHECK(countOf(fn, scalarMul) + countOf(fn, d ? "13sd" : "13ss") + countOf(fn, d ? "31sd" : "31ss") == 0);
+            }
+        for (size_t k = 0; k < signs.size(); ++k) {
+            const std::string fn = functionAsm(dump, ("s" + std::to_string(k) + "@").c_str());
+            INFO(fn);
+            CHECK(countOf(fn, "vxorps") == (signs[k] == 0 || signs[k] == 15 ? 0 : 1));
+            CHECK(countOf(fn, scalarMul) == 0);
+        }
+    }
+}
+
+// Eight lanes: a zmm of doubles or a ymm of floats where the target has it, narrower trees where
+// no one shuffle makes the order.
+TEST_CASE("SLP: eight lanes in other orders and mixed signs keep their values", "[vec][loopvec][slp][exec]") {
+    const std::vector<std::vector<int>> orders = {
+        {1, 0, 3, 2, 5, 4, 7, 6}, {3, 2, 1, 0, 7, 6, 5, 4}, {2, 0, 3, 1, 6, 4, 7, 5}, {7, 6, 5, 4, 3, 2, 1, 0},
+        {4, 5, 6, 7, 0, 1, 2, 3}, {0, 1, 3, 2, 4, 5, 6, 7}, {5, 1, 7, 3, 0, 2, 6, 4}};
+    const std::vector<uint32_t> signs = {0x01, 0x80, 0xAA, 0x55, 0x0F, 0x96, 0x7F};
+    for (const char* ty : {"double", "float"}) {
+        INFO(ty);
+        (void)asmOfZeroExit(slpShuffleSrc(ty, 8, orders, signs));
+    }
+}
+
+// A quaternion product: four products a lane, three of them over b in another order, the signs of
+// each level different. All packed: b loaded once and shuffled three times.
+TEST_CASE("SLP: a quaternion product is packed throughout", "[vec][loopvec][slp][exec]") {
+    const std::string dump = asmOfZeroExit(R"(
+        #noinline function qmul(const double* a, const double* b, double* o) -> void {
+            const double w = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
+            const double x = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
+            const double y = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1];
+            const double z = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
+            o[0] = w; o[1] = x; o[2] = y; o[3] = z;
+        }
+        function main() -> int {
+            double<4> a = [1.0, 2.0, 3.0, 4.0];
+            double<4> b = [5.0, 6.0, 7.0, 8.0];
+            double<4> o = noinit;
+            qmul(&a[0], &b[0], &o[0]);
+            int bad = o[0] != -60.0 || o[1] != 12.0 || o[2] != 30.0 || o[3] != 24.0 ? 1 : 0;
+            qmul(&a[0], &b[0], &b[0]);
+            for 0..4 : i { if (b[i] != o[i]) { bad += 1; } }
+            return bad;
+        }
+    )");
+    if (g_testOptLevel != OptLevel::O2) return;
+    const std::string fn = functionAsm(dump, "qmul@");
+    INFO(fn);
+    CHECK(countOf(fn, "vmovupd [") == 1);
+    CHECK(countOf(fn, "mulsd") + countOf(fn, "addsd") + countOf(fn, "subsd") == 0);
+    CHECK(countOf(fn, "vpermpd") + countOf(fn, "vshufps") == 3);
+}
+
+// A balanced sum of four like operands or more is one vector op on them, folded in halves in the
+// pairing written (slp-sums): the sums below round differently in another order. `b` comes from
+// outside sums' loop in registers and is packed once, at its entry. Two operands stay scalar: a
+// 16-byte load of values often stored apart, to save one instruction. Products that fp-contract
+// fuses into the adds stay scalar too (packed, they would round twice), and pack without it.
+TEST_CASE("SLP: a balanced sum is packed in the order written", "[vec][loopvec][slp][exec]") {
+    const std::string dump = asmOfZeroExit(R"(
+        #noinline function sub(double x, double y) -> double { return x - y; }
+        #noinline function add(double x, double y) -> double { return x + y; }
+        #noinline function gap4(const double* a, const double* b) -> double {
+            return ((a[0] - b[0]) + (a[2] - b[2])) + ((a[1] - b[1]) + (a[3] - b[3]));
+        }
+        #noinline function gap8(const float* a, const float* b) -> float {
+            return (((a[0] - b[0]) + (a[4] - b[4])) + ((a[2] - b[2]) + (a[6] - b[6]))) +
+                   (((a[1] - b[1]) + (a[5] - b[5])) + ((a[3] - b[3]) + (a[7] - b[7])));
+        }
+        #noinline function gap2(const double* a, const double* b) -> double { return (a[0] - b[0]) + (a[1] - b[1]); }
+        #noinline function dot4(const double* a, const double* b) -> double {
+            return (a[0] * b[0] + a[2] * b[2]) + (a[1] * b[1] + a[3] * b[3]);
+        }
+        #noinline function sums(const double* a, double p, double q, double r, double s, double* o, i64 n) -> void {
+            for 0..n : i {
+                const double* v = &a[i * 5];
+                o[i] = ((v[0] - p) + (v[2] - r)) + ((v[1] - q) + (v[3] - s));
+            }
+        }
+        function main() -> int {
+            double<40> a = noinit;
+            double<4> b = [0.1, 0.7, 3.3, 9.9];
+            double<8> o = noinit;
+            float<8> x = noinit;
+            float<8> y = noinit;
+            for 0..40 : i { a[i] = 1.0 / double(int(i) + 3); }
+            for 0..8 : i { x[i] = float(int(i) + 1); y[i] = float(3 - int(i)); }
+            int bad = 0;
+            int moved = 0;
+            sums(&a[0], b[0], b[1], b[2], b[3], &o[0], 8);
+            for 0..8 : i {
+                const double* v = &a[i * 5];
+                const double w = add(add(sub(v[0], b[0]), sub(v[2], b[2])), add(sub(v[1], b[1]), sub(v[3], b[3])));
+                if (o[i] != w) { bad += 1; }
+                if (gap4(v, &b[0]) != w) { bad += 1; }
+                if (add(add(sub(v[0], b[0]), sub(v[1], b[1])), add(sub(v[2], b[2]), sub(v[3], b[3]))) != w) { moved += 1; }
+            }
+            if (moved == 0) { bad += 1; }   // the values must tell the orders apart
+            if (gap8(&x[0], &y[0]) != float(40)) { bad += 1; }
+            if (gap2(&a[0], &b[0]) != add(sub(a[0], b[0]), sub(a[1], b[1]))) { bad += 1; }
+            const double<4> c = [1.0, 2.0, 3.0, 4.0];
+            if (dot4(&c[0], &c[0]) != 30.0) { bad += 1; }
+            return bad;
+        }
+    )");
+    if (g_testOptLevel != OptLevel::O2) return;
+    for (const char* name : {"gap4@", "gap8@", "sums@"}) {
+        const std::string fn = functionAsm(dump, name);
+        INFO(fn);
+        CHECK(countOf(fn, "vsubp") >= 1);
+        CHECK(countOf(fn, "subsd") + countOf(fn, "subss") == 0);
+    }
+    const std::string loop = innermostLoopLines(functionAsm(dump, "sums@"));
+    INFO(loop);
+    CHECK(countOf(loop, "vinsertf128") + countOf(loop, "vunpcklpd") == 0);
+    CHECK(countOf(functionAsm(dump, "gap2@"), "vsubpd") == 0);
+    const Flag* contract = FlagRegistry::instance().find("fp-contract");
+    REQUIRE(contract);
+    CHECK(countOf(functionAsm(dump, "dot4@"), "vmulpd") == (contract->asBool() ? 0 : 1));
 }

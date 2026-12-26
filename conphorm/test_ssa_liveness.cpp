@@ -33,6 +33,9 @@
 #include <conphorm/regional_test_query.h>
 #include <conphorm/tools.h>
 
+#include <algorithm>
+#include <string>
+
 // Build CFG, put it into SSA, run liveness. The cached result lives in
 // `liveness` as a shared_ptr -- query it via `liveness->...`.
 struct SsaLivenessHarness {
@@ -372,4 +375,45 @@ TEST_CASE("SsaLiveness: isLive matches liveBefore", "[ssa][liveness]") {
             }
         }
     }
+}
+
+// A region of more than 960 values keeps its rows as chunks of program points and not as
+// bitmaps. Every row of every block must be the backward walk's from the block's live-out set.
+TEST_CASE("SsaLiveness: a wide region's rows match a backward walk", "[ssa][liveness]") {
+    if (!regionalAllocEnabled()) return;
+    const int locals = 700;
+    std::string src = "function main() -> int {\n    int s = 1;\n";
+    for (int i = 0; i < locals; ++i)
+        src += "    int a" + std::to_string(i) + " = s * " + std::to_string(i + 3) + ";\n";
+    src += "    int t = 0;\n";
+    for (int i = 0; i < locals; ++i) src += "    t = t + a" + std::to_string(i) + ";\n";
+    src += "    return t;\n}\n";
+
+    Runtime rt;
+    auto cfg = buildCFGForMain(rt, src.c_str());
+    REQUIRE(cfg);
+    SsaLivenessHarness h(rt.callables);
+    h.run(*cfg);
+    const RegionalLivenessResult* regional = h.liveness->ensureRegional(*cfg, h.am);
+    REQUIRE(regional);
+    size_t wide = 0;
+    for (const auto& region : regional->regions) wide += region.sparse ? 1 : 0;
+    REQUIRE(wide > 0);
+
+    size_t wrong = 0;
+    size_t most = 0;
+    for (auto& blk : cfg->blocks) {
+        if (!blk->reachable) continue;
+        const auto& ins = blk->irBlock->instructions;
+        BitVector live = gateLiveOut(*h.liveness, *cfg, h.am, blk.get());
+        for (size_t i = ins.size(); i-- > 0;) {
+            REQUIRE(ins[i].op != OpRegistry::PHI);      // straight-line source
+            REQUIRE(!isCondJumpOp(ins[i].op));
+            ssaStepBackwardNonPhi(live, ins[i], h.liveness->numVars);
+            if (gateLiveVec(*h.liveness, *cfg, h.am, blk.get(), i) != live) ++wrong;
+            most = std::max(most, live.count());
+        }
+    }
+    CHECK(wrong == 0);
+    CHECK(most >= static_cast<size_t>(locals));
 }

@@ -154,6 +154,7 @@ getSymbolicDispatch(const CallableRegistry& callables) {
         {">@",  Token::Type::OPERATOR},
         {"+@",  Token::Type::OPERATOR},
         {"-@",  Token::Type::OPERATOR},
+        {"%@",  Token::Type::OPERATOR},
         {"++",  Token::Type::INCREMENT},
         {"--",  Token::Type::DECREMENT},
     };

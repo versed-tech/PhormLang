@@ -1307,6 +1307,7 @@ const char* kind_name(InstrDesc::FasmKind k) {
         case FK::EVEX_GATHER: return "EVEX_GATHER";
         case FK::EVEX_GATHER_HALF_INDEX: return "EVEX_GATHER_HALF_INDEX";
         case FK::EVEX_VEC_FROM_K: return "EVEX_VEC_FROM_K";
+        case FK::EVEX_COMPRESS_RR: return "EVEX_COMPRESS_RR";
         case FK::AVX_INSERT_RRI: return "AVX_INSERT_RRI";
         case FK::AVX_GPR_FROM_XMM_RI: return "AVX_GPR_FROM_XMM_RI";
         case FK::AVX_INSERT_RM_MEM_I: return "AVX_INSERT_RM_MEM_I";
@@ -1672,6 +1673,7 @@ bool collect_evex(const InstrDesc& d, std::vector<GoldenRow>& out, std::string& 
         struct Base { int idx; const char* name; };
         constexpr Base kBases[2] = {{x64::RCX, "rcx"}, {x64::R9, "r9"}};
         for (unsigned len : {16u, 32u, 64u}) {
+            if (f.fixed128 && len != 16) continue;          // it has no other length
             const char width = len == 64 ? 'z' : len == 32 ? 'y' : 'x';
             for (const int* regs : {kLow, kHigh}) {
                 if (len < 64 && regs == kLow) continue;

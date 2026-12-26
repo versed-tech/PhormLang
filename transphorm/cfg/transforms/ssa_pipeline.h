@@ -35,6 +35,7 @@
 //   - Coalescing decisions (when the pass runs) are recorded but not
 //     applied to IR; see `coalesce.h` / `reg_rewrite.h`.
 
+#include <inphorm/color_set.h>
 #include <inphorm/phys_reg_set.h>
 
 #include <transphorm/ir_instruction.h>   // VRegToU32, VRegToColors, VRegSet
@@ -43,6 +44,7 @@
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/transforms/belady_spill.h>
 #include <transphorm/cfg/transforms/coalesce.h>
+#include <transphorm/cfg/transforms/invariant_arg_slots.h>
 #include <transphorm/cfg/transforms/phi_destruct.h>
 #include <transphorm/cfg/transforms/prune_dead_phis.h>
 #include <transphorm/cfg/transforms/reg_rewrite.h>
@@ -84,14 +86,31 @@ void computeLiveAcrossCall(CFG& cfg, AnalysisManager& am,
 //
 // `crossesCall`, when given, takes the values live across a CALL among those sites: the rest
 // cross only an instruction's own implicit writes (a shift's RCX, a divide's RAX and RDX).
-void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am,
+//
+// Per register file: the values of `file` and that file's sites (siteClobbers). A vector wider
+// than an xmm is left out: no register keeps its upper half across an ABI call, so
+// emitSpillAroundCall brackets it whatever the callee writes.
+void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
                                    std::unordered_map<VReg, PhysRegSet>& clobberOf,
                                    bool hardSitesOnly, VRegSet* crossesCall);
+
+// Does forbidding a call crosser the colours its crossed sites write (`lost`) leave it one it
+// may hold, among `all`, beside those it is already forbidden (`forbidden`)? A value it leaves
+// none is no better off relaxed than under the ABI set: it keeps the ABI treatment (steered to
+// callee-saved, saved around the calls), in the colourer (refineAcrossCallConstraints) and in
+// BeladySpill's crossing fit alike. capsuleBox at v4: values held below 16 (D7) crossing a call
+// writing XMM0-15 were relaxed into a forbid of all 32, reloaded at every use (2026-12-20).
+bool refinementLeavesSeat(ColorSet lost, ColorSet forbidden, ColorSet all);
+
 struct Function;
-// The GPRs one instruction clobbers, as computeAcrossCallClobberMasks reads each site: a
-// partial clobber's implicit defs, a call's refined callee mask (+ its argument marshal)
-// under PHORM_IPA_CLOBBER, else the caller-saved set; empty for none.
-PhysRegSet siteGprClobbers(const Function* fn, const Instruction& in, AnalysisManager& am);
+// The registers of `file` one instruction clobbers, as computeAcrossCallClobberMasks reads each
+// site; empty for none. GPRs: a partial clobber's implicit defs. Vectors: none but a site
+// clobbering every caller-saved vector (clobbersCallerSavedVectors). Either file at a call: its
+// refined callee mask plus the argument marshal's registers of that file under
+// PHORM_IPA_CLOBBER, else the caller-saved set. Masks: the caller-saved set at a site
+// clobbering the mask file, never refined (the colourer has no mask forbid to hold a narrower
+// answer, and BeladySpill must count what the colourer enforces).
+PhysRegSet siteClobbers(const Function* fn, const Instruction& in, AnalysisManager& am, RegCls file);
 
 // Each #asm block's input marshal group made contiguous before the block: any other instruction
 // inside it (a reload or a remat put before a member copy) moved, in order, above its first copy.
@@ -239,10 +258,10 @@ public:
     void constructSsa(CFG& cfg, AnalysisManager& am);
     void earlyScalarPasses(CFG& cfg, AnalysisManager& am);
     void midlevelPasses(CFG& cfg, AnalysisManager& am);
-    void closeLoopsEarly(CFG& cfg, AnalysisManager& am);
+    bool closeLoopsEarly(CFG& cfg, AnalysisManager& am);
     void shapeLoopsForUnroll(CFG& cfg, AnalysisManager& am);
     void unrollAndVectorize(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u);
-    void foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool didFullUnroll);
+    void foldAddressesAndLoads(CFG& cfg, AnalysisManager& am, bool flattenedLoop);
     bool postUnrollSimplify(CFG& cfg, AnalysisManager& am);
     void lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u);
     void lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRecord& u);
@@ -303,4 +322,6 @@ public:
     VRegToInt xmmColors_;
     VRegToInt maskColors_;
     std::vector<std::pair<VReg, VReg>> coalescedPairs_;
+    // Ssa::ArgSlotForm's fact for this function, staged on every colourer (stageColorer).
+    InvariantArgSlots argSlots_;
 };

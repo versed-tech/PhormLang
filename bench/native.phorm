@@ -119,6 +119,8 @@ function cpp_files() -> string[] {
     push(f, base + "mem_loops.cpp");
     push(f, base + "spmv.cpp");
     push(f, base + "band_solve.cpp");
+    push(f, base + "vec3_args.cpp");
+    push(f, base + "gjk_simplex.cpp");
     push(f, base + "math_fn.cpp");
     push(f, base + "call_shapes.cpp");
     push(f, base + "int_idioms.cpp");

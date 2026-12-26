@@ -6,9 +6,11 @@
 #include <transphorm/freeze_reloc.h>   // FreezeReloc — shared freeze-image relocation struct
 #include <transphorm/ISymbol.h>
 #include <transphorm/operator_fixity.h>   // Assoc, Fixity
+#include <transphorm/registry_hooks.h>   // RegistryHook, HookRun
 #include <transphorm/stack_summary.h>   // StackSummary (held by value)
 #include <transphorm/Strng.h>
 #include <transphorm/symbols.h>
+#include <transphorm/trait_requirements.h>   // TraitRequirements, SignaturePattern
 #include <transphorm/type_info.h>
 #include <transphorm/validation_registry.h>
 #include <transphorm/visible_set.h>
@@ -62,9 +64,11 @@ struct ComptimeValue {
 struct ComptimeIntrinsicInfo {
     size_t numTypeArgs;                 // Number of explicit type args (e.g., 1 for sizeof<T>)
     TypeInfo::Signature signature;      // [returnType, argType1, ...] or [returnType, void]
-    // Evaluator: given resolved type args and call arg AST nodes, returns the compile-time constant
+    // Evaluator: given resolved type args, call arg AST nodes and what the call's code can name
+    // (CallData::askedFrom; only hasTrait reads it), returns the compile-time constant
     using EvalFn = std::function<ComptimeValue(const std::vector<TypeInfo::ConstPointer>& typeArgs,
-                                               const std::vector<std::unique_ptr<Node>>& callArgs)>;
+                                               const std::vector<std::unique_ptr<Node>>& callArgs,
+                                               const VisibleSet* from)>;
     EvalFn eval;
     // How many runtime (non-type) arguments a call passes: 0 for the `[returnType, void]` form.
     size_t runtimeArgs() const;
@@ -184,6 +188,15 @@ struct InlineCostUnits {
     static int callsiteCost(size_t args) {
         return instr * (static_cast<int>(args) + 1) + callPenalty;
     }
+    // The same credit as the ABI emits the call (SysV): an aggregate argument passed in
+    // memory is LLVM's byval, a load and a store a word (at most 8 words); a MEMORY-class
+    // result adds its hidden pointer and the copy out of the result slot, priced the same
+    // way. On Win64 the count-only credit above (not yet measured there).
+    static int abiCallsiteCost(const TypeRegistry& types, const TypeInfo::Signature& sig);
+    // The credit for a call to a function of signature `sig` ([return, params...]), as
+    // inline-callsite-abi selects: abiCallsiteCost, or the count-only callsiteCost. Every
+    // site credit and the estimator's bounds take it from here, so they agree.
+    static int siteCredit(const TypeRegistry& types, const TypeInfo::Signature& sig);
     // visitCallBase on an INDIRECT call whose target is unknown: argument setup and the call,
     // and no call penalty (that is charged only in onLoweredCall, for a known callee).
     static int indirectCallCost(size_t args) {
@@ -279,6 +292,11 @@ struct CallableInfo {
     // syntactic check proves always reaches one. Nothing infers it from a name.
     bool noReturn = false;
 
+    // Declared `#nodiscard`: a call whose value nothing uses is warned. An interface fact
+    // (FN_NO_DISCARD): an importer has no declaration for most of what it calls, so the
+    // mark cannot be read off one.
+    bool noDiscard = false;
+
     // The callee OWNS what it is handed: each owning argument is moved in, so a named
     // one is marked moved at the call and a temporary is retired there, not dropped.
     // Set on a coroutine function's wrapper (its environment outlives the call). An
@@ -362,6 +380,10 @@ struct CallableInfo {
     // as unknown, never as "called once" -- reading it as one would expand every imported body
     // at every site on the strength of a field nobody filled in.
     int inlineSurvivingCalls = 0;
+    // Expanded at a site in a loop, does this body leave no call there? Every callee is inline
+    // or a hot-only leaf itself, as `*` of two quaternions is, whose one call builds the
+    // result. The growth limit gives such a body more room (IRGen::inlineGrowthExceeded).
+    bool inlineLeaf = false;
     // The fast-path shape (auto_inline_improvements.md 18.12): a guard and a short common path,
     // the rare path ONE call in return position (`append` over `_append_slow`), or a wrapper
     // returning a call to such a body (`append_cstr`). Labelled, not yet acted on.
@@ -1037,6 +1059,8 @@ public:
     // The callable a canonical name (qualifiedCallName) names: `mod.mangled` -> (mangled,
     // mod), a bare name -> (name, NO_MODULE). Null when no such callable is registered.
     CallableInfo* resolveCallName(ISymbol name) const;
+    // Whether code whose visible modules are `visible` can name `ci`.
+    static bool visibleFrom(const CallableInfo* ci, const VisibleSet& visible);
     // getOverloads restricted to callables whose module is in `visible`.
     std::vector<CallableInfo*> overloadsIn(ISymbol name, const VisibleSet& visible) const;
     // getOperatorOverloads restricted the same way.
@@ -1411,6 +1435,34 @@ public:
     // module export to write the .pmod's literalSigils section.
     const std::vector<LiteralReg>& getRegisteredLiterals() const { return literals_; }
 
+    // `#on_register` hooks (registry_hooks.h; the bodies are in registry_hooks.cpp). The same
+    // directive met again through another import is the hook already here.
+    void registerHook(RegistryHook hook);
+    const std::vector<std::unique_ptr<RegistryHook>>& registryHooks() const { return registryHooks_; }
+    // Runs the matches' handlers: the owning Runtime's.
+    using HookRunner = std::function<void(const std::vector<HookRun>&)>;
+    void setHookRunner(HookRunner runner) { hookRunner_ = std::move(runner); }
+    // The file being compiled: a trait its code gives a type in a variable (an `#addTrait` in
+    // or under an `#on_register`), and its own hooks being able to run.
+    void noteTraitGivenHere(ISymbol trait) { traitsGivenHere_.insert(trait); }
+    void setOwnHooksReady() { ownHooksReady_ = true; }
+    // Whether `type` has `trait`, asked by code that can name `from`: the one answer behind
+    // hasTrait<T> and has_trait. A trait declared with `requires` counts the functions that code
+    // could call, so a generic body gets the same answer in every program that specializes it.
+    // Throws std::runtime_error for a name that is no trait.
+    bool typeHasTrait(TypeInfo::ConstPointer type, ISymbol trait, const VisibleSet& from);
+
+    // `#trait<T> "NAME" requires ...` (trait_requirements.h; the bodies are in
+    // trait_requirements.cpp). Identity as a hook's.
+    void registerTraitRequirements(TraitRequirements requirements);
+    const std::vector<std::unique_ptr<TraitRequirements>>& traitRequirements() const { return traitRequirements_; }
+    // Why `type` lacks a trait declared so: "'Point' is not HASHABLE: it has no `hash(Point) ->
+    // size_t`", or that the function is one `from` cannot call. Empty for a type that has it and
+    // for any other trait.
+    std::string missingForTrait(TypeInfo::ConstPointer type, ISymbol trait, const VisibleSet& from) const;
+    // The end of `unit`'s check: the hooks over the functions `unit` declares, asked about or not.
+    void runHooksForUnit(ISymbol unit);
+
     // Register pointer-specific operators for a pointer type
     void registerPointerOperators(TypeInfo::ConstPointer ptrType);
 
@@ -1565,6 +1617,8 @@ public:
     // The comptime intrinsic a CALL node folds to (`sizeof<T>()`, `hasTrait<T>(...)`): a
     // named callee with explicit type arguments, as many as the intrinsic takes. Null if not.
     const ComptimeIntrinsicInfo* comptimeIntrinsicFor(const Node& call) const;
+    // Whether a CALL node is the built-in `bit_cast<T>(v)`: the name, one type argument, one value.
+    static bool isBitCastCall(const Node& call);
     const std::unordered_map<ISymbol, ComptimeIntrinsicInfo>& getComptimeIntrinsics() const { return comptimeIntrinsics_; }
 
     // Cache of compile-time `#run` evaluations, shared across IRGen passes.
@@ -1659,6 +1713,33 @@ private:
     // current process's set.
     std::vector<LiteralReg> literals_;
 
+    std::vector<std::unique_ptr<RegistryHook>> registryHooks_;
+    HookRunner hookRunner_;
+    // Runs every match that has not run, each once in a compile.
+    void runOutstandingHooks();
+    bool ownHooksReady_ = true;                       // false from an own hook's registration on
+    std::unordered_set<ISymbol> traitsGivenHere_;
+
+    std::vector<std::unique_ptr<TraitRequirements>> traitRequirements_;
+    // A function `pattern` asks for on `type`, among those `from` can call (null: any at all).
+    const CallableInfo* functionFor(const SignaturePattern& pattern, TypeInfo::ConstPointer type,
+                                    const VisibleSet* from) const;
+    bool meetsTraitRequirements(TypeInfo::ConstPointer type, ISymbol trait, const VisibleSet& from) const;
+
+    // Adds a directive with an identity (sourceModule, declSequenceIndex), unless it is a
+    // re-import of one that is known. A script has no name to tell it from the one before it in
+    // the same registry, so an own directive replaces what holds its place.
+    template <typename Directive>
+    static void placeDirective(std::vector<std::unique_ptr<Directive>>& known, Directive declared) {
+        for (auto& at : known) {
+            if (at->sourceModule != declared.sourceModule || at->declSequenceIndex != declared.declSequenceIndex)
+                continue;
+            if (declared.ownUnit) *at = std::move(declared);
+            return;
+        }
+        known.push_back(std::make_unique<Directive>(std::move(declared)));
+    }
+
     // All registered callables (owns the memory)
     std::vector<std::unique_ptr<CallableInfo>> allCallables_;
     // Pointer / function-pointer types whose operators ensureDerivedOps registered.
@@ -1723,6 +1804,10 @@ private:
     // The iterator a protocol function's parameter receives: the iterator itself or a
     // pointer to it, const or not -- the receiver forms for-each resolves.
     TypeInfo::ConstPointer iteratorParam(TypeInfo::ConstPointer param) const;
+    // The container a begin() / end() parameter receives: the container itself, or the
+    // pointee of a pointer receiver (`begin(span<T>* sp)`, which spares a small value type
+    // the copy), its const kept -- a `const C` receiver's own container, as by value.
+    TypeInfo::ConstPointer containerReceiver(TypeInfo::ConstPointer param) const;
     // checkIterableProtocol for every container whose begin() returns iterType.
     void recheckContainersIteratingWith(TypeInfo::ConstPointer iterType);
     // `trait` set on every iterable container whose begin() returns iterType.

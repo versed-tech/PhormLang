@@ -10,9 +10,11 @@ import webserver;
 import websocket;
 import ws_server;
 import ws_client;
+import http_transport;
 import server_sockets;   // client_socket_count
 import thread;
 import string;
+import array;
 import io;
 import tls;
 import testkit;
@@ -21,6 +23,13 @@ import tls_testkit;
 int g_port = 0;
 
 function hello(HttpRequestView req) -> HttpResponse { return ok("hello over tls"); }
+
+// 8192 bytes: one TLS record, larger than a 4096-byte client read buffer.
+function big(HttpRequestView req) -> HttpResponse {
+    string b;
+    for 0..512 : i { b << "0123456789abcdef"; }
+    return status(200, b);
+}
 
 function _on_ws_event(WsConn* conn, WsEvent ev) -> void {
     switch (ev) {
@@ -51,12 +60,13 @@ function send_text(TlsConnection* conn, const string s) -> bool {
 }
 
 function main() -> int {
-    expect_checks(6);
+    expect_checks(7);
     int fails = 0;
     int* port_out = &g_port;
     Thread srv = spawn_thread(closure() -> void {
         Route[] routes;
         push(routes, get("/hello", hello));
+        push(routes, get("/big", big));
         push(routes, ws("/echo", _upgrade, WsConfig()));
         ServerConfig cfg;
         cfg.port = 0;
@@ -122,6 +132,31 @@ function main() -> int {
     }
     fails += ok(`a short text over wss is echoed ("{shortEcho}")`, shortEcho == "ping over wss");
     fails += ok(`a 20000-byte text over wss is echoed whole ({len(longEcho)} bytes)`, longEcho == big);
+
+    // A TLS record larger than the client's read buffer: the peer says nothing more after the
+    // response, and every timed read picks up what the session still holds.
+    string wantBody;
+    for 0..512 : i { wantBody << "0123456789abcdef"; }
+    string bigGot = "";
+    Transport t = Transport();
+    t.use_tls = true;
+    t.trust_pem = TLS_TEST_CERT_PEM;
+    const TransportResult<bool> tc = transport_connect(&t, "localhost", g_port, true);
+    if (tc.tag != TransportResult<bool>::error) {
+        string req = "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        transport_tx(&t, Array<u8>(data(req), len(req)));
+        for 0..20 : i {
+            const RxOutcome rx = transport_rx(&t, 400);
+            if (rx.tag != RxOutcome::bytes || len(rx.bytes) == 0) { break; }
+            bigGot += rx.bytes;
+            const size_t hdrEnd = find(bigGot, string("\r\n\r\n"));
+            if (hdrEnd != NPOS && len(bigGot) >= hdrEnd + 4 + 8192) { break; }
+        }
+    }
+    const size_t bigEnd = find(bigGot, string("\r\n\r\n"));
+    fails += ok(`a record past the read buffer completes on timed reads with the peer silent ({len(bigGot)} B)`,
+                bigEnd != NPOS && len(bigGot) - bigEnd - 4 == 8192 && substr(bigGot, bigEnd + 4, 8192) == wantBody);
+    transport_teardown(&t);
 
     int waited = 0;
     while (client_socket_count() > 0 && waited < 3000) {

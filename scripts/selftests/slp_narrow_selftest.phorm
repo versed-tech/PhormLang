@@ -1,0 +1,203 @@
+// Self-test: fixed-count loops over bytes and words. Flattened, their stores are packed 16 to
+// 64 bytes at a time, so each value here is one lane's: every lane is checked, with values that
+// wrap at the lane's width, and buffers that overlap.
+import string;
+import testkit;
+
+#noinline function fill_b(u8* p, u8 a) -> void { for 0..32 : k { p[k] = a; } }
+#noinline function clear_b(u8* p) -> void { for 0..16 : k { p[k] = 0; } }
+#noinline function add_b(u8* p, u8 a) -> void { for 0..32 : k { p[k] += a; } }
+#noinline function sub_b(u8* p, u8 a) -> void { for 0..16 : k { p[k] = a - p[k]; } }
+#noinline function bits_b(u8* p, u8 a) -> void { for 0..16 : k { p[k] = u8(((p[k] ^ a) & 0x5f) | 0x80); } }
+#noinline function shr_b(u8* p) -> void { for 0..16 : k { p[k] = p[k] >> 3; } }
+#noinline function mul_b(u8* p, u8 a) -> void { for 0..16 : k { p[k] = p[k] * a; } }
+
+#noinline function fill_w(u16* p, u16 a) -> void { for 0..16 : k { p[k] = a; } }
+#noinline function add_w(u16* p, u16 a) -> void { for 0..16 : k { p[k] += a; } }
+#noinline function mul_w(u16* p, u16 a) -> void { for 0..8 : k { p[k] = p[k] * a; } }
+#noinline function shr_w(u16* p) -> void { for 0..8 : k { p[k] = p[k] >> 5; } }
+#noinline function sar_w(i16* p) -> void { for 0..8 : k { p[k] = p[k] >> 5; } }
+#noinline function shl_w(u16* p) -> void { for 0..8 : k { p[k] = p[k] << 5; } }
+
+// One byte of the buffer in every lane, read again after each store that may write it.
+#noinline function first_b(u8* p) -> void { for 0..16 : k { p[k] = p[7]; } }
+// Two pointers that may name one buffer.
+#noinline function copy_b(u8* to, const u8* from) -> void { for 0..32 : k { to[k] = from[k]; } }
+#noinline function copy_i(int* to, const int* from) -> void { for 0..8 : k { to[k] = from[k]; } }
+// A lane's value used after the stores.
+#noinline function add_last(u8* p, u8 a) -> int {
+    int last = 0;
+    for 0..16 : k {
+        const u8 v = p[k] + a;
+        p[k] = v;
+        last = v;
+    }
+    return last;
+}
+// Lanes in the reverse order, and lanes of two ops.
+#noinline function mirror_b(u8* p) -> void {
+    u8<16> t;
+    for 0..16 : k { t[k] = p[15 - k]; }
+    for 0..16 : k { p[k] = t[k]; }
+}
+#noinline function mixed_b(u8* p, u8 a) -> void {
+    for 0..8 : k {
+        p[2 * k] += a;
+        p[2 * k + 1] -= a;
+    }
+}
+// Rows inside a loop.
+#noinline function rows_b(u8* to, const u8* from, size_t rows, u8 a) -> void {
+    for 0..rows : r { for 0..16 : k { to[r * 16 + k] = from[r * 16 + k] ^ a; } }
+}
+
+// What the seeds put at element k: values that wrap at the lane's width.
+function was_b(size_t k) -> int { return int((k * 7 + 250) & 255); }
+function was_w(size_t k) -> int { return int((k * 9001 + 65000) & 65535); }
+function seed_b(u8* p, size_t n) -> void { for 0..n : k { p[k] = u8(was_b(k)); } }
+function seed_w(u16* p, size_t n) -> void { for 0..n : k { p[k] = u16(was_w(k)); } }
+
+// The first n bytes of `got` against `want`; the lanes that differ.
+function same(const char* what, const u8* got, const int* want, size_t n) -> int {
+    int bad = 0;
+    for 0..n : k { bad += eq_i(`{what} lane {k}`, got[k], want[k]); }
+    return bad;
+}
+
+function check_bytes() -> int {
+    int fails = 0;
+    u8<64> b;
+    int<64> w;
+
+    seed_b(&b[0], 64);
+    fill_b(&b[0], 200);
+    for 0..64 : k { w[k] = k < 32 ? 200 : was_b(k); }
+    fails += same("fill_b", &b[0], &w[0], 64);
+
+    seed_b(&b[0], 64);
+    clear_b(&b[0]);
+    for 0..64 : k { w[k] = k < 16 ? 0 : was_b(k); }
+    fails += same("clear_b", &b[0], &w[0], 64);
+
+    seed_b(&b[0], 64);
+    add_b(&b[0], 131);
+    for 0..64 : k { w[k] = k < 32 ? (was_b(k) + 131) & 255 : was_b(k); }
+    fails += same("add_b", &b[0], &w[0], 64);
+
+    seed_b(&b[0], 64);
+    sub_b(&b[0], 3);
+    for 0..16 : k { w[k] = (259 - was_b(k)) & 255; }
+    fails += same("sub_b", &b[0], &w[0], 16);
+
+    seed_b(&b[0], 64);
+    bits_b(&b[0], 0x33);
+    for 0..16 : k { w[k] = ((was_b(k) ^ 0x33) & 0x5f) | 0x80; }
+    fails += same("bits_b", &b[0], &w[0], 16);
+
+    seed_b(&b[0], 64);
+    shr_b(&b[0]);
+    for 0..16 : k { w[k] = was_b(k) / 8; }
+    fails += same("shr_b", &b[0], &w[0], 16);
+
+    seed_b(&b[0], 64);
+    mul_b(&b[0], 77);
+    for 0..16 : k { w[k] = (was_b(k) * 77) & 255; }
+    fails += same("mul_b", &b[0], &w[0], 16);
+
+    seed_b(&b[0], 64);
+    first_b(&b[0]);
+    for 0..16 : k { w[k] = was_b(7); }
+    fails += same("first_b", &b[0], &w[0], 16);
+
+    seed_b(&b[0], 64);
+    fails += eq_i("add_last", add_last(&b[0], 9), (was_b(15) + 9) & 255);
+    for 0..16 : k { w[k] = (was_b(k) + 9) & 255; }
+    fails += same("add_last", &b[0], &w[0], 16);
+
+    seed_b(&b[0], 64);
+    mirror_b(&b[0]);
+    for 0..16 : k { w[k] = was_b(15 - k); }
+    fails += same("mirror_b", &b[0], &w[0], 16);
+
+    seed_b(&b[0], 64);
+    mixed_b(&b[0], 30);
+    for 0..16 : k { w[k] = (k % 2 == 0 ? was_b(k) + 30 : was_b(k) + 226) & 255; }
+    fails += same("mixed_b", &b[0], &w[0], 16);
+    return fails;
+}
+
+function check_words() -> int {
+    int fails = 0;
+    u16<16> b;
+
+    fill_w(&b[0], 60001);
+    for 0..16 : k { fails += eq_i(`fill_w lane {k}`, b[k], 60001); }
+    seed_w(&b[0], 16);
+    add_w(&b[0], 40000);
+    for 0..16 : k { fails += eq_i(`add_w lane {k}`, b[k], (was_w(k) + 40000) & 65535); }
+    seed_w(&b[0], 16);
+    mul_w(&b[0], 513);
+    for 0..16 : k { fails += eq_i(`mul_w lane {k}`, b[k], k < 8 ? (was_w(k) * 513) & 65535 : was_w(k)); }
+    seed_w(&b[0], 16);
+    shr_w(&b[0]);
+    for 0..8 : k { fails += eq_i(`shr_w lane {k}`, b[k], was_w(k) / 32); }
+    seed_w(&b[0], 16);
+    shl_w(&b[0]);
+    for 0..8 : k { fails += eq_i(`shl_w lane {k}`, b[k], (was_w(k) * 32) & 65535); }
+
+    i16<8> s;
+    for 0..8 : k { s[k] = k % 2 == 0 ? -3200 : 3200; }
+    sar_w(&s[0]);
+    for 0..8 : k { fails += eq_i(`sar_w lane {k}`, s[k], k % 2 == 0 ? -100 : 100); }
+    return fails;
+}
+
+// A copy one element up in its own buffer carries the first value along, as its loop does.
+function check_overlap() -> int {
+    int fails = 0;
+    u8<80> b;
+    seed_b(&b[0], 80);
+    copy_b(&b[40], &b[0]);
+    for 0..32 : k { fails += eq_i(`copy_b apart, lane {k}`, b[40 + k], was_b(k)); }
+    seed_b(&b[0], 80);
+    copy_b(&b[1], &b[0]);
+    for 0..33 : k { fails += eq_i(`copy_b up one, lane {k}`, b[k], 250); }
+
+    int<20> v;
+    for 0..20 : k { v[k] = int(k) + 5; }
+    copy_i(&v[10], &v[0]);
+    for 0..8 : k { fails += eq_i(`copy_i apart, lane {k}`, v[10 + k], int(k) + 5); }
+    copy_i(&v[1], &v[0]);
+    for 0..9 : k { fails += eq_i(`copy_i up one, lane {k}`, v[k], 5); }
+
+    seed_b(&b[0], 80);
+    rows_b(&b[40], &b[0], 2, 0xa5);
+    for 0..32 : k { fails += eq_i(`rows_b apart, lane {k}`, b[40 + k], (was_b(k)) ^ 0xa5); }
+    seed_b(&b[0], 80);
+    rows_b(&b[1], &b[0], 2, 0xff);
+    for 0..33 : k { fails += eq_i(`rows_b up one, lane {k}`, b[k], k % 2 == 0 ? 250 : 5); }
+    return fails;
+}
+
+// A product of bytes keeps its low byte, however it is read.
+#noinline function product_u8(u8 a, u8 b) -> int { return a * b; }
+#noinline function product_i8(i8 a, i8 b) -> int { return a * b; }
+#noinline function scale_u8(u8 a) -> int { a *= 13; return a; }
+#noinline function product_is(u8 a, u8 b, u8 c) -> bool { return a * b == c; }
+#noinline function product_over(u8 a, u8 b) -> int { const u8 c = a * b; return c / 3; }
+
+function check_products() -> int {
+    int fails = 0;
+    fails += eq_i("u8 product", product_u8(200, 77), 40);
+    fails += eq_i("i8 product", product_i8(-100, 3), -44);
+    fails += eq_i("u8 *=", scale_u8(200), 40);
+    fails += eq_b("u8 product compared", product_is(200, 77, 40), true);
+    fails += eq_i("u8 product divided", product_over(200, 77), 13);
+    return fails;
+}
+
+function main() -> int {
+    const int fails = check_bytes() + check_words() + check_overlap() + check_products();
+    if (fails == 0) { print("[OK] slp_narrow"); }
+    return fails;
+}

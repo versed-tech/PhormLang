@@ -44,8 +44,7 @@
 #include <immintrin.h>   // _mm_pause (spin-wait hint) on GCC/Clang
 #endif
 #ifdef _WIN32
-#include <DbgHelp.h>
-#pragma comment(lib, "dbghelp.lib")
+#include <windows.h>
 #endif
 
 #ifdef _MSC_VER

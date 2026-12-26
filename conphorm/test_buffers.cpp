@@ -13,6 +13,7 @@
 // THROWS.
 
 #include <transphorm/ast.h>   // Node
+#include <transphorm/irgen.h>   // g_norun
 #include <transphorm/phorm_runtime.h>
 
 #include <conphorm/catch.hpp>
@@ -166,4 +167,26 @@ TEST_CASE("Buffer: an expression length interns by content, not by call count",
     // be a legitimate zero-length buffer.
     REQUIRE(first->size == 0);
     REQUIRE(first->bufferSizeExpr != nullptr);
+}
+
+// A table of constant constructor calls is filled by an interpreter the IRGen keeps, over the
+// program's own IR. A compile that runs nothing (--norun, AOT) ends with that IR, and the IRGen
+// has to go first: its interpreter clears pointers in the IR's functions as it dies.
+TEST_CASE("Buffers - a compile-only run with constant rows tears down in order", "[buffers][norun]") {
+    struct NoRun {
+        bool before = g_norun;
+        NoRun() { g_norun = true; }
+        ~NoRun() { g_norun = before; }
+    } noRun;
+    Runtime rt;
+    auto result = rt.run(R"(
+        struct Tiny { i16 a; u8 b; };
+        #noinline function Tiny(int a, int b) -> Tiny { Tiny r; r.a = i16(a); r.b = u8(b); return r; }
+        function main() -> int {
+            Tiny<3> rows = [Tiny(1, 2), Tiny(3, 4), Tiny(5, 6)];
+            return int(rows[1].a);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
 }

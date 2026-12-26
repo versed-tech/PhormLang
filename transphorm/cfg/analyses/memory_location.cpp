@@ -2,6 +2,7 @@
 
 #include <transphorm/callable_registry.h>
 #include <transphorm/cfg_pass_timer.h>
+#include <transphorm/field_tag.h>
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_access.h>          // isMemLoad
 #include <transphorm/ir_core.h>
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <optional>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 // A `Local` slot id is a BYTE ADDRESS, not an object number, and that is the one
@@ -54,6 +56,21 @@
 bool isLocalSlot(const MemoryLocation& L) {
     if (L.frameSlot < 0) return false;
     return isLocalFrameSlot(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});
+}
+
+const TypeInfo* localObjectType(const MemoryLocation& L, const Function* fn) {
+    if (!fn || !isLocalSlot(L)) return nullptr;
+    // A Local slot id is `-offset` (see makeFrameSlot call sites): inverted, it is the key
+    // drop elaboration published.
+    const int32_t key = -static_cast<int32_t>(frameSlotIndex(FrameSlotId{static_cast<uint32_t>(L.frameSlot)}));
+    const auto it = fn->slotLayout.find(key);
+    return it == fn->slotLayout.end() ? nullptr : it->second;
+}
+
+bool isCalleeArgArea(const MemoryLocation& L) {
+    if (L.frameSlot < 0) return false;
+    const FrameSlotKind k = frameSlotKind(FrameSlotId{static_cast<uint32_t>(L.frameSlot)});
+    return k == FrameSlotKind::OutgoingArg || k == FrameSlotKind::Shadow;
 }
 
 bool isExactLocalRange(const MemoryLocation& L) {
@@ -151,6 +168,15 @@ bool sameMemoryBase(const MemoryLocation& a, const MemoryLocation& b) {
     return memoryBaseClass(a) == memoryBaseClass(b);
 }
 
+Flag kFieldAliasing{"field-aliasing", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                    "accesses of two different fields of one struct type never meet: an array field's index stays inside it; =0 lets any two of an object's fields meet"};
+
+Flag kFieldAliasingNested{"field-aliasing-nested", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                          "field-aliasing looks at every struct an access lies in, not only the innermost: s.kin.M[i] and s.md[j] never meet"};
+
+Flag kAliasDistinctGlobals{"alias-distinct-globals", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+                           "two different global variables of one module never overlap; =0 decides as for any two pointers"};
+
 std::string describeMemoryLocation(const MemoryLocation& L) {
     if (L.wildcard) return std::string("wildcard");
     char base[48];
@@ -214,6 +240,15 @@ static bool isFreshAllocCall(const Instruction* d) {
 static bool isDistinctAllocation(const MemoryLocation& a, const MemoryLocation& b) {
     return a.allocSite != kNoAllocSite && b.allocSite != kNoAllocSite &&
            a.allocSite != b.allocSite;
+}
+
+// Two different variables of one module's globals (LLVM's rule for identified objects): a
+// GLOBAL_ADDR names a variable's start, and an access stays inside its variable, as it does
+// inside a frame slot. Two owners' variables are left undecided.
+static bool isDistinctGlobal(const MemoryLocation& a, const MemoryLocation& b) {
+    static const bool on = kAliasDistinctGlobals.asBool();
+    return on && a.globalStart >= 0 && b.globalStart >= 0 && a.globalModule == b.globalModule &&
+           a.globalStart != b.globalStart;
 }
 
 // Escape proof: a fresh allocation whose address never escapes this function
@@ -547,7 +582,7 @@ AddrWalkRun::Exit AddrWalkRun::stepAddrLink(const Definition* def, const Instruc
     }
     if (st.kind == InstrAccess::AddrStep::Kind::Indexed) {
         // Continue on the BASE and record the index, so the location stays rooted
-        // in the OBJECT: that is what lets `boundIndexedAccess` bound it and the
+        // in the OBJECT: that is what lets `boundInObject` bound it and the
         // same-base range rule separate `it.indices[d]` from `it.node`. The offset
         // is unknown within the object, so `imprecise`.
         //
@@ -604,6 +639,11 @@ MemoryLocation AddrWalkRun::finish(int loadedFromDepth) const {
                                    ? instrKey(rootBlk, rootIdx) : kNoAllocSite;
     MemoryLocation loc{cur, off, 0, imprecise, false, allocSite};
     loc.frameSlot = frameSlot;
+    if (rootDef && rootDef->op == OpRegistry::GLOBAL_ADDR) {
+        const GlobalAddr g = std::get<GlobalAddr>(memOperand(*rootDef));
+        loc.globalModule = g.module;
+        loc.globalStart = g.offset;
+    }
     // The index the walk crossed, if exactly one. resolveAccessAddr drops it when the
     // instruction carries a SIB index of its own.
     if (idxReg != NO_REG) {
@@ -692,6 +732,16 @@ bool separatedByType(MemAccessClass a, MemAccessClass b) {
     return strictAliasing && a != MemAccessClass::Unknown && b != MemAccessClass::Unknown && a != b;
 }
 
+uint32_t fieldTagOf(const Instruction& in) {
+    return fieldTagBytes(in.fieldTag) == in.operandBytes() ? in.fieldTag : 0;
+}
+
+bool separatedByField(uint32_t a, uint32_t b) {
+    static const bool on = kFieldAliasing.asBool();
+    static const bool nested = kFieldAliasingNested.asBool();
+    return on && differentFieldsOfOneStruct(a, b, !nested);
+}
+
 bool readsConstMemory(const Instruction& in) {
     static const bool constUnwritten = kConstGlobalsUnwritten.asBool();
     return constUnwritten && in.hasFlag(FLAG_READS_CONST);
@@ -699,7 +749,8 @@ bool readsConstMemory(const Instruction& in) {
 
 bool accessesSeparated(const Instruction& a, const Instruction& b) {
     // Exactly one: a store is never marked (alias() gives the reason).
-    return readsConstMemory(a) != readsConstMemory(b) || separatedByType(accessClassOf(a), accessClassOf(b));
+    return readsConstMemory(a) != readsConstMemory(b) || separatedByType(accessClassOf(a), accessClassOf(b)) ||
+           separatedByField(fieldTagOf(a), fieldTagOf(b));
 }
 
 MemoryLocation resolveAccessAddr(const Instruction& in,
@@ -724,6 +775,7 @@ MemoryLocation resolveAccessAddr(const Instruction& in,
         if (!partial) loc.maxSize = in.size;
         loc.accessClass = accessClassOf(in);
         loc.readOnly = readsConstMemory(in);
+        loc.fieldTag = fieldTagOf(in);
         return loc;
     }
     const RegAddr& r = std::get<RegAddr>(addr);
@@ -748,6 +800,7 @@ MemoryLocation resolveAccessAddr(const Instruction& in,
     loc.accessClass = accessClassOf(in);
     loc.readOnly = readsConstMemory(in);
     loc.inBuffer = in.hasFlag(FLAG_IN_BUFFER);
+    loc.fieldTag = fieldTagOf(in);
     return loc;
 }
 
@@ -919,6 +972,11 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
                         describeMemoryLocation(a).c_str(), describeMemoryLocation(b).c_str());
         return AliasResult::NoAlias;
     }
+    if (separatedByField(a.fieldTag, b.fieldTag)) {
+        CFG_DEBUG_PRINT("TBAA", "  separated by field: %s | %s\n",
+                        describeMemoryLocation(a).c_str(), describeMemoryLocation(b).c_str());
+        return AliasResult::NoAlias;
+    }
     // A load of a const global whose bytes are fixed at compile time: nothing writes them,
     // so no store meets it.
     // Exactly one side: a store is never marked, and two marked loads may well read the
@@ -970,7 +1028,7 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
         // allocation sites, the non-escaping-local rule, and the underlying-object
         // loaded-pointer rule.
         if (!aliasProveEnabled()) return AliasResult::NoAlias;
-        if (isDistinctAllocation(a, b)) return AliasResult::NoAlias;
+        if (isDistinctAllocation(a, b) || isDistinctGlobal(a, b)) return AliasResult::NoAlias;
         // A POINTER CANNOT REACH A SLOT WHOSE ADDRESS NEVER LEFT THE FUNCTION. This is
         // gcc's `ptr_deref_may_alias_decl_p`: a dereference may alias a decl only if
         // that decl is address-taken, because otherwise no pointer to it exists. The
@@ -988,6 +1046,11 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
         if (cfgDebugActive()) {
             const bool slotA = a.frameSlot >= 0 && b.frameSlot < 0 && b.root != NO_REG;
             const bool slotB = b.frameSlot >= 0 && a.frameSlot < 0 && a.root != NO_REG;
+            // Why the pointer may reach the slot ("no": it cannot, and the rule proves NoAlias).
+            const char* why = !esc || !(slotA || slotB) ? "-"
+                            : slotA ? esc->pointerReachWhy(a.frameSlot, b.root)
+                                    : esc->pointerReachWhy(b.frameSlot, a.root);
+            const char* reach = why ? why : "no";
             CFG_DEBUG_PRINT("AliasPtrLocal",
                 // SET SIZE identifies WHICH EscapeInfo this is. Several passes call
                 // alias() and each supplies its own, so "the slot escapes" can mean
@@ -995,7 +1058,7 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
                 // result that never had the frame-slot walk run over it" -- and only
                 // the first is a fact about the program.
                 "%s vs %s: esc=%d flag=%d haveSlotInfo=%d nEsc=%d shapeA=%d shapeB=%d"
-                " aSlot=%d bSlot=%d aRoot=%d bRoot=%d escA=%d escB=%d\n",
+                " aSlot=%d bSlot=%d aRoot=%d bRoot=%d escA=%d escB=%d reach=%s\n",
                 describeMemoryLocation(a).c_str(), describeMemoryLocation(b).c_str(),
                 esc ? 1 : 0, kAliasPtrVsLocal.asBool() ? 1 : 0,
                 esc ? (esc->haveFrameSlotInfo ? 1 : 0) : -1,
@@ -1003,7 +1066,8 @@ AliasResult alias(const MemoryLocation& a, const MemoryLocation& b,
                 slotA ? 1 : 0, slotB ? 1 : 0,
                 a.frameSlot, b.frameSlot, (int)a.root.num(), (int)b.root.num(),
                 (esc && a.frameSlot >= 0) ? (esc->frameSlotEscapes(a.frameSlot) ? 1 : 0) : -1,
-                (esc && b.frameSlot >= 0) ? (esc->frameSlotEscapes(b.frameSlot) ? 1 : 0) : -1);
+                (esc && b.frameSlot >= 0) ? (esc->frameSlotEscapes(b.frameSlot) ? 1 : 0) : -1,
+                reach);
         }
         // `pointerMayReachSlot`, NOT `frameSlotEscapes`: an sret-only slot is absent from
         // the escaped set yet IS written through the hidden return pointer, so it is

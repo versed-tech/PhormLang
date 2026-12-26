@@ -6,6 +6,7 @@
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>          // isMemLoad / isMemStore
 #include <transphorm/ir_core.h>
+#include <transphorm/mem_operand.h>        // isAggregateCopy, aggregateExtent
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>                    // kMssaPureCallUse
 #include <transphorm/type_info.h>                      // collectBufferFields: a slot type's buffers
@@ -13,6 +14,8 @@
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/reachability.h>
 #include <transphorm/cfg/cfg_access.h>
+#include <transphorm/cfg/cfg_debug.h>   // the MssaWalk trace
+#include <transphorm/cfg/transforms/stack_staged_args.h>   // a call argument its callee never receives
 
 #include <algorithm>
 #include <atomic>                           // per-invocation trace id (see runAnalysis)
@@ -153,6 +156,7 @@ struct SlotEscapeRun {
     const ReachingDefsResult& rd;
     MemorySSAResult* result;
     const uint32_t runId;
+    TypeRegistry& types;   // stackStagedArgMask: which call arguments the callee never receives
     std::unordered_map<VReg, int32_t> slotOfAddr{};   // derived vreg -> its slot
     // WHICH use escaped a slot, not merely that one did: "escaped" does not
     // distinguish a call argument from a stored address from an op this does not
@@ -215,7 +219,7 @@ MemorySSAAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     static std::atomic<uint32_t> s_runSeq{0};
     const uint32_t runId = ++s_runSeq;
 
-    // THE OBJECT LAYOUT, BEFORE ANYTHING ASKS FOR IT. `boundIndexedAccess` needs it
+    // THE OBJECT LAYOUT, BEFORE ANYTHING ASKS FOR IT. `boundInObject` needs it
     // to bound an indexed access to the sub-object it indexes, and it is consumed
     // HERE -- during the SSA pipeline -- before drop elaboration, which runs later
     // and publishes it too. Idempotent, so drop elaboration's own call
@@ -255,7 +259,7 @@ MemorySSAAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     // enumerating every leak, only on recognising the few safe uses.
     {
         cfg_pass_timer::Scope _slotEscape("MSSA::SlotEscape");
-        SlotEscapeRun s{cfg, rd, result.get(), runId};
+        SlotEscapeRun s{cfg, rd, result.get(), runId, am.getTypeRegistry()};
         s.seed();
         s.propagate();
         s.classifyUses();
@@ -298,6 +302,11 @@ void SlotEscapeRun::markEscaped(int32_t slot, const char* why, const Instruction
 
 // Every slot-form lea's result is a tracked address of its slot.
 void SlotEscapeRun::seed() {
+        // A stack-passed aggregate parameter's vreg is its slot's address from entry, as
+        // though the LEA cc_lowering gives it later were already there.
+        if (cfg.function)
+            for (const auto& [v, slot] : cfg.function->stackAggParams)
+                slotOfAddr[v] = static_cast<int32_t>(slot.raw);
         for (auto& b : cfg.blocks)
             if (b->reachable && b->irBlock)
                 for (const Instruction& in : b->irBlock->instructions) seedFrom(in);
@@ -401,6 +410,21 @@ void SlotEscapeRun::classifyUses() {
                 const auto link = linkBase.find(&in);
                 const VReg linkFrom = link == linkBase.end() ? NO_REG : link->second;
                 const bool memOp = isMemStore(in.op) || isMemLoad(in.op);
+                // A pointer to an object the call takes by value in the outgoing area: the
+                // callee never receives it (stackStagedArgMask), so it is not a leak. Only
+                // when EVERY position holding `u` is one; the same address also passed as an
+                // ordinary argument does reach the callee.
+                const uint64_t staged = isCallOp(in.op) ? stackStagedArgMask(in, types) : 0;
+                auto onlyStaged = [&](VReg u) {
+                    if (staged == 0) return false;
+                    bool any = false;
+                    for (size_t ai = 0; ai < in.callArgs.size(); ++ai) {
+                        if (in.callArgs[ai] != u) continue;
+                        if (((staged >> ai) & 1u) == 0) return false;
+                        any = true;
+                    }
+                    return any;
+                };
                 uses.clear();
                 InstrAccess::getUses(in, uses);
                 for (VReg u : uses) {
@@ -417,9 +441,9 @@ void SlotEscapeRun::classifyUses() {
                     // exactly as a load's base is, and neither escapes the slot. These
                     // ops answer false to every table-derived memory predicate above,
                     // so without this they fall through to the leak case.
-                    // rs2 is an address only for MEM_COPY: a fill's rs2 is a count.
+                    // rs2 is an address only for a copy: a fill's rs2 is a count.
                     if (isAggregateMemOp(in.op) &&
-                        (u == in.rs1 || (!isAggregateFill(in.op) && u == in.rs2)))
+                        (u == in.rs1 || (isAggregateCopy(in.op) && u == in.rs2)))
                         continue;
                     // ANY INSTRUCTION'S MEMORY BASE IS AN ADDRESS USE, not a leak, and
                     // the encoder table already says which operand that is. The two
@@ -459,6 +483,7 @@ void SlotEscapeRun::classifyUses() {
                         sretOnlyCandidate.insert(it->second);
                         continue;
                     }
+                    if (onlyStaged(u)) continue;
                     markEscaped(it->second, "address used as a value", &in);
                 }
                 // Call arguments are not always in getUses post-lowering.
@@ -475,6 +500,7 @@ void SlotEscapeRun::classifyUses() {
                         sretOnlyCandidate.insert(it->second);
                         continue;
                     }
+                    if (onlyStaged(a)) continue;
                     markEscaped(it->second, "passed as a call argument", &in);
                 }
             }
@@ -623,8 +649,7 @@ void SlotEscapeRun::publish() {
         // "only the sret call writes it" cannot do so unless this is published too.
         // Assigned after the sret adjustment above, so it is the final set.
         result->escInfo.sretOnlySlots = result->sretOnlySlots;
-        result->escInfo.slotDerivedAddrs.clear();
-        for (const auto& kv : slotOfAddr) result->escInfo.slotDerivedAddrs.insert(kv.first);
+        result->escInfo.slotDerivedAddrs = slotOfAddr;
         result->escInfo.haveFrameSlotInfo = true;
 
         // Which slots are callee-visible. A silent set here is indistinguishable
@@ -804,9 +829,8 @@ void MssaBuild::collect() {
                     // The WIDTH is `in.imm`, not the opcode's size field: an
                     // aggregate fill/copy is wider than the opcode's field encodes.
                     // MEM_FILL is the same access with a RUNTIME extent (its count is
-                    // a register), so it passes no width and is always imprecise.
-                    acc->loc = accessLoc(in, b, idx, rd, cfg.function,
-                                         in.op == OpRegistry::MEM_ZERO ? in.imm : 0);
+                    // a register), so it has no width and is always imprecise.
+                    acc->loc = accessLoc(in, b, idx, rd, cfg.function, aggregateExtent(in));
                 } else {
                     // MEM_COPY STAYS WILDCARD. It writes `rs1` and READS `rs2`,
                     // and one access node carries one location, so naming only the
@@ -816,8 +840,9 @@ void MssaBuild::collect() {
                     // both reads and writes falls back to wildcard.
                     acc->loc.wildcard = true;
                     // What it WRITES is still exact, and that is the only question
-                    // the clobber walk asks of a Def (walkClobber).
-                    acc->writeLoc = accessLoc(in, b, idx, rd, cfg.function, in.imm);
+                    // the clobber walk asks of a Def (walkClobber). MEM_COPY_N's
+                    // extent is a register: its write is imprecise on the same root.
+                    acc->writeLoc = accessLoc(in, b, idx, rd, cfg.function, aggregateExtent(in));
                     acc->hasWriteLoc = true;
                 }
                 defBlocks.set(b->id);
@@ -882,8 +907,8 @@ void MssaBuild::rename() {
                     if (acc->kind == MemoryAccessKind::Use) {
                         acc->definingAccess = MemorySSAResult::refineUse(cur, acc->loc, &esc);
                     } else if (acc->kind == MemoryAccessKind::Def) {
-                        acc->definingAccess = cur;
-                        cur = acc;                 // this def is now the live state
+                        acc->linkDef(cur);
+                        cur = acc;                // this def is now the live state
                     }
                 }
                 ++idx;
@@ -904,14 +929,86 @@ void MssaBuild::rename() {
     }  // end MSSA::Rename
 }
 
+static std::string mssaAccessStr(const MemoryAccess* a);
+
 MemoryAccess* MemorySSAResult::refineUse(MemoryAccess* cur, const MemoryLocation& useLoc,
                                          const EscapeInfo* esc) {
-    int guard = 0;
-    while (cur && cur->kind == MemoryAccessKind::Def && ++guard < 100000) {
-        if (alias(useLoc, cur->loc, esc) != AliasResult::NoAlias) break;
-        cur = cur->definingAccess;  // this def can't be the source; skip up
+    const StackSpan span = stackSpanOf(useLoc);
+    auto walk = [&](MemoryAccess* at, bool skips) {
+        int steps = 0;
+        while (at && at->kind == MemoryAccessKind::Def) {
+            ++steps;
+            if (skips && at->skipWrites.misses(span)) { at = at->skip; continue; }
+            if (alias(useLoc, at->loc, esc) != AliasResult::NoAlias) break;
+            at = at->definingAccess;  // this def can't be the source; skip up
+        }
+        if (skips && steps > 1000)
+            CFG_DEBUG_PRINT("MssaWalk", "a read of %s took %d steps\n", describeMemoryLocation(useLoc).c_str(), steps);
+        return at;
+    };
+    MemoryAccess* const def = walk(cur, true);
+    static const bool verify = kVerify.asBool();
+    if (verify && walk(cur, false) != def)
+        throw std::logic_error("MemorySSA: the skip walk for " + describeMemoryLocation(useLoc) +
+                               " stopped at " + mssaAccessStr(def) + ", not the nearest clobber");
+    return def;
+}
+
+StackSpan stackSpanOf(const MemoryLocation& L) {
+    StackSpan s;
+    uint32_t n = 0;
+    if (L.frameSlot < 0 || !boundedSpan(L, s.lo, n)) return s;
+    s.known = true;
+    s.base = memoryBaseClass(L);
+    s.hi = s.lo + n;
+    return s;
+}
+
+void StackWrites::add(const StackSpan& s) {
+    if (opaque) return;
+    if (!s.known) { opaque = true; return; }
+    // Into the nearest part of its object when it touches one or none is free, else its own.
+    StackSpan* near = nullptr;
+    int64_t gap = INT64_MAX;
+    for (int i = 0; i < n; ++i) {
+        if (!(parts[i].base == s.base)) continue;
+        const int64_t g = std::max({int64_t{0}, s.lo - parts[i].hi, parts[i].lo - s.hi});
+        if (g < gap) { gap = g; near = &parts[i]; }
     }
-    return cur;
+    if (near && (gap == 0 || n == kParts)) {
+        near->lo = std::min(near->lo, s.lo);
+        near->hi = std::max(near->hi, s.hi);
+    } else if (n < kParts) {
+        parts[n++] = s;
+    } else {
+        opaque = true;
+    }
+}
+
+void StackWrites::add(const StackWrites& o) {
+    if (o.opaque) opaque = true;
+    for (int i = 0; i < o.n && !opaque; ++i) add(o.parts[i]);
+}
+
+bool StackWrites::misses(const StackSpan& s) const {
+    if (opaque || n == 0 || !s.known) return false;
+    for (int i = 0; i < n; ++i)
+        if (parts[i].base == s.base && parts[i].lo < s.hi && s.lo < parts[i].hi) return false;
+    return true;
+}
+
+void MemoryAccess::linkDef(MemoryAccess* defining) {
+    definingAccess = defining;
+    skipWrites.add(stackSpanOf(loc));
+    skip = defining;
+    chainDepth = defining->chainDepth + 1;   // a phi or the entry state, where a chain starts, is at 0
+    if (defining->kind != MemoryAccessKind::Def) return;
+    const MemoryAccess* mid = defining->skip;
+    if (mid->kind != MemoryAccessKind::Def) return;
+    if (defining->chainDepth - mid->chainDepth != mid->chainDepth - mid->skip->chainDepth) return;
+    skip = mid->skip;
+    skipWrites.add(defining->skipWrites);
+    skipWrites.add(mid->skipWrites);
 }
 
 bool MemorySSAResult::applyHoist(const HoistEdit& e) {
@@ -1166,7 +1263,7 @@ void verifyMemorySSAAgainstRebuild(CFG& cfg, AnalysisManager& am, const MemorySS
 // holds the MemoryPhis currently on the recursion stack so a loop back-edge
 // that walks back to a phi is recognised and treated as a no-new-clobber self
 // reference (the optimistic loop assumption).
-// BOUND AN INDEXED ACCESS FROM THE OBJECT'S PUBLISHED LAYOUT -- gcc's `max_size`.
+// BOUND AN ACCESS OF UNKNOWN OFFSET BY THE OBJECT'S PUBLISHED LAYOUT -- gcc's `max_size`.
 //
 // An indexed access carries no extent of its own, so `alias()` has to treat it as
 // able to touch any offset of its base and every fixed field of the same object
@@ -1196,16 +1293,11 @@ static void collectBufferFields(TypeInfo::ConstPointer t, int64_t base,
     }
 }
 
-static void boundIndexedAccess(MemoryLocation& loc, const Function* fn) {
+static void boundInObject(MemoryLocation& loc, const Function* fn) {
     // EVERY DECLINE IS TRACED. This runs on every access and answers silently
     // otherwise, so a bound that never fires is indistinguishable from one that
     // fires and does not help -- and those want opposite next moves.
     if (!fn || loc.maxSize != 0) return;          // already exact, or nothing to add
-    if (loc.index == NO_REG) {
-        CFG_DEBUG_PRINT("MSSA-extent", "  no bound for %s: not an indexed access\n",
-                        describeMemoryLocation(loc).c_str());
-        return;
-    }
     if (loc.wildcard || loc.frameSlot < 0) {
         CFG_DEBUG_PRINT("MSSA-extent", "  no bound for %s: %s\n",
                         describeMemoryLocation(loc).c_str(),
@@ -1218,19 +1310,24 @@ static void boundIndexedAccess(MemoryLocation& loc, const Function* fn) {
                         describeMemoryLocation(loc).c_str());
         return;
     }
-    // A Local slot id is `-offset` (see makeFrameSlot call sites), so invert it to
-    // recover the key drop elaboration published.
-    const int32_t key = -static_cast<int32_t>(frameSlotIndex(id));
-    auto it = fn->slotLayout.find(key);
-    if (it == fn->slotLayout.end() || !it->second) {
+    const TypeInfo* t = localObjectType(loc, fn);
+    if (!t) {
         CFG_DEBUG_PRINT("MSSA-extent",
-                        "  no bound for %s: no layout published for slot key %d"
+                        "  no bound for %s: no layout published for its slot"
                         " (%zu slots known)\n",
-                        describeMemoryLocation(loc).c_str(), key,
-                        fn->slotLayout.size());
+                        describeMemoryLocation(loc).c_str(), fn->slotLayout.size());
         return;
     }
-    const TypeInfo* t = it->second;
+    // Imprecise with no index: the walk reached this object by a path whose offset it could not
+    // keep (a pointer stepping through the buffer, `q = phi(lea [w], q + 48)`; two indexes; a
+    // masked access). `offset` is then not the access's, but the object is still its object: an
+    // address derived from a local reaches no other local, so the whole object bounds it.
+    if (loc.index == NO_REG) {
+        loc.objectSize = static_cast<uint32_t>(t->size);
+        CFG_DEBUG_PRINT("MSSA-extent", "  object bound for %s: no index\n",
+                        describeMemoryLocation(loc).c_str());
+        return;
+    }
     if (loc.offset < 0 || static_cast<uint64_t>(loc.offset) >= t->size) {
         CFG_DEBUG_PRINT("MSSA-extent",
                         "  no bound for %s: offset outside %s (size %zu)\n",
@@ -1302,23 +1399,33 @@ static void boundIndexedAccess(MemoryLocation& loc, const Function* fn) {
 // FROM that adjusted size, and only then can the indexed bound refine it. Deriving
 // `maxSize` first leaves the two disagreeing about the same access.
 static void finalizeLoc(MemoryLocation& loc, int64_t byteCount, const Function* fn) {
+    // An address rooted at a stack-passed aggregate parameter is its StackParam slot
+    // (Function::stackAggParams), first, so the steps below see the frame object.
+    if (fn && !loc.wildcard && loc.root != NO_REG && loc.frameSlot < 0) {
+        for (const auto& [v, slot] : fn->stackAggParams) {
+            if (v != loc.root) continue;
+            loc.frameSlot = static_cast<int32_t>(slot.raw);
+            loc.root = NO_REG;
+            break;
+        }
+    }
     setLocExtent(loc, byteCount);
     // AN INDEXED ACCESS IS NEVER EXACT, and `imprecise` alone does not say so: a
     // location can carry `index` while `imprecise` is false. Deriving `maxSize` from `size` for those would assert the
     // access touches exactly `size` bytes at `offset` when the index moves it
     // elsewhere -- an UNSOUND extent handed to `alias()`, not merely a missing one.
-    // Only `boundIndexedAccess` may give an indexed location an extent, and only
+    // Only `boundInObject` may give an indexed location an extent, and only
     // from the sub-object it indexes.
     loc.maxSize = (loc.imprecise || loc.index != NO_REG) ? 0 : loc.size;
     // TRACE EVERY FINALISATION, not just the ones that reach a decline inside
-    // `boundIndexedAccess`. Its first guard returns SILENTLY, so without this there
+    // `boundInObject`. Its first guard returns SILENTLY, so without this there
     // is no way to distinguish "called and skipped" from "never called" -- and those
     // want opposite fixes. Counting calls here is what tells them apart.
     CFG_DEBUG_PRINT("MSSA-extent", "finalize %s: size=%u maxSize=%u imprecise=%d index=%s\n",
                     describeMemoryLocation(loc).c_str(), (unsigned)loc.size,
                     loc.maxSize, loc.imprecise ? 1 : 0,
                     loc.index == NO_REG ? "no" : "yes");
-    boundIndexedAccess(loc, fn);
+    boundInObject(loc, fn);
 }
 
 // Declared in memory_ssa.h -- see there for why resolving and bounding are one step.
@@ -1412,7 +1519,9 @@ static MemoryAccess* walkClobber(MemoryAccess* start, const MemoryLocation& loc,
     MemoryAccess* cur = start;
     // Skip Defs that provably don't alias `loc`; stop at the first that may.
     static const bool copyDestination = kMssaCopyDestination.asBool();
+    const StackSpan span = stackSpanOf(loc);
     for (int guard = 0; cur && cur->kind == MemoryAccessKind::Def && guard < 1000000; ++guard) {
+        if (cur->skipWrites.misses(span)) { cur = cur->skip; continue; }
         // A COPY CLOBBERS ONLY ITS DESTINATION. Its `loc` is wildcard because it also reads
         // its source, but reading changes nothing a later load sees. Without this a struct
         // copy between two locals -- an inlined callee's struct argument or result --

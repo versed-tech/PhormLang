@@ -10,6 +10,7 @@
 // and the fixity-conflict case assert the program fails to COMPILE, and the
 // [fixity][pmod] case round-trips a user operator's fixity through a real .pmod
 // on disk (a module-serialization contract, not a value).
+#include <platphorm/flag_registry.h>     // FlagOverride: the opt-in pointer warnings
 #include <transphorm/ir_core.h>          // IR / Function::typeOf: the cast result's class
 #include <transphorm/module_loader.h>
 #include <transphorm/op_registry.h>      // renderInstr
@@ -841,6 +842,7 @@ function main() -> int {
 // `char*` strings: `"a" + "b"` adds the two first characters.
 TEST_CASE("Operators: a value operator on two pointers is warned with its real meaning",
           "[operators][warnings]") {
+    const FlagOverride warned("warn-pointer-ops", "1");
     Runtime rt;
     auto result = rt.run(R"(
 function main() -> int {
@@ -861,6 +863,63 @@ function main() -> int {
                              "operates on the values they point to, not on the pointers. Use '==@' to "
                              "compare the pointer addresses, or use explicit dereference (e.g., "
                              "'*p == *q') to suppress this warning."));
+}
+
+// Indexing a pointer to a struct with an `operator []` indexes what it points to, where a
+// pointer's `[]` is `*(p +@ i)`: warned under warn-pointer-index, unless the dereference is
+// written.
+TEST_CASE("Operators: indexing a pointer to an indexable struct is warned when asked",
+          "[operators][warnings]") {
+    const FlagOverride warned("warn-pointer-index", "1");
+    Runtime rt;
+    auto result = rt.run(R"(
+import array;
+function first(int[]* xs) -> int { return xs[0]; }
+function main() -> int {
+    int[] v = [4, 5];
+    return first(&v) == 4 ? 0 : 1;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+    CHECK(rt.diag.hasWarning("Indexing 'Array<int>*' indexes the 'Array<int>' it points to with its "
+                             "operator [], not the pointer (as a pointer's '[]' would, '*(p +@ i)'). Write "
+                             "'(*p)[i]' to say so."));
+
+    Runtime written;
+    auto deref = written.run(R"(
+import array;
+function second(int[]* xs) -> int { return (*xs)[1]; }
+function main() -> int {
+    int[] v = [4, 5];
+    return second(&v) == 5 ? 0 : 1;
+}
+)", g_testOptLevel);
+    REQUIRE(deref.has_value());
+    CHECK(*deref == 0);
+    CHECK(!written.diag.hasWarning("Indexing '"));
+}
+
+// Both are opt-in: the natural code indexes through such pointers, and compares and adds what
+// two pointers point to.
+TEST_CASE("Operators: the pointer warnings are off by default", "[operators][warnings]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+import array;
+function first(int[]* xs) -> int { return xs[0]; }
+function main() -> int {
+    int[] v = [4, 5];
+    int a = 4;
+    int b = 4;
+    int* p = &a;
+    int* q = &b;
+    return first(&v) == 4 && p == q ? 0 : 1;
+}
+)", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 0);
+    CHECK(!rt.diag.hasWarning("Indexing '"));
+    CHECK(!rt.diag.hasWarning("with two pointers"));
 }
 
 TEST_CASE("Operators: comparing aggregates without a user operator does not compile",

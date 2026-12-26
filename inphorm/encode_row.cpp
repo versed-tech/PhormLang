@@ -150,7 +150,13 @@ static VReg vex_reg_operand(uint16_t vex_info, const EncRow& row,
 // VEX auto-SIB accounting and with every compiler pass.
 
 uint32_t vecLengthBytes(const EncRow* row, const EncoderInstruction& instr) {
-    if (row && (row->evex_info & Evex::kFixed128)) return 16;
+    if (row && (row->evex_info & Evex::kFixed128)) {
+        if (instr.size > 16)
+            throw std::runtime_error(std::string("encode : ") + desc(instr.op).mnemonic +
+                                     " has the 128-bit EVEX form only, not size " +
+                                     std::to_string(static_cast<unsigned>(instr.size)));
+        return 16;
+    }
     switch (instr.size) {
     case 0: case 1: case 2: case 4: case 8:
         if (row && (row->evex_info & Evex::kIsEvex))

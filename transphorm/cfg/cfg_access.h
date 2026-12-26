@@ -152,7 +152,7 @@ void sweepToFixpoint(CFG& cfg, Step&& step) {
 // cheap: it returns immediately once the map is populated.
 //
 // IT MUST BE CALLED BEFORE THE FIRST CONSUMER, WHICH IS NOT DROP ELABORATION:
-// drop elaboration runs AFTER the SSA pipeline, while `boundIndexedAccess` asks
+// drop elaboration runs AFTER the SSA pipeline, while `boundInObject` asks
 // during LICM. With no layout published every indexed access is unbounded and
 // every fixed field of the same object may-aliases it.
 void publishSlotLayout(CFG& cfg);

@@ -1494,10 +1494,10 @@ enum class Op {
     // multiply, RDX:RAX = RAX * rd ; F6/F7 /5 and /4 (UNARY_BY_SIZE).
     IMUL_R,
     MUL_R,
-    // The xmm (VEX.128) extending byte loads: four bytes into four i32 lanes, an f64 loop's
-    // `double(b)` of bytes before VCVTDQ2PD (the ymm forms above read eight).
-    VPMOVZXBD_X_RM,    // vpmovzxbd xmm, [rs1+disp] ; m32 -> 4 x i32, zero-extended
-    VPMOVSXBD_X_RM,    // vpmovsxbd xmm, [rs1+disp] ; m32 -> 4 x i32, sign-extended
+    // The half-width extending byte loads: an f64 loop's `double(b)` of bytes before VCVTDQ2PD,
+    // four bytes into an xmm's i32 lanes (eight into a ymm's at a 512-bit width).
+    VPMOVZXBD_X_RM,    // vpmovzxbd xmm/ymm, [rs1+disp] ; half-width: m32 -> 4 x i32 (m64 -> 8), zero-extended
+    VPMOVSXBD_X_RM,    // vpmovsxbd xmm/ymm, [rs1+disp] ; half-width: m32 -> 4 x i32 (m64 -> 8), sign-extended
 
     // Extending loads of bytes into qword lanes (AVX2, AVX_MEM_LOAD), beside VPMOVZXBD_RM's
     // family: a 64-bit sum of byte loads (string_view's traverse).
@@ -1526,6 +1526,24 @@ enum class Op {
     VINSERTF32X4_RRRI, // vinsertf32x4 zd, zs1, xs2, imm8 ; zs1 with 128-bit lane imm&3 replaced by xs2
     VSHUFF64X2_RRRI,   // vshuff64x2 zd, zs1, zs2, imm8 ; 128-bit lanes 0,1 from zs1 and 2,3 from zs2,
                        // each by its 2-bit field of imm8 (a zmm transpose's lane moves)
+    // Lanes negated: the sign bit of dword i flipped where imm bit i is set (a double's is its
+    // high dword's), the mask a pool entry of the width in size.
+    VXORPS_SIGNS_RC,   // vxorps ymm, ymm, [const]
+
+    // A lane mask as bits, one a lane (VPMOVMSKB_YMM_RR gives one a byte).
+    VMOVMSKPS_YMM_RR,  // vmovmskps r32, ymm ; bit i = dword i's sign
+    VMOVMSKPD_YMM_RR,  // vmovmskpd r32, ymm ; bit i = qword i's sign
+    // The address of one of the compiler's constant tables, a pool entry of its own: imm names it
+    // (PoolTable). Pure: the pool is never written.
+    LEA_TABLE_RC,      // lea r64, [const]
+    // The lanes a k mask selects, moved to the bottom in order (always masked: the mask slot is
+    // InstrCore::mask). The lanes above them are zeroed; merging would keep rd's own, not rs1's,
+    // and the compiler builds none (InstrAccess::isMergeMasked answers false).
+    VPCOMPRESSD_RR,    // vpcompressd zd{k}{z}, zs1
+    VPCOMPRESSQ_RR,    // vpcompressq zd{k}{z}, zs1
+    // The word forms of VPBROADCASTB / VPBROADCASTD_RR and of VPMULLD_RR.
+    VPBROADCASTW_RR,   // vpbroadcastw yd, xs1    ; word 0 of xs1 into every word
+    VPMULLW_RR,        // vpmullw yd, ys1, ys2    ; the low 16 bits of each word's product
 
     // =========================================================================
     // Sentinel
@@ -1642,16 +1660,24 @@ bool isVexFpRegMove(Op op);
 // A GPR's low bytes into an XMM (MOVQ_XR / MOVD_XR and their VEX forms): how many, 8 or 4;
 // 0 for any other op. An FP constant is a MOV_RI lifted by one.
 uint8_t gprToXmmLiftBytes(Op op);
+// A broadcast from a register: the lowest element of an XMM into every lane, the one packed op
+// that takes a scalar (VBROADCASTSS / SD, VPBROADCASTB / W / D).
+bool isRegisterBroadcast(Op op);
 // A packed op whose memory operand is a vector pool entry: 32 bytes, the 64 bits in imm in
 // every qword (VADDPD_RC .. VPSUBQ_RC, VFMADD213 / 231PD_RC). Not the pseudos FMA_PD_RCA /
 // RCM, which lower to these.
 bool readsVectorPoolConst(Op op);
 // A pseudo-op (no encoding of its own) whose lowering names its registers only in VEX or legacy
-// forms, so its vector operands stay in registers 0..15 at every target: the scalar fused
-// multiply-adds (FMA_ / FMS_ / FNMA_ SD / SS, which lower to the VEX-only
-// scalar VFMADD / VFMSUB / VFNMADD) and VPMULQ_RR (a sequence of VEX ops). The packed FMA
-// pseudos lower to packed FMAs that have EVEX forms, and are not here.
+// forms, so its vector operands stay in registers 0..15 at every target: VPMULQ_RR (a sequence
+// of VEX ops). The FMA pseudos, packed and scalar, lower to FMAs that have EVEX forms (the
+// scalar ones fixed-128), and are not here.
 bool pseudoLowersToVexOnly(Op op);
+
+// The VEX twin of a legacy-SSE scalar op (arithmetic, a convert, sqrt, round, a compare, the
+// zero idiom, a sign mask, a scalar load / store, a GPR <-> xmm move), or `op` itself when it
+// has none. The op only: the rewrite to it also reshapes some operands (the merging converts,
+// the zero idiom, the sign masks' 16-byte width).
+Op vexTwinOf(Op op);
 // What a fused multiply-add pseudo (FMA_ / FMS_ / FNMA_ SD / SS / PD / PS _RRR) becomes with a
 // load folded in after allocation (FLAG_FMA_LOAD_*): the load it absorbs, its 213 form (the load
 // the addend) and 231 form (the load a multiplicand), and whether it is packed. False for any

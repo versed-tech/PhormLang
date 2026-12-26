@@ -241,6 +241,8 @@ const IntrinsicNative kIntrinsicNatives[] = {
     PHORM_COMPILER_INTRINSIC("__syn_str_list_lit",  phorm_syn_str_list_lit),
     PHORM_COMPILER_INTRINSIC("expected_type",       phorm_expected_type),
     PHORM_COMPILER_INTRINSIC("_type_has_trait",     phorm_type_has_trait),
+    PHORM_COMPILER_INTRINSIC("_type_add_trait",     phorm_type_add_trait),
+    PHORM_COMPILER_INTRINSIC("_on_register_type",   phorm_on_register_type),
     PHORM_COMPILER_INTRINSIC("module_has_sig",      phorm_module_has_sig),
     PHORM_COMPILER_INTRINSIC("module_has_sig_text", phorm_module_has_sig_text),
     PHORM_COMPILER_INTRINSIC("module_alias_module", phorm_module_alias_module),

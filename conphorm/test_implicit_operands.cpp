@@ -313,11 +313,25 @@ TEST_CASE("operandConstraints: no EVEX form at the width holds operands below 16
     CHECK(!heldLow(core(Op::VADDPD_RR, 32)));
     CHECK(!heldLow(core(Op::VADDPD_RR, 64)));
     CHECK(heldLow(core(Op::VBLENDVPS_RR, 32)));        // VEX only (the mask in Is4)
-    CHECK(heldLow(core(Op::ADDSD_RR, 8)));             // legacy SSE
+    CHECK(!heldLow(core(Op::ADDSD_RR, 8)));            // legacy SSE: its VEX twin's EVEX form reaches 16..31
+    CHECK(heldLow(core(Op::ROUNDSD_RRI, 8)));          // legacy SSE whose VEX twin has no EVEX form
     CHECK(heldLow(core(Op::VBROADCASTSD_RR, 16)));     // no 128-bit form at all
     CHECK(!heldLow(core(Op::VBROADCASTSD_RR, 32)));
     CHECK(heldLow(core(Op::VPERMD_RR, 16)));           // EVEX vpermd has no 128-bit form either
     CHECK(!heldLow(core(Op::COPY, 16)));               // a pseudo: what it lowers to decides
-    CHECK(heldLow(core(Op::FMA_SD_RRR, 8)));           // lowers to the VEX-only scalar vfmadd
+    CHECK(!heldLow(core(Op::FMA_SD_RRR, 8)));          // lowers to the scalar vfmadd, EVEX-capable
     CHECK(!heldLow(core(Op::FMA_PD_RRR, 32)));         // lowers to a packed vfmadd, EVEX-capable
+}
+
+// MEM_COPY / MEM_ZERO's scratch (rd) becomes the vmovsd / vmovss pieces and vxorps of their
+// Vec128 tier, which have no EVEX form: a 24-byte copy's scratch coloured xmm16 was refused by
+// the encoder (the robots engine's boxBox, with FP contraction raising the pressure).
+TEST_CASE("operandConstraints: MEM_COPY and MEM_ZERO hold their scratch below 16", "[inphorm][implicit][evex]") {
+    for (Op op : {OpRegistry::MEM_COPY, OpRegistry::MEM_ZERO}) {
+        const inphorm::OperandConstraints oc = inphorm::operandConstraints(op);
+        for (int r = static_cast<int>(x64::NUM_XMM_REGS); r < static_cast<int>(x64::NUM_VEC_REGS); ++r)
+            CHECK(oc.rd.forbidden.contains(physVec(r)));
+        for (int r = 0; r < static_cast<int>(x64::NUM_XMM_REGS); ++r)
+            CHECK(!oc.rd.forbidden.contains(physVec(r)));
+    }
 }

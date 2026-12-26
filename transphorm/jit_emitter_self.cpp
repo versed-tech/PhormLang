@@ -5,6 +5,7 @@
 #include <inphorm/encode_primitives.h> // plan_auto_sib / modrm_byte (shared ModR/M+SIB packing)
 #include <inphorm/instr_format.h>   // inphorm::formatInstr (captureListing)
 #include <inphorm/instr_table.h>
+#include <inphorm/mem_access.h>     // readsConstantPool
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>           // hwIndex (the clobber audit's register names)
 #include <inphorm/x64_regs.h>
@@ -20,6 +21,7 @@
 #include <transphorm/jit_emit_context.h>          // for JitEmitContext
 #include <transphorm/op_registry.h>               // runtime-emitter dispatch
 #include <transphorm/phorm_flags.h>               // kTraceBlocks / kTraceInstrSize / kSelfEmit*
+#include <transphorm/pool_table.h>                // LEA_TABLE_RC's pool entries
 #include <transphorm/type_registry.h>             // for TypeRegistry::getById in DROP
 
 #include <transphorm/cfg/transforms/emit_passes.h> // normalize_commutative_rr (asm payload)
@@ -515,6 +517,16 @@ struct SelfEmitRun {
                        BumpAlloc<std::pair<const uint64_t, LabelId>>>
         vecConstLabels;
     std::vector<uint64_t, BumpAlloc<uint64_t>> vecConstOrder;
+    // VXORPS_SIGNS_RC's entries, keyed by its imm (a bit a dword) with the width in the high half.
+    std::unordered_map<uint64_t, LabelId, std::hash<uint64_t>, std::equal_to<uint64_t>,
+                       BumpAlloc<std::pair<const uint64_t, LabelId>>>
+        signConstLabels;
+    std::vector<uint64_t, BumpAlloc<uint64_t>> signConstOrder;
+    // LEA_TABLE_RC's entries, keyed by its imm (pool_table.h).
+    std::unordered_map<uint64_t, LabelId, std::hash<uint64_t>, std::equal_to<uint64_t>,
+                       BumpAlloc<std::pair<const uint64_t, LabelId>>>
+        tableLabels;
+    std::vector<uint64_t, BumpAlloc<uint64_t>> tableOrder;
     // The optional FINAL assembly listing (captureListing; see the note at flushRecords).
     std::string* const L;
     size_t recordsRendered = 0;
@@ -573,6 +585,10 @@ SelfEmitRun::SelfEmitRun(const Function& f, const JitEmitContext& ctx, JitSelfEm
       fpConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
       vecConstLabels(0, emitScratchAlloc<std::pair<const uint64_t, LabelId>>(ctx.emitArena)),
       vecConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
+      signConstLabels(0, emitScratchAlloc<std::pair<const uint64_t, LabelId>>(ctx.emitArena)),
+      signConstOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
+      tableLabels(0, emitScratchAlloc<std::pair<const uint64_t, LabelId>>(ctx.emitArena)),
+      tableOrder(emitScratchAlloc<uint64_t>(ctx.emitArena)),
       L(ctx.captureListing ? &r.listing : nullptr),
       jccLong(0, emitScratchAlloc<const void*>(ctx.emitArena)),
       jccSites(emitScratchAlloc<JccSite>(ctx.emitArena)),
@@ -636,9 +652,15 @@ JitSelfEmitResult JitSelfEmitter::emit(const Function& func,
         }
         if (r.relaxOn) r.resetRound();
         clobberAudit.beginRound();
-        for (size_t bi = 0; bi < func.blocks.size(); ++bi) {
-            if (r.reachable.find(func.blocks[bi].get()) == r.reachable.end()) continue;
-            if (!r.emitBlock(bi)) return std::move(*r.bailed);
+        // An encoder refusal names the instruction only; the function it is in is said here.
+        try {
+            for (size_t bi = 0; bi < func.blocks.size(); ++bi) {
+                if (r.reachable.find(func.blocks[bi].get()) == r.reachable.end()) continue;
+                if (!r.emitBlock(bi)) return std::move(*r.bailed);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[self-emit] ENCODE THREW in %s : %s\n", func.name.c_str(), e.what());
+            throw;
         }
         emit_pass_timer::stop("emit_encodeLoop", _emT_loop);
         r.emitFpConstPool();
@@ -773,8 +795,7 @@ void SelfEmitRun::flushRecords(const Instruction* ir, bool inAsm) {
             // branches do.
             const Fixup* fx = fixupAt(r.offset);
             if (r.instr.ripRelative) {
-                const bool fpConst =
-                    desc(r.instr.op).self_emit_kind == SelfEmitKind::SSE_RM_FP_CONST;
+                const bool fpConst = readsConstantPool(r.instr.op);
                 const size_t at = text.find("[rip + 0]");
                 if (at == std::string::npos) {
                     throw std::runtime_error("listing: a RIP-relative record rendered without "
@@ -865,6 +886,10 @@ void SelfEmitRun::resetRound() {
         fpConstOrder.clear();
         vecConstLabels.clear();
         vecConstOrder.clear();
+        signConstLabels.clear();
+        signConstOrder.clear();
+        tableLabels.clear();
+        tableOrder.clear();
         result.fixups.clear();
         if (L) L->clear();
         result.listingMarks.clear();
@@ -1319,14 +1344,17 @@ bool SelfEmitRun::emitInstr(size_t bi, size_t ii) {
                 // rs1 when rd != rs1, so by this point rd holds the first source.
                 // A packed op's operand is a vector pool entry (readsVectorPoolConst).
                 uint64_t constBits = static_cast<uint64_t>(instr.imm);
+                const bool signs = op == Op::VXORPS_SIGNS_RC;
+                if (signs) constBits |= static_cast<uint64_t>(instr.size) << 32;
                 const bool vec = readsVectorPoolConst(op);
-                auto& labels = vec ? vecConstLabels : fpConstLabels;
+                const bool table = op == Op::LEA_TABLE_RC;
+                auto& labels = table ? tableLabels : signs ? signConstLabels : vec ? vecConstLabels : fpConstLabels;
                 auto it = labels.find(constBits);
                 LabelId constLabel;
                 if (it == labels.end()) {
                     constLabel = mb.label();
                     labels[constBits] = constLabel;
-                    (vec ? vecConstOrder : fpConstOrder).push_back(constBits);
+                    (table ? tableOrder : signs ? signConstOrder : vec ? vecConstOrder : fpConstOrder).push_back(constBits);
                 } else {
                     constLabel = it->second;
                 }
@@ -1878,15 +1906,13 @@ bool SelfEmitRun::emitSseNonCommRR(const Instruction& instr, const EncoderInstru
                 const Op op = instr.op;
                 // Non-commutative SSE binop (SUBSS/SUBSD/DIVSS/DIVSD).
                 // emit_prepare folds the easy cases to 2-addr (rs2 ==
-                // NO_REG) ; the rd == rs2 != rs1 case stays 3-addr
-                // because there's no SUBSS_RM-with-arbitrary-base IR
-                // (only the FP-const-pool form). Spill through the stack :
-                //
-                //   sub rsp, 16
-                //   mov[ss|sd] [rsp], rs2        (rs2 == rd here)
-                //   mov[ss|sd] rd, rs1
-                //   <op> rd, [rsp]
-                //   add rsp, 16
+                // NO_REG) ; the rd == rs2 != rs1 case stays 3-addr, which
+                // the two-operand legacy form cannot express. Its VEX form
+                // can, `vsubsd rd, rs1, rs2`, and the target has AVX (the
+                // vectorizer emits it unconditionally; vexScalarEverywhere
+                // rewrites every scalar op to it from -O1). This used to go
+                // through a stack scratch, `sub rsp,16` / store / reload /
+                // `add rsp,16`, an RSP adjustment in the middle of the body.
                 //
                 // For the normalised 2-addr case, just dispatch.
                 if (instr.rs2 == NO_REG) {
@@ -1898,22 +1924,16 @@ bool SelfEmitRun::emitSseNonCommRR(const Instruction& instr, const EncoderInstru
                 if (instr.rd != instr.rs2 || instr.rd == instr.rs1) {
                     return fail("SSE_NONCOMM_RR : unexpected un-normalized shape");
                 }
-                // Every step is a table row: the RR op's memory-source sibling reads
-                // the spilled rs2 back from [rsp] (mod=00 + SIB, the rows' zero-disp form).
-                const bool is_ss = (op == Op::SUBSS_RR || op == Op::DIVSS_RR);
-                const bool is_sub = (op == Op::SUBSS_RR || op == Op::SUBSD_RR);
-                const Op store = is_ss ? Op::MOVSS_MR : Op::MOVSD_MR;
-                const Op move  = is_ss ? Op::MOVSS_RR : Op::MOVSD_RR;
-                const Op memOp = is_ss ? (is_sub ? Op::SUBSS_RM_MEM : Op::DIVSS_RM_MEM)
-                                       : (is_sub ? Op::SUBSD_RM_MEM : Op::DIVSD_RM_MEM);
-                const VReg rsp = physGpr(x64::RSP);
-                if (!emit_synth(Op::SUB_RI, rsp, NO_REG, NO_REG, 16, 0, 8, mb) ||
-                    !emit_synth(store, rsp, instr.rs2, NO_REG, 0, 0, 8, mb) ||
-                    !emit_synth(move, instr.rd, instr.rs1, NO_REG, 0, 0, 8, mb) ||
-                    !emit_synth(memOp, instr.rd, instr.rd, rsp, 0, 0, 8, mb) ||
-                    !emit_synth(Op::ADD_RI, rsp, NO_REG, NO_REG, 16, 0, 8, mb)) {
-                    return fail("SSE_NONCOMM_RR : spill sequence missing EncRow");
+                Op vexOp;
+                switch (op) {
+                    case Op::SUBSS_RR: vexOp = Op::VSUBSS_RRR; break;
+                    case Op::SUBSD_RR: vexOp = Op::VSUBSD_RRR; break;
+                    case Op::DIVSS_RR: vexOp = Op::VDIVSS_RRR; break;
+                    case Op::DIVSD_RR: vexOp = Op::VDIVSD_RRR; break;
+                    default: return fail("SSE_NONCOMM_RR : not a non-commutative scalar op");
                 }
+                if (!emit_synth(vexOp, instr.rd, instr.rs1, instr.rs2, 0, 0, 8, mb))
+                    return fail("SSE_NONCOMM_RR : VEX three-operand form missing EncRow");
                 return true;
 }
 
@@ -1945,6 +1965,31 @@ void SelfEmitRun::emitFpConstPool() {
             for (int q = 0; q < 4; ++q) mb.emit_u64(bits);
             mb.record_data(entry);
         }
+    }
+    // The sign entries aligned to their own width: a dword of 0x80000000 where the key's bit is set.
+    for (uint64_t key : signConstOrder) {
+        const uint8_t bytes = static_cast<uint8_t>(key >> 32);
+        mb.align(bytes, static_cast<uint8_t>(bytes - 1));
+        mb.bind(signConstLabels[key]);
+        const size_t entry = mb.cursor();
+        for (int q = 0; q < bytes / 8; ++q) {
+            const uint64_t pair = key >> (2 * q);
+            mb.emit_u64((pair & 1) << 31 | (pair >> 1 & 1) << 63);
+        }
+        mb.record_data(entry);
+    }
+    // The tables, whole qwords each.
+    for (uint64_t key : tableOrder) {
+        const std::vector<uint8_t>& bytes = poolTableBytes(static_cast<int64_t>(key));
+        mb.align(kPoolTableAlign, kPoolTableAlign - 1);
+        mb.bind(tableLabels[key]);
+        const size_t entry = mb.cursor();
+        for (size_t i = 0; i < bytes.size(); i += 8) {
+            uint64_t q;
+            std::memcpy(&q, &bytes[i], sizeof q);
+            mb.emit_u64(q);
+        }
+        mb.record_data(entry);
     }
     flushRecords(nullptr, false);
     emit_pass_timer::stop("emit_fpConstPool", _emT_fp);
@@ -2156,6 +2201,15 @@ void render_mem_fill_listing(const Instruction& in, std::string& out) {
     out.append(", ");
     out.append(std::to_string(static_cast<int>(in.size)));
     out.append("-byte elements");
+}
+void render_mem_copy_n_listing(const Instruction& in, std::string& out) {
+    out.append("mem_copy_n [r");
+    out.append(std::to_string(static_cast<int>(in.rs1.num())));   // dest
+    out.append("] <- [r");
+    out.append(std::to_string(static_cast<int>(in.rs2.num())));   // src
+    out.append("], r");
+    out.append(std::to_string(static_cast<int>(in.rs3.num())));   // byte count
+    out.append(" bytes");
 }
 void render_coro_yield_listing(const Instruction& in, std::string& out) {
     (void)in;

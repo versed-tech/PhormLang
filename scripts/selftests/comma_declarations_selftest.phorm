@@ -1,7 +1,7 @@
 // comma_declarations_selftest.phorm -- `int a = 1, b, c = a + 2;`: several declarations of one
 // type in one statement, each with its own initializer or none, declared in order (a later one
-// sees an earlier one), locally, globally, in a switch case, and with `auto` (each name its own
-// type) and `const`.
+// sees an earlier one), locally, globally, in a switch case, in a C-style for's first part, as a
+// struct's fields, and with `auto` (each name its own type) and `const`.
 import std;
 import testkit;
 
@@ -9,8 +9,75 @@ int g_first = 10, g_second, g_third = 30;
 const int K_ONE = 4, K_TWO = K_ONE * 2;
 int<K_TWO> g_buf;
 
+// A destructor that counts, for what a `for`'s own declarations leave behind.
+int g_dropped;
+struct Held { int n; }
+function Held(int n) -> Held { Held h; h.n = n; return h; }
+destructor Held { g_dropped += this.n; }
+
+struct Pair { double x, y; int n; }
+struct<T, N> Ring { T first, last; T<N> a, b; }
+struct Sized {
+    #if (sizeof<size_t>() == 8)
+        u8 a, b;
+    #else
+        u16 a;
+    #endif
+    int c;
+}
+struct Links { Links* next, prev; }
+
+// A quote whose declarations and fields take their type from the caller.
+function product_of(Syntax T) -> Syntax { return quote { $T a = 3, b = 4; a * b }; }
+function two_of(Syntax T) -> Syntax { return quote { struct TwoOf { $T x, y; } }; }
+#graft two_of(parse_type("i64"));
+
+function fields() -> int {
+    int fails = 0;
+    Pair p = Pair{1.0, 2.0, 3};
+    fails += ok("a struct's fields, in the order written", p.x == 1.0 && p.y == 2.0 && p.n == 3 && sizeof<Pair>() == 24);
+    Ring<int, 4> r;
+    r.last = 5; r.b[3] = 7;
+    fails += ok("a generic struct's", r.first == 0 && r.last == 5 && r.a[3] == 0 && r.b[3] == 7 && sizeof<Ring<int, 4>>() == 40);
+    Sized z;
+    z.b = 9;
+    fails += ok("in a struct's #if", z.a == 0 && z.b == 9 && sizeof<Sized>() == 8);
+    Links one, two;
+    one.next =@ &two; one.prev =@ &two;
+    fails += ok("a pointer type is every name's", one.next ==@ one.prev);
+    return fails;
+}
+
+function loops() -> int {
+    int fails = 0;
+    int sum = 0;
+    for (int i = 0, j = 10; i < j; ++i) { sum += j; --j; }
+    fails += eq_i("a for's own names", sum, 10 + 9 + 8 + 7 + 6);
+    int i = 100, n = 200;
+    for (int i = 0, n = i + 3; i < n; ++i) { sum = n; }
+    fails += ok("a later one sees an earlier one, and they hide the names outside", sum == 3 && i == 100 && n == 200);
+    int seen = 0;
+    outer: for (int a = 0, b = 5; a < b; ++a) {
+        for (int c = 0, d = 3; c < d; ++c) {
+            if (c == 1) { continue outer; }
+            if (a == 3) { break outer; }
+            ++seen;
+        }
+    }
+    fails += eq_i("a label on such a loop", seen, 3);
+    g_dropped = 0;
+    for (Held a = 1, b = 10; a.n < 5; ++a.n) { if (a.n == 3) { break; } }
+    fails += eq_i("each is destroyed once when the loop is left", g_dropped, 13);
+    if (sum == 3) for (int k = 0, m = 2; k < m; ++k) sum += m;
+    fails += eq_i("as the whole body of an if", sum, 7);
+    int total = 0;
+    for (auto x = 1.5, k = 2; k > 0; --k) { total += int(x * 2.0); }
+    fails += eq_i("auto", total, 6);
+    return fails;
+}
+
 function main() -> int {
-    expect_checks(9);
+    expect_checks(22);
     int fails = 0;
     int a = 1, b, c = a + 2;
     fails += ok("locals, in order", a == 1 && b == 0 && c == 3);
@@ -34,5 +101,11 @@ function main() -> int {
     int sum = 0;
     for 0..2 : i { int u = int(i), v = int(i) * 10; sum += u + v; }
     fails += eq_i("in a loop body", sum, 11);
+    int block = { int u = 3, v = 4; u * v };
+    fails += eq_i("in a block expression", block, 12);
+    fails += fields();
+    fails += loops();
+    fails += eq_i("a type spliced into a quote is every name's", #graft product_of(parse_type("int")), 12);
+    fails += eq_z("... and every field's", sizeof<TwoOf>(), 16);
     return fails;
 }

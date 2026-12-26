@@ -158,6 +158,13 @@ VReg emitExtractLane(VReg v, int lane, bool f64, uint8_t width, VRegMinter& mint
     return e.rd;
 }
 
+int extractLaneOps(int lane, bool f64, uint8_t width) {
+    const int perHalf = f64 ? 2 : 4;
+    if (width != kXmmBytes && width != kYmmBytes && width != kZmmBytes)
+        throw std::logic_error("extractLaneOps: a vector of " + std::to_string(width) + " bytes (16, 32 or 64)");
+    return (lane / perHalf > 0 ? 1 : 0) + (lane % perHalf != 0 ? 1 : 0);
+}
+
 LaneFold emitLaneFold(VReg v, uint8_t width, bool isInt, bool fourByteLanes, VRegMinter& minter,
                       std::vector<Instruction>& out, const std::function<void(VReg, VReg, VReg, uint8_t)>& combine) {
     if (width != kXmmBytes && width != kYmmBytes && width != kZmmBytes)
@@ -299,6 +306,35 @@ bool packedIsF64(Op packed) {
         case Op::VCMPPS_RRRI: case Op::VBLENDVPS_RR: case Op::VMAXPS_RR: case Op::VMINPS_RR:
             return false;
         default: throw std::logic_error(std::string("packedIsF64: not a packed FP op: ") + opToString(packed));
+    }
+}
+
+bool packedRunsAtHalfWidth(Op op) {
+    switch (op) {
+        case Op::VADDPD_RR: case Op::VSUBPD_RR: case Op::VMULPD_RR: case Op::VDIVPD_RR:
+        case Op::VADDPS_RR: case Op::VSUBPS_RR: case Op::VMULPS_RR: case Op::VDIVPS_RR:
+        case Op::VMAXPD_RR: case Op::VMINPD_RR: case Op::VMAXPS_RR: case Op::VMINPS_RR:
+        case Op::VSQRTPD_RR: case Op::VSQRTPS_RR:
+        case Op::VANDPD_RR: case Op::VORPD_RR: case Op::VXORPD_RR:
+        case Op::VANDPS_RR: case Op::VORPS_RR: case Op::VXORPS_RR:
+        case Op::VCMPPD_RRRI: case Op::VCMPPS_RRRI:
+        case Op::VBLENDVPD_RR: case Op::VBLENDVPS_RR: case Op::VPBLENDVB_RR:
+        case Op::FMA_PD_RRR: case Op::FMS_PD_RRR: case Op::FNMA_PD_RRR:
+        case Op::FMA_PS_RRR: case Op::FMS_PS_RRR: case Op::FNMA_PS_RRR:
+        case Op::VPADDB_RR: case Op::VPADDW_RR: case Op::VPADDD_RR: case Op::VPADDQ_RR:
+        case Op::VPSUBB_RR: case Op::VPSUBW_RR: case Op::VPSUBD_RR: case Op::VPSUBQ_RR:
+        case Op::VPMULLW_RR: case Op::VPMULLD_RR: case Op::VPABSD_RR:
+        case Op::VPAND_RR: case Op::VPANDN_RR: case Op::VPOR_RR: case Op::VPXOR_RR:
+        case Op::VPCMPEQB_RR: case Op::VPCMPEQW_RR: case Op::VPCMPEQD_RR: case Op::VPCMPEQQ_RR:
+        case Op::VPCMPGTB_RR: case Op::VPCMPGTW_RR: case Op::VPCMPGTD_RR: case Op::VPCMPGTQ_RR:
+        case Op::VPMINUB_RR: case Op::VPMAXUB_RR: case Op::VPSUBUSB_RR:
+        case Op::VPMAXSD_RR: case Op::VPMINSD_RR: case Op::VPMAXUD_RR: case Op::VPMINUD_RR:
+        case Op::VPSLLW_RRI: case Op::VPSLLD_RRI: case Op::VPSLLQ_RRI:
+        case Op::VPSRLW_RRI: case Op::VPSRLD_RRI: case Op::VPSRLQ_RRI:
+        case Op::VPSRAW_RRI: case Op::VPSRAD_RRI:
+            return true;
+        default:
+            return false;
     }
 }
 

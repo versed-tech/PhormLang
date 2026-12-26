@@ -7,15 +7,18 @@
 #include <transphorm/phorm_flags.h>
 
 #include <transphorm/cfg/analyses/reachability.h>
+#include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/verify.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 
@@ -136,7 +139,7 @@ struct SlotColorRun {
     size_t S = 0;
     std::vector<std::unordered_set<int>> liveIn;
     std::vector<std::unordered_set<int>> liveOut;
-    std::vector<std::unordered_set<int>> adj;   // interference graph
+    std::vector<BitVector> adj;                 // interference graph, a row a slot
     std::vector<std::vector<SpillSite>> spillsOf;
     std::vector<DeadStore> redundantSpills;
     std::vector<int> sameAs;                    // slot -> the slot it duplicates
@@ -225,12 +228,18 @@ void SlotColorRun::buildInterference() {
     //    (block exit + before each instruction). Conservative: it can only
     //    over-count interference (fewer shares), never miss a genuine overlap
     //    -- so two simultaneously-occupied slots are NEVER overlaid.
-    adj.resize(S);
-    auto recordPairs = [&](const std::unordered_set<int>& live) {
-        if (live.size() < 2) return;
-        for (int a : live)
-            for (int b : live)
-                if (a != b) adj[a].insert(b);
+    //
+    //    The occupied set grows only at a RELOAD (the walk is backward), so the pairs
+    //    new at a point are that slot's with the rest. Every pair at every point was
+    //    slots squared x instructions: 16 s for a 1,000-row table of values calls return.
+    CFG_PASS_TIME("SlotColor::Interference");
+    adj.assign(S, BitVector(S));
+    auto pairWith = [&](int s, const BitVector& live) {
+        live.forEachSetBit([&](size_t t) {
+            if (static_cast<int>(t) == s) return;
+            adj[static_cast<size_t>(s)].set(t);
+            adj[t].set(static_cast<size_t>(s));
+        });
     };
     // A SPILL is a STORE, so it interferes with every slot live after it even
     // when its own slot is dead there -- the def-interference rule of register
@@ -239,22 +248,25 @@ void SlotColorRun::buildInterference() {
     // store overwrote that slot (profile_reset's spilled producer pointer).
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
-        std::unordered_set<int> live = liveOut[blk->id];
-        recordPairs(live);
+        BitVector live(S);
+        for (int s : liveOut[blk->id]) live.set(static_cast<size_t>(s));
+        for (int s : liveOut[blk->id]) adj[static_cast<size_t>(s)] |= live;
         auto& ins = blk->irBlock->instructions;
         for (size_t k = ins.size(); k-- > 0; ) {
             const Instruction& in = ins[k];
             if (in.op == OpRegistry::SPILL) {
                 const int s = slotOf(in);
-                for (int t : live)
-                    if (t != s) { adj[s].insert(t); adj[t].insert(s); }
-                live.erase(s);
+                pairWith(s, live);
+                live.clear(static_cast<size_t>(s));
             } else if (in.op == OpRegistry::RELOAD) {
-                live.insert(slotOf(in));
+                const int s = slotOf(in);
+                if (live.test(static_cast<size_t>(s))) continue;
+                pairWith(s, live);
+                live.set(static_cast<size_t>(s));
             }
-            recordPairs(live);
         }
     }
+    for (size_t s = 0; s < S; ++s) adj[s].clear(s);   // the block-exit rows hold their own slot
 }
 
 void SlotColorRun::findIdenticalSlots() {
@@ -300,11 +312,21 @@ void SlotColorRun::findIdenticalSlots() {
         if (to != from + 1) return false;
         return b->irBlock && to < b->irBlock->instructions.size();
     };
+    // The slot whose only SPILL is at a position, so a slot asks its two neighbours.
+    std::map<std::pair<const CFGBlock*, size_t>, size_t> onlySpillAt;
+    for (size_t s = 0; s < S; ++s)
+        if (spillsOf[s].size() == 1) onlySpillAt[{spillsOf[s][0].blk, spillsOf[s][0].idx}] = s;
     sameAs.assign(S, -1);
     for (size_t a = 0; a < S; ++a) {
         if (spillsOf[a].size() != 1 || sameAs[a] >= 0) continue;
-        for (size_t b = a + 1; b < S; ++b) {
-            if (spillsOf[b].size() != 1 || sameAs[b] >= 0) continue;
+        const SpillSite& at = spillsOf[a][0];
+        std::vector<size_t> beside;
+        for (size_t idx : {at.idx - 1, at.idx + 1})   // no block holds the index 0 - 1 wraps to
+            if (auto it = onlySpillAt.find({at.blk, idx}); it != onlySpillAt.end() && it->second > a)
+                beside.push_back(it->second);
+        std::sort(beside.begin(), beside.end());
+        for (size_t b : beside) {
+            if (sameAs[b] >= 0) continue;
             const SpillSite& sa = spillsOf[a][0];
             const SpillSite& sb = spillsOf[b][0];
             if (sa.blk != sb.blk || sa.reg != sb.reg || sa.isFP != sb.isFP) continue;
@@ -344,13 +366,14 @@ void SlotColorRun::inheritInterference() {
     for (size_t b = 0; b < S; ++b) {
         const int a = sameAs[b];
         if (a < 0) continue;
-        for (int t : adj[b]) {
-            if (t == a) continue;                       // the twin itself
-            const int rep = sameAs[t] >= 0 ? sameAs[t] : t;
-            if (rep == a) continue;                     // same merged group
-            adj[a].insert(rep);
-            adj[rep].insert(a);
-        }
+        const BitVector mine = adj[b];
+        mine.forEachSetBit([&](size_t t) {
+            if (static_cast<int>(t) == a) return;       // the twin itself
+            const int rep = sameAs[t] >= 0 ? sameAs[t] : static_cast<int>(t);
+            if (rep == a) return;                       // same merged group
+            adj[static_cast<size_t>(a)].set(static_cast<size_t>(rep));
+            adj[static_cast<size_t>(rep)].set(static_cast<size_t>(a));
+        });
     }
 }
 
@@ -358,21 +381,24 @@ void SlotColorRun::colourSlots() {
     // 4. Greedy colour, most-constrained-first (descending degree).
     std::vector<int> order(S);
     for (size_t i = 0; i < S; ++i) order[i] = static_cast<int>(i);
-    std::sort(order.begin(), order.end(),
-              [&](int a, int b) { return adj[a].size() > adj[b].size(); });
+    std::vector<size_t> degree(S);
+    for (size_t i = 0; i < S; ++i) degree[i] = adj[i].count();
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return degree[static_cast<size_t>(a)] > degree[static_cast<size_t>(b)];
+    });
     colour.assign(S, -1);
     for (int s : order) {
         if (sameAs[s] >= 0) continue;          // takes its twin's colour below
-        std::unordered_set<int> used;
-        for (int t : adj[s]) {
+        BitVector used(S);
+        adj[static_cast<size_t>(s)].forEachSetBit([&](size_t t) {
             // Through the representative: a duplicate never gets a colour of
             // its own (it takes its twin's, below), so reading colour[t]
             // directly sees -1 and treats a genuine conflict as free.
-            const int rep = sameAs[t] >= 0 ? sameAs[t] : t;
-            if (colour[rep] >= 0) used.insert(colour[rep]);
-        }
+            const int rep = sameAs[t] >= 0 ? sameAs[t] : static_cast<int>(t);
+            if (colour[rep] >= 0) used.set(static_cast<size_t>(colour[rep]));
+        });
         int c = 0;
-        while (used.count(c)) ++c;
+        while (used.test(static_cast<size_t>(c))) ++c;   // fewer neighbours than S
         colour[s] = c;
         if (c > maxColour) maxColour = c;
     }
@@ -505,7 +531,7 @@ uint32_t SlotColorRun::report() {
             CFG_DEBUG_PRINT("SlotColor",
                 "    slot %d -> colour %d  written-by %s  co-live-with %zu"
                 " slot(s)%s\n",
-                (int)slotIds[s], colour[s], wr.c_str(), adj[s].size(),
+                (int)slotIds[s], colour[s], wr.c_str(), adj[s].count(),
                 sameAs[s] >= 0 ? "  [merged: identical content]" : "");
         }
     }
@@ -513,6 +539,7 @@ uint32_t SlotColorRun::report() {
 }
 
 uint32_t colorSpillSlots(CFG& cfg, AnalysisManager& am) {
+    CFG_PASS_TIME("SlotColor");
     am.getResult<ReachabilityAnalysis>(cfg);
 
     SlotColorRun run(cfg);

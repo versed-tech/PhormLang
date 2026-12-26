@@ -12,6 +12,7 @@
 #include <transphorm/compile_timing.h>
 #include <transphorm/compile_trace.h>        // compileTrace: the lifecycle consume's trace line
 #include <transphorm/comptime_arena.h>   // g_comptimeSyntaxArena
+#include <transphorm/const_row_builder.h>    // ConstRowBuilder: ~IRGen destroys them
 #include <transphorm/diagnostic.h>           // DiagnosticEngine (comptime diagnostics)
 #include <transphorm/environment_builder.h>
 #include <transphorm/execution_context.h>
@@ -126,11 +127,12 @@ void IRGen::emitMoveValue(VReg destAddr, VReg srcAddr, TypeInfo::ConstPointer ty
         return;
     }
     // Otherwise an implicit move: memcpy, and an owning source is zeroed so the drop
-    // that still reaches it frees nothing. Sound for a type with a copy ctor (its
+    // that still reaches it frees nothing, as is one that may not be there twice
+    // (movesByCopy). Sound for a type with a copy ctor (its
     // author accepts bit-copies) and for one with no destructor; a destructor-only
     // type never gets here (the checker's consumeArgument rejects it).
     emitMemcpy(destAddr, srcAddr, type->size);
-    if (types_.needsCleanup(type)) emitInlineZero(srcAddr, type->size);
+    if (!types_.movesByCopy(type)) emitInlineZero(srcAddr, type->size);
 }
 
 VReg IRGen::genSpawnExpr(const Node& expr) {
@@ -641,7 +643,8 @@ void IRGen::synthesizeTlsInitializers(IR& target) {
         if (convertCtor) {
             emitInlineZero(slotReg, type->size);
             TypeInfo::ConstPointer argType = nullptr;
-            VReg initReg = genConvertSource(*initNode, initType, convertCtor, &argType);
+            bool fromData = false;
+            VReg initReg = genConvertSource(*initNode, initType, convertCtor, &argType, &fromData);
             emitCtorToAddr(slotReg, convertCtor, {initReg}, {argType}, type);
             freeGpr(initReg);
         } else {
@@ -1688,6 +1691,7 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     }
 
     Function* wrapper = buildRunWrapper(body, returnType, isSimple, resultOffset);
+    lastRunWrapper_ = wrapper;
     { uint64_t _d = compile_timing::now_ns() - _tp; compile_timing::g_runBlockPhases.wrapperNs += _d;
       compile_timing::addComptimePhaseNs(compile_timing::RbPhase::Wrapper, _d); }
     _tp = compile_timing::now_ns();
@@ -1767,6 +1771,9 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     // signal. Idempotent no-op when imports are already linked (eager).
     static const bool lazyIr = kLazyIr.asBool();
     if (lazyIr) materializeReachableImports();
+    // The comptime sandbox records each body as it pulls it in (materializeImportedFunction): its
+    // evals share one closure, which a walk per graft would read again every time.
+    if (!comptimeEval_) recordComptimeRan(wrapper);
 
     // On the persistent comptime-graft gen, reuse ONE Interpreter
     // across the module's grafts -- construct + runInit ONCE (then record the global
@@ -1843,6 +1850,11 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     // as zero -- an empty table.
     // Once per interpreter, with its init.
     if (!usePersistentComptimeInterp_ || firstPersistent) interp->runDepThaws();
+    if (!comptimePrefixInits_.empty()) {
+        for (Function* init : comptimePrefixInits_) interp->callFunctionSync(init, {});
+        comptimePrefixInits_.clear();
+        interp->collectRodataRelocSlots();   // the added globals can hold rodata pointers too
+    }
     _tp = compile_timing::now_ns();
     if (kLazyIrDebug) fprintf(stderr, "[lazy-ir] evalRunBlock: callFunctionSync...\n");
     MACRO_LOG("evalRunBlock PRE-call: g_arena=%p size=%zu interp=%p ir=%p mod='%s'",
@@ -2056,6 +2068,63 @@ void IRGen::buildFreezeWrappers(TypeInfo::ConstPointer returnType, bool isSimple
     restoreContext(std::move(dctx));
 }
 
+Function* IRGen::demandBody(const CallableInfo* info) {
+    if (info->kind != CallableInfo::ImplKind::FUNCTION) return nullptr;
+    if (Function* linked = linkedFunction(info)) return linked;
+    // If it is a pending specialization another module already published,
+    // consume those bytes (or helpUntil / build-on-miss) via the single serve path so
+    // we don't synthesize a build-order-divergent second copy. Otherwise genFunction
+    // its own AST (an ordinary non-generic callee has no spec-store entry: servePendingSpec
+    // is a fast false and we fall through).
+    if (servePendingSpec(info->mangledName, info->module)) return linkedFunction(info);
+    // Need an AST to genFunction it -- or, for one of this compile's coroutines, its declaration.
+    if (info->declAst) {
+        genFunction(*info->declAst, info->module);
+    } else if (auto coro = coroutineDecls_.find(info); coro != coroutineDecls_.end() && info->module == moduleName_) {
+        genOwnCoroutineDecl(*coro->second);
+    }
+    return linkedFunction(info);
+}
+
+// Records in comptimeRanModules each other module whose code `root` can run, or whose global it
+// can read: the stored result follows those bodies and initializers. Called once every body
+// `root` reaches is linked.
+void IRGen::recordComptimeRan(Function* root) {
+    std::vector<Function*> worklist = {root};
+    std::unordered_set<Function*> seen = {root};
+    auto reach = [&](Function* f) {
+        if (f && seen.insert(f).second) worklist.push_back(f);
+    };
+    auto note = [&](ISymbol module) {
+        return !module.empty() && module != moduleName_ && ir_->comptimeRanModules.insert(module).second;
+    };
+    auto call = [&](const CallableInfo* ci) {
+        if (!ci || ci->kind != CallableInfo::ImplKind::FUNCTION) return;
+        note(ci->module);
+        reach(linkedFunction(ci));
+    };
+    while (!worklist.empty()) {
+        Function* fn = worklist.back();
+        worklist.pop_back();
+        for (const auto& blk : fn->blocks) {
+            if (!blk) continue;
+            for (const Instruction& in : blk->instructions) {
+                if (in.callTarget) call(in.callTarget);
+                if (in.op == OpRegistry::DROP) {
+                    TypeInfo::ConstPointer t = types_.canonical(in.callReturnType);
+                    if (t) call(t->unwrap()->destructor_);
+                }
+                const OpndGlobal* g = std::get_if<OpndGlobal>(&in.operand);
+                if (!g || !note(g->module)) continue;
+                for (Function* init : ir_->depInitFunctions) {
+                    auto home = ir_->depHookModule.find(init);
+                    if (home != ir_->depHookModule.end() && home->second == g->module) reach(init);
+                }
+            }
+        }
+    }
+}
+
 // Compile what the wrappers (and the init / fini functions the interpreter also runs) reach
 // but has no body yet: a BFS over their CALLs, function addresses and DROPs, serving a pending
 // generic specialization as it is reached. Only what is reached: during a module's check the
@@ -2099,6 +2168,8 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
     if (ir_->initFunction && seen.insert(ir_->initFunction).second) {
         worklist.push_back(ir_->initFunction);
     }
+    for (Function* init : comptimePrefixInits_)
+        if (seen.insert(init).second) worklist.push_back(init);
     // And __phorm_fini, which the interpreter's runFini executes the same way: its DROPs
     // of the prefix globals call their destructors. A script global with a user destructor
     // would otherwise reach teardown with its destructor never compiled here.
@@ -2106,39 +2177,28 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
         worklist.push_back(ir_->finiFunction);
     }
     auto demand = [&](const CallableInfo* info) {
-        if (info->kind != CallableInfo::ImplKind::FUNCTION) return;
-        if (Function* linked = linkedFunction(info)) {
-            // Already linked — descend in case its body
-            // contains transitively-unlinked callees.
-            if (seen.insert(linked).second) worklist.push_back(linked);
-            return;
-        }
-        // Unlinked. If it is a pending specialization another module already published,
-        // consume those bytes (or helpUntil / build-on-miss) via the single serve path so
-        // we don't synthesize a build-order-divergent second copy. Otherwise genFunction
-        // its own AST (an ordinary non-generic callee has no spec-store entry: servePendingSpec
-        // is a fast false and we fall through).
-        if (servePendingSpec(info->mangledName, info->module)) {
-            if (Function* linked = linkedFunction(info); linked && seen.insert(linked).second)
-                worklist.push_back(linked);
-            return;
-        }
-        // Need an AST to genFunction it -- or, for one of this compile's coroutines, its declaration.
-        if (info->declAst) {
-            genFunction(*info->declAst, info->module);
-        } else if (auto coro = coroutineDecls_.find(info); coro != coroutineDecls_.end() && info->module == moduleName_) {
-            genOwnCoroutineDecl(*coro->second);
-        } else {
-            return;
-        }
-        if (Function* linked = linkedFunction(info); linked && seen.insert(linked).second)
+        // Already linked or built now: descend, its body may hold unlinked callees.
+        if (Function* linked = demandBody(info); linked && seen.insert(linked).second)
             worklist.push_back(linked);
     };
+    // The unit's function-pointer globals, by offset, and the function each starts out holding
+    // (stampFunctionPointerGlobals): reading one is a call to come, as a function's address is.
+    std::unordered_map<size_t, const CallableInfo*> pointerGlobals;
+    for (const GlobalVariable& gv : ir_->globals.variables)
+        if (!gv.externInitName.empty() && gv.type && types_.isCallable(gv.type))
+            if (const CallableInfo* target = callables_.resolveCallName(gv.externInitName))
+                pointerGlobals.emplace(gv.offset, target);
     while (!worklist.empty()) {
         Function* fn = worklist.back();
         worklist.pop_back();
         for (auto& blk : fn->blocks) {
             for (const auto& instr : blk->instructions) {
+                const OpndGlobal* global = std::get_if<OpndGlobal>(&instr.operand);
+                if (global && (global->module.empty() || global->module == moduleName_ ||
+                               global->module == comptimeUnit_)) {
+                    auto held = pointerGlobals.find(static_cast<size_t>(global->offset));
+                    if (held != pointerGlobals.end()) demand(held->second);
+                }
                 if ((instr.op == OpRegistry::CALL || instr.op == OpRegistry::FUNC_ADDR) && instr.callTarget) {
                     // A function's address is a call to come: `apply(f, x)` reaches f through it.
                     demand(instr.callTarget);
@@ -2326,6 +2386,12 @@ std::optional<int64_t> IRGen::evaluateSyntaxSource(Node& sourceExpr,
               (long long)handle, (void*)&ir, moduleName_.empty() ? "?" : moduleName_.c_str());
 
     return handle;
+}
+
+void IRGen::rerunEvaluation(Function* evaluation) {
+    if (!comptimeInterp_ || !evaluation)
+        throw std::logic_error("IRGen::rerunEvaluation: nothing has been evaluated here");
+    comptimeInterp_->callFunctionSync(evaluation, {});
 }
 
 // Destroy a comptime child interpreter, running its __phorm_fini FIRST.

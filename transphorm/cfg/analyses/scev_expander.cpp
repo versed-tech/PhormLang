@@ -147,7 +147,7 @@ VReg ScevExpander::reuseFor(const Scev* s, CFGBlock* at) const {
 VReg ScevExpander::reuseIn(const Scev* s, CFGBlock* at, InsertedReuse inserted) const {
     auto pick = [&](const std::vector<DefLoc>& locs, bool dominating) -> VReg {
         for (const DefLoc& d : locs)
-            if (d.blk == at || (dominating && DominanceAnalysis::dominates(d.blk, at)))
+            if (d.blk == at || (dominating && DominanceAnalysis::dominates(d.blk, at) && !inPassedLoop(d.blk, at)))
                 return d.v;
         return NO_REG;
     };
@@ -166,6 +166,22 @@ void ScevExpander::forget(const std::unordered_set<VReg>& dead) {
             std::erase_if(locs, [&](const DefLoc& d) { return dead.count(d.v) != 0; });
     std::erase_if(madeRec_, [&](const auto& e) { return dead.count(e.second) != 0; });
     for (VReg v : dead) defBlk_[v] = nullptr;   // defined nowhere now: available nowhere
+}
+
+void ScevExpander::reuseNothingFromPassedLoops() {
+    passedLoops_ = true;
+    for (const auto& L : cfg_.loops)
+        for (const CFGBlock* b : L->blocks) {
+            const LoopInfo*& in = innermost_[b];
+            if (!in || L->blocks.size() < in->blocks.size()) in = L.get();
+        }
+}
+
+// Whether `def` is in a loop that `at` is outside of: its innermost loop then is one.
+bool ScevExpander::inPassedLoop(const CFGBlock* def, CFGBlock* at) const {
+    if (!passedLoops_) return false;
+    const auto it = innermost_.find(def);
+    return it != innermost_.end() && !it->second->contains(at);
 }
 
 // See the header for why operator strength reduction cannot use expand's rule.

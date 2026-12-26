@@ -4,24 +4,36 @@
 // `alloc_live_count` live count is asserted to be UNCHANGED across
 // construction, slicing, and scope exit.
 //
-// The read-only half is exercised through `const span<T>` parameters, which is
-// why there is one span type rather than two. The negative
-// cases (a write through a const span, `data()` on one) are COMPILE errors and
-// so cannot live in a selftest -- they are in conphorm's [generics][const] and
-// [span] tests.
+// The read-only half is exercised through `const span<const T>` parameters, the
+// reader's type: a `span<T>`, an array, a buffer and read-only data (a `const T*`
+// with its length, a `const T[]`) all pass as one. The negative cases (a write
+// through a read-only span, dropping its const) are COMPILE errors and so cannot
+// live in a selftest -- they are in conphorm's [generics][const] tests.
 import array;
 import span;
 import memory;
 import string;
 import testkit;
 
-// Read-only view parameter: takes `const span<T>`, so it accepts a plain
+// Read-only view parameter: takes `const span<const T>`, so it accepts a plain
 // `span<T>` at the call site and cannot write through it.
-function<T> sum_ro(const span<T> s) -> T {
-    T acc = 0;
+function sum_ro(const span<const int> s) -> int {
+    int acc = 0;
     for 0..len(s) : i { acc += at(s, i); }
     return acc;
 }
+
+// The same through a for-each, whose element is a `const int*`, and a sub-view of
+// the read-only view.
+function sum_each(const span<const int> s) -> int {
+    int acc = 0;
+    for s : x { acc += x; }
+    return acc;
+}
+function tail_ro(const span<const int> s) -> int { return sum_each(subspan(s, 1)); }
+
+// Read-only data reaches a reader without dropping its const.
+function sum_ptr(const int* p, size_t n) -> int { return sum_ro(span(p, n)); }
 
 // Mutating view parameter.
 function bump_all(span<int> s) -> void {
@@ -42,8 +54,19 @@ function main() -> int {
     fails += eq_i("back", back(sp), 5);
     fails += eq_i("at(2)", at(sp, 2), 3);
 
-    // --- a const parameter accepts a non-const span ---
-    fails += eq_i("sum through a const span<T> parameter", sum_ro(sp), 15);
+    // --- a reader's `const span<const int>` accepts every form of the values ---
+    fails += eq_i("sum through a span<const T> parameter", sum_ro(sp), 15);
+    fails += eq_i("an array passes as a span<const T>", sum_ro(xs), 15);
+    const int[] cxs = [2, 4, 6];
+    fails += eq_i("a const array passes as a span<const T>", sum_ro(cxs), 12);
+    fails += eq_i("a const pointer and its length pass as one", sum_ptr(&cxs[0], 3), 12);
+    const span<int> csp = sp;
+    fails += eq_i("a const span<T> passes as one", sum_ro(csp), 15);
+    fails += eq_i("a for-each walks a read-only view", sum_each(sp), 15);
+    fails += eq_i("and a sub-view of one", tail_ro(sp), 14);
+    span<const int> ro = sp;
+    const int* rp = data(ro);
+    fails += eq_i("data() of a read-only view is a const pointer into it", *rp, 1);
 
     // --- the view ALIASES the array; it does not copy ---
     sp[0] = 10;

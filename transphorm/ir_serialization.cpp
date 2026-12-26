@@ -3,6 +3,7 @@
 #include <inphorm/phys_reg_set.h>
 
 #include <transphorm/callable_registry.h>
+#include <transphorm/field_tag.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_operand_shape.h>
 #include <transphorm/module_debug.h>
@@ -268,7 +269,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             writeVReg(buffer, instr.rs2);
             break;
 
-        case InstrEncoding::ENC_RD_RS1_RS2_IMM:   // MEM_COPY (rd temp, rs1 dst, rs2 src, imm size)
+        case InstrEncoding::ENC_RD_RS1_RS2_IMM:
             writeVReg(buffer, instr.rd);
             writeVReg(buffer, instr.rs1);
             writeVReg(buffer, instr.rs2);
@@ -405,6 +406,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             // NO_REG / 0 for the common base+disp form.
             writeVReg(buffer, instr.rs2);
             writeVal(buffer, operandScale(instr));
+            writeFieldTag(buffer, instr.fieldTag);
             break;
 
         case InstrEncoding::ENC_ARITH_RM:
@@ -420,6 +422,7 @@ size_t serializeInstruction(const Instruction& instr, std::vector<uint8_t>& buff
             writeVal(buffer, operandScale(instr));
             writeVal(buffer, operandWord(instr));
             if (enc == InstrEncoding::ENC_ARITH_RM_IMM) writeVal(buffer, instr.imm);
+            writeFieldTag(buffer, instr.fieldTag);
             break;
 
         case InstrEncoding::ENC_RS1_RS2_RS3_SIZED:
@@ -602,7 +605,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
             instr.rs2 = readVReg(data, offset, dataSize);
             break;
 
-        case InstrEncoding::ENC_RD_RS1_RS2_IMM:   // MEM_COPY / MEM_ZERO
+        case InstrEncoding::ENC_RD_RS1_RS2_IMM:
             instr.rd = readVReg(data, offset, dataSize);
             instr.rs1 = readVReg(data, offset, dataSize);
             instr.rs2 = readVReg(data, offset, dataSize);
@@ -718,6 +721,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
                 instr.rs2 = readVReg(data, offset, dataSize);
                 instr.operand = operandFromWire(instr, word, readVal<int8_t>(data, offset, dataSize), ISymbol());
             }
+            instr.fieldTag = readFieldTag(data, offset, dataSize);
             break;
 
         case InstrEncoding::ENC_ARITH_RM:
@@ -733,6 +737,7 @@ Instruction deserializeInstruction(const uint8_t* data, size_t& offset, size_t d
                 instr.operand = operandFromWire(instr, readVal<int32_t>(data, offset, dataSize), scale, ISymbol());
             }
             if (enc == InstrEncoding::ENC_ARITH_RM_IMM) instr.imm = readVal<int64_t>(data, offset, dataSize);
+            instr.fieldTag = readFieldTag(data, offset, dataSize);
             break;
 
         case InstrEncoding::ENC_RS1_RS2_RS3_SIZED:

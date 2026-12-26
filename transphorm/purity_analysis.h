@@ -23,8 +23,11 @@
 // Re-deriving it from source shapes would mean a second, weaker model of memory
 // that could disagree with the one the consumers use.
 
+#include <inphorm/phys_reg_set.h>
+
 #include <transphorm/callable_registry.h>   // CallableInfo::Purity is a nested enum
 
+#include <string>
 #include <vector>
 
 struct IR;
@@ -65,3 +68,12 @@ void inferComponentPurity(const std::vector<Function*>& fns);
 // accurate for imported callables (it round-tripped through the .pmod) and
 // conservatively NEITHER for same-unit ones.
 CallableInfo::Purity localBodyPurity(const Function& fn, const CallableInfo* self);
+
+// Why running `fn`'s pipelined body could do more than fill memory its caller hands it, or
+// empty when it cannot: it terminates, cannot fault, reads only its arguments and that
+// memory, writes nothing else, and calls nothing but `mayCall` (which the caller asks
+// about separately; null allows no call). Then a compile-time call with constant arguments
+// gives the bytes a run-time one would. `handedOver`: the registers holding that memory's
+// addresses at entry (a hidden result pointer, a struct argument passed by address). What
+// `fn` calls must be pipelined too.
+std::string whyNotConfined(const Function& fn, PhysRegSet handedOver, const CallableInfo* mayCall);

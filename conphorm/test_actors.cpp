@@ -369,6 +369,7 @@ TEST_CASE("Actor - Multiple actors with busy loops", "[actors][preemption][exec]
 // then reads as the previous actor's. Each actor's result against the main thread's, bit for bit.
 TEST_CASE("Actor - an interpreted actor keeps every vector register across preemptions", "[actors][preempt]") {
     Strng source = R"(
+        import atomic;
         import memory;
         const int A = 32;
         double<32> g_out;
@@ -386,14 +387,14 @@ TEST_CASE("Actor - an interpreted actor keeps every vector register across preem
         }
         actor worker(int k) {
             g_out[k] = work(double(k));
-            g_done[k] = 1;
+            atomic_store_at(&g_done[k], 1);
         }
         function main() -> int {
             for 0..A : k { spawn(worker, k); }
             int done = 0;
             while (done < A) {
                 done = 0;
-                for 0..A : k { done += g_done[k]; }
+                for 0..A : k { done += atomic_load_at(&g_done[k]); }
             }
             int bad = 0;
             for 0..A : k { if (bit_cast<u64>(g_out[k]) != bit_cast<u64>(work(double(k)))) { ++bad; } }
@@ -2244,6 +2245,7 @@ TEST_CASE("Actor - killed while preempted inside a callee charged in place clean
 // Before, only the body's checkpoint was cleaned, and a callee's live locals leaked.
 static std::string killedWorkerProgram(const char* decls, const char* sent, const char* result) {
     return std::string(R"(
+        import atomic;
         import string;
         #noinline
         function spin(int n) -> int {
@@ -2632,10 +2634,10 @@ TEST_CASE("Actor kill - an actor waiting for another's end unwinds", "[actors][c
     // ends the wait as a timeout and the body unwinds. Before, an interpreted actor's wait held its
     // worker's thread until the sleeper ended, so the kill landed only after main gave up.
     requireKilledCleanly(killedWorkerProgram(R"(
-        bool released = false;
-        function release() -> int { released = true; return 0; }
+        int released = 0;
+        function release() -> int { atomic_store_at(&released, 1); return 0; }
         actor sleeper() {
-            while (!released) { actor_sleep_ms(10); }
+            while (atomic_load_at(&released) == 0) { actor_sleep_ms(10); }
         }
         actor worker() receives int {
             string mine = "owned-by-the-body-across-the-wait";
@@ -2771,16 +2773,17 @@ TEST_CASE("a run-queue push from an actor body never skips its wake", "[actors]"
 // reads 200 ms later.
 TEST_CASE("Actor - wait_for_actor ends after a killed actor's body stops running", "[actors][exec]") {
     const std::string source = R"(
+        import atomic;
         int g_started;
         int g_after;
         actor spinner() {
-            g_started = 1;
+            atomic_store_at(&g_started, 1);
             sleep_ms(50);
             g_after = 1;
         }
         function main() -> int {
             actor<spinner>* a = spawn(spinner);
-            while (g_started == 0) { sleep_ms(0); }
+            while (atomic_load_at(&g_started) == 0) { sleep_ms(0); }
             kill(a);
             if (!wait_for_actor(a, 5000)) { return 3; }
             const int atEnd = g_after;

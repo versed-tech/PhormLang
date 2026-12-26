@@ -30,6 +30,13 @@
 // def), so "rematerialize every rematerializable eviction" is the right
 // policy — a value used inside a hot loop has a *near* next-use and is never
 // the eviction victim.
+//
+// ONE MEMORY ROOT: a load of bytes of a stack-passed aggregate parameter that nothing
+// in the function writes (InvariantArgSlots, computed once before allocation). Its
+// recompute is that load, a reload with no store and no slot. Only a caller that holds
+// the fact passes it: the spiller and the victim picker. Everything else passes null
+// and sees constant roots only -- fp_const_fold asks "is this a constant", and the
+// loop hoists budget a recompute as free.
 
 #include <transphorm/ir_access.h>                 // InstrAccess::forEachUseSlot (bindRematInputs)
 #include <transphorm/ir_instruction.h>
@@ -41,13 +48,16 @@
 #include <unordered_map>
 #include <vector>
 
+struct InvariantArgSlots;
+
 
 // A vreg's single (pre-spill SSA) defining instruction, or nullptr: a map lookup for
 // a caller holding one, an index lookup (MentionIndex) for one that does not.
 using DefLookup = std::function<const Instruction*(VReg)>;
 
-// True iff `v`'s def is a constant-rooted chain (see file header).
-bool isRematerializable(VReg v, const DefLookup& defOf, int depth);
+// True iff `v`'s def is a constant-rooted chain (see file header), or, with `argSlots`,
+// one rooted at an invariant parameter load.
+bool isRematerializable(VReg v, const DefLookup& defOf, const InvariantArgSlots* argSlots, int depth);
 
 // True iff `d` is a chain's ROOT: it reads no register and no memory that can change (a
 // constant, a pool constant, a fixed address, an unbound zero), so a copy of it with another
@@ -56,20 +66,27 @@ bool isRematRootInstr(const Instruction& d);
 
 // Collect v's rematerializable def-chain into `chainOut` in ROOT-FIRST order
 // (the `MOV_RI` first, v's own def last). Returns false (chainOut untouched)
-// if v is not rematerializable. Mirrors isRematerializable's op set exactly.
-bool collectRematChain(VReg v, const DefLookup& defOf, InstrVec& chainOut);
+// if v is not rematerializable. Mirrors isRematerializable's op set exactly, `argSlots`
+// included.
+bool collectRematChain(VReg v, const DefLookup& defOf, const InvariantArgSlots* argSlots,
+                       InstrVec& chainOut);
+
+// Is `chain`'s root a memory load (an invariant parameter load)? Its recompute costs a
+// load at every use, not the free constant a register-only root is.
+bool rematChainLoads(const InstrVec& chain);
 
 // A DefLookup over a vreg -> def map.
 DefLookup defLookupOf(const std::unordered_map<VReg, const Instruction*>& defOf);
 
 // GCC-style (lra-remat.cc) rematerialization FROM LIVE INPUTS: a value whose def is
 // one cheap, memory-free, register-only op (`lea`, add/sub/and/or/xor/shift with an
-// immediate or a register, a copy, an extension, inc/dec/neg/not) can be recomputed
+// immediate or a register, a copy, an extension, inc/dec/neg/not; for a vector value a
+// scalar add/sub/mul, a copy, or a conversion from a GPR or the other width) can be recomputed
 // at a reload point INSTEAD of reloaded -- but only where every input is still
 // resident there, so the recompute lengthens no live range ("We don't want to make
 // live ranges longer", lra-remat.cc). That residency, and that EFLAGS are dead when
 // the op writes them, are the caller's to check at the point; this answers only
-// whether the def's SHAPE qualifies. GPR only.
+// whether the def's SHAPE qualifies.
 bool isRematFromLiveCandidate(const Instruction& def, const Function* fn);
 
 // v's remat-from-live recompute, with each input's EQUIVALENT NAMES: the input itself,
@@ -77,14 +94,18 @@ bool isRematFromLiveCandidate(const Instruction& def, const Function* fn);
 // first. Any of them holds the same value, and which one is live at a given point
 // varies -- `v37 = phi; mov v38, v37; mov v39, v38; add v40, v39, 1` keeps v38 across
 // push's call while v39 and v37 die at their copies. LLVM coalesces those copies before
-// allocation and never sees them; ours coalesce after the spiller. False if v's def
-// does not qualify.
+// allocation and never sees them; ours coalesce after the spiller.
+// The same holds on v's own side: when v is a value copy, the def of what it copies
+// computes v too, from inputs that may still be live where the copied name is not
+// (`x138 = cvtsi2sd v128; movsd x139, x138` across a call: x138 dies at the copy, v128
+// lives on). So v has a list of forms, its own def first, then each def its copies
+// reach; each form writes v. False if none qualifies.
 struct RematFromLive {
-    Instruction def;                       // the original def; operands bound per point
+    Instruction def;                       // the def, writing v; operands bound per point
     std::vector<std::vector<VReg>> names;  // per use slot, forEachUseSlot order
 };
 bool rematFromLiveForm(VReg v, const std::unordered_map<VReg, const Instruction*>& defOf,
-                       const Function* fn, RematFromLive& out);
+                       const Function* fn, std::vector<RematFromLive>& out);
 
 // Rewrite an `add`/`sub` of an immediate, or `inc`/`dec`, into the `lea` that computes
 // the same value WITHOUT writing EFLAGS, for a recompute placed where flags are live.
@@ -106,6 +127,14 @@ bool bindRematInputs(const RematFromLive& r, Usable&& usable, Instruction& out) 
         if (pick == NO_REG) ok = false; else x = pick;
     });
     return ok;
+}
+
+// The first of v's forms whose inputs all bind, nearest first; false if none does.
+template <class Usable>
+bool bindRematInputs(const std::vector<RematFromLive>& forms, Usable&& usable, Instruction& out) {
+    for (const RematFromLive& r : forms)
+        if (bindRematInputs(r, usable, out)) return true;
+    return false;
 }
 
 // Emit a recompute of `chain` (root-first remat instrs) into `out` whose

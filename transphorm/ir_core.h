@@ -26,6 +26,7 @@
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 // Forward declarations
 struct CallableInfo;
@@ -614,6 +615,10 @@ public:
     // as it was.
     std::unordered_map<int32_t, const TypeInfo*> slotLayout;
 
+    // How far below the frame's top alignLocals may move a local, or 0: bytes no slot address
+    // names, which the trim of an unused locals area must keep.
+    int32_t alignedLocalsReach = 0;
+
     // Byte offset from this function's frameBottom RSP to the ReturnPoint* / return
     // address the caller's CALL pushed. THE single source of truth for the prologue
     // stack geometry: the interp Phorm-call-stack walker (crash_diagnostics) and the
@@ -912,6 +917,14 @@ public:
     // allocation has already sized the prologue, leaving the home below RSP,
     // where the next call clobbers it.
     std::vector<FrameSlotId> aggParamHomes;
+
+    // A SysV aggregate parameter that arrives by value on the stack is the callee's own copy
+    // (IRGen::setupParamHomes), reached through the parameter vreg holding its address; cc_lowering
+    // gives that vreg `LEA slot(StackParam, n)` only after the pipeline. Here, for the analyses:
+    // each such vreg and its slot, so an address rooted at it resolves to a frame object that no
+    // call reaches unless it escapes. Types with something to drop are not listed. Set by IRGen
+    // and neither serialized nor cloned: a body without it resolves those addresses as opaque roots.
+    std::vector<std::pair<VReg, FrameSlotId>> stackAggParams;
 
     // The ABI-visible parameter list, when it differs from `params`.
     //
@@ -1247,6 +1260,12 @@ struct GlobalVariable {
     // an interface-only publish).
     bool runtimeInit;
 
+    // Its converting constructor reads a constant literal's bytes from rodata (genConvertSource).
+    // It still runs in its own module's __phorm_init, and the module writers carry no init AST
+    // for it: nothing an importer would do with one applies, and a 100,000-element literal was
+    // 3.5 MB of a pmod around 400 KB of data, re-type-checked on every import.
+    bool initFromData = false;
+
     GlobalVariable();
     ~GlobalVariable();
     GlobalVariable(GlobalVariable&&) noexcept;
@@ -1388,6 +1407,11 @@ struct IR {
     // skips any global belonging to one of these (its own module's init handles it),
     // decided by owning module, never by segment offset.
     std::unordered_set<ISymbol> depInitModules;
+
+    // The other modules whose code ran at compile time to build this IR (a #run's callees, a
+    // constant table's constructor): what it stored depends on their bodies, not only on their
+    // interfaces, so the module's pmod records their source hashes. Not serialized as such.
+    std::unordered_set<ISymbol> comptimeRanModules;
 
     // #on_entry / #on_exit hooks declared by THIS module, in declaration order.
     // Compile-time scratch: a pre-pass (before Pass 2) collects each annotated

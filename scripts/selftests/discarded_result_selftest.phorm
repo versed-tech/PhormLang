@@ -4,7 +4,8 @@
 // other value is not warned, nor one whose value is used: assigned, tested, a block's value. The
 // marker crosses a module: os's `#nodiscard parse_int`, imported, is warned too. An operator is
 // a call written another way: a `#nodiscard` one used as a statement is warned, a built-in one
-// (a Result reassigned) is not.
+// (a Result reassigned) is not. Every check runs at -O0 and at -O2: the mark once crossed a
+// module only where the body was transported for inlining, so an import was warned at -O2 alone.
 import array;
 import string;
 import result;
@@ -12,12 +13,20 @@ import fs;
 import testkit;
 import test_env;
 
-// Warned: 11 (#nodiscard), 13 (a Result), 14 (#nodiscard, written as a method), 16 (imported
-// #nodiscard), 21 (a #nodiscard operator). Not warned: 12 (a plain int), 17 (assigned),
-// 18 (tested), 19 (a block's value), 23 (a Result reassigned: the built-in `=` uses it).
+// A module of its own beside the program: a #nodiscard function and operator, imported.
+const char* MODULE = "export struct DrVal { int x; }
+export #nodiscard operator - (DrVal a, DrVal b) -> DrVal { DrVal d; d.x = a.x - b.x; return d; }
+export #nodiscard function dr_check(DrVal a) -> bool { return a.x > 0; }
+";
+
+// Warned: 12 (#nodiscard), 14 (a Result), 15 (#nodiscard, written as a method), 17 (imported
+// #nodiscard), 22 (a #nodiscard operator), 26 (an imported #nodiscard operator), 27 (an imported
+// #nodiscard function). Not warned: 13 (a plain int), 18 (assigned), 19 (tested), 20 (a block's
+// value), 24 (a Result reassigned: the built-in `=` uses it).
 const char* PROGRAM = "import string;
 import result;
 import os;
+import dr_ops;
 #nodiscard function check(int v) -> bool { return v > 0; }
 function count(int* n) -> int { ++*n; return *n; }
 function attempt(int v) -> Result<string, int> { return Result<string, int>::ok(v); }
@@ -38,6 +47,9 @@ function main() -> int {
     a + a;
     Result<string, int> q = attempt(n);
     q = attempt(n);
+    DrVal w; w.x = 1;
+    w - w;
+    dr_check(w);
     return b && m > 0 && q.tag == Result<string, int>::ok ? 0 : 1;
 }
 ";
@@ -46,25 +58,44 @@ function warned_at(const PhormRun* r, int line) -> bool {
     return contains(r.err, `discarded_result.phorm:{line}:`);
 }
 
+// A check's label, led by the level it ran at.
+function at(const char* level, const char* what) -> string {
+    string label = level;
+    label << ": " << what;
+    return label;
+}
+
+function checks_at(const string path, const char* level) -> int {
+    int fails = 0;
+    const PhormRun r = run_phorm([level, path]);
+    fails += ok(`{level}: the program compiles and runs ({r.exitCode}: {r.err})`, r.ran && r.exitCode == 0);
+    fails += ok(at(level, "`check(n);`: a #nodiscard function's value dropped"), warned_at(&r, 12) &&
+                contains(r.err, "'check' returns a 'bool' that nothing uses: it is #nodiscard"));
+    fails += ok(at(level, "`attempt(n);`: a Result dropped"), warned_at(&r, 14) && contains(r.err, "must be used"));
+    fails += ok(at(level, "`n.check();`, the same written as a method"), warned_at(&r, 15));
+    fails += ok(at(level, "`parse_int(...)`: os's #nodiscard survives the module"), warned_at(&r, 17));
+    fails += ok(at(level, "`a + a;`: a #nodiscard operator's value dropped"), warned_at(&r, 22) &&
+                contains(r.err, "'operator +' returns a 'V' that nothing uses"));
+    fails += ok(at(level, "`w - w;`: an imported #nodiscard operator's value dropped"), warned_at(&r, 26) &&
+                contains(r.err, "'operator -' returns a 'DrVal' that nothing uses"));
+    fails += ok(at(level, "`dr_check(w);`: an imported #nodiscard function's value dropped"), warned_at(&r, 27));
+    fails += ok(at(level, "not a plain value dropped"), !warned_at(&r, 13));
+    fails += ok(at(level, "not a value assigned, tested or a block's value"),
+                !warned_at(&r, 18) && !warned_at(&r, 19) && !warned_at(&r, 20));
+    fails += ok(at(level, "not a Result reassigned with the built-in `=`"), !warned_at(&r, 24));
+    fails += ok(at(level, "the seven, and no other"), contains(r.err, "7 warnings generated."));
+    return fails;
+}
+
 function main() -> int {
-    expect_checks(10);
+    expect_checks(24);
     int fails = 0;
     const string dir = scratch_dir("discarded_result");
     const string path = join(dir, "discarded_result.phorm");
     must(write_text(path, PROGRAM));
-    const PhormRun r = run_phorm(["-O2", path]);
-    fails += ok(`the program compiles and runs ({r.exitCode}: {r.err})`, r.ran && r.exitCode == 0);
-    fails += ok("`check(n);`: a #nodiscard function's value dropped", warned_at(&r, 11) &&
-                contains(r.err, "'check' returns a 'bool' that nothing uses: it is #nodiscard"));
-    fails += ok("`attempt(n);`: a Result dropped", warned_at(&r, 13) && contains(r.err, "must be used"));
-    fails += ok("`n.check();`, the same written as a method", warned_at(&r, 14));
-    fails += ok("`parse_int(...)`: os's #nodiscard survives the module", warned_at(&r, 16));
-    fails += ok("`a + a;`: a #nodiscard operator's value dropped", warned_at(&r, 21) &&
-                contains(r.err, "'operator +' returns a 'V' that nothing uses"));
-    fails += ok("not a plain value dropped", !warned_at(&r, 12));
-    fails += ok("not a value assigned, tested or a block's value", !warned_at(&r, 17) && !warned_at(&r, 18) && !warned_at(&r, 19));
-    fails += ok("not a Result reassigned with the built-in `=`", !warned_at(&r, 23));
-    fails += ok("the five, and no other", contains(r.err, "5 warnings generated."));
+    must(write_text(join(dir, "dr_ops.phorm"), MODULE));
+    fails += checks_at(path, "-O0");
+    fails += checks_at(path, "-O2");
     must(remove_all(dir));
     return fails;
 }

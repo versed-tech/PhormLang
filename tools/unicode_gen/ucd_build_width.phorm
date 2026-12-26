@@ -4,6 +4,7 @@
 
 import std;
 import unicode_ucd;
+import ucd_tables;
 
 export function build_width() -> StageTable {
     u16[] w;

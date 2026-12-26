@@ -11,8 +11,6 @@
 // Below math: the generator derives math's tables from this, so it must not import math (which
 // reads them); the IEEE-exact operations it needs are the compiler's intrinsics.
 
-import memory;   // bit_cast
-
 export struct dd {
     double hi;
     double lo;

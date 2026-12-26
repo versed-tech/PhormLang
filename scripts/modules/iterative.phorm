@@ -616,9 +616,18 @@ function<T, O> team_barrier(RelaxTeam<T, O>* t) -> void {
         atomic_store_at(&t.arrived, 0);
         atomic_fetch_add_at(&t.generation, 1);
     } else {
-        while (atomic_load_at(&t.generation) == gen) {}
+        // Spin while the others are a stage's microseconds away; past that they are descheduled
+        // (more runnable threads than cores), and a spinner holds a core one of them needs, so
+        // every barrier waited out a time slice: park instead (a team of 8 on 2 cores spent
+        // over 200 s in its synchronized solves).
+        i64 spins = 0;
+        while (atomic_load_at(&t.generation) == gen) {
+            ++spins;
+            if (spins > BARRIER_SPINS) { actor_sleep_ms(1); }
+        }
     }
 }
+const i64 BARRIER_SPINS = 4096;   // ~microseconds of atomic loads before a barrier waiter parks
 
 // A worker's part of every stage. A stage lists its blocks in increasing order and the worker
 // owns a contiguous range of blocks, so its blocks of stage st are ONE run of the order,
@@ -746,10 +755,36 @@ function<T, O> team_settled(RelaxTeam<T, O>* t, T* d) -> i64 {
     return sqrt(residual_norm2(t.op, t.b, t.x, d)) <= t.tol * t.nb ? TEAM_MET : 0;
 }
 
+// The sweeps every worker but w has finished, summed.
+function<T, O> others_swept(RelaxTeam<T, O>* t, i64 w) -> i64 {
+    i64 sum = 0;
+    for 0..t.nworkers : v {
+        if (v != w) { sum += atomic_load_at(&t.sweeps[v * SWEEPS_SLOT]); }
+    }
+    return sum;
+}
+
+// A worker none of whose team has swept since its own last sweep would sweep the same neighbours
+// again: on more runnable threads than cores the others are descheduled for a time slice, and
+// such sweeps (thousands of microsecond ones a slice) moved nothing, counted against maxit and
+// held the core the others needed (iterative_numtest's teams of 8 on 4 cores: every run spent
+// 20000 sweeps unconverged, where ~550 converge). It parks a millisecond and looks again,
+// uncounted. Only while the solve stops on tol, with others to wait for: at tol = 0 a worker
+// returns after maxit sweeps and would be waited on for ever.
 function<T, O> worker_unsync(RelaxTeam<T, O>* t, i64 w, const TeamSpans* sp, T* d) -> void {
+    const bool waits = t.tol > T(0) && t.nworkers > 1;
     i64 it = 0;
+    i64 seen = -1;
     while (atomic_load_at(&t.done) == 0) {
         if (t.tol == T(0) && it == t.maxit) { return; }
+        if (waits) {
+            const i64 now = others_swept(t, w);
+            if (now == seen) {
+                actor_sleep_ms(1);
+                continue;
+            }
+            seen = now;
+        }
         team_stages(t, sp, d, false, false);
         ++it;
         atomic_store_at(&t.sweeps[w * SWEEPS_SLOT], it);

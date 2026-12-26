@@ -80,6 +80,10 @@ VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, uint8_t width, 
 // move bits, so an integer lane takes the same ones.
 VReg emitExtractLane(VReg v, int lane, bool f64, uint8_t width, VRegMinter& minter, std::vector<Instruction>& out);
 
+// How many instructions emitExtractLane emits for that lane: none for lane 0, one for its
+// 128-bit part past the first, one for a lane past 0 within the part.
+int extractLaneOps(int lane, bool f64, uint8_t width);
+
 // The lanes of the `width`-byte vector `v` folded pairwise toward lane 0 of an xmm, as a
 // reduction leaves its accumulator: a zmm's high 256 bits onto its low 256 (VEXTRACTI64X4 /
 // VEXTRACTF64X4 by `isInt`), the high 128 onto the low (VEXTRACTF128), and with 4-byte lanes the
@@ -96,6 +100,12 @@ LaneFold emitLaneFold(VReg v, uint8_t width, bool isInt, bool fourByteLanes, VRe
 // Whether packed op `packed` has a 512-bit form: its EVEX encoding (VPAND has none, its zmm
 // forms are VPANDD / VPANDQ). What keeps a loop, a nest or an SLP tree at 256 bits.
 bool hasZmmForm(Op packed);
+
+// Whether `op` computes each lane from that lane of its operands alone and takes its width from
+// `size`: its low half at half the size is what the whole would leave there, so a body of such ops
+// runs at a narrower width as it is. No shuffle, no conversion that changes the lane size, no
+// immediate that names lanes; false for an op not listed.
+bool packedRunsAtHalfWidth(Op op);
 
 // A packed bitwise op (and / or / xor): the same bits whatever the lanes hold, so it widens
 // in an f64 or an f32 loop alike -- the scalar forms serve both widths (a float's sign mask

@@ -1,0 +1,99 @@
+// A buffer of a struct or an enum whose own layout waits for the length of a table (`Inner<2>`,
+// Inner holding a `double<len(NAMES)>`) has its full size wherever it stands: a struct's field, a
+// nested buffer, a const one, an enum's payload, a generic struct's field, a global, a local, a
+// parameter. Left at 0 bytes, the field after it lay over it. Also a struct of no bytes at all
+// as a field: laid out, not waited for.
+import string;
+import testkit;
+
+const auto NAMES = ["a", "b", "c"];
+
+struct Late;                                    // named before it is defined
+function second(const Late<2>* p) -> double { return (*p)[1].x; }
+struct HoldsLate { Late<2> two; double after; }
+struct Late { double x, y; }
+
+struct Inner { double load; double<len(NAMES)> v; }
+enum Pick : u8 { none, some(double<len(NAMES)>) }
+struct Outer { Inner<2> in; double after; }
+struct Nested { Inner<3><2> in; double after; }
+struct OfConst { const Inner<2> in; double after; }
+struct Picks { Pick<2> in; double after; }
+enum Has : u8 { none, some(Inner<2>) }
+struct<T> Box { T<2> in; double after; }
+
+struct Empty {}
+struct HasEmpty { Empty in; double after; }
+
+Inner<2> shared;
+double afterShared = 7.0;
+
+// Every number its own: 10 * element + place.
+function fill(Inner<2>* p) -> void {
+    for 0..2 : i {
+        (*p)[i].load = 10.0 * i;
+        for NAMES : _, k { (*p)[i].v[k] = 10.0 * i + k + 1.0; }
+    }
+}
+
+function sum(const Inner<2>* p) -> double {
+    double s = 0.0;
+    for 0..2 : i {
+        s += (*p)[i].load;
+        for NAMES : _, k { s += (*p)[i].v[k]; }
+    }
+    return s;
+}
+
+function byValue(Inner<2> p) -> double { return sum(&p); }
+
+function main() -> int {
+    expect_checks(20);
+    int fails = 0;
+    const double WHOLE = 52.0;
+    fails += eq_z("the element", sizeof<Inner>(), 32);
+    fails += eq_z("the buffer", sizeof<Inner<2>>(), 64);
+    fails += eq_z("a struct's field", sizeof<Outer>(), 72);
+    fails += eq_z("a nested one", sizeof<Nested>(), 200);
+    fails += eq_z("a const one", sizeof<OfConst>(), 72);
+    fails += eq_z("a generic struct's", sizeof<Box<Inner>>(), 72);
+    fails += eq_z("of a type declared first", sizeof<HoldsLate>(), 40);
+    fails += ok("of an enum", sizeof<Picks>() >= 2 * sizeof<Pick>() + 8 && sizeof<Pick>() > 24);
+    fails += ok("an enum's payload", sizeof<Has>() > 64);
+    fails += eq_z("a field of no bytes", sizeof<HasEmpty>(), 8);
+
+    Inner<2> two;
+    fill(&two);
+    fill(&shared);
+    fails += eq_z("its count", len(two), 2);
+    fails += ok("a local", sum(&two) == WHOLE);
+    fails += ok("a global", sum(&shared) == WHOLE && afterShared == 7.0);
+    fails += ok("a parameter", byValue(two) == WHOLE);
+
+    Outer o;
+    o.after = 7.0;
+    fill(&o.in);
+    fails += ok("a field and the one after it", sum(&o.in) == WHOLE && o.after == 7.0);
+    const Outer copy = o;
+    fails += ok("a copy of the struct", sum(&copy.in) == WHOLE && copy.after == 7.0);
+
+    Nested n;
+    n.after = 7.0;
+    for 0..3 : i { fill(&n.in[i]); }
+    fails += ok("each row of a nested one",
+                sum(&n.in[0]) == WHOLE && sum(&n.in[1]) == WHOLE && sum(&n.in[2]) == WHOLE && n.after == 7.0);
+
+    Box<Inner> b;
+    b.after = 7.0;
+    fill(&b.in);
+    fails += ok("in a generic struct", sum(&b.in) == WHOLE && b.after == 7.0);
+
+    const Has h = Has::some(two);
+    fails += ok("through an enum", h.tag == Has::some && byValue(h.some) == WHOLE);
+
+    HoldsLate l;
+    l.after = 7.0;
+    l.two[1].x = 4.0;
+    fails += ok("through a pointer named before the type", second(&l.two) == 4.0 && l.after == 7.0);
+    return fails;
+}

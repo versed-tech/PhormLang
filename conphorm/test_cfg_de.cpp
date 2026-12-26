@@ -3857,6 +3857,63 @@ TEST_CASE("Move Exec - a POD binds T&& and deduces through it", "[move][drop]") 
     REQUIRE(result == (14 + 13 + 5 + 5) * 10 + 1);
 }
 
+// A POD wider than a register binds its T&& too: the callee is handed a temporary of its own, of
+// the struct's size and not the reference's, whether or not the struct has a constructor.
+TEST_CASE("Move Exec - a wide POD binds T&& whole", "[move][drop]") {
+    for (const char* ctor : {"", "function Wide(i64 n) -> Wide { return Wide{n, n + 1, n + 2}; }"}) {
+        Runtime rt;
+        auto result = rt.run((Strng(R"(
+            struct Wide { i64 a, b, c; };
+            )") + ctor + R"(
+            #noinline function sum(Wide&& w) -> i64 { w.a += 100; return w.a + w.b + w.c; }
+            #noinline function make(i64 n) -> Wide { return Wide{n, n + 1, n + 2}; }
+            function main() -> int {
+                Wide w = make(1);
+                const i64 all = sum(w) + sum(move(w)) + sum(make(7));
+                return w.a == 1 ? int(all) : -1;
+            }
+        )").c_str(), g_testOptLevel);
+        INFO(ctor);
+        REQUIRE(result == 106 + 106 + 124);
+    }
+}
+
+// A type with nothing to clean up whose copy is deleted is given up by a move, as an owner is: a
+// variable of it does not bind a T&&, is not used again once moved, and is not sent as a copy.
+TEST_CASE("Move IR - a plain type whose copy is deleted is moved, never copied", "[move][drop]") {
+    auto check = [](const char* body, const char* diagnostic) {
+        Runtime rt;
+        IR* ir = generateTestIR(rt, (Strng(R"(
+            struct Ticket { i64 id; };
+            function Ticket(Ticket* src) -> Ticket = delete;
+            struct Pair { Ticket<2> t; i64 n; };
+            function take(Ticket&& t) -> i64 { return t.id; }
+            function take(Pair&& p) -> i64 { return p.n; }
+            actor desk() receives Ticket { const Ticket t = receive(); }
+            function main() -> int {
+                Ticket t;
+                Pair p;
+            )") + body + R"(
+                return 0;
+            }
+        )").c_str());
+        INFO(body);
+        if (!diagnostic) {
+            REQUIRE(ir != nullptr);
+            return;
+        }
+        REQUIRE(ir == nullptr);
+        REQUIRE(rt.diag.hasError(diagnostic));
+    };
+    check("const i64 n = take(move(t)) + take(move(p));", nullptr);
+    check("const i64 n = take(t);", "No matching overload for 'take'");
+    check("const i64 n = take(p);", "No matching overload for 'take'");
+    check("const i64 n = take(move(t)) + t.id;", "Use of moved variable 't'");
+    check("const i64 n = take(move(p)) + p.n;", "Use of moved variable 'p'");
+    check("auto d = spawn(desk); send(d, move(t));", nullptr);
+    check("auto d = spawn(desk); send(d, t);", "send takes its 'Ticket' argument: write move(t) to give it up");
+}
+
 // move() refuses what it cannot give up: a by-value parameter (a borrow of the caller's
 // variable) or a part of one, a closure's included, and a const. An actor's own parameter and a
 // global may be moved; the global stays readable everywhere.

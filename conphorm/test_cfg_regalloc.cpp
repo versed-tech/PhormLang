@@ -11,8 +11,10 @@
 #include <transphorm/cfg/pipeline.h>     // runPipeline
 
 #include <conphorm/catch.hpp>
+#include <conphorm/listing_blocks.h>
 #include <conphorm/tools.h>
 
+#include <algorithm>
 #include <string>
 
 //==============================================================================
@@ -700,6 +702,36 @@ TEST_CASE("RegAlloc: a two-register XMM return keeps its second half out of the 
     REQUIRE(result.value() == 0);
 }
 
+// The same hazard for a value BORN between the two moves. A SysV string_view return marshals
+// `mov rax, ptr` then `mov rdx, len`; with `fallback` held across touch()'s call in memory (the
+// memory-residency cost model), the spiller reloads len between the two moves, and that reload,
+// alive only after rax is written, was not forbidden rax: `mov rax, [len slot]; mov rdx, rax`,
+// the pointer lost (args.get_str_or, args_selftest on Linux). An explicit write's window runs to
+// its reader, the return for a return register. Win64 returns the struct through a hidden
+// pointer, so there the value alone is checked.
+TEST_CASE("RegAlloc: a value born between a pair return's two moves keeps out of the first's register",
+          "[regalloc][regression][exec]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        import string;
+        #noinline function touch(int k) -> int { return k * 3 + 1; }
+        #noinline function choose(int k, string_view fallback) -> string_view {
+            if (touch(k) == 7) { return string_view("hit"); }
+            return fallback;
+        }
+        function main() -> int {
+            string_view s = choose(1, string_view("abcdef"));
+            if (len(s) != 6) { return 1; }
+            if (s[0] != 97 || s[5] != 102) { return 2; }
+            string_view t = choose(2, string_view("abcdef"));
+            if (len(t) != 3) { return 3; }
+            return 0;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 0);
+}
+
 // Euclid's `r = a % b; a = b; b = r`: the remainder lands in rdx and stays there, so the
 // rotation is two moves (`a <- b`, `b <- r`) with no cycle. A phi-alignment recolour hinting
 // the remainder onto b's phi colour, which b itself holds while the divide reads it -- a hint
@@ -733,6 +765,249 @@ TEST_CASE("RegAlloc: a remainder that rotates into a loop's divisor stays in rdx
     CHECK(countOf(loop, "idiv") == 1);
     CHECK(countOf(loop, "mov eax, edx") == 0);
     CHECK(countOf(loop, "mov") <= 2);
+}
+
+// Register-to-register vector moves in a listing's text.
+static size_t vectorRegMoves(const std::string& text) {
+    size_t n = 0;
+    for (size_t at = 0; at < text.size();) {
+        const size_t eol = text.find('\n', at);
+        const size_t end = eol == std::string::npos ? text.size() : eol;
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        const bool move = line.rfind("  vmovaps ", 0) == 0 || line.rfind("  vmovapd ", 0) == 0;
+        if (move && line.find('[') == std::string::npos) ++n;
+    }
+    return n;
+}
+
+// At full zmm pressure a vectorized loop's constants are re-made on its back edge, each into a
+// register its phi's colour is meant to match. Three things kept them apart, each a move per
+// iteration:
+//  * the recolour hinted each constant to its phi's colour, missed some, and bias repair would
+//    not move a hinted value even onto its own hint;
+//  * five constants each wanting the colour the next held formed a cycle no single re-seat
+//    breaks (bias-rotate re-seats the chain at once);
+//  * a parallel move re-made a constant at its destination only to break a cycle, one per
+//    cycle (pm-remat-constants: every constant the move overwrites).
+// erfc's back edge carried 2 moves and, after the spiller's seat change, 7; cos's hot path 33.
+// Then two more, found on the way:
+//  * the recolour that aligns phis elsewhere can leave the hot loop's copies broken, both ends
+//    hinted to one colour and neither on it; it is now kept only if it leaves no more copy
+//    weight broken than the first colouring (cos's back edge: 3 moves);
+//  * a set of moves can vacate the colour a value was waiting for after that value's own turn
+//    (pow's back-edge constant, held off by a value another set moved later), so the sets and
+//    the single re-seats alternate until nothing applies (pow's back edge: 1 move).
+// Each value is checked against the scalar call.
+TEST_CASE("RegAlloc: a vectorized loop's constants are re-made in their phis' registers on the back edge",
+          "[regalloc][vec][exec][regression]") {
+    const std::string src = R"(
+        import math;
+        #noinline function erfc_loop(const double* x, double* y, const i64 n) -> void {
+            for 0..2 : t {
+                const double d = double(t) * 0.0009765625;
+                for 0..n : i { y[i] = erfc((x[i] + d) * 0.5 + 1.0); }
+            }
+        }
+        #noinline function cos_loop(const float* x, float* y, const i64 n) -> void {
+            for 0..n : i { y[i] = cos(x[i]); }
+        }
+        #noinline function pow_loop(const double* x, const double* e, double* y, const i64 n) -> void {
+            for 0..2 : t {
+                const double d = double(t) * 0.0009765625;
+                for 0..n : i { y[i] = pow(x[i] + d, e[i] * 0.3); }
+            }
+        }
+        function main() -> int {
+            double<64> xd;
+            double<64> yd;
+            double<64> ed;
+            double<64> pd;
+            float<64> xf;
+            float<64> yf;
+            for 0..64 : i {
+                xd[i] = double(i) * 0.0625 - 2.0;
+                ed[i] = double(i) * 0.125 - 3.0;
+                xf[i] = float(i) * 0.25f - 8.0f;
+            }
+            erfc_loop(&xd[0], &yd[0], 64);
+            cos_loop(&xf[0], &yf[0], 64);
+            pow_loop(&xd[0], &ed[0], &pd[0], 64);
+            int bad = 0;
+            for 0..64 : i {
+                if (abs(yd[i] - erfc((xd[i] + 0.0009765625) * 0.5 + 1.0)) > 1e-15) { bad += 1; }
+                if (abs(yf[i] - cos(xf[i])) > 1e-6f) { bad += 1; }
+                const double p = pow(xd[i] + 0.0009765625, ed[i] * 0.3);
+                if (p != pd[i] && !(p != p && pd[i] != pd[i]) && abs(pd[i] - p) > 1e-15 * abs(p)) { bad += 1; }
+            }
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;   // 32 zmm
+
+    // The loop body and the blocks that branch back to it: the moves each iteration runs.
+    auto hotMoves = [](const std::string& fnAsm, size_t& backEdge) {
+        size_t n = 0;
+        backEdge = 0;
+        for (const ListingBlock& b : listingBlocks(fnAsm)) {
+            const bool back = b.text.find("-> vec.body") != std::string::npos;
+            if (b.label.rfind("vec.body", 0) != 0 && !back) continue;
+            n += vectorRegMoves(b.text);
+            if (back && b.label.rfind("vec.body", 0) != 0) backEdge += vectorRegMoves(b.text);
+        }
+        return n;
+    };
+    const std::string erfcAsm = functionAsm(all, "erfc_loop@");
+    INFO("erfc_loop:\n" << erfcAsm);
+    REQUIRE(!erfcAsm.empty());
+    size_t erfcBack = 0;
+    hotMoves(erfcAsm, erfcBack);
+    CHECK(erfcBack <= 1);   // the loop value's own move; every constant re-made in place
+
+    const std::string cosAsm = functionAsm(all, "cos_loop@");
+    INFO("cos_loop:\n" << cosAsm);
+    REQUIRE(!cosAsm.empty());
+    size_t cosBack = 0;
+    CHECK(hotMoves(cosAsm, cosBack) <= 10);
+    CHECK(cosBack == 0);
+
+    const std::string powAsm = functionAsm(all, "pow_loop@");
+    INFO("pow_loop:\n" << powAsm);
+    REQUIRE(!powAsm.empty());
+    size_t powBack = 0;
+    hotMoves(powAsm, powBack);
+    CHECK(powBack == 0);
+}
+
+// Twenty-four scalars live at once (a sqrt each, not worth rematerializing; a0 meets a23 last)
+// fit the 32 registers of AVX-512 with no stack traffic: the scalar arithmetic, compares and
+// copies reach 16..31 through their VEX twins' fixed-128 EVEX forms (avx512.md P8). Before, every
+// scalar was held below 16 and eight of these were spilled (16 stack accesses). At v3 the program
+// only runs.
+TEST_CASE("RegAlloc: scalars under pressure use registers 16..31 at v4",
+          "[regalloc][evex][exec]") {
+    std::string body;
+    for (int i = 0; i < 24; ++i)
+        body += "            const double a" + std::to_string(i) + " = sqrt(x[" + std::to_string(i) + "]);\n";
+    body += "            double s = 0.0;\n";
+    for (int i = 0; i < 12; ++i)
+        body += "            s = s + a" + std::to_string(i) + " * a" + std::to_string(23 - i) + ";\n";
+    const std::string src = R"(
+        import math;
+        #noinline function wide24(const double* x) -> double {
+)" + body + R"(            return s;
+        }
+        function main() -> int {
+            double<24> x = noinit;
+            for 0..24 : i { x[i] = double(i + 1) * 0.75; }
+            double want = 0.0;
+            for 0..12 : i { want = want + sqrt(x[i]) * sqrt(x[23 - i]); }
+            const double got = wide24(&x[0]);
+            return abs(got - want) <= 1e-12 * want ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;
+    const std::string fn = functionAsm(all, "wide24@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "[rsp") == 0);
+    CHECK(countOf(fn, "xmm16") + countOf(fn, "xmm17") + countOf(fn, "xmm18") > 0);
+}
+
+// Twenty call results held across later calls to a leaf whose published clobber mask leaves most
+// vector registers alone: the allocator keeps some of them in 16..31 across a call. Peephole's
+// copy propagation marked only the ABI table's 0..15 as read at a call, then applied the call's
+// clobbers (all of 16..31), so the copy of a result into xmm17 was deleted as dead and the sum
+// read a stale register (the SLP loop-carried test's main, at v4).
+TEST_CASE("Peephole: a copy into 16..31 held across a call survives",
+          "[peephole][evex][exec][regression]") {
+    std::string held, sum;
+    for (int i = 0; i < 20; ++i) {
+        held += "            const double r" + std::to_string(i) + " = leaf(" + std::to_string(i) + ");\n";
+        sum += (i ? " + r" : "r") + std::to_string(i);
+    }
+    const std::string src = R"(
+        #noinline function leaf(int i) -> double { return double(i) * 0.5 + 1.0; }
+        function main() -> int {
+)" + held + "            const double s = " + sum + R"(;
+            return s == 115.0 ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;
+    const std::string fn = functionAsm(all, "main");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "xmm16") + countOf(fn, "xmm17") + countOf(fn, "xmm18") > 0);
+}
+
+// A register copy the colourer gave one register on both sides emits nothing. Below 16 the
+// emitter skips a `movsd` / `movss` self-copy; a copy naming 16..31 is rewritten to an EVEX
+// `vmovaps` first, which the emitter does not skip, so an inlined `cos` kept one
+// `vmovaps xmm25, xmm25` (a function holding a 256- or 512-bit value already dropped them).
+TEST_CASE("YmmFinalize: a vector register copy onto itself emits nothing",
+          "[regalloc][evex][exec][regression]") {
+    const std::string src = R"(
+        import math;
+        #noinline function k_sincos(double h, double* s, double* c) -> void {
+            *s = sin(h);
+            *c = cos(h);
+        }
+        function main() -> int {
+            double s = 0.0;
+            double c = 0.0;
+            k_sincos(0.3, &s, &c);
+            return abs(s + c - (sin(0.3) + cos(0.3))) <= 1e-15 ? 0 : 1;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc() || !runsAtLevel(4)) return;
+    const std::string fn = functionAsm(all, "k_sincos@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    size_t selfCopies = 0;
+    for (const char* mnem : {"vmovaps xmm", "vmovapd xmm", "movaps xmm", "movapd xmm",
+                             "vmovsd xmm", "movsd xmm", "vmovss xmm", "movss xmm"}) {
+        const std::string m = mnem;
+        for (size_t at = fn.find(m); at != std::string::npos; at = fn.find(m, at + 1)) {
+            if (at > 0 && fn[at - 1] != ' ' && fn[at - 1] != '\t') continue;   // `movsd` inside `vmovsd`
+            const size_t rdAt = at + m.size() - 3;
+            const size_t comma = fn.find(", ", rdAt);
+            const size_t eol = fn.find('\n', rdAt);
+            if (comma == std::string::npos || comma > eol) continue;
+            const std::string rd = fn.substr(rdAt, comma - rdAt);
+            const size_t rsEnd = std::min(eol, fn.find_first_of(" \t\r;", comma + 2));
+            const std::string rs = fn.substr(comma + 2, rsEnd == std::string::npos ? std::string::npos : rsEnd - comma - 2);
+            if (rs == rd) ++selfCopies;
+        }
+    }
+    CHECK(selfCopies == 0);
+}
+
+// A call's result arrives in the return register. Bias repair priced only the copies the IR
+// names, and there is none from the return register, so moving the result off it looked free:
+// a rotation moved tre_fp's call results off xmm0 to join two phi copies, and each call pair
+// gained a `movapd` copying the result out of xmm0. The repair now prices a call result or a
+// returned value off the return register like a copy, at its block's frequency. The value is
+// the Fibonacci number it computes (tre_fp(n) is F(n + 1)).
+TEST_CASE("RegAlloc: a call's result is not moved off the return register for a cheaper copy",
+          "[regalloc][exec][regression]") {
+    const std::string src = R"(
+        #noinline function tre_fp(int n) -> double {
+            if (n < 2) { return 1.0; }
+            return tre_fp(n - 1) + tre_fp(n - 2);
+        }
+        function main() -> int { return tre_fp(20) == 10946.0 ? 0 : 1; }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !testUsesSsaRegalloc()) return;
+    const std::string fn = functionAsm(all, "tre_fp@");
+    INFO(fn);
+    REQUIRE(!fn.empty());
+    CHECK(countOf(fn, "movapd xmm") == 0);
+    CHECK(countOf(fn, "movaps xmm") == 0);
 }
 
 // A value live across a shift by a register is barred from rcx and nothing else, and one live

@@ -22,36 +22,36 @@ actor box_copy_probe(int n) {
     g_lc_copy_spin = n;
     push(&all, one);
     g_lc_copy_spin = 0;
-    g_box_copy_preemptions = i64(actor_preemption_count(self()));
+    g_box_copy_preemptions = actor_preemption_count(self());
 }
 
 actor box_drop_probe(int n) {
-    const i64 before = i64(actor_preemption_count(self()));
+    const i64 before = actor_preemption_count(self());
     {
         Box one = Box::one(Spinner(4));
         g_lc_drop_spin = n;
     }
     g_lc_drop_spin = 0;
-    g_box_drop_preemptions = i64(actor_preemption_count(self())) - before;
+    g_box_drop_preemptions = actor_preemption_count(self()) - before;
 }
 
 actor copy_probe(int n) {
     Spinner[] all;
-    const Spinner one = Spinner(4);
+    const Spinner one = 4;
     g_lc_copy_spin = n;
     push(&all, one);   // the copy constructor, through Array's push
     g_lc_copy_spin = 0;
-    g_copy_preemptions = i64(actor_preemption_count(self()));
+    g_copy_preemptions = actor_preemption_count(self());
 }
 
 actor drop_probe(int n) {
-    const i64 before = i64(actor_preemption_count(self()));
+    const i64 before = actor_preemption_count(self());
     {
-        Spinner one = Spinner(4);
+        Spinner one = 4;
         g_lc_drop_spin = n;
     }   // the destructor, through the drop glue
     g_lc_drop_spin = 0;
-    g_drop_preemptions = i64(actor_preemption_count(self())) - before;
+    g_drop_preemptions = actor_preemption_count(self()) - before;
 }
 
 function main() -> int {

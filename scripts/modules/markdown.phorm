@@ -36,12 +36,13 @@ export function MarkdownOptions() -> MarkdownOptions {
 struct _Md {
     MarkdownOptions opts;
     umap<string, int> ids;   // heading ids given so far, for making each one unique
+    string buf;              // the one output buffer: every block's html lands here as a run
 };
 
 struct _Block {
     bool is_para;
-    string html;          // the block, as it renders on its own
-    string inline_html;   // a paragraph's content, for a tight list item
+    size_t start;   // the block's html: [start, end) in the _Md buffer
+    size_t end;
 };
 
 export function markdown_to_html(string_view text) -> string {
@@ -53,10 +54,8 @@ export function markdown_to_html(string_view text, MarkdownOptions opts) -> stri
     md.opts = opts;
     const string norm = _normalize(text);
     const string_view[] lines = _split_lines(norm);
-    const _Block[] blocks = _blocks(&md, lines);
-    string out;
-    for 0..len(blocks) : i { out << blocks[i].html; }
-    return out;
+    _blocks(&md, lines);
+    return move(md.buf);
 }
 
 // =============================================================================
@@ -84,6 +83,7 @@ function _is_punct(char c) -> bool { return _in("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{
 // multiple of four, so indentation is counted in columns from here on.
 function _normalize(string_view src) -> string {
     string out;
+    reserve(out, len(src));   // a leading tab can expand it; growth stays bounded
     size_t col = 0;
     bool leading = true;
     size_t i = 0;
@@ -269,15 +269,19 @@ function _interrupts(string_view line) -> bool {
 // Blocks
 // =============================================================================
 
-function _push(_Block[]* out, string html) -> void {
+// The block just written to the buffer, from `start` to its end, is its run.
+function _push(_Md* md, _Block[]* out, size_t start, bool is_para) -> void {
     _Block b;
-    b.html = html;
+    b.is_para = is_para;
+    b.start = start;
+    b.end = len(md.buf);
     push(out, b);
 }
 
 function _blocks(_Md* md, const string_view[] lines) -> _Block[] {
     _Block[] out;
     const size_t n = len(lines);
+    reserve(out, n);   // every block takes at least one line
     size_t i = 0;
     while (i < n) {
         const string_view line = lines[i];
@@ -287,7 +291,7 @@ function _blocks(_Md* md, const string_view[] lines) -> _Block[] {
         }
         const size_t ind = _indent(line);
         if (ind >= 4) {
-            i = _indented_code(&out, lines, i);
+            i = _indented_code(md, &out, lines, i);
             continue;
         }
         const string_view t = _rest(line, ind);
@@ -298,12 +302,16 @@ function _blocks(_Md* md, const string_view[] lines) -> _Block[] {
         string_view info;
         _Marker m;
         if (_fence_open(t, &fch, &flen, &info)) {
-            i = _fenced_code(&out, lines, i, ind, fch, flen, info);
+            i = _fenced_code(md, &out, lines, i, ind, fch, flen, info);
         } else if (_atx(t, &level, &content)) {
-            _push(&out, _heading(md, level, content));
+            const size_t start = len(md.buf);
+            md.buf << _heading(md, level, content);
+            _push(md, &out, start, false);
             ++i;
         } else if (_thematic_break(t)) {
-            _push(&out, "<hr />\n");
+            const size_t start = len(md.buf);
+            md.buf << "<hr />\n";
+            _push(md, &out, start, false);
             ++i;
         } else if (t[0] == '>') {
             i = _blockquote(md, &out, lines, i);
@@ -318,51 +326,66 @@ function _blocks(_Md* md, const string_view[] lines) -> _Block[] {
     return out;
 }
 
-function _indented_code(_Block[]* out, const string_view[] lines, size_t i) -> size_t {
+function _indented_code(_Md* md, _Block[]* out, const string_view[] lines, size_t i) -> size_t {
+    const size_t start = len(md.buf);
     size_t j = i;
     size_t last = i;
     while (j < len(lines) && (_is_blank(lines[j]) || _indent(lines[j]) >= 4)) {
         if (!_is_blank(lines[j])) { last = j; }
         ++j;
     }
+    size_t clen = 0;
+    for i..last + 1 : k { clen += len(_strip_upto(lines[k], 4)) + 1; }
     string code;
+    reserve(code, clen);
     for i..last + 1 : k {
         append(&code, _strip_upto(lines[k], 4));
         code << '\n';
     }
-    string html = "<pre><code>";
-    html_encode_into(&html, code);
-    html << "</code></pre>\n";
-    _push(out, html);
+    md.buf << "<pre><code>";
+    html_encode_into(&md.buf, code);
+    md.buf << "</code></pre>\n";
+    _push(md, out, start, false);
     return last + 1;
 }
 
-function _fenced_code(_Block[]* out, const string_view[] lines, size_t i, size_t ind, char fch,
+function _fenced_code(_Md* md, _Block[]* out, const string_view[] lines, size_t i, size_t ind, char fch,
                       size_t flen, string_view info) -> size_t {
-    string code;
+    const size_t start = len(md.buf);
     size_t j = i + 1;
+    size_t clen = 0;
+    while (j < len(lines) && !_fence_close(lines[j], fch, flen)) {
+        clen += len(_strip_upto(lines[j], ind)) + 1;
+        ++j;
+    }
+    string code;
+    reserve(code, clen);
+    j = i + 1;
     while (j < len(lines) && !_fence_close(lines[j], fch, flen)) {
         append(&code, _strip_upto(lines[j], ind));
         code << '\n';
         ++j;
     }
-    string html = "<pre><code";
+    md.buf << "<pre><code";
     if (len(info) > 0) {
         size_t w = 0;
         while (w < len(info) && !is_ws(info[w])) { ++w; }
-        html << " class=\"language-";
-        html_encode_into(&html, _unescape(subview(info, 0, w)));
-        html << "\"";
+        md.buf << " class=\"language-";
+        html_encode_into(&md.buf, _unescape(subview(info, 0, w)));
+        md.buf << "\"";
     }
-    html << ">";
-    html_encode_into(&html, code);
-    html << "</code></pre>\n";
-    _push(out, html);
+    md.buf << ">";
+    html_encode_into(&md.buf, code);
+    md.buf << "</code></pre>\n";
+    _push(md, out, start, false);
     return j < len(lines) ? j + 1 : j;
 }
 
 function _heading(_Md* md, int level, string_view content) -> string {
-    const string inner = _inline(md, content);
+    // The id is made from the inline html, which must exist before it: the
+    // heading assembles into its own string, and its caller appends the run.
+    string inner;
+    _inline(md, content, &inner);
     string html = "<h";
     html << level;
     if (md.opts.heading_ids) {
@@ -396,11 +419,13 @@ function _blockquote(_Md* md, _Block[]* out, const string_view[] lines, size_t i
         }
         break;
     }
-    string html = "<blockquote>\n";
-    const _Block[] blocks = _blocks(md, inner);
-    for 0..len(blocks) : k { html << blocks[k].html; }
-    html << "</blockquote>\n";
-    _push(out, html);
+    // The wrapper tags and the inner blocks are written to the buffer in order:
+    // the recursion lands its blocks between them, no re-copy.
+    const size_t start = len(md.buf);
+    md.buf << "<blockquote>\n";
+    _blocks(md, inner);
+    md.buf << "</blockquote>\n";
+    _push(md, out, start, false);
     return j;
 }
 
@@ -459,17 +484,24 @@ function _list(_Md* md, _Block[]* out, const string_view[] lines, size_t i, _Mar
             loose = true;
         }
     }
-    string html;
+    const size_t start = len(md.buf);
     if (first.ordered) {
-        html << "<ol";
-        if (first.start != 1) { html << " start=\"" << first.start << "\""; }
-        html << ">\n";
+        md.buf << "<ol";
+        if (first.start != 1) { md.buf << " start=\"" << first.start << "\""; }
+        md.buf << ">\n";
     } else {
-        html << "<ul>\n";
+        md.buf << "<ul>\n";
     }
-    for 0..len(items) : k { html << _list_item(md, items[k].lines, loose); }
-    html << (first.ordered ? "</ol>\n" : "</ul>\n");
-    _push(out, html);
+    for 0..len(items) : k {
+        const size_t before = len(md.buf);
+        const string item = _list_item(md, items[k].lines, loose);
+        // Assembling the item wrote its block runs to the buffer; the item string
+        // carries them now, so the buffer goes back to where the item started.
+        set_len(&md.buf, before);
+        md.buf << item;
+    }
+    md.buf << (first.ordered ? "</ol>\n" : "</ul>\n");
+    _push(md, out, start, false);
     return j;
 }
 
@@ -501,25 +533,34 @@ function _blank_between_children(const string_view[] lines) -> bool {
 }
 
 function _list_item(_Md* md, const string_view[] lines, bool loose) -> string {
+    // The item's blocks are already in the buffer; the item assembles into its
+    // own string, so reading its block runs and writing never touch one buffer.
+    const size_t s = len(md.buf);
     const _Block[] blocks = _blocks(md, lines);
-    string html = "<li>";
+    const size_t e = len(md.buf);
+    string item = "<li>";
+    reserve(item, (e - s) + 16);
     if (loose) {
-        if (len(blocks) > 0) { html << '\n'; }
-        for 0..len(blocks) : k { html << blocks[k].html; }
+        if (len(blocks) > 0) { item << '\n'; }
+        for 0..len(blocks) : k {
+            item << subview(md.buf, blocks[k].start, blocks[k].end - blocks[k].start);
+        }
     } else {
-        // A tight item's paragraphs are its text, without <p>.
+        // A tight item's paragraphs are its text, without <p>. A paragraph's run
+        // in the buffer is "<p>" + its inline + "</p>\n" (_paragraph), so the
+        // text is that run minus the 3-byte opener and the 5-byte closer.
         for 0..len(blocks) : k {
             if (blocks[k].is_para) {
-                html << blocks[k].inline_html;
-                if (k + 1 < len(blocks)) { html << '\n'; }
+                item << subview(md.buf, blocks[k].start + 3, blocks[k].end - blocks[k].start - 8);
+                if (k + 1 < len(blocks)) { item << '\n'; }
             } else {
-                if (k == 0) { html << '\n'; }
-                html << blocks[k].html;
+                if (k == 0) { item << '\n'; }
+                item << subview(md.buf, blocks[k].start, blocks[k].end - blocks[k].start);
             }
         }
     }
-    html << "</li>\n";
-    return html;
+    item << "</li>\n";
+    return item;
 }
 
 function _paragraph(_Md* md, _Block[]* out, const string_view[] lines, size_t i) -> size_t {
@@ -532,7 +573,9 @@ function _paragraph(_Md* md, _Block[]* out, const string_view[] lines, size_t i)
         if (j > i && _indent(l) < 4) {
             const int level = _setext_level(trim(l));
             if (level > 0) {
-                _push(out, _heading(md, level, trim(text)));
+                const size_t start = len(md.buf);
+                md.buf << _heading(md, level, trim(text));
+                _push(md, out, start, false);
                 return j + 1;
             }
         }
@@ -541,12 +584,11 @@ function _paragraph(_Md* md, _Block[]* out, const string_view[] lines, size_t i)
         append(&text, _rest(l, _indent(l)));
         ++j;
     }
-    const string inner = _inline(md, trim(text));
-    _Block b;
-    b.is_para = true;
-    b.inline_html = inner;
-    b.html << "<p>" << inner << "</p>\n";
-    push(out, b);
+    const size_t start = len(md.buf);
+    md.buf << "<p>";
+    _inline(md, trim(text), &md.buf);
+    md.buf << "</p>\n";
+    _push(md, out, start, true);
     return j;
 }
 
@@ -629,7 +671,7 @@ function _table_row(_Md* md, string* html, string_view row, const int[] aligns, 
     html << "<tr>\n";
     for 0..len(aligns) : k {
         html << "<" << tag << _align_class(aligns[k]) << ">";
-        if (k < len(cells)) { html << _inline(md, _unescape_pipes(cells[k])); }
+        if (k < len(cells)) { _inline(md, _unescape_pipes(cells[k]), html); }
         html << "</" << tag << ">\n";
     }
     html << "</tr>\n";
@@ -654,22 +696,23 @@ function _unescape_pipes(string_view s) -> string {
 function _table(_Md* md, _Block[]* out, const string_view[] lines, size_t i) -> size_t {
     int[] aligns;
     _delimiter_row(lines[i + 1], &aligns);
-    string html = "<table>\n<thead>\n";
-    _table_row(md, &html, lines[i], aligns, "th");
-    html << "</thead>\n";
+    const size_t start = len(md.buf);
+    md.buf << "<table>\n<thead>\n";
+    _table_row(md, &md.buf, lines[i], aligns, "th");
+    md.buf << "</thead>\n";
     size_t j = i + 2;
     bool body = false;
     while (j < len(lines) && !_is_blank(lines[j]) && !_interrupts(lines[j])) {
         if (!body) {
-            html << "<tbody>\n";
+            md.buf << "<tbody>\n";
             body = true;
         }
-        _table_row(md, &html, lines[j], aligns, "td");
+        _table_row(md, &md.buf, lines[j], aligns, "td");
         ++j;
     }
-    if (body) { html << "</tbody>\n"; }
-    html << "</table>\n";
-    _push(out, html);
+    if (body) { md.buf << "</tbody>\n"; }
+    md.buf << "</table>\n";
+    _push(md, out, start, false);
     return j;
 }
 
@@ -694,13 +737,17 @@ struct _Node {
 function _flush(_Node[]* nodes, string* text) -> void {
     if (len(*text) == 0) { return; }
     _Node n;
-    n.html = *text;
+    n.html = move(*text);
     push(nodes, n);
     clear(text);
 }
 
-function _inline(_Md* md, string_view s) -> string {
+function _inline(_Md* md, string_view s, string* out) -> void {
     _Node[] nodes;
+    // Typical delimiter density, capped: a nested link comes back here for its text, so a reserve
+    // that followed the length would be held once a level, quadratic in the depth.
+    const size_t typical = len(s) / 8 + 4;
+    reserve(nodes, typical < 16 ? typical : 16);
     string text;
     size_t i = 0;
     while (i < len(s)) {
@@ -766,9 +813,8 @@ function _inline(_Md* md, string_view s) -> string {
     }
     _flush(&nodes, &text);
     _match_emphasis(&nodes);
-    string out;
     for 0..len(nodes) : k {
-        const _Node n = nodes[k];
+        const _Node* n = &nodes[k];
         if (!n.is_delim) {
             out << n.html;
             continue;
@@ -777,7 +823,6 @@ function _inline(_Md* md, string_view s) -> string {
         for 0..n.count : _ { out << n.ch; }
         out << n.open_tags;
     }
-    return out;
 }
 
 function _skip_spaces(string_view s, size_t i) -> size_t {
@@ -878,9 +923,9 @@ function _match_emphasis(_Node[]* nodes) -> void {
         _Node* opener = &(*nodes)[o];
         const size_t use = (closer.count >= 2 && opener.count >= 2) ? 2 : 1;
         const char* tag = closer.ch == '~' ? "del" : (use == 2 ? "strong" : "em");
-        string open = "<";
-        open << tag << ">" << opener.open_tags;
-        opener.open_tags = open;
+        string open;
+        open << "<" << tag << ">" << opener.open_tags;
+        opener.open_tags = move(open);
         closer.close_tags << "</" << tag << ">";
         opener.count -= use;
         closer.count -= use;
@@ -945,7 +990,8 @@ function _link(_Md* md, string* text, string_view s, size_t i, bool image) -> si
         k = _skip_ws(s, e + 1);
     }
     if (k >= len(s) || s[k] != ')') { return 0; }
-    const string inner = _inline(md, subview(s, i + 1, close - i - 1));
+    string inner;
+    _inline(md, subview(s, i + 1, close - i - 1), &inner);
     if (image) {
         text << "<img src=\"";
         _url_attr(text, dest);

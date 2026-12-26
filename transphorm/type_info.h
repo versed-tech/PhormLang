@@ -69,7 +69,12 @@ public:
         // `Box<$0, VALUE_PARAM(0)>` against `Box<int, VALUE_CONST(4)>` walks the
         // same `genericTypeArgs` loop every other generic uses. The value-param
         // index lives in `valueParamIndex`, shared with value-param buffers.
-        VALUE_PARAM
+        VALUE_PARAM,
+        // Deferred: a specialized generic alias applied to arguments that still hold type
+        // parameters (`remove_const<$0>`), whose answer depends on which specialization the
+        // arguments will match. `genericBase` names the alias, `module` its module and
+        // `genericTypeArgs` the arguments; substitution expands it once they are concrete.
+        ALIAS_APPLY
     };
 
     static const uint64_t NONE = 0;
@@ -452,11 +457,13 @@ public:
     }
 
     /// This buffer as `p`, the buffer of the same count whose elements are this one's made
-    /// const (`T<N>` to `const T<N>`): adding const, the same bytes read-only.
+    /// const (`T<N>` to `const T<N>`), at whatever depth they lie
+    /// (`T<N><M>` to `const T<N><M>`): adding const, the same bytes read-only.
     [[nodiscard]] bool addsOnlyElementConst(ConstPointer p) const noexcept {
         if (!isBuffer() || !p || !p->isBuffer() || !base || !p->base) return false;
-        return !base->isConst() && p->base->isConst() && p->base->base == base &&
-               elementCount() == p->elementCount();
+        if (elementCount() != p->elementCount()) return false;
+        if (base->isBuffer()) return base->addsOnlyElementConst(p->base);
+        return !base->isConst() && p->base->isConst() && p->base->base == base;
     }
 
     /// Returns the element type for containers and pointers.

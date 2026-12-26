@@ -40,10 +40,18 @@ export function mix64(u64 a, u64 b) -> u64 {
     return r;
 }
 
+// --- What makes a type a key ---
+//
+// A hash may return any 64-bit integer: meeting one of the declarations is enough.
+#trait<T> "HASHABLE" requires operator ==(T, T) -> bool, hash(T) -> size_t;
+#trait<T> "HASHABLE" requires operator ==(T, T) -> bool, hash(T) -> u64;
+#trait<T> "HASHABLE" requires operator ==(T, T) -> bool, hash(T) -> i64;
+#trait<T> "EQUATABLE" requires operator ==(T, T) -> bool;
+
 // One overload per integer type, all forwarding to the same mix.
 //
 // These are not redundant with a single `hash(u64)` plus implicit widening.
-// HASHABLE is DERIVED from the registration of a `hash` whose parameter is that
+// HASHABLE comes from the registration of a `hash` whose parameter is that
 // exact type; widening happens at the CALL site and registers nothing, so with
 // only `hash(u64)` declared, `int` and `size_t` and `char` never earn the trait
 // and `umap<int,V>` fails its own `#assert(hasTrait<K>("HASHABLE"))`.

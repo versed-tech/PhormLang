@@ -43,7 +43,7 @@ function random_model(Rng* g) -> mat4 {
 }
 
 function main() -> int {
-    expect_checks(39);
+    expect_checks(42);
     int fails = 0;
     Rng g = 20261212;
     const double eps = 1e-12;
@@ -105,6 +105,33 @@ function main() -> int {
     quat qZeroAxis = quat_from_axis_angle(vec3(0, 0, 0), 0.7);
     fails += ok("axis-angle: zero axis gives the identity",
                 qdist(qZeroAxis, quat_identity<double>()) < eps);
+    // The axis is normalized inside: its length must not reach the result, at any magnitude.
+    // Unit length to 4 ulp (normalize and quat_normalize multiply by one reciprocal).
+    bool axisFree = true;
+    bool unitVec = true;
+    bool unitQuat = true;
+    double<5> mags;
+    mags[0] = 1e-150;
+    mags[1] = 3e-7;
+    mags[2] = 1.0;
+    mags[3] = 123456.789;
+    mags[4] = 1e150;
+    for 0..200 : trial {
+        const vec3 dir = rv(&g) + vec3(0.01, 0.02, 0.03);
+        const double angle = (next_double(&g) - 0.5) * 6.0;
+        const quat want = quat_from_axis_angle(normalize(dir), angle);
+        const quat raw = uq(&g);
+        for 0..5 : mi {
+            const double m = mags[mi];
+            if (qdist(quat_from_axis_angle(dir * m, angle), want) > 4e-16) { axisFree = false; }
+            if (fabs(norm(normalize(dir * m)) - 1.0) > 4.5e-16) { unitVec = false; }
+            const quat qn = quat_normalize(quat(raw.w * m, raw.x * m, raw.y * m, raw.z * m));
+            if (fabs(sqrt(quat_norm_sq(qn)) - 1.0) > 4.5e-16 || qdist(qn, raw) > 4e-16) { unitQuat = false; }
+        }
+    }
+    fails += ok("axis-angle: the axis' length does not reach the quaternion", axisFree);
+    fails += ok("normalize: unit length at every magnitude", unitVec);
+    fails += ok("quat_normalize: unit length and the same quaternion at every magnitude", unitQuat);
 
     // ---------------- mat4: algebra ----------------
     mat4 I = mat4_identity<double>();

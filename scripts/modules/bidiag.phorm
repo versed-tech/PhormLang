@@ -255,7 +255,8 @@ function<T> qd_flip(T* z, i64 i0, i64 n0, bool both) -> void {
 
 // x sorted largest first (DLASRT 'D').
 function<T> sort_decreasing(i64 n, T* x) -> void {
-    sort(span(x, size_t(n)), lambda(T a, T b) -> bool { return a > b; });
+    span<T> xs = span(x, size_t(n));
+    sort(xs, lambda(T a, T b) -> bool { return a > b; });
 }
 
 // One dqd step of DLASQ6 into q = Z(iq), e' = Z(ie2), from d, e = Z(ie) and the next q Z(inq):

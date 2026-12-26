@@ -7,7 +7,6 @@
 #include <transphorm/borrow_infer.h>               // borrowCheckEnabled: no facts to export when off
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_timing.h>             // Probe: where one image build's time and heap go
-#include <transphorm/const_fold.h>                 // constBufferConversionInit: a global with no init AST
 #include <transphorm/file_holders.h>               // describeFileHolders: who refused a publish
 #include <transphorm/ir_core.h>                    // actorChargeTrace, Function::ActorFact: the inert export
 #include <transphorm/ir_serialization.h>
@@ -42,6 +41,7 @@ uint16_t exportCallableFlags(const Function* fn) {
     uint16_t bits = purityFlagBits(static_cast<uint8_t>(fn->callable->purity),
                                    fn->callable->alwaysTerminates);
     if (fn->callable->noReturn) bits |= FN_NO_RETURN;
+    if (fn->callable->noDiscard) bits |= FN_NO_DISCARD;
     if (fn->callable->synthesized) bits |= FN_SYNTHESIZED;
     if (fn->callable->movesOwningArgs) bits |= FN_MOVES_OWNING_ARGS;
     if (fn->callable->inertForActors) bits |= FN_INERT_FOR_ACTORS;
@@ -678,18 +678,17 @@ void ModuleWriter::addBorrowPartStrings(const BorrowFacts& borrow) {
 void ModuleWriter::addGenericTypeAlias(const GenericTypeAlias& alias) {
     StoredGenericTypeAlias sa;
     sa.nameId = getStringId(alias.name);
-    sa.targetNameId = getStringId(alias.targetName);
-    sa.targetModuleId = alias.targetModule != ISymbol() ? getStringId(alias.targetModule) : 0;
     // No target is TYPE_NULLPTR (what addType(nullptr) answers), not 0, which is TYPE_VOID.
-    sa.targetTypeId = addType(alias.concreteTarget);
+    sa.targetTypeId = addType(alias.target);
     for (auto tp : alias.typeParams) {
         sa.typeParamIds.push_back(getStringId(tp));
     }
-    for (auto& arg : alias.targetArgs) {
-        StoredGenericTypeAlias::ArgEntry entry;
-        entry.concreteTypeId = arg.concrete ? addType(arg.concrete) : 0;
-        entry.paramNameId = arg.paramName != ISymbol() ? getStringId(arg.paramName) : 0;
-        sa.targetArgs.push_back(entry);
+    for (const GenericTypeAliasSpecialization& spec : alias.specializations) {
+        StoredGenericTypeAlias::Specialization ss;
+        ss.paramCount = static_cast<uint16_t>(spec.paramCount);
+        for (TypeInfo::ConstPointer p : spec.pattern) ss.patternTypeIds.push_back(addType(p));
+        ss.targetTypeId = addType(spec.target);
+        sa.specializations.push_back(std::move(ss));
     }
     storedGenericTypeAliases_.push_back(std::move(sa));
 }
@@ -774,6 +773,41 @@ void ModuleWriter::addLiteralSigil(ISymbol prefix, char open, char close, ISymbo
     sls.sourceModuleId = sourceModule.empty() ? 0 : getStringId(sourceModule);
     sls.declSequenceIndex = declSequenceIndex;
     storedLiteralSigils_.push_back(sls);
+}
+
+void ModuleWriter::addRegistryHook(const RegistryHook& hook) {
+    StoredRegistryHook stored;
+    stored.entry.handlerNameStringId = getStringId(hook.handlerName);
+    stored.entry.sourceModuleStringId = hook.sourceModule.empty() ? 0 : getStringId(hook.sourceModule);
+    stored.entry.declSequenceIndex = hook.declSequenceIndex;
+    stored.pattern = storeSignaturePattern(hook.pattern);
+    storedRegistryHooks_.push_back(std::move(stored));
+}
+
+void ModuleWriter::addTraitRequirements(const TraitRequirements& declared) {
+    StoredTraitRequirements stored;
+    stored.entry.traitNameStringId = getStringId(declared.trait);
+    stored.entry.sourceModuleStringId = declared.sourceModule.empty() ? 0 : getStringId(declared.sourceModule);
+    stored.entry.declSequenceIndex = declared.declSequenceIndex;
+    stored.entry.functionCount = static_cast<uint32_t>(declared.functions.size());
+    for (const SignaturePattern& f : declared.functions) stored.functions.push_back(storeSignaturePattern(f));
+    storedTraitRequirements_.push_back(std::move(stored));
+}
+
+ModuleWriter::StoredSignaturePattern ModuleWriter::storeSignaturePattern(const SignaturePattern& pattern) {
+    StoredSignaturePattern stored;
+    stored.entry.nameStringId = getStringId(pattern.name);
+    stored.entry.isOperator = pattern.isOperator ? 1 : 0;
+    stored.entry.fixity = static_cast<uint8_t>(pattern.fixity);
+    stored.entry.typeParamCount = static_cast<uint16_t>(pattern.typeParams.size());
+    stored.entry.signatureCount = static_cast<uint32_t>(pattern.signature.size());
+    for (TypeInfo::ConstPointer t : pattern.signature) stored.signatureTypeIds.push_back(getTypeId(t));
+    return stored;
+}
+
+void ModuleWriter::appendSignaturePattern(std::vector<uint8_t>& buffer, const StoredSignaturePattern& stored) {
+    append(buffer, stored.entry);
+    for (uint32_t typeId : stored.signatureTypeIds) append(buffer, typeId);
 }
 
 void ModuleWriter::addTypeSuffix(ISymbol binder, ISymbol suffixToken,
@@ -1387,6 +1421,11 @@ bool ModuleWriter::buildTypeEntry(const TypeInfo* type, const std::vector<uint8_
                 entry.nameStringId = getStringId(type->scopedAliasName);
                 entry.fieldCount = 0;
                 break;
+            case TypeInfo::Kind::ALIAS_APPLY:
+                // Alias, module and arguments already travel in the fields every entry has.
+                entry.kind = TEK_ALIAS_APPLY;
+                entry.fieldCount = 0;
+                break;
             case TypeInfo::Kind::PRIMITIVE:
                 error_ = "Unexpected PRIMITIVE type in custom types: " + std::string(type->name.c_str());
                 return false;
@@ -1505,6 +1544,8 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
     header.genericAliasCount = static_cast<uint32_t>(storedGenericTypeAliases_.size());
     header.literalSigilCount = static_cast<uint32_t>(storedLiteralSigils_.size());
     header.typeSuffixCount = static_cast<uint32_t>(storedTypeSuffixes_.size());
+    header.registryHookCount = static_cast<uint32_t>(storedRegistryHooks_.size());
+    header.traitRequirementsCount = static_cast<uint32_t>(storedTraitRequirements_.size());
     append(buffer, header);
 
     // Partition sanity: an INTERFACE entry must reference only interface ids
@@ -1653,6 +1694,18 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
         append(buffer, entry);
     }
 
+    // Write #on_register hooks, each entry followed by its signature
+    for (const auto& hook : storedRegistryHooks_) {
+        append(buffer, hook.entry);
+        appendSignaturePattern(buffer, hook.pattern);
+    }
+
+    // Write `#trait ... requires` declarations, each entry followed by its signatures
+    for (const auto& declared : storedTraitRequirements_) {
+        append(buffer, declared.entry);
+        for (const auto& f : declared.functions) appendSignaturePattern(buffer, f);
+    }
+
     // Write trait registrations (#trait directives)
     for (uint32_t nameId : storedTraitNameIds_) {
         TraitEntry entry;
@@ -1676,17 +1729,18 @@ void ModuleWriter::writeInterface(std::vector<uint8_t>& buffer) {
     // Write generic type aliases
     for (const auto& ga : storedGenericTypeAliases_) {
         append<uint32_t>(buffer, ga.nameId);
-        append<uint32_t>(buffer, ga.targetNameId);
-        append<uint32_t>(buffer, ga.targetModuleId);
         append<uint32_t>(buffer, ga.targetTypeId);
         append<uint16_t>(buffer, static_cast<uint16_t>(ga.typeParamIds.size()));
-        append<uint16_t>(buffer, static_cast<uint16_t>(ga.targetArgs.size()));
+        append<uint16_t>(buffer, static_cast<uint16_t>(ga.specializations.size()));
         for (auto tpId : ga.typeParamIds) {
             append<uint32_t>(buffer, tpId);
         }
-        for (const auto& arg : ga.targetArgs) {
-            append<uint32_t>(buffer, arg.concreteTypeId);
-            append<uint32_t>(buffer, arg.paramNameId);
+        // Each specialization: its parameter count, its target, then one pattern type per
+        // parameter of the alias.
+        for (const auto& spec : ga.specializations) {
+            append<uint16_t>(buffer, spec.paramCount);
+            append<uint32_t>(buffer, spec.targetTypeId);
+            for (uint32_t p : spec.patternTypeIds) append<uint32_t>(buffer, p);
         }
     }
 }
@@ -1722,11 +1776,7 @@ void ModuleWriter::writeInternalMeta(std::vector<uint8_t>& buffer) {
                     break;
                 }
             }
-            // Not for a global converted from a constant buffer literal (const_fold says why).
-            if (gv && gv->initNode &&
-                !constBufferConversionInit(ir_->types, gv->type, gv->initNode.get())) {
-                gv->initNode->serialize(astBlob, astCtx_);
-            }
+            if (gv && gv->initNode && !gv->initFromData) gv->initNode->serialize(astBlob, astCtx_);
         }
 
         GlobalEntry entry = {};

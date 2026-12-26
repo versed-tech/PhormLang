@@ -41,7 +41,7 @@ function main(int argc, char** argv) -> int {
     // span cannot allocate anyway.
     int[] backing;
     for 0..VIEW_LEN : i { push(backing, int(i)); }
-    span<int> sp = span(backing);
+    span<int> sp = backing;
 
     size_t sum = 0;
     auto t1 = timer_start();

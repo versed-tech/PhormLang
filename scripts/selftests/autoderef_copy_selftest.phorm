@@ -3,6 +3,9 @@
 // cursor, a named pointer) must reach the first. A `T*` is not a temporary: reaching `T&&`
 // through T's copy constructor would hand the move the caller's own object, and the move leaves
 // it zeroed. `move(x)` still moves.
+//
+// And wherever the pointer is kept, a variable, a struct's field or a container's element, a
+// function's by-value parameter gets the object it points to, not the place the pointer is in.
 import array;
 import string;
 import testkit;
@@ -14,8 +17,37 @@ function two() -> string[] {
     return a;
 }
 
+struct Holder {
+    i64 before;
+    const string[]* list;
+    string* text;
+};
+
+#noinline function second_of(const string[] a) -> string { return a[1]; }
+#noinline function text_of(const string s) -> string { return s; }
+#inline function second_inline(const string[] a) -> string { return a[1]; }
+
 function main() -> int {
     int fails = 0;
+    {
+        const string[] src = two();
+        string s = "delta";
+        Holder h;
+        h.list =@ &src;
+        h.text =@ &s;
+        Holder* p = &h;
+        fails += eq_s("an array through a pointer in a field", second_of(h.list), "beta");
+        fails += eq_s("in a field through a pointer", second_of(p.list), "beta");
+        fails += eq_s("the same inlined", second_inline(p.list), "beta");
+        fails += eq_s("a string through a pointer in a field", text_of(p.text), "delta");
+        string*[] kept;
+        push(kept, &s);
+        fails += eq_s("a string through a pointer in an array", text_of(kept[0]), "delta");
+        string*<2> buffer;
+        buffer[1] =@ &s;
+        fails += eq_s("a string through a pointer in a buffer", text_of(buffer[1]), "delta");
+        fails += eq_s("the pointed-to string is left as it was", s, "delta");
+    }
     {
         string[] src = two();
         string[] dst;

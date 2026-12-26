@@ -110,6 +110,31 @@ static bool classifyVector(const Instruction& in, SraSiteKind& kind, SraCls& cls
     }
 }
 
+// Whether `in`, an exact access of kind `k`, moves a whole `w`-byte value's bits: a plain load
+// or store of exactly that width. A GPR access of a float or double scalar must be one: its bits
+// cross the register files by movd / movq (rewriteSraSites); an extending load, a narrower
+// access or a store of an immediate is no such move.
+static bool sraAccessMovesBits(SraSiteKind k, const Instruction& in, uint32_t w) {
+    return ((k == SraSiteKind::Load && in.op == Op::MOV_RM) || (k == SraSiteKind::Store && in.op == Op::MOV_MR)) &&
+           in.operandBytes() == w;
+}
+
+// THE ONE RULE for the class of a `size`-byte partition accessed in two classes, asked by the
+// candidate decision and by the copy split's partitions alike: the same class joins to itself;
+// a GPR class whose accesses all move the bits (`aBits` / `bBits`, sraAccessMovesBits) joins a
+// float or a double of that width to the FP class. A float and a double, a vector and a scalar,
+// or a GPR access that is no plain move of the width do not join.
+static bool joinSraCls(SraCls a, bool aBits, SraCls b, bool bBits, uint32_t size, SraCls& out) {
+    if (a == b) { out = a; return true; }
+    if (a != SraCls::GPR && b != SraCls::GPR) return false;
+    const SraCls fp = a == SraCls::GPR ? b : a;
+    const bool gprBits = a == SraCls::GPR ? aBits : bBits;
+    if (fp != SraCls::DBL && fp != SraCls::FLT) return false;
+    if (size != (fp == SraCls::FLT ? 4u : 8u) || !gprBits) return false;
+    out = fp;
+    return true;
+}
+
 static const char* clsName(SraCls c) {
     switch (c) {
         case SraCls::GPR: return "GPR";
@@ -211,6 +236,22 @@ static std::vector<const SraSite*> firstUndefinedLoads(
             const bool defBefore = d != firstDef.end() && d->second < s.index;
             if (!defBefore && !bit(in[s.block->id], c)) { first[c] = &s; break; }
         }
+        // The path that leaves it undefined: back from the load through a predecessor whose
+        // exit lacks the def, to the entry (or a block already on the path, a loop).
+        if (kSraTrace && first[c]) {
+            std::string path = blockId(first[c]->block);
+            std::unordered_set<const CFGBlock*> onPath{first[c]->block};
+            for (const CFGBlock* B = first[c]->block; B != cfg.entry;) {
+                const CFGBlock* next = nullptr;
+                for (CFGBlock* P : B->predecessors)
+                    if (P->reachable && !bit(out[P->id], c)) { next = P; break; }
+                if (!next) break;
+                path += " <- " + blockId(next);
+                if (!onPath.insert(next).second) break;
+                B = next;
+            }
+            SRA_TRACE("  undefined along %s\n", path.c_str());
+        }
     }
     return first;
 }
@@ -285,6 +326,7 @@ static const char* slotDecline(const CFG& cfg, const MemoryLocation& L, const Me
 
 // A MEM_COPY's two ends at its width: it writes `dst` and reads `src`. A wildcard in
 // MemorySSA only because one MemoryAccess carries one location; resolved with its own resolver.
+// A MEM_COPY_N's ends are imprecise on their roots: never a whole-range copy of a local.
 struct CopyEnds {
     MemoryLocation dst, src;
     bool mayTouch(const MemoryLocation& L, const EscapeInfo& esc) const {
@@ -293,8 +335,9 @@ struct CopyEnds {
 };
 static CopyEnds copyEnds(const MemoryAccess& a, const ReachingDefsResult& rd, const Function* fn) {
     const Instruction& in = a.block->irBlock->instructions[a.instrIndex];
-    return {rangeLoc(in.rs1, a.block, a.instrIndex, rd, in.imm, fn),
-            rangeLoc(in.rs2, a.block, a.instrIndex, rd, in.imm, fn)};
+    const int64_t extent = aggregateExtent(in);
+    return {rangeLoc(in.rs1, a.block, a.instrIndex, rd, extent, fn),
+            rangeLoc(in.rs2, a.block, a.instrIndex, rd, extent, fn)};
 }
 
 // Every MEM_COPY's two ends in one round, resolved once: the per-range scans (exactPartitions,
@@ -305,7 +348,7 @@ struct SraCopyEnds {
     std::unordered_map<const MemoryAccess*, CopyEnds> ends;
     SraCopyEnds(const std::vector<const MemoryAccess*>& accs, const ReachingDefsResult& rd, const Function* fn) {
         for (const MemoryAccess* a : accs)
-            if (a->loc.wildcard && a->block->irBlock->instructions[a->instrIndex].op == OpRegistry::MEM_COPY)
+            if (a->loc.wildcard && isAggregateCopy(a->block->irBlock->instructions[a->instrIndex].op))
                 ends.emplace(a, copyEnds(*a, rd, fn));
     }
     const CopyEnds& of(const MemoryAccess* a) const { return ends.at(a); }
@@ -337,12 +380,36 @@ struct SraPart {
     int64_t off;
     uint32_t size;   // one register's access (classifyExact), so it mints as a vreg width
     SraCls cls;
-    bool operator==(const SraPart& o) const { return off == o.off && size == o.size && cls == o.cls; }
+    bool movesBits;  // a GPR part: every access is a plain move of its width (sraAccessMovesBits)
+    bool operator==(const SraPart& o) const {
+        return off == o.off && size == o.size && cls == o.cls && movesBits == o.movesBits;
+    }
 };
 
+// "+0 DBL8, +8 GPR8 ...": the parts a split moves, for its trace line.
+static std::string describeSraParts(const std::vector<SraPart>& parts) {
+    std::string s;
+    for (const SraPart& p : parts) {
+        if (!s.empty()) s += ", ";
+        s += "+" + std::to_string(p.off) + " " + clsName(p.cls) + std::to_string(p.size);
+    }
+    return s;
+}
+
+// `p` joined into `into`, a part at the same offset: one width, classes that join (joinSraCls).
+static bool joinSraPart(SraPart& into, const SraPart& p) {
+    if (into.size != p.size) return false;
+    SraCls joined;
+    if (!joinSraCls(into.cls, into.movesBits, p.cls, p.movesBits, p.size, joined)) return false;
+    into.movesBits = into.movesBits && p.movesBits;
+    into.cls = joined;
+    return true;
+}
+
 // The exact partitions of the local range R, in offset order -- when every access but `except`
-// that may touch R is an exact load or store of one class lying inside it (one shape per
-// offset, none overlapping another), a MEM_ZERO, or a call that cannot reach it -- else false.
+// that may touch R is an exact load or store lying inside it (one width per offset, its classes
+// joining by joinSraCls, none overlapping another), a MEM_ZERO, or a call that cannot reach it
+// -- else false.
 // `gapped`: bytes of R no access names lie between or after them (a struct's padding: a bool
 // field's seven), so the partitions cover R only with gaps. The slot-level declines of the
 // candidate loop (escaped, sret, suspend-observed, a destructor's object) apply too: a range
@@ -376,7 +443,7 @@ static bool exactPartitions(const CFG& cfg, const MemoryLocation& R, const Memor
                 if (mssa.callCanReach(R, a)) return refuse(a, "a call may reach it");
                 continue;
             }
-            if (in.op == OpRegistry::MEM_COPY) {
+            if (isAggregateCopy(in.op)) {
                 const CopyEnds& e = copies.of(a);
                 if (!e.mayTouch(R, esc)) continue;
                 // Another copy of all of R, its other end apart from R: it is split in R's
@@ -387,6 +454,13 @@ static bool exactPartitions(const CFG& cfg, const MemoryLocation& R, const Memor
                     if (alias(e.src, R, &esc) != AliasResult::NoAlias) copiedOn = true;
                     continue;
                 }
+                // Which end, resolved to what: an end that failed to resolve to its object
+                // (a selected address, a slot kind alias() cannot separate) reads as this.
+                SRA_TRACE("  %s partitions: copy ends %s <- %s (dst %s, src %s)\n",
+                          describeMemoryLocation(R).c_str(), describeMemoryLocation(e.dst).c_str(),
+                          describeMemoryLocation(e.src).c_str(),
+                          alias(e.dst, R, &esc) == AliasResult::NoAlias ? "apart" : "may touch",
+                          alias(e.src, R, &esc) == AliasResult::NoAlias ? "apart" : "may touch");
             }
             // Another copy touching R: not this round.
             return refuse(a, "another copy or wildcard access touches it");
@@ -399,9 +473,9 @@ static bool exactPartitions(const CFG& cfg, const MemoryLocation& R, const Memor
         if (!classifyExact(in, k, c)) return refuse(a, "not an exact load or store");
         const int64_t off = comparisonOffset(a->loc) - r0;
         if (off < 0 || off + a->loc.size > static_cast<int64_t>(R.size)) return refuse(a, "an access past it");
-        auto [it, fresh] = byOff.try_emplace(off, SraPart{off, a->loc.size, c});
-        if (!fresh && (it->second.size != a->loc.size || it->second.cls != c))
-            return refuse(a, "two shapes at one offset");
+        const SraPart part{off, a->loc.size, c, c != SraCls::GPR || sraAccessMovesBits(k, in, a->loc.size)};
+        auto [it, fresh] = byOff.try_emplace(off, part);
+        if (!fresh && !joinSraPart(it->second, part)) return refuse(a, "two shapes at one offset");
     }
     parts.clear();
     gapped = false;
@@ -437,7 +511,12 @@ struct SraAccessIndex {
     const SraCopyEnds copies;                         // the round's copies' ends
     std::vector<size_t> unbounded;                    // positions in accs
     std::vector<size_t> calls;                        // positions in accs (anyCallMayReach)
-    std::vector<std::pair<int64_t, size_t>> locals;   // (byte, position) of precise local accesses
+    // A precise local access's bytes, or one end of a copy between two precise local ranges.
+    struct LocalBytes {
+        int64_t lo, hi;
+        size_t pos;   // in accs
+    };
+    std::vector<LocalBytes> locals;   // by lo
     int64_t maxLocalSize = 0;
 
     SraAccessIndex(const std::vector<const MemoryAccess*>& all, const ReachingDefsResult& rd, const Function* fn)
@@ -448,15 +527,28 @@ struct SraAccessIndex {
         // and exactPartitions and decideSraCandidate refuse on any such answer that is not
         // NoAlias whichever access gave it: one stands for its key. Every one asked made a function's pointer accesses
         // x the ranges asked (12.1 million asked in open_with, 2026-11-19).
-        using PtrKey = std::tuple<int64_t, int, bool, int64_t, int64_t, int64_t>;
+        using PtrKey = std::tuple<int64_t, int, bool, int64_t, int64_t, int64_t, uint32_t>;
         std::set<PtrKey> ptrSeen;
+        auto addLocal = [&](const MemoryLocation& L, size_t i) {
+            const int64_t lo = comparisonOffset(L);
+            locals.push_back({lo, lo + static_cast<int64_t>(L.size), i});
+            maxLocalSize = std::max<int64_t>(maxLocalSize, L.size);
+        };
         for (size_t i = 0; i < accs.size(); ++i) {
             const MemoryLocation& L = accs[i]->loc;
+            // A copy between two local ranges touches those bytes and no others: every range's
+            // scan met every such copy, and a table built on the stack has one per row.
+            const auto copy = copies.ends.find(accs[i]);
+            if (copy != copies.ends.end() && isExactLocalRange(copy->second.dst) && isExactLocalRange(copy->second.src)) {
+                addLocal(copy->second.dst, i);
+                addLocal(copy->second.src, i);
+                continue;
+            }
             if (!isExactLocalRange(L)) {
                 if (!L.wildcard && L.frameSlot < 0 && L.root != NO_REG &&
                     !ptrSeen.insert(PtrKey{static_cast<int64_t>(L.root.num()), static_cast<int>(L.accessClass), L.readOnly,
                                            static_cast<int64_t>(L.allocSite), static_cast<int64_t>(L.loadedFromRoot.num()),
-                                           static_cast<int64_t>(L.loadedFromOffset)}).second)
+                                           static_cast<int64_t>(L.loadedFromOffset), L.fieldTag}).second)
                     continue;
                 CFG_PASS_COUNT(L.wildcard ? (accessIsCall(accs[i]) ? "Sra::Unbounded.Call(1ms=1)" : "Sra::Unbounded.Wildcard(1ms=1)")
                                : L.frameSlot >= 0 ? "Sra::Unbounded.SlotInexact(1ms=1)"
@@ -465,10 +557,9 @@ struct SraAccessIndex {
                 (L.wildcard && accessIsCall(accs[i]) ? calls : unbounded).push_back(i);
                 continue;
             }
-            locals.push_back({comparisonOffset(L), i});
-            maxLocalSize = std::max<int64_t>(maxLocalSize, L.size);
+            addLocal(L, i);
         }
-        std::sort(locals.begin(), locals.end());
+        std::sort(locals.begin(), locals.end(), [](const LocalBytes& a, const LocalBytes& b) { return a.lo < b.lo; });
     }
 
     // The accesses that may touch R, the calls only where one may reach it (anyCallMayReach:
@@ -479,11 +570,12 @@ struct SraAccessIndex {
         const int64_t rEnd = r0 + static_cast<int64_t>(R.size);
         std::vector<size_t> at = unbounded;
         if (anyCallMayReach(mssa, R)) at.insert(at.end(), calls.begin(), calls.end());
-        auto it = std::lower_bound(locals.begin(), locals.end(),
-                                   std::pair<int64_t, size_t>{r0 - maxLocalSize + 1, 0});
-        for (; it != locals.end() && it->first < rEnd; ++it)
-            if (it->first + static_cast<int64_t>(accs[it->second]->loc.size) > r0) at.push_back(it->second);
+        auto it = std::lower_bound(locals.begin(), locals.end(), r0 - maxLocalSize + 1,
+                                   [](const LocalBytes& a, int64_t lo) { return a.lo < lo; });
+        for (; it != locals.end() && it->lo < rEnd; ++it)
+            if (it->hi > r0) at.push_back(it->pos);
         std::sort(at.begin(), at.end());
+        at.erase(std::unique(at.begin(), at.end()), at.end());   // a copy whose two ends both meet R
         std::vector<const MemoryAccess*> out;
         out.reserve(at.size());
         for (size_t i : at) out.push_back(accs[i]);
@@ -526,24 +618,25 @@ static void narrowLoadExtends(Instruction& ld) {
     if (ld.op == Op::MOV_RM && (ld.size == 1 || ld.size == 2)) ld.op = Op::MOVX_RM;
 }
 
-// Two ends' parts as one list in offset order: a part both name must be one shape, and no two
-// may overlap (else false).
-static bool mergeSraParts(const std::vector<SraPart>& a, const std::vector<SraPart>& b,
-                          std::vector<SraPart>& out) {
+// Two ends' parts as one list in offset order: a part both name is one width with classes that
+// join (joinSraPart: a double one end stores and the other loads as a qword moves as a double),
+// and no two may overlap. Null, or why not.
+static const char* mergeSraParts(const std::vector<SraPart>& a, const std::vector<SraPart>& b,
+                                 std::vector<SraPart>& out) {
     std::map<int64_t, SraPart> byOff;
     for (const SraPart& p : a) byOff.emplace(p.off, p);
     for (const SraPart& p : b) {
         auto [it, fresh] = byOff.emplace(p.off, p);
-        if (!fresh && !(it->second == p)) return false;
+        if (!fresh && !joinSraPart(it->second, p)) return "a part both ends name differs in width or class";
     }
     out.clear();
     int64_t at = 0;
     for (const auto& [off, p] : byOff) {
-        if (off < at) return false;
+        if (off < at) return "the two ends' parts overlap";
         out.push_back(p);
         at = off + p.size;
     }
-    return true;
+    return nullptr;
 }
 
 // The bytes of [0, size) no part covers, as GPR parts: at each, the widest of 8 / 4 / 2 / 1
@@ -555,7 +648,7 @@ static void fillSraGaps(std::vector<SraPart>& parts, uint32_t size) {
         while (at < end) {
             uint32_t w = 8;
             while (w > 1 && (at % w != 0 || at + w > end)) w /= 2;
-            out.push_back(SraPart{at, w, SraCls::GPR});
+            out.push_back(SraPart{at, w, SraCls::GPR, w >= 4});
             at += w;
         }
     };
@@ -610,14 +703,13 @@ static size_t splitLocalCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
         // byte the copy did: exact whatever later reads them. The next round those moves are
         // accesses like any other, and the range tiles.
         std::vector<SraPart> parts;
-        const bool merged = (dstParts || srcParts) &&
-                            mergeSraParts(dstParts ? dp : sp, srcParts ? sp : dp, parts);
-        if (!merged) {
+        const char* unmerged = !dstParts && !srcParts
+                                   ? "neither end partitions into exact accesses"
+                                   : mergeSraParts(dstParts ? dp : sp, srcParts ? sp : dp, parts);
+        if (unmerged) {
             SRA_TRACE("no split %s <- %s: %s, %s[%d]: %s\n",
                       describeMemoryLocation(ends.dst).c_str(), describeMemoryLocation(ends.src).c_str(),
-                      dstParts && srcParts ? "the two ends' parts overlap differently"
-                                           : "neither end partitions into exact accesses",
-                      blockId(a->block).c_str(), a->instrIndex, renderInstr(in).c_str());
+                      unmerged, blockId(a->block).c_str(), a->instrIndex, renderInstr(in).c_str());
             continue;
         }
         uint32_t namedBytes = 0;
@@ -638,9 +730,9 @@ static size_t splitLocalCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
         }
         const size_t named = parts.size();
         if (!deadGaps) fillSraGaps(parts, static_cast<uint32_t>(in.imm));
-        SRA_TRACE("split %s <- %s: %zu partition(s), %zu of them gap moves, %u unread byte(s) dropped (%s), %s[%d]: %s\n",
+        SRA_TRACE("split %s <- %s: %zu partition(s) [%s], %zu of them gap moves, %u unread byte(s) dropped (%s), %s[%d]: %s\n",
                   describeMemoryLocation(ends.dst).c_str(), describeMemoryLocation(ends.src).c_str(),
-                  parts.size(), parts.size() - named, deadGaps ? unnamed : 0u,
+                  parts.size(), describeSraParts(parts).c_str(), parts.size() - named, deadGaps ? unnamed : 0u,
                   dstParts && srcParts ? "both ends" : srcParts ? "the source" : "the destination",
                   blockId(a->block).c_str(), a->instrIndex, renderInstr(in).c_str());
         splits.push_back({a->block, a->instrIndex, in.rs1, in.rs2, std::move(parts)});
@@ -924,26 +1016,10 @@ void traceSraRound(const std::vector<const MemoryAccess*>& accs, size_t numCands
     }
     SRA_TRACE("round: %zu candidate(s) against %zu access(es): %zu wildcard, %zu slotted, "
               "%zu unslotted\n", numCands, accs.size(), wild, slotted, unslotted);
-}
-
-// Whether a partition of `size` bytes with FP accesses of class `fp` can take every GPR access
-// among `sites` and the new one (`k`, `c`, `in`): each a load or a store of the FP value's full
-// width, its bits movable to and from the FP scalar by movd / movq. A MEM_ZERO site has no class
-// of its own (its zero def takes the promotion's).
-bool sraSitesMoveBits(const std::vector<SraSite>& sites, SraSiteKind k, SraCls c, const Instruction& in, SraCls fp,
-                      uint32_t size) {
-    const uint8_t w = fp == SraCls::FLT ? 4 : 8;
-    if (size != w) return false;
-    auto moves = [&](SraSiteKind kind, const Instruction& i) {
-        return ((kind == SraSiteKind::Load && i.op == Op::MOV_RM) || (kind == SraSiteKind::Store && i.op == Op::MOV_MR)) &&
-               i.operandBytes() == w;
-    };
-    if (c == SraCls::GPR && !moves(k, in)) return false;
-    for (const SraSite& s : sites) {
-        if (s.kind == SraSiteKind::Zero || s.cls != SraCls::GPR) continue;
-        if (!moves(s.kind, s.block->irBlock->instructions[static_cast<size_t>(s.index)])) return false;
-    }
-    return true;
+    for (const MemoryAccess* a : accs)   // what no candidate can claim: its address names no slot
+        if (!a->loc.wildcard && a->loc.frameSlot < 0 && a->block && a->block->irBlock && a->instrIndex >= 0)
+            SRA_TRACE("  unslotted %s[%d]: %s\n", a->block->irBlock->label.c_str(), a->instrIndex,
+                      renderInstr(a->block->irBlock->instructions[static_cast<size_t>(a->instrIndex)]).c_str());
 }
 
 // The lane of vector partition P that `in`, an exact float or double load at L, reads: an
@@ -979,6 +1055,7 @@ void decideSraCandidate(CFG& cfg, const MemoryLocation& P, const std::vector<con
     std::vector<SraSite> sites;
     SraCls cls = SraCls::GPR;
     bool clsSet = false;
+    bool gprBits = true;   // every GPR site so far is a plain move of P's width (sraAccessMovesBits)
     const char* why = nullptr;
     const MemoryAccess* blocker = nullptr;
     for (const MemoryAccess* a : accs) {
@@ -993,7 +1070,7 @@ void decideSraCandidate(CFG& cfg, const MemoryLocation& P, const std::vector<con
             // node: resolve both operands at the copy's width with MemorySSA's own
             // resolver and excuse the copy when neither can touch P. v1 does not
             // split a copy that does -- that still declines.
-            if (in.op == OpRegistry::MEM_COPY) {
+            if (isAggregateCopy(in.op)) {
                 if (!copies.of(a).mayTouch(P, esc)) continue;
                 why = "a MEM_COPY that may touch it";
                 blocker = a;
@@ -1033,19 +1110,22 @@ void decideSraCandidate(CFG& cfg, const MemoryLocation& P, const std::vector<con
         }
         // GPR and FP accesses of one partition: the FP class, where every GPR access is a load
         // or a store of the FP value's full width -- the same bits, moved across the register
-        // files (a copy split before the fields were named moves them as GPR gaps). A float and a
-        // double, a store of an immediate or an extending load still decline.
+        // files (a copy split before the fields were named moves them as GPR gaps; a by-value
+        // argument staged as qwords reads a double struct's fields so). A float and a double, a
+        // store of an immediate or an extending load still decline (joinSraCls).
+        const bool bits = c != SraCls::GPR || sraAccessMovesBits(k, in, P.size);
         if (clsSet && c != cls) {
-            const SraCls fp = c != SraCls::GPR ? c : cls;
-            if ((c != SraCls::GPR && cls != SraCls::GPR) || !sraSitesMoveBits(sites, k, c, in, fp, P.size)) {
+            SraCls joined;
+            if (!joinSraCls(cls, gprBits, c, bits, P.size, joined)) {
                 why = "mixed GPR / FP accesses";
                 blocker = a;
                 break;
             }
-            cls = fp;
+            cls = joined;
         }
         if (!clsSet) cls = c;
         clsSet = true;
+        gprBits = gprBits && bits;
         sites.push_back({a->block, a->instrIndex, k, c});
     }
     if (why) {

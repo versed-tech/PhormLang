@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; segment_tables() assembles the SegmentTables that unicode_segment holds.
+// constant buffers; segment_tables() returns the SegmentTables viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const char*<36> SEG_GCB_VALUES_NAMES = [
@@ -7837,27 +7837,31 @@ const u8<6656> SEG_EXT_PICT_STAGE2 = [
 
 export function segment_tables() -> SegmentTables {
     SegmentTables t;
-    t.gcb.values = names_from(&SEG_GCB_VALUES_NAMES[0], &SEG_GCB_VALUES_START[0], 18);
-    t.gcb.lookup.stage1 = SEG_GCB_LOOKUP_STAGE1;
-    t.gcb.lookup.stage2 = SEG_GCB_LOOKUP_STAGE2;
-    t.gcb.ranges.pairs = SEG_GCB_RANGES_PAIRS;
-    t.gcb.ranges.starts = SEG_GCB_RANGES_STARTS;
-    t.wb.values = names_from(&SEG_WB_VALUES_NAMES[0], &SEG_WB_VALUES_START[0], 23);
-    t.wb.lookup.stage1 = SEG_WB_LOOKUP_STAGE1;
-    t.wb.lookup.stage2 = SEG_WB_LOOKUP_STAGE2;
-    t.wb.ranges.pairs = SEG_WB_RANGES_PAIRS;
-    t.wb.ranges.starts = SEG_WB_RANGES_STARTS;
-    t.sb.values = names_from(&SEG_SB_VALUES_NAMES[0], &SEG_SB_VALUES_START[0], 15);
-    t.sb.lookup.stage1 = SEG_SB_LOOKUP_STAGE1;
-    t.sb.lookup.stage2 = SEG_SB_LOOKUP_STAGE2;
-    t.sb.ranges.pairs = SEG_SB_RANGES_PAIRS;
-    t.sb.ranges.starts = SEG_SB_RANGES_STARTS;
-    t.incb.values = names_from(&SEG_INCB_VALUES_NAMES[0], &SEG_INCB_VALUES_START[0], 4);
-    t.incb.lookup.stage1 = SEG_INCB_LOOKUP_STAGE1;
-    t.incb.lookup.stage2 = SEG_INCB_LOOKUP_STAGE2;
-    t.incb.ranges.pairs = SEG_INCB_RANGES_PAIRS;
-    t.incb.ranges.starts = SEG_INCB_RANGES_STARTS;
-    t.ext_pict.stage1 = SEG_EXT_PICT_STAGE1;
-    t.ext_pict.stage2 = SEG_EXT_PICT_STAGE2;
+    t.gcb.values.names = span<char* const>(&SEG_GCB_VALUES_NAMES[0], 36);
+    t.gcb.values.start = span<const u32>(&SEG_GCB_VALUES_START[0], 19);
+    t.gcb.lookup.stage1 = span<const u16>(&SEG_GCB_LOOKUP_STAGE1[0], 4352);
+    t.gcb.lookup.stage2 = span<const u8>(&SEG_GCB_LOOKUP_STAGE2[0], 23296);
+    t.gcb.ranges.pairs = span<const u32>(&SEG_GCB_RANGES_PAIRS[0], 3468);
+    t.gcb.ranges.starts = span<const u32>(&SEG_GCB_RANGES_STARTS[0], 19);
+    t.wb.values.names = span<char* const>(&SEG_WB_VALUES_NAMES[0], 46);
+    t.wb.values.start = span<const u32>(&SEG_WB_VALUES_START[0], 24);
+    t.wb.lookup.stage1 = span<const u16>(&SEG_WB_LOOKUP_STAGE1[0], 4352);
+    t.wb.lookup.stage2 = span<const u8>(&SEG_WB_LOOKUP_STAGE2[0], 31744);
+    t.wb.ranges.pairs = span<const u32>(&SEG_WB_RANGES_PAIRS[0], 3818);
+    t.wb.ranges.starts = span<const u32>(&SEG_WB_RANGES_STARTS[0], 24);
+    t.sb.values.names = span<char* const>(&SEG_SB_VALUES_NAMES[0], 30);
+    t.sb.values.start = span<const u32>(&SEG_SB_VALUES_START[0], 16);
+    t.sb.lookup.stage1 = span<const u16>(&SEG_SB_LOOKUP_STAGE1[0], 4352);
+    t.sb.lookup.stage2 = span<const u8>(&SEG_SB_LOOKUP_STAGE2[0], 35584);
+    t.sb.ranges.pairs = span<const u32>(&SEG_SB_RANGES_PAIRS[0], 6726);
+    t.sb.ranges.starts = span<const u32>(&SEG_SB_RANGES_STARTS[0], 16);
+    t.incb.values.names = span<char* const>(&SEG_INCB_VALUES_NAMES[0], 8);
+    t.incb.values.start = span<const u32>(&SEG_INCB_VALUES_START[0], 5);
+    t.incb.lookup.stage1 = span<const u16>(&SEG_INCB_LOOKUP_STAGE1[0], 4352);
+    t.incb.lookup.stage2 = span<const u8>(&SEG_INCB_LOOKUP_STAGE2[0], 19968);
+    t.incb.ranges.pairs = span<const u32>(&SEG_INCB_RANGES_PAIRS[0], 1812);
+    t.incb.ranges.starts = span<const u32>(&SEG_INCB_RANGES_STARTS[0], 5);
+    t.ext_pict.stage1 = span<const u16>(&SEG_EXT_PICT_STAGE1[0], 4352);
+    t.ext_pict.stage2 = span<const u8>(&SEG_EXT_PICT_STAGE2[0], 6656);
     return t;
 }

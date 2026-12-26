@@ -29,7 +29,6 @@ function apply(int value, Op op) -> int {
         case Op::Sub: return value - op.Sub;
         case Op::Mul: return value * op.Mul;
     }
-    return value;
 }
 function get_value(int x) -> int {
     switch (x) {
@@ -45,7 +44,6 @@ function describe(Value v) -> int {
         case Value::number(n): return n;
         case Value::text(s): return int(s.len());
     }
-    return -1;
 }
 // A pointer subject auto-derefs: the switch reads the value it points at -- an integer,
 // a small payload enum (packed in a register), a large one (address-carried).
@@ -62,7 +60,6 @@ function apply_at(int value, Op* op) -> int {
         case Op::Sub(n): return value - n;
         case Op::Mul(n): return value * n;
     }
-    return value;
 }
 function describe_at(Value* v) -> int {
     switch (v) {
@@ -70,7 +67,6 @@ function describe_at(Value* v) -> int {
         case Value::number(n): return n;
         case Value::text(s): return int(s.len());
     }
-    return -1;
 }
 // A const subject reads as its type: a const parameter, and a field read through a
 // const pointer. Both were refused as "must be integral or enum type, got 'const E'".
@@ -81,7 +77,6 @@ function describe_const(const Value v) -> int {
         case Value::number(n): return n;
         case Value::text(s): return int(s.len());
     }
-    return -1;
 }
 function apply_const(int value, const Op op) -> int {
     switch (op) {
@@ -89,7 +84,6 @@ function apply_const(int value, const Op op) -> int {
         case Op::Sub(n): return value - n;
         case Op::Mul(n): return value * n;
     }
-    return value;
 }
 function describe_held(const Holder* h) -> int {
     switch (h.v) {
@@ -97,7 +91,6 @@ function describe_held(const Holder* h) -> int {
         case Value::number(n): return n;
         case Value::text(s): return int(s.len());
     }
-    return -1;
 }
 function get_value_const(const int x) -> int {
     switch (x) {

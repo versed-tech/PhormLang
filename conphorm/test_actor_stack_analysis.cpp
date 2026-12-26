@@ -20,6 +20,18 @@
 #include <fstream>
 #include <string>
 
+// The 20 KB frame these tests set against a 16 KB budget: a zeroed buffer written at indices
+// known only at run time, so the program needs all of it. Written and read at constant indices,
+// the optimizer forwarded the reads and dropped the buffer once its zero fill stopped being a
+// `memset` call. `v` names an `int` in scope, 1 wherever the program runs: the writes then land
+// at 0 and 19999, so `buf[0] + buf[19999]` after it is 3.
+static std::string bigFrame(const char* v) {
+    const std::string s(v);
+    return "u8<20000> buf;\n"
+           "            buf[" + s + " - 1] = u8(" + s + ");\n"
+           "            buf[19999 * " + s + "] = u8(" + s + " + 1);\n";
+}
+
 // Compile+run `src` in `rt` and return what the compiler wrote to stderr. An error finding stops
 // the compile by throwing (the CLI prints it and exits 1); its report is already on stderr, which
 // is what these tests read, so the throw is the expected end of such a compile.
@@ -51,8 +63,7 @@ static std::string bigCalleeDiag(const char* actorName, const char* helperTail) 
         import std;
         int g_sink = 0;
         function deep_helper(int seed) -> int {
-            u8<20000> buf;
-            buf[0] = u8(seed);)") + helperTail + R"(
+            )") + bigFrame("seed") + helperTail + R"(
         }
         actor )" + actorName + R"((int n) { g_sink = g_sink + deep_helper(n); }
         function main() -> int { return 0; }
@@ -81,7 +92,6 @@ TEST_CASE("actor stack: an oversized frame is reported with its path",
     // the finding has to come from the call graph, not just the entry frame --
     // though auto-inline may fold it back in, which is equally correct.
     const std::string diag = bigCalleeDiag("over_budget", R"(
-            buf[19999] = u8(seed + 1);
             return int(buf[0]) + int(buf[19999]);)");
     INFO(diag);
     CHECK(diag.find("actor over_budget") != std::string::npos);
@@ -97,13 +107,11 @@ TEST_CASE("actor stack: an error finding stops the program from running", "[acto
     OutputCapture cap(OutputCapture::Both, OutputCapture::Layer::Descriptor);
     std::string thrown;
     try {
-        (void)rt.run(R"(
+        const std::string src = std::string(R"(
         import std;
         int g_sink = 0;
         function deep_helper(int seed) -> int {
-            u8<20000> buf;
-            buf[0] = u8(seed);
-            buf[19999] = u8(seed + 1);
+            )") + bigFrame("seed") + R"(
             return int(buf[0]) + int(buf[19999]);
         }
         actor over_budget(int n) { g_sink = g_sink + deep_helper(n); }
@@ -112,7 +120,8 @@ TEST_CASE("actor stack: an error finding stops the program from running", "[acto
             wait_for_actor(h, 5000);
             return 7;
         }
-        )", g_testOptLevel);
+        )";
+        (void)rt.run(src.c_str(), g_testOptLevel);
     } catch (const std::runtime_error& e) {
         thrown = e.what();
     }
@@ -188,13 +197,11 @@ TEST_CASE("actor stack: spawn<N> raises the budget", "[actors][stack]") {
     // when every spawn site asks for 32 KB. Guards the side table that carries
     // the per-site budget: without it this would be a false error refusing a
     // correct program.
-    const char* src = R"(
+    const std::string src = std::string(R"(
         import std;
         int g_sink = 0;
         actor big_actor(int n) {
-            u8<20000> buf;
-            buf[0] = u8(n);
-            buf[19999] = u8(n + 1);
+            )") + bigFrame("n") + R"(
             g_sink = g_sink + int(buf[0]) + int(buf[19999]);
         }
         function main() -> int {
@@ -203,7 +210,7 @@ TEST_CASE("actor stack: spawn<N> raises the budget", "[actors][stack]") {
             return 0;
         }
     )";
-    const std::string diag = stackDiagOf(src);
+    const std::string diag = stackDiagOf(src.c_str());
     INFO(diag);
     CHECK(diag.find("32 KB stack") != std::string::npos);
     CHECK(diag.find("error: actor big_actor") == std::string::npos);
@@ -231,12 +238,10 @@ TEST_CASE("actor stack: a module's spawn<N> is its actor's budget, reported at i
     // its qualified one: a module actor was measured against the 16 KB default. The finding is
     // the module's alone, so it is reported when the module is compiled (the first run) and not
     // in a program that loads its pmod (the second).
-    const std::filesystem::path dir = stackTestModule("actor_stack_mod", R"PH(
+    const std::filesystem::path dir = stackTestModule("actor_stack_mod", (std::string(R"PH(
         int g_mod_sink = 0;
         actor mod_big_actor(int n) {
-            u8<20000> buf;
-            buf[0] = u8(n);
-            buf[19999] = u8(n + 1);
+            )PH") + bigFrame("n") + R"PH(
             g_mod_sink = g_mod_sink + buf[0] + buf[19999];
         }
         export function run_mod_big_actor() -> int {
@@ -244,7 +249,7 @@ TEST_CASE("actor stack: a module's spawn<N> is its actor's budget, reported at i
             wait_for_actor(h, 5000);
             return g_mod_sink;
         }
-    )PH");
+    )PH").c_str());
     const char* src = R"(
         import actor_stack_mod;
         function main() -> int { return run_mod_big_actor() == 3 ? 0 : 1; }
@@ -263,12 +268,10 @@ TEST_CASE("actor stack: a spawn naming no size holds the budget to the default",
     // The module spawns its ~20 KB actor with spawn<64> and plainly. The plain one runs on the
     // default 16 KB, so that is the budget: the plain site used to be skipped, and the actor was
     // measured against the 64 KB it gets only at the other.
-    const std::filesystem::path dir = stackTestModule("actor_stack_mixed_mod", R"PH(
+    const std::filesystem::path dir = stackTestModule("actor_stack_mixed_mod", (std::string(R"PH(
         int g_mixed_sink = 0;
         actor mixed_actor(int n) {
-            u8<20000> buf;
-            buf[0] = u8(n);
-            buf[19999] = u8(n + 1);
+            )PH") + bigFrame("n") + R"PH(
             g_mixed_sink = g_mixed_sink + buf[0] + buf[19999];
         }
         export function run_mixed_actor(int which) -> int {
@@ -276,7 +279,7 @@ TEST_CASE("actor stack: a spawn naming no size holds the budget to the default",
             else { actor<mixed_actor>* small = spawn(mixed_actor, 1); wait_for_actor(small, 5000); }
             return g_mixed_sink;
         }
-    )PH");
+    )PH").c_str());
     const char* src = R"(
         import actor_stack_mixed_mod;
         function main() -> int { return run_mixed_actor(1) == 3 ? 0 : 1; }
@@ -340,14 +343,12 @@ TEST_CASE("actor stack: a call into another module counts the stack that module 
     // have that body, and counted nothing for it, so the 20 KB went unreported. The imported
     // module records each exported function's deepest stack in its image, and the actor's
     // compile counts the call at it: over half the 32 KB budget, so a warning naming the callee.
-    const std::filesystem::path dir = stackTestModule("stack_sum_callee", R"PH(
+    const std::filesystem::path dir = stackTestModule("stack_sum_callee", (std::string(R"PH(
         export #noinline function sum_big_frame(int seed) -> int {
-            u8<20000> buf;
-            buf[0] = u8(seed);
-            buf[19999] = u8(seed + 1);
+            )PH") + bigFrame("seed") + R"PH(
             return buf[0] + buf[19999];
         }
-    )PH");
+    )PH").c_str());
     const std::string diag = summarizedCalleeDiag(dir, "stack_sum_callee", "stack_sum_caller",
                                                   "sum_big_frame(n)");
     INFO(diag);
@@ -391,13 +392,11 @@ TEST_CASE("actor stack: a module's actor is reported in the program whose callba
         }
     )PH");
     // Never run: the actor would overflow. main only has to reach it.
-    const char* src = R"(
+    const std::string src = std::string(R"(
         import actor_stack_cb_mod;
         int g_never = 0;
         function heavy_step(int n) -> int {
-            u8<20000> buf;
-            buf[0] = u8(n);
-            buf[19999] = u8(n + 1);
+            )") + bigFrame("n") + R"(
             return int(buf[0]) + int(buf[19999]);
         }
         function main() -> int {
@@ -406,7 +405,7 @@ TEST_CASE("actor stack: a module's actor is reported in the program whose callba
         }
     )";
     for (int pass = 0; pass < 2; ++pass) {
-        const std::string diag = stackDiagOf(src, dir);
+        const std::string diag = stackDiagOf(src.c_str(), dir);
         INFO("pass " << pass << ": " << diag);
         CHECK(occurrences(diag, "actor actor_stack_cb_mod.cb_actor") == 1);
         CHECK(diag.find("heavy_step") != std::string::npos);
@@ -417,15 +416,13 @@ TEST_CASE("actor stack: a module's actor is reported in the program that spawns 
           "[actors][stack]") {
     // The program's spawn sets the budget, so the finding is the program's, the module's pmod
     // cached or not. The module never spawns the actor, and its own compile reports it once.
-    const std::filesystem::path dir = stackTestModule("actor_stack_sp_mod", R"PH(
+    const std::filesystem::path dir = stackTestModule("actor_stack_sp_mod", (std::string(R"PH(
         int g_sp_sink = 0;
         export actor sp_big(int n) {
-            u8<20000> buf;
-            buf[0] = u8(n);
-            buf[19999] = u8(n + 1);
+            )PH") + bigFrame("n") + R"PH(
             g_sp_sink = g_sp_sink + buf[0] + buf[19999];
         }
-    )PH");
+    )PH").c_str());
     const char* src = R"(
         import actor_stack_sp_mod;
         int g_never = 0;
@@ -453,13 +450,11 @@ TEST_CASE("actor stack: an indirect call is widened to its candidates",
     // Warning rather than error on purpose: the max is over every
     // signature-matched candidate, so it may name a target this program never
     // reaches through that pointer.
-    const char* src = R"(
+    const std::string src = std::string(R"(
         import std;
         int g_sink = 0;
         function heavy_impl(int n) -> int {
-            u8<20000> buf;
-            buf[0] = u8(n);
-            buf[19999] = u8(n + 1);
+            )") + bigFrame("n") + R"(
             return int(buf[0]) + int(buf[19999]);
         }
         function light_impl(int n) -> int { return n + 1; }
@@ -470,7 +465,7 @@ TEST_CASE("actor stack: an indirect call is widened to its candidates",
         }
         function main() -> int { return 0; }
     )";
-    const std::string diag = stackDiagOf(src);
+    const std::string diag = stackDiagOf(src.c_str());
     INFO(diag);
     CHECK(diag.find("actor via_indirect") != std::string::npos);
     // A real bound, not a shrug.
@@ -487,7 +482,7 @@ TEST_CASE("actor stack: an FFI call on the path is disclosed", "[actors][stack]"
     // An extern's frame lands on the actor's fiber stack but has no body to
     // measure, so the bound UNDER-counts. The finding has to say so rather
     // than present itself as complete.
-    const char* src = R"(
+    const std::string src = std::string(R"(
         import std;
         #if (PLATFORM == "Windows")
         #from "kernel32" { extern function Sleep(u32 ms) -> void; }
@@ -496,8 +491,7 @@ TEST_CASE("actor stack: an FFI call on the path is disclosed", "[actors][stack]"
         #endif
         int g_sink = 0;
         function big_then_ffi(int n) -> int {
-            u8<20000> buf;
-            buf[0] = u8(n);
+            )") + bigFrame("n") + R"(
         #if (PLATFORM == "Windows")
             Sleep(u32(0));
         #else
@@ -508,7 +502,7 @@ TEST_CASE("actor stack: an FFI call on the path is disclosed", "[actors][stack]"
         actor uses_ffi(int n) { g_sink = g_sink + big_then_ffi(n); }
         function main() -> int { return 0; }
     )";
-    const std::string diag = stackDiagOf(src);
+    const std::string diag = stackDiagOf(src.c_str());
     INFO(diag);
     CHECK(diag.find("actor uses_ffi") != std::string::npos);
     CHECK(diag.find("extern (FFI) call") != std::string::npos);

@@ -6,7 +6,9 @@
 #include <inphorm/vreg.h>            // kXmmBytes, kYmmBytes, kZmmBytes: SLP's tree widths
 #include <inphorm/x64_regs.h>        // isVirtualReg
 
+#include <transphorm/field_tag.h>   // fieldTagOfWidth: a widened access keeps its field
 #include <transphorm/cfg_pass_timer.h>   // the driver's phases under PHORM_COMPILE_TIMINGS
+#include <transphorm/frame_slot.h>        // frameSlotKind: a call's outgoing argument area
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -16,8 +18,10 @@
 #include <transphorm/target_isa.h>    // targetIsa(): a zmm tree at a 512-bit target
 
 #include <transphorm/cfg/analyses/dominance.h>   // a reused lane's vector must dominate its use
+#include <transphorm/cfg/analyses/escape.h>      // EscapeInfo: a block op's slot against a pointer
 #include <transphorm/cfg/analyses/loops.h>
 #include <transphorm/cfg/analyses/memory_location.h>   // accessesSeparated
+#include <transphorm/cfg/analyses/memory_ssa.h>  // MemorySSAAnalysis: the escape facts
 #include <transphorm/cfg/analyses/scev.h>
 #include <transphorm/cfg/analyses/scev_expander.h>
 #include <transphorm/cfg/analysis.h>
@@ -57,6 +61,35 @@ struct SlpAddr {
     bool ok = false;
 };
 
+// What SLP knows of the function's frame objects, for a frame slot against a pointer (a block
+// op's, or a store's into a local buffer): MemorySSA's escape facts, taken at the first such
+// question (MemorySSA's cost, paid only where one is asked). The watermark is the pass entry's,
+// so a register SLP mints (a tree's own address) is answered as one that may reach any slot,
+// whenever the facts were taken; and SLP's edits never make a slot escape.
+class SlpMemoryFacts {
+public:
+    SlpMemoryFacts(CFG& cfg, AnalysisManager& am) : cfg_(cfg), am_(am), watermark_(cfg.function->vregWatermark()) {}
+
+    // The escape facts, or null when MemorySSA has no frame-slot facts for the function.
+    const EscapeInfo* esc() const {
+        if (!taken_) {
+            taken_ = true;
+            esc_ = am_.getResult<MemorySSAAnalysis>(cfg_)->escInfo;
+            CFG_DEBUG_PRINT("Slp", "%s: frame-slot facts %s, watermark v%zu\n", cfg_.function->name.c_str(),
+                            esc_.haveFrameSlotInfo ? "taken" : "absent", watermark_);
+        }
+        return esc_.haveFrameSlotInfo ? &esc_ : nullptr;
+    }
+    size_t watermark() const { return watermark_; }
+
+private:
+    CFG& cfg_;
+    AnalysisManager& am_;
+    size_t watermark_;
+    mutable bool taken_ = false;
+    mutable EscapeInfo esc_;
+};
+
 // An address register's origin through COPY / MOV_RR (copySource) into virtual registers. (A
 // copy chain grows by one per field access -- IRGen copies the index each time -- so a struct's
 // last field sits a chain of copies away; an SSA copy chain cannot cycle.) Never into a physical
@@ -65,6 +98,42 @@ struct SlpAddr {
 VReg virtualCopyOrigin(VReg r, const DefInstrMap& defIns) {
     return InstrAccess::traceSsaOriginVia(r, [&](VReg v) { return defInstrOf(defIns, v); },
                                           [](const Instruction& d) { return InstrAccess::virtualCopySource(d); });
+}
+
+Flag kSlpCallArgStores{"slp-call-arg-stores", FlagTier::Tuning, CacheImpact::ModuleOutput, false,
+    "SLP may seed from stores into a call's outgoing argument area"};
+
+Flag kSlpTranspose{"slp-transpose", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "SLP may bundle lane k of several recorded vectors (a transpose) and the scalar ops reading them"};
+
+// On: measured 2026-12-21 (beast, Zen 5, core 15, one binary, 8 alternating rounds). A quaternion
+// normalized in straight-line code (the norm read from the four components the tree then
+// divides) was four `vdivsd` and is one `vdivpd`: 4.594 -> 2.274 ns a call, bit-identical.
+Flag kSlpKeepReadLoads{"slp-keep-read-loads", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "a store tree whose Load leaf has lanes read by scalar code before the tree keeps those scalar loads for their readers and loads the vector beside them; =0 declines such a tree"};
+
+Flag kSlpPermute{"slp-permute", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "an SLP bundle that is another node's lanes in a different order is that vector shuffled, and loads out of address order one vector load shuffled"};
+
+Flag kSlpAlternate{"slp-alternate", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "an SLP bundle of FP adds and subtracts mixed is one packed add, the subtracting lanes' operand negated"};
+
+Flag kSlpSums{"slp-sums", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
+    "SLP may seed from the like operands of a balanced FP sum, (a + c) + (b + d), and add their vector in halves in the order written"};
+
+// Whether `base` (an address's origin) is a call's outgoing argument area. The callee reads that
+// area with its own widths, which this function cannot see: a by-value aggregate staged as qword
+// stores and widened to a 16-byte store is read back as qwords, and loses the same-width stack
+// store forwarding (vec3_forward, 24-byte arguments: +6.5% with the stores paired). LLVM's
+// by-value argument is a memcpy its SLP never seeds from; our block copy lowers after SLP.
+bool intoCallArgArea(VReg base, const DefInstrMap& defIns) {
+    const Instruction* d = defInstrOf(defIns, base);
+    if (!d || d->op != Op::LEA_R) return false;
+    const MemOperand mo = memOperand(*d);
+    const SlotAddr* s = std::get_if<SlotAddr>(&mo);
+    if (!s) return false;
+    const FrameSlotKind k = frameSlotKind(s->slot);
+    return k == FrameSlotKind::OutgoingArg || k == FrameSlotKind::Shadow;
 }
 
 SlpAddr slpAddr(const Instruction& in, const DefInstrMap& defIns) {
@@ -162,6 +231,10 @@ struct SlpElem {
     uint8_t bytes = 8;
     bool operator==(const SlpElem& o) const { return fp == o.fp && bytes == o.bytes; }
 };
+
+// Bytes and words: a tree of them is loads, splats, constants and ops, its lanes read by its
+// stores alone. The shuffles, inserts, masks and extracts here move dwords and qwords.
+static bool narrowLanes(SlpElem e) { return e.bytes < 4; }
 
 // Where a scalar the pass extracted from a vector came from: lane `lane` of `vec`, a
 // `width`-byte vector holding `count` meaningful lanes of `e`, defined in `where`. EVERY extract
@@ -261,6 +334,15 @@ enum class SlpNodeKind {
                  // select's (LLVM's CmpInst entry, one predicate)
     Select,      // VF CMOVcc of one condition (`imm`), each on the flags of the compare right
                  // before it (node `c`): a's lane where the condition fails, b's where it holds
+    GatherLoad,  // VF doubles at scattered addresses (`lanes`, element loads, in this block or a
+                 // dominating one) loaded again where the tree runs, vmovsd + vmovhpd a pair: no
+                 // bundle makes such loads a vector, so a lane-user tree takes them (noGather
+                 // waits for a Gather). The scalar loads stay for their other readers, or DCE.
+    Transpose,   // lane `imm` of VF recorded vectors (`values`, each VF lanes at the tree's
+                 // width), lane l from vector l: a column of the square their lanes make
+                 // (`v4set(s0[k], s1[k], s2[k], s3[k])`), as unpck and 128-bit lane shuffles
+    Permute,     // node `a`'s lanes in another order (`order`, lane l from a's lane order[l]):
+                 // one shuffle (LLVM's ReorderIndices / ReuseShuffleIndices)
 };
 
 struct SlpNode {
@@ -272,10 +354,18 @@ struct SlpNode {
     int a = -1, b = -1;                      // Op: its operands' nodes
     Op packed = OpRegistry::NOP;             // Op: the packed form
     std::vector<VReg> values{};              // Gather: each lane's value
+    std::string gathered{};                  // Gather: why no other node made it (the trace)
+    bool atEntry = false;                    // Gather: every value is from outside the loop, so the pack
+                                             // moves to the loop's entry (hoistInvariantPacks)
     std::vector<const Instruction*> widened{};   // WidenLoad: each lane's conversion (`lanes`
                                                  // holds the float loads)
     uint8_t fromWidth = 0;                       // Lanes: the recorded vector's bytes
     int c = -1;                                  // Select: its compare's node
+    std::vector<int> order{};                    // Permute: the source lane of each lane
+    // Op, an FP add some of whose lanes subtract: a bit a lane, `x - y` as `x + (-y)`, the same
+    // value to the bit but a NaN's sign. (LLVM blends a packed subtract with a packed add, an
+    // op more on the chain, and a product feeding both no longer fuses into either.)
+    uint32_t negated = 0;
     // The node's own element where it is not the tree's (GCC's per-node vectype): a loop body's
     // i64 flags selected on an f64 compare are one graph.
     std::optional<SlpElem> elem{};
@@ -298,9 +388,47 @@ bool replacesScalars(SlpNodeKind k) {
         case SlpNodeKind::Gather:
         case SlpNodeKind::Carried:
         case SlpNodeKind::Lanes:
+        case SlpNodeKind::GatherLoad:
+        case SlpNodeKind::Transpose:
+        case SlpNodeKind::Permute:
             return false;
     }
     throw std::logic_error("SLP: a node of no kind");
+}
+
+// The one shuffle that puts lane order[l] of a `W`-byte vector in lane l, for elements `e`: a
+// pattern every 128-bit lane repeats within itself (vshufps, vpshufd for integers: one cycle),
+// or a doubles pattern each 256-bit half repeats (vpermpd). False for any other order, and for
+// lanes under a dword, which neither moves.
+bool permuteStep(const std::vector<int>& order, SlpElem e, uint8_t W, Op& op, int64_t& imm) {
+    if (narrowLanes(e)) return false;
+    auto repeats = [&](size_t block) {   // each `block` lanes name lanes of their own block, alike
+        for (size_t l = 0; l < order.size(); ++l) {
+            const int from = static_cast<int>(l / block * block);
+            const int in = order[l] - from;
+            if (in < 0 || in >= static_cast<int>(block) || in != order[l % block]) return false;
+        }
+        return true;
+    };
+    if (repeats(static_cast<size_t>(kXmmBytes / e.bytes))) {
+        op = e.fp ? Op::VSHUFPS_RRRI : Op::VPSHUFD_RI;
+        imm = 0;
+        for (int d = 0; d < 4; ++d) {   // dword d's source: its element's, the same half of it
+            const int per = e.bytes / 4;
+            imm |= static_cast<int64_t>(order[static_cast<size_t>(d / per)] * per + d % per) << (2 * d);
+        }
+        return true;
+    }
+    if (e.bytes != 8 || W < kYmmBytes || !repeats(4)) return false;
+    op = Op::VPERMPD_RRI;
+    imm = 0;
+    for (int l = 0; l < 4; ++l) imm |= static_cast<int64_t>(order[static_cast<size_t>(l)]) << (2 * l);
+    return true;
+}
+
+// Whether a node reads memory: one vector load (or a broadcast's scalar load) of its lanes.
+bool readsMemory(SlpNodeKind k) {
+    return k == SlpNodeKind::Load || k == SlpNodeKind::SplatLoad || k == SlpNodeKind::WidenLoad;
 }
 
 // The scalar instructions a node replaces, every one deleted when it is emitted.
@@ -309,6 +437,15 @@ std::vector<const Instruction*> replacedBy(const SlpNode& n) {
     std::vector<const Instruction*> r = n.lanes;
     if (n.kind == SlpNodeKind::WidenLoad) r.insert(r.end(), n.widened.begin(), n.widened.end());
     return r;
+}
+
+// The scalar values a node reads as it is emitted: a splat's value, a gather's lanes. Another
+// node that replaces one's def would leave the read with no def, so they count as readers
+// when a tree decides which scalars die (claimLanes, readOnlyBy).
+std::vector<VReg> scalarReads(const SlpNode& n) {
+    if (n.kind == SlpNodeKind::Splat) return {n.value};
+    if (n.kind == SlpNodeKind::Gather) return n.values;
+    return {};
 }
 
 // The instructions whose values ARE a node's lanes, or null: an Op's defs, a Load's loads, a
@@ -335,12 +472,20 @@ struct SlpTree {
     std::vector<Live> live{};
     std::unordered_set<const Instruction*> dead{};
     size_t emitAt = 0;                        // the last store's index in the block
+    // A straight-line store tree's loads, each node's place: right after the last of its lanes,
+    // as LLVM's scheduler places a bundle, so a load crosses only its own lanes and not the
+    // stores between them and emitAt (an earlier tree's of the same stream). Empty: every load
+    // runs at emitAt.
+    std::vector<size_t> loadAt{};
     std::set<std::pair<VReg, VReg>> pairs;    // bases that must not meet (a runtime check)
     SlpElem elem;
     uint8_t width = kYmmBytes;                // the vectors' bytes: one of slpWidths()
 };
 
 SlpElem elemOf(const SlpTree& t, const SlpNode& n) { return n.elem ? *n.elem : t.elem; }
+
+// Where node `i`'s load runs: its own place, or the tree's.
+size_t loadPlace(const SlpTree& t, size_t i) { return t.loadAt.empty() ? t.emitAt : t.loadAt[i]; }
 
 // A lane's operand as a node is built from it: a value, the memory operand of a fused op
 // (`add r, [m]`: the op itself), or an immediate.
@@ -393,20 +538,23 @@ struct CarriedTree {
     std::unordered_set<const Instruction*> dead;
 };
 
-// A seed: a plain FP store, or an integer store of a register, 4 or 8 bytes.
+// A seed: a plain FP store, or an integer store of a register, 1 to 8 bytes.
 bool seedStore(const Instruction& in, SlpElem& e) {
     if (in.op == Op::MOVSD_MR) { e = {true, 8}; return true; }
     if (in.op == Op::MOVSS_MR) { e = {true, 4}; return true; }
-    if (in.op == Op::MOV_MR && (in.size == 4 || in.size == 8)) { e = {false, in.size}; return true; }
+    if (in.op == Op::MOV_MR && (in.size == 1 || in.size == 2 || in.size == 4 || in.size == 8)) {
+        e = {false, in.size};
+        return true;
+    }
     return false;
 }
 
-// Whether `d` loads one element of `e`: an int is loaded by `movsxd`, its upper half unread
-// by the 4-byte lane code above it.
+// Whether `d` loads one element of `e`: a lane under 8 bytes is loaded by a widening `movzx` /
+// `movsx` / `movsxd` too, the bytes above it unread by the lane code.
 bool laneLoad(const Instruction& d, SlpElem e) {
     if (e.fp) return d.op == (e.bytes == 8 ? Op::MOVSD_RM : Op::MOVSS_RM);
     if (d.op == Op::MOV_RM) return d.size == e.bytes;
-    return e.bytes == 4 && d.op == Op::MOVX_RM && d.size == 4;
+    return e.bytes < 8 && d.op == Op::MOVX_RM && d.size == e.bytes;
 }
 
 // The scalar FP ops a tree widens, lane for lane (packedOf's arithmetic; compares and
@@ -426,17 +574,23 @@ bool slpFpOp(Op op, SlpElem e) {
     }
 }
 
-// An integer lane op as the tree reads it: its packed form at the lane width (an i64 multiply
-// has none here), and the register-register op the fused (_RM) and immediate (_RI) forms are.
+// An integer lane op as the tree reads it: its packed form at the lane width (a multiply of
+// bytes or of i64s has none here), and the register-register op the fused (_RM) and immediate
+// (_RI) forms are.
 Op slpIntPacked(Op rr, uint8_t bytes) {
-    const bool q = bytes == 8;
+    // By lane width: 1, 2, 4, 8 bytes.
+    static const Op add[4] = {Op::VPADDB_RR, Op::VPADDW_RR, Op::VPADDD_RR, Op::VPADDQ_RR};
+    static const Op sub[4] = {Op::VPSUBB_RR, Op::VPSUBW_RR, Op::VPSUBD_RR, Op::VPSUBQ_RR};
+    static const Op mul[4] = {OpRegistry::NOP, Op::VPMULLW_RR, Op::VPMULLD_RR, OpRegistry::NOP};
+    const int w = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : bytes == 8 ? 3 : -1;
+    if (w < 0) throw std::logic_error("slpIntPacked: a lane of " + std::to_string(bytes) + " bytes");
     switch (rr) {
-        case Op::ADD_RR: return q ? Op::VPADDQ_RR : Op::VPADDD_RR;
-        case Op::SUB_RR: return q ? Op::VPSUBQ_RR : Op::VPSUBD_RR;
+        case Op::ADD_RR: return add[w];
+        case Op::SUB_RR: return sub[w];
         case Op::AND_RR: return Op::VPAND_RR;
         case Op::OR_RR:  return Op::VPOR_RR;
         case Op::XOR_RR: return Op::VPXOR_RR;
-        case Op::IMUL_RR: return q ? OpRegistry::NOP : Op::VPMULLD_RR;
+        case Op::IMUL_RR: return mul[w];
         default: return OpRegistry::NOP;
     }
 }
@@ -474,13 +628,95 @@ bool commutative(Op op) {
 // No base pairs checked at run time: the trees built without a loop's version check.
 static const std::set<std::pair<VReg, VReg>> kNoCheckedPairs;
 
+// One shuffle of a transpose column (transposeSteps): `op` at `size` bytes with `imm`, over two
+// operands, each an input vector (an index >= 0 into the node's `values`) or an earlier step's
+// result (~index).
+struct SlpShuffleStep {
+    Op op;
+    int a, b;
+    int64_t imm;
+    uint8_t size;
+};
+
+// The shuffles that make lane `k` of `n` vectors of `n` lanes of `bytes` each, W bytes wide, one
+// vector, lane l from vector l; the last step's result is the column. False for a shape with no
+// form here. Within each 128-bit part first, a group of as many vectors as a part has lanes:
+// vunpcklpd / vunpckhpd by element at 8 bytes; at 4, vunpcklps / vunpckhps by element, then
+// vunpcklpd / vunpckhpd by qword. Then the groups' parts joined: vperm2f128 at a ymm, two levels
+// of vshuff64x2 at a zmm. The shuffles move bits: an integer lane takes the same ones. Column k
+// shares its unpcks with every column at the same place within a part (transposeStepKeys).
+bool transposeSteps(size_t n, int k, uint8_t bytes, uint8_t W, std::vector<SlpShuffleStep>& steps) {
+    steps.clear();
+    if ((bytes != 4 && bytes != 8) || n < 2 || n * bytes != W || k < 0 || k >= static_cast<int>(n)) return false;
+    const int p = kXmmBytes / bytes;   // a part's lanes
+    const int r = k % p, sel = k / p;  // k's place within its part, and the part
+    const int groups = static_cast<int>(n) / p;
+    for (Op op : {Op::VUNPCKLPD_RR, Op::VUNPCKHPD_RR, Op::VUNPCKLPS_RR, Op::VUNPCKHPS_RR})
+        if (!slpOpAt(op, W)) return false;
+    auto step = [&](Op op, int a, int b, int64_t imm, uint8_t size) {
+        steps.push_back({op, a, b, imm, size});
+        return ~static_cast<int>(steps.size() - 1);
+    };
+    std::vector<int> part;   // each group's column within each part
+    for (int g = 0; g < groups; ++g) {
+        if (bytes == 8) {
+            part.push_back(step(r == 0 ? Op::VUNPCKLPD_RR : Op::VUNPCKHPD_RR, 2 * g, 2 * g + 1, 0, W));
+            continue;
+        }
+        const Op ps = r < 2 ? Op::VUNPCKLPS_RR : Op::VUNPCKHPS_RR;
+        const int lo = step(ps, 4 * g, 4 * g + 1, 0, W);
+        const int hi = step(ps, 4 * g + 2, 4 * g + 3, 0, W);
+        part.push_back(step(r % 2 == 0 ? Op::VUNPCKLPD_RR : Op::VUNPCKHPD_RR, lo, hi, 0, W));
+    }
+    if (groups == 1) return true;
+    if (groups == 2) {   // dst's low part group 0's part `sel`, its high part group 1's
+        step(Op::VPERM2F128_RRRI, part[0], part[1], sel | (2 + sel) << 4, W);
+        return true;
+    }
+    if (groups != 4) return false;
+    // vshuff64x2 takes dst's parts 0-1 from its first operand and 2-3 from its second: each pair of
+    // groups' part `sel` twice, then parts 0 and 2 of each.
+    const int64_t both = sel | sel << 2 | sel << 4 | sel << 6;
+    const int y01 = step(Op::VSHUFF64X2_RRRI, part[0], part[1], both, W);
+    const int y23 = step(Op::VSHUFF64X2_RRRI, part[2], part[3], both, W);
+    step(Op::VSHUFF64X2_RRRI, y01, y23, 0 | 2 << 2 | 0 << 4 | 2 << 6, W);
+    return true;
+}
+
+// Each step's identity across a tree's Transpose nodes: its op, imm and operands, an input by
+// its vector, an earlier step by its own key. Two columns of one square share their unpcks.
+std::vector<std::string> transposeStepKeys(const std::vector<VReg>& values, const std::vector<SlpShuffleStep>& steps) {
+    std::vector<std::string> keys;
+    auto operand = [&](int x) {
+        return x >= 0 ? "v" + std::to_string(static_cast<int>(values[static_cast<size_t>(x)].num()))
+                      : "(" + keys[static_cast<size_t>(~x)] + ")";
+    };
+    for (const SlpShuffleStep& s : steps)
+        keys.push_back(std::to_string(static_cast<int>(s.op)) + "/" + std::to_string(s.imm) + "/" +
+                       std::to_string(s.size) + ":" + operand(s.a) + "," + operand(s.b));
+    return keys;
+}
+
+// The distinct shuffles a tree's Transpose nodes take, each counted once.
+std::set<std::string> transposeShuffles(const SlpTree& t) {
+    std::set<std::string> all;
+    for (const SlpNode& n : t.nodes) {
+        if (n.kind != SlpNodeKind::Transpose) continue;
+        std::vector<SlpShuffleStep> steps;
+        if (!transposeSteps(n.values.size(), static_cast<int>(n.imm), elemOf(t, n).bytes, t.width, steps))
+            throw std::logic_error("SLP: a Transpose node of a shape transposeSteps has no form for");
+        for (std::string& k : transposeStepKeys(n.values, steps)) all.insert(std::move(k));
+    }
+    return all;
+}
+
 // A block's trees, built bottom-up from its stores (LLVM's SLPVectorizer's shape).
 struct SlpBlock {
     // `origins` (or null): the recorded lanes, a bundle of which in order is a Lanes node when
     // its vector dominates `where`, this block.
     SlpBlock(const Function& fn, const DefInstrMap& defIns, BasicBlock* blk, const std::set<std::pair<VReg, VReg>>& checked,
-             const SlpLaneOrigins* origins, const CFGBlock* where)
-        : fn_(fn), defIns_(defIns), blk_(blk), checked_(checked), origins_(origins), where_(where) {
+             const SlpLaneOrigins* origins, const CFGBlock* where, const SlpMemoryFacts& mem)
+        : fn_(fn), defIns_(defIns), blk_(blk), checked_(checked), origins_(origins), where_(where), mem_(mem) {
         for (size_t i = 0; i < blk->instructions.size(); ++i) pos_[&blk->instructions[i]] = i;
     }
 
@@ -516,6 +752,12 @@ struct SlpBlock {
             if (!seedStore(in, e)) continue;
             const SlpAddr a = slpAddr(in, defIns_);
             if (!a.ok) continue;
+            static const bool callArgStores = kSlpCallArgStores.asBool();
+            if (!callArgStores && intoCallArgArea(a.base, defIns_)) {
+                CFG_DEBUG_PRINT("Slp", "%s %s: no seed -- a store into a call's argument area (%s)\n",
+                                fn_.name.c_str(), blk_->label.c_str(), renderInstr(in).c_str());
+                continue;
+            }
             streams[{a.base, a.index, a.scale, in.op, e.bytes}].push_back({a.disp, &in});
         }
         std::vector<SeedStream> out;
@@ -804,8 +1046,13 @@ struct SlpBlock {
     const std::set<std::pair<VReg, VReg>>& checked_;
     const SlpLaneOrigins* origins_;
     const CFGBlock* where_;
+    const SlpMemoryFacts& mem_;
     std::unordered_map<const Instruction*, size_t> pos_;
     std::unordered_set<const Instruction*> used_;   // scalars already in a node
+    bool settleLoads_ = false;   // scattered double loads as GatherLoad leaves (a lane-user tree)
+    // The registers the innermost loop around this block defines, while a tree that may gather values
+    // from outside that loop is built; else null.
+    const std::unordered_set<VReg>* loopDefs_ = nullptr;
     // While a graph over carried phis builds: each bundle's phis, by lane (a Carried node's imm
     // names its bundle).
     std::vector<std::vector<VReg>> carried_;
@@ -988,6 +1235,19 @@ struct SlpBlock {
                 }
             }
         }
+        // The graph's own splats and gathers read scalars too: a Load leaf's lane (eight rows'
+        // dots splat each element of the one x vector) is a shared read, any other lane a decline.
+        for (const SlpNode& n : t.nodes)
+            for (VReg u : scalarReads(n)) {
+                const VReg r = valueRoot(u, elemFor(u));
+                if (!phis.count(r) && !computed.count(r)) continue;
+                if (leafLoads.count(defInstrOf(defIns_, r))) {
+                    sharedReads.push_back(u);
+                    continue;
+                }
+                why = "a lane the graph's own splat or gather reads (v" + std::to_string(static_cast<int>(u.num())) + ")";
+                return false;
+            }
         // The shared loads, and the copies from them the other readers reach them through, stay:
         // not replaced, so the cost is taken again without them.
         std::unordered_set<const Instruction*> kept;
@@ -1065,7 +1325,14 @@ struct SlpBlock {
         if (lx || ly || x.mem || y.mem) return 0;
         const Instruction* dx = inBlock(x.v);
         const Instruction* dy = inBlock(y.v);
-        return dx && dy && dx->op == dy->op ? 1 : 0;
+        return dx && dy && (dx->op == dy->op || alternates(dx->op, dy->op)) ? 1 : 0;
+    }
+
+    // An FP add beside a subtract of one width: lanes of one packed add (SlpNode::negated).
+    static bool alternates(Op x, Op y) {
+        static const bool on = kSlpAlternate.asBool();
+        return on && ((x == Op::ADDSD_RR && y == Op::SUBSD_RR) || (x == Op::SUBSD_RR && y == Op::ADDSD_RR) ||
+                      (x == Op::ADDSS_RR && y == Op::SUBSS_RR) || (x == Op::SUBSS_RR && y == Op::ADDSS_RR));
     }
 
     // A lane's def read as one op: its packed form at the lane width, and its two operands.
@@ -1149,6 +1416,7 @@ struct SlpBlock {
                     return static_cast<int>(t.nodes.size() - 1);
                 }
             }
+            if (const int c = transposeOf(t, given, e); c >= 0) return c;
         }
         for (SlpOperand& o : lanes)
             if (o.v != NO_REG) o.v = valueRoot(o.v, e);
@@ -1187,6 +1455,17 @@ struct SlpBlock {
             return static_cast<int>(t.nodes.size() - 1);
         }
         const bool anyMem = std::any_of(lanes.begin(), lanes.end(), [](const SlpOperand& o) { return o.mem; });
+        // One loaded double or float in every lane: broadcast from its address where the ISA has
+        // that (no xmm form of vbroadcastsd), not loaded and then shuffled.
+        const Instruction* splatLoad = !anyMem && e.fp && (t.width >= kYmmBytes || e.bytes == 4) ? loadOf(lanes[0], e) : nullptr;
+        if (splatLoad && isPlainFpMove(splatLoad->op) && std::holds_alternative<RegAddr>(memOperand(*splatLoad)) &&
+            std::all_of(lanes.begin(), lanes.end(), [&](const SlpOperand& o) { return o.v == lanes[0].v; })) {
+            const std::vector<const Instruction*> each(vf, splatLoad);
+            for (size_t i = 0; i < t.nodes.size(); ++i)
+                if (t.nodes[i].kind == SlpNodeKind::SplatLoad && t.nodes[i].lanes == each) return static_cast<int>(i);
+            t.nodes.push_back({SlpNodeKind::SplatLoad, each, NO_REG, 0, -1, -1});
+            return static_cast<int>(t.nodes.size() - 1);
+        }
         if (!anyMem && std::all_of(lanes.begin(), lanes.end(), [&](const SlpOperand& o) { return o.v == lanes[0].v; })) {
             SlpNode n{SlpNodeKind::Splat, {}, lanes[0].v, 0, -1, -1};
             t.nodes.push_back(n);
@@ -1214,6 +1493,10 @@ struct SlpBlock {
         if (allLoads) {
             size_t breaks = 0;
             const LoadShape shape = loadShape(loads, e.bytes, breaks);
+            if (shape == LoadShape::Scattered && !anyMem)
+                if (const int p = permutedLoads(t, loads, e); p >= 0) return p;
+            if (shape == LoadShape::Streams || shape == LoadShape::Scattered)
+                if (const int g = gatherLoad(t, lanes, loads, e); g >= 0) return g;
             if (shape == LoadShape::Streams)
                 return gather(t, lanes, e, "loads of different streams (" + renderInstr(*loads[breaks]) + ")", why);
             if (shape == LoadShape::Scattered)
@@ -1223,7 +1506,7 @@ struct SlpBlock {
                 if (const int built = existing(t, loads); built >= 0) return built;
             for (size_t l = 0; l < vf; ++l) {
                 if (lanes[l].mem) continue;               // the fused op is its own lane's op
-                if (used_.count(loads[l])) {
+                if (used_.count(loads[l]) && !loadedBy(t, loads[l])) {
                     why = "a load another node holds (" + renderInstr(*loads[l]) + ")";
                     return -1;
                 }
@@ -1234,8 +1517,16 @@ struct SlpBlock {
         }
         std::vector<const Instruction*> defs;
         for (const SlpOperand& o : lanes) defs.push_back(inBlock(o.v));
-        if (std::all_of(defs.begin(), defs.end(), [](const Instruction* d) { return d; }))
+        if (std::all_of(defs.begin(), defs.end(), [](const Instruction* d) { return d; })) {
             if (const int built = existing(t, defs); built >= 0) return built;
+            if (const int p = permutedNode(t, defs, e); p >= 0) return p;
+        }
+        // Loads of another block, each a lane: a GatherLoad where they may load again here.
+        if (std::none_of(defs.begin(), defs.end(), [](const Instruction* d) { return d; })) {
+            std::vector<const Instruction*> outside;
+            for (const SlpOperand& o : lanes) outside.push_back(o.v != NO_REG ? defInstrOf(defIns_, o.v) : nullptr);
+            if (const int g = gatherLoad(t, lanes, outside, e); g >= 0) return g;
+        }
         for (size_t l = 0; l < vf; ++l) {
             const Instruction* d = defs[l];
             if (!d || used_.count(d))
@@ -1245,13 +1536,21 @@ struct SlpBlock {
         if (e.fp && e.bytes == 8 &&
             std::all_of(defs.begin(), defs.end(), [](const Instruction* d) { return d->op == Op::CVTSS2SD_RR; }))
             return widen(t, lanes, defs, why);
-        if (!e.fp && isCmovccRR(defs[0]->op)) return select(t, defs, why, depth, e);
+        // (A mask of lanes under a dword: select builds none.)
+        if (!e.fp && !narrowLanes(e) && isCmovccRR(defs[0]->op)) return select(t, defs, why, depth, e);
         std::vector<SlpOperand> as(vf), bs(vf);
         Op packed = OpRegistry::NOP;
+        uint32_t subtracts = 0;   // the lanes that do, where the bundle mixes them with adds
+        const bool mixed = std::any_of(defs.begin(), defs.end(),
+                                       [&](const Instruction* d) { return alternates(d->op, defs[0]->op); });
         for (size_t l = 0; l < vf; ++l) {
             Op p = OpRegistry::NOP;
             std::string opWhy;
             if (!laneOp(*defs[l], e, p, as[l], bs[l], opWhy)) return gather(t, lanes, e, opWhy, why);
+            if (mixed && (p == Op::VSUBPD_RR || p == Op::VSUBPS_RR)) {
+                subtracts |= 1u << l;
+                p = p == Op::VSUBPD_RR ? Op::VADDPD_RR : Op::VADDPS_RR;
+            }
             if (l == 0) packed = p;
             else if (p != packed)
                 return gather(t, lanes, e, "lanes of different ops (" + renderInstr(*defs[0]) + ", " +
@@ -1279,16 +1578,20 @@ struct SlpBlock {
             t.nodes[self].a = a;
             return self;
         }
-        const Op rr = e.fp ? defs[0]->op : slpIntRR(defs[0]->op);
-        if (commutative(rr))
-            for (size_t l = 1; l < vf; ++l)
-                if (likeness(as[0], bs[l], e) + likeness(bs[0], as[l], e) >
-                    likeness(as[0], as[l], e) + likeness(bs[0], bs[l], e))
-                    std::swap(as[l], bs[l]);
+        // Each lane that commutes takes the operand order likest the first lane's: a subtracting
+        // lane's (whose order is fixed) in a mixed bundle.
+        size_t ref = 0;
+        while (subtracts != 0 && !(subtracts >> ref & 1)) ++ref;
+        for (size_t l = 0; l < vf; ++l)
+            if (l != ref && commutative(e.fp ? defs[l]->op : slpIntRR(defs[l]->op)) &&
+                likeness(as[ref], bs[l], e) + likeness(bs[ref], as[l], e) >
+                    likeness(as[ref], as[l], e) + likeness(bs[ref], bs[l], e))
+                std::swap(as[l], bs[l]);
         for (const Instruction* d : defs) used_.insert(d);
         const int self = static_cast<int>(t.nodes.size());
         SlpNode n{SlpNodeKind::Op, defs, NO_REG, 0, -1, -1};
         n.packed = packed;
+        n.negated = subtracts;
         t.nodes.push_back(n);
         const int a = node(t, as, why, depth + 1, e);
         if (a < 0) return -1;
@@ -1389,6 +1692,38 @@ struct SlpBlock {
         return self;
     }
 
+    // The lanes `given` as a Transpose node, or -1: lane l is lane k of recorded vector l, the
+    // same k for every lane, the vectors distinct, each with as many lanes as the bundle at the
+    // tree's width and recorded in a block dominating this one (a reduction of four accumulators
+    // read column by column: `v4set(s00[k], s10[k], s20[k], s30[k])`). One node per column.
+    int transposeOf(SlpTree& t, const std::vector<VReg>& given, SlpElem e) {
+        static const bool on = kSlpTranspose.asBool();
+        const size_t vf = given.size();
+        if (!on || vf < 2 || static_cast<int>(vf) * e.bytes != t.width) return -1;
+        std::vector<VReg> vecs;
+        int k = -1;
+        for (VReg g : given) {
+            const SlpLaneOrigin* o = laneOriginOf(fn_, g, *origins_, defIns_);
+            if (!o || !(o->e == e) || o->width != t.width || o->count != static_cast<int>(vf) ||
+                !DominanceAnalysis::dominates(o->where, where_))
+                return -1;
+            if (k >= 0 && o->lane != k) return -1;
+            k = o->lane;
+            if (std::find(vecs.begin(), vecs.end(), o->vec) != vecs.end()) return -1;
+            vecs.push_back(o->vec);
+        }
+        std::vector<SlpShuffleStep> steps;
+        if (!transposeSteps(vf, k, e.bytes, t.width, steps)) return -1;
+        for (size_t i = 0; i < t.nodes.size(); ++i)
+            if (t.nodes[i].kind == SlpNodeKind::Transpose && t.nodes[i].imm == k && t.nodes[i].values == vecs)
+                return static_cast<int>(i);
+        SlpNode n{SlpNodeKind::Transpose, {}, NO_REG, k, -1, -1};
+        n.values = std::move(vecs);
+        n.fromWidth = t.width;
+        t.nodes.push_back(std::move(n));
+        return static_cast<int>(t.nodes.size() - 1);
+    }
+
     // How a bundle of loads lies: one stream with every lane at one address (a splat) or each
     // `step` bytes past the one before (one vector load); else a different stream at lane
     // `breaks`, or scattered.
@@ -1417,6 +1752,77 @@ struct SlpBlock {
         for (size_t i = 0; i < t.nodes.size(); ++i)
             if (const auto* v = valueLanes(t.nodes[i]); v && *v == lanes) return static_cast<int>(i);
         return -1;
+    }
+
+    // Whether a node of this tree reads `load`'s address already: another may read it again (the
+    // overlapping pairs of a cross product), both vector loads where the scalar one was. One
+    // another tree holds may be gone when this one is emitted.
+    static bool loadedBy(const SlpTree& t, const Instruction* load) {
+        static const bool on = kSlpPermute.asBool();
+        return on && std::any_of(t.nodes.begin(), t.nodes.end(), [&](const SlpNode& n) {
+            return readsMemory(n.kind) && std::find(n.lanes.begin(), n.lanes.end(), load) != n.lanes.end();
+        });
+    }
+
+    // `lanes`, each some lane of one node already built, as that node shuffled, or -1. (The node
+    // is never one still being built above this bundle: of its lanes, the first in the block has
+    // no operand computed from another.)
+    int permutedNode(SlpTree& t, const std::vector<const Instruction*>& lanes, SlpElem e) {
+        static const bool on = kSlpPermute.asBool();
+        if (!on) return -1;
+        for (size_t i = 0; i < t.nodes.size(); ++i) {
+            const auto* v = valueLanes(t.nodes[i]);
+            if (!v || !(elemOf(t, t.nodes[i]) == e)) continue;
+            std::vector<int> order;
+            for (const Instruction* d : lanes) {
+                const auto at = std::find(v->begin(), v->end(), d);
+                if (at == v->end()) break;
+                order.push_back(static_cast<int>(at - v->begin()));
+            }
+            if (order.size() == lanes.size()) return permute(t, static_cast<int>(i), order, e);
+        }
+        return -1;
+    }
+
+    // `loads`, one stream's elements in some order: a Load node's lanes shuffled -- one already
+    // built, or, where they are VF neighbours each read once, their own. -1 for any others.
+    int permutedLoads(SlpTree& t, const std::vector<const Instruction*>& loads, SlpElem e) {
+        if (const int p = permutedNode(t, loads, e); p >= 0) return p;
+        static const bool on = kSlpPermute.asBool();
+        if (!on || std::any_of(loads.begin(), loads.end(),
+                               [&](const Instruction* l) { return used_.count(l) && !loadedBy(t, l); }))
+            return -1;
+        std::vector<const Instruction*> sorted = loads;
+        std::sort(sorted.begin(), sorted.end(), [&](const Instruction* x, const Instruction* y) {
+            return slpAddr(*x, defIns_).disp < slpAddr(*y, defIns_).disp;
+        });
+        size_t breaks = 0;
+        if (loadShape(sorted, e.bytes, breaks) != LoadShape::Consecutive) return -1;
+        std::vector<int> order;
+        for (const Instruction* l : loads)
+            order.push_back(static_cast<int>(std::find(sorted.begin(), sorted.end(), l) - sorted.begin()));
+        Op op;
+        int64_t imm;
+        if (!permuteStep(order, e, t.width, op, imm)) return -1;
+        used_.insert(sorted.begin(), sorted.end());
+        t.nodes.push_back({SlpNodeKind::Load, sorted, NO_REG, 0, -1, -1});
+        if (!(e == t.elem)) t.nodes.back().elem = e;
+        return permute(t, static_cast<int>(t.nodes.size() - 1), order, e);
+    }
+
+    // Node `from`'s lanes in `order` as a Permute node, one for each order, or -1 where no one
+    // shuffle makes it.
+    static int permute(SlpTree& t, int from, const std::vector<int>& order, SlpElem e) {
+        Op op;
+        int64_t imm;
+        if (!permuteStep(order, e, t.width, op, imm)) return -1;
+        for (size_t i = 0; i < t.nodes.size(); ++i)
+            if (t.nodes[i].kind == SlpNodeKind::Permute && t.nodes[i].a == from && t.nodes[i].order == order)
+                return static_cast<int>(i);
+        SlpNode n{SlpNodeKind::Permute, {}, NO_REG, 0, from, -1};
+        n.order = order;
+        t.nodes.push_back(std::move(n));
+        return static_cast<int>(t.nodes.size() - 1);
     }
 
     // `cvts`, each a CVTSS2SD of a float load, as one WidenLoad: the loads one stream at
@@ -1452,9 +1858,10 @@ struct SlpBlock {
     // The lanes' values packed into one vector (SlpNodeKind::Gather), where no other node makes
     // one of them: each a register of the lanes' class -- a fused op's memory operand has no
     // value to pack, and is `reason` as a decline. The defs stay; the cost counts the packing.
+    // Lanes under a dword are not packed: an insert each would cost more than any tree saves.
     int gather(SlpTree& t, const std::vector<SlpOperand>& lanes, SlpElem e, const std::string& reason, std::string& why) {
         static const bool on = kSlpGather.asBool();
-        if (!on) {
+        if (!on || narrowLanes(e)) {
             why = reason;
             return -1;
         }
@@ -1468,8 +1875,83 @@ struct SlpBlock {
         }
         SlpNode n{SlpNodeKind::Gather, {}, NO_REG, 0, -1, -1};
         n.values = std::move(vals);
+        n.gathered = reason;
+        n.atEntry = loopDefs_ && std::none_of(n.values.begin(), n.values.end(), [&](VReg v) { return loopDefs_->count(v) != 0; });
         t.nodes.push_back(std::move(n));
         return static_cast<int>(t.nodes.size() - 1);
+    }
+
+    // `lanes`, scalar double loads of no one stream (in this block, or values defined in another:
+    // `loads`), as a GatherLoad node when a lane-user tree is built (settleLoads_), else -1.
+    int gatherLoad(SlpTree& t, const std::vector<SlpOperand>& lanes, const std::vector<const Instruction*>& loads,
+                   SlpElem e) {
+        static const bool on = kSlpTranspose.asBool();
+        if (!on || !settleLoads_ || !e.fp || e.bytes != 8) return -1;
+        for (size_t l = 0; l < lanes.size(); ++l)
+            if (lanes[l].mem || !loads[l] || loads[l]->op != Op::MOVSD_RM || !std::holds_alternative<RegAddr>(memOperand(*loads[l])))
+                return -1;
+        for (size_t i = 0; i < t.nodes.size(); ++i)
+            if (t.nodes[i].kind == SlpNodeKind::GatherLoad && t.nodes[i].lanes == loads) return static_cast<int>(i);
+        t.nodes.push_back({SlpNodeKind::GatherLoad, loads, NO_REG, 0, -1, -1});
+        return static_cast<int>(t.nodes.size() - 1);
+    }
+
+    // A GatherLoad's instructions at W bytes: a load a lane (vmovsd, vmovhpd), then the joins.
+    static int gatherLoadOps(uint8_t W) {
+        return W / 8 + (W == kYmmBytes ? 1 : W == kZmmBytes ? 3 : 0);
+    }
+
+    // Whether every GatherLoad lane reads at `t.emitAt` what its scalar load read: no call, side
+    // effect or write that may meet it between the two, along this block back to the load's, the
+    // way there one predecessor a block (a load in a dominating block reached through a branch).
+    // A store of another base would need a check: no.
+    bool gatherLoadsStay(const SlpTree& t, std::string& why) const {
+        auto clean = [&](const BasicBlock& b, size_t from, size_t to, const Instruction& ld) {
+            for (size_t i = from; i < to; ++i) {
+                const Instruction& x = b.instructions[i];
+                if (isJumpOp(x.op)) continue;   // a block's way out, on the path: it writes nothing
+                if (fencesMove(x)) {
+                    why = "a call or side effect between a gathered load and the tree (" + renderInstr(x) + ")";
+                    return false;
+                }
+                if (isAggregateMemOp(x.op)) {
+                    if (blockOpMeets(x, ld, why)) return false;
+                    continue;
+                }
+                std::set<std::pair<VReg, VReg>> pairs;
+                std::string w;
+                if (writesMemory(x.op) && (mayMeet(x, ld, pairs, w) || !pairs.empty())) {
+                    why = "a store between may meet a gathered load (" + renderInstr(x) + " ; " + renderInstr(ld) + ")";
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (const SlpNode& n : t.nodes) {
+            if (n.kind != SlpNodeKind::GatherLoad) continue;
+            for (const Instruction* ld : n.lanes) {
+                if (const auto it = pos_.find(ld); it != pos_.end()) {
+                    if (!clean(*blk_, it->second + 1, t.emitAt, *ld)) return false;
+                    continue;
+                }
+                if (!clean(*blk_, 0, t.emitAt, *ld)) return false;
+                const CFGBlock* cur = where_;
+                for (int depth = 0;; ++depth) {
+                    if (depth > 16 || cur->predecessors.size() != 1) {
+                        why = "a gathered load no single path reaches the tree from (" + renderInstr(*ld) + ")";
+                        return false;
+                    }
+                    cur = cur->predecessors[0];
+                    const auto& ins = cur->irBlock->instructions;
+                    size_t at = 0;
+                    while (at < ins.size() && &ins[at] != ld) ++at;
+                    const bool here = at < ins.size();
+                    if (!clean(*cur->irBlock, here ? at + 1 : 0, ins.size(), *ld)) return false;
+                    if (here) break;
+                }
+            }
+        }
+        return true;
     }
 
     // The instructions packing a gather node takes (emitTree's): an integer lane's move into an
@@ -1502,6 +1984,18 @@ struct SlpBlock {
         const SlpAddr ax = slpAddr(x, defIns_), ay = slpAddr(y, defIns_);
         if (sameStream(ax, ay)) return bytesOverlap(ax.disp, sx, ay.disp, sy);
         if (accessesSeparated(x, y)) return false;
+        // A local buffer against another, or against a pointer no address of it reached: apart
+        // without a check.
+        {
+            const auto findDef = [&](VReg v) { return defInstrOf(defIns_, v); };
+            std::string frameWhy;
+            if (frameAnswer(InstrAccess::traceAddrOrigin(x, findDef), x.size, InstrAccess::traceAddrOrigin(y, findDef),
+                            y.size, frameWhy) == FrameAnswer::Apart) {
+                CFG_DEBUG_PRINT("Slp", "%s %s: two accesses apart by the frame (%s; %s ; %s)\n", fn_.name.c_str(),
+                                blk_->label.c_str(), frameWhy.c_str(), renderInstr(x).c_str(), renderInstr(y).c_str());
+                return false;
+            }
+        }
         if (!ax.ok || !ay.ok || ax.base == NO_REG || ay.base == NO_REG || ax.base == ay.base) {
             why = "accesses of one base this order cannot tell apart (" + renderInstr(x) + ", " + renderInstr(y) + ")";
             return true;
@@ -1532,16 +2026,55 @@ struct SlpBlock {
         // fully unrolled block's seed streams (96 stores, every window tried) paid a walk of
         // the whole function per rejected window, 1.3 s of SLP in one test's `main`.
         if (!pays(t, static_cast<int>(seed.size()), 1, why)) return fail();
-        if (!liveLanes(t, std::unordered_set<const Instruction*>(seed.begin(), seed.end()), why)) return fail();
-        if (!t.live.empty() && !pays(t, static_cast<int>(seed.size()), 1 + 2 * static_cast<int>(t.live.size()), why)) {
-            why += ", its lanes read past it extracted";
+        int kept = 0;
+        if (!liveLanes(t, std::unordered_set<const Instruction*>(seed.begin(), seed.end()), kept, why)) return fail();
+        if (narrowLanes(t.elem) && !t.live.empty()) {
+            why = "a byte or word lane read past the tree (no extract of one)";
             return fail();
         }
-        // Memory order: every load the tree moves runs at emitAt, and so does every store.
-        // A seed store after a load is the tree's own (`p.x = p.x + q.x`): the vector store
-        // still follows the vector load. One before a load is the loop over the seeds below.
+        if ((!t.live.empty() || kept != 0) &&
+            !pays(t, static_cast<int>(seed.size()) - kept, 1 + 2 * static_cast<int>(t.live.size()), why)) {
+            if (!t.live.empty()) why += ", its lanes read past it extracted";
+            if (kept != 0) why += ", its loads read before it kept";
+            return fail();
+        }
+        // Memory order: every load the tree moves runs right after its last lane (loadAt), every
+        // store at emitAt. A seed store after a load is the tree's own (`p.x = p.x + q.x`): the
+        // vector store still follows the vector load. One before a load is the loop over the seeds
+        // below.
+        t.loadAt.assign(t.nodes.size(), t.emitAt);
+        for (size_t i = 0; i < t.nodes.size(); ++i)
+            if (readsMemory(t.nodes[i].kind)) {
+                size_t at = 0;
+                for (const Instruction* ld : t.nodes[i].lanes) at = std::max(at, pos_.at(ld) + 1);
+                t.loadAt[i] = at;
+            }
         const std::unordered_set<const Instruction*> seeds(seed.begin(), seed.end());
         if (!loadsMayMove(t, seeds, why) || !storesMayMove(t, seeds, "tree", why)) return fail();
+        if (narrowLanes(t.elem) && !loadsForward(t, seeds, why)) return fail();
+        return true;
+    }
+
+    // Whether no Load node reads bytes the block has just stored in smaller pieces: no one store
+    // forwards to such a load, which waits for them all to reach the cache. Sixteen bytes stored
+    // singly to a local and copied back took 38.5 cycles as a vector load and store, 16.5 as
+    // bytes (P-core, 2026-12-23). Once a tree has packed those stores, one of them covers the
+    // load. Asked of narrow lanes: a local of a few wider ones is registers by now.
+    bool loadsForward(const SlpTree& t, const std::unordered_set<const Instruction*>& seeds, std::string& why) const {
+        for (size_t n = 0; n < t.nodes.size(); ++n) {
+            if (t.nodes[n].kind != SlpNodeKind::Load) continue;
+            const SlpAddr load = slpAddr(*t.nodes[n].lanes.front(), defIns_);
+            for (size_t i = t.loadAt[n]; i-- > 0; ) {
+                const Instruction& x = blk_->instructions[i];
+                if (!isMemStore(x.op) || seeds.count(&x)) continue;
+                const SlpAddr st = slpAddr(x, defIns_);
+                const uint8_t bytes = x.size ? x.size : 8;
+                if (!sameStream(st, load) || !bytesOverlap(st.disp, bytes, load.disp, t.width)) continue;
+                if (st.disp <= load.disp && st.disp + bytes >= load.disp + t.width) break;   // it forwards
+                why = "a load of bytes just stored in smaller pieces (" + renderInstr(x) + ")";
+                return false;
+            }
+        }
         return true;
     }
 
@@ -1587,7 +2120,10 @@ struct SlpBlock {
     // A reduction tree's levels interleave, each level's members between the last level's and
     // the next's readers, so neither the first member (whose operands may come later) nor the
     // last (after readers) is a place in general; the caller moves the readers above it.
-    bool buildLaneUsers(const std::vector<const Instruction*>& members, size_t latest, SlpTree& t, std::string& why) {
+    // `join` is the instructions the caller adds to put the lanes back together (a sum's).
+    // `loopDefs`, when not null, lets it gather values the loop around the block does not define.
+    bool buildLaneUsers(const std::vector<const Instruction*>& members, size_t latest, int join,
+                        const std::unordered_set<VReg>* loopDefs, SlpTree& t, std::string& why) {
         const std::unordered_set<const Instruction*> before = used_;
         auto fail = [&] {
             used_ = before;
@@ -1595,7 +2131,11 @@ struct SlpBlock {
         };
         std::vector<SlpOperand> values(members.size());
         for (size_t l = 0; l < members.size(); ++l) values[l].v = members[l]->rd;
+        settleLoads_ = true;
+        loopDefs_ = loopDefs;
         t.root = node(t, values, why, 0);
+        settleLoads_ = false;
+        loopDefs_ = nullptr;
         if (t.root < 0) return fail();
         const SlpNode& root = t.nodes[static_cast<size_t>(t.root)];
         if (root.kind != SlpNodeKind::Op || root.lanes != members) {
@@ -1616,7 +2156,12 @@ struct SlpBlock {
         for (const SlpNode& n : t.nodes) {
             if (n.kind == SlpNodeKind::Load || n.kind == SlpNodeKind::SplatLoad || n.kind == SlpNodeKind::WidenLoad)
                 for (const Instruction* ld : n.lanes) after(ld);
+            if (n.kind == SlpNodeKind::GatherLoad)   // this block's loads: read again after them
+                for (const Instruction* ld : n.lanes)
+                    if (pos_.count(ld)) after(ld);
             if (n.kind == SlpNodeKind::Splat || n.kind == SlpNodeKind::Lanes) after(inBlock(n.value));
+            if (n.kind == SlpNodeKind::Transpose)
+                for (VReg v : n.values) after(inBlock(v));
         }
         if (earliest > latest) {
             why = "no place before the block's end";
@@ -1625,12 +2170,17 @@ struct SlpBlock {
         t.emitAt = earliest;
         // The scalars read their lanes out of the vectors: every lane but lane 0 of a Lanes leaf
         // is a shuffle the vector form does not take (a reduction's last half level is 2 adds
-        // and 3 shuffles against one extract and one op).
+        // and 3 shuffles against one extract and one op). A Transpose leaf's scalars are lane k
+        // of each of its vectors, each extracted as emitExtractLane does.
         int shuffles = 0;
-        for (const SlpNode& n : t.nodes)
+        for (const SlpNode& n : t.nodes) {
             if (n.kind == SlpNodeKind::Lanes) shuffles += static_cast<int>(members.size()) - 1;
-        if (!pays(t, shuffles, 0, why) || !readOnlyBy(t, {}, t.root, false, why) || !loadsMayMove(t, {}, why) ||
-            !unchecked(t, why))
+            if (n.kind == SlpNodeKind::Transpose)
+                shuffles += static_cast<int>(n.values.size()) *
+                            extractLaneOps(static_cast<int>(n.imm), elemOf(t, n).bytes == 8, n.fromWidth);
+        }
+        if (!pays(t, shuffles, join, why) || !readOnlyBy(t, {}, t.root, false, why) || !loadsMayMove(t, {}, why) ||
+            !gatherLoadsStay(t, why) || !unchecked(t, why))
             return fail();
         return true;
     }
@@ -1649,8 +2199,8 @@ struct SlpBlock {
     // and repacked that vector's own extracts.
     static bool noGather(const SlpTree& t, std::string& why) {
         for (const SlpNode& n : t.nodes)
-            if (n.kind == SlpNodeKind::Gather) {
-                why = "a gathered operand (its lanes may be a vector after another bundle)";
+            if (n.kind == SlpNodeKind::Gather && !n.atEntry) {
+                why = "a gathered operand (its lanes may be a vector after another bundle): " + n.gathered;
                 return false;
             }
         return true;
@@ -1691,6 +2241,13 @@ struct SlpBlock {
                 }
             }
         }
+        for (const SlpNode& n : t.nodes)
+            for (VReg u : scalarReads(n))
+                if (computed.count(valueRoot(u, t.elem))) {
+                    why = "a lane value the tree's own splat or gather reads (v" +
+                          std::to_string(static_cast<int>(u.num())) + ")";
+                    return false;
+                }
         return true;
     }
 
@@ -1738,63 +2295,104 @@ struct SlpBlock {
     // A store tree's lanes read past it (t.live, GCC's live lanes): each lane a scalar outside the
     // tree and its seeds reads is read past the tree's place -- later in this block, or in a block
     // its def dominates -- directly or through register copies, which are the lane too (deleted
-    // with the tree, their names extracted). A read before the place has no extract to take, and
-    // declines (GCC keeps the scalar code computing it there instead).
-    bool liveLanes(SlpTree& t, std::unordered_set<const Instruction*> members, std::string& why) const {
+    // with the tree, their names extracted). A read before the place has no extract to take. A
+    // Load leaf's lane read there (a norm computed from the components the tree then scales)
+    // keeps its scalar load and that load's copies for every reader outside the tree, the
+    // vector load reading the same bytes again; `kept` counts those loads, which the tree does
+    // not replace. Any other lane read before the place declines (GCC keeps the scalar code
+    // computing it there instead).
+    bool liveLanes(SlpTree& t, std::unordered_set<const Instruction*> members, int& kept, std::string& why) const {
         std::unordered_map<VReg, std::pair<int, int>> laneOf;   // a scalar holding a lane: (node, lane)
+        std::unordered_map<VReg, const Instruction*> lanesLoad;   // such a scalar -> the leaf load it is, or a copy of
         for (size_t i = 0; i < t.nodes.size(); ++i) {
             for (const Instruction* d : replacedBy(t.nodes[i])) members.insert(d);
             if (const auto* v = valueLanes(t.nodes[i]))
-                for (size_t l = 0; l < v->size(); ++l) laneOf[(*v)[l]->rd] = {static_cast<int>(i), static_cast<int>(l)};
-        }
-        std::unordered_set<const Instruction*> copies;
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (const BasicBlock* b : allBlocks())
-                for (const Instruction& in : b->instructions) {
-                    if (members.count(&in) || copies.count(&in) || !isRegToRegMove(in.op) || in.rd == NO_REG) continue;
-                    auto it = laneOf.find(in.rs1);
-                    if (it == laneOf.end()) continue;
-                    laneOf[in.rd] = it->second;
-                    copies.insert(&in);
-                    grew = true;
+                for (size_t l = 0; l < v->size(); ++l) {
+                    const Instruction* d = (*v)[l];
+                    laneOf[d->rd] = {static_cast<int>(i), static_cast<int>(l)};
+                    if (t.nodes[i].kind == SlpNodeKind::Load && isMemLoad(d->op) &&
+                        (isPlainFpMove(d->op) || d->op == Op::MOV_RM))
+                        lanesLoad[d->rd] = d;
                 }
         }
+        std::unordered_map<const Instruction*, const Instruction*> copies;   // a lane's copy -> its leaf load, or null
+        std::vector<VReg> lanes;   // laneOf's scalars, its copies' as they are found
+        for (const auto& [v, at] : laneOf) lanes.push_back(v);
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const VReg v = lanes[i];
+            for (const Reader& r : readersOf(v)) {
+                const Instruction& in = *r.in;
+                if (members.count(&in) || copies.count(&in) || !isRegToRegMove(in.op) || in.rd == NO_REG || in.rs1 != v)
+                    continue;
+                laneOf[in.rd] = laneOf.at(v);
+                const auto ld = lanesLoad.find(v);
+                copies[&in] = ld == lanesLoad.end() ? nullptr : ld->second;
+                if (ld != lanesLoad.end()) lanesLoad[in.rd] = ld->second;
+                lanes.push_back(in.rd);
+            }
+        }
         std::set<VReg> read;
-        for (const BasicBlock* b : allBlocks())
-            for (const Instruction& in : b->instructions) {
+        std::unordered_set<const Instruction*> keptLoads;
+        for (VReg u : lanes)
+            for (const Reader& r : readersOf(u)) {
+                const Instruction& in = *r.in;
                 if (members.count(&in) || copies.count(&in)) continue;
-                VRegList uses;
-                InstrAccess::getUses(in, uses);
-                if (in.op == OpRegistry::PHI) uses.insert(uses.end(), in.callArgs.begin(), in.callArgs.end());
-                for (VReg u : uses) {
-                    if (!laneOf.count(u)) continue;
-                    if (b == blk_ && pos_.at(&in) < t.emitAt) {
+                if (r.block == blk_ && pos_.at(&in) < t.emitAt) {
+                    const auto ld = lanesLoad.find(u);
+                    if (ld == lanesLoad.end() || !kSlpKeepReadLoads) {
                         why = "a lane value read before the tree's place (" + renderInstr(in) + ")";
                         return false;
                     }
-                    read.insert(u);
+                    keptLoads.insert(ld->second);
+                    continue;
                 }
+                read.insert(u);
             }
+        // With a lane read past it the tree deletes its scalars, and its own splats and gathers
+        // read scalars too: a Load leaf's lane one packs keeps its load, as an early reader's
+        // does; a computed lane declines (the loop graph's rule, its own reads as shared ones).
+        if (!read.empty())
+            for (const SlpNode& n : t.nodes)
+                for (VReg u : scalarReads(n)) {
+                    if (!laneOf.count(u)) continue;
+                    const auto ld = lanesLoad.find(u);
+                    if (ld == lanesLoad.end()) {
+                        why = "a lane the tree's own splat or gather reads (v" + std::to_string(static_cast<int>(u.num())) + ")";
+                        return false;
+                    }
+                    keptLoads.insert(ld->second);
+                }
         t.live.clear();
-        for (VReg v : read) t.live.push_back({v, laneOf.at(v).first, laneOf.at(v).second});
+        for (VReg v : read) {
+            const auto ld = lanesLoad.find(v);
+            if (ld != lanesLoad.end() && keptLoads.count(ld->second)) continue;   // its scalar stays
+            t.live.push_back({v, laneOf.at(v).first, laneOf.at(v).second});
+        }
+        for (const Instruction* d : keptLoads) members.erase(d);
         t.dead = std::move(members);
-        t.dead.insert(copies.begin(), copies.end());
+        for (const auto& [copy, load] : copies)
+            if (!load || !keptLoads.count(load)) t.dead.insert(copy);
+        kept = static_cast<int>(keptLoads.size());
         return true;
     }
 
     // The scalar instructions the tree's nodes replace, and the vector ones they take. The
     // carried phis cost nothing a pass: the vector phi replaces them. A compare's mask is its
-    // select's: the select takes two (the mask and the blend), the compare none.
+    // select's: the select takes two (the mask and the blend), the compare none. Transpose
+    // columns of one square share their unpcks: each distinct shuffle counts once.
     static void nodeCost(const SlpTree& t, int& scalar, int& vector) {
+        std::unordered_set<const Instruction*> replaced;   // a load two nodes read goes once
         for (const SlpNode& n : t.nodes) {
-            scalar += static_cast<int>(replacedBy(n).size());
-            if (n.kind == SlpNodeKind::Gather) vector += gatherCost(t, elemOf(t, n), n.values.size());
+            for (const Instruction* d : replacedBy(n)) scalar += replaced.insert(d).second ? 1 : 0;
+            if (n.kind == SlpNodeKind::Gather) vector += n.atEntry ? 0 : gatherCost(t, elemOf(t, n), n.values.size());
             else if (n.kind == SlpNodeKind::WidenLoad) vector += 2;   // the load and the conversion
+            else if (n.kind == SlpNodeKind::GatherLoad) vector += gatherLoadOps(t.width);
             else if (n.kind == SlpNodeKind::Lanes) vector += n.imm != 0 ? 1 : 0;   // a high half's extract
             else if (n.kind == SlpNodeKind::Select) vector += 2;
-            else if (n.kind != SlpNodeKind::Carried && n.kind != SlpNodeKind::Cmp) vector += 1;
+            else if (n.kind != SlpNodeKind::Carried && n.kind != SlpNodeKind::Cmp && n.kind != SlpNodeKind::Transpose)
+                vector += n.negated != 0 ? 2 : 1;   // the lanes' signs flipped, then the add
         }
+        vector += static_cast<int>(transposeShuffles(t).size());   // each shared shuffle once
     }
 
     // Every load the tree moves runs at emitAt: nothing between a load and there may call out,
@@ -1804,10 +2402,90 @@ struct SlpBlock {
     // own stack arguments, which the stores before it just wrote, among them) or has a side effect
     // other than a store's write, which the address overlap decides, or a register compare's
     // flags, which no memory access reads.
+    // A block op (MEM_ZERO / MEM_FILL / MEM_COPY) is not a fence either: its side effect is its
+    // scratch def's (op_registry: `side` keeps DCE off it), and the memory it writes or reads is
+    // decided by blockOpMeets.
     static bool fencesMove(const Instruction& x) {
         const bool flagsOnly =
             (InstrAccess::isCompareOnly(x.op) || InstrAccess::isFpCompareOnly(x.op)) && !accessesMemory(x.op);
-        return InstrAccess::entersOtherCode(x.op) || (InstrAccess::hasSideEffects(x.op) && !isMemStore(x.op) && !flagsOnly);
+        return InstrAccess::entersOtherCode(x.op) ||
+               (InstrAccess::hasSideEffects(x.op) && !isMemStore(x.op) && !flagsOnly && !isAggregateMemOp(x.op));
+    }
+
+    // Whether the block op `x` may touch the bytes the access `y` touches, in a way their order
+    // decides: its destination against any `y`, and MEM_COPY's source against a `y` that writes.
+    // Proved apart only without a runtime check: two parts of one slot by their byte ranges, two
+    // slots, or a slot no pointer can reach against a pointer (EscapeInfo::pointerMayReachSlot).
+    // Never a base pair: loop versioning's ranges count only memory-operand accesses at their
+    // own size, so a check it took would leave the block's extent out.
+    bool blockOpMeets(const Instruction& x, const Instruction& y, std::string& why) const {
+        const int64_t extent = aggregateExtent(x);
+        const char* part = "destination";
+        bool meets = regionMeets(x.rs1, extent, y, why);
+        if (!meets && isAggregateCopy(x.op) && writesMemory(y.op)) {
+            part = "source";
+            meets = regionMeets(x.rs2, extent, y, why);
+        }
+        if (meets) {
+            why = std::string("a block op's ") + part + " may meet an access the tree moves (" + why + "; " +
+                  renderInstr(x) + " ; " + renderInstr(y) + ")";
+            return true;
+        }
+        CFG_DEBUG_PRINT("Slp", "%s %s: a block op apart from an access the tree moves (%s; %s ; %s)\n",
+                        fn_.name.c_str(), blk_->label.c_str(), why.c_str(), renderInstr(x).c_str(),
+                        renderInstr(y).c_str());
+        why.clear();
+        return false;
+    }
+
+    // Whether [reg, reg + extent) (extent < 0: unknown) may overlap what `y` accesses, with the
+    // reason in `why` either way. Two pointers meet: a block op takes no runtime check.
+    bool regionMeets(VReg reg, int64_t extent, const Instruction& y, std::string& why) const {
+        const auto findDef = [&](VReg v) { return defInstrOf(defIns_, v); };
+        return frameAnswer(InstrAccess::traceRegAddrOrigin(reg, findDef), extent,
+                           InstrAccess::traceAddrOrigin(y, findDef), y.size, why) != FrameAnswer::Apart;
+    }
+
+    // Two accesses' addresses against the frame. Apart: the slot facts prove them disjoint (two
+    // slots, two ranges of one slot, or a slot no pointer reaches against a pointer). Meets: one
+    // slot, overlapping or not known to be apart (a size < 1 is not known), or a slot against a
+    // pointer that may reach it. Unknown: neither is a slot, a question for a runtime check. Only
+    // a slot against a pointer asks for the escape facts.
+    enum class FrameAnswer : uint8_t { Apart, Meets, Unknown };
+    FrameAnswer frameAnswer(const InstrAccess::AddrOrigin& p, int64_t pBytes, const InstrAccess::AddrOrigin& q,
+                            int64_t qBytes, std::string& why) const {
+        if (p.frameSlot >= 0 && q.frameSlot >= 0) {
+            if (p.frameSlot != q.frameSlot) {
+                why = "two slots";
+                return FrameAnswer::Apart;
+            }
+            if (pBytes < 1 || qBytes < 1 || p.index.origin != NO_REG || q.index.origin != NO_REG) {
+                why = "one slot, a range not known";
+                return FrameAnswer::Meets;
+            }
+            const bool overlap = p.byteOffset < q.byteOffset + qBytes && q.byteOffset < p.byteOffset + pBytes;
+            why = overlap ? "one slot, overlapping bytes" : "one slot, apart";
+            return overlap ? FrameAnswer::Meets : FrameAnswer::Apart;
+        }
+        if (p.frameSlot >= 0) return pointerMayReach(p.frameSlot, q.baseReg, why) ? FrameAnswer::Meets : FrameAnswer::Apart;
+        if (q.frameSlot >= 0) return pointerMayReach(q.frameSlot, p.baseReg, why) ? FrameAnswer::Meets : FrameAnswer::Apart;
+        why = "two pointers";
+        return FrameAnswer::Unknown;
+    }
+
+    bool pointerMayReach(int32_t slot, VReg ptr, std::string& why) const {
+        if (ptr == NO_REG || !x64::isVirtualReg(ptr) || ptr.num() >= mem_.watermark()) {
+            why = "a pointer the slot facts do not name";
+            return true;
+        }
+        const EscapeInfo* esc = mem_.esc();
+        if (!esc) {
+            why = "no frame-slot facts";
+            return true;
+        }
+        const bool reach = esc->pointerMayReachSlot(slot, ptr);
+        why = reach ? "a pointer that may reach the slot" : "a slot no pointer reaches";
+        return reach;
     }
 
     // Whether every store in `seeds` may move down to `t.emitAt`, where the vector store runs: no
@@ -1825,6 +2503,10 @@ struct SlpBlock {
                           renderInstr(x) + ")";
                     return false;
                 }
+                if (isAggregateMemOp(x.op)) {
+                    if (blockOpMeets(x, *st, why)) return false;
+                    continue;
+                }
                 // (accessesMemory, not isMemLoad: a fused `add r, [m]` reads too.)
                 if (!(accessesMemory(x.op) || writesMemory(x.op))) continue;
                 if (mayMeet(x, *st, t.pairs, why)) {
@@ -1837,16 +2519,21 @@ struct SlpBlock {
     }
 
     bool loadsMayMove(SlpTree& t, const std::unordered_set<const Instruction*>& seeds, std::string& why) const {
-        for (const SlpNode& n : t.nodes) {
-            if (n.kind != SlpNodeKind::Load && n.kind != SlpNodeKind::SplatLoad && n.kind != SlpNodeKind::WidenLoad)
-                continue;
+        for (size_t ni = 0; ni < t.nodes.size(); ++ni) {
+            const SlpNode& n = t.nodes[ni];
+            if (!readsMemory(n.kind)) continue;
+            const size_t until = loadPlace(t, ni);
             for (const Instruction* ld : n.lanes)
-                for (size_t i = pos_.at(ld) + 1; i < t.emitAt; ++i) {
+                for (size_t i = pos_.at(ld) + 1; i < until; ++i) {
                     const Instruction& x = blk_->instructions[i];
                     if (seeds.count(&x)) continue;
                     if (fencesMove(x)) {
                         why = "a call or side effect between a load and where its tree runs (" + renderInstr(x) + ")";
                         return false;
+                    }
+                    if (isAggregateMemOp(x.op)) {
+                        if (blockOpMeets(x, *ld, why)) return false;
+                        continue;
                     }
                     if (writesMemory(x.op) && mayMeet(x, *ld, t.pairs, why)) {
                         if (why.empty())
@@ -1873,19 +2560,49 @@ struct SlpBlock {
             const VReg x = work.back();
             work.pop_back();
             if (!seen.insert(x).second) continue;
-            for (const BasicBlock* b : allBlocks())
-                for (const Instruction& in : b->instructions) {
-                    if (members.count(&in)) continue;
-                    VRegList uses;
-                    InstrAccess::getUses(in, uses);
-                    if (std::find(uses.begin(), uses.end(), x) == uses.end()) continue;
-                    if (!isRegToRegMove(in.op) || in.rd == NO_REG) return true;
-                    work.push_back(in.rd);
-                }
+            for (const Reader& r : readersOf(x)) {
+                if (members.count(r.in)) continue;
+                if (!isRegToRegMove(r.in->op) || r.in->rd == NO_REG) return true;
+                work.push_back(r.in->rd);
+            }
         }
         return false;
     }
+
+    // An instruction reading a value, a phi's operands included, and its block.
+    struct Reader {
+        const BasicBlock* block;
+        const Instruction* in;
+    };
+
+    // The function's readers of `v`. Indexed when first asked: the function does not change under
+    // an SlpBlock (slpBlock makes a new one after each tree), and a scan of it for each candidate
+    // tree was 25 of the 38 s of a 1,974-row table's initializer.
+    const std::vector<Reader>& readersOf(VReg v) const {
+        if (!readers_) {
+            readers_.emplace();
+            for (const BasicBlock* b : allBlocks())
+                for (const Instruction& in : b->instructions) {
+                    VRegList uses;
+                    InstrAccess::getUses(in, uses);
+                    for (VReg u : uses) (*readers_)[u].push_back({b, &in});
+                }
+        }
+        static const std::vector<Reader> none;
+        const auto it = readers_->find(v);
+        return it == readers_->end() ? none : it->second;
+    }
+
+    mutable std::optional<std::unordered_map<VReg, std::vector<Reader>>> readers_;
 };
+
+// The field tag of one access made of these: their common field at the vector's width, or 0.
+static uint32_t commonFieldTag(const std::vector<const Instruction*>& lanes, uint8_t width) {
+    const uint32_t tag = lanes.front()->fieldTag;
+    for (const Instruction* in : lanes)
+        if (in->fieldTag != tag) return 0;
+    return fieldTagOfWidth(tag, width);
+}
 
 // The tree as vector code at its last store's place; the scalar stores go, and the scalar
 // code that fed them is left to DCE.
@@ -1907,17 +2624,23 @@ Instruction slpLoadFrom(const Instruction& lane, Op op, VReg rd, uint8_t size) {
 }
 
 // The tree's nodes as vector code into `out`, operands first; `vec` holds each node's vector,
-// and a node already set there (a Carried node's vector phi) is not emitted.
-void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<VReg>& vec) {
+// and a node already set there (a Carried node's vector phi) is not emitted. With `placed` (one
+// entry a node), a node that reads memory goes there instead, for its own place (t.loadAt).
+void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<VReg>& vec,
+               std::vector<InstrVec>* placed) {
     const uint8_t W = t.width;
-    // An element in an XMM's lane 0 into every lane: vbroadcastss for 4 bytes (any width),
-    // vbroadcastsd for 8 at 32, `vunpcklpd x, x` for 8 at 16 (vbroadcastsd has no xmm form).
+    // An element in an XMM's lane 0 into every lane: vpbroadcastb / vpbroadcastw / vbroadcastss
+    // for 1, 2 and 4 bytes (any width), vbroadcastsd for 8 at 32, `vunpcklpd x, x` for 8 at 16
+    // (vbroadcastsd has no xmm form).
     auto splatXmm = [&](SlpElem e, VReg x, VReg rd) {
         if (e.bytes == 8 && W == kXmmBytes) {
             out.push_back(vop(Op::VUNPCKLPD_RR, rd, x, x, kXmmBytes));
             return;
         }
-        Instruction b{e.bytes == 4 ? Op::VBROADCASTSS_RR : Op::VBROADCASTSD_RR};
+        Instruction b{e.bytes == 1   ? Op::VPBROADCASTB_RR
+                      : e.bytes == 2 ? Op::VPBROADCASTW_RR
+                      : e.bytes == 4 ? Op::VBROADCASTSS_RR
+                                     : Op::VBROADCASTSD_RR};
         b.rd = rd;
         b.rs1 = x;
         b.size = W;
@@ -1927,13 +2650,59 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
         Instruction mv{e.bytes == 8 ? Op::VMOVQ_XR : Op::VMOVD_XR};
         mv.rd = minter.mintVector(kXmmBytes);
         mv.rs1 = g;
-        mv.size = e.bytes;
+        mv.size = e.bytes == 8 ? 8 : 4;   // a lane under a dword rides in the dword's low bytes
         out.push_back(mv);
         return mv.rd;
+    };
+    // One xmm per 128-bit lane (`parts`, low first) into the W-byte `rd`: vinsertf128 at a ymm;
+    // at a zmm two ymm, then the high one into its upper half.
+    auto joinParts = [&](const std::vector<VReg>& parts, VReg rd) {
+        auto ymmOf = [&](VReg lo, VReg hi, VReg into) {
+            Instruction ins = vop(Op::VINSERTF128_RRRI, into, lo, hi, kYmmBytes);
+            ins.imm = 1;
+            out.push_back(ins);
+        };
+        if (W == kYmmBytes) {
+            ymmOf(parts[0], parts[1], rd);
+            return;
+        }
+        if (W != kZmmBytes) throw std::logic_error("emitNodes: 128-bit parts joined into " + std::to_string(W) + " bytes");
+        const VReg lo = minter.mintVector(kYmmBytes), hi = minter.mintVector(kYmmBytes);
+        ymmOf(parts[0], parts[1], lo);
+        ymmOf(parts[2], parts[3], hi);
+        Instruction ins = vop(Op::VINSERTF64X4_RRRI, rd, lo, hi, kZmmBytes);
+        ins.imm = 1;
+        out.push_back(ins);
+    };
+    // Node `i`'s vector with the lanes in `lanes` (a bit each) negated. A product no other node
+    // reads is made again from a factor negated, so FpContract still fuses it into the add; the
+    // plain one is left to DCE, or to a lane extracted from it.
+    auto negatedLanes = [&](int i, uint32_t lanes) {
+        const SlpNode& p = t.nodes[static_cast<size_t>(i)];
+        const int per = elemOf(t, p).bytes / 4;
+        int64_t signs = 0;
+        for (int l = 0; l < W / (4 * per); ++l)
+            if (lanes >> l & 1) signs |= int64_t{1} << (per * l + per - 1);   // the element's top dword
+        auto flip = [&](VReg x) {
+            Instruction v = vop(Op::VXORPS_SIGNS_RC, minter.mintVector(W), x, NO_REG, W);
+            v.imm = signs;
+            out.push_back(v);
+            return v.rd;
+        };
+        int readers = 0;
+        for (const SlpNode& n : t.nodes) readers += (n.a == i ? 1 : 0) + (n.b == i ? 1 : 0) + (n.c == i ? 1 : 0);
+        const bool product = p.kind == SlpNodeKind::Op && (p.packed == Op::VMULPD_RR || p.packed == Op::VMULPS_RR);
+        if (!product || readers != 1) return flip(vec[static_cast<size_t>(i)]);
+        Instruction m = vop(p.packed, minter.mintVector(W), flip(vec[static_cast<size_t>(p.a)]),
+                            vec[static_cast<size_t>(p.b)], W);
+        m.flags |= p.lanes[0]->flags & FLAG_FP_UNFUSED;
+        out.push_back(m);
+        return m.rd;
     };
     // Operands before their users, each node once (a node two others read is reached twice); a
     // loop body's graph from each of its roots.
     std::vector<int> order;
+    std::unordered_map<std::string, VReg> shuffled;   // a Transpose step's key: its result
     std::vector<char> seen(t.nodes.size(), 0);
     std::function<void(int)> post = [&](int i) {
         if (seen[static_cast<size_t>(i)]) return;
@@ -1944,6 +2713,7 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
             post(n.a);
             if (n.b >= 0) post(n.b);   // a shift has one operand
         }
+        if (n.kind == SlpNodeKind::Permute) post(n.a);
         order.push_back(i);
     };
     if (t.root >= 0) post(t.root);
@@ -1952,6 +2722,7 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
         if (vec[static_cast<size_t>(i)] != NO_REG) continue;
         const SlpNode& n = t.nodes[static_cast<size_t>(i)];
         const SlpElem e = elemOf(t, n);
+        const size_t mark = out.size();
         if (n.kind == SlpNodeKind::Cmp) continue;   // its mask is each select's
         if (n.kind == SlpNodeKind::Select) {        // the condition's mask, then a blend
             const SlpNode& c = t.nodes[static_cast<size_t>(n.c)];
@@ -1999,6 +2770,27 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
             vec[static_cast<size_t>(i)] = rd;
             continue;
         }
+        if (n.kind == SlpNodeKind::Transpose) {   // its shuffles, each shared one emitted once
+            std::vector<SlpShuffleStep> steps;
+            if (!transposeSteps(n.values.size(), static_cast<int>(n.imm), e.bytes, W, steps))
+                throw std::logic_error("emitNodes: a Transpose node of a shape transposeSteps has no form for");
+            const std::vector<std::string> keys = transposeStepKeys(n.values, steps);
+            std::vector<VReg> got(steps.size(), NO_REG);
+            auto operand = [&](int x) { return x >= 0 ? n.values[static_cast<size_t>(x)] : got[static_cast<size_t>(~x)]; };
+            for (size_t s = 0; s < steps.size(); ++s) {
+                if (const auto it = shuffled.find(keys[s]); it != shuffled.end()) {
+                    got[s] = it->second;
+                    continue;
+                }
+                Instruction sh = vop(steps[s].op, minter.mintVector(steps[s].size), operand(steps[s].a),
+                                     operand(steps[s].b), steps[s].size);
+                sh.imm = steps[s].imm;
+                out.push_back(sh);
+                got[s] = shuffled[keys[s]] = sh.rd;
+            }
+            vec[static_cast<size_t>(i)] = got.back();
+            continue;
+        }
         if (n.kind == SlpNodeKind::Lanes) {   // the vector the lanes are, or its high half
             if (n.imm == 0) {
                 vec[static_cast<size_t>(i)] = n.value;
@@ -2020,8 +2812,19 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
                 out.push_back(slpLoadFrom(*n.lanes.front(),
                                           e.fp ? (e.bytes == 8 ? Op::VMOVUPD_RM : Op::VMOVUPS_RM) : Op::VMOVDQU_RM,
                                           rd, W));
+                out.back().fieldTag = commonFieldTag(n.lanes, W);
                 break;
-            case SlpNodeKind::SplatLoad: {   // the element into lane 0, then everywhere
+            case SlpNodeKind::SplatLoad: {   // broadcast, or the element into lane 0, then everywhere
+                if (isPlainFpMove(n.lanes.front()->op) && (W >= kYmmBytes || e.bytes == 4)) {
+                    out.push_back(slpLoadFrom(*n.lanes.front(), broadcastLoadOf(n.lanes.front()->op), rd, W));
+                    break;
+                }
+                if (narrowLanes(e)) {   // no scalar XMM load of a byte or a word: through a GPR
+                    const VReg g = minter.mint(8, false);
+                    out.push_back(slpLoadFrom(*n.lanes.front(), Op::MOVX_RM, g, e.bytes));
+                    splatXmm(e, gprToXmm(e, g), rd);
+                    break;
+                }
                 const VReg x = minter.mintVector(kXmmBytes);
                 out.push_back(slpLoadFrom(*n.lanes.front(), e.bytes == 8 ? Op::VMOVSD_RM : Op::VMOVSS_RM, x, e.bytes));
                 splatXmm(e, x, rd);
@@ -2042,7 +2845,8 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
                     v.imm = n.imm;
                     out.push_back(v);
                 } else {
-                    Instruction v = vop(n.packed, rd, vec[static_cast<size_t>(n.a)], vec[static_cast<size_t>(n.b)], W);
+                    const VReg y = n.negated != 0 ? negatedLanes(n.b, n.negated) : vec[static_cast<size_t>(n.b)];
+                    Instruction v = vop(n.packed, rd, vec[static_cast<size_t>(n.a)], y, W);
                     v.flags |= n.lanes[0]->flags & FLAG_FP_UNFUSED;   // the lanes agree (node)
                     out.push_back(v);
                 }
@@ -2062,21 +2866,7 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
                 if (e.bytes == 4) pairUp(Op::VUNPCKLPS_RR);
                 if (W == kYmmBytes || W == kZmmBytes) {
                     pairUp(Op::VUNPCKLPD_RR);   // one xmm per 128-bit lane
-                    auto ymmOf = [&](VReg lo, VReg hi, VReg into) {
-                        Instruction ins = vop(Op::VINSERTF128_RRRI, into, lo, hi, kYmmBytes);
-                        ins.imm = 1;
-                        out.push_back(ins);
-                    };
-                    if (W == kYmmBytes) {
-                        ymmOf(parts[0], parts[1], rd);
-                    } else {   // two ymm, then the high one into the zmm's upper half
-                        const VReg lo = minter.mintVector(kYmmBytes), hi = minter.mintVector(kYmmBytes);
-                        ymmOf(parts[0], parts[1], lo);
-                        ymmOf(parts[2], parts[3], hi);
-                        Instruction ins = vop(Op::VINSERTF64X4_RRRI, rd, lo, hi, kZmmBytes);
-                        ins.imm = 1;
-                        out.push_back(ins);
-                    }
+                    joinParts(parts, rd);
                 } else {
                     // An xmm: two qwords (two f64, or the f32 pairs) into one.
                     if (parts.size() != 2)
@@ -2084,6 +2874,20 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
                                                " lanes");
                     out.push_back(vop(Op::VUNPCKLPD_RR, rd, parts[0], parts[1], kXmmBytes));
                 }
+                break;
+            }
+            case SlpNodeKind::GatherLoad: {   // gatherLoadOps's: each pair of doubles into an xmm, joined
+                std::vector<VReg> parts;
+                for (size_t k = 0; k + 1 < n.lanes.size(); k += 2) {
+                    const VReg lo = minter.mintVector(kXmmBytes);
+                    out.push_back(slpLoadFrom(*n.lanes[k], Op::VMOVSD_RM, lo, 8));
+                    Instruction hi = slpLoadFrom(*n.lanes[k + 1], Op::VMOVHPD_RM_MEM,
+                                                 W == kXmmBytes ? rd : minter.mintVector(kXmmBytes), 8);
+                    hi.rs1 = lo;
+                    out.push_back(hi);
+                    parts.push_back(hi.rd);
+                }
+                if (W != kXmmBytes) joinParts(parts, rd);
                 break;
             }
             case SlpNodeKind::WidenLoad: {   // the floats as one vector of half the width, each widened
@@ -2097,30 +2901,56 @@ void emitNodes(const SlpTree& t, VRegMinter& minter, InstrVec& out, std::vector<
                 throw std::logic_error("emitNodes: a carried node without its vector phi");
             case SlpNodeKind::Lanes:
                 throw std::logic_error("emitNodes: a Lanes node reached the emitter");
+            case SlpNodeKind::Permute: {
+                Op op;
+                int64_t imm;
+                if (!permuteStep(n.order, e, W, op, imm))
+                    throw std::logic_error("emitNodes: a Permute node of an order permuteStep has no form for");
+                const VReg from = vec[static_cast<size_t>(n.a)];
+                Instruction v = vop(op, rd, from, op == Op::VSHUFPS_RRRI ? from : NO_REG, W);
+                v.imm = imm;
+                out.push_back(v);
+                break;
+            }
+            case SlpNodeKind::Transpose:
+                throw std::logic_error("emitNodes: a Transpose node reached the switch");
             case SlpNodeKind::Cmp:
             case SlpNodeKind::Select:
                 throw std::logic_error("emitNodes: a compare or select reached the switch");
         }
         vec[static_cast<size_t>(i)] = rd;
+        if (placed && readsMemory(n.kind)) {   // its own place, not with the rest
+            const auto from = out.begin() + static_cast<std::ptrdiff_t>(mark);
+            (*placed)[static_cast<size_t>(i)].assign(from, out.end());
+            out.erase(from, out.end());
+        }
     }
 }
 
 VReg extractLane(VReg vec, int lane, SlpElem e, uint8_t W, VRegMinter& minter, InstrVec& out, VReg like);
 
-// The tree at its last store's place, the scalar stores gone. With lanes read past it (t.live),
-// each is extracted after the vector store, recorded (origins), its readers renamed to it, and the
-// scalar code the tree replaces deleted; else that code is left to DCE.
+// The tree at its last store's place, its loads each at its own (t.loadAt), the scalar stores
+// gone. With lanes read past it (t.live), each is extracted after the vector store, recorded
+// (origins), its readers renamed to it, and the scalar code the tree replaces deleted; else that
+// code is left to DCE.
 void emitTree(CFG& cfg, BasicBlock* blk, const CFGBlock* where, const SlpTree& t, VRegMinter& minter,
               SlpLaneOrigins& origins) {
     InstrVec out;
     std::vector<VReg> vec(t.nodes.size(), NO_REG);
-    emitNodes(t, minter, out, vec);
+    std::vector<InstrVec> placed(t.nodes.size());
+    emitNodes(t, minter, out, vec, t.loadAt.empty() ? nullptr : &placed);
+    std::map<size_t, InstrVec> loadsAt;   // a block index: the loads that run right before it
+    for (size_t i = 0; i < placed.size(); ++i) {
+        InstrVec& at = loadsAt[loadPlace(t, i)];
+        at.insert(at.end(), placed[i].begin(), placed[i].end());
+    }
     const SlpElem e = t.elem;
     const uint8_t W = t.width;
     Instruction st = *t.stores.front();
     st.op = e.fp ? packedMoveOf(st.op) : Op::VMOVDQU_MR;
     st.rs1 = vec[static_cast<size_t>(t.root)];
     st.size = W;
+    st.fieldTag = commonFieldTag(t.stores, W);
     out.push_back(st);
     std::unordered_map<VReg, VReg> rename;
     for (const SlpTree::Live& lv : t.live) {
@@ -2136,6 +2966,8 @@ void emitTree(CFG& cfg, BasicBlock* blk, const CFGBlock* where, const SlpTree& t
     InstrVec next;
     next.reserve(ins.size() + out.size());
     for (size_t i = 0; i < ins.size(); ++i) {
+        if (const auto it = loadsAt.find(i); it != loadsAt.end())
+            next.insert(next.end(), it->second.begin(), it->second.end());
         if (i == t.emitAt) next.insert(next.end(), out.begin(), out.end());
         if (seeds.count(&ins[i]) || (deleteScalars && t.dead.count(&ins[i]))) continue;
         next.push_back(ins[i]);
@@ -2184,13 +3016,19 @@ struct JoinEdges {
     std::vector<InstrVec> code;
 };
 
-// The positions in J of the phis `vals` are, in their order, when every one is a phi of J, a join
-// none of whose predecessors it dominates (a loop header's back edge is a carried bundle's); else
-// none.
-std::vector<size_t> joinPhisOf(const CFGBlock* J, const std::vector<VReg>& vals) {
-    if (!J->irBlock || J->predecessors.size() < 2) return {};
+// Whether J is a join none of whose predecessors it dominates: its phis merge paths (a loop
+// header's, over its back edge, carry a value around the loop instead).
+static bool isJoin(const CFGBlock* J) {
+    if (!J->irBlock || J->predecessors.size() < 2) return false;
     for (CFGBlock* P : J->predecessors)
-        if (DominanceAnalysis::dominates(J, P)) return {};
+        if (DominanceAnalysis::dominates(J, P)) return false;
+    return true;
+}
+
+// The positions in J of the phis `vals` are, in their order, when every one is a phi of J, a join
+// (isJoin; a loop header's back edge is a carried bundle's); else none.
+std::vector<size_t> joinPhisOf(const CFGBlock* J, const std::vector<VReg>& vals) {
+    if (!isJoin(J)) return {};
     const InstrVec& ins = J->irBlock->instructions;
     std::vector<size_t> at;
     for (VReg v : vals) {
@@ -2251,7 +3089,7 @@ void emitJoinEdges(JoinEdges& j, VRegMinter& minter) {
     for (size_t t = 0; t < j.trees.size(); ++t) {
         if (j.already[t] != NO_REG) continue;
         std::vector<VReg> v(j.trees[t].nodes.size(), NO_REG);
-        emitNodes(j.trees[t], minter, j.code[t], v);
+        emitNodes(j.trees[t], minter, j.code[t], v, nullptr);
         j.in[t] = v[static_cast<size_t>(j.trees[t].root)];
     }
 }
@@ -2294,7 +3132,10 @@ size_t slpCseVectorLoads(CFG& cfg, BasicBlock* blk, const DefInstrMap& defIns) {
     InstrVec kept;
     kept.reserve(blk->instructions.size());
     for (const Instruction& in : blk->instructions) {
-        if (writesMemory(in.op) || isCallOp(in.op)) seen.clear();
+        // Every writer, block ops (MEM_COPY / MEM_ZERO / MEM_FILL), DROP and #asm included: since
+        // a block op no longer fences a tree's loads, two trees' loads of one stream can sit on
+        // either side of one, and the second must read what it wrote.
+        if (mayClobberMemory(in.op) || isCallOp(in.op)) seen.clear();
         const bool vload = in.op == Op::VMOVUPD_RM || in.op == Op::VMOVUPS_RM || in.op == Op::VMOVDQU_RM;
         if (vload && x64::isVirtualReg(in.rd)) {
             const auto [it, fresh] = seen.emplace(std::make_pair(in.op, InstrAccess::traceAddrOrigin(in, findDef)), in.rd);
@@ -2320,7 +3161,7 @@ size_t slpCseVectorLoads(CFG& cfg, BasicBlock* blk, const DefInstrMap& defIns) {
 // replace (c.dead) deleted. Every lane extracted is recorded (origins).
 void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock* X, size_t latchSlot,
                         const std::unordered_set<const BasicBlock*>& inLoop, const std::vector<BasicBlock*>& loopBlocks,
-                        const CarriedTree& c, VRegMinter& minter, SlpLaneOrigins& origins) {
+                        const CarriedTree& c, VRegMinter& minter, SlpLaneOrigins& origins, const SlpMemoryFacts& mem) {
     BasicBlock* treeBlk = treeC->irBlock;
     BasicBlock* header = H->irBlock;
     BasicBlock* exit = X->irBlock;
@@ -2333,13 +3174,14 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
     std::vector<VReg> vec(t.nodes.size(), NO_REG);
     for (size_t i = 0; i < t.nodes.size(); ++i)
         if (t.nodes[i].kind == SlpNodeKind::Carried) vec[i] = vphi[static_cast<size_t>(t.nodes[i].imm)];
-    emitNodes(t, minter, body, vec);
+    emitNodes(t, minter, body, vec, nullptr);
     for (size_t b = 0; b < nb; ++b) vnext[b] = vec[static_cast<size_t>(c.bundles[b].root)];
     for (const StoreRun& r : c.runs) {   // each run one vector store, at the first's address
         Instruction st = *r.stores.front();
         st.op = r.elem.fp ? packedMoveOf(st.op) : Op::VMOVDQU_MR;
         st.rs1 = vec[static_cast<size_t>(r.root)];
         st.size = W;
+        st.fieldTag = commonFieldTag(r.stores, W);
         body.push_back(st);
     }
     // A bundle's initial values: one gather node, or a splat when they are one constant, emitted as
@@ -2459,7 +3301,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
             std::vector<CFGBlock*> where{const_cast<CFGBlock*>(homeC)};
             if (homeC->predecessors.size() == 1) where.push_back(homeC->predecessors.front());
             for (CFGBlock* B : where) {
-                SlpBlock lb(*cfg.function, defsNow, B->irBlock, kNoCheckedPairs, &origins, B);
+                SlpBlock lb(*cfg.function, defsNow, B->irBlock, kNoCheckedPairs, &origins, B, mem);
                 SlpTree tree;
                 std::string why;
                 if (lb.initBundle(cb.inits, e, W, tree, why)) {
@@ -2479,7 +3321,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
             const std::vector<size_t> phis = treeBuilt[b] ? std::vector<size_t>{} : joinPhisOf(homeC, cb.inits);
             std::string why;
             auto build = [&](CFGBlock*, CFGBlock* B, const std::vector<VReg>& vals, SlpTree& t, std::string& w) {
-                SlpBlock pb(*cfg.function, defsNow, B->irBlock, kNoCheckedPairs, &origins, B);
+                SlpBlock pb(*cfg.function, defsNow, B->irBlock, kNoCheckedPairs, &origins, B, mem);
                 return pb.initBundle(vals, e, W, t, w);
             };
             if (!phis.empty()) {
@@ -2497,7 +3339,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
             initVec[b] = minter.mintVector(W);
         } else {
             std::vector<VReg> gv(trees[b].nodes.size(), NO_REG);
-            emitNodes(trees[b], minter, initCode[b], gv);
+            emitNodes(trees[b], minter, initCode[b], gv, nullptr);
             initVec[b] = gv[static_cast<size_t>(trees[b].root)];
         }
     }
@@ -2566,7 +3408,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
                 }
                 InstrVec code;
                 std::vector<VReg> v(1, NO_REG);
-                emitNodes(initTree(cb), minter, code, v);
+                emitNodes(initTree(cb), minter, code, v, nullptr);
                 auto& ins = P->irBlock->instructions;
                 ins.insert(ins.begin() + static_cast<ptrdiff_t>(joinEdgeInsertPos(*P->irBlock)), code.begin(), code.end());
                 args[s] = v[0];
@@ -2696,7 +3538,7 @@ std::vector<BasicBlock*> versionLoop(CFG& cfg, AnalysisManager& am, LoopInfo* L,
 // copy, where it is emitted. Whether one was.
 // A copy's original, the scalar fallback, joins `cold`.
 size_t slpLoopBody(CFG& cfg, AnalysisManager& am, LoopInfo* L, DefInstrIndex& defs, CfgOfMap& cfgOf, bool trace,
-                   SlpLaneOrigins& origins, std::unordered_set<const BasicBlock*>& cold,
+                   SlpLaneOrigins& origins, const SlpMemoryFacts& mem, std::unordered_set<const BasicBlock*>& cold,
                    std::unordered_set<const BasicBlock*>& loops) {
     // Carried lanes as slp-carried's are, which turns both off (read live, as there).
     static const bool on = kSlpLoopBody.asBool();
@@ -2707,7 +3549,7 @@ size_t slpLoopBody(CFG& cfg, AnalysisManager& am, LoopInfo* L, DefInstrIndex& de
     auto build = [&](const SlpLoopShape& at, const std::set<std::pair<VReg, VReg>>& checked, CarriedTree& c) {
         for (uint8_t W : slpWidths()) {
             if (W == kXmmBytes) continue;
-            SlpBlock b(*cfg.function, defs.map, at.H->irBlock, checked, &origins, at.H);
+            SlpBlock b(*cfg.function, defs.map, at.H->irBlock, checked, &origins, at.H, mem);
             std::string why;
             c = CarriedTree{};
             if (b.loopBody(*at.H->irBlock, at.latchSlot, at.inLoop, at.X->irBlock, at.exitShared, W, c, why)) return true;
@@ -2739,7 +3581,7 @@ size_t slpLoopBody(CFG& cfg, AnalysisManager& am, LoopInfo* L, DefInstrIndex& de
             throw std::logic_error(std::string("slpLoopBody (") + fn + "): the checked copy's graph still needs a check");
     }
     VRegMinter minter(cfg);
-    emitCarried(cfg, at.H, at.H, at.pre, at.X, at.latchSlot, at.inLoop, at.blocks, c, minter, origins);
+    emitCarried(cfg, at.H, at.H, at.pre, at.X, at.latchSlot, at.inLoop, at.blocks, c, minter, origins, mem);
     loops.insert(at.H->irBlock);
     if (at.H != s.H) cold.insert(s.blocks.begin(), s.blocks.end());
     defs = DefInstrIndex(cfg);
@@ -2758,7 +3600,8 @@ size_t slpLoopBody(CFG& cfg, AnalysisManager& am, LoopInfo* L, DefInstrIndex& de
     return 1;
 }
 
-size_t slpCarried(CFG& cfg, LoopInfo* L, DefInstrIndex& defs, bool trace, SlpLaneOrigins& origins) {
+size_t slpCarried(CFG& cfg, LoopInfo* L, DefInstrIndex& defs, bool trace, SlpLaneOrigins& origins,
+                  const SlpMemoryFacts& mem) {
     // Read live, once a loop, so a test's FlagOverride reaches it (as loop-vectorize-flat-map).
     SlpLoopShape s;
     if (!kSlpCarried.asBool() || !slpLoopShape(L, s)) return 0;
@@ -2777,7 +3620,7 @@ size_t slpCarried(CFG& cfg, LoopInfo* L, DefInstrIndex& defs, bool trace, SlpLan
         bool emitted = false;
         for (CFGBlock* tc : treeBlocks) {
             BasicBlock* tb = tc->irBlock;
-            SlpBlock b(*cfg.function, defs.map, tb, kNoCheckedPairs, &origins, tc);
+            SlpBlock b(*cfg.function, defs.map, tb, kNoCheckedPairs, &origins, tc, mem);
             CarriedTree c;
             std::vector<std::string> why;
             bool found = false;
@@ -2792,7 +3635,7 @@ size_t slpCarried(CFG& cfg, LoopInfo* L, DefInstrIndex& defs, bool trace, SlpLan
             if (!found) continue;
             VRegMinter minter(cfg);
             { CFG_PASS_TIME("Slp::Carried.Emit");
-              emitCarried(cfg, H, tc, pre, X, static_cast<size_t>(latchSlot), inLoop, blocks, c, minter, origins); }
+              emitCarried(cfg, H, tc, pre, X, static_cast<size_t>(latchSlot), inLoop, blocks, c, minter, origins, mem); }
             // Every block the bundle touched, and a rename may reach any block beyond the loop.
             CFG_PASS_TIME("Slp::Carried.Reindex");
             CFG_PASS_COUNT("Slp::Carried.Reindexes(1ms=1)", 1);
@@ -2825,11 +3668,11 @@ size_t slpCarried(CFG& cfg, LoopInfo* L, DefInstrIndex& defs, bool trace, SlpLan
 // walk of the whole function each time, it would make the pass blocks x instructions (33 of
 // 41 ms in regex._find_all, 680 blocks).
 size_t slpBlock(CFG& cfg, BasicBlock* blk, DefInstrIndex& defs, const CfgOfMap& cfgOf,
-                const std::set<std::pair<VReg, VReg>>& checked, SlpLaneOrigins& origins,
+                const std::set<std::pair<VReg, VReg>>& checked, SlpLaneOrigins& origins, const SlpMemoryFacts& mem,
                 std::set<std::pair<VReg, VReg>>& pairs, bool trace) {
     size_t done = 0;
     for (int round = 0; round < 64; ++round) {
-        SlpBlock b(*cfg.function, defs.map, blk, checked, &origins, cfgOf.at(blk));
+        SlpBlock b(*cfg.function, defs.map, blk, checked, &origins, cfgOf.at(blk), mem);
         std::vector<std::string> why;
         std::vector<SlpTree> trees = b.trees(why);
         if (trace)
@@ -2842,6 +3685,10 @@ size_t slpBlock(CFG& cfg, BasicBlock* blk, DefInstrIndex& defs, const CfgOfMap& 
                 ready = &t;
                 break;
             }
+            if (trace)
+                for (const auto& [x, y] : t.pairs)
+                    CFG_DEBUG_PRINT("Slp", "%s %s: a tree held for a check that v%d and v%d do not meet\n",
+                                    cfg.function->name.c_str(), blk->label.c_str(), (int)x.num(), (int)y.num());
             pairs.insert(t.pairs.begin(), t.pairs.end());
         }
         if (!ready) break;
@@ -3226,6 +4073,16 @@ bool slpLaneReduceIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, const SlpLaneOr
     return false;
 }
 
+// The registers the loop's blocks define.
+std::unordered_set<VReg> regsDefinedIn(const LoopInfo* L) {
+    std::unordered_set<VReg> out;
+    for (const CFGBlock* b : L->blocks)
+        if (b->irBlock)
+            for (const Instruction& in : b->irBlock->instructions)
+                if (const VReg r = InstrAccess::getDef(in); r != NO_REG) out.insert(r);
+    return out;
+}
+
 // THE LANE-USER SEED. Scalar FP ops of one block that read a recorded
 // vector's lanes, lane for lane -- `x_k = (lane k of A) op y_k` for every lane k of A -- are one
 // vector op on A, whatever y is: another vector's lanes (a carried reduction's exit tree pairing
@@ -3239,7 +4096,8 @@ bool slpLaneReduceIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, const SlpLaneOr
 // The ops, `members` in lane order, must not read each other (an in-order sum over the lanes is
 // a chain, no bundle), and nothing between the first and where the tree goes (after the last)
 // may read one. Whether one bundle was vectorized in `B`.
-bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrigins& origins, bool trace) {
+bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrigins& origins,
+                         const SlpMemoryFacts& mem, bool trace) {
     const Function& fn = *cfg.function;
     BasicBlock* blk = B->irBlock;
     auto& ins = blk->instructions;
@@ -3268,24 +4126,40 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
             }
         }
     }
+    // Every instruction of the function that reads `v` through FP register copies, none a copy
+    // itself, with its block.
+    auto readersOf = [&](VReg v) {
+        std::vector<std::pair<const CFGBlock*, const Instruction*>> out;
+        for (const auto& bp : cfg.blocks) {
+            if (!bp->reachable || !bp->irBlock) continue;
+            for (const Instruction& x : bp->irBlock->instructions) {
+                if (InstrAccess::fpCopySource(fn, x) != NO_REG) continue;
+                VRegList uses;
+                InstrAccess::getUses(x, uses);
+                if (std::any_of(uses.begin(), uses.end(), [&](VReg u) {
+                        return InstrAccess::traceSsaFpOrigin(fn, u, [&](VReg w) { return defInstrOf(defs.map, w); }) == v;
+                    }))
+                    out.push_back({bp.get(), &x});
+            }
+        }
+        return out;
+    };
     // Widest first: lane k of one vector with lane k of another is one whole-vector op, and its
     // halves' bundles, complete too, would split it into two.
     std::vector<Key> order;
     for (const auto& [key, lanes] : groups) order.push_back(key);
     std::stable_sort(order.begin(), order.end(), [](const Key& x, const Key& y) { return std::get<3>(x) > std::get<3>(y); });
-    for (const Key& key : order) {
-        auto& lanes = groups.at(key);
-        const int m = std::get<3>(key);
-        if (invalid.count(key) || static_cast<int>(lanes.size()) != m) continue;
-        std::sort(lanes.begin(), lanes.end());
-        bool complete = true;
-        for (int l = 0; l < m; ++l) complete = complete && lanes[static_cast<size_t>(l)].first == l;
-        if (!complete) continue;
-        const SlpLaneOrigin& s = shape.at(key);
+    // One bundle: the ops at `idxs` of the block, in lane order, as one tree of `width` bytes of
+    // `e`; `what` names its lanes in the trace. Whether it was vectorized.
+    // `join` counts what putting the lanes back together adds (a sum's; 0 for lanes other code reads).
+    // `loopDefs` as buildLaneUsers takes it.
+    auto attempt = [&](const std::vector<size_t>& idxs, SlpElem e, uint8_t width, const std::string& what, int join,
+                       const std::unordered_set<VReg>* loopDefs) {
+        const int m = static_cast<int>(idxs.size());
         std::vector<const Instruction*> members;
         std::unordered_set<VReg> results;
         std::unordered_set<size_t> gone;
-        for (const auto& [lane, idx] : lanes) {
+        for (size_t idx : idxs) {
             members.push_back(&ins[idx]);
             results.insert(ins[idx].rd);
             gone.insert(idx);
@@ -3308,21 +4182,10 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         if (why.empty() && contract) {
             bool allFuse = true;
             for (const Instruction* mb : members) {
-                const std::unordered_set<VReg> one{mb->rd};
-                const Instruction* reader = nullptr;
-                const CFGBlock* readerBlk = nullptr;
-                int readers = 0;
-                for (const auto& bp : cfg.blocks) {
-                    if (!bp->reachable || !bp->irBlock) continue;
-                    for (const Instruction& x : bp->irBlock->instructions)
-                        if (InstrAccess::fpCopySource(fn, x) == NO_REG && readsOf(x, one)) {
-                            ++readers;
-                            reader = &x;
-                            readerBlk = bp.get();
-                        }
-                }
+                const auto rs = readersOf(mb->rd);
+                const Instruction* reader = rs.size() == 1 ? rs[0].second : nullptr;
                 FmaShape sh;
-                if (readers != 1 || readerBlk != B || !fmaShapeOf(reader->op, sh) || sh.packed || sh.mul != mb->op ||
+                if (!reader || rs[0].first != B || !fmaShapeOf(reader->op, sh) || sh.packed || sh.mul != mb->op ||
                     (reader->flags & FLAG_FP_UNFUSED)) {   // an add FpContract leaves unfused
                     allFuse = false;
                     break;
@@ -3331,11 +4194,11 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
             if (allFuse) why = "products fp-contract fuses into their readers";
         }
         SlpTree t;
-        t.elem = s.e;
-        t.width = m == s.count ? s.width : s.width == kZmmBytes ? kYmmBytes : kXmmBytes;   // a half's width
+        t.elem = e;
+        t.width = width;
         if (why.empty()) {
-            SlpBlock b(fn, defs.map, blk, kNoCheckedPairs, &origins, B);
-            b.buildLaneUsers(members, insertPosBeforeTerminators(ins), t, why);
+            SlpBlock b(fn, defs.map, blk, kNoCheckedPairs, &origins, B, mem);
+            b.buildLaneUsers(members, insertPosBeforeTerminators(ins), join, loopDefs, t, why);
         }
         // What reads a member's result above the tree's place moves after it, with what reads
         // that in turn: a reduction's chain (`sum += lane_k * w[k]`, each add right after its
@@ -3363,22 +4226,21 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         }
         if (!why.empty()) {
             if (trace)
-                CFG_DEBUG_PRINT("Slp", "%s %s: no lane-user bundle over v%d (lanes %d..%d) -- %s\n", fn.name.c_str(),
-                                blk->label.c_str(), static_cast<int>(std::get<1>(key).num()), std::get<2>(key),
-                                std::get<2>(key) + m - 1, why.c_str());
-            continue;
+                CFG_DEBUG_PRINT("Slp", "%s %s: no lane-user bundle over %s -- %s\n", fn.name.c_str(),
+                                blk->label.c_str(), what.c_str(), why.c_str());
+            return false;
         }
         const std::string model = trace ? renderInstr(*members.front()) : std::string();
         VRegMinter minter(cfg);
         InstrVec code;
         std::vector<VReg> v(t.nodes.size(), NO_REG);
-        emitNodes(t, minter, code, v);
+        emitNodes(t, minter, code, v, nullptr);
         const VReg R = v[static_cast<size_t>(t.root)];
         for (int l = 0; l < m; ++l) {
             const VReg rd = members[static_cast<size_t>(l)]->rd;
-            const VReg lane = extractLane(R, l, s.e, t.width, minter, code, rd);
-            origins[lane] = {R, l, m, s.e, t.width, B};
-            code.push_back(s.e.bytes == 8 ? Instr::movsd_rr(rd, lane) : Instr::movss_rr(rd, lane));
+            const VReg lane = extractLane(R, l, e, t.width, minter, code, rd);
+            origins[lane] = {R, l, m, e, t.width, B};
+            code.push_back(e.bytes == 8 ? Instr::movsd_rr(rd, lane) : Instr::movss_rr(rd, lane));
         }
         // The readers above the tree's place follow it, in order.
         const size_t at = t.emitAt;
@@ -3399,8 +4261,241 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
             CFG_DEBUG_PRINT("Slp", "%s %s: %d lane-user op(s) %s as one %d-byte tree of %zu node(s)\n", fn.name.c_str(),
                             blk->label.c_str(), m, model.c_str(), static_cast<int>(t.width), t.nodes.size());
         return true;
-    }
-    return false;
+    };
+    // Widest first again: a vector's halves (`s_m[0] + s_m[2]`, `s_m[1] + s_m[3]`) are one xmm
+    // bundle each; the same ops over four accumulators, transposed, are two at the whole width.
+    auto ownLanes = [&](bool halves) {
+        for (const Key& key : order) {
+            auto& lanes = groups.at(key);
+            const int m = std::get<3>(key);
+            if ((m != shape.at(key).count) != halves) continue;
+            if (invalid.count(key) || static_cast<int>(lanes.size()) != m) continue;
+            std::sort(lanes.begin(), lanes.end());
+            bool complete = true;
+            for (int l = 0; l < m; ++l) complete = complete && lanes[static_cast<size_t>(l)].first == l;
+            if (!complete) continue;
+            const SlpLaneOrigin& s = shape.at(key);
+            std::vector<size_t> idxs;
+            for (const auto& [lane, idx] : lanes) idxs.push_back(idx);
+            const uint8_t width = m == s.count ? s.width : s.width == kZmmBytes ? kYmmBytes : kXmmBytes;   // a half's width
+            const std::string what = "v" + std::to_string(static_cast<int>(std::get<1>(key).num())) + " (lanes " +
+                                     std::to_string(std::get<2>(key)) + ".." + std::to_string(std::get<2>(key) + m - 1) + ")";
+            if (attempt(idxs, s.e, width, what, 0, nullptr)) return true;
+        }
+        return false;
+    };
+    // Whether the reduction of `vecs` (`levels` lanes of `e` each) that `idxs` start reaches a
+    // lane-wise op of another operand (`c[m] - d[m]`): its results, followed through the ops
+    // that combine only lanes of `vecs` and their sums (the reduction's later levels, in any
+    // block) and through join phis that stay vectors, meet an FP op with a packed form whose
+    // other operand is not
+    // the reduction's. Such an op is a lane-user bundle on the transposed vector (the Cholesky
+    // panel's downstream, scalar without it: 475M against 376M cycles). Without one, every
+    // result goes to scalar code (a loop's phi, a store): the vectors' own folds
+    // (ownLanes(true)) make those scalars with as many instructions and a shorter chain than
+    // the transpose's shuffles (a gemv row block's sums: 24 instructions either way, +2.6%
+    // cycles transposed).
+    auto feedsVectorOp = [&](const std::vector<size_t>& idxs, const std::vector<VReg>& vecs, SlpElem e, int levels) {
+        std::unordered_set<VReg> family;
+        std::vector<VReg> open;
+        for (size_t i : idxs) {
+            family.insert(ins[i].rd);
+            open.push_back(ins[i].rd);
+        }
+        // A lane of `vecs`, or an FP op of two such values (the other column group's sums), at
+        // most `levels` ops above the lanes: a reduction of a vector's lanes has fewer, even
+        // written one lane at a time.
+        std::unordered_set<VReg> outside;
+        std::function<bool(VReg, int)> ofReductionAt = [&](VReg u, int depth) {
+            // The lane first: a recorded extract is the copy after its shuffle, which tracing passes.
+            const SlpLaneOrigin* o = laneOriginOf(fn, u, origins, defs.map);
+            const VReg v = InstrAccess::traceSsaFpOrigin(fn, u, [&](VReg w) { return defInstrOf(defs.map, w); });
+            if (family.count(v)) return true;
+            if (outside.count(v)) return false;
+            if (o) {
+                const bool mine = std::find(vecs.begin(), vecs.end(), o->vec) != vecs.end();
+                if (trace && !mine)
+                    CFG_DEBUG_PRINT("Slp", "%s %s: v%d is lane %d of v%d, not of the transposed vectors\n",
+                                    fn.name.c_str(), blk->label.c_str(), static_cast<int>(v.num()), o->lane,
+                                    static_cast<int>(o->vec.num()));
+                return mine;
+            }
+            const Instruction* d = defInstrOf(defs.map, v);
+            if (!d || depth >= levels || d->op == OpRegistry::PHI || d->rs1 == NO_REG || d->rs2 == NO_REG ||
+                d->rs3 != NO_REG || packedOf(d->op) == OpRegistry::NOP) {
+                if (trace)
+                    CFG_DEBUG_PRINT("Slp", "%s %s: v%d is not the reduction's (%s)\n", fn.name.c_str(),
+                                    blk->label.c_str(), static_cast<int>(v.num()),
+                                    d ? renderInstr(*d).c_str() : "no def");
+                outside.insert(v);
+                return false;
+            }
+            if (!ofReductionAt(d->rs1, depth + 1) || !ofReductionAt(d->rs2, depth + 1)) {
+                outside.insert(v);
+                return false;
+            }
+            family.insert(v);
+            return true;
+        };
+        auto ofReduction = [&](VReg u) { return ofReductionAt(u, 0); };
+        while (!open.empty()) {
+            const VReg v = open.back();
+            open.pop_back();
+            for (const auto& [rb, x] : readersOf(v)) {
+                // A join's phi carries the vector on when its phi bundle can form: every edge's
+                // value a constant (the panel's zeros), a recorded lane or the reduction's own. A
+                // loop-vectorized tail's result on another edge (gemv's `d[k]` after its tail
+                // loop) leaves the merged values scalars.
+                if (x->op == OpRegistry::PHI && isJoin(rb)) {
+                    const bool carried = std::all_of(x->callArgs.begin(), x->callArgs.end(), [&](VReg a) {
+                        int64_t bits = 0;
+                        return laneOriginOf(fn, a, origins, defs.map) || constantBits(a, defs.map, e.bytes == 8, bits) ||
+                               ofReduction(a);
+                    });
+                    if (carried && family.insert(x->rd).second) open.push_back(x->rd);
+                    continue;
+                }
+                if (x->op == OpRegistry::PHI || x->rs1 == NO_REG || x->rs2 == NO_REG || x->rs3 != NO_REG ||
+                    !InstrAccess::isXmmVirtual(x->rd, &fn) || packedOf(x->op) == OpRegistry::NOP)
+                    continue;   // a scalar use: a phi, a store, a conversion, a call's argument
+                if (!ofReduction(x->rs1) || !ofReduction(x->rs2)) {
+                    if (trace) {
+                        auto def = [&](VReg u) {
+                            const Instruction* d = defInstrOf(defs.map, u);
+                            return d ? renderInstr(*d) : std::string("none");
+                        };
+                        CFG_DEBUG_PRINT("Slp", "%s %s: a transposed reduction reaches a vector op in %s (%s; %s; %s)\n",
+                                        fn.name.c_str(), blk->label.c_str(), rb->irBlock->label.c_str(),
+                                        renderInstr(*x).c_str(), def(x->rs1).c_str(), def(x->rs2).c_str());
+                    }
+                    return true;
+                }
+                if (family.insert(x->rd).second) open.push_back(x->rd);
+            }
+        }
+        return false;
+    };
+    // TRANSPOSED: ops of one form each reading lane k of a different recorded vector -- each
+    // vector's own lanes combined (`s_m[0] + s_m[2]` for m = 0..3, a reduction of four
+    // accumulators written column by column) -- are one vector op on the columns (Transpose
+    // nodes). Grouped by op and the lanes they read, in block order, VF at a time.
+    auto transposed = [&] {
+        static const bool on = kSlpTranspose.asBool();
+        if (!on) return false;
+        using TKey = std::tuple<Op, int, int, int, uint8_t, uint8_t>;   // op, rs1's lane, rs2's (-1: none), count, width, bytes
+        std::map<TKey, std::vector<std::pair<size_t, VReg>>> columns;     // each op's index and its vector
+        std::map<TKey, SlpElem> columnElem;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            const Instruction& in = ins[i];
+            if (in.rs1 == NO_REG || in.rs2 == NO_REG || in.rs3 != NO_REG || !InstrAccess::isXmmVirtual(in.rd, &fn)) continue;
+            const SlpLaneOrigin* a = laneOriginOf(fn, in.rs1, origins, defs.map);
+            const SlpLaneOrigin* b = laneOriginOf(fn, in.rs2, origins, defs.map);
+            const SlpLaneOrigin* o = a ? a : b;
+            if (!o || !slpFpOp(in.op, o->e) || packedOf(in.op) == OpRegistry::NOP) continue;
+            if (a && b && (!(a->e == b->e) || a->count != b->count || a->width != b->width)) continue;
+            const TKey k{in.op, a ? a->lane : -1, b ? b->lane : -1, o->count, o->width, o->e.bytes};
+            columns[k].push_back({i, o->vec});
+            columnElem.emplace(k, o->e);
+        }
+        for (const auto& [key, list] : columns) {
+            const size_t vf = static_cast<size_t>(std::get<3>(key));
+            for (size_t c = 0; c + vf <= list.size(); c += vf) {
+                std::vector<size_t> idxs;
+                std::vector<VReg> vecs;
+                for (size_t l = 0; l < vf; ++l) {
+                    if (std::find(vecs.begin(), vecs.end(), list[c + l].second) != vecs.end()) break;
+                    vecs.push_back(list[c + l].second);
+                    idxs.push_back(list[c + l].first);
+                }
+                if (idxs.size() != vf) continue;   // two lanes of one vector: a bundle of its own lanes
+                const std::string what = "lanes " + std::to_string(std::get<1>(key)) + "/" +
+                                         std::to_string(std::get<2>(key)) + " of " + std::to_string(vf) +
+                                         " vectors from v" + std::to_string(static_cast<int>(vecs.front().num()));
+                if (!feedsVectorOp(idxs, vecs, columnElem.at(key), std::get<3>(key))) {
+                    if (trace)
+                        CFG_DEBUG_PRINT("Slp", "%s %s: no transposed bundle over %s -- its results reach only scalar "
+                                        "code (the vectors' own folds)\n", fn.name.c_str(), blk->label.c_str(), what.c_str());
+                    continue;
+                }
+                if (attempt(idxs, columnElem.at(key), std::get<4>(key), what, 0, nullptr)) return true;
+            }
+        }
+        return false;
+    };
+    // SUMS: an FP add whose operands, 2 or 3 levels of adds down, are 4 or 8 like ops read only
+    // by it -- `(a0*b0 + a2*b2) + (a1*b1 + a3*b3)`, the balanced form a small dot product is
+    // written in -- starts a bundle no store or recorded lane does (LLVM's HorizontalReduction,
+    // which reassociates; here the pairing is the source's). The operands take their lanes in
+    // bit-reversed order, so each add above pairs lane k with lane k + half: the vector's own
+    // halves fold it next (ownLanes(true)), down to two lanes and the root.
+    auto sums = [&] {
+        static const bool on = kSlpSums.asBool();
+        if (!on) return false;
+        static const bool hoist = kSlpHoistSplats.asBool();
+        std::optional<std::unordered_set<VReg>> loopDefs;   // read at the first sum
+        bool defsKnown = false;
+        auto origin = [&](VReg u) {
+            return InstrAccess::traceSsaFpOrigin(fn, u, [&](VReg w) { return defInstrOf(defs.map, w); });
+        };
+        auto indexOf = [&](VReg u) -> size_t {   // the block's instruction defining it, or its size
+            const Instruction* d = defInstrOf(defs.map, origin(u));
+            return d && d >= ins.data() && d < ins.data() + ins.size() ? static_cast<size_t>(d - ins.data()) : ins.size();
+        };
+        for (size_t i = ins.size(); i-- > 0;) {
+            const Op add = ins[i].op;
+            if (add != Op::ADDSD_RR && add != Op::ADDSS_RR) continue;
+            const SlpElem e{true, static_cast<uint8_t>(add == Op::ADDSD_RR ? 8 : 4)};
+            std::vector<std::vector<size_t>> levels;   // the operands 1, 2, 3 levels below the root
+            std::vector<size_t> open{i};
+            for (int depth = 1; depth <= 3; ++depth) {
+                std::vector<size_t> next;
+                for (size_t p : open) {
+                    if (ins[p].op != add || ins[p].rs1 == NO_REG || ins[p].rs2 == NO_REG) break;
+                    next.push_back(indexOf(ins[p].rs1));
+                    next.push_back(indexOf(ins[p].rs2));
+                }
+                const bool like = next.size() == 2 * open.size() && next.front() < ins.size() &&
+                                  slpFpOp(ins[next.front()].op, e) && packedOf(ins[next.front()].op) != OpRegistry::NOP &&
+                                  std::set<size_t>(next.begin(), next.end()).size() == next.size() &&
+                                  std::all_of(next.begin(), next.end(), [&](size_t x) {
+                                      return x < ins.size() && ins[x].op == ins[next.front()].op &&
+                                             !laneOriginOf(fn, ins[x].rd, origins, defs.map);
+                                  });
+                if (!like) break;
+                levels.push_back(next);
+                open = next;
+            }
+            // Values from outside the loop are packed once, at its entry, where that pack can move.
+            LoopInfo* L = B->loop;
+            if (levels.size() >= 2 && !defsKnown && L && hoist && loopEntryPred(L)) loopDefs = regsDefinedIn(L);
+            defsKnown = defsKnown || levels.size() >= 2;
+            // Four operands at least (LLVM's ReductionLimit): a pair saves one instruction, and its load
+            // reads two values often just stored apart, which no store forwards (geom.norm, 4x).
+            for (size_t k = levels.size(); k >= 2; --k) {
+                const std::vector<size_t>& at = levels[k - 1];
+                const size_t width = at.size() * e.bytes;
+                const std::vector<uint8_t>& widths = slpWidths();
+                if (std::find(widths.begin(), widths.end(), width) == widths.end()) continue;
+                if (std::any_of(at.begin(), at.end(), [&](size_t x) { return readersOf(ins[x].rd).size() != 1; })) continue;
+                std::vector<size_t> idxs(at.size());
+                for (size_t l = 0; l < at.size(); ++l) {
+                    size_t rev = 0;
+                    for (size_t b = 0; b < k; ++b) rev |= ((l >> b) & 1) << (k - 1 - b);
+                    idxs[rev] = at[l];
+                }
+                const std::string what = "a sum's " + std::to_string(at.size()) + " operands under v" +
+                                         std::to_string(static_cast<int>(ins[i].rd.num()));
+                // The lanes back to one value: a shuffle and an add a halving, for the adds between.
+                if (attempt(idxs, e, static_cast<uint8_t>(width), what,
+                            2 * static_cast<int>(k) - (static_cast<int>(at.size()) - 1), loopDefs ? &*loopDefs : nullptr))
+                    return true;
+            }
+        }
+        return false;
+    };
+    if (ownLanes(false)) return true;
+    if (transposed()) return true;
+    return ownLanes(true) || sums();
 }
 
 // THE PHI NODE: VF phis of a join whose inputs on one edge are a
@@ -3413,7 +4508,7 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
 // header is not a join here: its back edge is a carried bundle (slpCarried). Whether one
 // bundle was vectorized.
 bool slpPhiBundleAt(CFG& cfg, CFGBlock* J, DefInstrIndex& defs, SlpLaneOrigins& origins,
-                    const std::unordered_set<const BasicBlock*>& cold, bool trace) {
+                    const SlpMemoryFacts& mem, const std::unordered_set<const BasicBlock*>& cold, bool trace) {
     const Function& fn = *cfg.function;
     BasicBlock* jb = J->irBlock;
     const size_t np = J->predecessors.size();
@@ -3457,7 +4552,7 @@ bool slpPhiBundleAt(CFG& cfg, CFGBlock* J, DefInstrIndex& defs, SlpLaneOrigins& 
             JoinEdges edges;
             std::string why;
             auto build = [&](CFGBlock* P, CFGBlock*, const std::vector<VReg>& vals, SlpTree& t, std::string& w) {
-                SlpBlock b(fn, defs.map, P->irBlock, kNoCheckedPairs, &origins, P);
+                SlpBlock b(fn, defs.map, P->irBlock, kNoCheckedPairs, &origins, P, mem);
                 return b.buildValues(vals, joinEdgeInsertPos(*P->irBlock), consumers, cold.count(P->irBlock) != 0, t, w);
             };
             if (!joinEdgeTrees(fn, J, bundle, o.e, o.width, origins, defs.map, false, build, edges, why)) {
@@ -3606,26 +4701,27 @@ void traceLaneUsers(CFG& cfg, const SlpLaneOrigins& origins) {
                  partialLanes, chains, chainLanes);
 }
 
-// A splat a tree made inside a loop of a value from outside it -- the broadcast, and the
-// GPR-to-XMM lift under it -- moves to the loop's entry. The trees are emitted at their place in
+// A pack a tree made inside a loop of values from outside it -- a splat's broadcast and the
+// GPR-to-XMM lift under it, or a gather's shuffles -- moves to the loop's entry. The trees are
+// emitted at their place in
 // the block, so a hand-unrolled loop's `x[i + k] += a * y[i + k]` would re-broadcast `a` every
 // iteration (slp-hoist-splats); LLVM gets this from the LICM it runs after unrolling and SLP.
 // These ops read no memory, write no flags and cannot fault, so the entry block may run them
-// on a path that skips the loop. Innermost loops first: a splat leaving one may then leave its
+// on a path that skips the loop. Innermost loops first: a pack leaving one may then leave its
 // parent too.
-static size_t hoistInvariantSplats(CFG& cfg, AnalysisManager& am, bool trace) {
+static size_t hoistInvariantPacks(CFG& cfg, AnalysisManager& am, bool trace) {
     am.invalidate();
     am.getResult<LoopAnalysis>(cfg);
     std::vector<LoopInfo*> loops;
     for (auto& Lp : cfg.loops)
         if (Lp->header) loops.push_back(Lp.get());
     std::stable_sort(loops.begin(), loops.end(), [](LoopInfo* a, LoopInfo* b) { return a->depth() > b->depth(); });
-    auto isSplat = [](const Instruction& in) {
+    auto isPack = [](const Instruction& in) {
         switch (in.op) {
             case Op::VBROADCASTSS_RR: case Op::VBROADCASTSD_RR: case Op::VMOVQ_XR: case Op::VMOVD_XR:
                 return in.rs2 == NO_REG;
-            case Op::VUNPCKLPD_RR:
-                return in.rs1 == in.rs2;
+            case Op::VUNPCKLPD_RR: case Op::VUNPCKLPS_RR: case Op::VINSERTF128_RRRI: case Op::VINSERTF64X4_RRRI:
+                return in.rs2 != NO_REG;
             default:
                 return false;
         }
@@ -3634,18 +4730,16 @@ static size_t hoistInvariantSplats(CFG& cfg, AnalysisManager& am, bool trace) {
     for (LoopInfo* L : loops) {
         CFGBlock* pre = loopEntryPred(L);
         if (!pre || !pre->irBlock) continue;
-        std::unordered_set<VReg> definedIn;
-        for (CFGBlock* b : L->blocks)
-            if (b->irBlock)
-                for (const Instruction& in : b->irBlock->instructions)
-                    if (const VReg d = InstrAccess::getDef(in); d != NO_REG) definedIn.insert(d);
+        std::unordered_set<VReg> definedIn = regsDefinedIn(L);
         for (bool again = true; again;) {
             again = false;
             for (CFGBlock* b : L->blocks) {
                 if (!b->irBlock) continue;
                 InstrVec& ins = b->irBlock->instructions;
                 for (size_t i = 0; i < ins.size(); ++i) {
-                    if (!isSplat(ins[i]) || !x64::isVirtualReg(ins[i].rs1) || definedIn.count(ins[i].rs1)) continue;
+                    const VReg a = ins[i].rs1, c = ins[i].rs2;
+                    if (!isPack(ins[i]) || !x64::isVirtualReg(a) || definedIn.count(a)) continue;
+                    if (c != NO_REG && (!x64::isVirtualReg(c) || definedIn.count(c))) continue;
                     const Instruction s = ins[i];
                     ins.erase(ins.begin() + static_cast<std::ptrdiff_t>(i));
                     InstrVec& pins = pre->irBlock->instructions;
@@ -3654,7 +4748,7 @@ static size_t hoistInvariantSplats(CFG& cfg, AnalysisManager& am, bool trace) {
                     ++moved;
                     again = true;
                     if (trace)
-                        CFG_DEBUG_PRINT("Slp", "%s: splat %s out of loop@%s to %s\n", cfg.function->name.c_str(),
+                        CFG_DEBUG_PRINT("Slp", "%s: %s out of loop@%s to %s\n", cfg.function->name.c_str(),
                                         renderInstr(s).c_str(), blockId(L->header).c_str(), blockId(pre).c_str());
                     --i;
                 }
@@ -3768,6 +4862,7 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
     DefInstrIndex defs(cfg);
     CfgOfMap cfgOf = buildCfgOf(cfg);
     SlpLaneOrigins origins;   // every lane the pass extracts, for the Lanes node and the seeds
+    const SlpMemoryFacts mem(cfg, am);   // the watermark now, the escape facts when first asked
     recordExtractedLanes(cfg, defs.map, origins);
     // The loops SLP versioned out, whose vectorized copies run when the check passes: the scalar
     // fallback, an edge from which a phi bundle may gather.
@@ -3779,7 +4874,7 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
         // recomputes the loops, so the loop is looked up again.
         size_t body = 0;
         { CFG_PASS_TIME("Slp::LoopBody");
-          body = slpLoopBody(cfg, am, L, defs, cfgOf, trace, origins, cold, loops); }
+          body = slpLoopBody(cfg, am, L, defs, cfgOf, trace, origins, mem, cold, loops); }
         if (body != 0) {
             done += body;
             continue;
@@ -3789,7 +4884,7 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
         const size_t before = done;
         // Its accumulators first: a bundle's tree is the latch values', which a store seed never is.
         { CFG_PASS_TIME("Slp::Carried");
-          done += slpCarried(cfg, L, defs, trace, origins); }
+          done += slpCarried(cfg, L, defs, trace, origins, mem); }
         std::vector<BasicBlock*> blocks;
         for (CFGBlock* B : L->blocks) blocks.push_back(B->irBlock);
         // Each block's trees that need a base pair checked: the loop versions once on all of
@@ -3799,7 +4894,7 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
         for (BasicBlock* b : blocks) {
             CFG_PASS_TIME("Slp::LoopBlocks");
             std::set<std::pair<VReg, VReg>> mine;
-            done += slpBlock(cfg, b, defs, cfgOf, kNoCheckedPairs, origins, mine, trace);
+            done += slpBlock(cfg, b, defs, cfgOf, kNoCheckedPairs, origins, mem, mine, trace);
             if (!mine.empty()) needing.push_back(b);
             pairs.insert(mine.begin(), mine.end());
         }
@@ -3826,7 +4921,7 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
         for (BasicBlock* copy : copies) {
             CFG_PASS_TIME("Slp::Copies");
             std::set<std::pair<VReg, VReg>> left;
-            inCopies += slpBlock(cfg, copy, defs, cfgOf, copyPairs, origins, left, trace);
+            inCopies += slpBlock(cfg, copy, defs, cfgOf, copyPairs, origins, mem, left, trace);
         }
         if (inCopies != 0) {
             cold.insert(blocks.begin(), blocks.end());
@@ -3852,17 +4947,17 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
             if (!B->irBlock || !B->reachable) continue;
             if (B->predecessors.size() >= 2) {
                 CFG_PASS_TIME("Slp::Sweep.PhiBundles");
-                while (slpPhiBundleAt(cfg, B, defs, origins, cold, trace)) ++found;
+                while (slpPhiBundleAt(cfg, B, defs, origins, mem, cold, trace)) ++found;
             }
             if (!inLoops.count(B->irBlock)) {
                 CFG_PASS_TIME("Slp::Sweep.Blocks");
                 std::set<std::pair<VReg, VReg>> pairs;
-                found += slpBlock(cfg, B->irBlock, defs, cfgOf, kNoCheckedPairs, origins, pairs, trace);
+                found += slpBlock(cfg, B->irBlock, defs, cfgOf, kNoCheckedPairs, origins, mem, pairs, trace);
             }
-            if (laneUsers && !origins.empty()) {
+            if (laneUsers) {
                 CFG_PASS_TIME("Slp::Sweep.LaneUsers");
-                while (slpLaneUserBundleIn(cfg, B, defs, origins, trace)) ++found;
-                while (slpLaneReduceIn(cfg, B, defs, origins, trace)) ++found;
+                while (slpLaneUserBundleIn(cfg, B, defs, origins, mem, trace)) ++found;
+                while (!origins.empty() && slpLaneReduceIn(cfg, B, defs, origins, trace)) ++found;
             }
         }
         done += found;
@@ -3878,6 +4973,6 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
     static const bool traceSlp = kTraceSlp.asBool();
     if (traceSlp) traceLaneUsers(cfg, origins);
     static const bool hoistSplats = kSlpHoistSplats.asBool();
-    if (done && hoistSplats) { CFG_PASS_TIME("Slp::HoistSplats"); hoistInvariantSplats(cfg, am, trace); }
+    if (done && hoistSplats) { CFG_PASS_TIME("Slp::HoistSplats"); hoistInvariantPacks(cfg, am, trace); }
     return done;
 }

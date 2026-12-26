@@ -1,6 +1,6 @@
 // simd_scan.phorm -- byte-buffer scans, as a LEAF module.
 //
-// Imports only `bits` (itself a leaf), so `string` can import it: string's `find` and regex's
+// Imports only `bits` (a leaf itself), so `string` can import it: string's `find` and regex's
 // prefilters share one memchr / memmem instead of a C++ intrinsic for one and a private copy
 // for the other. Its sibling `simd_lane` (a vector-lane API) is to come; these scans are the
 // byte-level users of what that will name. docs/plans/simd_modules.md.
@@ -12,7 +12,7 @@
 // under a byte predicate becomes a broadcast, PCMPEQB and PMOVMSKB (Ssa::LoopIdiom, -O2;
 // vectorization.md E0). Only memmem_avx, the large-buffer kernel, is written in `#asm`.
 
-import bits;   // ctz: the index of a match mask's lowest set bit
+import bits;     // ctz, clz: the index of a match mask's lowest and highest set bit
 
 // Byte rareness rank. Higher = MORE rare (better reject signal). Each entry is
 // `255 - BYTE_FREQUENCIES[b]`, rust-regex's table (aho-corasick
@@ -42,22 +42,69 @@ export const u8<256> RARE_BYTE_RANK = [
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
 ];
 
-// First index of `target` in src[0..n), or n. A 32-byte match mask per chunk,
-// then a scalar tail.
-export function memchr(const u8* src, size_t n, u8 target) -> size_t {
-    size_t i = 0;
-    while (i + 32 <= n) {
-        // Bit k set iff src[i + k] is the target byte.
-        size_t mask = 0;
-        for 0..32 : k {
-            if (src[i + k] == target) { mask |= size_t(1) << k; }
-        }
+// Bit k set iff at[k], k < 32, is `target`.
+function _byte_mask32(const u8* at, u8 target) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        if (at[k] == target) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// memchr past its first chunk, n >= 32: the chunks after it, then from MEMCHR_NEAR on aligned
+// ones (a load across two cache lines costs two: a third of a long scan's time; nearer, going
+// back to a boundary costs a line's search more), then one that ends at n.
+const size_t MEMCHR_NEAR = 128;
+#noinline function _memchr_rest(const u8* src, size_t n, u8 target) -> size_t {
+    size_t i = 32;
+    while (i < MEMCHR_NEAR && i + 32 <= n) {
+        const size_t mask = _byte_mask32(src +@ i, target);
         if (mask != 0) { return i + ctz(mask); }
         i += 32;
     }
+    if (i == MEMCHR_NEAR) { i -= src %@ 32; }
+    while (i + 32 <= n) {
+        const size_t mask = _byte_mask32(src +@ i, target);
+        if (mask != 0) { return i + ctz(mask); }
+        i += 32;
+    }
+    if (i >= n) { return n; }
+    const size_t last = _byte_mask32(src +@ (n - 32), target);
+    return last != 0 ? n - 32 + ctz(last) : n;
+}
+
+// First index of `target` in src[0..n), or n. A 32-byte match mask per chunk; the first is here,
+// small enough to be inlined where hits are close together. A text shorter than a chunk goes a
+// byte at a time.
+export function memchr(const u8* src, size_t n, u8 target) -> size_t {
+    if (n >= 32) {
+        const size_t first = _byte_mask32(src, target);
+        return first != 0 ? ctz(first) : _memchr_rest(src, n, target);
+    }
+    size_t i = 0;
     while (i < n) {
         if (src[i] == target) { return i; }
         ++i;
+    }
+    return n;
+}
+
+// Last index of `target` in src[0..n), or n: memchr from the end.
+export function memrchr(const u8* src, size_t n, u8 target) -> size_t {
+    size_t i = n;
+    while (i >= 32) {
+        const size_t at = i - 32;
+        size_t mask = 0;
+        for 0..32 : k {
+            if (src[at + k] == target) { mask |= size_t(1) << k; }
+        }
+        if (mask != 0) { return at + 63 - clz(mask); }
+        // The first bytes, under 32 left, with some already seen, which held none.
+        i = at == 0 || at >= 32 ? at : 32;
+    }
+    while (i > 0) {
+        --i;
+        if (src[i] == target) { return i; }
     }
     return n;
 }
@@ -410,6 +457,114 @@ export function memmem_whole_at(const u8* at, const u8* needle, size_t m, size_t
         if (s[k] != w[k]) { return false; }
     }
     return true;
+}
+
+// Bit k set, k in 0..32, iff src[at + k] is `first` and src[at + k + span - 1] is `last`: the filter
+// for a needle of which those two bytes stand `span - 1` apart. Both are read at every k, for the
+// reason _memmem_window gives.
+export function pair_mask(const u8* src, size_t at, size_t span, u8 first, u8 last) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        const u8 a = src[at + k];
+        const u8 b = src[at + k + span - 1];
+        if (a == first && b == last) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// The same, with each byte of `src` case-folded (| 0x20) first: `first` and `last` have that bit.
+export function pair_mask_folded(const u8* src, size_t at, size_t span, u8 first, u8 last) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        const u8 a = src[at + k];
+        const u8 b = src[at + k + span - 1];
+        if ((a | 0x20) == first && (b | 0x20) == last) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// memmem_whole_at for a lowercase needle whose ASCII letters match in either case.
+function _folded_whole_at(const u8* at, const u8* needle, size_t m) -> bool {
+    for 0..m : k {
+        const u8 want = needle[k];
+        const u8 case_bit = want >= 97 && want <= 122 ? 0x20 : 0;
+        if ((at[k] | case_bit) != want) { return false; }
+    }
+    return true;
+}
+
+// From `i`, 32 positions at a time while they all lie before `end`: where the first step with a bit
+// of pair_mask set begins, its bits in *mask; else where the steps ran out, *mask 0. A loop of its own,
+// for nearly every step finds nothing, and the compiler tests eight of these at once.
+function _next_pairs(const u8* src, size_t i, size_t end, size_t span, u8 first, u8 last, size_t* mask) -> size_t {
+    while (i + 32 <= end) {
+        const size_t found = pair_mask(src, i, span, first, last);
+        if (found != 0) { *mask = found; return i; }
+        i += 32;
+    }
+    *mask = 0;
+    return i;
+}
+
+function _next_pairs_folded(const u8* src, size_t i, size_t end, size_t span, u8 first, u8 last, size_t* mask) -> size_t {
+    while (i + 32 <= end) {
+        const size_t found = pair_mask_folded(src, i, span, first, last);
+        if (found != 0) { *mask = found; return i; }
+        i += 32;
+    }
+    *mask = 0;
+    return i;
+}
+
+// A line holding a needle: where its first one starts, and the line's end.
+export struct HoldingLine { size_t at, stop; }
+
+// How many lines of src[0..n) hold the needle, each counted once: after a line's first, the scan goes
+// on from the next line, so nothing is found twice and no line's start is looked for. The needle is
+// m >= 1 bytes, none of them '\n', filtered on its bytes at o1 <= o2 (memmem_rare_pair; 0 and 0 for
+// one byte). `folded`: it is lowercase, and its ASCII letters match in either case. It stops at `most`
+// lines, at least 1, which `found` has room for; null: they are only counted.
+export function lines_holding(const u8* src, size_t n, const u8* needle, size_t m, size_t o1, size_t o2,
+                              bool folded, size_t most, HoldingLine* found) -> size_t {
+    if (m > n) { return 0; }
+    const size_t starts = n - m + 1;   // the positions the needle fits at
+    const u8* pairs = src +@ o1;
+    const size_t span = o2 - o1 + 1;
+    const u8 case_bit = folded ? 0x20 : 0;
+    const u8 first = needle[o1] | case_bit;
+    const u8 last = needle[o2] | case_bit;
+    size_t count = 0;
+    size_t i = 0;
+    while (true) {
+        // Bit k set: the needle may stand at i + k.
+        size_t mask = 0;
+        i = folded ? _next_pairs_folded(pairs, i, starts, span, first, last, &mask)
+                   : _next_pairs(pairs, i, starts, span, first, last, &mask);
+        size_t next = i + 32;
+        if (mask == 0) {
+            if (i >= starts) { return count; }
+            mask = 1;   // under 32 positions left: one at a time
+            next = i + 1;
+        }
+        while (mask != 0) {
+            const size_t at = i + ctz(mask);
+            if (folded ? _folded_whole_at(src +@ at, needle, m) : memmem_whole_at(src +@ at, needle, m, 0, 0)) {
+                const size_t end = at + m;
+                const size_t stop = end + memchr(src +@ end, n - end, '\n');
+                if (found !=@ null) {
+                    HoldingLine* line = found +@ count;
+                    line.at = at;
+                    line.stop = stop;
+                }
+                ++count;
+                if (count == most) { return count; }
+                next = stop + 1;
+                break;
+            }
+            mask &= mask - 1;
+        }
+        i = next;
+    }
 }
 
 // The offsets o1 < o2 of the needle's two RAREST bytes by RARE_BYTE_RANK (memchr::memmem's

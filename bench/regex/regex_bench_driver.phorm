@@ -22,6 +22,7 @@
 
 import process;
 import pipeline;
+import stats;      // trimmed_mean, cov_pct
 import string;
 import array;
 import umap;
@@ -126,37 +127,37 @@ function _render(umap<string, double[]>* data, string[] engines, bool ab) -> voi
 
 function main(int argc, char** argv) -> int {
     ArgSpec[] specs;
-    push(specs, with_default(int_opt("rounds", char(0), "interleaved measured rounds per config"), "8"));
-    push(specs, with_default(str_opt("affinity", char(0), "CPU affinity mask, hex"), "4"));
-    push(specs, str_opt("root", char(0), "absolute worktree root (default: derived from argv[0])"));
-    push(specs, with_default(str_opt("engines", char(0), "engines to time: native,regex,regex_u,pcre2,rust"),
+    push(specs, with_default(int_opt("rounds", '\0', "interleaved measured rounds per config"), "8"));
+    push(specs, with_default(str_opt("affinity", '\0', "CPU affinity mask, hex"), "4"));
+    push(specs, str_opt("root", '\0', "absolute worktree root (default: derived from argv[0])"));
+    push(specs, with_default(str_opt("engines", '\0', "engines to time: native,regex,regex_u,pcre2,rust"),
                              "native,regex"));
-    push(specs, str_opt("db", char(0),
+    push(specs, str_opt("db", '\0',
         "SQLite results database to append this run to. Defaults to <root>/bench/results.db -- recording is ON by default, as in bench/native.phorm. Stores the per-round minima of every <engine>.<pattern>.<corpus> tag. A write failure is reported and never fails the run."));
-    push(specs, flag("no-db", char(0),
+    push(specs, flag("no-db", '\0',
         "do not record this run. For a throwaway A/B under non-default flags, whose numbers would only pollute the series."));
-    push(specs, str_opt("ab", char(0),
+    push(specs, str_opt("ab", '\0',
         "KEY=VAL[,KEY=VAL...]: also time the phorm engines under this extra environment, interleaved in the same rounds, and add an ab/base column. Implies --no-db."));
 
     string_view[] cli = args_view(argc, argv);
     ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
     if (parsed.tag == ArgsResult<ArgResult>::error) {
         print(`bench/regex/regex_bench_driver: {parsed.error}`);
-        print(format_usage(string_view("bench/regex/regex_bench_driver.phorm"), specs));
+        print(format_usage("bench/regex/regex_bench_driver.phorm", specs));
         return 1;
     }
     ArgResult r = parsed.ok;
-    int rounds = get_int_or(r, string_view("rounds"), 8);
-    string mask_hex = string(get_str_or(r, string_view("affinity"), string_view("4")));
-    string root_flag = string(get_str_or(r, string_view("root"), string_view("")));
+    int rounds = get_int_or(r, "rounds", 8);
+    string mask_hex = get_str_or(r, "affinity", "4");
+    string root_flag = get_str_or(r, "root", "");
     bool root_from_flag = !empty(root_flag);
     // Explicit --db only; the default is filled in once RB_ROOT is final, so a sibling
     // worktree records into its own database rather than another's.
-    string db_flag = string(get_str_or(r, string_view("db"), string_view("")));
-    bool no_db = get_flag(r, string_view("no-db"));
+    string db_flag = get_str_or(r, "db", "");
+    bool no_db = get_flag(r, "no-db");
     string[] ab_keys;
     string[] ab_vals;
-    string_view ab_spec = get_str_or(r, string_view("ab"), string_view(""));
+    string_view ab_spec = get_str_or(r, "ab", "");
     if (!empty(ab_spec)) {
         for split(ab_spec, ',') : kv {
             size_t eq = find(kv, '=');
@@ -186,7 +187,7 @@ function main(int argc, char** argv) -> int {
     }
     print(`[regex_bench] RB_ROOT={RB_ROOT}  phorm={phorm_exe_of(RB_ROOT)}`);
     // Recording is ON by default, to the worktree's own database (`*.db` is gitignored).
-    string db_path = string("");
+    string db_path = "";
     if (!no_db) {
         db_path = empty(db_flag) ? (RB_ROOT + "/bench/results.db") : db_flag;
     }
@@ -196,9 +197,9 @@ function main(int argc, char** argv) -> int {
     string[] engines;
     string phorm_engines = "";
     bool want_rust = false;
-    string_view[] names = split(get_str_or(r, string_view("engines"), string_view("native,regex")), ',');
+    string_view[] names = split(get_str_or(r, "engines", "native,regex"), ',');
     for names : nm_raw {
-        string nm = string(trim(nm_raw));
+        string nm = trim(nm_raw);
         if (nm == "rust") {
             want_rust = true;
         } else if (nm == "native" || nm == "regex" || nm == "regex_u" || nm == "pcre2") {
@@ -229,7 +230,7 @@ function main(int argc, char** argv) -> int {
     // does not compile, a missing rust exe) -- otherwise _render prints an empty
     // column that reads as "no difference" rather than "measured nothing".
     string[] no_env;
-    if (ab && len(_rb_round(string("phorm"), phorm_engines, mask_hex, ab_keys, ab_vals)) == 0) {
+    if (ab && len(_rb_round("phorm", phorm_engines, mask_hex, ab_keys, ab_vals)) == 0) {
         powercfg_restore(saved);
         print(`[regex_bench] ERROR: warm-up harvested NO BENCHRESULT lines under --ab. Aborting.`);
         return 1;
@@ -268,13 +269,13 @@ function main(int argc, char** argv) -> int {
     // are the product, the database is a by-product.
     if (!empty(db_path)) {
         RunMeta meta = git_meta();
-        meta.tool = string("regex");
+        meta.tool = "regex";
         meta.machine = record_machine();
         meta.rounds = rounds;
         meta.opt_level = 2;
         meta.jit = true;
         meta.clock_pinned = pinned;
-        meta.notes = `engines={get_str_or(r, string_view("engines"), string_view("native,regex"))} affinity={mask_hex}`;
+        meta.notes = `engines={get_str_or(r, "engines", "native,regex")} affinity={mask_hex}`;
         string[] no_cols;
         string[] no_keys;
         string[] no_vals;

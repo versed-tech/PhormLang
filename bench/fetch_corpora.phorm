@@ -240,11 +240,11 @@ function _fetch_text(string url) -> string {
     HttpResult<HttpResponse> r = http_get(url);
     if (r.tag != HttpResult<HttpResponse>::ok) {
         print(`  http_get {url} failed : {r.error}`);
-        return string("");
+        return "";
     }
     if (r.ok.status != 200) {
         print(`  http_get {url} returned status {r.ok.status}`);
-        return string("");
+        return "";
     }
     return r.ok.body;
 }

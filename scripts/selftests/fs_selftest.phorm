@@ -318,6 +318,16 @@ function main() -> int {
     fails += ok("removed -> absent", !exists(path));
     fails += ok("remove_all of what is not there succeeds: nothing is there", remove_all(path).tag == FsResult<bool>::ok);
 
+    // mkdir: the directory above too, with or without a slash at the end; one there already is made
+    // ("a/b/" reported a failure after making it), and a file in the way is an error.
+    const string dir = scratch_dir("fs_mkdir_test");
+    const string deep = join(dir, "above/below/");
+    fails += ok("mkdir with a slash at the end", mkdir(deep).tag == FsResult<bool>::ok && is_dir(join(dir, "above/below")));
+    fails += ok("mkdir of what is there", mkdir(deep).tag == FsResult<bool>::ok && mkdir(join(dir, "above")).tag == FsResult<bool>::ok);
+    must(write_text(join(dir, "file"), "in the way"));
+    fails += ok("mkdir where a file is fails", mkdir(join(dir, "file")).tag == FsResult<bool>::error);
+    must(remove_all(dir));
+
     fails += t_fill_template();
     fails += t_watch();
     return fails;

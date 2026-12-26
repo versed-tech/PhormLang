@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; props_tables() assembles the BinaryTables that unicode_props holds.
+// constant buffers; props_tables() returns the BinaryTables viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const char*<127> PROPS_NAMES_NAMES = [
@@ -1195,8 +1195,9 @@ const u32<64> PROPS_RANGES_STARTS = [
 
 export function props_tables() -> BinaryTables {
     BinaryTables t;
-    t.names = names_from(&PROPS_NAMES_NAMES[0], &PROPS_NAMES_START[0], 63);
-    t.ranges.pairs = PROPS_RANGES_PAIRS;
-    t.ranges.starts = PROPS_RANGES_STARTS;
+    t.names.names = span<char* const>(&PROPS_NAMES_NAMES[0], 127);
+    t.names.start = span<const u32>(&PROPS_NAMES_START[0], 64);
+    t.ranges.pairs = span<const u32>(&PROPS_RANGES_PAIRS[0], 23032);
+    t.ranges.starts = span<const u32>(&PROPS_RANGES_STARTS[0], 64);
     return t;
 }

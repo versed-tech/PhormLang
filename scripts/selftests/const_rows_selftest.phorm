@@ -1,0 +1,201 @@
+// const_rows_selftest.phorm -- an array literal of constructor calls on constants.
+//
+// When the constructor can only fill in its result, the compiler runs it per row and stores the
+// table as read-only data; any other table is built when the program runs. Either way the table
+// holds what the program's own calls would have built: each table here is compared with one whose
+// arguments the compiler cannot see (`given`), and the compile's trace says which way each went.
+// A stored table also has to follow an edit to a constructor's body in another module.
+import array;
+import fs;
+import string;
+import test_env;
+import testkit;
+
+enum Side : u8 { left, right, both };
+const int BASE = 100;
+const float HALF = 0.5f;
+
+struct Tiny { i16 a; u8 b; };
+#noinline function Tiny(int a, int b) -> Tiny { Tiny r; r.a = i16(a); r.b = u8(b); return r; }
+
+struct Corner { float x; double y; };
+function Corner(float x, double y) -> Corner { Corner r; r.x = x * HALF; r.y = y / 3.0; return r; }
+
+struct Part { Corner at; i64 id; Side side; bool on; u8 code; };
+#noinline function Part(Corner at, i64 id, Side side, bool on, u8 code) -> Part {
+    Part r;
+    r.at = at;
+    r.id = on ? id * 3 : id - 1;
+    r.side = side;
+    r.on = !on;
+    r.code = code;
+    return r;
+}
+
+struct Whole { float f; double d; u64 u; };
+function Whole(float f, double d, u64 u) -> Whole { Whole r; r.f = f; r.d = d; r.u = u; return r; }
+
+// Sixteen bytes: SysV returns it in two registers, one of each class.
+struct Tile { float a; float b; float c; int k; };
+#noinline function Tile(float a, float b, float c, int k) -> Tile {
+    Tile r;
+    r.a = a * HALF;
+    r.b = b;
+    r.c = c - a;
+    r.k = k * 2;
+    return r;
+}
+const Tile[] TILES = [Tile(1.0, 2.0, 1.5, 7), Tile(-3.0, 0.25, 8.0, -1)];
+
+// A generic struct's constructor, and a function that is no constructor.
+struct<S> Frame { S sprite; float dur; };
+function<S> Frame(S sprite, int ms) -> Frame<S> { Frame<S> r; r.sprite = sprite; r.dur = float(ms) / 1000.0; return r; }
+#noinline function still(Side s) -> Frame<Side> { Frame<Side> r; r.sprite = s; r.dur = 0.04; return r; }
+const Frame<Side>[] FRAMES = [Frame(Side::right, 83), still(Side::both)];
+
+int g_made = 0;
+struct Counted { int n; };
+#noinline function Counted(int n) -> Counted { ++g_made; Counted r; r.n = n + g_made; return r; }
+
+#noinline function<T> given(T v) -> T { opaque_call(); return v; }
+
+const Tiny[] TINY = [Tiny(-5, 250), Tiny(BASE * 3, 7), Tiny(32767, 0)];
+const Part[] PARTS = [
+    Part(Corner(1.5f, 2.0), -9, Side::right, true, 200),
+    Part(Corner(HALF, 1e300), 9223372036854775807, Side::both, false, 1),
+    Part(Corner(-0.0f, 0.1), BASE, Side::left, true, 255)
+];
+// Whole numbers given to float and double parameters: each rounds once, at the parameter's width.
+const Whole[] WHOLES = [Whole(16777217, 9007199254740993, 18446744073709551615), Whole(-3, -7, 0)];
+Counted[] COUNTED = [Counted(10), Counted(20)];
+
+function same_part(const Part a, const Part b) -> bool {
+    return f32_bits(a.at.x) == f32_bits(b.at.x) && f64_bits(a.at.y) == f64_bits(b.at.y) && a.id == b.id &&
+           a.side == b.side && a.on == b.on && a.code == b.code;
+}
+
+function t_values() -> int {
+    int fails = 0;
+    const Tiny[] tiny = [Tiny(given(-5), 250), Tiny(given(BASE * 3), 7), Tiny(given(32767), 0)];
+    bool same = len(TINY) == len(tiny);
+    for 0..len(tiny) : i { same = same && TINY[i].a == tiny[i].a && TINY[i].b == tiny[i].b; }
+    fails += ok("a struct returned in a register", same);
+
+    const Part[] parts = [
+        Part(Corner(given(1.5f), 2.0), -9, Side::right, true, 200),
+        Part(Corner(given(HALF), 1e300), 9223372036854775807, Side::both, false, 1),
+        Part(Corner(given(-0.0f), 0.1), BASE, Side::left, true, 255)
+    ];
+    same = len(PARTS) == len(parts);
+    for 0..len(parts) : i { same = same && same_part(PARTS[i], parts[i]); }
+    fails += ok("nested constructors, an enum, a bool and named constants", same);
+
+    fails += ok("a struct returned in two registers",
+                TILES[0].a == 0.5f && TILES[0].b == 2.0f && TILES[0].c == 0.5f && TILES[0].k == 14 &&
+                TILES[1].a == -1.5f && TILES[1].b == 0.25f && TILES[1].c == 11.0f && TILES[1].k == -2);
+
+    fails += ok("a whole number rounds at the parameter's width",
+                WHOLES[0].f == 16777216.0f && WHOLES[0].d == 9007199254740992.0 && WHOLES[1].f == -3.0f);
+    fails += eq_u64("an unsigned argument keeps its top bit", WHOLES[0].u, 18446744073709551615);
+
+    const Frame<Side>[] frames = [Frame(Side::right, given(83)), still(given(Side::both))];
+    fails += ok("a generic constructor and a plain function", len(FRAMES) == 2 &&
+                FRAMES[0].sprite == frames[0].sprite && f32_bits(FRAMES[0].dur) == f32_bits(frames[0].dur) &&
+                FRAMES[1].sprite == frames[1].sprite && f32_bits(FRAMES[1].dur) == f32_bits(frames[1].dur));
+
+    fails += eq_i("a constructor that counts its calls runs at startup, once a row", g_made, 2);
+    fails += ok("and its rows hold what it saw", COUNTED[0].n == 11 && COUNTED[1].n == 22);
+
+    Tiny[] mine = [Tiny(1, 2), Tiny(3, 4)];
+    mine[0].a = 9;
+    const Tiny[] again = [Tiny(1, 2), Tiny(3, 4)];
+    fails += ok("a local table is the program's own copy", mine[0].a == 9 && again[0].a == 1);
+    return fails;
+}
+
+// What a compile of `source` says of the table in it: "read-only data", or "built: <why>".
+function verdict(const string dir, const string source) -> string {
+    const string program = join(dir, "verdict.phorm");
+    must(write_text(program, source));
+    PhormRun run = run_phorm(["-O2", "--flag", "trace-convert-source=1", "--flag", "force-recompile=1", program]);
+    if (!run.ran || run.exitCode != 0) { return `the program failed: {run.exitCode} {run.err}`; }
+    const size_t arrow = find(run.err, "-> ", find(run.err, "[convert-source]", 0));
+    if (arrow == NPOS) { return "no verdict"; }
+    return substr(run.err, arrow + 3, find(run.err, "\n", arrow) - arrow - 3);
+}
+
+function t_which_way(const string dir) -> int {
+    const string head = "import array;
+struct P { int x; int y; };
+";
+    const string tail = "
+P[] T = [P(1, 2), P(3, 4)];
+function main() -> int { return len(T) == 2 ? 0 : 1; }
+";
+    int fails = 0;
+    fails += has_s("a constructor that only fills its result", verdict(dir, head +
+        "#noinline function P(int x, int y) -> P { P r; r.x = x; r.y = y * 2; return r; }" + tail), "read-only data");
+    fails += has_s("one that writes a global", verdict(dir, head + "int g = 0;
+#noinline function P(int x, int y) -> P { g += x; P r; r.x = x; r.y = y; return r; }" + tail), "built");
+    fails += has_s("one that reads a global", verdict(dir, head + "int g = 5;
+#noinline function P(int x, int y) -> P { P r; r.x = x + g; r.y = y; return r; }" + tail), "built");
+    fails += has_s("one that divides by an argument", verdict(dir, head +
+        "#noinline function P(int x, int y) -> P { P r; r.x = x / y; r.y = y; return r; }" + tail), "built");
+    fails += has_s("one row whose argument is not constant", verdict(dir, "import array;
+struct P { int x; int y; };
+function P(int x, int y) -> P { P r; r.x = x; r.y = y; return r; }
+#noinline function two() -> int { return 2; }
+P[] T = [P(1, 2), P(3, two())];
+function main() -> int { return T[1].y == 2 ? 0 : 1; }
+"), "built");
+    return fails;
+}
+
+// The constructor's module, adding `add` to the width; never inlined, so its interface says
+// nothing of its body.
+function write_ctor(const string dir, int add) -> void {
+    must(write_text(join(dir, "cr_rect.phorm"), `export struct CrRect {{ float u; int w; }};
+export #noinline function CrRect(int x, int w) -> CrRect {{
+    CrRect r; r.u = float(x) / 2.0f; r.w = w + {add}; return r;
+}}
+`));
+}
+
+function t_follows_an_edit(const string dir) -> int {
+    must(write_text(join(dir, "cr_table.phorm"), "import array;
+import cr_rect;
+export const CrRect[] ROWS = [CrRect(1, 10), CrRect(2, 20)];
+export const CrRect[] RAN = #run { CrRect[] t = [CrRect(1, 10), CrRect(2, 20)]; return t; };
+export const CrRect ONE = #run { return CrRect(3, 30); };
+"));
+    const string program = join(dir, "cr_main.phorm");
+    must(write_text(program, "import array;
+import io;
+import cr_rect;
+import cr_table;
+function main() -> int {
+    print(ROWS[1].w); print(RAN[1].w); print(ONE.w);
+    return ROWS[1].u == 1.0f && ONE.u == 1.5f ? 0 : 1;
+}
+"));
+    int fails = 0;
+    write_ctor(dir, 1);
+    PhormRun first = run_phorm(["-O2", program]);
+    fails += ok("the first compile runs", first.ran && first.exitCode == 0);
+    fails += eq_s("its tables and its one struct", replace_all(first.out, "\r", ""), "21\n21\n31\n");
+    write_ctor(dir, 7);
+    PhormRun second = run_phorm(["-O2", program]);
+    fails += ok("a second process runs", second.ran && second.exitCode == 0);
+    fails += eq_s("with what the edited constructor builds", replace_all(second.out, "\r", ""), "27\n27\n37\n");
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(17);
+    int fails = t_values();
+    const string dir = scratch_dir("const_rows");
+    fails += t_which_way(dir);
+    fails += t_follows_an_edit(dir);
+    must(remove_all(dir));
+    return fails;
+}

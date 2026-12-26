@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>   // allEightbytesSse's per-eightbyte classes
 
 namespace sysv {
 
@@ -112,20 +113,21 @@ inline Cls mergeCls(Cls a, Cls b) {
     return Cls::INTEGER;
 }
 
-// Classify the bytes [base, base+size) of `t` into `out`, which covers the two
-// eightbytes of the enclosing aggregate. Recurses through nested structs and
+// Classify the bytes [base, base+size) of `t` into `out`, which covers the first
+// `nOut` eightbytes of the enclosing aggregate (two for argument passing; every one
+// for allEightbytesSse). Recurses through nested structs and
 // buffers so a struct of structs classifies by its LEAF fields, as the psABI
 // requires -- `{ Vector2, Vector2 }` is four floats and belongs in two XMMs,
 // not in two GPRs because its immediate members happen to be structs.
 inline void classifyInto(const TypeRegistry& types, TypeInfo::ConstPointer t,
-                         size_t base, Cls* out) {
+                         size_t base, Cls* out, size_t nOut) {
     if (!t || t->size == 0) return;
-    if (t->isConst() && t->base) { classifyInto(types, t->base, base, out); return; }
+    if (t->isConst() && t->base) { classifyInto(types, t->base, base, out, nOut); return; }
 
     if (t->kind == TypeInfo::Kind::STRUCT && t->fields.size() > 0) {
         for (size_t i = 0; i < t->fields.size(); ++i) {
             classifyInto(types, t->fields.types[i],
-                         base + t->fields.offsets[i], out);
+                         base + t->fields.offsets[i], out, nOut);
         }
         return;
     }
@@ -133,7 +135,7 @@ inline void classifyInto(const TypeRegistry& types, TypeInfo::ConstPointer t,
         // T<N>: N elements of one type, with no field list to walk.
         const size_t n = t->size / t->base->size;
         for (size_t i = 0; i < n; ++i) {
-            classifyInto(types, t->base, base + i * t->base->size, out);
+            classifyInto(types, t->base, base + i * t->base->size, out, nOut);
         }
         return;
     }
@@ -149,7 +151,7 @@ inline void classifyInto(const TypeRegistry& types, TypeInfo::ConstPointer t,
     // the psABI classifies MEMORY outright. Mark every eightbyte it touches.
     const size_t first = base / 8;
     const size_t last = (base + t->size - 1) / 8;
-    for (size_t e = first; e <= last && e < 2; ++e) {
+    for (size_t e = first; e <= last && e < nOut; ++e) {
         out[e] = mergeCls(out[e], leaf);
     }
 }
@@ -175,7 +177,7 @@ inline Aggregate classify(const TypeRegistry& types, TypeInfo::ConstPointer t) {
     if (t->size == 0) return a;
 
     a.count = static_cast<int>((t->size + 7) / 8);
-    classifyInto(types, t, 0, a.eightbyte);
+    classifyInto(types, t, 0, a.eightbyte, 2);
 
     // Post-merge cleanup (psABI 3.2.3 step 5): if either eightbyte came out
     // MEMORY the whole thing is MEMORY.
@@ -233,6 +235,20 @@ inline bool returnsInRegisters(const TypeRegistry& types, TypeInfo::ConstPointer
 #else
     return isAggregate(t) && classify(types, t).inRegisters();
 #endif
+}
+
+// Whether every eightbyte of `t` holds only floating-point leaves, the size a whole
+// number of eightbytes. Such an object's words can move as doubles: none is a pointer,
+// so moving them as values hides nothing from the #run freeze barrier that a MEM_COPY
+// exists to inform (IRGen::stageMemoryArgs).
+inline bool allEightbytesSse(const TypeRegistry& types, TypeInfo::ConstPointer t) {
+    if (!t || t->size == 0 || t->size % 8 != 0) return false;
+    const size_t n = t->size / 8;
+    std::vector<Cls> cls(n, Cls::NONE);
+    classifyInto(types, t, 0, cls.data(), n);
+    for (Cls c : cls)
+        if (c != Cls::SSE) return false;
+    return true;
 }
 
 // An aggregate of 8 bytes or less whose single eightbyte is ALL FLOATING POINT

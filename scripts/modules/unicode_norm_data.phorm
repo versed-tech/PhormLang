@@ -3,9 +3,9 @@
 // ============================================================================
 //
 // Written by tools/unicode_gen/gen_unicode_tables.phorm (see unicode_ucd). The tables are
-// constant buffers; norm_tables() assembles the NormTables that unicode_norm holds.
+// constant buffers; norm_tables() returns the NormTables viewing them.
 
-import std;
+import span;
 import unicode_ucd;
 
 const u16<4352> NORM_CCC_STAGE1 = [
@@ -3285,17 +3285,17 @@ const u8<7936> NORM_NFC_QC_STAGE2 = [
 
 export function norm_tables() -> NormTables {
     NormTables t;
-    t.ccc.stage1 = NORM_CCC_STAGE1;
-    t.ccc.stage2 = NORM_CCC_STAGE2;
-    t.canonical.from = NORM_CANONICAL_FROM;
-    t.canonical.start = NORM_CANONICAL_START;
-    t.canonical.data = NORM_CANONICAL_DATA;
-    t.compat.from = NORM_COMPAT_FROM;
-    t.compat.start = NORM_COMPAT_START;
-    t.compat.data = NORM_COMPAT_DATA;
-    t.pair = NORM_PAIR;
-    t.composite = NORM_COMPOSITE;
-    t.nfc_qc.stage1 = NORM_NFC_QC_STAGE1;
-    t.nfc_qc.stage2 = NORM_NFC_QC_STAGE2;
+    t.ccc.stage1 = span<const u16>(&NORM_CCC_STAGE1[0], 4352);
+    t.ccc.stage2 = span<const u8>(&NORM_CCC_STAGE2[0], 17664);
+    t.canonical.from = span<const u32>(&NORM_CANONICAL_FROM[0], 2081);
+    t.canonical.start = span<const u32>(&NORM_CANONICAL_START[0], 2082);
+    t.canonical.data = span<const u32>(&NORM_CANONICAL_DATA[0], 3450);
+    t.compat.from = span<const u32>(&NORM_COMPAT_FROM[0], 5914);
+    t.compat.start = span<const u32>(&NORM_COMPAT_START[0], 5915);
+    t.compat.data = span<const u32>(&NORM_COMPAT_DATA[0], 9193);
+    t.pair = span<const u64>(&NORM_PAIR[0], 961);
+    t.composite = span<const u32>(&NORM_COMPOSITE[0], 961);
+    t.nfc_qc.stage1 = span<const u16>(&NORM_NFC_QC_STAGE1[0], 4352);
+    t.nfc_qc.stage2 = span<const u8>(&NORM_NFC_QC_STAGE2[0], 7936);
     return t;
 }

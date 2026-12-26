@@ -272,10 +272,11 @@ are not available on buffers.
 
 The \texttt{math} module (part of \texttt{std}) is written in Phorm: no C runtime library is
 involved, and its functions are inline, so the loop vectorizer can widen a loop that calls them.
-Nearly every function has a \texttt{double} and a \texttt{float} overload. \texttt{fmin},
-\texttt{fmax}, \texttt{isfinite}, \texttt{normal\_pdf} and \texttt{normal\_cdf} are
-\texttt{double} only (a \texttt{float} argument widens), and \texttt{erf\_exact} is
-\texttt{float} only.
+Nearly every function has a \texttt{double} and a \texttt{float} overload.
+\texttt{isfinite}, \texttt{normal\_pdf} and \texttt{normal\_cdf} are \texttt{double} only (a
+\texttt{float} argument widens), and \texttt{erf\_exact} is \texttt{float} only. A function of two
+arguments, one \texttt{float} and one \texttt{double} (a literal such as \texttt{2.0} included),
+takes its \texttt{double} overload.
 
 \begin{lstlisting}
 import std;
@@ -935,7 +936,16 @@ bool sorted = is_sorted(a);         // false
 int[] a = [5, 2, 8, 1, 9, 3];
 int lo = min_element(a);            // 1
 int hi = max_element(a);            // 9
+int first = min(a[0], a[1]);        // 2: the smaller of two values
+int second = max(a[0], a[1]);       // 5
+int inside = clamp(12, lo, hi);     // 9: limited to [lo, hi]
 \end{lstlisting}
+
+\texttt{min}, \texttt{max} and \texttt{clamp} take any type with \texttt{<}, and return the
+first argument when neither is less. Two integers of different types are converted to one
+first, as an argument is, so a negative \texttt{int} beside a \texttt{size\_t} becomes a large
+number. For floating-point values that may be NaN, use \texttt{fmin} and \texttt{fmax} from
+\texttt{math}.
 
 \subsection{Unique}
 
@@ -1701,29 +1711,24 @@ if (len(completions) > 0) {
 
 \subsection{bit\_cast and \%@}
 
-The \texttt{memory} module reinterprets a value's bits, each case one register move:
-
-\begin{lstlisting}
-function<T, S> bit_cast(S v) -> T;
-\end{lstlisting}
+Both are built in and need no import. \texttt{bit\_cast<T>(v)} is \texttt{v}'s bits read as
+a \texttt{T}, one register move:
 
 \begin{itemize}
-    \item a \texttt{double}'s bits as a \texttt{u64} or \texttt{i64}, a \texttt{float}'s
-    as a \texttt{u32}, \texttt{i32} or \texttt{int}, and the reverse of each;
-    \item a pointer's bits, its address, as a \texttt{u64}, \texttt{i64} or
-    \texttt{size\_t}. This is the one way to an address as a number (a numeric cast of
+    \item a \texttt{double}'s bits as a 64-bit integer, a \texttt{float}'s as a 32-bit one,
+    and the reverse of each;
+    \item a pointer's bits, its address, as a 64-bit integer. This is the one way to an address as a number (a numeric cast of
     a pointer is refused), for handing a pointer to a C API as an integer, hashing by
     identity or tagging. There is no reverse: an integer never becomes a pointer.
 \end{itemize}
 
-Any other pair is a compile-time error naming what each source converts to.
+Any other pair is a compile-time error. The binding of a \texttt{for} over a container reads as
+its element here, as in a cast.
 
 \texttt{p \%@ n} is a pointer's address modulo \texttt{n}, at the precedence of
 \texttt{\%}: \texttt{p \%@ 16 == 0} tests 16-byte alignment.
 
 \begin{lstlisting}
-import memory;
-
 u64 bits = bit_cast<u64>(1.0);           // 0x3FF0000000000000
 size_t addr = bit_cast<size_t>(buf);     // the address, for a C API
 bool aligned = buf %@ 32 == 0;

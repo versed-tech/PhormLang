@@ -31,6 +31,7 @@ void applyCallableFacts(CallableInfo& ci, const ModuleInterface::FunctionSig& fn
     ci.purity = static_cast<CallableInfo::Purity>(purityFromFlags(flags));
     ci.alwaysTerminates = terminatesFromFlags(flags);
     ci.noReturn = noReturnFromFlags(flags);
+    ci.noDiscard = (flags & FN_NO_DISCARD) != 0;
     ci.inertForActors = (flags & FN_INERT_FOR_ACTORS) != 0;
     if (flags & FN_SYNTHESIZED) ci.synthesized = true;
     if (flags & FN_INSTANTIATION) ci.instantiation = true;
@@ -990,8 +991,13 @@ TypeInfo::ConstPointer ModuleReader::resolveBufferEntry(uint32_t i) {
         return types_.registerValueParamBuffer(
             elem, static_cast<size_t>(entry.valueParamIndex));
     }
-    size_t count = (elem && elem->size > 0) ? entry.size / elem->size : 0;
-    return types_.registerBuffer(elem, count);
+    // The element may exist without its layout (its own entry comes later): its stored size
+    // then gives the count. Read as 0, `T<2>` came back as `T<0>`.
+    size_t elemSize = elem ? elem->size : 0;
+    if (elemSize == 0 && entry.baseTypeId >= FIRST_CUSTOM_TYPE
+        && entry.baseTypeId - FIRST_CUSTOM_TYPE < shape_.typeEntries.size())
+        elemSize = shape_.typeEntries[entry.baseTypeId - FIRST_CUSTOM_TYPE].entry.size;
+    return types_.registerBuffer(elem, elemSize > 0 ? entry.size / elemSize : 0);
 }
 
 bool ModuleReader::resolveTypeEntryRound(const std::vector<bool>* scope, std::vector<bool>& finalized,
@@ -1045,6 +1051,19 @@ bool ModuleReader::resolveTypeEntryRound(const std::vector<bool>* scope, std::ve
                 if (!canResolveTypeId(entry.baseTypeId)) break; // defer
                 type = types_.registerScopedTypeAlias(resolveEntryTypeId(entry.baseTypeId),
                                                       getString(entry.nameStringId));
+                break;
+            }
+
+            case TEK_ALIAS_APPLY: {
+                // The arguments are its identity (they spell its name), so all of them first.
+                const auto& stored = shape_.typeEntries[i].genericArgs;
+                bool ready = true;
+                for (const auto& g : stored) ready = ready && g.typeId != 0 && canResolveTypeId(g.typeId);
+                if (!ready) break; // defer
+                std::vector<TypeInfo::ConstPointer> args;
+                for (const auto& g : stored) args.push_back(resolveEntryTypeId(g.typeId));
+                type = types_.registerAliasApply(getString(entry.genericBaseStringId),
+                                                 getString(entry.sourceModuleStringId), args);
                 break;
             }
 
@@ -2051,6 +2070,21 @@ bool ModuleReader::decodeInterfaceBody() {
         if (!read(shape_.typeSuffixes[i])) return false;
     }
 
+    // #on_register hooks
+    shape_.registryHooks.resize(hdr.registryHookCount);
+    for (auto& hook : shape_.registryHooks) {
+        if (!read(hook.entry) || !readSignaturePattern(hook.pattern)) return false;
+    }
+
+    // `#trait ... requires` declarations
+    shape_.traitRequirements.resize(hdr.traitRequirementsCount);
+    for (auto& declared : shape_.traitRequirements) {
+        if (!read(declared.entry)) return false;
+        declared.functions.resize(declared.entry.functionCount);
+        for (auto& f : declared.functions)
+            if (!readSignaturePattern(f)) return false;
+    }
+
     // Trait registrations (#trait directives)
     shape_.traits.resize(hdr.traitCount);
     for (uint32_t i = 0; i < hdr.traitCount; i++) {
@@ -2067,18 +2101,21 @@ bool ModuleReader::decodeInterfaceBody() {
     shape_.genericAliases.resize(hdr.genericAliasCount);
     for (uint32_t i = 0; i < hdr.genericAliasCount; i++) {
         auto& ga = shape_.genericAliases[i];
-        uint16_t typeParamCount, targetArgCount;
-        if (!read(ga.nameId) || !read(ga.targetNameId) || !read(ga.targetModuleId) ||
-            !read(ga.targetTypeId) || !read(typeParamCount) || !read(targetArgCount)) return false;
+        uint16_t typeParamCount, specCount;
+        if (!read(ga.nameId) || !read(ga.targetTypeId) || !read(typeParamCount) || !read(specCount))
+            return false;
 
         ga.typeParamIds.resize(typeParamCount);
         for (uint16_t p = 0; p < typeParamCount; p++) {
             if (!read(ga.typeParamIds[p])) return false;
         }
 
-        ga.targetArgs.resize(targetArgCount);
-        for (uint16_t a = 0; a < targetArgCount; a++) {
-            if (!read(ga.targetArgs[a].first) || !read(ga.targetArgs[a].second)) return false;
+        ga.specializations.resize(specCount);
+        for (auto& spec : ga.specializations) {
+            if (!read(spec.paramCount) || !read(spec.targetTypeId)) return false;
+            spec.patternTypeIds.resize(typeParamCount);
+            for (uint32_t& p : spec.patternTypeIds)
+                if (!read(p)) return false;
         }
     }
 
@@ -2116,6 +2153,24 @@ bool ModuleReader::decodeInterfaceBody() {
     if (!readStackFacts()) return false;
 
     return true;
+}
+
+bool ModuleReader::readSignaturePattern(ModuleShape::StoredSignaturePattern& stored) {
+    if (!read(stored.entry)) return false;
+    stored.signatureTypeIds.resize(stored.entry.signatureCount);
+    for (uint32_t& typeId : stored.signatureTypeIds)
+        if (!read(typeId)) return false;
+    return true;
+}
+
+SignaturePattern ModuleReader::signaturePatternOf(const ModuleShape::StoredSignaturePattern& stored) {
+    SignaturePattern pattern;
+    pattern.name = getString(stored.entry.nameStringId);
+    pattern.isOperator = stored.entry.isOperator != 0;
+    pattern.fixity = static_cast<Fixity>(stored.entry.fixity);
+    for (size_t p = 0; p < stored.entry.typeParamCount; ++p) pattern.typeParams.push_back(types_.getTypeParam(p));
+    for (uint32_t typeId : stored.signatureTypeIds) pattern.signature.push_back(resolveTypeId(typeId));
+    return pattern;
 }
 
 // SECTION_STACK_FACTS into shape_.stackFacts. An absent section is no summaries, not an error.
@@ -2405,6 +2460,36 @@ bool ModuleReader::resolveInterfaceBody(ModuleInterface& iface) {
         iface.typeSuffixes.push_back(std::move(def));
     }
 
+    // #on_register hooks
+    iface.registryHooks.reserve(shape_.registryHooks.size());
+    for (const auto& stored : shape_.registryHooks) {
+        const RegistryHookEntry& entry = stored.entry;
+        RegistryHook hook;
+        hook.pattern = signaturePatternOf(stored.pattern);
+        hook.handlerName = getString(entry.handlerNameStringId);
+        hook.sourceModule = (entry.sourceModuleStringId == 0)
+            ? ISymbol() : getString(entry.sourceModuleStringId);
+        hook.declSequenceIndex = entry.declSequenceIndex;
+        PMOD_LOG("  RegistryHook: '" << hook.pattern.name.c_str() << "' src='" << hook.sourceModule.c_str()
+                 << "' idx=" << hook.declSequenceIndex);
+        iface.registryHooks.push_back(std::move(hook));
+    }
+
+    // `#trait ... requires` declarations
+    iface.traitRequirements.reserve(shape_.traitRequirements.size());
+    for (const auto& stored : shape_.traitRequirements) {
+        const TraitRequirementsEntry& entry = stored.entry;
+        TraitRequirements declared;
+        declared.trait = getString(entry.traitNameStringId);
+        declared.sourceModule = (entry.sourceModuleStringId == 0)
+            ? ISymbol() : getString(entry.sourceModuleStringId);
+        declared.declSequenceIndex = entry.declSequenceIndex;
+        for (const auto& f : stored.functions) declared.functions.push_back(signaturePatternOf(f));
+        PMOD_LOG("  TraitRequirements: '" << declared.trait.c_str() << "' src='" << declared.sourceModule.c_str()
+                 << "' idx=" << declared.declSequenceIndex << " functions=" << declared.functions.size());
+        iface.traitRequirements.push_back(std::move(declared));
+    }
+
     // Trait registrations (#trait directives)
     iface.traits.reserve(shape_.traits.size());
     for (uint32_t i = 0; i < shape_.traits.size(); i++) {
@@ -2432,19 +2517,18 @@ bool ModuleReader::resolveInterfaceBody(ModuleInterface& iface) {
 
         GenericTypeAlias alias;
         alias.name = getString(ga.nameId);
-        alias.targetName = getString(ga.targetNameId);
-        alias.targetModule = ga.targetModuleId ? getString(ga.targetModuleId) : ISymbol();
-        alias.concreteTarget = resolveTypeId(ga.targetTypeId);   // TYPE_NULLPTR -> none
+        alias.target = resolveTypeId(ga.targetTypeId);   // TYPE_NULLPTR -> none
 
         for (uint32_t tpId : ga.typeParamIds) {
             alias.typeParams.push_back(getString(tpId));
         }
 
-        for (const auto& targetArg : ga.targetArgs) {
-            GenericTypeAliasArg arg;
-            if (targetArg.first)  arg.concrete = resolveTypeId(targetArg.first);
-            if (targetArg.second) arg.paramName = getString(targetArg.second);
-            alias.targetArgs.push_back(arg);
+        for (const auto& stored : ga.specializations) {
+            GenericTypeAliasSpecialization spec;
+            spec.paramCount = stored.paramCount;
+            spec.target = resolveTypeId(stored.targetTypeId);
+            for (uint32_t p : stored.patternTypeIds) spec.pattern.push_back(resolveTypeId(p));
+            alias.specializations.push_back(std::move(spec));
         }
 
         iface.genericTypeAliases.push_back(std::move(alias));
@@ -2866,6 +2950,21 @@ bool ModuleReader::skipInterfaceAfterGlobals(const InterfaceHeader& ifaceHeader)
     for (uint32_t i = 0; i < ifaceHeader.typeSuffixCount; i++) {
         TypeSuffixEntry entry;
         if (!read(entry)) return false;
+    }
+
+    // Skip #on_register hooks, each entry followed by its signature
+    ModuleShape::StoredSignaturePattern skipped;
+    for (uint32_t i = 0; i < ifaceHeader.registryHookCount; i++) {
+        RegistryHookEntry entry;
+        if (!read(entry) || !readSignaturePattern(skipped)) return false;
+    }
+
+    // Skip `#trait ... requires` declarations, each entry followed by its signatures
+    for (uint32_t i = 0; i < ifaceHeader.traitRequirementsCount; i++) {
+        TraitRequirementsEntry entry;
+        if (!read(entry)) return false;
+        for (uint32_t f = 0; f < entry.functionCount; f++)
+            if (!readSignaturePattern(skipped)) return false;
     }
 
     // Skip trait entries

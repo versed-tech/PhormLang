@@ -14,11 +14,11 @@
 //
 // A new loop W runs ahead of the scan loop L, entered where L was:
 //
-//   W:  windows w, w+S, .., w+S(U-1): masks ORed (balanced), one test.
+//   W:  windows w, w+S, .., w+S(U-1): masks ORed into one register, one test.
 //       zero -> w += SU and again.
 //       non-zero -> THE CANDIDATE LOOP, when the loop around L is the split's outer loop
 //       and its candidate path stores nothing and calls nothing: a bitmap of the windows
-//       with a candidate, their masks stored to a frame slot each; walked lowest first
+//       with a candidate, their masks computed again and stored to a frame slot each; walked lowest first
 //       (tzcnt), the window's mask reloaded and what else of L's path the candidate path
 //       reads recomputed at its position, into ONE copy of the candidate path, whose way
 //       back to the outer latch clears the window's bit (blsr) and returns to the walk
@@ -34,14 +34,15 @@
 // hand them back, and the shared SSA updater (ssa_rename.h) places their phis -- inside the
 // region the outer header dominates, which holds both defs.
 //
-// WITHOUT THE CANDIDATE LOOP (a candidate path that stores or calls: regex's
-// `_batch_region` records each hit), L GOES FIRST AND EARNS W. Every entry -- the first,
-// and each return from the candidate path -- runs L, which hands its next window to W
-// after U of them: its latch compares with min(bound, entry + K), set once per entry, and
+// L GOES FIRST AND EARNS W. Every entry -- the first, and each return from L's candidate
+// path (every one, where that path stores or calls and there is no candidate loop: regex's
+// `_batch_region` records each hit) -- runs L, which hands its next window to W
+// after 32 of them (wide-scan-plain-windows): its latch compares with a bound set once per entry, and
 // one compare on its exit edge tells the hand-off from the real exit. Re-entering
 // W straight after a candidate would re-test windows the iteration that found it already
 // passed; with hits in most groups (`the` over prose) that runs 0.75x of the plain scan.
-// So a dense scan stays in L, and a sparse one pays U single windows per hit.
+// So a dense scan stays in L, and a sparse one pays that many single windows per hit. Fewer
+// lose on scans of a few hundred bytes, which W cannot repay.
 //
 // W STOPS (its bounds or the end of a strip) with every window before the next one done
 // -- tested, and its candidates handled -- so L must not see the last of them again: W
@@ -73,6 +74,7 @@
 #include <cstdint>
 #include <unordered_map>
 
+struct BasicBlock;
 struct CFG;
 struct CFGBlock;
 struct Instruction;
@@ -83,14 +85,15 @@ size_t widenScanLoops(CFG& cfg, AnalysisManager& am);
 // The scan cycle's latch, read as the wide scan needs it: the IV steps by a positive
 // constant (`next = iv + step`), the latch continues while `iv + latchOff <=u bound`, all
 // at full width, and U windows' bound fits an imm32. `ivNext` is the IV's value back at the
-// header H; `alongScan` maps a value to the one it takes on the scan cycle -- empty once
-// the split has run, and before it a latch phi to its input on the scan's edge, so the
-// split can ask whether it would leave a loop this pass widens. nullptr, or why not.
+// header; `again` is where the latch branches to go on; `alongScan` maps a value to the one
+// it takes on the scan cycle -- empty once the split has run, and before it a latch phi to
+// its input on the scan's edge, so the split can ask whether it would leave a loop this pass
+// widens. nullptr, or why not.
 struct ScanLatch {
     int64_t step = 0;
     int64_t latchOff = 0;
     VReg bound{};
 };
-const char* readScanLatch(const CFGBlock* H, const CFGBlock* Lt, VReg iv, VReg ivNext,
+const char* readScanLatch(const BasicBlock* again, const CFGBlock* Lt, VReg iv, VReg ivNext,
                           const std::unordered_map<VReg, const Instruction*>& defIns,
                           const std::unordered_map<VReg, VReg>& alongScan, int U, ScanLatch& out);

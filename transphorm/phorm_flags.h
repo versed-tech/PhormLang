@@ -54,6 +54,7 @@ extern Flag kSsaRegalloc;   // SSA register allocator (=0 legacy linear-scan)
 // rebuild.
 extern Flag kInlineCopyScalarMax; // <= this -> scalar GPR unroll; above -> VEX.128
 extern Flag kInlineCopyVec128Max; // <= this -> VEX.128; above -> memcpy call (default)
+extern Flag kVec128NoOverlap;     // VEX.128 tiers: no overlapping final chunk (vec128Pieces)
 extern Flag kInlineCopyYmmMax;    // opt-in: > vec128-max enables the aligned YMM loop up to here
 extern Flag kInlineCopyRepMax;    // opt-in: > ymm-max enables rep movsb up to here
 extern Flag kOmitFp;        // frame-pointer omission (opt-aware: framed O0 / frameless O1+)
@@ -100,7 +101,7 @@ extern Flag kPeepholeCrossBlockCmp;
 extern Flag kSdivPow2SingleShift;
 extern Flag kSdivMagic;
 extern Flag kUdivMagic;
-extern Flag kLoopIdiomFill, kFillIdiomMinElems, kLoopIdiomMask, kLoopIdiomMaskOnly, kLoopIdiomMaskHoist,
+extern Flag kLoopIdiomFill, kFillIdiomMinElems, kLoopIdiomCopy, kCopyIdiomScalarMinBytes, kLoopIdiomMask, kLoopIdiomMaskOnly, kLoopIdiomMaskHoist,
             kLoopIdiomMaskHoistOnly;
 extern Flag kFoldSetccBranch, kFoldEqCompareOffset;
 extern Flag kFoldFpIdentity;   // x - (+0), x * 1, x / 1 as a move (A/B)
@@ -128,6 +129,7 @@ extern Flag kCallArgColorHint;        // SSA colouring: prefer a call argument's
 extern Flag kInlineLargeFunctionInsns;   // inliner: size past which a function is large (gcc large-function-insns)
 extern Flag kInlineLargeFunctionGrowth;  // inliner: % a large function may grow by inlining (gcc large-function-growth)
 extern Flag kInlineGrowthNoCost;   // inliner: an expansion no bigger than its call is not growth
+extern Flag kInlineGrowthLoopLeaf; // inliner: how many times the growth limit a leaf body in a loop may use
 extern Flag kSkipCse;
 extern Flag kSkipLicm;
 extern Flag kSkipLoadCse;
@@ -594,6 +596,10 @@ extern Flag kCompileTrace;      // phorm_trace.h TraceCategory gate (the runtime
 // the tier from a single source of truth. Defined in phorm_flags.cpp.
 enum class CopyTier { Scalar, Vec128, Ymm, Rep, Memcpy };
 CopyTier classifyCopyTier(size_t bytes);
+// The fewest bytes classifyCopyTier gives CopyTier::Memcpy: the ladder is monotone, so every
+// size from here up is a memcpy call and every smaller one an inline tier. The boundary a
+// copy whose size only the run time knows (MEM_COPY_N, loop_idiom.h) is tested against.
+size_t copyTierMemcpyMin();
 // The scratch register an INLINE tier's MEM_COPY carries in rd: its width in bytes (0 =
 // none, the Rep tier's fixed registers) and whether it is XMM-class. Shared by every
 // producer of MEM_COPY so the tier -> scratch mapping has one definition. Throws for
@@ -611,4 +617,7 @@ uint8_t copyTierScratchBytes(CopyTier tier, bool& isXmm);
 // phorm_flags.cpp.
 enum class ZeroTier { Scalar, Vec128, Ymm, Memzero };
 ZeroTier classifyZeroTier(size_t bytes);
+// The scratch register a tier's MEM_ZERO carries in rd, as copyTierScratchBytes: 0 = none,
+// the Memzero tier, which becomes a call after the optimizations (largeCopiesToCalls).
+uint8_t zeroTierScratchBytes(ZeroTier tier, bool& isXmm);
 extern Flag kInlineZeroScalarMax, kInlineZeroVec128Max, kInlineZeroYmmMax;
