@@ -350,6 +350,7 @@ extern Flag kJmpRelax;      // ... applied to unconditional block jmps too
 extern Flag kDumpPlacement; // dump every JIT-placed function's addr/offset/size
 extern Flag kDumpCode, kDumpCodeImports, kDumpPhase;   // the run's own code, printed instead of run
 extern Flag kDumpPmod;   // a .pmod file printed as text (ModuleReader::dumpText), then exit
+extern Flag kListPmods;  // the settings each .pmod was built under (listBuildSettings), then exit
 extern Flag kDumpCodeOffsets;   // dump-code=asm: each instruction's offset and address mod 64
 extern Flag kLinker;        // AOT: the host linker --aot invokes
 extern Flag kLinkerArgs;    // AOT: extra link-line arguments

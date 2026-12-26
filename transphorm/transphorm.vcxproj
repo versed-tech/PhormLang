@@ -322,6 +322,7 @@
     <ClCompile Include="punctuation_registry.cpp" />
     <ClCompile Include="Strng.cpp" />
     <ClCompile Include="ISymbol.cpp" />
+    <ClCompile Include="build_settings.cpp" />
     <ClCompile Include="target_isa.cpp" />
     <ClCompile Include="type_checker.cpp" />
     <ClCompile Include="flow_warnings.cpp" />
@@ -690,6 +691,7 @@
     <ClInclude Include="symbols.h" />
     <ClInclude Include="stack_summary.h" />
     <ClInclude Include="strng_hash.h" />
+    <ClInclude Include="build_settings.h" />
     <ClInclude Include="target_isa.h" />
     <ClInclude Include="type_checker.h" />
     <ClInclude Include="type_info.h" />

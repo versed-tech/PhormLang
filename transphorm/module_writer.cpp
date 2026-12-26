@@ -5,8 +5,9 @@
 #include <platphorm/profile_scope.h>
 
 #include <transphorm/borrow_infer.h>               // borrowCheckEnabled: no facts to export when off
+#include <transphorm/build_settings.h>
 #include <transphorm/callable_registry.h>
-#include <transphorm/compile_timing.h>             // Probe: where one image build's time and heap go
+#include <transphorm/compile_timing.h>            // Probe: where one image build's time and heap go
 #include <transphorm/file_holders.h>               // describeFileHolders: who refused a publish
 #include <transphorm/ir_core.h>                    // actorChargeTrace, Function::ActorFact: the inert export
 #include <transphorm/ir_serialization.h>
@@ -2211,6 +2212,7 @@ static compile_timing::Probe& sectionProbe(SectionType t) {
         compile_timing::Probe("writer.section.BORROW_FACTS"),
         compile_timing::Probe("writer.section.INTERNAL_BORROW_FACTS"),
         compile_timing::Probe("writer.section.STACK_FACTS"),
+        compile_timing::Probe("writer.section.BUILD_SETTINGS"),
     };
     static_assert(sizeof(probes) / sizeof(probes[0]) == SECTION_TYPE_END,
                   "sectionProbe: one probe per SectionType");
@@ -2253,6 +2255,8 @@ bool ModuleWriter::buildImage(std::vector<uint8_t>& image) {
             if (staticLibrary_) writeAotLibraryManifest(*staticLibrary_, b); }},
         {SECTION_ACTOR_CHARGING,    [this](std::vector<uint8_t>& b){
             if (chargingRecord_) writeChargingRecord(*chargingRecord_, b); }},
+        {SECTION_BUILD_SETTINGS,    [this](std::vector<uint8_t>& b){
+            b.insert(b.end(), buildSettings_.begin(), buildSettings_.end()); }},
         {SECTION_RODATA,            [this](std::vector<uint8_t>& b){ writeRodata(b); }},
         {SECTION_DATA,              [this](std::vector<uint8_t>& b){ writeData(b); }},
         {SECTION_IR,                [this](std::vector<uint8_t>& b){ writeIR(b); }},
@@ -2425,6 +2429,7 @@ bool ModuleWriter::assembleImage(std::vector<uint8_t>& image,
         header.compilerHash = getCompilerHash();
         header.interfaceHash = interfaceHash;
         header.factsHash = factsHash;
+        header.settingsHash = buildSettings_.empty() ? 0 : buildSettingsHash(buildSettings_);
         writtenFacts_.hash = factsHash;
         header.moduleNameStringId = moduleNameId;
         header.sectionCount = static_cast<uint32_t>(sections.size());
@@ -2476,7 +2481,9 @@ bool ModuleWriter::write(const std::string& path) {
 
     std::vector<uint8_t> image;
     writingPmod_ = true;
+    buildSettings_ = currentBuildSettings();
     bool built = buildImage(image);
+    buildSettings_.clear();
     writingPmod_ = false;
     if (!built) return false;
 

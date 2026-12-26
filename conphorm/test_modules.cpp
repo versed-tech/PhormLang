@@ -6,11 +6,13 @@
 
 #include <platphorm/flag_registry.h>        // FlagOverride: force-recompile for one test
 
+#include <transphorm/build_settings.h>
 #include <transphorm/comptime_defines.h>
 #include <transphorm/ir_core.h>             // AsmBlockPayload
 #include <transphorm/ir_serialization.h>
 #include <transphorm/irgen.h>
 #include <transphorm/ISymbol.h>
+#include <transphorm/module_format.h>       // getModuleFilename, PmodHeader
 #include <transphorm/module_loader.h>
 #include <transphorm/module_reader.h>
 #include <transphorm/module_writer.h>
@@ -27,6 +29,8 @@
 #include <conphorm/tools.h>
 
 #include <chrono>
+#include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -258,6 +262,68 @@ TEST_CASE("a module in two places is an error naming both copies", "[modules]") 
     REQUIRE(message.find((dir / "two").filename().string()) != std::string::npos);
     REQUIRE(message.find("(from ,") == std::string::npos);
     REQUIRE(message.find("(the working directory and the module path)") != std::string::npos);
+}
+
+// The pmod at `pmod` as another machine would have written it: its recorded settings, and the hash
+// of them in its header, name a vector width this run does not build for.
+static void retargetPmod(const std::filesystem::path& pmod) {
+    std::string bytes;
+    {
+        std::ifstream in(pmod, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const std::string settings = currentBuildSettings();
+    const size_t at = bytes.find(settings);
+    REQUIRE(at != std::string::npos);
+    std::string other = settings;
+    const std::string width = "vector-width=";
+    other.replace(other.find(width) + width.size(), 3, "128");
+    bytes.replace(at, other.size(), other);
+    const uint64_t hash = buildSettingsHash(other);
+    std::memcpy(&bytes[offsetof(PmodHeader, settingsHash)], &hash, sizeof(hash));
+    std::ofstream out(pmod, std::ios::binary);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+TEST_CASE("a pmod built for another target is stale, and refused without its source", "[modules][target_isa]") {
+    const auto dir = testTempDir() / "phorm_other_target_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "otmod.phorm";
+    {
+        std::ofstream m(source);
+        m << "export function seven() -> int { return 7; }\n";
+    }
+    const auto pmod = dir / getModuleFilename("otmod", static_cast<int>(g_testOptLevel));
+    auto runImporter = [&] {
+        ModuleLoader::clear();
+        ModuleReader::clearPmodCache();
+        Runtime rt;
+        searchModuleDir(rt, dir);
+        return rt.run("import otmod;\nfunction main() -> int { return seven(); }\n", g_testOptLevel);
+    };
+    REQUIRE(runImporter().value_or(0) == 7);
+    CHECK(listBuildSettings(dir) == pmod.filename().string() + "\t" + buildSettingsSummary(currentBuildSettings()) + "\n");
+
+    retargetPmod(pmod);
+    std::string why;
+    CHECK_FALSE(ModuleLoader::isPmodFresh(pmod, source, &why));
+    INFO(why);
+    CHECK((why.find("built for \"") == 0 || why.find("not written by this process") != std::string::npos ||
+           why.find("recompile epoch") != std::string::npos));   // a verify leg's own reason comes first
+    // That the next process compiles it again: build_settings_selftest. This one keeps what it built.
+
+    std::filesystem::remove(source);
+    std::string message;
+    try {
+        if (!runImporter()) message = "(no result)";
+    } catch (const std::exception& e) {
+        message = e.what();
+    }
+    INFO(message);
+    CHECK(message.find("has no source to recompile") != std::string::npos);
+    ModuleLoader::clear();
+    std::filesystem::remove_all(dir);
 }
 
 // Force-recompile without a stamp reuses only the images THIS process wrote. Newer than the

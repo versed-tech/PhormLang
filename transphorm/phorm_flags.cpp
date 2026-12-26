@@ -322,7 +322,7 @@ Flag kMaxOptIter        {"max-opt-iter",         FlagTier::Internal, CacheImpact
 // BUG (comptime at -O0 against an -O2 backend flips a pmod's frame mode); the
 // answer is one level, never making the mixing safe.
 //
-// ModuleOutput by nature, but DELIBERATELY EXCLUDED from moduleCacheFingerprint:
+// ModuleOutput by nature, but DELIBERATELY EXCLUDED from moduleOutputOverrides:
 // the pmod filename already keys the level via getModuleFilename's O1./O2. prefix,
 // so folding it in as well would double-key and rename every cached pmod.
 Flag kOptLevel          {"opt-level",            FlagTier::Stable,   CacheImpact::ModuleOutput, -1, "build optimization level 0/1/2, the single level the whole process compiles at (-1 = let the CLI -O flag or the entry point default decide)"};
@@ -762,7 +762,8 @@ Flag kDumpPlacement       {"dump-placement",       FlagTier::Debug,    CacheImpa
 // The run's own compile, not a replica of it, so a dump cannot disagree with what runs.
 Flag kDumpCode            {"dump-code",            FlagTier::Stable,   CacheImpact::RuntimeOnly, "", "compile the script exactly as a run does, then print its code to stdout instead of running main: ir (post-pipeline), asm (the placed listing) or bytes (hex + reloc lines)"};
 Flag kDumpPmod            {"dump-pmod",            FlagTier::Stable,   CacheImpact::RuntimeOnly, "", "print the named .pmod file as text and exit: header, sections (size, hash), string tables, IR functions and their decoded bodies -- what tools/pmoddiff.phorm compares"};
-Flag kDumpCpu             {"dump-cpu",             FlagTier::Stable,   CacheImpact::RuntimeOnly, false, "print what this CPU and its OS support and exit: vendor, family, model, the x86-64 level, each level's missing features, the AVX-512 extras, XCR0"};
+Flag kListPmods           {"list-pmods",           FlagTier::Stable,   CacheImpact::RuntimeOnly, "", "print what the named .pmod file, or each one in the named folder, was compiled for (level, vector width, extras) and with which overrides, and exit"};
+Flag kDumpCpu             {"dump-cpu",            FlagTier::Stable,   CacheImpact::RuntimeOnly, false, "print what this CPU and its OS support and exit: vendor, family, model, the x86-64 level, each level's missing features, the AVX-512 extras, XCR0"};
 Flag kDumpCodeImports     {"dump-code-imports",    FlagTier::Stable,   CacheImpact::RuntimeOnly, false, "dump-code also prints imported (module) functions"};
 Flag kDumpCodeOffsets     {"dump-code-offsets",    FlagTier::Stable,   CacheImpact::RuntimeOnly, false, "dump-code=asm also prints each function's base address and each instruction's offset and address mod 64"};
 // Which linker runs does not change the object, so it keys no cache.
@@ -1398,7 +1399,7 @@ Flag kNudTrace             {"nud-trace",              FlagTier::Debug,  CacheImp
 // ONE flag with named modes rather than a bool per storage design: the modes are
 // mutually exclusive by construction, so two booleans could be set together and
 // would need an arbitration rule nobody would remember. The value is folded into
-// the pmod key (moduleCacheFingerprint mixes currentString, not just
+// the pmod key (moduleOutputOverrides lists currentString, not just
 // overridden-ness), so each mode gets its own cached module.
 //
 // ModuleOutput, not RuntimeOnly, though every mode is meant to leave every

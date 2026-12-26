@@ -4,6 +4,7 @@
 #include <platphorm/cpu_features.h>
 #include <platphorm/flag_registry.h>   // FlagOverride: refused once the target is resolved
 
+#include <transphorm/build_settings.h>     // the target's overrides and what a module records
 #include <transphorm/comptime_defines.h>   // the target's defines
 #include <transphorm/phorm_runtime.h>      // Runtime: a program reading them
 #include <transphorm/target_isa.h>
@@ -11,9 +12,9 @@
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>   // cpuTestV3Words / cpuTestV4Words / cpuTestBit / cpuTestLeaf1Eax, RestoreDefinesOnExit
 
-#include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 // Alder Lake (family 6, model 0x9A): v3.
 CpuInfo targetIsaTestV3Host() {
@@ -40,7 +41,7 @@ TEST_CASE("Target ISA: auto is the host's best level, at its core's width", "[ta
         CHECK(t.level == 4);
         CHECK(t.vectorBits == 512);
         CHECK(t.extras == host.extras);
-        CHECK(targetIsaNameComponent(t) == targetIsaNameComponent(resolveTargetIsa("v4", "auto", host)));
+        CHECK(buildSettingsText(t, {}) == buildSettingsText(resolveTargetIsa("v4", "auto", host), {}));
     }
 }
 
@@ -88,21 +89,39 @@ TEST_CASE("Target ISA: values neither flag accepts", "[target_isa]") {
     CHECK_THROWS_AS(resolveTargetIsa("auto", "512", targetIsaTestV3Host()), std::runtime_error);
 }
 
-TEST_CASE("Target ISA: the pmod name's target component", "[target_isa]") {
-    CHECK(targetIsaNameComponent(resolveTargetIsa("auto", "auto", targetIsaTestV3Host())).empty());
-    CHECK(targetIsaNameComponent(resolveTargetIsa("v3", "256", targetIsaTestV3Host())).empty());
-    CHECK(targetIsaNameComponent(resolveTargetIsa("v4", "auto", targetIsaTestV3Host())) == "v4w256e0.");
-    // A forced v4 on a v4 host names its extras: the host's VBMI.
-    const TargetIsa z = resolveTargetIsa("v4", "auto", targetIsaTestZen5Host());
-    CHECK(targetIsaNameComponent(z) == "v4w512e" + [&] {
-        char hex[24];
-        std::snprintf(hex, sizeof(hex), "%llx", 1ull << static_cast<int>(CpuFeature::Avx512vbmi));
-        return std::string(hex);
-    }() + ".");
-    // The name keys these flags itself, so the flag fingerprint leaves them out.
+// What the flags resolve to against `host`, less what that host builds for by default.
+std::vector<std::string> targetIsaTestOverrides(const char* isa, const char* width, const CpuInfo& host) {
+    return targetOverrides(resolveTargetIsa(isa, width, host), resolveTargetIsa("auto", "auto", host));
+}
+
+TEST_CASE("Target ISA: only a target that is not the machine's default is an override", "[target_isa]") {
+    using List = std::vector<std::string>;
+    const CpuInfo v3 = targetIsaTestV3Host(), zen5 = targetIsaTestZen5Host();
+    CHECK(targetIsaTestOverrides("auto", "auto", v3).empty());
+    CHECK(targetIsaTestOverrides("v3", "256", v3).empty());
+    CHECK(targetIsaTestOverrides("auto", "auto", zen5).empty());
+    CHECK(targetIsaTestOverrides("v4", "512", zen5).empty());
+    CHECK(targetIsaTestOverrides("v4", "auto", v3) == List{"isa=v4"});
+    CHECK(targetIsaTestOverrides("auto", "256", zen5) == List{"vector-width=256"});
+    CHECK(targetIsaTestOverrides("v3", "auto", zen5) == List{"isa=v3", "vector-width=256"});
+    // The registry's list leaves these flags to the name's opt prefix and to targetOverrides.
     for (const char* name : {"opt-level", "isa", "vector-width"})
-        CHECK(keyedByModuleName(*FlagRegistry::instance().find(name)));
-    CHECK_FALSE(keyedByModuleName(*FlagRegistry::instance().find("omit-fp")));
+        CHECK(keyedOutsideOverrides(*FlagRegistry::instance().find(name)));
+    CHECK_FALSE(keyedOutsideOverrides(*FlagRegistry::instance().find("omit-fp")));
+}
+
+TEST_CASE("Target ISA: the settings a module records", "[target_isa]") {
+    const TargetIsa z = resolveTargetIsa("auto", "auto", targetIsaTestZen5Host());
+    const std::string plain = buildSettingsText(z, {});
+    CHECK(plain == "target isa=v4\ntarget vector-width=512\ntarget extras=AVX512VBMI\n");
+    CHECK(buildSettingsSummary(plain) == "v4 512 AVX512VBMI");
+    const std::string with = buildSettingsText(z, {"omit-fp=0", "define X=1"});
+    CHECK(buildSettingsSummary(with) == "v4 512 AVX512VBMI; omit-fp=0, define X=1");
+    CHECK(buildSettingsHash(with) != buildSettingsHash(plain));
+    // No override, no fingerprint in the name.
+    CHECK(moduleOverridesFingerprint({}) == 0);
+    CHECK(moduleOverridesFingerprint({"omit-fp=0"}) != 0);
+    CHECK(moduleOverridesFingerprint({"omit-fp=0"}) != moduleOverridesFingerprint({"omit-fp=1"}));
 }
 
 TEST_CASE("Target ISA: the target's comptime defines", "[target_isa][defines]") {

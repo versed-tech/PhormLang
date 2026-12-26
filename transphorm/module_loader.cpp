@@ -10,6 +10,7 @@
 #include <transphorm/actor_charging.h>       // isChargingName: a charging build's image publishes those only
 #include <transphorm/ast.h>                  // Node: a quote image's body
 #include <transphorm/borrow_facts.h>         // decodeBorrowRef: spec-diverge-debug's borrow facts
+#include <transphorm/build_settings.h>       // the settings a pmod must have been built under
 #include <transphorm/callable_registry.h>    // CallableRegistry(TypeRegistry&) for the throwaway
 #include <transphorm/cfg_pass_timer.h>       // cfg_pass_timer::Scoped (per-module CFG-pass timing)
 #include <transphorm/compile_timing.h>       // comptime serve-bucket attribution (beRun/help/consume)
@@ -1682,6 +1683,17 @@ bool ModuleLoader::recordedDepsCurrent(const std::vector<ModuleDepHash>& recorde
     return true;
 }
 
+// How the settings the pmod at `path` was built under differ from this run's, given the hash its
+// header holds; empty when they are the same.
+static std::string otherSettings(const std::filesystem::path& path, uint64_t settingsHash) {
+    const std::string current = currentBuildSettings();
+    if (settingsHash == buildSettingsHash(current)) return {};
+    std::vector<uint8_t> built;
+    ModuleReader::readSection(path, SECTION_BUILD_SETTINGS, built);
+    return "built for \"" + buildSettingsSummary(std::string(built.begin(), built.end())) +
+           "\", this run builds for \"" + buildSettingsSummary(current) + "\"";
+}
+
 bool ModuleLoader::isPmodFresh(const std::filesystem::path& pmodPath,
                                const std::filesystem::path& sourcePath, std::string* why) {
     return isPmodFreshAgainst(pmodPath, sourcePath, nullptr, why);
@@ -1738,11 +1750,15 @@ bool ModuleLoader::isPmodFreshAgainst(const std::filesystem::path& pmodPath,
     // Compiler hash first: it captures the binary format AND the codegen fingerprint, so a match means
     // the pmod both loads and was built by this exact compiler -- which makes the format probe (that the
     // legacy staleReason runs only on a compiler-hash MISS) redundant here.
-    uint64_t pmodCompilerHash = 0, recorded = 0;
-    ModuleReader::readCompilerAndSourceHash(pmodPath, pmodCompilerHash, recorded);   // 0s: unreadable
+    uint64_t pmodCompilerHash = 0, pmodSettingsHash = 0, recorded = 0;
+    ModuleReader::readFreshnessHashes(pmodPath, pmodCompilerHash, pmodSettingsHash, recorded);   // 0s: unreadable
     if (pmodCompilerHash != getCompilerHash())
         return stale("compiler hash " + std::to_string(pmodCompilerHash) + " of " + pmodPath.string() + " != "
                      + std::to_string(getCompilerHash()) + " of " + executablePath().string());
+    // The settings next: the name tells override sets apart, not what the default target is on the
+    // machine that wrote the pmod (build_settings.h).
+    if (std::string other = otherSettings(pmodPath, pmodSettingsHash); !other.empty())
+        return stale(std::move(other));
     // Source hash: the source has not changed since the pmod was written. Open in TEXT mode (no
     // std::ios::binary) to match compileModuleFrontEnd's read EXACTLY -- on Windows text mode strips \r,
     // so hashing binary bytes here would never match the stored (text-mode) hash and every pmod would
@@ -2212,8 +2228,17 @@ std::filesystem::path ModuleLoader::findModuleUncached(ISymbol moduleName,
             const std::filesystem::path pmod = pmodPathFor(source, nameStr, optLevel_);
             return pmodPresent(pmod) ? canonModulePath(pmod) : std::filesystem::path{};
         }
-        return theOnlyCandidate(moduleName, "pmods",
-                                moduleCandidates(modulePath, relativeTo, searchPaths_, pmodPresent), relativeTo);
+        const std::filesystem::path shipped =
+            theOnlyCandidate(moduleName, "pmods",
+                             moduleCandidates(modulePath, relativeTo, searchPaths_, pmodPresent), relativeTo);
+        if (shipped.empty()) return shipped;
+        // Nothing here can recompile it, and another target's code may not run on this machine.
+        uint64_t compilerHash = 0, settingsHash = 0, sourceHash = 0;
+        ModuleReader::readFreshnessHashes(shipped, compilerHash, settingsHash, sourceHash);
+        if (const std::string other = otherSettings(shipped, settingsHash); !other.empty())
+            throw std::runtime_error("module '" + nameStr + "' has no source to recompile, and " +
+                                     shipped.string() + " was " + other);
+        return shipped;
     }
 
     // No .pmod found. findModule only RESOLVES a name to an existing pmod path -- it does

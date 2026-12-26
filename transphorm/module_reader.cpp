@@ -5,6 +5,7 @@
 #include <platphorm/fnv1a.h>         // dumpText: section and record hashes
 #include <platphorm/profile_scope.h>
 
+#include <transphorm/build_settings.h>             // buildSettingsSummary: dumpText
 #include <transphorm/callable_registry.h>          // CallableInfo: applyCallableFacts
 #include <transphorm/compile_context.h>
 #include <transphorm/compile_timing.h>             // Probe: shared payload type resolution
@@ -203,11 +204,12 @@ uint64_t ModuleReader::readCompilerHash(const std::filesystem::path& path) {
     return readPmodFileHeader(path.string(), h) ? h.compilerHash : 0;
 }
 
-bool ModuleReader::readCompilerAndSourceHash(const std::filesystem::path& path,
-                                             uint64_t& compilerHash, uint64_t& sourceHash) {
+bool ModuleReader::readFreshnessHashes(const std::filesystem::path& path, uint64_t& compilerHash,
+                                       uint64_t& settingsHash, uint64_t& sourceHash) {
     PmodHeader h;
     const bool ok = readPmodFileHeader(path.string(), h);
     compilerHash = ok ? h.compilerHash : 0;
+    settingsHash = ok ? h.settingsHash : 0;
     sourceHash = ok ? h.sourceHash : 0;
     return ok;
 }
@@ -3561,6 +3563,7 @@ static const char* dumpSectionName(uint32_t type) {
     case SECTION_BORROW_FACTS:          return "BORROW_FACTS";
     case SECTION_INTERNAL_BORROW_FACTS: return "INTERNAL_BORROW_FACTS";
     case SECTION_STACK_FACTS:           return "STACK_FACTS";
+    case SECTION_BUILD_SETTINGS:        return "BUILD_SETTINGS";
     default:                            return nullptr;
     }
 }
@@ -3594,6 +3597,11 @@ std::string ModuleReader::dumpText(bool bodies) {
     out << "header\tcompilerHash\t" << hex(header_.compilerHash, 16) << "\n";
     out << "header\tinterfaceHash\t" << hex(header_.interfaceHash, 16) << "\n";
     out << "header\tfactsHash\t" << hex(header_.factsHash, 16) << "\n";
+    if (const SectionEntry* sec = findSection(SECTION_BUILD_SETTINGS)) {
+        if (!sectionInBounds(sec, "build settings")) return {};
+        const std::string settings(reinterpret_cast<const char*>(base_ + sec->offset), sec->size);
+        out << "header\tsettings\t" << buildSettingsSummary(settings) << "\n";
+    }
     out << "header\tsectionCount\t" << header_.sectionCount << "\n";
 
     // In file order, which is part of the layout; keyed by name for the comparison.

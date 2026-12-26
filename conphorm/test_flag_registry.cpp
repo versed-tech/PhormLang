@@ -12,11 +12,13 @@
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>   // RestoreDefinesOnExit
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 // Portable environment set/unset: an empty value removes the variable (matching
 // the MSVC `_putenv_s(name, "")` removal semantics the tests rely on).
@@ -247,22 +249,23 @@ TEST_CASE("defines: host platform bootstrap + override", "[flags][defines]") {
     D.rebuildFromFlags();   // back to the host default
 }
 
-TEST_CASE("flags: module cache fingerprint", "[flags]") {
+TEST_CASE("flags: the overrides that key the module cache", "[flags]") {
     auto& R = FlagRegistry::instance();
     tfMod.resetToDefault();
-    // Baseline may be nonzero if the ambient env overrides a REAL ModuleOutput
-    // flag (e.g. the gate's framed-O2 config sets PHORM_OMIT_FP=0, which folds
-    // omit-fp in). So assert the RELATIVE shift from overriding selftest-mod, not
-    // absolute zero.
-    uint64_t base = R.moduleCacheFingerprint();
+    // The baseline may hold entries if the ambient env overrides a REAL ModuleOutput
+    // flag (e.g. the gate's framed-O2 config sets PHORM_OMIT_FP=0). So assert the
+    // RELATIVE change from overriding selftest-mod, not an empty list.
+    const std::vector<std::string> base = R.moduleOutputOverrides();
     // NB: intentionally NOT asserting !anyForcesRecompile() here -- a gate config
     // may ambiently set a ForcesRecompile flag (e.g. the [verify] config's
-    // PHORM_VERIFY=1). Those never fold into the fingerprint anyway; it keys only
-    // on overridden ModuleOutput flags, which is exactly what this test exercises.
+    // PHORM_VERIFY=1). Those are never listed anyway; only overridden
+    // ModuleOutput flags are, which is exactly what this test exercises.
     tfMod.setFromString("1");
-    REQUIRE(R.moduleCacheFingerprint() != base);   // selftest-mod overridden -> fingerprint shifts
+    const std::vector<std::string> with = R.moduleOutputOverrides();
+    REQUIRE(with.size() == base.size() + 1);
+    REQUIRE(std::count(with.begin(), with.end(), "selftest-mod=true") == 1);
     tfMod.resetToDefault();
-    REQUIRE(R.moduleCacheFingerprint() == base);    // reset -> back to ambient baseline
+    REQUIRE(R.moduleOutputOverrides() == base);    // reset -> back to ambient baseline
 }
 
 // A config file pins `no-inline=0`, the default: that builds what the unset flag builds, so
@@ -270,12 +273,12 @@ TEST_CASE("flags: module cache fingerprint", "[flags]") {
 TEST_CASE("flags: a module-output flag set to its default keys no pmod variant", "[flags]") {
     auto& R = FlagRegistry::instance();
     tfMod.resetToDefault();
-    uint64_t base = R.moduleCacheFingerprint();
+    const std::vector<std::string> base = R.moduleOutputOverrides();
     tfMod.setFromString("0");                    // PHORM_SELFTEST_MOD=0: set, to the default
     REQUIRE(tfMod.isOverridden());
-    REQUIRE(R.moduleCacheFingerprint() == base);
+    REQUIRE(R.moduleOutputOverrides() == base);
     tfMod.setFromString("1");
-    REQUIRE(R.moduleCacheFingerprint() != base);
+    REQUIRE(R.moduleOutputOverrides() != base);
     tfMod.resetToDefault();
 }
 
@@ -288,9 +291,9 @@ TEST_CASE("flags: an opt-aware flag keys a pmod variant whenever it is set", "[f
         WARN("omit-fp is set ambiently; the unset baseline cannot be observed");
         return;
     }
-    uint64_t base = R.moduleCacheFingerprint();
+    const std::vector<std::string> base = R.moduleOutputOverrides();
     const FlagOverride off("omit-fp", "0");      // the -O0 default, and still not the unset build's
-    REQUIRE(R.moduleCacheFingerprint() != base);
+    REQUIRE(R.moduleOutputOverrides() != base);
 }
 
 TEST_CASE("flags: a recompile-forcing flag set to its default forces nothing", "[flags]") {

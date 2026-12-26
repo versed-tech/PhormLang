@@ -11,6 +11,7 @@
 #include <platphorm/runtime_flags.h>     // kJit: the interpreter's instruments select it
 #include <platphorm/runtime_helpers.h>   // phorm_dump_allocs / phorm_live_alloc_count (PHORM_DUMP_ALLOCS)
 
+#include <transphorm/build_settings.h>     // list-pmods
 #include <transphorm/comptime_defines.h>
 #include <transphorm/execution_stats.h>
 #include <transphorm/irgen.h>              // g_dump_ir / g_dump_trace / g_expand_macros / g_norun
@@ -467,6 +468,13 @@ int main(int argc, char* argv[]) {
             std::cerr << "dump-pmod: " << pmod << ": " << reader.getError() << "\n";
             return 1;
         }
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        return 0;
+    }
+
+    // `--flag list-pmods=PATH`: what each compiled module there was built for, and nothing else.
+    if (const std::string path = kListPmods.asStr(); !path.empty()) {
+        const std::string text = listBuildSettings(path);
         std::fwrite(text.data(), 1, text.size(), stdout);
         return 0;
     }

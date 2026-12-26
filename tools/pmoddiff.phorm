@@ -8,7 +8,9 @@
 // line; this tool compares the two dumps record by record and reports, in order:
 //
 //   the verdict first   BYTE-IDENTICAL, or DIFFER and the rest of the report
-//   header              every field that differs (the hashes, the flags, the version)
+//   built for           each file's target, and the overrides that made its code differ from the
+//                       default's; said once when the two are the same
+//   header              every other field that differs (the hashes, the flags, the version)
 //   sections            each section only one file has, and each whose size or content hash
 //                       differs -- a hash is over the bytes, so a difference in layout alone shows
 //   strings             per table, the strings only one file holds; the same set in a different
@@ -76,12 +78,33 @@ function string_section(string_view table) -> const char* {
     return table == "interface" ? "INTERFACE_STRINGS" : "INTERNAL_STRINGS";
 }
 
+// The header field holding what a file was built for (ModuleReader::dumpText).
+const char* kSettings = "settings";
+
+function settings_of(Dump* d) -> string {
+    string settings = "(not recorded)";
+    try_get(d.header, kSettings, &settings);
+    return settings;
+}
+
+function report_settings(Dump* a, Dump* b) -> void {
+    const string sa = settings_of(a);
+    const string sb = settings_of(b);
+    if (sa == sb) { print(`built for: {sa} (both)`); }
+    else { print(`built for: DIFFER\n      A {sa}\n      B {sb}`); }
+}
+
 function report_header(Dump* a, Dump* b) -> void {
     print("header:");
     for a.header : field, va {
+        if (field == kSettings) { continue; }
         string vb = "(absent)";
         try_get(b.header, field, &vb);
         if (va != vb) { print(`  {field}  A={va}  B={vb}`); }
+    }
+    for b.header : field, vb {
+        if (field == kSettings || contains(a.header, field)) { continue; }
+        print(`  {field}  A=(absent)  B={vb}`);
     }
 }
 
@@ -186,6 +209,7 @@ function main(int argc, char** argv) -> int {
     Dump b = Dump();
     if (!dump_of(phorm, path_a, &a) || !dump_of(phorm, path_b, &b)) { return 2; }
     if (a.module != b.module) { print(`module  A={a.module}  B={b.module}\n`); }
+    report_settings(&a, &b);
     report_header(&a, &b);
     report_sections(&a, &b);
     report_strings(&a, &b);

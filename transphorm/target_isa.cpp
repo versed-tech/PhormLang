@@ -5,7 +5,6 @@
 #include <platphorm/stack_danger.h>   // phormRaiseStackDangerLevel
 
 #include <cstdint>
-#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -69,13 +68,5 @@ const TargetIsa& targetIsa() {
         return t;
     }();
     return resolved;
-}
-
-std::string targetIsaNameComponent(const TargetIsa& isa) {
-    if (isa.level == 3 && isa.vectorBits == 256 && isa.extras == 0) return "";
-    char buf[48];
-    std::snprintf(buf, sizeof(buf), "v%dw%de%llx.", isa.level, isa.vectorBits,
-                  static_cast<unsigned long long>(isa.extras));
-    return buf;
 }
 

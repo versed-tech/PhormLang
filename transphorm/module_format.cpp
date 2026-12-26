@@ -17,10 +17,10 @@
 
 // getCompilerHash folds ONLY the compiler binary. Flag-driven codegen
 // differences (the SKIP_* pass gates, ssa-regalloc, omit-fp, max-opt-iter, ...)
-// are keyed by the pmod FILENAME via the flag registry's moduleCacheFingerprint
+// are keyed by the pmod FILENAME via the flag registry's moduleOutputOverrides
 // (getModuleFilename) -- one complete, registry-sourced mechanism; a hand-kept
 // list of flags here would miss some and let a toggled pmod be falsely reused.
-// module-cache-tag: read by nothing; set, its value enters moduleCacheFingerprint like any
+// module-cache-tag: read by nothing; set, its value enters moduleOutputOverrides like any
 // overridden ModuleOutput flag, so the run gets cache files of its own. For two compiler builds
 // that would otherwise share the default files and discard each other's (bench/ab.phorm's exe= and
 // root= arms), since the compiler hash is checked inside a file, not keyed into its name.
@@ -102,8 +102,8 @@ uint64_t getCompilerHash() {
         if (exePath.empty()) return uint64_t(0);
 
         // Over the compiler binary itself: a rebuilt compiler invalidates every cached pmod.
-        // Flag-driven codegen variation is keyed by the pmod filename (moduleCacheFingerprint),
-        // not here. Read in one call into a buffer of the file's size.
+        // Flag-driven codegen variation is keyed by the pmod filename and settingsHash
+        // (build_settings.h), not here. Read in one call into a buffer of the file's size.
         std::ifstream file(exePath, std::ios::binary | std::ios::ate);
         if (!file) return uint64_t(0);
         const std::streamsize size = file.tellg();

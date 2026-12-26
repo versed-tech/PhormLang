@@ -2653,6 +2653,18 @@ code-changing flag is set, then the module name:
 This requires no user action --- the compiler looks for the name its own configuration, level
 and flags produce. A rebuilt compiler also recompiles every module it loads.
 
+By default a module is compiled for the processor of the machine compiling it, and that is not in
+its name: \texttt{isa} and \texttt{vector-width} count as code-changing flags only when they ask for
+something other than this machine's default. Each compiled module records what it was built for and
+with which overrides, and one built for something else, on another machine for example, is
+recompiled. To see the record of one module, or of every module in a folder:
+
+\begin{lstlisting}
+phorm --flag list-pmods=scripts/modules
+O2.array.pmod             v3 256 AVXVNNI
+O2.f0c7949d5.array.pmod   v3 256 AVXVNNI; omit-fp=false
+\end{lstlisting}
+
 \subsection{Binary Module Format}
 
 The \texttt{.pmod} file format is a compact binary representation:

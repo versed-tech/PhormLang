@@ -524,6 +524,8 @@ private:
     // True while write() builds the image for the pmod on disk, so `--flag recompile-reason`
     // can tell the final pmod from a front-end publish or a spec-body serialization.
     bool writingPmod_ = false;
+    // SECTION_BUILD_SETTINGS' text, while writingPmod_ is true; empty otherwise.
+    std::string buildSettings_;
     // IR consulted by writeTemplateGlobals and writeData ONLY (the globals), so
     // the interface-only publish carries the module's global block without setIR.
     const IR* irForTemplateGlobals_ = nullptr;

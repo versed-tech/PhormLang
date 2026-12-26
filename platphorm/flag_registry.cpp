@@ -421,47 +421,34 @@ void FlagRegistry::validateEnv(bool asError) const {
     }
 }
 
-bool keyedByModuleName(const Flag& f) {
-    // `opt-level`: getModuleFilename's O1./O2. prefix (folding it in as well would rename
+bool keyedOutsideOverrides(const Flag& f) {
+    // `opt-level`: getModuleFilename's O1./O2. prefix (listing it as well would rename
     // every cached pmod, `O2.array.pmod` -> `O2.fXXXXXXXX.array.pmod`). `isa` and
-    // `vector-width`: its target component, which names what they RESOLVE to (a forced
-    // level and a detected one with the same extras share it).
+    // `vector-width`: the compiler lists what they RESOLVE to, and only where that is not
+    // what this machine builds for anyway (build_settings.h).
     const std::string& c = f.canonical();
     return c == "opt-level" || c == "isa" || c == "vector-width";
 }
 
-uint64_t FlagRegistry::moduleCacheFingerprint() const {
-    // FNV-1a over "canonical=value;" of the ModuleOutput flags that key the cache
-    // (Flag::keysModuleCache), in canonical order. An opt-aware flag keys on being
-    // overridden, NOT on isDefault: the fingerprint is computed both when a pmod is
-    // written and (earlier, at parse-time, with a stale registry opt level) when it
-    // is looked up, so an opt-aware default's isDefault would disagree between the
+std::vector<std::string> FlagRegistry::moduleOutputOverrides() const {
+    // The ModuleOutput flags that key the cache (Flag::keysModuleCache), in canonical order.
+    // An opt-aware flag keys on being overridden, NOT on isDefault: the list is built both
+    // when a pmod is written and (earlier, at parse-time, with a stale registry opt level)
+    // when it is looked up, so an opt-aware default's isDefault would disagree between the
     // two and mis-name the pmod. A fixed default has no such dependence, so a flag
-    // overridden TO it keys nothing: it builds what the unset flag builds. Returns 0
-    // when nothing keys -> the baseline config keeps the plain filenames.
-    // The flags the pmod NAME keys by its own components are left out
-    // (keyedByModuleName), so no fact is keyed twice.
+    // overridden TO it keys nothing: it builds what the unset flag builds.
     std::vector<const Flag*> mods;
     for (const Flag* f : flags_)
-        if (f->isModuleOutput() && f->keysModuleCache() && !keyedByModuleName(*f)) mods.push_back(f);
-    // Baseline (no overridden ModuleOutput flag AND no comptime define) keeps
-    // today's filenames so existing pmods stay valid.
-    if (mods.empty() && rawDefines_.empty()) return 0;
+        if (f->isModuleOutput() && f->keysModuleCache() && !keyedOutsideOverrides(*f)) mods.push_back(f);
     std::sort(mods.begin(), mods.end(),
               [](const Flag* a, const Flag* b) { return a->canonical() < b->canonical(); });
-    uint64_t h = kFnvOffset;
-    auto mix = [&](const std::string& s) { h = fnvMix(h, s); };
-    for (const Flag* f : mods) { mix(f->canonical()); mix("="); mix(f->currentString()); mix(";"); }
-    // Comptime `define=` specs (--define / config lines) change what
-    // `#if (#defined(X))` compiles, so a define-toggled build must NOT reuse a
-    // pmod whose body was produced under a different define set. Fold the raw
-    // specs (in collected order = config < CLI, deterministic) into the key.
-    // Empty for a normal build, so baseline filenames are unchanged.
-    if (!rawDefines_.empty()) {
-        mix("|D|");
-        for (const std::string& d : rawDefines_) { mix(d); mix(";"); }
-    }
-    return h;
+    std::vector<std::string> overrides;
+    for (const Flag* f : mods) overrides.push_back(f->canonical() + "=" + f->currentString());
+    // Comptime `define=` specs (--define / config lines) change what `#if (#defined(X))`
+    // compiles, so a define-toggled build must NOT reuse a pmod whose body was produced under
+    // a different define set. In collected order = config < CLI, deterministic.
+    for (const std::string& d : rawDefines_) overrides.push_back("define " + d);
+    return overrides;
 }
 
 // Set AND not at its default: `PHORM_FORCE_RECOMPILE=0` states the flag is off, and treating
@@ -532,7 +519,7 @@ FlagOverride::~FlagOverride() {
     } else {
         // Flag was pristine before this override. resetToDefault clears the
         // overridden_ bit (setFromString would leave it set), so a ModuleOutput
-        // flag's moduleCacheFingerprint() returns to 0 and pmod filenames don't
+        // flag leaves moduleOutputOverrides() again and pmod filenames don't
         // gain a phantom fingerprint that conflicts with already-registered
         // modules. Restores the (base) default value too.
         flag_->resetToDefault();

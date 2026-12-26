@@ -5,8 +5,8 @@
 // ============================================================================
 //
 // `--flag isa=v3|v4|auto` and `--flag vector-width=256|512|auto`
-// resolve ONCE per process into one TargetIsa every consumer reads (the pmod name, the
-// comptime defines, the JIT's run check, the vectorizers); after that both flags are frozen,
+// resolve ONCE per process into one TargetIsa every consumer reads (build_settings.h,
+// the comptime defines, the JIT's run check, the vectorizers); after that both flags are frozen,
 // so an in-process override throws instead of reaching some consumers and not others.
 // `isa=auto` is the host's best level (v4 where the CPU and OS give AVX-512, else v3), with
 // `vector-width=auto`'s width by core. Nothing checks a forced level
@@ -36,8 +36,3 @@ const TargetIsa& targetIsa();
 // ops at full rate, 256 where it splits them or prefers 256 (the table in target_isa.cpp,
 // each row with its source).
 int autoVectorBits(const CpuInfo& cpu);
-
-// The pmod name's target component (D4): nothing at v3 / 256 (the plain names), else
-// "v<level>w<bits>e<extras, hex>." -- the level, the width and the extras set, so a forced
-// level and a detected one with the same extras share a name.
-std::string targetIsaNameComponent(const TargetIsa& isa);

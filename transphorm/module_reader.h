@@ -306,10 +306,10 @@ public:
     // Quick header-only read: returns compilerHash from a .pmod file.
     static uint64_t readCompilerHash(const std::filesystem::path& path);
 
-    // Both of the above from one read of the header. False (both 0) when the file can't be read
-    // or has invalid magic.
-    static bool readCompilerAndSourceHash(const std::filesystem::path& path,
-                                          uint64_t& compilerHash, uint64_t& sourceHash);
+    // Both of the above and the settingsHash, from one read of the header: what a pmod's own
+    // freshness is decided on. False (all 0) when the file can't be read or has invalid magic.
+    static bool readFreshnessHashes(const std::filesystem::path& path, uint64_t& compilerHash,
+                                    uint64_t& settingsHash, uint64_t& sourceHash);
 
     // Quick header-only read: returns the semantic interfaceHash from a .pmod file
     // (0 on unreadable / bad magic / version mismatch). The interface-hash staleness

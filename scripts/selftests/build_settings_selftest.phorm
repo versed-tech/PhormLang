@@ -1,0 +1,86 @@
+// What a compiled module records about its build, across processes: an override gives it a file
+// of its own, the record names the override, and a file another machine would have written for its
+// own default target is compiled again rather than loaded.
+//
+// Separate processes on purpose: the target is resolved once per process, and a process keeps
+// using a module it compiled itself.
+import array;
+import string;
+import result;
+import fs;
+import process;
+import testkit;
+import test_env;
+
+// A folder holding the module and a program that returns 0 when it works.
+function program_dir(string name) -> string {
+    const string dir = scratch_dir(name);
+    must(write_text(join(dir, "bsmod.phorm"), "export function bs_val() -> int { return 7; }\n"));
+    must(write_text(join(dir, "bsmain.phorm"), "import bsmod;\nfunction main() -> int { return bs_val() - 7; }\n"));
+    return dir;
+}
+
+// Run the folder's program, interpreted: another target's code is only compiled here.
+function run_program(const string dir, const string[] options) -> PhormRun {
+    string[] argv = ["-O2", "--flag", "jit=0", "--flag", "recompile-reason=1"];
+    for options : o { push(argv, *o); }
+    push(argv, join(dir, "bsmain.phorm"));
+    return run_phorm(argv);
+}
+
+// The module's compiled files in `dir`.
+function pmods_in(const string dir) -> string[] {
+    string[] found;
+    for must(list_dir(dir)) : e {
+        if (ends_with(e.name, ".pmod")) { push(found, join(dir, e.name)); }
+    }
+    return found;
+}
+
+// What `phorm --flag list-pmods=PATH` prints.
+function listing(const string path) -> string {
+    const string flag = `list-pmods={path}`;
+    string[] argv = ["--flag", flag];
+    const PhormRun r = run_phorm(argv);
+    return r.exitCode == 0 ? r.out : `exit {r.exitCode}: {r.err}`;
+}
+
+function main() -> int {
+    int fails = 0;
+    string[] none;
+    const string here = program_dir("build_settings_here");
+    const string there = program_dir("build_settings_there");
+
+    fails += eq_i("the program runs", run_program(here, none).exitCode, 0);
+    const string[] plain = pmods_in(here);
+    fails += eq_z("and compiled its module once", len(plain), 1);
+    if (len(plain) != 1) { return fails; }
+    const string record = listing(here);
+
+    // An override is in the name and in the record.
+    fails += eq_i("with a define", run_program(here, ["--define=BUILD_SETTINGS_SELFTEST=1"]).exitCode, 0);
+    fails += eq_z("the module has a second file", len(pmods_in(here)), 2);
+    fails += has_s("whose record names the define", listing(here), "define BUILD_SETTINGS_SELFTEST=1");
+    fails += eq_s("beside the first, unchanged", listing(plain[0]), record);
+
+    // The other level's file, under the name this run looks for.
+#if (X86_LEVEL == 4)
+    const string other = "isa=v3";
+#else
+    const string other = "isa=v4";
+#endif
+    fails += eq_i("built for another level", run_program(there, ["--flag", other]).exitCode, 0);
+    const string[] foreign = pmods_in(there);
+    fails += eq_z("one file", len(foreign), 1);
+    if (len(foreign) != 1) { return fails; }
+    must(copy(foreign[0], plain[0]));
+    fails += ok("its record is another", listing(plain[0]) != record);
+    const PhormRun again = run_program(here, none);
+    fails += eq_i("the program still runs", again.exitCode, 0);
+    fails += has_s("the module was compiled again", again.err, "[recompile] bsmod");
+    fails += eq_s("for this target", listing(plain[0]), record);
+
+    must(remove_all(here));
+    must(remove_all(there));
+    return fails;
+}

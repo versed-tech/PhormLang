@@ -46,9 +46,9 @@ std::string flagEnvName(const std::string& canonical);
 uint64_t flagNameHash(const std::string& canonical);
 
 class Flag;
-// Whether the pmod name keys `f` by a component of its own (the opt prefix, the target
-// component), so the flag fingerprint leaves it out.
-bool keyedByModuleName(const Flag& f);
+// Whether something else keys the module cache by `f` (the pmod name's opt prefix, the
+// resolved target), so moduleOutputOverrides leaves it out.
+bool keyedOutsideOverrides(const Flag& f);
 
 // A narrowing flag's comma list of substrings (`spill-policy-fns`, `actor-reach-debug-fn`): does
 // `text` contain one of them? An empty list matches nothing; a caller treating empty as "all"
@@ -138,7 +138,7 @@ public:
     // opt-stale) lookup. isDefault for an opt-aware flag would differ between
     // those, mis-naming the pmod and loading the wrong (frameless) module.
     bool isOverridden()      const { return overridden_; }
-    // Whether this flag keys the pmod cache (moduleCacheFingerprint): overridden, and to a
+    // Whether this flag keys the pmod cache (moduleOutputOverrides): overridden, and to a
     // value that can differ from the unset build's. A flag with a FIXED default set to that
     // default builds the same modules as one left unset, so it keys nothing (a config file
     // pinning `no-inline=0` shares the plain pmods). An opt-aware flag keys whenever it is
@@ -206,7 +206,10 @@ public:
     void validateEnv(bool asError) const;                 // unknown PHORM_* -> warn/error
     void listFlags(std::FILE* out, bool hidden) const;  // grouped by tier
 
-    uint64_t moduleCacheFingerprint() const;  // FNV over non-default ModuleOutput flags (sorted)
+    // Every override that changes the code a module compiles to: "name=value" per ModuleOutput
+    // flag that keys the module cache, sorted, then "define SPEC" per comptime define. Empty for
+    // a run with none.
+    std::vector<std::string> moduleOutputOverrides() const;
     bool     anyForcesRecompile() const;      // any ForcesRecompile flag set
 
     bool  initialized() const { return initialized_; }
@@ -250,7 +253,7 @@ private:
 // Scoped programmatic override of a flag by canonical name, for tests that A/B a
 // pass without env/CLI. Saves the prior value AND overridden state, and restores
 // both on scope exit (exception-safe). Restoring the overridden bit matters for
-// ModuleOutput flags: moduleCacheFingerprint() keys on the overridden bit (for an
+// ModuleOutput flags: moduleOutputOverrides() keys on the overridden bit (for an
 // opt-aware flag, the bit alone), so a scoped override that only restored the value would leave the flag
 // permanently "overridden", poisoning every later pmod filename with a nonzero
 // fingerprint (a module-registry double-registration cascade). Works across TUs

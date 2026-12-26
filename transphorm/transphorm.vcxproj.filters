@@ -133,6 +133,9 @@
     <ClCompile Include="execution_stats.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="build_settings.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="target_isa.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -766,6 +769,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ISymbol.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="build_settings.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="target_isa.h">

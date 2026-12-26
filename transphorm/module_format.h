@@ -1,8 +1,6 @@
 #pragma once
 
-#include <platphorm/flag_registry.h>   // moduleCacheFingerprint -> pmod cache key
-
-#include <transphorm/target_isa.h>      // targetIsaNameComponent -> the name's target component
+#include <transphorm/build_settings.h>   // the overrides -> the name's fingerprint
 
 #include <cstdint>
 #include <cstddef>
@@ -37,18 +35,16 @@ void setCompilerHashExecutable(const std::string& exe);
 #endif
 
 // Build the module filename. Composition is:
-//   [config-prefix][opt-prefix][target.][flag-fingerprint.]<moduleName>.pmod
+//   [config-prefix][opt-prefix][override-fingerprint.]<moduleName>.pmod
 //
 // config-prefix is the build config (debug/releaseasan/empty for release).
 // opt-prefix encodes the optimization level: nothing for O0, "O1." for O1,
 // "O2." for O2. Functions in the resulting pmod are uniformly pipelined at
 // that level, so the importing script can skip its own pipeline pass over them.
-// target is the resolved TargetIsa's component (targetIsaNameComponent): nothing at
-// v3 / 256, else the level, the vector width and the extras.
-// flag-fingerprint is appended only when a ModuleOutput flag deviates from its
-// default (see below); it carries the SSA-allocator and frameless modes
-// (ssa-regalloc and omit-fp are ModuleOutput flags) alongside every SKIP_* and
-// other ModuleOutput flag.
+// override-fingerprint is there only when this run overrides something that changes
+// the code (moduleOverrides): a ModuleOutput flag, a define, a target other than this
+// machine's default. What the default IS on this machine is not in the name; the file
+// records it, and one built for another target is recompiled (build_settings.h).
 //
 // `optLevel` is taken as int to avoid pulling phorm_runtime.h (which owns
 // the OptLevel enum) into this low-level header. Callers static_cast.
@@ -63,14 +59,11 @@ inline std::string getModuleFilename(const std::string& moduleName, int optLevel
         case 2: prefix += "O2."; break;
         default: break;
     }
-    prefix += targetIsaNameComponent(targetIsa());
-    // A ModuleOutput flag set to a non-default value (e.g. PHORM_SKIP_CSE) folds
-    // its (name,value) into the pmod cache key, so a flag-toggled config gets its
-    // OWN cached pmod -- A/B reuses both, no manual purge. 0 == all defaults ->
-    // omitted, so the baseline config keeps plain filenames.
-    if (uint64_t fp = FlagRegistry::instance().moduleCacheFingerprint()) {
+    // An overridden config (e.g. PHORM_SKIP_CSE=1) gets its OWN cached pmod -- A/B
+    // reuses both, no manual purge.
+    if (const uint32_t fp = moduleOverridesFingerprint(moduleOverrides())) {
         char buf[16];
-        std::snprintf(buf, sizeof(buf), "f%08x.", static_cast<unsigned>(fp));
+        std::snprintf(buf, sizeof(buf), "f%08x.", fp);
         prefix += buf;
     }
     return prefix + moduleName + ".pmod";
@@ -328,6 +321,9 @@ enum SectionType : uint32_t {
     // it. Folded into neither hash: a changed summary changes a dependent's diagnostics only,
     // never its code.
     SECTION_STACK_FACTS       = 21,
+    // The settings the module was compiled under, as text (buildSettingsText). In an image written
+    // to disk only. Folded into neither hash; PmodHeader::settingsHash is its own.
+    SECTION_BUILD_SETTINGS    = 22,
 
     // Sentinel — one past the last section type. Each type appears at most once in
     // a pmod, so a section table holds at most (SECTION_TYPE_END - 1) entries; that
@@ -363,7 +359,9 @@ struct PmodHeader {
     uint64_t factsHash;             // Hash of SECTION_FUNCTION_FACTS, 0 when it holds no facts. Kept
                                     // apart from interfaceHash: the facts are backend products (see the
                                     // section), so folding them in would make the hash IR-dependent.
-    uint32_t reserved[3];           // Future expansion (zero-filled)
+    uint64_t settingsHash;          // buildSettingsHash of SECTION_BUILD_SETTINGS (recompiled when it is
+                                    // not this run's); 0 in an image that is never written to disk.
+    uint32_t reserved;              // Future expansion (zero-filled)
 };
 
 static_assert(sizeof(PmodHeader) == 64, "PmodHeader must be 64 bytes");
