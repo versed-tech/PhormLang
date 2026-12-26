@@ -7582,11 +7582,10 @@ VReg IRGen::genArgumentAddressOwned(const Node& arg, TypeInfo::ConstPointer para
         case NodeKind::MEMBER_ACCESS: {
             if (isBorrowed) {
                 auto argType = getExprType(arg);
-                // Auto-deref shortcut: if the arg's type is T* and paramType is T,
-                // the value already holds the address of a T — return it directly.
-                // Without this, genLValueAddr would spill the pointer to stack and take
-                // its address, producing T** instead of T*.
-                if (arg.kind == NodeKind::IDENTIFIER && argType && argType->pointsTo(paramType)) {
+                // Auto-deref: the argument is a T* and paramType a T, so its value is
+                // the address of a T. A variable, a field and an element alike:
+                // genLValueAddr would give the address the pointer is stored at, a T**.
+                if (argType && argType->pointsTo(paramType)) {
                     return genExpr(arg, nullptr, NO_REG);
                 }
                 // Converting construction needed: the lvalue's type differs from the
