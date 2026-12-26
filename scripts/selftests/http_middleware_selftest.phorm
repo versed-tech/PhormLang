@@ -1,0 +1,126 @@
+// http_middleware_selftest.phorm -- webserver's middleware (`use`) stands in front of every kind of
+// route: a handler, static files, a streamed response and a WebSocket upgrade. The one here refuses
+// a page of another site, as a server on this machine has to: a browser lets any page open a
+// WebSocket to 127.0.0.1, and says only in Origin whose it is. Refused, the route's own handler
+// never runs; let in, what the middleware adds to the response is on it, a stream's head included.
+import array;
+import atomic;
+import fs;
+import http_proto;
+import io;
+import loopback_server;
+import optional;
+import process;
+import result;
+import string;
+import testkit;
+import thread;
+import webclient;
+import webserver;
+import ws_client;
+import ws_server;
+
+int g_ran = 0;       // how often a route's own handler did
+int g_asked = 0;     // how often the middleware did
+
+function from_own_page(HttpRequestView req, closure(HttpRequestView) -> HttpResponse next) -> HttpResponse {
+    atomic_fetch_add_at(&g_asked, 1);
+    const string site = to_string(get_header(&req, "Origin") ?? string_view());
+    if (site == "http://other.example") { return status(403, "not this page"); }
+    // Refused after the fact: what `next` gave is dropped for a response of the middleware's own.
+    if (site == "http://late.example") {
+        next(req);
+        return status(403, "nor this one");
+    }
+    HttpResponse r = next(req);
+    set_header(&r, "X-Let-In", "yes");
+    return r;
+}
+
+function handler(HttpRequestView req) -> HttpResponse {
+    atomic_fetch_add_at(&g_ran, 1);
+    return ok("handled");
+}
+
+function feed(HttpRequestView req, StreamWriter* w) -> void {
+    atomic_fetch_add_at(&g_ran, 1);
+    stream_send(w, "one ");
+    stream_send(w, get_param(&req, "last"));
+}
+
+function greet(WsConn* conn) -> void { ws_send_text(conn, conn.data); }
+
+function upgrade(HttpRequestView req) -> WsHandler {
+    atomic_fetch_add_at(&g_ran, 1);
+    WsCallbacks cb;
+    cb.on_open = greet;
+    cb.data = to_string(get_param(&req, "name"));
+    return ws_callbacks(cb);
+}
+
+function asked(int port, const string path, const string site) -> HttpResponse {
+    HttpRequest req;
+    req.method = "GET";
+    req.url = `http://127.0.0.1:{port}{path}`;
+    if (!site.empty()) { set_header(&req, "Origin", site); }
+    return answer_of(req);
+}
+
+// A connection to the WebSocket route by a page of `site`: its greeting, or why there is none.
+function greeted(int port, const string site) -> string {
+    WsClient c = WsClient();
+    WsClientConfig cfg = WsClientConfig();
+    push(cfg.headers, `Origin: {site}`);
+    const auto res = ws_client_connect(&c, "127.0.0.1", port, "/ws/ann", cfg);
+    if (res.tag == WsClientResult::error) { return res.error; }
+    const WsEvent ev = ws_client_recv(&c);
+    const string got = ev.tag == WsEvent::Text ? ev.Text : string("no greeting");
+    ws_client_close(&c, 1000, "");
+    return got;
+}
+
+function main() -> int {
+    int fails = 0;
+    const string dir = `{temp_dir()}/http_middleware_{current_process_id()}`;
+    must(mkdir(dir));
+    must(write_text(`{dir}/page.txt`, "a file"));
+
+    use(from_own_page);
+    int port = 0;
+    Thread srv = serve_loopback([get("/handled", handler), stream("/feed/{last}", feed, "text/plain"),
+                                 ws("/ws/{name}", upgrade), static_files("/files", dir)], &port);
+    if (srv.tag != Thread::ok || port == 0) { return ok("the server started", false); }
+
+    const auto paths = ["/handled", "/feed/two", "/files/page.txt"], bodies = ["handled", "one two", "a file"];
+    for paths : path, i {
+        const HttpResponse r = asked(port, *path, "http://own.example");
+        fails += eq_i(`{*path}: let in`, r.status, 200);
+        fails += eq_s(`{*path}: its body`, r.body, bodies[i]);
+        string added;
+        try_get(r.headers, "X-Let-In", added);
+        fails += eq_s(`{*path}: with the middleware's header`, added, "yes");
+    }
+    fails += eq_s("the WebSocket: let in", greeted(port, "http://own.example"), "ann");
+    fails += eq_i("each handler ran once", atomic_load_at(&g_ran), 3);
+    fails += eq_i("the middleware once a request", atomic_load_at(&g_asked), 4);
+
+    atomic_store_at(&g_ran, 0);
+    for paths : path {
+        const HttpResponse r = asked(port, *path, "http://other.example");
+        fails += eq_i(`{*path}: refused`, r.status, 403);
+        fails += eq_s(`{*path}: ... in the middleware's words`, r.body, "not this page");
+    }
+    fails += has_s("the WebSocket: refused", greeted(port, "http://other.example"), "403");
+    fails += eq_i("no handler ran", atomic_load_at(&g_ran), 0);
+
+    fails += eq_i("a stream refused after its head was made", asked(port, "/feed/two", "http://late.example").status, 403);
+    fails += eq_i("... never started", atomic_load_at(&g_ran), 0);
+    fails += has_s("the WebSocket, the same", greeted(port, "http://late.example"), "403");
+    fails += eq_i("no route: the middleware still", asked(port, "/nothing", "http://other.example").status, 403);
+    fails += eq_i("... and let in, not found", asked(port, "/nothing", "").status, 404);
+
+    request_shutdown();
+    join(srv.ok);
+    must(remove_all(dir));
+    return fails;
+}
