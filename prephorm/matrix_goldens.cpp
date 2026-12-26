@@ -675,13 +675,14 @@ bool collect_imul_ri3(const InstrDesc& d, std::vector<GoldenRow>& out,
 bool collect_mem_only_fixed(const InstrDesc& d, std::vector<GoldenRow>& out,
                             std::string& error) {
     constexpr int32_t kDisp = 0x10;
+    const bool baseInRs1 = d.mem_base_pos == MemBasePos::Rs1;
     for (const MemBase& base : kMemBases) {
         char snippet[128];
         // Mnemonic may already include size keyword ("push qword").
         std::snprintf(snippet, sizeof(snippet), "%s [%s+%d]",
                       d.fasm_mnemonic, base.name, kDisp);
         if (!append_case(out, case_id("mfix", d, 8, base.idx), d,
-                         8, base.idx, -1, -1, -1, 0, 0, kDisp, 0,
+                         8, baseInRs1 ? -1 : base.idx, baseInRs1 ? base.idx : -1, -1, -1, 0, 0, kDisp, 0,
                          snippet, error)) {
             return false;
         }

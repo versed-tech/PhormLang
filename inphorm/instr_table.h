@@ -592,7 +592,9 @@ struct InstrDesc {
                         // ModR/M /digit is fixed by the instruction (not
                         // a register operand). Covers STMXCSR_M /
                         // LDMXCSR_M (0F AE /digit), FNSTCW_M / FLDCW_M
-                        // (D9 /digit), PUSH_M (FF /6). Inference probes
+                        // (D9 /digit), PUSH_M (FF /6), base in rd, and
+                        // PREFETCH*_M (0F 18 /digit), base in rs1
+                        // (mem_base_pos says which). Inference probes
                         // FASM with `[rcx]` / `[rdx]` / `[r9]` (REX.B)
                         // to extract opcode + /digit + REX rules ;
                         // emits the same disp-variant set as

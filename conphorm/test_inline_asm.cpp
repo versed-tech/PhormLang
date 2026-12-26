@@ -3478,6 +3478,48 @@ TEST_CASE("#asm: VCVTPH2PS widens every half float", "[asm][vec][halves]") {
     REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
 }
 
+// A prefetch changes no register and no memory, and an address nothing is mapped at does not fault.
+TEST_CASE("#asm: prefetches take an address alone and never fault", "[asm][prefetch]") {
+    Strng src = R"(
+        function main() -> int {
+            i64<16> a;
+            for 0..16 : i { a[i] = i64(i) * 3 + 1; }
+            i64 sum = 0, base = 0;
+            #asm in(rcx, &a[0]), out(rax, sum), out(rdx, base), clobber(r8, r13) {
+                local i64 slot;
+                MOV r13d, 5;
+                XOR r8d, r8d;
+                XOR eax, eax;
+                PREFETCHT0 [rcx];
+                PREFETCHT1 [rcx + 64];
+                PREFETCHT2 [rcx + r13*8 - 8];
+                PREFETCHNTA [rcx + 1048576];
+                PREFETCHT0 [r8];
+                PREFETCHT0 [slot];
+                ADD rax, [rcx + r13*8];
+                ADD rax, r13;
+                MOV rdx, rcx;
+            }
+            int bad = sum == a[5] + 5 ? 0 : 1;
+            for 0..16 : i { if (a[i] != i64(i) * 3 + 1) { bad += 1; } }
+            return bad;
+        }
+    )";
+    REQUIRE(Runtime().run(src, g_testOptLevel) == 0);
+}
+
+TEST_CASE("#asm: a prefetch refuses a register operand", "[asm][prefetch]") {
+    const TypeCheckResult r = Runtime().tryTypeCheck(R"(
+        function main() -> int {
+            i64 x = 0;
+            #asm in(rcx, &x), clobber(rax) { PREFETCHT0 rax, [rcx]; }
+            return 0;
+        }
+    )");
+    REQUIRE_FALSE(r.success);
+    REQUIRE(r.errorMessage.find("no encoder form") != std::string::npos);
+}
+
 // The neighbours' dot products from registers and from memory. The bytes include 255 * 127 twice and
 // 255 * -128 twice, whose sums saturate; the words include four of -32768, whose sum wraps.
 TEST_CASE("#asm: VPMADDUBSW saturates and VPMADDWD wraps", "[asm][vec][madd]") {

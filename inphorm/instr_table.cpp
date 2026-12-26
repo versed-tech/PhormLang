@@ -298,6 +298,12 @@ constexpr PhysRegSet kRetImplicitUses = {physGpr(x64::RAX), physGpr(x64::RDX)};
 #define ROW_FENCE(OP, FASM_MN) \
     { ROW_HEAD(OP, true, false), ROW_ASM(FASM_MN, RET_TRIVIAL), .is_no_def = true }
 
+// A prefetch : a load's address in rs1 and rs2, loading into nothing. The side effect
+// keeps it from DCE, as it does a fence.
+#define ROW_PREFETCH(OP, FASM_MN) \
+    { ROW_HEAD(OP, true, false), ROW_ASM(FASM_MN, MEM_ONLY_FIXED_DIGIT), .is_no_def = true, \
+      .mem_base_pos = MemBasePos::Rs1 }
+
 // A fixed instruction spelled out in full (`cqo`, `movzx eax, ah`): no operand slots, the
 // text IS the instruction, FASM assembles it and RET_TRIVIAL keeps its 1..3 bytes. For
 // emit-time-only rows the register model cannot name (AH), like REP_MOVSB's. CLOB / USES
@@ -1585,6 +1591,10 @@ const InstrDesc kInstrTable[] = {
     ROW_X1_FASM(VCVTPH2PS_RR, false, true, "vcvtph2ps", AVX_WIDEN_RR),
     ROW_FASM_LD(VCVTPH2PS_RM, false, false, "vcvtph2ps", AVX_MEM_LOAD),
     ROW_FENCE(PAUSE, "pause"),
+    ROW_PREFETCH(PREFETCHT0_M,  "prefetcht0"),
+    ROW_PREFETCH(PREFETCHT1_M,  "prefetcht1"),
+    ROW_PREFETCH(PREFETCHT2_M,  "prefetcht2"),
+    ROW_PREFETCH(PREFETCHNTA_M, "prefetchnta"),
 
     // Super-instructions (ENTER_FRAME / LEAVE_FRAME / CMP_RI_J* / TEST_RR_J*)
     // are runtime-registered via OpRegistry ; their InstrDesc

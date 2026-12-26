@@ -409,7 +409,9 @@ InferResult infer_mem_store_no_byte_by_size(const char* mnemonic);
 // FNSTCW_M / FLDCW_M (D9 /digit), and PUSH_M (FF /6). Stored at
 // size=8 in the table (a single cell ; the operand size is fixed by
 // the instruction and doesn't vary with the encoder's size axis).
-InferResult infer_mem_only_fixed_digit(const char* mnemonic);
+// `base_pos` is the row's mem_base_pos: Rs1 (the prefetches) puts the
+// base in rs1, None or Rd in rd.
+InferResult infer_mem_only_fixed_digit(const char* mnemonic, MemBasePos base_pos);
 
 // MI_BY_SIZE / MI_BY_SIZE_GROUP1 : memory destination + immediate, with
 // no register source at all (`mov qword [rcx+disp], imm`,

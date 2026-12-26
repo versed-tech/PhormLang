@@ -1593,7 +1593,7 @@ InferResult infer_mem_load_extend(const char* /*mnemonic*/) {
 // ============================================================================
 //
 // Covers STMXCSR_M / LDMXCSR_M (0F AE /digit), FNSTCW_M / FLDCW_M (D9 /
-// digit), PUSH_M (FF /6). Shape : <mn> [base + disp]. There's no
+// digit), PUSH_M (FF /6), PREFETCH*_M (0F 18 /digit). Shape : <mn> [base + disp]. There's no
 // register operand -- ModR/M.reg is fixed by FASM at the value the
 // instruction's opcode-group entry mandates, and ModR/M.rm carries the
 // base register. We probe three base registers (rcx, rdx, r9) to
@@ -1608,6 +1608,7 @@ InferResult infer_mem_load_extend(const char* /*mnemonic*/) {
 struct InferMemOnlyConfig {
     const char* mnemonic;
     int64_t     probe_disp;
+    bool        base_in_rs1;   // a load's slot, else rd
 };
 
 // One base register a memory kind is probed with, and the bytes FASM gave for it.
@@ -1705,21 +1706,20 @@ static SubInfer infer_mem_only_at_size(const InferMemOnlyConfig& cfg,
         row.opcode[i] = B0[opcode_start + i];
     }
     row.prefix       = 0;
-    // REX rule : the base register lives in instr.rd, and REX.B sources
-    // from it (the dispatcher's kRegFromRs1 below sets rm = rd, not rs1).
+    // REX rule : REX.B sources from the base register's slot, instr.rd
+    // (the dispatcher's kRegFromRs1 below sets rm = rd, not rs1) or rs1.
     // REX.W is only required if FASM kept it in the baseline ; for the
-    // four ops on this kind (STMXCSR/LDMXCSR/FNSTCW/FLDCW/PUSH r/m64)
-    // it doesn't (PUSH defaults to 64-bit in 64-bit mode).
+    // ops on this kind it doesn't (PUSH defaults to 64-bit in 64-bit mode).
     bool baseline_has_w = has_baseline_rex && (B0[0] & 0x08) != 0;
-    row.rex_rule = RexBit::B_rd;
+    row.rex_rule = cfg.base_in_rs1 ? RexBit::B_rs1 : RexBit::B_rd;
     if (baseline_has_w) row.rex_rule |= RexBit::W;
     row.has_modrm    = true;
-    // ModR/M rule : fixed /digit in reg field (kRegIsExtBit), rm from rd
-    // (kRegFromRs1 swap, which the dispatcher reads as "rm from rd"), and
-    // mod selecting the disp variant. The dispatcher's predicate gates
-    // this row to the matching disp shape.
-    row.modrm_rule = ModRm::make_with_ext(df.mod, fixed_digit)
-                     | ModRm::kRegFromRs1;
+    // ModR/M rule : fixed /digit in reg field (kRegIsExtBit), rm from rs1
+    // or, with the kRegFromRs1 swap, which the dispatcher reads as "rm
+    // from rd", from rd, and mod selecting the disp variant. The
+    // dispatcher's predicate gates this row to the matching disp shape.
+    row.modrm_rule = ModRm::make_with_ext(df.mod, fixed_digit);
+    if (!cfg.base_in_rs1) row.modrm_rule |= ModRm::kRegFromRs1;
     row.imm_size      = 0;
     row.disp_size     = df.dispBytes;
     row.reg_in_opcode = 0;
@@ -1729,26 +1729,25 @@ static SubInfer infer_mem_only_at_size(const InferMemOnlyConfig& cfg,
     sub.variants.push_back(row);
     sub.probes.reserve(3);
     // ProbeRecord shape : {rd_idx, rs1_idx, imm, disp, fasm_bytes}. The
-    // base register goes into rd_idx (matching the MOV_MR / MEM_STORE
-    // family's convention), so the self-check + downstream emit_synth
-    // callers both pass the base via the rd slot. The dispatcher then
-    // reads ModR/M.rm from rd via the kRegFromRs1 swap bit set on
-    // modrm_rule above.
+    // base register goes into rs1_idx as a load's does, or into rd_idx
+    // (matching the MOV_MR / MEM_STORE family's convention), where the
+    // self-check + downstream emit_synth callers both pass it.
     for (auto& p : probes) {
-        ProbeRecord rec{ p.base_idx, 0, 0, cfg.probe_disp, p.bytes };
-        rec.base_pos = MemBasePos::Rd;   // base in rd, per the comment above
+        ProbeRecord rec{ cfg.base_in_rs1 ? 0 : p.base_idx, cfg.base_in_rs1 ? p.base_idx : 0, 0,
+                         cfg.probe_disp, p.bytes };
+        rec.base_pos = cfg.base_in_rs1 ? MemBasePos::Rs1 : MemBasePos::Rd;
         sub.probes.push_back(std::move(rec));
     }
     return sub;
 }
 
-static SubInfer infer_mem_only_cell_with_disp_variants(const char* mnemonic,
+static SubInfer infer_mem_only_cell_with_disp_variants(const char* mnemonic, bool base_in_rs1,
                                                        std::string& error) {
     SubInfer merged{};
     merged.size = 8;
 
     for (uint8_t vi = 0; vi < 3; ++vi) {
-        InferMemOnlyConfig cfg{ mnemonic, kDispForms[vi].disp };
+        InferMemOnlyConfig cfg{ mnemonic, kDispForms[vi].disp, base_in_rs1 };
         std::string err;
         SubInfer s = infer_mem_only_at_size(cfg, err);
         if (!err.empty()) {
@@ -1764,13 +1763,13 @@ static SubInfer infer_mem_only_cell_with_disp_variants(const char* mnemonic,
 }
 
 
-InferResult infer_mem_only_fixed_digit(const char* mnemonic) {
+InferResult infer_mem_only_fixed_digit(const char* mnemonic, MemBasePos base_pos) {
     InferResult r;
     r.ok = true;
     r.subs.reserve(1);
 
     std::string err;
-    SubInfer sub = infer_mem_only_cell_with_disp_variants(mnemonic, err);
+    SubInfer sub = infer_mem_only_cell_with_disp_variants(mnemonic, base_pos == MemBasePos::Rs1, err);
     if (!err.empty()) return fail(err);
     r.subs.push_back(std::move(sub));
     return r;

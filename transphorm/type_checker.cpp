@@ -15051,10 +15051,12 @@ int resolveAsmMnemonic(ISymbol mnemonic, const std::vector<AsmOperand>& ops) {
         // the encoder drops the memory operand -- emits a reg-reg MOVSD.
         // The rule reads directly off the row :
         //   MemBasePos::Rd            -> store : first operand must be MEM
-        //   MemBasePos::Rs1 / ::Rs2   -> load  : first operand must be REG
+        //   MemBasePos::Rs1 / ::Rs2   -> load  : first operand must be REG,
+        //                                unless it loads into nothing (a prefetch)
         //   MemBasePos::None          -> not a memory-form row ; the walk's
         //                                rowIsMem check above already handled it
-        if (row.mem_base_pos == MemBasePos::Rd) {
+        const bool memIsOnlyOperand = row.mem_base_pos == MemBasePos::Rs1 && row.is_no_def;
+        if (row.mem_base_pos == MemBasePos::Rd || memIsOnlyOperand) {
             if (ops.empty() || ops[0].kind != AsmOperandKind::MEM) continue;
         } else if (row.mem_base_pos == MemBasePos::Rs1 ||
                    row.mem_base_pos == MemBasePos::Rs2) {

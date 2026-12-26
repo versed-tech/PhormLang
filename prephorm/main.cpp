@@ -413,7 +413,7 @@ InferResult run_vex_inference(const InstrDesc& d) {
             return infer_mem_store_no_byte_by_size(d.fasm_mnemonic);
         case InstrDesc::FasmKind::MEM_ONLY_FIXED_DIGIT:
             if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
-            return infer_mem_only_fixed_digit(d.fasm_mnemonic);
+            return infer_mem_only_fixed_digit(d.fasm_mnemonic, d.mem_base_pos);
         case InstrDesc::FasmKind::MI_BY_SIZE:
             if (!d.fasm_mnemonic) { r.error = "no mnemonic"; return r; }
             return infer_mi_by_size(d.fasm_mnemonic, /*group1=*/false);

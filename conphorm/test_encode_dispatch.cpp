@@ -860,6 +860,25 @@ TEST_CASE("emit_instr: fences and PAUSE are fixed no-operand forms",
     }
 }
 
+TEST_CASE("emit_instr: a prefetch's address sits where a load's does", "[encode_dispatch][prefetch]") {
+    struct Case { Op op; int base; int index; uint8_t scale; int32_t disp; std::vector<uint8_t> bytes; };
+    const Case cases[] = {
+        { Op::PREFETCHNTA_M, x64::RCX, -1, 1, 0,       expect({ 0x0F, 0x18, 0x01 }) },
+        { Op::PREFETCHT2_M,  x64::R9,  -1, 1, 0,       expect({ 0x41, 0x0F, 0x18, 0x19 }) },
+        { Op::PREFETCHT1_M,  x64::RDX, -1, 1, 0x10000, expect({ 0x0F, 0x18, 0x92, 0x00, 0x00, 0x01, 0x00 }) },
+        { Op::PREFETCHT0_M,  x64::R8, x64::R13, 8, -64, expect({ 0x43, 0x0F, 0x18, 0x4C, 0xE8, 0xC0 }) },
+    };
+    for (const Case& c : cases) {
+        INFO(opToString(c.op));
+        EncoderInstruction i = make_instr(c.op);
+        i.rs1 = physGpr(c.base);
+        if (c.index >= 0) i.rs2 = physGpr(c.index);
+        i.scale = c.scale;
+        i.disp = c.disp;
+        requireEmits(i, c.bytes);
+    }
+}
+
 TEST_CASE("emit_instr: VEX rows honour segment override + absolute disp32",
           "[encode_dispatch][threadlocal][segment]") {
     // The VEX path is a SEPARATE emitter that returns before the legacy

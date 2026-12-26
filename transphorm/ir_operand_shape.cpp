@@ -660,6 +660,13 @@ static OperandShape computeOperandShape(Op op) {
             OperandShape s; return s;
         }
 
+        // Prefetches : a load's address slots (base rs1, index rs2) and no rd.
+        case Op::PREFETCHT0_M: case Op::PREFETCHT1_M: case Op::PREFETCHT2_M: case Op::PREFETCHNTA_M: {
+            OperandShape s;
+            s.rs1 = use(G); s.rs2 = use(G); s.rs3 = use(G);
+            s.disp = true; s.scale = true; s.size = true; s.flags = true; return s;
+        }
+
         case Op::CMP_RM: case Op::TEST_RM: {
             // Like ARITH_RM but rd is unused (flag-only writers) ; rs1 is
             // the surviving GPR operand, rs2/rs3 are the memory base/index.

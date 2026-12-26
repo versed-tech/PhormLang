@@ -1558,6 +1558,12 @@ enum class Op {
     VCVTPH2PS_RR,      // vcvtph2ps ymm, xmm
     VCVTPH2PS_RM,      // vcvtph2ps ymm, [rs1+disp] ; m128 -> 8 x f32
     PAUSE,             // pause ; F3 90, a hint that a loop waits for another thread
+    // Hints that [rs1 + rs2*scale + disp]'s cache line will be read. They define nothing and never
+    // fault, whatever the address.
+    PREFETCHT0_M,      // prefetcht0  [mem] ; 0F 18 /1, into every cache level
+    PREFETCHT1_M,      // prefetcht1  [mem] ; 0F 18 /2, into L2 and above
+    PREFETCHT2_M,      // prefetcht2  [mem] ; 0F 18 /3, into L3 and above
+    PREFETCHNTA_M,     // prefetchnta [mem] ; 0F 18 /0, displacing as little of the caches as it can
 
     // =========================================================================
     // Sentinel

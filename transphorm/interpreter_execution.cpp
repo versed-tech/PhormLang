@@ -1370,7 +1370,10 @@ void Interpreter::executeInstr(ExecutionContext& ctx, Instruction& instr) {
     case Op::SFENCE:
         std::atomic_thread_fence(std::memory_order_release);
         break;
-    case Op::PAUSE: break;   // a hint to the CPU's pipeline: nothing to interpret
+    // Hints to the CPU's pipeline and caches: nothing to interpret.
+    case Op::PAUSE:
+    case Op::PREFETCHT0_M: case Op::PREFETCHT1_M: case Op::PREFETCHT2_M: case Op::PREFETCHNTA_M:
+        break;
 
     // Sized memory store: [rd + disp] = rs1, truncated to `size` bytes.
     // size 0 is treated as 8 (qword).
