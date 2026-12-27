@@ -1,0 +1,132 @@
+// transformer_math.phorm -- the arithmetic a Transformer's layers are made of, on the CPU, generic over
+// the working precision T: one place for them, so that a program that trains a model and one that runs
+// it give the same bits on the same weights.
+//
+// The row functions are not inlined: how a compiler groups a sum's multiplies and adds can depend on
+// the code around it, and one compiled body gives every caller the same rounding.
+import array;
+import blas;            // dgemm, sgemm, Layout, Transpose
+import math;            // sqrt, exp, pow, cos, sin
+import result;          // must: a product's sizes are the caller's, so a BLAS error is a bug
+
+// c = op(a) op(b) + beta c, row-major and without gaps, a m x k after op, b k x n after op. work grows to what the
+// product needs, so one array serves every product of a layer.
+export function matmul(Transpose ta, Transpose tb, i64 m, i64 n, i64 k, const double* a, const double* b, double beta,
+                       double* c, double[]* work) -> void {
+    const i64 lda = ta == Transpose::NoTrans ? k : m;
+    const i64 ldb = tb == Transpose::NoTrans ? n : k;
+    const i64 need = dgemm_work_size(Layout::RowMajor, ta, tb, m, n, k);
+    if (i64(len(*work)) < need) { resize(*work, need); }
+    must(dgemm(Layout::RowMajor, ta, tb, m, n, k, 1.0, a, lda, b, ldb, beta, c, n, &(*work)[0], i64(len(*work))));
+}
+
+export function matmul(Transpose ta, Transpose tb, i64 m, i64 n, i64 k, const float* a, const float* b, float beta,
+                       float* c, float[]* work) -> void {
+    const i64 lda = ta == Transpose::NoTrans ? k : m;
+    const i64 ldb = tb == Transpose::NoTrans ? n : k;
+    const i64 need = sgemm_work_size(Layout::RowMajor, ta, tb, m, n, k);
+    if (i64(len(*work)) < need) { resize(*work, need); }
+    must(sgemm(Layout::RowMajor, ta, tb, m, n, k, 1.0f, a, lda, b, ldb, beta, c, n, &(*work)[0], i64(len(*work))));
+}
+
+// LayerNorm of x's rows (rows x d) into y, torch's: biased variance (its eps is 1e-5 unless told
+// otherwise); each row's mean and 1 / sqrt(var + eps) kept in mu and rs (the backward reads them).
+export #noinline function<T> layer_norm(const T* x, const T* w, const T* b, i64 rows, i64 d, double eps, T* y, T* mu, T* rs)
+    -> void {
+    for 0..rows : r {
+        const T* xr = x +@ r * d;
+        T s = T(0.0);
+        for 0..d : i { s += xr[i]; }
+        const T m = s / T(d);
+        T v = T(0.0);
+        for 0..d : i { v += (xr[i] - m) * (xr[i] - m); }
+        const T inv = T(1.0) / sqrt(v / T(d) + T(eps));
+        mu[r] = m;
+        rs[r] = inv;
+        for 0..d : i { y[r * d + i] = (xr[i] - m) * inv * w[i] + b[i]; }
+    }
+}
+
+// RMS norm of x's rows (rows x d) into y, which may be x: each row over the root of its mean square plus eps, times w.
+export #noinline function<T> rms_norm(const T* x, const T* w, i64 rows, i64 d, double eps, T* y) -> void {
+    for 0..rows : r {
+        const T* xr = x +@ r * d;
+        T s = T(0.0);
+        for 0..d : i { s += xr[i] * xr[i]; }
+        const T inv = T(1.0) / sqrt(s / T(d) + T(eps));
+        for 0..d : i { y[r * d + i] = xr[i] * inv * w[i]; }
+    }
+}
+
+// y = silu(g) x, number by number, silu(g) being g / (1 + e^-g).
+export #noinline function<T> silu_gate(const T* g, const T* x, i64 n, T* y) -> void {
+    for 0..n : i { y[i] = g[i] / (T(1.0) + exp(-g[i])) * x[i]; }
+}
+
+// Rotary positions on one place's vectors: `parts` of them side by side at v, each hd wide, each one's
+// column pair (k, k + hd / 2) turned by turn base^(-2k / hd). turn is the place; minus the place undoes it.
+export #noinline function<T> rope_row(T* v, i64 parts, i64 hd, double base, double turn) -> void {
+    const i64 half = hd / 2;
+    for 0..half : k {
+        const double a = turn * pow(base, -2.0 * double(k) / double(hd));
+        const T cs = T(cos(a));
+        const T sn = T(sin(a));
+        for 0..parts : part {
+            T* w = v +@ part * hd;
+            const T x0 = w[k];
+            const T x1 = w[k + half];
+            w[k] = x0 * cs - x1 * sn;
+            w[k + half] = x0 * sn + x1 * cs;
+        }
+    }
+}
+
+// One head's attention at one place: its query q (hd wide) against the n places from `first` on, whose
+// keys and values lie `stride` apart from k and v on, place u in slot u % slots. s (n numbers) gets the
+// weights and out (hd wide) the result. Sums run in the places' order, wherever they lie, so a ring
+// gives the bits a plain table does.
+export function<T> attend_place(const T* q, const T* k, const T* v, i64 stride, i64 slots, i64 first, i64 n, i64 hd, T* s,
+                                T* out) -> void {
+    const T scale = T(1.0) / sqrt(T(hd));
+    const i64 from = first % slots;
+    const i64 wrapped = from + n > slots ? from + n - slots : 0;    // the places past the last slot, from slot 0 on
+    const i64 direct = n - wrapped;
+    attend_scores(q, k +@ from * stride, stride, direct, hd, scale, s);
+    attend_scores(q, k, stride, wrapped, hd, scale, s +@ direct);
+    softmax_row(s, n);
+    for 0..hd : e { out[e] = T(0.0); }
+    attend_mix(s, v +@ from * stride, stride, direct, hd, out);
+    attend_mix(s +@ direct, v, stride, wrapped, hd, out);
+}
+
+// q against n keys, `stride` apart from k on: each product times scale, into s.
+export #noinline function<T> attend_scores(const T* q, const T* k, i64 stride, i64 n, i64 hd, T scale, T* s) -> void {
+    for 0..n : u {
+        const T* ku = k +@ u * stride;
+        T sum = T(0.0);
+        for 0..hd : e { sum += q[e] * ku[e]; }
+        s[u] = sum * scale;
+    }
+}
+
+// s's softmax in place.
+export #noinline function<T> softmax_row(T* s, i64 n) -> void {
+    T top = s[0];
+    for 1..n : u {
+        if (s[u] > top) { top = s[u]; }
+    }
+    T sum = T(0.0);
+    for 0..n : u {
+        s[u] = exp(s[u] - top);
+        sum += s[u];
+    }
+    for 0..n : u { s[u] = s[u] / sum; }
+}
+
+// out (hd wide) += the n values from v on, `stride` apart, each times its weight in s.
+export #noinline function<T> attend_mix(const T* s, const T* v, i64 stride, i64 n, i64 hd, T* out) -> void {
+    for 0..n : u {
+        const T* vu = v +@ u * stride;
+        for 0..hd : e { out[e] += s[u] * vu[e]; }
+    }
+}

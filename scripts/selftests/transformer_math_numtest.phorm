@@ -1,0 +1,181 @@
+// Self-test: transformer_math against the same formulas written plainly in double, for double and
+// float, at sizes that are no multiple of a vector's width; the turns of rope_row undone by turning
+// back; attend_place's ring of places against a plain table, bit for bit.
+import array;
+import blas;        // Transpose
+import math;
+import string;
+import testkit;
+import transformer_math;
+
+// n numbers between -1 and 1, no two rows alike.
+function<T> made_up(i64 n, i64 salt) -> T[] {
+    T[] v;
+    for 0..n : i { push(v, T(double((i * 7919 + salt * 104729) % 2003) / 1001.0 - 1.0)); }
+    return v;
+}
+
+// The largest difference between got and want.
+function<T> farthest(const T[] got, const double[] want) -> double {
+    double d = 0.0;
+    for want : w, i { d = fmax(d, fabs(double(got[i]) - w)); }
+    return d;
+}
+
+function<T> t_mm(const char* kind, double tol) -> int {
+    const i64 m = 5, n = 7, k = 9;
+    const T[] a = made_up<T>(m * k, 1);     // as m x k, and as k x m
+    const T[] b = made_up<T>(k * n, 2);
+    T[] work;
+    int fails = 0;
+    const auto TURNS = [Transpose::NoTrans, Transpose::Trans];
+    for TURNS : ta {
+        for TURNS : tb {
+            T[] c = made_up<T>(m * n, 3);
+            double[] want;
+            for 0..m : i {
+                for 0..n : j {
+                    double s = 0.5 * double(c[i * n + j]);
+                    for 0..k : e {
+                        const double x = double(*ta == Transpose::NoTrans ? a[i * k + e] : a[e * m + i]);
+                        const double y = double(*tb == Transpose::NoTrans ? b[e * n + j] : b[j * k + e]);
+                        s += x * y;
+                    }
+                    push(want, s);
+                }
+            }
+            matmul(*ta, *tb, m, n, k, &a[0], &b[0], T(0.5), &c[0], &work);
+            const bool at = *ta == Transpose::Trans;
+            const bool bt = *tb == Transpose::Trans;
+            fails += eq_f(`matmul {kind}, a turned {at}, b turned {bt}`, farthest(c, want), 0.0, tol);
+        }
+    }
+    return fails;
+}
+
+function<T> t_norms(const char* kind, double tol) -> int {
+    const i64 rows = 3, d = 13;
+    const T[] x = made_up<T>(rows * d, 4);
+    const T[] w = made_up<T>(d, 5);
+    const T[] b = made_up<T>(d, 6);
+    double[] layer, root, mean, inverse;
+    for 0..rows : r {
+        double s = 0.0, v = 0.0, q = 0.0;
+        for 0..d : i { s += double(x[r * d + i]) / double(d); }
+        for 0..d : i {
+            const double e = double(x[r * d + i]);
+            v += (e - s) * (e - s) / double(d);
+            q += e * e / double(d);
+        }
+        push(mean, s);
+        push(inverse, 1.0 / sqrt(v + 1e-5));
+        for 0..d : i {
+            const double e = double(x[r * d + i]);
+            push(layer, (e - s) / sqrt(v + 1e-5) * double(w[i]) + double(b[i]));
+            push(root, e / sqrt(q + 1e-6) * double(w[i]));
+        }
+    }
+    int fails = 0;
+    T[] y, mu, rs;
+    resize(y, size_t(rows * d));
+    resize(mu, size_t(rows));
+    resize(rs, size_t(rows));
+    layer_norm(&x[0], &w[0], &b[0], rows, d, 1e-5, &y[0], &mu[0], &rs[0]);
+    fails += eq_f(`layer_norm {kind}`, farthest(y, layer), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}: the rows' means`, farthest(mu, mean), 0.0, tol);
+    fails += eq_f(`layer_norm {kind}: the rows' scales`, farthest(rs, inverse), 0.0, tol);
+    rms_norm(&x[0], &w[0], rows, d, 1e-6, &y[0]);
+    fails += eq_f(`rms_norm {kind}`, farthest(y, root), 0.0, tol);
+    T[] own = x;
+    rms_norm(&own[0], &w[0], rows, d, 1e-6, &own[0]);
+    fails += eq_f(`rms_norm {kind}, in place`, farthest(own, root), 0.0, tol);
+    return fails;
+}
+
+function<T> t_gate_and_rope(const char* kind, double tol) -> int {
+    int fails = 0;
+    const i64 n = 21;
+    const T[] g = made_up<T>(n, 7);
+    const T[] x = made_up<T>(n, 8);
+    double[] gated;
+    for 0..n : i { push(gated, double(g[i]) / (1.0 + exp(-double(g[i]))) * double(x[i])); }
+    T[] y;
+    resize(y, size_t(n));
+    silu_gate(&g[0], &x[0], n, &y[0]);
+    fails += eq_f(`silu_gate {kind}`, farthest(y, gated), 0.0, tol);
+
+    // two heads of 8 side by side, turned as place 5 is
+    const i64 parts = 2, hd = 8;
+    const T[] v = made_up<T>(parts * hd, 9);
+    double[] turned;
+    resize(turned, size_t(parts * hd));
+    for 0..parts : p {
+        for 0..hd / 2 : k {
+            const double a = 5.0 * pow(10000.0, -2.0 * double(k) / double(hd));
+            const double x0 = double(v[p * hd + k]);
+            const double x1 = double(v[p * hd + k + hd / 2]);
+            turned[p * hd + k] = x0 * cos(a) - x1 * sin(a);
+            turned[p * hd + k + hd / 2] = x0 * sin(a) + x1 * cos(a);
+        }
+    }
+    T[] r = v;
+    rope_row(&r[0], parts, hd, 10000.0, 5.0);
+    fails += eq_f(`rope_row {kind}`, farthest(r, turned), 0.0, tol);
+    rope_row(&r[0], parts, hd, 10000.0, -5.0);
+    double[] back;
+    for v : e { push(back, double(*e)); }
+    fails += eq_f(`rope_row {kind}, turned back`, farthest(r, back), 0.0, tol);
+    return fails;
+}
+
+// One query against 6 places of a head 5 wide, the places from 3 on, in a table of 9 rows and in a
+// ring of 6, where the last three lie before the first.
+function<T> t_attend(const char* kind, double tol) -> int {
+    const i64 hd = 5, first = 3, n = 6, slots = 6;
+    const T[] q = made_up<T>(hd, 10);
+    const T[] k = made_up<T>((first + n) * hd, 11);
+    const T[] v = made_up<T>((first + n) * hd, 12);
+    double[] weights, mixed;
+    double sum = 0.0;
+    for 0..n : u {
+        double s = 0.0;
+        for 0..hd : e { s += double(q[e]) * double(k[(first + u) * hd + e]); }
+        push(weights, exp(s / sqrt(double(hd))));
+        sum += weights[u];
+    }
+    for weights : w { *w = *w / sum; }
+    for 0..hd : e {
+        double s = 0.0;
+        for 0..n : u { s += weights[u] * double(v[(first + u) * hd + e]); }
+        push(mixed, s);
+    }
+    T[] s, out, ring_k, ring_v, ring_s, ring_out;
+    resize(s, size_t(n));
+    resize(out, size_t(hd));
+    resize(ring_k, size_t(slots * hd));
+    resize(ring_v, size_t(slots * hd));
+    resize(ring_s, size_t(n));
+    resize(ring_out, size_t(hd));
+    for first..first + n : place {
+        for 0..hd : e {
+            ring_k[place % slots * hd + e] = k[place * hd + e];
+            ring_v[place % slots * hd + e] = v[place * hd + e];
+        }
+    }
+    attend_place(&q[0], &k[0], &v[0], hd, first + n, first, n, hd, &s[0], &out[0]);
+    attend_place(&q[0], &ring_k[0], &ring_v[0], hd, slots, first, n, hd, &ring_s[0], &ring_out[0]);
+    int fails = 0;
+    fails += eq_f(`attend_place {kind}: the weights`, farthest(s, weights), 0.0, tol);
+    fails += eq_f(`attend_place {kind}: the result`, farthest(out, mixed), 0.0, tol);
+    int differ = 0;
+    for s : w, u { if (*w != ring_s[u]) { ++differ; } }
+    for out : o, e { if (*o != ring_out[e]) { ++differ; } }
+    fails += eq_i(`attend_place {kind}: a ring gives a table's bits`, differ, 0);
+    return fails;
+}
+
+function<T> t_all(const char* kind, double tol) -> int {
+    return t_mm<T>(kind, tol) + t_norms<T>(kind, tol) + t_gate_and_rope<T>(kind, tol) + t_attend<T>(kind, tol);
+}
+
+function main() -> int { return t_all<double>("double", 1e-13) + t_all<float>("float", 3e-6); }

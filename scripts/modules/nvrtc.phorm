@@ -1,0 +1,105 @@
+// nvrtc.phorm -- NVRTC, NVIDIA's run-time CUDA compiler: CUDA C source text in, PTX out, for
+// `cuda`'s cuda_load_ptx. Device code only; the host side is the Phorm program.
+//
+// Any CUDA 13 toolkit's, whose library has one name in every 13.x: on Windows the first on PATH, where
+// the toolkit's bin\x64 has to be; on Linux the system's libnvrtc.so.13. On a machine without it the
+// first call ends the program, so a missing compiler is never read as a result. nvrtc_present asks first.
+//
+// Usage:
+//   import nvrtc;
+//   string ptx = nvrtc_compile(source, "axpy.cu", ["--gpu-architecture=compute_86"])!;
+import result;
+import string;
+import array;
+import os;      // load_library
+
+#from #if (PLATFORM == "Windows") "nvrtc64_130_0.dll" #else "libnvrtc.so.13" #endif {
+    extern function nvrtcVersion(i32* major, i32* minor) -> i32;
+    extern function nvrtcCreateProgram(u8** prog, const char* src, const char* name, i32 num_headers, char** headers,
+                                       char** include_names) -> i32;
+    extern function nvrtcCompileProgram(u8* prog, i32 num_options, const char** options) -> i32;
+    extern function nvrtcGetPTXSize(u8* prog, size_t* bytes) -> i32;
+    extern function nvrtcGetPTX(u8* prog, char* ptx) -> i32;
+    extern function nvrtcGetProgramLogSize(u8* prog, size_t* bytes) -> i32;
+    extern function nvrtcGetProgramLog(u8* prog, char* log) -> i32;
+    extern function nvrtcDestroyProgram(u8** prog) -> i32;
+    extern function nvrtcGetErrorString(i32 result) -> char*;
+}
+
+export using<T> NvrtcResult = Result<string, T>;
+
+// Whether this machine has the compiler: nothing else here may be called when not.
+export function nvrtc_present() -> bool {
+    #if (PLATFORM == "Windows")
+        return load_library("nvrtc64_130_0.dll");
+    #else
+        return load_library("libnvrtc.so.13");
+    #endif
+}
+
+function nvrtc_error_text(i32 code, const char* what) -> string {
+    string out;
+    out << what << ": " << nvrtcGetErrorString(code) << " (" << code << ")";
+    return out;
+}
+
+// NVRTC's version, 1000 * major + 10 * minor (12050 is 12.5), the scale cuda_driver_version uses.
+export function nvrtc_version() -> NvrtcResult<i32> {
+    i32 major = 0;
+    i32 minor = 0;
+    const i32 code = nvrtcVersion(&major, &minor);
+    if (code != 0) { return NvrtcResult<i32>::error(nvrtc_error_text(code, "nvrtcVersion")); }
+    return NvrtcResult<i32>::ok(1000 * major + 10 * minor);
+}
+
+// A program being compiled, destroyed when this drops.
+struct NvrtcProgram {
+    u8* handle;
+}
+
+function NvrtcProgram(NvrtcProgram* src) -> NvrtcProgram = delete;
+
+destructor NvrtcProgram {
+    if (this.handle !=@ null) { nvrtcDestroyProgram(&this.handle); }
+}
+
+// The program's compile log (warnings, or the errors of a failed compile); "" when empty.
+function program_log(const NvrtcProgram* p) -> string {
+    size_t bytes = 0;
+    if (nvrtcGetProgramLogSize(p.handle, &bytes) != 0 || bytes <= 1) { return ""; }
+    char[] buf;
+    resize(buf, bytes);
+    if (nvrtcGetProgramLog(p.handle, begin(buf)) != 0) { return ""; }
+    return string(begin(buf), bytes - 1);
+}
+
+// Compiles CUDA C source (`name` is the file name its diagnostics cite) with NVRTC options such as
+// "--gpu-architecture=compute_86", and returns the PTX. A failed compile's error carries the log.
+export function nvrtc_compile(const string source, const string name, const string[] options) -> NvrtcResult<string> {
+    if (!nvrtc_present()) {
+        #if (PLATFORM == "Windows")
+            return NvrtcResult<string>::error("nvrtc: no nvrtc64_130_0.dll on PATH (a CUDA 13 toolkit's bin\\x64)");
+        #else
+            return NvrtcResult<string>::error("nvrtc: no libnvrtc.so.13 (a CUDA 13 toolkit's)");
+        #endif
+    }
+    NvrtcProgram p;
+    i32 code = nvrtcCreateProgram(&p.handle, data(source), data(name), 0, null, null);
+    if (code != 0) { return NvrtcResult<string>::error(nvrtc_error_text(code, "nvrtcCreateProgram")); }
+    Array<const char*> opts;
+    for options : o { push(opts, data(*o)); }
+    code = nvrtcCompileProgram(p.handle, i32(len(opts)), begin(opts));
+    if (code != 0) {
+        string msg = nvrtc_error_text(code, "nvrtcCompileProgram");
+        msg << "\n" << program_log(&p);
+        return NvrtcResult<string>::error(msg);
+    }
+    size_t bytes = 0;
+    code = nvrtcGetPTXSize(p.handle, &bytes);
+    if (code != 0) { return NvrtcResult<string>::error(nvrtc_error_text(code, "nvrtcGetPTXSize")); }
+    char[] buf;
+    resize(buf, bytes);
+    code = nvrtcGetPTX(p.handle, begin(buf));
+    if (code != 0) { return NvrtcResult<string>::error(nvrtc_error_text(code, "nvrtcGetPTX")); }
+    return NvrtcResult<string>::ok(string(begin(buf), bytes - 1));
+}

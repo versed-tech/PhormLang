@@ -97,6 +97,11 @@ const int INVALID_HANDLE = -1;
     extern function WriteFile(i64 h, const void* buf, u32 n, u32* done, void* overlapped) -> int as _WriteFile;
     extern function GetFileSizeEx(i64 h, i64* size) -> int as _GetFileSizeEx;
     extern function GetLastError() -> u32 as _GetLastError;
+
+    // A file as memory (FileMap).
+    extern function CreateFileMappingA(i64 h, void* sa, u32 protect, u32 high, u32 low, const char* name) -> i64 as _CreateFileMapping;
+    extern function MapViewOfFile(i64 mapping, u32 access, u32 high, u32 low, size_t n) -> u8* as _MapViewOfFile;
+    extern function UnmapViewOfFile(const u8* at) -> int as _UnmapViewOfFile;
 }
 
 // Without the 8.3 short names (FindExInfoBasic), which nothing here reads: half the time.
@@ -133,6 +138,10 @@ function _FindFirstFile(const char* pattern, void* findData) -> i64 {
     extern function pread(int fd, void* buf, size_t n, i64 at) -> i64 as _c_pread;
     extern function pwrite(int fd, const void* buf, size_t n, i64 at) -> i64 as _c_pwrite;
     extern function lseek(int fd, i64 by, int from) -> i64 as _c_lseek;
+
+    // A file as memory (FileMap).
+    extern function mmap(void* at, size_t n, int protect, int flags, int fd, i64 from) -> const u8* as _c_mmap;
+    extern function munmap(const u8* at, size_t n) -> int as _c_munmap;
 
     // Directory watching. IN_NONBLOCK on the inotify fd is what makes `drain` non-blocking: read() then returns -1
     // with EAGAIN instead of parking, so no poll/select is needed.
@@ -1213,6 +1222,57 @@ export function file_write_at(const FileAt* f, u64 at, const u8* buf, size_t n) 
         done += some;
     }
     return FileAtResult<bool>::ok(true);
+}
+
+// ============================================================================
+// A file as memory
+// ============================================================================
+//
+//     const FileMap m = file_map(path)!;
+//     for 0..m.bytes : i { sum += m.at[i]; }
+//
+// Read only, and gone when its owner goes. The system brings a page in when it is first read and may
+// drop it again, so a file larger than the machine's memory can be open. Others may write to the
+// file meanwhile, and what they write is seen. On Linux nobody may make it shorter: reading past its
+// new end ends the program.
+
+export struct FileMap {
+    const u8* at;       // null for an empty file
+    i64 bytes;
+};
+
+function FileMap(FileMap* src) -> FileMap = delete;
+
+#if (PLATFORM == "Windows")
+function _map_bytes(i64 h, i64 n) -> FileAtResult<const u8*> {
+    const i64 mapping = _CreateFileMapping(h, null, 2, 0, 0, null);      // PAGE_READONLY
+    if (mapping == 0) { return FileAtResult<const u8*>::error(_at_fault()); }
+    const u8* at = _MapViewOfFile(mapping, 4, 0, 0, 0);                  // FILE_MAP_READ, all of it
+    const FileFault fault = _at_fault();
+    _CloseHandle(mapping);                                              // the view keeps it
+    if (at ==@ null) { return FileAtResult<const u8*>::error(fault); }
+    return FileAtResult<const u8*>::ok(at);
+}
+
+function _unmap_bytes(const u8* at, i64 n) -> void { _UnmapViewOfFile(at); }
+#else
+function _map_bytes(i64 h, i64 n) -> FileAtResult<const u8*> {
+    const u8* at = _c_mmap(null, n, 1, 1, int(h), 0);                    // PROT_READ, MAP_SHARED
+    if (bit_cast<i64>(at) == -1) { return FileAtResult<const u8*>::error(_at_fault()); }      // MAP_FAILED
+    return FileAtResult<const u8*>::ok(at);
+}
+
+function _unmap_bytes(const u8* at, i64 n) -> void { _c_munmap(at, n); }
+#endif
+
+destructor FileMap { if (this.at !=@ null) { _unmap_bytes(this.at, this.bytes); } }
+
+export function file_map(const string path) -> FileAtResult<FileMap> {
+    const FileAt f = file_at(path, FileUse::read, FileStart::there)!;
+    FileMap m;
+    m.bytes = file_size(&f)!;
+    if (m.bytes > 0) { m.at =@ _map_bytes(f.handle, m.bytes)!; }
+    return FileAtResult<FileMap>::ok(move(m));
 }
 
 // ============================================================================

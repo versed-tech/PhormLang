@@ -1,0 +1,95 @@
+// Self-test: bpe, on a small text:
+//
+//   * learned to the vocabulary asked for, and the same twice;
+//   * no merge crosses a chunk's edge: every token past the characters is one word or digit run with
+//     at most the one space before it;
+//   * encoding then decoding gives the text back, and so for text it was not learned on;
+//   * the length counted at each size while learning is what its prefix (bpe_prefix) encodes to.
+import array;
+import bpe;
+import string;
+import testkit;
+
+// text's characters as their places in *alphabet, which gets those it lacks, in the order they come.
+function ids_of(const string text, string* alphabet) -> i64[] {
+    i64[] ids;
+    for 0..len(text) : i {
+        size_t at = find(*alphabet, text[i]);
+        if (at == NPOS) {
+            at = len(*alphabet);
+            push_back(alphabet, text[i]);
+        }
+        push(ids, i64(at));
+    }
+    return ids;
+}
+
+// Whether every merged token is one chunk: a leading space at most, then letters (a byte past 127
+// one) or digits only.
+function chunked(const Bpe* t) -> bool {
+    for t.pieces : p, k {
+        if (i64(k) < t.base) { continue; }
+        i64 letters = 0, digits = 0;
+        for 0..len(*p) : i {
+            const char c = p[i];
+            const i64 b = u8(c);
+            if (c == ' ' && i == 0) { continue; }
+            if ((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b >= 128) {
+                ++letters;
+            } else if (c >= '0' && c <= '9') {
+                ++digits;
+            } else {
+                return false;
+            }
+        }
+        if (letters > 0 && digits > 0) { return false; }
+    }
+    return true;
+}
+
+function main() -> int {
+    int fails = 0;
+    const string text = "the cat sat on the mat. the cat ate the rat.\nthe end, 123 and 1234, caf\u{e9} and caf\u{e9}s.";
+    string alphabet;
+    const i64[] ids = ids_of(text, &alphabet);
+    const i64 n = len(ids);
+    const i64 base = len(alphabet);
+
+    const Bpe t = bpe_learn(alphabet, ids, n, base + 12);
+    const Bpe again = bpe_learn(alphabet, ids, n, base + 12);
+    fails += eq_i64("as many tokens as asked", len(t.pieces), base + 12);
+    bool same = len(t.pieces) == len(again.pieces);
+    for t.pieces : p, k { same = same && *p == again.pieces[k]; }
+    fails += ok("learned twice, the same", same);
+    fails += ok(`every merge within a chunk ("{t.pieces[base]}" first)`, chunked(&t));
+
+    const i64[] tokens = bpe_encode(&t, ids, 0, n);
+    fails += eq_s("encoded and decoded: the text", bpe_decode(&t, tokens), text);
+    fails += ok(`fewer tokens ({len(tokens)}) than characters ({n})`, i64(len(tokens)) < n);
+
+    // each size's length, counted while learning, is what that size encodes to
+    fails += eq_z("a length for each size", len(t.tokens), 13);
+    int wrong = 0;
+    for 0..i64(13) : k {
+        const Bpe p = bpe_prefix(&t, base + k);
+        const i64[] pk = bpe_encode(&p, ids, 0, n);
+        if (i64(len(pk)) != t.tokens[k] || bpe_decode(&p, pk) != text) { ++wrong; }
+        if (k > 0 && t.tokens[k] >= t.tokens[k - 1]) { ++wrong; }
+    }
+    fails += eq_i("each size's length is its prefix's, and falls", wrong, 0);
+
+    // other text of the same characters, a part of it, and none
+    const string other = "that hat, 4321 tents and the man on\nthe moon";
+    string known = alphabet;
+    const i64[] other_ids = ids_of(other, &known);
+    fails += eq_s("no new character in the other text", known, alphabet);
+    fails += eq_s("text it was not learned on", bpe_decode(&t, bpe_encode(&t, other_ids, 0, i64(len(other_ids)))), other);
+    fails += eq_s("a part of a text", bpe_decode(&t, bpe_encode(&t, ids, 4, 15)), substr(text, 4, 11));
+    fails += eq_z("no text, no tokens", len(bpe_encode(&t, ids, 5, 5)), 0);
+
+    // merging by hand: the first pair of three goes, the rest stays
+    i64[] s = [1, 1, 1, 2];
+    merge_pair(&s, 1, 1, 9);
+    fails += ok("merge_pair, from the left", len(s) == 3 && s[0] == 9 && s[1] == 1 && s[2] == 2);
+    return fails;
+}

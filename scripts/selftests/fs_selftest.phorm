@@ -247,6 +247,35 @@ function t_fill_template() -> int {
     return fails;
 }
 
+// file_map: a file's bytes as they are, read from anywhere in it; an empty file is one of no bytes, a
+// missing one an error of its kind; and the file can be deleted once the map is gone.
+function t_file_map() -> int {
+    int fails = 0;
+    const string path = join(temp_dir(), `phorm_fs_map_{current_process_id()}.tmp`);
+    u8[] bytes;
+    for 0..100003 : i { push(bytes, u8(i * 7 % 251)); }      // past one page, and no whole number of them
+    must(write_bytes(path, bytes));
+    {
+        const FileAtResult<FileMap> r = file_map(path);
+        fails += ok("file_map", r.tag == FileAtResult<FileMap>::ok);
+        if (r.tag == FileAtResult<FileMap>::ok) {
+            fails += eq_i64("file_map: the file's size", r.ok.bytes, 100003);
+            fails += eq_i("file_map: the file's bytes", memcmp(r.ok.at, begin(bytes), len(bytes)), 0);
+        }
+    }
+    must(write_text(path, ""));
+    {
+        const FileAtResult<FileMap> r = file_map(path);
+        fails += ok("file_map of an empty file: no bytes",
+            r.tag == FileAtResult<FileMap>::ok && r.ok.bytes == 0 && r.ok.at ==@ null);
+    }
+    must(remove(path));
+    const FileAtResult<FileMap> none = file_map(path);
+    fails += ok("file_map of nothing: missing", none.tag == FileAtResult<FileMap>::error && none.error == FileFault::missing);
+    fails += ok("file_map of a directory is an error", file_map(temp_dir()).tag == FileAtResult<FileMap>::error);
+    return fails;
+}
+
 function main() -> int {
     int fails = 0;
 
@@ -331,6 +360,7 @@ function main() -> int {
     must(remove_all(dir));
 
     fails += t_fill_template();
+    fails += t_file_map();
     fails += t_watch();
     return fails;
 }

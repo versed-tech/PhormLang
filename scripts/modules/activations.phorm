@@ -1,0 +1,312 @@
+// activations.phorm -- elementwise activations and their derivatives on buffers, and softmax.
+//
+// y[i] = f(x[i]) and y[i] = f'(x[i]), i in [0, n), f32 and f64 (overloads, math's buffer form):
+// plain loops the loop vectorizer widens, on math's exp / log1p / tanh / erfc.
+// Each is written so no step cancels -- the textbook forms lose the result where it is small:
+//   sigmoid   e = e^-|x|, r = 1 / (1 + e): r for x >= 0, e r below (1 / (1 + e^-x) is e^x's
+//             rounding error itself for very negative x); sigma' = e r^2, not sigma (1 - sigma).
+//   tanh'     4 e r^2 on e = e^-2|x|, not 1 - tanh^2.
+//   silu      x sigma, silu' = sigma + x e r^2.
+//   elu1      elu (alpha 1) plus 1: x + 1 above 0, e^x at and below.
+//   softplus  max(x, 0) + log1p(e^-|x|); its derivative is sigma.
+//   gelu      x / 2 erfc(-x / sqrt 2) -- not x / 2 (1 + erf), which cancels for negative x -- with
+//             x / sqrt 2 as a pair into erfc (its condition number ~x^2 magnifies a rounded one);
+//             gelu' = Phi + x phi, phi's e^(-x^2 / 2) from x^2 as a two-product.
+//   gelu_tanh the tanh form x / 2 (1 + tanh u) as x sigma(2u), u = sqrt(2/pi) (x + 0.044715 x^3).
+// softmax and log_softmax subtract the max first; each sum's order is fixed by n alone.
+
+import blas;   // dsum / ssum: softmax's sum, its order fixed by n
+import math;   // exp, log, log1p, erfc_pair_mul, over_sqrt2, fma, fabs
+
+// ---- the shared parts ----------------------------------------------------------------------
+
+// 1 / (1 + e), e in [0, 1], 1 + e's rounding carried: h = 1 + e and l = e - (h - 1) exactly
+// (Fast2Sum, 1 >= e), r0 = 1 / h, t = 1 - r0 h exactly (an fma), r = r0 + r0 (t - r0 l) -- one
+// rounding where the plain 1 / (1 + e) has two.
+#inline function<T> inv_one_plus(T e) -> T {
+    const T h = T(1.0) + e;
+    const T l = e - (h - T(1.0));
+    const T r0 = T(1.0) / h;
+    const T t = fma(-r0, h, T(1.0));
+    return fma(r0, fma(-r0, l, t), r0);
+}
+
+// The sigmoid core at w + wlo (wlo 0 for an exact w), SCALED: es = e^-|w + wlo| 2^S, S 128 for a
+// double and 64 for a float, r = 1 / (1 + e), e = es 2^-S. Past |w| ~ 708 (87 a float) e^-|w| is
+// subnormal, and a product of it with x (silu's x sigma, the tanh form's) would scale up the bits
+// it lost (360 ulp at silu(-720) the plain way); every product is formed with es and scaled down
+// once, so only the last rounding meets the subnormals. es is e^(S ln 2 - |w|) on the argument as an
+// exact pair (a two-sum, S ln 2 as hi + lo, wlo), times 1 + the low part.
+// 2^-S, the scaled exponentials' unit.
+#inline function<T> unscale_s() -> T { return sizeof<T>() == 8 ? T(2.938735877055719e-39) : T(5.421010862427522e-20f); }
+
+// e^(a + alo) 2^S for a <= 0, a + alo an exact pair: e^(S ln 2 + a) by a two-sum with S ln 2 as
+// hi + lo, times 1 + the low parts. Normal down to a ~ -800 (double) / -130 (float), where e^a
+// itself went subnormal from -708 / -87.
+#inline function<T> exp_scaled(T a, T alo) -> T {
+    const bool d = sizeof<T>() == 8;
+    const T shi = d ? T(88.722839111673) : T(44.361419677734375f);         // S ln 2, each the nearest
+    const T slo = d ? T(2.9683799217232634e-15) : T(-1.2189786957605975e-07f);
+    const T t = shi + a;
+    const T bb = t - shi;
+    const T te = ((shi - (t - bb)) + (a - bb)) + (slo + alo);
+    const T e0 = exp(t);
+    return fma(e0, te, e0);
+}
+
+struct<T> Sig { T es; T e; T r; T unscale; }
+#inline function<T> sig_core(T w, T wlo) -> Sig<T> {
+    Sig<T> s;
+    s.es = exp_scaled(-fabs(w), w >= T(0.0) ? -wlo : wlo);   // -|w + wlo|
+    s.unscale = unscale_s<T>();
+    s.e = s.es * s.unscale;
+    s.r = inv_one_plus(s.e);
+    return s;
+}
+// m sigma(w): m r where w >= 0, (m r es) 2^-S below.
+#inline function<T> sig_mul(const Sig<T> s, T w, T m) -> T { return w >= T(0.0) ? m * s.r : (m * s.r * s.es) * s.unscale; }
+// m sigma'(w) = m e r^2, (m e r^2) as (m es r^2) 2^-S.
+#inline function<T> sig_deriv_mul(const Sig<T> s, T m) -> T { return (m * s.es * s.r * s.r) * s.unscale; }
+// sigma(w) + m sigma'(w) (silu' and the tanh form's derivative): r + m e r^2 where w >= 0; below,
+// sigma = e r and sigma' = sigma r, so sigma (1 + m r), formed in the scaled domain.
+#inline function<T> sig_plus_deriv(const Sig<T> s, T w, T m) -> T {
+    return w >= T(0.0) ? fma(m * s.e, s.r * s.r, s.r) : (s.es * s.r * fma(m, s.r, T(1.0))) * s.unscale;
+}
+
+// e^(-x^2 / 2) 2^S: x^2 = p + pe exactly (a two-product), scaled as exp_scaled (past |x| ~ 37.6 a
+// double's e^(-x^2 / 2) is subnormal, and gelu' multiplies it by x).
+#inline function<T> gauss_scaled(T x) -> T {
+    const T p = x * x;
+    return exp_scaled(T(-0.5) * p, T(-0.5) * fma(x, x, -p));
+}
+
+// The parts above take x by its rounding errors, inf - inf for an infinite one, and squares and cubes
+// of a large x overflow. Every curve here is flat or x itself long before 1000 either way, so they are
+// taken at an x held within that, and a result that grows with x takes its factor from above_far(x).
+// Each is one min or max, and a function takes no more of them than it needs. A NaN stays.
+#inline function<T> above_far(T x) -> T { return x < T(-1000.0) ? T(-1000.0) : x; }
+#inline function<T> below_far(T x) -> T { return x > T(1000.0) ? T(1000.0) : x; }
+#inline function<T> near(T x) -> T { return below_far(above_far(x)); }
+// sigma's core at x itself, of which it takes the size alone.
+#inline function<T> sig_at(T x) -> Sig<T> { return sig_core(below_far(fabs(x)), T(0.0)); }
+
+// ---- the element forms -----------------------------------------------------------------------
+
+#inline function<T> relu_of(T x) -> T { return x < T(0.0) ? T(0.0) : x; }                // a NaN stays
+#inline function<T> relu_deriv_of(T x) -> T { return x > T(0.0) ? T(1.0) : T(0.0); }     // 0 at 0
+#inline function<T> sigmoid_of(T x) -> T { return sig_mul(sig_at(x), x, T(1.0)); }
+#inline function<T> sigmoid_deriv_of(T x) -> T { return sig_deriv_mul(sig_at(x), T(1.0)); }
+#inline function<T> tanh_deriv_of(T x) -> T { return sig_deriv_mul(sig_at(T(2.0) * x), T(4.0)); }
+#inline function<T> silu_of(T x) -> T { return sig_mul(sig_at(x), x, above_far(x)); }
+#inline function<T> silu_deriv_of(T x) -> T {
+    const T v = near(x);
+    return sig_plus_deriv(sig_core(v, T(0.0)), v, v);
+}
+#inline function<T> elu1_of(T x) -> T { return x > T(0.0) ? x + T(1.0) : exp(x); }
+#inline function<T> elu1_deriv_of(T x) -> T { return x > T(0.0) ? T(1.0) : exp(x); }
+#inline function<T> softplus_of(T x) -> T { return (x > T(0.0) ? x : T(0.0)) + log1p(exp(-fabs(x))); }
+// x no lower than where gelu and gelu' are 0 already: past its last row erfc_pair_mul holds erfc there,
+// which only a small factor x / 2 takes to 0.
+#inline function<T> gelu_x(T x) -> T {
+    const T least = sizeof<T>() == 8 ? T(-40.0) : T(-15.0);
+    return x < least ? least : x;
+}
+// x / 2 erfc(-x / sqrt 2) and Phi = erfc(-x / sqrt 2) / 2, each product formed in erfc's scaled
+// domain (erfc_pair_mul): far left erfc is subnormal.
+#inline function<T> gelu_of(T x) -> T {
+    T lo = T(0.0);
+    const T v = gelu_x(x);
+    const T h = over_sqrt2(below_far(v), &lo);
+    return erfc_pair_mul(-h, -lo, T(0.5) * v);
+}
+#inline function<T> gelu_deriv_of(T x) -> T {
+    T lo = T(0.0);
+    const T v = below_far(gelu_x(x));
+    const T h = over_sqrt2(v, &lo);
+    return gelu_deriv_from(v, erfc_pair_mul(-h, -lo, T(0.5)));
+}
+// gelu' from Phi = erfc_pair_mul(-h, -lo, 1 / 2). Phi + x phi in the 2^S domain: Phi times 2^S is
+// exact (a power of two), and far left, where phi is subnormal, Phi ~ phi / |x| is the smaller term.
+#inline function<T> gelu_deriv_from(T x, T phi_cdf) -> T {
+    const T inv_sqrt_2pi = sizeof<T>() == 8 ? T(0.3989422804014327) : T(0.39894229f);
+    const T unscale = unscale_s<T>();
+    return fma(x * inv_sqrt_2pi, gauss_scaled(x), phi_cdf / unscale) * unscale;
+}
+// gelu into *y and gelu' returned, sharing x / sqrt 2 and erfc's core (erfc_pair_mul2).
+#inline function<T> gelu_and_deriv_of(T x, T* y) -> T {
+    T lo = T(0.0);
+    const T top = gelu_x(x);
+    const T v = below_far(top);
+    const T h = over_sqrt2(v, &lo);
+    T phi_cdf = T(0.0);
+    y[0] = erfc_pair_mul2(-h, -lo, T(0.5) * top, T(0.5), &phi_cdf);
+    return gelu_deriv_from(v, phi_cdf);
+}
+
+// The tanh form's w = 2u = 2 sqrt(2/pi) (x + 0.044715 x^3) as an exact pair: for very negative x
+// sigma(w) ~ e^w, and w rounded once (|w| ~ 535 at x = -19) costs |w| ulp of the result -- x^3 by
+// two-products, both constants as hi + lo (0.044715 is a decimal), the sum by a two-sum.
+#inline function<T> gelu_tanh_w(T x, T* wlo) -> T {
+    const bool d = sizeof<T>() == 8;
+    // Each the precision's nearest and the rest's nearest (mpmath).
+    const T khi = d ? T(0.044715) : T(0.044714998453855515f);
+    const T klo = d ? T(2.1960211427085595e-18) : T(1.5461444347053543e-09f);
+    const T chi = d ? T(1.5957691216057308) : T(1.5957691669464111f);    // 2 sqrt(2/pi)
+    const T clo = d ? T(-9.96930880911092e-17) : T(-4.534068054340423e-08f);
+    const T x2 = x * x;
+    const T x2e = fma(x, x, -x2);
+    const T x3 = x2 * x;
+    const T x3e = fma(x2, x, -x3) + x2e * x;
+    const T t = khi * x3;
+    const T te = fma(khi, x3, -t) + fma(klo, x3, khi * x3e);
+    const T s = x + t;
+    const T bb = s - x;
+    const T se = ((x - (s - bb)) + (t - bb)) + te;
+    const T w = chi * s;
+    wlo[0] = fma(chi, s, -w) + fma(clo, s, chi * se);
+    return w;
+}
+#inline function<T> gelu_tanh_of(T x) -> T {
+    T wlo = T(0.0);
+    const T w = gelu_tanh_w(near(x), &wlo);
+    return sig_mul(sig_core(w, wlo), w, above_far(x));
+}
+// sigma(w) + x w' sigma'(w), w' = 2 sqrt(2/pi) (1 + 3 0.044715 x^2).
+#inline function<T> gelu_tanh_deriv_of(T x) -> T {
+    T wlo = T(0.0);
+    const T v = near(x);
+    const T w = gelu_tanh_w(v, &wlo);
+    const T dw = T(1.5957691216057308) * fma(T(0.134145) * v, v, T(1.0));
+    return sig_plus_deriv(sig_core(w, wlo), w, v * dw);
+}
+
+// ---- the buffer forms ------------------------------------------------------------------------
+
+export function relu(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = relu_of(x[i]); } }
+export function relu(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = relu_of(x[i]); } }
+export function relu_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = relu_deriv_of(x[i]); } }
+export function relu_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = relu_deriv_of(x[i]); } }
+export function sigmoid(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = sigmoid_of(x[i]); } }
+export function sigmoid(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sigmoid_of(x[i]); } }
+export function sigmoid_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = sigmoid_deriv_of(x[i]); } }
+export function sigmoid_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sigmoid_deriv_of(x[i]); } }
+export function tanh_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = tanh_deriv_of(x[i]); } }
+export function tanh_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tanh_deriv_of(x[i]); } }
+export function silu(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = silu_of(x[i]); } }
+export function silu(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = silu_of(x[i]); } }
+export function silu_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = silu_deriv_of(x[i]); } }
+export function silu_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = silu_deriv_of(x[i]); } }
+export function elu1(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = elu1_of(x[i]); } }
+export function elu1(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = elu1_of(x[i]); } }
+export function elu1_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = elu1_deriv_of(x[i]); } }
+export function elu1_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = elu1_deriv_of(x[i]); } }
+export function softplus(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = softplus_of(x[i]); } }
+export function softplus(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = softplus_of(x[i]); } }
+export function softplus_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = sigmoid_of(x[i]); } }   // sigma
+export function softplus_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sigmoid_of(x[i]); } }
+export function gelu(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = gelu_of(x[i]); } }
+export function gelu(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = gelu_of(x[i]); } }
+export function gelu_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = gelu_deriv_of(x[i]); } }
+export function gelu_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = gelu_deriv_of(x[i]); } }
+// gelu into y and gelu' into d in one pass, each bit for bit gelu's and gelu_deriv's, one erfc
+// for both (a training's forward keeps gelu' for its backward).
+export function gelu_and_deriv(i64 n, const double* x, double* y, double* d) -> void {
+    for 0..n : i { d[i] = gelu_and_deriv_of(x[i], &y[i]); }
+}
+export function gelu_and_deriv(i64 n, const float* x, float* y, float* d) -> void {
+    for 0..n : i { d[i] = gelu_and_deriv_of(x[i], &y[i]); }
+}
+// The tanh form for training, PyTorch's GELU with approximate='tanh': x sigma(w),
+// w = 2 sqrt(2/pi) (x + 0.044715 x^3), sigma(w) = 1 / (1 + e^-w), and its derivative
+// sigma + x w' sigma (1 - sigma), plainly: one exponential and one division a value, no compensated
+// step. Close to gelu_tanh's where the result is not small, and off by more ulps where it is, for
+// very negative x, which a network's training does not see. e^-w past the float range is +inf, so
+// sigma 0, as it should be.
+#inline function<T> fast_gelu_w(T x) -> T { return T(1.5957691216057308) * (x + T(0.044715) * x * x * x); }
+#inline function<T> fast_gelu_sig(T w) -> T { return T(1.0) / (T(1.0) + exp(-w)); }
+#inline function<T> fast_gelu_d(T x, T s) -> T {
+    return s + x * T(1.5957691216057308) * (T(1.0) + T(0.134145) * x * x) * s * (T(1.0) - s);
+}
+#inline function<T> fast_gelu_of(T x) -> T { return above_far(x) * fast_gelu_sig(fast_gelu_w(x)); }     // w infinite: sigma 0 or 1
+#inline function<T> fast_gelu_deriv_of(T x) -> T {
+    const T v = near(x);
+    return fast_gelu_d(v, fast_gelu_sig(fast_gelu_w(v)));
+}
+#inline function<T> fast_gelu_and_deriv_of(T x, T* y) -> T {
+    const T v = near(x);
+    const T s = fast_gelu_sig(fast_gelu_w(v));
+    y[0] = above_far(x) * s;
+    return fast_gelu_d(v, s);
+}
+export function gelu_fast(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = fast_gelu_of(x[i]); } }
+export function gelu_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = fast_gelu_of(x[i]); } }
+export function gelu_fast_deriv(i64 n, const double* x, double* d) -> void { for 0..n : i { d[i] = fast_gelu_deriv_of(x[i]); } }
+export function gelu_fast_deriv(i64 n, const float* x, float* d) -> void { for 0..n : i { d[i] = fast_gelu_deriv_of(x[i]); } }
+// both in one pass, each bit for bit the two above's (a training's forward keeps the derivative)
+export function gelu_fast_and_deriv(i64 n, const double* x, double* y, double* d) -> void {
+    for 0..n : i { d[i] = fast_gelu_and_deriv_of(x[i], &y[i]); }
+}
+export function gelu_fast_and_deriv(i64 n, const float* x, float* y, float* d) -> void {
+    for 0..n : i { d[i] = fast_gelu_and_deriv_of(x[i], &y[i]); }
+}
+export function gelu_tanh(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = gelu_tanh_of(x[i]); } }
+export function gelu_tanh(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = gelu_tanh_of(x[i]); } }
+export function gelu_tanh_deriv(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = gelu_tanh_deriv_of(x[i]); } }
+export function gelu_tanh_deriv(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = gelu_tanh_deriv_of(x[i]); } }
+
+// ---- softmax -------------------------------------------------------------------------------
+//
+// m = max x; y = e^(x - m), s their sum; softmax y / s, log_softmax (x - m) - log s. A NaN in x
+// never wins the max but reaches every output through s. A place at -inf takes no part: 0, and -inf
+// for log_softmax. All places at -inf, or one at +inf, have no answer: NaN. n <= 0 writes nothing.
+
+#inline function<T> max_of(i64 n, const T* x) -> T {
+    T m = x[0];
+    for 1..n : i { m = x[i] > m ? x[i] : m; }
+    return m;
+}
+// x - m's rounding: x - m of two values of one precision rounds where their exponents differ (by
+// 2^-20 at a difference of 16 in float, 8 ulp of e^(x - m)); the two-sum's error (x - m = d + it
+// exactly) goes into e^d as 1 + it, and beside log_softmax's small terms. None where d is infinite
+// (its own difference is a NaN): a place masked by -inf.
+#inline function<T> shift_err(T x, T m, T d) -> T {
+    const T bb = d - x;
+    const T err = (x - (d - bb)) + (-m - bb);
+    return d - d == T(0.0) ? err : T(0.0);
+}
+// The sum of y[0 .. n) in double: blas's dsum / dssum (float data, a double accumulator), in an
+// order fixed by n alone and in lanes. A sum folded into the exp loop is kept in order, one add
+// after another, and with exp's table gathers feeding it the vectorizer declines the loop ("an FP
+// gather feeding a sum kept in order"); ssum's float accumulators read 5 ulp of float softmax where
+// the double sum reads within 4.
+#inline function sum_of(i64 n, const double* y) -> double { return dsum(n, y, 1); }
+#inline function sum_of(i64 n, const float* y) -> double { return dssum(n, y, 1); }
+
+// y = e^(x - m), a map loop, then their sum.
+#inline function<T> exp_shifted_sum(i64 n, const T* x, T m, T* y) -> double {
+    for 0..n : i {
+        const T d = x[i] - m;
+        const T e0 = exp(d);
+        y[i] = fma(e0, shift_err(x[i], m, d), e0);
+    }
+    return sum_of(n, y);
+}
+// The divide and log_softmax's sum in double, one rounding to T.
+#inline function<T> softmax_t(i64 n, const T* x, T* y) -> void {
+    if (n <= 0) return;
+    const double s = exp_shifted_sum(n, x, max_of(n, x), y);
+    for 0..n : i { y[i] = T(double(y[i]) / s); }
+}
+#inline function<T> log_softmax_t(i64 n, const T* x, T* y) -> void {
+    if (n <= 0) return;
+    const T m = max_of(n, x);
+    const double ls = log(exp_shifted_sum(n, x, m, y));
+    for 0..n : i {
+        const T d = x[i] - m;
+        y[i] = T((double(d) - ls) + double(shift_err(x[i], m, d)));
+    }
+}
+export function softmax(i64 n, const double* x, double* y) -> void { softmax_t(n, x, y); }
+export function softmax(i64 n, const float* x, float* y) -> void { softmax_t(n, x, y); }
+export function log_softmax(i64 n, const double* x, double* y) -> void { log_softmax_t(n, x, y); }
+export function log_softmax(i64 n, const float* x, float* y) -> void { log_softmax_t(n, x, y); }

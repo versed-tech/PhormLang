@@ -1,0 +1,699 @@
+// cuda.phorm -- the CUDA driver API: a device's primary context, device memory, modules loaded
+// from PTX, kernel launches, streams, graphs captured from a stream and event timing.
+//
+// Binds the driver itself (nvcuda.dll, libcuda.so.1), which ships with the NVIDIA display
+// driver: no toolkit is needed to run. PTX comes from elsewhere, typically `nvrtc` (the run-time
+// compiler, its own module so a program that loads ready-made PTX never loads it). Opt-in, as
+// re and tls are: on a machine without the driver the first call ends the program, naming the
+// function. cuda_present asks first.
+//
+// Usage:
+//   import cuda;
+//   CudaDevice dev = cuda_open(0)!;            // the primary context, current on this thread
+//   CudaModule m = cuda_load_ptx(ptx)!;
+//   CudaKernel k = cuda_kernel(&m, "axpy")!;
+//   CudaBuffer x = cuda_alloc(n * 4)!;
+//   cuda_upload(&x, xs)!;
+//   CudaArgs args;
+//   cuda_arg_buffer(&args, &x); cuda_arg_f32(&args, 2.0); cuda_arg_i32(&args, n);
+//   cuda_launch(&k, CudaDim(n / 256, 1, 1), CudaDim(256, 1, 1), 0, &args)!;
+//   cuda_sync()!;
+//   cuda_download(&x, &xs)!;
+import result;
+import string;
+import array;
+import memory;
+import os;      // load_library: cuda_present
+
+#from #if (PLATFORM == "Windows") "nvcuda" #else "libcuda.so.1" #endif {
+    extern function cuInit(u32 flags) -> i32;
+    extern function cuDriverGetVersion(i32* version) -> i32;
+    extern function cuDeviceGetCount(i32* count) -> i32;
+    extern function cuDeviceGet(i32* device, i32 ordinal) -> i32;
+    extern function cuDeviceGetName(char* name, i32 len, i32 device) -> i32;
+    extern function cuDeviceGetPCIBusId(char* bus_id, i32 len, i32 device) -> i32;
+    extern function cuDeviceGetAttribute(i32* value, i32 attribute, i32 device) -> i32;
+    extern function cuDeviceTotalMem_v2(size_t* bytes, i32 device) -> i32;
+    extern function cuDevicePrimaryCtxRetain(u8** ctx, i32 device) -> i32;
+    extern function cuDevicePrimaryCtxRelease_v2(i32 device) -> i32;
+    extern function cuCtxSetCurrent(u8* ctx) -> i32;
+    extern function cuCtxSynchronize() -> i32;
+    extern function cuMemAlloc_v2(u64* dptr, size_t bytes) -> i32;
+    extern function cuMemFree_v2(u64 dptr) -> i32;
+    extern function cuMemcpyHtoD_v2(u64 dst, const u8* src, size_t bytes) -> i32;
+    extern function cuMemcpyDtoH_v2(u8* dst, u64 src, size_t bytes) -> i32;
+    extern function cuMemcpyDtoD_v2(u64 dst, u64 src, size_t bytes) -> i32;
+    extern function cuMemsetD32_v2(u64 dst, u32 value, size_t count) -> i32;
+    extern function cuMemsetD32Async(u64 dst, u32 value, size_t count, u8* stream) -> i32;
+    extern function cuMemAllocHost_v2(u8** p, size_t bytes) -> i32;
+    extern function cuMemFreeHost(u8* p) -> i32;
+    extern function cuMemcpyHtoDAsync_v2(u64 dst, const u8* src, size_t bytes, u8* stream) -> i32;
+    extern function cuMemcpyDtoDAsync_v2(u64 dst, u64 src, size_t bytes, u8* stream) -> i32;
+    extern function cuMemGetInfo_v2(size_t* free_bytes, size_t* total_bytes) -> i32;
+    extern function cuModuleLoadDataEx(u8** module, const u8* image, u32 num_options, i32* options,
+                                       u64* option_values) -> i32;   // void*[]
+    extern function cuModuleGetFunction(u8** fn, u8* module, const char* name) -> i32;
+    extern function cuModuleUnload(u8* module) -> i32;
+    extern function cuFuncSetAttribute(u8* fn, i32 attribute, i32 value) -> i32;
+    extern function cuFuncGetAttribute(i32* value, i32 attribute, u8* fn) -> i32;
+    extern function cuOccupancyMaxActiveBlocksPerMultiprocessor(i32* blocks, u8* fn, i32 block_threads,
+                                                                size_t shared_bytes) -> i32;
+    extern function cuLaunchKernel(u8* fn, u32 grid_x, u32 grid_y, u32 grid_z, u32 block_x, u32 block_y,
+                                   u32 block_z, u32 shared_bytes, u8* stream, const u8** params, u8** extra) -> i32;
+    extern function cuEventCreate(u8** event, u32 flags) -> i32;
+    extern function cuEventRecord(u8* event, u8* stream) -> i32;
+    extern function cuEventSynchronize(u8* event) -> i32;
+    extern function cuEventElapsedTime(float* ms, u8* start, u8* end) -> i32;
+    extern function cuEventDestroy_v2(u8* event) -> i32;
+    extern function cuGetErrorName(i32 error, char** name) -> i32;
+    extern function cuStreamCreate(u8** stream, u32 flags) -> i32;
+    extern function cuStreamDestroy_v2(u8* stream) -> i32;
+    extern function cuStreamSynchronize(u8* stream) -> i32;
+    extern function cuStreamWaitEvent(u8* stream, u8* event, u32 flags) -> i32;
+    extern function cuStreamBeginCapture_v2(u8* stream, i32 mode) -> i32;
+    extern function cuStreamEndCapture(u8* stream, u8** graph) -> i32;
+    extern function cuGraphInstantiateWithFlags(u8** exec, u8* graph, u64 flags) -> i32;
+    extern function cuGraphLaunch(u8* exec, u8* stream) -> i32;
+    extern function cuGraphExecDestroy(u8* exec) -> i32;
+    extern function cuGraphDestroy(u8* graph) -> i32;
+}
+
+export using<T> CudaResult = Result<string, T>;
+
+// CUdevice_attribute values (cuda.h); gpu_facts reads them all into one record.
+export const i32 CUDA_ATTR_MAX_THREADS_PER_BLOCK = 1;
+export const i32 CUDA_ATTR_MAX_SHARED_PER_BLOCK = 8;
+export const i32 CUDA_ATTR_WARP_SIZE = 10;
+export const i32 CUDA_ATTR_MAX_REGISTERS_PER_BLOCK = 12;
+export const i32 CUDA_ATTR_CLOCK_KHZ = 13;
+export const i32 CUDA_ATTR_MULTIPROCESSORS = 16;
+export const i32 CUDA_ATTR_MEMORY_CLOCK_KHZ = 36;
+export const i32 CUDA_ATTR_MEMORY_BUS_BITS = 37;
+export const i32 CUDA_ATTR_L2_BYTES = 38;
+export const i32 CUDA_ATTR_MAX_THREADS_PER_SM = 39;
+export const i32 CUDA_ATTR_CC_MAJOR = 75;
+export const i32 CUDA_ATTR_CC_MINOR = 76;
+export const i32 CUDA_ATTR_MAX_SHARED_PER_SM = 81;
+export const i32 CUDA_ATTR_MAX_REGISTERS_PER_SM = 82;
+export const i32 CUDA_ATTR_SHARED_OPTIN = 97;
+export const i32 CUDA_ATTR_MAX_BLOCKS_PER_SM = 106;
+export const i32 CUDA_ATTR_RESERVED_SHARED_PER_BLOCK = 111;
+
+// The most arguments one launch takes, each in an 8-byte slot. The limit is this module's: the
+// driver takes 4 KB of parameters.
+export const i64 CUDA_MAX_ARGS = 32;
+
+// A driver call's failure as text: what was being done, the CUresult's name and its code.
+export function cuda_error_text(i32 code, const char* what) -> string {
+    char* name = null;
+    string out;
+    out << what << ": ";
+    if (cuGetErrorName(code, &name) == 0 && name !=@ null) {
+        out << name;
+    } else {
+        out << "CUDA error";
+    }
+    out << " (" << code << ")";
+    return out;
+}
+
+function failed(i32 code, const char* what) -> CudaResult<bool> {
+    if (code != 0) { return CudaResult<bool>::error(cuda_error_text(code, what)); }
+    return CudaResult<bool>::ok(true);
+}
+
+// ============================================================================
+// The device and its primary context
+// ============================================================================
+
+// A device with its primary context retained and current on the opening thread; the context is
+// released when this drops. Contexts are per thread: a worker thread calls cuda_make_current.
+export struct CudaDevice {
+    i32 ordinal;
+    i32 handle;
+    u8* ctx;
+}
+
+function CudaDevice(CudaDevice* src) -> CudaDevice = delete;
+
+destructor CudaDevice {
+    if (this.ctx !=@ null) {
+        cuDevicePrimaryCtxRelease_v2(this.handle);
+        this.ctx =@ null;
+    }
+}
+
+export function cuda_device_count() -> CudaResult<i32> {
+    const i32 r = cuInit(0);
+    if (r != 0) { return CudaResult<i32>::error(cuda_error_text(r, "cuInit")); }
+    i32 n = 0;
+    const i32 c = cuDeviceGetCount(&n);
+    if (c != 0) { return CudaResult<i32>::error(cuda_error_text(c, "cuDeviceGetCount")); }
+    return CudaResult<i32>::ok(n);
+}
+
+// Whether this machine has an NVIDIA GPU and its driver: nothing else here may be called when not.
+export function cuda_present() -> bool {
+    #if (PLATFORM == "Windows")
+        if (!load_library("nvcuda.dll")) { return false; }
+    #else
+        if (!load_library("libcuda.so.1")) { return false; }
+    #endif
+    const CudaResult<i32> n = cuda_device_count();
+    return n.tag == CudaResult<i32>::ok && n.ok > 0;
+}
+
+export function cuda_open(i32 ordinal) -> CudaResult<CudaDevice> {
+    const i32 r = cuInit(0);
+    if (r != 0) { return CudaResult<CudaDevice>::error(cuda_error_text(r, "cuInit")); }
+    CudaDevice d;
+    d.ordinal = ordinal;
+    i32 code = cuDeviceGet(&d.handle, ordinal);
+    if (code != 0) { return CudaResult<CudaDevice>::error(cuda_error_text(code, "cuDeviceGet")); }
+    code = cuDevicePrimaryCtxRetain(&d.ctx, d.handle);
+    if (code != 0) { return CudaResult<CudaDevice>::error(cuda_error_text(code, "cuDevicePrimaryCtxRetain")); }
+    code = cuCtxSetCurrent(d.ctx);
+    if (code != 0) { return CudaResult<CudaDevice>::error(cuda_error_text(code, "cuCtxSetCurrent")); }
+    return CudaResult<CudaDevice>::ok(move(d));
+}
+
+export function cuda_make_current(const CudaDevice* d) -> CudaResult<bool> {
+    return failed(cuCtxSetCurrent(d.ctx), "cuCtxSetCurrent");
+}
+
+export function cuda_device_name(const CudaDevice* d) -> CudaResult<string> {
+    char<256> buf;
+    const i32 code = cuDeviceGetName(&buf[0], 256, d.handle);
+    if (code != 0) { return CudaResult<string>::error(cuda_error_text(code, "cuDeviceGetName")); }
+    return CudaResult<string>::ok(string(&buf[0]));
+}
+
+// The device's PCI bus id ("0000:01:00.0"): how another library (nvml) names the same GPU.
+export function cuda_pci_bus_id(const CudaDevice* d) -> CudaResult<string> {
+    char<64> buf;
+    const i32 code = cuDeviceGetPCIBusId(&buf[0], 64, d.handle);
+    if (code != 0) { return CudaResult<string>::error(cuda_error_text(code, "cuDeviceGetPCIBusId")); }
+    return CudaResult<string>::ok(string(&buf[0]));
+}
+
+// Device `ordinal`'s PCI bus id with no context kept: for a driver that locks the GPU's clock
+// (nvml_lock_gpu_clock) around another process's run.
+export function cuda_ordinal_bus_id(i32 ordinal) -> CudaResult<string> {
+    const CudaDevice d = cuda_open(ordinal)!;
+    return cuda_pci_bus_id(&d);
+}
+
+export function cuda_attribute(const CudaDevice* d, i32 attribute) -> CudaResult<i32> {
+    i32 v = 0;
+    const i32 code = cuDeviceGetAttribute(&v, attribute, d.handle);
+    if (code != 0) { return CudaResult<i32>::error(cuda_error_text(code, "cuDeviceGetAttribute")); }
+    return CudaResult<i32>::ok(v);
+}
+
+export function cuda_total_memory(const CudaDevice* d) -> CudaResult<size_t> {
+    size_t bytes = 0;
+    const i32 code = cuDeviceTotalMem_v2(&bytes, d.handle);
+    if (code != 0) { return CudaResult<size_t>::error(cuda_error_text(code, "cuDeviceTotalMem")); }
+    return CudaResult<size_t>::ok(bytes);
+}
+
+// The driver's CUDA version, 1000 * major + 10 * minor (12050 is 12.5).
+export function cuda_driver_version() -> CudaResult<i32> {
+    i32 v = 0;
+    const i32 code = cuDriverGetVersion(&v);
+    if (code != 0) { return CudaResult<i32>::error(cuda_error_text(code, "cuDriverGetVersion")); }
+    return CudaResult<i32>::ok(v);
+}
+
+// Waits for everything launched in the current context.
+export function cuda_sync() -> CudaResult<bool> {
+    return failed(cuCtxSynchronize(), "cuCtxSynchronize");
+}
+
+// ============================================================================
+// Device memory
+// ============================================================================
+
+// `bytes` of device memory, freed when this drops. `shift` (0 unless set): the buffer holds a window
+// of a larger index space starting `shift` bytes in, so a kernel takes ptr - shift and indexes the
+// space; copies and fills are the allocation's own.
+export struct CudaBuffer {
+    u64 ptr;
+    size_t bytes;
+    u64 shift;
+}
+
+function CudaBuffer(CudaBuffer* src) -> CudaBuffer = delete;
+
+destructor CudaBuffer {
+    if (this.ptr != 0) {
+        cuMemFree_v2(this.ptr);
+        this.ptr = 0;
+    }
+}
+
+// The device memory free in the current context, in bytes (cuMemGetInfo): what an allocation can
+// still take before the driver must evict (on Windows' WDDM, to system memory) or refuse.
+export function cuda_free_memory() -> CudaResult<size_t> {
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    const i32 code = cuMemGetInfo_v2(&free_bytes, &total_bytes);
+    if (code != 0) { return CudaResult<size_t>::error(cuda_error_text(code, "cuMemGetInfo")); }
+    return CudaResult<size_t>::ok(free_bytes);
+}
+
+export function cuda_alloc(size_t bytes) -> CudaResult<CudaBuffer> {
+    CudaBuffer b;
+    const i32 code = cuMemAlloc_v2(&b.ptr, bytes);
+    if (code != 0) { return CudaResult<CudaBuffer>::error(cuda_error_text(code, "cuMemAlloc")); }
+    b.bytes = bytes;
+    return CudaResult<CudaBuffer>::ok(move(b));
+}
+
+// Copies the host array into the start of the buffer, which must hold it.
+export function<T> cuda_upload(CudaBuffer* dst, const T[] src) -> CudaResult<bool> {
+    const size_t bytes = len(src) * sizeof<T>();
+    if (bytes > dst.bytes) {
+        string msg;
+        msg << "cuda_upload: " << bytes << " bytes into a buffer of " << dst.bytes;
+        return CudaResult<bool>::error(msg);
+    }
+    return failed(cuMemcpyHtoD_v2(dst.ptr, begin(src), bytes), "cuMemcpyHtoD");
+}
+
+// `bytes` of host memory at src (a mapped file's, say) into the start of the buffer.
+export function cuda_upload_bytes(CudaBuffer* dst, const u8* src, size_t bytes) -> CudaResult<bool> {
+    if (bytes > dst.bytes) { return CudaResult<bool>::error("cuda_upload_bytes: past the buffer's end"); }
+    return failed(cuMemcpyHtoD_v2(dst.ptr, src, bytes), "cuMemcpyHtoD");
+}
+
+// Fills the host array from the start of the buffer; its length says how much.
+export function<T> cuda_download(const CudaBuffer* src, T[]* dst) -> CudaResult<bool> {
+    const size_t bytes = len(*dst) * sizeof<T>();
+    if (bytes > src.bytes) {
+        string msg;
+        msg << "cuda_download: " << bytes << " bytes from a buffer of " << src.bytes;
+        return CudaResult<bool>::error(msg);
+    }
+    return failed(cuMemcpyDtoH_v2(begin(*dst), src.ptr, bytes), "cuMemcpyDtoH");
+}
+
+export function cuda_copy(CudaBuffer* dst, const CudaBuffer* src, size_t bytes) -> CudaResult<bool> {
+    if (bytes > dst.bytes || bytes > src.bytes) {
+        string msg;
+        msg << "cuda_copy: " << bytes << " bytes between buffers of " << src.bytes << " and " << dst.bytes;
+        return CudaResult<bool>::error(msg);
+    }
+    return failed(cuMemcpyDtoD_v2(dst.ptr, src.ptr, bytes), "cuMemcpyDtoD");
+}
+
+// Sets every 32-bit word of the buffer to `word` (0 zeroes it).
+export function cuda_fill32(CudaBuffer* dst, u32 word) -> CudaResult<bool> {
+    return failed(cuMemsetD32_v2(dst.ptr, word, dst.bytes / 4), "cuMemsetD32");
+}
+
+// ============================================================================
+// Modules and kernels
+// ============================================================================
+
+// A module loaded from PTX text (the driver compiles it for the device); unloaded when this drops.
+export struct CudaModule {
+    u8* handle;
+}
+
+function CudaModule(CudaModule* src) -> CudaModule = delete;
+
+destructor CudaModule {
+    if (this.handle !=@ null) {
+        cuModuleUnload(this.handle);
+        this.handle =@ null;
+    }
+}
+
+// A load that fails returns the driver's JIT error log with the code: ptxas's own message (too much
+// shared data, an undefined name) rather than a bare CUDA_ERROR_INVALID_PTX.
+const u64 JIT_LOG_BYTES = 8192;
+
+export function cuda_load_ptx(const string ptx) -> CudaResult<CudaModule> {
+    CudaModule m;
+    u8<8192> log;
+    log[0] = 0;
+    i32<2> options;
+    options[0] = 5;   // CU_JIT_ERROR_LOG_BUFFER
+    options[1] = 6;   // CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
+    u64<2> values;    // void* option values: the log's address, then its size
+    values[0] = bit_cast<u64>(&log[0]);
+    values[1] = JIT_LOG_BYTES;
+    const i32 code = cuModuleLoadDataEx(&m.handle, data(ptx), 2, &options[0], &values[0]);
+    if (code != 0) {
+        string text = cuda_error_text(code, "cuModuleLoadDataEx");
+        text << "\n" << string(char*(&log[0]));
+        return CudaResult<CudaModule>::error(text);
+    }
+    return CudaResult<CudaModule>::ok(move(m));
+}
+
+// A kernel of a module: valid while the module is loaded.
+export struct CudaKernel {
+    u8* handle;
+    string name;
+}
+
+export function cuda_kernel(const CudaModule* m, const string name) -> CudaResult<CudaKernel> {
+    CudaKernel k;
+    const i32 code = cuModuleGetFunction(&k.handle, m.handle, data(name));
+    if (code != 0) {
+        string what;
+        what << "cuModuleGetFunction " << name;
+        return CudaResult<CudaKernel>::error(cuda_error_text(code, data(what)));
+    }
+    k.name = name;
+    return CudaResult<CudaKernel>::ok(move(k));
+}
+
+// Lets k's launches take up to `bytes` of dynamic shared memory a block, past the default 48 KB
+// (CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES; the device's per-block maximum bounds it).
+export function cuda_kernel_max_shared(const CudaKernel* k, i32 bytes) -> CudaResult<bool> {
+    return failed(cuFuncSetAttribute(k.handle, 8, bytes), "cuFuncSetAttribute max dynamic shared");
+}
+
+// What the driver's compile made of k: its registers a thread, its local memory a thread in bytes
+// (spills and run-time-indexed arrays), and its static shared memory a block in bytes
+// (CU_FUNC_ATTRIBUTE_NUM_REGS, LOCAL_SIZE_BYTES, SHARED_SIZE_BYTES).
+export struct CudaKernelUse {
+    i32 registers;
+    i32 local_bytes;
+    i32 shared_bytes;
+}
+
+export function cuda_kernel_use(const CudaKernel* k) -> CudaResult<CudaKernelUse> {
+    CudaKernelUse u;
+    failed(cuFuncGetAttribute(&u.registers, 4, k.handle), "cuFuncGetAttribute registers")!;
+    failed(cuFuncGetAttribute(&u.local_bytes, 3, k.handle), "cuFuncGetAttribute local bytes")!;
+    failed(cuFuncGetAttribute(&u.shared_bytes, 1, k.handle), "cuFuncGetAttribute shared bytes")!;
+    return CudaResult<CudaKernelUse>::ok(u);
+}
+
+// The blocks of k one SM holds at once, at `block_threads` threads and `shared_bytes` of dynamic
+// shared memory a block: what its registers, its shared memory and its threads allow together
+// (cuOccupancyMaxActiveBlocksPerMultiprocessor), so a launch can size its shared memory to keep
+// an occupancy.
+export function cuda_kernel_blocks_per_sm(const CudaKernel* k, i32 block_threads, i64 shared_bytes) -> CudaResult<i32> {
+    i32 blocks = 0;
+    failed(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k.handle, block_threads, shared_bytes),
+           "cuOccupancyMaxActiveBlocksPerMultiprocessor")!;
+    return CudaResult<i32>::ok(blocks);
+}
+
+// Steers the driver's split of an SM's L1 and shared memory for k toward L1: the split it prefers
+// is the shared memory k's blocks need at its full occupancy (its blocks an SM at `block_threads`
+// threads, times its static shared memory and the driver's 1 KB a block), as a percent of the SM's
+// shared memory `shared_sm`, rounded up; the driver takes its next configuration up from it
+// (CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT). Left to itself on an RTX 5080 the driver gave
+// a kernel of 3 KB a block at 5 blocks an SM a split of 64 KB where 32 KB hold them: 32 KB of L1 lost
+// for nothing.
+export function cuda_kernel_prefer_l1(const CudaKernel* k, i32 block_threads, i64 shared_sm) -> CudaResult<bool> {
+    const CudaKernelUse u = cuda_kernel_use(k)!;
+    const i64 blocks = i64(cuda_kernel_blocks_per_sm(k, block_threads, 0)!);
+    const i64 need = blocks * (i64(u.shared_bytes) + 1024);
+    i64 pct = shared_sm > 0 ? (need * 100 + shared_sm - 1) / shared_sm : 100;
+    if (pct > 100) { pct = 100; }
+    return failed(cuFuncSetAttribute(k.handle, 9, i32(pct)), "cuFuncSetAttribute preferred shared memory carveout");
+}
+
+// ============================================================================
+// Streams
+// ============================================================================
+
+// A stream, destroyed when this drops. A blocking one (CU_STREAM_DEFAULT): it synchronises with
+// the default stream, so the synchronous copies (cuda_upload, cuda_download) stay ordered with
+// what runs on it.
+export struct CudaStream {
+    u8* handle;
+}
+
+function CudaStream(CudaStream* src) -> CudaStream = delete;
+
+destructor CudaStream {
+    if (this.handle !=@ null) {
+        cuStreamDestroy_v2(this.handle);
+        this.handle =@ null;
+    }
+}
+
+export function cuda_stream() -> CudaResult<CudaStream> {
+    CudaStream s;
+    const i32 code = cuStreamCreate(&s.handle, 0);
+    if (code != 0) { return CudaResult<CudaStream>::error(cuda_error_text(code, "cuStreamCreate")); }
+    return CudaResult<CudaStream>::ok(move(s));
+}
+
+// Waits for everything launched on `s`.
+export function cuda_stream_sync(const CudaStream* s) -> CudaResult<bool> {
+    return failed(cuStreamSynchronize(s.handle), "cuStreamSynchronize");
+}
+
+// cuda_fill32 on `s`, in order with its launches (captured into its graph while it is capturing).
+export function cuda_fill32_on(CudaBuffer* dst, u32 word, const CudaStream* s) -> CudaResult<bool> {
+    return failed(cuMemsetD32Async(dst.ptr, word, dst.bytes / 4, s.handle), "cuMemsetD32Async");
+}
+
+// Page-locked host memory, freed when this drops: what an upload on a stream (cuda_upload_on) copies
+// from without the host waiting.
+export struct CudaHostBuffer {
+    u8* ptr;
+    size_t bytes;
+}
+
+function CudaHostBuffer(CudaHostBuffer* src) -> CudaHostBuffer = delete;
+
+destructor CudaHostBuffer {
+    if (this.ptr !=@ null) {
+        cuMemFreeHost(this.ptr);
+        this.ptr =@ null;
+    }
+}
+
+export function cuda_host_alloc(size_t bytes) -> CudaResult<CudaHostBuffer> {
+    CudaHostBuffer h;
+    h.bytes = bytes;
+    const i32 code = cuMemAllocHost_v2(&h.ptr, bytes);
+    if (code != 0) { return CudaResult<CudaHostBuffer>::error(cuda_error_text(code, "cuMemAllocHost")); }
+    return CudaResult<CudaHostBuffer>::ok(move(h));
+}
+
+// `bytes` of src from byte `at` into dst's start, on `s` after what is already on it; the host does
+// not wait, so src's bytes stay as they are until the copy has run (an event recorded after it).
+export function cuda_upload_on(CudaBuffer* dst, const CudaHostBuffer* src, size_t at, size_t bytes, const CudaStream* s)
+    -> CudaResult<bool> {
+    if (bytes > dst.bytes || at + bytes > src.bytes) { return CudaResult<bool>::error("cuda_upload_on: past a buffer's end"); }
+    return failed(cuMemcpyHtoDAsync_v2(dst.ptr, src.ptr +@ at, bytes, s.handle), "cuMemcpyHtoDAsync");
+}
+
+// `bytes` from device address src to dst (cuda_address's), on `s` after what is already on it (a
+// graph's copy node while s captures).
+export function cuda_copy_on(u64 dst, u64 src, size_t bytes, const CudaStream* s) -> CudaResult<bool> {
+    return failed(cuMemcpyDtoDAsync_v2(dst, src, bytes, s.handle), "cuMemcpyDtoDAsync");
+}
+
+// ============================================================================
+// Launches
+// ============================================================================
+
+export struct CudaDim {
+    u32 x;
+    u32 y;
+    u32 z;
+}
+
+export function CudaDim(u32 x, u32 y, u32 z) -> CudaDim {
+    CudaDim d;
+    d.x = x;
+    d.y = y;
+    d.z = z;
+    return d;
+}
+
+// A launch's arguments in order, each in its own 8-byte slot: the driver reads as many bytes of
+// a slot as the kernel's parameter has, so a 4-byte value sits in a slot's low half (x86-64 and
+// the GPU are both little-endian).
+export struct CudaArgs {
+    u64<CUDA_MAX_ARGS> slots;
+    i64 count;
+}
+
+function push_slot(CudaArgs* a, u64 bits) -> void {
+    if (a.count >= CUDA_MAX_ARGS) {
+        string msg;
+        msg << "CudaArgs: more than " << CUDA_MAX_ARGS << " kernel arguments";
+        panic(msg);
+    }
+    a.slots[a.count] = bits;
+    ++a.count;
+}
+
+export function cuda_arg_buffer(CudaArgs* a, const CudaBuffer* b) -> void { push_slot(a, b.ptr - b.shift); }
+
+// The device address `offset` bytes into a buffer's index space (its window's start `shift` bytes in):
+// a kernel's inner pointer, or a library's (cublas).
+export function cuda_address(const CudaBuffer* b, size_t offset) -> u64 {
+    if (offset < b.shift || offset > b.shift + b.bytes) {
+        string msg;
+        msg << "cuda_address: offset " << offset << " outside a buffer's window [" << b.shift << ", " << b.shift + b.bytes << ")";
+        panic(msg);
+    }
+    return b.ptr - b.shift + offset;
+}
+
+// That address as a kernel's argument.
+export function cuda_arg_at(CudaArgs* a, const CudaBuffer* b, size_t offset) -> void { push_slot(a, cuda_address(b, offset)); }
+
+export function cuda_arg_i32(CudaArgs* a, i32 v) -> void { push_slot(a, u32(v)); }
+export function cuda_arg_u32(CudaArgs* a, u32 v) -> void { push_slot(a, v); }
+export function cuda_arg_i64(CudaArgs* a, i64 v) -> void { push_slot(a, v); }
+export function cuda_arg_f32(CudaArgs* a, float v) -> void { push_slot(a, bit_cast<u32>(v)); }
+export function cuda_arg_f64(CudaArgs* a, double v) -> void { push_slot(a, bit_cast<u64>(v)); }
+
+// The bits of argument i, as the driver will read them.
+export function cuda_arg_bits(const CudaArgs* a, i64 i) -> u64 { return a.slots[i]; }
+
+// Launches on the default stream; asynchronous: cuda_sync (or an event) waits for it.
+export function cuda_launch(const CudaKernel* k, CudaDim grid, CudaDim block, u32 shared_bytes,
+                            const CudaArgs* args) -> CudaResult<bool> {
+    return launch(k, grid, block, shared_bytes, args, null);
+}
+
+// Launches on `s` (captured into its graph while it is capturing).
+export function cuda_launch_on(const CudaKernel* k, CudaDim grid, CudaDim block, u32 shared_bytes,
+                               const CudaArgs* args, const CudaStream* s) -> CudaResult<bool> {
+    return launch(k, grid, block, shared_bytes, args, s.handle);
+}
+
+function launch(const CudaKernel* k, CudaDim grid, CudaDim block, u32 shared_bytes, const CudaArgs* args,
+                u8* stream) -> CudaResult<bool> {
+    const u8*<CUDA_MAX_ARGS> params;
+    for 0..args.count : i { params[i] =@ &args.slots[i]; }
+    const i32 code = cuLaunchKernel(k.handle, grid.x, grid.y, grid.z, block.x, block.y, block.z, shared_bytes,
+                                    stream, &params[0], null);
+    if (code != 0) {
+        // the launch's shape and what the kernel takes a thread, so a launch past the SM's
+        // registers or shared memory (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES) names its own cause
+        string what;
+        what << "cuLaunchKernel " << k.name << " (grid " << grid.x << "x" << grid.y << "x" << grid.z << ", block "
+             << block.x << "x" << block.y << "x" << block.z << ", dynamic shared " << shared_bytes;
+        const CudaResult<CudaKernelUse> u = cuda_kernel_use(k);
+        if (u.tag == CudaResult<CudaKernelUse>::ok) {
+            what << ", " << u.ok.registers << " registers, " << u.ok.local_bytes << " local bytes, "
+                 << u.ok.shared_bytes << " static shared";
+        }
+        what << ")";
+        return CudaResult<bool>::error(cuda_error_text(code, data(what)));
+    }
+    return CudaResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Graphs
+// ============================================================================
+
+// A graph captured from a stream's launches, instantiated: replayed by cuda_graph_launch, its
+// kernels and arguments as captured (the buffers' contents are read when it runs). Destroyed
+// when this drops; an unset one (exec null) has never been captured.
+export struct CudaGraph {
+    u8* graph;
+    u8* exec;
+}
+
+function CudaGraph(CudaGraph* src) -> CudaGraph = delete;
+
+destructor CudaGraph {
+    if (this.exec !=@ null) {
+        cuGraphExecDestroy(this.exec);
+        this.exec =@ null;
+    }
+    if (this.graph !=@ null) {
+        cuGraphDestroy(this.graph);
+        this.graph =@ null;
+    }
+}
+
+// Starts recording `s`'s launches instead of running them (this thread's only:
+// CU_STREAM_CAPTURE_MODE_THREAD_LOCAL); no synchronous copy or sync may come before
+// cuda_capture_end.
+export function cuda_capture_begin(const CudaStream* s) -> CudaResult<bool> {
+    return failed(cuStreamBeginCapture_v2(s.handle, 1), "cuStreamBeginCapture");
+}
+
+// Ends `s`'s capture: its launches since cuda_capture_begin as a graph, instantiated (none of
+// them has run).
+export function cuda_capture_end(const CudaStream* s) -> CudaResult<CudaGraph> {
+    CudaGraph g;
+    i32 code = cuStreamEndCapture(s.handle, &g.graph);
+    if (code != 0) { return CudaResult<CudaGraph>::error(cuda_error_text(code, "cuStreamEndCapture")); }
+    code = cuGraphInstantiateWithFlags(&g.exec, g.graph, 0);
+    if (code != 0) { return CudaResult<CudaGraph>::error(cuda_error_text(code, "cuGraphInstantiate")); }
+    return CudaResult<CudaGraph>::ok(move(g));
+}
+
+// Runs the graph's launches on `s`, in their captured order, after what is already on `s`.
+export function cuda_graph_launch(const CudaGraph* g, const CudaStream* s) -> CudaResult<bool> {
+    if (g.exec ==@ null) { return CudaResult<bool>::error("cuda_graph_launch: a graph never captured"); }
+    return failed(cuGraphLaunch(g.exec, s.handle), "cuGraphLaunch");
+}
+
+// ============================================================================
+// Events: timing, and streams that wait for each other
+// ============================================================================
+
+export struct CudaEvent {
+    u8* handle;
+}
+
+function CudaEvent(CudaEvent* src) -> CudaEvent = delete;
+
+destructor CudaEvent {
+    if (this.handle !=@ null) {
+        cuEventDestroy_v2(this.handle);
+        this.handle =@ null;
+    }
+}
+
+export function cuda_event() -> CudaResult<CudaEvent> {
+    CudaEvent e;
+    const i32 code = cuEventCreate(&e.handle, 0);
+    if (code != 0) { return CudaResult<CudaEvent>::error(cuda_error_text(code, "cuEventCreate")); }
+    return CudaResult<CudaEvent>::ok(move(e));
+}
+
+// Records the event on the default stream, after everything launched before it.
+export function cuda_record(CudaEvent* e) -> CudaResult<bool> {
+    return failed(cuEventRecord(e.handle, null), "cuEventRecord");
+}
+
+// Records the event on `s`, after everything launched on it before. While `s` captures, the record is
+// a point of its graph another stream can wait on (cuda_stream_wait): where work forks, or joins.
+export function cuda_record_on(CudaEvent* e, const CudaStream* s) -> CudaResult<bool> {
+    return failed(cuEventRecord(e.handle, s.handle), "cuEventRecord");
+}
+
+// Everything launched on `s` from now waits for the event's last record; the host does not. A stream
+// that waits on a capturing stream's event joins its capture: kernels launched on both run side by
+// side in the graph, until the capturing stream waits on the other's event.
+export function cuda_stream_wait(const CudaStream* s, const CudaEvent* e) -> CudaResult<bool> {
+    return failed(cuStreamWaitEvent(s.handle, e.handle, 0), "cuStreamWaitEvent");
+}
+
+// The host waits for what came before the event's last record.
+export function cuda_event_wait(const CudaEvent* e) -> CudaResult<bool> {
+    return failed(cuEventSynchronize(e.handle), "cuEventSynchronize");
+}
+
+// Milliseconds between two recorded events, waiting for the second.
+export function cuda_elapsed_ms(const CudaEvent* start, const CudaEvent* end) -> CudaResult<double> {
+    i32 code = cuEventSynchronize(end.handle);
+    if (code != 0) { return CudaResult<double>::error(cuda_error_text(code, "cuEventSynchronize")); }
+    float ms = 0.0;
+    code = cuEventElapsedTime(&ms, start.handle, end.handle);
+    if (code != 0) { return CudaResult<double>::error(cuda_error_text(code, "cuEventElapsedTime")); }
+    return CudaResult<double>::ok(ms);
+}

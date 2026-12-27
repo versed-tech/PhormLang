@@ -1,0 +1,387 @@
+// cublas.phorm -- cuBLASLt, NVIDIA's matrix-multiply library: D = alpha op(A) op(B) + beta C on
+// matrices in a card's memory, through an epilogue: a bias by column, GELU (its tanh form, PyTorch's
+// approximate='tanh') keeping its argument in aux, GELU's backward from aux with the bias's gradient
+// (D's column sums), or a plain product with one operand's sums over k (a bias's gradient beside a
+// weight's).
+//
+// Matrices are row-major here. A row-major X (ld) read as column-major is X^T, so a row-major
+// D = op(A) op(B) is asked of cuBLASLt as D^T = op(B)^T op(A)^T: B first, A second, m and n swapped.
+// In that view a bias by row of D^T is ours by column of D.
+//
+// Any CUDA 13 toolkit's, whose library has one name in every 13.x: on Windows the first on PATH, where
+// the toolkit's bin\x64 has to be; on Linux the system's libcublasLt.so.13. On a machine without it the
+// first call ends the program. cublaslt_present asks first.
+//
+// A product is planned at its first call: its descriptors and its algorithm, kept by everything but
+// the pointers' values, their alignments included. cuBLASLt offers several algorithms, fastest first
+// by its own estimate, and the first is taken. A program that knows better, from timings it has kept,
+// sets CublasLt's `choose`. Algorithms sum in different orders, so the choice decides the last bits
+// of a result, and a program that must repeat its bits must repeat its choices.
+//
+// Usage:
+//   import cublas;
+//   CublasLt lt = cublaslt_open()!;  // on the current context (cuda_open's)
+//   LtProduct p;                     // m, n, k, the transposes, types, leading dimensions, epilogue
+//   cublaslt_matmul(&lt, &p, a, b, c, d, 1.0, 0.0, 0, 0, &stream)!;   // device addresses (cuda_address)
+import result;
+import string;
+import array;
+import deque;
+import umap;
+import os;      // load_library
+import cuda;
+
+#from #if (PLATFORM == "Windows") "cublasLt64_13.dll" #else "libcublasLt.so.13" #endif {
+    extern function cublasLtCreate(u8** handle) -> i32;
+    extern function cublasLtDestroy(u8* handle) -> i32;
+    extern function cublasLtGetVersion() -> size_t;
+    extern function cublasLtGetStatusString(i32 status) -> char*;
+    extern function cublasLtMatmulDescCreate(u8** desc, i32 compute, i32 scale) -> i32;
+    extern function cublasLtMatmulDescDestroy(u8* desc) -> i32;
+    extern function cublasLtMatmulDescSetAttribute(u8* desc, i32 attr, const u8* buf, size_t bytes) -> i32;
+    extern function cublasLtMatrixLayoutCreate(u8** layout, i32 type, u64 rows, u64 cols, i64 ld) -> i32;
+    extern function cublasLtMatrixLayoutDestroy(u8* layout) -> i32;
+    extern function cublasLtMatmulPreferenceCreate(u8** pref) -> i32;
+    extern function cublasLtMatmulPreferenceDestroy(u8* pref) -> i32;
+    extern function cublasLtMatmulPreferenceSetAttribute(u8* pref, i32 attr, const u8* buf, size_t bytes) -> i32;
+    extern function cublasLtMatmulAlgoGetHeuristic(u8* handle, u8* desc, u8* a, u8* b, u8* c, u8* d, u8* pref,
+                                                   i32 requested, u8* results, i32* returned) -> i32;
+    extern function cublasLtMatmul(u8* handle, u8* desc, const float* alpha, u64 a, u8* adesc, u64 b, u8* bdesc,
+                                   const float* beta, u64 c, u8* cdesc, u64 d, u8* ddesc, const u8* algo, u64 work,
+                                   size_t work_bytes, u8* stream) -> i32;
+}
+
+// Element types (cudaDataType).
+export const i32 LT_F32 = 0;
+export const i32 LT_F16 = 2;
+export const i32 LT_BF16 = 14;
+
+// Epilogues (cublasLtEpilogue_t).
+export const i32 LT_EPI_NONE = 1;
+export const i32 LT_EPI_BIAS = 4;     // plus a bias by column (of the bias type)
+export const i32 LT_EPI_GELU_AUX_BIAS = 164;  // D = GELU(product + bias), aux = its argument
+export const i32 LT_EPI_DGELU_BGRAD = 208;    // D = product GELU'(aux); the bias pointer takes D's column sums
+// D = product, and the bias pointer takes one operand's sums over k: op(A)'s, m of them, or op(B)'s, n of
+// them. cuBLASLt gives them only for an operand stored with k as its rows (ta for A, no tb for B). Its
+// own names are the other way round, its B being our A.
+export const i32 LT_EPI_BGRAD_A = 512;
+export const i32 LT_EPI_BGRAD_B = 256;
+
+const i32 COMPUTE_32F = 68;         // cublasComputeType_t: float accumulation
+const i32 DESC_TRANSA = 3;          // cublasLtMatmulDescAttributes_t
+const i32 DESC_TRANSB = 4;
+const i32 DESC_EPILOGUE = 7;
+const i32 DESC_BIAS_POINTER = 8;
+const i32 DESC_AUX_POINTER = 11;
+const i32 DESC_AUX_LD = 12;
+const i32 DESC_AUX_DATA_TYPE = 22;
+const i32 DESC_BIAS_DATA_TYPE = 26;
+const i32 PREF_MAX_WORKSPACE = 1;   // cublasLtMatmulPreferenceAttributes_t
+const i32 PREF_ALIGN_A = 5;         // .. _B 6, _C 7, _D 8: the least alignment the algorithm may assume
+
+// The workspace cuBLASLt may use: 32 MiB, PyTorch's default on Hopper and later.
+const size_t LT_WORKSPACE = 32 * 1024 * 1024;
+
+// The most algorithms cuBLASLt is asked for.
+const i32 LT_CANDIDATES = 8;
+
+// What a product is, apart from its pointers and scalars, in our row-major terms: D (m x n, ldd) =
+// op(A) (m x k) op(B) (k x n) (+ beta C, m x n, ldc). ta: A is stored k x m (lda its row's stride), else
+// m x k; tb: B is stored n x k, else k x n. bias_type for the epilogues with a bias; aux (m x n, ldaux,
+// aux_type; ldaux a multiple of 8) for the GELU ones.
+export struct LtProduct {
+    i64 m;
+    i64 n;
+    i64 k;
+    bool ta;
+    bool tb;
+    i32 a_type;
+    i64 lda;
+    i32 b_type;
+    i64 ldb;
+    i32 c_type;
+    i64 ldc;
+    i32 d_type;
+    i64 ldd;
+    i32 epilogue;
+    i32 bias_type;
+    i32 aux_type;
+    i64 ldaux;
+}
+
+function has_bias(i32 epilogue) -> bool { return epilogue != LT_EPI_NONE; }
+function has_aux(i32 epilogue) -> bool { return epilogue == LT_EPI_GELU_AUX_BIAS || epilogue == LT_EPI_DGELU_BGRAD; }
+
+// cublasLtMatmulHeuristicResult_t: the algorithm and what it needs.
+export struct LtHeuristic {
+    u64<8> algo;
+    size_t workspace;
+    i32 state;
+    float waves;
+    i32<4> reserved;
+}
+
+// A planned product: its descriptors, which it owns, and algorithm.
+export struct LtPlan {
+    u8* desc;
+    u8* a;
+    u8* b;
+    u8* c;
+    u8* d;
+    LtHeuristic h;
+}
+
+function LtPlan(LtPlan* src) -> LtPlan = delete;
+
+destructor LtPlan {
+    if (this.desc !=@ null) { cublasLtMatmulDescDestroy(this.desc); }
+    if (this.a !=@ null) { cublasLtMatrixLayoutDestroy(this.a); }
+    if (this.b !=@ null) { cublasLtMatrixLayoutDestroy(this.b); }
+    if (this.c !=@ null) { cublasLtMatrixLayoutDestroy(this.c); }
+    if (this.d !=@ null) { cublasLtMatrixLayoutDestroy(this.d); }
+}
+
+// A product's operands and scalars, one call's (cublaslt_matmul's).
+export struct LtArgs {
+    u64 a;
+    u64 b;
+    u64 c;
+    u64 d;
+    float alpha;
+    float beta;
+    u64 bias;
+    u64 aux;
+}
+
+// Where products run: the library's handle and its workspace's address.
+export struct LtPlace {
+    u8* handle;
+    u64 work;
+}
+
+// What cuBLASLt offers for a product at its first call, for CublasLt's `choose`: valid during that
+// call alone.
+export struct LtOffer {
+    string key;             // the product: its shape, types, strides, epilogue and alignments
+    i32[] places;           // each offered algorithm's place in cuBLASLt's order, from 0
+    size_t d_bytes;         // what the product's D spans
+    LtHeuristic[] offered;
+    LtPlace place;
+    LtPlan* plan;
+    const LtProduct* product;
+    const LtArgs* args;
+}
+
+// The library's handle, its workspace and the products planned so far (by key, their index).
+export struct CublasLt {
+    u8* handle;
+    CudaBuffer work;
+    deque<LtPlan> plans;
+    umap<string, i64> index;
+    // The index into places of the algorithm to take, asked once a product. Unset (null), the first.
+    // It may run them (cublaslt_try). A closure that keeps state keeps it from call to call.
+    closure(const LtOffer*) -> CudaResult<i64> choose;
+}
+
+function CublasLt(CublasLt* src) -> CublasLt = delete;
+
+destructor CublasLt {
+    clear(this.plans);
+    if (this.handle !=@ null) {
+        cublasLtDestroy(this.handle);
+        this.handle =@ null;
+    }
+}
+
+function lt_failed(i32 status, const char* what) -> CudaResult<bool> {
+    if (status == 0) { return CudaResult<bool>::ok(true); }
+    string msg;
+    msg << what << ": " << cublasLtGetStatusString(status) << " (" << status << ")";
+    return CudaResult<bool>::error(msg);
+}
+
+// Whether this machine has the library: nothing else here may be called when not.
+export function cublaslt_present() -> bool {
+    #if (PLATFORM == "Windows")
+        return load_library("cublasLt64_13.dll");
+    #else
+        return load_library("libcublasLt.so.13");
+    #endif
+}
+
+// cuBLASLt's version (major 10000 + minor 100 + patch).
+export function cublaslt_version() -> size_t { return cublasLtGetVersion(); }
+
+// The library opened on the current context (cuda_open's), with its workspace.
+export function cublaslt_open() -> CudaResult<CublasLt> {
+    CublasLt lt;
+    lt_failed(cublasLtCreate(&lt.handle), "cublasLtCreate")!;
+    lt.work = cuda_alloc(LT_WORKSPACE)!;
+    return CudaResult<CublasLt>::ok(move(lt));
+}
+
+function set_desc(u8* desc, i32 attr, const u8* v, size_t bytes) -> CudaResult<bool> {
+    return lt_failed(cublasLtMatmulDescSetAttribute(desc, attr, v, bytes), "cublasLtMatmulDescSetAttribute");
+}
+
+function set_i32(u8* desc, i32 attr, i32 v) -> CudaResult<bool> { return set_desc(desc, attr, &v, 4); }
+
+// A column-major layout of a row-major matrix stored rows x cols (ld): cols x rows at ld.
+function layout_of(i32 type, i64 rows, i64 cols, i64 ld) -> CudaResult<u8*> {
+    u8* l = null;
+    lt_failed(cublasLtMatrixLayoutCreate(&l, type, cols, rows, ld), "cublasLtMatrixLayoutCreate")!;
+    return CudaResult<u8*>::ok(l);
+}
+
+// The largest power of two up to 256 dividing address a: what an algorithm may assume of it.
+function alignment_of(u64 a) -> u32 {
+    u32 al = 256;
+    while (al > 1 && a % al != 0) { al /= 2; }
+    return al;
+}
+
+// One run of p (planned as pl) with x's operands, by algorithm h, on `stream` (null the default).
+function run_with(const LtPlace* at, LtPlan* pl, const LtProduct* p, const LtArgs* x, const LtHeuristic* h, u8* stream)
+    -> CudaResult<bool> {
+    if (has_bias(p.epilogue)) { set_desc(pl.desc, DESC_BIAS_POINTER, &x.bias, 8)!; }
+    if (has_aux(p.epilogue)) { set_desc(pl.desc, DESC_AUX_POINTER, &x.aux, 8)!; }
+    return lt_failed(cublasLtMatmul(at.handle, pl.desc, &x.alpha, x.b, pl.a, x.a, pl.b, &x.beta, x.c, pl.c, x.d, pl.d, h,
+                                    at.work, LT_WORKSPACE, stream), "cublasLtMatmul");
+}
+
+function place_of(const CublasLt* lt) -> LtPlace {
+    LtPlace at;
+    at.handle =@ lt.handle;
+    at.work = cuda_address(&lt.work, 0);
+    return at;
+}
+
+// Runs the product by the offer's algorithm i on the default stream, with its own operands but D at
+// `d`, which holds o.d_bytes: so a product that adds into its output leaves it as it was. The bias's
+// gradient and GELU's aux are written, as the product's own run writes them again.
+export function cublaslt_try(const LtOffer* o, i64 i, u64 d) -> CudaResult<bool> {
+    LtArgs x = *o.args;
+    x.d = d;
+    return run_with(&o.place, o.plan, o.product, &x, &o.offered[i], null);
+}
+
+// p's descriptors into pl, which owns each from when it is made. In cuBLASLt's column-major terms
+// D^T (n x m) = op(B)^T op(A)^T, B the first operand (stored k x n: op N; stored n x k: op T) and A
+// the second (stored m x k: op N; k x m: op T).
+function describe(LtPlan* pl, const LtProduct* p) -> CudaResult<bool> {
+    lt_failed(cublasLtMatmulDescCreate(&pl.desc, COMPUTE_32F, LT_F32), "cublasLtMatmulDescCreate")!;
+    set_i32(pl.desc, DESC_TRANSA, p.tb ? 1 : 0)!;
+    set_i32(pl.desc, DESC_TRANSB, p.ta ? 1 : 0)!;
+    set_i32(pl.desc, DESC_EPILOGUE, p.epilogue)!;
+    if (has_bias(p.epilogue)) { set_i32(pl.desc, DESC_BIAS_DATA_TYPE, p.bias_type)!; }
+    if (has_aux(p.epilogue)) {
+        set_i32(pl.desc, DESC_AUX_DATA_TYPE, p.aux_type)!;
+        set_desc(pl.desc, DESC_AUX_LD, &p.ldaux, 8)!;
+    }
+    pl.a =@ (p.tb ? layout_of(p.b_type, p.n, p.k, p.ldb) : layout_of(p.b_type, p.k, p.n, p.ldb))!;
+    pl.b =@ (p.ta ? layout_of(p.a_type, p.k, p.m, p.lda) : layout_of(p.a_type, p.m, p.k, p.lda))!;
+    pl.c =@ layout_of(p.c_type, p.m, p.n, p.ldc)!;
+    pl.d =@ layout_of(p.d_type, p.m, p.n, p.ldd)!;
+    return CudaResult<bool>::ok(true);
+}
+
+// The algorithms cuBLASLt offers for o's plan, with operands aligned as given, into o.
+function ask_offer(LtOffer* o, const u32<4> align) -> CudaResult<bool> {
+    u8* pref = null;
+    lt_failed(cublasLtMatmulPreferenceCreate(&pref), "cublasLtMatmulPreferenceCreate")!;
+    const u64 ws = LT_WORKSPACE;
+    i32 code = cublasLtMatmulPreferenceSetAttribute(pref, PREF_MAX_WORKSPACE, &ws, 8);
+    for i32(0)..i32(4) : q {
+        if (code == 0) { code = cublasLtMatmulPreferenceSetAttribute(pref, PREF_ALIGN_A + q, &align[q], 4); }
+    }
+    LtHeuristic<LT_CANDIDATES> found;
+    i32 returned = 0;
+    const bool prefs = code == 0;
+    if (prefs) {
+        const LtPlan* pl = o.plan;
+        code = cublasLtMatmulAlgoGetHeuristic(o.place.handle, pl.desc, pl.a, pl.b, pl.c, pl.d, pref, LT_CANDIDATES, &found[0], &returned);
+    }
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (code != 0) {
+        string what;
+        what << "cublaslt plan (" << (prefs ? "heuristic" : "preferences") << ") for " << o.key;
+        return lt_failed(code, data(what));
+    }
+    for i32(0)..returned : i {
+        if (found[i].state != 0) { continue; }
+        push(o.offered, found[i]);
+        push(o.places, i);
+    }
+    if (len(o.offered) == 0) { return CudaResult<bool>::error("cublaslt: no algorithm for the product " + o.key); }
+    return CudaResult<bool>::ok(true);
+}
+
+// p's plan for x's operands' alignments (cuBLASLt's first operand is our B, its second our A), made
+// at the first call: its index.
+function planned(CublasLt* lt, const LtProduct* p, const LtArgs* x) -> CudaResult<i64> {
+    const u32<4> align = [alignment_of(x.b), alignment_of(x.a), alignment_of(x.c), alignment_of(x.d)];
+    string key;
+    key << p.m << "," << p.n << "," << p.k << "," << p.ta << p.tb << "," << p.a_type << ":" << p.lda << ","
+        << p.b_type << ":" << p.ldb << "," << p.c_type << ":" << p.ldc << "," << p.d_type << ":" << p.ldd << ","
+        << p.epilogue << "," << p.bias_type << "," << p.aux_type << ":" << p.ldaux << ","
+        << align[0] << ":" << align[1] << ":" << align[2] << ":" << align[3];
+    i64 at = 0;
+    if (try_get(lt.index, key, &at)) { return CudaResult<i64>::ok(at); }
+    LtPlan plan;
+    describe(&plan, p)!;
+    LtOffer o;
+    o.key = key;
+    o.d_bytes = ((p.m - 1) * p.ldd + p.n) * (p.d_type == LT_F32 ? 4 : 2);
+    o.place = place_of(lt);
+    o.plan =@ &plan;
+    o.product =@ p;
+    o.args =@ x;
+    ask_offer(&o, align)!;
+    i64 take = 0;
+    if (lt.choose !=@ null) {
+        take = lt.choose(&o)!;
+        if (take < 0 || take >= i64(len(o.offered))) {
+            return CudaResult<i64>::error("cublaslt: `choose` took none of those offered for " + key);
+        }
+    }
+    plan.h = o.offered[take];
+    at = len(lt.plans);
+    LtPlan* kept = push_back(lt.plans);
+    *kept = move(plan);
+    set(lt.index, key, at);
+    return CudaResult<i64>::ok(at);
+}
+
+function args_of(u64 a, u64 b, u64 c, u64 d, float alpha, float beta, u64 bias, u64 aux) -> LtArgs {
+    LtArgs x;
+    x.a = a;
+    x.b = b;
+    x.c = c;
+    x.d = d;
+    x.alpha = alpha;
+    x.beta = beta;
+    x.bias = bias;
+    x.aux = aux;
+    return x;
+}
+
+// D = alpha op(A) op(B) + beta C through p's epilogue, p's shape; a, b, c, d, bias and aux device
+// addresses (cuda_address's; c may be d; bias and aux 0 where the epilogue takes none). On stream s,
+// captured into its graph while it is capturing.
+export function cublaslt_matmul(CublasLt* lt, const LtProduct* p, u64 a, u64 b, u64 c, u64 d, float alpha, float beta,
+                                u64 bias, u64 aux, const CudaStream* s) -> CudaResult<bool> {
+    const LtArgs x = args_of(a, b, c, d, alpha, beta, bias, aux);
+    LtPlan* pl = at(lt.plans, planned(lt, p, &x)!);
+    const LtPlace where_ = place_of(lt);
+    return run_with(&where_, pl, p, &x, &pl.h, s.handle);
+}
+
+// cublaslt_matmul's plan for these operands made, the product not run: what a product first run in a
+// graph's capture needs before it, where `choose` runs the algorithms (a capture forbids the default
+// stream).
+export function cublaslt_plan(CublasLt* lt, const LtProduct* p, u64 a, u64 b, u64 c, u64 d, float alpha, float beta,
+                              u64 bias, u64 aux) -> CudaResult<bool> {
+    const LtArgs x = args_of(a, b, c, d, alpha, beta, bias, aux);
+    planned(lt, p, &x)!;
+    return CudaResult<bool>::ok(true);
+}

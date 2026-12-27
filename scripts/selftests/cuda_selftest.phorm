@@ -1,0 +1,48 @@
+// Self-test: the cuda module without a GPU. No driver call is made but cuda_present's own, so it runs
+// everywhere, and cuda is compiled everywhere; cuda_gpu_selftest is the module against a GPU.
+//
+// What a launch hands the driver is checked: the driver reads the low bytes of an argument's slot for
+// a 4-byte parameter, so a negative i32 must be its 32-bit pattern, zero above, and a float its IEEE
+// bits. And what is refused before the driver sees it.
+import cuda;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    CudaArgs a;
+    cuda_arg_i32(&a, -2);
+    cuda_arg_u32(&a, 4000000000);
+    cuda_arg_i64(&a, i64(-3));
+    cuda_arg_f32(&a, 1.5);
+    cuda_arg_f64(&a, -0.25);
+    fails += eq_i64("arg count", a.count, 5);
+    fails += eq_u64("i32 -2 is its 32-bit pattern, zero above", cuda_arg_bits(&a, 0), 0xFFFFFFFE);
+    fails += eq_u64("u32 keeps all 32 bits", cuda_arg_bits(&a, 1), 4000000000);
+    fails += eq_u64("i64 -3 is its 64-bit pattern", cuda_arg_bits(&a, 2), 0xFFFFFFFFFFFFFFFD);
+    fails += eq_u64("f32 1.5 is its IEEE bits", cuda_arg_bits(&a, 3), f32_bits(1.5));
+    fails += eq_u64("f64 -0.25 is its IEEE bits", cuda_arg_bits(&a, 4), f64_bits(-0.25));
+
+    const CudaDim d = CudaDim(3, 2, 1);
+    fails += eq_u64("dim x", d.x, 3);
+    fails += eq_u64("dim y", d.y, 2);
+    fails += eq_u64("dim z", d.z, 1);
+
+    // A buffer that holds a window of a larger space: a kernel's pointer is the space's start, and an
+    // address inside the window is the window's. The buffer is made up, so its destructor is kept off it.
+    CudaBuffer b;
+    b.ptr = 100000;
+    b.bytes = 64;
+    b.shift = 256;
+    CudaArgs w;
+    cuda_arg_buffer(&w, &b);
+    cuda_arg_at(&w, &b, 260);
+    fails += eq_u64("a window's kernel pointer is its space's start", cuda_arg_bits(&w, 0), 99744);
+    fails += eq_u64("an address in the window", cuda_arg_bits(&w, 1), 100004);
+    fails += eq_u64("the window's end is an address", cuda_address(&b, 320), 100064);
+    b.ptr = 0;
+
+    // Whether there is a GPU or not, asking is safe, and says the same twice.
+    fails += eq_b("cuda_present asked twice", cuda_present(), cuda_present());
+    return fails;
+}
