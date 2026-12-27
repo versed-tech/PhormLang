@@ -18,7 +18,7 @@
 import array;
 import fs;
 import ftp;
-import io;
+import net;
 import optional;
 import os_crypto;
 import process;    // current_process_id

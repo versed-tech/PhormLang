@@ -1,0 +1,62 @@
+// io_read_to_end_selftest.phorm -- an actor that reads a socket to its end is told of the end, when the
+// other side has only closed the half it sends on and waits for an answer.
+//
+// The order is what matters, on Linux: the actor has waited for this socket before (so it is
+// registered for events), and the rest of the data and the end are both there by the time it reads
+// again. They are then one event, and the read after the last data has none of its own to wait for.
+import array;
+import atomic;
+import net;
+import string;
+import testkit;
+
+const int REST = 300007;    // more than one read takes
+
+atomic<i32> g_total, g_ended, g_done;
+
+actor reader(int listening) {
+    Socket client = accept(Socket::handle(listening));
+    u8<4096> first;
+    SocketRW r = io_read_tmo(client, begin(first), len(first), 5000);    // parks: nothing was sent yet
+    store(&g_total, r.tag == SocketRW::bytes ? r.bytes : 0);
+    io_write_all(client, "go", 2);
+    actor_sleep_ms(100);    // the rest and the end arrive
+    u8[] buf;
+    resize(buf, 1048576);
+    while (true) {
+        r = io_read_tmo(client, begin(buf), len(buf), 3000);
+        if (r.tag != SocketRW::bytes) { break; }
+        if (r.bytes == 0) {
+            store(&g_ended, 1);
+            break;
+        }
+        fetch_add(&g_total, r.bytes);
+    }
+    io_write_all(client, "all", 3);
+    close_socket(client);
+    store(&g_done, 1);
+}
+
+function main() -> int {
+    Socket listening = listen_on("127.0.0.1", 0);
+    spawn(reader, listening.handle);
+    Socket s = connect("127.0.0.1", local_port(listening));
+    sleep_ms(50);    // the reader waits
+    io_write_all(s, "first", 5);
+    u8<16> answer;
+    io_read_tmo(s, begin(answer), 2, 5000);
+    string rest;
+    resize(&rest, REST, 'x');
+    io_write_all(s, data(rest), len(rest));
+    shutdown_socket(s, 1);
+    const SocketRW r = io_read_tmo(s, begin(answer), len(answer), 5000);
+    while (load(&g_done) == 0) { sleep_ms(5); }
+    close_socket(s);
+    close_socket(listening);
+
+    int bad = eq_i("all of it", load(&g_total), REST + 5);
+    bad += eq_i("and its end", load(&g_ended), 1);
+    bad += eq_i("answered", r.tag == SocketRW::bytes ? r.bytes : -1, 3);
+    if (bad == 0) { print("[OK] io_read_to_end"); }
+    return bad;
+}

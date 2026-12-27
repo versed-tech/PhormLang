@@ -795,3 +795,13 @@ export function hmac(HashKind h, const string key, const string message) -> Cryp
     inner << message;
     return digest(h, outer << digest(h, inner)!);
 }
+
+// Whether `given` is `secret`, in a time that tells nobody how much of it was right, nor how long it
+// is: their hashes are compared, every byte of them.
+export function same_secret(const string given, const string secret) -> bool {
+    const CryptoResult<string> a = digest(HashKind::sha256, given), b = digest(HashKind::sha256, secret);
+    if (a.tag == CryptoResult<string>::error || b.tag == CryptoResult<string>::error) { return false; }
+    int differ = 0;
+    for 0..len(a.ok) : i { differ |= u8(a.ok[i]) ^ u8(b.ok[i]); }
+    return differ == 0;
+}

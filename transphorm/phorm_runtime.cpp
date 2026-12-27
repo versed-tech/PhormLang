@@ -2312,6 +2312,7 @@ void Runtime::demandCharging(ISymbol module, ChargingBuilt& built) {
 }
 
 void Runtime::awaitCharging(ChargingBuilt& built) {
+    PROFILE("Backend::awaitActorBuilds");
     WorkStealingPool::instance().helpUntil(
         [&built] { return built.pending.load(std::memory_order_acquire) == 0; });
     std::exception_ptr failure;
@@ -2721,6 +2722,7 @@ bool Runtime::demandChargingAtLink(ISymbol module) {
 void Runtime::linkActorChargingVersions(IR& ir) {
     static const bool on = kActorModuleCharging.asBool();
     if (!on) return;
+    PROFILE("Backend::linkActorVersions");
     // This compile's own actor code: imported bodies arrive pipelined and are not visited. By index:
     // a specialization's charging version is generated into ir.functions while this walks it.
     auto forEachActorFunction = [&](const auto& visit) {
@@ -2828,7 +2830,7 @@ void Runtime::linkActorChargingVersions(IR& ir) {
     // build is demanded for one version and may hold an indirect call in another this program never
     // links). An inert target (rule 1, as for a direct call) keeps no version: its version could not
     // differ, and a dispatch with none calls the plain function.
-    while (linksActorDispatch(ir)) {
+    while (linksActorDispatch(ir, callables)) {
         std::vector<const CallableInfo*> roots;
         const std::vector<const CallableInfo*> takenNow = addressTakenCallables(ir, callables);
         auto wanted = [](const CallableInfo* taken) {

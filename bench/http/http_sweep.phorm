@@ -40,7 +40,7 @@
 // largest --workers value.
 // =============================================================================
 
-import io;
+import net;
 import string;
 import array;
 import optional;

@@ -15,7 +15,7 @@
 //
 // spawn<128>: a TLS handshake overflows the default 16 KB fiber stack.
 import std;
-import io;
+import net;
 import os;
 import process;
 import datetime;

@@ -12,7 +12,7 @@
 // Argv: optional iteration count (default 500). Optional payload size
 // in bytes (default 16). Optional port (default 9001).
 
-import io;
+import net;
 import string;
 import sha1;
 import encoding;

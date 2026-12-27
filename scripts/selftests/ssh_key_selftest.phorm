@@ -86,6 +86,17 @@ function known(const char* list) -> int {
     return bad;
 }
 
+function authorized() -> int {
+    const string ed = public_blob("ed25519"), rsa = public_blob("rsa"), p256 = public_blob("p256");
+    const string text = "# mine\n\n" + file("ed25519.pub") + "no-pty,command=\"ls\" " + file("rsa.pub") + "#" + file("p256.pub");
+    int bad = ok("a key in the list", ssh_authorized(text, ed));
+    bad += ok("with a carriage return", ssh_authorized(trim(file("p256.pub")) + "\r\n", p256));
+    bad += ok("one with options", !ssh_authorized(text, rsa));
+    bad += ok("one in a remark", !ssh_authorized(text, p256));
+    bad += ok("an empty list, and no key", !ssh_authorized("", ed) && !ssh_authorized(text, ""));
+    return bad;
+}
+
 function main() -> int {
     int bad = key("ed25519", "") + key("p256", "") + key("p384", "") + key("p521", "") + key("rsa", "") + key("rsa_pem", "");
     bad += key("ed25519_pass", "correct horse");
@@ -97,7 +108,7 @@ function main() -> int {
     bad += refused("another kind", ssh_key("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----", ""), "ssh-keygen -p");
     bad += refused("a file that is not there", ssh_key_file("scripts/testdata/ssh/none", ""), "none");
     bad += eq_s("a fingerprint", ssh_fingerprint(public_blob("ed25519")), "SHA256:mFPA6UqXS5rOtIuy4ux9NNJOD8nFmKwnSbkI3kyVSoA");
-    bad += known("known_hosts") + known("known_hosts_hashed");
+    bad += known("known_hosts") + known("known_hosts_hashed") + authorized();
     // RFC 4231's second test.
     bad += eq_s("HMAC", hex_encode(must(hmac(HashKind::sha256, "Jefe", "what do ya want for nothing?"))),
                 "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");

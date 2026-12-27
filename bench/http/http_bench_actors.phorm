@@ -16,7 +16,7 @@
 
 import httpload;
 import http_proto;
-import io;
+import net;
 import args;
 
 struct UrlInfo {

@@ -32,7 +32,8 @@ import string;
 import array;
 import result;
 import optional;
-import io;
+import fs;
+import net;
 import os;          // parse_int
 import datetime;
 import parsing;     // is_digit

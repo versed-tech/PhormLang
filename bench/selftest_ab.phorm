@@ -55,7 +55,6 @@
 //   - What this corpus CAN answer is the aggregate, and only once the blocking
 //     tests are out. Even then it is weighted: one long test can be half the
 //     compute-bound total, and then the headline is mostly its number.
-import io;
 import string;
 import array;
 import umap;

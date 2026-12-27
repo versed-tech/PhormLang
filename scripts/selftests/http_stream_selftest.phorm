@@ -22,7 +22,6 @@ import webclient;
 import http_proto;
 import sse;
 import thread;
-import io;
 import loopback_server;
 
 const int PIECES = 200;

@@ -43,7 +43,7 @@ import omap;
 import oset;
 
 // --- I/O (kernel32 / ws2_32 / libc -- always shipped) ---
-import io;
+import net;
 
 // --- language-feature support ---
 import comprehension;

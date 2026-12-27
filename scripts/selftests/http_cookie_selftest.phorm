@@ -15,7 +15,6 @@ import webserver;
 import webclient;
 import http_proto;
 import thread;
-import io;
 import loopback_server;
 
 function _login(HttpRequestView req) -> HttpResponse {

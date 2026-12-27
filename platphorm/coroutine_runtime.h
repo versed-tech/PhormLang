@@ -71,7 +71,7 @@ struct CoroutineContext {
 
     // Body's RBP captured by phorm_coro_set_suspend at every suspend-
     // id write. Equals the body's frame regardless of suspend depth
-    // (covers indirect suspends through io module wrappers); see the
+    // (covers indirect suspends through net module wrappers); see the
     // matching ActorState::frameRbp comment.
     void* frameRbp = nullptr;
 

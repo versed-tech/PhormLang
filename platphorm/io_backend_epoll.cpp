@@ -147,6 +147,10 @@ struct EpollFdSlot {
     // the same way). Any edge since makes the mark stale; the submit's recheck of the edge
     // under the lock covers bytes that landed after the short transfer.
     std::atomic<uint64_t> drainedAt[2];
+    // The peer closed its half, or the connection is over: no edge need come after the one that
+    // said so, which may have been the last bytes' too, so a short transfer marks nothing drained
+    // from then on. Set before that edge is counted, so a try that saw the edge sees this.
+    std::atomic<bool> peerEnded{false};
     ActorIoOp* head[2] = {nullptr, nullptr};
     ActorIoOp* tail[2] = {nullptr, nullptr};
     EpollFdSlot() {
@@ -156,9 +160,10 @@ struct EpollFdSlot {
             drainedAt[d].store(0, std::memory_order_relaxed);
         }
     }
-    // A new socket on this fd number: nothing is known drained.
+    // A new socket on this fd number: nothing is known drained, or ended.
     void forgetDrained() {
         for (int d = 0; d < 2; ++d) drainedAt[d].store(0, std::memory_order_relaxed);
+        peerEnded.store(false, std::memory_order_relaxed);
     }
 };
 
@@ -657,8 +662,10 @@ int64_t IoBackend::actorTransferTry(ActorIoOp* op, int fd, void* buf, size_t siz
     }
     const int64_t r = endTry(s, kind, transferNow(fd, buf, size, write));
     // Fewer bytes than asked: the fd had no more at that moment. Not on 0 (end of stream: a read
-    // there answers 0 again, and no edge would come to wake one that waited instead).
-    if (r > 0 && static_cast<size_t>(r) < size) s.drainedAt[dir].store(op->edge + 1, std::memory_order_relaxed);
+    // there answers 0 again, and no edge would come to wake one that waited instead), nor once the
+    // peer has ended, whose edge may be the one these bytes came with.
+    if (r > 0 && static_cast<size_t>(r) < size && !s.peerEnded.load(std::memory_order_relaxed))
+        s.drainedAt[dir].store(op->edge + 1, std::memory_order_relaxed);
     return r;
 }
 
@@ -778,7 +785,7 @@ bool IoBackend::cancelSocketIo(SocketHandle sock) {
 
 // Milliseconds a wait in `events`' direction may take, from the fd's own
 // SO_RCVTIMEO/SO_SNDTIMEO, or -1 for "no bound". The kernel option is the only
-// source of truth: io.phorm's set_recv_timeout calls setsockopt directly, so
+// source of truth: net.phorm's set_recv_timeout calls setsockopt directly, so
 // there is no runtime-side copy of the deadline to consult.
 static int fdWaitBudgetMs(int fd, short events) {
     const int optname = (events & POLLOUT) != 0 ? SO_SNDTIMEO : SO_RCVTIMEO;
@@ -963,6 +970,7 @@ int IoBackend::doPoll(std::vector<IoCompletion>& completions, int timeoutMs) {
                 EpollFdSlot& s = slotFor(fd);
                 std::lock_guard<SlotLock> g(s.lock);
                 if (s.gen.load(std::memory_order_relaxed) != gen) continue;   // closed since
+                if (ev & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) s.peerEnded.store(true, std::memory_order_relaxed);
                 for (int d = 0; d < 2; ++d) {
                     if (!ready[d]) continue;
                     addUnderSlotLock(s.edges[d], uint64_t(1));

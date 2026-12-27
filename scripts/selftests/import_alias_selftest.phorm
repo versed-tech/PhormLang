@@ -6,6 +6,15 @@ import math;
 import testkit;
 import math as m;
 import alias_dep_mod;
+import alias_dep_mod as dep;
+
+// A type through the alias, in each place a type is written: a parameter, a return type, a
+// field, a global, a local, a literal, an enum's variant and a buffer's length.
+struct Holds { dep.AliasDepPoint at; };
+dep.AliasDepPoint g_at;
+dep.AliasDepBox<int> g_box;
+function across(const dep.AliasDepPoint* p) -> int { return p.x - p.y; }
+function mirrored(dep.AliasDepPoint p) -> dep.AliasDepPoint { return dep.AliasDepPoint{p.y, p.x}; }
 
 function main() -> int {
     int fails = 0;
@@ -17,5 +26,25 @@ function main() -> int {
     fails += eq_i("function as a value through the alias", int(f(0.0) * 1000.0), 1000);
     fails += eq_i("constant through the alias", int(m.PI * 1000.0), 3141);
     fails += eq_i("a module that imports under an alias", int(alias_dep_cos0() * 1000.0), 1000);
+    dep.AliasDepPoint a = dep.AliasDepPoint{9, 4};
+    fails += eq_i("a local and a parameter of a type through the alias", across(&a), 5);
+    dep.AliasDepPoint b = mirrored(a);
+    fails += eq_i("a type through the alias as a return type", across(&b), -5);
+    dep.AliasDepPoint[] many;
+    push(many, a);
+    fails += eq_i("an array of one", many[0].x, 9);
+    Holds h;
+    h.at = a;
+    g_at = b;
+    fails += eq_i("a field and a global", h.at.x + g_at.x, 13);
+    dep.AliasDepSide side = dep.AliasDepSide::right;
+    fails += ok("an enum's variant", side == dep.AliasDepSide::right && side != AliasDepSide::left);
+    int<dep.ALIAS_DEP_COUNT> buffer;
+    fails += eq_z("a constant through the alias as a buffer's length", len(buffer), 3);
+    dep.AliasDepBox<int> box;
+    box.value = 6;
+    alias_dep_mod.AliasDepBox<int> same = box;
+    g_box.value = same.value + 1;
+    fails += eq_i("a generic type, through the alias and the module's own name", box.value * g_box.value, 42);
     return fails;
 }

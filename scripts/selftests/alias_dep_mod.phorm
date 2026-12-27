@@ -5,3 +5,9 @@
 import std;
 import math as m;
 export function alias_dep_cos0() -> double { return m.cos(0.0); }
+
+// Types and a constant the test reaches through its own alias for this module.
+export struct AliasDepPoint { int x, y; };
+export enum AliasDepSide { left, right }
+export struct<T> AliasDepBox { T value; };
+export const int ALIAS_DEP_COUNT = 3;

@@ -1,0 +1,635 @@
+// ssh_link.phorm -- an SSH conversation as both of its sides hold it (RFC 4253 and 4254): packets,
+// keys agreed on and changed, and the one channel. The ssh module is the client on top of it,
+// ssh_server the server; a program imports one of those.
+//
+// ONE WAY TO DO EACH THING, and only ways that are safe today: keys agreed on with Curve25519, or on
+// the curve P-256; AES-GCM; Ed25519, ECDSA, or RSA with SHA-2. Another side that has none of them is
+// refused with what it does have.
+
+import array;
+import net;
+import os_crypto;
+import os_random;
+import result;
+import ssh_key;
+import ssh_wire;
+import string;
+
+export enum SshSide : u8 { client, server };
+
+// One direction's encryption. The nonce counts the packets up in its last eight bytes.
+export struct SshCipher {
+    AesGcm key;
+    u8<12> nonce;
+    bool on;
+};
+
+export struct Ssh {
+    SshSide side;
+    OwnedSocket sock;
+    int timeout_ms;         // how long the other side may be silent
+    u64 rekey_after;        // bytes either way after which new keys are agreed on
+    string ways;            // to sign, those this side takes or has, the preferred first
+    SshKey[] keys;          // a server's own
+    string host_key;        // the server's, as it is sent
+    string user;            // who is logged in, on the server's side
+    string lost;            // why the conversation is over, "" while it is not
+    SshCipher out, in_;
+    string inbox;           // bytes from the other side, from `at` on not yet taken
+    size_t at;
+    string[] waiting;       // messages that came while keys were agreed on
+    string hello, their_hello, session;
+    u64 moved;              // bytes either way with these keys
+    // The channel.
+    u32 channel;            // the other side's number for it
+    u32 most;               // bytes one message to it may have
+    u64 room, their_room;   // bytes that may be sent to it, and that the other side may send
+    string arrived;         // what it said, from `read` on not yet read
+    size_t read;
+    string complaint;       // what it said on its error output
+    bool ended;
+};
+
+function Ssh(Ssh&& s) -> Ssh {
+    Ssh result;
+    memcpy(&result, &s, sizeof<Ssh>());
+    memset(&s, 0, sizeof<Ssh>());
+    return result;
+}
+
+export const u64 SSH_REKEY_AFTER = 34359738368;    // 32 GB, half of what one AES-GCM key is good for (RFC 5647)
+
+export enum SshMsg : u8 {
+    disconnect, ignore, unimplemented, debug, service, service_accept, ext_info, kexinit, newkeys, kex_ask, kex_reply,
+    auth, auth_failure, auth_success, auth_banner, auth_more, auth_answers, global, global_failure,
+    open, open_ok, open_failure, window, data, more_data, eof, close, request, request_ok, request_failure
+};
+
+export function ssh_number(SshMsg m) -> int {
+    switch (m) {
+        case SshMsg::disconnect: return 1;
+        case SshMsg::ignore: return 2;
+        case SshMsg::unimplemented: return 3;
+        case SshMsg::debug: return 4;
+        case SshMsg::service: return 5;
+        case SshMsg::service_accept: return 6;
+        case SshMsg::ext_info: return 7;
+        case SshMsg::kexinit: return 20;
+        case SshMsg::newkeys: return 21;
+        case SshMsg::kex_ask: return 30;
+        case SshMsg::kex_reply: return 31;
+        case SshMsg::auth: return 50;
+        case SshMsg::auth_failure: return 51;
+        case SshMsg::auth_success: return 52;
+        case SshMsg::auth_banner: return 53;
+        case SshMsg::auth_more: return 60;    // a question; to a key that was only named, that it would do
+        case SshMsg::auth_answers: return 61;
+        case SshMsg::global: return 80;
+        case SshMsg::global_failure: return 82;
+        case SshMsg::open: return 90;
+        case SshMsg::open_ok: return 91;
+        case SshMsg::open_failure: return 92;
+        case SshMsg::window: return 93;
+        case SshMsg::data: return 94;
+        case SshMsg::more_data: return 95;
+        case SshMsg::eof: return 96;
+        case SshMsg::close: return 97;
+        case SshMsg::request: return 98;
+        case SshMsg::request_ok: return 99;
+        case SshMsg::request_failure: return 100;
+    }
+}
+
+export function ssh_is(const string message, SshMsg m) -> bool { return !empty(message) && u8(message[0]) == ssh_number(m); }
+
+export function ssh_message(SshMsg m) -> string {
+    string out;
+    put_u8(&out, ssh_number(m));
+    return out;
+}
+
+// A message that is about the channel, which the other side has a number for.
+export function ssh_channel_message(const Ssh* c, SshMsg m) -> string {
+    string out = ssh_message(m);
+    put_u32(&out, c.channel);
+    return out;
+}
+
+// The first of `mine` that `theirs` has too, or "".
+export function ssh_common(const string mine, const string theirs) -> string {
+    for split(mine, ',') : m {
+        for split(theirs, ',') : t { if (*m == *t) { return *m; } }
+    }
+    return "";
+}
+
+// ============================================================================
+// Packets (RFC 4253, 6; AES-GCM: RFC 5647)
+// ============================================================================
+
+const size_t _PACKET_MOST = 1048576;
+const size_t _TAG = 16;
+const u64 _ROOM = 4194304;    // bytes the other side may send before it is told to go on
+
+// The other side, in what is said of it.
+export function ssh_them(const Ssh* c) -> const char* {
+    switch (c.side) {
+        case SshSide::client: return "the server";
+        case SshSide::server: return "the client";
+    }
+}
+
+// The conversation is over, and why.
+export function ssh_lose(Ssh* c, const string why) -> string {
+    if (empty(c.lost)) { c.lost = why; }
+    close(&c.sock);
+    return why;
+}
+
+export function<T> ssh_fail(Ssh* c, const string why) -> SshResult<T> { return SshResult<T>::error(ssh_lose(c, why)); }
+
+// The same, `what` being what the other side did.
+export function<T> ssh_blame(Ssh* c, const string what) -> SshResult<T> { return ssh_fail<T>(c, string(ssh_them(c)) + " " + what); }
+
+export function<T> ssh_no_packet(Ssh* c) -> SshResult<T> { return ssh_fail<T>(c, "what " + string(ssh_them(c)) + " sent is no SSH packet"); }
+
+function _silence(const Ssh* c) -> string {
+    string out = "was silent for ";
+    out << c.timeout_ms << " ms";
+    return out;
+}
+
+// At least `n` bytes from the other side that are not yet taken.
+function _have(Ssh* c, size_t n) -> SshResult<bool> {
+    if (!empty(c.lost)) { return SshResult<bool>::error("not connected: " + c.lost); }
+    if (len(c.inbox) - c.at >= n) { return SshResult<bool>::ok(true); }
+    c.inbox = substr(c.inbox, c.at);
+    c.at = 0;
+    u8<16384> buf;
+    while (len(c.inbox) < n) {
+        const SocketRW r = io_read_tmo(c.sock.sock, begin(buf), len(buf), c.timeout_ms);
+        if (r.tag == SocketRW::timeout) { return ssh_blame<bool>(c, _silence(c)); }
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { return ssh_blame<bool>(c, "closed the connection"); }
+        append(&c.inbox, begin(buf), size_t(r.bytes));
+    }
+    return SshResult<bool>::ok(true);
+}
+
+function _count(SshCipher* s) -> void {
+    for (int i = 11; i >= 4; --i) {
+        s.nonce[i] += 1;
+        if (s.nonce[i] != 0) { return; }
+    }
+}
+
+export function ssh_send(Ssh* c, const string message) -> SshResult<bool> {
+    if (!empty(c.lost)) { return SshResult<bool>::error("not connected: " + c.lost); }
+    // The length is encrypted by itself or not at all, so with a cipher it is no part of the blocks.
+    const size_t block = c.out.on ? 16 : 8, counted = len(message) + (c.out.on ? 1 : 5);
+    size_t padding = block - counted % block;
+    if (padding < 4) { padding += block; }
+    string packet;
+    put_u32(&packet, len(message) + padding + 1);
+    put_u8(&packet, int(padding));
+    packet << message;
+    const u8[] noise = os_random_bytes(padding)!;
+    append(&packet, begin(noise), padding);
+    if (c.out.on) {
+        const size_t whole = len(packet);
+        resize(&packet, whole + _TAG, '\0');
+        u8* p = data(packet);
+        if (!gcm_seal(&c.out.key, begin(c.out.nonce), p, 4, p +@ 4, whole - 4, p +@ whole)) { return ssh_fail<bool>(c, "a message could not be encrypted"); }
+        _count(&c.out);
+    }
+    c.moved += len(packet);
+    if (io_write_all(c.sock.sock, data(packet), len(packet)).tag != SocketRW::bytes) { return ssh_fail<bool>(c, "the connection broke"); }
+    return SshResult<bool>::ok(true);
+}
+
+// The next message, whatever it is.
+function _packet(Ssh* c) -> SshResult<string> {
+    _have(c, 4)!;
+    SshReader head = ssh_reader(substr(string_view(c.inbox), c.at, 4));
+    const size_t n = take_u32(&head);
+    if (n < 5 || n > _PACKET_MOST || (c.in_.on && n % 16 != 0)) { return ssh_no_packet<string>(c); }
+    const size_t whole = 4 + n + (c.in_.on ? _TAG : 0);
+    _have(c, whole)!;
+    u8* p = data(c.inbox) +@ c.at;
+    if (c.in_.on) {
+        if (!gcm_open(&c.in_.key, begin(c.in_.nonce), p, 4, p +@ 4, n, p +@ (4 + n))) { return ssh_fail<string>(c, "a message was changed on its way"); }
+        _count(&c.in_);
+    }
+    const size_t padding = p[4];
+    if (padding + 2 > n) { return ssh_no_packet<string>(c); }
+    const string message = string(p +@ 5, n - 1 - padding);
+    c.at += whole;
+    c.moved += whole;
+    if (ssh_is(message, SshMsg::disconnect)) {
+        SshReader r = ssh_reader(message);
+        take_u8(&r);
+        take_u32(&r);
+        return ssh_blame<string>(c, "ended it: " + string(take_text(&r)));
+    }
+    return SshResult<string>::ok(message);
+}
+
+// Messages that say nothing to anyone here.
+function _is_noise(const string message) -> bool {
+    return ssh_is(message, SshMsg::ignore) || ssh_is(message, SshMsg::debug) || ssh_is(message, SshMsg::unimplemented)
+        || ssh_is(message, SshMsg::ext_info);
+}
+
+// The next message for whoever is logged in or logging in. New keys the other side asks for, and
+// questions about the connection as a whole, are dealt with here.
+export function ssh_next(Ssh* c) -> SshResult<string> {
+    if (c.moved > c.rekey_after) { ssh_agree(c, "")!; }
+    while (true) {
+        if (len(c.waiting) > 0) {
+            return SshResult<string>::ok(erase(c.waiting, 0));
+        }
+        const string message = _packet(c)!;
+        if (_is_noise(message)) { continue; }
+        if (ssh_is(message, SshMsg::kexinit)) {
+            ssh_agree(c, message)!;
+            continue;
+        }
+        if (ssh_is(message, SshMsg::global)) {
+            SshReader r = ssh_reader(message);
+            take_u8(&r);
+            take_text(&r);
+            if (take_u8(&r) != 0) { ssh_send(c, ssh_message(SshMsg::global_failure))!; }
+            continue;
+        }
+        return SshResult<string>::ok(message);
+    }
+}
+
+// ============================================================================
+// Agreeing on keys (RFC 4253, 7 and 8; RFC 5656; RFC 8731)
+// ============================================================================
+
+const char* _KEX = "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256";
+const char* _CIPHERS = "aes256-gcm@openssh.com,aes128-gcm@openssh.com";
+const char* _MACS = "hmac-sha2-256-etm@openssh.com,hmac-sha2-256";    // named for the rule's sake: AES-GCM needs none
+
+// What a side can do beside the ways to agree: no message but those of the exchange, in the first one.
+function _strict(SshSide side) -> const char* {
+    switch (side) {
+        case SshSide::client: return ",kex-strict-c-v00@openssh.com";
+        case SshSide::server: return ",kex-strict-s-v00@openssh.com";
+    }
+}
+
+function _first(const string names) -> string { return substr(names, 0, find(names, ',')); }
+
+function _kexinit(const Ssh* c) -> SshResult<string> {
+    string out = ssh_message(SshMsg::kexinit);
+    const u8[] cookie = os_random_bytes(16)!;
+    append(&out, begin(cookie), 16);
+    string kex = _KEX;
+    if (empty(c.session)) { kex << _strict(c.side); }
+    put_text(&out, kex);
+    put_text(&out, c.ways);
+    for 0..2 : _ { put_text(&out, _CIPHERS); }
+    for 0..2 : _ { put_text(&out, _MACS); }
+    for 0..2 : _ { put_text(&out, "none"); }    // no compression
+    for 0..2 : _ { put_text(&out, ""); }        // no languages
+    put_u8(&out, 0);
+    put_u32(&out, 0);
+    return SshResult<string>::ok(out);
+}
+
+// What the other side says its KEXINIT to, and both of them settled on.
+struct _Terms {
+    string kex, way, outward, inward;
+    bool guessed_wrong;   // a message follows that is to be ignored
+    bool hears_more;      // a client that wants to be told how the server lets it sign
+};
+
+// The first that both have in the client's order, whichever side this is.
+function _settled(const Ssh* c, const string mine, const string theirs) -> string {
+    return c.side == SshSide::client ? ssh_common(mine, theirs) : ssh_common(theirs, mine);
+}
+
+function _terms(Ssh* c, const string theirs) -> SshResult<_Terms> {
+    SshReader r = ssh_reader(theirs);
+    take(&r, 17);
+    string<8> lists;    // the third and the fourth are the ciphers, the client's way out and its way in
+    for lists : l { l = take_text(&r); }
+    take_text(&r);
+    take_text(&r);
+    const bool guessed = take_u8(&r) != 0;
+    if (r.cut) { return ssh_no_packet<_Terms>(c); }
+    const bool client = c.side == SshSide::client;
+    _Terms t;
+    t.kex = _settled(c, _KEX, lists[0]);
+    t.way = _settled(c, c.ways, lists[1]);
+    t.outward = _settled(c, _CIPHERS, lists[client ? 2 : 3]);
+    t.inward = _settled(c, _CIPHERS, lists[client ? 3 : 2]);
+    t.guessed_wrong = guessed && (_first(lists[0]) != _first(_KEX) || _first(lists[1]) != _first(c.ways));
+    t.hears_more = !empty(ssh_common("ext-info-c", lists[0]));
+    if (empty(t.kex)) { return ssh_blame<_Terms>(c, "has no way to agree on keys that is safe, only " + lists[0]); }
+    if (empty(t.way)) { return ssh_blame<_Terms>(c, (client ? "has no key that is safe, only " : "takes no key there is here, only ") + lists[1]); }
+    if (empty(t.outward) || empty(t.inward)) { return ssh_blame<_Terms>(c, "has no AES-GCM, only " + lists[2]); }
+    if (ssh_common("none", lists[6]) == "" || ssh_common("none", lists[7]) == "") { return ssh_blame<_Terms>(c, "insists on compression"); }
+    return SshResult<_Terms>::ok(t);
+}
+
+// The next message of an exchange of keys. In the first one nothing may come between them (what a
+// stranger put there would go unseen); later, what the other side sent before it began is kept, no
+// more of it than it may send before it is told to go on.
+function _kex_message(Ssh* c, SshMsg wanted) -> SshResult<string> {
+    u64 kept = 0;
+    while (true) {
+        const string message = _packet(c)!;
+        if (ssh_is(message, wanted)) { return SshResult<string>::ok(message); }
+        if (empty(c.session)) { return ssh_blame<string>(c, "broke off agreeing on keys"); }
+        if (_is_noise(message)) { continue; }
+        kept += len(message) + 32;
+        if (kept > 4 * _ROOM) { return ssh_blame<string>(c, "sent more than it may"); }
+        push(c.waiting, message);
+    }
+}
+
+// 32 bytes of what was agreed on, for the use `letter`.
+function _derived(const string shared, const string h, char letter, const string session) -> SshResult<string> {
+    string out = shared + h;
+    push_back(&out, letter);
+    return digest(HashKind::sha256, out << session);
+}
+
+function _switch(SshCipher* s, const string cipher, const string key, const string iv) -> SshResult<bool> {
+    s.key = aes_gcm(substr(key, 0, starts_with(cipher, "aes128") ? 16 : 32))!;
+    memcpy(&s.nonce, data(iv), 12);
+    s.on = true;
+    return SshResult<bool>::ok(true);
+}
+
+// One exchange, from both sides having said what they can do: `mine` and `theirs`.
+struct _Exchange {
+    string mine, theirs;
+    string host_key;
+    string shared, hash;    // what both have now, and what stands for all that was said
+};
+
+// What both sides hash, and the server signs: the client's part of each pair first.
+function _hash_of(const Ssh* c, _Exchange* x, const string own_public, const string their_public) -> SshResult<bool> {
+    const bool client = c.side == SshSide::client;
+    string said;
+    put_text(&said, client ? c.hello : c.their_hello);
+    put_text(&said, client ? c.their_hello : c.hello);
+    put_text(&said, client ? x.mine : x.theirs);
+    put_text(&said, client ? x.theirs : x.mine);
+    put_text(&said, x.host_key);
+    put_text(&said, client ? own_public : their_public);
+    put_text(&said, client ? their_public : own_public);
+    x.hash = digest(HashKind::sha256, said << x.shared)!;
+    return SshResult<bool>::ok(true);
+}
+
+function _share(Ssh* c, _Exchange* x, const EcdhKey* own, const string their_public) -> SshResult<bool> {
+    const SshResult<string> agreed = ecdh_shared(own, their_public);
+    if (agreed.tag == SshResult<string>::error) { return ssh_fail<bool>(c, agreed.error); }
+    put_number(&x.shared, agreed.ok);
+    if (len(x.shared) == 4) { return ssh_fail<bool>(c, string(ssh_them(c)) + "'s key gives nothing secret"); }    // all zeros
+    return SshResult<bool>::ok(true);
+}
+
+function _exchange_as_client(Ssh* c, _Exchange* x, const EcdhKey* own, const _Terms* t) -> SshResult<bool> {
+    const string own_public = ecdh_public(own)!;
+    string ask = ssh_message(SshMsg::kex_ask);
+    put_text(&ask, own_public);
+    ssh_send(c, ask)!;
+    const string reply = _kex_message(c, SshMsg::kex_reply)!;
+    SshReader r = ssh_reader(reply);
+    take_u8(&r);
+    x.host_key = take_text(&r);
+    const string their_public = take_text(&r), signature = take_text(&r);
+    if (r.cut) { return ssh_no_packet<bool>(c); }
+    _share(c, x, own, their_public)!;
+    _hash_of(c, x, own_public, their_public)!;
+    const SshResult<SshKey> key = ssh_public_key(x.host_key);
+    if (key.tag == SshResult<SshKey>::error) { return ssh_fail<bool>(c, key.error); }
+    if (!ssh_verify(&key.ok, t.way, x.hash, signature)) { return ssh_blame<bool>(c, "does not have the key it shows"); }
+    if (!empty(c.session) && x.host_key != c.host_key) { return ssh_blame<bool>(c, "changed its key midway"); }
+    return SshResult<bool>::ok(true);
+}
+
+function _exchange_as_server(Ssh* c, _Exchange* x, const EcdhKey* own, const _Terms* t) -> SshResult<bool> {
+    const string ask = _kex_message(c, SshMsg::kex_ask)!;
+    SshReader r = ssh_reader(ask);
+    take_u8(&r);
+    const string their_public = take_text(&r);
+    if (r.cut) { return ssh_no_packet<bool>(c); }
+    size_t which = 0;
+    while (which < len(c.keys) && c.keys[which].type != ssh_way_type(t.way)) { ++which; }
+    if (which == len(c.keys)) { return ssh_fail<bool>(c, "there is no key to sign with as " + t.way); }
+    const SshKey* key = &c.keys[which];
+    x.host_key = key.blob;
+    const string own_public = ecdh_public(own)!;
+    _share(c, x, own, their_public)!;
+    _hash_of(c, x, own_public, their_public)!;
+    string reply = ssh_message(SshMsg::kex_reply);
+    put_text(&reply, x.host_key);
+    put_text(&reply, own_public);
+    put_text(&reply, ssh_sign(key, t.way, x.hash)!);
+    return ssh_send(c, reply);
+}
+
+// Told to a client that asks (RFC 8308): without it, one with an RSA key does not know that it may
+// sign with SHA-2.
+function _tell_ways(Ssh* c) -> SshResult<bool> {
+    string ways;
+    for SSH_WAYS : way { ways << (empty(ways) ? "" : ",") << *way; }
+    string info = ssh_message(SshMsg::ext_info);
+    put_u32(&info, 1);
+    put_text(&info, "server-sig-algs");
+    put_text(&info, ways);
+    return ssh_send(c, info);
+}
+
+// New keys. `theirs` is the other side's KEXINIT when it has begun, else "".
+export function ssh_agree(Ssh* c, const string theirs) -> SshResult<bool> {
+    const bool first = empty(c.session), client = c.side == SshSide::client;
+    _Exchange x;
+    x.mine = _kexinit(c)!;
+    ssh_send(c, x.mine)!;
+    x.theirs = empty(theirs) ? _kex_message(c, SshMsg::kexinit)! : theirs;
+    const _Terms t = _terms(c, x.theirs)!;
+    if (t.guessed_wrong) { _packet(c)!; }
+    const EcdhKey own = ecdh_key(t.kex == "ecdh-sha2-nistp256" ? Curve::p256 : Curve::x25519)!;
+    if (client) { _exchange_as_client(c, &x, &own, &t)!; }
+    else { _exchange_as_server(c, &x, &own, &t)!; }
+    c.host_key = x.host_key;
+
+    // Each direction has its letters: the client's way out is the server's way in.
+    const string session = first ? x.hash : c.session;
+    const string to_server = _derived(x.shared, x.hash, 'C', session)!, to_server_iv = _derived(x.shared, x.hash, 'A', session)!;
+    const string to_client = _derived(x.shared, x.hash, 'D', session)!, to_client_iv = _derived(x.shared, x.hash, 'B', session)!;
+    ssh_send(c, ssh_message(SshMsg::newkeys))!;
+    _switch(&c.out, t.outward, client ? to_server : to_client, client ? to_server_iv : to_client_iv)!;
+    if (!client && first && t.hears_more) { _tell_ways(c)!; }
+    _kex_message(c, SshMsg::newkeys)!;
+    _switch(&c.in_, t.inward, client ? to_client : to_server, client ? to_client_iv : to_server_iv)!;
+    c.session = session;
+    c.moved = 0;
+    return SshResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Beginning and ending
+// ============================================================================
+
+// Both sides' first lines, "SSH-2.0-...". A server may say other lines before its own.
+export function ssh_greet(Ssh* c) -> SshResult<bool> {
+    c.hello = "SSH-2.0-Phorm";
+    const string mine = c.hello + "\r\n";
+    if (io_write_all(c.sock.sock, data(mine), len(mine)).tag != SocketRW::bytes) { return ssh_fail<bool>(c, "the connection broke"); }
+    for 0..(c.side == SshSide::client ? 64 : 1) : _ {
+        size_t n = 0;
+        while (n == 0 || c.inbox[c.at + n - 1] != '\n') {
+            if (n == 1024) { break; }
+            ++n;
+            _have(c, n)!;
+        }
+        const string line = trim_right(substr(c.inbox, c.at, n));
+        if (n == 1024) { break; }
+        c.at += n;
+        if (!starts_with(line, "SSH-")) { continue; }
+        if (!starts_with(line, "SSH-2.0-") && !starts_with(line, "SSH-1.99-")) { return ssh_blame<bool>(c, "has only the old SSH 1"); }
+        c.their_hello = line;
+        return SshResult<bool>::ok(true);
+    }
+    return ssh_fail<bool>(c, c.side == SshSide::client ? "not an SSH server" : "not an SSH client");
+}
+
+export enum SshBye : u8 { done, protocol, no_more_logins };
+
+// Says goodbye, and why when there is something to say, and closes the connection.
+export function ssh_leave(Ssh* c, SshBye bye, const string why) -> void {
+    if (!empty(c.lost)) { return; }
+    string message = ssh_message(SshMsg::disconnect);
+    switch (bye) {
+        case SshBye::done: put_u32(&message, 11);
+        case SshBye::protocol: put_u32(&message, 2);
+        case SshBye::no_more_logins: put_u32(&message, 14);
+    }
+    put_text(&message, why);
+    put_text(&message, "");
+    const SshResult<bool> said = ssh_send(c, message);
+    if (said.tag == SshResult<bool>::ok) { ssh_lose(c, empty(why) ? string("it was closed") : why); }
+}
+
+export function ssh_close(Ssh* c) -> void { ssh_leave(c, SshBye::done, ""); }
+
+// ============================================================================
+// The channel (RFC 4254)
+// ============================================================================
+
+// This side's part of the channel's beginning: its number for it, and what it takes.
+export function ssh_put_room(Ssh* c, string* message) -> void {
+    put_u32(message, 0);
+    put_u32(message, _ROOM);
+    put_u32(message, 32768);
+    c.their_room = _ROOM;
+}
+
+// The other side's.
+export function ssh_take_room(Ssh* c, SshReader* r) -> SshResult<bool> {
+    c.room = take_u32(r);
+    c.most = take_u32(r);
+    if (r.cut || c.most == 0) { return ssh_fail<bool>(c, string(ssh_them(c)) + "'s answer makes no sense"); }
+    return SshResult<bool>::ok(true);
+}
+
+function _took(Ssh* c, size_t n) -> SshResult<bool> {
+    if (n > c.their_room) { return ssh_blame<bool>(c, "sent more than it may"); }
+    c.their_room -= n;
+    if (c.their_room < _ROOM / 2) {
+        string more = ssh_channel_message(c, SshMsg::window);
+        put_u32(&more, _ROOM - c.their_room);
+        c.their_room = _ROOM;
+        ssh_send(c, more)!;
+    }
+    return SshResult<bool>::ok(true);
+}
+
+// The channel that `message` asks for is refused.
+export function ssh_refuse_channel(Ssh* c, const string message, const string why) -> SshResult<bool> {
+    SshReader r = ssh_reader(message);
+    take_u8(&r);
+    take_text(&r);
+    string no = ssh_message(SshMsg::open_failure);
+    put_u32(&no, take_u32(&r));
+    put_u32(&no, 1);    // prohibited
+    put_text(&no, why);
+    put_text(&no, "");
+    return ssh_send(c, no);
+}
+
+// Deals with a message about the channel.
+export function ssh_heed(Ssh* c, const string message) -> SshResult<bool> {
+    if (ssh_is(message, SshMsg::open)) { return ssh_refuse_channel(c, message, "one channel, and no other"); }
+    SshReader r = ssh_reader(message);
+    take_u8(&r);
+    take_u32(&r);    // which channel: there is one
+    if (ssh_is(message, SshMsg::window)) { c.room += take_u32(&r); }
+    else if (ssh_is(message, SshMsg::data)) {
+        const string_view text = take_text(&r);
+        append(&c.arrived, text);
+        return _took(c, len(text));
+    } else if (ssh_is(message, SshMsg::more_data)) {
+        take_u32(&r);
+        const string_view text = take_text(&r);
+        if (len(c.complaint) < 4096) { append(&c.complaint, text); }
+        return _took(c, len(text));
+    } else if (ssh_is(message, SshMsg::eof) || ssh_is(message, SshMsg::close)) { c.ended = true; }
+    else if (ssh_is(message, SshMsg::request)) {
+        take_text(&r);    // "exit-status" and the like
+        if (take_u8(&r) != 0) { ssh_send(c, ssh_channel_message(c, SshMsg::request_failure))!; }
+    }
+    return SshResult<bool>::ok(true);
+}
+
+function _ending(const Ssh* c) -> string {
+    string out = ssh_them(c);
+    out << " ended it";
+    if (!empty(c.complaint)) { out << ": " << trim(c.complaint); }
+    return out;
+}
+
+export function ssh_write(Ssh* c, const string bytes) -> SshResult<bool> {
+    size_t sent = 0;
+    while (sent < len(bytes)) {
+        if (c.ended) { return SshResult<bool>::error(_ending(c)); }
+        if (c.room == 0) {
+            ssh_heed(c, ssh_next(c)!)!;
+            continue;
+        }
+        size_t n = len(bytes) - sent;
+        if (n > c.room) { n = c.room; }
+        if (n > c.most) { n = c.most; }
+        if (n > 32768) { n = 32768; }
+        string message = ssh_channel_message(c, SshMsg::data);
+        put_text(&message, substr(string_view(bytes), sent, n));
+        ssh_send(c, message)!;
+        c.room -= n;
+        sent += n;
+    }
+    return SshResult<bool>::ok(true);
+}
+
+// The next `n` bytes.
+export function ssh_read(Ssh* c, size_t n) -> SshResult<string> {
+    if (len(c.arrived) - c.read < n) {
+        c.arrived = substr(c.arrived, c.read);
+        c.read = 0;
+    }
+    while (len(c.arrived) < n) {
+        if (c.ended) { return SshResult<string>::error(_ending(c)); }
+        ssh_heed(c, ssh_next(c)!)!;
+    }
+    const string out = substr(c.arrived, c.read, n);
+    c.read += n;
+    return SshResult<string>::ok(out);
+}

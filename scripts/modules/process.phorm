@@ -50,7 +50,7 @@ import array;
 import string;
 import result;
 import optional;
-import io;
+import fs;
 import umap;
 // For `getenv_or`, read once by `fdtrace_on`. `os` imports only string and array, so
 // this adds no cycle.
@@ -1963,7 +1963,7 @@ export function read_some_parked(Process* p, Stream s, u8* buf, size_t max,
     // The fd IS the token here; prepare has nothing to allocate.
     u8* tok = _io_park_prepare(h);
     int n = _io_park_wait(tok, timeout_ms);
-    // Same encoding as the Win32 arm (named in io as IO_PARK_*), a failed wait being its
+    // Same encoding as the Win32 arm (named in fs as IO_PARK_*), a failed wait being its
     // negated errno. EOF is NOT an error here -- it is `read()` returning 0 below, since a
     // readable fd at end-of-stream is exactly what epoll reports.
     if (n == IO_PARK_TIMEOUT) { return ProcResult<size_t>::ok(0); }   // deadline, no bytes

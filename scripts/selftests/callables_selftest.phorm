@@ -9,7 +9,7 @@
 // Here: a struct with a string field returned by a plain function, a
 // function_ptr (+ struct param), a lambda, closures (single / chain /
 // capturing fp+closure), a coroutine, a generator, two actors, the
-// function_ptr null check via ==@/!=@, and closure and lambda literals with a
+// function_ptr and closure null checks via ==@/!=@, and closure and lambda literals with a
 // `return` inside a `?:` branch.
 import string;
 import testkit;
@@ -45,6 +45,14 @@ function<F> apply_int(F f, int v) -> int { return f(v); }
 // `*` cannot be attached to the callable type itself.
 using IntFn = function_ptr(int) -> int;
 using IntCl = closure(int) -> int;
+
+// An optional callback: `null` for none, passed by value and handed on.
+function call_or(const IntCl f, int v, int otherwise) -> int { return f !=@ null ? f(v) : otherwise; }
+function hand_on(IntCl f, int v) -> int {
+    if (f ==@ null) { return call_or(f, v, -1); }
+    return call_or(f, v, -2);
+}
+struct Hook { IntCl run; };
 
 function out_fp(IntFn* src, IntFn* dst) -> void {
     *dst = *src;
@@ -145,6 +153,25 @@ function main() -> int {
     if (unset !=@ null) { ++score; }
     if (set_ !=@ null) { score += set_(69); }
     fails += eq_i("function_ptr null check via ==@/!=@", score, 100);
+
+    // --- closure null check via ==@ / !=@ ---
+    // The closure holds a string, so a copy or a drop gone wrong shows in the allocation report.
+    const string held = "a string the closure owns a copy of";
+    IntCl none, some = closure(int x) -> int { return x + int(len(held)); };
+    IntCl later = null;
+    fails += ok("a closure never set is null", none ==@ null && !(none !=@ null));
+    fails += ok("a closure set is not null", some !=@ null && !(some ==@ null));
+    fails += ok("null on the left", null ==@ none && null !=@ some);
+    fails += eq_i("null passed for a closure", hand_on(null, 7), -1);
+    fails += eq_i("an unset closure passed on", hand_on(none, 7), -1);
+    fails += eq_i("a closure passed on is called", hand_on(some, 7), 7 + int(len(held)));
+    later = some;
+    fails += ok("a closure assigned over null is not null", later !=@ null);
+    later = null;
+    fails += ok("null assigned over a closure is null", later ==@ null);
+    Hook unhooked, hooked;
+    hooked.run = some;
+    fails += ok("a struct's closure field", unhooked.run ==@ null && hooked.run !=@ null);
 
     // --- THE ADDRESS OF A CALLABLE-TYPED VARIABLE ---
     //

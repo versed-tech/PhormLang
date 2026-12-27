@@ -7,7 +7,6 @@
 //   phorm.exe scripts/fetch_so.phorm 39821367 <repo>/trace/so_log.json
 
 import webclient;
-import io;
 import string;
 import fs;
 

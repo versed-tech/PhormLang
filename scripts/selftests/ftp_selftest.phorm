@@ -13,7 +13,7 @@ import array;
 import datetime;
 import fs;
 import ftp;
-import io;
+import net;
 import optional;
 import string;
 import testkit;
@@ -47,20 +47,18 @@ i64 g_thread = 0;
 // ============================================================================
 
 struct Talk {
-    Socket sock;
+    OwnedSocket sock;
     TlsConnection tls;
     bool secure;
     string unread;
 };
 
-function hang_up(Talk* t) -> void {
-    if (t.secure) { tls_close(&t.tls); }
-    close_socket(t.sock);
-}
+// The session ends while its socket is still open.
+destructor Talk { if (this.secure) { tls_close(&this.tls); } }
 
 function say(Talk* t, const string text) -> void {
     const string line = text + "\r\n";
-    tls_or_plain_write(t.sock, t.secure ? &t.tls : null, data(line), len(line));
+    tls_or_plain_write(t.sock.sock,t.secure ? &t.tls : null, data(line), len(line));
 }
 
 function hear(Talk* t) -> string? {
@@ -72,14 +70,14 @@ function hear(Talk* t) -> string? {
             return string?::value(line);
         }
         u8<4096> buf;
-        const SocketRW r = tls_or_plain_read(t.sock, t.secure ? &t.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
+        const SocketRW r = tls_or_plain_read(t.sock.sock, t.secure ? &t.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
         if (r.tag != SocketRW::bytes || r.bytes <= 0) { return string?::none(); }
         append(&t.unread, begin(buf), size_t(r.bytes));
     }
 }
 
 function secure(Talk* t, TlsServer* srv) -> bool {
-    TlsResult<TlsConnection> made = tls_accept(srv, t.sock);
+    TlsResult<TlsConnection> made = tls_accept(srv, t.sock.sock);
     if (made.tag == TlsResult<TlsConnection>::error) { return false; }
     t.tls = move(made.ok);
     t.secure = true;
@@ -87,36 +85,37 @@ function secure(Talk* t, TlsServer* srv) -> bool {
 }
 
 // The client's connection for a file or a list, accepted once the reply 150 is on its way.
-function files_connection(Talk* t, Socket* listening, TlsServer* srv, Talk* d) -> bool {
+function files_connection(Talk* t, OwnedSocket* listening, TlsServer* srv, Talk* d) -> bool {
     say(t, "150 here it comes");
-    d.sock = accept(*listening);
-    close_socket(*listening);
+    d.sock = owned_socket(accept(listening.sock));
+    close(listening);
     if (!t.secure) { return true; }
     if (!secure(d, srv)) { g_server_error = "a file's connection did not shake hands"; return false; }
     ++g_files_secure;
-    if (tls_resumed(&d.tls)) { ++g_files_resumed; }    return true;
+    if (tls_resumed(&d.tls)) { ++g_files_resumed; }
+    return true;
 }
 
-function send_all(Talk* t, Socket* listening, TlsServer* srv, const string bytes, const Kind* k) -> void {
-    Talk d;
-    if (!files_connection(t, listening, srv, &d)) { return; }
-    tls_or_plain_write(d.sock, d.secure ? &d.tls : null, data(bytes), k.cut || k.reset ? len(bytes) / 2 : len(bytes));
-    if (k.reset) { set_linger_zero(d.sock); }
-    hang_up(&d);
+function send_all(Talk* t, OwnedSocket* listening, TlsServer* srv, const string bytes, const Kind* k) -> void {
+    {
+        Talk d;
+        if (!files_connection(t, listening, srv, &d)) { return; }
+        tls_or_plain_write(d.sock.sock, d.secure ? &d.tls : null, data(bytes), k.cut || k.reset ? len(bytes) / 2 : len(bytes));
+        if (k.reset) { set_linger_zero(d.sock.sock); }
+    }
     say(t, k.cut ? "426 the disk failed" : "226 done");
 }
 
-function receive_all(Talk* t, Socket* listening, TlsServer* srv) -> string {
+function receive_all(Talk* t, OwnedSocket* listening, TlsServer* srv) -> string {
     Talk d;
     string got;
     if (!files_connection(t, listening, srv, &d)) { return got; }
     u8<4096> buf;
     while (true) {
-        const SocketRW r = tls_or_plain_read(d.sock, d.secure ? &d.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
+        const SocketRW r = tls_or_plain_read(d.sock.sock, d.secure ? &d.tls : null, begin(buf), len(buf), SERVER_WAIT_MS);
         if (r.tag != SocketRW::bytes || r.bytes <= 0) { break; }
         append(&got, begin(buf), size_t(r.bytes));
     }
-    hang_up(&d);
     return got;
 }
 
@@ -140,17 +139,18 @@ const umap<string, Verb> VERBS = {
     "DELE": Verb::remove, "QUIT": Verb::quit
 };
 
-function serve_one(const Kind k, Socket listening) -> void {
+function serve_one(const Kind k, Socket listener) -> void {
+    OwnedSocket listening = owned_socket(listener);
     TlsResult<TlsServer> made = tls_server(tls_test_files());
-    if (made.tag == TlsResult<TlsServer>::error) { g_server_error = made.error; close_socket(listening); return; }
+    if (made.tag == TlsResult<TlsServer>::error) { g_server_error = made.error; return; }
     TlsServer srv = move(made.ok);
     Talk t;
-    t.sock = accept(listening);
-    close_socket(listening);
+    t.sock = owned_socket(accept(listening.sock));
+    close(&listening);
     if (k.protocol == FtpProtocol::ftps_implicit && !secure(&t, &srv)) { return; }
     say(&t, "220-Welcome.\r\n 220 is not the end of this\r\n220 ready");
 
-    Socket files = Socket::error("none");
+    OwnedSocket files = owned_socket(Socket::error("none"));
     string renamed;
     while (true) {
         const string? heard = hear(&t);
@@ -174,14 +174,14 @@ function serve_one(const Kind k, Socket listening) -> void {
             case Verb::setting: say(&t, "200 so be it");
             case Verb::passive, Verb::extended:
                 if (*verb == Verb::extended && k.old) { say(&t, "500 what?"); continue; }
-                files = listen_on("127.0.0.1", 0);
-                const int port = local_port(files);
+                files = owned_socket(listen_on("127.0.0.1", 0));
+                const int port = local_port(files.sock);
                 say(&t, *verb == Verb::extended ? `229 over there (|||{port}|)` : `227 over there (10,9,8,7,{port / 256},{port % 256}).`);
             case Verb::exact: send_all(&t, &files, &srv, exact_list(), &k);
             case Verb::list: send_all(&t, &files, &srv, plain_list(), &k);
             case Verb::get:
                 const string* content = umap.lookup(g_files, rest);
-                if (content ==@ null) { close_socket(files); say(&t, "550 there is no such file"); continue; }
+                if (content ==@ null) { close(&files); say(&t, "550 there is no such file"); continue; }
                 send_all(&t, &files, &srv, *content, &k);
             case Verb::put:
                 set(g_files, rest, receive_all(&t, &files, &srv));
@@ -200,7 +200,6 @@ function serve_one(const Kind k, Socket listening) -> void {
             case Verb::quit: say(&t, "221 goodbye");
         }
     }
-    hang_up(&t);
 }
 
 // ============================================================================

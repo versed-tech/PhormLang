@@ -1,0 +1,85 @@
+// owned_socket_selftest.phorm -- net's OwnedSocket: the other end sees the connection end when the
+// owner goes, by its scope, by an early return, by `close`, or by being assigned another; not when
+// it is moved; and an IoCancel it was given reaches it only while it is open.
+import net;
+import string;
+import testkit;
+
+const int WAIT_MS = 5000;
+
+struct Pair {
+    OwnedSocket near, far;
+};
+
+function Pair(Pair&& s) -> Pair {
+    Pair r;
+    r.near = move(s.near);
+    r.far = move(s.far);
+    return r;
+}
+
+function pair() -> Pair {
+    OwnedSocket listening = owned_socket(listen_on("127.0.0.1", 0));
+    Pair p;
+    p.near = owned_socket(connect("127.0.0.1", local_port(listening.sock)));
+    p.far = owned_socket(accept(listening.sock));
+    return p;
+}
+
+// Whether the connection has ended, as `s`, its other end, sees it: a read that finds the end, and
+// not one that waits in vain.
+function ended(OwnedSocket* s, int wait_ms) -> bool {
+    u8<8> buf;
+    return io_read_tmo(s.sock, begin(buf), len(buf), wait_ms).tag != SocketRW::timeout;
+}
+
+function early(OwnedSocket&& s, bool leave) -> int {
+    const OwnedSocket mine = move(s);
+    if (leave) { return 1; }
+    return is_open(&mine) ? 2 : 3;
+}
+
+function main() -> int {
+    expect_checks(12);
+    int fails = 0;
+    {
+        Pair p = pair();
+        fails += ok("both ends are open", is_open(&p.near) && is_open(&p.far));
+        fails += ok("and stay so", !ended(&p.far, 50));
+        { const OwnedSocket inner = move(p.near); }
+        fails += ok("a scope's end closes it", ended(&p.far, WAIT_MS));
+        fails += ok("what it was moved from has nothing", !is_open(&p.near));
+    }
+    {
+        Pair p = pair();
+        fails += eq_i("an early return", early(move(p.near), true), 1);
+        fails += ok("closes it", ended(&p.far, WAIT_MS));
+    }
+    {
+        Pair p = pair();
+        close(&p.near);
+        fails += ok("close", !is_open(&p.near) && ended(&p.far, WAIT_MS));
+    }
+    {
+        Pair p = pair(), q = pair();
+        p.near = move(q.near);
+        fails += ok("another in its place closes the first", ended(&p.far, WAIT_MS));
+        fails += ok("... and not the second", !ended(&q.far, 50));
+    }
+    {
+        IoCancel cancel;
+        {
+            Pair p = pair();
+            Socket s = p.near.sock;
+            p.near.sock = Socket::error("it has another owner");
+            const OwnedSocket watched = owned_socket(s, &cancel);
+            fails += ok("attached while it is open", cancel.attached);
+        }
+        fails += ok("detached once it is closed", !cancel.attached);
+        Pair p = pair();
+        io_cancel_request(&cancel);
+        fails += ok("a request after that touches no other", !ended(&p.near, 50));
+    }
+    if (fails == 0) { print("[OK] owned_socket"); }
+    return fails;
+}

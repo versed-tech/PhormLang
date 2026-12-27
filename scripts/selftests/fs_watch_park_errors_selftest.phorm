@@ -1,6 +1,6 @@
 // A failed parked wait names the RIGHT reason.
 //
-// The runtime gives "not an actor" its own code (io's IO_PARK_NOT_AN_ACTOR), distinct
+// The runtime gives "not an actor" its own code (fs's IO_PARK_NOT_AN_ACTOR), distinct
 // from a failed submit, and io_park_failure names each case -- so a watch whose
 // directory was deleted under a parked ACTOR does not report "parked watching requires
 // an actor".

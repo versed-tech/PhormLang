@@ -1772,7 +1772,7 @@ push(list, move(data));      // Transfer ownership -- data invalidated
 
 \section{File I/O}
 
-File operations use result enums to handle errors without exceptions.
+Files are the \texttt{fs} module's (\texttt{import fs;}). File operations use result enums to handle errors without exceptions.
 
 \subsection{File Types}
 
@@ -1995,7 +1995,7 @@ synthesizes the import for snippet-style invocations (\texttt{phorm -e 'print(1
 \texttt{ring\_array}, \texttt{priority\_queue}, \texttt{bitset},
 \texttt{hash}, \texttt{string}, \texttt{result},
 \texttt{optional}, \texttt{pair}, \texttt{umap}, \texttt{uset},
-\texttt{omap}, \texttt{oset}, \texttt{io}, \texttt{comprehension}, \texttt{os},
+\texttt{omap}, \texttt{oset}, \texttt{net}, \texttt{comprehension}, \texttt{os},
 \texttt{macro}, \texttt{structs}, \texttt{algorithm}, \texttt{rng}, \texttt{math},
 \texttt{datetime}, \texttt{fs}, \texttt{encoding}, and \texttt{atomic}. Modules that depend on
 external DLLs not guaranteed on every machine (\texttt{re} -- PCRE2, \texttt{tls},
@@ -2970,8 +2970,8 @@ function main() -> int {
 
 The standard library is a set of modules, each a file in \texttt{scripts/modules} (a release's
 \texttt{lib/}). \texttt{import std;} brings in the foundational ones: \texttt{math},
-\texttt{string}, the containers (\texttt{array}, \texttt{umap}, \texttt{omap}, ...), \texttt{io}
-(files and sockets), \texttt{fs} (the file system) and the rest listed in section~\ref{sec:std}.
+\texttt{string}, the containers (\texttt{array}, \texttt{umap}, \texttt{omap}, ...), \texttt{fs}
+(files and folders), \texttt{net} (sockets) and the rest listed in section~\ref{sec:std}.
 Section~\ref{sec:module-catalogue} lists every module by area.
 
 \section{Memory Intrinsics}
@@ -3329,7 +3329,7 @@ are parts of the one before them, imported through it.
 \texttt{array}, \texttt{string}, \texttt{span}, \texttt{deque}, \texttt{stable\_array},
 \texttt{small\_array}, \texttt{ring\_array}, \texttt{priority\_queue}, \texttt{bitset},
 \texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset} (\texttt{btree}), \texttt{hash},
-\texttt{result}, \texttt{optional}, \texttt{pair}, \texttt{memory}, \texttt{io}, \texttt{os},
+\texttt{result}, \texttt{optional}, \texttt{pair}, \texttt{memory}, \texttt{net}, \texttt{os},
 \texttt{fs}, \texttt{datetime}, \texttt{encoding}, \texttt{math} (\texttt{math\_data},
 \texttt{math\_tables}), \texttt{rng},
 \texttt{algorithm}, \texttt{atomic}, \texttt{comprehension} (list comprehensions),
@@ -3401,7 +3401,9 @@ finding and minimisation \\
 \texttt{websocket}, \texttt{ws\_client}, \texttt{ws\_server} & WebSockets (RFC 6455), with
 compression (\texttt{pmd}) \\
 \texttt{ftp} & files on another machine over FTP, FTPS or SFTP (\texttt{sftp}, \texttt{ssh},
-\texttt{ssh\_key}, \texttt{ssh\_wire}) \\
+\texttt{ssh\_key}, \texttt{ssh\_link}, \texttt{ssh\_wire}, \texttt{sftp\_wire}) \\
+\texttt{ftp\_server} & folders given to others over FTP, FTPS or SFTP (\texttt{sftp\_server},
+\texttt{ssh\_server}, \texttt{shared\_folder}) \\
 \texttt{sse} & server-sent events \\
 \texttt{cdp} & a headless Chromium, Chrome or Edge, driven over the DevTools protocol \\
 \texttt{stackexchange} & the Stack Exchange API \\
@@ -3709,8 +3711,49 @@ that has the server's key in it, and checks that the server is there.
 Only what is safe today is spoken: keys agreed on with Curve25519 or P-256, AES-GCM, and servers'
 keys that are Ed25519, ECDSA, or RSA with SHA-2. A server without them is refused, with what it has
 instead. The modules underneath are \texttt{ssh} (the connection), \texttt{ssh\_key} (key files,
-signatures and known servers) and \texttt{sftp} (the files); there is no remote shell, no forwarding
-of ports and no server.
+signatures and known servers) and \texttt{sftp} (the files); there is no remote shell and no
+forwarding of ports.
+
+\subsection{ftp\_server Module}
+\label{sec:mod-ftp-server}
+
+A server for the other side: it gives a folder to each account, over the protocol it is started
+with.
+
+\begin{lstlisting}
+import array;
+import ftp;
+import ftp_server;
+
+FtpServerConfig c = ftp_server_config(FtpProtocol::sftp);
+c.host_key = "host_key";
+push(c.accounts, ftp_account("ann", password, "C:/data/out"));
+ftp_serve(c)!;    // until Ctrl-C
+\end{lstlisting}
+
+\texttt{ftp\_serve} returns when the program is told to end. A program with something else to do
+calls \texttt{ftp\_server\_start}, which returns an \texttt{FtpServing}; the server stops when that
+goes out of scope, or at \texttt{ftp\_server\_stop}. A client that is in the middle of something then
+has five seconds to finish it. \texttt{port} may be 0 for one the system chooses, which
+\texttt{ftp\_server\_port} tells.
+
+\begin{tabular}{p{0.28\textwidth}p{0.64\textwidth}}
+\texttt{ftp} & needs nothing more, and protects nothing: passwords and files go in the clear \\
+\texttt{ftps}, \texttt{ftps\_implicit} & \texttt{tls} names the certificate, as for \texttt{webserver} \\
+\texttt{sftp} & \texttt{host\_key} names the server's own key, made once with
+\texttt{ssh-keygen -t ed25519 -N "" -f host\_key} \\
+\end{tabular}
+
+An \texttt{FtpAccount} sees its folder as the whole of the disk: no path leads out of it, though a
+symbolic link that is in it is followed. With \texttt{read\_only} it can change nothing. It logs in
+with its password or, over SFTP, with a key that the file \texttt{authorized\_keys} lists; an account
+with neither is refused when the server starts. Three wrong passwords (over SFTP, six wrong passwords
+or keys) end the connection. Over FTPS no user is let in before TLS, and no file goes without it.
+
+FTP and FTPS send each file over a second connection, which the client opens to a port the server
+names. Behind a router, \texttt{public\_address} is the router's address, and \texttt{first\_port}
+and \texttt{last\_port} the ports it passes on. Active mode, in which the server connects to the
+client, is refused, and so is IPv6.
 
 \subsection{webserver Module}
 \label{sec:mod-webserver}

@@ -5,7 +5,7 @@
 // that back about 40 ms: a client that sends a few small messages before it reads, as SFTP's does,
 // waited at every one of them (Linux: 2.1 s for five megabytes in small pieces over loopback).
 import atomic;
-import io;
+import net;
 import string;
 import testkit;
 

@@ -2546,7 +2546,7 @@ function main() -> int {
 
 Aliases are useful when module names are long or when you want a more concise prefix.
 An alias stands for its module everywhere a module qualifier is written: calls
-(\texttt{tc.add}), globals and constants (\texttt{tc.PI}), function-pointer globals
+(\texttt{tc.add}), types (\texttt{tc.Complex z;}), globals and constants (\texttt{tc.PI}), function-pointer globals
 (\texttt{tc.handler(x)}), and operators (\texttt{a tc.+ b}, see
 Section~\ref{sec:qualified-operators}). Importing a module under an alias and again under
 its own name (directly or through a dependency) imports it once.
@@ -3076,7 +3076,7 @@ import std;
 \texttt{std} brings in \texttt{memory}, \texttt{array}, \texttt{span}, \texttt{deque},
 \texttt{stable\_array}, \texttt{small\_array}, \texttt{ring\_array}, \texttt{priority\_queue},
 \texttt{bitset}, \texttt{hash}, \texttt{string}, \texttt{result}, \texttt{optional},
-\texttt{pair}, \texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset}, \texttt{io},
+\texttt{pair}, \texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset}, \texttt{net},
 \texttt{comprehension}, \texttt{os}, \texttt{macro}, \texttt{structs}, \texttt{algorithm},
 \texttt{rng}, \texttt{math}, \texttt{datetime}, \texttt{fs}, \texttt{encoding} and
 \texttt{atomic}. A program (or a module) may instead import just the modules it uses, e.g.\

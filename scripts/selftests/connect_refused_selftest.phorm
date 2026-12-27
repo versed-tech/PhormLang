@@ -6,7 +6,7 @@
 // The port is one this test just closed, so nothing can be listening on it.
 import string;
 import atomic;
-import io;
+import net;
 import testkit;
 
 const i64 PROMPT_US = 500000;   // a refusal is microseconds; the retry was 2 s

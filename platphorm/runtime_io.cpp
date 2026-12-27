@@ -40,7 +40,7 @@ extern "C" void* phorm_file_open(const char* path, const char* mode) {
     // nullptr (empty SSO strings have no backing buffer), and
     // `fopen(NULL, ...)` is undefined behaviour -- on Windows it
     // aborts the process with no diagnostic. Return a null handle so
-    // the Phorm-level wrapper (`io.phorm::file_open`) reports a
+    // the Phorm-level wrapper (`fs.phorm::file_open`) reports a
     // `File::error("Invalid argument")` like any other open failure.
     if (!path || !*path || !mode) {
         errno = EINVAL;
@@ -637,7 +637,7 @@ extern "C" int32_t phorm_io_read(int64_t sock, void* buf, size_t size) {
 // Other negative values carry the underlying socket error (the regular phorm_io_read encoding).
 extern "C" int32_t phorm_io_read_tmo(int64_t sock, void* buf, size_t size, int64_t timeout_ms) {
     // A negative timeout means "no deadline" -- plain blocking read, on
-    // every path (matches the io.phorm wrapper's documented contract).
+    // every path (matches the net.phorm wrapper's documented contract).
     if (timeout_ms < 0) {
         return phorm_io_read(sock, buf, size);
     }

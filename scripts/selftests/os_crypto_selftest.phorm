@@ -162,6 +162,13 @@ function widths() -> int {
     return bad;
 }
 
+function secrets() -> int {
+    int bad = ok("the same secret", same_secret("open sesame", "open sesame") && same_secret("", ""));
+    bad += ok("its last byte", !same_secret("open sesamE", "open sesame"));
+    bad += ok("a part of it, and more than it", !same_secret("open", "open sesame") && !same_secret("open sesame!", "open sesame"));
+    return bad;
+}
+
 function main() -> int {
     for must(read_list("scripts/testdata/crypto/vectors.txt")) : line {
         const string_view[] parts = split(*line, ' ');
@@ -171,7 +178,7 @@ function main() -> int {
     bad += agreement("X25519", Curve::x25519) + agreement("P-256", Curve::p256);
     bad += right_way_round() + agreement("P-384", Curve::p384) + agreement("P-521", Curve::p521);
     bad += ecdsa("p256", Curve::p256, HashKind::sha256) + ecdsa("p384", Curve::p384, HashKind::sha384);
-    bad += ecdsa("p521", Curve::p521, HashKind::sha512) + rsa();
+    bad += ecdsa("p521", Curve::p521, HashKind::sha512) + rsa() + secrets();
     if (bad == 0) { print("[OK] os_crypto"); }
     return bad;
 }

@@ -9,8 +9,10 @@ import array;
 import datetime;
 import optional;
 import result;
+import sftp_wire;
 import ssh;
 import ssh_key;
+import ssh_link;
 import ssh_wire;
 import string;
 import umap;
@@ -39,14 +41,9 @@ export struct SftpEntry {
     Instant? modified;
 };
 
-const int _INIT = 1, _VERSION = 2, _OPEN = 3, _CLOSE = 4, _READ = 5, _WRITE = 6, _OPENDIR = 11, _READDIR = 12;
-const int _REMOVE = 13, _RENAME = 18, _STATUS = 101, _HANDLE = 102, _DATA = 103, _NAME = 104, _EXTENDED = 200;
-
-const u32 _OK = 0, _END = 1;
 const size_t _PIECE = 32768;
 const size_t _MOST = 1048576;       // bytes an answer may have
 const size_t _AHEAD = 64;           // pieces asked for, or sent, before the first answer is waited for
-const char* _OVER = "posix-rename@openssh.com";
 
 function<T> _bad(Sftp* s) -> SshResult<T> {
     ssh_close(&s.ssh);
@@ -67,16 +64,16 @@ export function sftp_connect(const SshServer server, const SshLogin login) -> Ss
     ssh_subsystem(&s.ssh, "sftp")!;
     string hello;
     put_u32(&hello, 5);
-    put_u8(&hello, _INIT);
+    put_u8(&hello, SFTP_INIT);
     put_u32(&hello, 3);
     ssh_write(&s.ssh, hello)!;
     const string answer = _packet(&s)!;
     SshReader r = ssh_reader(answer);
-    if (take_u8(&r) != _VERSION || take_u32(&r) < 3) { return _bad<Sftp>(&s); }
+    if (take_u8(&r) != SFTP_VERSION || take_u32(&r) < 3) { return _bad<Sftp>(&s); }
     while (left(&r) > 0 && !r.cut) {
         const string_view name = take_text(&r);
         take_text(&r);
-        if (name == string_view(_OVER)) { s.renames_over = true; }
+        if (name == string_view(SFTP_RENAME_OVER)) { s.renames_over = true; }
     }
     return SshResult<Sftp>::ok(move(s));
 }
@@ -124,9 +121,9 @@ function _status(const string answer) -> _Status {
     st.text = take_text(&r);
     if (empty(st.text)) {
         switch (st.code) {
-            case 2: st.text = "no such file";
-            case 3: st.text = "permission denied";
-            case 8: st.text = "the server cannot do that";
+            case SFTP_MISSING: st.text = "no such file";
+            case SFTP_REFUSED: st.text = "permission denied";
+            case SFTP_UNSUPPORTED: st.text = "the server cannot do that";
             default: st.text << "the server failed (" << st.code << ")";
         }
     }
@@ -136,14 +133,14 @@ function _status(const string answer) -> _Status {
 // An answer that has to be of `kind`; another is the reason it failed.
 function _wanted(Sftp* s, const string answer, int kind, const string what) -> SshResult<string> {
     if (_kind(answer) == kind) { return SshResult<string>::ok(answer); }
-    if (_kind(answer) == _STATUS) { return SshResult<string>::error(what + ": " + _status(answer).text); }
+    if (_kind(answer) == SFTP_STATUS) { return SshResult<string>::error(what + ": " + _status(answer).text); }
     return _bad<string>(s);
 }
 
 function _done(Sftp* s, const string answer, const string what) -> SshResult<bool> {
-    if (_kind(answer) != _STATUS) { return _bad<bool>(s); }
+    if (_kind(answer) != SFTP_STATUS) { return _bad<bool>(s); }
     const _Status st = _status(answer);
-    if (st.code != _OK) { return SshResult<bool>::error(what + ": " + st.text); }
+    if (st.code != SFTP_OK) { return SshResult<bool>::error(what + ": " + st.text); }
     return SshResult<bool>::ok(true);
 }
 
@@ -159,7 +156,7 @@ function _as_text(const string s) -> string {
 }
 
 function _handle(Sftp* s, int kind, const string body, const string what) -> SshResult<string> {
-    const string answer = _wanted(s, _answer(s, _ask(s, kind, body)!)!, _HANDLE, what)!;
+    const string answer = _wanted(s, _answer(s, _ask(s, kind, body)!)!, SFTP_HANDLE, what)!;
     SshReader r = ssh_reader(answer);
     take_u8(&r);
     return SshResult<string>::ok(take_text(&r));
@@ -176,7 +173,7 @@ function _ask_piece(Sftp* s, const string handle, u64 at, size_t size) -> SshRes
     put_u64(&body, at);
     put_u32(&body, size);
     _Asked a;
-    a.id = _ask(s, _READ, body)!;
+    a.id = _ask(s, SFTP_READ, body)!;
     a.at = at;
     a.size = size;
     return SshResult<_Asked>::ok(a);
@@ -199,11 +196,11 @@ function _read_all(Sftp* s, const string handle, const string what,
         ++next;
         const string answer = _answer(s, a.id)!;
         if (ended) { continue; }    // an answer to what was asked for in vain
-        if (_kind(answer) == _STATUS && _status(answer).code == _END) {
+        if (_kind(answer) == SFTP_STATUS && _status(answer).code == SFTP_END) {
             ended = true;
             continue;
         }
-        const SshResult<string> good = _wanted(s, answer, _DATA, what);
+        const SshResult<string> good = _wanted(s, answer, SFTP_DATA, what);
         if (good.tag == SshResult<string>::error) {
             result = SshResult<bool>::error(good.error);
             ended = true;
@@ -222,7 +219,7 @@ function _read_all(Sftp* s, const string handle, const string what,
             // The file ends here, or the server gives less at a time: the rest is asked for from here.
             bool more = false;
             while (next < len(asked)) {
-                if (_kind(_answer(s, asked[next].id)!) == _DATA) { more = true; }
+                if (_kind(_answer(s, asked[next].id)!) == SFTP_DATA) { more = true; }
                 ++next;
             }
             if (more) { size = len(piece); }
@@ -239,12 +236,12 @@ function _read_all(Sftp* s, const string handle, const string what,
 
 export function sftp_receive(Sftp* s, const string path, closure(const u8*, size_t) -> SshResult<bool> take_piece) -> SshResult<bool> {
     string body = _as_text(path);
-    put_u32(&body, 1);    // to read
+    put_u32(&body, SFTP_TO_READ);
     put_u32(&body, 0);    // nothing said of the file
-    const string handle = _handle(s, _OPEN, body, path)!;
+    const string handle = _handle(s, SFTP_OPEN, body, path)!;
     const SshResult<bool> result = _read_all(s, handle, path, take_piece);
     if (!empty(s.ssh.lost)) { return result; }
-    const SshResult<bool> closed = _do(s, _CLOSE, _as_text(handle), path);
+    const SshResult<bool> closed = _do(s, SFTP_CLOSE, _as_text(handle), path);
     return result.tag == SshResult<bool>::error ? result : closed;
 }
 
@@ -268,7 +265,7 @@ function _write_all(Sftp* s, const string handle, const string what,
             string body = _as_text(handle);
             put_u64(&body, at);
             put_text(&body, substr(string_view(piece), 0, n.ok));
-            push(asked, _ask(s, _WRITE, body)!);
+            push(asked, _ask(s, SFTP_WRITE, body)!);
             at += n.ok;
             continue;
         }
@@ -286,12 +283,12 @@ function _write_all(Sftp* s, const string handle, const string what,
 // until it puts nothing. One that fails halfway leaves the part that was sent.
 export function sftp_send(Sftp* s, const string path, closure(u8*, size_t) -> SshResult<size_t> give) -> SshResult<bool> {
     string body = _as_text(path);
-    put_u32(&body, 26);    // to write; made when it is not there, emptied when it is
+    put_u32(&body, SFTP_TO_WRITE | SFTP_MAKE | SFTP_EMPTY);
     put_u32(&body, 0);
-    const string handle = _handle(s, _OPEN, body, path)!;
+    const string handle = _handle(s, SFTP_OPEN, body, path)!;
     const SshResult<bool> result = _write_all(s, handle, path, give);
     if (!empty(s.ssh.lost)) { return result; }
-    const SshResult<bool> closed = _do(s, _CLOSE, _as_text(handle), path);
+    const SshResult<bool> closed = _do(s, SFTP_CLOSE, _as_text(handle), path);
     return result.tag == SshResult<bool>::error ? result : closed;
 }
 
@@ -304,14 +301,14 @@ function _entry(SshReader* r) -> SftpEntry {
     e.name = take_text(r);
     take_text(r);    // the line `ls -l` would write
     const u32 has = take_u32(r);
-    if ((has & 1) != 0) { e.size = i64?::value(i64(take_u64(r))); }
-    if ((has & 2) != 0) { take_u64(r); }    // its owner and group
-    if ((has & 4) != 0) { e.mode = u32?::value(take_u32(r)); }
-    if ((has & 8) != 0) {
+    if ((has & SFTP_HAS_SIZE) != 0) { e.size = i64?::value(i64(take_u64(r))); }
+    if ((has & SFTP_HAS_OWNER) != 0) { take_u64(r); }    // and its group
+    if ((has & SFTP_HAS_MODE) != 0) { e.mode = u32?::value(take_u32(r)); }
+    if ((has & SFTP_HAS_TIMES) != 0) {
         take_u32(r);    // when it was last read
         e.modified = Instant?::value(Instant{take_u32(r), 0});
     }
-    if ((has & 2147483648) != 0) {
+    if ((has & SFTP_HAS_MORE) != 0) {
         for 0..take_u32(r) : _ {
             if (r.cut) { break; }
             take_text(r);
@@ -323,13 +320,13 @@ function _entry(SshReader* r) -> SftpEntry {
 
 // What is in the directory `path`, but for itself and the one above it.
 export function sftp_list(Sftp* s, const string path) -> SshResult<SftpEntry[]> {
-    const string handle = _handle(s, _OPENDIR, _as_text(path), path)!;
+    const string handle = _handle(s, SFTP_OPENDIR, _as_text(path), path)!;
     SftpEntry[] out;
     SshResult<bool> result = SshResult<bool>::ok(true);
     while (true) {
-        const string answer = _answer(s, _ask(s, _READDIR, _as_text(handle))!)!;
-        if (_kind(answer) == _STATUS && _status(answer).code == _END) { break; }
-        const SshResult<string> good = _wanted(s, answer, _NAME, path);
+        const string answer = _answer(s, _ask(s, SFTP_READDIR, _as_text(handle))!)!;
+        if (_kind(answer) == SFTP_STATUS && _status(answer).code == SFTP_END) { break; }
+        const SshResult<string> good = _wanted(s, answer, SFTP_NAME, path);
         if (good.tag == SshResult<string>::error) {
             result = SshResult<bool>::error(good.error);
             break;
@@ -343,7 +340,7 @@ export function sftp_list(Sftp* s, const string path) -> SshResult<SftpEntry[]> 
             if (e.name != "." && e.name != "..") { push(out, e); }
         }
     }
-    if (empty(s.ssh.lost)) { _do(s, _CLOSE, _as_text(handle), path)!; }
+    if (empty(s.ssh.lost)) { _do(s, SFTP_CLOSE, _as_text(handle), path)!; }
     if (result.tag == SshResult<bool>::error) { return SshResult<SftpEntry[]>::error(result.error); }
     return SshResult<SftpEntry[]>::ok(out);
 }
@@ -351,8 +348,8 @@ export function sftp_list(Sftp* s, const string path) -> SshResult<SftpEntry[]> 
 // In place of a file called `to`, where the server can do that; else that is an error.
 export function sftp_rename(Sftp* s, const string from, const string to) -> SshResult<bool> {
     const string names = _as_text(from) + _as_text(to);
-    if (s.renames_over) { return _do(s, _EXTENDED, _as_text(_OVER) + names, from); }
-    return _do(s, _RENAME, names, from);
+    if (s.renames_over) { return _do(s, SFTP_EXTENDED, _as_text(SFTP_RENAME_OVER) + names, from); }
+    return _do(s, SFTP_RENAME, names, from);
 }
 
-export function sftp_delete(Sftp* s, const string path) -> SshResult<bool> { return _do(s, _REMOVE, _as_text(path), path); }
+export function sftp_delete(Sftp* s, const string path) -> SshResult<bool> { return _do(s, SFTP_REMOVE, _as_text(path), path); }

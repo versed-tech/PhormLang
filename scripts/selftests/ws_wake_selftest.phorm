@@ -3,7 +3,6 @@
 // larger than would fit the socket's buffers together, then reads a few and the last. A connection
 // that has ended may still be woken.
 import atomic;
-import io;
 import loopback_server;
 import string;
 import testkit;

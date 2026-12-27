@@ -539,7 +539,7 @@ private:
     void intrinsic_actor_profile_get(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_actor_profile_set(ExecutionContext& ctx, Instruction& instr);
 
-    // File I/O intrinsics (primitive types — the io module wraps with File/FileRW enums)
+    // File I/O intrinsics (primitive types — the fs module wraps with File/FileRW enums)
     void intrinsic_file_open(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_file_read(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_stdin_read(ExecutionContext& ctx, Instruction& instr);
@@ -590,7 +590,7 @@ private:
     void intrinsic_file_size(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_file_errno(ExecutionContext& ctx, Instruction& instr);
 
-    // Network I/O intrinsics (primitive types — the io module wraps with Socket/SocketRW enums)
+    // Network I/O intrinsics (primitive types — the net module wraps with Socket/SocketRW enums)
     void intrinsic_listen(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_connect(ExecutionContext& ctx, Instruction& instr);
     void intrinsic_accept(ExecutionContext& ctx, Instruction& instr);

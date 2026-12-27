@@ -1,6 +1,6 @@
 import array;
 import string;
-import io;
+import net;
 
 // Simple echo server - single read/write, no loop
 

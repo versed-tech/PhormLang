@@ -299,8 +299,9 @@ The postfix \texttt{!} operator provides concise error propagation. When applied
 a fallible value, it either unwraps the success payload or returns early with the
 error. It is not built into the compiler: it is a library postfix operator
 declared per type. The \texttt{result} module declares it for
-\texttt{Result<E, T>}, and the \texttt{io} module for \texttt{File},
-\texttt{FileRW}, \texttt{Socket} and \texttt{SocketRW}. An enum of the program's
+\texttt{Result<E, T>}, the \texttt{fs} module for \texttt{File} and
+\texttt{FileRW}, and the \texttt{net} module for \texttt{Socket} and
+\texttt{SocketRW}. An enum of the program's
 own does not get it by having an \texttt{error} first variant; applying \texttt{!}
 to one is a compile error until the program declares the operator for it.
 

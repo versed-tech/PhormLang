@@ -58,6 +58,9 @@
     <ClCompile Include="actor_charging.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="body_calls.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="phorm_flags.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -715,6 +718,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="actor_charging.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="body_calls.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="section_bytes.h">

@@ -10,7 +10,8 @@
 import array;
 import string;
 import result;
-import io;
+import fs;
+import net;
 import foreign_handle;  // HCertStore, HSsl
 #if (PLATFORM == "Windows")
 import encoding;   // base64_decode: a trusted certificate's PEM body to the DER SChannel reports
@@ -528,7 +529,7 @@ export struct TlsServerFiles {
     string pfx_password;
 };
 
-// `cred` is the client's own; a server's connection leaves it empty and borrows the server's.
+// `cred` is the client's own; a server's connection (`serving`) borrows the server's.
 // `pending` is ciphertext a handshake read past its last message (SChannel's SECBUFFER_EXTRA):
 // a client's first request often comes in the same packet as its handshake's end, and the
 // first read decrypts it before reading the socket. OpenSSL keeps its own, so it stays empty there.
@@ -541,6 +542,7 @@ export struct TlsConnection {
     string pending;
     string unread;
     size_t unread_at;
+    bool serving;
 };
 
 destructor TlsConnection {
@@ -748,8 +750,11 @@ function _tls_server_load(const TlsServerFiles* files) -> TlsResult<TlsServer> {
 
 // The server's handshake on an accepted socket: AcceptSecurityContext until it completes.
 function _tls_accept_on(TlsServer* server, Socket sock) -> TlsResult<TlsConnection> {
-    TlsConnection conn;   // no credential of its own: it borrows the server's
+    TlsConnection conn;
     conn.socket = sock;
+    conn.serving = true;
+    conn.cred.handle =@ server.cred;
+    conn.cred.borrowed = true;
     conn.ctx.handle =@ alloc(16);
     memset(conn.ctx.handle, 0, 16);
     u8<16> expiry;
@@ -848,7 +853,20 @@ export function tls_write_bytes(TlsConnection* conn, const u8* src, size_t dlen)
     return TlsResult<int>::ok(int(dlen));
 }
 
-// A post-handshake message DecryptMessage handed back (SEC_I_RENEGOTIATE), given to the client's
+// One more round of a connection's context past its handshake, a client's or a server's: `in_desc`
+// what the peer said, null when it is this side's turn; `out_desc` what there is to say to it.
+function _tls_round(TlsConnection* conn, void* in_desc, void* out_desc) -> int {
+    int ctx_attr = 0;
+    u8<16> expiry;
+    if (conn.serving) {
+        return _AcceptSecCtx(conn.cred.handle, conn.ctx.handle, in_desc, ASC_REQ_FLAGS,
+            SECURITY_NATIVE_DREP, null, out_desc, &ctx_attr, &expiry);
+    }
+    return _InitSecCtx(conn.cred.handle, conn.ctx.handle, null, ISC_REQ_FLAGS_PINNED, 0,
+        SECURITY_NATIVE_DREP, in_desc, 0, null, out_desc, &ctx_attr, &expiry);
+}
+
+// A post-handshake message DecryptMessage handed back (SEC_I_RENEGOTIATE), given to the
 // context: the message is the decrypt's SECBUFFER_EXTRA (`sbs`, four buffers), and what follows it
 // in `buf` is moved to the front (`*have` its length afterwards). False when the context refuses.
 function _tls_post_handshake(TlsConnection* conn, u8* buf, int* have, SecBuffer* sbs) -> bool {
@@ -865,10 +883,7 @@ function _tls_post_handshake(TlsConnection* conn, u8* buf, int* have, SecBuffer*
     SecBuffer<1> out_sb;
     out_sb[0] = SecBuffer{0, SECBUFFER_TOKEN, null};
     SecBufferDesc out_desc = SecBufferDesc{0, 1, begin(out_sb)};
-    int ctx_attr = 0;
-    u8<16> expiry;
-    const int rc = _InitSecCtx(conn.cred.handle, conn.ctx.handle, null, ISC_REQ_FLAGS_PINNED, 0,
-        SECURITY_NATIVE_DREP, &in_desc, 0, null, &out_desc, &ctx_attr, &expiry);
+    const int rc = _tls_round(conn, &in_desc, &out_desc);
     if (int(out_sb[0].cb) > 0 && out_sb[0].pv !=@ null) {
         io_write_all(conn.socket, out_sb[0].pv, out_sb[0].cb);
         _FreeCtxBuf(out_sb[0].pv);
@@ -1074,10 +1089,7 @@ function _tls_end_writing(TlsConnection* conn) -> bool {
     SecBuffer<1> out_sb;
     out_sb[0] = SecBuffer{0, SECBUFFER_TOKEN, null};
     SecBufferDesc out_desc = SecBufferDesc{0, 1, begin(out_sb)};
-    int ctx_attr = 0;
-    u8<16> expiry;
-    _InitSecCtx(conn.cred.handle, conn.ctx.handle, null, ISC_REQ_FLAGS_PINNED, 0,
-        SECURITY_NATIVE_DREP, null, 0, null, &out_desc, &ctx_attr, &expiry);
+    _tls_round(conn, null, &out_desc);
     if (int(out_sb[0].cb) == 0 || out_sb[0].pv ==@ null) { return false; }
     const bool sent = io_write_all(conn.socket, out_sb[0].pv, out_sb[0].cb).tag == SocketRW::bytes;
     _FreeCtxBuf(out_sb[0].pv);
@@ -1500,8 +1512,7 @@ export function tls_connect_on_resuming(Socket sock, string_view host, string_vi
 export function tls_resumed(TlsConnection* conn) -> bool { return _tls_resumed(conn); }
 
 // Tells the peer that nothing more is written to it (close_notify), so it can tell the end of what
-// it was sent from a connection cut short; reading goes on. False when it could not be sent. For a
-// client's connection: a server's has no credential to say it with on Windows, where it is false.
+// it was sent from a connection cut short; reading goes on. False when it could not be sent.
 export function tls_end_writing(TlsConnection* conn) -> bool { return _tls_end_writing(conn); }
 
 export function tls_connect_trusting(string_view host, int port, string_view trust_pem)
@@ -1520,13 +1531,12 @@ export function tls_server(const TlsServerFiles files) -> TlsResult<TlsServer> {
     return _tls_server_load(&files);
 }
 
-// The server's TLS handshake on `sock`, a connection just accepted. The connection owns the
-// socket from here; a failed handshake closes it. Reads and writes are tls_read / tls_write, as a
-// client's are.
+// The server's TLS handshake on `sock`, a connection just accepted. The socket stays the caller's to
+// close, after a failed handshake too: a server whose shutdown cuts the sockets on a list takes it
+// off that list first, or the cut could land on the connection that has its number next. Reads and
+// writes are tls_read / tls_write, as a client's are.
 export function tls_accept(TlsServer* server, Socket sock) -> TlsResult<TlsConnection> {
-    TlsResult<TlsConnection> made = _tls_accept_on(server, sock);
-    if (made.tag == TlsResult<TlsConnection>::error) { close_socket(sock); }
-    return made;
+    return _tls_accept_on(server, sock);
 }
 
 // Ciphertext read off the connection's socket by someone else -- io_select, which waits for a

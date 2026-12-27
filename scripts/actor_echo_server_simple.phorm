@@ -1,4 +1,4 @@
-import io;
+import net;
 
 // Simple Actor Echo Server — single read/write per connection
 // Equivalent to async_echo_server_simple.phorm for benchmarking comparison.

@@ -1,0 +1,924 @@
+// ftp_server.phorm -- a server that gives folders to its clients: by FTP, by FTP over TLS (FTPS), or
+// over SSH (SFTP), with the same accounts and the same calls. The other side is the ftp module.
+//
+//     FtpServerConfig c = ftp_server_config(FtpProtocol::sftp);
+//     c.host_key = "host_key";    // made once: ssh-keygen -t ed25519 -N "" -f host_key
+//     push(c.accounts, ftp_account("ann", password, "C:/data/out"));
+//     ftp_serve(c)!;              // until Ctrl-C
+//
+// or, for a program with something else to do:
+//
+//     FtpServing s = ftp_server_start(c)!;    // stopped by ftp_server_stop, or when `s` goes
+//
+// AN ACCOUNT has a folder and sees nothing outside it (shared_folder says what that means), and may be
+// let read alone. It logs in with a password, or, by SFTP, with one of the keys in a list like
+// ~/.ssh/authorized_keys, which is read anew each time.
+//
+// PLAIN FTP says passwords and files in the clear, for anyone on the way to read. FTPS takes neither
+// that way here: no user is let in before TLS, and no file goes without it.
+//
+// Files go over a second connection that the client opens (passive mode), to a port the server says.
+// Behind a router, set `public_address` to the router's, and `first_port` and `last_port` to ports
+// that it passes on. SFTP needs none of that.
+//
+// NOT HERE: active mode (PORT), in which the server connects to wherever it is told; IPv6; owners and
+// permissions of files; text files' line ends changed on the way (TYPE A is taken, and changes nothing).
+
+import array;
+import atomic;
+import datetime;
+import fs;
+import ftp;             // FtpProtocol, FtpResult, ftp_default_port
+import net;
+import os;              // parse_int
+import os_crypto;       // same_secret
+import result;
+import sftp_server;
+import shared_folder;
+import ssh_key;
+import ssh_link;
+import ssh_server;
+import string;
+import thread;          // SpinLock, SpinGuard
+import tls;
+import umap;
+
+// Who may come in, and to what. An empty password is none, and so is an empty list of keys: an
+// account with neither lets nobody in.
+export struct FtpAccount {
+    string user, password;
+    string authorized_keys;     // a file
+    string folder;
+    bool read_only;
+};
+
+export function ftp_account(const string user, const string password, const string folder) -> FtpAccount {
+    FtpAccount a;
+    a.user = user;
+    a.password = password;
+    a.folder = folder;
+    return a;
+}
+
+export struct FtpServerConfig {
+    FtpProtocol protocol;
+    string bind_address;        // the interface to listen on, "" for every one
+    int port;                   // 0 for one the system chooses (ftp_server_port)
+    FtpAccount[] accounts;
+    TlsServerFiles tls;         // FTPS: the certificate
+    string host_key;            // SFTP: the server's key, a file without a passphrase
+    string public_address;      // said to clients as the place for files, "" for the one they came to
+    int first_port, last_port;  // where files may go, 0 for any
+    int idle_ms;                // how long a client may do nothing
+    int most_clients;
+};
+
+export function ftp_server_config(FtpProtocol protocol) -> FtpServerConfig {
+    FtpServerConfig c;
+    c.protocol = protocol;
+    c.port = ftp_default_port(protocol);
+    c.idle_ms = 300000;
+    c.most_clients = 100;
+    return c;
+}
+
+const int _LOGIN_MS = 30000;             // from connecting to being let in
+const int _FILES_MS = 30000;             // for the second connection to be there
+const int _ANSWER_MS = 30000;            // for a client to take an answer
+const int _FINISH_MS = 5000;             // for those in the middle of something when the server stops
+const int _WRONG_PASSWORD_MS = 500;      // so that guessing is slow
+const int _TRIES = 3;
+const size_t _PIECE = 65536;             // bytes of a file at a time
+const size_t _LINE_MOST = 8192;
+const string _ALL = "226 that was all";
+
+// ============================================================================
+// The server, and the clients it has
+// ============================================================================
+
+// One client, as the others see it: its actor says until when it may wait, and the watcher ends its
+// I/O when that is past or the server stops.
+export struct _FtpClient {
+    SpinLock lock;
+    IoCancel control, files;    // its connection, and the second one
+    i64 until_, files_until;    // 0 for no end
+    bool busy;                  // in the middle of something
+    atomic<i32> gone;
+};
+
+export struct _FtpServer {
+    FtpServerConfig config;
+    TlsServer tls;
+    SshHost host;
+    OwnedSocket listener;
+    IoCancel listening;
+    i64 started;                // timer_start's
+    int port;
+    SpinLock lock;
+    _FtpClient*[] clients;
+    atomic<i32> stopping, deaf, finished;    // told to stop; the acceptor has ended; so has the watcher
+};
+
+function _now(const _FtpServer* s) -> i64 { return i64(timer_elapsed_ms(s.started)); }
+
+function _is_stopping(_FtpServer* s) -> bool { return load(&s.stopping) != 0; }
+
+// The client may wait for `ms` from now on, and is in the middle of something or not.
+function _allow(const _FtpServer* s, _FtpClient* me, int ms, bool busy) -> void {
+    SpinGuard g = &me.lock;
+    me.until_ = _now(s) + ms;
+    me.busy = busy;
+}
+
+// The same for the second connection. While files go over it the first one is not waited for.
+function _allow_files(const _FtpServer* s, _FtpClient* me, int ms) -> void {
+    SpinGuard g = &me.lock;
+    me.files_until = _now(s) + ms;
+    me.until_ = 0;
+    me.busy = true;
+}
+
+// The second connection is over, whether or not it was cut: the next one starts afresh.
+function _files_over(_FtpClient* me) -> void {
+    SpinGuard g = &me.lock;
+    me.files_until = 0;
+    store(&me.files.requested, 0);
+}
+
+// Ends the client's I/O where its time is over. On Windows only I/O that is under way ends, so this
+// is said again until the client is gone.
+function _check(_FtpClient* c, i64 at, bool stopping, bool at_once) -> void {
+    SpinGuard g = &c.lock;
+    const bool over = (c.until_ != 0 && at > c.until_) || (stopping && (at_once || !c.busy));
+    if (over) { io_cancel_request(&c.control); }
+    if (over || (c.files_until != 0 && at > c.files_until)) { io_cancel_request(&c.files); }
+}
+
+// Looks after the clients until the server is told to stop and the last of them is gone.
+actor _watcher(_FtpServer* s) {
+    i64 stop_at = 0;
+    while (true) {
+        const bool stopping = _is_stopping(s), deaf = load(&s.deaf) != 0;
+        const i64 at = _now(s);
+        if (stopping && stop_at == 0) { stop_at = at + _FINISH_MS; }
+        if (stopping && !deaf) { io_cancel_request(&s.listening); }
+        bool none = true;
+        {
+            SpinGuard g = &s.lock;
+            size_t i = 0;
+            while (i < len(s.clients)) {
+                _FtpClient* c = s.clients[i];
+                if (load(&c.gone) != 0) {
+                    erase(s.clients, i);
+                    free(c);
+                    continue;
+                }
+                _check(c, at, stopping, at > stop_at);
+                ++i;
+            }
+            none = empty(s.clients);
+        }
+        if (deaf && none) { break; }
+        actor_sleep_ms(stopping ? 10 : 100);
+    }
+    store(&s.finished, 1);    // and the server may be freed
+}
+
+actor _acceptor(_FtpServer* s) {
+    while (!_is_stopping(s)) {
+        Socket sock = accept(s.listener.sock);
+        if (sock.tag != Socket::handle) {
+            actor_sleep_ms(10);
+            continue;
+        }
+        OwnedSocket owned = owned_socket(sock);
+        _FtpClient* c = null;
+        {
+            SpinGuard g = &s.lock;
+            if (!_is_stopping(s) && len(s.clients) < s.config.most_clients) {
+                c =@ alloc(sizeof<_FtpClient>());
+                memset(c, 0, sizeof<_FtpClient>());
+                c.until_ = _now(s) + _LOGIN_MS;
+                push(s.clients, c);
+            }
+        }
+        if (c ==@ null) { continue; }    // more than it takes: closed
+        spawn<128>(_client, s, c, move(owned));
+    }
+    close(&s.listener);
+    store(&s.deaf, 1);
+}
+
+actor _client(_FtpServer* s, _FtpClient* me, OwnedSocket sock) {
+    io_cancel_attach(&me.control, sock.sock);
+    sock.cancel =@ &me.control;
+    switch (s.config.protocol) {
+        case FtpProtocol::sftp: _serve_sftp(s, me, move(sock));
+        case FtpProtocol::ftp, FtpProtocol::ftps, FtpProtocol::ftps_implicit: _serve_ftp(s, me, move(sock));
+    }
+    store(&me.gone, 1);    // and may be freed
+}
+
+// ============================================================================
+// Who may come in
+// ============================================================================
+
+function _account(const _FtpServer* s, const string user) -> const FtpAccount* {
+    for s.config.accounts : a { if (a.user == user) { return a; } }
+    return null;
+}
+
+// As long in coming for a user there is not as for one there is.
+function _is_password(const FtpAccount* a, const string password) -> bool {
+    const bool same = same_secret(password, a ==@ null ? string("") : a.password);
+    return same && a !=@ null && !empty(a.password);
+}
+
+function _is_key(const FtpAccount* a, const string key) -> bool {
+    if (a ==@ null || empty(a.authorized_keys)) { return false; }
+    const FsResult<string> list = read_text(a.authorized_keys);
+    return list.tag == FsResult<string>::ok && ssh_authorized(list.ok, key);
+}
+
+// ============================================================================
+// SFTP
+// ============================================================================
+
+function _sftp(_FtpServer* s, _FtpClient* me, OwnedSocket&& sock) -> SshResult<bool> {
+    Ssh c = ssh_accept(move(sock), &s.host, closure(const string user, const SshProof* proof) -> bool {
+        const FtpAccount* a = _account(s, user);
+        switch (*proof) {
+            case SshProof::password(password): return _is_password(a, password);
+            case SshProof::key(key): return _is_key(a, key);
+        }
+    })!;
+    _allow(s, me, s.config.idle_ms, false);
+    const FtpAccount* account = _account(s, c.user);
+    const Result<string, SharedFolder> folder = shared_folder(account.folder, account.read_only);
+    if (folder.tag == Result<string, SharedFolder>::error) {
+        ssh_leave(&c, SshBye::done, "the account's folder is not there");
+        return SshResult<bool>::ok(false);
+    }
+    ssh_serve_subsystem(&c, "sftp")!;
+    sftp_serve(&c, &folder.ok, closure(bool in_the_middle) -> void { _allow(s, me, s.config.idle_ms, in_the_middle); })!;
+    ssh_finish(&c);
+    return SshResult<bool>::ok(true);
+}
+
+function _serve_sftp(_FtpServer* s, _FtpClient* me, OwnedSocket&& sock) -> void {
+    const SshResult<bool> done = _sftp(s, me, move(sock));
+    if (done.tag == SshResult<bool>::error) { return; }    // the client broke off, or was not let in
+}
+
+// ============================================================================
+// FTP: the conversation (RFC 959; TLS: RFC 4217; MLSD and the like: RFC 3659)
+// ============================================================================
+
+// Those up to `noop` are for somebody who is not logged in too.
+enum _Command : u8 {
+    auth, pbsz, prot, user, pass, feat, opts, syst, quit, noop,
+    type, mode, stru, allo, pwd, cwd, cdup, pasv, epsv, port, list, nlst, mlsd, mlst, size, mdtm, rest,
+    retr, stor, appe, rnfr, rnto, dele, mkd, rmd, abor
+};
+
+struct _Session {
+    _FtpServer* server;
+    _FtpClient* me;
+    OwnedSocket control;
+    TlsConnection tls;
+    bool secure;
+    string unread;              // of the client's, past the last line taken
+    string user;                // who it says it is
+    int wrong;                  // passwords
+    bool logged_in;
+    SharedFolder folder;
+    string at;                  // the folder it is in
+    string renaming;            // what RNTO gives a new name
+    u64 from;                   // where in a file the next one begins
+    bool files_secure;
+    OwnedSocket passive;        // listening for the second connection
+    bool over;
+};
+
+destructor _Session { if (this.secure) { tls_close(&this.tls); } }
+
+// A line of an answer goes out whole or the conversation is over. Until the login, all that is said
+// comes out of the time for that; after it, what is being answered is something under way.
+function _say(_Session* s, const string text) -> void {
+    if (s.over) { return; }
+    const string line = text + "\r\n";
+    if (s.logged_in) { _allow(s.server, s.me, _ANSWER_MS, true); }
+    if (!tls_or_plain_write(s.control.sock, s.secure ? &s.tls : null, data(line), len(line))) { s.over = true; }
+}
+
+// The last thing said.
+function _part(_Session* s, const string text) -> void {
+    _say(s, text);
+    s.over = true;
+}
+
+function _no_file(_Session* s, FileFault f) -> void { _say(s, "550 " + to_string(f)); }
+
+function _done(_Session* s, const FileAtResult<bool> r, const string text) -> void {
+    if (r.tag == FileAtResult<bool>::ok) { _say(s, text); }
+    else { _no_file(s, r.error); }
+}
+
+// The next line the client says, without its end; "" when the conversation is over.
+function _line(_Session* s) -> string {
+    while (!s.over) {
+        const size_t end = find(s.unread, '\n');
+        if (end != NPOS) {
+            string line = trim_right(substr(s.unread, 0, end));
+            s.unread = substr(s.unread, end + 1);
+            // Before ABOR some clients say it to the telnet of old as well.
+            while (len(line) >= 2 && u8(line[0]) == 255) { line = substr(line, 2); }
+            if (!empty(line)) { return line; }
+            continue;
+        }
+        if (len(s.unread) > _LINE_MOST) {
+            _part(s, "500 that line has no end");
+            break;
+        }
+        u8<4096> buf;
+        const int idle = s.logged_in ? s.server.config.idle_ms : _LOGIN_MS;
+        if (s.logged_in) { _allow(s.server, s.me, idle + 2000, false); }    // a moment more, to say so
+        const SocketRW r = tls_or_plain_read(s.control.sock, s.secure ? &s.tls : null, begin(buf), len(buf), idle);
+        if (_is_stopping(s.server)) { _part(s, "421 the server is stopping"); }
+        else if (r.tag == SocketRW::timeout) { _part(s, "421 nothing was said for too long"); }
+        else if (r.tag != SocketRW::bytes || r.bytes <= 0) { s.over = true; }
+        else { append(&s.unread, begin(buf), size_t(r.bytes)); }
+    }
+    return "";
+}
+
+function _secure(_Session* s) -> void {
+    TlsResult<TlsConnection> made = tls_accept(&s.server.tls, s.control.sock);
+    if (made.tag == TlsResult<TlsConnection>::error) {
+        s.over = true;
+        return;
+    }
+    s.tls = move(made.ok);
+    s.secure = true;
+}
+
+function _auth(_Session* s, const string how) -> void {
+    const string kind = to_upper(how);
+    if (s.server.config.protocol != FtpProtocol::ftps || s.secure) { return _say(s, "503 not now"); }
+    if (kind != "TLS" && kind != "TLS-C" && kind != "SSL") { return _say(s, "504 TLS, and nothing else"); }
+    // What came with that line came in the clear, from anyone on the way.
+    if (!empty(s.unread)) {
+        s.over = true;
+        return;
+    }
+    _say(s, "234 go on with TLS");
+    _secure(s);
+}
+
+function _user(_Session* s, const string user) -> void {
+    if (s.server.config.protocol == FtpProtocol::ftps && !s.secure) { return _say(s, "530 AUTH TLS first"); }
+    s.user = user;
+    s.logged_in = false;
+    _say(s, "331 and the password");
+}
+
+function _pass(_Session* s, const string password) -> void {
+    if (empty(s.user) || s.logged_in) { return _say(s, "503 USER first"); }
+    const FtpAccount* a = _account(s.server, s.user);
+    if (!_is_password(a, password)) {
+        actor_sleep_ms(_WRONG_PASSWORD_MS);
+        ++s.wrong;
+        if (s.wrong == _TRIES) { return _part(s, "421 the login was wrong too often"); }
+        return _say(s, "530 the login is wrong");
+    }
+    Result<string, SharedFolder> folder = shared_folder(a.folder, a.read_only);
+    if (folder.tag == Result<string, SharedFolder>::error) { return _say(s, "530 the account's folder is not there"); }
+    s.folder = folder.ok;
+    s.at = "/";
+    s.logged_in = true;
+    _say(s, "230 welcome");
+}
+
+function _features(_Session* s) -> void {
+    string out = "211-this is known here\r\n UTF8\r\n EPSV\r\n PASV\r\n SIZE\r\n MDTM\r\n REST STREAM\r\n MLST type*;size*;modify*;\r\n";
+    if (s.server.config.protocol != FtpProtocol::ftp) { out << " AUTH TLS\r\n PBSZ\r\n PROT\r\n"; }
+    _say(s, out << "211 that is all");
+}
+
+// ============================================================================
+// FTP: the second connection
+// ============================================================================
+
+struct _Files {
+    OwnedSocket sock;
+    TlsConnection tls;
+    bool secure;
+};
+
+destructor _Files { if (this.secure) { tls_close(&this.tls); } }
+
+function _Files(_Files&& f) -> _Files {
+    _Files result;
+    memcpy(&result, &f, sizeof<_Files>());
+    memset(&f, 0, sizeof<_Files>());
+    return result;
+}
+
+atomic<i32> _next_port;
+
+// A place for the client to connect to, on the address it reached the server at.
+function _listen(_Session* s) -> int {
+    const string address = local_address(s.control.sock);
+    const int first = s.server.config.first_port, count = first == 0 ? 1 : s.server.config.last_port - first + 1;
+    close(&s.passive);
+    _files_over(s.me);
+    for 0..count : _ {
+        const int port = first == 0 ? 0 : first + (fetch_add(&_next_port, 1) & 2147483647) % count;
+        Socket sock = listen_on(address, port);
+        if (sock.tag == Socket::handle) {
+            s.passive = owned_socket(sock, &s.me.files);
+            return local_port(sock);
+        }
+    }
+    return 0;
+}
+
+function _passive(_Session* s, bool extended) -> void {
+    const int port = _listen(s);
+    if (port == 0) { return _say(s, "425 there is no port for files"); }
+    string out;
+    if (extended) { out << "229 files go here (|||" << port << "|)"; }
+    else {
+        const string set = s.server.config.public_address;
+        const string address = empty(set) ? local_address(s.control.sock) : set;
+        out << "227 files go here (" << replace_all(address, ".", ",") << "," << port / 256 << "," << port % 256 << ")";
+    }
+    _say(s, out);
+}
+
+function _extended(_Session* s, const string what) -> void {
+    if (to_upper(what) == "ALL") { return _say(s, "200 nothing else, then"); }
+    if (!empty(what) && what != "1") { return _say(s, "522 IPv4, and nothing else (1)"); }
+    _passive(s, true);
+}
+
+// The client on the second connection. Another machine that comes there is turned away: it would
+// take the file, or give one of its own.
+function _connected(_Session* s) -> FtpResult<_Files> {
+    const string client = peer_address(s.control.sock);
+    _allow_files(s.server, s.me, _FILES_MS);
+    while (true) {
+        Socket sock = accept(s.passive.sock);
+        if (sock.tag != Socket::handle) { return FtpResult<_Files>::error("nobody came for it"); }
+        if (peer_address(sock) != client) {
+            close_socket(sock);
+            continue;
+        }
+        close(&s.passive);
+        _Files f;
+        f.sock = owned_socket(sock, &s.me.files);
+        if (s.files_secure) { f.tls = tls_accept(&s.server.tls, sock)!; }
+        f.secure = s.files_secure;
+        return FtpResult<_Files>::ok(move(f));
+    }
+}
+
+// Whether a file or a list may go now; what is missing is said.
+function _may_go(_Session* s) -> bool {
+    if (s.server.config.protocol != FtpProtocol::ftp && !s.files_secure) {
+        _say(s, "521 files go by TLS: PROT P first");
+        return false;
+    }
+    if (!is_open(&s.passive)) {
+        _say(s, "425 PASV or EPSV first");
+        return false;
+    }
+    return true;
+}
+
+// Sends what `give` puts in the buffer it is handed, until it puts nothing, and says that this was all.
+function _send_all(_Session* s, closure(u8*, size_t) -> FtpResult<size_t> give) -> FtpResult<bool> {
+    _Files f = _connected(s)!;
+    TlsConnection* tls = f.secure ? &f.tls : null;
+    u8[] buf;
+    resize(buf, _PIECE);
+    while (true) {
+        const size_t n = give(begin(buf), len(buf))!;
+        if (n == 0) { break; }
+        _allow_files(s.server, s.me, s.server.config.idle_ms);
+        if (!tls_or_plain_write(f.sock.sock, tls, begin(buf), n)) { return FtpResult<bool>::error("the connection broke"); }
+    }
+    if (tls !=@ null && !tls_end_writing(tls)) { return FtpResult<bool>::error("the connection broke"); }
+    shutdown_socket(f.sock.sock, 1);
+    // Said before the client's end of the connection is waited for: some close theirs only then. And
+    // that is waited for because a TLS client answers the end of the session, which would find the
+    // connection closed here, and the client an error where there was none.
+    _say(s, _ALL);
+    while (!s.over) {
+        const SocketRW r = tls_or_plain_read(f.sock.sock, tls, begin(buf), len(buf), 2000);
+        if (r.tag != SocketRW::bytes || r.bytes <= 0) { break; }
+    }
+    return FtpResult<bool>::ok(true);
+}
+
+// What the client sends, each piece given to `take`; and that this was all.
+function _receive_all(_Session* s, closure(const u8*, size_t) -> FtpResult<bool> take) -> FtpResult<bool> {
+    _Files f = _connected(s)!;
+    u8[] buf;
+    resize(buf, _PIECE);
+    while (true) {
+        _allow_files(s.server, s.me, s.server.config.idle_ms);
+        const SocketRW r = tls_or_plain_read(f.sock.sock, f.secure ? &f.tls : null, begin(buf), len(buf), s.server.config.idle_ms);
+        if (r.tag != SocketRW::bytes) { return FtpResult<bool>::error("the connection broke"); }
+        if (r.bytes <= 0) { break; }
+        take(begin(buf), r.bytes)!;
+    }
+    _say(s, _ALL);
+    return FtpResult<bool>::ok(true);
+}
+
+// The second connection is over; what went wrong with it is said.
+function _went(_Session* s, const FtpResult<bool> r) -> void {
+    close(&s.passive);
+    _files_over(s.me);
+    if (r.tag == FtpResult<bool>::error) { _say(s, "426 " + r.error); }
+}
+
+function _send_text(_Session* s, const string text) -> void {
+    if (!_may_go(s)) { return; }
+    _say(s, "150 here it comes");
+    size_t sent = 0;
+    size_t* at = &sent;
+    const string* from = &text;
+    _went(s, _send_all(s, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
+        const size_t rest = len(*from) - *at, n = rest < cap ? rest : cap;
+        memcpy(buf, data(*from) +@ *at, n);
+        *at += n;
+        return FtpResult<size_t>::ok(n);
+    }));
+}
+
+// ============================================================================
+// FTP: folders
+// ============================================================================
+
+// The client's path from the top, "" when it is none; that is said.
+function _path(_Session* s, const string given) -> string {
+    const FileAtResult<string> p = shared_path(s.at, given);
+    if (p.tag == FileAtResult<string>::ok) { return p.ok; }
+    _no_file(s, p.error);
+    return "";
+}
+
+function _go_to(_Session* s, const string given) -> void {
+    const string path = _path(s, given);
+    if (empty(path)) { return; }
+    const FileAtResult<FileInfo> info = shared_stat(&s.folder, path);
+    if (info.tag == FileAtResult<FileInfo>::error || !info.ok.is_dir) { return _say(s, "550 there is no such folder"); }
+    s.at = path;
+    _say(s, "250 there");
+}
+
+function _quoted(const string path) -> string { return "\"" + replace_all(path, "\"", "\"\"") + "\""; }
+
+// MLSD's and MDTM's time, UTC.
+function _stamp(Instant t) -> string { return format(to_datetime(t), "%Y%m%d%H%M%S"); }
+
+function _facts(const SharedEntry* e) -> string {
+    string out = e.info.is_dir ? "type=dir;" : "type=file;";
+    if (!e.info.is_dir) { out << "size=" << e.info.size << ";"; }
+    return out << "modify=" << _stamp(e.info.modified) << "; " << e.name;
+}
+
+enum _Listing : u8 { like_ls, names, facts };
+
+// The folder `given`, or the one file of that name.
+function _list(_Session* s, const string given, _Listing how) -> void {
+    const string path = _path(s, given);
+    if (empty(path)) { return; }
+    SharedEntry[] all;
+    const FileAtResult<FileInfo> info = shared_stat(&s.folder, path);
+    if (info.tag == FileAtResult<FileInfo>::error) { return _no_file(s, info.error); }
+    if (info.ok.is_dir) {
+        FileAtResult<SharedEntry[]> found = shared_list(&s.folder, path);
+        if (found.tag == FileAtResult<SharedEntry[]>::error) { return _no_file(s, found.error); }
+        all = move(found.ok);
+    } else if (how == _Listing::facts) { return _say(s, "501 that is no folder"); }
+    else { push(all, SharedEntry{filename(path), info.ok}); }
+    const Instant today = now();
+    string out;
+    for all : e {
+        switch (how) {
+            case _Listing::like_ls: out << shared_line(e, today);
+            case _Listing::names: out << e.name;
+            case _Listing::facts: out << _facts(e);
+        }
+        out << "\r\n";
+    }
+    _send_text(s, out);
+}
+
+// "-la /reports": what `ls` would be told is left out.
+function _without_options(const string given) -> string {
+    string rest = given;
+    while (starts_with(rest, "-")) {
+        const size_t space = find(rest, ' ');
+        rest = space == NPOS ? string("") : trim_left(substr(rest, space));
+    }
+    return rest;
+}
+
+// ============================================================================
+// FTP: files
+// ============================================================================
+
+function _about(_Session* s, const string given, _Command what) -> void {
+    const string path = _path(s, given);
+    if (empty(path)) { return; }
+    const FileAtResult<FileInfo> info = shared_stat(&s.folder, path);
+    if (info.tag == FileAtResult<FileInfo>::error) { return _no_file(s, info.error); }
+    if (what == _Command::mlst) {
+        const SharedEntry entry = SharedEntry{path, info.ok};
+        return _say(s, "250-this is known of it\r\n " + _facts(&entry) + "\r\n250 that is all");
+    }
+    if (info.ok.is_dir) { return _say(s, "550 that is a folder"); }
+    _say(s, "213 " + (what == _Command::size ? to_string(info.ok.size) : _stamp(info.ok.modified)));
+}
+
+function _retrieve(_Session* s, const string given) -> void {
+    const u64 from = s.from;
+    s.from = 0;
+    const string path = _path(s, given);
+    if (empty(path) || !_may_go(s)) { return; }
+    const FileAtResult<FileAt> file = shared_open(&s.folder, path, FileUse::read, FileStart::there);
+    if (file.tag == FileAtResult<FileAt>::error) { return _no_file(s, file.error); }
+    _say(s, "150 here it comes");
+    u64 at = from;
+    u64* next = &at;
+    const FileAt* f = &file.ok;
+    _went(s, _send_all(s, closure(u8* buf, size_t cap) -> FtpResult<size_t> {
+        const FileAtResult<size_t> n = file_read_at(f, *next, buf, cap);
+        if (n.tag == FileAtResult<size_t>::error) { return FtpResult<size_t>::error("the file cannot be read further"); }
+        *next += n.ok;
+        return FtpResult<size_t>::ok(n.ok);
+    }));
+}
+
+// In place of a file that is there, or going on from REST's place in it, or at its end.
+function _store(_Session* s, const string given, bool at_end) -> void {
+    const u64 from = s.from;
+    s.from = 0;
+    const string path = _path(s, given);
+    if (empty(path) || !_may_go(s)) { return; }
+    const FileStart start = at_end || from > 0 ? FileStart::kept : FileStart::replaced;
+    const FileAtResult<FileAt> file = shared_open(&s.folder, path, FileUse::write, start);
+    if (file.tag == FileAtResult<FileAt>::error) { return _no_file(s, file.error); }
+    u64 at = from;
+    if (at_end) {
+        const FileAtResult<i64> size = file_size(&file.ok);
+        if (size.tag == FileAtResult<i64>::error) { return _no_file(s, size.error); }
+        at = size.ok;
+    }
+    _say(s, "150 go on");
+    u64* next = &at;
+    const FileAt* f = &file.ok;
+    _went(s, _receive_all(s, closure(const u8* bytes, size_t n) -> FtpResult<bool> {
+        const FileAtResult<bool> r = file_write_at(f, *next, bytes, n);
+        if (r.tag == FileAtResult<bool>::error) { return FtpResult<bool>::error("the file cannot be written further"); }
+        *next += n;
+        return FtpResult<bool>::ok(true);
+    }));
+}
+
+function _rest(_Session* s, const string where) -> void {
+    u64 at = 0;
+    if (!parse_uint(where, 10, &at) || at > 9223372036854775807) { return _say(s, "501 that is no place in a file"); }
+    s.from = at;
+    _say(s, "350 the next file from there");
+}
+
+function _rename_from(_Session* s, const string given) -> void {
+    const string path = _path(s, given);
+    if (empty(path)) { return; }
+    const FileAtResult<FileInfo> info = shared_stat(&s.folder, path);
+    if (info.tag == FileAtResult<FileInfo>::error) { return _no_file(s, info.error); }
+    s.renaming = path;
+    _say(s, "350 and its new name");
+}
+
+function _rename_to(_Session* s, const string given) -> void {
+    const string from = s.renaming;
+    s.renaming = "";
+    if (empty(from)) { return _say(s, "503 RNFR first"); }
+    const string path = _path(s, given);
+    if (!empty(path)) { _done(s, shared_rename(&s.folder, from, path, true), "250 done"); }
+}
+
+// ============================================================================
+// FTP: commands
+// ============================================================================
+
+const umap<string, _Command> _COMMANDS = {
+    "AUTH": _Command::auth, "PBSZ": _Command::pbsz, "PROT": _Command::prot, "USER": _Command::user,
+    "PASS": _Command::pass, "FEAT": _Command::feat, "OPTS": _Command::opts, "SYST": _Command::syst,
+    "QUIT": _Command::quit, "NOOP": _Command::noop, "TYPE": _Command::type, "MODE": _Command::mode,
+    "STRU": _Command::stru, "ALLO": _Command::allo, "PWD": _Command::pwd, "XPWD": _Command::pwd,
+    "CWD": _Command::cwd, "XCWD": _Command::cwd, "CDUP": _Command::cdup, "XCUP": _Command::cdup,
+    "PASV": _Command::pasv, "EPSV": _Command::epsv, "PORT": _Command::port, "EPRT": _Command::port,
+    "LIST": _Command::list, "NLST": _Command::nlst, "MLSD": _Command::mlsd, "MLST": _Command::mlst,
+    "SIZE": _Command::size, "MDTM": _Command::mdtm, "REST": _Command::rest, "RETR": _Command::retr,
+    "STOR": _Command::stor, "APPE": _Command::appe, "RNFR": _Command::rnfr, "RNTO": _Command::rnto,
+    "DELE": _Command::dele, "MKD": _Command::mkd, "XMKD": _Command::mkd, "RMD": _Command::rmd,
+    "XRMD": _Command::rmd, "ABOR": _Command::abor
+};
+
+// Whether somebody who is not logged in may say it.
+function _is_for_all(_Command c) -> bool { return c <= _Command::noop; }
+
+function _is_one_of(const string given, const string all) -> bool { return !empty(given) && !empty(ssh_common(to_upper(given), all)); }
+
+function _protect(_Session* s, const string how) -> void {
+    if (!s.secure) { return _say(s, "503 AUTH TLS first"); }
+    if (to_upper(how) != "P") { return _say(s, "534 P, and nothing else: files go by TLS"); }
+    s.files_secure = true;
+    _say(s, "200 files go by TLS");
+}
+
+function _make_folder(_Session* s, const string given) -> void {
+    const string path = _path(s, given);
+    if (!empty(path)) { _done(s, shared_mkdir(&s.folder, path), "257 " + _quoted(path) + " is there"); }
+}
+
+function _obey(_Session* s, _Command c, const string given) -> void {
+    switch (c) {
+        case _Command::auth: _auth(s, given);
+        case _Command::pbsz: _say(s, s.secure ? "200 PBSZ=0" : "503 AUTH TLS first");
+        case _Command::prot: _protect(s, given);
+        case _Command::user: _user(s, given);
+        case _Command::pass: _pass(s, given);
+        case _Command::feat: _features(s);
+        case _Command::opts: _say(s, starts_with(to_upper(given), "UTF8") || starts_with(to_upper(given), "MLST") ? "200 so it is" : "501 there is no such choice");
+        case _Command::syst: _say(s, "215 UNIX Type: L8");
+        case _Command::quit: _part(s, "221 goodbye");
+        case _Command::noop: _say(s, "200 yes");
+        case _Command::type: _say(s, _is_one_of(given, "I,A,A N,L 8") ? "200 bytes go as they are" : "504 no such type");
+        case _Command::mode: _say(s, _is_one_of(given, "S") ? "200 so it is" : "504 S, and nothing else");
+        case _Command::stru: _say(s, _is_one_of(given, "F") ? "200 so it is" : "504 F, and nothing else");
+        case _Command::allo: _say(s, "202 there is no need");
+        case _Command::pwd: _say(s, "257 " + _quoted(s.at) + " is where you are");
+        case _Command::cwd: _go_to(s, given);
+        case _Command::cdup: _go_to(s, "..");
+        case _Command::pasv: _passive(s, false);
+        case _Command::epsv: _extended(s, given);
+        case _Command::port: _say(s, "502 the client connects here: PASV or EPSV");
+        case _Command::list: _list(s, _without_options(given), _Listing::like_ls);
+        case _Command::nlst: _list(s, _without_options(given), _Listing::names);
+        case _Command::mlsd: _list(s, given, _Listing::facts);
+        case _Command::mlst, _Command::size, _Command::mdtm: _about(s, given, c);
+        case _Command::rest: _rest(s, given);
+        case _Command::retr: _retrieve(s, given);
+        case _Command::stor: _store(s, given, false);
+        case _Command::appe: _store(s, given, true);
+        case _Command::rnfr: _rename_from(s, given);
+        case _Command::rnto: _rename_to(s, given);
+        case _Command::dele:
+            const string gone = _path(s, given);
+            if (!empty(gone)) { _done(s, shared_remove(&s.folder, gone), "250 gone"); }
+        case _Command::mkd: _make_folder(s, given);
+        case _Command::rmd:
+            const string folder = _path(s, given);
+            if (!empty(folder)) { _done(s, shared_rmdir(&s.folder, folder), "250 gone"); }
+        case _Command::abor:
+            close(&s.passive);
+            _say(s, "226 nothing is under way");
+    }
+}
+
+function _serve_ftp(_FtpServer* server, _FtpClient* me, OwnedSocket&& sock) -> void {
+    _Session s;
+    s.server =@ server;
+    s.me =@ me;
+    s.control = move(sock);
+    if (server.config.protocol == FtpProtocol::ftps_implicit) {
+        _secure(&s);
+        s.files_secure = true;    // as such clients take it to be, unasked
+    }
+    _say(&s, "220 ready");
+    while (!s.over) {
+        const string line = _line(&s);
+        if (s.over) { break; }
+        const size_t space = find(line, ' ');
+        const string given = space == NPOS ? string("") : substr(line, space + 1);
+        const _Command* c = umap.lookup(_COMMANDS, to_upper(substr(line, 0, space)));
+        if (c ==@ null) { _say(&s, "502 that is not known here"); }
+        else if (!s.logged_in && !_is_for_all(*c)) { _say(&s, "530 USER and PASS first"); }
+        else { _obey(&s, *c, given); }
+    }
+}
+
+// ============================================================================
+// Starting and stopping
+// ============================================================================
+
+// A server that runs. It stops when its owner goes.
+export struct FtpServing { _FtpServer* server; };
+
+destructor FtpServing { _stop(this.server); }
+
+function FtpServing(FtpServing&& s) -> FtpServing {
+    FtpServing result;
+    result.server =@ s.server;
+    s.server =@ null;
+    return result;
+}
+
+function _free_server(_FtpServer* s) -> void {
+    destroy(s);
+    free(s);
+}
+
+// Those who do nothing are cut off at once, those in the middle of something after a while.
+function _stop(_FtpServer* s) -> void {
+    if (s ==@ null) { return; }
+    store(&s.stopping, 1);
+    while (load(&s.finished) == 0) { actor_sleep_ms(5); }    // the owner may be an actor
+    _free_server(s);
+}
+
+// What is wrong with the accounts, or "".
+function _complaint(const FtpServerConfig* c) -> string {
+    if (empty(c.accounts)) { return "there is no account to log in with"; }
+    for c.accounts : a {
+        if (empty(a.user)) { return "an account has no user"; }
+        if (empty(a.password) && empty(a.authorized_keys)) { return a.user + " has neither a password nor a list of keys"; }
+        if (!empty(a.authorized_keys) && c.protocol != FtpProtocol::sftp) { return a.user + ": keys are for sftp alone"; }
+        if (!is_dir(a.folder)) { return a.user + ": there is no folder " + a.folder; }
+    }
+    if (c.first_port < 0 || c.last_port > 65535 || (c.first_port > 0 && c.last_port < c.first_port)) { return "the ports for files make no sense"; }
+    return "";
+}
+
+// What the protocol needs beside the accounts.
+function _prepare(_FtpServer* s) -> FtpResult<bool> {
+    switch (s.config.protocol) {
+        case FtpProtocol::ftp: return FtpResult<bool>::ok(true);
+        case FtpProtocol::ftps, FtpProtocol::ftps_implicit:
+            s.tls = tls_server(s.config.tls)!;
+            return FtpResult<bool>::ok(true);
+        case FtpProtocol::sftp:
+            if (!is_file(s.config.host_key)) {
+                return FtpResult<bool>::error("sftp needs a key of the server's own (host_key); this makes one: ssh-keygen -t ed25519 -N \"\" -f host_key");
+            }
+            s.host = ssh_host(s.config.host_key)!;
+            s.host.timeout_ms = s.config.idle_ms;
+            return FtpResult<bool>::ok(true);
+    }
+}
+
+export function ftp_server_start(const FtpServerConfig config) -> FtpResult<FtpServing> {
+    const string complaint = _complaint(&config);
+    if (!empty(complaint)) { return FtpResult<FtpServing>::error(complaint); }
+    _FtpServer* s = alloc(sizeof<_FtpServer>());
+    memset(s, 0, sizeof<_FtpServer>());
+    s.config = config;
+    s.started = timer_start();
+    const FtpResult<bool> ready = _prepare(s);
+    if (ready.tag == FtpResult<bool>::error) {
+        _free_server(s);
+        return FtpResult<FtpServing>::error(ready.error);
+    }
+    Socket sock = listen_on(empty(config.bind_address) ? string("0.0.0.0") : config.bind_address, config.port);
+    if (sock.tag == Socket::error) {
+        _free_server(s);
+        string why;
+        why << "port " << config.port << ": " << sock.error;
+        return FtpResult<FtpServing>::error(why);
+    }
+    s.listener = owned_socket(sock, &s.listening);
+    s.port = local_port(sock);
+    spawn(_watcher, s);
+    spawn(_acceptor, s);
+    FtpServing out;
+    out.server =@ s;
+    return FtpResult<FtpServing>::ok(move(out));
+}
+
+export function ftp_server_port(const FtpServing* s) -> int { return s.server.port; }
+
+// Returns once the last client is gone.
+export function ftp_server_stop(FtpServing* s) -> void {
+    _stop(s.server);
+    s.server =@ null;
+}
+
+atomic<i32> _asked_to_stop;
+
+// Serves until the program is told to end (Ctrl-C).
+export function ftp_serve(const FtpServerConfig config) -> FtpResult<bool> {
+    store(&_asked_to_stop, 0);
+    on_signal(Signal::INT, closure() -> void { store(&_asked_to_stop, 1); });
+    on_signal(Signal::TERM, closure() -> void { store(&_asked_to_stop, 1); });
+    const FtpServing s = ftp_server_start(config)!;
+    while (load(&_asked_to_stop) == 0) { sleep_ms(50); }
+    return FtpResult<bool>::ok(true);
+}

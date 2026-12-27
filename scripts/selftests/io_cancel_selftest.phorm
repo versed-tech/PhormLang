@@ -13,7 +13,7 @@ import string;
 import fs;
 import atomic;
 import thread;
-import io;
+import net;
 import http_transport;
 import testkit;
 

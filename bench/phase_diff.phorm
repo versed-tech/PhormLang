@@ -10,7 +10,6 @@
 // that changed. Where phase_trace gives mnemonic-count deltas ("CSE: -3
 // mov"), this shows the actual instructions a pass added/removed.
 
-import io;
 import string;
 import array;
 import result;

@@ -23,7 +23,7 @@
 import string;
 import array;
 import result;
-import io;
+import net;
 import os;
 import encoding;
 

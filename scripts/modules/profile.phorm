@@ -17,7 +17,7 @@
 
 import string;
 import array;
-import io;
+import fs;
 import umap;    // for the counter registry
 import macro;   // for the @profile decorator
 import thread;  // SpinLock, SpinGuard: the zone-name tables' lock

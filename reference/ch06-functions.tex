@@ -590,6 +590,20 @@ auto addN = closure (int x) -> int { return x + n; };
 int result = apply(addN, 5);  // result = 15
 \end{lstlisting}
 
+A closure variable that was never set, or was given \texttt{null}, holds no closure, and calling
+it is an error. \texttt{==@} and \texttt{!=@} test for that, as they do for a function pointer:
+
+\begin{lstlisting}
+function apply_or(closure(int) -> int f, int value) -> int {
+    return f !=@ null ? f(value) : value;
+}
+
+int same = apply_or(null, 5);   // same = 5
+\end{lstlisting}
+
+Between two closures they compare the closures themselves, not what they do: a copy is another
+closure.
+
 \subsection{Lambda vs Closure}
 
 The key difference between lambdas and closures:

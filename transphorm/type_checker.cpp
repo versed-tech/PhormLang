@@ -11425,6 +11425,12 @@ TypeInfo::ConstPointer TypeChecker::checkBinaryValueOp(Node& expr, TypeInfo::Con
         l = pointerValueOf(l);
         r = pointerValueOf(r);
     }
+    // A comparison only reads a closure's handle, so a const closure compares as it is; the
+    // operator's by-value signature would otherwise ask for a copy of what it owns.
+    if (sym::isPointerComparisonOp(expr.binary.lexeme)) {
+        if (l->isClosure()) l = l->unwrap();
+        if (r->isClosure()) r = r->unwrap();
+    }
     TypeInfo::ConstPointer l_deref = l;
     TypeInfo::ConstPointer r_deref = r;
 

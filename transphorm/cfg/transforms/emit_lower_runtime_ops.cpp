@@ -1060,6 +1060,13 @@ void lower_preempt_check(LowerCtx& ctx) {
             if (!unwind)
                 throw std::logic_error("lower_preempt_check: an inverted kill branch with one successor");
             ci[j] = Instr::jmp(onward);
+        } else {
+            // A reader further down would test the stack compare instead: NE on every hot path,
+            // which takes the kill edge of an actor nobody killed.
+            for (; j < ci.size() && !InstrAccess::writesFlag(ci[j], ctx.func, rflag::ALL); ++j)
+                if (InstrAccess::readsFlag(ci[j], ctx.func, rflag::ALL))
+                    throw std::logic_error("lower_preempt_check: the check's kill branch is not right behind it in '" +
+                                           std::string(ctx.func.name.c_str()) + "'");
         }
         if (unwind) origSucc.erase(std::remove(origSucc.begin(), origSucc.end(), unwind), origSucc.end());
     }

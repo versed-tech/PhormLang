@@ -1,0 +1,208 @@
+// ssh_server.phorm -- the server's side of an SSH connection (RFC 4251 to 4254): keys agreed on, the
+// client's user let in or not, and one subsystem handed over. What the SFTP server stands on; the
+// ftp_server module is what a program imports for that.
+//
+//     const SshHost host = ssh_host("host_key")!;
+//     Ssh c = ssh_accept(owned_socket(accept(listener)), &host, lets_in)!;
+//     ssh_serve_subsystem(&c, "sftp")!;
+//     ... ssh_read(&c, n), ssh_write(&c, bytes) ...
+//     ssh_finish(&c);
+//
+// What is said is ssh_link's. WHO MAY COME IN is the program's to say: `lets_in` is asked with the
+// user and what the client has to show, and `c.user` is then who it let in. A key is asked about twice,
+// before the client signs with it and after, and counts only once the signature is right.
+//
+// NOT HERE: commands, a shell, forwarded ports, certificates. A client that asks for one is refused.
+
+import array;
+import net;
+import result;
+import ssh_key;
+import ssh_link;
+import ssh_wire;
+import string;
+
+// What a client shows to be let in: a password, or a key as it goes over the wire.
+export enum SshProof : u8 { password(string), key(string) };
+
+export struct SshHost {
+    SshKey[] keys;          // the server's own, one of each type at most
+    int timeout_ms;         // how long a client may be silent
+    u64 rekey_after;        // bytes either way after which new keys are agreed on
+};
+
+export function ssh_host(const string key_file) -> SshResult<SshHost> {
+    SshHost h;
+    push(h.keys, ssh_key_file(key_file, "")!);
+    h.timeout_ms = 30000;
+    h.rekey_after = SSH_REKEY_AFTER;
+    return SshResult<SshHost>::ok(h);
+}
+
+const int _TRIES = 6;
+const int _WRONG_PASSWORD_MS = 500;    // so that guessing is slow
+
+// The ways to sign that the host's keys have.
+function _ways(const SshHost* host) -> string {
+    string out;
+    for SSH_WAYS : way {
+        for host.keys : key {
+            if (key.type == ssh_way_type(*way)) { out << (empty(out) ? "" : ",") << *way; }
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Letting in (RFC 4252)
+// ============================================================================
+
+enum _Verdict : u8 { in_now, refused, would_do };
+
+// `r` stands after the method's name in `message`.
+function _by_key(Ssh* c, const string message, SshReader* r, const string user,
+                 closure(const string, const SshProof*) -> bool lets_in) -> SshResult<_Verdict> {
+    const bool is_signed = take_u8(r) != 0;
+    const string way = take_text(r), blob = take_text(r);
+    const size_t signed_part = r.at;    // of the message, from its start
+    const string signature = is_signed ? string(take_text(r)) : string("");
+    if (r.cut) { return ssh_no_packet<_Verdict>(c); }
+    const SshResult<SshKey> key = ssh_public_key(blob);
+    if (key.tag == SshResult<SshKey>::error || key.ok.type != ssh_way_type(way)) { return SshResult<_Verdict>::ok(_Verdict::refused); }
+    const SshProof proof = SshProof::key(blob);
+    if (!lets_in(user, &proof)) { return SshResult<_Verdict>::ok(_Verdict::refused); }
+    if (is_signed) {
+        string said;
+        put_text(&said, c.session);
+        append(&said, substr(message, 0, signed_part));
+        return SshResult<_Verdict>::ok(ssh_verify(&key.ok, way, said, signature) ? _Verdict::in_now : _Verdict::refused);
+    }
+    string yes = ssh_message(SshMsg::auth_more);
+    put_text(&yes, way);
+    put_text(&yes, blob);
+    ssh_send(c, yes)!;
+    return SshResult<_Verdict>::ok(_Verdict::would_do);
+}
+
+function _by_password(Ssh* c, SshReader* r, const string user,
+                      closure(const string, const SshProof*) -> bool lets_in) -> SshResult<_Verdict> {
+    const bool changes_it = take_u8(r) != 0;
+    const SshProof proof = SshProof::password(take_text(r));
+    if (r.cut) { return ssh_no_packet<_Verdict>(c); }
+    if (!changes_it && lets_in(user, &proof)) { return SshResult<_Verdict>::ok(_Verdict::in_now); }
+    actor_sleep_ms(_WRONG_PASSWORD_MS);
+    return SshResult<_Verdict>::ok(_Verdict::refused);
+}
+
+function _let_in(Ssh* c, closure(const string, const SshProof*) -> bool lets_in) -> SshResult<bool> {
+    const string asked = ssh_next(c)!;
+    SshReader service = ssh_reader(asked);
+    take_u8(&service);
+    if (!ssh_is(asked, SshMsg::service) || take_text(&service) != string_view("ssh-userauth")) { return ssh_blame<bool>(c, "does not log in"); }
+    string yes = ssh_message(SshMsg::service_accept);
+    put_text(&yes, "ssh-userauth");
+    ssh_send(c, yes)!;
+
+    int refused = 0;
+    while (refused < _TRIES) {
+        const string message = ssh_next(c)!;
+        if (!ssh_is(message, SshMsg::auth)) { return ssh_blame<bool>(c, "broke off logging in"); }
+        SshReader r = ssh_reader(message);
+        take_u8(&r);
+        const string user = take_text(&r), then = take_text(&r), method = take_text(&r);
+        if (r.cut || then != "ssh-connection") { return ssh_no_packet<bool>(c); }
+        _Verdict v = _Verdict::refused;
+        if (method == "publickey") { v = _by_key(c, message, &r, user, lets_in)!; }
+        else if (method == "password") { v = _by_password(c, &r, user, lets_in)!; }
+        switch (v) {
+            case _Verdict::in_now:
+                c.user = user;
+                return ssh_send(c, ssh_message(SshMsg::auth_success));
+            case _Verdict::would_do: continue;
+            case _Verdict::refused:
+                if (method != "none") { ++refused; }    // which only asks what there is
+                string no = ssh_message(SshMsg::auth_failure);
+                put_text(&no, "publickey,password");
+                put_u8(&no, 0);
+                ssh_send(c, no)!;
+        }
+    }
+    ssh_leave(c, SshBye::no_more_logins, "too many logins that were wrong");
+    return SshResult<bool>::error("the client was not let in");
+}
+
+// The client on `sock`, once it is logged in.
+export function ssh_accept(OwnedSocket&& sock, const SshHost* host, closure(const string, const SshProof*) -> bool lets_in) -> SshResult<Ssh> {
+    Ssh c;
+    c.side = SshSide::server;
+    c.sock = move(sock);
+    c.timeout_ms = host.timeout_ms;
+    c.rekey_after = host.rekey_after;
+    c.keys = host.keys;
+    c.ways = _ways(host);
+    ssh_greet(&c)!;
+    ssh_agree(&c, "")!;
+    _let_in(&c, lets_in)!;
+    return SshResult<Ssh>::ok(move(c));
+}
+
+// ============================================================================
+// The channel (RFC 4254)
+// ============================================================================
+
+function _open(Ssh* c) -> SshResult<bool> {
+    while (true) {
+        const string message = ssh_next(c)!;
+        SshReader r = ssh_reader(message);
+        take_u8(&r);
+        if (!ssh_is(message, SshMsg::open)) { return ssh_blame<bool>(c, "opens no channel"); }
+        if (take_text(&r) != string_view("session")) {
+            ssh_refuse_channel(c, message, "a session, and nothing else")!;
+            continue;
+        }
+        c.channel = take_u32(&r);
+        ssh_take_room(c, &r)!;
+        string opened = ssh_channel_message(c, SshMsg::open_ok);
+        ssh_put_room(c, &opened);
+        return ssh_send(c, opened);
+    }
+}
+
+// Waits for the client to ask for the subsystem `name`, which ssh_read and ssh_write then talk for.
+export function ssh_serve_subsystem(Ssh* c, const string name) -> SshResult<bool> {
+    _open(c)!;
+    while (!c.ended) {
+        const string message = ssh_next(c)!;
+        SshReader r = ssh_reader(message);
+        take_u8(&r);
+        take_u32(&r);
+        if (ssh_is(message, SshMsg::request) && take_text(&r) == string_view("subsystem")) {
+            const bool answered = take_u8(&r) != 0;
+            if (take_text(&r) == string_view(name)) {
+                return answered ? ssh_send(c, ssh_channel_message(c, SshMsg::request_ok)) : SshResult<bool>::ok(true);
+            }
+        }
+        ssh_heed(c, message)!;    // which refuses what else is asked for
+    }
+    return ssh_blame<bool>(c, "asked for no " + name);
+}
+
+function _say_the_end(Ssh* c) -> SshResult<bool> {
+    string status = ssh_channel_message(c, SshMsg::request);
+    put_text(&status, "exit-status");
+    put_u8(&status, 0);
+    put_u32(&status, 0);
+    ssh_send(c, status)!;
+    ssh_send(c, ssh_channel_message(c, SshMsg::eof))!;
+    ssh_send(c, ssh_channel_message(c, SshMsg::close))!;
+    while (!ssh_is(ssh_next(c)!, SshMsg::close)) { }
+    return SshResult<bool>::ok(true);
+}
+
+// Ends the subsystem as done, and the connection. The client has a moment to take in what was said
+// last: a connection closed on something it still sends would lose that.
+export function ssh_finish(Ssh* c) -> void {
+    c.timeout_ms = 2000;
+    const SshResult<bool> said = _say_the_end(c);
+    if (said.tag == SshResult<bool>::ok) { ssh_close(c); }
+}

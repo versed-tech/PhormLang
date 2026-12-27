@@ -1,5 +1,5 @@
-// ssh_key.phorm -- SSH's keys: read from a key file, signed with and checked, and the list of the
-// servers' that are known (~/.ssh/known_hosts).
+// ssh_key.phorm -- SSH's keys: read from a key file, signed with and checked, and the lists of the
+// servers' that are known (~/.ssh/known_hosts) and of a user's that a server takes (authorized_keys).
 //
 //     const SshKey key = ssh_key_file("C:/Users/me/.ssh/id_ed25519", passphrase)!;
 //
@@ -453,13 +453,20 @@ function _names(string_view field, const string name) -> bool {
     return found;
 }
 
+// The words of a line of a list; none for an empty line or a remark.
+function _words(string_view line) -> string_view[] {
+    string_view[] words;
+    for split(trim(line), ' ') : w { if (!empty(*w)) { push(words, *w); } }
+    if (!empty(words) && starts_with(words[0], "#")) { clear(words); }
+    return words;
+}
+
 // Each line of the list `text` that names the server, as its type and its key; `revoked` for one
 // that says never to take the key.
 function _each_known(const string text, const string name, closure(string_view, string_view, bool) -> void visit) -> void {
     for split(text, '\n') : raw {
-        string_view[] words;
-        for split(trim(*raw), ' ') : w { if (!empty(*w)) { push(words, *w); } }
-        if (empty(words) || starts_with(words[0], "#")) { continue; }
+        const string_view[] words = _words(*raw);
+        if (empty(words)) { continue; }
         const bool marked = starts_with(words[0], "@");
         const bool revoked = words[0] == string_view("@revoked");
         if (marked && !revoked) { continue; }    // an authority that signs keys: not known here
@@ -498,6 +505,20 @@ export function ssh_known_types(const string text, const string name) -> string[
 // The line that adds the server to the list.
 export function ssh_known_line(const string name, const string type, const string blob) -> string {
     return name + " " + type + " " + base64_encode(blob) + "\n";
+}
+
+// Whether the key `blob` is in `text`, a list of the keys a user may log in with (authorized_keys). A
+// line that starts with options is passed over: they limit what its key may do, and that is not
+// done here.
+export function ssh_authorized(const string text, const string blob) -> bool {
+    SshReader r = ssh_reader(blob);
+    const string_view type = take_text(&r);
+    const string wanted = base64_encode(blob);
+    for split(text, '\n') : line {
+        const string_view[] words = _words(*line);
+        if (len(words) >= 2 && words[0] == type && words[1] == string_view(wanted)) { return true; }
+    }
+    return false;
 }
 
 // A key as people compare it, "SHA256:" and its hash.

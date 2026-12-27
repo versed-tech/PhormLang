@@ -18,7 +18,6 @@
 // Both halves emit the same `BENCHRESULT <tag> <value>` lines that
 // bench/pipeline.phorm already harvests from the C++ kernel harness, so the
 // driver treats the two languages identically.
-import io;
 import process;
 import string;
 import array;

@@ -1512,6 +1512,7 @@ std::shared_ptr<const ModuleFacts> ModuleLoader::storeFacts(ISymbol module) {
 }
 
 void ModuleLoader::applyImportedFacts(CallableRegistry& callables, ISymbol self) {
+    PROFILE("ModuleLoader::applyImportedFacts");
     // Per module, its facts by mangled name; a module with none published is remembered too.
     struct ByName {
         std::unordered_map<ISymbol, uint16_t> bits;

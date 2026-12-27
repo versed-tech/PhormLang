@@ -7,7 +7,7 @@
 //
 // spawn<128>: a TLS handshake overflows the default 16 KB fiber stack.
 import std;
-import io;
+import net;
 import tls;
 import websocket;
 import ws_client;
@@ -40,7 +40,8 @@ actor silent_server() receives int {
         return;
     }
     TlsServer srv = move(made.ok);
-    TlsResult<TlsConnection> c = tls_accept(&srv, accept(Socket::handle(listen_handle)));
+    OwnedSocket client = owned_socket(accept(Socket::handle(listen_handle)));
+    TlsResult<TlsConnection> c = tls_accept(&srv, client.sock);
     if (c.tag != TlsResult<TlsConnection>::ok) {
         g_serverError = `tls_accept: {c.error}`;
         return;
