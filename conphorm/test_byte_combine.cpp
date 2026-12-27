@@ -10,8 +10,11 @@
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_runtime.h>    // optLevelToConfig
 
+#include <transphorm/cfg/analyses/memory_ssa.h>
+#include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/pipeline.h>     // runPipeline
+#include <transphorm/cfg/transforms/byte_combine.h>
 
 #include <conphorm/catch.hpp>
 #include <conphorm/tools.h>
@@ -43,6 +46,17 @@ function store_read_between(u8* p, u8* q, u32 v) -> u32 {
     p[0] = u8(v); p[1] = u8(v >> 8);
     u32 seen = u32(q[0]);
     p[2] = u8(v >> 16); p[3] = u8(v >> 24);
+    return seen;
+}
+function load_both(u8* p) -> u32 {
+    u32 be = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | u32(p[3]);
+    u32 le = u32(p[4]) | (u32(p[5]) << 8) | (u32(p[6]) << 16) | (u32(p[7]) << 24);
+    return be - le;
+}
+function store_both(u8* p, u8* q, u32 v) -> u32 {
+    p[0] = u8(v >> 24); p[1] = u8(v >> 16); p[2] = u8(v >> 8); p[3] = u8(v);
+    u32 seen = q[0];
+    p[4] = u8(v); p[5] = u8(v >> 8); p[6] = u8(v >> 16); p[7] = u8(v >> 24);
     return seen;
 }
 )";
@@ -121,6 +135,37 @@ TEST_CASE("byte combine: byte permutations become bswap, wide loads and wide sto
         CHECK(c.byteStores == 2);
         CHECK(c.wordStores == 1);
     }
+    SECTION("two permutations in one function are both combined") {
+        const OpCounts c = countAfterO2(rt, "load_both");
+        CHECK(c.bswaps == 1);
+        CHECK(c.byteLoads == 0);
+        CHECK(c.shifts == 0);
+    }
+    SECTION("two store runs in one function are both merged") {
+        const OpCounts c = countAfterO2(rt, "store_both");
+        CHECK(c.dwordStores == 2);
+        CHECK(c.byteStores == 0);
+        CHECK(c.bswaps == 1);
+    }
+}
+
+// MemorySSA is most of what these cost, and most functions have no byte to combine.
+TEST_CASE("byte combine: a function with nothing to combine builds no MemorySSA", "[cfg][byte_combine]") {
+    Runtime rt;
+    auto cfg = buildSsaCfg(rt, R"(
+        function main() -> int {
+            int<8> xs;
+            int s = 0;
+            for 0..8 : i { xs[i] = int(i) * 3; }
+            for 0..8 : i { s += xs[i]; }
+            return s;
+        }
+    )");
+    REQUIRE(cfg);
+    AnalysisManager am(rt.callables);
+    CHECK(combineBytePermutations(*cfg, am) == 0);
+    CHECK(mergeByteStores(*cfg, am) == 0);
+    CHECK_FALSE(am.isCached<MemorySSAAnalysis>());
 }
 
 TEST_CASE("byte combine Exec: every shape matches a per-byte reference",
@@ -147,6 +192,11 @@ TEST_CASE("byte combine Exec: every shape matches a per-byte reference",
                 if (half_mask(x) != (((x >> 8) & 4080) | (x << 24))) { return 6; }
                 if (store_read_between(&buf[0], &buf[1], x) != ((x >> 8) & 255)) { return 7; }
                 if (load_le(&buf[0]) != x) { return 8; }
+                if (store_both(&buf[0], &buf[1], x) != ((x >> 16) & 255)) { return 9; }
+                if (load_be(&buf[0]) != x || load_le(&buf[4]) != x) { return 10; }
+                if (load_both(&buf[0]) != 0) { return 11; }
+                buf[4] = buf[4] ^ 1;
+                if (load_both(&buf[0]) != x - (x ^ 1)) { return 12; }
             }
             return 0;
         }

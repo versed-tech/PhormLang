@@ -14,8 +14,10 @@
 //
 // Convention: begin every line "[t%lu] " with getCurrentThreadId() so the merge
 // stays greppable per thread. No-op when the flag is off (compileTrace early-outs
-// on g_compileTrace.enabled()), so call sites are free in normal runs.
+// on g_compileTrace.enabled()), so call sites are free in normal runs. The ARGUMENTS are still
+// evaluated: a site on a hot path that builds text for one asks compileTraceOn() first.
 void compileTrace(const char* fmt, ...);
+bool compileTraceOn();
 
 // Where a failure finds its history: " compile-trace=<this thread's file>" when the trace is
 // on, else how to turn it on. Appended to an error the scheduler's interleaving explains.

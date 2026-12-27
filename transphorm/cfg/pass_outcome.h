@@ -13,6 +13,8 @@
 //
 // --flag pass-outcomes-check also digests the function before and after each body and
 // counts the answers the digest contradicts. The digests are outside every time reported.
+//
+// --flag pass-outcomes-fn=NAME prints each run on the functions NAME matches, in order.
 
 #include <cstdint>
 
@@ -30,6 +32,7 @@ struct PassOutcomeScope {
 
     const CFG& cfg;
     const char* pass;
+    bool printed;                        // --flag pass-outcomes-fn names this function
     bool active;
     PassOutcomeScope* outer = nullptr;   // the pass running when this one started
     uint64_t enteredNs = 0;              // before the first digest

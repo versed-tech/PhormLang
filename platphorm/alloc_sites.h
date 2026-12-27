@@ -37,5 +37,6 @@ void phorm_alloc_site_forget(void* p);
 // Print the `top` call stacks holding the most live sampled bytes, scaled by the
 // sampling rate, to stderr, naming up to `frames` non-allocator frames of each;
 // then the same for allocations MADE, freed or not (the churn the allocator's time
-// follows), each also inclusive by function. Prints nothing when tracking is off.
+// follows), each also inclusive by function, and the allocations made by source line with
+// the sizes asked for. Prints nothing when tracking is off.
 void phorm_alloc_sites_report(int top, int frames);

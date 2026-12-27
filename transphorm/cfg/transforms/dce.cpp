@@ -2,10 +2,8 @@
 
 #include <inphorm/instr_table.h>   // rflag
 #include <inphorm/phys_reg_set.h>
-#include <inphorm/vreg_map.h>
+#include <inphorm/vreg_lists.h>
 #include <inphorm/x64_regs.h>
-
-#include <platphorm/flat_map.h>
 
 #include <transphorm/callable_registry.h>   // CallableInfo::purity / alwaysTerminates
 #include <transphorm/cfg_pass_timer.h>
@@ -235,15 +233,20 @@ bool DeadCodeElimination::removeDeadWebs(CFG& cfg) const {
     // Removable once its value is dead -- and only when no branch reads the FLAGS it writes:
     // a counter lowered to `sub v, 1 ; jne` is read by nothing but its own next iteration,
     // so it is a dead cycle by value, and deleting it left the `jne` on stale flags forever.
-    FlatSet<const Instruction*> candidates;
-    VRegMap<std::vector<const Instruction*>> defsOf;
-    VRegSet live;
+    std::vector<char> candidates;   // per instruction, in the order of the walk below
+    VRegLists<const Instruction*> defsOf;
+    std::vector<char> live;         // by register number
     std::vector<VReg> work;
     auto markUses = [&](const Instruction& in) {
         VRegList uses;
         InstrAccess::getUses(in, uses);
-        for (VReg u : uses)
-            if (x64::isVirtualReg(u) && live.insert(u).second) work.push_back(u);
+        for (VReg u : uses) {
+            if (!x64::isVirtualReg(u)) continue;
+            if (u.num() >= live.size()) live.resize(static_cast<size_t>(u.num()) + 1, 0);
+            if (live[u.num()]) continue;
+            live[u.num()] = 1;
+            work.push_back(u);
+        }
     };
     for (auto& bp : cfg.blocks) {
         if (!bp->irBlock) continue;
@@ -255,31 +258,34 @@ bool DeadCodeElimination::removeDeadWebs(CFG& cfg) const {
                 : removableWhenDead(in) &&
                       (!InstrAccess::writesFlag(in, *cfg.function, rflag::ALL) ||
                        flagsDeadAfter(*bp, i, *cfg.function));
-            if (removable) {
-                candidates.insert(&in);
-                defsOf[InstrAccess::getDef(in)].push_back(&in);
-            } else {
+            candidates.push_back(removable ? 1 : 0);
+            if (removable)
+                defsOf.push(InstrAccess::getDef(in), &in);
+            else
                 markUses(in);
-            }
         }
     }
     while (!work.empty()) {
         const VReg v = work.back();
         work.pop_back();
-        auto it = defsOf.find(v);
-        if (it == defsOf.end()) continue;
-        for (const Instruction* d : it->second) markUses(*d);
+        for (const Instruction* d : defsOf.of(v)) markUses(*d);
     }
 
-    size_t removed = 0;
+    size_t removed = 0, at = 0;
+    std::vector<char> dead;   // the block's marks
     for (auto& bp : cfg.blocks) {
         if (!bp->irBlock) continue;
         auto& ins = bp->irBlock->instructions;
-        const size_t before = ins.size();
-        ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const Instruction& in) {
-            return candidates.count(&in) && !live.count(InstrAccess::getDef(in));
-        }), ins.end());
-        removed += before - ins.size();
+        const size_t before = removed;
+        dead.assign(ins.size(), 0);
+        for (size_t i = 0; i < ins.size(); ++i) {
+            if (!candidates[at++]) continue;
+            const uint32_t def = InstrAccess::getDef(ins[i]).num();
+            if (def < live.size() && live[def]) continue;
+            dead[i] = 1;
+            ++removed;
+        }
+        if (removed != before) eraseMarked(ins, dead);
     }
     CFG_DEBUG_PRINT("DCE", "%s: %zu instruction(s) in dead webs removed\n", cfg.function->name.c_str(),
                     removed);

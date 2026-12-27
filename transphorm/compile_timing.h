@@ -404,6 +404,8 @@ HeapCounters heapDelta(const HeapCounters& from, const HeapCounters& to);
 bool heapStatsOn();   // timings are on: count this operation
 // One malloc or free, its TSC cycles, and (malloc only) the bytes asked for.
 void noteHeapOp(bool isAlloc, uint64_t cycles, uint64_t bytes);
+// Puts the calling thread's counters back to `c`: a timer drops its own allocations with it.
+void restoreThreadHeapCounters(const HeapCounters& c);
 #endif
 
 void addLoadPhase(LoadPhase p, uint64_t ns, const HeapCounters& heapDelta);

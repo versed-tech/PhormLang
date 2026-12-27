@@ -3,9 +3,9 @@
 #include <transphorm/ir_core.h>
 #include <transphorm/phorm_flags.h>
 
+#include <transphorm/cfg/block_queue.h>
 #include <transphorm/cfg/cfg_debug.h>
 
-#include <queue>
 #include <string>
 
 
@@ -23,13 +23,12 @@ void ReachabilityAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     }
 
     // BFS from entry
-    std::queue<CFGBlock*> worklist;
+    BlockQueue worklist(cfg.numBlocks());
     worklist.push(cfg.entry);
     cfg.entry->reachable = true;
 
     while (!worklist.empty()) {
-        CFGBlock* block = worklist.front();
-        worklist.pop();
+        CFGBlock* block = worklist.pop();
 
         for (CFGBlock* succ : block->successors) {
             if (!succ->reachable) {

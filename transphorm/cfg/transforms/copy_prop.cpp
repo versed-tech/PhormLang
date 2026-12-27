@@ -20,6 +20,7 @@
 #include <transphorm/cfg/verify.h>                       // phorm_verify: the liveness index's oracle
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -85,8 +86,13 @@ bool CopyPropCallIndex::inRange(CFGBlock* b, size_t from, size_t to) {
 // the block's end per query was quadratic in a long block: 151 of the 178 ms copy
 // propagation spent in math.powf_rare at -O2 (2026-11-08).
 struct CopyPropLiveIndex {
-    struct Event { uint32_t pos; bool isDef; };
-    FlatMap<const CFGBlock*, VRegMap<std::vector<Event>>> events;
+    // Per block, its events in ascending order: by register, a register's by position. One
+    // sorted buffer for the block, since a list per register would be a few entries each.
+    FlatMap<const CFGBlock*, std::vector<uint64_t>> events;
+    // Register number, position, then the def bit.
+    static uint64_t event(VReg v, size_t pos, bool isDef) {
+        return static_cast<uint64_t>(v.num()) << 32 | static_cast<uint64_t>(pos) << 1 | (isDef ? 1 : 0);
+    }
     bool isLiveBefore(const CFGBlock* b, size_t idx, VReg v);
 };
 
@@ -95,16 +101,22 @@ bool CopyPropLiveIndex::isLiveBefore(const CFGBlock* b, size_t idx, VReg v) {
     if (v == NO_REG || static_cast<size_t>(v.num()) >= numVars) return false;
     const auto& ins = b->irBlock->instructions;
     auto [it, fresh] = events.try_emplace(b);
+    std::vector<uint64_t>& ev = it->second;
     if (fresh) {
+        if (ins.size() > INT32_MAX)
+            throw std::length_error("CopyProp: a block of " + std::to_string(ins.size()) +
+                                    " instructions does not fit the liveness index's positions");
+        ev.reserve(ins.size() * 3);
         VRegList seenHere;   // an instruction's few registers: its first event each
         for (size_t i = 0; i < ins.size(); ++i) {
             seenHere.clear();
             forEachLivenessEventAt(ins[i], numVars, [&](VReg reg, bool isDef) {
                 if (std::find(seenHere.begin(), seenHere.end(), reg) != seenHere.end()) return;
                 seenHere.push_back(reg);
-                it->second[reg].push_back({static_cast<uint32_t>(i), isDef});
+                ev.push_back(event(reg, i, isDef));
             });
         }
+        std::sort(ev.begin(), ev.end());
     }
     auto answer = [&]() -> bool {
         enum { None, Use, Def } first = None;
@@ -113,12 +125,8 @@ bool CopyPropLiveIndex::isLiveBefore(const CFGBlock* b, size_t idx, VReg v) {
                 if (reg == v && first == None) first = isDef ? Def : Use;
             });
         if (first != None) return first == Use;
-        auto ev = it->second.find(v);
-        if (ev != it->second.end()) {
-            auto next = std::upper_bound(ev->second.begin(), ev->second.end(), static_cast<uint32_t>(idx),
-                                         [](uint32_t p, const Event& e) { return p < e.pos; });
-            if (next != ev->second.end()) return !next->isDef;
-        }
+        const auto next = std::upper_bound(ev.begin(), ev.end(), event(v, idx, true));
+        if (next != ev.end() && *next >> 32 == v.num()) return (*next & 1) == 0;
         return b->liveOut.test(static_cast<size_t>(v.num()));
     };
     const bool live = answer();
@@ -280,6 +288,10 @@ static bool copyPropRewrites(const Instruction& in, const VReg& u, bool liveSour
 // has anything to protect. Taken where one value has two or more of them, which become one
 // name: a table's rows each copy the constants they share, and held apart the live set at the
 // table's allocation was the row count.
+//
+// An only copy stays. A load and a store of one address each read it through a copy, which is
+// what lets the address fold into both operands; FpContract tells a loop-carried chain, and SLP
+// matches its lanes, by code that still has them.
 static VRegSet copyPropRetired(const CFG& cfg, const ReachingDefsResult& rda, bool liveSource) {
     struct Copy {
         VReg source;

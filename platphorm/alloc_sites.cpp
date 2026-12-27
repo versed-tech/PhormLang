@@ -1,15 +1,18 @@
 #include <platphorm/alloc_sites.h>
 
-#include <platphorm/symbol_resolve.h>   // formatSymbol
+#include <platphorm/symbol_resolve.h>   // formatSymbol, getSourceLine
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -26,6 +29,12 @@ static thread_local uint32_t tl_count = 0;
 
 static constexpr int kFrames = 24;   // deep enough that the inclusive view reaches Runtime::run
 
+// Allocations by requested size: class c holds the sizes of c significant bits, 2^(c-1) to 2^c - 1.
+static constexpr int kSizeClasses = 65;
+// Lines the by-line report prints: far more than the stacks, since one analysis's lines are
+// read out of it by file name.
+static constexpr int kLinesReported = 400;
+
 struct AllocSite {
     void* frames[kFrames];
     int depth;
@@ -35,6 +44,8 @@ struct AllocSite {
     // which the live totals cannot show (a block freed a moment later leaves them unchanged).
     size_t allocCount;
     size_t allocBytes;
+    size_t bySizeClass[kSizeClasses];
+    size_t largest;
 };
 
 // `size` and a site's live totals are WEIGHTED: a sampled small block stands for g_rate blocks,
@@ -121,6 +132,8 @@ void phorm_alloc_site_record(void* p, size_t size) {
         s.sites[site].liveCount += weight;
         s.sites[site].allocBytes += size * weight;
         s.sites[site].allocCount += weight;
+        s.sites[site].bySizeClass[std::bit_width(size)] += weight;
+        s.sites[site].largest = std::max(s.sites[site].largest, size);
     }
     {
         Shard& sh = shardFor(p);
@@ -234,6 +247,89 @@ static void printInclusive(const std::vector<AllocSite>& snapshot, size_t AllocS
         std::fprintf(stderr, "[alloc-sites]   %s  %s\n", format(byFn[i].second).c_str(), byFn[i].first.c_str());
 }
 
+// One frame's place in the source, its file without the directories.
+struct FrameLine {
+    std::string function;
+    std::string file;
+    int line = 0;
+    bool allocator = false;   // the allocator's or the standard library's
+    bool callback = false;    // a std::function's call, the callback's own code inlined in it
+    bool header = false;
+};
+
+static FrameLine frameLineOf(void* returnAddress) {
+    // The call, not the instruction after it, which can belong to the next line.
+    void* call = static_cast<char*>(returnAddress) - 1;
+    FrameLine r;
+    char sym[256];
+    formatSymbol(call, sym, sizeof(sym));
+    r.allocator = isAllocatorFrame(sym);
+    r.callback = std::strstr(sym, "std::_Func_impl") != nullptr;
+    r.function = sym;
+    r.function.resize(std::min(r.function.find("+0x"), r.function.size()));
+    char path[512];
+    if (getSourceLine(call, path, sizeof(path), &r.line)) {
+        r.file = path;
+        const size_t slash = r.file.find_last_of("/\\");
+        if (slash != std::string::npos) r.file.erase(0, slash + 1);
+        r.header = r.file.ends_with(".h");
+    }
+    return r;
+}
+
+// Allocations made, by SOURCE LINE: the innermost line of a .cpp file on the stack, with the
+// header function it allocated through, if any (a container of ours called from many lines).
+// A callback passed as a std::function has no line of its own there: the line is the one that
+// called it, with the line that passed it on, likely the callback's owner.
+// Beside the count, the sizes asked for: whether storage inside the object would do instead.
+static void printLines(const std::vector<AllocSite>& snapshot, int top, size_t allocCount) {
+    struct LineTotals {
+        size_t count = 0, bytes = 0, largest = 0;
+        size_t bySizeClass[kSizeClasses] = {};
+    };
+    std::unordered_map<void*, FrameLine> lineOf;
+    std::unordered_map<std::string, LineTotals> byLine;
+    for (const AllocSite& site : snapshot) {
+        std::string via, where;
+        bool callback = false;
+        for (int f = 0; f < site.depth; ++f) {
+            auto it = lineOf.find(site.frames[f]);
+            if (it == lineOf.end()) it = lineOf.emplace(site.frames[f], frameLineOf(site.frames[f])).first;
+            const FrameLine& at = it->second;
+            if (where.empty()) callback = callback || at.callback;
+            if (at.allocator || at.file.empty()) continue;
+            const std::string text = at.file + ":" + std::to_string(at.line) + " " + at.function;
+            if (at.header) {
+                if (via.empty() && where.empty()) via = "  via " + text;
+                continue;
+            }
+            where += where.empty() ? text : "  callback from " + text;
+            if (!callback) break;
+            callback = false;
+        }
+        if (where.empty()) where = "(no source line)";
+        LineTotals& t = byLine[where + via];
+        t.count += site.allocCount;
+        t.bytes += site.allocBytes;
+        t.largest = std::max(t.largest, site.largest);
+        for (int c = 0; c < kSizeClasses; ++c) t.bySizeClass[c] += site.bySizeClass[c];
+    }
+    std::vector<std::pair<std::string, LineTotals>> lines(byLine.begin(), byLine.end());
+    std::sort(lines.begin(), lines.end(), [](const auto& a, const auto& b) {
+        return a.second.count != b.second.count ? a.second.count > b.second.count : a.first < b.first;
+    });
+    std::fprintf(stderr, "[alloc-lines] allocations made, by source line: count, share, half are under, largest\n");
+    for (int i = 0; i < top && static_cast<size_t>(i) < lines.size(); ++i) {
+        const LineTotals& t = lines[i].second;
+        size_t below = 0;
+        int c = 0;
+        while (c < kSizeClasses - 1 && (below += t.bySizeClass[c]) * 2 < t.count) ++c;
+        std::fprintf(stderr, "[alloc-lines] %9zu %5.1f%% %7.0f B %9zu B  %s\n", t.count,
+                     100.0 * static_cast<double>(t.count) / static_cast<double>(allocCount),
+                     std::ldexp(1.0, c), t.largest, lines[i].first.c_str());
+    }
+}
+
 void phorm_alloc_sites_report(int top, int frameLimit) {
     if (!phorm_alloc_sites_active()) return;
     tl_inside = true;
@@ -271,5 +367,6 @@ void phorm_alloc_sites_report(int top, int frameLimit) {
     });
     printInclusive(snapshot, &AllocSite::allocCount, top, "allocations",
                    [&](size_t v) { return fmt("%9.0f", static_cast<double>(v)); });
+    if (allocCount > 0) printLines(snapshot, kLinesReported, allocCount);
     tl_inside = false;
 }

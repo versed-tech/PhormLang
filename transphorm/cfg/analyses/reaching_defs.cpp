@@ -1,7 +1,5 @@
 #include <transphorm/cfg/analyses/reaching_defs.h>
 
-#include <inphorm/vreg_map.h>
-
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -28,59 +26,60 @@ std::vector<DependencyRunner> ReachingDefsAnalysis::dependencies() {
 // a slotted definition's kills are exactly the slotted definitions of its variable.
 static void solveDenseReachIn(CFG& cfg, const ReachingDefsResult& r,
                               const std::vector<uint32_t>& slotOf, size_t numSlots,
-                              std::vector<BitVector>& reachIn) {
+                              BitMatrix& reachIn) {
     const size_t nb = cfg.numBlocks();
-    reachIn.assign(nb, BitVector(numSlots));
+    reachIn.reset(nb, numSlots);
     if (numSlots == 0) return;
-    std::vector<BitVector> reachOut(nb, BitVector(numSlots));
-    std::vector<BitVector> gen(nb, BitVector(numSlots));
-    std::vector<BitVector> kill(nb, BitVector(numSlots));
+    BitMatrix reachOut, gen, kill;
+    for (BitMatrix* m : { &reachOut, &gen, &kill }) m->reset(nb, numSlots);
 
     { CFG_PASS_TIME("ReachingDefs::Init");
     // A slotted variable's slots in THIS numbering (the result's, or the VERIFY check's
     // own): every numbering gives a variable's defs consecutive slots in defsOf order,
     // so the range runs from its first def's slot through its last's. Checked, since the
     // kill below sets the whole range.
-    VRegMap<std::pair<uint32_t, uint32_t>> rangeOf;
-    auto slotRangeOf = [&](VReg v) {
-        auto [it, fresh] = rangeOf.try_emplace(v);
-        if (!fresh) return it->second;
+    std::vector<char> rangeChecked(r.varDefs.size(), 0);
+    auto killSlotsOf = [&](VReg v, size_t inBlock) {
         const std::span<const uint32_t> defs = r.defsOf(v);
         const uint32_t begin = slotOf[defs.front()];
-        for (size_t k = 0; k < defs.size(); ++k)
-            if (slotOf[defs[k]] != begin + k)
-                throw std::logic_error("ReachingDefs: v" + std::to_string(v.num()) +
-                                       "'s slots are not consecutive in its def order");
-        it->second = {begin, begin + static_cast<uint32_t>(defs.size())};
-        return it->second;
+        if (!rangeChecked[v.num()]) {
+            rangeChecked[v.num()] = 1;
+            for (size_t k = 0; k < defs.size(); ++k)
+                if (slotOf[defs[k]] != begin + k)
+                    throw std::logic_error("ReachingDefs: v" + std::to_string(v.num()) +
+                                           "'s slots are not consecutive in its def order");
+        }
+        kill.setRange(inBlock, begin, begin + defs.size());
     };
-    VRegMap<size_t> lastDefInBlock;
+    // By register number: 1 + the id of the block whose last def of it was met last.
+    std::vector<size_t> metIn(r.varDefs.size(), 0);
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
-        lastDefInBlock.clear();
-        // The synthetic entry definitions come BEFORE every instruction, so they seed
-        // the entry block's last-def map and are then overwritten by any real
-        // definition below -- which also kills them, through the same loop that kills
-        // every other definition of a variable this block defines. A variable the
-        // entry block leaves alone keeps its synthetic and gens it, which is what
-        // carries "this value arrived from outside" into the dataflow.
-        if (block->isEntry())
-            for (size_t defId = r.firstEntryDef; defId < r.allDefs.size(); ++defId)
-                if (slotOf[defId] != ReachingDefsResult::kNoSlot && r.allDefs[defId].block == block.get())
-                    lastDefInBlock[r.allDefs[defId].varId] = defId;
+        // True for the first slotted def of its variable the walk meets in this block, which
+        // is the one the block gens: the walk goes from the last def to the first.
+        auto meetsFirst = [&](size_t defId) {
+            if (slotOf[defId] == ReachingDefsResult::kNoSlot) return false;
+            size_t& met = metIn[r.allDefs[defId].varId.num()];
+            if (met == block->id + 1) return false;
+            met = block->id + 1;
+            gen.set(block->id, slotOf[defId]);
+            return true;
+        };
         // A def kills every other def of its variable: the variable's whole slot range.
         // The def itself in that range changes nothing, since the variable's last def here
         // is in gen and out = gen | (in - kill); walking the variable's defs per def instead
         // is quadratic on pre-SSA IR (a def per assignment).
         const ReachingDefsResult::Range own = r.blockDefs[block->id];
-        for (size_t defId = own.begin; defId < own.end; ++defId) {
-            if (slotOf[defId] == ReachingDefsResult::kNoSlot) continue;
-            const VReg v = r.allDefs[defId].varId;
-            const auto range = slotRangeOf(v);
-            kill[block->id].setRange(range.first, range.second);
-            lastDefInBlock[v] = defId;
-        }
-        for (auto& [v, defId] : lastDefInBlock) { (void)v; gen[block->id].set(slotOf[defId]); }
+        for (size_t defId = own.end; defId-- > own.begin;)
+            if (meetsFirst(defId)) killSlotsOf(r.allDefs[defId].varId, block->id);
+        // The synthetic entry definitions come BEFORE every instruction, so the walk meets
+        // them last, and any real definition above stands in their place -- which also kills
+        // them, with every other definition of a variable this block defines. A variable the
+        // entry block leaves alone keeps its synthetic and gens it, which is what
+        // carries "this value arrived from outside" into the dataflow.
+        if (block->isEntry())
+            for (size_t defId = r.firstEntryDef; defId < r.allDefs.size(); ++defId)
+                if (r.allDefs[defId].block == block.get()) meetsFirst(defId);
     }
     }   // ReachingDefs::Init
 
@@ -90,8 +89,7 @@ static void solveDenseReachIn(CFG& cfg, const ReachingDefsResult& r,
     // fully shapes its reachOut (`r = r + 1` kills the init def and gens the new one) keeps
     // the same reachOut on every revisit, its reachIn stays frozen at the first visit, and
     // ConstProp takes the loop-carried value for its initial constant.
-    solveForwardGenKill(cfg, numSlots, GenKillMeet::Union, "ReachingDefs", gen, kill,
-                        reachIn, reachOut);
+    solveForwardGenKill(cfg, GenKillMeet::Union, "ReachingDefs", gen, kill, reachIn, reachOut);
 }
 
 std::shared_ptr<const ReachingDefsResult>
@@ -111,6 +109,9 @@ ReachingDefsAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     r.reachable.assign(nb, 0);
     r.preds.assign(nb, {});
     r.succs.assign(nb, {});
+    size_t numEdgeEnds = 0;
+    for (auto& block : cfg.blocks) numEdgeEnds += block->predecessors.size() + block->successors.size();
+    r.edgeIds.reserve(numEdgeEnds);
     auto record = [&](const std::vector<CFGBlock*>& neighbours) {
         ReachingDefsResult::Range edges;
         edges.begin = static_cast<uint32_t>(r.edgeIds.size());
@@ -184,11 +185,11 @@ ReachingDefsAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
         for (size_t id : checked)
             for (size_t other : r.defsOf(r.allDefs[id].varId))
                 if (denseSlot[other] == ReachingDefsResult::kNoSlot) denseSlot[other] = numDense++;
-        std::vector<BitVector> full;
+        BitMatrix full;
         solveDenseReachIn(cfg, r, denseSlot, numDense, full);
         for (auto& block : cfg.blocks) {
             for (size_t id : checked) {
-                if (r.reachesBlockEntry(id, block.get()) != full[block->id].test(denseSlot[id])) {
+                if (r.reachesBlockEntry(id, block.get()) != full.test(block->id, denseSlot[id])) {
                     const Definition& d = r.allDefs[id];
                     throw std::logic_error("ReachingDefs: sparse answer disagrees with the dense solution in " +
                                            std::string(cfg.function->name.c_str()) + " for v" + std::to_string(d.varId.num()) +
@@ -258,7 +259,7 @@ bool ReachingDefsResult::sparseReaches(const Definition& d, size_t b) const {
 bool ReachingDefsResult::reachesBlockEntry(size_t defId, const CFGBlock* block) const {
     const size_t b = block->id;
     if (b >= reachable.size() || !reachable[b]) return false;
-    if (slotOf[defId] != kNoSlot) return denseReachIn[b].test(slotOf[defId]);
+    if (slotOf[defId] != kNoSlot) return denseReachIn.test(b, slotOf[defId]);
     return sparseReaches(allDefs[defId], b);
 }
 
@@ -317,7 +318,7 @@ void ReachingDefsResult::appendDefsReachingEntry(const CFGBlock* block, VReg var
         const size_t b = block->id;
         if (b >= reachable.size() || !reachable[b]) return;
         const uint32_t end = begin + static_cast<uint32_t>(defs.size());
-        denseReachIn[b].forEachSetBitIn(begin, end, [&](size_t slot) {
+        denseReachIn.view(b).forEachSetBitIn(begin, end, [&](size_t slot) {
             out.push_back(&allDefs[defs[slot - begin]]);
         });
         return;

@@ -2,12 +2,16 @@
 
 #include <transphorm/callable_registry.h>
 #include <transphorm/cfg_pass_timer.h>   // currentScope ([INVAL] attribution)
-#include <transphorm/phorm_flags.h>      // kLivenessTrace
+#include <transphorm/ir_core.h>          // Function
+#include <transphorm/phorm_flags.h>      // kLivenessTrace, kVerify
 
+#include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/pass_outcome.h>   // AnalysisOutcomeScope
 
 #include <any>
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 AnalysisManager::AnalysisManager(CallableRegistry& callables)
@@ -25,7 +29,29 @@ std::any& AnalysisManager::ensureCached(AnalysisId id, CFG& cfg) {
     return entry.result;
 }
 
+bool AnalysisManager::isSettled(const std::type_info& transform) const {
+    auto it = settledAt_.find(transform);
+    return it != settledAt_.end() && it->second == irVersion_;
+}
+
+bool AnalysisManager::verifiesSettled() {
+    static const bool verify = kVerify.asBool();
+    return verify;
+}
+
+void AnalysisManager::throwUnsettled(const char* transform, const CFG& cfg) {
+    throw std::logic_error(std::string("runTransform: ") + transform + " changed " + cfg.function->name.c_str() +
+                           " after leaving the same IR alone: an edit in between did not invalidate, or the "
+                           "transform reads something besides the function");
+}
+
+void AnalysisManager::invalidate() {
+    ++irVersion_;
+    cache_.clear();
+}
+
 void AnalysisManager::invalidateKeeping(uint32_t changed, const AnalysisId* keep) {
+    ++irVersion_;
     // Attribute each liveness-affecting invalidation to the CFG pass that
     // triggered it (currentScope), so a redundant liveness rebuild can be
     // traced to the over-broad invalidate() site. The flag is read ONCE into

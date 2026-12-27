@@ -19,6 +19,7 @@
 #include <transphorm/cfg/analyses/mention_index.h>
 #include <transphorm/cfg/analyses/scev.h>
 #include <transphorm/cfg/analyses/scev_expander.h>
+#include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>                     // phi snapshot / prune / realign / collapse
@@ -30,9 +31,11 @@
 #include <algorithm>
 #include <bit>        // std::countr_zero: an element's shift
 #include <cstdint>    // INT64_MAX: a copy's byte count
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // See loop_idiom.h for the contract.
@@ -81,13 +84,72 @@ bool isLoopControl(const Instruction& in) {
     return isJumpOp(in.op) || in.op == Op::CMP_RR || in.op == Op::CMP_RI;
 }
 
+// The recognizers' view of the function, one for all three until one of them edits it. Each
+// part is built at the first question it answers: most functions have no counted loop, and
+// most counted loops are turned down on their shape, before SCEV or a def index is asked.
+class IdiomScan {
+public:
+    CFG& cfg;
+    const char* const fn;   // the function's name, for traces
+
+    IdiomScan(CFG& c, AnalysisManager& am) : cfg(c), fn(fnNameOf(c)), am_(am) {
+        am.getResult<LoopAnalysis>(c);
+        am.getResult<DominanceAnalysis>(c);
+    }
+
+    // L's counted affine IV into `out`; false when it has none.
+    bool affineIv(LoopInfo* L, AffineIV& out) {
+        auto it = ivs_.find(L);
+        if (it == ivs_.end()) {
+            if (!constDefs_) constDefs_.emplace(cfg);
+            std::optional<AffineIV> found(std::in_place);
+            if (!analyzeAffineIV(cfg, L, *found, *constDefs_)) found.reset();
+            it = ivs_.emplace(L, std::move(found)).first;
+        }
+        if (!it->second) return false;
+        out = *it->second;
+        return true;
+    }
+    ScalarEvolution& sev() {
+        if (!sev_) sev_ = am_.getResult<ScalarEvolutionAnalysis>(cfg);
+        return *sev_;
+    }
+    ScevExpander& exp() {
+        if (!exp_) exp_.emplace(cfg, sev(), am_);
+        return *exp_;
+    }
+    const DefBlockMap& defBlk() {
+        if (!defBlk_) defBlk_.emplace(buildDefBlockMap(cfg));
+        return *defBlk_;
+    }
+    const DefInstrMap& defIns() {
+        if (!defIns_) defIns_.emplace(buildDefInstrMap(cfg));
+        return *defIns_;
+    }
+    // Who reads a value after its loop. The sites are applied only after the queries.
+    const MentionIndex& mentions() {
+        if (!mentions_) mentions_.emplace(cfg);
+        return *mentions_;
+    }
+
+private:
+    AnalysisManager& am_;
+    std::optional<ConstDefIndex> constDefs_;
+    FlatMap<LoopInfo*, std::optional<AffineIV>> ivs_;
+    std::shared_ptr<ScalarEvolution> sev_;
+    std::optional<ScevExpander> exp_;
+    std::optional<DefBlockMap> defBlk_;
+    std::optional<DefInstrMap> defIns_;
+    std::optional<MentionIndex> mentions_;
+};
+
 // Is L a strided idiom's loop: innermost, a counted IV stepping by one, a dedicated
 // preheader, and one exit, from the latch? Fills `s`'s loop fields and returns null when it
 // is; otherwise the reason it is not, for the decline trace.
-const char* recognizeStridedLoop(CFG& cfg, LoopInfo* L, const ConstDefIndex& constDefs, StridedLoop& s) {
+const char* recognizeStridedLoop(IdiomScan& scan, LoopInfo* L, StridedLoop& s) {
     s.L = L;
     if (!L->children.empty()) return "not innermost";
-    if (!analyzeAffineIV(cfg, L, s.iv, constDefs)) return "no counted affine IV";
+    if (!scan.affineIv(L, s.iv)) return "no counted affine IV";
     const AffineIV& iv = s.iv;
     if (iv.step != 1 && iv.step != -1) return "IV step is not +1 or -1";
     if (!iv.boundRematChain.empty()) return "the bound is defined inside the loop";
@@ -116,15 +178,13 @@ const char* recognizeStridedLoop(CFG& cfg, LoopInfo* L, const ConstDefIndex& con
 // after it (the idiom's path never runs it), the latch must test the stepped IV toward its
 // bound, and the trip must be a constant or the loop provably entered. Sets the trip fields;
 // null, or the reason it is not.
-const char* recognizeStridedTrip(CFG& cfg, ScalarEvolution& sev, const DefInstrMap& defIns,
-                                 std::optional<MentionIndex>& mentions, StridedLoop& s) {
+const char* recognizeStridedTrip(IdiomScan& scan, StridedLoop& s) {
     LoopInfo* L = s.L;
     const AffineIV& iv = s.iv;
     {
         VRegSet defs;
         collectLoopDefs(L, defs);
-        if (!mentions) mentions.emplace(cfg);
-        if (anyDefUsedOutsideLoop(*mentions, L, defs)) return "a loop value is used after the loop";
+        if (anyDefUsedOutsideLoop(scan.mentions(), L, defs)) return "a loop value is used after the loop";
     }
 
     const Instruction* latchCmp = latchIvCompare(L, s.latch->irBlock, iv.ivStepped);
@@ -137,6 +197,7 @@ const char* recognizeStridedTrip(CFG& cfg, ScalarEvolution& sev, const DefInstrM
     if ((iv.step > 0) != (cmp == OrderedCmp::Lt || cmp == OrderedCmp::Le))
         return "the latch test does not run toward the bound";
 
+    ScalarEvolution& sev = scan.sev();
     const ScevTripCount tc = sev.getTripCount(L);
     if (tc.kind == ScevTripCount::Exact) {
         s.constTrip = true;
@@ -153,18 +214,15 @@ const char* recognizeStridedTrip(CFG& cfg, ScalarEvolution& sev, const DefInstrM
                                         : Instr::cmp_rr(iv.ivInit, iv.boundReg);
     entry.size = latchCmp->size;
     bool taken = false;
-    if (!decidedByDominatingGuard(*cfg.function, L->header, entry, contOp, defIns, taken) || !taken)
+    if (!decidedByDominatingGuard(*scan.cfg.function, L->header, entry, contOp, scan.defIns(), taken) || !taken)
         return "entry is not proven (no dominating guard on the continue test)";
     return nullptr;
 }
 
 // Is L a fill loop? Fills `s` and returns null when it is; otherwise the reason it
 // is not, for the decline trace.
-const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpander& exp,
-                          const ConstDefIndex& constDefs, const DefBlockMap& defBlk,
-                          const DefInstrMap& defIns, std::optional<MentionIndex>& mentions, int64_t minElems,
-                          FillSite& s) {
-    if (const char* why = recognizeStridedLoop(cfg, L, constDefs, s)) return why;
+const char* recognizeFill(IdiomScan& scan, LoopInfo* L, int64_t minElems, FillSite& s) {
+    if (const char* why = recognizeStridedLoop(scan, L, s)) return why;
 
     // The body: exactly one store, and nothing else that touches memory or has an
     // effect (LLVM's mayLoopAccessLocation, answered conservatively: ANY other access
@@ -203,29 +261,30 @@ const char* recognizeFill(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpan
     } else {
         s.value = store->rs1;
         if (!x64::isVirtualReg(s.value)) return "the stored value is a machine register";
-        const Instruction* d = defInstrOf(defIns, s.value);
+        const Instruction* d = defInstrOf(scan.defIns(), s.value);
         if (d && d->op == Op::MOV_RI) {
             // A constant is invariant wherever it is materialized -- including the
             // loop's own `mov v, K`, which the fill path never runs.
             s.valueIsImm = true;
             s.valueImm = d->imm;
         } else {
-            if (!vregInvariantInLoop(s.value, L, defBlk)) return "the stored value varies";
-            if (!exp.availableAt(s.value, s.pre)) return "the stored value is not available ahead of the loop";
+            if (!vregInvariantInLoop(s.value, L, scan.defBlk())) return "the stored value varies";
+            if (!scan.exp().availableAt(s.value, s.pre)) return "the stored value is not available ahead of the loop";
         }
     }
 
     // The address: `start + stride*i` with |stride| the store's width, so the
     // iterations write one contiguous run.
+    ScalarEvolution& sev = scan.sev();
     const Scev* addr = sev.getAccessAddr(*store);
     if (!addr || !sev.affineInLoop(addr, L, s.stride, s.start)) return "the address is not affine in the loop";
     if (s.stride != s.elem && s.stride != -static_cast<int64_t>(s.elem))
         return "the address does not advance by the store's width";
     // The first address must be computable ahead of the loop: its terms all dominate
     // the preheader (a frame-slot address materialized inside the body does not).
-    if (!exp.canExpand(s.start, s.pre)) return "the start address cannot be computed ahead of the loop";
+    if (!scan.exp().canExpand(s.start, s.pre)) return "the start address cannot be computed ahead of the loop";
 
-    if (const char* why = recognizeStridedTrip(cfg, sev, defIns, mentions, s)) return why;
+    if (const char* why = recognizeStridedTrip(scan, s)) return why;
     if (s.constTrip && s.trip < minElems) return "a constant fill below the size threshold";
     return nullptr;
 }
@@ -247,10 +306,8 @@ bool isPlainCopyPair(Op ld, Op st) {
 // otherwise the reason it is not, for the decline trace. Overlap is the run time's question
 // (formCopyIdioms keeps the loop for ranges that meet); a compile-time trip below the memcpy
 // tier keeps the loop here.
-const char* recognizeCopy(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpander& exp,
-                          const ConstDefIndex& constDefs, const DefInstrMap& defIns,
-                          std::optional<MentionIndex>& mentions, CopySite& s) {
-    if (const char* why = recognizeStridedLoop(cfg, L, constDefs, s)) return why;
+const char* recognizeCopy(IdiomScan& scan, LoopInfo* L, CopySite& s) {
+    if (const char* why = recognizeStridedLoop(scan, L, s)) return why;
 
     const Instruction* block = nullptr;
     const Instruction* load = nullptr;
@@ -298,8 +355,8 @@ const char* recognizeCopy(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpan
             return "a copy address is a machine register";
         s.elem = block->imm;
         s.minBytes = static_cast<int64_t>(copyTierMemcpyMin());
-        dstAddr = sev.getSCEV(block->rs1);
-        srcAddr = sev.getSCEV(block->rs2);
+        dstAddr = scan.sev().getSCEV(block->rs1);
+        srcAddr = scan.sev().getSCEV(block->rs2);
     } else {
         if (!load) return "a store of no load";
         if (!isPlainCopyPair(load->op, store->op)) {
@@ -324,23 +381,24 @@ const char* recognizeCopy(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpan
         s.elem = load->operandBytes();
         static const int64_t scalarMin = kCopyIdiomScalarMinBytes.asInt();
         s.minBytes = scalarMin;
-        dstAddr = sev.getAccessAddr(*store);
-        srcAddr = sev.getAccessAddr(*load);
+        dstAddr = scan.sev().getAccessAddr(*store);
+        srcAddr = scan.sev().getAccessAddr(*load);
     }
 
     // Both addresses `start + stride*i`, one stride, |stride| the element: the iterations
     // write one contiguous run and read another.
     int64_t srcStride = 0;
+    ScalarEvolution& sev = scan.sev();
     if (!dstAddr || !sev.affineInLoop(dstAddr, L, s.stride, s.dstStart))
         return "the destination is not affine in the loop";
     if (!srcAddr || !sev.affineInLoop(srcAddr, L, srcStride, s.srcStart))
         return "the source is not affine in the loop";
     if (s.stride != s.elem && s.stride != -s.elem) return "the destination does not advance by the element";
     if (srcStride != s.stride) return "the source does not advance as the destination does";
-    if (!exp.canExpand(s.dstStart, s.pre) || !exp.canExpand(s.srcStart, s.pre))
+    if (!scan.exp().canExpand(s.dstStart, s.pre) || !scan.exp().canExpand(s.srcStart, s.pre))
         return "a start address cannot be computed ahead of the loop";
 
-    if (const char* why = recognizeStridedTrip(cfg, sev, defIns, mentions, s)) return why;
+    if (const char* why = recognizeStridedTrip(scan, s)) return why;
     if (s.constTrip && s.trip > INT64_MAX / s.elem) return "a constant byte count that overflows";
     if (s.constTrip && s.trip * s.elem < s.minBytes) return "a constant copy below its memcpy threshold";
     return nullptr;
@@ -506,30 +564,22 @@ const char* matchByteExpr(VReg x, LoopInfo* L, ScalarEvolution& sev,
 
 // Is L a mask-build loop? Fills `s` and returns null when it is; otherwise the
 // reason it is not, for the decline trace.
-const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, ScevExpander& exp,
-                               const ConstDefIndex& constDefs, const DefBlockMap& defBlk,
-                               const DefInstrMap& defIns, std::optional<MentionIndex>& mentions, MaskSite& s) {
+const char* recognizeMaskBuild(IdiomScan& scan, LoopInfo* L, MaskSite& s) {
     s.L = L;
     if (!L->children.empty()) return "not innermost";
-    if (!analyzeAffineIV(cfg, L, s.iv, constDefs)) return "no counted affine IV";
+    if (!scan.affineIv(L, s.iv)) return "no counted affine IV";
     const AffineIV& iv = s.iv;
-    const ScevTripCount tc = sev.getTripCount(L);
     if (iv.step != 1 || !iv.initIsConst || iv.initConst != 0) {
-        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: IV init %s, step %lld, trip %s\n",
+        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: IV init %s, step %lld\n",
                         iv.initIsConst ? std::to_string(iv.initConst).c_str() : "not constant",
-                        (long long)iv.step,
-                        tc.kind == ScevTripCount::Exact ? std::to_string(tc.trip).c_str() : "not constant");
+                        (long long)iv.step);
         return "the IV is not {0,+,1}";
     }
     if (iv.cmpLhs != iv.ivStepped) {
-        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: latch tests v%d, not the stepped IV v%d; trip %s\n",
-                        (int)iv.cmpLhs.num(), (int)iv.ivStepped.num(),
-                        tc.kind == ScevTripCount::Exact ? std::to_string(tc.trip).c_str() : "not constant");
+        CFG_DEBUG_PRINT("LoopIdiom", "  mask build: latch tests v%d, not the stepped IV v%d\n",
+                        (int)iv.cmpLhs.num(), (int)iv.ivStepped.num());
         return "the latch does not test the stepped IV";
     }
-    if (tc.kind != ScevTripCount::Exact || (tc.trip != 16 && tc.trip != 32))
-        return "the trip is not a constant 16 or 32";
-    s.trip = tc.trip;
     if (!iv.preheader || !iv.latch || !iv.exit) return "no preheader, latch or exit";
     // A DEDICATED preheader: the replacement takes its `jmp header`.
     if (!iv.preheader->irBlock || iv.preheader->successors.size() != 1 ||
@@ -554,9 +604,10 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
         if (in.callArgs.size() <= std::max(preIdx, latchIdx)) return "a malformed header phi";
         s.maskPhi = in.rd;
         s.join = in.callArgs[latchIdx];
-        if (!provablyZero(in.callArgs[preIdx], defIns, 4)) return "the mask does not start at 0";
+        if (!provablyZero(in.callArgs[preIdx], scan.defIns(), 4)) return "the mask does not start at 0";
     }
     if (s.maskPhi == NO_REG) return "no value carried besides the IV";
+    const DefInstrMap& defIns = scan.defIns();
 
     // The join: a phi taking the mask unchanged on every edge but one, whose value
     // is `mask | (1 << k)`.
@@ -582,6 +633,12 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
     if (!shl || shl->op != Op::SHL_RR || shl->rs2 != iv.ivPhiResult) return "the ORed bit is not `1 << k`";
     const Instruction* one = throughCopies(shl->rs1, defIns);
     if (!one || one->op != Op::MOV_RI || one->imm != 1) return "the ORed bit is not `1 << k`";
+    // The trip after the shape, which turns most loops down without SCEV.
+    ScalarEvolution& sev = scan.sev();
+    const ScevTripCount tc = sev.getTripCount(L);
+    if (tc.kind != ScevTripCount::Exact || (tc.trip != 16 && tc.trip != 32))
+        return "the trip is not a constant 16 or 32";
+    s.trip = tc.trip;
     s.maskWidth = orI->size == 0 ? 8 : orI->size;
     if (s.maskWidth * 8 < s.trip) return "the mask is narrower than the window";
 
@@ -662,8 +719,8 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
             if (t.hasOr && (t.orImm & 0x80) != 0) return "a case-fold constant that sets the high bit";
         } else {
             if (!t.rhsIsImm) {
-                if (!vregInvariantInLoop(t.rhs, L, defBlk)) return "a byte compared with a value that varies";
-                if (!exp.availableAt(t.rhs, iv.preheader)) return "a compared value not available ahead of the loop";
+                if (!vregInvariantInLoop(t.rhs, L, scan.defBlk())) return "a byte compared with a value that varies";
+                if (!scan.exp().availableAt(t.rhs, iv.preheader)) return "a compared value not available ahead of the loop";
             }
             // EXACTNESS. The vector compares a byte lane with the low byte of the
             // broadcast value. The loop compares at `cmpBytes` the byte (0..255, ORed
@@ -686,7 +743,7 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
                     // it: there the type at the moves' origin says what the value is.
                     const VReg origin = InstrAccess::traceCopyOrigin(
                         t.rhs, [&](VReg r) { return defInstrOf(defIns, r); });
-                    const Function::VRegType rt = cfg.function->typeOf(origin);
+                    const Function::VRegType rt = scan.cfg.function->typeOf(origin);
                     const Instruction* nearest = defInstrOf(defIns, origin);
                     auto fromByte = [](const Instruction* wd) {
                         return wd && (wd->op == Op::MOVX_RR || wd->op == Op::MOVX_RM) &&
@@ -703,7 +760,7 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
                 }
             }
         }
-        if (!exp.canExpand(t.start, iv.preheader)) return "a byte address not computable ahead of the loop";
+        if (!scan.exp().canExpand(t.start, iv.preheader)) return "a byte address not computable ahead of the loop";
         // THE LOAD MUST HAPPEN ON EVERY ITERATION. The idiom reads all W bytes of every
         // term; a term the chain reaches only when the earlier ones held (`a && b`, the
         // short circuit) reads its byte only there, and a byte the source never reads
@@ -713,6 +770,7 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
         // already admitted at the same address -- or lies within a known array bound,
         // which a raw pointer never does. Unconditional = its block dominates the latch.
         {
+            const DefBlockMap& defBlk = scan.defBlk();
             auto lb = defBlk.find(t.loadReg);
             CFGBlock* loadBlk = (lb == defBlk.end()) ? nullptr : lb->second;
             const bool everyIter = loadBlk && L->contains(loadBlk) &&
@@ -755,35 +813,11 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
     VRegSet defs;
     collectLoopDefs(L, defs);
     defs.erase(s.join);
-    if (!mentions) mentions.emplace(cfg);
-    if (anyDefUsedOutsideLoop(*mentions, L, defs)) return "a loop value besides the mask is used after the loop";
+    if (anyDefUsedOutsideLoop(scan.mentions(), L, defs)) return "a loop value besides the mask is used after the loop";
     return nullptr;
 }
 
 // ---- What every idiom former shares --------------------------------------------
-
-// The loops and dominance computed, and SCEV, which every idiom matches against; null when
-// SCEV is unavailable.
-std::shared_ptr<ScalarEvolution> idiomAnalyses(CFG& cfg, AnalysisManager& am) {
-    am.getResult<LoopAnalysis>(cfg);
-    am.getResult<DominanceAnalysis>(cfg);
-    return am.getResult<ScalarEvolutionAnalysis>(cfg);
-}
-
-// A former's view of the function: its name for traces, the SCEV expander, the def indices
-// it matches through, and the live-out queries -- built at the first (most functions reach
-// none); the sites are applied only after the queries.
-struct IdiomScan {
-    const char* fn;
-    ScevExpander exp;
-    const ConstDefIndex constDefs;
-    const DefBlockMap defBlk;
-    const DefInstrMap defIns;
-    std::optional<MentionIndex> liveOutIndex;
-    IdiomScan(CFG& cfg, ScalarEvolution& sev, AnalysisManager& am)
-        : fn(fnNameOf(cfg)), exp(cfg, sev, am), constDefs(cfg),
-          defBlk(buildDefBlockMap(cfg)), defIns(buildDefInstrMap(cfg)) {}
-};
 
 // The loops a batch of sites replaces go away, or stop dominating the code after them, when
 // the batch is applied, so nothing they define may be handed to another site's expansion: a
@@ -861,19 +895,16 @@ void rewireStridedIdioms(CFG& cfg, const std::vector<StridedRewire>& rewires) {
     finishIdiomRewires(cfg, caps, rewires);
 }
 
-size_t formFillIdioms(CFG& cfg, AnalysisManager& am) {
+// The fill idiom (loop_idiom.h): how many loops became one.
+size_t formFillIdioms(IdiomScan& scan) {
     static const int64_t minElems = kFillIdiomMinElems.asInt();
-    if (!cfg.function) return 0;
-    auto sev = idiomAnalyses(cfg, am);
-    if (!sev) return 0;
-    IdiomScan scan(cfg, *sev, am);
-    auto& [fn, exp, constDefs, defBlk, defIns, liveOutIndex] = scan;
+    CFG& cfg = scan.cfg;
+    const char* fn = scan.fn;
 
     std::vector<FillSite> sites;
     for (auto& Lp : cfg.loops) {
         FillSite s;
-        if (const char* why = recognizeFill(cfg, Lp.get(), *sev, exp, constDefs, defBlk, defIns,
-                                            liveOutIndex, minElems, s)) {
+        if (const char* why = recognizeFill(scan, Lp.get(), minElems, s)) {
             CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s declined -- %s\n", fn,
                             blockId(Lp->header).c_str(), why);
             continue;
@@ -881,6 +912,7 @@ size_t formFillIdioms(CFG& cfg, AnalysisManager& am) {
         sites.push_back(s);
     }
     if (sites.empty()) return 0;
+    ScevExpander& exp = scan.exp();
     retireSiteLoops(exp, sites, [](const FillSite&) { return NO_REG; });
 
     // ---- Instructions first: every expansion lands in a preheader, before the CFG
@@ -937,23 +969,22 @@ size_t formFillIdioms(CFG& cfg, AnalysisManager& am) {
     return rewires.size();
 }
 
-size_t formCopyIdioms(CFG& cfg, AnalysisManager& am) {
-    if (!cfg.function) return 0;
-    auto sev = idiomAnalyses(cfg, am);
-    if (!sev) return 0;
-    IdiomScan scan(cfg, *sev, am);
-    auto& [fn, exp, constDefs, defBlk, defIns, liveOutIndex] = scan;
+// The copy idiom (loop_idiom.h): how many loops became one.
+size_t formCopyIdioms(IdiomScan& scan) {
+    CFG& cfg = scan.cfg;
+    const char* fn = scan.fn;
 
     std::vector<CopySite> sites;
     for (auto& Lp : cfg.loops) {
         CopySite s;
-        if (const char* why = recognizeCopy(cfg, Lp.get(), *sev, exp, constDefs, defIns, liveOutIndex, s)) {
+        if (const char* why = recognizeCopy(scan, Lp.get(), s)) {
             CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s not a copy -- %s\n", fn, blockId(Lp->header).c_str(), why);
             continue;
         }
         sites.push_back(s);
     }
     if (sites.empty()) return 0;
+    ScevExpander& exp = scan.exp();
     retireSiteLoops(exp, sites, [](const CopySite&) { return NO_REG; });
 
     std::vector<StridedRewire> rewires;
@@ -1021,13 +1052,11 @@ size_t formCopyIdioms(CFG& cfg, AnalysisManager& am) {
 }
 
 // Every loop recognized as a mask build, each traced; `replace` only words the trace.
-std::vector<MaskSite> collectMaskSites(CFG& cfg, ScalarEvolution& sev, IdiomScan& scan,
-                                       bool replace) {
+std::vector<MaskSite> collectMaskSites(IdiomScan& scan, bool replace) {
     std::vector<MaskSite> sites;
-    for (auto& Lp : cfg.loops) {
+    for (auto& Lp : scan.cfg.loops) {
         MaskSite s;
-        if (const char* why = recognizeMaskBuild(cfg, Lp.get(), sev, scan.exp, scan.constDefs,
-                                                 scan.defBlk, scan.defIns, scan.liveOutIndex, s)) {
+        if (const char* why = recognizeMaskBuild(scan, Lp.get(), s)) {
             CFG_DEBUG_PRINT("LoopIdiom", "%s: loop@%s not a mask build -- %s\n", scan.fn,
                             blockId(Lp->header).c_str(), why);
             continue;
@@ -1035,7 +1064,7 @@ std::vector<MaskSite> collectMaskSites(CFG& cfg, ScalarEvolution& sev, IdiomScan
         std::string terms;
         for (const MaskTerm& t : s.terms) {
             if (!terms.empty()) terms += s.anyOf ? " || " : " && ";
-            terms += "(byte[" + sev.str(t.start) + " + k]";
+            terms += "(byte[" + scan.sev().str(t.start) + " + k]";
             if (t.hasOr) terms += " | " + std::to_string(t.orImm);
             if (t.highBit) {
                 terms += t.highBitSet ? ") >= 0x80" : ") < 0x80";
@@ -1278,24 +1307,24 @@ void decideMaskLoopGuards(const std::vector<MaskRewire>& rewires) {
     }
 }
 
-size_t formMaskBuildIdioms(CFG& cfg, AnalysisManager& am, bool replace) {
-    if (!cfg.function) return 0;
+// The mask-build idiom (loop_idiom.h): how many loops became vector code. `replace` false only
+// recognizes: under the CFG debug trace it prints, per loop, the decline reason or what it
+// would replace.
+size_t formMaskBuildIdioms(IdiomScan& scan, bool replace) {
+    CFG& cfg = scan.cfg;
     static const std::string only = kLoopIdiomMaskOnly.asStr();
     if (!only.empty() && std::string(cfg.function->name.c_str()).find(only) == std::string::npos)
         replace = false;
-    auto sev = idiomAnalyses(cfg, am);
-    if (!sev) return 0;
-    IdiomScan scan(cfg, *sev, am);
 
-    std::vector<MaskSite> sites = collectMaskSites(cfg, *sev, scan, replace);
+    std::vector<MaskSite> sites = collectMaskSites(scan, replace);
     if (!replace || sites.empty()) return 0;
-    retireSiteLoops(scan.exp, sites, [](const MaskSite& s) { return s.join; });
+    retireSiteLoops(scan.exp(), sites, [](const MaskSite& s) { return s.join; });
 
     // ---- Instructions first: the vector code lands at the end of each preheader
     //      (the expander's window, before the CFG changes), which then jumps to the
     //      exit with the mask instead of entering the loop.
     std::vector<MaskRewire> rewires;
-    for (const MaskSite& s : sites) emitMaskBuild(s, scan.exp, scan.defBlk, scan.fn, rewires);
+    for (const MaskSite& s : sites) emitMaskBuild(s, scan.exp(), scan.defBlk(), scan.fn, rewires);
 
     // ---- Then the values and the CFG. Every use of the mask's latch value after
     //      the loop reads the computed mask; the exit's phis take it on the new
@@ -1315,4 +1344,22 @@ size_t formMaskBuildIdioms(CFG& cfg, AnalysisManager& am, bool replace) {
     decideMaskLoopGuards(rewires);
     finishIdiomRewires(cfg, caps, rewires);
     return rewires.size();
+}
+
+bool formLoopIdioms(CFG& cfg, AnalysisManager& am) {
+    static const bool maskOn = kLoopIdiomMask.asBool();
+    static const bool fillOn = kLoopIdiomFill.asBool();
+    static const bool copyOn = kLoopIdiomCopy.asBool();
+    if (!cfg.function) return false;
+    bool changed = false;
+    std::optional<IdiomScan> scan(std::in_place, cfg, am);
+    auto edited = [&]() {
+        changed = true;
+        am.invalidate(ChangeKind::Cfg);
+        scan.emplace(cfg, am);   // what the edit left, with fresh analyses
+    };
+    if ((maskOn || cfgDebugActive()) && formMaskBuildIdioms(*scan, maskOn) != 0) edited();
+    if (fillOn && formFillIdioms(*scan) != 0) edited();
+    if (copyOn && formCopyIdioms(*scan) != 0) changed = true;
+    return changed;
 }

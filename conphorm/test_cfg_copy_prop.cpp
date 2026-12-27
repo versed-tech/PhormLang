@@ -220,6 +220,32 @@ TEST_CASE("CopyProp: a table's rows do not each hold their shared constants", "[
     CHECK(countOf(body, "\n") < static_cast<size_t>(5 * rows));
 }
 
+// The accessor returns a char through a copy, and the cast to u8 reads the copy. Forwarded, the
+// zero extension reads the load and becomes part of it; kept, the byte is extended twice.
+TEST_CASE("CopyProp: an inlined accessor's byte is extended once", "[cfg][copy_prop]") {
+    const std::string all = asmOfZeroExit(R"(
+        struct Text { char* at; }
+        function char_at(const Text* t, i64 i) -> char { return *(t.at +@ i); }
+        #noinline function four(const Text* t, i64 i) -> u32 {
+            u32 sum = u8(char_at(t, i));
+            sum = (sum << 8) | u8(char_at(t, i + 1));
+            sum = (sum << 8) | u8(char_at(t, i + 2));
+            return (sum << 8) | u8(char_at(t, i + 3));
+        }
+        function main() -> int {
+            char<4> bytes = [char(0xC3), 'a', char(0x80), 'b'];
+            Text t;
+            t.at =@ &bytes[0];
+            return four(&t, 0) == 0xC3618062 ? 0 : 1;
+        }
+    )");
+    if (g_testOptLevel != OptLevel::O2) return;
+    const std::string body = functionAsm(all, "four@");
+    INFO(body);
+    REQUIRE(countOf(body, "byte [") == 4);
+    CHECK(countOf(body, "movsx") == 0);
+}
+
 // The rows are calls' results here, each in a stack slot of its own until the `alloc`.
 TEST_CASE("Regalloc Exec: a table of rows built by calls reads back", "[cfg][regalloc][exec]") {
     requireRunsClean(tableProgram(240, "#noinline").c_str(), 0);

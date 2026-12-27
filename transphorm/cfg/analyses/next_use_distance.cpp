@@ -9,11 +9,11 @@
 #include <transphorm/phorm_flags.h>
 
 #include <transphorm/cfg/analyses/reachability.h>
+#include <transphorm/cfg/block_queue.h>
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
 
 #include <algorithm>
-#include <queue>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
@@ -433,22 +433,15 @@ void NextUseDistanceAnalysis::buildDense(CFG& cfg) {
     // ====================================================================
     std::vector<CFGBlock*> rpo = cfg.reversePostOrder();
 
-    std::vector<bool> inWL(nblocks, false);
-    std::queue<CFGBlock*> wl;
-    for (auto it = rpo.rbegin(); it != rpo.rend(); ++it) {
-        if ((*it)->reachable) {
-            wl.push(*it);
-            inWL[(*it)->id] = true;
-        }
-    }
+    BlockQueue wl(nblocks);
+    for (auto it = rpo.rbegin(); it != rpo.rend(); ++it)
+        if ((*it)->reachable) wl.push(*it);
 
     std::vector<uint32_t> outBuf(numVars_, INF);
     std::vector<uint32_t> prevIn(numVars_, INF);
 
     while (!wl.empty()) {
-        CFGBlock* B = wl.front();
-        wl.pop();
-        inWL[B->id] = false;
+        CFGBlock* B = wl.pop();
 
         size_t n = B->irBlock->instructions.size();
         std::vector<uint32_t>& blockData = data_[B->id];
@@ -480,12 +473,8 @@ void NextUseDistanceAnalysis::buildDense(CFG& cfg) {
         }
 
         if (changed) {
-            for (CFGBlock* P : B->predecessors) {
-                if (P->reachable && !inWL[P->id]) {
-                    wl.push(P);
-                    inWL[P->id] = true;
-                }
-            }
+            for (CFGBlock* P : B->predecessors)
+                if (P->reachable) wl.push(P);
         }
     }
 }
@@ -500,10 +489,9 @@ static void solveBackwardCapped(const CFG& cfg, const char* phase, size_t maxW,
                                 Transfer&& transfer) {
     const size_t nblocks = cfg.numBlocks();
     std::vector<CFGBlock*> rpo = cfg.reversePostOrder();
-    std::vector<bool> inWL(nblocks, false);
-    std::queue<CFGBlock*> wl;
+    BlockQueue wl(nblocks);
     for (auto it = rpo.rbegin(); it != rpo.rend(); ++it)
-        if ((*it)->reachable) { wl.push(*it); inWL[(*it)->id] = true; }
+        if ((*it)->reachable) wl.push(*it);
     size_t visits = 0;
     const size_t visitCap = 200 * nblocks + 4000;
     while (!wl.empty()) {
@@ -513,11 +501,10 @@ static void solveBackwardCapped(const CFG& cfg, const char* phase, size_t maxW,
                 (cfg.function ? cfg.function->name.c_str() : "?") + " (" +
                 std::to_string(nblocks) + " blocks, " + std::to_string(visits) +
                 " visits, maxW=" + std::to_string(maxW) + ")");
-        CFGBlock* B = wl.front(); wl.pop();
-        inWL[B->id] = false;
+        CFGBlock* B = wl.pop();
         if (!transfer(B)) continue;
         for (CFGBlock* P : B->predecessors)
-            if (P->reachable && !inWL[P->id]) { wl.push(P); inWL[P->id] = true; }
+            if (P->reachable) wl.push(P);
     }
 }
 

@@ -5,6 +5,7 @@
 #include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>  // Ssa::Scev::Build scope (the build is LAZY, see getSCEVIter)
+#include <transphorm/fast_hash.h>       // hash_mix64: a node's place in the operand order
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/mem_operand.h>
@@ -37,6 +38,8 @@
 // OrderedCmp (Lt/Le/Gt/Ge for cmpKind) is declared in affine_iv.h.
 
 Flag kScevMergeRange{"scev-merge-range", FlagTier::Internal, CacheImpact::ModuleOutput, true, "SCEV: an opaque value that is a phi has the hull of its inputs' ranges. Default ON"};
+// RuntimeOnly on purpose: the modules must come out the same bytes with it on and off.
+static Flag kScevPerturb{"scev-perturb", FlagTier::Debug, CacheImpact::RuntimeOnly, false, "SCEV: every value asked for as the analysis is built, so output that depends on which pass asks first differs from a normal compile. Default OFF"};
 
 // ============================================================================
 // ScalarEvolutionAnalysis (the AnalysisManager wrapper)
@@ -53,8 +56,16 @@ std::shared_ptr<ScalarEvolution>
 ScalarEvolutionAnalysis::runAnalysis(CFG& cfg, AnalysisManager& am) {
     // Deps already ran; the recognizer reads block->loop directly. The parameters that
     // arrive extended are for its guard proofs (buildGuardMaps).
-    return std::make_shared<ScalarEvolution>(
+    auto sev = std::make_shared<ScalarEvolution>(
         cfg, cfg.function ? narrowParamExtensions(*cfg.function, am.getTypeRegistry()) : std::vector<NarrowParam>{});
+    static const bool perturb = kScevPerturb.asBool();
+    if (perturb)
+        for (auto& blk : cfg.blocks) {
+            if (!blk->reachable || !blk->irBlock) continue;
+            for (const Instruction& in : blk->irBlock->instructions)
+                if (const VReg d = InstrAccess::getDef(in); d != NO_REG) (void)sev->getSCEV(d);
+        }
+    return sev;
 }
 
 // ============================================================================
@@ -161,6 +172,32 @@ std::string ScalarEvolution::key(const Scev& n) const {
     return k;
 }
 
+// Stamp `n`'s place in the canonical order (Scev::loopDepth, lastReg, shape) from its own
+// fields and its operands' stamps. Every field the intern key reads, so two nodes differ in
+// one of them unless the hash collides. `defLoop` is the loop an Unknown is defined in.
+static void stampOrder(Scev& n, const LoopInfo* defLoop) {
+    uint64_t h = hash_mix64(static_cast<uint64_t>(n.kind) + 1, static_cast<uint64_t>(n.width) + 1);
+    auto mix = [&h](uint64_t x) { h = hash_mix64(h ^ x, kHashP1); };
+    auto take = [&](const Scev* o) {
+        mix(o ? o->shape : 0);
+        if (!o) return;
+        n.loopDepth = std::max(n.loopDepth, o->loopDepth);
+        n.lastReg = std::max(n.lastReg, o->lastReg);
+    };
+    mix(static_cast<uint64_t>(n.constVal));
+    mix((static_cast<uint64_t>(n.typeWidth) << 1) | (n.typeSigned ? 1u : 0u));
+    mix(n.slot);
+    if (n.kind == ScevKind::Unknown) {
+        n.lastReg = n.unknownReg.num();
+        mix(n.lastReg);
+    }
+    if (n.loop) mix(n.loop->header->id + 1);
+    if (const LoopInfo* varies = n.loop ? n.loop : defLoop) n.loopDepth = static_cast<uint32_t>(varies->depth());
+    for (const Scev* o : n.operands) take(o);
+    if (n.step) take(n.step);
+    n.shape = h;
+}
+
 const Scev* ScalarEvolution::intern(Scev&& n) {
     std::string k = key(n);
     auto it = interned_.find(k);
@@ -175,13 +212,12 @@ const Scev* ScalarEvolution::intern(Scev&& n) {
         if (n.step) sz += n.step->size;
         n.size = (sz > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(sz);
     }
+    CFGBlock* defBlock = nullptr;
+    int defIdx = -1;
+    if (n.kind == ScevKind::Unknown) defOf(n.unknownReg, defBlock, defIdx);
+    stampOrder(n, defBlock ? defBlock->loop : nullptr);
+    n.id = nextScevId_++;
     pool_.push_back(std::move(n));
-    // Stamp the stable ordering id. Assigned in INTERNING order, which the
-    // deterministic IR walk drives -- unlike the node's address, which the
-    // allocator does. Must be set here, not in key(): the id names the node,
-    // it does not describe the value, so two runs interning the same values in
-    // the same order agree on ids even when the addresses differ.
-    pool_.back().id = nextScevId_++;
     const Scev* p = &pool_.back();
     interned_[std::move(k)] = p;
     return p;
@@ -197,17 +233,6 @@ const Scev* ScalarEvolution::getUnknown(VReg v) {
     return intern(std::move(n));
 }
 
-// Order operands deterministically: non-constants first, the lone constant term
-// last — so a sum reads `(v3 + 3)`, not `(3 + v3)` — and ties broken by the
-// node's interning id.
-//
-// Not the node's ADDRESS, which is NOT deterministic: `pool_` is a deque whose
-// chunks are separately heap-allocated, so the relative order of two nodes in
-// different chunks is whatever the allocator returned that run. Sorting on it
-// would reorder the operands of commutative Add/Mul, and ScevExpander emits its
-// add/imul chain in operand order, so the same compile would produce different
-// instruction sequences. The intern KEY is no use as a tiebreak either: it
-// embeds addresses (ptrKey).
 // An address computation `lea rd, [base + index*scale + disp]` over registers. Not the slot
 // form, whose displacement is a packed frame-slot ID rather than a number (see getSCEV).
 static bool isRegLea(const Instruction& in) {
@@ -216,10 +241,19 @@ static bool isRegLea(const Instruction& in) {
     return std::get_if<RegAddr>(&addr) != nullptr;
 }
 
+bool scevBefore(const Scev* a, const Scev* b) {
+    if (a->loopDepth != b->loopDepth) return a->loopDepth < b->loopDepth;
+    if (a->lastReg != b->lastReg) return a->lastReg < b->lastReg;
+    if (a->shape != b->shape) return a->shape < b->shape;
+    return a->id < b->id;
+}
+
+// The operand order of a sum or product: non-constants first, the lone constant term last,
+// so a sum reads `(v3 + 3)`, not `(3 + v3)`. ScevExpander emits its add/imul chain in it.
 static bool constLast(const Scev* a, const Scev* b) {
     bool ac = a->kind == ScevKind::Constant, bc = b->kind == ScevKind::Constant;
     if (ac != bc) return !ac;
-    return a->id < b->id;
+    return scevBefore(a, b);
 }
 
 // The value a typed (1-4 byte) node folds to when every operand is a constant: the

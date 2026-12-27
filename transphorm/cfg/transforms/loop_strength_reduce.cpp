@@ -198,13 +198,12 @@ void LsrFormula::canonicalize() {
         keep.push_back(r);
     }
     // Deterministic order + dedup: two formulae over the same terms must be
-    // equal regardless of the order the decomposition produced them in. By the
-    // node's interned ID, as getAdd orders an Add's operands -- NOT by pointer:
+    // equal regardless of the order the decomposition produced them in. In
+    // getAdd's operand order -- NOT by pointer:
     // pointer order follows the heap, which differs between runs, so the expander
     // would sum the base terms -- and the emitted `lea` order its registers --
     // differently from run to run.
-    std::sort(keep.begin(), keep.end(),
-              [](const Scev* a, const Scev* b) { return a->id < b->id; });
+    std::sort(keep.begin(), keep.end(), scevBefore);
     keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
     baseRegs.swap(keep);
     if (!scaledReg) scale = 1;
@@ -1026,9 +1025,10 @@ static bool definedBefore(const ScevExpander& exp, VReg v, const Instruction* op
 struct MaterializedRec { const Scev* rec; VReg phi; };
 
 // The same address: what a rewrite onto the formula the access already uses leaves
-// behind. A scale of 0 beside an index reads as 1, as collectLsrUses takes it.
+// behind. A scale of 0 beside an index reads as 1, as collectLsrUses takes it, and
+// without an index any scale is no scale.
 static bool sameRegAddr(const RegAddr& a, const RegAddr& b) {
-    auto scaleOf = [](const RegAddr& r) { return r.index != NO_REG && r.scale == 0 ? int8_t(1) : r.scale; };
+    auto scaleOf = [](const RegAddr& r) { return r.index == NO_REG || r.scale == 0 ? int8_t(1) : r.scale; };
     return a.base == b.base && a.index == b.index && scaleOf(a) == scaleOf(b) &&
            a.disp == b.disp && a.seg == b.seg;
 }
@@ -2108,7 +2108,7 @@ void osrExpandCands(ScevExpander& exp, LoopInfo* L, Function* fn,
         // Self-map: the expander already has a canonical IV for this recurrence and
         // it IS the candidate (c.v is the loop's own address/counter IV that a prior
         // pass materialized). Reducing v to itself strength-reduces nothing; recording
-        // it would still flip didOSR and rewrite in place, corrupting the loop.
+        // it would still count as reduced and rewrite in place, corrupting the loop.
         if (iv == c.v) continue;
         // ScevExpander builds GPR arithmetic, and `iv` may be a register already in use, so
         // an XMM or mask candidate has no IV here: a register's file is fixed at its mint.
@@ -3698,8 +3698,7 @@ bool LsrRun::hoistBase(LoopInfo* L, LsrUse* u, const Scev* inv, Instruction* uOp
     return true;
 }
 
-size_t runLoopStrengthReduce(CFG& cfg, AnalysisManager& am, bool& didOSR, LoopScope scope) {
-    didOSR = false;
+size_t runLoopStrengthReduce(CFG& cfg, AnalysisManager& am, LoopScope scope) {
     static const bool scevOn = kScev.asBool();
     if (!scevOn) return 0;
     Function* fn = cfg.function;
@@ -3752,8 +3751,7 @@ size_t runLoopStrengthReduce(CFG& cfg, AnalysisManager& am, bool& didOSR, LoopSc
             osrReduced += osrReduceLoop(cfg, *sev, exp, Lp.get(), osrMaps);
         }
         if (osrReduced) {
-            didOSR = true;             // caller fires DCE to clear the dead mul/shl chains
-            changed += osrReduced;
+            changed += osrReduced;     // the caller's DCE clears the dead mul/shl chains
             // No high-water republish. EVERY name osrReduceLoop introduces comes out
             // of `exp` (`expandRecurrenceFresh` / `exp.mint`), and the expander's
             // VRegMinter publishes on each mint -- so a `computeMaxVReg(cfg) + 1`

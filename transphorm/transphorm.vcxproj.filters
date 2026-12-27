@@ -85,6 +85,9 @@
     <ClCompile Include="lexer.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="stmt_exit.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="callable_registry.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -260,6 +263,15 @@
       <Filter>cfg</Filter>
     </ClCompile>
     <ClCompile Include="cfg\pass_registry.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\bit_matrix.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\bitvector.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\block_queue.cpp">
       <Filter>cfg</Filter>
     </ClCompile>
     <ClCompile Include="cfg\cfg.cpp">
@@ -762,6 +774,9 @@
     <ClInclude Include="lexer_simd.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="stmt_exit.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="callable_registry.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -958,6 +973,12 @@
       <Filter>cfg</Filter>
     </ClInclude>
     <ClInclude Include="cfg\loop_shape.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\bit_matrix.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\block_queue.h">
       <Filter>cfg</Filter>
     </ClInclude>
     <ClInclude Include="cfg\compact_vreg_set.h">

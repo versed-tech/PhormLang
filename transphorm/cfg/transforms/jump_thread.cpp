@@ -503,10 +503,13 @@ struct Known {
 };
 
 // A value along a threaded path: `sub` is the SSA value standing for it on the
-// path's entry edge (NO_REG when none does), `fact` what is known of it.
+// path's entry edge (NO_REG when none does), `fact` what is known of it. A value from
+// outside the path has `ask` set instead: its fact is looked up when something compares it
+// (KnownPathEdge::factOf), since most of the values a path carries are never compared.
 struct PathVal {
     VReg sub = NO_REG;
     Known fact;
+    VReg ask = NO_REG;
 };
 
 // Does a `size`-byte compare read `v` unchanged? Only then may a 64-bit constant
@@ -543,8 +546,15 @@ bool isSetccOp(Op op) {
 struct ScanStats {
     size_t scans = 0;
     size_t sweeps = 0;
+    size_t walks = 0;
+    size_t outsideVals = 0;    // values from outside the path that a walk met
+    size_t factLookups = 0;    // the ones whose fact had to be worked out
+    size_t guardSteps = 0;     // dominators visited by walkFact
+    size_t compareAsks = 0;    // sameCompareFact's questions, and the dominators they visited
+    size_t compareSteps = 0;
     size_t bypassCalls = 0;
     size_t dfsVisits = 0;
+    uint64_t factNs = 0;
     uint64_t bypassNs = 0;
 };
 thread_local ScanStats g_scanStats;
@@ -957,6 +967,7 @@ bool KnownPathScan::factFrom(const GuardShape& g, CFGBlock* P, CFGBlock* B, Know
 bool KnownPathScan::walkFact(VReg root, CFGBlock* P, CFGBlock* B, Known& out) {
     for (CFGBlock* G = P; G; G = G->idom) {
         ++walkSteps;
+        ++g_scanStats.guardSteps;
         const GuardShape g = shapeOf(G);
         if (g.root == root && g.root != NO_REG && factFrom(g, P, B, out)) return true;
     }
@@ -1004,8 +1015,10 @@ bool KnownPathScan::guardFactAt(VReg v, CFGBlock* P, CFGBlock* B, Known& out) {
 bool KnownPathScan::sameCompareFact(const Instruction& cmp, CFGBlock* P, CFGBlock* B, Op& jcc, bool& taken) {
     static const bool on = kJumpThreadSameCompare.asBool();
     if (!on || accessesMemory(cmp.op)) return false;
+    ++g_scanStats.compareAsks;
     for (CFGBlock* G = P; G; G = G->idom) {
         ++walkSteps;
+        ++g_scanStats.compareSteps;
         if (!G->irBlock) continue;
         const auto& gins = G->irBlock->instructions;
         if (gins.size() < 3) continue;
@@ -1155,9 +1168,11 @@ struct KnownPathEdge {
     int decided{};
     bool stalledAtB{};                         // B's own branch was undecided
     CFGBlock* forced{};
+    VRegMap<Known> edgeFacts{};                // facts of outside values on P->B, for every walk of the edge
 
     PathVal valOf(VReg v);
-    void ended(const std::string& why);
+    Known factOf(const PathVal& pv);
+    void ended(const char* why, const Instruction* at);
     void walk(CFGBlock* arm);
     bool tryThread(size_t n, CFGBlock* tgt, EdgeThread& out);
     bool decide(EdgeThread& out, BlockEdit& edit);
@@ -1179,41 +1194,58 @@ bool KnownPathEdge::everyPredDecides() {
 PathVal KnownPathEdge::valOf(VReg v) {
     auto it = env.find(v);
     if (it != env.end()) return it->second;
+    ++g_scanStats.outsideVals;
     PathVal pv;
     pv.sub = v;
-    int64_t k = 0;
-    if (s.constOf(v, k)) { pv.fact.kind = Known::Const; pv.fact.k = k; }
-    else if (!s.guardFactAt(v, P, B, pv.fact) && s.nonZeroAt(v, P)) pv.fact.kind = Known::NonZero;
+    pv.ask = v;
     return pv;
 }
 
+// What is known of `pv`: for a value from outside the path, on the edge P->B.
+Known KnownPathEdge::factOf(const PathVal& pv) {
+    if (pv.ask == NO_REG) return pv.fact;
+    auto memo = edgeFacts.find(pv.ask);
+    if (memo != edgeFacts.end()) return memo->second;
+    ++g_scanStats.factLookups;
+    const uint64_t t0 = cfg_pass_timer::now_ns();
+    Known fact;
+    int64_t k = 0;
+    if (s.constOf(pv.ask, k)) { fact.kind = Known::Const; fact.k = k; }
+    else if (!s.guardFactAt(pv.ask, P, B, fact) && s.nonZeroAt(pv.ask, P)) fact.kind = Known::NonZero;
+    g_scanStats.factNs += cfg_pass_timer::now_ns() - t0;
+    edgeFacts.emplace(pv.ask, fact);
+    return fact;
+}
+
 // Every way the walk ends is traced, so an edge that yields nothing
-// says why instead of looking like one the pass never saw.
-void KnownPathEdge::ended(const std::string& why) {
-    if (s.dbg) CFG_DEBUG_PRINT("JumpThread", "  paths: %s -> %s%s%s: walk ends at %s after %zu block(s), %d decided: %s\n",
+// says why instead of looking like one the pass never saw. `at`: the instruction it
+// ended on, or nullptr.
+void KnownPathEdge::ended(const char* why, const Instruction* at) {
+    if (s.dbg) CFG_DEBUG_PRINT("JumpThread", "  paths: %s -> %s%s%s: walk ends at %s after %zu block(s), %d decided: %s%s\n",
                                blockId(P).c_str(), blockId(B).c_str(),
                                forced ? " forced to " : "", forced ? blockId(forced).c_str() : "",
-                               blockId(cur).c_str(), path.size(), decided, why.c_str());
+                               blockId(cur).c_str(), path.size(), decided, why, at ? renderInstr(*at).c_str() : "");
 }
 
 // `forced`, when set, is the arm of B to follow past B's undecided branch:
 // the walk a copy of B made for P alone would take.
 void KnownPathEdge::walk(CFGBlock* arm) {
+    ++g_scanStats.walks;
     env.clear(); path.clear(); decidedIn.clear(); onPath.clear();
     from = P; cur = B; T = nullptr; decided = 0; stalledAtB = false; forced = arm;
     while (true) {
-        if (onPath.count(cur)) { ended("cycle back onto the path"); break; }
-        if (path.size() >= kMaxPathBlocks) { ended("path length limit"); T = cur; break; }
+        if (onPath.count(cur)) { ended("cycle back onto the path", nullptr); break; }
+        if (path.size() >= kMaxPathBlocks) { ended("path length limit", nullptr); T = cur; break; }
         const auto& ins = cur->irBlock->instructions;
-        if (cur->loop && cur->loop->header == cur) { ended("loop header"); T = cur; break; }
+        if (cur->loop && cur->loop->header == cur) { ended("loop header", nullptr); T = cur; break; }
         const Instruction* blocker = nullptr;
         for (const Instruction& in : ins)
             if (!bypassable(in)) { blocker = &in; break; }
-        if (blocker) { ended("not bypassable: " + renderInstr(*blocker)); T = cur; break; }
+        if (blocker) { ended("not bypassable: ", blocker); T = cur; break; }
         size_t fromIdx = cur->predecessors.size();
         for (size_t i = 0; i < cur->predecessors.size(); ++i)
             if (cur->predecessors[i] == from) { fromIdx = i; break; }
-        if (fromIdx == cur->predecessors.size()) { ended("entry edge missing from preds"); break; }
+        if (fromIdx == cur->predecessors.size()) { ended("entry edge missing from preds", nullptr); break; }
 
         // Evaluate into `local` and commit only if the block is crossed, so a
         // block that becomes T leaves no trace in `env`.
@@ -1223,7 +1255,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
             const VReg inc = (fromIdx < in.callArgs.size()) ? in.callArgs[fromIdx] : NO_REG;
             local[in.rd] = (inc != NO_REG) ? valOf(inc) : PathVal{};
             if (s.dbg) {
-                const PathVal& pv = local[in.rd];
+                const Known fact = factOf(local[in.rd]);
                 const VReg root = (inc != NO_REG) ? s.copyRoot(inc) : NO_REG;
                 std::string ds;
                 for (CFGBlock* D : s.facts.derefBlocks(root)) { ds += blockId(D); ds += " "; }
@@ -1231,8 +1263,8 @@ void KnownPathEdge::walk(CFGBlock* arm) {
                     "  paths: %s -> %s: at %s phi v%d <- v%d (%s, root v%d, derefs [ %s], %s)\n",
                     blockId(P).c_str(), blockId(B).c_str(), blockId(cur).c_str(),
                     static_cast<int>(in.rd.num()), static_cast<int>(inc.num()),
-                    pv.fact.kind == Known::Const ? "const"
-                        : pv.fact.kind == Known::NonZero ? "nonzero" : "unknown",
+                    fact.kind == Known::Const ? "const"
+                        : fact.kind == Known::NonZero ? "nonzero" : "unknown",
                     static_cast<int>(root.num()), ds.c_str(), env.count(inc) ? "path value" : "outside value");
             }
         }
@@ -1298,27 +1330,27 @@ void KnownPathEdge::walk(CFGBlock* arm) {
             if (isRegToRegMove(in.op)) {
                 PathVal pv = get(in.rs1);
                 if (in.size != 0 && in.size != 8) {    // a narrowing copy
-                    pv.sub = NO_REG;
-                    if (pv.fact.kind != Known::Const || !fitsCompareWidth(pv.fact.k, in.size))
-                        pv.fact = Known{};
+                    const Known wide = factOf(pv);
+                    pv = PathVal{};
+                    if (wide.kind == Known::Const && fitsCompareWidth(wide.k, in.size)) pv.fact = wide;
                 }
                 local[in.rd] = pv;
                 continue;
             }
             if (in.op == Op::CMP_RR) {
-                fa = get(in.rs1).fact; fb = get(in.rs2).fact;
+                fa = factOf(get(in.rs1)); fb = factOf(get(in.rs2));
                 fsize = in.size; flags = true;
                 continue;
             }
             if (in.op == Op::CMP_RI) {
-                fa = get(in.rs1).fact;
+                fa = factOf(get(in.rs1));
                 fb = Known{};
                 fb.kind = Known::Const; fb.k = in.imm;
                 fsize = in.size; flags = true;
                 continue;
             }
             if (in.op == Op::TEST_RR && in.rs1 == in.rs2) {
-                fa = get(in.rs1).fact;
+                fa = factOf(get(in.rs1));
                 fb = Known{};
                 fb.kind = Known::Const; fb.k = 0;
                 fsize = in.size; flags = true;
@@ -1341,7 +1373,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
         }
         if (stop || !next) {
             stalledAtB = stop && path.empty();
-            ended(stop ? "undecided branch" : "no successor");
+            ended(stop ? "undecided branch" : "no successor", nullptr);
             T = cur;
             break;
         }
@@ -1650,7 +1682,17 @@ size_t threadKnownPaths(CFG& cfg, AnalysisManager& am, bool splitMerges) {
         checkMentions();
         ++total;
     }
-    if (cfg_pass_timer::g_accum) (*cfg_pass_timer::g_accum)["JT::Scan.Bypass"] += g_scanStats.bypassNs;
+    if (cfg_pass_timer::g_accum) {
+        (*cfg_pass_timer::g_accum)["JT::Scan.Bypass"] += g_scanStats.bypassNs;
+        (*cfg_pass_timer::g_accum)["JT::Scan.Facts"] += g_scanStats.factNs;
+    }
+    // Not in the trace below: tracing a walk looks up the fact of every value it meets.
+    CFG_PASS_COUNT("JT::Scan.Walks(1ms=1)", g_scanStats.walks);
+    CFG_PASS_COUNT("JT::Scan.OutsideVals(1ms=1)", g_scanStats.outsideVals);
+    CFG_PASS_COUNT("JT::Scan.FactLookups(1ms=1)", g_scanStats.factLookups);
+    CFG_PASS_COUNT("JT::Scan.GuardSteps(1ms=1)", g_scanStats.guardSteps);
+    CFG_PASS_COUNT("JT::Scan.CompareAsks(1ms=1)", g_scanStats.compareAsks);
+    CFG_PASS_COUNT("JT::Scan.CompareSteps(1ms=1)", g_scanStats.compareSteps);
     if (dbg)
         CFG_DEBUG_PRINT("JumpThread", "%s: %zu block copies, %zu folds, %zu threads, %zu blocks%s; "
                         "%zu scans, %zu re-sweeps, %zu bypass checks, %zu DFS visits, bypass %.2f ms\n",

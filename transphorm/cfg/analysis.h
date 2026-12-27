@@ -19,6 +19,8 @@
 #include <any>
 #include <cstdint>
 #include <type_traits>
+#include <typeindex>
+#include <typeinfo>
 
 // Forward declarations
 class TypeRegistry;
@@ -158,9 +160,14 @@ public:
     // field-backed re-warm and any AnalysisId-driven consumer use this.
     void ensure(AnalysisId id, CFG& cfg) { ensureCached(id, cfg); }
 
-    // Run a transform
+    // Run a transform. A transform is made fresh here and sees only the function, so one that
+    // changed nothing has nothing to do until something else changes the IR: the call is then
+    // skipped, whichever slot of the pipeline asks. Under PHORM_VERIFY it runs all the same,
+    // and must change nothing.
     template<typename TransformT>
     bool runTransform(CFG& cfg) {
+        const bool settled = isSettled(typeid(TransformT));
+        if (settled && !verifiesSettled()) return false;
         // Run dependencies first
         for (auto depFactory : TransformT::dependencies()) {
             depFactory(*this, cfg);
@@ -169,7 +176,10 @@ public:
         TransformT transform;
         bool modified = transform.run(cfg, *this);
         if (modified) {
+            if (settled) throwUnsettled(transform.name(), cfg);
             invalidate(transform.changeKind());
+        } else {
+            settledAt_[typeid(TransformT)] = irVersion_;
         }
         return modified;
     }
@@ -191,14 +201,20 @@ private:
     // Drop every cached result `changed` affects, except `keep`'s. Defined in analysis.cpp.
     void invalidateKeeping(uint32_t changed, const AnalysisId* keep);
 
+    // Whether `transform` last ran on the IR as it is now, and changed nothing.
+    bool isSettled(const std::type_info& transform) const;
+    static bool verifiesSettled();
+    [[noreturn]] static void throwUnsettled(const char* transform, const CFG& cfg);
+
 public:
     // Invalidate all cached results (full clear). Call sites that haven't been
     // refined to a specific ChangeKind use this and stay conservatively correct.
-    void invalidate() { cache_.clear(); }
+    void invalidate();
 
     // Invalidate a specific analysis
     template<typename AnalysisT>
     void invalidate() {
+        ++irVersion_;
         cache_.erase(AnalysisIdOf<AnalysisT>::value);
     }
 
@@ -222,6 +238,10 @@ private:
     std::any& ensureCached(AnalysisId id, CFG& cfg);
 
     std::unordered_map<AnalysisId, CacheEntry> cache_;
+    // Counts invalidations. Whoever edits the IR invalidates, so an unmoved count is unchanged IR.
+    uint64_t irVersion_ = 0;
+    // Per transform, the version it last ran on and left alone.
+    std::unordered_map<std::type_index, uint64_t> settledAt_;
     CallableRegistry& callables_;
     TypeRegistry& types_;
     // Per-function regalloc scratch. Right-sized initial slab (16 KB, not

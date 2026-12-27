@@ -114,6 +114,11 @@ struct PressurePolicy {
     // Stop the walk the instant either class exceeds budget (belady's provably-no-
     // spill fast path). false = walk fully and report the true peak.
     bool earlyExitOverBudget = false;
+    // Stop the walk once EVERY class's peak has reached its number here, for a gate that asks
+    // only whether each peak is below it (0 = a class the gate does not ask about). A peak
+    // returned at or above its number is then a lower bound, one below it exact. null = the
+    // whole region.
+    const PressureBudget* enough = nullptr;
     // Optional per-point observer, called after counting each point. The live lists
     // are collected ONLY when this is set. Lets belady keep its exact pressure dump
     // (PHORM_PRESSURE_TRACE) and LoadCSE price a range extension in the value's own

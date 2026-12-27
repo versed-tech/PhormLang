@@ -315,6 +315,7 @@
     <ClCompile Include="interpreter_runtime.cpp" />
     <ClCompile Include="keyword_registry.cpp" />
     <ClCompile Include="lexer.cpp" />
+    <ClCompile Include="stmt_exit.cpp" />
     <ClCompile Include="callable_registry.cpp" />
     <ClCompile Include="comptime_cond.cpp" />
     <ClCompile Include="const_fold.cpp" />
@@ -367,6 +368,9 @@
     <ClCompile Include="cfg\cfg_access.cpp" />
     <ClCompile Include="cfg\vreg_minter.cpp" />
     <ClCompile Include="cfg\frame_layout.cpp" />
+    <ClCompile Include="cfg\bit_matrix.cpp" />
+    <ClCompile Include="cfg\bitvector.cpp" />
+    <ClCompile Include="cfg\block_queue.cpp" />
     <ClCompile Include="cfg\cfg.cpp" />
     <ClCompile Include="cfg\transforms\cc_lowering.cpp" />
     <ClCompile Include="cfg\transforms\drop_elaboration.cpp" />
@@ -538,6 +542,8 @@
     <ClInclude Include="cfg\bitvector.h" />
     <ClInclude Include="cfg\cfg.h" />
     <ClInclude Include="cfg\loop_shape.h" />
+    <ClInclude Include="cfg\bit_matrix.h" />
+    <ClInclude Include="cfg\block_queue.h" />
     <ClInclude Include="cfg\compact_vreg_set.h" />
     <ClInclude Include="cfg\cfg_debug.h" />
     <ClInclude Include="cfg\frame_layout.h" />
@@ -686,6 +692,7 @@
     <ClInclude Include="keyword_registry.h" />
     <ClInclude Include="lexer.h" />
     <ClInclude Include="lexer_simd.h" />
+    <ClInclude Include="stmt_exit.h" />
     <ClInclude Include="callable_registry.h" />
     <ClInclude Include="operator_fixity.h" />
     <ClInclude Include="parser.h" />

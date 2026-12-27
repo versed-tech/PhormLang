@@ -476,6 +476,7 @@ static std::atomic<uint64_t> g_loadAllocBytes[static_cast<size_t>(LoadPhase::Cou
 // operator new/delete (phorm/main.cpp), the same one `--flag alloc-sites` rides on.
 static thread_local HeapCounters t_heap = {0, 0, 0, 0};
 HeapCounters threadHeapCounters() { return t_heap; }
+void restoreThreadHeapCounters(const HeapCounters& c) { t_heap = c; }
 bool heapStatsOn() { return g_enabled; }
 void noteHeapOp(bool isAlloc, uint64_t cycles, uint64_t bytes) {
     if (isAlloc) { t_heap.allocs += 1; t_heap.allocBytes += bytes; } else { t_heap.frees += 1; }

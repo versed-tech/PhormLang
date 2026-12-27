@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 Flag kSelectSetcc{"select-setcc", FlagTier::Internal, CacheImpact::ModuleOutput, true,
@@ -54,6 +55,16 @@ static int stepFrom(const SsaDefUse& du, VReg stepped, VReg base, const Instruct
     if (narrowest < in.operandBytes()) return 0;
     by = &in;
     return (in.op == Op::ADD_RI) == (in.imm == 1) ? 1 : -1;
+}
+
+// Is the select holding `stepped` the one reader of `by`'s result, through the copies between
+// them? Otherwise the step stays in its register whatever becomes of the select.
+static bool onlyTheSelectReads(const SsaDefUse& du, VReg stepped, const Instruction& by) {
+    while (stepped != by.rd) {
+        if (du.uses(stepped) != 1) return false;
+        stepped = du.defOf.find(stepped)->second->rs1;
+    }
+    return du.uses(stepped) == 1;
 }
 
 static Instruction setccInto(Op op, VReg rd) {
@@ -110,15 +121,24 @@ size_t foldSelectsToSetcc(CFG& cfg, bool countsOnly) {
 
             // One arm is the other plus or minus one: the other, plus or minus the bit.
             const Instruction* by = nullptr;
-            VReg base = sel.rs1;
+            VReg base = sel.rs1, stepped = sel.rs2;
             Op bit = setTaken;
-            int step = stepFrom(du, sel.rs2, sel.rs1, by);
+            int step = stepFrom(du, stepped, base, by);
             if (step == 0) {
-                base = sel.rs2;
+                std::swap(base, stepped);
                 bit = setNot;
-                step = stepFrom(du, sel.rs1, sel.rs2, by);
+                step = stepFrom(du, stepped, base, by);
             }
-            if (step == 0 || (countsOnly && !carriesCount(du, sel.rd, base))) continue;
+            if (step == 0) continue;
+            if (!carriesCount(du, sel.rd, base)) {
+                if (countsOnly) continue;
+                if (!onlyTheSelectReads(du, stepped, *by)) {
+                    CFG_DEBUG_PRINT("SelectSetcc", "  %s %s:%zu %s stays: v%d is read elsewhere too\n",
+                                    fn.name.c_str(), blockId(blk.get()).c_str(), i, renderInstr(sel).c_str(),
+                                    static_cast<int>(by->rd.num()));
+                    continue;
+                }
+            }
             const uint8_t width = by->operandBytes();
             const Function::VRegType type = fn.typeOf(sel.rd);
             if (width != 8 && !(type.known && type.bytes == width)) continue;

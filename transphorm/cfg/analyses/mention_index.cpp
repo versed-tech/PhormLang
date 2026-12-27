@@ -16,8 +16,8 @@ MentionIndex::MentionIndex(CFG& cfg) {
 
 void MentionIndex::add(CFGBlock* b, VReg v) {
     if (v == NO_REG) return;
-    auto& list = blocks[v];
-    if (list.empty() || list.back() != b) list.push_back(b);
+    CFGBlock* const* last = blocks.last(v);
+    if (!last || *last != b) blocks.push(v, b);
 }
 
 void MentionIndex::note(CFGBlock* b, const Instruction& in) {
@@ -33,18 +33,12 @@ void MentionIndex::noteBlock(CFGBlock* b) {
 
 void MentionIndex::alias(VReg fresh, VReg orig) {
     if (fresh == NO_REG || orig == NO_REG || fresh == orig) return;
-    auto it = blocks.find(orig);
-    if (it == blocks.end()) return;
-    const std::vector<CFGBlock*> from = it->second;   // `blocks[fresh]` may rehash
-    auto& to = blocks[fresh];
-    to.insert(to.end(), from.begin(), from.end());
+    for (CFGBlock* b : blocks.of(orig)) blocks.push(fresh, b);
 }
 
-std::vector<CFGBlock*> MentionIndex::blocksOf(VReg v) const {
-    std::vector<CFGBlock*> out;
-    auto it = blocks.find(v);
-    if (it == blocks.end()) return out;
-    out = it->second;
+MentionIndex::BlockList MentionIndex::blocksOf(VReg v) const {
+    BlockList out;
+    for (CFGBlock* b : blocks.of(v)) out.push_back(b);
     std::sort(out.begin(), out.end(), [](const CFGBlock* a, const CFGBlock* b) { return a->id < b->id; });
     out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
@@ -53,29 +47,33 @@ std::vector<CFGBlock*> MentionIndex::blocksOf(VReg v) const {
 std::vector<CFGBlock*> MentionIndex::blocksNaming(std::span<const VReg> vregs) const {
     std::vector<CFGBlock*> out;
     FlatSet<CFGBlock*> seen;
-    for (VReg v : vregs) {
-        auto it = blocks.find(v);
-        if (it == blocks.end()) continue;
-        for (CFGBlock* b : it->second)
+    for (VReg v : vregs)
+        for (CFGBlock* b : blocks.of(v))
             if (seen.insert(b).second) out.push_back(b);
-    }
     return out;
+}
+
+// f(def) for each of v's definitions, in the order `defs` promises.
+template <typename F>
+static void forEachDef(const MentionIndex& mentions, VReg v, F&& f) {
+    if (v == NO_REG) return;
+    for (CFGBlock* b : mentions.blocksOf(v)) {
+        if (!b->reachable || !b->irBlock) continue;
+        for (const Instruction& in : b->irBlock->instructions)
+            if (InstrAccess::getDef(in) == v) f(MentionIndex::Def{&in, b});
+    }
 }
 
 std::vector<MentionIndex::Def> MentionIndex::defs(VReg v) const {
     std::vector<Def> found;
-    if (v == NO_REG) return found;
-    for (CFGBlock* b : blocksOf(v)) {
-        if (!b->reachable || !b->irBlock) continue;
-        for (const Instruction& in : b->irBlock->instructions)
-            if (InstrAccess::getDef(in) == v) found.push_back({&in, b});
-    }
+    forEachDef(*this, v, [&](const Def& d) { found.push_back(d); });
     return found;
 }
 
 MentionIndex::Def MentionIndex::lastDef(VReg v) const {
-    const std::vector<Def> all = defs(v);
-    return all.empty() ? Def{} : all.back();
+    Def last;
+    forEachDef(*this, v, [&](const Def& d) { last = d; });
+    return last;
 }
 
 void MentionIndex::checkCovers(CFG& cfg, const char* who) const {
@@ -91,9 +89,9 @@ void MentionIndex::checkCovers(CFG& cfg, const char* who) const {
             if (in.op == OpRegistry::PHI) names.insert(names.end(), in.callArgs.begin(), in.callArgs.end());
             for (VReg v : names) {
                 if (v == NO_REG) continue;
-                auto it = blocks.find(v);
-                if (it == blocks.end() ||
-                    std::find(it->second.begin(), it->second.end(), b) == it->second.end())
+                bool indexed = false;
+                for (const CFGBlock* m : blocks.of(v)) indexed = indexed || m == b;
+                if (!indexed)
                     throw std::logic_error(std::string(who) + ": MentionIndex misses v" +
                                            std::to_string(v.num()) + " in " + blockId(b) + " (" +
                                            renderInstr(in) + ")");

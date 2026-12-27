@@ -20,7 +20,6 @@
 #include <transphorm/basic_block.h>
 #include <transphorm/Strng.h>          // findBlock's label
 
-#include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/compact_vreg_set.h>
 
@@ -214,10 +213,6 @@ struct CFGBlock {
     // Liveness (set by LivenessAnalysis)
     CompactVRegSet liveIn;
     CompactVRegSet liveOut;
-
-    // Available Expressions (set by AvailableExprsAnalysis)
-    BitVector availIn;
-    BitVector availOut;
 
     // Loop (set by LoopAnalysis)
     bool isLoopHeader = false;

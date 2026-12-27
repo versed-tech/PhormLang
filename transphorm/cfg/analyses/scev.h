@@ -132,16 +132,20 @@ struct Scev {
     LoopInfo* loop = nullptr;           // AddRec
     const Scev* step = nullptr;         // AddRec step (start is operands[0])
     std::vector<const Scev*> operands;  // Add/Mul operands; AddRec:[start]; ext:[op]
-    // Monotonic interning sequence number, stamped by ScalarEvolution::intern.
-    // This is the only STABLE total order over nodes, and it is what the
-    // canonical Add/Mul operand sort tiebreaks on. It exists because neither
-    // obvious candidate is stable across runs: a node's ADDRESS is not (pool_
-    // is a deque, whose chunks are separately heap-allocated, so cross-chunk
-    // address order is whatever the allocator hands back), and the intern KEY
-    // embeds addresses itself (see ptrKey). Sorting on the address would make
-    // canonical operand order -- and so the emitted instruction order -- differ
-    // between runs of the SAME compile. NOT part of the intern key: it
-    // identifies a node, it does not describe the value.
+    // The canonical operand order (scevBefore), stamped by ScalarEvolution::intern from the
+    // expression ALONE: the depth of the innermost loop it varies in, the highest register it
+    // reads, then a hash of its structure. Outer loops first, as LLVM's expander adds them, so
+    // that a sum's invariant terms are added together, ahead of the loop. The
+    // emitted instruction order follows it, so it can be neither the node's ADDRESS nor the
+    // intern KEY, which embeds addresses (see ptrKey): both differ between runs of the same
+    // compile. Nor can it be the order nodes were interned in, which is the order of the
+    // first questions: a pass that asked one less would then change the code of every pass
+    // after it.
+    uint32_t loopDepth = 0;
+    uint32_t lastReg = 0;
+    uint64_t shape = 0;
+    // Monotonic interning sequence number: what parts two nodes whose `shape` collides. NOT
+    // part of the intern key: it identifies a node, it does not describe the value.
     uint32_t id = 0;
     // Node count of this expression INCLUDING every operand, recursively --
     // LLVM's `SCEV::ExpressionSize`, kept here for the reason its comment gives:
@@ -162,6 +166,10 @@ struct Scev {
     // structurally equal nodes already agree on it.
     uint32_t size = 1;
 };
+
+// The canonical order of two non-constant terms: a strict order that depends on what they
+// are, never on when they were first asked for.
+bool scevBefore(const Scev* a, const Scev* b);
 
 // Does any node of `root` satisfy `pred`? Each node visited ONCE (LLVM's SCEVTraversal +
 // SCEVExprContains): an expression is a DAG that shares subexpressions -- `(x << 5) - x`

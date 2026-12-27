@@ -20,6 +20,7 @@
 #include <transphorm/cfg/analyses/regional_liveness.h>   // RegionalLivenessResult
 #include <transphorm/cfg/analyses/register_pressure.h>   // computePressure (M9 shared model)
 #include <transphorm/cfg/analyses/ssa_liveness.h>        // SsaLivenessAnalysis, regionalIfEnabled
+#include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/reg_budget.h>                    // allocatableGprCount -- the allocator's k
@@ -299,11 +300,10 @@ struct CseRun {
     // "could the expression have been killed between the def and here", and it is
     // asked below as a forward dataflow rather than approximated.
     const size_t numExprs = aea.expressions().size();
-    std::vector<BitVector> blockKill = std::vector<BitVector>(cfg.numBlocks(), BitVector(numExprs));
-    // Every expression some block kills (the OR of blockKill): one no block kills is stale
+    // Every expression some block kills (the OR of killedInBlock): one no block kills is stale
     // nowhere but where its def block kills it after the def, so it needs no walk (staleAt).
     BitVector killedAnywhere = BitVector(numExprs);
-    // The recorded def's POSITION, not just its block. `blockKill` is the
+    // The recorded def's POSITION, not just its block. `killedInBlock` is the
     // classic TRANSP ("an operand is modified somewhere in this block"), and
     // seeding the walk below from it asks the wrong question about the def's own
     // block: a kill that sits BEFORE the def cannot make the def stale. gcse.cc
@@ -334,9 +334,7 @@ struct CseRun {
     void indexDefs() {
         for (auto& blk : cfg.blocks) {
             if (!blk->reachable) continue;
-            BitVector gen(numExprs);
-            aea.computeGenKill(*blk, gen, blockKill[blk->id], numExprs);
-            killedAnywhere |= blockKill[blk->id];
+            killedAnywhere |= aea.killedInBlock(blk.get());
             int idx = 0;
             for (const Instruction& in : blk->irBlock->instructions) {
                 if (isCallOp(in.op)) lastCallInBlock[blk->id] = idx;
@@ -501,7 +499,7 @@ struct CseRun {
         // old block-granularity answer, which is the conservative one.
         const char defOut = (defAt >= 0)
             ? (killedAfter(defBlk, defAt, exprId) ? 1 : 0)
-            : (blockKill[defBlk->id].test(exprId) ? 1 : 0);
+            : (aea.killedInBlock(defBlk).test(exprId) ? 1 : 0);
         for (CFGBlock* s : defBlk->successors) visit(s, defOut);
         while (!work.empty()) {
             CFGBlock* b = work.back();
@@ -521,7 +519,7 @@ struct CseRun {
             // 17.7% for a reuse that was always sound.
             const char out = (b == defBlk)
                 ? defOut
-                : ((walkStale[b->id] || blockKill[b->id].test(exprId)) ? 1 : 0);
+                : ((walkStale[b->id] || aea.killedInBlock(b).test(exprId)) ? 1 : 0);
             for (CFGBlock* s : b->successors) visit(s, out);
         }
         CFG_PASS_COUNT("CSE::Seed.StaleVisits(1ms=1)", touched.size());
@@ -580,7 +578,7 @@ struct CseRun {
                     continue;
                 const Expression* e = aea.findExpression(kOp, kL, kR, kImm, kDisp,
                                                          kScale, kSize, kFlags);
-                if (e && block->availIn.test(e->exprId)) seedIds.push_back(e->exprId);
+                if (e && aea.availableAtEntry(block, e->exprId)) seedIds.push_back(e->exprId);
             }
             std::sort(seedIds.begin(), seedIds.end());
             seedIds.erase(std::unique(seedIds.begin(), seedIds.end()), seedIds.end());
@@ -723,7 +721,7 @@ struct CseRun {
                         // bit would have refused so the change has a positive
                         // signal, not just an absent negative.
                         if (db != defBlock.end() && defAt >= 0 &&
-                            blockKill[db->second->id].test(i))
+                            aea.killedInBlock(db->second).test(i))
                             CFG_DEBUG_PRINT("CSE",
                                 "  rescued reuse: expr%zu reg v%d (def %s[%d]) "
                                 "into %s -- block kills it, but not after the "

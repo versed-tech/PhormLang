@@ -206,7 +206,7 @@ bool IRGen::inlineTracedHere() const {
     } while (0)
 
 bool IRGen::canExpandInline(const CallableInfo* callable, const InlineSiteArgs& site) const {
-    return canExpandInlineAtDepth(callable, site, loopStack_.size());
+    return canExpandInlineAtDepth(callable, site, loopDepth());
 }
 
 // gcc's caller_growth_limits (ipa-inline.cc), "to avoid problems with non-linear behavior of
@@ -887,6 +887,7 @@ VReg IRGen::genInlineBody(const CallableInfo* callable,
     ctx.savedBlockNrvoName = blockNrvoName_;
     blockNrvoName_ = ISymbol();
     ctx.callerScopeCount = scopes_.size();
+    ctx.callerLoopDepth = loopDepth();
     ctx.paramNames = &fd.paramNames;
     ctx.argNodes = argNodes;
     inlineStack_.push_back(ctx);

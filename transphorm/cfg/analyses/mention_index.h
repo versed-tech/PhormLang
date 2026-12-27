@@ -16,7 +16,9 @@
 // whole-function map rebuilt per question (or per edit) would make the asker's loop
 // questions x function.
 
-#include <inphorm/vreg_map.h>
+#include <inphorm/vreg_lists.h>
+
+#include <platphorm/small_vector.h>
 
 #include <transphorm/cfg/cfg.h>
 
@@ -24,7 +26,9 @@
 #include <vector>
 
 struct MentionIndex {
-    VRegMap<std::vector<CFGBlock*>> blocks;
+    using BlockList = SmallVector<CFGBlock*, 8>;
+
+    VRegLists<CFGBlock*> blocks;
 
     explicit MentionIndex(CFG& cfg);
 
@@ -38,7 +42,7 @@ struct MentionIndex {
     // The distinct blocks that may name `v`, in block-id order (the order a walk of
     // `cfg.blocks` meets them, for a consumer that wants "the last def" as such a
     // walk would find it).
-    std::vector<CFGBlock*> blocksOf(VReg v) const;
+    BlockList blocksOf(VReg v) const;
     // The distinct blocks naming any of `vregs`.
     std::vector<CFGBlock*> blocksNaming(std::span<const VReg> vregs) const;
 

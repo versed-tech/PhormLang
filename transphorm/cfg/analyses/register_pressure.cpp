@@ -132,8 +132,13 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
         for (auto& blk : cfg.blocks) blocks.push_back(blk.get());
     }
 
+    auto settled = [&]() {
+        if (over && policy.earlyExitOverBudget) return true;
+        const PressureBudget* e = policy.enough;
+        return e && R.peakGpr >= e->gpr && R.peakXmm >= e->xmm && R.peakMask >= e->mask;
+    };
     for (CFGBlock* B : blocks) {
-        if (over && policy.earlyExitOverBudget) break;
+        if (settled()) break;
         if (!B || !B->reachable || !B->irBlock) continue;
         const auto& instrs = B->irBlock->instructions;
         const size_t n = instrs.size();
@@ -141,7 +146,7 @@ static PressureResult pressureWalk(CFG& cfg, const Function* fn, Rows& rows,
 
         std::vector<VReg> gprLive, xmmLive;   // collected only when policy.onPoint is set
         for (size_t i = 0; i <= n; ++i) {
-            if (over && policy.earlyExitOverBudget) break;
+            if (settled()) break;
             uint32_t g = 0, x = 0, m = 0, gCallee = 0, xCallee = 0, mCallee = 0;
             uint32_t gI = 0, gL = 0, xI = 0, xL = 0;
             if (policy.onPoint) { gprLive.clear(); xmmLive.clear(); }

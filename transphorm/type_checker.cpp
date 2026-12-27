@@ -28,7 +28,8 @@
 #include <transphorm/phorm_flags.h>       // kGraftTimings (per-graft comptime-cost probe)
 #include <transphorm/phorm_runtime.h>     // Runtime::activeChecker_
 #include <transphorm/registry_debug.h>
-#include <transphorm/target_isa.h>        // targetIsa().level: #asm's AVX-512 registers need v4
+#include <transphorm/stmt_exit.h>         // how control leaves a statement
+#include <transphorm/target_isa.h>       // targetIsa().level: #asm's AVX-512 registers need v4
 #include <transphorm/type_registry.h>
 #include <transphorm/use_tally.h>          // import-use: mark instantiated templates / selected operators
 #include <transphorm/value_keys.h>         // the inline price's value numbering
@@ -2480,61 +2481,6 @@ InlineStatsCounters& inlineStats() {
 }
 }  // namespace
 
-// Does this statement ALWAYS reach a call that cannot return? Used to infer
-// `CallableInfo::noReturn` for an ordinary function, so a guard-then-panic helper such as
-// `array`'s `_bounds_fail` is known to diverge and its block loses its fall-through edge.
-//
-// DELIBERATELY CONSERVATIVE AND SYNTACTIC. A wrong answer here deletes live code, so every
-// construct that is not proven is `false`: a loop might run zero times, a `switch` might fall
-// through a missing case, and anything unrecognised is assumed to return. Only two shapes say
-// yes -- a call to a noReturn callee, and a composite whose EVERY path does.
-//
-// Not a fixpoint over the call graph: one level of inference is what the target shape needs
-// (a helper that panics directly), and iterating would have to order module compilation
-// around it. If a two-level chain ever matters, that is the point to reconsider.
-bool TypeChecker::alwaysDiverges(const Node& stmt) const {
-    switch (stmt.kind) {
-    case NodeKind::EXPR_STMT:
-        return stmt.exprStmt.expr && alwaysDiverges(*stmt.exprStmt.expr);
-    case NodeKind::CALL: {
-        const auto* ci = stmt.call.resolvedCallable;
-        return ci && ci->noReturn;
-    }
-    case NodeKind::BLOCK:
-        // IN ORDER, AND A STATEMENT THAT CAN RETURN ENDS IT.
-        //
-        // "Any statement diverging is enough" is true only when nothing before it could
-        // have LEFT the function first. In the commonest shape there is,
-        //
-        //     if (d.tag == allow) { return "allow"; }
-        //     ...
-        //     panic("not a decision");
-        //
-        // the trailing `panic` does not make the body diverge. A wrong noReturn makes the
-        // caller drop everything after the call INCLUDING its own return-value
-        // construction, and with no reachable RETURN the hidden sret slot falls out of its
-        // signature: every parameter shifts one register, so a by-value struct argument
-        // reads the UNINITIALIZED RETURN SLOT.
-        //
-        // `mayReturn` is checked FIRST because it is the question that settles the
-        // block: if a statement can return, the divergence after it is reached only on
-        // the paths that did not, and the function can return.
-        for (const auto& s : stmt.block.statements) {
-            if (!s) continue;
-            if (mayReturn(*s)) return false;
-            if (alwaysDiverges(*s)) return true;
-        }
-        return false;
-    case NodeKind::IF_STMT:
-        // Both arms, and an `if` with no `else` can always fall through.
-        return stmt.ifStmt.thenBranch && stmt.ifStmt.elseBranch &&
-               alwaysDiverges(*stmt.ifStmt.thenBranch) &&
-               alwaysDiverges(*stmt.ifStmt.elseBranch);
-    default:
-        return false;
-    }
-}
-
 // See the declaration. The opposite bias from `mayReturn` is deliberate: a wrong NO here
 // accepts a function that runs off its end, a wrong YES demands a `return` that cannot run,
 // and the second is the one a user can see and fix.
@@ -2595,146 +2541,12 @@ bool TypeChecker::canCompleteNormally(const Node& stmt) const {
     }
 }
 
-// Whether any `break` / `continue` in `stmt` answers `pred(jump, inner)`, where `inner` is the
-// loops entered between `stmt` and the jump, innermost last. A `switch` is not one of them (a
-// `break` in a case leaves the enclosing loop), and closures are expressions, not visited.
-template <class Pred>
-static bool anyJump(const Node& stmt, std::vector<const Node*>& inner, const Pred& pred) {
-    auto in = [&](const Node* n) { return n && anyJump(*n, inner, pred); };
-    switch (stmt.kind) {
-    case NodeKind::BREAK_STMT:
-    case NodeKind::CONTINUE_STMT:
-        return pred(stmt, inner);
-    case NodeKind::BLOCK:
-        for (const auto& s : stmt.block.statements)
-            if (in(s.get())) return true;
-        return false;
-    case NodeKind::IF_STMT:
-        return in(stmt.ifStmt.thenBranch.get()) || in(stmt.ifStmt.elseBranch.get());
-    case NodeKind::COMPTIME_IF:
-        return in(stmt.comptimeIf.thenBranch.get()) || in(stmt.comptimeIf.elseBranch.get());
-    case NodeKind::WITH_STMT:
-        return in(stmt.withStmt.body.get());
-    case NodeKind::SWITCH_STMT:
-        for (const auto& c : stmt.switchStmt.cases)
-            for (const auto& s : c.body)
-                if (in(s.get())) return true;
-        return false;
-    default:
-        if (const Node* body = stmt.loopBody()) {
-            inner.push_back(&stmt);
-            const bool found = in(body);
-            inner.pop_back();
-            return found;
-        }
-        return false;
-    }
-}
-
-// The jump's label, and whether a loop in `inner` takes it before it gets further out.
-static ISymbol jumpLabel(const Node& jump) {
-    return jump.kind == NodeKind::BREAK_STMT ? jump.breakStmt.label : jump.continueStmt.label;
-}
-static bool takenInside(const Node& jump, const std::vector<const Node*>& inner) {
-    const ISymbol label = jumpLabel(jump);
-    if (label.empty()) return !inner.empty();
-    return std::any_of(inner.begin(), inner.end(),
-                       [&](const Node* loop) { return loop->loopLabelOf() == label; });
-}
-
-// See the declaration: an unlabeled `break` outside any nested loop, or `break label;` at any
-// depth.
-bool TypeChecker::breaksOutOf(const Node& body, ISymbol label) const {
-    std::vector<const Node*> inner;
-    return anyJump(body, inner, [&](const Node& jump, const std::vector<const Node*>& in) {
-        if (jump.kind != NodeKind::BREAK_STMT || takenInside(jump, in)) return false;
-        const ISymbol to = jumpLabel(jump);
-        return to.empty() || to == label;
-    });
-}
-
-// See the declaration.
-bool TypeChecker::jumpsOutOf(const Node& stmt) const {
-    std::vector<const Node*> inner;
-    return anyJump(stmt, inner, [](const Node& jump, const std::vector<const Node*>& in) {
-        return !takenInside(jump, in);
-    });
-}
-
-// See the declaration. A block leaves at the first statement that does, provided nothing
-// before it could `break` or `continue`: a move made before such an exit travels with it.
-bool TypeChecker::leavesFunction(const Node& stmt) const {
-    switch (stmt.kind) {
-    case NodeKind::RETURN_STMT:
-    case NodeKind::CALLER_RETURN_STMT:
-        return true;
-    case NodeKind::EXPR_STMT:
-        return alwaysDiverges(stmt);
-    case NodeKind::BLOCK:
-        return leavesFunction(stmt.block.statements);
-    case NodeKind::IF_STMT:
-        return stmt.ifStmt.thenBranch && stmt.ifStmt.elseBranch &&
-               leavesFunction(*stmt.ifStmt.thenBranch) && leavesFunction(*stmt.ifStmt.elseBranch);
-    default:
-        return false;
-    }
-}
-
-bool TypeChecker::leavesFunction(const std::vector<std::unique_ptr<Node>>& stmts) const {
-    for (const auto& s : stmts) {
-        if (!s) continue;
-        if (jumpsOutOf(*s)) return false;
-        if (leavesFunction(*s)) return true;
-    }
-    return false;
-}
-
 void TypeChecker::checkReturnsOnAllPaths(const Node& body, TypeInfo::ConstPointer returnType,
                                          const Node& site, const std::string& what) {
     if (!returnType || returnType == callables.types().builtins().t_void) return;
     if (!canCompleteNormally(body)) return;
     diag.error(Strng(what.c_str()) + " can reach the end of its body without returning a '" +
                returnType->name.c_str() + "'", site.getLocation(), "");
-}
-
-// Can executing this statement leave the enclosing function by RETURNING?
-//
-// CONSERVATIVE IN THE OPPOSITE DIRECTION from `alwaysDiverges`, and deliberately: there
-// a wrong YES deletes live code, so anything unproven is no; here a wrong NO lets a
-// divergence past a `return` be mistaken for the whole function diverging, which deletes
-// live code at every CALL SITE instead. So the default arm is YES, and only shapes that
-// demonstrably contain no `return` say no.
-//
-// An EXPR_STMT is one of them, which is what keeps `_bounds_fail` inferring: a block
-// EXPRESSION cannot hold a `return` (the checker rejects it outright -- "return statement
-// cannot be used in block expressions"), so an expression is a leaf for this question
-// however deeply nested it is. A `return` written inside a CLOSURE belongs to the
-// closure, not to this function, but the closure arrives inside an expression and is
-// covered by the same leaf rule.
-bool TypeChecker::mayReturn(const Node& stmt) const {
-    switch (stmt.kind) {
-    case NodeKind::RETURN_STMT:
-    case NodeKind::CALLER_RETURN_STMT:
-        return true;
-    // Leaves: no nested STATEMENT, so no `return` inside one.
-    case NodeKind::EXPR_STMT:
-    case NodeKind::VAR_DECL:
-    case NodeKind::BREAK_STMT:
-    case NodeKind::CONTINUE_STMT:
-        return false;
-    case NodeKind::BLOCK:
-        for (const auto& s : stmt.block.statements) {
-            if (s && mayReturn(*s)) return true;
-        }
-        return false;
-    case NodeKind::IF_STMT:
-        return (stmt.ifStmt.thenBranch && mayReturn(*stmt.ifStmt.thenBranch)) ||
-               (stmt.ifStmt.elseBranch && mayReturn(*stmt.ifStmt.elseBranch));
-    // Loops, switches, and anything this function has not been taught: assume it can
-    // return. Losing an inference costs an optimization; a wrong no costs correctness.
-    default:
-        return true;
-    }
 }
 
 // Statements and the expressions every evaluation of them evaluates. An expression counts
@@ -2847,7 +2659,6 @@ struct InlineCostRun {
         auto t = exprInferredType(n, types);
         return t && t->unwrap()->isPointer();
     }
-    bool alwaysDiverges(const Node& s) const { return tc.alwaysDiverges(s); }
 
     // VALUE NUMBERING -- what the callee's own GVN leaves. Every expression has a value key and
     // a name is only a binding to one: parameter i is "p<i>", a literal "#<text>", a load
@@ -3482,7 +3293,10 @@ struct InlineCostRun {
         chain.push_back(callee);
         exits.emplace_back();
         curFn = cfd.name.c_str();
+        const int savedReturnNest = returnNest;
+        returnNest = loopNest;
         stmt(*cfd.body);
+        returnNest = savedReturnNest;
         std::vector<State> paths = std::move(exits.back());
         exits.pop_back();
         chain.pop_back();
@@ -4029,8 +3843,30 @@ struct InlineCostRun {
     // assigns holds a new value each iteration; after the loop, what is known is what every
     // exit -- a `break`, or the head / end where the loop can leave -- has in common.
     // Loops of the walk enclosing the statement being walked, the body's own and those of callees
-    // walked in place: a call there is at a loop site whatever site the body is priced for.
+    // walked in place: a call there is at a loop site whatever site the body is priced for. A
+    // statement that always leaves its loop is walked at the nesting it leaves to.
     int loopNest = 0;
+    // `loopNest` where a `return` in the body being walked lands: its call's.
+    int returnNest = 0;
+    // Each enclosing loop's label, and `loopNest` outside it: where a `break` of it lands.
+    struct WalkedLoop {
+        ISymbol label;
+        int outside;
+    };
+    std::vector<WalkedLoop> walkedLoops{};
+    int nestLeftFor(const Node& s) const {
+        if (loopNest == returnNest) return -1;   // in no loop of this body
+        JumpDepths to;
+        to.atReturn = returnNest;
+        to.atBreak = [this](ISymbol label) {
+            for (size_t i = walkedLoops.size(); i > 0; --i)
+                if (label.empty() || walkedLoops[i - 1].label == label) return walkedLoops[i - 1].outside;
+            // The checker refuses such a `break` (checkLoopLabelRef), and still prices the body.
+            if (tc.diag.hasErrors()) return -1;
+            throw std::logic_error("inline cost: a `break` in no enclosing loop");
+        };
+        return loopDepthLeftFor(s, to);
+    }
     // Statements walked inside a callee walked in place, and in a loop's dry run; with the
     // in-place walks, added to the compile's counters once, when the walk ends.
     uint64_t stmtsInPlace = 0;
@@ -4038,9 +3874,11 @@ struct InlineCostRun {
     uint64_t inPlaceWalks = 0;
     void loopRegion(const Node& region, const std::function<void()>& head,
                     const std::function<void()>& body, bool exitsAtHead, bool exitsAtEnd) {
+        walkedLoops.push_back({region.loopLabelOf(), loopNest});
         ++loopNest;
         loopRegionWalk(region, head, body, exitsAtHead, exitsAtEnd);
         --loopNest;
+        walkedLoops.pop_back();
     }
     void loopRegionWalk(const Node& region, const std::function<void()>& head,
                         const std::function<void()>& body, bool exitsAtHead, bool exitsAtEnd) {
@@ -4147,6 +3985,15 @@ struct InlineCostRun {
         ++e.stmtsWalked;
         if (!chain.empty()) ++stmtsInPlace;
         if (!dry.empty()) ++stmtsDry;
+        const int left = nestLeftFor(s);
+        if (left < 0 || left == loopNest) { stmtHere(s); return; }
+        const int savedNest = loopNest;
+        loopNest = left;
+        stmtHere(s);
+        loopNest = savedNest;
+    }
+    // The statement itself, at the loop nesting `stmt` settled for it.
+    void stmtHere(const Node& s) {
         switch (s.kind) {
         case NodeKind::BLOCK: for (const auto& c : s.block.statements) if (c) stmt(*c); return;
         case NodeKind::VAR_DECL:

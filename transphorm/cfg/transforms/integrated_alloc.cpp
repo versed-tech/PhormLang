@@ -50,6 +50,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -3177,6 +3178,26 @@ struct BiasRepairStats {
     size_t rotUnnamed = 0;    // blocker lookups that could name none: every holder is tested
 };
 
+// A set of values emptied in O(1): a value is in it while its stamp is the current epoch. For
+// the rotation, which needs thousands of small sets one after another.
+struct ValueStamps {
+    std::vector<uint32_t> at;
+    uint32_t epoch = 0;
+    explicit ValueStamps(size_t numValues) : at(numValues, 0u) {}
+    void clear() {
+        if (++epoch != 0u) return;
+        std::fill(at.begin(), at.end(), 0u);
+        epoch = 1u;
+    }
+    bool has(VReg v) const { return v.num() < at.size() && at[v.num()] == epoch; }
+    // True when v was not in the set; false too for a value past the colouring's.
+    bool add(VReg v) {
+        if (v.num() >= at.size() || at[v.num()] == epoch) return false;
+        at[v.num()] = epoch;
+        return true;
+    }
+};
+
 // Shared body for both biasRepairColors entry points.
 // `interferesQ(u, v)` and `anyNeighbourHasColorQ(v, c)` are the only
 // two graph queries that differ between the IG and IQ paths -- the
@@ -3288,6 +3309,24 @@ static size_t biasRepairColorsCore(
         if (anyNeighbourHasColorQ(v, c, holdersOf[static_cast<size_t>(c)]))
             return false;                              // interference conflict
         return true;
+    };
+
+    // Whether v interferes with the partner of `e`, one of its own bias edges. Interference does
+    // not depend on the colours, so it is fixed for the whole repair, while the fixpoint and the
+    // rotation ask it of the same copies round after round: asked once per edge and kept.
+    std::vector<uint32_t> edgeBase(biasAdj.size() + 1, 0u);
+    for (size_t i = 0; i < biasAdj.size(); ++i)
+        edgeBase[i + 1] = edgeBase[i] + static_cast<uint32_t>(biasAdj[i].size());
+    enum class Meets : uint8_t { Unasked, No, Yes };
+    std::vector<Meets> edgeMeets(edgeBase.back(), Meets::Unasked);
+    auto copyInterferes = [&](VReg v, const BiasEdge& e) -> bool {
+        const size_t vi = v.num();
+        Meets& kept = edgeMeets[edgeBase[vi] + static_cast<size_t>(&e - biasAdj[vi].data())];
+        if (kept == Meets::Unasked) {
+            ++st.interferesCalls;
+            kept = interferesQ(v, e.partner) ? Meets::Yes : Meets::No;
+        }
+        return kept == Meets::Yes;
     };
 
     // A re-seat is priced against EVERY copy partner of the moved value, not only
@@ -3404,8 +3443,7 @@ static size_t biasRepairColorsCore(
                     int cn = colorOf(n);
                     if (cn < 0 || cn == cv) continue;       // unset, or already shared
                     if (protectedV.count(n)) continue;      // don't share a protected color
-                    ++st.interferesCalls;
-                    if (interferesQ(v, n)) continue;        // real move: cannot share
+                    if (copyInterferes(v, e)) continue;     // real move: cannot share
                     if (!sameTier(cv, cn)) continue;        // cross-tier = real call-survival copy
                     ++st.edgeVisits;
                     const size_t roundSlot = (st.rounds >= 1 && st.rounds <= 8)
@@ -3539,23 +3577,25 @@ static size_t biasRepairColorsCore(
         };
         // The rotation's interference queries, counted (BiasRotateCost).
         auto rq = [&](VReg a, VReg b) { ++st.rotQueries; return interferesQ(a, b); };
-        // x's group, or empty when it is larger than kMaxGroup (left to the fixpoint).
-        auto groupOf = [&](VReg x) -> std::vector<VReg> {
+        // The values one step below has met. Each user clears it first and none calls another
+        // while reading it.
+        ValueStamps met(cs.colors.size());
+        // x's group into `g`, or nothing when it is larger than kMaxGroup (left to the fixpoint).
+        auto groupInto = [&](VReg x, std::vector<VReg>& g) {
             const int c = colorOf(x);
-            std::vector<VReg> g{ x };
-            VRegSet seen{ x };
+            g.assign(1, x);
+            met.clear();
+            met.add(x);
             for (size_t at = 0; at < g.size(); ++at) {
                 const size_t gi = g[at].num();
                 if (gi >= biasAdj.size()) continue;
                 for (const BiasEdge& e : biasAdj[gi]) {
                     const VReg p = e.partner;
-                    if (seen.count(p) || colorOf(p) != c || !movable(p)) continue;
-                    seen.insert(p);
+                    if (colorOf(p) != c || !movable(p) || !met.add(p)) continue;
                     g.push_back(p);
-                    if (g.size() > kMaxGroup) return {};
+                    if (g.size() > kMaxGroup) { g.clear(); return; }
                 }
             }
-            return g;
         };
         auto contains = [](const std::vector<VReg>& g, VReg v) {
             return std::find(g.begin(), g.end(), v) != g.end();
@@ -3564,28 +3604,31 @@ static size_t biasRepairColorsCore(
         // `table` gets every candidate colour and its weight.
         auto wantedOf = [&](const std::vector<VReg>& g, std::string* table) -> int {
             const int cg = colorOf(g.front());
-            std::map<int, uint64_t> byColour;
+            ColorSet wanted;
+            std::array<uint64_t, ColorSet::kCapacity> byColour{};
+            auto want = [&](int c, uint64_t w) { wanted.add(c); byColour[static_cast<size_t>(c)] += w; };
             for (VReg m : g) {
                 const size_t mi = m.num();
                 if (mi >= biasAdj.size()) continue;
                 for (const BiasEdge& e : biasAdj[mi]) {
                     const int cp = colorOf(e.partner);
                     if (cp < 0 || cp == cg || protectedV.count(e.partner) || contains(g, e.partner)) continue;
-                    if (!sameTier(cg, cp) || rq(m, e.partner)) continue;
-                    byColour[cp] += biasEdgeWeight(e);
+                    if (!sameTier(cg, cp) || copyInterferes(m, e)) continue;
+                    want(cp, biasEdgeWeight(e));
                 }
             }
             // A call result or returned value off the return register wants it back.
             if (cg != retColour && retColour >= 0 && sameTier(cg, retColour))
                 for (VReg m : g)
                     if (m.num() < fixedWant.size())
-                        for (const FixedWant& f : fixedWant[m.num()]) byColour[retColour] += f.w;
+                        for (const FixedWant& f : fixedWant[m.num()]) want(retColour, f.w);
             int best = -1;
             uint64_t bestW = 0;
-            for (const auto& [c, w] : byColour) {
+            wanted.forEach([&](int c) {
+                const uint64_t w = byColour[static_cast<size_t>(c)];
                 if (best < 0 || w > bestW) { best = c; bestW = w; }
                 if (table) *table += " c" + std::to_string(c) + "=" + std::to_string(w);
-            }
+            });
             return best;
         };
         auto groupText = [&](const std::vector<VReg>& g) {
@@ -3615,20 +3658,11 @@ static size_t biasRepairColorsCore(
         // decides the order blockers join a set in. Every holder of c when they cannot be named.
         // Naming them matters: harness_main's scans had met about 2300 holders each, testing each
         // against the group. Valid until the next call.
-        std::vector<uint32_t> candStamp(cs.colors.size(), 0u);
-        uint32_t candEpoch = 0;
         std::vector<VReg> candidates;
         auto blockerCandidates = [&](const std::vector<VReg>& g, int c) -> const std::vector<VReg>& {
             candidates.clear();
-            if (++candEpoch == 0u) {
-                std::fill(candStamp.begin(), candStamp.end(), 0u);
-                candEpoch = 1u;
-            }
-            auto add = [&](VReg w) {
-                if (w.num() >= candStamp.size() || candStamp[w.num()] == candEpoch) return;
-                candStamp[w.num()] = candEpoch;
-                candidates.push_back(w);
-            };
+            met.clear();
+            auto add = [&](VReg w) { if (met.add(w)) candidates.push_back(w); };
             bool named = true;
             for (VReg m : g) named = named && blockersQ(m, c, add);
             if (!named) {
@@ -3644,8 +3678,9 @@ static size_t biasRepairColorsCore(
         // copies a group already shares. Values second: moving one member out of its group breaks
         // a cheaper copy to reach a hotter one (pow_f64's arm-join phi v2273 joins its header phi
         // only without v2253, whose own neighbour holds the colour). The weight check decides.
-        auto unitOf = [&](VReg x, bool wholeGroups) -> std::vector<VReg> {
-            return wholeGroups ? groupOf(x) : std::vector<VReg>{ x };
+        auto unitInto = [&](VReg x, bool wholeGroups, std::vector<VReg>& g) {
+            if (wholeGroups) groupInto(x, g);
+            else g.assign(1, x);
         };
         // What seating a value on `c` adds to the function beyond its copies: a callee-saved
         // colour no value holds yet costs a save in the prologue and a restore in the epilogue,
@@ -3692,7 +3727,13 @@ static size_t biasRepairColorsCore(
             }
             return best;
         };
-        // One set from `x0`; true when it was applied.
+        // The set under construction: its groups are chain[0 .. groups), each going from `from`
+        // to `to`. Kept across sets for their storage, one group past the cap, for the group
+        // the cap turns away.
+        std::vector<std::vector<VReg>> chain(kMaxChain + 1);
+        size_t groups = 0;
+        std::vector<int> from, to;
+        // One set from `x0`, whose unit the caller has put in chain[0]; true when it was applied.
         auto trySet = [&](VReg x0, bool wholeGroups) -> bool {
             // The set: the start's unit, then every unit holding a colour a member wants and
             // interfering with that member, each wanting a colour of its own, or, wanting none,
@@ -3700,8 +3741,8 @@ static size_t biasRepairColorsCore(
             // moves at once. A chain is the case where each member has one blocking unit, a cycle
             // the case where the last one's is the start's; cos_f32's arm-join phi is blocked by
             // two, both leaving.
-            std::vector<std::vector<VReg>> chain;
-            std::vector<int> to;
+            groups = 0;
+            to.clear();
             bool closes = true;
             const char* stop = "";
             // The set's record, printed with its outcome: each group, why it joined (the start, or
@@ -3709,26 +3750,30 @@ static size_t biasRepairColorsCore(
             const bool dbg = cfgDebugActive();
             std::vector<std::string> why;
             std::vector<std::string> wants;
-            auto admit = [&](std::vector<VReg> g, std::string because) -> bool {
+            // Takes the group waiting in chain[groups]. `because` is read under debug only.
+            auto admit = [&](std::string because) -> bool {
+                const std::vector<VReg>& g = chain[groups];
                 if (g.empty()) { stop = "group cap"; consultedAll = false; return false; }
-                if (chain.size() >= kMaxChain) { stop = "set cap"; consultedAll = false; return false; }
+                if (groups >= kMaxChain) { stop = "set cap"; consultedAll = false; return false; }
                 ++st.rotGroups;
                 for (VReg m : g) {
-                    inSet[m.num()] = static_cast<int>(chain.size());
+                    inSet[m.num()] = static_cast<int>(groups);
                     ++setHolds[static_cast<size_t>(colorOf(m))];
                     consult(colorOf(m));
                     if (m.num() < biasAdj.size())
                         for (const BiasEdge& e : biasAdj[m.num()]) consult(colorOf(e.partner));
                 }
-                chain.push_back(std::move(g));
+                ++groups;
                 to.push_back(-1);
-                why.push_back(std::move(because));
-                wants.emplace_back();
+                if (dbg) {
+                    why.push_back(std::move(because));
+                    wants.emplace_back();
+                }
                 return true;
             };
             ++st.rotSets;
-            closes = admit(unitOf(x0, wholeGroups), "start");
-            for (size_t i = 0; closes && i < chain.size(); ++i) {
+            closes = admit("start");
+            for (size_t i = 0; closes && i < groups; ++i) {
                 int c = wantedOf(chain[i], dbg ? &wants[i] : nullptr);
                 bool allowed = c >= 0;
                 for (VReg m : chain[i]) allowed = allowed && policyAllows(m, c);
@@ -3744,10 +3789,10 @@ static size_t biasRepairColorsCore(
                 // A free colour has no holder outside the set in the way, by its choice; a wanted
                 // one has none either when no holder at all meets a member.
                 if (!allowed) continue;
-                bool met = false;
+                bool blocked = false;
                 for (VReg m : chain[i])
-                    if (outsideHolderMeets(m, c)) { met = true; break; }
-                if (!met) continue;
+                    if (outsideHolderMeets(m, c)) { blocked = true; break; }
+                if (!blocked) continue;
                 ++st.rotScans;
                 for (VReg w : blockerCandidates(chain[i], c)) {
                     ++st.rotHolderSteps;
@@ -3762,11 +3807,12 @@ static size_t biasRepairColorsCore(
                                   std::to_string(static_cast<int>(w.num())) + " meets v" +
                                   std::to_string(static_cast<int>(hit.num())) + ")";
                     if (!movable(w)) { stop = "fixed blocker"; closes = false; break; }
-                    if (!admit(unitOf(w, wholeGroups), std::move(because))) { closes = false; break; }
+                    unitInto(w, wholeGroups, chain[groups]);
+                    if (!admit(std::move(because))) { closes = false; break; }
                 }
             }
-            for (const std::vector<VReg>& g : chain)
-                for (VReg m : g) {
+            for (size_t i = 0; i < groups; ++i)
+                for (VReg m : chain[i]) {
                     inSet[m.num()] = -1;
                     --setHolds[static_cast<size_t>(colorOf(m))];
                 }
@@ -3774,26 +3820,26 @@ static size_t biasRepairColorsCore(
                 if (!dbg) return;
                 CFG_DEBUG_PRINT("IntegratedAlloc", "  bias-rotate set from v%d (%s): %s\n",
                                 static_cast<int>(x0.num()), wholeGroups ? "groups" : "values", outcome);
-                for (size_t i = 0; i < chain.size(); ++i)
+                for (size_t i = 0; i < groups; ++i)
                     CFG_DEBUG_PRINT("IntegratedAlloc", "    group %zu %s c%d -> c%d, %s; wants%s\n", i,
                                     groupText(chain[i]).c_str(), colorOf(chain[i].front()), to[i],
                                     why[i].c_str(), wants[i].empty() ? " nothing" : wants[i].c_str());
             };
             if (!closes) {
-                if (chain.size() > 1) printSet((std::string("stops: ") + stop).c_str());
+                if (dbg && groups > 1) printSet((std::string("stops: ") + stop).c_str());
                 CFG_DEBUG_PRINT("BiasRotateStop", "  v%d %s: %s after %zu groups\n", static_cast<int>(x0.num()),
-                                wholeGroups ? "groups" : "values", stop, chain.size());
+                                wholeGroups ? "groups" : "values", stop, groups);
                 return false;
             }
             // A single value alone is the fixpoint's; a single group moving onto a free colour
             // is not, and is kept here.
-            if (chain.empty() || (chain.size() == 1 && chain[0].size() == 1)) return false;
+            if (groups == 0 || (groups == 1 && chain[0].size() == 1)) return false;
             // Two groups that do not interfere may share a colour, and so be sent to one: then
             // they must not interfere with each other either.
             bool clash = false;
             std::string clashText;
-            for (size_t a = 0; a < chain.size() && !clash; ++a)
-                for (size_t b = a + 1; b < chain.size() && !clash; ++b) {
+            for (size_t a = 0; a < groups && !clash; ++a)
+                for (size_t b = a + 1; b < groups && !clash; ++b) {
                     if (to[a] != to[b]) continue;
                     for (VReg x : chain[a])
                         for (VReg y : chain[b])
@@ -3807,13 +3853,13 @@ static size_t biasRepairColorsCore(
                             }
                 }
             if (clash) { printSet(clashText.c_str()); return false; }
-            std::vector<int> from(chain.size());
+            from.assign(groups, -1);
             uint64_t before = 0, after = 0;
             // Each copy of a member whose state the move changes, once per pair.
             struct EdgeState { VReg a, b; uint64_t w; bool brokenBefore; };
             std::vector<EdgeState> edges;
             std::set<std::pair<uint32_t, uint32_t>> seenEdge;
-            for (size_t i = 0; i < chain.size(); ++i) {
+            for (size_t i = 0; i < groups; ++i) {
                 from[i] = colorOf(chain[i].front());
                 for (VReg m : chain[i]) {
                     before += brokenWeight(m, from[i]);
@@ -3826,30 +3872,27 @@ static size_t biasRepairColorsCore(
             // The callee-saved colours the function saves before the move and after it, each a
             // save and a restore: a colour the set leaves can close one, a colour it takes can
             // open one, unless a value outside the set holds it either way.
-            std::set<uint32_t> memberIds;
-            for (const std::vector<VReg>& g : chain)
-                for (VReg m : g) memberIds.insert(static_cast<uint32_t>(m.num()));
-            std::set<int> touched(from.begin(), from.end());
-            touched.insert(to.begin(), to.end());
-            uint64_t savesBefore = 0, savesAfter = 0;
-            for (int c : touched) {
-                if (!haveMask || callerSaved.contains(c)) continue;
-                bool outside = false;
-                for (VReg w : holdersOf[static_cast<size_t>(c)])
-                    if (colorOf(w) == c && !memberIds.count(static_cast<uint32_t>(w.num()))) { outside = true; break; }
-                bool left = false, taken = false;
-                for (size_t i = 0; i < chain.size(); ++i) {
-                    left = left || from[i] == c;
-                    taken = taken || to[i] == c;
-                }
-                if (outside || left) savesBefore += saveRestore;
-                if (outside || taken) savesAfter += saveRestore;
+            met.clear();
+            ColorSet left, taken;
+            for (size_t i = 0; i < groups; ++i) {
+                for (VReg m : chain[i]) met.add(m);
+                left.add(from[i]);
+                taken.add(to[i]);
             }
+            uint64_t savesBefore = 0, savesAfter = 0;
+            if (haveMask)
+                ((left | taken) - callerSaved).forEach([&](int c) {
+                    bool outside = false;
+                    for (VReg w : holdersOf[static_cast<size_t>(c)])
+                        if (colorOf(w) == c && !met.has(w)) { outside = true; break; }
+                    if (outside || left.contains(c)) savesBefore += saveRestore;
+                    if (outside || taken.contains(c)) savesAfter += saveRestore;
+                });
             before += savesBefore;
             after += savesAfter;
-            for (size_t i = 0; i < chain.size(); ++i)
+            for (size_t i = 0; i < groups; ++i)
                 for (VReg m : chain[i]) cs.colors[m.num()] = to[i];
-            for (size_t i = 0; i < chain.size(); ++i)
+            for (size_t i = 0; i < groups; ++i)
                 for (VReg m : chain[i]) after += brokenWeight(m, to[i]);
             std::vector<std::string> changes;
             for (const EdgeState& es : edges) {
@@ -3860,7 +3903,7 @@ static size_t biasRepairColorsCore(
                                   " at " + copyWhere(es.a, es.b) +
                                   (brokenAfter ? ": joined -> broken" : ": broken -> joined"));
             }
-            for (size_t i = 0; i < chain.size(); ++i)
+            for (size_t i = 0; i < groups; ++i)
                 for (VReg m : chain[i]) cs.colors[m.num()] = from[i];
             if (dbg) {
                 std::string outcome = std::string(after < before ? "applied" : "rejected") + ", weight " +
@@ -3872,7 +3915,7 @@ static size_t biasRepairColorsCore(
                     CFG_DEBUG_PRINT("IntegratedAlloc", "      %s\n", ch.c_str());
             }
             if (after >= before) return false;
-            for (size_t i = 0; i < chain.size(); ++i) {
+            for (size_t i = 0; i < groups; ++i) {
                 for (VReg m : chain[i]) recolour(m, to[i]);
                 repaired += chain[i].size();
             }
@@ -3906,7 +3949,8 @@ static size_t biasRepairColorsCore(
                     if (biasAdj[vi].empty() || (vi < tried.size() && tried[vi])) continue;
                     const VReg x0 = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
                     if (!movable(x0)) continue;
-                    for (VReg m : unitOf(x0, wholeGroups))
+                    unitInto(x0, wholeGroups, chain[0]);
+                    for (VReg m : chain[0])
                         if (m.num() < tried.size()) tried[m.num()] = 1u;
                     if (unchangedSince(failedHere[vi])) { ++st.rotSkipped; continue; }
                     consulted = ColorSet();
@@ -4558,8 +4602,11 @@ void ClassColorRun::repairBias()
     // routes through the Boissinot point-query adapter
     // instead of building the V*V graph. Same return semantics.
     size_t rep = 0;
+    std::optional<cfg_pass_timer::Scope> phase;
     if (sparseIfgEnabled()) {
+        phase.emplace("BiasRepair::BuildQuery");
         InterferenceQuery q = InterferenceQuery::build(cfg, am, cs.file);
+        phase.emplace("BiasRepair::Occupancy");
         // The per-colour occupancy map, built HERE because this is where
         // the liveness it transposes is available. Built per colour pass
         // rather than cached: the pass mutates colours, and a stale map
@@ -4571,6 +4618,7 @@ void ClassColorRun::repairBias()
             const RegionalLivenessResult* reg = live->regionalIfEnabled(cfg, am);
             buildColourOccupancy(occ, cfg, cfg.function, cs, cs.k, live.get(), reg);
         }
+        phase.emplace("BiasRepair::Reseat");
         rep = o.biasRepairColors(cfg, q, cs, biasAdj,
                                  occ.usable ? &occ : nullptr);
     } else {

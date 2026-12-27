@@ -127,42 +127,66 @@ static bool combineSlots(Op op, ByteProvenance a, ByteProvenance b, ByteProvenan
     return true;
 }
 
-// Describes values by walking their defs.
+using DefSiteMap = VRegMap<std::pair<CFGBlock*, size_t>>;
+
+// Describes values by walking their defs. What it reads the function through is built at the
+// first question that needs it: most functions hold nothing worth asking about.
 struct ProvenanceWalker {
+    CFG& cfg;
+    AnalysisManager& am;
     const Function& fn;
-    std::shared_ptr<const MemorySSAResult> mssa;
-    VRegMap<std::pair<CFGBlock*, size_t>> defSite;
+    std::shared_ptr<const MemorySSAResult> memory;   // null until mssa() is asked
+    DefSiteMap defSite;                              // empty until sites() is asked
     std::vector<VReg> passed;       // the defs a successful description walked through
 
-    explicit ProvenanceWalker(const Function& f) : fn(f) {}
+    ProvenanceWalker(CFG& c, AnalysisManager& a) : cfg(c), am(a), fn(*c.function) {}
 
-    void refresh(CFG& cfg, AnalysisManager& am) {
-        am.invalidate(ChangeKind::Instrs);
-        mssa = am.getResult<MemorySSAAnalysis>(cfg);
-        defSite.clear();
-        for (auto& b : cfg.blocks) {
-            if (!b->reachable || !b->irBlock) continue;
-            auto& ins = b->irBlock->instructions;
-            for (size_t i = 0; i < ins.size(); ++i) {
-                const VReg d = InstrAccess::getDef(ins[i]);
-                if (d != NO_REG) defSite[d] = {b.get(), i};
-            }
-        }
-    }
-    const Instruction* def(VReg v) const {
-        auto it = defSite.find(v);
-        return it == defSite.end() ? nullptr : &it->second.first->irBlock->instructions[it->second.second];
-    }
-    VReg copyOrigin(VReg v) const {
+    const MemorySSAResult& mssa();
+    const DefSiteMap& sites();
+    // The caller edited the function: everything read from it so far is stale.
+    void edited();
+
+    const Instruction* def(VReg v);
+    VReg copyOrigin(VReg v) {
         return InstrAccess::traceSsaCopyOrigin(fn, v, [&](VReg r) { return def(r); });
     }
-    InstrAccess::AddrOrigin addressOf(const Instruction& in) const {
+    InstrAccess::AddrOrigin addressOf(const Instruction& in) {
         return InstrAccess::traceAddrOrigin(in, [&](VReg r) { return def(r); });
     }
 
     bool describe(VReg v, ByteProvenance& p, int budget);
-    bool describeLoad(VReg v, const Instruction& d, ByteProvenance& p) const;
+    bool describeLoad(VReg v, const Instruction& d, ByteProvenance& p);
 };
+
+const MemorySSAResult& ProvenanceWalker::mssa() {
+    if (!memory) memory = am.getResult<MemorySSAAnalysis>(cfg);
+    return *memory;
+}
+
+const DefSiteMap& ProvenanceWalker::sites() {
+    if (!defSite.empty()) return defSite;
+    for (auto& b : cfg.blocks) {
+        if (!b->reachable || !b->irBlock) continue;
+        auto& ins = b->irBlock->instructions;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            const VReg d = InstrAccess::getDef(ins[i]);
+            if (d != NO_REG) defSite[d] = {b.get(), i};
+        }
+    }
+    return defSite;
+}
+
+void ProvenanceWalker::edited() {
+    am.invalidate(ChangeKind::Instrs);
+    memory.reset();
+    defSite.clear();
+}
+
+const Instruction* ProvenanceWalker::def(VReg v) {
+    const DefSiteMap& all = sites();
+    auto it = all.find(v);
+    return it == all.end() ? nullptr : &it->second.first->irBlock->instructions[it->second.second];
+}
 
 static bool isLeafLoad(const Instruction& d) {
     const int s = d.operandBytes();
@@ -182,15 +206,15 @@ static bool isOneOperandStep(const Instruction& d) {
 }
 
 // A leaf load through a register address, a MemorySSA use, not of a frame slot.
-bool ProvenanceWalker::describeLoad(VReg v, const Instruction& d, ByteProvenance& p) const {
+bool ProvenanceWalker::describeLoad(VReg v, const Instruction& d, ByteProvenance& p) {
     const MemOperand mo = memOperand(d);
     const RegAddr* ra = std::get_if<RegAddr>(&mo);
     if (!ra || ra->seg != 0) return false;
-    const auto& site = defSite.at(v);
-    const MemoryAccess* acc = mssa->accessFor(site.first, static_cast<int>(site.second));
-    if (!acc || acc->kind != MemoryAccessKind::Use || !acc->definingAccess) return false;
     const InstrAccess::AddrOrigin at = addressOf(d);
     if (at.frameSlot != -1) return false;
+    const auto& site = sites().at(v);
+    const MemoryAccess* acc = mssa().accessFor(site.first, static_cast<int>(site.second));
+    if (!acc || acc->kind != MemoryAccessKind::Use || !acc->definingAccess) return false;
     const int s = d.operandBytes();
     const bool signFill = d.op == Op::MOVX_RM && d.hasFlag(FLAG_SIGNED);
     p = ByteProvenance();
@@ -345,8 +369,7 @@ size_t combineBytePermutations(CFG& cfg, AnalysisManager& am) {
     static const bool on = kCombineBytePermutations.asBool();
     if (!on || !cfg.function) return 0;
     const char* fnName = cfg.function->name.c_str();
-    ProvenanceWalker w(*cfg.function);
-    w.refresh(cfg, am);
+    ProvenanceWalker w(cfg, am);
     VRegMinter minter(cfg);
     VRegSet consumed;
     size_t rewritten = 0;
@@ -385,7 +408,7 @@ size_t combineBytePermutations(CFG& cfg, AnalysisManager& am) {
                 static_cast<int64_t>(perm.keep) != static_cast<int64_t>(static_cast<int32_t>(perm.keep)))
                 continue;                                               // no imm32 for the mask
             // The wide load moves to the root, so memory must be as every leaf load read it.
-            if (p.inMemory && w.mssa->stateBefore(blk.get(), static_cast<int>(i)) != p.state) {
+            if (p.inMemory && w.mssa().stateBefore(blk.get(), static_cast<int>(i)) != p.state) {
                 CFG_DEBUG_PRINT("ByteCombine", "%s: %s -- memory changes between the loads and the root\n",
                                 fnName, renderInstr(root).c_str());
                 continue;
@@ -420,7 +443,7 @@ size_t combineBytePermutations(CFG& cfg, AnalysisManager& am) {
             ins[i] = out.back();
             ins.insert(ins.begin() + static_cast<long>(i), out.begin(), out.end() - 1);
             for (VReg v : w.passed) consumed.insert(v);
-            w.refresh(cfg, am);
+            w.edited();
             ++rewritten;
         }
     }
@@ -515,14 +538,14 @@ size_t mergeByteStores(CFG& cfg, AnalysisManager& am) {
     static const bool on = kMergeByteStores.asBool();
     if (!on || !cfg.function) return 0;
     const char* fnName = cfg.function->name.c_str();
-    ProvenanceWalker w(*cfg.function);
-    w.refresh(cfg, am);
+    ProvenanceWalker w(cfg, am);
     VRegMinter minter(cfg);
     size_t merged = 0;
 
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         auto& ins = blk->irBlock->instructions;
+        if (std::count_if(ins.begin(), ins.end(), isNarrowStore) < 2) continue;
         // A RUN is LLVM's store chain: consecutive memory accesses that are all narrow stores,
         // so nothing between them reads or writes memory. Any other access ends it.
         for (bool again = true; again;) {
@@ -530,7 +553,7 @@ size_t mergeByteStores(CFG& cfg, AnalysisManager& am) {
             std::vector<size_t> run;
             for (size_t i = 0; i <= ins.size() && !again; ++i) {
                 const bool end = i == ins.size();
-                const MemoryAccess* a = end ? nullptr : w.mssa->accessFor(blk.get(), static_cast<int>(i));
+                const MemoryAccess* a = end ? nullptr : w.mssa().accessFor(blk.get(), static_cast<int>(i));
                 if (!end && !a) continue;
                 if (!end && a->kind == MemoryAccessKind::Def && isNarrowStore(ins[i])) {
                     run.push_back(i);
@@ -540,7 +563,7 @@ size_t mergeByteStores(CFG& cfg, AnalysisManager& am) {
                 run.clear();
             }
             if (again) {
-                w.refresh(cfg, am);
+                w.edited();
                 ++merged;
             }
         }

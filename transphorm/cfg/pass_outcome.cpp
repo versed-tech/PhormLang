@@ -21,6 +21,8 @@ Flag kPassOutcomes{"pass-outcomes", FlagTier::Debug, CacheImpact::RuntimeOnly, f
                    "with compile-timings and timings-detail: per SSA pass, the runs and time that changed nothing"};
 Flag kPassOutcomesCheck{"pass-outcomes-check", FlagTier::Debug, CacheImpact::RuntimeOnly, false,
                         "with pass-outcomes: digest the IR around each pass and count the wrong changed / unchanged answers"};
+Flag kPassOutcomesFn{"pass-outcomes-fn", FlagTier::Debug, CacheImpact::RuntimeOnly, "",
+                     "print each SSA pass run on a function whose name contains this: its own time, the analyses it built, and whether it changed anything"};
 
 struct PassOutcome {
     uint64_t runs = 0;
@@ -100,8 +102,13 @@ static bool outcomesChecked() {
     return on;
 }
 
+static bool runsPrintedFor(const CFG& cfg) {
+    static const std::string name = kPassOutcomesFn.asStr();
+    return !name.empty() && std::string(cfg.function->name.c_str()).find(name) != std::string::npos;
+}
+
 PassOutcomeScope::PassOutcomeScope(const CFG& cfg_, const char* pass_)
-    : cfg(cfg_), pass(pass_), active(outcomesOn()) {
+    : cfg(cfg_), pass(pass_), printed(runsPrintedFor(cfg_)), active(printed || outcomesOn()) {
     if (!active) return;
     outer = t_runningPass;
     t_runningPass = this;
@@ -113,6 +120,9 @@ PassOutcomeScope::PassOutcomeScope(const CFG& cfg_, const char* pass_)
 void PassOutcomeScope::finish(bool modified) {
     if (!active) return;
     const uint64_t ownNs = cfg_pass_timer::now_ns() - startNs - analysisNs - nestedNs;
+    if (printed)
+        std::fprintf(stderr, "[pass-run] %s own_us=%.1f analyses_us=%.1f nested_us=%.1f changed=%d\n", pass,
+                     ownNs / 1e3, analysisNs / 1e3, nestedNs / 1e3, modified ? 1 : 0);
     const bool wrong = outcomesChecked() && (digestOf(cfg) != digestBefore) != modified;
     std::lock_guard<std::mutex> lk(g_outcomeMu);
     PassOutcome& o = g_outcomes[pass];

@@ -595,16 +595,6 @@ public:
     static void stampInlineFacts(CallableInfo& ci, const InlineSizeFacts& facts);
     void stampSelfCost(CallableInfo& ci, const FunctionDeclData& fd) const;
 
-    // Does this statement always reach a call that cannot return? Infers
-    // CallableInfo::noReturn for an ordinary function. Conservative and syntactic -- a wrong
-    // yes deletes live code.
-    bool alwaysDiverges(const Node& stmt) const;
-
-    // Can this statement leave the function by RETURNING? The guard `alwaysDiverges` needs
-    // to stop at a `return` instead of reading a later `panic` as the whole body diverging.
-    // Conservative the OTHER way: an unrecognised shape is assumed to be able to return.
-    bool mayReturn(const Node& stmt) const;
-
     // The call to `self` that every path through this statement evaluates before it can
     // leave -- unconditional infinite recursion (gcc/clang -Winfinite-recursion) -- or
     // null. Conservative like alwaysDiverges: an unrecognised shape answers null, so a
@@ -616,19 +606,6 @@ public:
     // (return, a call that cannot return, `while (true)` with no break, an exhaustive
     // switch whose every case leaves); any other shape is assumed to complete.
     bool canCompleteNormally(const Node& stmt) const;
-    // Does a `break` in this loop body leave THIS loop (labeled `label`, empty for none) to the
-    // code after it? A `break label;` in a loop nested inside does too.
-    bool breaksOutOf(const Node& body, ISymbol label) const;
-    // Does a `break` or `continue` in this statement leave it for a loop around it?
-    bool jumpsOutOf(const Node& stmt) const;
-    // Does every path through this statement leave the FUNCTION -- a `return` or a call that
-    // cannot return -- with no `break` or `continue` on the way? A move made inside such a
-    // statement never reaches the code after it. Unrecognised shapes answer no, which keeps
-    // their moves: a wrong yes would accept a use of a moved value.
-    bool leavesFunction(const Node& stmt) const;
-    // The same for a statement list, a block's or a switch case's: it leaves at the first
-    // statement that does, provided nothing before it could `break` or `continue`.
-    bool leavesFunction(const std::vector<std::unique_ptr<Node>>& stmts) const;
     // Checks a loop's body, with the loop's `name:` label (empty for none) in scope for the
     // `break name;` / `continue name;` inside; a body that always leaves the function keeps its
     // moves to itself.

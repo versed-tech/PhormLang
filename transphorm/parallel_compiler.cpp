@@ -48,6 +48,8 @@ void compileTrace(const char* fmt, ...) {
     va_end(args);
 }
 
+bool compileTraceOn() { return g_compileTrace.enabled(); }
+
 std::string compileTraceWhere() {
     if (!g_compileTrace.enabled())
         return " (compile-trace off: --flag compile-trace=1 records the scheduler's interleaving)";

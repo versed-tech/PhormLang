@@ -1,6 +1,7 @@
 #include <transphorm/cfg/transforms/cfg_simplify.h>
 
 #include <inphorm/instr_table.h>   // rflag
+#include <inphorm/vreg_lists.h>
 #include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>  // x64::isVirtualReg
 
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <functional>   // std::greater: the hoist's erase order
+#include <iterator>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -445,9 +447,10 @@ static bool tailMergeBlocks(CFG& cfg) {
 // Sound with NO op restriction (unlike tail-merge, which COMPARES blocks): P and
 // B always execute in sequence, so concatenating their instruction streams is
 // behaviour-preserving for any content. Since B has a single predecessor, no
-// other block references it, so no retargeting is needed. Does all
-// non-overlapping merges per call (a `touched` block joins at most one merge);
-// the driver's fixpoint collapses longer chains over successive passes.
+// other block references it, so no retargeting is needed. A chain P <- B <- C ...
+// merges whole in one call: inlining leaves an `inline.exit` block per level, and a
+// link per call would cost the driver's fixpoint a round of every rule for each.
+//
 // The predecessor B merges into: B is reachable, not the entry, has exactly one predecessor
 // P (not itself), and is P's only successor -- a single-entry straight-line continuation of P.
 // Null otherwise.
@@ -460,38 +463,83 @@ static CFGBlock* straightLinePredecessor(CFGBlock* B, const BasicBlock* entry) {
     return P;
 }
 
-static bool mergeBlockIntoPredecessor(CFG& cfg) {
-    Function* fn = cfg.function;
-    if (!fn || fn->blocks.size() < 2) return false;
-    BasicBlock* entry = fn->blocks.front().get();
-
-    FlatSet<BasicBlock*> dead, touched;
-    for (auto& cb : cfg.blocks) {
-        CFGBlock* B = cb.get();
-        CFGBlock* P = straightLinePredecessor(B, entry);
-        if (!P) continue;
-        if (touched.count(P->irBlock) || touched.count(B->irBlock)) continue;
-        auto& pi = P->irBlock->instructions;
-        if (pi.empty() || pi.back().op != Op::X86_JMP || pi.back().targetBlock != B->irBlock)
-            continue;
-        // P's trailing `jmp B` must be its ONLY control-flow instruction. A block
-        // like `... ; je B ; jmp B` (both edges to B -- a foldBranchToCommonDest
-        // shape) de-dupes to a single successor B, so the size==1 check above
-        // passes; but dropping only the trailing jmp would leave the earlier
-        // `je B` dangling at a deleted block. Require no earlier branch/ret/switch.
-        if (!endsWithSoleTerminator(P->irBlock)) continue;
-        pi.pop_back();                                   // drop `jmp B`
-        pi.insert(pi.end(), B->irBlock->instructions.begin(),
-                  B->irBlock->instructions.end());       // splice B onto P
-        dead.insert(B->irBlock);
-        touched.insert(P->irBlock);
-        touched.insert(B->irBlock);
+// Whether B's instructions can be appended to P's in place of P's `jmp B`, for P =
+// straightLinePredecessor(B).
+static bool canSpliceOnto(const CFGBlock* P, const CFGBlock* B) {
+    const auto& pi = P->irBlock->instructions;
+    if (pi.empty() || pi.back().op != Op::X86_JMP || pi.back().targetBlock != B->irBlock) return false;
+    // P's trailing `jmp B` must be its ONLY control-flow instruction. A block
+    // like `... ; je B ; jmp B` (both edges to B -- a foldBranchToCommonDest
+    // shape) de-dupes to a single successor B, so straightLinePredecessor
+    // accepts it; but dropping only the trailing jmp would leave the earlier
+    // `je B` dangling at a deleted block. Require no earlier branch/ret/switch.
+    if (!endsWithSoleTerminator(P->irBlock)) {
+        CFG_DEBUG_PRINT("CfgMerge", "  %s<-%s SKIP(P has earlier branch)\n", blockId(P).c_str(), blockId(B).c_str());
+        return false;
     }
-    if (dead.empty()) return false;
+    // Well-formed SSA: a 1-pred block has no phi.
+    for (const Instruction& in : B->irBlock->instructions)
+        if (in.op == OpRegistry::PHI) {
+            CFG_DEBUG_PRINT("CfgMerge", "  %s<-%s SKIP(B has phi)\n", blockId(P).c_str(), blockId(B).c_str());
+            return false;
+        }
+    return true;
+}
 
-    cfgEraseBlocks(cfg, dead);   // the caller invalidates the analysis cache
-    CFG_DEBUG_PRINT("CfgSimplify", "%s: merged %zu block(s) into predecessor\n",
-                    fn->name.c_str(), dead.size());
+// Every straight-line chain spliced onto its first block. The rest of each chain is left for
+// the caller to erase: returned, each with the block it went into.
+//
+// A latch that branches back to its header fuses too: the header becomes a single-block
+// loop, its phis reading their own block's values on the back edge -- the shape full
+// unrolling already makes. A fixed-width body's last lane then joins the others, which
+// an SLP tree, one block's, needs.
+static FlatMap<CFGBlock*, CFGBlock*> spliceStraightLines(CFG& cfg) {
+    FlatMap<CFGBlock*, CFGBlock*> into;
+    const BasicBlock* entry = cfg.function->blocks.front().get();
+    FlatMap<CFGBlock*, CFGBlock*> next;   // P -> the block that continues it
+    FlatSet<CFGBlock*> continues;
+    for (auto& cb : cfg.blocks) {
+        CFGBlock* P = straightLinePredecessor(cb.get(), entry);
+        if (!P || !canSpliceOnto(P, cb.get())) continue;
+        next[P] = cb.get();
+        continues.insert(cb.get());
+    }
+    for (auto& cb : cfg.blocks) {
+        CFGBlock* head = cb.get();
+        if (continues.count(head)) continue;
+        auto& hi = head->irBlock->instructions;
+        size_t whole = hi.size();
+        for (auto it = next.find(head); it != next.end(); it = next.find(it->second))
+            whole += it->second->irBlock->instructions.size();
+        hi.reserve(whole);
+        for (auto it = next.find(head); it != next.end(); it = next.find(it->second)) {
+            CFGBlock* B = it->second;
+            CFG_DEBUG_PRINT("CfgMerge", "  %s<-%s MERGE (B succs=%zu)\n",
+                            blockId(head).c_str(), blockId(B).c_str(), B->successors.size());
+            hi.pop_back();                                   // drop `jmp B`
+            auto& bi = B->irBlock->instructions;             // splice B onto the head
+            hi.insert(hi.end(), std::make_move_iterator(bi.begin()), std::make_move_iterator(bi.end()));
+            into[B] = head;
+        }
+    }
+    return into;
+}
+
+// Erases the blocks spliceStraightLines emptied into another. The caller invalidates the
+// analysis cache.
+static void eraseSpliced(CFG& cfg, const FlatMap<CFGBlock*, CFGBlock*>& into) {
+    FlatSet<BasicBlock*> dead;
+    for (auto& [gone, kept] : into) dead.insert(gone->irBlock);
+    cfgEraseBlocks(cfg, dead);
+    CFG_DEBUG_PRINT("CfgMerge", "%s: merged %zu block(s) into predecessor\n",
+                    cfg.function->name.c_str(), dead.size());
+}
+
+bool mergeBlockIntoPredecessor(CFG& cfg) {
+    if (!cfg.function || cfg.function->blocks.size() < 2) return false;
+    const auto into = spliceStraightLines(cfg);
+    if (into.empty()) return false;
+    eraseSpliced(cfg, into);
     return true;
 }
 
@@ -852,71 +900,17 @@ bool removeUnreachableSSA(CFG& cfg) {
 // B carries no phi (1-pred block); B's SUCCESSOR phis have their incoming edge
 // renamed B->P (applied to the snapshot before B is freed), then all phis realign.
 bool mergeBlockIntoPredecessorSSA(CFG& cfg) {
-    Function* fn = cfg.function;
-    if (!fn || fn->blocks.size() < 2) return false;
-    BasicBlock* entry = fn->blocks.front().get();
-    const bool DBG = cfgDebugActive();
+    if (!cfg.function || cfg.function->blocks.size() < 2) return false;
     auto caps = cfgSnapshotPhis(cfg);
-
-    FlatSet<BasicBlock*> dead, touched;
-    FlatMap<CFGBlock*, CFGBlock*> remap;   // merged B -> surviving P
-    for (auto& cb : cfg.blocks) {
-        CFGBlock* B = cb.get();
-        CFGBlock* P = straightLinePredecessor(B, entry);
-        if (!P) continue;
-        // From here B is a single-entry straight-line continuation of P; trace the
-        // remaining accept/skip decisions (producer side of the pass).
-        if (touched.count(P->irBlock) || touched.count(B->irBlock)) {
-            if (DBG) CFG_DEBUG_PRINT("CfgSimplifySSA", "  %s<-%s SKIP(touched)\n", blockId(P).c_str(), blockId(B).c_str());
-            continue;
-        }
-        // A latch B that branches back to its header P fuses too: P becomes a single-block
-        // loop, its phis reading their own block's values on the back edge -- the shape full
-        // unrolling already makes. A fixed-width body's last lane then joins the others, which
-        // an SLP tree, one block's, needs.
-        bool bHasPhi = false;
-        for (auto& in : B->irBlock->instructions)
-            if (in.op == OpRegistry::PHI) { bHasPhi = true; break; }
-        if (bHasPhi) {   // well-formed SSA: a 1-pred block has no phi
-            if (DBG) CFG_DEBUG_PRINT("CfgSimplifySSA", "  %s<-%s SKIP(B has phi)\n", blockId(P).c_str(), blockId(B).c_str());
-            continue;
-        }
-        auto& pi = P->irBlock->instructions;
-        if (pi.empty() || pi.back().op != Op::X86_JMP || pi.back().targetBlock != B->irBlock)
-            continue;
-        // trailing `jmp B` must be P's ONLY control-flow instruction (see Tier B).
-        bool cleanPred = true;
-        for (size_t i = 0; i + 1 < pi.size(); ++i) {
-            Op op = pi[i].op;
-            if (op == Op::X86_JMP || op == Op::X86_RET || isFusedJcc(op) ||
-                (op >= Op::X86_JE && op <= Op::X86_JNS) ||
-                op == OpRegistry::SWITCH_BR || op == OpRegistry::RETURN ||
-                op == OpRegistry::TAIL_JMP) { cleanPred = false; break; }
-        }
-        if (!cleanPred) {
-            if (DBG) CFG_DEBUG_PRINT("CfgSimplifySSA", "  %s<-%s SKIP(P has earlier branch)\n", blockId(P).c_str(), blockId(B).c_str());
-            continue;
-        }
-        if (DBG) CFG_DEBUG_PRINT("CfgSimplifySSA", "  %s<-%s MERGE (B succs=%zu)\n",
-                                 blockId(P).c_str(), blockId(B).c_str(), B->successors.size());
-        pi.pop_back();                                   // drop `jmp B`
-        pi.insert(pi.end(), B->irBlock->instructions.begin(),
-                  B->irBlock->instructions.end());       // splice B onto P
-        remap[B] = P;
-        dead.insert(B->irBlock);
-        touched.insert(P->irBlock);
-        touched.insert(B->irBlock);
-    }
-    if (dead.empty()) return false;
+    const auto into = spliceStraightLines(cfg);
+    if (into.empty()) return false;
 
     // Rename each merged block's identity (B->P) in the phi snapshots BEFORE B is
     // freed, so a successor phi attributes B's incoming value to P after realign.
-    cfgRekeyPhiPreds(caps, remap);
+    cfgRekeyPhiPreds(caps, into);
 
-    cfgEraseBlocks(cfg, dead);
+    eraseSpliced(cfg, into);
     realignSsaPhis(cfg, caps);
-    CFG_DEBUG_PRINT("CfgSimplifySSA", "%s: merged %zu block(s) into predecessor\n",
-                    fn->name.c_str(), dead.size());
     return true;
 }
 
@@ -1082,22 +1076,24 @@ static bool dissolveOffsets(CFG& cfg) {
     Function* fn = cfg.function;
     if (!on || !fn) return false;
     struct Site { CFGBlock* B; size_t idx; };
-    VRegMap<std::vector<Site>> readers;   // one entry per reading instruction
-    VRegList scratch;
-    for (auto& cb : cfg.blocks) {
-        if (!cb->irBlock || !cb->reachable) continue;
-        const InstrVec& ins = cb->irBlock->instructions;
-        for (size_t i = 0; i < ins.size(); ++i) {
-            scratch.clear();
-            InstrAccess::getUses(ins[i], scratch);
-            for (size_t k = 0; k < scratch.size(); ++k) {
-                const VReg u = scratch[k];
-                if (u == NO_REG || std::find(scratch.begin(), scratch.begin() + k, u) != scratch.begin() + k)
-                    continue;
-                readers[u].push_back({ cb.get(), i });
+    VRegLists<Site> readers;   // one entry per reading instruction
+    auto indexReaders = [&] {
+        VRegList scratch;
+        for (auto& cb : cfg.blocks) {
+            if (!cb->irBlock || !cb->reachable) continue;
+            const InstrVec& ins = cb->irBlock->instructions;
+            for (size_t i = 0; i < ins.size(); ++i) {
+                scratch.clear();
+                InstrAccess::getUses(ins[i], scratch);
+                for (size_t k = 0; k < scratch.size(); ++k) {
+                    const VReg u = scratch[k];
+                    if (u == NO_REG || std::find(scratch.begin(), scratch.begin() + k, u) != scratch.begin() + k)
+                        continue;
+                    readers.push(u, { cb.get(), i });
+                }
             }
         }
-    }
+    };
     // Only ZF is read before the flags die: in this block, or past its end in no successor.
     auto onlyZfRead = [&](const CFGBlock& B, size_t at) {
         const InstrVec& ins = B.irBlock->instructions;
@@ -1118,9 +1114,7 @@ static bool dissolveOffsets(CFG& cfg) {
         std::vector<VReg> work{ v0 };
         for (size_t wi = 0; wi < work.size() && wi < 64; ++wi) {
             const VReg v = work[wi];
-            auto it = readers.find(v);
-            if (it == readers.end()) continue;
-            for (const Site& s : it->second) {
+            for (const Site& s : readers.of(v)) {
                 const Instruction& r = s.B->irBlock->instructions[s.idx];
                 if (r.op == Op::MOVX_RR && r.rs1 == v) return true;
                 if (memBasePos(r.op) != MemBasePos::None) {
@@ -1134,21 +1128,21 @@ static bool dissolveOffsets(CFG& cfg) {
         }
         return false;
     };
-    bool changed = false;
+    bool changed = false, indexed = false;
     for (auto& cb : cfg.blocks) {
         if (!cb->irBlock || !cb->reachable) continue;
         for (const Instruction& t : cb->irBlock->instructions) {
             if ((t.op != Op::ADD_RI && t.op != Op::SUB_RI) || t.isRdFP() || t.size == 0 ||
                 t.size > 8 || !x64::isVirtualReg(t.rd) || !x64::isVirtualReg(t.rs1))
                 continue;
+            // At the first candidate, so before any rewrite.
+            if (!indexed) { indexed = true; indexReaders(); }
             // t's names: t and every value copy of it, recursively (TRE leaves
             // `mov v28, v25 ; sub v29, v28, 1`). The copies are not readers; their readers are.
             std::vector<VReg> names{ t.rd };
             std::vector<Site> sites;
             for (size_t ni = 0; ni < names.size(); ++ni) {
-                auto rn = readers.find(names[ni]);
-                if (rn == readers.end()) continue;
-                for (const Site& s : rn->second) {
+                for (const Site& s : readers.of(names[ni])) {
                     const Instruction& u = s.B->irBlock->instructions[s.idx];
                     if (InstrAccess::valueCopySource(*fn, u) == names[ni] && x64::isVirtualReg(u.rd) &&
                         std::find(names.begin(), names.end(), u.rd) == names.end()) {
@@ -1172,7 +1166,7 @@ static bool dissolveOffsets(CFG& cfg) {
                 // A dead pure reader reads nothing -- the copies TRE leaves behind
                 // (`mov v24, v37`) before the DCE that would remove them.
                 const VReg ud = InstrAccess::getDef(u);
-                if (InstrAccess::isPure(u.op) && x64::isVirtualReg(ud) && !readers.count(ud)) continue;
+                if (InstrAccess::isPure(u.op) && x64::isVirtualReg(ud) && readers.empty(ud)) continue;
                 const bool isCmp = (u.op == Op::CMP_RI && isName(u.rs1)) ||
                                    (u.op == Op::TEST_RR && isName(u.rs1) && u.rs2 == u.rs1);
                 const bool isAdd = (u.op == Op::ADD_RI || u.op == Op::SUB_RI) && isName(u.rs1) &&

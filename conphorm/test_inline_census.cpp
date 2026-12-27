@@ -473,3 +473,92 @@ TEST_CASE("InlineGrowth: a leaf in a loop expands past the limit, a body with ca
     CHECK_FALSE(functionHasCall(fn, "hot@int"));
     CHECK_FALSE(functionHasCall(fn, "wrap@int"));
 }
+
+// A statement that always leaves its loop runs once per entry of the loop, so a call in it is
+// no per-iteration call. `early` is worth expanding at a hot site only, so whether its call is
+// still there says how the site was priced: kept outside every loop (`once`) and where the
+// statement leaves the last loop around it; expanded where control comes back, by a `continue`,
+// a further trip of an outer loop, or a `return` that lands in the caller's loop.
+TEST_CASE("InlineCensus: a call in a statement that leaves its loop is not a per-iteration call",
+          "[inline][loops]") {
+    const char* src = R"(
+        #noinline function later(int x) -> int { return x * 3; }
+        function early(int x) -> int {
+            int y = x * 5 + 3;
+            if (y > 40) { y -= x; }
+            if (y % 7 == 3) { y += 11; }
+            return later(y) + x;
+        }
+        #noinline function once(int n) -> int { return early(n); }
+        #noinline function at_return(int n) -> int {
+            for 0..n : i { if (i == 7) { return early(i); } }
+            return 0;
+        }
+        #noinline function at_break(int n) -> int {
+            int r = 0;
+            for 0..n : i { if (i == 7) { r = early(i); break; } }
+            return r;
+        }
+        #noinline function outer_break(int n) -> int {
+            int r = 0;
+            outer: for 0..n : i {
+                for 0..n : j { if (i * j == 6) { r = early(j); break outer; } }
+            }
+            return r;
+        }
+        #noinline function each_time(int n) -> int {
+            int r = 0;
+            for 0..n : i { r += early(i); }
+            return r;
+        }
+        #noinline function at_continue(int n) -> int {
+            int r = 0;
+            for 0..n : i { if (i < 3) { r += early(i); continue; } ++r; }
+            return r;
+        }
+        #noinline function inner_break(int n) -> int {
+            int r = 0;
+            for 0..n : i {
+                for 0..n : j { if (j == i) { r += early(j); break; } }
+            }
+            return r;
+        }
+        #inline function search(int n) -> int {
+            for 0..n : i { if (i == 2) { return early(i); } }
+            return 0;
+        }
+        #noinline function inlined_return(int n) -> int {
+            int r = 0;
+            for 0..n : i { r += search(i); }
+            return r;
+        }
+        function main() -> int {
+            const int first3 = early(0) + early(1) + early(2);
+            int bad = 0;
+            if (once(5) != early(5)) { bad |= 1; }
+            if (at_return(9) != early(7) || at_return(7) != 0) { bad |= 2; }
+            if (at_break(9) != early(7) || at_break(7) != 0) { bad |= 4; }
+            if (outer_break(9) != early(6)) { bad |= 8; }
+            if (each_time(3) != first3) { bad |= 16; }
+            if (at_continue(5) != first3 + 2) { bad |= 32; }
+            if (inner_break(3) != first3) { bad |= 64; }
+            if (inlined_return(5) != early(2) * 2) { bad |= 128; }
+            return bad;
+        }
+    )";
+    Runtime rt;
+    IR* ir = runZeroThenIR(rt, src);
+    if (!testAutoInlines()) return;   // -O0 and the [no-inline] gate config expand nothing
+    for (const char* name : {"once", "at_return", "at_break", "outer_break"}) {
+        INFO(name);
+        Function* fn = findFunctionByName(ir, name);
+        REQUIRE(fn);
+        CHECK(functionHasCall(fn, "early@int"));
+    }
+    for (const char* name : {"each_time", "at_continue", "inner_break", "inlined_return"}) {
+        INFO(name);
+        Function* fn = findFunctionByName(ir, name);
+        REQUIRE(fn);
+        CHECK_FALSE(functionHasCall(fn, "early@int"));
+    }
+}

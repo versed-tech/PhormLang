@@ -86,7 +86,7 @@
 #include <transphorm/cfg/transforms/load_cse.h>
 #include <transphorm/cfg/transforms/loop_carried_load.h>
 #include <transphorm/cfg/transforms/loop_deletion.h>           // rewriteLoopExitValues + deleteDeadLoops
-#include <transphorm/cfg/transforms/loop_idiom.h>             // formFillIdioms (strided store -> MEM_FILL)
+#include <transphorm/cfg/transforms/loop_idiom.h>             // formLoopIdioms (fill, copy and mask-build loops)
 #include <transphorm/cfg/transforms/loop_invariance.h>         // the ONE invariance/preheader definition
 #include <transphorm/cfg/transforms/loop_peel.h>               // peelLoopsToEliminateCompares
 #include <transphorm/cfg/transforms/loop_rotate_ssa.h>         // rotateExitingHeaders
@@ -1111,9 +1111,10 @@ PhysRegSet siteClobbers(const Function* fn, const Instruction& in, AnalysisManag
     if (file == RegCls::Gpr && !call) return inphorm::implicitDefs(in.core()).onlyFile(RegCls::Gpr);
     const CallableInfo* ct = (in.op == OpRegistry::CALL) ? in.callTarget : nullptr;
     auto decide = [&](PhysRegSet clobbers, const char* why) {
-        compileTrace("[refine] site in '%s' file=%s callee='%s' clobbers=%s (%s)",
-                     fn ? fn->name.c_str() : "?", regFileName(file),
-                     ct ? ct->mangledName.c_str() : "<indirect>", regSetText(clobbers).c_str(), why);
+        if (compileTraceOn())
+            compileTrace("[refine] site in '%s' file=%s callee='%s' clobbers=%s (%s)",
+                         fn ? fn->name.c_str() : "?", regFileName(file),
+                         ct ? ct->mangledName.c_str() : "<indirect>", regSetText(clobbers).c_str(), why);
         if (const char* name = constraintTraceFn(fn))
             fprintf(stderr, "[SITE-CLOBBER] %s file=%s `%s` clobbers %s (%s)\n", name, regFileName(file),
                     renderInstr(in).c_str(), regSetText(clobbers).c_str(), why);
@@ -1213,7 +1214,7 @@ void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
             // held in a callee-saved register or spilled around it unless the callee's mask frees
             // a volatile one. Per site (block, index) so repeated rounds count once.
             const CallableInfo* ct = instrs[i].op == OpRegistry::CALL ? instrs[i].callTarget : nullptr;
-            if (call)
+            if (call && compileTraceOn())
                 compileTrace("[across] site in '%s' b%u:%zu callee='%s.%s' file=%s live=%zu clobbers=%s",
                              fn->name.c_str(), blk->id, i, ct ? ct->module.c_str() : "?",
                              ct ? ct->mangledName.c_str() : "<indirect>", regFileName(file), crossing,
@@ -8057,29 +8058,100 @@ static bool rematChainKey(const InstrVec& chain, const Function* fn, std::string
     return true;
 }
 
-static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
-    std::optional<cfg_pass_timer::Scope> phase;
-    phase.emplace("RematHoist::Maps");
+// A rematerializable value defined in loop `L`, with its chain (root first), that the hoist
+// may move to `ph`.
+struct RematHoistCand { CFGBlock* ph; LoopInfo* L; bool xmm; InstrVec chain; };
+
+// The candidates of `loops`, longest chain first. A chain leaf (e.g. the `MOVQ_XR` lift) has a
+// LONGER chain than its own intermediates (e.g. the feeding `MOV_RI`), so leaf-first ensures
+// the leaf claims its whole in-loop chain before an intermediate is considered as its own
+// (shorter) standalone candidate -- otherwise the intermediate hoists alone and the leaf,
+// finding it claimed, is left in the loop (and then folded back in).
+static std::vector<RematHoistCand> collectRematHoistCands(CFG& cfg, const std::vector<LoopInfo*>& loops) {
+    CFG_PASS_TIME("RematHoist::Collect");
+    const Function* fn = cfg.function;
     const DefInstrMap defOf = buildDefInstrMap(cfg);
-    const DefBlockMap defBlk = buildDefBlockMap(cfg);
-    // value -> the blocks whose PHIs read it, for the loop-phi-use gate below.
-    VRegMap<std::vector<CFGBlock*>> phiUseBlocks;
-    for (auto& blk : cfg.blocks) {
-        if (!blk->reachable || !blk->irBlock) continue;
-        for (auto& in : blk->irBlock->instructions)
-            if (in.op == OpRegistry::PHI)
-                for (VReg a : in.callArgs) if (a != NO_REG) phiUseBlocks[a].push_back(blk.get());
+    const DefLookup defAt = defLookupOf(defOf);
+    // value -> the blocks whose PHIs read it, for the loop-phi-use gate below; built at the
+    // first value that reaches it.
+    std::optional<VRegMap<std::vector<CFGBlock*>>> phiUseBlocks;
+    auto phiReaders = [&](VReg v) -> const std::vector<CFGBlock*>* {
+        if (!phiUseBlocks) {
+            phiUseBlocks.emplace();
+            for (auto& blk : cfg.blocks) {
+                if (!blk->reachable || !blk->irBlock) continue;
+                for (auto& in : blk->irBlock->instructions)
+                    if (in.op == OpRegistry::PHI)
+                        for (VReg a : in.callArgs) if (a != NO_REG) (*phiUseBlocks)[a].push_back(blk.get());
+            }
+        }
+        auto it = phiUseBlocks->find(v);
+        return it == phiUseBlocks->end() ? nullptr : &it->second;
+    };
+    std::vector<RematHoistCand> cands;
+    for (LoopInfo* L : loops) {
+        CFGBlock* ph = loopEntryPred(L);
+        if (!ph || !ph->irBlock) continue;
+        for (CFGBlock* B : L->blocks) {
+            if (!B->reachable || !B->irBlock) continue;
+            for (auto& in : B->irBlock->instructions) {
+                VReg d = InstrAccess::getDef(in);
+                // Constant roots only: the hoist runs before the parameter fact exists, and
+                // budgets a hoisted recompute as free, which a load is not.
+                if (d == NO_REG || !isRematerializable(d, defAt, /*argSlots=*/nullptr, 0)) continue;
+                // The hoist budgets GPR and XMM seats; a mask stays where it is (it
+                // recomputes in one k instruction).
+                if (InstrAccess::isMaskVirtual(d, fn)) continue;
+                InstrVec chain;
+                if (!collectRematChain(d, defAt, /*argSlots=*/nullptr, chain)) continue;
+                // A chain member that defines a PHYSICAL register is not safe to
+                // lift. The "rematerializable => loop-invariant, so hoisting is
+                // unconditionally correct" argument above rests on SSA: a virtual
+                // has exactly one def, so moving it cannot skip a redefinition.
+                // Physregs are NOT in SSA here -- the same one is defined at every
+                // pin site -- so the loop may well redefine it after the hoisted
+                // def. The `in(rax, x)` marshal COPY into a loop's `#asm` is
+                // exactly that: hoisting it left `LOCK XADD [rcx], rax` reading
+                // rax from before the loop while the XADD itself overwrote rax
+                // each iteration, so every iteration after the first operated on
+                // the previous iteration's result.
+                bool definesPhys = false;
+                for (const auto& ci : chain) {
+                    VReg cd = InstrAccess::getDef(ci);
+                    if (cd != NO_REG && !x64::isVirtualReg(cd)) { definesPhys = true; break; }
+                }
+                if (definesPhys) continue;
+                // NOT a value a PHI in this loop reads (LLVM MachineLICM's "won't hoist cheap
+                // instr with loop PHI use"): the phi edge moves it every iteration either
+                // way, so hoisting only trades an immediate for a copy and holds a register
+                // across the loop -- and the post-RA FSM threader keys on that immediate.
+                // state_machine's four state constants hoisted this way left it threading nothing.
+                static const bool keepLoopPhiConsts = kRematHoistLoopPhi.asBool();
+                if (keepLoopPhiConsts) {
+                    bool loopPhiUse = false;
+                    if (const std::vector<CFGBlock*>* readers = phiReaders(d))
+                        for (CFGBlock* ub : *readers) if (blockInLoop(ub, L)) { loopPhiUse = true; break; }
+                    if (loopPhiUse) {
+                        CFG_DEBUG_PRINT("RematHoist", "  keep in loop %s (a loop phi reads it): %s\n",
+                                        blockId(L->header).c_str(), renderInstr(in).c_str());
+                        continue;
+                    }
+                }
+                cands.push_back({ph, L, InstrAccess::isXmmVirtual(d, fn), std::move(chain)});
+            }
+        }
     }
+    std::sort(cands.begin(), cands.end(),
+              [](const RematHoistCand& a, const RematHoistCand& b) { return a.chain.size() > b.chain.size(); });
+    return cands;
+}
+
+static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
     Function* fn = cfg.function;
 
     struct Hoist { CFGBlock* ph; InstrVec chain; };
     std::vector<Hoist> hoists;
     VRegSet claimed;
-
-    std::vector<LoopInfo*> loops;
-    for (auto& Lp : cfg.loops) if (Lp && Lp->header) loops.push_back(Lp.get());
-    std::sort(loops.begin(), loops.end(),
-              [](LoopInfo* a, LoopInfo* b) { return a->depth() < b->depth(); });
 
     // ---- Cost-model gate 1: skip call-containing loops. A loop with a
     // full-clobber CALL forces hoisted (loop-live) values into callee-saved
@@ -8095,6 +8167,49 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
         }
         return false;
     };
+    // Gate 1 as a count (remat-hoist-across-calls): a hoisted value is live across every
+    // call in its loop, so it needs a callee-saved register there -- a prologue save, not a
+    // per-iteration cost, while one is free. Free means past the values already live
+    // across the loop's worst call. The per-class maximum over the loop's full-clobber calls.
+    static const bool acrossCalls = kRematHoistAcrossCalls.asBool();
+
+    std::vector<LoopInfo*> loops;
+    for (auto& Lp : cfg.loops)
+        if (Lp && Lp->header && (acrossCalls || !loopHasClobberCall(Lp.get()))) loops.push_back(Lp.get());
+    if (loops.empty()) return 0;
+    std::sort(loops.begin(), loops.end(),
+              [](LoopInfo* a, LoopInfo* b) { return a->depth() < b->depth(); });
+
+    // The candidates before the pressure they are weighed against: liveness and each loop's
+    // peak are most of the pass, and only a loop with something to hoist needs them.
+    const std::vector<RematHoistCand> cands = collectRematHoistCands(cfg, loops);
+    if (cands.empty()) return 0;
+    std::optional<cfg_pass_timer::Scope> phase;
+    // RESERVE, so this hoist does not spend the last register on the
+    // cheapest possible win. The pressure gate below asks only "will this cause a
+    // SPILL", and by that test it is right to hoist down to exactly k. But
+    // every later pass that wants one register then finds none, and what it
+    // wanted may be worth far more than what was bought here: a hoisted
+    // MOV_RI saves one `mov r, imm` per iteration, while LoadCSE's
+    // cross-block pair saves a LOAD per iteration.
+    //
+    // binary_search is that case exactly -- 3 chains hoisted take its inner
+    // loop to 14/14, and LoadCSE then declines a redundant `a[mid]` because
+    // `peak + 1 > budget`. Neither pass is wrong on its own terms; they are
+    // bidding for the same register with no shared price.
+    //
+    // Default 0: this is a knob to measure
+    // with, not a silent policy change.
+    static const int reserve = std::max(kRematHoistReserve.asInt(), 0);
+    const int kGpr = std::max(x64::gprColorCount(fn->useRspAddressing) - reserve, 0);
+    const int kXmm = std::max(static_cast<int>(xmmPressureBudget()) - reserve, 0);
+    // Per loop with a candidate, the peaks that decide it: k in each class it has one of. A
+    // peak that has reached k declines them all, whatever it goes on to.
+    FlatMap<LoopInfo*, PressureBudget> enoughOf;
+    for (const RematHoistCand& c : cands) {
+        PressureBudget& e = enoughOf.try_emplace(c.L, PressureBudget{.gpr = 0, .xmm = 0, .mask = 0}).first->second;
+        (c.xmm ? e.xmm : e.gpr) = static_cast<uint32_t>(c.xmm ? kXmm : kGpr);
+    }
 
     // ---- Cost-model gate 2: per-loop, per-class register PEAK from current
     // liveness. The hoist makes its result loop-live, raising every program
@@ -8116,11 +8231,7 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
     // it -- depends on pressure the passes after this one create, so it is not knowable here.
     // Physical registers ARE counted (an `#asm` pin holds its register as surely as a vreg).
     FlatMap<LoopInfo*, std::pair<int,int>> peakOf;  // (gpr, xmm)
-    // Gate 1 as a count (remat-hoist-across-calls): a hoisted value is live across every
-    // call in its loop, so it needs a callee-saved register there -- a prologue save, not a
-    // per-iteration cost, while one is free. Free means past the values already live
-    // across the loop's worst call. The per-class maximum over the loop's full-clobber calls.
-    static const bool acrossCalls = kRematHoistAcrossCalls.asBool();
+    // Gate 1's count, for a loop with calls: the most values live across one of them.
     FlatMap<LoopInfo*, std::pair<int,int>> acrossOf;  // (gpr, xmm)
     // Per file (gpr, xmm), the colours none of the loop's calls clobber: callee-saved, and under
     // PHORM_IPA_CLOBBER also the volatile ones a known callee leaves alone (the colourer
@@ -8128,11 +8239,15 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
     FlatMap<LoopInfo*, std::pair<int,int>> keptOf;
     if (live) {
         for (LoopInfo* L : loops) {
+            auto want = enoughOf.find(L);
+            if (want == enoughOf.end()) continue;
             const bool calls = loopHasClobberCall(L);
-            if (calls && !acrossCalls) continue;  // skipped wholesale below
-            const PressureResult pr = loopPeakPressure(cfg, L->blocks, live.get(), regional2,
-                                                       /*discountTransit=*/false,
-                                                       /*countPhysical=*/true);
+            PressurePolicy pol;
+            pol.region = &L->blocks;
+            pol.addDefAtPoint = false;
+            pol.countPhysical = true;
+            if (!cfgDebugActive()) pol.enough = &want->second;   // the trace prints the true peak
+            const PressureResult pr = computePressure(cfg, fn, live.get(), regional2, PressureBudget{}, pol);
             peakOf[L] = {static_cast<int>(pr.peakGpr), static_cast<int>(pr.peakXmm)};
             std::pair<int,int> across{0, 0};
             if (calls) {
@@ -8175,77 +8290,9 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
                             across.first, across.second, keptOf[L].first, keptOf[L].second);
         }
     }
-    const int kGpr = x64::gprColorCount(cfg.function->useRspAddressing);
-    const int kXmm = static_cast<int>(xmmPressureBudget());
 
-    // Collect every rematerializable def in a loop with its full chain, THEN
-    // process longest-chain-first. A chain leaf (e.g. the `MOVQ_XR` lift) has a
-    // LONGER chain than its own intermediates (e.g. the feeding `MOV_RI`), so
-    // leaf-first ensures the leaf claims its whole in-loop chain before an
-    // intermediate is considered as its own (shorter) standalone candidate —
-    // otherwise the intermediate hoists alone and the leaf, finding it claimed,
-    // is left in the loop (and then folded back in).
-    struct Cand { CFGBlock* ph; LoopInfo* L; bool xmm; InstrVec chain; };
-    std::vector<Cand> cands;
-    phase.emplace("RematHoist::Collect");
-    for (LoopInfo* L : loops) {
-        CFGBlock* ph = loopEntryPred(L);
-        if (!ph || !ph->irBlock) continue;
-        // Cost-model gate 1: a loop with calls only with its across-call count measured.
-        if (loopHasClobberCall(L) && (!acrossCalls || !acrossOf.count(L))) continue;
-        for (CFGBlock* B : L->blocks) {
-            if (!B->reachable || !B->irBlock) continue;
-            for (auto& in : B->irBlock->instructions) {
-                VReg d = InstrAccess::getDef(in);
-                // Constant roots only: the hoist runs before the parameter fact exists, and
-                // budgets a hoisted recompute as free, which a load is not.
-                if (d == NO_REG || !isRematerializable(d, defLookupOf(defOf), /*argSlots=*/nullptr, 0)) continue;
-                // The hoist budgets GPR and XMM seats; a mask stays where it is (it
-                // recomputes in one k instruction).
-                if (InstrAccess::isMaskVirtual(d, fn)) continue;
-                InstrVec chain;
-                if (!collectRematChain(d, defLookupOf(defOf), /*argSlots=*/nullptr, chain)) continue;
-                // A chain member that defines a PHYSICAL register is not safe to
-                // lift. The "rematerializable => loop-invariant, so hoisting is
-                // unconditionally correct" argument above rests on SSA: a virtual
-                // has exactly one def, so moving it cannot skip a redefinition.
-                // Physregs are NOT in SSA here -- the same one is defined at every
-                // pin site -- so the loop may well redefine it after the hoisted
-                // def. The `in(rax, x)` marshal COPY into a loop's `#asm` is
-                // exactly that: hoisting it left `LOCK XADD [rcx], rax` reading
-                // rax from before the loop while the XADD itself overwrote rax
-                // each iteration, so every iteration after the first operated on
-                // the previous iteration's result.
-                bool definesPhys = false;
-                for (const auto& ci : chain) {
-                    VReg cd = InstrAccess::getDef(ci);
-                    if (cd != NO_REG && !x64::isVirtualReg(cd)) { definesPhys = true; break; }
-                }
-                if (definesPhys) continue;
-                // NOT a value a PHI in this loop reads (LLVM MachineLICM's "won't hoist cheap
-                // instr with loop PHI use"): the phi edge moves it every iteration either
-                // way, so hoisting only trades an immediate for a copy and holds a register
-                // across the loop -- and the post-RA FSM threader keys on that immediate.
-                // state_machine's four state constants hoisted this way left it threading nothing.
-                static const bool keepLoopPhiConsts = kRematHoistLoopPhi.asBool();
-                if (keepLoopPhiConsts) {
-                    bool loopPhiUse = false;
-                    auto pit = phiUseBlocks.find(d);
-                    if (pit != phiUseBlocks.end())
-                        for (CFGBlock* ub : pit->second) if (blockInLoop(ub, L)) { loopPhiUse = true; break; }
-                    if (loopPhiUse) {
-                        CFG_DEBUG_PRINT("RematHoist", "  keep in loop %s (a loop phi reads it): %s\n",
-                                        blockId(L->header).c_str(), renderInstr(in).c_str());
-                        continue;
-                    }
-                }
-                cands.push_back({ph, L, InstrAccess::isXmmVirtual(d, fn), std::move(chain)});
-            }
-        }
-    }
-    std::sort(cands.begin(), cands.end(),
-              [](const Cand& a, const Cand& b) { return a.chain.size() > b.chain.size(); });
     phase.emplace("RematHoist::Choose");
+    const DefBlockMap defBlk = buildDefBlockMap(cfg);
 
     // A chain identical to one already hoisted into the same preheader computes the
     // same value, so its in-loop members are renamed onto that chain's defs rather
@@ -8299,23 +8346,7 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
         // candidate's marginal pressure cost is +1 in c.xmm's class.
         const int peak = c.xmm ? peakOf[c.L].second : peakOf[c.L].first;
         int& hoisted   = c.xmm ? hoistedOf[c.L].second : hoistedOf[c.L].first;
-        // RESERVE, so this hoist does not spend the last register on the
-        // cheapest possible win. The gate below asks only "will this cause a
-        // SPILL", and by that test it is right to hoist down to exactly k. But
-        // every later pass that wants one register then finds none, and what it
-        // wanted may be worth far more than what was bought here: a hoisted
-        // MOV_RI saves one `mov r, imm` per iteration, while LoadCSE's
-        // cross-block pair saves a LOAD per iteration.
-        //
-        // binary_search is that case exactly -- 3 chains hoisted take its inner
-        // loop to 14/14, and LoadCSE then declines a redundant `a[mid]` because
-        // `peak + 1 > budget`. Neither pass is wrong on its own terms; they are
-        // bidding for the same register with no shared price.
-        //
-        // Default 0: this is a knob to measure
-        // with, not a silent policy change.
-        static const int reserve = kRematHoistReserve.asInt();
-        const int k    = (c.xmm ? kXmm : kGpr) - (reserve > 0 ? reserve : 0);
+        const int k    = c.xmm ? kXmm : kGpr;
         if (peak + hoisted >= k) {
             CFG_DEBUG_PRINT("RematHoist",
                 "  decline hoist into %s: peak %d + hoisted %d >= k %d "
@@ -9458,6 +9489,36 @@ static void followAdvanceCycle(Instruction& advI, VReg phiResult, SsaUseMap& use
             }
 }
 
+// Could walkIvUses meet an extension of `iv`, whatever SCEV proves of the values between? It
+// follows sums, constant offsets and copies from the phi and the increment, so without an
+// extension on one of those the IV has nothing to widen for.
+static bool ivReachesExtension(const LoopIV& iv, VReg advRd, const SsaUseMap& usesOf) {
+    std::vector<VReg> work{iv.phiResult, advRd};
+    VRegSet seen{iv.phiResult, advRd};
+    while (!work.empty()) {
+        const VReg v = work.back();
+        work.pop_back();
+        auto uit = usesOf.find(v);
+        if (uit == usesOf.end()) continue;
+        for (const Instruction* U : uit->second) {
+            if (U->op == Op::MOVX_RR && U->rs1 == v) return true;
+            const bool carries = U->op == Op::ADD_RR || U->op == Op::ADD_RI || U->op == Op::SUB_RI ||
+                                 InstrAccess::copySource(*U) == v;
+            if (carries && x64::isVirtualReg(U->rd) && seen.insert(U->rd).second) work.push_back(U->rd);
+        }
+    }
+    return false;
+}
+
+// The real incremented value of `iv`: the ADD's result (iv.stepped may be a MOVX of it -- a
+// narrow IV carried as a widened value in the cycle). NO_REG when the increment is not known.
+static VReg ivAdvanceResult(const LoopIV& iv) {
+    if (!iv.advance || !iv.advance->irBlock || iv.advanceIdx < 0 ||
+        static_cast<size_t>(iv.advanceIdx) >= iv.advance->irBlock->instructions.size())
+        return NO_REG;
+    return iv.advance->irBlock->instructions[static_cast<size_t>(iv.advanceIdx)].rd;
+}
+
 // SEED the widened chain in the preheader, BEFORE any mutation, so
 // every bail here leaves the IR untouched. False when it bails.
 //
@@ -9563,19 +9624,12 @@ static size_t widenAffineIVs(CFG& cfg, AnalysisManager& am, LoopScope scope) {
     if (!fn) return 0;
     am.getResult<LoopAnalysis>(cfg);
 
-    // Widen-safety PROOFS route through SCEV: a widen-safe
-    // IV is a proven no-wrap, non-negative affine recurrence; an address ADD's
-    // other operand must likewise be provably non-negative. This function keeps
-    // only the mechanical IR rewrite; ScalarEvolution also proves the
-    // symbolic-int-bound `while (j < nlen)` shape.
-    auto sev = am.getResult<ScalarEvolutionAnalysis>(cfg);
-
     // Every affine IV across all loops (collectAffineIVs = the shared IR-STRUCTURE
     // recognizer: gives the phi + increment site the rewrite walks; the proof is
     // SCEV's).
     //
-    // COLLECTED BEFORE the SCEV freeze below, so a function with nothing to widen
-    // pays no SCEV at all. The freeze walks EVERY DEF IN THE FUNCTION, and SCEV
+    // COLLECTED BEFORE any SCEV, so a function with nothing to widen pays none.
+    // The freeze below walks EVERY DEF IN THE FUNCTION, and SCEV
     // expression size is unbounded (getMul distributes a constant over a flattened
     // Add, so a value at arithmetic depth d can carry 2^d operands): a loop-free
     // 380-line function took 12.8s at depth 8 and failed with `bad allocation` at
@@ -9595,16 +9649,35 @@ static size_t widenAffineIVs(CFG& cfg, AnalysisManager& am, LoopScope scope) {
     // Function-wide use map (strict SSA) -- the rewrite walks uses; defs come from
     // SCEV. Built only once there is an IV to walk.
     SsaUseMap usesOf = buildSsaUseMap(cfg);
+    std::erase_if(allIVs, [&](const LoopIV& iv) {
+        const VReg advRd = ivAdvanceResult(iv);
+        if (advRd != NO_REG && ivReachesExtension(iv, advRd, usesOf)) return false;
+        CFG_DEBUG_PRINT("IndVars", "  skip v%u: no extension of it to delete\n", iv.phiResult.num());
+        return true;
+    });
+    if (allIVs.empty()) return 0;
 
-    // Freeze the SCEV memo at the pre-widening IR: per-IV proofs must reflect the
-    // original recurrences even as this pass mutates op sizes / deletes extensions.
-    for (auto& blk : cfg.blocks) {
-        if (!blk->reachable || !blk->irBlock) continue;
-        for (auto& I : blk->irBlock->instructions) {
-            VReg d = InstrAccess::getDef(I);
-            if (d != NO_REG) (void)sev->getSCEV(d);
+    // Widen-safety PROOFS route through SCEV: a widen-safe
+    // IV is a proven no-wrap, non-negative affine recurrence; an address ADD's
+    // other operand must likewise be provably non-negative. This function keeps
+    // only the mechanical IR rewrite; ScalarEvolution also proves the
+    // symbolic-int-bound `while (j < nlen)` shape.
+    auto sev = am.getResult<ScalarEvolutionAnalysis>(cfg);
+
+    // Freeze the SCEV memo at the pre-widening IR, ahead of the first edit: per-IV proofs must
+    // reflect the original recurrences even as this pass mutates op sizes / deletes extensions.
+    bool frozen = false;
+    auto freezeScev = [&]() {
+        if (frozen) return;
+        frozen = true;
+        for (auto& blk : cfg.blocks) {
+            if (!blk->reachable || !blk->irBlock) continue;
+            for (auto& I : blk->irBlock->instructions) {
+                VReg d = InstrAccess::getDef(I);
+                if (d != NO_REG) (void)sev->getSCEV(d);
+            }
         }
-    }
+    };
 
     // What a derived sum is proven with. The maps name instructions and blocks, which the
     // edits below change in place and never move (the seeds go in after the last IV).
@@ -9645,13 +9718,7 @@ static size_t widenAffineIVs(CFG& cfg, AnalysisManager& am, LoopScope scope) {
         }
         const uint8_t ivBytes = static_cast<uint8_t>(rec->width);
 
-        // The "real" incremented value is the ADD's result (iv.stepped may be a
-        // MOVX of it -- a narrow IV carried as a widened value in the cycle).
-        if (!iv.advance || !iv.advance->irBlock ||
-            iv.advanceIdx < 0 ||
-            static_cast<size_t>(iv.advanceIdx) >= iv.advance->irBlock->instructions.size())
-            continue;
-        VReg advRd = iv.advance->irBlock->instructions[iv.advanceIdx].rd;
+        const VReg advRd = ivAdvanceResult(iv);
         if (advRd == NO_REG) continue;
 
         IvWidenPlan plan;
@@ -9715,6 +9782,7 @@ static size_t widenAffineIVs(CFG& cfg, AnalysisManager& am, LoopScope scope) {
         // early exit does not make the seed matter: ws_skip's skip loops -31% and
         // strfind's char-mismatch loop -6.5% once widened.
 
+        freezeScev();
         if (!seedWideIv(iv, *sev, minter, seeds)) continue;
 
         for (Instruction* I : widenTo64) {
@@ -9767,12 +9835,11 @@ static bool runIndVarWidenPass(CFG& cfg, AnalysisManager& am, LoopScope scope) {
     return widened;
 }
 
-// LSR as a pipeline pass over `scope`'s loops. True when it re-indexed; `didOSR` as
-// runLoopStrengthReduce sets it.
-static bool runLsrPass(CFG& cfg, AnalysisManager& am, LoopScope scope, bool& didOSR) {
+// LSR as a pipeline pass over `scope`'s loops. True when it changed one.
+static bool runLsrPass(CFG& cfg, AnalysisManager& am, LoopScope scope) {
     bool changed = false;
     runSsaPass(PassId::SsaLoopStrengthReduce, cfg, am, [&]() -> bool {
-        const size_t n = runLoopStrengthReduce(cfg, am, didOSR, scope);
+        const size_t n = runLoopStrengthReduce(cfg, am, scope);
         if (n && cfgDebugActive())
             CFG_DEBUG_PRINT("LSR", "%s: re-indexed %zu mem op(s)\n",
                             cfg.function ? cfg.function->name.c_str() : "?", n);
@@ -10845,24 +10912,7 @@ void SsaPipeline::shapeLoopsForUnroll(CFG& cfg, AnalysisManager& am) {
     // loop building a byte-equality bitmask becomes vector compares and a movemask.
     // It runs first and changes the CFG, so the fill idiom then sees fresh analyses.
     if (runLoopIdiom_)
-        runSsaPass(PassId::SsaLoopIdiom, cfg, am, [&]() -> bool {
-            static const bool maskOn = kLoopIdiomMask.asBool();
-            static const bool fillOn = kLoopIdiomFill.asBool();
-            static const bool copyOn = kLoopIdiomCopy.asBool();
-            bool changed = false;
-            if (maskOn || cfgDebugActive()) {
-                if (formMaskBuildIdioms(cfg, am, maskOn) != 0) {
-                    am.invalidate(ChangeKind::Cfg);
-                    changed = true;
-                }
-            }
-            if (fillOn && formFillIdioms(cfg, am) != 0) {
-                am.invalidate(ChangeKind::Cfg);
-                changed = true;
-            }
-            if (copyOn && formCopyIdioms(cfg, am) != 0) changed = true;
-            return changed;
-        });
+        runSsaPass(PassId::SsaLoopIdiom, cfg, am, [&]() -> bool { return formLoopIdioms(cfg, am); });
 
     // 2.096. Scan-loop split (scan_loop_split.h): after the mask idiom has made a window's
     // test one vector compare, give the no-candidate cycle its own innermost loop, so its
@@ -11003,9 +11053,8 @@ void SsaPipeline::unrollAndVectorize(CFG& cfg, AnalysisManager& am, SsaUnrollRec
     if (vectorized && (indvarsBeforeUnroll || ivoptsBeforeUnroll()))
         runIndVarWidenPass(cfg, am, LoopScope::VectorLoops);
     if (vectorized && ivoptsBeforeUnroll()) {
-        bool lsrScalarReduced = false;
         // The address chains LSR replaced, dead before the unroller prices and clones the body.
-        if (runLsrPass(cfg, am, LoopScope::VectorLoops, lsrScalarReduced))
+        if (runLsrPass(cfg, am, LoopScope::VectorLoops))
             runDcePass(PassId::SsaMidDCE, cfg, am);
     }
     unrollSlot(cfg, am, u, PassId::SsaUnroll, nullptr, madeInnermost);
@@ -11666,12 +11715,11 @@ static bool fpLoadFoldOn(bool optDefault) {
 void SsaPipeline::lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRecord& u) {
     const auto& [runLoopUnroll, kGpr, kXmm, didEqExitUnroll, didUnroll, didFullUnroll,
                  didEarlyExitUnroll, madeInnermost, vectorizedMain] = u;
-    bool didOSR = false;   // set by LSR's operator-strength-reduction step (B.1)
     // With IVOPTS run ahead of the unroller, the vector loops keep what it chose: re-pricing an
     // unrolled body charges every copy's indexed access (addrCost x U) against one pointer
     // increment, and at U = 8 traded ger's one shared index for three pointer IVs and a spill.
     const LoopScope lsrScope = ivoptsBeforeUnroll() ? LoopScope::NonVectorLoops : LoopScope::AllLoops;
-    const bool didLsrRewrite = runLsrPass(cfg, am, lsrScope, didOSR);
+    runLsrPass(cfg, am, lsrScope);
 
     // ------------------------------------------------------------------
     // 2.35e. Exit-value replacement then dead-loop deletion.
@@ -11801,7 +11849,11 @@ void SsaPipeline::lsrAndFpFolds(CFG& cfg, AnalysisManager& am, const SsaUnrollRe
     // This is the MachineCSE that runs after LSR in LLVM's pipeline; the CSE in
     // the unroll fixpoint above runs BEFORE LSR and never sees these.
     // CSE leaves COPYs behind, so DCE follows it here as it does there.
-    if ((didUnroll && !didFullUnroll) || didOSR || didLsrRewrite) {
+    //
+    // Every function, not only one the unroller or LSR rewrote: address folding, load
+    // folding, constant propagation and jump threading leave the same dead values and copies
+    // behind them. A pass with nothing changed since it last found nothing does not run.
+    {
         static const bool postLsrCse = kPostLsrCse.asBool();
         if (postLsrCse)
             runSsaPass(PassId::SsaPostUnrollCSE, cfg, am,

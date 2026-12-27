@@ -40,6 +40,7 @@
 #include <transphorm/phorm_runtime.h>    // optLevelToConfig
 
 #include <transphorm/cfg/analyses/reachability.h>
+#include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/pipeline.h>     // runPipeline, PipelineConfig
 #include <transphorm/cfg/transforms/cfg_simplify.h>   // simplifyCfgSSA
@@ -911,4 +912,61 @@ TEST_CASE("cfg-simplify SSA Exec: a two-value end test is one decision per step"
         INFO(blockId(b.get()));
         CHECK_FALSE((onlyTest && staysIn));
     }
+}
+
+// The blocks that only continue the one before them: a single predecessor that has no other
+// successor. Inlining leaves one per expanded body.
+static size_t straightLineLinks(const CFG& cfg) {
+    size_t links = 0;
+    for (auto& b : cfg.blocks)
+        if (b->reachable && b->predecessors.size() == 1 && b->predecessors[0] != b.get() &&
+            b->predecessors[0]->successors.size() == 1)
+            ++links;
+    return links;
+}
+
+// Each call expands to a body ending in a block of its own, so main is a row of them, with a
+// loop whose body is another row.
+static const char* const kInlinedCallsMain = R"(
+    #inline function a(int x) -> int { return x * 3 + 1; }
+    #inline function b(int x) -> int { return a(x) + a(x + 2); }
+    #inline function c(int x) -> int { return b(x) - a(x) + b(x + 1); }
+    function main() -> int {
+        int s = c(1);
+        for (int i = 0; i < 4; ++i) { s += c(i); }
+        return s + b(s);
+    }
+)";
+
+// A row of any length merges whole in one call. Merging one link of it per call would have the
+// driver run every other rule again for each.
+TEST_CASE("cfg-simplify: one call merges a straight line of any length", "[cfg][simplify]") {
+    {
+        Runtime rt;
+        auto cfg = buildCFGForMain(rt, kInlinedCallsMain);
+        REQUIRE(cfg);
+        AnalysisManager am(rt.callables);
+        am.getResult<ReachabilityAnalysis>(*cfg);
+        REQUIRE(straightLineLinks(*cfg) > 4);
+        CHECK(mergeBlockIntoPredecessor(*cfg));
+        CHECK(straightLineLinks(*cfg) == 0);
+        CHECK_FALSE(mergeBlockIntoPredecessor(*cfg));
+    }
+    // The SSA form, the loop's phis following the blocks they read from.
+    Runtime rt;
+    auto cfg = buildSsaCfg(rt, kInlinedCallsMain);
+    REQUIRE(cfg);
+    REQUIRE(straightLineLinks(*cfg) > 4);
+    CHECK(mergeBlockIntoPredecessorSSA(*cfg));
+    CHECK(straightLineLinks(*cfg) == 0);
+    requireValidSsa(*cfg);
+    CHECK_FALSE(mergeBlockIntoPredecessorSSA(*cfg));
+}
+
+TEST_CASE("cfg-simplify Exec: merged rows of inlined calls keep the program's result", "[cfg][simplify][exec]") {
+    // a(x) = 3x + 1, b(x) = 6x + 8, c(x) = 9x + 21: s = 30 + (21 + 30 + 39 + 48) = 168.
+    Runtime rt;
+    auto r = rt.run(kInlinedCallsMain, g_testOptLevel);
+    REQUIRE(r.has_value());
+    CHECK(r.value() == 168 + 6 * 168 + 8);
 }

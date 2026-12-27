@@ -21,7 +21,7 @@
 #include <functional>
 #include <vector>
 
-// The register events computeGenKill reads, in block order from instruction `from`: for
+// The register events gen and kill are read from, in block order from instruction `from`: for
 // each instruction its explicit uses, implicit uses, def and implicit defs, as (reg,
 // isDef), registers below `numVars` only. Gen is a use before any def of that register in
 // the block; kill, a def.

@@ -15,14 +15,14 @@
 //   availIn[B] = Intersection(availOut[P]) for all predecessors P
 //   availOut[B] = gen[B] | (availIn[B] - kill[B])
 //
-// Populates: block->availIn, block->availOut
+// Answers: availableAtEntry (availIn), killedInBlock (kill)
 //
 // Dependencies: ReachabilityAnalysis
 
 #include <inphorm/vreg_map.h>
 
 #include <transphorm/cfg/analysis.h>
-#include <transphorm/cfg/bitvector.h>
+#include <transphorm/cfg/bit_matrix.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <vector>
@@ -126,16 +126,20 @@ public:
                         VReg& right, int64_t& imm, int64_t& disp, int8_t& scale,
                         uint8_t& size, uint32_t& flags);
 
+    // Is the expression available at the block's entry? The block is one run() saw.
+    bool availableAtEntry(const CFGBlock* block, size_t exprId) const;
+
     std::vector<const Expression*> getAvailableAtEntry(const CFGBlock* block) const {
         std::vector<const Expression*> result;
         for (size_t i = 0; i < allExprs_.size(); ++i) {
-            if (block->availIn.test(i)) {
+            if (availableAtEntry(block, i)) {
                 result.push_back(&allExprs_[i]);
             }
         }
         return result;
     }
 
+    // The expressions some instruction of the block kills, as run() found them.
     // PUBLIC because CSE needs the kill set, and needs THIS one.
     //
     // Availability says an expression's VALUE is computed on every path reaching
@@ -146,7 +150,7 @@ public:
     // would be a second answer to a question this routine already answers, and
     // the two would drift apart; the note on exprKey above exists for the same
     // reason.
-    void computeGenKill(CFGBlock& block, BitVector& gen, BitVector& kill, size_t numExprs);
+    BitVectorView killedInBlock(const CFGBlock* block) const;
 
     // The kill rule itself, per INSTRUCTION: an expression dies when an
     // instruction defines a register it reads. computeGenKill builds its block
@@ -205,7 +209,13 @@ private:
     std::vector<uint32_t> callKilled_;
     std::vector<bool> isCallKilled_;
 
+    // By block id, a bit per expression.
+    BitMatrix availIn_;
+    BitMatrix kill_;
+
     void collectExpressions(CFG& cfg);
     void buildOperandIndex();
+    // Adds the block's gen and kill to its rows of `gen` and kill_.
+    void computeGenKill(const CFGBlock& block, BitMatrix& gen);
 };
 

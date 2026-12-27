@@ -22,6 +22,7 @@
 #include <transphorm/cfg/analyses/scev_expander.h>     // ScevExpander
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/cfg_access.h>                 // LoopScope
 #include <transphorm/cfg/pipeline.h>                   // runPipeline (ws_skip end-to-end)
 #include <transphorm/cfg/transforms/loop_rotation.h>   // rotateLoops
 #include <transphorm/cfg/transforms/loop_strength_reduce.h>  // LSR pieces
@@ -40,10 +41,12 @@
 // them, and the gate runs them in their own process with
 // PHORM_LOOP_ROTATE=1 in the environment, set before any read.
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 // The CFG for `fn` after the prefix SCEV assumes: loop rotation (the canonical rotated
 // counted-loop form) and SSA construction. `am` is left invalidated, ready for a query.
@@ -160,6 +163,37 @@ TEST_CASE("SCEV: invariant a + 3 folds to an Add", "[scev]") {
 // ---------------------------------------------------------------------------
 // Constant folding through copies/arithmetic.
 // ---------------------------------------------------------------------------
+// A sum's operand order is the order of the emitted adds, so it may not say who asked first:
+// a pass that queried one value less would change the code of every pass after it.
+TEST_CASE("SCEV: a value's expression does not depend on the order values are asked for", "[scev]") {
+    static const char* const kSums = R"(
+        function f(i64* a, i64 p, i64 q, i64 n) -> i64 {
+            i64 s = 0;
+            for (i64 i = 0; i < n; i = i + 1) {
+                const i64 row = q * p + i * 8;
+                const i64 col = p + q;
+                s = s + a[row + col] + a[col * 3 + i];
+            }
+            return s;
+        }
+    )";
+    auto expressions = [&](bool backwards) {
+        Runtime rt;
+        std::unique_ptr<CFG> holder;
+        auto sev = scevOf(rt, kSums, "f", holder);
+        std::vector<VReg> defs;
+        forEachDef(*holder, [&](VReg d) { defs.push_back(d); });
+        if (backwards) std::reverse(defs.begin(), defs.end());
+        for (VReg d : defs) (void)sev->getSCEV(d);
+        std::string out;
+        sev->dump(out);
+        return out;
+    };
+    const std::string forwards = expressions(false);
+    CHECK(forwards.find(" + ") != std::string::npos);
+    CHECK(forwards == expressions(true));
+}
+
 TEST_CASE("SCEV: constant arithmetic folds", "[scev]") {
     std::string dump = scevDump(R"(
         function g() -> int {
@@ -1822,4 +1856,36 @@ TEST_CASE("LSR: a loop base read from a call's return register is not rebuilt on
     )", OptLevel::O2);
     REQUIRE(result.has_value());
     REQUIRE(result.value() == 0);
+}
+
+// `cfg`'s instructions as text, a block to a paragraph.
+static std::string instructionText(const CFG& cfg) {
+    std::string out;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable || !blk->irBlock) continue;
+        for (auto& in : blk->irBlock->instructions) out += renderInstr(in) + "\n";
+        out += "\n";
+    }
+    return out;
+}
+
+// The best address for a pointer walk is the pointer, which the access already has. Stamping
+// that formula back on is no change, and reporting one has every analysis built again and the
+// passes behind LSR run for nothing.
+TEST_CASE("LSR: an access that already has its best address is not a change", "[scev][lsr]") {
+    if (g_testOptLevel != OptLevel::O2) return;   // the loop shape LSR reads is -O2's
+    Runtime rt;
+    AnalysisManager am(rt.callables);
+    auto cfg = rotatedSsaCfg(rt, am, R"(
+        #noinline function sum(int* p, int* e) -> int {
+            int s = 0;
+            while (p !=@ e) { s += *p; ++@p; }
+            return s;
+        }
+        function main() -> int { return 0; }
+    )", "sum");
+    const std::string before = instructionText(*cfg);
+    INFO(before);
+    CHECK(runLoopStrengthReduce(*cfg, am, LoopScope::AllLoops) == 0);
+    CHECK(instructionText(*cfg) == before);
 }

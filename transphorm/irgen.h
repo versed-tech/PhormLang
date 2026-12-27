@@ -1820,10 +1820,16 @@ public:
         // deliberate: `loopStack_` is already saved, restored and cleared in three
         // separate places, and a second field would have to be kept in step at all
         // three.
-        bool perIterationOnly = false;
+        //
+        // A statement that always leaves its loop is the other entry that is no target: it
+        // carries the depth it leaves to (`depth`), which its code runs at.
+        bool notATarget = false;
         ISymbol name;   // the loop's `name:` label (empty for none): `break name;` targets it
+        size_t depth = 0;   // how many loops the code under this entry runs in
     };
     std::vector<LoopContext> loopStack_;
+    // How many loops the code being generated runs in: what the inliner prices a site by.
+    size_t loopDepth() const;
     // The assignment an expression statement is made of, whose value nothing reads
     // (genAssignmentOp makes no value for it).
     const Node* assignValueUnused_ = nullptr;
@@ -1832,6 +1838,10 @@ public:
     void popLoop();
     void pushPerIterationClause();
     void popPerIterationClause();
+    // For a statement that always leaves its loop, opens the entry its code runs under and
+    // answers true: the caller closes it with popNonTarget once the statement is generated.
+    bool pushIfLeavesLoop(const Node& stmt);
+    void popNonTarget(const char* what);
     LoopContext* currentLoop();
     // The loop a `break` / `continue` leaves: the innermost, or with a label the one named so.
     LoopContext* targetLoop(ISymbol label);
@@ -2778,6 +2788,7 @@ public:
         const CallableInfo* callable;
         size_t scopeDepth;               // scopeIdStack_.size() at entry (for partial scope exit)
         size_t callerScopeCount = 0;     // scopes_.size() at entry: below it, the caller's scopes
+        size_t callerLoopDepth = 0;      // loopDepth() at entry: where the body's `return` lands
         TypeInfo::ConstPointer callerReturnType;  // For #return_type resolution
         TypeInfo::ConstPointer returnType;        // Inline function's own return type
         int32_t inlineReturnSlot = INT32_MIN;     // FP-relative offset of the return slot

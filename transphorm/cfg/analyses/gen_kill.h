@@ -1,9 +1,6 @@
 #pragma once
-#include <transphorm/cfg/bitvector.h>   // BitVector (held in the vectors by value)
 
-#include <cstddef>
-#include <vector>
-
+struct BitMatrix;
 struct CFG;
 
 // ============================================================================
@@ -13,8 +10,8 @@ struct CFG;
 // Over the reachable blocks, a worklist seeded in reverse post-order:
 //   in(b)  = MEET over b's reachable predecessors of out(p); empty at the entry block
 //   out(b) = gen(b) | (in(b) - kill(b))
-// indexed by block id. The caller sizes `in` and `out` (`width` bits each) and seeds them;
-// only reachable blocks are written, and `out` must start empty.
+// a row per block id, every matrix as wide as `gen`. The caller sizes `in` and `out` and seeds
+// them; only reachable blocks are written, and `out` must start empty.
 //
 // `in` IS COMMITTED ON EVERY VISIT, not only when `out` changes. Gating it miscompiles both
 // clients: AvailableExprs would leave a block's availIn at its all-set seed and CSE reuse a value
@@ -24,6 +21,5 @@ struct CFG;
 
 enum class GenKillMeet { Union, Intersect };
 
-void solveForwardGenKill(CFG& cfg, size_t width, GenKillMeet meet, const char* who,
-                         const std::vector<BitVector>& gen, const std::vector<BitVector>& kill,
-                         std::vector<BitVector>& in, std::vector<BitVector>& out);
+void solveForwardGenKill(CFG& cfg, GenKillMeet meet, const char* who, const BitMatrix& gen,
+                         const BitMatrix& kill, BitMatrix& in, BitMatrix& out);

@@ -1,3 +1,5 @@
+#include <inphorm/vreg_lists.h>
+
 #include <platphorm/flat_map.h>
 #include <platphorm/phorm_asan.h>
 
@@ -123,4 +125,33 @@ TEST_CASE("FlatMap: values are built and destroyed once each", "[flat_map]") {
         REQUIRE(counted.use_count() == 151);
     }
     REQUIRE(counted.use_count() == 1);
+}
+
+TEST_CASE("VRegLists: each register's entries in the order appended", "[flat_map]") {
+    const VReg a = VReg::virt(200, RegCls::Gpr, 8, false), b = VReg::virt(130, RegCls::Vec, 8, false);
+    const VReg never = VReg::virt(5000, RegCls::Gpr, 8, false);
+    auto entries = [](const VRegLists<int>& lists, VReg v) {
+        std::vector<int> out;
+        for (int x : lists.of(v)) out.push_back(x);
+        return out;
+    };
+    VRegLists<int> lists;
+    REQUIRE(lists.empty(a));
+    REQUIRE(lists.last(a) == nullptr);
+    lists.push(a, 1);
+    lists.push(b, 2);
+    lists.push(a, 3);
+    REQUIRE(entries(lists, a) == std::vector<int>{1, 3});
+    REQUIRE(entries(lists, b) == std::vector<int>{2});
+    REQUIRE(*lists.last(a) == 3);
+    REQUIRE(entries(lists, never).empty());
+
+    // One list appended to while another is walked, the buffer growing under the walk.
+    for (int x = 4; x < 100; ++x) lists.push(a, x);
+    for (int x : lists.of(a)) lists.push(b, x);
+    REQUIRE(entries(lists, b).size() == 99);
+    REQUIRE(entries(lists, b).back() == 99);
+
+    REQUIRE_THROWS(lists.push(NO_REG, 1));
+    REQUIRE(lists.empty(NO_REG));
 }

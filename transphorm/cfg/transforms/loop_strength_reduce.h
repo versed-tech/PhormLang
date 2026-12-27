@@ -358,9 +358,8 @@ std::vector<LsrPlan> planLsr(ScalarEvolution& sev, const std::vector<LsrUse>& us
 // number of distinct index registers live in the loop without materializing a new
 // IV or reviving a dead one. Returns the number of mem ops re-indexed. Runs at the
 // post-foldAddressModes SSA-pipeline slot. Instruction-only mutation.
-// `didOSR` is set true iff operator strength reduction (PHORM_LSR_SCALAR_REDUCE)
-// reduced at least one value -- the caller fires a DCE to clear the freed mul/shl
-// chains (as it does after unrolling). Always written (false if OSR is off / no-op).
+// Operator strength reduction (PHORM_LSR_SCALAR_REDUCE) frees mul/shl chains, which are
+// counted in the result and left for the caller's DCE.
 // `scope`: every loop, or the vector loops only (the run ahead of the unroller).
 enum class LoopScope : uint8_t;   // cfg_access.h
-size_t runLoopStrengthReduce(CFG& cfg, AnalysisManager& am, bool& didOSR, LoopScope scope);
+size_t runLoopStrengthReduce(CFG& cfg, AnalysisManager& am, LoopScope scope);

@@ -50,6 +50,8 @@ void AvailableExprsAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     { CFG_PASS_TIME("Avail::Collect"); collectExpressions(cfg); }
 
     size_t numExprs = allExprs_.size();
+    availIn_.reset(cfg.numBlocks(), numExprs);
+    kill_.reset(cfg.numBlocks(), numExprs);
     if (numExprs == 0) return;
 
     // After collectExpressions (allExprs_ is final from here) and before the first
@@ -60,28 +62,21 @@ void AvailableExprsAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     // GenKill and Collect with the instructions.
     std::optional<cfg_pass_timer::Scope> phase;
     phase.emplace("Avail::Init");
-    // Initialize availIn, availOut for each block
+    // Initialize availIn for each block
     for (auto& block : cfg.blocks) {
-        block->availIn.resize(numExprs);
-        block->availOut.resize(numExprs);
-
-        if (block.get() == cfg.entry) {
-            block->availIn.clearAll();
-        } else {
-            // Start with all set (for intersection)
-            block->availIn.setAll();
-        }
-        block->availOut.clearAll();
+        if (block.get() == cfg.entry) continue;
+        // Start with all set (for intersection)
+        availIn_.setRange(block->id, 0, numExprs);
     }
+    BitMatrix availOut, gen;
+    availOut.reset(cfg.numBlocks(), numExprs);
+    gen.reset(cfg.numBlocks(), numExprs);
 
     // Compute gen and kill for each block
-    std::vector<BitVector> gen(cfg.numBlocks(), BitVector(numExprs));
-    std::vector<BitVector> kill(cfg.numBlocks(), BitVector(numExprs));
-
     phase.emplace("Avail::GenKill");
     for (auto& block : cfg.blocks) {
         if (block->reachable) {
-            computeGenKill(*block, gen[block->id], kill[block->id], numExprs);
+            computeGenKill(*block, gen);
         }
     }
     phase.emplace("Avail::Solve");
@@ -89,24 +84,9 @@ void AvailableExprsAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     // Forward dataflow with intersection, through the shared solver (gen_kill.h): it commits
     // availIn on every visit -- committed only when availOut changes, a block keeps its
     // all-set seed and CSE reuses i0+B_size past a rotated loop-guard skip edge -- and
-    // checks the result before returning. The sets live on the blocks; the solver works on
-    // vectors indexed by block id, so they are MOVED there and back: a copy, and a fresh
-    // blocks x expressions set for each side, would be most of the phase. `out` starts as the cleared availOut, the solver's all-zero start.
-    {
-        std::vector<BitVector> in(cfg.numBlocks());
-        std::vector<BitVector> out(cfg.numBlocks());
-        for (auto& block : cfg.blocks) {
-            in[block->id] = std::move(block->availIn);
-            out[block->id] = std::move(block->availOut);
-        }
-        { CFG_PASS_TIME("Avail::Solver");
-        solveForwardGenKill(cfg, numExprs, GenKillMeet::Intersect, "AvailableExprs", gen, kill,
-                            in, out); }
-        for (auto& block : cfg.blocks) {
-            block->availIn = std::move(in[block->id]);
-            block->availOut = std::move(out[block->id]);
-        }
-    }
+    // checks the result before returning. availOut starts clear, the solver's all-zero start.
+    { CFG_PASS_TIME("Avail::Solver");
+    solveForwardGenKill(cfg, GenKillMeet::Intersect, "AvailableExprs", gen, kill_, availIn_, availOut); }
 
     // Generalized diagnostic: expression table + per-block gen/kill/in/out,
     // block-id annotated. Drives CSE-reuse soundness debugging: an
@@ -132,12 +112,27 @@ void AvailableExprsAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
             }
             CFG_DEBUG_PRINT("AvailExprDump", "  %s preds=[%s]\n",
                 blockId(block.get()).c_str(), preds.c_str());
-            CFG_DEBUG_BITVEC("AvailExprDump", "    gen", gen[block->id], numExprs);
-            CFG_DEBUG_BITVEC("AvailExprDump", "    kill", kill[block->id], numExprs);
-            CFG_DEBUG_BITVEC("AvailExprDump", "    in", block->availIn, numExprs);
-            CFG_DEBUG_BITVEC("AvailExprDump", "    out", block->availOut, numExprs);
+            CFG_DEBUG_BITVEC("AvailExprDump", "    gen", gen.view(block->id), numExprs);
+            CFG_DEBUG_BITVEC("AvailExprDump", "    kill", kill_.view(block->id), numExprs);
+            CFG_DEBUG_BITVEC("AvailExprDump", "    in", availIn_.view(block->id), numExprs);
+            CFG_DEBUG_BITVEC("AvailExprDump", "    out", availOut.view(block->id), numExprs);
         }
     }
+}
+
+static void checkBlockRow(const BitMatrix& m, const CFGBlock* block) {
+    if (block->id >= m.numRows)
+        throw std::logic_error("AvailableExprs: asked about " + blockId(block) + ", a block its run did not see");
+}
+
+bool AvailableExprsAnalysis::availableAtEntry(const CFGBlock* block, size_t exprId) const {
+    checkBlockRow(availIn_, block);
+    return availIn_.test(block->id, exprId);
+}
+
+BitVectorView AvailableExprsAnalysis::killedInBlock(const CFGBlock* block) const {
+    checkBlockRow(kill_, block);
+    return kill_.view(block->id);
 }
 
 // Canonical value-numbering key: pure, defines a register, arity in {0,1,2}.
@@ -308,10 +303,8 @@ void AvailableExprsAnalysis::buildOperandIndex() {
     }
 }
 
-void AvailableExprsAnalysis::computeGenKill(CFGBlock& block, BitVector& gen, BitVector& kill, size_t numExprs) {
-    gen.clearAll();
-    kill.clearAll();
-    (void)numExprs;   // the operand index bounds the kill scan, not the table size
+void AvailableExprsAnalysis::computeGenKill(const CFGBlock& block, BitMatrix& gen) {
+    // The operand index bounds the kill scan, not the table size.
 
     // ONE WALK OF EACH DEFINED REGISTER'S EXPRESSIONS PER BLOCK, not one per def. Before
     // SSA a variable has a def per assignment and the expressions naming it grow with the
@@ -361,7 +354,7 @@ void AvailableExprsAnalysis::computeGenKill(CFGBlock& block, BitVector& gen, Bit
                                        std::to_string(i) + " at a write of v" +
                                        std::to_string(static_cast<int>(reg.num())) +
                                        ": the per-register kill walk assumes it never does");
-            kill.set(i);
+            kill_.set(block.id, i);
             auto [at, fresh] = lastKill.try_emplace(i, k);
             if (!fresh && k > at->second) at->second = k;
         }
@@ -372,14 +365,14 @@ void AvailableExprsAnalysis::computeGenKill(CFGBlock& block, BitVector& gen, Bit
             if (!killsExpr(call, i))
                 throw std::logic_error("AvailableExprs: killsExpr spares call-killed expression " +
                                        std::to_string(i));
-            kill.set(i);
+            kill_.set(block.id, i);
             auto [at, fresh] = lastKill.try_emplace(i, lastCall);
             if (!fresh && lastCall > at->second) at->second = lastCall;
         }
     }
     for (const auto& [i, k] : lastGen) {
         auto killedAt = lastKill.find(i);
-        if (killedAt == lastKill.end() || killedAt->second <= k) gen.set(i);
+        if (killedAt == lastKill.end() || killedAt->second <= k) gen.set(block.id, i);
     }
 }
 

@@ -36,7 +36,7 @@
 #include <platphorm/small_vector.h>
 
 #include <transphorm/cfg/analysis.h>
-#include <transphorm/cfg/bitvector.h>
+#include <transphorm/cfg/bit_matrix.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <cstddef>
@@ -92,7 +92,7 @@ struct ReachingDefsResult {
     // denseReachIn[block id] holds the slots reaching that block's entry. A variable's
     // slots are contiguous, one per def in defsOf order.
     std::vector<uint32_t> slotOf;                 // defId -> slot, or kNoSlot (sparse)
-    std::vector<BitVector> denseReachIn;          // by block id
+    BitMatrix denseReachIn;                       // by block id
 
     // What the sparse rule reads, recorded at build time and indexed by block id.
     std::vector<uint32_t> domPre, domPost;

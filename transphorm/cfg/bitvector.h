@@ -24,11 +24,30 @@ inline void forEachSetBitOfWord(uint64_t word, size_t base, F&& f) {
     }
 }
 
+// f(b) for each set bit b in [begin, end) of `words`, ascending: a word scan of that range.
+template <typename F>
+inline void forEachSetBitInRange(const uint64_t* words, size_t begin, size_t end, F&& f) {
+    constexpr size_t bitsPerWord = 64;
+    if (begin >= end) return;
+    const size_t lastWord = (end - 1) / bitsPerWord;
+    for (size_t w = begin / bitsPerWord; w <= lastWord; ++w) {
+        uint64_t word = words[w];
+        if (w == begin / bitsPerWord) word &= ~0ULL << (begin % bitsPerWord);
+        if (w == lastWord && end % bitsPerWord != 0) word &= (1ULL << (end % bitsPerWord)) - 1;
+        forEachSetBitOfWord(word, w * bitsPerWord, f);
+    }
+}
+
+// Sets every bit in [begin, end) of `words`: a word at a time.
+void setBitRange(uint64_t* words, size_t begin, size_t end);
+
 // ============================================================================
 // BitVector - Efficient bit vector for dataflow analyses
 // ============================================================================
 //
 // Supports O(n/64) set operations (union, intersection, difference)
+
+class BitVectorView;
 
 class BitVector {
     std::vector<uint64_t> bits_;
@@ -122,6 +141,8 @@ public:
         }
         return *this;
     }
+
+    BitVector& operator|=(const BitVectorView& other);
 
     // Intersection: this = this & other
     BitVector& operator&=(const BitVector& other) {
@@ -258,28 +279,12 @@ public:
     // forEachSetBit over the bits in [begin, end) only: a word scan of that range.
     template <typename F>
     void forEachSetBitIn(size_t begin, size_t end, F&& f) const {
-        if (end > numBits_) end = numBits_;
-        if (begin >= end) return;
-        const size_t lastWord = (end - 1) / BITS_PER_WORD;
-        for (size_t w = begin / BITS_PER_WORD; w <= lastWord; ++w) {
-            uint64_t word = bits_[w];
-            if (w == begin / BITS_PER_WORD) word &= ~0ULL << (begin % BITS_PER_WORD);
-            if (w == lastWord && end % BITS_PER_WORD != 0) word &= (1ULL << (end % BITS_PER_WORD)) - 1;
-            forEachSetBitOfWord(word, w * BITS_PER_WORD, f);
-        }
+        forEachSetBitInRange(bits_.data(), begin, std::min(end, numBits_), f);
     }
 
     // Sets every bit in [begin, end): a word at a time.
     void setRange(size_t begin, size_t end) {
-        if (end > numBits_) end = numBits_;
-        if (begin >= end) return;
-        const size_t lastWord = (end - 1) / BITS_PER_WORD;
-        for (size_t w = begin / BITS_PER_WORD; w <= lastWord; ++w) {
-            uint64_t mask = ~0ULL;
-            if (w == begin / BITS_PER_WORD) mask &= ~0ULL << (begin % BITS_PER_WORD);
-            if (w == lastWord && end % BITS_PER_WORD != 0) mask &= (1ULL << (end % BITS_PER_WORD)) - 1;
-            bits_[w] |= mask;
-        }
+        setBitRange(bits_.data(), begin, std::min(end, numBits_));
     }
 
     // Raw word access — for copying a computed set into a flat backing buffer
@@ -313,6 +318,8 @@ public:
 
     size_t size() const { return numBits_; }
     bool empty() const { return numBits_ == 0; }
+    const uint64_t* words() const { return words_; }
+    size_t wordCount() const { return numWords_; }
 
     bool test(size_t idx) const {
         if (idx >= numBits_) return false;
@@ -339,6 +346,12 @@ public:
     template <typename F>
     void forEachSetBit(F&& f) const {
         for (size_t w = 0; w < numWords_; ++w) forEachSetBitOfWord(words_[w], w * BITS_PER_WORD, f);
+    }
+
+    // forEachSetBit over the bits in [begin, end) only.
+    template <typename F>
+    void forEachSetBitIn(size_t begin, size_t end, F&& f) const {
+        forEachSetBitInRange(words_, begin, std::min(end, numBits_), f);
     }
 
     bool operator==(const BitVectorView& o) const {

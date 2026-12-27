@@ -70,6 +70,8 @@
 #include <string>
 #include <vector>
 
+Flag kMergeLinesEarly{"merge-lines-early", FlagTier::Internal, CacheImpact::ModuleOutput, true,
+    "fuse straight-line blocks after the first pre-SSA copy propagation, so no later pass walks the block each inlined call leaves behind. Default ON"};
 
 // ============================================================================
 // PHORM_VERIFY collector (declared in verify.h)
@@ -3420,7 +3422,6 @@ void OptimizationPipeline::iterateHighLevelOpts(CFG& cfg, PipelineResult& result
     // or max iterations reached, since one pass can enable another
     // (e.g., ConstProp creates dead code for DCE).
     if (config_.hasOptimizationPasses()) {
-
         int iteration = 0;
         static const int maxOptIterFlag = kMaxOptIter.asInt();
         int maxIter = (maxOptIterFlag >= 0) ? maxOptIterFlag : config_.maxOptIterations;
@@ -3514,6 +3515,18 @@ void OptimizationPipeline::iterateHighLevelOpts(CFG& cfg, PipelineResult& result
                 }
                 result.passesRun++;
                 dumpPassIr(cfg, "Pre::CopyProp");
+            }
+
+            // Inlining ends each expanded body in a block of its own: a function of small helpers
+            // arrives as hundreds of blocks that are one straight line, and every dataflow pass
+            // solves per block. After the first copy propagation, which forwards an inlined
+            // body's result to a use in the next block but, for register pressure, leaves a copy
+            // whose source is defined in the use's own block (isRedefinedBetween).
+            static const bool mergeEarly = kMergeLinesEarly.asBool();
+            if (mergeEarly && iteration == 1) {
+                CFG_PASS_TIME("MergeLinesEarly");
+                if (mergeBlockIntoPredecessor(cfg)) am_.invalidate();
+                dumpPassIr(cfg, "Pre::MergeLines");
             }
 
             if (dirty & (1u<<PW_CSE)) {

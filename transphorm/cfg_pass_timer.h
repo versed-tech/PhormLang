@@ -1,5 +1,11 @@
 #pragma once
 
+#ifdef PHORM_HEAP_STATS
+#include <transphorm/compile_timing.h>   // the thread's heap counters
+
+#include <intrin.h>                      // __rdtsc
+#endif
+
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -78,14 +84,38 @@ struct Scope {
     const char* name;
     uint64_t start_ns;
     bool active;
+#ifdef PHORM_HEAP_STATS
+    // A -DPHORM_HEAP_STATS build adds, per name and as counts: the allocations made inside,
+    // the thousands of TSC cycles they and the frees took, and those the whole scope took.
+    compile_timing::HeapCounters heap0{0, 0, 0, 0};
+    uint64_t tsc0 = 0;
+    void recordHeap() {
+        const compile_timing::HeapCounters now = compile_timing::threadHeapCounters();
+        const compile_timing::HeapCounters d = compile_timing::heapDelta(heap0, now);
+        const std::string n(name);
+        (*g_accum)[n + " #allocs(1ms=1)"] += d.allocs * 1000000;
+        (*g_accum)[n + " #heap-kcyc(1ms=1)"] += d.cycles * 1000;
+        (*g_accum)[n + " #kcyc(1ms=1)"] += (__rdtsc() - tsc0) * 1000;
+    }
+#endif
     explicit Scope(const char* n)
         : name(n), start_ns(0), active(g_accum != nullptr) {
         if (active) { start_ns = now_ns(); scopeStack().push_back(n); }
+#ifdef PHORM_HEAP_STATS
+        if (active) { heap0 = compile_timing::threadHeapCounters(); tsc0 = __rdtsc(); }
+#endif
     }
     ~Scope() {
         if (active && g_accum) {
+#ifdef PHORM_HEAP_STATS
+            const compile_timing::HeapCounters own = compile_timing::threadHeapCounters();
+            recordHeap();
+#endif
             (*g_accum)[name] += (now_ns() - start_ns);
             if (!scopeStack().empty()) scopeStack().pop_back();
+#ifdef PHORM_HEAP_STATS
+            compile_timing::restoreThreadHeapCounters(own);
+#endif
         }
     }
     Scope(const Scope&) = delete;

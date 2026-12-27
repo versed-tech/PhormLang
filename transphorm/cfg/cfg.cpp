@@ -1,6 +1,7 @@
 #include <transphorm/cfg/cfg.h>
 
 #include <platphorm/flat_map.h>
+#include <platphorm/small_vector.h>
 
 #include <transphorm/callable_registry.h>   // CallableInfo::noReturn -- read off instr.callTarget
 #include <transphorm/cfg_pass_timer.h>
@@ -176,9 +177,9 @@ static void dropAfterTerminator(BasicBlock& bb) {
 
 // The distinct blocks `bb` jumps to, in instruction order (for a deterministic
 // successor order; an unordered_set iterates in hash-dependent order), up to its
-// first block-ending instruction.
-static std::vector<BasicBlock*> jumpTargets(const BasicBlock& bb) {
-    std::vector<BasicBlock*> targets;
+// first block-ending instruction. One or two, but for a switch.
+static SmallVector<BasicBlock*, 4> jumpTargets(const BasicBlock& bb) {
+    SmallVector<BasicBlock*, 4> targets;
     auto add = [&](BasicBlock* t) {
         if (t && std::find(targets.begin(), targets.end(), t) == targets.end()) targets.push_back(t);
     };
@@ -363,6 +364,8 @@ std::vector<CFGBlock*> CFG::postOrder() const {
     std::vector<bool> visited(blocks.size(), false);
     struct Frame { CFGBlock* block; size_t next; };
     std::vector<Frame> stack;
+    result.reserve(blocks.size());
+    stack.reserve(blocks.size());
     visited[entry->id] = true;
     stack.push_back({entry, 0});
     while (!stack.empty()) {

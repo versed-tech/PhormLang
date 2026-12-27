@@ -28,6 +28,11 @@ bool simplifyCfgMachine(CFG& cfg, AnalysisManager& am);
 // and the pmod writer read every block (opt_level_policy.md). The caller invalidates.
 bool removeUnreachable(CFG& cfg);
 
+// Fuse every straight-line chain (a block whose only predecessor has it as only successor) into
+// its first block. No phis: before SSA construction or after its destruction. Returns true if
+// it changed anything, in which case the caller must invalidate: blocks are gone.
+bool mergeBlockIntoPredecessor(CFG& cfg);
+
 // SSA-level CFGSimplify. The same structural transforms run PRE-phi_destruct, where
 // PHI nodes are still live, so they MAINTAIN phis (snapshot pred->arg, realign after
 // rebuildEdges). merge-into-pred + fold-branch-to-common-dest + remove-unreachable,

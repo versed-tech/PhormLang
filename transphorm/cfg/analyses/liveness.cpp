@@ -9,6 +9,8 @@
 
 #include <transphorm/cfg/analyses/dominance.h>
 #include <transphorm/cfg/analyses/reachability.h>
+#include <transphorm/cfg/bit_matrix.h>
+#include <transphorm/cfg/block_queue.h>
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
 
@@ -17,16 +19,23 @@
 #include <cstdio>
 #include <memory>
 #include <optional>
-#include <queue>
+#include <span>
 #include <utility>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 
-// A block's gen (used before any def in it) and kill (defined in it) vregs, ascending.
-static void computeGenKill(CFGBlock& block, size_t numVars, std::vector<uint32_t>& gen,
-                           std::vector<uint32_t>& kill, std::vector<uint32_t>& killedIn,
-                           std::vector<uint32_t>& genIn, uint32_t stamp);
+// One vreg generated or killed in one block.
+struct BlockVReg { uint32_t block, vreg; };
+
+// Every reachable block's gen (used before any def in it) and kill (defined in it) vregs, each
+// once per block, the blocks in cfg.blocks order. One list for the function rather than one
+// per block or per vreg: nearly all of those would be a few entries long.
+struct GenKillLists {
+    std::vector<BlockVReg> gen, kill;
+    GenKillLists(const CFG& cfg, size_t numVars);
+};
 
 std::vector<DependencyRunner> LivenessAnalysis::dependencies() {
     return { CFG2_ANALYSIS_DEP(ReachabilityAnalysis) };
@@ -49,34 +58,22 @@ void LivenessAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     std::optional<cfg_pass_timer::Scope> phase;
     phase.emplace("Liveness::GenKill");
     const size_t nb = cfg.numBlocks();
-    std::vector<std::vector<uint32_t>> genOf(nb), killOf(nb);
-    {
-        std::vector<uint32_t> killedIn(numVars, 0), genIn(numVars, 0);   // block stamps
-        uint32_t stamp = 0;
-        for (auto& block : cfg.blocks)
-            if (block->reachable)
-                computeGenKill(*block, numVars, genOf[block->id], killOf[block->id], killedIn,
-                               genIn, ++stamp);
-    }
-    auto index = std::make_shared<std::vector<int32_t>>(numVars, -1);
-    for (const auto& g : genOf)
-        for (uint32_t v : g) (*index)[v] = 0;
+    const GenKillLists lists(cfg, numVars);
+    auto sets = std::make_shared<LiveSetRows>();
+    std::vector<int32_t>& index = sets->index;
+    index.assign(numVars, -1);
+    for (const BlockVReg& g : lists.gen) index[g.vreg] = 0;
     size_t width = 0;
-    for (int32_t& c : *index)
+    for (int32_t& c : index)
         if (c == 0) c = static_cast<int32_t>(width++);
-    const std::shared_ptr<const std::vector<int32_t>> sharedIndex = index;
-    std::vector<BitVector> gen(nb, BitVector(width)), kill(nb, BitVector(width));
+    BitMatrix gen, kill;
+    for (BitMatrix* m : { &gen, &kill, &sets->in, &sets->out }) m->reset(nb, width);
+    for (const BlockVReg& g : lists.gen) gen.set(g.block, static_cast<size_t>(index[g.vreg]));
+    for (const BlockVReg& k : lists.kill)
+        if (index[k.vreg] >= 0) kill.set(k.block, static_cast<size_t>(index[k.vreg]));
     for (auto& block : cfg.blocks) {
-        const size_t id = block->id;
-        for (uint32_t v : genOf[id]) gen[id].set(static_cast<size_t>((*index)[v]));
-        for (uint32_t v : killOf[id])
-            if ((*index)[v] >= 0) kill[id].set(static_cast<size_t>((*index)[v]));
-        block->liveIn.bits = BitVector(width);
-        block->liveOut.bits = BitVector(width);
-        block->liveIn.index = sharedIndex;
-        block->liveOut.index = sharedIndex;
-        block->liveIn.universe = numVars;
-        block->liveOut.universe = numVars;
+        block->liveIn = CompactVRegSet{ sets->in.view(block->id), sets, numVars };
+        block->liveOut = CompactVRegSet{ sets->out.view(block->id), sets, numVars };
     }
     phase.emplace("Liveness::Solve");
 
@@ -85,53 +82,57 @@ void LivenessAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     std::vector<CFGBlock*> rpo = cfg.reversePostOrder();
 
     // Start with all blocks in worklist
-    std::vector<bool> inWorklist(cfg.numBlocks(), false);
-    std::queue<CFGBlock*> worklist;
+    BlockQueue worklist(nb);
 
     // Add blocks in reverse order (process exit first in backward analysis)
-    for (auto it = rpo.rbegin(); it != rpo.rend(); ++it) {
-        if ((*it)->reachable) {
-            worklist.push(*it);
-            inWorklist[(*it)->id] = true;
-        }
-    }
+    for (auto it = rpo.rbegin(); it != rpo.rend(); ++it)
+        if ((*it)->reachable) worklist.push(*it);
 
     // Iterate until fixed point
+    const size_t numWords = gen.rowWords;
     while (!worklist.empty()) {
-        CFGBlock* block = worklist.front();
-        worklist.pop();
-        inWorklist[block->id] = false;
+        CFGBlock* block = worklist.pop();
 
         // Compute new liveOut = union of liveIn of all successors
-        BitVector newLiveOut(width);
-        for (CFGBlock* succ : block->successors) {
-            newLiveOut |= succ->liveIn.bits;
+        // Always update liveOut (DCE needs this even if liveIn didn't change)
+        uint64_t* liveOut = sets->out.row(block->id);
+        std::fill(liveOut, liveOut + numWords, uint64_t{0});
+        for (const CFGBlock* succ : block->successors) {
+            const uint64_t* succIn = sets->in.row(succ->id);
+            for (size_t w = 0; w < numWords; ++w) liveOut[w] |= succIn[w];
         }
 
         // Compute new liveIn = gen | (liveOut - kill)
-        BitVector newLiveIn = newLiveOut;
-        newLiveIn -= kill[block->id];
-        newLiveIn |= gen[block->id];
+        const uint64_t* genRow = gen.row(block->id);
+        const uint64_t* killRow = kill.row(block->id);
+        uint64_t* liveIn = sets->in.row(block->id);
+        bool liveInChanged = false;
+        for (size_t w = 0; w < numWords; ++w) {
+            const uint64_t word = genRow[w] | (liveOut[w] & ~killRow[w]);
+            liveInChanged = liveInChanged || word != liveIn[w];
+            liveIn[w] = word;
+        }
 
-        // Always update liveOut (DCE needs this even if liveIn didn't change)
         // But only propagate to predecessors if liveIn changed
-        bool liveInChanged = (newLiveIn != block->liveIn.bits);
-        block->liveIn.bits = std::move(newLiveIn);
-        block->liveOut.bits = std::move(newLiveOut);
-
         if (liveInChanged) {
             // Add predecessors to worklist (backward analysis)
-            for (CFGBlock* pred : block->predecessors) {
-                if (pred->reachable && !inWorklist[pred->id]) {
-                    worklist.push(pred);
-                    inWorklist[pred->id] = true;
-                }
-            }
+            for (CFGBlock* pred : block->predecessors)
+                if (pred->reachable) worklist.push(pred);
         }
     }
 
     phase.reset();
+    if (!cfgDebugTagActive("Liveness")) return;
     // Debug: print final liveness results
+    // One block's entries of `list`, ascending: they are together, and the blocks below come in
+    // the list's order, so `at` only moves forward.
+    auto takeBlock = [](const std::vector<BlockVReg>& list, size_t& at, size_t id) {
+        std::vector<uint32_t> vregs;
+        for (; at < list.size() && list[at].block == id; ++at) vregs.push_back(list[at].vreg);
+        std::sort(vregs.begin(), vregs.end());
+        return vregs;
+    };
+    size_t genAt = 0, killAt = 0;
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
         // One print, for the reason cfg.cpp's edge dump documents: every
@@ -146,9 +147,11 @@ void LivenessAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
         CFG_DEBUG_PRINT("Liveness", "%s\n", hdr.c_str());
         // gen and kill by VREG, the sets' own bits being compact ids. Same format as
         // CFG_DEBUG_BITVEC, which the live sets below go through.
-        for (const auto& [label, list] : { std::pair<const char*, const std::vector<uint32_t>*>{"  gen", &genOf[block->id]},
-                                           std::pair<const char*, const std::vector<uint32_t>*>{"  kill", &killOf[block->id]} }) {
-            if (!cfgDebugActive() || list->empty()) continue;
+        const std::vector<uint32_t> genHere = takeBlock(lists.gen, genAt, block->id);
+        const std::vector<uint32_t> killHere = takeBlock(lists.kill, killAt, block->id);
+        for (const auto& [label, list] : { std::pair<const char*, const std::vector<uint32_t>*>{"  gen", &genHere},
+                                           std::pair<const char*, const std::vector<uint32_t>*>{"  kill", &killHere} }) {
+            if (list->empty()) continue;
             std::string line = std::string("[Liveness] ") + label + "={";
             for (size_t i = 0; i < list->size(); ++i) line += (i ? "," : "") + std::to_string((*list)[i]);
             line += "}\n";
@@ -159,10 +162,8 @@ void LivenessAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     }
 }
 
-static void computeGenKill(CFGBlock& block, size_t numVars, std::vector<uint32_t>& gen,
-                           std::vector<uint32_t>& kill, std::vector<uint32_t>& killedIn,
-                           std::vector<uint32_t>& genIn, uint32_t stamp) {
-    // Walk instructions in order.
+GenKillLists::GenKillLists(const CFG& cfg, size_t numVars) {
+    // Walk each block's instructions in order.
     // For each instruction:
     //   - If it uses a register not yet killed, add to gen
     //   - If it defines a register, add to kill
@@ -180,17 +181,43 @@ static void computeGenKill(CFGBlock& block, size_t numVars, std::vector<uint32_t
     //
     // `killedIn` / `genIn` hold, per vreg, the stamp of the last block that killed or
     // generated it, so membership is one array read and each vreg is listed once.
-    forEachLivenessEvent(*block.irBlock, 0, numVars, [&](VReg reg, bool isDef) {
-        const size_t r = reg.num();
-        if (isDef) {
-            if (killedIn[r] != stamp) { killedIn[r] = stamp; kill.push_back(static_cast<uint32_t>(r)); }
-        } else if (killedIn[r] != stamp && genIn[r] != stamp) {
-            genIn[r] = stamp;
-            gen.push_back(static_cast<uint32_t>(r));
-        }
-    });
-    std::sort(gen.begin(), gen.end());
-    std::sort(kill.begin(), kill.end());
+    std::vector<uint32_t> killedIn(numVars, 0), genIn(numVars, 0);
+    gen.reserve(numVars);
+    kill.reserve(numVars);
+    for (const auto& bp : cfg.blocks) {
+        const CFGBlock* block = bp.get();
+        if (!block->reachable || !block->irBlock) continue;
+        const uint32_t id = static_cast<uint32_t>(block->id);
+        const uint32_t stamp = id + 1;
+        forEachLivenessEvent(*block->irBlock, 0, numVars, [&](VReg reg, bool isDef) {
+            const uint32_t r = static_cast<uint32_t>(reg.num());
+            if (isDef) {
+                if (killedIn[r] != stamp) { killedIn[r] = stamp; kill.push_back({id, r}); }
+            } else if (killedIn[r] != stamp && genIn[r] != stamp) {
+                genIn[r] = stamp;
+                gen.push_back({id, r});
+            }
+        });
+    }
+}
+
+// The same entries by vreg: the blocks of each, in the list's order.
+struct BlocksByVReg {
+    std::vector<uint32_t> begin;    // where each vreg's blocks start in `blocks`, and the end
+    std::vector<uint32_t> blocks;
+    BlocksByVReg(const std::vector<BlockVReg>& list, size_t numVars);
+    std::span<const uint32_t> of(size_t vreg) const {
+        return { blocks.data() + begin[vreg], blocks.data() + begin[vreg + 1] };
+    }
+};
+
+// Counted, given their place, then written in order: `begin[v + 1]` runs from v's start to its
+// end as its blocks are written.
+BlocksByVReg::BlocksByVReg(const std::vector<BlockVReg>& list, size_t numVars)
+    : begin(numVars + 2, 0), blocks(list.size()) {
+    for (const BlockVReg& e : list) ++begin[e.vreg + 2];
+    for (size_t v = 2; v < begin.size(); ++v) begin[v] += begin[v - 1];
+    for (const BlockVReg& e : list) blocks[begin[e.vreg + 1]++] = e.block;
 }
 
 bool LivenessAnalysis::isLiveBefore(const CFGBlock* block, size_t idx, VReg v) {
@@ -268,10 +295,15 @@ static std::vector<char> blocksOnCycles(const CFG& cfg) {
             call.pop_back();
             if (!call.empty()) low[call.back().b] = std::min(low[call.back().b], low[done]);
             if (low[done] == index[done]) {
-                std::vector<size_t> comp;
+                // The component is the stack from `done` up.
+                const bool several = stack.back() != done;
                 size_t w;
-                do { w = stack.back(); stack.pop_back(); onStack[w] = 0; comp.push_back(w); } while (w != done);
-                if (comp.size() > 1) for (size_t c : comp) onCycle[c] = 1;
+                do {
+                    w = stack.back();
+                    stack.pop_back();
+                    onStack[w] = 0;
+                    if (several) onCycle[w] = 1;
+                } while (w != done);
             }
         }
     }
@@ -286,24 +318,11 @@ LiveOwnDefs computeLiveOwnDefs(CFG& cfg, AnalysisManager& am) {
     const size_t numVars = r.numVars;
 
     // Per variable, the reachable blocks where it is upward-exposed (gen) and those
-    // that define it (kill), from the same event walk computeGenKill reads.
+    // that define it (kill).
     std::optional<cfg_pass_timer::Scope> phase;
     phase.emplace("LiveOwnDefs::GenKill");
-    std::vector<std::vector<uint32_t>> genBlocks(numVars), killBlocks(numVars);
-    std::vector<uint32_t> killStamp(numVars, 0), genStamp(numVars, 0);
-    for (const auto& bp : cfg.blocks) {
-        const CFGBlock* b = bp.get();
-        if (!b->reachable || !b->irBlock) continue;
-        const uint32_t epoch = static_cast<uint32_t>(b->id) + 1;
-        forEachLivenessEvent(*b->irBlock, 0, numVars, [&](VReg v, bool isDef) {
-            if (isDef) {
-                if (killStamp[v.num()] != epoch) { killStamp[v.num()] = epoch; killBlocks[v.num()].push_back(static_cast<uint32_t>(b->id)); }
-            } else if (killStamp[v.num()] != epoch && genStamp[v.num()] != epoch) {
-                genStamp[v.num()] = epoch;
-                genBlocks[v.num()].push_back(static_cast<uint32_t>(b->id));
-            }
-        });
-    }
+    const GenKillLists lists(cfg, numVars);
+    const BlocksByVReg genBlocks(lists.gen, numVars), killBlocks(lists.kill, numVars);
 
     // The dense solver processes the blocks on the entry's walk, plus a block flagged
     // reachable once a successor's live-in grows (it is pushed as a predecessor). Fresh
@@ -331,12 +350,13 @@ LiveOwnDefs computeLiveOwnDefs(CFG& cfg, AnalysisManager& am) {
     }
     std::vector<size_t> needFlood;
     for (size_t vi = 0; vi < numVars; ++vi) {
-        if (offWalk) { if (!genBlocks[vi].empty()) needFlood.push_back(vi); continue; }
-        if (vi < static_cast<size_t>(x64::kFirstVirtualReg) || killBlocks[vi].empty()) continue;
-        if (killBlocks[vi].size() != 1) { needFlood.push_back(vi); continue; }
-        const CFGBlock* B = cfg.blocks[killBlocks[vi][0]].get();
+        if (offWalk) { if (!genBlocks.of(vi).empty()) needFlood.push_back(vi); continue; }
+        const std::span<const uint32_t> kills = killBlocks.of(vi);
+        if (vi < static_cast<size_t>(x64::kFirstVirtualReg) || kills.empty()) continue;
+        if (kills.size() != 1) { needFlood.push_back(vi); continue; }
+        const CFGBlock* B = cfg.blocks[kills[0]].get();
         bool live = false, undecided = false, genAtB = false;
-        for (uint32_t gid : genBlocks[vi]) {
+        for (uint32_t gid : genBlocks.of(vi)) {
             const CFGBlock* G = cfg.blocks[gid].get();
             if (G == B) { genAtB = true; continue; }
             bool reached = DominanceAnalysis::dominates(B, G);
@@ -368,9 +388,9 @@ LiveOwnDefs computeLiveOwnDefs(CFG& cfg, AnalysisManager& am) {
         for (size_t vi : needFlood) {
             const VReg v = cfg.function->regOf(VRegId{static_cast<uint32_t>(vi)});
             ++ep;
-            for (uint32_t kb : killBlocks[vi]) killMark[kb] = ep;
+            for (uint32_t kb : killBlocks.of(vi)) killMark[kb] = ep;
             work.clear();
-            for (uint32_t gb : genBlocks[vi])
+            for (uint32_t gb : genBlocks.of(vi))
                 if (active[gb] && inStamp[gb] != ep) { inStamp[gb] = ep; work.push_back(gb); }
             while (!work.empty()) {
                 const CFGBlock* s = cfg.blocks[work.back()].get();
@@ -384,7 +404,7 @@ LiveOwnDefs computeLiveOwnDefs(CFG& cfg, AnalysisManager& am) {
                 }
             }
             if (vi < static_cast<size_t>(x64::kFirstVirtualReg)) continue;
-            for (uint32_t kb : killBlocks[vi])
+            for (uint32_t kb : killBlocks.of(vi))
                 if (outStamp[kb] == ep) flooded.push_back({kb, v});
         }
     }

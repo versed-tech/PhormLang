@@ -1,6 +1,12 @@
+#include <transphorm/cfg/bit_matrix.h>
 #include <transphorm/cfg/bitvector.h>
+#include <transphorm/cfg/block_queue.h>
+#include <transphorm/cfg/cfg.h>
 
 #include <conphorm/catch.hpp>
+
+#include <cstddef>
+#include <vector>
 
 // ============================================================================
 // BitVector Basic Operations
@@ -297,4 +303,54 @@ TEST_CASE("BitVector: Cross-word operations", "[cfg][bitvector]") {
         REQUIRE(result.test(64));
         REQUIRE(result.test(128));
     }
+}
+
+TEST_CASE("BitMatrix: rows are independent sets in one buffer", "[cfg][bitvector]") {
+    BitMatrix m;
+    m.reset(3, 130);
+    m.set(0, 129);
+    m.setRange(1, 60, 129);
+    REQUIRE(m.view(0).count() == 1);
+    REQUIRE(m.test(0, 129));
+    REQUIRE(m.view(1).count() == 69);
+    REQUIRE_FALSE(m.test(1, 59));
+    REQUIRE(m.test(1, 60));
+    REQUIRE(m.test(1, 128));
+    REQUIRE_FALSE(m.test(1, 129));
+    REQUIRE_FALSE(m.view(2).any());
+
+    std::vector<size_t> seen;
+    m.view(1).forEachSetBitIn(62, 66, [&](size_t b) { seen.push_back(b); });
+    REQUIRE(seen == std::vector<size_t>{62, 63, 64, 65});
+
+    BitVector all(130);
+    all |= m.view(0);
+    all |= m.view(1);
+    REQUIRE(all.count() == 70);
+
+    // A bit outside the row would land in the next row's words.
+    REQUIRE_THROWS(m.set(0, 130));
+    REQUIRE_THROWS(m.set(3, 0));
+    REQUIRE_THROWS(m.setRange(0, 0, 131));
+
+    m.reset(2, 64);
+    REQUIRE_FALSE(m.view(0).any());
+    REQUIRE_FALSE(m.view(1).any());
+}
+
+TEST_CASE("BlockQueue: first in, first out, a block waiting once", "[cfg][bitvector]") {
+    CFGBlock a(nullptr, 0), b(nullptr, 1), c(nullptr, 2);
+    BlockQueue q(3);
+    REQUIRE(q.empty());
+    q.push(&a);
+    q.push(&b);
+    q.push(&a);   // waits already
+    REQUIRE(q.pop() == &a);
+    q.push(&c);
+    q.push(&a);   // popped, so it may wait again; the ring wraps here
+    REQUIRE(q.pop() == &b);
+    REQUIRE(q.pop() == &c);
+    REQUIRE(q.pop() == &a);
+    REQUIRE(q.empty());
+    REQUIRE_THROWS(q.pop());
 }

@@ -21,7 +21,7 @@
 #include <transphorm/ir_access.h>   // InstrAccess::isNoDef (#asm operand routing)
 #include <transphorm/ir_operand_shape.h>   // opshape::operandShape (#asm operand -> slot routing)
 #include <transphorm/irgen.h>
-#include <transphorm/macro_debug.h>    // MACRO_LOG (frame-mode disagreement probe)
+#include <transphorm/macro_debug.h>   // MACRO_LOG (frame-mode disagreement probe)
 #include <transphorm/mem_operand.h>    // isMaskedStore: its #asm operand order
 #include <transphorm/memory_layout.h>
 #include <transphorm/module_debug.h>
@@ -30,6 +30,7 @@
 #include <transphorm/phorm_flags.h>   // kOmitFp (frameless mode) + kAsmDebug (#asm lowering trace)
 #include <transphorm/phorm_runtime.h>
 #include <transphorm/registry_debug.h>
+#include <transphorm/stmt_exit.h>   // the loop depth of a statement that leaves its loop
 #include <transphorm/Strng.h>
 #include <transphorm/sysv_abi.h>   // SysV aggregate classification (no-op on Windows)
 #include <transphorm/type_registry.h>
@@ -57,7 +58,11 @@
 // ============================================================================
 
 void IRGen::pushLoop(BasicBlock* breakTarget, BasicBlock* continueTarget, size_t scopeDepth, ISymbol name) {
-    loopStack_.push_back({breakTarget, continueTarget, scopeDepth, false, name});
+    loopStack_.push_back({breakTarget, continueTarget, scopeDepth, false, name, loopDepth() + 1});
+}
+
+size_t IRGen::loopDepth() const {
+    return loopStack_.empty() ? 0 : loopStack_.back().depth;
 }
 
 void IRGen::popLoop() {
@@ -74,13 +79,33 @@ void IRGen::popLoop() {
 // Pushed as a NON-target entry: `currentLoop()` skips it, so break and continue still
 // resolve to the innermost real loop, which for a clause is the ENCLOSING loop.
 void IRGen::pushPerIterationClause() {
-    loopStack_.push_back({nullptr, nullptr, 0, true, ISymbol()});
+    loopStack_.push_back({nullptr, nullptr, 0, true, ISymbol(), loopDepth() + 1});
 }
 
 void IRGen::popPerIterationClause() {
-    if (loopStack_.empty() || !loopStack_.back().perIterationOnly)
-        throw std::runtime_error("IRGen: per-iteration clause push/pop mismatch");
+    popNonTarget("per-iteration clause");
+}
+
+void IRGen::popNonTarget(const char* what) {
+    if (loopStack_.empty() || !loopStack_.back().notATarget)
+        throw std::runtime_error(std::string("IRGen: ") + what + " push/pop mismatch");
     loopStack_.pop_back();
+}
+
+bool IRGen::pushIfLeavesLoop(const Node& stmt) {
+    JumpDepths to;
+    to.atReturn = static_cast<int>(inlineStack_.empty() ? 0 : inlineStack_.back().callerLoopDepth);
+    const int here = static_cast<int>(loopDepth());
+    if (here == to.atReturn) return false;   // in no loop of this body
+    to.atBreak = [this](ISymbol label) {
+        const LoopContext* loop = targetLoop(label);
+        if (!loop) throw std::logic_error("IRGen: a `break` in no enclosing loop");
+        return static_cast<int>(loop->depth) - 1;
+    };
+    const int left = loopDepthLeftFor(stmt, to);
+    if (left < 0 || left == here) return false;
+    loopStack_.push_back({nullptr, nullptr, 0, true, ISymbol(), static_cast<size_t>(left)});
+    return true;
 }
 
 IRGen::LoopContext* IRGen::currentLoop() {
@@ -88,7 +113,7 @@ IRGen::LoopContext* IRGen::currentLoop() {
     // returning one would silently turn a `break` reached from inside a loop
     // condition into a no-op.
     for (size_t i = loopStack_.size(); i > 0; --i) {
-        if (!loopStack_[i - 1].perIterationOnly) return &loopStack_[i - 1];
+        if (!loopStack_[i - 1].notATarget) return &loopStack_[i - 1];
     }
     return nullptr;
 }
@@ -96,7 +121,7 @@ IRGen::LoopContext* IRGen::currentLoop() {
 IRGen::LoopContext* IRGen::targetLoop(ISymbol label) {
     if (label.empty()) return currentLoop();
     for (size_t i = loopStack_.size(); i > 0; --i) {
-        if (!loopStack_[i - 1].perIterationOnly && loopStack_[i - 1].name == label) return &loopStack_[i - 1];
+        if (!loopStack_[i - 1].notATarget && loopStack_[i - 1].name == label) return &loopStack_[i - 1];
     }
     // The checker refuses a label no loop around the statement has (checkLoopLabelRef).
     throw std::logic_error(std::string("IRGen: no enclosing loop labeled '") + label.c_str() + "'");
@@ -133,6 +158,7 @@ void IRGen::genStmt(const Node& stmt) {
         stmtTempScopes_.push_back({id, scopeIdStack_.size(), currentBlock_});
         if (borrowFrameAuditEnabled()) frameAudit_.openers[id] = &stmt;
     }
+    const bool leavesLoop = pushIfLeavesLoop(stmt);
     switch (stmt.kind) {
         case NodeKind::BLOCK:
             genBlock(stmt);
@@ -226,6 +252,7 @@ void IRGen::genStmt(const Node& stmt) {
     if (extendsTemps) scopeTemporaries(tempWatermark);
     else dropTemporaries(tempWatermark, stmt);
     fieldAddrs_.clear();
+    if (leavesLoop) popNonTarget("statement leaving its loop");
 
     if (tempBeginBlock) {
         const int64_t id = stmtTempScopes_.back().id;

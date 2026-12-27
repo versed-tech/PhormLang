@@ -26,13 +26,7 @@
 // a dominating guard on the loop's own continue test (the rotated loop's entry
 // test); a do-while entered past its bound would otherwise fill a wrapped count.
 //
-// Returns the number of loops transformed. Mutates CFG structure (new blocks, and
-// a statically decided loop pruned); the caller invalidates ChangeKind::Cfg.
-
-#include <transphorm/cfg/analysis.h>
-#include <transphorm/cfg/cfg.h>
-
-size_t formFillIdioms(CFG& cfg, AnalysisManager& am);
+// Mutates CFG structure (new blocks, and a statically decided loop pruned).
 
 // ============================================================================
 // The COPY idiom: a counted loop whose only effect is copying elements becomes one
@@ -55,8 +49,7 @@ size_t formFillIdioms(CFG& cfg, AnalysisManager& am);
 // MEM_COPY_N is a memcpy call after the optimizations (largeCopiesToCalls), so until then
 // no alias proof sees its buffers as passed to a call.
 //
-// Returns the number of loops transformed; mutates CFG structure as the fill does.
-size_t formCopyIdioms(CFG& cfg, AnalysisManager& am);
+// Mutates CFG structure as the fill does.
 
 // ============================================================================
 // The MASK-BUILD idiom
@@ -87,8 +80,12 @@ size_t formCopyIdioms(CFG& cfg, AnalysisManager& am);
 // read exactly those bytes, so the loads stay in bounds. Exact only when the
 // compared value is a byte at the compare's width: a one-byte compare, or a
 // constant / value proven to lie in 0..255 -- otherwise the loop is kept.
-//
-// `replace` false only recognizes: under the CFG debug trace it prints, per loop,
-// the decline reason or what it would replace. Returns the number of loops
-// REPLACED (0 when only recognizing).
-size_t formMaskBuildIdioms(CFG& cfg, AnalysisManager& am, bool replace);
+
+class AnalysisManager;
+struct CFG;
+
+// The three idioms, each under its own flag (loop-idiom-mask, loop-idiom-fill,
+// loop-idiom-copy), the mask build first: it changes the CFG, and the others then see fresh
+// analyses. With loop-idiom-mask off the CFG debug trace still says what it would replace.
+// True when a loop was replaced; the caller invalidates ChangeKind::Cfg.
+bool formLoopIdioms(CFG& cfg, AnalysisManager& am);

@@ -22,6 +22,9 @@
 // blend, and declines a setcc feeding arithmetic. Declined:
 //   * arms that are not the constants 0 and 1, nor a value and that value plus or minus
 //     one (through plain copies);
+//   * a stepped arm something else reads too (LLVM's one-use test), but for a carried count:
+//     the step stays in its register either way, so the cmov is one instruction and the bit
+//     form three. heapsort's `if (a[c + 1] > a[c]) ++c`, whose c + 1 is the index;
 //   * a stepped arm narrower than 64 bits whose select is not typed at that width: the
 //     add canonicalizes its result to its width, which is the select's value only then;
 //   * the add form when a later instruction reads the flags the select read: the add
