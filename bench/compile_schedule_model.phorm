@@ -60,14 +60,11 @@ struct Model {
     Job[] jobs;
     umap<string, int> byFunction;   // home-qualified name -> its job
     int[] moduleOf;
-    int functions;                  // the first jobs; then STAGES jobs a module
+    int functions;                  // these jobs come first, then the modules' stages
     int modules;
     i64[] sourceBytes;              // per module
     Array<int[]> importers;         // per module
 };
-
-const int STAGES = 6;   // load, front end, schedule, serialize, published, tail
-const int SERIALIZE = 3;
 
 enum Order : u8 { Path, Estimate, Recorded }
 
@@ -214,7 +211,8 @@ function build(Rule rule, const string dir) -> Model {
         push(m.importers[dep], mod);
         push(m.jobs[load[mod]].waits, published[dep]);
         push(m.jobs[serialize[mod]].waits, serialize[dep]);
-        if (held) { push(m.jobs[schedule[mod]].waits, tail[dep]); }
+        // A backend is marked done after its pmod is written.
+        if (held) { push(m.jobs[schedule[mod]].waits, serialize[dep]); }
     }
 
     Array<int[]> calls;
@@ -306,7 +304,7 @@ function estimated_ranks(const Model m) -> i64[] {
         if (int(i) < m.functions) {
             push(rank, j.size + chain_after(m, chain, mod));
         } else {
-            push(rank, (int(i) - m.functions) % STAGES == SERIALIZE ? i64(0) : chain[mod]);
+            push(rank, chain[mod]);
         }
     }
     // A callee stands before its callers: raise it above each until nothing changes.

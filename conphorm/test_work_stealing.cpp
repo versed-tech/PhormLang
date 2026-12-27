@@ -25,6 +25,40 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
+// Ranked jobs
+// ---------------------------------------------------------------------------
+
+TEST_CASE("RankedJobs: highest rank first, then the one queued first", "[work_stealing]") {
+    const uint64_t ranks[] = {3, 9, 1, 9, 3};
+    const int expected[] = {1, 3, 0, 4, 2};
+    WorkStealingJob jobs[5];
+    RankedJobs queue;
+    REQUIRE(queue.pop() == nullptr);
+    for (int i = 0; i < 5; ++i) {
+        jobs[i].rank = ranks[i];
+        queue.push(&jobs[i]);
+    }
+    REQUIRE(queue.count() == 5);
+    for (int want : expected) REQUIRE(queue.pop() == &jobs[want]);
+    REQUIRE(queue.pop() == nullptr);
+    REQUIRE(queue.count() == 0);
+}
+
+TEST_CASE("WorkStealingPool: every ranked spawn runs once", "[work_stealing]") {
+    WorkStealingPool& pool = WorkStealingPool::instance();
+    const int N = 2000;
+    std::vector<std::atomic<int>> runs(N);
+    std::atomic<int> left{N};
+    for (int i = 0; i < N; ++i)
+        pool.spawnRanked(static_cast<uint64_t>(i % 7), [&runs, &left, i]() {
+            runs[i].fetch_add(1);
+            left.fetch_sub(1);
+        });
+    pool.helpUntil([&left]() { return left.load() == 0; });
+    for (int i = 0; i < N; ++i) REQUIRE(runs[i].load() == 1);
+}
+
+// ---------------------------------------------------------------------------
 // parallel_for
 // ---------------------------------------------------------------------------
 

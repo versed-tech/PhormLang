@@ -106,25 +106,39 @@ static uint64_t pmodSectionChainWeight(const std::filesystem::path& pmodPath) {
 // pmod exists, else the source-file size. Requires dependents_ already built.
 void ParallelCompiler::computeBLevels(const std::vector<ISymbol>& leavesFirstOrder) {
     bLevel_.clear();
+    const bool ranked = WorkStealingPool::instance().ranksJobs();
     std::error_code ec;
     for (auto it = leavesFirstOrder.rbegin(); it != leavesFirstOrder.rend(); ++it) {
         ISymbol m = *it;
         auto dn = dag_.find(m);
         uint64_t own = 0;
-        if (dn != dag_.end() && !dn->second.sourcePath.empty()) {
+        if (ranked) {
+            own = dn->second.sourceBytes;
+        } else if (dn != dag_.end() && !dn->second.sourcePath.empty()) {
             own = pmodSectionChainWeight(dn->second.pmodPath);           // warm: max(IR,AST) section
             if (own == 0) { auto sz = std::filesystem::file_size(dn->second.sourcePath, ec);
                             if (!ec) own = sz; }                          // cold: source bytes
         }
-        uint64_t best = 0;
-        auto dit = dependents_.find(m);
-        if (dit != dependents_.end())
-            for (ISymbol d : dit->second) {
-                auto bit = bLevel_.find(d);
-                if (bit != bLevel_.end()) best = std::max(best, bit->second);
-            }
-        bLevel_[m] = own + best;
+        bLevel_[m] = own + workAfter(m);
     }
+}
+
+uint64_t ParallelCompiler::workAfter(ISymbol q) const {
+    uint64_t longest = 0;
+    auto dit = dependents_.find(q);
+    if (dit != dependents_.end())
+        for (ISymbol d : dit->second) {
+            auto bit = bLevel_.find(d);
+            if (bit != bLevel_.end()) longest = std::max(longest, bit->second);
+        }
+    return longest;
+}
+
+void ParallelCompiler::spawnModuleJob(ISymbol q, bool gatesDependents, std::function<void()> fn) {
+    auto& pool = WorkStealingPool::instance();
+    if (pool.ranksJobs())     pool.spawnRanked(bLevel_.at(q), std::move(fn));
+    else if (gatesDependents) pool.spawnHP(std::move(fn));
+    else                      pool.spawn(std::move(fn));
 }
 
 // Discover the DAG from source import preambles, into the driver's own Node map: scan each module's
@@ -162,6 +176,7 @@ void ParallelCompiler::buildDag(
               node.sourceRead = readWholeFile(node.sourcePath, /*textMode=*/true, text);
               if (node.sourceRead) {
                   node.sourceHash = hashSource(text.data(), text.size());
+                  node.sourceBytes = text.size();
                   ModuleLoader::noteSourceRead(q, node.sourcePath, node.sourceHash);
                   imports = ModuleLoader::scanSourceImportsFromString(text);
               } }
@@ -524,7 +539,8 @@ void ParallelCompiler::runMaySuspendJob(ISymbol q, int optLevel) {
             } catch (...) {
                 captureError(std::current_exception());
             }
-        });
+        },
+        workAfter(q));
     g_compileTrace.writef("[t%lu] flooded    %s jobs=%zu pending=%zu", tid, q.c_str(), flooded,
                           pending_.load(std::memory_order_relaxed));
 
@@ -592,11 +608,10 @@ void ParallelCompiler::fireDependents(ISymbol q, int optLevel) {
 }
 
 void ParallelCompiler::enqueueFrontEnd(ISymbol q, int optLevel) {
-    auto& pool = WorkStealingPool::instance();
     size_t p = pending_.fetch_add(1, std::memory_order_relaxed) + 1;   // FE task
     setPhase(q, ModulePhase::FeEnqueued);
     g_compileTrace.writef("[t%lu] enqueue    %s pending=%zu", getCurrentThreadId(), q.c_str(), p);
-    pool.spawnHP([this, q, optLevel]() {   // FE gates dependents -> critical path
+    spawnModuleJob(q, true, [this, q, optLevel]() {   // FE gates dependents -> critical path
         bool feOk = false;
         try { runFrontEndJob(q, optLevel); feOk = true; }
         catch (...) {
@@ -623,7 +638,7 @@ void ParallelCompiler::tryStartBackend(ISymbol q, int optLevel) {
     for (ISymbol d : dag_.at(q).deps)
         if (!ModuleLoader::backendTailDone(d)) return;
     if (gate.fetch_or(kGateStarted, std::memory_order_acq_rel) & kGateStarted) return;   // started already
-    WorkStealingPool::instance().spawnHP([this, q, optLevel]() {   // publishes the interface -> critical path
+    spawnModuleJob(q, true, [this, q, optLevel]() {   // publishes the interface -> critical path
         // runMaySuspendJob may throw (its backend-batch sentinel releases via RAII on unwind);
         // capture uniformly here like the other jobs.
         try { runMaySuspendJob(q, optLevel); }
@@ -675,7 +690,8 @@ void ParallelCompiler::onModuleBackendComplete(ISymbol q) {
     // it. The backend batch's pending_ token (added at flood in runMaySuspendJob) TRANSFERS to this job,
     // which releases it on completion -- so the drain still waits for the pmod write before compile()
     // returns (warm-rerun cache correctness) without serializing on a critical thread.
-    WorkStealingPool::instance().spawn([this, q]() {
+    // Ranked, it goes at the module's own level: the dependents' backends wait for it to end.
+    spawnModuleJob(q, false, [this, q]() {
         Runtime* rt = ModuleLoader::storeRuntime(q);
         if (rt && rt->compileState()) {
             // Serialize job: backend-tail synthesis (nested Backend jobs, excluded by
@@ -897,12 +913,11 @@ void ParallelCompiler::resolveModule(ISymbol q, int optLevel) {
         // then load concurrently. pending_ tracks the job for the drain; fireDependents runs on the worker,
         // as the recompile path's publish-cascade does; a rare load failure falls back to a
         // recompile from within the job.
-        auto& pool = WorkStealingPool::instance();
         std::filesystem::path pmodPath = node.pmodPath;
         loaded_.fetch_add(1, std::memory_order_relaxed);
         setPhase(q, ModulePhase::ResolveFresh);
         pending_.fetch_add(1, std::memory_order_relaxed);   // fresh-load task
-        pool.spawnHP([this, q, optLevel, pmodPath]() {   // fresh-load gates dependents
+        spawnModuleJob(q, true, [this, q, optLevel, pmodPath]() {   // fresh-load gates dependents
             compile_timing::JobScope _jt(compile_timing::JobKind::Load, q, sym::NO_MODULE, 0);
             bool ok = false;
             try { ok = ModuleLoader::loadFreshModuleIntoStore(q, pmodPath); }
@@ -978,8 +993,8 @@ void ParallelCompiler::compile(
     // schedule) so fireDependents enqueues the critical dependent first; the seed leaves are sorted
     // the same way below. Purely a dispatch-ORDER change -- pmod bytes are order-independent, so this
     // cannot alter output.
+    if (kCritPathSched || WorkStealingPool::instance().ranksJobs()) computeBLevels(order);
     if (kCritPathSched) {
-        computeBLevels(order);
         auto byBLevelDesc = [this](ISymbol a, ISymbol b) {
             uint64_t ba = bLevel_[a], bb = bLevel_[b];
             return ba != bb ? ba > bb : a < b;

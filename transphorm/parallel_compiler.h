@@ -4,8 +4,10 @@
 #include <transphorm/module_loader.h>   // ISymbol, ModuleLoadFlags, CallableRegistry + findSource/scanSourceImports
 
 #include <atomic>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -53,6 +55,7 @@ private:
         // it; the freshness checks compare against it. Unset when the source could not be read.
         bool sourceRead = false;
         uint64_t sourceHash = 0;
+        uint64_t sourceBytes = 0;           // that read's length; 0 when unread
     };
 
     // Discover the DAG rooted at `roots` from source import preambles (scanSourceImports +
@@ -180,8 +183,15 @@ private:
     // highest-b-level-first (seed leaves + each dependents_ list sorted descending) so the longest
     // dependency chain runs gap-free instead of stalling the tail. own-weight = max(IR,AST) pmod-section bytes when a pmod exists (the
     // best empirical predictor of a module's FE+serialize chain cost), else source-file bytes.
-    // Built once from dag_ + dependents_ before seeding (gated on kCritPathSched), then READ-ONLY.
+    // Where the pool ranks its jobs (rank-jobs) it is source bytes throughout, the one unit the
+    // modules and their functions share, and it ranks every job of the module.
+    // Built once from dag_ + dependents_ before seeding (critpath-sched or rank-jobs), then READ-ONLY.
     std::unordered_map<ISymbol, uint64_t> bLevel_;
+    // The longest bLevel_ among q's dependents: the work that waits for q's own to end.
+    uint64_t workAfter(ISymbol q) const;
+    // Queue one of q's module-level jobs: at q's bLevel_ where the pool ranks its jobs, else ahead
+    // of the backend jobs when it `gatesDependents` (WorkStealingPool::spawnHP) or beside them.
+    void spawnModuleJob(ISymbol q, bool gatesDependents, std::function<void()> fn);
     void computeBLevels(const std::vector<ISymbol>& leavesFirstOrder);
 
     // The scheduler's single outstanding-work counter (all queued units: FE tasks, may-suspend

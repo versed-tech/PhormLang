@@ -615,10 +615,13 @@ CallComponents assignCallSccIds(IR& ir);
 // `topLevelOnly(i)` marks function i's job Job::topLevelOnly.
 // `componentDone` runs once per call-graph component, on the thread that finished its last job and
 // before any caller component is released: its members' bodies are final, and so are its callees'.
+// `workAfter` is the longest chain of work that waits for this module, in source bytes; where the
+// pool ranks its jobs, a function's rank is that plus the chain of its callers in the module.
 void floodKeyedBackendJobs(IR& ir, BackendJobState& st, const std::function<void(size_t)>& work,
                            const std::function<void(size_t)>& finish,
                            const std::function<bool(size_t)>& topLevelOnly,
-                           const std::function<void(const std::vector<size_t>&)>& componentDone);
+                           const std::function<void(const std::vector<size_t>&)>& componentDone,
+                           uint64_t workAfter);
 
 // A module compiled on its own, as `phorm -c` does: its imports first, then the module itself
 // to `pmod`. With a non-empty `archive`, also archived as a static library, its manifest

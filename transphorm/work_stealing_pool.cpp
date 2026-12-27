@@ -170,8 +170,30 @@ static bool fePriorityFlag() {
     return on;
 }
 
+extern Flag kRankJobs;
+static bool rankJobsFlag() {
+    static const bool on = kRankJobs.asBool();
+    return on;
+}
+
+void RankedJobs::push(WorkStealingJob* j) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    queue_.push(Entry{j->rank, nextSequence_++, j});
+    count_.fetch_add(1, std::memory_order_release);
+}
+
+WorkStealingJob* RankedJobs::pop() {
+    if (count() == 0) return nullptr;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (queue_.empty()) return nullptr;
+    WorkStealingJob* j = queue_.top().job;
+    queue_.pop();
+    count_.fetch_sub(1, std::memory_order_relaxed);
+    return j;
+}
+
 WorkStealingPool::WorkStealingPool()
-    : perturb_(poolPerturbFlag()), fePrio_(fePriorityFlag()),
+    : perturb_(poolPerturbFlag()), fePrio_(fePriorityFlag()), rankJobs_(rankJobsFlag()),
       generation_(nextGeneration_.fetch_add(1, std::memory_order_relaxed)) {
     // kParallelThreads is the TOTAL participant count (the main thread + background
     // workers), NOT the worker count. The calling (main) thread always participates --
@@ -280,6 +302,8 @@ WorkStealingPool::Job* WorkStealingPool::findWork(Tls& self) {
             return j;
         }
     }
+
+    if (Job* j = ranked_.pop()) return j;
 
     // Then steal-scan the other deques, starting past our own index to spread
     // thief contention across victims.
@@ -427,9 +451,9 @@ void WorkStealingPool::dumpStallDiagnostic(uint64_t stalledMs, size_t helped) {
     {
         std::lock_guard<std::mutex> lk(idleMtx_);
         fprintf(stderr,
-                "    deques=%d queuedApprox=%lld hpCount=%d sleepers=%d pendingWakes=%d "
+                "    deques=%d queuedApprox=%lld hpCount=%d ranked=%d sleepers=%d pendingWakes=%d "
                 "shutdown=%d\n",
-                high, (long long)queued, hpCount_.load(std::memory_order_acquire),
+                high, (long long)queued, hpCount_.load(std::memory_order_acquire), ranked_.count(),
                 sleepers_.load(std::memory_order_acquire), pendingWakes_,
                 shutdown_.load(std::memory_order_acquire) ? 1 : 0);
     }
@@ -530,6 +554,15 @@ void WorkStealingPool::spawnHP(std::function<void()> fn) {
     j->detached = true;
     { std::lock_guard<std::mutex> lk(hpMtx_); hpQueue_.push_back(j); }
     hpCount_.fetch_add(1, std::memory_order_release);
+    notifyWorkers(1);
+}
+
+void WorkStealingPool::spawnRanked(uint64_t rank, std::function<void()> fn) {
+    Job* j = new Job();
+    j->fn = std::move(fn);
+    j->detached = true;
+    j->rank = rank;
+    ranked_.push(j);
     notifyWorkers(1);
 }
 
@@ -713,7 +746,9 @@ void WorkStealingPool::queueKeyed(Job* j) {
     // Read before the push: once j is on the deque a thief can pop, run and reclaim it, and
     // the map's ref is then the last, so j is freed before this thread reads it again.
     const uint64_t key = j->key;
-    self.deque->push(j);   // deque carries the raw ptr (lock-free); map keeps it alive
+    // Either queue carries the raw ptr; the map keeps the job alive.
+    if (rankJobs_) ranked_.push(j);
+    else           self.deque->push(j);
     if (perturb_) wsHotPerturbYield();   // widen the window in which a thief runs and frees j
     compileTrace("[t%lu] spawnKeyed key=%p job=%p live=%zu", getCurrentThreadId(),
                  (void*)key, (void*)j, keyedLive_.load(std::memory_order_relaxed));

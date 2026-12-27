@@ -3518,6 +3518,29 @@ static void releaseFinishedCallers(CallOrderRelease& co, IR& ir, const BackendJo
         if (co.calleesLeft[c].fetch_sub(1, std::memory_order_acq_rel) == 1) queueComponent(co, c);
 }
 
+// A function's backend work as source bytes, the unit the module chains are measured in: std and
+// ast at -O2 average nine source bytes an instruction, and the time follows the instruction count.
+static uint64_t backendWork(const Function& f) {
+    static constexpr uint64_t kSourceBytesPerInstruction = 9;
+    uint64_t instructions = 0;
+    for (const auto& b : f.blocks) instructions += b->instructions.size();
+    return instructions * kSourceBytesPerInstruction;
+}
+
+// Per component, the longest chain of work from it through its callers and out of the module. A
+// caller's number is above its callees', so descending order has every caller final first.
+static std::vector<uint64_t> componentRanks(const IR& ir, const CallComponents& comps, uint64_t workAfter) {
+    std::vector<uint64_t> own(comps.count, 0);
+    for (const auto& f : ir.functions)
+        if (f && !f->isPipelined()) own[f->callSccId] += backendWork(*f);
+    std::vector<uint64_t> rank(comps.count, workAfter);
+    for (uint32_t s = comps.count; s-- > 0;) {
+        rank[s] += own[s];
+        for (uint32_t callee : comps.calleeSccs[s]) rank[callee] = std::max(rank[callee], rank[s]);
+    }
+    return rank;
+}
+
 // This is the ordering LLVM's IPRA uses (with -enable-ipra it switches CodeGen to bottom-up
 // on the call graph so a callee is generated before its callers). LLVM gets away with plain
 // ordering because its CodeGen is sequential; here the backend is a work-stealing pool, so the
@@ -3527,7 +3550,8 @@ static void releaseFinishedCallers(CallOrderRelease& co, IR& ir, const BackendJo
 void floodKeyedBackendJobs(IR& ir, BackendJobState& st, const std::function<void(size_t)>& work,
                            const std::function<void(size_t)>& finish,
                            const std::function<bool(size_t)>& topLevelOnly,
-                           const std::function<void(const std::vector<size_t>&)>& componentDone) {
+                           const std::function<void(const std::vector<size_t>&)>& componentDone,
+                           uint64_t workAfter) {
     auto& pool = WorkStealingPool::instance();
     const size_t n = ir.functions.size();
     // Shared by every job and owned by them, not by `st`: `finish` may complete the module,
@@ -3541,12 +3565,15 @@ void floodKeyedBackendJobs(IR& ir, BackendJobState& st, const std::function<void
             Function* func = ir.functions[i].get();
             if (!func || func->isPipelined()) continue;
             st.remaining.fetch_add(1, std::memory_order_relaxed);
+            // Before the job is claimable: a thief may be rewriting the body from then on.
+            const uint64_t rank = pool.ranksJobs() ? workAfter + backendWork(*func) : 0;
             WorkStealingPool::Job* j = pool.registerKeyed(func->jobKey.value, [body, i]() {
                 body->work(i);
                 body->componentDone({i});
                 body->finish(i);
             });
             j->topLevelOnly = topLevelOnly(i);
+            j->rank = rank;
             pool.queueKeyed(j);
         }
         return;
@@ -3584,6 +3611,10 @@ void floodKeyedBackendJobs(IR& ir, BackendJobState& st, const std::function<void
     // no release ever reads a component's job list while this thread is still filling it.
     for (uint32_t s = 0; s < comps.count; ++s) co.calleesLeft[s].fetch_add(1, std::memory_order_relaxed);
 
+    // Before any job is claimable: a thief may be rewriting a body from then on.
+    std::vector<uint64_t> ranks(comps.count, 0);
+    if (pool.ranksJobs()) ranks = componentRanks(ir, comps, workAfter);
+
     for (size_t i = 0; i < n; ++i) {
         Function* func = ir.functions[i].get();
         if (!func || func->isPipelined()) continue;
@@ -3595,6 +3626,7 @@ void floodKeyedBackendJobs(IR& ir, BackendJobState& st, const std::function<void
                 body->finish(i);
             });
         j->topLevelOnly = topLevelOnly(i);
+        j->rank = ranks[func->callSccId];
         co.sccJobs[func->callSccId].push_back(j);
     }
     // Tarjan numbers components callees-first, so ascending order releases leaves first.
@@ -3622,7 +3654,8 @@ void Runtime::floodBackendJobs(IR& ir, const PipelineConfig& config, BackendJobS
         [&st](size_t) { st.remaining.fetch_sub(1, std::memory_order_acq_rel); },
         [](size_t) { return false; },
         // This path publishes at its tail (synthesizeBackendTail).
-        [](const std::vector<size_t>&) {});
+        [](const std::vector<size_t>&) {},
+        0);   // one module compiled on its own: nothing waits for it
 }
 
 // Drain this module's flooded jobs then emit the deferred diagnostics/timing.

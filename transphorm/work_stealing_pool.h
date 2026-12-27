@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>      // std::shared_ptr / enable_shared_from_this -- keyed-job lifetime
 #include <mutex>
+#include <queue>       // std::priority_queue (RankedJobs)
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -108,6 +109,9 @@ struct WorkStealingJob : public std::enable_shared_from_this<WorkStealingJob> {
     // identity-checked, so a re-spawn under the same key is never clobbered. Zero
     // for non-keyed jobs.
     uint64_t key = 0;
+    // The work left on the longest chain of jobs that starts with this one, in the unit its
+    // producer uses for all of them; read only where the pool ranks its jobs (rank-jobs).
+    uint64_t rank = 0;
     // A keyed job's map entry goes when BOTH its unique pop and its single run have
     // happened; each casts one vote here and the second erases. Erasing at the pop
     // alone would drop a job that another thread had CLAIMED and was still running, so
@@ -132,6 +136,29 @@ struct WorkStealingJob : public std::enable_shared_from_this<WorkStealingJob> {
     // Run the body, capturing any exception, then set the completion latch.
     // Out-of-line in the .cpp (PhormCompileJobScope leak-tag).
     void run();
+};
+
+// Queued jobs, the highest rank first and, of equal ranks, the one queued first. A job is popped
+// exactly once, as from a deque. Any thread may push and pop.
+class RankedJobs {
+public:
+    void push(WorkStealingJob* j);
+    WorkStealingJob* pop();   // nullptr when empty
+    int count() const { return count_.load(std::memory_order_acquire); }
+
+private:
+    struct Entry {
+        uint64_t rank;
+        uint64_t sequence;
+        WorkStealingJob* job;
+        bool operator<(const Entry& o) const {
+            return rank != o.rank ? rank < o.rank : sequence > o.sequence;
+        }
+    };
+    std::mutex mtx_;
+    std::priority_queue<Entry> queue_;
+    uint64_t nextSequence_ = 0;
+    std::atomic<int> count_{0};   // keeps the empty case a single load
 };
 
 class WorkStealingPool {
@@ -170,6 +197,11 @@ public:
     // ahead of local/stolen backend work, so the DAG's serial FE spine doesn't starve behind the abundant
     // backend flood. Falls back to spawn() (no priority) unless the fe-priority flag (PHORM_FE_PRIORITY) is set.
     void spawnHP(std::function<void()> fn);
+    // The rank-jobs flag, read once: keyed jobs then wait in one queue every thread takes the
+    // highest rank from, and a producer spawns its other jobs with spawnRanked. A thread's own
+    // deque keeps what it must get back itself, join branches and plain spawns.
+    bool ranksJobs() const { return rankJobs_; }
+    void spawnRanked(uint64_t rank, std::function<void()> fn);
 
     // Keyed (claimable) per-function backend jobs -- the `stealJobFor(f)` mechanism
     // a comptime uses to drive one. `spawnKeyed` floods a
@@ -365,6 +397,7 @@ public:
     // first) so the DAG serial FE spine is not starved behind the backend flood. Cached from kFePriority
     // at pool construction (after flag-init) -> a plain bool read in the hot findWork/spawnHP paths.
     const bool fePrio_;
+    const bool rankJobs_;   // ranksJobs()
     // This pool's number, unique in the process (from 1); a thread's Tls is valid
     // only for the generation it registered with.
     const uint64_t generation_;
@@ -431,6 +464,7 @@ public:
     std::mutex hpMtx_;
     std::deque<Job*> hpQueue_;
     std::atomic<int> hpCount_{0};
+    RankedJobs ranked_;   // empty unless ranksJobs() or spawnRanked
     // topLevelOnly jobs popped by a thread inside another job's body, waiting for a thread
     // at job depth 0 (findWork). deferredCount_ keeps the common empty case a single load.
     std::mutex deferredMtx_;

@@ -245,6 +245,7 @@ that happens in your program.
 | `--flag dump-dag=1` | The module graph: each module's imports and level, and the longest chain against the widest level. |
 | `--flag recompile-reason=1` | Why each module was recompiled instead of loaded. |
 | `--flag critpath-sched=1` | Of the modules ready to start, start first the one with the longest chain of dependents behind it, instead of taking them in the order they became ready. Off by default. |
+| `--flag rank-jobs=1` | Of every task ready to run, functions as well as module stages, take the one with the longest chain of work behind it. The compiled modules are the same bytes either way. Off by default. |
 
 The parallelism a program's compile can reach depends on its graph: a long chain of modules,
 each importing the last, compiles mostly in order however many threads there are, while the
