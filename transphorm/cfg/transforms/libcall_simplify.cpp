@@ -1,5 +1,6 @@
 #include <transphorm/cfg/transforms/libcall_simplify.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
 #include <platphorm/flag_registry.h>   // Flag
@@ -18,8 +19,6 @@
 #include <transphorm/cfg/ymm_legacy.h>          // firstStayingLegacyInYmm
 
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <variant>
 
 Flag kWideBlockMoves{"wide-block-moves", FlagTier::Tuning, CacheImpact::ModuleOutput, true,
@@ -32,8 +31,8 @@ size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const Rodat
     const char* fnName = cfg.function->name.c_str();
 
     // Each name's def, kept only when it is the name's ONLY def.
-    std::unordered_map<VReg, Instruction*> soleDef;
-    std::unordered_set<VReg> multiDef;
+    VRegMap<Instruction*> soleDef;
+    VRegSet multiDef;
     for (auto& bp : cfg.blocks) {
         if (!bp->irBlock) continue;
         for (Instruction& in : bp->irBlock->instructions) {

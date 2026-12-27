@@ -18,8 +18,9 @@
 // the result is the scalar loop's bit for bit (LLVM's PHI bundles, GCC's SLP reduction
 // groups).
 
+#include <platphorm/flat_map.h>
+
 #include <cstddef>
-#include <unordered_set>
 
 struct CFG;
 struct BasicBlock;
@@ -27,4 +28,4 @@ class AnalysisManager;
 
 // The trees vectorized. `loops` gains the header of each innermost loop it vectorized in (a
 // versioned loop's checked copy's), for the unroll after it.
-size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const BasicBlock*>& loops);
+size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, FlatSet<const BasicBlock*>& loops);

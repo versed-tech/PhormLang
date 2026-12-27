@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/cfg_edit.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -15,8 +19,6 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -184,7 +186,7 @@ VRegSubstitutions collapseTrivialPhis(CFG& cfg, const std::vector<CFGBlock*>& bl
         }
         mentions.alias(pr.second, pr.first);
     }
-    std::unordered_set<VReg> dead;
+    VRegSet dead;
     for (auto& pr : collapses) dead.insert(pr.first);
     VRegList deadList(dead.begin(), dead.end());
     for (CFGBlock* blk : mentions.blocksNaming(deadList)) {
@@ -202,8 +204,8 @@ VRegSubstitutions collapseTrivialPhis(CFG& cfg, const std::vector<CFGBlock*>& bl
 // Pruning what an edit left unreachable -- see cfg_edit.h.
 // ============================================================================
 
-static std::unordered_set<CFGBlock*> reachableFromEntry(CFG& cfg) {
-    std::unordered_set<CFGBlock*> reach;
+static FlatSet<CFGBlock*> reachableFromEntry(CFG& cfg) {
+    FlatSet<CFGBlock*> reach;
     if (!cfg.entry) return reach;
     std::vector<CFGBlock*> stk{cfg.entry};
     reach.insert(cfg.entry);
@@ -218,9 +220,9 @@ static std::unordered_set<CFGBlock*> reachableFromEntry(CFG& cfg) {
 // Clear every block outside `reach` and unlink the ones that still had edges, which
 // are the only edges the clearing changes. Returns the phis of the surviving blocks
 // that lose such a predecessor, snapshotted before the unlink.
-static std::vector<PhiArgsByPred> clearUnreached(CFG& cfg, const std::unordered_set<CFGBlock*>& reach) {
+static std::vector<PhiArgsByPred> clearUnreached(CFG& cfg, const FlatSet<CFGBlock*>& reach) {
     std::vector<PhiArgsByPred> survivors;
-    std::unordered_set<CFGBlock*> snapped;
+    FlatSet<CFGBlock*> snapped;
     std::vector<CFGBlock*> linked;
     for (auto& blk : cfg.blocks) {
         if (!blk->irBlock || reach.count(blk.get())) continue;
@@ -233,7 +235,7 @@ static std::vector<PhiArgsByPred> clearUnreached(CFG& cfg, const std::unordered_
     return survivors;
 }
 
-void cfgEraseBlocks(CFG& cfg, const std::unordered_set<BasicBlock*>& dead) {
+void cfgEraseBlocks(CFG& cfg, const FlatSet<BasicBlock*>& dead) {
     Function* fn = cfg.function;
     fn->blocks.erase(std::remove_if(fn->blocks.begin(), fn->blocks.end(),
         [&](const std::unique_ptr<BasicBlock>& p){ return dead.count(p.get()) > 0; }),
@@ -257,7 +259,7 @@ void cfgEraseBlocks(CFG& cfg, const std::unordered_set<BasicBlock*>& dead) {
 }
 
 void cfgRekeyPhiPreds(std::vector<PhiArgsByPred>& caps,
-                      const std::unordered_map<CFGBlock*, CFGBlock*>& remap) {
+                      const FlatMap<CFGBlock*, CFGBlock*>& remap) {
     if (remap.empty()) return;
     // A `to` that is itself a `from`, followed to the end; a cycle has no end to take.
     auto finalOf = [&](CFGBlock* b) {
@@ -281,19 +283,19 @@ void cfgRekeyPhiPreds(std::vector<PhiArgsByPred>& caps,
     }
 }
 
-std::unordered_set<CFGBlock*> cfgPruneUnreachable(CFG& cfg) {
+FlatSet<CFGBlock*> cfgPruneUnreachable(CFG& cfg) {
     cfg.rebuildEdges();
-    const std::unordered_set<CFGBlock*> reach = reachableFromEntry(cfg);
+    const FlatSet<CFGBlock*> reach = reachableFromEntry(cfg);
     clearUnreached(cfg, reach);
     return reach;
 }
 
-std::unordered_set<CFGBlock*> cfgPruneUnreachableAfterEdit(CFG& cfg, const std::vector<CFGBlock*>& changed,
+FlatSet<CFGBlock*> cfgPruneUnreachableAfterEdit(CFG& cfg, const std::vector<CFGBlock*>& changed,
                                                            const std::vector<CFGBlock*>& newTargets,
                                                            const std::vector<PhiArgsByPred>& caps) {
     cfg.rebuildEdgesOf(changed, newTargets);
     cfgRealignPhis(caps, [](CFGBlock*) { return true; });
-    const std::unordered_set<CFGBlock*> reach = reachableFromEntry(cfg);
+    const FlatSet<CFGBlock*> reach = reachableFromEntry(cfg);
     const std::vector<PhiArgsByPred> survivors = clearUnreached(cfg, reach);
     cfgRealignPhis(survivors, [&](CFGBlock* b) { return reach.count(b) != 0; });
     return reach;
@@ -305,9 +307,9 @@ void cfgClearDeadAfterEdit(CFG& cfg, const std::vector<CFGBlock*>& changed,
                            const std::vector<CFGBlock*>& dead) {
     cfg.rebuildEdgesOf(changed, newTargets);
     cfgRealignPhis(caps, [](CFGBlock*) { return true; });
-    const std::unordered_set<CFGBlock*> deadSet(dead.begin(), dead.end());
+    const FlatSet<CFGBlock*> deadSet(dead.begin(), dead.end());
     std::vector<PhiArgsByPred> survivors;
-    std::unordered_set<CFGBlock*> snapped;
+    FlatSet<CFGBlock*> snapped;
     std::vector<CFGBlock*> linked;
     for (CFGBlock* d : dead) {
         if (!d->irBlock) continue;
@@ -325,7 +327,7 @@ void cfgClearDeadAfterEdit(CFG& cfg, const std::vector<CFGBlock*>& changed,
         if (d->irBlock && d->irBlock->instructions.empty()) d->irBlock->instructions.push_back(Instr::ret());
 }
 
-void cfgMintDef(const Instruction& in, std::unordered_map<VReg, VReg>& M, VRegMinter& minter) {
+void cfgMintDef(const Instruction& in, VRegMap<VReg>& M, VRegMinter& minter) {
     const VReg d = InstrAccess::getDef(in);
     // Whole class, both halves: the clone computes the same value one iteration on -- same
     // width as well as same pool. That IS `mintLike`, which also seeds above the physreg
@@ -346,11 +348,11 @@ bool cloneBodyRegionCopy(CFG& cfg,
                          CFGBlock* headerCfg,
                          const InstrVec& headerPrologue,
                          const char* labelSuffix,
-                         std::unordered_map<VReg, VReg>& M,
+                         VRegMap<VReg>& M,
                          VRegMinter& minter,
                          std::vector<PhiFixup>& fixups,
-                         std::unordered_map<CFGBlock*, BasicBlock*>& blockMap,
-                         std::unordered_map<BasicBlock*, BasicBlock*>& irClone) {
+                         FlatMap<CFGBlock*, BasicBlock*>& blockMap,
+                         FlatMap<BasicBlock*, BasicBlock*>& irClone) {
     for (CFGBlock* B : bodyBlocks) {
         char lbl[96];
         std::snprintf(lbl, sizeof(lbl), "%s%s", B->irBlock->label.c_str(), labelSuffix);

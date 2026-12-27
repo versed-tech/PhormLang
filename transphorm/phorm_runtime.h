@@ -4,6 +4,8 @@
 // Phorm Runtime - Shared functionality for phorm CLI and test harnesses
 // ============================================================================
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/aot_library_manifest.h>   // AotLibraryManifest (held by value)
 #include <transphorm/aot_subsystem.h>          // AotSubsystem (held by value)
 #include <transphorm/callable_registry.h>
@@ -22,7 +24,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 #include <atomic>
 #include <mutex>
@@ -201,7 +202,7 @@ struct Runtime {
     // The checker of the unit being compiled, while it checks.
     TypeChecker* activeChecker_ = nullptr;
     // The other modules whose handlers this compile ran: the unit's pmod depends on their source.
-    std::unordered_set<ISymbol> hookRanModules_;
+    FlatSet<ISymbol> hookRanModules_;
 
     static void printTimings();
     // The default module search paths on the calling thread, once per thread. See the definition.

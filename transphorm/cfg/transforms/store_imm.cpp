@@ -4,6 +4,7 @@
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
 #include <platphorm/flag_registry.h>   // Flag
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_core.h>   // Function: the trace names it
 #include <transphorm/ir_instruction.h>
@@ -15,7 +16,6 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <unordered_map>
 #include <vector>
 
 Flag kStoreImmFold{"store-imm-fold", FlagTier::Internal, CacheImpact::ModuleOutput, true,
@@ -41,7 +41,7 @@ static size_t foldDefsIntoStores(CFG& cfg, const char* name, StoreFoldRule rule)
         Instruction folded;
     };
     std::vector<StoreSite> sites;
-    std::unordered_map<Instruction*, int> foldableUses;
+    FlatMap<Instruction*, int> foldableUses;
     const SsaDefUse du = buildSsaDefUse(cfg, [&](Instruction& in, CFGBlock&) {
         if (in.op != Op::MOV_MR || !x64::isVirtualReg(in.rs1)) return;
         sites.push_back({&in, nullptr, in});

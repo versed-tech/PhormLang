@@ -4,6 +4,7 @@
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flag_registry.h>       // Flag: aot-lib-dir
+#include <platphorm/flat_map.h>
 #include <platphorm/image_run.h>
 #include <platphorm/jit_unwind.h>          // buildWin64UnwindInfo / buildSysvEhFrame
 #include <platphorm/phorm_asan.h>          // PHORM_ASAN_BUILD: an ASan compiler's images need its DLL
@@ -153,15 +154,15 @@ EmittedCodeVec emitCode(const std::vector<Function*>& fns, JitEmitContext& emitC
 void keepReachable(std::vector<Function*>& own, EmittedCodeVec& codes,
                    const std::vector<const Function*>& roots, const std::vector<uint32_t>& rootIds,
                    const CallableRegistry& callables) {
-    std::unordered_map<const Function*, size_t> codeOf;
+    FlatMap<const Function*, size_t> codeOf;
     for (size_t i = 0; i < codes.size(); ++i) codeOf[codes[i].func] = i;
-    std::unordered_map<uint32_t, const Function*> ownById;
-    std::unordered_map<const Function*, const Function*> dtorOfBody;
+    FlatMap<uint32_t, const Function*> ownById;
+    FlatMap<const Function*, const Function*> dtorOfBody;
     for (const Function* f : own) {
         if (f->funcId != UINT32_MAX) ownById[f->funcId] = f;
         if (const Function* body = frameDtorBodyOf(*f, callables)) dtorOfBody[body] = f;
     }
-    std::unordered_set<const Function*> reached;
+    FlatSet<const Function*> reached;
     std::vector<const Function*> work;
     auto reach = [&](const Function* f) {
         if (f && codeOf.count(f) && reached.insert(f).second) work.push_back(f);
@@ -221,7 +222,7 @@ uint32_t appendCode(ObjectFile& obj, size_t text, const std::vector<uint8_t>& co
 void placeCode(ObjectFile& obj, size_t text, EmittedCodeVec& codes,
                const std::function<FunctionSymbol(const Function&)>& symbolFor,
                EmittedVec& emitted, UnwindVec& unwinds,
-               std::unordered_map<const Function*, uint32_t>& symbolOfFn) {
+               FlatMap<const Function*, uint32_t>& symbolOfFn) {
     for (EmittedCode& c : codes) {
         const uint32_t at = appendCode(obj, text, c.bytes);
         const FunctionSymbol sym = symbolFor(*c.func);
@@ -238,7 +239,7 @@ void placeCode(ObjectFile& obj, size_t text, EmittedCodeVec& codes,
 // PDB link /DEBUG writes names it. The symbols themselves stay file-local, which a PDB does not
 // carry. ELF needs nothing: its local symbols are in the image's .symtab already.
 void addDebugProcs(ObjectFile& obj, const EmittedVec& emitted,
-                   const std::unordered_map<const Function*, uint32_t>& symbolOfFn) {
+                   const FlatMap<const Function*, uint32_t>& symbolOfFn) {
 #ifdef _WIN32
     if (!kAotDebug.asBool()) return;
     std::vector<CodeViewProc> procs;
@@ -930,7 +931,7 @@ bool libraryNeedsNoRuntime(IR& ir, const ImageEntryFunctions& entries, bool stat
         const FnPtrShape s = fnPtrShape(ex.callable->signature);
         if (!s.params.empty() || s.ret) return false;
     }
-    std::unordered_set<uint32_t> ownIds;
+    FlatSet<uint32_t> ownIds;
     for (const Function* f : own)
         if (f->funcId != UINT32_MAX) ownIds.insert(f->funcId);
     for (const Emitted& e : emitted)
@@ -954,7 +955,7 @@ bool libraryNeedsNoRuntime(IR& ir, const ImageEntryFunctions& entries, bool stat
 // are kept, doing nothing, so callers and the C header do not change. Returns the exported names.
 std::vector<std::string> placeRuntimeFreeEntries(ObjectFile& obj, size_t text, ISymbol module,
                                                  const std::vector<AotExport>& exports,
-                                                 const std::unordered_map<const Function*, uint32_t>& symbolOfFn,
+                                                 const FlatMap<const Function*, uint32_t>& symbolOfFn,
                                                  const TypeRegistry& types, UnwindVec& unwinds) {
     std::vector<std::string> names;
     uint32_t at = 0;
@@ -987,7 +988,7 @@ std::vector<std::string> placeRuntimeFreeEntries(ObjectFile& obj, size_t text, I
 // exported names.
 std::vector<std::string> placeLibraryEntries(ObjectFile& obj, size_t text, ISymbol module,
                                              const std::vector<AotExport>& exports,
-                                             const std::unordered_map<const Function*, uint32_t>& symbolOfFn,
+                                             const FlatMap<const Function*, uint32_t>& symbolOfFn,
                                              const TypeRegistry& types, CallableRegistry& callables,
                                              bool threadlocals, uint32_t tlsBlockEntry,
                                              UnwindVec& unwinds) {
@@ -1185,29 +1186,29 @@ struct AotImageBuild {
     const std::vector<AotExport> exports;
 
     std::vector<std::pair<ISymbol, const AotLibraryManifest*>> libraryList{};
-    std::unordered_map<ISymbol, const AotLibraryManifest*> libraries{};
+    FlatMap<ISymbol, const AotLibraryManifest*> libraries{};
     // What a library calls and does not own: the image defines it, and must let it be seen.
     std::unordered_set<std::string> requiredByLibrary{};
     std::vector<Function*> own{};
     std::vector<const Function*> fromLibrary{};
-    std::unordered_set<uint32_t> directCallIds{};   // callees reached by `call rel32`
+    FlatSet<uint32_t> directCallIds{};   // callees reached by `call rel32`
     std::vector<const CallableInfo*> libraryOnly{};
-    std::unordered_map<uint32_t, const char*> nativeSymbolOf{};   // funcId -> linker symbol
+    FlatMap<uint32_t, const char*> nativeSymbolOf{};   // funcId -> linker symbol
     // The natives the COMPILER defines (the compiler as a library, comptime reflection): an
     // image that reaches one links transphorm too.
-    std::unordered_set<uint32_t> compilerNatives{};
+    FlatSet<uint32_t> compilerNatives{};
     ObjectFile obj{};
     // A compiler native's symbol is what puts transphorm on the link line.
     bool linksCompiler{};
     size_t text{};
     EmittedVec emitted{};
     UnwindVec unwinds{};
-    std::unordered_map<const Function*, uint32_t> symbolOfFn{}; // every emitted function's symbol
+    FlatMap<const Function*, uint32_t> symbolOfFn{}; // every emitted function's symbol
     bool runtimeFree{};
     uint32_t tlsBlockEntry = UINT32_MAX;
     uint32_t preemptSlotsEntry = UINT32_MAX;
     std::vector<std::string> exportedNames{};
-    std::unordered_map<uint32_t, uint32_t> symbolOf{};          // funcId -> symbol index
+    FlatMap<uint32_t, uint32_t> symbolOf{};          // funcId -> symbol index
     std::vector<std::pair<uint32_t, uint32_t>> symbolOrder{};   // (funcId, symbol), emitted order
     uint32_t ehFramesSym{};
     uint32_t rodataSym{};
@@ -1221,7 +1222,7 @@ struct AotImageBuild {
     size_t dispatch{};
     uint32_t dispatchSym{};
     uint32_t actorIdsSym{};
-    std::unordered_set<uint32_t> tableEntry{};   // funcIds the table gives an address
+    FlatSet<uint32_t> tableEntry{};   // funcIds the table gives an address
     std::vector<std::pair<uint32_t, ExternFuncInfo*>> externs{};
     size_t rdata{};
     uint32_t tableSym{};
@@ -1273,7 +1274,7 @@ void AotImageBuild::gatherLibraries() {
     {
         std::vector<std::pair<ISymbol, const AotLibraryManifest*>> ordered;
         std::vector<ISymbol> post;   // every library after those it is built on
-        std::unordered_set<ISymbol> visited;
+        FlatSet<ISymbol> visited;
         std::function<void(ISymbol)> visit = [&](ISymbol lib) {
             if (!visited.insert(lib).second) return;
             for (const auto& [dep, hash] : libraries.at(lib)->builtAgainst) {
@@ -2054,16 +2055,16 @@ struct AotLibraryBuild {
 
     ObjectFile obj{};
     std::vector<Function*> own{};
-    std::unordered_set<const Function*> comptimeIr{};
-    std::unordered_set<const Function*> hooks{};
-    std::unordered_map<uint32_t, const Function*> ownById{};
-    std::unordered_set<uint32_t> directCallIds{};
-    std::unordered_map<uint32_t, const char*> nativeSymbolOf{};
-    std::unordered_set<uint32_t> compilerNatives{};
+    FlatSet<const Function*> comptimeIr{};
+    FlatSet<const Function*> hooks{};
+    FlatMap<uint32_t, const Function*> ownById{};
+    FlatSet<uint32_t> directCallIds{};
+    FlatMap<uint32_t, const char*> nativeSymbolOf{};
+    FlatSet<uint32_t> compilerNatives{};
     size_t text{};
     EmittedVec emitted{};
     UnwindVec unwinds{};
-    std::unordered_map<const Function*, uint32_t> symbolOfFn{};
+    FlatMap<const Function*, uint32_t> symbolOfFn{};
     uint32_t rodataSym{};
     uint32_t globalsSym = UINT32_MAX;
     size_t data{};

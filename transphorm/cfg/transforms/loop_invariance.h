@@ -14,23 +14,25 @@
 //
 // Definitions in loop_invariance.cpp.
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/cfg.h>
 
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 // vreg -> the block defining it. In SSA a vreg has one def; a physreg pin may have
 // several, and the last one wins, which is why callers gate on `isVirtualReg` where the
 // distinction matters.
-using DefBlockMap = std::unordered_map<VReg, CFGBlock*>;
+using DefBlockMap = VRegMap<CFGBlock*>;
 
 // vreg -> the instruction defining it. The sibling of DefBlockMap, for callers that need
 // the DEF itself rather than just where it lives -- a decline trace naming what actually
 // varies, or a check on the def's opcode. Same walk shape, so the two cannot disagree
 // about what counts as a def.
-using DefInstrMap = std::unordered_map<VReg, const Instruction*>;
+using DefInstrMap = VRegMap<const Instruction*>;
 
 DefBlockMap buildDefBlockMap(CFG& cfg);
 DefInstrMap buildDefInstrMap(CFG& cfg);
@@ -42,8 +44,8 @@ DefInstrMap buildDefInstrMap(CFG& cfg);
 struct DefInstrIndex {
     DefInstrMap map;
     // Each register's defining blocks, ascending by id, with that block's last def.
-    std::unordered_map<VReg, std::vector<std::pair<size_t, const Instruction*>>> defsOf;
-    std::unordered_map<const CFGBlock*, std::vector<VReg>> definedIn;
+    VRegMap<std::vector<std::pair<size_t, const Instruction*>>> defsOf;
+    FlatMap<const CFGBlock*, std::vector<VReg>> definedIn;
     explicit DefInstrIndex(CFG& cfg);
     void refresh(CFGBlock* b);
     // Throws, naming `who`, unless `map` equals buildDefInstrMap(cfg): the PHORM_VERIFY check
@@ -103,5 +105,5 @@ const char* singleLatchAndPreheader(const LoopInfo* L, CFGBlock*& latch, CFGBloc
 // is set, never in `skipHeaders` -- the loops the per-loop rewrites (induction rebase,
 // parallel accumulators) take.
 bool innermostSingleLatchSelected(const LoopInfo* L,
-                                  const std::unordered_set<const BasicBlock*>* onlyHeaders,
-                                  const std::unordered_set<const BasicBlock*>* skipHeaders);
+                                  const FlatSet<const BasicBlock*>* onlyHeaders,
+                                  const FlatSet<const BasicBlock*>* skipHeaders);

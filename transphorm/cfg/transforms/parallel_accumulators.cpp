@@ -1,7 +1,10 @@
 #include <transphorm/cfg/transforms/parallel_accumulators.h>
 
 #include <inphorm/ir_ops.h>     // opToString
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -27,8 +30,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 std::vector<DependencyRunner> ParallelAccumulators::dependencies() {
@@ -93,7 +94,7 @@ struct AccChain {
 
 // Every use of every value, by site. A phi's use is its block (the edge does not matter
 // here: a chain value read by any phi other than the accumulator's own is refused).
-using UseMap = std::unordered_map<VReg, std::vector<UseSite>>;
+using UseMap = VRegMap<std::vector<UseSite>>;
 
 static UseMap buildUses(CFG& cfg) {
     UseMap uses;
@@ -202,7 +203,7 @@ struct AccLoopPlan {
     CFGBlock* exitTo = nullptr;
     std::vector<AccChain> chains;
     CFGBlock* combine = nullptr;                  // set by the rewrite
-    std::unordered_map<VReg, VReg> rename;        // latch value -> combined value
+    VRegMap<VReg> rename;        // latch value -> combined value
 };
 
 // A header phi the rewrite adds for an extra accumulator.
@@ -211,8 +212,8 @@ struct AccNewPhi { CFGBlock* H = nullptr; VReg rd = NO_REG; CFGBlock* pre = null
 // The loops worth splitting and, per loop, the accumulators that fit the register budget.
 // False when SSA liveness is unavailable (the whole pass then changes nothing).
 bool planAccumulatorLoops(CFG& cfg, AnalysisManager& am,
-                          const std::unordered_set<const BasicBlock*>* onlyHeaders,
-                          const std::unordered_set<const BasicBlock*>* skipHeaders,
+                          const FlatSet<const BasicBlock*>* onlyHeaders,
+                          const FlatSet<const BasicBlock*>* skipHeaders,
                           int want, int wantFp, const char* fnName,
                           std::vector<AccLoopPlan>& plans) {
     Function* fn = cfg.function;
@@ -423,7 +424,7 @@ void renameLatchReadsOutside(CFG& cfg, const std::vector<AccLoopPlan>& plans) {
     for (const AccLoopPlan& lp : plans) {
         VRegList keys;
         for (const auto& [from, to] : lp.rename) keys.push_back(from);
-        const std::unordered_set<const CFGBlock*> inL(lp.L->blocks.begin(), lp.L->blocks.end());
+        const FlatSet<const CFGBlock*> inL(lp.L->blocks.begin(), lp.L->blocks.end());
         for (CFGBlock* b : mentions.blocksNaming(keys)) {
             if (!b->irBlock || b == lp.combine || inL.count(b)) continue;
             for (Instruction& in : b->irBlock->instructions) {

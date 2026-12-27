@@ -23,13 +23,14 @@
 // Copies are identified by `InstrAccess::copySource`, so this tracks whatever the rest
 // of the compiler considers a copy rather than keeping its own opcode list.
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>
 
 #include <transphorm/cfg/cfg.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
 
 struct ConstOperandResolver {
     struct DefSite { const Instruction* instr; const CFGBlock* block; size_t index; };
@@ -37,7 +38,7 @@ struct ConstOperandResolver {
     // vreg -> its UNIQUE def and that def's block. A vreg defined more than once is
     // ABSENT rather than present-with-one-def, which is exactly what the cross-block
     // arm relies on: absent means "multi-def or no def", and both are refusals.
-    std::unordered_map<VReg, DefSite> fnDef;
+    VRegMap<DefSite> fnDef;
 
     // Rebuild for `cfg`. Cheap (one walk) and must be redone whenever the pass has
     // mutated defs, since every entry holds an Instruction POINTER.

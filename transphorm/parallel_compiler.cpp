@@ -1,5 +1,6 @@
 #include <transphorm/parallel_compiler.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/phorm_trace.h>          // TraceCategory (compileTrace)
 #include <platphorm/profile_scope.h>        // PROFILE (compile-timing granularity)
 
@@ -26,8 +27,6 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <cstdarg>
 #include <cstdint>
@@ -199,8 +198,8 @@ void ParallelCompiler::buildDag(
 // back edge => a circular dependency, which is a hard error (the compile cannot be ordered).
 std::vector<ISymbol> ParallelCompiler::topoOrder() const {
     std::vector<ISymbol> order;
-    std::unordered_set<ISymbol> visited;
-    std::unordered_set<ISymbol> inProgress;
+    FlatSet<ISymbol> visited;
+    FlatSet<ISymbol> inProgress;
 
     std::function<void(ISymbol)> visit = [&](ISymbol q) {
         if (visited.count(q)) return;
@@ -228,7 +227,7 @@ std::vector<ISymbol> ParallelCompiler::topoOrder() const {
 // depth = critical path (min waves), max width = the most modules compilable at once -- the
 // cross-module parallelism ceiling.
 void ParallelCompiler::dumpDag(const std::vector<ISymbol>& order) const {
-    std::unordered_map<ISymbol, int> level;
+    FlatMap<ISymbol, int> level;
     std::function<int(ISymbol)> lvl = [&](ISymbol q) -> int {
         auto it = level.find(q);
         if (it != level.end()) return it->second;
@@ -262,7 +261,7 @@ void ParallelCompiler::dumpDag(const std::vector<ISymbol>& order) const {
 
 std::vector<ISymbol> ParallelCompiler::transitiveDepsLeavesFirst(ISymbol q) const {
     std::vector<ISymbol> order;
-    std::unordered_set<ISymbol> seen;
+    FlatSet<ISymbol> seen;
     std::function<void(ISymbol)> visit = [&](ISymbol m) {
         auto it = dag_.find(m);
         if (it == dag_.end()) return;
@@ -475,8 +474,8 @@ void ParallelCompiler::runMaySuspendJob(ISymbol q, int optLevel) {
         // consumed below is pipelined there and has no job, which a steal of its key finds at once.
         const bool ordered = backendFloodOrdered();
         if (ordered) assignCallSccIds(ir);
-        std::unordered_map<uint32_t, std::vector<uint64_t>> componentKeys;
-        std::unordered_map<uint32_t, std::vector<const SpecEntry*>> componentEntries;
+        FlatMap<uint32_t, std::vector<uint64_t>> componentKeys;
+        FlatMap<uint32_t, std::vector<const SpecEntry*>> componentEntries;
         if (ordered) {
             for (size_t k = 0; k < fns.size(); ++k) {
                 const uint32_t scc = fns[k]->callSccId;
@@ -650,7 +649,7 @@ void ParallelCompiler::tryStartBackend(ISymbol q, int optLevel) {
 // spec-hold-tail=MOD:DEP (test-only): MOD's backend tail waits until DEP's front end has
 // finished, so DEP's compile-time code meets MOD's published bodies before the tail builds
 // anything more -- the order in which a body published without its callees is caught.
-static void holdTailForTest(const std::unordered_map<ISymbol, std::atomic<int>>& phases, ISymbol q,
+static void holdTailForTest(const FlatMap<ISymbol, std::atomic<int>>& phases, ISymbol q,
                             int reused, int frontEndDone) {
     static const std::string rule = kSpecHoldTail.asStr();
     if (rule.empty()) return;
@@ -768,7 +767,7 @@ bool ParallelCompiler::deferUntilFactsFinal(ISymbol q, bool resident) {
     if (!resident && !selfCurrent_.at(q)) return false;
     const auto table = recordedTable(q, resident);
     if (!table) return false;   // a resident entry with no table is not reusable (resolveModule)
-    std::unordered_set<ISymbol> consumed;   // the deps whose facts q's image recorded
+    FlatSet<ISymbol> consumed;   // the deps whose facts q's image recorded
     for (const ModuleDepHash& dh : *table)
         if (dh.factsHash != 0) consumed.insert(dh.name);
     if (consumed.empty()) return false;

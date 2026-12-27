@@ -2,6 +2,7 @@
 
 #include <platphorm/actor_runtime.h>
 #include <platphorm/executable_status.h>
+#include <platphorm/flat_map.h>
 #include <platphorm/io_backend.h>
 
 #include <transphorm/execution_context.h>
@@ -10,8 +11,6 @@
 #include <transphorm/jit_compiler.h>
 
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 #include <deque>
 #include <optional>
 #include <thread>
@@ -382,7 +381,7 @@ private:
 
 #ifdef _DEBUG
     // Debug-only: Track end() pointers and array bounds
-    std::unordered_set<int64_t> endPointers;
+    FlatSet<int64_t> endPointers;
 
     struct ArrayBounds {
         int64_t arrayAddr;  // Address of array struct
@@ -391,7 +390,7 @@ private:
         size_t capacity;    // Allocated capacity
         size_t elemSize;    // Element size in bytes
     };
-    std::unordered_map<int64_t, ArrayBounds> arrayBoundsTable;  // Maps array addr -> bounds
+    FlatMap<int64_t, ArrayBounds> arrayBoundsTable;  // Maps array addr -> bounds
 #endif
 
     // Execution position is now in ExecutionContext

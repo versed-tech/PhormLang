@@ -20,9 +20,10 @@
 // Runs where the transform will: right before the unroller, which would otherwise
 // replace the counted loop with an unrolled body the dependence test was not written for.
 
+#include <platphorm/flat_map.h>
+
 #include <cstddef>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 struct BasicBlock;
@@ -50,8 +51,8 @@ bool runLoopVectorizer(CFG& cfg, AnalysisManager& am);
 // The vectorizer over the loops headed by `only` -- those full unrolling made innermost,
 // whose straight-line bodies the first run never saw (gcc's cunrolli and LLVM's full unroll
 // run before their vectorizers). `bodies` gets each vector loop's body, for the unroller.
-bool runLateLoopVectorizer(CFG& cfg, AnalysisManager& am, const std::unordered_set<const BasicBlock*>& only,
-                           std::unordered_set<const BasicBlock*>& bodies);
+bool runLateLoopVectorizer(CFG& cfg, AnalysisManager& am, const FlatSet<const BasicBlock*>& only,
+                           FlatSet<const BasicBlock*>& bodies);
 
 // Ssa::LowerVecMulQ: each VPMULQ_RR (an i64 lane multiply, which AVX2 has no instruction
 // for) as three `vpmuludq` of the 32-bit halves -- lo(a) lo(b) + (hi(a) lo(b) + lo(a) hi(b))

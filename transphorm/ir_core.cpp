@@ -6,6 +6,7 @@
 #include <inphorm/x64_regs.h>          // x64::RBP / x64::RSP for #asm-local rebase
 
 #include <platphorm/flag_registry.h>   // kActorReachDebugFn
+#include <platphorm/flat_map.h>
 
 #include <transphorm/actor_charging.h>   // isChargingName / chargingMangledName: the inert verdict's callees
 #include <transphorm/ast.h>  // Full definition of Node for unique_ptr<Node> destructor
@@ -33,8 +34,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 bool Function::FrameLayoutBuilder::rbpIsGprCsr() const {
@@ -467,7 +466,7 @@ void canonicalizeRodata(IR& ir) {
         throw std::logic_error("canonicalizeRodata: rodata offset " + std::to_string(off) +
                                " that no entry covers");
     };
-    std::unordered_set<Function*> done;
+    FlatSet<Function*> done;
     auto remap = [&](Function* f) {
         if (!f || !done.insert(f).second) return;
         for (auto& blk : f->blocks) {
@@ -547,7 +546,7 @@ std::unique_ptr<Function> Function::clone() const {
     // also reserves its successors/predecessors (filled below) to skip
     // the small-vector growth churn that would otherwise fire as the
     // re-build walk pushes edges back in.
-    std::unordered_map<const BasicBlock*, BasicBlock*> blockMap;
+    FlatMap<const BasicBlock*, BasicBlock*> blockMap;
     blockMap.reserve(blocks.size());
     f->blocks.reserve(blocks.size());
     for (const auto& oldBlock : blocks) {
@@ -670,7 +669,7 @@ void rebuildBlockEdgesFromInstructions(Function& f) {
 bool hasReachableCycle(const Function& f) {
     if (f.blocks.empty()) return false;
     enum : char { kNew, kOnPath, kDone };
-    std::unordered_map<const BasicBlock*, char> state;
+    FlatMap<const BasicBlock*, char> state;
     struct Frame {
         const BasicBlock* block;
         std::vector<const BasicBlock*> succ;
@@ -1164,7 +1163,7 @@ std::vector<const CallableInfo*> functionPointerGlobalTargets(const IR& ir, cons
 
 std::vector<const CallableInfo*> addressTakenCallables(const IR& ir, const CallableRegistry& callables) {
     std::vector<const CallableInfo*> out;
-    std::unordered_set<const CallableInfo*> seen;
+    FlatSet<const CallableInfo*> seen;
     auto take = [&](const CallableInfo* ci) {
         if (ci && seen.insert(ci).second) out.push_back(ci);
     };
@@ -1193,7 +1192,7 @@ static void forEachDirectCallee(const Function& f, TypeRegistry& types,
 struct ActorCallGraph {
     static constexpr char kPlainDispatch = 1, kActorDispatch = 2;
     std::vector<Function*> fns{};
-    std::unordered_map<const Function*, size_t> indexOf{};
+    FlatMap<const Function*, size_t> indexOf{};
     // An indirect call reaches every address-taken function -- or, from actor code
     // (FLAG_ACTOR_DISPATCH), the charging version each one's id maps to when it has one.
     std::vector<size_t> addressTaken{};

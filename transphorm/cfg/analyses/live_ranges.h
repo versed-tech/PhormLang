@@ -33,13 +33,14 @@
 // program point pp?" via the `liveBefore`-bitvector path; O(segments)
 // query via the segment list. Tests cross-check the two views.
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <cstdint>
 #include <vector>
-#include <unordered_map>
 
 
 // One contiguous live region of a vreg, expressed as a half-open
@@ -102,7 +103,7 @@ public:
     }
 
     // All virtual-register live ranges, keyed by vreg.
-    const std::unordered_map<VReg, LiveRange>& ranges() const { return ranges_; }
+    const VRegMap<LiveRange>& ranges() const { return ranges_; }
 
     // O(segments) point query — iterates segments. For O(1) queries,
     // route through `SsaLivenessAnalysis::isLive` instead.
@@ -116,6 +117,6 @@ private:
     // blockBase_[block_id] = first program-point index of that block.
     // Unreachable blocks get UINT32_MAX (to make any access a hard error).
     std::vector<uint32_t> blockBase_;
-    std::unordered_map<VReg, LiveRange> ranges_;
+    VRegMap<LiveRange> ranges_;
 };
 

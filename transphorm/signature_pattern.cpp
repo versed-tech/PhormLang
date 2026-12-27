@@ -1,10 +1,11 @@
 // Matching a registered callable against a signature over type parameters (signature_pattern.h).
 #include <transphorm/signature_pattern.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/type_registry.h>
 
-#include <unordered_map>
 
 bool matchSignaturePattern(const SignaturePattern& pattern, const CallableInfo& callable,
                            std::vector<TypeInfo::ConstPointer>& types) {
@@ -13,7 +14,7 @@ bool matchSignaturePattern(const SignaturePattern& pattern, const CallableInfo& 
     if (pattern.isOperator && callable.fixity != pattern.fixity) return false;
     const TypeInfo::Signature& sig = callable.signature;
     if (sig.size() != pattern.signature.size() || sig.empty() || !sig[0]) return false;
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
     if (!TypeRegistry::matchTypePattern(pattern.signature[0], sig[0], bindings)) return false;
     for (size_t i = 1; i < sig.size(); ++i)
         if (!sig[i] || !TypeRegistry::matchTypePattern(pattern.signature[i]->unwrap(), sig[i]->unwrap(), bindings))

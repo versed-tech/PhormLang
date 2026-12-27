@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/loop_deletion.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -20,8 +24,6 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // ============================================================================
@@ -85,7 +87,7 @@ bool loopBodyHasNoSideEffects(LoopInfo* L) {
 
 } // namespace
 
-void collectLoopDefs(LoopInfo* L, std::unordered_set<VReg>& defs) {
+void collectLoopDefs(LoopInfo* L, VRegSet& defs) {
     for (CFGBlock* b : L->blocks) {
         if (!b || !b->irBlock) continue;
         for (const Instruction& in : b->irBlock->instructions) {
@@ -106,9 +108,9 @@ void collectLoopDefs(LoopInfo* L, std::unordered_set<VReg>& defs) {
 // dead-loop deletion strip that loop and leave the phi reading an undefined value.
 // An input that is not a loop def cannot
 // match `defs`, so reading every input over-counts nothing.
-bool anyDefUsedOutsideLoop(const MentionIndex& mentions, LoopInfo* L, const std::unordered_set<VReg>& defs) {
+bool anyDefUsedOutsideLoop(const MentionIndex& mentions, LoopInfo* L, const VRegSet& defs) {
     const VRegList named(defs.begin(), defs.end());
-    const std::unordered_set<const CFGBlock*> inL(L->blocks.begin(), L->blocks.end());
+    const FlatSet<const CFGBlock*> inL(L->blocks.begin(), L->blocks.end());
     VRegList uses;
     for (CFGBlock* b : mentions.blocksNaming(named)) {
         if (!b || !b->irBlock || inL.count(b)) continue;   // only OUTSIDE the loop
@@ -150,7 +152,7 @@ static VReg accumulatorOnExit(LoopInfo* L, const CFGBlock* E, const Instruction&
 // address, an index, a compare -- stays computed whatever its exit value is replaced by, so
 // a closed form there only adds its multiply ahead of the loop.
 static bool accumulatorFeedsOnlyItself(LoopInfo* L, const Instruction& hin) {
-    std::unordered_set<VReg> chain{ hin.rd };
+    VRegSet chain{ hin.rd };
     VRegList uses;
     for (bool more = true; more;) {
         more = false;
@@ -235,7 +237,7 @@ size_t rewriteLoopExitValues(CFG& cfg, AnalysisManager& am) {
         // on the taken edge). Conservative skip otherwise.
         if (exit->predecessors.size() != 1 || !L->contains(exit->predecessors[0])) continue;
         // Something to rewrite?
-        std::unordered_set<VReg> one{ ev.iv };
+        VRegSet one{ ev.iv };
         if (!anyDefUsedOutsideLoop(mentions(), L, one)) continue;
         plans.push_back({ L, ev.iv, ev.value, pre });
     }
@@ -284,7 +286,7 @@ size_t rewriteLoopExitValues(CFG& cfg, AnalysisManager& am) {
             const Scev* val = closedAccumulatorOnExit(*sev, L, in, exit->predecessors[0],
                                                       /*enteredOnly=*/false, carried, why);
             if (!val) { if (why) skip(why); continue; }
-            std::unordered_set<VReg> one{ carried };
+            VRegSet one{ carried };
             if (!anyDefUsedOutsideLoop(mentions(), L, one)) { skip("accumulator not live-out"); continue; }
             plans.push_back({ L, carried, val, pre });
         }
@@ -303,13 +305,13 @@ size_t rewriteLoopExitValues(CFG& cfg, AnalysisManager& am) {
         // Every block the expansion wrote (a recurrence's header and latch too): it may name
         // an earlier plan's IV. An entry a write, so each block is noted once.
         {
-            std::unordered_set<const CFGBlock*> inRange;
+            FlatSet<const CFGBlock*> inRange;
             for (const auto& w = exp.writtenBlocks(); noted < w.size(); ++noted)
                 if (inRange.insert(w[noted]).second) mentions().noteBlock(w[noted]);
         }
         if (newv == NO_REG || newv == p.iv) continue;
         size_t n = 0;
-        const std::unordered_set<const CFGBlock*> inL(p.L->blocks.begin(), p.L->blocks.end());
+        const FlatSet<const CFGBlock*> inL(p.L->blocks.begin(), p.L->blocks.end());
         for (CFGBlock* b : mentions().blocksOf(p.iv)) {
             if (!b || !b->irBlock || inL.count(b)) continue;   // outside the loop only
             size_t inB = 0;
@@ -497,7 +499,7 @@ size_t rewriteAccumulatorExitValuesOnEdge(CFG& cfg, AnalysisManager& am) {
 static void settleLoopEdit(CFG& cfg, const std::vector<PhiArgsByPred>& caps,
                            const std::vector<CFGBlock*>& collapse) {
     // 3. Rebuild edges, recompute reachability, clear orphaned (loop) blocks.
-    const std::unordered_set<CFGBlock*> reach = cfgPruneUnreachable(cfg);
+    const FlatSet<CFGBlock*> reach = cfgPruneUnreachable(cfg);
 
     // 4. Rebuild each surviving phi's callArgs to the (possibly reordered / fewer)
     //    predecessor list from the snapshot.
@@ -542,7 +544,7 @@ size_t deleteDeadLoops(CFG& cfg, AnalysisManager& am) {
         if (!L->children.empty()) continue;                 // innermost only (v1)
         if (!sev->isCountedLoop(L)) continue;               // provably TERMINATES
         if (!loopBodyHasNoSideEffects(L)) continue;         // no observable effect
-        std::unordered_set<VReg> defs;
+        VRegSet defs;
         collectLoopDefs(L, defs);
         if (!liveOutIndex) liveOutIndex.emplace(cfg);
         if (anyDefUsedOutsideLoop(*liveOutIndex, L, defs)) continue;  // a live-out -> keep

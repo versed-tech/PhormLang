@@ -8,9 +8,11 @@
 #include <inphorm/operand_constraints.h>   // inphorm::implicitDefs (clobber-mask build)
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flag_registry.h>     // SKIP_* bisection knobs
+#include <platphorm/flat_map.h>
 
 #include <transphorm/actor_charging.h>                // retargetInertChargingCalls
 #include <transphorm/cfg_pass_timer.h>
@@ -66,8 +68,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -633,8 +633,8 @@ static void verifyNoUninitSlotRead(CFG& cfg) {
     // incoming args (5th+) at +48 onward — all written by the caller before
     // the call, so valid on entry. Only this frame's own locals/spills
     // (disp < 0) start uninitialised.
-    std::unordered_set<int32_t> universe;
-    std::unordered_set<int32_t> entrySeed;
+    FlatSet<int32_t> universe;
+    FlatSet<int32_t> entrySeed;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -652,11 +652,11 @@ static void verifyNoUninitSlotRead(CFG& cfg) {
     // breakdown is what turns it into a place to look. The fixpoint below fills
     // these; during the reporting pass they hold the converged state.
     const size_t nb = cfg.numBlocks();
-    std::vector<std::unordered_set<int32_t>> inS(nb), outS(nb);
+    std::vector<FlatSet<int32_t>> inS(nb), outS(nb);
     for (size_t i = 0; i < nb; ++i) { inS[i] = universe; outS[i] = universe; }  // top
 
-    auto transfer = [&](CFGBlock* blk, std::unordered_set<int32_t> valid,
-                        bool report) -> std::unordered_set<int32_t> {
+    auto transfer = [&](CFGBlock* blk, FlatSet<int32_t> valid,
+                        bool report) -> FlatSet<int32_t> {
         auto& ins = blk->irBlock->instructions;
         for (size_t idx = 0; idx < ins.size(); ++idx) {
             int32_t disp = 0;
@@ -708,7 +708,7 @@ static void verifyNoUninitSlotRead(CFG& cfg) {
     };
 
     // Entry: a fresh frame, only caller-owned +disp slots valid. The meet is intersection.
-    using SlotSet = std::unordered_set<int32_t>;
+    using SlotSet = FlatSet<int32_t>;
     solveForwardValidity(cfg, nb, entrySeed, SlotSet{}, inS, outS,
         [](SlotSet& acc, const SlotSet& p, bool first) {
             if (first) { acc = p; return; }
@@ -1127,8 +1127,8 @@ static void verifyAsmInputMarshal(CFG& cfg) {
         };
         // GPR and XMM share the post-RA index space, so a register is keyed with its file.
         auto regKey = [](int phys, bool isXmm) { return (isXmm ? 0x100 : 0) | (phys & 0xff); };
-        std::unordered_map<int, int> held;        // regKey -> value id
-        std::unordered_map<int, size_t> writtenAt; // regKey -> index of its last marshal
+        FlatMap<int, int> held;        // regKey -> value id
+        FlatMap<int, size_t> writtenAt; // regKey -> index of its last marshal
         auto valueOf = [&](int key) {
             auto it = held.find(key);
             return it != held.end() ? it->second : valueId({0, key});
@@ -2450,7 +2450,7 @@ static MemOperand xcOffsetBy(const MemOperand& a, int32_t d) {
 // address, plus its displacement. Anything else (an index, a segment, an untracked
 // base) is not provably a stack address.
 static std::optional<MemOperand> xcResolve(const MemOperand& addr,
-                                           const std::unordered_map<VReg, MemOperand>& regToAddr) {
+                                           const VRegMap<MemOperand>& regToAddr) {
     if (std::holds_alternative<SlotAddr>(addr)) return addr;
     const RegAddr* r = std::get_if<RegAddr>(&addr);
     if (!r || r->index != NO_REG || r->seg != 0 || r->base == NO_REG) return std::nullopt;
@@ -2493,7 +2493,7 @@ struct XcPlacedRead {
 
 struct XcFrameReads {
     std::vector<XcPlacedRead> reads;
-    std::unordered_set<uint32_t> escapedSlots;  // non-Local slots whose address escaped
+    FlatSet<uint32_t> escapedSlots;  // non-Local slots whose address escaped
     bool escapeAll     = false;  // a Local or RBP/RSP-based address escaped
     bool unknownReader = false;  // a read through an unplaced address, or a call-like op
     bool hasAsm        = false;  // #asm may name frame bytes with no lea at all
@@ -2532,7 +2532,7 @@ static XcFrameReads xcCollectFrameReads(const CFG& cfg) {
     };
     for (const auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
-        std::unordered_map<VReg, MemOperand> alias;   // reg -> stack address it holds
+        VRegMap<MemOperand> alias;   // reg -> stack address it holds
         const InstrVec& ins = blk->irBlock->instructions;
         for (size_t idx = 0; idx < ins.size(); ++idx) {
             const Instruction& in = ins[idx];
@@ -2577,7 +2577,7 @@ static XcFrameReads xcCollectFrameReads(const CFG& cfg) {
             const VReg d = InstrAccess::getGprDef(in);
             if (d != NO_REG) alias.erase(d);
             if (isCallOp(in.op))
-                std::erase_if(alias, [&](const auto& kv) {
+                eraseIf(alias, [&](const auto& kv) {
                     return InstrAccess::callClobbersGprReg(in, kv.first);
                 });
         }
@@ -2590,8 +2590,8 @@ static XcFrameReads xcCollectFrameReads(const CFG& cfg) {
 
 // The blocks control can reach from `from` along at least one edge -- `from` itself
 // only when it sits on a cycle.
-static std::unordered_set<const CFGBlock*> xcReachableAfter(const CFGBlock* from) {
-    std::unordered_set<const CFGBlock*> seen;
+static FlatSet<const CFGBlock*> xcReachableAfter(const CFGBlock* from) {
+    FlatSet<const CFGBlock*> seen;
     std::vector<const CFGBlock*> work(from->successors.begin(), from->successors.end());
     while (!work.empty()) {
         const CFGBlock* b = work.back();
@@ -2607,7 +2607,7 @@ static std::unordered_set<const CFGBlock*> xcReachableAfter(const CFGBlock* from
 // block reachable from it. Escape and unknown readers are judged flow-insensitively.
 static bool xcStoreUnread(const XcFrameReads& r, const XcStoreRecord& rec) {
     if (r.hasAsm) return false;
-    const std::unordered_set<const CFGBlock*> after = xcReachableAfter(rec.blk);
+    const FlatSet<const CFGBlock*> after = xcReachableAfter(rec.blk);
     for (const XcPlacedRead& rd : r.reads) {
         const bool canFollow = (rd.blk == rec.blk && rd.idx > rec.storeIdx) ||
                                after.count(rd.blk) != 0;
@@ -2645,7 +2645,7 @@ static size_t foldCrossClassSlotMoves(CFG& cfg) {
         // non-aliasing code, so subsequent loads of the same bytes can also fold
         // to direct MOVD/MOVQ. Entries drop on: an overlapping store, a
         // side-effect / call, or a def that clobbers the store's source register.
-        std::unordered_map<VReg, MemOperand> regToAddr;
+        VRegMap<MemOperand> regToAddr;
         std::vector<XcPendingStore> pendings;
 
         for (size_t i = 0; i < ins.size(); ++i) {
@@ -3043,11 +3043,11 @@ static bool dirtiesYmm(const Function& fn, const Instruction& in) {
 // its LAST effect: `dirties` dirties, cleansYmm or `cleans` cleans (a `cleans` op that
 // also dirties leaves them dirty).
 template <class Dirties, class Cleans>
-static std::unordered_map<const CFGBlock*, bool> ymmEntryDirty(const CFG& cfg, Dirties dirties,
+static FlatMap<const CFGBlock*, bool> ymmEntryDirty(const CFG& cfg, Dirties dirties,
                                                                Cleans cleans) {
     enum class Effect : uint8_t { None, Dirty, Clean };
     const Function& fn = *cfg.function;
-    std::unordered_map<const CFGBlock*, Effect> last;
+    FlatMap<const CFGBlock*, Effect> last;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         Effect e = Effect::None;
@@ -3057,7 +3057,7 @@ static std::unordered_map<const CFGBlock*, bool> ymmEntryDirty(const CFG& cfg, D
         }
         last[blk.get()] = e;
     }
-    std::unordered_map<const CFGBlock*, bool> entryDirty;
+    FlatMap<const CFGBlock*, bool> entryDirty;
     auto exitDirty = [&](const CFGBlock* b) {
         const Effect e = last[b];
         return e == Effect::Dirty || (e == Effect::None && entryDirty[b]);
@@ -3097,7 +3097,7 @@ size_t cleanBeforeLegacyInYmm(CFG& cfg) {
     if (!on || !fn || !fn->holdsWideVectors()) return 0;
     auto legacy = [&](const Instruction& in) { return staysLegacyInYmmFunction(*fn, in); };
     auto dirties = [&](const Instruction& in) { return touchesYmmValue(*fn, in); };
-    std::unordered_map<const CFGBlock*, bool> entryDirty = ymmEntryDirty(cfg, dirties, legacy);
+    FlatMap<const CFGBlock*, bool> entryDirty = ymmEntryDirty(cfg, dirties, legacy);
     size_t inserted = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -3243,7 +3243,7 @@ static bool finalizeYmmFunction(CFG& cfg) {
         const int d = xmmIdx(InstrAccess::getXmmDef(in));
         if (d >= 0) w[static_cast<size_t>(d)] = !writesYmmDef(in) ? 16 : in.size == 64 ? 64 : 32;
     };
-    std::unordered_map<const CFGBlock*, Widths> widthIn, widthOut;
+    FlatMap<const CFGBlock*, Widths> widthIn, widthOut;
     Widths narrow;
     narrow.fill(16);
     for (bool grew = true; grew; ) {
@@ -3304,7 +3304,7 @@ static bool cleanYmmAtBoundaries(CFG& cfg) {
         return false;
     bool changed = false;
     auto dirties = [fn](const Instruction& in) { return dirtiesYmm(*fn, in); };
-    std::unordered_map<const CFGBlock*, bool> entryDirty =
+    FlatMap<const CFGBlock*, bool> entryDirty =
         ymmEntryDirty(cfg, dirties, [](const Instruction&) { return false; });
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -4249,7 +4249,7 @@ void OptimizationPipeline::finishFinalIr(CFG& cfg, PipelineResult& result) {
         // renderInstr can only print `targetBlock->label` (a BasicBlock has no id), and
         // inlining gives one function many blocks called `if.then`. Resolve targets to
         // the id the header prints; only here are both halves in hand.
-        std::unordered_map<const BasicBlock*, std::string> blockIds;
+        FlatMap<const BasicBlock*, std::string> blockIds;
         for (auto& b : cfg.blocks)
             if (b->irBlock) blockIds.emplace(b->irBlock, blockId(b.get()));
         for (auto& blk : cfg.blocks) {

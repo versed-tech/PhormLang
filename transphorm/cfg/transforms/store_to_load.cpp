@@ -1,8 +1,10 @@
 #include <transphorm/cfg/transforms/store_to_load.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::kFirstVirtualReg
 
 #include <platphorm/flag_registry.h>   // Flag
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -23,8 +25,6 @@
 #include <cstdio>
 #include <string>
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 
 Flag kStlNarrowLoad{"stl-narrow-load", FlagTier::Internal, CacheImpact::ModuleOutput, true,
                     "store-to-load: forward a load lying inside a wider integer store as a shift of the stored register"};
@@ -51,8 +51,8 @@ struct StlRun {
     // Uses of each vreg, to decide whether a forwarded value still needs its
     // extension. Built here rather than shared: the pass already walks the
     // function once and the map is only consulted for loads it can forward.
-    std::unordered_map<VReg, std::vector<const Instruction*>> usesOf{};
-    std::unordered_map<VReg, const CFGBlock*> defBlockOf{};   // for forwardRegion
+    VRegMap<std::vector<const Instruction*>> usesOf{};
+    VRegMap<const CFGBlock*> defBlockOf{};   // for forwardRegion
     // Memory-phi forwards, applied after the walk: inserting the phi shifts the block's
     // instruction indices, which MemorySSA's (block, index) keys still name.
     struct PhiForward { CFGBlock* blk; int idx; Instruction phi; Instruction rep; };
@@ -174,7 +174,7 @@ bool StlRun::forwardRegion(CFGBlock* S, CFGBlock* L, const CFGBlock* storedDef,
     loadBlockInRegion = false;
     if (!crossBlock) { why = "stl-cross-block off"; return false; }
     if (!DominanceAnalysis::dominates(S, L)) { why = "store does not dominate"; return false; }
-    std::unordered_set<CFGBlock*> seen;
+    FlatSet<CFGBlock*> seen;
     std::vector<CFGBlock*> stk(L->predecessors.begin(), L->predecessors.end());
     while (!stk.empty()) {
         CFGBlock* b = stk.back();

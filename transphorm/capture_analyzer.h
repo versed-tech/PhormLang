@@ -1,13 +1,13 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/ISymbol.h>
 #include <transphorm/type_info.h>
 #include <transphorm/visible_set.h>
 
 #include <vector>
-#include <unordered_set>
-#include <unordered_map>
 
 class CallableRegistry;
 
@@ -25,7 +25,7 @@ struct CaptureInfo {
 class CaptureAnalyzer {
 public:
     // Type alias for scope map
-    using ScopeMap = std::unordered_map<ISymbol, TypeInfo::ConstPointer>;
+    using ScopeMap = FlatMap<ISymbol, TypeInfo::ConstPointer>;
 
     // Analyze body to find free variables
     // paramNames: parameters of the closure (not captures)
@@ -42,7 +42,7 @@ public:
 
 private:
     // Type alias for symbol set
-    using SymbolSet = std::unordered_set<ISymbol>;
+    using SymbolSet = FlatSet<ISymbol>;
 
     // The identifiers a body references, apart by position: a name in a CALL's
     // callee slot may name a function, any other reference is a value. A name can

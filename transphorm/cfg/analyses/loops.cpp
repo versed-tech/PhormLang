@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/loops.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_core.h>
 #include <transphorm/phorm_flags.h>                 // kLoopMergeLatches
 
@@ -10,7 +12,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 
@@ -68,7 +69,7 @@ void LoopAnalysis::run(CFG& cfg, AnalysisManager& /*am*/) {
     static const bool mergeLatches = kLoopMergeLatches.asBool();
     if (mergeLatches) {
         std::vector<CFGBlock*> headerOrder;      // keep construction deterministic
-        std::unordered_map<CFGBlock*, LoopInfo*> byHeader;
+        FlatMap<CFGBlock*, LoopInfo*> byHeader;
         for (auto& [source, header] : backEdges) {
             LoopInfo* loop = nullptr;
             auto it = byHeader.find(header);
@@ -225,7 +226,7 @@ void LoopAnalysis::buildLoopNesting(CFG& cfg) {
     // A loop L1 is nested in L2 if L1's header is in L2's blocks; its parent is the smallest
     // such L2, the first in `loops` order on a tie. Found from each L2's member headers rather
     // than by testing every pair of loops, which would be loops x loops.
-    std::unordered_map<const CFGBlock*, std::vector<LoopInfo*>> loopsHeadedBy;
+    FlatMap<const CFGBlock*, std::vector<LoopInfo*>> loopsHeadedBy;
     for (auto& loop : cfg.loops) loopsHeadedBy[loop->header].push_back(loop.get());
     for (auto& loop2 : cfg.loops) {
         for (CFGBlock* b : loop2->blocks) {

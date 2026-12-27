@@ -2,6 +2,7 @@
 
 #include <inphorm/phys_reg_set.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/fnv1a.h>         // dumpText: section and record hashes
 #include <platphorm/profile_scope.h>
 
@@ -2135,7 +2136,7 @@ bool ModuleReader::decodeInterfaceBody() {
             error_ = "Function facts section is shorter than its count";
             return false;
         }
-        std::unordered_map<uint32_t, uint16_t> factsByName;
+        FlatMap<uint32_t, uint16_t> factsByName;
         for (uint32_t i = 0; i < count; i++) {
             FunctionFactsEntry e;
             std::memcpy(&e, base_ + facts->offset + sizeof(uint32_t) + i * sizeof(FunctionFactsEntry), sizeof(e));
@@ -2700,8 +2701,8 @@ bool ModuleReader::loadRodata(RodataSegment& out) {
 
 // The layout entries of loadGlobalData's result, by global name.
 struct GlobalLayoutIndex {
-    std::unordered_map<ISymbol, size_t> own{};   // into variables
-    std::unordered_map<ISymbol, size_t> tls{};   // same, into tlsVariables
+    FlatMap<ISymbol, size_t> own{};   // into variables
+    FlatMap<ISymbol, size_t> tls{};   // same, into tlsVariables
 };
 
 std::unique_ptr<ModuleGlobalData> ModuleReader::loadGlobalData() {

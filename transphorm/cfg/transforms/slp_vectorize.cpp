@@ -4,10 +4,13 @@
 #include <inphorm/ir_ops.h>          // opToString
 #include <inphorm/mem_access.h>      // isMemLoad / isMemStore
 #include <inphorm/vreg.h>            // kXmmBytes, kYmmBytes, kZmmBytes: SLP's tree widths
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>        // isVirtualReg
 
-#include <transphorm/field_tag.h>   // fieldTagOfWidth: a widened access keeps its field
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>   // the driver's phases under PHORM_COMPILE_TIMINGS
+#include <transphorm/field_tag.h>   // fieldTagOfWidth: a widened access keeps its field
 #include <transphorm/frame_slot.h>        // frameSlotKind: a call's outgoing argument area
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -45,7 +48,6 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -249,7 +251,7 @@ struct SlpLaneOrigin {
     uint8_t width;
     const CFGBlock* where;
 };
-using SlpLaneOrigins = std::unordered_map<VReg, SlpLaneOrigin>;
+using SlpLaneOrigins = VRegMap<SlpLaneOrigin>;
 
 // The recorded extract `r`'s value is, through FP register copies (fpCopySource), or NO_REG.
 VReg laneOf(const Function& fn, VReg r, const SlpLaneOrigins& origins, const DefInstrMap& defIns) {
@@ -470,7 +472,7 @@ struct SlpTree {
         int lane;
     };
     std::vector<Live> live{};
-    std::unordered_set<const Instruction*> dead{};
+    FlatSet<const Instruction*> dead{};
     size_t emitAt = 0;                        // the last store's index in the block
     // A straight-line store tree's loads, each node's place: right after the last of its lanes,
     // as LLVM's scheduler places a bundle, so a load crosses only its own lanes and not the
@@ -535,7 +537,7 @@ struct CarriedTree {
     std::vector<Outside> loopReads;
     // What the vector phis replace: the phis, the graph's scalar ops and loads, its stores, and
     // the copies in the loop that read a lane.
-    std::unordered_set<const Instruction*> dead;
+    FlatSet<const Instruction*> dead;
 };
 
 // A seed: a plain FP store, or an integer store of a register, 1 to 8 bytes.
@@ -732,7 +734,7 @@ struct SlpBlock {
         t.emitAt = insertPosBeforeTerminators(blk_->instructions);
         std::vector<SlpOperand> lanes(vals.size());
         for (size_t l = 0; l < vals.size(); ++l) lanes[l].v = vals[l];
-        const std::unordered_set<const Instruction*> before = used_;
+        const FlatSet<const Instruction*> before = used_;
         t.root = node(t, lanes, why, 0);
         const bool ok = t.root >= 0 && noGather(t, why) && readOnlyBy(t, {}, t.root, true, why) &&
                         loadsMayMove(t, {}, why) && unchecked(t, why);
@@ -817,7 +819,7 @@ struct SlpBlock {
     // in `acc[c] -= coef * x[c]`) is every lane's splat and orders nothing.
     // `inLoop` names the loop's blocks; `exit` is its one exit block, `exitShared` when a block
     // outside the loop enters it too. False, with every bundle's reason in `why`, for none.
-    bool carried(const BasicBlock& header, size_t latchSlot, const std::unordered_set<const BasicBlock*>& inLoop,
+    bool carried(const BasicBlock& header, size_t latchSlot, const FlatSet<const BasicBlock*>& inLoop,
                  const BasicBlock* exit, bool exitShared, CarriedTree& out, std::vector<std::string>& why) {
         struct Lane {
             int64_t disp;
@@ -831,7 +833,7 @@ struct SlpBlock {
             std::vector<const Instruction*> loads;
         };
         std::vector<Acc> accs;
-        std::unordered_map<const Instruction*, int> reachedBy;
+        FlatMap<const Instruction*, int> reachedBy;
         for (const Instruction& p : header.instructions) {
             if (p.op != OpRegistry::PHI) break;
             if (!x64::isVirtualReg(p.rd) || p.callArgs.size() != 2) continue;
@@ -866,7 +868,7 @@ struct SlpBlock {
                 loadsReached(d->rs1, e, 0, acc.loads);
             }
             if (acc.loads.empty()) continue;
-            const std::unordered_set<const Instruction*> distinct(acc.loads.begin(), acc.loads.end());
+            const FlatSet<const Instruction*> distinct(acc.loads.begin(), acc.loads.end());
             for (const Instruction* l : distinct) ++reachedBy[l];
             accs.push_back(std::move(acc));
         }
@@ -926,10 +928,10 @@ struct SlpBlock {
     // such (their displacements), else by where the unrolled body computes them. All roots or none:
     // a root left scalar would read the graph's lanes. Then claimLanes, a phi lane read elsewhere
     // in the loop allowed (extracted), a base pair that may meet given to the caller in t.pairs.
-    bool loopBody(const BasicBlock& header, size_t latchSlot, const std::unordered_set<const BasicBlock*>& inLoop,
+    bool loopBody(const BasicBlock& header, size_t latchSlot, const FlatSet<const BasicBlock*>& inLoop,
                   const BasicBlock* exit, bool exitShared, uint8_t W, CarriedTree& out, std::string& why) {
         const size_t vf = W / 8;
-        const std::unordered_set<const Instruction*> before = used_;
+        const FlatSet<const Instruction*> before = used_;
         CarriedTree c;
         c.t.width = W;
         c.t.elem = {true, 8};
@@ -939,7 +941,7 @@ struct SlpBlock {
             return false;
         };
         // The store runs, and where each stored value is stored: its stream and displacement.
-        std::unordered_map<VReg, std::pair<size_t, int64_t>> storedAt;
+        VRegMap<std::pair<size_t, int64_t>> storedAt;
         const std::vector<SeedStream> streams = seedStreams();
         for (size_t s = 0; s < streams.size(); ++s) {
             const SeedStream& list = streams[s];
@@ -1047,12 +1049,12 @@ struct SlpBlock {
     const SlpLaneOrigins* origins_;
     const CFGBlock* where_;
     const SlpMemoryFacts& mem_;
-    std::unordered_map<const Instruction*, size_t> pos_;
-    std::unordered_set<const Instruction*> used_;   // scalars already in a node
+    FlatMap<const Instruction*, size_t> pos_;
+    FlatSet<const Instruction*> used_;   // scalars already in a node
     bool settleLoads_ = false;   // scattered double loads as GatherLoad leaves (a lane-user tree)
     // The registers the innermost loop around this block defines, while a tree that may gather values
     // from outside that loop is built; else null.
-    const std::unordered_set<VReg>* loopDefs_ = nullptr;
+    const VRegSet* loopDefs_ = nullptr;
     // While a graph over carried phis builds: each bundle's phis, by lane (a Carried node's imm
     // names its bundle).
     std::vector<std::vector<VReg>> carried_;
@@ -1091,9 +1093,9 @@ struct SlpBlock {
     // The one bundle of c (its phis, initial values and latch values set): the tree of its latch
     // values, reading the phis as one Carried node, its lanes claimed (claimLanes) with no read
     // of a phi lane elsewhere in the loop and no runtime check.
-    bool buildCarried(CarriedTree& c, const std::unordered_set<const BasicBlock*>& inLoop, const BasicBlock* exit,
+    bool buildCarried(CarriedTree& c, const FlatSet<const BasicBlock*>& inLoop, const BasicBlock* exit,
                       bool exitShared, std::string& why) {
-        const std::unordered_set<const Instruction*> before = used_;
+        const FlatSet<const Instruction*> before = used_;
         SlpTree& t = c.t;
         auto fail = [&] {
             used_ = before;
@@ -1145,7 +1147,7 @@ struct SlpBlock {
     // before the graph runs), else a decline. Then the cost again with the loads other code shares
     // kept, and the memory order: every load moves to emitAt, and with `checkedPairs` a base pair
     // that may meet is a runtime check in t.pairs rather than a decline.
-    bool claimLanes(CarriedTree& c, const std::unordered_set<const BasicBlock*>& inLoop, const BasicBlock* exit,
+    bool claimLanes(CarriedTree& c, const FlatSet<const BasicBlock*>& inLoop, const BasicBlock* exit,
                     bool exitShared, bool phiLoopReads, bool checkedPairs, std::string& why) {
         SlpTree& t = c.t;
         // Through copies of the lane's own register class (a one-element tree's, or a loop
@@ -1153,10 +1155,10 @@ struct SlpBlock {
         auto elemFor = [&](VReg u) {
             return InstrAccess::isXmmVirtual(u, &fn_) == t.elem.fp ? t.elem : SlpElem{!t.elem.fp, 8};
         };
-        std::unordered_set<VReg> phis;
+        VRegSet phis;
         for (const CarriedBundle& b : c.bundles) phis.insert(b.phis.begin(), b.phis.end());
-        std::unordered_set<VReg> computed;
-        std::unordered_set<const Instruction*> members;
+        VRegSet computed;
+        FlatSet<const Instruction*> members;
         for (const SlpNode& n : t.nodes)
             for (const Instruction* d : replacedBy(n)) {
                 members.insert(d);
@@ -1164,7 +1166,7 @@ struct SlpBlock {
             }
         for (const StoreRun& r : c.runs) members.insert(r.stores.begin(), r.stores.end());
         // A lane by its vreg -- a phi, a latch value or its root's def -- as (bundle, lane, phi).
-        std::unordered_map<VReg, CarriedTree::Outside> laneOf;
+        VRegMap<CarriedTree::Outside> laneOf;
         for (size_t b = 0; b < c.bundles.size(); ++b) {
             const CarriedBundle& cb = c.bundles[b];
             const std::vector<const Instruction*>* rootLanes = valueLanes(t.nodes[static_cast<size_t>(cb.root)]);
@@ -1176,14 +1178,14 @@ struct SlpBlock {
             }
         }
         std::map<VReg, CarriedTree::Outside> outside, loopReads;
-        std::unordered_set<const Instruction*> dead(members);
+        FlatSet<const Instruction*> dead(members);
         // A Load leaf's lanes other loop code reads too stay (one x element in several rows'
         // dots): the tree loads its own vector, the scalar load serves the rest.
-        std::unordered_set<const Instruction*> leafLoads;
+        FlatSet<const Instruction*> leafLoads;
         for (const SlpNode& n : t.nodes)
             if (n.kind == SlpNodeKind::Load) leafLoads.insert(n.lanes.begin(), n.lanes.end());
         std::vector<VReg> sharedReads;
-        std::unordered_set<const Instruction*> loopCode;
+        FlatSet<const Instruction*> loopCode;
         for (const BasicBlock* b : allBlocks())
             if (inLoop.count(b))
                 for (const Instruction& in : b->instructions) loopCode.insert(&in);
@@ -1250,7 +1252,7 @@ struct SlpBlock {
             }
         // The shared loads, and the copies from them the other readers reach them through, stay:
         // not replaced, so the cost is taken again without them.
-        std::unordered_set<const Instruction*> kept;
+        FlatSet<const Instruction*> kept;
         for (VReg v : sharedReads)
             for (const Instruction* d = defInstrOf(defIns_, v); d; ) {
                 dead.erase(d);
@@ -1272,7 +1274,7 @@ struct SlpBlock {
             if (!kept.empty()) why += ", its shared loads kept";
             return false;
         }
-        std::unordered_set<const Instruction*> seeds;
+        FlatSet<const Instruction*> seeds;
         for (const StoreRun& r : c.runs) seeds.insert(r.stores.begin(), r.stores.end());
         if (!loadsMayMove(t, seeds, why) || !storesMayMove(t, seeds, "graph", why)) return false;   // stores move to emitAt too
         if (!checkedPairs && !unchecked(t, why)) return false;
@@ -2006,7 +2008,7 @@ struct SlpBlock {
     }
 
     bool build(const std::vector<const Instruction*>& seed, SlpTree& t, std::string& why) {
-        const std::unordered_set<const Instruction*> before = used_;
+        const FlatSet<const Instruction*> before = used_;
         t.stores = seed;
         std::vector<SlpOperand> values;
         for (const Instruction* s : seed) {
@@ -2027,7 +2029,7 @@ struct SlpBlock {
         // the whole function per rejected window, 1.3 s of SLP in one test's `main`.
         if (!pays(t, static_cast<int>(seed.size()), 1, why)) return fail();
         int kept = 0;
-        if (!liveLanes(t, std::unordered_set<const Instruction*>(seed.begin(), seed.end()), kept, why)) return fail();
+        if (!liveLanes(t, FlatSet<const Instruction*>(seed.begin(), seed.end()), kept, why)) return fail();
         if (narrowLanes(t.elem) && !t.live.empty()) {
             why = "a byte or word lane read past the tree (no extract of one)";
             return fail();
@@ -2049,7 +2051,7 @@ struct SlpBlock {
                 for (const Instruction* ld : t.nodes[i].lanes) at = std::max(at, pos_.at(ld) + 1);
                 t.loadAt[i] = at;
             }
-        const std::unordered_set<const Instruction*> seeds(seed.begin(), seed.end());
+        const FlatSet<const Instruction*> seeds(seed.begin(), seed.end());
         if (!loadsMayMove(t, seeds, why) || !storesMayMove(t, seeds, "tree", why)) return fail();
         if (narrowLanes(t.elem) && !loadsForward(t, seeds, why)) return fail();
         return true;
@@ -2060,7 +2062,7 @@ struct SlpBlock {
     // singly to a local and copied back took 38.5 cycles as a vector load and store, 16.5 as
     // bytes (P-core, 2026-12-23). Once a tree has packed those stores, one of them covers the
     // load. Asked of narrow lanes: a local of a few wider ones is registers by now.
-    bool loadsForward(const SlpTree& t, const std::unordered_set<const Instruction*>& seeds, std::string& why) const {
+    bool loadsForward(const SlpTree& t, const FlatSet<const Instruction*>& seeds, std::string& why) const {
         for (size_t n = 0; n < t.nodes.size(); ++n) {
             if (t.nodes[n].kind != SlpNodeKind::Load) continue;
             const SlpAddr load = slpAddr(*t.nodes[n].lanes.front(), defIns_);
@@ -2084,9 +2086,9 @@ struct SlpBlock {
     // scalars, has a lane read elsewhere, moves a load past what may write it, or needs a check.
     // A `cold` edge comes from a loop SLP versioned out, the scalar fallback a failed check runs:
     // its values may be gathered, and are not priced against the hot path's.
-    bool buildValues(const std::vector<VReg>& vals, size_t at, const std::unordered_set<const Instruction*>& consumers,
+    bool buildValues(const std::vector<VReg>& vals, size_t at, const FlatSet<const Instruction*>& consumers,
                      bool cold, SlpTree& t, std::string& why) {
-        const std::unordered_set<const Instruction*> before = used_;
+        const FlatSet<const Instruction*> before = used_;
         auto fail = [&] {
             used_ = before;
             return false;
@@ -2123,8 +2125,8 @@ struct SlpBlock {
     // `join` is the instructions the caller adds to put the lanes back together (a sum's).
     // `loopDefs`, when not null, lets it gather values the loop around the block does not define.
     bool buildLaneUsers(const std::vector<const Instruction*>& members, size_t latest, int join,
-                        const std::unordered_set<VReg>* loopDefs, SlpTree& t, std::string& why) {
-        const std::unordered_set<const Instruction*> before = used_;
+                        const VRegSet* loopDefs, SlpTree& t, std::string& why) {
+        const FlatSet<const Instruction*> before = used_;
         auto fail = [&] {
             used_ = before;
             return false;
@@ -2218,9 +2220,9 @@ struct SlpBlock {
     // values (a lane-user bundle's own results, which are extracted) may be read anywhere; with
     // `sharedLoads`, so may a Load leaf's (the tree, which deletes nothing, loads its own vector,
     // and the scalar loads serve the other readers -- claimLanes's shared loads).
-    bool readOnlyBy(const SlpTree& t, std::unordered_set<const Instruction*> members, int keep, bool sharedLoads,
+    bool readOnlyBy(const SlpTree& t, FlatSet<const Instruction*> members, int keep, bool sharedLoads,
                     std::string& why) const {
-        std::unordered_set<VReg> computed;
+        VRegSet computed;
         for (size_t i = 0; i < t.nodes.size(); ++i)
             for (const Instruction* d : replacedBy(t.nodes[i])) {
                 members.insert(d);
@@ -2301,9 +2303,9 @@ struct SlpBlock {
     // vector load reading the same bytes again; `kept` counts those loads, which the tree does
     // not replace. Any other lane read before the place declines (GCC keeps the scalar code
     // computing it there instead).
-    bool liveLanes(SlpTree& t, std::unordered_set<const Instruction*> members, int& kept, std::string& why) const {
-        std::unordered_map<VReg, std::pair<int, int>> laneOf;   // a scalar holding a lane: (node, lane)
-        std::unordered_map<VReg, const Instruction*> lanesLoad;   // such a scalar -> the leaf load it is, or a copy of
+    bool liveLanes(SlpTree& t, FlatSet<const Instruction*> members, int& kept, std::string& why) const {
+        VRegMap<std::pair<int, int>> laneOf;   // a scalar holding a lane: (node, lane)
+        VRegMap<const Instruction*> lanesLoad;   // such a scalar -> the leaf load it is, or a copy of
         for (size_t i = 0; i < t.nodes.size(); ++i) {
             for (const Instruction* d : replacedBy(t.nodes[i])) members.insert(d);
             if (const auto* v = valueLanes(t.nodes[i]))
@@ -2315,7 +2317,7 @@ struct SlpBlock {
                         lanesLoad[d->rd] = d;
                 }
         }
-        std::unordered_map<const Instruction*, const Instruction*> copies;   // a lane's copy -> its leaf load, or null
+        FlatMap<const Instruction*, const Instruction*> copies;   // a lane's copy -> its leaf load, or null
         std::vector<VReg> lanes;   // laneOf's scalars, its copies' as they are found
         for (const auto& [v, at] : laneOf) lanes.push_back(v);
         for (size_t i = 0; i < lanes.size(); ++i) {
@@ -2332,7 +2334,7 @@ struct SlpBlock {
             }
         }
         std::set<VReg> read;
-        std::unordered_set<const Instruction*> keptLoads;
+        FlatSet<const Instruction*> keptLoads;
         for (VReg u : lanes)
             for (const Reader& r : readersOf(u)) {
                 const Instruction& in = *r.in;
@@ -2381,7 +2383,7 @@ struct SlpBlock {
     // select's: the select takes two (the mask and the blend), the compare none. Transpose
     // columns of one square share their unpcks: each distinct shuffle counts once.
     static void nodeCost(const SlpTree& t, int& scalar, int& vector) {
-        std::unordered_set<const Instruction*> replaced;   // a load two nodes read goes once
+        FlatSet<const Instruction*> replaced;   // a load two nodes read goes once
         for (const SlpNode& n : t.nodes) {
             for (const Instruction* d : replacedBy(n)) scalar += replaced.insert(d).second ? 1 : 0;
             if (n.kind == SlpNodeKind::Gather) vector += n.atEntry ? 0 : gatherCost(t, elemOf(t, n), n.values.size());
@@ -2492,7 +2494,7 @@ struct SlpBlock {
     // fence between (a store must not cross the call that reads it as an argument: a block's
     // stores form one seed stream across the calls in it, so two calls' argument slots can pair),
     // and no access between that may meet it. `what` names the tree in the reason.
-    bool storesMayMove(SlpTree& t, const std::unordered_set<const Instruction*>& seeds, const char* what,
+    bool storesMayMove(SlpTree& t, const FlatSet<const Instruction*>& seeds, const char* what,
                        std::string& why) const {
         for (const Instruction* st : seeds)
             for (size_t i = pos_.at(st) + 1; i < t.emitAt; ++i) {
@@ -2518,7 +2520,7 @@ struct SlpBlock {
         return true;
     }
 
-    bool loadsMayMove(SlpTree& t, const std::unordered_set<const Instruction*>& seeds, std::string& why) const {
+    bool loadsMayMove(SlpTree& t, const FlatSet<const Instruction*>& seeds, std::string& why) const {
         for (size_t ni = 0; ni < t.nodes.size(); ++ni) {
             const SlpNode& n = t.nodes[ni];
             if (!readsMemory(n.kind)) continue;
@@ -2553,9 +2555,9 @@ struct SlpBlock {
     }
 
     // Whether a copy's value `v` is read by anything outside the tree, through further copies.
-    bool anyOutsideRead(VReg v, const std::unordered_set<const Instruction*>& members) const {
+    bool anyOutsideRead(VReg v, const FlatSet<const Instruction*>& members) const {
         std::vector<VReg> work{v};
-        std::unordered_set<VReg> seen;
+        VRegSet seen;
         while (!work.empty()) {
             const VReg x = work.back();
             work.pop_back();
@@ -2593,7 +2595,7 @@ struct SlpBlock {
         return it == readers_->end() ? none : it->second;
     }
 
-    mutable std::optional<std::unordered_map<VReg, std::vector<Reader>>> readers_;
+    mutable std::optional<VRegMap<std::vector<Reader>>> readers_;
 };
 
 // The field tag of one access made of these: their common field at the vector's width, or 0.
@@ -2952,7 +2954,7 @@ void emitTree(CFG& cfg, BasicBlock* blk, const CFGBlock* where, const SlpTree& t
     st.size = W;
     st.fieldTag = commonFieldTag(t.stores, W);
     out.push_back(st);
-    std::unordered_map<VReg, VReg> rename;
+    VRegMap<VReg> rename;
     for (const SlpTree::Live& lv : t.live) {
         const SlpElem le = elemOf(t, t.nodes[static_cast<size_t>(lv.node)]);
         const VReg v = vec[static_cast<size_t>(lv.node)];
@@ -2961,7 +2963,7 @@ void emitTree(CFG& cfg, BasicBlock* blk, const CFGBlock* where, const SlpTree& t
         rename[lv.v] = x;
     }
     auto& ins = blk->instructions;
-    const std::unordered_set<const Instruction*> seeds(t.stores.begin(), t.stores.end());
+    const FlatSet<const Instruction*> seeds(t.stores.begin(), t.stores.end());
     const bool deleteScalars = !t.live.empty();
     InstrVec next;
     next.reserve(ins.size() + out.size());
@@ -3128,7 +3130,7 @@ void insertJoinEdges(const JoinEdges& j, const CFGBlock* J, SlpElem e, uint8_t W
 size_t slpCseVectorLoads(CFG& cfg, BasicBlock* blk, const DefInstrMap& defIns) {
     const auto findDef = [&](VReg r) { return defInstrOf(defIns, r); };
     std::map<std::pair<Op, InstrAccess::AddrOrigin>, VReg> seen;
-    std::unordered_map<VReg, VReg> rename;
+    VRegMap<VReg> rename;
     InstrVec kept;
     kept.reserve(blk->instructions.size());
     for (const Instruction& in : blk->instructions) {
@@ -3160,7 +3162,7 @@ size_t slpCseVectorLoads(CFG& cfg, BasicBlock* blk, const DefInstrMap& defIns) {
 // -- on its edge for a phi of the exit, else after the exit's phis -- with what the vector phis
 // replace (c.dead) deleted. Every lane extracted is recorded (origins).
 void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock* X, size_t latchSlot,
-                        const std::unordered_set<const BasicBlock*>& inLoop, const std::vector<BasicBlock*>& loopBlocks,
+                        const FlatSet<const BasicBlock*>& inLoop, const std::vector<BasicBlock*>& loopBlocks,
                         const CarriedTree& c, VRegMinter& minter, SlpLaneOrigins& origins, const SlpMemoryFacts& mem) {
     BasicBlock* treeBlk = treeC->irBlock;
     BasicBlock* header = H->irBlock;
@@ -3212,7 +3214,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
     // after the header's phis, and the reads renamed to it.
     if (!c.loopReads.empty()) {
         InstrVec top;
-        std::unordered_map<VReg, VReg> rename;
+        VRegMap<VReg> rename;
         std::map<std::pair<int, int>, VReg> made;
         for (const CarriedTree::Outside& o : c.loopReads) {
             const SlpElem e = c.bundles[static_cast<size_t>(o.bundle)].elem;
@@ -3227,7 +3229,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
                                     top.begin(), top.end());
         applyUseRenames(cfg, rename);
     }
-    std::unordered_map<VReg, const CarriedTree::Outside*> outside;
+    VRegMap<const CarriedTree::Outside*> outside;
     for (const CarriedTree::Outside& o : c.outside) outside[o.v] = &o;
     auto vectorOf = [&](const CarriedTree::Outside& o) {
         return o.phi ? vphi[static_cast<size_t>(o.bundle)] : vnext[static_cast<size_t>(o.bundle)];
@@ -3366,7 +3368,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
         // Recorded only when nothing in the tree's block reads them, since the vector is defined
         // at its end.
         if (treeBuilt[b]) {
-            const std::unordered_set<VReg> lanes(cb.inits.begin(), cb.inits.end());
+            const VRegSet lanes(cb.inits.begin(), cb.inits.end());
             bool readHere = false;
             VRegList uses;
             for (const Instruction& in : at->irBlock->instructions) {
@@ -3418,7 +3420,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
         // The exit's vector phi, by its source: a bundle's vector phi, or its latch's.
         std::map<std::pair<int, bool>, VReg> xv;
         InstrVec vphis, ext;
-        std::unordered_map<VReg, VReg> rename;
+        VRegMap<VReg> rename;
         for (const auto& [j, o] : merged) {
             const SlpElem e = c.bundles[static_cast<size_t>(o->bundle)].elem;
             auto [it, fresh] = xv.try_emplace({o->bundle, o->phi}, NO_REG);
@@ -3470,7 +3472,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
     }
     // Every other read beyond the loop: one extract after the exit's phis (the exit is the loop's
     // alone, buildCarried saw to that), and the reads renamed to it.
-    std::unordered_set<VReg> readBeyond;
+    VRegSet readBeyond;
     for (auto& bp : cfg.function->blocks) {
         if (inLoop.count(bp.get())) continue;
         for (const Instruction& in : bp->instructions) {
@@ -3481,7 +3483,7 @@ void emitCarried(CFG& cfg, CFGBlock* H, CFGBlock* treeC, CFGBlock* pre, CFGBlock
         }
     }
     InstrVec ext;
-    std::unordered_map<VReg, VReg> rename;
+    VRegMap<VReg> rename;
     for (const CarriedTree::Outside& o : c.outside)
         if (readBeyond.count(o.v)) rename[o.v] = extract(o.v, ext);
     auto& xi = exit->instructions;
@@ -3503,7 +3505,7 @@ struct SlpLoopShape {
     size_t latchSlot = 0;
     bool exitShared = false;
     std::vector<BasicBlock*> blocks;
-    std::unordered_set<const BasicBlock*> inLoop;
+    FlatSet<const BasicBlock*> inLoop;
 };
 
 bool slpLoopShape(LoopInfo* L, SlpLoopShape& s) {
@@ -3538,8 +3540,8 @@ std::vector<BasicBlock*> versionLoop(CFG& cfg, AnalysisManager& am, LoopInfo* L,
 // copy, where it is emitted. Whether one was.
 // A copy's original, the scalar fallback, joins `cold`.
 size_t slpLoopBody(CFG& cfg, AnalysisManager& am, LoopInfo* L, DefInstrIndex& defs, CfgOfMap& cfgOf, bool trace,
-                   SlpLaneOrigins& origins, const SlpMemoryFacts& mem, std::unordered_set<const BasicBlock*>& cold,
-                   std::unordered_set<const BasicBlock*>& loops) {
+                   SlpLaneOrigins& origins, const SlpMemoryFacts& mem, FlatSet<const BasicBlock*>& cold,
+                   FlatSet<const BasicBlock*>& loops) {
     // Carried lanes as slp-carried's are, which turns both off (read live, as there).
     static const bool on = kSlpLoopBody.asBool();
     SlpLoopShape s;
@@ -3612,7 +3614,7 @@ size_t slpCarried(CFG& cfg, LoopInfo* L, DefInstrIndex& defs, bool trace, SlpLan
     const size_t latchSlot = s.latchSlot;
     const bool exitShared = s.exitShared;
     const std::vector<BasicBlock*>& blocks = s.blocks;
-    const std::unordered_set<const BasicBlock*>& inLoop = s.inLoop;
+    const FlatSet<const BasicBlock*>& inLoop = s.inLoop;
     std::vector<CFGBlock*> treeBlocks{H};
     if (latch != H) treeBlocks.push_back(latch);
     size_t done = 0;
@@ -4000,7 +4002,7 @@ void recordExtractedLanes(CFG& cfg, const DefInstrMap& defs, SlpLaneOrigins& ori
 bool slpLaneReduceIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, const SlpLaneOrigins& origins, bool trace) {
     const Function& fn = *cfg.function;
     auto& ins = B->irBlock->instructions;
-    std::unordered_map<VReg, int> reads;
+    VRegMap<int> reads;
     VRegList uses;
     for (const auto& bp : cfg.blocks) {
         if (!bp->reachable || !bp->irBlock) continue;
@@ -4074,8 +4076,8 @@ bool slpLaneReduceIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, const SlpLaneOr
 }
 
 // The registers the loop's blocks define.
-std::unordered_set<VReg> regsDefinedIn(const LoopInfo* L) {
-    std::unordered_set<VReg> out;
+VRegSet regsDefinedIn(const LoopInfo* L) {
+    VRegSet out;
     for (const CFGBlock* b : L->blocks)
         if (b->irBlock)
             for (const Instruction& in : b->irBlock->instructions)
@@ -4154,11 +4156,11 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
     // `join` counts what putting the lanes back together adds (a sum's; 0 for lanes other code reads).
     // `loopDefs` as buildLaneUsers takes it.
     auto attempt = [&](const std::vector<size_t>& idxs, SlpElem e, uint8_t width, const std::string& what, int join,
-                       const std::unordered_set<VReg>* loopDefs) {
+                       const VRegSet* loopDefs) {
         const int m = static_cast<int>(idxs.size());
         std::vector<const Instruction*> members;
-        std::unordered_set<VReg> results;
-        std::unordered_set<size_t> gone;
+        VRegSet results;
+        FlatSet<size_t> gone;
         for (size_t idx : idxs) {
             members.push_back(&ins[idx]);
             results.insert(ins[idx].rd);
@@ -4166,7 +4168,7 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         }
         // A member that reads another's result is a chain.
         std::string why;
-        auto readsOf = [&](const Instruction& x, const std::unordered_set<VReg>& vals) {
+        auto readsOf = [&](const Instruction& x, const VRegSet& vals) {
             VRegList uses;
             InstrAccess::getUses(x, uses);
             return std::any_of(uses.begin(), uses.end(), [&](VReg u) {
@@ -4210,7 +4212,7 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         // users after it).
         std::vector<size_t> sunk;
         if (why.empty()) {
-            std::unordered_set<VReg> moved = results;
+            VRegSet moved = results;
             for (size_t j = 0; j < t.emitAt && why.empty(); ++j) {
                 const Instruction& x = ins[j];
                 if (gone.count(j) || x.op == OpRegistry::PHI || !readsOf(x, moved)) continue;
@@ -4296,7 +4298,7 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
     // the transpose's shuffles (a gemv row block's sums: 24 instructions either way, +2.6%
     // cycles transposed).
     auto feedsVectorOp = [&](const std::vector<size_t>& idxs, const std::vector<VReg>& vecs, SlpElem e, int levels) {
-        std::unordered_set<VReg> family;
+        VRegSet family;
         std::vector<VReg> open;
         for (size_t i : idxs) {
             family.insert(ins[i].rd);
@@ -4305,7 +4307,7 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         // A lane of `vecs`, or an FP op of two such values (the other column group's sums), at
         // most `levels` ops above the lanes: a reduction of a vector's lanes has fewer, even
         // written one lane at a time.
-        std::unordered_set<VReg> outside;
+        VRegSet outside;
         std::function<bool(VReg, int)> ofReductionAt = [&](VReg u, int depth) {
             // The lane first: a recorded extract is the copy after its shuffle, which tracing passes.
             const SlpLaneOrigin* o = laneOriginOf(fn, u, origins, defs.map);
@@ -4432,7 +4434,7 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
         static const bool on = kSlpSums.asBool();
         if (!on) return false;
         static const bool hoist = kSlpHoistSplats.asBool();
-        std::optional<std::unordered_set<VReg>> loopDefs;   // read at the first sum
+        std::optional<VRegSet> loopDefs;   // read at the first sum
         bool defsKnown = false;
         auto origin = [&](VReg u) {
             return InstrAccess::traceSsaFpOrigin(fn, u, [&](VReg w) { return defInstrOf(defs.map, w); });
@@ -4508,7 +4510,7 @@ bool slpLaneUserBundleIn(CFG& cfg, CFGBlock* B, DefInstrIndex& defs, SlpLaneOrig
 // header is not a join here: its back edge is a carried bundle (slpCarried). Whether one
 // bundle was vectorized.
 bool slpPhiBundleAt(CFG& cfg, CFGBlock* J, DefInstrIndex& defs, SlpLaneOrigins& origins,
-                    const SlpMemoryFacts& mem, const std::unordered_set<const BasicBlock*>& cold, bool trace) {
+                    const SlpMemoryFacts& mem, const FlatSet<const BasicBlock*>& cold, bool trace) {
     const Function& fn = *cfg.function;
     BasicBlock* jb = J->irBlock;
     const size_t np = J->predecessors.size();
@@ -4542,7 +4544,7 @@ bool slpPhiBundleAt(CFG& cfg, CFGBlock* J, DefInstrIndex& defs, SlpLaneOrigins& 
             for (size_t l = 0; l < members.size(); ++l) complete = complete && members[l].first == static_cast<int>(l);
             if (!complete) continue;
             std::vector<size_t> bundle;
-            std::unordered_set<const Instruction*> consumers;
+            FlatSet<const Instruction*> consumers;
             for (const auto& m : members) {
                 bundle.push_back(m.second);
                 consumers.insert(&jb->instructions[m.second]);
@@ -4567,14 +4569,14 @@ bool slpPhiBundleAt(CFG& cfg, CFGBlock* J, DefInstrIndex& defs, SlpLaneOrigins& 
             const std::vector<VReg>& in = edges.in;
             const VReg vphi = minter.mintVector(o.width);
             InstrVec ext;
-            std::unordered_map<VReg, VReg> rename;
+            VRegMap<VReg> rename;
             for (size_t l = 0; l < bundle.size(); ++l) {
                 const VReg rd = jb->instructions[bundle[l]].rd;
                 const VReg lane = extractLane(vphi, static_cast<int>(l), o.e, o.width, minter, ext, rd);
                 origins[lane] = {vphi, static_cast<int>(l), o.count, o.e, o.width, J};
                 rename[rd] = lane;
             }
-            const std::unordered_set<size_t> gone(bundle.begin(), bundle.end());
+            const FlatSet<size_t> gone(bundle.begin(), bundle.end());
             InstrVec next;
             next.reserve(jb->instructions.size() + ext.size() + 1);
             next.push_back(vectorPhi(vphi, in, o.width));
@@ -4617,7 +4619,7 @@ void traceLaneUsers(CFG& cfg, const SlpLaneOrigins& origins) {
     VRegList uses;
     // Only a user whose result something reads: one the pass's own trees replaced is still
     // here, dead, until DCE (a phi bundle's edge tree recomputes its block's lane ops).
-    std::unordered_set<VReg> read;
+    VRegSet read;
     for (const auto& bp : cfg.blocks) {
         if (!bp->reachable || !bp->irBlock) continue;
         for (const Instruction& in : bp->irBlock->instructions) {
@@ -4730,7 +4732,7 @@ static size_t hoistInvariantPacks(CFG& cfg, AnalysisManager& am, bool trace) {
     for (LoopInfo* L : loops) {
         CFGBlock* pre = loopEntryPred(L);
         if (!pre || !pre->irBlock) continue;
-        std::unordered_set<VReg> definedIn = regsDefinedIn(L);
+        VRegSet definedIn = regsDefinedIn(L);
         for (bool again = true; again;) {
             again = false;
             for (CFGBlock* b : L->blocks) {
@@ -4780,13 +4782,13 @@ static size_t sinkLaneExtracts(CFG& cfg, SlpLaneOrigins& origins, bool trace) {
     for (auto& bp : cfg.blocks) {
         if (!bp->reachable || !bp->irBlock) continue;
         InstrVec& ins = bp->irBlock->instructions;
-        std::unordered_map<VReg, size_t> defAt;   // each recorded extract this block defines
+        VRegMap<size_t> defAt;   // each recorded extract this block defines
         for (size_t i = 0; i < ins.size(); ++i)
             if (ins[i].rd != NO_REG && origins.count(ins[i].rd)) defAt.emplace(ins[i].rd, i);
         if (defAt.empty()) continue;
         const size_t body = cfgAfterPhis(*bp->irBlock);
         auto realReader = [&](size_t i) { return i >= body && InstrAccess::fpCopySource(fn, ins[i]) == NO_REG; };
-        std::unordered_map<VReg, size_t> first;   // its first non-copy reader past the extract
+        VRegMap<size_t> first;   // its first non-copy reader past the extract
         for (size_t i = body; i < ins.size(); ++i) {
             if (!realReader(i)) continue;
             uses.clear();
@@ -4803,8 +4805,8 @@ static size_t sinkLaneExtracts(CFG& cfg, SlpLaneOrigins& origins, bool trace) {
         std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
             return a.first != b.first ? a.first < b.first : a.second.num() < b.second.num();
         });
-        std::unordered_map<size_t, InstrVec> made;   // the new extracts, by the reader they precede
-        std::unordered_map<VReg, VReg> fresh;
+        FlatMap<size_t, InstrVec> made;   // the new extracts, by the reader they precede
+        VRegMap<VReg> fresh;
         for (const auto& [i, x] : order) {
             const SlpLaneOrigin o = origins.at(x);
             fresh[x] = extractLane(o.vec, o.lane, o.e, o.width, minter, made[i], x);
@@ -4838,7 +4840,7 @@ static size_t sinkLaneExtracts(CFG& cfg, SlpLaneOrigins& origins, bool trace) {
     return moved;
 }
 
-size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const BasicBlock*>& loops) {
+size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, FlatSet<const BasicBlock*>& loops) {
     static const bool on = kSlpVectorize.asBool();
     if (!on || !cfg.function) return 0;
     const bool trace = cfgDebugActive();
@@ -4866,7 +4868,7 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
     recordExtractedLanes(cfg, defs.map, origins);
     // The loops SLP versioned out, whose vectorized copies run when the check passes: the scalar
     // fallback, an edge from which a phi bundle may gather.
-    std::unordered_set<const BasicBlock*> cold;
+    FlatSet<const BasicBlock*> cold;
     for (BasicBlock* h : heads) {
         LoopInfo* L = loopWithHeader(cfg, h);
         if (!L) continue;
@@ -4936,7 +4938,7 @@ size_t runSlpVectorizer(CFG& cfg, AnalysisManager& am, std::unordered_set<const 
     // lane users, as long as one is found. A bundle records lanes an EARLIER block may read only
     // through a back edge or a later join's phi, so the sweep repeats until one finds nothing.
     // With no lane recorded there is nothing a second sweep could find.
-    const std::unordered_set<BasicBlock*> inLoops(loopBlocks.begin(), loopBlocks.end());
+    const FlatSet<BasicBlock*> inLoops(loopBlocks.begin(), loopBlocks.end());
     const bool laneUsers = kSlpLaneRepack.asBool();
     const std::vector<CFGBlock*> rpo = cfg.reversePostOrder();
     for (int sweep = 0; sweep < 64; ++sweep) {

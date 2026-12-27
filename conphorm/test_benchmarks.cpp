@@ -9,6 +9,8 @@
 // - V8 AstRawString: https://v8.dev/blog/background-compilation
 // - Fast Rust Interner: https://matklad.github.io/2020/03/22/fast-simple-rust-interner.html
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>
 #include <transphorm/mix_hash.h>
 
@@ -16,7 +18,6 @@
 
 #include <chrono>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <random>
 #include <string>
@@ -270,7 +271,7 @@ TEST_CASE("Benchmark: Symbol vs ISymbol Interning", "[.benchmark][interning]") {
     }
 
     std::unordered_map<Symbol, int> symbolMap;
-    std::unordered_map<ISymbol, int> isymbolMap;
+    FlatMap<ISymbol, int> isymbolMap;
 
     double symbolInsertTime = measureMicroseconds([&]() {
         symbolMap.clear();

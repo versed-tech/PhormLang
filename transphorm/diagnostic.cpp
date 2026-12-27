@@ -1,5 +1,7 @@
 #include <transphorm/diagnostic.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/read_file.h>
 
@@ -7,7 +9,6 @@
 #include <algorithm>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
 
 // Implementation of emit(const Node&)
 // Prints the node's AST representation as an error message
@@ -118,7 +119,7 @@ static DiagnosticEngine::ModuleSourceResolver g_moduleSourceResolver = nullptr;
 // Module sources, by module symbol index: process-wide because a module id is, and
 // never erased, so a returned Buffer* stays valid.
 static std::mutex g_moduleSourcesMtx;
-static std::unordered_map<uint32_t, std::unique_ptr<DiagnosticEngine::Buffer>> g_moduleSources;
+static FlatMap<uint32_t, std::unique_ptr<DiagnosticEngine::Buffer>> g_moduleSources;
 
 void DiagnosticEngine::setModuleSourceResolver(ModuleSourceResolver resolver) {
     g_moduleSourceResolver = resolver;

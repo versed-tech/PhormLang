@@ -23,6 +23,8 @@
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/fixup.h>                     // fixupTargetOf: a MOV_RI that is an address
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -37,7 +39,6 @@
 
 #include <cstdint>
 #include <cstdlib>
-#include <unordered_set>
 #include <vector>
 
 // Debug-trace gates read ONCE -- std::getenv takes a CRT lock + scans the env
@@ -102,7 +103,7 @@ bool cfDeadAfter(const InstrVec& ins,
     if (r == CfDeadness::ResolvedDead) return true;
     if (r == CfDeadness::ResolvedLiveCf) return false;
     if (!startBlock) return false;
-    std::unordered_set<CFGBlock*> visited;
+    FlatSet<CFGBlock*> visited;
     std::vector<CFGBlock*> work;
     visited.insert(startBlock);
     for (CFGBlock* s : startBlock->successors) {

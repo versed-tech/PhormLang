@@ -31,12 +31,15 @@
 //
 // Dependencies: ReachabilityAnalysis, DominanceAnalysis
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <cstdint>
 #include <vector>
-#include <unordered_map>
 #include <memory>
 #include <utility>
 
@@ -69,14 +72,14 @@ struct ReachingDefsResult {
     static constexpr uint32_t kNoSlot = UINT32_MAX;
 
     std::vector<Definition> allDefs;
-    std::unordered_map<VReg, std::vector<size_t>> varToDefs;
+    VRegMap<std::vector<size_t>> varToDefs;
     // A variable's real definitions in one block are one run of varToDefs[var], in
     // instruction order (the collection walks block by block): keyed by
     // runKey(var, block id), the run's [begin, end) in that list.
-    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> blockRuns;
+    FlatMap<uint64_t, std::pair<uint32_t, uint32_t>> blockRuns;
     // A slotted variable's slots are contiguous, one per def in varToDefs order: its
     // [begin, end). Every variable has an entry, empty when it is not slotted.
-    std::unordered_map<VReg, std::pair<uint32_t, uint32_t>> varSlots;
+    VRegMap<std::pair<uint32_t, uint32_t>> varSlots;
     static uint64_t runKey(VReg var, size_t blockId) {
         return (static_cast<uint64_t>(var.num()) << 32) |
                static_cast<uint32_t>(blockId);

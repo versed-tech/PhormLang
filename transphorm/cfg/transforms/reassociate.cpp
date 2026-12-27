@@ -1,7 +1,10 @@
 #include <transphorm/cfg/transforms/reassociate.h>
 
 #include <inphorm/instr_table.h>   // latencyOf, kAluLatency
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>           // CFG_PASS_TIME : the per-chain phases
 #include <transphorm/ir_access.h>
@@ -20,8 +23,6 @@
 #include <transphorm/cfg/verify.h>
 
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <string>
 #include <cstring>
@@ -177,7 +178,7 @@ static void fixpointOverBody(const std::vector<const Instruction*>& body, const 
 }
 
 static void computeIterationDepth(LoopInfo* L, const char* fnName,
-                           std::unordered_map<VReg, int>& depth) {
+                           VRegMap<int>& depth) {
     depth.clear();
     if (!L) return;
     for (CFGBlock* b : L->blocks) {
@@ -204,7 +205,7 @@ static void computeIterationDepth(LoopInfo* L, const char* fnName,
     });
 }
 
-static int iterationDepthOf(const std::unordered_map<VReg, int>& depth, VReg v) {
+static int iterationDepthOf(const VRegMap<int>& depth, VReg v) {
     auto it = depth.find(v);
     return it == depth.end() ? 0 : it->second;   // outside the loop: ready at 0
 }
@@ -228,10 +229,10 @@ struct CarriedPhiGraph {
     size_t phis = 0;
     size_t words = 0;
     std::vector<VReg> result;                                    // by phi number
-    std::unordered_map<VReg, std::vector<uint64_t>> feeds, anc;  // phi sets, `words` each
+    VRegMap<std::vector<uint64_t>> feeds, anc;  // phi sets, `words` each
 
     static bool test(const std::vector<uint64_t>& s, size_t i) { return (s[i / 64] >> (i % 64)) & 1; }
-    const std::vector<uint64_t>* setOf(const std::unordered_map<VReg, std::vector<uint64_t>>& m,
+    const std::vector<uint64_t>* setOf(const VRegMap<std::vector<uint64_t>>& m,
                                        VReg v) const {
         auto it = m.find(v);
         return it == m.end() ? nullptr : &it->second;
@@ -249,7 +250,7 @@ struct CarriedPhiGraph {
         phis = result.size();
         words = (phis + 63) / 64;
         if (phis == 0) return;
-        auto bits = [&](std::unordered_map<VReg, std::vector<uint64_t>>& m, VReg v) -> std::vector<uint64_t>& {
+        auto bits = [&](VRegMap<std::vector<uint64_t>>& m, VReg v) -> std::vector<uint64_t>& {
             auto [it, fresh] = m.try_emplace(v);
             if (fresh) it->second.assign(words, 0);
             return it->second;
@@ -385,8 +386,8 @@ struct ReassocRootInsert { size_t at; std::vector<Instruction> seq; };
 // changes with the new order, so a rewrite in a loop drops it for that loop and every loop
 // around it.
 struct ReassocLoopCache {
-    std::unordered_map<LoopInfo*, CarriedPhiGraph> carried;
-    std::unordered_map<LoopInfo*, std::unordered_map<VReg, int>> depth;
+    FlatMap<LoopInfo*, CarriedPhiGraph> carried;
+    FlatMap<LoopInfo*, VRegMap<int>> depth;
 };
 
 // One chain of reassociateAddChains, from its END link at `pos`: what the walk collected,
@@ -397,7 +398,7 @@ struct ReassocChain {
     Function* fn;
     const bool invariantHoist, latencyOrder, memAddends, leaLinks, trace;
     const char* fname;
-    std::unordered_map<VReg, int>& useCount;
+    VRegMap<int>& useCount;
     VRegMinter& minter;
     size_t& rewritten;
     size_t& saved;
@@ -405,10 +406,10 @@ struct ReassocChain {
     CFGBlock* blk;
     InstrVec& ins;
     const char* blabel;
-    std::unordered_map<VReg, size_t>& defIdx;
+    VRegMap<size_t>& defIdx;
     std::vector<bool>& consumed;
     std::vector<ReassocRootInsert>& rootInserts;
-    std::unordered_set<VReg>& loopDefs;
+    VRegSet& loopDefs;
     bool& loopDefsBuilt;
     // The chain's.
     const size_t pos;
@@ -492,7 +493,7 @@ struct ReassocChain {
 // land, so a value read mid-pass is not the input's.
 struct ReassocValueCheck {
     ScalarEvolution sev;
-    std::unordered_map<VReg, const Scev*> before;
+    VRegMap<const Scev*> before;
     std::vector<VReg> roots;
 
     explicit ReassocValueCheck(CFG& cfg);
@@ -599,7 +600,7 @@ size_t reassociateAddChains(CFG& cfg) {
 
     // Function-wide use counts. A chain link may only be absorbed when its
     // definition feeds nothing but the next link.
-    std::unordered_map<VReg, int> useCount;
+    VRegMap<int> useCount;
     for (auto& blk : cfg.blocks) {
         if (!blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -664,7 +665,7 @@ size_t reassociateAddChains(CFG& cfg) {
         // Map def -> index, for this block only. A chain must live in one
         // block: an operand defined elsewhere still dominates and can serve as
         // the chain BASE, but a link we intend to DELETE has to be one we own.
-        std::unordered_map<VReg, size_t> defIdx;
+        VRegMap<size_t> defIdx;
         for (size_t i = 0; i < ins.size(); ++i) {
             VReg d = InstrAccess::getDef(ins[i]);
             if (d != NO_REG) defIdx[d] = i;
@@ -678,7 +679,7 @@ size_t reassociateAddChains(CFG& cfg) {
         // For the invariant hoist: every vreg defined ANYWHERE in this block's
         // loop (ReassocChain::buildLoopDefs). Built lazily: most blocks never
         // reach the hoist path.
-        std::unordered_set<VReg> loopDefs;
+        VRegSet loopDefs;
         bool loopDefsBuilt = false;
 
         // Walk backwards so each chain is discovered from its END -- the link
@@ -1071,7 +1072,7 @@ void ReassocChain::latencyReorder() {
                 }
                 auto [depthIt, freshDepth] = loopCache.depth.try_emplace(blk->loop);
                 if (freshDepth) computeIterationDepth(blk->loop, fnName, depthIt->second);
-                const std::unordered_map<VReg, int>& depth = depthIt->second;
+                const VRegMap<int>& depth = depthIt->second;
 
                 // READINESS as a pair, which is GCC's combined rank: how many
                 // ITERATIONS of slack the value has (distance), then how late in
@@ -1875,8 +1876,8 @@ struct ChainRoot {
     size_t readAt;
     bool local;
 };
-ChainRoot chainRootOf(const InstrVec& ins, const std::unordered_map<VReg, size_t>& defIdx,
-                      const std::unordered_map<VReg, const Instruction*>& onlyDef, VReg v, size_t readAt,
+ChainRoot chainRootOf(const InstrVec& ins, const VRegMap<size_t>& defIdx,
+                      const VRegMap<const Instruction*>& onlyDef, VReg v, size_t readAt,
                       uint8_t size) {
     const uint8_t width = size == 0 ? 8 : size;
     ChainRoot c{v, 0, readAt, true};
@@ -1909,8 +1910,8 @@ size_t foldCancellingAddChains(CFG& cfg) {
     // Each virtual defined once in the function, and that def: what a chain difference walks
     // across blocks. The fold rewrites instructions in place and never inserts or erases one,
     // so the pointers stay valid.
-    const std::unordered_map<VReg, int> defCounts = vregDefCounts(cfg);
-    std::unordered_map<VReg, const Instruction*> onlyDef;
+    const VRegMap<int> defCounts = vregDefCounts(cfg);
+    VRegMap<const Instruction*> onlyDef;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -1932,7 +1933,7 @@ size_t foldCancellingAddChains(CFG& cfg) {
             if (in.op == Op::ASM_BLOCK) { hasAsm = true; break; }
         if (hasAsm) continue;
 
-        std::unordered_map<VReg, size_t> defIdx;
+        VRegMap<size_t> defIdx;
         for (size_t i = 0; i < ins.size(); ++i) {
             const VReg d = InstrAccess::getDef(ins[i]);
             if (d != NO_REG) defIdx[d] = i;

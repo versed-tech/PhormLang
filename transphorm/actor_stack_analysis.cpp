@@ -1,5 +1,7 @@
 #include <transphorm/actor_stack_analysis.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/actor_charging.h>   // isChargingName, plainOfChargingName
 #include <transphorm/callable_registry.h>
 #include <transphorm/op_registry.h>
@@ -13,8 +15,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 
 // A node's contribution is the prologue geometry accessor, NOT raw stackSize.
 // GPR callee-saves are PUSHed above the alloc region and are not in stackSize,
@@ -109,7 +109,7 @@ static Function* calleeOf(const Instruction& in) {
 // loose on the return.
 static void widenIndirect(const Instruction& in,
                           const std::vector<StackNode>& nodes,
-                          const std::unordered_set<const CallableInfo*>& addressTaken,
+                          const FlatSet<const CallableInfo*>& addressTaken,
                           std::vector<int>& out) {
     for (size_t i = 0; i < nodes.size(); ++i) {
         const Function* f = nodes[i].fn;
@@ -138,7 +138,7 @@ static StackSummary summaryOf(const CallableInfo* ci, const CallableRegistry& ca
 }
 
 static std::vector<StackNode> buildGraph(IR& ir,
-                                         std::unordered_map<const Function*, int>& index) {
+                                         FlatMap<const Function*, int>& index) {
     std::vector<StackNode> nodes;
     nodes.reserve(ir.functions.size());
     for (auto& f : ir.functions) {
@@ -152,7 +152,7 @@ static std::vector<StackNode> buildGraph(IR& ir,
     // Every function whose address is taken anywhere in the program. Collected
     // in a full pass first because an indirect call in the first function may
     // target one whose address is taken in the last.
-    std::unordered_set<const CallableInfo*> addressTaken;
+    FlatSet<const CallableInfo*> addressTaken;
     for (const auto& n : nodes) {
         for (auto& blk : n.fn->blocks) {
             if (!blk) continue;
@@ -382,7 +382,7 @@ static bool programTakesPart(const IR& ir, const std::vector<StackNode>& nodes, 
 std::vector<ActorStackFinding> analyzeActorStacks(IR& ir, ActorStackScope scope) {
     std::vector<ActorStackFinding> findings;
 
-    std::unordered_map<const Function*, int> index;
+    FlatMap<const Function*, int> index;
     std::vector<StackNode> nodes = buildGraph(ir, index);
     if (nodes.empty()) return findings;
 
@@ -444,7 +444,7 @@ std::vector<ActorStackFinding> analyzeActorStacks(IR& ir, ActorStackScope scope)
 }
 
 void recordStackSummaries(IR& ir, ISymbol module) {
-    std::unordered_map<const Function*, int> index;
+    FlatMap<const Function*, int> index;
     std::vector<StackNode> nodes = buildGraph(ir, index);
     // One walk for every function: a memoized result does not depend on the walk that reached
     // it (see maxFrom), so no entry needs a clean colouring of its own.

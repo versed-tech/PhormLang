@@ -27,9 +27,10 @@
 // combined value. A loop is changed only when the extra P-1 accumulators fit the
 // allocator's GPR budget at the loop's peak (the shared pressure model).
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analysis.h>
 
-#include <unordered_set>
 
 struct BasicBlock;
 
@@ -46,6 +47,6 @@ public:
     // `skipHeaders`. The pipeline skips a loop full unrolling just made innermost on
     // the first run, and visits it after it has been simplified and, if its result is
     // computable, closed: a split accumulator hides the closed form.
-    const std::unordered_set<const BasicBlock*>* onlyHeaders = nullptr;
-    const std::unordered_set<const BasicBlock*>* skipHeaders = nullptr;
+    const FlatSet<const BasicBlock*>* onlyHeaders = nullptr;
+    const FlatSet<const BasicBlock*>* skipHeaders = nullptr;
 };

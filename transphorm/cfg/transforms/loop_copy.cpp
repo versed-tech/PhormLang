@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/loop_copy.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -20,8 +24,6 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // Every value defined in `L` and read by a NON-PHI instruction in one of its exit blocks,
@@ -44,13 +46,13 @@
 //
 // `candidates` gives, for the loop's defs, the blocks to examine in block order: every block,
 // or only those naming a def (a block naming none can neither decline nor need a merge).
-using OutsideBlocksOf = std::function<std::vector<CFGBlock*>(const std::unordered_set<VReg>&)>;
+using OutsideBlocksOf = std::function<std::vector<CFGBlock*>(const VRegSet&)>;
 static const char* planLiveOutMerges(const LoopInfo* L, const OutsideBlocksOf& candidates,
                                      std::vector<ExitMerges>& out) {
-    const std::unordered_set<VReg> loopDefs = loopVRegDefs(L);
+    const VRegSet loopDefs = loopVRegDefs(L);
     if (loopDefs.empty()) return nullptr;
 
-    std::unordered_set<const CFGBlock*> exitSet(L->exitBlocks.begin(), L->exitBlocks.end());
+    FlatSet<const CFGBlock*> exitSet(L->exitBlocks.begin(), L->exitBlocks.end());
     for (CFGBlock* O : candidates(loopDefs)) {
         if (!O->irBlock || !O->reachable || blockInLoop(O, L)) continue;
         if (!exitSet.count(O)) {
@@ -133,7 +135,7 @@ static const char* planLiveOutMerges(const LoopInfo* L, const OutsideBlocksOf& c
 static const char* planLoopCopyOver(const LoopInfo* L, LoopCopy& lc, const OutsideBlocksOf& candidates);
 
 const char* planLoopCopy(CFG& cfg, const LoopInfo* L, LoopCopy& lc) {
-    return planLoopCopyOver(L, lc, [&](const std::unordered_set<VReg>&) {
+    return planLoopCopyOver(L, lc, [&](const VRegSet&) {
         std::vector<CFGBlock*> all;
         all.reserve(cfg.blocks.size());
         for (auto& b : cfg.blocks) all.push_back(b.get());
@@ -142,8 +144,8 @@ const char* planLoopCopy(CFG& cfg, const LoopInfo* L, LoopCopy& lc) {
 }
 
 const char* planLoopCopyIndexed(CFG& cfg, const LoopInfo* L, LoopCopy& lc, const MentionIndex& mentions) {
-    const char* why = planLoopCopyOver(L, lc, [&](const std::unordered_set<VReg>& loopDefs) {
-        std::unordered_set<CFGBlock*> seen;
+    const char* why = planLoopCopyOver(L, lc, [&](const VRegSet& loopDefs) {
+        FlatSet<CFGBlock*> seen;
         std::vector<CFGBlock*> naming;
         for (VReg d : loopDefs)
             for (CFGBlock* b : mentions.blocksOf(d))
@@ -338,7 +340,7 @@ void mergeLoopCopyExits(CFG& cfg, LoopCopy& lc, VRegMinter& minter, const char* 
     // precisely: `single-def v79 defined in while.body#9 does not dominate this use`.
     for (auto& em : lc.liveOuts) {
         CFGBlock* E = em.exit;
-        std::unordered_map<VReg, VReg> useRewrite;
+        VRegMap<VReg> useRewrite;
         std::vector<std::pair<int, VReg>> placed;    // phi index -> the value it merges
         for (VReg d : em.values) {
             VReg merged = minter.mintLike(d);
@@ -413,7 +415,7 @@ void finishLoopCopy(CFG& cfg, AnalysisManager& am, LoopCopy& lc, const VRegMinte
     // RETURN, not a self-JMP, and NOT erasing the block: a terminator-less block makes BlockLayout bail on the whole
     // function, a self-JMP is a phantom loop LoopAnalysis counts as nesting, and erasing
     // leaves a surviving block's rebuilt predecessor list dangling.
-    std::unordered_set<CFGBlock*> live;
+    FlatSet<CFGBlock*> live;
     std::vector<CFGBlock*> work{cfg.entry};
     while (!work.empty()) {
         CFGBlock* b = work.back();
@@ -473,7 +475,7 @@ void finishLoopCopy(CFG& cfg, AnalysisManager& am, LoopCopy& lc, const VRegMinte
     // definition"), by which point the block that defined vN is an empty husk and nothing
     // says who emptied it. Recording the killed defs here, then scanning the live blocks
     // for uses of them, names the exact value and the exact reader.
-    std::unordered_set<VReg> killedDefs;
+    VRegSet killedDefs;
     for (auto& blk : cfg.blocks) {
         if (live.count(blk.get()) || !blk->irBlock) continue;
         if (cfgDebugActive() && !blk->irBlock->instructions.empty()) {
@@ -524,7 +526,7 @@ void finishLoopCopy(CFG& cfg, AnalysisManager& am, LoopCopy& lc, const VRegMinte
     // Kept, applyPhiFixups would index a block it had just emptied and assign `callArgs`
     // onto whatever sits at that index -- silently onto a non-phi when it is still in
     // bounds, past the end (a heap corruption) when it is not.
-    std::unordered_set<BasicBlock*> liveIr;
+    FlatSet<BasicBlock*> liveIr;
     for (CFGBlock* b : live)
         if (b->irBlock) liveIr.insert(b->irBlock);
     lc.fixups.erase(std::remove_if(lc.fixups.begin(), lc.fixups.end(),
@@ -579,8 +581,8 @@ void finishLoopCopy(CFG& cfg, AnalysisManager& am, LoopCopy& lc, const VRegMinte
     // is one PHORM_VERIFY makes far downstream, by which point the report names a stage
     // rather than the pass that caused it.
     if (cfgDebugActive()) {
-        std::unordered_map<VReg, int> defCount;
-        std::unordered_map<VReg, std::string> defWhere;
+        VRegMap<int> defCount;
+        VRegMap<std::string> defWhere;
         VReg maxAll{};
         for (auto& blk : cfg.blocks) {
             if (!blk->irBlock) continue;

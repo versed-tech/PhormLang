@@ -2,7 +2,10 @@
 
 #include <inphorm/color_set.h>
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>  // per-module sub-phase attribution
 #include <transphorm/compile_trace.h>  // [verify-ipa] per-value clobber-mask verdicts
@@ -50,8 +53,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -704,7 +705,7 @@ void IntegratedSpillColor::traceGprColorChoice(
 
 // The values holding each copy root's value (ifrules::CopyValues), root excluded.
 struct ValuePartners {
-    std::unordered_map<VReg, std::vector<VReg>> byRoot;
+    VRegMap<std::vector<VReg>> byRoot;
     explicit ValuePartners(const ifrules::CopyValues& values) {
         for (size_t v = 0; v < values.root.size(); ++v) {
             const VReg r = values.root[v];
@@ -1950,7 +1951,7 @@ void DomWalkColorRun::noteColorFailure(const Instruction& instr) {
     // full; the occupants say WHY, because "twelve phis" and
     // "twelve reloads" are different bugs. Rendered, capped, and
     // only built on the failure path.
-    std::unordered_map<VReg, const Instruction*> defOfLive;
+    VRegMap<const Instruction*> defOfLive;
     for (auto& b2 : cfg.blocks) {
         if (!b2->reachable || !b2->irBlock) continue;
         for (const Instruction& in2 : b2->irBlock->instructions) {
@@ -2199,15 +2200,15 @@ struct LiveVictimRound {
     IntegratedSpillColor& isc;
     CFG& cfg;
     ClassState& cs;
-    std::unordered_map<VReg, std::pair<CFGBlock*, size_t>> defSite{};
-    std::unordered_map<VReg, std::vector<std::pair<CFGBlock*, size_t>>> regularUses{};
-    std::unordered_map<VReg, std::vector<VictimPhiArgUse>> phiUses{};
+    VRegMap<std::pair<CFGBlock*, size_t>> defSite{};
+    VRegMap<std::vector<std::pair<CFGBlock*, size_t>>> regularUses{};
+    VRegMap<std::vector<VictimPhiArgUse>> phiUses{};
     VRegSet alreadySpilled{};
     // The "failing point": block + idx of failingClique_[0]'s def.
     CFGBlock* failBlk{};
     size_t failIdx{};
     NextUseDistanceAnalysis* nud{};
-    std::unordered_map<VReg, InstrVec> rematChainOf{};
+    VRegMap<InstrVec> rematChainOf{};
     VReg victim = NO_REG;
     uint32_t bestDistance{};
     int bestUseCountFallback = -1;
@@ -2297,7 +2298,7 @@ void LiveVictimRound::traceFailingClique() {
     // root hold one value and may share a register, so the clique asks for fewer colours
     // than it has members -- the count the spiller's seats use.
     const ifrules::CopyValues values = ifrules::buildCopyValues(cfg);
-    std::unordered_set<VReg> roots;
+    VRegSet roots;
     for (VReg cv : isc.failingClique_) {
         const VReg root = values.rootOf(cv);
         roots.insert(root);
@@ -2371,7 +2372,7 @@ void LiveVictimRound::locateFailingPoint() {
 // prefer them and the emission section can reuse the chain without
 // recomputing.
 void LiveVictimRound::cacheRematChains() {
-    std::unordered_map<VReg, const Instruction*> defOf;
+    VRegMap<const Instruction*> defOf;
     defOf.reserve(defSite.size());
     for (auto& [v, bidx] : defSite) {
         defOf[v] = &bidx.first->irBlock->instructions[bidx.second];
@@ -5170,7 +5171,7 @@ void IntegratedSpillColor::verifyAllocation(CFG& cfg, AnalysisManager& am) {
         // callee clobbering more than it published), and the next place to look is the
         // callee's published mask against its own final allocation.
         // The mask file is never refined (siteClobbers), so its values take the blanket rule.
-        std::unordered_map<VReg, PhysRegSet> ipaClobberGpr, ipaClobberVec;
+        VRegMap<PhysRegSet> ipaClobberGpr, ipaClobberVec;
         if (kIpaClobber) {
             computeAcrossCallClobberMasks(cfg, am, RegCls::Gpr, ipaClobberGpr, false, nullptr);
             computeAcrossCallClobberMasks(cfg, am, RegCls::Vec, ipaClobberVec, false, nullptr);
@@ -5351,14 +5352,14 @@ struct RegisterValueFlow {
     // the call was reported unmaterializable unless its slot happened to be current.
     const SsaLivenessResult& live;
     const RegionalLivenessResult* regional;
-    std::unordered_map<const Instruction*, std::vector<int>> keptAcrossCall_;   // colour keys, per call
+    FlatMap<const Instruction*, std::vector<int>> keptAcrossCall_;   // colour keys, per call
 
     CopyClasses classes;     // copies, then the reloads united with their reaching value
     VRegSet definiteReload;  // reload dests united with a definite reaching value
     // Per block: slot -> reaching vreg. SHARED and immutable: a block that touches no
     // slot passes its in-map through, so the maps are copied only where they change
     // (see buildValueClasses). Null means "no slot reaches".
-    using SlotMap = std::unordered_map<int32_t, VReg>;
+    using SlotMap = FlatMap<int32_t, VReg>;
     using SlotMapRef = std::shared_ptr<const SlotMap>;
     std::vector<SlotMapRef> slotReachOut;
     std::vector<SlotMapRef> slotReachIn;
@@ -5453,7 +5454,7 @@ struct RegisterValueFlow {
         classes = copyClassesOf(cfg);
         // 2. Slot-reaching dataflow (slot -> reaching vreg, SLOT_TOP on conflict).
         //    Seed deferred-spill param slots at entry (cc_lowering homes them).
-        std::unordered_map<int32_t, VReg> entrySeed;
+        FlatMap<int32_t, VReg> entrySeed;
         if (fn) {
             for (const auto& kv : fn->spilledParamSlots)
                 if (frameSlotKind(kv.second) == FrameSlotKind::Spill)
@@ -5926,8 +5927,8 @@ void IntegratedSpillColor::debugValueSim(CFG& cfg) const {
     };
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
-        std::unordered_map<int, VReg> phys;        // colourKey -> occupying vreg
-        std::unordered_map<int32_t, VReg> slotVal; // slot id  -> spilled vreg
+        FlatMap<int, VReg> phys;        // colourKey -> occupying vreg
+        FlatMap<int32_t, VReg> slotVal; // slot id  -> spilled vreg
         // Seed: each live-in vreg is assumed resident in its colour register.
         for (VReg v : liveIn[blk->id]) {
             int k = keyOf(v);
@@ -6182,7 +6183,7 @@ int verifyDefsDominateUses(CFG& cfg, const Function& fn, const std::string& fnam
 // later.
 int verifyNoOrphanReloads(CFG& cfg, const Function* fn, const std::string& fname) {
     int violations = 0;
-    std::unordered_set<int32_t> storedSlots;
+    FlatSet<int32_t> storedSlots;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -6193,7 +6194,7 @@ int verifyNoOrphanReloads(CFG& cfg, const Function* fn, const std::string& fname
             if (InstrAccess::slotStored(in, s, v)) storedSlots.insert(s);
         }
     }
-    std::unordered_set<int32_t> paramSlots;
+    FlatSet<int32_t> paramSlots;
     if (fn) {
         // A deferred spilled-param store is emitted by cc_lowering, which
         // homes params by `paramVirtRegs` (and `hiddenRetPtrVReg`). So a
@@ -6389,7 +6390,7 @@ int IntegratedSpillColor::checkPhiInputMaterialization(CFG& cfg, AnalysisManager
     flow.reloadNameMode_ = false;
 
     // slot-homed vreg -> its slot (SPILL/RELOAD-named + deferred params).
-    std::unordered_map<VReg, int32_t> slotMap;
+    VRegMap<int32_t> slotMap;
     VRegSet deferredParam;
     for (const auto& kv : fn->spilledParamSlots)
         if (frameSlotKind(kv.second) == FrameSlotKind::Spill) {
@@ -6531,7 +6532,7 @@ using PhiRepairMap = std::map<std::pair<size_t, size_t>, std::vector<PhiRepair>>
 // hold its value on the edge, recorded into `fixes`. Returns how many were recorded.
 int collectPhiRepairs(
     CFG& cfg, Function* fn, RegisterValueFlow& flow, size_t nb,
-    const std::unordered_map<VReg, int32_t>& slotOf,
+    const VRegMap<int32_t>& slotOf,
     const std::map<std::pair<int, int>, VReg>& repOfColourClass,
     PhiRepairMap& fixes)
 {
@@ -6762,7 +6763,7 @@ bool IntegratedSpillColor::fixPhiReloadSlots(CFG& cfg, AnalysisManager& am) {
     // operand's ACTUAL final location, computed
     // soundly by the shared RegisterValueFlow (which slot/register holds the
     // operand's value-class at the pred's exit).
-    std::unordered_map<VReg, int32_t> slotOf;
+    VRegMap<int32_t> slotOf;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         for (auto& in : blk->irBlock->instructions) {

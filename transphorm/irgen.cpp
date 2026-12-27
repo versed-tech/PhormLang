@@ -3,12 +3,12 @@
 // ============================================================================
 
 #include <transphorm/irgen.h>
-#include <transphorm/field_tag.h>
-#include <transphorm/line_align.h>
-#include <transphorm/cfg/transforms/align_locals.h>   // kLineSlack
+
+#include <inphorm/vreg_map.h>
 
 #include <platphorm/comptime_debug.h>  // COMPTIME_LOG (freeze/thaw tracing)
 #include <platphorm/flag_registry.h>   // Flag: inline-growth-suspendable
+#include <platphorm/flat_map.h>
 #include <platphorm/phorm_trace.h>          // getCurrentThreadId (per-thread trace line prefix)
 #include <platphorm/profile_scope.h>
 #include <platphorm/runtime_helpers.h>   // phorm_freeze_begin/end (comptime materialization)
@@ -23,10 +23,12 @@
 #include <transphorm/const_row_builder.h>    // ConstRowBuilder: a constructor that throws destroys IRGen's members
 #include <transphorm/environment_builder.h>
 #include <transphorm/execution_context.h>
+#include <transphorm/field_tag.h>
 #include <transphorm/inline_debug.h>         // INLINE_DEBUG_PRINT: drop-template decisions
 #include <transphorm/interpreter.h>
 #include <transphorm/ir_access.h>        // MemOperand -- a cloned body's segment offsets
 #include <transphorm/ir_core.h>   // actorChargeTrace: where a charging version's body came from; actorChargingOn
+#include <transphorm/line_align.h>
 #include <transphorm/macro_debug.h>
 #include <transphorm/mem_operand.h>      // memOperand / RegAddr: markInBuffer reads an access's address
 #include <transphorm/memory_layout.h>
@@ -45,6 +47,7 @@
 
 #include <transphorm/cfg/drop_callees.h>   // dropImpliedCallees
 #include <transphorm/cfg/pipeline.h>
+#include <transphorm/cfg/transforms/align_locals.h>   // kLineSlack
 //#include "cfg/transforms/reg_alloc.h"
 #include <stdexcept>
 #include <string>
@@ -55,7 +58,6 @@
 #include <algorithm>
 #include <bit>
 #include <functional>
-#include <unordered_map>
 #include <variant>
 #include <unordered_set>
 #include <mutex>
@@ -1029,7 +1031,7 @@ bool IRGen::buildSpecLocally(ISymbol mangledName, ISymbol templateModule) {
     auto savedCtx = saveContext();
     if (kLazyIrDebug) fprintf(stderr, "[buildspec] >>> genFunction '%s' BEGIN\n", mangledName.c_str());
     struct Building {
-        std::unordered_set<const CallableInfo*>& set;
+        FlatSet<const CallableInfo*>& set;
         const CallableInfo* ci;
         ~Building() { set.erase(ci); }
     } building{specsBuilding_, specCi};
@@ -1126,8 +1128,8 @@ thread_local std::vector<const Function*> t_genInProgress;
 void IRGen::traceFrontEndBuild(const char* site, const IR& ir, const std::vector<Function*>& set) const {
     static const bool on = kFrontendBuildDebug.asBool();
     if (!on) return;
-    std::unordered_set<const Function*> inSet(set.begin(), set.end());
-    std::unordered_set<const Function*> inIr;
+    FlatSet<const Function*> inSet(set.begin(), set.end());
+    FlatSet<const Function*> inIr;
     for (const auto& f : ir.functions) inIr.insert(f.get());
     // The callee edges the backend orders by (assignCallSccIds).
     auto callees = [&](const Function& f) {
@@ -1140,7 +1142,7 @@ void IRGen::traceFrontEndBuild(const char* site, const IR& ir, const std::vector
     // backend would not pipeline it first either.
     auto reachesSet = [&](const Function* c) {
         std::vector<const Function*> work{c};
-        std::unordered_set<const Function*> seen{c};
+        FlatSet<const Function*> seen{c};
         while (!work.empty()) {
             const Function* f = work.back();
             work.pop_back();
@@ -1201,7 +1203,7 @@ void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
     std::vector<Function*> built;
     for (bool more = true; more;) {
         std::vector<Function*> batch;
-        std::unordered_set<const Function*> pending;
+        FlatSet<const Function*> pending;
         // The specializations the batch calls, given bodies first -- served, or built here -- so
         // that a body's facts are decided from its callees' rather than from their absence. Each
         // one built is generated after `first` and so joins this range; repeated until the range
@@ -1235,7 +1237,7 @@ void IRGen::pipelineAndPublishFrom(size_t first, SpecSite site) {
         }
         more = !batch.empty();
         std::vector<Function*> order;
-        std::unordered_set<const Function*> seen;
+        FlatSet<const Function*> seen;
         std::function<void(Function*)> visit = [&](Function* fn) {
             if (!seen.insert(fn).second) return;
             for (const auto& blk : fn->blocks) {
@@ -1835,7 +1837,7 @@ void IRGen::materializeReachableImports() {
     // string-field-bearing generic struct would hit "DROP: destructor function
     // not linked". Walk the TYPE's managed sub-structure instead: for GBox<string>
     // we reach the `string` field and materialize destructor@string* directly.
-    std::unordered_set<const TypeInfo*> dtorVisited;
+    FlatSet<const TypeInfo*> dtorVisited;
     std::function<void(TypeInfo::ConstPointer)> matTypeDtors =
         [&](TypeInfo::ConstPointer type) {
             if (!type) return;
@@ -2297,7 +2299,7 @@ void IRGen::serveDepInitFunctions() {
     // escapes evaluateSyntaxOperand -> silent compile abort). The original
     // importedGlobals set is unaffected and still served for comptime globals.
     if (!comptimeEval_) {
-        std::unordered_set<ISymbol> inOrder(order.begin(), order.end());
+        FlatSet<ISymbol> inOrder(order.begin(), order.end());
         for (const auto& [mod, iface] : ctx_.importedInterfaces) {
             (void)iface;
             if (mod == moduleName_ || inOrder.count(mod)) continue;
@@ -2407,7 +2409,7 @@ void IRGen::serveDepInitFunctions() {
 // or an inline body, which an importer builds and in which it may still be a call.
 void IRGen::dropCalledOnceBodies(const Program& program) {
     if (calledOnceExpanded_.empty()) return;
-    std::unordered_set<const CallableInfo*> named;
+    FlatSet<const CallableInfo*> named;
     for (const auto& fn : ir_->functions) {
         if (!fn) continue;
         auto scan = [&](const std::vector<std::unique_ptr<BasicBlock>>& blocks) {
@@ -2432,7 +2434,7 @@ void IRGen::dropCalledOnceBodies(const Program& program) {
     for (const CallableInfo* ci : ir_->onExitHooks) named.insert(ci);
 
     // A body compiled elsewhere has no IR here to scan, so its names are read from the AST.
-    std::unordered_set<ISymbol> namedElsewhere;
+    FlatSet<ISymbol> namedElsewhere;
     std::function<void(const Node&)> collect = [&](const Node& n) {
         if (n.kind == NodeKind::IDENTIFIER) namedElsewhere.insert(n.identifier.name);
         n.forEachStoredCallable([&](CallableInfo* c) { named.insert(c); });
@@ -2449,7 +2451,7 @@ void IRGen::dropCalledOnceBodies(const Program& program) {
         if (!builtHere || travels) collect(*target->functionDecl.body);
     }
 
-    std::unordered_set<const CallableInfo*> done;
+    FlatSet<const CallableInfo*> done;
     for (const CallableInfo* ci : calledOnceExpanded_) {
         if (!done.insert(ci).second) continue;
         Function* body = linkedFunction(ci);
@@ -7509,7 +7511,7 @@ void IRGen::genDropTemplates() {
         // there -- and a STACK_ALLOC would be a local nothing drops. Every register the body
         // reads must be its own or the receiver, since the splice renames all of them.
         const char* decline = nullptr;
-        std::unordered_set<VReg> defined{thisReg};
+        VRegSet defined{thisReg};
         for (auto& b : tpl.blocks) {
             b->predecessors.clear();
             b->successors.clear();
@@ -7524,7 +7526,7 @@ void IRGen::genDropTemplates() {
                 if (x64::isVirtualReg(d)) defined.insert(d);
             }
         }
-        std::unordered_set<const BasicBlock*> own;
+        FlatSet<const BasicBlock*> own;
         for (auto& b : tpl.blocks) own.insert(b.get());
         std::string escape;
         for (auto& b : tpl.blocks) {

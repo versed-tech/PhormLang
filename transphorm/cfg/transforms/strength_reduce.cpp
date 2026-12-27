@@ -1,6 +1,7 @@
 #include <transphorm/cfg/transforms/strength_reduce.h>
 
 #include <inphorm/instr_table.h>   // latencyOf
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <transphorm/ir_access.h>
@@ -20,7 +21,6 @@
 #include <bit>
 #include <stdexcept>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -452,8 +452,8 @@ static bool onlyTestedForZero(const CFG& cfg, VReg v) {
 
 bool StrengthReduction::reduceSignedPow2Modulos(CFG& cfg) const {
     static const bool zeroTest = kModPow2ZeroTest.asBool();
-    const std::unordered_map<VReg, int> defCount =
-        zeroTest && cfg.function ? vregDefCounts(cfg) : std::unordered_map<VReg, int>{};
+    const VRegMap<int> defCount =
+        zeroTest && cfg.function ? vregDefCounts(cfg) : VRegMap<int>{};
     return sweepConstDivisors(cfg, Op::IMOD_RR, constRes_, [&](Instruction& I, int64_t val, VRegMinter& minter,
                                                     std::vector<Instruction>& seq) {
             if (!(val > 0 && isPowerOf2(val))) return false;
@@ -529,7 +529,7 @@ bool StrengthReduction::decomposePairedRemainders(CFG& cfg) const {
     // How many definitions each name has, a parameter's arrival being one. Before SSA a name
     // with one is one value wherever it is read, exactly as in SSA, which is what lets a division
     // in a dominating block pair there too.
-    const std::unordered_map<VReg, int> defCount = vregDefCounts(cfg);
+    const VRegMap<int> defCount = vregDefCounts(cfg);
     for (auto& block : cfg.blocks) {
         if (!block->reachable || !block->irBlock) continue;
         const auto& ins = block->irBlock->instructions;

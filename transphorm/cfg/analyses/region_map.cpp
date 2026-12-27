@@ -2,6 +2,8 @@
 
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -12,7 +14,6 @@
 #include <transphorm/cfg/bitvector.h>
 
 #include <cassert>
-#include <unordered_set>
 
 
 namespace {
@@ -126,7 +127,7 @@ void RegionMap::findRegionRoots(RegionMap& m, CFG& cfg, AnalysisManager& am) {
     //       usually the loop exit. The body != IPD so body is a region
     //       root. The exit IS IPD so it's filtered. Correct.
     auto ipdom = computeIPDoms(cfg, am);
-    std::unordered_set<CFGBlock*> seen;
+    FlatSet<CFGBlock*> seen;
     if (cfg.entry) {
         m.regionRoots_.push_back(cfg.entry);
         seen.insert(cfg.entry);

@@ -2,7 +2,10 @@
 
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>       // widerThanXmm
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::NUM_GPRS
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>     // CFG_PASS_TIME
 #include <transphorm/ir_access.h>          // InstrAccess::getDef
@@ -28,8 +31,8 @@ Flag kColdCallsUnbound{"cold-calls-unbound", FlagTier::Internal, CacheImpact::Mo
     "a call run on fewer than cold-freq-pct of its loop's iterations does not hold the values crossing it to callee-saved registers over their whole range. Default ON"};
 
 void collectRegionDefsUses(const std::vector<CFGBlock*>& region,
-                           std::unordered_set<VReg>& defs,
-                           std::unordered_set<VReg>& uses) {
+                           VRegSet& defs,
+                           VRegSet& uses) {
     for (CFGBlock* B : region) {
         if (!B->reachable || !B->irBlock) continue;
         for (const Instruction& in : B->irBlock->instructions) {
@@ -306,7 +309,7 @@ PressureResult loopPeakPressure(CFG& cfg, const std::vector<CFGBlock*>& region,
     pol.region = &region;
     pol.addDefAtPoint = false;
     pol.countPhysical = countPhysical;
-    std::unordered_set<VReg> defs, uses;
+    VRegSet defs, uses;
     const Function* fn = cfg.function;
     if (discountTransit) pol.include = transitDiscountInclude(region, fn, defs, uses);
     return computePressure(cfg, fn, live, regional, PressureBudget{}, pol);
@@ -314,8 +317,8 @@ PressureResult loopPeakPressure(CFG& cfg, const std::vector<CFGBlock*>& region,
 
 std::function<bool(VReg)> transitDiscountInclude(const std::vector<CFGBlock*>& region,
                                                  const Function* fn,
-                                                 std::unordered_set<VReg>& defs,
-                                                 std::unordered_set<VReg>& uses) {
+                                                 VRegSet& defs,
+                                                 VRegSet& uses) {
     collectRegionDefsUses(region, defs, uses);
     return [&defs, &uses, fn](VReg vr) -> bool {
         // The discount is GPR's.
@@ -470,10 +473,10 @@ LoopHotness::LoopHotness(CFG& c, AnalysisManager& am)
     if (byFreq || trace) am.getResult<BlockFrequencyAnalysis>(cfg);
 }
 
-const std::unordered_set<size_t>& LoopHotness::hotBlocksOf(LoopInfo* L) {
+const FlatSet<size_t>& LoopHotness::hotBlocksOf(LoopInfo* L) {
     auto it = blocksCache.find(L);
     if (it != blocksCache.end()) return it->second;
-    std::unordered_set<size_t> hot;
+    FlatSet<size_t> hot;
     // Diagnostic: score the loop BOTH ways and report where they disagree -- "would the
     // frequency form change any decision here", answerable even when no consumer fires.
     if (trace && L->header) {
@@ -529,7 +532,7 @@ bool LoopHotness::hotInEnclosingLoop(VReg v, LoopInfo* L) {
     VRegList uses;
     for (LoopInfo* P = L->parent; P && !hot; P = P->parent) {
         if (P->backEdgeSources.empty()) continue;
-        const std::unordered_set<size_t>& hotB = hotBlocksOf(P);
+        const FlatSet<size_t>& hotB = hotBlocksOf(P);
         for (CFGBlock* LB : P->blocks) {
             if (!hotB.count(LB->id)) continue;
             for (const Instruction& ins : LB->irBlock->instructions) {

@@ -13,6 +13,9 @@
 
 #include <inphorm/abi_arg.h>    // x64::AbiArgPlacement (Function::paramArrivals, by value)
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/basic_block.h>
 #include <transphorm/frame_slot.h>
@@ -24,7 +27,6 @@
 #include <memory>
 #include <vector>
 #include <deque>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -285,12 +287,12 @@ struct Function {
         VReg thisReg = NO_REG;
         bool loopOnly = false;
     };
-    std::unordered_map<const CallableInfo*, DropTemplate> dropTemplates;
+    FlatMap<const CallableInfo*, DropTemplate> dropTemplates;
     // The callable a DROP in this body calls, keyed by the destructor it would otherwise call
     // (TypeInfo::destructor_). The actor split records it for actor code, whose drops call a
     // destructor's charging version as its calls do; expandDropsToCalls reads it. A destructor
     // with no entry is called as itself.
-    std::unordered_map<const CallableInfo*, CallableInfo*> dropCallees;
+    FlatMap<const CallableInfo*, CallableInfo*> dropCallees;
 
     // Link to unified callable metadata (operators + functions)
     CallableInfo* callable = nullptr;
@@ -613,7 +615,7 @@ public:
     // extra instructions to every later cost model that counts them (the inline and
     // unroll budgets both do), so the layout is copied out and the IR is left exactly
     // as it was.
-    std::unordered_map<int32_t, const TypeInfo*> slotLayout;
+    FlatMap<int32_t, const TypeInfo*> slotLayout;
 
     // How far below the frame's top alignLocals may move a local, or 0: bytes no slot address
     // names, which the trim of an unused locals area must keep.
@@ -690,7 +692,7 @@ public:
     // resolved to a byte offset by FrameFinalize like any other spill slot.
     // cc-lowering emits slot-form mov_mr_slot / load_rm_slot via the FrameSlotId
     // rather than baking a byte offset directly.
-    std::unordered_map<VReg, FrameSlotId> spilledParamSlots;
+    VRegMap<FrameSlotId> spilledParamSlots;
 
     // A virtual register's TYPE (the private table vregTypes_, written by the mint): its
     // register file, and its NATURAL WIDTH in bytes, recorded when the vreg
@@ -1007,7 +1009,7 @@ public:
     //
     // This is llvm.localescape: escaping a slot to another function is what
     // pins it in memory.
-    std::unordered_set<uint32_t> suspendObservedSlots;
+    FlatSet<uint32_t> suspendObservedSlots;
 
     // What the actor analysis knows of this function, one bit each.
     //
@@ -1305,7 +1307,7 @@ struct IR {
     TypeRegistry& types;          // = ctx.types
 
     std::vector<std::unique_ptr<Function>> functions;
-    std::unordered_map<ISymbol, ISymbol> globalStrings;
+    FlatMap<ISymbol, ISymbol> globalStrings;
 
     // Which build this IR is, for traces: "program", "module:<m>", or "charging:<m>" (a module's
     // charging build). Several builds name the same compiling module, so the module does not say.
@@ -1324,7 +1326,7 @@ struct IR {
     // MINIMUM, not last-wins: the spawn site is the binding contract, so if
     // one site says spawn<8> and another spawn<32>, the body still has to fit
     // in 8 KB.
-    std::unordered_map<ISymbol, int> actorSpawnStackKB;
+    FlatMap<ISymbol, int> actorSpawnStackKB;
     // Copies this IR's table onto its own actor bodies (Function::spawnStackKB, the minimum), so
     // the budget travels with a module's actor into the program's IR and through its pmod.
     void stampSpawnStackBudgets();
@@ -1402,16 +1404,16 @@ struct IR {
     // The module each served dep hook above (and the entry/exit ones below) came from. An AOT
     // image runs a static library's hooks from its archive in that module's place,
     // and asks here which module a hook belongs to.
-    std::unordered_map<const Function*, ISymbol> depHookModule;
+    FlatMap<const Function*, ISymbol> depHookModule;
     // Modules whose OWN __phorm_init was captured above. generate{Init,Fini}Function
     // skips any global belonging to one of these (its own module's init handles it),
     // decided by owning module, never by segment offset.
-    std::unordered_set<ISymbol> depInitModules;
+    FlatSet<ISymbol> depInitModules;
 
     // The other modules whose code ran at compile time to build this IR (a #run's callees, a
     // constant table's constructor): what it stored depends on their bodies, not only on their
     // interfaces, so the module's pmod records their source hashes. Not serialized as such.
-    std::unordered_set<ISymbol> comptimeRanModules;
+    FlatSet<ISymbol> comptimeRanModules;
 
     // #on_entry / #on_exit hooks declared by THIS module, in declaration order.
     // Compile-time scratch: a pre-pass (before Pass 2) collects each annotated

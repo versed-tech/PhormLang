@@ -3,7 +3,10 @@
 #include <inphorm/instr_table.h>   // rflag::ALL
 #include <inphorm/mem_access.h>    // isMemLoad / isMemStore / accessesMemory: the local-buffer credit
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::NUM_GPRS for isVirtual
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/frame_slot.h>     // isLocalFrameSlot: the local-buffer credit
@@ -42,8 +45,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -72,13 +73,13 @@ Flag kUnrollRemPreheader{"unroll-rem-preheader", FlagTier::Internal, CacheImpact
 // would-reject path (an exit with phis), so the per-loop function scan to build
 // the use map is paid rarely.
 static bool exitPhisTransitivelyDead(CFG& cfg, CFGBlock* exit, std::vector<VReg>& deadSet,
-                              const std::unordered_set<VReg>& carriedExclude) {
+                              const VRegSet& carriedExclude) {
     // Seed: the phi results defined in the exit block, EXCLUDING those already
     // claimed as carried loop-closed merges (they are live but
     // handled by rewiring, not erased). A dead-candidate that feeds a carried
     // phi is still chased (the carried phi has a non-phi use -> reject), so a
     // genuinely-live value never slips through as "dead".
-    std::unordered_set<VReg> chain;       // candidate-dead phi results
+    VRegSet chain;       // candidate-dead phi results
     std::vector<VReg> work;
     for (auto& in : exit->irBlock->instructions)
         if (in.op == OpRegistry::PHI && x64::isVirtualReg(in.rd) &&
@@ -131,7 +132,7 @@ static bool exitPhisTransitivelyDead(CFG& cfg, CFGBlock* exit, std::vector<VReg>
 // any of them; the only readers are each other (also erased).
 static void eraseDeadPhiSet(CFG& cfg, const std::vector<VReg>& deadSet) {
     if (deadSet.empty()) return;
-    std::unordered_set<VReg> dead(deadSet.begin(), deadSet.end());
+    VRegSet dead(deadSet.begin(), deadSet.end());
     for (auto& blk : cfg.blocks) {
         if (!blk->irBlock) continue;
         auto& ins = blk->irBlock->instructions;
@@ -193,7 +194,7 @@ static bool canonicalizeOffsetLatchCompare(CFG& cfg, LoopInfo* L, VRegMinter& mi
     if (cmp.op != Op::CMP_RR && cmp.op != Op::CMP_RI) return false;
     // The loop's defs, and a value through its register copies (passes leave `mov` chains
     // between the phi, its step and the compare).
-    std::unordered_map<VReg, const Instruction*> defIn;
+    VRegMap<const Instruction*> defIn;
     for (CFGBlock* b : L->blocks)
         for (const Instruction& in : b->irBlock->instructions)
             if (const VReg d = InstrAccess::getDef(in); x64::isVirtualReg(d) && in.op != OpRegistry::PHI) defIn[d] = &in;
@@ -299,13 +300,13 @@ static size_t canonicalizeLiveOutExitPhis(CFG& cfg, LoopInfo* L, VRegMinter& min
     const int exitLatchIdx = cfgPredSlot(exit, latch);
     if (exitLatchIdx < 0) return 0;
 
-    const std::unordered_set<VReg> definedInLoop = loopVRegDefs(L);
+    const VRegSet definedInLoop = loopVRegDefs(L);
 
     // Latch inputs already covered by a header phi need nothing, and the phi run
     // ends where the new phis get spliced in (after the existing ones, so no
     // existing phi index shifts).
     auto& hins = header->irBlock->instructions;
-    std::unordered_set<VReg> headerLatchInputs;
+    VRegSet headerLatchInputs;
     size_t phiEnd = 0;
     for (size_t i = 0; i < hins.size(); ++i) {
         if (hins[i].op != OpRegistry::PHI) break;
@@ -395,7 +396,7 @@ static size_t controlSuffixBegin(const CFG& cfg, const AffineIV& iv, const CFGBl
                                  const MentionIndex& mentions) {
     const auto& ins = blk->irBlock->instructions;
     const size_t phis = cfgAfterPhis(*blk->irBlock);
-    std::unordered_map<VReg, int> tailUses;
+    VRegMap<int> tailUses;
     auto usesIn = [&](VReg d, const CFGBlock* bp) -> int {
         int n = 0;
         if (!bp->irBlock) return n;
@@ -740,7 +741,7 @@ const char* collectUnrollCarriedPhis(const AffineIV& iv, UnrollInfo& out) {
 // Match each live exit phi to a carried value (by shared latch input), filling
 // out.carriedExitPhis and `carriedExitSet`.
 void classifyUnrollExitPhis(LoopInfo* L, const AffineIV& iv, UnrollInfo& out,
-                            std::unordered_set<VReg>& carriedExitSet, const UnrollRecognizeLog& log) {
+                            VRegSet& carriedExitSet, const UnrollRecognizeLog& log) {
     CFGBlock* exit  = iv.exit;
     CFGBlock* latch = iv.latch;
     // --- Exit-phi classification ---
@@ -792,7 +793,7 @@ void classifyUnrollExitPhis(LoopInfo* L, const AffineIV& iv, UnrollInfo& out,
 // The remaining (non-carried) exit phis must be transitively dead. Returns the reject
 // reason, or nullptr.
 const char* unrollExitPhiRejection(CFG& cfg, CFGBlock* exit, UnrollInfo& out,
-                                   const std::unordered_set<VReg>& carriedExitSet) {
+                                   const VRegSet& carriedExitSet) {
     static const bool deadExitTolerance =
         !kUnrollNoDeadexit;
     if (!deadExitTolerance) {
@@ -873,7 +874,7 @@ bool recognizeUnrollableLoop(CFG& cfg, LoopInfo* L, UnrollInfo& out, const Const
     markUnrollMultiBlockBody(cfg, L, iv, out);
     if (const char* why = collectUnrollCarriedPhis(iv, out)) return log.reject(why);
 
-    std::unordered_set<VReg> carriedExitSet;
+    VRegSet carriedExitSet;
     classifyUnrollExitPhis(L, iv, out, carriedExitSet, log);
     if (const char* why = unrollExitPhiRejection(cfg, iv.exit, out, carriedExitSet)) return log.reject(why);
 
@@ -954,7 +955,7 @@ static bool unrollIsMemLoad(Op op) {
 // carried phi (not the IV) and would be misclassified as a shared invariant.
 static std::vector<char> unrollPerCopyWork(const InstrVec& work, const Function* fn,
                                            const UnrollInfo& info) {
-    std::unordered_set<VReg> dep;
+    VRegSet dep;
     dep.insert(info.ivPhiResult);
     for (auto& c : info.carriedPhis) dep.insert(c.phiResult);
     std::vector<char> needClone(work.size(), 0);
@@ -1113,7 +1114,7 @@ static VReg unrollBoundReg(const UnrollInfo& info, VReg like, VRegMinter& minter
     }
     VReg n = info.boundReg;
     if (info.boundRematChain.empty()) return n;
-    std::unordered_map<VReg, VReg> RM;
+    VRegMap<VReg> RM;
     for (const Instruction& src : info.boundRematChain) {
         Instruction c = cfgCloneRemap(src, RM);   // earlier-chain defs remapped, leaves kept
         const VReg oldDef = InstrAccess::getDef(src);
@@ -1238,9 +1239,9 @@ static std::vector<VReg> unrollMintCarried(const UnrollInfo& info, VRegMinter& m
 
 // A copy's clone map before its body is cloned: the IV reads `ivk`, each carried phi
 // `carriedIn[c]` (the previous copy's output, or what enters the loop).
-static std::unordered_map<VReg, VReg> unrollCopySeed(const UnrollInfo& info, VReg ivk,
+static VRegMap<VReg> unrollCopySeed(const UnrollInfo& info, VReg ivk,
                                                      const std::vector<VReg>& carriedIn) {
-    std::unordered_map<VReg, VReg> M;
+    VRegMap<VReg> M;
     M[info.ivPhiResult] = ivk;
     for (size_t c = 0; c < info.carriedPhis.size(); ++c)
         M[info.carriedPhis[c].phiResult] = carriedIn[c];
@@ -1248,7 +1249,7 @@ static std::unordered_map<VReg, VReg> unrollCopySeed(const UnrollInfo& info, VRe
 }
 
 // What each carried value leaves a copy cloned through `M` with: its latch input, renamed.
-static void unrollCarriedOut(const UnrollInfo& info, const std::unordered_map<VReg, VReg>& M,
+static void unrollCarriedOut(const UnrollInfo& info, const VRegMap<VReg>& M,
                              std::vector<VReg>& carriedOut) {
     for (size_t c = 0; c < info.carriedPhis.size(); ++c)
         carriedOut[c] = cfgRemapReg(info.carriedPhis[c].latchInput, M);
@@ -1257,7 +1258,7 @@ static void unrollCarriedOut(const UnrollInfo& info, const std::unordered_map<VR
 // One copy of a flat body onto `out`: the instructions of `work` that `needClone` marks
 // (all of them when it is null), their defs freshly named, cloned through `M`.
 static void unrollCloneFlat(const InstrVec& work, const std::vector<char>* needClone,
-                            std::unordered_map<VReg, VReg>& M, VRegMinter& minter, InstrVec& out) {
+                            VRegMap<VReg>& M, VRegMinter& minter, InstrVec& out) {
     for (size_t i = 0; i < work.size(); ++i)
         if (!needClone || (*needClone)[i]) cfgMintDef(work[i], M, minter);
     for (size_t i = 0; i < work.size(); ++i)
@@ -1267,11 +1268,11 @@ static void unrollCloneFlat(const InstrVec& work, const std::vector<char>* needC
 // One whole copy of a flat body onto `out`: the IV reads `ivk` and each carried phi
 // `carriedIn[c]` (unrollCopySeed), the marked work cloned (unrollCloneFlat), and `carriedOut`
 // set to what the copy leaves -- it may be `carriedIn` itself. Returns the copy's clone map.
-static std::unordered_map<VReg, VReg> unrollCloneCopy(const UnrollInfo& info, const InstrVec& work,
+static VRegMap<VReg> unrollCloneCopy(const UnrollInfo& info, const InstrVec& work,
                                                       const std::vector<char>* needClone, VReg ivk,
                                                       const std::vector<VReg>& carriedIn, VRegMinter& minter,
                                                       InstrVec& out, std::vector<VReg>& carriedOut) {
-    std::unordered_map<VReg, VReg> M = unrollCopySeed(info, ivk, carriedIn);
+    VRegMap<VReg> M = unrollCopySeed(info, ivk, carriedIn);
     unrollCloneFlat(work, needClone, M, minter, out);
     carriedOut.resize(info.carriedPhis.size());
     unrollCarriedOut(info, M, carriedOut);
@@ -1356,7 +1357,7 @@ static void noteUnrollEdit(CFG& cfg, const UnrollEditMark& m, const std::vector<
 // those are read: the walk of every block it was ran per unrolled loop, loops x function
 // (UnrollOne::Preflight, 61 ms and growth exponent 1.90 on a generated program of byte scans).
 static bool readOutsideLoop(const MentionIndex& mentions, const LoopInfo* loop,
-                            const std::unordered_set<VReg>& vals, const BasicBlock* skip, bool phiEdges) {
+                            const VRegSet& vals, const BasicBlock* skip, bool phiEdges) {
     VRegList us;
     for (CFGBlock* b : mentions.blocksNaming(VRegList(vals.begin(), vals.end()))) {
         if (!b->reachable || !b->irBlock || b->irBlock == skip || loop->contains(b)) continue;
@@ -1630,7 +1631,7 @@ static const char* flatUnrollPreflight(CFG& cfg, const UnrollInfo& info, FlatUnr
         if (plan.carriedHdrIdx[c] < 0) return "carried phi result not found in header (shape mismatch)";
     }
     if (!info.carriedPhis.empty()) {
-        std::unordered_set<VReg> carriedVals;      // phiResult + latchInput of each carried
+        VRegSet carriedVals;      // phiResult + latchInput of each carried
         for (auto& c : info.carriedPhis) {
             carriedVals.insert(c.phiResult);
             carriedVals.insert(c.latchInput);
@@ -1996,7 +1997,7 @@ static bool unrollOne(CFG& cfg, const UnrollInfo& info, int requestedU,
     // preserved guard edges the 0-trip path lands on the merge with the reduction
     // accumulator NEVER assigned -> an uninitialised result.
     phase.emplace("UnrollOne::ExitEdges");
-    std::unordered_map<VReg, std::vector<std::pair<BasicBlock*, VReg>>> exitGuardEdges;
+    VRegMap<std::vector<std::pair<BasicBlock*, VReg>>> exitGuardEdges;
     for (const Instruction& in : exit->instructions) {
         if (in.op != OpRegistry::PHI) continue;
         auto edges = exitPhiGuardEdges(in, info.exit, info.latch);
@@ -2194,7 +2195,7 @@ static bool unrollOne(CFG& cfg, const UnrollInfo& info, int requestedU,
 // re-read, and an instruction the remap would still change throws as `who`.
 template <class Outside, class RemapsHere>
 static void remapUsesPastUnrolledLoop(CFG& cfg, MentionIndex& mentions,
-                                      const std::unordered_map<VReg, VReg>& lastM,
+                                      const VRegMap<VReg>& lastM,
                                       Outside outside, RemapsHere remapsHere, const char* who) {
     std::vector<VReg> remapped;
     remapped.reserve(lastM.size());
@@ -2305,11 +2306,11 @@ static bool fullUnrollConstTrip(CFG& cfg, const UnrollInfo& info, int64_t trip,
     std::vector<VReg> carriedCur = unrollCarriedInits(info);   // copy 0 reads init
     // Final copy's (orig in-loop def -> last clone) map, for redirecting DIRECT
     // out-of-loop uses of loop-closed values (the do-while case below).
-    std::unordered_map<VReg, VReg> lastM;
+    VRegMap<VReg> lastM;
     for (int64_t k = 0; k < trip; ++k) {
         VReg ivk = minter.mintLike(iv);   // stands in for iv in this copy
         out.push_back(Instr::mov_ri(ivk, info.initConst + k * info.step));
-        const std::unordered_map<VReg, VReg> M =
+        const VRegMap<VReg> M =
             unrollCloneCopy(info, work, &needClone, ivk, carriedCur, minter, out, carriedCur);
         if (cfgDebugActive())
             for (size_t c = 0; c < info.carriedPhis.size(); ++c) {
@@ -2357,7 +2358,7 @@ static bool fullUnrollConstTrip(CFG& cfg, const UnrollInfo& info, int64_t trip,
         out.insert(out.end() - 1, Instr::mov_ri(ivFinal, info.initConst + trip * info.step));
         lastM[info.ivStepped] = ivFinal;
         CFG_PASS_TIME("Unroll::Full.RemapOutside");
-        std::unordered_set<CFGBlock*> loopSet(info.loop->blocks.begin(),
+        FlatSet<CFGBlock*> loopSet(info.loop->blocks.begin(),
                                               info.loop->blocks.end());
         auto outside = [&](CFGBlock* b) {
             return b->irBlock && b->irBlock != body.ir && !loopSet.count(b);
@@ -2484,13 +2485,13 @@ struct RegionUnroll {
     Op contOp;                      // the latch's continue Jcc
     uint8_t cmpWidth;               // the latch compare's width; 0 when there is none (complete)
     std::vector<CFGBlock*> bodyBlocks;  // every loop block but the latch, which is rebuilt
-    std::unordered_set<VReg> regionDefs;
-    std::unordered_map<VReg, const Instruction*> regionDefInstr;
+    VRegSet regionDefs;
+    VRegMap<const Instruction*> regionDefInstr;
     // The physregs the region WRITES: a remat chain ending in one of those is a capture of a
     // value the region produced (a CALL's result in RAX:RDX, an asm output), not a leaf that
     // can be re-read on an exit edge.
     PhysRegSet regionWritten{};
-    std::unordered_set<CFGBlock*> loopSet;
+    FlatSet<CFGBlock*> loopSet;
 };
 
 // A value defined in the loop but OUTSIDE the cloned region -- i.e. in the latch, which is
@@ -2634,7 +2635,7 @@ static const char* regionUnrollPreflight(CFG& cfg, const UnrollInfo& info, VRegM
         }
     }
 
-    std::unordered_set<CFGBlock*> region(r.bodyBlocks.begin(), r.bodyBlocks.end());
+    FlatSet<CFGBlock*> region(r.bodyBlocks.begin(), r.bodyBlocks.end());
     bool toLatch = false, toEeTarget = false;
     for (CFGBlock* B : r.bodyBlocks)
         for (const Instruction& in : B->irBlock->instructions) {
@@ -2700,8 +2701,8 @@ struct RegionCopies {
     std::vector<VReg> accNew;       // the new loop's carried phis; NO_REG when complete
     std::vector<VReg> carriedCur;   // each carried value leaving copy U-1
     std::vector<BasicBlock*> entry;                                  // copy k's entry
-    std::vector<std::unordered_map<VReg, VReg>> map;                 // copy k's clone map
-    std::vector<std::unordered_map<CFGBlock*, BasicBlock*>> blocks;  // copy k's blocks
+    std::vector<VRegMap<VReg>> map;                 // copy k's clone map
+    std::vector<FlatMap<CFGBlock*, BasicBlock*>> blocks;  // copy k's blocks
 };
 
 // The unrolled loop's blocks, its IV and bound, and U copies of the region chained one into
@@ -2752,7 +2753,7 @@ static RegionCopies buildRegionCopies(CFG& cfg, const RegionUnroll& r, uint8_t i
     c.map.resize(static_cast<size_t>(U));
     c.blocks.resize(static_cast<size_t>(U));
     for (int k = 0; k < U; ++k) {
-        std::unordered_map<VReg, VReg>& M = c.map[static_cast<size_t>(k)];
+        VRegMap<VReg>& M = c.map[static_cast<size_t>(k)];
         InstrVec prologue;
         VReg ivk = c.ivPhiNew;
         if (k > 0) {
@@ -2763,7 +2764,7 @@ static RegionCopies buildRegionCopies(CFG& cfg, const RegionUnroll& r, uint8_t i
 
         char suffix[32];
         std::snprintf(suffix, sizeof(suffix), ".%s%d", tag, k);
-        std::unordered_map<BasicBlock*, BasicBlock*> irClone;
+        FlatMap<BasicBlock*, BasicBlock*> irClone;
         if (!cloneBodyRegionCopy(cfg, r.bodyBlocks, r.headerCfg, prologue, suffix,
                                  M, minter, fixups, c.blocks[static_cast<size_t>(k)], irClone))
             regionUnrollBroken(cfg, "internal phi predecessor outside the body region");
@@ -2971,7 +2972,7 @@ static void regionCountedExitPhis(CFG& cfg, const RegionUnroll& r, RegionCopies&
 // that cannot be recomputed on the edge is simply one that stays where it is. `out` gets
 // the chain, deps first.
 static bool regionRematChain(const RegionUnroll& r, VReg v, std::vector<const Instruction*>& out,
-                             std::unordered_set<VReg>& seen, int depth) {
+                             VRegSet& seen, int depth) {
     if (depth > 6) return false;
     if (v == r.info->ivPhiResult) return true;   // the root
     // A physreg is a re-readable leaf only if nothing in the region writes it.
@@ -3010,10 +3011,10 @@ static VReg regionValueForCopy(const RegionUnroll& r, const RegionCopies& c, Bas
     }
     const VReg iv = r.info->ivPhiResult;
     std::vector<const Instruction*> chain;
-    std::unordered_set<VReg> seen;
+    VRegSet seen;
     if (!regionRematChain(r, orig, chain, seen, 0))
         return cfgRemapReg(orig, c.map[static_cast<size_t>(k)]);
-    std::unordered_map<VReg, VReg> RM;
+    VRegMap<VReg> RM;
     VReg ivx = minter.mintLike(iv);
     land->instructions.push_back(unrollIvOffset(ivx, c.ivPhiNew, k, r.info->step, ivWidth));
     RM[iv] = ivx;
@@ -3088,7 +3089,7 @@ static void mergeRegionEarlyExit(CFG& cfg, const RegionUnroll& r, RegionCopies& 
     }
 
     std::vector<Instruction> newPhis;
-    std::unordered_map<VReg, VReg> useRewrite;
+    VRegMap<VReg> useRewrite;
     // Per copy, the value each merged vreg arrives with. Defaults to the
     // copy's own clone; the IV is recomputed in the landing block instead.
     std::vector<std::vector<VReg>> argOf(needMerge.size(),
@@ -3192,7 +3193,7 @@ static void mergeRegionEarlyExit(CFG& cfg, const RegionUnroll& r, RegionCopies& 
 // would still make it a predecessor of the exit blocks whose phis were just rebuilt without
 // it. Point them back into the loop, as fullUnrollMultiBlock does with its latch.
 static void orphanRegionLoop(const RegionUnroll& r) {
-    std::unordered_set<BasicBlock*> loopIr;
+    FlatSet<BasicBlock*> loopIr;
     for (CFGBlock* B : r.info->loop->blocks) loopIr.insert(B->irBlock);
     for (CFGBlock* B : r.info->loop->blocks)
         for (Instruction& in : B->irBlock->instructions) {
@@ -3293,16 +3294,16 @@ static bool fullUnrollMultiBlock(CFG& cfg, const UnrollInfo& info, int64_t trip,
     std::vector<VReg> carriedCur = unrollCarriedInits(info);
     std::vector<BasicBlock*> entryOf(static_cast<size_t>(trip));
     std::vector<BasicBlock*> exitCloneOf(static_cast<size_t>(trip));
-    std::unordered_map<VReg, VReg> lastM;   // final copy's value map (do-while direct-use)
+    VRegMap<VReg> lastM;   // final copy's value map (do-while direct-use)
     for (int64_t k = 0; k < trip; ++k) {
         VReg ivk = minter.mintLike(iv);   // stands in for iv in this copy
-        std::unordered_map<VReg, VReg> M = unrollCopySeed(info, ivk, carriedCur);
+        VRegMap<VReg> M = unrollCopySeed(info, ivk, carriedCur);
 
         // Clone each body block; map old->clone (by CFGBlock and by BasicBlock).
         // The IV is a known constant in this copy, so it is seeded as the header
         // clone's prologue rather than threaded.
-        std::unordered_map<CFGBlock*, BasicBlock*> blockMap;
-        std::unordered_map<BasicBlock*, BasicBlock*> irClone;
+        FlatMap<CFGBlock*, BasicBlock*> blockMap;
+        FlatMap<BasicBlock*, BasicBlock*> irClone;
         char suffix[32];
         std::snprintf(suffix, sizeof(suffix), ".u%lld", static_cast<long long>(k));
         InstrVec prologue{ Instr::mov_ri(ivk, info.initConst + k * info.step) };
@@ -3349,8 +3350,8 @@ static bool fullUnrollMultiBlock(CFG& cfg, const UnrollInfo& info, int64_t trip,
         size_t pos = lei.empty() ? 0 : lei.size() - 1;   // before the terminator
         lei.insert(lei.begin() + pos, Instr::mov_ri(ivFinal, info.initConst + trip * info.step));
         lastM[info.ivStepped] = ivFinal;
-        std::unordered_set<CFGBlock*> loopSet(L->blocks.begin(), L->blocks.end());
-        std::unordered_set<BasicBlock*> cloneSet;
+        FlatSet<CFGBlock*> loopSet(L->blocks.begin(), L->blocks.end());
+        FlatSet<BasicBlock*> cloneSet;
         for (int64_t k = 0; k < trip; ++k) {
             cloneSet.insert(entryOf[static_cast<size_t>(k)]);
             cloneSet.insert(exitCloneOf[static_cast<size_t>(k)]);
@@ -3417,8 +3418,8 @@ static bool fullUnrollMultiBlock(CFG& cfg, const UnrollInfo& info, int64_t trip,
 enum class UnrolledSum { None, Shortens, Collapses };
 
 // Each value L defines, to its def. A vreg with no entry is invariant in L.
-std::unordered_map<VReg, const Instruction*> loopDefMap(LoopInfo* L) {
-    std::unordered_map<VReg, const Instruction*> defs;
+VRegMap<const Instruction*> loopDefMap(LoopInfo* L) {
+    VRegMap<const Instruction*> defs;
     for (CFGBlock* B : L->blocks) {
         if (!B->reachable || !B->irBlock) continue;
         for (const Instruction& in : B->irBlock->instructions) {
@@ -3434,8 +3435,8 @@ std::unordered_map<VReg, const Instruction*> loopDefMap(LoopInfo* L) {
 // exactly these across its copies (a sum's addends become one tree), so they are the values
 // whose copies are live together; a value outside it -- an address, a store's operand -- dies
 // within its own copy.
-std::unordered_set<VReg> carriedSlice(LoopInfo* L, const std::unordered_map<VReg, const Instruction*>& defs) {
-    std::unordered_set<VReg> headerPhis, slice;
+VRegSet carriedSlice(LoopInfo* L, const VRegMap<const Instruction*>& defs) {
+    VRegSet headerPhis, slice;
     VRegList stack;
     for (const Instruction& in : L->header->irBlock->instructions) {
         if (in.op != OpRegistry::PHI) continue;
@@ -3469,12 +3470,12 @@ UnrolledSum unrolledSumKind(const UnrollInfo& info, LoopInfo* L) {
 
     // Defs INSIDE the loop. A vreg with no def here is loop-invariant, which is
     // an affine leaf (it contributes the same value to every copy).
-    const std::unordered_map<VReg, const Instruction*> defInLoop = loopDefMap(L);
+    const VRegMap<const Instruction*> defInLoop = loopDefMap(L);
 
     // Affine in the IV: the IV itself, anything loop-invariant, or those
     // combined by add/sub/shift/multiply-by-constant. This is the class
     // reassociation can express as `count * r + const`.
-    std::unordered_map<VReg, bool> memo;
+    VRegMap<bool> memo;
     std::function<bool(VReg, int)> affine = [&](VReg v, int depth) -> bool {
         if (v == NO_REG || depth > 16) return false;
         if (v == ivPhi) return true;
@@ -3505,7 +3506,7 @@ UnrolledSum unrolledSumKind(const UnrollInfo& info, LoopInfo* L) {
     // Does `v`, defined in the loop, read `target` within one iteration? Through its operands'
     // in-loop defs, stopping at the header's other phis: what they carry is another value's
     // chain (the IV's, for an address), not this accumulator's.
-    std::unordered_set<VReg> seen;
+    VRegSet seen;
     std::function<bool(VReg, VReg, int)> reads = [&](VReg v, VReg target, int depth) -> bool {
         if (v == target) return true;
         if (depth > 16) return true;                     // too deep to tell: assume it does
@@ -3605,13 +3606,13 @@ bool isGprFoldableDef(Op op) {
 // like `v103=MOVSD_RM; v111=MOVSD_RR v103; v112=ADDSD_RR v111,v110` --
 // v111 is foldable (single-use into ADDSD), which after biased-coalesce
 // makes v103 fold too (its single use v111 collapses onto v103's phys).
-std::unordered_set<VReg> foldablePassThroughs(LoopInfo* L, Function* fn,
-                                              const std::unordered_set<VReg>& defsInLoop, bool xmm,
+VRegSet foldablePassThroughs(LoopInfo* L, Function* fn,
+                                              const VRegSet& defsInLoop, bool xmm,
                                               bool (*isConsumer)(Op), bool (*isFoldableDef)(Op)) {
-    std::unordered_map<VReg, int> useCountInLoop;
-    std::unordered_map<VReg, Op> defOpInLoop;
-    std::unordered_map<VReg, Op> singleUseOpInLoop;
-    std::unordered_map<VReg, VReg> singleUseDstInLoop;
+    VRegMap<int> useCountInLoop;
+    VRegMap<Op> defOpInLoop;
+    VRegMap<Op> singleUseOpInLoop;
+    VRegMap<VReg> singleUseDstInLoop;
     for (CFGBlock* B : L->blocks) {
         if (!B->reachable || !B->irBlock) continue;
         for (auto& in : B->irBlock->instructions) {
@@ -3628,7 +3629,7 @@ std::unordered_set<VReg> foldablePassThroughs(LoopInfo* L, Function* fn,
             }
         }
     }
-    std::unordered_set<VReg> foldable;
+    VRegSet foldable;
     for (const auto& [v, defOp] : defOpInLoop) {
         if (!isFoldableDef(defOp)) continue;
         auto it = useCountInLoop.find(v);
@@ -3731,7 +3732,7 @@ struct UnrollPressure {
 // the rotation shape (see chooseUnrollFactor's SERIAL-CARRY note).
 int carriedRenameEdges(LoopInfo* L) {
     int edges = 0;
-    std::unordered_set<VReg> headerPhiDefs;
+    VRegSet headerPhiDefs;
     for (auto& in : L->header->irBlock->instructions)
         if (in.op == OpRegistry::PHI && in.rd != NO_REG)
             headerPhiDefs.insert(in.rd);
@@ -3777,8 +3778,8 @@ int computeUnrollFactor(CFG& cfg, const UnrollInfo& info, AnalysisManager& am,
     // does not transit-drop them). `PHORM_UNROLL_NO_TRANSIT_DISCOUNT=1` reverts.
     static const bool discountTransit =
         !kUnrollNoTransitDiscount;
-    std::unordered_set<VReg> defsInLoop;
-    std::unordered_set<VReg> usesInLoop;
+    VRegSet defsInLoop;
+    VRegSet usesInLoop;
     // Body size comes from the shared helper so the unroller and the actor
     // reduction charge cannot drift apart on what a loop body costs. The
     // def/use collection below stays here -- it feeds this pass's register
@@ -3810,14 +3811,14 @@ int computeUnrollFactor(CFG& cfg, const UnrollInfo& info, AnalysisManager& am,
     // chain). Excluding foldable pass-throughs lets U=8 fit for FMA-shape
     // bodies while still declining for kernels whose accumulators genuinely
     // interfere (e.g. manually-unrolled ones, which do saturate xmm pressure).
-    const std::unordered_set<VReg> foldableXmm =
+    const VRegSet foldableXmm =
         foldablePassThroughs(L, fn, defsInLoop, true, isSseArithConsumer, isXmmFoldableDef);
 
     // Post-fold-aware GPR pressure -- mirrors the XMM logic above. Consumer
     // set is the r/r integer arith / cmp / test / shift family; foldable def
     // set is MOV_RM (memory load) and MOV_RR (reg copy). Lets integer
     // kernels be evaluated for auto-unroll, not only FP ones.
-    const std::unordered_set<VReg> foldableGpr =
+    const VRegSet foldableGpr =
         foldablePassThroughs(L, fn, defsInLoop, false, isGprArithConsumer, isGprFoldableDef);
 
     // Loop-carried PHI outputs -- only the ones at the loop HEADER are truly
@@ -3873,7 +3874,7 @@ int computeUnrollFactor(CFG& cfg, const UnrollInfo& info, AnalysisManager& am,
     // hold a body of six address values, like `b[i] -= e[i-1] * b[i-1]`, to U=2, measured
     // 14% slower than the U=8 it fits.)
     static const bool skipAffine = kUnrollTempsSkipAffine.asBool();
-    std::unordered_set<VReg> perCopyDefs;
+    VRegSet perCopyDefs;
     int needGpr[4] = {0, 0, 0, 0}, needXmm[4] = {0, 0, 0, 0};   // the worst point at U = 1, 2, 4, 8
     if (skipAffine) {
         ScalarEvolution& se = *am.getResult<ScalarEvolutionAnalysis>(cfg);
@@ -3961,10 +3962,10 @@ int computeUnrollFactor(CFG& cfg, const UnrollInfo& info, AnalysisManager& am,
     // operand absorbs: what a vector body counts that its emitted code does not have.
     static const bool costLines = kUnrollMetrics.asBool();
     if (costLines) {
-        std::unordered_set<VReg> addrFolded;
+        VRegSet addrFolded;
         collectAddressFoldedDefs(L, addrFolded);
         // "dead": a def nothing in the whole function reads (not the loop, not past it).
-        std::unordered_set<VReg> read;
+        VRegSet read;
         for (const auto& blk : cfg.blocks) {
             if (!blk || !blk->reachable || !blk->irBlock) continue;
             for (const Instruction& in : blk->irBlock->instructions) {
@@ -4217,9 +4218,9 @@ int chooseUnrollFactor(const UnrollInfo& info, UnrollPressure& up, const char*& 
 // single back edge is removed, so the memo terminates.
 static int64_t loopLongestSurviving(
         CFGBlock* b, CFGBlock* header,
-        const std::unordered_set<CFGBlock*>& inLoop,
-        const std::unordered_map<CFGBlock*, int64_t>& surv,
-        std::unordered_map<CFGBlock*, int64_t>& memo) {
+        const FlatSet<CFGBlock*>& inLoop,
+        const FlatMap<CFGBlock*, int64_t>& surv,
+        FlatMap<CFGBlock*, int64_t>& memo) {
     auto m = memo.find(b);
     if (m != memo.end()) return m->second;
     auto si = surv.find(b);
@@ -4241,10 +4242,10 @@ static int64_t loopLongestSurviving(
 // 271 ms of a 23k-instruction function on a generated program of container calls (growth
 // exponent 2.10). Every block naming a register is read, reachable or not, as that
 // whole-function scan read them, so the answer is the closure's own.
-static bool holdsLocalSlotAddr(VReg v, const MentionIndex& mentions, std::unordered_map<VReg, bool>& memo) {
+static bool holdsLocalSlotAddr(VReg v, const MentionIndex& mentions, VRegMap<bool>& memo) {
     if (v == NO_REG) return false;
     if (auto m = memo.find(v); m != memo.end()) return m->second;
-    std::unordered_set<VReg> seen{v};
+    VRegSet seen{v};
     std::vector<VReg> work{v};
     bool found = false;
     while (!work.empty() && !found) {
@@ -4271,7 +4272,7 @@ static bool holdsLocalSlotAddr(VReg v, const MentionIndex& mentions, std::unorde
 // refusal that printed only the total named no instruction to discount.
 static int64_t estimateFoldedCopySize(const UnrollInfo& info, int64_t trip, const MentionIndex& mentions,
                                       int64_t* outSurvBranches, std::vector<const Instruction*>* outSurvivors) {
-    std::unordered_set<CFGBlock*> inLoop(info.loop->blocks.begin(),
+    FlatSet<CFGBlock*> inLoop(info.loop->blocks.begin(),
                                          info.loop->blocks.end());
 
     // foldable-const closure: vregs that become a compile-time constant per copy.
@@ -4279,7 +4280,7 @@ static int64_t estimateFoldedCopySize(const UnrollInfo& info, int64_t trip, cons
     // any PURE op whose every use is already foldable. isPure() excludes loads /
     // stores / calls -- a load from a constant address still executes, so its
     // result must NOT be treated as foldable (it survives).
-    std::unordered_set<VReg> foldable;
+    VRegSet foldable;
     if (info.ivPhiResult != NO_REG) foldable.insert(info.ivPhiResult);
     if (info.ivStepped   != NO_REG) foldable.insert(info.ivStepped);
     for (CFGBlock* B : info.loop->blocks)
@@ -4318,8 +4319,8 @@ static int64_t estimateFoldedCopySize(const UnrollInfo& info, int64_t trip, cons
     // `localAddr`: a pure function of ONE Local slot's lea and per-copy constants. The lea or
     // a copy of it is asked of the register's chain (holdsLocalSlotAddr); the pure functions
     // of one such address are grown here, over the loop alone.
-    std::unordered_map<VReg, bool> slotAddrMemo;
-    std::unordered_set<VReg> localAddr;
+    VRegMap<bool> slotAddrMemo;
+    VRegSet localAddr;
     auto isLocalAddr = [&](VReg r) {
         return localAddr.count(r) != 0 || holdsLocalSlotAddr(r, mentions, slotAddrMemo);
     };
@@ -4366,11 +4367,11 @@ static int64_t estimateFoldedCopySize(const UnrollInfo& info, int64_t trip, cons
     // after address selection and never sees the terms. Shared with the
     // partial-unroll model so the two budgets stay commensurable.
     static const bool foldCost = kUnrollFoldCost.asBool();
-    std::unordered_set<VReg> addrFolded;
+    VRegSet addrFolded;
     if (foldCost) collectAddressFoldedDefs(info.loop, addrFolded);
 
     int64_t branchesTotal = 0;
-    std::unordered_map<CFGBlock*, int64_t> surv;
+    FlatMap<CFGBlock*, int64_t> surv;
     for (CFGBlock* B : info.loop->blocks) {
         int64_t n = 0;
         if (B->irBlock)
@@ -4407,7 +4408,7 @@ static int64_t estimateFoldedCopySize(const UnrollInfo& info, int64_t trip, cons
     }
     if (outSurvBranches) *outSurvBranches = branchesTotal;
 
-    std::unordered_map<CFGBlock*, int64_t> memo;
+    FlatMap<CFGBlock*, int64_t> memo;
     return loopLongestSurviving(info.header, info.header, inLoop, surv, memo);
 }
 
@@ -4505,7 +4506,7 @@ static bool fullUnrollGateAccepts(CFG& cfg, const UnrollInfo& info, const Mentio
         if (cfgDebugActive()) {
             // A charged access names its address base's def: a local buffer the credit missed
             // says why (a base this walk does not reach) without a dump of the function.
-            std::unordered_map<VReg, const Instruction*> defOf;
+            VRegMap<const Instruction*> defOf;
             for (const auto& b : cfg.blocks)
                 if (b->irBlock)
                     for (const Instruction& in : b->irBlock->instructions)
@@ -4865,7 +4866,7 @@ static bool sinkHeaderIvStep(CFG& cfg, VRegMinter& minter) {
         // moves with the step. Only a real reader takes the early copy, and with none the
         // loop is left as it is.
         const Instruction S = ins[step];
-        std::unordered_set<VReg> stepped{ S.rd };
+        VRegSet stepped{ S.rd };
         std::vector<size_t> copies;
         bool realReader = false;
         for (size_t w = step + 1; w < ctl; ++w) {
@@ -4963,7 +4964,7 @@ static bool dedicateLatchExitEdges(CFG& cfg) {
     });
     if (latches.empty()) return false;
     std::vector<PhiFixup> fixups;
-    std::unordered_map<const BasicBlock*, std::pair<size_t, size_t>> fixupsOf;   // target -> range
+    FlatMap<const BasicBlock*, std::pair<size_t, size_t>> fixupsOf;   // target -> range
     bool any = false;
     for (CFGBlock* latch : latches) {
         InstrVec& ins = latch->irBlock->instructions;
@@ -5025,10 +5026,10 @@ static bool dedicateLatchExitEdges(CFG& cfg) {
 // The values L defines that an instruction past L reads, each once, in the order found.
 // `exempt`'s phis (an exit's, reading along the latch edge) are not reads past it.
 static std::vector<VReg> loopValuesReadPast(const MentionIndex& mentions, const LoopInfo* L,
-                                            const std::unordered_set<VReg>& loopDefs,
+                                            const VRegSet& loopDefs,
                                             const CFGBlock* exempt) {
     std::vector<VReg> live;
-    std::unordered_set<VReg> seen;
+    VRegSet seen;
     for (CFGBlock* b : mentions.blocksNaming(VRegList(loopDefs.begin(), loopDefs.end()))) {
         // A block nothing reaches reads nothing: counted, a value defined on one path of the
         // body got an exit phi its definition does not dominate, for a reader that never runs.
@@ -5048,9 +5049,9 @@ static bool hoistInvariantLiveOuts(CFG& cfg) {
     return forEachInnermostAffineLoop(cfg, [&](LoopInfo* L, const AffineIV& iv, MentionIndex& mentions) {
         if (!iv.preheader || !iv.preheader->irBlock) return false;
         bool any = false;
-        std::unordered_set<VReg> loopDefs = loopVRegDefs(L);
+        VRegSet loopDefs = loopVRegDefs(L);
         const std::vector<VReg> past = loopValuesReadPast(mentions, L, loopDefs, nullptr);
-        const std::unordered_set<VReg> readOutside(past.begin(), past.end());
+        const VRegSet readOutside(past.begin(), past.end());
         if (readOutside.empty()) return false;
         auto& pins = iv.preheader->irBlock->instructions;
         for (CFGBlock* B : L->blocks) {
@@ -5096,7 +5097,7 @@ static bool closeLoopLiveOuts(CFG& cfg, VRegMinter& minter) {
         for (CFGBlock* b : L->blocks)
             for (CFGBlock* s : b->successors)
                 if (!L->contains(s) && s != exit) return false;
-        const std::unordered_set<VReg> loopDefs = loopVRegDefs(L);
+        const VRegSet loopDefs = loopVRegDefs(L);
         const std::vector<VReg> live = loopValuesReadPast(mentions, L, loopDefs, exit);
         if (live.empty()) return false;
         // The reads past the loop: every use outside it but the exit's own phis, which
@@ -5104,7 +5105,7 @@ static bool closeLoopLiveOuts(CFG& cfg, VRegMinter& minter) {
         auto readsPast = [&](const CFGBlock* b, const Instruction& in) {
             return b->reachable && !L->contains(b) && !(b == exit && in.op == OpRegistry::PHI);
         };
-        std::unordered_map<VReg, VReg> closed;
+        VRegMap<VReg> closed;
         std::vector<Instruction> phis;
         static const bool trace = kUnrollRecognize.asBool();
         const char* fnName = cfg.function ? cfg.function->name.c_str() : "?";
@@ -5167,7 +5168,7 @@ static bool closeLoopLiveOuts(CFG& cfg, VRegMinter& minter) {
 PerEntryTrip perEntryTrip(LoopInfo* loop, VReg bound, VReg init) {
     LoopInfo* parent = loop ? loop->parent : nullptr;
     if (!parent) return PerEntryTrip::Fixed;
-    std::unordered_map<VReg, const Instruction*> defInParent;
+    VRegMap<const Instruction*> defInParent;
     for (CFGBlock* b : parent->blocks) {
         if (loop->contains(b)) continue;
         for (const Instruction& in : b->irBlock->instructions) {
@@ -5177,7 +5178,7 @@ PerEntryTrip perEntryTrip(LoopInfo* loop, VReg bound, VReg init) {
             if (xd != NO_REG) defInParent[xd] = &in;
         }
     }
-    std::unordered_map<VReg, bool> memo;
+    VRegMap<bool> memo;
     std::function<bool(VReg)> varies = [&](VReg v) -> bool {
         auto it = defInParent.find(v);
         if (it == defInParent.end()) return false;        // defined outside the parent
@@ -5215,8 +5216,8 @@ struct UnrollRun {
     int forcedU;
     int kGpr;
     int kXmm;
-    const std::unordered_set<const BasicBlock*>* onlyHeaders;
-    std::unordered_set<const BasicBlock*>& madeInnermost;
+    const FlatSet<const BasicBlock*>* onlyHeaders;
+    FlatSet<const BasicBlock*>& madeInnermost;
     bool& didFullUnroll;
     bool& didEarlyExit;
     bool dump;
@@ -5243,11 +5244,11 @@ struct UnrollRun {
     // constant bound, and the full unroll does not take a loop entered through the partial
     // unroll's guard and left through its latch into the remainder (json_derive_selftest -O2:
     // the latch kept no exit, an invalid free in __phorm_init).
-    std::unordered_set<const BasicBlock*> partialLoops;
+    FlatSet<const BasicBlock*> partialLoops;
 
     UnrollRun(CFG& cfg_, AnalysisManager& am_, int forcedU_, int kGpr_, int kXmm_,
-              const std::unordered_set<const BasicBlock*>* onlyHeaders_,
-              std::unordered_set<const BasicBlock*>& madeInnermost_,
+              const FlatSet<const BasicBlock*>* onlyHeaders_,
+              FlatSet<const BasicBlock*>& madeInnermost_,
               bool& didFullUnroll_, bool& didEarlyExit_, bool dump_, bool fullUnroll_,
               bool eeUnroll_, bool rejoinUnroll_)
         : cfg(cfg_), am(am_), forcedU(forcedU_), kGpr(kGpr_), kXmm(kXmm_),
@@ -5797,8 +5798,8 @@ void UnrollRun::nestedRounds(VRegMinter& minter) {
 }
 
 size_t unrollLoops(CFG& cfg, AnalysisManager& am, int forcedU, int kGpr, int kXmm,
-                   const std::unordered_set<const BasicBlock*>* onlyHeaders,
-                   std::unordered_set<const BasicBlock*>& madeInnermost,
+                   const FlatSet<const BasicBlock*>* onlyHeaders,
+                   FlatSet<const BasicBlock*>& madeInnermost,
                    bool& didFullUnroll, bool& didEarlyExit, bool& didPrepare) {
     didFullUnroll = false;
     didEarlyExit = false;
@@ -5847,7 +5848,7 @@ size_t foldConstantBranches(CFG& cfg) {
     // vreg -> constant. Strict SSA: a vreg defined by MOV_RI is that constant
     // everywhere (single def). The per-copy unrolled IV is exactly this shape
     // (`MOV_RI ivk, init+k`), so its round-dependent branch becomes foldable.
-    std::unordered_map<VReg, int64_t> constOf;
+    VRegMap<int64_t> constOf;
     for (auto& blk : cfg.blocks) {
         if (!blk->irBlock) continue;
         for (auto& in : blk->irBlock->instructions)
@@ -5935,7 +5936,7 @@ size_t foldConstantBranches(CFG& cfg) {
     if (folded == 0) return 0;
 
     // Remove the now-unreachable arms.
-    const std::unordered_set<CFGBlock*> reach = cfgPruneUnreachable(cfg);
+    const FlatSet<CFGBlock*> reach = cfgPruneUnreachable(cfg);
     if (cfgDebugActive())
         for (auto& blk : cfg.blocks)
             if (blk->irBlock && !reach.count(blk.get()) && blk->irBlock->instructions.empty())
@@ -5957,7 +5958,7 @@ size_t mergeStraightLineBlocks(CFG& cfg) {
     // the block it folded into (mergedInto). Without this the successor phis go
     // stale -> CssaIsolate corruption (the matmul crash).
     std::vector<PhiArgsByPred> caps = cfgSnapshotPhis(cfg);
-    std::unordered_map<CFGBlock*, CFGBlock*> mergedInto;  // B -> A
+    FlatMap<CFGBlock*, CFGBlock*> mergedInto;  // B -> A
 
     size_t merged = 0;
     const CfgOfMap irToCfg = buildCfgOf(cfg);

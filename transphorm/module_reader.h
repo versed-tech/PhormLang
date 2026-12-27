@@ -1,5 +1,7 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/aot_library_manifest.h>
 #include <transphorm/ast.h>
 #include <transphorm/borrow_facts.h>   // BorrowFacts (held by value)
@@ -19,7 +21,6 @@
 #include <vector>
 #include <memory>
 #include <functional>
-#include <unordered_map>
 #include <filesystem>
 
 struct CallableInfo;
@@ -209,7 +210,7 @@ struct FrozenImportContext : AstDeserializeContext {
     std::vector<ISymbol> strings;
     bool symbolStrings = false;   // MODULE_SYMBOL_STRINGS: ids are ISymbol indices, `strings` unused
     std::vector<TypeInfo::ConstPointer> customTypes;
-    std::unordered_map<uint32_t, TypeInfo::ConstPointer> named;
+    FlatMap<uint32_t, TypeInfo::ConstPointer> named;
     explicit FrozenImportContext(TypeRegistry& t) : types(t) {}
     ISymbol getString(uint32_t id) override;
     TypeInfo::ConstPointer resolveTypeId(uint32_t id) override;
@@ -580,7 +581,7 @@ private:
     // populated by ensureIRIndexLoaded from the image's index; used by loadIRFunction to
     // seek+decode a single function without decoding the whole section.
     std::vector<IRFuncIndexEntry> irFuncIndex_;
-    std::unordered_map<ISymbol, size_t> irFuncIndexByName_;
+    FlatMap<ISymbol, size_t> irFuncIndexByName_;
     bool irIndexLoaded_ = false;   // ensureIRIndexLoaded ran (idempotent guard)
     IRHeader irHeaderCache_{};     // IRHeader read by ensureIRIndexLoaded (init/main indices)
 
@@ -645,9 +646,9 @@ private:
         std::vector<TraitAssocEntry>     traitAssocs;
         std::vector<StoredGenericAlias>  genericAliases;
         // SECTION_BORROW_FACTS, by the function's mangled-name string id.
-        std::unordered_map<uint32_t, BorrowFacts> borrowFacts;
+        FlatMap<uint32_t, BorrowFacts> borrowFacts;
         // SECTION_STACK_FACTS, by the function's mangled-name string id.
-        std::unordered_map<uint32_t, StackSummary> stackFacts;
+        FlatMap<uint32_t, StackSummary> stackFacts;
     };
     ModuleShape shape_;
     // One stored signature over type parameters: its bytes, then as this consumer's types.
@@ -662,7 +663,7 @@ private:
     // MODULE_SHARED_TYPES: the session dictionary the image's custom ids index, and which
     // table entry each dictionary id was copied into.
     PayloadTypeDict* typeDict_ = nullptr;
-    std::unordered_map<uint32_t, uint32_t> dictToLocal_;
+    FlatMap<uint32_t, uint32_t> dictToLocal_;
     std::vector<uint32_t> localToDict_;
     bool resolvingShared_ = false;
 
@@ -679,10 +680,10 @@ private:
     // functionFlagsOf's index: every function entry's flags by mangled name,
     // functionNameOf's, its recorded name, functionBorrowFactsOf's, its borrow facts, and
     // functionStackSummaryOf's, its stack summary.
-    std::unordered_map<ISymbol, uint16_t> flagsByMangled_;
-    std::unordered_map<ISymbol, ISymbol> nameByMangled_;
-    std::unordered_map<ISymbol, BorrowFacts> borrowByMangled_;
-    std::unordered_map<ISymbol, StackSummary> stackByMangled_;
+    FlatMap<ISymbol, uint16_t> flagsByMangled_;
+    FlatMap<ISymbol, ISymbol> nameByMangled_;
+    FlatMap<ISymbol, BorrowFacts> borrowByMangled_;
+    FlatMap<ISymbol, StackSummary> stackByMangled_;
     bool flagsIndexed_ = false;
     void indexFunctionFacts();
 

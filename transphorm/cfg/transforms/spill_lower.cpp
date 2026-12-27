@@ -2,6 +2,8 @@
 
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>
@@ -12,13 +14,12 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 
 constexpr int32_t kSlotBytes = 8;      // a scalar slot: any GPR, a scalar XMM
 
-std::unordered_map<int32_t, SpillSlotClass> spillSlotClasses(const CFG& cfg) {
+FlatMap<int32_t, SpillSlotClass> spillSlotClasses(const CFG& cfg) {
     // UNIFY THE ACCESS CLASS PER SLOT. The stamp records a class per VALUE,
     // but a slot's store and its load are two different instructions stamped
     // from two different vregs (a SPILL's rs1, a RELOAD's rd -- reconstruction
@@ -45,7 +46,7 @@ std::unordered_map<int32_t, SpillSlotClass> spillSlotClasses(const CFG& cfg) {
     // vecSpillSlotBytes a slot), every XMM access to it at the slot's width. A function with no
     // vector value has vectorBytes 0 and no vector slot.
     const uint8_t vecBytes = cfg.function ? cfg.function->vectorBytes : uint8_t(0);
-    std::unordered_map<int32_t, SpillSlotClass> slotClass;
+    FlatMap<int32_t, SpillSlotClass> slotClass;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -100,13 +101,13 @@ bool SpillLower::run(CFG& cfg, AnalysisManager& am) {
     }
 
     // The access class per slot (spillSlotClasses, above).
-    std::unordered_map<int32_t, SpillSlotClass> slotClass = spillSlotClasses(cfg);
+    FlatMap<int32_t, SpillSlotClass> slotClass = spillSlotClasses(cfg);
     // Vector slots are numbered compactly in their own area.
     std::vector<int32_t> vecSlots;
     for (const auto& [slot, sc] : slotClass)
         if (sc.vec) vecSlots.push_back(slot);
     std::sort(vecSlots.begin(), vecSlots.end());
-    std::unordered_map<int32_t, uint32_t> vecSlotIndex;
+    FlatMap<int32_t, uint32_t> vecSlotIndex;
     for (int32_t s : vecSlots)
         vecSlotIndex.emplace(s, static_cast<uint32_t>(vecSlotIndex.size()));
 

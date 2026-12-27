@@ -3,8 +3,10 @@
 #include <inphorm/instr_table.h>
 #include <inphorm/mem_access.h>
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/profile_scope.h>
 
 #include <transphorm/callable_registry.h>
@@ -23,7 +25,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -327,7 +328,7 @@ static bool mayLoop(const Function& fn, std::string& why) {
     }
 
     enum class Colour : uint8_t { White, Grey, Black };
-    std::unordered_map<const BasicBlock*, Colour> colour;
+    FlatMap<const BasicBlock*, Colour> colour;
     colour.reserve(fn.blocks.size());
     for (const auto& bb : fn.blocks) colour[bb.get()] = Colour::White;
 
@@ -420,14 +421,14 @@ static void foldBody(const Function& fn, const BodyCaller& caller, PurityBodySum
         break;
     }
 #endif
-    std::unordered_set<const CallableInfo*> called;
+    FlatSet<const CallableInfo*> called;
     // Each register's ONE definition, for tracing a memory base back to a frame slot's
     // address. A register defined more than once has none, and neither does an `#asm`
     // block's output, which `getDef` does not report -- both the conservative answer (the
     // access stays non-frame). Only the outputs: every other register keeps its definition,
     // or an inlined `#asm` block would make a function's zeroing of its own locals a write a
     // caller sees.
-    std::unordered_map<VReg, const Instruction*> onlyDef;
+    VRegMap<const Instruction*> onlyDef;
     // Register NUMBERS: this also runs over a stored (allocated) body, which keeps no
     // register types, and only identity is asked here.
     std::unordered_set<VRegId> redefined;
@@ -450,11 +451,11 @@ static void foldBody(const Function& fn, const BodyCaller& caller, PurityBodySum
     // defs, a call's clobbers, an `#asm` block's outputs: writtenPhysRegs). The run on
     // allocated code needs it: `lea r9, [rbp - 80] ; mem_zero [r9]` zeroes a local, but r9 is
     // defined many times in the function, so `onlyDef` has nothing for it.
-    std::unordered_map<VReg, const Instruction*> blockDef;
+    VRegMap<const Instruction*> blockDef;
     // Each instruction's GPR writes (writtenPhysRegs) and its explicit def, once: the
     // dataflow below steps every block per iteration, and the final walk once more.
     struct InstrWrites { PhysRegSet gpr; VReg def; };
-    std::unordered_map<const BasicBlock*, size_t> blockIx;
+    FlatMap<const BasicBlock*, size_t> blockIx;
     std::vector<const BasicBlock*> order;
     std::vector<std::vector<InstrWrites>> writes;
     bool anySwitch = false;
@@ -788,7 +789,7 @@ void inferComponentPurity(const std::vector<Function*>& fns) {
 void inferPurityOverFunctions(const std::vector<Function*>& fns, bool replace, const IR* ir) {
     PROFILE("purity::infer");
     std::vector<PurityNode> nodes;
-    std::unordered_map<const CallableInfo*, int> nodeOf;
+    FlatMap<const CallableInfo*, int> nodeOf;
 
     // ---- Pass 1: one node per function with a body ------------------------
     for (Function* fn : fns) {

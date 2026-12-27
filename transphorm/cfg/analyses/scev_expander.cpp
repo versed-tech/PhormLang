@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/scev_expander.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>                 // InstrAccess::getDef
 #include <transphorm/ir_instruction.h>         // Instr::*, FLAG_SIGNED
 #include <transphorm/op_registry.h>            // OpRegistry::PHI
@@ -159,12 +161,12 @@ VReg ScevExpander::reuseIn(const Scev* s, CFGBlock* at, InsertedReuse inserted) 
     return NO_REG;
 }
 
-void ScevExpander::forget(const std::unordered_set<VReg>& dead) {
+void ScevExpander::forget(const VRegSet& dead) {
     if (dead.empty()) return;
     for (auto* defs : { &existing_, &inserted_ })
         for (auto& [s, locs] : *defs)
             std::erase_if(locs, [&](const DefLoc& d) { return dead.count(d.v) != 0; });
-    std::erase_if(madeRec_, [&](const auto& e) { return dead.count(e.second) != 0; });
+    eraseIf(madeRec_, [&](const auto& e) { return dead.count(e.second) != 0; });
     for (VReg v : dead) defBlk_[v] = nullptr;   // defined nowhere now: available nowhere
 }
 

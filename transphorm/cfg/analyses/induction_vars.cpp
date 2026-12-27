@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/induction_vars.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>
@@ -8,7 +10,6 @@
 #include <transphorm/cfg/analyses/reachability.h>
 #include <transphorm/cfg/cfg_debug.h>
 
-#include <unordered_set>
 
 
 std::vector<DependencyRunner> InductionVarAnalysis::dependencies() {
@@ -72,7 +73,7 @@ void InductionVarAnalysis::analyzeLoop(LoopInfo* loop) {
 
 void InductionVarAnalysis::findBasicIVs(LoopInfo* loop, std::vector<InductionVar>& ivs) {
     // Collect all definitions in the loop
-    std::unordered_map<VReg, std::vector<std::pair<CFGBlock*, size_t>>> varDefs;
+    VRegMap<std::vector<std::pair<CFGBlock*, size_t>>> varDefs;
 
     auto collectDefs = [&](CFGBlock* block) {
         size_t instrIdx = 0;

@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/ssa_rename.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_instruction.h>
@@ -14,8 +17,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -331,8 +332,8 @@ struct DomTreeRenamer {
     const std::function<bool(VReg)>& isParticipating;
     const std::function<void(VReg orig, VReg fresh)>& onFreshName;
     RenameResult R{};
-    std::unordered_map<CFGBlock*, std::vector<CFGBlock*>> domChildren{};
-    std::unordered_map<VReg, std::pair<int32_t, bool>> spillSlotOf{};
+    FlatMap<CFGBlock*, std::vector<CFGBlock*>> domChildren{};
+    VRegMap<std::pair<int32_t, bool>> spillSlotOf{};
     VRegToVRegList stacks{};
 
     // Build dominator-tree children map.
@@ -636,7 +637,7 @@ RenameResult renameDominatorTreeSparse(
     // The blocks the DFS would visit: reachable and in the dominator tree, once each.
     std::vector<CFGBlock*> scope;
     {
-        std::unordered_set<CFGBlock*> seen;
+        FlatSet<CFGBlock*> seen;
         for (CFGBlock* b : scopeIn) {
             if (!b || !b->reachable || !b->irBlock) continue;
             if (b != cfg.entry && !b->idom) continue;
@@ -661,7 +662,7 @@ RenameResult renameDominatorTreeSparse(
 
     // Spill slots of participating values, read before any rename, as the DFS reads
     // them: only to recognise the edge-RELOAD case below.
-    std::unordered_set<VReg> hasSpillSlot;
+    VRegSet hasSpillSlot;
     for (CFGBlock* b : scope)
         for (const Instruction& in : b->irBlock->instructions) {
             if (in.op == OpRegistry::SPILL && x64::isVirtualReg(in.rs1)) hasSpillSlot.insert(in.rs1);
@@ -671,7 +672,7 @@ RenameResult renameDominatorTreeSparse(
     // Each participating value's def blocks with the last fresh name each gave it,
     // filled as the walk passes them (a dominator is always passed first).
     struct Site { CFGBlock* block; VReg last; };
-    std::unordered_map<VReg, std::vector<Site>> sitesOf;
+    VRegMap<std::vector<Site>> sitesOf;
     // The name in force at the END of `b` (or entering b, with `strict`): b's own last
     // def, else the last def in the deepest def block strictly dominating b -- the top
     // of the DFS's stack there. NO_REG when there is none.
@@ -691,7 +692,7 @@ RenameResult renameDominatorTreeSparse(
     };
 
     // Uses and defs, block by block in the DFS's order.
-    std::unordered_map<VReg, VReg> local;   // this block's defs so far: orig -> fresh
+    VRegMap<VReg> local;   // this block's defs so far: orig -> fresh
     for (CFGBlock* blk : scope) {
         local.clear();
         auto mint = [&](VReg orig) {
@@ -724,7 +725,7 @@ RenameResult renameDominatorTreeSparse(
     for (CFGBlock* succ : scope) {
         if (succ->irBlock->instructions.empty() ||
             succ->irBlock->instructions.front().op != OpRegistry::PHI) continue;
-        std::unordered_set<CFGBlock*> filled;
+        FlatSet<CFGBlock*> filled;
         for (CFGBlock* pred : succ->predecessors) {
             if (!pred->reachable || (pred != cfg.entry && !pred->idom)) continue;
             if (!filled.insert(pred).second) continue;   // the first slot only, as the DFS

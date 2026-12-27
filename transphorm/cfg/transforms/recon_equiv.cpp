@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/recon_equiv.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -20,7 +23,6 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 
@@ -75,10 +77,10 @@ VReg argFromEdge(const PhiRecord& phi, const CFGBlock* p) {
 }
 
 void verifySpillSlotValues(CFG& cfg, const PhiSnapshot& phis, const VRegToVReg& freshToOrig,
-                           const std::unordered_map<VReg, int32_t>& entrySlots,
+                           const VRegMap<int32_t>& entrySlots,
                            const char* phaseTag) {
     CFG_PASS_TIME("Verify::SpillSlotValues");
-    using SlotValues = std::unordered_map<int32_t, std::set<VReg>>;
+    using SlotValues = FlatMap<int32_t, std::set<VReg>>;
     auto orig = [&](VReg v) { return reconOrigOf(freshToOrig, v); };
     const size_t nb = cfg.numBlocks();
     std::vector<SlotValues> in(nb), out(nb);
@@ -216,14 +218,14 @@ void verifySpillSlotValues(CFG& cfg, const PhiSnapshot& phis, const VRegToVReg& 
 struct ReconLeafExpansion {
     // Appends v's value edges to `succ` and its own leaves to `leaves`.
     std::function<void(VReg, std::vector<VReg>&, std::set<int64_t>&)> edges;
-    std::unordered_map<VReg, size_t> comp;
+    VRegMap<size_t> comp;
     std::deque<std::set<int64_t>> sets;   // a deque: a returned reference survives later calls
 
     const std::set<int64_t>& of(VReg root) {
         auto done = comp.find(root);
         if (done != comp.end()) return sets[done->second];
         struct Node { size_t index = 0, low = 0, next = 0; std::set<int64_t> acc; std::vector<VReg> succ; };
-        std::unordered_map<VReg, Node> nodes;   // element references survive rehashing
+        VRegMap<Node> nodes;   // element references survive rehashing
         std::vector<VReg> stack, path;
         size_t counter = 0;
         auto open = [&](VReg v) {
@@ -294,9 +296,9 @@ struct ReconEquivRun {
     std::string phase{};
     size_t nb{};
     bool TR{};
-    std::unordered_map<VReg, std::pair<size_t, size_t>> preDef{};     // V -> (b, preIdx)
+    VRegMap<std::pair<size_t, size_t>> preDef{};     // V -> (b, preIdx)
     std::vector<std::vector<size_t>> preNoDefGen{};
-    std::unordered_map<VReg, std::pair<size_t, size_t>> defLoc{};     // F -> (b, postIdx)
+    VRegMap<std::pair<size_t, size_t>> defLoc{};     // F -> (b, postIdx)
     std::vector<std::vector<size_t>> postNoDefGen{};
     ReconLeafExpansion preX{};
     ReconLeafExpansion postX{};

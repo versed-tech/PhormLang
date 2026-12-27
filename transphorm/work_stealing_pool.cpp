@@ -1,5 +1,6 @@
 #include <transphorm/work_stealing_pool.h>
 
+#include <platphorm/cpu_topology.h>    // phorm_compute_core_count: the default thread count
 #include <platphorm/phorm_trace.h>     // getCurrentThreadId
 
 #include <transphorm/compile_timing.h>  // idle-spin accounting (helpUntil no-work path)
@@ -201,17 +202,14 @@ WorkStealingPool::WorkStealingPool()
     // never idles -- so we spawn total-1 background workers. Hence total==1 means ZERO
     // worker threads: every pool task runs on the calling thread (true single-threaded
     // / serial execution), which the work-first join makes deadlock-free by
-    // construction. -1 (unset) => HALF the logical cores (see below).
+    // construction. -1 (unset) => the physical cores (see below).
     static const int parallelThreadsFlag = kParallelThreads.asInt();
     int total = parallelThreadsFlag;
     if (total <= 0) {
-        // Default (unset): half the logical cores. Compilation is compute-bound, so the second SMT
-        // thread on each physical core adds contention (shared execution units, L1/L2) more than
-        // throughput -- half-logical tracks physical-core count on 2-way-SMT machines and leaves
-        // headroom for the OS + the actor runtime. Explicit PHORM_PARALLEL_THREADS overrides.
-        unsigned hc = std::thread::hardware_concurrency();
-        total = hc > 0 ? static_cast<int>(hc) / 2 : 2;
-        if (total < 1) total = 1;
+        // Default (unset): one per physical core. Compilation is compute-bound, so the second SMT
+        // thread on each core adds contention (shared execution units, L1/L2) more than
+        // throughput. Explicit PHORM_PARALLEL_THREADS overrides.
+        total = phorm_compute_core_count();
     }
     int workers = total - 1;
     if (workers < 0) workers = 0;

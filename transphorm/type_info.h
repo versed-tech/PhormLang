@@ -1,5 +1,7 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/symbols.h>
 
 #include <string>
@@ -7,7 +9,6 @@
 #include <stdexcept>
 #include <cstring>
 #include <cassert>
-#include <unordered_set>
 
 // Forward declarations
 class TypeRegistry;
@@ -287,18 +288,18 @@ public:
     // type parameters ($0, $1, etc.). Used to prevent serializing pre-specialized
     // generic types during module compilation.
     [[nodiscard]] bool hasUnresolvedTypeParams() const noexcept {
-        std::unordered_set<const TypeInfo*> visited;
+        FlatSet<const TypeInfo*> visited;
         return hasUnresolvedParamsImpl(visited, false);
     }
 
     // The same with value parameters counted too: whether deduction can bind anything
     // through this type.
     [[nodiscard]] bool hasUnresolvedParams() const noexcept {
-        std::unordered_set<const TypeInfo*> visited;
+        FlatSet<const TypeInfo*> visited;
         return hasUnresolvedParamsImpl(visited, true);
     }
 
-    [[nodiscard]] bool hasUnresolvedParamsImpl(std::unordered_set<const TypeInfo*>& visited, bool values) const noexcept {
+    [[nodiscard]] bool hasUnresolvedParamsImpl(FlatSet<const TypeInfo*>& visited, bool values) const noexcept {
         auto* t = unwrap();
         if (t->kind == Kind::TYPE_PARAM) return true;
         // A value parameter: named as a generic argument, or a buffer's length (`T<N>`).
@@ -322,11 +323,11 @@ public:
     // leaves such a type bare, so the name is unique within ONE program only, and anything keyed
     // by it must not outlive that program -- two programs' `struct S` both spell `Array<S>`.
     [[nodiscard]] bool mentionsScriptLocalType() const noexcept {
-        std::unordered_set<const TypeInfo*> visited;
+        FlatSet<const TypeInfo*> visited;
         return mentionsScriptLocalTypeImpl(visited);
     }
 
-    [[nodiscard]] bool mentionsScriptLocalTypeImpl(std::unordered_set<const TypeInfo*>& visited) const noexcept {
+    [[nodiscard]] bool mentionsScriptLocalTypeImpl(FlatSet<const TypeInfo*>& visited) const noexcept {
         auto* t = unwrap();
         if (!visited.insert(t).second) return false;  // cycle
         if ((t->kind == Kind::STRUCT || t->kind == Kind::ENUM) && t->module == sym::NO_MODULE) return true;
@@ -375,11 +376,11 @@ public:
     /// Check if this type contains any type parameter placeholders (directly or nested).
     /// Used to detect generic signatures.
     [[nodiscard]] bool containsTypeParam() const noexcept {
-        std::unordered_set<const TypeInfo*> visited;
+        FlatSet<const TypeInfo*> visited;
         return containsTypeParamImpl(visited);
     }
 
-    [[nodiscard]] bool containsTypeParamImpl(std::unordered_set<const TypeInfo*>& visited) const noexcept {
+    [[nodiscard]] bool containsTypeParamImpl(FlatSet<const TypeInfo*>& visited) const noexcept {
         auto* t = unwrap();
         if (t->kind == Kind::TYPE_PARAM) return true;
         if (!visited.insert(t).second) return false;  // cycle

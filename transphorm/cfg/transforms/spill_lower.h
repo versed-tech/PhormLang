@@ -27,11 +27,12 @@
 // extend the function's frame by that amount. Production wiring
 // splices it into `Function::spillSlotsSize`.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <cstdint>
-#include <unordered_map>
 
 // One abstract spill slot's access class, unified over every SPILL and RELOAD that names it
 // (the slot's width, not an access's -- see the definition): `bytes` and `isSigned` are the
@@ -39,7 +40,7 @@
 // when some access is a vector one (0 for none). SpillLower lowers by it, and the register-names
 // checker (register_names_check.h) models a reload by it.
 struct SpillSlotClass { uint8_t bytes; bool isSigned; bool uniform; uint8_t vec; };
-std::unordered_map<int32_t, SpillSlotClass> spillSlotClasses(const CFG& cfg);
+FlatMap<int32_t, SpillSlotClass> spillSlotClasses(const CFG& cfg);
 
 // SSA-pipeline-internal helper. See BeladySpiller for the rationale.
 class SpillLower {

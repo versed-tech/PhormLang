@@ -3,6 +3,7 @@
 #include <inphorm/phys_reg_set.h>
 
 #include <platphorm/flag_registry.h>       // Flag: module-cache-dir
+#include <platphorm/flat_map.h>
 #include <platphorm/fnv1a.h>               // fnv1a64: a read-only source directory's cache subdirectory
 #include <platphorm/phorm_trace.h>         // getCurrentThreadId (per-thread trace line prefix)
 #include <platphorm/profile_scope.h>
@@ -82,8 +83,8 @@ ModuleLoader::ModuleMap& ModuleLoader::loadedModules() {
     thread_local ModuleMap modules;
     return modules;
 }
-std::unordered_set<ISymbol>& ModuleLoader::loadingModules() {
-    thread_local std::unordered_set<ISymbol> modules;
+FlatSet<ISymbol>& ModuleLoader::loadingModules() {
+    thread_local FlatSet<ISymbol> modules;
     return modules;
 }
 
@@ -146,7 +147,7 @@ struct PerModule {
     // SpecEntry* and polls its `pipelined` atomic lock-free while other keys are inserted
     // concurrently. Written once by the module whose backend built the spec (specPublish); read by
     // any consumer (specClaimOrGet + deserialize).
-    std::unordered_map<ISymbol, std::unique_ptr<SpecEntry>> specBytes;
+    FlatMap<ISymbol, std::unique_ptr<SpecEntry>> specBytes;
 };
 
 // Has this module published its interface? One home for the question the store asks everywhere.
@@ -155,7 +156,7 @@ static bool isPublished(const PerModule& pm) {
 }
 
 compile_timing::TimedMutex ModuleLoader::moduleStoreMutex_;
-std::unordered_map<ISymbol, std::unique_ptr<PerModule>> ModuleLoader::moduleStore_;
+FlatMap<ISymbol, std::unique_ptr<PerModule>> ModuleLoader::moduleStore_;
 std::vector<std::unique_ptr<PerModule>> ModuleLoader::retiredStore_;
 std::vector<std::unique_ptr<SpecEntry>> ModuleLoader::retiredSpecs_;
 
@@ -196,7 +197,7 @@ size_t ModuleLoader::storeRuntimeCount() {
     return n;
 }
 
-void ModuleLoader::storeTypeOwners(std::unordered_map<const TypeInfo*, ISymbol>& out) {
+void ModuleLoader::storeTypeOwners(FlatMap<const TypeInfo*, ISymbol>& out) {
     std::lock_guard<compile_timing::TimedMutex> lk(moduleStoreMutex_);
     for (const auto& kv : moduleStore_) {
         if (!kv.second || !kv.second->runtime) { continue; }
@@ -224,7 +225,7 @@ void ModuleLoader::closeSession() {
     // out under the store lock and destroy them outside it -- a Runtime's teardown is long and must
     // not hold the mutex every store accessor takes. sessionMutex_ stays held throughout, so a
     // session opening meanwhile starts on the empty store only once this one is gone.
-    std::unordered_map<ISymbol, std::unique_ptr<PerModule>> doomed;
+    FlatMap<ISymbol, std::unique_ptr<PerModule>> doomed;
     std::vector<std::unique_ptr<PerModule>> doomedRetired;
     std::vector<std::unique_ptr<SpecEntry>> doomedSpecs;
     {
@@ -512,7 +513,7 @@ static std::string renderPublishedFunction(const Function& f, std::string& typeF
          + " clobber=" + std::to_string(f.clobberMask.fileMask(RegCls::Gpr)) + "/"
          + std::to_string(f.clobberMask.fileMask(RegCls::Vec))
          + (f.clobberMaskComputed ? " computed" : "") + "\n";
-    std::unordered_map<const BasicBlock*, size_t> index;
+    FlatMap<const BasicBlock*, size_t> index;
     for (size_t i = 0; i < f.blocks.size(); ++i) index[f.blocks[i].get()] = i;
     for (size_t i = 0; i < f.blocks.size(); ++i) {
         const BasicBlock& b = *f.blocks[i];
@@ -1516,7 +1517,7 @@ std::shared_ptr<const ModuleFacts> ModuleLoader::storeFacts(ISymbol module) {
 void ModuleLoader::applyImportedFacts(CompileContext& ctx, ISymbol self) {
     // The modules whose facts this compile may read: its callables' homes and its imports. Never
     // every module of the process, whose facts are out or not by timing.
-    std::unordered_set<ISymbol> modules;
+    FlatSet<ISymbol> modules;
     for (const auto& [mod, iface] : ctx.importedInterfaces) modules.insert(mod);
     for (const auto& up : ctx.callables.allCallables())
         if (up && !up->module.empty()) modules.insert(up->module);
@@ -1524,10 +1525,10 @@ void ModuleLoader::applyImportedFacts(CompileContext& ctx, ISymbol self) {
 
     // Their facts, by home and mangled name.
     struct ByName {
-        std::unordered_map<ISymbol, uint16_t> bits;
-        std::unordered_map<ISymbol, StackSummary> stack;
+        FlatMap<ISymbol, uint16_t> bits;
+        FlatMap<ISymbol, StackSummary> stack;
     };
-    std::unordered_map<ISymbol, ByName> byHome;
+    FlatMap<ISymbol, ByName> byHome;
     for (ISymbol mod : sortedByName(modules)) {
         const std::shared_ptr<const ModuleFacts> f = storeFacts(mod);
         if (!f) continue;
@@ -1645,7 +1646,7 @@ bool ModuleLoader::recordedDepsCurrent(const std::vector<ModuleDepHash>& recorde
                                        const std::vector<ISymbol>& deps, std::string* why) {
     // The image's stored per-dep hashes -- recorded IN it at its build: each dep's interfaceHash,
     // and the factsHash of the dep's interface as it consumed it (0 = it carried no facts).
-    std::unordered_map<ISymbol, ModuleDepHash> stored;
+    FlatMap<ISymbol, ModuleDepHash> stored;
     for (const ModuleDepHash& dh : recorded) stored[dh.name] = dh;
 
     for (ISymbol dep : deps) {

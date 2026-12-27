@@ -5,6 +5,7 @@
 
 #include <platphorm/actor_runtime.h>   // actorTrace: which worker filled / drained a compile result
 #include <platphorm/fiber_seh.h>       // onPhormFiber: a compile called on a fiber leaves it
+#include <platphorm/flat_map.h>
 #include <platphorm/jit_debug.h>
 #include <platphorm/runtime_helpers.h>
 
@@ -155,7 +156,7 @@ public:
     // are empty in the regular compile path; the writer is otherwise
     // identical so blobs with and without LSP collection share the same
     // first three sections.
-    const std::unordered_map<const Node*, ResolutionRecord>* resolutionMap = nullptr;
+    const FlatMap<const Node*, ResolutionRecord>* resolutionMap = nullptr;
     std::vector<ResolutionRecord> resolutionsByOrdinal;
 
     void noteSerializedNode(const Node* node) override {
@@ -229,7 +230,7 @@ public:
     }
 
 private:
-    std::unordered_map<ISymbol, uint32_t> stringOffsets_;
+    FlatMap<ISymbol, uint32_t> stringOffsets_;
     std::unordered_map<TypeInfo::ConstPointer, uint32_t> typeIndices_;
 
     // Type record layout (little-endian, packed):
@@ -508,7 +509,7 @@ static size_t compileImpl(const char* source, size_t len, bool collectLsp,
         // Build the Node*→ResolutionRecord lookup map for the writer's
         // `noteSerializedNode` hook. `resolutionsByOrdinal` stays empty in
         // the non-LSP path because `resolutionMap` is null.
-        std::unordered_map<const Node*, ResolutionRecord> resMap;
+        FlatMap<const Node*, ResolutionRecord> resMap;
         if (collectLsp) {
             resMap.reserve(resRecs.size());
             for (auto& r : resRecs) resMap.emplace(r.node, std::move(r));

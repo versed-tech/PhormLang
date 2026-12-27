@@ -20,6 +20,9 @@
 // getSCEV, or the pointer dangles.
 
 #include <inphorm/encoder_instruction.h>   // VReg, NO_REG
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/phorm_attrs.h>     // PHORM_NOINLINE (frame size of build/getSCEV)
 
@@ -33,7 +36,6 @@
 #include <vector>
 #include <deque>
 #include <unordered_map>
-#include <unordered_set>
 #include <memory>
 
 struct CFG;
@@ -172,7 +174,7 @@ template <bool kWithStep, class Pred>
 bool scevDagContains(const Scev* root, Pred pred) {
     if (!root) return false;
     std::vector<const Scev*> work{root};
-    std::unordered_set<const Scev*> seen{root};
+    FlatSet<const Scev*> seen{root};
     while (!work.empty()) {
         const Scev* s = work.back();
         work.pop_back();
@@ -607,20 +609,20 @@ private:
     std::deque<Scev> pool_;                             // stable node storage
     uint32_t nextScevId_ = 0;                           // Scev::id source (see there)
     std::unordered_map<std::string, const Scev*> interned_;
-    std::unordered_map<VReg, const Scev*> memo_;        // vreg -> Scev
-    std::unordered_map<VReg, DefSite> defSite_;         // vreg -> single SSA def
-    std::unordered_set<VReg> visiting_;                 // cycle guard
+    VRegMap<const Scev*> memo_;        // vreg -> Scev
+    VRegMap<DefSite> defSite_;         // vreg -> single SSA def
+    VRegSet visiting_;                 // cycle guard
     // Per-loop counted-IV recognition (latch-centric analyzeAffineIV: gives the
     // CONTINUE-polarity exit bound the no-wrap proof needs, const-resolved).
     // `ok=false` caches a negative result.
     struct CountedIV { bool ok = false; AffineIV iv; };
-    std::unordered_map<LoopInfo*, CountedIV> countedIVCache_;
+    FlatMap<LoopInfo*, CountedIV> countedIVCache_;
     std::unique_ptr<ConstDefIndex> constDefs_;   // built on the first countedIVFor
     // Phi-centric affine IVs (collectAffineIVs): finds a data-dependent-exit
     // search loop's IV + its int-typed exit bound, which the latch-centric
     // analyzeAffineIV misses (strfind's inner `j`). Used by the non-negative
     // symbolic-int-bound no-wrap path.
-    std::unordered_map<LoopInfo*, std::vector<LoopIV>> collectCache_;
+    FlatMap<LoopInfo*, std::vector<LoopIV>> collectCache_;
 
     // getRange's AddRec bound refinement -- see the definition. Re-entrancy is
     // guarded because it reaches back into getRange through the loop's backedge
@@ -630,9 +632,9 @@ private:
     bool inAddRecBound_ = false;
     // An opaque value that is a PHI: the hull of its inputs' ranges. See the definition.
     ScevRange mergeRange(const Scev* s);
-    std::unordered_set<VReg> inMergeRange_;
-    std::unordered_map<VReg, ScevRange> mergeRanges_;    // answers that hold wherever asked
-    std::unordered_map<VReg, ScevRange> mergeScratch_;   // answers under the open phis: this query's
+    VRegSet inMergeRange_;
+    VRegMap<ScevRange> mergeRanges_;    // answers that hold wherever asked
+    VRegMap<ScevRange> mergeScratch_;   // answers under the open phis: this query's
     uint64_t mergeGuardHits_ = 0;
     // An Add or Mul's range before its typed wrap (getRange clamps it after).
     ScevRange exactArithRange(const Scev* s);
@@ -650,8 +652,8 @@ private:
     // own inserts reallocated those vectors. Reserved to its final size before it is filled,
     // so the copies never move.
     std::vector<Instruction> guardDefCopies_;
-    std::unordered_map<VReg, const Instruction*> guardDefIns_;
-    std::unordered_map<VReg, CFGBlock*> guardDefBlk_;
+    VRegMap<const Instruction*> guardDefIns_;
+    VRegMap<CFGBlock*> guardDefBlk_;
     std::unique_ptr<SignedGuardIndex> guardIndex_;   // with the maps: the guards each value has
     bool guardMapsBuilt_ = false;
     bool translationCheck_ = false;

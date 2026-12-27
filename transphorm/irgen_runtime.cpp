@@ -3,6 +3,7 @@
 // ============================================================================
 
 #include <platphorm/comptime_debug.h>    // COMPTIME_LOG (freeze/thaw tracing)
+#include <platphorm/flat_map.h>
 #include <platphorm/phorm_trace.h>          // getCurrentThreadId (per-thread trace line prefix)
 #include <platphorm/profile_scope.h>
 #include <platphorm/runtime_helpers.h>   // phorm_freeze_begin/end (comptime materialization)
@@ -43,8 +44,6 @@
 #include <cstring>
 #include <functional>
 #include <string>   // synthesizeStructCopyCtor's message
-#include <unordered_map>
-#include <unordered_set>
 
 
 // ============================================================================
@@ -309,7 +308,7 @@ void IRGen::emitPreemptionCheck() {
 // Compile-Time Evaluation (#run / #assert)
 // ============================================================================
 
-void IRGen::pipelineAllFunctions(IR& target, int optLevel, const std::unordered_set<Function*>* roots) {
+void IRGen::pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Function*>* roots) {
     PROFILE("pipelineAllFunctions");
     auto config = optLevelToConfig(static_cast<OptLevel>(optLevel));
     config.rodata = &target.rodata;
@@ -392,8 +391,8 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const std::unordered_
     // importing it. What they do not reach is left to the module's backend, which pipelines it in
     // parallel. `deferred`: unpipelined at entry and not a root. What pipelining creates (lifecycle
     // glue, frame destructors, materialized imports) is not in it and is pipelined as before.
-    std::unordered_set<const Function*> deferred;
-    std::unordered_set<const Function*> atEntry;
+    FlatSet<const Function*> deferred;
+    FlatSet<const Function*> atEntry;
     if (roots) {
         for (const auto& f : target.functions) {
             if (!f) continue;
@@ -408,7 +407,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const std::unordered_
     auto undeferReached = [&] {
         if (deferred.empty()) return false;
         std::vector<Function*> work;
-        std::unordered_set<const Function*> seen;
+        FlatSet<const Function*> seen;
         for (Function* r : *roots)
             if (seen.insert(r).second) work.push_back(r);
         for (const auto& f : target.functions)
@@ -435,7 +434,7 @@ void IRGen::pipelineAllFunctions(IR& target, int optLevel, const std::unordered_
     };
     undeferReached();
 
-    std::unordered_set<const Function*> publishedInJob;
+    FlatSet<const Function*> publishedInJob;
     auto pipelineFn = [&](Function* func) {
         if (!func || func->isPipelined() || deferred.count(func)) return;
         if (compile_timing::inComptimeDemand() && !func->module.empty()) {
@@ -854,7 +853,7 @@ void IRGen::synthesizePendingLifecycle() {
 // run -- so the walk reads the destructors drop elaboration will call (forEachDropImpliedCallee,
 // the edges the flood orders by) and repeats until a walk finds nothing missing.
 void IRGen::buildLifecycleClosure(IR& target, LifecycleHome home) {
-    std::unordered_set<const TypeInfo*> built;
+    FlatSet<const TypeInfo*> built;
     for (;;) {
         std::vector<TypeInfo::ConstPointer> fresh;
         for (TypeInfo::ConstPointer t : missingLifecycleTypes(target, home)) {
@@ -883,7 +882,7 @@ std::vector<TypeInfo::ConstPointer> IRGen::missingLifecycleTypes(IR& target, Lif
     // ci -> owning type, for the four synthesized members and a buffer's glue. Built once; a type
     // carries at most one of each, so the map is small and unambiguous. A member exported by its
     // home is in the home's pmod, never this one's.
-    std::unordered_map<const CallableInfo*, TypeInfo::ConstPointer> memberOf;
+    FlatMap<const CallableInfo*, TypeInfo::ConstPointer> memberOf;
     types_.forEachType([&](ISymbol, ISymbol, TypeInfo::ConstPointer t) {
         if (!t) return;
         const bool bufferGlue = t->kind == TypeInfo::Kind::BUFFER;
@@ -902,7 +901,7 @@ std::vector<TypeInfo::ConstPointer> IRGen::missingLifecycleTypes(IR& target, Lif
     std::vector<TypeInfo::ConstPointer> missing;
     if (memberOf.empty()) return missing;
 
-    std::unordered_set<const TypeInfo*> seen;
+    FlatSet<const TypeInfo*> seen;
     auto check = [&](const CallableInfo* callee) {
         auto it = memberOf.find(callee);
         if (it == memberOf.end()) return;
@@ -1703,7 +1702,7 @@ IRGen::RunBlockResult IRGen::evaluateRunBlock(const Node& body, TypeInfo::ConstP
     Function* freezeDropWrapper = nullptr;   // destroys v post-freeze
     size_t    freezeResultOffset = 0;   // unused
     buildFreezeWrappers(returnType, isSimple, resultOffset, freezeWrapper, freezeDropWrapper);
-    const std::unordered_set<Function*> reached = demandCompileRunCallees(wrapper, freezeWrapper, freezeDropWrapper);
+    const FlatSet<Function*> reached = demandCompileRunCallees(wrapper, freezeWrapper, freezeDropWrapper);
 
     // Pipeline all unpipelined functions (the wrapper + any callees lazily brought in by the BFS above)
     // at the compilation's opt level (optLevel_, the build level). A MODULE
@@ -2091,7 +2090,7 @@ Function* IRGen::demandBody(const CallableInfo* info) {
 // `root` reaches is linked.
 void IRGen::recordComptimeRan(Function* root) {
     std::vector<Function*> worklist = {root};
-    std::unordered_set<Function*> seen = {root};
+    FlatSet<Function*> seen = {root};
     auto reach = [&](Function* f) {
         if (f && seen.insert(f).second) worklist.push_back(f);
     };
@@ -2130,7 +2129,7 @@ void IRGen::recordComptimeRan(Function* root) {
 // generic specialization as it is reached. Only what is reached: during a module's check the
 // module's own globals are not laid out yet, so a pending body the run never calls, built here,
 // fails on the first module const it reads.
-std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
+FlatSet<Function*> IRGen::demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
                                                              Function* freezeDropWrapper) {
     BodyNeededNow needNow(*this);   // the wrapper executes now: its closure needs bodies
     // Demand-compile any ordinary user-defined function the wrapper
@@ -2155,7 +2154,7 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
     serveDepInitFunctions();
     auto ctx2 = saveContext();
     std::vector<Function*> worklist = { wrapper };
-    std::unordered_set<Function*> seen = { wrapper };
+    FlatSet<Function*> seen = { wrapper };
     if (freezeWrapper) { worklist.push_back(freezeWrapper); seen.insert(freezeWrapper); }
     if (freezeDropWrapper) { worklist.push_back(freezeDropWrapper); seen.insert(freezeDropWrapper); }
     // interp->runInit() executes __phorm_init, whose global-initializer
@@ -2183,7 +2182,7 @@ std::unordered_set<Function*> IRGen::demandCompileRunCallees(Function* wrapper, 
     };
     // The unit's function-pointer globals, by offset, and the function each starts out holding
     // (stampFunctionPointerGlobals): reading one is a call to come, as a function's address is.
-    std::unordered_map<size_t, const CallableInfo*> pointerGlobals;
+    FlatMap<size_t, const CallableInfo*> pointerGlobals;
     for (const GlobalVariable& gv : ir_->globals.variables)
         if (!gv.externInitName.empty() && gv.type && types_.isCallable(gv.type))
             if (const CallableInfo* target = callables_.resolveCallName(gv.externInitName))

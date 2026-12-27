@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 
 // ============================================================================
@@ -20,8 +21,9 @@
 // Windows only (RtlCaptureStackBackTrace); elsewhere it records nothing.
 // ============================================================================
 
-// True while tracking is on. The only cost operator new pays when it is off.
-bool phorm_alloc_sites_active();
+// True while tracking is on. The only cost operator new pays when it is off, so it is one inline load.
+extern std::atomic<bool> g_allocSitesActive;
+inline bool phorm_alloc_sites_active() { return g_allocSitesActive.load(std::memory_order_relaxed); }
 
 // Turn tracking on, sampling one allocation in `rate` (0 = stay off). Call once,
 // early, before the allocations of interest; there is no turning it off, since a

@@ -1,5 +1,6 @@
 #include <transphorm/cfg/transforms/mem_rmw_fuse.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isPhysicalIndex
 
 #include <transphorm/ir_access.h>
@@ -12,7 +13,6 @@
 #include <transphorm/cfg/cfg_access.h>   // forEachReachableInstrUses
 #include <transphorm/cfg/cfg_debug.h>
 
-#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -28,7 +28,7 @@ bool MemRmwFuse::run(CFG& cfg, AnalysisManager& am) {
     if (!fn) return false;
     const bool trace = cfgDebugActive();
 
-    std::unordered_map<VReg, int> useCount;
+    VRegMap<int> useCount;
     forEachReachableInstrUses(cfg, [&](const CFGBlock*, const Instruction&, const VRegList& uses) {
         for (VReg u : uses) if (u != NO_REG) ++useCount[u];
     });
@@ -41,7 +41,7 @@ bool MemRmwFuse::run(CFG& cfg, AnalysisManager& am) {
         auto& ins = b->irBlock->instructions;
 
         // def index within this block, for walking a value back to its producer.
-        std::unordered_map<VReg, size_t> defIdx;
+        VRegMap<size_t> defIdx;
         for (size_t i = 0; i < ins.size(); ++i) {
             const VReg d = InstrAccess::getDef(ins[i]);
             if (d != NO_REG) defIdx[d] = i;

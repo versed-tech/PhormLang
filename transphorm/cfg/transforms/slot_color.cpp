@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/slot_color.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_core.h>
@@ -16,8 +18,6 @@
 #include <cstdlib>
 #include <map>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -49,15 +49,15 @@ bool slotColoringEnabled() {
 // watchdog to end the process (regalloc_review_2026_11.md, Q1). The report walks the
 // instructions once, from the fixpoint's in-states.
 static void verifySpillSlotOverlay(CFG& cfg, const std::vector<std::vector<int>>& absGroup,
-                            const std::unordered_map<int32_t, std::unordered_set<int>>& paramGroupAt) {
-    using SlotState = std::unordered_map<int32_t, std::unordered_set<int>>;
+                            const FlatMap<int32_t, FlatSet<int>>& paramGroupAt) {
+    using SlotState = FlatMap<int32_t, FlatSet<int>>;
     const size_t nb = cfg.numBlocks();
     std::vector<SlotState> in(nb), out(nb);
     CFGBlock* entry = cfg.entry;
     auto groupAt = [&](const CFGBlock* b, size_t k) {
         return (b->id < absGroup.size() && k < absGroup[b->id].size()) ? absGroup[b->id][k] : -1;
     };
-    std::vector<std::unordered_map<int32_t, int>> lastSpill(nb);   // per block: slot -> group
+    std::vector<FlatMap<int32_t, int>> lastSpill(nb);   // per block: slot -> group
     for (auto& bp : cfg.blocks) {
         const CFGBlock* b = bp.get();
         if (!b->reachable || !b->irBlock || b->id >= nb) continue;
@@ -134,11 +134,11 @@ struct DeadStore { CFGBlock* blk; size_t idx; };
 // The state colorSpillSlots' phases share; each phase is one method, run in order.
 struct SlotColorRun {
     CFG& cfg;
-    std::unordered_map<int32_t, int> dense;     // abstract slot id -> dense index
+    FlatMap<int32_t, int> dense;     // abstract slot id -> dense index
     std::vector<int32_t> slotIds;               // dense index -> abstract slot id
     size_t S = 0;
-    std::vector<std::unordered_set<int>> liveIn;
-    std::vector<std::unordered_set<int>> liveOut;
+    std::vector<FlatSet<int>> liveIn;
+    std::vector<FlatSet<int>> liveOut;
     std::vector<BitVector> adj;                 // interference graph, a row a slot
     std::vector<std::vector<SpillSite>> spillsOf;
     std::vector<DeadStore> redundantSpills;
@@ -188,10 +188,10 @@ void SlotColorRun::computeOccupancy() {
     const size_t nb = cfg.numBlocks();
     liveIn.resize(nb);
     liveOut.resize(nb);
-    std::vector<std::unordered_set<int>> ue(nb), kill(nb);
+    std::vector<FlatSet<int>> ue(nb), kill(nb);
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
-        std::unordered_set<int> seen;
+        FlatSet<int> seen;
         for (const Instruction& in : blk->irBlock->instructions) {
             const bool spill = in.op == OpRegistry::SPILL;
             if (!spill && in.op != OpRegistry::RELOAD) continue;
@@ -207,11 +207,11 @@ void SlotColorRun::computeOccupancy() {
         for (CFGBlock* blk : sweep) {
             if (!blk->reachable) continue;
             const size_t id = blk->id;
-            std::unordered_set<int> out;
+            FlatSet<int> out;
             for (CFGBlock* s : blk->successors)
                 if (s && s->reachable)
                     out.insert(liveIn[s->id].begin(), liveIn[s->id].end());
-            std::unordered_set<int> live = ue[id];
+            FlatSet<int> live = ue[id];
             for (int s : out)
                 if (!kill[id].count(s)) live.insert(s);
             if (live != liveIn[id] || out != liveOut[id]) {
@@ -451,7 +451,7 @@ void SlotColorRun::verifyOverlay() {
         // Physical slot -> the groups homed there at entry. A set: two deferred
         // params coloured onto one slot are both homed there, and that is itself
         // an overlap the check must see.
-        std::unordered_map<int32_t, std::unordered_set<int>> paramGroupAt;
+        FlatMap<int32_t, FlatSet<int>> paramGroupAt;
         if (cfg.function) {
             for (const auto& kv : cfg.function->spilledParamSlots) {
                 if (frameSlotKind(kv.second) != FrameSlotKind::Spill) continue;

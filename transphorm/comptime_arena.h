@@ -33,6 +33,8 @@
 // thread_local safe — concurrent compiles would each get their own
 // pointer.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/source_location.h>
 
@@ -40,7 +42,6 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 class SyntaxArena {
@@ -199,7 +200,7 @@ private:
     // coarse lock: template ops are a tiny fraction of compile time, so the
     // serialization is negligible next to correctness.
     mutable std::mutex mutex_;
-    std::unordered_map<uint64_t, Stored> templates_;
+    FlatMap<uint64_t, Stored> templates_;
 };
 
 // Compute a content-based, process-stable hash for an AST subtree. Walks
@@ -233,7 +234,7 @@ extern thread_local size_t g_comptimeUseSiteCursor;
 // body's source uses (`T` -> its type argument); null outside one. A handler's text written
 // inside a generic body (`{one<T>(x)}` in a backtick literal) names them as the body does,
 // so the sub-parser starts with them in scope.
-extern thread_local const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* g_comptimeTypeScope;
+extern thread_local const FlatMap<ISymbol, TypeInfo::ConstPointer>* g_comptimeTypeScope;
 // The types an `#on_register` body is running for, in the order of its type parameters: what
 // `_on_register_type(i)` hands out and `_type_add_trait` may mark. Null outside one.
 extern thread_local const std::vector<TypeInfo::ConstPointer>* g_onRegisterTypes;
@@ -244,7 +245,7 @@ class ComptimeEvalScope {
 public:
     ComptimeEvalScope(SyntaxArena& arena, CompileContext& ctx, DiagnosticEngine& diag,
                       TypeInfo::ConstPointer expectedType, const SourceLocation& useSite,
-                      const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeScope);
+                      const FlatMap<ISymbol, TypeInfo::ConstPointer>* typeScope);
     ~ComptimeEvalScope();
     ComptimeEvalScope(const ComptimeEvalScope&) = delete;
     ComptimeEvalScope& operator=(const ComptimeEvalScope&) = delete;
@@ -255,5 +256,5 @@ private:
     TypeInfo::ConstPointer expected_;
     SourceLocation useSite_;
     size_t cursor_;
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeScope_;
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>* typeScope_;
 };

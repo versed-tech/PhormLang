@@ -2,6 +2,7 @@
 
 #include <inphorm/ir_ops.h>   // opToString
 #include <inphorm/mem_access.h>   // memBaseReg / memIndexReg
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <transphorm/ir_access.h>
@@ -23,7 +24,6 @@
 
 #include <algorithm>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 // The operation that produces arm value `v` in `arm`, following XMM copies (an arm
@@ -33,7 +33,7 @@
 // be read by exactly one instruction -- the next link or the phi -- so deleting the chain
 // leaves no reader without its value. Null when the value is not such an op of `arm`.
 static Instruction* armOp(const Function& fn, const SsaDefUse& du,
-                          const std::unordered_map<VReg, const CFGBlock*>& defBlock,
+                          const VRegMap<const CFGBlock*>& defBlock,
                           const CFGBlock* arm, VReg v, std::vector<Instruction*>& chain) {
     for (int guard = 0; guard < 64; ++guard) {
         auto d = du.defOf.find(v);
@@ -87,7 +87,7 @@ static size_t mergeArmCode(CFG& cfg) {
     // from the IR as it then is (most functions merge nothing), and kept current after, every
     // block a merge writes into noted.
     std::optional<MentionIndex> mentions;
-    std::unordered_map<VReg, VReg> renamed;     // an arm-1 def -> the hoisted arm-0 def
+    VRegMap<VReg> renamed;     // an arm-1 def -> the hoisted arm-0 def
     auto rn = [&](VReg v) {
         auto it = renamed.find(v);
         return it == renamed.end() ? v : it->second;
@@ -194,7 +194,7 @@ static size_t mergeArmCode(CFG& cfg) {
 // different constants). `phi` is left for the caller to drop, its name now the tree's root's.
 // Nodes are matched through copies and may be read several times within the tree.
 bool sinkArmTree(const Function& fn, const SsaDefUse& du, const DefInstrMap& defIns,
-                 const std::unordered_map<VReg, const CFGBlock*>& defBlock, VRegMinter& minter, CFGBlock* A0,
+                 const VRegMap<const CFGBlock*>& defBlock, VRegMinter& minter, CFGBlock* A0,
                  CFGBlock* A1, Instruction& phi, std::vector<Instruction>& treePhis,
                  std::vector<Instruction>& sunkOps) {
     static const bool on = kSelectSinkTrees.asBool();
@@ -284,7 +284,7 @@ size_t sinkSelectArmOps(CFG& cfg) {
     // The def index (each def's instruction and block, the use counts). Rebuilt whenever a merge
     // block's instructions are replaced below: its entries point into that block's vector, and
     // a later diamond's tree match reads them (constantBits through defIns).
-    std::unordered_map<VReg, const CFGBlock*> defBlock;
+    VRegMap<const CFGBlock*> defBlock;
     SsaDefUse du;
     DefInstrMap defIns;   // constantBits' view of the defs
     auto indexDefs = [&] {

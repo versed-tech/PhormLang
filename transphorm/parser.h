@@ -1,4 +1,6 @@
 #pragma once
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/callable_registry.h>   // CallableRegistry (types() / callables() bodies)
 #include <transphorm/comptime_cond.h>   // VisibleModulesFn
@@ -15,8 +17,6 @@ struct CompileContext;
 #include <string>
 #include <string_view>
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 #include <filesystem>
 
 // RAII guard for type context - ensures cleanup even on exceptions
@@ -113,8 +113,8 @@ public:
     bool stackExhausted_ = false;
     std::filesystem::path sourcePath_;  // Path of source file being parsed
     ISymbol moduleName_;  // Module name when compiling via phorm -c (empty for scripts)
-    std::unordered_set<ISymbol> genericFuncNames_;  // Names declared as function<T>
-    std::unordered_map<ISymbol, ISymbol> importAliases_;  // `import M as A;`: A to M
+    FlatSet<ISymbol> genericFuncNames_;  // Names declared as function<T>
+    FlatMap<ISymbol, ISymbol> importAliases_;  // `import M as A;`: A to M
     uint32_t operatorDirectiveCounter_ = 0;  // Per-#operator-directive index in this module (identity for dedup)
     uint32_t literalDirectiveCounter_ = 0;   // Per-#literal-directive index — same conflict-as-error identity model
 
@@ -201,7 +201,7 @@ public:
 
     // Generic type parameter scope: user name → TYPE_PARAM pointer (e.g., "B" → $0, "T" → $1)
     // Active only during parsing of a generic declaration's signature + body.
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> typeParamScope_;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> typeParamScope_;
 
     // Non-type (value) template parameter scope: user name → value-param
     // index (e.g. `function<T, size_t N>` → "N" → 0). Separate index space
@@ -209,7 +209,7 @@ public:
     // signature + body parse; consulted when a buffer size `T<N>` names a
     // value-param so the buffer is registered as a value-param buffer
     // (registerValueParamBuffer) rather than a literal/deferred one.
-    std::unordered_map<ISymbol, size_t> valueParamScope_;
+    FlatMap<ISymbol, size_t> valueParamScope_;
 
     // Hygiene: set-of-scopes. `nextScopeId_` issues fresh IDs at
     // each binding form (function, block, lambda, struct body, etc.).

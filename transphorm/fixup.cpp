@@ -1,5 +1,6 @@
 #include <transphorm/fixup.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/tls_runtime.h>   // phorm_tls_slot_disp, the displacement variables
 
 #include <transphorm/callable_registry.h>
@@ -123,7 +124,7 @@ std::string fixupTargetText(const RelocTarget& t, const CallableRegistry* callab
     }, t);
 }
 
-size_t globalBlockBase(const std::unordered_map<ISymbol, size_t>* depBlockBase, size_t ownBase,
+size_t globalBlockBase(const FlatMap<ISymbol, size_t>* depBlockBase, size_t ownBase,
                        ISymbol module) {
     // A dependency's block base comes from the accumulator; the program's own block sits
     // after every dependency's.

@@ -1,5 +1,6 @@
 #include <transphorm/cfg/transforms/ssa_validate.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
 #include <transphorm/ir_access.h>
@@ -8,7 +9,6 @@
 #include <transphorm/cfg/analyses/dominance.h>
 
 #include <sstream>
-#include <unordered_map>
 #include <vector>
 
 
@@ -28,7 +28,7 @@ std::string validateSsa(const CFG& cfg) {
     // ====================================================================
     // Invariant 1: single def per virtual name.
     // ====================================================================
-    std::unordered_map<VReg, DefSite> defs;
+    VRegMap<DefSite> defs;
 
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;

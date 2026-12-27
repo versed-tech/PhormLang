@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/loop_rotation.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
 #include <transphorm/op_registry.h>
@@ -14,8 +16,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // Rotation gate: kLoopRotate 0 = off, -1 (opt default) / 1 = on. The pass then
@@ -138,7 +138,7 @@ static bool analyze(CFG& cfg, const CfgOfMap& cbOf, BasicBlock* H, RotSite& out)
 
     // Gather the region: H plus every `.rotmemb` block reachable from it.
     std::vector<BasicBlock*> region = {H};
-    std::unordered_set<BasicBlock*> inRegion = {H};
+    FlatSet<BasicBlock*> inRegion = {H};
     for (size_t qi = 0; qi < region.size(); ++qi) {
         auto it = cbOf.find(region[qi]);
         if (it == cbOf.end()) LR_BAIL("no-cfgblock");
@@ -380,7 +380,7 @@ static void apply(CFG& cfg, const RotSite& s) {
             // is a normal two-def variable SSA construction inserts a phi for). The vregs it
             // shares with the latch are two defs of one pre-SSA variable, which is what an
             // `if/else` assigning a variable already looks like here.
-            std::unordered_map<BasicBlock*, BasicBlock*> cloneOf;
+            FlatMap<BasicBlock*, BasicBlock*> cloneOf;
             for (size_t i = 0; i < s.region.size(); ++i) {
                 BasicBlock* g = cfgMakeBlock(cfg, (prefix + ".guard" + std::to_string(i)).c_str()).ir;
                 g->instructions = s.region[i]->instructions;   // verbatim

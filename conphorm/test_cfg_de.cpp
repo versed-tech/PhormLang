@@ -3,6 +3,8 @@
 
 #include <inphorm/ir_ops.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/diagnostic.h>   // Diagnostic: a use-after-move error's location
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_runtime.h>
@@ -17,7 +19,6 @@
 #include <regex>
 #include <map>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 // Find a function by EXACT mangled name. Enum lifecycle fns (__dtor_<E> /
@@ -142,7 +143,7 @@ bool dropBeforeReturn(Function* func) {
         for (size_t i = k + 1; i < ins.size(); ++i)
             if (isReturn(ins[i])) return true;
         std::vector<BasicBlock*> work(block->successors.begin(), block->successors.end());
-        std::unordered_set<BasicBlock*> seen(work.begin(), work.end());
+        FlatSet<BasicBlock*> seen(work.begin(), work.end());
         while (!work.empty()) {
             BasicBlock* b = work.back();
             work.pop_back();

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/actor_charging.h>   // ChargingRecord
 #include <transphorm/aot_library_manifest.h>
 #include <transphorm/ast.h>
@@ -15,7 +17,6 @@
 #include <transphorm/trait_requirements.h>
 
 #include <vector>
-#include <unordered_map>
 #include <string>
 #include <functional>
 #include <initializer_list>
@@ -294,7 +295,7 @@ private:
     // strings are interned during the interface phase (export populate); the flip
     // happens in beginInternalPhase() right before collectInternals().
     std::vector<ISymbol> strings_;
-    std::unordered_map<ISymbol, uint32_t> stringToId_;
+    FlatMap<ISymbol, uint32_t> stringToId_;
     ModuleFacts writtenFacts_;   // writeFunctionFacts' bits, assembleImage's facts hash
     bool symbolStrings_ = false;   // useSymbolStrings: ids are ISymbol indices, strings_ holds only ""
     PayloadTypeDict* typeDict_ = nullptr;   // useSharedTypes: custom type ids index this
@@ -305,13 +306,13 @@ private:
     // Type table (custom types only). Same interface/internal partition as
     // strings: [0..interfaceTypeCount_) is the interface partition.
     std::vector<const TypeInfo*> customTypes_;
-    std::unordered_map<const TypeInfo*, uint32_t> typeToId_;
+    FlatMap<const TypeInfo*, uint32_t> typeToId_;
     // Serialized buffer-length expressions for expression-sized BUFFER types, keyed
     // by the type. Filled in addType BEFORE the type takes its id (serializing
     // interns the strings and types the expression names, and those must get lower
     // ids -- see the note there) and emitted by writeTypeSlice; absent for every
     // other kind.
-    std::unordered_map<const TypeInfo*, std::vector<uint8_t>> bufferSizeExprBlobs_;
+    FlatMap<const TypeInfo*, std::vector<uint8_t>> bufferSizeExprBlobs_;
 
     // Interface/internal partition boundary. internalPhase_ flips true in
     // beginInternalPhase(); the counts capture the interface-partition sizes at
@@ -371,7 +372,7 @@ private:
         bool isVariadic = false;
         bool exported = false;  // `export #from` in this module
     };
-    std::unordered_map<uint32_t, std::vector<ExternFunction>> externsByDll_;  // dllPathId -> functions
+    FlatMap<uint32_t, std::vector<ExternFunction>> externsByDll_;  // dllPathId -> functions
 
     // Dependencies
     struct StoredDependency {

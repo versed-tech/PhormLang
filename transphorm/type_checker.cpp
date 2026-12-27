@@ -5,6 +5,7 @@
 #include <inphorm/phys_reg_set.h>
 
 #include <platphorm/flag_registry.h>      // isExactlyListed (inline-lifecycle-fn)
+#include <platphorm/flat_map.h>
 #include <platphorm/phorm_trace.h>        // getCurrentProcessId: per-process operator-selection trace file
 #include <platphorm/profile_scope.h>
 #include <platphorm/runtime_helpers.h>   // phorm_stack_headroom (checkExpr's recursion guard)
@@ -50,7 +51,6 @@
 #include <optional>  // BodyContextScope held across a body check
 #include <string>    // std::to_string in diagnostics
 #include <string_view>   // a #graft text's words
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -115,7 +115,7 @@ struct AgreedSlotTypes {
 // alone misses the value case, and `g(int<N> items)` would offer the unbound `int<N>`
 // (length 0) as the expected type of `g([1, 2, 3])`'s literal.
 static bool dependsOnTemplateParam(TypeInfo::ConstPointer t,
-                                   std::unordered_set<const TypeInfo*>& visited) {
+                                   FlatSet<const TypeInfo*>& visited) {
     if (!t) return false;
     const TypeInfo* u = t->unwrap();
     if (u->kind == TypeInfo::Kind::TYPE_PARAM) return true;
@@ -130,7 +130,7 @@ static bool dependsOnTemplateParam(TypeInfo::ConstPointer t,
 }
 
 static bool dependsOnTemplateParam(TypeInfo::ConstPointer t) {
-    std::unordered_set<const TypeInfo*> visited;
+    FlatSet<const TypeInfo*> visited;
     return dependsOnTemplateParam(t, visited);
 }
 
@@ -305,7 +305,7 @@ thread_local CompileContext* g_comptimeCtx = nullptr;
 thread_local DiagnosticEngine* g_comptimeDiag = nullptr;
 thread_local SourceLocation g_comptimeUseSite;
 thread_local size_t g_comptimeUseSiteCursor = 0;
-thread_local const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* g_comptimeTypeScope = nullptr;
+thread_local const FlatMap<ISymbol, TypeInfo::ConstPointer>* g_comptimeTypeScope = nullptr;
 // Decorator expansion state. See comptime_arena.h.
 thread_local int g_currentDecoratee = -1;
 
@@ -629,7 +629,7 @@ void TypeChecker::leaveScope() { scopes.pop_back(); }
 // types. Not its fields, and not its module's imports. NO_MODULE counts: a script's type
 // brings the script's operators.
 // Each type visited goes to `types` too.
-static void addAssociatedModules(TypeInfo::ConstPointer t, std::unordered_set<ISymbol>& out,
+static void addAssociatedModules(TypeInfo::ConstPointer t, FlatSet<ISymbol>& out,
                                  std::vector<TypeInfo::ConstPointer>& types) {
     if (!t) return;
     t = t->unwrap();
@@ -653,7 +653,7 @@ struct CheckedAsModule {
     TypeChecker& checker;
     ISymbol saved;
     CheckedAsModule(TypeChecker& tc, ISymbol module,
-                    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeArgs,
+                    const FlatMap<ISymbol, TypeInfo::ConstPointer>* typeArgs,
                     const std::vector<ISymbol>* typeParams)
         : checker(tc), saved(tc.currentModuleName_) {
         if (!module.empty()) checker.currentModuleName_ = module;
@@ -676,7 +676,7 @@ struct CheckedAsModule {
         checker.transportedVisible_.push_back(std::move(withArgs));
         // Each source name to its argument. Bindings carry the positional `$i` always and the
         // source name only when the arguments were written out, so look up both.
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> scope;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> scope;
         for (size_t i = 0; typeParams && i < typeParams->size(); ++i) {
             const ISymbol name = (*typeParams)[i];
             if (!typeArgs)
@@ -764,7 +764,7 @@ bool TypeChecker::operatesOnPrivateType(const CallableInfo* ci) const {
 // literal's, a regex's) runs only when the body is checked, which for a generic is at its
 // instantiation in the importer, so its calls are not nodes yet; each identifier-shaped word of
 // the text stands in for them, whatever the handler's syntax.
-static void collectTextMentions(ISymbol text, std::unordered_set<ISymbol>& out) {
+static void collectTextMentions(ISymbol text, FlatSet<ISymbol>& out) {
     const std::string_view s(text.c_str(), text.size());
     for (size_t i = 0; i < s.size();) {
         const size_t len = Lexer::measureIdentifierLength(s.substr(i));
@@ -778,7 +778,7 @@ static void collectTextMentions(ISymbol text, std::unordered_set<ISymbol>& out) 
 // function value names, a UFCS member, an operator's lexeme, a word of a #graft's raw text. A
 // name that is not a function costs nothing -- only a function of this module by that name is
 // declared.
-static void collectMentions(const Node& node, std::unordered_set<ISymbol>& out, bool inGraft) {
+static void collectMentions(const Node& node, FlatSet<ISymbol>& out, bool inGraft) {
     switch (node.kind) {
         case NodeKind::IDENTIFIER:     out.insert(node.identifier.name); break;
         case NodeKind::MEMBER_ACCESS:  out.insert(node.memberAccess.member); break;
@@ -942,7 +942,7 @@ void TypeChecker::registerImportedSymbols(const ModuleInterface& iface, ISymbol 
             for (auto* generic : callables.genericsOwnedBy(func.name, regModule)) {
                 if (!generic->genericAst || generic->signature.size() != callable->signature.size()) continue;
                 valueParamBindings_.clear();
-                std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+                FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
                 if (!inferTypeParams(generic->signature, argTypes, bindings)) continue;
                 bool produces = true;
                 for (size_t i = 0; i < generic->signature.size() && produces; ++i)
@@ -1147,7 +1147,7 @@ void TypeChecker::checkExportNamesOnlyExported(const Node& inner) {
         default:
             return;
     }
-    std::unordered_set<const TypeInfo*> seen;
+    FlatSet<const TypeInfo*> seen;
     std::vector<TypeInfo::ConstPointer> work(roots.begin(), roots.end());
     while (!work.empty()) {
         TypeInfo::ConstPointer t = work.back();
@@ -1684,8 +1684,8 @@ VisibleModulesFn TypeChecker::visibleFn() {
     return [this]() -> const VisibleSet& { return visibleHere(); };
 }
 
-std::unordered_map<ISymbol, TypeInfo::ConstPointer> TypeChecker::capturableBindings() const {
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> out;
+FlatMap<ISymbol, TypeInfo::ConstPointer> TypeChecker::capturableBindings() const {
+    FlatMap<ISymbol, TypeInfo::ConstPointer> out;
     // Same walk as `lookup`, minus the global scope it keeps visible past a barrier.
     for (auto it = scopes.rbegin(); it != scopes.rend() && &*it != &scopes.front(); ++it) {
         for (const auto& [name, type] : it->symbols) out.emplace(name, type);
@@ -2839,7 +2839,7 @@ struct InlineCostRun {
         }
         n.forEachChild([&](const Node& c) { declared(c); });
     }
-    std::unordered_set<ISymbol> globalsWritten{};
+    FlatSet<ISymbol> globalsWritten{};
     bool isLocal(ISymbol name) {
         return std::find(locals.begin(), locals.end(), name) != locals.end();
     }
@@ -2858,7 +2858,7 @@ struct InlineCostRun {
     // What each name is bound to, by the name's slot: copied at every branch, so an array of
     // keys. The empty key: not bound.
     using Bindings = std::vector<ValueKey>;
-    std::unordered_map<ISymbol, size_t> slots{};
+    FlatMap<ISymbol, size_t> slots{};
     Bindings vals{};
     size_t slotOf(ISymbol name) { return slots.try_emplace(name, slots.size()).first->second; }
     ValueKey boundIn(const Bindings& b, ISymbol name) const {
@@ -2903,7 +2903,7 @@ struct InlineCostRun {
     // Names bound to an ADDRESS: a by-address parameter, of this body or of a callee walked in
     // place. Its key is the address itself -- forwarded unchanged, and accessed as the memory it
     // names -- which is how CallAnalyzer follows an argument GEP into an inlined body.
-    std::unordered_set<ISymbol> addrBound{};
+    FlatSet<ISymbol> addrBound{};
     // `sig`: the declaration's signature, [return, params...].
     bool byAddressParam(TypeInfo::ConstPointer sig, size_t i) {
         return addrBinding && sig && i + 1 < sig->fields.types.size() &&
@@ -3538,7 +3538,7 @@ struct InlineCostRun {
     void sweepUnreachableLocals(ValueKey retKey) {
         static const bool sweep = kInlineCostSweep.asBool();
         if (!sweep || known.size() < 64 || known.size() < 2 * sweptSize) return;
-        std::unordered_set<const ValueKeyNode*> live;
+        FlatSet<const ValueKeyNode*> live;
         auto note = [&](ValueKey v) {
             live.insert((v.at(0) == '&' ? pool.find(std::string_view(v.text()).substr(1)) : v).node());
         };
@@ -3964,7 +3964,7 @@ struct InlineCostRun {
     std::vector<ISymbol> assignedIn(const Node& region) {
         std::vector<ISymbol> all;
         assigned(region, all);
-        std::unordered_set<ISymbol> seen;
+        FlatSet<ISymbol> seen;
         std::vector<ISymbol> once;
         for (ISymbol nm : all) if (seen.insert(nm).second) once.push_back(nm);
         return once;
@@ -5232,7 +5232,7 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         std::vector<TypeInfo::ConstPointer> payloads;
         bool late = false;
         for (auto& v : ed.variants) {
-            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            const FlatMap<ISymbol, TypeInfo::ConstPointer> noBindings;
             late = late || (enumType->size == 0 && TypeRegistry::hasUnfoldedLength(v.payloadType));
             resolveDeferredBufferSize(v.payloadType, noBindings, /*lastChance=*/true, v.name, stmt.getLocation());
             names.push_back(v.name);
@@ -5258,7 +5258,7 @@ void TypeChecker::registerDeclarations(Node& stmt) {
         // that writes ran past into its neighbours. Locals fold in checkVarDecl. A name in
         // the length resolves when declared above, which is this pass's order too.
         if (gv.typeInfo) {
-            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            const FlatMap<ISymbol, TypeInfo::ConstPointer> noBindings;
             if (!resolveDeferredBufferSize(gv.typeInfo, noBindings, /*lastChance=*/true,
                                            gv.name, stmt.getLocation()))
                 return;
@@ -5300,7 +5300,7 @@ void TypeChecker::registerFunctionDecl(Node& stmt) {
     if (stmt.functionDecl.typeParams.empty() && stmt.functionDecl.valueParams.empty() && stmt.functionDecl.type) {
         TypeInfo::Signature folded;
         bool changed = false;
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+        const FlatMap<ISymbol, TypeInfo::ConstPointer> noBindings;
         for (const auto& t : stmt.functionDecl.type->fields.types) {
             folded.push_back(foldBufferLengths(t, noBindings));
             changed = changed || folded.back() != t;
@@ -5770,7 +5770,7 @@ bool TypeChecker::settledInline(const CallableInfo* callee) const {
 void TypeChecker::measureInlineFactsBottomUp() {
     const std::vector<const Node*> fns = std::move(deferredInlineFacts_);
     deferredInlineFacts_.clear();
-    std::unordered_map<const CallableInfo*, size_t> indexOf;
+    FlatMap<const CallableInfo*, size_t> indexOf;
     std::vector<const CallableInfo*> callableOf(fns.size(), nullptr);
     for (size_t i = 0; i < fns.size(); ++i) {
         const auto& fd = fns[i]->functionDecl;
@@ -6536,7 +6536,7 @@ bool TypeChecker::checkTopLevelSplice(std::vector<std::unique_ptr<Node>>& splice
 // is freed: measureInlineFactsBottomUp walked a decorator's failed output (an access violation
 // in the gate's interpreter leg, a stale read elsewhere).
 void TypeChecker::forgetInlineFactsUnder(const std::vector<std::unique_ptr<Node>>& roots) {
-    std::unordered_set<const Node*> under;
+    FlatSet<const Node*> under;
     std::function<void(const Node&)> collect = [&](const Node& n) {
         under.insert(&n);
         n.forEachChild(collect);
@@ -6544,7 +6544,7 @@ void TypeChecker::forgetInlineFactsUnder(const std::vector<std::unique_ptr<Node>
     for (const auto& r : roots)
         if (r) collect(*r);
     std::erase_if(deferredInlineFacts_, [&](const Node* fn) { return under.count(fn) != 0; });
-    std::erase_if(inlineFactsPending_, [&](const auto& kv) { return under.count(kv.second) != 0; });
+    eraseIf(inlineFactsPending_, [&](const auto& kv) { return under.count(kv.second) != 0; });
 }
 
 // A checked fragment (checkTopLevelSplice) replaces program.statements[i]. All of it is checked
@@ -7023,7 +7023,7 @@ void TypeChecker::startComptimeContext(Program& prefix, bool buildsQueuedLifecyc
 
 ComptimeEvalScope::ComptimeEvalScope(SyntaxArena& arena, CompileContext& ctx, DiagnosticEngine& diag,
                                      TypeInfo::ConstPointer expectedType, const SourceLocation& useSite,
-                                     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>* typeScope)
+                                     const FlatMap<ISymbol, TypeInfo::ConstPointer>* typeScope)
     : arena_(std::exchange(g_comptimeSyntaxArena, &arena)),
       ctx_(std::exchange(g_comptimeCtx, &ctx)),
       diag_(std::exchange(g_comptimeDiag, &diag)),
@@ -7191,7 +7191,7 @@ void TypeChecker::finalizeComptimeEvals() {
     // comptimeIR_ and the ci->function links its destructors dispatch through are still
     // live -- nulling them first would leave runFini with unlinked destructors.
     if (comptimeGen_) comptimeGen_->finalizeComptimeInterp();
-    std::unordered_set<Function*> deadFns;
+    FlatSet<Function*> deadFns;
     for (auto& f : comptimeIR_->functions) if (f) deadFns.insert(f.get());
 
     // NULLING THE LINK IS ONLY HALF THE REPAIR for a type's LIFECYCLE GLUE.
@@ -7864,7 +7864,7 @@ void TypeChecker::checkVarDecl(Node& decl) {
     // legal length, so left alone the declaration would silently become a
     // zero-element buffer.
     {
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> emptyBindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> emptyBindings;
         if (!resolveDeferredBufferSize(decl.varDecl.typeInfo,
                                        emptyBindings, /*lastChance=*/true,
                                        decl.varDecl.name, decl.getLocation()))
@@ -8155,7 +8155,7 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
     if (decl.globalVarDecl.isConst && decl.globalVarDecl.init && type && types.isIntegral(type->unwrap())) {
         auto& named = ctx.namedConstants[ctx.compileUnit];
         if (!named.count(decl.globalVarDecl.name)) {
-            const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+            const FlatMap<ISymbol, TypeInfo::ConstPointer> noBindings;
             const auto mark = diag.mark();
             const auto [ok, value] = foldComptimeConstant(*decl.globalVarDecl.init, noBindings);
             diag.rewind(mark);
@@ -8167,7 +8167,7 @@ void TypeChecker::checkGlobalVarDecl(Node& decl) {
 // A second field of one name could never be reached: `p.x` finds the first. A generic's fields
 // under a `#if` are not looked at, since two branches may each declare the name.
 static void reportRepeatedFields(const Node& sd, DiagnosticEngine& diag) {
-    std::unordered_set<ISymbol> seen;
+    FlatSet<ISymbol> seen;
     for (const auto& fd : sd.structDecl.fieldDecls) {
         if (!fd || fd->kind != NodeKind::FIELD_DECL) continue;
         if (seen.insert(fd->fieldDecl.name).second) continue;
@@ -8199,7 +8199,7 @@ void TypeChecker::checkStructDecl(const Node& sd) {
         }
         if (!lengthsUnchecked) continue;
         TypeInfo::ConstPointer fieldType = fd->fieldDecl.typeInfo;
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> noBindings;
         // A length that folds only now (`int<len(TABLE)>` of an auto global, typed in this
         // pass) is written back, and the re-finalize below lays the struct out with it.
         if (resolveDeferredBufferSize(fieldType, noBindings, /*lastChance=*/true, fd->fieldDecl.name,
@@ -9263,7 +9263,7 @@ void TypeChecker::checkSwitchStmt(Node& stmt) {
 
     if (enumType) {
         // Collect all variant names covered by case clauses
-        std::unordered_set<ISymbol> coveredVariants;
+        FlatSet<ISymbol> coveredVariants;
         for (const auto& clause : stmt.switchStmt.cases) {
             if (clause.isDefault) continue;
             for (const auto& val : clause.values) {
@@ -11821,7 +11821,7 @@ bool TypeChecker::checkExprCallResolveFuncArgs(Node& expr, ISymbol name,
         TypeInfo::Signature params = calleeOv->signature;
         if (calleeOv->isGeneric()) {
             if (calleeOv->kind != CallableInfo::ImplKind::GENERIC) continue;
-            std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+            FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
             bool bound = true;
             for (size_t i = 0; i < argTypes.size() && bound; ++i)
                 if (argTypes[i] && !inferArgument(calleeOv->signature[i + 1], argTypes[i], bindings)) bound = false;
@@ -12516,7 +12516,7 @@ TypeInfo::ConstPointer TypeChecker::deducedSlotType(const AgreedSlotTypes& agree
     for (const CallableInfo* generic : agreed.generics) {
         const auto& sig = generic->signature;
         if (i + 1 >= sig.size() || !dependsOnTemplateParam(sig[i + 1])) return nullptr;
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
         bool viable = true;   // the arguments before slot i fit this candidate's parameters
         for (size_t j = 0; j < argTypes.size() && j < i && j + 1 < sig.size() && viable; ++j) {
             if (argTypes[j]) viable = inferArgument(sig[j + 1], argTypes[j], bindings);
@@ -12720,7 +12720,7 @@ void TypeChecker::adaptOpenSlotLiteralArgs(Node& expr, ISymbol name, const Agree
         if (pcount == 1 && info->signature[1] == t_void) pcount = 0;
         if (pcount != nargs) continue;
         bool allowed = true;
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> bound;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> bound;
         for (size_t j = 0; j < nargs && allowed; ++j) {
             if (open[j] || !argTypes[j]) continue;   // a literal here, or a name resolved later
             const auto pt = info->signature[j + 1];
@@ -12788,7 +12788,7 @@ void TypeChecker::adaptGenericLiteralArgs(Node& expr, ISymbol name, TypeInfo::Co
     if (anyLit) {
         for (auto* g : callables.genericsIn(name, visibleHere())) {
             if (g->arity() != static_cast<int>(argTypes.size())) continue;
-            std::unordered_map<ISymbol, TypeInfo::ConstPointer> b;
+            FlatMap<ISymbol, TypeInfo::ConstPointer> b;
             // A constructor call names the type it builds, which binds the template's
             // parameters before any argument does: `Vf(0.5, 0.25)` with `using Vf = V<float>`
             // is `V<float>`'s constructor, so its literals are floats, as in `V<float>(0.5, 0.25)`.
@@ -15254,7 +15254,7 @@ bool TypeChecker::checkAsmConstraintRegs(const Node& stmt) {
 // than surfacing later as an IRGen exception.
 bool TypeChecker::checkAsmLocals(const Node& stmt) {
     const auto& data = stmt.asmBlock;
-    std::unordered_set<uint32_t> declaredLocals;
+    FlatSet<uint32_t> declaredLocals;
     for (const auto& L : data.locals) {
         const char* ts = L.typeName.c_str();
         const bool typeOk =
@@ -16111,7 +16111,7 @@ TypeInfo::ConstPointer TypeChecker::copiedType(TypeInfo::ConstPointer type) {
 }
 
 bool TypeChecker::inferArgument(TypeInfo::ConstPointer expected, TypeInfo::ConstPointer actual,
-                                std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+                                FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     // The raw kind, as inferSingleParam asks it: a `T&&` is not a by-value parameter.
     // A by-value `T` is a COPY of the argument -- unless T needs cleanup, which a by-value
     // parameter BORROWS (by address, writes reaching the caller): then T keeps the
@@ -16140,7 +16140,7 @@ bool TypeChecker::inferArgument(TypeInfo::ConstPointer expected, TypeInfo::Const
 }
 
 bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::ConstPointer actual,
-                                   std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+                                   FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     if (!expected || !actual) return false;
 
     // A parameter that names no type parameter binds nothing, so it accepts what the same
@@ -16247,7 +16247,7 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
         }
         const GenericTypeAlias* alias = types.genericTypeAliasOf(expected->genericBase, expected->module);
         if (!alias || !alias->target) return true;   // verified during substitution
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> aliasBindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> aliasBindings;
         if (!TypeRegistry::matchTypePattern(alias->target, actual, aliasBindings)) return true;
         for (size_t i = 0; i < expected->genericTypeArgs.size(); ++i) {
             auto it = aliasBindings.find(types.getTypeParam(i)->name);
@@ -16405,7 +16405,7 @@ bool TypeChecker::inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::Co
 
 bool TypeChecker::inferTypeParams(const TypeInfo::Signature& genericSig,
                                   const std::vector<TypeInfo::ConstPointer>& argTypes,
-                                  std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+                                  FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     // genericSig[0] = return type, genericSig[1..] = param types
     size_t paramCount = genericSig.size() - 1;
     if (paramCount == 1 && (!genericSig[1] || genericSig[1]->name == sym::TYPE_VOID)) {
@@ -16434,7 +16434,7 @@ bool TypeChecker::inferTypeParams(const TypeInfo::Signature& genericSig,
 
 bool TypeChecker::resolveComptimeSwitchStmt(
     std::vector<std::unique_ptr<Node>>& stmts, size_t i,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     auto& stmt = stmts[i];
     auto& switchExpr = *stmt->comptimeSwitch.expr;
     TypeInfo::ConstPointer switchType = resolveComptimeType(switchExpr, bindings);
@@ -16477,7 +16477,7 @@ bool TypeChecker::resolveComptimeSwitchStmt(
 
 void TypeChecker::substituteTypesInStatements(
     std::vector<std::unique_ptr<Node>>& stmts,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     ISymbol module) {
     for (size_t i = 0; i < stmts.size(); ) {
         auto& stmt = stmts[i];
@@ -16527,7 +16527,7 @@ void TypeChecker::substituteTypesInStatements(
 
 void TypeChecker::substituteTypesInNode(
     Node& node,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     ISymbol module) {
 
     switch (node.kind) {
@@ -16759,7 +16759,7 @@ void TypeChecker::substituteTypesInNode(
 // callers here (#switch, #assert, generic-body #if).
 TypeInfo::ConstPointer TypeChecker::resolveComptimeType(
     const Node& node,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     return ComptimeCondEval(callables, diag, visibleFn()).resolveType(node, bindings);
 }
 
@@ -16868,13 +16868,13 @@ bool TypeChecker::reportNoIndexOpFor(TypeInfo::ConstPointer base,
 // in, an assertion checked and removed. Every statement list is resolved so -- a block's, a
 // switch case's, a block expression's -- so the passes after the checker never meet one.
 bool TypeChecker::resolveStatementDirective(std::vector<std::unique_ptr<Node>>& stmts, size_t i) {
-    static const std::unordered_map<ISymbol, TypeInfo::ConstPointer> none;
+    static const FlatMap<ISymbol, TypeInfo::ConstPointer> none;
     return spliceResolvedComptimeIf(stmts, i, none) || resolveComptimeAssert(stmts, i, none);
 }
 
 bool TypeChecker::spliceResolvedComptimeIf(
     std::vector<std::unique_ptr<Node>>& stmts, size_t i,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     Node* stmt = stmts[i].get();
     if (stmt->kind != NodeKind::COMPTIME_IF || !stmt->comptimeIf.condition) return false;
     const int result = tryEvalComptimeCondition(*stmt->comptimeIf.condition, bindings);
@@ -16897,7 +16897,7 @@ bool TypeChecker::spliceResolvedComptimeIf(
 
 bool TypeChecker::resolveComptimeAssert(
     std::vector<std::unique_ptr<Node>>& stmts, size_t i,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     Node* stmt = stmts[i].get();
     if (stmt->kind != NodeKind::ASSERT_DIRECTIVE || !stmt->assertDirective.condition) return false;
     ComptimeCondEval evaluator(callables, diag, visibleFn());
@@ -16916,7 +16916,7 @@ bool TypeChecker::resolveComptimeAssert(
 
 int TypeChecker::tryEvalComptimeCondition(
     const Node& cond,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     return ComptimeCondEval(callables, diag, visibleFn()).evalCondition(cond, bindings);
 }
 
@@ -16933,7 +16933,7 @@ void TypeChecker::bindScopeBufferLens(Node& e) {
 }
 
 void TypeChecker::inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
-                                       const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+                                       const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     if (!e) return;
     if (e->kind == NodeKind::IDENTIFIER && e->identifier.explicitTypeArgs.empty() && depth > 0) {
         // A generic's value parameter, or a local, of the same name is the one meant.
@@ -16962,7 +16962,7 @@ void TypeChecker::inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
 
 std::pair<bool, int64_t> TypeChecker::foldComptimeConstant(
     const Node& expr,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     int64_t val = 0;
     // The parser typed every buffer it could name and folded every constant (bindNamedConstants);
     // an `auto` global's length (`int<len(TABLE)>`), and a constant made of one, need the type the
@@ -16976,7 +16976,7 @@ std::pair<bool, int64_t> TypeChecker::foldComptimeConstant(
 
 bool TypeChecker::resolveDeferredBufferSize(
     TypeInfo::ConstPointer& type,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     bool lastChance,
     ISymbol declName,
     const SourceLocation& loc) {
@@ -16997,7 +16997,7 @@ bool TypeChecker::resolveDeferredBufferSize(
 
 TypeInfo::ConstPointer TypeChecker::foldBufferLengths(
     TypeInfo::ConstPointer type,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     return types.foldBufferLengths(type, [&](const Node& e, int64_t& n) {
         const auto [ok, val] = foldComptimeConstant(e, bindings);
         n = val;
@@ -17198,7 +17198,7 @@ TypeChecker::ChosenGeneric TypeChecker::chooseGeneric(
         if (candidate->arity() != static_cast<int>(argTypes.size())) continue;  // arity mismatch
         if (operatorSide && candidate->isOperator() && candidate->fixity != *operatorSide) continue;
 
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> candidateBindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> candidateBindings;
         valueParamBindings_.clear();   // NTTP: fresh per candidate
         // Explicit arguments bind the leading type parameters before deduction,
         // which then checks the arguments against them (C++'s rule). A candidate
@@ -17384,7 +17384,7 @@ const Node* TypeChecker::specializedAstFor(CallableInfo* served) {
                 shaped = g && s && g->isConst() == s->isConst() && g->isRvalueRef() == s->isRvalueRef();
             }
             if (!shaped) continue;
-            std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+            FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
             valueParamBindings_.clear();
             if (!inferTypeParams(candidate->signature, args, bindings)) continue;
             chosen.generic = candidate;
@@ -17502,7 +17502,7 @@ TypeChecker::OverloadMatch TypeChecker::specializeGenericExplicit(
     // carried as a VALUE_CONST. Walking the arguments in source order and taking
     // the next slot of the matching kind therefore reconstructs the pairing for
     // any interleaving, because argument order must follow parameter order.
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
     std::vector<TypeInfo::ConstPointer> typeArgsOnly;
     size_t tpi = 0;
     size_t vpi = 0;
@@ -17555,8 +17555,8 @@ TypeChecker::OverloadMatch TypeChecker::specializeGenericExplicit(
 // decides whether the params-only mangle can tell two specializations apart
 // (see finalizeSpecialization's mangle disambiguation).
 static void collectTypeParamPtrs(TypeInfo::ConstPointer t,
-                                 std::unordered_set<const TypeInfo*>& out,
-                                 std::unordered_set<const TypeInfo*>& seen) {
+                                 FlatSet<const TypeInfo*>& out,
+                                 FlatSet<const TypeInfo*>& seen) {
     if (!t) return;
     t = t->unwrap();
     if (t->kind == TypeInfo::Kind::TYPE_PARAM) { out.insert(t); return; }
@@ -17616,7 +17616,7 @@ void rewriteStructCasts(Node& node) {
 std::unique_ptr<Node> TypeChecker::buildSpecializedAst(
     CallableInfo* generic,
     TypeInfo::ConstPointer funcType,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
 
     ISymbol name = generic->name;
     ISymbol genericModule = generic->module;
@@ -17704,7 +17704,7 @@ ISymbol TypeChecker::specializationMangledName(
     // working name otherwise.
     bool hasUnreachableTypeParam = false;
     if (generic->signature.size() >= 2) {
-        std::unordered_set<const TypeInfo*> paramTPs, seen;
+        FlatSet<const TypeInfo*> paramTPs, seen;
         for (size_t i = 1; i < generic->signature.size(); ++i)
             collectTypeParamPtrs(generic->signature[i], paramTPs, seen);
         // The bound type params are the interned placeholders $0..$n-1, which is
@@ -17845,7 +17845,7 @@ void TypeChecker::checkSpecializedBody(
     CallableInfo* generic,
     CallableInfo* specializedCallable,
     TypeInfo::ConstPointer funcType,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     Node* specializedAst) {
 
     ISymbol genericModule = generic->module;
@@ -18030,7 +18030,7 @@ void TypeChecker::queueSpecialization(CallableInfo* specializedCallable,
 
 // `generic`'s signature at `bindings`: what a specialization will be, known without one.
 TypeInfo::Signature TypeChecker::specializedSignature(
-    CallableInfo* generic, const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    CallableInfo* generic, const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     TypeInfo::Signature sig;
     for (auto t : generic->signature)
         sig.push_back(types.substituteType(t, bindings, generic->module, &valueParamBindings_));
@@ -18038,7 +18038,7 @@ TypeInfo::Signature TypeChecker::specializedSignature(
 }
 
 TypeChecker::BuiltSpecialization TypeChecker::buildSpecialization(
-    CallableInfo* generic, const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    CallableInfo* generic, const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     BuiltSpecialization built;
     callables.types().ensureGenericBody(generic->genericAst);   // an imported body decodes here
     built.signature = specializedSignature(generic, bindings);
@@ -18050,7 +18050,7 @@ TypeChecker::BuiltSpecialization TypeChecker::buildSpecialization(
 TypeChecker::OverloadMatch TypeChecker::finalizeSpecialization(
     CallableInfo* generic,
     const std::vector<TypeInfo::ConstPointer>& concreteTypes,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
 
     ISymbol genericModule = generic->module;
     auto* astTemplate = generic->genericAst;

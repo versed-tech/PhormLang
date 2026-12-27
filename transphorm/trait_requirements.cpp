@@ -1,13 +1,14 @@
 // Traits declared by the functions they need (trait_requirements.h): the registry's side.
 #include <transphorm/trait_requirements.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/type_registry.h>
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 
 void CallableRegistry::registerTraitRequirements(TraitRequirements requirements) {
@@ -24,7 +25,7 @@ void CallableRegistry::registerTraitRequirements(TraitRequirements requirements)
 // not wait for the specialization: that is registered only once something calls it.
 static bool servesType(TypeInfo::ConstPointer bound, TypeInfo::ConstPointer type) {
     if (bound == type) return true;
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
     return bound->hasUnresolvedTypeParams() && TypeRegistry::matchTypePattern(bound, type, bindings);
 }
 

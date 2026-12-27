@@ -1,5 +1,6 @@
 #pragma once
 #include <inphorm/color_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // NUM_XMM_REGS: the vector class's first colour
 
 #include <transphorm/ir_instruction.h>   // Instruction, InstrVec
@@ -41,8 +42,6 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 struct InvariantArgSlots;   // cfg/transforms/invariant_arg_slots.h
@@ -562,6 +561,6 @@ public:
     bool deferVerify_ = false;   // pipeline verifies once on the FINAL allocation instead
     PreSpillSnapshot reconPreSpillIr_;
     VRegToVReg reconFreshToOrig_;
-    std::unordered_map<VReg, int32_t> reconEntrySlots_;   // spiller's deferred entry stores
+    VRegMap<int32_t> reconEntrySlots_;   // spiller's deferred entry stores
 };
 

@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/call_split.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -16,7 +20,6 @@
 #include <transphorm/cfg/transforms/ssa_rename.h>
 
 #include <functional>
-#include <unordered_map>
 #include <vector>
 
 
@@ -57,7 +60,7 @@ CallSplitStats applyCallSplits(CFG& cfg, AnalysisManager& am) {
     // XMM set is handled by its own path, so splitting there would add copies
     // against a budget that is not the one under pressure.
     VRegSet participating;
-    std::unordered_map<CFGBlock*, std::vector<PendingCopy>> pending;
+    FlatMap<CFGBlock*, std::vector<PendingCopy>> pending;
 
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -121,7 +124,7 @@ CallSplitStats applyCallSplits(CFG& cfg, AnalysisManager& am) {
     // keep `paramVirtRegs` / `hiddenRetPtrVReg` in step, exactly as the
     // spiller's reconstruction does -- minus the spill-slot bookkeeping, which
     // has no meaning here: a split produces a register copy, never a slot.
-    std::unordered_map<VReg, std::function<void(VReg)>> paramUpdaters;
+    VRegMap<std::function<void(VReg)>> paramUpdaters;
     for (size_t i = 0; i < fn->paramVirtRegs.size(); ++i) {
         VReg orig = fn->paramVirtRegs[i];
         if (!x64::isVirtualReg(orig)) continue;

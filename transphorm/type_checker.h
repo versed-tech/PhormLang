@@ -1,5 +1,7 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>  // includes callable_registry.h
 #include <transphorm/borrow_infer.h>   // BorrowBody (held by value)
 #include <transphorm/callable_registry.h>   // InlinePrice (held by value)
@@ -14,7 +16,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -77,7 +78,7 @@ struct UfcsRecord {
 
 class TypeChecker {
 public:
-    using MapType = std::unordered_map<ISymbol, TypeInfo::ConstPointer>;
+    using MapType = FlatMap<ISymbol, TypeInfo::ConstPointer>;
     using StringType = MapType::key_type;
 
     Runtime& owner_;            // the compile this checks; its comptime generator pipelines through it
@@ -91,22 +92,22 @@ public:
         // Names declared here AS FUNCTIONS (a function, coroutine, actor or extern declaration),
         // not as variables: a parameter or local of function_ptr type is a different binding,
         // however its type compares with a same-named function's (bindsFunction).
-        std::unordered_set<ISymbol> functions;
+        FlatSet<ISymbol> functions;
         // Each moved variable and where its first move is, which a later use's error points at.
-        std::unordered_map<ISymbol, SourceLocation> movedVariables;
+        FlatMap<ISymbol, SourceLocation> movedVariables;
         // Names declared here as a container-for's BINDING (`for c : p`): a cursor into the
         // container, so passing one where a `u8*` is wanted hands over the container's own
         // slot. Refused at the call (validateAutoRefArgs).
-        std::unordered_set<ISymbol> forEachBindings;
+        FlatSet<ISymbol> forEachBindings;
         // Names declared here as a by-value PARAMETER whose type needs cleanup: a borrow of
         // the caller's value (reference ch06), which outlives the return. Recorded from the
         // DECLARED type, since a `T&&` parameter's symbol is its referent type T.
-        std::unordered_set<ISymbol> borrowedParams;
+        FlatSet<ISymbol> borrowedParams;
         // The local declarations (`T x ...;`) checked in this scope, by name: which node, and
         // its hygienic scope set. A second declaration of a name in one scope is refused
         // (checkVarDecl) -- unless its scope set differs (a macro's expansion is its own) or it
         // is the same node checked again.
-        std::unordered_map<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> localDecls;
+        FlatMap<ISymbol, std::vector<std::pair<const Node*, ScopeSet>>> localDecls;
         // A LOOKUP BARRIER: `lookup` stops here instead of walking on to the
         // scopes outside. Set for the scope a GENERIC or INLINE body is
         // re-checked in, because that body is being checked at its
@@ -245,7 +246,7 @@ public:
         ISymbol originalName;           // Original module name
         ISymbol alias;                  // Alias (or same as originalName if no alias)
     };
-    std::unordered_map<ISymbol, ImportedModule> importedModules_;
+    FlatMap<ISymbol, ImportedModule> importedModules_;
 
     // See setComptimeBaseIR -- parent IR seeding the comptime eval's data
     // segments; null when there is none.
@@ -273,7 +274,7 @@ public:
     void finalizeComptimeEvals();
     // The other modules whose code this unit's comptime evals ran (IR::comptimeRanModules),
     // gathered as the sandbox is torn down: the unit's pmod records their source hashes.
-    std::unordered_set<ISymbol> comptimeRanModules_;
+    FlatSet<ISymbol> comptimeRanModules_;
     // `buildsQueuedLifecycle`: the evaluator builds the destructors and copies the registry has
     // queued, for want of a module IR that holds them; else only what its code calls or drops.
     void startComptimeContext(Program& prefix, bool buildsQueuedLifecycle);
@@ -285,16 +286,16 @@ public:
 
     // Track unqualified function names -> set of modules that define them
     // If set has 1 entry: can use unqualified. If >1: must qualify (ambiguous).
-    using ModuleSet = std::unordered_set<ISymbol>;
-    std::unordered_map<ISymbol, ModuleSet> importedFunctionModules_;
+    using ModuleSet = FlatSet<ISymbol>;
+    FlatMap<ISymbol, ModuleSet> importedFunctionModules_;
     // Each imported global by name, unqualified and qualified: its module and its type as
     // declared, in import order. The global scope holds one binding per name, this unit's own
     // globals among them, so a body written in another module looks its globals up here
     // (transportedGlobal).
-    std::unordered_map<ISymbol, std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>> importedGlobals_;
+    FlatMap<ISymbol, std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>> importedGlobals_;
 
     // Exported symbols (for serialization)
-    using SymbolSet = std::unordered_set<ISymbol>;
+    using SymbolSet = FlatSet<ISymbol>;
     struct Exports {
         SymbolSet callables;  // Functions and operators (unified like CallableRegistry)
         SymbolSet structs;
@@ -386,7 +387,7 @@ public:
     // The names a closure or coroutine literal here may CAPTURE: what `lookup`
     // would find in a non-global scope, innermost binding winning. A global is
     // never captured; the body reaches it directly, as a function's does.
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> capturableBindings() const;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> capturableBindings() const;
 
     // Set-of-scopes lookup. Returns the type of
     // the binding whose scope set is a SUBSET of `refScopeSet` AND has
@@ -437,7 +438,7 @@ public:
                           const VisibleSet& scope) const;
     // Every open scope's moved set, outermost first: what a branch is checked from, and what
     // the branches that fall through are merged back into (checkIfStmt).
-    using MovedState = std::vector<std::unordered_map<ISymbol, SourceLocation>>;
+    using MovedState = std::vector<FlatMap<ISymbol, SourceLocation>>;
     MovedState movedState() const;
     void restoreMoved(const MovedState& state);
     void mergeMoved(const MovedState& state);
@@ -492,7 +493,7 @@ public:
     const VisibleSet* askingScope();
     // Beside it, each transported body's type parameters by the names its source uses (empty
     // for an inline): what a macro's text inside that body may name (g_comptimeTypeScope).
-    std::vector<std::unordered_map<ISymbol, TypeInfo::ConstPointer>> transportedTypeScope_;
+    std::vector<FlatMap<ISymbol, TypeInfo::ConstPointer>> transportedTypeScope_;
     // visibleHere, handed to the comptime evaluator (which asks only if a name needs it).
     VisibleModulesFn visibleFn();
 
@@ -513,12 +514,12 @@ public:
 
     // Get imported module interfaces (for IRGen to add globals)
     // The other modules whose code this unit's comptime evals ran; complete once the check is done.
-    const std::unordered_set<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
+    const FlatSet<ISymbol>& comptimeRanModules() const { return comptimeRanModules_; }
     ISymbol unitModule() const { return unitModule_; }
     // Runtime::runRegistryHooks' side: the unit's own handlers, and an evaluator running `runs`.
     const Program* ownHookCode() const { return ownHookCode_.get(); }
     void runRegistryHandlers(const std::vector<HookRun>& runs, const Program* ownCode);
-    const std::unordered_map<ISymbol, ImportedModule>& getImportedModules() const {
+    const FlatMap<ISymbol, ImportedModule>& getImportedModules() const {
         return importedModules_;
     }
 
@@ -653,7 +654,7 @@ public:
 
     // Enum switches with no `default` that cover every variant: no tag leaves them
     // without taking a case. Filled by checkSwitchStmt, read by canCompleteNormally.
-    std::unordered_set<const Node*> exhaustiveSwitches_;
+    FlatSet<const Node*> exhaustiveSwitches_;
 
     // Each macro expansion's use site, with what generated it. Code a handler built has no
     // position of its own and is located there, so a warning at exactly such a site is about
@@ -661,7 +662,7 @@ public:
     std::vector<std::pair<SourceLocation, Strng>> expansionSites_;
     // Top-level statements an expansion spliced in and already checked (checkTopLevelSplice):
     // the top-level walk passes over them rather than checking each twice.
-    std::unordered_set<const Node*> checkedSplices_;
+    FlatSet<const Node*> checkedSplices_;
     void spliceIntoProgram(Program& program, size_t i, std::vector<std::unique_ptr<Node>>& spliced);
     void noteExpansionSite(const Node& sourceExpr, const SourceLocation& useSite);
     void warn(const Strng& msg, const SourceLocation& loc, const Strng& suggestion);
@@ -675,7 +676,7 @@ public:
     // Their callables, with their declarations, until each is measured. A body measured before
     // the pass (a specialization made during the check) measures the pending ones it calls
     // first (measurePendingCallees); a price meeting one says so (inline-size-probe).
-    std::unordered_map<const CallableInfo*, const Node*> inlineFactsPending_;
+    FlatMap<const CallableInfo*, const Node*> inlineFactsPending_;
     bool inlineFactsPending(const CallableInfo* callee) const;
     // Every declaration under `roots` dropped from deferredInlineFacts_ and inlineFactsPending_:
     // the fragment is about to be freed (a splice that failed to check).
@@ -684,7 +685,7 @@ public:
     // The call-graph cycle being measured, each member with whether it is keyword `#inline`. A
     // call to another member is recursion: priced as a call and counted as surviving, whichever
     // member is measured first.
-    std::unordered_map<const CallableInfo*, bool> inlineCycle_;
+    FlatMap<const CallableInfo*, bool> inlineCycle_;
     void measureInlineFacts(const Node& fn);
     // An exported hot-only body's private callees, declared to importers so the body travels.
     void declareReachableFromTransport(const Node& fn, InlineSizeFacts& facts);
@@ -1022,7 +1023,7 @@ public:
                              size_t sigOffset);
     // The VAR_DECLs a container-for desugar synthesized as its binding; checking one records
     // its name in the scope's forEachBindings.
-    std::unordered_set<const Node*> forEachBindingDecls_;
+    FlatSet<const Node*> forEachBindingDecls_;
     // `name` as visible here is a container-for binding (the innermost scope declaring it).
     bool isForEachBinding(ISymbol name) const;
 
@@ -1167,16 +1168,16 @@ public:
     // Struct declarations whose buffer field lengths have had their last chance to fold:
     // checkStructDecl runs once in registration and again as a statement, and a length that
     // does not fold is reported once.
-    std::unordered_set<const Node*> structBufferLengthsChecked_;
-    std::unordered_set<const Node*> structFieldNamesChecked_;   // a repeated field is reported once
+    FlatSet<const Node*> structBufferLengthsChecked_;
+    FlatSet<const Node*> structFieldNamesChecked_;   // a repeated field is reported once
     // Auto globals with a literal-only initializer, deduced in registerDeclarations, so a
     // later declaration sees their type; the statement pass does not check them again.
-    std::unordered_set<const Node*> globalsCheckedEarly_;
+    FlatSet<const Node*> globalsCheckedEarly_;
     // The unit's `const` globals with an initializer, by name, and each identifier the checker
     // resolved to one of them (not a local or parameter of the same name): the flow warnings
     // fold a loop bound through these.
-    std::unordered_map<ISymbol, const Node*> constGlobalInits_;
-    std::unordered_map<const Node*, const Node*> constGlobalRefs_;
+    FlatMap<ISymbol, const Node*> constGlobalInits_;
+    FlatMap<const Node*, const Node*> constGlobalRefs_;
     void processPendingCtorDtorSpecializations();
 
     // An `#inline` callee whose body returns through `#return_type` (`!` does: it returns the
@@ -1191,7 +1192,7 @@ public:
     // What a `return` here must produce: the `#run` block's, the closure's, or the function's
     // return type; nullptr where none is known yet (a `#run` block before its first return).
     TypeInfo::ConstPointer enclosingReturnType() const;
-    std::unordered_map<const CallableInfo*, bool> returnsThroughCaller_;
+    FlatMap<const CallableInfo*, bool> returnsThroughCaller_;
 
     // A struct or enum a decorator has yet to finish, by the name it is declared under in
     // `unit`. A NAME rather than a type: a decorated generic is a template, and what gets
@@ -1626,11 +1627,11 @@ public:
     // arguments in declaration order, with valueParamBindings_ left as its. generic null: none deduces.
     struct ChosenGeneric {
         CallableInfo* generic = nullptr;
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
         std::vector<TypeInfo::ConstPointer> concreteTypes;
         // valueParamBindings_ as the choice left it, for a specialization made later
         // (realizeCandidate) after other choices have replaced it.
-        std::unordered_map<size_t, int64_t> valueBindings;
+        FlatMap<size_t, int64_t> valueBindings;
         // Other modules' generics that fit exactly as well: with one, an unqualified use is
         // ambiguous. Each has no ties of its own.
         std::vector<ChosenGeneric> ties;
@@ -1651,7 +1652,7 @@ public:
                              std::vector<OverloadCandidate>& candidates);
     // `generic`'s signature under `bindings` (and valueParamBindings_), without specializing.
     TypeInfo::Signature specializedSignature(
-        CallableInfo* generic, const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+        CallableInfo* generic, const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     ChosenGeneric chooseGeneric(ISymbol name, const std::vector<TypeInfo::ConstPointer>& argTypes,
                                 TypeInfo::ConstPointer expectedReturnType, const VisibleSet& scope,
                                 std::optional<Fixity> operatorSide,
@@ -1664,7 +1665,7 @@ public:
         std::unique_ptr<Node> ast;
     };
     BuiltSpecialization buildSpecialization(CallableInfo* generic,
-                                            const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                                            const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // A specialization whose body another compile built (served: no AST of it here), its checked
     // type-substituted AST built again from the template whose substitution is its signature, and
     // kept by the registry: what a compile that must generate it once more builds from (an
@@ -1676,13 +1677,13 @@ public:
     // they've computed `bindings` and `concreteTypes`.
     OverloadMatch finalizeSpecialization(CallableInfo* generic,
                                          const std::vector<TypeInfo::ConstPointer>& concreteTypes,
-                                         const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                                         const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // finalizeSpecialization phase: the cache key -- the type args plus one VALUE_CONST per bound value param.
     std::vector<TypeInfo::ConstPointer> specializationKey(const Node* astTemplate,
                                                           const std::vector<TypeInfo::ConstPointer>& concreteTypes);
     // finalizeSpecialization phase: the clone of the template with types substituted and value params realised as consts.
     std::unique_ptr<Node> buildSpecializedAst(CallableInfo* generic, TypeInfo::ConstPointer funcType,
-                                              const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                                              const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // finalizeSpecialization phase: the name the specialization registers under, and in
     // `typeArgsInName` whether it had to carry the type arguments (CallableInfo::typeArgsInName).
     ISymbol specializationMangledName(CallableInfo* generic,
@@ -1698,7 +1699,7 @@ public:
     // finalizeSpecialization phase: type-check the specialized body in the template module's context.
     void checkSpecializedBody(CallableInfo* generic, CallableInfo* specializedCallable,
                               TypeInfo::ConstPointer funcType,
-                              const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+                              const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
                               Node* specializedAst);
     // finalizeSpecialization phase: decide whether the specialization inlines and stamp its size facts.
     void chooseSpecializationInline(CallableInfo* generic, CallableInfo* specializedCallable,
@@ -1709,13 +1710,13 @@ public:
                              std::unique_ptr<Node> specializedAst);
     bool inferTypeParams(const TypeInfo::Signature& genericSig,
                          const std::vector<TypeInfo::ConstPointer>& argTypes,
-                         std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                         FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     bool inferSingleParam(TypeInfo::ConstPointer expected, TypeInfo::ConstPointer actual,
-                          std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                          FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // One parameter against its argument, at the top: a by-value type parameter binds the
     // type of a COPY of the argument (copiedType).
     bool inferArgument(TypeInfo::ConstPointer expected, TypeInfo::ConstPointer actual,
-                       std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                       FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // The type of a COPY of a `type` value (an `auto` variable, a by-value generic
     // parameter): its top-level const dropped, unless a copy constructor on the way refuses
     // a const source (TypeRegistry::copyMayDropConst).
@@ -1727,18 +1728,18 @@ public:
     // way: the arguments of `OMapNode<$0,$1>` are `$0` and `$1`, leaves, not the
     // node type again.)
     void substituteTypesInNode(Node& node,
-                               const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+                               const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
                                ISymbol module);
     // Resolve a comptime type reference (IDENTIFIER or module.Type) using generic
     // bindings and the type registry. Returns nullptr if not found.
     TypeInfo::ConstPointer resolveComptimeType(
         const Node& node,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // Compile-time if: evaluate type comparisons and boolean expressions during specialization.
     // Returns 1 (true), 0 (false), or -1 (not evaluable).
     int tryEvalComptimeCondition(const Node& cond,
-                                 const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                                 const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // `expr` indexes a const `base` whose `operator []` has no const overload: named as that
     // gap, not as "not subscriptable".
@@ -1752,7 +1753,7 @@ public:
     // a comptime #if is a transparent conditional, so its declarations stay visible to the
     // statements after it). False, nothing changed, when it does not resolve.
     bool spliceResolvedComptimeIf(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
-                                  const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                                  const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // The `#if` or `#assert` at stmts[i] of any statement list (a block's, a switch case's, a
     // block expression's) resolved in place; false, nothing changed, when it is neither or
     // does not resolve.
@@ -1761,18 +1762,18 @@ public:
     // expression's): substitute each statement, then splice/prune the comptime #if / #switch /
     // #assert statements that now resolve.
     void substituteTypesInStatements(std::vector<std::unique_ptr<Node>>& stmts,
-                                     const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+                                     const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
                                      ISymbol module);
     // A statement-list `#switch (TYPE)` at stmts[i] whose scrutinee resolves here: replaced by
     // the matching case's (or the default's) statements as a block, or removed when no case
     // matches. False, nothing changed, when the scrutinee does not resolve.
     bool resolveComptimeSwitchStmt(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
-                                   const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                                   const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     // A statement-list `#assert` at stmts[i] whose condition evaluates here: reported when it
     // fails, and removed (it is compile-time only). False, nothing changed, when it does not
     // evaluate.
     bool resolveComptimeAssert(std::vector<std::unique_ptr<Node>>& stmts, size_t i,
-                               const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                               const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // The STRICT sibling of ComptimeCondEval::evalExpr, for a context that needs a real
     // constant rather than a condition. An identifier naming nothing makes this
@@ -1789,10 +1790,10 @@ public:
     // its place (`LEG_COUNT` of `const size_t LEG_COUNT = len(LEGS)`, LEGS an auto global, typed
     // only by the checker), to `depth` names deep; a name `bindings` binds is left to it.
     void inlineScopeConstants(std::unique_ptr<Node>& e, int depth,
-                              const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                              const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
     std::pair<bool, int64_t> foldComptimeConstant(
         const Node& expr,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // Fold a deferred buffer size onto the declaration that carries it, rebuilding
     // the concrete buffer type. ONE implementation for every site that needs it --
@@ -1804,7 +1805,7 @@ public:
     // line and must report. Returns false ONLY when it reported an error.
     bool resolveDeferredBufferSize(
         TypeInfo::ConstPointer& type,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         bool lastChance,
         ISymbol declName,
         const SourceLocation& loc);
@@ -1813,7 +1814,7 @@ public:
     // this scope, its elements' included. One that does not fold stays as it is.
     TypeInfo::ConstPointer foldBufferLengths(
         TypeInfo::ConstPointer type,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // NTTP value-param bindings channel: value-param index -> bound
     // integral value. Transient per generic candidate in
@@ -1822,14 +1823,14 @@ public:
     // concrete buffer, read by substituteType to fold `T<N>` → `T<count>`.
     // A member (not threaded through signatures) so substituteType /
     // inferSingleParam need no extra parameter.
-    std::unordered_map<size_t, int64_t> valueParamBindings_;
+    FlatMap<size_t, int64_t> valueParamBindings_;
 
     // Callables taken as a function-pointer VALUE (address-take) during this
     // check. An inlinable spec is kept AST-only, but a function
     // pointer cannot inline — it needs a real body. After the check,
     // reconcileAddressTakenSpecs() promotes any address-taken, still-bodyless
     // inlinable spec into the pending-compile queue.
-    std::unordered_set<const CallableInfo*> functionRefDemand_;
+    FlatSet<const CallableInfo*> functionRefDemand_;
     void recordFunctionRefDemand(CallableInfo* ci);
     void reconcileAddressTakenSpecs();
 

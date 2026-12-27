@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/copy_prop.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>    // CFG_PASS_TIME : the pass's phases
 #include <transphorm/ir_access.h>
@@ -20,8 +23,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -60,7 +61,7 @@ std::vector<DependencyRunner> CopyPropagation::dependencies() {
 // only, so they hold for the whole pass). A scan of the range per query would be quadratic
 // in a long block, a copy at its top read near its bottom.
 struct CopyPropCallIndex {
-    std::unordered_map<const CFGBlock*, std::vector<size_t>> positions;
+    FlatMap<const CFGBlock*, std::vector<size_t>> positions;
     bool inRange(CFGBlock* b, size_t from, size_t to);
 };
 
@@ -85,7 +86,7 @@ bool CopyPropCallIndex::inRange(CFGBlock* b, size_t from, size_t to) {
 // propagation spent in math.powf_rare at -O2 (2026-11-08).
 struct CopyPropLiveIndex {
     struct Event { uint32_t pos; bool isDef; };
-    std::unordered_map<const CFGBlock*, std::unordered_map<VReg, std::vector<Event>>> events;
+    FlatMap<const CFGBlock*, VRegMap<std::vector<Event>>> events;
     bool isLiveBefore(const CFGBlock* b, size_t idx, VReg v);
 };
 
@@ -143,7 +144,7 @@ static bool crossesFullClobberCall(CopyPropCallIndex& calls, CFGBlock* defBlock,
     if (callInRange(useBlock, 0, useIdx)) return true;
 
     // Every block strictly between, by forward walk from the copy's successors.
-    std::unordered_set<CFGBlock*> seenBlk;
+    FlatSet<CFGBlock*> seenBlk;
     std::vector<CFGBlock*> work;
     if (defBlock) for (CFGBlock* s : defBlock->successors) work.push_back(s);
     while (!work.empty()) {
@@ -187,8 +188,8 @@ bool copyPropZeroLeaToCopy(CFG& cfg) {
 }
 
 // Build map: defId -> copy source VReg (for COPY definitions)
-std::unordered_map<size_t, VReg> copyPropBuildCopySourceMap(CFG& cfg, const ReachingDefsResult& rda) {
-    std::unordered_map<size_t, VReg> defToCopySource;
+FlatMap<size_t, VReg> copyPropBuildCopySourceMap(CFG& cfg, const ReachingDefsResult& rda) {
+    FlatMap<size_t, VReg> defToCopySource;
     size_t fpMoves = 0;   // movsd / movss taken as value copies (valueCopySource)
     for (const auto& def : rda.definitions()) {
         if (!def.block->reachable) continue;
@@ -279,7 +280,7 @@ static bool copyPropRewrites(const Instruction& in, const VReg& u, bool liveSour
 // has anything to protect. Taken where one value has two or more of them, which become one
 // name: a table's rows each copy the constants they share, and held apart the live set at the
 // table's allocation was the row count.
-static std::unordered_set<VReg> copyPropRetired(const CFG& cfg, const ReachingDefsResult& rda, bool liveSource) {
+static VRegSet copyPropRetired(const CFG& cfg, const ReachingDefsResult& rda, bool liveSource) {
     struct Copy {
         VReg source;
         const CFGBlock* block;
@@ -287,7 +288,7 @@ static std::unordered_set<VReg> copyPropRetired(const CFG& cfg, const ReachingDe
         const char* kept;   // why it cannot be retired
         VReg root;
     };
-    std::unordered_map<VReg, Copy> copies;
+    VRegMap<Copy> copies;
     std::vector<VReg> order;
     // The one real definition of v, null for none (a parameter); false for more than one.
     auto onlyDef = [&](VReg v, const Definition*& def) {
@@ -314,7 +315,7 @@ static std::unordered_set<VReg> copyPropRetired(const CFG& cfg, const ReachingDe
             order.push_back(ins[i].rd);
         }
     }
-    std::unordered_set<VReg> retired;
+    VRegSet retired;
     if (copies.size() < 2) return retired;
     for (const auto& b : cfg.blocks) {
         if (!b->reachable || !b->irBlock) continue;
@@ -330,7 +331,7 @@ static std::unordered_set<VReg> copyPropRetired(const CFG& cfg, const ReachingDe
             });
     }
     // A copy of a retired copy is a copy of what that one names; it comes later in its block.
-    std::unordered_map<VReg, size_t> names;
+    VRegMap<size_t> names;
     for (VReg v : order) {
         Copy& c = copies.at(v);
         if (c.kept) continue;
@@ -353,7 +354,7 @@ static std::unordered_set<VReg> copyPropRetired(const CFG& cfg, const ReachingDe
 struct CopyPropRun {
     CFG& cfg;
     const ReachingDefsResult& rda;
-    const std::unordered_map<size_t, VReg>& defToCopySource;
+    const FlatMap<size_t, VReg>& defToCopySource;
     CopyPropCallIndex calls{};
     bool liveSource = false;
     bool limitThisFn = false;
@@ -365,7 +366,7 @@ struct CopyPropRun {
     bool modified = false;
     size_t propagations = 0;
     CopyPropLiveIndex live{};
-    std::unordered_set<VReg> retired{};   // copyPropRetired
+    VRegSet retired{};   // copyPropRetired
 };
 
 bool CopyPropagation::run(CFG& cfg, AnalysisManager& am) {
@@ -407,7 +408,7 @@ bool CopyPropagation::run(CFG& cfg, AnalysisManager& am) {
     phase.emplace("CopyProp::Prepare");
     bool modified = copyPropZeroLeaToCopy(cfg);
 
-    const std::unordered_map<size_t, VReg> defToCopySource = copyPropBuildCopySourceMap(cfg, rda);
+    const FlatMap<size_t, VReg> defToCopySource = copyPropBuildCopySourceMap(cfg, rda);
     phase.emplace("CopyProp::Propagate");
 
     CopyPropRun r{cfg, rda, defToCopySource, {}, liveSource, limitThisFn, skipThisFn,

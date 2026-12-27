@@ -15,12 +15,14 @@
 // Note: Parameter tracking is simplified since IRGen uses virtual registers.
 // CC Lowering handles the physical register mapping.
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analyses/reachability.h>
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 
-#include <unordered_map>
-#include <unordered_set>
 
 
 // Escape state for a variable
@@ -46,7 +48,7 @@ struct VarEscapeInfo {
 
 // Result of escape analysis
 struct EscapeInfo {
-    std::unordered_map<VReg, VarEscapeInfo> varInfo;
+    VRegMap<VarEscapeInfo> varInfo;
 
     // FRAME SLOTS WHOSE ADDRESS LEFT THE FUNCTION. The map above answers escape for
     // VALUES; this answers it for stack OBJECTS, which is a different question and
@@ -60,7 +62,7 @@ struct EscapeInfo {
     // place a proof can see it. MemorySSA fills it and both MemorySSA's clobber walk
     // and LICM's store promotion pass this same object (`mssa.escInfo`), so one
     // assignment reaches both.
-    std::unordered_set<int32_t> escapedFrameSlots;
+    FlatSet<int32_t> escapedFrameSlots;
 
     // AN EMPTY `escapedFrameSlots` IS AMBIGUOUS: "nothing escaped" and "never
     // computed" are the same set, and reading the second as the first would prove
@@ -73,7 +75,7 @@ struct EscapeInfo {
     // fact that exactly ONE call writes such a slot, which is what lets a load be
     // hoisted past every OTHER call. Published here for the same reason as the set
     // above -- `alias()` receives an `EscapeInfo*` and nothing else.
-    std::unordered_set<int32_t> sretOnlySlots;
+    FlatSet<int32_t> sretOnlySlots;
 
     // Conservative when unknown, which is the only safe default here.
     bool frameSlotEscapes(int32_t slot) const {
@@ -122,7 +124,7 @@ struct EscapeInfo {
     }
     // Every vreg the slot-escape derivation found holding an address derived from a
     // frame slot, and that slot (MemorySSA's `slotOfAddr`).
-    std::unordered_map<VReg, int32_t> slotDerivedAddrs;
+    VRegMap<int32_t> slotDerivedAddrs;
 
     // Query methods
     EscapeState getState(VReg virtReg) const {

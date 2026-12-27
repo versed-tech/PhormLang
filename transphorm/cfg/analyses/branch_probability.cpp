@@ -1,5 +1,9 @@
 #include <transphorm/cfg/analyses/branch_probability.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>
 #include <transphorm/phorm_flags.h>
@@ -10,7 +14,6 @@
 #include <transphorm/cfg/cfg_debug.h>            // CFG_DEBUG_PRINT
 #include <transphorm/cfg/transforms/dominating_condition.h>   // findGuardTail
 
-#include <unordered_map>
 #include <cstdio>
 #include <cmath>
 
@@ -111,10 +114,10 @@ void assignTwoGroupProb(CFGBlock* B, const std::vector<bool>& hot,
 struct BranchProbRun {
     CFG& cfg;
     // Memoize the scan-loop classification per loop (O(loop-size) each).
-    std::unordered_map<const LoopInfo*, bool> scanMemo = {};
+    FlatMap<const LoopInfo*, bool> scanMemo = {};
     // Each register's single instruction writing it as `rd` (null: more than one), built on
     // the first compare that asks; an analysis edits nothing, so the pointers hold.
-    std::unordered_map<VReg, const Instruction*> byRd = {};
+    VRegMap<const Instruction*> byRd = {};
     bool rdIndexed = false;
 
     bool isScanLoop(const LoopInfo* L);

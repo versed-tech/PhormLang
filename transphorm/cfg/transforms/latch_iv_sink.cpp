@@ -1,7 +1,10 @@
 #include <transphorm/cfg/transforms/latch_iv_sink.h>
 
 #include <inphorm/instr_table.h>   // rflag::ALL
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>      // x64::isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -15,8 +18,6 @@
 
 #include <algorithm>
 #include <set>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // Flags on entry to `b`: true when every flag is written before any is read.
@@ -55,8 +56,8 @@ struct IvSinkCand { LoopInfo* L; size_t pi; size_t k; };
 // far as a candidate can ever go -- and it leaves the group at the end of the block in its
 // original relative order.
 static bool trySinkCand(Function* fn, const IvSinkCand& c,
-                        const std::unordered_map<VReg, IvSinkDefSite>& defOf,
-                        std::unordered_set<VReg>& sunk, CFGBlock*& read, CFGBlock*& sank) {
+                        const VRegMap<IvSinkDefSite>& defOf,
+                        VRegSet& sunk, CFGBlock*& read, CFGBlock*& sank) {
     read = nullptr;
     sank = nullptr;
     LoopInfo* Lp = c.L;
@@ -160,7 +161,7 @@ static bool trySinkCand(Function* fn, const IvSinkCand& c,
         if (onlyThere && !InstrAccess::readsFlag(prev, *fn, rflag::ALL)) --sinkAt;
     }
     std::vector<size_t> group{at};
-    std::unordered_set<VReg> moving{arg};
+    VRegSet moving{arg};
     for (size_t j = at + 1; j < sinkAt; ++j) {
         const Instruction& mid = ins[j];
         bool stop = InstrAccess::getDef(mid) == phiRes;
@@ -240,7 +241,7 @@ bool LatchIvSink::run(CFG& cfg, AnalysisManager& am) {
     if (!fn) return false;
     am.getResult<LoopAnalysis>(cfg);
 
-    std::unordered_map<VReg, IvSinkDefSite> defOf;
+    VRegMap<IvSinkDefSite> defOf;
     for (auto& bp : cfg.blocks) {
         CFGBlock* b = bp.get();
         if (!b->reachable || !b->irBlock) continue;
@@ -270,8 +271,8 @@ bool LatchIvSink::run(CFG& cfg, AnalysisManager& am) {
     // Bounded by the number of loop-carried updates in the function, structurally:
     // `sunk` gains one vreg on every successful sink and a vreg is never moved
     // twice, so no round guard is needed to stop this.
-    std::unordered_set<VReg> sunk;
-    std::unordered_map<const CFGBlock*, std::set<size_t>> readers;
+    VRegSet sunk;
+    FlatMap<const CFGBlock*, std::set<size_t>> readers;
     for (size_t i = 0; i < cands.size();) {
         CFGBlock* read = nullptr;
         CFGBlock* sank = nullptr;

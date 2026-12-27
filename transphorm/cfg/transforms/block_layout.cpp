@@ -4,6 +4,8 @@
 #include <inphorm/encode_dispatch.h>   // predict_instr_size
 #include <inphorm/ir_ops.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>                // CFG_PASS_TIME : the layout's stages
 #include <transphorm/ir_core.h>                       // asmBlockEmitSize : ASM_BLOCK size routing
 #include <transphorm/op_registry.h>                    // renderInstr : name the block in the terminator bail
@@ -26,8 +28,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -267,7 +267,7 @@ std::vector<BasicBlock*> greedyChainOrder(CFG& cfg) {
     CFGBlock* entry = cfgNode(fn->entryOrFirst(), cfgOf);
     if (!entry) return {};  // entry has no CFG node — caller bails
 
-    std::unordered_set<BasicBlock*> placed;
+    FlatSet<BasicBlock*> placed;
     placed.reserve(fn->blocks.size());
     std::vector<BasicBlock*> order;
     order.reserve(fn->blocks.size());
@@ -342,18 +342,18 @@ std::vector<BasicBlock*> loopAwareChainOrder(CFG& cfg) {
     CFGBlock* entry = cfgNode(fn->entryOrFirst(), cfgOf);
     if (!entry) return {};
 
-    std::unordered_set<BasicBlock*> placed;
+    FlatSet<BasicBlock*> placed;
     placed.reserve(fn->blocks.size());
     std::vector<BasicBlock*> order;
     order.reserve(fn->blocks.size());
 
     // Unplaced-block count per loop (incl. ancestors) → detects "loop fully laid out".
-    std::unordered_map<LoopInfo*, int> unplaced;
+    FlatMap<LoopInfo*, int> unplaced;
     for (auto& cb : cfg.blocks)
         for (LoopInfo* L = cb->loop; L; L = L->parent) ++unplaced[L];
 
     // Exit seeds deferred until the loop they leave is fully placed.
-    std::unordered_map<LoopInfo*, std::vector<CFGBlock*>> deferred;
+    FlatMap<LoopInfo*, std::vector<CFGBlock*>> deferred;
 
     std::deque<CFGBlock*> seeds;
     seeds.push_back(entry);
@@ -653,7 +653,7 @@ std::vector<BasicBlock*> extTspOrder(CFG& cfg) {
 
     // Collect entry-reachable blocks (DFS over successors) and index them.
     std::vector<CFGBlock*> bs;
-    std::unordered_map<CFGBlock*, int> idx;
+    FlatMap<CFGBlock*, int> idx;
     {
         std::vector<CFGBlock*> stk{entry};
         idx[entry] = 0; bs.push_back(entry);
@@ -691,7 +691,7 @@ std::vector<BasicBlock*> extTspOrder(CFG& cfg) {
     // Score of a concrete block sequence: sum of edge contributions for every
     // edge whose BOTH endpoints lie in the sequence, using cumulative offsets.
     auto seqScore = [&](const std::vector<int>& seq) -> double {
-        std::unordered_map<int, uint64_t> addr;
+        FlatMap<int, uint64_t> addr;
         addr.reserve(seq.size() * 2);
         uint64_t a = 0;
         for (int b : seq) { addr[b] = a; a += sz[b]; }
@@ -762,7 +762,7 @@ std::vector<BasicBlock*> extTspOrder(CFG& cfg) {
     // edge-connected chains until no positive-gain merge remains.
     while (true) {
         // Distinct chain pairs that share at least one edge.
-        std::unordered_set<uint64_t> seen;
+        FlatSet<uint64_t> seen;
         int bX = -1, bY = -1; double bGain = 1e-9; std::vector<int> bSeq;
         // Build candidate chain pairs by scanning weighted edges.
         for (int u = 0; u < n; ++u) {
@@ -801,7 +801,7 @@ std::vector<BasicBlock*> extTspOrder(CFG& cfg) {
 
     std::vector<BasicBlock*> order;
     order.reserve(fn->blocks.size());
-    std::unordered_set<BasicBlock*> placed;
+    FlatSet<BasicBlock*> placed;
     for (int id : ids)
         for (int b : chain[id]) { order.push_back(bs[b]->irBlock); placed.insert(bs[b]->irBlock); }
     // Unreachable / unvisited blocks: keep them in original order.
@@ -876,8 +876,8 @@ static std::vector<BasicBlock*> currentOrder(Function* fn) {
 }
 
 // Where each block currently sits in the layout.
-static std::unordered_map<BasicBlock*, size_t> layoutIndex(Function* fn) {
-    std::unordered_map<BasicBlock*, size_t> idx;
+static FlatMap<BasicBlock*, size_t> layoutIndex(Function* fn) {
+    FlatMap<BasicBlock*, size_t> idx;
     idx.reserve(fn->blocks.size());
     for (size_t i = 0; i < fn->blocks.size(); ++i) idx[fn->blocks[i].get()] = i;
     return idx;
@@ -904,9 +904,9 @@ struct LoopWindow {
 // not merge loops sharing a header), so a caller reasoning about a header works
 // with the union of their blocks, which belongs to no single LoopInfo.
 static LoopWindow loopWindow(const std::vector<CFGBlock*>& blocks,
-                             const std::unordered_map<BasicBlock*, size_t>& idx) {
+                             const FlatMap<BasicBlock*, size_t>& idx) {
     LoopWindow w;
-    std::unordered_set<BasicBlock*> seen;
+    FlatSet<BasicBlock*> seen;
     for (CFGBlock* b : blocks) {
         if (!b || !b->irBlock || !seen.insert(b->irBlock).second) continue;
         ++w.members;
@@ -923,7 +923,7 @@ static LoopWindow loopWindow(const std::vector<CFGBlock*>& blocks,
 // `order` must be a permutation of fn->blocks (every rotation candidate here is
 // built by permuting the current order, so it is one by construction).
 static void reseatBlocks(Function* fn, const std::vector<BasicBlock*>& order) {
-    std::unordered_map<BasicBlock*, size_t> slot;
+    FlatMap<BasicBlock*, size_t> slot;
     for (size_t i = 0; i < order.size(); ++i) slot[order[i]] = i;
     std::vector<std::unique_ptr<BasicBlock>> reseated(fn->blocks.size());
     for (auto& up : fn->blocks) {
@@ -1355,7 +1355,7 @@ static int copyOnConnect(Function* fn, CFG& cfg, AnalysisManager& am, const CfgO
     am.getResult<BlockFrequencyAnalysis>(cfg);
     // Predecessors still reaching the original: the last one keeps it, as in gcc,
     // where copy_bb_p is asked of the CFG as it stands after earlier copies.
-    std::unordered_map<CFGBlock*, size_t> predsLeft;
+    FlatMap<CFGBlock*, size_t> predsLeft;
     int copies = 0;
     for (size_t i = 0; i < fn->blocks.size(); ++i) {
         const LayoutTakenJmp t = takenJmpAt(fn, i);
@@ -1781,7 +1781,7 @@ static bool layoutBlocks(CFG& cfg, AnalysisManager& am, Function* fn, Strategy s
     // Apply: move the owning unique_ptrs into the new order. (cfg.blocks holds
     // separate CFGBlock nodes pointing at the same BasicBlocks; it isn't read
     // again for emission, so only Function::blocks needs reordering.)
-    std::unordered_map<BasicBlock*, std::unique_ptr<BasicBlock>> owned;
+    FlatMap<BasicBlock*, std::unique_ptr<BasicBlock>> owned;
     owned.reserve(fn->blocks.size());
     for (auto& bb : fn->blocks) {
         BasicBlock* p = bb.get();
@@ -2041,7 +2041,7 @@ static bool finishLayout(CFG& cfg, AnalysisManager& am, Function* fn, Strategy s
     // way of reaching a misplaced mark; doing it here makes it independent of
     // WHICH pass did the reordering.
     {
-        std::unordered_map<uint32_t, size_t> firstOfLoop;   // id -> earliest index
+        FlatMap<uint32_t, size_t> firstOfLoop;   // id -> earliest index
         for (size_t i = 0; i < fn->blocks.size(); ++i) {
             uint32_t id = fn->blocks[i]->alignLoopId;
             if (id == 0) continue;

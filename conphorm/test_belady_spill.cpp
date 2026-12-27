@@ -19,6 +19,7 @@
 //
 // The transform operates on PRE-pipeline IR.
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flag_registry.h>          // Flag: kIpaClobber read; FlagOverride
@@ -35,11 +36,11 @@
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/cfg_access.h>
-#include <transphorm/cfg/verify.h>             // phorm_verify::begin / results: no colour retry
 #include <transphorm/cfg/transforms/belady_spill.h>
 #include <transphorm/cfg/transforms/prune_dead_phis.h>
 #include <transphorm/cfg/transforms/slot_color.h>
 #include <transphorm/cfg/transforms/spill_in_place.h>
+#include <transphorm/cfg/verify.h>             // phorm_verify::begin / results: no colour retry
 
 #include <conphorm/catch.hpp>
 #include <conphorm/listing_blocks.h>
@@ -50,7 +51,6 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 
 // Build CFG, run SSA construction + dead-phi pruning, return CFG ready
 // for spilling — mirrors the production pre-Belady pipeline (SSA
@@ -632,8 +632,8 @@ TEST_CASE("BeladySpill: maxSlotUsed grows with distinct spilled vregs",
 // Per-vreg def/use census over non-PHI instructions, plus the set of
 // vregs that appear as a phi operand (edge values).
 struct VRegCensus {
-    std::unordered_map<VReg, int> defs;
-    std::unordered_map<VReg, int> uses;
+    VRegMap<int> defs;
+    VRegMap<int> uses;
     std::set<VReg> phiOperands;
 };
 

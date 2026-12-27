@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/ssa_construct.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg_pass_timer.h>   // Con::* sub-phase timing (PHORM_COMPILE_TIMINGS)
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -19,7 +21,6 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 
 
 namespace {
@@ -191,7 +192,7 @@ bool SsaConstructor::run(CFG& cfg, AnalysisManager& am) {
     // defined-elsewhere values -- omap/umap/for-loops).
     {
         cfg_pass_timer::Scope _s("Con::UndefPhi");   // sub-phase timing (PHORM_COMPILE_TIMINGS)
-        std::unordered_set<VReg> defined = definedVRegs(cfg);
+        VRegSet defined = definedVRegs(cfg);
         // (predBlock, instructions-to-insert-before-its-terminator). Collected,
         // then applied, so inserting into a predecessor can't invalidate the
         // phi iteration (a self-loop block is both successor and predecessor).

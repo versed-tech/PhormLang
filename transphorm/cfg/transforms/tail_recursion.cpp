@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/tail_recursion.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/callable_registry.h>   // CallableInfo::ImplKind
 #include <transphorm/ir_access.h>
@@ -21,8 +24,6 @@
 #include <cstdarg>
 #include <cstdio>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // One line of the TRE trace, always naming its function: functions compile in
@@ -206,7 +207,7 @@ static bool rotateTreLoop(CFG& cfg, AnalysisManager& am, CFGBlock* header,
     auto& bins = body->irBlock->instructions;
     auto& xins = exit->irBlock->instructions;
 
-    std::unordered_map<VReg, VReg> toEntryVal, toBodyVal, toExitPhi;
+    VRegMap<VReg> toEntryVal, toBodyVal, toExitPhi;
     for (const PhiVals& p : pv) {
         toEntryVal[p.def] = p.fromEntry;
         toBodyVal[p.def]  = p.fromBody;
@@ -272,7 +273,7 @@ static bool rotateTreLoop(CFG& cfg, AnalysisManager& am, CFGBlock* header,
     // copied into the latch the register of a value live across it (fact_wrap at
     // -O0, once the remat hoist stopped moving the constant out of the loop).
     const std::vector<Instruction> guard(hins.begin() + static_cast<long>(nphi), hins.end());
-    auto appendGuardCopy = [&](std::vector<Instruction>& to, std::unordered_map<VReg, VReg> M) {
+    auto appendGuardCopy = [&](std::vector<Instruction>& to, VRegMap<VReg> M) {
         for (const Instruction& g : guard) {
             cfgMintDef(g, M, minter);
             to.push_back(cfgCloneRemap(g, M));
@@ -709,7 +710,7 @@ static bool foldReturnsIntoSelfCallPreds(CFG& cfg, AnalysisManager& am, bool tra
     bool folded = false;
     for (;;) {
         std::vector<std::pair<CFGBlock*, CFGBlock*>> picks;
-        std::unordered_set<const CFGBlock*> used;
+        FlatSet<const CFGBlock*> used;
         std::vector<std::pair<CFGBlock*, CFGBlock*>> unreached;   // for the trace
         for (auto& bp : cfg.blocks) {
             CFGBlock* b = bp.get();
@@ -785,7 +786,7 @@ struct TreTransform {
     // ONE minter for this whole transform -- see the note at the exit-phi mint
     // earlier in this file.
     VRegMinter minter;
-    std::unordered_map<VReg, VReg> paramToPhi = {};
+    VRegMap<VReg> paramToPhi = {};
     std::vector<std::vector<VReg>> backEdgeArg = {};
     bool anyAcc = false;
     bool anyMul = false;

@@ -10,9 +10,11 @@
 #include <inphorm/operand_constraints.h>
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/actor_runtime.h>  // actorReductionBudget -- the hoist's soundness bound
+#include <platphorm/flat_map.h>
 #include <platphorm/tls_runtime.h>   // PHORM_PREEMPT_FRAMES: a check's kill test
 
 #include <transphorm/actor_charging.h>   // isChargingName: the ReductionCost trace names a $actor body
@@ -51,6 +53,7 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/frame_layout.h>
 #include <transphorm/cfg/pass_runner.h>        // runSsaPass funnel (timing + phase-gated verify)
+#include <transphorm/cfg/transforms/align_locals.h>
 #include <transphorm/cfg/transforms/arg_slot_form.h>              // argSlotForm: the parameters' slot form and invariant bytes
 #include <transphorm/cfg/transforms/byte_combine.h>               // combineBytePermutations / mergeByteStores
 #include <transphorm/cfg/transforms/call_split.h>
@@ -108,7 +111,6 @@
 #include <transphorm/cfg/transforms/spill_in_place.h>
 #include <transphorm/cfg/transforms/spilled_phi_lower.h>
 #include <transphorm/cfg/transforms/sra.h>
-#include <transphorm/cfg/transforms/align_locals.h>
 #include <transphorm/cfg/transforms/store_imm.h>         // foldStoreImmediates, foldStoreCrossFileMoves
 #include <transphorm/cfg/transforms/store_to_load.h>
 #include <transphorm/cfg/transforms/strength_reduce.h>   // relocated mid-level block (PHORM_MIDLEVEL_SSA)
@@ -133,7 +135,6 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 
 extern Flag kPhiAlignSkipInterfering;   // phorm_flags.cpp; read only here
 extern Flag kFmaFoldZmm;                // phorm_flags.cpp; read only here
@@ -297,7 +298,7 @@ inline bool inPlaceSpillNetEnabled() {
 // the hoist) -- this is the deliberately-narrower observe-only census variant.
 inline bool censusIsRematerializable(
     VReg v,
-    const std::unordered_map<VReg, const Instruction*>& defOf,
+    const VRegMap<const Instruction*>& defOf,
     int depth = 0) {
     if (depth > 8) return false;  // SSA ⇒ no cycle, bound anyway
     auto it = defOf.find(v);
@@ -1153,7 +1154,7 @@ PhysRegSet siteClobbers(const Function* fn, const Instruction& in, AnalysisManag
 }
 
 void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
-                                   std::unordered_map<VReg, PhysRegSet>& clobberOf,
+                                   VRegMap<PhysRegSet>& clobberOf,
                                    bool hardSitesOnly, VRegSet* crossesCall) {
     if (!kIpaClobber) return;
     auto live = am.getResult<SsaLivenessAnalysis>(cfg);
@@ -1242,7 +1243,7 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls fi
         throw std::logic_error("refineAcrossCallConstraints: only the GPR and vector files are refined");
     Function* fn = cfg.function;
     if (!fn) return;
-    std::unordered_map<VReg, PhysRegSet> clobberOf;
+    VRegMap<PhysRegSet> clobberOf;
     VRegSet crossesCall;
     computeAcrossCallClobberMasks(cfg, am, file, clobberOf, false, &crossesCall);
 
@@ -1306,7 +1307,7 @@ static void refineAcrossCallConstraints(CFG& cfg, AnalysisManager& am, RegCls fi
     // another is free (relaxedLost), or it is saved around them as well. A loop's `mulhi` writes
     // RAX:RDX every iteration, where the call that kept the value ran on a rare arm.
     if (nFullMask + nSeatless > 0) {
-        std::unordered_map<VReg, PhysRegSet> narrower;
+        VRegMap<PhysRegSet> narrower;
         computeAcrossCallClobberMasks(cfg, am, file, narrower, true, nullptr);
         for (const auto& [vr, clobbers] : narrower) {
             if (!lac.count(vr)) continue;
@@ -2402,7 +2403,7 @@ SpillAroundCallResult emitSpillAroundCall(
         return R;
     }
     // Allocate one slot per spilled vreg.
-    std::unordered_map<VReg, int32_t> slotOf;
+    VRegMap<int32_t> slotOf;
     auto getSlot = [&](VReg v) -> int32_t {
         auto it = slotOf.find(v);
         if (it != slotOf.end()) return it->second;
@@ -3482,7 +3483,7 @@ static bool stampReductionCosts(CFG& cfg, AnalysisManager& am) {
                !in.callArgs.empty();
     };
 
-    std::unordered_set<const LoopInfo*> charged;
+    FlatSet<const LoopInfo*> charged;
     // A retired or hoisted check's kill edge went with it (dropKillTestAfter): edges to rebuild.
     bool killEdgesDropped = false;
     for (auto& blk : cfg.blocks) {
@@ -3675,7 +3676,7 @@ static bool inlineChargeChecks(CFG& cfg, AnalysisManager& am) {
     const CallableInfo* setSuspend =
         cfg.function->isActor() ? am.getCallableRegistry().builtins().actor_set_suspend : nullptr;
     // Single defs in SSA, wherever CSE or LICM left them.
-    std::unordered_map<VReg, const Instruction*> defOf;
+    VRegMap<const Instruction*> defOf;
     for (auto& blk : cfg.blocks) {
         if (!blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -3690,7 +3691,7 @@ static bool inlineChargeChecks(CFG& cfg, AnalysisManager& am) {
         return true;
     };
     bool changed = false;
-    std::unordered_set<VReg> argRegs;   // the dropped calls' arguments: deleted if left unread
+    VRegSet argRegs;   // the dropped calls' arguments: deleted if left unread
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         auto& instrs = blk->irBlock->instructions;
@@ -3793,7 +3794,7 @@ static size_t cseNullaryImmDefs(CFG& cfg) {
     // else the single block id its uses live in. Only a def whose rd is used
     // solely within its own block may be CSE'd here (matches the "cross-block CSE
     // is out of scope" contract).
-    std::unordered_map<VReg, int> useBlk;
+    VRegMap<int> useBlk;
     forEachReachableInstrUses(cfg, [&](const CFGBlock* blk, const Instruction&, const VRegList& u) {
         for (VReg x : u) {
             auto it = useBlk.find(x);
@@ -3805,8 +3806,8 @@ static size_t cseNullaryImmDefs(CFG& cfg) {
     size_t nopped = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
-        std::unordered_map<uint64_t, VReg> firstDef;
-        std::unordered_map<VReg, VReg>     rename;
+        FlatMap<uint64_t, VReg> firstDef;
+        VRegMap<VReg>     rename;
 
         for (auto& I : blk->irBlock->instructions) {
             // Rewrite USE slots first: a subsequent instruction referencing a
@@ -3958,8 +3959,8 @@ struct PureCallCse {
     // terminates; and the defining BLOCK per vreg, so an insertion site can be
     // checked for whether the values it would need actually reach it. Built once
     // for the function.
-    std::unordered_map<VReg, const Instruction*> defOf;
-    std::unordered_map<VReg, CFGBlock*> defBlockOf;
+    VRegMap<const Instruction*> defOf;
+    VRegMap<CFGBlock*> defBlockOf;
     // Census: every gate this pass can decline at, counted. "It did not fire" is
     // the expected first result and says nothing about WHICH gate refused --
     // no callee fact, an impure callee, a killed entry, or a cross-block use.
@@ -3970,7 +3971,7 @@ struct PureCallCse {
     // dup def -> the dominating def to use instead. Applied function-wide AFTER
     // the walk: the replacement dominates the duplicate, so it dominates every
     // use of the duplicate too, and a same-block rename would strand the rest.
-    std::unordered_map<VReg, VReg> replace;
+    VRegMap<VReg> replace;
     size_t nopped = 0;
 
     explicit PureCallCse(CFG& c);
@@ -4403,7 +4404,7 @@ static size_t csePureCalls(CFG& cfg, AnalysisManager& am) {
 // folds a load's address-computation tree into the x86 `[base + index*scale +
 // Function-wide use map over strict-SSA IR. getUses is the canonical extractor
 // (rs1/rs2/rs3/callArgs/...), so callers never enumerate operand slots by hand.
-using SsaUseMap = std::unordered_map<VReg, std::vector<Instruction*>>;
+using SsaUseMap = VRegMap<std::vector<Instruction*>>;
 static SsaUseMap buildSsaUseMap(CFG& cfg) {
     SsaUseMap usesOf;
     for (auto& blk : cfg.blocks) {
@@ -4590,8 +4591,8 @@ static bool isNarrowRewirableOp(Op op) {
 }
 
 // Every instruction reading each vreg, a user once a read.
-static std::unordered_map<VReg, std::vector<const Instruction*>> readersOf(const CFG& cfg) {
-    std::unordered_map<VReg, std::vector<const Instruction*>> readers;
+static VRegMap<std::vector<const Instruction*>> readersOf(const CFG& cfg) {
+    VRegMap<std::vector<const Instruction*>> readers;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -4648,7 +4649,7 @@ static size_t dropUnreadExtensions(CFG& cfg) {
                });
     };
     // Loads first: an extension made a copy below no longer reads by its size.
-    std::unordered_map<VReg, uint8_t> zeroedFrom;   // a load made zero-extending -> its bytes
+    VRegMap<uint8_t> zeroedFrom;   // a load made zero-extending -> its bytes
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& ld : blk->irBlock->instructions) {
@@ -4739,12 +4740,12 @@ static size_t narrowWideLoads(CFG& cfg) {
 // same value. Requires the load's result to have exactly this one use, or the
 // discarded bytes might still be read.
 static size_t foldMaskedLoadNarrow(CFG& cfg) {
-    std::unordered_map<VReg, int> useCount;
+    VRegMap<int> useCount;
     // The use SITES too, not just the count. The single-use rule below is really
     // "nothing reads the bytes the mask discards", and a second use that is
     // ITSELF the same mask discards them as well -- so the sites are what decides
     // it, and a count alone has to assume the worst.
-    std::unordered_map<VReg, std::vector<Instruction*>> userOf;
+    VRegMap<std::vector<Instruction*>> userOf;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& in : blk->irBlock->instructions) {
@@ -4755,7 +4756,7 @@ static size_t foldMaskedLoadNarrow(CFG& cfg) {
     }
     // Renames from a folded-away AND's result to the narrowed load's result,
     // applied in one pass at the end so indices stay valid while folding.
-    std::unordered_map<VReg, VReg> rename;
+    VRegMap<VReg> rename;
 
     size_t folded = 0;
     for (auto& blk : cfg.blocks) {
@@ -5004,7 +5005,7 @@ static size_t narrowUsesSkipExtension(CFG& cfg) {
 // loop-carried edge back into the phi terminate). Anything else -- a narrow op,
 // or a value with no def at all -- is refused.
 static bool producesFullWidthValue(VReg v, const DefInstrMap& defOf,
-                                   std::unordered_set<VReg>& visiting) {
+                                   VRegSet& visiting) {
     if (v == NO_REG || !x64::isVirtualReg(v)) return false;
     if (!visiting.insert(v).second) return true;   // already on the path: no new claim
     const Instruction* d = defInstrOf(defOf, v);
@@ -5067,7 +5068,7 @@ static bool extIsRangeIdentity(const Instruction& I, ScalarEvolution* sev,
             renderInstr(I).c_str(), w);
         return false;
     }
-    std::unordered_set<VReg> visiting;
+    VRegSet visiting;
     if (!producesFullWidthValue(I.rs1, defOf, visiting)) {
         if (trace) CFG_DEBUG_PRINT("RedundantExt",
             "  [range] %s -- REJECT: source is not produced full-width "
@@ -5139,7 +5140,7 @@ static bool extIsRangeIdentity(const Instruction& I, ScalarEvolution* sev,
 struct ProvenExt { unsigned srcWidth; bool sign; };
 
 static size_t distributeExtOverNoWrapAdd(CFG& cfg, AnalysisManager& am,
-                                         std::unordered_map<VReg, ProvenExt>& proven) {
+                                         VRegMap<ProvenExt>& proven) {
     static const bool on = kExtNoWrapAdd.asBool();
     if (!on || !cfg.function) return 0;
     am.getResult<DominanceAnalysis>(cfg);
@@ -5278,7 +5279,7 @@ static size_t narrowZextMask(CFG& cfg) {
     };
     // The copy an AND stops reading is often read by nothing else, and no DCE follows this
     // late, so the pass removes it itself: uses counted once, before any rewrite.
-    std::unordered_map<VReg, size_t> uses;
+    VRegMap<size_t> uses;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const auto& I : blk->irBlock->instructions) {
@@ -5318,7 +5319,7 @@ static size_t narrowZextMask(CFG& cfg) {
         }
     }
     // A copy or constant left unread is dropped (both side-effect free).
-    std::unordered_set<VReg> dead;
+    VRegSet dead;
     for (VReg v : released)
         if (--uses[v] == 0) dead.insert(v);
     if (!dead.empty())
@@ -5489,7 +5490,7 @@ static size_t nonNegativePow2DivRem(CFG& cfg, AnalysisManager& am) {
 }
 
 static size_t elimRedundantExt(CFG& cfg, ScalarEvolution* sev,
-                               const std::unordered_map<VReg, ProvenExt>& proven) {
+                               const VRegMap<ProvenExt>& proven) {
     // Off-switch, because the two sibling transforms that also remove per-use
     // 32->64 index extensions did not pay on the clock: `indvars` reaches clang's
     // exact inner shape and is wall-clock neutral, and `idxbase-thread-ext` is a
@@ -5932,8 +5933,8 @@ static size_t hoistInvariantIndexAddends(CFG& cfg, AnalysisManager& am) {
     const DefBlockMap defBlk = buildDefBlockMap(cfg);
     // Copies, not pointers: the preheader inserts below reallocate instruction vectors.
     struct AddDef { VReg rs1, rs2; };
-    std::unordered_map<VReg, AddDef> addOf;
-    std::unordered_map<VReg, int> uses, indexUses;
+    VRegMap<AddDef> addOf;
+    VRegMap<int> uses, indexUses;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (auto& I : blk->irBlock->instructions) {
@@ -6261,8 +6262,8 @@ struct IfConvLiveness {
     // for its flags, and the one value it may mint is defined in the entry. Collected per
     // diamond, it was diamonds x loop: 37 ms and growth exponent 1.76 on a generated program of
     // one long loop body.
-    struct LoopValues { std::unordered_set<VReg> defs, uses; };
-    std::unordered_map<const LoopInfo*, LoopValues> loopValues;
+    struct LoopValues { VRegSet defs, uses; };
+    FlatMap<const LoopInfo*, LoopValues> loopValues;
 };
 
 // The values `L` defines and uses, from the cache when a gate query already built them.
@@ -6648,7 +6649,7 @@ static const Instruction* ssaDefInstr(const CFG& cfg, const MentionIndex& mentio
 // analyzeAffineIV checks the facts against a scan (defFactsOf threw on bitset.subtract's
 // v116). A ConstDefIndex built for each loop was right and made the sweep loops x function.
 struct IfConvIvCache {
-    std::unordered_map<LoopInfo*, std::optional<AffineIV>> byLoop;
+    FlatMap<LoopInfo*, std::optional<AffineIV>> byLoop;
 };
 
 // Does `cmp` test the enclosing loop's own induction variable against a loop-invariant
@@ -6713,7 +6714,7 @@ static bool isConstThroughCopies(const CFG& cfg, const MentionIndex& mentions, V
 // depend on the order they are visited in.
 static bool valueDecidesBranch(const MentionIndex& mentions, VReg out) {
     std::vector<VReg> work{out};
-    std::unordered_set<VReg> seen{out};
+    VRegSet seen{out};
     VRegList uses;
     while (!work.empty()) {
         const VReg v = work.back(); work.pop_back();
@@ -6782,7 +6783,7 @@ static bool selectChainsLoads(const CFG& cfg, const MentionIndex& mentions, cons
     if (!fromLoad) return false;
     // Forward from `out` over the loop's instructions, to a bounded depth.
     std::vector<VReg> frontier{out};
-    std::unordered_set<VReg> seen{out};
+    VRegSet seen{out};
     for (int depth = 0; depth < 4 && !frontier.empty(); ++depth) {
         std::vector<VReg> next;
         for (CFGBlock* b : L->blocks) {
@@ -6957,14 +6958,14 @@ struct IfConvDiamond {
 
 static bool applyIfConvDiamond(CFG& cfg, CFGBlock& entry, IfConvLiveness& L, VRegMinter& minter,
                                std::vector<PhiFixup>& fixups,
-                               std::unordered_set<CFGBlock*>& rewrittenMerges, IfConvDiamond& d);
+                               FlatSet<CFGBlock*>& rewrittenMerges, IfConvDiamond& d);
 
 static bool tryIfConvertSsaDiamond(CFG& cfg, CFGBlock& entry, AnalysisManager& am,
                                    IfConvLiveness& L,
                                    const CfgOfMap& cfgOf,
                                    const MentionIndex& mentions,
                                    VRegMinter& minter, std::vector<PhiFixup>& fixups,
-                                   std::unordered_set<CFGBlock*>& rewrittenMerges,
+                                   FlatSet<CFGBlock*>& rewrittenMerges,
                                    IfConvSlot slot, IfConvIvCache& ivs) {
     if (!entry.reachable || !entry.irBlock) return false;
     auto& ein = entry.irBlock->instructions;
@@ -7288,7 +7289,7 @@ static bool tryIfConvertSsaDiamond(CFG& cfg, CFGBlock& entry, AnalysisManager& a
 // fed the select), and the sweep's block liveness kept exact.
 static bool applyIfConvDiamond(CFG& cfg, CFGBlock& entry, IfConvLiveness& L, VRegMinter& minter,
                                std::vector<PhiFixup>& fixups,
-                               std::unordered_set<CFGBlock*>& rewrittenMerges, IfConvDiamond& d) {
+                               FlatSet<CFGBlock*>& rewrittenMerges, IfConvDiamond& d) {
     auto& [klass, cmovOp, thenBlk, elseBlk, mergeBlk, thenN, elseN, nPhis, multiPred, phiOut,
            thenSlot, elseSlot, sels, umaxX, abs, isAbs, fpBlend, fpMin, fpPred, fpCmpA, fpCmpB,
            fpTested, jccWhereMaskSet, fpMaskGiven, fpThenZero, fpElseZero] = d;
@@ -7571,7 +7572,7 @@ static size_t duplicateSharedArms(CFG& cfg) {
         // was the merge's one entry) would reach that reader on both paths with no phi to join
         // them -- strict SSA broken, an undefined value at register allocation (umap's
         // _um_find). So every reader of the arm's values is in the arm or a merge phi.
-        std::unordered_set<VReg> armDefs;
+        VRegSet armDefs;
         for (const Instruction& in : d->irBlock->instructions) {
             const VReg v = InstrAccess::getDef(in);
             if (v != NO_REG) armDefs.insert(v);
@@ -7596,7 +7597,7 @@ static size_t duplicateSharedArms(CFG& cfg) {
         if (readOutside) continue;
         std::vector<PhiArgsByPred> caps = cfgSnapshotPhisOf({merge});
         const NewCfgBlock copy = cfgMakeBlock(cfg, "arm.dup");
-        std::unordered_map<VReg, VReg> names;
+        VRegMap<VReg> names;
         for (const Instruction& in : d->irBlock->instructions) cfgMintDef(in, names, minter);
         for (const Instruction& in : d->irBlock->instructions)
             copy.ir->instructions.push_back(cfgCloneRemap(in, names));
@@ -7635,7 +7636,7 @@ static size_t ifConvertSsaDiamonds(CFG& cfg, AnalysisManager& am, IfConvSlot slo
     const CfgOfMap cfgOf = buildCfgOf(cfg);
     VRegMinter minter(cfg);
     std::vector<PhiFixup> fixups;                  // multi-predecessor merges keep their phi
-    std::unordered_set<CFGBlock*> rewrittenMerges;
+    FlatSet<CFGBlock*> rewrittenMerges;
     // Who defines and reads each value, for the candidates' def and use questions. A
     // conversion writes only its entry (the arms are cleared; a single-predecessor merge
     // phi is NOP'd, a multi-predecessor one is rewritten by the fixups after the sweep),
@@ -8029,7 +8030,7 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
     const DefInstrMap defOf = buildDefInstrMap(cfg);
     const DefBlockMap defBlk = buildDefBlockMap(cfg);
     // value -> the blocks whose PHIs read it, for the loop-phi-use gate below.
-    std::unordered_map<VReg, std::vector<CFGBlock*>> phiUseBlocks;
+    VRegMap<std::vector<CFGBlock*>> phiUseBlocks;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (auto& in : blk->irBlock->instructions)
@@ -8081,17 +8082,17 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
     // truly free kind -- a value already in MEMORY on entry because an enclosing loop dropped
     // it -- depends on pressure the passes after this one create, so it is not knowable here.
     // Physical registers ARE counted (an `#asm` pin holds its register as surely as a vreg).
-    std::unordered_map<LoopInfo*, std::pair<int,int>> peakOf;  // (gpr, xmm)
+    FlatMap<LoopInfo*, std::pair<int,int>> peakOf;  // (gpr, xmm)
     // Gate 1 as a count (remat-hoist-across-calls): a hoisted value is live across every
     // call in its loop, so it needs a callee-saved register there -- a prologue save, not a
     // per-iteration cost, while one is free. Free means past the values already live
     // across the loop's worst call. The per-class maximum over the loop's full-clobber calls.
     static const bool acrossCalls = kRematHoistAcrossCalls.asBool();
-    std::unordered_map<LoopInfo*, std::pair<int,int>> acrossOf;  // (gpr, xmm)
+    FlatMap<LoopInfo*, std::pair<int,int>> acrossOf;  // (gpr, xmm)
     // Per file (gpr, xmm), the colours none of the loop's calls clobber: callee-saved, and under
     // PHORM_IPA_CLOBBER also the volatile ones a known callee leaves alone (the colourer
     // seats a value there across the call; siteClobbers is its own reading).
-    std::unordered_map<LoopInfo*, std::pair<int,int>> keptOf;
+    FlatMap<LoopInfo*, std::pair<int,int>> keptOf;
     if (live) {
         for (LoopInfo* L : loops) {
             const bool calls = loopHasClobberCall(L);
@@ -8217,10 +8218,10 @@ static size_t hoistRematChains(CFG& cfg, AnalysisManager& am) {
     // same value, so its in-loop members are renamed onto that chain's defs rather
     // than hoisted a second time into a second register (rematChainKey).
     std::map<std::pair<CFGBlock*, std::string>, const InstrVec*> hoistedChainOf;
-    std::unordered_map<VReg, VReg> dupRename;
+    VRegMap<VReg> dupRename;
 
     // Per-loop, per-class running count of accepted hoists (matches Cand.xmm).
-    std::unordered_map<LoopInfo*, std::pair<int,int>> hoistedOf;
+    FlatMap<LoopInfo*, std::pair<int,int>> hoistedOf;
     for (auto& c : cands) {
         // Hoist the chain's IN-LOOP members (root-first). The root may already
         // sit outside the loop — e.g. an integer `MOV_RI` in the entry whose
@@ -8375,7 +8376,7 @@ static bool loopKeepsOrdered(LoopInfo* L, VReg a, VReg b) {
 // edge -- is it on a loop-carried cycle, where its latency is the loop's?
 static bool feedsLoopCarriedValue(LoopInfo* L, VReg q) {
     CFGBlock* H = L->header;
-    std::unordered_set<VReg> carried;
+    VRegSet carried;
     for (const Instruction& in : H->irBlock->instructions) {
         if (in.op != OpRegistry::PHI) break;
         for (size_t p = 0; p < H->predecessors.size() && p < in.callArgs.size(); ++p)
@@ -8384,7 +8385,7 @@ static bool feedsLoopCarriedValue(LoopInfo* L, VReg q) {
     }
     // Value -> defs reading it in L. A merge phi inside the body carries the value on; the
     // header's phis are where the cycle closes, so the walk stops at `carried` instead.
-    std::unordered_map<VReg, std::vector<VReg>> usersOf;
+    VRegMap<std::vector<VReg>> usersOf;
     VRegList uses;
     for (CFGBlock* b : L->blocks) {
         if (!b || !b->irBlock) continue;
@@ -8397,7 +8398,7 @@ static bool feedsLoopCarriedValue(LoopInfo* L, VReg q) {
         }
     }
     std::vector<VReg> work{q};
-    std::unordered_set<VReg> seen{q};
+    VRegSet seen{q};
     while (!work.empty()) {
         const VReg v = work.back(); work.pop_back();
         if (carried.count(v)) return true;
@@ -8409,8 +8410,8 @@ static bool feedsLoopCarriedValue(LoopInfo* L, VReg q) {
 }
 
 static bool matchSdivSignFixup(CFGBlock* B, size_t qi, const Function& fn,
-                               const std::unordered_map<VReg, std::pair<CFGBlock*, size_t>>& defAt,
-                               const std::unordered_map<VReg, int>& useCount, SdivSignFixup& out) {
+                               const VRegMap<std::pair<CFGBlock*, size_t>>& defAt,
+                               const VRegMap<int>& useCount, SdivSignFixup& out) {
     const auto& ins = B->irBlock->instructions;
     const Instruction& q = ins[qi];
     if (q.op != Op::SAR_RI || q.rd == NO_REG) return false;
@@ -8530,8 +8531,8 @@ static size_t branchLoopSdivFixups(CFG& cfg, AnalysisManager& am) {
     // round removes at least one fix-up, so this ends.
     for (;;) {
         am.getResult<LoopAnalysis>(cfg);
-        std::unordered_map<VReg, std::pair<CFGBlock*, size_t>> defAt;
-        std::unordered_map<VReg, int> useCount;
+        VRegMap<std::pair<CFGBlock*, size_t>> defAt;
+        VRegMap<int> useCount;
         VRegList uses;
         for (auto& bp : cfg.blocks) {
             if (!bp->reachable || !bp->irBlock) continue;
@@ -8598,7 +8599,7 @@ static size_t lowerSwitchesToCompareChains(CFG& cfg) {
         ins.pop_back();
         // Which chain blocks branch to each target: a target named by two cases, or by a case
         // and the default, gets the switch's incoming value on every one of those edges.
-        std::unordered_map<BasicBlock*, std::vector<BasicBlock*>> reachers;
+        FlatMap<BasicBlock*, std::vector<BasicBlock*>> reachers;
         for (size_t k = 0; k < sw.switchCases.size(); ++k) {
             const SwitchCaseEntry& c = sw.switchCases[k];
             if (!c.target) throw std::runtime_error("lowerSwitchesToCompareChains: case with no target in " + blockId(S));
@@ -8668,7 +8669,7 @@ static const char* armSpeculationDecline(CFG& cfg, const MentionIndex& mentions,
     if (!ains.empty() && ains[0].op == OpRegistry::PHI) return "arm has a phi";
     size_t nonJmp = 0;
     if (!ssaArmIsHoistable(cfg, *A, nonJmp)) return "arm is not pure arithmetic";
-    std::unordered_set<VReg> armDefs;
+    VRegSet armDefs;
     for (size_t i = 0; i + 1 < ains.size(); ++i) {
         const VReg d = InstrAccess::getDef(ains[i]);
         if (d != NO_REG) armDefs.insert(d);
@@ -8708,7 +8709,7 @@ static const char* armSpeculationDecline(CFG& cfg, const MentionIndex& mentions,
             std::vector<VReg> work{in.rd};
             for (size_t p = 0; p < in.callArgs.size(); ++p)
                 if (p != fromA) work.push_back(in.callArgs[p]);
-            std::unordered_set<VReg> seen(work.begin(), work.end());
+            VRegSet seen(work.begin(), work.end());
             seen.insert(armVal);
             auto visit = [&](VReg v) {
                 if (v != NO_REG && seen.size() < 64 && seen.insert(v).second) work.push_back(v);
@@ -8754,7 +8755,7 @@ static const char* armSpeculationDecline(CFG& cfg, const MentionIndex& mentions,
     if (armWritesFlags && (flagWriter == tins.size() || flagWriter < at))
         return "the branch reads flags set before the insertion point";
     VRegList uses;
-    std::unordered_set<VReg> lateDefs;
+    VRegSet lateDefs;
     for (size_t i = at; i < tins.size(); ++i) {
         const VReg d = InstrAccess::getDef(tins[i]);
         if (d != NO_REG) lateDefs.insert(d);
@@ -8935,9 +8936,9 @@ static size_t hoistInvariantComputeChains(CFG& cfg, AnalysisManager& am) {
 
     // Per-loop GPR peak (pre-hoist). Hoisting to loop L_out makes the value live
     // across L_out, so the pressure cost lands on L_out — gate on its peak.
-    std::unordered_map<LoopInfo*, int> peakOf;
+    FlatMap<LoopInfo*, int> peakOf;
     for (LoopInfo* L : loops) peakOf[L] = peakGprOf(L);
-    std::unordered_map<LoopInfo*, int> hoistedOf;   // per-target-loop accepted count
+    FlatMap<LoopInfo*, int> hoistedOf;   // per-target-loop accepted count
 
     for (LoopInfo* L : loops) {
         if (!loopEntryPred(L)) continue;
@@ -9177,11 +9178,11 @@ static void walkIvUses(const LoopIV& iv, VReg advRd, uint8_t ivBytes, SsaUseMap&
         auto narrowUse = [&](const Instruction* U, VReg v) {
             return narrowUseOn && InstrAccess::readsAtMostBytes(*U, v, ivBytes);
         };
-        std::unordered_set<VReg> W{iv.phiResult, advRd};
+        VRegSet W{iv.phiResult, advRd};
         std::vector<VReg> work{iv.phiResult, advRd};
-        std::unordered_set<VReg> seen{iv.phiResult, advRd};
+        VRegSet seen{iv.phiResult, advRd};
         // A chain value's constant distance from the IV, where that is what it is.
-        std::unordered_map<VReg, int64_t> netOf{{iv.phiResult, 0}};
+        VRegMap<int64_t> netOf{{iv.phiResult, 0}};
         // A value on the chain, for the traces: what it is and its recurrence.
         auto fact = [&](VReg d) {
             return std::string(d == iv.phiResult ? "the IV" : d == advRd ? "the increment" : "a proven sum") +
@@ -9380,7 +9381,7 @@ static void walkIvUses(const LoopIV& iv, VReg advRd, uint8_t ivBytes, SsaUseMap&
 static void followAdvanceCycle(Instruction& advI, VReg phiResult, SsaUseMap& usesOf,
                                IvWidenPlan& p) {
             auto& [widenTo64, extDeletes, safe, sawExt, allExtsSigned] = p;
-            std::unordered_set<VReg> cyc;
+            VRegSet cyc;
             std::vector<VReg> cwork;
             for (auto& [E, src] : extDeletes) {
                 (void)src;
@@ -9808,7 +9809,7 @@ size_t eliminateLoopGuards(CFG& cfg, AnalysisManager& am) {
     };
 
     // Collect guard blocks to fold (do NOT mutate the IR while querying SCEV).
-    std::unordered_set<CFGBlock*> guards;
+    FlatSet<CFGBlock*> guards;
     for (auto& Lp : cfg.loops) {
         LoopInfo* L = Lp.get();
         CFGBlock* hdr = L->header;
@@ -9864,7 +9865,7 @@ size_t eliminateLoopGuards(CFG& cfg, AnalysisManager& am) {
 
     // Recompute edges + reachability, drop now-unreachable arms, rebuild phis
     // (same cleanup as foldConstantBranches).
-    const std::unordered_set<CFGBlock*> reach = cfgPruneUnreachable(cfg);
+    const FlatSet<CFGBlock*> reach = cfgPruneUnreachable(cfg);
     cfgRealignPhis(caps, [&](CFGBlock* b) { return reach.count(b) != 0; });
     cfgTerminateCleared(cfg, reach);
     return guards.size();
@@ -9992,7 +9993,7 @@ static size_t elideValueRedundantCopies(CFG& cfg, AnalysisManager& am,
     }
 
     // Value copies nothing reads, to a fixpoint: deleting one can leave its source unread.
-    std::unordered_map<VReg, size_t> uses;
+    VRegMap<size_t> uses;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions)
@@ -10029,7 +10030,7 @@ static void probeIrInlineSize(const CFG& cfg, AnalysisManager& am) {
     const Function* fn = cfg.function;
     if (!fn) return;
     const TypeRegistry& types = am.getCallableRegistry().types();
-    std::unordered_set<VReg> ptrVals;
+    VRegSet ptrVals;
     for (size_t i = 0; i < fn->params.size() && i < fn->paramVirtRegs.size(); ++i) {
         auto pt = fn->params[i].second;
         if (pt && (pt->unwrap()->isPointer() || types.passByPointer(pt)))
@@ -10102,7 +10103,7 @@ struct SsaUnrollRecord {
     bool didUnroll = false;
     bool didFullUnroll = false;
     bool didEarlyExitUnroll = false;
-    std::unordered_set<const BasicBlock*> madeInnermost{};
+    FlatSet<const BasicBlock*> madeInnermost{};
     bool vectorized = false;   // the loop vectorizer's main slot changed the function
 };
 
@@ -10707,8 +10708,8 @@ bool SsaPipeline::closeLoopsEarly(CFG& cfg, AnalysisManager& am) {
 }
 
 // A narrow parameter arrives extended: a widen of it is a copy.
-static std::unordered_map<VReg, ProvenExt> provenParamExts(CFG& cfg, AnalysisManager& am) {
-    std::unordered_map<VReg, ProvenExt> provenExt;
+static VRegMap<ProvenExt> provenParamExts(CFG& cfg, AnalysisManager& am) {
+    VRegMap<ProvenExt> provenExt;
     if (cfg.function)
         for (const NarrowParam& p : narrowParamExtensions(*cfg.function, am.getTypeRegistry()))
             provenExt[p.v] = ProvenExt{p.width, p.isSigned};
@@ -10852,8 +10853,8 @@ void SsaPipeline::shapeLoopsForUnroll(CFG& cfg, AnalysisManager& am) {
 // unrolled anything, which is what obliges its caller to run the post-unroll
 // simplify -- and only that: the simplify must NOT follow a plain partial unroll.
 static bool unrollSlot(CFG& cfg, AnalysisManager& am, SsaUnrollRecord& u, PassId id,
-                       const std::unordered_set<const BasicBlock*>* only,
-                       std::unordered_set<const BasicBlock*>& innermostOut) {
+                       const FlatSet<const BasicBlock*>* only,
+                       FlatSet<const BasicBlock*>& innermostOut) {
     bool full = false, earlyExit = false;
     runSsaPass(id, cfg, am, [&]() -> bool {
         am.getResult<LoopAnalysis>(cfg);   // pass reads LoopAnalysis (dep)
@@ -11099,7 +11100,7 @@ static void cseAndExtensions(CFG& cfg, AnalysisManager& am) {
         // Ahead of the downgrade below: the widen of `x` it introduces may itself be
         // redundant over one already there.
         if (m) am.invalidate(ChangeKind::Instrs);
-        std::unordered_map<VReg, ProvenExt> provenExt = provenParamExts(cfg, am);
+        VRegMap<ProvenExt> provenExt = provenParamExts(cfg, am);
         // To a fixpoint: the widen a rewrite introduces, `sext(x)`, may sit over a no-wrap add
         // of its own -- the unroller's copies index `(iv - 8j) - 1`, a chain whose every link
         // needs distributing before the constants meet in one displacement. Each round moves
@@ -11535,7 +11536,7 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
     static const bool lateUnroll = kLateUnroll.asBool();
     if (lateUnroll && reassocEarly() && !madeInnermost.empty()) {
         closeComputableLoops(cfg, am);
-        std::unordered_set<const BasicBlock*> only = madeInnermost;
+        FlatSet<const BasicBlock*> only = madeInnermost;
         // The loops full unrolling made innermost are offered to the vectorizer here, their
         // bodies now straight-line (nested_fp's k loop over a constant 8x8 nest); a vector
         // loop it makes is the late unroller's too, as the main slot interleaves its own.
@@ -11543,7 +11544,7 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
         bool lateVectorized = false;
         if (runVectorize_ && kLoopVectorize && lateVectorize)
             runSsaPass(PassId::SsaLateLoopVectorize, cfg, am, [&]() -> bool {
-                std::unordered_set<const BasicBlock*> bodies;
+                FlatSet<const BasicBlock*> bodies;
                 lateVectorized = runLateLoopVectorizer(cfg, am, madeInnermost, bodies);
                 only.insert(bodies.begin(), bodies.end());
                 return lateVectorized;
@@ -11558,7 +11559,7 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
                 return splitExits;
             });
         if (lateVectorized || vectorizedMain) licmAfterVectorize(cfg, am);
-        std::unordered_set<const BasicBlock*> lateInnermost;
+        FlatSet<const BasicBlock*> lateInnermost;
         if (unrollSlot(cfg, am, u, PassId::SsaLateUnroll, &only, lateInnermost))
             runSsaPass(PassId::SsaPostUnrollSimplify, cfg, am, simplify);
     }
@@ -11604,7 +11605,7 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
     if (slp && runDSE_ && didFullUnroll)
         runSsaPass(PassId::SsaPreSlpDSE, cfg, am,
                    [&]() -> bool { return am.runTransform<DeadStoreElimination>(cfg); });
-    std::unordered_set<const BasicBlock*> slpLoops;
+    FlatSet<const BasicBlock*> slpLoops;
     if (slp)
         runSsaPass(PassId::SsaSlpVectorize, cfg, am, [&]() -> bool { return runSlpVectorizer(cfg, am, slpLoops) != 0; });
     // The loops SLP vectorized, offered to the unroller again (slp-unroll): before SLP their
@@ -11613,7 +11614,7 @@ void SsaPipeline::lateUnrollPasses(CFG& cfg, AnalysisManager& am, SsaUnrollRecor
     // own loops are interleaved. LLVM's runtime unroll runs after its SLP vectorizer the same way.
     // Read live, once a function, so a test's FlagOverride reaches it (as loop-vectorize-flat-map).
     if (kSlpUnroll.asBool() && !slpLoops.empty() && runLoopUnroll_) {
-        std::unordered_set<const BasicBlock*> postSlpInnermost;
+        FlatSet<const BasicBlock*> postSlpInnermost;
         if (unrollSlot(cfg, am, u, PassId::SsaPostSlpUnroll, &slpLoops, postSlpInnermost))
             runSsaPass(PassId::SsaPostUnrollSimplify, cfg, am, simplify);
     }
@@ -12501,7 +12502,7 @@ void SsaPipeline::colorRegisters(CFG& cfg, AnalysisManager& am,
 // so the FP-constant materialisation op can be confirmed from
 // the IR before e2 mutates anything. NO IR mutation.
 static void rematCensus(CFG& cfg, const VRegList& clique) {
-            std::unordered_map<VReg, const Instruction*> defOf;
+            VRegMap<const Instruction*> defOf;
             for (auto& blk : cfg.blocks) {
                 if (!blk->reachable) continue;
                 for (auto& in : blk->irBlock->instructions) {
@@ -13645,7 +13646,7 @@ static void stampSpillClasses(CFG& cfg) {
             // so their classes can disagree. Report every slot carrying more
             // than one width, with the vregs, while the names are still virtual.
             {
-                std::unordered_map<int32_t, std::pair<uint8_t, VReg>> slotW;
+                FlatMap<int32_t, std::pair<uint8_t, VReg>> slotW;
                 for (auto& blk : cfg.blocks) {
                     if (!blk->reachable || !blk->irBlock) continue;
                     for (const Instruction& in : blk->irBlock->instructions) {

@@ -1,13 +1,14 @@
 #include <transphorm/interpreter.h>
 
+#include <inphorm/vreg.h>  // hwIndex (the trace's written register)
+#include <inphorm/x64_regs.h>  // isPhysicalXmm / isPhysicalReg (the trace's written register)
+
+#include <platphorm/flat_map.h>
 #include <platphorm/image_run.h>  // phorm_stop_runtimes, runShutdownStep (teardown)
 #include <platphorm/jit_debug.h>
 #include <platphorm/race_perturb.h>  // stampIfStale cross-thread detector (perturb builds)
 #include <platphorm/runtime_helpers.h> // phorm_set_fatal_shutdown_hook (panic path)
 #include <platphorm/tls_runtime.h>  // phorm_tls_init_process / _set_block_size
-
-#include <inphorm/vreg.h>  // hwIndex (the trace's written register)
-#include <inphorm/x64_regs.h>  // isPhysicalXmm / isPhysicalReg (the trace's written register)
 
 #include <transphorm/crash_diagnostics.h>  // crash_diag::install / InterpCtxScope
 #include <transphorm/execution_context.h>  // VectorReg (the trace's written register)
@@ -26,8 +27,6 @@
 #include <transphorm/program_image.h>   // initialGlobalBlock
 #include <transphorm/type_registry.h>
 
-#include <unordered_set>  // buildReturnPoints: dedup Function* across program + registry
-#include <unordered_map>  // rp-race detector: Function* -> last stamping thread
 #include <mutex>          // rp-race detector map guard
 #include <thread>         // rp-race detector: this_thread::get_id
 
@@ -373,7 +372,7 @@ Function* Interpreter::ensureProgramBody(Function* func,
         // without bound, or any return to per-context stamping, is.
         {
             static std::mutex rpOwnerMu;
-            static std::unordered_map<Function*, std::thread::id> rpOwner;
+            static FlatMap<Function*, std::thread::id> rpOwner;
             static std::atomic<uint64_t> crossThreadStamps{0};
             const std::thread::id me = std::this_thread::get_id();
             std::lock_guard<std::mutex> guard(rpOwnerMu);

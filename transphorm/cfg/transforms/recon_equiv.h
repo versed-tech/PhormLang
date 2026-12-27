@@ -20,11 +20,14 @@
 // value flow.
 // ============================================================================
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_instruction.h>
 
 #include <transphorm/cfg/cfg.h>
 
-#include <unordered_map>
 #include <vector>
 
 // Verify that the CURRENT CFG IR preserves the value flow of `preSpill` (the
@@ -68,12 +71,12 @@ VReg reconOrigOf(const VRegToVReg& freshToOrig, VReg v);
 // since is not a key and stands for its one predecessor (argFromEdge).
 struct PhiRecord {
     VReg rd;
-    std::unordered_map<const CFGBlock*, VReg> argFrom;
+    FlatMap<const CFGBlock*, VReg> argFrom;
 };
 // The name `phi` takes along the edge from `p`, seeing through blocks minted on the edge;
 // NO_REG when the edge is not one the phi had.
 VReg argFromEdge(const PhiRecord& phi, const CFGBlock* p);
-using PhiSnapshot = std::unordered_map<const CFGBlock*, std::vector<PhiRecord>>;
+using PhiSnapshot = FlatMap<const CFGBlock*, std::vector<PhiRecord>>;
 PhiSnapshot snapshotPhis(const CFG& cfg);
 
 // Does every RELOAD read back the VALUE it names?
@@ -90,5 +93,5 @@ PhiSnapshot snapshotPhis(const CFG& cfg);
 // is why the slot-overlap check after colouring, comparing abstract slots, cannot see a
 // sharing that went wrong. `phaseTag` names the call site in the finding.
 void verifySpillSlotValues(CFG& cfg, const PhiSnapshot& phis, const VRegToVReg& freshToOrig,
-                           const std::unordered_map<VReg, int32_t>& entrySlots,
+                           const VRegMap<int32_t>& entrySlots,
                            const char* phaseTag);

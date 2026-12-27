@@ -16,14 +16,15 @@
 // whole-function map rebuilt per question (or per edit) would make the asker's loop
 // questions x function.
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg/cfg.h>
 
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 struct MentionIndex {
-    std::unordered_map<VReg, std::vector<CFGBlock*>> blocks;
+    VRegMap<std::vector<CFGBlock*>> blocks;
 
     explicit MentionIndex(CFG& cfg);
 

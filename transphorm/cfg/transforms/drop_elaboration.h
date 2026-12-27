@@ -25,7 +25,10 @@
 // This approach is similar to Rust MIR's StorageLive/StorageDead markers.
 
 #include <inphorm/ir_ops.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/callable_registry.h>
 #include <transphorm/ir_core.h>    // Function::SuspendPoint
@@ -41,8 +44,6 @@
 #include <transphorm/cfg/cfg_debug.h>
 
 #include <vector>
-#include <unordered_set>
-#include <unordered_map>
 
 class VRegMinter;
 struct ZeroInitIndex;
@@ -104,10 +105,10 @@ private:
 
     // Allocations that were replaced by reassignment
     // These should be treated as consumed and not dropped at scope end
-    std::unordered_set<int> replacedAllocIds_;
+    FlatSet<int> replacedAllocIds_;
 
     // Stack offsets with STACK_ALLOC struct markers (for suppressing duplicate call-result DROPs)
-    std::unordered_set<int32_t> structMarkerOffsets_;
+    FlatSet<int32_t> structMarkerOffsets_;
 
     // Continuation blocks created during drop insertion map to their
     // split-parent block. DominanceAnalysis was computed before these
@@ -115,13 +116,13 @@ private:
     // a continuation inherits all predecessors of its split parent,
     // it's dominated by everything that dominates the parent. Resolve
     // continuations back to their original block for dominance checks.
-    std::unordered_map<CFGBlock*, CFGBlock*> continuationOrigin_;
+    FlatMap<CFGBlock*, CFGBlock*> continuationOrigin_;
     // `block`, or the original block a chain of continuations was split from.
     CFGBlock* continuationRoot(CFGBlock* block) const;
 
     // Collect allocations, keyed by scope ID for O(1) lookup at SCOPE_END
     void collectAllocationsWithScope(CFG& cfg,
-                                      std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope);
+                                      FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope);
 
     // Consumed tracking is path-sensitive: each entry maps allocId to
     // the list of blocks where a consume event fired (CONSUME_SLOT,
@@ -132,29 +133,29 @@ private:
     // would each mark their local as consumed, making the OTHER
     // branch's scope-exit drop silently skip a live allocation —
     // leaking the unreturned value on that path.
-    using ConsumedMap = std::unordered_map<int, std::vector<CFGBlock*>>;
+    using ConsumedMap = FlatMap<int, std::vector<CFGBlock*>>;
 
     // Analyze ownership: track copies and consumption (with scope tracking)
     void analyzeOwnershipWithScope(CFG& cfg,
-                                    std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+                                    FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
                                     VRegToInt& regToAllocId,
                                     ConsumedMap& consumed);
 
     // State shared by the per-instruction phases of analyzeOwnershipWithScope.
     struct OwnershipScanState {
-        std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope;
+        FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope;
         VRegToInt& regToAllocId;
         ConsumedMap& consumed;
         // Registers holding stack addresses (derived from LEA [RBP+...]): register -> stack offset
-        std::unordered_map<VReg, int32_t> regToStackOffset = {};
+        VRegMap<int32_t> regToStackOffset = {};
         // allocId -> (scopeId, index) for updating stack storage info
-        std::unordered_map<int, std::pair<int64_t, size_t>> allocIdToLocation = {};
+        FlatMap<int, std::pair<int64_t, size_t>> allocIdToLocation = {};
         // Stack offset -> allocId, struct markers excluded
-        std::unordered_map<int32_t, int> stackOffsetToAllocId = {};
+        FlatMap<int32_t, int> stackOffsetToAllocId = {};
         // Stack offset -> allocId, struct markers included
-        std::unordered_map<int32_t, int> allStackOffsetToAllocId = {};
+        FlatMap<int32_t, int> allStackOffsetToAllocId = {};
         // (block, instrIndex) -> allocId
-        std::unordered_map<CFGBlock*, std::unordered_map<size_t, int>> allocLookup = {};
+        FlatMap<CFGBlock*, FlatMap<size_t, int>> allocLookup = {};
     };
     void initOwnershipScan(OwnershipScanState& s);
     // CONSUME_SLOT: mark the slot's allocation consumed.
@@ -192,7 +193,7 @@ private:
     // Insert DROP instructions at SCOPE_END markers
     // Uses map for O(1) lookup of allocations by scope ID
     bool insertDropsAtScopeEnd(CFG& cfg,
-                                const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+                                const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
                                 const VRegToInt& regToAllocId,
                                 const ConsumedMap& consumed);
 
@@ -203,7 +204,7 @@ private:
     // before it. Returns true when the block was split (the caller stops scanning it); i may
     // advance past inserted drops.
     bool insertDropsForScope(CFG& cfg,
-                             const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+                             const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
                              const ConsumedMap& consumed, ZeroInitIndex& zeroInit,
                              CFGBlock* block, size_t& i, bool& modified);
 
@@ -220,11 +221,11 @@ private:
     // Does the allocation's own scope drop it on every path that built it (see the definition)?
     bool ownScopeEndsDropIt(const TrackedAllocation& alloc);
     // Every SCOPE_END's block by scope, as the function stood when insertDropsAtScopeEnd began.
-    std::unordered_map<int64_t, std::vector<CFGBlock*>> scopeEndBlocks_;
+    FlatMap<int64_t, std::vector<CFGBlock*>> scopeEndBlocks_;
     // ownScopeEndsDropIt's answer by allocId, for one insertDropsAtScopeEnd: a property of the
     // allocation alone (its scope's ends and its def block, as the pass found them; a split
     // keeps every path between those blocks), asked at every scope end it does not dominate.
-    std::unordered_map<int, bool> ownScopeEndsMemo_;
+    FlatMap<int, bool> ownScopeEndsMemo_;
 
     // Phase 1 of a scope-end drop: build the drop blocks for `toDrop` in LIFO order into
     // `entries`. Returns true if any entry needs more than one block.
@@ -238,14 +239,14 @@ private:
 
     // The CFG_DEBUG per-allocation disposition report; also clears droppedAt_ / skipped_.
     void reportDropDispositions(
-        const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+        const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
         const ConsumedMap& consumed);
 
     // Disposition bookkeeping for the CFG_DEBUG report at the end of
     // insertDropsAtScopeEnd: where each allocation's DROP was emitted, and why
     // one was declined. Debug-only, cleared per function.
-    std::unordered_map<int, CFGBlock*> droppedAt_;
-    std::unordered_map<int, std::string> skipped_;
+    FlatMap<int, CFGBlock*> droppedAt_;
+    FlatMap<int, std::string> skipped_;
 
     // Held for the duration of insertDropsAtScopeEnd. By value because
     // AnalysisManager::getResult returns the result by value -- one copy per
@@ -331,7 +332,7 @@ private:
 
     void collectSuspendPoints(
         CFG& cfg,
-        const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+        const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
         const ConsumedMap& consumed);
 
     // The state collectSuspendPoints' phases share (defined in the .cpp).

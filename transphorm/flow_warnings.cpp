@@ -17,6 +17,8 @@
 // reported at all: something else may assign it. Nor is one written a field or an element at a
 // time: that builds the value piecewise, and only a whole-value assignment assigns it.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/callable_registry.h>   // CallableInfo::signature
 #include <transphorm/const_fold.h>          // foldConstInt
@@ -33,7 +35,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 // A tracked local: still its zero, assigned, or assigned on some paths only.
@@ -170,14 +171,14 @@ private:
     std::function<bool(const Node&)> exhaustive_;
     ConstGlobalFn constGlobal_;
     std::vector<Var> vars_;
-    std::unordered_map<const Node*, int> declIndex_;        // a declaration walked again keeps its local
+    FlatMap<const Node*, int> declIndex_;        // a declaration walked again keeps its local
     // A name in scope: its local (-1 for one not followed), and its value if it is a `const`
     // local whose initializer folds.
     struct Binding {
         int var = -1;
         std::optional<int64_t> constant;
     };
-    std::vector<std::unordered_map<ISymbol, Binding>> scopes_;
+    std::vector<FlatMap<ISymbol, Binding>> scopes_;
     std::vector<Loop*> loops_;
     FlowState st_;
     // Findings are recorded on the pass that settles a loop, not the ones that find its fixpoint:

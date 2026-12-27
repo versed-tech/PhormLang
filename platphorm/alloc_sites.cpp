@@ -16,7 +16,7 @@
 #include <windows.h>
 #endif
 
-static std::atomic<bool> g_active{false};
+std::atomic<bool> g_allocSitesActive{false};
 static int g_rate = 0;
 
 // A recording or a lookup allocates (the maps), and that allocation re-enters
@@ -82,17 +82,13 @@ static uint64_t hashFrames(void* const* frames, int depth) {
 }
 #endif
 
-bool phorm_alloc_sites_active() {
-    return g_active.load(std::memory_order_relaxed);
-}
-
 void phorm_alloc_sites_enable(int rate) {
     if (rate <= 0) return;
     g_rate = rate;
     tl_inside = true;
     (void)state();
     tl_inside = false;
-    g_active.store(true, std::memory_order_release);
+    g_allocSitesActive.store(true, std::memory_order_release);
 }
 
 void phorm_alloc_site_record(void* p, size_t size) {

@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/block_copy.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -25,8 +28,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -101,7 +102,7 @@ const char* blockCopyDecline(CFGBlock* P, CFGBlock* M, int maxInstrs) {
 // Only the blocks naming one of `vars` are scanned (the index's superset): no other block
 // uses or defines them, and the propagation stops at their defs.
 struct VarLiveIn {
-    std::unordered_map<VReg, std::unordered_set<const CFGBlock*>> in;
+    VRegMap<FlatSet<const CFGBlock*>> in;
     bool test(VReg v, const CFGBlock* b) const {
         auto it = in.find(v);
         return it != in.end() && it->second.count(b) != 0;
@@ -109,16 +110,16 @@ struct VarLiveIn {
 };
 
 static VarLiveIn computeVarLiveIn(const MentionIndex& mentions,
-                                  const std::unordered_set<VReg>& vars) {
+                                  const VRegSet& vars) {
     VarLiveIn R;
-    std::unordered_map<VReg, std::unordered_set<const CFGBlock*>> defines;
+    VRegMap<FlatSet<const CFGBlock*>> defines;
     for (VReg v : vars) { R.in[v]; defines[v]; }
     std::vector<std::pair<VReg, CFGBlock*>> liveInWork;    // v live into the block
     std::vector<std::pair<VReg, CFGBlock*>> liveOutSeeds;  // v live out of the block
     VRegList uses;
     for (CFGBlock* X : mentions.blocksNaming(VRegList(vars.begin(), vars.end()))) {
         if (!X->reachable || !X->irBlock) continue;
-        std::unordered_set<VReg> definedHere;
+        VRegSet definedHere;
         for (const Instruction& in : X->irBlock->instructions) {
             if (in.op == OpRegistry::PHI) {
                 for (size_t i = 0; i < in.callArgs.size() && i < X->predecessors.size(); ++i) {
@@ -165,7 +166,7 @@ void copyBlockForPred(CFG& cfg, AnalysisManager& am, MentionIndex& mentions, VRe
     // the value was live into it, and every join already exists (the copy has one
     // predecessor, so it is never one).
     // Only M's values are asked about, so only their liveness is computed (VarLiveIn).
-    std::unordered_set<VReg> mDefs;
+    VRegSet mDefs;
     for (const Instruction& in : M->irBlock->instructions) {
         const VReg d = (in.op == OpRegistry::PHI) ? in.rd : InstrAccess::getDef(in);
         if (d != NO_REG && x64::isVirtualReg(d)) mDefs.insert(d);
@@ -199,7 +200,7 @@ void copyBlockForPred(CFG& cfg, AnalysisManager& am, MentionIndex& mentions, VRe
     if (fromIdx == M->predecessors.size())
         throw std::runtime_error("copyBlockForPred: " + blockId(P) + " is not a predecessor of " + blockId(M));
 
-    std::unordered_set<VReg> defs = mDefs;   // grows in the debug footprint below
+    VRegSet defs = mDefs;   // grows in the debug footprint below
 
     const bool dbg = cfgDebugActive();
     // The copied block, its predecessor, its successors, and every block reading a
@@ -219,7 +220,7 @@ void copyBlockForPred(CFG& cfg, AnalysisManager& am, MentionIndex& mentions, VRe
                 if (reads) { show.push_back(bp.get()); break; }
             }
         }
-        std::unordered_set<CFGBlock*> seen;
+        FlatSet<CFGBlock*> seen;
         for (CFGBlock* b : show) {
             if (!seen.insert(b).second || !b->irBlock) continue;
             std::string preds;
@@ -291,7 +292,7 @@ void copyBlockForPred(CFG& cfg, AnalysisManager& am, MentionIndex& mentions, VRe
     renameTimer.emplace("BlockCopy.Rename");
     PhiPlacement pp = [&]{ CFG_PASS_TIME("BlockCopy.Rename.PlacePhis");
                            return placePhisAtIDFSparse(cfg, defBlocks, liveInGate); }();
-    std::unordered_map<VReg, VReg> fresh;   // for the footprint dump: a renamed def still names M's value
+    VRegMap<VReg> fresh;   // for the footprint dump: a renamed def still names M's value
     // Every block that can name one of M's values: those the index lists (M itself,
     // its readers, the successors whose phis took M's value), the copy, and the
     // placed phis' blocks -- the rename's whole footprint, not the dominator tree.

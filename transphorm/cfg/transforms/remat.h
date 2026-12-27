@@ -38,6 +38,8 @@
 // and sees constant roots only -- fp_const_fold asks "is this a constant", and the
 // loop hoists budget a recompute as free.
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>                 // InstrAccess::forEachUseSlot (bindRematInputs)
 #include <transphorm/ir_instruction.h>
 
@@ -45,7 +47,6 @@
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <functional>
-#include <unordered_map>
 #include <vector>
 
 struct InvariantArgSlots;
@@ -76,7 +77,7 @@ bool collectRematChain(VReg v, const DefLookup& defOf, const InvariantArgSlots* 
 bool rematChainLoads(const InstrVec& chain);
 
 // A DefLookup over a vreg -> def map.
-DefLookup defLookupOf(const std::unordered_map<VReg, const Instruction*>& defOf);
+DefLookup defLookupOf(const VRegMap<const Instruction*>& defOf);
 
 // GCC-style (lra-remat.cc) rematerialization FROM LIVE INPUTS: a value whose def is
 // one cheap, memory-free, register-only op (`lea`, add/sub/and/or/xor/shift with an
@@ -104,7 +105,7 @@ struct RematFromLive {
     Instruction def;                       // the def, writing v; operands bound per point
     std::vector<std::vector<VReg>> names;  // per use slot, forEachUseSlot order
 };
-bool rematFromLiveForm(VReg v, const std::unordered_map<VReg, const Instruction*>& defOf,
+bool rematFromLiveForm(VReg v, const VRegMap<const Instruction*>& defOf,
                        const Function* fn, std::vector<RematFromLive>& out);
 
 // Rewrite an `add`/`sub` of an immediate, or `inc`/`dec`, into the `lea` that computes

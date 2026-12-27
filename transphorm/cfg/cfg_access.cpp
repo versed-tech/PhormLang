@@ -1,6 +1,9 @@
 #include <transphorm/cfg/cfg_access.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>       // isVirtualReg (definedVRegs)
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_core.h>                   // Function (slotLayout, firstUnclaimedVReg)
 #include <transphorm/op_registry.h>               // isBlockTerminator
@@ -9,10 +12,9 @@
 
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
-void applyUseRenames(CFG& cfg, const std::unordered_map<VReg, VReg>& rename) {
+void applyUseRenames(CFG& cfg, const VRegMap<VReg>& rename) {
     if (rename.empty()) return;
     auto final_ = [&](VReg v) {
         for (int guard = 0; guard < 16; ++guard) {
@@ -30,8 +32,8 @@ void applyUseRenames(CFG& cfg, const std::unordered_map<VReg, VReg>& rename) {
     }
 }
 
-std::unordered_set<VReg> entryDefinedVRegs(const Function& fn) {
-    std::unordered_set<VReg> out;
+VRegSet entryDefinedVRegs(const Function& fn) {
+    VRegSet out;
     for (VReg p : fn.paramVirtRegs)
         if (x64::isVirtualReg(p)) out.insert(p);
     if (x64::isVirtualReg(fn.hiddenRetPtrVReg)) out.insert(fn.hiddenRetPtrVReg);
@@ -81,8 +83,8 @@ CopyClasses copyClassesOf(const CFG& cfg) {
     return c;
 }
 
-std::unordered_set<VReg> definedVRegs(const CFG& cfg) {
-    std::unordered_set<VReg> out;
+VRegSet definedVRegs(const CFG& cfg) {
+    VRegSet out;
     if (cfg.function) out = entryDefinedVRegs(*cfg.function);
     for (const auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -94,8 +96,8 @@ std::unordered_set<VReg> definedVRegs(const CFG& cfg) {
     return out;
 }
 
-std::unordered_map<VReg, int> vregDefCounts(const CFG& cfg) {
-    std::unordered_map<VReg, int> count;
+VRegMap<int> vregDefCounts(const CFG& cfg) {
+    VRegMap<int> count;
     if (cfg.function)
         for (VReg v : entryDefinedVRegs(*cfg.function)) count[v] = 1;
     for (const auto& blk : cfg.blocks) {
@@ -118,8 +120,8 @@ std::unordered_map<VReg, int> vregDefCounts(const CFG& cfg) {
     return count;
 }
 
-std::unordered_set<VReg> loopVRegDefs(const LoopInfo* L) {
-    std::unordered_set<VReg> out;
+VRegSet loopVRegDefs(const LoopInfo* L) {
+    VRegSet out;
     for (const CFGBlock* B : L->blocks) {
         if (!B || !B->irBlock) continue;
         for (const Instruction& in : B->irBlock->instructions) {
@@ -250,7 +252,7 @@ bool endsWithSoleTerminator(const BasicBlock* block) {
 // blocks (selects, blends) touch no flag, and stopping one block down would read every
 // compare above them as live. A block already on the walk adds no path of its own.
 static bool flagsDeadFrom(const CFGBlock& block, size_t from, const Function& fn,
-                          std::unordered_set<const CFGBlock*>& seen) {
+                          FlatSet<const CFGBlock*>& seen) {
     using FlagFate = InstrAccess::FlagFate;
     switch (InstrAccess::flagFateFrom(block.irBlock->instructions, from, fn)) {
         case FlagFate::Read:        return false;
@@ -269,12 +271,12 @@ static bool flagsDeadFrom(const CFGBlock& block, size_t from, const Function& fn
 bool flagsDeadAfter(const CFGBlock& block, size_t at, const Function& fn) {
     // `block` itself is not seen yet: reached again around a loop, its top -- above `at` --
     // is walked like any block's.
-    std::unordered_set<const CFGBlock*> seen;
+    FlatSet<const CFGBlock*> seen;
     return flagsDeadFrom(block, at + 1, fn, seen);
 }
 
 bool flagsDeadAtEntry(const CFGBlock& block, const Function& fn) {
-    std::unordered_set<const CFGBlock*> seen;
+    FlatSet<const CFGBlock*> seen;
     return flagsDeadFrom(block, 0, fn, seen);
 }
 
@@ -309,12 +311,12 @@ static bool isAddressArithOp(Op op) {
            op == Op::LEA_R;
 }
 
-void collectAddressFoldedDefs(const LoopInfo* L, std::unordered_set<VReg>& out) {
+void collectAddressFoldedDefs(const LoopInfo* L, VRegSet& out) {
     out.clear();
     if (!L) return;
 
-    std::unordered_map<VReg, const Instruction*> defOf;
-    std::unordered_map<VReg, std::vector<const Instruction*>> useSites;
+    VRegMap<const Instruction*> defOf;
+    VRegMap<std::vector<const Instruction*>> useSites;
     for (const CFGBlock* B : L->blocks) {
         if (!B || !B->reachable || !B->irBlock) continue;
         for (const Instruction& in : B->irBlock->instructions) {
@@ -379,7 +381,7 @@ int loopBodyCostFolded(const LoopInfo* L) {
         }
     }
 
-    std::unordered_set<VReg> folds;
+    VRegSet folds;
     collectAddressFoldedDefs(L, folds);
 
     // collectAddressFoldedDefs itself is unconditional: the full-unroll gate

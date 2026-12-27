@@ -21,6 +21,10 @@
 //
 // Dependencies: ReachabilityAnalysis
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>    // Function (name)
 
@@ -30,8 +34,6 @@
 #include <transphorm/cfg/cfg_debug.h>
 
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 
 
 enum class NullState {
@@ -109,8 +111,8 @@ private:
     std::vector<NullWarning> warnings_;
     VRegSet pointerVars_;
 
-    std::unordered_map<CFGBlock*, std::unordered_map<VReg, NullState>> nullStateIn_;
-    std::unordered_map<CFGBlock*, std::unordered_map<VReg, NullState>> nullStateOut_;
+    FlatMap<CFGBlock*, VRegMap<NullState>> nullStateIn_;
+    FlatMap<CFGBlock*, VRegMap<NullState>> nullStateOut_;
 
     void initializeStates(CFG& cfg) {
         // In register-based IR, we don't have explicit type info on registers.
@@ -171,7 +173,7 @@ private:
 
     bool processBlock(CFGBlock* block, CFG& cfg) {
         // Compute state at entry from predecessors
-        std::unordered_map<VReg, NullState> stateIn;
+        VRegMap<NullState> stateIn;
 
         if (block == cfg.entry) {
             for (VReg var : pointerVars_) {
@@ -209,7 +211,7 @@ private:
         }
 
         // Process instructions — transfer function
-        std::unordered_map<VReg, NullState> stateOut = stateIn;
+        VRegMap<NullState> stateOut = stateIn;
         processInstructions(block, stateOut);
 
         // Check convergence
@@ -227,14 +229,14 @@ private:
     }
 
     void processInstructions(CFGBlock* block,
-                            std::unordered_map<VReg, NullState>& state) {
+                            VRegMap<NullState>& state) {
         for (const Instruction& instr : block->irBlock->instructions) {
             updateStateForInstruction(instr, state);
         }
     }
 
     void applyBranchConstraints(CFGBlock* pred, CFGBlock* succ,
-                               std::unordered_map<VReg, NullState>& state) {
+                               VRegMap<NullState>& state) {
         // Look for pattern: CMP_RI vreg, 0 followed by conditional jump
         // If the jump is JE/JNE, we can refine null state in the target blocks
         auto& instrs = pred->irBlock->instructions;
@@ -290,7 +292,7 @@ private:
             auto stateIt = nullStateIn_.find(block.get());
             if (stateIt == nullStateIn_.end()) continue;
 
-            std::unordered_map<VReg, NullState> currentState = stateIt->second;
+            VRegMap<NullState> currentState = stateIt->second;
             size_t instrIdx = 0;
 
             for (const Instruction& instr : block->irBlock->instructions) {
@@ -340,7 +342,7 @@ private:
     // fixpoint's in-state, so a different transfer there would see states the fixpoint never
     // computed.
     void updateStateForInstruction(const Instruction& instr,
-                                  std::unordered_map<VReg, NullState>& state) {
+                                  VRegMap<NullState>& state) {
         VReg def = InstrAccess::getDef(instr);
         if (def == NO_REG || pointerVars_.find(def) == pointerVars_.end()) return;
 

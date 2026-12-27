@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/fp_const_fold.h>
 
 #include <inphorm/ir_ops.h>
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -16,15 +19,13 @@
 #include <transphorm/cfg/cfg_access.h>
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/loop_invariance.h>   // constantBits, DefInstrMap
-#include <transphorm/cfg/transforms/remat.h>             // isRematerializable
 #include <transphorm/cfg/transforms/reg_budget.h>      // xmmPressureBudget
+#include <transphorm/cfg/transforms/remat.h>             // isRematerializable
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // Below: `use` read the broadcast `c` (its register image `bits`, float lanes `f32`), rewritten
@@ -44,7 +45,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
     // Single def per vreg (SSA) + use counts + def block, over the whole
     // function. Pointers into the instruction vectors stay valid: this pass
     // only overwrites elements in place (never inserts/erases).
-    std::unordered_map<VReg, CFGBlock*> defBlock;
+    VRegMap<CFGBlock*> defBlock;
     const SsaDefUse du = buildSsaDefUse(cfg, [&](Instruction& in, CFGBlock& blk) {
         const VReg d = InstrAccess::getDef(in);
         if (d != NO_REG) defBlock[d] = &blk;
@@ -103,7 +104,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
     static const bool underPressure = kFpConstFoldPressure.asBool();
     std::shared_ptr<SsaLivenessResult> live;
     const RegionalLivenessResult* regional = nullptr;
-    std::unordered_map<LoopInfo*, bool> overBudget;
+    FlatMap<LoopInfo*, bool> overBudget;
     uint32_t byPressure = 0;   // folds of an outside constant, made only for the pressure
     auto loopOverBudget = [&](LoopInfo* L) -> bool {
         if (!underPressure) return false;
@@ -126,7 +127,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
     // peaked at 31 of 16, and the loop's excess folded two more constants into the main path,
     // which had a register for each, one more load an iteration.
     static const bool atUse = kFpConstFoldAtUse.asBool();
-    std::unordered_map<CFGBlock*, uint32_t> blockLeft;   // registers still to free there
+    FlatMap<CFGBlock*, uint32_t> blockLeft;   // registers still to free there
     // A block's demand leaves out a CONSTANT it neither defines nor reads (one only the lane arm
     // beside it reads): the allocator evicts that around it and rebuilds it after. A computed
     // value passing through still needs its register or a store and a reload -- counted.
@@ -135,7 +136,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
         auto it = blockLeft.find(b);
         if (it != blockLeft.end()) return it->second;
         const std::vector<CFGBlock*> region{b};
-        std::unordered_set<VReg> defs, uses;
+        VRegSet defs, uses;
         collectRegionDefsUses(region, defs, uses);
         PressurePolicy pol;
         pol.region = &region;
@@ -273,9 +274,9 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
     // operands, the rest in registers.
     if (underPressure) {
         struct Reader { Instruction* in; CFGBlock* blk; };
-        std::unordered_map<VReg, std::vector<Reader>> readers;   // each 32-byte pool broadcast's
-        std::unordered_map<VReg, int64_t> bcastBits;
-        std::unordered_map<VReg, bool> bcastF32;
+        VRegMap<std::vector<Reader>> readers;   // each 32-byte pool broadcast's
+        VRegMap<int64_t> bcastBits;
+        VRegMap<bool> bcastF32;
         for (auto& blk : cfg.blocks) {
             if (!blk->reachable || !blk->irBlock) continue;
             for (Instruction& in : blk->irBlock->instructions) {
@@ -300,12 +301,12 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
         // Per loop over budget: the constants every reader of which in that loop folds. A constant
         // read in several loops (a vector loop and its unrolled remainder) is decided per loop:
         // the loops it folds in read the pool, the others keep it in a register.
-        std::unordered_map<LoopInfo*, std::vector<std::pair<size_t, VReg>>> cands;
+        FlatMap<LoopInfo*, std::vector<std::pair<size_t, VReg>>> cands;
         for (auto& [c, rs] : readers) {
             auto db = defBlock.find(c);
             if (db == defBlock.end()) continue;
             struct InLoop { size_t readers = 0; bool fold = true; };
-            std::unordered_map<LoopInfo*, InLoop> byLoop;
+            FlatMap<LoopInfo*, InLoop> byLoop;
             for (const Reader& r : rs) {
                 if (!r.blk->loop) continue;
                 InLoop& e = byLoop[r.blk->loop];
@@ -368,7 +369,7 @@ uint32_t foldFpConstOperands(CFG& cfg, AnalysisManager& am) {
 // An input every reader of which a rewrite took (`lost` counts them; du's counts are from
 // before) is dead: the MOV_RI under a lift, a zero under a broadcast. Inner ones first, so
 // their MOV_RI inputs are seen dead after them.
-void dropRewrittenInputs(SsaDefUse& du, std::unordered_map<VReg, int>& lost) {
+void dropRewrittenInputs(SsaDefUse& du, VRegMap<int>& lost) {
     for (bool again = true; again; ) {
         again = false;
         for (auto& [v, n] : lost) {
@@ -390,7 +391,7 @@ uint32_t fpZeroIdioms(CFG& cfg) {
     // The same defs, read by constantBits; a rewrite below overwrites an instruction in place,
     // so both see it.
     const DefInstrMap defIns(du.defOf.begin(), du.defOf.end());
-    std::unordered_map<VReg, int> lost;   // uses each register gave up to a rewrite
+    VRegMap<int> lost;   // uses each register gave up to a rewrite
     auto zero = [&](VReg v, bool wide) {
         int64_t bits = 0;
         return constantBits(v, defIns, wide, bits) && bits == 0;
@@ -436,13 +437,13 @@ uint32_t fpPoolLoads(CFG& cfg) {
     if (!kFpPoolLoads.asBool() || !cfg.function) return 0;
     SsaDefUse du = buildSsaDefUse(cfg, nullptr);
     const DefInstrMap defIns(du.defOf.begin(), du.defOf.end());
-    std::unordered_set<VReg> broadcastRead;
+    VRegSet broadcastRead;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions)
             if (isRegisterBroadcast(in.op)) broadcastRead.insert(in.rs1);
     }
-    std::unordered_map<VReg, int> lost;
+    VRegMap<int> lost;
     uint32_t made = 0;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -549,7 +550,7 @@ uint32_t foldPoolBroadcasts(CFG& cfg) {
     static const int limitFlag = kFpPoolOperandsLimit.asInt();
     const int limit = limitFlag >= 0 && cfgDebugFnMatches(cfg.function->name.c_str()) ? limitFlag : -1;
     // Every read of every vreg, a phi's inputs included: the broadcast folds only into its one.
-    std::unordered_map<VReg, uint32_t> reads;
+    VRegMap<uint32_t> reads;
     VRegList uses;
     for (const auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -568,7 +569,7 @@ uint32_t foldPoolBroadcasts(CFG& cfg) {
         if (!blk->reachable || !blk->irBlock) continue;
         InstrVec& ins = blk->irBlock->instructions;
         // This block's single-read 32-byte broadcasts, by the vreg they define.
-        std::unordered_map<VReg, size_t> bcast;
+        VRegMap<size_t> bcast;
         for (size_t i = 0; i < ins.size(); ++i) {
             Instruction& in = ins[i];
             if (in.op == Op::VBROADCASTSD_RC || in.op == Op::VBROADCASTSS_RC) {

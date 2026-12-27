@@ -2,6 +2,8 @@
 
 #include <inphorm/ir_ops.h>   // Op
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -19,8 +21,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -47,7 +47,7 @@ static bool ltdDisabled() {
 static std::vector<CFGBlock*> walkChainFrom(CFGBlock* head, size_t maxLen) {
     std::vector<CFGBlock*> chain;
     CFGBlock* cur = head;
-    std::unordered_set<CFGBlock*> seen;
+    FlatSet<CFGBlock*> seen;
     while (cur && chain.size() < maxLen) {
         if (seen.count(cur)) break;
         seen.insert(cur);
@@ -257,7 +257,7 @@ size_t duplicateLoopTails(CFG& cfg, AnalysisManager& am) {
     while (!pending.empty()) {
         // The FIRST loop in cfg.loops with each header, as the one-dup-at-a-time loop's
         // search found: one header can head several loops.
-        std::unordered_map<CFGBlock*, LoopInfo*> loopOf;
+        FlatMap<CFGBlock*, LoopInfo*> loopOf;
         for (auto& Lp : cfg.loops)
             if (Lp && Lp->header) loopOf.emplace(Lp->header, Lp.get());
         struct Recognized { CFGBlock* hdr; LoopInfo* L; bool ok; DupCandidate cand; };
@@ -270,7 +270,7 @@ size_t duplicateLoopTails(CFG& cfg, AnalysisManager& am) {
             round.push_back(std::move(r));
         }
         pending.clear();
-        std::unordered_set<const CFGBlock*> touched;
+        FlatSet<const CFGBlock*> touched;
         auto footprintTouched = [&](const LoopInfo* L) {
             for (CFGBlock* B : L->blocks)
                 if (touched.count(B)) return true;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/module_dep_hash.h>   // ModuleDepHash (depInterfacesUnchanged, recordedTable)
 #include <transphorm/module_loader.h>   // ISymbol, ModuleLoadFlags, CallableRegistry + findSource/scanSourceImports
 
@@ -10,7 +12,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -129,15 +130,15 @@ private:
     std::shared_ptr<const std::vector<ModuleDepHash>> recordedTable(ISymbol q, bool resident) const;
     // Why each module's own pmod was stale, recorded with selfCurrent_ when
     // `--flag recompile-reason` is on.
-    std::unordered_map<ISymbol, std::string> selfStaleWhy_;
+    FlatMap<ISymbol, std::string> selfStaleWhy_;
 
-    std::unordered_map<ISymbol, Node> dag_;
+    FlatMap<ISymbol, Node> dag_;
 
     // Self-staleness (own compiler+source hash) for each source module, computed once before the run and
     // then READ-ONLY, so resolveModule reads it concurrently without a lock. This is the part of the
     // freshness decision that needs no compilation; the dep-interface part (depInterfacesUnchanged) is
     // evaluated lazily in resolveModule once the deps have published.
-    std::unordered_map<ISymbol, bool> selfCurrent_;
+    FlatMap<ISymbol, bool> selfCurrent_;
 
     // Run tallies for the summary line. Atomic: resolveModule runs concurrently on worker threads.
     std::atomic<size_t> loaded_{0};       // modules loaded fresh from disk (skipped recompile)
@@ -150,8 +151,8 @@ private:
     // pendingDeps_[m] = m's not-yet-published SOURCE deps (external stubs never publish, so they are
     // not counted). A publish of m fires the edge: decrement each dependent's pendingDeps_, and any
     // reaching 0 is enqueued (all its deps are now in the store).
-    std::unordered_map<ISymbol, std::vector<ISymbol>> dependents_;
-    std::unordered_map<ISymbol, std::atomic<int>> pendingDeps_;
+    FlatMap<ISymbol, std::vector<ISymbol>> dependents_;
+    FlatMap<ISymbol, std::atomic<int>> pendingDeps_;
 
     // A compiled module's backend starts once its front end is done AND every direct dependency's
     // backend tail has run, because its backend reads their final facts (applyImportedFacts). Two
@@ -161,7 +162,7 @@ private:
     // tail, helping the pool while it waited itself, ran that job on its own stack.
     static constexpr int kGateFeDone = 1;
     static constexpr int kGateStarted = 2;
-    std::unordered_map<ISymbol, std::atomic<int>> backendGate_;
+    FlatMap<ISymbol, std::atomic<int>> backendGate_;
     int runOptLevel_ = 0;   // this compile's opt level, for a backend a tail starts
     void tryStartBackend(ISymbol q, int optLevel);
 
@@ -173,8 +174,8 @@ private:
     // d, factWaits_[q] counts the tails q still waits for, and the tail re-resolves q at 0. Both
     // guarded by factWaitMu_, which a tail takes only after marking itself done.
     std::mutex factWaitMu_;
-    std::unordered_map<ISymbol, std::vector<ISymbol>> resolveOnTail_;
-    std::unordered_map<ISymbol, int> factWaits_;
+    FlatMap<ISymbol, std::vector<ISymbol>> resolveOnTail_;
+    FlatMap<ISymbol, int> factWaits_;
     bool deferUntilFactsFinal(ISymbol q, bool resident);
     void releaseFactWaiters(ISymbol d, int optLevel);
 
@@ -186,7 +187,7 @@ private:
     // Where the pool ranks its jobs (rank-jobs) it is source bytes throughout, the one unit the
     // modules and their functions share, and it ranks every job of the module.
     // Built once from dag_ + dependents_ before seeding (critpath-sched or rank-jobs), then READ-ONLY.
-    std::unordered_map<ISymbol, uint64_t> bLevel_;
+    FlatMap<ISymbol, uint64_t> bLevel_;
     // The longest bLevel_ among q's dependents: the work that waits for q's own to end.
     uint64_t workAfter(ISymbol q) const;
     // Queue one of q's module-level jobs: at q's bLevel_ where the pool ranks its jobs, else ahead
@@ -224,7 +225,7 @@ private:
         MaySuspEnter,
         MaySuspOk,
     };
-    std::unordered_map<ISymbol, std::atomic<int>> phase_;
+    FlatMap<ISymbol, std::atomic<int>> phase_;
     void setPhase(ISymbol q, ModulePhase p);
     static const char* phaseName(int p);
 };

@@ -20,6 +20,9 @@
 
 #include <inphorm/color_set.h>
 #include <inphorm/vreg.h>   // RegCls
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg/analyses/ssa_liveness.h>
 #include <transphorm/cfg/cfg.h>
@@ -27,8 +30,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 struct KeptLiveness;
@@ -91,12 +92,12 @@ struct PressurePolicy {
     std::function<bool(VReg)> include = nullptr;
     // Split each counted vreg into INVARIANT (not in this set) vs LOCAL (in it) at
     // the peak point, for the per-class headroom math. null = no split.
-    const std::unordered_set<VReg>* defsInRegion = nullptr;
+    const VRegSet* defsInRegion = nullptr;
     // Each class's values confined to callee-saved seats (collectCalleeConfined). null = no
     // callee-saved sub-budget tracking for that class (belady passes all three).
-    const std::unordered_set<VReg>* calleeGpr = nullptr;
-    const std::unordered_set<VReg>* calleeXmm = nullptr;
-    const std::unordered_set<VReg>* calleeMask = nullptr;
+    const VRegSet* calleeGpr = nullptr;
+    const VRegSet* calleeXmm = nullptr;
+    const VRegSet* calleeMask = nullptr;
     // Count the instruction's def at each point as pressure (belady: true, its
     // "pressure just after defining at i"; the unroll walk uses liveBefore only).
     bool addDefAtPoint = true;
@@ -140,16 +141,16 @@ struct PressureResult {
 // use outside, so it holds no register in the loop body and must not gate a
 // transform that needs one there. Shared by unroll's and LICM's gates.
 void collectRegionDefsUses(const std::vector<CFGBlock*>& region,
-                           std::unordered_set<VReg>& defs,
-                           std::unordered_set<VReg>& uses);
+                           VRegSet& defs,
+                           VRegSet& uses);
 
 // The transit discount as a PressurePolicy::include filter over `region`: an XMM value
 // always counts, a GPR value only when the region defines or reads it. Fills `defs` and
 // `uses`, which the filter reads, so they must outlive it.
 std::function<bool(VReg)> transitDiscountInclude(const std::vector<CFGBlock*>& region,
                                                  const Function* fn,
-                                                 std::unordered_set<VReg>& defs,
-                                                 std::unordered_set<VReg>& uses);
+                                                 VRegSet& defs,
+                                                 VRegSet& uses);
 
 // Compute peak register pressure over the policy's region.
 //
@@ -218,10 +219,10 @@ struct LoopHotness {
     bool byFreq;
     uint64_t coldPct;
     bool trace;
-    std::unordered_map<LoopInfo*, std::unordered_set<size_t>> blocksCache;
-    std::unordered_map<uint64_t, bool> enclMemo;
+    FlatMap<LoopInfo*, FlatSet<size_t>> blocksCache;
+    FlatMap<uint64_t, bool> enclMemo;
     LoopHotness(CFG& cfg, AnalysisManager& am);
-    const std::unordered_set<size_t>& hotBlocksOf(LoopInfo* L);
+    const FlatSet<size_t>& hotBlocksOf(LoopInfo* L);
     // `v` is read in a hot block of some loop enclosing L.
     bool hotInEnclosingLoop(VReg v, LoopInfo* L);
 };

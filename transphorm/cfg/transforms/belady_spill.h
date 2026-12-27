@@ -51,14 +51,14 @@
 // any spill/reload was emitted. `numSpills()/numReloads()` are exposed
 // for tests.
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <cstdint>
 #include <set>
 #include <tuple>
-#include <unordered_map>
-#include <unordered_set>
 
 
 // SSA-pipeline-internal helper. Not a TransformBase: this is invoked
@@ -70,8 +70,8 @@
 // mixed residency. Declared here because BeladySpiller takes a pointer to it.
 struct MemPinCandidates {
     VRegSet members;                                    // every candidate value
-    std::unordered_map<VReg, VReg> repOf;               // member -> class rep
-    std::unordered_map<VReg, std::vector<VReg>> byRep;  // rep -> its members
+    VRegMap<VReg> repOf;               // member -> class rep
+    VRegMap<std::vector<VReg>> byRep;  // rep -> its members
 };
 
 struct BeladyRun;   // one run()'s working state (belady_spill.cpp)
@@ -185,7 +185,7 @@ public:
     }
     // Pre-rename name -> slot of each entry-live-in value whose store cc_lowering emits,
     // so a slot check can seed the entry state the IR does not show.
-    const std::unordered_map<VReg, int32_t>& entryLiveInSpillSlots() const {
+    const VRegMap<int32_t>& entryLiveInSpillSlots() const {
         return entryLiveInSpillSlots_;
     }
 
@@ -229,7 +229,7 @@ public:
     // `Function::spilledParamSlots[post-rename name] = FrameSlotId{Spill,k}`
     // so cc_lowering can look up the slot keyed by the same name it
     // sees in `Function::paramVirtRegs[i]`.
-    std::unordered_map<VReg, int32_t> entryLiveInSpillSlots_;
+    VRegMap<int32_t> entryLiveInSpillSlots_;
 };
 
 // ============================================================================

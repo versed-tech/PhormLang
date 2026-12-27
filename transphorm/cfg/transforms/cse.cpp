@@ -2,7 +2,10 @@
 
 #include <inphorm/instr_table.h>   // desc(op).mnemonic (decision trace)
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME -- split CSE's own row three ways
 #include <transphorm/ir_access.h>
@@ -21,8 +24,6 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/reg_budget.h>                    // allocatableGprCount -- the allocator's k
 
-#include <unordered_map>
-#include <unordered_set>
 #include <algorithm>
 #include <map>
 #include <stdexcept>
@@ -122,7 +123,7 @@ static bool cheapMergeIsLocal(const CFGBlock* rBlk, size_t rIdx, const CFGBlock*
 }
 
 static size_t propagateCopiesThatEnableCse(CFG& cfg) {
-    std::unordered_map<VReg, const Instruction*> defOf;
+    VRegMap<const Instruction*> defOf;
     for (auto& b : cfg.blocks) {
         if (!b->reachable || !b->irBlock) continue;
         for (const Instruction& in : b->irBlock->instructions) {
@@ -221,18 +222,18 @@ struct CseRun {
     const bool renameUses;
     const bool loopDepthGate;
     bool modified;
-    std::unordered_map<VReg, VReg> renames{};   // eliminated def -> survivor (SSA only)
+    VRegMap<VReg> renames{};   // eliminated def -> survivor (SSA only)
     // Per-loop peak GPR pressure, computed on demand and reused: the seeding
     // loop below runs once per block, and computePressure walks every point in
     // the region.
-    std::unordered_map<LoopInfo*, int> loopPressure{};
+    FlatMap<LoopInfo*, int> loopPressure{};
     // exprId -> the one decline decision that applies to ALL of its reuse sites.
-    std::unordered_map<size_t, bool> exprDecline{};
+    FlatMap<size_t, bool> exprDecline{};
     size_t eliminated = 0;
 
     // Track which register holds each expression's value
     // Map: exprId -> register that holds the value
-    std::unordered_map<size_t, VReg> exprToReg{};
+    FlatMap<size_t, VReg> exprToReg{};
 
     // Def-site of every vreg, so a cross-block reuse candidate can be
     // dominance-checked.
@@ -256,12 +257,12 @@ struct CseRun {
     // exactly that shape (SSO arm vs heap arm), which made every `while` loop
     // calling `data()` on a by-value string read a null pointer at -O2 whenever
     // the string was short enough to be inline.
-    std::unordered_map<VReg, CFGBlock*> defBlock{};
+    VRegMap<CFGBlock*> defBlock{};
     // Vregs with defs in MORE THAN ONE block, which is possible only on the
     // pre-SSA run. `defBlock` cannot describe them, so they are refused rather
     // than checked against a def that may not be the reaching one. Conservative
     // by construction: under SSA this set stays empty and nothing changes.
-    std::unordered_set<VReg> multiDefVreg{};
+    VRegSet multiDefVreg{};
     // The defining OP of each vreg, so the decline trace can NAME the expression
     // it refused -- without it the trace prints a vreg number and the reader
     // cannot tell an imul from a lea, which is exactly the distinction the
@@ -269,7 +270,7 @@ struct CseRun {
     // Stored by value rather than as an Instruction*, so nothing depends on the
     // instruction vectors staying put.
     const bool traceDecls = cfgDebugActive();
-    std::unordered_map<VReg, Op> defOp{};
+    VRegMap<Op> defOp{};
     // A cross-block reuse hands the using block ONE register for the expression,
     // which is sound only while that register still holds the expression's CURRENT
     // value there.
@@ -318,14 +319,14 @@ struct CseRun {
     // block-level `gen` bitmap: an expression computed twice in one block with a
     // kill between them has COMP set by the second computation while the FIRST
     // one -- the register actually recorded in `defBlock` -- is stale.
-    std::unordered_map<VReg, int> defIdx{};
+    VRegMap<int> defIdx{};
     // Per block: vreg -> the LAST index in that block defining it. `defIdx` above
     // cannot serve: it is `emplace`, so it keeps the FIRST def and is global, while
     // the question below is "is there a def LATER THAN a given index, in THIS
     // block". Assignment (not emplace) keeps the last, and nothing here assumes one
     // def per vreg -- CSE also runs before SSA construction.
-    std::vector<std::unordered_map<VReg, int>> lastDefInBlock =
-        std::vector<std::unordered_map<VReg, int>>(cfg.numBlocks());
+    std::vector<VRegMap<int>> lastDefInBlock =
+        std::vector<VRegMap<int>>(cfg.numBlocks());
     // Per block: the index of its last call (-1 for none), the only instruction there that can
     // kill an expression in exprsKilledByCall.
     std::vector<int> lastCallInBlock = std::vector<int>(cfg.numBlocks(), -1);
@@ -450,7 +451,7 @@ struct CseRun {
             return within < o.within;
         }
     };
-    std::map<StaleKey, std::unordered_set<size_t>> staleReach{};
+    std::map<StaleKey, FlatSet<size_t>> staleReach{};
     std::vector<uint32_t> walkStamp{};   // a block's last walk; its staleIn in walkStale
     std::vector<char> walkStale{};
     uint32_t walkEpoch = 0;
@@ -524,14 +525,14 @@ struct CseRun {
             for (CFGBlock* s : b->successors) visit(s, out);
         }
         CFG_PASS_COUNT("CSE::Seed.StaleVisits(1ms=1)", touched.size());
-        std::unordered_set<size_t> stale;
+        FlatSet<size_t> stale;
         for (size_t id : touched)
             if (walkStale[id]) stale.insert(id);
         return staleReach.emplace(key, std::move(stale)).first->second.count(block->id) != 0;
     }
 
     // Track locally available expressions
-    std::unordered_map<size_t, VReg> localExprToReg{};
+    FlatMap<size_t, VReg> localExprToReg{};
 
     void seedBlock(CFGBlock* block) {
         localExprToReg.clear();

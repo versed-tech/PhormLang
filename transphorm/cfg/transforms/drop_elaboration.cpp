@@ -1,5 +1,8 @@
 #include <transphorm/cfg/transforms/drop_elaboration.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 #include <platphorm/runtime_flags.h>   // kActorKillUnwind
 #include <platphorm/tls_runtime.h>   // PHORM_PREEMPT_FRAMES: what a kill's unwind edges test
 
@@ -25,8 +28,6 @@
 #include <algorithm>
 #include <map>
 #include <set>
-#include <unordered_map>
-#include <unordered_set>
 #include <optional>
 #include <cstdlib>
 #include <stdexcept>
@@ -167,7 +168,7 @@ bool DropElaboration::run(CFG& cfg, AnalysisManager& am) {
     }
 
     // Phase 1: Collect all allocations, keyed by scope ID for O(1) lookup
-    std::unordered_map<int64_t, std::vector<TrackedAllocation>> allocsByScope;
+    FlatMap<int64_t, std::vector<TrackedAllocation>> allocsByScope;
     // Timed per phase: a single row cannot say which phase owns a slow function.
     { CFG_PASS_TIME("Drop::Collect");
     collectAllocationsWithScope(cfg, allocsByScope);
@@ -230,7 +231,7 @@ bool DropElaboration::run(CFG& cfg, AnalysisManager& am) {
 }
 
 void DropElaboration::collectAllocationsWithScope(CFG& cfg,
-                                                   std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope) {
+                                                   FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope) {
     // A function can OWN a parameter, and then it has to drop it. Register those as
     // allocations in the body's top-level scope so drop-elab emits DROP on every
     // exit path (fall-off-end AND early return, both of which terminate with
@@ -247,7 +248,7 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
         // under scope 0 would be considered by no scope exit and leak. Picking the first
         // begun scope that is also ended puts the drop as late as possible and cannot
         // name a scope nothing will close.
-        std::unordered_set<int64_t> endedScopes;
+        FlatSet<int64_t> endedScopes;
         for (auto& block : cfg.blocks) {
             if (!block->reachable || !block->irBlock) continue;
             for (const auto& instr : block->irBlock->instructions) {
@@ -304,11 +305,11 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
 
     // First pass: collect LEA [RBP+offset] instructions for stack address tracking
     // Maps register -> (block, instr_index, stack_offset)
-    std::unordered_map<VReg, std::tuple<CFGBlock*, size_t, int32_t>> leaToStackOffset;
+    VRegMap<std::tuple<CFGBlock*, size_t, int32_t>> leaToStackOffset;
     // Maps stack offset -> allocation ID (for tracking replacements)
-    std::unordered_map<int32_t, int> stackOffsetToAllocId;
+    FlatMap<int32_t, int> stackOffsetToAllocId;
     // Maps stack offset -> scope ID of the allocation (for scope inheritance on reassignment)
-    std::unordered_map<int32_t, int64_t> stackOffsetToAllocScope;
+    FlatMap<int32_t, int64_t> stackOffsetToAllocScope;
 
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
@@ -445,7 +446,7 @@ void DropElaboration::collectAllocationsWithScope(CFG& cfg,
 }
 
 void DropElaboration::analyzeOwnershipWithScope(CFG& cfg,
-                                                 std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+                                                 FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
                                                  VRegToInt& regToAllocId,
                                                  ConsumedMap& consumed) {
     OwnershipScanState s{allocsByScope, regToAllocId, consumed};
@@ -970,11 +971,11 @@ void DropElaboration::scanInlineDrop(OwnershipScanState& s, CFGBlock* block, con
 // the set only when a path leads back to it. One walk answers every target from `from`: a
 // walk a target was the context squared (dag_pack_cuda's open_with, a scope end a `!`:
 // 827,494 walks, 1.09 billion block visits, 35 s; 2026-11-19).
-static std::unordered_set<CFGBlock*> reachableAvoiding(CFGBlock* from, const std::unordered_set<CFGBlock*>& stops) {
-    std::unordered_set<CFGBlock*> reached;
+static FlatSet<CFGBlock*> reachableAvoiding(CFGBlock* from, const FlatSet<CFGBlock*>& stops) {
+    FlatSet<CFGBlock*> reached;
     if (!from) return reached;
     CFG_PASS_COUNT("Drop::Ins.ReachWalks(1ms=1)", 1);
-    std::unordered_set<CFGBlock*> expanded{from};
+    FlatSet<CFGBlock*> expanded{from};
     std::vector<CFGBlock*> work{from};
     while (!work.empty()) {
         CFGBlock* b = work.back();
@@ -992,15 +993,15 @@ static std::unordered_set<CFGBlock*> reachableAvoiding(CFGBlock* from, const std
 // Can `from` reach `to` by following successors? Dominance alone cannot tell a
 // block that runs strictly BEFORE another from one that ALSO runs after it on a
 // later loop iteration; this can. (reachableAvoiding's walk, its stops.)
-static bool canReachBlock(CFGBlock* from, CFGBlock* to, const std::unordered_set<CFGBlock*>& stops) {
+static bool canReachBlock(CFGBlock* from, CFGBlock* to, const FlatSet<CFGBlock*>& stops) {
     if (!from || !to) return false;
     return reachableAvoiding(from, stops).count(to) > 0;
 }
 
 // Every SCOPE_END's block, by scope. A scope has one per way out of it: its own end, and one
 // ahead of each break, continue and return that leaves it (an inlined body's returns included).
-static std::unordered_map<int64_t, std::vector<CFGBlock*>> collectScopeEndBlocks(CFG& cfg) {
-    std::unordered_map<int64_t, std::vector<CFGBlock*>> ends;
+static FlatMap<int64_t, std::vector<CFGBlock*>> collectScopeEndBlocks(CFG& cfg) {
+    FlatMap<int64_t, std::vector<CFGBlock*>> ends;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         for (const auto& instr : blk->irBlock->instructions)
@@ -1040,8 +1041,8 @@ static bool isZeroInitPairAt(const std::vector<Instruction>& ins, size_t i,
 // though it still zeroes the slot. Matched by adjacency, it was not found, the guard below refused
 // the drop, and the slot leaked (a buffer literal of owned elements in a ternary arm of a loop).
 struct SlotAddrRegs {
-    std::unordered_map<VReg, int32_t> slotOf;   // a register holding one slot's address only
-    std::unordered_set<VReg> other;             // defined by anything else as well
+    VRegMap<int32_t> slotOf;   // a register holding one slot's address only
+    VRegSet other;             // defined by anything else as well
     void note(const Instruction& in) {
         const VReg d = InstrAccess::getDef(in);
         if (d == NO_REG || other.count(d)) return;
@@ -1087,7 +1088,7 @@ static CFGBlock* zeroInitBlockFor(CFG& cfg, const TrackedAllocation& alloc) {
 struct ZeroInitIndex {
     using Key = std::pair<int32_t, uint64_t>;   // (stack offset, bytes zeroed)
     std::map<Key, std::vector<CFGBlock*>> where;          // one entry per zero-init
-    std::unordered_map<const CFGBlock*, size_t> position; // index in cfg.blocks
+    FlatMap<const CFGBlock*, size_t> position; // index in cfg.blocks
     SlotAddrRegs slots;                                    // the registers holding a slot's address
 
     // The zero-init at ins[i], if it is one (SlotAddrRegs::zeroed: a MEM_ZERO through a slot's address).
@@ -1659,7 +1660,7 @@ CFGBlock* DropElaboration::continuationRoot(CFGBlock* block) const {
 // so `return a` in an if-branch doesn't suppress the drop of `b`
 // when processing the else-branch's SCOPE_END -- neither block
 // dominates the other.
-bool isConsumedAt(const std::unordered_map<int, std::vector<CFGBlock*>>& consumed, int allocId,
+bool isConsumedAt(const FlatMap<int, std::vector<CFGBlock*>>& consumed, int allocId,
                   CFGBlock* target) {
     // NOT CFG_PASS_TIMEd: the clock read per call costs more than this
     // function does (whole-compile DropElaboration 72.1 ms with the scope
@@ -1725,11 +1726,11 @@ bool DropElaboration::ownScopeEndsDropIt(const TrackedAllocation& alloc) {
         auto it = scopeEndBlocks_.find(alloc.scopeId);
         if (it == scopeEndBlocks_.end() || !alloc.defBlock) return false;
         CFG_PASS_COUNT("Drop::Ins.OwnScopeEndsWalked(1ms=1)", it->second.size());
-        std::unordered_set<CFGBlock*> dropping;
+        FlatSet<CFGBlock*> dropping;
         for (CFGBlock* end : it->second)
             if (DominanceAnalysis::dominates(alloc.defBlock, end)) dropping.insert(end);
         if (dropping.empty()) return false;
-        std::optional<std::unordered_set<CFGBlock*>> reached;   // walked at the first end that asks
+        std::optional<FlatSet<CFGBlock*>> reached;   // walked at the first end that asks
         for (CFGBlock* end : it->second) {
             if (dropping.count(end)) continue;
             if (!reached) reached = reachableAvoiding(alloc.defBlock, dropping);
@@ -1992,7 +1993,7 @@ void DropElaboration::spliceDropChain(CFG& cfg, CFGBlock* block, size_t i, int64
 
 bool DropElaboration::insertDropsForScope(
         CFG& cfg,
-        const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+        const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
         const ConsumedMap& consumed, ZeroInitIndex& zeroInit,
         CFGBlock* block, size_t& i, bool& modified) {
     auto& instructions = block->irBlock->instructions;
@@ -2059,7 +2060,7 @@ bool DropElaboration::insertDropsForScope(
 // Each DECISION is logged where it is made; this logs the OUTCOME, so an
 // allocation that falls through every branch still leaves a trace.
 void DropElaboration::reportDropDispositions(
-        const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+        const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
         const ConsumedMap& consumed) {
     for (const auto& [scopeId, allocs] : allocsByScope) {
         for (const auto& alloc : allocs) {
@@ -2093,7 +2094,7 @@ void DropElaboration::reportDropDispositions(
 }
 
 bool DropElaboration::insertDropsAtScopeEnd(CFG& cfg,
-                                             const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+                                             const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
                                              const VRegToInt& /*regToAllocId*/,
                                              const ConsumedMap& consumed) {
     bool modified = false;
@@ -2466,7 +2467,7 @@ void DropElaboration::addLiveSlot(Function::SuspendPoint& pt,
 struct DropElaboration::SuspendRun {
     DropElaboration& de;
     CFG& cfg;
-    const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope;
+    const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope;
     const ConsumedMap& consumed;
 
     const CallableInfo* setSuspend = nullptr;
@@ -2477,7 +2478,7 @@ struct DropElaboration::SuspendRun {
     // functions they fall through to sync I/O and don't suspend.
     bool inActor = false;
 
-    std::unordered_map<int64_t, std::vector<CFGBlock*>> scopeEndBlocks;
+    FlatMap<int64_t, std::vector<CFGBlock*>> scopeEndBlocks;
 
     int32_t nextSuspendId = 0;
 
@@ -2508,7 +2509,7 @@ struct DropElaboration::SuspendRun {
     std::vector<InsertSite> insertSites;
 
     SuspendRun(DropElaboration& de_, CFG& cfg_,
-               const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope_,
+               const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope_,
                const ConsumedMap& consumed_);
 
     void collectScopeEnds();
@@ -2522,7 +2523,7 @@ struct DropElaboration::SuspendRun {
 
 DropElaboration::SuspendRun::SuspendRun(
     DropElaboration& de_, CFG& cfg_,
-    const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope_,
+    const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope_,
     const ConsumedMap& consumed_)
     : de(de_), cfg(cfg_), allocsByScope(allocsByScope_), consumed(consumed_)
 {
@@ -2741,7 +2742,7 @@ void DropElaboration::insertUnwindEdges(CFG& cfg, AnalysisManager& am) {
 
     // The scopes open at each block's entry, innermost last: IRGen's scopes nest, so the first
     // predecessor reached decides (a merge's predecessors agree).
-    std::unordered_map<const CFGBlock*, std::vector<int64_t>> openAtEntry;
+    FlatMap<const CFGBlock*, std::vector<int64_t>> openAtEntry;
     std::vector<CFGBlock*> work{cfg.entry};
     openAtEntry[cfg.entry] = {};
     auto step = [](std::vector<int64_t>& open, const Instruction& in) {
@@ -2954,7 +2955,7 @@ void DropElaboration::SuspendRun::scheduleReturnClears() {
 // cleanup destructor would then dereference an uninitialized
 // slot.
 void DropElaboration::SuspendRun::scheduleAllocCheckpoints() {
-    std::unordered_map<CFGBlock*, std::map<size_t, std::vector<const TrackedAllocation*>>>
+    FlatMap<CFGBlock*, std::map<size_t, std::vector<const TrackedAllocation*>>>
         defsByBlock;
     for (const auto& [scopeId, allocs] : allocsByScope) {
         for (const auto& alloc : allocs) {
@@ -3011,7 +3012,7 @@ void DropElaboration::SuspendRun::scheduleAllocCheckpoints() {
 // The CALL has no result and
 // a single i32 argument; CCLowering will assign RCX when it runs.
 void DropElaboration::SuspendRun::insertSetSuspendCalls() {
-    std::unordered_map<CFGBlock*, std::vector<InsertSite>> sitesByBlock;
+    FlatMap<CFGBlock*, std::vector<InsertSite>> sitesByBlock;
     for (const auto& s : insertSites) sitesByBlock[s.block].push_back(s);
 
     for (auto& [blk, sites] : sitesByBlock) {
@@ -3118,7 +3119,7 @@ void DropElaboration::SuspendRun::insertSetSuspendCalls() {
 
 void DropElaboration::collectSuspendPoints(
     CFG& cfg,
-    const std::unordered_map<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
+    const FlatMap<int64_t, std::vector<TrackedAllocation>>& allocsByScope,
     const ConsumedMap& consumed)
 {
     func_->suspendPoints.clear();
@@ -3180,10 +3181,10 @@ bool expandDropsToCalls(CFG& cfg, AnalysisManager& am) {
     // Blocks holding a spliced drop template's code, and the skip blocks cut from them. A DROP
     // there stays a CALL, which bounds the expansion at one level whatever the types contain
     // (an Array<Node> inside a Node would otherwise splice each into the other forever).
-    std::unordered_set<BasicBlock*> fromTemplate;
+    FlatSet<BasicBlock*> fromTemplate;
     // Blocks inside a loop, for a loop-only template; read before any edit, and a skip block
     // inherits its cut block's membership.
-    std::unordered_set<BasicBlock*> inLoop;
+    FlatSet<BasicBlock*> inLoop;
     if (!fn->dropTemplates.empty()) {
         am.getResult<LoopAnalysis>(cfg);
         for (auto& b : cfg.blocks)
@@ -3264,11 +3265,11 @@ bool expandDropsToCalls(CFG& cfg, AnalysisManager& am) {
         if (!insideTemplate && !types.isHandle(type) && tit != fn->dropTemplates.end() &&
             (!tit->second.loopOnly || dropInLoop)) {
             const Function::DropTemplate& tpl = tit->second;
-            std::unordered_map<VReg, VReg> regs{{tpl.thisReg, drop.rd}};
+            VRegMap<VReg> regs{{tpl.thisReg, drop.rd}};
             auto rename = [&](VReg r) {
                 if (x64::isVirtualReg(r) && !regs.count(r)) regs.emplace(r, minter.mintLike(r));
             };
-            std::unordered_map<BasicBlock*, BasicBlock*> blockOf;
+            FlatMap<BasicBlock*, BasicBlock*> blockOf;
             // drop.inl.<id>.<k>.<destructor>: the expansion keeps no DROP, so its blocks say whose
             // drop it is (an IR dump read by eye, a test asking which type was dropped).
             const std::string whose = qualifiedCallName(dtor).c_str();

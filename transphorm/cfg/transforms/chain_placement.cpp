@@ -4,6 +4,8 @@
 // THIRD_PARTY_NOTICES.
 #include <transphorm/cfg/transforms/chain_placement.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>      // CFG_PASS_TIME
 #include <transphorm/ir_core.h>             // Function
 #include <transphorm/op_registry.h>         // OpRegistry::SWITCH_BR
@@ -26,8 +28,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,7 +41,7 @@ struct LayoutChain {
 // What a chain grows within: a loop's blocks (null: the whole function; a block copy joins
 // it), and the block it was started from, an edge back to which never counts as an entry.
 struct GrowScope {
-    std::unordered_set<CFGBlock*>* loop = nullptr;
+    FlatSet<CFGBlock*>* loop = nullptr;
     CFGBlock* start = nullptr;
     bool has(CFGBlock* b) const { return !loop || loop->count(b) != 0; }
 };
@@ -65,10 +65,10 @@ private:
     CFG& cfg_;
     Function* fn_;
     std::vector<std::unique_ptr<LayoutChain>> chains_;
-    std::unordered_map<CFGBlock*, LayoutChain*> owner_;
+    FlatMap<CFGBlock*, LayoutChain*> owner_;
     std::vector<CFGBlock*> ready_;                          // chain heads that may be placed
-    std::unordered_map<CFGBlock*, CFGBlock*> decided_;      // a block's successor, decided ahead
-    std::unordered_map<CFGBlock*, size_t> cfgIndex_;        // cfg.blocks positions (first loop grow)
+    FlatMap<CFGBlock*, CFGBlock*> decided_;      // a block's successor, decided ahead
+    FlatMap<CFGBlock*, size_t> cfgIndex_;        // cfg.blocks positions (first loop grow)
     std::vector<CFGBlock*> scopedList_;                     // a loop grow's blocks, cfg.blocks order
     size_t unplacedCursor_ = 0;
     bool trace_ = false;
@@ -88,7 +88,7 @@ private:
 
     void traceFrequencies() const;
     void append(LayoutChain* c, LayoutChain* s);
-    void countPending(CFGBlock* b, std::unordered_set<LayoutChain*>& counted, const GrowScope& scope);
+    void countPending(CFGBlock* b, FlatSet<LayoutChain*>& counted, const GrowScope& scope);
     void releaseSuccessors(LayoutChain* x, const GrowScope& scope);
     void grow(LayoutChain* c, const GrowScope& scope);
     void placeLoop(LoopInfo* lp, CFGBlock* entry);
@@ -97,26 +97,26 @@ private:
     CFGBlock* bestSuccessor(CFGBlock* b, LayoutChain* c, const GrowScope& scope, CFGBlock*& late);
     const char* betterPredFor(CFGBlock* b, CFGBlock* s, double adj, double real, LayoutChain* c,
                               const GrowScope& scope) const;
-    static bool sameSuccessorSet(CFGBlock* p, const std::unordered_set<CFGBlock*>& set);
+    static bool sameSuccessorSet(CFGBlock* p, const FlatSet<CFGBlock*>& set);
     bool formsTrellis(CFGBlock* b, const std::vector<CFGBlock*>& viable, LayoutChain* c, const GrowScope& scope) const;
     CFGBlock* trellisPick(CFGBlock* b, const std::vector<CFGBlock*>& viable, LayoutChain* c, const GrowScope& scope);
     CFGBlock* bestReady(LayoutChain* c);
     CFGBlock* firstUnplacedHead(LayoutChain* c, const GrowScope& scope);
     CFGBlock* connectingCopy(CFGBlock* b, LayoutChain* c, const GrowScope& scope, CFGBlock*& follow);
 
-    CFGBlock* hottestExit(LoopInfo* lp, const std::unordered_set<CFGBlock*>& blocks, uint64_t& freq) const;
-    CFGBlock* loopTop(LoopInfo* lp, const std::unordered_set<CFGBlock*>& blocks);
-    CFGBlock* betterTop(CFGBlock* old, LoopInfo* lp, const std::unordered_set<CFGBlock*>& blocks) const;
+    CFGBlock* hottestExit(LoopInfo* lp, const FlatSet<CFGBlock*>& blocks, uint64_t& freq) const;
+    CFGBlock* loopTop(LoopInfo* lp, const FlatSet<CFGBlock*>& blocks);
+    CFGBlock* betterTop(CFGBlock* old, LoopInfo* lp, const FlatSet<CFGBlock*>& blocks) const;
     static bool wouldStealFallthrough(CFGBlock* bottom, CFGBlock* oldTop);
     uint64_t topGain(CFGBlock* newTop, CFGBlock* oldTop, CFGBlock* exitP,
-                     const std::unordered_set<CFGBlock*>& blocks) const;
+                     const FlatSet<CFGBlock*>& blocks) const;
     bool sitsRightBefore(CFGBlock* a, CFGBlock* b) const;
-    bool fallsIntoTop(CFGBlock* p, CFGBlock* top, const std::unordered_set<CFGBlock*>& blocks,
+    bool fallsIntoTop(CFGBlock* p, CFGBlock* top, const FlatSet<CFGBlock*>& blocks,
                       bool outsideRivalsOnly) const;
-    uint64_t entryFallthroughFreq(CFGBlock* top, const std::unordered_set<CFGBlock*>& blocks) const;
-    bool entersByFallthrough(CFGBlock* top, const std::unordered_set<CFGBlock*>& blocks) const;
+    uint64_t entryFallthroughFreq(CFGBlock* top, const FlatSet<CFGBlock*>& blocks) const;
+    bool entersByFallthrough(CFGBlock* top, const FlatSet<CFGBlock*>& blocks) const;
     void rotateForExit(LayoutChain* lc, CFGBlock* exit, uint64_t exitFreq,
-                       const std::unordered_set<CFGBlock*>& blocks, CFGBlock* entry);
+                       const FlatSet<CFGBlock*>& blocks, CFGBlock* entry);
 };
 
 ChainPlacer::ChainPlacer(CFG& cfg) : cfg_(cfg), fn_(cfg.function) {
@@ -162,7 +162,7 @@ void ChainPlacer::append(LayoutChain* c, LayoutChain* s) {
 
 // Adds b's chain's in-scope entries from other chains to its pending count (not reset first:
 // an inner loop's leftover count carries), once per chain; a chain with none is ready.
-void ChainPlacer::countPending(CFGBlock* b, std::unordered_set<LayoutChain*>& counted, const GrowScope& scope) {
+void ChainPlacer::countPending(CFGBlock* b, FlatSet<LayoutChain*>& counted, const GrowScope& scope) {
     LayoutChain* c = chainOf(b);
     if (!counted.insert(c).second) return;
     for (CFGBlock* m : c->blocks)
@@ -240,7 +240,7 @@ void ChainPlacer::grow(LayoutChain* c, const GrowScope& scope) {
 void ChainPlacer::placeLoop(LoopInfo* lp, CFGBlock* entry) {
     for (LoopInfo* inner : lp->children) placeLoop(inner, entry);
     if (!lp->header) return;
-    std::unordered_set<CFGBlock*> blocks(lp->blocks.begin(), lp->blocks.end());
+    FlatSet<CFGBlock*> blocks(lp->blocks.begin(), lp->blocks.end());
     static const bool chooseTop = kBbLoopTop.asBool();
     CFGBlock* top = chooseTop ? loopTop(lp, blocks) : lp->header;
     LayoutChain* lc = chainOf(top);
@@ -249,7 +249,7 @@ void ChainPlacer::placeLoop(LoopInfo* lp, CFGBlock* entry) {
     uint64_t exitFreq = 0;
     CFGBlock* exit = top == lp->header ? hottestExit(lp, blocks, exitFreq) : nullptr;
     GrowScope scope{&blocks, top};
-    std::unordered_set<LayoutChain*> counted{lc};
+    FlatSet<LayoutChain*> counted{lc};
     for (CFGBlock* b : lp->blocks) countPending(b, counted, scope);
     grow(lc, scope);
     rotateForExit(lc, exit, exitFreq, blocks, entry);
@@ -344,9 +344,9 @@ const char* ChainPlacer::betterPredFor(CFGBlock* b, CFGBlock* s, double adj, dou
     return nullptr;
 }
 
-bool ChainPlacer::sameSuccessorSet(CFGBlock* p, const std::unordered_set<CFGBlock*>& set) {
+bool ChainPlacer::sameSuccessorSet(CFGBlock* p, const FlatSet<CFGBlock*>& set) {
     if (set.count(p)) return false;
-    const std::unordered_set<CFGBlock*> own(p->successors.begin(), p->successors.end());
+    const FlatSet<CFGBlock*> own(p->successors.begin(), p->successors.end());
     if (own.size() != set.size()) return false;
     for (CFGBlock* s : own)
         if (!set.count(s)) return false;
@@ -358,13 +358,13 @@ bool ChainPlacer::sameSuccessorSet(CFGBlock* p, const std::unordered_set<CFGBloc
 // counts as neither), and each has at least one such way in.
 bool ChainPlacer::formsTrellis(CFGBlock* b, const std::vector<CFGBlock*>& viable, LayoutChain* c,
                                const GrowScope& scope) const {
-    const std::unordered_set<CFGBlock*> pair(b->successors.begin(), b->successors.end());
+    const FlatSet<CFGBlock*> pair(b->successors.begin(), b->successors.end());
     if (pair.size() != 2 || viable.size() != 2) return false;
-    std::unordered_set<CFGBlock*> checked;
+    FlatSet<CFGBlock*> checked;
     for (CFGBlock* x : viable) {
         if (x->predecessors.size() > kPredLimit) return false;
         int others = 0;
-        const std::unordered_set<CFGBlock*> preds(x->predecessors.begin(), x->predecessors.end());
+        const FlatSet<CFGBlock*> preds(x->predecessors.begin(), x->predecessors.end());
         for (CFGBlock* p : preds) {
             if (pair.count(p)) {
                 for (CFGBlock* ps : p->successors)
@@ -388,7 +388,7 @@ CFGBlock* ChainPlacer::trellisPick(CFGBlock* b, const std::vector<CFGBlock*>& vi
     std::vector<Edge> into[2];
     for (size_t k = 0; k < 2; ++k) {
         CFGBlock* x = viable[k];
-        std::unordered_set<CFGBlock*> seen;
+        FlatSet<CFGBlock*> seen;
         for (CFGBlock* p : x->predecessors) {
             if (!seen.insert(p).second) continue;
             if (p != b) {
@@ -525,7 +525,7 @@ CFGBlock* ChainPlacer::connectingCopy(CFGBlock* b, LayoutChain* c, const GrowSco
 
 // The loop block at its chain's end with the most frequent exit edge, among blocks that also
 // stay in the loop. None when the header's chain was started outside the loop.
-CFGBlock* ChainPlacer::hottestExit(LoopInfo* lp, const std::unordered_set<CFGBlock*>& blocks, uint64_t& freq) const {
+CFGBlock* ChainPlacer::hottestExit(LoopInfo* lp, const FlatSet<CFGBlock*>& blocks, uint64_t& freq) const {
     freq = 0;
     if (!blocks.count(headOf(chainOf(lp->header)))) {
         if (trace_)
@@ -567,7 +567,7 @@ CFGBlock* ChainPlacer::hottestExit(LoopInfo* lp, const std::unordered_set<CFGBlo
     return best;
 }
 
-CFGBlock* ChainPlacer::loopTop(LoopInfo* lp, const std::unordered_set<CFGBlock*>& blocks) {
+CFGBlock* ChainPlacer::loopTop(LoopInfo* lp, const FlatSet<CFGBlock*>& blocks) {
     CFGBlock* top = lp->header;
     for (CFGBlock* prev = nullptr; top != prev;) {
         prev = top;
@@ -583,7 +583,7 @@ CFGBlock* ChainPlacer::loopTop(LoopInfo* lp, const std::unordered_set<CFGBlock*>
 // A loop predecessor of `old` worth placing before it: the one whose move gains the most
 // fall-through (ties: the one already right before `old`), then back through blocks that can
 // only fall into it.
-CFGBlock* ChainPlacer::betterTop(CFGBlock* old, LoopInfo* lp, const std::unordered_set<CFGBlock*>& blocks) const {
+CFGBlock* ChainPlacer::betterTop(CFGBlock* old, LoopInfo* lp, const FlatSet<CFGBlock*>& blocks) const {
     LayoutChain* oc = chainOf(old);
     if (!blocks.count(headOf(oc)) || old != headOf(oc)) return old;
     CFGBlock* best = nullptr;
@@ -635,7 +635,7 @@ bool ChainPlacer::wouldStealFallthrough(CFGBlock* bottom, CFGBlock* oldTop) {
 
 // Fall-through frequency won by placing newTop before oldTop, net of what it loses.
 uint64_t ChainPlacer::topGain(CFGBlock* newTop, CFGBlock* oldTop, CFGBlock* exitP,
-                              const std::unordered_set<CFGBlock*>& blocks) const {
+                              const FlatSet<CFGBlock*>& blocks) const {
     const uint64_t intoOld = entryFallthroughFreq(oldTop, blocks);
     const uint64_t toExit = exitP ? edge(newTop, exitP) : 0;
     const uint64_t backEdge = edge(newTop, oldTop);
@@ -677,7 +677,7 @@ bool ChainPlacer::sitsRightBefore(CFGBlock* a, CFGBlock* b) const {
 
 // Does p, outside the loop and its chain's tail, fall into `top`: no likelier successor of p
 // heads a chain? `outsideRivalsOnly` counts only rivals outside the loop.
-bool ChainPlacer::fallsIntoTop(CFGBlock* p, CFGBlock* top, const std::unordered_set<CFGBlock*>& blocks,
+bool ChainPlacer::fallsIntoTop(CFGBlock* p, CFGBlock* top, const FlatSet<CFGBlock*>& blocks,
                                bool outsideRivalsOnly) const {
     if (blocks.count(p) || !isTail(p)) return false;
     const double toTop = prob(p, top);
@@ -690,7 +690,7 @@ bool ChainPlacer::fallsIntoTop(CFGBlock* p, CFGBlock* top, const std::unordered_
 
 // The most frequent edge into `top` from outside the loop that falls into it, counting only
 // rivals outside the loop.
-uint64_t ChainPlacer::entryFallthroughFreq(CFGBlock* top, const std::unordered_set<CFGBlock*>& blocks) const {
+uint64_t ChainPlacer::entryFallthroughFreq(CFGBlock* top, const FlatSet<CFGBlock*>& blocks) const {
     uint64_t most = 0;
     for (CFGBlock* p : top->predecessors)
         if (fallsIntoTop(p, top, blocks, true)) most = std::max(most, edge(p, top));
@@ -698,7 +698,7 @@ uint64_t ChainPlacer::entryFallthroughFreq(CFGBlock* top, const std::unordered_s
 }
 
 // Is `top` entered by falling through from outside the loop, against every rival?
-bool ChainPlacer::entersByFallthrough(CFGBlock* top, const std::unordered_set<CFGBlock*>& blocks) const {
+bool ChainPlacer::entersByFallthrough(CFGBlock* top, const FlatSet<CFGBlock*>& blocks) const {
     for (CFGBlock* p : top->predecessors)
         if (fallsIntoTop(p, top, blocks, false)) return true;
     return false;
@@ -707,7 +707,7 @@ bool ChainPlacer::entersByFallthrough(CFGBlock* top, const std::unordered_set<CF
 // Rotate the loop's chain so `exit` comes last and falls out of the loop, unless the loop's
 // entry fall-through is worth as much or the rotation would only add a branch.
 void ChainPlacer::rotateForExit(LayoutChain* lc, CFGBlock* exit, uint64_t exitFreq,
-                                const std::unordered_set<CFGBlock*>& blocks, CFGBlock* entry) {
+                                const FlatSet<CFGBlock*>& blocks, CFGBlock* entry) {
     if (!exit) return;
     CFGBlock* top = headOf(lc);
     CFGBlock* bottom = tailOf(lc);
@@ -752,14 +752,14 @@ std::vector<BasicBlock*> ChainPlacer::place() {
     for (auto& L : cfg_.loops)
         if (!L->parent) placeLoop(L.get(), entry);
     ready_.clear();
-    std::unordered_set<LayoutChain*> counted;
+    FlatSet<LayoutChain*> counted;
     const GrowScope whole{nullptr, entry};
     for (auto& cb : cfg_.blocks) countPending(cb.get(), counted, whole);
     grow(chainOf(entry), whole);
 
     std::vector<BasicBlock*> order;
     order.reserve(fn_->blocks.size());
-    std::unordered_set<BasicBlock*> placed;
+    FlatSet<BasicBlock*> placed;
     for (CFGBlock* b : chainOf(entry)->blocks) {
         order.push_back(b->irBlock);
         placed.insert(b->irBlock);

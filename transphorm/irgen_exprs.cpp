@@ -7,6 +7,7 @@
 #include <inphorm/mem_access.h>            // isMemLoad
 
 #include <platphorm/executable_status.h>
+#include <platphorm/flat_map.h>
 #include <platphorm/profile_scope.h>
 #include <platphorm/runtime_helpers.h>   // phorm_freeze_begin/end (comptime materialization)
 #include <platphorm/symbol_resolve.h>
@@ -46,8 +47,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <unordered_map>
-#include <unordered_set>
 
 
 // ============================================================================
@@ -903,11 +902,11 @@ VReg IRGen::genInlineBody(const CallableInfo* callable,
     // NAME, so merging the caller's into it would give a body variable a stack home because
     // a CALLER variable of the same name had its address taken -- a slot a narrow #asm
     // parameter can be read past, and one that costs a hot loop its register.
-    std::unordered_set<ISymbol> bodyByRef;
-    std::unordered_set<ISymbol> outerByRef;
+    FlatSet<ISymbol> bodyByRef;
+    FlatSet<ISymbol> outerByRef;
     struct RestoreCallerByRef {
-        std::unordered_set<ISymbol>& live;
-        std::unordered_set<ISymbol>& caller;
+        FlatSet<ISymbol>& live;
+        FlatSet<ISymbol>& caller;
         bool armed = false;
         ~RestoreCallerByRef() { if (armed) live.swap(caller); }
     } restoreByRef{varsNeedingStack_, outerByRef};
@@ -1238,7 +1237,7 @@ void IRGen::bindInlineAliasGlobal(const InlineParamSite& site, const InlinePreEv
 }
 
 void IRGen::bindInlineEvaluated(const InlineParamSite& site, const InlinePreEvalArg& pea,
-                                const std::unordered_set<ISymbol>& bodyByRef) {
+                                const FlatSet<ISymbol>& bodyByRef) {
     const auto& fd = site.fd;
     const size_t i = site.i;
     const TypeInfo::ConstPointer paramType = site.paramType;
@@ -2688,7 +2687,7 @@ VReg IRGen::genBlockExpr(const Node& expr, const Dest& dest, int32_t& owned) {
     // nested comprehension's inner `__comp_result` took the outer's place.
     scopes_.emplace_back();
     struct PopNames {
-        std::vector<std::unordered_map<ISymbol, VarInfo>>& scopes;
+        std::vector<FlatMap<ISymbol, VarInfo>>& scopes;
         ~PopNames() { scopes.pop_back(); }
     } popNames{scopes_};
 

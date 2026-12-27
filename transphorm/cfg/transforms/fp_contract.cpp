@@ -1,7 +1,10 @@
 #include <transphorm/cfg/transforms/fp_contract.h>
 
 #include <inphorm/ir_ops.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>       // isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -22,7 +25,6 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>     // pair
 #include <variant>     // get_if
 #include <vector>
@@ -81,7 +83,7 @@ size_t markUnfusedFpRecurrences(CFG& cfg, AnalysisManager& am) {
         size_t count = 0;
         std::vector<Instruction*> adds;
     };
-    std::unordered_map<const LoopInfo*, Chains> chainsOf;
+    FlatMap<const LoopInfo*, Chains> chainsOf;
     auto addChains = [&](const LoopInfo* L, size_t n, const std::vector<Instruction*>& adds) {
         Chains& c = chainsOf[L];
         c.count += n;
@@ -227,7 +229,7 @@ size_t contractFpMulAdd(CFG& cfg) {
     const Function& fn = *cfg.function;
 
     // Each instruction's block, so the multiply and its reader can be held to one.
-    std::unordered_map<const Instruction*, const CFGBlock*> blockOf;
+    FlatMap<const Instruction*, const CFGBlock*> blockOf;
     const SsaDefUse du = buildSsaDefUse(cfg, [&](Instruction& in, CFGBlock& blk) {
         blockOf[&in] = &blk;
     });
@@ -252,8 +254,8 @@ size_t contractFpMulAdd(CFG& cfg) {
     // Per product: the vregs of its value tree (its result and the copies on a reader's path),
     // and the uses its fusible readers account for -- a reader's read, and each copy's read of
     // its source. The tree fuses when those are all of its vregs' uses.
-    struct Tree { std::unordered_map<VReg, bool> vregs; std::unordered_map<const Instruction*, size_t> edges; };
-    std::unordered_map<const Instruction*, Tree> trees;
+    struct Tree { VRegMap<bool> vregs; FlatMap<const Instruction*, size_t> edges; };
+    FlatMap<const Instruction*, Tree> trees;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         for (Instruction& in : blk->irBlock->instructions) {
@@ -322,7 +324,7 @@ size_t contractFpMulAdd(CFG& cfg) {
             readers.push_back({&in, mul, addend, sh, fused, path});
         }
     }
-    std::unordered_map<const Instruction*, bool> fusible;
+    FlatMap<const Instruction*, bool> fusible;
     for (const auto& [mul, t] : trees) {
         size_t uses = 0, edges = 0;
         for (const auto& [v, member] : t.vregs) { (void)member; uses += du.uses(v); }

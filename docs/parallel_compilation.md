@@ -242,7 +242,7 @@ that happens in your program.
 
 | | |
 |---|---|
-| `--flag parallel-threads=N` (or `PHORM_PARALLEL_THREADS=N`) | Threads taking part, the main thread included. The default is half the hardware threads; `1` compiles on the main thread alone. |
+| `--flag parallel-threads=N` (or `PHORM_PARALLEL_THREADS=N`) | Threads taking part, the main thread included. The default is one per physical core the process may run on, leaving out the low-power cores some laptops keep outside the shared level 3 cache; `1` compiles on the main thread alone. |
 | `--flag compile-timings=1` | Wall time, CPU time and the parallelism achieved, with the largest functions. |
 | `--flag timings-dump=FILE` | Every task's record as JSON, for `scripts/gantt.phorm` (above). |
 | `--flag dump-dag=1` | The module graph: each module's imports and level, and the longest chain against the widest level. |

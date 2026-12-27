@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/dead_store.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -26,10 +28,9 @@
 #include <string>
 #include <tuple>
 #include <vector>
-#include <unordered_set>
 
 // Does this store write directly into one of `slots` (slot-form, by packed id)?
-static bool storesToSlotIn(const Instruction& st, const std::unordered_set<uint32_t>& slots) {
+static bool storesToSlotIn(const Instruction& st, const FlatSet<uint32_t>& slots) {
     const MemOperand addr = accessOperand(st);
     const SlotAddr* s = std::get_if<SlotAddr>(&addr);
     return s && slots.count(s->slot.raw) != 0;
@@ -319,7 +320,7 @@ bool DseRun::crossBlockDead(const MemoryLocation& L, CFGBlock* Bs1) const {
     if (!postDomKill) return false;
 
     // Forward CFG walk over successor blocks; confirm no read before the kill.
-    std::unordered_set<const CFGBlock*> visited;
+    FlatSet<const CFGBlock*> visited;
     std::vector<CFGBlock*> work = dseReachableSuccs(Bs1);
     while (!work.empty()) {
         CFGBlock* B = work.back();
@@ -379,7 +380,7 @@ bool DseRun::deadToExit(const MemoryLocation& L, CFGBlock* Bs1) {
         return false;
     };
 
-    std::unordered_set<const CFGBlock*> visited;
+    FlatSet<const CFGBlock*> visited;
     std::vector<CFGBlock*> work = dseReachableSuccs(Bs1);
     while (!work.empty()) {
         CFGBlock* B = work.back();

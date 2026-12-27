@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/byte_combine.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -16,8 +18,6 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -131,7 +131,7 @@ static bool combineSlots(Op op, ByteProvenance a, ByteProvenance b, ByteProvenan
 struct ProvenanceWalker {
     const Function& fn;
     std::shared_ptr<const MemorySSAResult> mssa;
-    std::unordered_map<VReg, std::pair<CFGBlock*, size_t>> defSite;
+    VRegMap<std::pair<CFGBlock*, size_t>> defSite;
     std::vector<VReg> passed;       // the defs a successful description walked through
 
     explicit ProvenanceWalker(const Function& f) : fn(f) {}
@@ -348,7 +348,7 @@ size_t combineBytePermutations(CFG& cfg, AnalysisManager& am) {
     ProvenanceWalker w(*cfg.function);
     w.refresh(cfg, am);
     VRegMinter minter(cfg);
-    std::unordered_set<VReg> consumed;
+    VRegSet consumed;
     size_t rewritten = 0;
 
     for (auto& blk : cfg.blocks) {

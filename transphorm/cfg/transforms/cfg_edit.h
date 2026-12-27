@@ -16,6 +16,10 @@
 // `callArgs` from it after. Getting this wrong yields a phi reading the wrong
 // edge's value, which is a miscompile rather than a crash.
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>   // InstrAccess::firstTerminatorPos (the group's start)
 #include <transphorm/ir_instruction.h>
 #include <transphorm/op_registry.h>
@@ -27,8 +31,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -123,7 +125,7 @@ inline size_t cfgAfterCallResult(const BasicBlock& bb, size_t callIdx) {
 }
 
 // Remap one register operand through M (identity if absent / NO_REG).
-inline VReg cfgRemapReg(VReg r, const std::unordered_map<VReg, VReg>& M) {
+inline VReg cfgRemapReg(VReg r, const VRegMap<VReg>& M) {
     if (r == NO_REG) return NO_REG;
     auto it = M.find(r);
     return it != M.end() ? it->second : r;
@@ -134,7 +136,7 @@ inline VReg cfgRemapReg(VReg r, const std::unordered_map<VReg, VReg>& M) {
 // liveness'd, interfered and coloured as a GPR. A physreg def keeps its name: a marshal COPY
 // around an ASM_BLOCK names the block's input/output pin in `rd`, the same pin in every copy,
 // and renamed it is a vreg-to-vreg move that pins nothing.
-void cfgMintDef(const Instruction& in, std::unordered_map<VReg, VReg>& M, VRegMinter& minter);
+void cfgMintDef(const Instruction& in, VRegMap<VReg>& M, VRegMinter& minter);
 
 // Clone `src`, rewriting every register field through M. Verbatim for op / imm /
 // disp / flags / size / scale / targetBlock. Stores keep rd as a use (an
@@ -144,7 +146,7 @@ void cfgMintDef(const Instruction& in, std::unordered_map<VReg, VReg>& M, VRegMi
 // callResult, retValue and each callArg. A field missed here is a register that
 // silently keeps pointing at the ORIGINAL value after a clone.
 inline Instruction cfgCloneRemap(const Instruction& src,
-                                 const std::unordered_map<VReg, VReg>& M) {
+                                 const VRegMap<VReg>& M) {
     Instruction d = src;
     d.rd  = cfgRemapReg(d.rd, M);
     d.rs1 = cfgRemapReg(d.rs1, M);
@@ -349,11 +351,11 @@ bool cloneBodyRegionCopy(CFG& cfg,
                          CFGBlock* headerCfg,
                          const InstrVec& headerPrologue,
                          const char* labelSuffix,
-                         std::unordered_map<VReg, VReg>& M,
+                         VRegMap<VReg>& M,
                          VRegMinter& minter,
                          std::vector<PhiFixup>& fixups,
-                         std::unordered_map<CFGBlock*, BasicBlock*>& blockMap,
-                         std::unordered_map<BasicBlock*, BasicBlock*>& irClone);
+                         FlatMap<CFGBlock*, BasicBlock*>& blockMap,
+                         FlatMap<BasicBlock*, BasicBlock*>& irClone);
 
 // Order each recorded phi's callArgs to match its (freshly rebuilt) predecessor
 // list. Run AFTER cfg.rebuildEdges(). A predecessor with no recorded edge gets
@@ -436,7 +438,7 @@ inline void applyPhiFixups(std::vector<PhiFixup>& fixups) {
 // The whole-CFG form of the same discipline, for a pass that edits edges without
 // minting phis: snapshot EVERY phi's (predecessor -> value) before the edit, then
 // rebuild callArgs from it after rebuildEdges.
-struct PhiArgsByPred { CFGBlock* blk; size_t idx; std::unordered_map<CFGBlock*, VReg> in; };
+struct PhiArgsByPred { CFGBlock* blk; size_t idx; FlatMap<CFGBlock*, VReg> in; };
 
 inline void cfgSnapshotBlockPhis(CFGBlock* blk, std::vector<PhiArgsByPred>& out) {
     if (!blk->irBlock) return;
@@ -460,7 +462,7 @@ inline std::vector<PhiArgsByPred> cfgSnapshotPhis(CFG& cfg) {
 // The phis of `blocks`, each block once.
 inline std::vector<PhiArgsByPred> cfgSnapshotPhisOf(const std::vector<CFGBlock*>& blocks) {
     std::vector<PhiArgsByPred> caps;
-    std::unordered_set<CFGBlock*> seen;
+    FlatSet<CFGBlock*> seen;
     for (CFGBlock* b : blocks)
         if (seen.insert(b).second) cfgSnapshotBlockPhis(b, caps);
     return caps;
@@ -482,7 +484,7 @@ inline void cfgRekeyPhiPred(std::vector<PhiArgsByPred>& caps, CFGBlock* from, CF
 // call per pair walked them all each time (merges x phis). A `to` that is itself a `from`
 // is followed to the end of its chain. Must run before any `from` is freed.
 void cfgRekeyPhiPreds(std::vector<PhiArgsByPred>& caps,
-                      const std::unordered_map<CFGBlock*, CFGBlock*>& remap);
+                      const FlatMap<CFGBlock*, CFGBlock*>& remap);
 
 // Rebuild the callArgs of every snapshotted phi in a block `keep` accepts, in its
 // block's CURRENT predecessor order; an unrecorded predecessor gets NO_REG. `keep`
@@ -513,7 +515,7 @@ inline void cfgRealignPhis(const std::vector<PhiArgsByPred>& caps, Keep keep) {
 // reachable from the entry so it contributes none, and unlink it so surviving
 // predecessor lists drop it. Returns the reachable set. The cleared blocks are left
 // with NO terminator; see cfgTerminateCleared.
-std::unordered_set<CFGBlock*> cfgPruneUnreachable(CFG& cfg);
+FlatSet<CFGBlock*> cfgPruneUnreachable(CFG& cfg);
 
 // Delete the `dead` blocks outright (both the Function's and the CFG's), renumber the
 // survivors' ids contiguously (analyses size BitVectors by id), drop every CFG-resident
@@ -521,13 +523,13 @@ std::unordered_set<CFGBlock*> cfgPruneUnreachable(CFG& cfg);
 // idom / domChildren; the analysis CACHE is the caller's to invalidate), and rebuild the
 // edges. No surviving jump may still target a dead block. The BasicBlocks are DESTROYED:
 // every pointer in `dead` dangles afterwards, so read their labels first.
-void cfgEraseBlocks(CFG& cfg, const std::unordered_set<BasicBlock*>& dead);
+void cfgEraseBlocks(CFG& cfg, const FlatSet<BasicBlock*>& dead);
 
 // The same after an edit that rewrote only `changed` blocks' jumps (to old successors or
 // `newTargets`), without a whole-function rebuild or phi snapshot. `caps` must hold the
 // phis of every block whose predecessors the edit changed, taken before it; they are
 // realigned here, and so are the survivors that lose a predecessor to the clearing.
-std::unordered_set<CFGBlock*> cfgPruneUnreachableAfterEdit(CFG& cfg, const std::vector<CFGBlock*>& changed,
+FlatSet<CFGBlock*> cfgPruneUnreachableAfterEdit(CFG& cfg, const std::vector<CFGBlock*>& changed,
                                                            const std::vector<CFGBlock*>& newTargets,
                                                            const std::vector<PhiArgsByPred>& caps);
 
@@ -546,7 +548,7 @@ void cfgClearDeadAfterEdit(CFG& cfg, const std::vector<CFGBlock*>& changed,
 // Not a self-JMP: LoopAnalysis sees a self-loop and the innermost real loop loses
 // its 32-byte header alignment (a residual -2.6% on sha1). Not erased: a reachable
 // block's rebuilt predecessor list could dangle to the removed CFGBlock.
-inline void cfgTerminateCleared(CFG& cfg, const std::unordered_set<CFGBlock*>& reach) {
+inline void cfgTerminateCleared(CFG& cfg, const FlatSet<CFGBlock*>& reach) {
     for (auto& blk : cfg.blocks) {
         if (!blk->irBlock || reach.count(blk.get())) continue;
         auto& ins = blk->irBlock->instructions;

@@ -2,6 +2,7 @@
 
 #include <platphorm/alloc_sites.h>      // mem-report: name the stacks holding live memory
 #include <platphorm/flag_registry.h>    // optimization pass gates (SKIP_* family)
+#include <platphorm/flat_map.h>
 #include <platphorm/image_run.h>        // phorm_teardown_kept_memory_runs, phorm_run_phase
 #include <platphorm/jit_debug.h>
 #include <platphorm/phorm_trace.h>      // getCurrentThreadId: the pipelining claim's owner
@@ -54,7 +55,6 @@
 #include <climits>        // INT_MAX
 #include <cstring>
 #include <cstdint>        // SIZE_MAX: printPassMap's uncapped list
-#include <unordered_set>
 #include <map>
 #include <cstdio>
 #include <cstdlib>
@@ -2038,10 +2038,10 @@ void Runtime::exportDependenciesToWriter(ModuleWriter& writer, const IR& ir, Typ
     // (TypeChecker::comptimeRanModules), in this IR's build (IR::comptimeRanModules) or as an
     // #on_register handler (hookRanModules_), imported or reached only through an import's code:
     // their source hashes gate this image as well.
-    std::unordered_set<ISymbol> depModules;
+    FlatSet<ISymbol> depModules;
     for (const auto& [importedAs, modInfo] : checker.getImportedModules())
         depModules.insert(modInfo.originalName);
-    std::unordered_set<ISymbol> ran = checker.comptimeRanModules();
+    FlatSet<ISymbol> ran = checker.comptimeRanModules();
     ran.insert(ir.comptimeRanModules.begin(), ir.comptimeRanModules.end());
     ran.insert(hookRanModules_.begin(), hookRanModules_.end());
     depModules.insert(ran.begin(), ran.end());
@@ -2422,7 +2422,7 @@ void Runtime::demandChargingLocked(ISymbol module, ChargingBuilt& built,
                                      "rebuild it with phorm --aot-static --preempt");
         for (const std::string& callee : lib.charging.calledModules)
             demandChargingLocked(ISymbol::intern(callee), built, nullptr);
-        std::unordered_set<ISymbol>& versions = built.versions[module];
+        FlatSet<ISymbol>& versions = built.versions[module];
         for (const std::string& name : lib.charging.versions) versions.insert(ISymbol::intern(name));
         actorChargeTrace("[ACTOR-CHARGE] charging build of '%s' from its static library: %zu versions",
                          module.c_str(), versions.size());
@@ -2525,7 +2525,7 @@ void Runtime::chargingPhaseTwo(const std::shared_ptr<ChargingJob>& job, Charging
             size_t count;
             {
                 std::lock_guard<std::mutex> lk(built.mutex);
-                std::unordered_set<ISymbol>& versions = built.versions[job->module];
+                FlatSet<ISymbol>& versions = built.versions[job->module];
                 for (const std::string& name : job->record.versions) versions.insert(ISymbol::intern(name));
                 if (job->record.callsIndirect) built.callsIndirect = true;
                 count = versions.size();
@@ -3061,7 +3061,7 @@ Flag kReportUnreferenced{"report-unreferenced", FlagTier::Debug, CacheImpact::Ru
 // destructor a DROP reaches through its type are called without being named, so each line
 // says what the registry knows of the body's linkage.
 static void reportUnreferencedBodies(const IR& ir, const CallableRegistry& callables) {
-    std::unordered_set<const CallableInfo*> named;
+    FlatSet<const CallableInfo*> named;
     std::vector<const CallableInfo*> out;
     for (const auto& fn : ir.functions) {
         if (!fn || fn->blocks.empty()) continue;
@@ -3207,7 +3207,7 @@ PipelineResult Runtime::pipelineOneFunction(IR& ir, Function* func, const Pipeli
     // any other caller for the same func waits for the flag. Distinct functions never contend (the common
     // case -- keyed BE jobs each own a different func -- so the claim is uncontended for them).
     static std::mutex s_claimMu;
-    static std::unordered_set<Function*> s_pipelining;
+    static FlatSet<Function*> s_pipelining;
     // A body whose pipeline already threw is partly rewritten; running it again reports
     // what the half-done rewrite left (strict-ssa findings on a vector loop's empty phis)
     // instead of the failure itself. Decided under the claim lock and BEFORE claiming: a
@@ -3248,7 +3248,7 @@ PipelineResult Runtime::pipelineOneFunction(IR& ir, Function* func, const Pipeli
     // to the caller (compile() rethrows it on the main thread) instead of
     // deadlocking the drain.
     struct ClaimRelease {
-        std::mutex& mu; std::unordered_set<Function*>& set; Function* f;
+        std::mutex& mu; FlatSet<Function*>& set; Function* f;
         ~ClaimRelease() {
             f->pipeliningThread.store(0, std::memory_order_release);
             std::lock_guard<std::mutex> lk(mu);
@@ -3388,7 +3388,7 @@ void Runtime::pipelineOneFunctionTimed(IR& ir, size_t i, const PipelineConfig& c
 // never races a worker and never re-walks a body another thread is mutating.
 CallComponents assignCallSccIds(IR& ir) {
     const size_t n = ir.functions.size();
-    std::unordered_map<const Function*, size_t> idx;
+    FlatMap<const Function*, size_t> idx;
     for (size_t i = 0; i < n; ++i)
         if (ir.functions[i]) idx[ir.functions[i].get()] = i;
     // One edge list per function, read once: the component walk and the per-component callee
@@ -4039,12 +4039,12 @@ static void reportRetainedMemory(const IR& ir) {
     // freed once the program has compiled. Counted by field, and by the owning
     // module of the foreign object, so the census names who to fix.
     {
-        std::unordered_set<const TypeInfo*> ownTypes(ir.types.allTypes().begin(), ir.types.allTypes().end());
-        std::unordered_set<const CallableInfo*> ownCallables;
+        FlatSet<const TypeInfo*> ownTypes(ir.types.allTypes().begin(), ir.types.allTypes().end());
+        FlatSet<const CallableInfo*> ownCallables;
         for (const auto& c : ir.callables.allCallables()) { ownCallables.insert(c.get()); }
-        std::unordered_map<const TypeInfo*, ISymbol> storeOwner;
+        FlatMap<const TypeInfo*, ISymbol> storeOwner;
         ModuleLoader::storeTypeOwners(storeOwner);
-        std::unordered_map<const TypeInfo*, const TypeRegistry*> liveOwner;
+        FlatMap<const TypeInfo*, const TypeRegistry*> liveOwner;
         TypeRegistry::liveTypeOwners(liveOwner);
         std::map<std::string, size_t> foreign;
         std::map<std::string, size_t> storeOwnedSites;   // where a store-owned type is held
@@ -4192,15 +4192,15 @@ std::unique_ptr<Program> Runtime::compileFrontEnd(const Strng& source, OptLevel 
 // destructor and a function's charging version. A function the IR holds but nothing reaches --
 // a specialization a cached module's types brought in -- is not live. An image fails on an id
 // past the live ones, so a missed reference cannot pass silently.
-static std::unordered_set<const CallableInfo*> programLiveCallables(IR& ir, ISymbol sharedModule) {
+static FlatSet<const CallableInfo*> programLiveCallables(IR& ir, ISymbol sharedModule) {
     CallableRegistry& callables = ir.callables;
-    std::unordered_set<const CallableInfo*> live;
-    std::unordered_set<const Function*> seen;
+    FlatSet<const CallableInfo*> live;
+    FlatSet<const Function*> seen;
     std::vector<const Function*> work;
-    std::unordered_map<const Function*, const Function*> dtorOfBody;
+    FlatMap<const Function*, const Function*> dtorOfBody;
     // The functions this IR holds: a callable's `function` can be another IR's (an imported
     // module's, possibly gone), so only these are walked; such a callable is still live itself.
-    std::unordered_set<const Function*> held;
+    FlatSet<const Function*> held;
     for (const auto& f : ir.functions)
         if (f) {
             held.insert(f.get());
@@ -4276,8 +4276,8 @@ static std::unordered_set<const CallableInfo*> programLiveCallables(IR& ir, ISym
 // during type checking, while generic specializations can still be made, which is why the glue
 // is built then and dropped here rather than built only on demand. The program's
 // own declared functions stay, reached or not.
-static void pruneUnreachedFunctions(IR& ir, const std::unordered_set<const CallableInfo*>& live) {
-    std::unordered_set<const Function*> roots;
+static void pruneUnreachedFunctions(IR& ir, const FlatSet<const CallableInfo*>& live) {
+    FlatSet<const Function*> roots;
     for (Function* f : {ir.mainFunction, ir.initFunction, ir.finiFunction, ir.thawFunction, ir.entryFunction,
                         ir.exitFunction, ir.tlsDtorFunction})
         roots.insert(f);
@@ -4298,10 +4298,10 @@ static void canonicalizeProgramFuncIds(IR& ir, ISymbol sharedModule) {
     // numbered with the program rather than past it.
     if (!sharedModule.empty())
         for (const AotExport& ex : aotSharedExports(ir, sharedModule)) aotExportFnPtrSites(ir.callables, ex);
-    const std::unordered_set<const CallableInfo*> live = programLiveCallables(ir, sharedModule);
+    const FlatSet<const CallableInfo*> live = programLiveCallables(ir, sharedModule);
     pruneUnreachedFunctions(ir, live);
     const std::vector<uint32_t> remap = ir.callables.canonicalizeFuncIds(live);
-    std::unordered_set<const Function*> done;
+    FlatSet<const Function*> done;
     auto fix = [&](Function* f) {
         if (!f || !done.insert(f).second) return;
         if (f->funcId != UINT32_MAX && f->funcId < remap.size()) f->funcId = remap[f->funcId];
@@ -4320,7 +4320,7 @@ static void canonicalizeProgramFuncIds(IR& ir, ISymbol sharedModule) {
                        &ir.depEntryFunctions, &ir.depExitFunctions})
         for (Function* f : *list) fix(f);
     if (kDumpFuncIds.asBool()) {
-        std::unordered_set<uint32_t> withBody;
+        FlatSet<uint32_t> withBody;
         for (const auto& f : ir.functions)
             if (f && f->funcId != UINT32_MAX) withBody.insert(f->funcId);
         for (uint32_t id = 0; id < ir.callables.numFuncIds(); ++id) {

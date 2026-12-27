@@ -9,6 +9,8 @@
 // These walk the CFG on top of it: flag liveness across a block's end, renames and
 // copy edges over every block, the vreg watermark, and the unroller's loop costing.
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_instruction.h>   // VRegToVReg (CopyClasses)
 
@@ -17,8 +19,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 struct AsmBlockPayload;   // ir_core.h
@@ -31,26 +31,26 @@ struct AsmBlockPayload;   // ir_core.h
 // was itself renamed). For a pass that deletes a redundant def and keeps the
 // dominating one -- renaming instead of leaving `mov dup, survivor`, which nothing
 // after the late CSEs propagates and the coalescer cannot merge while both live.
-void applyUseRenames(CFG& cfg, const std::unordered_map<VReg, VReg>& rename);
+void applyUseRenames(CFG& cfg, const VRegMap<VReg>& rename);
 
 // The virtuals defined with NO instruction: the parameters (they arrive in ABI registers), the
 // hidden return pointer, and a spilled parameter's vreg (homed by cc_lowering's bare slot store).
 // What a "has no def" check must not flag. One list for the strict-SSA verifier, SSA construction's
 // undef-phi repair and the allocator's dangling-operand audit.
-std::unordered_set<VReg> entryDefinedVRegs(const Function& fn);
+VRegSet entryDefinedVRegs(const Function& fn);
 
 // Every virtual with a definition: entryDefinedVRegs plus each reachable instruction's def.
-std::unordered_set<VReg> definedVRegs(const CFG& cfg);
+VRegSet definedVRegs(const CFG& cfg);
 
 // How many definitions each virtual has: the reachable instructions that define it, an
 // ASM_BLOCK counted once for each of its outputs (which getDef does not surface), and ONE for
 // arriving defined at entry (entryDefinedVRegs), so a parameter the body assigns once counts
 // two: it is two values. A virtual counted once is one value at every read its def dominates,
 // as in SSA; one absent has no definition at all.
-std::unordered_map<VReg, int> vregDefCounts(const CFG& cfg);
+VRegMap<int> vregDefCounts(const CFG& cfg);
 
 // Every virtual an instruction of the loop defines (a phi's result included).
-std::unordered_set<VReg> loopVRegDefs(const LoopInfo* L);
+VRegSet loopVRegDefs(const LoopInfo* L);
 
 // Whether the loop is a VECTOR loop: innermost, with an instruction doing vector work
 // (InstrAccess::definesVector). The loops the passes treat first: the peeled remainder and
@@ -171,7 +171,7 @@ uint32_t computeMaxVReg(const CFG& cfg);   // a register NUMBER (one past the hi
 // set, sees each instruction in the same walk, for a pass that counts something else too.
 // The def pointers stay valid while the pass only rewrites instructions in place.
 struct SsaDefUse {
-    std::unordered_map<VReg, Instruction*> defOf;
+    VRegMap<Instruction*> defOf;
     VRegToU32 useCount;   // count semantic: 0 = no uses; sized to the vreg watermark
     int uses(VReg r) const { return static_cast<int>(vrU32::get(useCount, r)); }
 };
@@ -285,4 +285,4 @@ int loopBodyCostFolded(const LoopInfo* L);
 // FoldAddrModes removes immediately afterwards. Computing it in one place keeps
 // the two budgets commensurable; a second copy would drift and the two paths
 // would disagree about the size of the same loop.
-void collectAddressFoldedDefs(const LoopInfo* L, std::unordered_set<VReg>& out);
+void collectAddressFoldedDefs(const LoopInfo* L, VRegSet& out);

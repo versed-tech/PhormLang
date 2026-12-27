@@ -13,6 +13,8 @@
 // Shared by loop unswitching (decline a candidate the dominating dispatch already decided)
 // and CFG simplification (fold such a branch outright).
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/transforms/loop_invariance.h>   // DefInstrMap
 
@@ -96,7 +98,7 @@ SsaValueKey ssaValueKey(const Function& fn, VReg v, const DefInstrMap& defIns);
 // main-loop bound `sext(n) - (U-1)` then read as unbounded above.
 struct SignedGuardIndex {
     std::unordered_map<SsaValueKey, std::vector<const CFGBlock*>, SsaValueKeyHash> byValue;
-    std::unordered_map<VReg, std::pair<int64_t, int64_t>> paramRange;   // low, high
+    VRegMap<std::pair<int64_t, int64_t>> paramRange;   // low, high
 };
 SignedGuardIndex buildSignedGuardIndex(const Function& fn, const CFG& cfg, const DefInstrMap& defIns,
                                        const std::vector<NarrowParam>& narrowParams);

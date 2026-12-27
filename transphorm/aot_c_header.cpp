@@ -1,5 +1,7 @@
 #include <transphorm/aot_c_header.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/symbols.h>
 #include <transphorm/type_registry.h>
@@ -9,7 +11,6 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -58,12 +59,12 @@ struct CHeaderBuilder {
     ISymbol module;
 
     std::vector<const TypeInfo*> declared;   // every struct / enum / union named, first-seen order
-    std::unordered_set<const TypeInfo*> declaredSet;
+    FlatSet<const TypeInfo*> declaredSet;
     std::vector<const TypeInfo*> enums;      // payload-free, as their tag
     std::vector<const TypeInfo*> defined;    // full struct definitions, dependencies first
-    std::unordered_set<const TypeInfo*> visitedStructs;
+    FlatSet<const TypeInfo*> visitedStructs;
     std::vector<const TypeInfo*> fnPtrs;     // a typedef each, components first
-    std::unordered_map<const TypeInfo*, std::string> fnPtrName;
+    FlatMap<const TypeInfo*, std::string> fnPtrName;
 
     // The C name of a struct, enum or union: its own for one of this module or a builtin, else
     // prefixed by its module, so two modules' `State` stay apart.

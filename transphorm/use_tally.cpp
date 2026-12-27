@@ -1,5 +1,7 @@
 #include <transphorm/use_tally.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/phorm_flags.h>
 
 #include <algorithm>
@@ -8,7 +10,6 @@
 #include <mutex>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -41,8 +42,8 @@ const TallyInfo& info(UseTally t) {
 }
 
 std::mutex g_mu;
-std::unordered_map<const void*, Entry>& entries(UseTally t) {
-    static auto* m = new std::unordered_map<const void*, Entry>[kTallies];
+FlatMap<const void*, Entry>& entries(UseTally t) {
+    static auto* m = new FlatMap<const void*, Entry>[kTallies];
     return m[static_cast<int>(t)];
 }
 

@@ -1,8 +1,9 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>
 
-#include <unordered_set>
 
 // The modules code written in `unit` can name: the unit itself, BUILTIN and its transitive
 // imports. A module's PRIVATE callables are visible only where that module is the unit,
@@ -12,7 +13,7 @@
 // have asked for the specialization.
 struct VisibleSet {
     ISymbol unit;
-    std::unordered_set<ISymbol> modules;
-    std::unordered_set<ISymbol> openPrivates;
+    FlatSet<ISymbol> modules;
+    FlatSet<ISymbol> openPrivates;
     bool count(ISymbol module) const { return modules.count(module) > 0; }
 };

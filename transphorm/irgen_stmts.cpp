@@ -6,6 +6,7 @@
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/profile_scope.h>
 #include <platphorm/runtime_helpers.h>   // phorm_freeze_begin/end (comptime materialization)
 #include <platphorm/symbol_resolve.h>
@@ -44,8 +45,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <unordered_map>
-#include <unordered_set>
 
 
 // ============================================================================
@@ -1203,7 +1202,7 @@ static int loopRotateEnvOverride() {
 // Reads land in the set because loop-invariant reads compete for the same
 // physregs as writes at body entry -- the register allocator sees them equivalently.
 void IRGen::collectLoopCarriedAssigns(const Node& node,
-                                      std::unordered_set<ISymbol>& out) {
+                                      FlatSet<ISymbol>& out) {
     switch (node.kind) {
         case NodeKind::IDENTIFIER:
             if (lookupVar(node.identifier.name)) {
@@ -1370,7 +1369,7 @@ bool IRGen::shouldRotateLoop(const Node& body, bool columnLoop) {
     // PHORM_MAX_CARRIED_ROTATE for tuning / repro without a rebuild. (LLVM gates
     // rotation on header SIZE, not carried count, and trusts the allocator.)
     const size_t kMaxCarriedForRotate = maxCarriedForRotate();
-    std::unordered_set<ISymbol> carried;
+    FlatSet<ISymbol> carried;
     collectLoopCarriedAssigns(body, carried);
 
     // #asm pin pressure adjustment. If the ENCLOSING function has an ASM_BLOCK
@@ -2752,7 +2751,7 @@ void IRGen::genSwitchStmt(const Node& stmt) {
     // case, so the default edge is unreachable. Point it at a case rather than at the merge,
     // which after a switch whose every case returns has no exit to run.
     if (defaultBlock == mergeBlock && caseEnum && !switchTable.empty()) {
-        std::unordered_set<int64_t> tags;
+        FlatSet<int64_t> tags;
         for (const auto& c : switchTable) tags.insert(c.caseValue);
         if (tags.size() == caseEnum->unwrap()->fields.names.size())
             defaultBlock = switchTable.back().target;
@@ -3403,7 +3402,7 @@ Function* IRGen::finalizeFunction(std::unique_ptr<Function> func, ISymbol module
 void IRGen::checkNoFallOffEnd(const Function& func) {
     if (func.blocks.empty()) return;
     const BasicBlock* entry = func.entryOrFirst();
-    std::unordered_map<const BasicBlock*, const BasicBlock*> reachedFrom{{entry, nullptr}};
+    FlatMap<const BasicBlock*, const BasicBlock*> reachedFrom{{entry, nullptr}};
     std::vector<const BasicBlock*> work{entry};
     auto reach = [&](const BasicBlock* from, const BasicBlock* to) {
         if (to && reachedFrom.emplace(to, from).second) work.push_back(to);
@@ -3602,7 +3601,7 @@ void IRGen::genAsmBlock(const Node& stmt) {
 
     AsmBlockPayload payload;
     payload.isPinMode = (data.mode == AsmMode::PIN);
-    const std::unordered_map<uint32_t, int32_t> localOffsets = allocAsmLocals(data);
+    const FlatMap<uint32_t, int32_t> localOffsets = allocAsmLocals(data);
     std::vector<AsmPendingOutStore> pendingOutIndexStores;
     lowerAsmConstraints(data, payload, pendingOutIndexStores);
 
@@ -3694,8 +3693,8 @@ bool IRGen::tryLiftSingleAsmInstruction(int payloadIdx,
 // per-block `localOffsets` map is consulted while lowering each MEM
 // operand : a `[name]` reference is rewritten to `[rbp + offset]`
 // before the encoder ever sees it.
-std::unordered_map<uint32_t, int32_t> IRGen::allocAsmLocals(const AsmBlockData& data) {
-    std::unordered_map<uint32_t, int32_t> localOffsets;
+FlatMap<uint32_t, int32_t> IRGen::allocAsmLocals(const AsmBlockData& data) {
+    FlatMap<uint32_t, int32_t> localOffsets;
     for (const auto& L : data.locals) {
         int32_t bytes = 0;
         int32_t align = 0;
@@ -3912,7 +3911,7 @@ static void routeAsmOperands(EncoderInstruction& e, const AsmInstr& ai,
                              const AsmOperand* memOp, bool memOpIsFrameLocal);
 
 void IRGen::lowerAsmInstructions(const AsmBlockData& data,
-                                 const std::unordered_map<uint32_t, int32_t>& localOffsets,
+                                 const FlatMap<uint32_t, int32_t>& localOffsets,
                                  int payloadIdx) {
     {
         auto& dst = currentFunc_->asmBlockPayloads[payloadIdx];
@@ -3937,7 +3936,7 @@ void IRGen::lowerAsmInstructions(const AsmBlockData& data,
 
 // One `#asm` instruction into the payload's list.
 void IRGen::lowerAsmInstr(const AsmInstr& ai,
-                          const std::unordered_map<uint32_t, int32_t>& localOffsets,
+                          const FlatMap<uint32_t, int32_t>& localOffsets,
                           std::vector<ISymbol>& labelNames, AsmBlockPayload& dst) {
             // Label definitions lower to the ASM_LABEL_DEF
             // pseudo-op. `imm` carries the block-local label index ;

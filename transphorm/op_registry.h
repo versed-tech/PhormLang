@@ -32,10 +32,11 @@
 
 #include <inphorm/ir_ops.h>
 
+#include <platphorm/flat_map.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 enum class AvxPred : uint8_t;   // inphorm/avx_predicate.h
@@ -323,7 +324,7 @@ struct SelfEmitDispatchCtx {
     // target dispatch) ; nullptr for the emitters that don't
     // emit block-relative jumps (DROP, CORO_YIELD, CALL).
     const std::vector<uint32_t>*                              blockLabels = nullptr;  // LabelId == uint32_t
-    const std::unordered_map<const BasicBlock*, std::size_t>* blockIndex  = nullptr;
+    const FlatMap<const BasicBlock*, std::size_t>* blockIndex  = nullptr;
 };
 
 struct EmitBailRequest {

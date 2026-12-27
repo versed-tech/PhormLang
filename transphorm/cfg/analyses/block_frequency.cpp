@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/block_frequency.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_core.h>
 #include <transphorm/phorm_flags.h>
 
@@ -9,8 +11,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // ============================================================================
@@ -99,7 +99,7 @@ static bool computeLoopScaled(CFG& cfg, AnalysisManager& am) {
     // Back edges to delete: every (source -> header) an analysed loop records.
     // Keyed by the EDGE, since one block can carry back edges to several
     // headers and only those specific edges are cut.
-    std::unordered_set<uint64_t> backEdges;
+    FlatSet<uint64_t> backEdges;
     auto edgeKey = [](const CFGBlock* a, const CFGBlock* b) -> uint64_t {
         return (static_cast<uint64_t>(a->id) << 32) | static_cast<uint32_t>(b->id);
     };
@@ -118,7 +118,7 @@ static bool computeLoopScaled(CFG& cfg, AnalysisManager& am) {
     // innermost loop correctly scores 10.00). A loop's trip
     // count is exactly the factor that repairs this, since p_exit * trip == 1.
     auto exitMul = [&](const CFGBlock* from, const CFGBlock* to,
-                       const std::unordered_map<const LoopInfo*, double>& sc) {
+                       const FlatMap<const LoopInfo*, double>& sc) {
         double m = 1.0;
         for (LoopInfo* L = from->loop; L; L = L->parent) {
             if (L->contains(const_cast<CFGBlock*>(to))) break;   // edge stays inside
@@ -128,7 +128,7 @@ static bool computeLoopScaled(CFG& cfg, AnalysisManager& am) {
         return m;
     };
 
-    std::unordered_map<const LoopInfo*, double> scale;
+    FlatMap<const LoopInfo*, double> scale;
     for (auto& LU : cfg.loops) if (LU && LU->header) scale[LU.get()] = 1.0;
 
     // Scales feed the sweep and the sweep feeds the scales, so alternate. Each
@@ -142,7 +142,7 @@ static bool computeLoopScaled(CFG& cfg, AnalysisManager& am) {
     // The SOLVE runs in double -- it is a fixpoint over probabilities and a
     // reciprocal, which wants real arithmetic. Only the RESULT is quantized,
     // once, at the end. Rounding intermediates would compound.
-    std::unordered_map<const CFGBlock*, double> fd;
+    FlatMap<const CFGBlock*, double> fd;
     for (size_t pass = 0; pass < maxDepth + 2; ++pass) {
         // ---- Acyclic sweep (back edges cut, exits amplified) -------------
         for (auto& b : cfg.blocks) fd[b.get()] = 0.0;
@@ -232,7 +232,7 @@ void BlockFrequencyAnalysis::run(CFG& cfg, AnalysisManager& am) {
 
     std::vector<CFGBlock*> rpo = cfg.reversePostOrder();
     // Same split as the closed form: solve in double, quantize once at the end.
-    std::unordered_map<const CFGBlock*, double> fd;
+    FlatMap<const CFGBlock*, double> fd;
     for (auto& b : cfg.blocks) fd[b.get()] = 0.0;
     fd[cfg.entry] = 1.0;
 

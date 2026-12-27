@@ -1,5 +1,7 @@
     #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>
 #include <transphorm/source_location.h>   // SourceLocation (held by value)
 #include <transphorm/symbols.h>
@@ -207,7 +209,7 @@ public:
 
     // For `mem-report`: every TypeInfo owned by a registry alive right now, with its
     // registry. A type a program references but no live registry owns is dangling.
-    static void liveTypeOwners(std::unordered_map<const TypeInfo*, const TypeRegistry*>& out);
+    static void liveTypeOwners(FlatMap<const TypeInfo*, const TypeRegistry*>& out);
 
     // Non-copyable, movable
     TypeRegistry(const TypeRegistry&) = delete;
@@ -217,7 +219,7 @@ public:
 
     // Module-scoped type map: for each type name, maps module → TypeInfo
     // sym::NO_MODULE is used for local/builtin types not from any module
-    using TypeModuleMap = std::unordered_map<ISymbol, TypeInfo>;
+    using TypeModuleMap = FlatMap<ISymbol, TypeInfo>;
 
     // Compatibility checks (here, not on TypeInfo, to access builtins_)
     bool canImplicitlyWiden(TypeInfo::ConstPointer from, TypeInfo::ConstPointer to) const;
@@ -343,7 +345,7 @@ public:
     // The ISymbol is the module the expression was WRITTEN in, whose visible set any type
     // name in it resolves against.
     using ComptimeFolder = std::function<bool(const Node&,
-                                              const std::unordered_map<ISymbol, TypeInfo::ConstPointer>&,
+                                              const FlatMap<ISymbol, TypeInfo::ConstPointer>&,
                                               ISymbol, int64_t&)>;
     void setComptimeFolder(ComptimeFolder f) { comptimeFolder_ = std::move(f); }
 
@@ -366,7 +368,7 @@ public:
     // `writtenIn` is the module whose source holds `decls` (the template's).
     void flattenFieldDecls(
         const std::vector<std::unique_ptr<Node>>& decls,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         ISymbol writtenIn,
         std::vector<const Node*>& out,
         std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& outAliases);
@@ -383,7 +385,7 @@ public:
     void applyTemplateAliases(
         const GenericTypeTemplate* tmpl,
         TypeInfo::ConstPointer result,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // Whether `type` is a buffer whose length is not a number yet: an expression, or a value
     // parameter. Its size is 0 and elementCount() reads 0.
@@ -408,7 +410,7 @@ public:
     TypeInfo::ConstPointer tryFoldBufferSize(
         TypeInfo::ConstPointer type,
         TypeInfo::ConstPointer elemType,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         ISymbol writtenIn);
 
     // Value-param buffer: `T<N>` where N is a non-type (value) template
@@ -591,7 +593,7 @@ public:
                              ISymbol module);
 
     // Module-scoped generic template map: for each name, maps module → GenericTypeTemplate
-    using GenericModuleMap = std::unordered_map<ISymbol, GenericTypeTemplate>;
+    using GenericModuleMap = FlatMap<ISymbol, GenericTypeTemplate>;
 
     // Qualified lookup: returns template from a specific module (nullptr if not found)
     GenericTypeTemplate* findGenericTemplate(ISymbol name, ISymbol module);
@@ -630,7 +632,7 @@ public:
     // type throughout; a value parameter to its constant). Strict, unlike unifyTemplateBindings: a const, a pointer, a generic's
     // template or a leaf that differs is a mismatch.
     static bool matchTypePattern(TypeInfo::ConstPointer pattern, TypeInfo::ConstPointer concrete,
-                                 std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings);
+                                 FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings);
 
     // Push specialized ctor/dtor templates to pendingCtorDtors_ for type checker processing.
     // Called both when creating a new specialization and when reusing an existing one.
@@ -642,7 +644,7 @@ public:
     // boundaries, so a specialization created MID-BODY (a `T[]` local inside a generic
     // function) would otherwise read as non-owning until the next drain.
     void pushCtorDtorTemplates(GenericTypeTemplate* tmpl,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         TypeInfo::ConstPointer specialized);
 
     // Add a template constructor/destructor to a generic type. Returns the stored node, or
@@ -668,7 +670,7 @@ public:
     // The type checker processes these (type-check body, register callable, generate IR)
     struct PendingCtorDtor {
         std::unique_ptr<Node> ast;       // Cloned FUNCTION_DECL with substituted param types
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;  // TYPE_PARAM → concrete
+        FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;  // TYPE_PARAM -> concrete
         std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>> globals;  // Module globals for template body scope
         ISymbol module;                  // Source module of the generic template
         SourceLocation site;             // instantiationSite when queued
@@ -692,8 +694,8 @@ public:
     // fnValueParams: a generic FUNCTION's own value parameters by index -- the ones inferred at
     // a call site from an argument's buffer length -- which only the checker has; else nullptr.
     TypeInfo::ConstPointer substituteType(TypeInfo::ConstPointer type,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
-        ISymbol module, const std::unordered_map<size_t, int64_t>* fnValueParams);
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
+        ISymbol module, const FlatMap<size_t, int64_t>* fnValueParams);
 
     // Access the builtins
     const Builtins& builtins() const { return builtins_; }
@@ -798,7 +800,7 @@ public:
             }
         }
     }
-    const std::unordered_map<ISymbol, uint64_t>& traitTable() const { return traitTable_; }
+    const FlatMap<ISymbol, uint64_t>& traitTable() const { return traitTable_; }
 
     // Add flags to a type, and to every specialization of a template's own type.
     void addTypeFlags(TypeInfo::ConstPointer type, uint64_t flags);
@@ -1011,11 +1013,11 @@ public:
     /// NOT followed (a borrowed pointee is not owned by the frozen value; the pointer
     /// itself is handled by the class-2/class-3 reloc machinery).
     [[nodiscard]] TypeInfo::ConstPointer findNonFreezableHandle(TypeInfo::ConstPointer type) const {
-        std::unordered_set<const TypeInfo*> visited;
+        FlatSet<const TypeInfo*> visited;
         return findNonFreezableHandleImpl(type, visited);
     }
     [[nodiscard]] TypeInfo::ConstPointer findNonFreezableHandleImpl(
-            TypeInfo::ConstPointer type, std::unordered_set<const TypeInfo*>& visited) const {
+            TypeInfo::ConstPointer type, FlatSet<const TypeInfo*>& visited) const {
         if (!type) return nullptr;
         auto* t = type->unwrap();
         if (!visited.insert(t).second) return nullptr;
@@ -1366,7 +1368,7 @@ public:
 
 private:
     // Internal type map: name → (module → TypeInfo)
-    using PointerMap = std::unordered_map<ISymbol, TypeModuleMap>;
+    using PointerMap = FlatMap<ISymbol, TypeModuleMap>;
     PointerMap typeMap_;
     Builtins builtins_;
 
@@ -1440,7 +1442,7 @@ private:
     ComptimeFolder comptimeFolder_;
 
     // Type aliases: name -> (declaring module -> target), like every other type name.
-    std::unordered_map<ISymbol, std::unordered_map<ISymbol, TypeInfo::ConstPointer>> aliasMap_;
+    FlatMap<ISymbol, FlatMap<ISymbol, TypeInfo::ConstPointer>> aliasMap_;
 
     // See markTypePrivate.
     std::unordered_set<TypeInfo::ConstPointer> privateTypes_;
@@ -1452,28 +1454,28 @@ private:
                                         std::vector<ISymbol>* ambiguousModules) const;
 
     // Generic type aliases: name -> (declaring module -> GenericTypeAlias)
-    std::unordered_map<ISymbol, std::unordered_map<ISymbol, GenericTypeAlias>> genericAliasMap_;
+    FlatMap<ISymbol, FlatMap<ISymbol, GenericTypeAlias>> genericAliasMap_;
 
     // Trait table: maps trait name (ISymbol) -> bit mask in TypeInfo::flags
-    std::unordered_map<ISymbol, uint64_t> traitTable_;
+    FlatMap<ISymbol, uint64_t> traitTable_;
 
     // Cached built-in trait bits (populated once in constructor, avoids map lookup on hot paths)
     BuiltinBits bits_;
 
     // Generic type templates: name → (module → GenericTypeTemplate)
-    std::unordered_map<ISymbol, GenericModuleMap> genericTemplates_;
+    FlatMap<ISymbol, GenericModuleMap> genericTemplates_;
     struct DeferredBody {
         Node* decl;
         ISymbol name;   // the declaration's name at deferral: a stale entry fails loudly
         std::shared_ptr<AstDeserializeContext> ctx;
         std::vector<uint8_t> bytes;
     };
-    std::unordered_map<const Node*, DeferredBody> deferredBodies_;
+    FlatMap<const Node*, DeferredBody> deferredBodies_;
     bool quarantined_ = false;
 
     // `#addTrait<T> Name<T> "X"` marks: templateName -> module -> trait bits.
     // Deliberately NOT a field on GenericTypeTemplate -- see the note there.
-    std::unordered_map<ISymbol, std::unordered_map<ISymbol, uint64_t>> genericTemplateTraits_;
+    FlatMap<ISymbol, FlatMap<ISymbol, uint64_t>> genericTemplateTraits_;
 
     // Pending ctor/dtor specializations from specializeGenericType()
     std::vector<PendingCtorDtor> pendingCtorDtors_;

@@ -32,14 +32,16 @@
 // LIFETIME: holds ScalarEvolution's `Scev*` only within one non-mutating pass
 // window -- construct, expand, apply, discard before any further IR change.
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analyses/scev.h>
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <map>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -144,7 +146,7 @@ public:
     // code after them (a loop it bypasses): drop every reuse entry naming one, or a later
     // expand hands back an undefined vreg, and answer availableAt false for each. The
     // analog of the value handles LLVM's expander keeps on what it inserted.
-    void forget(const std::unordered_set<VReg>& dead);
+    void forget(const VRegSet& dead);
 
     // From here on, reuse no existing def of a loop `at` is outside of. For a consumer whose
     // rewrite can bypass any of the function's loops (the loop vectorizer): a constant in the
@@ -176,25 +178,25 @@ private:
     // recurrence it builds is recorded in madeRec_. Never on the node alone: a term
     // built in one loop's preheader need not dominate another loop's uses.
     bool passedLoops_ = false;                               // reuseNothingFromPassedLoops
-    std::unordered_map<const CFGBlock*, const LoopInfo*> innermost_;   // ... each block's loop
+    FlatMap<const CFGBlock*, const LoopInfo*> innermost_;   // ... each block's loop
     bool inPassedLoop(const CFGBlock* def, CFGBlock* at) const;
     struct DefLoc { VReg v; CFGBlock* blk; };
-    std::unordered_map<const Scev*, std::vector<DefLoc>> existing_;
-    std::unordered_map<const Scev*, std::vector<DefLoc>> inserted_;
+    FlatMap<const Scev*, std::vector<DefLoc>> existing_;
+    FlatMap<const Scev*, std::vector<DefLoc>> inserted_;
     // canExpand's verdicts within one dry walk, keyed (node, block): the dry walk
     // records nothing in inserted_, so without this it is the exponential walk.
     std::map<std::pair<const Scev*, CFGBlock*>, VReg> dryMemo_;
     // vreg -> its def block (absent = param / entry value, dominates everything; null = a
     // def a consumer erased or is about to, forget, which is available nowhere).
-    std::unordered_map<VReg, CFGBlock*> defBlk_;
+    VRegMap<CFGBlock*> defBlk_;
     // vreg -> its def when that is a remat root (isRematRootInstr: a global's or a frame
     // slot's address, a constant), re-emitted wherever a leaf is needed that its def does not
     // dominate (a global read by a select's arm, the arm hoisted into a loop's body, its
     // address a vectorizer overlap check's point; a local buffer's address LICM leaves in the
     // loop as rematerializable).
-    std::unordered_map<VReg, Instruction> rematRoots_;
+    VRegMap<Instruction> rematRoots_;
     // Freshly-created recurrences: Scev* (AddRec) -> its phi vreg (share one IV).
-    std::unordered_map<const Scev*, VReg> madeRec_;
+    FlatMap<const Scev*, VReg> madeRec_;
 
     void emit(CFGBlock* blk, const Instruction& insn);     // before terminator run
     // One node's lowering; its operands go back through expand, and so through reuse.

@@ -1,6 +1,9 @@
 #include <transphorm/cfg/analyses/affine_iv.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>          // isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -18,7 +21,6 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 
@@ -197,7 +199,7 @@ VReg resolveCopyExt(LoopInfo* L, VReg v) {
 // accept -- it never changes an already-accepted loop. A genuine multi-VALUE merge
 // (a real IV phi `phi(init, stepped)`, init != stepped) is left alone. Cycle-guarded.
 VReg resolveCopyExtPhi(LoopInfo* L, VReg v) {
-    std::unordered_set<VReg> visitedPhis;
+    VRegSet visitedPhis;
     for (;;) {
         v = resolveCopyExt(L, v);                    // thread MOV/COPY/MOVX to a phi/leaf
         CFGBlock* b = nullptr; int idx = -1;
@@ -346,7 +348,7 @@ static ConstDefIndex::Entry defFactsOf(CFG& cfg, const ConstDefIndex& idx, VReg 
 // and missing it leaves such a loop un-unrolled.
 // `wide`: a bit copy was crossed, so the constant must be the whole register.
 static bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, int64_t& outConst,
-                                  std::unordered_set<VReg>& visiting, bool wide) {
+                                  VRegSet& visiting, bool wide) {
     if (v == NO_REG || !visiting.insert(v).second) return false;
     const ConstDefIndex::Entry e = defFactsOf(cfg, idx, v);
     if (e.isConst) {
@@ -372,7 +374,7 @@ static bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, in
 }
 
 static bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, int64_t& outConst) {
-    std::unordered_set<VReg> visiting;
+    VRegSet visiting;
     return constDefThroughCopies(cfg, idx, v, outConst, visiting, false);
 }
 
@@ -392,7 +394,7 @@ static bool constDefThroughCopies(CFG& cfg, const ConstDefIndex& idx, VReg v, in
 // live values share a register.
 bool collectBoundChain(LoopInfo* L, VReg v,
                        std::vector<Instruction>& chain,
-                       std::unordered_set<VReg>& seen) {
+                       VRegSet& seen) {
     if (v == NO_REG) return true;
     CFGBlock* blk = nullptr; int idx = -1;
     if (!findDefInLoop(L, v, blk, idx)) return true;   // outside loop -> invariant leaf
@@ -692,7 +694,7 @@ bool AffineIVRun::fillBound() {
         // sunk INSIDE the loop it must be loop-invariant (rematerializable);
         // a loop-VARIANT bound is not a valid counted-loop bound -> reject.
         std::vector<Instruction> chain;
-        std::unordered_set<VReg> seen;
+        VRegSet seen;
         if (!collectBoundChain(L, out.boundReg, chain, seen))
             return reject("loop bound is loop-variant (or loads memory) -- unsafe to hoist");
         out.boundRematChain = std::move(chain);
@@ -901,7 +903,7 @@ OrderedCmp invertOrderedCmp(OrderedCmp c) {
 // first polarity would leave every TRE loop with no bound at all, so SCEV could
 // prove neither no-wrap nor non-negativity and IndVars would not widen the IV.
 void findIVBound(LoopInfo* L, LoopIV& iv) {
-    std::unordered_set<BasicBlock*> inLoop;
+    FlatSet<BasicBlock*> inLoop;
     for (CFGBlock* B : L->blocks) if (B->irBlock) inLoop.insert(B->irBlock);
     // Thread copies AND the 32->64 MOVX in the IV cycle, so the bound compare on
     // the ADD result matches a `stepped` that is carried as a widened value -- and
@@ -972,7 +974,7 @@ void findIVBound(LoopInfo* L, LoopIV& iv) {
 // unsound rather than merely imprecise.
 void findIVEqualityExit(LoopInfo* L, LoopIV& iv) {
     if (iv.step != 1 && iv.step != -1) return;
-    std::unordered_set<BasicBlock*> inLoop;
+    FlatSet<BasicBlock*> inLoop;
     for (CFGBlock* B : L->blocks) if (B->irBlock) inLoop.insert(B->irBlock);
     VReg steppedSrc = resolveCopyExtPhi(L, iv.stepped);
     for (CFGBlock* B : L->blocks) {

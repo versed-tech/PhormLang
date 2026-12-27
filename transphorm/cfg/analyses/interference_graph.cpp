@@ -1,5 +1,6 @@
 #include <transphorm/cfg/analyses/interference_graph.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <transphorm/cfg_pass_timer.h>
@@ -463,7 +464,7 @@ std::string verifyChordality(const InterferenceGraph& g) {
 
     // Verify: for each v at position i, the neighbors of v that appear
     // AFTER position i must form a clique.
-    std::unordered_map<VReg, size_t> pos;
+    VRegMap<size_t> pos;
     for (size_t i = 0; i < order.size(); ++i) pos[order[i]] = i;
 
     for (size_t i = 0; i < order.size(); ++i) {

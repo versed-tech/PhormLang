@@ -1,5 +1,7 @@
 #include <transphorm/borrow_infer.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/arg_binding.h>
 #include <transphorm/ast.h>
 #include <transphorm/borrow_facts.h>
@@ -153,15 +155,15 @@ struct BorrowInference {
 
     const TypeRegistry& types_;
     const CallableRegistry& callables_;
-    std::unordered_map<const TypeInfo*, bool> carries_;
+    FlatMap<const TypeInfo*, bool> carries_;
 
     // Per function.
     std::vector<const CallableInfo*>* callees_ = nullptr;
-    std::unordered_map<const void*, uint32_t> localIds_;   // declaring node -> local index
+    FlatMap<const void*, uint32_t> localIds_;   // declaring node -> local index
     // Each object's contents, per field: what the pointers stored in that field point into.
     // The whole-object entry (kWholeField) holds what was stored without naming a field, and
     // every field read sees it too.
-    std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, BorrowOriginSet>>> contents_;
+    FlatMap<uint64_t, std::vector<std::pair<uint32_t, BorrowOriginSet>>> contents_;
     const uint32_t kWholeField = ISymbol().index();
     // A storage-managing object's HEAP as a pseudo-field (managesStorage): what its storage
     // holds (a container's elements' targets). The object is its heap here -- a pointer field of
@@ -184,13 +186,13 @@ struct BorrowInference {
     // condition's, a for-each's (its source), or a block's, where IRGen destroys it
     // (borrow_frame_audit.h holds the two to the same answer). Reading a value that reaches a
     // temporary whose frame has closed is the error.
-    using Contents = std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, BorrowOriginSet>>>;
+    using Contents = FlatMap<uint64_t, std::vector<std::pair<uint32_t, BorrowOriginSet>>>;
     bool checking_ = false;
     bool reachable_ = true;                    // false after a return / break / continue
     struct TempInfo { const Node* node; int line; };
     std::vector<TempInfo> temps_;
     std::vector<bool> tempAlive_;
-    std::unordered_map<const Node*, uint32_t> tempIds_;
+    FlatMap<const Node*, uint32_t> tempIds_;
     struct TempFrame { const Node* opener; std::vector<uint32_t> temps; };
     std::vector<TempFrame> tempFrames_;        // innermost last
     // PHORM_VERIFY: each temporary with the node opening the frame it dies in (one entry per
@@ -231,7 +233,7 @@ struct BorrowInference {
     // Whether a COPY of a `t` can hold a pointer it does not own: what the copy constructor's
     // contract leaves of the source (an Array of views: the views; of strings: nothing).
     bool copyCarriesPointer(const TypeInfo* t);
-    std::unordered_map<const TypeInfo*, bool> copyCarries_;
+    FlatMap<const TypeInfo*, bool> copyCarries_;
     // Whether past an object the callee may not write a store of a pointer can land.
     bool pastConstHoldsPointer(const TypeInfo* t, std::vector<const TypeInfo*>& seen);
     // A type that OWNS what its pointer fields point at: one with a user-written destructor
@@ -259,7 +261,7 @@ struct BorrowInference {
     // characters never point anywhere. `u8` storage is untyped memory and may hold anything.
     std::vector<const TypeInfo*> localTypes_;   // by local index; null = unknown
     const FunctionDeclData* fd_ = nullptr;
-    std::unordered_map<const TypeInfo*, bool> directHolds_;
+    FlatMap<const TypeInfo*, bool> directHolds_;
     bool holds(const BorrowOrigin& o);
     bool directHolds(const TypeInfo* t);   // something one pointer hop from a T holds pointers
     bool deepHolds(const TypeInfo* t);     // something two or more hops from a T does
@@ -284,7 +286,7 @@ struct BorrowInference {
     // A local declared in a loop body is one id, but a new object each iteration: a
     // redeclaration moves what points at the old object onto its PREVIOUS INSTANCE, a second
     // local that never lives (made once, so the loop's fixpoint still converges).
-    std::unordered_map<uint32_t, uint32_t> previousInstance_;
+    FlatMap<uint32_t, uint32_t> previousInstance_;
     void retireLocal(uint32_t id);
     // A local's STORAGE, when its type manages one (string, Array): a second local, its heap
     // twin, which a callee's result pointing into the argument points into (`view(s)`,
@@ -294,12 +296,12 @@ struct BorrowInference {
     // `at(foo.items, 0)` into its `items` storage, so a change to one part ends only that one;
     // a local whose type manages its storage has one, the whole (BorrowArgSides::kWholePart).
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> heapTwin_;   // (local, part) -> its twin
-    std::unordered_map<uint32_t, uint32_t> heapOwner_;             // twin -> its local
+    FlatMap<uint32_t, uint32_t> heapOwner_;             // twin -> its local
     uint32_t heapTwin(uint32_t id, uint32_t part);
     // The same for what a PARAMETER reaches (`at(a, 0)` then `push(a, 1)` in one body): its twin holds what the parameter's object holds and never dies -- the storage is
     // the caller's -- but a call that frees or moves it ends it like a local's.
     std::map<std::pair<uint64_t, uint32_t>, uint32_t> paramTwin_;  // (parameter origin, part) -> twin
-    std::unordered_map<uint32_t, BorrowParamTwin> twinParam_;   // twin (or its dead copy) -> whose
+    FlatMap<uint32_t, BorrowParamTwin> twinParam_;   // twin (or its dead copy) -> whose
     uint32_t paramStorageTwin(const BorrowOrigin& param, uint32_t part);
     uint32_t ownerOf(uint32_t id) const {
         auto it = heapOwner_.find(id);
@@ -325,7 +327,7 @@ struct BorrowInference {
     // (`foo.items`: `foo`, part items; `s.data.heap` of a string: `s`, the whole). Null when the
     // chain reads through a pointer field on the way: that object is another one.
     const Node* rootOf(const Node& objExpr, uint32_t* part) const;
-    mutable std::unordered_map<uint32_t, ISymbol> partNames_;   // a part (a member's index) -> its name
+    mutable FlatMap<uint32_t, ISymbol> partNames_;   // a part (a member's index) -> its name
     // A pointer local's pointee as a member path of the object its origins name -- origins carry
     // no member -- so a part read through it is that object's part: with `in = &o.spec`, `in.tables`
     // is o's `spec.tables`, not o's own `tables` (the pointee type's member read as the object's).
@@ -333,7 +335,7 @@ struct BorrowInference {
     // path cannot be told (a call's result, a loaded field), makes it kUnknownPath, and a part read
     // through it is then the object's whole -- never a part it is not. Kept across a function's
     // walks (monotone; a change walks again); absent until a binding is seen.
-    std::unordered_map<uint32_t, uint32_t> pointeePath_;
+    FlatMap<uint32_t, uint32_t> pointeePath_;
     static constexpr uint32_t kUnknownPath = UINT32_MAX - 1;
     bool pointeePathChanged_ = false;   // since the walk (or loop iteration) began
     uint32_t pointeePathOf(const Node& init) const;
@@ -425,14 +427,14 @@ struct BorrowInference {
     // Whether part `inner` is `outer` or lies inside it (`surface.atlas` inside `surface`).
     bool partWithin(uint32_t inner, uint32_t outer) const;
     std::vector<BorrowPartRef> frees_;
-    std::unordered_map<uint32_t, uint32_t> paramLocals_;   // a pointer parameter's local -> its index
+    FlatMap<uint32_t, uint32_t> paramLocals_;   // a pointer parameter's local -> its index
     // The check: the storage of each local in `objects` dies at `site` -- what points into it
     // now points into a dead copy, one per (storage, site), so a loop's fixpoint converges.
     // `part`: the one part ended, or the whole (every part's storage).
     void endStorage(const BorrowOriginSet& objects, uint32_t part, bool sure, const Node& site,
                     const std::string& what);
     struct DeadStorage { std::string what; int line; SourceLocation at; bool sure; uint32_t part; };
-    std::unordered_map<uint32_t, DeadStorage> deadStorage_;          // dead copy -> why
+    FlatMap<uint32_t, DeadStorage> deadStorage_;          // dead copy -> why
     std::map<std::pair<uint32_t, const Node*>, uint32_t> deadCopy_;  // (twin, site) -> dead copy
     // At a call: `callee` may free or move what its arguments name.
     void applyFrees(const CallableInfo* callee, const BorrowFacts& f,
@@ -455,7 +457,7 @@ struct BorrowInference {
     // Option::take, C++'s unique_ptr::release): nothing can free `o`'s block between the read and
     // the rebind, and after it `o` frees it no more, so the read does not point into `o`
     // (valueMemberAccess). Only a named object (`o` a local or parameter), compared by name.
-    std::unordered_set<const Node*> releasedReads_;
+    FlatSet<const Node*> releasedReads_;
     void noteReleasedReads(const std::vector<std::unique_ptr<Node>>& list);
 };
 
@@ -498,7 +500,7 @@ static CarrierRule carrierRule(const TypeInfo* t) {
 // nothing, and recursing through `recurse` (an AsBase type's base) and `fieldsCarry` (an
 // AsFields type's fields).
 template <typename Recurse, typename FieldsCarry>
-static bool carriesThrough(std::unordered_map<const TypeInfo*, bool>& memo, const TypeInfo* t,
+static bool carriesThrough(FlatMap<const TypeInfo*, bool>& memo, const TypeInfo* t,
                            Recurse&& recurse, FieldsCarry&& fieldsCarry) {
     auto it = memo.find(t);
     if (it != memo.end()) return it->second;
@@ -3063,7 +3065,7 @@ void inferBorrowFacts(const std::vector<BorrowBody>& bodies, const TypeRegistry&
                       const CallableRegistry& callables) {
     if (!borrowCheckEnabled()) return;
     compile_timing::TcScope _tc(compile_timing::TcPhase::Borrow);
-    std::unordered_map<const CallableInfo*, size_t> index;
+    FlatMap<const CallableInfo*, size_t> index;
     std::vector<BorrowBody> unit;
     for (const BorrowBody& b : bodies) {
         if (!b.callable || !b.decl || index.count(b.callable)) continue;

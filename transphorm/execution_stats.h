@@ -2,13 +2,14 @@
 
 #include <inphorm/ir_ops.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>
 
 #include <cstdint>
 #include <array>
 #include <vector>
 #include <chrono>
-#include <unordered_map>
 #include <iostream>
 #include <cstdlib>
 
@@ -62,10 +63,10 @@ private:
     std::array<OpStats, MAX_OPS> opStats_{};
 
     // Per-function statistics (indexed by mangled name)
-    std::unordered_map<ISymbol, FunctionStats> functionStats_;
+    FlatMap<ISymbol, FunctionStats> functionStats_;
 
     // Call edges: packed (caller_index << 32 | callee_index) -> CallEdge
-    std::unordered_map<uint64_t, CallEdge> callEdges_;
+    FlatMap<uint64_t, CallEdge> callEdges_;
 
     // Allocation tracking
     uint64_t heapAllocCount_ = 0;

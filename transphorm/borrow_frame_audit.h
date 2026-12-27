@@ -1,10 +1,11 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/source_location.h>   // SourceLocation (held by value)
 
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -36,7 +37,7 @@ struct BorrowTempFrame {
 // its scope; one it holds in a register (pending) is dropped at the end of a statement.
 struct BorrowFrameAudit {
     std::vector<std::pair<const Node*, int64_t>> temps;   // maker, owning scope id
-    std::unordered_map<int64_t, const Node*> openers;     // scope id -> the node that opened it
+    FlatMap<int64_t, const Node*> openers;     // scope id -> the node that opened it
     std::vector<std::pair<const Node*, const Node*>> dropped;   // maker, the dropping statement
     std::vector<const Node*> earlyUnaddressed;   // makers (see BorrowTempFrame)
 };

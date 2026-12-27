@@ -24,11 +24,12 @@
 // so a caller may rename operands by value.
 
 #include <inphorm/encoder_instruction.h>   // VReg
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <cstdint>
 #include <functional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 struct Instruction;
@@ -76,16 +77,16 @@ public:
     size_t distinctDiffering() const;
     // Every value of arm 0 read as a leaf, with its leaf (-1 - index): several registers can
     // carry one constant leaf.
-    const std::unordered_map<VReg, int64_t>& leafValues0() const { return leafOf0_; }
+    const VRegMap<int64_t>& leafValues0() const { return leafOf0_; }
 
 private:
     Hooks hooks_;
     std::vector<Node> nodes_;
     std::vector<Leaf> leaves_;
-    std::unordered_map<const Instruction*, int64_t> nodeOf0_;    // arm 0's node -> its index
-    std::unordered_set<const Instruction*> used1_;            // arm 1's nodes paired
-    std::unordered_map<VReg, int64_t> leafOf0_;                  // arm 0's leaf value -> its leaf
+    FlatMap<const Instruction*, int64_t> nodeOf0_;    // arm 0's node -> its index
+    FlatSet<const Instruction*> used1_;            // arm 1's nodes paired
+    VRegMap<int64_t> leafOf0_;                  // arm 0's leaf value -> its leaf
     // A constant pair's leaf by its two bit patterns: a constant made at each use is one leaf.
-    std::unordered_map<int64_t, std::unordered_map<int64_t, int64_t>> constLeaf_;
+    FlatMap<int64_t, FlatMap<int64_t, int64_t>> constLeaf_;
     bool spent_ = false;
 };

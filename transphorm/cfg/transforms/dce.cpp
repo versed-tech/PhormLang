@@ -2,7 +2,10 @@
 
 #include <inphorm/instr_table.h>   // rflag
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/callable_registry.h>   // CallableInfo::purity / alwaysTerminates
 #include <transphorm/cfg_pass_timer.h>
@@ -18,8 +21,6 @@
 #include <transphorm/cfg/cfg_debug.h>
 
 #include <algorithm>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -234,9 +235,9 @@ bool DeadCodeElimination::removeDeadWebs(CFG& cfg) const {
     // Removable once its value is dead -- and only when no branch reads the FLAGS it writes:
     // a counter lowered to `sub v, 1 ; jne` is read by nothing but its own next iteration,
     // so it is a dead cycle by value, and deleting it left the `jne` on stale flags forever.
-    std::unordered_set<const Instruction*> candidates;
-    std::unordered_map<VReg, std::vector<const Instruction*>> defsOf;
-    std::unordered_set<VReg> live;
+    FlatSet<const Instruction*> candidates;
+    VRegMap<std::vector<const Instruction*>> defsOf;
+    VRegSet live;
     std::vector<VReg> work;
     auto markUses = [&](const Instruction& in) {
         VRegList uses;

@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/loop_version.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -23,8 +27,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 extern Flag kLoopVersionShareSext;   // phorm_flags.cpp; read only here
@@ -182,7 +184,7 @@ struct LvTreeBuild {
     const DefBlockMap* defBlk = nullptr;
     const DefInstrMap* defIns = nullptr;
     LvNode::Vector* nodes = nullptr;
-    std::unordered_map<VReg, int> memo;
+    VRegMap<int> memo;
     const char* why = nullptr;
     // A parent's OWN widens (`loop` the parent, its IV the IV): an operand defined in one
     // of its inner loops is not a function of that IV.
@@ -518,7 +520,7 @@ static void lvCollectCands(ScalarEvolution& sev, const char* fn, const std::vect
 // the k loop's body although invariant there. False when `v` is not such a value.
 static bool lvRematChain(CFG& cfg, const LoopInfo* P, CFGBlock* pLatch, VReg v,
                          const DefBlockMap& defBlk, const DefInstrMap& defIns,
-                         InstrVec& chain, std::unordered_set<VReg>& have, int depth) {
+                         InstrVec& chain, VRegSet& have, int depth) {
     if (v == NO_REG || have.count(v)) return true;
     auto bit = defBlk.find(v);
     if (bit == defBlk.end() || !blockInLoop(bit->second, P)) return true;
@@ -581,7 +583,7 @@ static const char* lvRecognizeParent(CFG& cfg, LoopInfo* P, ScalarEvolution& sev
         // A child that cannot be hoisted is left as it is -- copied, not rewritten -- rather
         // than refusing the parent: tiled_unroll4's remainder loop starts where the unrolled
         // loop stopped (a phi), and the unrolled loop is the one worth rewriting.
-        std::unordered_set<VReg> have;
+        VRegSet have;
         bool rematOk = true;
         for (VReg v : {c.iv.ivInit, c.iv.boundReg})
             rematOk = rematOk &&
@@ -764,7 +766,7 @@ static BasicBlock* lvCloneOf(const LoopCopy& lc, CFGBlock* orig) {
 struct LvHull { VReg lo = NO_REG; VReg hi = NO_REG; };
 
 static VReg lvCheckOperand(VRegMinter& minter, InstrVec& chk, const Instruction& tmpl,
-                           const InstrVec& chain, std::unordered_map<VReg, VReg>& remap, VReg v) {
+                           const InstrVec& chain, VRegMap<VReg>& remap, VReg v) {
     for (const Instruction& d : chain) {
         if (remap.count(d.rd)) continue;
         remap[d.rd] = minter.mintLike(d.rd);       // seeded first: cfgCloneRemap renames the def too
@@ -776,7 +778,7 @@ static VReg lvCheckOperand(VRegMinter& minter, InstrVec& chk, const Instruction&
 
 static LvHull lvHull(VRegMinter& minter, InstrVec& chk, const Instruction& tmpl,
                      const AffineIV& iv, const InstrVec& chain,
-                     std::unordered_map<VReg, VReg>& remap) {
+                     VRegMap<VReg>& remap) {
     LvHull h;
     h.lo = lvCheckOperand(minter, chk, tmpl, chain, remap, iv.ivInit);
     VReg bound = NO_REG;
@@ -844,7 +846,7 @@ static bool lvVersion(CFG& cfg, AnalysisManager& am, const LvPlan& plan) {
         fit(lvAddConst(minter, chk, h.lo, step));
         fit(lvAddConst(minter, chk, h.hi, step));
     };
-    std::unordered_map<VReg, VReg> remap;
+    VRegMap<VReg> remap;
     const InstrVec noChain;
     LvHull outerHull;
     if (plan.hoisted) {
@@ -941,7 +943,7 @@ static bool lvVersion(CFG& cfg, AnalysisManager& am, const LvPlan& plan) {
     // IV-level nodes at the use, from `copyIv` sign-extended there. Built now, in candidate
     // order (it mints); spliced in below, every block once. Searching the copy and splicing per
     // candidate made the rewrite candidates x loop.
-    std::unordered_map<VReg, InstrVec> bodyOf;   // a widen's def in the copy -> what replaces it
+    VRegMap<InstrVec> bodyOf;   // a widen's def in the copy -> what replaces it
     std::vector<std::pair<VReg, VReg>> wanted;   // (copy def, original def), in candidate order
     auto rewrite = [&](const LvChild& c, const LvCandidate& cand, LvValues& x, VReg copyIv) {
         const VReg cd = cfgRemapReg(cand.widenDef, lc.map);
@@ -961,7 +963,7 @@ static bool lvVersion(CFG& cfg, AnalysisManager& am, const LvPlan& plan) {
     // Each widen's FIRST counterpart, in the order the copy's blocks are walked, as a search
     // per candidate found it.
     auto spliceRewrites = [&]() {
-        std::unordered_set<VReg> done;
+        VRegSet done;
         for (auto& kv : lc.irClone) {
             auto& ins = kv.second->instructions;
             bool any = false;
@@ -1055,7 +1057,7 @@ size_t versionLoopsOnNoWrap(CFG& cfg, AnalysisManager& am) {
     }
     const char* fn = cfg.function ? cfg.function->name.c_str() : "?";
     size_t versioned = 0;
-    std::unordered_set<BasicBlock*> done;
+    FlatSet<BasicBlock*> done;
     LvDefs defs;
     for (BasicBlock* h : parents) {
         LoopInfo* P = loopWithHeader(cfg, h);

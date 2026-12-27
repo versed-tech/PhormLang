@@ -4,6 +4,8 @@
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -24,7 +26,6 @@
 #include <cstdint>
 #include <map>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -279,7 +280,7 @@ struct FsmPathWalker {
     VReg R = NO_REG; int64_t K = 0;
     const Function* fn = nullptr;
     std::vector<PathStep>& path;
-    std::unordered_set<const CFGBlock*>& onPath;
+    FlatSet<const CFGBlock*>& onPath;
     int& instrs; int& tests; CFGBlock*& target; bool dbg = false;
     bool go(CFGBlock* cur) {
         if (!cur || !cur->irBlock) return false;
@@ -344,7 +345,7 @@ bool findFsmThreadFrom(CFGBlock* A, VReg R, int64_t K, CFGBlock* first,
     // dispatch. That block is not the end of the path, it is a block to
     // CLONE, with its unrelated branch preserved in the copy. (gcc's output
     // shows this directly: the bound check appears once per state.)
-    std::unordered_set<const CFGBlock*> onPath;
+    FlatSet<const CFGBlock*> onPath;
     FsmPathWalker w{R, K, fn, path, onPath, pathInstrs, testsResolved, target, DBG};
 
     if (!w.go(first) || !target || testsResolved == 0) return false;

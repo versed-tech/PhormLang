@@ -2,6 +2,8 @@
 
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>
@@ -16,7 +18,6 @@
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -64,7 +65,7 @@ using PhiEdgeCopies = std::unordered_map<PhiEdgeKey, std::vector<Copy>, PhiEdgeK
 //
 // Fills `edgeCopies` and `cssaCopiesToRemove`; counts each phi into `numPhisLowered`.
 void collectPhiEdgeCopies(CFG& cfg, PhiEdgeCopies& edgeCopies,
-                          std::unordered_map<size_t, VRegSet>& cssaCopiesToRemove,
+                          FlatMap<size_t, VRegSet>& cssaCopiesToRemove,
                           uint32_t& numPhisLowered) {
     // The mem-resident phi-arg case is handled by SpilledPhiLower +
     // IntegratedSpillColor's POST-color fixPhiReloadSlots -- so by the time
@@ -98,7 +99,7 @@ void collectPhiEdgeCopies(CFG& cfg, PhiEdgeCopies& edgeCopies,
         }
         return NO_REG;
     };
-    std::unordered_map<const BasicBlock*, bool> collapsible;
+    FlatMap<const BasicBlock*, bool> collapsible;
 
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
@@ -143,7 +144,7 @@ void collectPhiEdgeCopies(CFG& cfg, PhiEdgeCopies& edgeCopies,
 
 // Remove the collapsed CSSA isolation copies.
 void removeCollapsedCssaCopies(CFG& cfg,
-                               std::unordered_map<size_t, VRegSet>& cssaCopiesToRemove) {
+                               FlatMap<size_t, VRegSet>& cssaCopiesToRemove) {
     for (auto& [predId, cset] : cssaCopiesToRemove) {
         auto& pInstrs = cfg.blocks[predId]->irBlock->instructions;
         pInstrs.erase(
@@ -293,7 +294,7 @@ bool PhiDestruction::run(CFG& cfg, AnalysisManager& am) {
     // each run and breaks register cycles. (On a critical edge `s_k` is
     // still live in the split block -- the split's only predecessor is
     // `pred` -- so the collapse is valid there too.)
-    std::unordered_map<size_t, VRegSet> cssaCopiesToRemove; // predBlockId -> {c_k}
+    FlatMap<size_t, VRegSet> cssaCopiesToRemove; // predBlockId -> {c_k}
 
     collectPhiEdgeCopies(cfg, edgeCopies, cssaCopiesToRemove, numPhisLowered_);
     removeCollapsedCssaCopies(cfg, cssaCopiesToRemove);

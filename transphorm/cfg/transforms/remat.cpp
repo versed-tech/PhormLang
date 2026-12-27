@@ -2,6 +2,7 @@
 
 #include <inphorm/ir_ops.h>
 #include <inphorm/mem_access.h>                  // isMemLoad (rematChainLoads)
+#include <inphorm/vreg_map.h>
 
 #include <transphorm/ir_access.h>                // InstrAccess::isXmmVirtual, isGprVirtual
 #include <transphorm/op_registry.h>
@@ -61,7 +62,7 @@ static bool isRematChainLink(const Instruction& d) {
            d.op == Op::MOVD_XR || d.op == Op::VMOVD_XR || d.op == Op::VMOVQ_XR || isRegisterBroadcast(d.op);
 }
 
-DefLookup defLookupOf(const std::unordered_map<VReg, const Instruction*>& defOf) {
+DefLookup defLookupOf(const VRegMap<const Instruction*>& defOf) {
     return [&defOf](VReg v) -> const Instruction* {
         auto it = defOf.find(v);
         return it == defOf.end() ? nullptr : it->second;
@@ -168,7 +169,7 @@ bool isRematFromLiveCandidate(const Instruction& d, const Function* fn) {
 
 // One form: `def` recomputed into `v`, each input with its equivalent names.
 static RematFromLive rematFromLiveOf(VReg v, const Instruction& def,
-                                     const std::unordered_map<VReg, const Instruction*>& defOf,
+                                     const VRegMap<const Instruction*>& defOf,
                                      const Function* fn) {
     RematFromLive form;
     form.def = def;
@@ -187,7 +188,7 @@ static RematFromLive rematFromLiveOf(VReg v, const Instruction& def,
     return form;
 }
 
-bool rematFromLiveForm(VReg v, const std::unordered_map<VReg, const Instruction*>& defOf,
+bool rematFromLiveForm(VReg v, const VRegMap<const Instruction*>& defOf,
                        const Function* fn, std::vector<RematFromLive>& out) {
     out.clear();
     if (!fn) return false;

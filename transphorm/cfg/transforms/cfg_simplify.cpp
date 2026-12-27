@@ -1,7 +1,10 @@
 #include <transphorm/cfg/transforms/cfg_simplify.h>
 
 #include <inphorm/instr_table.h>   // rflag
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>  // x64::isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>   // per-sweep timing (PHORM_COMPILE_TIMINGS)
 #include <transphorm/ir_access.h>
@@ -32,8 +35,6 @@
 #include <optional>
 #include <string>
 #include <tuple>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // ============================================================================
@@ -235,7 +236,7 @@ static bool foldEmptyJumpBlocks(CFG& cfg) {
     // Follow a chain of trampolines to the first non-trampoline block; a cycle
     // of all-trampolines (degenerate infinite loop) stops at its entry.
     auto resolve = [&](BasicBlock* t) -> BasicBlock* {
-        std::unordered_set<BasicBlock*> seen;
+        FlatSet<BasicBlock*> seen;
         BasicBlock* cur = t;
         for (BasicBlock* nxt; (nxt = trampTarget(cur)) != nullptr; cur = nxt)
             if (!seen.insert(cur).second) break;
@@ -269,7 +270,7 @@ static bool foldEmptyJumpBlocks(CFG& cfg) {
 
     // Anything still targeted (or the entry) must be kept; the rest of the
     // trampolines are now unreachable and can be dropped.
-    std::unordered_set<BasicBlock*> referenced{entry};
+    FlatSet<BasicBlock*> referenced{entry};
     for (auto& bb : fn->blocks)
         for (Instruction& in : bb->instructions) {
             if (isJumpOp(in.op) && in.targetBlock) referenced.insert(in.targetBlock);
@@ -280,7 +281,7 @@ static bool foldEmptyJumpBlocks(CFG& cfg) {
             }
         }
 
-    std::unordered_set<BasicBlock*> dead;
+    FlatSet<BasicBlock*> dead;
     for (auto& bb : fn->blocks)
         if (trampTarget(bb.get()) && !referenced.count(bb.get()))
             dead.insert(bb.get());
@@ -384,11 +385,11 @@ static bool tailMergeBlocks(CFG& cfg) {
 
     // Bucket mergeable blocks by structural hash; within a bucket, map each
     // duplicate (victim) to the earliest identical block (survivor).
-    std::unordered_map<size_t, std::vector<BasicBlock*>> buckets;
+    FlatMap<size_t, std::vector<BasicBlock*>> buckets;
     for (auto& bb : fn->blocks)
         if (blockMergeable(bb.get())) buckets[hashBlock(bb.get())].push_back(bb.get());
 
-    std::unordered_map<BasicBlock*, BasicBlock*> remap;   // victim -> survivor
+    FlatMap<BasicBlock*, BasicBlock*> remap;   // victim -> survivor
     for (auto& [h, group] : buckets) {
         if (group.size() < 2) continue;
         for (size_t i = 0; i < group.size(); ++i) {
@@ -423,7 +424,7 @@ static bool tailMergeBlocks(CFG& cfg) {
         }
 
     // Remove the victims (the caller invalidates the analysis cache).
-    std::unordered_set<BasicBlock*> dead;
+    FlatSet<BasicBlock*> dead;
     for (auto& [v, s] : remap) dead.insert(v);
     cfgEraseBlocks(cfg, dead);
     CFG_DEBUG_PRINT("TailMerge", "%s: merged %zu duplicate block(s)\n",
@@ -464,7 +465,7 @@ static bool mergeBlockIntoPredecessor(CFG& cfg) {
     if (!fn || fn->blocks.size() < 2) return false;
     BasicBlock* entry = fn->blocks.front().get();
 
-    std::unordered_set<BasicBlock*> dead, touched;
+    FlatSet<BasicBlock*> dead, touched;
     for (auto& cb : cfg.blocks) {
         CFGBlock* B = cb.get();
         CFGBlock* P = straightLinePredecessor(B, entry);
@@ -507,7 +508,7 @@ static bool mergeBlockIntoPredecessor(CFG& cfg) {
 static bool foldBranchToCommonDest(CFG& cfg) {
     Function* fn = cfg.function;
     if (!fn) return false;
-    std::unordered_set<const BasicBlock*> folded;
+    FlatSet<const BasicBlock*> folded;
     for (auto& bb : fn->blocks) {
         auto& in = bb->instructions;
         size_t n = in.size();
@@ -735,7 +736,7 @@ bool removeUnreachable(CFG& cfg) {
     Function* fn = cfg.function;
     if (!fn || fn->blocks.size() < 2 || !cfg.entry) return false;
 
-    std::unordered_set<BasicBlock*> live;
+    FlatSet<BasicBlock*> live;
     std::vector<CFGBlock*> work{cfg.entry};
     live.insert(cfg.entry->irBlock);
     while (!work.empty()) {
@@ -745,7 +746,7 @@ bool removeUnreachable(CFG& cfg) {
             if (s->irBlock && live.insert(s->irBlock).second) work.push_back(s);
     }
 
-    std::unordered_set<BasicBlock*> dead;
+    FlatSet<BasicBlock*> dead;
     for (auto& cb : cfg.blocks)
         if (cb->irBlock && !live.count(cb->irBlock)) dead.insert(cb->irBlock);
     if (dead.empty()) return false;
@@ -831,7 +832,7 @@ namespace {
 // free CFGBlocks, so a snapshot entry is matched against the live set before use.
 // Renamed-identity edges were re-keyed in the snapshot first.
 void realignSsaPhis(CFG& cfg, const std::vector<PhiArgsByPred>& caps) {
-    std::unordered_set<CFGBlock*> live;
+    FlatSet<CFGBlock*> live;
     for (auto& b : cfg.blocks) live.insert(b.get());
     cfgRealignPhis(caps, [&](CFGBlock* b) { return live.count(b) != 0; });
 }
@@ -857,8 +858,8 @@ bool mergeBlockIntoPredecessorSSA(CFG& cfg) {
     const bool DBG = cfgDebugActive();
     auto caps = cfgSnapshotPhis(cfg);
 
-    std::unordered_set<BasicBlock*> dead, touched;
-    std::unordered_map<CFGBlock*, CFGBlock*> remap;   // merged B -> surviving P
+    FlatSet<BasicBlock*> dead, touched;
+    FlatMap<CFGBlock*, CFGBlock*> remap;   // merged B -> surviving P
     for (auto& cb : cfg.blocks) {
         CFGBlock* B = cb.get();
         CFGBlock* P = straightLinePredecessor(B, entry);
@@ -939,9 +940,9 @@ static bool foldBranchOnKnownPhiInput(CFG& cfg) {
     // is a def the threaded path never executes -- see the bypass guard below. Built
     // once for the function rather than per candidate: the scan is over every
     // instruction, and the producer loop would otherwise repeat it per merge block.
-    std::unordered_set<VReg> usedOutsideDefBlock;
+    VRegSet usedOutsideDefBlock;
     {
-        std::unordered_map<VReg, CFGBlock*> defIn;
+        VRegMap<CFGBlock*> defIn;
         for (auto& cb : cfg.blocks) {
             if (!cb->irBlock || !cb->reachable) continue;
             for (const Instruction& in : cb->irBlock->instructions) {
@@ -1081,7 +1082,7 @@ static bool dissolveOffsets(CFG& cfg) {
     Function* fn = cfg.function;
     if (!on || !fn) return false;
     struct Site { CFGBlock* B; size_t idx; };
-    std::unordered_map<VReg, std::vector<Site>> readers;   // one entry per reading instruction
+    VRegMap<std::vector<Site>> readers;   // one entry per reading instruction
     VRegList scratch;
     for (auto& cb : cfg.blocks) {
         if (!cb->irBlock || !cb->reachable) continue;
@@ -1250,7 +1251,7 @@ static bool foldUnsignedCompareAgainstZero(CFG& cfg) {
     // folding it into a CMP_RI, so matching only the immediate form would miss the
     // case this exists for. The short local build is the idiom every pass in this
     // directory uses; there is no exported builder to reuse.
-    std::unordered_map<VReg, const Instruction*> defOf;
+    VRegMap<const Instruction*> defOf;
     for (auto& blk : cfg.blocks) {
         if (!blk->irBlock || !blk->reachable) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -1571,7 +1572,7 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
         return true;
     };
 
-    std::unordered_map<VReg, VReg> renames;
+    VRegMap<VReg> renames;
     size_t hoisted = 0;
     for (auto& cb : cfg.blocks) {
         CFGBlock* B = cb.get();
@@ -1595,8 +1596,8 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
             }
         if (!shape) continue;
 
-        std::unordered_set<VReg> skippedDefs[2];
-        std::unordered_map<VReg, VReg> local;   // arm 1's hoisted defs -> arm 0's
+        VRegSet skippedDefs[2];
+        VRegMap<VReg> local;   // arm 1's hoisted defs -> arm 0's
         std::vector<std::pair<size_t, size_t>> pairs;
         int skipped = 0;
         const size_t n = std::min(pos[0].size(), pos[1].size());
@@ -1648,12 +1649,12 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
         // Each arm's own copies are looked through (CopyProp has not run on the arms yet), so an
         // op reading `x' = copy x` compares and hoists as reading x.
         static const bool unordered = kHoistCommonUnordered.asBool();
-        std::unordered_map<size_t, Instruction> resolvedA;   // arm 0's hoists, operands through copies
+        FlatMap<size_t, Instruction> resolvedA;   // arm 0's hoists, operands through copies
         if (unordered) {
-            std::unordered_set<size_t> taken[2];
+            FlatSet<size_t> taken[2];
             for (const auto& pr : pairs) { taken[0].insert(pr.first); taken[1].insert(pr.second); }
-            std::unordered_set<VReg> armDefs[2];
-            std::unordered_map<VReg, VReg> copyOf[2];
+            VRegSet armDefs[2];
+            VRegMap<VReg> copyOf[2];
             for (int k = 0; k < 2; ++k)
                 for (size_t i : pos[k]) {
                     const Instruction& in = S[k]->irBlock->instructions[i];
@@ -1664,7 +1665,7 @@ static bool hoistCommonCodeFromSuccessors(CFG& cfg) {
                     if (s == NO_REG) s = InstrAccess::fpCopySource(*fn, in);
                     if (s != NO_REG && x64::isVirtualReg(d)) copyOf[k][d] = s;
                 }
-            std::unordered_set<VReg> hoistedDefs[2];
+            VRegSet hoistedDefs[2];
             for (const auto& pr : pairs) {
                 hoistedDefs[0].insert(InstrAccess::getDef(S[0]->irBlock->instructions[pr.first]));
                 hoistedDefs[1].insert(InstrAccess::getDef(S[1]->irBlock->instructions[pr.second]));
@@ -1809,7 +1810,7 @@ bool foldTwoTestBranches(CFG& cfg, const char* tag, Rewrite rewrite) {
     const CfgOfMap cfgOf = buildCfgOf(cfg);
     VRegMinter minter(cfg);
     std::vector<PhiFixup> fixups;
-    std::unordered_set<const BasicBlock*> touched;
+    FlatSet<const BasicBlock*> touched;
     // A's new tail replaces everything from `keep` on. Applied after the scan: a longer tail
     // can reallocate A's vector under the instruction pointers a rewrite's analyses hold.
     struct TailEdit { InstrVec* ins; size_t keep; std::vector<Instruction> tail; };
@@ -2103,7 +2104,7 @@ struct CompareChainFold {
     CfgOfMap cfgOf{};
     VRegMinter minter;
     std::vector<PhiFixup> fixups{};
-    std::unordered_set<const BasicBlock*> touched{};
+    FlatSet<const BasicBlock*> touched{};
     std::vector<CompareChainEdit> edits{};
     size_t folded = 0;
     // Where a dying copy is read: the edits below are applied only after the walk, so one
@@ -2119,10 +2120,10 @@ struct CompareChainFold {
     void collectChain(CFGBlock* A, const CompareChainLink& first, std::vector<CompareChainLink>& chain);
     bool bitTestRange(const std::vector<CompareChainLink>& chain, int width, uint64_t& lo, uint64_t& hi, uint64_t& bits);
     bool phiValueFrom(CFGBlock* M, const std::vector<const CFGBlock*>& from, std::vector<std::pair<size_t, VReg>>& out);
-    bool chainRemovable(const std::vector<CompareChainLink>& chain, const std::unordered_set<const CFGBlock*>& inChain,
+    bool chainRemovable(const std::vector<CompareChainLink>& chain, const FlatSet<const CFGBlock*>& inChain,
                         CFGBlock* T, CFGBlock* F, const std::vector<std::pair<size_t, VReg>>& tVals,
                         const std::vector<std::pair<size_t, VReg>>& fVals);
-    void rewritePhiEdges(const std::vector<CompareChainLink>& chain, const std::unordered_set<const CFGBlock*>& inChain,
+    void rewritePhiEdges(const std::vector<CompareChainLink>& chain, const FlatSet<const CFGBlock*>& inChain,
                          CFGBlock* A, CFGBlock* B1, BasicBlock* tIr, const std::vector<std::pair<size_t, VReg>>& tVals,
                          const std::vector<std::pair<size_t, VReg>>& fVals, std::vector<PhiFixup>& local);
     CompareChainEdit buildEdit(CFGBlock* A, CFGBlock* B1, const CompareChainLink& first, int width, uint64_t lo,
@@ -2230,11 +2231,11 @@ bool CompareChainFold::phiValueFrom(CFGBlock* M, const std::vector<const CFGBloc
 // Whether the chain's blocks 2..n can be dropped: their copies are read nowhere but the
 // phis, and the phi inputs the new edges carry exist above the chain.
 bool CompareChainFold::chainRemovable(const std::vector<CompareChainLink>& chain,
-                                      const std::unordered_set<const CFGBlock*>& inChain, CFGBlock* T, CFGBlock* F,
+                                      const FlatSet<const CFGBlock*>& inChain, CFGBlock* T, CFGBlock* F,
                                       const std::vector<std::pair<size_t, VReg>>& tVals,
                                       const std::vector<std::pair<size_t, VReg>>& fVals) {
     // Copies defined in blocks 2..n die with them: no reader outside the chain but the phis.
-    std::unordered_set<VReg> dying;
+    VRegSet dying;
     for (size_t k = 1; k < chain.size(); ++k)
         for (size_t i = 0; i < chain[k].cmpIdx; ++i) {
             const VReg d = InstrAccess::getDef(chain[k].blk->irBlock->instructions[i]);
@@ -2266,7 +2267,7 @@ bool CompareChainFold::chainRemovable(const std::vector<CompareChainLink>& chain
 
 // Re-point the recorded phis of T and F at the new edges.
 void CompareChainFold::rewritePhiEdges(const std::vector<CompareChainLink>& chain,
-                                       const std::unordered_set<const CFGBlock*>& inChain, CFGBlock* A,
+                                       const FlatSet<const CFGBlock*>& inChain, CFGBlock* A,
                                        CFGBlock* B1, BasicBlock* tIr,
                                        const std::vector<std::pair<size_t, VReg>>& tVals,
                                        const std::vector<std::pair<size_t, VReg>>& fVals,
@@ -2361,7 +2362,7 @@ bool CompareChainFold::foldChainAt(CFGBlock* A) {
     CFGBlock* T = cfgFor(tIr);
     CFGBlock* F = cfgFor(fIr);
     if (!T || !F || T == F) return false;
-    std::unordered_set<const CFGBlock*> inChain;
+    FlatSet<const CFGBlock*> inChain;
     for (const CompareChainLink& l : chain) inChain.insert(l.blk);
     if (inChain.count(T) || inChain.count(F)) return false;
     // Edits apply after the scan, each against the CFG the scan saw: a second chain into the
@@ -2523,7 +2524,7 @@ static bool foldSetccBranchOnce(CFG& cfg) {
     const Function* fn = cfg.function;
     // Every use of each value, once: the bool may be folded away only when the
     // re-test is its sole reader.
-    std::unordered_map<VReg, int> uses;
+    VRegMap<int> uses;
     VRegList scratch;
     for (auto& bp : cfg.blocks) {
         if (!bp->reachable || !bp->irBlock) continue;
@@ -2545,8 +2546,8 @@ static bool foldSetccBranchOnce(CFG& cfg) {
     // arrives in RAX and the return leaves in it), so a map keyed by its definition names
     // whichever def came last, not the value a given read sees.
     struct Site { CFGBlock* block; size_t idx; };
-    std::unordered_map<VReg, Site> setccDef;
-    std::unordered_map<VReg, VReg> boolCarrier;   // a copy / extension -> what it carries
+    VRegMap<Site> setccDef;
+    VRegMap<VReg> boolCarrier;   // a copy / extension -> what it carries
     for (auto& bp : cfg.blocks) {
         if (!bp->reachable || !bp->irBlock) continue;
         const auto& ins = bp->irBlock->instructions;

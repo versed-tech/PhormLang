@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/kept_liveness.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>      // InstrAccess::getDef / getAllUses (the diagnostics)
 #include <transphorm/ir_core.h>        // Function::name (the diagnostics)
 #include <transphorm/op_registry.h>    // OpRegistry::PHI
@@ -10,7 +12,6 @@
 
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 
 bool KeptLiveness::build(CFG& cfg, AnalysisManager& am) {
     seatValues.reset();
@@ -103,7 +104,7 @@ bool KeptLiveness::liveAbove(const CFGBlock& entry, VReg v, size_t cap,
     const size_t bit = v.num();
     if (bit >= numVars) return true;   // minted after the rows: live nowhere in them
     std::vector<CFGBlock*> found;
-    std::unordered_set<const CFGBlock*> seen;
+    FlatSet<const CFGBlock*> seen;
     std::vector<const CFGBlock*> work{ &entry };
     while (!work.empty()) {
         const CFGBlock* B = work.back();

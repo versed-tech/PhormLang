@@ -1,5 +1,6 @@
 #include <transphorm/cfg/transforms/prune_dead_phis.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <transphorm/ir_access.h>
@@ -9,8 +10,6 @@
 #include <transphorm/cfg/analyses/reachability.h>
 #include <transphorm/cfg/cfg_debug.h>
 
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -65,7 +64,7 @@ bool PruneDeadPhis::run(CFG& cfg, AnalysisManager& am) {
     //
     // We need rd → containing-phi lookup. Phi rds are unique (strict
     // SSA), so a simple map suffices.
-    std::unordered_map<VReg, const Instruction*> phiByRd;
+    VRegMap<const Instruction*> phiByRd;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable) continue;
         for (const auto& instr : blk->irBlock->instructions) {

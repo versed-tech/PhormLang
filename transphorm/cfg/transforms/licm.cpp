@@ -4,9 +4,11 @@
 #include <inphorm/ir_ops.h>        // isGprIntAluOp
 #include <inphorm/mem_access.h>    // isMemStore -- the promotion rounds' bound
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flag_registry.h>
+#include <platphorm/flat_map.h>
 
 #include <transphorm/callable_registry.h>
 #include <transphorm/cfg_pass_timer.h>
@@ -33,8 +35,8 @@
 #include <transphorm/cfg/cfg_debug.h>
 #include <transphorm/cfg/transforms/cfg_edit.h>                        // insertPosBeforeTerminators (shared hoist point)
 #include <transphorm/cfg/transforms/loop_invariance.h>                 // loopDedicatedPreheader
-#include <transphorm/cfg/transforms/remat.h>
 #include <transphorm/cfg/transforms/reg_budget.h>                    // allocatableGprCount -- the allocator's k
+#include <transphorm/cfg/transforms/remat.h>
 #include <transphorm/cfg/transforms/ssa_rename.h>
 #include <transphorm/cfg/vreg_minter.h>                 // the one way to mint a fresh vreg
 #include <transphorm/cfg/ymm_legacy.h>                  // firstStayingLegacyInYmm: the vector speculation gate
@@ -47,8 +49,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <unordered_set>
-#include <unordered_map>
 #include <cstdlib>
 #include <cstdio>
 
@@ -137,7 +137,7 @@ static bool isPlainVectorLoad(const Instruction& in) {
 
 static std::vector<InPlaceChain> findInPlaceChains(LoopInfo* loop, const VRegSet& loopDefs,
                                                    const VRegSet& multiDefs,
-                                                   const std::unordered_set<VReg>& invariantDefSet) {
+                                                   const VRegSet& invariantDefSet) {
     std::vector<InPlaceChain> out;
     auto invariantInput = [&](VReg u) {
         return u == NO_REG || !loopDefs.count(u) || invariantDefSet.count(u);
@@ -205,7 +205,7 @@ static std::vector<InPlaceChain> findInPlaceChains(LoopInfo* loop, const VRegSet
 // licm-chain-census: print every multiDef vreg's verdict. Changes nothing.
 static void censusInPlaceChains(CFG& cfg, LoopInfo* loop, const VRegSet& loopDefs,
                                 const VRegSet& multiDefs,
-                                const std::unordered_set<VReg>& invariantDefSet) {
+                                const VRegSet& invariantDefSet) {
     for (const InPlaceChain& c : findInPlaceChains(loop, loopDefs, multiDefs, invariantDefSet))
         std::fprintf(stderr, "[LICM-CHAIN] fn=%s loop=%s depth=%zu v%d len=%zu readers=%zu %s%s\n",
                      cfg.function->name.c_str(), blockId(loop->header).c_str(), loop->depth(),
@@ -227,7 +227,7 @@ static void censusInPlaceChains(CFG& cfg, LoopInfo* loop, const VRegSet& loopDef
 // scale, size and value flags all equal, and both pure, register-defining, flag-free.
 // exprKey refuses copies (no compute to save), but a chain STARTS with one, so a copy
 // is compared here directly: same source, width and flags.
-bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const std::unordered_set<const BasicBlock*>& headers) {
+bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const FlatSet<const BasicBlock*>& headers) {
     static const bool on = kLicmVectorMemory.asBool();
     if (!on) return false;
     auto storesVector = [](const LoopInfo& L) {
@@ -293,7 +293,7 @@ static VReg findEqualPreheaderChain(const Function* fn, CFGBlock* pre, const VRe
     const auto& pins = pre->irBlock->instructions;
     const Function::VRegType vc = fn->typeOf(v);
     if (!vc.known) return NO_REG;
-    std::unordered_set<VReg> tried;
+    VRegSet tried;
     for (size_t j = pins.size(); j-- > 0;) {
         const VReg w = InstrAccess::getDef(pins[j]);
         if (!x64::isVirtualReg(w) || w == v || !tried.insert(w).second) continue;
@@ -305,7 +305,7 @@ static VReg findEqualPreheaderChain(const Function* fn, CFGBlock* pre, const VRe
         for (size_t k = j + 1; k-- > 0 && at.size() < chain.size();)
             if (InstrAccess::getDef(pins[k]) == w) at.insert(at.begin(), k);
         if (at.size() != chain.size()) continue;
-        const std::unordered_map<VReg, VReg> asV{{w, v}};
+        const VRegMap<VReg> asV{{w, v}};
         bool same = true;
         for (size_t k = 0; same && k < chain.size(); ++k) {
             VRegList uses;
@@ -329,7 +329,7 @@ size_t LoopInvariantCodeMotion::rewriteInPlaceChains(CFG& cfg) {
     if (!on) return 0;
     Function* fn = cfg.function;
     VRegMinter& minter = *minter_;
-    const std::unordered_set<VReg> noInvariants;
+    const VRegSet noInvariants;
     size_t rewritten = 0;
     for (auto& lp : cfg.loops) {
         LoopInfo* loop = lp.get();
@@ -379,7 +379,7 @@ size_t LoopInvariantCodeMotion::rewriteInPlaceChains(CFG& cfg) {
                                             renderInstr(p).c_str());
                     }
                     fresh = minter.mintLike(c.v);
-                    const std::unordered_map<VReg, VReg> toFresh{{c.v, fresh}};
+                    const VRegMap<VReg> toFresh{{c.v, fresh}};
                     std::vector<Instruction> hoisted;
                     for (const Instruction& step : chain) hoisted.push_back(cfgCloneRemap(step, toFresh));
                     auto& pins = pre->irBlock->instructions;
@@ -440,7 +440,7 @@ LicmDefs::Facts LicmDefs::of(VReg v) {
 void LicmDefs::afterModifiedLoop(LoopInfo* loop) {
     // LICM keeps the CFG's shape and edits only the loop, its preheader (a
     // predecessor of the header) and its exits (successors of loop blocks).
-    std::unordered_set<CFGBlock*> touched;
+    FlatSet<CFGBlock*> touched;
     for (CFGBlock* b : loop->blocks) {
         touched.insert(b);
         for (CFGBlock* p : b->predecessors) touched.insert(p);
@@ -523,17 +523,17 @@ struct LicmLoopRun {
     VRegSet selfWidenOnly{};
     std::shared_ptr<const MemorySSAResult> mssaPtr{};
     std::vector<std::pair<CFGBlock*, size_t>> invariantInstrs{};
-    std::unordered_set<uint64_t> markedSet{};
-    std::unordered_set<VReg> invariantDefSet{};
-    std::unordered_map<VReg, std::pair<const CFGBlock*, size_t>> invariantDefSite{};
+    FlatSet<uint64_t> markedSet{};
+    VRegSet invariantDefSet{};
+    VRegMap<std::pair<const CFGBlock*, size_t>> invariantDefSite{};
     size_t insertPos = 0;
-    std::unordered_map<VReg, std::vector<size_t>> invariantDefIdx{};
+    VRegMap<std::vector<size_t>> invariantDefIdx{};
     std::vector<bool> willHoist{};
     std::vector<bool> rematDeclined{};
     // hoisted candidate -> operand defs that must be CLONED into the preheader
     // because they cannot be moved there.
-    std::unordered_map<size_t, std::vector<size_t>> rematForUser{};
-    std::unordered_map<VReg, int> useInLoop{};
+    FlatMap<size_t, std::vector<size_t>> rematForUser{};
+    VRegMap<int> useInLoop{};
     PhysRegSet loopWrittenAny{};   // every register the loop writes
     std::vector<size_t> emitOrder{};
     std::vector<std::vector<MemorySSAResult::HoistEdit::Item>> hoistSegments{};
@@ -570,9 +570,9 @@ struct LicmLoopRun {
     void prepareHoist();
     void decideHoists();
     void pressureGate();
-    void gateEachInstr(HoistBudget& budget, std::unordered_map<VReg, int>& useByAccepted);
+    void gateEachInstr(HoistBudget& budget, VRegMap<int>& useByAccepted);
     void gateByGroup(HoistBudget& budget, const GatePoints& near);
-    bool rematChainRec(size_t j, std::vector<size_t>& out, std::unordered_set<size_t>& seen,
+    bool rematChainRec(size_t j, std::vector<size_t>& out, FlatSet<size_t>& seen,
                        int depth);
     bool rematChain(size_t j, std::vector<size_t>& out);
     void pruneClosure();
@@ -962,7 +962,7 @@ void LicmLoopRun::pressureGate() {
     {
         // Candidate index by (block, idx), so the accepted-test below is a hash
         // lookup rather than a scan of invariantInstrs per instruction.
-        std::unordered_map<uint64_t, size_t> candAt;
+        FlatMap<uint64_t, size_t> candAt;
         candAt.reserve(invariantInstrs.size() * 2);
         for (size_t j = 0; j < invariantInstrs.size(); ++j)
             candAt[packKey(invariantInstrs[j].first->id, invariantInstrs[j].second)] = j;
@@ -970,7 +970,7 @@ void LicmLoopRun::pressureGate() {
         // Which uses belong to still-accepted candidates. The plain in-loop use
         // count lives above the remat gate, which reads it too; only this half
         // needs `willHoist`.
-        std::unordered_map<VReg, int> useByAccepted;
+        VRegMap<int> useByAccepted;
         for (CFGBlock* LB : loop->blocks) {
             if (!LB->reachable || !LB->irBlock) continue;
             for (size_t k = 0; k < LB->irBlock->instructions.size(); ++k) {
@@ -1092,7 +1092,7 @@ void LicmLoopRun::pressureGate() {
 }
 
 // The per-instruction gate (licm-gate-chain=0): each candidate priced alone.
-void LicmLoopRun::gateEachInstr(HoistBudget& budget, std::unordered_map<VReg, int>& useByAccepted) {
+void LicmLoopRun::gateEachInstr(HoistBudget& budget, VRegMap<int>& useByAccepted) {
             auto& [gprBudget, xmmBudget, curGpr, curXmm, declined] = budget;
             for (size_t i = 0; i < invariantInstrs.size(); ++i) {
                 if (!willHoist[i]) continue;
@@ -1147,7 +1147,7 @@ void LicmLoopRun::gateEachInstr(HoistBudget& budget, std::unordered_map<VReg, in
 void LicmLoopRun::gateByGroup(HoistBudget& budget, const GatePoints& near) {
         auto& [gprBudget, xmmBudget, curGpr, curXmm, declined] = budget;
         // Candidate index that DEFINES each vreg, for the def-use edges.
-        std::unordered_map<VReg, size_t> defCand;
+        VRegMap<size_t> defCand;
         for (size_t j = 0; j < invariantInstrs.size(); ++j) {
             const Instruction* Ij = candInstr(j);
             if (!Ij) continue;
@@ -1255,7 +1255,7 @@ void LicmLoopRun::gateByGroup(HoistBudget& budget, const GatePoints& near) {
         // { root(v) : v live, v not leaving } u { root(c) : c in add }.
         std::vector<std::pair<VReg, uint32_t>> dropped;   // root -> live values leaving it
         std::vector<VReg> added;
-        auto seatsAfter = [&](const PointSeats& s, const std::unordered_set<VReg>& leaving,
+        auto seatsAfter = [&](const PointSeats& s, const VRegSet& leaving,
                               const std::vector<VReg>& leavingList, const std::vector<VReg>& add) {
             dropped.clear();
             auto drop = [&](VReg v) {
@@ -1295,7 +1295,7 @@ void LicmLoopRun::gateByGroup(HoistBudget& budget, const GatePoints& near) {
             if (!byPeak || near.points.empty()) return;
             std::vector<VReg> leavingList(G.credited.begin(), G.credited.end());
             leavingList.insert(leavingList.end(), G.internal.begin(), G.internal.end());
-            std::unordered_set<VReg> leaving(leavingList.begin(), leavingList.end());
+            VRegSet leaving(leavingList.begin(), leavingList.end());
             leavingList.assign(leaving.begin(), leaving.end());
             std::vector<VReg> addG, addX;
             for (VReg c : G.charged) (InstrAccess::isXmmVirtual(c, cfg.function) ? addX : addG).push_back(c);
@@ -1324,7 +1324,7 @@ void LicmLoopRun::gateByGroup(HoistBudget& budget, const GatePoints& near) {
         for (auto& g : groups) {
             const std::vector<size_t>& members = g.second;
             // Uses of each vreg made BY THIS GROUP -- what would leave with it.
-            std::unordered_map<VReg, int> usesByGroup;
+            VRegMap<int> usesByGroup;
             for (size_t j : members) {
                 const Instruction* Ij = candInstr(j);
                 if (!Ij) continue;
@@ -1458,7 +1458,7 @@ void LicmLoopRun::gateByGroup(HoistBudget& budget, const GatePoints& near) {
     // return register and every implicit-def op as well as ASM_BLOCKs.
     // (`loopWrittenAny`, computed by pruneClosure.)
 bool LicmLoopRun::rematChainRec(size_t j, std::vector<size_t>& out,
-                                std::unordered_set<size_t>& seen, int depth) {
+                                FlatSet<size_t>& seen, int depth) {
         static const bool chainOn = kLicmRematChain.asBool();
         static const int kMaxRematChain = 4;
         // =0 is the READS-NOTHING rule: depth 0 may still be
@@ -1498,7 +1498,7 @@ bool LicmLoopRun::rematChainRec(size_t j, std::vector<size_t>& out,
 }
 
 bool LicmLoopRun::rematChain(size_t j, std::vector<size_t>& out) {
-        std::unordered_set<size_t> seen;
+        FlatSet<size_t> seen;
         std::vector<size_t> tmp;
         if (!rematChainRec(j, tmp, seen, 0)) return false;
         out = std::move(tmp);
@@ -1731,7 +1731,7 @@ void LicmLoopRun::computeEmitOrder() {
         // value widened in place (`movx vY, vY`) is redefined by each widen, which reads
         // the def before it. Keeping only the last def would send the first widen's read
         // to the second widen and emit the pair reversed.
-        std::unordered_map<VReg, std::vector<size_t>> defOwners;
+        VRegMap<std::vector<size_t>> defOwners;
         for (size_t i = 0; i < invariantInstrs.size(); ++i) {
             if (!willHoist[i]) continue;
             if (const Instruction* in = candInstr(i)) {
@@ -2056,7 +2056,7 @@ static PressureResult loopPressure(CFG& cfg, LoopInfo* loop, AnalysisManager& am
     // inlined into it) are ones the allocator spills around the loop at no cost
     // inside it, so they do not count against the budget.
     static const bool discountTransit = !kPromoteNoTransitDiscount.asBool();
-    std::unordered_set<VReg> regionDefs, regionUses;
+    VRegSet regionDefs, regionUses;
     PressurePolicy pol;   // loopPeakPressure's: liveBefore only, virtual registers only
     pol.region = &loop->blocks;
     pol.addDefAtPoint = false;
@@ -2229,7 +2229,7 @@ bool LoopInvariantCodeMotion::promoteLoopStores(CFG& cfg, LoopInfo* loop,
     // (from the must-alias access ops: GPR MOV_* vs scalar-FP MOVSD/MOVSS).
     struct Cand { MemoryLocation p; int accesses; bool isXmm; };
     std::vector<Cand> cands;
-    std::unordered_set<uint64_t> processed;
+    FlatSet<uint64_t> processed;
     int seedDefs = 0;
     for (const MemoryAccess* s : accs) {
         if (s->kind != MemoryAccessKind::Def) continue;
@@ -2534,7 +2534,7 @@ static CFGBlock* promotionPreloadBlock(CFG& cfg, LoopInfo* loop, const MemoryLoc
     // there). LLVM promotes only through dedicated exits
     // (Loop::hasDedicatedExits); this keeps the guard's edge, which needs no split.
     {
-        std::unordered_set<const CFGBlock*> current(between.begin(), between.end());
+        FlatSet<const CFGBlock*> current(between.begin(), between.end());
         current.insert(loadBlock);
         for (CFGBlock* X : loop->exitBlocks)
             for (CFGBlock* P : X->predecessors)
@@ -2894,14 +2894,14 @@ void LoopInvariantCodeMotion::collectLoopDefinitions(LoopInfo* loop,
     static const bool ignoreSelfWiden = kLicmIgnoreSelfWiden.asBool();
     // Defs that are real assignments, i.e. everything but an in-place widen.
     // A vreg is multi-def on the strength of these, not of the raw def count.
-    std::unordered_map<VReg, int> realDefs;
+    VRegMap<int> realDefs;
     // Per-vreg tally of the self-widens, so a vreg that has one and NO real def
     // in this loop can be recognised. That is the half `ignoreSelfWiden` alone
     // does not deliver: it stops the widen counting as a second ASSIGNMENT, but
     // the vreg stays in `defs`, so every USE of it still reads as variant --
     // including the widen's use of ITSELF, which is a deadlock no other
     // instruction can break.
-    std::unordered_map<VReg, int> selfWidenDefs;
+    VRegMap<int> selfWidenDefs;
     for (CFGBlock* block : loop->blocks) {
         for (const Instruction& instr : block->irBlock->instructions) {
             // An IN-PLACE SELF-WIDEN (`movx vX, vX`) is not a second assignment.
@@ -3009,8 +3009,8 @@ bool LoopInvariantCodeMotion::isLoopInvariant(
     const VRegSet& loopDefs,
     const VRegSet& multiDefs,
     const VRegSet& selfWidenOnly,
-    const std::unordered_set<VReg>& invariantDefSet,
-    const std::unordered_map<VReg, std::pair<const CFGBlock*, size_t>>& invariantDefSite,
+    const VRegSet& invariantDefSet,
+    const VRegMap<std::pair<const CFGBlock*, size_t>>& invariantDefSite,
     CFGBlock* preheader,
     const MemorySSAResult& mssa,
     const CFGBlock* useBlock, size_t useIdx)

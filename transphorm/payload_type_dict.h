@@ -10,6 +10,8 @@
 // An entry's type ids are dictionary ids and its string ids are ISymbol indices, so an entry
 // is meaningful only in this process and only for this session: the store's lifetime.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>
 #include <transphorm/module_format.h>
 
@@ -19,7 +21,6 @@
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
-#include <unordered_map>
 #include <vector>
 
 struct PayloadTypeDict {
@@ -71,7 +72,7 @@ struct PayloadTypeDict {
     // another thread appends.
     std::array<std::atomic<Entry*>, kMaxChunks> chunks_{};
     uint32_t count_ = 0;                                  // under indexMutex_
-    std::unordered_map<uint64_t, uint32_t> index_;        // (name, module) -> id
+    FlatMap<uint64_t, uint32_t> index_;        // (name, module) -> id
     mutable std::shared_mutex indexMutex_;
     // Held for a whole fill, recursively, so a fill and the fills it triggers are one unit:
     // no other thread sees a half-filled entry as complete, and two threads never fill the

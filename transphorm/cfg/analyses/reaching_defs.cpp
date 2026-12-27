@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/reaching_defs.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -13,7 +15,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 
@@ -41,7 +42,7 @@ static void solveDenseReachIn(CFG& cfg, const ReachingDefsResult& r,
     // own): every numbering gives a variable's defs consecutive slots in varToDefs order,
     // so the range runs from its first def's slot through its last's. Checked, since the
     // kill below sets the whole range.
-    std::unordered_map<VReg, std::pair<uint32_t, uint32_t>> rangeOf;
+    VRegMap<std::pair<uint32_t, uint32_t>> rangeOf;
     auto slotRangeOf = [&](VReg v) {
         auto [it, fresh] = rangeOf.try_emplace(v);
         if (!fresh) return it->second;
@@ -54,7 +55,7 @@ static void solveDenseReachIn(CFG& cfg, const ReachingDefsResult& r,
         it->second = {begin, begin + static_cast<uint32_t>(defs.size())};
         return it->second;
     };
-    std::unordered_map<VReg, size_t> lastDefInBlock;
+    VRegMap<size_t> lastDefInBlock;
     for (auto& block : cfg.blocks) {
         if (!block->reachable) continue;
         lastDefInBlock.clear();
@@ -374,7 +375,7 @@ void ReachingDefsAnalysis::collectDefinitions(CFG& cfg, ReachingDefsResult& r) {
     // arrive from outside, rather than one per virtual register.
     if (!entry) return;
 
-    std::unordered_set<VReg> definedInEntry;
+    VRegSet definedInEntry;
     for (const Instruction& instr : entry->irBlock->instructions) {
         VReg def = InstrAccess::getDef(instr);
         if (def != NO_REG) definedInEntry.insert(def);

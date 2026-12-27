@@ -15,6 +15,7 @@
 #include <inphorm/color_set.h>         // colorsOf / addColorsGrowing
 
 #include <platphorm/codegen_flags.h>   // CodegenFlags (per-compile opt-aware codegen policy)
+#include <platphorm/flat_map.h>
 
 #include <transphorm/basic_block.h>
 #include <transphorm/Strng.h>          // findBlock's label
@@ -25,8 +26,6 @@
 
 #include <vector>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 #include <functional>
 
 
@@ -355,7 +354,7 @@ struct CFG {
     std::vector<std::unique_ptr<CFGBlock>> blocks;
     std::vector<std::unique_ptr<LoopInfo>> loops;  // Natural loops (set by LoopAnalysis)
     // Each header's first loop in `loops` (loopWithHeader's answer), kept with `loops`.
-    std::unordered_map<const BasicBlock*, LoopInfo*> loopOfHeader;
+    FlatMap<const BasicBlock*, LoopInfo*> loopOfHeader;
     LivenessChangeStash livenessStash_;            // liveness change-detection stash
     CFGBlock* entry = nullptr;
 
@@ -475,7 +474,7 @@ private:
 // BasicBlock -> CFGBlock, for a pass that walks IR blocks. One definition, because a
 // question and the trace that reports it must agree about which CFG node an IR block is.
 // Built once: a block minted after it is absent.
-using CfgOfMap = std::unordered_map<const BasicBlock*, CFGBlock*>;
+using CfgOfMap = FlatMap<const BasicBlock*, CFGBlock*>;
 CfgOfMap buildCfgOf(const CFG& cfg);
 // The CFG node for an IR block, or null when it has none -- an unreachable block is absent
 // from cfg.blocks but still present in fn->blocks. Returns the NODE, not a name: blockId is

@@ -1,5 +1,7 @@
 #include <transphorm/type_registry.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>               // For Node (GenericTypeTemplate AST storage)
 #include <transphorm/builtin_enums.h>     // For X-macro enum definitions
 #include <transphorm/callable_registry.h>  // For intrinsic registration callbacks
@@ -767,7 +769,7 @@ static constexpr size_t BUILTIN_TRAIT_COUNT = std::size(BUILTIN_TRAIT_NAMES);
 // fixes, so a plain static set can already be gone when the last one unregisters.
 struct LiveRegistries {
     std::mutex mu;
-    std::unordered_set<const TypeRegistry*> set;
+    FlatSet<const TypeRegistry*> set;
 };
 static LiveRegistries& liveRegistries() {
     static LiveRegistries* live = new LiveRegistries();
@@ -780,7 +782,7 @@ TypeRegistry::~TypeRegistry() {
     live.set.erase(this);
 }
 
-void TypeRegistry::liveTypeOwners(std::unordered_map<const TypeInfo*, const TypeRegistry*>& out) {
+void TypeRegistry::liveTypeOwners(FlatMap<const TypeInfo*, const TypeRegistry*>& out) {
     LiveRegistries& live = liveRegistries();
     std::lock_guard<std::mutex> lk(live.mu);
     for (const TypeRegistry* r : live.set) {
@@ -1113,7 +1115,7 @@ TypeInfo::ConstPointer TypeRegistry::registerRvalueRef(TypeInfo::ConstPointer ba
 
 void TypeRegistry::installComptimeFolder(CompileContext& ctx, DiagnosticEngine& diag) {
     comptimeFolder_ = [&ctx, &diag](const Node& e,
-                                    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& b,
+                                    const FlatMap<ISymbol, TypeInfo::ConstPointer>& b,
                                     ISymbol writtenIn, int64_t& out) {
         auto visible = [&ctx, writtenIn]() -> const VisibleSet& {
             return ctx.visibleModules(writtenIn);
@@ -1284,7 +1286,7 @@ const TypeRegistry::TypeSuffixEntry* TypeRegistry::findTypeSuffix(ISymbol tok) c
 }
 
 TypeInfo::ConstPointer TypeRegistry::applyTypeSuffix(const TypeSuffixEntry& suffix, TypeInfo::ConstPointer base) {
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> b{ { getTypeParam(0)->name, base } };
+    FlatMap<ISymbol, TypeInfo::ConstPointer> b{ { getTypeParam(0)->name, base } };
     return substituteType(suffix.rhsType, b, suffix.module, nullptr);
 }
 
@@ -1688,7 +1690,7 @@ TypeInfo::ConstPointer TypeRegistry::registerStruct(std::string_view name, ISymb
 // answer it folded to at parse time.
 void TypeRegistry::flattenFieldDecls(
         const std::vector<std::unique_ptr<Node>>& decls,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
         ISymbol writtenIn,
         std::vector<const Node*>& out,
         std::vector<std::pair<ISymbol, TypeInfo::ConstPointer>>& outAliases) {
@@ -1717,7 +1719,7 @@ void TypeRegistry::flattenFieldDecls(
 void TypeRegistry::applyTemplateAliases(
         const GenericTypeTemplate* tmpl,
         TypeInfo::ConstPointer result,
-        const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+        const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     if (!tmpl || !result || !tmpl->astTemplate || tmpl->kind != TypeInfo::Kind::STRUCT) return;
     // The decls are the flatten's real product; here only the aliases are wanted. Both
     // come out of the one walk because the same condition decides them: a
@@ -1744,7 +1746,7 @@ void TypeRegistry::applyTemplateAliases(
 TypeInfo::ConstPointer TypeRegistry::tryFoldBufferSize(
     TypeInfo::ConstPointer type,
     TypeInfo::ConstPointer elemType,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     ISymbol writtenIn) {
     if (!type || !type->bufferSizeExpr) return nullptr;
     if (!comptimeFolder_) return nullptr;
@@ -1778,7 +1780,7 @@ TypeInfo::ConstPointer TypeRegistry::foldBufferLengths(TypeInfo::ConstPointer ty
 }
 
 TypeInfo::ConstPointer TypeRegistry::foldWrittenLengths(TypeInfo::ConstPointer type, ISymbol writtenIn) {
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer> noBindings;
+    const FlatMap<ISymbol, TypeInfo::ConstPointer> noBindings;
     return foldBufferLengths(type, [&](const Node& e, int64_t& n) {
         return comptimeFolder_ && comptimeFolder_(e, noBindings, writtenIn, n);
     });
@@ -2596,7 +2598,7 @@ void TypeRegistry::propagateTemplateIteratorTypeToSpecializations(
 
                 // Rebuild bindings exactly as specializeGenericType does:
                 // both synthetic ($0) and user-facing (T) keys.
-                std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+                FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
                 for (size_t i = 0; i < typeArgs.size(); ++i) {
                     bindings[getTypeParam(i)->name] = typeArgs[i];
                     bindings[tmpl.typeParams[i]] = typeArgs[i];
@@ -2624,7 +2626,7 @@ void TypeRegistry::propagateTemplateIteratorTypeToSpecializations(
 // Name-agnostic — works for any generic struct, not just Array/string.
 static void unifyTemplateBindings(
     TypeInfo::ConstPointer paramType, TypeInfo::ConstPointer concreteType,
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+    FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     if (!paramType || !concreteType) return;
     if (paramType == concreteType) return;
 
@@ -2653,7 +2655,7 @@ static void unifyTemplateBindings(
 }
 
 static bool typeHasTypeParam(TypeInfo::ConstPointer t,
-                             std::unordered_set<const TypeInfo*>& seen) {
+                             FlatSet<const TypeInfo*>& seen) {
     if (!t || !seen.insert(t).second) return false;
     if (t->kind == TypeInfo::Kind::TYPE_PARAM) return true;
     if (typeHasTypeParam(t->base, seen)) return true;
@@ -2675,12 +2677,12 @@ void TypeRegistry::deriveSpecializationIteratorType(TypeInfo::ConstPointer specT
     auto* ti = tmpl->templateTypeInfo;
     if (!ti || ti == specType || !ti->iteratorType) return;
 
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
     unifyTemplateBindings(ti, specType, bindings);
     if (bindings.empty()) return;
 
     auto derived = substituteType(ti->iteratorType, bindings, tmpl->module, nullptr);
-    std::unordered_set<const TypeInfo*> seen;
+    FlatSet<const TypeInfo*> seen;
     if (!derived || typeHasTypeParam(derived, seen)) return;
 
     adoptTemplateIteration(specType, ti, derived);
@@ -2888,8 +2890,8 @@ void TypeRegistry::ensureGenericBody(const Node* decl) {
 // The checker passes its function-side value parameters in `fnValueParams`; everyone else nullptr.
 TypeInfo::ConstPointer TypeRegistry::substituteType(
     TypeInfo::ConstPointer type,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
-    ISymbol module, const std::unordered_map<size_t, int64_t>* fnValueParams) {
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
+    ISymbol module, const FlatMap<size_t, int64_t>* fnValueParams) {
     static thread_local int subst_depth = 0;   // per-thread: concurrent module front-ends
     subst_depth++;
     if (subst_depth > 100) {
@@ -3099,10 +3101,10 @@ TypeInfo::ConstPointer TypeRegistry::substituteType(
 // inline segment and leaks every heap shelf).
 static bool bindTypeValueParams(
     Node* cloned,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     TypeInfo::ConstPointer t_size_t,
     TypeRegistry& types,
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer>& outBindings) {
+    FlatMap<ISymbol, TypeInfo::ConstPointer>& outBindings) {
     outBindings = bindings;
     auto& vps = cloned->functionDecl.valueParams;
     if (vps.empty()) return true;
@@ -3136,7 +3138,7 @@ static bool bindTypeValueParams(
 
 void TypeRegistry::pushCtorDtorTemplates(
     GenericTypeTemplate* tmpl,
-    const std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings,
+    const FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings,
     TypeInfo::ConstPointer specialized) {
 
     // Skip if any binding contains unresolved type params — these are partial
@@ -3164,7 +3166,7 @@ void TypeRegistry::pushCtorDtorTemplates(
         // A value param of the TYPE (`pool<T, PREALLOC>`) is bound here from the
         // specialization's own arguments; one belonging to the CONSTRUCTOR is
         // not, and still defers to the call site as described above.
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> ctorBindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> ctorBindings;
         if (!bindTypeValueParams(cloned.get(), bindings, builtins().t_size_t,
                                  *this, ctorBindings)) {
             CTORDTOR_LOG("SKIP value-param ctor template '"
@@ -3186,7 +3188,7 @@ void TypeRegistry::pushCtorDtorTemplates(
             const TypeInfo::ConstPointer built = specialized->unwrap();
             if (ret && !ret->genericTypeArgs.empty() &&
                 ret->genericTypeArgs.size() == built->genericTypeArgs.size()) {
-                std::unordered_map<ISymbol, TypeInfo::ConstPointer> byReturn;
+                FlatMap<ISymbol, TypeInfo::ConstPointer> byReturn;
                 if (!matchTypePattern(ret, built, byReturn)) {
                     CTORDTOR_LOG("SKIP ctor template returning '" << ret->name.c_str()
                                  << "', which is not '" << built->name.c_str() << "'");
@@ -3236,7 +3238,7 @@ void TypeRegistry::pushCtorDtorTemplates(
         useTallyMarkUsed(UseTally::IMPORTED_AST, dtorAst.get());
         ensureGenericBody(dtorAst.get());
         auto cloned = dtorAst->clone();
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> dtorBindings;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> dtorBindings;
         if (!bindTypeValueParams(cloned.get(), bindings, builtins().t_size_t,
                                  *this, dtorBindings)) {
             CTORDTOR_LOG("SKIP value-param dtor template");
@@ -3316,11 +3318,11 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericAlias(
         return n;
     };
     const GenericTypeAliasSpecialization* best = nullptr;
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bestBindings;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> bestBindings;
     int bestScore = -1;
     bool tie = false;
     for (const GenericTypeAliasSpecialization& spec : alias.specializations) {
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> b;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> b;
         bool matches = true;
         for (size_t i = 0; i < args.size() && matches; ++i) matches = matchTypePattern(spec.pattern[i], args[i], b);
         if (!matches) continue;
@@ -3356,7 +3358,7 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericAlias(
     if (best) return substituteType(best->target, bestBindings, alias.module, nullptr);
     // The alias's own target. A target that is itself a generic alias (`using<T> SqliteResult =
     // SqlResult<T>;`) was expanded when it was parsed, or deferred, and substitution expands it.
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
     for (size_t i = 0; i < args.size(); ++i) bindings[getTypeParam(i)->name] = args[i];
     return substituteType(alias.target, bindings, alias.module, nullptr);
 }
@@ -3375,7 +3377,7 @@ TypeInfo::ConstPointer TypeRegistry::registerAliasApply(ISymbol aliasName, ISymb
 }
 
 bool TypeRegistry::matchTypePattern(TypeInfo::ConstPointer pattern, TypeInfo::ConstPointer concrete,
-                                    std::unordered_map<ISymbol, TypeInfo::ConstPointer>& bindings) {
+                                    FlatMap<ISymbol, TypeInfo::ConstPointer>& bindings) {
     if (!pattern || !concrete) return pattern == concrete;
     // A value parameter (`$vp:0` in `pool<$0, $vp:0>`) binds its constant as a type
     // parameter binds its type.
@@ -3460,7 +3462,7 @@ TypeInfo::ConstPointer TypeRegistry::specializeGenericType(
     }
 
     // Build type bindings: both synthetic ($0) and user-facing (T) keys
-    std::unordered_map<ISymbol, TypeInfo::ConstPointer> bindings;
+    FlatMap<ISymbol, TypeInfo::ConstPointer> bindings;
     for (size_t i = 0; i < tmpl->typeParams.size(); ++i) {
         bindings[getTypeParam(i)->name] = concreteTypes[i];        // $0 → concrete
         bindings[tmpl->typeParams[i]] = concreteTypes[i];          // T → concrete

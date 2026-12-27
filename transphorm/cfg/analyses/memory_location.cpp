@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/memory_location.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/field_tag.h>
@@ -20,7 +22,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -101,7 +102,7 @@ std::vector<std::pair<int64_t, int64_t>> collectCleanupObjects(const CFG& cfg,
                                                                TypeRegistry& types) {
     std::vector<std::pair<int64_t, int64_t>> objects;
     // The owned call results, and every register a copy carries one into.
-    std::unordered_map<VReg, TypeInfo::ConstPointer> owned;
+    VRegMap<TypeInfo::ConstPointer> owned;
     for (const auto& bptr : cfg.blocks) {
         if (!bptr->irBlock) continue;
         for (const Instruction& in : bptr->irBlock->instructions) {

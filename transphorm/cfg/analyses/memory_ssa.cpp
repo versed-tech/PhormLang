@@ -1,6 +1,9 @@
 #include <transphorm/cfg/analyses/memory_ssa.h>
 
 #include <inphorm/instr_table.h>   // desc(op)/MemBasePos for #asm payload inspection
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/callable_registry.h>        // CallableInfo::purity -- a non-writing call is a Use
 #include <transphorm/cfg_pass_timer.h>
@@ -24,8 +27,6 @@
 #include <cstdio>
 #include <set>
 #include <vector>
-#include <unordered_set>
-#include <unordered_map>
 #include <string>
 #include <utility>
 
@@ -157,13 +158,13 @@ struct SlotEscapeRun {
     MemorySSAResult* result;
     const uint32_t runId;
     TypeRegistry& types;   // stackStagedArgMask: which call arguments the callee never receives
-    std::unordered_map<VReg, int32_t> slotOfAddr{};   // derived vreg -> its slot
+    VRegMap<int32_t> slotOfAddr{};   // derived vreg -> its slot
     // WHICH use escaped a slot, not merely that one did: "escaped" does not
     // distinguish a call argument from a stored address from an op this does not
     // model -- three different fixes. Keyed by slot, first reason wins.
-    std::unordered_map<int32_t, std::string> escapeWhy{};
+    FlatMap<int32_t, std::string> escapeWhy{};
     std::vector<std::pair<const Instruction*, InstrAccess::AddrStep>> links{};
-    std::unordered_map<const Instruction*, VReg> linkBase{};
+    FlatMap<const Instruction*, VReg> linkBase{};
     // Every phi. A PHI IS A DERIVATION STEP with several bases: its result holds whichever
     // input the edge brings, so an input that is a slot's address makes the result one
     // (two slots meeting escape both, as in a link). It is not a leak -- nothing outside the
@@ -175,7 +176,7 @@ struct SlotEscapeRun {
     std::vector<const Instruction*> phis{};
     // Slots seen ONLY as an sret destination so far. Promoted to
     // `result->sretOnlySlots` after the walk, minus anything that also escaped.
-    std::unordered_set<int32_t> sretOnlyCandidate{};
+    FlatSet<int32_t> sretOnlyCandidate{};
 
     void markEscaped(int32_t slot, const char* why, const Instruction* in);
     void seed();
@@ -574,7 +575,7 @@ void SlotEscapeRun::escapeObjectMates() {
             // Each id's object ONCE, grouped. objectOf(id) for every (root, id) pair
             // would be roots x ids x objects, all three growing with the function:
             // cubic. Lists keep `ids` order, so the marks land in `ids` order.
-            std::unordered_map<int, std::vector<int32_t>> idsOfObject;
+            FlatMap<int, std::vector<int32_t>> idsOfObject;
             for (int32_t id : ids) {
                 const int obj = objectOf(id);
                 if (obj >= 0) idsOfObject[obj].push_back(id);
@@ -1029,7 +1030,7 @@ bool MemorySSAResult::applyHoist(const HoistEdit& e) {
     // The memory state live at preheader[insertPos], in the pre-edit numbering: the
     // block's last Def above that point, else its phi, else the state leaving its
     // immediate dominator (a block with no phi inherits exactly that).
-    std::unordered_map<size_t, MemoryAccess*> lastDef;   // block id -> its last Def
+    FlatMap<size_t, MemoryAccess*> lastDef;   // block id -> its last Def
     MemoryAccess* reach = nullptr;
     for (const auto& up : accesses) {
         MemoryAccess* a = up.get();
@@ -1052,8 +1053,8 @@ bool MemorySSAResult::applyHoist(const HoistEdit& e) {
     // with the escape result before the frame-slot sets are published into
     // `escInfo`, so the walk runs with them withheld (both readers of those sets
     // answer "may escape" without haveFrameSlotInfo).
-    std::unordered_map<uint64_t, size_t> movedTo;          // pre-edit key -> preheader index
-    std::unordered_map<size_t, std::vector<size_t>> erased; // block id -> erased indices
+    FlatMap<uint64_t, size_t> movedTo;          // pre-edit key -> preheader index
+    FlatMap<size_t, std::vector<size_t>> erased; // block id -> erased indices
     for (size_t j = 0; j < numInserted; ++j) {
         const HoistEdit::Item& it = e.inserted[j];
         if (it.isClone) continue;
@@ -1084,7 +1085,7 @@ bool MemorySSAResult::applyHoist(const HoistEdit& e) {
             std::lower_bound(er->second.begin(), er->second.end(), idx) - er->second.begin());
     };
 
-    std::unordered_map<uint64_t, MemoryAccess*> rekeyed;
+    FlatMap<uint64_t, MemoryAccess*> rekeyed;
     rekeyed.reserve(instrToAccess.size());
     for (const auto& [k, a] : instrToAccess) {
         auto mv = movedTo.find(k);
@@ -1104,7 +1105,7 @@ bool MemorySSAResult::applyHoist(const HoistEdit& e) {
             up->writeLoc.allocSite = renumber(up->writeLoc.allocSite);
     }
     for (auto& [slot, writers] : sretWriters) {
-        std::unordered_set<uint64_t> shifted;
+        FlatSet<uint64_t> shifted;
         for (uint64_t w : writers) shifted.insert(renumber(w));
         writers.swap(shifted);
     }
@@ -1177,7 +1178,7 @@ static std::vector<std::string> canonicalMemorySSA(const MemorySSAResult& r) {
 // HOISTED where `hoisted` holds it, and every reaching def where the walk stops at a merge.
 static std::string describeIndexChain(const CFGBlock* b, size_t i, VReg index,
                                       const ReachingDefsResult& rd,
-                                      const std::unordered_set<uint64_t>& hoisted) {
+                                      const FlatSet<uint64_t>& hoisted) {
     if (index == NO_REG) return " (no index)";
     std::string s;
     VReg v = index;
@@ -1217,11 +1218,11 @@ void verifyMemorySSAAgainstRebuild(CFG& cfg, AnalysisManager& am, const MemorySS
 
     // WHICH access, and why: compare position by position, and for the first that differs
     // name its instruction, the index chain the rebuild walked, and what the hoist moved.
-    std::unordered_map<uint64_t, const MemoryAccess*> updatedAt;
+    FlatMap<uint64_t, const MemoryAccess*> updatedAt;
     for (const auto& up : updated.accesses)
         if (up->kind == MemoryAccessKind::Def || up->kind == MemoryAccessKind::Use)
             updatedAt[MemorySSAResult::key(up->block, up->instrIndex)] = up.get();
-    std::unordered_set<uint64_t> hoisted;
+    FlatSet<uint64_t> hoisted;
     std::string moved;
     for (size_t j = 0; j < edit.inserted.size(); ++j) {
         const size_t at = edit.insertPos + j;
@@ -1504,8 +1505,8 @@ static std::string mssaAccessStr(const MemoryAccess* a) {
 // once per path, exponential in a run of nested ifs.
 struct ClobberWalk {
     struct Memo { MemoryAccess* answer; std::vector<int> deps; };
-    std::unordered_map<MemoryAccess*, int> depth;            // phis on the stack
-    std::unordered_map<MemoryAccess*, Memo> memo;
+    FlatMap<MemoryAccess*, int> depth;            // phis on the stack
+    FlatMap<MemoryAccess*, Memo> memo;
     std::vector<std::vector<MemoryAccess*>> dependents;      // [d]: dropped when depth d pops
 };
 

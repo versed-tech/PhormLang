@@ -1,5 +1,7 @@
 #include <transphorm/cfg/analyses/mention_index.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/op_registry.h>   // OpRegistry::PHI, renderInstr
@@ -7,7 +9,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 
 MentionIndex::MentionIndex(CFG& cfg) {
     for (auto& b : cfg.blocks) noteBlock(b.get());
@@ -51,7 +52,7 @@ std::vector<CFGBlock*> MentionIndex::blocksOf(VReg v) const {
 
 std::vector<CFGBlock*> MentionIndex::blocksNaming(std::span<const VReg> vregs) const {
     std::vector<CFGBlock*> out;
-    std::unordered_set<CFGBlock*> seen;
+    FlatSet<CFGBlock*> seen;
     for (VReg v : vregs) {
         auto it = blocks.find(v);
         if (it == blocks.end()) continue;

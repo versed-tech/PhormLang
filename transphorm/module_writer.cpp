@@ -2,6 +2,7 @@
 
 #include <inphorm/phys_reg_set.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/profile_scope.h>
 
 #include <transphorm/borrow_infer.h>               // borrowCheckEnabled: no facts to export when off
@@ -147,7 +148,7 @@ void ModuleWriter::useSharedTypes(PayloadTypeDict& dict) {
 // arguments or fields. `containsTypeParam` misses both a parameter reached only through the
 // generic arguments and a value parameter (`$vp:0`).
 static bool mentionsGenericParam(const TypeInfo* type) {
-    std::unordered_set<const TypeInfo*> seen;
+    FlatSet<const TypeInfo*> seen;
     std::vector<const TypeInfo*> work{type};
     while (!work.empty()) {
         const TypeInfo* t = work.back();
@@ -894,7 +895,7 @@ void ModuleWriter::collectInternals() {
     if (!ir_) return;
 
     // Collect module-internal globals (OWN globals = empty module, not in exportedGlobals_)
-    std::unordered_set<uint32_t> exportedGlobalNames;
+    FlatSet<uint32_t> exportedGlobalNames;
     for (const auto& eg : exportedGlobals_) {
         exportedGlobalNames.insert(eg.nameId);
     }
@@ -917,7 +918,7 @@ void ModuleWriter::collectInternals() {
                                                   // reference via declareGlobal) -- a comptime evalGen can
                                                   // leave a stale lower-offset duplicate.
               });
-    std::unordered_set<uint32_t> collectedInternal;   // dedup by name -- a comptime evalGen can leave a
+    FlatSet<uint32_t> collectedInternal;   // dedup by name -- a comptime evalGen can leave a
                                                       // duplicate own global (inherited + re-placed)
     for (const auto* gvp : sortedGlobals) {
         const GlobalVariable& gv = *gvp;
@@ -940,7 +941,7 @@ void ModuleWriter::collectInternals() {
     // Module-internal threadlocals. A separate loop rather than a merged one:
     // they come from a different segment, and their offsets are into the TLS
     // block, so they must not be deduped against same-named data globals.
-    std::unordered_set<uint32_t> collectedInternalTls;
+    FlatSet<uint32_t> collectedInternalTls;
     for (const auto& gv : ir_->tlsGlobals.variables) {
         if (!gv.module.empty()) continue;
         uint32_t nameId = getStringId(gv.name);
@@ -959,7 +960,7 @@ void ModuleWriter::collectInternals() {
     }
 
     // Collect module-internal functions (non-imported, not in exportedFunctions_)
-    std::unordered_set<uint32_t> exportedFuncNames;
+    FlatSet<uint32_t> exportedFuncNames;
     // Operators are stored in exportedFunctions_ with FN_OPERATOR flag.
     // Use mangledNameId for dedup since two operators can share a base name.
     for (const auto& ef : exportedFunctions_) {
@@ -1085,7 +1086,7 @@ void ModuleWriter::writeTemplateGlobals(std::vector<uint8_t>& buffer) {
 
     // Only module-own globals (empty module), not dependency copies. Own globals are 0-based
     // so the offset is emitted verbatim.
-    std::unordered_set<uint32_t> tgSeen;
+    FlatSet<uint32_t> tgSeen;
     for (const auto& gv : tgIr->globals.variables) {
         if (!gv.module.empty()) continue;
         uint32_t nameId = getStringId(gv.name);
@@ -1100,7 +1101,7 @@ void ModuleWriter::writeTemplateGlobals(std::vector<uint8_t>& buffer) {
     // A separate `tgSeen` scope is deliberate -- a threadlocal and an ordinary
     // global may legitimately share a name only if they were in different
     // segments, and deduping them against each other would drop one.
-    std::unordered_set<uint32_t> tlsSeen;
+    FlatSet<uint32_t> tlsSeen;
     for (const auto& gv : tgIr->tlsGlobals.variables) {
         if (!gv.module.empty()) continue;
         uint32_t nameId = getStringId(gv.name);
@@ -1272,7 +1273,7 @@ void ModuleWriter::canonicalizeInternalStrings() {
     // (untouched), a sorted permutation over the internal partition.
     std::vector<uint32_t> remap(strings_.size());
     for (uint32_t i = 0; i < begin; ++i) remap[i] = i;
-    std::unordered_map<ISymbol, uint32_t> oldId;
+    FlatMap<ISymbol, uint32_t> oldId;
     for (uint32_t i = begin; i < strings_.size(); ++i) oldId[strings_[i]] = i;
     std::sort(strings_.begin() + begin, strings_.end(), symbolNameLess);
     for (uint32_t i = begin; i < strings_.size(); ++i) {
@@ -2024,7 +2025,7 @@ void ModuleWriter::writeIR(std::vector<uint8_t>& buffer) {
                  << " params=" << fn->params.size() << " regs=" << fn->frameNumRegisters);
 
         // Build block index map for this function
-        std::unordered_map<BasicBlock*, uint32_t> blockIndexMap;
+        FlatMap<BasicBlock*, uint32_t> blockIndexMap;
         {
             static compile_timing::Probe probe("writeIR.blockIndexMap(per fn)");
             compile_timing::ProbeScope scope(probe);

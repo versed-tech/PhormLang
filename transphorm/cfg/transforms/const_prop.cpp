@@ -2,9 +2,11 @@
 
 #include <inphorm/ir_ops.h>
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flag_registry.h>   // Flag: fold-fp-div-pow2 is declared here
+#include <platphorm/flat_map.h>
 
 #include <transphorm/interp_flags.h>   // setCmpFlags / evalCond: the ONE compare semantics
 #include <transphorm/ir_access.h>
@@ -27,7 +29,6 @@
 #include <cstring>
 #include <optional>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 
@@ -318,8 +319,8 @@ struct ConstPropRun {
     bool modified{};
     size_t folded{};
 
-    std::unordered_map<size_t, int64_t> defToConst;
-    std::unordered_map<size_t, int64_t> defToFpBits;
+    FlatMap<size_t, int64_t> defToConst;
+    FlatMap<size_t, int64_t> defToFpBits;
     std::vector<FpConstInsert> fpInserts;
     std::optional<VRegMinter> minter;
 
@@ -327,10 +328,10 @@ struct ConstPropRun {
     CFGBlock* block{};
     size_t instrIdx{};
     // Track locally known constants: VReg -> value
-    std::unordered_map<VReg, int64_t> localConsts;
+    VRegMap<int64_t> localConsts;
     // ...and XMM vregs known to hold constant bits (a float's in the low 32).
-    std::unordered_map<VReg, int64_t> fpLocal;
-    std::unordered_map<VReg, PendingAsmConst> pendingAsm;
+    VRegMap<int64_t> fpLocal;
+    VRegMap<PendingAsmConst> pendingAsm;
     // The flags of the last flag-writer in this block, when it was a compare of two known
     // constants (a SETcc reading them is a constant).
     bool flagsKnown = false;

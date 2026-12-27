@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/eq_exit_unroll.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>   // VRegSet
@@ -23,7 +25,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -59,7 +60,7 @@ static BasicBlock* notEqualTargetOf(const BasicBlock* b) {
 // `lacGpr`: the cost model's live-across-call set, likewise, computed at its first question;
 // `mentions`: who names each value, for the copy probe, likewise.
 static const char* planEqExit(CFG& cfg, AnalysisManager& am, LoopInfo* L, int kGpr, int kXmm,
-                              const std::unordered_map<VReg, const Instruction*>& defOf,
+                              const VRegMap<const Instruction*>& defOf,
                               std::optional<VRegSet>& lacGpr, std::optional<MentionIndex>& mentions,
                               EqExitPlan& p) {
     if (!L->children.empty()) return "not innermost";
@@ -234,7 +235,7 @@ static bool buildPrologue(CFG& cfg, AnalysisManager& am, LoopInfo* L, const EqEx
     pc.push_back(Instr::jmp(pHdr));
 
     // ring.pre: the header's values from the guard (none run) or from P (r run).
-    std::unordered_map<VReg, VReg> ringEntry;
+    VRegMap<VReg> ringEntry;
     for (const HeaderPhi& h : hphis) {
         const VReg v = minter.mintLike(h.rd);
         ringEntry[h.rd] = v;
@@ -293,7 +294,7 @@ size_t unrollEqualityExitLoops(CFG& cfg, AnalysisManager& am, int kGpr, int kXmm
     am.getResult<LoopAnalysis>(cfg);
     am.getResult<DominanceAnalysis>(cfg);
     std::vector<EqExitPlan> plans;
-    std::unordered_map<VReg, const Instruction*> defOf;
+    VRegMap<const Instruction*> defOf;
     if (!cfg.loops.empty()) {
         for (auto& bp : cfg.blocks) {
             if (!bp->reachable || !bp->irBlock) continue;

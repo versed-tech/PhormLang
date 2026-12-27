@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/load_cse.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::kFirstVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -24,8 +27,6 @@
 #include <map>
 #include <tuple>
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 
 // Flag read into a static, per the standing rule; never read at the use site.
 static bool loadCsePressureGate() {
@@ -69,8 +70,8 @@ static int spanPeak(CFG& cfg, AnalysisManager& am,
     // a block reaches b itself without passing through a, so the restricted forward
     // walk is the whole intersection, at the span's cost rather than the function's
     // (the unrestricted forward walk from a reached everything after it).
-    auto walk = [&](CFGBlock* start, bool forward, const std::unordered_set<CFGBlock*>* within) {
-        std::unordered_set<CFGBlock*> seen{start};
+    auto walk = [&](CFGBlock* start, bool forward, const FlatSet<CFGBlock*>* within) {
+        FlatSet<CFGBlock*> seen{start};
         std::vector<CFGBlock*> work{start};
         while (!work.empty()) {
             CFGBlock* x = work.back(); work.pop_back();
@@ -309,10 +310,10 @@ void crossCheckLoadGroup(CFG& cfg, const MemorySSAResult& mssa,
 // `indices[depth-1]` TWICE in `while.body` and once more in the rotated
 // condition, and no member dominates the other 2.
 std::vector<LoadCseCand> collapseSameBlockLoads(const std::vector<LoadCseCand>& cands,
-                                                std::unordered_map<VReg, VReg>& rename,
+                                                VRegMap<VReg>& rename,
                                                 bool& changed) {
     std::vector<LoadCseCand> survivors;
-    std::unordered_map<CFGBlock*, size_t> firstInBlock;
+    FlatMap<CFGBlock*, size_t> firstInBlock;
     for (const LoadCseCand& c : cands) {
         auto it = firstInBlock.find(c.block);
         if (it == firstInBlock.end()) {
@@ -366,7 +367,7 @@ const LoadCseCand* findDominatingLoad(const std::vector<LoadCseCand>& survivors)
 bool eliminateDominatedLoads(CFG& cfg, AnalysisManager& am,
                              const std::vector<LoadCseCand>& survivors,
                              const LoadCseCand* u0,
-                             std::unordered_map<VReg, VReg>& rename) {
+                             VRegMap<VReg>& rename) {
     bool changed = false;
     for (const LoadCseCand& c : survivors) {
         if (&c == u0) continue;
@@ -455,7 +456,7 @@ bool loadCseRound(CFG& cfg, AnalysisManager& am) {
     //
     // (histogram_u8 would keep two copies of `& 255`.) CopyProp/DCE collapse
     // such a copy after the early pipeline slot, but nothing follows the late one.
-    std::unordered_map<VReg, VReg> rename;
+    VRegMap<VReg> rename;
 
     printLoadCseCensus(cfg, groups);
 

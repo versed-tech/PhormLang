@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/loop_rotate_ssa.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>
@@ -15,7 +17,6 @@
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <optional>
-#include <unordered_set>
 #include <vector>
 
 size_t maxCarriedForRotate() {
@@ -34,9 +35,9 @@ bool carriedFitsRotate(size_t gpr, size_t xmm) {
 // body writes) plus each distinct value defined outside `L` and read inside it. A header
 // phi's own inputs are its initial values, not reads.
 static bool carriedFits(const Function& fn, LoopInfo* L) {
-    std::unordered_set<VReg> defs;
+    VRegSet defs;
     collectLoopDefs(L, defs);
-    std::unordered_set<VReg> carried;
+    VRegSet carried;
     VRegList uses;
     for (CFGBlock* b : L->blocks) {
         for (const Instruction& instr : b->irBlock->instructions) {

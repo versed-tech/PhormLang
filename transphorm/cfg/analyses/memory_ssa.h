@@ -23,6 +23,8 @@
 // A SINGLE memory partition (every store/call clobbers the one live state);
 // precision comes purely from the `alias()` skip-up at query time.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analyses/escape.h>
 #include <transphorm/cfg/analyses/memory_location.h>
 #include <transphorm/cfg/analyses/reaching_defs.h>
@@ -31,8 +33,6 @@
 
 #include <vector>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
 
 enum class MemoryAccessKind { LiveOnEntry, Def, Use, Phi };
 
@@ -126,9 +126,9 @@ struct MemorySSAResult {
     std::vector<std::unique_ptr<MemoryAccess>> accesses;   // owns all nodes
     MemoryAccess* liveOnEntry = nullptr;
     // (block id, instrIndex) -> the Def/Use for that instruction.
-    std::unordered_map<uint64_t, MemoryAccess*> instrToAccess;
+    FlatMap<uint64_t, MemoryAccess*> instrToAccess;
     // block id -> the MemoryPhi at that block's head, if any.
-    std::unordered_map<size_t, MemoryAccess*> blockPhi;   // keyed by CFGBlock::id (size_t)
+    FlatMap<size_t, MemoryAccess*> blockPhi;   // keyed by CFGBlock::id (size_t)
     // Escape info captured at construction, for clobberFor()'s alias proofs.
     EscapeInfo escInfo;
 
@@ -143,7 +143,7 @@ struct MemorySSAResult {
     // result IS an ordinary vreg, so this is only a re-keying of an answer the
     // escape analysis already holds -- but one that DSE, store-to-load, LoadCSE
     // and LICM would otherwise each redo, and drift on.
-    std::unordered_set<int32_t> escapedFrameSlots;
+    FlatSet<int32_t> escapedFrameSlots;
 
     // Could a CALL read or write `L`?
     //
@@ -195,8 +195,8 @@ struct MemorySSAResult {
 
     // Slots whose only escaping use is as a hidden return destination, and for each,
     // the call instructions that receive it there.
-    std::unordered_set<int32_t> sretOnlySlots;
-    std::unordered_map<int32_t, std::unordered_set<uint64_t>> sretWriters;
+    FlatSet<int32_t> sretOnlySlots;
+    FlatMap<int32_t, FlatSet<uint64_t>> sretWriters;
 
     // The MemoryAccess for the instruction at (block, instrIndex), or null if
     // that instruction doesn't touch memory.

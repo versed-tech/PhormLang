@@ -15,14 +15,16 @@
 //
 // Dependencies: ReachabilityAnalysis, DominanceAnalysis, LoopAnalysis
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,7 +40,7 @@ struct KeptLiveness;
 // blocks whose liveness a hoist has changed since they were last solved.
 struct LicmGateLiveness {
     std::shared_ptr<KeptLiveness> kept;
-    std::unordered_set<size_t> dirty;   // CFGBlock ids
+    FlatSet<size_t> dirty;   // CFGBlock ids
 };
 
 struct MentionIndex;
@@ -53,9 +55,9 @@ struct LicmDefs {
     struct Facts { const Instruction* first = nullptr; int count = 0; };
     MentionIndex& mentions;
     CFG& cfg;
-    std::unordered_map<VReg, Facts> memo;
-    std::unordered_map<VReg, const Instruction*> oracleFirst;   // PHORM_VERIFY only
-    std::unordered_map<VReg, int> oracleCount;
+    VRegMap<Facts> memo;
+    VRegMap<const Instruction*> oracleFirst;   // PHORM_VERIFY only
+    VRegMap<int> oracleCount;
     bool oracleBuilt = false;
 
     LicmDefs(MentionIndex& m, CFG& c) : mentions(m), cfg(c) {}
@@ -95,7 +97,7 @@ bool hoistSafetyAllows(HoistSafety s);
 // loop may enter (doPromote); a loop and its versioned or scalar copy leave into one block. Gives
 // each loop of `headers` that stores a plain vector a block of its own on every such exit edge.
 // Whether it changed the graph. Nothing under `licm-vector-memory=0`.
-bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const std::unordered_set<const BasicBlock*>& headers);
+bool dedicateVectorLoopExits(CFG& cfg, AnalysisManager& am, const FlatSet<const BasicBlock*>& headers);
 
 class LoopInvariantCodeMotion : public TransformBase {
 public:
@@ -140,8 +142,8 @@ public:
                          const VRegSet& loopDefs,
                          const VRegSet& multiDefs,
                          const VRegSet& selfWidenOnly,
-                         const std::unordered_set<VReg>& invariantDefSet,
-                         const std::unordered_map<VReg, std::pair<const CFGBlock*, size_t>>& invariantDefSite,
+                         const VRegSet& invariantDefSet,
+                         const VRegMap<std::pair<const CFGBlock*, size_t>>& invariantDefSite,
                          CFGBlock* preheader,
                          const MemorySSAResult& mssa,
                          const CFGBlock* useBlock, size_t useIdx);

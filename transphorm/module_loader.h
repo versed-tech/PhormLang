@@ -1,5 +1,7 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_timing.h>
 #include <transphorm/ISymbol.h>
@@ -12,7 +14,6 @@
 #include <unordered_map>
 #include <map>
 #include <atomic>
-#include <unordered_set>
 #include <vector>
 #include <mutex>
 #include <memory>
@@ -275,7 +276,7 @@ public:
     };
     static StoreStats storeStats();
     // For `mem-report`: which store module's registry owns each TypeInfo.
-    static void storeTypeOwners(std::unordered_map<const TypeInfo*, ISymbol>& out);
+    static void storeTypeOwners(FlatMap<const TypeInfo*, ISymbol>& out);
     // THE STORE LIVES WHILE A CompileSession IS OPEN (below). Sessions are counted: the first
     // opens an empty store, nested and concurrent compiles share it, and the LAST to close destroys
     // every entry -- each imported module's Runtime, interface bytes and spec bytes. Creating an
@@ -643,12 +644,12 @@ private:
         bool globalsInitialized = false;
     };
 
-    using ModuleMap = std::unordered_map<ISymbol, LoadedModule>;
+    using ModuleMap = FlatMap<ISymbol, LoadedModule>;
 
     static std::atomic<int> optLevel_;  // process-global: see .cpp
     static thread_local std::vector<std::filesystem::path> searchPaths_;
     static ModuleMap& loadedModules();  // this thread's: qualifier -> LoadedModule
-    static std::unordered_set<ISymbol>& loadingModules();  // this thread's: findModule/compileModule's auto-compile cycle prevention
+    static FlatSet<ISymbol>& loadingModules();  // this thread's: findModule/compileModule's auto-compile cycle prevention
 
 
     // Module store (see moduleEntry). module name -> its PerModule state in the persistent
@@ -657,7 +658,7 @@ private:
     // so PerModule (which holds a std::atomic, non-movable) has a stable address once created.
     // Timed (compile_timing::TimedMutex): wait and hold per context, under PHORM_COMPILE_TIMINGS.
     static compile_timing::TimedMutex moduleStoreMutex_;
-    static std::unordered_map<ISymbol, std::unique_ptr<PerModule>> moduleStore_;
+    static FlatMap<ISymbol, std::unique_ptr<PerModule>> moduleStore_;
     // Entries retireStoreEntry moved out, destroyed with the store at the last session's close.
     static std::vector<std::unique_ptr<PerModule>> retiredStore_;
     static std::vector<std::unique_ptr<SpecEntry>> retiredSpecs_;

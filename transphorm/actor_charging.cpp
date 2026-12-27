@@ -1,5 +1,7 @@
 #include <transphorm/actor_charging.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>
 #include <transphorm/ir_access.h>   // InstrAccess::isPreemptCheck
 #include <transphorm/ir_core.h>
@@ -17,8 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 
 static constexpr std::string_view kChargingSuffix = "$actor";
 
@@ -78,7 +78,7 @@ int preemptCheckCount(const Function& f) {
 
 std::string actorBodySummary(const Function& f) {
     std::string out = "checks=" + std::to_string(preemptCheckCount(f)) + " calls=[";
-    std::unordered_set<const CallableInfo*> seen;
+    FlatSet<const CallableInfo*> seen;
     for (const auto& blk : f.blocks)
         if (blk)
             for (const Instruction& in : blk->instructions) {
@@ -274,14 +274,14 @@ const char* servableReason(const IR& ir, const Function& f,
     return nullptr;
 }
 
-std::unordered_set<const Function*> sharedChargingFunctions(
+FlatSet<const Function*> sharedChargingFunctions(
     const IR& ir, const CallableRegistry& callables, IRGen& gen,
     const std::function<bool(const Function&)>& calledFromOutside) {
     // Reached by code that is not actor code: called from it, through a pointer anyone may hold,
     // or from outside this compile -- which a specialization always is, being served to other
     // compiles from the spec store.
     // Each with why (the actor-reach-debug verdict below names it).
-    std::unordered_map<const Function*, std::string> shared;
+    FlatMap<const Function*, std::string> shared;
     for (const auto& f : ir.functions)
         if (const char* why = f ? servableReason(ir, *f, calledFromOutside) : nullptr) shared.emplace(f.get(), why);
     for (const auto& f : ir.functions) {
@@ -299,7 +299,7 @@ std::unordered_set<const Function*> sharedChargingFunctions(
     for (const CallableInfo* ci : addressTakenCallables(ir, callables))
         if (const Function* g = linkedFunction(ci)) shared.emplace(g, "address-taken");
 
-    std::unordered_map<const Function*, std::string> leads;
+    FlatMap<const Function*, std::string> leads;
     for (bool changed = true; changed;) {
         changed = false;
         for (const auto& f : ir.functions) {
@@ -339,7 +339,7 @@ std::unordered_set<const Function*> sharedChargingFunctions(
     auto hasDeclaration = [&](const Function* f) {
         return f->callable && gen.canBuildChargingVersion(f->callable);
     };
-    std::unordered_set<const Function*> out;
+    FlatSet<const Function*> out;
     for (const auto& f : ir.functions) {
         if (!f) continue;
         // A specialization is split whether or not it leads to a charge, and whatever form it arrived
@@ -383,7 +383,7 @@ bool splitSharedActorFunctions(IR& ir, CallableRegistry& callables, IRGen& gen,
                                const std::function<bool(const Function&)>& calledFromOutside) {
     bool any = false;
     for (;;) {
-        const std::unordered_set<const Function*> shared =
+        const FlatSet<const Function*> shared =
             sharedChargingFunctions(ir, callables, gen, calledFromOutside);
         bool generated = false;
         // By index: a charging version is generated into ir.functions while this walks it.
@@ -506,10 +506,10 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
             pipelinedOwn.push_back(f->callable);
         }
     }
-    std::unordered_set<ISymbol>& homedHere = built.versions[module];
+    FlatSet<ISymbol>& homedHere = built.versions[module];
     // Plain callable -> its charging one's. A local specialization is homed at its template's
     // module, so only this map, not `built`, finds this module's own charging version of it.
-    std::unordered_map<const CallableInfo*, CallableInfo*> chargingOf;
+    FlatMap<const CallableInfo*, CallableInfo*> chargingOf;
     for (Function* f : charging) {
         CallableInfo* plain = f->callable;
         actorChargeTrace("[ACTOR-CHARGE] %s: renaming %s (pipelined=%d homed=%s)",
@@ -639,7 +639,7 @@ ChargingVersions makeChargingVersions(IR& ir, CallableRegistry& callables, IRGen
     // plain, never preempted, from actor code. Checked once every version is generated: a literal
     // of a specialization is generated again only with its encloser, which is generated only when
     // charging code calls it; unreached, the plain specialization keeps its plain literal.
-    const std::unordered_set<const CallableInfo*> stale(pipelinedLiterals.begin(), pipelinedLiterals.end());
+    const FlatSet<const CallableInfo*> stale(pipelinedLiterals.begin(), pipelinedLiterals.end());
     for (const Function* f : charging)
         for (const auto& blk : f->blocks)
             for (const Instruction& in : blk->instructions)

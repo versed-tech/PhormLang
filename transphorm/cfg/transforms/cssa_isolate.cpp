@@ -2,6 +2,8 @@
 
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -24,8 +26,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -128,7 +128,7 @@ struct CssaIsolateRun {
     // Isolation copies placed on a SPLIT edge (onSplitEdge), one entry per edge, inserted
     // together once every phi is decided.
     std::vector<EdgeInsertion> splits;
-    std::unordered_map<const CFGBlock*, std::unordered_map<const CFGBlock*, size_t>> splitOf;
+    FlatMap<const CFGBlock*, FlatMap<const CFGBlock*, size_t>> splitOf;
     bool splitAny = false;
 
     CssaIsolateRun(CFG& cfg_, AnalysisManager& am_, uint32_t& inserted_, uint32_t& skipped_)

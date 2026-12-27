@@ -21,6 +21,8 @@
 // not just the type-checker.
 // ============================================================================
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/const_fold.h>  // ConstLeaf, foldConstInt
 #include <transphorm/type_info.h>   // TypeInfo, ISymbol
 #include <transphorm/visible_set.h>
@@ -28,8 +30,6 @@
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 struct Node;
@@ -37,7 +37,7 @@ class CallableRegistry;
 class DiagnosticEngine;
 
 // Type-parameter substitutions in force while evaluating (generic specialization).
-using ComptimeBindings = std::unordered_map<ISymbol, TypeInfo::ConstPointer>;
+using ComptimeBindings = FlatMap<ISymbol, TypeInfo::ConstPointer>;
 
 // The modules a type name in the evaluated text can resolve to.
 // Asked only when a name must actually be resolved, so an evaluation that names no

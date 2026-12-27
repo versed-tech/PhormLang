@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/loop_idiom.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -29,8 +33,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // See loop_idiom.h for the contract.
@@ -119,7 +121,7 @@ const char* recognizeStridedTrip(CFG& cfg, ScalarEvolution& sev, const DefInstrM
     LoopInfo* L = s.L;
     const AffineIV& iv = s.iv;
     {
-        std::unordered_set<VReg> defs;
+        VRegSet defs;
         collectLoopDefs(L, defs);
         if (!mentions) mentions.emplace(cfg);
         if (anyDefUsedOutsideLoop(*mentions, L, defs)) return "a loop value is used after the loop";
@@ -587,7 +589,7 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
     // (`a && b`): the EQUAL edge continues the chain to the set block, every other edge
     // goes to the join with the mask unchanged. ORed (`a || b`): the EQUAL edge goes to
     // the set block, the other continues, and the last one's goes to the join.
-    std::unordered_set<CFGBlock*> chain;
+    FlatSet<CFGBlock*> chain;
     CFGBlock* cur = L->header;
     bool modeKnown = false;
     while (cur != (s.anyOf ? joinBlock : s.setBlock)) {
@@ -750,7 +752,7 @@ const char* recognizeMaskBuild(CFG& cfg, LoopInfo* L, ScalarEvolution& sev, Scev
         }
 
     // Nothing but the mask is used after the loop.
-    std::unordered_set<VReg> defs;
+    VRegSet defs;
     collectLoopDefs(L, defs);
     defs.erase(s.join);
     if (!mentions) mentions.emplace(cfg);
@@ -789,7 +791,7 @@ struct IdiomScan {
 // body. `keptOf` names the one value of a site's loop that outlives it (NO_REG for none).
 template <typename Sites, typename KeptOf>
 void retireSiteLoops(ScevExpander& exp, const Sites& sites, KeptOf keptOf) {
-    std::unordered_set<VReg> defs;
+    VRegSet defs;
     for (const auto& s : sites) collectLoopDefs(s.L, defs);
     for (const auto& s : sites) defs.erase(keptOf(s));
     exp.forget(defs);
@@ -800,7 +802,7 @@ void retireSiteLoops(ScevExpander& exp, const Sites& sites, KeptOf keptOf) {
 // each surviving exit, and the cleared blocks terminated.
 template <typename Rewires>
 void finishIdiomRewires(CFG& cfg, std::vector<PhiArgsByPred>& caps, const Rewires& rewires) {
-    const std::unordered_set<CFGBlock*> reach = cfgPruneUnreachable(cfg);
+    const FlatSet<CFGBlock*> reach = cfgPruneUnreachable(cfg);
     cfgRealignPhis(caps, [&](CFGBlock* b) { return reach.count(b) != 0; });
     {
         std::vector<CFGBlock*> exits;
@@ -1174,7 +1176,7 @@ void emitMaskBuild(const MaskSite& s, ScevExpander& exp, const DefBlockMap& defB
     };
     // One broadcast per constant byte: the case-folded first and last terms both
     // OR 0x20, and two copies of the same vector cost a register and a rebuild.
-    std::unordered_map<int64_t, VReg> immBcast;
+    FlatMap<int64_t, VReg> immBcast;
     auto bcastImm = [&](int64_t imm) {
         const int64_t byte = imm & 0xFF;
         if (auto it = immBcast.find(byte); it != immBcast.end()) return it->second;

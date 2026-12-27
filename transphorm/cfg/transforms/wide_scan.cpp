@@ -2,7 +2,10 @@
 
 #include <inphorm/ir_ops.h>
 #include <inphorm/mem_access.h>                   // accessesMemory
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>                     // x64::isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/frame_slot.h>                      // makeFrameSlot: the walk's mask slots
 #include <transphorm/ir_access.h>
@@ -32,8 +35,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -83,7 +84,7 @@ struct WideScanPlan {
     VReg maskVec = NO_REG;          // when mask = vpmovmskb(maskVec): the vector, ORed instead
     uint8_t vecBytes = 0;
     const Instruction* testCmp = nullptr;
-    std::unordered_set<const Instruction*> skip;   // the test, and in vector mode the movemask
+    FlatSet<const Instruction*> skip;   // the test, and in vector mode the movemask
     std::vector<WideLoad> loads;    // the loads a look-ahead may carry past a page
 
     // THE CANDIDATE LOOP (wide_scan.h): P is the header of the loop around L, entered once
@@ -140,7 +141,7 @@ static const char* planCandLoop(CFG& cfg, WideScanPlan& p) {
     if (!ivFound) return "the scan's IV does not enter from the outer header";
 
     // The candidate path: Ce and everything it reaches before the outer latch.
-    std::unordered_set<CFGBlock*> in;
+    FlatSet<CFGBlock*> in;
     std::vector<CFGBlock*> work{ p.cand };
     bool reachesLatch = false;
     while (!work.empty()) {
@@ -173,7 +174,7 @@ static const char* planCandLoop(CFG& cfg, WideScanPlan& p) {
     // phis -- the edges the copy does not take or takes by name. And it does not read the
     // outer header's IV: inside W that name is the window W was entered at, not the one
     // whose candidate the copy handles (L's IV, which it may read, is remapped per window).
-    std::unordered_set<VReg> defs;
+    VRegSet defs;
     for (CFGBlock* b : in)
         for (const Instruction& i : b->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(i);
@@ -196,13 +197,13 @@ static const char* planCandLoop(CFG& cfg, WideScanPlan& p) {
     for (auto& blk : cfg.blocks)
         if (in.count(blk.get()) && blk.get() != OL) p.candBlocks.push_back(blk.get());   // OL is copied apart
     // What it reads of the scan path: each window's entry hands these to the one copy.
-    std::unordered_set<VReg> pathDefs{ p.iv };
+    VRegSet pathDefs{ p.iv };
     for (CFGBlock* b : p.path)
         for (const Instruction& i : b->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(i);
             if (x64::isVirtualReg(d)) pathDefs.insert(d);
         }
-    std::unordered_set<VReg> reads;
+    VRegSet reads;
     for (CFGBlock* b : in)
         for (const Instruction& i : b->irBlock->instructions) {
             VRegList us;
@@ -217,8 +218,8 @@ static const char* planCandLoop(CFG& cfg, WideScanPlan& p) {
 }
 
 const char* readScanLatch(const BasicBlock* again, const CFGBlock* Lt, VReg iv, VReg ivNext,
-                          const std::unordered_map<VReg, const Instruction*>& defIns,
-                          const std::unordered_map<VReg, VReg>& alongScan, int U, ScanLatch& out) {
+                          const VRegMap<const Instruction*>& defIns,
+                          const VRegMap<VReg>& alongScan, int U, ScanLatch& out) {
     // The def a value has on the scan cycle: through copies, and through a latch phi to its
     // input on the scan's edge. `v` ends at the value the def defines.
     auto scanDef = [&](VReg& v) -> const Instruction* {
@@ -333,7 +334,7 @@ static const char* planWideScan(CFG& cfg, LoopInfo* L, ScalarEvolution& sev,
         if (!p.testCmp || !InstrAccess::isCompareOnly(p.testCmp->op)) return "the test does not end in a compare";
         p.skip.insert(p.testCmp);
     }
-    std::unordered_set<VReg> skipped;   // in vector mode: the movemask and what reads it
+    VRegSet skipped;   // in vector mode: the movemask and what reads it
     for (size_t bi = 0; bi < p.path.size(); ++bi) {
         const auto& ins = p.path[bi]->irBlock->instructions;
         for (size_t k = 0; k < ins.size(); ++k) {
@@ -370,7 +371,7 @@ static const char* planWideScan(CFG& cfg, LoopInfo* L, ScalarEvolution& sev,
     }
     // W leaves through a copy of the latch for its last window (WXL), which computes the
     // latch's values again but none of the path's.
-    std::unordered_set<VReg> pathDefs;
+    VRegSet pathDefs;
     for (CFGBlock* b : p.path)
         for (const Instruction& in : b->irBlock->instructions)
             if (const VReg d = InstrAccess::getDef(in); x64::isVirtualReg(d) && d != p.iv && b != Lt)
@@ -482,7 +483,7 @@ struct WideScanBuild {
     void setup();
     void testExit(BasicBlock* at, VReg m, BasicBlock* hit, BasicBlock* next);
     void cloneFor(VReg base, const std::vector<VReg>& want, bool whole, InstrVec& out,
-                  std::unordered_map<VReg, VReg>& M);
+                  VRegMap<VReg>& M);
     VReg windowAt(VReg base, int k, BasicBlock* at, VReg& ivk);
     void buildStrips();
     void buildWideLoop();
@@ -562,18 +563,18 @@ void WideScanBuild::testExit(BasicBlock* at, VReg m, BasicBlock* hit, BasicBlock
 // test's compare -- the mask's movemask and copies included, for a candidate path that
 // reads them.
 void WideScanBuild::cloneFor(VReg base, const std::vector<VReg>& want, bool whole, InstrVec& out,
-                             std::unordered_map<VReg, VReg>& M) {
+                             VRegMap<VReg>& M) {
     std::vector<const Instruction*> all;
     for (CFGBlock* b : p.path)
         for (const Instruction& in : b->irBlock->instructions)
             if (in.op != OpRegistry::PHI && !isJumpOp(in.op) && in.op != OpRegistry::NOP &&
                 (whole ? &in != p.testCmp : !p.skip.count(&in)))
                 all.push_back(&in);
-    std::unordered_set<const Instruction*> keep;
+    FlatSet<const Instruction*> keep;
     if (want.empty()) {
         keep.insert(all.begin(), all.end());
     } else {
-        std::unordered_set<VReg> need(want.begin(), want.end());
+        VRegSet need(want.begin(), want.end());
         for (size_t k = all.size(); k-- > 0;) {
             if (!need.count(InstrAccess::getDef(*all[k]))) continue;
             keep.insert(all[k]);
@@ -599,7 +600,7 @@ VReg WideScanBuild::windowAt(VReg base, int k, BasicBlock* at, VReg& ivk) {
         at->instructions.push_back(full(Instr::add_ri(ivk, base, S * k)));
     }
     InstrVec wk;
-    std::unordered_map<VReg, VReg> M;
+    VRegMap<VReg> M;
     cloneFor(ivk, {}, false, wk, M);
     at->instructions.insert(at->instructions.end(), wk.begin(), wk.end());
     return cfgRemapReg(vec ? p.maskVec : p.mask, M);
@@ -634,7 +635,7 @@ void WideScanBuild::buildStrips() {
                                    ": a planned load lost its register address at " + blockId(p.path[ld.pathIdx]));
         BasicBlock* at = (k == 0) ? WS.ir : WC[k - 1].ir;
         InstrVec slice;
-        std::unordered_map<VReg, VReg> M;
+        VRegMap<VReg> M;
         std::vector<VReg> want{ ra->base };
         if (ra->index != NO_REG) want.push_back(ra->index);
         cloneFor(w, want, false, slice, M);
@@ -815,7 +816,7 @@ void WideScanBuild::buildCandidateLoop() {
     WP.ir->instructions.push_back(full(Instr::shl_ri(slotOff, kWin, 3)));
     WP.ir->instructions.push_back(full(Instr::add_rr(slotAt, slots, slotOff)));
     WP.ir->instructions.push_back(Instr::load_rm(mLoaded, slotAt, 0, 8, false));
-    std::unordered_map<VReg, VReg> chain;
+    VRegMap<VReg> chain;
     if (vec) {
         for (CFGBlock* b : p.path)
             for (const Instruction& in : b->irBlock->instructions) {
@@ -834,20 +835,20 @@ void WideScanBuild::buildCandidateLoop() {
     std::vector<VReg> others;
     for (VReg u : p.candReads)
         if (u != p.iv && !chain.count(u)) others.push_back(u);
-    std::unordered_map<VReg, VReg> slice;
+    VRegMap<VReg> slice;
     if (!others.empty()) {
         InstrVec sl;
         cloneFor(pos, others, false, sl, slice);
         WP.ir->instructions.insert(WP.ir->instructions.end(), sl.begin(), sl.end());
     }
-    std::unordered_map<VReg, VReg> MC;
+    VRegMap<VReg> MC;
     for (VReg u : p.candReads)
         MC[u] = (u == p.iv) ? pos : chain.count(u) ? chain.at(u) : cfgRemapReg(u, slice);
 
     // The candidate path and the outer latch, copied.
     std::vector<CFGBlock*> cset = p.candBlocks;
     cset.push_back(p.outerLatch);
-    std::unordered_map<BasicBlock*, BasicBlock*> CB;
+    FlatMap<BasicBlock*, BasicBlock*> CB;
     for (CFGBlock* b : cset) {
         const std::string label = std::string("wide.c.") + b->irBlock->label.c_str();
         CB[b->irBlock] = cfgMakeBlock(cfg, label.c_str()).ir;
@@ -916,7 +917,7 @@ void WideScanBuild::buildSerialAndBound() {
     // else out through L's exit with the values L's latch would give it.
     WXL.ir->instructions.push_back(Instr::phi(eNext, {}));
     WXL.ir->instructions.push_back(full(Instr::sub_ri(wlast, eNext, S)));
-    std::unordered_map<VReg, VReg> ML;
+    VRegMap<VReg> ML;
     ML[p.iv] = wlast;
     for (const Instruction& in : p.latch->irBlock->instructions) {
         const VReg d = InstrAccess::getDef(in);
@@ -1044,7 +1045,7 @@ void WideScanBuild::repairCarried() {
         am.getResult<ReachabilityAnalysis>(cfg);
         am.getResult<DominanceAnalysis>(cfg);
         std::vector<std::pair<VReg, BitVector>> rows;
-        std::unordered_set<VReg> carriedSet;
+        VRegSet carriedSet;
         for (const WideScanPlan::Carried& c : p.carried) {
             BitVector bv(cfg.blocks.size());
             bv.set(p.preheader->id);

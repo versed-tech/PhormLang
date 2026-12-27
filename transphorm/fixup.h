@@ -15,12 +15,13 @@
 // callee, which rides on a CALL_R / JMP_R's imm. Every std::visit over it names every
 // alternative.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_instruction.h>
 
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -74,7 +75,7 @@ std::string callNoteText(uint32_t funcId, const CallableRegistry* callables);
 
 // Where `module`'s globals start in the global block: a
 // dependency's base from `depBlockBase`, else the program's own block at `ownBase`.
-size_t globalBlockBase(const std::unordered_map<ISymbol, size_t>* depBlockBase, size_t ownBase,
+size_t globalBlockBase(const FlatMap<ISymbol, size_t>* depBlockBase, size_t ownBase,
                        ISymbol module);
 
 // What the JIT writes into a non-pc-relative fixup's field: the address the emit context

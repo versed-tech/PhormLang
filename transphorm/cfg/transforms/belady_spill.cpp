@@ -5,9 +5,11 @@
 #include <inphorm/operand_constraints.h>
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/vreg.h>
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flag_registry.h>   // containsAnyListed: spill-policy-fns; Flag
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>  // sub-phase attribution
 #include <transphorm/frame_slot.h>
@@ -56,7 +58,6 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // mem-cost-model's per-region half, the loop-header drops (costRegionDrops), apart from its
@@ -140,9 +141,9 @@ inline size_t classIndex(RegClass c) { return static_cast<size_t>(c); }
 // sources, and for nothing else. Charging a COPY as free and then paying it
 // turns it into a slot-to-slot round trip.
 void buildCongruenceClasses(CFG& cfg, bool joinCopies,
-                            std::unordered_map<VReg, VReg>& repOf) {
+                            VRegMap<VReg>& repOf) {
     repOf.clear();
-    std::unordered_map<VReg, VReg> parent;
+    VRegMap<VReg> parent;
     std::function<VReg(VReg)> find = [&](VReg v) -> VReg {
         auto it = parent.find(v);
         if (it == parent.end()) return v;
@@ -190,8 +191,8 @@ void buildCongruenceClasses(CFG& cfg, bool joinCopies,
 // instead matches nothing.
 static void computeInLoopUpdateClasses(
         CFG& cfg,
-        std::unordered_map<VReg, VReg>& classOut,
-        std::unordered_map<VReg, std::unordered_set<const LoopInfo*>>& updateLoopsOut) {
+        VRegMap<VReg>& classOut,
+        VRegMap<FlatSet<const LoopInfo*>>& updateLoopsOut) {
     buildCongruenceClasses(cfg, /*joinCopies=*/true, classOut);
     // A vreg with no congruence entry is NOT treated as its own class: both
     // callers read "absent from the map" as "not a tracked variable" and skip.
@@ -422,8 +423,8 @@ static void traceCriticalEdges(const CFG& cfg) {
 // 3.7 displaces a transit value only for a loop whose count it can prove: a static frequency
 // estimate rated strfind's needle loop at 8 iterations per entry, where a mismatch really
 // leaves after ~1, and a displacement priced on it cost 14%.
-static std::unordered_map<const LoopInfo*, int64_t> provenLoopTrips(CFG& cfg, AnalysisManager& am) {
-    std::unordered_map<const LoopInfo*, int64_t> provenTrips;
+static FlatMap<const LoopInfo*, int64_t> provenLoopTrips(CFG& cfg, AnalysisManager& am) {
+    FlatMap<const LoopInfo*, int64_t> provenTrips;
     if (!kSpillHoistFreeConstants.asBool() || !kScev.asBool()) return provenTrips;
     auto sev = am.getResult<ScalarEvolutionAnalysis>(cfg);
     if (!sev) return provenTrips;
@@ -528,7 +529,7 @@ static uint32_t siteSeats(const Function* fn, const Instruction& I, RegClass c, 
 // caller-saved set when no value crosses a site the masks can name.
 static uint32_t calleeSeatsOf(CFG& cfg, AnalysisManager& am, const Function* fn, RegClass c, uint32_t k) {
     PhysRegSet calls;
-    std::unordered_map<VReg, PhysRegSet> ipaClobber;
+    VRegMap<PhysRegSet> ipaClobber;
     computeAcrossCallClobberMasks(cfg, am, fileOf(c), ipaClobber, false, nullptr);
     if (ipaClobber.empty()) {
         calls = x64::kCallerSavedRegs.onlyFile(fileOf(c));
@@ -557,8 +558,8 @@ static uint32_t calleeSeatsOf(CFG& cfg, AnalysisManager& am, const Function* fn,
 // with the colours `crossLost` already holds for it, they leave it none: the colourer keeps
 // such a value must-callee as under the ABI set (refinementLeavesSeat), and so does this.
 static void addCrossingClobberColours(CFG& cfg, AnalysisManager& am, const Function* fn, RegCls file,
-                                      ColorSet all, std::unordered_map<VReg, ColorSet>& crossLost) {
-    std::unordered_map<VReg, PhysRegSet> hardClobber;
+                                      ColorSet all, VRegMap<ColorSet>& crossLost) {
+    VRegMap<PhysRegSet> hardClobber;
     computeAcrossCallClobberMasks(cfg, am, file, hardClobber, true, nullptr);
     const bool useRspColours = fn && fn->useRspAddressing;
     for (const auto& [vr, m] : hardClobber) {
@@ -590,14 +591,14 @@ static void addCrossingClobberColours(CFG& cfg, AnalysisManager& am, const Funct
 // the call (markIfCallerSaved). Counting those evicts values the colourer could seat;
 // taking the WHOLE union and dropping a full one would lose the hard forbid of a reloaded
 // piece that crosses only the refined sites.
-static std::unordered_map<VReg, ColorSet> crossingLostColours(CFG& cfg, AnalysisManager& am,
+static VRegMap<ColorSet> crossingLostColours(CFG& cfg, AnalysisManager& am,
                                                               const Function* fn,
                                                               ColorSet allGprColours,
                                                               const SsaLivenessResult& live,
                                                               const RegionalLivenessResult* regional,
                                                               uint32_t kGpr) {
     static const bool crossingFit = kSpillCrossingFit.asBool();
-    std::unordered_map<VReg, ColorSet> crossLost;
+    VRegMap<ColorSet> crossLost;
     if (!crossingFit) return crossLost;
     addCrossingClobberColours(cfg, am, fn, RegCls::Gpr, allGprColours, crossLost);
     const bool useRspColours = fn && fn->useRspAddressing;
@@ -641,9 +642,9 @@ static std::unordered_map<VReg, ColorSet> crossingLostColours(CFG& cfg, Analysis
 // seat left may be exactly the barred one. Measured on SysV's 14 GPRs: a `% 23` divisor
 // defined beside 13 resident values found RDX free and RAX/RDX forbidden. Read from
 // inphorm::operandConstraints, the table the colourer's FORBID_OPERAND mask comes from.
-static std::unordered_map<VReg, uint32_t> operandForbidSeatsOf(const CFG& cfg, const Function* fn, uint32_t kXmm) {
-    std::unordered_map<VReg, uint32_t> operandForbidSeats;
-    std::unordered_map<VReg, PhysRegSet> physForbid;
+static VRegMap<uint32_t> operandForbidSeatsOf(const CFG& cfg, const Function* fn, uint32_t kXmm) {
+    VRegMap<uint32_t> operandForbidSeats;
+    VRegMap<PhysRegSet> physForbid;
     // The vector registers counted here: 0..15. D7's 16..31 (a value held below 16) are the
     // set-fit's (setFits over crossLost), which knows the other residents may take them; as a
     // seat count against k they would evict whenever sixteen values are resident.
@@ -743,7 +744,7 @@ struct LoopSeatless {
     std::array<bool, kNumSpillClasses> cls{};
     bool wide = false;
 };
-using LoopSeatlessMap = std::unordered_map<const LoopInfo*, LoopSeatless>;
+using LoopSeatlessMap = FlatMap<const LoopInfo*, LoopSeatless>;
 
 static LoopSeatlessMap seatlessLoops(CFG& cfg, const Function* fn,
                                      const std::array<uint32_t, kNumSpillClasses>& k, AnalysisManager& am) {
@@ -853,12 +854,12 @@ static LowPressureScan scanLowPressure(CFG& cfg, const Function* fn, AnalysisMan
 
 // What the spiller knows about each value's def, taken before anything is rewritten.
 struct SpillDefs {
-    std::unordered_map<VReg, std::string> render;           // trace: each def rendered
-    std::unordered_map<VReg, size_t> useCount;              // trace: reads of each value
-    std::unordered_map<VReg, const Instruction*> defOf;     // non-phi defs (remat roots)
-    std::unordered_map<VReg, const CFGBlock*> defSite;      // where each value is defined
-    std::unordered_map<VReg, InstrVec> rematChains;         // constant-rooted recomputes
-    std::unordered_map<VReg, std::vector<RematFromLive>> liveRemat;   // recomputes from live inputs
+    VRegMap<std::string> render;           // trace: each def rendered
+    VRegMap<size_t> useCount;              // trace: reads of each value
+    VRegMap<const Instruction*> defOf;     // non-phi defs (remat roots)
+    VRegMap<const CFGBlock*> defSite;      // where each value is defined
+    VRegMap<InstrVec> rematChains;         // constant-rooted recomputes
+    VRegMap<std::vector<RematFromLive>> liveRemat;   // recomputes from live inputs
 };
 
 // Rematerialization (LLVM InlineSpiller / Briggs PLDI'92): a value whose
@@ -999,7 +1000,7 @@ public:
         for (const auto& b : cfg.blocks) {
             if (!b->reachable || !b->irBlock) continue;
             const InstrVec& ins = b->irBlock->instructions;
-            std::unordered_map<VReg, size_t> since;   // a live value -> the point it became live at
+            VRegMap<size_t> since;   // a live value -> the point it became live at
             auto look = [&](VReg v, size_t pp) {
                 const auto it = since.find(v);
                 const bool live = isLiveAt(b.get(), pp, v);
@@ -1043,8 +1044,8 @@ public:
     bool takeOut(const std::vector<VReg>& members, size_t& peak) {
         peak = static_cast<size_t>(seats_.largest());
         if (peak == 0) return false;
-        const std::unordered_set<VReg> out(members.begin(), members.end());
-        std::unordered_set<VReg> roots;
+        const VRegSet out(members.begin(), members.end());
+        VRegSet roots;
         for (VReg m : members)
             if (live_.count(m)) roots.insert(rootOf(m));
         // A seat is freed where none of the value's other copies is live. Their ranges lie
@@ -1079,7 +1080,7 @@ private:
     }
 
     // Where a copy in `copies` and not in `without` is live.
-    std::vector<PointRange> rangesOf(const std::vector<VReg>& copies, const std::unordered_set<VReg>& without) const {
+    std::vector<PointRange> rangesOf(const std::vector<VReg>& copies, const VRegSet& without) const {
         std::vector<PointRange> rs;
         for (VReg v : copies)
             if (!without.count(v)) rs.insert(rs.end(), live_.at(v).begin(), live_.at(v).end());
@@ -1104,8 +1105,8 @@ private:
     }
 
     const ifrules::CopyValues* values_;
-    std::unordered_map<VReg, std::vector<PointRange>> live_;   // each confined value's points
-    std::unordered_map<VReg, std::vector<VReg>> held_;         // a value -> its copies in registers
+    VRegMap<std::vector<PointRange>> live_;   // each confined value's points
+    VRegMap<std::vector<VReg>> held_;         // a value -> its copies in registers
     PointCounts seats_;
 };
 
@@ -1126,11 +1127,11 @@ private:
 // `isLiveAt(B, pp, v)` is the spiller's liveness, `splittableAt(B, i, v)` whether v can be
 // recomputed right after the call at (B, i).
 template <class LiveAt, class Splittable>
-static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
+static VRegSet approveCallSplits(CFG& cfg, AnalysisManager& am,
                                                   const VRegSet& confined, const ifrules::CopyValues& values,
-                                                  const std::unordered_map<VReg, std::vector<RematFromLive>>& liveRemat,
+                                                  const VRegMap<std::vector<RematFromLive>>& liveRemat,
                                                   LiveAt isLiveAt, Splittable splittableAt) {
-    std::unordered_set<VReg> splitApproved;
+    VRegSet splitApproved;
     struct CallSite { CFGBlock* B; size_t i; double freq; std::vector<VReg> across; };
     std::vector<CallSite> callSites;
     am.getResult<BlockFrequencyAnalysis>(cfg);
@@ -1163,9 +1164,9 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
     // the calls leaves it (an -O0 copy `movsd x139, x138` crosses beside its source), so the
     // copies are split together or not at all, at the sum of their recomputes.
     struct ValueCand { double cost = 0.0; bool ok = true; std::vector<VReg> members; };
-    std::unordered_map<VReg, ValueCand> byValue;
+    VRegMap<ValueCand> byValue;
     struct Crossing { double cost = 0.0; bool ok = true; };
-    std::unordered_map<VReg, Crossing> crossings;
+    VRegMap<Crossing> crossings;
     for (const CallSite& cs : callSites)
         for (VReg v : cs.across) {
             Crossing& c = crossings.try_emplace(v, Crossing{0.0, liveRemat.count(v) > 0}).first->second;
@@ -1208,8 +1209,8 @@ static std::unordered_set<VReg> approveCallSplits(CFG& cfg, AnalysisManager& am,
 // idiom's runtime byte), recomputable from `g` where g is still resident --
 // remat from a live input, as liveRemat is for GPRs, so it lengthens no live
 // range. Copies: defOf's pointers go stale in the sweep.
-static std::unordered_map<VReg, InstrVec> ymmBroadcastsOfGpr(const Function* fn, const SpillDefs& d) {
-    std::unordered_map<VReg, InstrVec> ymmFromGpr;
+static VRegMap<InstrVec> ymmBroadcastsOfGpr(const Function* fn, const SpillDefs& d) {
+    VRegMap<InstrVec> ymmFromGpr;
     for (auto& [v, in] : d.defOf) {
         if ((in->op != Op::VPBROADCASTB_RR && in->op != Op::VPBROADCASTW_RR) || !widerThanXmm(fn->typeOf(v).bytes) || d.rematChains.count(v))
             continue;
@@ -1229,8 +1230,8 @@ static std::unordered_map<VReg, InstrVec> ymmBroadcastsOfGpr(const Function* fn,
 // answers "same class?"; the compatibility check needs to ENUMERATE a class, so the
 // membership is carried rather than recovered by scanning every vreg for each query.
 struct PhiSlotClasses {
-    std::unordered_map<VReg, VReg> parent;
-    std::unordered_map<VReg, std::vector<VReg>> members;   // keyed by representative
+    VRegMap<VReg> parent;
+    VRegMap<std::vector<VReg>> members;   // keyed by representative
 
     VReg find(VReg v) {
         auto it = parent.find(v);
@@ -1388,8 +1389,8 @@ static bool isBackEdgeOperand(const CFGBlock* S, size_t pi) {
 // ENTRY-edge input arrives once per loop entry and `connect` reloads it on that edge.
 // Propagating from it would put a loop's IV in memory because its START was spilled,
 // reloaded every iteration.
-static std::unordered_map<VReg, VReg> backEdgePhiInputs(const CFG& cfg) {
-    std::unordered_map<VReg, VReg> phiInputToResult;
+static VRegMap<VReg> backEdgePhiInputs(const CFG& cfg) {
+    VRegMap<VReg> phiInputToResult;
     for (auto& blkPtr : cfg.blocks) {
         if (!blkPtr->reachable || !blkPtr->irBlock) continue;
         for (const Instruction& I : blkPtr->irBlock->instructions) {
@@ -1426,8 +1427,8 @@ static bool spillPolicyApplies(const Function* fn) {
 // memory-residency cost model -- computed once, so a cost comparison always compares like
 // with like. BFI when `useBfi`,
 // else 10^loop-depth.
-static std::unordered_map<const CFGBlock*, double> spillBlockFrequencies(const CFG& cfg, bool useBfi) {
-    std::unordered_map<const CFGBlock*, double> blockFreq;
+static FlatMap<const CFGBlock*, double> spillBlockFrequencies(const CFG& cfg, bool useBfi) {
+    FlatMap<const CFGBlock*, double> blockFreq;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         double f;
@@ -1467,8 +1468,8 @@ static std::unordered_map<const CFGBlock*, double> spillBlockFrequencies(const C
 // computed in the memory-residency cost model, NOT here --
 // this weight stays one-sided because its consumers are rankings.
 template <class FreqOf>
-static std::unordered_map<VReg, double> spillRefWeights(const CFG& cfg, FreqOf freqOf) {
-    std::unordered_map<VReg, double> refWeight;
+static VRegMap<double> spillRefWeights(const CFG& cfg, FreqOf freqOf) {
+    VRegMap<double> refWeight;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         const double f = freqOf(blk.get());
@@ -1502,9 +1503,9 @@ struct BeladyHeaderPhis { VRegSet results, inputs, pure; };
 // `purePhiOperandsOf(header)` is the spiller's pure-phi-operand test.
 template <class PurePhiOperandsOf>
 static void scanSpillLoops(CFG& cfg, PurePhiOperandsOf purePhiOperandsOf,
-                           std::unordered_map<size_t, VRegSet>& usedInLoopByHeader,
-                           std::unordered_map<size_t, VRegSet>& definedInLoopByHeader,
-                           std::unordered_map<size_t, BeladyHeaderPhis>& headerPhiInfo) {
+                           FlatMap<size_t, VRegSet>& usedInLoopByHeader,
+                           FlatMap<size_t, VRegSet>& definedInLoopByHeader,
+                           FlatMap<size_t, BeladyHeaderPhis>& headerPhiInfo) {
     for (auto& Lp : cfg.loops) {
         LoopInfo* L = Lp.get();
         if (!L->header || !L->header->reachable) continue;
@@ -1549,11 +1550,11 @@ struct LoopRegionCosts { double spillInside, spillOutside, moveBetween, memLoad;
 // non-candidate count, `k` the class budget.
 static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand, uint32_t k,
                                   const Function* fn, PhiSlotClasses& phiSlots, const VRegSet& cand,
-                                  const std::unordered_map<VReg, double>& readWeight,
+                                  const VRegMap<double>& readWeight,
                                   const LoopRegionCosts& border, const CalleeSeats& callee,
                                   bool seatless, const SsaLivenessResult& liveness,
                                   const RegionalLivenessResult* regional,
-                                  std::unordered_map<const LoopInfo*, std::unordered_set<VReg>>& loopPinnedClass) {
+                                  FlatMap<const LoopInfo*, VRegSet>& loopPinnedClass) {
     // Grouped by phi CONGRUENCE CLASS, not by SSA name.
     //
     // A loop-carried variable is a WEB of names (the phi result plus
@@ -1567,7 +1568,7 @@ static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand
     //
     // The slot class is the right key and is already the one the
     // spill SLOT uses: same slot means same class.
-    std::unordered_map<VReg, VRegList> byClass;
+    VRegMap<VRegList> byClass;
     for (VReg v : cand)
         if (classifyVreg(v, fn) == c) byClass[phiSlots.find(v)].push_back(v);
     VRegList by;
@@ -1715,11 +1716,11 @@ static VRegSet chooseLoopResident(const LoopInfo* L, RegClass c, uint32_t demand
 static void decideLoopStableResidency(
         CFG& cfg, const Function* fn, const SsaLivenessResult& liveness,
         const RegionalLivenessResult* regional, bool useBfi, PhiSlotClasses& phiSlots,
-        const std::unordered_map<size_t, BeladyHeaderPhis>& headerPhiInfo, uint32_t kGpr,
+        const FlatMap<size_t, BeladyHeaderPhis>& headerPhiInfo, uint32_t kGpr,
         uint32_t kXmm, const std::array<CalleeSeats, kNumSpillClasses>& callee,
         const LoopSeatlessMap& loopSeatless, const VRegSet& xmmBelow16,
-        std::unordered_map<const LoopInfo*, BeladyWSet>& loopPinned,
-        std::unordered_map<const LoopInfo*, std::unordered_set<VReg>>& loopPinnedClass) {
+        FlatMap<const LoopInfo*, BeladyWSet>& loopPinned,
+        FlatMap<const LoopInfo*, VRegSet>& loopPinnedClass) {
     // Per-class READ weight: the references that would cost an actual LOAD
     // if the value lived in memory, as opposed to self-updates that fold.
     // Computed only under the gate -- it walks every instruction of the
@@ -1737,7 +1738,7 @@ static void decideLoopStableResidency(
     // Measured, it is not an improvement over refWeight (84 against 82
     // instructions, equal stack refs on callpress's inner loop): the lever is
     // not which candidates are chosen.
-    std::unordered_map<VReg, double> readWeight;
+    VRegMap<double> readWeight;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         double f = useBfi
@@ -1791,7 +1792,7 @@ static void decideLoopStableResidency(
         // since `demand` counts only NON-candidates that deflates demand,
         // over-committing the budget to values that are not carried at all.
         {
-            std::unordered_set<const CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
+            FlatSet<const CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
             VRegSet headerLive, latchLive;
             auto add = [](VRegSet& s) {
                 return [&s](VReg vv) { if (x64::isVirtualReg(vv)) s.insert(vv); };
@@ -1847,7 +1848,7 @@ static void decideLoopStableResidency(
         //   move_between  = regMove * (entry + exit)
         double entryFreq = 0.0, exitFreq = 0.0;
         {
-            std::unordered_set<const CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
+            FlatSet<const CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
             for (CFGBlock* LB : L->blocks) {
                 if (!LB || !LB->reachable) continue;
                 for (CFGBlock* P : LB->predecessors)
@@ -1909,9 +1910,9 @@ static void decideLoopStableResidency(
 // each loop's memory cost per class, and what a register inside the loop costs at its border.
 struct MemResidencyCosts {
     VRegSet costResident;
-    std::unordered_map<size_t, std::unordered_map<VReg, double>> memCostInLoop;   // by header id
-    std::unordered_map<size_t, double> loopBorderCost;                             // by header id
-    std::unordered_map<VReg, VReg> costClassOf;                                    // member -> rep
+    FlatMap<size_t, VRegMap<double>> memCostInLoop;   // by header id
+    FlatMap<size_t, double> loopBorderCost;                             // by header id
+    VRegMap<VReg> costClassOf;                                    // member -> rep
 };
 
 // The scale is gcc's, and the two constants are not free parameters.
@@ -1935,8 +1936,8 @@ static constexpr double kAllowsMemDiscount = 1.0;
 // so reading widths from defOf would report "unknown" for exactly the
 // population this model is about, and every one of their uses would
 // price as a real load whatever the opcode allows.
-static std::unordered_map<VReg, uint8_t> vregWidths(CFG& cfg) {
-    std::unordered_map<VReg, uint8_t> vregSize;
+static VRegMap<uint8_t> vregWidths(CFG& cfg) {
+    VRegMap<uint8_t> vregSize;
     std::vector<const Instruction*> phiDefs;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
@@ -1965,7 +1966,7 @@ static std::unordered_map<VReg, uint8_t> vregWidths(CFG& cfg) {
     return vregSize;
 }
 
-static uint8_t widthOf(const std::unordered_map<VReg, uint8_t>& vregSize, VReg v) {
+static uint8_t widthOf(const VRegMap<uint8_t>& vregSize, VReg v) {
     auto it = vregSize.find(v);
     return it == vregSize.end() ? 0 : it->second;
 }
@@ -1975,9 +1976,9 @@ static uint8_t widthOf(const std::unordered_map<VReg, uint8_t>& vregSize, VReg v
 // separate "the opcode does not take a memory operand" from "it would, but the widths
 // disagree" -- and those need opposite fixes.
 struct MemCostTally {
-    std::unordered_map<VReg, double> memCost;
-    std::unordered_map<VReg, uint32_t> foldedUses, loadedUses;
-    std::unordered_map<VReg, uint32_t> widthBlocked;
+    VRegMap<double> memCost;
+    VRegMap<uint32_t> foldedUses, loadedUses;
+    VRegMap<uint32_t> widthBlocked;
 };
 
 // Accumulated onto the class rep, so a web pays for every reference any
@@ -1985,9 +1986,9 @@ struct MemCostTally {
 // that disappears when the web goes to memory (both ends are the same
 // slot), so it is charged nothing.
 template <class FreqOf>
-static void tallyMemCosts(CFG& cfg, FreqOf freqOf, const std::unordered_map<VReg, VReg>& congruence,
-                          const std::unordered_map<VReg, uint8_t>& vregSize,
-                          std::unordered_map<size_t, std::unordered_map<VReg, double>>& memCostInLoop,
+static void tallyMemCosts(CFG& cfg, FreqOf freqOf, const VRegMap<VReg>& congruence,
+                          const VRegMap<uint8_t>& vregSize,
+                          FlatMap<size_t, VRegMap<double>>& memCostInLoop,
                           MemCostTally& t) {
     auto& [memCost, foldedUses, loadedUses, widthBlocked] = t;
     // A value in no phi/COPY web is its own class of one.
@@ -2132,21 +2133,21 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
                                      LoopEntryFreq loopEntryFreq, const VRegSet& acrossCallGpr,
                                      const VRegSet& acrossCallXmm, CalleeDemand gprDemand,
                                      CalleeDemand xmmDemand, const VRegSet& unspillable,
-                                     const std::unordered_map<VReg, InstrVec>& rematChains,
+                                     const VRegMap<InstrVec>& rematChains,
                                      const VRegSet* forcedSpill,
-                                     const std::unordered_map<VReg, std::string>& defRender,
+                                     const VRegMap<std::string>& defRender,
                                      MemResidencyCosts& out) {
     VRegSet& costResident = out.costResident;
     auto& memCostInLoop = out.memCostInLoop;
     auto& loopBorderCost = out.loopBorderCost;
     auto& costClassOf = out.costClassOf;
-        std::unordered_map<VReg, VReg> congruence;    // member -> class rep
+        VRegMap<VReg> congruence;    // member -> class rep
         // Phis only: those are the values the slot classes below actually give
         // one slot, and so the only ones an in-class reference costs nothing.
         buildCongruenceClasses(cfg, /*joinCopies=*/false, congruence);
-        std::unordered_map<VReg, std::vector<VReg>> classMembers;
+        VRegMap<std::vector<VReg>> classMembers;
         for (const auto& [v, rep] : congruence) classMembers[rep].push_back(v);
-        const std::unordered_map<VReg, uint8_t> vregSize = vregWidths(cfg);
+        const VRegMap<uint8_t> vregSize = vregWidths(cfg);
         auto sizeOf = [&](VReg v) -> uint8_t { return widthOf(vregSize, v); };
         costClassOf = congruence;
         MemCostTally tally;
@@ -2265,7 +2266,7 @@ static void runMemResidencyCostModel(CFG& cfg, const Function* fn, FreqOf freqOf
         // together, so they go to memory together, at the sum of their memory costs, or not
         // at all -- and not at all if one of them is ineligible.
         struct ValueGroup { double mem = 0.0; bool ok = true; std::vector<VReg> reps; };
-        std::unordered_map<VReg, size_t> groupOfRoot;
+        VRegMap<size_t> groupOfRoot;
         std::vector<ValueGroup> groups;
         for (VReg rep : reps) {
             if (!(regCostOf(rep) > 0.0)) continue;   // not across a call: no register to free
@@ -2383,7 +2384,7 @@ struct BeladyRun {
     const MemPinCandidates*& memPinCandidates_;
     VRegSet& dynamicPinned_;
     VRegToVReg& freshToOrig_;
-    std::unordered_map<VReg, int32_t>& entryLiveInSpillSlots_;
+    VRegMap<int32_t>& entryLiveInSpillSlots_;
 
     BeladyRun(BeladySpiller& s, CFG& c, AnalysisManager& a)
         : spiller(s), cfg(c), am(a), k_gpr_(s.k_gpr_), k_xmm_(s.k_xmm_), k_mask_(s.k_mask_),
@@ -2401,7 +2402,7 @@ struct BeladyRun {
     // ---- what the setup reads off the function (see run for each) ----
     std::optional<cfg_pass_timer::Scope> tempPhase;   // TEMP-BELADY-PHASES
     Function* fn = cfg.function;
-    std::unordered_map<const LoopInfo*, int64_t> provenTrips;
+    FlatMap<const LoopInfo*, int64_t> provenTrips;
     std::shared_ptr<SsaLivenessResult> liveness;
     const RegionalLivenessResult* regional = nullptr;
     NextUseDistanceAnalysis nud;        // built lazily, by ensureNud
@@ -2420,69 +2421,69 @@ struct BeladyRun {
     // (crossingLostColours), a vector value's 16..31 at a 32-register target when it must
     // stay below 16 (InstrAccess::vecOperandBelow16). One map: the two files' values never
     // share a number.
-    std::unordered_map<VReg, ColorSet> crossLost;
+    VRegMap<ColorSet> crossLost;
     bool xmmBelow16 = false;            // some vector value is held below 16 on a 32-register file
     VRegSet xmmBelow16Values;           // which ones (InstrAccess::vecValuesBelow16)
     std::vector<ColorSet> hallAllowed;  // setFits' scratch
-    std::unordered_map<VReg, uint32_t> operandForbidSeats;
+    VRegMap<uint32_t> operandForbidSeats;
     uint32_t lowPeakGpr = 0, lowPeakXmm = 0;
     // The low-pressure scan's verdict, for the fast path `run` takes once the cost model
     // (in prescanLoops) has had its say.
     bool lowPressureRun = false;
     bool ymmFn = false;
     SpillDefs spillDefs;
-    const std::unordered_map<VReg, std::string>& defRender = spillDefs.render;
-    const std::unordered_map<VReg, size_t>& debugUseCount = spillDefs.useCount;
-    const std::unordered_map<VReg, const CFGBlock*>& defSiteBlock = spillDefs.defSite;
-    std::unordered_map<VReg, InstrVec>& rematChains = spillDefs.rematChains;
-    const std::unordered_map<VReg, std::vector<RematFromLive>>& liveRematDef = spillDefs.liveRemat;
+    const VRegMap<std::string>& defRender = spillDefs.render;
+    const VRegMap<size_t>& debugUseCount = spillDefs.useCount;
+    const VRegMap<const CFGBlock*>& defSiteBlock = spillDefs.defSite;
+    VRegMap<InstrVec>& rematChains = spillDefs.rematChains;
+    const VRegMap<std::vector<RematFromLive>>& liveRematDef = spillDefs.liveRemat;
     size_t numLiveRemats = 0;
     size_t numCallSplits = 0;
-    std::unordered_map<size_t, std::unordered_set<VReg>> liveOutOf;   // inLiveOut's cache
-    std::unordered_set<VReg> splitApproved;
-    std::unordered_map<VReg, InstrVec> ymmFromGpr;
+    FlatMap<size_t, VRegSet> liveOutOf;   // inLiveOut's cache
+    VRegSet splitApproved;
+    VRegMap<InstrVec> ymmFromGpr;
     PreSpillSnapshot preSpillIr;
     bool verifyRecon = false;
     VRegToVReg& freshToOrig = freshToOrig_;
     VRegSet unspillable;
     PhiSlotClasses phiSlots;
-    std::unordered_map<VReg, int32_t> slotOf;
+    VRegMap<int32_t> slotOf;
     int32_t nextSlot = 0;
     std::optional<VRegMinter> rematMinter;
     // The set of vregs that live in memory at some point (see run).
     VRegSet spilled;
-    std::unordered_map<VReg, VReg> phiInputToResult;
-    std::unordered_map<VReg, std::string> spillWhy;
-    std::unordered_map<VReg, const CFGBlock*> droppedAt;
+    VRegMap<VReg> phiInputToResult;
+    VRegMap<std::string> spillWhy;
+    VRegMap<const CFGBlock*> droppedAt;
     bool newPolicyHere = false;
     bool eagerPhiSpill = false;
     bool storeAtDrop = false;
-    std::unordered_map<VReg, std::unordered_set<size_t>> droppedPlacingPhis;
+    VRegMap<FlatSet<size_t>> droppedPlacingPhis;
     using WSet = BeladyWSet;
     std::vector<WSet> Wentry, Wexit;
-    std::unordered_map<size_t, VRegSet> regionDropped;
-    std::unordered_map<size_t, std::vector<LoopInfo*>> exitOfLoops;
+    FlatMap<size_t, VRegSet> regionDropped;
+    FlatMap<size_t, std::vector<LoopInfo*>> exitOfLoops;
     std::vector<bool> visited;
     std::vector<InstrVec> sweptIr;      // each block's rewrite, applied after the sweep
     bool useBfi = false;
-    std::unordered_map<const CFGBlock*, double> blockFreq;
-    std::unordered_map<VReg, double> refWeight;
+    FlatMap<const CFGBlock*, double> blockFreq;
+    VRegMap<double> refWeight;
     MemResidencyCosts memCosts;
     VRegSet& costResident = memCosts.costResident;
-    std::unordered_map<size_t, std::unordered_map<VReg, double>>& memCostInLoop = memCosts.memCostInLoop;
-    std::unordered_map<size_t, double>& loopBorderCost = memCosts.loopBorderCost;   // by header id
-    std::unordered_map<VReg, VReg>& costClassOf = memCosts.costClassOf;            // member -> rep
+    FlatMap<size_t, VRegMap<double>>& memCostInLoop = memCosts.memCostInLoop;
+    FlatMap<size_t, double>& loopBorderCost = memCosts.loopBorderCost;   // by header id
+    VRegMap<VReg>& costClassOf = memCosts.costClassOf;            // member -> rep
     const bool costModelOn = kMemCostModel.asBool() && memCostModelApplies(fn);
     const bool costRegionDropsOn = costModelOn && kMemCostRegionDrops.asBool();
-    std::unordered_map<size_t, VRegSet> usedInLoopByHeader;
-    std::unordered_map<size_t, VRegSet> definedInLoopByHeader;
-    std::unordered_map<size_t, BeladyHeaderPhis> headerPhiInfo;
-    std::unordered_map<const LoopInfo*, WSet> loopPinned;
-    std::unordered_map<const LoopInfo*, std::unordered_set<VReg>> loopPinnedClass;
-    std::unordered_map<uint64_t, bool> coldMemo;   // usedOnlyInColdBlocks' memo
+    FlatMap<size_t, VRegSet> usedInLoopByHeader;
+    FlatMap<size_t, VRegSet> definedInLoopByHeader;
+    FlatMap<size_t, BeladyHeaderPhis> headerPhiInfo;
+    FlatMap<const LoopInfo*, WSet> loopPinned;
+    FlatMap<const LoopInfo*, VRegSet> loopPinnedClass;
+    FlatMap<uint64_t, bool> coldMemo;   // usedOnlyInColdBlocks' memo
     const bool preferReadonlyVictim = kSpillPreferReadonly.asBool();
-    std::unordered_map<VReg, VReg> rmwClassOf;
-    std::unordered_map<VReg, std::unordered_set<const LoopInfo*>> rmwUpdateLoops;
+    VRegMap<VReg> rmwClassOf;
+    VRegMap<FlatSet<const LoopInfo*>> rmwUpdateLoops;
     const bool coldTrace = kColdFreqTrace.asBool();
     std::optional<LoopHotness> hotness;
     bool ymmSplittable = false;
@@ -2490,34 +2491,34 @@ struct BeladyRun {
     std::vector<uint32_t> blockMaxWg;
 
     // ---- after the sweep (see each step) ----
-    std::unordered_map<VReg, CFGBlock*> defBlockOf;     // each spilled value's def block
+    VRegMap<CFGBlock*> defBlockOf;     // each spilled value's def block
     VRegSet phiResultVregs;
     std::set<std::pair<const CFGBlock*, VReg>> entryEdgeReloads;   // (pred, operand)
     VRegList deferredStores;
     VRegSet deferredSet;   // the same values, for lookup
     struct DropEdge { CFGBlock* P; CFGBlock* S; };
-    std::unordered_map<VReg, std::vector<DropEdge>> dropEdgesOf;
+    VRegMap<std::vector<DropEdge>> dropEdgesOf;
     std::map<std::pair<size_t, size_t>, double> origEdgeCost;   // (pred id, succ id)
-    std::unordered_map<CFGBlock*, InstrVec> edgeReloads;
-    std::unordered_set<uint64_t> edgeReloadDone;  // (p->id << 32) | v
+    FlatMap<CFGBlock*, InstrVec> edgeReloads;
+    FlatSet<uint64_t> edgeReloadDone;  // (p->id << 32) | v
     const bool splitCriticalReloads = kSpillReloadsOnEdge.asBool();
     struct EdgeCode { CFGBlock* pred = nullptr; CFGBlock* succ = nullptr; InstrVec code; };
     std::map<std::pair<size_t, size_t>, EdgeCode> criticalEdgeCode;
     std::set<std::tuple<size_t, size_t, VReg>> criticalEdgeDone;
-    std::unordered_map<VReg, std::vector<CFGBlock*>> connectReloadedAt;
-    std::unordered_map<const LoopInfo*, uint32_t> loopPeakG, loopPeakX, loopHeldG, loopHeldX;
+    VRegMap<std::vector<CFGBlock*>> connectReloadedAt;
+    FlatMap<const LoopInfo*, uint32_t> loopPeakG, loopPeakX, loopHeldG, loopHeldX;
     bool reloadAvailableAt(CFGBlock* p, VReg v);
     bool heldAtEntry(const CFGBlock* B, VReg v);
     bool wexitHas(CFGBlock* P, RegClass c, VReg v) { return Wexit[P->id].has(c, v); }
     bool residencyHoldFits(CFGBlock* p, RegClass c);
     void needReloadOnEdge(CFGBlock* p, VReg v, CFGBlock* succ, bool force);
 
-    using DefSites = std::unordered_map<VReg, std::pair<CFGBlock*, size_t>>;
+    using DefSites = VRegMap<std::pair<CFGBlock*, size_t>>;
 
     // ---- step 4b, store at drop (see storeAtDrops) ----
     size_t nOrig = 0;   // the blocks before connect minted any
     struct Site { CFGBlock* B; size_t idx; };
-    std::unordered_map<VReg, std::vector<Site>> dropStores;
+    VRegMap<std::vector<Site>> dropStores;
     // The must-analysis for one value: the stores it places on current edges (Q, S), the
     // drop stores it finds never needed, and what the plan costs.
     struct Plan {
@@ -2529,15 +2530,15 @@ struct BeladyRun {
     // another store into the slot, or a new value of v (a def, a phi), makes it stale.
     enum class SlotEv { Read, Store, Stale };
     struct SlotEvent { size_t idx; SlotEv ev; };
-    using SlotEvents = std::unordered_map<size_t, std::vector<SlotEvent>>;   // per block id
+    using SlotEvents = FlatMap<size_t, std::vector<SlotEvent>>;   // per block id
     // Every instruction that can be a slot event of a deferred value, indexed once: the
     // analysis reads these lists instead of every instruction. Nothing between the index
     // and the commit changes the IR, so the index stays exact.
     struct PhiUse { CFGBlock* B; size_t j; };
     struct SpillAt { Site at; VReg value; };
-    std::unordered_map<VReg, std::vector<Site>> readsOf, storesOf, defsOf;
-    std::unordered_map<VReg, std::vector<PhiUse>> phiUsesOf;
-    std::unordered_map<int32_t, std::vector<SpillAt>> spillsBySlot;
+    VRegMap<std::vector<Site>> readsOf, storesOf, defsOf;
+    VRegMap<std::vector<PhiUse>> phiUsesOf;
+    FlatMap<int32_t, std::vector<SpillAt>> spillsBySlot;
     // A plan variant whose stores inside `roots` move onto those loops' entry edges: the
     // drop stores (`absent`, left out of the events) and drop edges inside them go.
     struct ForeignHoist {
@@ -2574,8 +2575,8 @@ struct BeladyRun {
     std::vector<const LoopInfo*> foreignLoops(VReg v, const Plan& plan, const LoopInfo* ld);
     bool hoistOutOfForeignLoops(VReg v, const std::vector<const LoopInfo*>& roots,
                                 const LoopInfo* ld, Plan& out, std::string& why);
-    std::unordered_map<VReg, Plan> planDropStores(VRegSet& atDef, const DefSites& defsNow);
-    void commitDropStores(const std::unordered_map<VReg, Plan>& plans, const DefSites& defsNow);
+    VRegMap<Plan> planDropStores(VRegSet& atDef, const DefSites& defsNow);
+    void commitDropStores(const VRegMap<Plan>& plans, const DefSites& defsNow);
 
     // ---- one block of the sweep (sweepBlock) ----
     // The block's working sets, its rewrite, the live values the current eviction took out
@@ -2597,12 +2598,12 @@ struct BeladyRun {
         const VRegSet& usedHere;
         const VRegSet& definedHere;
         const BeladyHeaderPhis& hpi;
-        std::unordered_map<VReg, bool> notHeldMemo;
+        VRegMap<bool> notHeldMemo;
         bool transitDropOK = false;
         int peakG = 0, peakGCallee = 0, peakX = 0;
         bool xmmTransitDropOK = false;
         int regionExcess = 0;
-        std::unordered_set<VReg> quantizedTransitDrop, costRegionDrop;
+        VRegSet quantizedTransitDrop, costRegionDrop;
     };
     const bool keepInvariantTransit = kKeepInvariantTransit.asBool();
     void noteMaxG(CFGBlock* B, size_t n);
@@ -2698,7 +2699,7 @@ struct BeladyRun {
     DefSites firstDefSites();
     static size_t storeAfterDefAt(const CFGBlock* b, size_t defIdx);
     struct PendingStore { size_t pos; Instruction instr; };
-    using PendingStores = std::unordered_map<CFGBlock*, std::vector<PendingStore>>;
+    using PendingStores = FlatMap<CFGBlock*, std::vector<PendingStore>>;
     static void insertPending(PendingStores& pending);
     std::string defText(VReg v);
     double freqOf(const CFGBlock* b);
@@ -2710,7 +2711,7 @@ struct BeladyRun {
     bool isForced(VReg v) { return forcedWhy(v) != nullptr; }
     void promoteOnEvict(VReg victim);
     bool writtenInLoop(VReg v, const LoopInfo* L);
-    const std::unordered_set<size_t>& hotBlocksOf(LoopInfo* L) { return hotness->hotBlocksOf(L); }
+    const FlatSet<size_t>& hotBlocksOf(LoopInfo* L) { return hotness->hotBlocksOf(L); }
     bool usedOnlyInColdBlocks(VReg v, LoopInfo* L0);
     bool hotInEnclosingLoop(VReg v, LoopInfo* L) { return hotness->hotInEnclosingLoop(v, L); }
     bool rematCheap(VReg v) const;
@@ -2728,7 +2729,7 @@ struct BeladyRun {
     // copy pair whose guard edge reloads the copy: one value too many for the file).
     struct CopyOf { VReg src; const CFGBlock* block; };
     ifrules::CopyValues seatValues;
-    std::unordered_map<VReg, CopyOf> copyParent;
+    VRegMap<CopyOf> copyParent;
     // By block id: whether copyParent records a copy made in that block. Built with it and never
     // changed, since the sweep only grows `reinstanced`, which can cut a chain but not make one:
     // in a block without copies every value is its own seat (seatKey(v, B) == v).
@@ -2736,7 +2737,7 @@ struct BeladyRun {
     bool copiesIn(const CFGBlock* B) const { return B->id < blockHasCopy.size() && blockHasCopy[B->id]; }
     // seatsOf's distinct keys, reused across calls so counting them allocates nothing.
     mutable VRegList seatScratch;
-    std::unordered_set<VReg> reinstanced;
+    VRegSet reinstanced;
     bool seatsByValue = false;
     VReg seatKey(VReg v, const CFGBlock* B) const;
     uint32_t seatsOf(const VRegSet& W, const CFGBlock* B) const;
@@ -2814,7 +2815,7 @@ bool BeladyRun::lowPressureNoOp() {
 bool BeladyRun::inLiveOut(const CFGBlock* blk, VReg v) {
     auto it = liveOutOf.find(blk->id);
     if (it == liveOutOf.end()) {
-        std::unordered_set<VReg> s;
+        VRegSet s;
         forEachLiveOutVReg(*liveness, regional, blk, [&](VReg x) { s.insert(x); });
         it = liveOutOf.emplace(blk->id, std::move(s)).first;
     }
@@ -3111,7 +3112,7 @@ bool BeladyRun::usedOnlyInColdBlocks(VReg v, LoopInfo* L0) {
     VRegList uses;
     for (LoopInfo* L = L0; L; L = L->parent) {
         if (L->backEdgeSources.empty()) continue;
-        const std::unordered_set<size_t>& hot = hotBlocksOf(L);
+        const FlatSet<size_t>& hot = hotBlocksOf(L);
         bool anyUse = false, anyHot = false;
         for (CFGBlock* LB : L->blocks) {
             bool isHot = hot.count(LB->id) != 0;
@@ -3349,7 +3350,7 @@ void BeladyRun::needReloadOnEdge(CFGBlock* p, VReg v, CFGBlock* succ, bool force
     if (succ) {
         // First reader at or below succ, breadth-first so the nearest one wins.
         std::vector<const CFGBlock*> work{succ};
-        std::unordered_set<size_t> seen{succ->id};
+        FlatSet<size_t> seen{succ->id};
         for (size_t qi = 0; qi < work.size() && !useBlk; ++qi) {
             const CFGBlock* b = work[qi];
             if (b->irBlock) {
@@ -3754,7 +3755,7 @@ std::optional<bool> BeladyRun::setUp() {
     if (rematFromLive && !liveRematDef.empty())
         for (const VRegSet* confined : std::array<const VRegSet*, 2>{&acrossCallGpr, &acrossCallXmm}) {
             if (confined->empty()) continue;
-            const std::unordered_set<VReg> approved = approveCallSplits(
+            const VRegSet approved = approveCallSplits(
                 cfg, am, *confined, seatValues, liveRematDef,
                 [this](const CFGBlock* b, size_t pp, VReg v) { return isLiveAt(b, pp, v); },
                 [this](CFGBlock* b, size_t i, VReg v) { return splittableAt(b, i, v); });
@@ -4436,7 +4437,7 @@ void BeladyRun::quantizedTransitDrops(HeaderEntry& h, CFGBlock* B) {
                 // would both tie and the order would be whatever `std::sort` left.
                 if (!cands.empty()) ensureNud();
                 const double entryF = loopEntryFreq(B->loop);
-                std::unordered_map<VReg, double> restoreFreq;
+                VRegMap<double> restoreFreq;
                 for (VReg v : cands) {
                     const LoopInfo* outer = B->loop;
                     double f = -1.0;
@@ -5829,8 +5830,8 @@ void BeladyRun::writeBackAndSpillPhis() {
     static const bool entryEdgeReload = kBeladyEntryEdgeReload.asBool();
     tempPhase.reset(); tempPhase.emplace("Belady::F.phiSpill");   // TEMP-BELADY-PHASES
     std::vector<std::pair<VReg, VReg>> toSpill;   // (phi result, the input not resident)
-    std::unordered_map<size_t, uint32_t> pendingGpr, pendingXmm, pendingMask;   // per pred id
-    auto pendingOf = [&](RegClass c) -> std::unordered_map<size_t, uint32_t>& {
+    FlatMap<size_t, uint32_t> pendingGpr, pendingXmm, pendingMask;   // per pred id
+    auto pendingOf = [&](RegClass c) -> FlatMap<size_t, uint32_t>& {
         return c == RegClass::XMM ? pendingXmm : c == RegClass::MASK ? pendingMask : pendingGpr;
     };
     for (auto& blkPtr : cfg.blocks) {
@@ -5976,7 +5977,7 @@ void BeladyRun::restoreRegionBorders() {
                     bool useful = false;
                     std::vector<CFGBlock*> work{H};
                     std::vector<CFGBlock*> entryOnly, entryAndExit;   // what to drop
-                    std::unordered_set<size_t> seen{H->id};
+                    FlatSet<size_t> seen{H->id};
                     for (size_t wi = 0; wi < work.size() && !useful; ++wi) {
                         CFGBlock* B = work[wi];
                         // First event on `v` in B: a READ (residency used) or a
@@ -6081,7 +6082,7 @@ void BeladyRun::hoistFreeConstants() {
         // a loop to its preheader) and marks transit values spilled, whose stores step 3
         // emits later, so no count changes from one loop to the next (recounting per loop
         // would be loops x instructions).
-        std::unordered_map<VReg, uint32_t> defCount;
+        VRegMap<uint32_t> defCount;
         for (auto& blk : cfg.blocks) {
             if (!blk->reachable || !blk->irBlock) continue;
             for (const Instruction& I : blk->irBlock->instructions) {
@@ -6160,7 +6161,7 @@ void BeladyRun::hoistFreeConstants() {
             };
             std::vector<VReg> transit;
             {
-                std::unordered_set<VReg> rdefs, ruses;
+                VRegSet rdefs, ruses;
                 collectRegionDefsUses(L->blocks, rdefs, ruses);
                 VRegSet headerPhis;
                 for (const Instruction& I : L->header->irBlock->instructions)
@@ -6689,7 +6690,7 @@ void BeladyRun::storeAtDrops() {
         { cfg_pass_timer::Scope t("StoreAtDrop::indexSlotEvents"); indexSlotEvents(); }
         DefSites defsNow;
         { cfg_pass_timer::Scope t("StoreAtDrop::firstDefSites"); defsNow = firstDefSites(); }
-        std::unordered_map<VReg, Plan> plans;
+        VRegMap<Plan> plans;
         { cfg_pass_timer::Scope t("StoreAtDrop::plan"); plans = planDropStores(atDef, defsNow); }
         { cfg_pass_timer::Scope t("StoreAtDrop::commit"); commitDropStores(plans, defsNow); }
     }
@@ -7167,9 +7168,9 @@ bool BeladyRun::hoistOutOfForeignLoops(VReg v, const std::vector<const LoopInfo*
 
 // Each deferred value's plan, where its drop stores run less often than the def; the rest
 // join `atDef`.
-std::unordered_map<VReg, BeladyRun::Plan> BeladyRun::planDropStores(VRegSet& atDef,
+VRegMap<BeladyRun::Plan> BeladyRun::planDropStores(VRegSet& atDef,
                                                                     const DefSites& defsNow) {
-        std::unordered_map<VReg, Plan> plans;
+        VRegMap<Plan> plans;
         for (VReg v : deferredStores) {
             if (atDef.count(v)) continue;
             Plan plan;
@@ -7231,7 +7232,7 @@ std::unordered_map<VReg, BeladyRun::Plan> BeladyRun::planDropStores(VRegSet& atD
 }
 
 // Commit. Erasures first, highest index first per block, then insertions.
-void BeladyRun::commitDropStores(const std::unordered_map<VReg, Plan>& plans,
+void BeladyRun::commitDropStores(const VRegMap<Plan>& plans,
                                  const DefSites& defsNow) {
         std::vector<Site> eraseSites;
         for (VReg v : deferredStores) {
@@ -7312,7 +7313,7 @@ void BeladyRun::commitDropStores(const std::unordered_map<VReg, Plan>& plans,
 void BeladyRun::dropDeadSplitOriginals() {
     for (bool changed = true; changed;) {
         changed = false;
-        std::unordered_map<VReg, size_t> uses;
+        VRegMap<size_t> uses;
         for (auto& b : cfg.blocks) {
             if (!b->reachable || !b->irBlock) continue;
             for (const Instruction& in : b->irBlock->instructions) {
@@ -7472,7 +7473,7 @@ void BeladyRun::reconstructAndCheck() {
 }
 
 static void copyThenSpillResidentParams(CFG& cfg, Function* fn,
-                                        std::unordered_map<VReg, int32_t>& entryLiveInSpillSlots);
+                                        VRegMap<int32_t>& entryLiveInSpillSlots);
 static void verifyPostReconStrictSsa(CFG& cfg);
 
 // ============================================================================
@@ -7591,7 +7592,7 @@ void BeladySpiller::ssaReconstruct(CFG& cfg, AnalysisManager& am,
                           static_cast<uint32_t>(it->second));
     };
 
-    std::unordered_map<VReg, std::function<void(VReg)>> paramUpdaters;
+    VRegMap<std::function<void(VReg)>> paramUpdaters;
     for (size_t i = 0; i < fn->paramVirtRegs.size(); ++i) {
         VReg orig = fn->paramVirtRegs[i];
         if (!x64::isVirtualReg(orig)) continue;
@@ -7732,7 +7733,7 @@ void BeladySpiller::ssaReconstruct(CFG& cfg, AnalysisManager& am,
     // before that SPILL, so the register is written for the resident uses and
     // the slot for the reloaded ones (the hidden return pointer included).
 static void copyThenSpillResidentParams(CFG& cfg, Function* fn,
-                                        std::unordered_map<VReg, int32_t>& entryLiveInSpillSlots) {
+                                        VRegMap<int32_t>& entryLiveInSpillSlots) {
     if (fn && !fn->spilledParamSlots.empty() && cfg.entry && cfg.entry->irBlock) {
         VRegSet residentParam;
         for (auto& blk : cfg.blocks) {
@@ -7781,8 +7782,8 @@ static void copyThenSpillResidentParams(CFG& cfg, Function* fn,
 static void verifyPostReconStrictSsa(CFG& cfg) {
     const Function* fn = cfg.function;
         CFG_PASS_TIME("Verify::BeladyPostRecon");
-        std::unordered_map<VReg, CFGBlock*> defBlk;
-        std::unordered_set<VReg> multiDef;
+        VRegMap<CFGBlock*> defBlk;
+        VRegSet multiDef;
         for (auto& blk : cfg.blocks) {
             if (!blk->reachable) continue;
             for (auto& in : blk->irBlock->instructions) {
@@ -7835,8 +7836,8 @@ void computeMemPinCandidates(CFG& cfg, VRegSet& out, MemPinCandidates* classesOu
     // see buildCongruenceClasses for why both need the SAME classes.
     // Classes plus which loops update them in place, from the shared helper --
     // the across-call victim rank consumes the same two maps.
-    std::unordered_map<VReg, VReg> parent;
-    std::unordered_map<VReg, std::unordered_set<const LoopInfo*>> updateLoops;
+    VRegMap<VReg> parent;
+    VRegMap<FlatSet<const LoopInfo*>> updateLoops;
     computeInLoopUpdateClasses(cfg, parent, updateLoops);
     auto find = [&](VReg v) -> VReg {
         auto it = parent.find(v);
@@ -7847,8 +7848,8 @@ void computeMemPinCandidates(CFG& cfg, VRegSet& out, MemPinCandidates* classesOu
     // by any use outside the class's own phis and self-updates.
     // Reason per rejected class, not just a count, so the trace says which
     // condition fired.
-    std::unordered_map<VReg, const char*> bad;
-    std::unordered_map<VReg, std::vector<VReg>> members;
+    VRegMap<const char*> bad;
+    VRegMap<std::vector<VReg>> members;
     for (auto& [v, r] : parent) members[r].push_back(v);
 
     // Which loop each class is updated in. A read OUTSIDE that loop (the
@@ -7866,7 +7867,7 @@ void computeMemPinCandidates(CFG& cfg, VRegSet& out, MemPinCandidates* classesOu
     // This is a PROXY for profitability, not a model of it. The principled test
     // is "pin only what the spiller would spill anyway", which needs the spilled
     // set (not exposed) and snapshot/restore of the IR plus Function state.
-    std::unordered_set<const LoopInfo*> loopsWithCall;
+    FlatSet<const LoopInfo*> loopsWithCall;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock || !blk->loop) continue;
         for (const Instruction& I : blk->irBlock->instructions)
@@ -8015,8 +8016,8 @@ size_t sinkSpillsToDef(CFG& cfg, AnalysisManager& am) {
     // def site of every vreg, and how many SPILLs write each slot. A slot with
     // more than one writer is left alone: the single-writer property is what
     // makes moving the store earlier unobservable, so it is checked, not assumed.
-    std::unordered_map<VReg, std::pair<CFGBlock*, size_t>> defSite;
-    std::unordered_map<int32_t, std::vector<CFGBlock*>> slotWriterBlocks;
+    VRegMap<std::pair<CFGBlock*, size_t>> defSite;
+    FlatMap<int32_t, std::vector<CFGBlock*>> slotWriterBlocks;
     for (auto& blk : cfg.blocks) {
         if (!blk->reachable || !blk->irBlock) continue;
         auto& ins = blk->irBlock->instructions;

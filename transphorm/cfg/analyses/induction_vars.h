@@ -16,11 +16,12 @@
 //
 // Dependencies: ReachabilityAnalysis, LoopAnalysis
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 
 #include <vector>
-#include <unordered_map>
 
 
 struct InductionVar {
@@ -57,7 +58,7 @@ public:
     std::vector<const InductionVar*> getAllBasicIVs(LoopInfo* loop) const;
 
 private:
-    std::unordered_map<LoopInfo*, std::vector<InductionVar>> loopIVs_;
+    FlatMap<LoopInfo*, std::vector<InductionVar>> loopIVs_;
 
     void analyzeLoop(LoopInfo* loop);
     void findBasicIVs(LoopInfo* loop, std::vector<InductionVar>& ivs);

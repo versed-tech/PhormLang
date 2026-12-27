@@ -1,5 +1,7 @@
 #pragma once
 
+#include <platphorm/flat_map.h>   // FlatHash
+
 #include <transphorm/mix_hash.h>
 
 #include <algorithm>
@@ -121,6 +123,12 @@ namespace std {
         }
     };
 }
+
+template <>
+struct FlatHash<ISymbol> {
+    static constexpr bool exact = true;   // two symbols are equal when their indices are
+    static uint32_t tag(ISymbol s) { return s.index(); }
+};
 
 // ostream support
 #include <ostream>

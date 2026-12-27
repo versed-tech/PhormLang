@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/loop_strength_reduce.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>                // memBasePos / memBaseReg
 #include <transphorm/ir_core.h>
@@ -70,7 +74,7 @@ const Scev* governingAddRec(const Scev* s, LoopInfo* L) {
     // Each node's answer once: it depends on the node alone, and an expression is a DAG
     // that shares operands -- recomputed per path, a chain of `(h << 1) + h` links is
     // 2^depth.
-    std::unordered_map<const Scev*, const Scev*> memo;
+    FlatMap<const Scev*, const Scev*> memo;
     std::function<const Scev*(const Scev*)> gov = [&](const Scev* t) -> const Scev* {
         if (auto it = memo.find(t); it != memo.end()) return it->second;
         const Scev* r = nullptr;
@@ -1787,10 +1791,10 @@ static void scanOsrCandidates(CFG& cfg, ScalarEvolution& sev, LoopInfo* L) {
 // all of it).
 struct OsrMaps {
     bool valid = false;
-    std::unordered_map<VReg, std::vector<std::pair<Instruction*, CFGBlock*>>> usesOf;
-    std::unordered_map<VReg, Instruction*> defOf;
-    std::unordered_map<VReg, CFGBlock*> defBlockOf;
-    std::unordered_map<CFGBlock*, std::vector<VReg>> named;   // what each block was indexed under
+    VRegMap<std::vector<std::pair<Instruction*, CFGBlock*>>> usesOf;
+    VRegMap<Instruction*> defOf;
+    VRegMap<CFGBlock*> defBlockOf;
+    FlatMap<CFGBlock*, std::vector<VReg>> named;   // what each block was indexed under
     void index(CFGBlock* b) {
         std::vector<VReg>& nm = named[b];
         nm.clear();
@@ -1813,7 +1817,7 @@ struct OsrMaps {
         valid = true;
     }
     void refresh(const std::vector<CFGBlock*>& blocks) {
-        std::unordered_set<CFGBlock*> done;
+        FlatSet<CFGBlock*> done;
         for (CFGBlock* b : blocks) {
             if (!done.insert(b).second) continue;
             for (VReg v : named[b]) {
@@ -1862,7 +1866,7 @@ struct OsrOffset {
 // in `i*n + j`) runs once whatever happens here, so reducing the sum removes
 // nothing of it -- with symbolic starts absorbed by affineAddRec, such a sum
 // would otherwise reduce on the strength of a multiply it never touches.
-bool osrDefHasMul(const OsrMaps& maps, const std::unordered_set<CFGBlock*>& loopSet,
+bool osrDefHasMul(const OsrMaps& maps, const FlatSet<CFGBlock*>& loopSet,
                   VReg v, int depth) {
     if (v == NO_REG || depth > 8) return false;
     auto bit = maps.defBlockOf.find(v);
@@ -1893,7 +1897,7 @@ bool osrDefHasMul(const OsrMaps& maps, const std::unordered_set<CFGBlock*>& loop
 // Phase 1: collect leaf candidates (vreg + folded recurrence). SCEV on orig IR.
 std::vector<OsrCand> osrCollectCands(ScalarEvolution& sev, LoopInfo* L, Function* fn,
                                      const OsrMaps& maps,
-                                     const std::unordered_set<CFGBlock*>& loopSet, bool trace) {
+                                     const FlatSet<CFGBlock*>& loopSet, bool trace) {
     const auto& usesOf = maps.usesOf;
     // Is `U`'s RESULT itself affine-in-L? (an affine intermediate, not a real use.)
     // An extension never is: it changes the width, so it is where the value is
@@ -2132,7 +2136,7 @@ void osrRewriteUses(LoopInfo* L, const std::vector<std::pair<VReg, VReg>>& remap
     // Phase 3: rewrite uses by a FRESH rescan (usesOf's Instruction* may be stale
     // after expand's insertions). Every use of a reduced value was proven in-loop, so
     // the rescan is of L: nothing outside it names one.
-    std::unordered_map<VReg, VReg> rm(remap.begin(), remap.end());
+    VRegMap<VReg> rm(remap.begin(), remap.end());
     auto sub = [&](VReg v) -> VReg { auto it = rm.find(v); return it != rm.end() ? it->second : v; };
     for (CFGBlock* b : L->blocks) {
         if (!b || !b->reachable || !b->irBlock) continue;
@@ -2156,7 +2160,7 @@ void osrRewriteUses(LoopInfo* L, const std::vector<std::pair<VReg, VReg>>& remap
     // for the same reason phase 3 is: expand() invalidated every Instruction*. Of L
     // too: every member is defined in it.
     if (!offsets.empty()) {
-        std::unordered_map<VReg, const OsrOffset*> offOf;
+        VRegMap<const OsrOffset*> offOf;
         for (const OsrOffset& o : offsets) offOf[o.v] = &o;
         for (CFGBlock* b : L->blocks) {
             if (!b || !b->reachable || !b->irBlock) continue;
@@ -2179,7 +2183,7 @@ size_t osrReduceLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo
     if (!L || !L->header || !L->header->irBlock) return 0;
     static const bool trace = kLsrOsrTrace.asBool();
     Function* fn = cfg.function;
-    std::unordered_set<CFGBlock*> loopSet(L->blocks.begin(), L->blocks.end());
+    FlatSet<CFGBlock*> loopSet(L->blocks.begin(), L->blocks.end());
 
     // Both maps describe the IR as it stands (OsrMaps).
     if (!maps.valid) maps.build(cfg);
@@ -2229,13 +2233,13 @@ struct ExitTestRun {
     const DefInstrMap& defs;
     // The values live into one of the loop's exits or read by a phi there, when the caller
     // has liveness to say; null when it has not, and the reader scan covers the function.
-    const std::unordered_set<VReg>* liveAfter;
+    const VRegSet* liveAfter;
 
     size_t cmpAt = SIZE_MAX;
-    std::unordered_set<VReg> web{};
+    VRegSet web{};
     const Instruction* cmpI = nullptr;
     const Instruction* advI = nullptr;
-    std::unordered_set<VReg> readerDefs{};
+    VRegSet readerDefs{};
     VReg rPhi = NO_REG;
     VReg rStepped = NO_REG;
     const Scev* rs = nullptr;
@@ -2260,7 +2264,7 @@ struct ExitTestRun {
     bool findExitCompare();
     bool collectWeb();
     bool scanReaders();
-    bool closeOverReaders(const std::vector<CFGBlock*>& blocks, std::unordered_set<VReg>& readers) const;
+    bool closeOverReaders(const std::vector<CFGBlock*>& blocks, VRegSet& readers) const;
     bool findReplacement();
     bool setupBound();
     bool proveLanding();
@@ -2303,7 +2307,7 @@ struct ExitTestRun {
 bool replaceExitTest(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
                      const std::vector<MaterializedRec>& recs,
                      std::vector<CFGBlock*>& edited, const DefInstrMap& defs,
-                     const std::unordered_set<VReg>* liveAfter) {
+                     const VRegSet* liveAfter) {
     if (!L || !L->header || !L->header->irBlock || L->backEdgeSources.size() != 1) return false;
     CFGBlock* latch = L->backEdgeSources[0];
     CFGBlock* preheader = loopEntryPred(L);
@@ -2428,7 +2432,7 @@ bool ExitTestRun::scanReaders() {
             CFG_PASS_TIME("Verify::LsrExitTestReaders");
             std::vector<CFGBlock*> all;
             for (auto& b : cfg.blocks) all.push_back(b.get());
-            std::unordered_set<VReg> wholeReaders;
+            VRegSet wholeReaders;
             const bool wholeOther = closeOverReaders(all, wholeReaders);
             if (wholeOther != otherUse || (!otherUse && wholeReaders != readerDefs))
                 phorm_verify::record("lsr", fn, blockId(L->header), "exit-test-readers",
@@ -2451,8 +2455,8 @@ bool ExitTestRun::scanReaders() {
 // define). True when a reader escapes it: one with no result, one with side effects, a phi,
 // or one outside the loop.
 bool ExitTestRun::closeOverReaders(const std::vector<CFGBlock*>& blocks,
-                                   std::unordered_set<VReg>& readers) const {
-    std::unordered_set<CFGBlock*> loopBlocks(L->blocks.begin(), L->blocks.end());
+                                   VRegSet& readers) const {
+    FlatSet<CFGBlock*> loopBlocks(L->blocks.begin(), L->blocks.end());
     for (bool more = true; more; ) {
         more = false;
         for (CFGBlock* b : blocks) {
@@ -2655,7 +2659,7 @@ void ExitTestRun::rewriteCompare() {
 void ExitTestRun::deleteCounter() {
     // Delete the counter -- its phi, its step, the copies into the old
     // compare -- and its readers.
-    std::unordered_set<VReg> dead(web.begin(), web.end());
+    VRegSet dead(web.begin(), web.end());
     dead.insert(readerDefs.begin(), readerDefs.end());
     exp.forget(dead);
     edited.push_back(iv.exitingBlock);
@@ -2695,14 +2699,14 @@ struct LsrHoistedBase { VReg v; CFGBlock* blk; };
 struct LsrRegion {
     CFGBlock* preheader;
     std::vector<CFGBlock*> blocks;
-    std::unordered_set<CFGBlock*> inRegion;
+    FlatSet<CFGBlock*> inRegion;
     std::vector<CFGBlock*> exits;
 };
 
 // What a region's edits are judged against, read while liveness is current.
 struct LsrRegionBefore {
     bool haveLiveIn = false;
-    std::unordered_set<VReg> liveIn, exitLiveIn, reads, defs;
+    VRegSet liveIn, exitLiveIn, reads, defs;
     std::vector<VReg> phys;
 };
 
@@ -2792,7 +2796,7 @@ struct LsrRun {
     // edit outside the region, and all of it is. A query touching stale blocks re-solves
     // just those (KeptLiveness, the rows every query here reads); only a query after an
     // edit that left the region rebuilds the whole function's liveness.
-    std::unordered_set<CFGBlock*> staleBlocks{};
+    FlatSet<CFGBlock*> staleBlocks{};
     bool staleAll{};
     KeptLiveness kept{};
     bool keptBuilt{};
@@ -2840,8 +2844,8 @@ struct LsrRun {
 // phi in an exit reads on the region's edge, and a phi in the preheader reads on an edge
 // from outside, which is no read of the region's (its input is live out of that
 // predecessor, not into the preheader).
-void readLsrRegion(const LsrRegion& rg, std::unordered_set<VReg>& reads,
-                   std::unordered_set<VReg>& defs, std::vector<VReg>& phys) {
+void readLsrRegion(const LsrRegion& rg, VRegSet& reads,
+                   VRegSet& defs, std::vector<VReg>& phys) {
     VRegList u;
     for (CFGBlock* b : rg.blocks) {
         if (!b || !b->irBlock) continue;
@@ -2999,7 +3003,7 @@ LsrRegion LsrRun::regionOf(LoopInfo* L) {
     for (CFGBlock* b : L->blocks) if (b) rg.blocks.push_back(b);
     if (rg.preheader) rg.blocks.push_back(rg.preheader);
     rg.inRegion.insert(rg.blocks.begin(), rg.blocks.end());
-    std::unordered_set<CFGBlock*> seenExit;
+    FlatSet<CFGBlock*> seenExit;
     for (CFGBlock* b : rg.blocks)
         for (CFGBlock* s : b->successors)
             if (s && !rg.inRegion.count(s) && seenExit.insert(s).second) rg.exits.push_back(s);
@@ -3043,7 +3047,7 @@ void LsrRun::measurePressure(LoopInfo* L, const LsrRegion& rg, const LsrLoopCens
         keptBuilt = kept.build(cfg, am);
     }
     CFG_PASS_COUNT("LSR::Pressure.Loops(1ms=1)", 1);
-    auto liveInto = [&](const CFGBlock* b, std::unordered_set<VReg>& into) {
+    auto liveInto = [&](const CFGBlock* b, VRegSet& into) {
         kept.liveInOf(*b).forEachSetBit([&](size_t v) { into.insert(cfg.function->regOf(VRegId{static_cast<uint32_t>(v)})); });
     };
     if (keptBuilt && rg.preheader && rg.preheader->irBlock) {
@@ -3056,7 +3060,7 @@ void LsrRun::measurePressure(LoopInfo* L, const LsrRegion& rg, const LsrLoopCens
         before.haveLiveIn = true;
     }
     if (!keptBuilt) return;
-    std::unordered_set<VReg> defs(census.definedInLoop.begin(),
+    VRegSet defs(census.definedInLoop.begin(),
                                   census.definedInLoop.end());
     std::vector<CFGBlock*> loopBlocks(L->blocks.begin(), L->blocks.end());
     PressureBudget bud{ allocatable, kNoPressureBudget, kNoPressureBudget };
@@ -3073,8 +3077,8 @@ void LsrRun::measurePressure(LoopInfo* L, const LsrRegion& rg, const LsrLoopCens
     lsrAvail = (pr.invGprAtPeak + kResRegs < allocatable)
                  ? allocatable - pr.invGprAtPeak
                  : kResRegs;
-    std::unordered_set<CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
-    std::unordered_set<VReg> seen;
+    FlatSet<CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
+    VRegSet seen;
     for (CFGBlock* b : L->blocks) {
         if (!b) continue;
         for (CFGBlock* s : b->successors) {
@@ -3109,7 +3113,7 @@ void LsrRun::verifyKeptLiveness(LoopInfo* L, const LsrRegion& rg, const LsrRegio
         std::sort(vs.begin(), vs.end());
         return vs;
     };
-    auto virtualOf = [](const std::unordered_set<VReg>& s) {
+    auto virtualOf = [](const VRegSet& s) {
         std::vector<VReg> vs;
         for (VReg v : s) if (x64::isVirtualReg(v)) vs.push_back(v);
         std::sort(vs.begin(), vs.end());
@@ -3133,7 +3137,7 @@ void LsrRun::verifyKeptLiveness(LoopInfo* L, const LsrRegion& rg, const LsrRegio
     if (before.haveLiveIn && virtualOf(before.liveIn) != virtualLiveIn(rg.preheader))
         diff += " preheader live-in (" + blockId(rg.preheader) + "):" +
                 delta(virtualOf(before.liveIn), virtualLiveIn(rg.preheader)) + ";";
-    std::unordered_set<VReg> exitsWant;
+    VRegSet exitsWant;
     for (CFGBlock* s : rg.exits)
         if (s->irBlock)
             for (VReg v : virtualLiveIn(s)) exitsWant.insert(v);
@@ -3266,7 +3270,7 @@ void LsrRun::applyLoop(LoopInfo* L, std::vector<LsrUse>& uses, const LsrRegion& 
         // What is live past the loop, for the values the loop defines: no rewrite of this
         // loop adds or removes a read of one outside it, so the rows read before the edit
         // still answer. An exit's phi reads on the edge, which is in no block's live-in.
-        std::unordered_set<VReg> liveAfter;
+        VRegSet liveAfter;
         if (before.haveLiveIn) {
             liveAfter = before.exitLiveIn;
             for (CFGBlock* s : rg.exits) {
@@ -3306,10 +3310,10 @@ void LsrRun::applyLoop(LoopInfo* L, std::vector<LsrUse>& uses, const LsrRegion& 
     }
     staleBlocks.insert(rg.blocks.begin(), rg.blocks.end());
     keptEdited = true;
-    std::unordered_set<VReg> readsAfter, defsAfter;
+    VRegSet readsAfter, defsAfter;
     std::vector<VReg> physAfter;
     readLsrRegion(rg, readsAfter, defsAfter, physAfter);
-    std::unordered_set<VReg> liveInAfter;
+    VRegSet liveInAfter;
     for (VReg v : readsAfter) if (!defsAfter.count(v)) liveInAfter.insert(v);
     for (VReg v : before.exitLiveIn)
         if (x64::isVirtualReg(v) && !defsAfter.count(v)) liveInAfter.insert(v);
@@ -3411,7 +3415,7 @@ void LsrRun::applyLoop(LoopInfo* L, std::vector<LsrUse>& uses, const LsrRegion& 
 // sharing a governing recurrence re-indexed onto that recurrence's shared IV.
 void LsrRun::shapeLoop(LoopInfo* L, std::vector<LsrUse>& uses) {
     // Group the uses by governing recurrence (uses that CAN share an index).
-    std::unordered_map<const Scev*, std::vector<LsrUse*>> byRec;
+    FlatMap<const Scev*, std::vector<LsrUse*>> byRec;
     for (LsrUse& u : uses) byRec[u.baseRec].push_back(&u);
 
     for (auto& kv : byRec) {
@@ -3421,7 +3425,7 @@ void LsrRun::shapeLoop(LoopInfo* L, std::vector<LsrUse>& uses) {
         // to the allocator, so unifying them saves nothing and only revives the
         // pre-increment. Counting registers would read four copies of `i+1` as
         // 4 and rebase the load onto `i`, keeping `i` live past `i+1`.
-        std::unordered_map<const Scev*, int> distinct;
+        FlatMap<const Scev*, int> distinct;
         for (LsrUse* u : group) ++distinct[u->indexScev];
         CFG_DEBUG_PRINT("LSR", "  group R=%p : %zu use(s), %zu distinct index(es)\n",
             (const void*)kv.first, group.size(), distinct.size());

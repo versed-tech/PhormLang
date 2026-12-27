@@ -5,6 +5,7 @@
 #include <platphorm/actor_runtime.h>
 #include <platphorm/context_switch.h>
 #include <platphorm/coroutine_runtime.h>
+#include <platphorm/flat_map.h>
 #include <platphorm/fnv1a.h>                     // layoutKeyOf: func-base-salt
 #include <platphorm/jit_debug.h>
 #include <platphorm/jit_unwind.h>
@@ -1133,7 +1134,7 @@ std::string JitCompiler::renderCodeDump(const IR& ir, bool asmListing, bool incl
             }
             // The tag TRAILS the line as a comment; a label line carries none, and the
             // instruction after it has the same address.
-            std::unordered_map<size_t, uint32_t> offsetAt;
+            FlatMap<size_t, uint32_t> offsetAt;
             for (const auto& mk : pc.marks)
                 if (!mk.label) offsetAt.emplace(mk.textPos, mk.byteOffset);
             auto lineTag = [&](uint32_t off, bool hasComment) {
@@ -1825,7 +1826,7 @@ JitCompiler::CompileStats JitCompiler::compileAll(IR& ir) {
     phorm_context_switch_init();
 
     // Pass 1: Find functions eligible by supported ops alone.
-    std::unordered_set<ISymbol> eligible;
+    FlatSet<ISymbol> eligible;
     for (auto& func : ir.functions) {
         if (isEligible(*func, ir.types)) {
             eligible.insert(func->name);

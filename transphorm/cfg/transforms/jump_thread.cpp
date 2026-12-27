@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/jump_thread.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>    // sub-phase timing (PHORM_COMPILE_TIMINGS)
 #include <transphorm/ir_access.h>
@@ -30,8 +33,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -59,7 +60,7 @@ std::vector<PhiArgsByPred> snapshotPhisOf(const std::vector<CFGBlock*>& blocks) 
 // predecessor order.
 void settleEdgeEdit(CFG& cfg, const std::vector<CFGBlock*>& changed, const std::vector<CFGBlock*>& newTargets,
                     const std::vector<PhiArgsByPred>& caps) {
-    const std::unordered_set<CFGBlock*> reach = [&]{ CFG_PASS_TIME("JT::Settle.Prune");
+    const FlatSet<CFGBlock*> reach = [&]{ CFG_PASS_TIME("JT::Settle.Prune");
                                                      return cfgPruneUnreachableAfterEdit(cfg, changed, newTargets, caps); }();
     cfgTerminateCleared(cfg, reach);
 }
@@ -211,7 +212,7 @@ struct CorrelatedMergeScan {
     bool JTDBG = false;
 
     // Would bypassing merge `B` toward `to` leave a value B defines read past `to`?
-    bool bypassLosesDef(CFGBlock* B, CFGBlock* to, const std::unordered_set<VReg>& defsInB);
+    bool bypassLosesDef(CFGBlock* B, CFGBlock* to, const VRegSet& defsInB);
     // Build guardsByPair from every block ending in a guard.
     void indexGuards();
     // The target successor of Bmerge proven for the P->Bmerge edge by a dominating guard, or nullptr.
@@ -233,7 +234,7 @@ struct CorrelatedMergeScan {
 // region after `to` and so up to the rest of the function per thread, cannot find a read:
 // the function's mention index, built at the first question, says so first. The scan
 // edits nothing until it applies its threads.
-bool CorrelatedMergeScan::bypassLosesDef(CFGBlock* B, CFGBlock* to, const std::unordered_set<VReg>& defsInB) {
+bool CorrelatedMergeScan::bypassLosesDef(CFGBlock* B, CFGBlock* to, const VRegSet& defsInB) {
     if (defsInB.empty()) return false;
     if (!mentions) mentions.emplace(cfg);
     bool namedOutside = false;
@@ -243,7 +244,7 @@ bool CorrelatedMergeScan::bypassLosesDef(CFGBlock* B, CFGBlock* to, const std::u
         if (namedOutside) break;
     }
     auto regionReads = [&]() -> bool {
-        std::unordered_set<CFGBlock*> seen{B};   // barrier: never traverse into B
+        FlatSet<CFGBlock*> seen{B};   // barrier: never traverse into B
         std::vector<CFGBlock*> stk{to};
         seen.insert(to);
         while (!stk.empty()) {
@@ -430,7 +431,7 @@ void CorrelatedMergeScan::scanMerge(CFGBlock* B) {
     }
     // All values B defines (tested phi, other phis, straight-line results).
     // bypassLosesDef checks these per-thread against the actual thread target.
-    std::unordered_set<VReg> defsInB;
+    VRegSet defsInB;
     for (auto& in : ins)
         if (in.rd != NO_REG) defsInB.insert(in.rd);
 
@@ -749,9 +750,9 @@ struct ScanFacts {
     struct Def { const Instruction* in = nullptr; CFGBlock* block = nullptr; };
     const MentionIndex& mentions;
     const EagerScanFacts* oracle;
-    std::unordered_map<VReg, Def> defs;
-    std::unordered_map<VReg, std::vector<CFGBlock*>> derefs;
-    std::unordered_map<VReg, std::vector<CFGBlock*>> uses;
+    VRegMap<Def> defs;
+    VRegMap<std::vector<CFGBlock*>> derefs;
+    VRegMap<std::vector<CFGBlock*>> uses;
 
     ScanFacts(const MentionIndex& m, const EagerScanFacts* o) : mentions(m), oracle(o) {}
     Def def(VReg v);
@@ -789,7 +790,7 @@ const std::vector<CFGBlock*>& ScanFacts::derefBlocks(VReg root) {
         // copies, so they are found forward from it: a superset, then filtered by the
         // exact test.
         VRegList family{root};
-        std::unordered_set<VReg> seen{root};
+        VRegSet seen{root};
         for (size_t i = 0; i < family.size(); ++i)
             for (CFGBlock* b : mentions.blocksOf(family[i])) {
                 if (!b->reachable || !b->irBlock) continue;
@@ -798,11 +799,11 @@ const std::vector<CFGBlock*>& ScanFacts::derefBlocks(VReg root) {
                         seen.insert(in.rd).second)
                         family.push_back(in.rd);
             }
-        std::unordered_set<VReg> rooted;
+        VRegSet rooted;
         for (VReg x : family) if (copyRoot(x) == root) rooted.insert(x);
         // (block id, instruction index) of each dereference, sorted into walk order.
         std::vector<std::pair<std::pair<size_t, size_t>, CFGBlock*>> hits;
-        std::unordered_set<CFGBlock*> scanned;
+        FlatSet<CFGBlock*> scanned;
         for (VReg x : rooted)
             for (CFGBlock* b : mentions.blocksOf(x)) {
                 if (!b->reachable || !b->irBlock || !scanned.insert(b).second) continue;
@@ -881,7 +882,7 @@ struct KnownPathScan {
     // cost, and the index from then on. In the index, v's nearest guard is the first of
     // its guards that dominates P by descending preorder number, the order the walk meets
     // them in. The scan edits nothing, so one index serves the sweep.
-    std::unordered_map<VReg, std::vector<GuardShape>> guardsOf{};
+    VRegMap<std::vector<GuardShape>> guardsOf{};
     bool guardsIndexed{};
     size_t walkSteps{};
 
@@ -1046,7 +1047,7 @@ bool KnownPathScan::sameCompareFact(const Instruction& cmp, CFGBlock* P, CFGBloc
 bool KnownPathScan::bypassKeepsDefsForward(const std::vector<CFGBlock*>& chain, CFGBlock* target,
                                            std::string& why) {
     for (CFGBlock* X : chain) {
-        std::unordered_set<CFGBlock*> reach;
+        FlatSet<CFGBlock*> reach;
         bool walked = false;
         for (const Instruction& in : X->irBlock->instructions) {
             const VReg d = InstrAccess::getDef(in);
@@ -1085,13 +1086,13 @@ bool KnownPathScan::bypassKeepsDefs(const std::vector<CFGBlock*>& chain, CFGBloc
     for (CFGBlock* X : chain) {
         if (target == X) continue;   // nothing reaches T's uses around X: T is X
         // Is Y reachable from the target without passing X? Asked once per Y.
-        std::unordered_map<CFGBlock*, bool> reachesTarget;
+        FlatMap<CFGBlock*, bool> reachesTarget;
         auto aroundX = [&](CFGBlock* Y) -> bool {
             auto memo = reachesTarget.find(Y);
             if (memo != reachesTarget.end()) return memo->second;
             bool hit = Y == target;
             std::vector<CFGBlock*> stk{Y};
-            std::unordered_set<CFGBlock*> seen{Y};
+            FlatSet<CFGBlock*> seen{Y};
             while (!hit && !stk.empty()) {
                 CFGBlock* c = stk.back();
                 stk.pop_back();
@@ -1144,10 +1145,10 @@ struct KnownPathEdge {
     CFGBlock* const P;
     CFGBlock* const B;
     static constexpr size_t kMaxPathBlocks = 12;
-    std::unordered_map<VReg, PathVal> env{};           // values the path defines
+    VRegMap<PathVal> env{};           // values the path defines
     std::vector<CFGBlock*> path{};
     std::vector<char> decidedIn{};                     // per path block: decided a branch
-    std::unordered_set<CFGBlock*> onPath{};
+    FlatSet<CFGBlock*> onPath{};
     CFGBlock* from{};
     CFGBlock* cur{};
     CFGBlock* T{};
@@ -1216,7 +1217,7 @@ void KnownPathEdge::walk(CFGBlock* arm) {
 
         // Evaluate into `local` and commit only if the block is crossed, so a
         // block that becomes T leaves no trace in `env`.
-        std::unordered_map<VReg, PathVal> local;
+        VRegMap<PathVal> local;
         for (const Instruction& in : ins) {
             if (in.op != OpRegistry::PHI) continue;
             const VReg inc = (fromIdx < in.callArgs.size()) ? in.callArgs[fromIdx] : NO_REG;

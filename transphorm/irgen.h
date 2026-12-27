@@ -17,6 +17,10 @@
 //
 // Uses the shared BasicBlock/Function/IR structures from ir_core.h.
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/borrow_frame_audit.h>   // BorrowFrameAudit (held by value)
 #include <transphorm/callable_registry.h>
@@ -24,11 +28,9 @@
 #include <transphorm/ir_core.h>
 #include <transphorm/ISymbol.h>
 
-#include <unordered_map>
 #include <map>
 #include <functional>
 #include <memory>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <array>
@@ -302,7 +304,7 @@ public:
     // Map of maps: name → (module → GlobalInfo).
     // Local globals use empty ISymbol as the module key.
     // Module globals are keyed by their module qualifier.
-    using GlobalsMap = std::unordered_map<ISymbol, std::unordered_map<ISymbol, GlobalInfo>>;
+    using GlobalsMap = FlatMap<ISymbol, FlatMap<ISymbol, GlobalInfo>>;
 
     // Generate __phorm_init function from GlobalVariable metadata alone (no AST).
     // existingGlobals provides the caller's global name→offset map so that
@@ -459,7 +461,7 @@ public:
     // before any eval: buildComptimePrefixFunction builds such a body on demand. Asking the
     // store instead would race the unit's own backend, still to come or mid-flight.
     ISymbol comptimeUnit_;
-    std::unordered_map<const CallableInfo*, const Node*> comptimePrefixDecls_;
+    FlatMap<const CallableInfo*, const Node*> comptimePrefixDecls_;
     // Whether `fn`, built by this IRGen, goes to the spec store: not when this is the comptime sandbox
     // and `fn` is its unit's own (see the definition).
     bool publishesBuilt(const Function* fn) const;
@@ -478,12 +480,12 @@ public:
     // body is generated then: whether another build already made it is known only at the flood
     // (settleDeferredSpecs). deferredSpecCis_ answers "recorded" for a serve that wants a body.
     std::vector<std::pair<ISymbol, ISymbol>> deferredSpecs_;
-    std::unordered_set<const CallableInfo*> deferredSpecCis_;
+    FlatSet<const CallableInfo*> deferredSpecCis_;
     // The specializations whose bodies buildSpecLocally is generating, further up this stack. A
     // body that needs itself (Array<T>'s copy constructor for a T holding an Array<T>, whose
     // element copy copies that field) asks for it again mid-build; it is served as the callable
     // the outer build is giving a body, not built a second time (two bodies of one function).
-    std::unordered_set<const CallableInfo*> specsBuilding_;
+    FlatSet<const CallableInfo*> specsBuilding_;
     // Held by a request whose code is about to EXECUTE (a #run's or an initializer's callee
     // closure, the interpreter's materialize hook): it needs bodies now, so the no-execution
     // window's deferral is off until it ends, even mid-window.
@@ -691,7 +693,7 @@ public:
         TypeInfo::ConstPointer type;
     };
 
-    std::vector<std::unordered_map<ISymbol, VarInfo>> scopes_;
+    std::vector<FlatMap<ISymbol, VarInfo>> scopes_;
     // How many scopes, from the outermost, `lookupVar` may see. All of them except while an
     // inline expansion re-evaluates one of its ARGUMENTS (genInlineArgAsCaller): the callee's
     // scope is open then, and its parameters must not capture the caller's names.
@@ -706,7 +708,7 @@ public:
     // with conditional control flow (short-circuit, if/else, loops, etc.)
     // where the spill might not execute on all paths.
 
-    std::unordered_set<ISymbol> varsNeedingStack_;
+    FlatSet<ISymbol> varsNeedingStack_;
     void scanForByRefVars(const Node& node);  // Iterative AST scanner (worklist driver)
     void scanForByRefVarsNode(const Node& node, std::vector<const Node*>& work);
 
@@ -718,7 +720,7 @@ public:
     // tallies the distinct loop-carried assignment targets; shouldRotateLoop is
     // the per-loop decision (env-enabled AND under the pressure threshold, which a column
     // loop -- isColumnLoop, for a range-for's index -- is exempt from).
-    void collectLoopCarriedAssigns(const Node& node, std::unordered_set<ISymbol>& out);
+    void collectLoopCarriedAssigns(const Node& node, FlatSet<ISymbol>& out);
     bool shouldRotateLoop(const Node& body, bool columnLoop);
     bool isColumnLoop(const Node& body, ISymbol var);
 
@@ -769,7 +771,7 @@ public:
 
     // Struct declarations whose zero fill is skipped: the statements right after each
     // assign every field before anything reads it (fieldwiseInitialized).
-    std::unordered_set<const Node*> fieldwiseInitDecls_;
+    FlatSet<const Node*> fieldwiseInitDecls_;
 
     // A DESTINATION: storage of `type` at `addr` a value
     // may be built in directly instead of in a temporary its consumer copies (a variable's
@@ -858,7 +860,7 @@ public:
     // (the module mid-compile, whose globals are the sandbox's prefix and which has no published
     // interface yet).
     bool ownsGlobalsOf(ISymbol mod) const;
-    std::unordered_set<ISymbol> inlineOwnerGlobalsChecked_;
+    FlatSet<ISymbol> inlineOwnerGlobalsChecked_;
     // Declare `ir`'s OWN globals (its 0-based segment, already laid out) by name in this
     // generator. A fresh helper IRGen starts with an empty name table.
     void declareOwnGlobals(const IR& ir);
@@ -885,7 +887,7 @@ public:
     // that assigns ci->function routes through here: a dangling ci->function (pointing into
     // a freed IR) is the entire bug family this guards, so one place owns the invariant.
     void linkCiFunction(CallableInfo* ci, Function* fn);
-    std::unordered_set<ISymbol> materializedModules_;  // modules pulled whole (fallback path)
+    FlatSet<ISymbol> materializedModules_;  // modules pulled whole (fallback path)
 
     // Everything cloneAndLinkImportedFunction needs to clone one imported module
     // function that isn't captured by the function itself. Pointers are non-owning
@@ -968,7 +970,7 @@ public:
     // indexOwnCoroutineDecls; the rest as generated): what a charging version is generated again
     // from (chargingDeclaration), and what a #run's demand builds one from. Not
     // CallableInfo::declAst, which its readers take as a FUNCTION_DECL.
-    std::unordered_map<const CallableInfo*, const Node*> coroutineDecls_;
+    FlatMap<const CallableInfo*, const Node*> coroutineDecls_;
 
     // Serve-site build-on-miss, GLUE case. The __dtor_<T>/__copy_<T> drop glue is the one cross-module
     // artifact with no pending AST and no producer -- it is a drop-elaboration (backend) product emitted
@@ -1306,7 +1308,7 @@ public:
     // ch03, "Index range").
     void noteBufferElement(VReg addr, TypeInfo::ConstPointer container, size_t elemSize);
     void markInBuffer(Instruction& in);
-    std::unordered_map<VReg, uint32_t> bufferElemBytes_;   // buffer element address -> its size
+    VRegMap<uint32_t> bufferElemBytes_;   // buffer element address -> its size
     // The struct field an address points into, and how many bytes of it lie from there on. An
     // access within them takes the field's tag (Instruction::fieldTag, from emit); an element
     // of an array field keeps the field. Held for one statement and until the register is
@@ -1314,7 +1316,7 @@ public:
     // Inside a union's arm (`arm`) the tag stays the one of the union itself, 0 for none: the arms
     // share their bytes, so a field of one may meet any field of another.
     struct FieldAddr { uint32_t tag; uint32_t bytes; bool arm; };
-    std::unordered_map<VReg, FieldAddr> fieldAddrs_;
+    VRegMap<FieldAddr> fieldAddrs_;
     const FieldAddr* fieldAround(VReg base, const TypeInfo& object) const;
     uint32_t fieldTagAt(VReg base, const TypeInfo& structType, size_t field) const;
     void noteFieldAddr(VReg addr, VReg base, TypeInfo::ConstPointer structType, size_t field);
@@ -1445,9 +1447,9 @@ public:
     // header as `hdr-not-jcc`, and an unrelated function silently loses a rotation
     // because THIS one inlined a call. Same hazard the per-function reset of
     // `inlineCounter_` / `inlineCopies_` exists for.
-    std::unordered_set<int64_t> scopesWithOwnedSlots_;
+    FlatSet<int64_t> scopesWithOwnedSlots_;
     // The scopes a local was declared in (declareVar), keyed and reset like the set above.
-    std::unordered_set<int64_t> scopesWithLocals_;
+    FlatSet<int64_t> scopesWithLocals_;
     // Undo a scope that owns nothing: pop its bookkeeping and erase the
     // SCOPE_BEGIN at `beginIdx` in `beginBlock`. Only valid for a scope that
     // declared no variables, which a condition scope never does.
@@ -1654,7 +1656,7 @@ public:
     // =========================================================================
 
     int32_t stackOffset_ = 0;  // Current stack offset (grows negative)
-    std::unordered_set<int32_t> stackInlineOffsets_;  // Track STACK_INLINE for TCO
+    FlatSet<int32_t> stackInlineOffsets_;  // Track STACK_INLINE for TCO
     size_t maxOutgoingArgs_ = 0;  // Max overflow args needed by any CALL in function
 
     // Allocate stack space (returns offset from FP)
@@ -1665,7 +1667,7 @@ public:
     // The same, `align` in place of the type's own alignment for one that wants no line.
     int32_t allocSlotAligned(TypeInfo::ConstPointer type, int32_t align);
     void requireLineSlot(int32_t slot, TypeInfo::ConstPointer type) const;
-    std::unordered_set<int32_t> lineSlots_;   // the slots allocSlotFor gave spare bytes
+    FlatSet<int32_t> lineSlots_;   // the slots allocSlotFor gave spare bytes
     // Allocate stack space and return register holding address (common pattern)
     VReg allocStackSlot(int32_t size, int32_t align);
 
@@ -1845,24 +1847,24 @@ public:
         BasicBlock* currentBlock;
         ISymbol currentFnModule;
         bool homeSource;
-        std::unordered_map<VReg, uint32_t> bufferElemBytes;
-        std::vector<std::unordered_map<ISymbol, VarInfo>> scopes;
+        VRegMap<uint32_t> bufferElemBytes;
+        std::vector<FlatMap<ISymbol, VarInfo>> scopes;
         int64_t nextScopeId;
         std::vector<int64_t> scopeIdStack;
         std::vector<BasicBlock*> scopeBeginBlock;
-        std::unordered_set<int64_t> scopesWithOwnedSlots;
-        std::unordered_set<int64_t> scopesWithLocals;
+        FlatSet<int64_t> scopesWithOwnedSlots;
+        FlatSet<int64_t> scopesWithLocals;
         std::vector<StmtTempScope> stmtTempScopes;
         int32_t stackOffset;
-        std::unordered_set<int32_t> stackInlineOffsets;
-        std::unordered_set<int32_t> lineSlots;
+        FlatSet<int32_t> stackInlineOffsets;
+        FlatSet<int32_t> lineSlots;
         size_t maxOutgoingArgs;
         std::vector<PendingTemporary> pendingTemporaries;
         std::vector<LoopContext> loopStack;
         ISymbol nrvoVarName;
         bool nrvoEligible;
         Dest blockNrvoDest;
-        std::unordered_map<const TypeInfo*, std::vector<int32_t>> nrvoReturnTemps;   // frame slots
+        FlatMap<const TypeInfo*, std::vector<int32_t>> nrvoReturnTemps;   // frame slots
         size_t nrvoReturnDepth;
         // The address-taken set is per-FUNCTION state, seeded by
         // scanForByRefVars over that function's body, and resetFunctionState()
@@ -1870,7 +1872,7 @@ public:
         // MID-WAY through the enclosing function, so without saving it here the
         // nested body's scan overwrites the enclosing function's set and every
         // later `&x` in the enclosing body silently loses its stack home.
-        std::unordered_set<ISymbol> varsNeedingStack;
+        FlatSet<ISymbol> varsNeedingStack;
         // Per-function for the reasons resetFunctionState() spells out (a label
         // and an inline budget must not depend on the compile order of other
         // functions), which means resetFunctionState CLEARS them -- so a body
@@ -1879,7 +1881,7 @@ public:
         // `#run` wrapper part-way through `__phorm_init` would restart the
         // enclosing function's inline.exit numbering and emit a duplicate label.
         int inlineCounter;
-        std::unordered_map<const CallableInfo*, int> inlineCopies;
+        FlatMap<const CallableInfo*, int> inlineCopies;
         int inlineGrowthSelf;
         int inlineGrowthSize;
         // The enclosing function's open inline expansions. A body generated mid-way
@@ -2125,7 +2127,7 @@ public:
     void buildFreezeWrappers(TypeInfo::ConstPointer returnType, bool isSimple, size_t resultOffset,
                              Function*& freezeWrapper, Function*& freezeDropWrapper);
     // Returns what the evaluation reaches: the wrappers, the init / fini functions and their closure.
-    std::unordered_set<Function*> demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
+    FlatSet<Function*> demandCompileRunCallees(Function* wrapper, Function* freezeWrapper,
                                                           Function* freezeDropWrapper);
     // `info`'s body for a compile-time run: linked already, served from the spec store, or
     // generated from its declaration. Null when none of these has it (an import, which
@@ -2181,7 +2183,7 @@ public:
     // addresses and drops (each pipelined body's, to a fixed point), plus what pipelining
     // creates: a module-level #assert evaluates a few functions, and the rest of the module
     // belongs to its backend, which pipelines it in parallel and off the front end's path.
-    void pipelineAllFunctions(IR& target, int optLevel, const std::unordered_set<Function*>* roots);
+    void pipelineAllFunctions(IR& target, int optLevel, const FlatSet<Function*>* roots);
 
     // Coroutine counter for unique names
     int coroutineCounter_ = 0;
@@ -2371,7 +2373,7 @@ public:
     bool constRowScalar(const Node& value, TypeInfo::ConstPointer type, uint8_t* out);
     // `ctor` compiled for constRowValue, once per constructor.
     ConstRowBuilder& constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPointer type);
-    std::unordered_map<const CallableInfo*, std::unique_ptr<ConstRowBuilder>> constRowBuilders_;
+    FlatMap<const CallableInfo*, std::unique_ptr<ConstRowBuilder>> constRowBuilders_;
     // `x += 1.0` (or `-=`) in place, at `type`'s width (float or double): the step a float
     // ++/-- takes, prefix or suffix.
     void emitFpStepOne(VReg x, TypeInfo::ConstPointer type, bool increment);
@@ -2474,14 +2476,14 @@ public:
     void genYieldStmt(const Node& stmt);      // yield statement (for coroutines)
     void genAsmBlock(const Node& stmt);       // #asm directive
     // genAsmBlock's phases (irgen_stmts.cpp).
-    std::unordered_map<uint32_t, int32_t> allocAsmLocals(const AsmBlockData& data);
+    FlatMap<uint32_t, int32_t> allocAsmLocals(const AsmBlockData& data);
     void lowerAsmConstraints(const AsmBlockData& data, AsmBlockPayload& payload,
                              std::vector<AsmPendingOutStore>& pendingOutIndexStores);
     void lowerAsmInstructions(const AsmBlockData& data,
-                              const std::unordered_map<uint32_t, int32_t>& localOffsets,
+                              const FlatMap<uint32_t, int32_t>& localOffsets,
                               int payloadIdx);
     void lowerAsmInstr(const AsmInstr& ai,
-                       const std::unordered_map<uint32_t, int32_t>& localOffsets,
+                       const FlatMap<uint32_t, int32_t>& localOffsets,
                        std::vector<ISymbol>& labelNames, AsmBlockPayload& dst);
     void emitAsmBlockMarshal(int payloadIdx,
                              const std::vector<AsmPendingOutStore>& pendingOutIndexStores);
@@ -2688,7 +2690,7 @@ public:
     // type `type` there destroyed in between (the value may read it). One temporary of a type
     // per nesting of such builds in the function, so many `#return`s share it.
     void genOverNrvoLocal(const ReturnStmtData& retStmt, VReg slot, TypeInfo::ConstPointer type);
-    std::unordered_map<const TypeInfo*, std::vector<int32_t>> nrvoReturnTemps_;   // per function
+    FlatMap<const TypeInfo*, std::vector<int32_t>> nrvoReturnTemps_;   // per function
     size_t nrvoReturnDepth_ = 0;
     // The size <= 8 value case of genInlineReturnValue: register copy plus ownership transfer.
     void genInlineReturnSmall(const ReturnStmtData& retStmt, size_t ctxIndex,
@@ -2811,7 +2813,7 @@ public:
     // depth: a two-self-call body emits two copies per level
     // and the count runs away on its own, which is exactly the discrimination a
     // depth constant cannot make. Cleared per top-level function.
-    std::unordered_map<const CallableInfo*, int> inlineCopies_;
+    FlatMap<const CallableInfo*, int> inlineCopies_;
     // gcc's caller_growth_limits for the function being generated: its own size before any
     // expansion (CallableInfo::selfCost, -1 for a body with none, which the limit then cannot
     // apply to) and its size so far, every expansion into it -- nested ones included -- added.
@@ -2970,7 +2972,7 @@ public:
     void isolateWrittenAliasParam(const InlineParamSite& site, VarInfo& vi);
     void bindInlineAliasGlobal(const InlineParamSite& site, const InlinePreEvalArg& pea);
     void bindInlineEvaluated(const InlineParamSite& site, const InlinePreEvalArg& pea,
-                             const std::unordered_set<ISymbol>& bodyByRef);
+                             const FlatSet<ISymbol>& bodyByRef);
     // Close the body into its exit block, pop the inline context, settle the return slot.
     // Returns the inline result's owned slot when a return populated it, else INT32_MIN.
     int32_t endInlineBody(const CallableInfo* callable, BasicBlock* exitBlock, std::optional<ISymbol> callerModule);

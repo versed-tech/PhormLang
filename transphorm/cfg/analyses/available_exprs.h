@@ -19,6 +19,8 @@
 //
 // Dependencies: ReachabilityAnalysis
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg.h>
@@ -197,7 +199,7 @@ private:
     // Inverting the relation changes no answer. killsExpr REMAINS THE AUTHORITY and
     // is still asked about each candidate -- the index only narrows WHO it is asked
     // about -- so CSE and these block sets never disagree about a kill.
-    std::unordered_map<VReg, std::vector<uint32_t>> exprsByOperand_;
+    VRegMap<std::vector<uint32_t>> exprsByOperand_;
 
     // exprsKilledByCall's list, and the same fact per expression id for killsExpr.
     std::vector<uint32_t> callKilled_;

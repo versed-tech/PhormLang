@@ -1,5 +1,7 @@
 #include <transphorm/cfg/cfg.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>   // CallableInfo::noReturn -- read off instr.callTarget
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -12,7 +14,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 
 // ============================================================================
@@ -39,7 +40,7 @@ std::unique_ptr<CFG> CFG::build(Function& func) {
     CFG_DEBUG_FUNC("CFG", func.name.c_str());
 
     // Create CFGBlocks for each IR BasicBlock
-    std::unordered_map<BasicBlock*, CFGBlock*> blockMap;
+    FlatMap<BasicBlock*, CFGBlock*> blockMap;
     for (size_t i = 0; i < func.blocks.size(); ++i) {
         auto cfgBlock = std::make_unique<CFGBlock>(func.blocks[i].get(), i);
         blockMap[func.blocks[i].get()] = cfgBlock.get();
@@ -198,7 +199,7 @@ static std::vector<BasicBlock*> jumpTargets(const BasicBlock& bb) {
 // build, computed without mutating anything (a verify run must not normalize code a
 // plain run leaves alone).
 static void checkEdgesMatchJumps(const CFG& cfg) {
-    std::unordered_map<const BasicBlock*, CFGBlock*> blockMap;
+    FlatMap<const BasicBlock*, CFGBlock*> blockMap;
     blockMap.reserve(cfg.blocks.size());
     for (auto& b : cfg.blocks) blockMap[b->irBlock] = b.get();
     std::vector<std::vector<CFGBlock*>> preds(cfg.numBlocks());   // by block id
@@ -283,7 +284,7 @@ void CFG::rebuildEdgesOf(const std::vector<CFGBlock*>& changed, const std::vecto
 
 void CFG::rebuildEdges() {
     // Build map from BasicBlock* to CFGBlock*
-    std::unordered_map<BasicBlock*, CFGBlock*> blockMap;
+    FlatMap<BasicBlock*, CFGBlock*> blockMap;
     for (auto& cfgBlock : blocks) {
         blockMap[cfgBlock->irBlock] = cfgBlock.get();
     }

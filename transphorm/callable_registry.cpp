@@ -4,12 +4,12 @@
 
 #include <filesystem>
 #include <functional>
-#include <unordered_set>
 //#include "intrinsic_registry.h"
 #include <inphorm/ir_ops.h>  // For Op enum
 
 #include <platphorm/actor_runtime.h>  // For phorm_actor_kill (kill intrinsic)
 #include <platphorm/coroutine_runtime.h>  // For phorm_coro_destroy
+#include <platphorm/flat_map.h>
 #include <platphorm/native_library.h> // loadLibrary / getSymbol: the extern binding a run shares with an image
 #include <platphorm/runtime_flags.h>    // kFfiDebug: which file an extern's library loads from
 #include <platphorm/runtime_helpers.h>  // For phorm_destroy_closure, phorm_copy_closure
@@ -42,8 +42,8 @@ extern Flag kInlineCallsiteAbi;   // phorm_flags.cpp; read only here
 // (JitCompiler::generateMarshalStub).
 
 static std::mutex g_liveCallablesMu;
-static std::unordered_set<const void*>& liveCallableTokens() {
-    static auto* s = new std::unordered_set<const void*>();   // never destroyed: dtors run late
+static FlatSet<const void*>& liveCallableTokens() {
+    static auto* s = new FlatSet<const void*>();   // never destroyed: dtors run late
     return *s;
 }
 
@@ -73,12 +73,12 @@ CallableLivenessToken::CallableLivenessToken() {
 // Recorded at finalizeCallable (the one point `owner` is set); moved to the graveyard when the token
 // dies. The token is CallableInfo's first member, so its address is the CallableInfo's.
 struct CallableIdentity { ISymbol mangledName; ISymbol module; const CallableRegistry* owner; };
-static std::unordered_map<const void*, CallableIdentity>& finalizedIdentities() {
-    static auto* s = new std::unordered_map<const void*, CallableIdentity>();
+static FlatMap<const void*, CallableIdentity>& finalizedIdentities() {
+    static auto* s = new FlatMap<const void*, CallableIdentity>();
     return *s;
 }
-static std::unordered_map<const void*, CallableIdentity>& deadIdentities() {
-    static auto* s = new std::unordered_map<const void*, CallableIdentity>();
+static FlatMap<const void*, CallableIdentity>& deadIdentities() {
+    static auto* s = new FlatMap<const void*, CallableIdentity>();
     return *s;
 }
 // offsetof on a non-standard-layout type is conditionally supported: MSVC, GCC and clang all
@@ -796,7 +796,7 @@ void CallableRegistry::assignFuncId(CallableInfo& info) {
     byFuncId_.push_back(&info);
 }
 
-std::vector<uint32_t> CallableRegistry::canonicalizeFuncIds(const std::unordered_set<const CallableInfo*>& live) {
+std::vector<uint32_t> CallableRegistry::canonicalizeFuncIds(const FlatSet<const CallableInfo*>& live) {
     const size_t n = byFuncId_.size();
     std::vector<uint32_t> remap(n);
     for (size_t i = 0; i < n; ++i) remap[i] = static_cast<uint32_t>(i);
@@ -1119,7 +1119,7 @@ void CallableRegistry::clearPendingSpecializations() {
     // so its AST lands in this queue rather than in `ownedGenericAsts_`), and
     // `genInlineExpansion` sizes a vector from `declAst->functionDecl.paramNames.size()`.
     // Collect what is being freed, then null every pointer into it.
-    std::unordered_set<const Node*> freed;
+    FlatSet<const Node*> freed;
     for (const auto& spec : pendingSpecializations_)
         if (spec.ast) freed.insert(spec.ast.get());
     if (!freed.empty()) {
@@ -1177,7 +1177,7 @@ void CallableRegistry::resolveBorrowBodies() const {
 // are not this function's to infer.
 void CallableRegistry::resolveBorrowBody(const CallableInfo* need) const {
     std::vector<BorrowBody> unit;
-    std::unordered_set<const CallableInfo*> seen;
+    FlatSet<const CallableInfo*> seen;
     std::vector<const CallableInfo*> stack{need};
     while (!stack.empty()) {
         const CallableInfo* ci = stack.back();
@@ -1607,7 +1607,7 @@ std::vector<CallableRegistry::CallableDispatchInfo> CallableRegistry::getExternD
 }
 
 std::vector<std::pair<uint32_t, ExternFuncInfo*>> CallableRegistry::externsByFuncId() {
-    std::unordered_map<uint32_t, ExternFuncInfo*> byName;   // ISymbol index -> binding
+    FlatMap<uint32_t, ExternFuncInfo*> byName;   // ISymbol index -> binding
     for (auto* ext : getAllExternFuncs()) byName[ext->name.index()] = ext;
     std::vector<std::pair<uint32_t, ExternFuncInfo*>> result;
     for (const auto& info : getExternDispatchInfo()) {

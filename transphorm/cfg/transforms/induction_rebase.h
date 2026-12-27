@@ -25,9 +25,10 @@
 // rebased only while they fit the allocator's budget at its peak (the shared pressure
 // model). A scalar step's multiples are immediates.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analysis.h>
 
-#include <unordered_set>
 
 struct BasicBlock;
 
@@ -42,6 +43,6 @@ public:
 
     // Loops by header block, as ParallelAccumulators takes them: when set, only those in
     // `onlyHeaders`, never those in `skipHeaders`.
-    const std::unordered_set<const BasicBlock*>* onlyHeaders = nullptr;
-    const std::unordered_set<const BasicBlock*>* skipHeaders = nullptr;
+    const FlatSet<const BasicBlock*>* onlyHeaders = nullptr;
+    const FlatSet<const BasicBlock*>* skipHeaders = nullptr;
 };

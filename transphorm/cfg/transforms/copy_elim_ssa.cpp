@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/copy_elim_ssa.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -18,7 +20,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 // ===========================================================================
@@ -1009,7 +1010,7 @@ PhysReads physReadsFrom(const CFGBlock* block, size_t from, const PhysRegFlags* 
 
 std::string firstPhysRead(const CFGBlock* block, size_t from, bool isXmm, int r) {
     std::vector<std::pair<const CFGBlock*, size_t>> work{{block, from}};
-    std::unordered_set<const CFGBlock*> seen{block};
+    FlatSet<const CFGBlock*> seen{block};
     VRegList scratch;
     for (size_t w = 0; w < work.size(); ++w) {
         const CFGBlock* b = work[w].first;

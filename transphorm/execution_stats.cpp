@@ -1,5 +1,7 @@
 #include <transphorm/execution_stats.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/phorm_flags.h>   // kProfileOutput
 
 #include <fstream>
@@ -150,7 +152,7 @@ void ExecutionStats::reportCallTree(std::ostream& out) {
     struct TreePrinter {
         std::ostream& out;
         const std::map<uint32_t, std::vector<EdgeInfo>>& adj;
-        const std::unordered_map<ISymbol, FunctionStats>& funcStats;
+        const FlatMap<ISymbol, FunctionStats>& funcStats;
         std::set<uint32_t>& visited;
 
         void print(uint32_t nodeIdx, int depth, uint64_t callCount, uint64_t edgeCycles) {

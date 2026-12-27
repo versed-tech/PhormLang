@@ -3,6 +3,7 @@
 #include <platphorm/actor_runtime.h>
 #include <platphorm/context_switch_blob.h>   // the preserving thunk (__preserve_thunk)
 #include <platphorm/coroutine_runtime.h>
+#include <platphorm/flat_map.h>
 #include <platphorm/foreign_bind.h>
 #include <platphorm/image_run.h>   // phorm_main_result
 #include <platphorm/runtime_helpers.h>
@@ -17,7 +18,6 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 #define PHORM_INTRINSIC(name, fn) IntrinsicNative{name, (void*)&fn, #fn, false}
 // A native defined in the compiler (transphorm): the compiler as a library and comptime
@@ -277,9 +277,9 @@ const IntrinsicNative kAddressOnlyNatives[] = {
 };
 
 // ISymbol index of each entry's name -> the entry. A name registered twice is a broken table.
-const std::unordered_map<uint32_t, const IntrinsicNative*>& byName() {
-    static const std::unordered_map<uint32_t, const IntrinsicNative*> map = [] {
-        std::unordered_map<uint32_t, const IntrinsicNative*> m;
+const FlatMap<uint32_t, const IntrinsicNative*>& byName() {
+    static const FlatMap<uint32_t, const IntrinsicNative*> map = [] {
+        FlatMap<uint32_t, const IntrinsicNative*> m;
         m.reserve(std::size(kIntrinsicNatives));
         for (const IntrinsicNative& n : kIntrinsicNatives)
             if (!m.emplace(ISymbol::intern(n.name).index(), &n).second)
@@ -300,8 +300,8 @@ const IntrinsicNative* findIntrinsicNative(ISymbol mangledName, ISymbol shortNam
 }
 
 const IntrinsicNative* findIntrinsicNativeByAddress(const void* addr) {
-    static const std::unordered_map<const void*, const IntrinsicNative*> map = [] {
-        std::unordered_map<const void*, const IntrinsicNative*> m;
+    static const FlatMap<const void*, const IntrinsicNative*> map = [] {
+        FlatMap<const void*, const IntrinsicNative*> m;
         for (const IntrinsicNative& n : kIntrinsicNatives) m.emplace(n.addr, &n);
         for (const IntrinsicNative& n : kAddressOnlyNatives) m.emplace(n.addr, &n);
         return m;

@@ -85,6 +85,7 @@
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/jit_debug.h>
 
 #include <transphorm/cfg_pass_timer.h>
@@ -106,7 +107,6 @@
 #include <cstdint>
 #include <optional>
 #include <sstream>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1683,7 +1683,7 @@ static void verifyCoalesceDeadness(CFG& cfg, CFGBlock* block, InstrVec& ins, siz
                                    VReg pd, UsesReg usesReg) {
                     CFG_PASS_TIME("Verify::PeepholeReadsLater");
                     std::vector<CFGBlock*> work;
-                    std::unordered_set<CFGBlock*> seen;
+                    FlatSet<CFGBlock*> seen;
                     bool readsLater = false, settled = false;
                     // Rest of THIS block first, then successors.
                     // A redefinition is not only an explicit GPR def: a call

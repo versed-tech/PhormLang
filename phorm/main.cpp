@@ -69,7 +69,7 @@ extern Flag kDumpCpu;   // phorm_flags.cpp: print the CPU's features and exit
 // compile's CPU. An ASan build stays on the CRT, whose allocations ASan intercepts to place its
 // redzones. A request is rounded up to 16 bytes, the alignment operator new owes (the slots of
 // such classes are 16-aligned). A pointer outside the allocator's segments reaching delete --
-// malloc'd memory freed as new'd -- is refused rather than read as a block header.
+// malloc'd memory freed as new'd -- is refused by the free itself, never read as a block header.
 void* compilerHeapAlloc(std::size_t size) {
 #ifdef PHORM_ASAN_BUILD
     return std::malloc(size ? size : 1);
@@ -81,11 +81,13 @@ void compilerHeapFree(void* p) {
 #ifdef PHORM_ASAN_BUILD
     std::free(p);
 #else
-    if (p && !phorm_allocator_owns(p)) {
-        std::fprintf(stderr, "operator delete: %p was not allocated by operator new\n", p);
-        throw std::logic_error("operator delete: a pointer operator new did not return");
+    try {
+        phorm_allocator_free(p);
+    } catch (const std::exception& e) {
+        // Printed here: this leaves a noexcept operator delete, which ends the process.
+        std::fprintf(stderr, "operator delete: %p was not allocated by operator new (%s)\n", p, e.what());
+        throw;
     }
-    phorm_allocator_free(p);
 #endif
 }
 

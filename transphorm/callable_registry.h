@@ -1,5 +1,6 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
 #include <platphorm/foreign_bind.h>   // ForeignBindSlots
 
 #include <transphorm/borrow_facts.h>   // BorrowFacts (held by value)
@@ -140,7 +141,7 @@ namespace Precedence {
     constexpr int POSTFIX = 50;
 }
 
-using OperatorTable = std::unordered_map<ISymbol, OperatorSyntax>;
+using OperatorTable = FlatMap<ISymbol, OperatorSyntax>;
 
 // Callable metadata — each CallableInfo is a self-contained, unique callable
 // identified by (mangledName, module).  Mirrors TypeInfo's (name, module) uniqueness.
@@ -716,7 +717,7 @@ inline void addModuleOnce(std::vector<ISymbol>& modules, ISymbol module) {
 // Storage: two-level map mangledName → (module → CallableInfo*), mirroring TypeRegistry
 class CallableRegistry : public ForeignBindSlots {
 public:
-    using CallableModuleMap = std::unordered_map<ISymbol, CallableInfo*>;
+    using CallableModuleMap = FlatMap<ISymbol, CallableInfo*>;
 
     // ForeignBindSlots over CallableInfo (a run that still reads this registry).
     bool isNativeSite(uint32_t funcId) override;
@@ -1082,7 +1083,7 @@ public:
     // callable sharing a slot moves with it. Returns old id -> new id (identity below the fixed
     // prefix); the caller rewrites what holds an id outside the registry -- a Function's copy, an
     // #asm call's `imm`. Only at the link barrier: nothing may have consumed an id's VALUE yet.
-    std::vector<uint32_t> canonicalizeFuncIds(const std::unordered_set<const CallableInfo*>& live);
+    std::vector<uint32_t> canonicalizeFuncIds(const FlatSet<const CallableInfo*>& live);
     // The ids below which every live callable sits, once canonicalizeFuncIds ran: what an image's
     // dispatch table holds. numFuncIds() until then.
     uint32_t liveFuncIds() const { return liveFuncIds_ == UINT32_MAX ? numFuncIds() : liveFuncIds_; }
@@ -1619,7 +1620,7 @@ public:
     const ComptimeIntrinsicInfo* comptimeIntrinsicFor(const Node& call) const;
     // Whether a CALL node is the built-in `bit_cast<T>(v)`: the name, one type argument, one value.
     static bool isBitCastCall(const Node& call);
-    const std::unordered_map<ISymbol, ComptimeIntrinsicInfo>& getComptimeIntrinsics() const { return comptimeIntrinsics_; }
+    const FlatMap<ISymbol, ComptimeIntrinsicInfo>& getComptimeIntrinsics() const { return comptimeIntrinsics_; }
 
     // Cache of compile-time `#run` evaluations, shared across IRGen passes.
     //
@@ -1718,7 +1719,7 @@ private:
     // Runs every match that has not run, each once in a compile.
     void runOutstandingHooks();
     bool ownHooksReady_ = true;                       // false from an own hook's registration on
-    std::unordered_set<ISymbol> traitsGivenHere_;
+    FlatSet<ISymbol> traitsGivenHere_;
 
     std::vector<std::unique_ptr<TraitRequirements>> traitRequirements_;
     // A function `pattern` asks for on `type`, among those `from` can call (null: any at all).
@@ -1746,11 +1747,11 @@ private:
     std::unordered_set<TypeInfo::ConstPointer> derivedOpsRegistered_;
 
     // Index by name for fast lookup (name -> vector of overloads)
-    std::unordered_map<ISymbol, std::vector<CallableInfo*>> byName_;
+    FlatMap<ISymbol, std::vector<CallableInfo*>> byName_;
 
     // Two-level index by mangled name: mangledName -> (module -> CallableInfo*)
     // Mirrors TypeRegistry::typeMap_
-    std::unordered_map<ISymbol, CallableModuleMap> byMangledName_;
+    FlatMap<ISymbol, CallableModuleMap> byMangledName_;
 
     // Direct pointers to builtin intrinsics (populated by registerStandaloneIntrinsics)
     Builtins builtins_;
@@ -1782,10 +1783,10 @@ private:
     std::vector<PendingSpecialization> pendingSpecializations_;
 
     // recordBorrowBody's bodies, by callable. Mutable for resolveBorrowBodies.
-    mutable std::unordered_map<CallableInfo*, const Node*> borrowBodies_;
+    mutable FlatMap<CallableInfo*, const Node*> borrowBodies_;
 
     // Compile-time intrinsic table (name -> metadata)
-    std::unordered_map<ISymbol, ComptimeIntrinsicInfo> comptimeIntrinsics_;
+    FlatMap<ISymbol, ComptimeIntrinsicInfo> comptimeIntrinsics_;
 
     // See runBlockCache() public accessor above for semantics.
     std::unordered_map<RunBlockCacheKey, RunBlockCacheEntry, RunBlockCacheKeyHash> runBlockCache_;

@@ -3,6 +3,8 @@
 #include <inphorm/phys_reg_set.h>
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/frame_slot.h>
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -20,7 +22,6 @@
 #include <array>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 // A set of value names, kept sorted.
@@ -47,7 +48,7 @@ static void namesIntersect(RegisterNames& a, const RegisterNames& b) {
 struct RegisterNamesState {
     bool top = true;
     std::array<RegisterNames, 3 * kFileSpan> reg;
-    std::unordered_map<int32_t, RegisterNames> slot;
+    FlatMap<int32_t, RegisterNames> slot;
     bool operator==(const RegisterNamesState& o) const { return top == o.top && reg == o.reg && slot == o.slot; }
 };
 
@@ -58,7 +59,7 @@ struct RegisterNamesRun {
     const VRegToInt& xmmColors;
     const VRegToInt& maskColors;
     const std::string fname;
-    std::unordered_map<int32_t, SpillSlotClass> slotClass;
+    FlatMap<int32_t, SpillSlotClass> slotClass;
     std::array<int, kFileSpan> gprKeyOfPhys{};
     RegisterNamesCensus census;
 

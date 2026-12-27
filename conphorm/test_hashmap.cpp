@@ -1,3 +1,5 @@
+#include <platphorm/flat_map.h>
+
 #include <transphorm/hashmap.h>
 
 #include <conphorm/catch.hpp>
@@ -190,7 +192,7 @@ TEST_CASE("HashMap: Pre-sized capacity avoids resize", "[hashmap][resize]") {
 
 TEST_CASE("HashMap: Correctness vs std::unordered_map - Random insertions", "[hashmap][correctness]") {
     HashMap<int64_t, int64_t> map;
-    std::unordered_map<int64_t, int64_t> reference;
+    FlatMap<int64_t, int64_t> reference;
 
     RandomDataGenerator_HM gen(12345);
 
@@ -207,7 +209,7 @@ TEST_CASE("HashMap: Correctness vs std::unordered_map - Random insertions", "[ha
 
 TEST_CASE("HashMap: Correctness vs std::unordered_map - Mixed operations", "[hashmap][correctness]") {
     HashMap<int64_t, int64_t> map;
-    std::unordered_map<int64_t, int64_t> reference;
+    FlatMap<int64_t, int64_t> reference;
 
     RandomDataGenerator_HM gen(67890);
     requireMixedOpsMatchReference(map, reference, 500, [&]() { return gen.next(); });
@@ -502,7 +504,7 @@ struct PerfInput_HM {
     void fill(HashMap<int64_t, int64_t>& map) const {
         for (size_t i = 0; i < keys.size(); ++i) map.insert(keys[i], values[i]);
     }
-    void fill(std::unordered_map<int64_t, int64_t>& reference) const {
+    void fill(FlatMap<int64_t, int64_t>& reference) const {
         for (size_t i = 0; i < keys.size(); ++i) reference[keys[i]] = values[i];
     }
 };
@@ -537,7 +539,7 @@ TEST_CASE("HashMap: Performance vs std::unordered_map - Insertions", "[.benchmar
     double hashmap_time = timer.elapsed_ms();
 
     timer.start();
-    std::unordered_map<int64_t, int64_t> reference;
+    FlatMap<int64_t, int64_t> reference;
     in.fill(reference);
     double std_time = timer.elapsed_ms();
 
@@ -551,7 +553,7 @@ TEST_CASE("HashMap: Performance vs std::unordered_map - Lookups", "[.benchmark][
     const std::vector<int64_t>& keys = in.keys;
 
     HashMap<int64_t, int64_t> map;
-    std::unordered_map<int64_t, int64_t> reference;
+    FlatMap<int64_t, int64_t> reference;
     in.fill(map);
     in.fill(reference);
 
@@ -593,7 +595,7 @@ TEST_CASE("HashMap: Performance vs std::unordered_map - Deletions", "[.benchmark
         map.erase(keys[i]);
     double hashmap_time = timer.elapsed_ms();
 
-    std::unordered_map<int64_t, int64_t> reference;
+    FlatMap<int64_t, int64_t> reference;
     in.fill(reference);
     timer.start();
     for (size_t i = 0; i < COUNT / 2; ++i)
@@ -626,7 +628,7 @@ TEST_CASE("HashMap: Performance vs std::unordered_map - Mixed workload", "[.benc
     double hashmap_time = timer.elapsed_ms();
 
     timer.start();
-    std::unordered_map<int64_t, int64_t> reference;
+    FlatMap<int64_t, int64_t> reference;
     in.fill(reference);
     for (size_t i = 0; i < COUNT / 2; ++i) {
         auto it = reference.find(keys[i]);

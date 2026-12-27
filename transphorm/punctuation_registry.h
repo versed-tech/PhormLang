@@ -1,10 +1,11 @@
 #pragma once
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>
 #include <transphorm/lexer.h>
 
 #include <string_view>
-#include <unordered_map>
 
 class PunctuationRegistry {
 public:
@@ -13,7 +14,7 @@ public:
         bool isBuiltin = true;
     };
 
-    using MapType = std::unordered_map<ISymbol, Entry>;
+    using MapType = FlatMap<ISymbol, Entry>;
 
     // Register punctuation - isBuiltin defaults to true
     static void registerPunct(std::string_view punct, Token::Type type, bool isBuiltin);

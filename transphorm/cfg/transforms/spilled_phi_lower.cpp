@@ -1,6 +1,9 @@
 #include <transphorm/cfg/transforms/spilled_phi_lower.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -24,8 +27,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 
@@ -89,17 +90,17 @@ struct PhiLowerRun {
     uint32_t& numEdgeStoresElided_;
     VRegToVReg& freshToOrig_;
 
-    std::unordered_map<VReg, int32_t> slotOf{};
-    std::unordered_set<VReg> reloaded{};    // the vregs a RELOAD defines
-    std::unordered_map<VReg, RegCls> slotCls{};
+    VRegMap<int32_t> slotOf{};
+    VRegSet reloaded{};    // the vregs a RELOAD defines
+    VRegMap<RegCls> slotCls{};
     struct PhiInfo { int32_t slot; RegCls cls; };
-    std::unordered_map<VReg, PhiInfo> spilledPhi{};
-    std::unordered_map<VReg, const Instruction*> storedAfterDef{};
+    VRegMap<PhiInfo> spilledPhi{};
+    VRegMap<const Instruction*> storedAfterDef{};
     // A value stored right after its (non-phi) def: a store-at-drop that landed at the def, in
     // its slot wherever it is live as surely as a FLAG_STORE_AFTER_DEF one. Kept apart from
     // storedAfterDef, which also says which phis are spilled.
-    std::unordered_set<VReg> storedAtDef{};
-    std::unordered_map<VReg, const Instruction*> phiOf{};
+    VRegSet storedAtDef{};
+    VRegMap<const Instruction*> phiOf{};
     // An edge store elided because its source is a register phi whose inputs are all in the
     // slot: that phi may now have no use left.
     bool elidedThroughPhi = false;
@@ -107,12 +108,12 @@ struct PhiLowerRun {
     // `kFirstVirtualReg` and publishes the high-water mark on every mint (vreg_minter.h).
     std::optional<VRegMinter> minter{};
     std::vector<EdgeAction> actions{};
-    std::unordered_map<int32_t, size_t> slotIndex{};
+    FlatMap<int32_t, size_t> slotIndex{};
     std::vector<BitVector> slotLiveIn{};
-    using SlotNeeds = std::unordered_map<int32_t, std::vector<VReg>>;
+    using SlotNeeds = FlatMap<int32_t, std::vector<VReg>>;
     std::vector<SlotNeeds> needIn{};
-    std::unordered_map<VReg, std::pair<CFGBlock*, long>> defAt{};
-    std::unordered_map<BasicBlock*, std::vector<std::pair<size_t, Instruction>>> sinks{};
+    VRegMap<std::pair<CFGBlock*, long>> defAt{};
+    FlatMap<BasicBlock*, std::vector<std::pair<size_t, Instruction>>> sinks{};
     std::vector<EdgeAction*> edgeActions{};
     // The block each (pred, succ) edge now arrives from: pred, or the block a split put on it.
     std::map<std::pair<CFGBlock*, CFGBlock*>, CFGBlock*> arrivesFrom{};
@@ -121,7 +122,7 @@ struct PhiLowerRun {
     bool didSplit = false;
 
     void collectSpilledPhis();
-    bool inSlot(VReg v, int32_t S, std::unordered_set<VReg>& open);
+    bool inSlot(VReg v, int32_t S, VRegSet& open);
     int32_t slotHolding(VReg v);
     VReg freshLike(RegCls cls, VReg like);
     // The register file of `v`, a SPILL's source or a RELOAD's result: the vector file where
@@ -308,7 +309,7 @@ void PhiLowerRun::collectSpilledPhis() {
 // the loop's exit, read as "in S" here, would elide the store into the inner loop's memory
 // phi, and the inner loop would read S unwritten on its first trip. `open` holds the phis
 // being decided, so a loop of phis rests on its inputs from outside.
-bool PhiLowerRun::inSlot(VReg v, int32_t S, std::unordered_set<VReg>& open) {
+bool PhiLowerRun::inSlot(VReg v, int32_t S, VRegSet& open) {
     auto sit = slotOf.find(v);
     if (sit != slotOf.end()) {
         if (sit->second != S) return false;
@@ -329,7 +330,7 @@ bool PhiLowerRun::inSlot(VReg v, int32_t S, std::unordered_set<VReg>& open) {
 int32_t PhiLowerRun::slotHolding(VReg v) {
     if (!phiOf.count(v)) return -1;
     std::vector<VReg> work{v};
-    std::unordered_set<VReg> seen{v};
+    VRegSet seen{v};
     int32_t T = -1;
     while (!work.empty() && T < 0) {
         const VReg x = work.back();
@@ -344,7 +345,7 @@ int32_t PhiLowerRun::slotHolding(VReg v) {
             if (a != NO_REG && seen.insert(a).second) work.push_back(a);
     }
     if (T < 0) return -1;
-    std::unordered_set<VReg> open;
+    VRegSet open;
     return inSlot(v, T, open) ? T : -1;
 }
 
@@ -405,7 +406,7 @@ void PhiLowerRun::collectActions() {
                     act.pred = pred;
                     act.succ = B;
                     auto sit = slotOf.find(src);
-                    std::unordered_set<VReg> open;
+                    VRegSet open;
                     if (inSlot(src, S, open)) {
                         if (sit == slotOf.end()) {
                             elidedThroughPhi = true;
@@ -605,7 +606,7 @@ void PhiLowerRun::buildSlotLiveness() {
         for (auto& bp : cfg.blocks) {
             CFGBlock* b = bp.get();
             if (!b->reachable || !b->irBlock) continue;
-            std::unordered_set<int32_t> written;
+            FlatSet<int32_t> written;
             for (const Instruction& in : b->irBlock->instructions) {
                 slotsRead(in, rd);
                 for (int32_t slot : rd)
@@ -685,7 +686,7 @@ void PhiLowerRun::buildSlotNeeds() {
     {
         CFG_PASS_TIME("PhiLower::SlotNeeds");
         const size_t nb = cfg.numBlocks();
-        std::vector<std::unordered_set<int32_t>> writes(nb);
+        std::vector<FlatSet<int32_t>> writes(nb);
         for (auto& bp : cfg.blocks) {
             CFGBlock* b = bp.get();
             if (!b->reachable || !b->irBlock) continue;

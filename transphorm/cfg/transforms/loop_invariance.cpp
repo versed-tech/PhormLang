@@ -3,6 +3,8 @@
 #include <inphorm/ir_ops.h>             // defThroughCopies: the copy and extend ops
 #include <inphorm/x64_regs.h>           // defInstrOf: x64::isVirtualReg
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>         // Function::name (DefInstrIndex::check's diagnostic)
@@ -213,8 +215,8 @@ const char* singleLatchAndPreheader(const LoopInfo* L, CFGBlock*& latch, CFGBloc
 }
 
 bool innermostSingleLatchSelected(const LoopInfo* L,
-                                  const std::unordered_set<const BasicBlock*>* onlyHeaders,
-                                  const std::unordered_set<const BasicBlock*>* skipHeaders) {
+                                  const FlatSet<const BasicBlock*>* onlyHeaders,
+                                  const FlatSet<const BasicBlock*>* skipHeaders) {
     if (!L->children.empty() || L->backEdgeSources.size() != 1) return false;
     const BasicBlock* hb = L->header ? L->header->irBlock : nullptr;
     if (onlyHeaders && !onlyHeaders->count(hb)) return false;

@@ -1,5 +1,6 @@
 #include <transphorm/parser.h>
 
+#include <platphorm/flat_map.h>
 #include <platphorm/profile_scope.h>
 #include <platphorm/runtime_helpers.h>   // phorm_stack_headroom (parseExpression's recursion guard)
 
@@ -4441,9 +4442,9 @@ std::unique_ptr<Node> Parser::parseUsingDecl() {
     // error return included. (Declarations are top level, so there is no enclosing scope to
     // see through.)
     struct AliasParamScope {
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer>& scope;
-        std::unordered_map<ISymbol, TypeInfo::ConstPointer> outer;
-        explicit AliasParamScope(std::unordered_map<ISymbol, TypeInfo::ConstPointer>& s)
+        FlatMap<ISymbol, TypeInfo::ConstPointer>& scope;
+        FlatMap<ISymbol, TypeInfo::ConstPointer> outer;
+        explicit AliasParamScope(FlatMap<ISymbol, TypeInfo::ConstPointer>& s)
             : scope(s), outer(std::move(s)) { scope.clear(); }
         ~AliasParamScope() { scope = std::move(outer); }
     } aliasParamScope(typeParamScope_);

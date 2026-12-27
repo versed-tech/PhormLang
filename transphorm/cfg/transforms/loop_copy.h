@@ -18,13 +18,16 @@
 //   mergeLoopCopyExits  the exits gain the clone's edges; live-outs get merge phis
 //   finishLoopCopy      rebuild, settle, apply, collapse, re-analyze, audit
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_instruction.h>     // VReg
 
 #include <transphorm/cfg/transforms/cfg_edit.h>                 // PhiFixup
 
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 struct CFG;
@@ -54,10 +57,10 @@ struct LoopCopy {
     std::vector<PhiFixup> exitFix;    // the exit blocks' phis
     std::vector<PhiFixup> loopFix;    // every loop block's phis; a caller re-keys the header's
     // The copy (cloneLoopRegion).
-    std::unordered_map<VReg, VReg> map;            // original -> clone, seeded entries included
+    VRegMap<VReg> map;            // original -> clone, seeded entries included
     std::vector<VReg> headerPhis;                   // the original header's phi results, in order
-    std::unordered_map<CFGBlock*, BasicBlock*> blockMap;
-    std::unordered_map<BasicBlock*, BasicBlock*> irClone;
+    FlatMap<CFGBlock*, BasicBlock*> blockMap;
+    FlatMap<BasicBlock*, BasicBlock*> irClone;
     BasicBlock* cloneHeader = nullptr;
     BasicBlock* cloneLatch = nullptr;
     // Everything to apply in finishLoopCopy, in order.

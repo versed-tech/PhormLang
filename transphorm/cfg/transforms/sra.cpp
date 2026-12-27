@@ -1,8 +1,10 @@
 #include <transphorm/cfg/transforms/sra.h>
 
+#include <inphorm/vreg_map.h>
 #include <inphorm/x64_regs.h>   // isVirtualReg: the qword split follows SSA copies only
 
 #include <platphorm/flag_registry.h>
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>   // CFG_PASS_TIME -- split Ssa::Sra into its phases
 #include <transphorm/ir_access.h>
@@ -30,7 +32,6 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -221,7 +222,7 @@ static std::vector<const SraSite*> firstUndefinedLoads(
         }
     }
     std::vector<const SraSite*> first(k, nullptr);
-    std::unordered_map<const CFGBlock*, int> firstDef;   // block -> earliest def index
+    FlatMap<const CFGBlock*, int> firstDef;   // block -> earliest def index
     for (size_t c = 0; c < k; ++c) {
         const std::vector<SraSite>& sites = *sitesOf[c];
         firstDef.clear();
@@ -240,7 +241,7 @@ static std::vector<const SraSite*> firstUndefinedLoads(
         // exit lacks the def, to the entry (or a block already on the path, a loop).
         if (kSraTrace && first[c]) {
             std::string path = blockId(first[c]->block);
-            std::unordered_set<const CFGBlock*> onPath{first[c]->block};
+            FlatSet<const CFGBlock*> onPath{first[c]->block};
             for (const CFGBlock* B = first[c]->block; B != cfg.entry;) {
                 const CFGBlock* next = nullptr;
                 for (CFGBlock* P : B->predecessors)
@@ -264,7 +265,7 @@ static std::vector<const SraSite*> firstUndefinedLoads(
 static std::vector<std::vector<char>> liveInOf(CFG& cfg, const std::vector<VReg>& scalars) {
     const size_t n = cfg.numBlocks();
     const size_t k = scalars.size();
-    std::unordered_map<VReg, size_t> slot;
+    VRegMap<size_t> slot;
     for (size_t i = 0; i < k; ++i) slot[scalars[i]] = i;
     std::vector<BitVector> ue(n, BitVector(k)), def(n, BitVector(k)), in(n, BitVector(k));
     VRegList uses;
@@ -345,7 +346,7 @@ static CopyEnds copyEnds(const MemoryAccess& a, const ReachingDefsResult& rd, co
 // there (rangeLoc, through reaching defs) was ranges x copies resolutions. A round edits the IR
 // only after its scans, so the ends stay what they were resolved as.
 struct SraCopyEnds {
-    std::unordered_map<const MemoryAccess*, CopyEnds> ends;
+    FlatMap<const MemoryAccess*, CopyEnds> ends;
     SraCopyEnds(const std::vector<const MemoryAccess*>& accs, const ReachingDefsResult& rd, const Function* fn) {
         for (const MemoryAccess* a : accs)
             if (a->loc.wildcard && isAggregateCopy(a->block->irBlock->instructions[a->instrIndex].op))
@@ -796,7 +797,7 @@ static size_t splitQwordCopies(CFG& cfg, const SraAccessIndex& idx, const Memory
     // Each vreg's readers, one entry a use: a split value's readers may be in other blocks (the
     // load dominates them, SSA), and each is rewritten where it is.
     struct Site { CFGBlock* block; int index; };
-    std::unordered_map<VReg, std::vector<Site>> readers;
+    VRegMap<std::vector<Site>> readers;
     VRegList us;
     for (auto& bp : cfg.blocks) {
         if (!bp->reachable || !bp->irBlock) continue;
@@ -1337,7 +1338,7 @@ void renameSraScalars(CFG& cfg, const std::vector<SraPromotion>& promos, VRegMin
             if (site.kind != SraSiteKind::Load) defBlocks[pr.s.num()].set(site.block->id);
     }
     const std::vector<std::vector<char>> liveIn = liveInOf(cfg, scalars);
-    std::unordered_map<VReg, size_t> scalarIdx;
+    VRegMap<size_t> scalarIdx;
     for (size_t i = 0; i < scalars.size(); ++i) scalarIdx[scalars[i]] = i;
     auto shouldPlace = [&](VReg v, const CFGBlock* b) {
         auto it = scalarIdx.find(v);

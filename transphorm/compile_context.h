@@ -3,6 +3,8 @@
 // CompileContext on its own, apart from ir_core.h: it holds both registries BY VALUE, so
 // it needs their full definitions, while Function / IR / BasicBlock need neither.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>  // CallableRegistry (held by value)
 #include <transphorm/ir_core.h>            // RodataSegment, GlobalDataSegment
 #include <transphorm/ISymbol.h>
@@ -14,8 +16,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 struct ModuleInterface;   // module_reader.h -- held only by opaque unique_ptr (the import cache)
@@ -43,8 +43,8 @@ struct CompileContext {
     // The buffer is [imported segments at importBase | own globals at importedTotalSize]. The GLOBAL_ADDR
     // resolver turns a body's MODULE-LOCAL disp into an address with importBase[dep] (a dep ref) or
     // importedTotalSize (an own ref). A globals-segment concern owned HERE, not on CallableRegistry.
-    std::unordered_map<ISymbol, GlobalDataSegment> importedGlobals;  // dep qualifier -> its 0-based block
-    std::unordered_map<ISymbol, size_t> importBase;                  // dep qualifier -> base in the buffer
+    FlatMap<ISymbol, GlobalDataSegment> importedGlobals;  // dep qualifier -> its 0-based block
+    FlatMap<ISymbol, size_t> importBase;                  // dep qualifier -> base in the buffer
     size_t importedTotalSize = 0;                                    // = own block base (sum of dep blocks)
     // Copy a dep's OWN 0-based segment in (no rebasing), assign its 8-aligned base, bump the running total.
     // Idempotent by module (a repeat import is a no-op). Defined in ir_core.cpp.
@@ -59,8 +59,8 @@ struct CompileContext {
     // per-thread block is the concatenation of the module segments in the same
     // leaves-first order.
     GlobalDataSegment tlsGlobals;                                 // OWNED -- this module's own threadlocals
-    std::unordered_map<ISymbol, GlobalDataSegment> importedTls;   // dep qualifier -> its 0-based TLS block
-    std::unordered_map<ISymbol, size_t> tlsBase;                  // dep qualifier -> base in the TLS block
+    FlatMap<ISymbol, GlobalDataSegment> importedTls;   // dep qualifier -> its 0-based TLS block
+    FlatMap<ISymbol, size_t> tlsBase;                  // dep qualifier -> base in the TLS block
     size_t importedTlsTotalSize = 0;                              // = own TLS block base
     void addImportedTls(ISymbol module, GlobalDataSegment seg);
 
@@ -79,14 +79,14 @@ struct CompileContext {
     // cache hit short-circuits importDependency before it re-copies the dep's block), so clearing one
     // without the other would leave a re-imported module's globals unseeded. ModuleInterface is opaque
     // here (module_reader.h); ~CompileContext is out-of-line so the unique_ptr dtor sees the full type.
-    std::unordered_map<ISymbol, std::unique_ptr<ModuleInterface>> importedInterfaces;
+    FlatMap<ISymbol, std::unique_ptr<ModuleInterface>> importedInterfaces;
     const ModuleInterface* importedInterface(ISymbol qualifier) const;
     // An imported static library: its code and its global block are its
     // archive's, never this compile's.
     bool isStaticLibrary(ISymbol module) const;
     // Static libraries whose charging versions this program's actor code links: an AOT image
     // then provides what their charging member needs.
-    std::unordered_set<ISymbol> chargingLibraries;
+    FlatSet<ISymbol> chargingLibraries;
     const ModuleInterface* storeImportedInterface(ISymbol qualifier, std::unique_ptr<ModuleInterface> iface);
 
     // Named integer constants: a `const` global of integral type whose initializer folds. A
@@ -95,7 +95,7 @@ struct CompileContext {
     // pmod. The unit's own are recorded as the parser meets them (module -> name -> constant);
     // an imported module's EXPORTED ones come from its interface (GlobalDef::constValue).
     struct NamedConstant { int64_t value; TypeInfo::ConstPointer type; };
-    std::unordered_map<ISymbol, std::unordered_map<ISymbol, NamedConstant>> namedConstants;
+    FlatMap<ISymbol, FlatMap<ISymbol, NamedConstant>> namedConstants;
     std::optional<NamedConstant> namedConstantIn(ISymbol module, ISymbol name) const;
     // The one visible module defining `name`; nullopt for none, or for several (`ambiguous`
     // then names them).
@@ -105,7 +105,7 @@ struct CompileContext {
     // buffer's `len` (its element count, which is in the type) folds where a constant is
     // needed (`int<len(TABLE)>`). Recorded and resolved as the named constants are; an
     // imported one comes from its interface (GlobalDef::type).
-    std::unordered_map<ISymbol, std::unordered_map<ISymbol, TypeInfo::ConstPointer>> namedBuffers;
+    FlatMap<ISymbol, FlatMap<ISymbol, TypeInfo::ConstPointer>> namedBuffers;
     TypeInfo::ConstPointer namedBufferIn(ISymbol module, ISymbol name) const;
     // `type` (const unwrapped) if it is a concrete buffer, its length in the type rather than an
     // expression or a value parameter still to bind; else null.
@@ -116,12 +116,12 @@ struct CompileContext {
     // One reader per fresh-loaded module's pmod image this context has been served from,
     // keyed by the image's bytes: its tables resolve into
     // THIS context once, however many of its functions are served. Opaque (module_reader.h).
-    std::unordered_map<const void*, std::unique_ptr<ServedImage>> servedImages;
+    FlatMap<const void*, std::unique_ptr<ServedImage>> servedImages;
 
     // Each quote body this compile instantiated, decoded with ITS registries from the
     // TemplateStore's image once (TemplateStore::lookup) and cloned per instantiation after.
     // Opaque (ast.h).
-    std::unordered_map<uint64_t, std::unique_ptr<Node>> quoteBodies;
+    FlatMap<uint64_t, std::unique_ptr<Node>> quoteBodies;
     std::mutex quoteBodiesMutex;
 
     // The modules a name WRITTEN IN `unit` may resolve to: `unit` itself, BUILTIN, and the
@@ -137,7 +137,7 @@ struct CompileContext {
     ISymbol compileUnit;
     bool compileUnitSet = false;
     std::vector<ISymbol> compileUnitImports;
-    std::unordered_map<ISymbol, ModuleSet> visibleModuleSets;
+    FlatMap<ISymbol, ModuleSet> visibleModuleSets;
     // The wider sets of specializations that ask for a trait (CallData::askedFrom), as long-lived
     // as the ASTs holding them.
     std::vector<std::shared_ptr<const VisibleSet>> askingScopes;

@@ -7,6 +7,7 @@
 // Provides JitCompiler, which JIT-compiles eligible IR functions into a ProgramImage's code
 // (CodeCache + JitFunctionTable, declared in code_image.h).
 
+#include <platphorm/flat_map.h>
 #include <platphorm/jit_unwind.h>         // JitFrameDesc: FunctionFrame
 #include <platphorm/marshal_ctx.h>   // the interpreter->JIT call block; platphorm owns it
 
@@ -15,8 +16,6 @@
 
 #include <vector>
 #include <string>
-#include <unordered_set>
-#include <unordered_map>
 #include <mutex>
 #include <atomic>
 
@@ -133,7 +132,7 @@ private:
     };
     bool captureCodeDump_ = false;
     std::mutex placedMutex_;   // placeEmitted's; compileAll calls it serially, others may not
-    std::unordered_map<const Function*, PlacedCode> placed_;
+    FlatMap<const Function*, PlacedCode> placed_;
     void* marshalStub_ = nullptr;
     bool ready_ = false;     // Set by init() : marshal stub generated successfully.
     bool trace_ = false;
@@ -181,7 +180,7 @@ private:
     // funcIds that are JIT-compiled (receive a final setEntry) in the current
     // compileAll -- the direct-call eligible set. Populated in compileAll Pass 1 ; pointed at by
     // JitEmitContext::jitDirectCallFuncIds on real-address compiles.
-    std::unordered_set<uint32_t> jitEligibleFuncIds_;
+    FlatSet<uint32_t> jitEligibleFuncIds_;
 
     // Pass 4 of compileAll: rewrite each recorded indirect CALL to a direct
     // `call rel32` when the callee's final entry is in rel32 range. Returns

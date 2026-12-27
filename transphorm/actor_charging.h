@@ -4,6 +4,8 @@
 // with every function it emits renamed `<mangled>$actor` and charged; a program's actor-reachable
 // code calls those, everything else the plain functions.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>
 
 #include <atomic>
@@ -15,8 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 struct IR;
@@ -40,7 +40,7 @@ struct ChargingBuilt {
     // Module -> the plain mangled names its charging build has a version of. Exactly what that
     // module emits, so membership is the whole test of whether a call can be pointed at a
     // charging version -- glue or a specialization another module built is not in it.
-    std::unordered_map<ISymbol, std::unordered_set<ISymbol>> versions;
+    FlatMap<ISymbol, FlatSet<ISymbol>> versions;
     // Some actor code makes an indirect call (FLAG_ACTOR_DISPATCH): every address-taken function
     // then needs its charging version linked, since a pointer may reach any of them.
     bool callsIndirect = false;
@@ -51,7 +51,7 @@ struct ChargingBuilt {
     // which is what the demanding thread waits on, and `failure` holds the first error a job
     // threw, rethrown there once every job has stopped.
     std::mutex mutex;
-    std::unordered_map<ISymbol, std::shared_ptr<ChargingJob>> jobs;
+    FlatMap<ISymbol, std::shared_ptr<ChargingJob>> jobs;
     std::atomic<int> pending{0};
     std::exception_ptr failure;
     // The demanding thread's module search paths, which are per thread: each phase runs with them
@@ -176,7 +176,7 @@ bool needsChargingSpecialization(const CallableInfo* ci);
 // under its plain name, so it is never charged in place, and asking a served (already unrolled)
 // body would answer by which compile built it first. Only what `gen`
 // has a declaration to generate a charging version from (IRGen::chargingDeclaration).
-std::unordered_set<const Function*> sharedChargingFunctions(
+FlatSet<const Function*> sharedChargingFunctions(
     const IR& ir, const CallableRegistry& callables, IRGen& gen,
     const std::function<bool(const Function&)>& calledFromOutside);
 

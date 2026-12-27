@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/narrow_iv_recurrence.h>
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -8,7 +10,6 @@
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/cfg_debug.h>
 
-#include <unordered_map>
 
 namespace {
 
@@ -25,7 +26,7 @@ bool NarrowIvRecurrence::run(CFG& cfg, AnalysisManager& am) {
     (void)am;
 
     // Strict SSA: one def per vreg, so a flat map is the whole def-use answer.
-    std::unordered_map<VReg, DefSite> defOf;
+    VRegMap<DefSite> defOf;
     for (auto& bptr : cfg.blocks) {
         CFGBlock* b = bptr.get();
         if (!b->reachable || !b->irBlock) continue;

@@ -6,6 +6,8 @@
 #include <inphorm/vreg.h>                  // hwIndex
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>   // builtins(): the preserving thunks
 #include <transphorm/ir_access.h>           // siteWrittenPhysRegs, clobbersYmmUpperHalves
 #include <transphorm/ir_core.h>
@@ -22,7 +24,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -135,7 +136,7 @@ struct LoweringWalk {
     uint32_t thunkIds[2] = {UINT32_MAX, UINT32_MAX};
 
     std::vector<LoweredSpan> spans;
-    std::unordered_map<const BasicBlock*, size_t> spanOfBlock;   // entered at its start
+    FlatMap<const BasicBlock*, size_t> spanOfBlock;   // entered at its start
     std::vector<WalkState> entryState;   // per span, the meet of the paths into it
     std::vector<bool> reached;
     std::vector<size_t> work;

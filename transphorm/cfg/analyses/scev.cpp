@@ -2,6 +2,8 @@
 
 #include <inphorm/x64_regs.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg_pass_timer.h>  // Ssa::Scev::Build scope (the build is LAZY, see getSCEVIter)
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -31,8 +33,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 
 // OrderedCmp (Lt/Le/Gt/Ge for cmpKind) is declared in affine_iv.h.
 
@@ -267,7 +267,7 @@ const Scev* ScalarEvolution::getAdd(std::vector<const Scev*> ops, int typeWidth,
     static const bool likeTerms = kScevLikeTerms.asBool();
     if (likeTerms && flat.size() > 1) {
         std::vector<std::pair<const Scev*, uint64_t>> terms;   // key, scale; first-seen order
-        std::unordered_map<const Scev*, size_t> termOf;
+        FlatMap<const Scev*, size_t> termOf;
         bool repeated = false;
         for (const Scev* o : flat) {
             const Scev* key = o;
@@ -467,7 +467,7 @@ const Scev* ScalarEvolution::affineAddRec(const Scev* s, LoopInfo* L) {
         // The first recurrence of L in operand order. A node searched once without a
         // find holds none, so it is not searched again: without that, a deep invariant
         // DAG (`h = (h << 1) + h` from a parameter, 40 links) is searched once per path.
-        std::unordered_set<const Scev*> searched;
+        FlatSet<const Scev*> searched;
         std::function<const Scev*(const Scev*)> recOf = [&](const Scev* t) -> const Scev* {
             if (t->kind == ScevKind::AddRec) return t->loop == L ? t : nullptr;
             if (!searched.insert(t).second) return nullptr;
@@ -1308,7 +1308,7 @@ const Scev* ScalarEvolution::tryPolyAddRecForPhi(CFGBlock* header, int idx,
 // GetMinTrailingZeros). 63 stands for "zero". Memoized (a SCEV is a DAG, and a tree walk
 // over one is exponential) and depth-capped; past the cap the answer is 0, which claims
 // nothing.
-static int scevMinTrailingZeros(const Scev* s, std::unordered_map<const Scev*, int>& memo, int depth) {
+static int scevMinTrailingZeros(const Scev* s, FlatMap<const Scev*, int>& memo, int depth) {
     if (!s || depth > 32) return 0;
     if (auto it = memo.find(s); it != memo.end()) return it->second;
     int tz = 0;
@@ -1351,7 +1351,7 @@ static int scevMinTrailingZeros(const Scev* s, std::unordered_map<const Scev*, i
 // cancels where `e` adds it, through any extension (each keeps the low bits) -- the
 // vectorizer's `vend = init + (trip & -VF)`, then unrolled to `sext(vend) - (U-1)*VF`.
 static int scevDiffTrailingZeros(const Scev* e, const Scev* start,
-                                 std::unordered_map<const Scev*, int>& memo, int depth) {
+                                 FlatMap<const Scev*, int>& memo, int depth) {
     if (!e || depth > 32) return 0;
     if (e == start) return 63;
     switch (e->kind) {
@@ -1522,7 +1522,7 @@ const Scev* ScalarEvolution::tryAddRecForPhi(CFGBlock* header, int idx) {
         // below a strict bound is at most bound - g, not bound - 1, and the
         // post-increment maximum is bound + step - g. The vectorizer's loops land on
         // their bound exactly (g == step); unrolled, `sext(vend) - (U-1)*VF` keeps g.
-        std::unordered_map<const Scev*, int> tzMemo;
+        FlatMap<const Scev*, int> tzMemo;
         const int stepTz = std::countr_zero(static_cast<uint64_t>(as.step));
         const int congTz = std::min(stepTz, scevDiffTrailingZeros(boundS, start, tzMemo, 0));
         const int64_t g = int64_t(1) << congTz;
@@ -1577,7 +1577,7 @@ const Scev* ScalarEvolution::tryAddRecForPhi(CFGBlock* header, int idx) {
         const int64_t typeLoMin = (widthBytes >= 8) ? INT64_MIN : -(int64_t(1) << (8 * widthBytes - 1));
         const bool inclusive = civCmp == OrderedCmp::Ge;
         const int64_t mag = -as.step;
-        std::unordered_map<const Scev*, int> tzMemo;
+        FlatMap<const Scev*, int> tzMemo;
         const int congTz = std::min(std::countr_zero(static_cast<uint64_t>(mag)),
                                     scevDiffTrailingZeros(start, boundS, tzMemo, 0));
         const int64_t g = int64_t(1) << congTz;
@@ -2996,7 +2996,7 @@ bool ScalarEvolution::isLoopInvariant(const Scev* s, LoopInfo* L) const {
     // Each node's answer once (it depends on the node alone): on a DAG that shares
     // operands an invariant expression is otherwise searched once per PATH -- every
     // node has to be visited to answer true, so a deep invariant chain would be 2^depth.
-    std::unordered_map<const Scev*, bool> memo;
+    FlatMap<const Scev*, bool> memo;
     std::function<bool(const Scev*)> inv = [&](const Scev* t) -> bool {
         if (auto it = memo.find(t); it != memo.end()) return it->second;
         auto node = [&]() -> bool {
@@ -3063,7 +3063,7 @@ bool ScalarEvolution::affineInLoop(const Scev* s, LoopInfo* L,
     // ordinary code, every term occurs once.
     struct Lin { bool ok = false; int64_t step = 0; int64_t konst = 0;
                  std::vector<std::pair<const Scev*, int64_t>> terms; };
-    std::unordered_map<const Scev*, Lin> linOf;
+    FlatMap<const Scev*, Lin> linOf;
     auto addScaled = [](Lin& dst, const Lin& src, int64_t c) {
         dst.step += c * src.step;
         dst.konst += c * src.konst;
@@ -3163,7 +3163,7 @@ bool ScalarEvolution::strideInLoop(const Scev* s, LoopInfo* L, int64_t& outStrid
     // constant scale is pushed down to the leaves, as affineInLoop does (getMul does not
     // distribute constants). The recursion is bounded by the expression's depth, which
     // is capped at 64.
-    std::unordered_map<const Scev*, std::optional<int64_t>> strideOf;
+    FlatMap<const Scev*, std::optional<int64_t>> strideOf;
     std::function<std::optional<int64_t>(const Scev*, int)> walk =
         [&](const Scev* e, int depth) -> std::optional<int64_t> {
         if (!e || depth > 64) return std::nullopt;
@@ -3296,7 +3296,7 @@ const Scev* ScalarEvolution::substituteUnknown(const Scev* s, VReg v, const Scev
 
 const Scev* ScalarEvolution::rebuild(const Scev* s, const std::function<bool(const Scev*)>& touched,
                                      const std::function<std::optional<const Scev*>(const Scev*, const ScevSelf&)>& leaf) {
-    std::unordered_map<const Scev*, const Scev*> memo;
+    FlatMap<const Scev*, const Scev*> memo;
     std::function<const Scev*(const Scev*, int)> sub = [&](const Scev* e, int depth) -> const Scev* {
         if (!e || depth > 64) return nullptr;
         if (!touched(e)) return e;

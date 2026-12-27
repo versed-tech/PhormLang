@@ -9,12 +9,12 @@
 // (jit_emitter_self.*) needs to lower a post-pipeline IR Function to native
 // bytes.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ISymbol.h>   // base[module] key type + hash
 
 #include <cstddef>
 #include <cstdint>
-#include <unordered_set>
-#include <unordered_map>
 #include <utility>
 
 // Forward declarations
@@ -33,7 +33,7 @@ struct JitEmitContext {
     // program's OWN block sits after all dep blocks at ownGlobalBase (= accumulator total size). So the
     // sentinel resolver bakes `globalBase + (depBlockBase[gmod] if a dep, else ownGlobalBase) + disp`.
     // depBlockBase is non-owning (points at the accumulator's map); null/absent key falls to ownGlobalBase.
-    const std::unordered_map<ISymbol, size_t>* depBlockBase = nullptr;
+    const FlatMap<ISymbol, size_t>* depBlockBase = nullptr;
     size_t ownGlobalBase = 0;
 
     // The same pair for the per-thread TLS block.
@@ -41,7 +41,7 @@ struct JitEmitContext {
     // else this program's own segment base. Unlike the globals pair there is no
     // buffer address to add -- the base address is read from the TCB slot at
     // run time, so only the offset within the block is baked.
-    const std::unordered_map<ISymbol, size_t>* tlsBlockBase = nullptr;
+    const FlatMap<ISymbol, size_t>* tlsBlockBase = nullptr;
     size_t ownTlsBase = 0;
     uintptr_t tableBase = 0;             // Dispatch table base (entries vector data pointer)
     uintptr_t actorIdsBase = 0;          // funcId -> charging funcId map (FLAG_ACTOR_DISPATCH)
@@ -84,7 +84,7 @@ struct JitEmitContext {
     // modules. Non-owning ; the set lives on JitCompiler for the compileAll.
     // An AOT object (aot_image.cpp) sets it to every callee the linker resolves: the
     // object's own functions and the intrinsics' natives.
-    const std::unordered_set<uint32_t>* jitDirectCallFuncIds = nullptr;
+    const FlatSet<uint32_t>* jitDirectCallFuncIds = nullptr;
 
     // Per-function emit-scratch arena. The self-
     // emitter's lookup/scratch containers (reachability set, block index, label

@@ -1,4 +1,5 @@
 #include <platphorm/allocator.h>   // PhormAllocator: the Phorm heap whose pointers the tracker keys on
+#include <platphorm/flat_map.h>
 #include <platphorm/sharded_map.h>
 
 #include <conphorm/catch.hpp>
@@ -92,7 +93,7 @@ inline void  benchFree(void* p)       { phorm_allocator_free(p); }
 // is the allocation size.
 struct SingleMutexMap {
     std::mutex mtx;
-    std::unordered_map<void*, size_t> map;
+    FlatMap<void*, size_t> map;
 
     bool emplace(void* k, size_t v) {
         std::lock_guard<std::mutex> lock(mtx);

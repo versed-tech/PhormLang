@@ -37,6 +37,7 @@
 
 #include <inphorm/color_set.h>
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
 
 #include <transphorm/ir_instruction.h>   // VRegToU32, VRegToColors, VRegSet
 
@@ -54,7 +55,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <unordered_set>
 
 struct RegionalLivenessResult;
 struct SsaLivenessResult;
@@ -91,7 +91,7 @@ void computeLiveAcrossCall(CFG& cfg, AnalysisManager& am,
 // than an xmm is left out: no register keeps its upper half across an ABI call, so
 // emitSpillAroundCall brackets it whatever the callee writes.
 void computeAcrossCallClobberMasks(CFG& cfg, AnalysisManager& am, RegCls file,
-                                   std::unordered_map<VReg, PhysRegSet>& clobberOf,
+                                   VRegMap<PhysRegSet>& clobberOf,
                                    bool hardSitesOnly, VRegSet* crossesCall);
 
 // Does forbidding a call crosser the colours its crossed sites write (`lost`) leave it one it

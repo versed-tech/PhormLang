@@ -2,6 +2,9 @@
 
 #include <inphorm/instr_table.h>   // rflag::ALL (implicit-flag-use mask)
 #include <inphorm/phys_reg_set.h>
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg_pass_timer.h>
 #include <transphorm/ir_access.h>
@@ -14,8 +17,6 @@
 #include <transphorm/cfg/cfg_debug.h>
 
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <stdexcept>
 #include <string>
 
@@ -326,8 +327,8 @@ void AvailableExprsAnalysis::computeGenKill(CFGBlock& block, BitVector& gen, Bit
     // has no single def and writes a set of physregs instead, so each one it writes counts
     // as a def of that register (see killsExpr).
     const auto& instrs = block.irBlock->instructions;
-    std::unordered_map<VReg, int> lastDef;          // register -> last index writing it
-    std::unordered_map<uint32_t, int> lastGen;      // expression -> last index computing it
+    VRegMap<int> lastDef;          // register -> last index writing it
+    FlatMap<uint32_t, int> lastGen;      // expression -> last index computing it
     int lastCall = -1;                              // the last call, which kills exprsKilledByCall
     for (int k = 0; k < static_cast<int>(instrs.size()); ++k) {
         const Instruction& instr = instrs[static_cast<size_t>(k)];
@@ -346,7 +347,7 @@ void AvailableExprsAnalysis::computeGenKill(CFGBlock& block, BitVector& gen, Bit
         }
     }
     // The last index killing each expression the block kills.
-    std::unordered_map<uint32_t, int> lastKill;
+    FlatMap<uint32_t, int> lastKill;
     for (const auto& [reg, k] : lastDef) {
         auto it = exprsByOperand_.find(reg);
         if (it == exprsByOperand_.end()) continue;

@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/loop_unswitch.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/ir_instruction.h>
@@ -20,8 +24,6 @@
 #include <algorithm>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -170,14 +172,14 @@ static const char* skipPathRefusal(const LoopInfo* L, CFGBlock* guard, CFG& cfg,
     if (!g0 && !g1) return "no arm guards a nested loop";
     CFGBlock* guarded = g0 ? guard->successors[0] : guard->successors[1];
 
-    std::unordered_set<VReg> headerPhis;
+    VRegSet headerPhis;
     for (const Instruction& in : L->header->irBlock->instructions)
         if (in.op == OpRegistry::PHI) headerPhis.insert(in.rd);
     // Whether `d` is read outside L, or by one of L's header phis (carried around it): the
     // blocks the mention index has naming `d`, re-read (the index is the caller's, built at
     // its first question and shared by every candidate: the search edits nothing).
     if (!mentions) mentions.emplace(cfg);
-    const std::unordered_set<const CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
+    const FlatSet<const CFGBlock*> inLoop(L->blocks.begin(), L->blocks.end());
     auto escapes = [&](VReg d) {
         VRegList uses;
         for (CFGBlock* b : mentions->blocksOf(d)) {

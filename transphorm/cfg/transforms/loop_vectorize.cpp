@@ -6,10 +6,13 @@
 #include <inphorm/ir_ops.h>       // opToString, isCmovccRR
 #include <inphorm/mem_access.h>   // isMemLoad / isMemStore
 #include <inphorm/vreg.h>         // kXmmBytes, kYmmBytes
+#include <inphorm/vreg_map.h>
 
-#include <transphorm/field_tag.h>   // fieldTagOfWidth: a widened access keeps its field
+#include <platphorm/flat_map.h>
+
 #include <transphorm/callable_registry.h>   // CallableInfo::purity: a lane call's callee writes nothing
 #include <transphorm/cfg_pass_timer.h>   // LoopVec::* phase attribution under PHORM_TIMINGS_DETAIL
+#include <transphorm/field_tag.h>   // fieldTagOfWidth: a widened access keeps its field
 #include <transphorm/global_at.h>        // an arm's gather inside its global
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -57,8 +60,6 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -150,7 +151,7 @@ static bool isBodyRegCopy(const Instruction& in) {
 
 // `v` followed back through the body's register copies (at most 16) to the value it copies.
 static VReg throughBodyCopies(VReg v, const DefInstrMap& defIns,
-                              const std::unordered_set<const Instruction*>& inBody) {
+                              const FlatSet<const Instruction*>& inBody) {
     for (int k = 0; k < 16; ++k) {
         const Instruction* d = defInstrOf(defIns, v);
         if (!d || !inBody.count(d) || !isBodyRegCopy(*d)) break;
@@ -844,29 +845,29 @@ struct VecPlan {
     // it above a bound >= -1 counting down, or it counts up from a constant >= 0), so a
     // register holding it reads the same zero- or sign-extended: a wider lane may take it.
     bool ivNonNegative = false;
-    std::unordered_set<VReg> intData;
+    VRegSet intData;
     // An FP flat sum's lane data (planFlatGroups, under fp-reassociate): the XMM values the
     // body defines. intData's counterpart; flatLane asks the right one.
-    std::unordered_set<VReg> fpData;
+    VRegSet fpData;
     // An FP loop's BIT LANES: a lane's FP value moved into a GPR as its bits (`bit_cast<u64>`,
     // MOVQ_RX / MOVD_RX at the element's width) and the integer lane ops over such values
     // (intLaneFormOf at that width) -- an exp's `bits(p) + (bits(n + magic) << 52)`. In a
     // vector the move is nothing: the same register read as integer lanes.
-    std::unordered_set<VReg> bitLanes;
+    VRegSet bitLanes;
     // The bit lanes that are bools, 0 or 1 a lane: a SETcc's, their copies, and a phi of bools
     // and 0 / 1 constants (`a || b`, `a && b` merged at their join). A compare of one at a wider
     // width than the lanes' (a bool tested as a qword) is the same compare at theirs.
-    std::unordered_set<VReg> boolLanes;
+    VRegSet boolLanes;
     // The bit lanes that are truths, zero or not a lane, and only ever tested against zero: the
     // bools, an FP compare's mask moved to a GPR (0 or all ones), and a phi of truths (`a || b`
     // with b's mask tested as a value). A zero test of one at a wider width is the lanes' own.
-    std::unordered_set<VReg> truthLanes;
+    VRegSet truthLanes;
     // An FP compare of FP lanes no branch reads, whose flags only bit-lane selects read (the
     // CMOVs if-conversion makes of `info[s] == 0 && d[s] <= 0 ? k : info[s]`): their mask.
-    std::unordered_set<const Instruction*> fpSelCmps;
+    FlatSet<const Instruction*> fpSelCmps;
     // A compare of bit lanes that no branch reads: its flags only selects' (a CMOVcc of bit
     // lanes or invariants after it, a blend on its lane mask, whose result is bit lanes).
-    std::unordered_set<const Instruction*> bitCmps;
+    FlatSet<const Instruction*> bitCmps;
     // i32 lanes: the high half of a 64-bit product of a lane and a 32-bit constant, shifted
     // (`imul r64, sext(v), C ; sar r64, k`, k in 32..63 -- division by a constant): each
     // `imul` its shift, widened together as mulhi (vpmuldq / vpmuludq on the even and odd
@@ -876,7 +877,7 @@ struct VecPlan {
         VReg lane;     // the multiplied lane value
         int64_t c;     // the constant
     };
-    std::unordered_map<const Instruction*, MulHi> mulHi;
+    FlatMap<const Instruction*, MulHi> mulHi;
     // Flat groups (gcc's SLP reduction group, no load permutation): an integer sum over
     // whole interleave groups whose members each compute one expression (`s += p.x * q.x +
     // p.y * q.y + p.z * q.z` over a struct of three ints). The sum does not care which member
@@ -886,7 +887,7 @@ struct VecPlan {
     // and the adds that combined them are in `dropped`.
     int flatU = 0;
     VReg flatRoot = NO_REG;
-    std::unordered_set<const Instruction*> flatLoads;
+    FlatSet<const Instruction*> flatLoads;
     // A group with gaps (`s += a[3i]`: one position of three): the positions present
     // (`flatPresent`, a bit each), the lowest of them the one whose code runs
     // (`flatFirst`); a chunk's lanes at the other positions are masked off before the add,
@@ -914,7 +915,7 @@ struct VecPlan {
         MapSlot slot;
         std::vector<MapValue> byMember;   // the class's members' values (others: the rep's)
     };
-    std::unordered_map<const Instruction*, std::vector<MapMixed>> mapMixed;
+    FlatMap<const Instruction*, std::vector<MapMixed>> mapMixed;
     struct MapGroup {
         std::vector<const Instruction*> members;   // by member
         bool store;
@@ -926,8 +927,8 @@ struct VecPlan {
         std::vector<const Instruction*> again;   // a member's second load of its element: its vector too
     };
     std::vector<MapGroup> mapGroups;
-    std::unordered_map<const Instruction*, size_t> mapAt;     // the access a group is moved at -> its group
-    std::unordered_set<const Instruction*> mapCode;           // what runs once a chunk
+    FlatMap<const Instruction*, size_t> mapAt;     // the access a group is moved at -> its group
+    FlatSet<const Instruction*> mapCode;           // what runs once a chunk
     // A narrow value in a stream's address (an i16 `a + i`, an int `j + 1` of a second
     // induction) that SCEV cannot keep inside its width: the stream is contiguous only while
     // it does not wrap. Its machine value at the first iteration (`start`, expanded in VP's
@@ -951,7 +952,7 @@ struct VecPlan {
     // countdown's `ext(k - 16)`. The vector body computes it as `ext(viv) + value + lane 0's
     // offset` at 64 bits (WidenRun::emitWideIvExt; gcc's split_constant_offset under -fwrapv,
     // proven from the range), so no narrow index sum reaches the unroller.
-    std::unordered_map<const Instruction*, int64_t> wideIvExt;
+    FlatMap<const Instruction*, int64_t> wideIvExt;
     // Byte lanes (`intBytes` 1: compares, copies, selects and the byte arithmetic whose low byte
     // reads only its operands' low bytes): whether the loads sign-extend; each compare at a
     // wider width, with whether its bytes are sign-extended there (`byteCmpSx`); and each
@@ -959,24 +960,24 @@ struct VecPlan {
     // while the invariant is in the extended byte's range; VC0 sends any other value to the
     // scalar loop.
     bool byteSigned = false;
-    std::unordered_map<const Instruction*, bool> byteCmpSx;
+    FlatMap<const Instruction*, bool> byteCmpSx;
     // Loads of an element narrower than the lanes, which extend into them as they load
     // (extendingLoadOf): the bytes of an int or i64 loop, the ints of an i64 one.
-    std::unordered_set<const Instruction*> extLoads;
+    FlatSet<const Instruction*> extLoads;
     // An f64 loop's i32 loads that only `double(...)` reads (cvt_i32_f64): `vcvtdq2pd` loads
     // and converts four at once, so they are FP data, and each convert is a copy.
-    std::unordered_set<const Instruction*> cvtLoads;
+    FlatSet<const Instruction*> cvtLoads;
     // An FP loop's integer data at the lanes' width, unit stride, loaded and stored as they are
     // (banded's per-system `info` selected by a compare of its doubles): bit lanes in memory, the
     // loads `vmovdqu` into bit lanes, the stores `vmovdqu` of them (markBitLanes, emitBitMove).
-    std::unordered_set<const Instruction*> intMemLanes;
+    FlatSet<const Instruction*> intMemLanes;
     // An f64 loop with float data (float in, double arithmetic, float out, and float
     // arithmetic beside it): each float value is HALF a vector -- four floats in an xmm, as
     // its double lanes are four in a ymm. Its loads and stores move 16 bytes, its ops are the
     // packed `ps` forms at 16, `double(f)` is `vcvtps2pd ymm, xmm` and `float(d)` is
     // `vcvtpd2ps xmm, ymm`. `f32Accesses` are its memory accesses (checkF32Accesses).
     bool halfF32 = false;
-    std::unordered_set<const Instruction*> f32Accesses;
+    FlatSet<const Instruction*> f32Accesses;
     // The converse, an f32 loop computing in double between its float data -- where the f64
     // loop's half-width floats cannot take that data (a float table read, a float sum): each
     // double VALUE is a pair of vectors, lanes 0-3 and 4-7, its ops the packed `pd` forms twice,
@@ -985,16 +986,16 @@ struct VecPlan {
     // `pairBitMoves` are the `movq` of a double's bits that dword bit lanes read (the low
     // dwords of the pair, packed).
     bool pairF64 = false;
-    std::unordered_set<const Instruction*> pairBitMoves;
+    FlatSet<const Instruction*> pairBitMoves;
     // Values the loop moves that lane data reads (`a[i] = i`, `x[i] + 2 * i`): affine in the
     // loop with a constant step, so lane j is lane 0's value plus j * step -- a splat of the
     // lane-0 value (the vector body computes it, as address arithmetic) plus a vector of the
     // lanes' offsets, built once in VP. Keyed by the value, its step per iteration.
-    std::unordered_map<VReg, int64_t> ivLanes;
+    VRegMap<int64_t> ivLanes;
     // `double(v)` / `float(v)` of such a value, its step per lane: v's low dwords in lanes, then
     // VCVTDQ2PD / VCVTDQ2PS. A v read at more than its low dword's signed value fits one only in
     // a range, a check before the loop (`narrow`, its `i32`).
-    std::unordered_map<const Instruction*, int64_t> ivConverts;
+    FlatMap<const Instruction*, int64_t> ivConverts;
     // Every value of the two, with its value at `init`: its lanes are a counter of their own, one
     // add a vector iteration, where that expands before the loop (WidenRun::movedLanesOf).
     struct Moved {
@@ -1031,7 +1032,7 @@ struct VecPlan {
         bool armMasked;   // masked by its arm's lanes: under an arm, and not proven inside its global
     };
     std::vector<Gather> gathers;
-    std::unordered_set<const Instruction*> gatherIdx;   // every gather's idxOps
+    FlatSet<const Instruction*> gatherIdx;   // every gather's idxOps
     // A gather in a loop that stores: the vector loop runs only when the bytes it can read
     // -- base + [min, max] of the vtrip offsets it gathers, times scale, plus disp and the
     // element -- meet none of the stores' (VS scans the index stream for min and max, VSE
@@ -1060,13 +1061,13 @@ struct VecPlan {
     // original iteration; lane 0's statement is widened and the other lanes' FP ops and
     // accesses are `dropped` (their integer address arithmetic is left to DCE).
     bool grouped = false;
-    std::unordered_set<const Instruction*> dropped;
+    FlatSet<const Instruction*> dropped;
     // A load of an address the iteration loaded before, with no store between that can write
     // it (planLoadReuse), by the earlier load: its vector is that load's. The source's
     // `y[i] = y[i] + b * x[i]` after `x[i] = ..` reads y[i] again because x might be y; inside
     // the vector loop the overlap checks say it is not (LLVM: LoopVersioning's noalias scopes,
     // then GVN).
-    std::unordered_map<const Instruction*, const Instruction*> reloads;
+    FlatMap<const Instruction*, const Instruction*> reloads;
     // The IV read after the loop: the value, whether it is the stepped IV (else the phi),
     // and the extensions between the IV and it (innermost first). On the middle block's
     // edge it is `vend` (stepped) or `vend - step` (phi), extended the same way.
@@ -1133,7 +1134,7 @@ struct VecPlan {
     };
     std::vector<Reduction> reductions;
     // The instructions a filter's count, addresses and stores are, which only emitFilter makes.
-    std::unordered_set<const Instruction*> filterOps;
+    FlatSet<const Instruction*> filterOps;
     // The first filter, or null.
     const Reduction* filter() const {
         const auto it = std::find_if(reductions.begin(), reductions.end(), [](const Reduction& r) { return r.filter; });
@@ -1222,9 +1223,9 @@ struct VecPlan {
     // region's lanes. The other leaf regions are not emitted; scalar code keeps its branches.
     struct MergeGroup {
         std::vector<size_t> leafRegions;                   // in block order; the last represents
-        std::unordered_set<const Instruction*> absorbed;   // the other leaf regions' instructions
-        std::unordered_set<const Instruction*> nodes;      // its trees' nodes: lane ops, never hoisted
-        std::unordered_map<VReg, VReg> rootOf;             // a group phi's result -> the representative's value
+        FlatSet<const Instruction*> absorbed;   // the other leaf regions' instructions
+        FlatSet<const Instruction*> nodes;      // its trees' nodes: lane ops, never hoisted
+        VRegMap<VReg> rootOf;             // a group phi's result -> the representative's value
         // Each leaf of the representative's trees that differs between the regions, with each
         // leaf region's (aligned with leafRegions; the representative's own last).
         std::vector<std::pair<VReg, std::vector<VReg>>> leaves;
@@ -1235,7 +1236,7 @@ struct VecPlan {
         std::vector<Blend> blends;
         std::vector<Region> regions;        // outermost first
         std::vector<MergeGroup> groups;
-        std::unordered_map<const Instruction*, int> blockOf;   // a body instruction's block
+        FlatMap<const Instruction*, int> blockOf;   // a body instruction's block
         bool any() const { return !branches.empty(); }
         // In a block not every lane runs: its memory and calls masked.
         bool predicated(const Instruction* in) const {
@@ -1249,13 +1250,13 @@ struct VecPlan {
     Predicate pred;
     // The scalar compare and move a mask branch tests (an FP `==`: `vcmpss ; movd ; test`):
     // the branch's lane mask, widened with it, not ops of their own (maskBranchCompare).
-    std::unordered_set<const Instruction*> maskFeeds;
-    std::unordered_map<const Instruction*, const Instruction*> maskCmpOf;   // the branch's `test` -> its vcmp
+    FlatSet<const Instruction*> maskFeeds;
+    FlatMap<const Instruction*, const Instruction*> maskCmpOf;   // the branch's `test` -> its vcmp
     // Calls made one lane at a time (a pure callee in a conditional arm, FP lanes in and out:
     // a library function's rare slow path -- fmod's out-of-window path, sin's huge-argument
     // reduction). Its arm is branched over when no lane takes it, and in the arm each lane
     // that does calls on its own element, the results packed into a vector (emitLaneCall).
-    std::unordered_set<const Instruction*> laneCalls;
+    FlatSet<const Instruction*> laneCalls;
     // A find-first loop -- a second exit from the header, on a predicate of lane data,
     // to a block only it enters. The vector loop tests aligned windows and, at the first
     // window with a lane taking that exit, hands the scalar loop the window's start; the
@@ -1278,7 +1279,7 @@ struct VecPlan {
         bool wrapSigned = false;
         // The blocks outside the loop that only the scalar loop reaches (planLiveOuts): what
         // is read in one, the scalar loop made. Of the blocks the plan saw; a widen's are not in it.
-        std::unordered_set<const CFGBlock*> scalarBlocks;
+        FlatSet<const CFGBlock*> scalarBlocks;
     };
     EarlyExit early;
     // An address the loop does not move, against one stream of the loop: overlap anywhere in
@@ -1303,7 +1304,7 @@ struct VecPlan {
 using PlanLiveOut = VecPlan::LiveOutIv;
 using PlanReduction = VecPlan::Reduction;
 
-static bool readsAny(const Instruction& in, const std::unordered_set<VReg>& regs) {
+static bool readsAny(const Instruction& in, const VRegSet& regs) {
     VRegList uses;
     InstrAccess::getUses(in, uses);
     return std::any_of(uses.begin(), uses.end(), [&](VReg u) { return regs.count(u) != 0; });
@@ -1514,14 +1515,14 @@ static bool gatherOf(const Instruction& ld, LoopInfo* L, const DefBlockMap& defB
     // tail, `a[idx[i]] * b[idx[i]]`) each add their base to one shift. Such an `add` (an
     // invariant base plus one of these ops, read only as a load's base) is the sibling's
     // address, and the shift is then both gathers' own: dropped from the vector loop once.
-    std::unordered_set<VReg> mine;
+    VRegSet mine;
     for (const Instruction* a : g.addr) mine.insert(a->rd);
     auto siblingAddress = [&](const Instruction& in) {
         if (in.op != Op::ADD_RR || in.size != 8) return false;
         const VReg other = mine.count(in.rs1) ? in.rs2 : mine.count(in.rs2) ? in.rs1 : NO_REG;
         if (other == NO_REG || !invariant(other)) return false;
         for (const Instruction* r : body)
-            if (r != &in && readsAny(*r, std::unordered_set<VReg>{in.rd}) &&
+            if (r != &in && readsAny(*r, VRegSet{in.rd}) &&
                 !(isMemLoad(r->op) && memBaseReg(*r) == in.rd && memIndexReg(*r) == NO_REG && r->rs1 == in.rd))
                 return false;
         return true;
@@ -1551,7 +1552,7 @@ static bool gatherOf(const Instruction& ld, LoopInfo* L, const DefBlockMap& defB
     std::vector<const Instruction*> idx;
     if (id != g.idxLoad) idx.push_back(id);
     idx.push_back(g.idxLoad);
-    std::unordered_set<VReg> idxVals;
+    VRegSet idxVals;
     for (const Instruction* in : idx) idxVals.insert(in->rd);
     auto isIdx = [&](const Instruction* in) { return std::find(idx.begin(), idx.end(), in) != idx.end(); };
     bool owned = true;
@@ -1688,8 +1689,8 @@ static bool planSum(const Function& fn, LoopInfo* L, const DefBlockMap& defBlk,
     r.isInt = sumStepFamily(*u) >= 16;
     r.product = sumStepFamily(*u) >= 32;
     r.bytes = r.isInt ? u->size : (r.f64 ? 8 : 4);
-    const std::unordered_set<const Instruction*> steps(chain.begin(), chain.end());
-    std::unordered_set<VReg> partial{r.acc, next};
+    const FlatSet<const Instruction*> steps(chain.begin(), chain.end());
+    VRegSet partial{r.acc, next};
     for (const Instruction* s : chain) partial.insert(s->rd);
     const LoopDefIndex loopDefs(L);
     for (CFGBlock* B : L->blocks)
@@ -1755,7 +1756,7 @@ static const Instruction* firstStoreOf(const VecPlan& p) {
 // then only carry loaded values to the extracts that feed the scalar chain.
 static bool orderedSumsOfLoadsOnly(const Function& fn, const VecPlan& p) {
     if (p.reductions.empty()) return false;
-    std::unordered_set<const Instruction*> steps;
+    FlatSet<const Instruction*> steps;
     for (const VecPlan::Reduction& r : p.reductions) {
         if (!r.ordered || r.filter) return false;
         steps.insert(r.chain.begin(), r.chain.end());
@@ -1962,11 +1963,11 @@ static bool planMemorySum(const Function& fn, LoopInfo* L, const DefBlockMap& de
 // lane 0 is widened, and it covers the others. Returns false with a decline otherwise.
 static bool planLanes(VecPlan& p, const Function& fn, const DefBlockMap& defBlk,
                       const DefInstrMap& defIns,
-                      const std::unordered_map<const Instruction*, int>& accessLane,
-                      const std::unordered_map<const Instruction*, const Scev*>& accessGroup,
+                      const FlatMap<const Instruction*, int>& accessLane,
+                      const FlatMap<const Instruction*, const Scev*>& accessGroup,
                       std::vector<std::string>& declines) {
     const int U = p.vf;
-    std::unordered_map<VReg, int> laneOf;
+    VRegMap<int> laneOf;
     std::vector<std::vector<const Instruction*>> lanes(static_cast<size_t>(U));
     auto fpRoot = [&](VReg v) { return fpCopyRoot(fn, defIns, v); };
     for (const Instruction* inp : p.body) {
@@ -2015,7 +2016,7 @@ static bool planLanes(VecPlan& p, const Function& fn, const DefBlockMap& defBlk,
                                " statement op(s), lane 0 has " + std::to_string(l0.size()));
             return false;
         }
-        std::unordered_map<VReg, VReg> toLane0;
+        VRegMap<VReg> toLane0;
         for (size_t i = 0; i < l0.size(); ++i) {
             const Instruction& a = *l0[i];
             const Instruction& b = *lk[i];
@@ -2246,7 +2247,7 @@ static std::vector<CFGBlock*> predicatedBody(const CFG& cfg, LoopInfo* L, CFGBlo
         return out;
     };
     enum class Mark : uint8_t { White, Grey, Black };
-    std::unordered_map<const CFGBlock*, Mark> mark;
+    FlatMap<const CFGBlock*, Mark> mark;
     for (CFGBlock* B : live) mark[B] = Mark::White;
     struct Frame { CFGBlock* b; std::vector<CFGBlock*> succs; size_t next; };
     std::vector<Frame> stack;
@@ -2281,7 +2282,7 @@ static std::vector<CFGBlock*> predicatedBody(const CFG& cfg, LoopInfo* L, CFGBlo
         why = "a block of the body reaches no latch (" + blockId(order.back()) + ")";
         return {};
     }
-    std::unordered_map<const CFGBlock*, int> idx;
+    FlatMap<const CFGBlock*, int> idx;
     for (size_t k = 0; k < order.size(); ++k) idx[order[k]] = static_cast<int>(k);
     pred.blocks.assign(order.size(), VecPlan::PBlock{});
     std::vector<int> branchOf(order.size(), -1);
@@ -2868,7 +2869,7 @@ static void narrowAddressValues(ScalarEvolution& sev, const Function& fn, const 
                                 VReg ivPhi, const DefBlockMap& defBlk, const DefInstrMap& defIns,
                                 std::vector<VecPlan::NarrowIndex>& out) {
     std::vector<VReg> work{memBaseReg(access), memIndexReg(access)};
-    std::unordered_set<VReg> seen;
+    VRegSet seen;
     while (!work.empty()) {
         const VReg r = work.back();
         work.pop_back();
@@ -2959,7 +2960,7 @@ static bool planFlatGroups(VecPlan& p, const std::vector<FlatGroup>& groups, con
         return false;
     }
     const size_t first = members.front();
-    std::unordered_map<const Instruction*, std::pair<size_t, size_t>> loadAt;   // -> (group, member)
+    FlatMap<const Instruction*, std::pair<size_t, size_t>> loadAt;   // -> (group, member)
     for (size_t g = 0; g < groups.size(); ++g) {
         if (groups[g].byLane.size() != U) {
             why = "groups of different sizes";
@@ -2974,16 +2975,16 @@ static bool planFlatGroups(VecPlan& p, const std::vector<FlatGroup>& groups, con
         }
     }
     // Each lane value's member (-1: an add combining members), and each member's code in order.
-    std::unordered_map<VReg, int> tag;
+    VRegMap<int> tag;
     std::vector<std::vector<const Instruction*>> code(U);
-    std::unordered_set<const Instruction*> combine;
-    const std::unordered_set<const Instruction*> steps(r.chain.begin(), r.chain.end());
-    std::unordered_set<VReg> partial{r.acc};   // the sum's values, through copies
+    FlatSet<const Instruction*> combine;
+    const FlatSet<const Instruction*> steps(r.chain.begin(), r.chain.end());
+    VRegSet partial{r.acc};   // the sum's values, through copies
     for (const Instruction* s : r.chain) partial.insert(s->rd);
     std::vector<const Instruction*> partialCopies;   // dropped with the steps: the sum is VB's
     // A value through the body's register copies (an FP add copies its left operand first:
     // `movss x69, x61 ; addss x70, x69, x68`), so a copy is no member code of its own.
-    const std::unordered_set<const Instruction*> inBody(p.body.begin(), p.body.end());
+    const FlatSet<const Instruction*> inBody(p.body.begin(), p.body.end());
     auto isCopy = isBodyRegCopy;
     auto through = [&](VReg v) { return throughBodyCopies(v, defIns, inBody); };
     std::vector<const Instruction*> laneCopies;   // copies of lane values, decided below
@@ -3046,7 +3047,7 @@ static bool planFlatGroups(VecPlan& p, const std::vector<FlatGroup>& groups, con
     }
     // Member m's code is the first member's: op for op, a lane operand the counterpart's (the
     // same position in its own code), any other operand the same register.
-    std::unordered_map<const Instruction*, size_t> pos;
+    FlatMap<const Instruction*, size_t> pos;
     for (size_t m : members) {
         if (code[m].size() != code[first].size()) {
             why = "members of different code";
@@ -3108,8 +3109,8 @@ static bool planFlatGroups(VecPlan& p, const std::vector<FlatGroup>& groups, con
             return false;
         }
     // Nothing else reads a member's values: only its own code, and its value the combining.
-    const std::unordered_set<const Instruction*> copySet(laneCopies.begin(), laneCopies.end());
-    std::unordered_map<const Instruction*, int> codeMember;   // a member's code -> the member
+    const FlatSet<const Instruction*> copySet(laneCopies.begin(), laneCopies.end());
+    FlatMap<const Instruction*, int> codeMember;   // a member's code -> the member
     for (size_t m = 0; m < U; ++m)
         for (const Instruction* in : code[m]) codeMember[in] = static_cast<int>(m);
     for (const Instruction* in : p.body) {
@@ -3168,10 +3169,10 @@ static bool planFlatGroups(VecPlan& p, const std::vector<FlatGroup>& groups, con
 struct FlatMapRun {
     VecPlan& p;
     const std::vector<std::vector<const Instruction*>>& groups;
-    const std::unordered_map<const Instruction*, std::vector<const Instruction*>>& dups;
+    const FlatMap<const Instruction*, std::vector<const Instruction*>>& dups;
     const std::vector<VecAccess>& accesses;
-    const std::unordered_map<const Instruction*, const VecAccess*>& accessIndex;
-    const std::unordered_map<const Instruction*, int>& bodyPos;
+    const FlatMap<const Instruction*, const VecAccess*>& accessIndex;
+    const FlatMap<const Instruction*, int>& bodyPos;
     ScalarEvolution& sev;
     LoopInfo* L;
     const DefBlockMap& defBlk;
@@ -3180,27 +3181,27 @@ struct FlatMapRun {
     std::string& why;
 
     FlatMapRun(VecPlan& p_, const std::vector<std::vector<const Instruction*>>& groups_,
-               const std::unordered_map<const Instruction*, std::vector<const Instruction*>>& dups_,
+               const FlatMap<const Instruction*, std::vector<const Instruction*>>& dups_,
                const std::vector<VecAccess>& accesses_,
-               const std::unordered_map<const Instruction*, const VecAccess*>& accessIndex_,
-               const std::unordered_map<const Instruction*, int>& bodyPos_, ScalarEvolution& sev_, LoopInfo* L_,
+               const FlatMap<const Instruction*, const VecAccess*>& accessIndex_,
+               const FlatMap<const Instruction*, int>& bodyPos_, ScalarEvolution& sev_, LoopInfo* L_,
                const DefBlockMap& defBlk_, const DefInstrMap& defIns_, const Function& fn_, std::string& why_)
         : p(p_), groups(groups_), dups(dups_), accesses(accesses_), accessIndex(accessIndex_), bodyPos(bodyPos_),
           sev(sev_), L(L_), defBlk(defBlk_), defIns(defIns_), fn(fn_), why(why_) {}
 
     const size_t G = groups.front().size();
     const uint8_t laneBytes = p.intLanes ? p.intBytes : (p.f64 ? 8 : 4);
-    std::unordered_map<const Instruction*, std::pair<size_t, size_t>> memberOf{};   // -> (group, member)
+    FlatMap<const Instruction*, std::pair<size_t, size_t>> memberOf{};   // -> (group, member)
     std::vector<bool> isStoreGroup = std::vector<bool>(groups.size());
-    std::unordered_map<const Scev*, std::vector<int64_t>> storedAt{};
-    std::unordered_map<const Scev*, int> firstStore{};   // a base's first store in the body
+    FlatMap<const Scev*, std::vector<int64_t>> storedAt{};
+    FlatMap<const Scev*, int> firstStore{};   // a base's first store in the body
     std::vector<const VecAccess*> lead = std::vector<const VecAccess*>(groups.size(), nullptr);   // member 0's record
-    std::unordered_set<const Instruction*> inBody{};
-    std::unordered_map<VReg, int> tag{};
+    FlatSet<const Instruction*> inBody{};
+    VRegMap<int> tag{};
     std::vector<std::vector<const Instruction*>> code = std::vector<std::vector<const Instruction*>>(G);
-    std::unordered_map<const Instruction*, size_t> pos{};
+    FlatMap<const Instruction*, size_t> pos{};
     std::vector<int> rep = std::vector<int>(G, -1);
-    std::unordered_map<const Instruction*, std::vector<VecPlan::MapMixed>> mixed{};
+    FlatMap<const Instruction*, std::vector<VecPlan::MapMixed>> mixed{};
 
     bool eligible();
     uint8_t elemBytesOf(const Instruction& in) const;
@@ -3619,10 +3620,10 @@ void FlatMapRun::commitPlan() {
 // an access one of the same group) are one class; an invariant or immediate that differs
 // between them is mixed. Linear in the body: the classes compare G <= 8 members' code.
 bool planFlatMap(VecPlan& p, const std::vector<std::vector<const Instruction*>>& groups,
-                 const std::unordered_map<const Instruction*, std::vector<const Instruction*>>& dups,
+                 const FlatMap<const Instruction*, std::vector<const Instruction*>>& dups,
                  const std::vector<VecAccess>& accesses,
-                 const std::unordered_map<const Instruction*, const VecAccess*>& accessIndex,
-                 const std::unordered_map<const Instruction*, int>& bodyPos, ScalarEvolution& sev,
+                 const FlatMap<const Instruction*, const VecAccess*>& accessIndex,
+                 const FlatMap<const Instruction*, int>& bodyPos, ScalarEvolution& sev,
                  LoopInfo* L, const DefBlockMap& defBlk, const DefInstrMap& defIns, const Function& fn,
                  std::string& why) {
     if (groups.empty()) {
@@ -3643,8 +3644,8 @@ bool planFlatMap(VecPlan& p, const std::vector<std::vector<const Instruction*>>&
 
 // Every value something reads, phi operands included, built once a round: a body instruction
 // whose value nothing reads is dead (planLoop's isDead).
-static std::unordered_set<VReg> readAnywhere(const CFG& cfg) {
-    std::unordered_set<VReg> read;
+static VRegSet readAnywhere(const CFG& cfg) {
+    VRegSet read;
     for (const auto& blk : cfg.blocks) {
         if (!blk->irBlock) continue;
         for (const Instruction& in : blk->irBlock->instructions) {
@@ -3684,8 +3685,8 @@ struct VecReadSite {
 // read once. A phi's per-edge operands where `phiArgs`, else what getUses gives for it, as for
 // every other instruction.
 static std::vector<VecReadSite> readsOutside(const MentionIndex& mentions, const LoopInfo* L, bool phiArgs) {
-    const std::unordered_set<const CFGBlock*> inL(L->blocks.begin(), L->blocks.end());
-    std::unordered_set<VReg> defs;
+    const FlatSet<const CFGBlock*> inL(L->blocks.begin(), L->blocks.end());
+    VRegSet defs;
     VRegList defList;
     for (const CFGBlock* B : L->blocks) {
         if (!B->irBlock) continue;
@@ -3728,7 +3729,7 @@ struct ZmmRemainder {
     BasicBlock* unproved = nullptr;
     std::vector<Refused> checks;
 };
-using ZmmRemainders = std::unordered_map<const BasicBlock*, ZmmRemainder>;   // by the loop's header
+using ZmmRemainders = FlatMap<const BasicBlock*, ZmmRemainder>;   // by the loop's header
 
 // The mutate phase's bookkeeping on top of the round's mention index (kept current: every
 // block an expansion or a widen writes into is noted, and a rename aliases its new name), so
@@ -3737,7 +3738,7 @@ using ZmmRemainders = std::unordered_map<const BasicBlock*, ZmmRemainder>;   // 
 // renamed a read in -- a later plan touching one is stale.
 struct WidenUses {
     MentionIndex& mentions;
-    std::unordered_set<CFGBlock*> grown, renamed;
+    FlatSet<CFGBlock*> grown, renamed;
     // A zmm loop whose scalar loop runs what its vector loop leaves (no masked tail, no trip of
     // whole vectors, a counted loop): the loop-vectorize-epilogue candidate.
     bool zmmRemainder = false;
@@ -3757,11 +3758,11 @@ struct PlanRun {
     const DefInstrMap& defIns;
     const ConstDefIndex& constDefs;
     const MentionIndex& mentions;
-    const std::unordered_set<VReg>& usedAnywhere;
+    const VRegSet& usedAnywhere;
 
     PlanRun(CFG& cfg_, ScalarEvolution& sev_, ScevExpander& exp_, LoopInfo* L_, const DefBlockMap& defBlk_,
             const DefInstrMap& defIns_, const ConstDefIndex& constDefs_, const MentionIndex& mentions_,
-            const std::unordered_set<VReg>& usedAnywhere_)
+            const VRegSet& usedAnywhere_)
         : cfg(cfg_), sev(sev_), exp(exp_), L(L_), defBlk(defBlk_), defIns(defIns_), constDefs(constDefs_),
           mentions(mentions_), usedAnywhere(usedAnywhere_) {
         p.L = L;
@@ -3789,20 +3790,20 @@ struct PlanRun {
     std::vector<StridedAccess> strided{};
     bool sawF64 = false, sawF32 = false, sawIntData = false;
     bool sawF32Convert = false;   // a float <-> double convert in the body (halfF32 lanes)
-    std::unordered_map<const Instruction*, const VecAccess*> accessIndex{};
-    std::unordered_map<const Instruction*, int> bodyPos{};
+    FlatMap<const Instruction*, const VecAccess*> accessIndex{};
+    FlatMap<const Instruction*, int> bodyPos{};
     std::vector<CFGBlock*> bodyBlocks{};   // the body's blocks in execution order (collectBody)
     int64_t ivStep = 1;   // iterations a vector lane spans
-    std::unordered_map<const Instruction*, int> accessLane{};
-    std::unordered_map<const Instruction*, const Scev*> accessGroup{};   // the group's base
+    FlatMap<const Instruction*, int> accessLane{};
+    FlatMap<const Instruction*, const Scev*> accessGroup{};   // the group's base
     std::vector<FlatGroup> flatCands{};   // groups only a flat sum can widen
     // The full groups of an IV step of 1, which a flat map may take whole (planFlatMap), and
     // the declines of those no other plan takes, kept until it has been tried.
     std::vector<std::vector<const Instruction*>> mapCands{};
-    std::unordered_map<const Instruction*, std::vector<const Instruction*>> mapDups{};   // member -> its repeats
+    FlatMap<const Instruction*, std::vector<const Instruction*>> mapDups{};   // member -> its repeats
     std::vector<std::string> mapDeclines{};
-    std::unordered_set<const Instruction*> fromLanes{};
-    std::unordered_set<VReg> ivLaneNoted{};   // values whose ivLane verdict the trace already has
+    FlatSet<const Instruction*> fromLanes{};
+    VRegSet ivLaneNoted{};   // values whose ivLane verdict the trace already has
     // The register each global the loop addresses goes by (oneNamePerGlobal).
     struct GlobalName {
         ISymbol module;
@@ -3977,11 +3978,11 @@ void PlanRun::collectBody(const std::vector<CFGBlock*>& order) {
 // too (`live` of `const bool live = w != 0.0`, branched on and selected by) stays an op of the
 // body, a lane mask, and each branch compares its operands again.
 void PlanRun::noteMaskFeeds() {
-    std::unordered_set<const Instruction*> tests;
+    FlatSet<const Instruction*> tests;
     if (p.early.cmp) tests.insert(p.early.cmp);
     for (const VecPlan::Branch& b : p.pred.branches)
         if (b.cmp) tests.insert(b.cmp);
-    std::unordered_map<const Instruction*, size_t> testsOfMove;
+    FlatMap<const Instruction*, size_t> testsOfMove;
     const Instruction* mv = nullptr;
     for (const Instruction* c : tests)
         if (maskBranchCompare(*c, defIns, mv)) ++testsOfMove[mv];
@@ -4231,8 +4232,8 @@ bool PlanRun::planFilter(const Instruction& phi, std::string& why) {
     r.init = init;
     r.join = join;
     r.keepBlock = stepBlk->second;
-    std::unordered_set<VReg> onCount{k0};
-    std::unordered_set<const Instruction*> steps{step};
+    VRegSet onCount{k0};
+    FlatSet<const Instruction*> steps{step};
     for (const CFGBlock* blk : bodyBlocks)
         for (const Instruction& in : blk->irBlock->instructions) {
             if (&in == &phi || &in == join || &in == step) continue;
@@ -4462,7 +4463,7 @@ void PlanRun::planLiveOuts() {
         const LoopDefIndex loopDefs(L);     // each read after the loop rooted by lookups
         const VReg phiRoot = resolveCopy(loopDefs, p.iv.ivPhiResult);
         const VReg stepRoot = resolveCopy(loopDefs, p.iv.ivStepped);
-        std::unordered_set<VReg> seen;
+        VRegSet seen;
         // Find-first: the early exit is reached only from the scalar loop (the vector loop
         // hands it the first hit's iteration), which makes what is read there. So does every
         // block reached through it: the vector loop lands at the counted exit alone, and a
@@ -4475,7 +4476,7 @@ void PlanRun::planLiveOuts() {
         const bool ownExit = p.early.exitBlock && !sharedExit;
         // Reached from the counted exit, L not re-entered. None for a sentinel loop: its one exit
         // is the early exit (iv.exit is that block), and the vector loop lands at no exit at all.
-        std::unordered_set<const CFGBlock*> afterCounted;
+        FlatSet<const CFGBlock*> afterCounted;
         if (ownExit && !p.early.sentinel) {
             std::vector<const CFGBlock*> work{p.iv.exit};
             afterCounted.insert(p.iv.exit);
@@ -5166,8 +5167,8 @@ void PlanRun::markBitLanes() {
     // A gather's address ops are its own (dropped from the vector loop); a computed gather's
     // load reads its index's lanes as offsets (planGathers requires them to be bit lanes) and,
     // loading an integer, gives bit lanes.
-    std::unordered_set<const Instruction*> gatherAddr;
-    std::unordered_map<const Instruction*, const VecPlan::Gather*> computedAt;
+    FlatSet<const Instruction*> gatherAddr;
+    FlatMap<const Instruction*, const VecPlan::Gather*> computedAt;
     for (const VecPlan::Gather& g : p.gathers) {
         gatherAddr.insert(g.addr.begin(), g.addr.end());
         if (g.computed) computedAt[g.load] = &g;
@@ -5177,14 +5178,14 @@ void PlanRun::markBitLanes() {
         return u == NO_REG || p.bitLanes.count(u) || regInvariant(u, L, defBlk, defIns, fn);
     };
     const Instruction* flagsFrom = nullptr;   // the last flag writer seen, while it is a bitCmps one
-    std::unordered_set<VReg>& bools = p.boolLanes;
-    std::unordered_set<VReg>& truths = p.truthLanes;
+    VRegSet& bools = p.boolLanes;
+    VRegSet& truths = p.truthLanes;
     // A value merged at a join: a GPR phi each of whose values is bit lanes or a constant that fits
     // a lane is bit lanes (pow's parity, `c ? bits(a) : bits(b)` as branches); a bool where each
     // is a bool or 0 / 1 (`a || b`'s and `a && b`'s, set on each edge); a truth where each is a
     // truth or 0 / 1 (b's FP mask tested as a value). The body holds no phis, so each block's are
     // visited before the first body instruction at or past it, in body order.
-    std::unordered_map<const Instruction*, size_t> blockAt;
+    FlatMap<const Instruction*, size_t> blockAt;
     for (size_t k = 0; k < bodyBlocks.size(); ++k)
         for (const Instruction& in : bodyBlocks[k]->irBlock->instructions) blockAt[&in] = k;
     auto constDef = [&](VReg v) { return loopVecConstDef(v, defIns); };
@@ -5609,7 +5610,7 @@ void PlanRun::growLaneData() {
     // defined in the loop by a plain op whose every operand is a lane operand, is lane
     // data too. (The IV's step and the address arithmetic are affine: lane operands
     // already, they stay lane-0 arithmetic.)
-    std::unordered_set<const Instruction*> inBody(p.body.begin(), p.body.end());
+    FlatSet<const Instruction*> inBody(p.body.begin(), p.body.end());
     auto computedFromLanes = [&](VReg r) {
         if (r == NO_REG || laneOperand(r)) return false;
         const Instruction* d = defInstrOf(defIns, r);
@@ -5665,7 +5666,7 @@ void PlanRun::checkLaneReaders() {
         return true;
     };
     // A gather, its address ops and the index ops it owns: one gather, the rest dropped.
-    std::unordered_set<const Instruction*> gatherOps(p.gatherIdx.begin(), p.gatherIdx.end());
+    FlatSet<const Instruction*> gatherOps(p.gatherIdx.begin(), p.gatherIdx.end());
     for (const VecPlan::Gather& g : p.gathers) {
         gatherOps.insert(g.load);
         gatherOps.insert(g.addr.begin(), g.addr.end());
@@ -6457,7 +6458,7 @@ void PlanRun::planMergeGroups() {
         }
     // A region's instructions (its blocks', phis and lanes' feeds among them), and its own: less its
     // nested regions'.
-    std::vector<std::unordered_set<const Instruction*>> body(n), own(n);
+    std::vector<FlatSet<const Instruction*>> body(n), own(n);
     for (const auto& [in, k] : p.pred.blockOf)
         for (size_t a = 0; a < n; ++a)
             if (k >= arms[a].first && k <= arms[a].last) body[a].insert(in);
@@ -6546,7 +6547,7 @@ void PlanRun::planMergeGroups() {
     std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
         return depth[merges[x].arm] < depth[merges[y].arm];
     });
-    std::unordered_set<const Instruction*> claimed;
+    FlatSet<const Instruction*> claimed;
     // Why a diamond's arms stay apart, in the trace's notes.
     auto reject = [&](const Instruction* phi, const char* why) {
         notes.push_back("arms merging v" + std::to_string(phi->rd.num()) + " not merged: " + why);
@@ -6622,7 +6623,7 @@ void PlanRun::planMergeGroups() {
             continue;
         }
         // R's own nodes: the same for every other arm (the trees are one shape).
-        std::unordered_set<const Instruction*> repNodes;
+        FlatSet<const Instruction*> repNodes;
         for (const ArmTreeMatcher::Node& nd : st[0]->nodes()) repNodes.insert(nd.d0);
         for (size_t slot = 1; slot + 1 < nLeaf && ok; ++slot) {
             ok = st[slot]->nodes().size() == repNodes.size();
@@ -6645,7 +6646,7 @@ void PlanRun::planMergeGroups() {
         // Coverage: every instruction of an absorbed leaf arm a node, a copy or a constant's (it is
         // not emitted; the representative is, whatever it holds); of an arm between,
         // its nested compare, its lanes' feeds, the group's phis or a constant's.
-        std::unordered_set<const Instruction*> groupPhis;
+        FlatSet<const Instruction*> groupPhis;
         for (size_t c = 0; c < chains.size(); ++c) {
             groupPhis.insert(merges[ks[c]].phi);
             for (const Instruction* q : chains[c].phis) groupPhis.insert(q);
@@ -6666,7 +6667,7 @@ void PlanRun::planMergeGroups() {
                 }
             }
         }
-        std::unordered_set<size_t> region;
+        FlatSet<size_t> region;
         for (size_t c = 0; c < chains.size(); ++c) {
             for (const auto& [a, v] : chains[c].leaves) region.insert(a);
             for (size_t a : chains[c].between) region.insert(a);
@@ -6887,7 +6888,7 @@ std::string PlanRun::refusalAt512() {
     // such masks) is a k register at 512 (VCMPPD into k, KANDQ ...), where there is no compare into
     // a vector: so only where every read of it is a blend's mask (VBLENDMPD), more mask logic, or a
     // mask branch's feed -- never a value, a phi or a read past the loop.
-    std::unordered_set<VReg> kVals;
+    VRegSet kVals;
     // A mask from outside the body (a compare that does not vary) becomes a k too (maskOf).
     auto isMask = [&](VReg v) { return kVals.count(v) != 0 || isFpMaskValue(v, defIns, 0); };
     if (!why) {
@@ -7080,7 +7081,7 @@ void PlanRun::planLoadReuse() {
     if (!declines.empty() || p.pred.any() || p.grouped || p.flatU || p.mapG || !p.interleaves.empty() ||
         !p.gathers.empty() || !p.laneCalls.empty() || p.early.cmp != nullptr || p.early.sentinel)
         return;
-    std::unordered_map<const Instruction*, const VecAccess*> accessOf;
+    FlatMap<const Instruction*, const VecAccess*> accessOf;
     for (const VecAccess& a : accesses) accessOf[a.in] = &a;
     auto vectorBytes = [&](const VecAccess& a) { return int64_t(elemBytes(a.elem, *a.in)) * p.vf; };
     auto leaves = [&](const VecAccess& st, const VecAccess& ld) {
@@ -7299,7 +7300,7 @@ void PlanRun::checkExpansions() {
 VecPlan planLoop(CFG& cfg, ScalarEvolution& sev, ScevExpander& exp, LoopInfo* L,
                  const DefBlockMap& defBlk, const DefInstrMap& defIns,
                  const ConstDefIndex& constDefs, const MentionIndex& mentions,
-                 const std::unordered_set<VReg>& usedAnywhere, bool pairsFirst, const ZmmRemainder* epilogue,
+                 const VRegSet& usedAnywhere, bool pairsFirst, const ZmmRemainder* epilogue,
                  const std::function<const MemorySSAResult&()>& memorySsa) {
     std::optional<PlanRun> built;
     { CFG_PASS_TIME("LoopVec::P.Construct"); built.emplace(cfg, sev, exp, L, defBlk, defIns, constDefs, mentions, usedAnywhere); }
@@ -7532,12 +7533,12 @@ struct WidenRun {
     const DefInstrMap& defIns;
     const bool cleanUpper;
     std::vector<PhiFixup>& fixups;
-    std::unordered_set<const BasicBlock*>& bodies;
+    FlatSet<const BasicBlock*>& bodies;
     WidenUses& wu;
 
     WidenRun(CFG& cfg_, ScevExpander& exp_, const VecPlan& p_, const VecExpanded& expanded_,
              const DefBlockMap& defBlk_, const DefInstrMap& defIns_, bool cleanUpper_,
-             std::vector<PhiFixup>& fixups_, std::unordered_set<const BasicBlock*>& bodies_, WidenUses& wu_)
+             std::vector<PhiFixup>& fixups_, FlatSet<const BasicBlock*>& bodies_, WidenUses& wu_)
         : cfg(cfg_), exp(exp_), p(p_), expanded(expanded_), defBlk(defBlk_), defIns(defIns_), cleanUpper(cleanUpper_),
           fixups(fixups_), bodies(bodies_), wu(wu_) {}
 
@@ -7651,35 +7652,35 @@ struct WidenRun {
     VReg viv = NO_REG, vnext = NO_REG, vend = NO_REG;
     // `ext(viv)` at the top of the body, zero- [0] and sign- [1] extended, for VecPlan::wideIvExt.
     VReg wideViv[2] = {NO_REG, NO_REG};
-    std::unordered_map<VReg, VReg> M;
-    std::unordered_set<VReg> vec;              // scalar names whose counterpart is a vector
-    std::unordered_map<VReg, VReg> bcast;      // scalar uniform value -> its broadcast
+    VRegMap<VReg> M;
+    VRegSet vec;              // scalar names whose counterpart is a vector
+    VRegMap<VReg> bcast;      // scalar uniform value -> its broadcast
     InstrVec ph;
     int laneBytes = 0;
     bool wideLanes = false;
-    std::unordered_map<int64_t, VReg> constSplat;
-    std::unordered_map<VReg, VReg> flippedSplat;   // a value's broadcast -> it with every sign bit flipped (in VP)
+    FlatMap<int64_t, VReg> constSplat;
+    VRegMap<VReg> flippedSplat;   // a value's broadcast -> it with every sign bit flipped (in VP)
     // A table permute's table address (VecPlan::Gather::perm), made in VP once per (module,
     // offset of element 0).
     std::map<std::pair<uint32_t, int64_t>, VReg> permTables;
     std::map<std::pair<VReg, int32_t>, VReg> permTableRegs;   // permTableReg's, by address and displacement
     // halfF32's half-width vectors: the scalar names whose vector is four floats, and the
     // splats of float constants and uniform floats (constSplat's and bcast's at 16 bytes).
-    std::unordered_set<VReg> halfVec;
-    std::unordered_map<int64_t, VReg> constSplatHalf;
-    std::unordered_map<VReg, VReg> bcastHalf;
+    VRegSet halfVec;
+    FlatMap<int64_t, VReg> constSplatHalf;
+    VRegMap<VReg> bcastHalf;
     // pairF64's doubles: the scalar names whose vector is a pair (M holds lanes 0-3, pairHi lanes
     // 4-7), the 8-byte splats of double constants and uniform doubles, and each dword mask as
     // its two qword masks.
-    std::unordered_set<VReg> pairVec;
-    std::unordered_map<VReg, VReg> pairHi;
-    std::unordered_map<int64_t, VReg> constSplatPair;
-    std::unordered_map<VReg, VReg> bcastPair;
-    std::unordered_map<VReg, std::pair<VReg, VReg>> pairMasks;
+    VRegSet pairVec;
+    VRegMap<VReg> pairHi;
+    FlatMap<int64_t, VReg> constSplatPair;
+    VRegMap<VReg> bcastPair;
+    VRegMap<std::pair<VReg, VReg>> pairMasks;
     std::map<std::pair<int64_t, int>, VReg> laneOffsets;
     VReg bswapCtl = NO_REG;
     std::vector<VReg> vacc, identity;
-    std::unordered_set<VReg> scalarSum;
+    VRegSet scalarSum;
     std::vector<VReg> vind, indStart;
     std::vector<int64_t> indStep;
     std::vector<VReg> vaccHi = std::vector<VReg>(p.reductions.size(), NO_REG);
@@ -7689,7 +7690,7 @@ struct WidenRun {
     std::vector<int> vaccHiIdx = std::vector<int>(p.reductions.size(), -1);
     VReg ivLanesVec = NO_REG, ivLanesStart = NO_REG;
     int ivLanesIdx = -1;
-    std::unordered_map<VReg, VReg> ivVectors;
+    VRegMap<VReg> ivVectors;
     // The moved values whose lanes are a counter (movedLanesOf), their phis put into VH and
     // stepped by finishBody.
     struct MovedCounter {
@@ -7736,7 +7737,7 @@ struct WidenRun {
     std::vector<VReg> blockMasks;
     // A branch side's lanes within given lanes (sideWithinMask), keyed by those lanes and the side.
     std::map<std::tuple<VReg, int, bool>, VReg> withinCache;
-    std::unordered_map<VReg, VReg> halfMasks;   // a mask's four qwords as four dwords
+    VRegMap<VReg> halfMasks;   // a mask's four qwords as four dwords
     // Each branched-over region being emitted (VecPlan::Region::skip), outermost first: the block
     // that branched, the join after it, and every cache whose values live in the blocks before it,
     // restored on leaving -- what the region made does not reach on, but for what its exit's
@@ -7746,10 +7747,10 @@ struct WidenRun {
         BasicBlock* from;
         BasicBlock* join;
         std::map<LaneMask, VReg> masks;
-        std::unordered_map<VReg, VReg> halfMasks;
-        std::unordered_map<VReg, std::pair<VReg, VReg>> pairMasks;
-        std::unordered_map<int64_t, VReg> constSplat, constSplatHalf, constSplatPair;
-        std::unordered_map<VReg, VReg> bcast, bcastHalf, bcastPair, ivVectors;
+        VRegMap<VReg> halfMasks;
+        VRegMap<std::pair<VReg, VReg>> pairMasks;
+        FlatMap<int64_t, VReg> constSplat, constSplatHalf, constSplatPair;
+        VRegMap<VReg> bcast, bcastHalf, bcastPair, ivVectors;
         std::vector<BranchLanes> branchLanes;
         std::vector<std::vector<VReg>> edgeMasks;
         std::vector<VReg> blockMasks;
@@ -7767,29 +7768,29 @@ struct WidenRun {
     std::vector<RegionFrame> regionStack;
     std::vector<bool> blendDone = std::vector<bool>(p.pred.blends.size(), false);
     VReg zeroHalf = NO_REG;   // four float zeros, a half-width join's value around its region (halfZero)
-    std::unordered_map<VReg, VReg> uniformMasks;   // a mask from outside the loop -> its lanes (maskOf)
+    VRegMap<VReg> uniformMasks;   // a mask from outside the loop -> its lanes (maskOf)
     VReg zeroMask = NO_REG;   // a k register of no lane (maskZero), made in VP
     VReg laneOnesMask = NO_REG;   // a k register of every lane (laneOnes), made in VP
     // Each merge group's blended leaves (made at its representative's first instruction), and the
     // map vectorOf reads first while the representative's instructions are emitted.
-    std::vector<std::unordered_map<VReg, VReg>> groupLeaves =
-        std::vector<std::unordered_map<VReg, VReg>>(p.pred.groups.size());
+    std::vector<VRegMap<VReg>> groupLeaves =
+        std::vector<VRegMap<VReg>>(p.pred.groups.size());
     std::vector<bool> groupLeavesMade = std::vector<bool>(p.pred.groups.size(), false);
-    const std::unordered_map<VReg, VReg>* leafSubst = nullptr;
-    const std::unordered_set<const Instruction*>* leafNodes = nullptr;
+    const VRegMap<VReg>* leafSubst = nullptr;
+    const FlatSet<const Instruction*>* leafNodes = nullptr;
     VReg exitMask = NO_REG;
     // A sum kept in memory: its start loaded once in VP (the address is invariant code VP
     // already holds), its store left to VM, which writes the total.
     std::vector<VReg> memStart = std::vector<VReg>(p.reductions.size(), NO_REG);
     // Each gather by its load, and the address ops it drops.
-    std::unordered_map<const Instruction*, const VecPlan::Gather*> gatherAt;
-    std::unordered_set<const Instruction*> gatherAddr;
-    std::unordered_map<const VecPlan::Interleave*, size_t> storeSeen;   // a store group's members seen
+    FlatMap<const Instruction*, const VecPlan::Gather*> gatherAt;
+    FlatSet<const Instruction*> gatherAddr;
+    FlatMap<const VecPlan::Interleave*, size_t> storeSeen;   // a store group's members seen
     std::vector<std::pair<const Instruction*, int>> schedule;
     std::map<std::vector<VReg>, VReg> mapBlends;
     size_t mapLoadGroups = 0;
     bool mapLoadsFirst = false;
-    std::unordered_map<size_t, std::vector<VReg>> mapLoaded;   // group -> each chunk's vector
+    FlatMap<size_t, std::vector<VReg>> mapLoaded;   // group -> each chunk's vector
     VReg flatAcc = NO_REG;
     // The lanes a compare sends each way: a find-first exit, or a branch's taken side (`branch` >= 0).
     struct BranchTarget { Op taken; VReg* mask; int branch; };
@@ -7883,7 +7884,7 @@ struct WidenRun {
     VReg maskAndNot(VReg a, VReg b);   // ~a & b
     VReg maskOr(VReg a, VReg b);
     VReg maskNot(VReg a);
-    std::unordered_map<VReg, VReg> complementOf;   // a mask maskNot made -> the mask it complements
+    VRegMap<VReg> complementOf;   // a mask maskNot made -> the mask it complements
     VReg maskZero();                   // no lane (in VP)
     VReg mintMaskValue();
     void maskAccess(Instruction& c, VReg k);   // a 512-bit load (zeroing) or store under k
@@ -8004,9 +8005,9 @@ struct WidenRun {
     // VB's body again for another vector at `base + k * VF` (the window groups' copies, a
     // map's parts): the part's IV, and one body instruction cloned under the part's names.
     VReg partIv(InstrVec& out, VReg base, int k);
-    Instruction cloneForPart(const Instruction& in, std::unordered_map<VReg, VReg>& R);
+    Instruction cloneForPart(const Instruction& in, VRegMap<VReg>& R);
     bool widenedIndexOfPart(InstrVec& out, const Instruction& in, VReg part0, int k,
-                            std::unordered_map<VReg, VReg>& Rk, const char* refuse);
+                            VRegMap<VReg>& Rk, const char* refuse);
     void interleaveParts();
     void emitLatch();
     VReg inRangeLanes(InstrVec& out, VReg m);
@@ -10636,7 +10637,7 @@ bool WidenRun::emitOrderedSum(const Instruction* inp) {
             return true;
         }
         const uint8_t es = r.f64 ? 8 : 4;
-        std::unordered_set<VReg> carried{r.acc};
+        VRegSet carried{r.acc};
         for (const Instruction* s : r.chain) carried.insert(s->rd);
         struct Step {
             Op op;
@@ -12242,7 +12243,7 @@ void WidenRun::foldMaskedAdds() {
     if (!kMasks() || !p.intLanes) return;
     const auto zero = constSplat.find(0);
     if (zero == constSplat.end()) return;
-    std::unordered_map<VReg, size_t> reads;
+    VRegMap<size_t> reads;
     for (const BasicBlock* b : bodyOrder)
         for (const Instruction& in : b->instructions)
             for (const VReg u : {in.rs1, in.rs2, in.rs3, in.mask})
@@ -12250,12 +12251,12 @@ void WidenRun::foldMaskedAdds() {
     for (const PhiFixup& f : fixups)
         for (const auto& e : f.edges) ++reads[e.second];
     // What the blocks after the body read of it: each sum's value leaving it (emitMiddlePhis).
-    std::unordered_set<VReg> mapped;
+    VRegSet mapped;
     for (const PlanReduction& r : p.reductions)
         if (M.count(r.next)) mapped.insert(M.at(r.next));
     for (BasicBlock* b : bodyOrder) {
         InstrVec& ins = b->instructions;
-        std::unordered_map<VReg, size_t> blendAt;   // a zero-or-y select's index in this block
+        VRegMap<size_t> blendAt;   // a zero-or-y select's index in this block
         std::vector<size_t> dead;
         for (size_t i = 0; i < ins.size(); ++i) {
             Instruction& in = ins[i];
@@ -12414,19 +12415,19 @@ void WidenRun::emitTail() {
     const VReg ones = exp.mint();
     // Every value the body defines, to catch a clone reading the vector loop's own (a use cloned
     // before its def): the order of bodyOrder makes that impossible, and this says so if not.
-    std::unordered_set<VReg> bodyDefs;
+    VRegSet bodyDefs;
     for (const InstrVec& blk : tailBlocks)
         for (const Instruction& in : blk)
             if (const VReg d = InstrAccess::getDef(in); d != NO_REG) bodyDefs.insert(d);
     for (size_t j = 0; j < TBs.size(); ++j) {
         // Masked iteration j: a copy of each body block, TBs[j] VH's; branches between them
         // retargeted, the joins' phis given their edges from the copies.
-        std::unordered_map<const BasicBlock*, BasicBlock*> bm;
+        FlatMap<const BasicBlock*, BasicBlock*> bm;
         bm[VH] = TBs[j];
         for (size_t bi = 1; bi < bodyOrder.size(); ++bi) bm[bodyOrder[bi]] = cfgMakeBlock(cfg, "vec.tail.arm").ir;
         InstrVec& tb = TBs[j]->instructions;
         if (j == 0) tb.push_back(Instr::mov_ri(ones, -1));
-        std::unordered_map<VReg, VReg> R;
+        VRegMap<VReg> R;
         R[viv] = base;
         for (size_t ri = 0; ri < p.reductions.size(); ++ri) R[tailAccPhi[ri]] = acc[ri];
         // The lanes left: bzhi(-1, tend - base). Past 63 the index leaves -1 whole (BZHI reads
@@ -12565,13 +12566,13 @@ void WidenRun::emitFullTail() {
     InstrVec& tc = TC->instructions;
     const VReg tcIv = tailCheckIv();
     ifLeft(tc, tcIv, p.vf, TBs[0], under);
-    std::unordered_set<VReg> bodyDefs;
+    VRegSet bodyDefs;
     for (const Instruction& in : tailBlocks[0])
         if (const VReg d = InstrAccess::getDef(in); d != NO_REG) bodyDefs.insert(d);
     std::vector<std::pair<BasicBlock*, VReg>> resumeEdges{{TC, tcIv}};
     VReg base = tcIv;
     for (size_t j = 0; j < TBs.size(); ++j) {
-        std::unordered_map<VReg, VReg> R;
+        VRegMap<VReg> R;
         R[viv] = base;
         InstrVec& tb = TBs[j]->instructions;
         for (const Instruction& in : tailBlocks[0]) {
@@ -12601,7 +12602,7 @@ void WidenRun::emitFullTail() {
         const VReg at = ivPhiIn(THC, "loopvec-half-tail-iv", std::move(resumeEdges));
         ifLeft(THC->instructions, at, p.vf / 2, TH, VM);
         InstrVec& th = TH->instructions;
-        std::unordered_map<VReg, VReg> R;
+        VRegMap<VReg> R;
         R[viv] = at;
         for (const Instruction& in : tailBlocks[0]) {
             if (!halvesAsVector(in)) {
@@ -12627,7 +12628,7 @@ VReg WidenRun::partIv(InstrVec& out, VReg base, int k) {
     return v;
 }
 
-Instruction WidenRun::cloneForPart(const Instruction& in, std::unordered_map<VReg, VReg>& R) {
+Instruction WidenRun::cloneForPart(const Instruction& in, VRegMap<VReg>& R) {
     const VReg d = InstrAccess::getDef(in);
     if (d != NO_REG) R[d] = exp.mintLike(d);
     return cfgCloneRemap(in, R);
@@ -12643,7 +12644,7 @@ Instruction WidenRun::cloneForPart(const Instruction& in, std::unordered_map<VRe
 // caller's reason its parts have no such range, or null. True when the add went into `out`
 // (and `Rk` names it); false leaves the instruction to cloneForPart.
 bool WidenRun::widenedIndexOfPart(InstrVec& out, const Instruction& in, VReg part0, int k,
-                                  std::unordered_map<VReg, VReg>& Rk, const char* refuse) {
+                                  VRegMap<VReg>& Rk, const char* refuse) {
     static const bool widePartIndex = kLoopVecWidePartIndex.asBool();
     if (!widePartIndex) return false;
     if (in.op != Op::MOVX_RR || in.rs1 != viv || in.isRdFP() || in.size != ivSize) return false;
@@ -12675,14 +12676,14 @@ void WidenRun::interleaveParts() {
     InstrVec& out = VB->instructions;
     out.clear();
     out.push_back(body[0]);
-    std::vector<std::unordered_map<VReg, VReg>> R(static_cast<size_t>(p.parts));
+    std::vector<VRegMap<VReg>> R(static_cast<size_t>(p.parts));
     for (int k = 1; k < p.parts; ++k) R[static_cast<size_t>(k)][viv] = partIv(out, viv, k);
     // A part's WIDENED index. Part k's counter is `viv + k*VF`, a value inside the vector
     // loop's own range (emitLatch: every counter value lies between `init` and `vend`), so in
     // the latch compare's signedness it cannot wrap (widenedPartIndex). VB's own parts in a
     // find-first loop have no such range: a window is cut at a hit, not counted.
     const char* const noRange = e4 ? "the windows run to a hit, not to a count" : nullptr;
-    auto widenedPartIndex = [&](const Instruction& in, int k, std::unordered_map<VReg, VReg>& Rk) {
+    auto widenedPartIndex = [&](const Instruction& in, int k, VRegMap<VReg>& Rk) {
         return widenedIndexOfPart(out, in, in.rd, k, Rk, noRange);
     };
     for (size_t i = 1; i < body.size();) {
@@ -12915,7 +12916,7 @@ void WidenRun::emitMaskedFirstWindow() {
     // VB's window body at `init`, its loads masked; its exit lanes within kIn.
     const InstrVec& vb = VB->instructions;
     const size_t end = windowBodyEnd();
-    std::unordered_map<VReg, VReg> R;
+    VRegMap<VReg> R;
     R[viv] = iv.ivInit;
     size_t masked = 0;
     for (size_t i = 1; i < end; ++i) {
@@ -12985,9 +12986,9 @@ void WidenRun::emitWindowGroups() {
         // under the type's maximum, so `g + k*VF` does not wrap. Left to the 4-byte add,
         // each window re-extended its own start (`lea ; movsxd` three times a group).
         static const bool wideGroupIndex = kLoopVecWideGroupIndex.asBool();
-        std::unordered_map<VReg, VReg> R0;
+        VRegMap<VReg> R0;
         for (int k = 0; k < U; ++k) {
-            std::unordered_map<VReg, VReg> R;
+            VRegMap<VReg> R;
             R[viv] = partIv(VG->instructions, g, k);
             for (size_t i = 1; i < end; ++i) {
                 const auto first = R0.find(vb[i].rd);
@@ -13199,7 +13200,7 @@ void WidenRun::emitExitValues() {
     // the scalar loop would have held had it run the vector loop's iterations itself.
     // Everything else the plan admits on the exit is loop-invariant.
     VReg vlast = NO_REG;
-    std::unordered_map<VReg, VReg> onExit;
+    VRegMap<VReg> onExit;
     auto onVectorExit = [&](VReg v) -> VReg {
         if (auto it = onExit.find(v); it != onExit.end()) return it->second;
         for (size_t ri = 0; ri < p.reductions.size(); ++ri) {
@@ -13258,7 +13259,7 @@ void WidenRun::emitExitValues() {
     // read there is no reason for a merge (a counter read on both paths: the plan admits it
     // for the counted exit's phi, and the found path's direct read asked for a merge the
     // zero-trip edge could not feed).
-    const std::unordered_set<const CFGBlock*> inL(L->blocks.begin(), L->blocks.end());
+    const FlatSet<const CFGBlock*> inL(L->blocks.begin(), L->blocks.end());
     auto readersOf = [&](VReg lo) {
         std::vector<CFGBlock*> rs;
         for (CFGBlock* B : wu.mentions.blocksOf(lo))
@@ -13501,7 +13502,7 @@ void WidenRun::emitScalarEntry() {
 
 void widenLoop(CFG& cfg, ScevExpander& exp, const VecPlan& p, const VecExpanded& expanded,
                const DefBlockMap& defBlk, const DefInstrMap& defIns, bool cleanUpper,
-               std::vector<PhiFixup>& fixups, std::unordered_set<const BasicBlock*>& bodies,
+               std::vector<PhiFixup>& fixups, FlatSet<const BasicBlock*>& bodies,
                WidenUses& wu) {
     WidenRun run(cfg, exp, p, expanded, defBlk, defIns, cleanUpper, fixups, bodies, wu);
     run.run();
@@ -13554,7 +13555,7 @@ struct OuterPlan {
     uint8_t vecBytes = kLoopVecBytes;            // the vectors': a ymm, or a zmm at 512 bits
     int vf = 4;                                  // vecBytes / the element
     int ic = 1;                                  // vectors of L's IV per vector iteration
-    std::unordered_set<VReg> varying;           // values that differ per lane
+    VRegSet varying;           // values that differ per lane
     std::vector<CFGBlock*> blocks;              // clone order: L's header, K's, L's latch
     std::vector<NestAccess> accesses;
     std::vector<std::pair<size_t, size_t>> checks;   // access pairs whose ranges must not meet
@@ -14034,7 +14035,7 @@ struct OuterWidenRun {
     std::vector<BasicBlock*> vcs{};
     BasicBlock* VC0 = nullptr;
     BasicBlock* VP = nullptr;
-    std::unordered_map<const BasicBlock*, BasicBlock*> bmap{};
+    FlatMap<const BasicBlock*, BasicBlock*> bmap{};
     BasicBlock* VH = nullptr;
     BasicBlock* VLL = nullptr;
     BasicBlock* VM = nullptr;
@@ -14048,9 +14049,9 @@ struct OuterWidenRun {
     // `MV[c]` holds copy c's (c >= 1) of each per-lane vector, `rep` names those. Copy c
     // covers L's iterations c*VF .. c*VF + VF-1 of the vector iteration: its accesses are
     // copy 0's moved by c vectors (the stride in L is one element, planOuterLoop proved).
-    std::unordered_map<VReg, VReg> M{};
-    std::vector<std::unordered_map<VReg, VReg>> MV = std::vector<std::unordered_map<VReg, VReg>>(static_cast<size_t>(p.ic));
-    std::unordered_set<VReg> vec{}, rep{};
+    VRegMap<VReg> M{};
+    std::vector<VRegMap<VReg>> MV = std::vector<VRegMap<VReg>>(static_cast<size_t>(p.ic));
+    VRegSet vec{}, rep{};
     std::map<std::pair<VReg, const BasicBlock*>, VReg> bcast{};   // (uniform value, block) -> broadcast
     InstrVec ph{};
     const uint8_t W = p.vecBytes;
@@ -14447,7 +14448,7 @@ void OuterWidenRun::cloneTransposed() {
     const AffineIV& ik = p.ivK;
     const size_t vf = static_cast<size_t>(p.vf);
     auto mapped = [&](VReg v) { return M.count(v) ? M.at(v) : v; };
-    std::unordered_map<const Instruction*, size_t> accOf;
+    FlatMap<const Instruction*, size_t> accOf;
     laneOff.assign(p.accesses.size(), {});
     for (size_t a = 0; a < p.accesses.size(); ++a) {
         accOf[p.accesses[a].in] = a;
@@ -14531,8 +14532,8 @@ void OuterWidenRun::cloneTransposed() {
         VReg ea = NO_REG;
         std::vector<VReg> vals;
     };
-    std::unordered_map<const Instruction*, std::vector<VReg>> loaded;   // a transposed load's VF vectors
-    std::unordered_map<const Instruction*, Held> held;                 // a transposed store's
+    FlatMap<const Instruction*, std::vector<VReg>> loaded;   // a transposed load's VF vectors
+    FlatMap<const Instruction*, Held> held;                 // a transposed store's
     InstrVec& kc = KC->instructions;
     for (size_t j = 0; j < vf; ++j) {
         VReg kj = vk;
@@ -14819,7 +14820,7 @@ static bool touchesPromotableLocal(const CFG& cfg, const LoopInfo* L, const Memo
 // has it planned again, `done` keeping that to once a loop.
 struct ScalarFirst {
     int trips = 0;
-    std::unordered_set<const BasicBlock*> done;
+    FlatSet<const BasicBlock*> done;
     std::vector<BasicBlock*> pending;
 };
 
@@ -14827,9 +14828,9 @@ struct ScalarFirst {
 // in, each planned again (deferred) at 256 bits: an outer nest as a remainder (planOuterLoop),
 // an innermost loop as an epilogue (planLoop, loop-vectorize-epilogue).
 static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
-                           const std::unordered_set<const BasicBlock*>* only,
-                           std::unordered_set<const BasicBlock*>& deferred,
-                           std::unordered_set<const BasicBlock*>& bodies, ScalarFirst& sf,
+                           const FlatSet<const BasicBlock*>* only,
+                           FlatSet<const BasicBlock*>& deferred,
+                           FlatSet<const BasicBlock*>& bodies, ScalarFirst& sf,
                            ZmmRemainders& zmmRemainders) {
     am.getResult<LoopAnalysis>(cfg);
     // A function with no loop to plan (an innermost one, or one around a single innermost one)
@@ -14844,7 +14845,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
     const DefInstrMap defIns = buildDefInstrMap(cfg);
     const ConstDefIndex constDefs(cfg);
     MentionIndex mentions(cfg);
-    const std::unordered_set<VReg> usedAnywhere = readAnywhere(cfg);
+    const VRegSet usedAnywhere = readAnywhere(cfg);
     ScevExpander exp(cfg, *sev, am);
     exp.reuseNothingFromPassedLoops();
 
@@ -14858,7 +14859,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
         return *mssa;
     };
     // Whether a block's innermost loop may yet be flattened by full unrolling, asked once a loop.
-    std::unordered_map<const LoopInfo*, bool> flattened;
+    FlatMap<const LoopInfo*, bool> flattened;
     auto flattens = [&](const CFGBlock* B) {
         LoopInfo* in = nullptr;
         for (auto& Lp : cfg.loops)
@@ -14955,7 +14956,7 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
         // An inner loop's plan that rests on a runtime stride being 1 (VecPlan::unitStrides) is
         // a guess; a transposing outer nest serves every stride, so it is planned too and
         // replaces the guess when it is accepted.
-        std::unordered_map<const LoopInfo*, VecPlan*> innerWidens;
+        FlatMap<const LoopInfo*, VecPlan*> innerWidens;
         for (VecPlan& p : plans)
             if (p.declines.empty()) innerWidens[p.L] = &p;
         for (auto& Lp : cfg.loops) {
@@ -15093,13 +15094,13 @@ static bool vectorizeRound(CFG& cfg, AnalysisManager& am, bool trace, bool late,
     // The expansions: every block the expander wrote, a recurrence's header and latch too
     // (an entry a write, so each block is noted once).
     {
-        std::unordered_set<const CFGBlock*> noted;
+        FlatSet<const CFGBlock*> noted;
         for (CFGBlock* b : exp.writtenBlocks())
             if (noted.insert(b).second) mentions.noteBlock(b);
     }
     // A plan is stale where an IV live-out's widen renamed a read or inserted a merge in its
     // loop, preheader or exit: that loop is replanned in another round, the rest go on.
-    std::unordered_set<CFGBlock*> stale;
+    FlatSet<CFGBlock*> stale;
     auto touchesStale = [&](const LoopInfo* L, const AffineIV& iv) {
         if (stale.empty()) return false;
         if (stale.count(iv.preheader) || stale.count(iv.exit)) return true;
@@ -15269,7 +15270,7 @@ size_t lowerVecGathers(CFG& cfg) {
 }
 
 size_t tieGatherMasks(CFG& cfg) {
-    std::unordered_map<VReg, int> uses;
+    VRegMap<int> uses;
     VRegList us;
     for (auto& bp : cfg.blocks) {
         if (!bp->irBlock) continue;
@@ -15311,7 +15312,7 @@ static bool splitLoopEntries(CFG& cfg, AnalysisManager& am) {
 // Each loop a round held back gets its scalar first trips, and is deferred to be planned
 // again behind them (also where the copy is refused: `done` then lets the windows have it).
 static bool copyScalarFirstTrips(CFG& cfg, AnalysisManager& am, ScalarFirst& sf,
-                                 std::unordered_set<const BasicBlock*>& deferred) {
+                                 FlatSet<const BasicBlock*>& deferred) {
     bool changed = false;
     VRegMinter minter(cfg);
     for (BasicBlock* h : sf.pending) {
@@ -15335,22 +15336,22 @@ static bool copyScalarFirstTrips(CFG& cfg, AnalysisManager& am, ScalarFirst& sf,
 }
 
 // The rounds over the innermost loops (all, or those headed by `only`).
-static bool vectorizeLoops(CFG& cfg, AnalysisManager& am, bool late, const std::unordered_set<const BasicBlock*>* only,
-                           std::unordered_set<const BasicBlock*>& bodies) {
+static bool vectorizeLoops(CFG& cfg, AnalysisManager& am, bool late, const FlatSet<const BasicBlock*>* only,
+                           FlatSet<const BasicBlock*>& bodies) {
     if (!cfg.function) return false;
     const bool trace = kTraceLoopVec && cfgDebugFnMatches(cfg.function->name.c_str());
     if (!trace && !kLoopVectorize) return false;
     static const int scalarFirstTrips = kLoopVecScalarFirst.asInt();
     ScalarFirst sf;
     sf.trips = late ? 0 : scalarFirstTrips;
-    std::unordered_set<const BasicBlock*> deferred;
+    FlatSet<const BasicBlock*> deferred;
     ZmmRemainders zmmRemainders;
     const bool split = kLoopVectorize && splitLoopEntries(cfg, am);
     bool changed = vectorizeRound(cfg, am, trace, late, only, deferred, bodies, sf, zmmRemainders) || split;
     changed = copyScalarFirstTrips(cfg, am, sf, deferred) || changed;
     while (!deferred.empty()) {
         am.invalidate();                         // the last round's edits
-        const std::unordered_set<const BasicBlock*> again = std::move(deferred);
+        const FlatSet<const BasicBlock*> again = std::move(deferred);
         deferred.clear();
         changed = vectorizeRound(cfg, am, trace, late, &again, deferred, bodies, sf, zmmRemainders) || changed;
         changed = copyScalarFirstTrips(cfg, am, sf, deferred) || changed;
@@ -15359,11 +15360,11 @@ static bool vectorizeLoops(CFG& cfg, AnalysisManager& am, bool late, const std::
 }
 
 bool runLoopVectorizer(CFG& cfg, AnalysisManager& am) {
-    std::unordered_set<const BasicBlock*> bodies;
+    FlatSet<const BasicBlock*> bodies;
     return vectorizeLoops(cfg, am, false, nullptr, bodies);
 }
 
-bool runLateLoopVectorizer(CFG& cfg, AnalysisManager& am, const std::unordered_set<const BasicBlock*>& only,
-                           std::unordered_set<const BasicBlock*>& bodies) {
+bool runLateLoopVectorizer(CFG& cfg, AnalysisManager& am, const FlatSet<const BasicBlock*>& only,
+                           FlatSet<const BasicBlock*>& bodies) {
     return vectorizeLoops(cfg, am, true, &only, bodies);
 }

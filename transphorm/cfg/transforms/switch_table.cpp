@@ -4,6 +4,7 @@
 #include <inphorm/x64_regs.h>   // x64::isVirtualReg
 
 #include <platphorm/flag_registry.h>   // Flag
+#include <platphorm/flat_map.h>
 
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
@@ -20,8 +21,6 @@
 #include <cstdint>
 #include <map>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 Flag kSwitchConstTable{"switch-const-table", FlagTier::Internal, CacheImpact::ModuleOutput, true,
@@ -164,7 +163,7 @@ bool lowerSwitchOfConstants(CFG& cfg, CFGBlock* S, VRegMinter& minter) {
         return decline("its scrutinee is not 1, 2, 4 or 8 bytes");
     if (!x64::isVirtualReg(sw.rs1)) return decline("its scrutinee is not a virtual register");
 
-    std::unordered_map<const BasicBlock*, CFGBlock*> blockOf;
+    FlatMap<const BasicBlock*, CFGBlock*> blockOf;
     for (CFGBlock* s : S->successors) blockOf[s->irBlock] = s;
     auto successor = [&](const BasicBlock* b) {
         auto it = blockOf.find(b);
@@ -338,7 +337,7 @@ bool lowerSwitchOfConstants(CFG& cfg, CFGBlock* S, VRegMinter& minter) {
                     cfg.function->name.c_str(), blockId(S).c_str(), armOf.size(),
                     static_cast<unsigned long long>(range), bits, inRange ? ", no range check" : "",
                     tails ? ", tail arms" : "");
-    const std::unordered_set<CFGBlock*> reach = cfgPruneUnreachable(cfg);
+    const FlatSet<CFGBlock*> reach = cfgPruneUnreachable(cfg);
     cfgRealignPhis(caps, [&](CFGBlock* b) { return reach.count(b) != 0; });
     cfgTerminateCleared(cfg, reach);
     if (unmasked) dropUnreadScrutinee(cfg, index);

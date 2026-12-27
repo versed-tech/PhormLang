@@ -10,6 +10,7 @@
 #include <inphorm/x64_regs.h>
 
 #include <platphorm/flag_registry.h>
+#include <platphorm/flat_map.h>
 #include <platphorm/profile_scope.h>
 
 #include <transphorm/callable_registry.h>
@@ -26,7 +27,6 @@
 
 #include <cstring>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
 // Two: compiling a constructor to run it costs what building two rows does.
@@ -243,7 +243,7 @@ ConstRowBuilder& IRGen::constRowBuilder(CallableInfo* ctor, TypeInfo::ConstPoint
     b.wrapper = finalizeFunction(std::move(func), moduleName_);
 
     // The constructor's own body, unless the wrapper expanded it.
-    std::unordered_set<Function*> reached = {b.wrapper};
+    FlatSet<Function*> reached = {b.wrapper};
     bool calls = false;
     for (const auto& blk : b.wrapper->blocks)
         for (const Instruction& in : blk->instructions) calls |= in.callTarget == ctor;

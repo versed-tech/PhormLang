@@ -37,13 +37,14 @@
 // in the literature; and other passes can reuse the primitives without
 // knowing about SsaConstructor's orchestration.
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/bitvector.h>
 #include <transphorm/cfg/cfg.h>
 #include <transphorm/cfg/vreg_minter.h>
 
 #include <functional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -59,7 +60,7 @@
 // of placement order because each phi was inserted at the head of its
 // block (push-front semantics).
 struct PhiPlacement {
-    std::unordered_map<CFGBlock*, VRegList> origVars;
+    FlatMap<CFGBlock*, VRegList> origVars;
     uint32_t numPhisPlaced = 0;
 };
 

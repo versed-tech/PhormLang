@@ -1,5 +1,7 @@
 #include <transphorm/cfg/transforms/live_range_split.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>                // InstrAccess::isXmmVirtual
 #include <transphorm/op_registry.h>
 
@@ -11,7 +13,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -158,7 +159,7 @@ std::vector<EdgeInsertResult> insertOnEdges(CFG& cfg, const std::vector<EdgeInse
     // fixPhiReloadSlots split can leave loop-header phis two blocks away reading the
     // preheader's operand off the back edge). Taken AFTER the non-critical
     // insertions, which add only after a block's phis.
-    std::unordered_map<CFGBlock*, std::vector<PhiArgsByPred>> capsOf;
+    FlatMap<CFGBlock*, std::vector<PhiArgsByPred>> capsOf;
     for (auto& blk : cfg.blocks) cfgSnapshotBlockPhis(blk.get(), capsOf[blk.get()]);
 
     for (size_t i : critical) {

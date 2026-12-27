@@ -1,6 +1,8 @@
 // Registry hooks (`#on_register`): when they run, and running one (registry_hooks.h).
 #include <transphorm/registry_hooks.h>
 
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ast.h>
 #include <transphorm/callable_registry.h>
 #include <transphorm/compile_context.h>
@@ -17,7 +19,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 
 thread_local const std::vector<TypeInfo::ConstPointer>* g_onRegisterTypes = nullptr;
@@ -180,7 +181,7 @@ void TypeChecker::runRegistryHandlers(const std::vector<HookRun>& runs, const Pr
     startComptimeContext(prefix, false);
     if (!comptimeIR_) throw std::logic_error("#on_register: no compile-time evaluator");
 
-    std::unordered_map<const RegistryHook*, Function*> compiled;
+    FlatMap<const RegistryHook*, Function*> compiled;
     for (const HookRun& run : runs) {
         const SourceLocation site =
             run.registered->declAst ? run.registered->declAst->getLocation() : SourceLocation();

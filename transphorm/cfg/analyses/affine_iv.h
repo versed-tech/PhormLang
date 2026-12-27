@@ -22,11 +22,11 @@
 // observes the narrow width. Never take LLVM's unconditional-widen path.
 
 #include <inphorm/encoder_instruction.h>   // VReg, NO_REG
+#include <inphorm/vreg_map.h>
 
 #include <transphorm/cfg/loop_shape.h>
 
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 struct CFG;   // defined as `struct` in cfg.h -- match the tag (C4099)
@@ -106,7 +106,7 @@ struct ConstDefIndex {
         bool isPhi = false;
         std::vector<VReg> phiArgs;
     };
-    std::unordered_map<VReg, Entry> byVreg;
+    VRegMap<Entry> byVreg;
     VReg maxAtBuild{};      // highest vreg named anywhere when built (number 0 until then)
     explicit ConstDefIndex(CFG& cfg);
     // Answering from a sweep's own mention index instead, kept current by the sweep's
@@ -199,7 +199,7 @@ VReg resolveCopy(LoopInfo* L, VReg v);
 // copy hop: the loop vectorizer's partial-sum check took 2.0 s of blas.sgemv's planning that way
 // (341 sums, 2026-11-19).
 struct LoopDefIndex {
-    std::unordered_map<VReg, const Instruction*> def;
+    VRegMap<const Instruction*> def;
     explicit LoopDefIndex(LoopInfo* L);
     const Instruction* find(VReg v) const;
 };

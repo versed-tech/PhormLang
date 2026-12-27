@@ -29,10 +29,11 @@
 // caller must invalidate the analysis manager (Cfg for deletion, Instrs for
 // replacement) before the next pass.
 
+#include <inphorm/vreg_map.h>
+
 #include <transphorm/cfg/analysis.h>
 #include <transphorm/cfg/cfg.h>
 
-#include <unordered_set>
 
 struct Instruction;
 struct MentionIndex;
@@ -50,7 +51,7 @@ const Scev* closedAccumulatorOnExit(ScalarEvolution& sev, LoopInfo* L, const Ins
                                     const char*& why);
 
 // Every vreg a block of L defines (GPR and XMM).
-void collectLoopDefs(LoopInfo* L, std::unordered_set<VReg>& defs);
+void collectLoopDefs(LoopInfo* L, VRegSet& defs);
 
 // True if any vreg in `defs` (defined inside L) is USED outside L -- a live-out the
 // loop must keep computing. A phi outside L counts on every incoming edge (the IR is
@@ -58,7 +59,7 @@ void collectLoopDefs(LoopInfo* L, std::unordered_set<VReg>& defs);
 // with the loop-idiom pass, which replaces a loop's work and so has the same question
 // to answer before it may. It reads only the blocks `mentions` has naming one of
 // `defs`, so a pass asking it per loop builds the index once.
-bool anyDefUsedOutsideLoop(const MentionIndex& mentions, LoopInfo* L, const std::unordered_set<VReg>& defs);
+bool anyDefUsedOutsideLoop(const MentionIndex& mentions, LoopInfo* L, const VRegSet& defs);
 
 // Replace post-loop uses of counted-IV values with their closed-form exit value.
 // Instruction-level mutation only (inserts into the preheader, rewrites uses in

@@ -17,11 +17,13 @@
 // shape is rejected (returns false) -- never miscompiled.
 
 #include <inphorm/encoder_instruction.h>   // VReg
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
 
 #include <transphorm/cfg/loop_shape.h>
 
 #include <cstdint>
-#include <unordered_set>
 #include <vector>
 
 struct CFG;   // defined as `struct` in cfg.h -- match the tag (C4099)
@@ -202,7 +204,7 @@ PerEntryTrip perEntryTrip(LoopInfo* loop, VReg bound, VReg init);
 // computeLiveAcrossCall's GPR set: a fact about the whole function, so a sweep deciding
 // many loops before editing any computes it once.
 int computeUnrollFactor(CFG& cfg, const UnrollInfo& info, AnalysisManager& am, int kGpr, int kXmm,
-                        const std::unordered_set<VReg>& liveAcrossCallGpr);
+                        const VRegSet& liveAcrossCallGpr);
 
 // Top-level pass entry. Recognizes innermost counted loops, decides U per loop,
 // and applies the unroll transform. Returns the number of loops unrolled.
@@ -232,8 +234,8 @@ int computeUnrollFactor(CFG& cfg, const UnrollInfo& info, AnalysisManager& am, i
 // `didPrepare` reports that the loops were rewritten for recognition. That happens before
 // any loop is chosen, so the IR can have changed when the count returned is 0.
 size_t unrollLoops(CFG& cfg, AnalysisManager& am, int forcedU, int kGpr, int kXmm,
-                   const std::unordered_set<const BasicBlock*>* onlyHeaders,
-                   std::unordered_set<const BasicBlock*>& madeInnermost,
+                   const FlatSet<const BasicBlock*>* onlyHeaders,
+                   FlatSet<const BasicBlock*>& madeInnermost,
                    bool& didFullUnroll, bool& didEarlyExit, bool& didPrepare);
 
 // Post-unroll simplify: fold compile-time-constant conditional branches

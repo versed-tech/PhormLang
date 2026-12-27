@@ -1,5 +1,9 @@
 #include <transphorm/cfg/transforms/scan_loop_split.h>
 
+#include <inphorm/vreg_map.h>
+
+#include <platphorm/flat_map.h>
+
 #include <transphorm/ir_access.h>
 #include <transphorm/ir_core.h>
 #include <transphorm/op_registry.h>
@@ -20,8 +24,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -63,9 +65,9 @@ const char* scanPathOf(LoopInfo* L, CFGBlock*& test, std::vector<CFGBlock*>& pat
 
 // The value each phi of `merges` -- (block, the predecessor the scan cycle enters it from) --
 // takes on the scan cycle.
-static std::unordered_map<VReg, VReg> valuesAlongScan(
+static VRegMap<VReg> valuesAlongScan(
     const std::vector<std::pair<const CFGBlock*, const CFGBlock*>>& merges) {
-    std::unordered_map<VReg, VReg> along;
+    VRegMap<VReg> along;
     for (const auto& [block, from] : merges)
         for (const Instruction& in : block->irBlock->instructions) {
             if (in.op != OpRegistry::PHI) continue;
@@ -79,7 +81,7 @@ static std::unordered_map<VReg, VReg> valuesAlongScan(
 // `Lt`, which branches to `again` to go on; every other header phi of `L` handed back
 // unchanged. `back` is the predecessor of H the cycle comes back from. nullptr, or why not.
 static const char* readScanCycle(LoopInfo* L, const CFGBlock* back, const CFGBlock* Lt, const BasicBlock* again,
-                                 const std::unordered_map<VReg, VReg>& alongScan, const DefInstrMap& defIns, int U) {
+                                 const VRegMap<VReg>& alongScan, const DefInstrMap& defIns, int U) {
     VReg iv = NO_REG, ivNext = NO_REG;
     for (const Instruction& in : L->header->irBlock->instructions) {
         if (in.op != OpRegistry::PHI) continue;
@@ -171,7 +173,7 @@ static const char* planScanSplit(CFG& cfg, LoopInfo* L, const DefInstrMap& defIn
 
     // The latch's values may be read only by its own instructions, the header's phis and
     // the exit's phis: the copied latch defines them again, and only a phi merges two defs.
-    std::unordered_set<VReg> latchDefs;
+    VRegSet latchDefs;
     VRegList latchDefList;
     for (const Instruction& in : Lt->irBlock->instructions) {
         const VReg d = InstrAccess::getDef(in);
@@ -223,9 +225,9 @@ static void applySplit(CFG& cfg, const ScanSplitPlan& p, VRegMinter& minter) {
     // The candidate path's latch: a copy of the scan loop's, branching back to the outer
     // header, with its definitions under fresh names. Its phis take the candidate
     // returns' inputs; the scan latch's keep only the test's.
-    std::unordered_map<VReg, VReg> M;
+    VRegMap<VReg> M;
     for (const Instruction& in : lat->instructions) cfgMintDef(in, M, minter);
-    std::unordered_set<BasicBlock*> returns;
+    FlatSet<BasicBlock*> returns;
     for (CFGBlock* q : p.candidateReturns) returns.insert(q->irBlock);
     std::vector<PhiFixup> latchPhis;
     for (size_t i = 0; i < lat->instructions.size(); ++i) {
@@ -337,7 +339,7 @@ struct ClampPlan {
     CFGBlock* step = nullptr;       // E
     CFGBlock* clamp = nullptr;      // C, entered from E alone
     CFGBlock* merge = nullptr;      // M
-    std::unordered_set<const CFGBlock*> tail;   // C up to M, M included: out of the new inner loop
+    FlatSet<const CFGBlock*> tail;   // C up to M, M included: out of the new inner loop
 };
 
 // nullptr when `L` has the shape and what the edge leaves is a scan the split and the wide
@@ -390,14 +392,14 @@ static void applyClamp(CFG& cfg, const LoopInfo* L, const ClampPlan& p, VRegMint
     BasicBlock* pre = p.preheader->irBlock;
     BasicBlock* step = p.step->irBlock;
     BasicBlock* merge = p.merge->irBlock;
-    const std::unordered_map<VReg, VReg> alongStep = valuesAlongScan({ { p.merge, p.step } });
+    const VRegMap<VReg> alongStep = valuesAlongScan({ { p.merge, p.step } });
 
     // E's values are read past the new inner loop through phis at C, its one exit: the split
     // gives C a second edge, from the copy of E on the candidates' way back.
-    std::unordered_set<VReg> stepDefs;
+    VRegSet stepDefs;
     for (const Instruction& in : step->instructions)
         if (const VReg d = InstrAccess::getDef(in); x64::isVirtualReg(d)) stepDefs.insert(d);
-    std::unordered_map<VReg, VReg> atClamp;
+    VRegMap<VReg> atClamp;
     std::vector<std::pair<VReg, VReg>> clampPhis;   // (phi, E's value), in the order met
     auto pastLoop = [&](VReg v) -> VReg {
         if (!stepDefs.count(v)) return v;
@@ -560,7 +562,7 @@ size_t splitScanLoops(CFG& cfg, AnalysisManager& am) {
     // touching disjoint blocks run this round; the rest are declined, traced, and found
     // again by a later run of the pass. The CFGBlock pointers survive rebuildEdges.
     VRegMinter minter(cfg);
-    std::unordered_set<CFGBlock*> touched;
+    FlatSet<CFGBlock*> touched;
     size_t done = 0;
     for (const ScanSplitPlan& p : plans) {
         std::vector<CFGBlock*> mine{ p.preheader, p.header, p.latch, p.test, p.exit };
