@@ -116,6 +116,8 @@ export struct WsCallbacks {
     function_ptr(WsConn*, u8[]) -> void on_pong;
     function_ptr(WsConn*, string) -> void on_error;
     function_ptr(WsConn*, WsEvent) -> void on_event;
+    // Not an event either: another actor asked for it with ws_wake.
+    function_ptr(WsConn*) -> void on_wake;
     // Set by the upgrade handler, given to the connection as WsConn.data before on_open.
     string data;
 };
@@ -245,7 +247,14 @@ export enum WsOutbound : u8 {
     Text(string),
     Binary(u8[]),
     Close(WsCloseInfo),
+    Wake,
 };
+
+// Has the connection run its `on_wake`, on its own fiber: for a sender of the latest state, where
+// ws_broadcast_text would queue every state for a client that reads slowly. The waker marks the
+// connection as woken and wakes it no more; on_wake takes the mark off and sends what is so by then.
+// Nothing once the connection has sent its Close.
+export function ws_wake(actor<ws_connection>* a) -> void { send(a, WsOutbound::Wake()); }
 
 // Send a Text frame from outside the connection actor's fiber. The
 // command is queued in the connection actor's mailbox; io_select wakes
@@ -572,6 +581,8 @@ export actor ws_connection(int clientSock, int slot, WsHandler handler,
             case WsOutbound::Binary:
                 u8[] fbin = ws_encode_data_frame(pmd_active, 0x2, cmd.Binary);
                 _ws_write(&conn, begin(fbin), len(fbin));
+            case WsOutbound::Wake:
+                if (!close_sent && handler.Callbacks.on_wake !=@ null) { handler.Callbacks.on_wake(&conn); }
             case WsOutbound::Close:
                 // One Close only: a shutdown's (ws_close_all) after one already sent is dropped.
                 if (close_sent) { continue; }

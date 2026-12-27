@@ -117,6 +117,8 @@ wait parks the actor and frees its thread for other connections.
 A `ws` route upgrades the connection and hands it to a callback table, or to one `on_event`
 callback receiving every event (as above). `ws_send_text` / `ws_send_binary` answer on the
 connection; `ws_broadcast_text` reaches a connection from another actor; `ws_close` ends one.
+`ws_wake` has a connection run its `on_wake`, which sends what is so at that moment: a client that
+reads slowly then gets fewer messages, where broadcasts would queue for it.
 `WsConfig` sets the keepalive (a ping after `idle_ping_ms` of silence, a close when no pong comes
 within `pong_timeout_ms`) and turns on permessage-deflate compression (RFC 7692). The `ws_client`
 module is the client side.
