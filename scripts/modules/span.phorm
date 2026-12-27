@@ -240,7 +240,7 @@ export function<T> subspan(span<T> sp, size_t start, size_t n) -> span<T> {
         out.length = 0;
         return out;
     }
-    if (start + n > sp.length) { n = sp.length - start; }
+    if (n > sp.length - start) { n = sp.length - start; }
     out.ptr =@ sp.ptr +@ start;
     out.length = n;
     return out;

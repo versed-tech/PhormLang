@@ -1,0 +1,22 @@
+// Self-test: parsing module -- advance_by, which stops at the end of the input whatever it is told.
+import parsing;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+    ParseState ps = "ab\ncd";
+    advance_by(&ps, 1);
+    fails += eq_z("one on", ps.pos, 1);
+    advance_by(&ps, 3);
+    fails += eq_z("over a line's end", ps.pos, 4);
+    fails += eq_i("... on the next line", ps.line, 2);
+    fails += eq_i("... its second column", ps.col, 2);
+    // The largest count there is: position + count wraps round.
+    advance_by(&ps, NPOS);
+    fails += eq_z("no further than the end", ps.pos, 5);
+    fails += ok("... which it is at", at_end(&ps));
+    advance_by(&ps, 9);
+    fails += eq_z("... and stays at", ps.pos, 5);
+    return fails;
+}

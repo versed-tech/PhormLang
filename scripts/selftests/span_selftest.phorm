@@ -84,6 +84,7 @@ function main() -> int {
     fails += eq_z("subspan(1,2) length", len(mid), 2);
     fails += eq_i("subspan(1,2) aliases the same storage", at(mid, 0), xs[1]);
     fails += eq_z("a length past the end clamps", len(subspan(sp, 3, 99)), 2);
+    fails += eq_z("... the largest there is as well", len(subspan(sp, 3, size_t(-1))), 2);
     fails += ok("a start past the end yields an empty view", empty(subspan(sp, 99)));
     fails += eq_z("and that empty view has length 0", len(subspan(sp, 99)), 0);
 
