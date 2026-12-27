@@ -44,7 +44,7 @@
 // longest first, by the times the last sweep recorded (schedule_order).
 //
 // Usage:  phorm tools/run_selftests.phorm [--workers N] [--threads N]
-//                                         [--set core|ui|numerics|all]... [--cold] [--glob PAT] [--aot]
+//                                         [--set core|ui|numerics|mcp|all]... [--cold] [--glob PAT] [--aot]
 //         PHORM_MODULES_PATH must point at scripts/modules (as for the bat).
 //
 // `--set` repeats, a test running when its set is any of those named. It DEFAULTS TO
@@ -689,11 +689,23 @@ function take_cpu_lock(char* arg0) -> bool {
     return r.tag == Result<string, ProcessResult>::ok && r.ok.exit_code == 0;
 }
 
-// The set a test file belongs to, by its `_<set>test.phorm` suffix.
-function test_set(const string* name) -> const char* {
-    if (contains(name, "_uitest.phorm")) { return "ui"; }
-    if (contains(name, "_numtest.phorm")) { return "numerics"; }
-    return "core";
+// The sets, each with the suffix its tests' names end in: a file with none of them is no test.
+// `mcp` is an application's (flywheel's, run through its scripts/run_selftests.phorm); this tree has none.
+struct TestSet {
+    const char* name;
+    const char* suffix;
+};
+const TestSet[] TEST_SETS = [
+    TestSet{"core", "_selftest.phorm"},
+    TestSet{"ui", "_uitest.phorm"},
+    TestSet{"numerics", "_numtest.phorm"},
+    TestSet{"mcp", "_mcptest.phorm"},
+];
+
+// The set a file belongs to by its name, or null when it is not a test.
+function test_set(const string name) -> const char* {
+    for TEST_SETS : s { if (ends_with(name, s.suffix)) { return s.name; } }
+    return null;
 }
 
 function wants_set(const Array<string_view>* sets, const char* set) -> bool {
@@ -714,8 +726,8 @@ function main(int argc, char** argv) -> int {
         with_default(int_opt("workers", 0,
             "concurrent test processes (default 7)"), "0"),
         repeatable(with_choices(str_opt("set", 0,
-            "which suite; repeat for several (default: core, as the gate): core = the language, ui = the UI application kit, numerics = the numerics library"),
-            ["core", "ui", "numerics", "all"])),
+            "which suite; repeat for several (default: core, as the gate): core = the language, ui = the UI application kit, numerics = the numerics library, mcp = an application's MCP servers"),
+            ["core", "ui", "numerics", "mcp", "all"])),
         with_default(str_opt("phorm", 0,
             "phorm to test (default: the cwd tree's, x64/Release on Windows, its Linux build elsewhere)"), ""),
         with_default(int_opt("timeout-ms", 0,
@@ -806,12 +818,11 @@ function main(int argc, char** argv) -> int {
     Array<DirEntry> entries = ls.ok;
     for entries : e {
         if (!e.is_file) { continue; }
-        if (!contains(e.name, "_selftest.phorm") && !contains(e.name, "_uitest.phorm")
-            && !contains(e.name, "_numtest.phorm")) { continue; }
         // A test joins its set by what it is CALLED, matching the full
         // `_<set>test.phorm` suffix. Never a bare substring: `contains(e.name, "ui")`
         // would drop `builder_selftest` out of the set the gate runs.
-        if (!wants_set(&sets, test_set(e.name))) { continue; }
+        const char* set = test_set(e.name);
+        if (set ==@ null || !wants_set(&sets, set)) { continue; }
         if (len(glob) > 0 && !glob_match(e.name, glob)) { continue; }
         // An image sweep has its own two configs; a declaration names ordinary ones.
         size_t mask = (1 << len(g_cfgs)) - 1;
