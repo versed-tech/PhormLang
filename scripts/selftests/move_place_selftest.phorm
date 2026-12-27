@@ -1,0 +1,104 @@
+// Self-test: `move(place)` of a value that fits a register leaves the place empty, whatever the
+// place is and wherever the value goes. A field, an element or a pointee kept its value when it was
+// returned, chosen by a ternary or put into a literal, so its handle was destroyed twice: once by
+// what it was part of, once by its new owner.
+import array;
+import testkit;
+
+// One number standing for a resource; `g_live` counts how often each is held.
+struct Handle { u64 id; }
+int<32> g_live;
+destructor Handle { if (this.id != 0) { g_live[this.id] -= 1; } }
+function Handle(Handle&& s) -> Handle { Handle r; r.id = s.id; s.id = 0; return r; }
+
+function made(u64 id) -> Handle {
+    Handle h;
+    h.id = id;
+    g_live[id] += 1;
+    return h;
+}
+
+struct Holder { Handle h; int n; }
+enum Maybe : u8 { no(int), yes(Handle) }
+struct Listed { int[] v; }
+Handle g_handle;
+
+#noinline function holding(u64 id) -> Holder { Holder s; s.h = made(id); return s; }
+#noinline function field_of_local(u64 id) -> Handle { Holder s = holding(id); return move(s.h); }
+#noinline function field_of_rvalue(Holder&& s) -> Handle { return move(s.h); }
+#noinline function field_of_pointee(Holder* s) -> Handle { return move(s.h); }
+#noinline function pointee(Handle* p) -> Handle { return move(*p); }
+#noinline function element(Handle* p, size_t i) -> Handle { return move(p[i]); }
+#noinline function payload_of_rvalue(Maybe&& e) -> Handle { return move(e.yes); }
+#noinline function payload_of_pointee(Maybe* e) -> Handle { return move(e.yes); }
+#noinline function whole_rvalue(Handle&& h) -> Handle { return move(h); }
+#noinline function variable(u64 id) -> Handle { Handle h = made(id); return move(h); }
+#noinline function chosen(Holder* s, bool first) -> Handle { return first ? move(s.h) : made(1); }
+#noinline function global() -> Handle { return move(g_handle); }
+#noinline function taken(Handle&& h) -> u64 { return h.id; }
+#noinline function list_of(Listed* a) -> int[] { return move(a.v); }
+function<T> inlined(T* p) -> T { return move(*p); }
+
+function held(const char* what, u64 id, const Handle* h) -> int {
+    return eq_u64(`{what}: the value`, h.id, id) + eq_i(`{what}: held once`, g_live[id], 1);
+}
+function gone(const char* what, u64 id) -> int { return eq_i(`{what}: destroyed once`, g_live[id], 0); }
+
+function returned() -> int {
+    int bad = 0;
+    { const Handle h = field_of_local(2); bad += held("a local's field", 2, &h); }
+    bad += gone("a local's field", 2);
+    { const Handle h = field_of_rvalue(holding(3)); bad += held("a &&'s field", 3, &h); }
+    bad += gone("a &&'s field", 3);
+    {
+        Holder s = holding(4);
+        const Handle h = field_of_pointee(&s);
+        bad += held("a pointee's field", 4, &h) + eq_u64("a pointee's field is empty", s.h.id, 0);
+    }
+    bad += gone("a pointee's field", 4);
+    { Handle from = made(5); const Handle h = pointee(&from); bad += held("a pointee", 5, &h); }
+    bad += gone("a pointee", 5);
+    { Handle<2> from; from[1] = made(6); const Handle h = element(&from[0], 1); bad += held("an element", 6, &h); }
+    bad += gone("an element", 6);
+    { const Handle h = payload_of_rvalue(Maybe::yes(made(7))); bad += held("a &&'s payload", 7, &h); }
+    bad += gone("a &&'s payload", 7);
+    { Maybe e = Maybe::yes(made(8)); const Handle h = payload_of_pointee(&e); bad += held("a pointee's payload", 8, &h); }
+    bad += gone("a pointee's payload", 8);
+    { const Handle h = whole_rvalue(made(9)); bad += held("a whole &&", 9, &h); }
+    bad += gone("a whole &&", 9);
+    { const Handle h = variable(10); bad += held("a variable", 10, &h); }
+    bad += gone("a variable", 10);
+    { Holder s = holding(11); const Handle h = chosen(&s, true); bad += held("a ternary's branch", 11, &h); }
+    bad += gone("a ternary's branch", 11);
+    { Holder s = holding(12); const Handle h = inlined(&s.h); bad += held("inlined", 12, &h); }
+    bad += gone("inlined", 12);
+    g_handle = made(13);
+    { const Handle h = global(); bad += held("a global", 13, &h) + eq_u64("a global is empty", g_handle.id, 0); }
+    bad += gone("a global", 13);
+    { Holder s = holding(14); field_of_pointee(&s); bad += gone("a dropped result", 14); }
+    { Holder s = holding(15); inlined(&s.h); }
+    return bad + gone("a dropped inlined result", 15) + gone("a dropped result, later", 14);
+}
+
+function stored() -> int {
+    int bad = 0;
+    { Holder s = holding(16); Handle h = made(17); h = move(s.h); bad += held("assigned", 16, &h) + gone("overwritten", 17); }
+    bad += gone("assigned", 16);
+    { Holder s = holding(18), t; t.h = move(s.h); bad += held("field to field", 18, &t.h); }
+    bad += gone("field to field", 18);
+    { Holder s = holding(19); bad += eq_u64("an argument", taken(move(s.h)), 19); }
+    bad += gone("an argument", 19);
+    { Holder s = holding(20); const Maybe e = Maybe::yes(move(s.h)); bad += held("a payload", 20, &e.yes); }
+    bad += gone("a payload", 20);
+    { Holder s = holding(21); const Holder t = Holder{move(s.h), 1}; bad += held("a literal's field", 21, &t.h); }
+    return bad + gone("a literal's field", 21);
+}
+
+function main() -> int {
+    int bad = returned() + stored();
+    Listed a;
+    push(a.v, 5);
+    const int[] v = list_of(&a);
+    bad += eq_z("an array moved out", len(v), 1) + eq_z("an array's field is empty", len(a.v), 0);
+    return bad;
+}
