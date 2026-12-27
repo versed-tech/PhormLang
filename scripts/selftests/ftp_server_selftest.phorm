@@ -101,6 +101,8 @@ function works(const string label, FtpProtocol protocol) -> int {
         bad += ok(label + ": as it was", must(read_text(g_root + "/shared/old ones/a name.bin")) == big);
         const FtpResult<string> back = ftp_get(&f, "/old ones/a name.bin");
         bad += ok(label + ": and back", back.tag == FtpResult<string>::ok && back.ok == big);
+        bad += eq_s(label + ": more than was asked for", text_of(ftp_get(&f, "old ones/a name.bin", 100000)), "(old ones/a name.bin: it has more than 100000 bytes)");
+        bad += eq_s(label + ": the next is a file, of as many bytes as may be", text_of(ftp_get(&f, "today.csv", len(TODAY))), TODAY);
         r = ftp_put(&f, "old ones/a name.bin", "");
         bad += eq_s(label + ": an empty one in its place", said(&r), "done");
         bad += eq_s(label + ": is empty", text_of(ftp_get(&f, "old ones/a name.bin")), "");

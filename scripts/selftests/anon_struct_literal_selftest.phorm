@@ -10,8 +10,11 @@ struct Time { int ticks; };   // the script's own, beside datetime's
 struct Opts { int a; int b; };
 function Opts() -> Opts { Opts o; o.a = 7; return o; }
 
+struct Named { const char* name; int* at; int n; };
+const Named[] TABLE = [.{ name: "first", n: 1 }, .{ name: "second", n: 2 }];
+
 function main() -> int {
-    expect_checks(4);
+    expect_checks(9);
     int fails = 0;
     .Time t = .{ ticks: 5 };
     fails += eq_i("a script type sharing an import's name", t.ticks, 5);
@@ -20,5 +23,14 @@ function main() -> int {
     fails += eq_i("and the named field is set", o.b, 2);
     Opts d = .{};
     fails += eq_i("the empty literal is the default constructor", d.a, 7);
+    // A pointer field takes the pointer, where `=` wrote through the null it held.
+    int v = 7;
+    const Named p = .{ name: "it", at: &v, n: 3 };
+    fails += eq_s("a pointer to text", p.name, "it");
+    fails += ok("a pointer to a local", p.at ==@ &v);
+    const Named none = .{ name: "it", at: null };
+    fails += ok("null", none.at ==@ null);
+    fails += eq_s("in a global's list", TABLE[1].name, "second");
+    fails += eq_i("beside one that is no pointer", TABLE[1].n, 2);
     return fails;
 }

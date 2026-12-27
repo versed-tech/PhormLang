@@ -3678,8 +3678,9 @@ The \texttt{!} lines sit in a function that returns an \texttt{FtpResult<T>}
 \end{tabular}
 
 \texttt{ftp\_get} and \texttt{ftp\_put} hold a file in memory; \texttt{ftp\_download} and
-\texttt{ftp\_upload} go to and from a file on this machine a piece at a time. \texttt{ftp\_rename}
-and \texttt{ftp\_delete} do what they say. An \texttt{FtpEntry} has a name, a kind and, where the
+\texttt{ftp\_upload} go to and from a file on this machine a piece at a time.
+\texttt{ftp\_get(\&f, path, most)} refuses a file of more than \texttt{most} bytes, however large the
+server says it is. \texttt{ftp\_rename} and \texttt{ftp\_delete} do what they say. An \texttt{FtpEntry} has a name, a kind and, where the
 server says them exactly, a size and the time it was changed. A login with no user is
 \texttt{anonymous}. Another port, another wait or a certificate of the server's own go in an
 \texttt{FtpServer}, given to \texttt{ftp\_connect\_to}.

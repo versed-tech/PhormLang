@@ -697,17 +697,23 @@ function _store(Ftp* f, const string path, closure(u8*, size_t) -> FtpResult<siz
     return _is_sftp(f) ? sftp_send(&f.sftp, path, give) : _ftp_send(f, "STOR " + path, path, give);
 }
 
-// The file `path`, whole.
-export function ftp_get(Ftp* f, const string path) -> FtpResult<string> {
+// The file `path`, whole. One of more than `most` bytes is an error, and no more of it is kept than that.
+export function ftp_get(Ftp* f, const string path, size_t most) -> FtpResult<string> {
     _ftp_path(path)!;
     string out;
     string* into = &out;
     _fetch(f, path, closure(const u8* bytes, size_t n) -> FtpResult<bool> {
+        if (n > most - len(into)) {
+            string why;
+            why << "it has more than " << most << " bytes";
+            return FtpResult<bool>::error(_ftp_about(path, why));
+        }
         append(into, bytes, n);
         return FtpResult<bool>::ok(true);
     })!;
     return FtpResult<string>::ok(out);
 }
+export function ftp_get(Ftp* f, const string path) -> FtpResult<string> { return ftp_get(f, path, 18446744073709551615); }
 
 // The file `path` into the file `local` of this machine. One that fails halfway leaves the part it
 // has, and says so.
