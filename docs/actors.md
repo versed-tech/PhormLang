@@ -78,6 +78,54 @@ Messages are taken in the order they arrived. What Erlang's selective receive ad
 taking a later message that matches a pattern ahead of earlier ones that do not, leaving those in
 the mailbox; that has no equivalent here.
 
+## When the program ends
+
+**A program ends when `main` has returned and every actor has ended.** Work an actor still has in
+hand is finished, not cut off. It also means that an actor waiting for a message nobody will send
+keeps the program running for good, after `main` has returned and with nothing printed:
+
+```phorm
+actor logger() receives string {
+    while (true) { print(receive()); }      // no way out
+}
+
+function main() -> int {
+    actor<logger>* log = spawn(logger);
+    send(log, "started");
+    return 0;                               // the program does not end
+}
+```
+
+A sleep before the `return` changes nothing. Give each actor a way to end:
+
+- **It knows how much there is to do**, as `summer` above, which takes a count.
+- **It is told to stop**: a `stop` message, as `bank` above. It is taken after the messages sent
+  before it, so nothing is lost.
+- **It gives up waiting**: `receive(&m, 5000)` returns `false` when 5 s pass with no message.
+- **It is killed**: `kill(a)`. Its destructors run, and the messages still in its mailbox are
+  dropped. A computing actor stops at its next loop head, so follow the kill with
+  `wait_for_actor(a, -1)` where its having stopped matters.
+
+`wait_for_actor(a, 5000)` returning `false` means the actor is still there: the wait gave up, not
+the actor, and the program will still wait for it at the end. A panic in `main` ends the program
+without waiting for actors to finish.
+
+**A sleep is not a signal.** `sleep_ms(50)` after a `spawn` does not mean the actor has started: on
+a busy machine it may not have. If the order matters, have the actor say so and wait for that:
+
+```phorm
+int g_ready = 0;
+actor server() receives int {
+    // ... set up ...
+    atomic_store_at(&g_ready, 1);
+    int job = receive();
+}
+
+actor<server>* s = spawn(server);
+while (atomic_load_at(&g_ready) == 0) { sleep_ms(1); }
+send(s, 7);
+```
+
 ## Stack size, chosen per spawn and checked at compile time
 
 Each actor runs on a stack of its own, 16 KB unless the spawn asks for more. `spawn<N>` gives that
@@ -194,6 +242,7 @@ it mixes each runtime's overhead with how each compiler compiled the work, and r
   (above); a later message cannot be taken ahead of earlier ones, as Erlang's selective receive
   can.
 - **No links or supervision trees.** Monitoring is one-directional and does not propagate death.
+- **No background actors.** The program waits for every actor before it ends (above).
 - **One process.** No distributed actors.
 - **Not preemptible inside foreign code**, or inside a coroutine created outside an actor.
 - **A stack per actor.** About 4 KB live per parked actor, against a few hundred bytes for a
